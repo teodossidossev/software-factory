@@ -70,6 +70,7 @@ function leavePages(): void {
   byId('skills').hidden = true;
   byId('worklog').hidden = true;
   leaveWorklog();
+  leaveNewTicket();
 }
 
 function openMergeRequests(): void {

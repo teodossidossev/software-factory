@@ -17,6 +17,7 @@ import type { JobStore } from './jobs.js';
 import { createSource, type IssueImporter, planSettings, requireLoadingWorkflow } from './planning-source.js';
 import { resolveWorkspace, type Workspace } from './registry.js';
 import { checkNames, defaultBranch, MAX_REQUEST_BYTES, MAX_TITLE_CHARS, type TicketInput } from './setup.js';
+import { refuseTakenKey } from './setup-ticket-keys.js';
 import { draftContent, jiraDraftRaw, readTask, type RecordWrite, TASK_DIR, taskSha256, writeTask, writeTaskWithText } from './task-file.js';
 import type { PlanningSource } from './workflow-schema.js';
 
@@ -84,7 +85,8 @@ export async function createTicket(deps: TicketDeps, input: TicketInput): Promis
 // form's title, request and estimate are not used); the read refuses settings changed since.
 // Under the Execution's lock the source, the checkout and those issue_import settings (prefixes,
 // site, hook, points_field: issue_import_refused when any changed) are checked again, and the plan
-// is written only where no Task file is (ticket_exists), recorded as created; the ticket's owner
+// is written only while no record holds the key (refuseTakenKey, under the Task write lock:
+// ticket_exists), recorded as created; the ticket's owner
 // is the form's (chatgpt by default), with no request file.
 async function createJiraTicket(deps: TicketDeps, input: TicketInput): Promise<CreatedTicket> {
   const { workspace: name, ticket } = input;
@@ -102,7 +104,9 @@ async function createJiraTicket(deps: TicketDeps, input: TicketInput): Promise<C
     await planSettings(name, deps.configDir, { settings });
     const base = await defaultBranch(workspace.workCheckout);
     const path = `${TASK_DIR}/${ticket}.md`;
-    await writeTask(workspace, ticket, renderJiraPlan(ticket, settings.site, base, issue), deps.jobs, { createOnly: true, refreshJira: true, record: deps.record(name, ticket, 'created') });
+    await writeTask(workspace, ticket, renderJiraPlan(ticket, settings.site, base, issue), deps.jobs, {
+      createOnly: true, refreshJira: true, refuseIf: () => refuseTakenKey(workspace, ticket, deps.jobs), record: deps.record(name, ticket, 'created'),
+    });
     // A new ticket starts without images: a folder left behind by a Task file removed by hand goes.
     if (canHaveAttachments(ticket)) {
       await rm(join(workspace.workCheckout, TASK_DIR, ticket), { recursive: true, force: true });
@@ -115,10 +119,11 @@ async function createJiraTicket(deps: TicketDeps, input: TicketInput): Promise<C
 
 // The planner skeleton of New ticket, under the Execution's lock: the names, the source checked again
 // for a planner Create (createSource: invalid_content when the workspace takes its plans from Jira
-// now, whatever the form's intent was), a one-line title, the request's bounds, the Jira estimate
-// as jiraDraftRaw allows it, then the skeleton through the Task
-// file writer (never over a Task file: ticket_exists), the user's words and the owner (chatgpt by
-// default) in the state directory, answered with the workspace's auto_planner.
+// now, whatever the form's intent was), a one-line title, the request's bounds (it may be blank),
+// the Jira estimate as jiraDraftRaw allows it, then the skeleton through the Task file writer, only
+// while no record holds the key (refuseTakenKey, under the Task write lock: ticket_exists), the
+// user's words (an empty file for blank words) and the owner (chatgpt by default) in the state
+// directory, answered with the workspace's auto_planner.
 async function createPlannerTicket(deps: TicketDeps, input: TicketInput): Promise<CreatedTicket> {
   return deps.exclusive(async () => {
     const { workspace: name, ticket } = input;
@@ -129,21 +134,23 @@ async function createPlannerTicket(deps: TicketDeps, input: TicketInput): Promis
       throw new FactoryError('invalid_content', `The title must be one line of 1 to ${MAX_TITLE_CHARS} characters.`);
     }
     const request = input.request;
-    if (request.trim() === '' || request.includes('\0') || /\p{Surrogate}/u.test(request) || Buffer.byteLength(request, 'utf8') > MAX_REQUEST_BYTES) {
-      throw new FactoryError('invalid_content', `The request must be 1 to ${MAX_REQUEST_BYTES} bytes of text.`);
+    if (request.includes('\0') || /\p{Surrogate}/u.test(request) || Buffer.byteLength(request, 'utf8') > MAX_REQUEST_BYTES) {
+      throw new FactoryError('invalid_content', `The request must be at most ${MAX_REQUEST_BYTES} UTF-8 bytes and contain no NUL or unpaired surrogate.`);
     }
     const workspace = await resolveWorkspace(name, deps.configDir);
     const jiraRaw = await jiraDraftRaw(input.jira_points, ticket, name, dirname(deps.jobs.root));
     const path = `${TASK_DIR}/${ticket}.md`;
     const base = await defaultBranch(workspace.workCheckout);
-    await writeTask(workspace, ticket, draftContent(ticket, title, base, jiraRaw), deps.jobs, { createOnly: true, record: deps.record(name, ticket, 'created') });
+    await writeTask(workspace, ticket, draftContent(ticket, title, base, jiraRaw), deps.jobs, {
+      createOnly: true, refuseIf: () => refuseTakenKey(workspace, ticket, deps.jobs), record: deps.record(name, ticket, 'created'),
+    });
     // A new ticket starts without images: a folder left behind by a Task file removed by
     // hand goes, once the skeleton is written (the writer's guard has passed).
     if (canHaveAttachments(ticket)) {
       await rm(join(workspace.workCheckout, TASK_DIR, ticket), { recursive: true, force: true });
     }
     await deps.writeOwner(name, ticket, input.owner ?? 'chatgpt');
-    await writeFileAtomic(deps.requestPath(name, ticket), Buffer.from(request.replace(/\r\n/g, '\n'), 'utf8'));
+    await writeFileAtomic(deps.requestPath(name, ticket), Buffer.from(request.trim() === '' ? '' : request.replace(/\r\n/g, '\n'), 'utf8'));
     return { workspace: name, ticket, path, base, planning_source: 'planner', ...(workspace.autoPlanner === true ? { auto_planner: true as const } : {}) };
   });
 }

@@ -1,6 +1,6 @@
 // setup.js, the dashboard's eighth script (DASHBOARD_SCRIPTS in src/dashboard.ts), built from
-// web/setup.ts into dist/web/: the drawer and the setup (workspaces, new ticket, archived,
-// ticket actions). A classic script, loaded in order with defer, sharing the page's globals with
+// web/setup.ts into dist/web/: the drawer and the setup (workspaces, archived, ticket actions),
+// and the create of the New ticket page (its page itself: planning-source.js). A classic script, loaded in order with defer, sharing the page's globals with
 // the others. This file has no import or export on purpose: the compiler keeps it a script, so its
 // top-level names stay the page's globals.
 'use strict';
@@ -14,12 +14,12 @@ interface TicketKey {
   ticket: string;
 }
 
-// ---------- The drawer: Workspaces, New ticket, Archived and an archived ticket's Task ----------
+// ---------- The drawer: Workspaces, Archived and an archived ticket's Task ----------
 
-// The job opens as its page (#job), a planned ticket as its page (#ticket); the drawer stays
-// for the setup panels and an archived ticket's Task.
+// The job opens as its page (#job), a planned ticket as its page (#ticket), New ticket as its page
+// (#new-ticket); the drawer stays for Workspaces and an archived ticket's Task.
 type DrawerKind = NonNullable<PageState['drawer']>;
-const PANELS: Readonly<Record<DrawerKind, string>> = { task: 'task-panel', workspaces: 'workspaces-panel', ticket: 'ticket-panel' };
+const PANELS: Readonly<Record<DrawerKind, string>> = { task: 'task-panel', workspaces: 'workspaces-panel' };
 
 function showDrawer(kind: DrawerKind, kicker: string, title: string): void {
   state.drawer = kind;
@@ -140,11 +140,6 @@ function openWorkspaces(): void {
   renderWorkspaces();
 }
 
-function openNewTicket(): void {
-  showDrawer('ticket', 'Setup', 'New ticket');
-  renderWorkspaces();
-}
-
 // ---------- Setup: workspaces, new ticket, ticket actions ----------
 
 function renderSetup(): void {
@@ -230,23 +225,8 @@ function renderWorkspaces(): void {
   renderDigestSettings();
   // The Digest page's schedule line reads the same settings.
   renderDigest();
-  // The workspace choice of the form keeps its value while the options are replaced; else the one
-  // the last ticket was created in (in this browser), else the board's filter, else the first.
-  const select = byIdAs('ticket-workspace', 'select');
-  const chosen = [select.value, store.get(TICKET_WORKSPACE_KEY), state.filter].find((name) => rows.some((row) => row.name === name)) ?? rows[0]?.name ?? '';
-  select.replaceChildren(...rows.map((row) => {
-    const option = el('option', '', row.name);
-    option.value = row.name;
-    return option;
-  }));
-  select.value = chosen;
-  // The final choice is the form's workspace now: a Fill's estimate for another pair no longer counts (main.js); the form follows its source.
-  noteTicketPair();
-  renderTicketSource();
-  select.disabled = rows.length === 0;
-  byIdAs('ticket-create', 'button').disabled = rows.length === 0 || state.setupPending.has('ticket') || state.setupPending.has('ticket-images') || state.setupPending.has('ticket-fill');
-  byIdAs('ticket-plan', 'button').disabled = byIdAs('ticket-create', 'button').disabled;
-  byIdAs('ticket-fill', 'button').disabled = rows.length === 0 || state.setupPending.has('ticket-fill') || state.setupPending.has('ticket') || state.setupPending.has('ticket-images');
+  // New ticket follows the latest payload: its workspaces, their keys and sources (planning-source.js).
+  renderNewTicket();
 }
 
 // A status line of a form in the drawer, or the board's message ('toast').
@@ -540,61 +520,99 @@ async function removeWorkspace(name: string): Promise<void> {
     ({ level: 'ok', text: `Removed ${fieldOf(data, 'removed')} from the registry; the checkout and its files are untouched.` }));
 }
 
-// plan: Create & plan, which then opens the planning conversation (main.ts) and the ticket's page;
-// Create too, for Claude Code in a workspace with auto_planner.
+// New ticket's Create and plan (plan) and Create only, in a workspace planners plan: the page's
+// checks first (ntInput focuses the first invalid field; nothing is sent), then the create with the
+// images (createWithImages). Create and plan opens the ChatGPT tab in the click's own call, before
+// any wait (a browser blocks a tab opened later; every failure closes it), and points it at the
+// conversation once the images are up; with Claude it starts the ticket's planner session
+// (planner.js), as Create only does too when the create's answer says auto_planner. The Jira estimate
+// of the last Fill of this workspace and issue (main.js) goes with it: kept on a failure, gone once
+// created.
 async function submitTicket(plan = false): Promise<void> {
-  // A fill is out: nothing is checked or sent, and its Sending… stays.
-  if (state.setupPending.has('ticket-fill')) {
+  if (ntBusy()) {
     return;
   }
-  const workspace = byIdAs('ticket-workspace', 'select').value;
-  const ticket = byIdAs('ticket-key', 'input').value.trim();
-  const title = byIdAs('ticket-title', 'input').value.trim();
-  const request = byIdAs('ticket-request', 'textarea').value;
-  // A Jira workspace's Create reads the issue itself: the key is enough, and the page opens once listed (planning-source.js).
-  const jira = ticketFormJira();
-  if (workspace === '' || ticket === '' || (!jira && (title === '' || request.trim() === ''))) {
-    setSetupStatus('ticket-status', { level: 'error', text: jira ? 'The workspace and the issue key are needed.' : 'The workspace, the ticket key, the title and the request are all needed.' });
+  if (ntJiraPlan()) {
+    await submitJiraPlan();
     return;
   }
-  if (state.setupPending.has('ticket') || state.setupPending.has('ticket-images')) {
+  const input = ntInput();
+  if (input === null) {
     return;
   }
   const submission = newTicketSubmission();
-  // Before any wait: a browser blocks a tab opened later. Every failure closes it.
-  const tab = plan && !jira ? openPlanningTab() : undefined;
-  if (await newImagesSettled()) {
-    tab?.close();
-    return;
-  }
-  const created = (data: unknown): Outcome => ({ level: 'ok', text: `Ticket created: ${fieldOf(data, 'path')} in ${fieldOf(data, 'workspace')} (base ${fieldOf(data, 'base')}), an empty skeleton in the Queue. Next: a click on its card opens the conversation; your words are its first message.` });
-  const describe = (data: unknown): Outcome => (jira ? jiraCreated(data) : created(data));
-  // The images go with this ticket as they are now; one pasted while it is being created stays for
-  // the next ticket (Fix 4). The Context owner is the form's choice, kept for the next ticket.
-  const sending = snapshotNewImages();
+  const tab = plan ? openPlanningTab() : undefined;
   const owner = byIdAs('owner-claude', 'input').checked ? 'claude_code' : 'chatgpt';
-  // The Jira estimate of the last Fill of this workspace and key (main.js): kept on a failure, gone once created.
-  const estimate = jira ? undefined : fillEstimateFor(workspace, ticket);
-  const body = { workspace, ticket, title, request, owner, planning_source: jira ? 'jira' : 'planner', ...(estimate !== undefined ? { jira_points: estimate } : {}) };
-  const result = await setupRequest('ticket', 'api/tickets', body, 'ticket-status', describe);
-  if (result === undefined) {
-    releaseNewImages();
+  const estimate = fillEstimateFor(input.workspace, input.ticket);
+  const body = { workspace: input.workspace, ticket: input.ticket, title: input.title, request: input.request, owner, planning_source: 'planner', ...(estimate !== undefined ? { jira_points: estimate } : {}) };
+  const done = await createWithImages(submission, body, input.source);
+  if (done === undefined) {
     tab?.close();
     return;
   }
   dropFillEstimate();
-  // Create with Claude Code in a workspace with auto_planner (the create's answer says so) is
-  // Create & plan: the planner starts once the images are up, and the ticket's page opens.
-  const planned = jira || plan || (owner === 'claude_code' && fieldOf(result, 'auto_planner') === true);
-  // Created: the dialog closes and the new ticket's card is highlighted (a click on it opens its
-  // page); a failure keeps the dialog open with the error and the input. Then its images go up; one
-  // that fails leaves the ticket created, and the form stays open saying which and why. Its
-  // workspace is the form's next default.
-  store.set(TICKET_WORKSPACE_KEY, workspace);
-  byIdAs('ticket-key', 'input').value = '';
-  byIdAs('ticket-title', 'input').value = '';
-  byIdAs('ticket-request', 'textarea').value = '';
-  const key = `${fieldOf(result, 'workspace') ?? workspace}/${fieldOf(result, 'ticket') ?? ticket}`;
+  const planned = plan || (owner === 'claude_code' && fieldOf(done.result, 'auto_planner') === true);
+  const note = tab === undefined ? '' : await pointPlanningTab(tab, done.key);
+  if (planned && owner === 'claude_code') {
+    void tkPlannerStart(done.key);
+  }
+  const created = `Ticket created: ${fieldOf(done.result, 'path')} in ${fieldOf(done.result, 'workspace') ?? input.workspace} (base ${fieldOf(done.result, 'base')}).${planned ? '' : ' Plan it from its page.'}`;
+  finishCreate(submission, done, created, note, planned);
+}
+
+// What a create left: its answer, the ticket's key and its images' outcome.
+interface CreatedDraft {
+  result: unknown;
+  key: string;
+  count: number;
+  failed: string[];
+}
+
+// The create of a New ticket submission and its images: it waits for the images still being read
+// (newImagesSettled: one refused stops it), then sends the images of that moment with it (one
+// pasted while it is created stays for the next ticket). A refusal keeps the draft and says it under
+// the field it is about (ntRefusal, source: the key's field). Created: the workspace is the form's
+// next default, the fields still as sent clear (one edited meanwhile stays: ntClearSent), the card is highlighted, and the images go up one by one; one that
+// fails leaves the ticket created. A draft discarded while it was created or while its images went
+// up gets undefined either way: a refusal is not shown, and a created ticket only gets a toast
+// (createdBeforeDiscard: no further images, no status, tab, planner, check or page).
+async function createWithImages(submission: number, body: Readonly<Record<string, unknown>> & { workspace: string; ticket: string }, source: string): Promise<CreatedDraft | undefined> {
+  // Pending from the call itself, before any wait: a second action meanwhile sends nothing (ntBusy).
+  state.setupPending.add('ticket');
+  const sent = ntSent();
+  if (await newImagesSettled() || submission !== state.ticketSubmits) {
+    state.setupPending.delete('ticket');
+    renderSetup();
+    return undefined;
+  }
+  const sending = snapshotNewImages();
+  setSetupStatus('ticket-status', { level: 'pending', text: 'Creating the ticket…' });
+  renderSetup();
+  let result: unknown;
+  try {
+    result = await post('api/tickets', body);
+  } catch (error) {
+    state.setupPending.delete('ticket');
+    releaseNewImages();
+    // A refusal of a discarded draft says nothing on the form that replaced it.
+    if (submission === state.ticketSubmits) {
+      ntRefusal(error, source);
+    }
+    renderSetup();
+    return undefined;
+  }
+  state.setupPending.delete('ticket');
+  if (submission !== state.ticketSubmits) {
+    // Discarded while it was created (no newer submission can start meanwhile: ntBusy): the
+    // ticket exists, but its images stay off and nothing opens or starts; the toast says so.
+    releaseNewImages();
+    createdBeforeDiscard(result, body.workspace, null);
+    renderSetup();
+    return undefined;
+  }
+  store.set(TICKET_WORKSPACE_KEY, body.workspace);
+  ntClearSent(sent);
+  const key = `${fieldOf(result, 'workspace') ?? body.workspace}/${fieldOf(result, 'ticket') ?? body.ticket}`;
   state.highlight = key;
   state.highlightShown = false;
   let uploaded: { count: number; failed: string[] } = { count: 0, failed: [] };
@@ -602,32 +620,18 @@ async function submitTicket(plan = false): Promise<void> {
     state.setupPending.add('ticket-images');
     setSetupStatus('ticket-status', { level: 'pending', text: `Ticket created; attaching ${counted(sending.length, 'image')}…` });
     renderSetup();
-    const done = await uploadNewImages(key, sending);
-    uploaded = done;
+    uploaded = await uploadNewImages(key, sending);
     state.setupPending.delete('ticket-images');
-    // Only the images sent leave the form; one pasted meanwhile stays for the next ticket.
-    for (const image of done.sent) {
-      URL.revokeObjectURL(image.url);
-    }
-    state.newImages = state.newImages.filter((image) => !done.sent.includes(image));
-    renderSetup();
   }
   releaseNewImages();
-  // A newer submission may have the form by now (Create & plan's read is a wait): see finishTicketForm.
-  const note = tab === undefined ? '' : await pointPlanningTab(tab, key);
-  // Create & plan (or Create with auto_planner) with Claude Code: the ticket's planner session
-  // starts now (planner.js); its page shows it.
-  if (planned && !jira && owner === 'claude_code') {
-    void tkPlannerStart(key);
+  if (submission !== state.ticketSubmits) { // discarded while its images went up
+    createdBeforeDiscard(result, body.workspace, uploaded);
+    renderSetup();
+    return undefined;
   }
-  if (uploaded.failed.length > 0) {
-    setSetupStatus(submission === state.ticketSubmits ? 'ticket-status' : 'toast', { level: 'error', text: `Ticket created: ${fieldOf(result, 'path')} in ${fieldOf(result, 'workspace') ?? workspace}. Not attached: ${uploaded.failed.join('; ')}. Add ${uploaded.failed.length === 1 ? 'it' : 'them'} on the ticket's page: paste or drop on its Images card.${note}` });
-    renderBoard();
-    return;
-  }
-  const outcome = describe(result);
-  toast({ ...outcome, text: `${outcome.text}${uploaded.count > 0 ? ` ${counted(uploaded.count, 'image')} attached.` : ''}${note}` });
-  finishTicketForm(submission, planned ? key : null);
+  setSetupStatus('ticket-status', null);
+  renderSetup();
+  return { result, key, ...uploaded };
 }
 
 // Archive, restore or delete one ticket; one request per ticket at a time, the outcome in the

@@ -1157,7 +1157,7 @@ async function tkCopyImage(key: string, name: string): Promise<void> {
 }
 
 // The page's paste and drop: only files are taken (a text paste into the editor goes on as
-// usual); New ticket's form, in the drawer, has its own.
+// usual); New ticket's form has its own.
 function onPagePaste(event: ClipboardEvent): void {
   if (ui.screen !== 'ticket' || state.drawer !== null || event.defaultPrevented || tkData() === null || pastesText(event) || ui.ticket === null) {
     return;
@@ -1191,9 +1191,9 @@ function onPageDrop(event: DragEvent): void {
   }
 }
 
-// New ticket's images: pasted anywhere in the form or dropped on it, shown from blob: URLs and
-// named 1.png, 2.png, … in paste order with the extension of their real type; uploaded once the
-// ticket is created (submitTicket).
+// New ticket's images: pasted anywhere in the form, dropped on it or chosen (Choose files), shown
+// from blob: URLs and named 1.png, 2.png, … in paste order with the extension of their real type;
+// uploaded once the ticket is created (setup.js createWithImages).
 type NewImage = PageState['newImages'][number];
 // The index is one of state.newImages.
 const newImageName = (index: number): string => `${index + 1}.${state.newImages[index]?.ext ?? ''}`;
@@ -1202,15 +1202,26 @@ let newImagesQueue: Promise<void> = Promise.resolve();
 // them: Fix 3).
 let newImagesReading = 0;
 let newImagesRefused: string[] = [];
+// The draft the images belong to: one more on each discard (discardNewImages), so a read still under
+// way adds nothing, counts in no later draft's reads and holds up neither its reads nor its Create.
+let newImagesDraft = 0;
+// Ends the wait of a Create of the draft for its reads (newImagesSettled) when the draft is discarded.
+let newImagesDropped = (): void => undefined;
 
+// A pasted, dropped or chosen file read for New ticket, in order: refused past the count or the
+// size, or when it is not an image the factory takes; a read that ends after a discard adds nothing.
 function addNewImages(files: File[]): Promise<void> {
   if (newImagesReading === 0) {
     newImagesRefused = [];
   }
   newImagesReading += 1;
+  const draft = newImagesDraft;
   newImagesQueue = newImagesQueue.then(async () => {
     const refused: string[] = [];
     for (const file of files) {
+      if (draft !== newImagesDraft) {
+        return;
+      }
       if (state.newImages.length >= MAX_IMAGES) {
         refused.push(`${fileLabel(file)} (at most ${MAX_IMAGES} images per ticket)`);
         continue;
@@ -1220,6 +1231,9 @@ function addNewImages(files: File[]): Promise<void> {
         continue;
       }
       const ext = await imageExtension(file).catch(() => null);
+      if (draft !== newImagesDraft) {
+        return;
+      }
       if (ext === null) {
         refused.push(`${fileLabel(file)} (not a PNG, JPEG, WebP or GIF image)`);
         continue;
@@ -1230,26 +1244,29 @@ function addNewImages(files: File[]): Promise<void> {
     newImagesRefused.push(...refused);
     setSetupStatus('ticket-status', refused.length > 0 ? { level: 'error', text: `Not added: ${refused.join('; ')}.` } : null);
   }).catch((error: unknown) => console.error(error)).finally(() => {
-    newImagesReading -= 1;
+    if (draft === newImagesDraft) newImagesReading -= 1;
   });
   return newImagesQueue;
 }
 
 // Create waits for the images still being read, so each one pasted before it goes up with this
 // ticket. True when one was refused meanwhile: the form says which, and Create is not sent (a second
-// Create goes on without it).
+// Create goes on without it); true too, at once and saying nothing, when the draft is discarded.
 async function newImagesSettled(): Promise<boolean> {
   if (newImagesReading === 0) {
     return false;
   }
+  const draft = newImagesDraft;
+  const dropped = new Promise<void>((resolve) => (newImagesDropped = resolve));
   state.setupPending.add('ticket-images');
   setSetupStatus('ticket-status', { level: 'pending', text: 'Reading the pasted images…' });
   renderSetup();
-  while (newImagesReading > 0) {
-    await newImagesQueue;
+  while (newImagesReading > 0 && draft === newImagesDraft) {
+    await Promise.race([newImagesQueue, dropped]);
   }
   state.setupPending.delete('ticket-images');
   renderSetup();
+  if (draft !== newImagesDraft) return true;
   if (newImagesRefused.length > 0) {
     setSetupStatus('ticket-status', { level: 'error', text: `Not added: ${newImagesRefused.join('; ')}.` });
     newImagesRefused = [];
@@ -1313,7 +1330,7 @@ function onFormDrop(event: DragEvent): void {
   }
 }
 
-// After "Create the ticket": each image in order under the name it showed. A failed upload leaves
+// After a create of New ticket: each image in order under the name it showed. A failed upload leaves
 // the ticket created; what failed and why is returned for the form to say.
 // The images Create was pressed with (Fix 4), each with the name it showed then; the form keeps
 // them in place, × off, until they are uploaded or the create is refused.
@@ -1336,8 +1353,9 @@ function releaseNewImages(): void {
   renderNewImages();
 }
 
-// images: snapshotNewImages's list, taken before the ticket was created.
-async function uploadNewImages(key: string, images: SentImage[]): Promise<{ count: number; failed: string[]; sent: NewImage[] }> {
+// images: snapshotNewImages's list, taken before the ticket was created; once all went up (or
+// failed), their previews are released and they leave the form (one pasted meanwhile stays).
+async function uploadNewImages(key: string, images: SentImage[]): Promise<{ count: number; failed: string[] }> {
   const failed: string[] = [];
   for (const image of images) {
     try {
@@ -1346,5 +1364,7 @@ async function uploadNewImages(key: string, images: SentImage[]): Promise<{ coun
       failed.push(`${image.name} (${refusalText(error)})`);
     }
   }
-  return { count: images.length, failed, sent: images.map((entry) => entry.image) };
+  images.forEach((entry) => URL.revokeObjectURL(entry.image.url));
+  state.newImages = state.newImages.filter((image) => !images.some((entry) => entry.image === image));
+  return { count: images.length, failed };
 }

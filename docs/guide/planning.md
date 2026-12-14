@@ -98,21 +98,32 @@ Then, for every ticket:
 
 1. Start the factory with `npm start` (`sf up`): it runs the tunnel too. Its lines start with
    `tunnel | `.
-2. On the dashboard press **New ticket**: the workspace (`my-app`; the form starts on the one you
-   last created a ticket in), the ticket key (`APP-12`), a one-line title, and what you want in
-   your own words; paste screenshots into the form if they help (Ctrl+V, or drop the files). In a
-   workspace whose `issue_import` is on ([Configuration](configuration.md)), you may type only the
-   issue key and press **Fill from the issue**: the factory reads the issue from Jira through
-   Claude Code and your Atlassian allowlist hook (up to two minutes) and fills an empty title and
-   the request with the issue's title, its description and the comments that matter, marked as the
-   issue's own text. The issue's images are listed in the request by name with their links: paste
-   them into the form yourself. Read what was filled, then create the ticket. A key your hook or
-   the workspace does not allow is refused with the reason. The Context owner is "ChatGPT, in the
-   browser" (for Claude Code, see section 2). The short way: press **Create & plan**. It creates
-   the ticket (step 3) and does step 4 for you: a new tab opens the ChatGPT conversation with the
-   first message filled in, and the dashboard shows the ticket's page. (When the message is too
-   long for a link, or the browser blocks the tab, the dashboard says so: open the conversation on
-   the ticket's page, as in step 4.) The long way: press *Create the ticket*, then steps 3 and 4.
+2. On the dashboard press **New ticket**: its page opens, the form on the left and **What happens
+   next** on the right (who checks the plan, the queue, the build and the landing, as the
+   workspace's workflow sets them). Choose the workspace (`my-app`; the form starts on the one you
+   last created a ticket in). **Key** is the ticket's key (`APP-12`), required: the factory fills
+   in "The next free key." of the workspace, and a key you type stays. A key any Task file, archived
+   Task file or job of the workspace still holds is refused under the key ("APP-12 exists: choose
+   another key."), and your draft stays. Then a one-line **Title**; **What you want** in your words
+   is optional and opens the conversation. Paste screenshots anywhere in the form if they help
+   (Ctrl+V), drop them, or press **Choose files**: PNG, JPEG, WebP or GIF, up to 5 MB each, 10 at
+   most. In a workspace whose `issue_import` is on ([Configuration](configuration.md)), the form
+   shows **Jira issue** too: a typed issue is the ticket's key (Key hides), and clearing it shows an
+   empty, required Key. **Fill from Jira** reads the issue through Claude Code and your Atlassian
+   allowlist hook ("Reading the issue…", up to two minutes): an empty title gets the issue's title,
+   and the issue's description and the comments that matter go after your words, marked as the
+   issue's own text, with its Jira estimate for the create. The issue's images are listed by name
+   with their links: paste them into the form yourself. An issue your hook or the workspace does not
+   allow is refused with the reason. **Who plans it**: ChatGPT (in your browser) or Claude (a
+   planner session on the factory, see section 2). **Create and plan** (Ctrl+Enter) creates the
+   ticket (step 3) and does step 4 for you: a new tab opens the ChatGPT conversation with the first
+   message filled in, and the dashboard shows the ticket's page once it is listed. (When the message
+   is too long for a link, or the browser blocks the tab, the dashboard says so: open the
+   conversation on the ticket's page, as in step 4.) **Create only** saves the ticket and goes back
+   where you came from: then steps 3 and 4. **Cancel** goes back too; leaving the page with a draft
+   asks "Discard this ticket?" first. In a workspace whose plans are Jira issues ("A Jira issue as
+   the plan", section 3) the form asks only for the Jira issue: **Create and check** saves the issue
+   as the plan, starts its check, and opens its page.
 3. The factory writes a **skeleton**: `.software-factory/APP-12.md` with the front matter
    (`ticket`, `title`, `base`: the branch `origin/HEAD` points at, else `main`), a heading and
    `## Status: waiting for the Context owner`. Your words are kept apart (in the state directory)

@@ -439,12 +439,16 @@ async function recordWrite(record: RecordWrite | undefined, sha256: string): Pro
 // Jira plan, src/setup-ticket.ts): the text is the factory's Jira plan (src/jira-plan.ts
 // checkFactoryPlan, over the saved plan of the same source), and one equal to the saved file is not
 // written nor recorded (status unchanged). Every other write passes the Jira guard (guardJiraWrite).
+// refuseIf (both Create paths, src/setup-ticket-keys.ts refuseTakenKey): run under the ticket's Task
+// write lock before every other check; what it throws refuses the write. It must not take that lock
+// again (the lock is not reentrant).
 export interface WriteTaskOptions {
   expectedSha256?: string;
   record?: RecordWrite;
   preserveFrontMatter?: boolean;
   createOnly?: boolean;
   refreshJira?: boolean;
+  refuseIf?: () => Promise<void>;
 }
 
 // The incoming text with its leading front matter replaced by the saved text's, byte for byte (from
@@ -494,9 +498,10 @@ export async function writeTaskSerialized(workspace: Workspace, ticket: string, 
 }
 
 async function writeTaskLocked(workspace: Workspace, ticket: string, content: string, jobs: JobStore, options: WriteTaskOptions): Promise<{ result: WriteTaskResult; text: string }> {
-  // The text written first (a missing file is created as given), so every check below is the
+  // The caller's refuseIf before anything else. Then the text written (a missing file is created as given), so every check below is the
   // written text's: an incoming text is never refused for comments the rewrite removes. A Jira
   // plan's managed data is guarded before carriedEstimate, which applies to planner Tasks alone.
+  await options.refuseIf?.();
   const saved = await readTaskOrMissing(workspace, ticket);
   if (options.createOnly === true && saved !== undefined) {
     throw new FactoryError('ticket_exists', `${TASK_DIR}/${ticket}.md already exists in workspace "${workspace.name}"; the ticket is listed below.`);

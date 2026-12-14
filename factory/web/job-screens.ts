@@ -1449,9 +1449,10 @@ function mrAction(a: string | undefined): void {
   }
 }
 
-// Leaving the page with an unsaved MR text asks first (the browser's "leave the page?").
+// Leaving the page with an unsaved MR text, or with a draft on the New ticket page
+// (planning-source.js ntDirty), asks first (the browser's "leave the page?").
 function onBeforeUnload(event: BeforeUnloadEvent): void {
-  if ([...MR.values()].some((m) => mrDirty(m))) {
+  if ([...MR.values()].some((m) => mrDirty(m)) || ntDirty()) {
     event.preventDefault?.();
     event.returnValue = '';
   }

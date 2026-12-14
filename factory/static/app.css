@@ -749,39 +749,39 @@ pre.raw.doc .heading { font-weight: 700; }
    scoped under its element so it cannot change the board or the prototype's rules. Where a
    prototype rule of the same name reaches in (.btn, .confirm, .files), the scoped rule sets its own
    look. */
-:is(#drawer, #ticket-confirm) :is(h2, h3, h4) { margin: 0; font-weight: 600; line-height: 1.3; }
-:is(#drawer, #ticket-confirm) h2 { font-size: 20px; }
-:is(#drawer, #ticket-confirm) :is(h3, h4) { font-size: 14px; }
-:is(#drawer, #ticket-confirm) p { margin: 0; }
-#drawer .hint { font-size: 13px; color: var(--muted); overflow-wrap: anywhere; }
-#drawer .hint:empty { display: none; }
+:is(#drawer, #ticket-confirm, #nt-discard, #new-ticket) :is(h2, h3, h4) { margin: 0; font-weight: 600; line-height: 1.3; }
+:is(#drawer, #ticket-confirm, #nt-discard, #new-ticket) h2 { font-size: 20px; }
+:is(#drawer, #ticket-confirm, #nt-discard, #new-ticket) :is(h3, h4) { font-size: 14px; }
+:is(#drawer, #ticket-confirm, #nt-discard, #new-ticket) p { margin: 0; }
+:is(#drawer, #new-ticket) .hint { font-size: 13px; color: var(--muted); overflow-wrap: anywhere; }
+:is(#drawer, #new-ticket) .hint:empty { display: none; }
 #drawer .mono { font-family: var(--mono); }
 
 #job > .copy-fallback { width: 100%; font: 12.5px/1.45 var(--mono); }
 #drawer .section-title { display: block; margin: 0 0 8px; font-size: 13px; font-weight: 600; letter-spacing: 0.02em; text-transform: uppercase; color: var(--muted); }
 
 /* Controls: one height, one shape. */
-:is(#drawer, #ticket-confirm) .btn { display: inline-flex; align-items: center; justify-content: center; gap: 6px; height: var(--control); padding: 0 14px; border: 1px solid var(--border-strong); border-radius: var(--radius-sm); background: var(--panel); color: inherit; font: inherit; font-weight: 500; line-height: 1; cursor: pointer; text-decoration: none; white-space: nowrap; }
-:is(#drawer, #ticket-confirm) .btn:hover { background: var(--panel-2); }
-:is(#drawer, #ticket-confirm) .btn:disabled { opacity: 0.45; cursor: default; }
-:is(#drawer, #ticket-confirm) .btn:disabled:hover { background: var(--panel); }
-:is(#drawer, #ticket-confirm) .btn-primary { background: var(--accent); border-color: var(--accent); color: var(--accent-fg); }
-:is(#drawer, #ticket-confirm) .btn-primary:hover { filter: brightness(1.08); background: var(--accent); }
-:is(#drawer, #ticket-confirm) .btn-primary:disabled:hover { background: var(--accent); filter: none; }
-:is(#drawer, #ticket-confirm) .btn-danger { background: var(--del); border-color: var(--del); color: #fff; }
-:is(#drawer, #ticket-confirm) .btn-danger:hover { filter: brightness(1.08); background: var(--del); }
+:is(#drawer, #ticket-confirm, #nt-discard, #new-ticket) .btn { display: inline-flex; align-items: center; justify-content: center; gap: 6px; height: var(--control); padding: 0 14px; border: 1px solid var(--border-strong); border-radius: var(--radius-sm); background: var(--panel); color: inherit; font: inherit; font-weight: 500; line-height: 1; cursor: pointer; text-decoration: none; white-space: nowrap; }
+:is(#drawer, #ticket-confirm, #nt-discard, #new-ticket) .btn:hover { background: var(--panel-2); }
+:is(#drawer, #ticket-confirm, #nt-discard, #new-ticket) .btn:disabled { opacity: 0.45; cursor: default; }
+:is(#drawer, #ticket-confirm, #nt-discard, #new-ticket) .btn:disabled:hover { background: var(--panel); }
+:is(#drawer, #ticket-confirm, #nt-discard, #new-ticket) .btn-primary { background: var(--accent); border-color: var(--accent); color: var(--accent-fg); }
+:is(#drawer, #ticket-confirm, #nt-discard, #new-ticket) .btn-primary:hover { filter: brightness(1.08); background: var(--accent); }
+:is(#drawer, #ticket-confirm, #nt-discard, #new-ticket) .btn-primary:disabled:hover { background: var(--accent); filter: none; }
+:is(#drawer, #ticket-confirm, #nt-discard, #new-ticket) .btn-danger { background: var(--del); border-color: var(--del); color: #fff; }
+:is(#drawer, #ticket-confirm, #nt-discard, #new-ticket) .btn-danger:hover { filter: brightness(1.08); background: var(--del); }
 #drawer .btn-sm { height: 28px; padding: 0 10px; font-size: 13px; }
 #drawer .btn-ghost-danger { color: var(--del); }
-:is(#drawer, #ticket-confirm) .row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
-#drawer :is(input[type="text"], select, textarea) { width: 100%; min-height: var(--control); padding: 6px 10px; border: 1px solid var(--border-strong); border-radius: var(--radius-sm); background: var(--panel); color: inherit; font: inherit; }
-#drawer textarea { resize: vertical; line-height: 1.45; }
-:is(#drawer, #ticket-confirm) :is(input, select, textarea, .btn):focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
-#drawer :is(input, textarea)::placeholder { color: var(--muted); opacity: 0.8; }
+:is(#drawer, #ticket-confirm, #nt-discard, #new-ticket) .row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+:is(#drawer, #new-ticket) :is(input[type="text"], select, textarea) { width: 100%; min-height: var(--control); padding: 6px 10px; border: 1px solid var(--border-strong); border-radius: var(--radius-sm); background: var(--panel); color: inherit; font: inherit; }
+:is(#drawer, #new-ticket) textarea { resize: vertical; line-height: 1.45; }
+:is(#drawer, #ticket-confirm, #nt-discard, #new-ticket) :is(input, select, textarea, .btn):focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+:is(#drawer, #new-ticket) :is(input, textarea)::placeholder { color: var(--muted); opacity: 0.8; }
 
 /* Forms. */
-#drawer .form { display: flex; flex-direction: column; gap: 12px; }
-#drawer .field { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
-#drawer .field label { font-size: 13px; font-weight: 500; }
+:is(#drawer, #new-ticket) .form { display: flex; flex-direction: column; gap: 12px; }
+:is(#drawer, #new-ticket) .field { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+:is(#drawer, #new-ticket) .field label { font-size: 13px; font-weight: 500; }
 #drawer .field-row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 12px; }
 @media (max-width: 560px) {
   #drawer .field-row { grid-template-columns: minmax(0, 1fr); }
@@ -792,18 +792,19 @@ pre.raw.doc .heading { font-weight: 700; }
 #drawer .owner legend { font-size: 13px; font-weight: 500; padding: 0 4px; }
 
 /* Status lines under a form or an action. */
-:is(#drawer, #composer) .status { padding: 8px 12px; border-radius: var(--radius-sm); font-size: 13px; white-space: pre-wrap; overflow-wrap: anywhere; }
-:is(#drawer, #composer) .status:empty { display: none; }
-:is(#drawer, #composer) .status.pending { background: var(--selected); }
-:is(#drawer, #composer) .status.ok { background: var(--add-bg); color: var(--add); }
-:is(#drawer, #composer) .status.warn { background: var(--warn-bg); color: var(--warn); }
-:is(#drawer, #composer) .status.error { background: var(--del-bg); color: var(--del); }
+:is(#drawer, #composer, #new-ticket) .status { padding: 8px 12px; border-radius: var(--radius-sm); font-size: 13px; white-space: pre-wrap; overflow-wrap: anywhere; }
+:is(#drawer, #composer, #new-ticket) .status:empty { display: none; }
+:is(#drawer, #composer, #new-ticket) .status.pending { background: var(--selected); }
+:is(#drawer, #composer, #new-ticket) .status.ok { background: var(--add-bg); color: var(--add); }
+:is(#drawer, #composer, #new-ticket) .status.warn { background: var(--warn-bg); color: var(--warn); }
+:is(#drawer, #composer, #new-ticket) .status.error { background: var(--del-bg); color: var(--del); }
 
 /* Confirmations: a boxed dialog in place; the Start or Delete one of a Queue card above the page.
    align-items, flex-wrap, font-size and color undo the prototype's .confirm (the composer's line). */
-#ticket-confirm { padding: 12px 14px; border: 1px solid var(--accent); border-radius: var(--radius-sm); background: var(--selected); display: flex; flex-direction: column; gap: 8px; align-items: stretch; flex-wrap: nowrap; font-size: inherit; color: var(--fg); }
-#ticket-confirm p { overflow-wrap: anywhere; }
-#ticket-confirm { position: fixed; top: 20vh; left: 50%; transform: translateX(-50%); width: min(520px, calc(100vw - 32px)); z-index: 80; box-shadow: 0 8px 32px rgba(16, 24, 40, 0.25); background: var(--panel); }
+:is(#ticket-confirm, #nt-discard) { padding: 12px 14px; border: 1px solid var(--accent); border-radius: var(--radius-sm); background: var(--selected); display: flex; flex-direction: column; gap: 8px; align-items: stretch; flex-wrap: nowrap; font-size: inherit; color: var(--fg); }
+:is(#ticket-confirm, #nt-discard) p { overflow-wrap: anywhere; }
+:is(#ticket-confirm, #nt-discard)[hidden] { display: none; }
+:is(#ticket-confirm, #nt-discard) { position: fixed; top: 20vh; left: 50%; transform: translateX(-50%); width: min(520px, calc(100vw - 32px)); z-index: 80; box-shadow: 0 8px 32px rgba(16, 24, 40, 0.25); background: var(--panel); }
 
 /* The setup panels of the drawer. */
 #drawer .cards { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
@@ -1363,7 +1364,7 @@ textarea.wl-input { resize: vertical; min-height: 28px; }
 }
 /* A phone or a device without hover: 44 px targets, 16 px fields, the reasons line. */
 @media (max-width: 767px), (hover: none) {
-  .btn, .btn.small, :is(#drawer, #ticket-confirm) .btn { min-height: 44px; min-width: 44px; height: auto; white-space: normal; max-width: 100%; }
+  .btn, .btn.small, :is(#drawer, #ticket-confirm, #nt-discard, #new-ticket) .btn { min-height: 44px; min-width: 44px; height: auto; white-space: normal; max-width: 100%; }
   .switch button, .seg2 button { display: inline-flex; align-items: center; min-height: 44px; }
   .stepper button { width: 44px; line-height: 44px; }
   .grphead, .qsum, .trow, :is(.handover, .ready) .ho-item, .navmenu [role="menuitem"] { min-height: 44px; }
@@ -1448,3 +1449,50 @@ textarea.wl-input { resize: vertical; min-height: 28px; }
 .rules legend { margin-bottom: 6px; }
 .rules label { display: flex; gap: 8px; align-items: baseline; cursor: pointer; }
 @media (max-width: 560px) { .hpanel { position: fixed; top: 56px; left: 16px; right: 16px; width: auto; max-height: calc(100vh - 72px); } }
+
+/* New ticket (planning-source.js): a full page under the top bar, up to 1072 px wide; the form in
+   a panel on the left, What happens next beside it (under it below 900 px), Cancel at the top
+   right. Who plans it is two cards, the chosen one outlined; the rail numbers each step in its
+   actor's colour (.wp-a-* tokens), the user's own steps ringed. */
+#new-ticket { position: fixed; inset: 0; overflow-y: auto; background: var(--bg); z-index: 6; padding-top: env(safe-area-inset-top, 0px); padding-bottom: calc(56px + env(safe-area-inset-bottom, 0px)); }
+#new-ticket[hidden] { display: none; }
+.nt-wrap { max-width: 1072px; margin: 0 auto; padding: 20px 16px 32px; display: grid; gap: 16px; min-width: 0; }
+.nt-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
+#new-ticket .nt-head h2 { font-size: 20px; }
+.nt-lede { margin: 2px 0 0; color: var(--muted); font-size: 14px; }
+.nt-body { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 340px); gap: 20px; align-items: start; }
+.nt-form, .nt-next { background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius); padding: 18px 20px; min-width: 0; }
+.nt-row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 12px 16px; }
+.nt-inline { display: flex; gap: 8px; min-width: 0; }
+.nt-inline input { flex: 1 1 auto; min-width: 0; }
+.nt-err { margin: 0; color: var(--del); font-size: 13px; overflow-wrap: anywhere; }
+.nt-err[hidden] { display: none; }
+#new-ticket [aria-invalid="true"] { border-color: var(--del); }
+.nt-label { font-size: 13px; font-weight: 500; }
+.nt-opt { color: var(--muted); font-weight: 400; }
+.nt-drop { display: flex; align-items: center; gap: 12px; text-align: left; padding: 12px 14px; }
+.nt-drop-text { flex: 1 1 auto; display: grid; gap: 2px; min-width: 0; color: var(--muted); }
+.nt-drop-text b { color: var(--fg); }
+.nt-planner { margin: 0; padding: 0; border: 0; display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 10px; min-width: 0; }
+.nt-planner legend { font-size: 13px; font-weight: 600; padding: 0; margin-bottom: 6px; }
+.nt-choice { display: flex; gap: 10px; align-items: flex-start; padding: 10px 12px; border: 1px solid var(--border-strong); border-radius: var(--radius-sm); cursor: pointer; min-width: 0; }
+.nt-choice:has(input:checked) { border-color: var(--accent); background: var(--selected); box-shadow: inset 0 0 0 1px var(--accent); }
+.nt-choice input { margin-top: 3px; }
+.nt-choice > span { display: grid; gap: 2px; min-width: 0; }
+.nt-choice > span > span { color: var(--muted); font-size: 13px; }
+.nt-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding-top: 12px; border-top: 1px solid var(--border); }
+.nt-kbd { margin-left: auto; color: var(--muted); font-size: 12.5px; }
+.nt-next { display: grid; gap: 10px; font-size: 13px; }
+#new-ticket .nt-next h3 { font-size: 15px; }
+.nt-rail { list-style: none; margin: 0; padding: 0; display: grid; gap: 14px; position: relative; }
+.nt-rail::before { content: ""; position: absolute; left: 10px; top: 10px; bottom: 10px; width: 2px; background: var(--border); }
+.nt-step { display: grid; grid-template-columns: 22px minmax(0, 1fr); gap: 10px; align-items: start; position: relative; }
+.nt-num { width: 22px; height: 22px; border-radius: 50%; display: grid; place-items: center; background: var(--wp-c); color: var(--panel); font: 700 11px var(--sans); }
+.nt-step.you .nt-num { background: var(--panel); color: var(--wp-c); box-shadow: inset 0 0 0 2px var(--wp-c); }
+.nt-step-body { display: grid; gap: 3px; min-width: 0; }
+.nt-step-body p { color: var(--muted); overflow-wrap: anywhere; }
+.nt-tags { display: flex; flex-wrap: wrap; gap: 4px; }
+.nt-links { padding-top: 10px; border-top: 1px solid var(--border); color: var(--muted); }
+#new-ticket .linkbtn { border: 0; padding: 0; background: none; color: var(--accent); font: inherit; text-decoration: underline; cursor: pointer; }
+@media (max-width: 899px) { .nt-body { grid-template-columns: minmax(0, 1fr); } }
+@media (max-width: 560px) { .nt-row, .nt-planner { grid-template-columns: minmax(0, 1fr); } .nt-drop { flex-wrap: wrap; } }

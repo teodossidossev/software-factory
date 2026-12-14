@@ -27,7 +27,9 @@ function detail(ticket: string) {
   return { job: job(ticket), iterations: [], mr: false, history: [] };
 }
 
-const workspace = (name: string, liveJobs = 0, problem: string | null = null, handoff: 'checkout' | 'off' | null = null): { name: string; path: string; liveJobs: number; problem: string | null; handoff: 'checkout' | 'off' | null; vision?: true } => ({ name, path: `/srv/${name}`, liveJobs, problem, handoff });
+// A workspace row; extra: New ticket's fields and the plan source (absent: none suggested, no Jira, planners plan).
+type NewTicketExtra = { jira_available?: boolean; suggested_key?: string | null; auto_planner?: true; auto_land?: true; planning_source?: 'planner' | 'jira'; planning_problem?: string | null };
+const workspace = (name: string, liveJobs = 0, problem: string | null = null, handoff: 'checkout' | 'off' | null = null, extra: NewTicketExtra = {}): { name: string; path: string; liveJobs: number; problem: string | null; handoff: 'checkout' | 'off' | null; vision?: true } & NewTicketExtra => ({ name, path: `/srv/${name}`, liveJobs, problem, handoff, ...extra });
 
 function ticket(key: string, extra: Record<string, unknown> = {}) {
   const [workspaceName, name] = key.split('/') as [string, string];
@@ -83,7 +85,7 @@ function waitingCard(page: Page, key: string): FakeElement | undefined {
   return page.$('list-waiting').querySelectorAll('.card').find((card) => card.dataset.ticket === key);
 }
 
-test('setup client: Workspaces and New ticket open in the drawer from the header; the lists, the forms and the board hint follow the stream', async () => {
+test('setup client: Workspaces opens in the drawer and New ticket as its page from the header; the lists, the forms and the board hint follow the stream', async () => {
   const empty = await openPage([], [], []);
   assert.equal(empty.$('drawer').hidden, true);
   assert.equal(empty.$('board-hint').textContent, 'No workspace yet: Settings adds the local checkout of a repository to work in.');
@@ -92,7 +94,8 @@ test('setup client: Workspaces and New ticket open in the drawer from the header
   // Settings: the Workspaces drawer shows its panel only, with the links to Workflow and Skills.
   empty.$('open-settings').click();
   assert.deepEqual([empty.$('drawer').hidden, empty.$('scrim').hidden, empty.$('drawer-kicker').textContent, empty.$('drawer-title').textContent], [false, false, 'Settings', 'Workspaces']);
-  assert.deepEqual(['workspaces-panel', 'ticket-panel', 'task-panel'].map((id) => empty.$(id).hidden), [false, true, true]);
+  assert.deepEqual(['workspaces-panel', 'task-panel'].map((id) => empty.$(id).hidden), [false, true]);
+  assert.equal(empty.document.querySelectorAll('#ticket-panel').length, 0);
   assert.deepEqual(['open-workflow', 'open-skills'].map((id) => empty.$(id).closest('#workspaces-panel') !== null), [true, true]);
   assert.equal(empty.document.querySelectorAll('#archived-panel').length, 0);
   assert.equal(empty.$('no-workspaces').hidden, false);
@@ -103,13 +106,15 @@ test('setup client: Workspaces and New ticket open in the drawer from the header
   stream.emit('workspaces', { workspaces: [workspace('app')] });
   assert.equal(empty.$('no-workspaces').hidden, true);
   assert.equal(empty.$('board-hint').textContent, 'No ticket yet: New ticket writes one, and its conversation plans it.');
+  // New ticket closes the drawer and opens its page.
   empty.$('open-new-ticket').click();
-  assert.deepEqual(['workspaces-panel', 'ticket-panel'].map((id) => empty.$(id).hidden), [true, false]);
-  assert.equal(empty.$('drawer-title').textContent, 'New ticket');
+  assert.deepEqual([empty.$('drawer').hidden, empty.$('new-ticket').hidden, empty.location.hash], [true, false, '#new-ticket']);
   assert.equal(empty.$('ticket-create').disabled, false);
   assert.deepEqual(empty.$('ticket-workspace').children.map((option) => (option as FakeElement).value), ['app']);
   assert.equal(empty.$('ticket-workspace').value, 'app');
+  empty.$('nt-cancel').click();
   // Close, the scrim and Escape close the drawer.
+  empty.$('open-settings').click();
   empty.$('drawer-close').click();
   assert.deepEqual([empty.$('drawer').hidden, empty.$('scrim').hidden], [true, true]);
   empty.$('open-settings').click();
@@ -357,66 +362,282 @@ test('setup client: a workspace with a vision has a Vision ↗ link before Edit,
   assert.equal(link(items(page, 'workspace-list')[0]!), undefined);
 });
 
-test('setup client: the new-ticket form posts the exact fields, clears on success, keeps them on a refusal', async () => {
-  const page = await openPage([], [workspace('app'), workspace('web')], []);
-  page.$('ticket-form').dispatch('submit');
+test('setup client: New ticket checks the key and the title before anything is sent, focusing the first invalid field; Create only posts the exact fields once, a blank request included; a taken key says so under the key and keeps the draft; created, the page goes back where it came from', async () => {
+  const page = await openPage([], [workspace('app', 0, null, null, { suggested_key: 'APP-4' }), workspace('web', 0, null, null, { suggested_key: null })], []);
+  page.$('open-new-ticket').click();
+  // The page: one title and its lede, Cancel, Who plans it with ChatGPT chosen.
+  assert.deepEqual([page.$('nt-title').textContent, page.$('new-ticket').querySelector('.nt-lede')!.textContent], ['New ticket', 'Say what you want. A planner talks it through with you and writes the plan.']);
+  assert.deepEqual([page.$('ticket-title').getAttribute('placeholder'), page.$('ticket-plan').textContent, page.$('ticket-create').textContent, page.$('ticket-check').hidden], ['What changes, in one line…', 'Create and plan', 'Create only', true]);
+  assert.deepEqual([page.$('owner-chatgpt').checked, page.$('owner-claude').checked, page.$('owner-claude').value], [true, false, 'claude_code']);
+  assert.equal(page.$('ticket-actions-hint').textContent, 'Create and plan opens ChatGPT in a new tab. Create only saves the ticket; you plan it later from its page.');
+  assert.equal(page.document.activeElement, page.$('ticket-title'));
+  // The key: the workspace's suggestion, said so; another workspace without one leaves it empty and required.
+  assert.deepEqual([page.$('ticket-key').value, page.$('ticket-key-hint').hidden, page.$('ticket-key-hint').textContent, page.$('ticket-key-field').hidden, page.$('ticket-issue-field').hidden], ['APP-4', false, 'The next free key.', false, true]);
+  page.$('ticket-workspace').value = 'web';
+  page.$('ticket-workspace').dispatch('change');
+  assert.deepEqual([page.$('ticket-key').value, page.$('ticket-key-hint').hidden, page.$('ticket-key').getAttribute('required')], ['', true, '']);
+  // Nothing filled: no POST; the key says what it needs, the title too, and the key has the focus.
+  page.$('ticket-create').click();
   await page.flush();
   assert.equal(posts(page).length, 0);
-  assert.match(page.$('ticket-status').textContent, /all needed/);
-  // The Context owner: ChatGPT by default, Claude Code a real choice.
-  assert.deepEqual([page.$('owner-chatgpt').checked, page.$('owner-claude').checked, page.$('owner-claude').disabled, page.$('owner-claude').value], [true, false, false, 'claude_code']);
-  page.$('ticket-workspace').value = 'web';
+  assert.deepEqual([page.$('ticket-key-error').textContent, page.$('ticket-key-error').hidden, page.$('ticket-key').getAttribute('aria-invalid')], ['Add a key: the ticket\'s name, such as ABC-123.', false, 'true']);
+  assert.deepEqual([page.$('ticket-title-error').textContent, page.document.activeElement], ['Add a title: one line that says what changes.', page.$('ticket-key')]);
+  // A key alone: the title is the first invalid field; a key the factory cannot take is one too.
+  page.$('ticket-key').value = ' W-7 ';
+  page.$('ticket-key').dispatch('input');
+  assert.equal(page.$('ticket-key-error').hidden, true);
+  page.$('ticket-create').click();
+  await page.flush();
+  assert.deepEqual([posts(page).length, page.document.activeElement, page.$('ticket-status').textContent], [0, page.$('ticket-title'), 'Add a title: one line that says what changes.']);
+  page.$('ticket-key').value = '../W-7';
+  page.$('ticket-title').value = 'Seven';
+  page.$('ticket-create').click();
+  await page.flush();
+  assert.deepEqual([posts(page).length, page.document.activeElement, page.$('ticket-key-error').textContent], [0, page.$('ticket-key'), 'A key is 1 to 64 letters, digits, ".", "_" or "-", starting with a letter or a digit.']);
+  // The words are optional: a blank request is sent as it is; a second click sends nothing more.
   page.$('ticket-key').value = ' W-7 ';
   page.$('ticket-title').value = ' Seven ';
-  const request = 'Make it so.\n\nWith "quotes" — ünïcödé 🚀 ';
-  page.$('ticket-request').value = request;
-  page.$('ticket-form').dispatch('submit');
-  page.$('ticket-form').dispatch('submit');
+  page.$('ticket-request').value = '';
+  page.$('ticket-create').click();
+  page.$('ticket-create').click();
+  page.key('Enter', { ctrlKey: true });
   await page.flush();
   assert.equal(posts(page).length, 1);
-  assert.deepEqual([posts(page)[0]!.path, JSON.parse(posts(page)[0]!.body!)], ['api/tickets', { workspace: 'web', ticket: 'W-7', title: 'Seven', request, owner: 'chatgpt', planning_source: 'planner' }]);
-  assert.equal(page.$('ticket-create').disabled, true);
-  posts(page)[0]!.respond(409, { ok: false, error: { code: 'ticket_exists', message: '.software-factory/W-7.md already exists in workspace "web"; the ticket is listed below.' } });
+  assert.deepEqual([posts(page)[0]!.path, JSON.parse(posts(page)[0]!.body!)], ['api/tickets', { workspace: 'web', ticket: 'W-7', title: 'Seven', request: '', owner: 'chatgpt', planning_source: 'planner' }]);
+  assert.deepEqual([page.$('ticket-create').disabled, page.$('ticket-plan').disabled, page.$('ticket-status').textContent], [true, true, 'Creating the ticket…']);
+  // Taken meanwhile: the message under the key, which gets the focus; the draft stays.
+  posts(page)[0]!.respond(409, { ok: false, error: { code: 'ticket_exists', message: 'W-7 exists: choose another key.' } });
   await page.flush();
-  assert.equal(page.$('ticket-status').textContent, 'ticket_exists: .software-factory/W-7.md already exists in workspace "web"; the ticket is listed below.');
-  assert.equal(page.$('ticket-create').disabled, false);
-  assert.equal(page.$('ticket-request').value, request);
-  // Created (SF-066): the dialog closes, the message goes to the toast, and the new ticket's card is
-  // scrolled to and highlighted once the stream lists it; nothing else opens.
-  page.$('open-new-ticket').click();
-  assert.equal(page.$('drawer').hidden, false);
-  page.$('ticket-form').dispatch('submit');
+  assert.deepEqual([page.$('ticket-key-error').textContent, page.$('ticket-status').textContent, page.document.activeElement], ['W-7 exists: choose another key.', 'Not created: W-7 exists: choose another key.', page.$('ticket-key')]);
+  assert.deepEqual([page.$('ticket-key').value, page.$('ticket-title').value, page.$('ticket-create').disabled, page.location.hash], [' W-7 ', ' Seven ', false, '#new-ticket']);
+  // Another refusal says its code in the status line.
+  const request = 'Make it so.\n\nWith "quotes" — ünïcödé 🚀 ';
+  page.$('ticket-request').value = request;
+  page.$('ticket-create').click();
   await page.flush();
-  posts(page)[1]!.respond(200, { ok: true, result: { workspace: 'web', ticket: 'W-7', path: '.software-factory/W-7.md', base: 'develop' } });
+  assert.deepEqual(JSON.parse(posts(page)[1]!.body!).request, request);
+  posts(page)[1]!.respond(400, { ok: false, error: { code: 'invalid_content', message: 'The title must be one line of 1 to 200 characters.' } });
   await page.flush();
-  assert.equal(page.$('drawer').hidden, true);
-  assert.equal(page.$('ticket-status').textContent, '');
-  assert.equal(page.$('toast-text').textContent, 'Ticket created: .software-factory/W-7.md in web (base develop), an empty skeleton in the Queue. Next: a click on its card opens the conversation; your words are its first message.');
+  assert.equal(page.$('ticket-status').textContent, 'invalid_content: The title must be one line of 1 to 200 characters.');
+  // Created: the toast says so, the form is cleared, and the page goes back to the board it came
+  // from, where the new ticket's card is highlighted once the stream lists it.
+  page.$('ticket-create').click();
+  await page.flush();
+  posts(page)[2]!.respond(200, { ok: true, result: { workspace: 'web', ticket: 'W-7', path: '.software-factory/W-7.md', base: 'develop' } });
+  await page.flush();
+  assert.deepEqual([page.$('new-ticket').hidden, page.location.hash, page.$('ticket-status').textContent], [true, '#board', '']);
+  assert.equal(page.$('toast-text').textContent, 'Ticket created: .software-factory/W-7.md in web (base develop). Plan it from its page.');
   assert.deepEqual([page.$('ticket-key').value, page.$('ticket-title').value, page.$('ticket-request').value, page.$('ticket-workspace').value], ['', '', '', 'web']);
   page.streams.at(-1)!.emit('tickets', { tickets: [ticket('web/W-7')], archived: [] });
-  // The new ticket is a draft: its folded Drafts group opens to show it.
   const card = page.$('list-waiting').querySelectorAll('.card').find((item) => item.dataset.ticket === 'web/W-7')!;
   assert.deepEqual([card.classList.contains('hl'), card.scrolledIntoView, page.document.activeElement === card], [true, 1, true]);
-  assert.equal(page.location.hash, '#board');
-  assert.deepEqual(page.requests.filter((request) => request.path.startsWith('http')), []);
-  // Claude Code, in a planner session: the choice goes with the request; Create alone starts no
-  // planner session.
+  assert.deepEqual(page.requests.filter((each) => each.path.startsWith('http')), []);
+  // Claude, in a planner session: the choice goes with the request and the words follow it; Create
+  // only starts no planner session without auto_planner.
   page.$('open-new-ticket').click();
   page.$('owner-chatgpt').checked = false;
   page.$('owner-claude').checked = true;
-  page.$('ticket-key').value = 'W-8';
-  page.$('ticket-title').value = 'Eight';
-  page.$('ticket-request').value = 'Prototype it.';
-  page.$('ticket-form').dispatch('submit');
+  page.$('owner-claude').dispatch('change');
+  assert.equal(page.$('ticket-actions-hint').textContent, 'Create and plan starts a Claude planner session and opens the ticket\'s page. Create only saves the ticket; you plan it later from its page.');
+  fill(page, 'W-8');
+  page.$('ticket-create').click();
   await page.flush();
-  assert.deepEqual(JSON.parse(posts(page)[2]!.body!), { workspace: 'web', ticket: 'W-8', title: 'Eight', request: 'Prototype it.', owner: 'claude_code', planning_source: 'planner' });
-  posts(page)[2]!.respond(200, created('web', 'W-8'));
+  assert.deepEqual(JSON.parse(posts(page)[3]!.body!), { workspace: 'web', ticket: 'W-8', title: 'Ticket W-8', request: 'Make it so.', owner: 'claude_code', planning_source: 'planner' });
+  posts(page)[3]!.respond(200, created('web', 'W-8'));
   await page.flush();
-  assert.equal(posts(page).length, 3);
+  assert.equal(posts(page).length, 4);
 });
 
-test('setup client (SF-311-3): Fill from the issue posts the key once, keeps Create off meanwhile, fills an empty title and the request after the typed words; a refusal changes no field', async () => {
-  const page = await openPage([], [workspace('app'), workspace('web')], []);
+test('setup client: #new-ticket opens the page directly and Cancel goes to the first view; with a draft, Back or Forward, the page select, Settings and a reload ask first; Keep editing puts the page\'s entry back, Discard follows the route asked for', async () => {
+  // Direct entry (the page loaded at #new-ticket): the page, and Cancel of a clean form goes to the first view (the Home).
+  const direct = await loadPage(STATIC_DIR, (path) => (path === 'api/jobs' ? { jobs: [] } : undefined));
+  direct.location.hash = '#new-ticket';
+  direct.document.dispatch('DOMContentLoaded');
+  await direct.flush();
+  direct.streams.at(-1)!.emit('workspaces', { workspaces: [workspace('app', 0, null, null, { suggested_key: 'APP-1' })] });
+  direct.streams.at(-1)!.emit('tickets', { tickets: [] });
+  await direct.flush();
+  assert.deepEqual([direct.$('new-ticket').hidden, direct.$('ticket-key').value, direct.location.hash], [false, 'APP-1', '#new-ticket']);
+  direct.$('nt-cancel').click();
+  assert.deepEqual([direct.location.hash, direct.$('home').hidden, direct.$('new-ticket').hidden], ['#home', false, true]);
+
+  const page = await openPage([], [workspace('app', 0, null, null, { suggested_key: 'APP-1' })], []);
+  const hashTo = async (hash: string): Promise<void> => {
+    page.location.hash = hash;
+    page.window.dispatch('hashchange');
+    await page.flush();
+  };
+  // Reached by its hash from the filtered board: Cancel goes back there.
+  page.$('workspace-filter').value = 'app';
+  page.$('workspace-filter').dispatch('change');
+  assert.equal(page.location.hash, '#board?ws=app');
+  await hashTo('#new-ticket');
+  page.$('nt-cancel').click();
+  assert.deepEqual([page.location.hash, page.$('new-ticket').hidden, page.$('workspace-filter').value], ['#board?ws=app', true, 'app']);
+  // Reached by its hash or by Back or Forward from another page: Cancel goes back to that page, not the first view.
+  for (const from of ['#goals', '#workflow']) {
+    await hashTo(from);
+    await hashTo('#new-ticket');
+    page.$('nt-cancel').click();
+    assert.deepEqual([page.location.hash, page.$(from.slice(1)).hidden, page.$('new-ticket').hidden, page.$('home').hidden], [from, false, true, true]);
+  }
+  await hashTo('#board?ws=app');
+  // No draft: Back goes at once, and a reload asks nothing.
+  await hashTo('#new-ticket');
+  assert.equal(page.window.dispatch('beforeunload', {}).returnValue, undefined);
+  await hashTo('#board');
+  assert.deepEqual([page.$('new-ticket').hidden, page.$('nt-discard').hidden], [true, true]);
+  // A draft: a reload asks (the browser's question).
+  await hashTo('#new-ticket');
+  page.$('ticket-title').value = 'Half a thought';
+  page.$('ticket-title').focus();
+  assert.equal(page.window.dispatch('beforeunload', {}).returnValue, '');
+  // Back to the board's entry: held; Keep editing puts the page's entry back and the focus on Title.
+  await hashTo('#board?ws=app');
+  assert.deepEqual([page.$('nt-discard').hidden, page.$('new-ticket').hidden, page.$('board').hidden], [false, false, true]);
+  const pushed = page.pushed.length;
+  page.$('nt-keep').click();
+  assert.deepEqual([page.location.hash, page.pushed.slice(pushed), page.document.activeElement, page.$('ticket-title').value], ['#new-ticket', ['#new-ticket'], page.$('ticket-title'), 'Half a thought']);
+  // Discard: the route asked for (the board with its filter), the draft gone.
+  await hashTo('#board?ws=app');
+  page.$('nt-discard-ok').click();
+  assert.deepEqual([page.location.hash, page.$('board').hidden, page.$('cols').hidden, page.$('workspace-filter').value, page.$('new-ticket').hidden], ['#board?ws=app', false, false, 'app', true]);
+  page.$('open-new-ticket').click();
+  assert.equal(page.$('ticket-title').value, '');
+  // The phone's page select and Settings ask too; Keep editing leaves the select on the page shown.
+  page.$('ticket-request').value = 'Words.';
+  page.$('page-select').value = 'goals';
+  page.$('page-select').dispatch('change');
+  assert.deepEqual([page.$('nt-discard').hidden, page.location.hash, page.$('page-select').value], [false, '#new-ticket', 'board']);
+  page.key('Escape');
+  page.$('open-settings').click();
+  assert.deepEqual([page.$('nt-discard').hidden, page.$('drawer').hidden], [false, true]);
+  page.$('nt-discard-ok').click();
+  assert.deepEqual([page.$('drawer').hidden, page.$('ticket-request').value], [false, '']);
+  // Escape outside the fields is Cancel; with nothing typed it leaves at once.
+  page.$('drawer-close').click();
+  page.document.activeElement = null;
+  page.key('Escape');
+  assert.equal(page.$('new-ticket').hidden, true);
+});
+
+// A browser's history for the page (the fake page's keeps no entries): the entries with their
+// states, the current one, pushState dropping the entries after it, replaceState without a URL
+// keeping the entry's, and go (Back and Forward) firing hashchange afterwards, as a browser does.
+function browserHistory(): { history: object; open(page: Page, hash: string): void; go(step: number): void; hashes(): string[]; index(): number } {
+  const entries: Array<{ hash: string; state: unknown }> = [];
+  let at = 0;
+  let page: Page | null = null;
+  const go = (step: number): void => {
+    at += step;
+    page!.location.hash = entries[at]!.hash;
+    setImmediate(() => page!.window.dispatch('hashchange'));
+  };
+  const history = {
+    get state(): unknown {
+      return entries[at]!.state;
+    },
+    get length(): number {
+      return entries.length;
+    },
+    pushState(state: unknown, _title: string, url: string): void {
+      entries.splice(at + 1, entries.length, { hash: url, state });
+      at += 1;
+      page!.location.hash = url;
+    },
+    replaceState(state: unknown, _title: string, url?: string): void {
+      entries[at] = { hash: url ?? entries[at]!.hash, state };
+      page!.location.hash = entries[at]!.hash;
+    },
+    go,
+  };
+  return {
+    history,
+    open(bound, hash) {
+      page = bound;
+      entries.push({ hash, state: null });
+      bound.location.hash = hash;
+    },
+    go,
+    hashes: () => entries.map((entry) => entry.hash),
+    index: () => at,
+  };
+}
+
+test('setup client: with a draft, Back to the board entry the page loaded at, or to one the search typed into, is held; Keep editing goes forward to the page\'s own entry, the entries after it kept (Fix 7, R9)', async () => {
+  for (const search of ['', 'half']) {
+    const browser = browserHistory();
+    const page = await loadPage(STATIC_DIR, (path) => (path === 'api/jobs' ? { jobs: [] } : undefined), undefined, { history: browser.history });
+    browser.open(page, '#board');
+    page.document.dispatch('DOMContentLoaded');
+    await page.flush();
+    page.streams.at(-1)!.emit('workspaces', { workspaces: [workspace('app', 0, null, null, { suggested_key: 'APP-1' })] });
+    page.streams.at(-1)!.emit('tickets', { tickets: [] });
+    await page.flush();
+    const board = search === '' ? '#board' : `#board?q=${search}`;
+    if (search !== '') {
+      // The search's typing replaces the board's entry.
+      page.$('board-search').value = search;
+      page.$('board-search').dispatch('input');
+    }
+    assert.deepEqual([browser.hashes(), browser.index()], [[board], 0]);
+    // New ticket, Cancel of the clean form (a board entry after the page's), Back to the page, a draft.
+    page.$('open-new-ticket').click();
+    page.$('nt-cancel').click();
+    browser.go(-1);
+    await page.flush();
+    assert.deepEqual([page.$('new-ticket').hidden, page.location.hash], [false, '#new-ticket']);
+    page.$('ticket-title').value = 'Half a thought';
+    assert.deepEqual([browser.hashes(), browser.index()], [[board, '#new-ticket', board], 1]);
+    // Back to the first board entry: held; Keep editing goes forward to the page's entry, no new one.
+    browser.go(-1);
+    await page.flush();
+    assert.deepEqual([page.$('nt-discard').hidden, page.$('new-ticket').hidden, page.location.hash], [false, false, board], search);
+    page.$('nt-keep').click();
+    await page.flush();
+    assert.deepEqual([browser.hashes(), browser.index(), page.location.hash, page.$('nt-discard').hidden, page.$('new-ticket').hidden, page.$('ticket-title').value], [[board, '#new-ticket', board], 1, '#new-ticket', true, false, 'Half a thought'], search);
+    // Forward onto the later board entry: held; Keep editing steps back to the page's entry.
+    browser.go(1);
+    await page.flush();
+    assert.equal(page.$('nt-discard').hidden, false);
+    page.$('nt-keep').click();
+    await page.flush();
+    assert.deepEqual([browser.hashes(), browser.index(), page.location.hash, page.$('ticket-title').value], [[board, '#new-ticket', board], 1, '#new-ticket', 'Half a thought'], search);
+  }
+});
+
+test('setup client: an untouched key follows each workspaces payload, a typed one stays; plain Enter creates nothing, Ctrl+Enter is Create and plan', async () => {
+  const page = await openPage([], [workspace('app', 0, null, null, { suggested_key: 'APP-4' })], []);
+  page.$('open-new-ticket').click();
+  const stream = page.streams.at(-1)!;
+  stream.emit('workspaces', { workspaces: [workspace('app', 0, null, null, { suggested_key: 'APP-5' })] });
+  assert.equal(page.$('ticket-key').value, 'APP-5');
+  page.$('ticket-key').value = 'APP-9';
+  page.$('ticket-key').dispatch('input');
+  assert.equal(page.$('ticket-key-hint').hidden, true);
+  stream.emit('workspaces', { workspaces: [workspace('app', 0, null, null, { suggested_key: 'APP-6' })] });
+  assert.deepEqual([page.$('ticket-key').value, page.$('ticket-key-hint').hidden], ['APP-9', true]);
+  page.$('ticket-title').value = 'Nine';
+  // The form's submit (Enter in a field) is not an action.
+  const submit = page.$('ticket-form').dispatch('submit');
+  await page.flush();
+  assert.deepEqual([submit.defaultPrevented, posts(page).length], [true, 0]);
+  // Ctrl+Enter in a field: Create and plan, the ChatGPT tab opened in the key's own call.
+  page.$('ticket-title').focus();
+  const key = page.key('Enter', { ctrlKey: true });
+  assert.deepEqual([key.defaultPrevented, page.opened.length], [true, 1]);
+  await page.flush();
+  assert.deepEqual(JSON.parse(posts(page)[0]!.body!), { workspace: 'app', ticket: 'APP-9', title: 'Nine', request: '', owner: 'chatgpt', planning_source: 'planner' });
+  posts(page)[0]!.respond(200, created('app', 'APP-9'));
+  await page.flush();
+  // Created: the next untouched key is the payload's again.
+  assert.equal(page.$('ticket-key').value, 'APP-6');
+  stream.emit('workspaces', { workspaces: [workspace('app', 0, null, null, { suggested_key: 'APP-10' })] });
+  assert.equal(page.$('ticket-key').value, 'APP-10');
+});
+
+test('setup client: Fill from Jira posts {} for the typed issue once, says Reading the issue…, keeps the actions off meanwhile, fills an empty title and appends the issue after the typed words; a refusal changes no field', async () => {
+  const page = await openPage([], [workspace('app', 0, null, null, { jira_available: true }), workspace('web', 0, null, null, { jira_available: true, suggested_key: 'WEB-3' })], []);
   const status = (): string => page.$('ticket-status').textContent;
   const fields = (): string[] => [page.$('ticket-title').value, page.$('ticket-request').value];
   const busy = (): boolean[] => [page.$('ticket-fill').disabled, page.$('ticket-create').disabled, page.$('ticket-plan').disabled];
@@ -424,14 +645,20 @@ test('setup client (SF-311-3): Fill from the issue posts the key once, keeps Cre
   const answer = (images: unknown[], title = 'Export the report as CSV') => ({ ok: true, result: { ticket: 'ABC-123', title, request: imported, images } });
   page.$('open-new-ticket').click();
   page.$('ticket-workspace').value = 'web';
-  // II3-1: no key, nothing sent.
-  page.$('ticket-key').value = '  ';
+  page.$('ticket-workspace').dispatch('change');
+  // A workspace that reads its issues: the Jira issue with Fill from Jira, and the Key while the issue is empty.
+  assert.deepEqual([page.$('ticket-issue-field').hidden, page.$('ticket-fill').hidden, page.$('ticket-fill').textContent, page.$('ticket-key-field').hidden, page.$('ticket-key').value], [false, false, 'Fill from Jira', false, 'WEB-3']);
+  // No issue: nothing sent, the issue says what it needs.
+  page.$('ticket-issue').value = '  ';
   page.$('ticket-fill').click();
   await page.flush();
   assert.equal(posts(page).length, 0);
-  assert.equal(status(), 'Type the issue key first (such as ABC-123), then press Fill from the issue.');
-  // II3-2: one read; while it runs the buttons are off, a second click and a submit send nothing.
-  page.$('ticket-key').value = ' ABC-123 ';
+  assert.equal(page.$('ticket-issue-error').textContent, 'Type the Jira issue first, such as ABC-123, then press Fill from Jira.');
+  // A typed issue is the key: Key hides.
+  page.$('ticket-issue').value = ' ABC-123 ';
+  page.$('ticket-issue').dispatch('input');
+  assert.deepEqual([page.$('ticket-key-field').hidden, page.$('ticket-issue-error').hidden], [true, true]);
+  // One read; while it runs the buttons are off, a second click and the actions send nothing.
   page.$('ticket-request').value = 'My words.';
   page.$('ticket-fill').click();
   await page.flush();
@@ -440,17 +667,17 @@ test('setup client (SF-311-3): Fill from the issue posts the key once, keeps Cre
   assert.deepEqual(busy(), [true, true, true]);
   page.$('ticket-fill').click();
   page.$('ticket-fill').dispatch('click');
-  page.$('ticket-form').dispatch('submit');
+  page.$('ticket-create').dispatch('click');
   page.$('ticket-plan').dispatch('click');
   await page.flush();
   assert.equal(posts(page).length, 1);
-  assert.equal(status(), 'Sending…');
+  assert.equal(status(), 'Reading the issue…');
   posts(page)[0]!.respond(200, answer([{ name: 'mockup.png', url: 'https://example.atlassian.net/x' }]));
   await page.flush();
   assert.deepEqual(fields(), ['Export the report as CSV', `My words.\n\n${imported}`]);
-  assert.equal(status(), 'Filled from ABC-123: read the title and the request, then create the ticket. The issue has 1 image the factory cannot attach: the request lists it; paste it into this form or on the ticket\'s page.');
+  assert.equal(status(), 'Filled from ABC-123: read the title and your words, then create the ticket. The issue has 1 image the factory cannot attach: the request lists it; paste it into this form or on the ticket\'s page.');
   assert.deepEqual(busy(), [false, false, false]);
-  assert.deepEqual([page.$('ticket-key').value, page.$('ticket-workspace').value, page.$('owner-chatgpt').checked], [' ABC-123 ', 'web', true]);
+  assert.deepEqual([page.$('ticket-issue').value, page.$('ticket-workspace').value, page.$('owner-chatgpt').checked], [' ABC-123 ', 'web', true]);
   // II3-3: a typed title stays, an empty request becomes the issue's; no images, no images sentence.
   page.$('ticket-title').value = 'Mine';
   page.$('ticket-request').value = ' \n ';
@@ -459,7 +686,7 @@ test('setup client (SF-311-3): Fill from the issue posts the key once, keeps Cre
   posts(page)[1]!.respond(200, answer([]));
   await page.flush();
   assert.deepEqual(fields(), ['Mine', imported]);
-  assert.equal(status(), 'Filled from ABC-123: read the title and the request, then create the ticket.');
+  assert.equal(status(), 'Filled from ABC-123: read the title and your words, then create the ticket.');
   // Words typed while the issue is read stay: the fields are read when the answer comes.
   page.$('ticket-title').value = '';
   page.$('ticket-request').value = '';
@@ -470,7 +697,7 @@ test('setup client (SF-311-3): Fill from the issue posts the key once, keeps Cre
   posts(page)[2]!.respond(200, answer([{ name: 'a.png', url: 'https://example.atlassian.net/a' }, { name: 'b.png', url: 'https://example.atlassian.net/b' }], 'Not this'));
   await page.flush();
   assert.deepEqual(fields(), ['Typed meanwhile', `Mine too.\n\n${imported}`]);
-  assert.equal(status(), 'Filled from ABC-123: read the title and the request, then create the ticket. The issue has 2 images the factory cannot attach: the request lists them; paste them into this form or on the ticket\'s page.');
+  assert.equal(status(), 'Filled from ABC-123: read the title and your words, then create the ticket. The issue has 2 images the factory cannot attach: the request lists them; paste them into this form or on the ticket\'s page.');
   // II3-4: a refusal shows its code and message, and no field changes.
   const before = fields();
   page.$('ticket-fill').click();
@@ -480,8 +707,8 @@ test('setup client (SF-311-3): Fill from the issue posts the key once, keeps Cre
   assert.equal(status(), 'issue_import_refused: Not allowed by your Atlassian allowlist: issueIdOrKey=\'ABC-123\': project ABC is not allowed.');
   assert.deepEqual(fields(), before);
   assert.deepEqual(busy(), [false, false, false]);
-  // II3-5: Create posts the filled title and request as the form holds them.
-  page.$('ticket-form').dispatch('submit');
+  // Create only posts the issue as the key with the filled title and words as the form holds them.
+  page.$('ticket-create').click();
   await page.flush();
   assert.equal(posts(page).length, 5);
   assert.deepEqual([posts(page)[4]!.path, JSON.parse(posts(page)[4]!.body!)], ['api/tickets', { workspace: 'web', ticket: 'ABC-123', title: 'Typed meanwhile', request: `Mine too.\n\n${imported}`, owner: 'chatgpt', planning_source: 'planner' }]);
@@ -492,17 +719,318 @@ test('setup client (SF-311-3): Fill from the issue posts the key once, keeps Cre
   assert.deepEqual(page.requests.filter((request) => request.path.startsWith('http')), []);
 });
 
-test('setup client: a workflow Fill shows the Jira estimate and both Create actions send its issue and raw; a failed create keeps it, a create drops it; null replaces it', async () => {
-  const page = await openPage([], [workspace('app'), workspace('web')], []);
+test('setup client: a Fill answered after its draft was discarded fills nothing and says nothing; a create of a discarded draft opens no tab or page, starts no planner, attaches no image, and its refusal stays off the new draft', async () => {
+  const page = await openPage([], [workspace('web', 0, null, null, { jira_available: true })], []);
+  page.$('open-new-ticket').click();
+  page.$('ticket-issue').value = 'ABC-1';
+  page.$('ticket-issue').dispatch('input');
+  page.$('ticket-fill').click();
+  await page.flush();
+  // Cancel with the issue typed asks; Discard leaves for the board.
+  page.$('nt-cancel').click();
+  page.$('nt-discard-ok').click();
+  assert.equal(page.location.hash, '#board');
+  posts(page)[0]!.respond(200, { ok: true, result: { ticket: 'ABC-1', title: 'Late', request: 'Late.\n', images: [], jira_points: null } });
+  await page.flush();
+  page.$('open-new-ticket').click();
+  assert.deepEqual([page.$('ticket-title').value, page.$('ticket-request').value, page.$('ticket-issue').value, page.$('ticket-status').textContent], ['', '', '', '']);
+  // A Claude Create and plan with an image, discarded while it is created: the ticket is created,
+  // the toast says so; no image goes up, no planner starts, nothing opens.
+  page.$('ticket-key').value = 'W-1';
+  page.$('ticket-key').dispatch('input');
+  page.$('ticket-title').value = 'One';
+  page.$('owner-chatgpt').checked = false;
+  page.$('owner-claude').checked = true;
+  page.$('ticket-title').dispatch('paste', { clipboardData: files(new File([PNG], 'a.png', { type: 'image/png' })) });
+  await page.flush();
+  assert.equal(thumbs(page).length, 1);
+  page.$('ticket-plan').click();
+  await page.flush();
+  page.$('open-home').click();
+  page.$('nt-discard-ok').click();
+  posts(page)[1]!.respond(200, created('web', 'W-1'));
+  await page.flush();
+  page.streams.at(-1)!.emit('tickets', { tickets: [ticket('web/W-1')], archived: [] });
+  await page.flush();
+  assert.equal(page.location.hash, '#home');
+  assert.equal(page.$('toast-text').textContent, DISCARDED_CREATE('web', 'W-1'));
+  assert.equal(posts(page).length, 2);
+  // A ChatGPT Create and plan discarded while it is created: its tab closes, no conversation is read.
+  page.$('open-new-ticket').click();
+  page.$('owner-claude').checked = false;
+  page.$('owner-chatgpt').checked = true;
+  fill(page, 'W-2');
+  page.$('ticket-plan').click();
+  await page.flush();
+  assert.equal(page.opened.length, 1);
+  page.$('nt-cancel').click();
+  page.$('nt-discard-ok').click();
+  posts(page)[2]!.respond(200, created('web', 'W-2'));
+  await page.flush();
+  assert.deepEqual([page.opened[0]!.tab!.closed, pageReads(page, 'web/W-2').length, page.$('toast-text').textContent], [true, 0, DISCARDED_CREATE('web', 'W-2')]);
+  // A refusal of a discarded draft: the new draft gets no error, keeps its words and its focus.
+  page.$('open-new-ticket').click();
+  fill(page, 'W-3');
+  page.$('ticket-create').click();
+  await page.flush();
+  page.$('nt-cancel').click();
+  page.$('nt-discard-ok').click();
+  page.$('open-new-ticket').click();
+  page.$('ticket-title').value = 'Next';
+  page.$('ticket-title').focus();
+  posts(page)[3]!.respond(409, { ok: false, error: { code: 'ticket_exists', message: 'W-3 exists: choose another key.' } });
+  await page.flush();
+  assert.deepEqual([page.$('ticket-status').textContent, page.$('ticket-key-error').hidden, page.$('ticket-key').getAttribute('aria-invalid'), page.$('ticket-title').value, page.document.activeElement], ['', true, null, 'Next', page.$('ticket-title')]);
+  assert.equal(posts(page).length, 4);
+});
+
+const DISCARDED_CREATE = (workspaceName: string, name: string): string => `Ticket created before the discard: .software-factory/${name}.md in ${workspaceName}. No image was attached and nothing was started: open it from the board.`;
+
+test('setup client: a draft discarded while its images go up starts no planner, check or tab, opens no page and leaves the new draft\'s status alone; the toast says what went up', async () => {
+  const page = await openPage([], [workspace('web'), workspace('jira', 0, null, null, { planning_source: 'jira' })], []);
+  const paste = async (): Promise<void> => {
+    page.$('ticket-form').dispatch('paste', { clipboardData: files(new File([PNG], 'a.png', { type: 'image/png' })) });
+    await page.flush();
+  };
+  const IMAGE = { ok: true, result: { name: '1.png', bytes: PNG.length, type: 'image/png' } };
+  // A Claude Create and plan with an image: discarded while the image goes up, then a new draft is begun.
+  page.$('open-new-ticket').click();
+  fill(page, 'W-1');
+  page.$('owner-chatgpt').checked = false;
+  page.$('owner-claude').checked = true;
+  await paste();
+  page.$('ticket-plan').click();
+  await page.flush();
+  posts(page)[0]!.respond(200, created('web', 'W-1'));
+  await page.flush();
+  assert.deepEqual([posts(page).length, posts(page)[1]!.path, page.$('ticket-status').textContent], [2, 'api/tickets/web/W-1/attachments?name=1.png', 'Ticket created; attaching 1 image…']);
+  page.$('nt-cancel').click();
+  page.$('nt-discard-ok').click();
+  page.$('open-new-ticket').click();
+  page.$('ticket-title').value = 'Next';
+  page.$('ticket-title').dispatch('input');
+  posts(page)[1]!.respond(200, IMAGE);
+  await page.flush();
+  page.streams.at(-1)!.emit('tickets', { tickets: [ticket('web/W-1')], archived: [] });
+  await page.flush();
+  assert.deepEqual([posts(page).length, page.location.hash, page.$('ticket-title').value, page.$('ticket-status').textContent], [2, '#new-ticket', 'Next', '']);
+  assert.equal(page.$('toast-text').textContent, 'Ticket created before the discard: .software-factory/W-1.md in web. 1 image attached and nothing was started: open it from the board.');
+  page.$('nt-cancel').click();
+  page.$('nt-discard-ok').click();
+  // A ChatGPT Create and plan: discarded while the image goes up, its tab closes and no conversation is read.
+  page.$('open-new-ticket').click();
+  fill(page, 'W-2');
+  page.$('owner-claude').checked = false;
+  page.$('owner-chatgpt').checked = true;
+  await paste();
+  page.$('ticket-plan').click();
+  await page.flush();
+  posts(page)[2]!.respond(200, created('web', 'W-2'));
+  await page.flush();
+  page.$('nt-cancel').click();
+  page.$('nt-discard-ok').click();
+  posts(page)[3]!.respond(200, IMAGE);
+  await page.flush();
+  assert.deepEqual([page.opened.at(-1)!.tab!.closed, pageReads(page, 'web/W-2').length, posts(page).length], [true, 0, 4]);
+  // A Claude Create only in a workspace with auto_planner: discarded while the image goes up, no planner starts and no page opens.
+  page.$('open-new-ticket').click();
+  fill(page, 'W-3');
+  page.$('owner-chatgpt').checked = false;
+  page.$('owner-claude').checked = true;
+  await paste();
+  page.$('ticket-create').click();
+  await page.flush();
+  posts(page)[4]!.respond(200, createdAutoPlanner('web', 'W-3'));
+  await page.flush();
+  page.$('nt-cancel').click();
+  page.$('nt-discard-ok').click();
+  const hash = page.location.hash;
+  posts(page)[5]!.respond(200, IMAGE);
+  await page.flush();
+  page.streams.at(-1)!.emit('tickets', { tickets: [ticket('web/W-3')], archived: [] });
+  await page.flush();
+  assert.deepEqual([posts(page).length, page.location.hash, hash === '#new-ticket'], [6, hash, false]);
+  // A Jira Create and check: discarded while its image goes up (and fails), no check is posted; the toast says what failed.
+  page.$('open-new-ticket').click();
+  page.$('ticket-workspace').value = 'jira';
+  page.$('ticket-workspace').dispatch('change');
+  await page.flush();
+  page.$('ticket-issue').value = 'ABC-1';
+  page.$('ticket-issue').dispatch('input');
+  await paste();
+  page.$('ticket-check').click();
+  await page.flush();
+  posts(page)[6]!.respond(200, { ok: true, result: { workspace: 'jira', ticket: 'ABC-1', path: '.software-factory/ABC-1.md', base: 'main', planning_source: 'jira' } });
+  await page.flush();
+  page.$('nt-cancel').click();
+  page.$('nt-discard-ok').click();
+  posts(page)[7]!.respond(413, { ok: false, error: { code: 'too_large', message: 'Too large.' } });
+  await page.flush();
+  assert.deepEqual([posts(page).length, posts(page).some((request) => request.path.endsWith('/check'))], [8, false]);
+  assert.match(page.$('toast-text').textContent, /^Ticket created before the discard: \.software-factory\/ABC-1\.md in jira\. 0 images attached \(not attached: 1\.png \(.+\)\) and nothing was started: open it from the board\.$/);
+});
+
+test('setup client: a ticket created while a new draft was begun asks before its page opens: Keep editing keeps the new draft and the page, Discard opens the ticket\'s page', async () => {
+  const page = await openPage([], [workspace('web')], []);
+  page.$('open-new-ticket').click();
+  // Create and plan; the next draft is typed while the conversation's link is read; the board lists the ticket later.
+  fill(page, 'W-1');
+  page.$('ticket-plan').click();
+  await page.flush();
+  posts(page)[0]!.respond(200, created('web', 'W-1'));
+  await page.flush();
+  assert.equal(page.$('ticket-title').value, '');
+  page.$('ticket-title').value = 'Next one';
+  page.$('ticket-title').focus();
+  answerPage(pageReads(page, 'web/W-1')[0]!, ticket('web/W-1'));
+  await page.flush();
+  assert.equal(page.opened[0]!.tab!.location.href, ticket('web/W-1').conversation.url);
+  page.streams.at(-1)!.emit('tickets', { tickets: [ticket('web/W-1')], archived: [] });
+  await page.flush();
+  assert.deepEqual([page.location.hash, page.$('nt-discard').hidden, page.document.activeElement], ['#new-ticket', false, page.$('nt-keep')]);
+  page.$('nt-keep').click();
+  assert.deepEqual([page.location.hash, page.$('nt-discard').hidden, page.$('ticket-title').value, page.document.activeElement], ['#new-ticket', true, 'Next one', page.$('ticket-title')]);
+  // A later tickets event opens nothing any more.
+  page.streams.at(-1)!.emit('tickets', { tickets: [ticket('web/W-1')], archived: [] });
+  await page.flush();
+  assert.deepEqual([page.location.hash, page.$('nt-discard').hidden], ['#new-ticket', true]);
+
+  // Listed before the link is read, with an image pasted meanwhile: the question comes at once; Discard opens the ticket's page.
+  fill(page, 'W-2');
+  page.$('ticket-plan').click();
+  await page.flush();
+  page.streams.at(-1)!.emit('tickets', { tickets: [ticket('web/W-1'), ticket('web/W-2')], archived: [] });
+  posts(page)[1]!.respond(200, created('web', 'W-2'));
+  await page.flush();
+  page.$('ticket-title').dispatch('paste', { clipboardData: files(new File([PNG], 'b.png', { type: 'image/png' })) });
+  await page.flush();
+  assert.equal(thumbs(page).length, 1);
+  answerPage(pageReads(page, 'web/W-2')[0]!, ticket('web/W-2'));
+  await page.flush();
+  assert.deepEqual([page.location.hash, page.$('nt-discard').hidden], ['#new-ticket', false]);
+  page.$('nt-discard-ok').click();
+  assert.equal(page.location.hash, '#web/W-2/ticket');
+  assert.equal(thumbs(page).length, 0);
+  assert.equal(posts(page).length, 2);
+});
+
+test('setup client: edits made while a create is out stay once it succeeds: the fields still as sent clear, Create only stays on the page with the new draft, and the planned ticket\'s page asks first', async () => {
+  const page = await openPage([], [workspace('web', 0, null, null, { suggested_key: 'W-9' })], []);
+  page.$('open-new-ticket').click();
+  // Create only, answered late; a new title typed meanwhile, the words and the key left as sent.
+  fill(page, 'W-1');
+  page.$('ticket-create').click();
+  await page.flush();
+  assert.equal(posts(page).length, 1);
+  page.$('ticket-title').value = 'Next one';
+  page.$('ticket-title').dispatch('input');
+  posts(page)[0]!.respond(200, created('web', 'W-1'));
+  await page.flush();
+  assert.deepEqual(
+    [page.$('ticket-title').value, page.$('ticket-request').value, page.$('ticket-key').value, page.location.hash, page.$('new-ticket').hidden, page.$('nt-discard').hidden],
+    ['Next one', '', 'W-9', '#new-ticket', false, true],
+  );
+  assert.equal(page.window.dispatch('beforeunload', {}).returnValue, '');
+
+  // Create and plan with Claude, the ticket listed before the answer; a new key typed meanwhile:
+  // the key stays, the title as sent clears, and the ticket's page asks first.
+  page.$('owner-chatgpt').checked = false;
+  page.$('owner-claude').checked = true;
+  page.$('owner-claude').dispatch('change');
+  page.$('ticket-key').value = 'W-2';
+  page.$('ticket-key').dispatch('input');
+  page.$('ticket-title').value = 'Ticket W-2';
+  page.$('ticket-plan').click();
+  await page.flush();
+  assert.equal(JSON.parse(posts(page)[1]!.body!).ticket, 'W-2');
+  page.$('ticket-key').value = 'W-3';
+  page.$('ticket-key').dispatch('input');
+  page.streams.at(-1)!.emit('tickets', { tickets: [ticket('web/W-2')], archived: [] });
+  posts(page)[1]!.respond(200, created('web', 'W-2'));
+  await page.flush();
+  assert.deepEqual([page.$('ticket-key').value, page.$('ticket-title').value, page.location.hash, page.$('nt-discard').hidden], ['W-3', '', '#new-ticket', false]);
+  assert.equal(posts(page)[2]!.path, 'api/tickets/web/W-2/planner');
+  page.$('nt-keep').click();
+  assert.deepEqual([page.location.hash, page.$('nt-discard').hidden, page.$('ticket-key').value], ['#new-ticket', true, 'W-3']);
+});
+
+test('setup client: a suggested key the user cleared is a draft: Cancel and a reload ask, Keep editing keeps the empty key and its focus, and only Discard brings the suggestion back (Fix 9, R13)', async () => {
+  const page = await openPage([], [workspace('web', 0, null, null, { suggested_key: 'W-9' })], []);
+  page.$('open-new-ticket').click();
+  assert.deepEqual([page.$('ticket-key').value, page.window.dispatch('beforeunload', {}).returnValue], ['W-9', undefined]);
+  // The suggestion typed back as it was is no draft.
+  page.$('ticket-key').value = 'W-9';
+  page.$('ticket-key').dispatch('input');
+  assert.equal(page.window.dispatch('beforeunload', {}).returnValue, undefined);
+  // Cleared: a reload asks, and so does Cancel; Keep editing keeps the empty key and the focus on it.
+  page.$('ticket-key').value = '';
+  page.$('ticket-key').dispatch('input');
+  page.$('ticket-key').focus();
+  assert.equal(page.window.dispatch('beforeunload', {}).returnValue, '');
+  page.$('nt-cancel').click();
+  assert.deepEqual([page.$('nt-discard').hidden, page.$('new-ticket').hidden], [false, false]);
+  page.$('nt-keep').click();
+  assert.deepEqual([page.$('nt-discard').hidden, page.$('ticket-key').value, page.document.activeElement === page.$('ticket-key'), page.location.hash], [true, '', true, '#new-ticket']);
+  // A later payload keeps the cleared key; Create says the key is needed and sends nothing.
+  page.streams.at(-1)!.emit('workspaces', { workspaces: [workspace('web', 0, null, null, { suggested_key: 'W-10' })] });
+  await page.flush();
+  assert.equal(page.$('ticket-key').value, '');
+  page.$('ticket-title').value = 'A title';
+  page.$('ticket-create').click();
+  await page.flush();
+  assert.deepEqual([posts(page).length, page.$('ticket-key-error').textContent, page.document.activeElement === page.$('ticket-key')], [0, 'Add a key: the ticket\'s name, such as ABC-123.', true]);
+  page.$('ticket-title').value = '';
+  // Discard: the page goes, and a new draft has the latest suggestion again.
+  page.$('nt-cancel').click();
+  assert.equal(page.$('nt-discard').hidden, false);
+  page.$('nt-discard-ok').click();
+  assert.equal(page.$('new-ticket').hidden, true);
+  page.$('open-new-ticket').click();
+  assert.deepEqual([page.$('ticket-key').value, page.window.dispatch('beforeunload', {}).returnValue], ['W-10', undefined]);
+});
+
+test('setup client: a cleared Jira issue shows an empty, required Key; the issue, when typed, is the key of either action and a taken one says so under the issue', async () => {
+  const page = await openPage([], [workspace('web', 0, null, null, { jira_available: true, suggested_key: 'WEB-3' })], []);
+  page.$('open-new-ticket').click();
+  const type = (id: string, value: string): void => {
+    page.$(id).value = value;
+    page.$(id).dispatch('input');
+  };
+  type('ticket-issue', 'ABC-9');
+  assert.equal(page.$('ticket-key-field').hidden, true);
+  type('ticket-issue', '');
+  assert.deepEqual([page.$('ticket-key-field').hidden, page.$('ticket-key').value, page.$('ticket-key-hint').hidden], [false, '', true]);
+  // The cleared key stays empty over a payload: it is required now.
+  page.streams.at(-1)!.emit('workspaces', { workspaces: [workspace('web', 0, null, null, { jira_available: true, suggested_key: 'WEB-4' })] });
+  assert.equal(page.$('ticket-key').value, '');
+  page.$('ticket-title').value = 'Nine';
+  page.$('ticket-plan').click();
+  await page.flush();
+  assert.deepEqual([posts(page).length, page.document.activeElement, page.$('ticket-key-error').textContent], [0, page.$('ticket-key'), 'Add a key: the ticket\'s name, such as ABC-123.']);
+  // Create and plan with the issue: it is the key, and a taken one is said under the issue.
+  type('ticket-issue', 'ABC-9');
+  page.$('ticket-plan').click();
+  await page.flush();
+  assert.equal(JSON.parse(posts(page)[0]!.body!).ticket, 'ABC-9');
+  posts(page)[0]!.respond(409, { ok: false, error: { code: 'ticket_exists', message: 'ABC-9 exists: choose another key.' } });
+  await page.flush();
+  assert.deepEqual([page.$('ticket-issue-error').textContent, page.$('ticket-key-error').hidden, page.document.activeElement, page.opened[0]!.tab!.closed], ['ABC-9 exists: choose another key.', true, page.$('ticket-issue'), true]);
+});
+
+test('setup client: a Fill shows the Jira estimate and both Create actions send its issue and raw; a failed create keeps it, a create drops it; null replaces it', async () => {
+  const page = await openPage([], [workspace('app', 0, null, null, { jira_available: true }), workspace('web', 0, null, null, { jira_available: true })], []);
   const status = (): string => page.$('ticket-status').textContent;
   const body = (index: number): Record<string, unknown> => JSON.parse(posts(page)[index]!.body!);
   const answer = (points: unknown) => ({ ok: true, result: { ticket: 'ABC-123', title: 'Export', request: 'Imported.\n', images: [], jira_points: points } });
-  const filled = 'Filled from ABC-123: read the title and the request, then create the ticket.';
+  const filled = 'Filled from ABC-123: read the title and your words, then create the ticket.';
+  const typeIssue = (): void => {
+    page.$('ticket-issue').value = ' ABC-123 ';
+    page.$('ticket-issue').dispatch('input');
+  };
   page.$('open-new-ticket').click();
   page.$('ticket-workspace').value = 'web';
   page.$('ticket-workspace').dispatch('change');
-  page.$('ticket-key').value = ' ABC-123 ';
-  page.$('ticket-key').dispatch('input');
+  typeIssue();
   page.$('ticket-fill').click();
   await page.flush();
   posts(page)[0]!.respond(200, answer({ issue: 'ABC-123', raw: 4, points: 5 }));
@@ -510,7 +1038,7 @@ test('setup client: a workflow Fill shows the Jira estimate and both Create acti
   assert.equal(status(), `${filled} Jira estimate ABC-123: 4 → 5 points.`);
   assert.deepEqual([page.$('ticket-title').value, page.$('ticket-request').value], ['Export', 'Imported.\n']);
   // Create sends the issue and the raw value only; refused, the estimate stays for the retry.
-  page.$('ticket-form').dispatch('submit');
+  page.$('ticket-create').click();
   await page.flush();
   assert.deepEqual(body(1), { workspace: 'web', ticket: 'ABC-123', title: 'Export', request: 'Imported.\n', owner: 'chatgpt', planning_source: 'planner', jira_points: { issue: 'ABC-123', raw: 4 } });
   posts(page)[1]!.respond(400, { ok: false, error: { code: 'invalid_content', message: 'Workspace "web" runs the classic engine, which takes no Jira estimate.' } });
@@ -521,7 +1049,7 @@ test('setup client: a workflow Fill shows the Jira estimate and both Create acti
   posts(page)[2]!.respond(200, answer(null));
   await page.flush();
   assert.equal(status(), filled);
-  page.$('ticket-form').dispatch('submit');
+  page.$('ticket-create').click();
   await page.flush();
   assert.equal('jira_points' in body(3), false);
   posts(page)[3]!.respond(409, { ok: false, error: { code: 'ticket_exists', message: 'exists' } });
@@ -537,38 +1065,40 @@ test('setup client: a workflow Fill shows the Jira estimate and both Create acti
   assert.deepEqual(body(5).jira_points, { issue: 'ABC-123', raw: 21 });
   posts(page)[5]!.respond(409, { ok: false, error: { code: 'ticket_exists', message: 'exists' } });
   await page.flush();
-  page.$('ticket-form').dispatch('submit');
+  page.$('ticket-create').click();
   await page.flush();
   assert.deepEqual(body(6).jira_points, { issue: 'ABC-123', raw: 21 });
   posts(page)[6]!.respond(200, created('web', 'ABC-123'));
   await page.flush();
   page.$('open-new-ticket').click();
-  fill(page, 'ABC-123');
-  page.$('ticket-form').dispatch('submit');
+  typeIssue();
+  page.$('ticket-title').value = 'Again';
+  page.$('ticket-create').click();
   await page.flush();
   assert.equal('jira_points' in body(7), false);
 });
 
-test('setup client: a workflow Fill answered after the workspace or key changed fills nothing, a change back included; a classic answer fills as before; nothing is sent while a Fill or a create runs', async () => {
-  const page = await openPage([], [workspace('app'), workspace('web')], []);
+test('setup client: a Fill answered after the workspace or the issue changed fills nothing, a change back included, with or without an estimate; nothing is sent while a Fill or a create runs', async () => {
+  const jira = { jira_available: true };
+  const page = await openPage([], [workspace('app', 0, null, null, jira), workspace('web', 0, null, null, jira)], []);
   const status = (): string => page.$('ticket-status').textContent;
   const fields = (): string[] => [page.$('ticket-title').value, page.$('ticket-request').value];
   const busy = (): boolean[] => [page.$('ticket-fill').disabled, page.$('ticket-create').disabled, page.$('ticket-plan').disabled];
   const workflow = { ok: true, result: { ticket: 'ABC-123', title: 'Export', request: 'Imported.\n', images: [], jira_points: { issue: 'ABC-123', raw: 3, points: 3 } } };
-  const stale = 'The workspace or issue key changed. Fill from the issue again.';
+  const stale = 'The workspace or the Jira issue changed while it was read: Fill from Jira again.';
   const type = (id: string, value: string, event: 'input' | 'change'): void => {
     page.$(id).value = value;
     page.$(id).dispatch(event);
   };
   page.$('open-new-ticket').click();
   type('ticket-workspace', 'web', 'change');
-  type('ticket-key', 'ABC-123', 'input');
-  // Each change while the read runs: another key, a key and back, another workspace and back, a key set without an event.
+  type('ticket-issue', 'ABC-123', 'input');
+  // Each change while the read runs: another issue, an issue and back, another workspace and back, an issue set without an event.
   const changes: Array<() => void> = [
-    () => type('ticket-key', 'ABC-124', 'input'),
+    () => type('ticket-issue', 'ABC-124', 'input'),
     () => {
-      type('ticket-key', 'ABC-124', 'input');
-      type('ticket-key', ' ABC-123', 'input');
+      type('ticket-issue', 'ABC-124', 'input');
+      type('ticket-issue', ' ABC-123', 'input');
     },
     () => type('ticket-workspace', 'app', 'change'),
     () => {
@@ -576,19 +1106,19 @@ test('setup client: a workflow Fill answered after the workspace or key changed 
       type('ticket-workspace', 'web', 'change');
     },
     () => {
-      page.$('ticket-key').value = 'ABC-125';
+      page.$('ticket-issue').value = 'ABC-125';
     },
   ];
   for (const [index, change] of changes.entries()) {
     type('ticket-workspace', 'web', 'change');
-    type('ticket-key', 'ABC-123', 'input');
+    type('ticket-issue', 'ABC-123', 'input');
     page.$('ticket-fill').click();
     await page.flush();
     assert.equal(posts(page).length, index + 1);
-    // The locks: Sending…, every button off, a dispatched Fill, submit or Create & plan sends nothing.
-    assert.deepEqual([status(), ...busy()], ['Sending…', true, true, true]);
+    // The locks: Reading the issue…, every button off, a dispatched Fill or action sends nothing.
+    assert.deepEqual([status(), ...busy()], ['Reading the issue…', true, true, true]);
     page.$('ticket-fill').dispatch('click');
-    page.$('ticket-form').dispatch('submit');
+    page.$('ticket-create').dispatch('click');
     page.$('ticket-plan').dispatch('click');
     await page.flush();
     assert.equal(posts(page).length, index + 1);
@@ -599,21 +1129,21 @@ test('setup client: a workflow Fill answered after the workspace or key changed 
   }
   // The retry with the form unchanged fills, and its estimate is Create's.
   type('ticket-workspace', 'web', 'change');
-  type('ticket-key', 'ABC-123', 'input');
+  type('ticket-issue', 'ABC-123', 'input');
   page.$('ticket-fill').click();
   await page.flush();
   posts(page)[5]!.respond(200, workflow);
   await page.flush();
-  assert.equal(status(), 'Filled from ABC-123: read the title and the request, then create the ticket. Jira estimate ABC-123: 3 → 3 points.');
+  assert.equal(status(), 'Filled from ABC-123: read the title and your words, then create the ticket. Jira estimate ABC-123: 3 → 3 points.');
   assert.deepEqual(fields(), ['Export', 'Imported.\n']);
   // A reselection by the page (the workspace gone from the list, then back) drops the estimate.
-  page.streams.at(-1)!.emit('workspaces', { workspaces: [workspace('app')] });
+  page.streams.at(-1)!.emit('workspaces', { workspaces: [workspace('app', 0, null, null, jira)] });
   await page.flush();
-  page.streams.at(-1)!.emit('workspaces', { workspaces: [workspace('app'), workspace('web')] });
+  page.streams.at(-1)!.emit('workspaces', { workspaces: [workspace('app', 0, null, null, jira), workspace('web', 0, null, null, jira)] });
   await page.flush();
   assert.equal(page.$('ticket-workspace').value, 'app');
   page.$('ticket-workspace').value = 'web';
-  page.$('ticket-form').dispatch('submit');
+  page.$('ticket-create').click();
   await page.flush();
   assert.deepEqual(JSON.parse(posts(page)[6]!.body!), { workspace: 'web', ticket: 'ABC-123', title: 'Export', request: 'Imported.\n', owner: 'chatgpt', planning_source: 'planner' });
   // While a create runs, a dispatched Fill sends nothing.
@@ -622,15 +1152,120 @@ test('setup client: a workflow Fill answered after the workspace or key changed 
   assert.equal(posts(page).length, 7);
   posts(page)[6]!.respond(409, { ok: false, error: { code: 'ticket_exists', message: 'exists' } });
   await page.flush();
-  // A classic answer (no jira_points) is not compared: it fills after a change of the key, as before.
+  // An answer without an estimate is compared too: read for another issue, it fills nothing.
   page.$('ticket-title').value = '';
   page.$('ticket-request').value = '';
   page.$('ticket-fill').click();
   await page.flush();
-  type('ticket-key', 'ABC-124', 'input');
+  type('ticket-issue', 'ABC-124', 'input');
   posts(page)[7]!.respond(200, { ok: true, result: { ticket: 'ABC-123', title: 'Export', request: 'Imported.\n', images: [] } });
   await page.flush();
-  assert.deepEqual([status(), ...fields()], ['Filled from ABC-123: read the title and the request, then create the ticket.', 'Export', 'Imported.\n']);
+  assert.deepEqual([status(), ...fields()], [stale, '', '']);
+});
+
+test('setup client: a Fill refused or failed after the workspace or the issue changed says the change, not the old issue\'s error (Fix 8, R12)', async () => {
+  const jira = { jira_available: true };
+  const page = await openPage([], [workspace('app', 0, null, null, jira), workspace('web', 0, null, null, jira)], []);
+  const status = (): string => page.$('ticket-status').textContent;
+  const stale = 'The workspace or the Jira issue changed while it was read: Fill from Jira again.';
+  const type = (id: string, value: string, event: 'input' | 'change'): void => {
+    page.$(id).value = value;
+    page.$(id).dispatch(event);
+  };
+  page.$('open-new-ticket').click();
+  const answers: Array<[number, unknown]> = [
+    [403, { ok: false, error: { code: 'issue_import_refused', message: 'Project ABC is not allowed.' } }],
+    [502, { ok: false, error: { code: 'jira_unavailable', message: 'Jira did not answer.' } }],
+  ];
+  const changes: Array<() => void> = [() => type('ticket-issue', 'ABC-124', 'input'), () => type('ticket-workspace', 'app', 'change')];
+  let sent = 0;
+  for (const [code, answer] of answers) {
+    for (const change of changes) {
+      type('ticket-workspace', 'web', 'change');
+      type('ticket-issue', 'ABC-123', 'input');
+      page.$('ticket-fill').click();
+      await page.flush();
+      change();
+      posts(page)[sent]!.respond(code, answer);
+      sent += 1;
+      await page.flush();
+      assert.deepEqual([status(), page.$('ticket-status').className, page.$('ticket-title').value, page.$('ticket-fill').disabled], [stale, 'status error', '', false], `${code} ${sent}`);
+    }
+  }
+  // Unchanged, the refusal is the form's own: it is said.
+  type('ticket-workspace', 'web', 'change');
+  type('ticket-issue', 'ABC-123', 'input');
+  page.$('ticket-fill').click();
+  await page.flush();
+  posts(page)[sent]!.respond(403, answers[0]![1]);
+  await page.flush();
+  assert.equal(status(), 'issue_import_refused: Project ABC is not allowed.');
+});
+
+test('setup client: a Fill still out when its draft is discarded holds up nothing of the next draft: its Fill and Create go at once, the old answer neither fills it nor frees its Fill, and the old estimate stays off its Create (Fix 8, R11)', async () => {
+  const page = await openPage([], [workspace('web', 0, null, null, { jira_available: true })], []);
+  const status = (): string => page.$('ticket-status').textContent;
+  const fields = (): string[] => [page.$('ticket-title').value, page.$('ticket-request').value];
+  const busy = (): boolean[] => [page.$('ticket-fill').disabled, page.$('ticket-create').disabled, page.$('ticket-plan').disabled];
+  const typeIssue = (issue: string): void => {
+    page.$('ticket-issue').value = issue;
+    page.$('ticket-issue').dispatch('input');
+  };
+  const discard = (): void => {
+    page.$('nt-cancel').click();
+    page.$('nt-discard-ok').click();
+  };
+  const answer = (issue: string, title: string, points: unknown = null): unknown => ({ ok: true, result: { ticket: issue, title, request: `${title}.\n`, images: [], jira_points: points } });
+  page.$('open-new-ticket').click();
+  typeIssue('ABC-1');
+  page.$('ticket-fill').click();
+  await page.flush();
+  discard();
+  // The next draft: every action on at once, its own Fill sent.
+  page.$('open-new-ticket').click();
+  assert.deepEqual([status(), ...busy()], ['', false, false, false]);
+  typeIssue('ABC-2');
+  page.$('ticket-fill').click();
+  await page.flush();
+  assert.equal(posts(page).length, 2);
+  assert.deepEqual([status(), ...busy()], ['Reading the issue…', true, true, true]);
+  // The discarded Fill answers, a failure or a success alike: the new Fill stays out, nothing is filled or said.
+  posts(page)[0]!.respond(502, { ok: false, error: { code: 'jira_unavailable', message: 'Jira did not answer.' } });
+  await page.flush();
+  assert.deepEqual([status(), ...fields(), ...busy()], ['Reading the issue…', '', '', true, true, true]);
+  page.$('ticket-fill').dispatch('click');
+  await page.flush();
+  assert.equal(posts(page).length, 2);
+  posts(page)[1]!.respond(200, answer('ABC-2', 'Second'));
+  await page.flush();
+  assert.deepEqual([status(), ...fields(), ...busy()], ['Filled from ABC-2: read the title and your words, then create the ticket.', 'Second', 'Second.\n', false, false, false]);
+  // A Fill answered with an estimate, then discarded: a new draft of the same issue creates without it.
+  page.$('ticket-fill').click();
+  await page.flush();
+  posts(page)[2]!.respond(200, answer('ABC-2', 'Second', { issue: 'ABC-2', raw: 3, points: 3 }));
+  await page.flush();
+  discard();
+  page.$('open-new-ticket').click();
+  typeIssue('ABC-2');
+  page.$('ticket-title').value = 'Third';
+  page.$('ticket-create').click();
+  await page.flush();
+  assert.deepEqual(JSON.parse(posts(page)[3]!.body!), { workspace: 'web', ticket: 'ABC-2', title: 'Third', request: '', owner: 'chatgpt', planning_source: 'planner' });
+  // A discarded Fill answering while the next draft's Create runs leaves that Create pending.
+  posts(page)[3]!.respond(409, { ok: false, error: { code: 'ticket_exists', message: 'exists' } });
+  await page.flush();
+  page.$('ticket-fill').click();
+  await page.flush();
+  discard();
+  page.$('open-new-ticket').click();
+  typeIssue('ABC-3');
+  page.$('ticket-title').value = 'Fourth';
+  page.$('ticket-create').click();
+  await page.flush();
+  assert.equal(posts(page).length, 6);
+  posts(page)[4]!.respond(200, answer('ABC-2', 'Late'));
+  await page.flush();
+  assert.deepEqual([status(), ...fields(), ...busy()], ['Creating the ticket…', 'Fourth', '', true, true, true]);
 });
 
 // A ticket's planner session as the server shows it (planner_session, GET .../planner).
@@ -1155,11 +1790,13 @@ const GIF = new TextEncoder().encode('GIF89a-body');
 const files = (...list: File[]) => ({ files: list, types: list.length > 0 ? ['Files'] : ['text/plain'] });
 const thumbs = (page: Page): Array<[string, string, string]> => page.$('ticket-images').querySelectorAll('figure').map((figure) => [figure.querySelector('img')!.src, figure.querySelector('img')!.alt, figure.querySelector('.mono')!.textContent]);
 
-test('setup client: New ticket takes pasted and dropped images, names them by paste order and real type, keeps text paste, and uploads each after the ticket is created', async () => {
+test('setup client: New ticket takes pasted, dropped and chosen images, names them by paste order and real type, keeps text paste, and uploads each after the ticket is created', async () => {
   const page = await openPage([], [workspace('app')], []);
   page.$('open-new-ticket').click();
   assert.equal(page.$('ticket-images').hidden, true);
-  assert.match(page.$('ticket-drop').textContent, /^Paste a screenshot anywhere in this form \(Ctrl\+V\) or drop images here\./);
+  const limits = page.$('ticket-drop').querySelector('.nt-drop-text')!;
+  assert.deepEqual([limits.querySelector('b')!.textContent, limits.querySelector('span')!.textContent], ['Paste with Ctrl+V anywhere in this form, or drop images here.', 'PNG, JPEG, WebP or GIF, up to 5 MB each, 10 at most. The planner reads them.']);
+  assert.deepEqual([page.$('ticket-choose').textContent, page.$('ticket-files').getAttribute('accept'), page.$('ticket-files').getAttribute('multiple')], ['Choose files', 'image/png,image/jpeg,image/webp,image/gif', '']);
 
   // A text paste into "What you want" goes on as usual: nothing is taken.
   const text = page.$('ticket-request').dispatch('paste', { clipboardData: files() });
@@ -1187,17 +1824,29 @@ test('setup client: New ticket takes pasted and dropped images, names them by pa
   await page.flush();
   assert.deepEqual([drop.defaultPrevented, page.$('ticket-drop').classList.contains('over')], [true, false]);
   assert.deepEqual(thumbs(page).map((row) => row[2]), ['1.png', '2.jpg', '3.gif']);
+  // Choose files adds what is picked, and empties the picker; picking nothing adds nothing.
+  const picker = page.$('ticket-files');
+  (picker as unknown as { files: File[] }).files = [new File([PNG], 'picked.png', { type: 'image/png' })];
+  picker.dispatch('change');
+  await page.flush();
+  assert.deepEqual([thumbs(page).map((row) => row[2]), picker.value], [['1.png', '2.jpg', '3.gif', '4.png'], '']);
+  (picker as unknown as { files: File[] }).files = [];
+  picker.dispatch('change');
+  await page.flush();
+  assert.equal(thumbs(page).length, 4);
   // × removes one; the names stay in paste order.
+  page.$('ticket-images').querySelectorAll('button').find((node) => node.getAttribute('aria-label') === 'Remove 4.png')!.click();
   page.$('ticket-images').querySelectorAll('button').find((node) => node.getAttribute('aria-label') === 'Remove 2.jpg')!.click();
   assert.deepEqual(thumbs(page).map((row) => row[2]), ['1.png', '2.gif']);
-  assert.deepEqual(page.revokedUrls, ['blob:fake/2']);
+  assert.deepEqual(page.revokedUrls, ['blob:fake/4', 'blob:fake/2']);
 
-  // Create: api/tickets as before (JSON, unchanged), then each image in order under its shown name.
+  // Create only: api/tickets as before (JSON, unchanged), then each image in order under its shown name.
   page.$('ticket-workspace').value = 'app';
   page.$('ticket-key').value = 'T-1';
+  page.$('ticket-key').dispatch('input');
   page.$('ticket-title').value = 'One';
   page.$('ticket-request').value = 'See the screenshots.';
-  page.$('ticket-form').dispatch('submit');
+  page.$('ticket-create').click();
   await page.flush();
   assert.deepEqual([posts(page)[0]!.path, posts(page)[0]!.headers['content-type'], JSON.parse(posts(page)[0]!.body!)], ['api/tickets', 'application/json', { workspace: 'app', ticket: 'T-1', title: 'One', request: 'See the screenshots.', owner: 'chatgpt', planning_source: 'planner' }]);
   posts(page)[0]!.respond(200, { ok: true, result: { workspace: 'app', ticket: 'T-1', path: '.software-factory/T-1.md', base: 'main' } });
@@ -1218,11 +1867,12 @@ test('setup client: New ticket takes pasted and dropped images, names them by pa
   assert.deepEqual(new Uint8Array(await second.blob!.arrayBuffer()), GIF);
   second.respond(200, { ok: true, result: { name: '2.gif', bytes: GIF.length, type: 'image/gif' } });
   await page.flush();
-  assert.equal(page.$('drawer').hidden, true);
   assert.match(page.$('toast-text').textContent, /^Ticket created: \.software-factory\/T-1\.md in app .* 2 images attached\.$/);
   assert.equal(posts(page).length, 3);
-  assert.deepEqual([thumbs(page), page.$('ticket-create').disabled], [[['blob:fake/4', 'Pasted image 1.jpg', '1.jpg']], false]);
-  assert.deepEqual(page.revokedUrls.sort(), ['blob:fake/1', 'blob:fake/2', 'blob:fake/3']);
+  // The image pasted meanwhile waits for the next ticket: the page stays with it, asking nothing.
+  assert.deepEqual([page.$('new-ticket').hidden, page.$('nt-discard').hidden, page.location.hash], [false, true, '#new-ticket']);
+  assert.deepEqual([thumbs(page), page.$('ticket-create').disabled], [[['blob:fake/5', 'Pasted image 1.jpg', '1.jpg']], false]);
+  assert.deepEqual(page.revokedUrls.sort(), ['blob:fake/1', 'blob:fake/2', 'blob:fake/3', 'blob:fake/4']);
 });
 
 test('setup client: an image upload that fails after the ticket was created keeps the ticket, and the form says which and why', async () => {
@@ -1232,9 +1882,10 @@ test('setup client: an image upload that fails after the ticket was created keep
   await page.flush();
   page.$('ticket-workspace').value = 'app';
   page.$('ticket-key').value = 'T-2';
+  page.$('ticket-key').dispatch('input');
   page.$('ticket-title').value = 'Two';
   page.$('ticket-request').value = 'r';
-  page.$('ticket-form').dispatch('submit');
+  page.$('ticket-create').click();
   await page.flush();
   posts(page)[0]!.respond(200, { ok: true, result: { workspace: 'app', ticket: 'T-2', path: '.software-factory/T-2.md', base: 'main' } });
   await page.flush();
@@ -1242,10 +1893,10 @@ test('setup client: an image upload that fails after the ticket was created keep
   await page.flush();
   posts(page)[2]!.respond(200, { ok: true, result: { name: '2.jpg', bytes: JPEG.length, type: 'image/jpeg' } });
   await page.flush();
-  // The drawer stays open with what failed; the ticket's fields and the images are cleared, and its card is highlighted.
-  assert.equal(page.$('drawer').hidden, false);
+  // The page stays with what failed; the ticket's fields and the images are cleared, and its card is highlighted.
+  assert.equal(page.$('new-ticket').hidden, false);
   assert.equal(page.$('ticket-status').textContent,
-    'Ticket created: .software-factory/T-2.md in app. Not attached: 1.png (attachment_type: Only PNG, JPEG, WebP and GIF images can be attached.). Add it on the ticket\'s page: paste or drop on its Images card.');
+    'Ticket created: .software-factory/T-2.md in app (base main). Plan it from its page. Not attached: 1.png (attachment_type: Only PNG, JPEG, WebP and GIF images can be attached.). Add it on the ticket\'s page: paste or drop on its Images card.');
   assert.deepEqual([page.$('ticket-key').value, page.$('ticket-images').hidden, page.$('ticket-create').disabled], ['', true, false]);
   page.streams.at(-1)!.emit('tickets', { tickets: [ticket('app/T-2')], archived: [] });
   assert.equal(waitingCard(page, 'app/T-2')!.classList.contains('hl'), true);
@@ -1253,9 +1904,10 @@ test('setup client: an image upload that fails after the ticket was created keep
   page.$('ticket-form').dispatch('paste', { clipboardData: files(new File([PNG], 'c.png')) });
   await page.flush();
   page.$('ticket-key').value = 'T-2';
+  page.$('ticket-key').dispatch('input');
   page.$('ticket-title').value = 'Again';
   page.$('ticket-request').value = 'r';
-  page.$('ticket-form').dispatch('submit');
+  page.$('ticket-create').click();
   await page.flush();
   posts(page)[3]!.respond(409, { ok: false, error: { code: 'ticket_exists', message: 'exists' } });
   await page.flush();
@@ -1266,10 +1918,7 @@ test('setup client: an image upload that fails after the ticket was created keep
 test('setup client: Create waits for images still being read, so each one pasted before Create goes up with this ticket (Fix 3, R2)', async () => {
   const page = await openPage([], [workspace('app')], []);
   page.$('open-new-ticket').click();
-  page.$('ticket-workspace').value = 'app';
-  page.$('ticket-key').value = 'T-3';
-  page.$('ticket-title').value = 'Three';
-  page.$('ticket-request').value = 'r';
+  fill(page, 'T-3', 'app');
   // Pasted, then Create at once: the image's bytes are still being read (released by the test) when Create is pressed.
   let release!: () => void;
   const gate = new Promise<void>((resolve) => (release = resolve));
@@ -1280,7 +1929,7 @@ test('setup client: Create waits for images still being read, so each one pasted
     }
   }
   page.$('ticket-form').dispatch('paste', { clipboardData: files(new SlowFile([PNG], 'shot.png')) });
-  page.$('ticket-form').dispatch('submit');
+  page.$('ticket-create').click();
   await page.flush();
   // Nothing is created while the image is read.
   assert.equal(posts(page).length, 0);
@@ -1292,22 +1941,123 @@ test('setup client: Create waits for images still being read, so each one pasted
   assert.equal(posts(page)[1]!.path, 'api/tickets/app/T-3/attachments?name=1.png');
   posts(page)[1]!.respond(200, { ok: true, result: { name: '1.png', bytes: PNG.length, type: 'image/png' } });
   await page.flush();
-  assert.deepEqual([page.$('drawer').hidden, thumbs(page)], [true, []]);
+  assert.deepEqual([page.$('new-ticket').hidden, thumbs(page)], [true, []]);
   assert.match(page.$('toast-text').textContent, /1 image attached\.$/);
 
   // An image refused while Create waits: nothing is created; the form says why, and Create again goes on without it.
   page.$('open-new-ticket').click();
-  page.$('ticket-key').value = 'T-4';
-  page.$('ticket-title').value = 'Four';
-  page.$('ticket-request').value = 'r';
+  fill(page, 'T-4', 'app');
   page.$('ticket-form').dispatch('paste', { clipboardData: files(new File(['plain text'], 'notes.png')) });
-  page.$('ticket-form').dispatch('submit');
+  page.$('ticket-create').click();
   await page.flush();
   assert.equal(posts(page).length, 2);
   assert.equal(page.$('ticket-status').textContent, 'Not added: notes.png (not a PNG, JPEG, WebP or GIF image).');
-  page.$('ticket-form').dispatch('submit');
+  page.$('ticket-create').click();
   await page.flush();
   assert.deepEqual([posts(page).length, posts(page)[2]!.path], [3, 'api/tickets']);
+});
+
+test('setup client: Discard while an image is read drops the read and releases the previews; Keep editing keeps the draft and the focus', async () => {
+  const page = await openPage([], [workspace('app')], []);
+  page.$('open-new-ticket').click();
+  page.$('ticket-form').dispatch('paste', { clipboardData: files(new File([PNG], 'kept.png')) });
+  await page.flush();
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => (release = resolve));
+  class SlowFile extends File {
+    override slice(...args: Parameters<File['slice']>): Blob {
+      const part = super.slice(...args);
+      return { arrayBuffer: async () => (await gate, part.arrayBuffer()) } as unknown as Blob;
+    }
+  }
+  page.$('ticket-form').dispatch('paste', { clipboardData: files(new SlowFile([GIF], 'slow.gif')) });
+  page.$('ticket-request').focus();
+  // The top bar's Board asks first; Keep editing keeps everything and the focus.
+  page.$('open-board').click();
+  assert.deepEqual([page.$('nt-discard').hidden, page.$('nt-discard-title').textContent, page.document.activeElement, page.location.hash], [false, 'Discard this ticket?', page.$('nt-keep'), '#new-ticket']);
+  page.$('nt-keep').click();
+  assert.deepEqual([page.$('nt-discard').hidden, page.document.activeElement, page.$('new-ticket').hidden, thumbs(page).length], [true, page.$('ticket-request'), false, 1]);
+  // Escape with the question open is Keep editing too.
+  page.$('open-board').click();
+  page.key('Escape');
+  assert.deepEqual([page.$('nt-discard').hidden, page.$('new-ticket').hidden], [true, false]);
+  // Discard: the previews are released, the board shows, and the read that ends later adds nothing.
+  page.$('open-board').click();
+  page.$('nt-discard-ok').click();
+  assert.deepEqual([page.$('new-ticket').hidden, page.$('cols').hidden, page.location.hash, thumbs(page)], [true, false, '#board', []]);
+  assert.deepEqual(page.revokedUrls, ['blob:fake/1']);
+  release();
+  await page.flush();
+  assert.deepEqual([thumbs(page), page.$('ticket-status').textContent, [...page.objectUrls.keys()]], [[], '', ['blob:fake/1']]);
+  // A new draft starts clean, and a clean page leaves without asking.
+  page.$('open-new-ticket').click();
+  assert.deepEqual([page.$('ticket-request').value, thumbs(page)], ['', []]);
+  page.$('open-home').click();
+  assert.deepEqual([page.$('nt-discard').hidden, page.location.hash], [true, '#home']);
+});
+
+test('setup client: a read of a discarded draft that never ends leaves the next draft clean: no question on leaving, its images read at once, its Create sent without waiting (Fix 7, R10)', async () => {
+  const page = await openPage([], [workspace('app')], []);
+  page.$('open-new-ticket').click();
+  fill(page, 'T-1', 'app');
+  // A file whose read waits for gate.
+  const gated = (gate: Promise<void>, bytes: BlobPart, name: string): File => new (class extends File {
+    override slice(...args: Parameters<File['slice']>): Blob {
+      const part = super.slice(...args);
+      return { arrayBuffer: async () => (await gate, part.arrayBuffer()) } as unknown as Blob;
+    }
+  })([bytes], name);
+  page.$('ticket-form').dispatch('paste', { clipboardData: files(gated(new Promise<void>(() => undefined), GIF, 'stuck.gif')) });
+  // Its Create waits for the read; Discard ends that wait without a create.
+  page.$('ticket-create').click();
+  await page.flush();
+  assert.deepEqual([posts(page).length, page.$('ticket-status').textContent], [0, 'Reading the pasted images…']);
+  page.$('open-board').click();
+  page.$('nt-discard-ok').click();
+  await page.flush();
+  assert.deepEqual([posts(page).length, page.$('ticket-status').textContent, page.location.hash], [0, '', '#board']);
+  // The next draft has no read under way: leaving its clean page asks nothing.
+  page.$('open-new-ticket').click();
+  page.$('open-home').click();
+  assert.deepEqual([page.$('nt-discard').hidden, page.location.hash], [true, '#home']);
+  // Its paste is read at once, and its Create goes out at once with that image.
+  page.$('open-new-ticket').click();
+  page.$('ticket-form').dispatch('paste', { clipboardData: files(new File([PNG], 'next.png')) });
+  await page.flush();
+  assert.deepEqual(thumbs(page).map((row) => row[2]), ['1.png']);
+  fill(page, 'T-2', 'app');
+  page.$('ticket-create').click();
+  await page.flush();
+  assert.deepEqual([posts(page).length, posts(page)[0]!.path, JSON.parse(posts(page)[0]!.body!).ticket], [1, 'api/tickets', 'T-2']);
+  posts(page)[0]!.respond(200, created('app', 'T-2'));
+  await page.flush();
+  assert.equal(posts(page)[1]!.path, 'api/tickets/app/T-2/attachments?name=1.png');
+  posts(page)[1]!.respond(200, { ok: true, result: { name: '1.png', bytes: PNG.length, type: 'image/png' } });
+  await page.flush();
+  assert.deepEqual([posts(page).length, thumbs(page)], [2, []]);
+  assert.match(page.$('toast-text').textContent, /1 image attached\.$/);
+
+  // A discarded draft's read that ends while the next draft's read is under way: that Create still waits for its own.
+  let releaseOld!: () => void;
+  let releaseNew!: () => void;
+  page.$('open-new-ticket').click();
+  page.$('ticket-form').dispatch('paste', { clipboardData: files(gated(new Promise<void>((resolve) => (releaseOld = resolve)), GIF, 'old.gif')) });
+  page.$('open-board').click();
+  page.$('nt-discard-ok').click();
+  page.$('open-new-ticket').click();
+  page.$('ticket-form').dispatch('paste', { clipboardData: files(gated(new Promise<void>((resolve) => (releaseNew = resolve)), PNG, 'new.png')) });
+  releaseOld();
+  await page.flush();
+  fill(page, 'T-3', 'app');
+  page.$('ticket-create').click();
+  await page.flush();
+  assert.deepEqual([posts(page).length, thumbs(page), page.$('ticket-status').textContent], [2, [], 'Reading the pasted images…']);
+  releaseNew();
+  await page.flush();
+  assert.deepEqual([posts(page).length, posts(page)[2]!.path, JSON.parse(posts(page)[2]!.body!).ticket], [3, 'api/tickets', 'T-3']);
+  posts(page)[2]!.respond(200, created('app', 'T-3'));
+  await page.flush();
+  assert.equal(posts(page)[3]!.path, 'api/tickets/app/T-3/attachments?name=1.png');
 });
 
 test('setup client: Create uploads the images of the moment it was pressed; one pasted while the ticket is being created stays for the next ticket (Fix 4, R2)', async () => {
@@ -1315,11 +2065,8 @@ test('setup client: Create uploads the images of the moment it was pressed; one 
   page.$('open-new-ticket').click();
   page.$('ticket-form').dispatch('paste', { clipboardData: files(new File([PNG], 'first.png')) });
   await page.flush();
-  page.$('ticket-workspace').value = 'app';
-  page.$('ticket-key').value = 'T-5';
-  page.$('ticket-title').value = 'Five';
-  page.$('ticket-request').value = 'r';
-  page.$('ticket-form').dispatch('submit');
+  fill(page, 'T-5', 'app');
+  page.$('ticket-create').click();
   await page.flush();
   assert.equal(posts(page)[0]!.path, 'api/tickets');
   // The create answer is late; an image pasted meanwhile is not part of this ticket, and × is off for the one being sent.
@@ -1338,12 +2085,10 @@ test('setup client: Create uploads the images of the moment it was pressed; one 
   assert.deepEqual(thumbs(page).map((row) => row[2]), ['1.gif']);
   assert.deepEqual(new Uint8Array(await page.objectUrls.get(thumbs(page)[0]![0])!.arrayBuffer()), GIF);
 
-  // A refused create keeps every image, and × is on again.
-  page.$('open-new-ticket').click();
-  page.$('ticket-key').value = 'T-5';
-  page.$('ticket-title').value = 'Again';
-  page.$('ticket-request').value = 'r';
-  page.$('ticket-form').dispatch('submit');
+  // A refused create keeps every image, and × is on again; the page stayed with the image.
+  assert.equal(page.$('new-ticket').hidden, false);
+  fill(page, 'T-5', 'app');
+  page.$('ticket-create').click();
   await page.flush();
   posts(page)[2]!.respond(409, { ok: false, error: { code: 'ticket_exists', message: 'exists' } });
   await page.flush();
@@ -1366,10 +2111,12 @@ function storage(entries: Record<string, string> = {}, refuse = false) {
   };
 }
 
-// The New ticket form filled for a ticket of a workspace.
+// The New ticket form filled for a ticket of a workspace, as typed (the key's input event: a typed key stays).
 function fill(page: Page, key: string, workspaceName = 'web'): void {
   page.$('ticket-workspace').value = workspaceName;
+  page.$('ticket-workspace').dispatch('change');
   page.$('ticket-key').value = key;
+  page.$('ticket-key').dispatch('input');
   page.$('ticket-title').value = `Ticket ${key}`;
   page.$('ticket-request').value = 'Make it so.';
 }
@@ -1377,7 +2124,8 @@ function fill(page: Page, key: string, workspaceName = 'web'): void {
 const created = (workspaceName: string, name: string) => ({ ok: true, result: { workspace: workspaceName, ticket: name, path: `.software-factory/${name}.md`, base: 'main' } });
 // The create's answer in a workspace with auto_planner.
 const createdAutoPlanner = (workspaceName: string, name: string) => ({ ok: true, result: { ...created(workspaceName, name).result, auto_planner: true } });
-const createdText = (workspaceName: string, name: string): string => `Ticket created: .software-factory/${name}.md in ${workspaceName} (base main), an empty skeleton in the Queue. Next: a click on its card opens the conversation; your words are its first message.`;
+// What the toast says of a created ticket: planned, its page opens; else plan it from its page.
+const createdText = (workspaceName: string, name: string, planned = false): string => `Ticket created: .software-factory/${name}.md in ${workspaceName} (base main).${planned ? '' : ' Plan it from its page.'}`;
 const pageReads = (page: Page, key: string): FetchRequest[] => page.requests.filter((request) => request.method === 'GET' && request.path === `api/tickets/${key}/page`);
 // The ticket's planned page as the server answers it: only its row matters to Create & plan.
 const answerPage = (request: FetchRequest, row: ReturnType<typeof ticket>): void => request.respond(200, { ticket: row, task: { text: '---\n---\n', sha256: 'a'.repeat(64) }, plan: null, check: null, history: [], queue: null });
@@ -1402,13 +2150,14 @@ test('setup client: the New ticket form starts on the workspace of the last tick
   const store = storage();
   const page = await openPage([], [workspace('app'), workspace('web')], [], undefined, { localStorage: store });
   assert.equal(page.$('ticket-workspace').value, 'app');
+  page.$('open-new-ticket').click();
   fill(page, 'W-7');
-  page.$('ticket-form').dispatch('submit');
+  page.$('ticket-create').click();
   await page.flush();
   posts(page)[0]!.respond(409, { ok: false, error: { code: 'ticket_exists', message: 'exists' } });
   await page.flush();
   assert.deepEqual([...store.items], []);
-  page.$('ticket-form').dispatch('submit');
+  page.$('ticket-create').click();
   await page.flush();
   posts(page)[1]!.respond(200, created('web', 'W-7'));
   await page.flush();
@@ -1417,26 +2166,26 @@ test('setup client: the New ticket form starts on the workspace of the last tick
   // Storage that throws: the first workspace, and a create without an error.
   const refused = await openPage([], [workspace('app'), workspace('web')], [], undefined, { localStorage: storage({}, true) });
   assert.equal(refused.$('ticket-workspace').value, 'app');
+  refused.$('open-new-ticket').click();
   fill(refused, 'W-7');
-  refused.$('ticket-form').dispatch('submit');
+  refused.$('ticket-create').click();
   await refused.flush();
   posts(refused)[0]!.respond(200, created('web', 'W-7'));
   await refused.flush();
-  assert.deepEqual([refused.$('drawer').hidden, refused.$('toast-text').textContent], [true, createdText('web', 'W-7')]);
+  assert.deepEqual([refused.$('new-ticket').hidden, refused.$('toast-text').textContent], [true, createdText('web', 'W-7')]);
 });
 
-test('setup client: Create & plan with ChatGPT opens the tab in the click itself, closes it on a refusal, points it at the conversation once created, then opens the ticket\'s page when it is listed', async () => {
+test('setup client: Create and plan with ChatGPT opens the tab in the click itself, closes it on a refusal, points it at the conversation once created, then opens the ticket\'s page when it is listed', async () => {
   const page = await openPage([], [workspace('app'), workspace('web')], []);
   page.$('open-new-ticket').click();
-  // The button sits after Create, off exactly when Create is.
-  assert.deepEqual([page.$('ticket-plan').textContent, page.$('ticket-plan').type, page.$('ticket-plan').disabled], ['Create & plan', 'button', false]);
-  assert.equal(page.$('ticket-plan').getAttribute('title'), 'Creates the ticket, then opens its planning conversation in a new tab (ChatGPT), or starts its planner session and opens its page (Claude Code)');
-  assert.equal(page.$('owner-claude').parentNode!.textContent.trim(), 'Claude Code, in a planner session');
+  // The primary action comes first, off exactly when Create only is.
+  assert.deepEqual([page.$('ticket-plan').textContent, page.$('ticket-plan').type, page.$('ticket-plan').disabled], ['Create and plan', 'button', false]);
+  assert.equal(page.$('owner-claude').parentNode!.textContent.trim(), 'ClaudeA planner session on the factory. You talk to it on the ticket\'s page.');
 
-  // A field missing: no tab, no request, Create's words.
+  // A field missing: no tab, no request, what the first invalid field needs.
   page.$('ticket-plan').click();
   await page.flush();
-  assert.deepEqual([page.opened, posts(page), page.$('ticket-status').textContent], [[], [], 'The workspace, the ticket key, the title and the request are all needed.']);
+  assert.deepEqual([page.opened, posts(page), page.$('ticket-status').textContent], [[], [], 'Add a key: the ticket\'s name, such as ABC-123.']);
 
   // Refused: the tab opened in the click's own call (before any wait) closes; the form says why and keeps the input.
   fill(page, 'W-7');
@@ -1448,7 +2197,7 @@ test('setup client: Create & plan with ChatGPT opens the tab in the click itself
   posts(page)[0]!.respond(409, { ok: false, error: { code: 'ticket_exists', message: 'exists' } });
   await page.flush();
   assert.equal(page.opened[0]!.tab!.closed, true);
-  assert.deepEqual([page.$('ticket-status').textContent, page.$('ticket-key').value, page.$('ticket-plan').disabled], ['ticket_exists: exists', 'W-7', false]);
+  assert.deepEqual([page.$('ticket-status').textContent, page.$('ticket-key').value, page.$('ticket-plan').disabled], ['Not created: exists', 'W-7', false]);
 
   // Created: the tab gets the server's URL read from the ticket's page; the drawer closes with Create's words.
   page.$('ticket-plan').click();
@@ -1462,7 +2211,7 @@ test('setup client: Create & plan with ChatGPT opens the tab in the click itself
   await page.flush();
   const tab = page.opened[1]!.tab!;
   assert.deepEqual([tab.location.href, tab.opener, tab.closed], [row.conversation.url, null, false]);
-  assert.deepEqual([page.$('drawer').hidden, page.$('toast-text').textContent, page.location.hash], [true, createdText('web', 'W-7'), '#board']);
+  assert.deepEqual([page.$('new-ticket').hidden, page.$('toast-text').textContent, page.location.hash, page.$('ticket-status').textContent], [false, createdText('web', 'W-7', true), '#new-ticket', 'Created web/W-7: its page opens once the board lists it.']);
   // The ticket's page opens once the stream lists the ticket.
   page.streams.at(-1)!.emit('tickets', { tickets: [row], archived: [] });
   await page.flush();
@@ -1497,7 +2246,7 @@ test('setup client: Create & plan without a link closes the tab, with a blocked 
   answerPage(pageReads(page, 'web/W-7')[0]!, ticket('web/W-7', { conversation: { message: 'x'.repeat(9000), url: null } }));
   await page.flush();
   assert.deepEqual([page.opened[0]!.tab!.closed, page.opened[0]!.tab!.location.href], [true, '']);
-  assert.equal(page.$('toast-text').textContent, `${createdText('web', 'W-7')} ${LINKLESS}`);
+  assert.equal(page.$('toast-text').textContent, `${createdText('web', 'W-7', true)} ${LINKLESS}`);
   page.streams.at(-1)!.emit('tickets', { tickets: [ticket('web/W-7')], archived: [] });
   await page.flush();
   assert.equal(page.location.hash, '#web/W-7/ticket');
@@ -1512,7 +2261,7 @@ test('setup client: Create & plan without a link closes the tab, with a blocked 
   await page.flush();
   pageReads(page, 'web/W-8')[0]!.fail();
   await page.flush();
-  assert.deepEqual([page.opened[1]!.tab!.closed, page.$('toast-text').textContent], [true, `${createdText('web', 'W-8')} ${LINKLESS}`]);
+  assert.deepEqual([page.opened[1]!.tab!.closed, page.$('toast-text').textContent], [true, `${createdText('web', 'W-8', true)} ${LINKLESS}`]);
 
   // The browser blocks the tab: nothing is read, no error, the toast says so, the ticket's page opens.
   page.$('ticket').querySelector('[data-back]')!.click();
@@ -1525,7 +2274,7 @@ test('setup client: Create & plan without a link closes the tab, with a blocked 
   posts(page)[2]!.respond(200, created('web', 'W-9'));
   await page.flush();
   assert.equal(pageReads(page, 'web/W-9').length, 0);
-  assert.deepEqual([page.$('drawer').hidden, page.$('toast-text').textContent], [true, `${createdText('web', 'W-9')} ${BLOCKED}`]);
+  assert.deepEqual([page.$('new-ticket').hidden, page.$('toast-text').textContent], [false, `${createdText('web', 'W-9', true)} ${BLOCKED}`]);
   page.streams.at(-1)!.emit('tickets', { tickets: [ticket('web/W-9')], archived: [] });
   await page.flush();
   assert.equal(page.location.hash, '#web/W-9/ticket');
@@ -1544,7 +2293,7 @@ test('setup client: Create & plan without a link closes the tab, with a blocked 
   assert.equal(posts(page).length, 4);
   posts(page)[3]!.respond(200, created('web', 'W-10'));
   await page.flush();
-  assert.deepEqual([pageReads(page, 'web/W-10').length, page.$('toast-text').textContent], [0, createdText('web', 'W-10')]);
+  assert.deepEqual([pageReads(page, 'web/W-10').length, page.$('toast-text').textContent], [0, createdText('web', 'W-10', true)]);
   assert.equal(posts(page).length, 5);
   assert.deepEqual([posts(page)[4]!.path, posts(page)[4]!.body], ['api/tickets/web/W-10/planner', '{}']);
   const row = ticket('web/W-10', { owner: 'claude_code' });
@@ -1561,16 +2310,19 @@ test('setup client: Create & plan without a link closes the tab, with a blocked 
   assert.equal(posts(page).length, 5);
 });
 
-test('setup client: Create with Claude Code, answered with auto_planner, is Create & plan: the images go up, then the planner starts once, and the ticket\'s page opens; an image that fails still starts it and keeps the form open', async () => {
-  const page = await openPage([], [workspace('web')], []);
+test('setup client: Create only with Claude, answered with auto_planner, is Create and plan: the images go up, then the planner starts once, and the ticket\'s page opens; an image that fails still starts it and keeps the form open', async () => {
+  const page = await openPage([], [workspace('web', 0, null, null, { auto_planner: true })], []);
   page.$('open-new-ticket').click();
   page.$('owner-chatgpt').checked = false;
   page.$('owner-claude').checked = true;
+  page.$('owner-claude').dispatch('change');
+  // The page says so before anything is sent.
+  assert.equal(page.$('ticket-actions-hint').textContent, 'Create and plan starts a Claude planner session and opens the ticket\'s page. Create only does the same here: this workspace starts its planner on its own.');
   const create = async (key: string): Promise<FetchRequest> => {
     page.$('ticket-form').dispatch('paste', { clipboardData: files(new File([PNG], 'shot.png')) });
     await page.flush();
     fill(page, key);
-    page.$('ticket-form').dispatch('submit');
+    page.$('ticket-create').click();
     await page.flush();
     const before = posts(page).length;
     posts(page).at(-1)!.respond(200, createdAutoPlanner('web', key));
@@ -1588,7 +2340,7 @@ test('setup client: Create with Claude Code, answered with auto_planner, is Crea
   await page.flush();
   assert.equal(posts(page).length, 3);
   assert.deepEqual([posts(page)[2]!.path, posts(page)[2]!.body], ['api/tickets/web/W-8/planner', '{}']);
-  assert.deepEqual([page.opened.length, page.$('drawer').hidden, page.$('toast-text').textContent], [0, true, `${createdText('web', 'W-8')} 1 image attached.`]);
+  assert.deepEqual([page.opened.length, page.$('new-ticket').hidden, page.$('toast-text').textContent], [0, false, `${createdText('web', 'W-8', true)} 1 image attached.`]);
   const message = 'Claude Code does not trust the planning copy of web yet: run sf planner trust web, accept its trust dialog, then start the planner again.';
   posts(page)[2]!.respond(409, { ok: false, error: { code: 'planning_copy_untrusted', message } });
   await page.flush();
@@ -1610,28 +2362,28 @@ test('setup client: Create with Claude Code, answered with auto_planner, is Crea
   await page.flush();
   assert.equal(posts(page).length, 6);
   assert.deepEqual([posts(page)[5]!.path, posts(page)[5]!.body], ['api/tickets/web/W-9/planner', '{}']);
-  assert.deepEqual([page.$('drawer').hidden, page.$('ticket-status').textContent],
-    [false, 'Ticket created: .software-factory/W-9.md in web. Not attached: 1.png (attachment_type: no). Add it on the ticket\'s page: paste or drop on its Images card.']);
+  assert.deepEqual([page.$('new-ticket').hidden, page.$('ticket-status').textContent],
+    [false, 'Ticket created: .software-factory/W-9.md in web (base main). Not attached: 1.png (attachment_type: no). Add it on the ticket\'s page: paste or drop on its Images card.']);
   posts(page)[5]!.respond(200, { ok: true, result: { started: true, session: { ...SESSION, name: 'Planner web W-9' } } });
   await page.flush();
   assert.equal(page.$('toast-text').textContent, 'The planner of web/W-9 started.');
   page.streams.at(-1)!.emit('tickets', { tickets: [row, ticket('web/W-9', { owner: 'claude_code' })], archived: [] });
   await page.flush();
-  assert.deepEqual([page.location.hash, page.$('drawer').hidden, posts(page).length, page.opened.length], ['#board', false, 6, 0]);
+  assert.deepEqual([page.location.hash, page.$('new-ticket').hidden, posts(page).length, page.opened.length], ['#new-ticket', false, 6, 0]);
 });
 
-test('setup client: Create starts no planner when the answer has no auto_planner, nor for ChatGPT when it has; no page opens', async () => {
+test('setup client: Create only starts no planner when the answer has no auto_planner, nor for ChatGPT when it has; no page opens', async () => {
   const page = await openPage([], [workspace('web')], []);
-  // Claude Code, the answer without auto_planner: Create as it was.
+  // Claude, the answer without auto_planner: Create only as it was.
   page.$('open-new-ticket').click();
   page.$('owner-chatgpt').checked = false;
   page.$('owner-claude').checked = true;
   fill(page, 'W-8');
-  page.$('ticket-form').dispatch('submit');
+  page.$('ticket-create').click();
   await page.flush();
   posts(page)[0]!.respond(200, created('web', 'W-8'));
   await page.flush();
-  assert.deepEqual([posts(page).length, page.$('drawer').hidden, page.$('toast-text').textContent], [1, true, createdText('web', 'W-8')]);
+  assert.deepEqual([posts(page).length, page.$('new-ticket').hidden, page.$('toast-text').textContent], [1, true, createdText('web', 'W-8')]);
   page.streams.at(-1)!.emit('tickets', { tickets: [ticket('web/W-8', { owner: 'claude_code' })], archived: [] });
   await page.flush();
   assert.equal(page.location.hash, '#board');
@@ -1641,18 +2393,18 @@ test('setup client: Create starts no planner when the answer has no auto_planner
   page.$('owner-claude').checked = false;
   page.$('owner-chatgpt').checked = true;
   fill(page, 'W-9');
-  page.$('ticket-form').dispatch('submit');
+  page.$('ticket-create').click();
   await page.flush();
   posts(page)[1]!.respond(200, createdAutoPlanner('web', 'W-9'));
   await page.flush();
-  assert.deepEqual([posts(page).length, page.opened.length, page.$('drawer').hidden, page.$('toast-text').textContent], [2, 0, true, createdText('web', 'W-9')]);
+  assert.deepEqual([posts(page).length, page.opened.length, page.$('new-ticket').hidden, page.$('toast-text').textContent], [2, 0, true, createdText('web', 'W-9')]);
   page.streams.at(-1)!.emit('tickets', { tickets: [ticket('web/W-8', { owner: 'claude_code' }), ticket('web/W-9')], archived: [] });
   await page.flush();
   assert.equal(page.location.hash, '#board');
   assert.equal(pageReads(page, 'web/W-9').length, 0);
 });
 
-test('setup client: a ticket Create & plan made opens only where the create left the user; Create alone opens nothing', async () => {
+test('setup client: a ticket Create and plan made opens only where the create left the user; Create only opens nothing', async () => {
   const page = await openPage([], [workspace('web')], []);
   page.$('open-new-ticket').click();
   fill(page, 'W-7');
@@ -1662,17 +2414,18 @@ test('setup client: a ticket Create & plan made opens only where the create left
   await page.flush();
   answerPage(pageReads(page, 'web/W-7')[0]!, ticket('web/W-7'));
   await page.flush();
-  // The New ticket drawer opened again before the stream lists it: nothing opens, and the wait is over.
-  page.$('open-new-ticket').click();
+  // The user went to Stats before the stream lists it: nothing opens, and the wait is over.
+  page.$('open-more').click();
+  page.$('open-stats').click();
   page.streams.at(-1)!.emit('tickets', { tickets: [ticket('web/W-7')], archived: [] });
   await page.flush();
-  assert.deepEqual([page.location.hash, page.$('drawer').hidden], ['#board', false]);
-  page.$('drawer-close').click();
+  assert.equal(page.location.hash, '#stats');
+  page.$('open-board').click();
   page.streams.at(-1)!.emit('tickets', { tickets: [ticket('web/W-7')], archived: [] });
   await page.flush();
   assert.equal(page.location.hash, '#board');
 
-  // Create & plan answered, then Create: the plain create drops the earlier wait; nothing opens.
+  // Create and plan answered, then Create only: the plain create drops the earlier wait; nothing opens.
   page.$('open-new-ticket').click();
   fill(page, 'W-8');
   page.$('ticket-plan').click();
@@ -1681,9 +2434,8 @@ test('setup client: a ticket Create & plan made opens only where the create left
   await page.flush();
   answerPage(pageReads(page, 'web/W-8')[0]!, ticket('web/W-8'));
   await page.flush();
-  page.$('open-new-ticket').click();
   fill(page, 'W-9');
-  page.$('ticket-form').dispatch('submit');
+  page.$('ticket-create').click();
   await page.flush();
   posts(page)[2]!.respond(200, created('web', 'W-9'));
   await page.flush();
@@ -1698,11 +2450,7 @@ test('setup client: a create sent while an earlier Create & plan still reads its
   page.$('open-new-ticket').click();
   const submit = async (key: string, plan: boolean, index: number): Promise<void> => {
     fill(page, key);
-    if (plan) {
-      page.$('ticket-plan').click();
-    } else {
-      page.$('ticket-form').dispatch('submit');
-    }
+    page.$(plan ? 'ticket-plan' : 'ticket-create').click();
     await page.flush();
     posts(page)[index]!.respond(200, created('web', key));
     await page.flush();
@@ -1731,25 +2479,25 @@ test('setup client: a create sent while an earlier Create & plan still reads its
   assert.deepEqual([page.opened[1]!.tab!.location.href, page.opened[2]!.tab!.location.href], [ticket('web/W-3').conversation.url, ticket('web/W-4').conversation.url]);
   page.streams.at(-1)!.emit('tickets', { tickets: [ticket('web/W-1'), ticket('web/W-2'), ticket('web/W-3')], archived: [] });
   await page.flush();
-  assert.equal(page.location.hash, '#board');
+  assert.equal(page.location.hash, '#new-ticket');
   page.streams.at(-1)!.emit('tickets', { tickets: [ticket('web/W-1'), ticket('web/W-2'), ticket('web/W-3'), ticket('web/W-4')], archived: [] });
   await page.flush();
   assert.equal(page.location.hash, '#web/W-4/ticket');
 
   // W-5's read answers while the newer W-6 is still being created: the form stays W-6's (its status,
-  // the drawer open), W-5's outcome goes to the toast, and W-6's refusal shows in the form.
+  // the page shown), W-5's outcome goes to the toast, and W-6's refusal shows in the form.
   page.$('ticket').querySelector('[data-back]')!.click();
   page.$('open-new-ticket').click();
   await submit('W-5', true, 4);
   fill(page, 'W-6');
-  page.$('ticket-form').dispatch('submit');
+  page.$('ticket-create').click();
   await page.flush();
   answerPage(pageReads(page, 'web/W-5')[0]!, ticket('web/W-5'));
   await page.flush();
-  assert.deepEqual([page.$('drawer').hidden, page.$('ticket-status').textContent, page.$('toast-text').textContent], [false, 'Sending…', createdText('web', 'W-5')]);
+  assert.deepEqual([page.$('new-ticket').hidden, page.$('ticket-status').textContent, page.$('toast-text').textContent], [false, 'Creating the ticket…', createdText('web', 'W-5', true)]);
   posts(page)[5]!.respond(409, { ok: false, error: { code: 'ticket_exists', message: 'exists' } });
   await page.flush();
-  assert.deepEqual([page.$('drawer').hidden, page.$('ticket-status').textContent, page.$('ticket-key').value], [false, 'ticket_exists: exists', 'W-6']);
+  assert.deepEqual([page.$('new-ticket').hidden, page.$('ticket-status').textContent, page.$('ticket-key-error').textContent, page.$('ticket-key').value], [false, 'Not created: exists', 'exists', 'W-6']);
 
   // An image of W-7 not attached, its read answering while the newer W-8 is being created: W-7's words go to the toast.
   page.$('ticket-form').dispatch('paste', { clipboardData: files(new File([PNG], 'shot.png')) });
@@ -1758,12 +2506,12 @@ test('setup client: a create sent while an earlier Create & plan still reads its
   posts(page)[7]!.respond(400, { ok: false, error: { code: 'attachment_type', message: 'no' } });
   await page.flush();
   fill(page, 'W-8');
-  page.$('ticket-form').dispatch('submit');
+  page.$('ticket-create').click();
   await page.flush();
   answerPage(pageReads(page, 'web/W-7')[0]!, ticket('web/W-7'));
   await page.flush();
-  assert.deepEqual([page.$('drawer').hidden, page.$('ticket-status').textContent], [false, 'Sending…']);
-  assert.equal(page.$('toast-text').textContent, 'Ticket created: .software-factory/W-7.md in web. Not attached: 1.png (attachment_type: no). Add it on the ticket\'s page: paste or drop on its Images card.');
+  assert.deepEqual([page.$('new-ticket').hidden, page.$('ticket-status').textContent], [false, 'Creating the ticket…']);
+  assert.equal(page.$('toast-text').textContent, 'Ticket created: .software-factory/W-7.md in web (base main). Not attached: 1.png (attachment_type: no). Add it on the ticket\'s page: paste or drop on its Images card.');
 });
 
 test('setup client: Create & plan uploads the images before it reads the link; an upload that fails keeps the form open with Create\'s words, still points the tab, and opens no page', async () => {
@@ -1780,7 +2528,7 @@ test('setup client: Create & plan uploads the images before it reads the link; a
     await page.flush();
     return { create, upload: posts(page).at(-1)! };
   };
-  const failText = (key: string): string => `Ticket created: .software-factory/${key}.md in web. Not attached: 1.png (attachment_type: no). Add it on the ticket's page: paste or drop on its Images card.`;
+  const failText = (key: string): string => `Ticket created: .software-factory/${key}.md in web (base main). Not attached: 1.png (attachment_type: no). Add it on the ticket's page: paste or drop on its Images card.`;
 
   // Every image attached: the upload, then the read; Create's words with the count, then the page.
   const first = await plan('W-1');
@@ -1792,7 +2540,7 @@ test('setup client: Create & plan uploads the images before it reads the link; a
   assert.ok(page.requests.indexOf(first.upload) < page.requests.indexOf(read));
   answerPage(read, ticket('web/W-1'));
   await page.flush();
-  assert.deepEqual([page.opened[0]!.tab!.location.href, page.$('toast-text').textContent], [ticket('web/W-1').conversation.url, `${createdText('web', 'W-1')} 1 image attached.`]);
+  assert.deepEqual([page.opened[0]!.tab!.location.href, page.$('toast-text').textContent], [ticket('web/W-1').conversation.url, `${createdText('web', 'W-1', true)} 1 image attached.`]);
   page.streams.at(-1)!.emit('tickets', { tickets: [ticket('web/W-1')], archived: [] });
   await page.flush();
   assert.equal(page.location.hash, '#web/W-1/ticket');
@@ -1805,10 +2553,10 @@ test('setup client: Create & plan uploads the images before it reads the link; a
   await page.flush();
   answerPage(pageReads(page, 'web/W-2')[0]!, ticket('web/W-2'));
   await page.flush();
-  assert.deepEqual([page.opened[1]!.tab!.location.href, page.$('drawer').hidden, page.$('ticket-status').textContent], [ticket('web/W-2').conversation.url, false, failText('W-2')]);
+  assert.deepEqual([page.opened[1]!.tab!.location.href, page.$('new-ticket').hidden, page.$('ticket-status').textContent], [ticket('web/W-2').conversation.url, false, failText('W-2')]);
   page.streams.at(-1)!.emit('tickets', { tickets: [ticket('web/W-1'), ticket('web/W-2')], archived: [] });
   await page.flush();
-  assert.deepEqual([page.location.hash, page.$('drawer').hidden], ['#board', false]);
+  assert.deepEqual([page.location.hash, page.$('new-ticket').hidden], ['#new-ticket', false]);
 
   // Without a link, the status line ends with where the conversation is.
   const third = await plan('W-3');
@@ -1966,113 +2714,346 @@ test('setup client: a workspace\'s Engine… shows its mode and revision; Previe
 const sourced = (name: string, source: 'planner' | 'jira', problem: string | null = null) => ({ ...workspace(name), planning_source: source, planning_problem: problem }) as ReturnType<typeof workspace>;
 const PROBLEM = 'workflows/bad.yaml:5:5: planning.request.planning_source: Expected "planner" or "jira".';
 
-test('setup client: a Jira workspace\'s New ticket: Fill is a read-only preview of the issue, Create sends the key with planning_source jira and opens the created Task; a planner workspace gets the editable form back; a workflow that does not load says why', async () => {
+test('setup client: a workspace whose plans are Jira issues asks only for the issue: Create and check posts it with an empty title and request, waits for the images, posts {} once to its check (check_running is a check under way), and opens its page without a planner; a planner workspace gets its fields back; a workflow that does not load says why', async () => {
   const page = await openPage([], [sourced('jira', 'jira'), sourced('web', 'planner'), sourced('bad', 'planner', PROBLEM)], []);
   const choose = async (name: string): Promise<void> => {
     page.$('ticket-workspace').value = name;
     page.$('ticket-workspace').dispatch('change');
     await page.flush();
   };
-  const note = (): FakeElement => page.document.querySelectorAll('#ticket-source')[0]!;
-  const fields = (): string[] => [page.$('ticket-title').value, page.$('ticket-request').value];
-  const readOnly = (id: string): boolean => (page.$(id) as unknown as { readOnly?: boolean }).readOnly === true;
+  const shown = (...ids: string[]): boolean[] => ids.map((id) => !page.$(id).hidden);
   page.$('open-new-ticket').click();
   await choose('web');
   page.$('ticket-title').value = 'My title';
   await choose('jira');
-  // The Jira form: the title and the request read-only and cleared, Create & plan hidden, the line says where the plan comes from.
-  assert.deepEqual([readOnly('ticket-title'), readOnly('ticket-request'), page.$('ticket-plan').hidden, ...fields()], [true, true, true, '', '']);
-  assert.match(note().textContent, /^This workspace takes its plans from Jira: Fill shows the issue/);
-  assert.equal(note().hidden, false);
-  const hints = (): string[] => page.$('ticket-form').querySelectorAll('.hint').map((node) => node.textContent);
-  assert.ok(hints().some((hint) => hint.startsWith('A preview only: Create reads the issue again')), hints().join(' | '));
-  assert.equal(hints().some((hint) => hint.startsWith('Not written into the Task file')), false);
-  page.$('ticket-key').value = 'ABC-1';
-  page.$('ticket-key').dispatch('input');
-  page.$('ticket-fill').click();
+  // The Jira plan's form: the issue, "The Jira issue is the plan.", Create and check; no key, no planner fields or actions.
+  assert.deepEqual(shown('ticket-issue-field', 'ticket-check', 'ticket-key-field', 'ticket-title-field', 'ticket-request-field', 'ticket-planner', 'ticket-plan', 'ticket-create', 'ticket-fill'), [true, true, false, false, false, false, false, false, false]);
+  assert.deepEqual([page.$('ticket-issue-hint').textContent, page.$('ticket-check').textContent, page.$('ticket-kbd').textContent], ['The Jira issue is the plan.', 'Create and check', 'Ctrl+Enter: create and check']);
+  assert.equal(page.$('nt-rail').querySelector('li b')!.textContent, 'The Jira issue is the plan');
+  // No issue: nothing sent, the issue says so and has the focus.
+  page.$('ticket-check').click();
   await page.flush();
-  assert.deepEqual([posts(page)[0]!.path, JSON.parse(posts(page)[0]!.body!)], ['api/tickets/jira/ABC-1/import', {}]);
-  posts(page)[0]!.respond(200, { ok: true, result: { ticket: 'ABC-1', title: 'Export', request: 'Imported.\n', images: [], jira_points: { issue: 'ABC-1', raw: 4, points: 5 } } });
+  assert.deepEqual([posts(page).length, page.$('ticket-issue-error').textContent, page.document.activeElement], [0, 'Add the Jira issue: it is the plan, such as ABC-123.', page.$('ticket-issue')]);
+  // With an image: the create, then the image, then one check; Ctrl+Enter is Create and check.
+  page.$('ticket-issue').value = ' ABC-1 ';
+  page.$('ticket-issue').dispatch('input');
+  page.$('ticket-form').dispatch('paste', { clipboardData: files(new File([PNG], 'shot.png')) });
   await page.flush();
-  assert.deepEqual(fields(), ['Export', 'Imported.\n']);
-  // Create: the key and the intent, no estimate; the created Task opens once listed.
-  page.$('ticket-form').dispatch('submit');
+  page.$('ticket-issue').focus();
+  page.key('Enter', { ctrlKey: true });
+  page.$('ticket-check').click();
   await page.flush();
-  assert.deepEqual([posts(page)[1]!.path, JSON.parse(posts(page)[1]!.body!)], ['api/tickets', { workspace: 'jira', ticket: 'ABC-1', title: 'Export', request: 'Imported.\n', owner: 'chatgpt', planning_source: 'jira' }]);
-  posts(page)[1]!.respond(200, { ok: true, result: { workspace: 'jira', ticket: 'ABC-1', path: '.software-factory/ABC-1.md', base: 'main', planning_source: 'jira' } });
+  assert.equal(posts(page).length, 1);
+  assert.deepEqual([posts(page)[0]!.path, JSON.parse(posts(page)[0]!.body!)], ['api/tickets', { workspace: 'jira', ticket: 'ABC-1', title: '', request: '', planning_source: 'jira' }]);
+  posts(page)[0]!.respond(200, { ok: true, result: { workspace: 'jira', ticket: 'ABC-1', path: '.software-factory/ABC-1.md', base: 'main', planning_source: 'jira' } });
   await page.flush();
-  assert.equal(page.$('toast-text').textContent, 'Saved .software-factory/ABC-1.md in jira (base main) from the Jira issue. Next: read it, check it and approve it on its page.');
-  assert.equal(page.$('drawer').hidden, true);
+  assert.deepEqual([posts(page).length, posts(page)[1]!.path], [2, 'api/tickets/jira/ABC-1/attachments?name=1.png']);
+  posts(page)[1]!.respond(200, { ok: true, result: { name: '1.png', bytes: PNG.length, type: 'image/png' } });
+  await page.flush();
+  assert.deepEqual([posts(page).length, posts(page)[2]!.path, posts(page)[2]!.body], [3, 'api/tickets/jira/ABC-1/check', '{}']);
+  posts(page)[2]!.respond(409, { ok: false, error: { code: 'check_running', message: 'A Task check of jira/ABC-1 is already running.' } });
+  await page.flush();
+  assert.equal(page.$('toast-text').textContent, 'Saved .software-factory/ABC-1.md in jira (base main) from the Jira issue. Its check is already running. 1 image attached.');
+  // Its page opens once listed; no planner starts, no tab opens.
   page.streams.at(-1)!.emit('tickets', { tickets: [ticket('jira/ABC-1')], archived: [] });
   await page.flush();
-  assert.ok(page.requests.some((request) => request.path === 'api/tickets/jira/ABC-1/page'));
-  // Only the key is needed in a Jira workspace; a planner workspace needs every field.
-  page.location.hash = '#board';
-  await page.flush();
+  assert.equal(page.location.hash, '#jira/ABC-1/ticket');
+  assert.deepEqual([posts(page).length, page.opened.length, posts(page).some((request) => request.path.endsWith('/planner'))], [3, 0, false]);
+  // A started check says so; a check that does not start says why; a taken issue says so under the issue.
   page.$('open-new-ticket').click();
   await choose('jira');
-  page.$('ticket-key').value = 'ABC-2';
-  page.$('ticket-form').dispatch('submit');
+  page.$('ticket-issue').value = 'ABC-2';
+  page.$('ticket-check').click();
   await page.flush();
-  assert.deepEqual(JSON.parse(posts(page)[2]!.body!), { workspace: 'jira', ticket: 'ABC-2', title: '', request: '', owner: 'chatgpt', planning_source: 'jira' });
-  posts(page)[2]!.respond(409, { ok: false, error: { code: 'ticket_exists', message: 'exists' } });
+  posts(page)[3]!.respond(409, { ok: false, error: { code: 'ticket_exists', message: 'ABC-2 exists: choose another key.' } });
   await page.flush();
-  // Back to a planner workspace: editable, cleared, Create & plan back, no line.
+  assert.deepEqual([page.$('ticket-issue-error').textContent, page.document.activeElement, posts(page).length], ['ABC-2 exists: choose another key.', page.$('ticket-issue'), 4]);
+  page.$('ticket-issue').value = 'ABC-3';
+  page.$('ticket-check').click();
+  await page.flush();
+  posts(page)[4]!.respond(200, { ok: true, result: { workspace: 'jira', ticket: 'ABC-3', path: '.software-factory/ABC-3.md', base: 'main', planning_source: 'jira' } });
+  await page.flush();
+  posts(page)[5]!.respond(503, { ok: false, error: { code: 'check_unavailable', message: 'No checker.' } });
+  await page.flush();
+  assert.equal(page.$('toast-text').textContent, 'Saved .software-factory/ABC-3.md in jira (base main) from the Jira issue. Its check did not start (check_unavailable: No checker.): start it on its page.');
+  assert.equal(posts(page).length, 6);
+  // Back to a planner workspace: its fields and actions, the title as it was typed.
+  page.$('ticket').querySelector('[data-back]')!.click();
+  page.$('open-new-ticket').click();
   await choose('web');
-  assert.deepEqual([readOnly('ticket-title'), readOnly('ticket-request'), page.$('ticket-plan').hidden, ...fields(), note().hidden], [false, false, false, '', '', true]);
-  assert.ok(hints().some((hint) => hint.startsWith('Not written into the Task file')), hints().join(' | '));
-  page.$('ticket-form').dispatch('submit');
-  await page.flush();
-  assert.equal(posts(page).length, 3);
-  assert.equal(page.$('ticket-status').textContent, 'The workspace, the ticket key, the title and the request are all needed.');
+  assert.deepEqual(shown('ticket-key-field', 'ticket-title-field', 'ticket-request-field', 'ticket-planner', 'ticket-plan', 'ticket-create', 'ticket-check', 'ticket-issue-field'), [true, true, true, true, true, true, false, false]);
+  assert.equal(page.$('ticket-source').hidden, true);
   // A workflow that does not load: planner, and the line says why.
   await choose('bad');
-  assert.equal(readOnly('ticket-title'), false);
-  assert.equal(note().textContent, `This workspace's workflow does not load, so New ticket plans with a planner session: ${PROBLEM}`);
+  assert.deepEqual([page.$('ticket-source').hidden, page.$('ticket-source').textContent], [false, `This workspace's workflow does not load, so New ticket plans with a planner session: ${PROBLEM}`]);
 });
 
-test('setup client: a Jira workspace\'s Fill answered after the key or the workspace changed shows no preview, with or without jira_points; the current pair\'s answer does', async () => {
-  const page = await openPage([], [sourced('jira', 'jira'), sourced('other', 'jira')], []);
-  const choose = async (name: string): Promise<void> => {
+test('setup client: Create and check of a Jira issue that is no issue key sends nothing: the issue says so and has the focus; a valid key, the largest included, is sent (Fix 9, R14)', async () => {
+  const page = await openPage([], [sourced('jira', 'jira')], []);
+  page.$('open-new-ticket').click();
+  await page.flush();
+  const NOT_A_KEY = 'A Jira issue is its project\'s capital letters, a "-" and its number, such as ABC-123.';
+  for (const issue of ['../ABC', 'abc-1', 'ABC-', '-1', 'ABC 1', '1ABC-1', 'ABC-1/check', `A${'B'.repeat(20)}-1`, `ABC-${'1'.repeat(11)}`]) {
+    page.$('ticket-issue').value = issue;
+    page.$('ticket-issue').dispatch('input');
+    page.$('ticket-title').focus();
+    page.$('ticket-check').click();
+    await page.flush();
+    assert.deepEqual([posts(page).length, page.$('ticket-issue-error').textContent, page.$('ticket-issue-error').hidden, page.$('ticket-issue').getAttribute('aria-invalid'), page.$('ticket-status').textContent, page.document.activeElement === page.$('ticket-issue')], [0, NOT_A_KEY, false, 'true', NOT_A_KEY, true], issue);
+  }
+  // Ctrl+Enter too.
+  page.key('Enter', { ctrlKey: true });
+  await page.flush();
+  assert.equal(posts(page).length, 0);
+  // Typing clears the error; the largest key the server takes is sent.
+  const largest = `A${'_'.repeat(19)}-${'9'.repeat(10)}`;
+  page.$('ticket-issue').value = largest;
+  page.$('ticket-issue').dispatch('input');
+  assert.equal(page.$('ticket-issue-error').hidden, true);
+  page.$('ticket-check').click();
+  await page.flush();
+  assert.deepEqual([posts(page).length, JSON.parse(posts(page)[0]!.body!).ticket], [1, largest]);
+});
+
+test('setup client: a title the server would refuse (over 200 characters, a NUL) sends nothing from either action or Ctrl+Enter: the title says so and has the focus; 200 characters are sent (Fix 10, R15)', async () => {
+  const page = await openPage([], [workspace('web', 0, null, null, { suggested_key: 'W-9' })], []);
+  page.$('open-new-ticket').click();
+  const refused = (text: string, label: string): void => {
+    assert.deepEqual([posts(page).length, page.opened.length, page.$('ticket-title-error').textContent, page.$('ticket-title-error').hidden, page.$('ticket-title').getAttribute('aria-invalid'), page.$('ticket-status').textContent, page.document.activeElement === page.$('ticket-title')], [0, 0, text, false, 'true', text, true], label);
+  };
+  const LONG = 'A title is at most 200 characters; this one has 201.';
+  // The spaces around the words are trimmed before the count, as on the server.
+  page.$('ticket-title').value = `  ${'t'.repeat(201)}  `;
+  for (const action of ['ticket-plan', 'ticket-create']) {
+    page.$('ticket-key').focus();
+    page.$(action).click();
+    await page.flush();
+    refused(LONG, action);
+  }
+  page.$('ticket-key').focus();
+  page.key('Enter', { ctrlKey: true });
+  await page.flush();
+  refused(LONG, 'Ctrl+Enter');
+  page.$('ticket-title').value = 'One\0two';
+  page.$('ticket-create').click();
+  await page.flush();
+  refused('A title is one line, with no line break or NUL character.', 'NUL');
+  // Typing clears the error; the longest title the server takes is sent, trimmed.
+  page.$('ticket-title').value = `  ${'t'.repeat(200)}  `;
+  page.$('ticket-title').dispatch('input');
+  assert.deepEqual([page.$('ticket-title-error').hidden, page.$('ticket-title').getAttribute('aria-invalid')], [true, null]);
+  page.$('ticket-create').click();
+  await page.flush();
+  assert.deepEqual([posts(page).length, JSON.parse(posts(page)[0]!.body!).title], [1, 't'.repeat(200)]);
+});
+
+test('setup client: words the server would refuse (a NUL, an unpaired surrogate, over 65536 UTF-8 bytes) send nothing and open no tab: the request says so and has the focus; 65536 bytes are sent as typed (Fix 11, R16)', async () => {
+  const page = await openPage([], [workspace('web', 0, null, null, { suggested_key: 'W-9' })], []);
+  page.$('open-new-ticket').click();
+  page.$('ticket-title').value = 'Words';
+  const refused = (text: string, label: string): void => {
+    assert.deepEqual([posts(page).length, page.opened.length, page.$('ticket-request-error').textContent, page.$('ticket-request-error').hidden, page.$('ticket-request').getAttribute('aria-invalid'), page.$('ticket-status').textContent, page.document.activeElement === page.$('ticket-request')], [0, 0, text, false, 'true', text, true], label);
+  };
+  // 16384 emoji (a surrogate pair each, 4 bytes) are 65536 bytes; one more byte is over.
+  const largest = '😀'.repeat(16384);
+  const cases: Array<[string, string, string]> = [
+    ['NUL', 'Before\0after', 'The words may not contain a NUL character.'],
+    ['high surrogate', 'Broken \uD83D here', 'The words hold a broken character (an unpaired surrogate): type or paste that part again.'],
+    ['low surrogate at the end', 'Broken \uDE00', 'The words hold a broken character (an unpaired surrogate): type or paste that part again.'],
+    ['65537 bytes', `${largest}a`, 'The words are at most 65536 UTF-8 bytes; these have 65537.'],
+    ['65538 bytes in 2-byte letters', 'é'.repeat(32769), 'The words are at most 65536 UTF-8 bytes; these have 65538.'],
+  ];
+  for (const [label, request, text] of cases) {
+    page.$('ticket-request').value = request;
+    for (const action of ['ticket-plan', 'ticket-create']) {
+      page.$('ticket-title').focus();
+      page.$(action).click();
+      await page.flush();
+      refused(text, `${label}, ${action}`);
+    }
+    page.$('ticket-title').focus();
+    page.key('Enter', { ctrlKey: true });
+    await page.flush();
+    refused(text, `${label}, Ctrl+Enter`);
+  }
+  // The title comes first in the form: an invalid title gets the focus, and both say what they need.
+  page.$('ticket-title').value = '';
+  page.$('ticket-create').click();
+  await page.flush();
+  assert.deepEqual([posts(page).length, page.document.activeElement === page.$('ticket-title'), page.$('ticket-request-error').hidden], [0, true, false]);
+  page.$('ticket-title').value = 'Words';
+  // Typing clears the error; the largest request is sent as typed, spaces around it included.
+  page.$('ticket-request').value = ` ${'😀'.repeat(16383)}12 `;
+  page.$('ticket-request').dispatch('input');
+  assert.deepEqual([page.$('ticket-request-error').hidden, page.$('ticket-request').getAttribute('aria-invalid')], [true, null]);
+  page.$('ticket-create').click();
+  await page.flush();
+  assert.deepEqual([posts(page).length, JSON.parse(posts(page)[0]!.body!).request === ` ${'😀'.repeat(16383)}12 `], [1, true]);
+});
+
+test('setup client (Fix 5, R8): Create and check clicked again while an image is still being read, or while its create runs, sends nothing more: one create, one image, one check', async () => {
+  const page = await openPage([], [sourced('jira', 'jira')], []);
+  page.$('open-new-ticket').click();
+  page.$('ticket-workspace').value = 'jira';
+  page.$('ticket-workspace').dispatch('change');
+  await page.flush();
+  page.$('ticket-issue').value = 'ABC-7';
+  page.$('ticket-issue').dispatch('input');
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => (release = resolve));
+  class SlowFile extends File {
+    override slice(...args: Parameters<File['slice']>): Blob {
+      const part = super.slice(...args);
+      return { arrayBuffer: async () => (await gate, part.arrayBuffer()) } as unknown as Blob;
+    }
+  }
+  page.$('ticket-form').dispatch('paste', { clipboardData: files(new SlowFile([PNG], 'shot.png')) });
+  // The first click turns the button off; clicks that reach it anyway (sent as events: a click queued
+  // before the button was redrawn) and a Ctrl+Enter while the image is read send nothing.
+  page.$('ticket-check').click();
+  await page.flush();
+  assert.deepEqual([posts(page).length, page.$('ticket-check').disabled], [0, true]);
+  page.$('ticket-check').dispatch('click');
+  page.$('ticket-check').dispatch('click');
+  page.$('ticket-issue').focus();
+  page.key('Enter', { ctrlKey: true });
+  await page.flush();
+  assert.equal(posts(page).length, 0);
+  // The read ends: one create, and the button stays off while it runs; a click meanwhile sends nothing.
+  release();
+  await page.flush();
+  assert.deepEqual([posts(page).length, posts(page)[0]!.path, page.$('ticket-check').disabled], [1, 'api/tickets', true]);
+  page.$('ticket-check').dispatch('click');
+  await page.flush();
+  assert.equal(posts(page).length, 1);
+  posts(page)[0]!.respond(200, { ok: true, result: { workspace: 'jira', ticket: 'ABC-7', path: '.software-factory/ABC-7.md', base: 'main', planning_source: 'jira' } });
+  await page.flush();
+  // The image goes up; a click while it does sends nothing.
+  assert.deepEqual([posts(page).length, posts(page)[1]!.path, page.$('ticket-check').disabled], [2, 'api/tickets/jira/ABC-7/attachments?name=1.png', true]);
+  page.$('ticket-check').dispatch('click');
+  await page.flush();
+  assert.equal(posts(page).length, 2);
+  posts(page)[1]!.respond(200, { ok: true, result: { name: '1.png', bytes: PNG.length, type: 'image/png' } });
+  await page.flush();
+  assert.deepEqual([posts(page).length, posts(page)[2]!.path], [3, 'api/tickets/jira/ABC-7/check']);
+  posts(page)[2]!.respond(200, { ok: true, result: {} });
+  await page.flush();
+  assert.equal(page.$('toast-text').textContent, 'Saved .software-factory/ABC-7.md in jira (base main) from the Jira issue. Its check has started. 1 image attached.');
+  assert.deepEqual([posts(page).length, posts(page).filter((request) => request.path === 'api/tickets').length], [3, 1]);
+});
+
+// The workflow payload New ticket reads for a workspace: its plan check's policy (each value from
+// the default), the plan revision (enabled, rounds) and the approval mode; null policy: the workflow
+// did not load.
+function flowOf(name: string, policy: { executor: string; beside?: string; enabled?: string; automatic?: string; revision?: boolean; rounds?: number | null; approval?: string | null } | null) {
+  const value = (v: string | null) => ({ value: v, from: 'default', setting: null });
+  if (policy === null) {
+    return { workspaces: [name], selection: { workspace: name, state: 'invalid', diagnostic: { message: 'bad', file: null, line: null, column: null, problems: 1 } }, can_edit_overlay: false };
+  }
+  const stage = (id: string, extra: Record<string, unknown>) => ({ id, label: id, policy: null, revision_policy: null, approval_mode: null, planning_source: null, ...extra });
+  return {
+    workspaces: [name], can_edit_overlay: false,
+    selection: {
+      workspace: name, state: 'ok', planning: {
+        note: '', stages: [
+          stage('task_check', { policy: { enabled: value(policy.enabled ?? 'on'), automatic: value(policy.automatic ?? 'on'), executor: value(policy.executor), codex_beside: policy.beside === undefined ? null : value(policy.beside) } }),
+          stage('plan_revision', { revision_policy: { enabled: { value: policy.revision ?? true, source: 'default' }, rounds: { value: policy.rounds === undefined ? 2 : policy.rounds, source: 'workspaces.json' } } }),
+          ...policy.approval === null ? [] : [stage('approval', { approval_mode: value(policy.approval ?? 'advisory') })],
+        ],
+      },
+    },
+  };
+}
+
+test('setup client: What happens next follows the workspace\'s workflow: who checks, automatic checks, the plan revision and the approval, under Workspace and on the rail; the planner chosen; the landing; an older or another workspace\'s answer is ignored', async () => {
+  const page = await openPage([], [workspace('app'), workspace('web', 0, null, null, { auto_land: true })], []);
+  const reads = (name: string): FetchRequest[] => page.requests.filter((request) => request.method === 'GET' && request.path === `api/workflows?workspace=${name}`);
+  const checker = (): string => page.$('new-ticket-checker').textContent;
+  const rail = (): string[] => page.$('nt-rail').querySelectorAll('li').map((item) => `${item.querySelector('b')!.textContent}: ${item.querySelector('p')!.textContent}`);
+  const choose = (name: string): void => {
     page.$('ticket-workspace').value = name;
     page.$('ticket-workspace').dispatch('change');
-    await page.flush();
   };
-  const typeKey = (key: string): void => {
-    page.$('ticket-key').value = key;
-    page.$('ticket-key').dispatch('input');
-  };
-  const fields = (): string[] => [page.$('ticket-title').value, page.$('ticket-request').value];
-  const answer = (title: string, points: boolean) => ({ ok: true, result: { ticket: 'ABC-1', title, request: `${title}.\n`, images: [], ...(points ? { jira_points: null } : {}) } });
-  const stale = 'The workspace or issue key changed. Fill from the issue again.';
   page.$('open-new-ticket').click();
-  await choose('jira');
-  // The key changed while a classic answer (no jira_points) was read, then a workflow answer.
-  for (const [at, points] of [[0, false], [1, true]] as const) {
-    typeKey('ABC-1');
-    page.$('ticket-fill').click();
+  assert.equal(reads('app').length, 1);
+  assert.equal(checker(), 'Reading the workspace\'s workflow…');
+  // Claude checks, revision and approval: both places say it; the rail's five steps.
+  reads('app')[0]!.respond(200, flowOf('app', { executor: 'claude' }));
+  await page.flush();
+  assert.equal(checker(), 'Claude checks its plans. Codex revises queued plans, up to 2 rounds. Approval is optional. The queue can start without it.');
+  assert.deepEqual(rail(), [
+    'You and ChatGPT talk it through: ChatGPT asks you questions then writes the plan.',
+    'Claude checks the plan: Codex revises queued plans, up to 2 rounds.',
+    'It waits in the queue: Approval is optional. The queue can start without it. It starts on its own when a slot is free and the Tasks it needs have landed.',
+    'The factory builds it: The Implementer writes the change, Claude and Codex review it, and the factory writes the MR text.',
+    'You review and push: The branch comes back to you to approve and push.',
+  ]);
+  assert.deepEqual(page.$('nt-rail').querySelectorAll('li').map((item) => item.className), ['nt-step wp-a-you you', 'nt-step wp-a-claude', 'nt-step wp-a-factory', 'nt-step wp-a-impl', 'nt-step wp-a-you you']);
+  assert.equal(page.$('nt-next-for').textContent, 'For app, planned by ChatGPT.');
+  // Claude plans: the first step says so.
+  page.$('owner-chatgpt').checked = false;
+  page.$('owner-claude').checked = true;
+  page.$('owner-claude').dispatch('change');
+  assert.equal(rail()[0], 'You and Claude talk it through: Claude asks you questions, may build a prototype, then writes the plan.');
+  // Another workspace: read once; an answer for the first workspace arriving later is ignored; auto_land lands it.
+  choose('web');
+  choose('app');
+  choose('web');
+  assert.deepEqual([reads('app').length, reads('web').length], [2, 2]);
+  reads('web')[1]!.respond(200, flowOf('web', { executor: 'codex', approval: 'required' }));
+  reads('app')[1]!.respond(200, flowOf('app', { executor: 'both' }));
+  reads('web')[0]!.respond(200, flowOf('web', { executor: 'both' }));
+  await page.flush();
+  assert.equal(checker(), 'Codex checks its plans. Codex revises queued plans, up to 2 rounds. Approval required before Start or Force.');
+  assert.equal(rail()[4], 'It lands on main: The factory lands it after the checks pass.');
+  // Each variant of the policy, read afresh on each opening.
+  const variants: Array<[Parameters<typeof flowOf>[1], string]> = [
+    [{ executor: 'both' }, 'Claude and Codex checks its plans. Codex revises queued plans, up to 2 rounds. Approval is optional. The queue can start without it.'],
+    [{ executor: 'default', beside: 'auto' }, 'Claude, with Codex when due checks its plans. Codex revises queued plans, up to 2 rounds. Approval is optional. The queue can start without it.'],
+    [{ executor: 'default', beside: 'off' }, 'Claude checks its plans. Codex revises queued plans, up to 2 rounds. Approval is optional. The queue can start without it.'],
+    [{ executor: 'claude', automatic: 'off' }, 'Claude checks its plans. Automatic checks are off. You can check manually. Automatic plan revision is off. Approval is optional. The queue can start without it.'],
+    [{ executor: 'claude', enabled: 'off' }, 'Claude checks its plans. Automatic checks are off. You can check manually. Automatic plan revision is off. Approval is optional. The queue can start without it.'],
+    [{ executor: 'claude', automatic: 'off', approval: 'required' }, 'Claude checks its plans. Automatic checks are off. You can check manually. Automatic plan revision is off. Approval required before Start or Force.'],
+    [{ executor: 'claude', revision: false }, 'Claude checks its plans. Automatic plan revision is off. Approval is optional. The queue can start without it.'],
+    [{ executor: 'claude', rounds: null }, 'Claude checks its plans. Automatic plan revision is off. Approval is optional. The queue can start without it.'],
+    [{ executor: 'claude', rounds: 1 }, 'Claude checks its plans. Codex revises queued plans, up to 1 round. Approval is optional. The queue can start without it.'],
+    // The approval is said only as the workflow states it: no approval stage, or a mode it does not name.
+    [{ executor: 'claude', approval: null }, 'Claude checks its plans. Codex revises queued plans, up to 2 rounds. Whether it needs approval is not known here: see How a ticket reaches main.'],
+    [{ executor: 'claude', approval: 'strict' }, 'Claude checks its plans. Codex revises queued plans, up to 2 rounds. Whether it needs approval is not known here: see How a ticket reaches main.'],
+    [{ executor: 'nobody', approval: 'required' }, 'Who checks its plans is not known here: see How a ticket reaches main. Approval required before Start or Force.'],
+    [{ executor: 'nobody', approval: null }, 'Who checks its plans and whether it needs approval are not known here: see How a ticket reaches main.'],
+    [null, 'Who checks its plans and whether it needs approval are not known here: see How a ticket reaches main.'],
+  ];
+  for (const [policy, words] of variants) {
+    page.$('nt-cancel').click();
+    page.$('open-new-ticket').click();
+    reads('web').at(-1)!.respond(200, flowOf('web', policy));
     await page.flush();
-    typeKey('ABC-2');
-    posts(page)[at]!.respond(200, answer('Old', points));
-    await page.flush();
-    assert.deepEqual(fields(), ['', ''], `jira_points: ${String(points)}`);
-    assert.equal(page.$('ticket-status').textContent, stale);
+    assert.equal(checker(), words, JSON.stringify(policy));
   }
-  // The workspace changed to another Jira workspace while the read ran.
-  typeKey('ABC-1');
-  page.$('ticket-fill').click();
+  // Automatic checks off: the rail's check step says so, and that the revision is off.
+  page.$('nt-cancel').click();
+  page.$('open-new-ticket').click();
+  reads('web').at(-1)!.respond(200, flowOf('web', { executor: 'codex', automatic: 'off' }));
   await page.flush();
-  await choose('other');
-  posts(page)[2]!.respond(200, answer('Old', false));
+  assert.equal(rail()[1], 'Codex checks the plan: Automatic checks are off. You can check manually. Automatic plan revision is off.');
+  // No approval stage: the queue step says the approval is not known, never that it is optional.
+  page.$('nt-cancel').click();
+  page.$('open-new-ticket').click();
+  reads('web').at(-1)!.respond(200, flowOf('web', { executor: 'claude', approval: null }));
   await page.flush();
-  assert.deepEqual(fields(), ['', '']);
-  assert.equal(page.$('ticket-status').textContent, stale);
-  // The pair as it was read: the preview.
-  page.$('ticket-fill').click();
+  assert.equal(rail()[2], 'It waits in the queue: Whether it needs approval is not known here: see How a ticket reaches main. It starts on its own when a slot is free and the Tasks it needs have landed.');
+  // A read that fails: where to look, for the check and for the approval.
+  page.$('nt-cancel').click();
+  page.$('open-new-ticket').click();
+  reads('web').at(-1)!.fail();
   await page.flush();
-  posts(page)[3]!.respond(200, answer('Current', false));
-  await page.flush();
-  assert.deepEqual(fields(), ['Current', 'Current.\n']);
+  assert.equal(checker(), 'Who checks its plans and whether it needs approval are not known here: see How a ticket reaches main.');
+  assert.equal(rail()[1], 'The plan is checked: Who checks it is not known here: see How a ticket reaches main.');
+  assert.equal(rail()[2], 'It waits in the queue: Whether it needs approval is not known here: see How a ticket reaches main. It starts on its own when a slot is free and the Tasks it needs have landed.');
+  // The links of What happens next: Workflow, a click away.
+  page.$('nt-open-workflow').click();
+  assert.equal(page.location.hash, '#workflow');
 });
 
 test('setup client: a Jira plan\'s page shows its source with Refresh instead of the conversation; Refresh posts the sha256 shown; unchanged says so; changed reloads; with unsaved edits it keeps them and their version, previews the refreshed file and blocks Save until Reload', async () => {

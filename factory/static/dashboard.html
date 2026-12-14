@@ -237,6 +237,90 @@
   <!-- The Merge requests page: a job from an open merge request's review comments (review-page.js). -->
   <section id="merge-requests" hidden aria-label="Merge requests"></section>
 
+  <!-- New ticket (planning-source.js): the top bar while it is shown, the title and Cancel, the form
+       on the left, What happens next on the right (the workspace's workflow). A workspace that reads
+       Jira issues shows the Jira issue (its key becomes the ticket's; Key shows while it is empty);
+       one whose plans are Jira issues asks only for the issue (Create and check). -->
+  <section id="new-ticket" class="nt" hidden aria-labelledby="nt-title">
+    <div class="nt-wrap">
+      <div class="nt-head">
+        <div>
+          <h2 id="nt-title" tabindex="-1">New ticket</h2>
+          <p class="nt-lede">Say what you want. A planner talks it through with you and writes the plan.</p>
+        </div>
+        <button id="nt-cancel" type="button" class="btn">Cancel</button>
+      </div>
+      <div class="nt-body">
+        <form id="ticket-form" class="form nt-form" novalidate>
+          <div class="nt-row">
+            <div class="field">
+              <label for="ticket-workspace">Workspace</label>
+              <select id="ticket-workspace"></select>
+              <p id="new-ticket-checker" class="hint"></p>
+            </div>
+            <div class="field" id="ticket-issue-field" hidden>
+              <label for="ticket-issue">Jira issue</label>
+              <div class="nt-inline">
+                <input id="ticket-issue" type="text" autocomplete="off" spellcheck="false" placeholder="ABC-123" aria-describedby="ticket-issue-hint ticket-issue-error">
+                <button id="ticket-fill" type="button" class="btn">Fill from Jira</button>
+              </div>
+              <p id="ticket-issue-hint" class="hint"></p>
+              <p id="ticket-issue-error" class="nt-err" hidden></p>
+            </div>
+            <div class="field" id="ticket-key-field">
+              <label for="ticket-key">Key</label>
+              <input id="ticket-key" type="text" required autocomplete="off" spellcheck="false" placeholder="ABC-123" aria-describedby="ticket-key-hint ticket-key-error">
+              <p id="ticket-key-hint" class="hint">The next free key.</p>
+              <p id="ticket-key-error" class="nt-err" hidden></p>
+            </div>
+          </div>
+          <p id="ticket-source" class="hint" hidden></p>
+          <div class="field" id="ticket-title-field">
+            <label for="ticket-title">Title</label>
+            <input id="ticket-title" type="text" required autocomplete="off" placeholder="What changes, in one line…" aria-describedby="ticket-title-error">
+            <p id="ticket-title-error" class="nt-err" hidden></p>
+          </div>
+          <div class="field" id="ticket-request-field">
+            <label for="ticket-request">What you want <span class="nt-opt">in your words</span></label>
+            <textarea id="ticket-request" rows="6" placeholder="What is wrong today, what you want instead, anything the planner should know…" aria-describedby="ticket-request-error"></textarea>
+            <p id="ticket-request-error" class="nt-err" hidden></p>
+            <p class="hint">The planner starts the conversation from these words. The plan is written from that conversation, not copied from here.</p>
+          </div>
+          <!-- Images: pasted anywhere in the form (Ctrl+V), dropped or chosen; uploaded once the ticket is created. -->
+          <div class="field">
+            <span class="nt-label">Screenshots <span class="nt-opt">optional</span></span>
+            <div id="ticket-drop" class="drop nt-drop">
+              <span class="nt-drop-text"><b>Paste with Ctrl+V anywhere in this form, or drop images here.</b>
+                <span>PNG, JPEG, WebP or GIF, up to 5 MB each, 10 at most. The planner reads them.</span></span>
+              <button id="ticket-choose" type="button" class="btn">Choose files</button>
+              <input id="ticket-files" type="file" multiple accept="image/png,image/jpeg,image/webp,image/gif" hidden>
+            </div>
+            <div id="ticket-images" class="thumbs" hidden></div>
+          </div>
+          <fieldset class="nt-planner" id="ticket-planner">
+            <legend>Who plans it</legend>
+            <label class="nt-choice"><input id="owner-chatgpt" type="radio" name="owner" value="chatgpt" checked><span><b>ChatGPT</b><span>You talk to it in your browser. It opens in a new tab.</span></span></label>
+            <label class="nt-choice"><input id="owner-claude" type="radio" name="owner" value="claude_code"><span><b>Claude</b><span>A planner session on the factory. You talk to it on the ticket's page.</span></span></label>
+          </fieldset>
+          <div class="nt-actions">
+            <button id="ticket-plan" type="button" class="btn btn-primary">Create and plan</button>
+            <button id="ticket-create" type="button" class="btn">Create only</button>
+            <button id="ticket-check" type="button" class="btn btn-primary" hidden>Create and check</button>
+            <span id="ticket-kbd" class="nt-kbd">Ctrl+Enter: create and plan</span>
+          </div>
+          <p id="ticket-actions-hint" class="hint"></p>
+          <div id="ticket-status" class="status" role="status" aria-live="polite"></div>
+        </form>
+        <aside class="nt-next" aria-labelledby="nt-next-title">
+          <h3 id="nt-next-title">What happens next</h3>
+          <p id="nt-next-for" class="hint"></p>
+          <ol id="nt-rail" class="nt-rail"></ol>
+          <p class="nt-links">The workspace's settings decide the check and the approval: <button id="nt-open-workspaces" type="button" class="linkbtn">Workspaces</button>. The whole path: <button id="nt-open-workflow" type="button" class="linkbtn">How a ticket reaches main</button>.</p>
+        </aside>
+      </div>
+    </div>
+  </section>
+
   <div id="toast" hidden role="status"><span id="toast-text"></span><button id="toast-close" type="button" class="toast-x" aria-label="Close the message">×</button></div>
   <div id="ticket-confirm" class="confirm modal" role="dialog" aria-modal="true" aria-labelledby="ticket-confirm-title" aria-describedby="ticket-confirm-text" hidden>
     <h4 id="ticket-confirm-title"></h4>
@@ -244,6 +328,16 @@
     <div class="row">
       <button id="ticket-ok" type="button" class="btn btn-danger">Delete the ticket</button>
       <button id="ticket-cancel" type="button" class="btn">Cancel</button>
+    </div>
+  </div>
+
+  <!-- New ticket's question before a navigation drops its draft (planning-source.js ntAsk). -->
+  <div id="nt-discard" class="confirm modal" role="dialog" aria-modal="true" aria-labelledby="nt-discard-title" aria-describedby="nt-discard-text" hidden>
+    <h4 id="nt-discard-title">Discard this ticket?</h4>
+    <p id="nt-discard-text">What you typed and the screenshots are not saved anywhere yet.</p>
+    <div class="row">
+      <button id="nt-keep" type="button" class="btn btn-primary">Keep editing</button>
+      <button id="nt-discard-ok" type="button" class="btn btn-danger">Discard</button>
     </div>
   </div>
 
@@ -377,45 +471,6 @@
       </form>
     </section>
 
-    <section id="ticket-panel" class="panel" hidden>
-      <form id="ticket-form" class="form">
-        <div class="field-row">
-          <div class="field">
-            <label for="ticket-workspace">Workspace</label>
-            <select id="ticket-workspace"></select>
-          </div>
-          <div class="field">
-            <label for="ticket-key">Ticket key</label>
-            <input id="ticket-key" type="text" autocomplete="off" spellcheck="false" placeholder="PROJ-123">
-            <button id="ticket-fill" type="button" class="btn" title="Reads the issue from Jira through Claude Code and fills an empty title and the request">Fill from the issue</button>
-          </div>
-        </div>
-        <div class="field">
-          <label for="ticket-title">Title</label>
-          <input id="ticket-title" type="text" autocomplete="off" placeholder="One line">
-        </div>
-        <div class="field">
-          <label for="ticket-request">What you want, in your words</label>
-          <textarea id="ticket-request" rows="5"></textarea>
-          <p class="hint">Not written into the Task file: these words open the conversation, where the Context owner investigates, discusses it with you and writes the Task file. Once it is written, you start the job on the board, with Start on its Queue card.</p>
-        </div>
-        <!-- A ticket's images: pasted anywhere in the form (Ctrl+V) or dropped; uploaded once the ticket is created. -->
-        <div class="field">
-          <div id="ticket-drop" class="drop">Paste a screenshot anywhere in this form (Ctrl+V) or drop images here. PNG, JPEG, WebP or GIF, at most 5 MB each and 10 per ticket; the Context owner reads them while it writes the Task file.</div>
-          <div id="ticket-images" class="thumbs" hidden></div>
-        </div>
-        <fieldset class="owner">
-          <legend>Context owner</legend>
-          <label class="choice"><input id="owner-chatgpt" type="radio" name="owner" value="chatgpt" checked> ChatGPT, in the browser</label>
-          <label class="choice"><input id="owner-claude" type="radio" name="owner" value="claude_code"> Claude Code, in a planner session</label>
-        </fieldset>
-        <div class="row">
-          <button id="ticket-create" type="submit" class="btn btn-primary">Create the ticket</button>
-          <button id="ticket-plan" type="button" class="btn" title="Creates the ticket, then opens its planning conversation in a new tab (ChatGPT), or starts its planner session and opens its page (Claude Code)">Create &amp; plan</button>
-        </div>
-        <div id="ticket-status" class="status" role="status" aria-live="polite"></div>
-      </form>
-    </section>
   </aside>
 </body>
 </html>

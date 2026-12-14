@@ -195,7 +195,7 @@ interface PageState {
   landings: LandingRow[];
   groupsOpen: Set<string>;
   expanded: Set<string>;
-  drawer: 'task' | 'workspaces' | 'ticket' | null;
+  drawer: 'task' | 'workspaces' | null;
   task: { key: string; row: ArchivedRow } | null;
   wantConfirm: { action: string; key: string } | null;
   startHolds: Map<string, { reason: string; failed: boolean }>;
@@ -278,7 +278,7 @@ const state: PageState = {
   // last answer of api/landings for a workspace and text, and the number of the latest search
   // read (an older answer is dropped); the landings of the last 72 hours (the jobs payload's); the
   // card groups opened ("<column>:<group>") and the Waiting rows expanded (by key); what the drawer
-  // shows (null, 'task', 'workspaces' or 'ticket'), the archived Task shown in it, the confirmation
+  // shows (null, 'task' or 'workspaces'), the archived Task shown in it, the confirmation
   // a card asked the job page to open, and the tickets whose start has an unknown outcome (Start
   // stays off for them until the board is read again).
   filter: '',
@@ -313,8 +313,9 @@ const state: PageState = {
   toastHover: false,
   highlight: null,
   highlightShown: false,
-  // The ticket Create & plan made, whose page opens once the stream lists it; and the number of the
-  // latest New ticket submission, the only one whose Create & plan may still open a page.
+  // The ticket Create and plan made, whose page opens once the stream lists it; and the number of
+  // the latest New ticket submission, the only one whose Create and plan may still open a page (a
+  // discarded draft counts as a newer one).
   openWhenListed: null,
   ticketSubmits: 0,
   // Where the job page's focus goes once its detail is shown (a card's button): 'composer', 'stop',

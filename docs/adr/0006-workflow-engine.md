@@ -163,6 +163,7 @@ On 2026-12-12, the user approved the Part 3 and Parts 4–5 splits and their rec
 - Only `[visual]` criteria from the exact approved Task define expected differences (coordinator default).
 - IDE hand-over includes approved criteria verbatim and evidence, with an optional managed preview on `127.0.0.1`.
 - Readiness requires readable evidence for each required check, and checklist marks stay page-local (coordinator default).
+- Managed preview opts in through the private workspace overlay and listens only on `127.0.0.1`. It is advisory to delivery, checklist, quality floor and approval. Allow one attempt per hand-over per service lifetime. Remote viewers see status without the URL or port. Omit the card when unconfigured.
 
 ### Product rollout
 

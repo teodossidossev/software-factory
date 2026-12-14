@@ -51,6 +51,7 @@ import { DASHBOARD_TOKEN_FILE as TOKEN_FILE, readTokenFile } from './secrets.js'
 import type { Setup } from './setup.js';
 import type { TaskChecks } from './task-check.js';
 import type { AutoChecks } from './task-check-auto.js';
+import type { ManagedPreview } from './managed-preview.js';
 import { TicketHistory } from './ticket-history.js';
 import { Goals } from './goals.js';
 import { Stats } from './stats.js';
@@ -168,6 +169,9 @@ export type DashboardAutoChecks = Pick<AutoChecks, 'automatic'>;
 // rule: the rule at a usage limit's reset. force: the card's Start anyway;
 // withTicket: Save writes under the queue's lock of the ticket; schedule: a pass after Approve plan.
 export type DashboardQueue = Pick<RunQueue, 'view' | 'add' | 'remove' | 'move' | 'limit' | 'hold' | 'release' | 'rule' | 'force' | 'withTicket' | 'schedule'>;
+
+// The managed previews (src/managed-preview.ts): a job's preview as the local port shows it.
+export type DashboardPreview = Pick<ManagedPreview, 'statusFor'>;
 
 // The issue read of New ticket (src/issue-import.ts importIssue): one Jira issue by the
 // workspace and its key, as the ticket's title, request and images.
@@ -346,12 +350,13 @@ function printableLogin(login: string): string {
 // (POST api/tickets/<ws>/<ticket>/import answers an empty 404); worklog: the daily worklog, none
 // without (the api/worklog routes answer an empty 404); workflowEditor: the Workflow page's editor
 // (src/dashboard-workflow-editor.ts) on the local listener, none without (its routes answer an
-// empty 404, and api/workflows reads configDir() with can_edit_overlay false).
+// empty 404, and api/workflows reads configDir() with can_edit_overlay false); preview: the managed
+// previews, none without (a job's detail has no preview).
 export async function startDashboard(
   port: number, stateDir: string, jobs: JobStore, actions: DashboardActions, setup: DashboardSetup = NO_SETUP,
-  { gate: gateOn = true, checks, autoChecks, queue, onWorkspacesChanged, digests, health, planner, prototypes, issues, worklog, workflowEditor, remoteOrigins = [], remoteLogins = [], remotePort = DEFAULT_DASHBOARD_REMOTE_PORT }: {
+  { gate: gateOn = true, checks, autoChecks, queue, onWorkspacesChanged, digests, health, planner, prototypes, issues, worklog, workflowEditor, preview, remoteOrigins = [], remoteLogins = [], remotePort = DEFAULT_DASHBOARD_REMOTE_PORT }: {
     gate?: boolean; checks?: DashboardChecks; autoChecks?: DashboardAutoChecks; queue?: DashboardQueue; onWorkspacesChanged?: () => void; digests?: DashboardDigests; health?: DashboardHealth; planner?: DashboardPlanner;
-    prototypes?: string; issues?: DashboardIssues; worklog?: DashboardWorklog; workflowEditor?: WorkflowEditor;
+    prototypes?: string; issues?: DashboardIssues; worklog?: DashboardWorklog; workflowEditor?: WorkflowEditor; preview?: DashboardPreview;
     remoteOrigins?: readonly string[]; remoteLogins?: readonly string[]; remotePort?: number;
   } = {},
 ): Promise<RunningDashboard> {
@@ -453,7 +458,7 @@ export async function startDashboard(
 
   // origin, the exact origin of the page, is known once the listener has its port.
   const ctx: DashboardContext = {
-    stateDir, gateOn, remoteOrigins, onWorkspacesChanged, jobs, actions, setup, checks, autoChecks, queue, digests, health, planner, issues, worklog, prototypes, workflowEditor, cookies, files, streams,
+    stateDir, gateOn, remoteOrigins, onWorkspacesChanged, jobs, actions, setup, checks, autoChecks, queue, digests, health, planner, issues, worklog, prototypes, workflowEditor, preview, cookies, files, streams,
     toolCalls, changes, history, stats, goals, send, empty, body, refuseRead, jobsOf, origin: '',
   };
   const feed = changeFeed(ctx);

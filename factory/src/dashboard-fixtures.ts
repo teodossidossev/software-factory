@@ -5,9 +5,10 @@
 // an MR draft, its last review's two comments), a working one, a pushed and merged one, one stopped
 // at the Codex check's round limit (its stop card's three findings of both reviewers), three in MR
 // preparation (one running the end-to-end tests with Cypress progress, one resolving conflicts, one
-// writing the MR text) and a planned ticket; the factory's own workspace (auto_land on) with a ready
-// job the factory lands (its rail at the rebase) and an archived, landed earlier run of it (its rail
-// through the updated install); the installed classic
+// writing the MR text), four handed over with their managed preview ready (seen here and from
+// another device), starting and unavailable, and a planned ticket; the factory's own workspace
+// (auto_land on) with a ready job the factory lands (its rail at the rebase) and an archived, landed
+// earlier run of it (its rail through the updated install); the installed classic
 // workflow's projection; two Goals weeks with points and timings (one Task of them the factory's own
 // workspace's), the Stats of the same costs and
 // runs, and one record on each other data page. No file of the factory's state is read: the data is
@@ -89,9 +90,17 @@ export const PAGES: ReadonlyMap<string, PageReadiness> = new Map<string, PageRea
   // through the updated install.
   [`${L}/mr`, { selector: '#landingRail', text: 'Rebase on main' }],
   [ARCHIVED_PAGE, { selector: '#landingRail', text: 'updated' }],
+  // The managed preview's card on the Merge request screen of four handed-over jobs: ready on this
+  // machine (its link), ready seen from another device, starting and unavailable.
+  [`#${WS}/SF-11/mr`, { selector: '[data-preview="ready"] a', text: 'Open preview' }],
+  [`#${WS}/SF-12/mr`, { selector: '[data-preview="ready"] .hint', text: 'Available on the factory machine' }],
+  [`#${WS}/SF-13/mr`, { selector: '[data-preview="starting"] .hint', text: 'Starting preview…' }],
+  [`#${WS}/SF-14/mr`, { selector: '[data-preview="unavailable"] .hint', text: 'The preview port is already in use.' }],
 ]);
 // The job pages of the two stops of a workflow job's agents (the login hold, the sandbox refusal).
 const HELD_PAGES = [`#${WS}/SF-9`, `#${WS}/SF-10`];
+// The Merge request screens of the four previews.
+const PREVIEW_PAGES = ['SF-11', 'SF-12', 'SF-13', 'SF-14'].map((ticket) => `#${WS}/${ticket}/mr`);
 
 // The pages a file of factory/web/ shows, by its name; any other file there, and every file of
 // factory/static/, shows the shared ones (SHARED: the three Merge request screens among them, the
@@ -111,8 +120,8 @@ export const WEB_PAGES: Readonly<Record<string, readonly string[]>> = {
   'worklog.ts': ['#worklog', '#settings'], 'worklog-day.ts': ['#worklog'],
   'ticket-page.ts': [`#${WS}/SF-4/ticket`], 'planner.ts': [`#${WS}/SF-4/ticket`],
   'composer.ts': [J, S5, ...MR_PAGES], 'last-review.ts': [J], 'stop-words.ts': [J, S5, '#board', ...HELD_PAGES],
-  'review-results.ts': [J, `${J}/mr`], 'job-page.ts': [J, S5, S6, `${J}/changes`, ...MR_PAGES], 'job-screens.ts': [J, S5, `${J}/changes`, ...MR_PAGES, ...HELD_PAGES],
-  'job-rounds.ts': [J, S6, `${J}/mr`, `${J}/changes`], 'job-delivery.ts': MR_PAGES, 'routing.ts': SHARED,
+  'review-results.ts': [J, `${J}/mr`], 'job-page.ts': [J, S5, S6, `${J}/changes`, ...MR_PAGES], 'job-screens.ts': [J, S5, `${J}/changes`, ...MR_PAGES, ...HELD_PAGES, ...PREVIEW_PAGES],
+  'job-rounds.ts': [J, S6, `${J}/mr`, `${J}/changes`], 'job-delivery.ts': [...MR_PAGES, ...PREVIEW_PAGES], 'routing.ts': SHARED,
 };
 
 // The themes each page is drawn in, light first, and how long one page in one theme may take.
@@ -188,11 +197,31 @@ const SANDBOX_HOLD = jobRow('SF-10', 'Translate the greeting', 'needs_human', {
   review: null, error: { code: 'decision_requested', message: SANDBOX_REQUEST }, stop_code: 'decision_requested', stop_kind: 'decision',
   actions: [{ action: 'abort', label: 'Abort…', primary: false, danger: true }], availability: { abort: '' },
 });
+// Four handed-over workflow jobs, each with its preview in one state (as the local port sees it;
+// the second as the remote one does, without port and link), after a ready-to-test card.
+const PREVIEW_OF = { created_at: at('09:00'), at: at('10:30'), saved: BASE };
+const PREVIEW_CASES: ReadonlyArray<{ ticket: string; title: string; preview: NonNullable<JobDetail['preview']> }> = [
+  { ticket: 'SF-11', title: 'Preview the greeting', preview: { ...PREVIEW_OF, status: 'ready', port: 4173, url: 'http://127.0.0.1:4173/' } },
+  { ticket: 'SF-12', title: 'Preview the greeting from the phone', preview: { ...PREVIEW_OF, status: 'ready' } },
+  { ticket: 'SF-13', title: 'Start the greeting preview', preview: { ...PREVIEW_OF, status: 'starting' } },
+  { ticket: 'SF-14', title: 'Preview on a busy port', preview: { ...PREVIEW_OF, status: 'unavailable', reason: 'port_busy' } },
+];
+const PREVIEWS: Readonly<Record<string, NonNullable<JobDetail['preview']>>> = Object.fromEntries(PREVIEW_CASES.map(({ ticket, preview }) => [ticket, preview]));
+const PREVIEW_READY: NonNullable<JobDetail['ready_to_test']> = {
+  status: 'ready', run: at('09:00'), reason: null, tree: BASE, criteria: ['The greeting names the whole world.'], gaps: [], evidence: [],
+};
+// Whether a job is one of the four handed over with a preview (the fixture workspace's).
+const previewedJob = (row: JobRow): boolean => row.workspace === WS && Object.hasOwn(PREVIEWS, row.ticket);
+// Their Git host is off with why: a handed-over job without a merge request otherwise has its status
+// read (a POST of mr-status) as its screen opens, which the read-only fixture server refuses.
+const PREVIEW_JOBS = PREVIEW_CASES.map(({ ticket, title }) => jobRow(ticket, title, 'handed_over', {
+  prepared_commit: BASE, handover: { at: PREVIEW_OF.at }, mr_host: { host: 'github', reason: 'the fixture reads no Git host' },
+}));
 const JOBS: JobRow[] = [
   READY, WORKING, PUSHED, STOPPED, E2E_RUNNING,
   preparing('SF-7', 'Rebase the greeting on main', { who: 'Implementer', what: 'resolving conflicts with main' }),
   preparing('SF-8', 'Describe the greeting change', { who: 'MR writer', what: 'writing the MR text' }),
-  LOGIN_HOLD, SANDBOX_HOLD, LANDING,
+  LOGIN_HOLD, SANDBOX_HOLD, LANDING, ...PREVIEW_JOBS,
 ];
 // The stop each held job's Stream ends with.
 const HELD_STREAMS: Readonly<Record<string, StreamEntry[]>> = Object.fromEntries([LOGIN_HOLD, SANDBOX_HOLD].map((row) => [row.ticket, [
@@ -324,18 +353,22 @@ const LANDINGS: LandingRow[] = [{ workspace: FACTORY_WORKSPACE, ticket: LANDING.
 
 // A job's detail: the ready one's with its iteration, MR draft and last review; the stopped one's with
 // its iteration, ledger and stop card; the e2e one's with its strip's facts; the landing one's with
-// its iteration, MR text and rail; the others' with none. A job is known by its workspace and ticket
-// (the e2e job and the landing job share a ticket key in two workspaces).
+// its iteration, MR text and rail; the handed-over ones' with their MR text, ready-to-test card and
+// preview; the others' with none. A job is known by its workspace and ticket (the e2e job and the
+// landing job share a ticket key in two workspaces).
 function detail(row: JobRow): JobDetail {
   const is = (other: JobRow): boolean => row.workspace === other.workspace && row.ticket === other.ticket;
   const ready = is(READY);
   const stopped = is(STOPPED);
   const e2e = is(E2E_RUNNING);
   const landing = is(LANDING);
+  const previewed = previewedJob(row);
   return {
-    job: row, iterations: ready || landing ? [ITERATION] : stopped ? [STOPPED_ITERATION] : [], mr: ready || landing, mr_title: ready ? MR_TITLE : landing ? LANDING_TITLE : null, confirm_actions: [],
+    job: row, iterations: ready || landing ? [ITERATION] : stopped ? [STOPPED_ITERATION] : [], mr: ready || landing || previewed,
+    mr_title: ready || previewed ? MR_TITLE : landing ? LANDING_TITLE : null, confirm_actions: [],
     ledger: stopped ? STOP_LEDGER : [], settle_ids: [], stop_findings: stopped ? STOP_FINDINGS : null, explanation: null, last_review: ready ? LAST_REVIEW : null,
     ...(ready ? { review_results: RESULTS } : {}), ...(e2e ? { steps_facts: E2E_FACTS } : {}), delivery: landing ? LANDING_DELIVERY : MANUAL_DELIVERY,
+    ...(previewed ? { ready_to_test: PREVIEW_READY, preview: PREVIEWS[row.ticket]! } : {}),
   };
 }
 
@@ -612,7 +645,7 @@ function jsonReply(path: string, query: URLSearchParams): unknown {
       case 'stream': return { entries: query.get('from') === '0' ? stream : [], next: stream.length, end: true } satisfies StreamPage;
       case 'changes': return query.has('from') ? (ready ? CHANGES_LIST : { files: [], more: false }) : CHANGES_INDEX;
       case 'file': return query.get('at') === 'base' ? FILE_BEFORE : FILE_AFTER;
-      default: return ready ? MR_VIEW : row === LANDING ? LANDING_MR_VIEW : undefined;
+      default: return ready ? MR_VIEW : row === LANDING ? LANDING_MR_VIEW : previewedJob(row) ? { ...MR_VIEW, branch: row.branch, branch_editable: false, editable: false, readonly_reason: 'The branch is in your checkout.' } : undefined;
     }
   }
   const replies: Readonly<Record<string, () => unknown>> = {

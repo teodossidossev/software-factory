@@ -1109,6 +1109,36 @@
                   "maximum": 65535
                 },
                 "uniqueItems": true
+              },
+              "preview": {
+                "type": "object",
+                "properties": {
+                  "command": {
+                    "type": "string",
+                    "pattern": "^[a-z][a-z0-9_-]*$"
+                  },
+                  "port": {
+                    "type": "integer",
+                    "minimum": 1024,
+                    "maximum": 65535
+                  },
+                  "readiness_path": {
+                    "default": "/",
+                    "type": "string",
+                    "pattern": "^\\/(?!\\/)[^\\s\\\\?#\\x00-\\x1f\\x7f-\\x9f]*$"
+                  },
+                  "timeout_ms": {
+                    "default": 30000,
+                    "type": "integer",
+                    "minimum": 1000,
+                    "maximum": 120000
+                  }
+                },
+                "required": [
+                  "command",
+                  "port"
+                ],
+                "additionalProperties": false
               }
             },
             "additionalProperties": false

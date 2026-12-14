@@ -1934,3 +1934,91 @@ test('a decision binding of an overlay replaces the template\'s entry whole; the
   versioned.bindings.decisions.caps.rule_version = 'v2';
   assert.deepEqual(failureSync(() => validateEffectiveWorkflow(versioned)), ['workflow: bindings.decisions.caps.rule_version: Expected "v1".']);
 });
+
+// The managed preview: an overlay's patch of the template's builtin handover step, with a shell
+// command binding of its own.
+const previewOverlay = (preview: string, commands = '    preview: {shell: npm run dev}'): string =>
+  `schema_version: 1\nextends: classic\nbindings:\n  commands:\n${commands}\nsteps:\n  handover:\n    preview: ${preview}\n`;
+const handoverOf = (workflow: Template): Step => {
+  const find = (node: Group | Step): Step | undefined => (isGroup(node) ? node.children.map(find).find((step) => step !== undefined) : node.id === 'handover' ? node : undefined);
+  return find(workflow.flow)!;
+};
+
+test('a preview on the builtin handover step: its defaults filled in, kept by the snapshot\'s own check, and in the JSON Schema only under an overlay\'s step patch', async () => {
+  const loaded = await loadWorkflow('demo', await settings(previewOverlay('{command: preview, port: 4173}')));
+  assert.deepEqual(handoverOf(loaded.workflow).preview, { command: 'preview', port: 4173, readiness_path: '/', timeout_ms: 30000 });
+  assert.deepEqual(validateEffectiveWorkflow(structuredClone(loaded.workflow)), loaded.workflow);
+  const explicit = await loadWorkflow('demo', await settings(previewOverlay('{command: preview, port: 1024, readiness_path: /health/ready, timeout_ms: 120000}')));
+  assert.deepEqual(handoverOf(explicit.workflow).preview, { command: 'preview', port: 1024, readiness_path: '/health/ready', timeout_ms: 120000 });
+  // Generated and runtime schemas agree: the overlay's patch has it, a template step does not.
+  const schema = workflowJsonSchema();
+  const patchProperties = ((schema.oneOf as Array<{ properties: Record<string, { additionalProperties?: { properties: Record<string, unknown> } }> }>)[1]!.properties.steps!.additionalProperties!.properties);
+  assert.deepEqual(Object.keys(patchProperties.preview as { properties: object }).includes('properties'), true);
+  assert.deepEqual(Object.keys((patchProperties.preview as { properties: object }).properties), ['command', 'port', 'readiness_path', 'timeout_ms']);
+  assert.equal(JSON.stringify((schema.$defs as Record<string, unknown>).node).includes('preview'), false);
+});
+
+test('a preview is refused anywhere but the template\'s builtin handover step: a template step, an insert, another step\'s patch, a handover patched off its handler, and a Task override', async () => {
+  const template = mini([`- {id: a, executor: builtin, action: handover, preview: {command: preview, port: 4173}}`]).replace('  commands:', '  commands:\n    preview: {shell: npm run dev}');
+  assert.match((await failure(() => buildWorkflow('mini', template))).join('\n'), /flow\.children\.0\.preview: Unknown field\./);
+  const inserted = 'schema_version: 1\nextends: classic\ninsert_after:\n  - after: clean\n    step: {id: extra, executor: builtin, action: handover, preview: {command: tests, port: 4173}}\n';
+  assert.deepEqual(await failure(async () => loadWorkflow('demo', await settings(inserted))), [`workflows/demo.yaml:${at(inserted, 'preview')}: insert_after.0.step.preview: Unknown field.`]);
+  const other = previewOverlay('{command: preview, port: 4173}').replace('  handover:', '  clean:');
+  assert.deepEqual(await failure(async () => loadWorkflow('demo', await settings(other))), [`workflows/demo.yaml:${at(other, 'preview', 2)}: steps.clean.preview: Only the template's builtin handover step takes a preview.`]);
+  // The overlay's own changes do not make a target: the template's step is what counts, and the merged step is checked too.
+  const moved = previewOverlay('{command: preview, port: 4173}').replace('    preview: {command', '    action: commit\n    preview: {command');
+  assert.deepEqual(await failure(async () => loadWorkflow('demo', await settings(moved))), [`workflows/demo.yaml:${at(moved, 'preview', 2)}: steps.handover.preview: Only the template's builtin handover step takes a preview.`]);
+  const rebound = `${previewOverlay('{command: preview, port: 4173}').replace('bindings:\n', 'bindings:\n  actions:\n    handover: {executor: builtin, handler: commit}\n')}`;
+  assert.deepEqual(await failure(async () => loadWorkflow('demo', await settings(rebound))), [`workflows/demo.yaml:${at(rebound, 'preview', 2)}: steps.handover.preview: Only the template's builtin handover step takes a preview.`]);
+  // A Task's overrides keep their own fields.
+  assert.throws(() => taskWorkflow(taskText('overrides: handover:preview=npm'), TASK), /The field must be one of model, effort, executor, enabled\./);
+});
+
+test('a preview\'s command is a shell binding without credentials; a missing binding, a setting and a credentialed shell are refused at the command', async () => {
+  const cases: Array<[string, string]> = [
+    ['{command: missing, port: 4173}', '    preview: {shell: npm run dev}'],
+    ['{command: tests, port: 4173}', '    preview: {shell: npm run dev}'],
+    ['{command: preview, port: 4173}', '    preview: {shell: npm run dev, credentials: {TOKEN: {env: SF_TOKEN}}}'],
+  ];
+  for (const [preview, commands] of cases) {
+    const text = previewOverlay(preview, commands);
+    assert.deepEqual(await failure(async () => loadWorkflow('demo', await settings(text))), [`workflows/demo.yaml:${at(text, 'command:', 1)}: steps.handover.preview.command: The preview's command must be a shell command binding without credentials.`], preview + commands);
+  }
+  // An empty credentials map holds none.
+  await loadWorkflow('demo', await settings(previewOverlay('{command: preview, port: 4173}', '    preview: {shell: npm run dev, credentials: {}}')));
+});
+
+test('a preview\'s readiness path has exactly one leading slash and no backslash, whitespace, control, query or fragment; its port and timeout keep their bounds', async () => {
+  const accepted = ['/', '/check', '/health', '/a/b.json', '/a//b', '/a%20b', '/é', '/健康', '/😀'];
+  for (const path of accepted) {
+    const loaded = await loadWorkflow('demo', await settings(previewOverlay(`{command: preview, port: 4173, readiness_path: ${JSON.stringify(path)}}`)));
+    assert.equal(handoverOf(loaded.workflow).preview!.readiness_path, path);
+  }
+  const refused: string[] = [];
+  for (const path of ['', 'health', '//host', '/a\u0000', '/a\u001f', '/a\u007f', '/a\u009f', '/a ', '/a b', '/a\tb', '/a\\b', '/a?x=1', '/a#top', '/a\u0007', '/a\u0085', '/a b']) {
+    refused.push(path);
+    const text = previewOverlay(`{command: preview, port: 4173, readiness_path: ${JSON.stringify(path)}}`);
+    const found = await failure(async () => loadWorkflow('demo', await settings(text)));
+    assert.equal(found.length, 1, JSON.stringify(path));
+    assert.match(found[0]!, /steps\.handover\.preview\.readiness_path: Must match /, JSON.stringify(path));
+  }
+  // The generated JSON Schema carries only the pattern's source, no flag. Compiled without a flag (a
+  // plain JSON Schema consumer) and with the Unicode flag, it accepts and refuses the same paths as the runtime.
+  const patch = (workflowJsonSchema().oneOf as Array<{ properties: Record<string, { additionalProperties: { properties: Record<string, { properties: Record<string, { pattern?: string }> }> } }> }>)[1]!;
+  const source = patch.properties.steps!.additionalProperties.properties.preview!.properties.readiness_path!.pattern!;
+  for (const compiled of [new RegExp(source), new RegExp(source, 'u')]) {
+    for (const path of accepted) assert.equal(compiled.test(path), true, `/${compiled.flags} ${JSON.stringify(path)}`);
+    for (const path of refused) assert.equal(compiled.test(path), false, `/${compiled.flags} ${JSON.stringify(path)}`);
+  }
+  const bounds: Array<[string, string]> = [
+    ['port: 1023', 'port: Must be at least 1024.'], ['port: 65536', 'port: Must be at most 65535.'], ['port: 4173.5', 'port: Expected int.'],
+    ['timeout_ms: 999', 'timeout_ms: Must be at least 1000.'], ['timeout_ms: 120001', 'timeout_ms: Must be at most 120000.'],
+  ];
+  for (const [field, message] of bounds) {
+    const text = previewOverlay(`{command: preview, port: 4173, ${field}}`.replace('port: 4173, port', 'port'));
+    assert.deepEqual((await failure(async () => loadWorkflow('demo', await settings(text)))).map((line) => line.replace(/^[^ ]+ /, '')), [`steps.handover.preview.${message}`], field);
+  }
+  await loadWorkflow('demo', await settings(previewOverlay('{command: preview, port: 65535, timeout_ms: 1000}')));
+  assert.deepEqual((await failure(async () => loadWorkflow('demo', await settings(previewOverlay('{port: 4173}'))))).map((line) => line.replace(/^[^ ]+ /, '')), ['steps.handover.preview.command: Required field is missing.']);
+  assert.deepEqual((await failure(async () => loadWorkflow('demo', await settings(previewOverlay('{command: preview, port: 4173, host: 0.0.0.0}'))))).map((line) => line.replace(/^[^ ]+ /, '')), ['steps.handover.preview.host: Unknown field.']);
+});

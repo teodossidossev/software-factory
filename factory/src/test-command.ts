@@ -23,9 +23,13 @@ import { createHash } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import { lstat, readdir, readlink, realpath, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { join, relative, isAbsolute, sep } from 'node:path';
+import { join } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { FactoryError } from './errors.js';
+import { bwrapArgs, type HiddenMount, hiddenMounts, RUNTIME_DIRS, within } from './test-sandbox-args.js';
+
+// The sandbox's arguments (src/test-sandbox-args.ts), exported here too for the callers that import them from this module.
+export { bwrapArgs, type HiddenMount, hiddenMounts, within } from './test-sandbox-args.js';
 
 // The Tests Fix sections a job gets at most: once more records of the job say failed, the job stops
 // (tests_failed).
@@ -145,12 +149,6 @@ export type TestsEvent =
   | { type: 'tests_started'; run: string; command: string }
   | { type: 'tests'; run: string; command: string; outcome: TestsOutcome; exit_code: number | null; timed_out: boolean; duration_ms: number; reason?: string; tail: string; tail_truncated?: true };
 
-// A hidden path as the sandbox mounts it: an empty read-only directory, or /dev/null for a file.
-export interface HiddenMount {
-  path: string;
-  directory: boolean;
-}
-
 // The fields of a record a run decides; the command and the times are runTestCommand's.
 type Ending = Pick<TestsRecord, 'exit_code' | 'timed_out' | 'outcome'> & { reason?: string; output?: string; output_truncated?: boolean };
 
@@ -181,67 +179,6 @@ export interface TestRun {
   extraEnv?: Readonly<Record<string, string>>;
   // Each chunk of the output as it comes, by its stream.
   onOutput?: (chunk: Buffer, stream: 'stdout' | 'stderr') => void;
-}
-
-// The sandbox's shell: tells the runner on fd 3 that the sandbox started, closes fd 3, then runs
-// the command ($1) in a shell of its own.
-const START_SCRIPT = 'printf started >&3; exec 3>&-; exec /bin/sh -c "$1"';
-
-// Whether path is inside dir or dir itself (both absolute, resolved).
-export function within(path: string, dir: string): boolean {
-  const inside = relative(dir, path);
-  return inside === '' || (inside !== '..' && !inside.startsWith(`..${sep}`) && !isAbsolute(inside));
-}
-
-// The hidden paths as the sandbox mounts them: each by its real path, once, none that is the
-// worktree, without the paths inside a hidden directory (the empty directory over it already hides
-// them) but those in the worktree when that directory holds it (the worktree is bound back over it,
-// so its .env files are hidden again); directories marked. A path that is gone is left out.
-export async function hiddenMounts(paths: readonly string[], cwd: string): Promise<HiddenMount[]> {
-  const found: HiddenMount[] = [];
-  for (const path of paths) {
-    const real = await realpath(path).catch(() => undefined);
-    const info = real === undefined ? undefined : await stat(real).catch(() => undefined);
-    if (real !== undefined && info !== undefined && !found.some((entry) => entry.path === real) && real !== cwd) {
-      found.push({ path: real, directory: info.isDirectory() });
-    }
-  }
-  found.sort((a, b) => a.path.length - b.path.length);
-  const kept: HiddenMount[] = [];
-  for (const entry of found) {
-    if (!kept.some((outer) => outer.directory && within(entry.path, outer.path) && !(within(cwd, outer.path) && within(entry.path, cwd)))) {
-      kept.push(entry);
-    }
-  }
-  return kept;
-}
-
-// The runtime directories hidden in every run, whatever the path denials say: their Unix sockets
-// (the user's D-Bus and systemd manager, the SSH and keyring agents, Docker) would reach past the
-// sandbox, since a read-only mount does not refuse a connect() and the network namespace covers
-// only abstract sockets. /var/run is a link to /run.
-const RUNTIME_DIRS = ['/run'];
-
-// The bwrap arguments of a run: the root read-only, a fresh /dev and /proc, a fresh tmpfs at /tmp
-// (the run's private /tmp, in the sandbox's memory: it ends with the sandbox, however the runner
-// ends); an empty tmpfs on each hidden folder that holds the worktree (the state directory, the
-// worktree root), shallowest first; the worktree writable but its .git (a file in a worktree, a
-// folder in a checkout; none in a plain folder); those folders made read-only (--remount-ro leaves
-// the worktree's mounts inside them as they are); then the runtime directories and the other hidden
-// paths over them all, shallowest first (a denied path inside the worktree stays hidden); then the
-// given mounts, then the wrapper, if any, with the start script and the command.
-export function bwrapArgs(options: { command: string; cwd: string; hidden: readonly HiddenMount[]; mounts?: readonly string[] | undefined; wrapper?: readonly string[] | undefined }): string[] {
-  const args = ['--die-with-parent', '--unshare-pid', '--unshare-net', '--ro-bind', '/', '/', '--dev', '/dev', '--proc', '/proc'];
-  const byDepth = (a: HiddenMount, b: HiddenMount): number => a.path.split(sep).length - b.path.split(sep).length;
-  const holders = options.hidden.filter((entry) => entry.directory && entry.path !== options.cwd && within(options.cwd, entry.path)).sort(byDepth);
-  args.push('--tmpfs', '/tmp', ...holders.flatMap((entry) => ['--tmpfs', entry.path]));
-  args.push('--bind', options.cwd, options.cwd, '--ro-bind-try', join(options.cwd, '.git'), join(options.cwd, '.git'));
-  args.push(...holders.flatMap((entry) => ['--remount-ro', entry.path]));
-  for (const entry of options.hidden.filter((each) => !holders.includes(each)).sort(byDepth)) {
-    args.push(...(entry.directory ? ['--tmpfs', entry.path, '--remount-ro', entry.path] : ['--ro-bind', '/dev/null', entry.path]));
-  }
-  args.push(...(options.mounts ?? []), '--chdir', options.cwd);
-  return [...args, '--', ...(options.wrapper ?? []), '/bin/sh', '-c', START_SCRIPT, 'sh', options.command];
 }
 
 // The worktree's agent configuration, which the next Claude Code or Codex session in the worktree

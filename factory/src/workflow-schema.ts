@@ -66,6 +66,30 @@ const session = z.xor([z.literal('fresh'), z.strictObject({ resume: id })]);
 const budget = z.strictObject({ cost_usd: z.number().optional(), codex_tokens: z.int().optional() });
 const ports = z.array(z.int().min(1).max(65_535)).refine(distinct, 'Ports must be distinct.').register(definitions, { uniqueItems: true });
 
+// The managed preview of the handed-over checkout (src/managed-preview.ts), set only by a workspace
+// overlay's patch of the template's builtin handover step (steps.<id>.preview): the shell command
+// binding it runs (bindings.commands, a shell one without credentials), the loopback port it listens
+// on, the path whose direct 2xx answer makes it ready and how long it may take to start. The path
+// starts with exactly one slash and holds no backslash, whitespace, control character, query or
+// fragment. The pattern carries no flag and names the control characters (Cc: U+0000–U+001F,
+// U+007F–U+009F) by range, because the generated JSON Schema keeps only its source: a consumer
+// compiling it without flags must accept and refuse the same paths as the runtime.
+const PREVIEW_PORTS = { min: 1024, max: 65_535 } as const;
+const PREVIEW_TIMEOUTS_MS = { min: 1000, max: 120_000 } as const;
+const DEFAULT_PREVIEW_READINESS_PATH = '/';
+const DEFAULT_PREVIEW_TIMEOUT_MS = 30_000;
+const READINESS_PATH_PATTERN = /^\/(?!\/)[^\s\\?#\x00-\x1f\x7f-\x9f]*$/;
+const previewSchema = z.strictObject({
+  command: id,
+  port: z.int().min(PREVIEW_PORTS.min).max(PREVIEW_PORTS.max),
+  readiness_path: z.string().regex(READINESS_PATH_PATTERN).default(DEFAULT_PREVIEW_READINESS_PATH),
+  timeout_ms: z.int().min(PREVIEW_TIMEOUTS_MS.min).max(PREVIEW_TIMEOUTS_MS.max).default(DEFAULT_PREVIEW_TIMEOUT_MS),
+});
+export type PreviewPolicy = z.output<typeof previewSchema>;
+// The handler of the step a preview belongs to: the builtin hand-over.
+export const PREVIEW_HANDLER = 'handover';
+export const PREVIEW_TARGET_ONLY = 'Only the template\'s builtin handover step takes a preview.';
+
 // The fields both a template step and an overlay's patch may hold, with their types.
 const stepFields = {
   executor: id,
@@ -105,7 +129,10 @@ const stepSchema =z.strictObject({
   ports: stepFields.ports.optional(),
 });
 
-export type Step = z.output<typeof stepSchema>;
+// An effective step: a template's, with the preview an overlay may merge onto the builtin handover.
+const effectiveStepSchema = stepSchema.extend({ preview: previewSchema.optional() });
+
+export type Step = z.output<typeof effectiveStepSchema>;
 export type Status =(typeof STATUSES)[number];
 export type Group = { id: string; kind: 'sequential'; children: Node[] } | { id: string; kind: 'parallel'; join: 'all_pass'; children: Node[] };
 export type Node = Group | Step;
@@ -113,19 +140,24 @@ export type Node = Group | Step;
 // A group has a kind; a step has none.
 export const isGroup = (node: Node): node is Group => 'kind' in node;
 
-const sequentialSchema = z.strictObject({
-  id,
-  kind: z.literal('sequential'),
-  get children(): z.ZodArray<typeof nodeSchema> { return z.array(nodeSchema); },
-});
-const parallelSchema = z.strictObject({
-  id,
-  kind: z.literal('parallel'),
-  join: z.literal('all_pass').default('all_pass'),
-  get children(): z.ZodArray<typeof nodeSchema> { return z.array(nodeSchema); },
-});
-const groupSchema = z.xor([sequentialSchema, parallelSchema]);
-const nodeSchema: z.ZodType<Node, unknown> = z.xor([sequentialSchema, parallelSchema, stepSchema]);
+// The flow's schemas over a step's: the template's (no preview) and the effective workflow's.
+function flowSchemas(step: z.ZodType<Step, unknown>) {
+  const sequential = z.strictObject({
+    id,
+    kind: z.literal('sequential'),
+    get children(): z.ZodArray<typeof node> { return z.array(node); },
+  });
+  const parallel = z.strictObject({
+    id,
+    kind: z.literal('parallel'),
+    join: z.literal('all_pass').default('all_pass'),
+    get children(): z.ZodArray<typeof node> { return z.array(node); },
+  });
+  const node: z.ZodType<Node, unknown> = z.xor([sequential, parallel, step]);
+  return { sequential, parallel, group: z.xor([sequential, parallel]), node };
+}
+const { sequential: sequentialSchema, parallel: parallelSchema, group: groupSchema, node: nodeSchema } = flowSchemas(stepSchema);
+const effectiveGroupSchema = flowSchemas(effectiveStepSchema).group;
 
 predicateSchema.register(definitions, { id: 'predicate' });
 sequentialSchema.register(definitions, { id: 'sequential_group' });
@@ -377,7 +409,12 @@ export const templateSchema = z.strictObject({
   transitions: z.array(transition).optional(),
 });
 
-const patch = z.strictObject(Object.fromEntries(PATCH_FIELDS.map((field) => [field, stepFields[field].optional()])) as { [K in (typeof PATCH_FIELDS)[number]]: z.ZodOptional<(typeof stepFields)[K]> });
+// A step's patch: the PATCH_FIELDS, and the preview, which only the builtin handover step takes
+// (src/workflow.ts checks the target before merging, the effective schema the merged step).
+const patch = z.strictObject({
+  ...(Object.fromEntries(PATCH_FIELDS.map((field) => [field, stepFields[field].optional()])) as { [K in (typeof PATCH_FIELDS)[number]]: z.ZodOptional<(typeof stepFields)[K]> }),
+  preview: previewSchema.optional(),
+});
 
 export const overlaySchema = z.strictObject({
   schema_version: z.literal(1),
@@ -393,8 +430,69 @@ export const overlaySchema = z.strictObject({
 // The effective workflow (a template with its overlay and a Task's overrides merged, or a job's
 // snapshot read back): the template's shape, with the plan check's policy allowed on the task_check
 // planning stage alone, the plan revision's patch on the plan_revision stage alone, the plan
-// approval's mode on the approval stage alone and the plan source on the request stage alone.
-export const effectiveWorkflowSchema = templateSchema.extend({ planning: planningOf(effectiveStageSchema).optional() });
+// approval's mode on the approval stage alone and the plan source on the request stage alone; and a
+// preview on a builtin handover step alone (previewProblems).
+export const effectiveWorkflowSchema = templateSchema.extend({ planning: planningOf(effectiveStageSchema).optional(), flow: effectiveGroupSchema }).superRefine((value, context) => {
+  for (const problem of previewProblems(value)) {
+    context.addIssue({ code: 'custom', ...problem });
+  }
+});
+
+// Whether a step is the builtin hand-over by its workflow's bindings: its executor bound as kind
+// builtin and its action bound to the handover handler.
+export function isBuiltinHandover(bindings: Template['bindings'], step: Pick<Step, 'executor' | 'action'>): boolean {
+  const executor = Object.hasOwn(bindings.executors ?? {}, step.executor) ? bindings.executors![step.executor] : undefined;
+  const action = Object.hasOwn(bindings.actions ?? {}, step.action) ? bindings.actions![step.action] : undefined;
+  return executor?.kind === 'builtin' && action?.handler === PREVIEW_HANDLER;
+}
+
+// The preview's command binding when it is a shell command without credentials; undefined otherwise.
+export function previewCommand(bindings: Template['bindings'], name: string): string | undefined {
+  const command = Object.hasOwn(bindings.commands ?? {}, name) ? bindings.commands![name] : undefined;
+  if (command === undefined || !('shell' in command) || Object.keys(command.credentials ?? {}).length > 0) {
+    return undefined;
+  }
+  return command.shell;
+}
+
+// The overlay's step patches that set a preview on a template step that is not, as the template
+// declares it (before any overlay change), the builtin hand-over; by step ID, in the patches' order.
+// A patch of a step the template does not have is refused by the merge itself.
+export function previewTargets(template: Pick<Template, 'bindings' | 'flow'>, patches: Readonly<Record<string, { preview?: unknown }>>): string[] {
+  const steps = new Map<string, Step>();
+  const visit = (node: Node): void => {
+    if (isGroup(node)) {
+      node.children.forEach(visit);
+    } else if (!steps.has(node.id)) {
+      steps.set(node.id, node);
+    }
+  };
+  visit(template.flow);
+  return Object.entries(patches).filter(([id, patch]) => patch.preview !== undefined && steps.has(id) && !isBuiltinHandover(template.bindings, steps.get(id)!)).map(([id]) => id);
+}
+
+// The problems of the previews in an effective workflow, each at its field: a preview on a step that
+// is not the builtin hand-over, and a command that names no credential-free shell binding.
+function previewProblems(workflow: Pick<Template, 'bindings' | 'flow'>): Array<{ path: (string | number)[]; message: string }> {
+  const problems: Array<{ path: (string | number)[]; message: string }> = [];
+  const visit = (node: Node, path: (string | number)[]): void => {
+    if (isGroup(node)) {
+      node.children.forEach((child, index) => visit(child, [...path, 'children', index]));
+      return;
+    }
+    if (node.preview === undefined) {
+      return;
+    }
+    if (!isBuiltinHandover(workflow.bindings, node)) {
+      problems.push({ path: [...path, 'preview'], message: PREVIEW_TARGET_ONLY });
+    }
+    if (previewCommand(workflow.bindings, node.preview.command) === undefined) {
+      problems.push({ path: [...path, 'preview', 'command'], message: 'The preview\'s command must be a shell command binding without credentials.' });
+    }
+  };
+  visit(workflow.flow, ['flow']);
+  return problems;
+}
 
 const workflowFileSchema = z.xor([templateSchema, overlaySchema]);
 

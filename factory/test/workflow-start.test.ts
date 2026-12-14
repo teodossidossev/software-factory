@@ -422,6 +422,42 @@ test('plan approval (required): Restart and Restart --keep-files refused without
   }
 });
 
+// The managed preview's overlay: the handover step's preview on port, with its shell command.
+const previewOverlay = (port: number): string =>
+  `schema_version: 1\nextends: classic\nbindings:\n  commands:\n    preview: {shell: npm run dev -- --port ${port}}\nsteps:\n  handover:\n    preview: {command: preview, port: ${port}}\n`;
+const frozenPreview = (payload: WorkflowSnapshotV1): [unknown, unknown] =>
+  [stepsOf(payload.workflow.flow).find((step) => step.id === 'handover')!.preview, payload.workflow.bindings.commands?.preview];
+
+test('the managed preview is frozen with its binding by manual and queued Starts; a Resume and sf serve\'s restart read the same snapshot after the overlay changed; a Restart freezes the new one', TIMEOUT, async () => {
+  const w = await world('wf-preview-freeze');
+  try {
+    await putTask(w, 'V-1');
+    await putTask(w, 'V-2');
+    await mkdir(join(w.env.config, 'workflows'), { recursive: true });
+    await writeFile(join(w.env.config, 'workflows', 'app.yaml'), previewOverlay(4173));
+    await w.execution.start('app', 'V-1');
+    await w.execution.start('app', 'V-2', { queued: true });
+    const frozen = [{ command: 'preview', port: 4173, readiness_path: '/', timeout_ms: 30000 }, { shell: 'npm run dev -- --port 4173' }];
+    for (const ticket of ['V-1', 'V-2']) {
+      assert.deepEqual(frozenPreview((await readSnapshot(w, ticket)).payload), frozen, ticket);
+    }
+    // The overlay changes: a Resume and a restarted sf serve read the job's own snapshot (readWorkflowSnapshot).
+    await writeFile(join(w.env.config, 'workflows', 'app.yaml'), previewOverlay(5173));
+    const before = (await readSnapshot(w, 'V-1')).bytes;
+    await w.execution.pause('app', 'V-1');
+    await w.execution.resumePaused('app', 'V-1');
+    assert.deepEqual((await readSnapshot(w, 'V-1')).bytes, before);
+    const { readWorkflowSnapshot } = await import('../src/workflow-snapshot.js');
+    assert.deepEqual(frozenPreview((await readWorkflowSnapshot(w.jobs.dir('app', 'V-1')))!), frozen);
+    // A Restart freezes the overlay of its time.
+    await w.execution.abort('app', 'V-2', false);
+    await w.execution.restart('app', 'V-2');
+    assert.deepEqual(frozenPreview((await readSnapshot(w, 'V-2')).payload), [{ ...frozen[0] as object, port: 5173 }, { shell: 'npm run dev -- --port 5173' }]);
+  } finally {
+    await shutdown(w);
+  }
+});
+
 const CLEAN = { verdict: 'clean', summary: 'Looks right.', items: [], accepted_sensitive: [] };
 
 // An MR text that passes the factory's rules.

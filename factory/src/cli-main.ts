@@ -70,6 +70,7 @@ import { planWarning, serveSkills } from './skills.js';
 import { factoryRoots, OrphanWatch, reapOrphanedSandboxes } from './sandbox-reaper.js';
 import { reapThenScan, upkeep } from './recovery.js';
 import { KEEP_AWAKE_COMMAND, KEEP_AWAKE_EVERY_MS, KeepAwake } from './keep-awake.js';
+import { servePreview } from './managed-preview.js';
 import { TunnelChild, tunnelHealthAddress, tunnelProfile, tunnelScript } from './tunnel.js';
 import {
   fetchText, forgeTargets, type HealthDeps, healthExitCode, healthLines, httpAnswers, type QueueFacts, runChecks, runCheckCommand,
@@ -99,24 +100,12 @@ import { prototypesRoot } from './prototypes.js';
 import { watchdog } from './watchdog.js';
 import { checkStateVersion } from './state-version.js';
 import { answerLines, checkArgs, checkJob, checkName, cliCommand, type Command, COMMANDS, socketName, UsageError } from './commands.js';
-import { DEFAULT_PORT, USAGE } from './cli-usage.js';
+import { DEFAULT_PORT, parsePort, USAGE } from './cli-usage.js';
 import { socketHandler } from './ipc-handlers.js';
 import { endRequestWaits } from './coordinator.js';
 import {
   MARKER_POLL_MS, markerAtServeStart, markerLines, MarkerWatch, putMarkerBack, readSkippedChecks, recordSkippedCheck, refuseWhileUpdating, removeSkippedChecks, updateMarked,
 } from './update.js';
-
-function parsePort(name: 'SF_PORT' | 'SF_DASHBOARD_PORT' | 'SF_DASHBOARD_REMOTE_PORT', fallback: number): number {
-  const raw = process.env[name];
-  if (raw === undefined || raw === '') {
-    return fallback;
-  }
-  const port = Number(raw);
-  if (!/^\d+$/.test(raw) || port > 65535) {
-    throw new FactoryError('invalid_port', `${name} must be an integer between 0 and 65535, got "${raw}".`);
-  }
-  return port;
-}
 
 const dashboardOn = (): boolean => process.env.SF_DASHBOARD !== 'off';
 
@@ -328,6 +317,8 @@ async function serve(options: { tunnel?: 'off' } = {}): Promise<{ dashboard: URL
     monitor: { onChange: () => dashboard?.healthChanged(), notify: (notification) => sendNotification(notification, notifyConfig()) },
   });
   const healthMonitor = upkept.monitor;
+  // The managed previews of handed-over workflow jobs (src/managed-preview.ts), reconciled once the listeners run.
+  const preview = servePreview({ jobs, stateDir: config.stateDir, worktreeRoot: config.worktreeRoot, configDir: configDir(), sandboxOn: config.sandbox !== undefined, onChange: (w, t) => dashboard?.refreshJob(w, t) });
   try {
     if (dashboardOn()) {
       // The ticket page's planner session (src/planner-session.ts), with this service's environment and folders.
@@ -344,7 +335,7 @@ async function serve(options: { tunnel?: 'off' } = {}): Promise<{ dashboard: URL
       dashboard = await startDashboard(dashboardPort, config.stateDir, jobs, execution, setup, {
         gate: config.gate.on, checks, ...(autoChecks !== undefined ? { autoChecks } : {}), queue: runQueue, onWorkspacesChanged: () => void autoChecks?.rereadWorkspaces(), digests, worklog: timers.worklog, remoteOrigins, remoteLogins, remotePort, workflowEditor: { config, configRoot: configDir() },
         planner: { start: (w, t, result) => startPlanner(w, t, sessionDeps, result), session: (w, t) => plannerSession(w, t, sessionDeps), stop: (w, t) => stopPlanner(w, t, sessionDeps) },
-        issues: importer,
+        issues: importer, preview,
         ...(healthMonitor !== undefined ? { health: healthMonitor } : {}),
         ...(prototypes !== undefined ? { prototypes } : {}),
       });
@@ -353,9 +344,10 @@ async function serve(options: { tunnel?: 'off' } = {}): Promise<{ dashboard: URL
     }
   } catch (error) {
     await putMarkerBack(config.stateDir, atStart.taken).catch((putError: unknown) => console.error(putError));
-    await Promise.all([server.close(), socket.close()]);
+    await Promise.all([server.close(), socket.close(), preview.close()]);
     throw error;
   }
+  preview.start();
   // No token in the output: the service's journal keeps it. sf dashboard prints the URL.
   console.log(dashboard !== undefined
     ? `${SERVER_NAME} dashboard http://127.0.0.1:${dashboard.url.port}/d/${TOKEN_LABEL}/ (sf dashboard prints the full URL)`
@@ -450,7 +442,7 @@ async function serve(options: { tunnel?: 'off' } = {}): Promise<{ dashboard: URL
     findingsRefresh?.close();
     // The waits of sf coordinator wait-request end first: their open connections would hold the socket's close.
     endRequestWaits();
-    Promise.all([server.close(), socket.close(), dashboard?.close(), tunnel?.stop(), drainCheckAttempts()]).then(
+    Promise.all([server.close(), socket.close(), dashboard?.close(), tunnel?.stop(), drainCheckAttempts(), preview.close()]).then(
       () => process.exit(0),
       (error: unknown) => {
         console.error(error);

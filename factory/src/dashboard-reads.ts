@@ -17,7 +17,7 @@ import { isIsoUtc } from './review-results.js';
 import { type CoordinatorQuestion, type CoordinatorState, readCoordinator } from './coordinator.js';
 import { type DashboardContext, iterationParam, jobKey, matchPath, noQuery, plannerSessionView } from './dashboard-context.js';
 import { landingsOf } from './dashboard-landings.js';
-import { jobDetail, planOf, ticketEntry, ticketsPayload, workspacesPayload } from './dashboard-payloads.js';
+import { jobDetail, planOf, ticketEntry, ticketsPayload, withPreview, workspacesPayload } from './dashboard-payloads.js';
 import { readWorkflowView } from './dashboard-workflow.js';
 import { workflowOverlayRead } from './dashboard-workflow-editor.js';
 import { mergeRequestOverviewRead, mergeRequestThreadsRead, openMergeRequestsRead } from './dashboard-routes.js';
@@ -151,7 +151,7 @@ export async function coordinatorView(stateDir: string): Promise<CoordinatorCard
 // route: a GET through the route table, an empty 404 when no route matches; checkView: GET
 // api/tickets/<ws>/<ticket>/check.
 export function readHandlers(ctx: DashboardContext) {
-  const { jobs, actions, setup, checks, autoChecks, queue, digests, worklog, health, planner, prototypes, workflowEditor, gateOn, files, changes, history, stats, goals, empty, body, refuseRead, jobsOf } = ctx;
+  const { jobs, actions, setup, checks, autoChecks, queue, digests, worklog, health, planner, prototypes, workflowEditor, preview, gateOn, files, changes, history, stats, goals, empty, body, refuseRead, jobsOf } = ctx;
   const overlayRead = workflowEditor === undefined ? undefined : workflowOverlayRead(workflowEditor);
 
   // The GET routes, matched in order against the path: a pattern's segments must equal the path's,
@@ -319,14 +319,14 @@ export function readHandlers(ctx: DashboardContext) {
     }
   }
 
-  // GET api/jobs/<ws>/<ticket>: the job's detail. A handed-over job: origin is asked for
-  // the user's push, without waiting and at most once a minute; a push found reaches the page
-  // through the job's events.
-  async function jobView({ res }: GetRequest, job: Job): Promise<void> {
+  // GET api/jobs/<ws>/<ticket>: the job's detail, with its managed preview as the request's port
+  // sees it (withPreview). A handed-over job: origin is asked for the user's push, without waiting
+  // and at most once a minute; a push found reaches the page through the job's events.
+  async function jobView({ res, remote }: GetRequest, job: Job): Promise<void> {
     if (job.state === 'handed_over') {
       void actions.checkHandedOver(job.workspace, job.ticket, PUSH_CHECK_INTERVAL_MS).catch((error: unknown) => console.error(error));
     }
-    sendJson(res, 200, await jobDetail(jobs, job, gateOn, actions, setup));
+    sendJson(res, 200, withPreview(await jobDetail(jobs, job, gateOn, actions, setup), preview?.statusFor(job), remote));
   }
 
   // GET api/jobs/<ws>/<ticket>/archived-mr?run=<created_at> (archivedMrView): a valid job key and

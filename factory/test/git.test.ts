@@ -62,6 +62,10 @@ const COMPUTED: readonly string[] = [
   // A workflow agent's guarded Claude launch (GuardedClaudeSpawn): bwrap (findBwrap), Claude Code after
   // its "--" through the acknowledging shell, never git.
   'execution/agent-runs.ts: this.launch.bwrapPath!',
+  // The managed preview's sandbox (SF-400, bwrapLauncher): bwrap (findBwrap), which runs the bridge
+  // with this Node and the workspace's preview command through the start script after its "--",
+  // never git.
+  'preview-launch.ts: bwrap',
 ];
 
 const git = (cwd: string, ...args: string[]): string => execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();

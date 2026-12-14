@@ -8,19 +8,20 @@
 // off, sf accept and runGate on its own are test/gate-limits.test.ts's (SF-152: one file ran near
 // run-tests' per-file limit).
 import assert from 'node:assert/strict';
-import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { gateFullPaths, loadConfig, sensitivePaths } from '../src/config.js';
 import type { FactoryError } from '../src/errors.js';
-import { codexModelUpgrade, codexRunSettings, GATE_OUTPUT_FILE, GATE_SCHEMA, gateArgs } from '../src/gate.js';
+import { codexModelUpgrade, codexRunSettings, GATE_OUTPUT_FILE, GATE_SCHEMA, gateArgs, type GateOptions, runGate } from '../src/gate.js';
+import { type GateSandbox, SANDBOX_RESTARTS, type SandboxRestart, startedCommand } from '../src/sandbox-restart.js';
 import { WITHHELD } from '../src/redact.js';
 import { JobStore } from '../src/jobs.js';
 import { mrNotes } from '../src/mr-notes.js';
 import { writeTask } from '../src/task-file.js';
 import { fetchRaw } from './support/dashboard-client.js';
-import { bwrapLog, call, codexLog, codexScript, fakeCodex, fakeLog, git, newEnv, newRepo, ownReviewMethod, putRules, putTask, reviewLog, reviewScript, runCli, script, serve, stop, task, temp, waitFor } from './support/harness.js';
+import { bwrapLog, call, codexLog, codexScript, FAKE, fakeCodex, fakeLog, git, newEnv, newRepo, ownReviewMethod, putRules, putTask, reviewLog, reviewScript, runCli, script, serve, stop, task, temp, waitFor } from './support/harness.js';
 import { byRound, CLAUDE_CLEAN, eventsOf, exists, FIX_SECTION, GATE_CLEAN, GATE_FIX, gateEnv, iterationDir, mrText, option, taskFile, until, withoutTime, worktreeOf } from './support/gate.js';
 
 // The run settings of a gate with no override and no config.toml (SF-350).
@@ -314,10 +315,11 @@ test('clean: Claude and the gate in a read-only Codex in the worktree, then Clea
     ]);
     assert.equal(run!.cwd, worktreeOf(env, 'G-1'));
     // SF-125: Codex ran inside bwrap (the harness's fake, first on PATH) with the wrapper of the
-    // job's denials, then "--", the codex executable and its argv; its raw output file is gone.
+    // job's denials, then "--", the codex executable and its argv (SF-448: after the shell that
+    // writes the start line); its raw output file is gone.
     const [wrapped] = await bwrapLog(env);
     const cut = wrapped!.argv.indexOf('--');
-    assert.deepEqual(wrapped!.argv.slice(cut), ['--', fakeCodex, ...run!.argv]);
+    assert.deepEqual(wrapped!.argv.slice(cut + 1), startedCommand(wrapped!.argv[cut + 4]!, [fakeCodex, ...run!.argv]));
     assert.deepEqual(wrapped!.argv.slice(0, 2), ['--die-with-parent', '--unshare-pid']);
     assert.deepEqual(wrapped!.argv.slice(cut - 6, cut), ['--bind', join(env.home, '.codex'), join(env.home, '.codex'), '--bind', dir, dir]);
     assert.equal(await exists(join(dir, GATE_OUTPUT_FILE)), false);
@@ -761,5 +763,205 @@ test('a missing review skill (SF_REVIEW_SKILL): both prompts as without a method
     assert.equal((await jobs.readGate('app', 'G-20', 1) as { review_method?: unknown }).review_method, 'none');
   } finally {
     await stop(served);
+  }
+});
+
+// SF-448: a fake bwrap whose first `fails` starts fail as bwrap does on a hidden entry gone since
+// (the path after the wrapper's last --tmpfs), or with `line` when given, then runs the command;
+// a fake Codex that answers Clean; and rewrap, each call a wrapper hiding a new gone entry
+// (<root>/gone <n>, a space in its name), counted.
+async function vanishingGate(name: string, fails: number, line?: string): Promise<{ options: GateOptions; root: string; rewraps: () => number }> {
+  const root = join(temp, name);
+  const dir = join(root, 'iteration');
+  await mkdir(dir, { recursive: true });
+  const counter = join(root, 'fails');
+  await writeFile(counter, `${fails}\n`);
+  if (line !== undefined) {
+    await writeFile(join(root, 'line'), `${line}\n`);
+  }
+  const bwrap = join(root, 'bwrap');
+  await writeFile(bwrap, [
+    '#!/bin/sh',
+    `left=$(cat '${counter}')`,
+    'if [ "$left" -gt 0 ]; then',
+    `  echo $((left - 1)) > '${counter}'`,
+    '  hidden=',
+    '  while [ "$1" != "--" ]; do if [ "$1" = --tmpfs ]; then hidden=$2; fi; shift; done',
+    line === undefined ? `  printf "bwrap: Can't mkdir %s: Read-only file system\\n" "$hidden" >&2` : `  cat '${join(root, 'line')}' >&2`,
+    '  exit 1',
+    'fi',
+    'while [ "$1" != "--" ]; do shift; done',
+    'shift',
+    'exec "$@"',
+    '',
+  ].join('\n'));
+  const codex = join(root, 'codex');
+  await writeFile(codex, `#!${process.execPath}
+const { writeFileSync } = require('node:fs');
+const argv = process.argv.slice(2);
+process.stdin.resume();
+process.stdin.on('end', () => {
+  writeFileSync(argv[argv.indexOf('--output-last-message') + 1], JSON.stringify(${JSON.stringify(GATE_CLEAN)}));
+  process.exit(0);
+});
+`);
+  await chmod(bwrap, 0o755);
+  await chmod(codex, 0o755);
+  let rewraps = 0;
+  const wrapping = (n: number): GateSandbox => ({ wrapper: ['--die-with-parent', '--ro-bind', '/', '/', '--tmpfs', join(root, `gone ${n}`)], listed: [join(root, `gone ${n}`)] });
+  const options: GateOptions = {
+    codexPath: codex, cwd: dir, dir, model: undefined, timeoutMs: 30_000, signal: new AbortController().signal, bwrapPath: bwrap, platform: 'linux',
+    ...wrapping(0), rewrap: async () => wrapping((rewraps += 1)),
+  };
+  return { options, root, rewraps: () => rewraps };
+}
+
+const vanishedLines = (calls: ReadonlyArray<{ arguments: unknown[] }>): string[] => calls.map((call) => String(call.arguments[0])).filter((entry) => entry.includes('vanished'));
+
+test('SF-448: the gate\'s bubblewrap that fails once on a hidden entry gone since starts again under a wrapper built anew and the gate runs; one line in the log names the entry', async (t) => {
+  const { options, root, rewraps } = await vanishingGate('gate-vanished-once', 1);
+  const logged = t.mock.method(console, 'error', () => undefined);
+  // The restart goes to onRestart (the job's log), once the wrapper was built anew; nothing to stderr.
+  const restarts: Array<SandboxRestart & { rewrapsThen: number }> = [];
+  const outcome = await runGate('the prompt', { ...options, onRestart: async (restart) => void restarts.push({ ...restart, rewrapsThen: rewraps() }) });
+  logged.mock.restore();
+  assert.ok(outcome.ok, JSON.stringify(outcome));
+  assert.deepEqual(outcome.output, GATE_CLEAN);
+  assert.equal(rewraps(), 1);
+  assert.deepEqual(restarts, [{ what: "The gate's sandbox", entry: join(root, 'gone 0'), restart: 1, of: SANDBOX_RESTARTS, rewrapsThen: 1 }]);
+  assert.deepEqual(vanishedLines(logged.mock.calls), []);
+  // Without onRestart, its line goes to stderr.
+  const bare = await vanishingGate('gate-vanished-once-bare', 1);
+  const stderr = t.mock.method(console, 'error', () => undefined);
+  assert.ok((await runGate('the prompt', bare.options)).ok);
+  stderr.mock.restore();
+  assert.deepEqual(vanishedLines(stderr.mock.calls), [`The gate's sandbox did not start: ${JSON.stringify(join(bare.root, 'gone 0'))}, a denied entry, vanished before bwrap could hide it; its denials are built again and it starts again (restart 1 of ${SANDBOX_RESTARTS}).`]);
+});
+
+test('SF-448: a job whose Implementer turn and gate each fail once to start on a denied home entry gone since: both start again, and the job\'s events.jsonl holds one sandbox_restarted for each, naming its entry, shown by sf watch', async () => {
+  const env = await newEnv('gate-vanished-job', gateEnv());
+  const repo = await newRepo(env, 'gate-vanished-job-repo', false);
+  await putTask(env, repo, 'G-48', 'Greet the reader');
+  await script(env, [
+    { write: { 'README.md': 'hello reader\n' }, text: 'Report of iteration 1' },
+    { write: { '.software-factory/G-48.mr.md': mrText('feat(G-48): Greet the reader') }, text: 'prepared' },
+  ]);
+  await reviewScript(env, [{ output: CLAUDE_CLEAN }]);
+  await codexScript(env, [{ output: GATE_CLEAN }]);
+  // Two home entries the denials list: the fake bwrap removes each at the first start that hides it,
+  // the Implementer's (the fake Claude Code) and the gate's (the fake Codex), as a deletion between
+  // the listing and bwrap's start would.
+  const [implementerEntry, gateEntry] = [join(env.home, '.vanishing implementer'), join(env.home, '.vanishing-gate')];
+  await writeFile(implementerEntry, '');
+  await writeFile(gateEntry, '');
+  await writeFile(join(env.home, 'fake-bwrap.json'), JSON.stringify({ vanish: [{ entry: implementerEntry, command: FAKE }, { entry: gateEntry, command: fakeCodex }] }));
+  const served = await serve(env);
+  try {
+    await call(served, 'start', { workspace: 'app', ticket: 'G-48' });
+    await waitFor(served, 'G-48', 'ready_for_human_review', 1);
+    const restarts = (await eventsOf(env, 'G-48')).filter((record) => record.type === 'sandbox_restarted').map(({ ts, ...record }) => (assert.equal(typeof ts, 'string'), record));
+    assert.deepEqual(restarts, [
+      { iteration: 1, type: 'sandbox_restarted', what: "The Implementer's sandbox", entry: '~/.vanishing implementer', restart: 1, of: SANDBOX_RESTARTS },
+      { iteration: 1, type: 'sandbox_restarted', what: "The gate's sandbox", entry: '~/.vanishing-gate', restart: 1, of: SANDBOX_RESTARTS },
+    ]);
+    assert.equal((await codexLog(env)).length, 1);
+    const watched = (await runCli(env, ['watch', 'app', 'G-48', '--once'])).stdout;
+    assert.match(watched, /^\d\d:\d\d:\d\d \[1\] The Implementer's sandbox did not start: "~\/\.vanishing implementer", a denied entry, vanished before bwrap could hide it; its denials are built again and it starts again \(restart 1 of 2\)\.$/m);
+    assert.match(watched, /^\d\d:\d\d:\d\d \[1\] The gate's sandbox did not start: "~\/\.vanishing-gate", a denied entry, vanished before bwrap could hide it; its denials are built again and it starts again \(restart 1 of 2\)\.$/m);
+  } finally {
+    await stop(served);
+  }
+});
+
+test('SF-448: the gate\'s bubblewrap that fails on a vanished entry three times in a row fails the gate as today, with bwrap\'s last line, after two restarts', async (t) => {
+  const { options, root, rewraps } = await vanishingGate('gate-vanished-always', 3);
+  const logged = t.mock.method(console, 'error', () => undefined);
+  const restarts: SandboxRestart[] = [];
+  const outcome = await runGate('the prompt', { ...options, onRestart: async (restart) => void restarts.push(restart) });
+  logged.mock.restore();
+  assert.ok(!outcome.ok && outcome.code === undefined, JSON.stringify(outcome));
+  assert.equal(outcome.message, `Codex exited with code 1: bwrap: Can't mkdir ${join(root, 'gone 2')}: Read-only file system`);
+  assert.equal(rewraps(), SANDBOX_RESTARTS);
+  assert.deepEqual(restarts.map((restart) => [restart.entry, restart.restart]), [[join(root, 'gone 0'), 1], [join(root, 'gone 1'), 2]]);
+  assert.deepEqual(vanishedLines(logged.mock.calls), []);
+  assert.equal(await exists(join(options.dir, GATE_OUTPUT_FILE)), false);
+});
+
+test('SF-448: the gate starts no second time for a hidden entry that still exists, an unlisted path, another bwrap error or a run without rewrap; a wrapper that cannot be built again fails the gate as one that could not start', async (t) => {
+  const existing = join(temp, 'gate-vanished-existing');
+  await mkdir(existing, { recursive: true });
+  const temporary = join(temp, 'gate-vanished-own-tmp');
+  for (const [name, line] of [
+    ['exists', `bwrap: Can't mkdir ${existing}: Read-only file system`],
+    ['unlisted', `bwrap: Can't mkdir ${join(temp, 'never-hidden')}: Read-only file system`],
+    // The wrapper's own temporary folder (a tmpfs it mounts, not an entry the denials listed), gone.
+    ['temporary', `bwrap: Can't mkdir ${temporary}: Read-only file system`],
+    ['other', 'bwrap: Can\'t mount tmpfs on /x: Operation not permitted'],
+  ] as const) {
+    const { options, rewraps } = await vanishingGate(`gate-vanished-${name}`, 1, line);
+    // An existing path is hidden and listed too; the temporary folder only mounted.
+    const extra = name === 'exists' ? { wrapper: [...options.wrapper!, '--tmpfs', existing], listed: [...options.listed!, existing] } : name === 'temporary' ? { wrapper: [...options.wrapper!, '--tmpfs', temporary] } : {};
+    const outcome = await runGate('the prompt', { ...options, ...extra });
+    assert.deepEqual(outcome.ok ? outcome : outcome.message, `Codex exited with code 1: ${line}`, name);
+    assert.equal(rewraps(), 0, name);
+  }
+  const without = await vanishingGate('gate-vanished-no-rewrap', 1);
+  const outcome = await runGate('the prompt', { ...without.options, rewrap: undefined });
+  assert.ok(!outcome.ok && outcome.message === `Codex exited with code 1: bwrap: Can't mkdir ${join(without.root, 'gone 0')}: Read-only file system`, JSON.stringify(outcome));
+  const refused = await vanishingGate('gate-vanished-rewrap-fails', 1);
+  const logged = t.mock.method(console, 'error', () => undefined);
+  const failed = await runGate('the prompt', { ...refused.options, rewrap: async () => Promise.reject(new Error('the user settings weaken the sandbox')) });
+  logged.mock.restore();
+  assert.ok(!failed.ok && failed.code === undefined && failed.message === 'The gate could not start: the user settings weaken the sandbox', JSON.stringify(failed));
+  assert.deepEqual(vanishedLines(logged.mock.calls), []);
+});
+
+test('SF-448: a gate cancelled while its wrapper is built again starts no more: cancelled, as any cancelled run', async (t) => {
+  const { options, root } = await vanishingGate('gate-vanished-cancelled', 1);
+  const controller = new AbortController();
+  const logged = t.mock.method(console, 'error', () => undefined);
+  const outcome = await runGate('the prompt', { ...options, signal: controller.signal, rewrap: async () => (controller.abort(), { wrapper: ['--tmpfs', join(root, 'gone 1')], listed: [join(root, 'gone 1')] }) });
+  logged.mock.restore();
+  assert.ok(!outcome.ok && outcome.message === 'The gate was cancelled.', JSON.stringify(outcome));
+  assert.deepEqual(vanishedLines(logged.mock.calls), []);
+  // The fake's one failure was used by the first start; a second start would have run Codex.
+  assert.equal(await exists(join(options.dir, GATE_OUTPUT_FILE)), false);
+  assert.equal((await readFile(join(root, 'fails'), 'utf8')).trim(), '0');
+});
+
+test('SF-448: a gate cancelled while its restart is written to the log starts no more: no second spawn, cancelled', async () => {
+  const { options, root } = await vanishingGate('gate-vanished-cancelled-log', 1);
+  // The fake bwrap behind a script that counts its spawns.
+  const spawns = join(root, 'spawns');
+  const counting = join(root, 'counting-bwrap');
+  await writeFile(counting, `#!/bin/sh\necho spawn >> '${spawns}'\nexec '${options.bwrapPath}' "$@"\n`);
+  await chmod(counting, 0o755);
+  const controller = new AbortController();
+  const written: SandboxRestart[] = [];
+  const outcome = await runGate('the prompt', { ...options, bwrapPath: counting, signal: controller.signal, onRestart: async (restart) => void (written.push(restart), controller.abort()) });
+  assert.ok(!outcome.ok && outcome.message === 'The gate was cancelled.', JSON.stringify(outcome));
+  assert.equal(written.length, 1);
+  assert.equal((await readFile(spawns, 'utf8')).trim().split('\n').length, 1);
+  assert.equal(await exists(join(options.dir, GATE_OUTPUT_FILE)), false);
+});
+
+test('SF-448: a Codex that started never starts again, though it fails writing bwrap\'s very line for a listed entry gone: that line alone (nothing on stdout), after an event on stdout, or with other output on stderr', async () => {
+  const { options, root, rewraps } = await vanishingGate('gate-vanished-started', 0);
+  const line = `bwrap: Can't mkdir ${join(root, 'gone 0')}: Read-only file system`;
+  for (const [name, body] of [
+    ['only the line', `process.stderr.write(${JSON.stringify(`${line}\n`)}); process.exit(1);`],
+    ['event', `process.stdout.write('{"type":"thread.started","thread_id":"t"}\\n'); process.stderr.write(${JSON.stringify(`${line}\n`)}); process.exit(1);`],
+    ['more stderr', `process.stderr.write(${JSON.stringify(`Error: the turn failed\n${line}\n`)}); process.exit(1);`],
+  ] as const) {
+    const codex = join(root, `codex ${name}`);
+    await writeFile(codex, `#!${process.execPath}\nprocess.stdin.resume();\nprocess.stdin.on('end', () => { ${body} });\n`);
+    await chmod(codex, 0o755);
+    const outcome = await runGate('the prompt', { ...options, codexPath: codex });
+    assert.ok(!outcome.ok, name);
+    assert.equal(rewraps(), 0, name);
+    if (name === 'only the line') {
+      // The start line (the shell's, before Codex) is cut out of what the failure shows.
+      assert.equal(outcome.message, `Codex exited with code 1: ${line}`);
+    }
   }
 });

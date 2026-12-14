@@ -12,11 +12,13 @@
 import type { SpawnedProcess, SpawnOptions as SdkSpawnOptions } from '@anthropic-ai/claude-agent-sdk';
 import { type ChildProcess, spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { isAbsolute, resolve } from 'node:path';
 import { Writable } from 'node:stream';
 import { type CodexOutcome, type CodexTask, gateArgs, gateEnvironment, type GateOptions, noTokens, runCodex } from '../gate.js';
 import { GuardRefusal } from '../protected-paths.js';
 import { type ReviewOptions, runStructuredSession, type StructuredOutcome, type StructuredSession } from '../review.js';
+import { logSandboxRestart, SANDBOX_RESTARTS, sandboxRestart, vanishedEntry } from '../sandbox-restart.js';
 import { claudeExecutable, SANDBOX_UNAVAILABLE } from '../session-wrapper.js';
 import { TurnError } from '../turn-failure.js';
 import type { ArbiterVendor } from '../workflow-decision-records.js';
@@ -51,6 +53,34 @@ export function codexAuthFailed(event: unknown): boolean {
   return typeof text === 'string' && /\b401\b|unauthori[sz]ed|refresh(?:ing)? (?:the )?(?:access )?token|token refresh|refresh failed/i.test(text);
 }
 
+// The most of a guarded wrapper's stderr EarlyStderr keeps: more than bwrap's longest line, so
+// output past it is never taken for that line alone.
+const EARLY_KEPT = 8192;
+
+// A guarded wrapper's stderr, each chunk handed on to its acknowledgement, kept (up to just past
+// EARLY_KEPT) only until that acknowledgement was accepted: all bwrap and the guard's shell wrote
+// before the provider could start.
+class EarlyStderr {
+  #text = '';
+
+  constructor(readonly ack: Acknowledgement) {}
+
+  // A chunk of the wrapper's stderr: kept while no acknowledgement was accepted, then handed on.
+  chunk(text: string): void {
+    if (this.ack.state !== 'ok' && this.#text.length <= EARLY_KEPT) {
+      this.#text += text;
+    }
+    this.ack.chunk(text);
+  }
+
+  // The entry of listed the wrapper failed to start on because it vanished since the denials listed
+  // it (vanishedEntry: bwrap's line all it wrote), when no acknowledgement was accepted, so no
+  // approval was written and the provider never started; else undefined.
+  vanished(listed: readonly string[]): string | undefined {
+    return this.ack.state === 'ok' ? undefined : vanishedEntry(this.#text, listed);
+  }
+}
+
 // The Claude spawn of a guarded launch: the SDK's command (its CLI script, not the runtime it
 // named) in the wrapper, the SDK's environment with the launch's overrides, the acknowledgement
 // read from stderr. The wrapper's shell starts the provider only on the host's approval on
@@ -64,10 +94,20 @@ export class GuardedClaudeSpawn {
   authFailed = false;
   #closed: Promise<void> | undefined;
   #child: ReturnType<typeof spawn> | undefined;
+  // The wrapper's stderr, the acknowledgement read from it.
+  readonly #stderr: EarlyStderr;
 
   // ackMs: how long the acknowledgement is waited for (AGENT_ACK_MS; tests shorten it).
   constructor(readonly launch: AgentLaunch, readonly prepared: GuardedLaunch, current: () => boolean, readonly ackMs = AGENT_ACK_MS) {
     this.ack = new Acknowledgement(prepared.nonce, current, () => this.#refuse(), () => approval(this.#child).end(`${prepared.nonce}\n`));
+    this.#stderr = new EarlyStderr(this.ack);
+  }
+
+  // The listed entry (prepared.listed) the wrapper failed to start on, gone since, while Claude Code
+  // never started (EarlyStderr's vanished); undefined for a wrapper never spawned or one that could
+  // not be built. Read once hold() waited for the process.
+  vanished(): string | undefined {
+    return this.#closed === undefined || this.wrapperRefusal !== undefined ? undefined : this.#stderr.vanished(this.prepared.listed);
   }
 
   // No approval: the pipe closed (the shell's read ends) and the wrapper killed.
@@ -107,7 +147,7 @@ export class GuardedClaudeSpawn {
       child.once('error', () => settle());
     });
     child.once('close', () => clearTimeout(timer));
-    child.stderr!.on('data', (chunk: Buffer) => this.ack.chunk(chunk.toString('utf8')));
+    child.stderr!.on('data', (chunk: Buffer) => this.#stderr.chunk(chunk.toString('utf8')));
     return child as unknown as SpawnedProcess;
   };
 
@@ -175,13 +215,46 @@ export async function runGuardedStructured<T>(prompt: string, options: ReviewOpt
 
 // runCodex for a guarded launch: Codex ephemeral in the wrapper with its socket filter, its schema
 // and answer in the attempt's private folder (read back as a bounded regular file of a single link,
-// never through a link), its end carrying the hold.
+// never through a link), its end carrying the hold. The classic wrapper's restart (rewrap) never
+// applies: an attempt whose wrapper failed on an entry its denials listed, gone since, before Codex
+// started (guardedCodexAttempt's vanished) is prepared again from the launch with its denials built
+// anew (denialsAgain), its own scratch, nonce and acknowledgement, the last one's lease given back
+// first; at most SANDBOX_RESTARTS times, each written to options.onRestart; then, cancelled meanwhile or
+// without denialsAgain, the last attempt's end stands. Denials that cannot be built again end the run
+// with that failure.
 export async function runGuardedCodex<T>(prompt: string, options: GateOptions & { agentLaunch: AgentLaunch }, task: CodexTask<T>): Promise<CodexOutcome<T>> {
-  const { agentLaunch: launch, ...classic } = options;
+  const { agentLaunch, rewrap: _rewrap, listed: _listed, ...classic } = options;
+  let launch = agentLaunch;
+  for (let restarts = 0; ; restarts += 1) {
+    const startedAt = new Date().toISOString();
+    const { outcome, vanished } = await guardedCodexAttempt(prompt, launch, classic, task);
+    if (vanished === undefined || restarts >= SANDBOX_RESTARTS || launch.denialsAgain === undefined || options.signal.aborted) {
+      return outcome;
+    }
+    let denials: AgentLaunch['denials'];
+    try {
+      denials = await launch.denialsAgain();
+    } catch (error) {
+      const code = (error as { code?: unknown }).code;
+      return { ok: false, message: error instanceof Error ? error.message : String(error), ...(typeof code === 'string' ? { code } : {}), tokens: noTokens(), startedAt, endedAt: new Date().toISOString() };
+    }
+    if (options.signal.aborted) {
+      return outcome;
+    }
+    await logSandboxRestart(sandboxRestart(`The ${task.noun}'s sandbox`, vanished, restarts + 1, launch.env.HOME || homedir()), options.onRestart);
+    launch = { ...launch, denials };
+  }
+}
+
+// One attempt of a guarded Codex run (runGuardedCodex), and the entry its wrapper failed to start on
+// when that entry, listed by its denials (prepared.listed), vanished before Codex could start
+// (EarlyStderr's vanished: no acknowledgement accepted, so no approval written); its lease given back.
+async function guardedCodexAttempt<T>(prompt: string, launch: AgentLaunch, classic: GateOptions, task: CodexTask<T>): Promise<{ outcome: CodexOutcome<T>; vanished?: string }> {
+  const { signal } = classic;
   const startedAt = new Date().toISOString();
-  const refused = (reason: SandboxRefusalReason, id?: string): CodexOutcome<T> => {
+  const refused = (reason: SandboxRefusalReason, id?: string): { outcome: CodexOutcome<T> } => {
     const hold = refusalHold(launch, reason, id);
-    return { ok: false, message: hold.message, tokens: noTokens(), startedAt, endedAt: new Date().toISOString(), hold };
+    return { outcome: { ok: false, message: hold.message, tokens: noTokens(), startedAt, endedAt: new Date().toISOString(), hold } };
   };
   const prepared = await prepareGuardedLaunch(launch, [], classic.images ?? []);
   if ('refusal' in prepared) {
@@ -202,19 +275,20 @@ export async function runGuardedCodex<T>(prompt: string, options: GateOptions & 
       approve?.end();
       stop.abort();
     };
-    const ack = new Acknowledgement(prepared.nonce, () => !options.signal.aborted, refuse, () => approve?.end(`${prepared.nonce}\n`));
+    const ack = new Acknowledgement(prepared.nonce, () => !signal.aborted, refuse, () => approve?.end(`${prepared.nonce}\n`));
+    const stderr = new EarlyStderr(ack);
     const timer = setTimeout(() => ack.state === 'waiting' && refuse(), AGENT_ACK_MS);
     let authFailed = false;
     const [shell, ...argv] = prepared.command(classic.codexPath, gateArgs({ ...classic, dir: prepared.out }, task));
     const outcome = await runCodex(prompt, {
       ...classic, codexPath: shell!, argv, dir: prepared.out, wrapper, env: { ...gateEnvironment(launch.env), ...prepared.env }, privateOutput: true,
-      signal: AbortSignal.any([options.signal, stop.signal]),
+      signal: AbortSignal.any([signal, stop.signal]),
       approval: (stream) => {
         approve = stream;
         stream.on('error', () => undefined);
       },
       onStderr: (chunk) => {
-        ack.chunk(chunk);
+        stderr.chunk(chunk);
         classic.onStderr?.(chunk);
       },
       onEvent: async (event) => {
@@ -222,13 +296,14 @@ export async function runGuardedCodex<T>(prompt: string, options: GateOptions & 
         await classic.onEvent?.(event);
       },
     }, task).finally(() => clearTimeout(timer));
-    if (outcome.ok || options.signal.aborted) {
-      return outcome;
+    if (outcome.ok || signal.aborted) {
+      return { outcome };
     }
     if (ack.state !== 'ok') {
-      return refused('startup_failed', prepared.nonce);
+      const vanished = stderr.vanished(prepared.listed);
+      return { ...refused('startup_failed', prepared.nonce), ...(vanished === undefined ? {} : { vanished }) };
     }
-    return authFailed ? { ...outcome, message: AUTH_REFRESH_INSTRUCTION, hold: authHold('codex') } : outcome;
+    return { outcome: authFailed ? { ...outcome, message: AUTH_REFRESH_INSTRUCTION, hold: authHold('codex') } : outcome };
   } finally {
     await prepared.dispose();
   }

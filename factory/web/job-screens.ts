@@ -203,10 +203,9 @@ function storageCall<T>(run: () => T, refused: T): T {
   }
 }
 const DIFF_MODE_KEY = 'sf-diff-mode';
-// A phone (below 768 px), and a phone or a device without hover (app.css has the same
-// two queries). Without matchMedia (the test stand-in) neither applies.
+// A narrow window (below 768 px; app.css has the same query). Without matchMedia (the test
+// stand-in) it does not apply.
 const NARROW_QUERY = '(max-width: 767px)';
-const TOUCH_QUERY = '(max-width: 767px), (hover: none)';
 const media = (query: string): boolean => typeof matchMedia === 'function' && matchMedia(query).matches === true;
 // Below 768 px the diff is unified, whatever was chosen; the choice stays stored for a
 // wider window.
@@ -689,11 +688,7 @@ function renderChanges(focusTree?: boolean): void {
     const sum = el('div', 'sum');
     sum.id = 'cxsum';
     const tb = el('div', 'tb');
-    // The tree's fold, shown on a phone only (app.css), above its filter.
-    const fold = button('btn small cxtree', '', { cxtree: '' });
-    fold.id = 'cxtree';
-    fold.setAttribute('aria-controls', 'tlist');
-    tb.append(fold, q, row, sum);
+    tb.append(q, row, sum);
     const list = el('ul', 'tlist');
     list.id = 'tlist';
     list.setAttribute('role', 'tree');
@@ -715,10 +710,6 @@ function renderChanges(focusTree?: boolean): void {
     pane.append(tool, body);
     node.replaceChildren(tree, vdiv, pane);
   }
-  byId('cxtree').textContent = ui.cx.tree ? '▾ Files' : '▸ Files';
-  byId('cxtree').setAttribute('aria-expanded', String(ui.cx.tree));
-  // Both were built above, when the screen had no tree.
-  node.querySelector('.tree')?.classList.toggle('folded', !ui.cx.tree);
   const q = byId('cxq');
   if (isTag(q, 'input')) q.value = ui.cx.q;
   node.querySelectorAll<HTMLElement>('[data-flat]').forEach((b) => b.classList.toggle('on', (b.dataset.flat === '1') === ui.cx.flat));
@@ -757,7 +748,7 @@ function treeKey(ev: KeyboardEvent): boolean {
   if (!r) return false;
   if (ev.key === 'ArrowLeft') { ev.preventDefault(); if (r.type === 'dir' && r.open) { ui.cx.collapsed.add(r.path); renderTree(true); } else if (r.parent) selectRow(r.parent, true); return true; }
   if (ev.key === 'ArrowRight') { ev.preventDefault(); if (r.type === 'dir' && !r.open) { ui.cx.collapsed.delete(r.path); renderTree(true); } else if (r.type === 'dir') { const n = rows[i + 1]; if (n) selectRow(n.id, true); } return true; }
-  if (ev.key === 'Enter') { ev.preventDefault(); if (r.type === 'dir') { if (r.open) ui.cx.collapsed.add(r.path); else ui.cx.collapsed.delete(r.path); renderTree(true); } else { selectRow(r.id, false); if (media(NARROW_QUERY)) { ui.cx.tree = false; renderChanges(); } byId('dbody').focus(); } return true; }
+  if (ev.key === 'Enter') { ev.preventDefault(); if (r.type === 'dir') { if (r.open) ui.cx.collapsed.add(r.path); else ui.cx.collapsed.delete(r.path); renderTree(true); } else { selectRow(r.id, false); byId('dbody').focus(); } return true; }
   return false;
 }
 // F7 / Shift+F7 and n / p: the next or previous file of the list, the folders on the way opened.

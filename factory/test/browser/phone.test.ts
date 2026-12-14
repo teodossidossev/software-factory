@@ -3,9 +3,9 @@
 // 768 px; the top bar's 44 px controls, the health popover and the run queue inside the screen, its
 // rows at 1100 px and below, nothing sideways at 420 px; the page select's seven destinations; no
 // sideways scroll of the board with a search and every group open or of the Home at 1280 px and
-// on a phone; the composer's full-width box, its 44 px buttons and the reasons line; the Stream
-// rows' time above the text; Changes unified with its folding tree; a tap showing a hover detail
-// in the toast; the viewport meta; the hand-over panel.
+// on a phone; the composer's full-width box and its 44 px buttons; the Stream rows' time above the
+// text; Changes unified with its tree and filter always shown (SF-432: no fold); a click showing no
+// toast (SF-432: no tap hints); the viewport meta; the hand-over panel.
 import assert from 'node:assert/strict';
 import { writeFile } from 'node:fs/promises';
 import { explanationPath } from '../../src/explain.js';
@@ -246,7 +246,7 @@ browserTest('top bar (SF-160): one 48 px row with the tabs from 1100 px; below, 
   assert.equal(await fx.page.locator('.topbar .brand img').isVisible(), true);
 });
 
-browserTest('phone (SF-119): at 390 px the composer\'s box is full width with the buttons under it, primary first, each at least 44 x 44; an open confirmation\'s buttons too; the reasons line shows what is off', async (fx) => {
+browserTest('phone (SF-119, SF-432): at 390 px the composer\'s box is full width with the buttons under it, primary first, each at least 44 x 44; an open confirmation\'s buttons too; a disabled button keeps its reason as its title, no reasons line', async (fx) => {
   await fx.page.setViewportSize({ width: 390, height: 844 });
   // The gate's stop: Accept and prepare MR, Tell it to go on and Send in the composer (Abort… is Job ▾'s).
   await fx.open(`${WS}/${JOBS.gate}`);
@@ -267,13 +267,10 @@ browserTest('phone (SF-119): at 390 px the composer\'s box is full width with th
     const button = await box(fx, id);
     assert.ok(button.height >= 44, `${id}: ${JSON.stringify(button)}`);
   }
-  assert.equal(await fx.page.locator('#acts-why').isVisible(), true);
-  assert.equal(await fx.page.locator('#acts-why').innerText(), 'Off: Accept and prepare MR, Tell it to go on (a confirmation is open: confirm or cancel it first.)');
-
-  // A wide window: the reasons line only on a device without hover.
-  await fx.page.setViewportSize({ width: 1200, height: 900 });
-  const noHover = await fx.page.evaluate(() => matchMedia('(hover: none)').matches);
-  await eventually(() => fx.page.locator('#acts-why').isVisible(), noHover);
+  const accept = fx.page.locator('#acts').getByRole('button', { name: 'Accept and prepare MR' });
+  await eventually(() => accept.isDisabled(), true);
+  assert.equal(await accept.getAttribute('title'), 'a confirmation is open: confirm or cancel it first.');
+  assert.deepEqual([await fx.page.locator('#acts-why').count(), await fx.page.locator('#composer .why').count()], [0, 0]);
 });
 
 browserTest('phone (SF-119): at 390 px a Stream row\'s time and actor are above its text; at 1400 px beside it', async (fx) => {
@@ -306,46 +303,60 @@ browserTest('phone (SF-119): at 390 px a Stream row\'s time and actor are above 
   }, true);
 });
 
-browserTest('phone (SF-119): Changes is unified below 768 px with no layout switch, its tree folds above the diff, and side by side comes back at 768 px', async (fx) => {
+browserTest('phone (SF-119, SF-432): Changes is unified below 768 px with no layout switch; at 390 px a file\'s click or Enter shows its diff with the tree and the filter still shown, / focuses the filter, a folder opens and closes; side by side comes back at 768 px', async (fx) => {
   await fx.open(`${WS}/${JOBS.ready}/changes`);
   await eventually(() => fx.page.locator('#tlist .trow').count(), 3);
   await eventually(() => fx.page.locator('#dbody .dfile').getAttribute('class'), 'dfile');
   assert.equal(await fx.page.locator('#dtool [data-mode]').count(), 2);
-  assert.equal(await fx.page.locator('#cxtree').isVisible(), false);
+  assert.equal(await fx.page.locator('#cxtree').count(), 0);
 
   await fx.page.setViewportSize({ width: 390, height: 844 });
   await eventually(() => fx.page.locator('#dbody .dfile').getAttribute('class'), 'dfile uni');
   assert.equal(await fx.page.locator('#dtool [data-mode]').count(), 0);
   assert.equal(await fx.page.evaluate(() => localStorage.getItem('sf-diff-mode')), null);
-  const fold = fx.page.locator('#cxtree');
-  assert.equal(await fold.isVisible(), true);
-  assert.equal(await fold.getAttribute('aria-expanded'), 'true');
+  assert.equal(await fx.page.locator('#cxtree').count(), 0);
+  const shown = async (): Promise<boolean[]> => Promise.all(['#cxq', '#tlist', '#dbody .dfile'].map((selector) => fx.page.locator(selector).isVisible()));
+  // A click on a file: its diff, the tree and the filter still shown.
   await fx.page.locator('#tlist .trow').filter({ hasText: 'a.ts' }).click();
-  await eventually(() => fold.getAttribute('aria-expanded'), 'false');
-  assert.equal(await fx.page.locator('#tlist').isVisible(), false);
+  await eventually(() => fx.page.locator('#dtool .dpath').innerText(), 'src/a.ts');
+  assert.deepEqual(await shown(), [true, true, true]);
+  assert.equal(await fx.page.locator('#toast').isHidden(), true);
+  // / focuses the filter; Arrow Down from it goes to the tree, on the file shown; Enter on it shows
+  // its diff and focuses it, the tree and the filter still shown.
+  await fx.page.locator('#dbody').focus();
+  await fx.page.keyboard.press('/');
+  assert.equal(await fx.page.evaluate(() => document.activeElement?.id ?? ''), 'cxq');
+  await fx.page.keyboard.press('ArrowDown');
+  assert.equal(await fx.page.evaluate(() => (document.activeElement as HTMLElement | null)?.dataset.trow ?? ''), 'f:src/a.ts');
+  await fx.page.keyboard.press('Enter');
+  await eventually(() => fx.page.evaluate(() => document.activeElement?.id ?? ''), 'dbody');
   assert.equal(await fx.page.locator('#dtool .dpath').innerText(), 'src/a.ts');
-  assert.equal(await fx.page.evaluate(() => document.activeElement?.id ?? ''), 'dbody');
-  await fold.click();
-  assert.equal(await fx.page.locator('#tlist').isVisible(), true);
+  assert.deepEqual(await shown(), [true, true, true]);
+  // A folder under the cursor closes on a click and opens again.
+  const folder = fx.page.locator('#tlist .trow[data-trow^="d:"]').first();
+  if (await folder.count() > 0) {
+    await folder.click();
+    await folder.click();
+    await eventually(() => folder.getAttribute('aria-expanded'), 'false');
+    await folder.click();
+    await eventually(() => folder.getAttribute('aria-expanded'), 'true');
+  }
+  assert.deepEqual(await sideScroll(fx, ['#scrChanges', '#scrChanges .tree', '#tlist', '#dtool', '#dbody']), []);
 
   await fx.page.setViewportSize({ width: 768, height: 1024 });
   await eventually(() => fx.page.locator('#dbody .dfile').getAttribute('class'), 'dfile');
   assert.equal(await fx.page.locator('#dtool [data-mode]').count(), 2);
 });
 
-browserTest('phone (SF-119): at 390 px a tap on the job header\'s workspace chip shows "Workspace app" in the toast; Escape closes it and the page stays', async (fx) => {
+browserTest('phone (SF-432): at 390 px a click on the job header\'s workspace chip or its title shows no toast, their titles stay', async (fx) => {
   await fx.page.setViewportSize({ width: 390, height: 844 });
   await fx.open(`${WS}/${JOBS.working}`);
-  await fx.page.locator('#jhead .t2 .wschip').click();
-  await eventually(() => fx.page.locator('#toast-text').innerText(), 'Workspace app');
-  await fx.page.keyboard.press('Escape');
-  await eventually(() => fx.page.locator('#toast').isHidden(), true);
+  const chip = fx.page.locator('#jhead .t2 .wschip');
+  await chip.click();
+  await fx.page.locator('#jhead .t1 .title').click();
+  assert.equal(await chip.getAttribute('title'), 'Workspace app');
+  assert.equal(await fx.page.locator('#toast').isHidden(), true);
   assert.equal(await fx.page.locator('#job').isVisible(), true);
-  // The Merge request tab without MR text: its tap says why and the Stream stays.
-  // Playwright does not click an aria-disabled element; a finger's tap is not held by it.
-  await fx.page.locator('#jhead [data-goto="mr"]').click({ force: true });
-  await eventually(() => fx.page.locator('#toast-text').innerText(), 'No MR text yet: written at Clean');
-  assert.equal(await fx.page.locator('#scrStream').isVisible(), true);
 });
 
 browserTest('phone (SF-119): the viewport meta lets the page use the whole screen', async (fx) => {

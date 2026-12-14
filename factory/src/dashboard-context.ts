@@ -150,8 +150,6 @@ export type Target =
   | { kind: 'both'; route: 'workspace-add' | 'ticket-new' }
   // The run queue: api/queue/<action>, POST only; name is its POST_ROUTES name.
   | { kind: 'queue'; name: string; route: QueueRoute }
-  // A job from a merge request's review comments: api/workspaces/<ws>/merge-requests/<number>/job, POST only.
-  | { kind: 'mr-job'; workspace: string | undefined; number: string | undefined }
   // An agent role's skills: PUT api/skills/roles/<role>, PUT only.
   | { kind: 'skill-roles'; role: string }
   // The ticket's planner session: GET api/tickets/<ws>/<ticket>/planner reads it, POST starts it
@@ -193,9 +191,6 @@ export function targetOf(path: string[]): Target {
   }
   if (kind === 'workspaces' && b === 'workflow-overlay' && (path.length === 4 || (path.length === 5 && c === 'validate'))) {
     return { kind: 'workflow-overlay', name: a, validate: path.length === 5 };
-  }
-  if (kind === 'workspaces' && path.length === 6 && b === 'merge-requests' && path[5] === 'job') {
-    return { kind: 'mr-job', workspace: a, number: c };
   }
   if (kind === 'digest-settings' && path.length === 2) {
     return { kind: 'digest-settings' };

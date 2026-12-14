@@ -111,7 +111,8 @@ test('dashboard: token, static files with the security headers, 404 and 405 with
     // SF-136: a file of static/ that is not in the list, or a name like a script's, is a 404 too;
     // SF-137: so is the old single script, now cut into the files of the list; SF-150: and the
     // page's old icon.
-    const unlisted = ['dashboard.html', 'app.js', 'core', 'core.js.map', 'app.js/', 'static/app.js'].map((name) => `/d/${token}/${name}`);
+    // SF-432: the retired Merge requests page's two scripts, mr-row.js and review-page.js, too.
+    const unlisted = ['dashboard.html', 'app.js', 'core', 'core.js.map', 'app.js/', 'static/app.js', 'mr-row.js', 'review-page.js'].map((name) => `/d/${token}/${name}`);
     for (const path of ['/', '/d/', '/d//', `/d/${token}`, `/d/${wrong}/`, `/d/${wrong}/api/jobs`, `/d/${token.slice(0, 10)}/`, `/x/${token}/`, `/d/${token}/nope`, `/d/${token}/api/nope`, ...unlisted]) {
       const reply = await fetchRaw(`${origin}${path}`);
       assert.deepEqual([reply.status, reply.body], [404, ''], path);
@@ -138,8 +139,9 @@ test('dashboard: token, static files with the security headers, 404 and 405 with
     // card goes, coordinator.js with it; SF-431: Point goes, pin-selector.js and pins.js with it;
     // SF-424: the job page's Stream by rounds, job-rounds.js, right after job-screens.js and before job-page.js;
     // SF-415: the plan source, planning-source.js, right after planner.js; SF-429: the Settings page,
-    // settings.js, after skills.js and before health.js).
-    assert.deepEqual([...DASHBOARD_SCRIPTS], ['core.js', 'job-screens.js', 'job-delivery.js', 'push-approval.js', 'job-rounds.js', 'job-page.js', 'composer.js', 'last-review.js', 'review-results.js', 'stop-words.js', 'header.js', 'zen.js', 'board.js', 'board-cards.js', 'routing.js', 'home.js', 'ticket-page.js', 'planner.js', 'planning-source.js', 'reports.js', 'goals.js', 'workflow-planning.js', 'workflow-view.js', 'workflow-editor.js', 'worklog.js', 'worklog-day.js', 'mr-row.js', 'review-page.js', 'digest-brief.js', 'setup.js', 'engine.js', 'skills.js', 'settings.js', 'health.js', 'main.js']);
+    // settings.js, after skills.js and before health.js; SF-432: the Merge requests page goes,
+    // mr-row.js and review-page.js with it; the push approval, push-approval.js, right after job-delivery.js).
+    assert.deepEqual([...DASHBOARD_SCRIPTS], ['core.js', 'job-screens.js', 'job-delivery.js', 'push-approval.js', 'job-rounds.js', 'job-page.js', 'composer.js', 'last-review.js', 'review-results.js', 'stop-words.js', 'header.js', 'zen.js', 'board.js', 'board-cards.js', 'routing.js', 'home.js', 'ticket-page.js', 'planner.js', 'planning-source.js', 'reports.js', 'goals.js', 'workflow-planning.js', 'workflow-view.js', 'workflow-editor.js', 'worklog.js', 'worklog-day.js', 'digest-brief.js', 'setup.js', 'engine.js', 'skills.js', 'settings.js', 'health.js', 'main.js']);
     // SF-136: every script of DASHBOARD_SCRIPTS is served as JavaScript, each with its own text (its
     // header names it); SF-137: none is longer than 2,500 lines.
     for (const file of DASHBOARD_SCRIPTS) {

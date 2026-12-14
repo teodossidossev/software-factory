@@ -194,7 +194,6 @@ export type Call =['start', string, string] | ['approve', string, string] | ['ap
   | ['pause', string, string] | ['resumePaused', string, string, string] | ['restart', string, string, boolean]
   | ['handover', string, string] | ['takeback', string, string] | ['handedDone', string, string] | ['markMerged', string, string] | ['checkHandedOver', string, string, number]
   | ['mergeRequestView', string, string] | ['saveMr', string, string, MrInput] | ['resetMr', string, string]
-  | ['openMergeRequests', string] | ['mergeRequestThreads', string, number] | ['mergeRequestOverview', string, number]
   // The last review's comments (SF-309-3).
   | ['sendLastReview', string, string, number, string[], string[]] | ['dismissLastReview', string, string, number, string[]]
   // The stop card's batch of a stop's findings.
@@ -256,9 +255,6 @@ export function fakeActions(answer: unknown = { state: 'pushed', branch: 'T-1-de
     },
     saveMr: (workspace, ticket, input) => reply(['saveMr', workspace, ticket, input]),
     resetMr: (workspace, ticket) => reply(['resetMr', workspace, ticket]),
-    openMergeRequests: (workspace) => reply(['openMergeRequests', workspace]),
-    mergeRequestThreads: (workspace, number) => reply(['mergeRequestThreads', workspace, number]),
-    mergeRequestOverview: (workspace, number) => reply(['mergeRequestOverview', workspace, number]),
     sendLastReview: (workspace, ticket, iteration, ids, shownIds) => reply(['sendLastReview', workspace, ticket, iteration, ids, shownIds]),
     dismissLastReview: (workspace, ticket, iteration, ids) => reply(['dismissLastReview', workspace, ticket, iteration, ids]),
   };

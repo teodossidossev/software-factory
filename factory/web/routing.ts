@@ -1,6 +1,6 @@
 // routing.js, the dashboard's sixth script (DASHBOARD_SCRIPTS in src/dashboard.ts), built from
-// web/routing.ts into dist/web/: the view shown, the routing and the page's delegated
-// click, input, change and key handlers. A classic script, loaded in order with defer, sharing the
+// web/routing.ts into dist/web/: the view shown, the routing, leavePages (which hides the pages
+// besides the board) and the page's delegated click, input, change and key handlers. A classic script, loaded in order with defer, sharing the
 // page's globals with the others. This file has no import or export on purpose: the compiler keeps
 // it a script, so its top-level names stay the page's globals.
 'use strict';
@@ -32,9 +32,8 @@ const FIRST_VIEW: MainView = 'home';
 // Changes, cx as the prototype's: the view ('all' or an iteration), the selected file, the
 // tree's cursor and rows, the filter, the flat list, the closed folders, the diff layout ('side' or
 // 'uni', kept in localStorage), Collapse unchanged, the folds opened, the path a path link
-// opened, checked against its iteration's list once it is read, whether the tree is open
-// (a phone folds it above the diff), and the file and new-side line a last review comment's link
-// opened, used by that file's next draw only.
+// opened, checked against its iteration's list once it is read, and the file and new-side line a
+// last review comment's link opened, used by that file's next draw only.
 interface UiState {
   screen: string;
   main: MainView;
@@ -57,14 +56,34 @@ interface UiState {
     collapse: boolean;
     unfolded: Set<string>;
     check: string | null;
-    tree: boolean;
     line: { path: string; line: number } | null;
   };
 }
 const ui: UiState = {
   screen: FIRST_VIEW, main: FIRST_VIEW, job: null, ticket: null, opener: null, pending: false, sel: -1, open: new Set(), related: null,
-  cx: { view: 'all', sel: null, cursor: null, rows: [], q: '', flat: false, collapsed: new Set(), mode: 'side', collapse: true, unfolded: new Set(), check: null, tree: true, line: null },
+  cx: { view: 'all', sel: null, cursor: null, rows: [], q: '', flat: false, collapsed: new Set(), mode: 'side', collapse: true, unfolded: new Set(), check: null, line: null },
 };
+
+// The pages besides the board, a job's and a ticket's, hidden (a page that opens shows its own).
+function leavePages(): void {
+  byId('digest').hidden = true;
+  leaveDigest();
+  byId('stats').hidden = true;
+  // The top bar Stats carries goes back to the board, above its hint; a read a landing queued
+  // for the end of its 60 seconds is dropped.
+  const bar = byId('topbar');
+  if (bar.parentElement !== byId('board')) {
+    byId('board-hint').before(bar);
+  }
+  stLand.queued.clear();
+  byId('goals').hidden = true;
+  byId('workflow').hidden = true;
+  leaveWorkflow();
+  leaveSettings();
+  byId('worklog').hidden = true;
+  leaveWorklog();
+  leaveNewTicket();
+}
 
 // The board's query in its hash: the workspace filter (ws) and the search (q), each left out when
 // empty; '' when both are.
@@ -92,7 +111,7 @@ function setHash(replace = false): void {
   if (ui.screen === 'board') {
     h = `board${boardQuery()}`;
   } else {
-    const page = ['home', 'stats', 'goals', 'workflow', 'merge-requests', 'worklog', 'new-ticket'].includes(ui.screen) ? ui.screen : ui.screen === 'digest' ? (dg.id === null ? 'digest' : `digest/${dg.id}`) : ui.screen === 'settings' ? settingsHash() : ui.screen === 'ticket' ? `${ui.ticket}/ticket` : ui.screen === 'stream' ? ui.job : `${ui.job}/${ui.screen}`;
+    const page = ['home', 'stats', 'goals', 'workflow', 'worklog', 'new-ticket'].includes(ui.screen) ? ui.screen : ui.screen === 'digest' ? (dg.id === null ? 'digest' : `digest/${dg.id}`) : ui.screen === 'settings' ? settingsHash() : ui.screen === 'ticket' ? `${ui.ticket}/ticket` : ui.screen === 'stream' ? ui.job : `${ui.job}/${ui.screen}`;
     h = (page ?? '').split('/').map(encodeURIComponent).join('/');
   }
   // An archived run's merge request has its own hash, its parts encoded by job-delivery.js.
@@ -152,7 +171,7 @@ function go(key: string, screen = 'stream', focus: WantedFocus | undefined = und
   if (fresh) {
     ui.sel = -1;
     ui.open.clear();
-    ui.cx = { ...ui.cx, view: screen === 'changes' ? ui.cx.view : 'all', sel: screen === 'changes' ? ui.cx.sel : null, q: '', collapsed: new Set(), unfolded: new Set(), cursor: null, check: screen === 'changes' ? ui.cx.check : null, tree: true, line: null };
+    ui.cx = { ...ui.cx, view: screen === 'changes' ? ui.cx.view : 'all', sel: screen === 'changes' ? ui.cx.sel : null, q: '', collapsed: new Set(), unfolded: new Set(), cursor: null, check: screen === 'changes' ? ui.cx.check : null, line: null };
   }
   if (screen !== 'changes') {
     byId('scrChanges').replaceChildren();
@@ -225,15 +244,20 @@ function applyWantedFocus(): void {
   }
 }
 
-// The view of the URL hash (on load and on every hashchange): an empty hash and #home the Home, #board the Board; a hash of a job or ticket the board does not
-// have, or an unknown one, shows FIRST_VIEW (the Home); a job or ticket is tried again when the jobs and tickets first arrive; a New ticket draft holds another hash (ntRoute).
+// The view of the URL hash (on load and on every hashchange): an empty hash and #home the Home,
+// #board the Board; a hash of a job or ticket the board does not have, or an unknown one, shows
+// FIRST_VIEW (the Home); a job or ticket is tried again when the jobs and tickets first arrive; a New ticket draft holds another hash (ntRoute).
+// The retired Merge requests page's hash (#merge-requests) shows the Board, #board in its place.
 function route(): void {
-  const raw = location.hash.slice(1);
+  let raw = location.hash.slice(1);
   if (ntRoute(raw)) return;
+  if (raw === 'merge-requests') {
+    history.replaceState(history.state, '', '#board');
+    raw = 'board';
+  }
   // The board with its filter and search (#board?ws=…&q=…), read before the hash is decoded.
   const boardHash = /^board(?:\?(.*))?$/.exec(raw);
   if (boardHash !== null) {
-    byId('merge-requests').hidden = true;
     ui.pending = false;
     const filter = state.filter;
     const search = state.search;
@@ -248,7 +272,6 @@ function route(): void {
   // An archived run's merge request (#archive/<ws>/<ticket>/<encoded run>/mr), read before the hash
   // is decoded: the run's own escapes stay in its part (job-delivery.js).
   if (archiveRoute(raw)) {
-    byId('merge-requests').hidden = true;
     return;
   }
   let hash: string;
@@ -257,8 +280,6 @@ function route(): void {
   } catch { // a malformed escape: the hash names nothing, the first view shows
     hash = '';
   }
-  // The Merge requests page hides on any other hash (the other pages' openers do not know it).
-  byId('merge-requests').hidden = hash !== 'merge-requests';
   if (hash === 'home') {
     ui.pending = false;
     if (ui.screen !== hash) {
@@ -276,10 +297,10 @@ function route(): void {
     return;
   }
   if (routeSettings(hash)) return; // #settings, #settings/<section>, the old #skills (settings.js)
-  // The Stats, the Goals, the Workflow, the Merge requests, the Worklog and the New ticket pages.
-  if (hash === 'stats' || hash === 'goals' || hash === 'workflow' || hash === 'merge-requests' || hash === 'worklog' || hash === 'new-ticket') {
+  // The Stats, the Goals, the Workflow, the Worklog and the New ticket pages.
+  if (hash === 'stats' || hash === 'goals' || hash === 'workflow' || hash === 'worklog' || hash === 'new-ticket') {
     if (ui.screen !== hash) {
-      ({ stats: openStats, goals: openGoals, workflow: openWorkflow, 'merge-requests': openMergeRequests, worklog: openWorklog, 'new-ticket': openNewTicket })[hash]();
+      ({ stats: openStats, goals: openGoals, workflow: openWorkflow, worklog: openWorklog, 'new-ticket': openNewTicket })[hash]();
     }
     return;
   }
@@ -334,33 +355,13 @@ function renderJobs(): void {
   }
 }
 
-// The elements whose tap does something of its own: their titles are not shown by a tap.
-const TIP_CONTROLS = 'button, a, input, select, textarea, summary, label, [role="tab"], [role="treeitem"], [role="menuitem"], .card';
-// On a phone or a device without hover a tap shows what a hover shows: the title of
-// the element tapped when it is the only place of that detail (not a control, not inside a
-// card, whose tap opens its page), or a dependency chip's (its state in words).
-function tipOf(target: EventTarget | null | undefined): string {
-  const node = targetOf(target);
-  if (!media(TOUCH_QUERY) || node === null) {
-    return '';
-  }
-  const holder = node.closest('[title]');
-  if (holder === null || (!holder.classList.contains('dchip') && holder.closest(TIP_CONTROLS) !== null)) {
-    return '';
-  }
-  return holder.getAttribute('title') ?? '';
-}
-
-// The delegated click listener of the top bar, the board, the cards, the job page (its header, the Stream
-// and the composer), the planned ticket page and the toast (the drawer keeps its own listeners).
+// The delegated click listener of the top bar, the board, the cards, the job page (its header, the
+// Stream and the composer), the planned ticket page and the toast (the drawer keeps its own
+// listeners).
 function onClick(event: MouseEvent): void {
-  const tip = tipOf(event.target);
-  if (tip !== '') {
-    toast({ level: 'info', text: tip });
-  }
   const clicked = targetOf(event.target);
   const target = clicked !== null
-    ? clicked.closest<HTMLElement>('[data-group],[data-cxtree],[data-tk],[data-tkimg],[data-tktab],[data-dep],[data-qact],[data-qtoggle],#limUp,#limDown,[data-run],[data-open],[data-ticket],[data-task],[data-archive],[data-expand],[data-back],[data-goto],[data-cfile],[data-changes],[data-fstep],[data-trow],[data-fold],[data-mode],[data-flat],[data-toggle],[data-act],[data-homenu],[data-jobmenu],[data-dismiss],[data-settle],[data-sf],[data-sfpick],[data-lr],[data-lrpick],[data-round],[data-rounds],[data-everything],[data-mr],[data-mrtab],[data-mrdiff],#stream li.e,#toast-close,#open-new-ticket,#open-digest,#open-stats,#open-goals')
+    ? clicked.closest<HTMLElement>('[data-group],[data-tk],[data-tkimg],[data-tktab],[data-dep],[data-qact],[data-qtoggle],#limUp,#limDown,[data-run],[data-open],[data-ticket],[data-task],[data-archive],[data-expand],[data-back],[data-goto],[data-cfile],[data-changes],[data-fstep],[data-trow],[data-fold],[data-mode],[data-flat],[data-toggle],[data-act],[data-homenu],[data-jobmenu],[data-dismiss],[data-settle],[data-sf],[data-sfpick],[data-lr],[data-lrpick],[data-round],[data-rounds],[data-everything],[data-mr],[data-mrtab],[data-mrdiff],#stream li.e,#toast-close,#open-new-ticket,#open-digest,#open-stats,#open-goals')
     : null;
   // The health details close on a click outside them, the More menu on a click outside it.
   if (clicked !== null && clicked.closest('#health-wrap') === null) {
@@ -425,18 +426,11 @@ function onClick(event: MouseEvent): void {
     toggleGroup(target.dataset.group);
     return;
   }
-  if (target.dataset.cxtree !== undefined) {
-    ui.cx.tree = !ui.cx.tree;
-    renderChanges();
-    return;
-  }
   if (target.id === 'toast-close') {
     toast(null);
   } else if (target.id === 'open-new-ticket') {
     openNewTicket();
   } else if (target.id === 'open-digest' || target.id === 'open-stats' || target.id === 'open-goals') {
-    // The More menu's pages open without a hashchange: the Merge requests page hides here.
-    byId('merge-requests').hidden = true;
     ntGuard(target.id === 'open-digest' ? () => openDigest(null) : target.id === 'open-stats' ? openStats : openGoals);
   } else if (target.dataset.qact !== undefined) {
     // A Waiting row's buttons carry data-key (board.js waitingRow); no ticket has the key ''.
@@ -480,12 +474,6 @@ function onClick(event: MouseEvent): void {
       else ui.cx.collapsed.delete(row.path);
     }
     selectRow(target.dataset.trow, true);
-    // On a phone a chosen file folds the tree, so its diff is in view.
-    if (row?.type === 'file' && media(NARROW_QUERY)) {
-      ui.cx.tree = false;
-      renderChanges();
-      byId('dbody').focus();
-    }
   } else if (target.dataset.fold !== undefined) {
     ui.cx.unfolded.add(target.dataset.fold);
     const body = byId('dbody');
@@ -778,23 +766,13 @@ function onKey(event: KeyboardEvent): void {
       }
     }
   } else if (ui.screen === 'changes') {
-    // A key that targets the filter or the rows of a tree folded on a phone opens it first;
-    // Enter and Space on the fold itself toggle it as a button.
     if (event.key === '/') {
       event.preventDefault();
-      if (!ui.cx.tree) {
-        ui.cx.tree = true;
-        renderChanges();
-      }
       $('cxq')?.focus();
     } else if (event.key === 'n' || event.key === 'p') {
       event.preventDefault();
       fileStep(event.key === 'n' ? 1 : -1);
-    } else if (target?.id !== 'cxtree' && !(target !== null && target.closest('#dbody') !== null && (event.key === 'ArrowUp' || event.key === 'ArrowDown'))) {
-      if (!ui.cx.tree && ['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(event.key)) {
-        ui.cx.tree = true;
-        renderChanges();
-      }
+    } else if (!(target !== null && target.closest('#dbody') !== null && (event.key === 'ArrowUp' || event.key === 'ArrowDown'))) {
       treeKey(event);
     }
   }

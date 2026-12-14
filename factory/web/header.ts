@@ -19,8 +19,7 @@ const LIMIT_MIN = 1;
 const LIMIT_MAX = 20;
 
 // The pages of the page select (below 1100 px) and what each opens: the same as the tabs and the
-// More menu. A page opened here comes without a hashchange: the Merge requests page, reached by its
-// hash alone, hides first.
+// More menu.
 const PAGE_OPEN: Readonly<Record<string, () => void>> = {
   home: () => openHome(),
   board: () => showMain('board'),
@@ -248,7 +247,6 @@ function initHeader(): void {
     const open = PAGE_OPEN[pages.value];
     pages.value = pageShown();
     ntGuard(() => {
-      byId('merge-requests').hidden = true;
       open?.();
       pages.value = pageShown();
     });

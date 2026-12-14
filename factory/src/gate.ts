@@ -21,6 +21,7 @@ import type { AgentHold, AgentLaunch } from './execution/workflow-agent-launch.j
 import type { GateTokens } from './jobs.js';
 import type { Redactor } from './redact.js';
 import { jobNodeOptions } from './runner-memory.js';
+import { type GateSandbox, logSandboxRestart, type RestartLog, SANDBOX_RESTARTS, sandboxRestart, StartLine, startedCommand, vanishedEntry } from './sandbox-restart.js';
 import { filterSupports, spawnSeccomped } from './seccomp.js';
 import { issues, oneLine, REVIEW_SCHEMA, reviewBody, type ReviewInput, reviewOutput, type ReviewOutput } from './review.js';
 
@@ -112,6 +113,16 @@ export interface GateOptions {
   wrapper: string[] | undefined;
   // The bwrap executable (findBwrap); with a wrapper and none, Codex does not start.
   bwrapPath: string | undefined;
+  // The entries the wrapper's denials listed (gateSandboxFor's listed), and the wrapper built again
+  // with them from denials built anew (gateSandboxFor): a start under a wrapper that failed on one of
+  // them gone since (vanishedEntry), its start line never written, runs again under a new one, at most
+  // SANDBOX_RESTARTS times. Without both, nothing starts again; a guarded launch starts again its
+  // own way (runGuardedCodex).
+  listed?: readonly string[] | undefined;
+  rewrap?: (() => Promise<GateSandbox>) | undefined;
+  // Where each such restart is written (logSandboxRestart: the job's events.jsonl), the guarded
+  // launch's too; without it, its line goes to stderr.
+  onRestart?: RestartLog | undefined;
   // The platform (default process.platform): the wrapper holds on Linux only.
   platform?: NodeJS.Platform;
   // The architecture (default process.arch): the wrapper's socket filter holds on x64 and arm64.
@@ -511,7 +522,8 @@ export function runGate(prompt: string, options: GateOptions): Promise<GateOutco
 }
 
 // Runs one codex exec for task. Never throws: a non-zero exit, a timeout, a Codex error event, or a
-// missing or invalid output (task.parse) is a failed outcome. Nothing is retried.
+// missing or invalid output (task.parse) is a failed outcome. Nothing is retried but a wrapper that
+// failed to start on a hidden entry gone since (options.rewrap).
 export async function runCodex<T>(prompt: string, options: GateOptions, task: CodexTask<T>): Promise<CodexOutcome<T>> {
   if (options.agentLaunch !== undefined) {
     // Loaded here: the guarded launch's module imports this one.
@@ -538,6 +550,8 @@ export async function runCodex<T>(prompt: string, options: GateOptions, task: Co
   }
   const errors: string[] = [];
   let stderr = '';
+  // The start line of a start that may begin again (startedCommand: options.rewrap and listed).
+  let startLine: StartLine | undefined;
   let timedOut = false;
   // The onEvent calls, one after the other.
   let delivered = Promise.resolve();
@@ -552,13 +566,25 @@ export async function runCodex<T>(prompt: string, options: GateOptions, task: Co
       delivered = delivered.then(() => onEvent(event)).catch((error: unknown) => console.error(error));
     }
   };
-  const ended = await new Promise<{ code: number | null; signal: NodeJS.Signals | null } | { spawnError: Error }>((resolve) => {
+  type Ended = { code: number | null; signal: NodeJS.Signals | null } | { spawnError: Error };
+  // Codex's stderr (its start line cut out): its last MAX_STDERR_BYTES kept, and each piece handed on.
+  const heard = (text: string): void => {
+    if (text !== '') {
+      stderr = (stderr + text).slice(-MAX_STDERR_BYTES);
+      options.onStderr?.(text);
+    }
+  };
+  // One start of Codex, under wrapper when there is one; one that may begin again starts it after a
+  // start line (startedCommand), read and cut out by startLine.
+  const start = (wrapper: string[] | undefined): Promise<Ended> => new Promise<Ended>((resolve) => {
+    startLine = wrapper !== undefined && options.rewrap !== undefined && options.listed !== undefined ? new StartLine() : undefined;
+    const line = startLine;
     // With an approval: nothing of ours on 3 (the filter's, spawnSeccomped), the approval pipe on 4.
     const spawnOptions: SpawnOptions = { cwd: options.cwd, env: options.env ?? gateEnvironment(), stdio: options.approval === undefined ? ['pipe', 'pipe', 'pipe'] : ['pipe', 'pipe', 'pipe', 'ignore', 'pipe'] };
     const argv = options.argv ?? gateArgs(options, task);
-    const child = options.wrapper === undefined
+    const child = wrapper === undefined
       ? spawn(options.codexPath, argv, spawnOptions)
-      : spawnSeccomped(options.bwrapPath!, options.wrapper, [options.codexPath, ...argv], spawnOptions);
+      : spawnSeccomped(options.bwrapPath!, wrapper, line === undefined ? [options.codexPath, ...argv] : startedCommand(line.nonce, [options.codexPath, ...argv]), spawnOptions);
     const approvalPipe = child.stdio[4];
     if (options.approval !== undefined && approvalPipe instanceof Writable) {
       options.approval(approvalPipe);
@@ -590,10 +616,7 @@ export async function runCodex<T>(prompt: string, options: GateOptions, task: Co
         onLine(line);
       }
     });
-    child.stderr!.on('data', (chunk: Buffer) => {
-      stderr = (stderr + chunk.toString('utf8')).slice(-MAX_STDERR_BYTES);
-      options.onStderr?.(chunk.toString('utf8'));
-    });
+    child.stderr!.on('data', (chunk: Buffer) => heard(line === undefined ? chunk.toString('utf8') : line.chunk(chunk.toString('utf8'))));
     // Codex may exit before it reads the whole prompt; that shows in its exit.
     child.stdin!.on('error', () => {});
     child.stdin!.end(prompt);
@@ -605,6 +628,7 @@ export async function runCodex<T>(prompt: string, options: GateOptions, task: Co
       // An error and then a close both end here; the last line counts once.
       onLine(pending);
       pending = '';
+      heard(line?.end() ?? '');
       resolve(result);
     };
     child.once('error', (error) => finish({ spawnError: error }));
@@ -617,6 +641,37 @@ export async function runCodex<T>(prompt: string, options: GateOptions, task: Co
       }
     });
   });
+  let wrapper = options.wrapper;
+  let listed = options.listed;
+  let ended = await start(wrapper);
+  // A wrapper that failed to start on one of its listed entries gone since (vanishedEntry: bwrap's
+  // one line all the start wrote on stderr, and no start line, so Codex never ran) starts again under
+  // a wrapper built anew (rewrap), at most SANDBOX_RESTARTS times, each written to onRestart; then, or
+  // cancelled meanwhile, the last start's failure stands as any other. A wrapper that cannot be built
+  // again fails the run as one that could not start.
+  for (let restarts = 0; restarts < SANDBOX_RESTARTS && options.rewrap !== undefined && wrapper !== undefined && listed !== undefined; restarts += 1) {
+    const silent = !('spawnError' in ended) && ended.code !== 0 && !timedOut && !options.signal.aborted && startLine?.started === false;
+    const vanished = silent ? vanishedEntry(stderr, listed) : undefined;
+    if (vanished === undefined) {
+      break;
+    }
+    try {
+      ({ wrapper, listed } = await options.rewrap());
+    } catch (error) {
+      await delivered;
+      return failed(`The ${task.noun} could not start: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    if (options.signal.aborted) {
+      break;
+    }
+    await logSandboxRestart(sandboxRestart(`The ${task.noun}'s sandbox`, vanished, restarts + 1, options.env?.HOME || process.env.HOME || homedir()), options.onRestart);
+    // Cancelled while the restart was written: nothing starts again.
+    if (options.signal.aborted) {
+      break;
+    }
+    stderr = '';
+    ended = await start(wrapper);
+  }
   await delivered;
   // The outcome from the run and its output file, which goes once read: the verdict the
   // factory keeps is the redacted one, never Codex's raw answer.

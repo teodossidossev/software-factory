@@ -58,7 +58,6 @@ import type { StopBatch } from './stop-findings.js';
 import type { ForgeKind } from './forge.js';
 import { type OpenRequest, type ReviewThread, workspaceForge } from './forge-comments.js';
 import { type Job, type JobMr, type JobState, type JobStore, type PauseStep, TERMINAL_STATES } from './jobs.js';
-import { type MergeRequestOverview, mergeRequestOverview } from './mr-overview.js';
 import type { Workspace } from './registry.js';
 import { lockPath, type RunnerRequest, type RunnerWork } from './runner.js';
 import { tryLock } from './pid-lock.js';
@@ -471,12 +470,6 @@ export class Execution implements RunnerWork {
   async mergeRequestThreads(workspaceName: string, number: number): Promise<ReviewThread[]> {
     checkMrNumber(number);
     return (await workspaceForge(this.#config, this.#resolve, workspaceName)).threads(number);
-  }
-
-  // The Merge requests page's row of one: its status and threads read on the host (src/mr-overview.ts).
-  async mergeRequestOverview(workspaceName: string, number: number): Promise<MergeRequestOverview> {
-    checkMrNumber(number);
-    return mergeRequestOverview(await workspaceForge(this.#config, this.#resolve, workspaceName), number);
   }
 
   // execution/handover-steps.ts

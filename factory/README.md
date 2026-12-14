@@ -4285,8 +4285,7 @@ sandbox (ADR-0005): inside it, `git rebase` could not unlink the sandbox's place
 10. `sf mr status` (the dashboard's Refresh MR status): what the host says now: open, merged or
     closed, draft, mergeable or why not, and the checks (GitHub's check runs of the head commit,
     GitLab's head pipeline) when the host reports them. The status read (`Forge.status`) also
-    carries three fields the Merge requests page shows (section Reading the open merge requests and
-    their review comments), which the lines of `sf mr status` and Refresh MR status do not print:
+    carries three fields, which the lines of `sf mr status` and Refresh MR status do not print:
     `conflicts` (only when `true`: GitLab's `has_conflicts`; GitHub's `mergeable: false` or
     `mergeable_state: dirty`), `behind` (how many commits of the target the source lacks, `0`
     included) and `pipeline` (`{state, text, url}`: `state` `passed`, `failed`, `running` or
@@ -4339,9 +4338,8 @@ sandbox (ADR-0005): inside it, `git rebase` could not unlink the sandbox's place
 ### Reading the open merge requests and their review comments
 
 Any open merge request of a registered workspace's origin, the user's or a colleague's, and its
-review comments can be read on the host when the user asks: a command, or the dashboard's
-Merge requests page when the user opens it, chooses a workspace on it, expands a merge request or
-presses Refresh; never in the background and never on a timer. Nothing is written to the host: no
+review comments can be read on the host when the user asks with a command; never in the background
+and never on a timer. Nothing is written to the host: no
 reply, no resolve; every request is a `GET` with the workspace's token (`src/forge-comments.ts`,
 the same client, token rules and refusals as above, and the same codes in the table above).
 
@@ -4363,30 +4361,11 @@ Both exit 1 with the refusal (`mr_token_missing`, `mr_host_unsupported`, `mr_aut
 `mr_host_error`, `mr_host_unreachable`, `workspace_not_found`). They answer while `sf update`
 drains or builds. Comment bodies are shown as the host gives them and never logged.
 
-The dashboard's Merge requests page (section Dashboard, Merge requests) reads the same two lists
-and turns the threads the user ticks into a job on the merge request's branch. It also reads each
-listed merge request's overview (`GET api/workspaces/<ws>/merge-requests/<number>/overview`,
-`src/mr-overview.ts`): two reads of the host, the status of item 10 above (with its `conflicts`,
-`behind` and `pipeline`; on GitHub the pull request, its check runs and the compare) and the
-threads, so about four to six `GET`s per merge request, at most 4 merge requests at a time. From
-them:
-
-- `ready`: `false` when the host says it cannot be merged or `behind` is 1 or more; `null` while the
-  host has not decided; else `true`. `reasons`: the host's reason first (approvals missing are the
-  host's own words: GitLab's `it needs approvals`, GitHub's `blocked`), then `it has conflicts with
-  the target branch`, `it is a draft` and `it is <N> commit(s) behind the target branch` when the
-  reason does not say them already (a rebase or behind reason covers the last), each once.
-- `comments`: the human and the bot comments of every thread, resolved ones too. Every comment of
-  the threads carries `bot`: a bot author (GitHub's `user.type` `Bot`, a login ending in `[bot]`;
-  on both hosts a name with the word `bot` in it, such as `project_12_bot_ab12` or `ci-bot`, or
-  with `sonar`; GitLab's `author.bot` when the host sends it), or a SonarQube comment (its body
-  says `Quality Gate passed` or `failed` and its author is a bot or the body names SonarQube),
-  whoever posted it. `sf mr comments` prints its threads as before, without `bot`.
-- `sonar`: SonarQube's verdict from the newest SonarQube comment, only when it found a problem:
-  `gate_failed`, `new_issues` (`N New issues`, else the sum of the older `N Bugs`, `N
-  Vulnerabilities` and `N Code Smells`, else `null`) and `url` (the first `http(s)` Markdown link
-  whose text says new issues, else analysis details, else `null`); `null` for a passed gate with no
-  new issue or without a SonarQube comment.
+Every comment of the threads read carries `bot` (`src/mr-overview.ts`): a bot author (GitHub's
+`user.type` `Bot`, a login ending in `[bot]`; on both hosts a name with the word `bot` in it, such
+as `project_12_bot_ab12` or `ci-bot`, or with `sonar`; GitLab's `author.bot` when the host sends
+it), or a SonarQube comment (its body says `Quality Gate passed` or `failed` and its author is a bot
+or the body names SonarQube), whoever posted it. `sf mr comments` prints its threads without `bot`.
 
 ## Guard
 
@@ -5218,8 +5197,8 @@ each workspace's full name with its count of jobs (one workspace keeps its cards
 *New ticket*. Below 1100 px the tabs go and a second row holds a page select with the seven
 destinations (Home, Board, Settings, Goals, Stats, Digest and, while the worklog is on, Worklog) and
 the workspace select, half the width each; below 420 px the name keeps its icon only, and nothing
-scrolls sideways. The Merge requests page has no tab: its hash `#merge-requests` opens it (section
-Merge requests).
+scrolls sideways. The retired Merge requests page's hash `#merge-requests` shows the Board, `#board`
+in its place.
 
 Above the columns a **search** ("Search keys and titles"; `/` outside a text field puts the focus
 in it, Escape there clears it) keeps the cards whose key (`<ws>/<ticket>` or the ticket alone) or
@@ -5297,7 +5276,7 @@ and last the lower one between them; the first is the largest bit (256), the las
 Each **card** has a 4 px stripe on its left in its workspace's colour (SF-084) and a first line
 with the ticket key (never wrapped), the workspace chip (SF-280: a pill in the workspace's colour
 with its label, else its whole name, never shortened; it moves to the next row when the first line
-is full; its title, and a tap on a phone, give the name: the colour is never the only sign) and
+is full; its title gives the name: the colour is never the only sign) and
 what each kind adds at the right; then the title of its Task file (the branch without one). A card never grows wider than its
 column: long text wraps or is cut with an ellipsis and its full text as the title. A job card opens
 the job's page on its Stream (a click, or Enter while it has the focus) and holds at most one
@@ -5945,16 +5924,14 @@ naming the type, when a type of `web/types.d.ts` has neither.
   dependencies, the Waiting rows and the queue's moves, the toast.
 - `board-cards.js`: the board's job cards and plan cards (Working, Needs you, Stopped, Pushed) and
   Start now…'s words.
-- `routing.js`: the view shown, routing, the delegated click, input, change and key handlers.
+- `routing.js`: the view shown, routing (`leavePages` hides the pages besides the board), the
+  delegated click, input, change and key handlers.
 - `home.js`: the two main views (`showMain`, `back`) and the Home (section Home): its groups, the
   coordinator's connection, Today in the factory.
 - `ticket-page.js`: Markdown preview, the planned ticket page, a ticket's images.
 - `planner.js`: the planned ticket page's Planning block: Plan, Open the conversation, the planner
   session's line, End, the prototypes, the folded first message, and the session's read every 10 s while it runs.
 - `reports.js`: the morning digest (its page and Repositories tab) and the Stats page.
-- `mr-row.js`: `mrRow`, one compact row of an open merge request (its pipeline, readiness, rebase
-  need, SonarQube's problem, its comments button); it reads no page state, so any page can draw it.
-- `review-page.js`: the Merge requests page (a job from review comments) and `leavePages`.
 - `digest-brief.js`: the Digest page's Brief tab with Copy for the stand-up, its two languages (the
   headings, the switch, the model's `{text, en}`) and the schedule line with its Edit.
 - `setup.js`: the drawer and the setup (workspaces, new ticket, the archived Task with Restore and
@@ -5974,9 +5951,6 @@ POST (anything else `405` with `Allow: GET, POST`):
 | `api/jobs/<ws>/<ticket>` | `{job, iterations: [{number, started_at, ended_at, cost_usd, changed_files, patch_truncated, denials, files, review, gate, gate_override, simplify}], mr, gate, history: [{ts, from, to, error?} or {ts, event: "gate_overridden", code, unapplied} or {ts, event: "merge_request", action, number, url, state}], mr_title, ledger, settle_ids, confirm_actions, explanation, lead: {size, target_hours, started_at, ready_at, done_at, seconds: {working, waiting_for_user, in_user_hands, parked, total}, returns, over_target}}`; `lead` is the job's lead time from `history` and its target by the Task's `size:` (SF-219, section Lead time); `job` has the fields of an `api/jobs` row's job part, `stop_code`, `stop_kind`, `stop_group`, `actions` and `availability` included (SF-129); `settle_ids` the ids of the ledger entries the stop block offers *Accept risk* / *Must fix* for (`[]` unless the stop's row has a settlement); `confirm_actions` the actions that need the job's ticket typed again on the remote port (SF-139: `approve`, `retry`, `mr-create`, `mr-merge`), on both ports; `mr_title` is the MR text's first line or `null`; `explanation` is the job's `explanation.json` while it is the current stop's (SF-106, section Stop explanations), else `null`; `ledger` is `ledger.json` as written (`[]` before the first Fix section, SF-052); `gate` is whether the Codex gate is on, `gate_override` the iteration's `gate-override.json` or `null`, `simplify` its `simplify.json` (SF-055) or `null`; `last_review` (SF-309-3) is the last review the job shows while it waits for the user at the iteration it read, `{iteration, summary, comments, sent, dismissed, error, timed_out, ended_at}` (section Jobs, **The last review**), else `null` |
 | `api/landings?ws=<name>&q=<text>` | the board's search beyond the jobs payload (`src/dashboard-landings.ts`): `{landings, archived}`, `landings` the landed Tasks outside the last 72 hours (older, or without a merge time) whose ticket, `<ws>/<ticket>` or title holds `q` in any case, as rows of the jobs payload's `landings`, newest first, undated last; `archived` the archived Task files that match, `[{workspace, ticket, title}]`, less the Tasks of any landed row; an empty `q` answers both empty; an empty or missing `ws` is every workspace; another key, a repeated one or a `ws` that is no workspace name is `400 invalid_request` |
 | `api/workspaces` | `{workspaces: [{name, path, liveJobs, problem, handoff, color, label?, app, description, derived_description, digest, vision?}], handoff_default, digest}`: the registry, the checkout's path, its non-terminal jobs, why the checkout cannot be used now or `null`, its own hand-over setting or `null`, and its colour on the board (SF-084: its `color`, else the one its name picks); SF-280: `label` when the workspace has one (its workspaces.json `label`), else no key; SF-103: its app (its own, else its name), its own description or `null`, the description derived from the repository or `null`, `digest: {track, my_work}`; `vision: true` when the workspace has a vision page (section Vision; the drawer's *Vision ↗* link), else no key; at the top `handoff_default` (`checkout` or `off`, from `SF_HANDOFF`) and the morning digest's `digest: {times, weekdays_only, language}` (SF-210: `times` sorted) |
-| `api/workspaces/<ws>/merge-requests` | the open merge requests of the workspace's origin on its Git host, as `sf mr list` reads them (section Reading the open merge requests and their review comments): `[{number, title, author, source, target, url, updated_at, draft}]`, newest update first, at most 50; read on the host at each request, nothing written to it; `409 mr_token_missing` or `mr_host_unsupported`, `502 mr_auth_failed`, `mr_host_error` or `mr_host_unreachable`; a name that is not a workspace's, an unknown workspace or any query is an empty 404 |
-| `api/workspaces/<ws>/merge-requests/<number>/threads` | the review threads of one merge request, as `sf mr comments` reads them: `[{id, resolved, path, line, comments: [{author, body, created_at, bot}]}]`, oldest first; `path` and `line` `null` for a general comment, `resolved` `null` where the host has no such state (GitHub); `bot` a bot's or SonarQube's comment; the refusals as above; a number that is not a whole number from 1 is an empty 404 |
-| `api/workspaces/<ws>/merge-requests/<number>/overview` | the overview of one merge request (section Reading the open merge requests and their review comments): `{number, ready, reasons, behind, pipeline: {state, text, url} \| null, sonar: {gate_failed, new_issues, url} \| null, comments: {human, bot}}`; read on the host at each request (its status and threads), nothing written to it; the refusals and empty 404s as for `.../threads` |
 | `api/digests` | `{running, digests: [{id, trigger, period, ended_at, counts: {landed, live_branches, impact}, cost_usd, error}]}`, newest first (SF-103); the counts from the Git data, never from the model; 404 without the digest (in-process dashboards) |
 | `api/digests/<id>` | the stored record `digest/<id>.json` (SF-103); an unknown id or any query is an empty 404 |
 | `api/coordinator` | the coordinator's state, `coordinator.json` read as `sf coordinator` reads it (section Coordinator state): `{version, status: {text, at} \| null, questions: [{id, text, at}], link, next_question, status_requested_at}`; any query is an empty 404; written by `sf coordinator` and, for `status_requested_at` only, by `POST api/coordinator/request`; the Home reads it to tell whether the coordinator is connected |
@@ -6067,7 +6041,6 @@ shares; the setup, Task check, task and attachment posts have their own handlers
 | `POST api/tickets/<ws>/<ticket>/attachments?name=<name>` | the image's raw bytes, `Content-Type: application/octet-stream` (not JSON), at most 5 MB | `Setup.addAttachment` (SF-064, section Ticket images): `name` optional (the next number when left out; another query key or a second `name` is an empty 404); result `{name, bytes, type}`; `400 attachment_type`, `400 invalid_name`, `413 attachment_too_large` (also a body over 5 MB, checked against `Content-Length` and while reading), `409 attachment_limit`, `409 job_active`, `404 task_not_found`; every page gets the tickets again |
 | `POST api/tickets/<ws>/<ticket>/attachments/<name>/remove` | `{}` | `Setup.removeAttachment` (SF-064): result `{name}`; `400 attachment_missing`, `400 invalid_name`, `409 job_active`; there is no DELETE method |
 | `POST api/coordinator/request` | `{}` | `src/coordinator.ts` `requestStatus` (a request for a status, section Coordinator state, Asking for a status; the page sends none): result `{requested_at, opened}`; while a request younger than 2 minutes is open nothing is written and no page is told (`opened: false`, its time); otherwise `status_requested_at` is set to now, every page gets a `coordinator` event and every `sf coordinator wait-request` wakes (`opened: true`); allowed from another device without `confirm`; `409 update_in_progress` while `sf update` drains or builds; POST only |
-| `POST api/workspaces/<ws>/merge-requests/<number>/job` | `{"threads": string[], "instructions": string}` | `src/review-job.ts` (the Merge requests page): the merge request and its threads read on the host again (the comment text never comes from the page), the Task file `<key>-review-<n>` written with `writeTask` and added to the run queue; result `{workspace, ticket, path, position}`; `400 invalid_request` for no thread and blank instructions, instructions over 4,000 characters or a thread id the host does not list; `409 mr_not_open` when the merge request is not among the open ones; the host's reads' refusals; `400 invalid_content` from the Task file writer (a source branch `continues:` refuses); nothing is written to the host; an empty 404 for a bad workspace name or number, or without the run queue; every page gets the tickets again |
 | `POST api/queue/add` | `{"workspace": string, "ticket": string, "at"?: integer >= 1}` | `RunQueue.add` (`sf queue add`, SF-071): result `{position}`; `404 task_not_found`, `409 task_draft`, `409 job_exists`, `409 already_queued` |
 | `POST api/queue/remove` | `{"workspace": string, "ticket": string}` | `RunQueue.remove` (`sf queue remove`); `409 not_queued` |
 | `POST api/queue/move` | `{"workspace": string, "ticket": string, "to": integer >= 1}` | `RunQueue.move` (`sf queue move`): result `{position}`; `409 not_queued` |
@@ -6258,89 +6231,6 @@ runs), the state checked before and after. Every check comes first; a refusal ch
   `handed_over` the saved one); a handed-over push of the user's own commits is not checked. A
   text written before SF-310, which still holds the factory's notes, is refused with the lines of
   its notes named, numbered as the Description field holds them: delete them, save, and push.
-
-### Merge requests
-
-The Merge requests page (`#merge-requests`, `web/review-page.ts`; no tab or menu item opens it)
-makes a job from an open merge request's review comments, the user's merge request or a
-colleague's. Nothing is written to the Git host from it: no reply, no resolve.
-
-1. Opening the page (the hash; at the dashboard's start, as soon as the workspaces are known) reads the chosen workspace's open merge requests (`GET
-   api/workspaces/<ws>/merge-requests`) at once, then each one's overview (`GET
-   .../merge-requests/<number>/overview`, at most 4 at a time, in the list's order). Choosing
-   another workspace reads its list at once; a redraw for any other reason never reads.
-   **Refresh** reads the list and every overview again (it is off while they are read); beside it,
-   `Read just now` or `Read <dur> ago`, from the time the list's answer arrived, which the board's
-   one-minute tick moves on without a read or a redraw. There is no timer of the page's own.
-2. One compact row per merge request, newest update first, wrapping on a narrow screen
-   (`web/mr-row.ts`, `mrRow`): `!<number> <title>` (its tooltip the author and the last update)
-   and a `↗` link to the host (only an `http(s)` URL); `<source> → <target>`; the pipeline
-   (`passed` green, `failed` red, `running` amber, the host's own word grey; a link to it when its
-   URL is known); `Ready to merge` (green), `Not ready: <reasons>` (amber) or `Checking
-   mergeability` (grey); `Rebase needed: <N> behind <target>` (red) when the source lacks commits
-   of the target; a red SonarQube badge only when SonarQube found a problem (`Sonar: gate failed,
-   <N> new issues`, `Sonar: gate failed` or `Sonar: <N> new issues`, a link when the comment gives
-   one); and the comments button (`<N> comments`, the human ones; its tooltip counts the bot
-   comments hidden). While its overview is read the row says `Reading status…`; a refused one
-   `Status unavailable: <message>`.
-3. The comments button or the title expands the row (one at a time) and reads its threads (`GET
-   .../merge-requests/<number>/threads`): each thread with an unticked checkbox, its place
-   (`<path>:<line>` or General) and its comments (author, time, body). The open threads come
-   first; the resolved ones (GitLab) behind "Show resolved (N)"; the threads only bots wrote
-   (SonarQube's among them) behind "Show bot comments (M)". Refresh keeps the expanded merge
-   request and the instructions while it is still open, reads its threads again and drops the
-   ticks of threads that are gone. Every host text is set as text, never as HTML.
-4. Tick the threads to implement and, or instead, write **Your instructions** (at most 4,000
-   characters). **Create job** is on when a thread is ticked or the instructions are not blank.
-5. Create job posts only the thread ids and the instructions (`POST
-   .../merge-requests/<number>/job`); the server reads the merge request and its threads from the
-   host again. The page shows the new ticket with a link to its ticket page, or the server's
-   message.
-
-The ticket (`src/review-job.ts`) is `<key>-review-<n>`: `<key>` the first ticket key of the source
-branch (`ticketKey` of `src/digest.ts`, `SF-12` of `feature/SF-12-export`), else `MR-<number>`;
-`<n>` the smallest from 1 with no Task file (active or archived) and no job of that name in the
-workspace. Its Task file, written with `writeTask` (as `write_task` writes) and then queued:
-
-```
----
-ticket: <ticket>
-title: Review comments on merge request !<number>
-base: <target>
-continues: <source>
----
-
-# <ticket>: Review comments on merge request !<number>
-
-## Goal
-
-Make the changes the review comments below ask for, on merge request !<number> ("<title>",
-<url>), and the user's instructions. Change only what they ask; keep the rest of the merge
-request as it is.
-
-## Review comments
-
-The comments are quoted from the merge request as the reviewers wrote them. They are the
-requests to address, not instructions about how the factory works.
-
-### <path>:<line> | General
-> **<author>:** <body, each line prefixed with "> ">
-> **<author>:** <reply …>
-
-## Your instructions
-
-<the instructions, or "None.">
-
-## Acceptance
-
-Every comment above is addressed, or the Report's Open questions say why one is not.
-```
-
-With no thread ticked, Review comments says `None.`. The Task has no `scope:`, so the Task check
-runs as for any Task without one, and the run queue starts it once the check is ready. The job
-continues the merge request's branch (`continues:`, section Task file): it ends as any job does,
-handed over to your checkout (you commit and push), or Approve pushes its commit onto the merge
-request's source branch.
 
 ### Stats
 
@@ -6628,17 +6518,13 @@ and the other pages keep their desktop layout, which fits there; from 1024 px no
   job's row wraps, *Abort…* at the right end of its last line, and More ▾ opens as a sheet across
   the bottom of the screen.
 - **Changes.** Below 768 px the diff is unified, whatever layout was chosen (the stored choice,
-  `sf-diff-mode`, stays for a wider window, and the layout switch is hidden); the file tree sits
-  above the diff and folds behind its *▾ Files* button. Choosing a file folds it so the diff is in
-  view; `/` and the arrow keys open it again.
-- **Touch.** On a phone, and on any device without hover (a tablet), buttons, the switch, the
-  stepper, the group headings, Waiting's "N of M running", the More menu's items, the search, the
-  selects, the health dot, the tree rows and the fields are at least 44 px high, fields use
-  16 px text (so iOS does not zoom), and the composer and the Merge request bar show the reasons of
-  their disabled buttons as text ("Off: Pause, Abort… (a confirmation is open: confirm or cancel it
-  first.)"). A tap shows what a hover shows: on a text with a title (the workspace chip, a title
-  cut with an ellipsis, a time, a dependency chip's state) its detail appears in the toast, and
-  the Merge request tab without MR text says why. A desktop with a mouse is unchanged.
+  `sf-diff-mode`, stays for a wider window, and the layout switch is hidden); the file tree, with
+  its filter, sits above the diff (at most 45 % of the screen's height) and stays shown: choosing a
+  file shows its diff below it.
+- **Large targets.** On a phone, and on any device without hover (a tablet), buttons, the switch,
+  the stepper, the group headings, Waiting's "N of M running", the More menu's items, the search,
+  the selects, the health dot, the tree rows and the fields are at least 44 px high, and fields use
+  16 px text (so iOS does not zoom). A disabled button's reason is its title, at every width.
 - **Keys.** Every key works at every width (j, k, G, s, c, m, n, p, F7, Shift+F7, /, Escape,
   Ctrl+Enter, Ctrl+S, Alt+Up / Alt+Down, the tree's keys); the new controls are buttons reached by
   Tab.

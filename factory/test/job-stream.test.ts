@@ -430,6 +430,8 @@ test('lineEntries: simplify with its suggestions and saves; notes with their who
     [{ type: 'review_failed', reviewer: 'codex', error: 'exit 2' }, 'codex', 'review by codex failed: exit 2'],
     [{ type: 'placeholders_removed', paths: ['.bashrc'] }, 'factory', 'placeholders removed: .bashrc'],
     [{ type: 'sandbox_lock_removed', path: '/repo/.git/config.lock' }, 'factory', 'removed the config lock the sandbox left: /repo/.git/config.lock'],
+    // SF-448: a sandbox start that began again on a denied entry gone since.
+    [{ type: 'sandbox_restarted', what: "The gate's sandbox", entry: '~/.gone', restart: 1, of: 2 }, 'factory', "The gate's sandbox did not start: \"~/.gone\", a denied entry, vanished before bwrap could hide it; its denials are built again and it starts again (restart 1 of 2)."],
     // The MR text (SF-080): the user's save and reset are the user's; a new Clean's text is the factory's.
     [{ type: 'mr_edited', action: 'saved' }, 'you', 'You edited the MR text'],
     [{ type: 'mr_edited', action: 'saved', branch: 'T-1-other', base: 'release' }, 'you', 'You edited the MR text (branch T-1-other, base release)'],

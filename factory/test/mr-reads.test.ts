@@ -1,12 +1,13 @@
-// The reads of a workspace's merge requests through `sf serve`: sf mr list and sf mr comments, and
-// the dashboard's GET api/workspaces/<ws>/merge-requests, .../merge-requests/<number>/threads and .../overview,
-// against the fake GitLab of test/support/fake-forge.ts; then the routes' dispatch and refusals
-// with fake actions. Nothing but GETs reaches the host, and no comment body reaches the log.
+// The reads of a workspace's merge requests through `sf serve`: sf mr list and sf mr comments,
+// against the fake GitLab of test/support/fake-forge.ts. Nothing but GETs reaches the host, and no
+// comment body reaches the log. The dashboard's retired Merge requests page routes
+// (api/workspaces/<ws>/merge-requests, .../<number>/threads, .../<number>/overview and the POST
+// .../<number>/job) are no routes: an empty 404 on GET, an empty 405 with Allow: GET on POST, no host
+// read, no ticket.
 import assert from 'node:assert/strict';
-import { mkdir, writeFile } from 'node:fs/promises';
+import { mkdir, readdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { FactoryError } from '../src/errors.js';
 import { act, fakeActions, fetchRaw } from './support/dashboard-client.js';
 import { withDashboard } from './support/dashboard-state.js';
 import { startFakeForge } from './support/fake-forge.js';
@@ -15,7 +16,11 @@ import { git, newEnv, newRepo, runCli, serve, stop } from './support/harness.js'
 const GL_TOKEN = 'fake-gitlab-token-READSSECRET';
 const BODY = 'Please rename SECRETBODY here.';
 
-test('sf mr list and sf mr comments print the host\'s merge requests and threads; the API routes answer the same objects as JSON; GET only, bodies never logged', async () => {
+// The retired reads of the Merge requests page, and its retired POST.
+const RETIRED_READS = ['api/workspaces/app/merge-requests', 'api/workspaces/app/merge-requests/4/threads', 'api/workspaces/app/merge-requests/4/overview'];
+const RETIRED_POST = 'api/workspaces/app/merge-requests/4/job';
+
+test('sf mr list and sf mr comments print the host\'s merge requests and threads; the retired dashboard routes read nothing on the host; GET only, bodies never logged', async () => {
   const fake = await startFakeForge('gitlab', 'group/app');
   const env = await newEnv('mr-reads');
   await mkdir(env.config, { recursive: true });
@@ -61,53 +66,33 @@ test('sf mr list and sf mr comments print the host\'s merge requests and threads
       '',
     ].join('\n'));
 
-    const requests = JSON.parse((await fetchRaw(new URL('api/workspaces/app/merge-requests', served.dashboard))).body);
-    assert.deepEqual(requests, [
-      { number: 4, title: 'Add the export', author: 'alice', source: 'feature/export', target: 'main', url: `${fake.url}/group/app/-/merge_requests/4`, updated_at: '2026-11-09T10:00:00Z', draft: false },
-      { number: 2, title: 'Fix the login', author: 'bob', source: 'fix-login', target: 'develop', url: `${fake.url}/group/app/-/merge_requests/2`, updated_at: '2026-11-08T10:00:00Z', draft: true },
-    ]);
-    const threads = await fetchRaw(new URL('api/workspaces/app/merge-requests/4/threads', served.dashboard));
-    assert.equal(threads.status, 200, threads.body);
-    assert.deepEqual(JSON.parse(threads.body), [
-      { id: 'd1', resolved: null, path: null, line: null, comments: [{ author: 'carol', body: 'Looks good.', created_at: '2026-11-09T09:00:00Z', bot: false }] },
-      {
-        id: 'd2', resolved: false, path: 'src/export.ts', line: 12, comments: [
-          { author: 'carol', body: BODY, created_at: '2026-11-09T09:05:00Z', bot: false }, { author: 'alice', body: 'Done,\nrenamed.', created_at: '2026-11-09T09:10:00Z', bot: false },
-        ],
-      },
-    ]);
-
-    // The overview: the status and the threads of !4 on the host.
-    fake.mrs.push({ number: 4, branch: 'feature/export', base: 'main', title: 'Add the export', body: '', state: 'open', draft: false, mergeable: true, mergeableState: 'clean', detailed: 'mergeable', merge_commit: null });
-    fake.behind = 2;
+    // The retired routes: an empty 404 on GET, an empty 405 with Allow: GET on the former POST; the
+    // host is not asked and no ticket is written.
     const sent = fake.requests.length;
-    const overview = await fetchRaw(new URL('api/workspaces/app/merge-requests/4/overview', served.dashboard));
-    assert.equal(overview.status, 200, overview.body);
-    assert.deepEqual(JSON.parse(overview.body), {
-      number: 4, ready: false, reasons: ['it is 2 commits behind the target branch'], behind: 2, pipeline: { state: 'passed', text: 'success', url: null },
-      sonar: null, comments: { human: 3, bot: 0 },
-    });
-    assert.deepEqual(fake.requests.slice(sent).map((r) => `${r.method} ${r.path}`).sort(), [
-      'GET /api/v4/projects/group%2Fapp/merge_requests/4/discussions?per_page=100&page=1',
-      'GET /api/v4/projects/group%2Fapp/merge_requests/4?include_diverged_commits_count=true',
-    ]);
+    const tasks = async (): Promise<string[]> => (await readdir(join(repo, '.software-factory')).catch(() => [])).sort();
+    const before = await tasks();
+    for (const path of RETIRED_READS) {
+      const reply = await fetchRaw(new URL(path, served.dashboard));
+      assert.deepEqual([reply.status, reply.body], [404, ''], path);
+    }
+    const posted = await act(served.dashboard!, RETIRED_POST, { threads: ['d2'], instructions: 'Fix it.' });
+    assert.deepEqual([posted.status, posted.body, posted.headers.allow], [405, '', 'GET']);
+    assert.equal(fake.requests.length, sent);
+    assert.deepEqual(await tasks(), before);
 
     // Merge request 0 is no number: refused before the host is asked.
     const zero = await runCli(env, ['mr', 'comments', 'app', '0']);
     assert.equal(zero.code, 1);
     assert.match(zero.stderr, /The merge request number must be a whole number from 1\./);
+    assert.equal(fake.requests.length, sent);
 
-    // The host's refusal: exit 1 with the forge's message, the same code and status on the route.
+    // The host's refusal: exit 1 with the forge's message.
     fake.fail.push({ match: /^GET /, status: 404, body: { message: '404 Project Not Found' } });
     const refused = await runCli(env, ['mr', 'list', 'app']);
     assert.equal(refused.code, 1);
     assert.match(refused.stderr, /GitLab 127\.0\.0\.1 refused to list the merge requests: HTTP 404: 404 Project Not Found/);
-    fake.fail.push({ match: /^GET /, status: 401, body: { message: '401 Unauthorized' } });
-    const unauthorized = await fetchRaw(new URL('api/workspaces/app/merge-requests/4/threads', served.dashboard));
-    assert.equal(unauthorized.status, 502);
-    assert.equal(JSON.parse(unauthorized.body).error.code, 'mr_auth_failed');
 
-    assert.ok(fake.requests.length >= 6);
+    assert.ok(fake.requests.length >= 3);
     assert.ok(fake.requests.every((r) => r.method === 'GET' && r.headers.authorization === `Bearer ${GL_TOKEN}`));
     assert.doesNotMatch(log, /SECRETBODY|READSSECRET/);
   } finally {
@@ -116,36 +101,21 @@ test('sf mr list and sf mr comments print the host\'s merge requests and threads
   }
 });
 
-test('the merge request read routes: the workspace and the number passed to the Execution; a bad name or number, a query, a missing workspace an empty 404; a refusal with its status', async () => {
+test('the retired merge request routes with fake actions: every GET an empty 404, with a query or a bad name or number too; every POST an empty 405 with Allow: GET; no action called', async () => {
   const fake = fakeActions([]);
   await withDashboard('dash-mr-reads', fake, async (dashboard) => {
     const get = (path: string) => fetchRaw(new URL(path, dashboard.url));
-    fake.answer = [{ number: 1 }];
-    assert.deepEqual(JSON.parse((await get('api/workspaces/app/merge-requests')).body), [{ number: 1 }]);
-    fake.answer = [{ id: 't' }];
-    assert.deepEqual(JSON.parse((await get('api/workspaces/app/merge-requests/12/threads')).body), [{ id: 't' }]);
-    fake.answer = { number: 12, ready: true };
-    assert.deepEqual(JSON.parse((await get('api/workspaces/app/merge-requests/12/overview')).body), { number: 12, ready: true });
-    assert.deepEqual(fake.calls, [['openMergeRequests', 'app'], ['mergeRequestThreads', 'app', 12], ['mergeRequestOverview', 'app', 12]]);
     for (const path of [
-      'api/workspaces/bad%20name/merge-requests', 'api/workspaces/app/merge-requests/0/threads', 'api/workspaces/app/merge-requests/x/threads', 'api/workspaces/app/merge-requests?x=1',
-      'api/workspaces/bad%20name/merge-requests/12/overview', 'api/workspaces/app/merge-requests/0/overview', 'api/workspaces/app/merge-requests/x/overview',
-      'api/workspaces/app/merge-requests/12/overview?x=1',
+      ...RETIRED_READS, 'api/workspaces/app/merge-requests?x=1', 'api/workspaces/bad%20name/merge-requests', 'api/workspaces/app/merge-requests/0/threads',
+      'api/workspaces/app/merge-requests/x/overview', 'api/workspaces/app/merge-requests/12/overview?x=1', RETIRED_POST,
     ]) {
       const reply = await get(path);
       assert.deepEqual([reply.status, reply.body], [404, ''], path);
     }
-    // Read only: a POST is 405 with Allow: GET.
-    for (const path of ['api/workspaces/app/merge-requests', 'api/workspaces/app/merge-requests/12/threads', 'api/workspaces/app/merge-requests/12/overview']) {
-      assert.equal((await act(dashboard.url, path, {})).status, 405, path);
+    for (const path of [...RETIRED_READS, RETIRED_POST, 'api/workspaces/app/merge-requests/0/job']) {
+      const reply = await act(dashboard.url, path, { threads: ['t'], instructions: 'x' });
+      assert.deepEqual([reply.status, reply.body, reply.headers.allow], [405, '', 'GET'], path);
     }
-    assert.equal(fake.calls.length, 3);
-    fake.answer = new FactoryError('workspace_not_found', 'Workspace "gone" is not registered.');
-    assert.deepEqual([(await get('api/workspaces/gone/merge-requests')).status, (await get('api/workspaces/gone/merge-requests/3/overview')).status], [404, 404]);
-    fake.answer = new FactoryError('mr_token_missing', 'Merge requests are off for this workspace: SF_GITLAB_TOKEN is not set in the environment file.');
-    const off = await get('api/workspaces/app/merge-requests');
-    assert.deepEqual([off.status, JSON.parse(off.body).error.code], [409, 'mr_token_missing']);
-    const offOverview = await get('api/workspaces/app/merge-requests/12/overview');
-    assert.deepEqual([offOverview.status, JSON.parse(offOverview.body).error.code], [409, 'mr_token_missing']);
+    assert.deepEqual(fake.calls, []);
   });
 });

@@ -63,8 +63,6 @@ function openStream(): void {
     if (ui.job !== null) {
       renderHead();
     }
-    // The Merge requests page's workspace select.
-    renderMergeRequests();
     // The worklog's list (the server sends this event after every worklog change too): the tab,
     // the digest line, the Worklog page and its settings (worklog.js).
     void refreshWorklog();
@@ -541,10 +539,6 @@ function init(): void {
   // follows auto_land in the registry (home.js). The test stand-in has no interval.
   if (typeof setInterval === 'function') {
     setInterval(() => {
-      // The Merge requests page's read age: its text only, whatever has the focus.
-      if (ui.screen === 'merge-requests') {
-        tickMergeRequestAge();
-      }
       if (document.visibilityState !== 'hidden') {
         void refreshWorkspaces();
       }

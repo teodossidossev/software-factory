@@ -114,6 +114,10 @@ export type EventRecord = { ts: string; iteration: number; continuation?: string
   // The factory removed the config lock Claude Code's sandbox left in the workspace checkout's Git
   // directory (src/sandbox-lock.ts): its path.
   | { type: 'sandbox_lock_removed'; path: string }
+  // A sandbox start (an Implementer turn's, the gate's) failed on a denied entry gone since its
+  // denials were built, and starts again with them built anew (src/sandbox-restart.ts): whose sandbox,
+  // the entry (the home spelled ~), which restart and of how many. Once per restart.
+  | ({ type: 'sandbox_restarted' } & import('./sandbox-restart.js').SandboxRestart)
   // The MR text: the user saved their own or reset it to the factory's (with the branch
   // and base the save set, when it changed them), or a new Clean wrote a new factory text and kept
   // the user's.

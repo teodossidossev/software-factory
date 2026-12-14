@@ -1205,49 +1205,41 @@ test('job client (SF-106): an explanation that arrives with a new detail on an o
   assert.deepEqual(parts(), panel);
 });
 
-// SF-119: a matchMedia whose matches the test sets (narrow: below 768 px or no hover, the same answer
-// for both queries).
+// SF-119: a matchMedia whose matches the test sets (narrow: below 768 px).
 const mediaOf = (narrow: boolean) => (query: string) => ({ matches: narrow, media: query, addEventListener: () => undefined });
-const whyText = (page: Page): string[] => page.$('acts-why').children.map((line) => line.textContent);
 
-test('job client (SF-119): the reasons line names the disabled buttons with their reason, one line per reason, never Send; empty when nothing is off', async () => {
-  const stopped = job('needs_human', { claude_review: false, error: { code: 'gate_rounds', message: 'x' } });
-  const page = await openJob(detail(stopped));
-  const actButtons = () => page.$('acts').children.map((node) => node as FakeElement);
-  assert.deepEqual(actButtons().map((node) => node.textContent), ['Accept and prepare MR', 'Tell it to go on', 'Send']);
-  // The stop offers Tell it to go on: Send is on with the box empty (it sends "Go on."); nothing is off.
-  assert.deepEqual([actButtons()[2]!.disabled, whyText(page)], [false, []]);
-  actButtons()[0]!.click();
-  await page.flush();
-  assert.equal(page.$('confirm').hidden, false);
-  assert.deepEqual(whyText(page), ['Off: Accept and prepare MR, Tell it to go on (a confirmation is open: confirm or cancel it first.)']);
-  page.$('confirm-cancel').click();
-  await page.flush();
-  assert.deepEqual(whyText(page), []);
-  // The reasons line is the composer's last child; the SF-107 order before it stays.
-  const children = page.$('composer').children.map((node) => (node as FakeElement).id || (node as FakeElement).className);
-  assert.deepEqual(children.slice(-4), ['crow', 'action-status', 'doubt', 'acts-why']);
+test('job client (SF-432): a disabled button keeps its reason as its title, in a narrow window and with a mouse alike; no reasons line under the composer', async () => {
+  for (const narrow of [true, false]) {
+    const stopped = job('needs_human', { claude_review: false, error: { code: 'gate_rounds', message: 'x' } });
+    const page = await openJob(detail(stopped), () => undefined, undefined, [], '', { matchMedia: mediaOf(narrow) });
+    const actButtons = () => page.$('acts').children.map((node) => node as FakeElement);
+    assert.deepEqual(actButtons().map((node) => node.textContent), ['Accept and prepare MR', 'Tell it to go on', 'Send'], String(narrow));
+    actButtons()[0]!.click();
+    await page.flush();
+    assert.equal(page.$('confirm').hidden, false);
+    assert.deepEqual(actButtons().slice(0, 2).map((node) => [node.disabled, node.getAttribute('title')]),
+      [[true, 'a confirmation is open: confirm or cancel it first.'], [true, 'a confirmation is open: confirm or cancel it first.']], String(narrow));
+    assert.equal(page.document.getElementById('acts-why'), null);
+    assert.equal(page.$('composer').querySelectorAll('.why').length, 0);
+    // The SF-107 order of the composer's last children stays.
+    const children = page.$('composer').children.map((node) => (node as FakeElement).id || (node as FakeElement).className);
+    assert.deepEqual(children.slice(-3), ['crow', 'action-status', 'doubt'], String(narrow));
+  }
 });
 
-test('job client (SF-119): on a phone or without hover a tap on the workspace chip shows its title in the toast; a control\'s tap shows none; with a mouse none', async () => {
-  const phone = await openJob(detail(job('working')), () => undefined, undefined, [], '', { matchMedia: mediaOf(true) });
-  phone.$('jhead').querySelector('.t2 .wschip')!.click();
-  assert.deepEqual([phone.$('toast').hidden, phone.$('toast-text').textContent], [false, 'Workspace app']);
-  phone.key('Escape');
-  assert.deepEqual([phone.$('toast').hidden, phone.$('job').hidden], [true, false]);
-  // The job's title (cut with an ellipsis on a wide screen) by a tap too.
-  phone.$('jhead').querySelector('.t1 .title')!.click();
-  assert.equal(phone.$('toast-text').textContent, 'Demo');
-  phone.$('toast-close').click();
-  // ← Board has a title, but it is a control: its label says it.
-  phone.$('jhead').querySelector('[data-back]')!.click();
-  assert.equal(phone.$('toast').hidden, true);
-  const mouse = await openJob(detail(job('working')), () => undefined, undefined, [], '', { matchMedia: mediaOf(false) });
-  mouse.$('jhead').querySelector('.t2 .wschip')!.click();
-  assert.equal(mouse.$('toast').hidden, true);
+test('job client (SF-432): a click on the workspace chip or the title shows no toast, in a narrow window, without hover and with a mouse alike; their titles stay', async () => {
+  for (const narrow of [true, false]) {
+    const page = await openJob(detail(job('working')), () => undefined, undefined, [], '', { matchMedia: mediaOf(narrow) });
+    const chip = page.$('jhead').querySelector('.t2 .wschip')!;
+    const title = page.$('jhead').querySelector('.t1 .title')!;
+    chip.click();
+    title.click();
+    await page.flush();
+    assert.deepEqual([page.$('toast').hidden, chip.getAttribute('title'), title.getAttribute('title'), page.$('job').hidden], [true, 'Workspace app', 'Demo', false], String(narrow));
+  }
 });
 
-test('job client (SF-119): on a phone, without hover and with a mouse alike, the Merge request tab without MR text is on; its tap opens the screen, which says when the text comes', async () => {
+test('job client (SF-119): in a narrow window and a wide one alike, the Merge request tab without MR text is on; its click opens the screen, which says when the text comes', async () => {
   for (const touch of [true, false]) {
     const page = await openJob(detail(job('working')), () => undefined, undefined, [], '', { matchMedia: mediaOf(touch) });
     const tab = () => page.$('jhead').querySelector('[data-goto="mr"]')!;
@@ -1634,7 +1626,7 @@ const quickFixOff = (shown: Detail, reason: string): Detail => {
   return { ...shown, job: { ...row, availability: { ...row.availability, quickfix: reason } } as unknown as Job };
 };
 
-test('job client (SF-313-3, QF3-1): a ready job with Ask for a change open shows Quick fix beside Send, not in More ▾; an empty box keeps it off and the reasons line never names it; a message is posted to quickfix and the box emptied', async () => {
+test('job client (SF-313-3, QF3-1): a ready job with Ask for a change open shows Quick fix beside Send, not in More ▾; an empty box keeps it off with its reason as its title; a message is posted to quickfix and the box emptied', async () => {
   const page = await openJob(detail(readyJob(), { mr: true }));
   page.$('ask-button').click();
   assert.deepEqual([crowOf(page).hidden, texts(page.$('acts'))], [false, ['Send', 'Quick fix']]);
@@ -1644,20 +1636,17 @@ test('job client (SF-313-3, QF3-1): a ready job with Ask for a change open shows
   assert.equal(readyMenu(page).children.some((node) => node.textContent.startsWith('Quick fix')), false);
   assert.equal(readyOf(page).contains(page.$('quickfix-button')), false);
   page.key('Escape');
-  // The empty box: off with its reason, and the reasons line does not name it (nor Send).
+  // The empty box: off with its reason as its title.
   assert.deepEqual([page.$('quickfix-button').disabled, page.$('quickfix-button').getAttribute('title')], [true, 'write a message first.']);
-  assert.equal(whyText(page).some((line) => line.includes('Quick fix') || line.includes('Send')), false);
   // A click on it posts nothing, "Go on." neither.
   page.$('quickfix-button').click();
   await page.flush();
   assert.deepEqual([posts(page, 'quickfix').length, posts(page, 'say').length], [0, 0]);
-  // Whatever the reason: with a confirmation open (Job ▾'s Stop…) it is off and still not named.
+  // Whatever the reason: with a confirmation open (Job ▾'s Stop…) it is off, its title says why.
   page.$('jhead').querySelector('[data-jobmenu]')!.click();
   page.$('job-abort').click();
   typeMessage(page, 'Rename the helper.');
   assert.deepEqual([page.$('quickfix-button').disabled, page.$('quickfix-button').getAttribute('title')], [true, 'a confirmation is open: confirm or cancel it first.']);
-  // The row's other button (Review the merge request) only opens a screen and stays on: the line names nothing.
-  assert.deepEqual(whyText(page), []);
   page.$('confirm-cancel').click();
 
   // With a message: on; a click posts the box's text to quickfix, never to say.

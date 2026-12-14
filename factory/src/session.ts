@@ -9,7 +9,7 @@
 // continuations per chain, whatever the hook answers.
 // With the sandbox on, every query's Claude Code runs inside the bwrap wrapper (session-wrapper.ts); a
 // missing bwrap, or a wrapper that fails before Claude Code answers, fails the turn with
-// sandbox_unavailable, and Claude Code is never started without it.
+// sandbox_unavailable (but one on a denied entry gone since starts again, restartOnVanished), and Claude Code is never started without it.
 // With toolStall, a Bash call the watch finds hung (tool-stall.ts) ends the turn; the turn's instruction
 // is sent once more with the stall note, and a second stall in the chain fails it with tool_stalled.
 // Each turn taken from the queue (a prompt sent, a continuation, a resend) is an attempt with its own id
@@ -17,10 +17,9 @@
 // however it ended, before the next one is taken or idle is told; a dropped prompt has none.
 import type { SandboxSettings, SDKMessage, SDKResultMessage, SpawnedProcess, SpawnOptions } from '@anthropic-ai/claude-agent-sdk';
 import type { ChildProcess } from 'node:child_process';
-import { lstat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { type ImageRef, promptInput } from './attachments.js';
-import { forgetSessionTmp, makeSessionTmp, removeSessionTmp } from './host-tmp.js';
+import { forgetSessionTmp, makeSessionTmp, missing, removeSessionTmp } from './host-tmp.js';
 import { stateDir } from './config.js';
 import type { ResultRef } from './decision-records.js';
 import type { GuardedClaudeSpawn } from './execution/agent-runs.js';
@@ -30,11 +29,12 @@ import { attemptId } from './review-results.js';
 import { IMPLEMENTER_TOOLS } from './rules.js';
 import { jobNodeOptions } from './runner-memory.js';
 import { claudeConfigDir, claudeUserSettings, type PathDenials, withSandboxDenials } from './sandbox-denials.js';
+import { type RestartLog, restartOnVanished } from './sandbox-restart.js';
 import { factoryRoots, reapOrphanedSandboxes } from './sandbox-reaper.js';
 import { implementerSkills } from './skills.js';
 import { BWRAP_MISSING, prepareClaudeState, SANDBOX_UNAVAILABLE, WrappedSpawn } from './session-wrapper.js';
 import { type Stall, type StallAction, stallNote, type ToolStallOptions, ToolStallWatch } from './tool-stall.js';
-import { type Diagnostics, failureOf, resultFailure, StallError, TurnError } from './turn-failure.js';
+import { type Diagnostics, failureOf, resultFailure, sandboxFailure, StallError, TurnError } from './turn-failure.js';
 
 // Markers a running Claude Code session sets for its children; a session inheriting them acts as
 // a child and may not save its transcript.
@@ -271,6 +271,8 @@ export interface SessionHooks {
   // A Bash call of a turn hung and the session ended the turn: action resent, its instruction goes
   // again next; stopped, the chain had its resend and the turn fails with tool_stalled.
   toolStalled?(stall: Stall, action: StallAction): Promise<void>;
+  // A turn's start failed on a denied entry gone since and starts again (restartOnVanished); without it, its line goes to stderr.
+  sandboxRestarted?: RestartLog;
   // A turn was taken from the queue, before its prompt hook; a failure is logged.
   turnStarted?(turn: StartedTurn): Promise<void>;
   // A turn ended (also by close(), which waits for it); awaited before the next turn or idle, its
@@ -326,20 +328,6 @@ export async function endSession(live: Map<string, { session: ImplementerSession
 // The temporary folders of sessions dropped without close() (a fallback: the hand-over and the push
 // end theirs with endSession), removed once the session is collected; close() unregisters its own.
 const droppedSessions = new FinalizationRegistry<string>((dir) => void removeSessionTmp(dir));
-
-// Whether nothing is at path (ENOENT); any other failure to look throws: a folder that cannot be
-// looked at is not taken for a missing one.
-async function missing(path: string): Promise<boolean> {
-  try {
-    await lstat(path);
-    return false;
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
-      return true;
-    }
-    throw error;
-  }
-}
 
 export class ImplementerSession {
   readonly #options: SessionOptions;
@@ -596,21 +584,32 @@ export class ImplementerSession {
 
   // A turn that failed before Claude Code answered (its result), with a wrapper that failed:
   // sandbox_unavailable with bwrap's own line; else undefined. Messages before the result (its
-  // system/init among them) do not count: bwrap may still fail after them. A guarded launch's own hold (a refusal, a failed login), whether or not a result came.
+  // system/init among them) do not count: bwrap may still fail after them. A guarded launch's own hold (a refusal, a failed login), whether or not a result came. Either
+  // names the entry it failed on when that vanished before Claude Code started (vanished): restartOnVanished starts it again.
   async #wrapperFailure(wrapper: WrappedSpawn | GuardedClaudeSpawn | undefined, resulted: boolean): Promise<TurnError | undefined> {
     // A closed session's attempt (Abort, Pause, a new session) is cancelled: reaped, never held.
     const hold = wrapper !== undefined && 'observe' in wrapper ? await wrapper.hold(this.#closed) : undefined;
     if (hold !== undefined) {
-      return new TurnError(hold.code, hold.message, { hold });
+      return sandboxFailure(hold.message, (wrapper as GuardedClaudeSpawn).vanished(), hold.code, { hold });
     }
     const failure = wrapper === undefined || 'observe' in wrapper || resulted ? undefined : await wrapper.failure();
-    return failure === undefined ? undefined : new TurnError(SANDBOX_UNAVAILABLE, failure);
+    return failure === undefined ? undefined : sandboxFailure(failure, (wrapper as WrappedSpawn).vanished());
   }
 
+  // The prompt told once; a start whose wrapper failed on a denied entry gone since begins again with
+  // its denials built anew (restartOnVanished), unless the session was closed meanwhile; each restart goes to sandboxRestarted.
   async #turn(next: Queued, attempt: string): Promise<TurnResult> {
-    const { prompt, disallowedTools, images } = next;
     this.#calls = [];
-    await this.#hooks.prompt(prompt, next.continued, images, next.by, next.said, next.say, attempt, next.launch);
+    await this.#hooks.prompt(next.prompt, next.continued, next.images, next.by, next.said, next.say, attempt, next.launch);
+    return restartOnVanished("The Implementer's sandbox", () => this.#start(next, attempt), () => {
+      this.#denials = this.#closed ? this.#denials : undefined;
+      return !this.#closed;
+    }, this.#hooks.sandboxRestarted?.bind(this.#hooks));
+  }
+
+  // One start of the turn's query: its temporary folder and denials (made when missing), the wrapper, the query.
+  async #start(next: Queued, attempt: string): Promise<TurnResult> {
+    const { prompt, disallowedTools, images } = next;
     // Claude's query(), loaded once by the first turn (later ones reuse it); a failed load fails the turn.
     const { query } = await import('@anthropic-ai/claude-agent-sdk');
     // Closed while the hook ran (it reads the worktree) or the SDK loaded: no turn starts.

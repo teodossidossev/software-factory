@@ -54,6 +54,7 @@ import { bindableFile, GuardRefusal, type ProtectedPathPolicy, protectedMounts, 
 import { configDir, loadRegistry } from '../registry.js';
 import { runStructuredSession } from '../review.js';
 import { claudeConfigDir, hiding, mountPoint, pathDenials, USER_SETTINGS_WEAKEN_SANDBOX } from '../sandbox-denials.js';
+import { listedEntries } from '../sandbox-restart.js';
 import { jobSkills } from '../skills.js';
 import { within } from '../test-command.js';
 import { filterSupports, spawnSeccomped } from '../seccomp.js';
@@ -635,6 +636,9 @@ export interface AgentLaunch {
   // denials inside a writable worktree read-only again; undefined: they could not be built, and the
   // launch refuses.
   denials?: { denyRead: readonly string[]; denyWrite: readonly string[] } | undefined;
+  // The job's path denials built anew, as denials were (agentLaunchFor): a start that failed on an
+  // entry they listed, gone since, starts again with them (runGuardedCodex); absent, it does not.
+  denialsAgain?: (() => Promise<AgentLaunch['denials']>) | undefined;
   // The Implementer's session handle its scratch owns for this run (agent-scratch.ts's
   // ownedImplementerSession), for the writing roles; null: none owned, the session starts fresh.
   ownedSession?: string | null | undefined;
@@ -670,13 +674,16 @@ export async function agentLaunchFor(ports: WorkflowPorts, job: Job, role: Agent
   // refusal of their own (user_settings_weaken_sandbox) stops the step with its code, as there; any
   // other failure leaves none, and the launch refuses.
   const checkout = (await ports.settings.resolve?.(job.workspace).catch(() => undefined))?.workCheckout ?? job.worktree;
-  const denials = await pathDenials({ session: 'job', workspace: job.workspace, checkout, worktree: job.worktree, stateDir: config.stateDir, worktreeRoot: config.worktreeRoot })
+  const worktree = job.worktree;
+  const buildDenials = (): Promise<AgentLaunch['denials']> => pathDenials({ session: 'job', workspace: job.workspace, checkout, worktree, stateDir: config.stateDir, worktreeRoot: config.worktreeRoot })
     .then((built) => ({ denyRead: built.sandbox.denyRead, denyWrite: built.sandbox.denyWrite }), (error: unknown) => {
       if (error instanceof FactoryError && error.code === USER_SETTINGS_WEAKEN_SANDBOX) {
         throw error;
       }
       console.error(error);
+      return undefined;
     });
+  const denials = await buildDenials();
   const context: AgentLaunchContext = {
     workspace: job.workspace, ticket: job.ticket, created_at: job.created_at, snapshot_digest: recovery?.snapshot.digest ?? '', step_id: stepId,
     attempt: position?.attempt ?? null, iterations: recovery?.checkpoint?.counters.iterations ?? 0,
@@ -691,7 +698,7 @@ export async function agentLaunchFor(ports: WorkflowPorts, job: Job, role: Agent
       skillSources: [...new Set([...named(Object.values(recorded?.roles ?? {}).flat()), ...(config.reviewSkill === undefined ? [] : [config.reviewSkill]), ports.store.jobs.lastReviewSkillDir(job.workspace, job.ticket)])],
       // The grant as the claim froze it for the approved text (the approval is checked at the claim:
       // the Fix sections the run appends later change the Task's sha256, never the grant).
-      grant: job.workflow_write_grant, denials: denials ?? undefined,
+      grant: job.workflow_write_grant, denials, denialsAgain: buildDenials,
       ...(WRITE_ROLES.includes(role) ? { ownedSession: (await ownedImplementerSession(jobDir, job).catch(() => undefined)) ?? null } : {}),
     },
   };
@@ -705,6 +712,9 @@ export interface GuardedLaunch {
   env: Record<string, string>;
   nonce: string;
   out: string;
+  // The entries its read denials listed (listedEntries of src/sandbox-restart.ts): what a start that
+  // failed on one of them gone since is matched against.
+  listed: readonly string[];
   wrapper(executable: string, binds?: readonly string[]): string[];
   command(executable: string, args: readonly string[]): string[];
   dispose(): Promise<void>;
@@ -750,7 +760,7 @@ export async function prepareGuardedLaunch(launch: AgentLaunch, hidden: readonly
   }
   const nonce = randomBytes(16).toString('hex');
   return {
-    scratch, nonce, out,
+    scratch, nonce, out, listed: listedEntries([...launch.denials!.denyRead, ...hidden]),
     env: vendor === 'claude' ? { CLAUDE_CONFIG_DIR: scratch.config, CLAUDE_CODE_TMPDIR: scratch.tmp, TMPDIR: scratch.tmp } : { CODEX_HOME: scratch.config, TMPDIR: scratch.tmp },
     // binds: the session's own temporary folder (its CLAUDE_CODE_TMPDIR, made by the session), read-write.
     wrapper: (executable, binds = []) => {

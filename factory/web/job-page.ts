@@ -375,8 +375,6 @@ const REMOTE_CONFIRM_TEXT: Readonly<Record<string, string>> = {
   retry: 'it runs the MR preparation again, and pushes again after a failed push.',
   'mr-create': 'it opens the merge request on the Git host, pushing the branch first when it is not pushed yet.',
   'mr-merge': 'it merges the merge request on the Git host.',
-  'merged-archive': 'it marks the job merged and archives it without asking origin.',
-  archive: 'it removes the job\'s worktree and the job leaves the board; the branch and its commits stay.',
 };
 
 // The ticket dialog, made on first use: a title, the action's text, the input and two buttons.

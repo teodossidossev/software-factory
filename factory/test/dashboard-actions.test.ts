@@ -13,7 +13,7 @@ import { join, resolve } from 'node:path';
 import { mock, test } from 'node:test';
 import { socketCommand } from '../src/commands.js';
 import { DASHBOARD_SCRIPTS, MAX_ACTION_BODY_BYTES, startDashboard } from '../src/dashboard.js';
-import { MAX_MR_BODY_BYTES, openWhileUpdating, POST_ROUTES, type PostRoute, type RouteName } from '../src/dashboard-routes.js';
+import { CONFIRM_ACTIONS, MAX_MR_BODY_BYTES, openWhileUpdating, POST_ROUTES, type PostRoute, type RouteName } from '../src/dashboard-routes.js';
 import { FactoryError } from '../src/errors.js';
 import { JobStore } from '../src/jobs.js';
 import type { DashboardQueue } from '../src/dashboard.js';
@@ -61,7 +61,7 @@ const ROUTES: Record<RouteName, { body: unknown; call: unknown[]; refresh?: Post
   retry: { body: {}, call: ['retryMr', 'app', 'T-1'], command: 'retry', confirm: true },
   accept: { body: {}, call: ['acceptGate', 'app', 'T-1'], command: 'accept' },
   settle: { body: { id: 'R1', decision: 'fix', note: 'n' }, call: ['settle', 'app', 'T-1', 'R1', 'fix', 'n'], command: 'settle' },
-  archive: { body: {}, call: ['archiveFinished', 'app', 'T-1'], refresh: 'jobs', confirm: true },
+  archive: { body: {}, call: ['archiveFinished', 'app', 'T-1'], refresh: 'jobs' },
   'mr-create': { body: {}, call: ['createMergeRequest', 'app', 'T-1'], command: 'mr-create', confirm: true },
   'mr-merge': { body: {}, call: ['mergeMergeRequest', 'app', 'T-1'], command: 'mr-merge', confirm: true },
   'mr-status': { body: {}, call: ['mergeRequestStatus', 'app', 'T-1'], refresh: 'job', command: 'mr-status' },
@@ -71,7 +71,7 @@ const ROUTES: Record<RouteName, { body: unknown; call: unknown[]; refresh?: Post
   handover: { body: {}, call: ['handover', 'app', 'T-1'], command: 'handover' },
   takeback: { body: {}, call: ['takeback', 'app', 'T-1'], command: 'takeback' },
   'handed-done': { body: {}, call: ['handedDone', 'app', 'T-1'], command: 'handed-done' },
-  'merged-archive': { body: {}, call: ['markMerged', 'app', 'T-1'], refresh: 'jobs', command: 'handed-done', confirm: true },
+  'merged-archive': { body: {}, call: ['markMerged', 'app', 'T-1'], refresh: 'jobs', command: 'handed-done' },
   'mr-save': { body: { title: 't', body: 'b', branch: 'T-1-x' }, call: ['saveMr', 'app', 'T-1', { title: 't', body: 'b', branch: 'T-1-x' }], refresh: 'job' },
   'mr-reset': { body: {}, call: ['resetMr', 'app', 'T-1'], refresh: 'job' },
   'queue-add': { body: { workspace: 'app', ticket: 'T-5', at: 2 }, call: ['add', 'app', 'T-5', 2], refresh: 'setup', command: 'queue-add' },
@@ -105,7 +105,8 @@ test('POST_ROUTES (SF-139): every route as before: its kind, what the pages get 
     }
   }
   assert.deepEqual(ROUTE_NAMES.filter((name) => openWhileUpdating(POST_ROUTES[name])), ['mr-status', 'pause']);
-  assert.deepEqual(ROUTE_NAMES.filter((name) => POST_ROUTES[name].confirm === true), ['approve', 'retry', 'archive', 'mr-create', 'mr-merge', 'merged-archive']);
+  // The confirm routes (SF-443): only those that can write to the Git host.
+  assert.deepEqual(CONFIRM_ACTIONS, ['approve', 'retry', 'mr-create', 'mr-merge']);
 });
 
 test('dashboard actions (SF-139): every route of POST_ROUTES answers as before: POST only, its body strictly, its one call with the arguments, the result passed through', async () => {
@@ -799,7 +800,7 @@ test('dashboard retry (SF-087): POST only, the action checks, Execution.retryMr 
   });
 });
 
-test('dashboard confirm (SF-126): on the remote port the confirm routes of POST_ROUTES (approve, retry, archive, mr-create, mr-merge and merged-archive) need "confirm" equal to the ticket, else 409 confirm_required and nothing runs; locally they run without it; the other job routes need none', async () => {
+test('dashboard confirm (SF-126, SF-443): on the remote port the confirm routes of POST_ROUTES (approve, retry, mr-create and mr-merge) need "confirm" equal to the ticket, else 409 confirm_required and nothing runs; locally they run without it; Archive and Merged — archive take an omitted or any string "confirm" on both ports; the other job routes need none', async () => {
   const remoteOrigin = 'https://pc.tail1234.ts.net';
   const store = await fixture('dash-act-confirm');
   const fake = fakeActions();
@@ -809,7 +810,7 @@ test('dashboard confirm (SF-126): on the remote port the confirm routes of POST_
     const remote = new URL(`http://127.0.0.1:${dashboard.remotePort}/d/${token}/`);
     const headers = { origin: remoteOrigin, 'tailscale-user-login': 'alice@github' };
     const remoteAct = (action: string, body: unknown): Promise<Reply> => act(remote, `api/jobs/app/T-1/${action}`, body, { host: 'pc.tail1234.ts.net', headers });
-    const methods: Record<string, string> = { approve: 'approve', retry: 'retryMr', archive: 'archiveFinished', 'mr-create': 'createMergeRequest', 'mr-merge': 'mergeMergeRequest', 'merged-archive': 'markMerged' };
+    const methods: Record<string, string> = { approve: 'approve', retry: 'retryMr', 'mr-create': 'createMergeRequest', 'mr-merge': 'mergeMergeRequest' };
     const confirmRoutes = JOB_ROUTES.filter((name) => POST_ROUTES[name].confirm === true);
     assert.deepEqual(confirmRoutes, Object.keys(methods));
     for (const action of confirmRoutes) {
@@ -835,7 +836,27 @@ test('dashboard confirm (SF-126): on the remote port the confirm routes of POST_
     }
     // approve keeps as_is beside confirm.
     assert.equal((await remoteAct('approve', { as_is: true, confirm: 'T-1' })).status, 200);
-    // The other job routes need no confirm on the remote port (none of them pushes, merges or marks a job done).
+    // SF-443: Archive and Merged — archive write nothing to the Git host: on either port they take
+    // no confirm or any string (an older page sends the ticket), one call each; another type or an
+    // extra key is invalid_body and nothing runs.
+    const localAct = (action: string, body: unknown): Promise<Reply> => act(dashboard.url, `api/jobs/app/T-1/${action}`, body);
+    const archives: Record<string, string> = { archive: 'archiveFinished', 'merged-archive': 'markMerged' };
+    for (const [action, method] of Object.entries(archives)) {
+      for (const [port, send] of [['remote', remoteAct], ['local', localAct]] as const) {
+        for (const body of [{}, { confirm: 'T-1' }, { confirm: 'T-0' }, { confirm: '' }]) {
+          fake.calls.length = 0;
+          const reply = await send(action, body);
+          assert.equal(reply.status, 200, `${action} ${port} ${JSON.stringify(body)}`);
+          assert.deepEqual(fake.calls, [[method, 'app', 'T-1']], `${action} ${port} ${JSON.stringify(body)}`);
+        }
+        fake.calls.length = 0;
+        for (const body of [{ confirm: 1 }, { confirm: 'T-1', extra: 1 }]) {
+          assert.deepEqual(error(await send(action, body)), { status: 400, code: 'invalid_body' }, `${action} ${port} ${JSON.stringify(body)}`);
+        }
+        assert.deepEqual(fake.calls, [], `${action} ${port}`);
+      }
+    }
+    // The other job routes need no confirm on the remote port (none of them pushes or merges).
     for (const action of JOB_ROUTES.filter((name) => POST_ROUTES[name].confirm !== true)) {
       fake.calls.length = 0;
       assert.equal((await remoteAct(action, ROUTES[action].body)).status, 200, action);

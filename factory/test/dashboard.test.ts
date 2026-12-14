@@ -2160,9 +2160,11 @@ test('dashboard (SF-126): the remote cookie is __Host- and Secure; api/jobs says
     // SF-139: the job's detail names the actions that ask for the ticket from another device, the
     // confirm routes of POST_ROUTES, on both ports alike.
     const confirmActions = (Object.keys(POST_ROUTES) as RouteName[]).filter((name) => POST_ROUTES[name].confirm === true);
-    assert.deepEqual(confirmActions, ['approve', 'retry', 'archive', 'mr-create', 'mr-merge', 'merged-archive']);
-    assert.deepEqual(JSON.parse((await fetchRaw(new URL('api/jobs/app/T-1', remote), { host: 'pc.tail1234.ts.net', headers: LOGIN })).body).confirm_actions, confirmActions);
-    assert.deepEqual(JSON.parse((await fetchRaw(new URL('api/jobs/app/T-1', base))).body).confirm_actions, confirmActions);
+    // SF-443: the four that can write to the Git host; Archive and Merged — archive are not among them.
+    const hostActions = ['approve', 'retry', 'mr-create', 'mr-merge'];
+    assert.deepEqual(confirmActions, hostActions);
+    assert.deepEqual(JSON.parse((await fetchRaw(new URL('api/jobs/app/T-1', remote), { host: 'pc.tail1234.ts.net', headers: LOGIN })).body).confirm_actions, hostActions);
+    assert.deepEqual(JSON.parse((await fetchRaw(new URL('api/jobs/app/T-1', base))).body).confirm_actions, hostActions);
 
     // The local port as before SF-118: the Tailscale Host and Origin are a 403; Tailscale-User-*
     // changes nothing (no login is needed, a listed one opens nothing more).

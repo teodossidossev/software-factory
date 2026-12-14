@@ -3,7 +3,7 @@
 // reviewer's output, redacted in its free-text fields only.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { Redactor, scrubCredentials, WITHHELD } from '../src/redact.js';
+import { Redactor, scrubCredentials, WITHHELD, WITHHELD_LINE } from '../src/redact.js';
 
 const WORKTREE = '/work/tree';
 const ENV = {
@@ -443,4 +443,30 @@ test('the path of a credentials file is matched once along a long line without s
     assert.equal(text.text(line), line);
   }
   assert.ok(Date.now() - started < 2000);
+});
+
+test('withheldLines: the lines withholds withholds one by one, each line\'s decision withholds\' own; an environment dump is withheld whole (undefined)', () => {
+  const text = [
+    '✔ refuses ~/.codex/auth.json', 'plain line', `cat ${ENV.HOME}/.ssh/id_rsa`, `${WORKTREE}/src/a.ts`, '$HOME/.local/state/sf', '${CODEX_HOME}/config.toml',
+    `${ENV.HOME}/.config/x and ${WORKTREE}/.git`, '~/.ssh', '', `${WORKTREE}/../.ssh/x`, 'ALPHA=1', `${ENV.HOME}/notes.txt`, 'last line ~/.npmrc/x',
+  ].join('\n');
+  const lines = text.split('\n');
+  const withheld = redactor().withheldLines(text)!;
+  assert.deepEqual([...withheld].sort((a, b) => a - b), lines.flatMap((line, index) => (redactor().withholds(line) ? [index] : [])));
+  for (const [index, line] of lines.entries()) {
+    assert.equal(withheld.has(index), redactor().withholds(line), JSON.stringify(line));
+  }
+  assert.deepEqual([...withheld].sort((a, b) => a - b), [0, 2, 4, 5, 6, 12]);
+  // Three lines in the shape of an environment dump: the whole text, never line by line.
+  assert.equal(redactor().withheldLines(`${text}\nBETA=2\nexport GAMMA=3`), undefined);
+  assert.equal(redactor().withholds('ALPHA=1'), false);
+  // maskedLog: those lines replaced, the rest redacted; nothing to replace keeps freeText's text.
+  assert.deepEqual(redactor().maskedLog(`~/.ssh/config\nkey ${ENV.OPENAI_API_KEY}`), { text: `${WITHHELD_LINE}\nkey [redacted]`, withheld: 1, at: [0] });
+  assert.deepEqual(redactor().maskedLog(`key ${ENV.OPENAI_API_KEY}`), { text: 'key [redacted]', withheld: 0, at: [] });
+  // at: where each replaced line starts in the redacted text, after the replacements before it
+  // moved it; a line of the output that reads as the marker is not one of them.
+  const moved = redactor().maskedLog(`key ${ENV.OPENAI_API_KEY}\n${WITHHELD_LINE}\n~/.ssh/config\nok ~/.codex/x`)!;
+  assert.equal(moved.text, `key [redacted]\n${WITHHELD_LINE}\n${WITHHELD_LINE}\n${WITHHELD_LINE}`);
+  assert.deepEqual([moved.withheld, moved.at], [2, [15 + WITHHELD_LINE.length + 1, 15 + 2 * (WITHHELD_LINE.length + 1)]]);
+  assert.equal(redactor().maskedLog(`~/.ssh/config\nALPHA=1\nBETA=2\nGAMMA=3`), undefined);
 });

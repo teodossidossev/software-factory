@@ -69,7 +69,7 @@ import { type DeliveryAttempt } from './delivery-effects.js';
 import { gateSkipped } from './shared.js';
 import { type ClassicPair, jobEngine, runEngine, workflowStop } from './workflow-dispatch.js';
 import { contextOf, pinClassic, RECOVERY_INVALID, stopInvalidRecovery, validateRecovery, type WorkflowPorts } from './workflow-dispatch-recovery.js';
-import { carryProvedChecks, checkCommandEvidence, readCommandCheck } from './workflow-command-adapters.js';
+import { carryProvedChecks, continuedFrom, FLOOR_UNMET, floorRetryTarget, readFloor, requiredChecks, retriedOf } from './workflow-command-adapters.js';
 import { discoverResult, journalPublishes, reconcileAtGate, roundJoin, stepHandler } from './workflow-dispatch-adapters.js';
 import { decisionRequestFor } from './workflow-decisions.js';
 import { ownedImplementerSession } from '../agent-scratch.js';
@@ -546,8 +546,8 @@ export class WorkflowSteps {
       // No test command: the required tests check is unavailable, never met (as #follow settles it).
       return this.gate(job, 'tests', { status: 'needs_human', unpublished: true }, { classic: { code: 'tests_unavailable', message: NO_TEST_COMMAND } });
     }
-    const before = record.decision.source.attempt === null ? undefined : checkpoint.joins?.[record.decision.source.attempt];
-    const retried = record.action === 'retry' ? (record.original_stop.code === 'e2e_unavailable' ? 'e2e' : 'tests') : undefined;
+    const before = continuedFrom(checkpoint, record, attempt!);
+    const retried = retriedOf(record);
     const workspace = await this.#ports.settings.resolve?.(job.workspace).catch(() => undefined);
     const current = await carryProvedChecks(this.#ports.store.jobs, job, workspace, store, checkpoint, attempt!, before, (childId) => handlerOf(workflow, childId), retried);
     const now = current.joins![attempt!]!;
@@ -711,26 +711,22 @@ export class WorkflowSteps {
   // met by a pass of its own run, a pass reused on the same tree and command, or the user's Accept over
   // a proved failure (readCommandCheck), and each citing a readable evidence file of its own
   // (checkCommandEvidence); needs_human otherwise, with what is missing.
+  // The stop's message names only the commands it takes: Retry where floorRetryTarget finds a check
+  // to run again (floorRetry takes it then); else the Implementer told what to do.
   async #evidence(job: Job, workflow: EffectiveWorkflow): Promise<StepOutcome & { classic?: ClassicPair }> {
-    const { jobs } = this.#ports.store;
     const recovery = await validateRecovery(this.#ports, job);
-    const required = recovery.snapshot.payload.required_check_ids.filter((check): check is string => typeof check === 'string' && ['tests', 'e2e'].includes(handlerOf(workflow, check) ?? ''));
+    const payload = recovery.snapshot.payload;
     const workspace = await this.#ports.settings.resolve?.(job.workspace).catch(() => undefined);
-    const tree = (await jobs.readMeta(job.workspace, job.ticket, job.iteration).catch(() => undefined))?.commit_tree;
-    const checks = await Promise.all(required.map((check) => {
-      const kind = handlerOf(workflow, check) === 'e2e' ? 'e2e' as const : 'tests' as const;
-      return readCommandCheck(jobs, job, kind, tree, kind === 'e2e' ? workspace?.e2eCommand : workspace?.testCommand, 'bypass');
-    }));
-    const unmet = checks.map((check, index) => (check.floorEligible ? undefined : `${required[index]}: ${check.reason ?? check.disposition}`)).filter((each) => each !== undefined);
-    const evidence = unmet.length === 0 && checks.length > 0 ? await checkCommandEvidence(jobs, job, checks) : undefined;
-    if (unmet.length > 0 || (evidence !== undefined && evidence.status !== 'pass')) {
-      // Each required check without readable evidence of its own is named (an empty test log counts
-      // for the tests, never for the e2e specs).
-      const gaps = evidence?.status === 'needs_human' ? evidence.missing.map((index) => `${required[index]}: no readable evidence`) : [];
-      const missing = unmet.length > 0 ? unmet.join('; ') : gaps.length > 0 ? gaps.join('; ') : 'no readable evidence';
-      return { status: 'needs_human', classic: { code: 'workflow_floor_unmet', message: `The quality floor is not met before the commit (${missing}). Run the checks again with sf retry, or tell the Implementer what to do.` } };
+    const floor = await readFloor(this.#ports.store.jobs, job, requiredChecks(payload, (stepId) => handlerOf(workflow, stepId)), workspace);
+    if (floor.met) {
+      return { status: 'pass' };
     }
-    return { status: 'pass' };
+    // Each required check without readable evidence of its own is named (an empty test log counts
+    // for the tests, never for the e2e specs).
+    const missing = floor.unmet.length > 0 ? floor.unmet.join('; ') : floor.noEvidence.map(({ id }) => `${id}: no readable evidence`).join('; ');
+    const retryable = recovery.checkpoint !== undefined && typeof floorRetryTarget(payload, recovery.checkpoint, floor, (stepId) => handlerOf(workflow, stepId)) !== 'string';
+    const next = retryable ?'Run the checks again with sf retry, or abort the job.' : 'Tell the Implementer what to do, or abort the job.';
+    return { status: 'needs_human', classic: { code: FLOOR_UNMET, message: `The quality floor is not met before the commit (${missing}). ${next}` } };
   }
 
   // An applied decision whose publication was cut off, followed again: a stop published, else the

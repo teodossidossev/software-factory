@@ -461,8 +461,11 @@ export function evaluateSequential(workflow: EffectiveWorkflow, position: Workfl
 // The user's command at the position (the file's header): the decision of the first command edge of
 // it from the position's node whose source result (context.results, the current attempt's only) has
 // the edge's status and whose when holds; fallback for every miss (no transition reads its fact, no
-// current result, no edge matches), which the caller hands to the classic command.
-export function evaluateCommand(workflow: EffectiveWorkflow, position: WorkflowPosition, kind: CommandKind, context: WorkflowContext): CommandEvaluation {
+// current result, no edge matches), which the caller hands to the classic command. from: a result
+// of an earlier node the stop at the position stands for (the quality floor's stop, for MR
+// preparation's checks): the command edges of that node are matched on it instead, the decision's
+// source still the position.
+export function evaluateCommand(workflow: EffectiveWorkflow, position: WorkflowPosition, kind: CommandKind, context: WorkflowContext, from?: WorkflowResult): CommandEvaluation {
   if (!Object.hasOwn(COMMAND_FACTS, kind)) {
     throw new Error(`The command ${JSON.stringify(kind)} is not one a workflow routes.`);
   }
@@ -476,15 +479,16 @@ export function evaluateCommand(workflow: EffectiveWorkflow, position: WorkflowP
   }
   facts[COMMAND_FACTS[kind]] = true;
   const stored = own(context.results, position.stepId);
-  const current = stored !== undefined && position.attempt !== null && stored.attempt === position.attempt ? stored : undefined;
-  if (current === undefined) {
+  const atPosition = stored !== undefined && position.attempt !== null && stored.attempt === position.attempt ? stored : undefined;
+  if (atPosition === undefined) {
     return { kind: 'fallback' };
   }
+  const current = from ?? atPosition;
   const router = new WorkflowRouter(workflow, position, { ...context, facts }, { facts, results: context.results }, current.findings, undefined, true);
-  const here = router.placed(position.stepId);
+  const here = router.placed(current.stepId);
   const candidates: EdgeCandidate[] = [];
   for (const [edgeIndex, transition] of transitions.entries()) {
-    if (transition.from.node === position.stepId && isCommandEdge(transition, kind)) {
+    if (transition.from.node === current.stepId && isCommandEdge(transition, kind)) {
       candidates.push({ transition, edgeIndex, from: here, result: current });
     }
   }

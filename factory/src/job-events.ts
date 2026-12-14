@@ -126,7 +126,8 @@ export type EventRecord = { ts: string; iteration: number } & (
   // the settlement's own time (the entry's settled.at); id and decision only for a Settle.
   // question_stop, only on a Say: the Say answered the Implementer's question, the stop's state
   // change (to needs_human with implementer_question) at its time and iteration, as the job held it.
-  | { type: 'user_action'; action: 'say' | 'settle'; id?: string; decision?: Decision; question_stop?: { ts: string; iteration: number } }
+  // offer_id, only on a batch's one Settle (src/stop-findings.ts): the offer it settled, without id or decision.
+  | { type: 'user_action'; action: 'say' | 'settle'; id?: string; decision?: Decision; question_stop?: { ts: string; iteration: number }; offer_id?: string }
 );
 
 // The bound of one reviewer event or message in events.jsonl, in bytes of its JSON.

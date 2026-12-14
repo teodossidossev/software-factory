@@ -61,6 +61,14 @@ const EMPTY = { shape: '{}', body: z.strictObject({}) };
 // record's MAX_COMMENTS).
 const LAST_REVIEW_SHAPE = '{"iteration": number, "ids": string[]}';
 const LAST_REVIEW_BODY = z.strictObject({ iteration: z.number().int().min(1), ids: z.array(z.string()).max(MAX_COMMENTS) });
+// Send names every comment the page showed too: the ones not chosen are dismissed with it.
+const LAST_REVIEW_SEND_BODY = z.strictObject({ iteration: z.number().int().min(1), ids: z.array(z.string()).max(MAX_COMMENTS), shown_ids: z.array(z.string()).max(MAX_COMMENTS) });
+// sf settle's one ledger entry, or the stop card's batch (src/stop-findings.ts): the offer the page
+// showed, the findings ticked and the note for them.
+const SETTLE_BODY = z.union([
+  z.strictObject({ id: z.string(), decision: z.enum(DECISIONS), note: z.string().optional() }),
+  z.strictObject({ offer_id: z.string(), selected_ids: z.array(z.string()), note: z.string().optional() }),
+]);
 // The routes that can push or merge, Merged — archive and Archive take the ticket beside their
 // other keys; the local port ignores it.
 const CONFIRM = { confirm: z.string().optional() };
@@ -97,8 +105,8 @@ export const POST_ROUTES = {
   // chosen comments (their ids, at the iteration the page showed) to say, as the User's own
   // message; Dismiss records them dismissed.
   'last-review-send': job({
-    shape: LAST_REVIEW_SHAPE, body: LAST_REVIEW_BODY, refresh: 'job',
-    call: (actions, _queue, [w, t], body) => actions.sendLastReview(w, t, body.iteration, body.ids),
+    shape: '{"iteration": number, "ids": string[], "shown_ids": string[]}', body: LAST_REVIEW_SEND_BODY, refresh: 'job',
+    call: (actions, _queue, [w, t], body) => actions.sendLastReview(w, t, body.iteration, body.ids, body.shown_ids),
   }),
   'last-review-dismiss': job({
     shape: LAST_REVIEW_SHAPE, body: LAST_REVIEW_BODY, refresh: 'job',
@@ -116,11 +124,12 @@ export const POST_ROUTES = {
   // the ledger's, the Fix round limit), with the checks of acceptGateInRunner.
   accept: job({ ...EMPTY, command: 'accept', call: (actions, _queue, [w, t]) => actions.acceptGate(w, t) }),
   // sf settle: the Execution refuses any state but needs_human, and any entry but an
-  // escalated or contested one.
+  // escalated or contested one; a batch, any offer but the stop's current one (invalid_state).
   settle: job({
-    shape: '{"id": string, "decision": "accept" | "fix", "note"?: string}',
-    body: z.strictObject({ id: z.string(), decision: z.enum(DECISIONS), note: z.string().optional() }), command: 'settle',
-    call: (actions, _queue, [w, t], body) => actions.settle(w, t, body.id, body.decision, body.note ?? ''),
+    shape: '{"id": string, "decision": "accept" | "fix", "note"?: string} | {"offer_id": string, "selected_ids": string[], "note"?: string}',
+    body: SETTLE_BODY, command: 'settle',
+    call: (actions, _queue, [w, t], body) => ('offer_id' in body ? actions.settle(w, t, { offer_id: body.offer_id, selected_ids: body.selected_ids, ...(body.note === undefined ? {} : { note: body.note }) })
+      : actions.settle(w, t, body.id, body.decision, body.note ?? '')),
   }),
   // The Archive of a Done card or job page: a finished job leaves the board as with sf reset (the
   // history is archived, a kept worktree removed, the branch and its commits untouched), and its Task

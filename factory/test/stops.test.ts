@@ -8,7 +8,7 @@ import { GATE_OVERRIDE_CODES, LEDGER_ACCEPT_CODES, MR_RETRY_CODES } from '../src
 import { type Job, JobStore, type ReviewRecord } from '../src/jobs.js';
 import type { LedgerEntry } from '../src/ledger.js';
 import { FactoryError } from '../src/errors.js';
-import { ACTION_IDS, canonicalStop, checkNoPendingDecision, pendingDecisionMessage, codesWith, codesWithAction, type JobFacts, jobActions, NO_FACTS, settleCodes, settleEntries, STOP_CODES, stopFields, STOPS } from '../src/stops.js';
+import { ACTION_IDS, canonicalStop, checkNoPendingDecision, pendingDecisionMessage, codesWith, codesWithAction, fixCodes, type JobFacts, jobActions, NO_FACTS, settleCodes, settleEntries, settles, STOP_CODES, stopFields, STOPS } from '../src/stops.js';
 import { call, newEnv, newRepo, putTask, reviewScript, runCli, script, serve, stop, waitFor } from './support/harness.js';
 
 const NOW = new Date('2026-11-07T10:00:00.000Z');
@@ -247,12 +247,12 @@ test('availability: every action has an entry, \'\' or its one-line reason, as t
     assert.equal(reason(job(state), 'mr-status'), 'no merge request yet.', state);
   }
   assert.equal(reason(job('aborted', { mr: { host: 'github', number: 3, url: 'u', state: 'open' } }), 'mr-status'), '');
-  // settle: '' at a stop whose row is settled in, a reason everywhere else.
-  for (const code of ['escalated', 'review_disputed', 'review_churn']) {
+  // settle: '' at a stop whose row is settled in, one entry at a time or in one batch, a reason everywhere else.
+  for (const code of ['escalated', 'review_disputed', 'review_churn', 'gate_rounds', 'gate_budget', 'iteration_limit']) {
     assert.equal(reason(stopped(code), 'settle'), '', code);
   }
-  for (const subject of [stopped('gate_rounds'), job('working'), job('ready_for_human_review')]) {
-    assert.equal(reason(subject, 'settle'), 'only while a stop waits for you to settle ledger findings (escalated, review_churn, review_disputed).');
+  for (const subject of [stopped('gate_failed'), stopped('tests_failed'), job('working'), job('ready_for_human_review')]) {
+    assert.equal(reason(subject, 'settle'), 'only while a stop waits for you to settle findings (escalated, gate_rounds, gate_budget, review_churn, review_disputed, iteration_limit).');
   }
   // SF-313-2: a quick fix by the state alone; a ready job without the commit to measure from is
   // left to the action (quick_fix_unavailable).
@@ -267,6 +267,13 @@ test('availability: every action has an entry, \'\' or its one-line reason, as t
 test('the derived lists: settleCodes, codesWith and the Execution\'s constants are the table\'s, as the hand-kept lists were', () => {
   assert.deepEqual(settleCodes({ resumes: true }), ['escalated', 'review_disputed']);
   assert.deepEqual(settleCodes({ resumes: false }), ['review_churn']);
+  // The batch Fix rows; a churn stop is settled one entry at a time and only recorded.
+  assert.deepEqual(fixCodes(), ['escalated', 'gate_rounds', 'gate_budget', 'review_disputed', 'iteration_limit']);
+  for (const code of STOP_CODES) {
+    assert.equal(settles(stopped(code), NOW, true), fixCodes().includes(code), code);
+    assert.equal(settles(stopped(code), NOW, false), STOPS[code].settle !== null, code);
+  }
+  assert.equal(settles(job('working'), NOW, true), false);
   assert.deepEqual(GATE_OVERRIDE_CODES, ['gate_rounds', 'gate_budget', 'gate_failed']);
   assert.deepEqual(LEDGER_ACCEPT_CODES, ['review_churn', 'review_disputed']);
   assert.deepEqual(codesWith('ledger'), ['review_churn', 'review_disputed']);

@@ -4,12 +4,14 @@
 // time of the state change it made (its decision row's, which matches it to a legacy count of that
 // change) or, in the same state, now, linked to the Implementer's question it answered
 // (question_stop); and a Settle once the ledger holds it, with the entry's id and
-// decision at the settlement's own time (its settled.at, which matches it to the ledger). Never
+// decision at the settlement's own time (its settled.at, which matches it to the ledger), or for a
+// batch of a stop's findings one Settle with the batch's offer instead of the entries' ids, once
+// across the batch's recovery (recordBatchSettles). Never
 // throws: a failed append is logged as one fixed line with the job's identity, the action it records
 // goes on, and the job's USER_ACTION_GAP_FILE is created so the Goals page counts its actions as
 // partial (a second fixed line when even that fails).
 import { constants } from 'node:fs';
-import { open } from 'node:fs/promises';
+import { open, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { type Job, type JobStore, now } from './jobs.js';
 import type { LedgerEntry } from './ledger.js';
@@ -70,4 +72,59 @@ export function recordSettle(jobs: Appender, workspace: string, ticket: string, 
     return Promise.resolve();
   }
   return append(jobs, workspace, ticket, 'settle', settled.at, () => jobs.appendEvent(workspace, ticket, { ts: settled.at, iteration, type: 'user_action', action: 'settle', id, decision: settled.decision }));
+}
+
+// The offers whose one Settle the job's log holds (user_action settle with offer_id).
+function recordedOffers(text: string): Set<string> {
+  const offers = new Set<string>();
+  for (const line of text.split('\n')) {
+    if (!line.includes('"offer_id"')) {
+      continue;
+    }
+    try {
+      const record: unknown = JSON.parse(line);
+      if (typeof record === 'object' && record !== null && 'type' in record && record.type === 'user_action' && 'action' in record && record.action === 'settle' && 'offer_id' in record && typeof record.offer_id === 'string') {
+        offers.add(record.offer_id);
+      }
+    } catch { // a torn line records nothing
+    }
+  }
+  return offers;
+}
+
+// The one Settle of each batch (src/stop-findings.ts) ledger (the ledger as written) holds whose
+// Settle the job's log does not hold yet, at its settlement's time (its entries share that time and
+// offer, settled.batch, so the Goals page counts them as this one Settle), with the offer it settled.
+// Derived from the written ledger, so a batch whose runner ended after its ledger or staged Fix was
+// written and before its Settle is recorded once when the batch, the Fix or the going on is picked
+// up again, and never twice. Only under the job's lock. A log that cannot be read records nothing
+// (a second Settle would count twice): the gap is logged and marked as for a failed append.
+export async function recordBatchSettles(jobs: Appender & Pick<JobStore, 'eventsPath'>, workspace: string, ticket: string, iteration: number, ledger: readonly LedgerEntry[]): Promise<void> {
+  const batches = new Map<string, string>();
+  for (const entry of ledger) {
+    const offer = entry.settled?.batch?.offer_id;
+    if (offer !== undefined && !batches.has(offer)) {
+      batches.set(offer, entry.settled!.at);
+    }
+  }
+  if (batches.size === 0) {
+    return;
+  }
+  let recorded: Set<string>;
+  try {
+    recorded = recordedOffers(await readFile(jobs.eventsPath(workspace, ticket), 'utf8'));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+      for (const at of batches.values()) {
+        await append(jobs, workspace, ticket, 'settle', at, () => Promise.reject(error));
+      }
+      return;
+    }
+    recorded = new Set();
+  }
+  for (const [offerId, at] of batches) {
+    if (!recorded.has(offerId)) {
+      await append(jobs, workspace, ticket, 'settle', at, () => jobs.appendEvent(workspace, ticket, { ts: at, iteration, type: 'user_action', action: 'settle', offer_id: offerId }));
+    }
+  }
 }

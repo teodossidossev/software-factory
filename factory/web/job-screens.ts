@@ -1853,70 +1853,90 @@ function suggestionItems(suggestions: readonly SuggestionLike[], it: unknown): H
   return list;
 }
 
-// The note typed on a ledger entry, per job: ledger ids (R1, R2, …) start again in every job.
-const noteKey = (id: string | undefined): string => `${state.key}/${id}`;
+// What became of an earlier stop (entry): the state the job went on to, and the findings the user
+// fixed or accepted there (the ledger's settlements between the stop and the next state change).
+function stopOutcome(entry: StateEntry, detail: JobDetail | null): string {
+  const entries = shownEntries();
+  const next = entries.slice(entries.indexOf(entry) + 1).find((later): later is StateEntry => later.t === 'state');
+  const until = next?.ts ?? '￿';
+  const settled = (detail?.ledger ?? []).filter((item) => item.settled !== null && item.settled !== undefined && item.settled.at >= String(entry.ts) && item.settled.at <= until);
+  const ids = (decision: 'accept' | 'fix'): string[] => settled.filter((item) => item.settled?.decision === decision).map((item) => item.id);
+  return [next === undefined ? '' : `Then: ${STATE_TEXT(next)}.`, ids('fix').length > 0 ? `You had ${ids('fix').join(', ')} fixed.` : '',
+    ids('accept').length > 0 ? `Accepted risks: ${ids('accept').join(', ')}.` : ''].filter((part) => part !== '').join(' ');
+}
 
-// One ledger entry of a stop: the id, severity, path and problem, what the Implementer said, a
-// dispute's reason, and, when the server offers it to settle (offered: one of settle_ids),
-// Accept risk / Must fix with a note; a settled one its decision. compact: the problem's first line.
-function ledgerFinding(entry: LedgerEntry, busy: string, offered: boolean, compact = false): HTMLElement {
-  const node = el('li', compact ? 'finding compact' : 'finding');
-  node.dataset.id = entry.id;
-  node.append(el('span', 'fid', entry.id), severityTag(entry.severity), pathLink(entry.path, entry.iteration > 0 ? entry.iteration : null));
+const REVIEWER_NAMES: Readonly<Record<string, string>> = { claude: 'Claude', codex: 'Codex', user: 'You' };
+
+// One finding of a stop card (web/composer.ts stopCard): its tick (ticked; null: none), severity,
+// reviewers, path, problem, expected change, the Implementer's question and a reviewer's dispute;
+// with settleOff (null: none) Accept risk and Must fix, off for that reason.
+function cardFinding(finding: StopFindings['findings'][number], it: number, ticked: boolean | null, settleOff: string | null): HTMLElement {
+  const node = el('li', 'sf-finding');
+  node.dataset.id = finding.id;
+  const box = Object.assign(el('input'), { type: 'checkbox', checked: ticked === true });
+  box.dataset.sfpick = finding.id;
+  box.setAttribute('aria-label', `Fix ${finding.id}`);
+  const head = el('div', 'sf-head');
+  head.append(severityTag(finding.severity), el('span', 'sf-who', `${finding.reviewers.map((who) => REVIEWER_NAMES[who] ?? who).join(' and ')} ·`), pathLink(finding.path, it));
   const problem = el('div', 'problem');
-  problem.append(...prose(compact ? firstLine(entry.problem) : entry.problem));
-  node.append(problem);
-  if (compact) {
-    // The full texts are under the stop's Details.
-  } else if (entry.status === 'escalated') {
-    node.append(el('div', 'expected', `The Implementer asks: ${entry.response}`));
-  } else if (entry.status === 'contested' || (entry.dispute !== null && entry.dispute !== undefined)) {
-    node.append(el('div', 'expected', `The Implementer contests it: ${entry.response}`), el('div', 'expected', `Evidence: ${entry.evidence || 'none given'}`));
-    if (entry.dispute !== null && entry.dispute !== undefined) {
-      node.append(el('div', 'expected', `${entry.dispute.reviewer === 'codex' ? 'Codex' : 'Claude'} reopens it: ${entry.dispute.reason}`));
-    }
-  } else {
-    node.append(el('div', 'expected', `Expected: ${entry.expected}`));
+  problem.append(...prose(finding.problem));
+  const body = el('div', 'sf-body');
+  body.append(head, problem, el('div', 'expected', `Expected: ${finding.expected}`),
+    ...(finding.question === null ? [] : [el('div', 'sf-ask', `The Implementer asks: ${finding.question}`)]),
+    ...(finding.dispute === null ? [] : [el('div', 'sf-ask', `${REVIEWER_NAMES[finding.dispute.reviewer] ?? finding.dispute.reviewer} reopens it: ${finding.dispute.reason}`)]));
+  if (settleOff !== null) {
+    const decide = el('div', 'decide');
+    decide.append(...(['accept', 'fix'] as const).map((decision) => offButton(button('btn small', SETTLE_LABELS[decision], { settle: `${finding.id}:${decision}` }), settleOff)));
+    body.append(decide);
   }
-  const decide = el('div', 'decide');
-  if (entry.settled !== null && entry.settled !== undefined) {
-    decide.append(el('span', 'decided', entry.settled.decision === 'accept' ? 'Accepted risk' : SETTLE_LABELS.fix), ...(entry.settled.note ? [el('span', 'muted', entry.settled.note)] : []));
-  } else if (offered) {
-    const note = el('input', 'note');
-    Object.assign(note, { type: 'text', placeholder: 'Note (optional)', value: state.notes.get(noteKey(entry.id)) ?? '' });
-    note.dataset.note = entry.id;
-    note.setAttribute('aria-label', `Note on ${entry.id}`);
-    decide.append(note);
-    for (const decision of ['accept', 'fix'] as const) {
-      const choice = button('btn small', SETTLE_LABELS[decision], { settle: `${entry.id}:${decision}` });
-      choice.disabled = busy !== '';
-      if (busy !== '') {
-        choice.setAttribute('title', busy);
-      }
-      decide.append(choice);
-    }
-  } else {
-    return node;
-  }
-  node.append(decide);
+  node.append(...(ticked === null ? [] : [box]), body);
   return node;
 }
 
-// The ledger entries of a ledger stop: those to settle (the detail's settle_ids), the open
-// ones of a churn stop, and the ones settled since the stop (with their decision), in ledger order.
-function stopLedger(detail: JobDetail, code: string, since: string | null): LedgerEntry[] {
-  const settleIds = new Set(Array.isArray(detail.settle_ids) ? detail.settle_ids : []);
-  const keep = new Set([...(detail.ledger ?? []).filter((entry) => settleIds.has(entry.id)), ...(code === 'review_churn' ? ledgerOpen(detail) : [])]);
-  return (detail.ledger ?? []).filter((entry) => keep.has(entry) || (entry.settled !== null && entry.settled !== undefined && typeof since === 'string' && entry.settled.at >= since));
+// A button off with its reason as its title, or on.
+const offButton = (node: HTMLButtonElement, reason: string): HTMLButtonElement => (lastReviewOff(node, reason), node);
+
+// The stop card's field typed in: its draft, and its Send follows it in place.
+function cardInput(text: string): void {
+  const offer = cardOffer();
+  const job = shownDetail()?.job ?? null;
+  const send = $('sf-send');
+  if (offer !== null && job !== null) {
+    cardState(offer).draft = text;
+    if (send !== null && isTag(send, 'button')) {
+      offButton(send, cardSendOff(job));
+    }
+  }
 }
 
-// What the stop block shows for its code (the Task's table): the suggestions, the entries to
-// settle, the findings, the gate's tokens, an error or the message. Under an explanation, 'controls'
-// is what holds buttons, kept in sight (the suggestions; the ledger entries and the findings,
-// compact), and 'text' the rest, under Details.
-function stopInline(job: JobRow, detail: JobDetail | null, entry: StateEntry, shown: 'all' | 'controls' | 'text' = 'all'): HTMLElement[] {
+// A sent text (a message, a settlement's note) leaves the stop card's field when it still holds it.
+function cardSent(text: string): void {
+  const offer = cardOffer();
+  const note = $('sf-note');
+  if (offer !== null && cardState(offer).draft === text) {
+    cardState(offer).draft = '';
+    if (note !== null && isTag(note, 'textarea')) {
+      note.value = '';
+    }
+  }
+}
+
+// Accept risk or Must fix of a churn stop's entry: posted at once, with the card's field as its note.
+function settle(id: string, decision: string): void {
+  const job = state.detail?.job ?? null;
+  if (job === null || availability('settle', job) !== '') {
+    return;
+  }
+  void run('settle', keyOf(job), { id, decision, note: cardText() });
+}
+
+// What the stop block shows for its code (the Task's table): the suggestions, the findings, the
+// gate's tokens, an error or the message (a stop with findings to settle has its card instead).
+// Under an explanation, 'controls' is what holds buttons, kept in sight (the suggestions; the
+// findings, compact), and 'text' the rest, under Details.
+function stopInline(job: JobRow, detail: JobDetail | null, shown: 'all' | 'controls' | 'text' = 'all'): HTMLElement[] {
   const code = job.stop_code ?? 'other';
-  const buttons = ['simplify_offered', 'escalated', 'review_disputed', 'review_churn', 'gate_rounds', 'iteration_limit'].includes(code);
+  const buttons = ['simplify_offered', 'gate_rounds', 'iteration_limit'].includes(code);
   if ((shown === 'controls' && !buttons) || (shown === 'text' && code === 'simplify_offered')) {
     return [];
   }
@@ -1935,20 +1955,9 @@ function stopInline(job: JobRow, detail: JobDetail | null, entry: StateEntry, sh
     }
     case 'escalated':
     case 'review_disputed':
-    case 'review_churn': {
-      if (detail === null) {
-        return [];
-      }
-      const offered = new Set(Array.isArray(detail.settle_ids) ? detail.settle_ids : []);
-      const entries = stopLedger(detail, code, entry.ts);
-      if (entries.length === 0) {
-        return shown === 'controls' ? [] : [el('div', 'muted', 'No ledger entry is left to settle.')];
-      }
-      const busy = availability('settle', detail.job);
-      const list = el('ul', 'findings');
-      list.append(...entries.map((item) => ledgerFinding(item, busy, shown !== 'text' && offered.has(item.id), shown === 'controls')));
-      return [list];
-    }
+    case 'review_churn':
+      // The stop card holds the findings once the detail came.
+      return [];
     case 'gate_rounds':
       return findings(Array.isArray(last?.gate?.items) ? last.gate.items : (job.stop?.items ?? []));
     case 'gate_budget':
@@ -1984,43 +1993,53 @@ function stopInline(job: JobRow, detail: JobDetail | null, entry: StateEntry, sh
 }
 
 // A needs_human state entry: the stop block. The live one (the last, while the job waits) also has
-// the sentence and what its code needs; an earlier one its message. A decision is labelled "Your
-// decision", never as an error.
+// the sentence and what its code needs, or at a stop with findings to settle its card (web/composer.ts
+// stopCard, "Stopped: needs your call"); an earlier one its reason, its message and what became of
+// it. A decision is labelled "Your decision", never as an error.
 function stopBlock(entry: StateEntry, live: boolean): HTMLElement {
   const job = live ? shownJob() : null;
+  const detail = shownDetail();
+  const offer = job === null ? null : cardOffer();
   // The live stop's row is the job's, an earlier one the Stream entry's.
   const stop = stopEntry(job === null ? entry.stop_code : job.stop_code);
   // Its kind is the server's too (stop_kind): a decision is never labelled as an error.
   const decision = (job === null ? entry.stop_kind : job.stop_kind) === 'decision';
-  const block = el('div', 'block stop');
+  const block = el('div', offer === null ? 'block stop' : 'block stop sf-card');
   const head = el('div', 'bh');
-  head.append(el('span', decision ? 'verdict fix' : 'verdict stop', decision ? 'Your decision' : 'Stopped'), stop.reason);
-  if (typeof entry.code === 'string') {
+  if (offer !== null) {
+    head.append(el('b', 'sf-title', 'Stopped: needs your call'));
+  } else {
+    head.append(el('span', decision ? 'verdict fix' : 'verdict stop', decision ? 'Your decision' : 'Stopped'), stop.reason);
+  }
+  if (typeof entry.code === 'string' && offer === null) {
     head.append(el('span', 'tag', entry.code));
   }
   block.append(head);
   if (job === null) {
-    if (typeof entry.msg === 'string' && entry.msg !== '') {
-      block.append(el('div', 'muted', entry.msg));
-    }
+    const outcome = stopOutcome(entry, detail);
+    block.append(...[entry.msg, outcome].filter((text): text is string => typeof text === 'string' && text !== '').map((text) => el('div', 'muted', text)));
     return block;
   }
   block.id = 'stopblock';
-  const detail = shownDetail();
   const explained = stopExplanation(job, detail);
   block.append(...(explained === null ? [] : [explanationBox(explained)]));
+  if (offer !== null && detail !== null) {
+    // The detail's job: its actions and their availability are the ones the composer reads.
+    block.append(...stopCard(detail.job, detail, offer));
+    return block;
+  }
   if (explained === null || explained.output === null) {
     // None, or still being written: the content stays as it is.
-    block.append(el('div', '', stop.sentence(job)), ...stopInline(job, detail, entry));
+    block.append(el('div', '', stop.sentence(job)), ...stopInline(job, detail));
     return block;
   }
   // What the user acts on stays in sight; the technical content (the sentence, the full texts, the
   // raw message) is under Details, collapsed until opened.
   const key = `${entry.k}/details`;
-  block.append(...stopInline(job, detail, entry, 'controls'), toggleButton(key, ui.open.has(key) ? 'Hide details' : 'Details'));
+  block.append(...stopInline(job, detail, 'controls'), toggleButton(key, ui.open.has(key) ? 'Hide details' : 'Details'));
   if (ui.open.has(key)) {
     const more = el('div', 'stop-details');
-    const text = stopInline(job, detail, entry, 'text');
+    const text = stopInline(job, detail, 'text');
     const message = String(job.error?.message ?? '');
     more.append(el('div', '', stop.sentence(job)), ...text, ...(message === '' || text.some((node) => node.textContent === message) ? [] : [el('pre', 'raw', message)]));
     block.append(more);
@@ -2222,16 +2241,20 @@ function stopSignature(): string {
   const detail = state.detail;
   const last = detail === null ? null : iterationOf(detail, detail.job.iteration);
   // The stop's explanation too: its pending and final writes change nothing else.
+  // The stop card's offer and what its buttons follow too (web/composer.ts stopCard).
   return JSON.stringify([stopKey(), job?.state, job?.error, job?.stop, job?.gate_tokens, job?.worktree, job?.iteration, detail?.ledger, last?.simplify, last?.review, last?.gate,
-    detail === null ? '' : availability('settle', detail.job), detail?.explanation ?? null]);
+    detail === null ? '' : ['settle', 'accept', 'say'].map((action) => availability(action, detail.job)), detail?.explanation ?? null, detail?.stop_findings ?? null,
+    detail?.settle_ids ?? null, state.confirm !== null, detail?.job.actions ?? null]);
 }
 
-// The stop blocks drawn again when what they show changed.
+// The stop blocks drawn again when what they show changed, and the composer with them: a stop card
+// that comes or goes takes the composer's field and actions, or gives them back.
 function refreshStop(): void {
   const signature = stopSignature();
   if (signature !== state.stopSig) {
     state.stopSig = signature;
     redrawWhere((entry) => entry.t === 'state' && entry.to === 'needs_human');
+    syncCardOwner();
   }
 }
 
@@ -2306,6 +2329,8 @@ function showEntries(list: unknown): void {
     return;
   }
   renderRounds();
+  // The stop's entry may have come: the card takes the composer's field and actions.
+  syncCardOwner();
   // A card's button that points at the stop waits for its block.
   applyWantedFocus();
 }

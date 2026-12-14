@@ -54,6 +54,7 @@ import { type BugLink, BugLinks } from './bug-links.js';
 import type { Config } from './config.js';
 import { FactoryError } from './errors.js';
 import type { Decision, LedgerEntry } from './ledger.js';
+import type { StopBatch } from './stop-findings.js';
 import type { ForgeKind } from './forge.js';
 import { type OpenRequest, type ReviewThread, workspaceForge } from './forge-comments.js';
 import { type Job, type JobMr, type JobState, type JobStore, type PauseStep, TERMINAL_STATES } from './jobs.js';
@@ -313,9 +314,10 @@ export class Execution implements RunnerWork {
   }
 
   // The dashboard's Send and Dismiss of the last review's comments (src/last-review-choices.ts):
-  // Send gives the stored texts of the shown comments the page chose, by id, to say.
-  sendLastReview(workspaceName: string, ticket: string, iteration: number, ids: string[]): Promise<{ state: JobState; queued: boolean }> {
-    return this.#parts.turns.sendLastReview(workspaceName, ticket, iteration, ids);
+  // Send gives the stored texts of the shown comments the page chose, by id, to say; shownIds: every
+  // comment the page showed, the ones not chosen dismissed with the Send.
+  sendLastReview(workspaceName: string, ticket: string, iteration: number, ids: string[], shownIds: string[]): Promise<{ state: JobState; queued: boolean }> {
+    return this.#parts.turns.sendLastReview(workspaceName, ticket, iteration, ids, shownIds);
   }
 
   dismissLastReview(workspaceName: string, ticket: string, iteration: number, ids: string[]): Promise<{ dismissed: number }> {
@@ -331,8 +333,11 @@ export class Execution implements RunnerWork {
     return this.#parts.reviews.acceptGate(workspaceName, ticket);
   }
 
-  settle(workspaceName: string, ticket: string, id: string, decision: Decision, note = ''): Promise<{ state: JobState; id: string; status: string; waiting: string[] }> {
-    return this.#parts.reviews.settle(workspaceName, ticket, id, decision, note);
+  // sf settle of one ledger entry, or the dashboard's batch of a stop's offered findings (src/stop-findings.ts).
+  settle(workspaceName: string, ticket: string, id: string, decision: Decision, note?: string): Promise<{ state: JobState; id: string; status: string; waiting: string[] }>;
+  settle(workspaceName: string, ticket: string, batch: StopBatch): Promise<{ state: JobState }>;
+  settle(workspaceName: string, ticket: string, first: string | StopBatch, decision: Decision = 'accept', note = ''): Promise<unknown> {
+    return typeof first === 'string' ? this.#parts.reviews.settle(workspaceName, ticket, first, decision, note) : this.#parts.reviews.settle(workspaceName, ticket, first);
   }
 
   // sf decision list: the job's pending workflow decision requests, as its checkpoint loads (none on

@@ -27,6 +27,8 @@ import type { CheckSummary } from './task-check.js';
 import { turnLimitLine } from './turn-limit.js';
 import { mayTouch, parseFrontMatter, taskScope, taskSha256 } from './task-file.js';
 import { type JobActions, type JobFacts, jobActions, NO_FACTS, settleEntries, type StopCode, stopFields } from './stops.js';
+import { hasStagedFix } from './fix-history.js';
+import { stopFindings } from './stop-findings.js';
 import { jobEngine, runEngine } from './execution/workflow-dispatch.js';
 import { type LandingRecord, type LandingStatus, listLandings, OWNING_STATUSES, ticketLandingOwner } from './execution/auto-land.js';
 import { stepsFacts } from './dashboard-strip.js';
@@ -699,6 +701,11 @@ export async function jobDetail(jobs: JobStore, job: Job, gate: boolean, actions
     // The ids of the ledger entries the stop block offers Accept risk and Must fix for
     // (src/stops.ts settleEntries); [] unless the stop is one the user settles in.
     settle_ids: settleEntries(job, ledger, new Date()).map((entry) => entry.id),
+    // The findings the stop card offers and its offer (src/stop-findings.ts); null unless the job
+    // waits at a stop whose findings the user settles.
+    stop_findings: stopFindings(job, {
+      ledger, review: facts.review, gate: facts.gate, accept: jobActions(job, facts, new Date()).availability.accept, saved_fix: job.state === 'needs_human' && (await hasStagedFix(jobs, job)),
+    }, new Date()),
     // The actions that need the job's ticket typed again on the remote port (POST_ROUTES'
     // confirm routes); the page asks for it exactly for these.
     confirm_actions: [...CONFIRM_ACTIONS],

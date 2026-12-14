@@ -210,6 +210,7 @@ export interface Checks {
   SimplifyRecord: Copy<SimplifyRecord, ServerSimplify>;
   IterationRow: Copy<IterationRow, ServerIteration>;
   LedgerEntry: Copy<LedgerEntry, ServerDetail['ledger'][number]>;
+  StopFindings: Copy<StopFindings, NonNullable<ServerDetail['stop_findings']>>;
   ExplanationRecord: Copy<ExplanationRecord, NonNullable<ServerDetail['explanation']>>;
   JobDetail: Copy<JobDetail, ServerDetail>;
   LastReviewView: Copy<LastReviewView, NonNullable<ServerDetail['last_review']>>;

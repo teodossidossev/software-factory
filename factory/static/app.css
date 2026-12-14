@@ -247,6 +247,24 @@ code, pre, .mono { font-family: var(--mono); }
 .sev-major { color: var(--warn); background: var(--warn-bg); }
 .sev-minor, .sev-nit, .sev-note { color: var(--muted); background: var(--panel-2); border: 1px solid var(--border); }
 .block.stop { border-color: var(--s-human); border-width: 2px; }
+/* The stop card (composer.js stopCard): one decision on a warm panel; its findings in one list, a
+   tick each; the field and the actions under them. */
+.block.stop.sf-card { background: var(--warn-bg); border-color: var(--warn); border-width: 1px; gap: 8px; }
+.sf-card .sf-title { font-size: 15px; }
+.sf-card .sf-lead { font-size: 13.5px; }
+.sf-findings { list-style: none; margin: 0; padding: 0 12px; background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius-sm); }
+.sf-finding { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 4px 10px; padding: 8px 0; }
+.sf-finding + .sf-finding { border-top: 1px dashed var(--border); }
+.sf-finding input { margin: 3px 0 0; }
+.sf-finding > .sf-body:only-child { grid-column: 1 / -1; }
+.sf-body { display: grid; gap: 2px; min-width: 0; }
+.sf-head { display: flex; flex-wrap: wrap; gap: 4px 8px; align-items: baseline; font-size: 12px; }
+.sf-finding .problem { font-size: 13px; overflow-wrap: anywhere; }
+.sf-finding .expected { font-size: 12.5px; color: var(--muted); overflow-wrap: anywhere; }
+.sf-ask { font-size: 12.5px; overflow-wrap: anywhere; }
+.sf-finding .decide { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 4px; }
+.sf-note { box-sizing: border-box; width: 100%; min-height: 56px; resize: vertical; font: inherit; padding: 6px 8px; color: var(--fg); background: var(--panel); border: 1px solid var(--border-strong); border-radius: var(--radius-sm); }
+.sf-acts { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
 /* The plain explanation above the stop panel; the technical content under Details. */
 .explain { margin: 6px 0; padding: 8px 10px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--panel-2); display: grid; gap: 6px; }
 .explain-choices { margin: 0; padding-left: 18px; display: grid; gap: 4px; }

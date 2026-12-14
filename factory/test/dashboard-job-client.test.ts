@@ -1010,8 +1010,8 @@ test('job client (SF-087): fetch_failed offers Retry first and posts it once; mr
   const acts = (): FakeElement[] => page.$('acts').children as FakeElement[];
   const labels = (): string[] => acts().map((node) => node.textContent);
   const posted = (): FetchRequest[] => page.requests.filter((request) => request.method === 'POST' && request.path === 'api/jobs/app/T-1/retry');
-  // Abort… is Job ▾'s (the stop's own word).
-  assert.deepEqual(acts().map((node) => [node.textContent, node.className]), [['Retry', 'btn primary']]);
+  // Abort… is Job ▾'s (the stop's own word); Retry is Try again.
+  assert.deepEqual(acts().map((node) => [node.textContent, node.className]), [['Try again', 'btn primary']]);
   assert.equal(page.$('job-abort').textContent, 'Abort…');
   acts()[0]!.click();
   acts()[0]!.click();
@@ -1025,7 +1025,7 @@ test('job client (SF-087): fetch_failed offers Retry first and posts it once; mr
   const rebase = job('needs_human', { error: { code: 'mr_rebase_failed', message: 'git rebase failed.' } });
   page.streams.at(-1)!.emit('jobs', { jobs: [rebase] });
   await show(page, detail(rebase));
-  assert.deepEqual(labels(), ['Retry', 'Tell it to go on']);
+  assert.deepEqual(labels(), ['Try again', 'Tell it to go on']);
   const conflicted = job('needs_human', { error: { code: 'mr_failed', message: 'MR preparation failed inside the factory: boom' }, mr_conflict_turn: true });
   page.streams.at(-1)!.emit('jobs', { jobs: [conflicted] });
   await show(page, detail(conflicted));
@@ -1046,17 +1046,21 @@ const EXPLAINED = {
   recommendation: 'Keep your version: you asked for it last.',
 };
 
+// A stop drawn as a panel (a stop with findings to settle has its card instead, SF-425): the
+// rebase's conflict, its files inline.
+const CONFLICT = 'The rebase had conflicts in a.ts, lib/b.ts; the Implementer left markers.';
+
 test('job client (SF-106): a matching explanation is a box above the stop panel with Recommended and the model and cost; the technical content is under Details; pending says Explaining…; an error, another stop\'s or none leaves today\'s panel', async () => {
-  const row = job('needs_human', { error: { code: 'escalated', message: 'The Implementer escalated R1.' }, stop: { items: [{}], saves_lines: null } });
+  const row = job('needs_human', { error: { code: 'mr_conflict', message: CONFLICT } });
   const ledger = [{
     id: 'R1', iteration: 1, reviewer: 'claude', severity: 'major', path: 'README.md', problem: 'Problem of R1.', expected: 'Better.', status: 'escalated',
     response: 'Which row?', evidence: '', reopened: 0, asked: 1, caused_by: '', dispute: null, settled: null,
   }];
   const record = (extra: Record<string, unknown> = {}) => ({
-    stop: { at: row.updated_at, code: 'escalated' }, model: 'sonnet', language: 'English', started_at: row.updated_at, ended_at: '2026-11-01T10:06:00.000Z',
+    stop: { at: row.updated_at, code: 'mr_conflict' }, model: 'sonnet', language: 'English', started_at: row.updated_at, ended_at: '2026-11-01T10:06:00.000Z',
     cost_usd: 0.0123, output: EXPLAINED, error: null, ...extra,
   });
-  const entries = [{ k: '0', ts: '2026-11-01T10:05:00.000Z', it: 1, who: 'factory', t: 'state', from: 'working', to: 'needs_human', code: 'escalated', msg: 'x' }];
+  const entries = [{ k: '0', ts: '2026-11-01T10:05:00.000Z', it: 1, who: 'factory', t: 'state', from: 'working', to: 'needs_human', code: 'mr_conflict', msg: 'x' }];
   const pageOf = (explanation: unknown): Promise<Page> => openJob({ ...detail(row), ledger, explanation } as unknown as Detail,
     (path) => (/\/stream\?from=0$/.test(path) ? { entries, next: 1, end: true } : undefined));
   const blockOf = (page: Page): FakeElement => page.$('stopblock');
@@ -1067,7 +1071,7 @@ test('job client (SF-106): a matching explanation is a box above the stop panel 
   const panel = parts(today);
   assert.equal(panel.length, 3);
   assert.equal(blockOf(today).all().filter((node) => node.className === 'explain').length, 0);
-  for (const other of [record({ output: null, error: 'Overloaded.' }), record({ stop: { at: '2026-11-01T10:00:00.000Z', code: 'escalated' } }), record({ stop: { at: row.updated_at, code: 'review_churn' } })]) {
+  for (const other of [record({ output: null, error: 'Overloaded.' }), record({ stop: { at: '2026-11-01T10:00:00.000Z', code: 'mr_conflict' } }), record({ stop: { at: row.updated_at, code: 'review_churn' } })]) {
     const page = await pageOf(other);
     assert.deepEqual(parts(page), panel, JSON.stringify(other.stop));
     assert.equal(blockOf(page).all().filter((node) => node.className === 'explain').length, 0);
@@ -1094,19 +1098,19 @@ test('job client (SF-106): a matching explanation is a box above the stop panel 
   (blockOf(page).children[2] as FakeElement).click();
   await page.flush();
   assert.deepEqual(parts(page).slice(0, 3), [panel[0]!, box.textContent, 'Hide details']);
-  assert.deepEqual(texts(blockOf(page).children[3] as FakeElement), [...panel.slice(1), 'The Implementer escalated R1.']);
+  assert.deepEqual(texts(blockOf(page).children[3] as FakeElement), [...panel.slice(1), CONFLICT]);
 });
 
 test('job client (SF-106): an explanation that arrives with a new detail on an open page redraws the stop block: none → pending → written, without a reload', async () => {
-  const row = job('needs_human', { error: { code: 'escalated', message: 'The Implementer escalated R1.' }, stop: { items: [{}], saves_lines: null } });
+  const row = job('needs_human', { error: { code: 'mr_conflict', message: CONFLICT } });
   const ledger = [{
     id: 'R1', iteration: 1, reviewer: 'claude', severity: 'major', path: 'README.md', problem: 'Problem of R1.', expected: 'Better.', status: 'escalated',
     response: 'Which row?', evidence: '', reopened: 0, asked: 1, caused_by: '', dispute: null, settled: null,
   }];
   const pending = {
-    stop: { at: row.updated_at, code: 'escalated' }, model: 'sonnet', language: 'English', started_at: row.updated_at, ended_at: null, cost_usd: null, output: null, error: null,
+    stop: { at: row.updated_at, code: 'mr_conflict' }, model: 'sonnet', language: 'English', started_at: row.updated_at, ended_at: null, cost_usd: null, output: null, error: null,
   };
-  const entries = [{ k: '0', ts: '2026-11-01T10:05:00.000Z', it: 1, who: 'factory', t: 'state', from: 'working', to: 'needs_human', code: 'escalated', msg: 'x' }];
+  const entries = [{ k: '0', ts: '2026-11-01T10:05:00.000Z', it: 1, who: 'factory', t: 'state', from: 'working', to: 'needs_human', code: 'mr_conflict', msg: 'x' }];
   const shown = (explanation: unknown) => ({ ...detail(row), ledger, explanation }) as unknown as Detail;
   const page = await openJob(shown(null), (path) => (/\/stream\?from=0$/.test(path) ? { entries, next: 1, end: true } : undefined));
   const parts = (): string[] => texts(page.$('stopblock'));

@@ -44,7 +44,7 @@ import { pinClassic, type WorkflowPorts } from './workflow-dispatch-recovery.js'
 import { holdDecisionLock, refusePendingDecision, requestHold } from './workflow-decisions.js';
 import { keyedFix, sayEvidence } from './continuation-effects.js';
 import type { HeldLock } from '../pid-lock.js';
-import { recordSay } from '../user-actions.js';
+import { recordBatchSettles, recordSay } from '../user-actions.js';
 import { applyRecoveryFix, checkRecoveryFix, type LandingRecovery } from './auto-land-recovery.js';
 
 type Success = Extract<IdleOutcome, { ok: true }>;
@@ -358,9 +358,10 @@ export class TurnsPart {
   // The job a ledger stop held goes on: a Fix section when the user decided a fix (with the
   // open blocker and major entries), otherwise the round runs again (startReview): gate.json goes,
   // and review.json too unless both verdicts were stored; only the reviewer without a stored
-  // verdict runs. Without the Claude review the gate is the round. Only under the lock.
+  // verdict runs. Without the Claude review the gate is the round. A batch's Settle the log misses first. Only under the lock.
   async goOn(job: Job, ledger: LedgerEntry[]): Promise<JobState> {
     const { workspace: workspaceName, ticket, iteration } = job;
+    await recordBatchSettles(this.#store.jobs, workspaceName, ticket, iteration, ledger);
     const fix = userFixItems(ledger, iteration);
     if (fix.items.length > 0) {
       // The lead line names the user's decisions only; open entries carried along keep their ids.
@@ -483,27 +484,26 @@ export class TurnsPart {
     // A saved Fix whose Task text was written before a stop is the factory's own change, not one made
     // while paused: only a change of the Task's base counts then.
     const change = changed !== undefined && staged !== undefined && (await sameTaskBase(this.#store.jobs, job, await readTask(workspace, ticket))) ? undefined : changed;
-    // The inputs the transition applies, staged before the Fix's file: the decision note whole, with
-    // the workspace settings the decision used (the Guard's), so a resumed Fix records those.
+    // The inputs the transition applies, staged before the Fix's file: the decision note whole, with the workspace settings the decision used (the Guard's), so a resumed Fix
+    // records those (the saved note, never a retry's regenerated one); a batch's Settle is recorded once its ledger is written (src/user-actions.ts recordBatchSettles).
     const stage: FixStage = staged ?? { ledger: ledger ?? null, action: fromTests ? 'tests' : 'fix', by: byUser ? 'you' : 'factory', counts: { ...counts, ...judged }, ...(note === undefined ? {} : { note }) };
     const appended = await appendFix(workspace, this.#store.jobs, job, { fix, ...(await keyedFix(this.#history, workspaceName, ticket, fix, content)), ...(title === undefined ? {} : { title }), stage });
     const applied = (await this.#store.jobs.readFixLedger(workspaceName, ticket, fix)) ?? stage;
     if (applied.ledger !== null) {
       await this.#store.jobs.writeLedger(workspaceName, ticket, applied.ledger);
+      await recordBatchSettles(this.#store.jobs, workspaceName, ticket, job.iteration, applied.ledger);
     }
-    // The saved note exactly, never this call's: a retry's regenerated note does not replace it.
-    const decided = applied.note;
     job = await this.#peers.start.syncTask(workspace, job);
     // A commit prepared before this turn is never pushed; the Fix is marked applied with the transition.
     const marked = { ...job, ...applied.counts, last_applied_fix: { n: fix, visibility: appended.visibility }, prepared_commit: null };
     // A Tests or E2E Fix counts in no fixes; a saved Fix's transition is the one its state allows.
     const counted = applied.action === 'tests' ? marked : { ...marked, fixes: job.fixes + 1 };
-    job = fromLanding ? await applyRecoveryFix(this.#store, counted, decided) // the automatic landing's recovery Fix: from pushed, or working on
+    job = fromLanding ? await applyRecoveryFix(this.#store, counted, applied.note) // the automatic landing's recovery Fix: from pushed, or working on
       : (staged === undefined ? applied.action === 'tests' : job.state === 'preparing_mr')
         // from: preparing_mr (fromTests, or a saved Fix)
-        ? await this.#store.transition(counted, 'working', 'tests', undefined, undefined, decided)
+        ? await this.#store.transition(counted, 'working', 'tests', undefined, undefined, applied.note)
         // from: awaiting_review, ready_for_human_review (checkFix, or a saved Fix), needs_human (fromStop, or a saved Fix)
-        : await this.#store.transition(counted, 'working', 'fix', undefined, undefined, decided);
+        : await this.#store.transition(counted, 'working', 'fix', undefined, undefined, applied.note);
     const command = implementCommand(ticket, (await jobSkills(this.#settings.config.stateDir, this.#store.jobs.eventsPath(workspaceName, ticket))).roles.implementer, fix);
     // A Fix the Task file shows cut or not at all goes whole in the prompt, right after the command.
     const fixBlock = appended.visibility === 'full' ? '' : fixSectionBlock(fix, appended.fullFix);
@@ -636,12 +636,12 @@ export class TurnsPart {
 
   // Send of the last review's comments on the dashboard: the stored texts of the comments the page
   // chose (ids, at the iteration it showed), as one message through say, the User's own (on a
-  // handed_over job, Ask for changes). The check, the say and the record of the ids sent are one step
-  // under the job's lock (sendShownComments). Refused without sending when the job shows no comments
-  // at that iteration (invalid_state) and for no ids, an id not shown or given twice, or a message
-  // too long (invalid_content).
-  sendLastReview(workspaceName: string, ticket: string, iteration: number, ids: string[]): Promise<{ state: JobState; queued: boolean }> {
-    return sendShownComments(this.#store.jobs, workspaceName, ticket, iteration, ids, () => this.#store.job(workspaceName, ticket), (message) => this.say(workspaceName, ticket, message));
+  // handed_over job, Ask for changes). The check, the say and the record of the ids sent and of the
+  // other shown ones (shownIds) dismissed are one step under the job's lock (sendShownComments).
+  // Refused without sending when the job shows other comments or none at that iteration
+  // (review_changed) and for no ids, an id not shown or given twice, or a message too long (invalid_content).
+  sendLastReview(workspaceName: string, ticket: string, iteration: number, ids: string[], shownIds: string[]): Promise<{ state: JobState; queued: boolean }> {
+    return sendShownComments(this.#store.jobs, workspaceName, ticket, iteration, { ids, shownIds }, () => this.#store.job(workspaceName, ticket), (message) => this.say(workspaceName, ticket, message));
   }
 
   // Dismiss of the last review's comments: the chosen ids recorded dismissed, refused as a Send is

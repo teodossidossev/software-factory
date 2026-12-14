@@ -10,7 +10,7 @@ import { FactoryError } from '../errors.js';
 import { GATE_REVIEWER } from '../gate.js';
 import { recoverInterrupted } from '../implementer-results.js';
 import { claudeReviews, type Job, type JobState, now, PAUSABLE_STATES, type PauseStep, RESUMABLE_STATES, TERMINAL_STATES } from '../jobs.js';
-import { type Decision, SIMPLIFIER } from '../ledger.js';
+import { SIMPLIFIER } from '../ledger.js';
 import { gitBusy } from '../mr.js';
 import { factoryPrompt } from '../prompts.js';
 import { DENIED_TOOLS } from '../rules.js';
@@ -64,11 +64,11 @@ export interface ControlReviews {
   applySimplify(workspaceName: string, ticket: string): Promise<{ state: JobState; iteration: number; check_after_minutes: number }>;
   checkAcceptGate(job: Job): string;
   checkRetryReview(job: Job): void;
-  checkSettle(job: Job, id: string, decision: string, note: string): void;
+  checkSettle(job: Job, request: Extract<RunnerRequest, { kind: 'settle' }>): void;
   checkSimplify(job: Job): void;
   imageRefs(job: Job, task: string): ImageRef[];
   retryReviewInRunner(workspaceName: string, ticket: string): Promise<{ state: JobState; iteration: number }>;
-  settleInRunner(workspaceName: string, ticket: string, id: string, decision: Decision, note: string): Promise<{ state: JobState; id: string; status: string; waiting: string[] }>;
+  settleInRunner(workspaceName: string, ticket: string, request: Extract<RunnerRequest, { kind: 'settle' }>): Promise<unknown>;
   startReview(job: Job): Promise<void>;
   stopLastReviews(): Promise<void>;
 }
@@ -672,7 +672,7 @@ export class ControlPart {
         this.#peers.reviews.checkAcceptGate(job);
         break;
       case 'settle':
-        this.#peers.reviews.checkSettle(job, request.id, request.decision, request.note);
+        this.#peers.reviews.checkSettle(job, request);
         break;
       case 'simplify':
         this.#peers.reviews.checkSimplify(job);
@@ -725,7 +725,7 @@ export class ControlPart {
       case 'accept':
         return this.#peers.reviews.acceptGateInRunner(workspace, ticket);
       case 'settle':
-        return this.#peers.reviews.settleInRunner(workspace, ticket, request.id, request.decision, request.note);
+        return this.#peers.reviews.settleInRunner(workspace, ticket, request);
       case 'simplify':
         return this.#peers.reviews.applySimplify(workspace, ticket);
       case 'resume':

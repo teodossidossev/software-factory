@@ -3,7 +3,7 @@
 // stats (stats.ts) and the dashboard's payloads (dashboard.ts), whose page renders what it
 // receives and decides no rule of its own. A row per canonical stop code: its kind (a decision
 // the user makes, or an error), the codes that share it (aliases), its group, whether the user
-// settles ledger entries there, and its actions in order, each shown only while its precondition
+// settles ledger entries there, whether the user settles its offered findings in one batch, and its actions in order, each shown only while its precondition
 // holds. job.error.code stays a string on disk: canonicalStop resolves it, and an unknown code is
 // `other`. Pure: the caller reads the facts (the ledger, the last review and gate, the Git host).
 import { FactoryError } from './errors.js';
@@ -43,6 +43,9 @@ export interface StopRow {
   // The user settles the stop's ledger entries (Accept risk, Must fix); resumes: once none is left
   // to settle the job goes on by itself. A churn stop's settlement is only recorded.
   settle: { resumes: boolean } | null;
+  // The user settles the stop's offered findings in one batch (src/stop-findings.ts): the ticked
+  // ones go to the Implementer as one Fix, the others become accepted risks.
+  fix: boolean;
   actions: readonly StopAction[];
 }
 
@@ -58,8 +61,10 @@ const RETRY = action('retry', 'Retry', 'retryable');
 export const SETTLE_LABELS: Readonly<Record<Decision, string>> = { accept: 'Accept risk', fix: 'Must fix' };
 
 const row = (kind: StopKind, actions: StopAction[], extra: Partial<Omit<StopRow, 'kind' | 'actions'>> = {}): StopRow => ({
-  kind, aliases: [], group: null, settle: null, actions, ...extra,
+  kind, aliases: [], group: null, settle: null, fix: false, actions, ...extra,
 });
+// A row whose offered findings the user settles in one batch.
+const FIX = { fix: true } as const;
 
 // The rows, in the order the derived lists keep (the accept codes as sf accept names them, the
 // Retry rows as sf retry does). The
@@ -69,13 +74,13 @@ export const STOPS = {
   // decision resolve, so the row offers Abort alone (checkNoPendingDecision refuses every other
   // mutation of the job but Reset).
   decision_requested: row('decision', [ABORT]),
-  escalated: row('decision', [SEND, ABORT], { settle: { resumes: true } }),
-  gate_rounds: row('decision', [ACCEPT, GO_ON, SEND, ABORT], { group: 'gate' }),
-  gate_budget: row('decision', [ACCEPT, GO_ON, SEND, ABORT], { group: 'gate' }),
+  escalated: row('decision', [SEND, ABORT], { settle: { resumes: true }, ...FIX }),
+  gate_rounds: row('decision', [ACCEPT, GO_ON, SEND, ABORT], { group: 'gate', ...FIX }),
+  gate_budget: row('decision', [ACCEPT, GO_ON, SEND, ABORT], { group: 'gate', ...FIX }),
   gate_failed: row('error', [ACCEPT, GO_ON, ABORT], { group: 'gate' }),
   review_churn: row('decision', [ACCEPT, SEND, ABORT], { group: 'ledger', settle: { resumes: false } }),
-  review_disputed: row('decision', [ACCEPT, SEND, ABORT], { group: 'ledger', settle: { resumes: true } }),
-  iteration_limit: row('decision', [ACCEPT, GO_ON, SEND, RESTART, ABORT], { group: 'limit' }),
+  review_disputed: row('decision', [ACCEPT, SEND, ABORT], { group: 'ledger', settle: { resumes: true }, ...FIX }),
+  iteration_limit: row('decision', [ACCEPT, GO_ON, SEND, RESTART, ABORT], { group: 'limit', ...FIX }),
   simplify_offered: row('decision', [action('simplify', 'Simplify'), action('accept', 'Skip'), SEND, ABORT], { group: 'simplify' }),
   tests_failed: row('decision', [ACCEPT, SEND, ABORT], { group: 'tests' }),
   e2e_failed: row('decision', [ACCEPT, SEND, ABORT], { group: 'tests' }),
@@ -158,6 +163,18 @@ export function codesWith(group: StopGroup): StopCode[] {
 // The canonical codes of the rows the user settles in, by whether the settlement resumes the job.
 export function settleCodes(filter: { resumes: boolean }): StopCode[] {
   return STOP_CODES.filter((code) => rowOf(code).settle?.resumes === filter.resumes);
+}
+
+// The canonical codes of the rows whose offered findings the user settles in one batch.
+export function fixCodes(): StopCode[] {
+  return STOP_CODES.filter((code) => rowOf(code).fix);
+}
+
+// Whether the job waits at a stop that takes a settlement: a legacy one of one ledger entry (a row
+// the user settles in) or a batch (a row whose findings the user settles in one batch).
+export function settles(job: Job, now: Date, batch: boolean): boolean {
+  const row = stopRowOf(job, now)?.row;
+  return row !== undefined && (batch ? row.fix : row.settle !== null);
 }
 
 // The canonical codes of the rows that offer an action.
@@ -307,7 +324,7 @@ const mrOff = (host: MrHost | null | undefined): string => (host === null || hos
 // Resume takes the message.
 const pausedTurn = (job: Job): boolean => RESUME_STATES.includes(job.state) && job.paused?.from === 'working';
 
-const SETTLE_REASON = `only while a stop waits for you to settle ledger findings (${STOP_CODES.filter((code) => rowOf(code).settle !== null).join(', ')}).`;
+const SETTLE_REASON = `only while a stop waits for you to settle findings (${STOP_CODES.filter((code) => rowOf(code).settle !== null || rowOf(code).fix).join(', ')}).`;
 
 // Why an action is unavailable for the job, or ''. The factory's own guards decide again.
 function availabilityOf(id: ActionId, job: Job, facts: JobFacts, now: Date): string {
@@ -371,7 +388,7 @@ function availabilityOf(id: ActionId, job: Job, facts: JobFacts, now: Date): str
       return acceptable(job, facts, now)
         ? '' : 'only at the Fix round limit, or after the gate or the ledger stopped the job or when the simplification pass offered suggestions, with a clean Claude review (or none on the job).';
     case 'settle':
-      return (stopRowOf(job, now)?.row.settle ?? null) !== null ? '' : SETTLE_REASON;
+      return settles(job, now, false) || settles(job, now, true) ? '' : SETTLE_REASON;
     case 'handover':
     case 'handed-done':
     case 'takeback': {

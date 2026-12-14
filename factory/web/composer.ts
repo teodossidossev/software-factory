@@ -1,7 +1,8 @@
 // composer.js, a dashboard script (DASHBOARD_SCRIPTS in src/dashboard.ts) right after job-page.js,
 // built from web/composer.ts into dist/web/: the job page's composer: its sentence, the planner
 // block, the message box and the actions' row, the hand-over panel, the composer's More ▾ menu and
-// its own buttons. A classic script, loaded in order with defer, sharing the page's globals with
+// its own buttons, and the stop card (its state and how it is drawn; job-screens.js puts it in the
+// live stop's Stream entry), which takes the message box and its actions while it is shown. A classic script, loaded in order with defer, sharing the page's globals with
 // the others. This file has no import or export on purpose: the compiler keeps it a script, so its
 // top-level names stay the page's globals.
 'use strict';
@@ -84,15 +85,20 @@ function renderComposer(): void {
   }
   byId('composer-sentence').replaceChildren(...cs);
   renderPlanner(job);
-  msg.hidden = finished;
+  // A stop card owns the field and the actions it holds (stopCard).
+  const card = cardOffer() !== null;
+  cardOwned = card;
+  msg.hidden = finished || card;
   msg.disabled = !(job.availability?.say === '' || pausedTurn(job));
   const resumeWord = job.state === 'waiting_limit' ? 'Resume now' : 'Resume';
   msg.placeholder = job.availability?.resume === '' ? (pausedTurn(job) ? `${resumeWord} sends this to the Implementer, if you write one` : `${resumeWord}, then message the Implementer`)
     : PLACEHOLDER[job.state] ?? 'Message';
   // The actions the server lists for the job, in its order, but the job's own ones (the header's
-  // Job ▾); a ready job's are in its panel, Send and Quick fix aside.
-  const buttons = listedActions(job).filter((shown) => !JOB_MENU_ACTIONS.includes(shown.action) && (!ready || MESSAGE_ACTIONS.includes(shown.action)))
-    .map((shown) => actionButton(job, shown.action, shown.label, `btn${shown.primary ? ' primary' : ''}${shown.danger ? ' danger' : ''}`));
+  // Job ▾) and the stop card's; a ready job's are in its panel, Send and Quick fix aside. Retry review
+  // and Retry are Try again, shown while the server says it applies.
+  const buttons = listedActions(job).filter((shown) => !JOB_MENU_ACTIONS.includes(shown.action) && (!ready || MESSAGE_ACTIONS.includes(shown.action))
+    && !(card && CARD_ACTIONS.includes(shown.action)) && !(TRY_AGAIN.includes(shown.action) && job.availability?.[shown.action] !== ''))
+    .map((shown) => actionButton(job, shown.action, TRY_AGAIN.includes(shown.action) ? 'Try again' : shown.label, `btn${shown.primary ? ' primary' : ''}${shown.danger ? ' danger' : ''}`));
   keepFocus(byId('acts'), () => byId('acts').replaceChildren(...buttons));
   // The ready panel first: the More ▾ menu of a panel it removes is closed before a hand-over
   // panel draws its own.
@@ -102,7 +108,7 @@ function renderComposer(): void {
   } else {
     placeHandoverPanel(null);
   }
-  composerRow().hidden = job.state === 'handed_over' || (ready && !readyAsk.has(keyOf(job)));
+  composerRow().hidden = job.state === 'handed_over' || (ready && !readyAsk.has(keyOf(job))) || (card && buttons.length === 0);
   const confirm = byId('confirm');
   byId('acts-why').replaceChildren(...whyLines([...byId('composer').querySelectorAll('button')].filter((node) => !confirm.contains(node))));
   renderJobTools();
@@ -546,6 +552,110 @@ function readyMenuItems(job: JobRow): HTMLElement[] {
     items.push(open);
   }
   return items;
+}
+
+// ---------- The stop card (a stop's findings: fix what is ticked, or accept the risk) ----------
+
+// Each stop card's own state, by its stop (stop_id): the draft of its field, the findings ticked and
+// those it has offered (a finding the card has not offered before starts at its initial tick).
+const stopCards = new Map<string, { draft: string; ticked: Set<string>; seen: Set<string> }>();
+// The actions the card holds while it owns the stop: the composer shows them nowhere else.
+const CARD_ACTIONS: readonly string[] = ['say', 'goon', 'accept'];
+// Retry review and Retry: one button, shown while the server says it applies.
+const TRY_AGAIN: readonly string[] = ['review', 'retry'];
+
+// The offer of the shown job's live stop card: its detail has one and the Stream has the stop's
+// entry to draw it on; null otherwise. cardOwned: whether the composer was last drawn with one.
+function cardOffer(): StopFindings | null {
+  const detail = shownDetail();
+  return detail?.job.state === 'needs_human' && detail.stop_findings !== null && detail.stop_findings !== undefined && stopKey() !== null ? detail.stop_findings : null;
+}
+let cardOwned = false;
+
+// The composer drawn again when a stop card came or went since it was drawn.
+function syncCardOwner(): void {
+  if ((cardOffer() !== null) !== cardOwned && shownDetail() !== null) {
+    renderComposer();
+  }
+}
+
+// The card's state for the offer: new findings at their initial tick, ticks of findings gone dropped.
+function cardState(offer: StopFindings): { draft: string; ticked: Set<string>; seen: Set<string> } {
+  const card = stopCards.get(offer.stop_id) ?? { draft: '', ticked: new Set<string>(), seen: new Set<string>() };
+  stopCards.set(offer.stop_id, card);
+  const offered = new Set(offer.findings.map((finding) => finding.id));
+  offer.findings.filter((each) => !card.seen.has(each.id) && each.initially_ticked).forEach((each) => card.ticked.add(each.id));
+  offer.findings.forEach((each) => card.seen.add(each.id));
+  [...card.ticked].filter((id) => !offered.has(id)).forEach((id) => card.ticked.delete(id));
+  return card;
+}
+
+// The card's field's text: the message of Send and the note of a Fix or a settlement.
+const cardText = (): string => (cardOffer() === null ? '' : cardState(cardOffer()!).draft);
+
+// The live stop's card: the reason, each finding (its tick, or on a churn stop its Accept risk and
+// Must fix; no tick with a saved Fix), the field and the actions: the batch (web/stop-words.ts
+// batchLabel), Accept the risk… or why it is off, Send and Tell it to go on.
+function stopCard(job: JobRow, detail: JobDetail, offer: StopFindings): HTMLElement[] {
+  const card = cardState(offer);
+  const fixes = job.stop_code !== 'review_churn';
+  const review = iterationOf(detail, job.iteration)?.review;
+  const clean = claudeOn(job) && review?.verdict === 'clean' && !(review.items ?? []).some((item) => item.severity !== 'nit');
+  const lead = el('div', 'sf-lead', cardLead(job, clean));
+  const list = el('ul', 'sf-findings');
+  const settleOff = availability('settle', job) || (state.confirm === null ? '' : 'a confirmation is open: confirm or cancel it first.');
+  // A churn stop's entries to settle have Accept risk and Must fix instead of a tick.
+  list.append(...offer.findings.map((finding) => cardFinding(finding, job.iteration, fixes && !offer.saved_fix ? card.ticked.has(finding.id) : null,
+    !fixes && detail.settle_ids.includes(finding.id) ? settleOff : null)));
+  const note = el('textarea', 'sf-note');
+  Object.assign(note, { id: 'sf-note', rows: 2, value: card.draft, placeholder: fixes ? 'How to fix them (optional)' : 'Note (optional)' });
+  note.setAttribute('aria-label', fixes ? 'How to fix them, or a message for Send' : 'A note for the settlement, or a message for Send');
+  const acts = el('div', 'sf-acts');
+  if (fixes) {
+    const fix = button('btn primary', batchLabel(offer, card.ticked.size, job.stop_code), { sf: 'batch' });
+    acts.append(offButton(Object.assign(fix, { id: 'sf-batch' }), settleOff || batchTickOff(offer, card.ticked.size, job.stop_code)));
+  }
+  const listed = listedActions(job).map((shown) => shown.action);
+  if (listed.includes('accept') && job.availability?.accept === '') {
+    acts.append(actionButton(job, 'accept', 'Accept the risk…', 'btn'));
+  }
+  acts.append(offButton(Object.assign(button('btn', 'Send', { sf: 'send' }), { id: 'sf-send' }), cardSendOff(job)), ...(listed.includes('goon') ? [actionButton(job, 'goon', 'Tell it to go on', 'btn')] : []));
+  const acceptOff = job.availability?.accept;
+  const why = typeof acceptOff === 'string' && acceptOff !== '' ? [el('div', 'muted fs12', `Accept the risk is off: ${acceptOff}`)] : [];
+  return [lead, list, ...(fixes ? [el('div', 'muted fs12', batchNote(offer))] : []), note, acts, ...why];
+}
+
+// Why the card's Send is off: what say takes, an open confirmation, or an empty field where no go-on is offered.
+const cardSendOff = (job: JobRow): string => availability('say', job) || (state.confirm !== null ? 'a confirmation is open: confirm or cancel it first.'
+  : cardText().trim() === '' && !goOnOffered(job) ? 'write a message first.' : '');
+
+// A click on the card: a finding's tick (Fix ticked follows in place, its label and whether it is
+// on; at no tick on an escalation, whose batch then accepts them all, the card is drawn again), its
+// batch, or Send.
+function cardAct(target: HTMLElement): void {
+  const offer = cardOffer();
+  const job = shownDetail()?.job ?? null;
+  const card = offer === null ? null : cardState(offer);
+  const fix = $('sf-batch');
+  if (offer === null || job === null || card === null) {
+    return;
+  }
+  if (target.dataset.sfpick !== undefined) {
+    const was = card.ticked.size;
+    card.ticked[isTag(target, 'input') && target.checked ? 'add' : 'delete'](target.dataset.sfpick);
+    if (job.stop_code === 'escalated' && (was === 0) !== (card.ticked.size === 0)) {
+      state.stopSig = null;
+      refreshStop();
+    } else if (fix !== null && isTag(fix, 'button')) {
+      offButton(Object.assign(fix, { textContent: batchLabel(offer, card.ticked.size, job.stop_code) }), availability('settle', job) || batchTickOff(offer, card.ticked.size, job.stop_code));
+    }
+  } else if (target.dataset.sf === 'send') {
+    sendSay();
+  } else if (target.dataset.sf === 'batch' && availability('settle', job) === '' && state.confirm === null && batchTickOff(offer, card.ticked.size, job.stop_code) === '') {
+    // A saved Fix goes on as saved: the card shows no ticks, so it sends none.
+    const ids = offer.saved_fix ? [] : offer.findings.map((finding) => finding.id).filter((id) => card.ticked.has(id));
+    void run('settle', keyOf(job), { offer_id: offer.offer_id, selected_ids: ids, ...(card.draft.trim() === '' ? {} : { note: card.draft }) });
+  }
 }
 
 // ---------- The header's Job ▾ menu (the job's own actions) ----------

@@ -33,8 +33,10 @@ export type RunnerRequest =
   | { kind: 'clean'; sensitive: string[] }
   | { kind: 'review' }
   | { kind: 'accept' }
-  // The user's settlement of a ledger entry.
+  // The user's settlement of a ledger entry, or of a stop's offered findings in one batch
+  // (src/stop-findings.ts).
   | { kind: 'settle'; id: string; decision: Decision; note: string }
+  | ({ kind: 'settle' } & import('./stop-findings.js').StopBatch)
   // The user's Simplify on the offer of the simplification pass.
   | { kind: 'simplify' }
   // The user's Resume of a paused job, with the message for the Implementer ('' for none).

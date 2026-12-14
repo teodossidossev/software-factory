@@ -19,7 +19,7 @@ import { readOwnFile } from './decision-settings.js';
 import { type BugLinksFile, readBugLinks } from './bug-links.js';
 import type { GateTokens, Job, JobDir, JobStore, TaskPoints } from './jobs.js';
 import { type Landing, type LandingMr, readLanding } from './landings.js';
-import { SIMPLIFIER } from './ledger.js';
+import { type LedgerEntry, SIMPLIFIER } from './ledger.js';
 import { mergeTime } from './merge-time.js';
 import { FINDINGS_FILE, type FindingsRecord, readFindings } from './mr-findings.js';
 import { IMPLEMENTER_QUESTION } from './question-stop.js';
@@ -113,7 +113,8 @@ export interface JobFacts {
   accept_events: AcceptMark[];
   accept_files: AcceptMark[];
   attempts: Attempt[];
-  // The ledger's settlements made by the user's Settle (not an Accept's, not the Simplify's).
+  // The ledger's settlements made by the user's Settle (not an Accept's, not the Simplify's); a
+  // batch's entries once, under their offer (batchSettlements).
   ledger_settlements: Array<{ id: string; at: string }>;
   // The times of the decision rows of a Say the user sent (action say, actor user).
   say_decisions: string[];
@@ -138,6 +139,26 @@ const isObject = (value: unknown): value is Record<string, unknown> => typeof va
 const count = (value: unknown): number => (typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : 0);
 const costOf = (value: unknown): number | null => (typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null);
 const timeOf = (value: unknown): string | null => (typeof value === 'string' && Number.isFinite(Date.parse(value)) ? value : null);
+
+// The id a batch's Settle and its entries are matched by: its offer, never a ledger id.
+const batchKey = (offerId: string): string => `offer:${offerId}`;
+
+// The user's settlements of the ledger: one per entry settled alone, one per batch (the entries a
+// batch marked, settled.batch, grouped by its offer at their shared time, the first one's).
+function batchSettlements(entries: readonly LedgerEntry[]): Array<{ id: string; at: string }> {
+  const seen = new Set<string>();
+  return entries.flatMap((entry) => {
+    const offer = entry.settled?.batch?.offer_id;
+    if (offer === undefined) {
+      return [{ id: entry.id, at: entry.settled!.at }];
+    }
+    if (seen.has(offer)) {
+      return [];
+    }
+    seen.add(offer);
+    return [{ id: batchKey(offer), at: entry.settled!.at }];
+  });
+}
 const tokensOf = (value: unknown): GateTokens | null => (isObject(value) ? { input: count(value.input), cached_input: count(value.cached_input), output: count(value.output) } : null);
 
 // The ISO start time of an attempt id (yyyymmddThhmmssmmmZ-<hex>).
@@ -329,8 +350,9 @@ function addLine(facts: EventFacts, line: string): void {
     if (stop !== undefined) {
       facts.linked_says.push({ ts, stop });
     }
-  } else if (record.type === 'user_action' && record.action === 'settle' && typeof record.id === 'string') {
-    facts.settles.push({ id: record.id, ts });
+  } else if (record.type === 'user_action' && record.action === 'settle' && (typeof record.id === 'string' || typeof record.offer_id === 'string')) {
+    // A batch's one Settle is matched to its entries by their offer (ledger_settlements).
+    facts.settles.push({ id: typeof record.id === 'string' ? record.id : batchKey(String(record.offer_id)), ts });
   } else if (record.type === 'user_action') {
     facts.malformed += 1;
   } else if (record.type === 'quick_fix' && record.action === 'asked') {
@@ -507,7 +529,7 @@ export class GoalsRecords {
       }
     }
     const ledger = await attempt(() => jobs.readLedger(workspace, name));
-    const settlements = (ledger ?? []).flatMap((entry) => (entry.settled === null || entry.reviewer === SIMPLIFIER || ACCEPT_NOTE.test(entry.settled.note) ? [] : [{ id: entry.id, at: entry.settled.at }]));
+    const settlements = batchSettlements((ledger ?? []).flatMap((entry) => (entry.settled === null || entry.reviewer === SIMPLIFIER || ACCEPT_NOTE.test(entry.settled.note) ? [] : [entry])));
     const decisions = await attempt(() => readOwnFile(join(jobs.dir(workspace, name), 'decisions.jsonl')));
     const sayDecisions: string[] = [];
     for (const line of (decisions ?? '').split('\n')) {

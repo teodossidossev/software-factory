@@ -50,9 +50,11 @@ const entrySchema = z.strictObject({
   dispute: z.strictObject({ reviewer: z.string(), iteration: z.number().int().min(0), reason: z.string() }).nullable(),
   // The user's settlement (sf settle); null before. by arbiter: an accepted risk the arbiter took under
   // the user's standing delegation (src/workflow-arbiter.ts), with its reason for this entry and the
-  // workflow resolution that took it; the user's settlement has none of the three.
+  // workflow resolution that took it; the user's settlement has none of the three. batch: the stop and
+  // the offer of the batch that settled it (src/stop-findings.ts); absent for any other settlement.
   settled: z.strictObject({
     decision: z.enum(DECISIONS), note: z.string(), at: z.iso.datetime(), by: z.literal('arbiter').optional(), reason: z.string().optional(), resolution: z.string().regex(/^[0-9a-f]{64}$/).optional(),
+    batch: z.strictObject({ stop_id: z.string(), offer_id: z.string() }).optional(),
   }).nullable(),
   // The iteration whose clean deciding verdict settled the open entry as fixed; absent otherwise.
   fixed_by_clean: z.number().int().min(0).optional(),

@@ -52,7 +52,8 @@ const browserSkip = (): string | false => (realChrome === undefined ? 'no Chrome
   : !socketFits ? 'the temporary folder\'s path is too long for Chrome\'s socket (set a shorter TMPDIR)' : false);
 const J = '#fixture/SF-1';
 const ALL = [...PAGES.keys()];
-const SHARED = ['#board', '#workflow', '#goals', '#stats', J, `${J}/mr`, `${J}/changes`];
+const S5 = '#fixture/SF-5';
+const SHARED = ['#board', '#workflow', '#goals', '#stats', J, S5, `${J}/mr`, `${J}/changes`];
 const FACTORY = { name: 'software-factory' };
 // The installed mapping, for the selections below.
 const dashboardHashesOf = (paths: readonly string[]): string[] => dashboardHashes(paths, INSTALLED_MAPPING);
@@ -63,8 +64,9 @@ test('each file of factory/web/ shows its pages; every other file there and ever
     ['workflow-view.ts', ['#workflow']], ['workflow-graph.ts', ['#workflow']], ['workflow-planning.ts', ['#workflow']], ['workflow-editor.ts', ['#workflow']],
     ['goals.ts', ['#goals']], ['reports.ts', ['#digest', '#stats']], ['digest-brief.ts', ['#digest']], ['review-page.ts', ['#merge-requests']], ['skills.ts', ['#skills']],
     ['worklog.ts', ['#worklog']], ['worklog-day.ts', ['#worklog']], ['ticket-page.ts', ['#fixture/SF-4/ticket']], ['planner.ts', ['#fixture/SF-4/ticket']],
-    ['composer.ts', [J]], ['last-review.ts', [J]], ['stop-words.ts', [J]], ['review-results.ts', [J, `${J}/mr`]],
-    ['job-page.ts', [J, `${J}/mr`, `${J}/changes`]], ['job-screens.ts', [J, `${J}/mr`, `${J}/changes`]],
+    // The stop card's files show the stopped job too (SF-5, its gate_rounds stop).
+    ['composer.ts', [J, S5]], ['last-review.ts', [J]], ['stop-words.ts', [J, S5]], ['review-results.ts', [J, `${J}/mr`]],
+    ['job-page.ts', [J, S5, `${J}/mr`, `${J}/changes`]], ['job-screens.ts', [J, S5, `${J}/mr`, `${J}/changes`]],
   ];
   for (const [name, hashes] of cases) {
     assert.deepEqual(dashboardHashesOf([`factory/web/${name}`]), hashes, name);
@@ -77,7 +79,7 @@ test('each file of factory/web/ shows its pages; every other file there and ever
     assert.deepEqual(dashboardHashesOf([path]), [], path);
   }
   // Each page once, in PAGES order, whatever the order of the files.
-  assert.deepEqual(dashboardHashesOf(['factory/web/job-page.ts', 'factory/web/goals.ts', 'factory/web/board.ts', 'factory/web/home.ts', 'factory/web/board.ts']), ['#board', '#home', '#goals', J, `${J}/mr`, `${J}/changes`]);
+  assert.deepEqual(dashboardHashesOf(['factory/web/job-page.ts', 'factory/web/goals.ts', 'factory/web/board.ts', 'factory/web/home.ts', 'factory/web/board.ts']), ['#board', '#home', '#goals', J, S5, `${J}/mr`, `${J}/changes`]);
   assert.deepEqual(dashboardHashesOf(['factory/web/skills.ts', 'factory/static/app.css']), [...shared.slice(0, 4), '#skills', ...shared.slice(4)].filter((hash, index, all) => all.indexOf(hash) === index).sort((a, b) => ALL.indexOf(a) - ALL.indexOf(b)));
   assert.deepEqual(dashboardLabels(['#board', J]), ['#board [light]', '#board [dark]', `${J} [light]`, `${J} [dark]`]);
 });
@@ -314,7 +316,7 @@ test('the capture: the worktree\'s scripts compiled, then each page in each them
   await mkdir(tmp);
   const ok = await writeFakeChrome(root, 'ok');
   const paths = ['factory/web/board.ts', 'factory/web/composer.ts', 'factory/src/a.ts'];
-  const hashes = ['#board', J];
+  const hashes = ['#board', J, S5];
   const captured = await captureDashboard({ worktree: await worktree('wt-ok'), paths, hidden: [], signal: new AbortController().signal, env: { SF_DASHBOARD_CHROME: ok.path }, tmp, bwrap });
   assert.deepEqual(captured.expectedLabels, dashboardLabels(hashes));
   assert.deepEqual(captured.shots.map((shot) => shot.label), dashboardLabels(hashes));

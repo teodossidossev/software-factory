@@ -24,7 +24,7 @@ import { attachCommandResult, attachmentGapLine, type CommandRun, commandOutcome
 import { type AttemptRef, type Check, checkCommandEvidence, type CommandCheck, readCommandCheck, reusedSource } from '../src/execution/workflow-command-adapters.js';
 import { type Job, JobStore } from '../src/jobs.js';
 import type { MergeCheck, MergeCheckRun } from '../src/merge-check.js';
-import { Redactor } from '../src/redact.js';
+import { Redactor, WITHHELD_LINE } from '../src/redact.js';
 import { saveRegistry } from '../src/registry.js';
 import { type E2eArtifacts, MAX_SCREENSHOT_BYTES, PNG_SIGNATURE, SETUP_FAILED } from '../src/e2e-artifacts.js';
 import { evidenceBytes, evidenceLimit, lastBytes, logText, MAX_EVIDENCE_BYTES, OutputTail, recordCommandResult } from '../src/result-evidence.js';
@@ -150,7 +150,7 @@ test('the log\'s bound: at most 256 KiB of the output\'s end, from its first who
   assert.equal(lastBytes(Buffer.from(`xy\nz${body}`)).bytes.length, 0);
 });
 
-test('the log\'s redaction runs after the cut: a secret cut at the start goes with its partial line, a whole one is [redacted]; an output that shows a home dotfile is withheld', () => {
+test('the log\'s redaction runs after the cut: a secret cut at the start goes with its partial line, a whole one is [redacted]; a line that shows a home dotfile is replaced', () => {
   // The cut falls 15 bytes into the first line, inside the secret (bytes 5 to 33 of it).
   const first = `head ${SECRET} tail\n`;
   const last = `last ${SECRET}\n`;
@@ -237,7 +237,9 @@ test('the log\'s redaction runs after the cut: a secret cut at the start goes wi
   const cutInside = logText(tailOf(single, 4096), scrub)!;
   assert.deepEqual(cutInside, { text: '', cut: true });
   assert.equal(cutInside.text.includes(SECRET.slice(15)), false);
-  assert.equal(logText(tailOf(`cat ${HOME}/.ssh/id_rsa\n-----BEGIN\n`), scrub), undefined);
+  // A line that shows a home dotfile is replaced; a whole private key block after it is [redacted] as before.
+  assert.deepEqual(logText(tailOf(`cat ${HOME}/.ssh/id_rsa\n-----BEGIN\n`), scrub), { text: `${WITHHELD_LINE}\n-----BEGIN\n`, cut: false, withheld: 1 });
+  assert.deepEqual(logText(tailOf(`cat ${HOME}/.ssh/id_rsa\n${key}`), scrub), { text: `${WITHHELD_LINE}\n[redacted]\n`, cut: false, withheld: 1 });
   assert.equal(scrub.withholds(`${HOME}/.codex/auth.json`), true);
   assert.equal(scrub.withholds('/wt/T-1/src/a.ts'), false);
 });
@@ -263,6 +265,97 @@ async function recordTests(dir: string, jobDir: string, classic: TestsRecord, ou
 }
 
 const testsResults = async (jobs: JobStore, job: Job): Promise<ReviewResult[]> => (await jobReviewResults(jobs, job)).filter((result) => result.step === 'tests');
+
+test('a tests run whose lines name home files keeps its log: exactly those lines replaced, the others redacted as before, the note counting them; an environment dump or a redaction across a line break is withheld whole', async () => {
+  // Lines that name ~/.codex and ~/.ssh, the short way and by the absolute path, and the other lines.
+  const named = ['✔ refuses ~/.codex/auth.json (1 ms)', `✔ refuses ${HOME}/.ssh/id_rsa`, 'reads $HOME/.local/state/x', `cat ${HOME}/.codex/config.toml`, '✔ ~/.ssh/config is never read', '~/.ssh/known_hosts'];
+  const others = ['✔ reads the config (3 ms)', `token ${SECRET} in the output`, 'ok 12 - a path of the worktree /wt/T-1/src/a.ts', '', 'ℹ pass 12', `${WITHHELD_LINE} as a test name`];
+  const lines = [named[5]!, others[0]!, named[0]!, others[1]!, named[1]!, named[2]!, others[2]!, named[3]!, others[3]!, named[4]!, others[4]!, others[5]!];
+  const output = `${lines.join('\n')}\n`;
+  // Withheld whole until now, line by line it is only the named ones.
+  assert.equal(scrub.withholds(output), true);
+  assert.deepEqual(lines.map((line) => scrub.withholds(line)), lines.map((line) => named.includes(line)));
+  const kept = logText(tailOf(output), scrub)!;
+  assert.deepEqual(kept, { text: `${lines.map((line) => (named.includes(line) ? WITHHELD_LINE : scrub.freeText(line))).join('\n')}\n`, cut: false, withheld: named.length });
+  assert.equal(kept.text.split('\n')[1], '✔ reads the config (3 ms)');
+  assert.equal(kept.text.split('\n')[3], 'token [redacted] in the output');
+  // Nothing withheld until now is in it: no named line, no secret, no line and no whole the redactor withholds.
+  assert.ok(named.every((line) => !kept.text.includes(line)) && !kept.text.includes(SECRET) && !kept.text.includes(HOME) && !kept.text.includes('~/.'));
+  assert.equal(scrub.withholds(kept.text), false);
+  assert.ok(kept.text.split('\n').every((line) => !scrub.withholds(line)));
+
+  // An environment dump is withheld whole, with or without lines that name home files.
+  assert.equal(logText(tailOf('ok\nALPHA=1\nexport BETA=2\ndeclare -x GAMMA=3\n'), scrub), undefined);
+  assert.equal(logText(tailOf(`~/.ssh/config\nALPHA=1\nBETA=2\nGAMMA=${HOME}/.codex/auth.json\n`), scrub), undefined);
+  // A match of the redaction across a line break that runs into a replaced line is withheld whole: the
+  // replaced line could leave the rest of it unmatched.
+  const begin = `${'-'.repeat(5)}BEGIN OPENSSH ${['PRIVATE', 'KEY'].join(' ')}${'-'.repeat(5)}`;
+  const end = `${'-'.repeat(5)}END OPENSSH ${['PRIVATE', 'KEY'].join(' ')}${'-'.repeat(5)}`;
+  const keyBody = 'b3BlbnNzaC1rZXktdjEAAAAA';
+  assert.equal(logText(tailOf(`${HOME}/.ssh/id_ed25519: ${begin}\n${keyBody}\n${end}\n`), scrub), undefined);
+  assert.equal(logText(tailOf(`${begin}\n${keyBody}\n${end} read from ~/.ssh/id_ed25519\n`), scrub), undefined);
+  // The same after an earlier replacement on a line before it moved the replaced line (a secret shorter as [redacted]).
+  assert.equal(logText(tailOf(`token ${SECRET}\n~/.ssh/config ${begin}\n${keyBody}\n${end}\n`), scrub), undefined);
+  const multi = new Redactor({ cwd: '/wt/T-1', env: { FAKE_SPLIT_VALUE: 'first-half-0123\nsecond-half-4567' }, home: HOME });
+  assert.equal(logText(tailOf('~/.ssh/config first-half-0123\nsecond-half-4567\n'), multi), undefined);
+  assert.equal(logText(tailOf('first-half-0123\nsecond-half-4567 ~/.ssh/config\n'), multi), undefined);
+  assert.equal(multi.freeText('second-half-4567'), 'second-half-4567', 'the second half alone would not be redacted');
+  // One that touches no replaced line is redacted as before, the replaced lines kept as the marker: a
+  // whole private key below a line that names ~/.ssh, a secret with a line break in it, and both after
+  // a replacement that moved the lines.
+  assert.deepEqual(logText(tailOf(`~/.ssh/config\n${begin}\n${keyBody}\n${end}\nafter the key\n`), scrub), { text: `${WITHHELD_LINE}\n[redacted]\nafter the key\n`, cut: false, withheld: 1 });
+  assert.deepEqual(logText(tailOf(`${begin}\n${keyBody}\n${end}\n~/.ssh/config\n`), scrub), { text: `[redacted]\n${WITHHELD_LINE}\n`, cut: false, withheld: 1 });
+  assert.deepEqual(logText(tailOf('~/.ssh/config\nfirst-half-0123\nsecond-half-4567\nok\n'), multi), { text: `${WITHHELD_LINE}\n[redacted]\nok\n`, cut: false, withheld: 1 });
+  assert.deepEqual(logText(tailOf(`token ${SECRET}\n~/.ssh/config\n${begin}\n${keyBody}\n${end}\n~/.codex/auth.json\n`), scrub),
+    { text: `token [redacted]\n${WITHHELD_LINE}\n[redacted]\n${WITHHELD_LINE}\n`, cut: false, withheld: 2 });
+  // A log the redaction makes longer than the bound (each marker longer than its line, each 8-character
+  // value longer as [redacted]): the note counts only the replaced lines the bound kept, never a line of
+  // the output that reads as the marker.
+  const grow = new Redactor({ cwd: '/wt/T-1', env: { FAKE_EIGHT_CHARS: 'abcdefgh' }, home: HOME });
+  const atBound = (head: string, tail: string): string => {
+    const values = 'abcdefgh\n'.repeat(1000);
+    const pad = `${'p'.repeat(MAX_EVIDENCE_BYTES - Buffer.byteLength(head + values + tail) - 1)}\n`;
+    const output = `${head}${values}${pad}${tail}`;
+    assert.equal(Buffer.byteLength(output), MAX_EVIDENCE_BYTES);
+    return output;
+  };
+  const literal = `${WITHHELD_LINE}\n`;
+  const dropped = logText(tailOf(atBound('~/.s/a\n~/.s/b\n~/.s/c\n', literal.repeat(3)), 4096), grow)!;
+  assert.equal(dropped.cut, true);
+  assert.ok(dropped.text.endsWith(`${'p'.repeat(10)}\n${literal.repeat(3)}`) && !dropped.text.startsWith(WITHHELD_LINE), dropped.text.slice(0, 40));
+  assert.equal(dropped.withheld, undefined);
+  const some = logText(tailOf(atBound('~/.s/a\n~/.s/b\n~/.s/c\n', `~/.s/d\n${literal}~/.s/e\n`), 4096), grow)!;
+  assert.equal(some.cut, true);
+  assert.ok(some.text.endsWith(literal.repeat(3)));
+  assert.equal(some.withheld, 2);
+  // Recorded, the note says so: nothing withheld among the lines kept, or two.
+  const bounded = await stateWith();
+  try {
+    assert.deepEqual(await recordTests(bounded.dir, bounded.jobDir, record(), atBound('~/.s/a\n', literal.repeat(3)), async () => grow), []);
+    assert.deepEqual(await recordTests(bounded.dir, bounded.jobDir, record({ started_at: END }), atBound('~/.s/a\n', `~/.s/d\n${literal}~/.s/e\n`), async () => grow), []);
+    const [none, two] = await testsResults(bounded.jobs, bounded.job);
+    assert.equal(none!.evidence[0]!.note, `the last ${MAX_EVIDENCE_BYTES / 1024} KiB of the command's combined stdout and stderr, from its first whole line, redacted`);
+    assert.equal(two!.evidence[0]!.note, `the last ${MAX_EVIDENCE_BYTES / 1024} KiB of the command's combined stdout and stderr, from its first whole line, redacted; 2 lines withheld: they name a file of the home`);
+  } finally {
+    await rm(bounded.dir, { recursive: true, force: true });
+  }
+  // A line with spaces and a newline-free path of the home with spaces in it, and the first and the last line.
+  assert.deepEqual(logText(tailOf(`cat '${HOME}/.my dir/a b.txt'\nmiddle\n~/.ssh/a`), scrub), { text: `${WITHHELD_LINE}\nmiddle\n${WITHHELD_LINE}`, cut: false, withheld: 2 });
+
+  // Recorded: the log is the evidence, its note says how many lines were withheld.
+  const { dir, jobs, jobDir, job } = await stateWith();
+  try {
+    assert.deepEqual(await recordTests(dir, jobDir, record(), output), []);
+    assert.deepEqual(await recordTests(dir, jobDir, record({ started_at: END }), `ok\n${named[0]}\n`), []);
+    const [many, one] = await testsResults(jobs, job);
+    assert.deepEqual([many!.status, many!.omissions, many!.evidence.length], ['pass', [], 1]);
+    assert.equal(many!.evidence[0]!.note, `the command's combined stdout and stderr, redacted; ${named.length} lines withheld: they name a file of the home`);
+    assert.equal(one!.evidence[0]!.note, "the command's combined stdout and stderr, redacted; 1 line withheld: it names a file of the home");
+    assert.equal((await evidenceBytes(jobDir, many!, many!.evidence[0]!.path))?.toString('utf8'), kept.text);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
 
 test('a recorded attempt: its log in evidence/tests/<attempt>/ first, mode 0600, its result under the same attempt; two runs of one iteration keep their own attempts and logs; no output keeps no log', async () => {
   const { dir, jobs, jobDir, job } = await stateWith();
@@ -336,7 +429,7 @@ test('a redaction that cannot be built: the result still written, reasons null, 
     assert.deepEqual(await recordTests(dir, jobDir, record({ outcome: 'failed', exit_code: 2, reason: 'in /tmp/x' }), 'output\n', async () => {
       throw new Error('Regular expression too large');
     }), []);
-    assert.deepEqual(await recordTests(dir, jobDir, record({ started_at: END }), `${HOME}/.ssh/id_rsa\n`), []);
+    assert.deepEqual(await recordTests(dir, jobDir, record({ started_at: END }), `ALPHA=1\nBETA=2\nGAMMA=${HOME}/.ssh/id_rsa\n`), []);
     const [failed, withheld] = await testsResults(jobs, job);
     assert.deepEqual([failed!.status, failed!.reason, failed!.classic_reason, failed!.evidence, failed!.omissions], ['fail', null, null, [], [{ kind: 'log', reason: 'redaction unavailable' }]]);
     assert.deepEqual([withheld!.status, withheld!.evidence, withheld!.omissions], ['pass', [], [{ kind: 'log', reason: 'output withheld' }]]);
@@ -582,7 +675,7 @@ test('a merge check\'s shadow: one attempt per run with its own worktree\'s log,
   const { dir, jobs, jobDir, job } = await stateWith(2);
   try {
     // Each round is redacted against its own worktree, here under a dot folder of the home: a path
-    // of the other round's worktree is a home dotfile to it (withheld), its own is not.
+    // of the other round's worktree is a home dotfile to it (its line withheld), its own is not.
     const [one, two, three] = [1, 2, 3].map((n) => join(homedir(), '.sf-results-wt', `.merge-check-T-1-00000000000${n}`));
     const shadow = new MergeCheckShadow();
     // Rounds a few ms apart, as runs are: their attempts sort by start.
@@ -598,11 +691,12 @@ test('a merge check\'s shadow: one attempt per run with its own worktree\'s log,
     await shadow.record(jobs, job, check);
     const results = (await jobReviewResults(jobs, job)).filter((result) => result.step === 'merge_check');
     assert.deepEqual(results.map((result) => [result.iteration, result.status, result.reason, result.evidence.length, result.omissions]), [
-      [2, 'pass', null, 0, [{ kind: 'log', reason: 'output withheld' }]], [2, 'pass', null, 1, []], [2, 'fail', refusal.message, 1, []],
+      [2, 'pass', null, 1, []], [2, 'pass', null, 1, []], [2, 'fail', refusal.message, 1, []],
     ]);
-    const logs = await Promise.all(results.slice(1).map(async (result) => readFile(join(jobDir, result.evidence[0]!.path), 'utf8')));
-    assert.deepEqual(logs, [`round two passed in ${two!}\n`, 'round three passed\n']);
-    assert.ok(results.slice(1).every((result) => result.evidence[0]!.path === `evidence/merge_check/${result.attempt}/output.log`));
+    const logs = await Promise.all(results.map(async (result) => readFile(join(jobDir, result.evidence[0]!.path), 'utf8')));
+    assert.deepEqual(logs, [`${WITHHELD_LINE}\n`, `round two passed in ${two!}\n`, 'round three passed\n']);
+    assert.match(results[0]!.evidence[0]!.note, /; 1 line withheld: it names a file of the home$/);
+    assert.ok(results.every((result) => result.evidence[0]!.path === `evidence/merge_check/${result.attempt}/output.log`));
     assert.equal((await readdir(jobDir)).filter((name) => name.startsWith('merge-check-2.result-')).length, 3);
 
     const before = new MergeCheckShadow();

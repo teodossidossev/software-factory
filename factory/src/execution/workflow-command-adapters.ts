@@ -12,15 +12,20 @@
 // of the original pass it names (originalPass), read by its own id, so an overwritten classic
 // record does not matter; reusedSource binds that pass when the test step writes a reuse. Anything not proved is a proof gap: needs_human after a completion or an
 // Accept, a skip when a step was bypassed. No raw command and no evidence bytes leave this module.
+// The quality floor before the commit is read here too (readFloor), and its Retry routed or refused
+// (floorRetry, floorRetryAsked) before anything is written.
+import { FactoryError } from '../errors.js';
 import type { Job, JobStore } from '../jobs.js';
 import type { Workspace } from '../registry.js';
 import { evidenceBytes } from '../result-evidence.js';
 import { readCommandAttempt } from '../review-result-store.js';
 import { ATTEMPT_ID, type CommandProof, commandSha256, GIT_OBJECT, isIsoUtc, type ProofOutcome, readSource, type ReviewResult } from '../review-results.js';
 import type { CommandSource, ReusedRun, TestsRecord } from '../test-command.js';
-import type { JoinRecord, WorkflowCheckpointV1 } from '../workflow-checkpoint-schema.js';
-import type { WorkflowCheckpointStore } from '../workflow-checkpoint.js';
-import type { WorkflowResult } from '../workflow-evaluator.js';
+import type { ContinuationRecord, JoinRecord, WorkflowCheckpointV1 } from '../workflow-checkpoint-schema.js';
+import { positionOf, type WorkflowCheckpointStore } from '../workflow-checkpoint.js';
+import { evaluateCommand, type WorkflowContext, type WorkflowDecision, type WorkflowResult } from '../workflow-evaluator.js';
+import { isStockTransition } from '../workflow-graph.js';
+import type { VerifiedSnapshot } from '../workflow-snapshot.js';
 import type { E2eStep } from './e2e-step.js';
 import type { TestsContext, TestStep } from './test-step.js';
 
@@ -296,6 +301,123 @@ export async function checkCommandEvidence(jobs: JobStore, job: Job, checks: rea
   return missing.length > 0 || first === undefined ? { status: 'needs_human', reason: 'no_readable_evidence', missing } : { status: 'pass', ...first };
 }
 
+// The stop of the quality floor before the commit (the evidence step, src/execution/workflow-dispatch-steps.ts).
+export const FLOOR_UNMET = 'workflow_floor_unmet';
+
+// A required check of the frozen quality floor: its step's ID and its command.
+export type RequiredCheck = { id: string; check: Check };
+
+// The quality floor as read: met, or unmet with each required check that does not meet it and why
+// ("<id>: <reason>"), and, when every one meets it, those that cite no readable evidence file of
+// their own (noEvidence).
+export type Floor = { met: true } | { met: false; unmet: string[]; noEvidence: RequiredCheck[] };
+
+// The frozen quality floor before the commit: each required check (in the snapshot's order) met by a
+// pass of its own run, a pass reused on the same tree (the iteration's commit_tree) and command, or
+// the user's Accept over a proved failure (readCommandCheck's bypass), and each citing a readable
+// evidence file of its own (checkCommandEvidence). No required check: met.
+export async function readFloor(jobs: JobStore, job: Job, required: readonly RequiredCheck[], workspace: Partial<Pick<Workspace, 'testCommand' | 'e2eCommand'>> | undefined): Promise<Floor> {
+  const tree = (await jobs.readMeta(job.workspace, job.ticket, job.iteration).catch(() => undefined))?.commit_tree;
+  const checks = await Promise.all(required.map(({ check }) => readCommandCheck(jobs, job, check, tree, check === 'e2e' ? workspace?.e2eCommand : workspace?.testCommand, 'bypass')));
+  const unmet = checks.flatMap((check, index) => (check.floorEligible ? [] : [`${required[index]!.id}: ${check.reason ?? check.disposition}`]));
+  if (unmet.length > 0) {
+    return { met: false, unmet, noEvidence: [] };
+  }
+  const evidence = checks.length > 0 ? await checkCommandEvidence(jobs, job, checks) : undefined;
+  return evidence === undefined || evidence.status === 'pass' ? { met: true } : { met: false, unmet: [], noEvidence: evidence.missing.map((index) => required[index]!) };
+}
+
+// What a Retry at the quality floor's stop runs again, the same for the stop's message and for the
+// Retry (floorRetry): when every required check meets the floor but some cite no readable evidence,
+// the first of those, with MR preparation's stock edge retry_<check>_unavailable
+// (src/workflow-graph.ts's STOCK_EDGES, which every workflow frozen from the classic template
+// declares) and that edge node's last completed attempt, which planned the check. Else why not.
+export function floorRetryTarget(
+  snapshot: Pick<VerifiedSnapshot['payload'], 'template_id' | 'workflow'>, checkpoint: WorkflowCheckpointV1, floor: Floor, handler: (stepId: string) => string | undefined,
+): { id: string; check: Check; edgeIndex: number; earlier: WorkflowResult } | string {
+  if (floor.met || floor.unmet.length > 0 || floor.noEvidence.length === 0) {
+    return floor.met ? 'the floor is met now' : `the floor is not met (${floor.unmet.join('; ')})`;
+  }
+  const { id, check } = floor.noEvidence[0]!;
+  const transitions = snapshot.workflow.transitions ?? [];
+  const edgeIndex = transitions.findIndex((transition) => transition.id === `retry_${check}_unavailable` && isStockTransition(snapshot.template_id, transition));
+  const earlier = edgeIndex < 0 ? undefined : checkpoint.results[transitions[edgeIndex]!.from.node];
+  const planned = earlier === undefined ? [] : checkpoint.joins?.[earlier.attempt]?.plan.childIds ?? [];
+  return earlier === undefined || !planned.some((childId) => handler(childId) === check) ? `the workflow does not run ${id} again from MR preparation` : { id, check, edgeIndex, earlier };
+}
+
+// A Retry at the quality floor's stop, routed on the workflow: the job stopped at the evidence step
+// (the cursor's attempt completed at needs_human there), the floor read again (readFloor) and its
+// check without evidence run again through its stock edge (floorRetryTarget), matched on the last
+// attempt of the edge's node (MR preparation) as if that check could not run there
+// (src/workflow-evaluator.ts's evaluateCommand, from). The decision's source is the cursor's position. Refused (invalid_state) otherwise, before
+// anything is written: the Retry never goes to the classic handler, which would pin the run.
+// settings: the workspace's commands as the registry holds them now.
+export async function floorRetry(
+  jobs: JobStore, job: Job, snapshot: Pick<VerifiedSnapshot['payload'], 'template_id' | 'workflow' | 'required_check_ids'>, checkpoint: WorkflowCheckpointV1,
+  settings: { resolve?: (name: string) => Promise<Partial<Pick<Workspace, 'testCommand' | 'e2eCommand'>>> }, context: WorkflowContext, handler: (stepId: string) => string | undefined,
+): Promise<{ kind: 'decision'; decision: WorkflowDecision }> {
+  const refuse = (why: string): FactoryError => new FactoryError('invalid_state', `sf retry at the quality floor runs the checks again only when a check's evidence is missing; ${why}.`);
+  const workspace = await settings.resolve?.(job.workspace).catch(() => undefined);
+  const position = positionOf(checkpoint);
+  const here = checkpoint.results[position.stepId];
+  if (handler(position.stepId) !== 'evidence' || position.attempt === null || here?.attempt !== position.attempt || here.status !== 'needs_human') {
+    throw refuse('the job is not stopped at the quality floor');
+  }
+  const target = floorRetryTarget(snapshot, checkpoint, await readFloor(jobs, job, requiredChecks(snapshot, handler), workspace), handler);
+  if (typeof target === 'string') {
+    throw refuse(target);
+  }
+  const { id, check, edgeIndex, earlier } = target;
+  const facts = { ...context.facts, tests_unavailable: check === 'tests', e2e_unavailable: check === 'e2e' };
+  const evaluated = evaluateCommand(snapshot.workflow, position, 'retry', { ...context, facts }, { ...earlier, status: 'needs_human', findings: [] });
+  const rule = evaluated.kind === 'decision' && evaluated.decision.kind === 'retry' ? evaluated.decision.rule : undefined;
+  if (evaluated.kind !== 'decision' || rule?.kind !== 'edge' || rule.edgeIndex !== edgeIndex) {
+    throw refuse(`the workflow does not run ${id} again from MR preparation`);
+  }
+  return evaluated;
+}
+
+// Whether a command is the Retry at the quality floor's stop (WorkflowRecovery.command routes it with
+// floorRetry); refused (invalid_state) when the run cannot route it (routable false: no checkpoint,
+// a pinned one, no Retry edge declared), since the classic Retry would pin the run.
+export function floorRetryAsked(job: Job, kind: string, routable: boolean): boolean {
+  const asked = kind === 'retry' && job.state === 'needs_human' && job.error?.code === FLOOR_UNMET;
+  if (asked && !routable) {
+    throw new FactoryError('invalid_state', 'sf retry at the quality floor runs the checks again on the workflow, and this run cannot route it; tell the Implementer what to do, or abort the job.');
+  }
+  return asked;
+}
+
+// The snapshot's required checks the quality floor reads: each whose step runs the tests or the e2e command.
+export function requiredChecks(snapshot: Pick<VerifiedSnapshot['payload'], 'required_check_ids'>, handler: (stepId: string) => string | undefined): RequiredCheck[] {
+  return snapshot.required_check_ids.flatMap((id) => {
+    const check = typeof id === 'string' ? handler(id) : undefined;
+    return check === 'tests' || check === 'e2e' ? [{ id: id as string, check }] : [];
+  });
+}
+
+// The check a workflow Retry's stock continuation runs again: an e2e_unavailable stop's, or the
+// quality floor's taken through retry_e2e_unavailable, the e2e; any other Retry's the tests;
+// undefined for a continuation of another command.
+export function retriedOf(record: ContinuationRecord): Check | undefined {
+  if (record.action !== 'retry') {
+    return undefined;
+  }
+  const decision = record.route === 'workflow' ? record.decision : undefined;
+  const rule = decision?.kind === 'advance' || decision?.kind === 'back' || decision?.kind === 'retry' ? decision.rule : undefined;
+  return record.original_stop.code === 'e2e_unavailable' || (rule?.kind === 'edge' && rule.edgeId === 'retry_e2e_unavailable') ? 'e2e' : 'tests';
+}
+
+// The preparation a workflow continuation re-enters MR preparation from (carryProvedChecks' before):
+// its decision's source attempt's join; for the quality floor's Retry, whose source is the evidence
+// step, the join of the destination node's last completed attempt before attempt (the destination).
+export function continuedFrom(checkpoint: WorkflowCheckpointV1, record: Extract<ContinuationRecord, { route: 'workflow' }>, attempt: string): JoinRecord | undefined {
+  const source = record.decision.source.attempt;
+  const earlier = record.original_stop.code === FLOOR_UNMET ? checkpoint.results[checkpoint.position.stepId]?.attempt : undefined;
+  return source === null ? undefined : checkpoint.joins?.[source] ?? (earlier === undefined || earlier === attempt ? undefined : checkpoint.joins?.[earlier]);
+}
+
 // MR preparation re-entered by a check's stock continuation (an Accept over a proved failure, a
 // Retry) at its destination attempt: each planned child whose check the iteration's record already
 // proves (readCommandCheck's bypass: a pass of its own run, a reuse on the same tree and command, the
@@ -327,13 +449,14 @@ export async function carryProvedChecks(
 }
 
 // The check a workflow Retry asked to run again in the cursor's preparation attempt (its stock
-// continuation's destination: a tests_unavailable Retry's tests, an e2e_unavailable one's e2e) while
+// continuation's destination: a tests_unavailable Retry's tests, an e2e_unavailable one's e2e, the
+// quality floor's its check without evidence: retriedOf) while
 // that check's child is not completed, its new result not bound yet: a replay of the preparation
 // (MrPart.replayPreparation) runs it again too, whatever the iteration's record says.
 export function retriedCheck(checkpoint: WorkflowCheckpointV1 | undefined): 'tests' | 'e2e' | undefined {
   const attempt = checkpoint?.position.attempt ?? null;
   const record = attempt === null ? undefined : Object.values(checkpoint!.continuations ?? {}).find((each) => each.action === 'retry' && each.route === 'workflow' && each.destination_attempt === attempt);
-  const check = record === undefined ? undefined : record.original_stop.code === 'e2e_unavailable' ? 'e2e' : 'tests';
+  const check = record === undefined ? undefined : retriedOf(record);
   const child = check === undefined ? undefined : checkpoint!.joins?.[attempt!]?.childAttempts[check];
   return child !== undefined && checkpoint!.attempts[child]?.disposition !== 'completed' ? check : undefined;
 }

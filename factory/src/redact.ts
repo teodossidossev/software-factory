@@ -9,6 +9,8 @@ import { join } from 'node:path';
 
 // What a withheld command output or tool result becomes.
 export const WITHHELD = '[withheld: it may hold the environment or a file outside the worktree]';
+// What a line of a kept command log becomes when withholds() would withhold it (maskedLog).
+export const WITHHELD_LINE = '[line withheld: it names a file of the home]';
 const REDACTED = '[redacted]';
 // The environment variables whose values are not secret, named one by one: every other value is
 // redacted, whatever its length (a short one such as "1" or "on" then shows as [redacted:NAME]
@@ -238,10 +240,106 @@ export class Redactor {
     return this.#showsHomeFile(text) || this.#revealingOutput(text);
   }
 
+  // The lines of a text (their indexes in text.split('\n')) that withholds() withholds one by one;
+  // undefined for an environment dump, which is withheld whole.
+  withheldLines(text: string): Set<number> | undefined {
+    if (this.#environmentDump(text)) {
+      return undefined;
+    }
+    return new Set(text.split('\n').flatMap((line, index) => (this.withholds(line) ? [index] : [])));
+  }
+
+  // A command's output as a log keeps it (src/result-evidence.ts): redacted as freeText redacts it,
+  // with withheld, the number of its lines replaced. An output withholds() would withhold keeps its
+  // other lines, each line withholds() withholds (withheldLines) replaced by WITHHELD_LINE, unless
+  // it is an environment dump, withholds() still withholds it with those lines replaced, or a match of
+  // the redaction runs across a line break into or up to one of those lines (#followLines: a
+  // private key's block, a value on the next line, a secret with a line break in it), which the
+  // replaced line could cut short: then undefined, withheld whole. A match across line breaks that
+  // touches no replaced line (a whole private key below a line that names ~/.ssh) is redacted as freeText redacts it.
+  // at: where each replaced line starts in the redacted text (string indexes, in order), followed
+  // through the redaction of the text with them replaced as well; when a match there runs into or up
+  // to one, withheld whole too.
+  maskedLog(text: string): { text: string; withheld: number; at: number[] } | undefined {
+    if (!this.withholds(text)) {
+      return { text: this.freeText(text), withheld: 0, at: [] };
+    }
+    const lines = this.withheldLines(text);
+    if (lines === undefined) {
+      return undefined;
+    }
+    const masked = text.split('\n').map((line, index) => (lines.has(index) ? WITHHELD_LINE : line)).join('\n');
+    if (this.withholds(masked) || this.#followLines(text, lines) === undefined) {
+      return undefined;
+    }
+    const at = this.#followLines(masked, lines);
+    return at === undefined ? undefined : { text: this.freeText(masked), withheld: lines.size, at };
+  }
+
+  // Whether the text has as many lines in the shape of an environment dump as withhold it.
+  #environmentDump(text: string): boolean {
+    return (text.match(ENV_LINE)?.length ?? 0) >= ENV_LINES;
+  }
+
+  // freeText's redaction, in its order: the long environment values and the given secrets, then the keys.
+  #outputSteps(): Array<readonly [RegExp, string]> {
+    return [...(this.#outputPattern !== undefined ? [[this.#outputPattern, REDACTED] as const] : []), ...KEY_PATTERNS];
+  }
+
+  // The given lines of a text (indexes of text.split('\n')) followed through freeText's redaction
+  // (#outputSteps, in its order, on the text as each step left it): where each starts in the
+  // redacted text. Undefined when a match holds a line break and overlaps or borders one of them
+  // (replacing that line could cut the match short). A replacement's only reference is $1. Fails
+  // closed: a chain whose result is not freeText's own is undefined too.
+  #followLines(text: string, lines: ReadonlySet<number>): number[] | undefined {
+    // Each given line as [start, end) in the text as it stands.
+    let ranges: Array<[number, number]> = [];
+    let at = 0;
+    for (const [index, line] of text.split('\n').entries()) {
+      if (lines.has(index)) {
+        ranges.push([at, at + line.length]);
+      }
+      at += line.length + 1;
+    }
+    let result = text;
+    for (const [pattern, replacement] of this.#outputSteps()) {
+      // Each match in order: where it stood and how much its replacement changed the length.
+      const edits: Array<{ end: number; delta: number }> = [];
+      let touches = false;
+      result = result.replace(pattern, (match: string, ...args: unknown[]) => {
+        // The arguments after the match: its groups (strings or undefined), then its offset (the only number).
+        const start = args.find((arg): arg is number => typeof arg === 'number')!;
+        const group = typeof args[0] === 'string' ? args[0] : '';
+        const replaced = replacement.replace('$1', () => group);
+        touches ||= match.includes('\n') && ranges.some(([from, to]) => start <= to && start + match.length >= from);
+        edits.push({ end: start + match.length, delta: replaced.length - match.length });
+        return replaced;
+      });
+      if (touches) {
+        return undefined;
+      }
+      // A line moves by the matches that end before it; one within it changes its end. A match
+      // across a line break never lies within one (it touched it, above).
+      let shift = 0;
+      let next = 0;
+      ranges = ranges.map(([from, to]) => {
+        for (; next < edits.length && edits[next]!.end <= from; next += 1) {
+          shift += edits[next]!.delta;
+        }
+        const start = from + shift;
+        for (; next < edits.length && edits[next]!.end <= to; next += 1) {
+          shift += edits[next]!.delta;
+        }
+        return [start, to + shift];
+      });
+    }
+    return result === this.#outputText(text) ? ranges.map(([from]) => from) : undefined;
+  }
+
   // One free-text string of a reviewer's output, redacted (output).
   #outputText(text: string): string {
-    let result = this.#outputPattern !== undefined ? text.replace(this.#outputPattern, REDACTED) : text;
-    for (const [pattern, replacement] of KEY_PATTERNS) {
+    let result = text;
+    for (const [pattern, replacement] of this.#outputSteps()) {
       result = result.replace(pattern, replacement);
     }
     return result;
@@ -332,7 +430,7 @@ export class Redactor {
   // worktree's own paths aside: by default it lives under ~/.local/state), or an environment dump:
   // what a read outside the worktree prints. It withholds the output and marks the run.
   #showsHomeFile(text: string): boolean {
-    return text.includes(this.#codexHome) || this.#showsHomeDotfile(text) || (text.match(ENV_LINE)?.length ?? 0) >= ENV_LINES;
+    return text.includes(this.#codexHome) || this.#showsHomeDotfile(text) || this.#environmentDump(text);
   }
 
   // Text that shows such a file, or names one the short way (~/.codex/config.toml): withheld.

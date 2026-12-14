@@ -1,9 +1,10 @@
 // The output evidence of the command steps' results (src/review-results.ts: the workspace's tests,
 // the merge check's rounds, the e2e command): the command's combined stdout and stderr as it comes,
 // bounded to its last MAX_EVIDENCE_BYTES (OutputTail), cut to its first whole line, cleaned as the
-// classic records clean output, redacted as reviewer output is (Redactor.freeText) and kept as
+// classic records clean output, redacted as reviewer output is (Redactor.freeText) with each line
+// that shows or names a home file replaced by a fixed line (Redactor.maskedLog) and kept as
 // evidence/<step>/<attempt>/output.log of the job's directory, mode 0600, beside the attempt's
-// result (empty for a test command that printed nothing). Unless the output would be withheld (Redactor.withholds), the redaction cannot be built
+// result (empty for a test command that printed nothing). Unless the output is withheld whole (Redactor.maskedLog: an environment dump among others), the redaction cannot be built
 // or the file cannot be written: then the result says so in omissions, with a fixed reason. The
 // write, for every attempt, a log or not: the attempt's id first, claimed by an exclusive mkdir of
 // its own folder (a taken id tries a fresh one), the log through a temp file and a rename, then the
@@ -164,17 +165,36 @@ export function lastBytes(bytes: Buffer, midLine = false): { bytes: Buffer; cut:
 }
 
 // The log of an output as kept: its tail cut first (OutputTail.bytes: lastBytes, and the rest of a
-// private key the cut began in left out), cleaned (cleanOutput), then redacted (redactor.freeText),
-// and bounded again, since a redaction may lengthen it; withheld (undefined) when the redactor would
-// withhold the cut text (redactor.withholds). cut: whether anything of the output was left out.
-export function logText(output: OutputTail, redactor: Pick<Redactor, 'freeText' | 'withholds'>): { text: string; cut: boolean } | undefined {
+// private key the cut began in left out), cleaned (cleanOutput), then redacted with each line that
+// shows or names a home file replaced (redactor.maskedLog), and bounded again, since a redaction may
+// lengthen it; withheld whole (undefined) when maskedLog withholds the cut text (an environment dump
+// among others). cut: whether anything of the output was left out; withheld, only when any: how
+// many of the kept lines are replaced ones.
+export function logText(output: OutputTail, redactor: Pick<Redactor, 'maskedLog'>): { text: string; cut: boolean; withheld?: number } | undefined {
   const tail = output.bytes();
   const clean = cleanOutput(tail.bytes.toString('utf8'));
-  if (redactor.withholds(clean)) {
+  const masked = redactor.maskedLog(clean);
+  if (masked === undefined) {
     return undefined;
   }
-  const bounded = lastBytes(Buffer.from(redactor.freeText(clean), 'utf8'));
-  return { text: bounded.bytes.toString('utf8'), cut: tail.cut || bounded.cut };
+  const whole = Buffer.from(masked.text, 'utf8');
+  const bounded = lastBytes(whole);
+  // A bound that left lines out may have left replaced ones out too: only those that start within
+  // the bytes kept count, found by where maskedLog put them (masked.at), never by their text, which
+  // a line of the output may have too.
+  const from = whole.length - bounded.bytes.length;
+  let withheld = masked.withheld;
+  if (bounded.cut) {
+    // masked.at in order, each one's byte offset added up from the one before.
+    let bytes = 0;
+    let previous = 0;
+    withheld = masked.at.filter((at) => {
+      bytes += Buffer.byteLength(masked.text.slice(previous, at), 'utf8');
+      previous = at;
+      return bytes >= from;
+    }).length;
+  }
+  return { text: bounded.bytes.toString('utf8'), cut: tail.cut || bounded.cut, ...(withheld > 0 ? { withheld } : {}) };
 }
 
 // Claims a fresh attempt id (from startedAt) for step in the job's directory: its folder
@@ -244,10 +264,10 @@ async function keepArtifacts(artifacts: E2eArtifacts, redactor: Redactor | undef
   }
 }
 
-// What a log note says it holds.
-const noteOf = (cut: boolean): string => (cut
+// What a log note says it holds, and how many of its lines were withheld (logText's withheld).
+const noteOf = (cut: boolean, withheld = 0): string => `${cut
   ? `the last ${MAX_EVIDENCE_BYTES / 1024} KiB of the command's combined stdout and stderr, from its first whole line, redacted`
-  : "the command's combined stdout and stderr, redacted");
+  : "the command's combined stdout and stderr, redacted"}${withheld === 0 ? '' : `; ${withheld} ${withheld === 1 ? 'line' : 'lines'} withheld: ${withheld === 1 ? 'it names' : 'they name'} a file of the home`}`;
 
 // One attempt of a command step, as its hook knows it once the classic outcome is settled.
 export interface CommandAttempt {
@@ -315,7 +335,7 @@ export async function recordCommandResult(site: ResultSite, attempt: CommandAtte
     } else if (kept !== undefined) {
       try {
         await writeEvidence(own.folder, EVIDENCE_LOG, kept.text);
-        files.evidence.push({ kind: 'log', path: `${evidenceFolder(step, own.attempt)}${EVIDENCE_LOG}`, note: noteOf(kept.cut), producer: step, created_at: new Date().toISOString() });
+        files.evidence.push({ kind: 'log', path: `${evidenceFolder(step, own.attempt)}${EVIDENCE_LOG}`, note: noteOf(kept.cut, kept.withheld), producer: step, created_at: new Date().toISOString() });
       } catch { // the log could not be kept (its temp file is gone): the result says so, under the claimed id
         files.omissions.push({ kind: 'log', reason: 'write failed' });
       }

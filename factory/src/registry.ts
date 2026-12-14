@@ -228,6 +228,8 @@ const registrySchema = z.strictObject({
       issue_import: issueImportSchema.optional(),
       plan_revision: planRevisionSchema.optional(),
       auto_land: z.boolean().optional(),
+      // The heap cap in MB of the Node processes of the workspace's job agents (src/runner-memory.ts).
+      job_node_heap_mb: z.number().int().positive().optional(),
     }).refine((entry) => entry.e2e_ports === undefined || entry.e2e_command !== undefined, { message: 'e2e_ports needs e2e_command', path: ['e2e_ports'] }),
   ),
   digest: digestSettingsSchema.optional(),

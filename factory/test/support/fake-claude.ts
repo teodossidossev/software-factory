@@ -373,6 +373,18 @@ function giveStructuredOutput(output: unknown): Promise<string | undefined> {
 // The settings of Claude Code's Bash tool whose values the log keeps (SF-196).
 const SHELL_SETTINGS = ['BASH_DEFAULT_TIMEOUT_MS', 'BASH_MAX_TIMEOUT_MS', 'CLAUDE_CODE_DISABLE_BACKGROUND_TASKS'];
 
+// The run's NODE_OPTIONS and its own OOM score adjustment (null when /proc cannot be read): what
+// the job's runner gave its agents (src/runner-memory.ts).
+function memory(): { nodeOptions: string | null; oomScoreAdj: string | null } {
+  let oomScoreAdj: string | null;
+  try {
+    oomScoreAdj = readFileSync('/proc/self/oom_score_adj', 'utf8').trim();
+  } catch {
+    oomScoreAdj = null;
+  }
+  return { nodeOptions: process.env.NODE_OPTIONS ?? null, oomScoreAdj };
+}
+
 // What the log keeps of a user message's blocks.
 type LoggedBlock = { type: 'text'; text: string } | { type: 'image'; media_type: string; bytes: number; sha256: string } | { type: string };
 
@@ -381,7 +393,7 @@ async function run(prompt: string, blocks?: LoggedBlock[]): Promise<void> {
   const tmp = process.env.CLAUDE_CODE_TMPDIR;
   const tmpdir = tmp === undefined ? undefined : { path: tmp, mode: existsSync(tmp) ? statSync(tmp).mode & 0o777 : null };
   const shell = Object.fromEntries(SHELL_SETTINGS.filter((key) => process.env[key] !== undefined).map((key) => [key, process.env[key]]));
-  appendFileSync(join(home, `${name}.log`), `${JSON.stringify({ argv, prompt, sessionId, cwd: process.cwd(), env: Object.keys(process.env).sort(), shell, ...(tmpdir !== undefined ? { tmpdir } : {}), ...(blocks !== undefined ? { blocks } : {}) })}\n`);
+  appendFileSync(join(home, `${name}.log`), `${JSON.stringify({ argv, prompt, sessionId, cwd: process.cwd(), env: Object.keys(process.env).sort(), shell, memory: memory(), ...(tmpdir !== undefined ? { tmpdir } : {}), ...(blocks !== undefined ? { blocks } : {}) })}\n`);
   if (review) {
     void runReview();
     return;

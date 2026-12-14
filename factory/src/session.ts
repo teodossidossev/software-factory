@@ -27,6 +27,7 @@ import type { ResultRef } from './decision-records.js';
 import { claudeUsage } from './claude-usage.js';
 import { attemptId } from './review-results.js';
 import { IMPLEMENTER_TOOLS } from './rules.js';
+import { jobNodeOptions } from './runner-memory.js';
 import { claudeConfigDir, claudeUserSettings, type PathDenials, withSandboxDenials } from './sandbox-denials.js';
 import { factoryRoots, reapOrphanedSandboxes } from './sandbox-reaper.js';
 import { implementerSkills } from './skills.js';
@@ -65,7 +66,8 @@ const SANDBOX_HIDDEN_PATTERN = /^(ANTHROPIC_\w+|AWS_\w+|GOOGLE_\w+|CLOUD_ML_\w+|
 
 // The child's environment: the basics, proxies and the Anthropic/Claude auth variables, and the
 // cloud provider's when Claude Code runs on Bedrock or Vertex; nothing of the factory (SF_*) and no
-// inherited Claude session markers.
+// inherited Claude session markers. NODE_OPTIONS only as a job runner's heap cap (src/runner-memory.ts),
+// never the given environment's.
 export function sessionEnvironment(env: NodeJS.ProcessEnv = process.env): Record<string, string> {
   const cloud = CLOUD_PROVIDER_SWITCHES.some((name) => switchOn(env[name]));
   const result: Record<string, string> = {};
@@ -74,7 +76,8 @@ export function sessionEnvironment(env: NodeJS.ProcessEnv = process.env): Record
       result[name] = value;
     }
   }
-  return result;
+  const nodeOptions = jobNodeOptions();
+  return nodeOptions === undefined ? result : { ...result, NODE_OPTIONS: nodeOptions };
 }
 
 // One credentials.envVars deny entry of the sandbox settings (the installed SDK's shape) for each
@@ -155,6 +158,14 @@ const REAP_AFTER_QUERY_MS = 3_000;
 // file (a .claude/settings.json a job could have written) runs. The hooks passed to query(), such
 // as the file-tool guard, still do.
 export const JOB_SESSION_SETTINGS = { disableAllHooks: true } as const;
+
+// The settings of a job's Claude session given its environment (sessionEnvironment's result):
+// JOB_SESSION_SETTINGS, and the environment's NODE_OPTIONS (a job runner's heap cap) as the
+// settings' env, which Claude Code passes on to every command it runs. Claude Code itself is not
+// capped: the SDK starts it without the NODE_OPTIONS of the environment it is given.
+export function jobSessionSettings(environment: Record<string, string>): { disableAllHooks: true; env?: { NODE_OPTIONS: string } } {
+  return { ...JOB_SESSION_SETTINGS, ...(environment.NODE_OPTIONS !== undefined ? { env: { NODE_OPTIONS: environment.NODE_OPTIONS } } : {}) };
+}
 
 // The tools of every Implementer session, the smoke's included: IMPLEMENTER_TOOLS only (its
 // sub-agents inherit the session's tools), and no MCP server: strictMcpConfig with no mcpServers
@@ -671,7 +682,7 @@ export class ImplementerSession {
         cwd: this.#options.cwd,
         permissionMode: mode,
         settingSources: ['user', 'project'],
-        settings: { ...JOB_SESSION_SETTINGS },
+        settings: jobSessionSettings(environment),
         ...IMPLEMENTER_SESSION_TOOLS,
         disallowedTools: [...disallowedTools, ...(denials?.tools ?? [])],
         ...(allowed.length > 0 ? { allowedTools: allowed } : {}),

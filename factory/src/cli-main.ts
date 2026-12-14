@@ -50,6 +50,7 @@ import { localTime } from './local-time.js';
 import { budgetCommand, metrics } from './metrics-cli.js';
 import { passWanted, QueueStore, RunQueue } from './queue.js';
 import { followJobs, lockPath, runJob } from './runner.js';
+import { runnerLog, startRunnerMemory } from './runner-memory.js';
 import { applyNetDefaults } from './net-defaults.js';
 import { notifyConfig, notifyTaskCheck, sendNotification, stateNotifier, testNotification } from './notify.js';
 import {
@@ -657,10 +658,10 @@ async function run(args: string[]): Promise<void> {
     throw new UsageError('run needs <workspace> <ticket>.');
   }
   const [workspace, ticket] = checkJob(args, 'run');
-  // A runner may have been built before an update added a workspace setting: its registry reads
-  // leave unknown entry keys out and log them in runner.log, for as long as it runs.
-  setRegistryReadMode({ runner: (line) => console.log(`${new Date().toISOString()} runner ${process.pid}: ${line}`) });
+  // Registry reads leave unknown entry keys out and log them in runner.log (a runner built before an update added a setting); then the memory policy (runner-memory.ts), before any job work.
+  setRegistryReadMode({ runner: runnerLog });
   try {
+    await startRunnerMemory(workspace);
     await runJobOf(workspace, ticket);
   } finally {
     setRegistryReadMode('strict');

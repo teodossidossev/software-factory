@@ -1928,6 +1928,15 @@ ended. A restart of `sf serve` therefore leaves a working job working.
   (every 30 s), or every 10 minutes with `SF_HEALTH=off` (SF-154). It never throws into
   its caller: a failure is one log line (`sandbox reaper: failed: …`), and so is what it ended
   (`sandbox reaper: ended N orphaned sandboxes (M processes)`).
+- The runner's memory (SF-437, `src/runner-memory.ts`): once at its start, after its registry
+  reads are set to the runner mode and before any job work, the runner writes `1000` to its own
+  `/proc/self/oom_score_adj`. Claude Code, Codex and every command they start inherit the value, so
+  under memory pressure the kernel's OOM killer takes a runaway job's processes before `sf serve`,
+  which keeps its unit's value. A write that fails is one line in `runner.log` (`the OOM score could
+  not be raised to 1000 (<code>); the job goes on`), and the job goes on. Then it reads its
+  workspace's `job_node_heap_mb` (section Workspace registry) for its agents' `NODE_OPTIONS`; a
+  registry that cannot be read then leaves the cap out with one line in `runner.log`, and the job's
+  own reads of the workspace fail as before.
 - The runner's output goes to `runner.log` in the job directory. The dashboard of `sf serve`
   follows the state the runners write through the job files (`fs.watch`, and a look every second).
 - The Git operations on a workspace's checkout (fetch, worktree add and remove, the commit and
@@ -7565,11 +7574,26 @@ optional `issue_import` (`{on, prefixes, site, hook}`, section Issue import) let
 read the workspace's Jira issues; edit the file to set it (the Edit keeps it); it is read at
 each read. The optional `rules_skip` (SF-059: a list of globs) names the
 repository rule files not given to the agents (section Coding rules); edit the file to set it.
+The optional `job_node_heap_mb` (SF-437: a whole number of MB, 1 or more; zero, a negative number,
+a fraction or any other value makes the file invalid) caps Node's old-space heap in the processes
+the workspace's job agents start: the job's runner reads it once, when it starts, from its own
+workspace's entry, and every Claude Code session it runs (the Implementer's turns, the Claude
+review and its other read-only sessions, such as the last review and the simplification pass) and
+every Codex run it starts (the gate) pass `NODE_OPTIONS=--max-old-space-size=<MB>` to the
+commands they run: Codex has it in its environment, and Claude Code in its settings' `env`, which
+it passes on to every command it runs. Claude Code itself is not capped: the SDK starts it without
+the `NODE_OPTIONS` of the environment it is given.
+Without it the agents get no `NODE_OPTIONS` at all, as before; planner sessions and Task checks
+outside a runner never get one. A package script that sets `NODE_OPTIONS` decides for the
+processes it starts: when it appends its own `--max-old-space-size` after the inherited options,
+Node uses that later flag. The heap of `test_command` and `e2e_command` stays `SF_TEST_HEAP_MB`'s.
+Edit the file to set it (`sf workspace add` and the dashboard's form do not show it; the Edit keeps
+it); a change applies to the runners started after it.
 The optional `description`, `app` and `digest: {track, my_work}`, and the top-level `digest`
 settings, are the morning digest's (SF-103, section Morning digest); the optional top-level
 `explain: {on, language, model}` is the stop explanations' (SF-106, section Stop explanations). The Workspaces drawer's Edit
 changes an existing workspace's path, description, app, hand-over, colour, label and digest switches (the
-name stays; `work_checkout`, `rules_skip`, `guard`, `test_command`, `test_merged`, `e2e_command`, `e2e_ports`, `last_review_skill`, `notify`, `auto_queue`, `auto_planner` and `issue_import` are kept): its body has every field, `""` removes the
+name stays; `work_checkout`, `rules_skip`, `guard`, `test_command`, `test_merged`, `e2e_command`, `e2e_ports`, `last_review_skill`, `notify`, `auto_queue`, `auto_planner`, `issue_import` and `job_node_heap_mb` are kept): its body has every field, `""` removes the
 description, the app and the label, `"default"` the handoff, `"auto"` the color, and a body without
 `label` keeps the label; the path is checked as Add checks it, and a path change while the workspace has a live job is `workspace_busy`.
 

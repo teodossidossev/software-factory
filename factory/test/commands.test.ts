@@ -9,7 +9,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { answerLines, checkArgs, cliCommand, type Command, COMMAND_LIST, COMMANDS, type Serve, socketName, UsageError, usageLine, usageMessage } from '../src/commands.js';
+import { answerLines, checkArgs, cliCommand, type Command, COMMAND_LIST, COMMANDS, type Serve, socketCommand, socketName, UsageError, usageLine, usageMessage } from '../src/commands.js';
 import { readCoordinator } from '../src/coordinator.js';
 import { FactoryError } from '../src/errors.js';
 import { checkDecisionAuthority } from '../src/execution/workflow-decisions.js';
@@ -76,6 +76,9 @@ test('every command of the CLI is in sf help once, with its usage line; the line
   for (const command of COMMAND_LIST.filter((entry) => entry.description === undefined)) {
     assert.ok(!lines.some((line) => line.startsWith(`  sf ${command.name} `) || line === `  sf ${command.name}`), command.name);
   }
+  // SF-431: no pins group in the table, and no sf pins line in the help.
+  assert.deepEqual(COMMAND_LIST.filter((command) => words(command)[0] === 'pins').map((command) => command.name), []);
+  assert.ok(!lines.some((line) => /^ {2}sf pins\b/.test(line)), 'sf help has an sf pins line');
 });
 
 test('the one argument message of a command is built from its arguments and flags', () => {
@@ -199,6 +202,13 @@ test('the CLI\'s lookup: one word or a group\'s two; a group without one of its 
   for (const name of ['status', 'serve', 'ping', 'check', 'fix', 'clean', 'serve-busy', 'digest']) {
     assert.equal(cliCommand([name]), undefined, name);
   }
+  // SF-431: sf pins is gone, from the CLI and from the socket.
+  for (const argv of [['pins'], ['pins', 'resolve', '1'], ['pins', 'clear']]) {
+    assert.equal(cliCommand(argv), undefined, argv.join(' '));
+  }
+  for (const name of ['pins', 'pins-clear', 'pins-resolve']) {
+    assert.equal(socketCommand(name), undefined, name);
+  }
 });
 
 test('a wrong argument count gives the command\'s one message, from the CLI (exit 2, without sf serve) and from the socket (bad_request) alike', E2E, async () => {
@@ -248,7 +258,7 @@ test('while sf update drains or builds, a command not open while updating is ref
       }
     }
     assert.deepEqual(COMMAND_LIST.filter((command) => command.openWhileUpdating === true).map(socketName).sort(),
-      ['check', 'checks', 'coordinator', 'decision-list', 'digest-latest', 'mcp-port', 'mr-comments', 'mr-list', 'mr-status', 'norms', 'pause', 'ping', 'pins', 'pins-clear', 'pins-resolve', 'queue-list', 'serve-busy', 'skills', 'vision', 'worklog-list', 'worklog-show']);
+      ['check', 'checks', 'coordinator', 'decision-list', 'digest-latest', 'mcp-port', 'mr-comments', 'mr-list', 'mr-status', 'norms', 'pause', 'ping', 'queue-list', 'serve-busy', 'skills', 'vision', 'worklog-list', 'worklog-show']);
     // From the CLI: refused with exit 1; the open pause reaches the job (there is none).
     const accept = await runCli(env, ['accept', 'app', 'T-1']);
     assert.equal(accept.code, 1);

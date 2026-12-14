@@ -635,7 +635,7 @@ test('a scratch folder left by a killed runner goes once it is stale; a fresh on
 
 test('the fixture replies: every page\'s reads answered, the ready job\'s detail on its stream; an unknown path or job none', () => {
   const reads = [
-    '/api/jobs', '/api/health', '/api/coordinator', '/api/pins', '/api/goals', '/api/stats', '/api/workflows', '/api/digests', '/api/skills', '/api/skills/fixture-skill', '/api/worklog',
+    '/api/jobs', '/api/health', '/api/coordinator', '/api/goals', '/api/stats', '/api/workflows', '/api/digests', '/api/skills', '/api/skills/fixture-skill', '/api/worklog',
     '/api/workspaces/fixture/merge-requests', '/api/workspaces/fixture/merge-requests/7/overview', '/api/workspaces/fixture/merge-requests/7/threads',
     '/api/tickets/fixture/SF-4/page', '/api/tickets/fixture/SF-4/planner', '/api/jobs/fixture/SF-1', '/api/jobs/fixture/SF-1/stream', '/api/jobs/fixture/SF-1/changes', '/api/jobs/fixture/SF-1/mr-view',
   ];
@@ -643,6 +643,8 @@ test('the fixture replies: every page\'s reads answered, the ready job\'s detail
     assert.notEqual(fixtureReply(path, new URLSearchParams()), undefined, path);
   }
   assert.equal(fixtureReply('/api/nowhere', new URLSearchParams()), undefined);
+  // Point is gone (SF-431): the fixture answers no pins read.
+  assert.equal(fixtureReply('/api/pins', new URLSearchParams()), undefined);
   assert.equal(fixtureReply('/api/jobs/fixture/SF-77', new URLSearchParams()), undefined);
   assert.deepEqual(fixtureReply('/api/jobs/fixture/SF-1/file', new URLSearchParams('at=base&of=1&path=src%2Fgreeting.ts')), { kind: 'text', text: '// The greeting.\nexport const greeting = "hello";\n' });
   const stream = fixtureReply('/api/jobs/fixture/SF-1/stream', new URLSearchParams('from=0')) as { entries: Array<{ text?: string }> };

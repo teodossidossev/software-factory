@@ -5,7 +5,9 @@ was last checked. The mechanics are in the [trust model](guide/trust-model.md); 
 found the gaps are in [audits/](audits/README.md). Update this file whenever a change moves a line
 between "protected" and "open", and after every audit.
 
-Last checked: 2026-12-13, dashboard screenshots: a change of the factory's own dashboard is now
+Last checked: 2026-12-14, Point removed (SF-431). The unauthenticated /point window, /api/pins
+and sf pins are gone. The factory leaves existing pins.json files untouched and never reads them.
+Before it: 2026-12-13, dashboard screenshots: a change of the factory's own dashboard is now
 drawn in Chrome before it is ready, from the worktree's own scripts, in a sandbox of its own
 without network ("Dashboard screenshots are taken offline" below).
 Before it: 2026-12-13, memory containment (SF-410): on 2026-12-13 two test runs grew past
@@ -283,8 +285,7 @@ refused), and the factory's test command passed in a sandbox without network on 
     `SF_DASHBOARD_REMOTE_LOGINS`.
   - Approve, Retry, Create merge request, Merge, Archive and Merged — archive from there need the
     ticket typed again.
-  - A foreign web page cannot act on it, but for one thing you allow (a page you allow in the
-    factory window adds pins, below), nor show it inside a frame to trick a click
+  - A foreign web page cannot act on it, nor show it inside a frame to trick a click
     (`frame-ancestors 'none'`, `X-Frame-Options: DENY`).
   - No token is written to a log.
   - The coordinator's state (its status, its open questions and its chat link) is a local file
@@ -310,18 +311,6 @@ refused), and the factory's test command passed in a sandbox without network on 
     nothing, cannot move the page or open a window, and whose navigations stay on the dashboard's
     origin. The file itself is served only to that frame, at an address that never holds the
     token.
-  - A pin of point mode stores the page's hash or another page's address, a selector, up to 200
-    characters of the element's text, its position and the note, in `<state dir>/pins.json`
-    (mode 0600), on this machine only. It is written only through the dashboard's checked POSTs (the exact Origin, JSON, the
-    body's bound, strict bounded fields) or `sf pins`, both in `sf serve`. The page shows every pin
-    text as text, never as HTML, and no control character is stored (none but a line break and a
-    tab in the text and the note), so `sf pins` prints nothing a terminal would act on.
-  - The factory window (`http://127.0.0.1:<port>/point`) is the one page served without the
-    token: static, with no data, on the local listener only, never in a frame, and its script
-    loads only with the dashboard's cookie. It takes pins only from the page that opened it, only
-    after you press Allow in it, only for addresses of that page's own origin, and only through
-    `POST api/pins`; it tells the page nothing but each pin's number. The page never gets the token
-    or the cookie and sends `sf serve` no request.
   - The Workflow page's editor writes one settings file, a registered workspace's overlay
     (`workflows/<workspace>.yaml` in the settings folder). Its routes
     (`api/workspaces/<workspace>/workflow-overlay` and its `/validate` check) answer only on the
@@ -334,10 +323,6 @@ refused), and the factory's test command passed in a sandbox without network on 
     `workflows` folder it creates with mode 0700. The folder and the file are reached without
     following a link; a link, a file that is not regular or one with more than one link is refused.
     No refusal, diagnostic or log line holds the file's text, a path or an exception's details.
-  - A pin never holds the dashboard's token. A new pin, or a pin's note, with the token anywhere
-    in its address, route, selector, text or note is refused (`400 pin_holds_token`) before
-    anything is stored, whichever page it comes from; so neither `pins.json` nor `sf pins` shows
-    the token, also when something is pinned on the dashboard's own address.
 - **What is published is checked.**
   - The guard refuses a push or an MR text that holds a secret, in every workspace.
   - In a workspace with `"guard": true`, it also refuses the names on your private list and the
@@ -376,9 +361,6 @@ refused), and the factory's test command passed in a sandbox without network on 
 - **Code accepted at a clean round is not judged again by a later delta that leaves it alone.**
   A finding about it stands only when the delta breaks it or you ask for it after the clean round;
   a reviewer that misses that link lets it through.
-- **A pin from another page holds that page's text and address:** the coordinator reads them as
-  data, not instructions, and a note typed next to the pin is typed into that page, whose scripts
-  can read it.
 - **LFS content is not scanned for secrets in a workspace without the guard flag.** The guard reads
   an LFS file's pointer only.
 - **The network is open to the agents.** It has to be: Claude and Codex are remote models. The

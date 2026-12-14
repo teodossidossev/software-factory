@@ -205,7 +205,7 @@ test('the dot is in the top bar; header.js loads before zen.js before board.js, 
   assert.equal(page.document.querySelectorAll('#connection').length, 0);
   const scripts: Array<string | null> = page.document.querySelectorAll('script').map((node) => node.getAttribute('src'));
   assert.deepEqual(scripts, [...DASHBOARD_SCRIPTS] as Array<string | null>);
-  assert.deepEqual(scripts.slice(-3), ['health.js', 'pins.js', 'main.js']);
+  assert.deepEqual(scripts.slice(-2), ['health.js', 'main.js']);
   const at = (name: string): number => scripts.indexOf(name);
   assert.ok(at('zen.js') > 0, 'zen.js is registered');
   assert.deepEqual([at('zen.js') - at('header.js'), at('board.js') - at('zen.js')], [1, 1]);

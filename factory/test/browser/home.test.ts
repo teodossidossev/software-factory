@@ -2,7 +2,8 @@
 // with the stops, Review with the branch ready for review) each with one button to where the next
 // step is; Back and Escape from a job return to the Home with the focus on the card that opened it,
 // or on the Home's heading when the job has no card there; Open the Board keeps the workspace filter,
-// and the browser's Back and Forward move between the Home and the filtered Board.
+// and the browser's Back and Forward move between the Home and the filtered Board. With Point gone
+// (SF-431), Shift+P does nothing and no page asks for its window, scripts or pins.
 import assert from 'node:assert/strict';
 import { browserTest, type Fixture, JOBS, WS } from './support.js';
 
@@ -96,4 +97,61 @@ browserTest('home: Open the Board keeps the workspace filter; Back returns to th
   await fx.page.locator('#cols').waitFor();
   assert.deepEqual([hash(fx), await fx.page.locator('#workspace-filter').inputValue()], [`#board?ws=${WS}`, WS]);
   assert.deepEqual(fx.problems, []);
+});
+
+// SF-431: Point is gone. The paths it used, with or without the token prefix: its window, its four
+// scripts and the pins API with everything under it.
+const POINT_PATHS = new Set(['/point', '/pins.js', '/pin-selector.js', '/point.js', '/point-page.js', '/api/pins']);
+const pointRequest = (url: string): boolean => {
+  const path = new URL(url).pathname.replace(/^\/d\/[^/]+(?=\/)/, '');
+  return POINT_PATHS.has(path) || path.startsWith('/api/pins/');
+};
+
+browserTest('Home and Board navigation after Point removal', async (fx) => {
+  const requests: string[] = [];
+  fx.page.on('request', (request) => requests.push(request.url()));
+  await fx.open('');
+  await homeCard(fx, JOBS.ready).waitFor();
+  assert.equal(await fx.page.locator('#home').isVisible(), true);
+  // No Point control, panel, overlay or bookmarklet link is left in the page.
+  assert.equal(await fx.page.locator('#pin-layer, #pin-outline, #pin-note, #pins, #pins-open, #pins-bookmarklet, .pin-marker').count(), 0);
+
+  // Shift+P does nothing: the body's classes, its markup and the hash stay, and nothing takes the key.
+  const shiftP = await fx.page.evaluate(() => {
+    const look = () => ({ classes: document.body.className, markup: document.body.innerHTML, hash: location.hash });
+    const before = look();
+    const event = new KeyboardEvent('keydown', { key: 'P', code: 'KeyP', shiftKey: true, bubbles: true, cancelable: true });
+    document.body.dispatchEvent(event);
+    return { before, after: look(), prevented: event.defaultPrevented };
+  });
+  assert.deepEqual(shiftP.after, shiftP.before);
+  assert.equal(shiftP.prevented, false);
+
+  // Open the Board, a card into its Stream, and Escape back to the Board.
+  await fx.page.locator('#home-open-board').click();
+  await fx.page.locator('#cols').waitFor();
+  await fx.page.locator(`#cols .card[data-key="${WS}/${JOBS.working}"]`).click();
+  await fx.page.locator('#job').waitFor();
+  await fx.page.locator('#streamwrap').waitFor();
+  assert.equal(hash(fx), `#${WS}/${JOBS.working}`);
+  await fx.page.locator('#streamwrap').focus();
+  await fx.page.keyboard.press('Escape');
+  await fx.page.locator('#cols').waitFor();
+  assert.equal(await fx.page.locator('#home').isHidden(), true);
+
+  // Goals through More.
+  await fx.page.locator('#open-more').click();
+  await fx.page.locator('#open-goals').click();
+  await fx.page.locator('#goals').waitFor();
+  assert.equal(await fx.page.locator('#goals').isVisible(), true);
+
+  assert.ok(requests.some((url) => new URL(url).pathname.endsWith('/main.js')), 'the page loaded its scripts');
+  // The filter matches each former path, bare and under the token, and no surviving one.
+  const origin = new URL(fx.url).origin;
+  for (const path of [...POINT_PATHS, '/api/pins/1', '/api/pins/1/remove']) {
+    assert.deepEqual([pointRequest(`${origin}${path}`), pointRequest(`${fx.url}${path.slice(1)}?x=1`)], [true, true], path);
+  }
+  assert.deepEqual([`${fx.url}main.js`, `${fx.url}api/pinsx`, `${fx.url}api/jobs`].map(pointRequest), [false, false, false]);
+  assert.deepEqual(requests.filter(pointRequest), []);
+  assert.deepEqual(fx.problems.filter((problem) => !/^request failed: GET \S+\/api\/stream\?\S* net::ERR_ABORTED$/.test(problem)), []);
 });

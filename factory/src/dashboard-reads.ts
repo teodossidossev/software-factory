@@ -3,7 +3,7 @@
 // detail, Stream, MR text, Merge request screen, Changes and iteration files, a command step's
 // evidence file, the Stats page, the Goals page, the Workflow page, the
 // digests, the daily worklog, the health checks, the coordinator's state, a workspace's vision page, a ticket's
-// prototypes, the pins, the planned ticket page, a ticket's planner session, a Task file, a
+// prototypes, the planned ticket page, a ticket's planner session, a Task file, a
 // ticket's images, a workspace's merge requests) and the Task check's GET. Nothing here changes
 // anything but the record of a planner session that ended, which its read removes
 // (src/planner-session.ts plannerSession); every answer is written through the context.
@@ -20,7 +20,6 @@ import { sendJson, statusOf } from './http.js';
 import { ENGINE_STATUS, inspectWorkspaceEngine } from './workspace-engine.js';
 import { lineEntries, type StreamEntry, streamContext } from './job-stream.js';
 import type { Job } from './jobs.js';
-import { readPins } from './pins.js';
 import { evidenceBytes } from './result-evidence.js';
 import { jobCommandResult } from './review-result-store.js';
 import { listPrototypes, PROTOTYPE_FRAME_CSP, PROTOTYPE_PAGE_CSP, type PrototypeEntry, prototypePage, readPrototype } from './prototypes.js';
@@ -125,9 +124,6 @@ export function readHandlers(ctx: DashboardContext) {
     // name that is not an installed skill's is refused).
     { pattern: 'api/skills', when: noQuery, handler: async ({ res }) => sendJson(res, 200, skillsForClients(await skillsView(ctx.stateDir))) },
     { pattern: 'api/skills/*', when: noQuery, handler: ({ res, params: [name] }) => hostRead(res, skillText(name!)) },
-    // The dashboard's pins (src/pins.ts), every one in id order; an unreadable pins.json is refused
-    // (pins_unreadable) as the writes refuse it.
-    { pattern: 'api/pins', when: noQuery, handler: ({ res }) => hostRead(res, readPins(ctx.stateDir)) },
     // The morning digest: the list, newest first, and one stored record.
     { pattern: 'api/digests', when: (query) => digests !== undefined && noQuery(query), handler: async ({ res }) => sendJson(res, 200, await digests!.list()) },
     { pattern: 'api/digests/*', when: (query) => digests !== undefined && noQuery(query), handler: ({ res, params: [id] }) => digestRecord(res, id!) },

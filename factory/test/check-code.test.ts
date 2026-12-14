@@ -1,7 +1,7 @@
 // The code checks of npm test (SF-144), scripts/check-code.mjs run on temporary package trees: the
 // size limits (a warning past the 600-line target or a listed count, a failure past 800 lines or
 // that count plus 100) and the ratchet of code-size.json, which --update only ever lowers, no
-// script under static/, every web/*.ts a dashboard script or a script of POINT_SCRIPTS, no comment
+// script under static/, every web/*.ts a dashboard script (DASHBOARD_SCRIPTS), no comment
 // that cites a ticket, and every catch without a binding saying on its line why any failure there
 // is fine.
 import assert from 'node:assert/strict';
@@ -169,28 +169,16 @@ test('check-code: a web/*.ts file not in DASHBOARD_SCRIPTS fails; a declaration 
   await withTree({ 'web/extra.ts': lines(5), 'web/types.d.ts': lines(5) }, {}, async (root) => {
     const run = check(root);
     assert.equal(run.code, 1);
-    assert.match(run.stderr, /web\/extra\.ts: extra\.js is not in DASHBOARD_SCRIPTS/);
+    assert.match(run.stderr, /web\/extra\.ts: extra\.js is not in DASHBOARD_SCRIPTS of src\/dashboard\.ts\.$/m);
     assert.doesNotMatch(run.stderr, /types/);
   });
-});
-
-test('check-code: a web/*.ts file in POINT_SCRIPTS passes; one in neither list is named with both lists', async () => {
-  const both = `${DASHBOARD}export const POINT_SCRIPTS = ['point.js'] as const;\n`;
-  await withTree({ 'src/dashboard.ts': both, 'web/point.ts': lines(5) }, {}, async (root) => {
-    const run = check(root);
-    assert.equal(run.code, 0, run.stderr);
-  });
-  await withTree({ 'src/dashboard.ts': both, 'web/point.ts': lines(5), 'web/other.ts': lines(5) }, {}, async (root) => {
+  // DASHBOARD_SCRIPTS is the only list: another exported script list in src/dashboard.ts admits nothing.
+  const other = `${DASHBOARD}export const OTHER_SCRIPTS = ['extra.js'] as const;\n`;
+  await withTree({ 'src/dashboard.ts': other, 'web/core.ts': lines(5), 'web/extra.ts': lines(5) }, {}, async (root) => {
     const run = check(root);
     assert.equal(run.code, 1);
-    assert.match(run.stderr, /web\/other\.ts: other\.js is not in DASHBOARD_SCRIPTS or POINT_SCRIPTS of src\/dashboard\.ts\./);
-    assert.doesNotMatch(run.stderr, /point\.ts/);
-  });
-  // Without a POINT_SCRIPTS line, the list is empty.
-  await withTree({ 'web/point.ts': lines(5) }, {}, async (root) => {
-    const run = check(root);
-    assert.equal(run.code, 1);
-    assert.match(run.stderr, /web\/point\.ts: point\.js is not in DASHBOARD_SCRIPTS or POINT_SCRIPTS/);
+    assert.match(run.stderr, /web\/extra\.ts: extra\.js is not in DASHBOARD_SCRIPTS of src\/dashboard\.ts\.$/m);
+    assert.doesNotMatch(run.stderr, /core\.ts/);
   });
 });
 

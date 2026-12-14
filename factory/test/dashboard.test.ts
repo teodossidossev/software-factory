@@ -13,7 +13,7 @@ import { appendFile, chmod, mkdir, readdir, readFile, readlink, rm, stat, symlin
 import { join } from 'node:path';
 import { mock, test } from 'node:test';
 import {
-  checkDashboardPorts, DASHBOARD_SCRIPTS, dashboardRemoteLogins, dashboardScriptFiles, dashboardRemoteOrigins, jobDetail, MAX_STREAMS, POINT_SCRIPTS, pointScriptFiles, remoteDashboardUrls, removeToken,
+  checkDashboardPorts, DASHBOARD_SCRIPTS, dashboardRemoteLogins, dashboardScriptFiles, dashboardRemoteOrigins, jobDetail, MAX_STREAMS, remoteDashboardUrls, removeToken,
   startDashboard, STREAM_PAGE_LINES, TOKEN_FILE,
 } from '../src/dashboard.js';
 import { POST_ROUTES, type RouteName } from '../src/dashboard-routes.js';
@@ -28,7 +28,6 @@ import { markerPath } from '../src/update.js';
 import { ACCEPTANCE_FILE, READY_FILE } from '../src/ready-to-test.js';
 import { type EventRecord, type Job, JobStore } from '../src/jobs.js';
 import { buildPatch, fileChanges } from '../src/patch.js';
-import { readPins } from '../src/pins.js';
 import { saveRegistry } from '../src/registry.js';
 import { putVision, VISION_PAGE_CSP } from '../src/vision.js';
 import { PROTOTYPE_FRAME_CSP, PROTOTYPE_PAGE_CSP, prototypePage } from '../src/prototypes.js';
@@ -118,8 +117,8 @@ test('dashboard: token, static files with the security headers, 404 and 405 with
     // after workflow-graph.js; SF-416: the rail replaces the graph, workflow-graph.js gone, so
     // workflow-planning.js comes right after goals.js; SF-421: Zen's lamps, zen.js, right after
     // header.js, and the board's cards, board-cards.js, right after board.js; SF-423: the Coordinator
-    // card goes, coordinator.js with it).
-    assert.deepEqual([...DASHBOARD_SCRIPTS], ['core.js', 'pin-selector.js', 'job-screens.js', 'job-page.js', 'composer.js', 'last-review.js', 'review-results.js', 'stop-words.js', 'header.js', 'zen.js', 'board.js', 'board-cards.js', 'routing.js', 'home.js', 'ticket-page.js', 'planner.js', 'reports.js', 'goals.js', 'workflow-planning.js', 'workflow-view.js', 'workflow-editor.js', 'worklog.js', 'worklog-day.js', 'mr-row.js', 'review-page.js', 'digest-brief.js', 'setup.js', 'engine.js', 'skills.js', 'health.js', 'pins.js', 'main.js']);
+    // card goes, coordinator.js with it; SF-431: Point goes, pin-selector.js and pins.js with it).
+    assert.deepEqual([...DASHBOARD_SCRIPTS], ['core.js', 'job-screens.js', 'job-page.js', 'composer.js', 'last-review.js', 'review-results.js', 'stop-words.js', 'header.js', 'zen.js', 'board.js', 'board-cards.js', 'routing.js', 'home.js', 'ticket-page.js', 'planner.js', 'reports.js', 'goals.js', 'workflow-planning.js', 'workflow-view.js', 'workflow-editor.js', 'worklog.js', 'worklog-day.js', 'mr-row.js', 'review-page.js', 'digest-brief.js', 'setup.js', 'engine.js', 'skills.js', 'health.js', 'main.js']);
     // SF-136: every script of DASHBOARD_SCRIPTS is served as JavaScript, each with its own text (its
     // header names it); SF-137: none is longer than 2,500 lines.
     for (const file of DASHBOARD_SCRIPTS) {
@@ -164,7 +163,7 @@ test('dashboard: every script is served from the build output dist/web/, static/
   for (const { file, url, source } of files) {
     assert.deepEqual([url.href, source.href], [new URL(`dist/web/${file}`, packageDir).href, new URL(`web/${file.replace(/\.js$/, '.ts')}`, packageDir).href], file);
   }
-  assert.deepEqual((await readdir(new URL('static/', packageDir))).sort(), ['app.css', 'dashboard.html', 'favicon.svg', 'point.html']);
+  assert.deepEqual((await readdir(new URL('static/', packageDir))).sort(), ['app.css', 'dashboard.html', 'favicon.svg']);
   await withDashboard('dash-built', fakeActions(), async (dashboard) => {
     for (const { file, url } of files) {
       const reply = await fetchRaw(new URL(file, dashboard.url));
@@ -2091,120 +2090,94 @@ test('dashboard (SF-126): a token visit sets the local cookie; with it the page 
   }
 });
 
-// The factory window: GET and HEAD of exactly /point on the local listener go without the token
-// or the cookie (static, the headers of every answer, no cookie set, no opener policy); its script
-// and app.css need the cookie; its request stores a page pin with the exact Origin only.
-test('dashboard: the factory window /point is served without token or cookie on the local listener only; point.js and app.css need the cookie; its POST api/pins stores a page pin', async () => {
-  const { store, dashboard, token, remote } = await remoteDashboard('dash-point');
+// SF-431: Point is gone. Its window, its four scripts and its pins routes are paths like any other
+// unknown one: an authenticated GET is an empty 404 and an authenticated HEAD or POST an empty 405
+// that allows GET, with the token in the path or the cookie; /point without either is an empty 404
+// on the local listener, as every path is.
+const FORMER_POINT_PATHS = ['/point', '/pins.js', '/pin-selector.js', '/point.js', '/point-page.js', '/api/pins', '/api/pins/1', '/api/pins/1/remove'];
+test('dashboard: the former Point window, scripts and pins routes are an empty 404 to an authenticated GET and an empty 405 (Allow: GET) to HEAD and POST; /point unauthenticated is an empty 404', async () => {
+  const { dashboard, token } = await remoteDashboard('dash-point-gone');
   try {
     const port = Number(dashboard.url.port);
     const root = `http://127.0.0.1:${port}`;
-    const page = await readFile(new URL('../../static/point.html', import.meta.url), 'utf8');
-    for (const [method, path] of [['GET', '/point'], ['HEAD', '/point'], ['GET', '/point?x=1'], ['HEAD', '/point?x=1']] as const) {
-      const reply = await fetchRaw(`${root}${path}`, { method });
-      assert.equal(reply.status, 200, `${method} ${path}`);
-      assert.equal(reply.headers['content-type'], 'text/html; charset=utf-8', path);
-      assert.equal(reply.headers['content-security-policy'], CSP, path);
-      assert.ok(CSP.endsWith("; frame-ancestors 'none'"));
-      assert.equal(reply.headers['x-frame-options'], 'DENY', path);
-      assert.equal(reply.headers['cache-control'], 'no-store', path);
-      assert.equal(reply.headers['x-content-type-options'], 'nosniff', path);
-      assert.equal(reply.headers['cross-origin-opener-policy'], undefined, path);
-      assert.equal(reply.headers['set-cookie'], undefined, path);
-      assert.equal(reply.body, method === 'GET' ? page : '', `${method} ${path}`);
-    }
-    // The page loads only point.js, deferred, and has no inline script or style.
-    assert.deepEqual([...page.matchAll(/<script\b[^>]*>/g)].map(([tag]) => tag), ['<script src="point.js" defer>']);
-    assert.doesNotMatch(page, /<script>|<style|style=/);
-    for (const [method, path] of [['POST', '/point'], ['PUT', '/point'], ['GET', '/point/'], ['GET', '/point/x'], ['GET', `/d/${token}/point`], ['GET', '/point.html']] as const) {
-      const reply = await fetchRaw(`${root}${path}`, { method, ...(method === 'GET' ? {} : { headers: { origin: root } }) });
-      assert.deepEqual([reply.status, reply.body], [404, ''], `${method} ${path}`);
-    }
-    // The remote listener does not serve the page, with a login and a listed Host or not.
-    const remoteRoot = `http://127.0.0.1:${dashboard.remotePort}`;
-    for (const path of ['/point', `${remote.pathname}point`]) {
-      const reply = await fetchRaw(`${remoteRoot}${path}`, { host: 'pc.tail1234.ts.net', headers: LOGIN });
-      assert.deepEqual([reply.status, reply.body], [404, ''], path);
-    }
-    // Without a login, the remote listener's empty 403 (its log line kept out of the test's output).
-    const errors = mock.method(console, 'error', () => undefined);
-    try {
-      const bare = await fetchRaw(`${remoteRoot}/point`);
-      assert.deepEqual([bare.status, bare.body, errors.mock.callCount()], [403, '', 1]);
-    } finally {
-      errors.mock.restore();
-    }
-
-    // point.js and app.css: an empty 404 without the cookie, 200 with it; point.js a classic script.
     const cookie = `sf_dashboard_${port}=${cookieValue(token, 'local')}`;
-    for (const path of ['/point.js', '/app.css']) {
-      const bare = await fetchRaw(`${root}${path}`);
-      assert.deepEqual([bare.status, bare.body], [404, ''], path);
-      assert.equal((await fetchRaw(`${root}${path}`, { headers: { cookie } })).status, 200, path);
+    const body = JSON.stringify({ route: '', selector: '#x', text: 'x', rect: { x: 0, y: 0, w: 1, h: 1, vw: 1280, vh: 800 }, note: '' });
+    for (const path of FORMER_POINT_PATHS) {
+      for (const [how, url, headers] of [['token', `${root}/d/${token}${path}`, {}], ['cookie', `${root}${path}`, { cookie }]] as const) {
+        const got = await fetchRaw(url, { headers });
+        assert.deepEqual([got.status, got.body, got.headers.allow], [404, '', undefined], `GET ${path} (${how})`);
+        assert.equal(got.headers['content-security-policy'], CSP, `GET ${path} (${how})`);
+        const head = await fetchRaw(url, { method: 'HEAD', headers });
+        assert.deepEqual([head.status, head.body, head.headers.allow], [405, '', 'GET'], `HEAD ${path} (${how})`);
+        const post = await fetchRaw(url, { method: 'POST', headers: { ...headers, origin: root, 'content-type': 'application/json' }, body });
+        assert.deepEqual([post.status, post.body, post.headers.allow], [405, '', 'GET'], `POST ${path} (${how})`);
+      }
     }
-    const script = await fetchRaw(`${root}/point.js`, { headers: { cookie } });
-    assert.equal(script.headers['content-type'], 'text/javascript; charset=utf-8');
-    assert.equal(script.body, await readFile(pointScriptFiles()[0]!.url, 'utf8'));
-    assert.ok(script.body.startsWith('// point.js, '));
-    assert.match(script.body, /^'use strict';$/m);
-    assert.doesNotMatch(script.body, /^\s*(import|export)\b/m);
-    // Not a dashboard script: dashboard.html does not load it.
-    assert.ok(!(DASHBOARD_SCRIPTS as readonly string[]).includes('point.js'));
-    assert.deepEqual([...POINT_SCRIPTS], ['point.js', 'point-page.js']);
-
-    // The window's request: the root cookie and its own Origin store a page pin; another Origin is
-    // invalid_origin and stores nothing.
-    const pinBody = { route: '', url: 'http://localhost:3000/orders?x=1', selector: '#total', text: 'Total', rect: { x: 1, y: 2, w: 3, h: 4, vw: 1280, vh: 800 }, note: 'Wrong' };
-    const refused = await act(new URL(`${root}/`), 'api/pins', pinBody, { headers: { cookie, origin: 'http://localhost:3000' } });
-    assert.deepEqual([refused.status, JSON.parse(refused.body).error.code], [403, 'invalid_origin']);
-    assert.deepEqual((await readPins(store.state)).pins, []);
-    const saved = await act(new URL(`${root}/`), 'api/pins', pinBody, { headers: { cookie } });
-    assert.equal(saved.status, 200, saved.body);
-    const answer = JSON.parse(saved.body);
-    assert.equal(answer.ok, true);
-    assert.equal(answer.result.pin.id, 1);
-    const pins = (await readPins(store.state)).pins;
-    assert.deepEqual(pins.map(({ id, route, url, selector, text, note }) => ({ id, route, url, selector, text, note })), [
-      { id: 1, route: '', url: 'http://localhost:3000/orders?x=1', selector: '#total', text: 'Total', note: 'Wrong' },
-    ]);
+    // Without the token or the cookie, /point is an empty 404 to GET and HEAD, a query or not, and
+    // sets no cookie.
+    for (const path of ['/point', '/point?x=1']) {
+      for (const method of ['GET', 'HEAD'] as const) {
+        const reply = await fetchRaw(`${root}${path}`, { method });
+        assert.deepEqual([reply.status, reply.body, reply.headers['set-cookie']], [404, '', undefined], `${method} ${path}`);
+      }
+    }
+    // The remote listener, with a login and the token, answers the same GET.
+    const remoteRoot = `http://127.0.0.1:${dashboard.remotePort}`;
+    for (const path of FORMER_POINT_PATHS) {
+      const reply = await fetchRaw(`${remoteRoot}/d/${token}${path}`, { host: 'pc.tail1234.ts.net', headers: LOGIN });
+      assert.deepEqual([reply.status, reply.body], [404, ''], `remote GET ${path}`);
+    }
   } finally {
     await dashboard.close();
   }
 });
 
-// The Point bookmarklet's two scripts (SF-267): pin-selector.js second among the dashboard's,
-// point-page.js beside point.js; each served as built, with its head comment and 'use strict';
-// neither names a way to send a request, to write HTML or a style attribute, or to read the page's
-// storage, nor the dashboard's path.
-const BOOKMARKLET_BANNED = [
-  'fetch(', 'XMLHttpRequest', 'sendBeacon', 'WebSocket', 'EventSource', 'import(', 'eval(', 'Function(', 'innerHTML', 'outerHTML', 'insertAdjacentHTML',
-  'document.write', 'cssText', "setAttribute('style'", 'document.cookie', 'localStorage', 'sessionStorage', '/d/',
-];
-test('dashboard: pin-selector.js and point-page.js are served with their head comment and \'use strict\', and name no request, HTML, style attribute, storage or dashboard path', async () => {
-  assert.equal(DASHBOARD_SCRIPTS.indexOf('pin-selector.js'), 1);
-  assert.deepEqual([...POINT_SCRIPTS], ['point.js', 'point-page.js']);
-  const files = [...dashboardScriptFiles(), ...pointScriptFiles()].filter(({ file }) => file === 'pin-selector.js' || file === 'point-page.js');
-  assert.deepEqual(files.map(({ file }) => file), ['pin-selector.js', 'point-page.js']);
-  await withDashboard('dash-bookmarklet', fakeActions(), async (dashboard) => {
-    for (const { file, url, source } of files) {
-      const reply = await fetchRaw(new URL(file, dashboard.url));
-      assert.equal(reply.status, 200, file);
-      assert.equal(reply.headers['content-type'], 'text/javascript; charset=utf-8', file);
-      assert.equal(reply.body, await readFile(url, 'utf8'), file);
-      assert.ok(reply.body.startsWith(`// ${file}, `), file);
-      assert.match(reply.body, /^'use strict';$/m, file);
-      assert.doesNotMatch(reply.body, /^\s*(import|export)\b/m, file);
-      const written = await readFile(source, 'utf8');
-      for (const text of [reply.body, written]) {
-        for (const banned of BOOKMARKLET_BANNED) {
-          assert.ok(!text.includes(banned), `${file} names ${banned}`);
+// SF-431: with Point removed, pins.json is legacy data the factory never reads, creates, rewrites
+// or deletes: a seeded file keeps its bytes (and its time) through a start and the former routes;
+// without one, none appears.
+test('dashboard: a pins.json from before keeps its exact bytes through a start and the former Point requests; without one, none is created', async () => {
+  const legacy = '{"version":1,"next":3,"pins":[{"id":1,"route":"","selector":"#buy","text":"Place order","rect":{"x":1,"y":2,"w":3,"h":4,"vw":1280,"vh":800},"note":"left as it was","at":"2026-12-01T10:00:00.000Z","resolved":false}]}\n';
+  for (const seeded of [true, false]) {
+    const store = await fixture(seeded ? 'dash-pins-legacy' : 'dash-pins-absent');
+    const file = join(store.state, 'pins.json');
+    if (seeded) {
+      await writeFile(file, legacy);
+    }
+    const before = seeded ? await stat(file) : undefined;
+    const dashboard = await startDashboard(0, store.state, store.jobs, fakeActions());
+    try {
+      const root = `http://127.0.0.1:${dashboard.url.port}`;
+      const prefix = dashboard.url.pathname;
+      const body = JSON.stringify({ route: '', selector: '#x', text: 'x', rect: { x: 0, y: 0, w: 1, h: 1, vw: 1280, vh: 800 }, note: '' });
+      for (const path of FORMER_POINT_PATHS) {
+        for (const method of ['GET', 'HEAD', 'POST'] as const) {
+          await fetchRaw(`${root}${prefix}${path.slice(1)}`, method === 'POST' ? { method, headers: { origin: root, 'content-type': 'application/json' }, body } : { method });
+          await fetchRaw(`${root}${path}`, { method });
         }
       }
+      // The page itself and its reads, as a visit makes them.
+      await fetchRaw(dashboard.url);
+      await fetchRaw(new URL('api/jobs', dashboard.url));
+    } finally {
+      await dashboard.close();
     }
-    // point-page.js has one top-level name, pointOnPage.
-    const page = (await fetchRaw(new URL('point-page.js', dashboard.url))).body;
-    assert.deepEqual([...page.matchAll(/^(?:function|const|let|var|class) ([\w$]+)/gm)].map(([, name]) => name), ['pointOnPage']);
-  });
+    if (seeded) {
+      assert.equal(await readFile(file, 'utf8'), legacy);
+      const after = await stat(file);
+      assert.deepEqual([after.mtimeMs, after.ino], [before!.mtimeMs, before!.ino]);
+    } else {
+      await assert.rejects(stat(file), { code: 'ENOENT' });
+    }
+  }
+  // No production source names the file but the historical 6 → 7 note of the state migrations.
+  const sources = new URL('../../src/', import.meta.url);
+  const naming = [];
+  for (const name of await readdir(sources, { recursive: true })) {
+    if (name.endsWith('.ts') && (await readFile(new URL(name, sources), 'utf8')).includes('pins.json')) {
+      naming.push(name);
+    }
+  }
+  assert.deepEqual(naming, ['state-version.ts']);
 });
 
 test('dashboard (SF-040): no reviewer or subscription in the data; the subscriptions, test event and nudge routes are gone', async () => {

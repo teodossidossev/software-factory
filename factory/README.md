@@ -60,9 +60,6 @@ bin/sf coordinator ask <text...>  # a question that waits for the user's answer 
 bin/sf coordinator answered <id>  # take the answered question off the card (unknown_question for an id not open); needs sf serve
 bin/sf coordinator link <url> | --clear  # the chat's link for Open the chat: an https://claude.ai/ URL only (bad_link otherwise); --clear removes it; needs sf serve
 bin/sf coordinator wait-request [--timeout N]  # wait until a status is asked for (POST api/coordinator/request) and print "status requested at <time>" (exit 0; an open request answers at once, an expired one does not count); --timeout N gives up after N seconds (0 looks once): "no status request before the timeout", exit 3; exit 1 when sf serve is not running, updating or stops while it waits (serve_stopping); for a background task of the coordinator's session; writes nothing; needs sf serve
-bin/sf pins                       # the open pins the user placed in point mode (section Pins): <id>  #<route>  "<text>" (<id>  <url>  "<text>" for a pin of another page), then the note; "No open pins." without; needs sf serve
-bin/sf pins resolve <id>          # mark a pin resolved (also one resolved already; pin_not_found for an unknown id); it leaves the page at its next read; needs sf serve
-bin/sf pins clear                 # remove every pin, open and resolved, and start the ids at 1 again (also over an unreadable pins.json): "Removed N pins."; needs sf serve
 bin/sf norms [workspace]          # the norms in force (section Norms): each value of norms.json with its source (default, file or workspace), then the file's problems; exit 0 with problems too; needs sf serve
 bin/sf checks [workspace]         # the rule checks (section Rule checks): each workspace's rules of checks.json with kind, pattern or limit, paths and message, then the file's problems; exit 0 with problems too; needs sf serve
 bin/sf vision                     # the stored visions (section Vision): one row per workspace and language with its files and last put; needs sf serve
@@ -1623,8 +1620,7 @@ leading `_`.
   count nor adds a module, so the check still warns or fails on one that grew; a larger count is
   a hand edit of `code-size.json` that review sees.
 - **Layout**: no `.js` file under `static/` (the dashboard's scripts are `web/*.ts`, built to
-  `dist/web/`), and each `web/X.ts` has its `X.js` in `DASHBOARD_SCRIPTS` or in `POINT_SCRIPTS`
-  (the scripts of the pages beside the dashboard), both in `src/dashboard.ts`.
+  `dist/web/`), and each `web/X.ts` has its `X.js` in `DASHBOARD_SCRIPTS` of `src/dashboard.ts`.
 - **Comments**: no comment in a `.ts` file under `src/` or `web/` cites a ticket (`SF-` and a
   number), and every `catch` there without a binding (`catch {`) says on its line, after `//`, why
   any failure is fine (`} catch { // the process is already gone`). Strings, templates, comments
@@ -5121,9 +5117,7 @@ every page and API path works at the root too (`/`, `/api/jobs`, the relative UR
 scripts), so `/` can be bookmarked; the actions keep their Origin check. Each side's cookie works on
 its own port only. A path with neither the right token nor a valid cookie (both compared in constant time)
 answers 404 with an empty body, and so does a link from another site to `/` (`SameSite=Strict`
-sends no cookie with it). The one path without the token or the cookie is `GET` (or `HEAD`)
-`/point` on the local port: the factory window's static page, which holds no data (Pins from
-other pages, below).
+sends no cookie with it). No path answers without the token or the cookie.
 
 `sf dashboard --open` prints the same URL and then opens it in the browser with `xdg-open` (Linux
 only, from `xdg-utils`), run without a shell with the URL as its one argument and waited for up to
@@ -5208,7 +5202,7 @@ each workspace's full name with its count of jobs (one workspace keeps its cards
 destinations (Home, Board, Settings, Goals, Stats, Digest and, while the worklog is on, Worklog) and
 the workspace select, half the width each; below 420 px the name keeps its icon only, and nothing
 scrolls sideways. The Merge requests page has no tab: its hash `#merge-requests` opens it (section
-Merge requests). Shift+P on any page turns point mode on or off (section Pins, SF-211).
+Merge requests).
 
 Above the columns a **search** ("Search keys and titles"; `/` outside a text field puts the focus
 in it, Escape there clears it) keeps the cards whose key (`<ws>/<ticket>` or the ticket alone) or
@@ -5519,8 +5513,7 @@ on a job's page `s`, `c` and `m` switch to the Stream, Changes and Merge request
 Ctrl+Enter in the message box sends it; Escape closes an open confirmation, then goes back one
 level (Changes or Merge request to the job's Stream, the Stream or a planned ticket to the board)
 and the focus returns to the card that opened it. Alt+Up and Alt+Down move the focused queued row
-to the place of the queued row shown above or below it (SF-071). On every page Shift+P (not in a text field) turns point mode on or off, and
-Escape leaves it before any other Escape action (section Pins, SF-211).
+to the place of the queued row shown above or below it (SF-071).
 
 **The planned ticket page** (SF-081). A planned ticket opens as a full page with everything about
 its planning, read from `GET api/tickets/<ws>/<ticket>/page` (the tickets row with its
@@ -5883,12 +5876,9 @@ retargets a request, and an answer that arrives for another job changes nothing 
 The page is plain HTML, CSS and JavaScript, with no external resources, under
 `Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self';
 img-src 'self' blob:; frame-ancestors 'none'` (`blob:` for New ticket's thumbnails before upload, SF-064) and `Cache-Control: no-store`, `X-Frame-Options: DENY`; every value is rendered as text.
-The HTML and the CSS are in `static/`, and nothing else; `static/` also holds `point.html`, the
-factory window's page (Pins from other pages, below). The page's JavaScript is the classic scripts of
+The HTML and the CSS are in `static/`, and nothing else. The page's JavaScript is the classic scripts of
 `DASHBOARD_SCRIPTS`, which share its globals, loaded with `defer` in that list's order (`src/dashboard.ts`,
-SF-136, SF-137); the server serves those and the scripts of `POINT_SCRIPTS` (`point.js`, the factory
-window's, and `point-page.js`, the Point bookmarklet's, which `dashboard.html` never loads) and no
-other script, and none is longer than 2,500 lines.
+SF-136, SF-137); the server serves those and no other script, and none is longer than 2,500 lines.
 The page code lives only in `web/`, in TypeScript (SF-146 to SF-150): each script's source
 `web/<name>.ts` is built by `npm run build` into `dist/web/<name>.js` and served from there
 (`dashboardScriptFiles`); `static/` holds no script. A file of `web/` has no `import` or `export`,
@@ -5904,9 +5894,6 @@ or a `PAGE_ONLY` entry with its reason when no server value carries it; a server
 naming the type, when a type of `web/types.d.ts` has neither.
 
 - `core.js`: constants, state, the DOM, format and HTTP helpers.
-- `pin-selector.js`: the pins' selector (section Pins): how a pin names its element, finds it
-  again and reads its text. The Point bookmarklet carries the same file (Pins from other pages), so
-  it uses nothing of another script.
 - `job-screens.js`: what the job page reads, Task check, Changes, Merge request, Stream.
 - `job-page.js`: the job page's header and the job's actions (availability, outcomes, requests, confirmations).
 - `composer.js`: the job page's composer: its sentence, the planner block, the message box and the
@@ -5940,14 +5927,11 @@ naming the type, when a type of `web/types.d.ts` has neither.
   Delete…, ticket actions and their confirmations).
 - `skills.js`: the Skills page (each agent role's skills, switched by a click).
 - `health.js`: the top bar's health dot and its details with the checks.
-- `pins.js`: point mode (section Pins): Shift+P, the stopped clicks, the
-  outline, the note field, the markers and the pins panel with its line offering the Point
-  bookmarklet on the local listener; `pinKey` goes first in `onKey`.
 - `main.js`: the stream, the job selected, the page's start and loading; it loads last.
 
 Endpoints under `/d/<token>/`. The read endpoints are GET only (anything else `405` with
 `Allow: GET`); the action endpoints are POST only (anything else `405` with `Allow: POST`; GET,
-HEAD and OPTIONS never act); `api/workspaces`, `api/tickets` and `api/pins` list on GET and act on
+HEAD and OPTIONS never act); `api/workspaces` and `api/tickets` list on GET and act on
 POST (anything else `405` with `Allow: GET, POST`):
 
 | Path | Answer |
@@ -5961,7 +5945,6 @@ POST (anything else `405` with `Allow: GET, POST`):
 | `api/workspaces/<ws>/merge-requests/<number>/overview` | the overview of one merge request (section Reading the open merge requests and their review comments): `{number, ready, reasons, behind, pipeline: {state, text, url} \| null, sonar: {gate_failed, new_issues, url} \| null, comments: {human, bot}}`; read on the host at each request (its status and threads), nothing written to it; the refusals and empty 404s as for `.../threads` |
 | `api/digests` | `{running, digests: [{id, trigger, period, ended_at, counts: {landed, live_branches, impact}, cost_usd, error}]}`, newest first (SF-103); the counts from the Git data, never from the model; 404 without the digest (in-process dashboards) |
 | `api/digests/<id>` | the stored record `digest/<id>.json` (SF-103); an unknown id or any query is an empty 404 |
-| `api/pins` | the dashboard's pins (section Pins), `pins.json` read as `sf pins` reads it: `{pins: [{id, route, selector, text, rect: {x, y, w, h, vw, vh}, note, url?, at, resolved}]}` (`url`, with `route` `""`, only on a pin of another page), every stored pin in id order, open and resolved; any query is an empty 404; `409 pins_unreadable` for a file that is not JSON or not this shape |
 | `api/coordinator` | the coordinator's state, `coordinator.json` read as `sf coordinator` reads it (section Coordinator state): `{version, status: {text, at} \| null, questions: [{id, text, at}], link, next_question, status_requested_at}`; any query is an empty 404; written by `sf coordinator` and, for `status_requested_at` only, by `POST api/coordinator/request`; the Home reads it to tell whether the coordinator is connected |
 | `vision/<workspace>` | the workspace's vision page (section Vision), `page.html` as `sf vision` stored it, `text/html; charset=utf-8` under its own `content-security-policy` (`VISION_PAGE_CSP`: a sandbox with scripts only, an opaque origin that loads nothing), with `cache-control: no-store`, `nosniff`, `no-referrer` and `x-frame-options: DENY` kept; a name without a page, any query or a longer path is an empty 404; another method `405`; written only by `sf vision` |
 | `prototypes/<ws>/<ticket>/<name>` | the factory's page for one of the ticket's prototypes (section MCP endpoint, The planning copy): its title and the file in a sandboxed frame that fills the screen, under `PROTOTYPE_PAGE_CSP` (no script, one frame from the dashboard's origin); an empty 404 for a name that is not a workspace's, a ticket's or a prototype's (`[a-z0-9][a-z0-9-]*.html`, at most 64 characters), a missing file, a link anywhere on the way, a file over 4 MiB, any query, and without the dashboard's prototypes folder (`startDashboard`'s `prototypes` option) |
@@ -6051,9 +6034,6 @@ shares; the setup, Task check, task and attachment posts have their own handlers
 | `POST api/tickets/<ws>/<ticket>/archive`, `.../restore`, `.../delete` | `{}` | `Setup.archiveTicket`, `restoreTicket`, `deleteTicket` (SF-027); the ticket's images folder with them (SF-064) |
 | `POST api/tickets/<ws>/<ticket>/attachments?name=<name>` | the image's raw bytes, `Content-Type: application/octet-stream` (not JSON), at most 5 MB | `Setup.addAttachment` (SF-064, section Ticket images): `name` optional (the next number when left out; another query key or a second `name` is an empty 404); result `{name, bytes, type}`; `400 attachment_type`, `400 invalid_name`, `413 attachment_too_large` (also a body over 5 MB, checked against `Content-Length` and while reading), `409 attachment_limit`, `409 job_active`, `404 task_not_found`; every page gets the tickets again |
 | `POST api/tickets/<ws>/<ticket>/attachments/<name>/remove` | `{}` | `Setup.removeAttachment` (SF-064): result `{name}`; `400 attachment_missing`, `400 invalid_name`, `409 job_active`; there is no DELETE method |
-| `POST api/pins` | `{"route": string, "selector": string, "text": string, "rect": {"x", "y", "w", "h", "vw", "vh": number}, "note": string, "url"?: string}` (`"route"` is `""` with `"url"`) | `src/pins.ts` `addPin` (section Pins): a new open pin with the next id; `url` is another page's address, `http:` or `https:` as `URL` writes it, without user name or password, at most 2,000 characters; result `{pin, pins}`; `400 invalid_body` beyond a bound, with a control character, with any other `url` or with a `url` beside a route, `400 pin_holds_token` when its route, selector, text, note or `url` contains the dashboard's token, `409 too_many_pins` with 50 open, `409 pins_unreadable` |
-| `POST api/pins/<id>` | `{"note"?: string, "resolved"?: boolean}`, at least one | `changePin`: the pin's note, resolved or open again (which counts toward the 50 open); result `{pins}`; `400 pin_holds_token` for a note that contains the dashboard's token, before the id is looked up; an id that is not a whole number from 1 without a leading zero is an empty 404, an unknown one `404 pin_not_found`; there is no PATCH method |
-| `POST api/pins/<id>/remove` | `{}` | `removePin`: result `{pins}`; its id is not given again; `404 pin_not_found`; there is no DELETE method |
 | `POST api/coordinator/request` | `{}` | `src/coordinator.ts` `requestStatus` (a request for a status, section Coordinator state, Asking for a status; the page sends none): result `{requested_at, opened}`; while a request younger than 2 minutes is open nothing is written and no page is told (`opened: false`, its time); otherwise `status_requested_at` is set to now, every page gets a `coordinator` event and every `sf coordinator wait-request` wakes (`opened: true`); allowed from another device without `confirm`; `409 update_in_progress` while `sf update` drains or builds; POST only |
 | `POST api/workspaces/<ws>/merge-requests/<number>/job` | `{"threads": string[], "instructions": string}` | `src/review-job.ts` (the Merge requests page): the merge request and its threads read on the host again (the comment text never comes from the page), the Task file `<key>-review-<n>` written with `writeTask` and added to the run queue; result `{workspace, ticket, path, position}`; `400 invalid_request` for no thread and blank instructions, instructions over 4,000 characters or a thread id the host does not list; `409 mr_not_open` when the merge request is not among the open ones; the host's reads' refusals; `400 invalid_content` from the Task file writer (a source branch `continues:` refuses); nothing is written to the host; an empty 404 for a bad workspace name or number, or without the run queue; every page gets the tickets again |
 | `POST api/queue/add` | `{"workspace": string, "ticket": string, "at"?: integer >= 1}` | `RunQueue.add` (`sf queue add`, SF-071): result `{position}`; `404 task_not_found`, `409 task_draft`, `409 job_exists`, `409 already_queued` |
@@ -6535,205 +6515,6 @@ never from the page.
   disconnected for the Home (**Connected**) until the next status. A page whose clock is skewed from
   `sf serve`'s decides early or late; `sf serve`'s own 2 minutes decide whether a new request opens.
 
-### Pins
-
-Point mode (SF-211, `web/pins.ts`, `src/pins.ts`) lets the user show the coordinator what they
-mean on the dashboard: they click the thing, a numbered pin (📍1, 📍2, …) stays on it with an
-optional note, and the coordinator reads the same pins with `sf pins` and sees their markers on a
-screenshot. Nothing leaves the machine.
-
-- **On and off.** Shift+P on any page (not while the focus is in a text field) turns it on or off; Escape leaves it, before any
-  other Escape action. While it is on the cursor is a crosshair and the element under the pointer
-  gets an outline (a box over it; nothing is added to the element).
-- **No action.** While the mode is on, a press, release, click, double click, middle click or drag start on
-  anything but the pins' own elements (the panel, the note field, the 📍 N button) is stopped on `window` in the capture phase, so the element's own action never runs: no
-  request, no navigation. The click places a pin (`POST api/pins`: the page's hash, a selector, the
-  element's text with its white space folded, at most 200 characters, and its position), unless it
-  is on the page itself or the note field is open; then a note field opens next to it: Save (or
-  Enter; Shift+Enter is a new line) stores the note, Skip (or Escape) leaves the pin without one.
-- **The selector** (`web/pin-selector.ts`, which the Point bookmarklet shares). Walking up from the element to `body`, the first element with an id that is
-  unique in the document is the anchor (`#<id>`, escaped with `CSS.escape`, so any id works);
-  failing that (no element on the way has one), the first with a `data-*` attribute (the first, in
-  attribute order, of at most 100 characters without `"` or `\`) that finds only it
-  (`<tag>[data-<name>="<value>"]`); each element below the anchor adds `<tag>:nth-of-type(<k>)`. A selector
-  that does not find the element again gives way to the plain `body > …` path; one over 1,000
-  characters places nothing (*This element cannot be pinned.*).
-- **Markers.** The open pins of the current hash show as `📍<id>` at their element's top-left
-  corner, kept inside the window by the width each one takes (a long id is wider), in a layer that lets every pointer event through, with the mode
-  on or off; their title is the note, else the text. A selector that finds nothing (or that the
-  page cannot parse) is *element gone*, an element without a size *element hidden*; neither has a
-  marker. They are drawn again on a scroll, a resize, a hashchange, a pins read or write and the
-  page's DOM changes (one animation frame for many); no timer.
-- **The panel** (bottom right): *Pins (N open)*, *Refresh*, *Stop pointing (Esc)* while the mode
-  is on, *Close*; the open pins (the current hash's first, then the others in id order), each with
-  its route as a link (*Board* for the board), its text, its note, element gone or hidden, *Resolve*
-  and *Delete*. A pin of another page (with `url`) belongs to no route: it has no marker, is never
-  element gone or hidden and is listed among the others; its row shows the address as the text of a
-  link that opens in a new tab (`noopener noreferrer`), with an `href` only for an `http:` or
-  `https:` address. A pin whose `url` is not a string is not listed. Then the last
-  refusal under them, and on the local listener the line offering the Point bookmarklet (Pins
-  from other pages). With the mode off and open pins, a small *📍 N* button opens it. The page
-  reads the pins at its start, on every hashchange, when the mode is turned on and on Refresh; a
-  write's answer replaces them. A pin resolved with `sf pins resolve` leaves the page at its next
-  read. Every text is set as text, never HTML.
-- **The store.** `<state dir>/pins.json` (mode 0600, written atomically, one write at a time per
-  file, by `sf serve` only: the dashboard's checked POSTs and `sf pins`): `{version: 1, next,
-  pins: [{id, route, selector, text, rect: {x, y, w, h, vw, vh}, note, url?, at, resolved}]}`.
-  `url` is the address of another page the pin was placed on, kept as given, and `route` is then
-  `""`; a dashboard pin has none. Ids count
-  up from 1 and are never given again until `sf pins clear`. At most 50 open pins (the 51st is
-  `409 too_many_pins`, as is opening a resolved one again then); of the resolved ones the 50 newest
-  are kept. Bounds: route 300 characters, selector 1,000, text 200, note 500 (as JavaScript counts
-  them); no control character but `\n` and `\t` in text and note, none in route and selector;
-  `url` an `http:` or `https:` address as `URL` writes it (its `href`), without user name or
-  password, at most 2,000 characters, beside the route `""` only; every position finite, x and y
-  within ±1,000,000, sizes from 0 to 1,000,000; anything else is `400 invalid_body` and never
-  stored. No pin holds the dashboard's token, the `<token>` of its address: a new pin with it
-  anywhere in its route, selector, text, note or `url`, and a note with it, is
-  `400 pin_holds_token` (*A pin cannot hold the dashboard's token (the secret in the dashboard's
-  address); nothing was saved.*), refused by the two POSTs after the body's shape and before the
-  store is read, so neither `pins.json` nor `sf pins` shows it. A file that is not JSON or not
-  this shape (a stored `url` beside a route too) is refused on every read and write (`409 pins_unreadable`) and only `sf pins clear` replaces it. A pin may
-  hold `url`, so `pins.json` is part of state format 7 (section State format version).
-- **`sf pins`** prints the open pins, `<id>  #<route>  "<text>"` (the board as `board`), or
-  `<id>  <url>  "<text>"` for a pin of another page (no `#`), then
-  `  note: <note>`, with `\n` and `\t` as spaces (`No open pins.` without); `sf pins resolve <id>`
-  prints `Resolved pin <id>.`; `sf pins clear` prints `Removed N pins.` The three answer while
-  `sf update` drains or builds; they touch no job.
-
-### Pins from other pages
-
-The factory window (`static/point.html` with `web/point.ts`, built to `point.js`) saves as pins
-what another page sends it, so point mode on that page reaches the factory. The page holds no
-credential and sends `sf serve` no request: it opens the window and talks to it with `postMessage`.
-A request from the page would meet the dashboard's Origin checks and need CORS, a public site would
-meet the browser's Local Network Access permission and its own `connect-src`, and a token in the
-page could be read by its scripts; a top-level window and its messages meet none of these.
-
-- **The address.** `http://127.0.0.1:<port>/point` (the dashboard's local port). `GET` or `HEAD`
-  of exactly `/point` (a query ignored), on the local listener only, answers the static page
-  without the token or the cookie: it holds no data, and every answer's headers (the policy with
-  `frame-ancestors 'none'`, `X-Frame-Options: DENY`, `no-store`, `nosniff`) go with it, no
-  `Set-Cookie` and no `Cross-Origin-Opener-Policy` (the window needs its opener). Its script
-  `point.js` and `app.css` load with the dashboard's cookie (the window's own requests are
-  same-site, so the `SameSite=Strict` cookie goes with them). Any other method on `/point`,
-  `/point/`, `/point/x`, `/d/<token>/point` and the remote port answer as any other path.
-- **Without a session.** Without the cookie the script never loads and the page's static text
-  stays: *If this text stays, this browser has no session with the factory: open the dashboard (sf
-  dashboard --open), then start point mode on the page again.*
-- **Allow.** The user allows each page in the window, once per window: the page's origin and
-  address show with *Allow pins from this page*, a button enabled 1,000 ms after they show, so the
-  double click that opened the window cannot land on it. Without it any web page could open the
-  window and add pins.
-- **What it takes.** A message counts only from the window's opener (`event.source`), as a plain
-  object with `sf: 'point'`, a `type` of `hello` or `pin` and exactly that type's keys: strings,
-  `ref` a safe whole number from 1, `rect` exactly `x`, `y`, `w`, `h`, `vw`, `vh` (finite numbers).
-  Anything else is ignored and answered by nothing. The first `hello` from an `http:` or `https:`
-  origin whose `url` is of that origin binds it; every later `hello` is ignored. A `hello` from a
-  page without a web address (origin `null`, a file or a sandboxed page) ends the window's work. A
-  `pin` counts only after Allow, from the bound origin, for an address of that origin.
-- **What it posts.** Each pin is a same-origin `POST api/pins` of `{route: '', url, selector,
-  text, rect, note}`, with every check of the dashboard's own pins: `url` is the page's address
-  without user name or password, as `URL` writes it; over 2,000 characters its origin and path;
-  over that too its origin and `/`. The window lists each pin saved (`📍<id>`, its text, its note)
-  and each refusal (*Not saved:* the server's message, else `HTTP <status>`, or *the factory does
-  not answer.*).
-- **What it tells the page.** Only `ready`, `allowed`, and per pin `saved` with its id or
-  `refused`; the reason of a refusal shows in the window only.
-
-| Message (`sf: 'point'`, `type`) | From | Other keys | Target |
-|---|---|---|---|
-| `ready` | window | none | `'*'` |
-| `hello` | page | `url` | the factory's origin |
-| `allowed` | window | none | the bound origin |
-| `pin` | page | `ref`, `url`, `selector`, `text`, `rect`, `note` | the factory's origin |
-| `saved` / `refused` | window | `ref`, `id` / `ref` | the bound origin |
-
-| State | The window's status line |
-|---|---|
-| static | *If this text stays, this browser has no session with the factory: open the dashboard (sf dashboard --open), then start point mode on the page again.* |
-| no opener | *This window saves the pins of the page that opens it. Opened on its own, it has nothing to do.* |
-| waiting (`ready` posted) | *Waiting for the page…* |
-| no address | *This page has no web address (a file or a sandboxed page): it cannot send pins.* |
-| ask (origin bound) | *Allow this page below, or close this window.* |
-| allowed | *Pins from &lt;origin&gt; are saved here. Keep this window open while you point.* |
-
-A page whose own policy cuts the windows it opens (`Cross-Origin-Opener-Policy`) leaves the window
-without an opener: it shows *no opener*. Every text in the window is set as text, never HTML.
-
-#### The Point bookmarklet
-
-The Point bookmarklet (SF-267, `web/point-page.ts` with `web/pin-selector.ts`) turns point mode on
-in the page it is clicked on and sends each pin to the factory window. It holds no token and makes
-no request of its own.
-
-- **Where to get it.** The pins panel, on the local listener only (the dashboard opened at
-  `127.0.0.1`), ends with *On other pages: drag 📍 Point to your bookmarks bar, then click it on
-  the page.* The first time the panel shows, the page reads `pin-selector.js` and `point-page.js`;
-  with both, the link is `javascript:` and, URL-encoded, `(()=>{<pin-selector.js>`,
-  `<point-page.js>`, `pointOnPage("<origin>");})()`, one per line, `<origin>` being the
-  dashboard's `location.origin` (`http://127.0.0.1:<port>`), never its address (whose path holds
-  the token). The function returns nothing, so the browser keeps the page. A failed read keeps the
-  line hidden until the page loads again; on another host (the phone through Tailscale) there is
-  no line and nothing is read. A click on the link does nothing: it is dragged, not run here. There
-  is no `sf` command for it; `sf pins` prints a page pin with its address. Point mode on the phone
-  is not offered.
-- **Start.** A second click of the bookmarklet in the same page ends point mode
-  (`window.sfPointStop`). Else it shows its bar at the top right (*📍 Factory*, the status line,
-  *Point*, *Open the factory window* and *×*) and opens the factory window
-  (`window.open('<origin>/point', 'sf-point', 'popup,width=440,height=420')`); a blocked window
-  shows *Open the factory window*, which opens it again. Each open gives the window 10 s to say
-  `ready`.
-- **Allow, then Point.** On `ready` the page posts `hello` with its address to the factory's origin;
-  the user allows the page in the window, and on `allowed` *Point* is enabled. Pointing starts
-  only with *Point*, so the click that brings the page back to the front places nothing; the
-  bookmarklet takes none of the page's keys but Escape while pointing (no Shift+P).
-- **Pointing.** While *Point* is pressed, a press, release, click, double click, middle click or
-  drag start anywhere but on the bar and the note field is stopped on `window` in the capture
-  phase, so the page's own action never runs; the outline follows the pointer. A click (not on
-  `html` or `body`, the note field closed) measures the element as the dashboard does (the same
-  selector, text and position) and opens the note field next to it: Save (or Enter; Shift+Enter is
-  a new line) sends the pin with the note, Skip (or Escape) without one. Each pin is a `pin`
-  message with a `ref` counting from 1 and the page's address, posted to the factory's origin;
-  with the window closed nothing is sent. Escape with the note field closed stops pointing.
-- **Markers.** The pins saved in this run show as `📍<id>` at their element's top-left corner,
-  inside the viewport, drawn again on a scroll or a resize (one animation frame); the page cannot
-  read the store, so earlier pins have none.
-- **Stop.** *×* or a second click removes every element and listener, clears the timer and closes
-  the window.
-- **The factory's own pages.** Where the page's `location.origin` is the origin written into the
-  bookmarklet (the dashboard, at `/` or its token address, and the factory window), the bookmarklet
-  shows only its bar with the FACTORY line of the table below, *Point* disabled and no *Open*, and does nothing
-  else: no window, no timer, no message, no listener on `window` or `document`, so Shift+P still
-  turns the dashboard's own point mode on. *×* or a second click removes the bar. A dashboard
-  opened under another name (`http://localhost:<port>`, the Tailscale address) is another origin
-  to the bookmarklet, which runs there as on any page; there the factory's refusal of a pin that
-  holds the token (`400 pin_holds_token`, section Pins) keeps the token out of the pins.
-
-| State | The bar's status line |
-|---|---|
-| FACTORY | *This page is the factory's own, so nothing is sent from it. The dashboard has its own point mode: press Shift+P.* |
-| OPENING (start, Open) | *Opening the factory window…* |
-| BLOCKED | *The browser blocked the factory window: allow pop-ups for this page, or press Open the factory window.* |
-| ALLOW (`ready`) | *Allow this page in the factory window.* |
-| PRESS (`allowed`, Escape) | *Allowed. Press Point, then click what you mean.* |
-| POINTING | *Click what you mean. Escape stops pointing.* |
-| SAVED | *📍&lt;id&gt; saved.* |
-| REFUSED | *The factory did not save the pin: the factory window says why.* |
-| NO_ANSWER (no `ready` in 10 s) | *The factory window does not answer: see what it shows. A page that cuts off the windows it opens (Cross-Origin-Opener-Policy) cannot use point mode.* |
-| CLOSED (a pin sent to a closed window) | *The factory window is closed: press Open the factory window.* |
-| TOO_LONG (a selector over 1,000 characters) | *This element cannot be pinned.* |
-
-*Open the factory window* shows in BLOCKED, NO_ANSWER and CLOSED only.
-
-What the page can see: the bookmarklet runs in the page, so the page's own scripts can read its
-bar, the note as it is typed, its messages to the window and the ids the window answers; never the
-token, the store or another page's pins. Its elements are appended to `document.documentElement`
-and styled only through `style.setProperty` (`all: initial` first, each property `!important`),
-so a page's `Content-Security-Policy` for styles does not stop them; every text is set as text.
-Some browsers apply the page's `Content-Security-Policy` to a bookmarklet itself: there nothing
-runs, and only the browser's console says why.
-
 ### Home
 
 The Home (SF-226, SF-423, `web/home.ts`) is the first screen (the empty hash): what waits for the
@@ -6826,7 +6607,7 @@ and the other pages keep their desktop layout, which fits there; from 1024 px no
   first.)"). A tap shows what a hover shows: on a text with a title (the workspace chip, a title
   cut with an ellipsis, a time, a dependency chip's state) its detail appears in the toast, and
   the Merge request tab without MR text says why. A desktop with a mouse is unchanged.
-- **Keys.** Every key works at every width (j, k, G, s, c, m, n, p, F7, Shift+F7, Shift+P, /, Escape,
+- **Keys.** Every key works at every width (j, k, G, s, c, m, n, p, F7, Shift+F7, /, Escape,
   Ctrl+Enter, Ctrl+S, Alt+Up / Alt+Down, the tree's keys); the new controls are buttons reached by
   Tab.
 
@@ -6864,29 +6645,14 @@ and tablet layout at 360, 390 and 768 px (no sideways scroll on any screen, also
 every group open, the board as one list and two by two at 768 px, 44 px buttons, the page select's
 seven destinations, Changes unified, SF-119), the ready panel at 360 and 390 px (its row wraps with 44 px
 buttons and no sideways scroll; More ▾ a sheet inside the screen that Escape closes) and at 768 and
-1200 px (More ▾ above its toggle), with the hand-over off and on, and point mode (section Pins,
-SF-211: a click on a card's
-button and on a link runs neither and places 📍1 over it with the note field, whose Save stores the
-note; the outline follows the pointer; the selectors of an element with an id, with a data-
-attribute and with neither find it again after the board redraws (an ancestor's unique id wins over
-a nearer data- attribute; an id that is not a plain name is escaped; a data- attribute anchors
-where no id is above); a marker stays inside the window however wide its id; a marker sits at its element's
-corner and moves with a scroll; Escape leaves the mode; at 390 px the panel scrolls nothing
-sideways), the Point bookmarklet (`test/browser/point.test.ts`, its code read from the pins
-panel's link and run with `page.evaluate`: in a shop of another site, `http://localhost:<port>`
-with a `Content-Security-Policy` that allows only its own scripts and styles, the factory window
-opens as its popup, Allow there, *Point*, a click on the shop's button whose own handler does not
-run, a note and Save store a page pin with the shop's address, its marker shows, the window lists
-it, the shop sends nothing to the factory's origin, the bar is fixed, Escape unpresses *Point* and
-a second run closes the bar and the window; in a browser without a dashboard session the window
-keeps its static text and the bar says it does not answer; on the dashboard at its token address
-the bar alone with the factory's message, no window, Shift+P still the dashboard's, *×* removes the
-bar), and the Home (`test/browser/home.test.ts`: the empty hash opens it with its headline,
+1200 px (More ▾ above its toggle), with the hand-over off and on, and the Home (`test/browser/home.test.ts`: the empty hash opens it with its headline,
 Decide and Review; Review opens the Merge request screen and ← Home returns with the focus on the
 card, Escape from a stop's job too, and a job without a Home card returns the focus to the
 heading; *Open the hand-over* opens the hand-over panel, Parked holds a paused job and an abort
 older than 7 days; *Open the Board* keeps the filter, and Back and Forward move between the Home and the
-filtered board). A failing
+filtered board; with Point removed, Shift+P changes nothing, a card opened from the Board returns
+to it with Escape, Goals opens through More, and no page asks for `/point`, the four former Point
+scripts or `api/pins`). A failing
 test saves a screenshot to `dist/test-results/<file>-<test name>.png` and prints its path. They
 run headless; `SF_BROWSER_HEADED=1 npm run test:browser` shows the window. A check that fails
 because of a defect in the factory's own code is kept and marked as a node:test todo until the

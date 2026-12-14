@@ -1603,25 +1603,6 @@ interface ReviewJobResult {
   position: number;
 }
 
-// GET api/pins and the answers of the pins' POSTs (src/pins.ts Pin and PinsView): every stored
-// pin in id order, open and resolved; the page shows the open ones.
-interface Pin {
-  id: number;
-  route: string;
-  selector: string;
-  text: string;
-  rect: { x: number; y: number; w: number; h: number; vw: number; vh: number };
-  note: string;
-  // The address of another page the pin was placed on (route is then ''); absent for a pin of the
-  // dashboard.
-  url?: string;
-  at: string;
-  resolved: boolean;
-}
-interface PinsView {
-  pins: Pin[];
-}
-
 // The daily worklog's values: src/worklog-store.ts DAY_STATES, DISMISS_REASONS, RowAction and ROW_KINDS.
 type WorklogDayState = 'proposing' | 'failed' | 'pending' | 'approved' | 'logging' | 'partly_logged' | 'logged' | 'dismissed';
 type WorklogDismissReason = 'vacation' | 'by_hand' | 'other';

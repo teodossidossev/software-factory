@@ -67,7 +67,7 @@ function leavePages(): void {
   byId('workflow').hidden = true;
   leaveWorkflow();
   byId('merge-requests').hidden = true;
-  byId('skills').hidden = true;
+  leaveSettings();
   byId('worklog').hidden = true;
   leaveWorklog();
   leaveNewTicket();

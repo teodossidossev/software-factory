@@ -202,18 +202,22 @@ browserTest('top bar: More opens its menu and each item its page; Settings opens
     await fx.page.locator('#cols').waitFor();
     assert.equal(await fx.page.locator(`#${page}`).isHidden(), true);
   }
-  // Settings: the Workspaces drawer, with its links to Workflow and Skills.
-  for (const [link, page] of [['open-workflow', 'workflow'], ['open-skills', 'skills']] as const) {
-    await fx.page.locator('#open-settings').click();
-    await fx.page.locator('#workspaces-panel').waitFor();
-    assert.equal(await fx.page.locator('#drawer-title').innerText(), 'Workspaces');
-    await fx.page.locator(`#${link}`).click();
-    await fx.page.locator(`#${page}`).waitFor();
-    assert.equal(await fx.page.locator('#drawer').isHidden(), true);
-    assert.equal(hash(fx), `#${page}`);
-    await fx.page.locator(`#${page} [data-back]`).click();
-    await fx.page.locator('#cols').waitFor();
-  }
+  // Settings: its page under the top bar, Settings marked; its Skills section embedded, with the
+  // skills read; Workflow the last section, whose link opens the Workflow page.
+  await fx.page.locator('#open-settings').click();
+  await fx.page.locator('#settings').waitFor();
+  assert.equal(hash(fx), '#settings');
+  assert.deepEqual([await fx.page.locator('#settings-title').innerText(), await fx.page.locator('#open-settings').getAttribute('aria-current'), await fx.page.locator('#drawer').isHidden()], ['Settings', 'page', true]);
+  assert.equal(await fx.page.locator('#settings .topbar').count(), 1);
+  assert.deepEqual(await fx.page.locator('#settings .set-sec h3').allInnerTexts(), ['Workspaces', 'Morning digest', 'Worklog', 'Skills', 'Workflow']);
+  await fx.page.locator('#set-skills .sk-table, #set-skills .sk-body p').first().waitFor();
+  assert.equal(await fx.page.locator('#skills').count(), 0);
+  await fx.page.locator('#settings-open-workflow').click();
+  await fx.page.locator('#workflow').waitFor();
+  assert.equal(hash(fx), '#workflow');
+  assert.equal(await fx.page.locator('#settings').isHidden(), true);
+  await fx.page.locator('#workflow [data-back]').click();
+  await fx.page.locator('#cols').waitFor();
   // Home: marked as the page shown, its headline counts the three waiting jobs.
   await fx.page.locator('#open-home').click();
   await fx.page.locator('#home').waitFor();

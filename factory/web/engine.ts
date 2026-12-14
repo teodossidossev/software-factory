@@ -1,12 +1,13 @@
 // engine.js, a dashboard script (DASHBOARD_SCRIPTS in src/dashboard.ts) after setup.js, built from
-// web/engine.ts into dist/web/: a workspace's engine in the Workspaces drawer (src/workspace-engine.ts),
-// its mode and revision, the preview of the typed tickets as canaries, the switch to workflow after
-// the explicit yes on the shown references, and the one-click rollback. setup.js's renderWorkspaces
-// shows the Engine… button and the open panel. A classic script, loaded in order with defer, sharing
-// the page's globals with the others; no import or export on purpose.
+// web/engine.ts into dist/web/: a workspace's engine in its Edit form of Settings
+// (src/workspace-engine.ts), its mode and revision, the preview of the typed tickets as canaries,
+// the switch to workflow after the explicit yes on the shown references, and the one-click
+// rollback. settings.js shows the Engine… button and the open panel, and each row's mode, read
+// again after a switch or a rollback. A classic script, loaded in order with defer, sharing the
+// page's globals with the others; no import or export on purpose.
 'use strict';
 
-// The open engine panel of the Workspaces drawer: its workspace, the inspection last read, the
+// The open engine panel of a workspace's Edit form in Settings: its workspace, the inspection last read, the
 // tickets typed for the preview and the tickets that inspection previewed (null while a newer
 // preview is asked for, after it failed, or once the tickets are edited), the number of the last
 // preview asked for (an older answer is ignored), the number of ticket edits (an answer asked for
@@ -24,6 +25,56 @@ interface EnginePanel {
   node: HTMLElement;
 }
 let enginePanel: EnginePanel | null = null;
+
+// ---------- Each row's mode in Settings ----------
+
+// Each workspace's mode as last read, with the number of its read: an older read's answer is ignored.
+const engineModes = new Map<string, { mode: WorkspaceEngineMode | 'loading' | 'error'; read: number }>();
+let engineReads = 0;
+
+// The engine's mode of each workspace: GET api/workspaces/<ws>/engine per row (Settings' entry and
+// each workspaces event while it shows: settings.js).
+function readEngines(): void {
+  for (const row of state.workspaces ?? []) {
+    readEngine(row.name);
+  }
+}
+
+// One row's read; the mode known stays shown meanwhile, else "Loading…".
+function readEngine(name: string): void {
+  engineReads += 1;
+  const read = engineReads;
+  const known = engineModes.get(name)?.mode;
+  engineModes.set(name, { mode: known === undefined || known === 'error' ? 'loading' : known, read });
+  renderEngineCells();
+  getJson(`api/workspaces/${encodeURIComponent(name)}/engine`).then((view) => {
+    const mode = (view as WorkspaceEngineView | null)?.mode;
+    return mode === 'classic' || mode === 'workflow' ? mode : 'error';
+  }, () => 'error' as const).then((mode) => {
+    if (engineModes.get(name)?.read !== read) {
+      return;
+    }
+    engineModes.set(name, { mode, read });
+    renderEngineCells();
+  });
+}
+
+// A workspace's engine in words.
+function engineWords(name: string): string {
+  const mode = engineModes.get(name)?.mode ?? 'loading';
+  return mode === 'loading' ? 'Loading…' : mode === 'error' ? 'Could not read engine. Reopen Settings to retry.' : mode === 'classic' ? 'Classic' : 'Workflow';
+}
+
+// Every place Settings shows a row's mode ([data-engine-mode]: its row, its Edit form).
+function renderEngineCells(): void {
+  for (const cell of document.querySelectorAll<HTMLElement>('#settings [data-engine-mode]')) {
+    const name = cell.dataset.engineMode ?? '';
+    cell.textContent = engineWords(name);
+    cell.classList.toggle('err-text', engineModes.get(name)?.mode === 'error');
+  }
+}
+
+// ---------- The panel ----------
 
 function openEngine(workspace: string): void {
   enginePanel = {
@@ -99,6 +150,8 @@ async function switchEngine(body: { mode: 'classic' } | { mode: 'workflow'; yes:
     panel.status = { level: 'error', text: error instanceof ActionError ? `${error.code}: ${error.message}` : `The request failed (${errorMessage(error)}); it may have taken effect.` };
   }
   state.setupPending.delete('engine');
+  // The row's mode in Settings, read again (an older read's answer is ignored).
+  readEngine(panel.workspace);
   const outcome = panel.status;
   await loadEngine();
   panel.status = outcome;

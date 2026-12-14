@@ -239,15 +239,20 @@ export class FakeSetup implements DashboardSetup {
     return this.workspace?.handoff ?? (await this.workspaceSettings()).handoff_default;
   }
 
-  // As Setup.editWorkspace, without Git: the fields replace the workspace's.
+  // As Setup.editWorkspace, without Git: the fields given replace the workspace's, the others stay.
   async editWorkspace(name: string, edit: Parameters<DashboardSetup['editWorkspace']>[1]): Promise<WorkspaceRow> {
     this.#record('editWorkspace', name, edit);
     if (name !== WS) {
       refuse('workspace_not_found', `workspace "${name}" is not registered.`);
     }
+    const own = this.workspace ?? { path: this.#repo, description: null, app: WS, handoff: null, color: null, digest: { track: false, my_work: false } };
     this.workspace = {
-      path: edit.path, description: edit.description.trim() === '' ? null : edit.description.trim(), app: edit.app.trim() === '' ? WS : edit.app.trim(),
-      handoff: edit.handoff === 'default' ? null : edit.handoff, color: edit.color === 'auto' ? null : edit.color, digest: edit.digest,
+      path: edit.path ?? own.path,
+      description: edit.description === undefined ? own.description : edit.description.trim() === '' ? null : edit.description.trim(),
+      app: edit.app === undefined ? own.app : edit.app.trim() === '' ? WS : edit.app.trim(),
+      handoff: edit.handoff === undefined ? own.handoff : edit.handoff === 'default' ? null : edit.handoff,
+      color: edit.color === undefined ? own.color : edit.color === 'auto' ? null : edit.color,
+      digest: edit.digest ?? own.digest,
     };
     return (await this.workspaces())[0]!;
   }

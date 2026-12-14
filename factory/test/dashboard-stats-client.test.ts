@@ -663,18 +663,22 @@ test('stats client: the notes of a truncated or partial read stay under the jobs
   ]);
 });
 
-test('stats client: opening #stats from a job page leaves the job (its stream closes) and closes an open drawer', async () => {
+test('stats client: opening #stats from a job page leaves the job (its stream closes); from Settings it hides Settings and keeps the top bar', async () => {
   const page = await openPage('#app/T-1');
   assert.equal(page.$('job').hidden, false);
   const jobStream = page.streams.at(-1)!;
   assert.match(jobStream.url, /job=app%2FT-1/);
-  page.$('open-settings').click();
-  await page.flush();
-  assert.equal(page.$('drawer').hidden, false);
   page.location.hash = '#stats';
   page.window.dispatch('hashchange');
   await page.flush();
   assert.equal(jobStream.closed, true);
   assert.equal(page.streams.at(-1)!.url, 'api/stream?');
-  assert.deepEqual([page.$('drawer').hidden, page.$('job').hidden, root(page).hidden], [true, true, false]);
+  assert.deepEqual([page.$('job').hidden, root(page).hidden], [true, false]);
+  page.$('open-settings').click();
+  await page.flush();
+  assert.deepEqual([page.$('settings').hidden, root(page).hidden, page.$('topbar').parentElement?.id], [false, true, 'settings']);
+  page.location.hash = '#stats';
+  page.window.dispatch('hashchange');
+  await page.flush();
+  assert.deepEqual([page.$('settings').hidden, root(page).hidden, page.$('topbar').parentElement?.id], [true, false, 'stats']);
 });

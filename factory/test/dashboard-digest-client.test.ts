@@ -2,8 +2,8 @@
 // against the fake page of test/support/fake-dom.ts: the Brief's sections in order with their
 // headings in English and Bulgarian; the switch Local · English · Both on items and headings, kept
 // across a reload, none for an English record; an old record with plain strings and no
-// in_progress; In progress now; Copy for the stand-up per app in each mode; the schedule line's Edit
-// and Save; and the Repositories tab through the switch. Script checks, not browser acceptance: the
+// in_progress; In progress now; Copy for the stand-up per app in each mode; the schedule moved to
+// Settings (the empty state's link); and the Repositories tab through the switch. Script checks, not browser acceptance: the
 // layout is test/browser/digest-page.test.ts.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
@@ -290,50 +290,29 @@ test('digest client: a Brief with no item keeps the empty card', async () => {
   assert.equal(digest(page).querySelector('.dg-brief'), null);
 });
 
-test('digest client: the schedule line, its Edit, Save (the refusal next to the field, kept over a redraw) and Cancel', async () => {
-  const none = await openDigest(record(), storage(), null);
-  assert.equal(digest(none.page).querySelector('.dg-sched'), null);
+test('digest client: the schedule is set in Settings, not on the page: no schedule line and no Edit; with no digest yet, the empty state links to Settings → Morning digest; Settings shows the stored times and links back', async () => {
   const { page } = await openDigest(record());
-  const sched = (): FakeElement => digest(page).querySelector('.dg-sched')!;
-  assert.equal(sched().querySelector('span')!.textContent, 'Updates at 08:30 · 10:45 (weekdays)');
-  page.streams.at(-1)!.emit('workspaces', { workspaces: [], handoff_default: 'checkout', digest: { ...SETTINGS, weekdays_only: false } });
-  await page.flush();
-  assert.equal(sched().querySelector('span')!.textContent, 'Updates at 08:30 · 10:45 (every day)');
-  sched().querySelector('[data-dg="sched-edit"]')!.click();
-  await page.flush();
-  const field = (): FakeElement => sched().querySelector('[data-dg="times"]')!;
-  assert.equal(field().value, '08:30, 10:45');
-  field().value = '07:00, 07:00';
-  field().dispatch('input');
-  sched().querySelector('[data-dg="sched-save"]')!.click();
-  await page.flush();
-  const posts = page.requests.filter((request) => request.method === 'POST');
-  assert.deepEqual([posts[0]!.path, JSON.parse(posts[0]!.body!)], ['api/digest-settings', { times: ['07:00', '07:00'] }]);
-  posts[0]!.respond(400, { ok: false, error: { code: 'invalid_digest_settings', message: '1 to 4 times, each HH:MM from 00:00 to 23:59, no time twice.' } });
-  await page.flush();
-  assert.equal(sched().querySelector('.err-text')!.textContent, '1 to 4 times, each HH:MM from 00:00 to 23:59, no time twice.');
-  // A redraw (the next workspaces event) keeps the typed text and the refusal.
-  page.streams.at(-1)!.emit('workspaces', { workspaces: [], handoff_default: 'checkout', digest: SETTINGS });
-  await page.flush();
-  assert.equal(field().value, '07:00, 07:00');
-  assert.equal(sched().querySelector('.err-text')!.textContent, '1 to 4 times, each HH:MM from 00:00 to 23:59, no time twice.');
-  field().value = ' 07:00 , 12:15,';
-  field().dispatch('input');
-  sched().querySelector('[data-dg="sched-save"]')!.click();
-  await page.flush();
-  const second = page.requests.filter((request) => request.method === 'POST')[1]!;
-  assert.deepEqual(JSON.parse(second.body!), { times: ['07:00', '12:15'] });
-  second.respond(200, { ok: true, result: { times: ['07:00', '12:15'], weekdays_only: true, language: 'Bulgarian' } });
-  await page.flush();
-  assert.equal(sched().querySelector('[data-dg="times"]'), null);
-  assert.equal(sched().querySelector('span')!.textContent, 'Updates at 07:00 · 12:15 (weekdays)');
-  // Cancel closes without a post.
-  sched().querySelector('[data-dg="sched-edit"]')!.click();
-  await page.flush();
-  sched().querySelector('[data-dg="sched-cancel"]')!.click();
-  await page.flush();
-  assert.equal(sched().querySelector('[data-dg="times"]'), null);
-  assert.equal(page.requests.filter((request) => request.method === 'POST').length, 2);
+  assert.deepEqual([digest(page).querySelector('.dg-sched'), digest(page).querySelector('[data-dg="sched-edit"]'), digest(page).querySelector('[data-dg="times"]')], [null, null, null]);
+  assert.doesNotMatch(digest(page).textContent, /Updates at/);
+  // The language switch stays.
+  assert.ok(langButtons(page).length > 0);
+
+  // No digest yet: the empty card's link opens Settings at the Morning digest section.
+  const empty = await loadPage(STATIC_DIR, (path) => (path === 'api/jobs' ? { jobs: [] } : path === 'api/digests' ? { running: false, digests: [] } : undefined));
+  empty.location.hash = '#digest';
+  empty.document.dispatch('DOMContentLoaded');
+  await empty.flush();
+  empty.streams.at(-1)!.emit('open');
+  empty.streams.at(-1)!.emit('workspaces', { workspaces: [], handoff_default: 'checkout', digest: SETTINGS });
+  await empty.flush();
+  const link = digest(empty).querySelector('.dg-empty a')!;
+  assert.deepEqual([link.textContent, link.getAttribute('href') ?? link.href], ['Settings → Morning digest', '#settings/digest']);
+  assert.match(digest(empty).querySelector('.dg-empty')!.textContent, /sf serve makes one at each time set in Settings → Morning digest, when a workspace is followed or has My daily on\./);
+  empty.location.hash = '#settings/digest';
+  empty.window.dispatch('hashchange');
+  await empty.flush();
+  assert.deepEqual([empty.$('settings').hidden, empty.$('digest').hidden, empty.$('set-digest').scrolledIntoView > 0, empty.$('digest-at').value], [false, true, true, '08:30, 10:45']);
+  assert.equal(empty.$('settings-open-digest').getAttribute('href'), '#digest');
 });
 
 test('digest client: the Repositories tab: its headings and the model texts through the switch', async () => {

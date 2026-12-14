@@ -17,7 +17,7 @@ import { FactoryError } from '../src/errors.js';
 import { CHATGPT_PREFILL_URL, conversationUrl, ticketConversation } from '../src/conversation.js';
 import { JobStore, type TaskPoints } from '../src/jobs.js';
 import type { PlannerSession } from '../src/planner-session.js';
-import { loadRegistry, resolveWorkspace } from '../src/registry.js';
+import { loadRegistry, resolveWorkspace, saveRegistry, workspaceColor } from '../src/registry.js';
 import { draftContent, type JobDependencies, Setup } from '../src/setup.js';
 import { CheckStore, currentCheckSha256, TaskChecks } from '../src/task-check.js';
 import { proposalId } from '../src/task-check-output.js';
@@ -1378,5 +1378,82 @@ test('dashboard engine: GET api/workspaces/<ws>/engine inspects with repeated ca
     } else {
       process.env.SF_CONFIG_DIR = previous;
     }
+  }
+});
+
+test('dashboard (SF-429): workspace-edit takes an optional boolean auto_land: the eligible workspace enables it with handoff off and clears it, a body without it keeps it; ineligible, another handoff, a forged Add and a remote enable are refused with the registry unchanged; a remote clear works', async () => {
+  const REMOTE = 'https://pc.tail1234.ts.net';
+  const env = await newEnv('dash-auto-land');
+  const repo = await newRepo(env, 'dash-auto-land-repo', false);
+  await mkdir(env.state, { recursive: true });
+  const jobs = new JobStore(env.state);
+  let lock: Promise<unknown> = Promise.resolve();
+  const setup = new Setup({
+    configDir: env.config, jobs,
+    exclusive: (work) => {
+      const next = lock.catch(() => undefined).then(() => work({ retireFinished: async () => assert.fail('nothing is retired here') }));
+      lock = next;
+      return next;
+    },
+  });
+  await saveRegistry({ workspaces: { 'software-factory': { read_checkout: repo }, app: { read_checkout: repo } } }, env.config);
+  const file = join(env.config, 'workspaces.json');
+  const entry = async (name: string): Promise<unknown> => (await loadRegistry(env.config)).workspaces[name];
+  const dashboard = await startDashboard(0, env.state, jobs, fakeActions(), setup, { remoteOrigins: [REMOTE], remoteLogins: ['alice@github'], remotePort: 0 });
+  const token = dashboard.url.pathname.split('/')[2]!;
+  const remote = (path: string, body: unknown): Promise<Reply> => act(new URL(`http://127.0.0.1:${dashboard.remotePort}/d/${token}/`), path, body, { host: 'pc.tail1234.ts.net', headers: { origin: REMOTE, 'tailscale-user-login': 'alice@github' } });
+  try {
+    const base = dashboard.url;
+    const path = 'api/workspaces/software-factory/edit';
+    const edit = { path: repo, description: '', app: '', handoff: 'off', color: 'auto', digest: { track: false, my_work: false } };
+    // The payload marks the eligible row.
+    const rows = JSON.parse((await fetchRaw(new URL('api/workspaces', base))).body).workspaces;
+    assert.deepEqual(rows.map((row: Record<string, unknown>) => [row.name, row.auto_land_eligible]), [['app', undefined], ['software-factory', true]]);
+
+    // Not a boolean, and a forged Add: invalid_body, nothing written.
+    const before = await readFile(file, 'utf8');
+    for (const auto_land of ['true', 1, null]) {
+      assert.deepEqual(error(await act(base, path, { ...edit, auto_land })), { status: 400, code: 'invalid_body' }, JSON.stringify(auto_land));
+    }
+    assert.deepEqual(error(await act(base, 'api/workspaces', { name: 'other', path: repo, auto_land: true })), { status: 400, code: 'invalid_body' });
+    // Ineligible, or true with checkout or default: workspace_invalid, nothing written.
+    assert.deepEqual(error(await act(base, 'api/workspaces/app/edit', { ...edit, auto_land: true })), { status: 400, code: 'workspace_invalid' });
+    for (const handoff of ['checkout', 'default']) {
+      assert.deepEqual(error(await act(base, path, { ...edit, handoff, auto_land: true })), { status: 400, code: 'workspace_invalid' }, handoff);
+    }
+    // From another device: enabling is 403 auto_land_local_only before any edit.
+    const far = await remote(path, { ...edit, auto_land: true });
+    assert.deepEqual([error(far), JSON.parse(far.body).error.message], [{ status: 403, code: 'auto_land_local_only' }, 'Landing on its own can only be switched on from this machine\'s dashboard, not from another device.']);
+    assert.equal(await readFile(file, 'utf8'), before);
+
+    // Enable on this machine, keep it with a body that has no flag, clear it from another device.
+    assert.equal(result(await act(base, path, { ...edit, auto_land: true })).auto_land, true);
+    assert.deepEqual(await entry('software-factory'), { read_checkout: repo, handoff: 'off', auto_land: true });
+    assert.equal(result(await act(base, path, { ...edit, description: 'The factory.' })).auto_land, true);
+    assert.deepEqual(await entry('software-factory'), { read_checkout: repo, handoff: 'off', auto_land: true, description: 'The factory.' });
+    const enabled = await readFile(file, 'utf8');
+    assert.deepEqual(error(await remote(path, { ...edit, auto_land: true })), { status: 403, code: 'auto_land_local_only' });
+    assert.equal(await readFile(file, 'utf8'), enabled);
+    const cleared = await remote(path, { ...edit, handoff: 'checkout', auto_land: false });
+    assert.equal(cleared.status, 200, cleared.body);
+    assert.equal('auto_land' in result(cleared), false);
+    assert.deepEqual(await entry('software-factory'), { read_checkout: repo, handoff: 'checkout' });
+    // A remote edit without the flag works as before.
+    assert.equal((await remote(path, { ...edit, handoff: 'default' })).status, 200);
+    assert.deepEqual(await entry('software-factory'), { read_checkout: repo });
+
+    // A body of some fields (the Morning digest's App and switches) keeps the others as stored; an
+    // empty one or a null field is refused.
+    await saveRegistry({ workspaces: { 'software-factory': { read_checkout: repo, color: workspaceColor('software-factory'), handoff: 'checkout', label: 'exp' }, app: { read_checkout: repo } } }, env.config);
+    const partial = await act(base, path, { app: 'shop', digest: { track: true, my_work: false } });
+    assert.equal(partial.status, 200, partial.body);
+    assert.deepEqual(await entry('software-factory'), { read_checkout: repo, color: workspaceColor('software-factory'), handoff: 'checkout', label: 'exp', app: 'shop', digest: { track: true, my_work: false } });
+    const kept = await readFile(file, 'utf8');
+    for (const body of [{}, { app: null }, { path: null }]) {
+      assert.deepEqual(error(await act(base, path, body)), { status: 400, code: 'invalid_body' }, JSON.stringify(body));
+    }
+    assert.equal(await readFile(file, 'utf8'), kept);
+  } finally {
+    await dashboard.close();
   }
 });

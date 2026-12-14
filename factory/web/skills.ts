@@ -1,5 +1,7 @@
-// skills.js, the dashboard's script after setup.js (DASHBOARD_SCRIPTS in src/dashboard.ts), built from
-// web/skills.ts into dist/web/: the Skills page (#skills), a full page like the Stats page. One row
+// skills.js, the dashboard's script after engine.js (DASHBOARD_SCRIPTS in src/dashboard.ts), built from
+// web/skills.ts into dist/web/: the Skills section of Settings (#settings/skills, settings.js), its
+// filter by name or description, All / In use / Not in use (in use: chosen by one of the five agent
+// roles) and its Refresh (settings.js binds it). One row
 // per installed skill (GET api/skills) with a checkbox per agent role; a click sends the role's new
 // list at once (PUT api/skills/roles/<role>), every box disabled while it is sent; a refusal
 // or a network error puts the box back, shows the message next to the table and reads the list
@@ -14,10 +16,11 @@
 // it a script, so its top-level names stay the page's globals.
 'use strict';
 
-// A column: the role (an agent role, or the coordinator) and its head.
+// A column: the role (an agent role, or the coordinator), its head and what the head adds below.
 interface SkColumn {
   role: SkillRole | 'coordinator';
   head: string;
+  note?: string;
 }
 // The agent roles' columns, in order (src/skill-roles.ts ROLES).
 const SK_ROLES: readonly SkColumn[] = [
@@ -25,52 +28,39 @@ const SK_ROLES: readonly SkColumn[] = [
   { role: 'claude_review', head: 'Claude review' },
   { role: 'codex_gate', head: 'Codex gate' },
   { role: 'task_check', head: 'Task check' },
-  { role: 'planner', head: 'Planner (ChatGPT or Claude Code)' },
+  { role: 'planner', head: 'Planner', note: 'ChatGPT or Claude, from its next plan' },
 ];
 // The table's columns: the roles', then the coordinator's.
-const SK_COLUMNS: readonly SkColumn[] = [...SK_ROLES, { role: 'coordinator', head: 'Coordinator (Claude Code)' }];
+const SK_COLUMNS: readonly SkColumn[] = [...SK_ROLES, { role: 'coordinator', head: 'Coordinator', note: 'Claude Code in your terminal' }];
+// The usage filter: every skill, those one of the five agent roles chose, the others.
+type SkUsage = 'all' | 'used' | 'unused';
 
-// The Skills page: the list as last read (or as the last PUT answered), a read's error, the read
-// under way, the filter, the PUT under way (its role and the list sent; one at a time, so no two
-// answers race), the message of the last switch that failed, and the side panel: the skill shown,
-// its text or error, the read under way. In page memory only; read on open and on Refresh, never
-// on a timer.
+// The Skills section: the list as last read (or as the last PUT answered), a read's error, the read
+// under way, the filter and the usage filter, the PUT under way (its role and the list sent; one at
+// a time, so no two answers race), the message of the last switch that failed, and the side panel:
+// the skill shown, its text or error, the read under way. In page memory only; read when Settings
+// opens and on Refresh, never on a timer.
 const sk: {
   data: SkillsPayload | null;
   error: string | null;
   load: number;
   filter: string;
+  usage: SkUsage;
   sending: { role: SkColumn['role']; skills: string[] } | null;
   message: string | null;
   panelSkill: string | null;
   text: SkillText | null;
   textError: string | null;
   textLoad: number;
-} = { data: null, error: null, load: 0, filter: '', sending: null, message: null, panelSkill: null, text: null, textError: null, textLoad: 0 };
+} = { data: null, error: null, load: 0, filter: '', usage: 'all', sending: null, message: null, panelSkill: null, text: null, textError: null, textLoad: 0 };
 
-function openSkills(): void {
-  if (ui.job !== null) {
-    leaveJob();
-  }
-  if (state.drawer !== null) {
-    hideDrawer();
-  }
-  ui.screen = 'skills';
-  ui.job = null;
-  ui.ticket = null;
-  ui.pending = false;
-  byId('board').hidden = true;
-  byId('job').hidden = true;
-  byId('ticket').hidden = true;
-  leavePages();
-  sk.panelSkill = null;
-  sk.message = null;
-  const page = byId('skills');
-  page.hidden = false;
-  renderSkills();
-  setHash();
-  page.querySelector<HTMLElement>('[data-back]')?.focus();
-  void loadSkills();
+// Whether one of the five agent roles chose the skill (as shown: a list being sent counts).
+const skillUsed = (data: SkillsPayload, name: string): boolean => SK_ROLES.some(({ role }) => shownList(data, role).includes(name));
+
+// The skills in use (Settings' index), or null before the first read.
+function skillsInUse(): number | null {
+  const data = sk.data;
+  return data === null ? null : data.skills.filter((skill) => skillUsed(data, skill.name)).length;
 }
 
 // One read of the list; its answer is applied only when it is the last read and no PUT was
@@ -151,7 +141,7 @@ async function openSkillText(name: string): Promise<void> {
   sk.textLoad += 1;
   const load = sk.textLoad;
   renderSkills();
-  byId('skills').querySelector<HTMLElement>('[data-sk="close"]')?.focus();
+  byId('set-skills-body').querySelector<HTMLElement>('[data-sk="close"]')?.focus();
   try {
     const text = payload<SkillText>(await getText(`api/skills/${encodeURIComponent(name)}`));
     if (load === sk.textLoad) {
@@ -168,7 +158,7 @@ async function openSkillText(name: string): Promise<void> {
 }
 
 // Whether the side panel is open (Escape closes it before it leaves the page: routing.js onKey).
-const skillTextShown = (): boolean => ui.screen === 'skills' && sk.panelSkill !== null;
+const skillTextShown = (): boolean => ui.screen === 'settings' && sk.panelSkill !== null;
 
 // Closes the side panel, the focus back on the skill's name.
 function closeSkillText(): void {
@@ -178,13 +168,15 @@ function closeSkillText(): void {
   sk.textError = null;
   sk.textLoad += 1;
   renderSkills();
-  [...byId('skills').querySelectorAll<HTMLElement>('[data-sk-open]')].find((node) => node.dataset.skOpen === name)?.focus();
+  [...byId('set-skills-body').querySelectorAll<HTMLElement>('[data-sk-open]')].find((node) => node.dataset.skOpen === name)?.focus();
 }
 
-// Whether a skill passes the filter: its name or description holds the filter's words, any case.
-function skillMatches(skill: SkillRow): boolean {
+// Whether a skill passes the filters: its name or description holds the filter's words, any case,
+// and its use is the one chosen (All, In use, Not in use).
+function skillMatches(skill: SkillRow, data: SkillsPayload): boolean {
   const filter = sk.filter.trim().toLowerCase();
-  return filter === '' || skill.name.toLowerCase().includes(filter) || (skill.description ?? '').toLowerCase().includes(filter);
+  const text = filter === '' || skill.name.toLowerCase().includes(filter) || (skill.description ?? '').toLowerCase().includes(filter);
+  return text && (sk.usage === 'all' || skillUsed(data, skill.name) === (sk.usage === 'used'));
 }
 
 // A column's box for a skill, labelled for screen readers; disabled while a list is sent. The
@@ -212,10 +204,13 @@ function skillsTable(data: SkillsPayload): HTMLElement {
   const headRow = el('tr');
   headRow.append(el('th', '', 'Skill'));
   const unread = 'error' in data.coordinator ? data.coordinator.error.message : null;
-  for (const { role, head } of SK_COLUMNS) {
-    const th = el('th', 'sk-role', role === 'coordinator' && unread !== null ? head : `${head} · ${shownList(data, role).length}`);
-    if (role === 'planner') {
-      th.append(el('span', 'sk-note', "Applies to ChatGPT's next planning request and the next sf planner setup"));
+  for (const { role, head, note } of SK_COLUMNS) {
+    const th = el('th', 'sk-role', head);
+    if (role !== 'coordinator' || unread === null) {
+      th.append(' ', el('span', 'sk-count', String(shownList(data, role).length)));
+    }
+    if (note !== undefined) {
+      th.append(el('span', 'sk-note', note));
     }
     if (role === 'coordinator' && unread !== null) {
       th.setAttribute('title', unread);
@@ -228,7 +223,7 @@ function skillsTable(data: SkillsPayload): HTMLElement {
   for (const skill of data.skills) {
     const row = el('tr');
     row.dataset.skRow = skill.name;
-    row.hidden = !skillMatches(skill);
+    row.hidden = !skillMatches(skill, data);
     const cell = el('td', 'sk-skill');
     const nameButton = button('linkish sk-name', skill.name, { skOpen: skill.name, sk: `open:${skill.name}` });
     nameButton.setAttribute('title', `Read ${skill.name}'s SKILL.md`);
@@ -301,23 +296,33 @@ function skillPanel(name: string): HTMLElement {
   return panel;
 }
 
+// All / In use / Not in use, each with its count.
+function skillsUsage(data: SkillsPayload): HTMLElement {
+  const used = data.skills.filter((skill) => skillUsed(data, skill.name)).length;
+  const group = el('div', 'seg sk-usage');
+  group.setAttribute('role', 'group');
+  group.setAttribute('aria-label', 'Show the skills');
+  for (const [usage, words, n] of [['all', 'All', data.skills.length], ['used', 'In use', used], ['unused', 'Not in use', data.skills.length - used]] as const) {
+    const choice = button(sk.usage === usage ? 'on' : '', words, { sk: `usage:${usage}` });
+    choice.append(' ', el('span', 'sk-count', String(n)));
+    choice.setAttribute('aria-pressed', String(sk.usage === usage));
+    choice.addEventListener('click', () => {
+      sk.usage = usage;
+      renderSkills();
+    });
+    group.append(choice);
+  }
+  return group;
+}
+
+// The Skills section of Settings (and the index's count), drawn while Settings shows.
 function renderSkills(): void {
-  if (ui.screen !== 'skills') {
+  renderSettingsIndex();
+  if (ui.screen !== 'settings') {
     return;
   }
-  const page = byId('skills');
+  const page = byId('set-skills-body');
   const data = sk.data;
-  const backButton = button('btn back', '← Board ', { back: '', sk: 'back' });
-  backButton.append(el('span', 'kbd', 'Esc'));
-  backButton.setAttribute('title', 'Back to the board (Esc)');
-  const t1 = el('div', 't1');
-  t1.append(el('span', 'title', 'Skills'));
-  const refresh = button('btn', 'Refresh', { sk: 'refresh' });
-  refresh.addEventListener('click', () => void loadSkills());
-  const tools = el('div', 'tools');
-  tools.append(refresh);
-  const head = el('header', 'jhead');
-  head.append(backButton, t1, tools);
   const body = el('div', 'sk-body');
   if (sk.error !== null) {
     const card = el('div', 'card2');
@@ -341,10 +346,12 @@ function renderSkills(): void {
       sk.filter = filter.value;
       for (const row of page.querySelectorAll<HTMLElement>('[data-sk-row]')) {
         const skill = sk.data?.skills.find((one) => one.name === row.dataset.skRow);
-        row.hidden = skill === undefined || !skillMatches(skill);
+        row.hidden = skill === undefined || sk.data === null || !skillMatches(skill, sk.data);
       }
     });
-    body.append(filter, el('p', 'muted fs13', 'Changes apply to jobs started after; running jobs keep their skills.'));
+    const tools = el('div', 'sk-tools');
+    tools.append(filter, skillsUsage(data));
+    body.append(tools);
     if (sk.message !== null) {
       const message = el('p', 'err-text fs13 sk-message', sk.message);
       message.setAttribute('role', 'alert');
@@ -359,14 +366,10 @@ function renderSkills(): void {
       body.append(skillsMissing(data));
     }
   }
-  // The focus stays on the control it was on; the scroll where it was.
+  // The focus stays on the control it was on.
   const active = document.activeElement;
   const focused = active !== null && page.contains(active) && hasDataset(active) ? active.dataset?.sk : undefined;
-  const scroll = page.querySelector('.form2')?.scrollTop ?? 0;
-  const wrap = el('div', 'form2');
-  wrap.append(body);
-  page.replaceChildren(head, wrap, ...(sk.panelSkill === null ? [] : [skillPanel(sk.panelSkill)]));
-  wrap.scrollTop = scroll;
+  page.replaceChildren(body, ...(sk.panelSkill === null ? [] : [skillPanel(sk.panelSkill)]));
   if (focused !== undefined) {
     [...page.querySelectorAll<HTMLElement>('[data-sk]')].find((node) => node.dataset.sk === focused)?.focus();
   }

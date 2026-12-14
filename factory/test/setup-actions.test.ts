@@ -200,7 +200,7 @@ test('dashboard (SF-103): workspace-edit and digest-settings are POST only with 
     }
     assert.equal((await act(base, 'api/workspaces/App/edit', edit)).status, 404);
     const bad: unknown[] = [
-      {}, { ...edit, name: 'other' }, { ...edit, handoff: 'on' }, { ...edit, handoff: null }, { ...edit, color: 'pink' }, { ...edit, description: undefined },
+      {}, { ...edit, name: 'other' }, { ...edit, handoff: 'on' }, { ...edit, handoff: null }, { ...edit, color: 'pink' }, { ...edit, description: 1 }, { ...edit, path: null },
       { ...edit, digest: { track: true } }, { ...edit, digest: { track: true, my_work: false, extra: 1 } }, { ...edit, work_checkout: '/x' }, [],
     ];
     for (const body of bad) {

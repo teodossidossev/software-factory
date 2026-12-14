@@ -1,8 +1,8 @@
 // digest-brief.js, a dashboard script (DASHBOARD_SCRIPTS in src/dashboard.ts), built from
 // web/digest-brief.ts into dist/web/: the Digest page's two languages (the headings in English and
 // Bulgarian, the switch Local · English · Both, the model's {text, en} texts), its Brief tab with
-// Copy for the stand-up, the worklog's line above the digest (worklog.js builds it) and the schedule
-// line with its Edit. reports.js holds the page itself and the Repositories tab. A classic script,
+// Copy for the stand-up and the worklog's line above the digest (worklog.js builds it); the
+// schedule is set in Settings → Morning digest (settings.js). reports.js holds the page itself and the Repositories tab. A classic script,
 // loaded in order with defer, sharing the page's globals with the others: no import or export on
 // purpose, so its top-level names stay the page's globals.
 'use strict';
@@ -385,84 +385,175 @@ async function copyDaily(app: string, text: string): Promise<void> {
 
 // ---------- The lines above the digest ----------
 
-// The worklog's line while it is on (worklog.js), then the schedule line.
-const dgTopLines = (): HTMLElement[] => [worklogDigestLine(), dgSchedule()].filter((line): line is HTMLElement => line !== null);
+// The worklog's line while it is on (worklog.js); the schedule is set in Settings → Morning digest.
+const dgTopLines = (): HTMLElement[] => [worklogDigestLine()].filter((line): line is HTMLElement => line !== null);
+
+// ---------- Settings → Morning digest (settings.js shows it) ----------
 
 // The times typed in a field: split at commas, trimmed, the empty parts dropped.
 const digestTimesOf = (text: string): string[] => text.split(',').map((part) => part.trim()).filter((part) => part !== '');
 
-// "Updates at 08:30 · 10:45 (weekdays)" and Edit; while Edit is open, the times as one field with
-// Save and Cancel, and a refusal's message next to it. None until the workspaces event gave the
-// settings.
-function dgSchedule(): HTMLElement | null {
-  const settings = state.wsSettings.digest;
-  if (settings === null) {
-    return null;
-  }
-  const times = Array.isArray(settings.times) ? settings.times : [];
-  const line = el('div', 'dg-sched');
-  const edit = dg.edit;
-  if (edit === null) {
-    line.append(el('span', 'muted fs13', `Updates at ${times.join(' · ')} (${settings.weekdays_only ? 'weekdays' : 'every day'})`));
-    const open = button('btn small', 'Edit', { dg: 'sched-edit' });
-    open.addEventListener('click', () => {
-      dg.edit = { text: times.join(', '), error: null, saving: false };
-      renderDigest();
-      byId('digest').querySelector<HTMLElement>('[data-dg="times"]')?.focus();
-    });
-    line.append(open);
-    return line;
-  }
-  const input = el('input', 'dg-times');
-  input.type = 'text';
-  input.value = edit.text;
-  input.dataset.dg = 'times';
-  input.setAttribute('aria-label', 'Times of the digest (HH:MM, comma-separated)');
-  input.setAttribute('placeholder', '08:30, 10:45');
-  input.addEventListener('input', () => {
-    edit.text = input.value;
-  });
-  input.addEventListener('keydown', (event) => {
-    if (event.key === 'Enter') {
-      event.preventDefault();
-      void dgSaveTimes();
-    }
-  });
-  const save = button('btn small primary', edit.saving ? 'Saving…' : 'Save', { dg: 'sched-save' });
-  save.disabled = edit.saving;
-  save.addEventListener('click', () => void dgSaveTimes());
-  const cancel = button('btn small', 'Cancel', { dg: 'sched-cancel' });
-  cancel.addEventListener('click', () => {
-    dg.edit = null;
-    renderDigest();
-  });
-  line.append(input, save, cancel);
-  if (edit.error !== null) {
-    line.append(el('span', 'err-text fs12', edit.error));
-  }
-  return line;
-}
+// The values typed in What it follows, per workspace (its App, its main branch, My daily), kept
+// until saved.
+type FollowDraft = { app?: string; track?: boolean; my_work?: boolean };
+const dgFollows = new Map<string, FollowDraft>();
 
-// Save: posts the times; the answer is the settings (the workspaces event that follows says the same).
-async function dgSaveTimes(): Promise<void> {
-  const edit = dg.edit;
-  if (edit === null || edit.saving) {
+// The times, weekdays and language as stored, unless values are typed and not saved.
+function renderDigestSettings(): void {
+  const settings = state.wsSettings.digest;
+  if (settings === null || state.digestDirty || state.setupPending.has('digest')) {
     return;
   }
-  edit.saving = true;
-  edit.error = null;
-  renderDigest();
-  try {
-    const answer = await post('api/digest-settings', { times: digestTimesOf(edit.text) });
-    if (isRecord(answer) && Array.isArray(answer.times) && state.wsSettings.digest !== null) {
-      state.wsSettings.digest = { ...state.wsSettings.digest, times: answer.times.filter((time): time is string => typeof time === 'string') };
+  byIdAs('digest-at', 'input').value = (settings.times ?? []).join(', ');
+  byIdAs('digest-weekdays', 'input').checked = settings.weekdays_only === true;
+  byIdAs('digest-language', 'input').value = settings.language;
+}
+
+// A workspace's App (empty: its own), Its main branch and My daily as stored.
+const storedFollow = (row: WorkspaceRow): { app: string; track: boolean; my_work: boolean } =>
+  ({ app: row.app === row.name ? '' : (row.app ?? ''), track: row.digest?.track === true, my_work: row.digest?.my_work === true });
+
+// The same, the typed values over the stored ones.
+const followOf = (row: WorkspaceRow): { app: string; track: boolean; my_work: boolean } => ({ ...storedFollow(row), ...dgFollows.get(row.name) });
+
+// What it follows: a row per workspace, its App and its two switches.
+function renderFollows(): void {
+  const rows = state.workspaces ?? [];
+  const list = byId('digest-follows');
+  const active = document.activeElement;
+  const focused = active !== null && list.contains(active) && hasDataset(active) ? active.dataset.follow : undefined;
+  list.replaceChildren(...rows.map((row) => {
+    const values = followOf(row);
+    const line = el('div', 'set-follow-row');
+    line.setAttribute('role', 'row');
+    line.dataset.workspace = row.name;
+    const name = el('span', 'set-ws-name');
+    name.append(wsDot(row.name), el('b', '', row.name));
+    const app = el('input');
+    app.type = 'text';
+    app.value = values.app;
+    app.placeholder = 'Its own';
+    app.setAttribute('list', 'workspace-apps');
+    app.setAttribute('autocomplete', 'off');
+    app.setAttribute('aria-label', `App of ${row.name}`);
+    app.dataset.follow = `${row.name}:app`;
+    app.addEventListener('input', () => setFollow(row.name, { app: app.value }));
+    const cells = [name, el('span')];
+    cells[1]!.append(app);
+    for (const [key, words] of [['track', 'Its main branch'], ['my_work', 'My daily']] as const) {
+      const box = el('input');
+      box.type = 'checkbox';
+      box.checked = values[key];
+      box.setAttribute('aria-label', `${words} of ${row.name}`);
+      box.dataset.follow = `${row.name}:${key}`;
+      box.addEventListener('change', () => setFollow(row.name, { [key]: box.checked === true }));
+      // The switch's name beside it, shown where the column headings are not (narrow screens).
+      const label = el('label', 'set-follow-switch');
+      label.append(box, el('span', 'set-follow-word', words));
+      const cell = el('span', 'set-follow-box');
+      cell.append(label);
+      cells.push(cell);
     }
-    if (dg.edit === edit) {
-      dg.edit = null;
+    for (const cell of cells) {
+      cell.setAttribute('role', 'cell');
     }
-  } catch (error) {
-    edit.error = error instanceof ActionError ? error.message : `The request failed (${errorMessage(error)}); it may have been saved.`;
+    line.append(...cells);
+    return line;
+  }));
+  if (focused !== undefined) {
+    [...list.querySelectorAll<HTMLElement>('[data-follow]')].find((node) => node.dataset.follow === focused)?.focus();
   }
-  edit.saving = false;
-  renderDigest();
+}
+
+function setFollow(name: string, value: FollowDraft): void {
+  dgFollows.set(name, { ...dgFollows.get(name), ...value });
+}
+
+// The times typed: 1 to 4 different HH:MM, else null.
+function digestTimes(text: string): string[] | null {
+  const times = digestTimesOf(text);
+  return times.length >= 1 && times.length <= 4 && times.every((time) => /^\d\d:\d\d$/.test(time)) && new Set(times).size === times.length ? times : null;
+}
+
+// The times, Weekdays only and language as typed, to tell edits made during a Save.
+const digestTyped = (): string => JSON.stringify([byIdAs('digest-at', 'input').value, byIdAs('digest-weekdays', 'input').checked === true, byIdAs('digest-language', 'input').value]);
+
+// A workspace's follow values, App trimmed, as compared with the stored ones.
+const sameFollow = (left: { app: string; track: boolean; my_work: boolean }, right: { app: string; track: boolean; my_work: boolean }): boolean =>
+  left.app.trim() === right.app.trim() && left.track === right.track && left.my_work === right.my_work;
+
+// One Save for the section: the times, Weekdays only and the language (api/digest-settings, the
+// keys changed only), then each workspace whose App or switches changed (its Edit with only App
+// and the switches, so the workspace's other fields stay as stored, also when its Edit saved them
+// meanwhile). The fields stay editable: what was saved shows as stored, what was typed during the
+// Save stays typed for the next one, and what failed stays typed, with the reason.
+async function submitDigestSettings(): Promise<void> {
+  const settings = state.wsSettings.digest;
+  if (settings === null || state.setupPending.has('digest')) {
+    return;
+  }
+  const typed = digestTyped();
+  const times = digestTimes(byIdAs('digest-at', 'input').value);
+  const language = byIdAs('digest-language', 'input').value.trim();
+  if (times === null || language === '') {
+    setSetupStatus('digest-status', { level: 'error', text: times === null ? 'Times: 1 to 4 different times as HH:MM, separated by commas.' : 'The language is needed.' });
+    return;
+  }
+  const weekdays = byIdAs('digest-weekdays', 'input').checked === true;
+  const digestBody = {
+    ...(times.join(',') !== (settings.times ?? []).join(',') ? { times } : {}),
+    ...(weekdays !== (settings.weekdays_only === true) ? { weekdays_only: weekdays } : {}),
+    ...(language !== settings.language ? { language } : {}),
+  };
+  const edits = (state.workspaces ?? []).flatMap((row) => {
+    const values = { ...followOf(row), app: followOf(row).app.trim() };
+    const stored = storedFollow(row);
+    const body = {
+      ...(values.app !== stored.app ? { app: values.app } : {}),
+      ...(values.track !== stored.track || values.my_work !== stored.my_work ? { digest: { track: values.track, my_work: values.my_work } } : {}),
+    };
+    return Object.keys(body).length > 0 ? [{ row, body }] : [];
+  });
+  if (Object.keys(digestBody).length === 0 && edits.length === 0) {
+    state.digestDirty = false;
+    dgFollows.clear();
+    setSetupStatus('digest-status', { level: 'info', text: 'Nothing changed.' });
+    renderSetup();
+    return;
+  }
+  state.setupPending.add('digest');
+  setSetupStatus('digest-status', { level: 'pending', text: 'Saving…' });
+  const failures: string[] = [];
+  const failed = (what: string, error: unknown): string => `${what}: ${error instanceof ActionError ? `${error.code}: ${error.message}` : `the request failed (${errorMessage(error)}); it may have taken effect`}`;
+  let digestSaved = true;
+  if (Object.keys(digestBody).length > 0) {
+    try {
+      const answer = await post('api/digest-settings', digestBody);
+      if (isRecord(answer)) {
+        state.wsSettings.digest = { ...settings, ...(answer as Partial<DigestSettings>) };
+      }
+    } catch (error) {
+      digestSaved = false;
+      failures.push(failed('Times, weekdays and language', error));
+    }
+  }
+  for (const { row, body } of edits) {
+    try {
+      replaceRow(await post(`api/workspaces/${encodeURIComponent(row.name)}/edit`, body));
+      // The draft goes once it is what is stored; one changed during the Save stays.
+      const saved = currentRow(row.name);
+      if (saved === undefined || sameFollow(followOf(saved), storedFollow(saved))) {
+        dgFollows.delete(row.name);
+      }
+    } catch (error) {
+      failures.push(failed(row.name, error));
+    }
+  }
+  // The times, weekdays and language show as stored again unless typed during the Save.
+  if (digestSaved && digestTyped() === typed) {
+    state.digestDirty = false;
+  }
+  state.setupPending.delete('digest');
+  setSetupStatus('digest-status', failures.length === 0 ? { level: 'ok', text: `Saved ${clockNow()}` } : { level: 'error', text: `Not saved: ${failures.join(' · ')}` });
+  renderSetup();
 }

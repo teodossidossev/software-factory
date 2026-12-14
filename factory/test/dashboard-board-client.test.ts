@@ -188,7 +188,7 @@ const parkedJob = (ticket: string, extra: Record<string, unknown> = {}) => job(t
 const homeCards = (page: Page): FakeElement[] => page.$('home').all().filter(isCard);
 const homeCard = (page: Page, key: string): FakeElement => homeCards(page).find((item) => item.dataset.key === key)!;
 const views = (page: Page): boolean[] => [page.$('home').hidden, page.$('cols').hidden, page.$('board').hidden];
-const currentTabs = (page: Page): string[] => ['open-home', 'open-board'].filter((id) => page.$(id).getAttribute('aria-current') === 'page');
+const currentTabs = (page: Page): string[] => ['open-home', 'open-board', 'open-settings'].filter((id) => page.$(id).getAttribute('aria-current') === 'page');
 const HOME_SHOWN = [false, true, false];
 const BOARD_SHOWN = [true, false, false];
 
@@ -1743,15 +1743,18 @@ test('board client: the ChatGPT reviewer is not shown anywhere', async () => {
   assert.doesNotMatch(text, /Reviewer|no reviewer|Nudge|test event|Subscriptions/);
 });
 
-test('board client: the page select below 1100 px opens the pages and drawers the tabs and More open, then shows the main view', async () => {
+test('board client: the page select below 1100 px opens the pages the tabs and More open, then shows the page shown; Settings is #settings under the top bar, selected; no Skills or Workflow entry', async () => {
   const page = await openBoard([], []);
   const pages = page.$('page-select');
   assert.deepEqual([pages.value, (pages.children as FakeElement[]).map((option) => option.textContent)], ['board', ['Home', 'Board', 'Settings', 'Goals', 'Stats', 'Digest', 'Worklog']]);
   assert.deepEqual([page.$('open-worklog').hidden, page.$('page-worklog').hidden], [true, true]);
+  const more = page.$('more-menu').querySelectorAll('[role="menuitem"]').map((item) => item.id);
+  assert.deepEqual(more.filter((id) => /skills|workflow/.test(id)), []);
   pages.value = 'settings';
   pages.dispatch('change');
-  assert.deepEqual([page.$('drawer').hidden, pages.value], [false, 'board']);
+  assert.deepEqual([page.$('settings').hidden, page.$('drawer').hidden, page.location.hash, pages.value, currentTabs(page)], [false, true, '#settings', 'settings', ['open-settings']]);
   assert.equal(page.$('open-new-ticket').closest('.topbar')!.tagName, 'HEADER');
+  assert.equal(page.$('topbar').parentElement!.id, 'settings');
 });
 
 test('board client: an empty hash, the Home tab, the page select and #home show the Home under the top bar; the Board tab and #board the columns; Escape stays on the Home', async () => {
@@ -1771,7 +1774,9 @@ test('board client: an empty hash, the Home tab, the page select and #home show 
   assert.deepEqual([views(page), page.location.hash, currentTabs(page), pages.value], [HOME_SHOWN, '#home', ['open-home'], 'home']);
   pages.value = 'settings';
   pages.dispatch('change');
-  assert.deepEqual([page.$('drawer').hidden, views(page), pages.value], [false, HOME_SHOWN, 'home']);
+  assert.deepEqual([page.$('settings').hidden, page.location.hash, pages.value], [false, '#settings', 'settings']);
+  page.key('Escape');
+  assert.deepEqual([page.$('settings').hidden, page.$('topbar').parentElement!.id], [true, 'board']);
   const home = await openBoard([job('T-1', 'needs_human')], [], { hash: '#home' });
   assert.deepEqual([views(home), home.location.hash, currentTabs(home), home.$('page-select').value, homeCards(home).map(keyOfCard)], [HOME_SHOWN, '#home', ['open-home'], 'home', ['app/T-1']]);
   const board = await openBoard([job('T-1', 'needs_human')], [], { hash: '#board' });

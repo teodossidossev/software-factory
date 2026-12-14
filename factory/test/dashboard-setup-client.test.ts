@@ -1,6 +1,7 @@
 // Behaviour of the setup in static/setup.js (SF-025, SF-046), run under node:vm against the fake
-// page of test/support/fake-dom.ts: Settings (the Workspaces drawer) and New ticket in the drawer
-// from the header, the workspace form and list, the new-ticket form, on the planned ticket page
+// page of test/support/fake-dom.ts: Settings (#settings, SF-429) and New ticket from the header,
+// Settings' index and history, the workspace rows with their engines, Add and Edit (When a job is
+// ready, the label, Remove…), the Morning digest section, the new-ticket form, on the planned ticket page
 // (SF-081) the conversation link (a click, never automatic) and the first message's Copy, an
 // archived Task in the drawer from the board search with its Restore and Delete… (SF-421), and
 // Start now… of a queued ticket on its expanded Waiting row (SF-040, SF-421);
@@ -68,7 +69,6 @@ async function openPage(jobs: ReturnType<typeof job>[], workspaces: ReturnType<t
 }
 
 const posts = (page: Page): FetchRequest[] => page.requests.filter((request) => request.method === 'POST');
-const items = (page: Page, id: string): FakeElement[] => page.$(id).children.filter((child): child is FakeElement => (child as FakeElement).tagName === 'LI');
 const buttons = (item: FakeElement): FakeElement[] => item.all().filter((element) => element.tagName === 'BUTTON');
 const named = (item: FakeElement, text: string): FakeElement => buttons(item).find((button) => button.textContent === text)!;
 const link = (item: FakeElement): FakeElement | undefined => item.all().find((element) => element.tagName === 'A');
@@ -85,128 +85,234 @@ function waitingCard(page: Page, key: string): FakeElement | undefined {
   return page.$('list-waiting').querySelectorAll('.card').find((card) => card.dataset.ticket === key);
 }
 
-test('setup client: Workspaces opens in the drawer and New ticket as its page from the header; the lists, the forms and the board hint follow the stream', async () => {
+// Settings: its workspace rows (by name), a row's cells, a row's Edit form and its parts, and the
+// engine reads of a workspace (all of them without a name).
+const wsRows = (page: Page): FakeElement[] => page.$('workspace-list').children.filter((child): child is FakeElement => (child as FakeElement).dataset?.workspace !== undefined);
+const wsRow = (page: Page, name: string): FakeElement => wsRows(page).find((row) => row.dataset.workspace === name)!;
+const cells = (page: Page, name: string): string[] => (wsRow(page, name).children[0] as FakeElement).children.map((cell) => (cell as FakeElement).textContent);
+const editForm = (page: Page, name: string): FakeElement => wsRow(page, name).querySelector('form')!;
+const wsf = (page: Page, name: string, key: string): FakeElement => editForm(page, name).querySelector(`[data-wsf="${key}"]`)!;
+const engineReads = (page: Page, name?: string): FetchRequest[] => page.requests.filter((request) => request.method === 'GET' && /^api\/workspaces\/[^/]+\/engine$/.test(request.path) && (name === undefined || request.path === `api/workspaces/${name}/engine`));
+const ENGINE_VIEW = (mode: 'classic' | 'workflow') => ({ workspace: 'app', mode, revision: 1, first_activation: null, history: [], e2e_configured: false, canaries: [], gaps: [], inspection_sha256: null });
+async function openSettingsPage(page: Page): Promise<void> {
+  page.$('open-settings').click();
+  await page.flush();
+}
+// The choices of a select: [value, text, disabled].
+const choices = (select: FakeElement): Array<[string, string, boolean]> => select.children.map((option) => [(option as FakeElement).value, (option as FakeElement).textContent, (option as FakeElement).disabled === true]);
+
+test('setup client: Settings opens #settings under the top bar with its title, lede and index; the rows, the board hint and New ticket follow the stream; no drawer', async () => {
   const empty = await openPage([], [], []);
-  assert.equal(empty.$('drawer').hidden, true);
   assert.equal(empty.$('board-hint').textContent, 'No workspace yet: Settings adds the local checkout of a repository to work in.');
   assert.equal(empty.$('ticket-create').disabled, true);
-  assert.equal(empty.$('ticket-workspace').disabled, true);
-  // Settings: the Workspaces drawer shows its panel only, with the links to Workflow and Skills.
-  empty.$('open-settings').click();
-  assert.deepEqual([empty.$('drawer').hidden, empty.$('scrim').hidden, empty.$('drawer-kicker').textContent, empty.$('drawer-title').textContent], [false, false, 'Settings', 'Workspaces']);
-  assert.deepEqual(['workspaces-panel', 'task-panel'].map((id) => empty.$(id).hidden), [false, true]);
-  assert.equal(empty.document.querySelectorAll('#ticket-panel').length, 0);
-  assert.deepEqual(['open-workflow', 'open-skills'].map((id) => empty.$(id).closest('#workspaces-panel') !== null), [true, true]);
-  assert.equal(empty.document.querySelectorAll('#archived-panel').length, 0);
-  assert.equal(empty.$('no-workspaces').hidden, false);
-  assert.equal(empty.document.activeElement, empty.$('drawer-close'));
+  await openSettingsPage(empty);
+  assert.deepEqual([empty.$('settings').hidden, empty.$('drawer').hidden, empty.location.hash, empty.$('topbar').parentElement!.id], [false, true, '#settings', 'settings']);
+  assert.deepEqual([empty.$('settings-title').textContent, empty.$('settings').querySelector('.set-lede')!.textContent], ['Settings', 'Manage workspaces, the morning digest, worklog, skills and workflow.']);
+  assert.equal(empty.$('settings').textContent.includes('What changed'), false);
+  const index = empty.$('settings-index').querySelectorAll('a');
+  assert.deepEqual(index.map((link) => [link.getAttribute('href'), link.children[0]!.textContent]), [
+    ['#settings/workspaces', 'Workspaces'], ['#settings/digest', 'Morning digest'], ['#settings/worklog', 'Worklog'], ['#settings/skills', 'Skills'], ['#settings/workflow', 'Workflow'],
+  ]);
+  assert.equal(empty.document.querySelectorAll('#workspaces-panel, #skills, #open-skills, #open-workflow').length, 0);
+  assert.deepEqual([empty.$('no-workspaces').hidden, empty.$('set-n-workspaces').textContent], [false, '0']);
 
-  // A workspace: the hint asks for a ticket; the ticket form is usable.
+  // A workspace: a row, the count, the hint asks for a ticket; New ticket opens its page.
   const stream = empty.streams.at(-1)!;
-  stream.emit('workspaces', { workspaces: [workspace('app')] });
-  assert.equal(empty.$('no-workspaces').hidden, true);
+  stream.emit('workspaces', { workspaces: [workspace('app')], handoff_default: 'checkout', digest: { times: ['06:25', '12:00'], weekdays_only: true, language: 'English' } });
+  await empty.flush();
+  assert.deepEqual([empty.$('no-workspaces').hidden, wsRows(empty).length, empty.$('set-n-workspaces').textContent, empty.$('set-n-digest').textContent], [true, 1, '1', '06:25, 12:00']);
   assert.equal(empty.$('board-hint').textContent, 'No ticket yet: New ticket writes one, and its conversation plans it.');
-  // New ticket closes the drawer and opens its page.
   empty.$('open-new-ticket').click();
-  assert.deepEqual([empty.$('drawer').hidden, empty.$('new-ticket').hidden, empty.location.hash], [true, false, '#new-ticket']);
-  assert.equal(empty.$('ticket-create').disabled, false);
+  assert.deepEqual([empty.$('settings').hidden, empty.$('new-ticket').hidden, empty.location.hash], [true, false, '#new-ticket']);
   assert.deepEqual(empty.$('ticket-workspace').children.map((option) => (option as FakeElement).value), ['app']);
-  assert.equal(empty.$('ticket-workspace').value, 'app');
   empty.$('nt-cancel').click();
-  // Close, the scrim and Escape close the drawer.
-  empty.$('open-settings').click();
-  empty.$('drawer-close').click();
-  assert.deepEqual([empty.$('drawer').hidden, empty.$('scrim').hidden], [true, true]);
-  empty.$('open-settings').click();
-  empty.$('scrim').click();
-  assert.equal(empty.$('drawer').hidden, true);
-  empty.$('open-settings').click();
-  empty.$('drawer').dispatch('keydown', { key: 'Escape' });
-  assert.equal(empty.$('drawer').hidden, true);
 
-  // Workspaces and jobs: no hint (one page at a time: the fake streams belong to the last page loaded).
-  const busy = await openPage([job('T-1')], [workspace('app', 1), workspace('web', 0, 'The work checkout does not exist.')], [ticket('app/T-5'), ticket('web/W-1')]);
+  // The rows: name, checkout, when a job is ready, the engine, live jobs, Edit; the problem under the path.
+  const busy = await openPage([job('T-1')], [workspace('app', 1), workspace('web', 0, 'The work checkout does not exist.', 'off'), workspace('software-factory', 0, null, 'off', { auto_land: true })], [ticket('app/T-5')]);
   assert.equal(busy.$('board-hint').hidden, true);
-  // The list: name, path, the problem, and Remove off while a job is live.
-  const [app, web] = items(busy, 'workspace-list');
-  assert.equal((app!.children[0] as FakeElement).textContent, 'app');
-  assert.equal((app!.children[1] as FakeElement).textContent, '/srv/app');
-  assert.equal(named(app!, 'Remove').disabled, true);
-  assert.match(app!.textContent, /1 live job: finish or abort them first\./);
-  assert.equal((web!.children[2] as FakeElement).className, 'ws-problem');
-  assert.equal((web!.children[2] as FakeElement).textContent, 'The work checkout does not exist.');
-  assert.equal(named(web!, 'Remove').disabled, false);
-  // The hand-over setting (SF-083): the workspace's own, or SF_HANDOFF's.
-  assert.equal(app!.querySelector('.ws-handoff')!.textContent, 'Hand-over: as SF_HANDOFF');
-  busy.streams.at(-1)!.emit('workspaces', { workspaces: [workspace('app', 0, null, 'off')] });
-  assert.equal(items(busy, 'workspace-list')[0]!.querySelector('.ws-handoff')!.textContent, 'Hand-over: off (this workspace)');
-  // The workspace choice keeps its value while the options are replaced.
+  await openSettingsPage(busy);
+  assert.deepEqual(cells(busy, 'app'), ['app', '/srv/app', 'Handed over to you', 'Loading…', '1', 'Edit']);
+  assert.deepEqual(cells(busy, 'web'), ['web', '/srv/webThe work checkout does not exist.', 'Waits in Needs you', 'Loading…', 'None', 'Edit']);
+  assert.equal(cells(busy, 'software-factory')[2], 'Lands on its own');
+  // The workspace choice of New ticket keeps its value while the options are replaced.
   busy.$('ticket-workspace').value = 'web';
   busy.streams.at(-1)!.emit('workspaces', { workspaces: [workspace('app'), workspace('web')] });
   assert.equal(busy.$('ticket-workspace').value, 'web');
-  busy.streams.at(-1)!.emit('workspaces', { workspaces: [workspace('app')] });
-  assert.equal(busy.$('ticket-workspace').value, 'app');
+  // Without a handoff of its own, the row says what SF_HANDOFF does now.
+  busy.streams.at(-1)!.emit('workspaces', { workspaces: [workspace('app')], handoff_default: 'off' });
+  await busy.flush();
+  assert.equal(cells(busy, 'app')[2], 'Waits in Needs you');
 });
 
-test('setup client: the workspace form posts once, reports the answer, clears only on success; Remove posts the name', async () => {
-  const page = await openPage([], [], []);
+test('setup client: each row\'s engine is read on entry and on each workspaces event while Settings shows; an older answer is ignored; a failed read says how to retry; a switch reads its row again', async () => {
+  const page = await openPage([], [workspace('app'), workspace('web')], []);
+  // Not read while Settings is hidden.
+  assert.equal(engineReads(page).length, 0);
+  await openSettingsPage(page);
+  assert.deepEqual(engineReads(page).map((request) => request.path), ['api/workspaces/app/engine', 'api/workspaces/web/engine']);
+  engineReads(page, 'app')[0]!.respond(200, ENGINE_VIEW('classic'));
+  engineReads(page, 'web')[0]!.respond(500, '');
+  await page.flush();
+  assert.deepEqual([cells(page, 'app')[3], cells(page, 'web')[3]], ['Classic', 'Could not read engine. Reopen Settings to retry.']);
+  assert.match(wsRow(page, 'web').querySelector('[data-engine-mode]')!.className, /err-text/);
+  // A workspaces event: each row read again; the newer answer wins over a late older one.
+  page.streams.at(-1)!.emit('workspaces', { workspaces: [workspace('app'), workspace('web')] });
+  await page.flush();
+  assert.equal(engineReads(page, 'app').length, 2);
+  page.streams.at(-1)!.emit('workspaces', { workspaces: [workspace('app'), workspace('web')] });
+  await page.flush();
+  engineReads(page, 'app')[2]!.respond(200, ENGINE_VIEW('workflow'));
+  await page.flush();
+  engineReads(page, 'app')[1]!.respond(200, ENGINE_VIEW('classic'));
+  await page.flush();
+  assert.equal(cells(page, 'app')[3], 'Workflow');
+  // Hidden: no read on a workspaces event; opened again: read again.
+  page.$('open-board').click();
+  page.streams.at(-1)!.emit('workspaces', { workspaces: [workspace('app'), workspace('web')] });
+  await page.flush();
+  assert.equal(engineReads(page, 'app').length, 3);
+  await openSettingsPage(page);
+  assert.equal(engineReads(page, 'app').length, 4);
+  engineReads(page, 'app')[3]!.respond(200, ENGINE_VIEW('workflow'));
+  await page.flush();
+
+  // Edit's Engine… opens the panel; its rollback, once answered, reads the row again.
+  named(wsRow(page, 'app'), 'Edit').click();
+  await page.flush();
+  assert.equal(wsf(page, 'app', 'engine').textContent, 'Engine…');
+  assert.equal(editForm(page, 'app').querySelector('[data-engine-mode]')!.textContent, 'Workflow');
+  wsf(page, 'app', 'engine').click();
+  await page.flush();
+  const panelRead = page.requests.filter((request) => request.path === 'api/workspaces/app/engine').at(-1)!;
+  panelRead.respond(200, ENGINE_VIEW('workflow'));
+  await page.flush();
+  const rollback = buttons(editForm(page, 'app')).find((button) => button.textContent === 'Roll back to classic')!;
+  rollback.click();
+  await page.flush();
+  const switched = posts(page).at(-1)!;
+  assert.deepEqual([switched.path, JSON.parse(switched.body!)], ['api/workspaces/app/engine', { mode: 'classic' }]);
+  const before = engineReads(page, 'app').length;
+  switched.respond(200, { ok: true, result: { workspace: 'app', mode: 'classic', revision: 2, changed: true } });
+  await page.flush();
+  assert.ok(engineReads(page, 'app').length > before);
+  for (const request of engineReads(page, 'app').slice(before)) {
+    request.respond(200, ENGINE_VIEW('classic'));
+  }
+  await page.flush();
+  assert.equal(cells(page, 'app')[3], 'Classic');
+});
+
+test('setup client: Add opens an empty form above the rows; one form at a time; Close, Cancel and Escape fold it; it posts once, reports the answer, clears and folds only on success', async () => {
+  const page = await openPage([], [workspace('app')], []);
+  await openSettingsPage(page);
+  assert.equal(page.$('workspace-form').hidden, true);
+  page.$('workspace-add-open').click();
+  assert.deepEqual([page.$('workspace-form').hidden, page.$('workspace-add-open').textContent, page.document.activeElement], [false, 'Close', page.$('workspace-name')]);
+  // Its fields: no Label, no Engine…, no Remove…; When a job is ready without Land it on its own.
+  const text = page.$('workspace-form').textContent;
+  assert.match(text, /Name[\s\S]*Path of the local checkout[\s\S]*When a job is ready[\s\S]*Colour of its cards[\s\S]*Description[\s\S]*App[\s\S]*Its main branch[\s\S]*My daily/);
+  assert.doesNotMatch(text, /Label|Engine…|Remove…/);
+  assert.deepEqual(choices(page.$('workspace-handoff')).map(([value, words]) => [value, words]), [['checkout', 'Hand it over to my checkout'], ['off', 'Leave it in Needs you']]);
+  // One form at a time: Edit folds Add, Add folds Edit.
+  named(wsRow(page, 'app'), 'Edit').click();
+  assert.deepEqual([page.$('workspace-form').hidden, editForm(page, 'app') !== null], [true, true]);
+  page.$('workspace-add-open').click();
+  assert.deepEqual([page.$('workspace-form').hidden, wsRow(page, 'app').querySelector('form')], [false, null]);
+  // Close, Cancel and Escape fold it.
+  page.$('workspace-add-open').click();
+  assert.equal(page.$('workspace-form').hidden, true);
+  page.$('workspace-add-open').click();
+  page.$('workspace-add-cancel').click();
+  assert.equal(page.$('workspace-form').hidden, true);
+  page.$('workspace-add-open').click();
+  page.$('workspace-name').dispatch('keydown', { key: 'Escape' });
+  assert.deepEqual([page.$('workspace-form').hidden, page.$('settings').hidden], [true, false]);
+
+  page.$('workspace-add-open').click();
   page.$('workspace-form').dispatch('submit');
   await page.flush();
   assert.equal(posts(page).length, 0);
   assert.match(page.$('workspace-status').textContent, /A name and the path of the local checkout are needed\./);
-  page.$('workspace-name').value = ' app ';
-  page.$('workspace-path').value = '/home/me/app ';
+  page.$('workspace-name').value = ' web ';
+  page.$('workspace-path').value = '/home/me/web ';
   page.$('workspace-form').dispatch('submit');
   page.$('workspace-form').dispatch('submit');
   await page.flush();
   assert.equal(posts(page).length, 1);
-  assert.deepEqual([posts(page)[0]!.path, JSON.parse(posts(page)[0]!.body!), posts(page)[0]!.headers['content-type']], ['api/workspaces', { name: 'app', path: '/home/me/app' }, 'application/json']);
+  assert.deepEqual([posts(page)[0]!.path, JSON.parse(posts(page)[0]!.body!)], ['api/workspaces', { name: 'web', path: '/home/me/web' }]);
   assert.equal(page.$('workspace-status').className, 'status pending');
-  assert.equal(page.$('workspace-add').disabled, false);
   posts(page)[0]!.respond(400, { ok: false, error: { code: 'workspace_invalid', message: 'The path is not the root of a non-bare Git work tree.' } });
   await page.flush();
-  assert.equal(page.$('workspace-status').textContent, 'workspace_invalid: The path is not the root of a non-bare Git work tree.');
-  assert.equal(page.$('workspace-status').className, 'status error');
-  assert.equal(page.$('workspace-name').value, ' app ');
+  assert.deepEqual([page.$('workspace-status').textContent, page.$('workspace-name').value, page.$('workspace-form').hidden], ['workspace_invalid: The path is not the root of a non-bare Git work tree.', ' web ', false]);
   page.$('workspace-form').dispatch('submit');
   await page.flush();
-  posts(page)[1]!.respond(200, { ok: true, result: { name: 'app', path: '/home/me/app', liveJobs: 0, problem: null } });
-  await page.flush();
-  assert.equal(page.$('workspace-status').textContent, 'Registered app (/home/me/app). Next: New ticket.');
-  assert.equal(page.$('workspace-status').className, 'status ok');
-  assert.deepEqual([page.$('workspace-name').value, page.$('workspace-path').value], ['', '']);
-  // A network failure says it may have taken effect.
-  page.$('workspace-name').value = 'web';
-  page.$('workspace-path').value = '/w';
-  page.$('workspace-form').dispatch('submit');
-  await page.flush();
-  posts(page)[2]!.fail();
+  posts(page)[1]!.fail();
   await page.flush();
   assert.match(page.$('workspace-status').textContent, /^The request failed \(Failed to fetch\); it may have taken effect\./);
-
-  // Remove: the name in the path, the answer as text.
-  page.streams.at(-1)!.emit('workspaces', { workspaces: [workspace('app')] });
-  named(items(page, 'workspace-list')[0]!, 'Remove').click();
-  await page.flush();
-  assert.deepEqual([posts(page)[3]!.path, posts(page)[3]!.body], ['api/workspaces/app/remove', '{}']);
-  posts(page)[3]!.respond(200, { ok: true, result: { removed: 'app' } });
-  await page.flush();
-  assert.equal(page.$('workspace-status').textContent, 'Removed app from the registry; the checkout and its files are untouched.');
-  page.streams.at(-1)!.emit('workspaces', { workspaces: [workspace('app', 1)] });
-  named(items(page, 'workspace-list')[0]!, 'Remove').click();
-  await page.flush();
-  assert.equal(posts(page).length, 4);
-
-  // The hand-over choice (SF-083): sent only when chosen, cleared with the fields on success.
-  page.$('workspace-name').value = 'own';
-  page.$('workspace-path').value = '/srv/own';
-  page.$('workspace-handoff').value = 'off';
   page.$('workspace-form').dispatch('submit');
   await page.flush();
-  assert.deepEqual(JSON.parse(posts(page)[4]!.body!), { name: 'own', path: '/srv/own', handoff: 'off' });
-  posts(page)[4]!.respond(200, { ok: true, result: workspace('own', 0, null, 'off') });
+  posts(page)[2]!.respond(200, { ok: true, result: { name: 'web', path: '/home/me/web', liveJobs: 0, problem: null } });
   await page.flush();
-  assert.deepEqual([page.$('workspace-name').value, page.$('workspace-path').value, page.$('workspace-handoff').value], ['', '', '']);
+  assert.deepEqual([page.$('workspace-status').textContent, page.$('workspace-status').className, page.$('workspace-form').hidden], ['Registered web (/home/me/web). Next: New ticket.', 'status ok', true]);
+  // Opened again: empty.
+  page.$('workspace-add-open').click();
+  assert.deepEqual([page.$('workspace-name').value, page.$('workspace-path').value], ['', '']);
+});
+
+test('setup client: a registration answered after the Add draft changed leaves the newer draft open and unsent', async () => {
+  const page = await openPage([], [workspace('app')], []);
+  await openSettingsPage(page);
+  const registered = (name: string) => ({ ok: true, result: { name, path: `/home/me/${name}`, liveJobs: 0, problem: null } });
+  // A value typed while the request runs: the form stays open with it.
+  page.$('workspace-add-open').click();
+  page.$('workspace-name').value = 'web';
+  page.$('workspace-path').value = '/home/me/web';
+  page.$('workspace-form').dispatch('submit');
+  await page.flush();
+  page.$('workspace-description').value = 'The shop front.';
+  posts(page)[0]!.respond(200, registered('web'));
+  await page.flush();
+  assert.deepEqual([page.$('workspace-form').hidden, page.$('workspace-description').value, page.$('workspace-status').textContent], [false, 'The shop front.', 'Registered web (/home/me/web). Next: New ticket.']);
+  // Add closed and opened again for another workspace while the request runs: the new draft stays.
+  page.$('workspace-name').value = 'api';
+  page.$('workspace-path').value = '/home/me/api';
+  page.$('workspace-form').dispatch('submit');
+  await page.flush();
+  page.$('workspace-add-open').click();
+  page.$('workspace-add-open').click();
+  page.$('workspace-name').value = 'docs';
+  posts(page)[1]!.respond(200, registered('api'));
+  await page.flush();
+  assert.deepEqual([page.$('workspace-form').hidden, page.$('workspace-name').value, page.$('workspace-path').value], [false, 'docs', '']);
+  // Opened again but not yet typed in: still a newer form, it stays open and empty.
+  page.$('workspace-name').value = 'ops';
+  page.$('workspace-path').value = '/home/me/ops';
+  page.$('workspace-form').dispatch('submit');
+  await page.flush();
+  page.$('workspace-add-cancel').click();
+  page.$('workspace-add-open').click();
+  posts(page)[2]!.respond(200, registered('ops'));
+  await page.flush();
+  assert.deepEqual([page.$('workspace-form').hidden, page.$('workspace-name').value], [false, '']);
+  // Closed and not opened again: it stays closed.
+  page.$('workspace-name').value = 'cli';
+  page.$('workspace-path').value = '/home/me/cli';
+  page.$('workspace-form').dispatch('submit');
+  await page.flush();
+  page.$('workspace-add-cancel').click();
+  posts(page)[3]!.respond(200, registered('cli'));
+  await page.flush();
+  assert.equal(page.$('workspace-form').hidden, true);
+  // Unchanged until the answer: it folds.
+  page.$('workspace-add-open').click();
+  page.$('workspace-name').value = 'lib';
+  page.$('workspace-path').value = '/home/me/lib';
+  page.$('workspace-form').dispatch('submit');
+  await page.flush();
+  posts(page)[4]!.respond(200, registered('lib'));
+  await page.flush();
+  assert.equal(page.$('workspace-form').hidden, true);
+  assert.equal(posts(page).length, 5);
 });
 
 // A workspace row as the server sends it since SF-103.
@@ -214,152 +320,463 @@ const row103 = (name: string, extra: Record<string, unknown> = {}) => ({
   ...workspace(name), color: 'teal', app: name, description: null, derived_description: `The ${name} from its README.`, digest: { track: false, my_work: false }, ...extra,
 });
 
-test('setup client (SF-103): the card shows the app, the description and the digest switches; Add sends the new fields; Default names SF_HANDOFF\'s value', async () => {
+test('setup client: Add\'s When a job is ready shows SF_HANDOFF\'s choice and sends none until it changes, for software-factory too; the digest fields go with it', async () => {
   const page = await openPage([], [], []);
-  const stream = page.streams.at(-1)!;
-  stream.emit('workspaces', {
-    workspaces: [row103('api', { app: 'shop', description: 'The shop backend.', label: 'exp', digest: { track: true, my_work: false } }), row103('web', { app: 'shop' }), row103('tools')],
-    handoff_default: 'off', digest: { times: ['07:45'], weekdays_only: false, language: 'Deutsch' },
-  });
-  await page.flush();
-  const [api, web, tools] = items(page, 'workspace-list');
-  assert.equal(api!.querySelector('.ws-app')!.textContent, 'shop');
-  assert.equal(api!.querySelector('.ws-description')!.textContent, 'The shop backend.');
-  // The label, under the description, only for a workspace that has one.
-  assert.equal(api!.querySelector('.ws-label')!.textContent, 'Label on its cards: exp');
-  assert.equal(web!.querySelector('.ws-label'), null);
-  assert.equal(tools!.querySelector('.ws-label'), null);
-  assert.equal(api!.querySelector('.ws-digest')!.textContent, 'Morning digest: on · My daily: off');
-  assert.equal(web!.querySelector('.ws-description')!.textContent, 'The web from its README. (from the repository)');
-  assert.equal(tools!.querySelector('.ws-app'), null);
-  assert.equal(tools!.querySelector('.ws-digest')!.textContent, 'Morning digest: off · My daily: off');
-  // The App suggestions: the existing apps, once each.
+  page.streams.at(-1)!.emit('workspaces', { workspaces: [row103('api', { app: 'shop' }), row103('tools')], handoff_default: 'off', digest: { times: ['07:45'], weekdays_only: false, language: 'Deutsch' } });
+  await openSettingsPage(page);
   assert.deepEqual(page.$('workspace-apps').children.map((option) => (option as FakeElement).value), ['shop', 'tools']);
-  assert.equal((page.$('workspace-handoff').children[0] as FakeElement).textContent, 'Default (now: no, from SF_HANDOFF)');
-  assert.deepEqual([page.$('digest-at').value, page.$('digest-weekdays').checked, page.$('digest-language').value], ['07:45', false, 'Deutsch']);
-
-  page.$('workspace-name').value = 'mobile';
-  page.$('workspace-path').value = '/srv/mobile';
-  page.$('workspace-description').value = ' The app for phones. ';
+  page.$('workspace-add-open').click();
+  assert.equal(page.$('workspace-handoff').value, 'off');
+  assert.match(page.$('workspace-handoff-hint').textContent, /waits for you in Needs you[\s\S]*factory's default for every workspace \(SF_HANDOFF\)/);
+  page.$('workspace-name').value = 'software-factory';
+  page.$('workspace-path').value = '/srv/sf';
+  page.$('workspace-description').value = ' The factory. ';
   page.$('workspace-app').value = 'shop';
   page.$('workspace-mywork').checked = true;
   page.$('workspace-form').dispatch('submit');
   await page.flush();
-  assert.deepEqual(JSON.parse(posts(page)[0]!.body!), { name: 'mobile', path: '/srv/mobile', description: 'The app for phones.', app: 'shop', digest: { track: false, my_work: true } });
-  posts(page)[0]!.respond(200, { ok: true, result: { name: 'mobile', path: '/srv/mobile' } });
+  assert.deepEqual(JSON.parse(posts(page)[0]!.body!), { name: 'software-factory', path: '/srv/sf', description: 'The factory.', app: 'shop', digest: { track: false, my_work: true } });
+  posts(page)[0]!.respond(500, '');
   await page.flush();
-  assert.deepEqual([page.$('workspace-description').value, page.$('workspace-app').value, page.$('workspace-mywork').checked], ['', '', false]);
+  // A choice made is sent, even the one shown before.
+  page.$('workspace-handoff').value = 'checkout';
+  page.$('workspace-handoff').dispatch('change');
+  assert.doesNotMatch(page.$('workspace-handoff-hint').textContent, /SF_HANDOFF/);
+  page.$('workspace-handoff').value = 'off';
+  page.$('workspace-handoff').dispatch('change');
+  page.$('workspace-form').dispatch('submit');
+  await page.flush();
+  assert.equal(JSON.parse(posts(page)[1]!.body!).handoff, 'off');
 });
 
-test('setup client (SF-103): Edit opens the card as a form with every field, Save posts them all once, Cancel changes nothing; a refusal stays in the form', async () => {
+test('setup client: Edit opens below its row with path, delivery, description, colour, label and engine; Save is on once a value changed, posts once with only the fields changed, and says Saved HH:MM; Cancel and Escape fold it; a refusal stays in the form', async () => {
   const page = await openPage([], [], []);
   const stream = page.streams.at(-1)!;
   const rows = [row103('api', { app: 'shop', description: 'The shop backend.', handoff: 'off', color: 'red', label: 'exp', digest: { track: true, my_work: false } }), row103('web', { color: 'purple' })];
   stream.emit('workspaces', { workspaces: rows, handoff_default: 'checkout', digest: { times: ['08:00'], weekdays_only: true, language: 'English' } });
+  await openSettingsPage(page);
+  assert.equal(cells(page, 'api')[0], 'apiLabel: exp');
+  named(wsRow(page, 'api'), 'Edit').click();
   await page.flush();
-  named(items(page, 'workspace-list')[0]!, 'Edit').click();
+  assert.deepEqual([named(wsRow(page, 'api'), 'Close').getAttribute('aria-expanded'), page.document.activeElement], ['true', wsf(page, 'api', 'path')]);
+  assert.deepEqual([wsf(page, 'api', 'path').value, wsf(page, 'api', 'description').value, (wsf(page, 'api', 'description') as unknown as Record<string, unknown>).placeholder, wsf(page, 'api', 'delivery').value, wsf(page, 'api', 'color').value],
+    ['/srv/api', 'The shop backend.', 'The api from its README.', 'off', 'red']);
+  // Not eligible: no Land it on its own.
+  assert.deepEqual(choices(wsf(page, 'api', 'delivery')).map(([value]) => value), ['checkout', 'off']);
+  // The label beside the colour: the row's label, the name as its placeholder, at most 24 characters.
+  const label = wsf(page, 'api', 'label') as unknown as Record<string, unknown>;
+  assert.deepEqual([label.value, label.placeholder, label.maxLength], ['exp', 'api', 24]);
+  assert.ok(wsf(page, 'api', 'label').closest('.set-pair') === wsf(page, 'api', 'color').closest('.set-pair'));
+  assert.match(editForm(page, 'api').textContent, /Path of the local checkout[\s\S]*When a job is ready[\s\S]*Description[\s\S]*Colour of its cards[\s\S]*Label on its cards[\s\S]*Engine/);
+  assert.doesNotMatch(editForm(page, 'api').textContent, /App|My daily|Its main branch/);
+  assert.equal(wsf(page, 'api', 'save').disabled, true);
+  // A redraw keeps what is typed; Cancel folds, nothing sent.
+  wsf(page, 'api', 'description').value = 'Typed.';
+  editForm(page, 'api').dispatch('input');
+  assert.equal(wsf(page, 'api', 'save').disabled, false);
+  stream.emit('workspaces', { workspaces: rows });
   await page.flush();
-  const form = (): FakeElement => items(page, 'workspace-list')[0]!.querySelector('form')!;
-  const field = (key: string): FakeElement => form().querySelector(`[data-wsf="${key}"]`)!;
-  assert.deepEqual([field('path').value, field('description').value, (field('description') as unknown as Record<string, unknown>).placeholder, field('app').value, field('handoff').value, field('color').value, field('track').checked, field('my_work').checked],
-    ['/srv/api', 'The shop backend.', 'The api from its README.', 'shop', 'off', 'red', true, false]);
-  assert.equal((field('handoff').children[0] as FakeElement).textContent, 'Default (now: yes, from SF_HANDOFF)');
-  // The Label field: the row's label, the name as its placeholder, at most 24 characters.
-  const label = field('label') as unknown as Record<string, unknown>;
-  assert.deepEqual([label.value, label.placeholder, label.maxLength, label.type], ['exp', 'api', 24, 'text']);
-  // Labels in plain words, each with its own line.
-  assert.match(form().textContent, /Path of the local checkout[\s\S]*Description[\s\S]*App[\s\S]*When a job is ready, hand it over to my checkout[\s\S]*Colour of its cards on the board[\s\S]*Label on its cards[\s\S]*Morning digest: follow this repository[\s\S]*My daily: my commits here go into the daily of its app/);
-  // The other card's Edit is off while one is open; a redraw keeps what is typed.
-  assert.equal(named(items(page, 'workspace-list')[1]!, 'Edit').disabled, true);
-  field('description').value = '';
-  field('app').value = 'store';
-  stream.emit('workspaces', { workspaces: rows, handoff_default: 'checkout', digest: { times: ['08:00'], weekdays_only: true, language: 'English' } });
+  assert.equal(wsf(page, 'api', 'description').value, 'Typed.');
+  wsf(page, 'api', 'cancel').click();
+  assert.deepEqual([wsRow(page, 'api').querySelector('form'), posts(page).length], [null, 0]);
+  named(wsRow(page, 'api'), 'Edit').click();
+  wsf(page, 'api', 'description').dispatch('keydown', { key: 'Escape' });
+  assert.deepEqual([wsRow(page, 'api').querySelector('form'), page.$('settings').hidden], [null, false]);
+  // Back to the stored values: Save off again.
+  named(wsRow(page, 'api'), 'Edit').click();
+  wsf(page, 'api', 'description').value = 'x';
+  editForm(page, 'api').dispatch('input');
+  wsf(page, 'api', 'description').value = 'The shop backend.';
+  editForm(page, 'api').dispatch('input');
+  assert.equal(wsf(page, 'api', 'save').disabled, true);
+  editForm(page, 'api').dispatch('submit');
   await page.flush();
-  assert.equal(field('app').value, 'store');
-  // Cancel: no request, the card again.
-  named(form(), 'Cancel').click();
-  await page.flush();
-  assert.equal(items(page, 'workspace-list')[0]!.querySelector('form'), null);
   assert.equal(posts(page).length, 0);
-  // Save: every field, once.
-  named(items(page, 'workspace-list')[0]!, 'Edit').click();
-  field('path').value = ' /srv/api2 ';
-  field('description').value = '';
-  field('handoff').value = 'default';
-  field('color').value = 'auto';
-  field('my_work').checked = true;
-  form().dispatch('submit');
-  form().dispatch('submit');
+
+  // Save: the fields changed only (no app, digest or hand-over: they stay as stored), once; the
+  // label cleared falls back to the name.
+  wsf(page, 'api', 'path').value = ' /srv/api2 ';
+  wsf(page, 'api', 'description').value = '';
+  wsf(page, 'api', 'color').value = 'auto';
+  wsf(page, 'api', 'label').value = '';
+  editForm(page, 'api').dispatch('change');
+  editForm(page, 'api').dispatch('submit');
+  editForm(page, 'api').dispatch('submit');
   await page.flush();
   assert.equal(posts(page).length, 1);
   assert.equal(posts(page)[0]!.path, 'api/workspaces/api/edit');
-  assert.deepEqual(JSON.parse(posts(page)[0]!.body!), { path: '/srv/api2', description: '', app: 'shop', handoff: 'default', color: 'auto', label: 'exp', digest: { track: true, my_work: true } });
+  assert.deepEqual(JSON.parse(posts(page)[0]!.body!), { path: '/srv/api2', description: '', color: 'auto', label: '' });
   posts(page)[0]!.respond(409, { ok: false, error: { code: 'workspace_busy', message: 'workspace "api" has a live job (A-1 working).' } });
   await page.flush();
-  assert.equal(field('status').textContent, 'workspace_busy: workspace "api" has a live job (A-1 working).');
-  assert.equal(field('path').value, ' /srv/api2 ');
-  form().dispatch('submit');
+  assert.deepEqual([wsf(page, 'api', 'status').textContent, wsf(page, 'api', 'path').value], ['workspace_busy: workspace "api" has a live job (A-1 working).', ' /srv/api2 ']);
+  editForm(page, 'api').dispatch('submit');
   await page.flush();
-  posts(page)[1]!.respond(200, { ok: true, result: rows[0] });
+  const saved = { ...rows[0], path: '/srv/api2', description: null, color: 'teal' } as Record<string, unknown>;
+  delete saved.label;
+  posts(page)[1]!.respond(200, { ok: true, result: saved });
   await page.flush();
-  assert.equal(items(page, 'workspace-list')[0]!.querySelector('form'), null);
-  assert.equal(page.$('workspace-status').textContent, 'Saved api.');
-  // A colour that is the one its name picks shows as Automatic.
-  named(items(page, 'workspace-list')[1]!, 'Edit').click();
-  assert.equal(items(page, 'workspace-list')[1]!.querySelector('[data-wsf="color"]')!.value, 'auto');
-  // A row without a label: an empty Label field, the name as its placeholder.
-  const empty = items(page, 'workspace-list')[1]!.querySelector('[data-wsf="label"]') as unknown as Record<string, unknown>;
-  assert.deepEqual([empty.value, empty.placeholder], ['', 'web']);
+  assert.match(wsf(page, 'api', 'status').textContent, /^Saved \d\d:\d\d$/);
+  assert.equal(wsf(page, 'api', 'save').disabled, true);
+  assert.equal(cells(page, 'api')[0], 'api');
+  // A colour that is the one its name picks shows as Automatic; no label: empty, the name as placeholder.
+  named(wsRow(page, 'web'), 'Edit').click();
+  assert.deepEqual([wsf(page, 'web', 'color').value, wsf(page, 'web', 'label').value, (wsf(page, 'web', 'label') as unknown as Record<string, unknown>).placeholder], ['auto', '', 'web']);
+  // A label typed is sent trimmed by the server; here as typed. The colour, untouched, is not sent:
+  // a colour stored that equals the name's (the row cannot tell) stays stored.
+  wsf(page, 'web', 'label').value = 'Shop UI';
+  editForm(page, 'web').dispatch('input');
+  editForm(page, 'web').dispatch('submit');
+  await page.flush();
+  assert.deepEqual(JSON.parse(posts(page)[2]!.body!), { label: 'Shop UI' });
+  posts(page)[2]!.respond(200, { ok: true, result: { ...rows[1], label: 'Shop UI' } });
+  await page.flush();
+  // Picking a colour sends it, also the one the name picks.
+  wsf(page, 'web', 'color').value = 'purple';
+  editForm(page, 'web').dispatch('change');
+  editForm(page, 'web').dispatch('submit');
+  await page.flush();
+  assert.deepEqual(JSON.parse(posts(page)[3]!.body!), { color: 'purple' });
 });
 
-test('setup client (SF-103): the Morning digest section saves the times, weekdays only and the language; typed values stay over a redraw', async () => {
+test('setup client: a field typed in Edit while its Save is out stays unsaved: Save stays on and the next Save sends only that field (Fix 2, R5)', async () => {
   const page = await openPage([], [], []);
   const stream = page.streams.at(-1)!;
-  stream.emit('workspaces', { workspaces: [row103('app')], handoff_default: 'checkout', digest: { times: ['08:00', '12:30'], weekdays_only: true, language: 'English' } });
+  const rows = [row103('api', { description: 'The shop backend.', handoff: 'off', label: 'exp' })];
+  stream.emit('workspaces', { workspaces: rows, handoff_default: 'checkout' });
+  await openSettingsPage(page);
+  named(wsRow(page, 'api'), 'Edit').click();
   await page.flush();
-  // The Times field: a text field with the times comma-separated.
-  assert.deepEqual([page.$('digest-at').getAttribute('type'), page.$('digest-at').value], ['text', '08:00, 12:30']);
-  page.$('digest-at').value = ' 06:30 ,, 13:15, ';
-  page.$('digest-at').dispatch('input');
-  page.$('digest-weekdays').checked = false;
-  page.$('digest-language').value = ' Български ';
-  stream.emit('workspaces', { workspaces: [row103('app')], handoff_default: 'checkout', digest: { times: ['08:00'], weekdays_only: true, language: 'English' } });
+  wsf(page, 'api', 'description').value = 'Sent.';
+  editForm(page, 'api').dispatch('input');
+  editForm(page, 'api').dispatch('submit');
   await page.flush();
-  assert.equal(page.$('digest-at').value, ' 06:30 ,, 13:15, ');
+  assert.deepEqual(JSON.parse(posts(page)[0]!.body!), { description: 'Sent.' });
+  // Typed while the Save is out: the label, and the description again.
+  wsf(page, 'api', 'label').value = 'Typed later';
+  wsf(page, 'api', 'description').value = 'Sent, then more.';
+  editForm(page, 'api').dispatch('input');
+  posts(page)[0]!.respond(200, { ok: true, result: { ...rows[0], description: 'Sent.' } });
+  await page.flush();
+  assert.match(wsf(page, 'api', 'status').textContent, /^Saved \d\d:\d\d$/);
+  assert.deepEqual([wsf(page, 'api', 'label').value, wsf(page, 'api', 'description').value, wsf(page, 'api', 'save').disabled], ['Typed later', 'Sent, then more.', false]);
+  editForm(page, 'api').dispatch('submit');
+  await page.flush();
+  assert.deepEqual(JSON.parse(posts(page)[1]!.body!), { description: 'Sent, then more.', label: 'Typed later' });
+  posts(page)[1]!.respond(200, { ok: true, result: { ...rows[0], description: 'Sent, then more.', label: 'Typed later' } });
+  await page.flush();
+  assert.equal(wsf(page, 'api', 'save').disabled, true);
+  // Typed back to the value from before the Save while it is out: it differs from what was saved,
+  // so it stays unsaved.
+  wsf(page, 'api', 'label').value = 'Third';
+  editForm(page, 'api').dispatch('input');
+  editForm(page, 'api').dispatch('submit');
+  await page.flush();
+  wsf(page, 'api', 'label').value = 'Typed later';
+  editForm(page, 'api').dispatch('input');
+  posts(page)[2]!.respond(200, { ok: true, result: { ...rows[0], description: 'Sent, then more.', label: 'Third' } });
+  await page.flush();
+  assert.deepEqual([wsf(page, 'api', 'label').value, wsf(page, 'api', 'save').disabled], ['Typed later', false]);
+});
+
+test('setup client: When a job is ready in Edit: an inherited hand-over shows SF_HANDOFF\'s and is not sent until changed; Land it on its own only where eligible, off until the port is known and from another device; enabling sends auto_land true with handoff off, leaving it false, other edits no flag', async () => {
+  const sf = (extra: Record<string, unknown> = {}) => row103('software-factory', { auto_land_eligible: true, ...extra });
+  // Until api/jobs says which port the page uses, Land it on its own is there but off.
+  const early = await loadPage(STATIC_DIR, () => undefined);
+  early.location.hash = '#settings';
+  early.document.dispatch('DOMContentLoaded');
+  await early.flush();
+  early.streams.at(-1)!.emit('workspaces', { workspaces: [sf()], handoff_default: 'off' });
+  await early.flush();
+  named(wsRow(early, 'software-factory'), 'Edit').click();
+  assert.equal(choices(wsf(early, 'software-factory', 'delivery'))[2]![2], true);
+  early.requests.find((request) => request.path === 'api/jobs')!.respond(200, { jobs: [], remote: false });
+  await early.flush();
+  assert.equal(choices(wsf(early, 'software-factory', 'delivery'))[2]![2], false);
+
+  const page = await openPage([], [], []);
+  const stream = page.streams.at(-1)!;
+  stream.emit('workspaces', { workspaces: [sf(), row103('app')], handoff_default: 'off', digest: { times: ['08:00'], weekdays_only: true, language: 'English' } });
+  await openSettingsPage(page);
+  named(wsRow(page, 'software-factory'), 'Edit').click();
+  const delivery = (): FakeElement => wsf(page, 'software-factory', 'delivery');
+  const hint = (): string => editForm(page, 'software-factory').querySelector('[data-wsf-hint="delivery"]')!.textContent;
+  // This machine: offered and on; the inherited hand-over shows SF_HANDOFF's choice.
+  assert.deepEqual(choices(delivery()), [['checkout', 'Hand it over to my checkout', false], ['off', 'Leave it in Needs you', false], ['land', 'Land it on its own', false]]);
+  assert.equal(delivery().value, 'off');
+  assert.match(hint(), /factory's default for every workspace \(SF_HANDOFF\)/);
+  // An edit without changing the choice: no handoff (the inherited one stays), no auto_land.
+  wsf(page, 'software-factory', 'description').value = 'The factory.';
+  editForm(page, 'software-factory').dispatch('input');
+  editForm(page, 'software-factory').dispatch('submit');
+  await page.flush();
+  assert.deepEqual(JSON.parse(posts(page)[0]!.body!), { description: 'The factory.' });
+  posts(page)[0]!.respond(200, { ok: true, result: sf({ description: 'The factory.' }) });
+  await page.flush();
+  // Land it on its own: auto_land true, handoff off; its words below.
+  delivery().value = 'land';
+  editForm(page, 'software-factory').dispatch('change');
+  assert.match(hint(), /^The factory opens the merge request and merges it once its checks pass\. A job it may not land waits for you in Needs you\.$/);
+  editForm(page, 'software-factory').dispatch('submit');
+  await page.flush();
+  assert.deepEqual([JSON.parse(posts(page)[1]!.body!).handoff, JSON.parse(posts(page)[1]!.body!).auto_land], ['off', true]);
+  posts(page)[1]!.respond(200, { ok: true, result: sf({ description: 'The factory.', handoff: 'off', auto_land: true }) });
+  await page.flush();
+  assert.equal(cells(page, 'software-factory')[2], 'Lands on its own');
+  // Another edit while it lands: no flag.
+  wsf(page, 'software-factory', 'color').value = 'blue';
+  editForm(page, 'software-factory').dispatch('change');
+  editForm(page, 'software-factory').dispatch('submit');
+  await page.flush();
+  assert.deepEqual(JSON.parse(posts(page)[2]!.body!), { color: 'blue' });
+  posts(page)[2]!.respond(200, { ok: true, result: sf({ description: 'The factory.', handoff: 'off', auto_land: true, color: 'blue' }) });
+  await page.flush();
+  // Switching away: auto_land false with the hand-over chosen.
+  delivery().value = 'checkout';
+  editForm(page, 'software-factory').dispatch('change');
+  editForm(page, 'software-factory').dispatch('submit');
+  await page.flush();
+  assert.deepEqual([JSON.parse(posts(page)[3]!.body!).handoff, JSON.parse(posts(page)[3]!.body!).auto_land], ['checkout', false]);
+
+  // Another device: Land it on its own stays off unless it is the current choice.
+  const far = await openPage([], [], []);
+  far.streams.at(-1)!.emit('workspaces', { workspaces: [sf({ auto_land: true, handoff: 'off' })], handoff_default: 'checkout' });
+  far.streams.at(-1)!.emit('jobs', { jobs: [], remote: true });
+  await far.flush();
+  await openSettingsPage(far);
+  named(wsRow(far, 'software-factory'), 'Edit').click();
+  assert.deepEqual([wsf(far, 'software-factory', 'delivery').value, choices(wsf(far, 'software-factory', 'delivery'))[2]![2]], ['land', false]);
+  const other = await openPage([], [], []);
+  other.streams.at(-1)!.emit('workspaces', { workspaces: [sf()], handoff_default: 'checkout' });
+  other.streams.at(-1)!.emit('jobs', { jobs: [], remote: true });
+  await other.flush();
+  await openSettingsPage(other);
+  named(wsRow(other, 'software-factory'), 'Edit').click();
+  assert.equal(choices(wsf(other, 'software-factory', 'delivery'))[2]![2], true);
+  assert.match(other.document.querySelector('[data-wsf-hint="delivery"]')!.textContent, /only on this machine's dashboard/);
+  // Not eligible: never offered.
+  named(wsRow(page, 'app'), 'Edit').click();
+  assert.deepEqual(choices(wsf(page, 'app', 'delivery')).map(([value]) => value), ['checkout', 'off']);
+});
+
+test('setup client: Remove… asks, naming the registration only, then posts once; off with live jobs, the reason beside it', async () => {
+  const page = await openPage([], [row103('app'), row103('web', { liveJobs: 7 })], []);
+  await openSettingsPage(page);
+  named(wsRow(page, 'web'), 'Edit').click();
+  assert.equal(wsf(page, 'web', 'remove').disabled, true);
+  assert.match(wsf(page, 'web', 'remove-line').textContent, /^7 live jobs: finish or abort them first\.Remove…$/);
+  named(wsRow(page, 'app'), 'Edit').click();
+  assert.equal(wsRow(page, 'web').querySelector('form'), null);
+  wsf(page, 'app', 'remove').click();
+  assert.match(wsf(page, 'app', 'remove-confirm').textContent, /^Remove app from the factory\? Only its registration goes: the checkout \/srv\/app and its files stay as they are\./);
+  assert.equal(posts(page).length, 0);
+  wsf(page, 'app', 'remove-keep').click();
+  assert.equal(wsf(page, 'app', 'remove-confirm').hidden, true);
+  wsf(page, 'app', 'remove').click();
+  wsf(page, 'app', 'remove-ok').click();
+  wsf(page, 'app', 'remove-ok').click();
+  await page.flush();
+  assert.deepEqual([posts(page).length, posts(page)[0]!.path, posts(page)[0]!.body], [1, 'api/workspaces/app/remove', '{}']);
+  posts(page)[0]!.respond(200, { ok: true, result: { removed: 'app' } });
+  await page.flush();
+  assert.equal(page.$('workspace-status').textContent, 'Removed app from the factory; the checkout and its files are untouched.');
+  assert.equal(wsRow(page, 'app').querySelector('form'), null);
+});
+
+test('setup client: the Morning digest section saves its times, weekdays, language and what it follows with one Save: the keys changed only, each workspace changed by its Edit; a failure keeps what was typed', async () => {
+  const page = await openPage([], [], []);
+  const stream = page.streams.at(-1)!;
+  const rows = [row103('app', { app: 'shop', digest: { track: true, my_work: false } }), row103('web')];
+  stream.emit('workspaces', { workspaces: rows, handoff_default: 'checkout', digest: { times: ['08:00', '12:30'], weekdays_only: true, language: 'Български' } });
+  await openSettingsPage(page);
+  assert.deepEqual([page.$('digest-at').value, page.$('digest-weekdays').checked, page.$('digest-language').value, page.$('digest-language').getAttribute('type')], ['08:00, 12:30', true, 'Български', 'text']);
+  const follow = (key: string): FakeElement => page.$('digest-follows').querySelectorAll('[data-follow]').find((node) => node.dataset.follow === key)!;
+  assert.deepEqual([follow('app:app').value, follow('app:track').checked, follow('app:my_work').checked, follow('web:app').value, (follow('web:app') as unknown as Record<string, unknown>).placeholder], ['shop', true, false, '', 'Its own']);
+  // Nothing changed: nothing sent.
   page.$('digest-form').dispatch('submit');
   await page.flush();
-  assert.deepEqual([posts(page)[0]!.path, JSON.parse(posts(page)[0]!.body!)], ['api/digest-settings', { times: ['06:30', '13:15'], weekdays_only: false, language: 'Български' }]);
-  posts(page)[0]!.respond(200, { ok: true, result: { times: ['06:30', '13:15'], weekdays_only: false, language: 'Български' } });
-  await page.flush();
-  assert.equal(page.$('digest-status').textContent, 'Saved: 06:30, 13:15 every day, in Български. sf serve uses it at its next check.');
-  page.$('digest-language').value = '';
-  page.$('digest-form').dispatch('submit');
-  await page.flush();
-  assert.equal(posts(page).length, 1);
-  assert.equal(page.$('digest-status').textContent, 'At least one time (HH:MM, comma-separated) and a language are needed.');
-  page.$('digest-language').value = 'English';
-  for (const times of ['', ' , ', '8:00', '08:00, noon']) {
+  assert.deepEqual([posts(page).length, page.$('digest-status').textContent], [0, 'Nothing changed.']);
+  // Refused before anything is sent: no time, more than 4, the same twice, not HH:MM, no language.
+  for (const times of ['', ' , ', '8:00', '08:00, noon', '01:00, 02:00, 03:00, 04:00, 05:00', '08:00, 08:00']) {
     page.$('digest-at').value = times;
     page.$('digest-form').dispatch('submit');
     await page.flush();
-    assert.equal(posts(page).length, 1, times);
+    assert.equal(posts(page).length, 0, times);
+    assert.equal(page.$('digest-status').textContent, 'Times: 1 to 4 different times as HH:MM, separated by commas.', times);
   }
+  page.$('digest-at').value = '08:00, 12:30';
+  page.$('digest-language').value = '  ';
+  page.$('digest-form').dispatch('submit');
+  await page.flush();
+  assert.deepEqual([posts(page).length, page.$('digest-status').textContent], [0, 'The language is needed.']);
+  // Typed values stay over a redraw.
+  page.$('digest-at').value = ' 06:25 ,, 13:15, ';
+  page.$('digest-at').dispatch('input');
+  page.$('digest-language').value = ' Deutsch ';
+  follow('web:app').value = 'shop';
+  follow('web:app').dispatch('input');
+  follow('web:my_work').checked = true;
+  follow('web:my_work').dispatch('change');
+  stream.emit('workspaces', { workspaces: rows, handoff_default: 'checkout', digest: { times: ['08:00'], weekdays_only: true, language: 'English' } });
+  await page.flush();
+  assert.deepEqual([page.$('digest-at').value, follow('web:app').value, follow('web:my_work').checked], [' 06:25 ,, 13:15, ', 'shop', true]);
+  page.$('digest-form').dispatch('submit');
+  await page.flush();
+  // The settings first (the keys changed), then web's Edit with only App and the switches: its
+  // other fields stay as stored.
+  assert.deepEqual([posts(page)[0]!.path, JSON.parse(posts(page)[0]!.body!)], ['api/digest-settings', { times: ['06:25', '13:15'], language: 'Deutsch' }]);
+  posts(page)[0]!.respond(200, { ok: true, result: { times: ['06:25', '13:15'], weekdays_only: true, language: 'Deutsch' } });
+  await page.flush();
+  assert.deepEqual([posts(page)[1]!.path, JSON.parse(posts(page)[1]!.body!)], ['api/workspaces/web/edit', { app: 'shop', digest: { track: false, my_work: true } }]);
+  posts(page)[1]!.respond(400, { ok: false, error: { code: 'workspace_invalid', message: 'The path does not exist.' } });
+  await page.flush();
+  assert.equal(page.$('digest-status').textContent, 'Not saved: web: workspace_invalid: The path does not exist.');
+  // The failed workspace keeps what was typed; the saved settings show as stored.
+  stream.emit('workspaces', { workspaces: rows, handoff_default: 'checkout', digest: { times: ['06:25', '13:15'], weekdays_only: true, language: 'Deutsch' } });
+  await page.flush();
+  assert.deepEqual([page.$('digest-at').value, follow('web:app').value, follow('web:my_work').checked, page.$('set-n-digest').textContent], ['06:25, 13:15', 'shop', true, '06:25, 13:15']);
+  page.$('digest-form').dispatch('submit');
+  await page.flush();
+  assert.equal(posts(page)[2]!.path, 'api/workspaces/web/edit');
+  posts(page)[2]!.respond(200, { ok: true, result: row103('web', { app: 'shop', digest: { track: false, my_work: true } }) });
+  await page.flush();
+  assert.match(page.$('digest-status').textContent, /^Saved \d\d:\d\d$/);
+  // The Digest page links its empty state here and has no schedule line.
+  assert.equal(page.$('settings-open-digest').getAttribute('href'), '#digest');
+});
+
+test('setup client: edits typed while the digest Save is out stay typed for the next Save; a workspace Edit saved meanwhile and the digest\'s Edit each send only their own fields', async () => {
+  const page = await openPage([], [], []);
+  const stream = page.streams.at(-1)!;
+  const rows = [row103('app', { app: 'shop', description: 'The shop backend.', color: 'red', digest: { track: true, my_work: false } }), row103('web')];
+  const digest = { times: ['08:00'], weekdays_only: true, language: 'English' };
+  stream.emit('workspaces', { workspaces: rows, handoff_default: 'checkout', digest });
+  await openSettingsPage(page);
+  const follow = (key: string): FakeElement => page.$('digest-follows').querySelectorAll('[data-follow]').find((node) => node.dataset.follow === key)!;
+  page.$('digest-at').value = '07:00';
+  page.$('digest-at').dispatch('input');
+  follow('app:app').value = 'store';
+  follow('app:app').dispatch('input');
+  follow('web:my_work').checked = true;
+  follow('web:my_work').dispatch('change');
+  page.$('digest-form').dispatch('submit');
+  await page.flush();
+  assert.deepEqual([posts(page).length, posts(page)[0]!.path, JSON.parse(posts(page)[0]!.body!)], [1, 'api/digest-settings', { times: ['07:00'] }]);
+
+  // While it is out: newer times, app's main branch off, web's App typed; app's Edit saves its description.
+  page.$('digest-at').value = '09:00';
+  page.$('digest-at').dispatch('input');
+  follow('app:track').checked = false;
+  follow('app:track').dispatch('change');
+  follow('web:app').value = 'other';
+  follow('web:app').dispatch('input');
+  named(wsRow(page, 'app'), 'Edit').click();
+  wsf(page, 'app', 'description').value = 'The store backend.';
+  editForm(page, 'app').dispatch('input');
+  editForm(page, 'app').dispatch('submit');
+  await page.flush();
+  assert.deepEqual([posts(page)[1]!.path, JSON.parse(posts(page)[1]!.body!)], ['api/workspaces/app/edit', { description: 'The store backend.' }]);
+  posts(page)[1]!.respond(200, { ok: true, result: { ...rows[0], description: 'The store backend.' } });
+  await page.flush();
+
+  posts(page)[0]!.respond(200, { ok: true, result: { ...digest, times: ['07:00'] } });
+  await page.flush();
+  // Each workspace's Edit as the Save began: App and the switches only.
+  assert.deepEqual([posts(page)[2]!.path, JSON.parse(posts(page)[2]!.body!)], ['api/workspaces/app/edit', { app: 'store' }]);
+  posts(page)[2]!.respond(200, { ok: true, result: { ...rows[0], app: 'store', description: 'The store backend.' } });
+  await page.flush();
+  assert.deepEqual([posts(page)[3]!.path, JSON.parse(posts(page)[3]!.body!)], ['api/workspaces/web/edit', { digest: { track: false, my_work: true } }]);
+  posts(page)[3]!.respond(200, { ok: true, result: row103('web', { digest: { track: false, my_work: true } }) });
+  await page.flush();
+  assert.match(page.$('digest-status').textContent, /^Saved \d\d:\d\d$/);
+
+  // What was typed during the Save stays, also over the stream's redraw.
+  const typed = (): unknown[] => [page.$('digest-at').value, follow('app:app').value, follow('app:track').checked, follow('web:app').value, follow('web:my_work').checked];
+  assert.deepEqual(typed(), ['09:00', 'store', false, 'other', true]);
+  stream.emit('workspaces', {
+    workspaces: [{ ...rows[0], app: 'store', description: 'The store backend.' }, row103('web', { digest: { track: false, my_work: true } })], handoff_default: 'checkout', digest: { ...digest, times: ['07:00'] },
+  });
+  await page.flush();
+  assert.deepEqual(typed(), ['09:00', 'store', false, 'other', true]);
+  // The next Save sends it.
+  page.$('digest-form').dispatch('submit');
+  await page.flush();
+  assert.deepEqual(JSON.parse(posts(page)[4]!.body!), { times: ['09:00'] });
+  posts(page)[4]!.respond(200, { ok: true, result: { ...digest, times: ['09:00'] } });
+  await page.flush();
+  assert.deepEqual([posts(page)[5]!.path, JSON.parse(posts(page)[5]!.body!)], ['api/workspaces/app/edit', { digest: { track: false, my_work: false } }]);
+  posts(page)[5]!.respond(200, { ok: true, result: { ...rows[0], app: 'store', description: 'The store backend.', digest: { track: false, my_work: false } } });
+  await page.flush();
+  assert.deepEqual([posts(page)[6]!.path, JSON.parse(posts(page)[6]!.body!)], ['api/workspaces/web/edit', { app: 'other' }]);
+  posts(page)[6]!.respond(200, { ok: true, result: row103('web', { app: 'other', digest: { track: false, my_work: true } }) });
+  await page.flush();
+  // Saved as typed: the stored values show.
+  stream.emit('workspaces', { workspaces: rows, handoff_default: 'checkout', digest: { ...digest, times: ['10:00'] } });
+  await page.flush();
+  assert.deepEqual(typed(), ['10:00', 'shop', true, '', false]);
+});
+
+test('setup client: each digest switch carries its name in a label, shown on narrow screens where the column headings are hidden', async () => {
+  const page = await openPage([], [row103('app')], []);
+  await openSettingsPage(page);
+  const boxes = page.$('digest-follows').querySelectorAll('.set-follow-box');
+  assert.deepEqual(boxes.map((box) => [box.querySelector('label input')?.dataset.follow, box.querySelector('label .set-follow-word')?.textContent]), [['app:track', 'Its main branch'], ['app:my_work', 'My daily']]);
+});
+
+test('setup client: Settings\' index: a click is a new history entry and scrolls to its section; #settings/<section> opens there, Back and Forward too; the old #skills becomes #settings/skills in the same entry; scrolling moves only the highlight', async () => {
+  const page = await openPage([], [workspace('app')], []);
+  await openSettingsPage(page);
+  assert.deepEqual([page.location.hash, page.pushed.at(-1)], ['#settings', '#settings']);
+  const link = (section: string): FakeElement => page.$('settings-index').querySelectorAll('a').find((node) => node.dataset.setIndex === section)!;
+  const event = link('digest').dispatch('click', { button: 0 });
+  assert.equal(event.defaultPrevented, true);
+  assert.deepEqual([page.location.hash, page.pushed.at(-1), page.$('set-digest').scrolledIntoView, link('digest').getAttribute('aria-current')], ['#settings/digest', '#settings/digest', 1, 'true']);
+  assert.equal(link('workspaces').getAttribute('aria-current'), null);
+  // Back: the hash changes, the section is scrolled to, no new entry.
+  const pushed = page.pushed.length;
+  page.location.hash = '#settings/skills';
+  page.window.dispatch('hashchange');
+  await page.flush();
+  assert.deepEqual([page.$('set-skills').scrolledIntoView, page.pushed.length, link('skills').getAttribute('aria-current')], [1, pushed, 'true']);
+  // A direct entry opens Settings at the section.
+  const direct = await openPage([], [workspace('app')], []);
+  direct.location.hash = '#settings/worklog';
+  direct.window.dispatch('hashchange');
+  await direct.flush();
+  assert.deepEqual([direct.$('settings').hidden, direct.$('set-worklog').scrolledIntoView > 0, direct.location.hash], [false, true, '#settings/worklog']);
+  // An unknown section is no Settings hash.
+  direct.location.hash = '#settings/nope';
+  direct.window.dispatch('hashchange');
+  await direct.flush();
+  assert.equal(direct.$('settings').hidden, true);
+  // #skills: replaced in place.
+  const legacy = await openPage([], [workspace('app')], []);
+  const before = legacy.pushed.length;
+  legacy.location.hash = '#skills';
+  legacy.window.dispatch('hashchange');
+  await legacy.flush();
+  assert.deepEqual([legacy.location.hash, legacy.pushed.length, legacy.$('settings').hidden, legacy.$('set-skills').scrolledIntoView > 0], ['#settings/skills', before, false, true]);
+  // A scroll that puts Worklog at the top highlights it; the hash stays.
+  const boxes: Record<string, number> = { 'settings-scroll': 0, 'set-workspaces': -900, 'set-digest': -500, 'set-worklog': 10, 'set-skills': 400, 'set-workflow': 900 };
+  for (const [id, top] of Object.entries(boxes)) {
+    legacy.$(id).rect = { x: 0, y: top, width: 800, height: 100 };
+  }
+  legacy.$('settings-scroll').dispatch('scroll');
+  assert.deepEqual([legacy.location.hash, legacy.$('settings-index').querySelector('[aria-current]')!.dataset.setIndex], ['#settings/skills', 'worklog']);
 });
 
 test('setup client: a workspace with a vision has a Vision ↗ link before Edit, in a new tab without the opener; it follows the workspaces event', async () => {
   const page = await openPage([], [{ ...workspace('bookshop'), vision: true }, workspace('web')], []);
-  page.$('open-settings').click();
-  const [bookshop, web] = items(page, 'workspace-list');
-  const links = bookshop!.all().filter((element) => element.tagName === 'A');
+  await openSettingsPage(page);
+  const links = wsRow(page, 'bookshop').all().filter((element) => element.tagName === 'A');
   assert.equal(links.length, 1);
   const vision = links[0]!;
-  assert.deepEqual([vision.textContent, vision.href, vision.target, vision.rel, vision.className], ['Vision ↗', 'vision/bookshop', '_blank', 'noopener noreferrer', 'btn btn-sm']);
-  const row = vision.parentNode as FakeElement;
-  assert.equal(row.children.indexOf(vision), row.children.indexOf(named(bookshop!, 'Edit')) - 1);
-  assert.equal(link(web!), undefined);
+  assert.deepEqual([vision.textContent, vision.href, vision.target, vision.rel], ['Vision ↗', 'vision/bookshop', '_blank', 'noopener noreferrer']);
+  const actions = vision.parentNode as FakeElement;
+  assert.equal(actions.children.indexOf(vision), actions.children.indexOf(named(wsRow(page, 'bookshop'), 'Edit')) - 1);
+  assert.equal(link(wsRow(page, 'web')), undefined);
   page.streams.at(-1)!.emit('workspaces', { workspaces: [workspace('bookshop'), workspace('web')] });
   await page.flush();
-  assert.equal(link(items(page, 'workspace-list')[0]!), undefined);
+  assert.equal(link(wsRow(page, 'bookshop')), undefined);
 });
 
 test('setup client: New ticket checks the key and the title before anything is sent, focusing the first invalid field; Create only posts the exact fields once, a blank request included; a taken key says so under the key and keeps the draft; created, the page goes back where it came from', async () => {
@@ -511,11 +928,11 @@ test('setup client: #new-ticket opens the page directly and Cancel goes to the f
   assert.deepEqual([page.$('nt-discard').hidden, page.location.hash, page.$('page-select').value], [false, '#new-ticket', 'board']);
   page.key('Escape');
   page.$('open-settings').click();
-  assert.deepEqual([page.$('nt-discard').hidden, page.$('drawer').hidden], [false, true]);
+  assert.deepEqual([page.$('nt-discard').hidden, page.$('settings').hidden], [false, true]);
   page.$('nt-discard-ok').click();
-  assert.deepEqual([page.$('drawer').hidden, page.$('ticket-request').value], [false, '']);
+  assert.deepEqual([page.$('settings').hidden, page.location.hash, page.$('ticket-request').value], [false, '#settings', '']);
   // Escape outside the fields is Cancel; with nothing typed it leaves at once.
-  page.$('drawer-close').click();
+  page.$('open-new-ticket').click();
   page.document.activeElement = null;
   page.key('Escape');
   assert.equal(page.$('new-ticket').hidden, true);
@@ -2590,14 +3007,20 @@ const NEWER_DIGEST = 'b'.repeat(64);
 
 test('setup client: a workspace\'s Engine… shows its mode and revision; Preview reads the typed tickets as canaries with their references, evidence, outcomes and advisory gaps; a mixed selection offers no switch; editing the tickets or a new Preview takes the yes away and an older answer is ignored; Switch to workflow posts the shown references and digest only after the explicit yes; Roll back to classic is one action', async () => {
   const page = await openPage([], [workspace('software-factory')], []);
-  page.$('open-settings').click();
-  named(items(page, 'workspace-list')[0]!, 'Engine…').click();
+  await openSettingsPage(page);
+  // Settings reads the row's mode (first), then Edit's Engine… opens the panel, which reads it again.
+  const all = (): FetchRequest[] => page.requests.filter((request) => request.method === 'GET' && request.path.startsWith('api/workspaces/software-factory/engine'));
+  all()[0]!.respond(200, engineView('classic', 0));
+  named(wsRow(page, 'software-factory'), 'Edit').click();
+  wsf(page, 'software-factory', 'engine').click();
   await page.flush();
-  const gets = (): FetchRequest[] => page.requests.filter((request) => request.method === 'GET' && request.path.startsWith('api/workspaces/software-factory/engine'));
+  // The panel's reads: all but the row's own (the first, and the one each switch adds before the panel's).
+  const rowReads = new Set<FetchRequest>([all()[0]!]);
+  const gets = (): FetchRequest[] => all().filter((request) => !rowReads.has(request));
   assert.deepEqual(gets().map((request) => request.path), ['api/workspaces/software-factory/engine']);
   gets()[0]!.respond(200, engineView('classic', 0));
   await page.flush();
-  const panel = (): FakeElement => items(page, 'workspace-list')[0]!.querySelector('.ws-engine')!;
+  const panel = (): FakeElement => wsRow(page, 'software-factory').querySelector('.ws-engine')!;
   const find = (className: string): FakeElement | undefined => panel().all().find((element) => element.className === className);
   // A boolean, not the element: a failed assert prints its values in depth, and an element reaches
   // the whole fake page.
@@ -2690,23 +3113,31 @@ test('setup client: a workspace\'s Engine… shows its mode and revision; Previe
   assert.deepEqual([posts(page)[0]!.path, JSON.parse(posts(page)[0]!.body!)], ['api/workspaces/software-factory/engine', {
     mode: 'workflow', yes: true, canaries: ['C-1@2026-12-12T10:00:00.000Z', 'C-2@2026-12-12T10:00:00.000Z'], inspection_sha256: NEWER_DIGEST,
   }]);
+  const before = all().length;
   posts(page)[0]!.respond(200, { ok: true, result: { workspace: 'software-factory', mode: 'workflow', revision: 1, changed: true } });
   await page.flush();
+  // The row's mode is read again first, then the panel's view.
+  rowReads.add(all()[before]!);
+  all()[before]!.respond(200, engineView('workflow', 1));
   gets()[6]!.respond(200, engineView('workflow', 1));
   await page.flush();
   assert.equal(find('status ok')!.textContent, 'software-factory: workflow engine, revision 1. New claims run it from now on.');
   assert.equal(find('ws-engine-mode')!.textContent, 'Engine: workflow · revision 1 · first switched to workflow at revision 1 (2026-12-12T11:00:00.000Z)');
+  assert.equal(cells(page, 'software-factory')[3], 'Workflow');
   // The rollback: one click, no confirmation; a refusal shows its code.
   named(panel(), 'Roll back to classic').click();
   await page.flush();
   assert.deepEqual([posts(page)[1]!.path, JSON.parse(posts(page)[1]!.body!)], ['api/workspaces/software-factory/engine', { mode: 'classic' }]);
+  const beforeRollback = all().length;
   posts(page)[1]!.respond(409, { ok: false, error: { code: 'engine_settings_invalid', message: 'workspace-engines/software-factory.json is not valid; fix or remove it (missing is classic).' } });
   await page.flush();
+  rowReads.add(all()[beforeRollback]!);
+  all()[beforeRollback]!.respond(200, engineView('workflow', 1));
   gets()[7]!.respond(200, engineView('workflow', 1));
   await page.flush();
   assert.equal(find('status error')!.textContent, 'engine_settings_invalid: workspace-engines/software-factory.json is not valid; fix or remove it (missing is classic).');
   named(panel(), 'Close').click();
-  assert.equal(items(page, 'workspace-list')[0]!.querySelector('.ws-engine'), null);
+  assert.equal(wsRow(page, 'software-factory').querySelector('.ws-engine'), null);
 });
 
 // ---------- A Jira issue as the plan (planning-source.js) ----------
@@ -3051,9 +3482,17 @@ test('setup client: What happens next follows the workspace\'s workflow: who che
   assert.equal(checker(), 'Who checks its plans and whether it needs approval are not known here: see How a ticket reaches main.');
   assert.equal(rail()[1], 'The plan is checked: Who checks it is not known here: see How a ticket reaches main.');
   assert.equal(rail()[2], 'It waits in the queue: Whether it needs approval is not known here: see How a ticket reaches main. It starts on its own when a slot is free and the Tasks it needs have landed.');
-  // The links of What happens next: Workflow, a click away.
+  // The links of What happens next: Workflow, a click away; Workspaces opens Settings at its
+  // Workspaces section, after the discard question when there is a draft.
   page.$('nt-open-workflow').click();
   assert.equal(page.location.hash, '#workflow');
+  page.$('open-new-ticket').click();
+  page.$('ticket-title').value = 'A draft';
+  page.$('ticket-title').dispatch('input');
+  page.$('nt-open-workspaces').click();
+  assert.deepEqual([page.$('nt-discard').hidden, page.$('settings').hidden], [false, true]);
+  page.$('nt-discard-ok').click();
+  assert.deepEqual([page.$('settings').hidden, page.location.hash, page.$('set-workspaces').scrolledIntoView > 0], [false, '#settings/workspaces', true]);
 });
 
 test('setup client: a Jira plan\'s page shows its source with Refresh instead of the conversation; Refresh posts the sha256 shown; unchanged says so; changed reloads; with unsaved edits it keeps them and their version, previews the refreshed file and blocks Save until Reload', async () => {

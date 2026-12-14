@@ -17,13 +17,13 @@ import { type JobState, type JobStore, TERMINAL_STATES } from './jobs.js';
 import { derivedDescription } from './digest.js';
 import { mergedOnTarget } from './digest-jobs.js';
 import {
-  AUTO_LAND_WORKSPACE, checkWorkspaceText, type DigestSettings, digestSettings, digestTimesSchema, editedEntry, type HandoffMode, loadRegistry, MAX_DIGEST_TIMES, MAX_LANGUAGE_CHARS, type Registry, resolveWorkspace, saveRegistry, verifyCheckout,
-  type Workspace, workspaceApp, type WorkspaceColor, workspaceColor, workspaceDigest, type WorkspaceEdit, type WorkspaceEntry, WORKSPACE_NAME_DESCRIPTION, WORKSPACE_NAME_PATTERN,
+  AUTO_LAND_WORKSPACE, autoLandEligible, checkWorkspaceText, type DigestSettings, digestSettings, digestTimesSchema, editedEntry, type HandoffMode, loadRegistry, MAX_DIGEST_TIMES, MAX_LANGUAGE_CHARS, type Registry, resolveWorkspace,
+  saveRegistry, verifyCheckout, type Workspace, type WorkspaceColor, type WorkspaceEdit, type WorkspaceEntry, WORKSPACE_NAME_DESCRIPTION, WORKSPACE_NAME_PATTERN,
 } from './registry.js';
-import { jobDirsByWorkspace, liveJobCount, type NewTicketFields, newTicketFields } from './setup-ticket-keys.js';
+import { jobDirsByWorkspace, liveJobCount, newTicketFields } from './setup-ticket-keys.js';
 import { approvePlan, type PlanApproval } from './plan-approval.js';
 import { type IssueImporter, type PlanningSourceState, readPlanningSource } from './planning-source.js';
-import { FileCache, taskDisplay } from './setup-display.js';
+import { FileCache, rowOf, taskDisplay, type WorkspaceRow } from './setup-display.js';
 import { displayOf, jobOf, shared, type SetupReads, taskFileTicket, taskFiles, taskFolderFiles, usableOf } from './setup-reads.js';
 import { type CreatedTicket, createTicket, type RefreshedPlan, refreshPlan, type TicketDeps } from './setup-ticket.js';
 import { ARCHIVE_DIR, checkTaskFolders, landsAfter, MAX_TASK_BYTES, parseFrontMatter, readTask, TASK_DIR, taskSha256, TICKET_DESCRIPTION, TICKET_PATTERN, type TicketRef, writeTask, type WriteTaskResult } from './task-file.js';
@@ -36,32 +36,8 @@ export const MAX_REQUEST_BYTES = 64 * 1024;
 // Context owner.
 export { DRAFT_MARKER, DRAFT_NOTE, draftContent, isDraft } from './task-file.js';
 
-export interface WorkspaceRow extends NewTicketFields {
-  name: string;
-  // The registered checkout, as registered (the page shows what the User typed).
-  path: string;
-  // The jobs of the workspace that are not pushed, aborted or failed.
-  liveJobs: number;
-  // Why the checkout cannot be used right now (missing, not a Git work tree), or null.
-  problem: string | null;
-  // The workspace's own hand-over setting, or null: SF_HANDOFF applies.
-  handoff: HandoffMode | null;
-  // The workspace's colour on the board: its configured color, else the hash of its name.
-  color: WorkspaceColor;
-  // The label its cards show instead of the name (workspaces.json label); absent when it has none.
-  label?: string;
-  // The morning digest: its app (its own, else its name), its own description or null, the
-  // description derived from the repository (the edit form's placeholder) or null, and its switches.
-  app: string;
-  description: string | null;
-  derived_description: string | null;
-  digest: { track: boolean; my_work: boolean };
-  // auto_land of workspaces.json, read at each call, as resolveWorkspace's autoLand; else absent.
-  auto_land?: true;
-  // Its workflow's plan source, and why that workflow does not load (planner then) or null (src/planning-source.ts).
-  planning_source: PlanningSource;
-  planning_problem: string | null;
-}
+// A workspace's row of the Setup: src/setup-display.ts.
+export type { WorkspaceRow } from './setup-display.js';
 
 // The workspaces payload's settings: the hand-over default (SF_HANDOFF) and the morning
 // digest's times, weekdays only and language (its model only in workspaces.json).
@@ -319,15 +295,6 @@ export async function defaultBranch(checkout: string): Promise<string> {
   return result.code === 0 && match !== null ? match[1]! : 'main';
 }
 
-// A workspace's row of the Setup (the page shows the path as registered), with New ticket's fields.
-function rowOf(name: string, entry: WorkspaceEntry, liveJobs: number, problem: string | null, derived: string | null, source: PlanningSourceState, ticket: NewTicketFields): WorkspaceRow {
-  return {
-    name, path: entry.read_checkout, liveJobs, problem, handoff: entry.handoff ?? null, color: workspaceColor(name, entry.color),
-    ...(entry.label !== undefined ? { label: entry.label } : {}), ...(entry.auto_land === true && name === AUTO_LAND_WORKSPACE && entry.product !== true ? { auto_land: true as const } : {}),
-    app: workspaceApp(name, entry), description: entry.description ?? null, derived_description: derived, digest: workspaceDigest(entry), ...source, ...ticket,
-  };
-}
-
 // A row's plan source; another failure than the workflow's is logged and shown as planner with a problem.
 const rowSource = (name: string, configRoot: string): Promise<PlanningSourceState> => readPlanningSource(name, configRoot).catch((error: unknown) => (
   console.error(error), { planning_source: 'planner' as const, planning_problem: 'The workspace\'s workflow could not be read.' }));
@@ -436,11 +403,14 @@ export class Setup {
     });
   }
 
-  // Edit of an existing workspace: the form's fields replace the entry's (src/registry.ts
-  // editedEntry); work_checkout, rules_skip, guard and test_command stay. The path is validated as
+  // Edit of an existing workspace: the fields given replace the entry's, the others stay as stored
+  // (src/registry.ts editedEntry); work_checkout, rules_skip, guard and test_command stay. A path
+  // left out keeps the stored checkout without checking it again; one given is validated as
   // Add does; changing it is refused while the workspace has a live job (workspace_busy), the other
-  // fields change at any time. The name cannot change.
-  editWorkspace(name: string, edit: Omit<WorkspaceEdit, 'read_checkout'> & { path: string }): Promise<WorkspaceRow> {
+  // fields change at any time. The name cannot change. auto_land true is refused (workspace_invalid,
+  // nothing saved) for a workspace that may not set it (autoLandEligible) and with another handoff
+  // than "off"; false removes it, absent keeps it.
+  editWorkspace(name: string, edit: Omit<WorkspaceEdit, 'read_checkout'> & { path?: string }): Promise<WorkspaceRow> {
     return this.#exclusive(async () => {
       checkNames(name);
       const registry = await loadRegistry(this.#configDir);
@@ -448,12 +418,19 @@ export class Setup {
         throw new FactoryError('workspace_not_found', `workspace "${name}" is not registered.`);
       }
       const entry = registry.workspaces[name]!;
-      if (!isAbsolute(edit.path) || edit.path.includes('\0')) {
+      if (edit.path !== undefined && (!isAbsolute(edit.path) || edit.path.includes('\0'))) {
         throw new FactoryError('workspace_invalid', 'The path must be absolute.');
       }
-      checkWorkspaceText(edit.description, edit.app);
-      const real = await verifyCheckout(edit.path, 'path');
+      checkWorkspaceText(edit.description ?? '', edit.app ?? '');
+      if (edit.auto_land === true && !autoLandEligible(name, entry)) {
+        throw new FactoryError('workspace_invalid', `Landing on its own is only for the workspace ${AUTO_LAND_WORKSPACE} without product.`);
+      }
+      if (edit.auto_land === true && edit.handoff !== 'off') {
+        throw new FactoryError('workspace_invalid', 'Landing on its own needs "handoff": "off".');
+      }
       const current = await realpath(entry.read_checkout).catch(() => entry.read_checkout);
+      // No path: the stored checkout stays, as it is (not verified again).
+      const real = edit.path === undefined ? current : await verifyCheckout(edit.path, 'path');
       if (real !== current && real !== entry.read_checkout) {
         const live = (await this.#jobs.list()).filter((job) => job.workspace === name && !TERMINAL_STATES.includes(job.state));
         if (live.length > 0) {

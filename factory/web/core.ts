@@ -195,7 +195,7 @@ interface PageState {
   landings: LandingRow[];
   groupsOpen: Set<string>;
   expanded: Set<string>;
-  drawer: 'task' | 'workspaces' | null;
+  drawer: 'task' | null;
   task: { key: string; row: ArchivedRow } | null;
   wantConfirm: { action: string; key: string } | null;
   startHolds: Map<string, { reason: string; failed: boolean }>;
@@ -222,8 +222,6 @@ interface PageState {
   goAfterStart: string | null;
   newImages: Array<{ file: File; ext: string; url: string }>;
   wsSettings: { handoff_default: HandoffMode | null; digest: DigestSettings | null };
-  wsEdit: string | null;
-  wsEditForm: HTMLFormElement | null;
   digestDirty: boolean;
 }
 
@@ -278,7 +276,7 @@ const state: PageState = {
   // last answer of api/landings for a workspace and text, and the number of the latest search
   // read (an older answer is dropped); the landings of the last 72 hours (the jobs payload's); the
   // card groups opened ("<column>:<group>") and the Waiting rows expanded (by key); what the drawer
-  // shows (null, 'task' or 'workspaces'), the archived Task shown in it, the confirmation
+  // shows (null or 'task'), the archived Task shown in it, the confirmation
   // a card asked the job page to open, and the tickets whose start has an unknown outcome (Start
   // stays off for them until the board is read again).
   filter: '',
@@ -337,12 +335,9 @@ const state: PageState = {
   // New ticket's images, in paste order: each file, the extension of its real type and its
   // blob: URL for the thumbnail.
   newImages: [],
-  // The workspaces payload's settings ({handoff_default, digest}), the workspace whose card
-  // is open as the Edit form and that form (kept across redraws), and whether the Morning digest
-  // section has unsaved values.
+  // The workspaces payload's settings ({handoff_default, digest}), and whether the Morning digest
+  // section of Settings has unsaved times, weekdays or language (settings.js).
   wsSettings: { handoff_default: null, digest: null },
-  wsEdit: null,
-  wsEditForm: null,
   digestDirty: false,
 };
 

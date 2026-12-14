@@ -1,5 +1,5 @@
 // The Workflow page in workflow-planning.js and workflow-view.js, run under node:vm against the fake
-// page of test/support/fake-dom.ts: #workflow and the Settings drawer's Workflow link (SF-421) open
+// page of test/support/fake-dom.ts: #workflow and Settings' Open the Workflow (SF-429) open
 // it and read api/workflows; Back and Escape; a workspace change reads again,
 // clearing the rail and the details, and an older answer or one to a page left is dropped; an
 // explicit choice is remembered (sf-workflow-workspace), a remembered one the server no longer knows
@@ -128,6 +128,14 @@ async function openPage(hash: string, globals: Record<string, unknown> = {}): Pr
 
 const reads = (page: Page): FetchRequest[] => page.requests.filter((request) => request.path.startsWith('api/workflows'));
 const root = (page: Page): FakeElement => page.$('workflow');
+// Settings opened from the top bar, then its Workflow section's Open the Workflow.
+async function openFromSettings(page: Page): Promise<void> {
+  page.$('open-settings').click();
+  await page.flush();
+  assert.equal(page.$('settings').hidden, false);
+  page.$('settings-open-workflow').click();
+  await page.flush();
+}
 const body = (page: Page): FakeElement => root(page).querySelector('.st-body')!;
 const stepButton = (page: Page, key: string): FakeElement => root(page).querySelectorAll('.wp-railcard button[data-wfstep]').find((node) => node.dataset.wfstep === key)!;
 const railKeys = (page: Page): string[] => root(page).querySelectorAll('.wp-railcard button[data-wfstep]').map((node) => node.dataset.wfstep!);
@@ -184,7 +192,7 @@ async function classic(workspace = 'app', env: NodeJS.ProcessEnv = {}) {
   }
 }
 
-test('workflow client: #workflow and the Settings drawer\'s Workflow link open the page and read api/workflows; Back and Escape go to the board', async () => {
+test('workflow client: #workflow and Settings\' Open the Workflow open the page and read api/workflows; Back and Escape go to the board', async () => {
   const page = await openPage('#workflow');
   assert.deepEqual([root(page).hidden, page.$('board').hidden, page.$('goals').hidden], [false, true, true]);
   assert.deepEqual(reads(page).map((request) => request.path), ['api/workflows']);
@@ -192,17 +200,16 @@ test('workflow client: #workflow and the Settings drawer\'s Workflow link open t
   assert.equal(root(page).querySelector('.jhead .title')!.textContent, 'How a ticket reaches main');
   assert.equal(root(page).getAttribute('aria-label'), 'How a ticket reaches main');
 
-  // SF-421: no tab and no page select entry; Settings (the Workspaces drawer) links to it, the
-  // drawer closes and the page opens.
+  // No tab and no page select entry; Settings' last section, Workflow, links to it: Settings hides
+  // and the page opens.
   const tabs = page.document.querySelectorAll('.topbar .tabs button').map((tab) => tab.id);
   assert.equal(tabs.includes('open-workflow'), false);
   const board = await openPage('');
   assert.equal(root(board).hidden, true);
-  board.$('open-settings').click();
-  assert.ok(board.$('open-workflow').closest('#workspaces-panel') !== null);
-  board.$('open-workflow').click();
-  await board.flush();
-  assert.deepEqual([root(board).hidden, board.$('drawer').hidden, board.location.hash, reads(board).map((request) => request.path)], [false, true, '#workflow', ['api/workflows']]);
+  assert.ok(board.$('settings-open-workflow').closest('#set-workflow') !== null);
+  assert.equal(board.$('settings-open-workflow').textContent, 'Open the Workflow');
+  await openFromSettings(board);
+  assert.deepEqual([root(board).hidden, board.$('settings').hidden, board.location.hash, reads(board).map((request) => request.path)], [false, true, '#workflow', ['api/workflows']]);
   const options = (board.$('page-select').children as FakeElement[]).map((option) => option.getAttribute('value'));
   assert.equal(options.includes('workflow'), false);
 
@@ -703,16 +710,14 @@ test('workflow client: a workspace change reads again and clears the rail and th
   // The page left and opened again reads the workspace chosen and keeps the step.
   root(page).querySelector('[data-back]')!.click();
   await page.flush();
-  page.$('open-workflow').click();
-  await page.flush();
+  await openFromSettings(page);
   assert.equal(reads(page).at(-1)!.path, 'api/workflows?workspace=web');
   root(page).querySelector('[data-back]')!.click();
   await page.flush();
   reads(page).at(-1)!.respond(200, answer(appSelection()));
   await page.flush();
   assert.equal(root(page).hidden, true);
-  page.$('open-workflow').click();
-  await page.flush();
+  await openFromSettings(page);
   reads(page).at(-1)!.respond(200, answer(webSelection()));
   await page.flush();
   assert.deepEqual([root(page).querySelector('select')!.value, detailsTitle(page), stepButton(page, 'ship').getAttribute('aria-pressed')], ['web', 'Ship', 'true']);
@@ -734,8 +739,7 @@ test('workflow client: loading, empty, failed and invalid states; Retry reads ag
 
   root(page).querySelector('[data-back]')!.click();
   await page.flush();
-  page.$('open-workflow').click();
-  await page.flush();
+  await openFromSettings(page);
   reads(page).at(-1)!.respond(200, answer({
     workspace: 'bad', state: 'invalid',
     diagnostic: { message: 'The workflow does not pass its checks. Run sf workflow validate with the workspace for the details.', file: 'workflows/bad.yaml', line: 5, column: 7, problems: 2 },
@@ -1224,8 +1228,7 @@ test('workflow editor: each workspace keeps its draft in memory; the picker swit
   // The page left and opened again: Edit shows the draft kept, checked again.
   root(page).querySelector('[data-back]')!.click();
   await page.flush();
-  page.$('open-workflow').click();
-  await page.flush();
+  await openFromSettings(page);
   reads(page).at(-1)!.respond(200, editable());
   await page.flush();
   control(page, 'edit')!.click();

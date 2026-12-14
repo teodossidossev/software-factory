@@ -134,6 +134,17 @@ test('worklog client: the tab, the page select and the digest line show only whi
   await off.flush();
   assert.match(root(off).textContent, /The worklog is off/);
   assert.equal(root(off).querySelector('.wl-table'), null);
+  // Its card links to Settings → Worklog; the index says Off; Open the Worklog opens the page while off.
+  const toSettings = root(off).querySelector('[data-wl="settings"]')!;
+  assert.deepEqual([toSettings.textContent, toSettings.href], ['Turn it on in Settings → Worklog', '#settings/worklog']);
+  off.location.hash = '#settings/worklog';
+  off.window.dispatch('hashchange');
+  await off.flush();
+  assert.deepEqual([off.$('settings').hidden, off.$('set-worklog').scrolledIntoView > 0, off.$('set-n-worklog').textContent, off.$('settings-open-worklog').getAttribute('href')], [false, true, 'Off', '#worklog']);
+  off.location.hash = '#worklog';
+  off.window.dispatch('hashchange');
+  await off.flush();
+  assert.deepEqual([root(off).hidden, off.$('settings').hidden], [false, true]);
 });
 
 test('worklog client: the tab and the page select open the page; the open days in order with their totals and chips, History folded; the first open day is read', async () => {

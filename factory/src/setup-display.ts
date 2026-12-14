@@ -8,8 +8,55 @@
 // resolves its workspaces through the same lookup.
 import { open, stat } from 'node:fs/promises';
 import type { BigIntStats } from 'node:fs';
-import { loadRegistry, resolveWorkspace, type Workspace } from './registry.js';
+import type { PlanningSourceState } from './planning-source.js';
+import {
+  autoLandEligible, type HandoffMode, loadRegistry, resolveWorkspace, type Workspace, workspaceApp, type WorkspaceColor, workspaceColor, workspaceDigest, type WorkspaceEntry,
+} from './registry.js';
+import type { NewTicketFields } from './setup-ticket-keys.js';
 import { isDraft, MAX_TASK_BYTES, parseFrontMatter } from './task-file.js';
+import type { PlanningSource } from './workflow-schema.js';
+
+// A workspace's row of the Setup (the workspaces payload; re-exported by src/setup.ts).
+export interface WorkspaceRow extends NewTicketFields {
+  name: string;
+  // The registered checkout, as registered (the page shows what the User typed).
+  path: string;
+  // The jobs of the workspace that are not pushed, aborted or failed.
+  liveJobs: number;
+  // Why the checkout cannot be used right now (missing, not a Git work tree), or null.
+  problem: string | null;
+  // The workspace's own hand-over setting, or null: SF_HANDOFF applies.
+  handoff: HandoffMode | null;
+  // The workspace's colour on the board: its configured color, else the hash of its name.
+  color: WorkspaceColor;
+  // The label its cards show instead of the name (workspaces.json label); absent when it has none.
+  label?: string;
+  // The morning digest: its app (its own, else its name), its own description or null, the
+  // description derived from the repository (the edit form's placeholder) or null, and its switches.
+  app: string;
+  description: string | null;
+  derived_description: string | null;
+  digest: { track: boolean; my_work: boolean };
+  // auto_land of workspaces.json, read at each call, as resolveWorkspace's autoLand; else absent.
+  auto_land?: true;
+  // The workspace may set auto_land (src/registry.ts autoLandEligible): its Edit offers "Land it
+  // on its own"; else absent.
+  auto_land_eligible?: true;
+  // Its workflow's plan source, and why that workflow does not load (planner then) or null (src/planning-source.ts).
+  planning_source: PlanningSource;
+  planning_problem: string | null;
+}
+
+// A workspace's row of the Setup (the page shows the path as registered), with New ticket's fields.
+export function rowOf(name: string, entry: WorkspaceEntry, liveJobs: number, problem: string | null, derived: string | null, source: PlanningSourceState, ticket: NewTicketFields): WorkspaceRow {
+  const eligible = autoLandEligible(name, entry);
+  return {
+    name, path: entry.read_checkout, liveJobs, problem, handoff: entry.handoff ?? null, color: workspaceColor(name, entry.color),
+    ...(entry.label !== undefined ? { label: entry.label } : {}), ...(entry.auto_land === true && eligible ? { auto_land: true as const } : {}),
+    ...(eligible ? { auto_land_eligible: true as const } : {}),
+    app: workspaceApp(name, entry), description: entry.description ?? null, derived_description: derived, digest: workspaceDigest(entry), ...source, ...ticket,
+  };
+}
 
 // A file's identity: device, inode, size, modification and change time (nanoseconds). A write in
 // place changes the times (and mostly the size); a replacement changes the inode.

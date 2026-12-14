@@ -276,7 +276,7 @@ export function fakeActions(answer: unknown = { state: 'pushed', branch: 'T-1-de
 
 export type SetupCall = ['saveTask', string, string, string, string] | ['addWorkspace', string, string] | ['addWorkspace', string, string, AddWorkspaceOptions] | ['removeWorkspace', string] | ['createTicket', TicketInput]
   // The Workspaces dialog's Edit and the Morning digest section (SF-103).
-  | ['editWorkspace', string, Omit<WorkspaceEdit, 'read_checkout'> & { path: string }] | ['saveDigestSettings', { times?: string[]; weekdays_only?: boolean; language?: string }]
+  | ['editWorkspace', string, Omit<WorkspaceEdit, 'read_checkout'> & { path?: string }] | ['saveDigestSettings', { times?: string[]; weekdays_only?: boolean; language?: string }]
   | ['archiveTicket', string, string] | ['restoreTicket', string, string] | ['deleteTicket', string, string] | ['setTicketOwner', string, string, TicketOwner]
   // A ticket's planning chat link (SF-208).
   | ['setPlanningChat', string, string, string | null]
@@ -405,7 +405,16 @@ export function fakeSetup(workspaces: WorkspaceRow[] = [], tickets: TicketRow[] 
       Object.keys(options).length === 0 ? ['addWorkspace', name, path] : ['addWorkspace', name, path, options],
       { ...workspaceRow(name, path, 0, options.handoff ?? null), color: workspaceColor(name, options.color) },
     ),
-    editWorkspace: (name, edit) => reply(['editWorkspace', name, edit], { ...workspaceRow(name, edit.path), description: edit.description === '' ? null : edit.description, app: edit.app === '' ? name : edit.app, digest: edit.digest }),
+    // As Setup.editWorkspace: the fields given over the listed row's, the others as listed.
+    editWorkspace: (name, edit) => {
+      const listed = fake.rows.workspaces.find((row) => row.name === name);
+      return reply(['editWorkspace', name, edit], {
+        ...workspaceRow(name, edit.path ?? listed?.path),
+        description: edit.description === undefined ? (listed?.description ?? null) : edit.description === '' ? null : edit.description,
+        app: edit.app === undefined ? (listed?.app ?? name) : edit.app === '' ? name : edit.app,
+        digest: edit.digest ?? listed?.digest ?? { track: false, my_work: false },
+      });
+    },
     workspaceSettings: async () => fake.settings,
     // As Setup.handoffOf: the listed row's handoff, else the settings' handoff_default.
     handoffOf: async (name) => fake.rows.workspaces.find((row) => row.name === name)?.handoff ?? fake.settings.handoff_default,

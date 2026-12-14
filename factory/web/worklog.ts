@@ -4,7 +4,7 @@
 // Worklog tab with its count of open days and the page select's entry (both only while the feature
 // is on), the Digest page's line (digest-brief.js), the Worklog page (#worklog: the open days oldest
 // first, the History of the last 30 days, folded, and the selected day, which worklog-day.js edits)
-// and the Worklog section of the Workspaces drawer (#worklog-form), shown on or off. Every value
+// and the Worklog section of Settings (#worklog-form), shown on or off. Every value
 // goes in through textContent. A classic script, loaded in order with defer, sharing the page's
 // globals with the others. This file has no import or export on purpose: the compiler keeps it a
 // script, so its top-level names stay the page's globals.
@@ -481,9 +481,12 @@ function renderWorklog(): void {
     body.append(el('p', 'muted fs13 wl-wide', wl.error === null ? 'Loading the worklog…' : ''));
   } else if (!list.settings.on) {
     const card = el('div', 'card2 wl-wide');
-    const settings = button('btn', 'Open the settings', { wl: 'settings' });
-    settings.addEventListener('click', openWorklogSettings);
-    card.append(el('h3', '', 'The worklog is off'), el('p', 'fs13', 'Turn it on in Workspaces → Worklog: the factory then proposes each working day\'s worklog for you to correct and approve here.'), settings);
+    const settings = el('a', 'linkish', 'Turn it on in Settings → Worklog');
+    settings.href = '#settings/worklog';
+    settings.dataset.wl = 'settings';
+    const words = el('p', 'fs13');
+    words.append(settings, ': the factory then proposes each working day\'s worklog for you to correct and approve here.');
+    card.append(el('h3', '', 'The worklog is off'), words);
     body.append(card);
   } else {
     tools.append(wlGenerateButton());
@@ -517,19 +520,15 @@ function keepWorklogFocus(page: HTMLElement, work: () => void): void {
   }
 }
 
-// ---------- The settings section (#worklog-form in the Workspaces drawer) ----------
+// ---------- The settings section (#worklog-form in Settings → Worklog) ----------
 
-// The drawer's Worklog section, from the page's own Off card.
-function openWorklogSettings(): void {
-  openWorkspaces();
-  byId('worklog-form').scrollIntoView({ block: 'start' });
-}
-
-// api/jobs said which port the page uses (main.js load): the section and the page as it allows.
+// api/jobs said which port the page uses (main.js load): the section and the page as it allows,
+// and Settings' workspace Edit (Land it on its own is offered on this machine only).
 function worklogPortKnown(): void {
   wl.portKnown = true;
   renderWorklogSettings();
   renderWorklog();
+  renderSettings();
 }
 
 // The section as the list says, unless it has unsaved values: the switch with why the command
@@ -554,6 +553,8 @@ function renderWorklogSettings(): void {
   const problem = byId('worklog-problem');
   problem.textContent = settings === null ? (wl.error ?? '') : settings.command_ok ? '' : `${settings.command_problem ?? 'The command cannot run.'} The worklog can be turned on once it is an executable file.`;
   problem.hidden = problem.textContent === '';
+  // Settings' index says On or Off.
+  renderSettingsIndex();
 }
 
 // Save: the switch, the hours a day and, on this machine and only when changed, the command.

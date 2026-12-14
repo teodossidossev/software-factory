@@ -1,7 +1,8 @@
 // setup.js, the dashboard's eighth script (DASHBOARD_SCRIPTS in src/dashboard.ts), built from
-// web/setup.ts into dist/web/: the drawer and the setup (workspaces, archived, ticket actions),
-// and the create of the New ticket page (its page itself: planning-source.js). A classic script, loaded in order with defer, sharing the page's globals with
-// the others. This file has no import or export on purpose: the compiler keeps it a script, so its
+// web/setup.ts into dist/web/: the drawer of an archived ticket's Task, the setup's requests and
+// the ticket actions, and the create of the New ticket page (its page itself: planning-source.js;
+// the workspaces and the morning digest's settings: settings.js). A classic script, loaded in order
+// with defer, sharing the page's globals with the others. This file has no import or export on purpose: the compiler keeps it a script, so its
 // top-level names stay the page's globals.
 'use strict';
 
@@ -14,21 +15,15 @@ interface TicketKey {
   ticket: string;
 }
 
-// ---------- The drawer: Workspaces, Archived and an archived ticket's Task ----------
+// ---------- The drawer: an archived ticket's Task ----------
 
 // The job opens as its page (#job), a planned ticket as its page (#ticket), New ticket as its page
-// (#new-ticket); the drawer stays for Workspaces and an archived ticket's Task.
+// (#new-ticket), the workspaces in Settings (#settings); the drawer stays for an archived ticket's Task.
 type DrawerKind = NonNullable<PageState['drawer']>;
-const PANELS: Readonly<Record<DrawerKind, string>> = { task: 'task-panel', workspaces: 'workspaces-panel' };
 
 function showDrawer(kind: DrawerKind, kicker: string, title: string): void {
   state.drawer = kind;
-  if (kind !== 'task') {
-    state.task = null;
-  }
-  for (const [name, id] of Object.entries(PANELS)) {
-    byId(id).hidden = name !== kind;
-  }
+  byId('task-panel').hidden = false;
   byId('drawer-kicker').textContent = kicker;
   byId('drawer-title').textContent = title;
   byId('drawer').hidden = false;
@@ -134,99 +129,13 @@ function openArchivedTask(key: string): void {
   }
 }
 
-// Settings: the Workspaces drawer, which also links to the Workflow and Skills pages.
-function openWorkspaces(): void {
-  showDrawer('workspaces', 'Settings', 'Workspaces');
-  renderWorkspaces();
-}
-
-// ---------- Setup: workspaces, new ticket, ticket actions ----------
+// ---------- Setup: workspaces (settings.js), new ticket, ticket actions ----------
 
 function renderSetup(): void {
   renderWorkspaces();
   renderTaskActions();
   renderBoard();
   renderTicket();
-}
-
-function renderWorkspaces(): void {
-  const rows = state.workspaces ?? [];
-  byId('no-workspaces').hidden = state.workspaces === null || rows.length > 0;
-  if (state.wsEdit !== null && !rows.some((row) => row.name === state.wsEdit)) {
-    state.wsEdit = null;
-    state.wsEditForm = null;
-  }
-  byId('workspace-list').replaceChildren(...rows.map((row) => {
-    const item = el('li');
-    if (state.wsEdit === row.name && state.wsEditForm !== null) {
-      // The Edit form, kept across redraws so what is typed stays.
-      item.append(state.wsEditForm);
-      return item;
-    }
-    const name = el('div', 'ws-name');
-    name.append(wsDot(row.name), document.createTextNode(row.name));
-    // Its app, when it is not the workspace itself.
-    if (typeof row.app === 'string' && row.app !== row.name) {
-      name.append(el('span', 'chipx ws-app', row.app));
-    }
-    item.append(name);
-    item.append(el('div', 'ws-path', row.path));
-    if (row.problem) {
-      item.append(el('div', 'ws-problem', row.problem));
-    }
-    if (typeof row.description === 'string' && row.description !== '') {
-      item.append(el('div', 'ws-description', row.description));
-    } else if (typeof row.derived_description === 'string' && row.derived_description !== '') {
-      item.append(el('div', 'ws-description hint', `${row.derived_description} (from the repository)`));
-    }
-    if (typeof row.label === 'string' && row.label !== '') {
-      item.append(el('div', 'ws-label hint', `Label on its cards: ${row.label}`));
-    }
-    // The workspace's own hand-over setting, or SF_HANDOFF's.
-    item.append(el('div', 'ws-handoff hint', row.handoff === 'checkout' || row.handoff === 'off' ? `Hand-over: ${row.handoff} (this workspace)` : 'Hand-over: as SF_HANDOFF'));
-    const digest = row.digest ?? { track: false, my_work: false };
-    item.append(el('div', 'ws-digest hint', `Morning digest: ${digest.track ? 'on' : 'off'} · My daily: ${digest.my_work ? 'on' : 'off'}`));
-    const line = el('div', 'row');
-    const edit = el('button', 'btn btn-sm', 'Edit');
-    edit.type = 'button';
-    edit.disabled = state.setupPending.has('workspace') || state.wsEdit !== null;
-    edit.addEventListener('click', () => openWorkspaceEdit(row));
-    const remove = el('button', 'btn btn-sm', 'Remove');
-    remove.type = 'button';
-    remove.disabled = state.setupPending.has('workspace') || row.liveJobs > 0;
-    remove.addEventListener('click', () => void removeWorkspace(row.name));
-    const engine = el('button', 'btn btn-sm', 'Engine…');
-    engine.type = 'button';
-    engine.disabled = enginePanel?.workspace === row.name;
-    engine.addEventListener('click', () => openEngine(row.name));
-    line.append(...(row.vision === true ? [tabLink('btn btn-sm', 'Vision ↗', `vision/${encodeURIComponent(row.name)}`)] : []), edit, remove, engine, el('span', 'hint', row.liveJobs > 0 ? `${row.liveJobs} live job${row.liveJobs === 1 ? '' : 's'}: finish or abort them first.` : 'The registration only; nothing on disk changes.'));
-    item.append(line);
-    // The engine panel (engine.js), kept across redraws so the typed tickets and the confirmation stay.
-    if (enginePanel?.workspace === row.name) {
-      item.append(enginePanel.node);
-    }
-    return item;
-  }));
-  // The existing apps, the App field's suggestions.
-  const apps = [...new Set(rows.map((row) => row.app).filter((app): app is string => typeof app === 'string' && app !== ''))].sort();
-  byId('workspace-apps').replaceChildren(...apps.map((app) => {
-    const option = el('option');
-    option.value = app;
-    return option;
-  }));
-  // Default's words: what SF_HANDOFF says now.
-  const handoffDefault = handoffDefaultText();
-  for (const select of [byId('workspace-handoff'), state.wsEditForm?.querySelector('[data-wsf="handoff"]')]) {
-    const first = select?.children?.[0];
-    if (first !== undefined && first !== null) {
-      first.textContent = handoffDefault;
-    }
-  }
-  renderDigestSettings();
-  // The Digest page's schedule line reads the same settings.
-  renderDigest();
-  // New ticket follows the latest payload: its workspaces, their keys and sources (planning-source.js).
-  renderNewTicket();
 }
 
 // A status line of a form in the drawer, or the board's message ('toast').
@@ -262,262 +171,6 @@ async function setupRequest(what: string, path: string, body: unknown, statusId:
   setSetupStatus(statusId, outcome);
   renderSetup();
   return outcome.level === 'ok' ? result : undefined;
-}
-
-// "Default (now: yes, from SF_HANDOFF)": the hand-over field's first option.
-function handoffDefaultText(): string {
-  const now = state.wsSettings.handoff_default;
-  return now === 'checkout' || now === 'off' ? `Default (now: ${now === 'checkout' ? 'yes' : 'no'}, from SF_HANDOFF)` : 'Default (from SF_HANDOFF)';
-}
-
-// The colour the workspace sets itself, or 'auto': the row's colour when it is not the one its name
-// picks (the sum of the name's UTF-16 code units mod the palette's size, src/registry.ts).
-function ownColor(row: WorkspaceRow): string {
-  let sum = 0;
-  for (let index = 0; index < row.name.length; index += 1) {
-    sum += row.name.charCodeAt(index);
-  }
-  return WS_COLORS.includes(row.color) && row.color !== WS_COLORS[sum % WS_COLORS.length] ? row.color : 'auto';
-}
-
-// A field of the Edit form: its label, the control and the help text under it, each on its own line.
-function wsField(label: string, control: Field, help: string): HTMLElement {
-  const field = el('div', 'field');
-  if (control.type === 'checkbox') {
-    const choice = el('label', 'choice');
-    choice.append(control, document.createTextNode(` ${label}`));
-    field.append(choice);
-  } else {
-    const id = `wsf-${control.dataset.wsf}`;
-    control.id = id;
-    const text = el('label', '', label);
-    text.setAttribute('for', id);
-    field.append(text, control);
-  }
-  if (help !== '') {
-    field.append(el('p', 'hint', help));
-  }
-  return field;
-}
-
-function wsSelect(key: string, options: ReadonlyArray<readonly [string, string]>, value: string): HTMLSelectElement {
-  const select = el('select');
-  select.dataset.wsf = key;
-  for (const [optionValue, text] of options) {
-    const option = el('option', '', text);
-    option.value = optionValue;
-    select.append(option);
-  }
-  select.value = value;
-  return select;
-}
-
-// The copy of src/registry.ts MAX_LABEL_CHARS: the Label field's maxLength.
-const WS_LABEL_CHARS = 24;
-
-// Edit: the card becomes the form: the checkout's path, Description (its placeholder the
-// repository's own description), App (the existing apps as suggestions), Hand-over, Colour, Label
-// (its placeholder the name) and the two digest switches. Save posts every field; Cancel changes
-// nothing. The name stays.
-function openWorkspaceEdit(row: WorkspaceRow): void {
-  const form = el('form', 'form ws-edit');
-  form.dataset.ws = row.name;
-  const title = el('div', 'ws-name');
-  title.append(wsDot(row.name), document.createTextNode(`Edit ${row.name}`));
-  const path = el('input');
-  path.dataset.wsf = 'path';
-  path.type = 'text';
-  path.value = row.path;
-  path.setAttribute('autocomplete', 'off');
-  path.setAttribute('spellcheck', 'false');
-  const description = el('textarea');
-  description.dataset.wsf = 'description';
-  description.rows = 2;
-  description.value = row.description ?? '';
-  description.placeholder = row.derived_description ?? '';
-  const app = el('input');
-  app.dataset.wsf = 'app';
-  app.type = 'text';
-  app.value = row.app === row.name ? '' : (row.app ?? '');
-  app.placeholder = row.name;
-  app.setAttribute('list', 'workspace-apps');
-  app.setAttribute('autocomplete', 'off');
-  const handoff = wsSelect('handoff', [['default', handoffDefaultText()], ['checkout', 'Yes'], ['off', 'No']], row.handoff ?? 'default');
-  const color = wsSelect('color', [['auto', 'Automatic (from the name)'], ...WS_COLORS.map((name): [string, string] => [name, name])], ownColor(row));
-  const label = el('input');
-  label.dataset.wsf = 'label';
-  label.type = 'text';
-  label.value = row.label ?? '';
-  label.placeholder = row.name;
-  label.maxLength = WS_LABEL_CHARS;
-  label.setAttribute('autocomplete', 'off');
-  label.setAttribute('spellcheck', 'false');
-  const track = el('input');
-  track.type = 'checkbox';
-  track.dataset.wsf = 'track';
-  track.checked = row.digest?.track === true;
-  const mine = el('input');
-  mine.type = 'checkbox';
-  mine.dataset.wsf = 'my_work';
-  mine.checked = row.digest?.my_work === true;
-  const buttons = el('div', 'row');
-  const save = el('button', 'btn btn-sm btn-primary', 'Save');
-  save.type = 'submit';
-  save.dataset.wsf = 'save';
-  const cancel = el('button', 'btn btn-sm', 'Cancel');
-  cancel.type = 'button';
-  cancel.dataset.wsf = 'cancel';
-  cancel.addEventListener('click', closeWorkspaceEdit);
-  buttons.append(save, cancel);
-  const status = el('div', 'status');
-  status.dataset.wsf = 'status';
-  status.setAttribute('role', 'status');
-  form.append(
-    title,
-    wsField('Path of the local checkout', path, 'Changing it is refused while the workspace has a live job.'),
-    wsField('Description', description, 'Optional. Empty: the repository\'s own description (shown greyed) is used.'),
-    wsField('App', app, 'Workspaces with the same app share one daily. Empty: its own name.'),
-    wsField('When a job is ready, hand it over to my checkout', handoff, ''),
-    wsField('Colour of its cards on the board', color, ''),
-    wsField('Label on its cards', label, `Optional: what its cards show instead of the name, at most ${WS_LABEL_CHARS} characters. Empty: the name.`),
-    wsField('Morning digest: follow this repository', track, ''),
-    wsField('My daily: my commits here go into the daily of its app', mine, ''),
-    buttons, status,
-  );
-  form.addEventListener('submit', (event) => {
-    event.preventDefault();
-    void submitWorkspaceEdit(row.name);
-  });
-  form.addEventListener('keydown', (event) => {
-    if (event.key === 'Escape') {
-      event.preventDefault();
-      closeWorkspaceEdit();
-    }
-  });
-  state.wsEdit = row.name;
-  state.wsEditForm = form;
-  renderWorkspaces();
-  path.focus();
-}
-
-function closeWorkspaceEdit(): void {
-  state.wsEdit = null;
-  state.wsEditForm = null;
-  renderWorkspaces();
-}
-
-async function submitWorkspaceEdit(name: string): Promise<void> {
-  const form = state.wsEditForm;
-  if (form === null || state.wsEdit !== name) {
-    return;
-  }
-  // A part of the Edit form, as openWorkspaceEdit made it: a missing one or one of another tag is a
-  // broken form and throws.
-  const field = <K extends keyof HTMLElementTagNameMap>(key: string, tag: K): HTMLElementTagNameMap[K] => {
-    const node = form.querySelector(`[data-wsf="${key}"]`);
-    if (!isTag(node, tag)) {
-      throw new Error(`The Edit form has no <${tag}> ${key}`);
-    }
-    return node;
-  };
-  const status = field('status', 'div');
-  const path = field('path', 'input').value.trim();
-  if (path === '') {
-    status.className = 'status error';
-    status.textContent = 'The path of the local checkout is needed.';
-    return;
-  }
-  const body = {
-    path, description: field('description', 'textarea').value, app: field('app', 'input').value, handoff: field('handoff', 'select').value, color: field('color', 'select').value,
-    label: field('label', 'input').value,
-    digest: { track: field('track', 'input').checked === true, my_work: field('my_work', 'input').checked === true },
-  };
-  if (state.setupPending.has('workspace')) {
-    return;
-  }
-  state.setupPending.add('workspace');
-  field('save', 'button').disabled = true;
-  status.className = 'status pending';
-  status.textContent = 'Saving…';
-  let outcome: string | null = null;
-  try {
-    await post(`api/workspaces/${encodeURIComponent(name)}/edit`, body);
-  } catch (error) {
-    outcome = error instanceof ActionError ? `${error.code}: ${error.message}` : `The request failed (${errorMessage(error)}); it may have taken effect. Reload the page to see the current state.`;
-  }
-  state.setupPending.delete('workspace');
-  field('save', 'button').disabled = false;
-  if (outcome === null) {
-    closeWorkspaceEdit();
-    setSetupStatus('workspace-status', { level: 'ok', text: `Saved ${name}.` });
-    return;
-  }
-  status.className = 'status error';
-  status.textContent = outcome;
-  renderSetup();
-}
-
-// The Morning digest section: the stored settings, unless values are typed and not saved.
-function renderDigestSettings(): void {
-  const settings = state.wsSettings.digest;
-  if (settings === null || state.digestDirty || state.setupPending.has('digest')) {
-    return;
-  }
-  byIdAs('digest-at', 'input').value = (settings.times ?? []).join(', ');
-  byIdAs('digest-weekdays', 'input').checked = settings.weekdays_only === true;
-  byIdAs('digest-language', 'input').value = settings.language;
-}
-
-async function submitDigestSettings(): Promise<void> {
-  const times = digestTimesOf(byIdAs('digest-at', 'input').value);
-  const language = byIdAs('digest-language', 'input').value.trim();
-  if (times.length === 0 || times.some((time) => !/^\d\d:\d\d$/.test(time)) || language === '') {
-    setSetupStatus('digest-status', { level: 'error', text: 'At least one time (HH:MM, comma-separated) and a language are needed.' });
-    return;
-  }
-  const result = await setupRequest('digest', 'api/digest-settings', { times, weekdays_only: byIdAs('digest-weekdays', 'input').checked === true, language }, 'digest-status', (data) => {
-    const saved = fieldOf(data, 'times');
-    return { level: 'ok', text: `Saved: ${Array.isArray(saved) ? saved.join(', ') : ''}${fieldOf(data, 'weekdays_only') ? ' on weekdays' : ' every day'}, in ${fieldOf(data, 'language')}. sf serve uses it at its next check.` };
-  });
-  if (result !== undefined) {
-    state.digestDirty = false;
-  }
-}
-
-async function submitWorkspace(): Promise<void> {
-  const name = byIdAs('workspace-name', 'input').value.trim();
-  const path = byIdAs('workspace-path', 'input').value.trim();
-  // The workspace's own hand-over setting; empty: SF_HANDOFF applies. Its colour on the
-  // board; empty: the server picks one by its name. Its description, app and digest
-  // switches; empty or off: none, its name, off.
-  const handoff = byIdAs('workspace-handoff', 'select').value;
-  const color = byIdAs('workspace-color', 'select').value;
-  const description = byIdAs('workspace-description', 'textarea').value.trim();
-  const app = byIdAs('workspace-app', 'input').value.trim();
-  const track = byIdAs('workspace-track', 'input').checked === true;
-  const myWork = byIdAs('workspace-mywork', 'input').checked === true;
-  if (name === '' || path === '') {
-    setSetupStatus('workspace-status', { level: 'error', text: 'A name and the path of the local checkout are needed.' });
-    return;
-  }
-  const body = {
-    name, path, ...(handoff !== '' ? { handoff } : {}), ...(color !== '' ? { color } : {}), ...(description !== '' ? { description } : {}), ...(app !== '' ? { app } : {}),
-    ...(track || myWork ? { digest: { track, my_work: myWork } } : {}),
-  };
-  const result = await setupRequest('workspace', 'api/workspaces', body, 'workspace-status', (data) =>
-    ({ level: 'ok', text: `Registered ${fieldOf(data, 'name')} (${fieldOf(data, 'path')}). Next: New ticket.` }));
-  if (result !== undefined) {
-    for (const field of [byIdAs('workspace-name', 'input'), byIdAs('workspace-path', 'input'), byIdAs('workspace-handoff', 'select'), byIdAs('workspace-color', 'select'), byIdAs('workspace-description', 'textarea'), byIdAs('workspace-app', 'input')]) {
-      field.value = '';
-    }
-    byIdAs('workspace-track', 'input').checked = false;
-    byIdAs('workspace-mywork', 'input').checked = false;
-  }
-}
-
-async function removeWorkspace(name: string): Promise<void> {
-  await setupRequest('workspace', `api/workspaces/${encodeURIComponent(name)}/remove`, {}, 'workspace-status', (data) =>
-    ({ level: 'ok', text: `Removed ${fieldOf(data, 'removed')} from the registry; the checkout and its files are untouched.` }));
 }
 
 // New ticket's Create and plan (plan) and Create only, in a workspace planners plan: the page's

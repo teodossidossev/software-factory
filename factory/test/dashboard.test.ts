@@ -305,7 +305,7 @@ test('dashboard: GET api/coordinator answers the coordinator\'s file (empty with
     const stream = await openStream(new URL('api/stream', base));
     try {
       assert.deepEqual(await stream.next('coordinator'), {}, 'on connect: the card reads its state');
-      await stream.next('tickets');
+      await stream.opened();
       const opening = stream.events.length;
       dashboard.coordinatorChanged();
       dashboard.coordinatorChanged();
@@ -324,7 +324,7 @@ test('dashboard: POST api/coordinator/request records a request once while it is
     const stream = await openStream(new URL('api/stream', base));
     try {
       await stream.next('coordinator');
-      await stream.next('tickets');
+      await stream.opened();
       const opening = stream.events.length;
       const first = await act(base, 'api/coordinator/request', {});
       assert.equal(first.status, 200, first.body);
@@ -1075,7 +1075,7 @@ test('dashboard (SF-404): the editor\'s Preview and Save: the guards of every ac
     const stream = await openStream(new URL('api/stream', base));
     let savedBody: { ok: true; result: { sha256: string; projection: unknown } };
     try {
-      await stream.next('tickets');
+      await stream.opened();
       const opening = stream.events.length;
       const draft = `${STARTER}steps:\n  simplify: {enabled: false}\n# SENTINEL_COMMENT\n`;
       const saved = await sent(save, { content: draft, sha256: null });
@@ -1708,7 +1708,6 @@ test('dashboard: the stream sends jobs, the job and the events, follows the file
     assert.equal(stream.headers['content-type'], 'text/event-stream; charset=utf-8');
     assert.equal(stream.headers['content-security-policy'], CSP);
     const first = await stream.next('jobs');
-    assert.equal(stream.events[0]!.event, 'jobs');
     assert.equal(first.jobs.length, 2);
     assert.equal((await stream.next('job')).iterations.length, 1);
     // Every visible line from 0: states, the prompt, the assistant text and tool, the result.
@@ -2379,9 +2378,10 @@ test('dashboard (SF-040): no reviewer or subscription in the data; the subscript
     }
     const stream = await openStream(new URL('api/stream?job=app/T-1', base));
     try {
-      // The opening events, in order, up to the job; no subscriptions among them.
+      // The opening events, each kind as its build ends, and the job; no subscriptions among them.
       await stream.next('job');
-      assert.deepEqual(stream.events.map((item) => item.event), ['jobs', 'coordinator', 'workspaces', 'tickets', 'job']);
+      await stream.opened();
+      assert.deepEqual(stream.events.map((item) => item.event).sort(), ['coordinator', 'job', 'jobs', 'tickets', 'workspaces']);
     } finally {
       stream.close();
     }

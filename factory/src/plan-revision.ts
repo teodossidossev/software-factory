@@ -26,6 +26,8 @@ import { type JobStore, TERMINAL_STATES } from './jobs.js';
 import { DEPENDENCY_RECHECK_MS, type QueueEntry, type RunQueue } from './queue.js';
 import { dependenciesMerged, type DependencyLookup } from './queue-dependencies.js';
 import type { PlanCheck, RevisionView } from './queue-plan.js';
+import type { LookReads } from './queue-reads.js';
+import { shared } from './setup-reads.js';
 import { type RecheckBoundary, type RevisionAttempt, RevisionFiles, type RevisionState } from './queue-store.js';
 import type { Workspace } from './registry.js';
 import { boundaryAnswer, CHECKING, type CheckGate, gateOrOn, heldPlanCheck, revisionHold } from './plan-revision-admission.js';
@@ -244,15 +246,16 @@ export class PlanRevisions {
 
   // The run queue's planCheck: planCheck's, with the revision's view where it acts (a boundary awaited after a landing
   // reads as checking); else planCheck's own, held (revisionHold) unless the workspace's policy cannot be read.
-  async planCheck(workspace: string, ticket: string, entry?: QueueEntry): Promise<PlanCheck> {
-    const base = await planCheck(this.#o.checks, this.#o.auto(), workspace, ticket, this.#o.gate);
+  // reads: a view's shared reads (src/queue-reads.ts): the check, the workspace's stance and the holds' reads once per look.
+  async planCheck(workspace: string, ticket: string, entry?: QueueEntry, reads?: LookReads): Promise<PlanCheck> {
+    const base = await planCheck(this.#o.checks, this.#o.auto(), workspace, ticket, this.#o.gate, reads);
     if (entry === undefined || entry.force === true) {
       return base;
     }
     try {
-      const { workspace: resolved, stance } = await this.#stance(workspace);
+      const { workspace: resolved, stance } = await shared(reads, `stance:${workspace}`, () => this.#stance(workspace));
       if (!stance.acts) {
-        return stance.checks === 'invalid' ? base : await heldPlanCheck(base, async () => revisionHold(this.files, this.#o.checks.store, holdable(resolved), entry));
+        return stance.checks === 'invalid' ? base : await heldPlanCheck(base, async () => revisionHold(this.files, this.#o.checks.store, holdable(resolved), entry, reads));
       }
       const view = await this.#view(entry, base, resolved, stance.policy!);
       return view === undefined ? base : view === 'checking' ? CHECKING : { ...base, revision: view };

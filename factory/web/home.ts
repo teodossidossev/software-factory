@@ -325,15 +325,16 @@ function homeLede(placed: HomePlaced, now: number): string {
 
 // Today in the factory, in the workspaces shown: the Tasks landed today by the browser's clock (the
 // Board's Landed today), the running jobs, the queued tickets, and the earliest ready estimate of a
-// running job with its range; each line says nothing happened rather than a zero.
+// running job with its range; each line says nothing happened rather than a zero, and shows only
+// once its data (the landings, the jobs, the tickets) has arrived.
 function renderToday(): void {
   const landed = landedRows().filter((row) => landedToday(row) && visible(row.workspace)).length;
   const running = state.jobs.filter((job) => visible(job.workspace) && RUNNING.includes(job.state));
   const queued = state.queue === null ? 0 : (state.tickets ?? []).filter((row) => isPlanned(row) && isQueued(row) && visible(row.workspace)).length;
   const lines: HTMLElement[] = [
-    el('li', '', landed > 0 ? `${counted(landed, 'Task')} landed today` : 'Nothing landed yet today'),
-    el('li', '', running.length > 0 ? `${counted(running.length, 'job')} running` : 'No job running'),
-    el('li', '', queued > 0 ? `${counted(queued, 'ticket')} queued` : 'No ticket queued'),
+    ...(state.landingsLoaded ? [el('li', '', landed > 0 ? `${counted(landed, 'Task')} landed today` : 'Nothing landed yet today')] : []),
+    ...(state.jobsLoaded ? [el('li', '', running.length > 0 ? `${counted(running.length, 'job')} running` : 'No job running')] : []),
+    ...(state.tickets !== null ? [el('li', '', queued > 0 ? `${counted(queued, 'ticket')} queued` : 'No ticket queued')] : []),
   ];
   const ready = running.map((job) => job.progress).filter((progress): progress is JobProgress => progress !== null && typeof progress === 'object' && Number.isFinite(Date.parse(progress.ready_from)))
     .sort((a, b) => Date.parse(a.ready_from) - Date.parse(b.ready_from))[0];
@@ -357,12 +358,15 @@ function renderHome(): void {
   const now = Date.now();
   const focused = closestOf(document.activeElement, '#home .card')?.dataset.key ?? null;
   const placed = homePlaced(false, now);
-  byId('home-title').textContent = homeHeadline(homeActionable(placed).length);
-  byId('home-lede').textContent = homeLede(placed, now);
+  // While the jobs, the workspaces or the tickets are missing, the title says so (the loading or the
+  // failure line) over an empty lede; the groups' counts stay blank and Decide says nothing until the jobs come.
+  const loading = loadLine();
+  byId('home-title').textContent = loading ?? homeHeadline(homeActionable(placed).length);
+  byId('home-lede').textContent = loading === null ? homeLede(placed, now) : '';
   for (const group of HOME_GROUPS) {
     const cards = placed[group].map((job) => homeCard(job, group));
-    byId(`home-${group}-count`).textContent = String(cards.length);
-    byId(`home-${group}-list`).replaceChildren(...(cards.length > 0 ? cards : group === 'decide' ? [el('li', 'empty', 'Nothing to decide.')] : []));
+    byId(`home-${group}-count`).textContent = state.jobsLoaded ? String(cards.length) : '';
+    byId(`home-${group}-list`).replaceChildren(...(cards.length > 0 ? cards : group === 'decide' && state.jobsLoaded ? [el('li', 'empty', 'Nothing to decide.')] : []));
     byId(`home-${group}`).hidden = group !== 'decide' && cards.length === 0;
   }
   renderToday();

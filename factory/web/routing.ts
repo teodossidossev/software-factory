@@ -301,7 +301,8 @@ function route(): void {
     }
     return;
   }
-  ui.pending = state.tickets === null;
+  // A job's or a ticket's key that the jobs or the tickets still to come may hold: routed again then.
+  ui.pending = state.tickets === null || !state.jobsLoaded;
   if (ui.screen !== FIRST_VIEW) {
     showMain(FIRST_VIEW);
   }

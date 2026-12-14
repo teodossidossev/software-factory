@@ -5,6 +5,7 @@
 // last round starts and still says why.
 import { FactoryError } from './errors.js';
 import { PLAN_APPROVAL_REQUIRED } from './plan-approval.js';
+import type { QueueReads } from './queue-reads.js';
 import type { QueueEntry } from './queue-store.js';
 
 // The factory's plan revision of a queued ticket as its row shows it (src/plan-revision.ts):
@@ -100,14 +101,18 @@ export function planStatus(plan: PlanCheck): PlanStatus {
   return { eligible: false, reason: planReason(plan) };
 }
 
+// The run queue's plan check of a queued ticket, given its entry; in a view, with the look's shared
+// reads (src/queue-reads.ts), which the scheduler's pass never gives.
+export type PlanCheckOf = (workspace: string, ticket: string, entry?: QueueEntry, reads?: QueueReads) => Promise<PlanCheck>;
+
 // Whether the entry's plan lets it start and what its row says: a manually forced entry and a queue
-// without a plan check start, saying nothing; else planStatus of its plan check (given the entry). A
-// plan check that fails counts as not checked.
-export async function planHold(planCheck: ((workspace: string, ticket: string, entry?: QueueEntry) => Promise<PlanCheck>) | undefined, entry: QueueEntry): Promise<PlanStatus> {
+// without a plan check start, saying nothing; else planStatus of its plan check (given the entry and
+// reads). A plan check that fails counts as not checked.
+export async function planHold(planCheck: PlanCheckOf | undefined, entry: QueueEntry, reads?: QueueReads): Promise<PlanStatus> {
   if (entry.force === true || planCheck === undefined) {
     return { eligible: true, reason: null };
   }
-  const plan = await planCheck(entry.workspace, entry.ticket, entry).catch((error: unknown): PlanCheck => {
+  const plan = await planCheck(entry.workspace, entry.ticket, entry, reads).catch((error: unknown): PlanCheck => {
     if (!(error instanceof FactoryError)) {
       console.error(error);
     }
@@ -123,14 +128,17 @@ export const PLAN_APPROVAL_HOLD = 'plan approval required';
 export const PLAN_UNAVAILABLE = 'plan unavailable';
 
 // The plan approval a queued ticket's start needs (src/plan-approval.ts checkPlanApproval on its saved
-// Task file): resolves when it may start, rejects with plan_approval_required when not.
-export type PlanApprovalCheck = (workspace: string, ticket: string) => Promise<void>;
+// Task file): resolves when it may start, rejects with plan_approval_required when not. reads: a
+// view's shared reads, whose Task text it may check for the row it shows; without them (the
+// scheduler's pass, a force) it reads the saved Task file afresh.
+export type PlanApprovalCheck = (workspace: string, ticket: string, reads?: QueueReads) => Promise<void>;
 
 // Whether the entry may start and what its row says: its plan approval first (planApproval; none adds
-// no approval hold), for a forced entry and in a queue without a plan check too, then planHold.
-export async function startHold(planApproval: PlanApprovalCheck | undefined, planCheck: Parameters<typeof planHold>[0], entry: QueueEntry): Promise<PlanStatus> {
+// no approval hold), for a forced entry and in a queue without a plan check too, then planHold; reads:
+// a view's shared reads, given to both.
+export async function startHold(planApproval: PlanApprovalCheck | undefined, planCheck: PlanCheckOf | undefined, entry: QueueEntry, reads?: QueueReads): Promise<PlanStatus> {
   if (planApproval !== undefined) {
-    const held = await planApproval(entry.workspace, entry.ticket).then(() => undefined, (error: unknown) => {
+    const held = await planApproval(entry.workspace, entry.ticket, reads).then(() => undefined, (error: unknown) => {
       if (!(error instanceof FactoryError)) {
         console.error(error);
       }
@@ -140,5 +148,5 @@ export async function startHold(planApproval: PlanApprovalCheck | undefined, pla
       return { eligible: false, reason: held };
     }
   }
-  return planHold(planCheck, entry);
+  return planHold(planCheck, entry, reads);
 }

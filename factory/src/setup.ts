@@ -13,7 +13,7 @@ import { ownerOf, planningChatUrl, storedChatUrl, type TicketOwner } from './con
 import { FactoryError } from './errors.js';
 import type { ExclusiveScope, Retired } from './execution.js';
 import { runGit } from './git.js';
-import { type Job, type JobState, type JobStore, TERMINAL_STATES } from './jobs.js';
+import { type JobState, type JobStore, TERMINAL_STATES } from './jobs.js';
 import { derivedDescription } from './digest.js';
 import { mergedOnTarget } from './digest-jobs.js';
 import {
@@ -22,7 +22,8 @@ import {
 } from './registry.js';
 import { approvePlan, type PlanApproval } from './plan-approval.js';
 import { type IssueImporter, type PlanningSourceState, readPlanningSource } from './planning-source.js';
-import { FileCache, taskDisplay, usableWorkspaces, type WorkspaceLookup } from './setup-display.js';
+import { FileCache, taskDisplay } from './setup-display.js';
+import { displayOf, jobOf, shared, type SetupReads, taskFileTicket, taskFiles, taskFolderFiles, usableOf } from './setup-reads.js';
 import { type CreatedTicket, createTicket, type RefreshedPlan, refreshPlan, type TicketDeps } from './setup-ticket.js';
 import { ARCHIVE_DIR, checkTaskFolders, landsAfter, MAX_TASK_BYTES, parseFrontMatter, readTask, TASK_DIR, taskSha256, TICKET_DESCRIPTION, TICKET_PATTERN, type TicketRef, writeTask, type WriteTaskResult } from './task-file.js';
 import type { TicketHistory } from './ticket-history.js';
@@ -208,11 +209,11 @@ export async function branchMerged(checkout: string, job: Omit<JobFacts, 'events
 }
 
 // The newest archived job of the ticket (JobStore.archive's <ticket>.<stamp> directories), or
-// undefined.
-async function lastArchivedJob(jobs: JobStore, ref: TicketRef): Promise<JobFacts | undefined> {
+// undefined. reads: a build's shared reads, which list the workspace's job directories once.
+async function lastArchivedJob(jobs: JobStore, ref: TicketRef, reads?: SetupReads): Promise<JobFacts | undefined> {
   let names: string[];
   try {
-    names = await readdir(join(jobs.root, ref.workspace));
+    names = await shared(reads, `jobdirs:${ref.workspace}`, () => readdir(join(jobs.root, ref.workspace)));
   } catch { // no job directory of the workspace: no archived job
     return undefined;
   }
@@ -521,44 +522,18 @@ export class Setup {
   // title) is skipped, as `start` would refuse it anyway. With withArchived, the archived ones too
   // (.software-factory/archive/, archived: true), after the active ones of each workspace. A folder
   // that is not plain (checkTaskFolders: a link out of the checkout) is skipped. The files are read
-  // through the display cache; lookup: the build's workspaces (src/setup-display.ts).
-  async #taskFiles(withArchived = false, lookup?: WorkspaceLookup): Promise<Array<{ name: string; workspace: Workspace; ticket: string; fields: Map<string, string>; draft: boolean; job: Job | undefined; archived: boolean }>> {
-    const files = [];
-    for (const { name, workspace } of await usableWorkspaces(this.#configDir, lookup)) {
-      for (const dir of withArchived ? [TASK_DIR, join(TASK_DIR, ARCHIVE_DIR)] : [TASK_DIR]) {
-        const archived = dir !== TASK_DIR;
-        let names: string[];
-        try {
-          names = (await checkTaskFolders(workspace.workCheckout, archived).then(() => readdir(join(workspace.workCheckout, dir), { withFileTypes: true }))).filter((entry) => entry.isFile()).map((entry) => entry.name).sort();
-        } catch (error) {
-          if (['ENOENT', 'forbidden_path'].includes((error as NodeJS.ErrnoException).code ?? '')) {
-            continue;
-          }
-          throw error;
-        }
-        for (const file of names) {
-          const match = /^(.+)\.md$/.exec(file);
-          const ticket = match?.[1];
-          if (ticket === undefined || ticket.endsWith('.mr') || !TICKET_PATTERN.test(ticket)) {
-            continue;
-          }
-          const { fields, draft, bytes } = await this.display.get(join(workspace.workCheckout, dir, file));
-          if (bytes > MAX_TASK_BYTES || fields === undefined || fields.get('ticket') !== ticket || !fields.get('title') || !fields.get('base')) {
-            continue;
-          }
-          files.push({ name, workspace, ticket, fields, draft, archived, job: await this.#jobs.read(name, ticket).catch((error: unknown) => (archived ? undefined : Promise.reject(error))) });
-        }
-      }
-    }
-    return files;
+  // through the display cache; reads: the build's shared reads (src/setup-reads.ts taskFiles).
+  #taskFiles(withArchived = false, reads?: SetupReads): ReturnType<typeof taskFiles> {
+    return taskFiles(this.#configDir, this.#jobs, this.display, withArchived, reads);
   }
 
   // The Task files whose ticket has no live job, sorted by workspace and ticket, each with the
-  // tickets it lands after and their states. lookup: the build's workspaces (src/setup-display.ts).
-  async tickets(lookup?: WorkspaceLookup): Promise<TicketRow[]> {
-    const states = this.#dependencyStates();
+  // tickets it lands after and their states. reads: the build's shared reads (src/setup-reads.ts),
+  // its workspaces, folders, job records and dependency states shared with the build's other lists.
+  async tickets(reads?: SetupReads): Promise<TicketRow[]> {
+    const states = this.#dependencyStates(false, reads);
     const rows: TicketRow[] = [];
-    for (const { name, workspace, ticket, fields, draft, job } of await this.#taskFiles(false, lookup)) {
+    for (const { name, workspace, ticket, fields, draft, job } of await this.#taskFiles(false, reads)) {
       if (job !== undefined && !TERMINAL_STATES.includes(job.state)) {
         continue;
       }
@@ -572,11 +547,11 @@ export class Setup {
   }
 
   // The Task files whose ticket has a live job and lands after another ticket, with the
-  // states of those tickets. lookup: the build's workspaces, as for tickets.
-  async jobDependencies(lookup?: WorkspaceLookup): Promise<JobDependencies[]> {
-    const states = this.#dependencyStates();
+  // states of those tickets. reads: the build's shared reads, as for tickets.
+  async jobDependencies(reads?: SetupReads): Promise<JobDependencies[]> {
+    const states = this.#dependencyStates(false, reads);
     const rows: JobDependencies[] = [];
-    for (const { name, ticket, fields, job } of await this.#taskFiles(false, lookup)) {
+    for (const { name, ticket, fields, job } of await this.#taskFiles(false, reads)) {
       const refs = landsAfter(fields, name);
       if (job !== undefined && !TERMINAL_STATES.includes(job.state) && refs.length > 0) {
         rows.push({ workspace: name, ticket, lands_after: await states(refs) });
@@ -586,16 +561,17 @@ export class Setup {
   }
 
   // The chains of parts of the Task files, active and archived (src/chains.ts), with the
-  // dependency rule's states. lookup: the build's workspaces, as for tickets.
-  async chains(lookup?: WorkspaceLookup): Promise<ChainRow[]> {
-    return chainRows(await this.#taskFiles(true, lookup), this.#dependencyStates());
+  // dependency rule's states. reads: the build's shared reads, as for tickets.
+  async chains(reads?: SetupReads): Promise<ChainRow[]> {
+    return chainRows(await this.#taskFiles(true, reads), this.#dependencyStates(false, reads));
   }
 
   // The states of the tickets refs names (the run queue's merged check), in their order;
   // fresh: the Git answer of whether a pushed job is merged is asked again, not taken from the
-  // MERGE_CHECK_TTL_MS cache (and the cache gets the new answer).
-  dependencyStates(refs: TicketRef[], { fresh }: { fresh: boolean }): Promise<DependencyRow[]> {
-    return this.#dependencyStates(fresh)(refs);
+  // MERGE_CHECK_TTL_MS cache (and the cache gets the new answer). reads: a build's shared reads
+  // (the queue view's), whose states are worked out once for the build; never with fresh.
+  dependencyStates(refs: TicketRef[], { fresh }: { fresh: boolean }, reads?: SetupReads): Promise<DependencyRow[]> {
+    return this.#dependencyStates(fresh, fresh ? undefined : reads)(refs);
   }
 
   // The base of the ticket's last job, live or archived (the branch it is merged into), or
@@ -607,8 +583,8 @@ export class Setup {
   }
 
   // The states of tickets, each worked out once per call of the returned function's owner (one
-  // payload), the registry read once. fresh: see dependencyStates.
-  #dependencyStates(fresh = false): (refs: TicketRef[]) => Promise<DependencyRow[]> {
+  // payload), or with reads once per build, the registry read once. fresh: see dependencyStates.
+  #dependencyStates(fresh = false, reads?: SetupReads): (refs: TicketRef[]) => Promise<DependencyRow[]> {
     const known = new Map<string, Promise<DependencyState>>();
     let registry: Promise<Registry> | undefined;
     return async (refs) => {
@@ -616,8 +592,9 @@ export class Setup {
       for (const ref of refs) {
         const key = `${ref.workspace}/${ref.ticket}`;
         if (!known.has(key)) {
-          registry ??= loadRegistry(this.#configDir);
-          known.set(key, registry.then((loaded) => this.#dependencyState(ref, Object.hasOwn(loaded.workspaces, ref.workspace) ? loaded.workspaces[ref.workspace] : undefined, fresh)));
+          registry ??= reads?.registry(this.#configDir) ?? loadRegistry(this.#configDir);
+          const loaded = registry;
+          known.set(key, shared(reads, `state:${key}`, () => loaded.then((found) => this.#dependencyState(ref, Object.hasOwn(found.workspaces, ref.workspace) ? found.workspaces[ref.workspace] : undefined, fresh, reads))));
         }
         rows.push({ ...ref, state: await known.get(key)! });
       }
@@ -627,15 +604,15 @@ export class Setup {
 
   // The dependency rule (DependencyState) for one ticket; entry: its workspace's registration, if
   // any. A job record that cannot be read counts as none. fresh: see dependencyStates.
-  async #dependencyState(ref: TicketRef, entry: WorkspaceEntry | undefined, fresh: boolean): Promise<DependencyState> {
-    const current = await this.#jobs.read(ref.workspace, ref.ticket).catch(() => undefined);
+  async #dependencyState(ref: TicketRef, entry: WorkspaceEntry | undefined, fresh: boolean, reads?: SetupReads): Promise<DependencyState> {
+    const current = await jobOf(this.#jobs, ref.workspace, ref.ticket, reads).catch(() => undefined);
     if (current !== undefined && !TERMINAL_STATES.includes(current.state)) {
       return 'running';
     }
     const dir = entry === undefined ? undefined : join(entry.read_checkout, TASK_DIR);
     const active = dir !== undefined && (await isFile(join(dir, `${ref.ticket}.md`)));
     const archived = dir !== undefined && !active && (await isFile(join(dir, ARCHIVE_DIR, `${ref.ticket}.md`)));
-    const last: JobFacts | undefined = current !== undefined ? { ...current, eventsPath: this.#jobs.eventsPath(ref.workspace, ref.ticket) } : await this.#lastArchivedJob(ref);
+    const last: JobFacts | undefined = current !== undefined ? { ...current, eventsPath: this.#jobs.eventsPath(ref.workspace, ref.ticket) } : await lastArchivedJob(this.#jobs, ref, reads);
     if (last?.state === 'pushed') {
       if (await this.#merged(ref, last, entry, fresh)) {
         return 'merged';
@@ -749,11 +726,14 @@ export class Setup {
 
   // Who plans the ticket and its planning chat link, for a job's planner block; names that are
   // not a workspace's and a ticket's read as chatgpt without a link.
-  async planningOf(name: string, ticket: string): Promise<{ owner: TicketOwner; planning_chat: string | null }> {
+  // reads: a build's shared reads, which list the workspace's request folder once: a file it does not list is read as none.
+  async planningOf(name: string, ticket: string, reads?: SetupReads): Promise<{ owner: TicketOwner; planning_chat: string | null }> {
     if (!WORKSPACE_NAME_PATTERN.test(name) || !TICKET_PATTERN.test(ticket)) {
       return { owner: 'chatgpt', planning_chat: null };
     }
-    return { owner: ownerOf(await this.#readRequest(name, ticket, 'owner')), planning_chat: storedChatUrl(await this.#readRequest(name, ticket, 'chat')) };
+    const listed = reads === undefined ? undefined : await reads.value(`requests:${name}`, () => readdir(dirname(this.#requestPath(name, ticket))).then((names) => new Set(names), () => new Set<string>()));
+    const read = (ext: string): Promise<string | null> => (listed?.has(`${ticket}.${ext}`) === false ? Promise.resolve(null) : this.#readRequest(name, ticket, ext));
+    return { owner: ownerOf(await read('owner')), planning_chat: storedChatUrl(await read('chat')) };
   }
 
   // The workspace of a ticket action, with both names checked; a live job refuses it, and so does
@@ -917,18 +897,21 @@ export class Setup {
   // its archived copy; null when there is none to read (a deleted Task file, an
   // unregistered workspace, a folder that is not plain): the card falls back to the branch. Read for every job on
   // every refresh, so only the registry and the file are read (no Git check of the checkout); the
-  // title is display text, never a decision.
-  async taskTitle(name: string, ticket: string): Promise<string | null> {
+  // title is display text, never a decision. reads: a build's shared reads (the registry and each
+  // checkout's folder check once).
+  async taskTitle(name: string, ticket: string, reads?: SetupReads): Promise<string | null> {
     try {
-      const { workspaces } = await loadRegistry(this.#configDir);
+      const { workspaces } = await (reads?.registry(this.#configDir) ?? loadRegistry(this.#configDir));
       const entry = WORKSPACE_NAME_PATTERN.test(name) && TICKET_PATTERN.test(ticket) && Object.hasOwn(workspaces, name) ? workspaces[name] : undefined;
       if (entry === undefined) {
         return null;
       }
       const dir = join(entry.read_checkout, TASK_DIR);
       for (const [path, archived] of [[join(dir, `${ticket}.md`), false], [join(dir, ARCHIVE_DIR, `${ticket}.md`), true]] as const) {
-        if (await checkTaskFolders(entry.read_checkout, archived).then(() => isFile(path))) {
-          return (await lstat(path)).size > MAX_TASK_BYTES ? null : (await this.display.get(path)).fields?.get('title') || null;
+        await shared(reads, `title-folders:${entry.read_checkout}:${archived}`, () => checkTaskFolders(entry.read_checkout, archived));
+        const info = await lstat(path).catch(() => undefined);
+        if (info?.isFile() === true) {
+          return info.size > MAX_TASK_BYTES ? null : (await this.display.get(path)).fields?.get('title') || null;
         }
       }
       return null;
@@ -938,25 +921,26 @@ export class Setup {
   }
 
   // The archived Task files of every usable workspace, sorted by workspace and ticket, each titled
-  // by its front matter, else by its ticket. lookup: the build's workspaces, as for tickets.
-  async archivedTickets(lookup?: WorkspaceLookup): Promise<ArchivedRow[]> {
+  // by its front matter, else by its ticket. reads: the build's shared reads, as for tickets.
+  async archivedTickets(reads?: SetupReads): Promise<ArchivedRow[]> {
     const rows: ArchivedRow[] = [];
-    for (const { name, workspace } of await usableWorkspaces(this.#configDir, lookup)) {
+    for (const { name, workspace } of await usableOf(this.#configDir, reads)) {
       const dir = join(workspace.workCheckout, TASK_DIR, ARCHIVE_DIR);
       let names: string[];
       try {
-        names = (await checkTaskFolders(workspace.workCheckout, true).then(() => readdir(dir, { withFileTypes: true }))).filter((entry) => entry.isFile()).map((entry) => entry.name).sort();
+        names = await taskFolderFiles(workspace, true, reads);
       } catch { // no archive directory, or one that is not plain (a link out of the checkout): nothing archived in it
         continue;
       }
       for (const file of names) {
-        const ticket = /^(.+)\.md$/.exec(file)?.[1];
-        if (ticket === undefined || ticket.endsWith('.mr') || !TICKET_PATTERN.test(ticket)) {
+        const ticket = taskFileTicket(file);
+        if (ticket === undefined) {
           continue;
         }
-        // An archived file over MAX_TASK_BYTES is not parsed by the cache: read whole, as before, for its title.
-        const shown = await this.display.get(join(dir, file));
-        const fields = shown.bytes > MAX_TASK_BYTES ? parseFrontMatter(await readFile(join(dir, file), 'utf8')) : shown.fields;
+        // An archived file over MAX_TASK_BYTES is not parsed by the cache: read whole (with reads, their shared read) for its title.
+        const shown = await displayOf(this.display, workspace, ticket, true, reads);
+        const text = shown.bytes <= MAX_TASK_BYTES ? undefined : reads === undefined ? await readFile(join(dir, file), 'utf8') : (await reads.taskVersion(workspace, ticket, true)).bytes.toString('utf8');
+        const fields = text === undefined ? shown.fields : parseFrontMatter(text);
         rows.push({ workspace: name, ticket, title: fields?.get('title') || ticket });
       }
     }

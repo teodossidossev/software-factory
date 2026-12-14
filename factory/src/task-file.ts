@@ -1,7 +1,7 @@
 // Task files: <work_checkout>/.software-factory/<ticket>.md, kept out of Git through the
 // repository-local .git/info/exclude (never .gitignore).
 import { createHash } from 'node:crypto';
-import { constants } from 'node:fs';
+import { type BigIntStats, constants } from 'node:fs';
 import { lstat, mkdir, mkdtemp, open, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -552,8 +552,9 @@ async function readTaskRaw(workspace: Workspace, ticket: string, archived = fals
 
 // The bytes of the Task file (or its archived copy) and their mtime, opened without following a
 // symbolic link and read from the regular file opened: stat, read, stat again, the whole read again
-// (opened anew) while the size or the mtime changed in between, so the mtime is the bytes'.
-async function readTaskVersion(workspace: Workspace, ticket: string, archived: boolean): Promise<{ bytes: Buffer; mtime: Date }> {
+// (opened anew) while the size or the mtime changed in between, so the mtime is the bytes'; stats:
+// the file's when its change time held too (the display cache's identity, src/setup-reads.ts).
+export async function readTaskVersion(workspace: Workspace, ticket: string, archived: boolean): Promise<{ bytes: Buffer; mtime: Date; stats?: BigIntStats }> {
   await checkTaskFolders(workspace.workCheckout, archived);
   const path = archived ? `${TASK_DIR}/${ARCHIVE_DIR}/${ticket}.md` : `${TASK_DIR}/${ticket}.md`;
   for (;;) {
@@ -563,14 +564,14 @@ async function readTaskVersion(workspace: Workspace, ticket: string, archived: b
         : error.code === 'ELOOP' ? new FactoryError('forbidden_path', `${path} is not a regular file.`) : error;
     });
     try {
-      const before = await handle.stat();
+      const before = await handle.stat({ bigint: true });
       if (!before.isFile()) {
         throw new FactoryError('forbidden_path', `${path} is not a regular file.`);
       }
       const bytes = await handle.readFile();
-      const after = await handle.stat();
-      if (after.size === before.size && after.mtimeMs === before.mtimeMs) {
-        return { bytes, mtime: after.mtime };
+      const after = await handle.stat({ bigint: true });
+      if (after.size === before.size && after.mtimeNs === before.mtimeNs) {
+        return { bytes, mtime: after.mtime, ...(after.ctimeNs === before.ctimeNs ? { stats: after } : {}) };
       }
     } finally {
       await handle.close();

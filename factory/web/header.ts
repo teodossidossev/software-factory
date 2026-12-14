@@ -51,11 +51,11 @@ const waitingPlans = (): TicketRow[] => (state.tickets ?? []).filter((row) => ty
 const actionableCount = (): number => actionableJobs().length + waitingPlans().length;
 
 // Home's count: what the Home's Decide, Review and In your checkout hold in every workspace (home.js
-// homeCount, the Home's own classifier); hidden at 0.
+// homeCount, the Home's own classifier); hidden at 0 and until the jobs arrive.
 function renderHomeCount(): void {
   const node = byId('home-count');
   const n = homeCount();
-  node.hidden = n === 0;
+  node.hidden = n === 0 || !state.jobsLoaded;
   node.textContent = String(n);
   byId('open-home').setAttribute('title', n === 0 ? 'Nothing waits for you' : `${counted(n, 'thing')} wait${n === 1 ? 's' : ''} for you, in every workspace`);
 }

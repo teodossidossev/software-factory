@@ -205,18 +205,20 @@ test('mr client: the board\'s and the Home\'s job cards carry no merge request a
     job('T-4', 'handed_over', { prepared_commit: 'a'.repeat(40) }),
   ];
   const page = await open(jobs, '#board');
-  // On the board and on the Home a job card holds at most one button, and never Create merge request… or Merge….
-  for (const root of ['cols', 'home']) {
+  // On the board and on the Home (each drawn once shown) a job card holds at most one button, and never Create merge request… or Merge….
+  const checkCards = (root: string): void => {
     const cards = page.$(root).all().filter((element) => element.classList?.contains('card') && element.dataset.open !== undefined);
     assert.ok(cards.length > 0, root);
     for (const item of cards) {
       assert.ok(cardButtons(item).length <= 1, item.dataset.open);
       assert.deepEqual(cardButtons(item).filter((label) => /^(Create merge request|Merge)…$/.test(label)), [], item.dataset.open);
     }
-  }
+  };
+  checkCards('cols');
 
   page.$('open-home').click();
   await page.flush();
+  checkCards('home');
   // A pushed job does not wait for the user: no Home card.
   assert.equal(homeCard(page, 'app/T-1'), undefined);
   assert.deepEqual(['app/T-2', 'app/T-3', 'app/T-4'].map((key) => cardButtons(homeCard(page, key))), [['Review'], ['Review'], ['Open the hand-over']]);

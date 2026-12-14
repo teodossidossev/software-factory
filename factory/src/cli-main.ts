@@ -48,7 +48,7 @@ import { callSocket, listenSocket, socketPath } from './ipc.js';
 import { type Job, type JobState, JobStore } from './jobs.js';
 import { localTime } from './local-time.js';
 import { budgetCommand, metrics } from './metrics-cli.js';
-import { passWanted, QueueStore, RunQueue } from './queue.js';
+import { passWanted, type PlanApprovalCheck, QueueStore, RunQueue } from './queue.js';
 import { followJobs, lockPath, runJob } from './runner.js';
 import { runnerLog, startRunnerMemory } from './runner-memory.js';
 import { applyNetDefaults } from './net-defaults.js';
@@ -205,7 +205,7 @@ async function serve(options: { tunnel?: 'off' } = {}): Promise<{ dashboard: URL
   const runQueue = new RunQueue(queueStore, execution, setup, jobs, {
     onChange: () => dashboard?.refreshSetup(),
     notify: (notification) => sendNotification(notification, notifyConfig()),
-    planCheck: (workspace, ticket, entry) => revisions.planCheck(workspace, ticket, entry),
+    planCheck: (workspace, ticket, entry, reads) => revisions.planCheck(workspace, ticket, entry, reads),
     planApproval: queuePlanApproval(history),
     onQueueChanged: () => void revisions.wake(),
     onAdded: (workspace, ticket) => void autoChecks?.triggerIfUnchecked(workspace, ticket),
@@ -987,8 +987,8 @@ function newestJob(all: Job[]): string | undefined {
   return all.map((job) => job.created_at).sort().at(-1);
 }
 
-// The run queue's plan approval of a queued ticket (sf serve, sf health): checkPlanApproval of its saved Task file, read through history.
-const queuePlanApproval = (history: TicketHistory) => async (workspace: string, ticket: string): Promise<void> => void (await checkPlanApproval(await resolveWorkspace(workspace), ticket, configDir(), history));
+// The run queue's plan approval of a queued ticket (sf serve, sf health): checkPlanApproval of its saved Task file, read through history (in a view, through its look's reads).
+const queuePlanApproval = (history: TicketHistory): PlanApprovalCheck => async (workspace, ticket, reads) => void (await checkPlanApproval(await (reads?.workspace(workspace, resolveWorkspace) ?? resolveWorkspace(workspace)), ticket, configDir(), history, undefined, reads));
 
 // The run queue as sf health sees it: a read-only RunQueue of its own, the plan checks as stored, with the revision's holds and the plan approvals.
 async function localQueueFacts(config: Config): Promise<QueueFacts> {
@@ -998,7 +998,7 @@ async function localQueueFacts(config: Config): Promise<QueueFacts> {
   const setup = new Setup({ configDir: configDir(), jobs, exclusive: refused });
   const checks = new TaskChecks({ ...checkSettings(config, configDir()), resolve: (name) => resolveWorkspace(name) });
   const queue = new RunQueue(store, { start: refused, fetchBase: refused, limitReset: refused }, setup, jobs, {
-    planCheck: readOnlyPlanCheck(config.stateDir, checks.store, (name) => resolveWorkspace(name).then(holdable), gateReader(configDir()), (workspace, ticket) => planCheck(checks, undefined, workspace, ticket, gateReader(configDir()))),
+    planCheck: readOnlyPlanCheck(config.stateDir, checks.store, (name) => resolveWorkspace(name).then(holdable), gateReader(configDir()), (workspace, ticket, reads) => planCheck(checks, undefined, workspace, ticket, gateReader(configDir()), reads)),
     planApproval: queuePlanApproval(new TicketHistory(config.stateDir)),
   });
   return { view: await queue.view(), lastStart: (await store.read()).last_start, newestJob: newestJob(await jobs.list()) };

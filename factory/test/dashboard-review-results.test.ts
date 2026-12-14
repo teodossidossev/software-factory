@@ -57,7 +57,7 @@ test('the live updates: a Task check of the job\'s ticket that ended (refreshSet
     const followed = await openStream(new URL('api/stream?job=app/T-1', dashboard.url));
     assert.equal('review_results' in (await followed.next('job')), false);
     const board = await openStream(new URL('api/stream', dashboard.url));
-    await board.next('tickets');
+    await board.opened();
     const boardFrom = board.events.length;
     const checks = join(jobs.root, '..', 'checks', 'app', 'T-1');
     await mkdir(checks, { recursive: true });
@@ -68,7 +68,7 @@ test('the live updates: a Task check of the job\'s ticket that ended (refreshSet
     const sent = await followed.next('job');
     assert.deepEqual((sent.review_results as Array<{ step: string; status: string }>).map((result) => [result.step, result.status]), [['task_check', 'pass']]);
     await new Promise((resolve) => setTimeout(resolve, 300));
-    assert.deepEqual(board.events.slice(boardFrom).map((item) => item.event).filter((event) => event !== 'event' && event !== 'entries'), ['workspaces', 'tickets']);
+    assert.deepEqual(board.events.slice(boardFrom).map((item) => item.event).filter((event) => event !== 'event' && event !== 'entries').sort(), ['tickets', 'workspaces']);
     followed.close();
     board.close();
   });

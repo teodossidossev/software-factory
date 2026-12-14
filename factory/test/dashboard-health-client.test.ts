@@ -119,7 +119,7 @@ test('a stream lost before any check keeps the dot grey with "Checking…"; the 
   await page.flush();
   page.tick(30000);
   assert.deepEqual(dot(page), said('unknown', 'Factory health: checking…', 'Checking…'));
-  // The read again answers: the stream opens, its first checks colour the dot.
+  // The read again answers; the stream, open from the start, brings the first checks, which colour the dot.
   page.tick(3000);
   page.requests.filter((request) => request.path === 'api/jobs').at(-1)!.respond(200, { jobs: [] });
   await page.flush();
@@ -127,6 +127,21 @@ test('a stream lost before any check keeps the dot grey with "Checking…"; the 
   stream.emit('open');
   stream.emit('health', [check('disk', 'Disk space', 'down')]);
   assert.deepEqual(dot(page), said('red', 'Factory health: down: Disk space'));
+});
+
+test('the stream opens beside the first read of api/jobs: its health checks colour the dot while that read is still pending, Checking… until the first non-empty list', async () => {
+  const page = await openPage(undefined, false);
+  const read = page.requests.find((request) => request.path === 'api/jobs')!;
+  assert.equal(page.streams.at(-1)!.closed, false, 'the stream is open before api/jobs answers');
+  const stream = page.streams.at(-1)!;
+  stream.emit('open');
+  stream.emit('health', []);
+  assert.deepEqual(dot(page), said('unknown', 'Factory health: checking…', 'Checking…'));
+  stream.emit('health', ALL_OK);
+  assert.deepEqual(dot(page), said('green', 'Factory health: every check passes'));
+  read.respond(200, { jobs: [] });
+  await page.flush();
+  assert.deepEqual(dot(page), said('green', 'Factory health: every check passes'));
 });
 
 test('the popover before any check says "Checking…", the list empty; the first checks fill it', async () => {

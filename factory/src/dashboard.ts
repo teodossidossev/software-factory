@@ -31,7 +31,7 @@ import { writeFileAtomic } from './atomic.js';
 import { Changes } from './changes.js';
 import { changeFeed } from './dashboard-changes.js';
 import { type DashboardContext, hasCookie, jobKey, matchPath, type Post, type Stream, type TicketKey, targetOf } from './dashboard-context.js';
-import { jobsPayload, ToolCallCounter } from './dashboard-payloads.js';
+import { ToolCallCounter } from './dashboard-payloads.js';
 import { postHandlers } from './dashboard-posts.js';
 import { RETIRED_JOB_ACTIONS } from './dashboard-routes.js';
 import { readHandlers } from './dashboard-reads.js';
@@ -436,8 +436,9 @@ export async function startDashboard(
     }
   }
 
-  // The jobs as api/jobs and the jobs events send them: remote says which port asked.
-  const jobsOf = async (remote: boolean) => ({ ...(await jobsPayload(jobs, setup, actions, toolCalls)), remote });
+  // The jobs as api/jobs answers them: the change feed's jobs build that runs (a page's startup GET
+  // shares its stream's), else a fresh one, so polling always reads anew; remote says which port asked.
+  const jobsOf = async (remote: boolean) => ({ ...(await feed.jobsNow()), remote });
 
   // origin, the exact origin of the page, is known once the listener has its port.
   const ctx: DashboardContext = {

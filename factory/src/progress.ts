@@ -16,6 +16,8 @@ const STEP_CHARS = 200;
 // MIN_JOBS is estimated from every workspace's.
 export const HISTORY_TTL_MS = 60 * 60_000;
 export const MIN_JOBS = 10;
+// How many finished jobs a read of the history reads at once.
+const HISTORY_READS_AT_ONCE = 16;
 // Finished: ended (pushed, aborted, failed) or ready for the user (ready_for_human_review,
 // handed_over); every iteration such a job has is over.
 const FINISHED = [...TERMINAL_STATES, ...statesWith('ready')];
@@ -171,6 +173,13 @@ function durationsOf(all: readonly Samples[]): Durations {
   return { working: spread(flat('working')), claude: median('claude'), codex: median('codex'), mr_text: median('mr_text') };
 }
 
+// What a build that asks for the history lends its first read: its job store (src/setup-reads.ts
+// buildStore: each iteration's records read once per build) and the current jobs it listed.
+export interface HistoryReads {
+  store: JobStore;
+  current: readonly Job[];
+}
+
 // The durations of the history per workspace, read from every finished job of the store at most
 // once per HISTORY_TTL_MS (one read at a time); a workspace with fewer than MIN_JOBS finished jobs
 // gets every workspace's.
@@ -179,11 +188,12 @@ export class History {
 
   constructor(private readonly jobs: JobStore, private readonly clock: () => number = Date.now) {}
 
-  async of(workspace: string): Promise<Durations> {
+  // reads: the build that asks (a jobs payload's), whose store and current jobs a read it starts shares.
+  async of(workspace: string, reads?: HistoryReads): Promise<Durations> {
     const now = this.clock();
     if (this.#read === undefined || now - this.#read.at >= HISTORY_TTL_MS) {
       // A failed read gives no history, and the next call reads again.
-      this.#read = { at: now, samples: this.#samples().catch((error: unknown) => {
+      this.#read = { at: now, samples: this.#samples(reads).catch((error: unknown) => {
         console.error(error);
         this.#read = undefined;
         return new Map<string, Samples[]>();
@@ -194,12 +204,17 @@ export class History {
     return durationsOf(own.length >= MIN_JOBS ? own : [...byWorkspace.values()].flat());
   }
 
-  async #samples(): Promise<Map<string, Samples[]>> {
+  // The finished jobs' samples, read HISTORY_READS_AT_ONCE jobs at a time (the dashboard's first jobs
+  // payload waits for them), kept in the listing's order; with reads, through the build's store and
+  // its current jobs (JobStore.listAll).
+  async #samples(reads?: HistoryReads): Promise<Map<string, Samples[]>> {
     const byWorkspace = new Map<string, Samples[]>();
-    for (const dir of await this.jobs.listAll()) {
-      if (dir.job !== undefined && FINISHED.includes(dir.job.state)) {
-        byWorkspace.set(dir.workspace, [...(byWorkspace.get(dir.workspace) ?? []), await jobSamples(this.jobs, { ...dir, job: dir.job })]);
-      }
+    const store = reads?.store ?? this.jobs;
+    const finished = (await this.jobs.listAll(reads?.current)).flatMap((dir) => (dir.job !== undefined && FINISHED.includes(dir.job.state) ? [{ ...dir, job: dir.job }] : []));
+    for (let start = 0; start < finished.length; start += HISTORY_READS_AT_ONCE) {
+      const batch = finished.slice(start, start + HISTORY_READS_AT_ONCE);
+      const read = await Promise.all(batch.map((dir) => jobSamples(store, dir)));
+      batch.forEach((dir, index) => byWorkspace.set(dir.workspace, [...(byWorkspace.get(dir.workspace) ?? []), read[index]!]));
     }
     return byWorkspace;
   }

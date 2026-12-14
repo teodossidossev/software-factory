@@ -24,6 +24,8 @@ import { MAX_TASK_BYTES, parseFrontMatter } from './task-file.js';
 export const LANDINGS_READ_MS = 60_000;
 // How far back the jobs payload's landings reach (merged_at at or after now minus this).
 export const LANDINGS_RECENT_MS = 72 * 60 * 60_000;
+// How many logs a listing reads at once.
+const LOGS_AT_ONCE = 16;
 
 // One landed Task: the run shown (its created_at), its title (the Task file's, else that run's own
 // copy of the Task file, else the ticket), its merge time (null when unknown) and the status of the
@@ -124,10 +126,12 @@ export class Landings {
     this.#now = options.now ?? Date.now;
   }
 
-  // The rows merged within LANDINGS_RECENT_MS, newest first; none when the listing fails.
-  async recent(setup: LandingsSetup): Promise<LandingRow[]> {
+  // The rows merged within LANDINGS_RECENT_MS, newest first; none when the listing fails. current:
+  // the current job records the caller just listed (the jobs payload's), which a new listing takes
+  // instead of reading their job.json again.
+  async recent(setup: LandingsSetup, current?: readonly Job[]): Promise<LandingRow[]> {
     const cut = this.#now() - LANDINGS_RECENT_MS;
-    const runs = (await this.#runs()).filter((run) => parsed(run.merged_at) >= cut);
+    const runs = (await this.#runs(current)).filter((run) => parsed(run.merged_at) >= cut);
     return (await this.#rows(runs, setup)).sort(newestFirst);
   }
 
@@ -156,10 +160,10 @@ export class Landings {
 
   // The landed runs, one per Task, from a listing at most LANDINGS_READ_MS old; a failed listing
   // answers none and is not kept.
-  async #runs(): Promise<LandedRun[]> {
+  async #runs(current?: readonly Job[]): Promise<LandedRun[]> {
     const at = this.#now();
     if (this.#read === undefined || at - this.#read.at >= LANDINGS_READ_MS) {
-      const read = { at, runs: this.#collect() };
+      const read = { at, runs: this.#collect(current) };
       this.#read = read;
       read.runs.catch(() => {
         if (this.#read === read) {
@@ -175,20 +179,20 @@ export class Landings {
     }
   }
 
-  async #collect(): Promise<LandedRun[]> {
+  async #collect(current?: readonly Job[]): Promise<LandedRun[]> {
     const shown = new Map<string, LandedRun>();
     const seen = new Set<string>();
-    for (const dir of await this.#jobs.listAll()) {
-      if (dir.job === undefined) {
-        continue;
-      }
-      const path = this.#jobs.eventsPath(dir.workspace, dir.name);
-      seen.add(path);
-      let marks: Pick<Marks, 'landed' | 'first'>;
-      try {
-        marks = await this.#marksOf(path);
-      } catch (error) {
-        console.error(`warning: the landings of ${dir.workspace}/${dir.name} could not be read: ${message(error)}`);
+    const dirs = (await this.#jobs.listAll(current)).flatMap((dir) => (dir.job === undefined ? [] : [{ ...dir, job: dir.job, path: this.#jobs.eventsPath(dir.workspace, dir.name) }]));
+    // The logs are read LOGS_AT_ONCE at a time; their rows are then taken in the listing's order.
+    const read: Array<Pick<Marks, 'landed' | 'first'> | { failed: unknown }> = [];
+    for (let start = 0; start < dirs.length; start += LOGS_AT_ONCE) {
+      read.push(...(await Promise.all(dirs.slice(start, start + LOGS_AT_ONCE).map((dir) => this.#marksOf(dir.path).catch((failed: unknown) => ({ failed }))))));
+    }
+    for (const [index, dir] of dirs.entries()) {
+      seen.add(dir.path);
+      const marks = read[index]!;
+      if ('failed' in marks) {
+        console.error(`warning: the landings of ${dir.workspace}/${dir.name} could not be read: ${message(marks.failed)}`);
         continue;
       }
       if (!marks.landed) {

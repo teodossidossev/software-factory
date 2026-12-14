@@ -2045,3 +2045,157 @@ test('board client: a ticket Create & plan made while the home is shown opens it
   await page.flush();
   assert.deepEqual([page.location.hash, page.$('ticket').hidden], ['#app/N-1/ticket', false]);
 });
+
+// The page's start (SF-439): the page opened on hash with its stream open and its first read of
+// api/jobs left pending, nothing sent yet.
+const LOADING = 'Loading…';
+const LOAD_FAILED = 'Could not load the factory’s data. Trying again…';
+async function openLoading(hash = ''): Promise<{ page: Page; stream: Page['streams'][number] }> {
+  const page = await loadPage(STATIC_DIR, () => undefined);
+  page.location.hash = hash;
+  page.document.dispatch('DOMContentLoaded');
+  await page.flush();
+  const stream = page.streams.at(-1)!;
+  stream.emit('open');
+  await page.flush();
+  return { page, stream };
+}
+const firstJobReads = (page: Page): FetchRequest[] => jobReads(page).filter((request) => request.method === 'GET');
+const homeHead = (page: Page): [string, string] => [page.$('home-title').textContent, page.$('home-lede').textContent];
+const todayLines = (page: Page): string[] => page.$('home-today-list').children.map((line) => (line as FakeElement).textContent);
+const boardCounts = (page: Page): string[] => COLUMNS.map((column) => page.$(`count-${column}`).textContent);
+async function showBoard(page: Page): Promise<void> {
+  page.location.hash = '#board';
+  page.window.dispatch('hashchange');
+  await page.flush();
+}
+
+test('page start: the view and the stream open before api/jobs answers; while the data is missing the Home\'s title says Loading… over an empty lede and the Board\'s hint says it over its columns, every count blank and no empty copy', async () => {
+  const { page } = await openLoading();
+  assert.equal(firstJobReads(page).length, 1, 'api/jobs is read beside the stream');
+  assert.equal(page.$('home').hidden, false);
+  assert.deepEqual(homeHead(page), [LOADING, '']);
+  assert.equal(page.$('home-count').hidden, true);
+  assert.deepEqual(['decide', 'review', 'checkout', 'parked'].map((group) => page.$(`home-${group}-count`).textContent), ['', '', '', '']);
+  assert.equal(page.$('home-decide-list').children.length, 0, 'no "Nothing to decide." before the jobs');
+  assert.deepEqual(todayLines(page), []);
+  assert.equal(page.$('zen-slot').children.length, 0);
+  // The Home says it in its title; the hint above the views stays empty there.
+  assert.equal(page.$('board-hint').hidden, true);
+  await showBoard(page);
+  assert.deepEqual([page.$('board-hint').textContent, page.$('board-hint').hidden], [LOADING, false]);
+  assert.deepEqual(COLUMNS.map((column) => [page.$(`col-${column}`).hidden, page.$(`col-${column}`).classList.contains('empty')]), COLUMNS.map(() => [false, false]));
+  assert.deepEqual(boardCounts(page), ['', '', '', '']);
+  assert.equal(page.$('zen-slot').children.length, 0);
+});
+
+test('page start: each payload is drawn as it arrives; counts and empty copy come with their own data, the loading line goes once all three are in, and genuinely empty data then says so', async () => {
+  const { page, stream } = await openLoading();
+  stream.emit('jobs', { jobs: [], landings: [] });
+  await page.flush();
+  // The jobs and the landings: their counts and copy, the title still loading.
+  assert.deepEqual(homeHead(page), [LOADING, '']);
+  assert.equal(page.$('home-decide-count').textContent, '0');
+  assert.equal(page.$('home-decide-list').children[0]!.textContent, 'Nothing to decide.');
+  assert.deepEqual(todayLines(page), ['Nothing landed yet today', 'No job running']);
+  assert.equal(page.$('home-count').hidden, true, 'hidden at 0');
+  stream.emit('workspaces', { workspaces: [] });
+  await page.flush();
+  assert.deepEqual(homeHead(page), [LOADING, '']);
+  stream.emit('tickets', ticketsEvent([]));
+  await page.flush();
+  assert.deepEqual(homeHead(page), ['Nothing waits for you', 'Nothing waits on you to go on.']);
+  assert.deepEqual(todayLines(page), ['Nothing landed yet today', 'No job running', 'No ticket queued']);
+  await showBoard(page);
+  assert.deepEqual(boardCounts(page), ['0', '0', '0', '0']);
+  assert.equal(page.$('board-hint').textContent, 'No workspace yet: Settings adds the local checkout of a repository to work in.');
+
+  // On the Board from the start: the Working count with the jobs, Waiting and Needs you with the tickets too.
+  const board = await openLoading('#board');
+  board.stream.emit('jobs', { jobs: [job('T-1', 'working')], landings: [] });
+  await board.page.flush();
+  assert.deepEqual(boardCounts(board.page), ['', '1', '', '0']);
+  assert.deepEqual(keys(board.page, 'working'), ['app/T-1']);
+  assert.equal(board.page.$('board-hint').textContent, LOADING);
+  board.stream.emit('tickets', ticketsEvent([ticket('app/T-5')]));
+  board.stream.emit('workspaces', { workspaces: [workspace('app')] });
+  await board.page.flush();
+  assert.deepEqual(boardCounts(board.page), ['1', '1', '0', '0']);
+  assert.equal(board.page.$('board-hint').hidden, true);
+});
+
+test('page start: a failed first read of api/jobs, a lost stream with data missing and a failed build each say the data could not be loaded; what arrived stays, the read and the stream are tried again after 3 s, and each payload clears its failure', async () => {
+  const { page, stream } = await openLoading();
+  firstJobReads(page)[0]!.fail();
+  await page.flush();
+  assert.deepEqual(homeHead(page), [LOAD_FAILED, '']);
+  assert.equal(page.tick(3000), 1, 'one read again after RECONNECT_MS');
+  await page.flush();
+  assert.equal(firstJobReads(page).length, 2);
+  firstJobReads(page)[1]!.respond(200, { jobs: [job('T-1', 'needs_human')], landings: [] });
+  await page.flush();
+  // The jobs arrived: their failure goes; the workspaces and the tickets are still to come.
+  assert.deepEqual(homeHead(page), [LOADING, '']);
+  assert.equal(page.$('home-decide-count').textContent, '1');
+  assert.equal(page.tick(3000), 0, 'no read again once the jobs are in');
+
+  // The stream is lost with the workspaces and the tickets missing: the failure line, the jobs kept.
+  stream.emit('error');
+  await page.flush();
+  assert.deepEqual(homeHead(page), [LOAD_FAILED, '']);
+  assert.equal(page.$('home-decide-count').textContent, '1');
+  assert.equal(page.tick(3000), 1, 'the stream reconnects after RECONNECT_MS');
+  const again = page.streams.at(-1)!;
+  assert.notEqual(again, stream);
+  again.emit('open');
+  again.emit('workspaces', { workspaces: [workspace('app')] });
+  await page.flush();
+  assert.deepEqual(homeHead(page), [LOAD_FAILED, ''], 'until the tickets arrive too');
+  again.emit('tickets', ticketsEvent([]));
+  await page.flush();
+  assert.equal(page.$('home-title').textContent, '1 thing waits for you');
+
+  // A build sf serve could not make: the failure line until that payload arrives; the data stays.
+  again.emit('dashboard-load-error', { kind: 'tickets' });
+  await page.flush();
+  assert.deepEqual(homeHead(page), [LOAD_FAILED, '']);
+  assert.equal(page.$('home-decide-count').textContent, '1');
+  // A kind the page does not know changes nothing.
+  again.emit('dashboard-load-error', { kind: 'stats' });
+  again.emit('tickets', ticketsEvent([]));
+  await page.flush();
+  assert.equal(page.$('home-title').textContent, '1 thing waits for you');
+  // A lost stream with every payload in says nothing on the title (the health dot tells it).
+  again.emit('error');
+  await page.flush();
+  assert.equal(page.$('home-title').textContent, '1 thing waits for you');
+});
+
+test('page start: an api/jobs answer a jobs event overtook replaces neither the jobs nor the landings', async () => {
+  const { page, stream } = await openLoading('#board');
+  const today = new Date().toISOString();
+  stream.emit('jobs', { jobs: [job('T-2', 'working')], landings: [landing('app/T-8', today)] });
+  await page.flush();
+  firstJobReads(page)[0]!.respond(200, { jobs: [job('T-1', 'working')], landings: [] });
+  await page.flush();
+  assert.deepEqual(keys(page, 'working'), ['app/T-2']);
+  assert.deepEqual([keys(page, 'landed'), zenLit(page)], [['app/T-8'], [7]]);
+});
+
+test('page start: Zen\'s lamps and its count wait for the first landings, then show them from the first list on, an empty one too, without passing through a 0', async () => {
+  const { page, stream } = await openLoading('#board');
+  // A jobs payload without landings (none to show yet): no screen, no count.
+  stream.emit('jobs', { jobs: [] });
+  await page.flush();
+  assert.deepEqual([page.$('zen-slot').children.length, page.$('count-landed').textContent], [0, '']);
+  stream.emit('jobs', { jobs: [], landings: [] });
+  await page.flush();
+  assert.deepEqual([zenLit(page), zenWords(page)[1], page.$('count-landed').textContent], [[], 'Zen: 0 landed today', '0']);
+
+  // A first list with landings lights them at once: the screen appears with its lamps, never at 0 first.
+  const other = await openLoading('#board');
+  const today = new Date().toISOString();
+  other.stream.emit('jobs', { jobs: [], landings: [landing('app/T-8', today), landing('app/T-9', today)] });
+  await other.page.flush();
+  assert.deepEqual([zenLit(other.page), zenWords(other.page)[1], other.page.$('count-landed').textContent], [[8], 'Zen: 2 landed today', '2']);
+});

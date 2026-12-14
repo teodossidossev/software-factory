@@ -1,8 +1,11 @@
 // The Setup's display reads (the board's lists, built on every state change and page connect):
 // a cache of what a file's content gives, valid while the file's identity stays (also behind
 // mergedOnTarget in src/digest-jobs.ts, for all its callers), and the lookup of the usable
-// workspaces shared by the lists of one build. The Task file reads of the start, the run queue, the
-// writes and the archive, and their workspace checks, do not go through either.
+// workspaces shared by the lists of one build. The Task file reads of the start, the scheduler's
+// pass, the writes and the archive, and their workspace checks, do not go through either. Within one
+// build of the lists (src/setup-reads.ts), the cache may take its text from the build's shared Task
+// read (the Task file reader's folder and file rules), and the run queue view of the same build
+// resolves its workspaces through the same lookup.
 import { open, stat } from 'node:fs/promises';
 import type { BigIntStats } from 'node:fs';
 import { loadRegistry, resolveWorkspace, type Workspace } from './registry.js';
@@ -12,11 +15,15 @@ import { isDraft, MAX_TASK_BYTES, parseFrontMatter } from './task-file.js';
 // place changes the times (and mostly the size); a replacement changes the inode.
 const identityOf = (info: BigIntStats): string => `${info.dev}:${info.ino}:${info.size}:${info.mtimeNs}:${info.ctimeNs}`;
 
+// A read of a file's text made for the cache by someone else (a build's shared Task read,
+// src/setup-reads.ts): the text and, when the file kept its identity during that read, its stats.
+export type SharedRead = () => Promise<{ text: string; stats?: BigIntStats }>;
+
 // What a file's content gives (parse), one entry per path, kept with the identity of the file
-// read. Each get checks the path's identity first and reads the file again when it changed. Only a
-// read whose opened file kept its identity from before to after the read is kept; a read that
-// fails (the file is missing or cannot be read) throws as the read threw and drops the path's
-// entry. reads: the content reads (tests).
+// read. Each get checks the path's identity first and reads the file again when it changed (by
+// read when given, else itself). Only a read whose opened file kept its identity from before to
+// after the read is kept, under that identity; a read that fails (the file is missing or cannot be
+// read) throws as the read threw and drops the path's entry. reads: the contents parsed after a read, the cache's own or a shared one (tests).
 export class FileCache<T> {
   reads = 0;
   readonly #parse: (text: string) => T;
@@ -26,11 +33,22 @@ export class FileCache<T> {
     this.#parse = parse;
   }
 
-  async get(path: string): Promise<T> {
+  async get(path: string, read?: SharedRead): Promise<T> {
     try {
       const entry = this.#entries.get(path);
       if (entry !== undefined && entry.identity === identityOf(await stat(path, { bigint: true }))) {
         return entry.value;
+      }
+      if (read !== undefined) {
+        const { text, stats } = await read();
+        this.reads += 1;
+        const value = this.#parse(text);
+        if (stats === undefined) {
+          this.#entries.delete(path);
+        } else {
+          this.#entries.set(path, { identity: identityOf(stats), value });
+        }
+        return value;
       }
       const handle = await open(path, 'r');
       try {

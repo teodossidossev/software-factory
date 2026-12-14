@@ -32,6 +32,13 @@
 
 const RECONNECT_MS = 3000;
 const READ_TIMEOUT_MS = 10000;
+// The payloads the Home and the Board are drawn from: the jobs (with the landings), the workspaces
+// and the tickets; and what Home's title and the Board's hint say while one is missing, or after a
+// build or a read of one failed (the stream's dashboard-load-error, a lost stream with data still
+// missing, a failed first read of api/jobs) until it arrives.
+type LoadKind = 'jobs' | 'workspaces' | 'tickets';
+const LOADING_TEXT = 'Loading…';
+const LOAD_FAILED_TEXT = 'Could not load the factory’s data. Trying again…';
 const TERMINAL_STATES: readonly JobState[] = ['pushed', 'aborted', 'failed'];
 // The rule at a usage limit's reset, as the Rules menu names them.
 const ON_LIMIT_RULES: readonly OnLimitRule[] = ['resume-then-queue', 'resume-only', 'wait'];
@@ -196,6 +203,9 @@ interface PageState {
   mrFound: Map<string, { number: number | null; line: string }>;
   refresh: ReturnType<typeof setTimeout> | null;
   jobsSeen: number;
+  jobsLoaded: boolean;
+  landingsLoaded: boolean;
+  loadFailed: Set<LoadKind>;
   toastTimer: ReturnType<typeof setTimeout> | null;
   toastLevel: Outcome['level'] | null;
   toastHover: boolean;
@@ -293,6 +303,12 @@ const state: PageState = {
   // highlighted, and whether it was scrolled to.
   refresh: null,
   jobsSeen: 0,
+  // Whether the first jobs and the first landings arrived (an api/jobs answer or a jobs event; the
+  // workspaces and the tickets are null until theirs); the payloads whose build or read failed, each
+  // cleared when it arrives.
+  jobsLoaded: false,
+  landingsLoaded: false,
+  loadFailed: new Set(),
   toastTimer: null,
   toastLevel: null,
   toastHover: false,
@@ -329,6 +345,26 @@ const state: PageState = {
   wsEditForm: null,
   digestDirty: false,
 };
+
+// Whether a payload of the main views has arrived.
+const loadedKind = (kind: LoadKind): boolean => (kind === 'jobs' ? state.jobsLoaded : kind === 'workspaces' ? state.workspaces !== null : state.tickets !== null);
+
+// What Home's title and the Board's hint say while the main views wait for their data: the failure
+// line while a payload failed, Loading… while one is missing, null once all arrived.
+function loadLine(): string | null {
+  if (state.loadFailed.size > 0) {
+    return LOAD_FAILED_TEXT;
+  }
+  return (['jobs', 'workspaces', 'tickets'] as const).every(loadedKind) ? null : LOADING_TEXT;
+}
+
+// A payload's build or read failed (kinds given), or the stream was lost (none given: the payloads
+// still missing): the failure line shows until each arrives.
+function noteLoadFailed(kinds?: readonly LoadKind[]): void {
+  for (const kind of kinds ?? (['jobs', 'workspaces', 'tickets'] as const).filter((each) => !loadedKind(each))) {
+    state.loadFailed.add(kind);
+  }
+}
 // The only URL the page links to: the ChatGPT composer prefilled by the server (the prefix of
 // src/conversation.ts).
 const CHATGPT_PREFILL_URL = 'https://chatgpt.com/?q=';

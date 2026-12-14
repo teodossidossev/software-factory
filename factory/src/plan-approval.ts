@@ -11,7 +11,9 @@
 import { dirname } from 'node:path';
 import { FactoryError } from './errors.js';
 import type { JobStore } from './jobs.js';
+import { type LookReads, lookTask } from './queue-reads.js';
 import type { Workspace } from './registry.js';
+import { shared } from './setup-reads.js';
 import { CheckStore, currentCheckSha256 } from './task-check.js';
 import { proposalFor, proposalSource } from './task-check-output.js';
 import { isDraft, readTask, serialized, TASK_DIR, taskSha256, withPointsLine, writeTaskSerialized } from './task-file.js';
@@ -91,16 +93,17 @@ export const PLAN_APPROVAL_REQUIRED = 'plan_approval_required';
 // needs a recorded approval in the ticket's History of the exact Task text: content when given (the
 // text the claim read), else the saved Task file (readTask, with its refusals). Without one, or with an
 // older revision approved, plan_approval_required naming the command that approves this revision; a
-// History that cannot be read is plan_approval_required too, saying so. Returns the mode.
-export async function checkPlanApproval(workspace: Workspace, ticket: string, configRoot: string, history: Pick<TicketHistory, 'approvedAt'>, content?: string): Promise<ApprovalMode> {
-  const loaded = await loadWorkflow(workspace.name, configRoot).catch((error: unknown) => {
+// History that cannot be read is plan_approval_required too, saying so. Returns the mode. reads: a
+// queue view's shared reads (src/queue-reads.ts), for the row a view shows only: the workspace's mode
+// and the saved Task text are read once per look; a start, a force and the scheduler give none.
+export async function checkPlanApproval(workspace: Workspace, ticket: string, configRoot: string, history: Pick<TicketHistory, 'approvedAt'>, content?: string, reads?: LookReads): Promise<ApprovalMode> {
+  const mode = await shared(reads, `approval-mode:${workspace.name}`, async () => approvalMode((await loadWorkflow(workspace.name, configRoot).catch((error: unknown) => {
     throw error instanceof WorkflowError ? new FactoryError('invalid_content', error.message) : error;
-  });
-  const mode = approvalMode(loaded.workflow);
+  })).workflow));
   if (mode !== 'required') {
     return mode;
   }
-  const sha256 = taskSha256(content ?? (await readTask(workspace, ticket)));
+  const sha256 = taskSha256(content ?? (await lookTask(reads, workspace, ticket)));
   const command = `sf plan approve ${workspace.name} ${ticket} --sha256 ${sha256}`;
   let approvedAt: string | undefined;
   try {

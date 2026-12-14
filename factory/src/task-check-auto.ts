@@ -34,6 +34,8 @@ import { type CheckGate, DEFAULT_TASK_CHECK_POLICY } from './task-check-settings
 import { priorityRecheck, type QueuedTicket, type Recheck, recheckApplies, Rechecks, SWEEP_MS } from './task-check-recheck.js';
 import { checkNeed, isDraft, observedTaskVersion, readTask, TASK_DIR, TICKET_PATTERN, withTaskWriteLock } from './task-file.js';
 import { TicketHistory } from './ticket-history.js';
+import type { LookReads } from './queue-reads.js';
+import { shared } from './setup-reads.js';
 
 // The time from a ticket's last trigger to its check.
 export const AUTO_CHECK_DELAY_MS = 60_000;
@@ -643,16 +645,17 @@ export class AutoChecks {
 // failed when the workspace's plan check policy cannot be read (gate invalid); not_needed when the
 // workspace turned its plan checks off (gate off) and the Task file exists, or when its current Task
 // file needs none (a pending trigger of it never runs); checking while a check of it is pending;
-// else none. gate: the workspace's gate, read afresh (none: always on).
-export async function planCheck(checks: Pick<TaskChecks, 'view' | 'store'>, auto: Pick<AutoChecks, 'isPending'> | undefined, workspace: string, ticket: string, gate?: (workspace: string) => Promise<CheckGate>): Promise<PlanCheck> {
-  const view = await checks.view(workspace, ticket);
+// else none. gate: the workspace's gate, read afresh (none: always on); reads: a view's shared reads
+// (src/queue-reads.ts), through which the check, its records and the gate are read once per look.
+export async function planCheck(checks: Pick<TaskChecks, 'view' | 'store'>, auto: Pick<AutoChecks, 'isPending'> | undefined, workspace: string, ticket: string, gate?: (workspace: string) => Promise<CheckGate>, reads?: LookReads): Promise<PlanCheck> {
+  const view = await checks.view(workspace, ticket, reads);
   if (view.running) {
     return { state: 'checking', blockers: 0, majors: 0 };
   }
   const record = view.check !== null && !view.stale
     ? view.check
-    : view.current_sha256 === null ? undefined : await checks.store.read(workspace, ticket, view.current_sha256);
-  const policy = record === undefined && gate !== undefined ? (await gate(workspace).catch((): CheckGate => ({ kind: 'invalid', reason: '' }))).kind : 'on';
+    : view.current_sha256 === null ? undefined : await checks.store.readShared(workspace, ticket, view.current_sha256, reads);
+  const policy = record === undefined && gate !== undefined ? (await shared(reads, `gate:${workspace}`, () => gate(workspace)).catch((): CheckGate => ({ kind: 'invalid', reason: '' }))).kind : 'on';
   if (policy === 'invalid') {
     return { state: 'failed', blockers: 0, majors: 0 };
   }

@@ -775,6 +775,8 @@ function renderConfirmButton(): void {
     return;
   }
   const discard = confirm.action === 'abort' && byIdAs('discard', 'input').checked;
+  // A push's approval, captured with what the confirmation shows (push-approval.js).
+  confirmApproval(confirm, confirm.action === 'approve' && byIdAs('as-is', 'input').checked);
   const ok = byId('confirm-ok');
   const job = state.detail?.job;
   const word = job === undefined ? 'Abort' : confirmWord('abort', job);
@@ -828,7 +830,8 @@ function submitConfirm(): void {
     setOutcome(confirm.key, { level: 'warn', text: `Not sent: ${off}` });
     return;
   }
-  void run(confirm.action, confirm.key, confirm.action === 'abort' ? { discard } : confirm.action === 'restart' ? { keep_files: keepFiles } : asIs ? { as_is: true } : {});
+  // A push sends the run and the commit its confirmation showed (captured, never read again).
+  void run(confirm.action, confirm.key, confirm.action === 'abort' ? { discard } : confirm.action === 'restart' ? { keep_files: keepFiles } : { ...(confirm.approval ?? {}), ...(asIs ? { as_is: true } : {}) });
 }
 
 // Whether the job offers Tell it to go on (its listed goon): then an empty box sends "Go on.".

@@ -27,8 +27,11 @@ import { StringDecoder } from 'node:string_decoder';
 import { fileURLToPath } from 'node:url';
 import { collectArtifacts, E2E_ARTIFACT_ENV, type E2eArtifacts, makeArtifactFolder, removeArtifactFolder, SETUP_FAILED } from './e2e-artifacts.js';
 import {
-  durationText, failureText, fence, fixEnding, fixOutput, inlineCommand, NODE_HEAP_REASON, runTestCommand, type TestsOutcome, type TestsRecord,
+  type CommandGuard, durationText, failureText, fence, fixEnding, fixOutput, inlineCommand, NODE_HEAP_REASON, runTestCommand, type TestsOutcome, type TestsRecord,
 } from './test-command.js';
+
+// The reason of a guarded run whose port stopped answering after its handshake.
+export const E2E_PORT_LOST = 'an E2E port stopped answering during the run';
 
 // The failing tests a record keeps at most, and the characters of each.
 export const MAX_FAILED_TESTS = 50;
@@ -76,6 +79,8 @@ export interface E2eRun {
   // goes; SETUP_FAILED when the artifact folder could not be set up (the run went on without
   // E2E_ARTIFACT_DIR).
   onArtifacts?: (artifacts: E2eArtifacts) => void;
+  // A workflow claim's guard, handed on to runTestCommand (src/execution/workflow-command-launch.ts).
+  guard?: CommandGuard;
 }
 
 // One run of the e2e command: a test run's record with the ports it could reach and the failing
@@ -490,7 +495,7 @@ async function inRunDirectory(run: E2eRun, dir: string, ports: number[], bridges
   try {
     // The same limit from the same start: runTestCommand checks it once its sandbox is prepared.
     const result = await runTestCommand({
-      command: run.command, cwd: run.cwd, hidden: run.hidden, timeoutMs: run.timeoutMs, since: ends.startedAt.getTime(), signal: run.signal,
+      command: run.command, cwd: run.cwd, hidden: run.hidden, timeoutMs: run.timeoutMs, since: ends.startedAt.getTime(), signal: run.signal, ...(run.guard !== undefined ? { guard: run.guard } : {}),
       ...(run.now !== undefined ? { now: run.now } : {}), ...(run.env !== undefined ? { env: run.env } : {}),
       mounts: ['--ro-bind', dir, dir, ...(artifacts !== undefined ? ['--bind', artifacts, artifacts] : [])],
       ...(wrapper !== undefined ? { wrapper } : {}),
@@ -539,7 +544,12 @@ async function classicEnd(run: E2eRun, record: E2eRecord, bridges: Bridges): Pro
       return { aborted: true };
     }
     if (silent !== undefined) {
-      return { aborted: false, record: { ...record, outcome: 'unavailable', reason: `127.0.0.1:${silent} stopped answering during the run` } };
+      // A guarded run's port loss is its typed stop (command_unavailable), its timeout kept.
+      return {
+        aborted: false,
+        record: run.guard === undefined ? { ...record, outcome: 'unavailable', reason: `127.0.0.1:${silent} stopped answering during the run` }
+          : { ...record, outcome: 'unavailable', reason: E2E_PORT_LOST, stop_code: 'command_unavailable' },
+      };
     }
   }
   return { aborted: false, record };

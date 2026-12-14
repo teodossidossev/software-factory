@@ -32,6 +32,8 @@ function job(ticket: string, state: string, extra: Record<string, unknown> = {})
 type Job = ReturnType<typeof job>;
 
 const CONFIRM_ACTIONS = (Object.keys(POST_ROUTES) as RouteName[]).filter((name) => POST_ROUTES[name].confirm === true);
+// A push's body: the approval the page sends (the job's run and the prepared commit it shows), then the push's own fields.
+const pushBody = (extra: Record<string, unknown> = {}, commit = 'a'.repeat(40)): string => JSON.stringify({ run: RUN, commit, ...extra });
 
 const TITLE = 'feat(T-1): Change the README';
 const BODY = [
@@ -47,7 +49,7 @@ function mrView(extra: Record<string, unknown> = {}): Record<string, unknown> {
   return {
     title: TITLE, body: BODY, factory: { title: TITLE, body: BODY }, edited: false, edited_at: null, factory_new_at: null, branch: 'T-1-demo', base: 'main',
     branch_editable: true, branch_reason: null, base_editable: true, base_reason: null, problems: [], pushed: false, pushed_at: null, editable: true, readonly_reason: null,
-    target: { host: 'github', repository: 'acme/app' }, rules: RULES, commit: { title: TITLE, body: BODY }, commit_differs: false, notes: '', ...extra,
+    target: { host: 'github', repository: 'acme/app' }, rules: RULES, commit: { title: TITLE, body: BODY }, commit_differs: false, push_commit: 'a'.repeat(40), notes: '', ...extra,
   };
 }
 const PUSHED_VIEW = mrView({ pushed: true, pushed_at: PASSED_AT, editable: false, readonly_reason: 'Pushed: the MR text is read-only now.', branch_editable: false, branch_reason: 'Fixed after the first push.', base_editable: false, base_reason: 'Fixed after the first push.' });
@@ -66,6 +68,8 @@ interface MrPage {
   page: Page;
   // What the next GET of mr-view answers.
   set(view: Record<string, unknown>): void;
+  // The prepared commit the next read of the job answers (a save or a reset rewrote it).
+  commit(oid: string): void;
 }
 
 // The job's page on hash (its Merge request screen by default), its detail from the stream and from
@@ -92,7 +96,7 @@ async function openMr(row: Job, view: Record<string, unknown>, options: { hash?:
   stream.emit('tickets', { tickets: [], archived: [] });
   stream.emit('job', shown);
   await page.flush();
-  return { page, set: (next) => { current = next; } };
+  return { page, set: (next) => { current = next; }, commit: (oid) => { shown.job = { ...row, prepared_commit: oid }; } };
 }
 
 const posts = (page: Page, action: string): FetchRequest[] => page.requests.filter((request) => request.method === 'POST' && request.path === `api/jobs/app/T-1/${action}`);
@@ -108,6 +112,11 @@ const actions = (page: Page): Array<[string, boolean, string, string]> => page.$
 });
 const action = (page: Page, label: string): FakeElement => page.$('mrActions').querySelectorAll('.mr-act button').find((node) => node.textContent === label)!;
 const confirmInSlot = (page: Page): boolean => page.$('confirm').parentNode === page.$('mrConfirmSlot') && page.$('confirm').hidden === false;
+// The commit a push of the actions' card approves, beside it: its tag's text (12 hex digits) and title (the full OID).
+const commitTag = (page: Page): [string, string | null] => {
+  const tag = page.$('mrActions').querySelector('.mr-act .approved-commit')!;
+  return [tag.textContent, tag.getAttribute('title')];
+};
 function type(page: Page, id: string, value: string): void {
   const node = page.$(id);
   node.focus();
@@ -130,6 +139,8 @@ test('mr screen: a pushed job without a merge request opens one without pushing 
   const { page } = await openMr(job('T-1', 'pushed'), PUSHED_VIEW);
   assert.deepEqual(actions(page)[0], ['Open merge request', false, 'The branch is pushed; this opens the merge request into main without pushing it again.', '']);
   assert.deepEqual(actions(page).map((row) => row[0]), ['Open merge request', 'Refresh MR status', 'Merged — archive']);
+  // Nothing is pushed any more: no commit beside it.
+  assert.equal(page.$('mrActions').querySelector('.approved-commit'), null);
   action(page, 'Open merge request').click();
   await page.flush();
   assert.equal(confirmInSlot(page), true);
@@ -144,7 +155,8 @@ test('mr screen: a pushed job without a merge request opens one without pushing 
   await page.flush();
   page.$('confirm-ok').click();
   await page.flush();
-  assert.deepEqual(posts(page, 'mr-create').map((request) => request.body), ['{}']);
+  // The request carries the run and the full commit the page shows.
+  assert.deepEqual(posts(page, 'mr-create').map((request) => request.body), [pushBody()]);
   assert.equal(page.$('mrActions').querySelector('.status.pending')!.textContent, 'Opening the merge request…');
   posts(page, 'mr-create')[0]!.respond(200, { ok: true, result: { state: 'pushed', branch: 'T-1-demo', title: TITLE, mr: { host: 'github', number: 1, url: URL_1, state: 'open', reused: false } } });
   await page.flush();
@@ -177,13 +189,16 @@ test('mr screen: text typed while Open merge request saves stays in the draft an
 });
 
 test('mr screen: Open merge request saves unsaved text first and opens the confirmation only after the save succeeded; one mr-create', async () => {
-  const { page, set } = await openMr(job('T-1', 'ready_for_human_review'), mrView());
+  const { page, set, commit } = await openMr(job('T-1', 'ready_for_human_review'), mrView());
   assert.deepEqual(actions(page), [
     ['Open merge request', false, 'Pushes T-1-demo and opens a merge request into main with this text.', ''],
     ['Hand over to the IDE', false, "Puts the branch in your IDE's checkout instead; you push from there.", ''],
     ['Merged — archive', false, 'Its changes are merged another way: the job is archived.', ''],
   ]);
   assert.equal(action(page, 'Open merge request').className, 'btn primary wide');
+  // The commit it approves beside it: 12 hex digits in monospace, the full OID as its title.
+  assert.deepEqual(commitTag(page), ['aaaaaaaaaaaa', 'a'.repeat(40)]);
+  assert.equal(page.$('mrActions').querySelector('.approved-commit')!.className, 'approved-commit mono');
   type(page, 'mrBody', `${BODY}\n- [x] Tests`);
   action(page, 'Open merge request').click();
   await page.flush();
@@ -195,10 +210,14 @@ test('mr screen: Open merge request saves unsaved text first and opens the confi
   action(page, 'Open merge request').click();
   await page.flush();
   set(mrView({ body: `${BODY}\n- [x] Tests`, edited: true }));
+  // The save rewrote the prepared commit: the job is read again, and the new commit is shown and sent.
+  commit('b'.repeat(40));
   posts(page, 'mr-save')[1]!.respond(200, { ok: true, result: { state: 'ready_for_human_review', branch: 'T-1-demo', base: 'main', edited: true, prepared_commit: 'b'.repeat(40) } });
   await page.flush();
   assert.equal(confirmInSlot(page), true);
   assert.match(page.$('confirm-text').textContent, /^Pushes branch T-1-demo to origin as Approve does, then opens a merge request on GitHub from T-1-demo into main/);
+  assert.equal(page.$('confirm-commit').textContent, ' Approves commit bbbbbbbbbbbb');
+  assert.deepEqual(commitTag(page), ['bbbbbbbbbbbb', 'b'.repeat(40)]);
   // Text typed while the confirmation is open is not sent with it.
   type(page, 'mrTitle', 'feat(T-1): Typed meanwhile');
   page.$('confirm-ok').click();
@@ -210,7 +229,7 @@ test('mr screen: Open merge request saves unsaved text first and opens the confi
   await page.flush();
   page.$('confirm-ok').click();
   await page.flush();
-  assert.deepEqual(posts(page, 'mr-create').map((request) => request.body), ['{}']);
+  assert.deepEqual(posts(page, 'mr-create').map((request) => request.body), [pushBody({}, 'b'.repeat(40))]);
   // The host's refusal shows by the actions.
   posts(page, 'mr-create')[0]!.respond(409, { ok: false, error: { code: 'mr_host_unreachable', message: 'GitHub did not answer.' } });
   await page.flush();
@@ -218,23 +237,74 @@ test('mr screen: Open merge request saves unsaved text first and opens the confi
 });
 
 test('mr screen: without a Git host to open it on, Push branch only is the main action with the reason; branch_changed offers Push it as it is (as_is), each confirmed', async () => {
-  const { page } = await openMr(job('T-1', 'ready_for_human_review', { mr_host: { host: null, reason: 'SF_GITHUB_TOKEN is not set' } }), mrView());
+  const { page, set } = await openMr(job('T-1', 'ready_for_human_review', { mr_host: { host: null, reason: 'SF_GITHUB_TOKEN is not set' } }), mrView());
   assert.deepEqual(actions(page)[0], ['Push branch only', false, 'Pushes T-1-demo to origin. The factory cannot open the merge request: SF_GITHUB_TOKEN is not set.', '']);
+  assert.deepEqual(commitTag(page), ['aaaaaaaaaaaa', 'a'.repeat(40)]);
   action(page, 'Push branch only').click();
   await page.flush();
   assert.deepEqual([confirmInSlot(page), page.$('as-is').checked, page.$('confirm-ok').textContent], [true, false, 'Approve: push the branch']);
   page.$('confirm-ok').click();
   await page.flush();
-  assert.deepEqual(posts(page, 'approve').map((request) => request.body), ['{}']);
+  assert.deepEqual(posts(page, 'approve').map((request) => request.body), [pushBody()]);
+  // The tip was edited by hand: the server resolves the commit a push as it is sends (the MR view's push_commit).
+  const tip = 'd'.repeat(40);
+  set(mrView({ push_commit: tip }));
   posts(page, 'approve')[0]!.respond(409, { ok: false, error: { code: 'branch_changed', message: 'The tip of T-1-demo is 1234, not the prepared aaaa: it was edited by hand.' } });
   await page.flush();
   assert.match(page.$('mrOutcome').textContent, /^branch_changed: The tip of T-1-demo/);
+  // Push it as it is shows the tip it pushes beside it, not the prepared commit; its confirmation and its request too.
+  const asIsTag = (action(page, 'Push it as it is').parentNode as FakeElement).querySelector('.approved-commit')!;
+  assert.deepEqual([asIsTag.textContent, asIsTag.getAttribute('title')], ['dddddddddddd', tip]);
   action(page, 'Push it as it is').click();
   await page.flush();
-  assert.deepEqual([page.$('as-is').checked, page.$('confirm-ok').textContent], [true, 'Approve: push as it is']);
+  assert.deepEqual([page.$('as-is').checked, page.$('confirm-ok').textContent, page.$('confirm-commit').textContent], [true, 'Approve: push as it is', ' Approves commit dddddddddddd']);
   page.$('confirm-ok').click();
   await page.flush();
-  assert.deepEqual(posts(page, 'approve').map((request) => request.body), ['{}', '{"as_is":true}']);
+  assert.deepEqual(posts(page, 'approve').map((request) => request.body), [pushBody(), pushBody({ as_is: true }, tip)]);
+
+  // A tip the server could not read: no commit shown or sent as the approved one, and the way to approve it said.
+  const { page: unknown, set: setUnknown } = await openMr(job('T-1', 'ready_for_human_review', { mr_host: { host: null, reason: 'SF_GITHUB_TOKEN is not set' } }), mrView());
+  action(unknown, 'Push branch only').click();
+  await unknown.flush();
+  unknown.$('confirm-ok').click();
+  await unknown.flush();
+  setUnknown(mrView({ push_commit: null }));
+  posts(unknown, 'approve')[0]!.respond(409, { ok: false, error: { code: 'branch_changed', message: 'The tip of T-1-demo is 1234, not the prepared aaaa: it was edited by hand.' } });
+  await unknown.flush();
+  assert.equal((action(unknown, 'Push it as it is').parentNode as FakeElement).querySelector('.approved-commit'), null);
+  action(unknown, 'Push it as it is').click();
+  await unknown.flush();
+  assert.equal(unknown.$('confirm-commit').textContent, ' The page does not know the commit this push sends: approve it with sf approve --commit <its full OID>.');
+  unknown.$('confirm-ok').click();
+  await unknown.flush();
+  assert.deepEqual(posts(unknown, 'approve').map((request) => request.body), [pushBody(), '{"as_is":true}']);
+});
+
+test('mr screen: a handed-over branch with your own commits shows and sends the commit its push sends (the MR view\'s push_commit), not the prepared one', async () => {
+  const own = 'f'.repeat(40);
+  const { page } = await openMr(job('T-1', 'handed_over'), mrView({ editable: false, readonly_reason: 'The branch is in your checkout.', branch_editable: false, base_editable: false, push_commit: own }));
+  assert.deepEqual(commitTag(page), ['ffffffffffff', own]);
+  action(page, 'Open merge request').click();
+  await page.flush();
+  assert.equal(page.$('confirm-commit').textContent, ' Approves commit ffffffffffff');
+  page.$('confirm-ok').click();
+  await page.flush();
+  assert.deepEqual(posts(page, 'mr-create').map((request) => request.body), [pushBody({}, own)]);
+});
+
+test('mr screen: a push sends the run and the commit its confirmation showed, though the job changed while it was open', async () => {
+  const row = job('T-1', 'ready_for_human_review');
+  const { page } = await openMr(row, mrView());
+  action(page, 'Open merge request').click();
+  await page.flush();
+  assert.equal(page.$('confirm-commit').textContent, ' Approves commit aaaaaaaaaaaa');
+  // The job is read again meanwhile with another prepared commit: the open confirmation keeps what it showed.
+  page.streams.at(-1)!.emit('job', { job: { ...row, prepared_commit: 'e'.repeat(40) }, iterations: ITERATIONS, mr: true, mr_title: TITLE, gate: true, history: [], ledger: [], confirm_actions: CONFIRM_ACTIONS, delivery: delivery() });
+  await page.flush();
+  assert.equal(page.$('confirm-commit').textContent, ' Approves commit aaaaaaaaaaaa');
+  page.$('confirm-ok').click();
+  await page.flush();
+  assert.deepEqual(posts(page, 'mr-create').map((request) => request.body), [pushBody()]);
 });
 
 test('mr screen: the Preview card follows the ready-to-test card under the draft whatever its checklist says: starting, ready with the local link in a new tab, ready from another device, each unavailable reason; none without a preview, for another run or out of handed_over', async () => {
@@ -406,7 +476,7 @@ test('mr screen: Preview renders the Markdown as nodes, never raw HTML or a java
 });
 
 test('mr screen: Save (the button and Ctrl+S) posts the draft, the branch and the base only when changed; edited by you and the diff against the factory\'s text; a refusal beside Save; Use the factory\'s text', async () => {
-  const { page, set } = await openMr(job('T-1', 'ready_for_human_review'), mrView());
+  const { page, set, commit } = await openMr(job('T-1', 'ready_for_human_review'), mrView());
   const title = 'feat(T-1): Change the README for readers';
   type(page, 'mrTitle', title);
   assert.equal(saveButton(page, "Use the factory's text")!.disabled, false);
@@ -415,9 +485,14 @@ test('mr screen: Save (the button and Ctrl+S) posts the draft, the branch and th
   assert.deepEqual(posts(page, 'mr-save').map((request) => JSON.parse(request.body!)), [{ title, body: BODY }]);
   assert.equal(saveTexts(page)[0], 'Saving…');
   set(mrView({ title, edited: true, commit: { title, body: BODY } }));
+  commit('b'.repeat(40));
+  const jobReads = gets(page, 'api/jobs/app/T-1').length;
   posts(page, 'mr-save')[0]!.respond(200, { ok: true, result: { state: 'ready_for_human_review', branch: 'T-1-demo', base: 'main', edited: true, prepared_commit: 'b'.repeat(40) } });
   await page.flush();
   assert.deepEqual([page.$('mrEdited').textContent, page.$('toast-text').textContent, saveButton(page, 'Save')!.disabled], ['edited by you', 'MR text saved', true]);
+  // The save rewrote the prepared commit: the job is read again and its push shows the new one.
+  assert.equal(gets(page, 'api/jobs/app/T-1').length, jobReads + 1);
+  assert.deepEqual(commitTag(page), ['bbbbbbbbbbbb', 'b'.repeat(40)]);
   const diffButton = page.$('scrMr').querySelectorAll('.edtabs button').find((node) => node.textContent === "Show changes against the factory's text")!;
   diffButton.click();
   assert.deepEqual(page.$('scrMr').querySelector('.dfile')!.querySelectorAll('.r.del, .r.add').map((row) => [row.className, row.querySelector('.c')!.textContent]), [['r del', TITLE], ['r add', title]]);
@@ -438,9 +513,12 @@ test('mr screen: Save (the button and Ctrl+S) posts the draft, the branch and th
   await page.flush();
   assert.deepEqual(posts(page, 'mr-reset').map((request) => request.body), ['{}']);
   set(mrView());
+  commit('c'.repeat(40));
   posts(page, 'mr-reset')[0]!.respond(200, { ok: true, result: { state: 'ready_for_human_review', branch: 'T-1-demo', base: 'main', edited: false, prepared_commit: 'c'.repeat(40) } });
   await page.flush();
   assert.deepEqual([page.$('mrTitle').value, page.$('mrBranch').value, page.$('mrEdited').textContent, saveButton(page, "Use the factory's text")], [TITLE, 'T-1-readers', '', undefined]);
+  // A reset rewrites the prepared commit too.
+  assert.equal(commitTag(page)[0], 'cccccccccccc');
 });
 
 test('mr screen: read-only when pushed (the tag and the time beside Save), when handed over (its own actions) and in any other state; a new factory text and a commit that is not the MR text are shown', async () => {
@@ -754,4 +832,3 @@ test('mr client (SF-443): from another device Archive and Merged — archive sub
   assert.deepEqual(posts(merged, 'merged-archive').map((request) => request.body), ['{}']);
   assert.equal(merged.document.getElementById('remote-confirm'), null);
 });
-

@@ -66,6 +66,9 @@ const COMPUTED: readonly string[] = [
   // with this Node and the workspace's preview command through the start script after its "--",
   // never git.
   'preview-launch.ts: bwrap',
+  // The workspace's test and e2e commands (spawnCommandSandbox): bwrap on PATH, or the guarded launch's
+  // own bwrap (findBwrap, a fake one in the tests), the command after its "--", never git.
+  "command-sandbox.ts: options.bwrap ?? 'bwrap'",
 ];
 
 const git = (cwd: string, ...args: string[]): string => execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();

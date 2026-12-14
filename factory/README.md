@@ -83,8 +83,8 @@ bin/sf simplify <workspace> <ticket>           # apply the simplification pass's
 bin/sf settle <workspace> <ticket> <id> accept|fix [note...]  # settle an escalated or contested finding of the ledger (needs_human); needs sf serve
 bin/sf status [<workspace> <ticket>]           # one job (with its worktree, sensitive, out-of-scope and deleted paths) or all jobs, with estimated cost and elapsed time, and the dashboard's full URL; works without sf serve
 bin/sf watch <workspace> <ticket> [--once]     # the session live; works without sf serve
-bin/sf approve <workspace> <ticket> [--as-is]  # push the branch prepared at Clean; --as-is pushes a tip edited by hand; needs sf serve
-bin/sf mr create <workspace> <ticket>          # open the job's merge request on GitHub or GitLab (or reuse the open one); from ready_for_human_review: approve, then open; needs sf serve
+bin/sf approve <workspace> <ticket> [--as-is] [--commit <oid>]  # push the branch prepared at Clean; --as-is pushes a tip edited by hand; --commit approves the exact commit pushed (its full OID, for the job's current run): a workflow job pushes only with it; needs sf serve
+bin/sf mr create <workspace> <ticket> [--commit <oid>]          # open the job's merge request on GitHub or GitLab (or reuse the open one); from ready_for_human_review: approve, then open (--commit as sf approve's); needs sf serve
 bin/sf mr merge <workspace> <ticket>           # merge the job's open merge request through the host's API, after the test command passed on the change merged into the current base (refused with the reason); then deletes the merged branch on the host; needs sf serve
 bin/sf mr status <workspace> <ticket>          # the merge request on the host: open, merged or closed, mergeable or why not, the checks; without a record, finds the open one of the job's branch; needs sf serve
 bin/sf mr list <workspace>                     # the open merge requests of the workspace's origin, anyone's, newest update first (at most 50); reads only; needs sf serve

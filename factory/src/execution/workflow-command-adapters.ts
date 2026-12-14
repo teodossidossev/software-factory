@@ -239,7 +239,8 @@ export async function readCommandCheck(jobs: JobStore, job: Job, check: Check, t
     }
     return treesKnown ? proved('accepted_failure', 'pass', 'accepted_failure', current, current) : gap;
   }
-  return proved(accepted ? 'accepted_unavailable' : 'unavailable', 'needs_human', found.result.classic_reason ?? 'command_unavailable', current);
+  // A guarded run's typed stop (TestsRecord.stop_code) is its reason; a classic run keeps its own.
+  return proved(accepted ? 'accepted_unavailable' : 'unavailable', 'needs_human', record.stop_code ?? found.result.classic_reason ?? 'command_unavailable', current);
 }
 
 // The result whose evidence a floor-eligible check cites, when the check still holds now: the

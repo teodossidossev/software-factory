@@ -239,9 +239,9 @@ export const COMMANDS = {
     },
   },
   approve: {
-    name: 'approve', args: ['<workspace>', '<ticket>'], flags: ['--as-is'],
-    description: 'Push the branch prepared at Clean; --as-is pushes it even if its tip was edited by hand',
-    run: (s, [w = '', t = ''], flags) => s.execution.approve(w, t, flags['as-is'] === true),
+    name: 'approve', args: ['<workspace>', '<ticket>'], flags: ['--as-is', '--commit <oid>'],
+    description: 'Push the branch prepared at Clean; --as-is pushes it even if its tip was edited by hand; --commit approves the exact commit pushed (its full OID), for the job\'s current run: a workflow job pushes only with it',
+    run: (s, [w = '', t = ''], flags) => s.execution.approve(w, t, flags['as-is'] === true, typeof flags.commit === 'string' ? { commit: flags.commit } : undefined),
   },
   // sf plan approve: the user's approval of a planned ticket's saved Task file (src/plan-approval.ts),
   // under the run queue's lock of the ticket, as the page's. An approval, recorded now or before, asks the
@@ -265,9 +265,9 @@ export const COMMANDS = {
   },
   // sf mr create|merge|status, and the reads list and comments.
   mrCreate: {
-    name: 'mr create', args: ['<workspace>', '<ticket>'],
-    description: 'Open the merge request of a pushed job on GitHub or GitLab (or reuse the open one); from ready_for_human_review: approve, then open it',
-    run: (s, [w = '', t = '']) => s.execution.createMergeRequest(w, t),
+    name: 'mr create', args: ['<workspace>', '<ticket>'], flags: ['--commit <oid>'],
+    description: 'Open the merge request of a pushed job on GitHub or GitLab (or reuse the open one); from ready_for_human_review: approve, then open it (--commit: the exact commit the push sends, its full OID, for the job\'s current run; a workflow job pushes only with it)',
+    run: (s, [w = '', t = ''], flags) => s.execution.createMergeRequest(w, t, typeof flags.commit === 'string' ? { commit: flags.commit } : undefined),
   },
   mrMerge: {
     name: 'mr merge', args: ['<workspace>', '<ticket>'],

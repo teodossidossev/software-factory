@@ -177,8 +177,8 @@ interface PageState {
   drafts: Map<string, string>;
   unresolved: Map<string, { reason: string; refreshing: boolean; failed: boolean }>;
   doubts: Map<string, string>;
-  // offer: the stop card's offer an Accept the risk… was opened on.
-  confirm: { action: string; key: string; offer?: string } | null;
+  // offer: the stop card's offer an Accept the risk… was opened on; approval: the run and commit a push's confirmation shows and sends (push-approval.ts).
+  confirm: { action: string; key: string; offer?: string; approval?: { run: string; commit: string } | null } | null;
   armed: { action: string; key: string } | null;
   remote: boolean;
   ticketAsk: { ticket: string; resolve: (confirmed: boolean) => void } | null;

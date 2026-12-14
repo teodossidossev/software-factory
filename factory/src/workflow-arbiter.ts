@@ -287,8 +287,10 @@ export function checkCandidate(workflow: EffectiveWorkflow, facts: ArbiterFacts,
   }
   if (handler === 'retry') {
     // A workflow agent's sandbox refusal is the user's to retry: its Retry goes the classic route,
-    // which no stock edge carries out for the arbiter.
-    return cause.kind === 'infrastructure' && (cause.code === 'tests_unavailable' || cause.code === 'e2e_unavailable') ? ok : no('Only a check that could not run is retried.');
+    // which no stock edge carries out for the arbiter. A guarded command's or builtin's prelaunch
+    // refusal, proved (gatherFacts), is retried fresh by the guarded Retry.
+    const guarded = cause.kind === 'infrastructure' && 'phase' in cause && cause.phase === 'prelaunch';
+    return cause.kind === 'infrastructure' && (cause.code === 'tests_unavailable' || cause.code === 'e2e_unavailable' || guarded) ? ok : no('Only a check that could not run is retried.');
   }
   return ok;
 }

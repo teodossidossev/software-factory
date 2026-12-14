@@ -16,20 +16,24 @@
 // run's record (tests-<N>.json), the Fix section of a failure and the MR text's ### Checks lines.
 // A run may add bwrap mounts after the hidden paths, a wrapper before the start script, variables to
 // the environment and a reader of the output as it comes (the e2e runner, src/e2e-command.ts);
-// without them every argument, the environment and the record are as above.
+// without them every argument, the environment and the record are as above. A run of a workflow
+// claim carries its guard (src/execution/workflow-command-launch.ts), which runs it in place of the
+// sandbox above. The spawn itself is src/command-sandbox.ts's.
 // This module knows processes, text and the files of the worktree; it knows nothing about jobs.
-import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import { lstat, readdir, readlink, realpath, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { pipeline } from 'node:stream/promises';
+import { spawnCommandSandbox } from './command-sandbox.js';
 import { FactoryError } from './errors.js';
 import { bwrapArgs, type HiddenMount, hiddenMounts, RUNTIME_DIRS, within } from './test-sandbox-args.js';
 
 // The sandbox's arguments (src/test-sandbox-args.ts), exported here too for the callers that import them from this module.
-export { bwrapArgs, type HiddenMount, hiddenMounts, within } from './test-sandbox-args.js';
+export { bwrapArgs, type HiddenMount, hiddenMounts, RUNTIME_DIRS, within } from './test-sandbox-args.js';
+
+export { DEADLINE_CHECK_MS } from './command-sandbox.js';
 
 // The Tests Fix sections a job gets at most: once more records of the job say failed, the job stops
 // (tests_failed).
@@ -47,10 +51,6 @@ export const FIX_TAIL_BYTES = 12 * 1024;
 // What a tests event carries of the output for the Stream: its last 40 lines, at most 4 KiB.
 export const EVENT_TAIL_LINES = 40;
 export const EVENT_TAIL_BYTES = 4 * 1024;
-
-// How often a run compares the clock with its deadline: Node's timers count only the time
-// the machine is awake, so a run the machine slept through ends within this long of the resume.
-export const DEADLINE_CHECK_MS = 1000;
 
 // The longest test_command of workspaces.json.
 export const MAX_TEST_COMMAND_CHARS = 2000;
@@ -103,7 +103,16 @@ export interface TestsRecord {
   // and the proof's tree and source as that result holds them (src/review-results.ts
   // CommandProof). Written after the result, beside the classic fields; kept by an Accept.
   workflow_result?: { attempt: string; tree?: string; source?: CommandSource };
+  // A guarded workflow run's typed stop (GUARDED_COMMAND_STOPS), on an unavailable record only: the
+  // job stops with this code, no Fix and no Accept; absent on every classic record.
+  stop_code?: GuardedCommandStop;
 }
+
+// The typed stops of a guarded workflow command run (src/execution/workflow-command-launch.ts): its
+// sandbox refused or could not start before the command's handshake, a protected path changed
+// during it, or after the handshake the command could not be executed or an e2e port stopped answering.
+export const GUARDED_COMMAND_STOPS = ['sandbox_unavailable', 'sandbox_integrity_changed', 'command_unavailable'] as const;
+export type GuardedCommandStop = (typeof GUARDED_COMMAND_STOPS)[number];
 
 // The original pass a reused record stands for, as its unified result names it: the iteration it
 // ran on and the attempt id of its result.
@@ -150,7 +159,13 @@ export type TestsEvent =
   | { type: 'tests'; run: string; command: string; outcome: TestsOutcome; exit_code: number | null; timed_out: boolean; duration_ms: number; reason?: string; tail: string; tail_truncated?: true };
 
 // The fields of a record a run decides; the command and the times are runTestCommand's.
-type Ending = Pick<TestsRecord, 'exit_code' | 'timed_out' | 'outcome'> & { reason?: string; output?: string; output_truncated?: boolean };
+export type Ending = Pick<TestsRecord, 'exit_code' | 'timed_out' | 'outcome' | 'stop_code'> & { reason?: string; output?: string; output_truncated?: boolean };
+
+// The guarded run of a workflow claim's command (src/execution/workflow-command-launch.ts): it runs
+// the run in place of runTestCommand's classic sandbox and returns its result.
+export interface CommandGuard {
+  run(run: TestRun): Promise<TestsResult>;
+}
 
 // One run of runTestCommand: the command, where, what is hidden, how long, and what cancels it.
 export interface TestRun {
@@ -179,6 +194,8 @@ export interface TestRun {
   extraEnv?: Readonly<Record<string, string>>;
   // Each chunk of the output as it comes, by its stream.
   onOutput?: (chunk: Buffer, stream: 'stdout' | 'stderr') => void;
+  // A workflow claim's guard: it runs the command instead of the classic sandbox (CommandGuard).
+  guard?: CommandGuard;
 }
 
 // The worktree's agent configuration, which the next Claude Code or Codex session in the worktree
@@ -208,10 +225,15 @@ export type Fingerprint = Map<string, string>;
 // The fingerprint of WATCHED_PATHS under cwd (a real path): each path, each entry of a folder below
 // it, every one, a missing path as absent, an unreadable one by its error. A link is its target,
 // followed only into cwd (outside it the sandbox writes nothing that stays). Never throws.
-export async function configFingerprint(cwd: string): Promise<Fingerprint> {
+export function configFingerprint(cwd: string): Promise<Fingerprint> {
+  return pathsFingerprint(cwd, WATCHED_PATHS);
+}
+
+// The fingerprint of the given paths under cwd (each relative to it), as configFingerprint takes it.
+export async function pathsFingerprint(cwd: string, names: readonly string[]): Promise<Fingerprint> {
   const found: Fingerprint = new Map();
   const seen = new Set<string>();
-  for (const name of WATCHED_PATHS) {
+  for (const name of names) {
     await addEntries(cwd, name, found, seen);
   }
   return found;
@@ -439,6 +461,9 @@ export async function runTestCommand(run: TestRun): Promise<TestsResult> {
   if (run.signal.aborted) {
     return { aborted: true };
   }
+  if (run.guard !== undefined) {
+    return run.guard.run(run);
+  }
   // SF_TEST_HEAP_MB of the factory's environment (never the sandbox's: testEnvironment leaves it
   // out); invalid, the run cannot happen. config.js is loaded here, not imported at the top:
   // src/registry.ts, which config.js imports, reads MAX_TEST_COMMAND_CHARS of this module when it loads.
@@ -480,105 +505,76 @@ export async function runTestCommand(run: TestRun): Promise<TestsResult> {
 // of how it ended. A failure (not a timeout) whose output had Node's heap error (HeapWatch, on each
 // stream as it came, before KeptOutput cuts it) says NODE_HEAP_REASON.
 async function sandboxed(run: TestRun, cwd: string, hidden: readonly HiddenMount[], heapMb: number | 'off', limit: { clock: () => number; deadline: number }, finish: (fields: Ending) => TestsResult): Promise<TestsResult> {
-  const output = new KeptOutput(MAX_TESTS_OUTPUT_HEAD_BYTES, MAX_TESTS_OUTPUT_BYTES);
-  const heap = { stdout: new HeapWatch(), stderr: new HeapWatch() };
-  const { NODE_OPTIONS: callers, ...extraEnv } = run.extraEnv ?? {};
-  const options = nodeOptions(callers, heapMb);
-  let stderr = '';
-  let started = false;
-  let timedOut = false;
-  let aborted = false;
-  const ended = await new Promise<{ code: number | null; signal: NodeJS.Signals | null } | { spawnError: Error }>((resolve) => {
-    // Detached: the run's process group is the sandbox's, killed whole. The environment is the
-    // sandbox's, so nothing else of the factory's reaches bwrap or the command.
-    const child = spawn('bwrap', bwrapArgs({ command: run.command, cwd, hidden, mounts: run.mounts, wrapper: run.wrapper }), {
-      cwd, env: { ...testEnvironment(run.env), ...extraEnv, ...(options !== undefined ? { NODE_OPTIONS: options } : {}) }, stdio: ['ignore', 'pipe', 'pipe', 'pipe'], detached: true,
-    });
-    const killGroup = (): void => {
-      if (child.pid === undefined || child.exitCode !== null || child.signalCode !== null) {
-        return;
-      }
-      try {
-        process.kill(-child.pid, 'SIGKILL');
-      } catch { // the group is already gone
-      }
-    };
-    const expire = (): void => {
-      timedOut = true;
-      killGroup();
-    };
-    // The limit by the clock: Node's timers stand still while the machine is suspended, so a
-    // run the machine slept through past its deadline ends within DEADLINE_CHECK_MS of the resume.
-    // A timer of the limit's time left at the spawn stays, for a clock that is set back; a clock set
-    // forward past the deadline ends the run early, as a sleep would (Node has no clock that counts
-    // a suspend).
-    const timer = setTimeout(expire, Math.max(0, limit.deadline - limit.clock()));
-    const check = setInterval(() => {
-      if (limit.clock() >= limit.deadline) {
-        expire();
-      }
-    }, DEADLINE_CHECK_MS);
-    const onAbort = (): void => {
-      aborted = true;
-      killGroup();
-    };
-    run.signal.addEventListener('abort', onAbort, { once: true });
-    // An abort while the sandbox was being prepared fired before the listener.
-    if (run.signal.aborted) {
-      onAbort();
-    }
-    // The runner does not leave a run behind it (--die-with-parent covers a runner that is killed).
-    process.once('exit', killGroup);
-    child.stdout!.on('data', (chunk: Buffer) => {
-      heap.stdout.push(chunk);
-      output.push(chunk);
-      run.onOutput?.(chunk, 'stdout');
-    });
-    child.stderr!.on('data', (chunk: Buffer) => {
-      heap.stderr.push(chunk);
-      output.push(chunk);
-      run.onOutput?.(chunk, 'stderr');
-      if (!started && stderr.length < 4096) {
-        stderr += chunk.toString('utf8');
-      }
-    });
-    (child.stdio[3] as NodeJS.ReadableStream).on('data', () => {
-      started = true;
-    });
-    const done = (value: { code: number | null; signal: NodeJS.Signals | null } | { spawnError: Error }): void => {
-      clearTimeout(timer);
-      clearInterval(check);
-      run.signal.removeEventListener('abort', onAbort);
-      process.off('exit', killGroup);
-      resolve(value);
-    };
-    child.once('error', (error) => done({ spawnError: error }));
-    child.once('close', (code, signal) => done({ code, signal }));
+  const output = new CommandOutput(run.onOutput);
+  // The environment is the sandbox's, so nothing else of the factory's reaches bwrap or the command.
+  const end = await spawnCommandSandbox({
+    args: bwrapArgs({ command: run.command, cwd, hidden, mounts: run.mounts, wrapper: run.wrapper }), cwd, env: runEnvironment(run, heapMb),
+    deadline: limit.deadline, clock: limit.clock, signal: run.signal, onOutput: output.reader,
   });
-  if (aborted) {
+  if (end.aborted) {
     return { aborted: true };
   }
-  const tail = { output: output.text(), output_truncated: output.truncated };
-  if ('spawnError' in ended) {
-    const missing = (ended.spawnError as NodeJS.ErrnoException).code === 'ENOENT';
-    return finish({ exit_code: null, timed_out: false, outcome: 'unavailable', reason: missing ? 'bwrap is not installed' : `bwrap could not be started: ${ended.spawnError.message}`.slice(0, 300), ...tail });
+  const tail = output.tail();
+  if (end.kind === 'spawn_error') {
+    const missing = (end.error as NodeJS.ErrnoException).code === 'ENOENT';
+    return finish({ exit_code: null, timed_out: false, outcome: 'unavailable', reason: missing ? 'bwrap is not installed' : `bwrap could not be started: ${end.error.message}`.slice(0, 300), ...tail });
   }
-  if (timedOut) {
+  if (end.timedOut) {
     return finish({ exit_code: null, timed_out: true, outcome: 'failed', ...tail });
   }
-  if (!started) {
-    const said = sandboxError(cleanOutput(stderr));
-    return finish({ exit_code: ended.code, timed_out: false, outcome: 'unavailable', reason: `the sandbox did not start${said !== undefined ? `: ${said}` : ended.code !== null ? ` (exit ${ended.code})` : ''}`, ...tail });
+  if (!end.started) {
+    const said = sandboxError(cleanOutput(end.earlyStderr));
+    return finish({ exit_code: end.code, timed_out: false, outcome: 'unavailable', reason: `the sandbox did not start${said !== undefined ? `: ${said}` : end.code !== null ? ` (exit ${end.code})` : ''}`, ...tail });
   }
-  if (ended.code === 0) {
-    return finish({ exit_code: 0, timed_out: false, outcome: 'passed', ...tail });
+  return finish({ ...startedEnding(end.code, output.heapFailed()), ...tail });
+}
+
+// How a run whose sandbox started ended by its exit: 0 passed; 126 and 127 unavailable (the command
+// could not be executed, or was not found); any other exit failed, with NODE_HEAP_REASON when the
+// output had Node's heap error.
+export function startedEnding(code: number | null, heapFailed: boolean): Ending {
+  if (code === 0) {
+    return { exit_code: 0, timed_out: false, outcome: 'passed' };
   }
-  if (ended.code !== null && UNAVAILABLE_EXITS.includes(ended.code)) {
-    const reason = ended.code === 127 ? 'the command was not found (exit 127)' : 'the command could not be executed (exit 126)';
-    return finish({ exit_code: ended.code, timed_out: false, outcome: 'unavailable', reason, ...tail });
+  if (code !== null && UNAVAILABLE_EXITS.includes(code)) {
+    return { exit_code: code, timed_out: false, outcome: 'unavailable', reason: unavailableExitReason(code) };
   }
-  const heapFailed = heap.stdout.found || heap.stderr.found;
-  return finish({ exit_code: ended.code, timed_out: false, outcome: 'failed', ...(heapFailed ? { reason: NODE_HEAP_REASON } : {}), ...tail });
+  return { exit_code: code, timed_out: false, outcome: 'failed', ...(heapFailed ? { reason: NODE_HEAP_REASON } : {}) };
+}
+
+// Why exit 126 or 127 could not run the command.
+export const unavailableExitReason = (code: number): string => (code === 127 ? 'the command was not found (exit 127)' : 'the command could not be executed (exit 126)');
+
+// The environment of a run's sandbox: testEnvironment's, the caller's variables, and NODE_OPTIONS with
+// Node's heap capped at heapMb (nodeOptions).
+export function runEnvironment(run: Pick<TestRun, 'env' | 'extraEnv'>, heapMb: number | 'off'): NodeJS.ProcessEnv {
+  const { NODE_OPTIONS: callers, ...extraEnv } = run.extraEnv ?? {};
+  const options = nodeOptions(callers, heapMb);
+  return { ...testEnvironment(run.env), ...extraEnv, ...(options !== undefined ? { NODE_OPTIONS: options } : {}) };
+}
+
+// A run's output as it comes: kept for the record (KeptOutput, its bounds), watched on each stream
+// for Node's heap error (HeapWatch, before KeptOutput cuts it), and handed on to the caller's reader.
+export class CommandOutput {
+  readonly #kept = new KeptOutput(MAX_TESTS_OUTPUT_HEAD_BYTES, MAX_TESTS_OUTPUT_BYTES);
+  readonly #heap = { stdout: new HeapWatch(), stderr: new HeapWatch() };
+  readonly reader: (chunk: Buffer, stream: 'stdout' | 'stderr') => void;
+
+  constructor(onOutput?: (chunk: Buffer, stream: 'stdout' | 'stderr') => void) {
+    this.reader = (chunk, stream) => {
+      this.#heap[stream].push(chunk);
+      this.#kept.push(chunk);
+      onOutput?.(chunk, stream);
+    };
+  }
+
+  heapFailed(): boolean {
+    return this.#heap.stdout.found || this.#heap.stderr.found;
+  }
+
+  tail(): { output: string; output_truncated: boolean } {
+    return { output: this.#kept.text(), output_truncated: this.#kept.truncated };
+  }
 }
 
 // A duration in words: "12 s", "4 min 12 s", "2 min", "1 h 5 min".

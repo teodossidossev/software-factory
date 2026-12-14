@@ -56,7 +56,7 @@ test('bug link: the help line with --reported unbracketed; the count before the 
   assert.equal(usageLine(COMMANDS.bugLink).trimEnd(), `${'  sf bug link <workspace> <ticket-or-mr> <bug-id> --reported <time>'.padEnd(54)}  Link a reported bug to a Task's first landing`);
   assert.equal(usageMessage(COMMANDS.bugLink), 'bug link needs <workspace> <ticket-or-mr> <bug-id> --reported <time>.');
   assert.equal(usageMessage(COMMANDS.queueAdd), 'queue add needs <workspace> <ticket> [--at N].');
-  assert.equal(usageMessage(COMMANDS.approve), 'approve needs <workspace> <ticket> [--as-is].');
+  assert.equal(usageMessage(COMMANDS.approve), 'approve needs <workspace> <ticket> [--as-is] [--commit <oid>].');
   const usage = (argv: string[]): string => {
     try {
       checkArgs(COMMANDS.bugLink, argv);

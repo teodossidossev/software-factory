@@ -136,12 +136,22 @@ the lines under `Not checked:` and the checks of the MR rules. The bar has:
   workspace's host has no token);
 - *Save* (Ctrl+S) and *Reset to factory text* for the MR text.
 
+Every Approve and Create merge request from the dashboard carries the job's run and the full
+prepared commit the page shows. A job on the workflow engine pushes only that commit of that run:
+a push without them, or after the job or its commit changed, is refused with
+`push_approval_required` before anything is sent. This includes a tip you pushed as it is, and
+your own commits on a handed-over branch. Approve that exact commit in the terminal with
+`sf approve --commit <full OID>`; the refusal names the commit. A classic job pushes as before. The
+automatic landing's push is approved by your standing delegation: it sends the run and the
+prepared commit it verified.
+
 **The commands:**
 
 ```sh
 sf approve my-app APP-12            # push the branch prepared at Clean
 sf approve my-app APP-12 --as-is    # push a branch tip you changed by hand
-sf mr create my-app APP-12          # open the merge request (from ready_for_human_review: push first)
+sf approve my-app APP-12 --commit <full commit OID>   # approve the exact commit pushed (a workflow job pushes only with it)
+sf mr create my-app APP-12          # open the merge request (from ready_for_human_review: push first; --commit as sf approve's)
 sf mr status my-app APP-12          # open, merged or closed, mergeable or why not, the checks (finds one you opened yourself)
 sf mr merge my-app APP-12           # merge it through the host's API (a merge commit)
 ```

@@ -148,6 +148,24 @@ refused), and the factory's test command passed in a sandbox without network on 
   factory's own forwarder and bridge, and no other service, socket or host. One e2e
   run at a time runs on the machine (a host-wide lock, which a script takes too with `flock`), so
   two of the factory's runs never use a backend at the same time.
+- **A workflow job's commands run guarded.** On a workflow claim, the test and e2e commands run in
+  the same sandbox with the workflow guard on top, built for the folder the command actually runs
+  in (the worktree, or the detached worktree of a run on the merge): the run keeps its private `/tmp`
+  and gets a private scratch folder at its own path, the settings, the state and the provider homes are hidden wherever a writable folder
+  would show them, and the worktree's workflow files, selected skills, `.git` and agent
+  configuration are read-only. The command writes only its worktree and the e2e artifact folder. A
+  command whose binding maps a credential, names a lock, or declares ports other than exactly the
+  workspace's `e2e_ports` does not start; neither does one on a host without Linux or `bwrap`, one
+  where a watched path is a link (a dangling one too), one whose guard could not be built, or one
+  whose sandbox does not confirm its start, even with `SF_SANDBOX=off`. The stop says only that the
+  sandbox could not start, never a path or a diagnostic. A protected file that changed by the run's
+  end, also after a cancellation, stops the job for you. A Move's test after its rebase keeps the
+  classic sandbox. Its builtin steps (Clean, the evidence check, the commit and the hand-over) run
+  only as registered handlers with the capabilities they declare and checked inputs; a refused one
+  stops the job before it is entered. A push sends only the exact commit of the run you approved in
+  the request (the dashboard sends what its page showed; `sf approve --commit`), or, for the
+  automatic landing, the commit it verified under your standing delegation; anything else is
+  refused before the send (`push_approval_required`).
 - **Dashboard screenshots are taken offline.** In the factory's own workspace, a change of the
   dashboard is compiled and drawn before its MR text is written. The data side is the change's
   own: its fixture module (`factory/src/dashboard-fixtures.ts` of the worktree, with the pages, their

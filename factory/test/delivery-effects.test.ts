@@ -8,7 +8,7 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { mkdir, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { test } from 'node:test';
+import { after, test } from 'node:test';
 import type { Config } from '../src/config.js';
 import { FactoryError } from '../src/errors.js';
 import { Execution } from '../src/execution.js';
@@ -26,6 +26,10 @@ import { deliveryResultRef, jobReviewResults, readDeliveryResult, recordDelivery
 import { ATTEMPT_ID, attemptId, DELIVERY_STEPS, type DeliveryResult, deliveryResult, parseResult } from '../src/review-results.js';
 import { enqueue, lockPath, runnerLauncher } from '../src/runner.js';
 import { CHECKPOINT_FILE } from '../src/workflow-checkpoint-schema.js';
+import { workflowSnapshotDigest, type WorkflowSnapshotV1, writeWorkflowSnapshot } from '../src/workflow-snapshot.js';
+import { buildWorkflow } from '../src/workflow.js';
+import { checkpointStore, type WorkflowPorts } from '../src/execution/workflow-dispatch-recovery.js';
+import { runLiveBuiltin } from '../src/execution/workflow-builtin-guards.js';
 import { startFakeForge } from './support/fake-forge.js';
 import { type Env, FAKE, git, newEnv, newRepo, processEnv, temp } from './support/harness.js';
 
@@ -382,6 +386,120 @@ test('push: approve and combined create record nothing for each refusal before t
   const sent = await approve();
   assert.equal((sent as { state: string }).state, 'pushed');
   assert.deepEqual((await pushes(w.jobs)).map((result) => [result.attempt, result.status, result.reason, result.iteration]), [[attempt.id, 'pass', null, 1]]);
+});
+
+test('push of a workflow claim: approve and combined create without the request\'s approval, or with a stale run or commit, are refused under the lock before any send (push_approval_required); the exact run and commit push it; a tip as it is needs its own commit', async () => {
+  // On a host the factory opens merge requests on, so the combined create gets as far as its push.
+  const fake = await startFakeForge('github', 'acme/app');
+  after(() => fake.close());
+  const w = await world('delivery-push-approval', { engine: 'workflow' } as Partial<Job>, { githubToken: TOKEN, githubApi: fake.url });
+  git(w.repo, 'remote', 'set-url', 'origin', 'https://github.com/acme/app.git');
+  git(w.repo, 'remote', 'set-url', '--push', 'origin', w.origin);
+  // The job's frozen workflow (no push step of its own: the push goes the classic way, its approval checked).
+  const template = { schema_version: 1, id: 'mini', limits: { iterations: null, cost_usd: null, codex_tokens: null }, bindings: { executors: { claude: { kind: 'agent', handler: 'claude' } }, actions: { think: { executor: 'claude', handler: 'think' } } }, flow: { id: 'root', kind: 'sequential', children: [{ id: 'a', executor: 'claude', action: 'think' }] } };
+  const payload: WorkflowSnapshotV1 = { schema_version: 1, template_id: 'mini', workflow: buildWorkflow('mini', JSON.stringify(template)).workflow, required_check_ids: [], floor_gaps: [], command_fingerprints: {} };
+  await writeWorkflowSnapshot(w.jobs.dir('app', 'T-1'), Buffer.from(`${JSON.stringify({ digest: workflowSnapshotDigest(payload), payload }, null, 2)}\n`));
+  // Its checkpoint (the run's recovery data), written as its runner writes it.
+  const taken = await tryLock(lockPath(w.jobs.dir('app', 'T-1')));
+  assert.ok('held' in taken);
+  try {
+    const store = await checkpointStore({ store: { jobs: w.jobs }, settings: { config: w.config } } as unknown as WorkflowPorts, w.job);
+    await store.initialize({ stepId: 'a', attempt: null, iterations: 1, edgeUses: {} }, { facts: {}, results: {}, usage: { claude_usd: { total: 0, complete: true }, codex_tokens: { total: 0, complete: true } }, now: 0, edgeCapSettings: {} });
+  } finally {
+    await taken.held.release();
+  }
+  const attempt = openAttempt();
+  const run = w.job.created_at;
+  const cases: Array<[string, { run: string; oid: string } | undefined]> = [
+    ['none', undefined], ['a stale run', { run: '2026-11-05T10:00:00.000Z', oid: w.prepared }], ['a stale commit', { run, oid: w.target }],
+  ];
+  for (const [name, approval] of cases) {
+    assert.equal(await refusal(pushEffect(w.mr, w.job, { kind: 'approve', asIs: false }, attempt, approval)), 'push_approval_required', `approve: ${name}`);
+    assert.equal(await refusal(w.mr.createMergeRequest('app', 'T-1', undefined, undefined, approval)), 'push_approval_required', `create: ${name}`);
+  }
+  // A tip edited by hand, pushed as it is, approved for the prepared commit: refused; the tip itself: allowed past the check.
+  await writeFile(join(w.worktree, 'extra.txt'), 'extra\n');
+  git(w.worktree, 'add', 'extra.txt');
+  git(w.worktree, 'commit', '-q', '-m', 'by hand');
+  const tip = git(w.worktree, 'rev-parse', 'HEAD').trim();
+  assert.equal(await refusal(w.mr.approve('app', 'T-1', true, undefined, { run, oid: w.prepared })), 'push_approval_required', 'as-is with the prepared commit');
+  git(w.worktree, 'reset', '-q', '--hard', w.prepared);
+  assert.deepEqual(await pushes(w.jobs), [], 'nothing sent, nothing recorded');
+  assert.equal(git(w.origin, 'branch', '--list', BRANCH), '');
+  assert.notEqual(tip, w.prepared);
+  // The run and the exact commit: pushed.
+  const sent = await pushEffect(w.mr, w.job, { kind: 'approve', asIs: false }, attempt, { run, oid: w.prepared });
+  assert.equal(sent.state, 'pushed');
+});
+
+test('push of a workflow claim whose workflow binds a push builtin, held at that step: no approval, a stale run or a stale commit is push_approval_required under the lock before any send, never builtin_unavailable; the exact run and commit push it', async () => {
+  const fake = await startFakeForge('github', 'acme/app');
+  after(() => fake.close());
+  const w = await world('delivery-push-builtin-approval', { engine: 'workflow' } as Partial<Job>, { githubToken: TOKEN, githubApi: fake.url });
+  git(w.repo, 'remote', 'set-url', 'origin', 'https://github.com/acme/app.git');
+  git(w.repo, 'remote', 'set-url', '--push', 'origin', w.origin);
+  // The job's frozen workflow: a push step run by the builtin push handler, the cursor on it.
+  const template = {
+    schema_version: 1, id: 'pusher', limits: { iterations: null, cost_usd: null, codex_tokens: null },
+    bindings: { executors: { claude: { kind: 'agent', handler: 'claude' }, builtin: { kind: 'builtin', handler: 'builtin' } }, actions: { think: { executor: 'claude', handler: 'think' }, push: { executor: 'builtin', handler: 'push' } } },
+    flow: { id: 'root', kind: 'sequential', children: [{ id: 'a', executor: 'claude', action: 'think' }, { id: 'p', executor: 'builtin', action: 'push' }] },
+  };
+  const payload: WorkflowSnapshotV1 = { schema_version: 1, template_id: 'pusher', workflow: buildWorkflow('pusher', JSON.stringify(template)).workflow, required_check_ids: [], floor_gaps: [], command_fingerprints: {} };
+  await writeWorkflowSnapshot(w.jobs.dir('app', 'T-1'), Buffer.from(`${JSON.stringify({ digest: workflowSnapshotDigest(payload), payload }, null, 2)}\n`));
+  const taken = await tryLock(lockPath(w.jobs.dir('app', 'T-1')));
+  assert.ok('held' in taken);
+  try {
+    const store = await checkpointStore({ store: { jobs: w.jobs }, settings: { config: w.config } } as unknown as WorkflowPorts, w.job);
+    await store.initialize({ stepId: 'p', attempt: null, iterations: 1, edgeUses: {} }, { facts: {}, results: {}, usage: { claude_usd: { total: 0, complete: true }, codex_tokens: { total: 0, complete: true } }, now: 0, edgeCapSettings: {} });
+  } finally {
+    await taken.held.release();
+  }
+  const attempt = openAttempt();
+  const run = w.job.created_at;
+  // The push is the workflow's guarded builtin here, not the classic way: unbound, it is refused.
+  const ports = { store: { jobs: w.jobs }, settings: { config: w.config } } as unknown as WorkflowPorts;
+  const unbound = await runLiveBuiltin(ports, w.job, 'push', {}, { request: { kind: 'approve', asIs: false }, attempt, approval: { run, oid: w.prepared } });
+  assert.deepEqual(unbound.kind === 'refused' ? unbound.refusal.reason : unbound.kind, 'capability_missing');
+  const cases: Array<[string, { run: string; oid: string } | undefined]> = [
+    ['none', undefined], ['a stale run', { run: '2026-11-05T10:00:00.000Z', oid: w.prepared }], ['a stale commit', { run, oid: w.target }],
+    // The 12-digit prefix the page shows, and the commit in upper case: never the commit sent.
+    ['a short commit', { run, oid: w.prepared.slice(0, 12) }], ['an uppercase commit', { run, oid: w.prepared.toUpperCase() }],
+  ];
+  for (const [name, approval] of cases) {
+    assert.equal(await refusal(pushEffect(w.mr, w.job, { kind: 'approve', asIs: false }, attempt, approval)), 'push_approval_required', `approve: ${name}`);
+    assert.equal(await refusal(w.mr.approve('app', 'T-1', false, undefined, approval)), 'push_approval_required', `sf approve: ${name}`);
+    assert.equal(await refusal(w.mr.approve('app', 'T-1', true, undefined, approval)), 'push_approval_required', `sf approve --as-is: ${name}`);
+    assert.equal(await refusal(w.mr.createMergeRequest('app', 'T-1', undefined, undefined, approval)), 'push_approval_required', `create: ${name}`);
+  }
+  // The refusal names the commit the push would send: the prepared one, or for a push as it is the branch's
+  // tip (here a commit made by hand), compared before the push builtin: a stale full OID is refused too.
+  await writeFile(join(w.worktree, 'extra.txt'), 'extra\n');
+  git(w.worktree, 'add', 'extra.txt');
+  git(w.worktree, 'commit', '-q', '-m', 'by hand');
+  const tip = git(w.worktree, 'rev-parse', 'HEAD').trim();
+  // The Merge request screen is told the commit a push as it is would send (the tip), to show and approve it.
+  assert.equal((await w.mr.mergeRequestView('app', 'T-1'))?.push_commit, tip);
+  const named = async (asIs: boolean, approval?: { run: string; oid: string }): Promise<string> => w.mr.approve('app', 'T-1', asIs, undefined, approval).then(() => '', (error: Error) => error.message);
+  assert.match(await named(false), new RegExp(`sf approve --commit ${w.prepared}\\)`));
+  assert.match(await named(true), new RegExp(`sf approve --commit ${tip}\\)`));
+  assert.match(await named(true, { run, oid: w.prepared }), new RegExp(`it would send ${tip} `), 'a push as it is approved for the prepared commit');
+  // With recovery data that does not verify the push builtin would refuse (builtin_unavailable): a stale
+  // full OID is still push_approval_required, the exact tip gets as far as the builtin's refusal.
+  const snapshotFile = join(w.jobs.dir('app', 'T-1'), 'workflow.snapshot.json');
+  const kept = await readFile(snapshotFile);
+  await writeFile(snapshotFile, '{}\n');
+  assert.equal(await refusal(w.mr.approve('app', 'T-1', true, undefined, { run, oid: w.prepared })), 'push_approval_required', 'stale OID, builtin refusing');
+  assert.equal(await refusal(w.mr.createMergeRequest('app', 'T-1', undefined, undefined, { run, oid: w.target })), 'push_approval_required', 'stale OID on create, builtin refusing');
+  assert.equal(await refusal(w.mr.approve('app', 'T-1', true, undefined, { run, oid: tip })), 'builtin_unavailable', 'the exact tip reaches the builtin');
+  await writeFile(snapshotFile, kept);
+  git(w.worktree, 'reset', '-q', '--hard', w.prepared);
+  assert.deepEqual(await pushes(w.jobs), [], 'nothing sent, nothing recorded');
+  assert.equal(git(w.origin, 'branch', '--list', BRANCH), '');
+  assert.equal((await w.jobs.read('app', 'T-1'))?.state, w.job.state, 'the job unchanged');
+  // The run and the exact commit: pushed through the push builtin.
+  const sent = await pushEffect(w.mr, w.job, { kind: 'approve', asIs: false }, attempt, { run, oid: w.prepared });
+  assert.equal(sent.state, 'pushed');
+  assert.notEqual(git(w.origin, 'branch', '--list', BRANCH), '');
 });
 
 test('push: on approve and on combined create alike, the builds-on, origin, state, branch, MR text, guard, continuation and host-changed refusals record nothing', async () => {

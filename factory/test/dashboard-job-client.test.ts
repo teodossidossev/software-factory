@@ -153,6 +153,18 @@ test('job client: the header for each state: the state in a word beside its dot 
   assert.deepEqual(facts(page).slice(0, 3), ['Working', 'Round 2, since 12:20', 'Ready around 12:40']);
 });
 
+test('job client: a workflow command\'s sandbox refusal at stored iteration 2 shows round 2 (no session stopped); a workflow agent\'s shows round 3 (its turn was under way)', async () => {
+  const command = job('needs_human', { iteration: 2, error: { code: 'sandbox_unavailable', message: 'The workflow command sandbox could not start.' } });
+  const agent = job('needs_human', { iteration: 2, error: { code: 'sandbox_unavailable', message: 'The workflow agent sandbox could not start: bubblewrap (bwrap) is not installed.' } });
+  assert.equal((command as { stop_code?: unknown }).stop_code, 'workflow_sandbox_unavailable');
+  assert.equal((agent as { stop_code?: unknown }).stop_code, 'sandbox_unavailable');
+  const page = await openJob(detail(command));
+  assert.deepEqual(facts(page).slice(0, 2), ['Waiting for you', 'Round 2, since 12:05']);
+  page.streams.at(-1)!.emit('jobs', { jobs: [agent] });
+  await show(page, detail(agent));
+  assert.deepEqual(facts(page).slice(0, 2), ['Waiting for you', 'Round 3, since 12:05']);
+});
+
 // The detail's steps_facts (src/dashboard-payloads.ts stepsFacts), with a test's changes.
 const stepsFacts = (extra: Record<string, unknown> = {}) => ({
   gate_level: 'full', enabled: { claude_review: true, codex_gate: true, tests: true, e2e: false, mr_text: true }, active: [], checks: { tests: null, e2e: null },

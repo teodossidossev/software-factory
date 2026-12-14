@@ -73,12 +73,18 @@ const SETTLE_BODY = z.union([
 // need it equal to the job's ticket on the remote port; the local port ignores it. Archive and
 // Merged — archive accept and ignore it on both ports (an older page may still send the ticket).
 const CONFIRM = { confirm: z.string().optional() };
+// A push's approval as the page sends it: the job's run (its created_at) and the full commit it showed.
+const APPROVED = { run: z.string().min(1).optional(), commit: z.string().regex(/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/u).optional() };
+// The approval of a request's body: its run and commit, both or none (a half is no approval).
+const approvedOf = (body: { run?: string | undefined; commit?: string | undefined }): { run: string; commit: string } | undefined =>
+  (body.run !== undefined && body.commit !== undefined ? { run: body.run, commit: body.commit } : undefined);
 
 export const POST_ROUTES = {
-  // The push of the prepared branch (sf approve).
+  // The push of the prepared branch (sf approve), with the run and the full commit the page showed: a
+  // workflow claim pushes only the commit approved for its run (APPROVED).
   approve: job({
-    shape: '{"as_is"?: boolean, "confirm"?: string}', body: z.strictObject({ as_is: z.boolean().optional(), ...CONFIRM }), confirm: true, command: 'approve',
-    call: (actions, _queue, [w, t], body) => actions.approve(w, t, body.as_is === true),
+    shape: '{"as_is"?: boolean, "run"?: string, "commit"?: string, "confirm"?: string}', body: z.strictObject({ as_is: z.boolean().optional(), ...APPROVED, ...CONFIRM }), confirm: true, command: 'approve',
+    call: (actions, _queue, [w, t], body) => actions.approve(w, t, body.as_is === true, approvedOf(body)),
   }),
   abort: job({
     shape: '{"discard"?: boolean}', body: z.strictObject({ discard: z.boolean().optional() }), command: 'abort',
@@ -136,8 +142,8 @@ export const POST_ROUTES = {
   // sf mr create, merge and status. The Execution announces an opened or merged merge
   // request to every page; a state the status found changed on the host reaches them here.
   'mr-create': job({
-    shape: '{"confirm"?: string}', body: z.strictObject(CONFIRM), confirm: true, command: 'mr-create',
-    call: (actions, _queue, [w, t]) => actions.createMergeRequest(w, t),
+    shape: '{"run"?: string, "commit"?: string, "confirm"?: string}', body: z.strictObject({ ...APPROVED, ...CONFIRM }), confirm: true, command: 'mr-create',
+    call: (actions, _queue, [w, t], body) => actions.createMergeRequest(w, t, approvedOf(body)),
   }),
   'mr-merge': job({
     shape: '{"confirm"?: string}', body: z.strictObject(CONFIRM), confirm: true, command: 'mr-merge',

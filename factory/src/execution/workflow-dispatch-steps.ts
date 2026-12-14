@@ -69,7 +69,7 @@ import { type DeliveryAttempt } from './delivery-effects.js';
 import { gateSkipped } from './shared.js';
 import { type ClassicPair, jobEngine, runEngine, workflowStop } from './workflow-dispatch.js';
 import { contextOf, pinClassic, RECOVERY_INVALID, stopInvalidRecovery, validateRecovery, type WorkflowPorts } from './workflow-dispatch-recovery.js';
-import { carryProvedChecks, checkCommandEvidence, readCommandCheck } from './workflow-command-adapters.js';
+import { carryProvedChecks, readCommandCheck } from './workflow-command-adapters.js'; import { guardedEvidence } from './workflow-builtin-guards.js';
 import { discoverResult, journalPublishes, reconcileAtGate, roundJoin, stepHandler } from './workflow-dispatch-adapters.js';
 import { decisionRequestFor } from './workflow-decisions.js';
 import { ownedImplementerSession } from '../agent-scratch.js';
@@ -710,7 +710,7 @@ export class WorkflowSteps {
   // The frozen quality floor before the commit: each required check (the snapshot's tests and e2e)
   // met by a pass of its own run, a pass reused on the same tree and command, or the user's Accept over
   // a proved failure (readCommandCheck), and each citing a readable evidence file of its own
-  // (checkCommandEvidence); needs_human otherwise, with what is missing.
+  // (checkCommandEvidence, as the guarded evidence builtin: guardedEvidence); needs_human otherwise, with what is missing or the builtin's refusal.
   async #evidence(job: Job, workflow: EffectiveWorkflow): Promise<StepOutcome & { classic?: ClassicPair }> {
     const { jobs } = this.#ports.store;
     const recovery = await validateRecovery(this.#ports, job);
@@ -722,13 +722,13 @@ export class WorkflowSteps {
       return readCommandCheck(jobs, job, kind, tree, kind === 'e2e' ? workspace?.e2eCommand : workspace?.testCommand, 'bypass');
     }));
     const unmet = checks.map((check, index) => (check.floorEligible ? undefined : `${required[index]}: ${check.reason ?? check.disposition}`)).filter((each) => each !== undefined);
-    const evidence = unmet.length === 0 && checks.length > 0 ? await checkCommandEvidence(jobs, job, checks) : undefined;
+    const evidence = unmet.length === 0 && checks.length > 0 ? await guardedEvidence(this.#ports, job, checks) : undefined; // the guarded evidence builtin
     if (unmet.length > 0 || (evidence !== undefined && evidence.status !== 'pass')) {
       // Each required check without readable evidence of its own is named (an empty test log counts
       // for the tests, never for the e2e specs).
       const gaps = evidence?.status === 'needs_human' ? evidence.missing.map((index) => `${required[index]}: no readable evidence`) : [];
       const missing = unmet.length > 0 ? unmet.join('; ') : gaps.length > 0 ? gaps.join('; ') : 'no readable evidence';
-      return { status: 'needs_human', classic: { code: 'workflow_floor_unmet', message: `The quality floor is not met before the commit (${missing}). Run the checks again with sf retry, or tell the Implementer what to do.` } };
+      return { status: 'needs_human', classic: evidence?.status === 'refused' ? evidence.classic : { code: 'workflow_floor_unmet', message: `The quality floor is not met before the commit (${missing}). Run the checks again with sf retry, or tell the Implementer what to do.` } };
     }
     return { status: 'pass' };
   }

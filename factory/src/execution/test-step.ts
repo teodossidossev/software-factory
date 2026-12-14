@@ -29,6 +29,9 @@ import { type TestLane, takeTestLane } from '../test-lane.js';
 import { OutputTail } from '../result-evidence.js';
 import { attachCommandResult, type CommandRun, recordCommandRun, worktreeProofTree } from './test-result-hooks.js';
 import { reusedSource } from './workflow-command-adapters.js';
+import { commandGuardFor, type GuardedCommand, launchRefusal } from './workflow-command-launch.js';
+import type { WorkflowPorts } from './workflow-dispatch-recovery.js';
+import { guardedHold, guardedStopMessage } from './workflow-guarded-decisions.js';
 import type { JobStorePort, LivePort, LockPort, RunnerPort, SettingsPort, StopPort } from './ports.js';
 import { TESTS_RUNNER, testsEvent } from './events.js';
 import type { FixOptions, RunningReview } from './shared.js';
@@ -40,6 +43,8 @@ export interface TestsContext {
   passed: (job: Job, workspace: Workspace) => void | Promise<void>;
   // The test run takes over no earlier pass on its tree (a workflow Retry: only its own run earns credit).
   fresh?: boolean;
+  // The run stays in the classic sandbox on every engine (a Move's test after its rebase).
+  classic?: boolean;
 }
 
 // What TestStep uses: MrPart's ports, and the Tests Fix (TurnsPart's fix, reached late).
@@ -186,20 +191,29 @@ export class TestStep {
     let queued: Promise<void> | undefined;
     // Where the command runs and its output, for the run's shadow result (#tested).
     const shadow: CommandRun = { cwd: job.worktree ?? '' };
-    signal.addEventListener('abort', () => (queued = locks.locked(async () => this.#tested(job, running, run, await end, context, shadow))), { once: true });
+    // (guard is read once end settles, after it is set below.)
+    signal.addEventListener('abort', () => (queued = locks.locked(async () => this.#tested(job, running, run, await end, context, shadow, guard))), { once: true });
     let place: RunPlace | undefined;
     // The tree the run sees, when known (#tree).
     let tree: string | undefined;
     // Whether the run got as far as the command (its record is runTestCommand's) or took over an
     // earlier pass.
     let reached = false;
+    // A workflow claim's guarded launch (src/execution/workflow-command-launch.ts), selected by the
+    // frozen claim (a Move's test stays classic); its prelaunch refusal comes before any reuse, lane or spawn.
+    const guard = context.classic === true ? undefined : await commandGuardFor(this.#workflowPorts(), job, 'tests');
+    const refused = guard !== undefined && launchRefusal(guard.launch) !== undefined;
     try {
-      place = await this.#place(job, workspace, run, signal);
+      // A refused launch builds no merge either: it runs nothing.
+      place = refused ? { kind: 'run', cwd: job.worktree! } : await this.#place(job, workspace, run, signal);
       if (place.kind === 'aborted') {
         result = { aborted: true };
       } else if (place.kind === 'left') {
         // A worktree of the merge that may still be there: no command runs, the job stops.
         result = unavailableResult(command, run, `${place.reason}; the test command did not run`);
+      } else if (refused) {
+        shadow.cwd = place.cwd;
+        result = await guard!.run({ command, cwd: place.cwd, hidden: [], timeoutMs: 0, signal });
       } else {
         shadow.cwd = place.cwd;
         tree = await this.#tree(job, place, signal);
@@ -224,7 +238,7 @@ export class TestStep {
           const denials = await pathDenials({ session: 'job', workspace: job.workspace, checkout: workspace.workCheckout, worktree: place.cwd, stateDir: settings.config.stateDir, worktreeRoot: settings.config.worktreeRoot });
           // On the worktree the proof's tree is captured in the lane, before the command's clock.
           const capture = place.merge === undefined ? () => worktreeProofTree(locks, job, tree) : undefined;
-          result = await this.#inLane(job, command, run, denials.sandbox.denyRead, place.cwd, signal, shadow, capture);
+          result = await this.#inLane(job, command, run, denials.sandbox.denyRead, place.cwd, signal, shadow, capture, guard);
           reached = true;
         }
       }
@@ -243,7 +257,8 @@ export class TestStep {
       const left = await removeCheckWorktree(place.merge.options, place.merge.path);
       if (!result.aborted && left !== undefined) {
         // A reuse is not applied either: the record is no longer one.
-        const { reused, ...record } = result.record;
+        // A guarded run's typed stop goes too: the classic stop of the left worktree is the job's.
+        const { reused, stop_code: guardedStop, ...record } = result.record;
         const ran = `${record.outcome}${reused !== undefined ? ' without a run' : ''}${record.reason !== undefined ? `: ${record.reason}` : ''}`;
         result = { aborted: false, record: { ...record, outcome: 'unavailable', reason: `${left}; the run (${ran}) is not applied` } };
       } else if (reached && !result.aborted) {
@@ -257,7 +272,13 @@ export class TestStep {
       result = { aborted: false, record: { ...result.record, tree } };
     }
     ended(result);
-    await (queued ?? locks.locked(() => this.#tested(job, running, run, result, context, shadow)));
+    await (queued ?? locks.locked(() => this.#tested(job, running, run, result, context, shadow, guard)));
+  }
+
+  // The ports of the workflow's side the guarded launch and its holds read.
+  #workflowPorts(): WorkflowPorts {
+    const { store, locks, settings } = this.#ports;
+    return { store, locks, settings };
   }
 
   // Where the run goes. On the merge when the workspace has test_merged (as the registry holds it
@@ -349,7 +370,8 @@ export class TestStep {
   // (the merge's worktree or the job's), whose record and SF_TEST_TIMEOUT_MS start at the grant,
   // its output also kept in shadow.output, and the lane let go however the run ends. capture (a run
   // on the worktree): the proof's tree, taken once the lane is held, before the grant's clock.
-  async #inLane(job: Job, command: string, run: string, hidden: readonly string[], cwd: string, signal: AbortSignal, shadow: CommandRun, capture?: () => Promise<string | undefined>): Promise<TestsResult> {
+  // guard: a workflow claim's guarded launch, which runs the command (runTestCommand's guard).
+  async #inLane(job: Job, command: string, run: string, hidden: readonly string[], cwd: string, signal: AbortSignal, shadow: CommandRun, capture?: () => Promise<string | undefined>, guard?: GuardedCommand): Promise<TestsResult> {
     const { config } = this.#ports.settings;
     const { workspace: name, ticket, iteration } = job;
     let lane: TestLane | undefined;
@@ -390,7 +412,7 @@ export class TestStep {
       await this.#store.jobs.appendEvent(name, ticket, { ts: new Date(granted).toISOString(), iteration, type: 'tests_started', run, command });
       const output = new OutputTail();
       shadow.output = output;
-      return await runTestCommand({ command, cwd, hidden, timeoutMs: config.testTimeoutMs ?? DEFAULT_TEST_TIMEOUT_MS, since: granted, signal, onOutput: (chunk) => output.push(chunk) });
+      return await runTestCommand({ command, cwd, hidden, timeoutMs: config.testTimeoutMs ?? DEFAULT_TEST_TIMEOUT_MS, since: granted, signal, onOutput: (chunk) => output.push(chunk), ...(guard !== undefined ? { guard } : {}) });
     } finally {
       await lane?.release();
     }
@@ -404,14 +426,20 @@ export class TestStep {
   // The run's shadow result (shadow: where it ran, its output, its proof) goes between the record and
   // the event: published, then attached to the record by a second write (attachCommandResult); a
   // result or an attachment that fails is logged, and the classic outcome goes on.
-  async #tested(job: Job, running: RunningReview, run: string, result: TestsResult, context: TestsContext, shadow: CommandRun): Promise<void> {
+  // A guarded run's typed stop (record.stop_code) is published through its hold (guardedHold): no
+  // gate, no Fix, no failure counted; a guarded run cancelled after a protected path changed stops
+  // its attempt as sandbox_integrity_changed.
+  async #tested(job: Job, running: RunningReview, run: string, result: TestsResult, context: TestsContext, shadow: CommandRun, guard?: GuardedCommand): Promise<void> {
     const { sessions, settings, fix } = this.#ports;
     const { workspace: name, ticket, iteration } = job;
     const key = `${name}/${ticket}`;
     const latest = result.aborted && result.changed !== undefined ? await this.#store.jobs.read(name, ticket) : undefined;
-    if (latest?.created_at === job.created_at && latest.state === 'preparing_mr' && result.aborted) {
+    // Only while the cancelled run still owns the step: the same run and iteration, no other run in its slot.
+    const owned = latest?.created_at === job.created_at && latest.iteration === iteration && (sessions.reviews.get(key) ?? running) === running;
+    if (owned && latest?.state === 'preparing_mr' && result.aborted) {
+      const error = guard === undefined ? { code: TESTS_FAILED, message: `an aborted test run changed ${result.changed}` } : { code: 'sandbox_integrity_changed', message: guardedStopMessage('sandbox_integrity_changed') };
       // from: preparing_mr (the test step)
-      await this.#store.transition({ ...latest, mr_attempts: context.attempts }, 'needs_human', 'tests', { code: TESTS_FAILED, message: `an aborted test run changed ${result.changed}` });
+      await this.#store.transition({ ...latest, mr_attempts: context.attempts }, 'needs_human', 'tests', error);
     }
     if (sessions.reviews.get(key) !== running || running.controller.signal.aborted || result.aborted) {
       return;
@@ -434,6 +462,13 @@ export class TestStep {
       await this.#store.jobs.appendEvent(name, ticket, record.outcome === 'passed' && reused !== undefined && tree !== undefined
         ? { ts: now(), iteration, type: 'tests_reused', run, command: record.command, tree, reused }
         : testsEvent(iteration, run, record));
+      if (record.stop_code !== undefined) {
+        // A refusal that proves no request (stale to the checkpoint) still stops the job, at its native stop: the step never hangs.
+        const held = (await guardedHold(this.#workflowPorts(), back, record.stop_code, guard?.refusal, record.reason)) ?? { code: record.stop_code, message: guardedStopMessage(record.stop_code, record.reason) };
+        // from: preparing_mr (the test step)
+        await this.#store.transition(back, 'needs_human', 'tests', held, undefined, { results: [`tests-${iteration}.json`] });
+        return;
+      }
       const failed = record.outcome === 'failed' ? await this.#store.jobs.failedTests(name, ticket) : 0;
       // A workflow job's gate (workflow-dispatch-steps.ts): the tests' child settled; false: it stopped the job.
       const classic = record.outcome === 'unavailable' ? { code: TESTS_UNAVAILABLE, message: unavailableMessage(record, iteration) }

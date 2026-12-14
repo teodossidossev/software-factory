@@ -25,6 +25,9 @@ import type { RunningReview } from './shared.js';
 import { OutputTail } from '../result-evidence.js';
 import { attachCommandResult, type CommandRun, recordCommandRun, worktreeProofTree } from './test-result-hooks.js';
 import type { TestsContext, TestStepPorts } from './test-step.js';
+import { commandGuardFor, type GuardedCommand, launchRefusal } from './workflow-command-launch.js';
+import type { WorkflowPorts } from './workflow-dispatch-recovery.js';
+import { guardedHold, guardedStopMessage } from './workflow-guarded-decisions.js';
 
 // What E2eStep uses: the test step's ports.
 export type E2eStepPorts = TestStepPorts;
@@ -124,11 +127,14 @@ export class E2eStep {
     // result (#tested).
     const output = new OutputTail();
     const shadow: CommandRun = { cwd: job.worktree ?? '', output };
-    running.controller.signal.addEventListener('abort', () => (queued = locks.locked(async () => this.#tested(job, running, run, await end, context, shadow))), { once: true });
+    // (guard is read once end settles, after it is set below.)
+    running.controller.signal.addEventListener('abort', () => (queued = locks.locked(async () => this.#tested(job, running, run, await end, context, shadow, guard))), { once: true });
     const progress = this.#progress(job, run);
+    // A workflow claim's guarded launch (src/execution/workflow-command-launch.ts), with the runner's resolved e2e_ports.
+    const guard = await commandGuardFor(this.#workflowPorts(), job, 'e2e', settings.ports);
     let result: E2eResult;
     try {
-      result = await this.#locked(job, workspace, settings, running.controller.signal, run, shadow, progress.reader);
+      result = await this.#locked(job, workspace, settings, running.controller.signal, run, shadow, progress.reader, guard);
     } catch (error) {
       // Not one of the reasons #locked gives (an event that could not be written): no run.
       result = this.#unavailable(settings, run, `the e2e run could not be prepared: ${errorMessage(error)}`);
@@ -136,7 +142,13 @@ export class E2eStep {
     // The progress events the run queued go before its end's.
     await progress.appended();
     ended(result);
-    await (queued ?? locks.locked(() => this.#tested(job, running, run, result, context, shadow)));
+    await (queued ?? locks.locked(() => this.#tested(job, running, run, result, context, shadow, guard)));
+  }
+
+  // The ports of the workflow's side the guarded launch and its holds read.
+  #workflowPorts(): WorkflowPorts {
+    const { store, locks, settings } = this.#ports;
+    return { store, locks, settings };
   }
 
   // The run's Cypress progress (src/cypress-progress.ts): each new spec header of its output an
@@ -160,9 +172,15 @@ export class E2eStep {
   // is held: the iteration's commit_tree, while the job's base_commit is the meta's, must agree with
   // it). A run that cannot happen is unavailable with its reason; the signal's abort, during the
   // wait for the lock too, is aborted.
-  async #locked(job: Job, workspace: Workspace, settings: E2eRunSettings, signal: AbortSignal, run: string, shadow: CommandRun, progress: CypressProgress): Promise<E2eResult> {
+  // guard: a workflow claim's guarded launch; its prelaunch refusal comes before the inputs, the
+  // lock and the probes, and its run is handed to runE2eCommand.
+  async #locked(job: Job, workspace: Workspace, settings: E2eRunSettings, signal: AbortSignal, run: string, shadow: CommandRun, progress: CypressProgress, guard?: GuardedCommand): Promise<E2eResult> {
     const { config } = this.#ports.settings;
     const { workspace: name, ticket, iteration } = job;
+    if (guard !== undefined && launchRefusal(guard.launch) !== undefined) {
+      const refused = await guard.run({ command: settings.command, cwd: job.worktree!, hidden: [], timeoutMs: 0, signal });
+      return refused.aborted ? refused : { aborted: false, record: { ...refused.record, ports: [...settings.ports], failed_tests: [] } };
+    }
     let meta: IterationMeta;
     try {
       meta = await this.#store.jobs.readMeta(name, ticket, iteration);
@@ -220,7 +238,7 @@ export class E2eStep {
             console.error(`${name}/${ticket}: the e2e output could not be read for its progress: ${errorMessage(error)}`);
           }
         },
-        onArtifacts: (artifacts) => (shadow.artifacts = artifacts),
+        onArtifacts: (artifacts) => (shadow.artifacts = artifacts), ...(guard !== undefined ? { guard } : {}),
       });
     } finally {
       await lock.release();
@@ -248,14 +266,19 @@ export class E2eStep {
   // the record and the event: published, then attached to the record by a second write
   // (attachCommandResult); a result or an attachment that fails is logged, and the classic outcome
   // goes on.
-  async #tested(job: Job, running: RunningReview, run: string, result: E2eResult, context: TestsContext, shadow: CommandRun): Promise<void> {
+  // A guarded run's typed stop (record.stop_code) is published through its hold (guardedHold), as
+  // the test step's: no gate, no Fix, no failure counted.
+  async #tested(job: Job, running: RunningReview, run: string, result: E2eResult, context: TestsContext, shadow: CommandRun, guard?: GuardedCommand): Promise<void> {
     const { sessions, settings, fix } = this.#ports;
     const { workspace: name, ticket, iteration } = job;
     const key = `${name}/${ticket}`;
     const latest = result.aborted && result.changed !== undefined ? await this.#store.jobs.read(name, ticket) : undefined;
-    if (latest?.created_at === job.created_at && latest.state === 'preparing_mr' && result.aborted) {
+    // Only while the cancelled run still owns the step: the same run and iteration, no other run in its slot.
+    const owned = latest?.created_at === job.created_at && latest.iteration === iteration && (sessions.reviews.get(key) ?? running) === running;
+    if (owned && latest?.state === 'preparing_mr' && result.aborted) {
+      const error = guard === undefined ? { code: E2E_FAILED, message: `an aborted e2e run changed ${result.changed}` } : { code: 'sandbox_integrity_changed', message: guardedStopMessage('sandbox_integrity_changed') };
       // from: preparing_mr (the e2e step)
-      await this.#store.transition({ ...latest, mr_attempts: context.attempts }, 'needs_human', 'tests', { code: E2E_FAILED, message: `an aborted e2e run changed ${result.changed}` });
+      await this.#store.transition({ ...latest, mr_attempts: context.attempts }, 'needs_human', 'tests', error);
     }
     if (sessions.reviews.get(key) !== running || running.controller.signal.aborted || result.aborted) {
       return;
@@ -274,6 +297,13 @@ export class E2eStep {
         await attachCommandResult(this.#store.jobs, current, 'e2e', shadow, record, published);
       }
       await this.#store.jobs.appendEvent(name, ticket, e2eEvent(iteration, run, record));
+      if (record.stop_code !== undefined) {
+        // A refusal that proves no request (stale to the checkpoint) still stops the job, at its native stop: the step never hangs.
+        const held = (await guardedHold(this.#workflowPorts(), back, record.stop_code, guard?.refusal, record.reason)) ?? { code: record.stop_code, message: guardedStopMessage(record.stop_code, record.reason) };
+        // from: preparing_mr (the e2e step)
+        await this.#store.transition(back, 'needs_human', 'tests', held, undefined, { results: [`e2e-${iteration}.json`] });
+        return;
+      }
       const failed = record.outcome === 'failed' ? await this.#store.jobs.failedTests(name, ticket, 'e2e') : 0;
       // A workflow job's gate (workflow-dispatch-steps.ts): the e2e specs' child settled; false: it stopped the job.
       const classic = record.outcome === 'unavailable' ? { code: E2E_UNAVAILABLE, message: unavailableMessage(record, iteration) }

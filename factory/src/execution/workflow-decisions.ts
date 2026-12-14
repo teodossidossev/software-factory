@@ -46,10 +46,11 @@ import { join } from 'node:path';
 import { FactoryError } from '../errors.js';
 import { SANDBOX_UNAVAILABLE } from '../session-wrapper.js';
 import { refusalProved, WORKFLOW_SANDBOX_STOP } from './agent-holds.js';
+import { guardedPrefix, guardedProof, isGuardedCause } from './workflow-guarded-decisions.js';
 import { type Job, now, TERMINAL_STATES } from '../jobs.js';
 import type { LedgerEntry } from '../ledger.js';
 import { type HeldLock, tryLock, withLock } from '../pid-lock.js';
-import { checkNoPendingDecision } from '../stops.js';
+import { BUILTIN_UNAVAILABLE, checkNoPendingDecision } from '../stops.js';
 import { acceptWaivedIds, gateItemId } from '../workflow-arbiter.js';
 import { readBoundResult } from '../review-result-store.js';
 import { CHECKPOINT_FILE, type ContinuationAction, type ContinuationRecord, type WorkflowCheckpointV1 } from '../workflow-checkpoint-schema.js';
@@ -71,8 +72,8 @@ import { journalOf } from './continuation-journal.js';
 
 export const DECISION_REQUESTED = 'decision_requested';
 
-// The message of a decision_requested stop; a workflow agent's sandbox refusal's starts with WORKFLOW_SANDBOX_STOP.
-export const decisionMessage = (job: Pick<Job, 'workspace' | 'ticket'>, request?: Pick<WorkflowDecisionRequestV1, 'stop_code'>): string => `${request?.stop_code === SANDBOX_UNAVAILABLE ? `${WORKFLOW_SANDBOX_STOP}. ` : ''}Waiting for a decision: sf decision list ${job.workspace} ${job.ticket}`;
+// The message of a decision_requested stop; a workflow agent's sandbox refusal's starts with WORKFLOW_SANDBOX_STOP, a guarded command's or builtin's with its stop's words (guardedPrefix).
+export const decisionMessage = (job: Pick<Job, 'workspace' | 'ticket'>, request?: Pick<WorkflowDecisionRequestV1, 'stop_code'> & Partial<Pick<WorkflowDecisionRequestV1, 'cause'>>): string => `${guardedPrefix(request) || (request?.stop_code === SANDBOX_UNAVAILABLE ? `${WORKFLOW_SANDBOX_STOP}. ` : '')}Waiting for a decision: sf decision list ${job.workspace} ${job.ticket}`;
 
 // The action handlers that go on as a native command (the classic route: the Accept, Skip, Simplify
 // and Retry hand-offs). An answer with one is taken only when the native handler admits the stop the
@@ -83,7 +84,7 @@ export const CLASSIC_ROUTES: Readonly<Record<string, { kind: 'accept' | 'simplif
   accept: { kind: 'accept', stops: ['gate_rounds', 'gate_budget', 'gate_failed', 'review_churn', 'review_disputed', 'iteration_limit', 'tests_failed', 'e2e_failed'] },
   skip: { kind: 'accept', stops: ['simplify_offered'] },
   simplify: { kind: 'simplify', stops: ['simplify_offered'] },
-  retry: { kind: 'retry', stops: ['tests_unavailable', 'e2e_unavailable', SANDBOX_UNAVAILABLE] },
+  retry: { kind: 'retry', stops: ['tests_unavailable', 'e2e_unavailable', SANDBOX_UNAVAILABLE, BUILTIN_UNAVAILABLE] },
 };
 // Whether a request's offer goes the classic route: its handler's native command admits the saved stop.
 const classicAdmits = (request: WorkflowDecisionRequestV1, handler: string): boolean => Object.hasOwn(CLASSIC_ROUTES, handler) && CLASSIC_ROUTES[handler]!.stops.includes(request.stop_code);
@@ -565,7 +566,6 @@ export async function resolveDecision(ports: WorkflowPorts, continuations: Decis
   return continueWith(ports, continuations, job, store, entry.request, resolution, result);
 }
 
-
 // The continuation's own checks: a settlement's entries still unsettled.
 async function checkContinuation(ports: WorkflowPorts, job: Job, handler: string, payload: unknown): Promise<void> {
   if (handler === 'settle_findings' && Array.isArray(payload)) {
@@ -587,7 +587,7 @@ async function recheck(ports: WorkflowPorts, job: Job, digest: string, workflow:
   if (request.created_at !== job.created_at || request.snapshot_digest !== digest || bound?.name !== request.binding || (handler !== undefined && bound.binding.actions[action] !== handler)) {
     throw refused('The decision request no longer matches the job\'s run or workflow.');
   }
-  if (!(await evidenceIntact(ports.store.jobs.dir(job.workspace, job.ticket), request.evidence)) || !(await refusalProved(ports.store.jobs.dir(job.workspace, job.ticket), request))) {
+  if (!(await evidenceIntact(ports.store.jobs.dir(job.workspace, job.ticket), request.evidence)) || !(await refusalProved(ports.store.jobs.dir(job.workspace, job.ticket), request)) || (isGuardedCause(request.cause) && !(await guardedProof(ports.store.jobs.dir(job.workspace, job.ticket), request, (await validateRecovery(ports, job)).checkpoint)))) {
     throw refused('The evidence the decision request was made on has changed.');
   }
   const cause = request.cause;

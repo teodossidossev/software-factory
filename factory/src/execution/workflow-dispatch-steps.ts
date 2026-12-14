@@ -69,7 +69,7 @@ import { type DeliveryAttempt } from './delivery-effects.js';
 import { gateSkipped } from './shared.js';
 import { type ClassicPair, jobEngine, runEngine, workflowStop } from './workflow-dispatch.js';
 import { contextOf, pinClassic, RECOVERY_INVALID, stopInvalidRecovery, validateRecovery, type WorkflowPorts } from './workflow-dispatch-recovery.js';
-import { carryProvedChecks, continuedFrom, FLOOR_UNMET, floorRetryTarget, readFloor, requiredChecks, retriedOf } from './workflow-command-adapters.js';
+import { carryProvedChecks, continuedFrom, FLOOR_UNMET, floorRetryTarget, readFloor, requiredChecks, retriedOf } from './workflow-command-adapters.js'; import { guardedEvidence } from './workflow-builtin-guards.js';
 import { discoverResult, journalPublishes, reconcileAtGate, roundJoin, stepHandler } from './workflow-dispatch-adapters.js';
 import { decisionRequestFor } from './workflow-decisions.js';
 import { ownedImplementerSession } from '../agent-scratch.js';
@@ -710,20 +710,19 @@ export class WorkflowSteps {
   // The frozen quality floor before the commit: each required check (the snapshot's tests and e2e)
   // met by a pass of its own run, a pass reused on the same tree and command, or the user's Accept over
   // a proved failure (readCommandCheck), and each citing a readable evidence file of its own
-  // (checkCommandEvidence); needs_human otherwise, with what is missing.
+  // (checkCommandEvidence, as the guarded evidence builtin: guardedEvidence); needs_human otherwise, with what is missing or the builtin's refusal.
   // The stop's message names only the commands it takes: Retry where floorRetryTarget finds a check
   // to run again (floorRetry takes it then); else the Implementer told what to do.
   async #evidence(job: Job, workflow: EffectiveWorkflow): Promise<StepOutcome & { classic?: ClassicPair }> {
     const recovery = await validateRecovery(this.#ports, job);
     const payload = recovery.snapshot.payload;
     const workspace = await this.#ports.settings.resolve?.(job.workspace).catch(() => undefined);
-    const floor = await readFloor(this.#ports.store.jobs, job, requiredChecks(payload, (stepId) => handlerOf(workflow, stepId)), workspace);
-    if (floor.met) {
-      return { status: 'pass' };
-    }
+    const floor = await readFloor(this.#ports.store.jobs, job, requiredChecks(payload, (stepId) => handlerOf(workflow, stepId)), workspace, (checks) => guardedEvidence(this.#ports, job, checks));
+    if (floor.met) return { status: 'pass' };
+    if (floor.refused !== undefined) return { status: 'needs_human', classic: floor.refused }; // the guarded evidence builtin's refusal: its own stop
     // Each required check without readable evidence of its own is named (an empty test log counts
     // for the tests, never for the e2e specs).
-    const missing = floor.unmet.length > 0 ? floor.unmet.join('; ') : floor.noEvidence.map(({ id }) => `${id}: no readable evidence`).join('; ');
+    const missing = floor.unmet.length > 0 ? floor.unmet.join('; ') : floor.noEvidence.map(({ id }) => `${id}: no readable evidence`).join('; ') || 'no readable evidence';
     const retryable = recovery.checkpoint !== undefined && typeof floorRetryTarget(payload, recovery.checkpoint, floor, (stepId) => handlerOf(workflow, stepId)) !== 'string';
     const next = retryable ?'Run the checks again with sf retry, or abort the job.' : 'Tell the Implementer what to do, or abort the job.';
     return { status: 'needs_human', classic: { code: FLOOR_UNMET, message: `The quality floor is not met before the commit (${missing}). ${next}` } };

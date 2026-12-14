@@ -237,7 +237,8 @@ test('client: approve and abort need a confirmation that names the job; cancel s
   await page.flush();
   const [request] = posts(page);
   assert.equal(posts(page).length, 1);
-  assert.deepEqual([request!.path, request!.body, request!.headers['content-type']], ['api/jobs/app/T-1/approve', '{}', 'application/json']);
+  // The push carries the run and the full commit the page shows.
+  assert.deepEqual([request!.path, request!.body, request!.headers['content-type']], ['api/jobs/app/T-1/approve', JSON.stringify({ run: '2026-11-01T10:00:00.000Z', commit: 'a'.repeat(40) }), 'application/json']);
   assert.equal(page.$('confirm').hidden, true);
   // A second click while pending opens nothing and sends nothing.
   approveOf(page).click();

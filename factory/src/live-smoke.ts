@@ -1073,7 +1073,9 @@ class Smoke {
   }
 
   async approve(): Promise<Outcome> {
-    const result = await this.#step(['approve', WORKSPACE, TICKET]);
+    // The user's approval of the job's run and its prepared commit, as the dashboard sends it (a workflow claim pushes nothing without one).
+    const prepared = (await this.#job())?.prepared_commit;
+    const result = await this.#step(['approve', WORKSPACE, TICKET, ...(typeof prepared === 'string' ? ['--commit', prepared] : [])]);
     const job = await this.#job();
     if (job?.state !== 'pushed') {
       return { status: 'FAIL', detail: `the job is ${job?.state ?? 'gone'}${job?.error !== undefined ? ` (${job.error.code}: ${short(job.error.message)})` : ''}; ${this.#failed('sf approve', result)}` };

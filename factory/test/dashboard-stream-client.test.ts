@@ -1202,8 +1202,10 @@ test('stream client: each confirmation opens inline in the composer before it po
     const name = `${row.state} ${button}`;
     assert.deepEqual([page.$('confirm').hidden, page.$('confirm').className, page.$('confirm-title').textContent, posts(page).length], [false, 'confirm', title, 0], name);
     assert.equal(page.$('confirm').parentNode, page.$('composer'), name);
-    // While it is open, the other actions wait.
-    assert.ok(acts(page).every((node) => node.disabled), name);
+    // While it is open, the other actions wait; Approve and Create MR name the commit they approve.
+    assert.ok(acts(page).filter((node) => node.tagName === 'BUTTON').every((node) => node.disabled), name);
+    const approved = posted[0]![0] === 'approve' || posted[0]![0] === 'mr-create' ? (posted[0]![1] as { commit: string }).commit : null;
+    assert.equal(page.$('confirm-commit').textContent, approved === null ? '' : ` Approves commit ${approved.slice(0, 12)}`, name);
     // A ready job's actions in its panel too, each with its reason (Ask for a change aside).
     if (row.state === 'ready_for_human_review') {
       assert.ok(readyActions(page).length > 0 && readyActions(page).every((node) => node.disabled && node.getAttribute('title') !== null), name);

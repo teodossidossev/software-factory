@@ -244,7 +244,8 @@ export async function readCommandCheck(jobs: JobStore, job: Job, check: Check, t
     }
     return treesKnown ? proved('accepted_failure', 'pass', 'accepted_failure', current, current) : gap;
   }
-  return proved(accepted ? 'accepted_unavailable' : 'unavailable', 'needs_human', found.result.classic_reason ?? 'command_unavailable', current);
+  // A guarded run's typed stop (TestsRecord.stop_code) is its reason; a classic run keeps its own.
+  return proved(accepted ? 'accepted_unavailable' : 'unavailable', 'needs_human', record.stop_code ?? found.result.classic_reason ?? 'command_unavailable', current);
 }
 
 // The result whose evidence a floor-eligible check cites, when the check still holds now: the
@@ -309,21 +310,29 @@ export type RequiredCheck = { id: string; check: Check };
 
 // The quality floor as read: met, or unmet with each required check that does not meet it and why
 // ("<id>: <reason>"), and, when every one meets it, those that cite no readable evidence file of
-// their own (noEvidence).
-export type Floor = { met: true } | { met: false; unmet: string[]; noEvidence: RequiredCheck[] };
+// their own (noEvidence); refused: the stop of an evidence check that refused to run (the guarded
+// evidence builtin's).
+export type Floor = { met: true } | { met: false; unmet: string[]; noEvidence: RequiredCheck[]; refused?: { code: string; message: string } };
 
 // The frozen quality floor before the commit: each required check (in the snapshot's order) met by a
 // pass of its own run, a pass reused on the same tree (the iteration's commit_tree) and command, or
 // the user's Accept over a proved failure (readCommandCheck's bypass), and each citing a readable
-// evidence file of its own (checkCommandEvidence). No required check: met.
-export async function readFloor(jobs: JobStore, job: Job, required: readonly RequiredCheck[], workspace: Partial<Pick<Workspace, 'testCommand' | 'e2eCommand'>> | undefined): Promise<Floor> {
+// evidence file of its own (evidenceOf: checkCommandEvidence, or the gate's guarded evidence
+// builtin, whose refusal is the floor's refused). No required check: met.
+export async function readFloor(
+  jobs: JobStore, job: Job, required: readonly RequiredCheck[], workspace: Partial<Pick<Workspace, 'testCommand' | 'e2eCommand'>> | undefined,
+  evidenceOf: (checks: CommandCheck[]) => Promise<EvidenceCheck | { status: 'refused'; classic: { code: string; message: string } }> = (checks) => checkCommandEvidence(jobs, job, checks),
+): Promise<Floor> {
   const tree = (await jobs.readMeta(job.workspace, job.ticket, job.iteration).catch(() => undefined))?.commit_tree;
   const checks = await Promise.all(required.map(({ check }) => readCommandCheck(jobs, job, check, tree, check === 'e2e' ? workspace?.e2eCommand : workspace?.testCommand, 'bypass')));
   const unmet = checks.flatMap((check, index) => (check.floorEligible ? [] : [`${required[index]!.id}: ${check.reason ?? check.disposition}`]));
   if (unmet.length > 0) {
     return { met: false, unmet, noEvidence: [] };
   }
-  const evidence = checks.length > 0 ? await checkCommandEvidence(jobs, job, checks) : undefined;
+  const evidence = checks.length > 0 ? await evidenceOf(checks) : undefined;
+  if (evidence?.status === 'refused') {
+    return { met: false, unmet: [], noEvidence: [], refused: evidence.classic };
+  }
   return evidence === undefined || evidence.status === 'pass' ? { met: true } : { met: false, unmet: [], noEvidence: evidence.missing.map((index) => required[index]!) };
 }
 

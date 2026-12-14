@@ -215,8 +215,8 @@ async function hasLandingEvent(jobs: JobStore, workspace: string, name: string, 
 // What the automatic landing needs of sf serve.
 export interface AutoLandPorts {
   stateDir: string; jobs: JobStore; locks: Pick<LockPort, 'locked' | 'gitLocked'>; resolve(name: string): Promise<Workspace>;
-  // MrPart.createMergeRequest and mergeMergeRequest with the landing's id (and the job and attempt it began on; the attempted commit and the check's observer).
-  createMergeRequest(workspace: string, ticket: string, landing: { id: string; job: Job; attempt: DeliveryAttempt }): Promise<MrOutcome>;
+  // MrPart.createMergeRequest and mergeMergeRequest with the landing's id (and the job and attempt it began on, and its push's approval under the user's standing delegation: the run and the prepared commit it verified; the attempted commit and the check's observer).
+  createMergeRequest(workspace: string, ticket: string, landing: { id: string; job: Job; attempt: DeliveryAttempt; approval: { run: string; oid: string } }): Promise<MrOutcome>;
   mergeMergeRequest(workspace: string, ticket: string, landing: { id: string; sha: string; onOutcome: (observed: MergeCheckObservation) => void }): Promise<{ mr: JobMr }>;
   // The landing marked once (archive.ts markLanded; the job when marked); the job archived with its Task file (ControlPart.archiveFinished); an archived
   // job's Task file moved (Setup.archiveTicket); the runner's recover_landing request (ControlPart.request).
@@ -531,7 +531,7 @@ export class AutoLand {
       return { kind: 'release', code: 'auto_land_off', reason: 'auto_land is off for the workspace.' };
     }
     if (job.state === 'ready_for_human_review' || job.mr === null) {
-      const opened = await this.#ports.createMergeRequest(workspaceName, ticket, { id, job, attempt: openAttempt() });
+      const opened = await this.#ports.createMergeRequest(workspaceName, ticket, { id, job, attempt: openAttempt(), approval: { run: record.key.created_at, oid: sha } }); // approved by the standing delegation (decided by rule)
       if (opened.error !== undefined) {
         return { kind: 'release', code: opened.error.code, reason: opened.error.message };
       }

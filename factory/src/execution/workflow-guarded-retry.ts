@@ -1,0 +1,209 @@
+// The Retry of a guarded workflow step (src/execution/workflow-guarded-decisions.ts's typed stops:
+// a command's sandbox refusal, a protected path that changed, a command that could not run, a
+// builtin without its capability), in the job's runner, under the job's lock and the checkpoint's
+// owner: never sf retry's classic MR preparation (src/execution/errors.ts's MR_RETRY_CODES leaves
+// these stops out) and never a command edge that would pin the run to classic. Both ways in reach it:
+// the user's sf retry at the native stop (sf serve's request checks it with MrPart.checkRetryMr,
+// which takes a guarded stop; the dispatch hands it to the runner's Retry, MrPart.retryMrInRunner,
+// without evaluating a command), and a bound request's Retry, consumed under its resolution
+// (consumeDecisionResolution, the decision's own checks and guardedProof first), whose classic route
+// puts the job back at its saved stop and runs the same Retry.
+//
+// The Retry checks again, on the job as it is now (checkGuardedRetry, then guardedRetry): the stop (a
+// typed stop of a workflow run not pinned to classic), the run (the runner's job), the snapshot
+// (verified recovery data), the step (the frozen workflow still runs the check, at the cursor or as
+// an active child of it), its attempt (none, or one without a result), no conflict turn since and the
+// worktree. It then runs the held step once: its transition out of the stop is the one change a
+// second Retry cannot repeat. A command's check runs again in MR preparation on the workflow, as a
+// new launch with a policy built afresh and no earlier pass taken over (MrPart.replayPreparation with
+// the check retried: fresh); a cancelled run that changed a protected file left no record, so MR
+// preparation's unsettled checks run again; a builtin's stop runs MR preparation again (its Clean and
+// the builtins after it).
+import { FactoryError } from '../errors.js';
+import type { Job, JobState } from '../jobs.js';
+import type { RunnerRequest } from '../runner.js';
+import { positionOf } from '../workflow-checkpoint.js';
+import type { WorkflowCheckpointV1 } from '../workflow-checkpoint-schema.js';
+import type { EffectiveWorkflow } from '../workflow.js';
+import { type CommandHandler, commandPosition } from './workflow-command-launch.js';
+import { usageKeysOf } from './workflow-dispatch-adapters.js';
+import { validateRecovery, type WorkflowPorts } from './workflow-dispatch-recovery.js';
+import { atGuardedStop, BUILTIN_UNAVAILABLE, latestBuiltinRefusal, stoppedEvidence } from './workflow-guarded-decisions.js';
+
+export { atGuardedStop };
+
+// What the Retry runs with beside the workflow's ports: MR preparation's replay with a check run
+// again, fresh (none: its unsettled checks run as they are).
+export interface GuardedRetryPorts extends WorkflowPorts {
+  replay(job: Job, check: CommandHandler | undefined): Promise<void>;
+  // The hand-over of a prepared job again (a refused hand-over's Retry), its state after it.
+  handover(job: Job): Promise<Prepared>;
+}
+
+type Prepared = { state: JobState; iteration: number; branch: string };
+
+// Whether a request is the guarded Retry of the job's stop.
+export const guardedRetryAt = (job: Job, request: Pick<RunnerRequest, 'kind'>): boolean => request.kind === 'retry' && atGuardedStop(job);
+
+// The state checks of a guarded Retry (sf serve and the runner): a guarded stop, no conflict turn
+// whose change no reviewer saw, the worktree and no prepared commit (but for a refused hand-over,
+// whose commit is prepared: prepared). invalid_state otherwise.
+export function checkGuardedRetry(job: Job, prepared = false): void {
+  if (!atGuardedStop(job)) {
+    throw new FactoryError('invalid_state', `A guarded Retry needs a workflow job at a guarded stop; the job is ${job.state}${job.error?.code !== undefined ? ` (${job.error.code})` : ''}.`);
+  }
+  if (job.mr_conflict_turn === true) {
+    throw new FactoryError('invalid_state', 'The MR preparation ran a conflict turn whose changes no reviewer saw; tell the Implementer to go on (the iteration is reviewed again).');
+  }
+  if (job.worktree === null || (job.prepared_commit !== null) !== prepared) {
+    throw new FactoryError('invalid_state', `A guarded Retry needs the job's worktree and no prepared commit; the job is ${job.state} (${job.error?.code ?? 'no code'}).`);
+  }
+}
+
+// The check whose guarded run stopped the iteration: the e2e run's record when it holds a typed stop
+// (it runs after the tests), else the test run's; undefined when neither does.
+export async function heldCheck(ports: Pick<WorkflowPorts, 'store'>, job: Job): Promise<CommandHandler | undefined> {
+  for (const check of ['e2e', 'tests'] as const) {
+    const record = await ports.store.jobs.readTests(job.workspace, job.ticket, job.iteration, check).catch(() => undefined);
+    if (record?.stop_code !== undefined && record.outcome === 'unavailable') {
+      return check;
+    }
+  }
+  return undefined;
+}
+
+// Where the held step stopped in the checkpoint, exactly: the cursor at the step whose handler is
+// handler (its attempt, or the prelaunch position), or an active child of the cursor's join that is
+// that step; with an attempt that never got a result. Undefined anywhere else: no fallback to another
+// position. expected: the refusal's own step and attempt, which the position must be (a builtin's).
+// The evidence check is the one exception: its gate completes its attempt with the refusal's
+// needs_human and stops there (stoppedEvidence), so that completed attempt is the held one.
+export function heldPosition(checkpoint: WorkflowCheckpointV1, workflow: EffectiveWorkflow, handler: string, expected?: { step_id: string; attempt: string | null }): { stepId: string; attempt: string | null } | undefined {
+  const position = commandPosition(checkpoint, workflow, handler);
+  if (position === undefined || (expected !== undefined && (expected.step_id !== position.stepId || expected.attempt !== position.attempt))) {
+    return undefined;
+  }
+  const atCursor = checkpoint.position.stepId === position.stepId && checkpoint.position.attempt === position.attempt;
+  if (position.attempt === null) {
+    return atCursor ? position : undefined;
+  }
+  const record = checkpoint.attempts[position.attempt];
+  return (record?.disposition === 'active' && record.resultRef === undefined) || (handler === 'evidence' && atCursor && stoppedEvidence(checkpoint, position.attempt)) ? position : undefined;
+}
+
+// The guarded Retry in the runner (the file's header): job, as the runner read it under its lock;
+// prepare, MR preparation run again (a builtin's stop). Only under the job's lock.
+export async function guardedRetry(ports: GuardedRetryPorts, job: Job, prepare: () => Promise<Prepared>): Promise<Prepared> {
+  const builtinStop = job.error?.code === BUILTIN_UNAVAILABLE;
+  // A builtin's state checks wait for its held step (a refused hand-over's commit is prepared).
+  if (!builtinStop || !atGuardedStop(job)) {
+    checkGuardedRetry(job);
+  }
+  // The run, its snapshot and its checkpoint verified again as they are now (the checkpoint is the run's
+  // own and of that snapshot: workflow-checkpoint.ts's load).
+  const { snapshot, store, checkpoint } = await validateRecovery(ports, job);
+  // A run pinned to classic since keeps its guard and its checkpoint as archive: the step runs again
+  // fresh, with no attempt of the workflow's to replace.
+  const owned = job.workflow_superseded === undefined && checkpoint !== undefined && checkpoint.superseded === undefined;
+  if (!owned && job.workflow_superseded === undefined) {
+    throw new FactoryError('invalid_state', 'The job\'s workflow run has no checkpoint to retry the step in.');
+  }
+  const workflow = snapshot.payload.workflow;
+  if (builtinStop) {
+    const refused = await latestBuiltinRefusal(ports.store.jobs.dir(job.workspace, job.ticket), job);
+    const builtin = heldBuiltin(owned ? checkpoint : undefined, workflow, refused);
+    if (builtin === undefined) {
+      throw new FactoryError('invalid_state', `No refused builtin of ${job.workspace}/${job.ticket} is left to retry, or the workflow no longer holds its step there.`);
+    }
+    checkGuardedRetry(job, builtin.handler === 'handover');
+    return retryBuiltin(ports, job, store, owned ? checkpoint : undefined, workflow, builtin, prepare);
+  }
+  const check = await heldCheck(ports, job);
+  const held = !owned || check === undefined ? undefined : heldPosition(checkpoint!, workflow, check);
+  // A cancelled run that changed a protected file left no record: MR preparation's unsettled checks run again.
+  const cancelledChange = check === undefined && job.error?.code === 'sandbox_integrity_changed';
+  if (!cancelledChange && (check === undefined || (owned && held === undefined))) {
+    throw new FactoryError('invalid_state', `No guarded run of iteration ${job.iteration} is left to retry, or the workflow no longer holds its step there.`);
+  }
+  await freshAttempt(store, checkpoint, workflow, held);
+  return replayFrom(ports, job, check);
+}
+
+// A new attempt of the held step in place of the one that stopped (under the checkpoint's owner,
+// the runner), once: the step's new result binds to it, never to the attempt the refusal named. The
+// prelaunch position has no attempt to replace (the dispatch begins one). The evidence check's attempt
+// its gate completed with the stop (stoppedEvidence) is left as it is: the cursor goes back to the
+// step's prelaunch position, as a retry decision puts it, and a new attempt of it begins there, which
+// the MR text step's gate runs the check in again.
+async function freshAttempt(store: Awaited<ReturnType<typeof validateRecovery>>['store'], checkpoint: WorkflowCheckpointV1 | undefined, workflow: EffectiveWorkflow, held: { stepId: string; attempt: string | null } | undefined): Promise<void> {
+  if (held === undefined || held.attempt === null) {
+    return;
+  }
+  const at = new Date().toISOString();
+  const group = checkpoint!.position.attempt;
+  if (group !== null && held.attempt !== group) {
+    await store.replaceChild(group, held.stepId, at, {}, usageKeysOf(workflow, held.stepId));
+  } else if (checkpoint!.attempts[held.attempt]?.disposition === 'completed') {
+    const reopened = await store.amend((next) => {
+      next.position = { stepId: held.stepId, attempt: null };
+      return true;
+    });
+    await store.beginAttempt(positionOf(reopened), at, usageKeysOf(workflow, held.stepId));
+  } else {
+    const interrupted = await store.interruptAttempt(held.attempt, {});
+    await store.beginAttempt(positionOf(interrupted), at, usageKeysOf(workflow, held.stepId));
+  }
+}
+
+// MR preparation again from its checks (check: one run again, fresh; none: the unsettled ones), then
+// the dashboard capture as it is and the MR text step, whose end runs the evidence check, the commit
+// and the hand-over: Clean does not run again.
+async function replayFrom(ports: GuardedRetryPorts, job: Job, check: CommandHandler | undefined): Promise<Prepared> {
+  // from: needs_human (checkGuardedRetry)
+  const next = await ports.store.transition(job, 'preparing_mr', 'prepare_mr', undefined, undefined, { by: { command: 'retry', actor: 'unknown' } });
+  await ports.replay(next, check);
+  const now = await ports.store.job(job.workspace, job.ticket);
+  return { state: now.state, iteration: now.iteration, branch: now.branch };
+}
+
+// The builtins a Retry runs again (the push is the user's own request, never retried).
+const RETRIED_BUILTINS = ['clean', 'evidence', 'commit', 'handover'] as const;
+type HeldBuiltin = { handler: typeof RETRIED_BUILTINS[number]; held: { stepId: string; attempt: string | null } | undefined };
+
+// The builtin a builtin_unavailable stop holds. With its refusal record (latestBuiltinRefusal), that
+// record's handler at the checkpoint's exact held position (heldPosition with the refusal's own step
+// and attempt; a pinned run has none to check). Without one (the native stop, which staged no
+// decision request), the one builtin step the owned checkpoint holds exactly: at the cursor (its
+// attempt or the prelaunch position) or as an active child of its join, with no result; none, or more
+// than one, is undefined (a pinned run has no position to find it at). A record older than the attempt
+// the checkpoint holds (an earlier stop's, retried since, whose attempt was replaced) is not this
+// stop's: the native stop after it staged none, so the search decides.
+function heldBuiltin(checkpoint: WorkflowCheckpointV1 | undefined, workflow: EffectiveWorkflow, refused: Awaited<ReturnType<typeof latestBuiltinRefusal>>): HeldBuiltin | undefined {
+  const retried = (handler: string): handler is HeldBuiltin['handler'] => (RETRIED_BUILTINS as readonly string[]).includes(handler);
+  const found = checkpoint === undefined ? [] : RETRIED_BUILTINS.flatMap((handler) => {
+    const held = heldPosition(checkpoint, workflow, handler);
+    return held === undefined ? [] : [{ handler, held }];
+  });
+  const native = found.length === 1 ? found[0] : undefined;
+  const begun = native?.held?.attempt === null || native === undefined ? undefined : checkpoint!.attempts[native.held!.attempt]?.startedAt;
+  if (refused !== undefined && !(begun !== undefined && begun > refused.refused_at)) {
+    const { handler } = refused.executor;
+    const held = checkpoint === undefined ? undefined : heldPosition(checkpoint, workflow, handler, refused);
+    return retried(handler) && (checkpoint === undefined || held !== undefined) ? { handler, held } : undefined;
+  }
+  return native;
+}
+
+// A builtin's Retry: the held builtin (heldBuiltin), a new attempt of it once, and that step run
+// again: Clean through MR preparation (prepare), the evidence check and the commit from the MR text
+// step (replayFrom), the hand-over again (ports.handover).
+async function retryBuiltin(
+  ports: GuardedRetryPorts, job: Job, store: Awaited<ReturnType<typeof validateRecovery>>['store'], checkpoint: WorkflowCheckpointV1 | undefined, workflow: EffectiveWorkflow,
+  { handler, held }: HeldBuiltin, prepare: () => Promise<Prepared>,
+): Promise<Prepared> {
+  await freshAttempt(store, checkpoint, workflow, held);
+  if (handler === 'clean') {
+    return prepare();
+  }
+  return handler === 'handover' ? ports.handover(job) : replayFrom(ports, job, undefined);
+}

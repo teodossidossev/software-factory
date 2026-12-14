@@ -19,7 +19,8 @@ import { deliveryResult, type ResultFinding, type Scrub } from '../src/review-re
 import { lockPath } from '../src/runner.js';
 import { buildWorkflow, type EffectiveWorkflow, validateEffectiveWorkflow, WorkflowError } from '../src/workflow.js';
 import { checkpointRedactor, positionOf, readBoundResult, WorkflowCheckpointStore } from '../src/workflow-checkpoint.js';
-import { CHECKPOINT_FILE, effectKey, type EffectIntent } from '../src/workflow-checkpoint-schema.js';
+import { CHECKPOINT_FILE, type ContinuationRecord, effectKey, type EffectIntent } from '../src/workflow-checkpoint-schema.js';
+import { INPUTS_DIR, readInput, saveInput } from '../src/continuation-inputs.js';
 import { pendingRequests, requestId } from '../src/workflow-decision-records.js';
 import { evaluateSequential, type WorkflowContext, type WorkflowPosition } from '../src/workflow-evaluator.js';
 import { readWorkflowSnapshot, SNAPSHOT_FILE, workflowSnapshotDigest, type WorkflowSnapshotV1, writeWorkflowSnapshot } from '../src/workflow-snapshot.js';
@@ -759,4 +760,158 @@ test('a conflicting or unavailable stop takes no late receipt, only an explicit 
       assert.deepEqual(resolved.effects[intent.key], [{ intent, receipt, proof: { kind: 'present', receipt } }], settle);
     }).catch((error: unknown) => assert.fail(`${settle}: ${String(error)}`));
   }
+});
+
+// ------------------------------------------------------------------ a continuation's journal
+
+const DIGEST_A = createHash('sha256').update('a').digest('hex');
+const DIGEST_B = createHash('sha256').update('b').digest('hex');
+const REQUEST = '001797204830226-000000002-fec26fa4';
+
+// A completed attempt at a's stop, with a journaled workflow continuation staged for it (intent at
+// iteration 2, no effect yet).
+async function journaled(): Promise<{ dir: string; store: WorkflowCheckpointStore; attempt: string; key: string; record: ContinuationRecord }> {
+  const { dir, store, attempt } = await begun();
+  const key = `command:accept:${attempt}`;
+  const decision = { source: at('a', attempt), findings: [], iterationDelta: 0 as const, kind: 'advance' as const, to: 'b', rule: { kind: 'edge' as const, edgeId: 'accept', edgeIndex: 0 } };
+  const record: ContinuationRecord = { action: 'accept', original_stop: { code: 'tests_failed', message: 'Failed.' }, continued_at: null, route: 'workflow', decision, destination_attempt: null, intent: { iteration: 2, effects: [] } };
+  await asRunner(dir, async () => {
+    await store.completeAttempt({ stepId: 'a', attempt, status: 'needs_human', findings: [] }, { claude: 0 });
+    await store.stageContinuation(key, record);
+  });
+  return { dir, store, attempt, key, record };
+}
+
+test('a continuation\'s journal: an effect recorded before its write, done false; the same input again inert, another input under its kind and selector checkpoint_conflict; a mark sets done once, a missing one conflicts; a continuation without intent takes none', async () => {
+  const { dir, store, attempt, key } = await journaled();
+  const conflict = (promise: Promise<unknown>): Promise<void> => refuses(promise, 'checkpoint_conflict', 'The checkpoint has changed.');
+  await asRunner(dir, async () => {
+    const recorded = await store.recordContinuationEffect(key, { kind: 'ledger', selector: 'accept', input_sha256: DIGEST_A });
+    assert.deepEqual(recorded.continuations![key]!.intent!.effects, [{ kind: 'ledger', selector: 'accept', input_sha256: DIGEST_A, done: false }]);
+    const bytes = await readFile(join(dir, CHECKPOINT_FILE));
+    await store.recordContinuationEffect(key, { kind: 'ledger', selector: 'accept', input_sha256: DIGEST_A });
+    assert.deepEqual(await readFile(join(dir, CHECKPOINT_FILE)), bytes, 'the same input again writes nothing');
+    await conflict(store.recordContinuationEffect(key, { kind: 'ledger', selector: 'accept', input_sha256: DIGEST_B }));
+    await conflict(store.recordContinuationEffect(key, { kind: 'ledger', selector: 'accept', input_sha256: null }));
+    // Selectors outside their kind's, and a digest that is not one, are malformed; nothing written.
+    for (const entry of [{ kind: 'ledger', selector: 'stop' }, { kind: 'job_write', selector: 'transition/nowhere/1' }, { kind: 'event', selector: 'state/working/0' }, { kind: 'say', selector: 'x' }, { kind: 'fix', selector: '0' }] as const) {
+      await refuses(store.recordContinuationEffect(key, { ...entry, input_sha256: null }), 'checkpoint_malformed', MESSAGES.malformed);
+    }
+    await refuses(store.recordContinuationEffect(key, { kind: 'gate_override', selector: '2', input_sha256: 'ABC' }), 'checkpoint_malformed', MESSAGES.malformed);
+    assert.deepEqual(await readFile(join(dir, CHECKPOINT_FILE)), bytes);
+    // Every selector form each kind takes.
+    const forms = [['branch', 'go_on'], ['branch', 'prepare'], ['gate_override', '7'], ['skip', '7'], ['check_waiver', 'e2e'], ['fix', '12'], ['fix_history', '12'], ['review_reset', 'gate'],
+      ['job_write', 'restore_stop'], ['job_write', 'pin'], ['job_write', 'publish'], ['job_write', 'restart'], ['job_write', 'transition/preparing_mr/2'], ['event', 'gate_overridden'], ['event', 'user_action/say'],
+      ['event', 'user_action/settle/R12'], ['event', 'state/aborted/1'], ['launch', 'mr_prep']] as const;
+    for (const [kind, selector] of forms) {
+      await store.recordContinuationEffect(key, { kind, selector, input_sha256: kind === 'branch' ? null : DIGEST_A });
+    }
+    assert.equal((await store.load())!.continuations![key]!.intent!.effects.length, forms.length + 1);
+    // The mark: once, a repeat writes nothing, a missing effect conflicts.
+    const marked = await store.markContinuationEffect(key, 'ledger', 'accept');
+    assert.equal(marked.continuations![key]!.intent!.effects[0]!.done, true);
+    const after = await readFile(join(dir, CHECKPOINT_FILE));
+    await store.markContinuationEffect(key, 'ledger', 'accept');
+    assert.deepEqual(await readFile(join(dir, CHECKPOINT_FILE)), after);
+    await conflict(store.markContinuationEffect(key, 'ledger', 'settle'));
+    await conflict(store.markContinuationEffect('command:retry:' + attempt, 'ledger', 'accept'));
+    // A record staged without intent (a legacy one) takes no effect.
+    const legacy = `command:retry:${attempt}`;
+    await store.stageContinuation(legacy, { action: 'retry', original_stop: { code: 'tests_unavailable', message: 'x' }, continued_at: null, route: 'classic' });
+    await conflict(store.recordContinuationEffect(legacy, { kind: 'launch', selector: 'mr_prep', input_sha256: DIGEST_A }));
+    await conflict(store.finalizeContinuation(legacy, STARTED));
+    // The Say effect of a record that delivers no request is malformed.
+    await refuses(store.recordContinuationEffect(key, { kind: 'say', selector: '001797204830226-000000003-fec26fa4', input_sha256: DIGEST_A }), 'checkpoint_malformed', MESSAGES.malformed);
+  });
+});
+
+test('a continuation\'s journal: finalized only once every effect has its proof, continued_at set once; then an identical input is still inert and a new effect conflicts; restaging compares the intent\'s presence and iteration, never its effects, and keeps the journal', async () => {
+  const { dir, store, key, record } = await journaled();
+  const conflict = (promise: Promise<unknown>): Promise<void> => refuses(promise, 'checkpoint_conflict', 'The checkpoint has changed.');
+  await asRunner(dir, async () => {
+    await store.recordContinuationEffect(key, { kind: 'event', selector: 'state/preparing_mr/1', input_sha256: DIGEST_A });
+    // Restaged: the same record (an empty journal) is inert and keeps the stored effect; another
+    // iteration, or no intent, is another record.
+    const bytes = await readFile(join(dir, CHECKPOINT_FILE));
+    await store.stageContinuation(key, record);
+    assert.deepEqual(await readFile(join(dir, CHECKPOINT_FILE)), bytes);
+    await store.stageContinuation(key, { ...record, intent: { iteration: 2, effects: [{ kind: 'branch', selector: 'go_on', input_sha256: null, done: true }] } });
+    assert.deepEqual(await readFile(join(dir, CHECKPOINT_FILE)), bytes, 'effect progress is not compared');
+    await conflict(store.stageContinuation(key, { ...record, intent: { iteration: 3, effects: [] } }));
+    const { intent: _intent, ...withoutIntent } = record;
+    await conflict(store.stageContinuation(key, withoutIntent as ContinuationRecord));
+    await conflict(store.finalizeContinuation(key, STARTED));
+    await store.markContinuationEffect(key, 'event', 'state/preparing_mr/1');
+    const finalized = await store.finalizeContinuation(key, STARTED);
+    assert.equal(finalized.continuations![key]!.continued_at, STARTED);
+    const done = await readFile(join(dir, CHECKPOINT_FILE));
+    await store.finalizeContinuation(key, '2026-12-12T11:00:00.000Z');
+    await store.recordContinuationEffect(key, { kind: 'event', selector: 'state/preparing_mr/1', input_sha256: DIGEST_A });
+    assert.deepEqual(await readFile(join(dir, CHECKPOINT_FILE)), done, 'a repeat after completion writes nothing');
+    await conflict(store.recordContinuationEffect(key, { kind: 'event', selector: 'state/preparing_mr/1', input_sha256: DIGEST_B }));
+    await conflict(store.recordContinuationEffect(key, { kind: 'launch', selector: 'mr_prep', input_sha256: DIGEST_A }));
+    // A request that is not consumed cannot be finalized with it.
+    await conflict(store.finalizeContinuation(key, STARTED, createHash('sha256').update('none').digest('hex')));
+  });
+});
+
+test('a continuation\'s journal is strict on read: an unknown field, an invalid selector, two effects of one kind and selector, a Say effect not its request\'s, a negative iteration are malformed; a legacy record without intent reads', async () => {
+  const { dir, store, key } = await journaled();
+  await asRunner(dir, () => store.recordContinuationEffect(key, { kind: 'ledger', selector: 'accept', input_sha256: DIGEST_A }));
+  const good = await readFile(join(dir, CHECKPOINT_FILE), 'utf8');
+  const broken: Array<(value: Record<string, any>) => void> = [
+    (value) => void (value.continuations[key].intent.extra = 1),
+    (value) => void (value.continuations[key].intent.effects[0].extra = 1),
+    (value) => void (value.continuations[key].intent.effects[0].selector = 'bogus'),
+    (value) => void (value.continuations[key].intent.effects[0].kind = 'unknown'),
+    (value) => void (value.continuations[key].intent.effects[0].done = 'yes'),
+    (value) => void value.continuations[key].intent.effects.push({ ...value.continuations[key].intent.effects[0], input_sha256: DIGEST_B }),
+    (value) => void value.continuations[key].intent.effects.push({ kind: 'say', selector: REQUEST, input_sha256: DIGEST_A, done: false }),
+    (value) => void (value.continuations[key].intent.iteration = -1),
+    (value) => void delete value.continuations[key].intent.effects,
+  ];
+  for (const edit of broken) {
+    await writeFile(join(dir, CHECKPOINT_FILE), good);
+    await editCheckpoint(dir, edit);
+    await refuses(store.load(), 'checkpoint_malformed', MESSAGES.malformed);
+  }
+  await writeFile(join(dir, CHECKPOINT_FILE), good);
+  await editCheckpoint(dir, (value) => void delete value.continuations[key].intent);
+  assert.equal((await store.load())!.continuations![key]!.intent, undefined);
+});
+
+test('a journal\'s saved inputs: continuation-inputs/<sha256>.json at mode 0600 in a 0700 folder, its name the digest of its canonical bytes; the same input is the same file; read back only verified (digest, kind, shape), through no link', async () => {
+  const dir = await jobDir();
+  const payload = { prior_sha256: null, ledger: [{ id: 'R1' }] };
+  const digest = await saveInput(dir, 'ledger', payload);
+  const path = join(dir, INPUTS_DIR, `${digest}.json`);
+  assert.equal((await stat(path)).mode & 0o777, 0o600);
+  assert.equal((await stat(join(dir, INPUTS_DIR))).mode & 0o777, 0o700);
+  assert.equal(createHash('sha256').update(await readFile(path)).digest('hex'), digest);
+  assert.equal(await saveInput(dir, 'ledger', { ledger: [{ id: 'R1' }], prior_sha256: null }), digest, 'key order does not change the input');
+  assert.deepEqual(await readInput(dir, 'ledger', digest), payload);
+  // A payload not of its kind's shape is refused before anything is written.
+  await refuses(saveInput(dir, 'ledger', { ledger: [] }), 'checkpoint_malformed', MESSAGES.malformed);
+  await refuses(saveInput(dir, 'branch', { choice: 'elsewhere' }), 'checkpoint_malformed', MESSAGES.malformed);
+  await refuses(saveInput(dir, 'gate_override', { source_iteration: 0, override: { at: STARTED, code: 'x', unapplied: [] } }), 'checkpoint_malformed', MESSAGES.malformed);
+  // Read back as another kind, changed, missing, through a link: refused, each with its problem.
+  await refuses(readInput(dir, 'skip', digest), 'checkpoint_malformed', MESSAGES.malformed);
+  await refuses(readInput(dir, 'ledger', DIGEST_A), 'checkpoint_unreadable', MESSAGES.unreadable);
+  await refuses(readInput(dir, 'ledger', 'not-a-digest'), 'checkpoint_malformed', MESSAGES.malformed);
+  const original = await readFile(path);
+  await writeFile(path, Buffer.concat([original, Buffer.from(' ')]));
+  await refuses(readInput(dir, 'ledger', digest), 'checkpoint_mismatch', MESSAGES.mismatch);
+  await refuses(saveInput(dir, 'ledger', payload), 'checkpoint_mismatch', MESSAGES.mismatch);
+  await writeFile(path, original);
+  const elsewhere = join(root, `elsewhere-${jobs}.json`);
+  await writeFile(elsewhere, original);
+  await rm(path);
+  await symlink(elsewhere, path);
+  await refuses(readInput(dir, 'ledger', digest), 'checkpoint_linked', MESSAGES.linked);
+  // A linked folder refuses both the write and the read.
+  const other = await jobDir();
+  await mkdir(join(root, `inputs-${jobs}`));
+  await symlink(join(root, `inputs-${jobs}`), join(other, INPUTS_DIR));
+  await refuses(saveInput(other, 'ledger', payload), 'checkpoint_linked', MESSAGES.linked);
+  await refuses(readInput(other, 'ledger', digest), 'checkpoint_linked', MESSAGES.linked);
 });

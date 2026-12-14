@@ -29,6 +29,16 @@ import { pinClassic } from './workflow-dispatch-recovery.js';
 import { refusePendingDecision } from './workflow-decisions.js';
 import { applyContinuation, settleContinuation, unreconciled } from './workflow-dispatch-adapters.js';
 import { WorkflowSteps } from './workflow-dispatch-steps.js';
+import { effectId } from '../workflow-continuation-journal.js';
+import { applyJobWrite, jobDiff, journaledEvent, type JobWriteInput, type JournalScope, journalOf, nextOrdinal, planEvent, recordEffect, savedEffect, withJournal } from './continuation-journal.js';
+import type { EventRecord } from '../job-events.js';
+
+// The state event of a journaled state change, from its saved write: its time, iteration, source,
+// destination and error.
+const stateEvent = (input: JobWriteInput): EventRecord => {
+  const t = input.transition!;
+  return { ts: t.updated_at, iteration: t.iteration, state: { from: t.from, to: t.to, ...(t.error !== null ? { error: t.error } : {}) } };
+};
 
 // The hand-over part's check of the sandbox's leftover config lock after a session (clearAfter).
 export type ClearAfter = (workspace: string, except: string | undefined, log: { job: Job; iteration: number }) => Promise<void>;
@@ -123,8 +133,9 @@ export class Core implements JobStorePort, LockPort, LivePort, RunnerPort, Notic
     this.#pendingContinuations.set(id, pending);
     const ports = { store: this, locks: this, settings: this };
     try {
-      // The handler's effects are recorded against the continuation (continuationScope).
-      const result = await continuationScope.run(key, work);
+      // The handler's effects are recorded against the continuation (continuationScope), in its journal
+      // when it has one (src/execution/continuation-journal.ts).
+      const result = await continuationScope.run(key, () => withJournal(this.jobs, this.config.stateDir, job, key, work, () => this.applyInFlight(job)));
       await settleContinuation(ports, job, key, true);
       return result;
     } catch (error) {
@@ -248,21 +259,12 @@ export class Core implements JobStorePort, LockPort, LivePort, RunnerPort, Notic
   // at every call site. The state change's decision row (note: who decided, the result files) is
   // recorded around its write; a refused change has none, and the record never changes its outcome.
   async transition(job: Job, to: JobState, action: JobAction, error?: { code: string; message: string }, lines?: string[], note?: DecisionNote): Promise<Job> {
-    checkTransition(job.state, to, action);
+    const journal = journalOf(job);
+    if (journal !== undefined) {
+      return this.#journaledTransition(journal, job, to, action, error, lines, note);
+    }
     const from = job.state;
-    // What a pause interrupted is kept only while the job is paused or parked on a usage limit (with
-    // the limit); why the hand-over did not happen only while ready_for_human_review, and the
-    // hand-over only while handed_over, unless one of its steps was cut off (recover() repairs it).
-    const { error: _previous, paused, limit, handoff_skipped: skipped, handover, ...rest } = job;
-    // The workflow decision this state change publishes (a gate's), written with it.
-    const mark = this.steps.takeMark(job);
-    const next: Job = {
-      ...rest, state: to, updated_at: now(), ...(error !== undefined ? { error } : {}), ...(mark !== undefined ? { workflow_decision: mark } : {}),
-      ...(RESUMABLE_STATES.includes(to) && paused !== undefined ? { paused } : {}),
-      ...(to === 'waiting_limit' && limit !== undefined ? { limit } : {}),
-      ...(to === 'ready_for_human_review' && skipped !== undefined ? { handoff_skipped: skipped } : {}),
-      ...(handover !== undefined && (to === 'handed_over' || handover.step !== null) ? { handover } : {}),
-    };
+    const next = this.#nextJob(job, to, action, error);
     await this.decisions.record(next, from, job.iteration, action, note, async () => {
       await this.jobs.write(next);
       await this.jobs.appendEvent(job.workspace, job.ticket, {
@@ -281,6 +283,67 @@ export class Core implements JobStorePort, LockPort, LivePort, RunnerPort, Notic
     if (action === 'ready' && (to === 'ready_for_human_review' || to === 'handed_over') && this.engine(next) === 'classic') {
       await recordClassicProof(this.config.stateDir, { completedAt: new Date(next.updated_at), source: 'job', job: `${next.workspace}/${next.ticket}` })
         .catch((proofError: unknown) => console.error(`${next.workspace}/${next.ticket}: the classic proof could not be recorded: ${proofError instanceof Error ? proofError.message : String(proofError)}`));
+    }
+    return next;
+  }
+
+  // The job after a state change, refused (illegal_transition) unless JOB_TRANSITIONS allows it.
+  // What a pause interrupted is kept only while the job is paused or parked on a usage limit (with
+  // the limit); why the hand-over did not happen only while ready_for_human_review, and the
+  // hand-over only while handed_over, unless one of its steps was cut off (recover() repairs it).
+  #nextJob(job: Job, to: JobState, action: JobAction, error: { code: string; message: string } | undefined): Job {
+    checkTransition(job.state, to, action);
+    const { error: _previous, paused, limit, handoff_skipped: skipped, handover, continuation_write: _write, ...rest } = job;
+    // The workflow decision this state change publishes (a gate's), written with it.
+    const mark = this.steps.takeMark(job);
+    return {
+      ...rest, state: to, updated_at: now(), ...(error !== undefined ? { error } : {}), ...(mark !== undefined ? { workflow_decision: mark } : {}),
+      ...(RESUMABLE_STATES.includes(to) && paused !== undefined ? { paused } : {}),
+      ...(to === 'waiting_limit' && limit !== undefined ? { limit } : {}),
+      ...(to === 'ready_for_human_review' && skipped !== undefined ? { handoff_skipped: skipped } : {}),
+      ...(handover !== undefined && (to === 'handed_over' || handover.step !== null) ? { handover } : {}),
+    };
+  }
+
+  // A state change of a journaled continuation's handler (src/execution/continuation-journal.ts):
+  // job_write transition/<to>/<n> and event state/<to>/<n>, n the change's ordinal to that state.
+  // Made once: a replay finds job.json written (its continuation_write) and appends only a missing
+  // state event, with its saved time, outside the decision record; a write recorded without its proof
+  // is made again from its saved fields.
+  async #journaledTransition(journal: JournalScope, job: Job, to: JobState, action: JobAction, error: { code: string; message: string } | undefined, lines: string[] | undefined, note: DecisionNote | undefined): Promise<Job> {
+    const n = nextOrdinal(journal, to);
+    const selector = `transition/${to}/${n}`;
+    const tag = { continuation: journal.key, effect: effectId('job_write', selector) };
+    const saved = await savedEffect<JobWriteInput>(journal, 'job_write', selector);
+    const current = (await this.jobs.read(job.workspace, job.ticket)) ?? job;
+    let input = saved?.input;
+    let next: Job;
+    const proved = current.continuation_write?.continuation === tag.continuation && current.continuation_write.effect === tag.effect;
+    if (saved?.entry.done === true || (saved !== undefined && proved)) {
+      next = current;
+    } else {
+      if (input === undefined) {
+        const built = this.#nextJob(job, to, action, error);
+        // The fields against job.json as it is (the handler's own changes to the job included).
+        // Saved redacted (a stop's message among them): the write applies the saved fields.
+        input = await recordEffect(journal, 'job_write', selector, { ...jobDiff(current, built), transition: { action, from: job.state, to, error: error ?? null, iteration: job.iteration, updated_at: built.updated_at } });
+      }
+      // Its state event recorded (from the saved transition) before job.json moves, on a replay of a
+      // recorded write too (a cut may have come before its event): a cut after the write leaves it to append.
+      await planEvent(job, `state/${to}/${n}`, () => stateEvent(input!));
+      next = applyJobWrite(current, input, tag);
+      await this.decisions.record(next, input.transition!.from, input.transition!.iteration, action, note, () => this.jobs.write(next));
+      journal.published = true;
+    }
+    if (saved?.entry.done !== true) {
+      await journal.store.markContinuationEffect(journal.key, 'job_write', selector);
+    }
+    const t = input!.transition!;
+    await journaledEvent(this.jobs, job, `state/${to}/${n}`, () => stateEvent(input!));
+    try {
+      this.#onStateChange(next, t.from, lines);
+    } catch (listenerError) {
+      console.error(listenerError);
     }
     return next;
   }

@@ -9,6 +9,8 @@
 import { readFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { continuationScope } from './workflow-dispatch.js';
+import { digestOf, journaled, journaledEvent, journalOf, savedEffect, scrubTexts } from './continuation-journal.js';
+import { FactoryError } from '../errors.js';
 import type { Config } from '../config.js';
 import { type CodexRunSettings, GATE_REVIEWER, type GateOutcome } from '../gate.js';
 import { type GateOverride, type Job, type JobStore, now, type SimplifyRecord } from '../jobs.js';
@@ -18,6 +20,8 @@ import { REVIEWER, type ReviewOutcome, type StructuredOutcome } from '../review.
 import { recordPublishedResult, recordResult, type ResultAttemptRef, type ResultSite } from '../review-result-store.js';
 import { lastReviewResult, metricsOf, type ResultRole, simplifyResult, verdictResult } from '../review-results.js';
 import type { SimplifyOutput, Suggestion } from '../simplify.js';
+import type { EventRecord } from '../job-events.js';
+import type { TestsRecord } from '../test-command.js';
 
 // The settings of the Claude sessions (the review, the simplification pass, the last review).
 export type ClaudeSettings = Pick<Config, 'reviewModel' | 'reviewEffort'>;
@@ -65,7 +69,25 @@ export async function recordSimplify(jobs: JobStore, job: Job, iteration: number
 // Run as a continuation's adapter (continuationScope), the record and the event carry its key; a
 // replay finds the Skip recorded (the iteration's simplify.json skipped) and writes it no more, and
 // appends the event only when none of that continuation is in the log (a cut between the two).
+// In a continuation's journal (src/execution/continuation-journal.ts) both are its effects: skip <iteration>
+// (the skipped_at and the digest of the suggestions it skips, which must still be those saved) and
+// event simplify_chosen.
 export async function writeSkip(jobs: JobStore, job: Job, record: SimplifyRecord | undefined): Promise<void> {
+  const journal = journalOf(job);
+  if (journal !== undefined && record !== undefined && 'suggestions' in record) {
+    const iteration = job.iteration;
+    const saved = await journaled(job, 'skip', String(iteration), () => ({ source_iteration: iteration, skipped_at: now(), suggestions_sha256: digestOf(record.suggestions)! }),
+      async (input) => (await jobs.readSimplify(job.workspace, job.ticket, input.source_iteration).catch(() => undefined) as { skipped_at?: string } | undefined)?.skipped_at === input.skipped_at,
+      async (input) => {
+        const current = await jobs.readSimplify(job.workspace, job.ticket, input.source_iteration);
+        if (current === undefined || !('suggestions' in current) || digestOf(current.suggestions) !== input.suggestions_sha256) {
+          throw new FactoryError('invalid_state', 'The saved suggestions changed since the Skip was recorded.');
+        }
+        await jobs.writeSimplify(job.workspace, job.ticket, input.source_iteration, { ...current, skipped_at: input.skipped_at, continuation: journal.key });
+      });
+    await journaledEvent(jobs, job, 'simplify_chosen', () => ({ ts: saved.skipped_at, iteration, type: 'simplify_chosen', choice: 'skip', suggestions: record.suggestions.length, continuation: journal.key }));
+    return;
+  }
   const continuation = continuationScope.getStore();
   const keyed = continuation === undefined ? {} : { continuation };
   const saved = await jobs.readSimplify(job.workspace, job.ticket, job.iteration).catch(() => undefined);
@@ -85,7 +107,20 @@ export async function writeSkip(jobs: JobStore, job: Job, record: SimplifyRecord
 // The user's Accept over a review stop: the iteration's gate override (the findings the Accept waives,
 // exactly as listed) and its gate_overridden event; once per iteration, as writeSkip (a continuation's
 // key on both; a replay writes the override no more, and its event only when the log has none of it).
+// In a continuation's journal: gate_override <iteration> (the exact override, its text redacted) and
+// event gate_overridden.
 export async function writeGateOverride(jobs: JobStore, job: Job, override: GateOverride): Promise<void> {
+  const journal = journalOf(job);
+  if (journal !== undefined) {
+    const iteration = job.iteration;
+    const fresh = { at: override.at, code: override.code, unapplied: scrubTexts(job, override.unapplied) as GateOverride['unapplied'] };
+    const saved = await journaled(job, 'gate_override', String(iteration), () => ({ source_iteration: iteration, override: fresh }),
+      async (input) => (await jobs.readGateOverride(job.workspace, job.ticket, input.source_iteration).catch(() => undefined))?.continuation === journal.key,
+      (input) => jobs.writeGateOverride(job.workspace, job.ticket, input.source_iteration, { ...input.override, continuation: journal.key }));
+    const unapplied = saved.override.unapplied;
+    await journaledEvent(jobs, job, 'gate_overridden', () => ({ ts: saved.override.at, iteration, type: 'gate_overridden', code: saved.override.code, unapplied: Array.isArray(unapplied) ? unapplied.length : 0, continuation: journal.key }));
+    return;
+  }
   const continuation = continuationScope.getStore();
   const keyed = continuation === undefined ? {} : { continuation };
   const saved = await jobs.readGateOverride(job.workspace, job.ticket, job.iteration).catch(() => undefined);
@@ -97,6 +132,32 @@ export async function writeGateOverride(jobs: JobStore, job: Job, override: Gate
   await jobs.appendEvent(job.workspace, job.ticket, {
     ts: override.at, iteration: job.iteration, type: 'gate_overridden', code: override.code, unapplied: Array.isArray(override.unapplied) ? override.unapplied.length : 0, ...keyed,
   });
+}
+
+// The user's Accept over a failed or unavailable check (kind tests or e2e), once every check of MR
+// preparation passed: the iteration's record accepted_failing (accepted_at, accepted_from, the run's
+// proof and payload kept) and its event (eventOf). In a continuation's journal: check_waiver <kind>
+// (the original record's digest, accepted_at, accepted_from; a record no longer the original refuses
+// the write) and event <kind>.
+export async function writeCheckWaiver(jobs: JobStore, job: Job, kind: 'tests' | 'e2e', record: TestsRecord, from: TestsRecord['outcome'], eventOf: (at: string, waived: TestsRecord) => EventRecord): Promise<void> {
+  const iteration = job.iteration;
+  const waived = (at: string, accepted: 'failed' | 'unavailable'): TestsRecord => ({ ...record, outcome: 'accepted_failing', accepted_at: at, accepted_from: accepted });
+  const saved = await journaled(job, 'check_waiver', kind, () => ({ original_sha256: digestOf(record)!, accepted_at: now(), accepted_from: from as 'failed' | 'unavailable' }),
+    async (input) => (await jobs.readTests(job.workspace, job.ticket, iteration, kind).catch(() => undefined))?.accepted_at === input.accepted_at,
+    async (input) => {
+      if (journalOf(job) !== undefined && digestOf(await jobs.readTests(job.workspace, job.ticket, iteration, kind)) !== input.original_sha256) {
+        throw new FactoryError('invalid_state', 'The check\'s record changed since its Accept was recorded.');
+      }
+      await jobs.writeTests(job.workspace, job.ticket, iteration, waived(input.accepted_at, input.accepted_from), kind);
+    });
+  await journaledEvent(jobs, job, kind, () => eventOf(saved.accepted_at, waived(saved.accepted_at, saved.accepted_from)));
+}
+
+// The waiver a journaled Accept saved for the check: what its replay stands on, the record it waived
+// being written already; undefined outside a journal or before the waiver was recorded.
+export async function savedWaiver(job: Job, kind: 'tests' | 'e2e'): Promise<{ accepted_from: 'failed' | 'unavailable' } | undefined> {
+  const scope = journalOf(job);
+  return scope === undefined ? undefined : (await savedEffect<{ accepted_from: 'failed' | 'unavailable' }>(scope, 'check_waiver', kind))?.input;
 }
 
 // Whether the job's log holds an event of the type recorded against the continuation.

@@ -719,6 +719,110 @@ test('a held Say counts as delivered only by its own marker (its request\'s ID, 
   assert.deepEqual([taken.length, await heldSays(dir), await sayDelivered(dir, id, { sha256, continuation: 'command:say:A' })], [1, [], true]);
 });
 
+test('a journal-bound Say is delivered only by an answer of its marked prompt\'s own attempt: an assistant message without error or a successful result; never an initialization, a tool result, an error, another or a follow-up attempt\'s message, changed or missing bytes; legacy evidence stands on logs without attempt', async () => {
+  const env = await newEnv('runner-say-journal');
+  const dir = join(env.state, 'jobs', 'app', 'J-1');
+  await mkdir(dir, { recursive: true });
+  const id = await enqueue(dir, { kind: 'say', message: 'Fix the parser.' });
+  await takeRequest(dir);
+  const sha256 = (await heldSay(dir, id))!.sha256;
+  const key = 'command:say:20261212T100000000Z-0000000a';
+  const bound = { sha256, continuation: key, journal: true };
+  const line = (value: Record<string, unknown>): string => `${JSON.stringify({ ts: now(), iteration: 2, ...value })}\n`;
+  const prompt = (attempt?: string): string => line({ prompt: 'Fix the parser.', by: 'user', say: sayMarker(id, key), ...(attempt !== undefined ? { attempt } : {}) });
+  const message = (value: Record<string, unknown>, attempt?: string): string => line({ message: value, ...(attempt !== undefined ? { attempt } : {}) });
+  const A = '20261212T100001000Z-0000000a';
+  const B = '20261212T100002000Z-0000000b';
+  const expect = async (events: string, journal: boolean, legacy: boolean, why: string): Promise<void> => {
+    await writeFile(join(dir, 'events.jsonl'), events);
+    assert.deepEqual([await sayDelivered(dir, id, bound), await sayDelivered(dir, id, { sha256, continuation: key })], [journal, legacy], why);
+  };
+  await expect(prompt(A) + message({ type: 'system', subtype: 'init' }, A), false, true, 'an initialization answers nothing');
+  await expect(prompt(A) + message({ type: 'user', message: { content: [{ type: 'tool_result' }] } }, A), false, true, 'a tool result answers nothing');
+  await expect(prompt(A) + message({ type: 'assistant', error: 'rate_limit', message: { content: [] } }, A), false, true, 'an assistant error answers nothing');
+  await expect(prompt(A) + message({ type: 'result', subtype: 'error_during_execution', is_error: true }, A), false, true, 'a failed result answers nothing');
+  await expect(prompt(A) + message({ type: 'result', subtype: 'success', is_error: true }, A), false, true, 'a success flagged as an error answers nothing');
+  await expect(prompt(A) + message({ type: 'assistant', message: { content: [] } }, B), false, true, 'another attempt\'s answer (a follow-up turn) is not its own');
+  await expect(prompt(A) + message({ type: 'assistant', message: { content: [] } }), false, true, 'an answer without attempt is no attempt\'s');
+  await expect(prompt() + message({ type: 'assistant', message: { content: [] } }), false, true, 'legacy evidence: a log without attempt stands only for an unbound Say');
+  await expect(message({ type: 'assistant', message: { content: [] } }, A) + prompt(A), false, false, 'an answer before the prompt answers nothing');
+  await expect(prompt(A) + message({ type: 'assistant', message: { content: [] } }, A), true, true, 'its own attempt\'s assistant message');
+  await expect(prompt(A) + message({ type: 'result', subtype: 'success', is_error: false }, A), true, true, 'its own attempt\'s successful result');
+  // A redelivery: the same marker on a fresh attempt; the interrupted attempt proved nothing, the new one does.
+  await expect(prompt(A) + message({ type: 'system', subtype: 'init' }, A) + prompt(B) + message({ type: 'assistant', message: { content: [] } }, B), true, true, 'the redelivered attempt answered');
+  // Bytes no longer those bound, or gone: nothing, even with its answer.
+  await writeFile(join(dir, 'events.jsonl'), prompt(A) + message({ type: 'assistant', message: { content: [] } }, A));
+  assert.equal(await sayDelivered(dir, id, { ...bound, sha256: '0'.repeat(64) }), false);
+  await rm(join(dir, 'queue', `.say-${id}.json`));
+  assert.equal(await sayDelivered(dir, id, bound), false);
+});
+
+test('the runner retires a held Say by its journal binding (RunnerWork.sayBinding): undelivered by the journal\'s evidence it goes back on the queue; a binding check that fails keeps it held; delivered it is retired', async () => {
+  const env = await newEnv('runner-say-binding');
+  const dir = join(env.state, 'jobs', 'app', 'J-2');
+  await mkdir(dir, { recursive: true });
+  const id = await enqueue(dir, { kind: 'say', message: 'Fix it.' });
+  await takeRequest(dir);
+  const sha256 = (await heldSay(dir, id))!.sha256;
+  const key = 'command:say:20261212T100000000Z-0000000b';
+  const A = '20261212T100001000Z-0000000a';
+  // Legacy evidence alone (a message without attempt after the marked prompt): enough for an unbound Say, not for a bound one.
+  await writeFile(join(dir, 'events.jsonl'), `${JSON.stringify({ ts: now(), iteration: 2, prompt: 'Fix it.', by: 'user', say: sayMarker(id, key), attempt: A })}\n${JSON.stringify({ ts: now(), iteration: 2, message: { type: 'assistant', message: { content: [] } } })}\n`);
+  let binding: () => Promise<{ sha256: string; continuation: string } | undefined> = async () => { throw new FactoryError('workflow_recovery_invalid', 'Workflow recovery data is missing or invalid.'); };
+  const work = { idle: true, apply: async () => undefined, resume: async () => undefined, recover: async () => undefined, stop: async () => undefined, sayBinding: () => binding() };
+  const original = console.error;
+  console.error = () => undefined;
+  try {
+    await runJob(dir, work);
+  } finally {
+    console.error = original;
+  }
+  assert.deepEqual(await heldSays(dir), [id], 'a failed binding check keeps it held');
+  binding = async () => ({ sha256, continuation: key });
+  const taken: RunnerRequest[] = [];
+  await runJob(dir, { ...work, apply: async (request: RunnerRequest) => void taken.push(request) });
+  assert.deepEqual(taken, [{ kind: 'say', message: 'Fix it.' }], 'undelivered by its journal\'s evidence, it went back on the queue and was applied once');
+  await writeFile(join(dir, 'events.jsonl'), `${JSON.stringify({ ts: now(), iteration: 2, message: { type: 'assistant', message: { content: [] } }, attempt: A })}\n`, { flag: 'a' });
+  await runJob(dir, { ...work, apply: async (request: RunnerRequest) => void taken.push(request) });
+  assert.deepEqual([taken.length, await heldSays(dir), (await readdir(join(dir, 'queue'))).includes(`.said-${id}.json`)], [1, [], true]);
+});
+
+test('a refused Say is retired only when no journal binds it: a binding check that fails, or an unfinished journal that binds it, keeps its request held; an unbound one is retired with its reply', async () => {
+  const env = await newEnv('runner-say-refused');
+  const dir = join(env.state, 'jobs', 'app', 'J-3');
+  await mkdir(dir, { recursive: true });
+  const key = 'command:say:20261212T100000000Z-0000000c';
+  let binding: (id: string) => Promise<{ sha256: string; continuation: string } | undefined> = async () => { throw new FactoryError('workflow_recovery_invalid', 'Workflow recovery data is missing or invalid.'); };
+  const work = {
+    idle: true,
+    apply: async (): Promise<unknown> => { throw new FactoryError('invalid_state', 'not now'); },
+    resume: async () => undefined,
+    recover: async () => undefined,
+    stop: async () => undefined,
+    sayBinding: (id: string) => binding(id),
+  };
+  const original = console.error;
+  console.error = () => undefined;
+  try {
+    // Its binding check fails (the checkpoint is invalid): refused, yet held.
+    const invalid = await enqueue(dir, { kind: 'say', message: 'Fix it.' });
+    await runJob(dir, work);
+    assert.deepEqual(JSON.parse(await readFile(join(dir, 'replies', `${invalid}.json`), 'utf8')), { ok: false, error: { code: 'invalid_state', message: 'not now' } });
+    assert.deepEqual(await heldSays(dir), [invalid], 'a failed binding check keeps it held');
+    // Its unfinished journal binds it (a requeued Say taken and refused again): held.
+    binding = async (id) => (id === invalid ? { sha256: (await heldSay(dir, id))!.sha256, continuation: key } : undefined);
+    await runJob(dir, work);
+    assert.deepEqual(await heldSays(dir), [invalid], 'a journal that binds it keeps it held');
+    // No journal binds it: an explicit refusal delivered nothing, retired.
+    const unbound = await enqueue(dir, { kind: 'say', message: 'Look again.' });
+    await runJob(dir, work);
+    assert.deepEqual(JSON.parse(await readFile(join(dir, 'replies', `${unbound}.json`), 'utf8')), { ok: false, error: { code: 'invalid_state', message: 'not now' } });
+    assert.deepEqual(await heldSays(dir), [invalid], 'the unbound refused Say is retired; the bound one stays held');
+  } finally {
+    console.error = original;
+  }
+});
+
 test('a recovery that throws is logged and the loop goes on: the queued request is answered and the lock released', async (t) => {
   const dir = join(temp, 'recover-throws');
   await mkdir(dir, { recursive: true });

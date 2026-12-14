@@ -23,13 +23,22 @@ import { Execution } from '../src/execution.js';
 import { Core } from '../src/execution/core.js';
 import {
   acceptWaivedIds, classicRouteEnded, DECISION_REQUESTED, decisionMessage, decisionRequestFor, evidenceFor, gateItemId, holdDecisionLock, issueDecisionAuthority, listDecisions, refusePendingDecision, requestHold, resolveDecision,
-  restoreDecisionHold,
+  restoreDecisionHold, resumeDecisions,
 } from '../src/execution/workflow-decisions.js';
+import { DECISIONS_FILE } from '../src/decision-records.js';
+import { journaledLedger, withJournal } from '../src/execution/continuation-journal.js';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { TERMINAL_STATES } from '../src/jobs.js';
+import { nativeCommand } from './support/decision-child.js';
+import { sayBindingOf } from '../src/execution/continuation-effects.js';
+import { WorkflowDispatch, type WorkflowSide } from '../src/execution/workflow-dispatch.js';
+import type { ContinuationRecord } from '../src/workflow-checkpoint-schema.js';
 import { checkpointStore, pinClassic, servePickup, WorkflowRecovery, type WorkflowPorts } from '../src/execution/workflow-dispatch-recovery.js';
 import { questionResult, recordImplementerResult } from '../src/implementer-results.js';
 import { dismissShownComments } from '../src/last-review-choices.js';
 import { removeSuggestion, storeSuggestion } from '../src/planner.js';
-import type { GateRecord, Job } from '../src/jobs.js';
+import type { GateRecord, Job, JobStore } from '../src/jobs.js';
 import { writeGateOverride, writeSkip } from '../src/execution/review-result-hooks.js';
 import type { LedgerEntry } from '../src/ledger.js';
 import { type HeldLock, tryLock } from '../src/pid-lock.js';
@@ -453,9 +462,10 @@ test('a settlement below the engine\'s entry points settles every listed entry i
       assert.deepEqual((await current.core.jobs.readLedger('app', 'T-1')).map((item) => [item.id, item.status, item.settled]), [
         ['R1', 'accepted_risk', { decision: 'accept', note, at: resolution.at }], ['R2', 'user_fix', { decision: 'fix', note, at: resolution.at }], ['R3', 'fixed', null],
       ]);
-      // The classic going on pinned the run: its records are archival, neither listed nor answered again.
+      // The classic going on pinned the run: its records are archival, never answered again; a journaled
+      // continuation the cut left stays listed (guarded) until its pickup finalizes it.
       assert.deepEqual([went.length, went[0]!.workflow_superseded, kept.superseded, kept.decision_requests![request.id]!.continued], [1, 'command', 'command', !cut]);
-      assert.deepEqual(await listDecisions(current.ports, (await current.core.jobs.read('app', 'T-1'))!), []);
+      assert.deepEqual((await listDecisions(current.ports, (await current.core.jobs.read('app', 'T-1'))!)).map((each) => each.id), cut ? [request.id] : []);
       await assert.rejects(resolveDecision(current.ports, going, job, answer), refusedWith('decision_request_unknown'));
     });
     const settles = (await readFile(current.core.jobs.eventsPath('app', 'T-1'), 'utf8')).split('\n').filter((line) => line.includes('"action":"settle"'));
@@ -554,6 +564,9 @@ test('pickup: a staged hold cut off before its stop is published with exactly on
   const moved = await dispute.core.transition(picked!, 'working', 'say');
   const loaded = (await (await checkpointStore(dispute.ports, moved)).load())!;
   assert.equal(await asRunner(dispute.dir, () => restoreDecisionHold(dispute.ports, moved, loaded)), false);
+  // A journaled continuation is carried out by its pickup's finalization (resumeDecisions), never by the hold's restoration.
+  assert.deepEqual((await listDecisions(dispute.ports, moved)).map((each) => each.id), [request.id]);
+  await asRunner(dispute.dir, () => resumeDecisions(dispute.ports, { goOn: async () => undefined, publish: async (j: Job) => j }, moved, loaded));
   assert.deepEqual(await listDecisions(dispute.ports, moved), []);
 });
 
@@ -832,6 +845,8 @@ test('a classic-route answer whose native command refuses goes back to the hold 
   const moved = { ...(await current.core.jobs.read('app', 'T-1'))!, state: 'working' as const, error: undefined };
   await current.core.jobs.write(moved);
   assert.equal(await asRunner(current.dir, async () => restoreDecisionHold(current.ports, moved, (await store.load())!)), false);
+  // Its journal is finalized by the pickup (resumeDecisions), which finds the job gone on.
+  await asRunner(current.dir, async () => resumeDecisions(current.ports, continuations, moved, (await store.load())!));
   const after = (await store.load())!;
   assert.deepEqual([after.decision_requests![request.id]!.continued, typeof after.continuations![resolved.classic!.key]!.continued_at, (await current.core.jobs.read('app', 'T-1'))!.state], [true, 'string', 'working']);
 });
@@ -883,6 +898,234 @@ test('Stop interrupted after the abort was written, before its continuation was 
   const after = (await store.load())!;
   assert.deepEqual([await transitions(), after.decision_requests![request.id]!.continued, typeof after.continuations![`decision:${resolution.id}`]!.continued_at], [1, true, 'string']);
   assert.equal((await current.core.jobs.read('app', 'T-1'))!.worktree, job.worktree);
+});
+
+test('a journaled Stop cut after its abort\'s job.json, before its state event: the pickup carries it on from the saved resolution with no answer given again, the event appended once at the saved time, the request and continuation finalized in one write; a second pickup adds nothing, decision rows included', async () => {
+  const current = await world();
+  await proved(current, 'claude_review');
+  const { request, job } = await fixtureRequest(current, 'cap_reached', 'caps', { kind: 'cap', code: 'review_churn', limit: 3, used: 3, waived_ids: [] }, ['stop', 'accept']);
+  const store = await checkpointStore(current.ports, job);
+  const answer = { request: request.id, head: null, action: 'stop', payload: null, reason: 'Enough.', actor: 'user' };
+  // The cut: the state event of the abort refused once (the runner killed between the two writes).
+  const appendEvent = current.core.jobs.appendEvent.bind(current.core.jobs);
+  let cut = true;
+  current.core.jobs.appendEvent = async (...args: Parameters<typeof appendEvent>) => {
+    if (cut && (args[2] as { state?: { to?: string } }).state?.to === 'aborted') {
+      cut = false;
+      throw new Error('killed');
+    }
+    return appendEvent(...args);
+  };
+  await assert.rejects(asRunner(current.dir, () => resolveDecision(current.ports, continuations, job, answer)), /killed/);
+  const aborted = (await current.core.jobs.read('app', 'T-1'))!;
+  const transitions = async (): Promise<Array<Record<string, unknown>>> => (await readFile(current.core.jobs.eventsPath('app', 'T-1'), 'utf8')).split('\n').filter((line) => line.includes('"to":"aborted"')).map((line) => JSON.parse(line) as Record<string, unknown>);
+  const rows = async (): Promise<string> => readFile(join(current.dir, DECISIONS_FILE), 'utf8').catch(() => '');
+  let checkpoint = (await store.load())!;
+  const key = Object.keys(checkpoint.continuations ?? {}).find((each) => each.startsWith('decision:'))!;
+  assert.deepEqual([aborted.state, aborted.continuation_write, (await transitions()).length], ['aborted', { continuation: key, effect: 'job_write:transition/aborted/1' }, 0]);
+  assert.deepEqual(checkpoint.continuations![key]!.intent!.effects.map((effect) => [effect.kind, effect.selector, effect.done]), [['job_write', 'transition/aborted/1', true], ['event', 'state/aborted/1', false]]);
+  assert.equal(checkpoint.decision_requests![request.id]!.continued, false);
+  // The pickup: no answer given again.
+  await asRunner(current.dir, async () => resumeDecisions(current.ports, continuations, aborted, (await store.load())!));
+  checkpoint = (await store.load())!;
+  const events = await transitions();
+  assert.deepEqual(events.map((event) => [event.ts, event.continuation, event.effect]), [[aborted.updated_at, key, 'event:state/aborted/1']]);
+  assert.deepEqual([checkpoint.decision_requests![request.id]!.continued, typeof checkpoint.continuations![key]!.continued_at, checkpoint.continuations![key]!.intent!.effects.every((effect) => effect.done)], [true, 'string', true]);
+  // A second pickup, and the same answer again, add nothing.
+  const [log, decided] = [await readFile(current.core.jobs.eventsPath('app', 'T-1'), 'utf8'), await rows()];
+  await asRunner(current.dir, async () => resumeDecisions(current.ports, continuations, aborted, (await store.load())!));
+  await asRunner(current.dir, () => resolveDecision(current.ports, continuations, aborted, answer).catch((error: unknown) => error));
+  assert.deepEqual([await readFile(current.core.jobs.eventsPath('app', 'T-1'), 'utf8'), await rows()], [log, decided]);
+  assert.equal((await current.core.jobs.read('app', 'T-1'))!.worktree, job.worktree);
+});
+
+// The answer resolved by a child process (test/support/decision-child.ts) as the job's runner, SIGKILLed
+// right after the writer's matching write (test/support/fault.ts's kill mode).
+function killedAfter(current: World, answer: Record<string, unknown>, writer: string): void {
+  const child = spawnSync(process.execPath, ['--import', new URL('./support/fault.js', import.meta.url).href, fileURLToPath(new URL('./support/decision-child.js', import.meta.url))], {
+    env: { ...process.env, SF_TEST_DECISION: JSON.stringify({ root: current.root, answer }), SF_TEST_FAULT: writer, SF_TEST_FAULT_MARK: join(current.root, `fault-${writer.replace(/\W+/g, '-')}`), SF_TEST_FAULT_MODE: 'kill' },
+    encoding: 'utf8',
+  });
+  assert.equal(child.signal, 'SIGKILL', `the runner was killed after ${writer}: ${child.stdout}${child.stderr}`);
+}
+
+// The job's events.jsonl and decisions.jsonl as they are (what a second pickup must leave alone).
+const logsOf = async (current: World): Promise<string[]> => Promise.all([readFile(current.core.jobs.eventsPath('app', 'T-1'), 'utf8'), readFile(join(current.dir, DECISIONS_FILE), 'utf8').catch(() => '')]);
+const stateEvents = async (current: World, to: string): Promise<Array<Record<string, unknown>>> =>
+  (await readFile(current.core.jobs.eventsPath('app', 'T-1'), 'utf8')).split('\n').filter((line) => line.includes(`"to":"${to}"`)).map((line) => JSON.parse(line) as Record<string, unknown>);
+
+// The pickup of the job's runner (WorkflowRecovery.reconcile's resumeDecisions) twice: the first carries
+// the decision on and finalizes it with its request; the second changes none of the job's logs. The
+// guard holds before (no other mutation admitted) unless the cut came after the finalization.
+async function pickedUpOnce(current: World, request: string, guarded: boolean, replayClassic?: (job: Job, key: string) => Promise<unknown>): Promise<string> {
+  const store = await checkpointStore(current.ports, current.job);
+  if (guarded && !TERMINAL_STATES.includes((await current.core.jobs.read('app', 'T-1'))!.state)) {
+    await assert.rejects(current.core.lockedJob({ workspace: 'app', ticket: 'T-1' }, async () => 'ran'), refusedWith('invalid_state'));
+  }
+  const pickup = (): Promise<void> => asRunner(current.dir, async () => resumeDecisions(current.ports, continuations, (await current.core.jobs.read('app', 'T-1'))!, (await store.load())!, replayClassic));
+  await pickup();
+  const after = (await store.load())!;
+  const key = `decision:${after.decision_requests![request]!.consumed}`;
+  assert.deepEqual([after.decision_requests![request]!.continued, typeof after.continuations![key]!.continued_at, after.continuations![key]!.intent!.effects.filter((effect) => !effect.done)], [true, 'string', []]);
+  const logs = await logsOf(current);
+  await pickup();
+  assert.deepEqual(await logsOf(current), logs, 'a second pickup adds nothing, decision rows included');
+  return key;
+}
+
+for (const writer of ['intent:decision', 'record:job_write', 'write:aborted', 'state:needs_human>aborted', 'final']) {
+  test(`a Stop whose runner is SIGKILLed right after ${writer}: the pickup carries it on from the saved resolution with nothing answered again, one abort and one state event, finalized once; a second pickup adds nothing`, async () => {
+    const current = await world();
+    await proved(current, 'claude_review');
+    const { request } = await fixtureRequest(current, 'cap_reached', 'caps', { kind: 'cap', code: 'review_churn', limit: 3, used: 3, waived_ids: [] }, ['stop', 'accept']);
+    killedAfter(current, { request: request.id, head: null, action: 'stop', payload: null, reason: 'Enough.', actor: 'user' }, writer);
+    await pickedUpOnce(current, request.id, writer !== 'final');
+    assert.equal((await current.core.jobs.read('app', 'T-1'))!.state, 'aborted');
+    assert.equal((await stateEvents(current, 'aborted')).length, 1);
+  });
+}
+
+for (const writer of ['intent:decision', 'ledger', 'event:user_action', 'write:needs_human', 'effect:job_write', 'final']) {
+  test(`a settlement whose runner is SIGKILLed right after ${writer} (the going on classic, the run pinned): the pickup completes it with nothing answered again: one ledger write, one settle event per entry, the pin; finalized once; a second pickup adds nothing`, async () => {
+    const current = await world();
+    await current.core.jobs.writeLedger('app', 'T-1', [entry('R1', 'escalated'), entry('R2', 'open')]);
+    await proved(current, 'implementer');
+    const { request } = await fixtureRequest(current, 'reviewer_dispute', 'disputes', { kind: 'dispute', code: 'escalated', ledger_ids: ['R1', 'R2'] }, ['settle_findings', 'rerun_review'], ['R1', 'R2']);
+    killedAfter(current, { request: request.id, head: null, action: 'settle_findings', payload: [{ id: 'R1', choice: 'accept_risk' }, { id: 'R2', choice: 'must_fix' }], reason: 'R1 is rare.', actor: 'user' }, writer);
+    const key = await pickedUpOnce(current, request.id, writer !== 'final');
+    assert.deepEqual((await current.core.jobs.readLedger('app', 'T-1')).map((item) => `${item.id}:${item.status}`), ['R1:accepted_risk', 'R2:user_fix']);
+    const settles = (await readFile(current.core.jobs.eventsPath('app', 'T-1'), 'utf8')).split('\n').filter((line) => line.includes('"action":"settle"')).map((line) => JSON.parse(line) as Record<string, unknown>);
+    assert.deepEqual(settles.map((event) => [event.id, event.continuation, event.effect]), [['R1', key, 'event:user_action/settle/R1'], ['R2', key, 'event:user_action/settle/R2']]);
+    assert.equal((await current.core.jobs.read('app', 'T-1'))!.workflow_superseded, 'command');
+  });
+}
+
+for (const writer of ['intent:decision', 'record:job_write', 'write:needs_human', 'write:preparing_mr', 'state:needs_human>preparing_mr', 'final']) {
+  test(`a classic-route Accept whose runner is SIGKILLed right after ${writer}: the pickup runs its native command again pinned in its journal (or finds it ran), one state change and its event, finalized once; a second pickup adds nothing`, async () => {
+    const current = await world();
+    await current.core.jobs.writeLedger('app', 'T-1', [entry('R1', 'open')]);
+    await proved(current, 'claude_review');
+    const { request } = await fixtureRequest(current, 'cap_reached', 'caps', { kind: 'cap', code: 'iteration_limit', limit: 3, used: 3, waived_ids: ['R1'] }, ['stop', 'accept']);
+    killedAfter(current, { request: request.id, head: null, action: 'accept', payload: null, reason: 'Ship it.', actor: 'user' }, writer);
+    await pickedUpOnce(current, request.id, writer !== 'final', (job, key) => nativeCommand(current.core, job, key));
+    const job = (await current.core.jobs.read('app', 'T-1'))!;
+    assert.deepEqual([job.state, job.workflow_superseded], ['preparing_mr', 'command']);
+    assert.equal((await stateEvents(current, 'preparing_mr')).length, 1);
+  });
+}
+
+// A stock continuation staged and applied on the world's job: workflow route, intent at iteration 2 with
+// the effects given; its key.
+async function stagedJournal(current: World, extra: Partial<ContinuationRecord> = {}): Promise<string> {
+  const store = await checkpointStore(current.ports, current.job);
+  return asRunner(current.dir, async () => {
+    const attempt = (await store.load())!.position.attempt!;
+    const decision = { source: { stepId: 'a', attempt, iterations: 2, edgeUses: {} }, findings: [], iterationDelta: 0 as const, kind: 'retry' as const, to: 'a', rule: { kind: 'edge' as const, edgeId: 'told', edgeIndex: 0 } };
+    const key = `command:${extra.action === 'say' ? 'say' : 'accept'}:${attempt}`;
+    await store.stageContinuation(key, { action: 'accept', original_stop: { code: 'escalated', message: 'm' }, continued_at: null, route: 'workflow', decision, destination_attempt: null, intent: { iteration: 2, effects: [] }, ...extra } as ContinuationRecord);
+    await store.applyDecision(key);
+    return key;
+  });
+}
+
+test('a ledger write replayed from its journal is made only over the ledger it was computed from: one changed since is a checkpoint_conflict and stays as it is; the saved result already there is its proof, nothing written', async () => {
+  const before = [entry('R1', 'open')];
+  const settled = [entry('R1', 'accepted_risk')];
+  // A settlement's ledger write recorded in its continuation's journal, then cut before its write.
+  const cutOff = async (): Promise<{ current: World; replay: (jobs: Pick<JobStore, 'readLedger' | 'writeLedger'>) => Promise<unknown>; ledger: () => Promise<LedgerEntry[]>; done: () => Promise<boolean | undefined> }> => {
+    const current = await world();
+    await proved(current, 'implementer');
+    const key = await stagedJournal(current);
+    await current.core.jobs.writeLedger('app', 'T-1', before);
+    const job = (await current.core.jobs.read('app', 'T-1'))!;
+    const replay = (jobs: Pick<JobStore, 'readLedger' | 'writeLedger'>): Promise<unknown> =>
+      asRunner(current.dir, () => withJournal(current.core.jobs, current.core.config.stateDir, job, key, () => journaledLedger(jobs, job, 'settle', () => ({ ledger: settled }))));
+    const cut = { readLedger: (workspace: string, ticket: string) => current.core.jobs.readLedger(workspace, ticket), writeLedger: async (): Promise<void> => { throw new Error('cut'); } };
+    await assert.rejects(replay(cut), /cut/);
+    const done = async (): Promise<boolean | undefined> => (await (await checkpointStore(current.ports, job)).load())!.continuations![key]!.intent!.effects.find((effect) => effect.kind === 'ledger')?.done;
+    assert.equal(await done(), false);
+    return { current, replay, ledger: () => current.core.jobs.readLedger('app', 'T-1'), done };
+  };
+  // The ledger changed after the effect was recorded: the replay refuses and leaves it, the effect unproved.
+  const changedSince = await cutOff();
+  const changed = [entry('R1', 'open'), entry('R2', 'open')];
+  await changedSince.current.core.jobs.writeLedger('app', 'T-1', changed);
+  await assert.rejects(changedSince.replay(changedSince.current.core.jobs), refusedWith('checkpoint_conflict'));
+  assert.deepEqual([await changedSince.ledger(), await changedSince.done()], [changed, false]);
+  // Still the ledger it was computed from: the saved result written once, the effect marked.
+  const unchanged = await cutOff();
+  await unchanged.replay(unchanged.current.core.jobs);
+  assert.deepEqual([await unchanged.ledger(), await unchanged.done()], [settled, true]);
+  // The saved result already there (the write made before the cut): its proof; no write is made.
+  const written = await cutOff();
+  await written.current.core.jobs.writeLedger('app', 'T-1', settled);
+  const refusing = { readLedger: (workspace: string, ticket: string) => written.current.core.jobs.readLedger(workspace, ticket), writeLedger: async (): Promise<void> => assert.fail('no write is made') };
+  await written.replay(refusing);
+  assert.deepEqual([await written.ledger(), await written.done()], [settled, true]);
+});
+
+test('an unfinished journal keeps the guard: one staged a moment ago (no effect yet) and a fully marked prefix are both unfinished; only its finalization releases the job', async () => {
+  const current = await world();
+  await proved(current, 'implementer');
+  const key = await stagedJournal(current);
+  const store = await checkpointStore(current.ports, current.job);
+  const job = (await current.core.jobs.read('app', 'T-1'))!;
+  const notCarriedOut = refusedWith('invalid_state', 'A command of this job is not carried out yet: its runner reconciles it first, then takes the next command. Only Abort and Reset change the job meanwhile.');
+  // A journal with no effect: every recorded effect done, still unfinished.
+  await assert.rejects(refusePendingDecision(current.ports, job), notCarriedOut);
+  // A prefix recorded and marked (the handler cut before its next effect): still unfinished.
+  await asRunner(current.dir, async () => {
+    await store.recordContinuationEffect(key, { kind: 'ledger', selector: 'accept', input_sha256: createHash('sha256').update('x').digest('hex') });
+    await store.markContinuationEffect(key, 'ledger', 'accept');
+  });
+  await assert.rejects(refusePendingDecision(current.ports, job), notCarriedOut);
+  // Finalized: the job is free.
+  await asRunner(current.dir, () => store.finalizeContinuation(key, STARTED));
+  await refusePendingDecision(current.ports, job);
+});
+
+test('a journal-bound Say keeps its binding after its run is pinned to classic: validated on the pinned job and exposed by the dispatch by the claim engine, so only the journal\'s stricter evidence retires it', async () => {
+  const current = await world();
+  await proved(current, 'implementer');
+  const id = await enqueue(current.dir, { kind: 'say', message: 'Look again.' });
+  await takeRequest(current.dir);
+  const { sha256 } = (await heldSay(current.dir, id))!;
+  const key = await stagedJournal(current, { action: 'say', input: { request_id: id, sha256 }, intent: { iteration: 2, effects: [{ kind: 'say', selector: id, input_sha256: sha256, done: false }] } });
+  // Another command, admitted while the Say's turn could run here, pinned the run.
+  const pinned = await asRunner(current.dir, async () => pinClassic(current.ports, (await current.core.jobs.read('app', 'T-1'))!, 'command'));
+  assert.equal(pinned.workflow_superseded, 'command');
+  assert.deepEqual(await sayBindingOf(current.ports, pinned, id), { sha256, continuation: key });
+  const classic = { idle: true, apply: async () => undefined, resume: async () => undefined, recover: async () => undefined, stop: async () => undefined };
+  const side = { sayBinding: (job: Job, request: string) => sayBindingOf(current.ports, job, request) } as unknown as WorkflowSide;
+  const dispatch = new WorkflowDispatch(classic, side, current.core.engine, async () => current.core.jobs.read('app', 'T-1'));
+  assert.deepEqual(await dispatch.sayBinding(id), { sha256, continuation: key });
+  // A marked prompt followed only by an initialization: the legacy evidence would retire it, the journal's keeps it held.
+  const attempt = '20261212T100001000Z-0000000a';
+  await writeFile(current.core.jobs.eventsPath('app', 'T-1'), `${JSON.stringify({ ts: STARTED, iteration: 2, prompt: 'Look again.', by: 'user', say: sayMarker(id, key), attempt })}\n${JSON.stringify({ ts: STARTED, iteration: 2, message: { type: 'system', subtype: 'init' }, attempt })}\n`);
+  assert.deepEqual([await sayDelivered(current.dir, id, { sha256, continuation: key, journal: true }), await sayDelivered(current.dir, id)], [false, true]);
+});
+
+test('a journaled continuation is never withdrawn once an effect of it is recorded: a drop or an abandon conflicts and leaves its journal; a legacy one beside it on the same job is dropped as before', async () => {
+  const current = await world();
+  const store = await checkpointStore(current.ports, current.job);
+  await proved(current, 'implementer');
+  await asRunner(current.dir, async () => {
+    const checkpoint = (await store.load())!;
+    const attempt = checkpoint.position.attempt!;
+    const decision = { source: { stepId: 'a', attempt, iterations: 2, edgeUses: {} }, findings: [], iterationDelta: 0 as const, kind: 'retry' as const, to: 'a', rule: { kind: 'edge' as const, edgeId: 'told', edgeIndex: 0 } };
+    const journaledKey = `command:accept:${attempt}`;
+    await store.stageContinuation(journaledKey, { action: 'accept', original_stop: { code: 'escalated', message: 'm' }, continued_at: null, route: 'workflow', decision, destination_attempt: null, intent: { iteration: 2, effects: [] } });
+    await store.applyDecision(journaledKey);
+    await store.recordContinuationEffect(journaledKey, { kind: 'ledger', selector: 'accept', input_sha256: createHash('sha256').update('x').digest('hex') });
+    await assert.rejects(store.dropContinuation(journaledKey), { code: 'checkpoint_conflict' });
+    await assert.rejects(store.dropContinuation(journaledKey, true), { code: 'checkpoint_conflict' });
+    assert.equal((await store.load())!.continuations![journaledKey]!.intent!.effects.length, 1);
+    // A legacy (unjournaled) continuation on the same job: staged, never applied, dropped as before.
+    const legacyKey = `command:retry:${attempt}`;
+    await store.stageContinuation(legacyKey, { action: 'retry', original_stop: { code: 'tests_unavailable', message: 'm' }, continued_at: null, route: 'classic' });
+    const dropped = await store.dropContinuation(legacyKey);
+    assert.deepEqual([dropped.continuations?.[legacyKey], dropped.continuations?.[journaledKey]?.action], [undefined, 'accept']);
+  });
 });
 
 test('a Say continuation picked up again and again: undelivered, its held request goes back on the queue once; once delivered, it is carried out once and the request retired; no pin', async () => {
@@ -1124,9 +1367,15 @@ test('an Accept of a review stop the native handler admits is consumed with a cl
   const record = checkpoint.continuations![resolved.classic!.key]!;
   assert.deepEqual([record.route, record.action, record.original_stop.code, record.continued_at, checkpoint.decision_requests![request.id]!.consumed !== null], ['classic', 'accept', request.stop_code, null, true]);
   assert.equal((await current.core.jobs.read('app', 'T-1'))!.error?.code, request.stop_code);
-  // While its native handler carries it out, the request no longer refuses the job's mutations.
-  assert.deepEqual(await listDecisions(current.ports, (await current.core.jobs.read('app', 'T-1'))!), []);
-  await current.core.lockedJob({ workspace: 'app', ticket: 'T-1' }, async () => 'ran');
+  // Its journal stays guarded (listed, mutations refused) until it is finalized, but for its own native
+  // handler, which carries it out in that journal.
+  const scope = { workspace: 'app', ticket: 'T-1' };
+  assert.deepEqual((await listDecisions(current.ports, (await current.core.jobs.read('app', 'T-1'))!)).map((each) => each.id), [request.id]);
+  await assert.rejects(current.core.lockedJob(scope, async () => 'ran'), refusedWith('invalid_state'));
+  await withJournal(current.core.jobs, current.core.config.stateDir, (await current.core.jobs.read('app', 'T-1'))!, resolved.classic!.key, async () => {
+    assert.deepEqual(await listDecisions(current.ports, (await current.core.jobs.read('app', 'T-1'))!), []);
+    assert.equal(await current.core.lockedJob(scope, async () => 'ran'), 'ran');
+  });
   // Answered again with the same Accept: the same continuation, staged once.
   const again = await asRunner(current.dir, () => resolveDecision(current.ports, continuations, job, { request: request.id, head: resolved.result.resolution_id, action: 'accept', payload: null, reason: 'Ship it.', actor: 'user' }).catch((error: unknown) => error));
   assert.ok(!(again instanceof Error) || (again as FactoryError).code === 'invalid_state', String(again));

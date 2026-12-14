@@ -10,7 +10,7 @@ import { writeFileAtomic } from './atomic.js';
 import { validContinues } from './continues.js';
 import { FactoryError } from './errors.js';
 import { runGit } from './git.js';
-import { earlierFixes, fixPath, fixSections, type FixStage, type FixVisibility, footerLine, migrateLegacyFixes, renderFixTask } from './fix-history.js';
+import { type FixStage, fixTaskText, fixText, type FixVisibility, migrateLegacyFixes } from './fix-history.js';
 import { carriedEstimate, checkFactoryPlan, guardJiraWrite, hasJiraMarks, jiraPrefix, jiraTaskPoints, splitAdvice } from './jira-plan.js';
 import { type Job, TASK_POINTS, type TaskPoints, TERMINAL_STATES, type JobStore } from './jobs.js';
 import { withLock } from './pid-lock.js';
@@ -662,6 +662,8 @@ export interface FixRequest {
   title?: string;
   stage: FixStage;
   record?: (sha256: string, stage: FixStage) => Promise<unknown>;
+  // A journal's repair of a Fix applied already (src/execution/continuation-effects.ts): its saved parts made again.
+  repair?: true;
 }
 
 // Appends the job's Fix at iteration fix: "## Fix N[: title]", a blank line and the body, saved
@@ -673,7 +675,7 @@ export interface FixRequest {
 // it holds that text already. Returns the Task text, the Fix's full text and how the Task shows it.
 export function appendFix(workspace: Workspace, jobs: JobStore, job: Job, request: FixRequest): Promise<{ text: string; fullFix: string; visibility: FixVisibility }> {
   return serialized(async () => {
-    if (job.last_applied_fix?.n === request.fix) {
+    if (job.last_applied_fix?.n === request.fix && request.repair !== true) {
       throw new FactoryError('invalid_state', `The Fix of iteration ${request.fix} was applied already; another needs the next iteration.`);
     }
     // The ticket's Task write lock from the read of the Task to the record, as writeTaskSerialized.
@@ -699,13 +701,12 @@ async function appendFixLocked(workspace: Workspace, jobs: JobStore, job: Job, r
     if ((await jobs.readLegacyFixIndex(job.workspace, ticket)) === undefined) {
       await migrateLegacyFixes(jobs, job, task);
     }
-    fullFix = `## Fix ${fix}${title !== undefined ? `: ${title}` : ''}\n\n${content}\n`;
+    fullFix = fixText(fix, title, content);
     stage = request.stage;
     await jobs.writeFixLedger(job.workspace, ticket, fix, stage);
     await jobs.writeFix(job.workspace, ticket, address, fullFix);
   }
-  const pointers = (await earlierFixes(jobs, job, fix)).map((row) => row.pointer);
-  const { text, visibility } = renderFixTask(fixSections(task).base, pointers, fullFix, footerLine(fixPath(address), job.created_at), MAX_TASK_BYTES);
+  const { text, visibility } = await fixTaskText(jobs, job, task, fix, fullFix, MAX_TASK_BYTES);
   const buffer = checkTaskContent(ticket, text);
   const sha256 = text === task ? taskSha256(text) : (await writeTaskFile(workspace, ticket, buffer)).sha256;
   const { record } = request;

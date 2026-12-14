@@ -165,6 +165,21 @@ export function withoutPointerSuffixes(text: string): string {
 const bytes = (text: string): number => Buffer.byteLength(text, 'utf8');
 const SEPARATOR = '\n\n';
 
+// The full text of a Fix appended at iteration fix: its heading ("## Fix N", ": <title>" after the
+// number when it has one), a blank line and its body.
+export const fixText = (fix: number, title: string | null | undefined, body: string): string => `## Fix ${fix}${title !== undefined && title !== null ? `: ${title}` : ''}\n\n${body}\n`;
+
+// The Task text a Fix of iteration fix leaves (renderFixTask within max bytes over task's base, the
+// pointer lines of the job's earlier Fixes and the Fix's full text), the Task's legacy Fix sections
+// saved first at the job's first append (migrateLegacyFixes). Under the Task write lock.
+export async function fixTaskText(jobs: JobStore, job: Job, task: string, fix: number, full: string, max: number): Promise<{ text: string; visibility: FixVisibility }> {
+  if ((await jobs.readLegacyFixIndex(job.workspace, job.ticket)) === undefined) {
+    await migrateLegacyFixes(jobs, job, task);
+  }
+  const pointers = (await earlierFixes(jobs, job, fix)).map((row) => row.pointer);
+  return renderFixTask(fixSections(task).base, pointers, full, footerLine(fixPath({ kind: 'iteration', n: fix }), job.created_at), max);
+}
+
 // The Task text of base, the earlier Fixes' pointer lines and the latest Fix (full, its exact saved
 // text, footer the line naming its file) within max UTF-8 bytes: all of them when they fit; else the
 // smaller of the full Fix and its heading with the footer is reserved, the oldest pointers dropped

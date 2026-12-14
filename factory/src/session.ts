@@ -10,12 +10,11 @@
 // With the sandbox on, every query's Claude Code runs inside the bwrap wrapper (session-wrapper.ts); a
 // missing bwrap, or a wrapper that fails before Claude Code answers, fails the turn with
 // sandbox_unavailable, and Claude Code is never started without it.
-// With toolStall, a Bash call the watch finds hung (tool-stall.ts) ends the turn; the turn's
-// instruction is sent once more with the stall note, and a second stall in the chain fails it with
-// tool_stalled.
-// Each turn taken from the queue (a prompt sent, a continuation, a resend) is an attempt with its
-// own id (attemptId of the time it was taken): turnStarted is told then, and turnFinished once it
-// ended, however it ended, before the next one is taken or idle is told; a dropped prompt has none.
+// With toolStall, a Bash call the watch finds hung (tool-stall.ts) ends the turn; the turn's instruction
+// is sent once more with the stall note, and a second stall in the chain fails it with tool_stalled.
+// Each turn taken from the queue (a prompt sent, a continuation, a resend) is an attempt with its own id
+// (attemptId of the time it was taken): turnStarted is told then, and turnFinished once it ended,
+// however it ended, before the next one is taken or idle is told; a dropped prompt has none.
 import type { SandboxSettings, SDKMessage, SDKResultMessage, SpawnedProcess, SpawnOptions } from '@anthropic-ai/claude-agent-sdk';
 import type { ChildProcess } from 'node:child_process';
 import { lstat } from 'node:fs/promises';
@@ -49,8 +48,7 @@ const CLAUDE_SESSION_MARKERS = new Set([
   'CLAUDE_PID',
   'CLAUDE_EFFORT',
 ]);
-// No SSH_AUTH_SOCK: the factory fetches and pushes itself, outside the sandbox, so no
-// session needs the user's SSH agent.
+// No SSH_AUTH_SOCK: the factory fetches and pushes itself, outside the sandbox, so no session needs the user's SSH agent.
 const KEPT_NAMES = new Set(['PATH', 'HOME', 'LANG', 'LANGUAGE', 'TERM', 'USER', 'LOGNAME', 'SHELL', 'TMPDIR', 'TZ']);
 const KEPT_PATTERN = /^(LC_\w+|XDG_\w+|(HTTPS?|ALL|NO)_PROXY|(https?|all|no)_proxy|ANTHROPIC_\w+|CLAUDE_\w+)$/;
 // The cloud providers' credentials: passed only when Claude Code itself runs on Bedrock or
@@ -60,8 +58,7 @@ const CLOUD_PROVIDER_SWITCHES = ['CLAUDE_CODE_USE_BEDROCK', 'CLAUDE_CODE_USE_VER
 // A provider switch is on unless it is unset or plainly off; an unknown value counts as on, so a
 // Bedrock or Vertex setup never loses its credentials.
 const switchOn = (value: string | undefined): boolean => value !== undefined && !['', '0', 'false', 'no', 'off'].includes(value.trim().toLowerCase());
-// The passed variables sandboxed commands never see: the Anthropic and cloud credentials
-// and the OAuth token Claude Code itself uses.
+// The passed variables sandboxed commands never see: the Anthropic and cloud credentials and the OAuth token Claude Code uses.
 const SANDBOX_HIDDEN_PATTERN = /^(ANTHROPIC_\w+|AWS_\w+|GOOGLE_\w+|CLOUD_ML_\w+|CLAUDE_CODE_OAUTH_TOKEN)$/;
 
 // The child's environment: the basics, proxies and the Anthropic/Claude auth variables, and the
@@ -211,6 +208,8 @@ interface Queued {
   // A held Say's delivery evidence (runner.ts's sayMarker: its request's ID, and the continuation's that
   // sent it), recorded with the prompt as its turn starts; absent otherwise.
   say?: string | undefined;
+  // A journaled continuation's launch of this turn (its key), recorded with the prompt: the launch's proof.
+  launch?: string | undefined;
   // The image blocks sent after the prompt text; a continuation has none.
   images?: ImageRef[] | undefined;
   // Continuations sent before this prompt in its chain: 0 for a prompt sent, n for the nth continuation.
@@ -274,11 +273,11 @@ export type IdleOutcome = (
 ) & { settled?: SettledTurn | undefined };
 
 export interface SessionHooks {
-  // Every SDK message, in order; awaited before the next one is handled.
-  message(message: SDKMessage): Promise<void>;
-  // A prompt is about to be sent as a turn; continued: as in Queued (0 starts a chain); images: the
-  // image blocks that go with it, if any; by and said: who it is from and the user's own words, as in Queued.
-  prompt(prompt: string, continued: number, images: ImageRef[] | undefined, by: PromptSender, said?: string, say?: string): Promise<void>;
+  // Every SDK message, in order; awaited before the next one is handled. attempt: its turn's (StartedTurn.attempt).
+  message(message: SDKMessage, attempt?: string): Promise<void>;
+  // A prompt is about to be sent as a turn; continued: as in Queued (0 starts a chain); images: the image blocks
+  // that go with it, if any; by, said and launch: as in Queued; attempt: the turn's, as on its messages.
+  prompt(prompt: string, continued: number, images: ImageRef[] | undefined, by: PromptSender, said?: string, say?: string, attempt?: string, launch?: string): Promise<void>;
   // A turn ended at maxTurns; without this hook it fails with max_turns as any failed turn.
   turnLimit?(turn: LimitedTurn): Promise<LimitAnswer>;
   // A turn's stream stayed open the grace time after its result (waitedS: that time in seconds); the
@@ -411,12 +410,14 @@ export class ImplementerSession {
   // goes to query() as the string. by: who the prompt is from; 'user' only for the user's own words
   // or a note or comments they chose to send, so anything else is never read as theirs. said: with
   // 'user', the user's own words when the prompt puts text of the factory's before them. say: a held
-  // Say's delivery evidence, recorded with the prompt (Queued's).
-  send(prompt: string, disallowedTools: string[], images?: ImageRef[], by: PromptSender = 'factory', said?: string, say?: string): void {
+  // Say's delivery evidence, recorded with the prompt (Queued's); launch: a continuation's launch key (Queued's).
+  send(prompt: string, disallowedTools: string[], images?: ImageRef[], by: PromptSender = 'factory', said?: string, say?: string, launch?: string): void {
     if (this.#closed) {
       throw new Error('The session is closed.');
     }
-    this.#queue.push({ prompt, disallowedTools, by, ...(by === 'user' && said !== undefined ? { said } : {}), ...(say !== undefined ? { say } : {}), continued: 0, stalls: 0, ...(images !== undefined && images.length > 0 ? { images } : {}) });
+    this.#queue.push({
+      prompt, disallowedTools, by, ...(by === 'user' && said !== undefined ? { said } : {}), ...(say !== undefined ? { say } : {}), ...(launch !== undefined ? { launch } : {}), continued: 0, stalls: 0, ...(images !== undefined && images.length > 0 ? { images } : {}),
+    });
     if (!this.#running) {
       this.#running = true;
       this.#drained = this.#drain();
@@ -455,7 +456,7 @@ export class ImplementerSession {
         const started = await this.#started(next);
         let turn: TurnResult;
         try {
-          turn = await this.#turn(next);
+          turn = await this.#turn(next, started.attempt);
         } catch (error) {
           let again: Queued;
           try {
@@ -614,10 +615,10 @@ export class ImplementerSession {
     return failure === undefined ? undefined : new TurnError(SANDBOX_UNAVAILABLE, failure);
   }
 
-  async #turn(next: Queued): Promise<TurnResult> {
+  async #turn(next: Queued, attempt: string): Promise<TurnResult> {
     const { prompt, disallowedTools, images } = next;
     this.#calls = [];
-    await this.#hooks.prompt(prompt, next.continued, images, next.by, next.said, next.say);
+    await this.#hooks.prompt(prompt, next.continued, images, next.by, next.said, next.say, attempt, next.launch);
     // Claude's query(), loaded once by the first turn (later ones reuse it); a failed load fails the turn.
     const { query } = await import('@anthropic-ai/claude-agent-sdk');
     // Closed while the hook ran (it reads the worktree) or the SDK loaded: no turn starts.
@@ -734,7 +735,7 @@ export class ImplementerSession {
         if (message.type === 'result') {
           this.#seen.result = message;
         }
-        await this.#hooks.message(message);
+        await this.#hooks.message(message, attempt);
         if (message.type === 'system' && message.subtype === 'init') {
           if (message.permissionMode !== mode) {
             throw new TurnError('permission_mode_mismatch', `The Implementer reported permission mode "${message.permissionMode}" instead of "${mode}".`);

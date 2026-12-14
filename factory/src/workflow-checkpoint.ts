@@ -40,9 +40,11 @@ import type { ProviderLimit, WorkflowContext, WorkflowDecision, WorkflowPosition
 import { consumeResolution, type ResolutionInput, resolveRequest, stageRequest, type WorkflowDecisionRequestV1, type WorkflowDecisionResolution } from './workflow-decision-records.js';
 import type { ParallelPlan } from './workflow-parallel.js';
 import {
-  type AcceptRecord, acceptTargets, activeAttempts, type AttemptRecord, type BoundResultRef, CHECKPOINT_FILE, type ContinuationRecord, type EffectIntent, effectKey, type EffectProof, type EffectReceipt, type EffectRecord, effectSettled,
-  freshAttempt, type JoinRecord, joinFits, nodeIds, parseCheckpoint, parseDecision, planFits, PROVIDERS, receiptMatches, safeArtifactPath, type SessionReference, type Superseded, type Usage, type UsageKey, withdrawContinuation, type WorkflowCheckpointV1,
+  type AcceptRecord, activeAttempt, activeAttempts, activeJoin, applyAccept, type AttemptRecord, type BoundResultRef, CHECKPOINT_FILE, type ContinuationRecord, type EffectIntent, effectKey, type EffectProof, type EffectReceipt, effectRecordOf,
+  existing, freshAttempt, joinFits, nodeIds, parseCheckpoint, parseDecision, planFits, PROVIDERS, receiptMatches, requireSettled, safeArtifactPath, type SessionReference, type Superseded, type Usage, type UsageKey, withdrawContinuation,
+  type WorkflowCheckpointV1,
 } from './workflow-checkpoint-schema.js';
+import { appendEffect, type JournalEffect, type JournalKind, markEffect, stagedForm } from './workflow-continuation-journal.js';
 import { canonical, parseStateJson, readStateBytes, readVerifiedSnapshot, stateError, type VerifiedSnapshot } from './workflow-snapshot.js';
 
 // A bound result's canonical path and verified read live with the result files; the checkpoint's
@@ -304,14 +306,16 @@ export class WorkflowCheckpointStore {
 
   // A continuation staged under its key, continued_at null, with a workflow route's decision staged
   // in the same replacement (stageDecision's rules, an Accept's record with it): the same record again
-  // is inert, another under the key checkpoint_conflict. Its original stop's message is redacted.
+  // is inert, another under the key checkpoint_conflict. Its original stop's message is redacted. The
+  // same record compares whether it has an intent and the intent's iteration, never its effects: a
+  // repeat keeps the stored journal.
   stageContinuation(key: string, record: ContinuationRecord, accept?: AcceptRecord): Promise<WorkflowCheckpointV1> {
     return this.#change((checkpoint, snapshot) => {
       const next = existing(checkpoint);
       const kept: ContinuationRecord = { ...record, original_stop: { code: record.original_stop.code, message: safeText(record.original_stop.message, this.#scrub) }, continued_at: null };
       const found = next.continuations?.[key];
-      // The same record again (whatever became of its decision since) is inert.
-      const plain = (each: ContinuationRecord): string => canonical({ ...each, continued_at: null, ...(each.route === 'workflow' ? { decision: null, destination_attempt: null } : {}) });
+      // The same record again (whatever became of its decision and its journal since) is inert.
+      const plain = (each: ContinuationRecord): string => stagedForm(each as ContinuationRecord & Record<string, unknown>);
       if (found !== undefined && plain(found) !== plain(kept)) {
         throw conflict();
       }
@@ -337,6 +341,47 @@ export class WorkflowCheckpointStore {
         throw conflict();
       }
       return record.destination_attempt === attempt ? undefined : (record.destination_attempt = attempt, next);
+    });
+  }
+
+  // An effect of a journaled continuation recorded before its write (src/workflow-continuation-journal.ts's
+  // appendEffect): done false; the same input again inert, even once carried out; another input,
+  // a continuation without intent or a new effect on a carried-out one checkpoint_conflict.
+  recordContinuationEffect(key: string, entry: Omit<JournalEffect, 'done'>): Promise<WorkflowCheckpointV1> {
+    return this.#change((checkpoint) => {
+      const next = existing(checkpoint);
+      return appendEffect(next.continuations?.[key], entry) ? next : undefined;
+    });
+  }
+
+  // An effect marked done once its durable proof was seen: once (inert again); a missing one
+  // checkpoint_conflict.
+  markContinuationEffect(key: string, kind: JournalKind, selector: string): Promise<WorkflowCheckpointV1> {
+    return this.#change((checkpoint) => {
+      const next = existing(checkpoint);
+      return markEffect(next.continuations?.[key], kind, selector) ? next : undefined;
+    });
+  }
+
+  // A journaled continuation finalized: continued_at set and, for a consumed decision, its request
+  // marked continued, in one replacement; only once every effect has its proof (else
+  // checkpoint_conflict). Inert when both are set already.
+  finalizeContinuation(key: string, at: string, requestIdValue?: string): Promise<WorkflowCheckpointV1> {
+    return this.#change((checkpoint) => {
+      const next = existing(checkpoint);
+      const record = next.continuations?.[key];
+      const entry = requestIdValue === undefined ? undefined : next.decision_requests?.[requestIdValue];
+      if (record?.intent === undefined || record.intent.effects.some((effect) => !effect.done) || (requestIdValue !== undefined && (entry === undefined || entry.consumed === null))) {
+        throw conflict();
+      }
+      if (record.continued_at !== null && (entry === undefined || entry.continued)) {
+        return undefined;
+      }
+      record.continued_at ??= at;
+      if (entry !== undefined) {
+        entry.continued = true;
+      }
+      return next;
     });
   }
 
@@ -521,7 +566,7 @@ export class WorkflowCheckpointStore {
   recordEffectReceipt(receipt: EffectReceipt): Promise<WorkflowCheckpointV1> {
     return this.#change((checkpoint) => {
       const next = existing(checkpoint);
-      const record = effectRecord(next, receipt.key, receipt.attempt);
+      const record = effectRecordOf(next, receipt.key, receipt.attempt);
       if (record.receipt !== undefined && canonical(record.receipt) === canonical(receipt)) {
         return undefined;
       }
@@ -540,7 +585,7 @@ export class WorkflowCheckpointStore {
   recordEffectProof(key: string, attempt: string, proof: EffectProof): Promise<WorkflowCheckpointV1> {
     return this.#change((checkpoint) => {
       const next = existing(checkpoint);
-      const record = effectRecord(next, key, attempt);
+      const record = effectRecordOf(next, key, attempt);
       if (record.proof !== undefined && canonical(record.proof) === canonical(proof)) {
         return undefined;
       }
@@ -736,65 +781,4 @@ export class WorkflowCheckpointStore {
       return kept;
     });
   }
-}
-
-// The Accept set on the cursor's completed attempt (recordAccept's rules): true when set, false when
-// the same one is there already; checkpoint_conflict for another target or another Accept.
-function applyAccept(checkpoint: WorkflowCheckpointV1, accept: AcceptRecord): boolean {
-  const attempt = checkpoint.position.attempt;
-  const record = attempt === null ? undefined : checkpoint.attempts[attempt];
-  if (attempt === null || record === undefined || record.disposition !== 'completed' || !acceptTargets(checkpoint, attempt).has(accept.targetAttempt)) {
-    throw conflict();
-  }
-  if (record.accept !== undefined) {
-    if (canonical(record.accept) === canonical(accept)) {
-      return false;
-    }
-    throw conflict();
-  }
-  record.accept = { at: accept.at, code: accept.code, targetAttempt: accept.targetAttempt };
-  return true;
-}
-
-// The join of a group attempt that may run (activeAttempts); checkpoint_conflict otherwise.
-function activeJoin(checkpoint: WorkflowCheckpointV1, groupAttempt: string): JoinRecord {
-  const join = checkpoint.joins !== undefined && Object.hasOwn(checkpoint.joins, groupAttempt) ? checkpoint.joins[groupAttempt] : undefined;
-  if (join === undefined || checkpoint.attempts[groupAttempt]?.disposition !== 'active' || !activeAttempts(checkpoint).has(groupAttempt)) {
-    throw conflict();
-  }
-  return join;
-}
-
-// The checkpoint a change other than initialize needs; checkpoint_conflict without one.
-function existing(checkpoint: WorkflowCheckpointV1 | undefined): WorkflowCheckpointV1 {
-  if (checkpoint === undefined) {
-    throw conflict();
-  }
-  return checkpoint;
-}
-
-// The cursor's attempt when it is this one and active; checkpoint_conflict otherwise.
-function activeAttempt(checkpoint: WorkflowCheckpointV1, attempt: string): AttemptRecord {
-  const record = checkpoint.position.attempt === attempt ? checkpoint.attempts[attempt] : undefined;
-  if (record === undefined || record.disposition !== 'active') {
-    throw conflict();
-  }
-  return record;
-}
-
-// Refuses (checkpoint_conflict) ending the attempt this way while an effect it intended is not
-// settled as that disposition requires (effectSettled).
-function requireSettled(checkpoint: WorkflowCheckpointV1, attempt: string, disposition: 'interrupted' | 'completed'): void {
-  if (Object.values(checkpoint.effects).some((records) => records.some((record) => record.intent.attempt === attempt && !effectSettled(record, disposition)))) {
-    throw conflict();
-  }
-}
-
-// The record of an effect's intent by an attempt; checkpoint_conflict when there is none.
-function effectRecord(checkpoint: WorkflowCheckpointV1, key: string, attempt: string): EffectRecord {
-  const record = (Object.hasOwn(checkpoint.effects, key) ? checkpoint.effects[key]! : []).find((item) => item.intent.attempt === attempt);
-  if (record === undefined) {
-    throw conflict();
-  }
-  return record;
 }

@@ -88,6 +88,8 @@ import { currentProposal, proposalLine } from './workflow-arbiter.js';
 import { WorkflowDispatch } from './execution/workflow-dispatch.js';
 import { checkpointStore, WorkflowRecovery } from './execution/workflow-dispatch-recovery.js';
 import { retriedCheck } from './execution/workflow-command-adapters.js';
+import { pendingFixLaunch } from './execution/continuation-effects.js';
+import { withJournal } from './execution/continuation-journal.js';
 import { checkAnswer, checkDecisionAuthority, type DecisionAuthority, listDecisions, type PendingDecision, type Resolved } from './execution/workflow-decisions.js';
 
 export { GATE_OVERRIDE_CODES, LEDGER_ACCEPT_CODES, MR_RETRY_CODES } from './execution/errors.js';
@@ -215,13 +217,17 @@ export class Execution implements RunnerWork {
       }
       const blocks = current.session_id === null ? reviews.imageRefs(current, (await core.jobs.readTaskCopy(job.workspace, job.ticket)) ?? '') : [];
       const text = await control.resumePrompt(current, '');
-      turns.session(current, workspace).send(factoryPrompt(text, job.ticket, job.iteration + 1, turns.imagesLine(current), job.base_commit, workspace.testCommand !== undefined), DENIED_TOOLS, blocks);
+      // A journaled Fix launch cut before its prompt: the resent turn is keyed with it (its launch's proof).
+      const launch = await pendingFixLaunch({ store: core, locks: core, settings: core }, job);
+      turns.session(current, workspace).send(factoryPrompt(text, job.ticket, job.iteration + 1, turns.imagesLine(current), job.base_commit, workspace.testCommand !== undefined), DENIED_TOOLS, blocks, 'factory', undefined, undefined, launch);
     };
     const adapters = {
       resend,
       goOn: (job: Job, ledger: LedgerEntry[]) => turns.goOn(job, ledger),
       // An open stock continuation's classic handler run again under it (its effects found by its key).
       replay: (job: Job, key: string, request: Exclude<RunnerRequest, { kind: 'turn' }>) => core.continueOnFirstChange(job, key, () => control.apply(request)),
+      // A consumed decision's classic route run again: its native command pinned (command) at its first change, in its journal.
+      replayClassic: (job: Job, key: string, kind: 'accept' | 'simplify' | 'retry') => withJournal(core.jobs, config.stateDir, job, key, () => core.pinOnFirstChange(job, 'command', () => control.apply({ kind }))),
       // MR preparation from its first step not settled, a Retry's check whose new result is not bound yet included.
       replayPreparation: async (job: Job, captureSince?: string) => mr.replayPreparation(job, captureSince, retriedCheck(await (await checkpointStore({ store: core, locks: core, settings: core }, job)).load())),
       // A turn's decision applied, its publication cut off: the job to awaiting_review and its review round.
@@ -264,6 +270,18 @@ export class Execution implements RunnerWork {
     if (this.#core.runners === undefined) {
       await this.#dispatch.reconcile();
     }
+  }
+
+  // Runner mode: the journaled continuations whose effects all have their proof, finalized before the runner lets go (RunnerWork's).
+  async finalize(): Promise<void> {
+    if (this.#core.runners === undefined) {
+      await this.#dispatch.finalize();
+    }
+  }
+
+  // Runner mode: a held Say's journal binding (RunnerWork's), its delivery then proved by the journal's evidence.
+  sayBinding(id: string): Promise<{ sha256: string; continuation: string } | undefined> {
+    return this.#core.runners === undefined ? this.#dispatch.sayBinding(id) : Promise.resolve(undefined);
   }
 
   // The catch-up after an update: runners for the resumable jobs recover() left alone.

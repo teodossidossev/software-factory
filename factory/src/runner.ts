@@ -145,15 +145,19 @@ export const sayMarker = (requestId: string, continuation: string | undefined): 
 // user's (events.jsonl's prompt record with by user) recorded with its marker (sayMarker: its request's
 // ID; bound, a continuation's: that continuation's ID too, and the request's bytes, held or retired,
 // still those it bound), and after it a message of the session (an SDK message record: the turn ran).
-// A request neither held nor retired proves nothing.
-export async function sayDelivered(jobDir: string, id: string, bound?: { sha256: string; continuation: string }): Promise<boolean> {
+// A request neither held nor retired proves nothing. journal: a journaled continuation's Say
+// (src/execution/continuation-journal.ts) is proved only by an answer of the same attempt as its
+// marked prompt (both records' attempt, StartedTurn.attempt): an SDK assistant message without error,
+// or a result of subtype success that is no error; an initialization, a tool result, an error, an
+// unrelated attempt's or a follow-up attempt's message proves nothing.
+export async function sayDelivered(jobDir: string, id: string, bound?: { sha256: string; continuation: string; journal?: boolean }): Promise<boolean> {
   const held = (await heldSay(jobDir, id)) ?? (await heldSay(jobDir, id, true));
   if (held === undefined || (bound !== undefined && held.sha256 !== bound.sha256)) {
     return false;
   }
   const events = (await readFile(join(jobDir, 'events.jsonl'), 'utf8').catch(() => '')).split('\n').map((line) => {
     try {
-      return JSON.parse(line) as { by?: unknown; prompt?: unknown; say?: unknown; message?: unknown };
+      return JSON.parse(line) as { by?: unknown; prompt?: unknown; say?: unknown; message?: unknown; attempt?: unknown };
     } catch { // a line cut off by a crash proves nothing
       return undefined;
     }
@@ -162,8 +166,19 @@ export async function sayDelivered(jobDir: string, id: string, bound?: { sha256:
     const marker = typeof say === 'string' ? /^say: (\S+)(?: continuation: (\S+))?$/.exec(say) : null;
     return marker !== null && marker[1] === id && (bound === undefined || marker[2] === bound.continuation);
   };
-  const sent = events.findIndex((event) => event?.by === 'user' && typeof event.prompt === 'string' && own(event.say));
-  return sent >= 0 && events.slice(sent + 1).some((event) => typeof event?.message === 'object' && event.message !== null);
+  const marked = (event: (typeof events)[number]): boolean => event?.by === 'user' && typeof event.prompt === 'string' && own(event.say);
+  if (bound?.journal !== true) {
+    const sent = events.findIndex(marked);
+    return sent >= 0 && events.slice(sent + 1).some((event) => typeof event?.message === 'object' && event.message !== null);
+  }
+  return events.some((event, index) => marked(event) && typeof event!.attempt === 'string'
+    && events.slice(index + 1).some((later) => later !== undefined && later.attempt === event!.attempt && answered(later.message)));
+}
+
+// An SDK message that answers a turn: an assistant message without error, or a successful result.
+function answered(message: unknown): boolean {
+  const sdk = typeof message === 'object' && message !== null ? message as { type?: unknown; error?: unknown; subtype?: unknown; is_error?: unknown } : undefined;
+  return (sdk?.type === 'assistant' && sdk.error === undefined) || (sdk?.type === 'result' && sdk.subtype === 'success' && sdk.is_error === false);
 }
 
 // Takes the oldest request off the queue (a Say held, any other removed); an unreadable one is
@@ -485,6 +500,14 @@ export interface RunnerWork {
   // The workflow's stock command continuations a cut left unreconciled, reconciled (the pickup's
   // first step) before each request is applied; absent or nothing for a classic job.
   reconcile?(): Promise<void>;
+  // The journaled continuations that left their stop and whose effects all have their proof now,
+  // finalized (no handler run again), before the runner lets go; absent or nothing for a classic job.
+  finalize?(): Promise<void>;
+  // The journaled workflow continuation a held Say is bound to, validated against the job's checkpoint
+  // (its key and the SHA-256 of the request's bytes it saved): its delivery is then proved by the
+  // journal's stricter evidence (sayDelivered's journal); undefined for a legacy or unbound Say; a
+  // check that fails throws, and the Say stays held. Absent: none is bound.
+  sayBinding?(id: string): Promise<{ sha256: string; continuation: string } | undefined>;
   // Nothing runs: no turn, no review or gate, no state change in progress.
   readonly idle: boolean;
   // Ends the turn, the review and the gate without applying their outcome.
@@ -521,6 +544,21 @@ export async function runJob(jobDir: string, work: RunnerWork, options: RunOptio
   // The Says handed on in this process whose message has not been seen delivered yet (shared with the
   // continuations' pickup and replay).
   const handed = handedSays;
+  // A held Say's journal binding (work.sayBinding): 'failed' when its check failed (the Say stays held).
+  const bindingOf = async (id: string): Promise<{ sha256: string; continuation: string } | undefined | 'failed'> => {
+    try {
+      return await work.sayBinding?.(id);
+    } catch (error) {
+      console.error(error);
+      return 'failed';
+    }
+  };
+  // Whether a held Say's message reached the Implementer, by its journal binding's evidence when it has
+  // one; undefined when that binding's check failed: the Say stays held.
+  const delivered = async (id: string): Promise<boolean | undefined> => {
+    const binding = await bindingOf(id);
+    return binding === 'failed' ? undefined : sayDelivered(jobDir, id, binding === undefined ? undefined : { ...binding, journal: true });
+  };
   try {
     let resumed = false;
     for (;;) {
@@ -533,11 +571,12 @@ export async function runJob(jobDir: string, work: RunnerWork, options: RunOptio
         // (its pickup replays it); one an earlier runner left undelivered goes back on the queue,
         // taken once more.
         for (const id of await heldSays(jobDir)) {
-          if (await sayDelivered(jobDir, id)) {
+          const proved = await delivered(id);
+          if (proved === true) {
             await retireSay(jobDir, id);
             handed.delete(id);
             owedSays.delete(id);
-          } else if (!handed.has(id) && !owedSays.has(id)) {
+          } else if (proved === false && !handed.has(id) && !owedSays.has(id)) {
             await requeueSay(jobDir, id);
           }
         }
@@ -557,9 +596,12 @@ export async function runJob(jobDir: string, work: RunnerWork, options: RunOptio
             reply = { ok: false, error: error instanceof FactoryError ? { code: error.code, message: error.message } : internalError('The request failed inside the runner.') };
           }
           await writeReply(jobDir, next.id, reply);
-          // A refused Say delivered nothing: retired, unless an open continuation still owes it; an
-          // accepted one stays held until its message reached the Implementer (sayDelivered).
-          if (next.request.kind === 'say' && ((!reply.ok && !owedSays.has(next.id)) || (await sayDelivered(jobDir, next.id)))) {
+          // A refused Say delivered nothing: retired, unless an open continuation still owes it or a
+          // journal binds it (or that check fails: held); an accepted one stays held until its message
+          // reached the Implementer (sayDelivered).
+          const say = next.request.kind === 'say';
+          const free = say && !reply.ok && !owedSays.has(next.id) && (await bindingOf(next.id)) === undefined;
+          if (say && (free || (await delivered(next.id)) === true)) {
             await retireSay(jobDir, next.id);
           } else if (next.request.kind === 'say' && reply.ok) {
             handed.add(next.id);
@@ -586,11 +628,14 @@ export async function runJob(jobDir: string, work: RunnerWork, options: RunOptio
       }
       // A Say this runner handed on whose message has been delivered meanwhile is retired before it lets go.
       for (const id of handed) {
-        if (await sayDelivered(jobDir, id)) {
+        if ((await delivered(id)) === true) {
           await retireSay(jobDir, id);
           handed.delete(id);
         }
       }
+      // The journaled continuations whose last proof came after their handler ended (a turn's keyed
+      // prompt; a pinned run has no gate to settle them) finalized before the runner lets go; nothing replayed.
+      await work.finalize?.().catch((error: unknown) => console.error(error));
       await options.settle?.();
       await held.release();
       held = undefined;

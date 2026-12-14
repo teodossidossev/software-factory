@@ -254,7 +254,8 @@ Report (up to 64 KiB) and the Claude review's and the gate's verdicts, summaries
 problems, expectations). It reads only the job's own directory, and every text has the job's
 worktree path as `<worktree>` and the checkout's as `<checkout>`, so no real path leaves the
 machine through it. Whatever the Implementer or a reviewer quoted from your code in those texts
-goes too. `suggest_changes` sends nothing out; it stores a note you send or dismiss.
+goes too. No tool of the connector gives the Implementer a message: the planner cannot change a
+running job through the dashboard.
 
 A Claude Code planner in a planning copy (`sf planner setup`) reads the copy with its own tools
 (the planner's skills included) and, with the Read tool, the user's request and rules files and

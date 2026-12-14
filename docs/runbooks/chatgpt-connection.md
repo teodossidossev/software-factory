@@ -34,9 +34,9 @@ Credentials sit on two layers:
   directory nor Claude Code's `~/.claude.json`, where `claude mcp add` keeps the URL). Processes running as you outside the sandbox can read the token file anyway, and the
   tunnel client's own admin surface on loopback (`127.0.0.1:8790`) is accepted on the same grounds.
   The factory listens on loopback only and checks Host and Origin too. Its tools only plan: `guide`, `read_file`, `search`, `write_task`, `task_check`,
-  `read_attachment`, `queue_list`, `queue_add`, `read_job` and `suggest_changes`. Nothing reached
-  through them starts, reviews or approves a job; `queue_add` only puts a written ticket in the run
-  queue, and `suggest_changes` only stores a note you send or dismiss on the dashboard.
+  `read_attachment`, `queue_list`, `queue_add` and `read_job`. Nothing reached
+  through them starts, reviews or approves a job, or gives the Implementer a message; `queue_add`
+  only puts a written ticket in the run queue.
 
 ## Files and locations
 
@@ -175,7 +175,7 @@ The connector is created once and stays the same.
 4. Authentication: **No authentication**. The runtime key is **not** entered here.
 5. Read the warning, choose **I understand and want to continue**, then **Create as a plugin**.
 6. In the plugin details check that the tools are `guide`, `read_file`, `search`, `write_task`,
-   `task_check`, `read_attachment`, `queue_list`, `queue_add`, `read_job` and `suggest_changes`.
+   `task_check`, `read_attachment`, `queue_list`, `queue_add` and `read_job`.
    Then press **Install**.
 
 After a change to the tools (or after switching the endpoint from the old bridge to the factory):
@@ -188,12 +188,13 @@ chat; an old conversation does not pick up new tools by itself.
 From the dashboard (`npm start` at the repository root opens it; SF-025, SF-028): under **New
 ticket** write the ticket key, a title and what you want in your words; the page creates an empty
 skeleton of the Task file and keeps your words for the conversation. Its card appears in the
-**Queue** column; a click opens the ticket's page, where **Open the ChatGPT conversation ↗** opens
-ChatGPT in a new tab with the whole first message in the composer
+**Queue** column; a click opens the ticket's page, where **Plan ↗** in its Planning block opens
+ChatGPT in a new tab with the whole first message in the composer (a message too long for a link
+is copied by **Plan** instead, to paste into a new conversation)
 (the connector, `guide`, your words, the instruction to investigate, discuss, write the Task
 file with `write_task` with a `## Review brief`, and then tell you it is ready); press Enter if it
 is not sent by itself. Discuss with ChatGPT there; when it says the Task file is ready, read it
-and press **Start** on the ticket's Queue card (or **Start now** on its page, or run
+and press **Start** on the ticket's Queue card (or **Start now…** on its page, or run
 `bin/sf start <workspace> <ticket>`), or add it to the queue. The manual path, step by step:
 
 1. Open a Work chat, type `@` and choose **Software Factory**.
@@ -206,12 +207,11 @@ and press **Start** on the ticket's Queue card (or **Start now** on its page, or
    fresh Claude review and the Codex gate review each iteration and turn their findings into Fix
    sections, and you approve or abort at the end. ChatGPT is not involved after planning, unless
    you bring it back: while a job waits for you, *Discuss the result ↗* opens a conversation in
-   which ChatGPT reads the job's Report and reviews (`read_job`) and proposes a change
-   (`suggest_changes`) that you send or dismiss on the job's page.
+   which ChatGPT reads the job's Report and reviews (`read_job`) and talks the result over with
+   you; you send the change you agree on with the job page's message box.
 
-`write_task` (the Task file), `queue_add` (a written ticket into the run queue) and
-`suggest_changes` (one note to the Implementer, which starts nothing until you send it) are the
-only write actions; ChatGPT may ask for confirmation.
+`write_task` (the Task file) and `queue_add` (a written ticket into the run queue) are the only
+write actions; ChatGPT may ask for confirmation.
 
 ## Diagnostics
 
@@ -249,6 +249,6 @@ only write actions; ChatGPT may ask for confirmation.
   permission.
 - **403 from the factory.** A Host or Origin header that is not loopback; see `factory/README.md`.
 - **Old tools in ChatGPT.** Press **Refresh** on the plugin and open a new chat. The list holds
-  only the ten planning tools above (`guide`, `read_file`, `search`, `write_task`, `task_check`,
-  `read_attachment`, `queue_list`, `queue_add`, `read_job`, `suggest_changes`), and the plugin's
+  only the nine planning tools above (`guide`, `read_file`, `search`, `write_task`, `task_check`,
+  `read_attachment`, `queue_list`, `queue_add`, `read_job`), and the plugin's
   Authentication must be *No authentication* (edit it, or create the plugin again).

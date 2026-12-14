@@ -68,8 +68,8 @@ const note = (item: FakeElement): string => item.all().find((element) => element
 const posts = (page: Page): FetchRequest[] => page.requests.filter((request) => request.method === 'POST');
 // The planned ticket page's answer (api/tickets/<ws>/<ticket>/page) with its check view.
 const ticketPage = (row: ReturnType<typeof ticket>, check: unknown) => ({
-  ticket: row, task: { text: `---\nticket: ${row.ticket}\ntitle: ${row.title}\nbase: main\n---\n# ${row.ticket}\n`, sha256: 'b'.repeat(64) },
-  plan: { starts_from: 'main', files: [], scoped: false, waits_for: [] }, check, history: [], queue: null,
+  ticket: row, task: { text: `---\nticket: ${row.ticket}\ntitle: ${row.title}\nbase: main\n---\n# ${row.ticket}\n`, sha256: 'b'.repeat(64), mtime: '2026-11-05T09:00:00.000Z', jira_source: null },
+  check_automatic: true, plan: { starts_from: 'main', files: [], scoped: false, waits_for: [], size: 'medium', kind: 'change', points: null }, check, history: [], queue: null,
 });
 const noCheck = { check: null, stale: false, running: false, current_sha256: 'b'.repeat(64) };
 // The planned ticket page's buttons: Check (data-tk check) and Start now (data-tk start).
@@ -108,7 +108,8 @@ test('check client: the Waiting row\'s check note; no Check on the board; the pl
   page.key('Escape');
   await page.flush();
   await openPlan(page, rows[0]!, noCheck);
-  assert.deepEqual([tkButton(page, 'check')!.textContent, tkButton(page, 'check')!.disabled], ['Check the plan', false]);
+  // SF-427: Check again, unchecked too.
+  assert.deepEqual([tkButton(page, 'check')!.textContent, tkButton(page, 'check')!.disabled], ['Check again', false]);
   tkButton(page, 'check')!.click();
   await page.flush();
   assert.deepEqual([posts(page).length, posts(page)[0]!.path, posts(page)[0]!.body], [1, 'api/tickets/app/T-1/check', '{}']);
@@ -161,32 +162,31 @@ test('check client: Start now…\'s confirmation says not checked, stale or not 
 // The planned ticket page's Plan check card (SF-081).
 const checkCard = (page: Page): FakeElement => page.$('ticket').querySelectorAll('.card2').find((box) => /^Plan check/.test(box.querySelector('h3')?.textContent ?? ''))!;
 
-test('check client: the planned ticket page shows the check in its Plan check card: the stale line, the findings with their kind in words, what the checker understood, the files; a check that ends is read again', async () => {
+test('check client: the planned ticket page shows the check in its Plan check card: the verdict and stale, the blockers and majors numbered and the notes folded, what the check understood, the files in Details; a check that ends is read again', async () => {
   const row = ticket('T-1', { check: summary({ state: 'not_ready', stale: true, blockers: 1, ended_at: VIEW.check.ended_at, start_note: 'stale' }) });
   const page = await openBoard([row]);
   card(page, 'app/T-1').click();
   await page.flush();
-  page.requests.find((request) => request.path === 'api/tickets/app/T-1/page')!.respond(200, {
-    ticket: row, task: { text: '---\nticket: T-1\ntitle: Ticket T-1\nbase: main\n---\n# T-1\n', sha256: 'b'.repeat(64) },
-    plan: { starts_from: 'main', files: [], scoped: false, waits_for: [] }, check: VIEW, history: [], queue: null,
-  });
+  page.requests.find((request) => request.path === 'api/tickets/app/T-1/page')!.respond(200, ticketPage(row, VIEW));
   await page.flush();
   const box = checkCard(page);
-  assert.equal(box.querySelector('h3')!.textContent, 'Plan check not readystale');
-  const paragraphs = box.querySelectorAll('p').map((node) => node.textContent);
-  assert.deepEqual(paragraphs, ['The plan changed after this check: check it again.', 'Not ready: 1 blocker, 0 majors.']);
-  // The findings in the checker's order: the number, the severity, the kind in words, where, the problem, what is expected.
-  assert.deepEqual(box.querySelectorAll('li.finding').map((item) => item.children.map((child) => child.textContent)), [
-    ['#1', 'nit', 'unclear', '## TitleVague.', 'Expected: Name it.'],
-    ['#2', 'blocker', 'contradicts itself', 'README.md:1It says hello.', 'Expected: Describe it as it is.'],
+  // SF-427: the verdict, stale, the count to fix and the notes, who checked (a record without an executor is Claude's, of unknown effort).
+  assert.equal(box.querySelector('.tk-verdict')!.textContent, 'Not readystale1 to fix · 1 notechecked Nov 5, 12:03 · by Claude (fake-model, effort unknown) · $0.01');
+  assert.deepEqual(box.querySelectorAll('p.fs13').map((node) => node.textContent), ['The plan changed after this check: check it again.']);
+  // The blockers and majors numbered: the number, the severity, the kind in words, where, the problem, what is expected; the notes folded, unnumbered.
+  const [numbered, folded] = [box.querySelectorAll('ul.findings')[0]!, box.querySelector('[data-tk="fold:notes"]')!.parentElement!];
+  assert.deepEqual(numbered.querySelectorAll('li.finding').map((item) => item.children.map((child) => child.textContent)), [
+    ['#1', 'Blocker', 'Contradicts itself', 'README.md:1It says hello.', 'Expected: Describe it as it is.'],
   ]);
-  assert.match(box.textContent, /What the checker understoodThe Task greets the reader\.Show all/);
-  assert.equal(box.querySelector('summary')!.textContent, 'Files the checker expects to change (1)');
-  assert.equal(box.querySelector('.chipx')!.textContent, '~ README.md');
-  // A record without an executor is Claude's, of unknown effort.
-  assert.match(box.textContent, /· checked by Claude \(fake-model, effort unknown\) · \$0\.01/);
-  // The header's line and button say it too.
-  assert.match(page.$('ticket').querySelector('.t2')!.textContent, /Plan not ready: 1 blocker, 0 majors · the plan changed after this check/);
+  assert.deepEqual(folded.querySelectorAll('li.finding').map((item) => item.children.map((child) => child.textContent)), [
+    ['', 'Note', 'Unclear', '## TitleVague.', 'Expected: Name it.'],
+  ]);
+  assert.match(box.textContent, /▸ What the check understoodThe Task greets the reader\./);
+  // The files the check expects, by folder, in Details.
+  const expected = page.$('ticket').querySelectorAll('.tk-sec').find((sec) => sec.querySelector('b')!.textContent === 'Files the check expects to change (1)')!;
+  assert.deepEqual(expected.querySelectorAll('ul.flist li').map((item) => item.textContent), ['~ README.md']);
+  // The header's line and the card's button say it too.
+  assert.match(page.$('ticket').querySelector('.t2')!.textContent, /Plan not ready: 1 to fix · the plan changed since/);
   assert.equal(page.$('ticket').querySelectorAll('button').find((node) => node.dataset.tk === 'check')!.textContent, 'Check again');
 
   // A check that ends while the page is open: the tickets refresh, the check is read again at once.
@@ -196,8 +196,8 @@ test('check client: the planned ticket page shows the check in its Plan check ca
   assert.equal(reads.length, 1);
   reads[0]!.respond(200, { ...VIEW, stale: false, check: { ...VIEW.check, sha256: 'b'.repeat(64), ended_at: '2026-11-05T11:00:00.000Z', output: { ...VIEW.check.output, findings: [], verdict: 'ready' } } });
   await page.flush();
-  assert.deepEqual(checkCard(page).querySelectorAll('p').map((node) => node.textContent), ['Ready: an Implementer can build this plan without a design decision of its own.']);
-  assert.equal(checkCard(page).querySelector('h3')!.textContent, 'Plan check ready');
+  assert.deepEqual(checkCard(page).querySelectorAll('p.fs13').map((node) => node.textContent), []);
+  assert.equal(checkCard(page).querySelector('.tk-verdict')!.children[0]!.textContent, 'Ready');
 });
 
 test('check client (SF-130): a Task that needs no check: the row\'s note "check not needed" with the reason as its title; the plan page\'s Check still there; Start\'s confirmation has no note', async () => {

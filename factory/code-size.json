@@ -1,6 +1,6 @@
 {
   "src/cli-main.ts": 1573,
-  "src/digest.ts": 819,
+  "src/digest.ts": 818,
   "src/execution/control.ts": 690,
   "src/execution/mr-steps.ts": 1265,
   "src/execution/reviews.ts": 876,
@@ -24,5 +24,5 @@
   "web/reports.ts": 988,
   "web/routing.ts": 729,
   "web/setup.ts": 709,
-  "web/ticket-page.ts": 1277
+  "web/ticket-page.ts": 1775
 }

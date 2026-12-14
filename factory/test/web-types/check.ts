@@ -168,7 +168,8 @@ type ServerStreamPage = { entries: ServerStreamEntry[]; next: number; end: boole
 type ServerStreamLine = { line: number; entries: Awaited<ReturnType<typeof JobStream.lineEntries>> };
 type ServerTicketPage = {
   ticket: ServerTicketEntry;
-  task: Pick<Awaited<ReturnType<Dashboard.DashboardSetup['taskFile']>>, 'text' | 'sha256'> & { jira_source: ReturnType<typeof JiraPlan.jiraSourceOf> };
+  task: Pick<Awaited<ReturnType<Dashboard.DashboardSetup['taskFile']>>, 'text' | 'sha256' | 'mtime'> & { jira_source: ReturnType<typeof JiraPlan.jiraSourceOf> };
+  check_automatic: Awaited<ReturnType<Dashboard.DashboardAutoChecks['automatic']>>;
   plan: ServerPlan;
   check: ServerCheckView | null;
   check_rounds: number;
@@ -265,6 +266,8 @@ export interface Checks {
   CheckRound: Copy<CheckRound, DashboardReads.CheckRound>;
   TicketPlan: Copy<TicketPlan, ServerPlan>;
   PlanDependency: Copy<PlanDependency, ServerPlan['waits_for'][number]>;
+  TimelineKind: Same<TimelineKind, TicketHistory.TimelineKind>;
+  TimelineEntry: Copy<TimelineEntry, TicketHistory.TimelineEntry>;
   PlannerSessionView: Copy<PlannerSessionView, NonNullable<ReturnType<typeof Dashboard.plannerSessionView>>>;
   PrototypeEntry: Copy<PrototypeEntry, Prototypes.PrototypeEntry>;
   DigestList: Copy<DigestList, ServerDigests>;

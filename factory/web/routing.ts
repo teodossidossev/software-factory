@@ -351,9 +351,8 @@ function tipOf(target: EventTarget | null | undefined): string {
   return holder.getAttribute('title') ?? '';
 }
 
-// The delegated click listener of the top bar, the board, the cards, the job page (its header, the
-// Stream and the composer), the planned ticket page and the toast (the drawer keeps its own
-// listeners).
+// The delegated click listener of the top bar, the board, the cards, the job page (its header, the Stream
+// and the composer), the planned ticket page and the toast (the drawer keeps its own listeners).
 function onClick(event: MouseEvent): void {
   const tip = tipOf(event.target);
   if (tip !== '') {
@@ -382,6 +381,7 @@ function onClick(event: MouseEvent): void {
   if (jobMenuClick(clicked, target)) {
     return;
   }
+  tkMenuClick(clicked);
   if (target?.dataset.dismiss !== undefined) {
     dismissOutcome();
     return;
@@ -623,7 +623,7 @@ function onKey(event: KeyboardEvent): void {
     moreMenuKey(event);
     return;
   }
-  if (jobMenuKeys(event, target) || ntKey(event, target)) {
+  if (jobMenuKeys(event, target) || tkKeys(event, target) || ntKey(event, target)) {
     return;
   }
   if (target?.id === 'vdiv' && (event.key === 'ArrowLeft' || event.key === 'ArrowRight')) {

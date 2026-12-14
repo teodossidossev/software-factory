@@ -133,8 +133,8 @@ export type EventRecord = { ts: string; iteration: number; continuation?: string
   // or the pass found the user's hand merge (hand: commit is a commit of the target that names the ticket and changes a path of the job's change, subject its subject).
   // With how host: mr_host and mr_url name the merge request, merged_at is the host's merge time when known. With how hand: merged_at is the commit's committer date.
   | { type: 'merged_on_target'; commit: string | null; target: string; how?: 'base' | 'host' | 'user' | 'hand'; mr?: number; mr_host?: JobMr['host']; mr_url?: string; merged_at?: string; subject?: string }
-  // The user's own action, never its text (src/user-actions.ts): a Say (sf say, a suggestion's or
-  // the last review's Send, a Resume with a message), written after its prompt was sent; a Settle
+  // The user's own action, never its text (src/user-actions.ts): a Say (sf say, the last review's
+  // Send, a Resume with a message), written after its prompt was sent; a Settle
   // of a ledger entry, written after the ledger, with the entry's id and the user's decision, at
   // the settlement's own time (the entry's settled.at); id and decision only for a Settle.
   // question_stop, only on a Say: the Say answered the Implementer's question, the stop's state

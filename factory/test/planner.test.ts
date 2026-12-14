@@ -1,8 +1,7 @@
 // SF-208: back to the planner while a job waits for the user. The conversation about the result
-// and the planning chat link (src/conversation.ts), the planner's suggestion and read_job
-// (src/planner.ts) served as MCP tools in process (src/server.ts), and the ticket's planning chat
-// link in the start screen's data (src/setup.ts). Everything in temp directories; the end-to-end
-// Send through sf serve is test/planner-flow.test.ts's.
+// and the planning chat link (src/conversation.ts), read_job (src/planner.ts) served as an MCP tool
+// in process (src/server.ts), the planner's suggest_changes gone (SF-427), and the ticket's planning
+// chat link in the start screen's data (src/setup.ts). Everything in temp directories.
 import assert from 'node:assert/strict';
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -12,9 +11,7 @@ import { conversationUrl, MAX_CONVERSATION_URL, planningChatUrl, resultConversat
 import { FactoryError } from '../src/errors.js';
 import type { ExclusiveScope } from '../src/execution.js';
 import { type Job, type JobState, JobStore } from '../src/jobs.js';
-import {
-  checkSuggestionSend, MAX_REPORT_BYTES, noteSha256, removeSuggestion, sendShownSuggestion, SENDING_FILE, shownSuggestion, storeSuggestion, SUGGESTION_FILE,
-} from '../src/planner.js';
+import { MAX_REPORT_BYTES } from '../src/planner.js';
 import { ensureMcpToken, mcpUrl, readMcpToken, startServer } from '../src/server.js';
 import { Setup } from '../src/setup.js';
 import { newEnv, newRepo, putTask } from './support/harness.js';
@@ -43,7 +40,9 @@ test('resultConversation names the workspace, the ticket and the tools, as the u
   const message = resultConversation('app', 'T-1');
   assert.ok(message.startsWith('Use the Software Factory connector. Call guide. This conversation is about the result of ticket T-1 in workspace app: its job waits for me. '));
   assert.ok(message.includes('Read the Task file with read_file (workspace "app", path ".software-factory/T-1.md"), then the job\'s latest Report and reviews with read_job (workspace "app", ticket "T-1").'));
-  assert.ok(message.includes('propose the change with suggest_changes (workspace "app", ticket "T-1", note): one note to the Implementer, written as I would write it. I read it on the dashboard and send it or dismiss it.'));
+  // No proposal through the factory any more (SF-427): the user gives the Implementer the change.
+  assert.ok(message.includes('then discuss with me what should change. When we agree, I give the Implementer the change myself. '));
+  assert.ok(!message.includes('suggest_changes') && !message.includes('dismiss'));
   assert.ok(message.endsWith('The Task file cannot be rewritten while the job is live. You do not start, review or approve jobs.'));
   assert.ok(resultConversation('app', 'T-1', 'claude_code').startsWith('Use the software-factory MCP server. Call guide. '));
   const long = resultConversation('w'.repeat(64), `${'T'.repeat(60)}-123`);
@@ -67,155 +66,7 @@ test('planningChatUrl takes a https://chatgpt.com/ link (no other scheme, host, 
   }
 });
 
-test('the suggestion store: only for a waiting job, a valid note, replaced by the next; shown only while waiting at its iteration; removed only when it is still the one sent', async () => {
-  const env = await newEnv('planner-store');
-  const jobs = new JobStore(env.state);
-  assert.equal(await refusedWith(storeSuggestion(jobs, 'app', 'S-1', 'x'), 'job_not_found'), 'There is no job for app/S-1.');
-  for (const state of ['working', 'paused', 'pushed'] as const) {
-    await jobs.write(jobOf('S-1', state, { iteration: 1 }));
-    assert.equal(await refusedWith(storeSuggestion(jobs, 'app', 'S-1', 'x'), 'invalid_state'),
-      `The job is ${state}; suggest_changes needs a job that waits for the user: needs_human, ready_for_human_review or handed_over.`);
-  }
-  await jobs.write(jobOf('S-1', 'needs_human', { iteration: 1 }));
-  for (const note of ['', '  \n ', 'a\u0000b', 'x'.repeat(4001)]) {
-    await refusedWith(storeSuggestion(jobs, 'app', 'S-1', note), 'invalid_content');
-  }
-  const file = join(jobs.dir('app', 'S-1'), SUGGESTION_FILE);
-  await assert.rejects(readFile(file), { code: 'ENOENT' });
-  const first = await storeSuggestion(jobs, 'app', 'S-1', 'x'.repeat(4000));
-  assert.deepEqual(first, { stored: true, sha256: noteSha256('x'.repeat(4000)) });
-  const note = 'Keep the button, ünïcödé 🚀\nrename it';
-  const second = await storeSuggestion(jobs, 'app', 'S-1', note);
-  assert.equal(second.sha256, noteSha256(note));
-  const stored = JSON.parse(await readFile(file, 'utf8'));
-  assert.deepEqual({ ...stored, at: 'at' }, { note, sha256: second.sha256, at: 'at', iteration: 1 });
-  let job = (await jobs.read('app', 'S-1'))!;
-  assert.deepEqual(await shownSuggestion(jobs, job), { note, sha256: second.sha256, at: stored.at });
-  for (const state of ['ready_for_human_review', 'handed_over'] as const) {
-    assert.notEqual(await shownSuggestion(jobs, { ...job, state }), null, state);
-  }
-  // Stale: the job no longer waits, or it moved on to another iteration.
-  assert.equal(await shownSuggestion(jobs, { ...job, state: 'working' }), null);
-  assert.equal(await shownSuggestion(jobs, { ...job, iteration: 2 }), null);
-  // A file that is not a suggestion (a sha256 of another note) is none.
-  await writeFile(file, JSON.stringify({ ...stored, note: 'other' }));
-  assert.equal(await shownSuggestion(jobs, job), null);
-  await storeSuggestion(jobs, 'app', 'S-1', note);
-  // Send: refused unsent for another sha256 (the file stays), sent and removed for the shown one.
-  const sent: string[] = [];
-  const read = async (): Promise<Job> => (await jobs.read('app', 'S-1'))!;
-  const send = async (text: string): Promise<string> => {
-    sent.push(text);
-    return 'said';
-  };
-  await refusedWith(sendShownSuggestion(jobs, 'app', 'S-1', first.sha256, read, send), 'suggestion_changed');
-  assert.deepEqual(sent, []);
-  assert.notEqual(await shownSuggestion(jobs, job), null);
-  assert.equal(await sendShownSuggestion(jobs, 'app', 'S-1', second.sha256, read, send), 'said');
-  assert.deepEqual(sent, [note]);
-  assert.equal(await shownSuggestion(jobs, job), null);
-  await refusedWith(sendShownSuggestion(jobs, 'app', 'S-1', second.sha256, read, send), 'no_suggestion');
-  assert.equal(await removeSuggestion(jobs, 'app', 'S-1'), false);
-  await storeSuggestion(jobs, 'app', 'S-1', note);
-  assert.equal(await removeSuggestion(jobs, 'app', 'S-1'), true);
-  await assert.rejects(readFile(file), { code: 'ENOENT' });
-  // A stale note (the job no longer waits, or another iteration) is not sent.
-  await storeSuggestion(jobs, 'app', 'S-1', note);
-  await refusedWith(sendShownSuggestion(jobs, 'app', 'S-1', second.sha256, async () => ({ ...(await read()), state: 'working' }), send), 'no_suggestion');
-  await refusedWith(sendShownSuggestion(jobs, 'app', 'S-1', second.sha256, async () => ({ ...(await read()), iteration: 2 }), send), 'no_suggestion');
-  assert.deepEqual(sent, [note]);
-  job = (await jobs.read('app', 'S-1'))!;
-  assert.equal(job.state, 'needs_human');
-});
-
-test('what a Send is sending: planner-send.json while its say runs, gone after it (a failed one too); the runner\'s check refuses that note unless the job still waits at the iteration checked; store and Dismiss clear a leftover', async () => {
-  const env = await newEnv('planner-sending');
-  const jobs = new JobStore(env.state);
-  await jobs.write(jobOf('S-3', 'needs_human', { iteration: 2 }));
-  const read = async (): Promise<Job> => (await jobs.read('app', 'S-3'))!;
-  const sending = join(jobs.dir('app', 'S-3'), SENDING_FILE);
-  const note = 'Rename the button';
-  const other = 'Something of my own';
-  // No Send under way: every message passes.
-  await checkSuggestionSend(jobs, { ...(await read()), state: 'working' }, note);
-  const { sha256 } = await storeSuggestion(jobs, 'app', 'S-3', note);
-  const seen: Array<[string, unknown]> = [];
-  await sendShownSuggestion(jobs, 'app', 'S-3', sha256, read, async (text) => {
-    seen.push([text, JSON.parse(await readFile(sending, 'utf8'))]);
-    // The runner's check, as sayInRunner makes it: the note passes while the job waits at iteration 2 ...
-    await checkSuggestionSend(jobs, await read(), text);
-    // ... and not once another message moved the job on, nor at another iteration; another message passes.
-    for (const job of [{ ...(await read()), state: 'working' as const }, { ...(await read()), iteration: 3 }]) {
-      const message = await refusedWith(checkSuggestionSend(jobs, job, text), 'no_suggestion');
-      assert.match(message, /no longer waits for you at the iteration the planner's suggestion was for; the suggestion was not sent\.$/);
-      await checkSuggestionSend(jobs, job, other);
-    }
-    return 'said';
-  });
-  assert.deepEqual(seen, [[note, { sha256, iteration: 2 }]]);
-  await assert.rejects(readFile(sending), { code: 'ENOENT' });
-  // A say that is refused: the record goes, the suggestion stays.
-  await storeSuggestion(jobs, 'app', 'S-3', note);
-  await refusedWith(sendShownSuggestion(jobs, 'app', 'S-3', sha256, read, async () => {
-    throw new FactoryError('no_suggestion', 'refused in the runner');
-  }), 'no_suggestion');
-  await assert.rejects(readFile(sending), { code: 'ENOENT' });
-  assert.notEqual(await shownSuggestion(jobs, await read()), null);
-  // A record an interrupted Send left: a store and a Dismiss remove it.
-  for (const clear of [() => storeSuggestion(jobs, 'app', 'S-3', 'next'), () => removeSuggestion(jobs, 'app', 'S-3')]) {
-    await writeFile(sending, JSON.stringify({ sha256, iteration: 2 }));
-    await clear();
-    await assert.rejects(readFile(sending), { code: 'ENOENT' });
-  }
-});
-
-test('a Send is one step: a store or a Dismiss that comes while the note is being said waits for it, so the note said is the one checked; a replacement stored first is never sent', async () => {
-  const env = await newEnv('planner-race');
-  const jobs = new JobStore(env.state);
-  await jobs.write(jobOf('S-2', 'needs_human', { iteration: 1 }));
-  const read = async (): Promise<Job> => (await jobs.read('app', 'S-2'))!;
-  const first = await storeSuggestion(jobs, 'app', 'S-2', 'first note');
-  // say answers only when the test lets it: meanwhile the planner replaces the note and the user dismisses it.
-  const said: string[] = [];
-  let answer!: () => void;
-  const sending = sendShownSuggestion(jobs, 'app', 'S-2', first.sha256, read, async (note) => {
-    said.push(note);
-    await new Promise<void>((resolve) => (answer = resolve));
-    // The job takes the message: it no longer waits for the user.
-    await jobs.write({ ...(await read()), state: 'working' });
-    return 'said';
-  });
-  const order: string[] = [];
-  const replacing = storeSuggestion(jobs, 'app', 'S-2', 'second note').then(() => order.push('stored'), (error: unknown) => order.push((error as FactoryError).code));
-  const dismissing = removeSuggestion(jobs, 'app', 'S-2').then((removed) => order.push(`dismissed ${removed}`));
-  await new Promise((resolve) => setTimeout(resolve, 50));
-  // Neither went while the note was being said: the file is still the first note's.
-  assert.deepEqual([said, order], [['first note'], []]);
-  assert.equal(JSON.parse(await readFile(join(jobs.dir('app', 'S-2'), SUGGESTION_FILE), 'utf8')).note, 'first note');
-  answer();
-  assert.equal(await sending, 'said');
-  await Promise.all([replacing, dismissing]);
-  // After the Send the job works: the planner's store is refused, and there is nothing to dismiss.
-  assert.deepEqual(order, ['invalid_state', 'dismissed false']);
-  assert.deepEqual(said, ['first note']);
-
-  // A replacement that comes before the Send (its store ahead in the lock): the page's sha256 is the
-  // old note's, nothing is said, and the new note stays.
-  await jobs.write({ ...(await read()), state: 'needs_human' });
-  const old = await storeSuggestion(jobs, 'app', 'S-2', 'old note');
-  const replaced = storeSuggestion(jobs, 'app', 'S-2', 'new note');
-  const refused = sendShownSuggestion(jobs, 'app', 'S-2', old.sha256, read, async (note) => {
-    said.push(note);
-    return 'said';
-  });
-  await replaced;
-  await refusedWith(refused, 'suggestion_changed');
-  assert.deepEqual(said, ['first note']);
-  assert.equal((await shownSuggestion(jobs, await read()))?.note, 'new note');
-});
-
-// The MCP endpoint in process, on a temp state and config directory: the client and what
-// onSuggested heard.
+// The MCP endpoint in process, on a temp state and config directory: the client.
 async function mcpWorld(name: string) {
   const env = await newEnv(name);
   const repo = await newRepo(env, `${name}-repo`, false);
@@ -224,9 +75,7 @@ async function mcpWorld(name: string) {
   delete process.env.SF_WORKTREE_ROOT;
   await ensureMcpToken(env.state);
   const jobs = new JobStore(env.state);
-  const suggested: string[] = [];
-  const server = await startServer(0, env.state, { text: '# H\n', quickStart: '## Quick start\n', planSkill: undefined }, '0.0.0', { jobs }, undefined, undefined, undefined, undefined,
-    (workspace, ticket) => suggested.push(`${workspace}/${ticket}`));
+  const server = await startServer(0, env.state, { text: '# H\n', quickStart: '## Quick start\n', planSkill: undefined }, '0.0.0', { jobs });
   const client = new Client({ name: 'sf-208', version: '0.0.0' });
   await client.connect(new StreamableHTTPClientTransport(new URL(mcpUrl(server.port, (await readMcpToken(env.state))!))));
   const callTool = async (tool: string, args: Record<string, unknown>) => client.callTool({ name: tool, arguments: args });
@@ -244,7 +93,7 @@ async function mcpWorld(name: string) {
     await client.close();
     await server.close();
   };
-  return { env, repo, jobs, suggested, ok, refused, callTool, listTools: () => client.listTools(), close };
+  return { env, repo, jobs, ok, refused, callTool, listTools: () => client.listTools(), close };
 }
 
 test('read_job (MCP): the job\'s state, stop, Report and reviews with the worktree and checkout paths replaced; a long Report cut and flagged; no job and a bad iteration refused', async () => {
@@ -296,47 +145,27 @@ test('read_job (MCP): the job\'s state, stop, Report and reviews with the worktr
     for (const answer of [last, first, ready]) {
       assert.ok(!JSON.stringify(answer).includes(w.env.state) && !JSON.stringify(answer).includes(w.repo));
     }
-    assert.deepEqual(w.suggested, []);
   } finally {
     await w.close();
   }
 });
 
-test('suggest_changes (MCP): refused without a job, for working, paused and pushed, and for an empty or too long note; stored in each waiting state, the next replacing it; onSuggested once per store', async () => {
+test('no suggest_changes (MCP, SF-427): the tool is not listed, read_job is; a call of it is refused and writes nothing in the job directory, whose legacy suggestion files stay as they are', async () => {
   const w = await mcpWorld('planner-suggest');
   try {
-    assert.equal((await w.refused('suggest_changes', { workspace: 'app', ticket: 'G-1', note: 'n' })).code, 'job_not_found');
-    for (const state of ['working', 'paused', 'pushed'] as const) {
-      await w.jobs.write(jobOf('G-1', state, { iteration: 1 }));
-      assert.deepEqual(await w.refused('suggest_changes', { workspace: 'app', ticket: 'G-1', note: 'n' }), {
-        code: 'invalid_state', message: `The job is ${state}; suggest_changes needs a job that waits for the user: needs_human, ready_for_human_review or handed_over.`,
-      });
-    }
-    const file = join(w.jobs.dir('app', 'G-1'), SUGGESTION_FILE);
-    for (const state of ['needs_human', 'ready_for_human_review', 'handed_over'] as const) {
-      await w.jobs.write(jobOf('G-1', state, { iteration: 1 }));
-      const note = `Rename it (${state})`;
-      assert.deepEqual(await w.ok('suggest_changes', { workspace: 'app', ticket: 'G-1', note }), { stored: true, sha256: noteSha256(note) });
-      assert.equal(JSON.parse(await readFile(file, 'utf8')).note, note);
-    }
-    assert.deepEqual(w.suggested, ['app/G-1', 'app/G-1', 'app/G-1']);
-    // Over 4000 characters, empty, blank or with NUL: refused with invalid_content, nothing stored, nobody told.
-    for (const note of ['x'.repeat(4001), '', '   ', 'a\u0000b']) {
-      assert.deepEqual(await w.refused('suggest_changes', { workspace: 'app', ticket: 'G-1', note }), {
-        code: 'invalid_content', message: 'The note must be non-empty text of at most 4000 characters.',
-      }, `${note.length} characters`);
-    }
-    assert.deepEqual([JSON.parse(await readFile(file, 'utf8')).note, w.suggested.length], ['Rename it (handed_over)', 3]);
-    // The bound is in the published schema all the same.
-    const listed = (await w.listTools()).tools.find((tool) => tool.name === 'suggest_changes')!;
-    assert.deepEqual((listed.inputSchema.properties as Record<string, unknown>).note, { type: 'string', description: 'The note to the Implementer, 1-4000 characters.', maxLength: 4000 });
-    // Exactly 4000 is taken.
-    assert.deepEqual(await w.ok('suggest_changes', { workspace: 'app', ticket: 'G-1', note: 'y'.repeat(4000) }), { stored: true, sha256: noteSha256('y'.repeat(4000)) });
-    assert.equal(JSON.parse(await readFile(file, 'utf8')).note, 'y'.repeat(4000));
-    // One onSuggested per store: the three above and this one; none for a refusal.
-    assert.equal(w.suggested.length, 4);
-    // The job record is untouched: suggest_changes starts nothing.
-    assert.equal((await w.jobs.read('app', 'G-1'))!.state, 'handed_over');
+    const names = (await w.listTools()).tools.map((tool) => tool.name);
+    assert.ok(names.includes('read_job'), names.join(', '));
+    assert.ok(!names.includes('suggest_changes'), names.join(', '));
+    await w.jobs.write(jobOf('G-1', 'needs_human', { iteration: 1 }));
+    // A legacy note an older factory stored, and its Send marker: never read, never removed.
+    const dir = w.jobs.dir('app', 'G-1');
+    const legacy = JSON.stringify({ note: 'Rename it', sha256: 'a'.repeat(64), at: T0, iteration: 1 });
+    await writeFile(join(dir, 'planner-suggestion.json'), legacy);
+    await writeFile(join(dir, 'planner-send.json'), '{}');
+    const call = await w.callTool('suggest_changes', { workspace: 'app', ticket: 'G-1', note: 'n' }).then((result) => result, (error: unknown) => ({ isError: true, error }));
+    assert.equal(call.isError, true);
+    assert.deepEqual([await readFile(join(dir, 'planner-suggestion.json'), 'utf8'), await readFile(join(dir, 'planner-send.json'), 'utf8')], [legacy, '{}']);
+    assert.equal((await w.jobs.read('app', 'G-1'))!.state, 'needs_human');
   } finally {
     await w.close();
   }

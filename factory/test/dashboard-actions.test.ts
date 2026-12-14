@@ -51,9 +51,6 @@ const ROUTES: Record<RouteName, { body: unknown; call: unknown[]; refresh?: Post
   say: { body: { message: 'hi' }, call: ['say', 'app', 'T-1', 'hi'], command: 'say' },
   // SF-313-2: sf quickfix.
   quickfix: { body: { message: 'm' }, call: ['quickFix', 'app', 'T-1', 'm'], command: 'quickfix' },
-  // SF-208: the planner's suggestion, on the dashboard only.
-  'suggestion-send': { body: { sha256: 'a'.repeat(64) }, call: ['sendSuggestion', 'app', 'T-1', 'a'.repeat(64)], refresh: 'job' },
-  'suggestion-dismiss': { body: {}, call: ['dismissSuggestion', 'app', 'T-1'], refresh: 'job' },
   // SF-309-3: the last review's comments, on the dashboard only.
   'last-review-send': { body: { iteration: 3, ids: ['C1', 'C3'], shown_ids: ['C1', 'C2', 'C3'] }, call: ['sendLastReview', 'app', 'T-1', 3, ['C1', 'C3'], ['C1', 'C2', 'C3']], refresh: 'job' },
   'last-review-dismiss': { body: { iteration: 2, ids: ['C2'] }, call: ['dismissLastReview', 'app', 'T-1', 2, ['C2']], refresh: 'job' },
@@ -91,7 +88,7 @@ const routePath = (name: RouteName): string => (POST_ROUTES[name].kind === 'job'
 test('POST_ROUTES (SF-139): every route as before: its kind, what the pages get again, its body bound, its socket command (an entry of commands.ts), the update gate (pause and mr-status open) and the confirm routes', () => {
   assert.deepEqual(ROUTE_NAMES, Object.keys(ROUTES));
   assert.deepEqual(JOB_ROUTES, [
-    'approve', 'abort', 'say', 'quickfix', 'suggestion-send', 'suggestion-dismiss', 'last-review-send', 'last-review-dismiss', 'review', 'retry', 'accept', 'settle', 'archive', 'mr-create', 'mr-merge', 'mr-status', 'pause', 'resume', 'restart', 'handover', 'takeback', 'handed-done',
+    'approve', 'abort', 'say', 'quickfix', 'last-review-send', 'last-review-dismiss', 'review', 'retry', 'accept', 'settle', 'archive', 'mr-create', 'mr-merge', 'mr-status', 'pause', 'resume', 'restart', 'handover', 'takeback', 'handed-done',
     'merged-archive', 'mr-save', 'mr-reset',
   ]);
   for (const name of ROUTE_NAMES) {
@@ -683,7 +680,10 @@ test('dashboard queue (SF-071, SF-072, SF-086): the eight POST routes with stric
     // The tickets payload: the queue's state, each row's position and failed start. SF-423: a hold
     // whose reason is neither the usage limit reset's nor an automatic landing's is the user's.
     const payload = JSON.parse((await fetchRaw(new URL('api/tickets', base))).body);
-    assert.deepEqual(payload.queue, { max_running: 2, running: 1, held: true, hold_reason: 'usage limit', next: { workspace: 'app', ticket: 'T-6' }, on_limit: 'resume-then-queue', limit_hold: null, manual_hold: true });
+    // SF-427: queued_total, the count of the global queue's entries.
+    assert.deepEqual(payload.queue, { max_running: 2, running: 1, queued_total: 3, held: true, hold_reason: 'usage limit', next: { workspace: 'app', ticket: 'T-6' }, on_limit: 'resume-then-queue', limit_hold: null, manual_hold: true });
+    // SF-427: each queued row's enqueue time, null out of the queue.
+    assert.deepEqual(payload.tickets.map((row: Record<string, unknown>) => row.queue_queued_at), ['2026-11-05T09:00:00.000Z', '2026-11-05T09:01:00.000Z', '2026-11-05T09:02:00.000Z', null]);
     assert.deepEqual(payload.tickets.map((row: Record<string, unknown>) => [row.ticket, row.queue_position, row.queue_error, row.queue_reason, row.queue_force]), [
       ['T-5', 1, null, 'plan not ready: 1 blocker, 0 major', false], ['T-6', 2, null, null, true], ['T-7', 3, null, 'plan approval required', true],
       ['W-1', null, { code: 'branch_exists', message: 'The branch exists.' }, null, false],
@@ -950,6 +950,24 @@ test('dashboard simplify: no action any more (sf simplify only): a POST and a GE
     }
     // Another name that is no route keeps the read paths' answer.
     assert.equal((await act(base, 'api/jobs/app/T-1/simplified', {})).status, 405);
+    assert.deepEqual(fake.calls, []);
+  });
+});
+
+test('dashboard planner suggestion (SF-427): suggestion-send and suggestion-dismiss are no routes any more: a POST and a GET are an empty 404, nothing is dispatched', async () => {
+  const fake = fakeActions({ state: 'needs_human', iteration: 3 });
+  await withDashboard('dash-act-suggestion', fake, async (dashboard) => {
+    const base = dashboard.url;
+    for (const name of ['suggestion-send', 'suggestion-dismiss']) {
+      const path = `api/jobs/app/T-1/${name}`;
+      assert.equal(Object.hasOwn(POST_ROUTES, name), false, name);
+      const read = await fetchRaw(new URL(path, base));
+      assert.deepEqual([read.status, read.body], [404, ''], `GET ${name}`);
+      for (const body of ['{}', `{"sha256":"${'a'.repeat(64)}"}`]) {
+        const posted = await act(base, path, undefined, { body });
+        assert.deepEqual([posted.status, posted.headers.allow, posted.body], [404, undefined, ''], `${name} ${body}`);
+      }
+    }
     assert.deepEqual(fake.calls, []);
   });
 });

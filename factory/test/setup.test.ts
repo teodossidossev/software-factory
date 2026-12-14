@@ -853,6 +853,7 @@ test('setup: the tickets payload without a queue and Task checks verifies each w
     return {
       workspace: 'app', ticket: id, title, base: 'main', draft, request: null, owner: 'chatgpt', planning_chat: null, job: null, lands_after: landsAfter, attachments: [],
       conversation: { message, url: conversationUrl(message) }, queue_position: null, queue_error: null, queue_reason: null, queue_force: false, queue_retry: null, planner_waiting_since: null,
+      queue_queued_at: null,
     };
   };
   const expected = {

@@ -67,7 +67,7 @@ for (const width of [360, 390, 768] as const) {
     assert.ok(Math.abs(side.x - text.x) < 1, `same left: ${text.x} and ${side.x}`);
 
     await fx.open(`${WS}/${PLANNED.unqueued}/ticket`);
-    await fx.page.locator('#ticket .card2').filter({ has: fx.page.locator('h3', { hasText: 'Task file' }) }).getByRole('tab', { name: 'Edit' }).waitFor();
+    await fx.page.locator('#ticket .card2').filter({ has: fx.page.locator('h3', { hasText: 'The Task' }) }).getByRole('tab', { name: 'Edit' }).waitFor();
     assert.deepEqual(await sideScroll(fx, ['#ticket', '#ticket .jhead', '#ticket .form2']), []);
   });
 }

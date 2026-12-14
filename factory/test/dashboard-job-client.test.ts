@@ -1247,15 +1247,16 @@ test('job client (SF-119): on a phone, without hover and with a mouse alike, the
   }
 });
 
-// Back to the planner (SF-208): a job's planner block as plannerOf sends it.
+// Back to the planner (SF-208): a job's planner block as plannerOf sends it. SUGGESTION: what an
+// older server sent as the planner's suggestion; the page draws nothing of it (SF-427).
 const SUGGESTION = { note: '<b>Keep</b> the button,\nrename it', sha256: 'a'.repeat(64), at: '2026-11-01T10:06:00.000Z' };
 const DISCUSS = { message: 'Use the Software Factory connector. Call guide.', url: 'https://chatgpt.com/?q=Use%20the' };
 const planned = (state: string, planner: Record<string, unknown>, extra: Record<string, unknown> = {}) =>
-  job(state, { planner: { owner: 'chatgpt', chat: null, discuss: null, suggestion: null, ...planner }, ...extra });
+  job(state, { planner: { owner: 'chatgpt', chat: null, discuss: null, ...planner }, ...extra });
 const posted = (page: Page): Array<[string, unknown]> => page.requests.filter((request) => request.method === 'POST').map((request) => [request.path, JSON.parse(request.body!)]);
 const links = (node: FakeElement): Array<[string, string, string, string]> => node.querySelectorAll('a').map((link) => [link.textContent, link.href, link.target, link.rel]);
 
-test('job client: the planner block shows the planner\'s note as plain text with Send (the shown sha256) and Dismiss, their outcomes in the status line; Discuss the result and Open the planning chat open new tabs', async () => {
+test('job client: the planner block of a waiting job shows Discuss the result and Open the planning chat in new tabs, and no planner suggestion (SF-427)', async () => {
   const shown = planned('needs_human', { chat: 'https://chatgpt.com/c/abc', discuss: DISCUSS, suggestion: SUGGESTION }, { error: { code: 'iteration_limit', message: 'Three Fix sections.' } });
   const page = await openJob(detail(shown));
   const block = page.$('planner');
@@ -1263,47 +1264,18 @@ test('job client: the planner block shows the planner\'s note as plain text with
   // Right after the composer's sentence.
   const composer = page.$('composer').children as FakeElement[];
   assert.equal(composer[composer.indexOf(page.$('composer-sentence')) + 1], block);
-  const box = page.$('planner-suggestion');
-  assert.equal((box.children[0] as FakeElement).textContent, 'Planner suggests changes');
-  const note = box.querySelector('.planner-note')!;
-  // The note as text: no element of it, never HTML.
-  assert.deepEqual([note.textContent, note.children.every((child) => (child as FakeElement).tagName === undefined)], [SUGGESTION.note, true]);
+  // SF-427: no planner suggestion any more, even when an older server still sends one: no note, no
+  // Send, no Dismiss, nothing posted.
+  assert.deepEqual(['planner-suggestion', 'suggestion-send-button', 'suggestion-dismiss-button'].map((id) => page.document.getElementById(id)), [null, null, null]);
+  assert.equal(block.textContent.includes('rename it'), false);
   assert.deepEqual(links(block), [
     ['Discuss the result ↗', DISCUSS.url, '_blank', 'noopener noreferrer'],
     ['Open the planning chat ↗', 'https://chatgpt.com/c/abc', '_blank', 'noopener noreferrer'],
   ]);
-  const send = page.$('suggestion-send-button');
-  assert.deepEqual([send.textContent, send.disabled, send.className], ['Send', false, 'btn primary']);
-  send.click();
-  await page.flush();
-  assert.deepEqual(posted(page), [['api/jobs/app/T-1/suggestion-send', { sha256: SUGGESTION.sha256 }]]);
-  // While it is out, Send and Dismiss are off with the reason.
-  assert.deepEqual([page.$('suggestion-send-button').disabled, page.$('suggestion-send-button').getAttribute('title')], [true, 'the planner\'s suggestion is being sent.']);
-  assert.equal(page.$('suggestion-dismiss-button').disabled, true);
-  assert.equal(page.$('action-status').textContent.includes('Sending the planner\'s suggestion…'), true);
-  page.requests.filter((request) => request.method === 'POST')[0]!.respond(200, { ok: true, result: { state: 'working', queued: false } });
-  await page.flush();
-  assert.match(page.$('action-status').textContent, /Sent: the Implementer is working on it \(state working\)\./);
-
-  page.$('suggestion-dismiss-button').click();
-  await page.flush();
-  assert.deepEqual(posted(page)[1], ['api/jobs/app/T-1/suggestion-dismiss', {}]);
-  page.requests.filter((request) => request.method === 'POST')[1]!.respond(200, { ok: true, result: { dismissed: true } });
-  await page.flush();
-  assert.match(page.$('action-status').textContent, /Dismissed the planner's suggestion\./);
+  assert.deepEqual(posted(page), []);
 });
 
-test('job client: Send is off when the job takes no message; no suggestion, no Send; without a link Discuss is a Copy of the message; a stored link that is not a https://chatgpt.com/ one is never linked', async () => {
-  // The server says say is off (as for a cut-off step of the hand-over): so is Send, with its reason.
-  const reason = 'the hand-over was cut off; it is repaired first.';
-  const base = detail(planned('handed_over', { suggestion: SUGGESTION, discuss: DISCUSS }));
-  const row = base.job as unknown as { availability: Record<string, string> };
-  const off = await openJob({ ...base, job: { ...row, availability: { ...row.availability, say: reason } } as unknown as Job });
-  assert.deepEqual([off.$('suggestion-send-button').disabled, off.$('suggestion-send-button').getAttribute('title')], [true, reason]);
-  off.$('suggestion-send-button').click();
-  await off.flush();
-  assert.deepEqual(posted(off), []);
-
+test('job client: without a link Discuss is a Copy of the message; a stored link that is not a https://chatgpt.com/ one is never linked', async () => {
   const written: string[] = [];
   const page = await openJob(detail(planned('ready_for_human_review', { chat: 'https://evil.example/c/abc', discuss: { message: 'Use the software-factory MCP server.', url: null } })), () => undefined, { writeText: async (text) => void written.push(text) });
   const block = page.$('planner');
@@ -1403,15 +1375,14 @@ test('job client (SF-286): a ready job ChatGPT plans: More ▾ ends with Discuss
   assert.deepEqual(links(page.$('planner')).map(([text, href]) => [text, href]), [['Open the planning chat ↗', 'https://chatgpt.com/c/abc']]);
 });
 
-test('job client (SF-286, SF-421): a ready job\'s card says the planner\'s suggestion as a notice, the whole note in its title, and holds one button, Review, which opens the job\'s Merge request screen', async () => {
+test('job client (SF-286, SF-421, SF-427): a ready job\'s card says no planner suggestion, and holds one button, Review, which opens the job\'s Merge request screen', async () => {
   const ready = planned('ready_for_human_review', { suggestion: SUGGESTION, discuss: DISCUSS });
   const page = await openJob(detail(ready));
   assert.equal(crowOf(page).hidden, true);
   page.$('jhead').querySelector('[data-back]')!.click();
   await page.flush();
   const card = page.$('list-you').querySelectorAll('.card').find((node) => node.dataset.key === 'app/T-1')!;
-  const note = card.querySelector('.planner-clip')!;
-  assert.deepEqual([note.textContent, note.getAttribute('title')], [`The planner suggests changes: ${SUGGESTION.note}`, SUGGESTION.note]);
+  assert.deepEqual([card.querySelector('.planner-clip'), card.textContent.includes('rename it')], [null, false]);
   const buttons = card.querySelectorAll('button');
   assert.deepEqual(buttons.map((node) => [node.textContent, node.dataset.open, node.dataset.screen]), [['Review', 'app/T-1', 'mr']]);
   assert.equal(card.all().some((node) => node.textContent === 'Review the suggestion'), false);

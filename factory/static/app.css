@@ -587,15 +587,11 @@ textarea.mdedit.fld { font: 12.5px/1.5 var(--mono); padding: 8px; border: 1px so
 /* Plan with: ChatGPT · Claude Code; the owner in use is pressed, not faded as a disabled button. */
 .tk-owner { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
 .tk-owner .btn.on { border-color: var(--accent); color: var(--accent); font-weight: 600; opacity: 1; cursor: default; }
-/* Back to the planner: the job page's planner block in the composer (the planner's note as plain
-   text, Send and Dismiss, the links), a card's suggestion clamped to three lines, and the planning
+/* Back to the planner: the job page's planner block in the composer (the links), and the planning
    chat link's field on the job page and the ticket page. */
 .composer .planner { display: grid; gap: 6px; font-size: 13px; }
-.planner-suggestion { display: grid; gap: 6px; border: 1px solid var(--border-strong); border-left: 3px solid var(--accent); border-radius: var(--radius-sm); padding: 8px 10px; background: var(--panel-2); }
-.planner-note { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 240px; overflow: auto; }
 .planner-acts, .planner-links { display: flex; gap: 8px 12px; align-items: center; flex-wrap: wrap; }
 .planner-card { display: grid; gap: 4px; margin-top: 6px; }
-.planner-clip { font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; line-clamp: 3; overflow: hidden; }
 .card .planner-links { margin-top: 4px; font-size: 12px; }
 .chat-field { display: grid; gap: 4px; }
 .chat-row { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
@@ -745,12 +741,12 @@ button.tag:hover { border-color: var(--accent); }
 .handover .ho-askrow .muted { font-size: 12px; }
 :is(.handover, .ready) .ho-more { position: relative; flex: none; }
 :is(.handover, .ready) .ho-menu { position: absolute; right: 0; top: calc(100% + 4px); z-index: 12; width: min(300px, calc(100vw - 32px)); display: grid; gap: 2px; padding: 6px; background: var(--panel); border: 1px solid var(--border-strong); border-radius: var(--radius); box-shadow: 0 12px 40px rgba(0,0,0,.2); }
-:is(.handover, .ready) .ho-item { all: unset; box-sizing: border-box; display: grid; gap: 2px; padding: 6px 8px; border-radius: var(--radius-sm); cursor: pointer; font-size: 13px; color: var(--fg); }
-:is(.handover, .ready) .ho-item .muted { font-size: 12px; }
-:is(.handover, .ready) .ho-item:hover, :is(.handover, .ready) .ho-item:focus-visible { background: var(--selected); }
-:is(.handover, .ready) .ho-item:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
-:is(.handover, .ready) .ho-item.danger { color: var(--del); }
-:is(.handover, .ready) .ho-item[disabled] { opacity: .5; cursor: not-allowed; }
+:is(.handover, .ready, .tk-menu) .ho-item { all: unset; box-sizing: border-box; display: grid; gap: 2px; padding: 6px 8px; border-radius: var(--radius-sm); cursor: pointer; font-size: 13px; color: var(--fg); }
+:is(.handover, .ready, .tk-menu) .ho-item .muted { font-size: 12px; }
+:is(.handover, .ready, .tk-menu) .ho-item:hover, :is(.handover, .ready, .tk-menu) .ho-item:focus-visible { background: var(--selected); }
+:is(.handover, .ready, .tk-menu) .ho-item:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+:is(.handover, .ready, .tk-menu) .ho-item.danger { color: var(--del); }
+:is(.handover, .ready, .tk-menu) .ho-item[disabled] { opacity: .5; cursor: not-allowed; }
 :is(.handover, .ready) .ho-sep { height: 1px; margin: 4px 0; background: var(--border); }
 .handover .status.dismissable, .handover .status.earlier { display: flex; gap: 8px; align-items: center; justify-content: space-between; }
 .handover .status.earlier { background: var(--panel); border: 1px dashed var(--border-strong); }
@@ -1526,3 +1522,33 @@ textarea.wl-input { resize: vertical; min-height: 28px; }
 #new-ticket .linkbtn { border: 0; padding: 0; background: none; color: var(--accent); font: inherit; text-decoration: underline; cursor: pointer; }
 @media (max-width: 899px) { .nt-body { grid-template-columns: minmax(0, 1fr); } }
 @media (max-width: 560px) { .nt-row, .nt-planner { grid-template-columns: minmax(0, 1fr); } .nt-drop { flex-wrap: wrap; } }
+
+/* The planned ticket page: the status line's queue dot, the four stages (Checked a button
+   to the Plan check, in the warning colour while the plan is not ready), the folds, the files by
+   folder, the Plan check's verdict line and the screenshot's dialog. */
+.tkhead .crumbs .back { color: var(--accent); }
+.tk-status .dot { background: var(--s-ended); }
+.tk-status.queued .dot { background: var(--accent); }
+.tk-status.draft .dot { background: var(--warn); }
+.strip.tk-stages { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+.tk-stages .step.stopped { border-top-color: var(--warn); background: var(--warn-bg); }
+.tk-stages .step.stopped span { color: var(--fg); }
+.tk-stages .step a { color: var(--accent); }
+.step-jump { all: unset; display: grid; gap: 1px; cursor: pointer; min-width: 0; }
+.step-jump:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.tk-verdict { display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: baseline; }
+.tk-acts { display: flex; flex-wrap: wrap; gap: 6px 10px; align-items: center; justify-content: space-between; }
+.tk-fold { display: grid; gap: 6px; }
+.tk-fold-sum { font-size: 13px; font-weight: 600; color: var(--fg); }
+.tk-fold-body { display: grid; gap: 8px; min-width: 0; }
+.tk-fold-body[hidden] { display: none; }
+.tk-sec { display: grid; gap: 4px; padding-top: 8px; border-top: 1px solid var(--border); min-width: 0; }
+.tk-folders { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
+.tk-folders .flist { padding-left: 12px; }
+.tk-details .deps { display: grid; gap: 2px; }
+.thumb-open { all: unset; cursor: zoom-in; display: block; line-height: 0; }
+.thumb-open:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.tk-viewer { position: fixed; inset: 5vh 5vw; z-index: 20; display: grid; grid-template-rows: minmax(0, 1fr) auto; gap: 8px; padding: 12px; background: var(--panel); border: 1px solid var(--border-strong); border-radius: var(--radius); box-shadow: 0 12px 40px rgba(0,0,0,.25); }
+.tk-viewer img { max-width: 100%; max-height: 100%; object-fit: contain; justify-self: center; min-height: 0; }
+.tk-viewer .row { display: flex; gap: 8px; align-items: center; }
+@media (max-width: 700px) { .strip.tk-stages { grid-template-columns: repeat(2, minmax(0, 1fr)); } }

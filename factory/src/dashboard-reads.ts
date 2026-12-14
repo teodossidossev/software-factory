@@ -151,7 +151,7 @@ export async function coordinatorView(stateDir: string): Promise<CoordinatorCard
 // route: a GET through the route table, an empty 404 when no route matches; checkView: GET
 // api/tickets/<ws>/<ticket>/check.
 export function readHandlers(ctx: DashboardContext) {
-  const { jobs, actions, setup, checks, queue, digests, worklog, health, planner, prototypes, workflowEditor, gateOn, files, changes, history, stats, goals, empty, body, refuseRead, jobsOf } = ctx;
+  const { jobs, actions, setup, checks, autoChecks, queue, digests, worklog, health, planner, prototypes, workflowEditor, gateOn, files, changes, history, stats, goals, empty, body, refuseRead, jobsOf } = ctx;
   const overlayRead = workflowEditor === undefined ? undefined : workflowOverlayRead(workflowEditor);
 
   // The GET routes, matched in order against the path: a pattern's segments must equal the path's,
@@ -541,8 +541,9 @@ export function readHandlers(ctx: DashboardContext) {
   }
 
   // GET api/tickets/<ws>/<ticket>/page: the planned ticket page in one payload: the tickets
-  // row with its conversation, the Task file and its sha256 (the version a Save starts from), the
-  // plan in plain words, the last check (null without the Task checks), the plan-check rounds of
+  // row with its conversation, the Task file with its sha256 (the version a Save starts from) and
+  // mtime, the plan in plain words, the last check (null without the Task checks), whether the
+  // workspace's automatic checks run (check_automatic), the plan-check rounds of
   // every version (check_rounds, failed ones included; check_usd, the sum of the known costs;
   // check_usd_complete, false when a cost is unknown; check_round_list, checkRoundList's rounds,
   // newest first; all-time), the history, newest first,
@@ -581,10 +582,21 @@ export function readHandlers(ctx: DashboardContext) {
         console.error(error);
       }
     }
+    let checkAutomatic = false;
+    if (autoChecks !== undefined) {
+      try {
+        checkAutomatic = await autoChecks.automatic(key[0]);
+      } catch (error) {
+        console.error(error);
+      }
+    }
     sendJson(res, 200, {
       ticket: await ticketEntry(row, checks),
-      // jira_source: the Jira plan's saved source (src/jira-plan.ts), null for a planner Task.
-      task: { text: file.text, sha256: file.sha256, jira_source: jiraSourceOf(file.text) },
+      // jira_source: the Jira plan's saved source (src/jira-plan.ts), null for a planner Task;
+      // mtime: when the file was last written (ISO 8601).
+      task: { text: file.text, sha256: file.sha256, mtime: file.mtime, jira_source: jiraSourceOf(file.text) },
+      // Whether the workspace's automatic Task checks run (AutoChecks.automatic); false without them.
+      check_automatic: checkAutomatic,
       plan: planOf(file.text, row),
       check,
       check_rounds: records.length,

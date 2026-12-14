@@ -1,11 +1,13 @@
-// The planned ticket page in static/ticket-page.js (SF-081), run under node:vm against the fake page of
-// test/support/fake-dom.ts: the header and its line per dependency state, each card's plain label
-// and help line, the lock of a may_touch row, "No list", Waits for with ✓, the plan check in
-// words with the findings' kinds, Edit | Preview with the Markdown preview (DOM nodes, only http(s)
-// links), Save with the version read and the conflict's Reload, Ctrl+S, Start with its confirmation
-// and the move to the job, the history, the hash and Escape, a ticket that is gone, and no inline
-// style or prototype-only part; the Images card (SF-064): thumbnails, paste, drop, × and Copy image. Script checks, not browser acceptance: the manual steps are in
-// factory/README.md.
+// The planned ticket page in static/ticket-page.js (SF-081, rebuilt by SF-427), run under node:vm
+// against the fake page of test/support/fake-dom.ts: the header (Board › key, the queue dot, the
+// global position, what it lands after, the readiness) and its four stages, Start now… and Ticket ▾
+// (Remove from queue…, Add to queue, Archive…), the Plan check with its verdict, numbered findings
+// and folds, the Planning block, Details (files by folder, Lands after, Needed by, History, rounds),
+// Preview | Edit with the Markdown preview (DOM nodes, only http(s) links), Save with the version
+// read and the conflict's Reload, Ctrl+S, Start with its confirmation and the move to the job, the
+// hash and Escape, a ticket that is gone, and no inline style or prototype-only part; the
+// Screenshots card: thumbnails and their dialog, Add a screenshot, paste, drop, × and Copy image.
+// Script checks, not browser acceptance: the manual steps are in factory/README.md.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { CANVAS_PNG, type FakeClipboard, type FakeClipboardItem, type FakeElement, type FetchRequest, loadPage, type Page } from './support/fake-dom.js';
@@ -28,8 +30,8 @@ const TEXT = '---\nticket: T-1\ntitle: Ticket T-1\nbase: feature/x\nscope: [src/
 
 function payload(row: ReturnType<typeof ticket>, extra: Record<string, unknown> = {}) {
   return {
-    ticket: row, task: { text: TEXT, sha256: SHA },
-    plan: { starts_from: 'feature/x', files: [{ path: 'src/**', sensitive: false }, { path: 'package.json', sensitive: true }], scoped: true, waits_for: [] },
+    ticket: row, task: { text: TEXT, sha256: SHA, mtime: '2026-11-05T10:00:00.000Z', jira_source: null }, check_automatic: true,
+    plan: { starts_from: 'feature/x', files: [{ path: 'src/**', sensitive: false }, { path: 'package.json', sensitive: true }], scoped: true, waits_for: [], size: 'complex', kind: 'change', points: 8 },
     check: { check: null, stale: false, running: false, current_sha256: SHA },
     history: [
       { ts: '2026-11-05T10:00:00.000Z', kind: 'edited', by: 'you', text: 'Edited by you' },
@@ -48,8 +50,14 @@ function job(name: string, state: string) {
   };
 }
 
-// The board with the tickets, then the ticket's page opened by the hash and answered with data.
-async function openTicketPage(rows: ReturnType<typeof ticket>[], data: unknown, jobs: unknown[] = [], clipboard?: FakeClipboard): Promise<Page> {
+// A run queue of the tickets payload.
+const QUEUE = (queuedTotal: number) => ({ max_running: 3, running: 1, queued_total: queuedTotal, held: false, hold_reason: null, next: null, on_limit: 'resume-then-queue', limit_hold: null, manual_hold: false });
+// A queued row's fields: its global position and enqueue time.
+const queued = (position: number, at = '2026-11-05T14:01:00.000Z') => ({ queue_position: position, queue_queued_at: at, queue_error: null, queue_reason: null, queue_force: false, queue_retry: null });
+
+// The board with the tickets, then the ticket's page opened by the hash and answered with data;
+// queue: the tickets payload's run queue (null: none).
+async function openTicketPage(rows: ReturnType<typeof ticket>[], data: unknown, jobs: unknown[] = [], clipboard?: FakeClipboard, queue: unknown = null): Promise<Page> {
   const page = await loadPage(STATIC_DIR, (path) => (path === 'api/jobs' ? { jobs } : undefined), clipboard);
   page.location.hash = `#app/${rows[0]!.ticket}/ticket`;
   page.document.dispatch('DOMContentLoaded');
@@ -58,7 +66,7 @@ async function openTicketPage(rows: ReturnType<typeof ticket>[], data: unknown, 
   stream.emit('open');
   stream.emit('jobs', { jobs });
   stream.emit('workspaces', { workspaces: [{ name: 'app', path: '/srv/app', liveJobs: 0, problem: null, handoff: null, color: 'teal' }] });
-  stream.emit('tickets', { tickets: rows, archived: [] });
+  stream.emit('tickets', { tickets: rows, archived: [], queue });
   await page.flush();
   const read = page.requests.find((request) => request.path === `api/tickets/app/${rows[0]!.ticket}/page`)!;
   read.respond(200, data);
@@ -72,8 +80,14 @@ const cardOf = (page: Page, title: RegExp): FakeElement => root(page).querySelec
 const action = (page: Page, name: string): FakeElement => root(page).querySelectorAll('button').find((node) => node.dataset.tk === name)!;
 const posts = (page: Page): FetchRequest[] => page.requests.filter((request) => request.method === 'POST');
 const hint = (box: FakeElement): string | undefined => box.children.find((child) => (child as FakeElement).className === 'hint')?.textContent;
+const details = (page: Page): FakeElement => root(page).querySelector('.tk-details')!;
+const section = (page: Page, title: string): FakeElement => details(page).querySelectorAll('.tk-sec').find((box) => box.querySelector('b')!.textContent === title)!;
+const historyItems = (page: Page): string[] => section(page, 'History').querySelectorAll('ul.hist li').map((item) => item.textContent);
+const stages = (page: Page): string[][] => head(page).querySelectorAll('.tk-stages li').map((item) => [item.querySelector('b')!.textContent, item.querySelector('span')!.textContent]);
+const statusLine = (page: Page): string[] => head(page).querySelector('.t2')!.children.map((child) => child.textContent);
+const menuItems = (page: Page): FakeElement[] => head(page).querySelectorAll('.tk-menu [role=menuitem]');
 
-test('ticket client: the header, Starts from, Files it will change with the lock, Waits for with each state in words, their help lines, and the history', async () => {
+test('ticket client (SF-427): the header (Board › key, Start now…, Ticket ▾, the status line), the four stages with the dependencies\' destinations, and the folded Details: size, kind, points, files by folder with the lock, Lands after, History', async () => {
   const lands = [
     { workspace: 'app', ticket: 'T-2', state: 'merged' }, { workspace: 'app', ticket: 'T-3', state: 'pushed' }, { workspace: 'app', ticket: 'T-4', state: 'running' },
     { workspace: 'app', ticket: 'T-5', state: 'planned' }, { workspace: 'app', ticket: 'T-6', state: 'missing' }, { workspace: 'web', ticket: 'W-1', state: 'planned' },
@@ -83,58 +97,160 @@ test('ticket client: the header, Starts from, Files it will change with the lock
     { ticket: 'T-2', state: 'merged', merged: true }, { ticket: 'T-3', state: 'pushed', merged: false }, { ticket: 'T-4', state: 'running', merged: false },
     { ticket: 'T-5', state: 'planned', merged: false }, { ticket: 'T-6', state: 'missing', merged: false }, { ticket: 'web/W-1', state: 'planned', merged: false },
   ];
-  const page = await openTicketPage([row], payload(row, { plan: { ...payload(row).plan, waits_for: waits } }));
+  // T-5 is planned on the board and T-4 runs as a job: their names link to them; the others are text.
+  const page = await openTicketPage([row, ticket('T-5')], payload(row, { plan: { ...payload(row).plan, waits_for: waits } }), [job('T-4', 'working')]);
   assert.deepEqual([root(page).hidden, page.$('board').hidden, page.$('drawer').hidden], [false, true, true]);
-  // The header: ← Board (Esc), the key, the workspace, the title; the conversation, the check, Start now.
-  assert.equal(head(page).children.length, 4);
-  assert.equal(head(page).querySelector('.btn.back')!.textContent, '← Board Esc');
-  assert.equal(head(page).querySelector('.t1')!.textContent, 'T-1appTicket T-1');
-  assert.deepEqual(head(page).querySelector('.tools')!.children.map((child) => [(child as FakeElement).tagName, child.textContent, (child as FakeElement).className]), [
-    ['A', 'Open the ChatGPT conversation ↗', 'btn linkbtn'], ['BUTTON', 'Check the plan', 'btn'], ['BUTTON', 'Start now', 'btn primary'],
+  // The header: Board › key, the key and the title, Start now… and Ticket ▾; no queue without one.
+  assert.equal(head(page).querySelector('.crumbs')!.textContent, 'Board›T-1');
+  assert.equal(head(page).querySelector('[data-back]')!.getAttribute('title'), 'Back to the board (Esc)');
+  assert.equal(head(page).querySelector('.t1')!.textContent, 'T-1Ticket T-1');
+  assert.deepEqual(head(page).querySelector('.tools')!.querySelectorAll('button').map((node) => node.textContent), ['Start now…', 'Ticket ▾', 'Archive…']);
+  // The status line: what it lands after (not merged yet), the readiness, the workspace; no queue dot.
+  assert.deepEqual(statusLine(page), [
+    'Lands after T-3 (pushed, not merged yet), T-4 (running), T-5 (planned, not started), T-6 (unknown ticket), web/W-1 (planned, not started)', 'Plan not checked yet', 'app',
   ]);
-  // The line: what it waits for (not merged yet), where it starts, the plan check in words; no queue.
-  assert.deepEqual(head(page).querySelector('.t2')!.children.map((child) => child.textContent), ['waits for T-3, T-4, T-5, T-6, web/W-1', 'Starts from feature/x', 'Plan not checked yet']);
-  assert.doesNotMatch(root(page).textContent, /[Qq]ueue/);
-  assert.equal(action(page, 'start').getAttribute('title'), 'Waits for T-3, T-4, T-5, T-6, web/W-1');
+  assert.equal(head(page).querySelector('.tk-status'), null);
+  // The stages: Written (the file's time, its versions), Checked, Queued (no run queue), Job.
+  assert.deepEqual(stages(page), [
+    ['Written', 'last edit Nov 5, 12:00 · 2 versions'], ['Checked', 'not checked yet'], ['Queued', 'No run queue.'], ['Job', 'starts after T-3, T-4, T-5, T-6, web/W-1 land'],
+  ]);
+  const job4 = head(page).querySelectorAll('.tk-stages a').map((link) => [link.textContent, link.href]);
+  assert.deepEqual(job4, [['T-4', '#app/T-4'], ['T-5', '#app/T-5/ticket']]);
+  assert.doesNotMatch(root(page).textContent, /in the queue|Add to queue|Remove from queue/);
 
-  const base = cardOf(page, /^Starts from$/);
-  assert.equal(base.querySelector('.mono')!.textContent, 'feature/x');
-  assert.equal(hint(base), 'The job\'s branch is created from this branch. A feature branch when this ticket needs work that is not merged yet.');
-  const files = cardOf(page, /^Files it will change$/);
-  assert.deepEqual(files.querySelectorAll('ul.flist li').map((item) => item.textContent), ['src/**', 'package.json🔒']);
-  const lock = files.querySelector('.lock')!;
-  assert.equal(lock.getAttribute('title'), 'Sensitive file, on the list on purpose');
-  assert.match(hint(files)!, /^The files the job is expected to create, change or delete\. A change to a file outside this list needs your OK before it can ship\. 🔒 marks a sensitive file/);
-  const waitsCard = cardOf(page, /^Waits for$/);
-  assert.deepEqual(waitsCard.querySelectorAll('.dep').map((dep) => dep.children.map((child) => child.textContent)), [
+  // Details: folded; size, kind and points; Starts from; files by folder; Lands after with the same targets; History.
+  const fold = details(page).querySelector('[data-tk="fold:details"]')!;
+  assert.deepEqual([fold.textContent, fold.getAttribute('aria-expanded'), details(page).querySelector('.tk-fold-body')!.hidden], ['▸ Details', 'false', true]);
+  fold.click();
+  assert.deepEqual([details(page).querySelector('[data-tk="fold:details"]')!.getAttribute('aria-expanded'), details(page).querySelector('.tk-fold-body')!.hidden], ['true', false]);
+  assert.equal(details(page).querySelector('.tk-fold-body > .fs13')!.textContent, 'Size: complex · Kind: change · 8 points');
+  assert.equal(section(page, 'Starts from').querySelector('.mono')!.textContent, 'feature/x');
+  const files = section(page, 'Files it will change');
+  assert.deepEqual(files.querySelectorAll('.tk-folders > li').map((group) => [group.children[0]!.textContent, group.querySelectorAll('ul.flist li').map((item) => item.textContent)]), [
+    ['src/', ['**']], ['top level', ['package.json🔒']],
+  ]);
+  assert.equal(files.querySelector('.lock')!.getAttribute('title'), 'Sensitive file, on the list on purpose');
+  assert.deepEqual(files.querySelectorAll('.muted.fs12').map((node) => node.textContent).slice(-2), [
+    'A change to a file outside this list needs your OK before it can ship.', '🔒 marks a sensitive file (build, CI, packages, credentials) the ticket is allowed to change.',
+  ]);
+  assert.deepEqual(section(page, 'Lands after').querySelectorAll('.dep').map((dep) => dep.children.map((child) => child.textContent)), [
     ['✓', 'T-2', 'merged'], ['◷', 'T-3', 'pushed, not merged yet'], ['◷', 'T-4', 'running'], ['◷', 'T-5', 'planned, not started'], ['◷', 'T-6', 'unknown ticket'], ['◷', 'web/W-1', 'planned, not started'],
   ]);
-  assert.equal(hint(waitsCard), 'These tickets should be merged before this one starts; Start now still starts it.');
+  assert.deepEqual(historyItems(page), ['Nov 5, 12:00Edited by you', 'Nov 4, 11:00Plan written by the Context owner', 'Older steps were not recorded; they are known only from checks and jobs.']);
   // No raw front-matter name is a label.
-  for (const raw of ['scope', 'may_touch', 'lands_after', 'Front matter', 'Lands after', 'Task check']) {
-    assert.ok(!root(page).querySelectorAll('h3').some((h3) => h3.textContent.startsWith(raw)), raw);
+  for (const raw of ['scope', 'may_touch', 'lands_after', 'Front matter', 'Task check']) {
+    assert.ok(!root(page).querySelectorAll('h3, b').some((node) => node.textContent.startsWith(raw)), raw);
   }
-  const history = cardOf(page, /^History$/);
-  assert.deepEqual(history.querySelectorAll('ul.hist li').map((item) => item.children[1]!.textContent), [
-    'Edited by you', 'Plan written by the Context owner', 'Older steps were not recorded; they are known only from checks and jobs.',
-  ]);
-  assert.deepEqual(history.querySelectorAll('ul.hist li').map((item) => item.children[0]!.textContent), ['Nov 5, 12:00', 'Nov 4, 11:00', '']);
-  assert.equal(hint(history), 'What happened to this plan.');
-  // The Images card (SF-064) without images says so; no queue buttons (SF-071).
-  assert.equal(cardOf(page, /^Images$/).querySelector('.muted')!.textContent, 'No image yet.');
-  assert.ok(!root(page).querySelectorAll('button').some((node) => /queue/i.test(node.textContent)));
+  // The Screenshots card without screenshots says so.
+  assert.equal(cardOf(page, /^Screenshots$/).querySelector('.muted')!.textContent, 'No screenshot yet.');
+  // Folds stay as the user left them across redraws.
+  page.streams.at(-1)!.emit('tickets', { tickets: [row, ticket('T-5')], archived: [], queue: null, changed: [{ workspace: 'app', ticket: 'T-5' }] });
+  await page.flush();
+  assert.equal(details(page).querySelector('.tk-fold-body')!.hidden, false);
+});
+
+test('ticket client (SF-427): queued: the queue dot, the global position and enqueue time, the history\'s queueing; not queued and a draft say so; a ticket ended as a job shows its last state; Needed by links its tickets', async () => {
+  const row = ticket('T-1', { ...queued(20) });
+  const history = [{ ts: '2026-11-05T13:00:00.000Z', kind: 'queued_by_itself', by: 'factory', text: 'Queued by itself' }, ...payload(row).history];
+  const page = await openTicketPage([row, ticket('T-9', { lands_after: [{ workspace: 'app', ticket: 'T-1', state: 'planned' }] })], payload(row, { history }), [], undefined, QUEUE(22));
+  assert.deepEqual(statusLine(page), ['Waiting in the queue', '20th of 22', 'Plan not checked yet', 'app']);
+  assert.equal(head(page).querySelector('.tk-status')!.className, 'sentence tk-status queued');
+  assert.deepEqual(stages(page)[2], ['Queued', 'Nov 5, 16:01 · 20th of 22']);
+  assert.deepEqual(stages(page)[3], ['Job', 'No job yet.']);
+  // History: the recorded queueing and the current enqueue time, newest first.
+  assert.deepEqual(historyItems(page).slice(0, 3), ['Nov 5, 16:01Added to the run queue', 'Nov 5, 15:00Queued by itself', 'Nov 5, 12:00Edited by you']);
+  assert.deepEqual(section(page, 'Needed by').querySelectorAll('a').map((link) => [link.textContent, link.href]), [['T-9', '#app/T-9/ticket']]);
+  // Not queued, with a queue: Not in the queue; its last job ended aborted.
+  const out = await openTicketPage([ticket('T-1', { ...queued(0), queue_position: null, queue_queued_at: null, job: 'aborted' })], payload(row), [], undefined, QUEUE(3));
+  assert.deepEqual(statusLine(out).slice(0, 2), ['Not in the queue', 'Plan not checked yet']);
+  assert.deepEqual(stages(out).slice(2), [['Queued', 'not in the queue'], ['Job', 'last job aborted']]);
+  // A draft: the Draft dot; Start now… off.
+  const draft = await openTicketPage([ticket('T-1', { draft: true })], payload(ticket('T-1', { draft: true })), [], undefined, QUEUE(3));
+  assert.deepEqual(statusLine(draft).slice(0, 2), ['Draft', 'Plan not written yet']);
+  assert.deepEqual(stages(draft)[0], ['Written', 'Not written yet: the Context owner writes the plan.']);
+  assert.equal(action(draft, 'start').disabled, true);
+});
+
+test('ticket client (SF-427): Ticket ▾: Add to queue posts once without a confirmation; Remove from queue… asks, Cancel sends nothing, Confirm posts once, and a ticket that left the queue meanwhile sends nothing; Archive… asks first', async () => {
+  const row = ticket('T-1', { ...queued(0), queue_position: null, queue_queued_at: null });
+  const page = await openTicketPage([row], payload(row), [], undefined, QUEUE(2));
+  action(page, 'menu').click();
+  assert.equal(head(page).querySelector('[data-tk="menu"]')!.getAttribute('aria-expanded'), 'true');
+  assert.deepEqual(menuItems(page).map((item) => item.textContent), ['Add to queue', 'Archive…']);
+  menuItems(page)[0]!.click();
+  await page.flush();
+  assert.deepEqual(posts(page).map((request) => [request.path, JSON.parse(request.body!)]), [['api/queue/add', { workspace: 'app', ticket: 'T-1' }]]);
+  // The menu closed; while the add is out a second one sends nothing.
+  assert.equal(head(page).querySelector('.tk-menu')!.hidden, true);
+  action(page, 'menu').click();
+  assert.equal(menuItems(page)[0]!.disabled, true);
+  action(page, 'queue-add').click();
+  await page.flush();
+  assert.equal(posts(page).length, 1);
+  posts(page)[0]!.respond(200, { ok: true, result: { position: 3 } });
+  await page.flush();
+  assert.equal(page.$('toast-text').textContent, 'app/T-1 is queued at position 3.');
+  // The stream brings it queued: Remove from queue…; Escape closes the menu, the page stays.
+  page.streams.at(-1)!.emit('tickets', { tickets: [{ ...row, ...queued(3) }], archived: [], queue: QUEUE(3) });
+  await page.flush();
+  action(page, 'menu').click();
+  assert.deepEqual(menuItems(page).map((item) => item.textContent), ['Remove from queue…', 'Archive…']);
+  page.key('Escape');
+  assert.deepEqual([head(page).querySelector('.tk-menu')!.hidden, root(page).hidden], [true, false]);
+  action(page, 'menu').click();
+  action(page, 'queue-remove').click();
+  assert.deepEqual([page.$('ticket-confirm').hidden, page.$('ticket-confirm-title').textContent, page.$('ticket-ok').textContent, page.document.activeElement], [false, 'Remove T-1 from the queue?', 'Remove from queue', page.$('ticket-cancel')]);
+  page.$('ticket-cancel').click();
+  await page.flush();
+  assert.equal(posts(page).length, 1);
+  action(page, 'menu').click();
+  action(page, 'queue-remove').click();
+  page.$('ticket-ok').click();
+  page.$('ticket-ok').click();
+  await page.flush();
+  assert.deepEqual(posts(page).slice(1).map((request) => [request.path, JSON.parse(request.body!)]), [['api/queue/remove', { workspace: 'app', ticket: 'T-1' }]]);
+  posts(page)[1]!.respond(200, { ok: true, result: {} });
+  await page.flush();
+  // Asked again, but the ticket leaves the queue (or the queue goes) before Confirm: nothing is sent.
+  action(page, 'menu').click();
+  action(page, 'queue-remove').click();
+  page.streams.at(-1)!.emit('tickets', { tickets: [row], archived: [], queue: QUEUE(2) });
+  await page.flush();
+  page.$('ticket-ok').click();
+  await page.flush();
+  assert.equal(posts(page).length, 2);
+  assert.equal(page.$('toast-text').textContent, 'app/T-1 is not in the queue any more.');
+  // Archive…: its confirmation, then one archive post.
+  action(page, 'menu').click();
+  action(page, 'archive').click();
+  assert.deepEqual([page.$('ticket-confirm-title').textContent, page.$('ticket-confirm-text').textContent, page.$('ticket-ok').textContent],
+    ['Archive T-1?', 'The Task moves to the archive. Board search can still find it.', 'Archive']);
+  page.$('ticket-ok').click();
+  await page.flush();
+  assert.deepEqual(posts(page).slice(2).map((request) => [request.path, request.body]), [['api/tickets/app/T-1/archive', '{}']]);
+  // Without a run queue: neither queue item.
+  const none = await openTicketPage([row], payload(row));
+  action(none, 'menu').click();
+  assert.deepEqual(menuItems(none).map((item) => item.textContent), ['Archive…']);
+  // A draft cannot be added.
+  const draft = await openTicketPage([{ ...row, draft: true }], payload({ ...row, draft: true }), [], undefined, QUEUE(2));
+  action(draft, 'menu').click();
+  assert.equal(menuItems(draft)[0]!.disabled, true);
 });
 
 test('ticket client: without a scope "No list"; without a dependency "Nothing: it can start now"; a skeleton is a draft that cannot start or be checked; a plan written meanwhile shows at the next refresh', async () => {
   const row = ticket('T-1', { draft: true });
-  const page = await openTicketPage([row], payload(row, { plan: { starts_from: 'main', files: [], scoped: false, waits_for: [] } }));
-  assert.equal(head(page).querySelector('.t1 .tag')!.textContent, 'draft');
+  const page = await openTicketPage([row], payload(row, { plan: { starts_from: 'main', files: [], scoped: false, waits_for: [], size: 'small', kind: 'cleanup', points: null } }));
+  // Without a run queue (queue: null) no queue dot, a draft's included.
+  assert.equal(head(page).querySelector('.tk-status'), null);
   assert.deepEqual([action(page, 'start').disabled, action(page, 'check').disabled, action(page, 'approve').disabled], [true, true, true]);
   assert.match(action(page, 'start').getAttribute('title')!, /^Waiting for the plan/);
-  assert.deepEqual(head(page).querySelector('.t2')!.children.map((child) => child.textContent), ['Starts from main', 'Plan not written yet']);
-  const files = cardOf(page, /^Files it will change$/);
+  assert.deepEqual(statusLine(page), ['Plan not written yet', 'app']);
+  // Without points (absent or not valid) the line has none.
+  assert.equal(details(page).querySelector('.tk-fold-body > .fs13')!.textContent, 'Size: small · Kind: cleanup');
+  const files = section(page, 'Files it will change');
   assert.deepEqual([files.querySelector('ul'), files.textContent], [null, 'Files it will changeNo list: the job may change any file, and nothing is checked.']);
-  assert.equal(cardOf(page, /^Waits for$/).textContent, 'Waits forNothing: it can start now.');
+  assert.equal(section(page, 'Lands after').textContent, 'Lands afterNothing: it can start now.');
   action(page, 'start').click();
   action(page, 'check').click();
   await page.flush();
@@ -146,53 +262,94 @@ test('ticket client: without a scope "No list"; without a dependency "Nothing: i
     plan: { starts_from: 'main', files: [{ path: '.github/**', sensitive: true }], scoped: false, waits_for: [] },
   }));
   await page.flush();
-  assert.equal(head(page).querySelector('.t1 .tag'), null);
+  assert.equal(head(page).querySelector('.tk-status'), null);
   assert.equal(action(page, 'start').disabled, false);
-  assert.match(cardOf(page, /^Task file/).querySelector('.md')!.textContent, /Do it\./);
+  assert.match(cardOf(page, /^The Task/).querySelector('.md')!.textContent, /Do it\./);
   // Without a scope, a may_touch row's lock still says what it means.
-  const sensitive = cardOf(page, /^Files it will change$/);
-  assert.deepEqual([sensitive.querySelectorAll('ul.flist li').map((item) => item.textContent), hint(sensitive)], [
-    ['.github/**🔒'], '🔒 marks a sensitive file (build, CI, packages, credentials) the ticket is allowed to change.',
+  const sensitive = section(page, 'Files it will change');
+  assert.deepEqual([sensitive.querySelectorAll('ul.flist li').map((item) => item.textContent), sensitive.querySelectorAll('.muted.fs12').map((node) => node.textContent)], [
+    ['**🔒'], ['.github/', 'No list: the job may change any file, and nothing is checked.', '🔒 marks a sensitive file (build, CI, packages, credentials) the ticket is allowed to change.'],
   ]);
 });
 
-test('ticket client: Claude Code plans: no ChatGPT link, the first message with Copy under the paste line; ChatGPT: the link; Plan with posts the owner and redraws', async () => {
-  const paste = 'Paste it into a Claude Code session that has the software-factory MCP server (see the planning guide)';
+test('ticket client (SF-427): the Planning block: Claude Code\'s Plan starts the planner with an empty post; ChatGPT\'s Plan is its prefilled link, or copies a message too long for one; the first message folded; Plan with posts the owner and redraws; the policy line follows the automatic checks', async () => {
   const message = 'Use the software-factory MCP server. Call guide.';
   const row = ticket('T-1', { owner: 'claude_code', conversation: { message, url: null } });
   const page = await openTicketPage([row], payload(row));
-  const conversation = (): FakeElement => cardOf(page, /^Planning conversation$/);
+  const planning = (): FakeElement => cardOf(page, /^Planning$/);
   const chatLinks = (): string[] => root(page).querySelectorAll('a').map((node) => node.href).filter((href) => href.startsWith(URL_PREFIX));
-  // Claude Code: neither the header nor the card links to ChatGPT; the line says where to paste, as text.
+  // Claude Code: no ChatGPT link anywhere; nothing in the header but Start now… and Ticket ▾.
   assert.deepEqual(chatLinks(), []);
-  assert.deepEqual(head(page).querySelector('.tools')!.children.map((child) => child.textContent), ['Check the plan', 'Start now']);
-  assert.equal(conversation().querySelectorAll('span.fs13').map((node) => node.textContent).join('|'), paste);
-  assert.doesNotMatch(conversation().textContent, /too long for a link|ChatGPT conversation/);
-  assert.equal(conversation().querySelectorAll('a').length, 0);
-  assert.equal(conversation().querySelector('pre.cm')!.textContent, message);
+  assert.deepEqual(head(page).querySelector('.tools')!.querySelectorAll('[data-tk]').map((node) => node.textContent), ['Start now…', 'Ticket ▾', 'Archive…']);
+  assert.equal(action(page, 'plan').textContent, 'Plan');
+  assert.equal(planning().querySelector('p.muted')!.textContent, 'The planner\'s new version replaces this Task. The factory checks it automatically when a check is due.');
+  // The first message is folded: its fold, Copy and the paste line for a Claude Code session.
+  const fold = planning().querySelector('[data-tk="fold:message"]')!;
+  assert.deepEqual([fold.textContent, fold.getAttribute('aria-expanded')], ['▸ First message', 'false']);
+  assert.equal(planning().querySelector('pre.cm')!.textContent, message);
   assert.equal(action(page, 'copy').textContent, 'Copy');
+  assert.match(planning().textContent, /Or paste it into a Claude Code session that has the software-factory MCP server/);
+  // Plan: one empty POST to the planner route; Starting… meanwhile and a second click sends nothing.
+  action(page, 'plan').click();
+  await page.flush();
+  assert.deepEqual(posts(page).map((request) => [request.path, request.body]), [['api/tickets/app/T-1/planner', '{}']]);
+  assert.deepEqual([action(page, 'plan').textContent, action(page, 'plan').disabled], ['Starting…', true]);
+  posts(page)[0]!.respond(200, { ok: true, result: { started: false, session: { name: 'plan-T-1', started_at: '2026-11-05T10:00:00.000Z', link: 'https://claude.ai/code/session_7' } } });
+  await page.flush();
+  assert.equal(page.$('toast-text').textContent, 'The planner of app/T-1 runs already.');
+  // The session's valid link is the one Open the conversation.
+  assert.deepEqual(planning().querySelectorAll('a').map((link) => [link.textContent, link.href]), [['Open the conversation ↗', 'https://claude.ai/code/session_7']]);
   // The switch: the owner in use is pressed and off, the other switches.
-  assert.equal(conversation().querySelector('.tk-owner')!.textContent, 'Plan with:ChatGPT·Claude Code');
+  assert.equal(planning().querySelector('.tk-owner')!.textContent, 'Plan with:ChatGPT·Claude Code');
   assert.deepEqual([action(page, 'owner-claude_code').disabled, action(page, 'owner-claude_code').getAttribute('aria-pressed'), action(page, 'owner-chatgpt').disabled], [true, 'true', false]);
   action(page, 'owner-chatgpt').click();
   await page.flush();
-  assert.deepEqual(posts(page).map((request) => [request.path, JSON.parse(request.body!)]), [['api/tickets/app/T-1/owner', { owner: 'chatgpt' }]]);
-  assert.equal(action(page, 'owner-chatgpt').disabled, true);
-  // The answer, the ticket's row with its ChatGPT conversation, is drawn at once: the link in the header and the card.
+  assert.deepEqual(posts(page).slice(1).map((request) => [request.path, JSON.parse(request.body!)]), [['api/tickets/app/T-1/owner', { owner: 'chatgpt' }]]);
+  // The answer, the ticket's row with its ChatGPT conversation, is drawn at once: Plan is its link.
   const chat = ticket('T-1');
-  posts(page)[0]!.respond(200, { ok: true, result: chat });
+  posts(page)[1]!.respond(200, { ok: true, result: chat });
   await page.flush();
   assert.equal(page.$('toast-text').textContent, 'ChatGPT plans app/T-1 now.');
-  assert.deepEqual(chatLinks(), [chat.conversation.url, chat.conversation.url]);
-  assert.doesNotMatch(conversation().textContent, /Paste it into a Claude Code session/);
-  assert.deepEqual([action(page, 'owner-chatgpt').disabled, action(page, 'owner-claude_code').disabled], [true, false]);
+  const plan = planning().querySelector('a.btn.primary')!;
+  assert.deepEqual([plan.textContent, plan.href, plan.target, plan.rel], ['Plan ↗', chat.conversation.url, '_blank', 'noopener noreferrer']);
+  assert.deepEqual(chatLinks(), [chat.conversation.url]);
   // A refusal says its code; the page stays as it was.
   action(page, 'owner-claude_code').click();
   await page.flush();
-  posts(page)[1]!.respond(409, { ok: false, error: { code: 'job_active', message: 'The job for app/T-1 is working; abort it first.' } });
+  posts(page)[2]!.respond(409, { ok: false, error: { code: 'job_active', message: 'The job for app/T-1 is working; abort it first.' } });
   await page.flush();
   assert.equal(page.$('toast-text').textContent, 'job_active: The job for app/T-1 is working; abort it first.');
-  assert.deepEqual(chatLinks(), [chat.conversation.url, chat.conversation.url]);
+  assert.deepEqual(chatLinks(), [chat.conversation.url]);
+
+  // ChatGPT with a message too long for a link: Plan copies it, opening the first message; the automatic checks off.
+  const written: string[] = [];
+  const clipboard: FakeClipboard = { writeText: async (text) => void written.push(text), write: async () => undefined };
+  const long = ticket('T-1', { conversation: { message: 'Long.', url: null } });
+  const copy = await openTicketPage([long], payload(long, { check_automatic: false }), [], clipboard);
+  assert.equal(cardOf(copy, /^Planning$/).querySelector('p.muted')!.textContent, 'The planner\'s new version replaces this Task. Use Check again to check it.');
+  assert.match(cardOf(copy, /^Planning$/).textContent, /The first message is too long for a link: Plan copies it/);
+  action(copy, 'plan').click();
+  await copy.flush();
+  assert.deepEqual([written, posts(copy)], [['Long.'], []]);
+  assert.equal(cardOf(copy, /^Planning$/).querySelector('[data-tk="fold:message"]')!.getAttribute('aria-expanded'), 'true');
+});
+
+test('ticket client (SF-427): Open the conversation: the planner session\'s valid link first, then the stored planning chat; a ChatGPT prefill URL or an invalid link is never it', async () => {
+  const links = (page: Page): string[] => cardOf(page, /^Planning$/).querySelectorAll('a').filter((link) => link.textContent === 'Open the conversation ↗').map((link) => link.href);
+  const session = (link: string | null) => ({ name: 'plan-T-1', started_at: '2026-11-05T10:00:00.000Z', link, result_of: null });
+  const row = (chat: string | null) => ticket('T-1', { owner: 'claude_code', conversation: { message: 'm', url: null }, planning_chat: chat });
+  const cases: Array<[string | null, string | null, string[]]> = [
+    ['https://claude.ai/code/session_A', 'https://chatgpt.com/c/one', ['https://claude.ai/code/session_A']],
+    ['https://claude.ai/code/x?y=1', 'https://chatgpt.com/c/one', ['https://chatgpt.com/c/one']],
+    [null, 'https://claude.ai/code/session_B', ['https://claude.ai/code/session_B']],
+    [null, `${URL_PREFIX}Plan`, []],
+    [null, 'javascript:alert(1)', []],
+    [null, null, []],
+  ];
+  for (const [link, chat, expected] of cases) {
+    const page = await openTicketPage([row(chat)], payload(row(chat), { planner_session: link === null ? null : session(link) }));
+    assert.deepEqual(links(page), expected, `${link} ${chat}`);
+  }
 });
 
 const VIEW = (output: Record<string, unknown> | null, extra: Record<string, unknown> = {}) => ({
@@ -202,37 +359,51 @@ const VIEW = (output: Record<string, unknown> | null, extra: Record<string, unkn
 });
 const FINDINGS = ['decision', 'contradiction', 'missing', 'overreach', 'unclear'].map((kind, index) => ({ kind, severity: index < 2 ? 'blocker' : index === 2 ? 'major' : 'nit', where: `w${index}`, problem: `p${index}`, expected: `e${index}` }));
 
-test('ticket client: the plan check in words: not checked, checking, ready, not ready with each kind in words, stale, failed; Check the plan posts today\'s route', async () => {
+test('ticket client (SF-427): the Plan check: its verdict, the count to fix and the notes, checker and time, Check again in every state; not checked, checking, ready, not ready, stale, failed; Checked in the header goes to it', async () => {
   const row = ticket('T-1');
-  const states: Array<[unknown, string, string[], string]> = [
-    [{ check: null, stale: false, running: false, current_sha256: SHA }, 'Plan check not checked', ['Not checked yet.'], 'Check the plan'],
-    [{ check: null, stale: false, running: true, current_sha256: SHA }, 'Plan check not checked', ['Checking… a read-only session reads the plan and the code.'], 'Checking…'],
-    [VIEW({ paraphrase: 'p', verdict: 'ready', files: [], findings: [] }), 'Plan check ready', ['Ready: an Implementer can build this plan without a design decision of its own.'], 'Check again'],
-    [VIEW({ paraphrase: 'p', verdict: 'not_ready', files: [], findings: FINDINGS }), 'Plan check not ready', ['Not ready: 2 blockers, 1 major.'], 'Check again'],
-    [VIEW({ paraphrase: 'p', verdict: 'ready', files: [], findings: [] }, { stale: true }), 'Plan check readystale', ['The plan changed after this check: check it again.', 'Ready: an Implementer can build this plan without a design decision of its own.'], 'Check again'],
-    [VIEW(null), 'Plan check failed', ['The check failed: The session failed.'], 'Check again'],
+  const states: Array<[unknown, string, string, string[], string, string]> = [
+    [{ check: null, stale: false, running: false, current_sha256: SHA }, 'Not checked', 'Plan not checked yet', ['Not checked yet.'], 'Check again', 'not checked yet'],
+    [{ check: null, stale: false, running: true, current_sha256: SHA }, 'Checking…', 'Checking the plan…', ['Checking… a read-only session reads the plan and the code.'], 'Checking…', 'checking now…'],
+    [VIEW({ paraphrase: 'p', verdict: 'ready', files: [], findings: [] }), 'Ready', 'Plan ready', [], 'Check again', 'Nov 5, 10:03 · ready'],
+    [VIEW({ paraphrase: 'p', verdict: 'not_ready', files: [], findings: FINDINGS }), 'Not ready', 'Plan not ready: 3 to fix', [], 'Check again', 'Nov 5, 10:03 · not ready: 3 to fix'],
+    [VIEW({ paraphrase: 'p', verdict: 'ready', files: [], findings: [] }, { stale: true }), 'Ready', 'Plan ready · the plan changed since', ['The plan changed after this check: check it again.'], 'Check again', 'Nov 5, 10:03 · ready · the plan changed since'],
+    [VIEW(null), 'Failed', 'Plan check failed', ['The check failed: The session failed.'], 'Check again', 'Nov 5, 10:03 · failed: Check again'],
   ];
-  for (const [view, title, lines, label] of states) {
+  for (const [view, verdict, word, lines, label, stage] of states) {
     const page = await openTicketPage([row], payload(row, { check: view }));
     const box = cardOf(page, /^Plan check/);
-    assert.equal(box.querySelector('h3')!.textContent, title);
-    assert.deepEqual(box.querySelectorAll('p').map((node) => node.textContent), lines, title);
+    assert.equal(box.querySelector('.tk-verdict')!.children[0]!.textContent, verdict);
+    assert.equal(statusLine(page).at(-2), word);
+    assert.deepEqual(stages(page)[1], ['Checked', stage]);
+    assert.deepEqual(box.querySelectorAll('p.fs13').map((node) => node.textContent), lines, verdict);
     assert.equal(action(page, 'check').textContent, label);
     assert.equal(hint(box), 'A read-only session (Claude, Codex or both, as the workspace\'s Workflow chooses) reads only this plan and the code, and says whether an Implementer could build it without making a design decision of its own. About $0.50 when Claude checks. It only advises.');
   }
-  const page = await openTicketPage([row], payload(row, { check: VIEW({ paraphrase: 'Long paraphrase.', verdict: 'not_ready', files: [{ path: 'a.ts', action: 'create' }, { path: 'b.ts', action: 'delete' }], findings: FINDINGS }) }));
+  const page = await openTicketPage([row], payload(row, { check: VIEW({ paraphrase: 'Long paraphrase.', verdict: 'not_ready', files: [{ path: 'src/a.ts', action: 'create' }, { path: 'b.ts', action: 'delete' }, { path: 'src/c.ts', action: 'modify' }], findings: FINDINGS }) }));
   const box = cardOf(page, /^Plan check/);
-  assert.deepEqual(box.querySelectorAll('li.finding').map((item) => item.children.slice(0, 3).map((child) => child.textContent)), [
-    ['#1', 'blocker', 'needs a decision'], ['#2', 'blocker', 'contradicts itself'], ['#3', 'major', 'something is missing'], ['#4', 'nit', 'does more than asked'], ['#5', 'nit', 'unclear'],
+  assert.equal(box.querySelector('.tk-verdict')!.textContent, 'Not ready3 to fix · 2 noteschecked Nov 5, 10:03 · by Claude (claude-x, effort unknown) · $0.48');
+  assert.equal(head(page).querySelector('.tk-stages .step.stopped b')!.textContent, 'Checked');
+  // Not queued and not ready: the check only advises.
+  assert.equal(box.querySelector('.tk-acts .muted')!.textContent, 'The check only advises: Start now starts it anyway.');
+  // Blockers and majors numbered with severity, kind, location, problem and expected; notes folded.
+  assert.deepEqual(box.querySelectorAll('li.finding').filter((item) => item.children[0]!.textContent !== '').map((item) => item.children.slice(0, 3).map((child) => child.textContent)), [
+    ['#1', 'Blocker', 'Needs a decision'], ['#2', 'Blocker', 'Contradicts itself'], ['#3', 'Major', 'Something is missing'],
   ]);
+  assert.deepEqual(box.querySelector('li.finding .problem')!.textContent, 'w0p0');
   assert.equal(box.querySelector('li.finding .expected')!.textContent, 'Expected: e0');
   assert.equal(box.querySelector('.sev')!.className, 'sev sev-blocker');
-  // What the checker understood: clamped, Show all opens it whole.
-  assert.equal(box.querySelector('.para')!.className, 'prose para clamped');
-  action(page, 'para').click();
-  assert.deepEqual([cardOf(page, /^Plan check/).querySelector('.para')!.className, action(page, 'para').textContent], ['prose para', 'Show less']);
-  assert.deepEqual(cardOf(page, /^Plan check/).querySelectorAll('.chipx').map((chip) => chip.textContent), ['+ a.ts', '− b.ts']);
-  assert.match(cardOf(page, /^Plan check/).textContent, /Nov 5, 10:03 · checked by Claude \(claude-x, effort unknown\) · \$0\.48/);
+  const notes = box.querySelector('[data-tk="fold:notes"]')!;
+  assert.equal(notes.textContent, '▸ Notes (2)');
+  assert.deepEqual(notes.parentElement!.querySelectorAll('li.finding').map((item) => item.children.slice(0, 3).map((child) => child.textContent)), [['', 'Note', 'Does more than asked'], ['', 'Note', 'Unclear']]);
+  // What the check understood: folded; a click opens it.
+  assert.equal(box.querySelector('[data-tk="fold:understood"]')!.textContent, '▸ What the check understood');
+  action(page, 'fold:understood').click();
+  assert.equal(cardOf(page, /^Plan check/).querySelector('.para')!.parentElement!.hidden, false);
+  // The files the check expects: in Details, by folder, with their actions.
+  assert.deepEqual(section(page, 'Files the check expects to change (3)').querySelectorAll('ul.flist li').map((item) => item.textContent), ['+ a.ts', '~ c.ts', '− b.ts']);
+  // The Checked stage goes to the Plan check: Check again gets the focus.
+  action(page, 'goto-check').click();
+  assert.equal(page.document.activeElement, action(page, 'check'));
   // Check again: today's route, once; Checking… until the check's end comes with the stream.
   action(page, 'check').click();
   await page.flush();
@@ -243,21 +414,90 @@ test('ticket client: the plan check in words: not checked, checking, ready, not 
   assert.equal(posts(page).length, 1);
 });
 
+// A record of the check of VIEW with a supplemental Codex part.
+const withCodex = (output: Record<string, unknown> | null, codex: Record<string, unknown>, extra: Record<string, unknown> = {}) => {
+  const base = VIEW(output, extra);
+  return { ...base, check: { ...base.check, codex: { reason: 'the workspace checks with both', status: 'checked', error: null, model: 'gpt-x', tokens: { input: 1, cached_input: 0, output: 1 }, started_at: '2026-11-05T08:00:00.000Z', ended_at: '2026-11-05T08:03:00.000Z', ...codex } } };
+};
+
+test('ticket client: a ready Claude check with a not-ready Codex part is not ready: both checks\' blockers and majors counted and numbered, a shared finding once at its higher severity, each with its checkers; a failed Codex part holds nothing', async () => {
+  const row = ticket('T-1', { ...queued(2) });
+  const shared = FINDINGS[4]!;
+  const codex = { output: { paraphrase: 'c', verdict: 'not_ready', files: [], findings: [{ kind: 'missing', severity: 'blocker', where: 'cw', problem: 'cp', expected: 'ce' }, { ...shared, severity: 'major' }] } };
+  const page = await openTicketPage([row], payload(row, { check: withCodex({ paraphrase: 'p', verdict: 'ready', files: [], findings: [shared] }, codex) }), [], undefined, QUEUE(3));
+  const box = cardOf(page, /^Plan check/);
+  assert.equal(box.querySelector('.tk-verdict')!.children[0]!.textContent, 'Not ready');
+  assert.match(box.querySelector('.tk-verdict')!.textContent, /2 to fix · 0 notes.*Codex \(gpt-x\): not ready$/);
+  assert.equal(statusLine(page).at(-2), 'Plan not ready: 2 to fix');
+  assert.deepEqual(stages(page)[1], ['Checked', 'Nov 5, 10:03 · not ready: 2 to fix']);
+  assert.deepEqual(box.querySelectorAll('li.finding').map((item) => item.children.map((child) => child.textContent)), [
+    ['#1', 'Major', 'Unclear · Claude and Codex', 'w4p4', 'Expected: e4'], ['#2', 'Blocker', 'Something is missing · Codex', 'cwcp', 'Expected: ce'],
+  ]);
+  assert.equal(box.querySelector('.tk-acts .muted')!.textContent, 'It starts on its own once the check says ready. Start now starts it anyway.');
+  // A failed Codex part: the primary's verdict stands, the part says it failed.
+  const failed = await openTicketPage([row], payload(row, { check: withCodex({ paraphrase: 'p', verdict: 'ready', files: [], findings: [] }, { status: 'failed', output: null, error: 'boom' }) }), [], undefined, QUEUE(3));
+  const failedBox = cardOf(failed, /^Plan check/);
+  assert.equal(failedBox.querySelector('.tk-verdict')!.children[0]!.textContent, 'Ready');
+  assert.match(failedBox.querySelector('.tk-verdict')!.textContent, /Codex \(gpt-x\): failed \(boom\)$/);
+  assert.equal(statusLine(failed).at(-2), 'Plan ready');
+  // A failed primary check with a Codex part that checked: the verdict stays Failed, the Codex part's
+  // findings show and count, its paraphrase is what the check understood.
+  const primaryFailed = await openTicketPage([row], payload(row, { check: withCodex(null, codex) }), [], undefined, QUEUE(3));
+  const primaryBox = cardOf(primaryFailed, /^Plan check/);
+  assert.equal(primaryBox.querySelector('.tk-verdict')!.children[0]!.textContent, 'Failed');
+  assert.match(primaryBox.querySelector('.tk-verdict')!.textContent, /^Failed2 to fix · 0 notes.*Codex \(gpt-x\): not ready$/);
+  assert.deepEqual(primaryBox.querySelectorAll('p.fs13').map((node) => node.textContent), ['The check failed: The session failed.']);
+  assert.deepEqual(primaryBox.querySelectorAll('li.finding').map((item) => item.children.slice(0, 3).map((child) => child.textContent)), [
+    ['#1', 'Blocker', 'Something is missing · Codex'], ['#2', 'Major', 'Unclear · Codex'],
+  ]);
+  assert.equal(primaryBox.querySelector('.para')!.textContent, 'c');
+  assert.equal(statusLine(primaryFailed).at(-2), 'Plan check failed');
+});
+
+test('ticket client: a stale check says nothing of the current plan: queued, it starts on its own only once a check of the current plan says ready; not queued, Check again checks it', async () => {
+  const ready = { paraphrase: 'p', verdict: 'ready', files: [], findings: [] };
+  const inQueue = ticket('T-1', { ...queued(1) });
+  const queuedPage = await openTicketPage([inQueue], payload(inQueue, { check: VIEW(ready, { stale: true }) }), [], undefined, QUEUE(1));
+  assert.equal(cardOf(queuedPage, /^Plan check/).querySelector('.tk-acts .muted')!.textContent, 'The plan changed since this check: it starts on its own once a check of the current plan says ready. Start now starts it anyway.');
+  const fresh = await openTicketPage([inQueue], payload(inQueue, { check: VIEW(ready) }), [], undefined, QUEUE(1));
+  assert.equal(cardOf(fresh, /^Plan check/).querySelector('.tk-acts .muted')!.textContent, 'It starts on its own when a slot is free and what it lands after is merged.');
+  const out = ticket('T-1');
+  const outPage = await openTicketPage([out], payload(out, { check: VIEW(ready, { stale: true }) }), [], undefined, QUEUE(1));
+  assert.equal(cardOf(outPage, /^Plan check/).querySelector('.tk-acts .muted')!.textContent, 'The plan changed since this check: Check again checks the current plan. Start now starts it anyway.');
+});
+
+test('ticket client: a queued ticket held for its workspace\'s required plan approval says to approve the saved revision first, never that Start now passes it; with a check not ready, that the queue waits for it too', async () => {
+  const ready = { paraphrase: 'p', verdict: 'ready', files: [], findings: [] };
+  const held = ticket('T-1', { ...queued(1), queue_reason: 'plan approval required' });
+  const guidance = (page: Page): string => cardOf(page, /^Plan check/).querySelector('.tk-acts .muted')!.textContent;
+  const approval = 'Its workspace requires your approval of the saved revision: approve it (Approve plan) before it can start, from the queue or with Start now.';
+  const readyPage = await openTicketPage([held], payload(held, { check: VIEW(ready) }), [], undefined, QUEUE(1));
+  assert.equal(guidance(readyPage), approval);
+  assert.doesNotMatch(guidance(readyPage), /starts it anyway/);
+  const notReady = await openTicketPage([held], payload(held, { check: VIEW({ paraphrase: 'p', verdict: 'not_ready', files: [], findings: FINDINGS }) }), [], undefined, QUEUE(1));
+  assert.equal(guidance(notReady), `${approval} The queue also waits for a ready check of the current plan.`);
+  // Another hold reason (the plan check's) keeps the check's guidance.
+  const checkHeld = ticket('T-1', { ...queued(1), queue_reason: 'plan not ready: 2 blockers, 1 major' });
+  const checkPage = await openTicketPage([checkHeld], payload(checkHeld, { check: VIEW({ paraphrase: 'p', verdict: 'not_ready', files: [], findings: FINDINGS }) }), [], undefined, QUEUE(1));
+  assert.equal(guidance(checkPage), 'It starts on its own once the check says ready. Start now starts it anyway.');
+});
+
 test('ticket client (SF-130): a Task that needs no check: the header line and the card say why; the card shows the rounds and their cost, "at least" with an unknown cost, "no rounds yet" without one', async () => {
   const reason = 'small: 2 scope entries, 310 words';
   const row = ticket('T-1', { check: summary({ state: 'not_needed', check_reason: reason, start_note: null }) });
   const page = await openTicketPage([row], payload(row, { check: { check: null, stale: false, running: false, current_sha256: SHA, check_reason: reason }, check_rounds: 0, check_usd: 0, check_usd_complete: true }));
-  assert.equal(head(page).querySelector('.t2')!.children.at(-1)!.textContent, `Plan check not needed: ${reason}`);
+  assert.equal(statusLine(page).at(-2), 'Plan check not needed');
   const box = cardOf(page, /^Plan check/);
-  assert.equal(box.querySelector('h3')!.textContent, 'Plan check not needed');
-  assert.deepEqual(box.querySelectorAll('p').map((node) => node.textContent), [`Not needed: ${reason}. It starts from the queue without a check; Check the plan runs one anyway.`]);
-  assert.equal(box.querySelector('.tk-rounds')!.textContent, 'no rounds yet');
+  assert.equal(box.querySelector('.tk-verdict')!.textContent, 'Not needed');
+  assert.deepEqual(box.querySelectorAll('p').map((node) => node.textContent), [`Not needed: ${reason}. It starts from the queue without a check; Check again runs one anyway.`]);
+  assert.equal(action(page, 'check').disabled, false);
+  assert.equal(section(page, 'Plan checks').querySelector('.tk-rounds')!.textContent, 'no rounds yet');
   assert.equal(root(page).textContent.includes('not checked'), false);
   assert.equal(root(page).textContent.includes('Not checked'), false);
   // An earlier version was checked twice, one cost unknown: still not needed for this version.
   const stale = await openTicketPage([row], payload(row, { check: VIEW({ paraphrase: 'p', verdict: 'ready', files: [], findings: [] }, { stale: true, check_reason: reason }), check_rounds: 2, check_usd: 0.75, check_usd_complete: false }));
-  assert.equal(cardOf(stale, /^Plan check/).querySelector('h3')!.textContent, 'Plan check not needed');
-  assert.equal(cardOf(stale, /^Plan check/).querySelector('.tk-rounds')!.textContent, '2 rounds · at least $0.75');
+  assert.equal(cardOf(stale, /^Plan check/).querySelector('.tk-verdict')!.children[0]!.textContent, 'Not needed');
+  assert.equal(section(stale, 'Plan checks').querySelector('.tk-rounds')!.textContent, '2 rounds · at least $0.75');
   // A checked ticket: the rounds under the result.
   const checked = ticket('T-1', { check: summary({ state: 'ready', start_note: null }) });
   const ready = await openTicketPage([checked], payload(checked, {
@@ -268,22 +508,26 @@ test('ticket client (SF-130): a Task that needs no check: the header line and th
       { ended_at: '2026-11-03T12:00:00.000Z', mode: 'full', verdict: 'failed', cost_usd: null },
     ],
   }));
-  assert.equal(cardOf(ready, /^Plan check/).querySelector('.tk-rounds')!.textContent, '3 rounds · $1.25');
+  assert.equal(section(ready, 'Plan checks').querySelector('.tk-rounds')!.textContent, '3 rounds · $1.25');
   // Each round in the order given (newest first): its date, mode, verdict and cost.
-  const listed = [...cardOf(ready, /^Plan check/).querySelectorAll('.tk-round-list li')].map((item) => item.textContent!.split(' · ').slice(1).join(' · '));
+  const listed = [...section(ready, 'Plan checks').querySelectorAll('.tk-round-list li')].map((item) => item.textContent!.split(' · ').slice(1).join(' · '));
   assert.deepEqual(listed, ['follow-up · ready · $0.25', 'full · not ready · $0.50', 'full · failed · —']);
   // Not checked yet and needed: no rounds yet.
   const fresh = await openTicketPage([ticket('T-1')], payload(ticket('T-1'), { check_rounds: 0, check_usd: 0, check_usd_complete: true }));
-  assert.equal(cardOf(fresh, /^Plan check/).querySelector('.tk-rounds')!.textContent, 'no rounds yet');
+  assert.equal(section(fresh, 'Plan checks').querySelector('.tk-rounds')!.textContent, 'no rounds yet');
+  // Queued and not ready: it starts on its own once ready.
+  const notReady = ticket('T-1', { ...queued(1) });
+  const inQueue = await openTicketPage([notReady], payload(notReady, { check: VIEW({ paraphrase: 'p', verdict: 'not_ready', files: [], findings: FINDINGS }) }), [], undefined, QUEUE(1));
+  assert.equal(cardOf(inQueue, /^Plan check/).querySelector('.tk-acts .muted')!.textContent, 'It starts on its own once the check says ready. Start now starts it anyway.');
 });
 
 test('ticket client: Preview renders the body without the front matter as DOM nodes, only http(s) links; Edit has the whole file; Save posts the text and the version read, then reads the page again', async () => {
   const row = ticket('T-1');
   const text = '---\nticket: T-1\ntitle: Ticket T-1\nbase: main\n---\n\n# T-1: <b>One</b>\n\n<script>alert(1)</script>\n\n- [x] done\n- **bold** and `code` and [ok](https://example.com/a) and [bad](javascript:alert(1))\n\n```\n<img src=x onerror=alert(2)>\n```\n';
   const page = await openTicketPage([row], payload(row, { task: { text, sha256: SHA } }));
-  const file = cardOf(page, /^Task file/);
-  assert.equal(file.querySelector('h3')!.textContent, 'Task file .software-factory/T-1.md');
-  assert.deepEqual(file.querySelectorAll('.edtabs button').map((node) => [node.textContent, node.className]), [['Edit', ''], ['Preview', 'on'], ['Save', 'btn small'], ['Approve plan', 'btn small']]);
+  const file = cardOf(page, /^The Task/);
+  assert.deepEqual([file.querySelector('h3')!.textContent, file.querySelector('.mono')!.textContent], ['The Task', '.software-factory/T-1.md']);
+  assert.deepEqual(file.querySelectorAll('.edtabs button').map((node) => [node.textContent, node.className]), [['Preview', 'on'], ['Edit', ''], ['Save', 'btn small'], ['Approve plan', 'btn small']]);
   assert.equal(action(page, 'save').disabled, true);
   const preview = file.querySelector('.md')!;
   assert.doesNotMatch(preview.textContent, /ticket: T-1/);
@@ -300,7 +544,7 @@ test('ticket client: Preview renders the body without the front matter as DOM no
   assert.deepEqual([box.tagName, box.className, box.value, page.document.activeElement], ['TEXTAREA', 'mdedit fld', text, box]);
   box.value = `${text}More.\n`;
   box.dispatch('input');
-  assert.match(cardOf(page, /^Task file/).querySelector('.edtabs')!.textContent, /Unsaved changes/);
+  assert.match(cardOf(page, /^The Task/).querySelector('.edtabs')!.textContent, /Unsaved changes/);
   assert.equal(action(page, 'save').disabled, false);
   // Ctrl+S in the editor saves: the text and the sha256 of the version read.
   page.key('s', { ctrlKey: true });
@@ -311,8 +555,8 @@ test('ticket client: Preview renders the body without the front matter as DOM no
   save.respond(200, { ok: true, result: { path: '.software-factory/T-1.md', status: 'replaced', bytes: 1, sha256: 'b'.repeat(64) } });
   await page.flush();
   assert.match(page.$('toast-text').textContent, /^Saved \.software-factory\/T-1\.md\.$/);
-  assert.equal(cardOf(page, /^Task file/).querySelector('.edited')!.textContent, 'edited by you');
-  assert.doesNotMatch(cardOf(page, /^Task file/).textContent, /Unsaved changes/);
+  assert.equal(cardOf(page, /^The Task/).querySelector('.edited')!.textContent, 'edited by you');
+  assert.doesNotMatch(cardOf(page, /^The Task/).textContent, /Unsaved changes/);
   // The page is read again (the history and the check); a next save starts from the saved version.
   const again = page.requests.filter((request) => request.path === 'api/tickets/app/T-1/page');
   assert.equal(again.length, 2);
@@ -336,7 +580,7 @@ test('ticket client: a Save refused with task_changed keeps the text and offers 
   posts(page)[0]!.respond(409, { ok: false, error: { code: 'task_changed', message: 'changed' } });
   await page.flush();
   assert.match(page.$('toast-text').textContent, /^Not saved: the Task file changed since this page read it\./);
-  assert.match(cardOf(page, /^Task file/).querySelector('.notline')!.textContent, /^Not saved: the Task file changed since this page read it/);
+  assert.match(cardOf(page, /^The Task/).querySelector('.notline')!.textContent, /^Not saved: the Task file changed since this page read it/);
   assert.equal(page.$('tkText').value, `${TEXT}Mine.\n`);
   action(page, 'reload').click();
   await page.flush();
@@ -344,7 +588,7 @@ test('ticket client: a Save refused with task_changed keeps the text and offers 
   reads.at(-1)!.respond(200, payload(row, { task: { text: `${TEXT}Theirs.\n`, sha256: 'c'.repeat(64) } }));
   await page.flush();
   assert.equal(page.$('tkText').value, `${TEXT}Theirs.\n`);
-  assert.equal(cardOf(page, /^Task file/).querySelector('.notline'), null);
+  assert.equal(cardOf(page, /^The Task/).querySelector('.notline'), null);
   assert.equal(action(page, 'save').disabled, true);
   page.$('tkText').value = `${TEXT}Theirs.\nMine again.\n`;
   page.$('tkText').dispatch('input');
@@ -354,13 +598,13 @@ test('ticket client: a Save refused with task_changed keeps the text and offers 
   posts(page)[1]!.respond(409, { ok: false, error: { code: 'job_active', message: 'The job for app/T-1 is working.' } });
   await page.flush();
   assert.equal(page.$('toast-text').textContent, 'job_active: The job for app/T-1 is working.');
-  assert.equal(cardOf(page, /^Task file/).querySelector('.notline'), null);
+  assert.equal(cardOf(page, /^The Task/).querySelector('.notline'), null);
 });
 
 test('ticket client: Approve plan posts the sha256 of the saved revision shown, is off with unsaved edits and while it runs, shows the approval time, and reads the page again for the History', async () => {
   const row = ticket('T-1');
   const page = await openTicketPage([row], payload(row, { plan_approved_at: null }));
-  const bar = (): string => cardOf(page, /^Task file/).querySelector('.edtabs')!.textContent;
+  const bar = (): string => cardOf(page, /^The Task/).querySelector('.edtabs')!.textContent;
   assert.equal(action(page, 'approve').disabled, false);
   assert.doesNotMatch(bar(), /Approved/);
   // Unsaved edits: off, the title says why; back to the saved text: on again.
@@ -402,7 +646,7 @@ test('ticket client: Approve plan posts the sha256 of the saved revision shown, 
     history: [{ ts: '2026-11-05T12:03:00.000Z', kind: 'plan_approved', by: 'you', text: 'Plan approved by you (aaaaaaaaaaaa)' }, ...payload(row).history],
   }));
   await page.flush();
-  assert.equal(cardOf(page, /^History$/).querySelector('li')!.textContent, 'Nov 5, 14:03Plan approved by you (aaaaaaaaaaaa)');
+  assert.equal(historyItems(page)[0], 'Nov 5, 14:03Plan approved by you (aaaaaaaaaaaa)');
   // Approved before: the first time, said so.
   action(page, 'approve').click();
   await page.flush();
@@ -414,14 +658,14 @@ test('ticket client: Approve plan posts the sha256 of the saved revision shown, 
 test('ticket client: an Approve plan refused with task_changed offers Reload, stays off until the page reads the file again, and approves the new revision only on a fresh click', async () => {
   const row = ticket('T-1');
   const page = await openTicketPage([row], payload(row, { plan_approved_at: '2026-11-05T09:00:00.000Z' }));
-  const bar = (): string => cardOf(page, /^Task file/).querySelector('.edtabs')!.textContent;
+  const bar = (): string => cardOf(page, /^The Task/).querySelector('.edtabs')!.textContent;
   assert.match(bar(), /Approved Nov 5, 11:00/);
   action(page, 'approve').click();
   await page.flush();
   posts(page)[0]!.respond(409, { ok: false, error: { code: 'task_changed', message: 'changed' } });
   await page.flush();
   assert.match(page.$('toast-text').textContent, /^Not approved: the Task file changed since this page read it\./);
-  assert.match(cardOf(page, /^Task file/).querySelector('.notline')!.textContent, /^Not approved: the Task file changed/);
+  assert.match(cardOf(page, /^The Task/).querySelector('.notline')!.textContent, /^Not approved: the Task file changed/);
   assert.equal(action(page, 'approve').disabled, true);
   // No read of its own after the refusal: Reload reads the file as it is.
   assert.equal(page.requests.filter((request) => request.path === 'api/tickets/app/T-1/page').length, 1);
@@ -429,7 +673,7 @@ test('ticket client: an Approve plan refused with task_changed offers Reload, st
   await page.flush();
   page.requests.filter((request) => request.path === 'api/tickets/app/T-1/page').at(-1)!.respond(200, payload(row, { task: { text: `${TEXT}Theirs.\n`, sha256: 'c'.repeat(64) }, plan_approved_at: null }));
   await page.flush();
-  assert.equal(cardOf(page, /^Task file/).querySelector('.notline'), null);
+  assert.equal(cardOf(page, /^The Task/).querySelector('.notline'), null);
   assert.doesNotMatch(bar(), /Approved/);
   // Nothing was posted again by itself; a fresh click sends the new revision.
   assert.equal(posts(page).length, 1);
@@ -481,7 +725,7 @@ test('ticket client (SF-379): the plan check shows the proposal; Approve plan an
   await page.flush();
   assert.equal(page.$('toast-text').textContent, 'Plan approved.');
   // The server approved the new revision (ffff…), not the one the editor still holds: no approval time on it while the page reads again.
-  const bar = (): string => cardOf(page, /^Task file/).querySelector('.edtabs')!.textContent;
+  const bar = (): string => cardOf(page, /^The Task/).querySelector('.edtabs')!.textContent;
   assert.equal(page.$('tkText').value, TEXT);
   assert.doesNotMatch(bar(), /Approved/);
   // The saved revision with its points and the History are read again; its check has no proposal: plan only.
@@ -495,7 +739,7 @@ test('ticket client (SF-379): the plan check shows the proposal; Approve plan an
   assert.equal(page.$('tkText').value, SAVED);
   assert.equal(both(), undefined);
   assert.match(bar(), /Approved Nov 5, 14:03/);
-  assert.equal(cardOf(page, /^History$/).querySelector('li')!.textContent, 'Nov 5, 14:03Plan approved by you (ffffffffffff)');
+  assert.equal(historyItems(page)[0], 'Nov 5, 14:03Plan approved by you (ffffffffffff)');
 
   // The read after a combined approval fails: the revision still shown is not marked approved.
   const failed = await openTicketPage([row], payload(row, { plan_approved_at: null, check: proposedView() }));
@@ -505,7 +749,7 @@ test('ticket client (SF-379): the plan check shows the proposal; Approve plan an
   await failed.flush();
   failed.requests.filter((request) => request.path === 'api/tickets/app/T-1/page').at(-1)!.respond(500, { ok: false, error: { code: 'internal', message: 'down' } });
   await failed.flush();
-  assert.doesNotMatch(cardOf(failed, /^Task file/).querySelector('.edtabs')!.textContent, /Approved/);
+  assert.doesNotMatch(cardOf(failed, /^The Task/).querySelector('.edtabs')!.textContent, /Approved/);
 
   // Split advice: said in the card, no points to approve.
   const split = await openTicketPage([row], payload(row, { plan_approved_at: null, check: proposedView({ points: null, split: true, reason: 'Jira estimate exceeds 13 points.', proposal_id: null }) }));
@@ -540,7 +784,7 @@ test('ticket client (SF-379): Approve plan and N points refused with task_change
   posts(page)[0]!.respond(409, { ok: false, error: { code: 'task_changed', message: 'changed' } });
   await page.flush();
   assert.equal(page.$('toast-text').textContent, 'Not approved: the Task file or its points estimate changed since this page read them. Reload, read them, then approve again.');
-  assert.match(cardOf(page, /^Task file/).querySelector('.notline')!.textContent, /^Not approved: the Task file or its points estimate changed/);
+  assert.match(cardOf(page, /^The Task/).querySelector('.notline')!.textContent, /^Not approved: the Task file or its points estimate changed/);
   assert.deepEqual([action(page, 'approve').disabled, action(page, `approve:${PROPOSAL_ID}`).disabled], [true, true]);
   assert.equal(page.requests.filter((request) => request.path === 'api/tickets/app/T-1/page').length, 1);
   action(page, 'reload').click();
@@ -548,7 +792,7 @@ test('ticket client (SF-379): Approve plan and N points refused with task_change
   const replaced = 'd'.repeat(64);
   page.requests.filter((request) => request.path === 'api/tickets/app/T-1/page').at(-1)!.respond(200, payload(row, { plan_approved_at: null, check: proposedView({ points: 8, proposal_id: replaced }) }));
   await page.flush();
-  assert.equal(cardOf(page, /^Task file/).querySelector('.notline'), null);
+  assert.equal(cardOf(page, /^The Task/).querySelector('.notline'), null);
   // The fresh click sends the id its button shows now.
   assert.equal(action(page, `approve:${replaced}`).textContent, 'Approve plan and 8 points');
   action(page, `approve:${replaced}`).click();
@@ -569,29 +813,38 @@ test('ticket client (SF-379): Approve plan and N points refused with task_change
 });
 
 test('ticket client: Start now asks with today\'s confirmation, the check\'s note and the dependencies not merged; on success the page goes to the new job\'s Stream', async () => {
-  const confirmText = async (waits: unknown[]): Promise<string> => {
-    const row = ticket('T-1', { check: summary({ state: 'not_ready', blockers: 2, majors: 1, start_note: 'not ready: 2 blocker, 1 major' }) });
-    const page = await openTicketPage([row], payload(row, { plan: { ...payload(row).plan, waits_for: waits } }));
+  const confirmText = async (lands: unknown[], extra: Record<string, unknown> = {}, queue: unknown = null): Promise<string> => {
+    const row = ticket('T-1', { check: summary({ state: 'not_ready', blockers: 2, majors: 1, start_note: 'not ready: 2 blocker, 1 major' }), lands_after: lands, ...extra });
+    const page = await openTicketPage([row], payload(row), [], undefined, queue);
     action(page, 'start').click();
-    assert.deepEqual([page.$('ticket-confirm').hidden, page.$('ticket-confirm-title').textContent, page.$('ticket-ok').textContent], [false, 'Start T-1 in app?', 'Start the job']);
-    // Start stays on whatever it waits for.
-    assert.equal(posts(page).length, 0);
-    return page.$('ticket-confirm-text').textContent;
+    assert.deepEqual([page.$('ticket-confirm').hidden, page.$('ticket-confirm-title').textContent, page.$('ticket-ok').textContent, page.document.activeElement], [false, 'Start T-1 in app?', 'Start the job', page.$('ticket-cancel')]);
+    // Start stays on whatever it lands after; Cancel sends nothing.
+    const text = page.$('ticket-confirm-text').textContent;
+    page.$('ticket-cancel').click();
+    await page.flush();
+    assert.deepEqual([posts(page).length, page.$('ticket-confirm').hidden], [0, true]);
+    return text;
   };
-  // SF-421: the text names the Task by its title.
+  // SF-421: the text names the Task by its title, the workspace, the base and the check's note.
   assert.match(await confirmText([]), /^Starts a job on the Task “Ticket T-1” \(\.software-factory\/T-1\.md\) of workspace app: a new branch from main .* Task check: not ready: 2 blocker, 1 major\.$/);
-  assert.match(await confirmText([{ ticket: 'T-0', state: 'merged', merged: true }]), /Task check: not ready: 2 blocker, 1 major\.$/);
-  assert.match(await confirmText([{ ticket: 'SF-071', state: 'running', merged: false }, { ticket: 'SF-072', state: 'planned', merged: false }, { ticket: 'T-0', state: 'merged', merged: true }]),
-    /Task check: not ready: 2 blocker, 1 major\. Waits for SF-071 \(running\), SF-072 \(planned, not started\): they are not merged yet\.$/);
-  assert.match(await confirmText([{ ticket: 'web/W-1', state: 'pushed', merged: false }]), / Waits for web\/W-1 \(pushed, not merged yet\): it is not merged yet\.$/);
+  assert.match(await confirmText([{ workspace: 'app', ticket: 'T-0', state: 'merged' }]), /Task check: not ready: 2 blocker, 1 major\.$/);
+  assert.match(await confirmText([{ workspace: 'app', ticket: 'SF-071', state: 'running' }, { workspace: 'app', ticket: 'SF-072', state: 'planned' }, { workspace: 'app', ticket: 'T-0', state: 'merged' }]),
+    /Task check: not ready: 2 blocker, 1 major\. It lands after SF-071, SF-072, not merged yet: a start by hand does not wait for them\.$/);
+  assert.match(await confirmText([{ workspace: 'web', ticket: 'W-1', state: 'pushed' }]), / It lands after web\/W-1, not merged yet: a start by hand does not wait for them\.$/);
+  // Queued: how many tickets of the global queue it passes.
+  assert.match(await confirmText([], queued(20), QUEUE(22)), / It starts now instead of waiting in the queue, passing 19 tickets ahead of it\.$/);
+  assert.match(await confirmText([], queued(1), QUEUE(22)), / It starts now instead of waiting in the queue, where it is first\.$/);
 
-  // Confirmed: today's Start route; the job comes with the stream and the page moves to its Stream.
+  // Confirmed: today's Start route, once for two clicks; the job comes with the stream and the page moves to its Stream.
   const row = ticket('T-1');
   const page = await openTicketPage([row], payload(row), [job('T-1', 'failed')]);
   action(page, 'start').click();
   page.$('ticket-ok').click();
+  page.$('ticket-ok').click();
+  action(page, 'start').click();
   await page.flush();
   assert.deepEqual(posts(page).map((request) => [request.path, request.body]), [['api/tickets/app/T-1/start', '{}']]);
+  assert.equal(action(page, 'start').disabled, true);
   // The stream's jobs and tickets may come before the answer: the page waits for the new job.
   const stream = page.streams.at(-1)!;
   stream.emit('jobs', { jobs: [job('T-1', 'working')] });
@@ -640,6 +893,14 @@ test('ticket client: #ws/T/ticket opens the page and Escape goes back to the boa
   assert.equal(root(page).hidden, false);
   page.key('Escape');
   assert.equal(root(page).hidden, true);
+  // Board in the crumbs goes back too.
+  page.location.hash = '#app/T-1/ticket';
+  page.window.dispatch('hashchange');
+  await page.flush();
+  page.requests.filter((request) => request.path === 'api/tickets/app/T-1/page').at(-1)!.respond(200, payload(row));
+  await page.flush();
+  head(page).querySelector('[data-back]')!.click();
+  assert.deepEqual([root(page).hidden, page.location.hash], [true, '#board']);
   // Archived elsewhere: the next tickets event goes back to the board.
   page.location.hash = '#app/T-1/ticket';
   page.window.dispatch('hashchange');
@@ -667,32 +928,64 @@ test('ticket client: no element of the page has an inline style, no prototype-on
   assert.match(head(page).querySelector('.title')!.textContent, /^<img src=x onerror=alert\(1\)>$/);
   assert.doesNotMatch(root(page).textContent, /\(prototype\)|[Ss]imulated|PROTOTYPE/);
   assert.equal(elements.some((node) => node.classList.contains('simtag')), false);
-  // The prototype's file picker of the Images card is left out (SF-064: paste and drop only).
-  assert.equal(elements.some((node) => node.tagName === 'INPUT' && node.type === 'file'), false);
+  // The only file input is Add a screenshot's hidden picker.
+  assert.deepEqual(elements.filter((node) => node.tagName === 'INPUT' && node.type === 'file').map((node) => [node.id, node.hidden]), [['tkPick', true]]);
   assert.doesNotMatch(root(page).textContent, /choose a file|stays on this page only/);
+  // No suggestion of the planner anywhere (SF-427).
+  assert.doesNotMatch(root(page).textContent, /suggest/i);
 });
 
-// The Images card (SF-064).
+// The Screenshots card (SF-064, SF-427).
 const PNG = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 7, 7]);
 const JPEG = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 7, 7]);
 const IMAGES = [{ name: '1.png', bytes: PNG.length, type: 'image/png' }, { name: '2.jpg', bytes: JPEG.length, type: 'image/jpeg' }];
-const imagesCard = (page: Page): FakeElement => cardOf(page, /^Images$/);
+const imagesCard = (page: Page): FakeElement => cardOf(page, /^Screenshots$/);
 const imageButton = (page: Page, label: string, name: string): FakeElement => imagesCard(page).querySelectorAll('button').find((node) => node.dataset.name === name && (node.textContent === label || node.getAttribute('aria-label') === `${label} ${name}`))!;
+const DROP_TEXT = 'Paste a screenshot here (Ctrl+V) or drop one.';
 
-test('ticket client: the Images card shows each image to open whole, takes pasted and dropped files one upload each, keeps text paste, and removes with ×', async () => {
+test('ticket client (SF-427): a thumbnail opens the screenshot in the page\'s dialog, closed by Close or Escape; Add a screenshot picks files through the same checks: not an image, past 10 per ticket', async () => {
+  const row = ticket('T-1', { attachments: IMAGES });
+  const page = await openTicketPage([row], payload(row));
+  const thumb = imagesCard(page).querySelectorAll('[data-tkimg="view"]').find((node) => node.dataset.name === '2.jpg')!;
+  thumb.click();
+  const dialog = (): FakeElement | null => root(page).querySelector('.tk-viewer');
+  assert.deepEqual([dialog()!.getAttribute('role'), dialog()!.getAttribute('aria-modal'), dialog()!.querySelector('img')!.src, page.document.activeElement], ['dialog', 'true', 'api/tickets/app/T-1/attachments/2.jpg', action(page, 'view-close')]);
+  page.key('Escape');
+  assert.deepEqual([dialog(), root(page).hidden], [null, false]);
+  imagesCard(page).querySelectorAll('[data-tkimg="view"]')[0]!.click();
+  action(page, 'view-close').click();
+  assert.equal(dialog(), null);
+  // Add a screenshot: the hidden picker; what it picks goes through tkAddImages' checks.
+  const nine = Array.from({ length: 9 }, (_, index) => ({ name: `${index + 1}.png`, bytes: 1, type: 'image/png' }));
+  const full = await openTicketPage([ticket('T-1', { attachments: nine })], payload(ticket('T-1', { attachments: nine })));
+  const picker = full.$('tkPick') as FakeElement & { files: File[] };
+  let picked = false;
+  picker.addEventListener('click', () => void (picked = true));
+  action(full, 'pick').click();
+  assert.equal(picked, true);
+  picker.files = [new File(['text'], 'notes.png'), new File([PNG], 'a.png'), new File([PNG], 'b.png')];
+  picker.dispatch('change');
+  await full.flush();
+  assert.equal(posts(full).length, 1);
+  posts(full)[0]!.respond(200, { ok: true, result: { name: '10.png' } });
+  await full.flush();
+  assert.equal(full.$('toast-text').textContent, 'Attached 10.png. Not attached: notes.png (not a PNG, JPEG, WebP or GIF image); b.png (at most 10 images per ticket).');
+});
+
+test('ticket client: the Screenshots card shows each screenshot, takes pasted and dropped files one upload each, keeps text paste, and removes with ×', async () => {
   const row = ticket('T-1', { attachments: IMAGES });
   const page = await openTicketPage([row], payload(row));
   const card = imagesCard(page);
   const figures = card.querySelectorAll('figure.thumb');
   assert.deepEqual(figures.map((figure) => {
-    const link = figure.querySelector('a')!;
-    const img = link.querySelector('img')!;
-    return [link.href, link.target, link.rel, img.src, img.alt, figure.querySelector('.mono')!.textContent];
+    const open = figure.querySelector('button.thumb-open')!;
+    const img = open.querySelector('img')!;
+    return [open.getAttribute('title'), img.src, img.alt, figure.querySelector('.mono')!.textContent];
   }), [
-    ['api/tickets/app/T-1/attachments/1.png', '_blank', 'noopener noreferrer', 'api/tickets/app/T-1/attachments/1.png', 'Image 1.png', '1.png'],
-    ['api/tickets/app/T-1/attachments/2.jpg', '_blank', 'noopener noreferrer', 'api/tickets/app/T-1/attachments/2.jpg', 'Image 2.jpg', '2.jpg'],
+    ['Show 1.png', 'api/tickets/app/T-1/attachments/1.png', 'Screenshot 1.png', '1.png'],
+    ['Show 2.jpg', 'api/tickets/app/T-1/attachments/2.jpg', 'Screenshot 2.jpg', '2.jpg'],
   ]);
-  assert.equal(page.$('tkDrop').textContent, 'Paste an image here (Ctrl+V) or drop one.');
+  assert.equal(page.$('tkDrop').textContent, DROP_TEXT);
   assert.match(hint(card)!, /at most 5 MB each and 10 per ticket\. .*read_attachment.*!\[what it shows\]\(T-1\/<name>\)/);
 
   // A text paste into the Task file editor goes on as usual.
@@ -719,7 +1012,7 @@ test('ticket client: the Images card shows each image to open whole, takes paste
   upload.respond(200, { ok: true, result: { name: '3.png', bytes: PNG.length, type: 'image/png' } });
   await page.flush();
   assert.equal(page.$('toast-text').textContent, 'Attached 3.png.');
-  assert.equal(page.$('tkDrop').textContent, 'Paste an image here (Ctrl+V) or drop one.');
+  assert.equal(page.$('tkDrop').textContent, DROP_TEXT);
   // The stream brings the new image to the card.
   page.streams.at(-1)!.emit('tickets', { tickets: [{ ...row, attachments: [...IMAGES, { name: '3.png', bytes: PNG.length, type: 'image/png' }] }], archived: [] });
   await page.flush();
@@ -728,15 +1021,16 @@ test('ticket client: the Images card shows each image to open whole, takes paste
   // A drop of two files on the area: one upload each, in order; a refusal is said with its reason.
   const over = page.$('tkDrop').dispatch('dragover', { dataTransfer: { files: [], types: ['Files'] } });
   assert.deepEqual([over.defaultPrevented, page.$('tkDrop').classList.contains('over')], [true, true]);
-  const dropped = page.$('tkDrop').dispatch('drop', { dataTransfer: { files: [new File([JPEG], 'a.jpg'), new File(['text'], 'notes.png')], types: ['Files'] } });
+  const dropped = page.$('tkDrop').dispatch('drop', { dataTransfer: { files: [new File([JPEG], 'a.jpg'), new File(['text'], 'notes.png'), new File([PNG], 'big.png')], types: ['Files'] } });
   assert.equal(dropped.defaultPrevented, true);
   await page.flush();
   posts(page)[1]!.respond(200, { ok: true, result: { name: '4.jpg', bytes: JPEG.length, type: 'image/jpeg' } });
   await page.flush();
+  // Not an image by its bytes: refused here, not sent; the server's refusal is said with its code.
   assert.equal(posts(page)[2]!.path, 'api/tickets/app/T-1/attachments');
   posts(page)[2]!.respond(400, { ok: false, error: { code: 'attachment_type', message: 'Only PNG, JPEG, WebP and GIF images can be attached.' } });
   await page.flush();
-  assert.equal(page.$('toast-text').textContent, 'Attached 4.jpg. Not attached: notes.png (attachment_type: Only PNG, JPEG, WebP and GIF images can be attached.).');
+  assert.equal(page.$('toast-text').textContent, 'Attached 4.jpg. Not attached: notes.png (not a PNG, JPEG, WebP or GIF image); big.png (attachment_type: Only PNG, JPEG, WebP and GIF images can be attached.).');
 
   // ×: POST .../attachments/<name>/remove with {}.
   imageButton(page, 'Remove', '1.png').click();
@@ -751,8 +1045,6 @@ test('ticket client: the Images card shows each image to open whole, takes paste
   posts(page)[4]!.respond(409, { ok: false, error: { code: 'job_active', message: 'The job for app/T-1 is working; its images cannot be changed now.' } });
   await page.flush();
   assert.equal(page.$('toast-text').textContent, 'job_active: The job for app/T-1 is working; its images cannot be changed now.');
-  // No file picker anywhere on the card.
-  assert.equal(imagesCard(page).all().some((node) => node.tagName === 'INPUT'), false);
 });
 
 test('ticket client: Copy image puts a PNG on the clipboard as it is, draws JPEG on a canvas as PNG, and says so without a clipboard for images', async () => {
@@ -813,14 +1105,14 @@ test('ticket client (SF-140): a tickets event naming another ticket fetches noth
   assert.deepEqual(reads().slice(before).sort(), ['api/tickets/app/T-1/check', 'api/tickets/app/T-1/check', 'api/tickets/app/T-1/page', 'api/tickets/app/T-1/page']);
 });
 
-test('ticket client (SF-208): the Planning conversation card links a stored planning chat and has its field: Save, Remove and a refusal next to it; a stored value the page does not trust is never linked', async () => {
-  const chatLinks = (page: Page): string[] => cardOf(page, /^Planning conversation$/).querySelectorAll('a').filter((link) => link.textContent === 'Open the planning chat ↗').map((link) => `${link.href} ${link.target} ${link.rel}`);
+test('ticket client (SF-208): the Planning block links a stored planning chat and has its field: Save, Remove and a refusal next to it; a stored value the page does not trust is never linked', async () => {
+  const chatLinks = (page: Page): string[] => cardOf(page, /^Planning$/).querySelectorAll('a').filter((link) => link.textContent === 'Open the conversation ↗').map((link) => `${link.href} ${link.target} ${link.rel}`);
   const row = ticket('T-1', { planning_chat: 'https://chatgpt.com/c/one' });
   const page = await openTicketPage([row], payload(row));
   assert.deepEqual(chatLinks(page), ['https://chatgpt.com/c/one _blank noopener noreferrer']);
   const input = page.$('tk-chat-input');
   assert.equal(input.value, 'https://chatgpt.com/c/one');
-  assert.equal(cardOf(page, /^Planning conversation$/).querySelector('label')!.textContent, 'Planning chat link');
+  assert.equal(cardOf(page, /^Planning$/).querySelector('label')!.textContent, 'Planning chat link');
 
   input.value = 'https://chatgpt.com.evil.com/';
   action(page, 'chat-save').click();
@@ -830,7 +1122,7 @@ test('ticket client (SF-208): the Planning conversation card links a stored plan
   const refusal = 'Only a https://chatgpt.com/ conversation link or a https://claude.ai/code/<session> link can be saved.';
   posts(page)[0]!.respond(400, { ok: false, error: { code: 'invalid_chat_link', message: refusal } });
   await page.flush();
-  assert.equal(cardOf(page, /^Planning conversation$/).querySelector('.chat-field .err-text')!.textContent, refusal);
+  assert.equal(cardOf(page, /^Planning$/).querySelector('.chat-field .err-text')!.textContent, refusal);
   assert.deepEqual([page.$('tk-chat-input').value, chatLinks(page)], ['https://chatgpt.com.evil.com/', ['https://chatgpt.com/c/one _blank noopener noreferrer']]);
 
   action(page, 'chat-remove').click();
@@ -839,7 +1131,7 @@ test('ticket client (SF-208): the Planning conversation card links a stored plan
   posts(page)[1]!.respond(200, { ok: true, result: { workspace: 'app', ticket: 'T-1', planning_chat: null } });
   await page.flush();
   assert.deepEqual([chatLinks(page), page.$('tk-chat-input').value, root(page).querySelectorAll('button').some((node) => node.dataset.tk === 'chat-remove')], [[], '', false]);
-  assert.equal(cardOf(page, /^Planning conversation$/).querySelector('.chat-field .err-text')!.textContent, '');
+  assert.equal(cardOf(page, /^Planning$/).querySelector('.chat-field .err-text')!.textContent, '');
 
   page.$('tk-chat-input').value = 'https://chatgpt.com/c/two';
   action(page, 'chat-save').click();
@@ -855,7 +1147,7 @@ test('ticket client (SF-208): the Planning conversation card links a stored plan
 });
 
 test('ticket client: a stored Claude planner session link https://claude.ai/code/<session> is linked as the planning chat; one with anything after the id is shown in the box, never linked; the box names both forms', async () => {
-  const chatLinks = (page: Page): string[] => cardOf(page, /^Planning conversation$/).querySelectorAll('a').filter((link) => link.textContent === 'Open the planning chat ↗').map((link) => `${link.href} ${link.target} ${link.rel}`);
+  const chatLinks = (page: Page): string[] => cardOf(page, /^Planning$/).querySelectorAll('a').filter((link) => link.textContent === 'Open the conversation ↗').map((link) => `${link.href} ${link.target} ${link.rel}`);
   const placeholder = (page: Page): unknown => (page.$('tk-chat-input') as unknown as { placeholder?: string }).placeholder;
   const row = ticket('T-1', { planning_chat: 'https://claude.ai/code/session_01Ab' });
   const page = await openTicketPage([row], payload(row));

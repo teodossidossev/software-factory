@@ -1,6 +1,6 @@
 // The user's own actions in a job's events.jsonl, as user_action events without any text (the
-// Goals page counts them, src/goals.ts): a Say once its prompt was sent (sf say, a suggestion's or
-// the last review's Send, a Resume with a message; a quick fix records quick_fix instead), at the
+// Goals page counts them, src/goals.ts): a Say once its prompt was sent (sf say, the last review's
+// Send, a Resume with a message; a quick fix records quick_fix instead), at the
 // time of the state change it made (its decision row's, which matches it to a legacy count of that
 // change) or, in the same state, now, linked to the Implementer's question it answered
 // (question_stop); and a Settle once the ledger holds it, with the entry's id and

@@ -193,8 +193,6 @@ export type Call = ['start', string, string] | ['approve', string, string] | ['a
   | ['handover', string, string] | ['takeback', string, string] | ['handedDone', string, string] | ['markMerged', string, string] | ['checkHandedOver', string, string, number]
   | ['mergeRequestView', string, string] | ['saveMr', string, string, MrInput] | ['resetMr', string, string]
   | ['openMergeRequests', string] | ['mergeRequestThreads', string, number] | ['mergeRequestOverview', string, number]
-  // The planner's suggestion (SF-208).
-  | ['sendSuggestion', string, string, string] | ['dismissSuggestion', string, string]
   // The last review's comments (SF-309-3).
   | ['sendLastReview', string, string, number, string[], string[]] | ['dismissLastReview', string, string, number, string[]]
   // The stop card's batch of a stop's findings.
@@ -258,8 +256,6 @@ export function fakeActions(answer: unknown = { state: 'pushed', branch: 'T-1-de
     openMergeRequests: (workspace) => reply(['openMergeRequests', workspace]),
     mergeRequestThreads: (workspace, number) => reply(['mergeRequestThreads', workspace, number]),
     mergeRequestOverview: (workspace, number) => reply(['mergeRequestOverview', workspace, number]),
-    sendSuggestion: (workspace, ticket, sha256) => reply(['sendSuggestion', workspace, ticket, sha256]),
-    dismissSuggestion: (workspace, ticket) => reply(['dismissSuggestion', workspace, ticket]),
     sendLastReview: (workspace, ticket, iteration, ids, shownIds) => reply(['sendLastReview', workspace, ticket, iteration, ids, shownIds]),
     dismissLastReview: (workspace, ticket, iteration, ids) => reply(['dismissLastReview', workspace, ticket, iteration, ids]),
   };

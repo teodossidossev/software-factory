@@ -628,7 +628,7 @@ function createdBeforeDiscard(result: unknown, workspace: string, images: { coun
 // finishTicketForm leaves the page (planned: the ticket's page opens).
 function finishCreate(submission: number, done: CreatedDraft, created: string, note: string, planned: boolean): void {
   if (done.failed.length > 0) {
-    setSetupStatus(submission === state.ticketSubmits ? 'ticket-status' : 'toast', { level: 'error', text: `${created} Not attached: ${done.failed.join('; ')}. Add ${done.failed.length === 1 ? 'it' : 'them'} on the ticket's page: paste or drop on its Images card.${note}` });
+    setSetupStatus(submission === state.ticketSubmits ? 'ticket-status' : 'toast', { level: 'error', text: `${created} Not attached: ${done.failed.join('; ')}. Add ${done.failed.length === 1 ? 'it' : 'them'} on the ticket's page: paste or drop on its Screenshots card.${note}` });
     renderBoard();
     return;
   }

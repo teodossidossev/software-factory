@@ -166,7 +166,7 @@ export function issueRequest(key: string, site: string, output: IssueOutput, red
   const total = imageAttachments.length;
   const imageLines = images.length === 0 ? [] : [
     '',
-    `The issue has ${total} ${plural(total, 'image', 'images')} not attached to this ticket. Ask the user to paste ${plural(total, 'it', 'them')} on the ticket's page (its Images card) before you rely on ${plural(total, 'it', 'them')}:`,
+    `The issue has ${total} ${plural(total, 'image', 'images')} not attached to this ticket. Ask the user to paste ${plural(total, 'it', 'them')} on the ticket's page (its Screenshots card) before you rely on ${plural(total, 'it', 'them')}:`,
     ...images.map((image) => (image.url !== null ? `- ${image.name}: ${image.url}` : `- ${image.name}`)),
     ...(more > 0 ? [`- and ${more} more`] : []),
   ];

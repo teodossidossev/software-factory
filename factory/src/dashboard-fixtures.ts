@@ -48,7 +48,8 @@ export type PageReadiness = Readiness | readonly Readiness[];
 // Every page a capture may take, by its URL hash, in the order the screenshots keep, and what it
 // shows of the fixture's data: the e2e job's Cypress progress on its card, the workflow's first step, both Goals weeks
 // (on a Goals page with tiles, this week's landings tile beside last week's; on the older one with
-// one weekly table, each week's button of its Tasks), the digest's section, the Stats tiles, the
+// one weekly table, each week's button of its Tasks), the digest's Worklog row in Waits on you (the
+// worklog's list read after the digest), the Stats tiles, the
 // Settings with the workspace's engine read, the worklog's day, the planned ticket's Task, New ticket's plan
 // checker under its workspace (the classic workflow's: Claude), the ready job's Stream with its
 // last review's comments, its MR title and added line, the stopped job's stop card, the e2e job's
@@ -70,7 +71,8 @@ export const PAGES: ReadonlyMap<string, PageReadiness> = new Map<string, PageRea
   ['#home', { selector: `#home .card[data-open="${WS}/SF-1"]` }],
   ['#workflow', { selector: '[data-wfstep="implement"]' }],
   ['#goals', [{ selector: '.gl-tiles .st-tile', text: 'last week 2' }, { selector: '[data-gl^="week-"]', min: 2 }]],
-  ['#digest', { selector: '.dg-brief .dg-sec' }],
+  // The Worklog's Approve in Waits on you; a page from before it, its Brief's first section.
+  ['#digest', [{ selector: '#digest .dg-waits .dg-wait-worklog [data-wl="digest-link"]', text: 'Approve' }, { selector: '.dg-brief .dg-sec' }]],
   ['#stats', { selector: '#stats .st-tiles .st-tile-value' }],
   ['#settings', { selector: `#settings [data-workspace="${WS}"] [data-engine-mode]`, text: 'Classic' }],
   ['#worklog', { selector: '.wl-dayitem' }],
@@ -119,10 +121,10 @@ export const WEB_PAGES: Readonly<Record<string, readonly string[]>> = {
   'board.ts': ['#board'], 'board-cards.ts': ['#board', '#home'], 'coordinator.ts': ['#board'], 'home.ts': ['#board', '#home'],
   'workflow-view.ts': ['#workflow'], 'workflow-graph.ts': ['#workflow'], 'workflow-planning.ts': ['#workflow'], 'workflow-editor.ts': ['#workflow'],
   'goals.ts': ['#goals'],
-  'reports.ts': ['#digest', '#stats'], 'digest-brief.ts': ['#digest', '#settings'],
+  'reports.ts': ['#digest', '#stats'], 'digest-brief.ts': ['#digest', '#settings'], 'digest-cards.ts': ['#digest'],
   'setup.ts': ['#new-ticket', '#settings'],
   'settings.ts': ['#settings'], 'engine.ts': ['#settings'], 'skills.ts': ['#settings'],
-  'worklog.ts': ['#worklog', '#settings'], 'worklog-day.ts': ['#worklog'],
+  'worklog.ts': ['#worklog', '#settings', '#digest'], 'worklog-day.ts': ['#worklog'],
   'ticket-page.ts': [`#${WS}/SF-4/ticket`], 'planner.ts': [`#${WS}/SF-4/ticket`],
   'composer.ts': [J, S5, ...MR_PAGES], 'last-review.ts': [J], 'stop-words.ts': [J, S5, '#board', ...HELD_PAGES, SKILL_HOLD_PAGE],
   'review-results.ts': [J, `${J}/mr`], 'job-page.ts': [J, S5, S6, `${J}/changes`, ...MR_PAGES], 'job-screens.ts': [J, S5, `${J}/changes`, ...MR_PAGES, ...HELD_PAGES, ...PREVIEW_PAGES],
@@ -544,21 +546,63 @@ const STATS: StatsPayload = {
 
 // ---------- The other data pages: one record each ----------
 
+// The digest: two hand-overs waiting (one six days old), a risk, the dailies of both workspaces
+// (done today, an item of 20 tickets), two pauses older than a week, five colleagues' landings.
+const en = (text: string): { text: string; en: string } => ({ text, en: text });
+const theme = (topic: string, text: string, tickets: string[]): DigestItem => ({ topic: en(topic), text: en(text), tickets });
+const colleague = (n: number, time: string, day: string, subject: string): DigestLanded => ({
+  sha: `c0ffee${n}0`, full_sha: `c0ffee${n}0${'0'.repeat(30)}`, author: 'Colleague', mine: false, date: at(time, day), subject, ticket: `SF-${30 + n}`, dirs: ['src'], stat: '2 files, +10 −2',
+});
+const progress = (ticket: string, title: string, state: JobState, since: string, workspace = WS): DigestInProgress => ({ workspace, app: workspace, ticket, title, state, stop_code: null, iteration: 2, since });
 const DIGEST: DigestRecord = {
   id: '20261210T080000Z', started_at: at('08:00'), ended_at: at('08:02'), period: { from: at('08:00', '2026-12-09'), to: at('08:00') }, language: 'en',
+  daily_days: { yesterday: { from: at('00:00', '2026-12-09'), to: at('00:00') }, today: { from: at('00:00'), to: at('08:00') } },
   workspaces: [{
     name: WS, app: WS, track: true, fetch: { message: null, notes: [] }, error: null,
     git: {
       main: 'main', notes: [], branches: [],
-      landed: [{ sha: BASE.slice(0, 8), full_sha: BASE, author: 'Fixture', mine: true, date: at('16:00', '2026-12-09'), subject: 'feat(SF-3): Say goodbye', ticket: 'SF-3', dirs: ['src'], stat: '1 file, +3 −1' }],
+      landed: [
+        { sha: BASE.slice(0, 8), full_sha: BASE, author: 'Fixture', mine: true, date: at('16:00', '2026-12-09'), subject: 'feat(SF-3): Say goodbye', ticket: 'SF-3', dirs: ['src'], stat: '1 file, +3 −1' },
+        colleague(1, '07:30', DAY, 'feat(SF-31): Reuse the form components'), colleague(2, '06:10', DAY, 'fix(SF-32): Open a project without an error'),
+        colleague(3, '18:20', '2026-12-09', 'fix(SF-33): Follow the chosen language'), colleague(4, '15:00', '2026-12-09', 'feat(SF-34): Report slow queries'),
+        colleague(5, '11:45', '2026-12-09', 'feat(SF-35): Configure the query limits'),
+      ],
     },
   }],
-  daily_sources: [],
+  daily_sources: [
+    { app: WS, workspaces: [WS], commits: [{ sha: BASE.slice(0, 8), ref: 'main', date: at('16:00', '2026-12-09'), subject: 'feat(SF-3): Say goodbye', workspace: WS }], jobs: [] },
+    { app: FACTORY_WORKSPACE, workspaces: [FACTORY_WORKSPACE], commits: [], jobs: [{ workspace: FACTORY_WORKSPACE, ticket: 'SF-6', title: 'Land after a test pass', state: 'merged', at: at('07:10') }] },
+  ],
   output: {
-    repos: [{ name: WS, headline: 'The fixture says goodbye.', merged: [{ sha: BASE.slice(0, 8), problem: 'There was no way to say goodbye.' }], branches: [], impact_on_me: ['Nothing to do.'] }],
-    cross_repo: [], dailies: [{ app: WS, workspaces: [WS], yesterday: ['Merged SF-3.'], problems: [], plan: ['Review SF-1.'], next: [] }],
+    repos: [{
+      name: WS, headline: en('A colleague made the form components reusable and fixed opening a project.'), merged: [{ sha: 'c0ffee10', problem: en('The form components can be reused.') }], branches: [],
+      impact_on_me: [en('SF-2 needs the latest changes: SF-3 changed the same files, so a conflict is likely.')],
+    }],
+    cross_repo: [],
+    dailies: [
+      {
+        app: WS, workspaces: [WS], yesterday: [theme('Goodbye', 'the fixture can say goodbye.', ['SF-3'])], today_done: [],
+        problems: [en('SF-2 touches the same files as SF-3, so a conflict is likely.')], plan: [], next: [en('Update SF-2 with the latest changes and settle the conflict.')],
+      },
+      {
+        app: FACTORY_WORKSPACE, workspaces: [FACTORY_WORKSPACE],
+        yesterday: [
+          theme('The new workflow engine', 'the base is ready, with results, evidence, checks and an editor.', Array.from({ length: 20 }, (_, index) => `SF-${100 + index}`)),
+          theme('The Goals page', 'it shows time, cost, questions and approvals.', ['SF-90', 'SF-91']),
+        ],
+        today_done: [theme('Automatic landing', 'a test pass on the prepared change is accepted.', ['SF-6'])],
+        problems: [], plan: [], next: [en('SF-1, the greeting: review it and get it ready.')],
+      },
+    ],
   },
   cost_usd: 0.12, error: null, notes: [],
+  in_progress: [
+    progress('SF-11', 'The job page shows the job round by round', 'handed_over', at('08:00', '2026-12-04')),
+    progress('SF-12', 'Add the workflow arbiter', 'handed_over', at('07:00'), FACTORY_WORKSPACE),
+    progress('SF-14', 'A command\'s effects survive a crash', 'working', at('07:40'), FACTORY_WORKSPACE),
+    progress('SF-15', 'An older idea', 'paused', at('09:00', '2026-11-20')),
+    progress('SF-16', 'Another older idea', 'paused', at('09:00', '2026-11-25')),
+  ],
 };
 const DIGESTS: DigestList = { running: false, digests: [{ id: DIGEST.id, trigger: 'scheduled', ended_at: DIGEST.ended_at }] };
 

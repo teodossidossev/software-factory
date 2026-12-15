@@ -1,8 +1,10 @@
 // digest-brief.js, a dashboard script (DASHBOARD_SCRIPTS in src/dashboard.ts), built from
-// web/digest-brief.ts into dist/web/: the Digest page's two languages (the headings in English and
-// Bulgarian, the switch Local · English · Both, the model's {text, en} texts), its Brief tab with
-// Copy for the stand-up and the worklog's line above the digest (worklog.js builds it); the
-// schedule is set in Settings → Morning digest (settings.js). reports.js holds the page itself and the Repositories tab. A classic script,
+// web/digest-brief.ts into dist/web/: the Digest page's two languages (its words in English and
+// Bulgarian, the switch Local · English · Both, the model's {text, en} texts), the lines of the
+// Brief's cards that reports.js and digest-cards.js share (a job, a colleague's landing) and Copy
+// for the stand-up; the schedule is set in Settings → Morning digest (settings.js). reports.js
+// holds the page itself and the Repositories tab, digest-cards.js the Brief's panels and cards and
+// the footer, worklog.js the Worklog row. A classic script,
 // loaded in order with defer, sharing the page's globals with the others: no import or export on
 // purpose, so its top-level names stay the page's globals.
 'use strict';
@@ -20,23 +22,56 @@ const dgBulgarian = (record: DigestRecord): boolean => dgLanguageIn(record, ['bu
 // An English record (english or en, any case; or none) has no switch.
 const dgEnglish = (record: DigestRecord): boolean => dgLanguageIn(record, ['english', 'en', '']);
 
-// The fixed headings, [English, Bulgarian].
+// The page's fixed words, [English, Bulgarian].
 type DgWords = readonly [string, string];
 const DG_WORDS = {
   brief: ['Brief', 'Обзор'],
   repos: ['Repositories', 'Хранилища'],
   yesterday: ['Yesterday', 'Вчера'],
-  progress: ['In progress now', 'В момента'],
   today: ['Today', 'Днес'],
   merged: ['Merged by colleagues', 'Слято от колегите'],
-  waiting: ['Waiting on me', 'Чака мен'],
   cross: ['One ticket across the app', 'Една задача в приложението'],
   effect: ['Effect on my work', 'Ефект върху моята работа'],
   live: ['Live branches', 'Живи клонове'],
+  waits: ['Waits on you', 'Чака теб'],
+  nothing: ['Nothing waits on you', 'Нищо не чака теб'],
+  risk: ['Risk', 'Риск'],
+  worklog: ['Worklog', 'Дневник'],
+  approve: ['Approve', 'Одобри'],
+  openWorklog: ['Open Worklog', 'Отвори дневника'],
+  next: ['Next', 'Следва'],
+  working: ['Working now', 'В момента'],
+  problems: ['Problems', 'Проблеми'],
+  unscheduled: ['No digest is scheduled', 'Няма насрочен обзор'],
+  changeTime: ['Change the time in Settings', 'Смени часа в Настройки'],
+  ageToday: ['today', 'днес'],
 } as const satisfies Record<string, DgWords>;
 const dgLandedOn = (main: string): DgWords => [`Landed on ${main}`, `Слято в ${main}`];
+// The words with a count or a time in them.
+const dgPendingDays = (n: number): DgWords => (n === 1 ? ['1 day waits for your approval', '1 ден чака твоето одобрение'] : [`${n} days wait for your approval`, `${n} дни чакат твоето одобрение`]);
+const dgFailedDays = (n: number): DgWords => (n === 1 ? ['1 day’s proposal failed', 'Предложението за 1 ден е неуспешно'] : [`${n} days’ proposals failed`, `Предложенията за ${n} дни са неуспешни`]);
+const dgAge = (days: number): DgWords => (days <= 0 ? DG_WORDS.ageToday : days === 1 ? ['1 day', '1 ден'] : [`${days} days`, `${days} дни`]);
+const dgTicketCount = (n: number): DgWords => [`${n} ${n === 1 ? 'ticket' : 'tickets'}`, `${n} ${n === 1 ? 'задача' : 'задачи'}`];
+const dgMore = (n: number): DgWords => [`${n} more`, `още ${n}`];
+const dgPaused = (n: number): DgWords => [`${n} paused for more than a week`, `${n} на пауза от над седмица`];
+const dgMadeFrom = (commits: number, jobs: number): DgWords => [
+  `Made from ${commits} ${commits === 1 ? 'commit' : 'commits'} and ${jobs} ${jobs === 1 ? 'job' : 'jobs'}`,
+  `Съставен от ${commits} ${commits === 1 ? 'комит' : 'комита'} и ${jobs} ${jobs === 1 ? 'изпълнение' : 'изпълнения'}`,
+];
+const dgDoneBy = (time: string): DgWords => [`Done by ${time}`, `Готово до ${time}`];
+// A local day's weekday, "Since <weekday>" (or "since", in a sentence), and a yearless local date:
+// "Monday 14 December", "понеделник, 14 декември".
+const dgWeekday = (date: Date, locale: 'en-GB' | 'bg'): string => new Intl.DateTimeFormat(locale, { weekday: 'long' }).format(date);
+const dgSince = (date: Date, lower = false): DgWords => [`${lower ? 'since' : 'Since'} ${dgWeekday(date, 'en-GB')}`, `${lower ? 'от' : 'От'} ${dgWeekday(date, 'bg')}`];
+const dgDate = (date: Date, locale: 'en-GB' | 'bg'): string => new Intl.DateTimeFormat(locale, { weekday: 'long', day: 'numeric', month: 'long' }).format(date);
+// HH:MM of a time, local.
+const dgClock = (date: Date): string => `${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}`;
+const dgNextDigest = (slot: Date, weekdays: boolean): DgWords => [
+  `Next digest: ${dgDate(slot, 'en-GB')} at ${dgClock(slot)}${weekdays ? ' (weekdays)' : ''}`,
+  `Следващ обзор: ${dgDate(slot, 'bg')} в ${dgClock(slot)}${weekdays ? ' (в делнични дни)' : ''}`,
+];
 
-// The words of a job's state in In progress now, [English, Bulgarian].
+// The words of a job's state in Waits on you and Working now, [English, Bulgarian].
 const DG_STATE_WORDS: Readonly<Partial<Record<JobState, DgWords>>> = {
   awaiting_review: ['In review', 'В преглед'],
   preparing_mr: ['Writing the MR text', 'Пише текста на MR'],
@@ -71,8 +106,12 @@ function dgHead(record: DigestRecord, pair: DgWords, lang: DgLang): string {
   return lang === 'both' ? `${pair[1]} · ${pair[0]}` : lang === 'en' ? pair[0] : pair[1];
 }
 
-// The first heading of the Brief: "Yesterday" when the daily's span starts the day before the
-// digest (local dates) or is unknown, else "Since <weekday>".
+// Words as the page shows them for the record (dgHead with the switch's choice), in English
+// without a record.
+const dgSay = (record: DigestRecord | null, pair: DgWords): string => (record === null ? pair[0] : dgHead(record, pair, dgLang(record)));
+
+// A daily card's first heading: "Yesterday" when the daily's span starts the day before the
+// digest (local dates) or is unknown, else "Since <weekday>" (its window starts earlier).
 function dgYesterdayWords(record: DigestRecord): DgWords {
   const from = new Date(record.daily_days?.yesterday?.from ?? Number.NaN);
   const start = new Date(record.started_at);
@@ -80,8 +119,7 @@ function dgYesterdayWords(record: DigestRecord): DgWords {
   if (Number.isNaN(from.getTime() - start.getTime()) || from.toDateString() === before.toDateString()) {
     return DG_WORDS.yesterday;
   }
-  const weekday = (locale: string): string => new Intl.DateTimeFormat(locale, { weekday: 'long' }).format(from);
-  return [`Since ${weekday('en')}`, `От ${weekday('bg')}`];
+  return dgSince(from);
 }
 
 // A model text as {text, en}: a plain string of an older record has no en.
@@ -115,18 +153,19 @@ function dgText(value: DigestText | null | undefined, lang: DgLang, className = 
   return nodes;
 }
 
-// The switch in the page header's tools: "<language> · English · Both", for a record not in English.
+// The switch in the page header's tools: "<language> · English · Both", for a record not in
+// English; the language is "Bulgarian" for each name of Bulgarian, else as stored.
 function dgSwitch(record: DigestRecord): HTMLElement | null {
   if (dgEnglish(record)) {
     return null;
   }
   const lang = dgLang(record);
-  const group = el('div', 'dg-lang');
+  const group = el('div', 'dg-lang seg2');
   group.setAttribute('role', 'group');
   group.setAttribute('aria-label', 'Language of the digest');
-  const names: ReadonlyArray<[DgLang, string]> = [['local', String(record.language)], ['en', 'English'], ['both', 'Both']];
+  const names: ReadonlyArray<[DgLang, string]> = [['local', dgBulgarian(record) ? 'Bulgarian' : String(record.language)], ['en', 'English'], ['both', 'Both']];
   for (const [value, text] of names) {
-    const node = button(lang === value ? 'btn small on' : 'btn small', text, { dglang: value });
+    const node = button(lang === value ? 'on' : '', text, { dglang: value });
     node.setAttribute('aria-pressed', String(lang === value));
     node.addEventListener('click', () => {
       store.set(DIGEST_LANG_KEY, value);
@@ -137,86 +176,22 @@ function dgSwitch(record: DigestRecord): HTMLElement | null {
   return group;
 }
 
-// ---------- The Brief ----------
+// ---------- The Brief's lines ----------
 
-// One line of a section: a model text (a cross_repo row with its ticket), a job in progress, or a
-// colleague's landed commit.
+// A line of a card: a job in progress, or a colleague's landed commit.
 type DgEntry =
-  | { kind: 'text'; value: DigestText; ticket?: string }
   | { kind: 'job'; row: DigestInProgress }
   | { kind: 'landed'; entry: DigestLanded; problem: DigestText | undefined };
-// The lines of an app (sections 1, 2, 3 and 5) or a workspace (section 4); folded: the landed
-// commits older than 24 hours before the period's end.
-interface DgGroup {
-  key: string;
-  entries: DgEntry[];
-  folded: DgEntry[];
-}
-type DgSectionId = 'yesterday' | 'progress' | 'today' | 'merged' | 'waiting';
-interface DgSection {
-  id: DgSectionId;
-  title: DgWords;
-  groups: DgGroup[];
-}
-// The sections Copy gives, per app.
-const DG_COPIED: readonly DgSectionId[] = ['yesterday', 'progress', 'today', 'waiting'];
 
-// The apps of the Brief: those of the record's workspaces in order, then any only a daily or a job
-// names.
-function dgApps(record: DigestRecord): string[] {
-  const apps: string[] = [];
-  const add = (app: string): void => {
-    if (!apps.includes(app)) {
-      apps.push(app);
-    }
-  };
-  record.workspaces.forEach((workspace) => add(workspace.app));
-  (record.output?.dailies ?? []).forEach((daily) => add(daily.app));
-  (record.in_progress ?? []).forEach((row) => add(row.app));
-  return apps;
-}
-
-const dgTexts = (values: readonly DigestText[] | undefined): DgEntry[] => (values ?? []).map((value) => ({ kind: 'text', value }));
 const dgFilled = (value: DigestText | undefined): boolean => dgPair(value).text.trim() !== '' || (dgPair(value).en ?? '').trim() !== '';
 
-// The five sections in their order, each with its groups (empty ones too).
-function dgBrief(record: DigestRecord): DgSection[] {
-  const apps = dgApps(record);
-  const dailies = record.output?.dailies ?? [];
-  const repos = record.output?.repos ?? [];
-  // A cross_repo row's app: that of the first workspace of the record it names, else the first app.
-  const crossApp = (row: DigestCross): string | undefined => record.workspaces.find((workspace) => Object.hasOwn(row.by_workspace ?? {}, workspace.name))?.app ?? apps[0];
-  const perApp = (entries: (app: string) => DgEntry[]): DgGroup[] => apps.map((app) => ({ key: app, entries: entries(app), folded: [] }));
-  const ofApp = (app: string) => dailies.filter((daily) => daily.app === app);
-  const recent = Date.parse(record.period.to) - 86400000;
-  const merged = record.workspaces.filter((workspace) => workspace.track && workspace.git !== null && workspace.git !== undefined).map((workspace): DgGroup => {
-    const repo = repos.find((entry) => entry.name === workspace.name);
-    const landed = workspace.git!.landed.filter((entry) => !entry.mine).map((entry): DgEntry & { kind: 'landed' } => ({
-      kind: 'landed', entry, problem: dgProblem(repo, entry),
-    }));
-    return { key: workspace.name, entries: landed.filter((item) => Date.parse(item.entry.date) >= recent), folded: landed.filter((item) => !(Date.parse(item.entry.date) >= recent)) };
-  });
-  return [
-    { id: 'yesterday', title: dgYesterdayWords(record), groups: perApp((app) => ofApp(app).flatMap((daily) => dgTexts(daily.yesterday))) },
-    { id: 'progress', title: DG_WORDS.progress, groups: perApp((app) => (record.in_progress ?? []).filter((row) => row.app === app).map((row) => ({ kind: 'job', row }))) },
-    { id: 'today', title: DG_WORDS.today, groups: perApp((app) => ofApp(app).flatMap((daily) => [...dgTexts(daily.next), ...dgTexts(daily.plan)])) },
-    { id: 'merged', title: DG_WORDS.merged, groups: merged },
-    {
-      id: 'waiting', title: DG_WORDS.waiting, groups: perApp((app) => [
-        ...record.workspaces.filter((workspace) => workspace.track && workspace.app === app).flatMap((workspace) => dgTexts(repos.find((repo) => repo.name === workspace.name)?.impact_on_me)),
-        ...ofApp(app).flatMap((daily) => dgTexts(daily.problems)),
-        ...(record.output?.cross_repo ?? []).filter((row) => dgFilled(row.for_me) && crossApp(row) === app).map((row): DgEntry => ({ kind: 'text', value: row.for_me, ticket: row.ticket })),
-      ]),
-    },
-  ];
-}
+// A daily's themed item ({topic, text, tickets}); an older record's yesterday holds texts instead.
+const dgIsItem = (value: unknown): value is DigestItem => value !== null && typeof value === 'object' && 'topic' in value && 'text' in value && Array.isArray((value as { tickets?: unknown }).tickets);
 
 // The model's problem of a landed entry (its sha, or a prefix of its full sha), else undefined.
 function dgProblem(repo: DigestRepo | null | undefined, entry: DigestLanded): DigestText | undefined {
   return repo?.merged?.find((merged) => merged.sha === entry.sha || entry.full_sha?.startsWith(merged.sha))?.problem;
 }
-
-const dgGroupFilled = (group: DgGroup): boolean => group.entries.length > 0 || group.folded.length > 0;
 
 // "HH:MM" of a time on the digest's day, else its date.
 function dgWhen(ts: string, record: DigestRecord): string {
@@ -227,12 +202,13 @@ function dgWhen(ts: string, record: DigestRecord): string {
   return date.toDateString() === new Date(record.started_at).toDateString() ? localTime(ts).slice(11, 16) : localTime(ts).slice(0, 10);
 }
 
-// One line of the page.
+// One line of a card: a job (its ticket, title, state words and when it got there), or a
+// colleague's landing (its ticket chip, the model's problem else the subject, author · time).
 function dgLine(record: DigestRecord, entry: DgEntry, lang: DgLang): HTMLElement {
   const item = el('li', `dg-line dg-${entry.kind}`);
   if (entry.kind === 'job') {
     const { row } = entry;
-    item.append(el('span', 'chipx', row.ticket), el('span', 'dg-tx', ` ${row.title}: `), el('span', 'dg-state', dgHead(record, dgStateWords(row), lang)));
+    item.append(el('b', 'dg-key', row.ticket), el('span', 'dg-tx', row.title), el('span', 'muted fs12 dg-state', dgHead(record, dgStateWords(row), lang)));
     if (row.state === 'needs_human' && row.stop_code !== null) {
       item.append(el('span', 'mono dg-code', row.stop_code));
     }
@@ -246,128 +222,40 @@ function dgLine(record: DigestRecord, entry: DgEntry, lang: DgLang): HTMLElement
     // The author and the time stay on the item's line, before the English line of Both.
     const [text, ...english] = entry.problem === undefined ? [el('span', 'dg-tx', entry.entry.subject)] : dgText(entry.problem, lang, 'dg-tx');
     item.append(text!, el('span', 'muted fs12 dg-at', `${entry.entry.author} · ${dgWhen(entry.entry.date, record)}`), ...english);
-    return item;
   }
-  if (entry.ticket !== undefined) {
-    item.append(el('span', 'mono dg-ticket', `${entry.ticket}:`));
-  }
-  item.append(...dgText(entry.value, lang, 'dg-tx'));
   return item;
 }
 
-// A line of Copy's text, in one language.
-function dgCopyLine(record: DigestRecord, entry: DgEntry, lang: 'local' | 'en'): string {
-  if (entry.kind === 'job') {
-    return `${entry.row.ticket} ${entry.row.title}: ${dgHead(record, dgStateWords(entry.row), lang)}`;
+// ---------- Copy for the stand-up ----------
+
+// An item as Copy writes it in one language: a themed item "<topic>: <text>", its keys in
+// parentheses after the topic (up to three, else "<N> tickets"); an older record's text as it is.
+function dgCopyItem(record: DigestRecord, value: DigestItem | DigestText, lang: 'local' | 'en'): string {
+  if (!dgIsItem(value)) {
+    return dgIn(value, lang);
   }
-  if (entry.kind === 'landed') {
-    return entry.problem === undefined ? entry.entry.subject : dgIn(entry.problem, lang);
-  }
-  return `${entry.ticket !== undefined ? `${entry.ticket}: ` : ''}${dgIn(entry.value, lang)}`;
+  const keys = value.tickets;
+  const named = keys.length === 0 ? '' : ` (${keys.length <= 3 ? keys.join(', ') : dgHead(record, dgTicketCount(keys.length), lang)})`;
+  return `${dgIn(value.topic, lang)}${named}: ${dgIn(value.text, lang)}`;
 }
 
-// What Copy for the stand-up puts on the clipboard for an app: its lines of sections 1, 2, 3 and 5
-// under their headings ("Heading:", then "- " lines), in the language the switch shows; in Both the
-// local block, an empty line, then the English block (the local one alone for an older record,
-// whose plain strings have no English).
-function dgCopyText(record: DigestRecord, sections: readonly DgSection[], app: string, lang: DgLang): string {
-  const copied = sections.filter((section) => DG_COPIED.includes(section.id)).map((section) => ({ section, entries: section.groups.find((group) => group.key === app)?.entries ?? [] }));
-  const texts = copied.flatMap(({ entries }) => entries.flatMap((entry) => (entry.kind === 'text' ? [entry.value] : [])));
-  const english = texts.length === 0 || texts.some((value) => dgPair(value).en !== null);
+// What Copy for the stand-up puts on the clipboard for a daily: Yesterday (or Since <weekday>),
+// Today (what is done first, "done: ", then next and plan) and Problems, each "Heading:" and its
+// "- " lines, in the language the switch shows; in Both the local block, an empty line, then the
+// English block (the local one alone for an older record whose plain strings have no English).
+function dgCopyText(record: DigestRecord, daily: DigestDaily, lang: DgLang): string {
+  const done = daily.today_done ?? [];
+  const parts: ReadonlyArray<readonly [DgWords, ReadonlyArray<{ value: DigestItem | DigestText; done: boolean }>]> = [
+    [dgYesterdayWords(record), (daily.yesterday ?? []).map((value) => ({ value, done: false }))],
+    [DG_WORDS.today, [...done.map((value) => ({ value, done: true })), ...[...(daily.next ?? []), ...(daily.plan ?? [])].map((value) => ({ value, done: false }))]],
+    [DG_WORDS.problems, (daily.problems ?? []).map((value) => ({ value, done: false }))],
+  ];
+  const texts = parts.flatMap(([, entries]) => entries.map((entry) => entry.value));
+  const english = texts.length === 0 || texts.some((value) => dgIsItem(value) || dgPair(value).en !== null);
   const blocks: ReadonlyArray<'local' | 'en'> = lang !== 'both' ? [lang] : english ? ['local', 'en'] : ['local'];
-  return blocks.map((block) => copied.flatMap(({ section, entries }) => (entries.length === 0 ? [] : [`${dgHead(record, section.title, block)}:`, ...entries.map((entry) => `- ${dgCopyLine(record, entry, block)}`)])).join('\n')).join('\n\n');
-}
-
-// A group's title: an app's name with its workspace chips, or a workspace's name.
-function dgGroupTitle(record: DigestRecord, section: DgSection, key: string): HTMLElement {
-  const title = el('div', 'dg-group');
-  if (section.id === 'merged') {
-    title.append(wsDot(key), el('span', 'dg-name', key));
-  } else {
-    title.append(el('span', 'dg-name', key), ...record.workspaces.filter((workspace) => workspace.app === key).map((workspace) => wsChip(workspace.name)));
-  }
-  return title;
-}
-
-// The Brief tab: its sections with lines, then per app Copy for the stand-up and the commits its
-// daily was made from. A Brief without a line keeps the empty card.
-function dgBriefTab(record: DigestRecord): HTMLElement[] {
-  const lang = dgLang(record);
-  const sections = dgBrief(record);
-  const apps = dgApps(record);
-  const card = el('article', 'card2 dg-brief');
-  let shown = 0;
-  for (const section of sections) {
-    const groups = section.groups.filter(dgGroupFilled);
-    if (groups.length === 0) {
-      continue;
-    }
-    const titled = section.id === 'merged' ? section.groups.length > 1 : apps.length > 1;
-    const box = el('section', 'dg-sec');
-    box.dataset.sec = section.id;
-    box.append(el('h4', '', dgHead(record, section.title, lang)));
-    for (const group of groups) {
-      if (titled) {
-        box.append(dgGroupTitle(record, section, group.key));
-      }
-      if (group.entries.length > 0) {
-        const list = el('ul', 'dg-lines');
-        list.append(...group.entries.map((entry) => dgLine(record, entry, lang)));
-        box.append(list);
-      }
-      if (group.folded.length > 0) {
-        const fold = el('details', 'dg-fold');
-        const list = el('ul', 'dg-lines');
-        list.append(...group.folded.map((entry) => dgLine(record, entry, lang)));
-        fold.append(el('summary', '', `Earlier in the period (${group.folded.length})`), list);
-        box.append(fold);
-      }
-    }
-    card.append(box);
-    shown += 1;
-  }
-  if (shown === 0) {
-    const empty = el('div', 'card2 dg-empty');
-    empty.append(el('p', 'fs13', 'No daily in this digest: no workspace has My daily on (Workspaces → Edit), or you have no commits or open branches there in the two days.'));
-    return [empty];
-  }
-  const copied = sections.filter((section) => DG_COPIED.includes(section.id));
-  for (const app of apps.filter((name) => copied.some((section) => section.groups.some((group) => group.key === name && group.entries.length > 0)))) {
-    card.append(dgAppRow(record, sections, app, apps.length > 1, lang));
-  }
-  return [card];
-}
-
-// An app's row below the sections: its name (with more than one app), Copy for the stand-up, and
-// the fold of the commits its daily was made from.
-function dgAppRow(record: DigestRecord, sections: readonly DgSection[], app: string, named: boolean, lang: DgLang): HTMLElement {
-  const row = el('div', 'dg-app');
-  row.dataset.app = app;
-  const line = el('div', 'dg-copyrow');
-  if (named) {
-    line.append(el('span', 'dg-name', app));
-  }
-  const copy = button('btn small', 'Copy for the stand-up', { dg: 'copy' });
-  copy.addEventListener('click', () => void copyDaily(app, dgCopyText(record, sections, app, lang)));
-  line.append(copy);
-  const copied = dg.copied.get(app);
-  if (copied !== undefined) {
-    line.append(el('span', copied.ok ? 'muted fs12' : 'err-text fs12', copied.text));
-  }
-  row.append(line);
-  const source = (record.daily_sources ?? []).find((entry) => entry.app === app);
-  if (source !== undefined) {
-    const fold = el('details', 'dg-fold');
-    const list = el('ul', 'dg-commits');
-    list.append(...source.commits.map((commit) => {
-      const item = el('li', 'fs12');
-      item.append(el('span', 'mono', commit.sha), document.createTextNode(` ${commit.subject} `), el('span', 'muted', `${commit.workspace} · ${commit.ref} · ${dgTime(commit.date).slice(5)}`));
-      return item;
-    }));
-    fold.append(el('summary', '', `The commits it was made from (${source.commits.length})`), list);
-    row.append(fold);
-  }
-  return row;
+  return blocks.map((block) => parts.flatMap(([title, entries]) => (entries.length === 0 ? [] : [
+    `${dgHead(record, title, block)}:`, ...entries.map((entry) => `- ${entry.done ? 'done: ' : ''}${dgCopyItem(record, entry.value, block)}`),
+  ])).join('\n')).join('\n\n');
 }
 
 async function copyDaily(app: string, text: string): Promise<void> {
@@ -382,11 +270,6 @@ async function copyDaily(app: string, text: string): Promise<void> {
   }
   renderDigest();
 }
-
-// ---------- The lines above the digest ----------
-
-// The worklog's line while it is on (worklog.js); the schedule is set in Settings → Morning digest.
-const dgTopLines = (): HTMLElement[] => [worklogDigestLine()].filter((line): line is HTMLElement => line !== null);
 
 // ---------- Settings → Morning digest (settings.js shows it) ----------
 
@@ -404,7 +287,7 @@ function renderDigestSettings(): void {
   if (settings === null || state.digestDirty || state.setupPending.has('digest')) {
     return;
   }
-  byIdAs('digest-at', 'input').value = (settings.times ?? []).join(', ');
+  byIdAs('digest-at', 'input').value = Array.isArray(settings.times) ? settings.times.join(', ') : '';
   byIdAs('digest-weekdays', 'input').checked = settings.weekdays_only === true;
   byIdAs('digest-language', 'input').value = settings.language;
 }

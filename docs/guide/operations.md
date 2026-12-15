@@ -246,10 +246,11 @@ default; an older file's `digest.at` counts as one time), `sf serve` makes the m
 workspaces that are followed (`digest.track`) or have My daily on (`digest.my_work`); each run covers
 the period from the earliest time of the previous digest day, so a later run refreshes the whole
 brief. Each time runs at most once a day: a machine that slept through several runs once on
-waking, for the latest. The dashboard's **Digest** (in the header) shows it, its schedule ("Updates
-at 08:30 · 10:45 (weekdays)", with **Edit** for the times) and two tabs: **Brief** (yesterday, in
-progress now, today, merged by colleagues, waiting on me; **Copy for the stand-up** per app) and
-**Repositories**. A digest in another language than English carries every text in English too: the
+waking, for the latest. The dashboard's **Digest** (in the header) shows it in two tabs: **Brief**
+(Waits on you: the worklog's days to approve, the jobs waiting for you and the risks to your work;
+a card per app with what merged since the last working day, today and the problems, its jobs
+working now and **Copy for the stand-up**; merged by colleagues) and **Repositories**. Its footer
+says when the next digest comes and links to Settings → Morning digest, where the times are set. A digest in another language than English carries every text in English too: the
 switch "<language> · English · Both" chooses what the page shows and copies. **Generate now**
 makes one at once, and so does `sf digest --now` (it prints the record's path and the cost); `sf
 digest` prints the latest one's period and counts. Each scheduled digest sends one notification

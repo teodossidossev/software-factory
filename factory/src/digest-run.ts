@@ -9,7 +9,7 @@ import { join } from 'node:path';
 import * as z from 'zod/v4';
 import { writeFileAtomic } from './atomic.js';
 import { type DailyJob, type DailyJobs, type DigestInProgress, inProgressOf, jobsOf, liveBranch, within } from './digest-jobs.js';
-import { capModelInput, derivedDescription, MAX_MODEL_INPUT_CHARS, extractRepo, type LiveBranch, maskCredentials, type MirrorResult, type MyCommit, myEmail, needsAttention, type RepoData, syncMirror } from './digest.js';
+import { capModelInput, derivedDescription, MAX_MODEL_INPUT_CHARS, extractRepo, type LiveBranch, maskCredentials, type MirrorResult, type MyCommit, myEmail, needsAttention, type RepoData, syncMirror, ticketKey } from './digest.js';
 import { FactoryError } from './errors.js';
 import { JobStore } from './jobs.js';
 import { type ChannelResult, digestNotification, type Notification } from './notify.js';
@@ -33,6 +33,13 @@ const DAY = 86_400_000;
 // Every text of the model twice: text in the settings' language, en the same in plain English.
 const bilingual = z.strictObject({ text: z.string(), en: z.string() });
 export type DigestText = z.output<typeof bilingual>;
+// A daily's themed item: its theme, what changed, and the ticket keys of the work (only there).
+const themed = z.strictObject({
+  topic: bilingual.describe('The theme, two to five words, without ticket keys.'),
+  text: bilingual.describe('What changed for the product\'s users or the team, one plain sentence, without ticket keys.'),
+  tickets: z.array(z.string()).describe('The ticket keys of the work, exactly as in the data; [] for work without a key.'),
+});
+export type DigestItem = z.output<typeof themed>;
 
 const digestOutput = z.strictObject({
   repos: z.array(z.strictObject({
@@ -50,7 +57,8 @@ const digestOutput = z.strictObject({
   dailies: z.array(z.strictObject({
     app: z.string(),
     workspaces: z.array(z.string()),
-    yesterday: z.array(bilingual),
+    yesterday: z.array(themed).max(5),
+    today_done: z.array(themed).max(5),
     problems: z.array(bilingual),
     plan: z.array(bilingual),
     next: z.array(bilingual),
@@ -60,6 +68,17 @@ export type DigestOutput = z.output<typeof digestOutput>;
 export { digestOutput };
 const { $schema: _draft, ...digestSchema } = z.toJSONSchema(digestOutput, { target: 'draft-7' });
 export const DIGEST_SCHEMA: Record<string, unknown> = digestSchema;
+
+// The output as a record stores it: a record written before the themed items holds plain strings
+// (the oldest) or {text, en} texts in yesterday and no today_done (read as []).
+export type StoredText = DigestText | string;
+export type StoredDaily = Omit<DigestOutput['dailies'][number], 'yesterday' | 'problems' | 'plan' | 'next'> & {
+  yesterday: Array<DigestItem | StoredText>;
+  problems: StoredText[];
+  plan: StoredText[];
+  next: StoredText[];
+};
+export type StoredOutput = Omit<DigestOutput, 'dailies'> & { dailies: StoredDaily[] };
 
 // ---------- The record ----------
 
@@ -116,11 +135,12 @@ export interface DigestRecord {
   language: string;
   workspaces: DigestWorkspace[];
   daily_sources: DailySource[];
-  output: DigestOutput | null;
+  output: StoredOutput | null;
   cost_usd: number | null;
   // The model call's failure (the page shows the Git data with a note), or null.
   error: string | null;
-  // What the digest says about its data (the cap, the factory's jobs it could not read).
+  // What the digest says about its data (the cap, the factory's jobs it could not read, the ticket
+  // keys removed from the dailies: supportedTickets).
   notes: string[];
   counts: DigestCounts;
   // My factory jobs running or waiting at the run (src/digest-jobs.ts inProgressOf); never sent to
@@ -229,8 +249,12 @@ export class DigestStore {
     }
     try {
       const record = JSON.parse(await readFile(this.path(id), 'utf8')) as DigestRecord;
-      // A record written before in_progress has none.
-      return { ...record, in_progress: record.in_progress ?? [] };
+      // A record written before in_progress, a daily's jobs or today_done has none; its plain or
+      // {text, en} texts stay as they are.
+      const output = record.output === null || record.output === undefined ? record.output
+        : { ...record.output, dailies: (record.output.dailies ?? []).map((daily) => ({ ...daily, today_done: daily.today_done ?? [] })) };
+      const sources = (record.daily_sources ?? []).map((source) => ({ ...source, jobs: source.jobs ?? [] }));
+      return { ...record, output, daily_sources: sources, in_progress: record.in_progress ?? [] };
     } catch { // missing or not JSON: no record
       return undefined;
     }
@@ -487,7 +511,9 @@ export class Digests {
         const signal = AbortSignal.timeout(this.#timeoutMs);
         const outcome = await this.#model(prompt, { model: settings.model, cwd: session, signal });
         if (outcome.ok) {
-          output = outcome.output;
+          const supported = supportedTickets(outcome.output, dailySources, days);
+          output = supported.output;
+          notes.push(...supported.notes);
           cost = (cost ?? 0) + (outcome.costUsd ?? 0);
           error = null;
         } else {
@@ -553,7 +579,8 @@ function modelInput(workspaces: DigestWorkspace[], dailies: DailySource[], perio
   const repos = workspaces.filter((workspace) => workspace.git !== null).map((workspace) => {
     const git = workspace.git!;
     const landed = workspace.track ? git.landed.map(strip) : [];
-    const myCommits = workspace.track ? git.my_commits.filter((commit) => within(commit.date, period)).map((commit) => ({ ...commit })) : [];
+    // The period is (from, to]: a commit at its start is only the daily's.
+    const myCommits = workspace.track ? git.my_commits.filter((commit) => Date.parse(commit.date) > Date.parse(period.from) && within(commit.date, period)).map((commit) => ({ ...commit })) : [];
     cut.push(...landed, ...myCommits);
     return {
       name: workspace.name, app: workspace.app, description: workspace.description, followed: workspace.track, main: git.main,
@@ -562,7 +589,8 @@ function modelInput(workspaces: DigestWorkspace[], dailies: DailySource[], perio
     };
   });
   const daily = dailies.map((source) => {
-    const commits = source.commits.map((commit) => ({ ...commit }));
+    // landed: on the main branch; ticket: the first key of its subject, else of its branch.
+    const commits = source.commits.map((commit) => ({ ...commit, landed: commit.landed === true, ticket: ticketKey(commit.subject, commit.ref) }));
     cut.push(...commits);
     const jobs = source.jobs.map((job) => ({ ...job }));
     return { app: source.app, workspaces: source.workspaces, commits, jobs, open_branches: source.open_branches.map((branch) => ({ workspace: branch.workspace, name: branch.name, ahead: branch.ahead, behind: branch.behind, overlap: branch.overlap ?? [], ticket: branch.ticket })) };
@@ -572,4 +600,51 @@ function modelInput(workspaces: DigestWorkspace[], dailies: DailySource[], perio
     (apps[workspace.app] ??= []).push(workspace.name);
   }
   return { input: { language, period, daily_days: days, apps, workspaces: repos, daily }, cut };
+}
+
+// Whether a time is in a daily's day: yesterday [from, to), today [from, to], so midnight belongs
+// to today.
+function inDay(date: string, span: Span, closed: boolean): boolean {
+  const time = Date.parse(date);
+  return time >= Date.parse(span.from) && (closed ? time <= Date.parse(span.to) : time < Date.parse(span.to));
+}
+
+// The ticket keys merged work backs in one day of an app's daily: my commits on the main branch
+// (landed, by date; the first key of the subject, else of the branch) and the factory's merged jobs
+// (by at). A job in progress backs nothing.
+export function backedTickets(source: DailySource | undefined, span: Span, closed: boolean): Set<string> {
+  const keys = new Set<string>();
+  for (const commit of source?.commits ?? []) {
+    const key = ticketKey(commit.subject, commit.ref);
+    if (commit.landed === true && key !== null && inDay(commit.date, span, closed)) {
+      keys.add(key);
+    }
+  }
+  for (const job of source?.jobs ?? []) {
+    if (job.state === 'merged' && inDay(job.at, span, closed)) {
+      keys.add(job.ticket);
+    }
+  }
+  return keys;
+}
+
+// The output with only the ticket keys merged work backs in each daily's yesterday and today_done
+// (its app's source, that day: backedTickets): every other entry of tickets goes, each with a note,
+// a repeated one each time; the items, their wording and the order of the keys kept stay.
+export function supportedTickets(output: DigestOutput, sources: DailySource[], days: { yesterday: Span; today: Span }): { output: DigestOutput; notes: string[] } {
+  const notes: string[] = [];
+  const dailies = output.dailies.map((daily) => {
+    const source = sources.find((entry) => entry.app === daily.app);
+    const keep = (part: 'yesterday' | 'today_done', backed: Set<string>): DigestItem[] => daily[part].map((item) => ({
+      ...item,
+      tickets: item.tickets.filter((key) => {
+        if (!backed.has(key)) {
+          notes.push(`Removed ${key} from ${daily.app} ${part}: no merged source in that window`);
+        }
+        return backed.has(key);
+      }),
+    }));
+    return { ...daily, yesterday: keep('yesterday', backedTickets(source, days.yesterday, false)), today_done: keep('today_done', backedTickets(source, days.today, true)) };
+  });
+  return { output: { ...output, dailies }, notes };
 }

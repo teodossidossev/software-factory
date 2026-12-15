@@ -11,8 +11,9 @@
 // the digest shown (its id; null: the newest) and its record, a read's error, the tab ('brief' or
 // 'repos'), the poll's timer while a run goes, the ids known when a run was seen starting (the new
 // one opens when it appears), Generate now's request, the Copy outcome per app and the read under
-// way. The Brief and the languages are in web/digest-brief.ts; the schedule is set in Settings →
-// Morning digest (web/settings.ts).
+// way. The languages, the lines and Copy are in web/digest-brief.ts, the Brief's panels and cards
+// and the footer in web/digest-cards.ts; the schedule is set in Settings → Morning digest
+// (web/settings.ts).
 const DIGEST_POLL_MS = 10000;
 const dg: {
   list: DigestList | null;
@@ -146,6 +147,31 @@ async function generateNow(): Promise<void> {
 
 const dgTime = (ts: unknown): string => localTime(ts).slice(0, 16);
 const dgCost = (cost: unknown): string => (typeof cost === 'number' ? `$${cost.toFixed(2)}` : 'cost unknown');
+// A time of the header: its yearless local date in the locale and HH:MM.
+const dgMoment = (ts: string, locale: 'en-GB' | 'bg'): string => `${dgDate(new Date(ts), locale)} ${dgClock(new Date(ts))}`;
+// The header's line, [English, Bulgarian]: the digest's day, the period it covers and when it was
+// made (local times).
+const dgPeriodWords = (record: DigestRecord): DgWords => {
+  const made = dgClock(new Date(record.ended_at));
+  return [
+    `${dgDate(new Date(record.started_at), 'en-GB')} · covers ${dgMoment(record.period.from, 'en-GB')} to ${dgMoment(record.period.to, 'en-GB')} · made at ${made}`,
+    `${dgDate(new Date(record.started_at), 'bg')} · обхваща ${dgMoment(record.period.from, 'bg')} до ${dgMoment(record.period.to, 'bg')} · съставен в ${made}`,
+  ];
+};
+// The header's line as shown: in the switch's language; for a Bulgarian record in Both, the
+// Bulgarian line, the cost, then the English line in a muted line below.
+function dgPeriodNodes(record: DigestRecord): HTMLElement[] {
+  const words = dgPeriodWords(record);
+  const lang = dgLang(record);
+  const nodes = [el('span', 'dg-period', dgHead(record, words, lang === 'both' ? 'local' : lang))];
+  if (typeof record.cost_usd === 'number') {
+    nodes.push(el('span', 'dg-cost', dgCost(record.cost_usd)));
+  }
+  if (lang === 'both' && dgBulgarian(record)) {
+    nodes.push(el('span', 'dg-period dg-en muted fs12', words[0]));
+  }
+  return nodes;
+}
 
 function renderDigest(): void {
   if (ui.screen !== 'digest') {
@@ -153,14 +179,19 @@ function renderDigest(): void {
   }
   const page = byId('digest');
   const list = dg.list;
-  const record = dg.record;
+  // The record shown: none while the list has no digest.
+  const record = list !== null && list.digests.length > 0 ? dg.record : null;
   const running = list?.running === true || dg.starting;
   const backButton = button('btn back', '← Board ', { back: '' });
   backButton.append(el('span', 'kbd', 'Esc'));
   backButton.setAttribute('title', 'Back to the board (Esc)');
   const t1 = el('div', 't1');
   t1.append(el('span', 'title', 'Morning digest'));
-  const tools = el('div', 'tools');
+  const tools = el('div', 'tools dg-tools');
+  const languages = record === null ? null : dgSwitch(record);
+  if (languages !== null) {
+    tools.append(languages);
+  }
   const newest = list?.digests[0];
   if (list !== null && newest !== undefined) {
     const pick = el('select', 'dg-pick');
@@ -174,31 +205,28 @@ function renderDigest(): void {
     pick.addEventListener('change', () => openDigest(pick.value === newest.id ? null : pick.value));
     tools.append(pick);
   }
-  const languages = record === null ? null : dgSwitch(record);
-  if (languages !== null) {
-    tools.append(languages);
-  }
-  const generate = button('btn primary', running ? 'Generating…' : 'Generate now', { dg: 'generate' });
+  const generate = button('btn', running ? 'Generating…' : 'Generate now', { dg: 'generate' });
   generate.disabled = running;
   generate.setAttribute('title', 'Make a digest now from the latest Git data; it does not replace the day\'s scheduled one');
   generate.addEventListener('click', () => void generateNow());
   tools.append(generate);
   const t2 = el('div', 't2');
   if (record !== null) {
-    t2.append(el('span', 'dg-period', `since ${dgTime(record.period.from)} · generated ${dgTime(record.ended_at)}`), el('span', 'dg-cost', dgCost(record.cost_usd)));
+    t2.append(...dgPeriodNodes(record));
   }
   const head = el('header', 'jhead');
   head.append(backButton, t1, tools, t2);
   const body = el('div', 'dg-body');
-  body.append(...dgTopLines());
+  // The messages of the page; the Worklog row goes above them, and above the tab's content.
+  const messages: HTMLElement[] = [];
   if (running) {
-    body.append(el('p', 'notline', 'Generating a digest… This page opens it when it is ready.'));
+    messages.push(el('p', 'notline', 'Generating a digest… This page opens it when it is ready.'));
   }
   if (dg.error !== null) {
-    body.append(el('p', 'err-text fs13', dg.error));
+    messages.push(el('p', 'err-text fs13', dg.error));
   }
   if (list === null) {
-    body.append(el('p', 'muted fs13', dg.error === null ? 'Loading the digests…' : ''));
+    body.append(...dgWorklogBar(null), ...messages, el('p', 'muted fs13', dg.error === null ? 'Loading the digests…' : ''));
   } else if (list.digests.length === 0) {
     const empty = el('div', 'card2 dg-empty');
     const times = el('a', 'linkish', 'Settings → Morning digest');
@@ -207,9 +235,9 @@ function renderDigest(): void {
     const words = el('p', 'fs13');
     words.append('Generate now makes one from the followed workspaces. sf serve makes one at each time set in ', times, ', when a workspace is followed or has My daily on.');
     empty.append(el('h3', '', 'No digest yet'), words);
-    body.append(empty);
+    body.append(...dgWorklogBar(null), ...messages, empty);
   } else if (record === null) {
-    body.append(el('p', 'muted fs13', dg.error === null ? 'Loading the digest…' : ''));
+    body.append(...dgWorklogBar(null), ...messages, el('p', 'muted fs13', dg.error === null ? 'Loading the digest…' : ''));
   } else {
     const tabs = el('div', 'edtabs dg-tabs');
     tabs.setAttribute('role', 'tablist');
@@ -225,7 +253,8 @@ function renderDigest(): void {
       });
       tabs.append(node);
     }
-    body.append(tabs);
+    // The Brief starts with Waits on you, the Repositories tab with the Worklog row alone.
+    body.append(tabs, ...(dg.tab === 'brief' ? [dgWaitsPanel(record, lang)] : dgWorklogBar(record)), ...messages);
     if (record.error !== null && record.error !== undefined) {
       body.append(el('p', 'notline bad', `The model call failed (${record.error}); the Git data is shown without its summary.`));
     }
@@ -234,6 +263,7 @@ function renderDigest(): void {
     }
     body.append(...(dg.tab === 'brief' ? dgBriefTab(record) : dgRepos(record, lang)));
   }
+  body.append(dgFooter(record));
   const scroll = page.querySelector('.form2')?.scrollTop ?? 0;
   const wrap = el('div', 'form2');
   wrap.append(body);
@@ -367,11 +397,9 @@ function dgRepoCard(workspace: DigestWorkspace, repo: DigestRepo | null, record:
     landed.push(list);
   }
   if (earlier.length > 0) {
-    const fold = el('details', 'dg-fold');
     const list = el('ul', 'dg-landed');
     list.append(...earlier);
-    fold.append(el('summary', '', `Earlier in the period (${earlier.length})`), list);
-    landed.push(fold);
+    landed.push(dgFold(dgFoldId(record, 'earlier', workspace.name), `Earlier in the period (${earlier.length})`, list));
   }
   card.append(dgSection(dgHead(record, dgLandedOn(git.main), lang), ...landed));
   const branches = git.branches.filter((branch) => !branch.landed);

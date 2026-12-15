@@ -2,7 +2,7 @@
 // from web/worklog.ts into dist/web/: the daily worklog's list as GET api/worklog gives it (read at
 // the page's start and on every workspaces event of the stream, kept in wl), and what shows it: the
 // Worklog tab with its count of open days and the page select's entry (both only while the feature
-// is on), the Digest page's line (digest-brief.js), the Worklog page (#worklog: the open days oldest
+// is on), the Digest page's Worklog row (digest-cards.js shows it), the Worklog page (#worklog: the open days oldest
 // first, the History of the last 30 days, folded, and the selected day, which worklog-day.js edits)
 // and the Worklog section of Settings (#worklog-form), shown on or off. Every value
 // goes in through textContent. A classic script, loaded in order with defer, sharing the page's
@@ -298,20 +298,36 @@ function renderWorklogNav(): void {
   option.textContent = `Worklog ${count}`;
 }
 
-// The Digest page's line: "Worklog: N days waiting for approval →" or "Worklog: all days
-// approved", a link to the page; none while the worklog is off.
-function worklogDigestLine(): HTMLElement | null {
+// The Digest page's Worklog row in Waits on you (digest-cards.js): only while the worklog is on
+// and has open days pending or failed. "Worklog", then the pending days, then the failed ones
+// (" · " between); pending only, Approve with "since <weekday>" of the oldest pending day; failed
+// or both, Open Worklog, without an age. Both links open #worklog. In the record's language as the
+// switch shows it, English without a record (dgSay).
+function worklogDigestLine(record: DigestRecord | null): HTMLElement | null {
   const list = wl.list;
   if (list === null || !list.settings.on) {
     return null;
   }
-  const n = list.open.length;
-  const line = el('p', 'notline wl-digest');
-  const link = el('a', 'linkish', n === 0 ? 'Worklog: all days approved' : `Worklog: ${counted(n, 'day')} waiting for approval →`);
+  const pending = list.open.filter((day) => day.state === 'pending').map((day) => day.date).sort();
+  const failed = list.open.filter((day) => day.state === 'failed').length;
+  if (pending.length === 0 && failed === 0) {
+    return null;
+  }
+  const parts = [...(pending.length > 0 ? [dgPendingDays(pending.length)] : []), ...(failed > 0 ? [dgFailedDays(failed)] : [])];
+  const words: DgWords = [parts.map((pair) => pair[0]).join(' · '), parts.map((pair) => pair[1]).join(' · ')];
+  const row = el('li', 'dg-wait dg-wait-worklog');
+  row.append(el('b', 'dg-wkey', dgSay(record, DG_WORDS.worklog)), el('span', 'dg-wtx', dgSay(record, words)));
+  const side = el('span', 'dg-wside');
+  const approve = failed === 0;
+  const link = el('a', 'dg-wlink', dgSay(record, approve ? DG_WORDS.approve : DG_WORDS.openWorklog));
   link.href = '#worklog';
   link.dataset.wl = 'digest-link';
-  line.append(link);
-  return line;
+  side.append(link);
+  if (approve) {
+    side.append(el('span', 'dg-wage', dgSay(record, dgSince(wlDateOf(pending[0]!), true))));
+  }
+  row.append(side);
+  return row;
 }
 
 // ---------- The page ----------

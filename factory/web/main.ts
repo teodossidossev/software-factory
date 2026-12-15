@@ -54,8 +54,13 @@ function openStream(): void {
     state.loadFailed.delete('workspaces');
     // A minute tick's read of api/workspaces that is out now is older than this (home.js).
     noteWorkspacesEvent();
-    // The hand-over default and the morning digest's settings.
-    state.wsSettings = { handoff_default: data.handoff_default ?? null, digest: data.digest ?? null };
+    // The hand-over default and the morning digest's settings; the Digest's footer keeps the
+    // settings and the workspaces' digest flags of this event together (digest-cards.js).
+    // Digest times that are not a list of texts: no settings for Settings, so this event runs on.
+    const digest: unknown = data.digest;
+    const readable = isRecord(digest) && Array.isArray(digest.times) && digest.times.every((time) => typeof time === 'string');
+    state.wsSettings = { handoff_default: data.handoff_default ?? null, digest: readable ? data.digest : null };
+    dgScheduleFrom(data);
     renderSetup();
     // Settings, while shown, reads each workspace's engine again (settings.js).
     settingsWorkspacesChanged();
@@ -63,8 +68,11 @@ function openStream(): void {
     if (ui.job !== null) {
       renderHead();
     }
+    // The Digest's footer, from the schedule kept above, drawn at once, whatever the worklog's
+    // read does.
+    renderDigest();
     // The worklog's list (the server sends this event after every worklog change too): the tab,
-    // the digest line, the Worklog page and its settings (worklog.js).
+    // the Digest's Worklog row, the Worklog page and its settings (worklog.js).
     void refreshWorklog();
   });
   source.addEventListener('tickets', (message: MessageEvent<string>) => {

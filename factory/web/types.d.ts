@@ -1039,11 +1039,13 @@ interface DigestBranch {
   landed: boolean;
   overlap?: string[];
 }
-// The material of one daily: src/digest-run.ts DailySource, its commits DailyCommit.
+// The material of one daily: src/digest-run.ts DailySource, its commits DailyCommit and its jobs
+// src/digest-jobs.ts DailyJob (an older record lacks them: read as []).
 interface DigestDailySource {
   app: string;
   workspaces: string[];
   commits: Array<{ sha: string; ref: string; date: string; subject: string; workspace: string }>;
+  jobs?: Array<{ workspace: string; ticket: string; title: string; state: 'handed_over' | 'pushed' | 'merged'; at: string }>;
 }
 // The model's output: src/digest-run.ts DigestOutput.
 interface DigestOutput {
@@ -1063,11 +1065,19 @@ interface DigestCross {
   by_workspace: Readonly<Record<string, DigestText>>;
   for_me: DigestText;
 }
-// A daily: an entry of DigestOutput's dailies.
+// A daily's themed item: src/digest-run.ts DigestItem, its ticket keys only in tickets.
+interface DigestItem {
+  topic: DigestText;
+  text: DigestText;
+  tickets: string[];
+}
+// A daily: an entry of DigestOutput's dailies (src/digest-run.ts StoredDaily): an older record's
+// yesterday holds texts, not themed items, and it has no today_done (read as []).
 interface DigestDaily {
   app: string;
   workspaces: string[];
-  yesterday: DigestText[];
+  yesterday: Array<DigestItem | DigestText>;
+  today_done?: DigestItem[];
   problems: DigestText[];
   plan: DigestText[];
   next: DigestText[];

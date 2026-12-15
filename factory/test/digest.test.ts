@@ -213,6 +213,82 @@ test('my commits: non-merge, on every ref of the mirror, each once, newest first
   assert.match(data.my_commits[2]!.ref, /^SF-3-mine( \(local\))?$/);
   assert.equal(data.my_commits[0]!.subject, 'SF-9: The job');
   assert.match(data.my_commits[0]!.stat, /1 file changed, 1 insertion/);
+  // None of them is on the main branch: a pushed branch, a local commit, a local job branch.
+  assert.deepEqual(data.my_commits.map((entry) => entry.landed), [false, false, false]);
+});
+
+test('my commits: landed when the full SHA is reachable from the main branch (directly, or merged later), not when only a branch has it', async () => {
+  const seed = join(temp, 'landed-seed');
+  await mkdir(seed);
+  g(seed, ME, 1, 'init', '-q', '-b', 'main');
+  const onMain = await commit(seed, ME, 1, { 'x.txt': 'x\n' }, 'SF-20: On main');
+  g(seed, ME, 0.9, 'switch', '-q', '-c', 'SF-21-branch');
+  const branchOnly = await commit(seed, ME, 0.9, { 'y.txt': 'y\n' }, 'SF-21: Only on a branch');
+  g(seed, ME, 0.8, 'switch', '-q', '-c', 'SF-22-merged', 'main');
+  const mergedLater = await commit(seed, ME, 0.8, { 'z.txt': 'z\n' }, 'SF-22: Merged later');
+  g(seed, ME, 0.7, 'switch', '-q', 'main');
+  g(seed, ME, 0.7, 'merge', '-q', '--no-ff', '-m', 'Merge SF-22', 'SF-22-merged');
+  const bare = join(temp, 'landed.git');
+  execFileSync('git', ['clone', '-q', '--bare', seed, bare]);
+  const read = join(temp, 'landed-read');
+  execFileSync('git', ['clone', '-q', bare, read]);
+  execFileSync('git', ['config', 'user.email', ME.email], { cwd: read });
+  const result = await syncMirror(mirrors, 'landed', read);
+  const repo = await extractRepo(result.path!, PERIOD);
+  const landed = new Map(repo.my_commits.map((entry) => [entry.sha, entry.landed]));
+  assert.deepEqual([onMain, branchOnly, mergedLater].map((sha) => landed.get(sha.slice(0, 10))), [true, false, true]);
+});
+
+test('my commits: one at exactly since (the daily\'s yesterday\'s midnight, before from) is kept, landed; one a second before is not', async () => {
+  const since = new Date(Math.floor((NOW - 1.5 * DAY) / 1000) * 1000);
+  const seed = join(temp, 'since-seed');
+  await mkdir(seed);
+  const commitAt = async (date: Date, file: string, text: string): Promise<string> => {
+    await writeFile(join(seed, file), `${file}\n`);
+    const options = { cwd: seed, encoding: 'utf8' as const, env: { ...process.env, GIT_AUTHOR_DATE: date.toISOString(), GIT_COMMITTER_DATE: date.toISOString() } };
+    const config = ['-c', `user.name=${ME.name}`, '-c', `user.email=${ME.email}`, '-c', 'commit.gpgsign=false'];
+    execFileSync('git', [...config, 'add', file], options);
+    execFileSync('git', [...config, 'commit', '-q', '-m', text], options);
+    return execFileSync('git', ['rev-parse', 'HEAD'], options).trim();
+  };
+  execFileSync('git', ['init', '-q', '-b', 'main'], { cwd: seed });
+  await commitAt(new Date(since.getTime() - 1000), 'before.txt', 'SF-30: A second before');
+  const atSince = await commitAt(since, 'since.txt', 'SF-31: At midnight');
+  const bare = join(temp, 'since.git');
+  execFileSync('git', ['clone', '-q', '--bare', seed, bare]);
+  const read = join(temp, 'since-read');
+  execFileSync('git', ['clone', '-q', bare, read]);
+  execFileSync('git', ['config', 'user.email', ME.email], { cwd: read });
+  const result = await syncMirror(mirrors, 'since', read);
+  // The period starts later than since, as on a run after the daily's midnight.
+  const repo = await extractRepo(result.path!, { ...PERIOD, from: new Date(since.getTime() + DAY / 4), since });
+  assert.deepEqual(repo.my_commits.map((entry) => [entry.sha, entry.subject, Date.parse(entry.date), entry.landed]), [[atSince.slice(0, 10), 'SF-31: At midnight', since.getTime(), true]]);
+});
+
+test('my commits: a landed one in the window behind a later commit dated before since (clock skew) is kept, landed; the older-dated one is not', async () => {
+  const since = new Date(Math.floor((NOW - 1.5 * DAY) / 1000) * 1000);
+  const seed = join(temp, 'skew-seed');
+  await mkdir(seed);
+  const commitAt = async (date: Date, file: string, text: string): Promise<string> => {
+    await writeFile(join(seed, file), `${file}\n`);
+    const options = { cwd: seed, encoding: 'utf8' as const, env: { ...process.env, GIT_AUTHOR_DATE: date.toISOString(), GIT_COMMITTER_DATE: date.toISOString() } };
+    const config = ['-c', `user.name=${ME.name}`, '-c', `user.email=${ME.email}`, '-c', 'commit.gpgsign=false'];
+    execFileSync('git', [...config, 'add', file], options);
+    execFileSync('git', [...config, 'commit', '-q', '-m', text], options);
+    return execFileSync('git', ['rev-parse', 'HEAD'], options).trim();
+  };
+  execFileSync('git', ['init', '-q', '-b', 'main'], { cwd: seed });
+  const inWindow = await commitAt(new Date(since.getTime() + DAY / 2), 'window.txt', 'SF-32: In the window');
+  // main's tip, the child of the commit above, carries a date ten days before since.
+  await commitAt(new Date(since.getTime() - 10 * DAY), 'skewed.txt', 'SF-33: Dated before since');
+  const bare = join(temp, 'skew.git');
+  execFileSync('git', ['clone', '-q', '--bare', seed, bare]);
+  const read = join(temp, 'skew-read');
+  execFileSync('git', ['clone', '-q', bare, read]);
+  execFileSync('git', ['config', 'user.email', ME.email], { cwd: read });
+  const result = await syncMirror(mirrors, 'skew', read);
+  const repo = await extractRepo(result.path!, { ...PERIOD, since });
+  assert.deepEqual(repo.my_commits.map((entry) => [entry.sha, entry.subject, entry.landed]), [[inWindow.slice(0, 10), 'SF-32: In the window', true]]);
 });
 
 test('mirror failures: no origin remote and a failed first clone are skipped; a failed fetch keeps the older data; a changed checkout path clones again', async () => {

@@ -12,7 +12,8 @@ import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
-import { dailiesOf, dailyDays, digestOutput, digestPeriod, DIGEST_SCHEMA, type DigestModel, type DigestOutput, Digests, digestSessionOptions, stamp } from '../src/digest-run.js';
+import type { DailyJob } from '../src/digest-jobs.js';
+import { backedTickets, dailiesOf, dailyDays, type DailySource, digestOutput, digestPeriod, DIGEST_SCHEMA, type DigestModel, type DigestOutput, Digests, digestSessionOptions, stamp, supportedTickets } from '../src/digest-run.js';
 import { JobStore } from '../src/jobs.js';
 import type { Notification } from '../src/notify.js';
 import { DIGEST_DEFAULTS, type DigestSettings, saveRegistry } from '../src/registry.js';
@@ -73,8 +74,13 @@ const t = (text: string, en: string) => ({ text, en });
 const OUTPUT: DigestOutput = {
   repos: [{ name: 'backend', headline: t('Die Bestellungen sind da.', 'The orders landed.'), merged: [{ sha: 'abc', problem: t('Der Shop listet seine Bestellungen.', 'The shop lists its orders.') }], branches: [], impact_on_me: [t('SHOP-8 teilt orders.ts.', 'SHOP-8 shares orders.ts.')] }],
   cross_repo: [{ ticket: 'SHOP-7', by_workspace: { backend: t('Die Liste.', 'The list.'), frontend: t('Noch nichts.', 'Nothing yet.') }, for_me: t('', '') }],
-  dailies: [{ app: 'shop', workspaces: ['backend', 'frontend'], yesterday: [t('An SHOP-8 gearbeitet.', 'Worked on SHOP-8.')], problems: [], plan: [], next: [t('SHOP-8 aktualisieren.', 'Update SHOP-8.')] }],
+  dailies: [{
+    app: 'shop', workspaces: ['backend', 'frontend'], yesterday: [{ topic: t('Die Bestellungen', 'The orders'), text: t('Der Shop listet sie.', 'The shop lists them.'), tickets: [] }],
+    today_done: [], problems: [], plan: [], next: [t('SHOP-8 aktualisieren.', 'Update SHOP-8.')],
+  }],
 };
+// A themed item of a daily with its keys.
+const item = (topic: string, ...tickets: string[]) => ({ topic: t(topic, topic), text: t(`${topic} done.`, `${topic} done.`), tickets });
 
 interface Setup {
   digests: Digests;
@@ -85,12 +91,12 @@ interface Setup {
 }
 
 // A state and config directory of its own; the model answers from outcomes in order.
-async function setUp(outcomes: Array<Awaited<ReturnType<DigestModel>>>, now = new Date(), settings: Partial<DigestSettings> = {}): Promise<Setup> {
+async function setUp(outcomes: Array<Awaited<ReturnType<DigestModel>>>, now = new Date(), settings: Partial<DigestSettings> = {}, workspaces?: Parameters<typeof saveRegistry>[0]['workspaces']): Promise<Setup> {
   count += 1;
   const state = join(temp, `state-${count}`);
   const config = join(temp, `config-${count}`);
   await saveRegistry({
-    workspaces: {
+    workspaces: workspaces ?? {
       backend: { read_checkout: checkout, app: 'shop', digest: { track: true, my_work: true } },
       frontend: { read_checkout: web, app: 'shop', description: 'The shop\'s web front end.', digest: { track: true, my_work: true } },
       other: { read_checkout: checkout },
@@ -167,16 +173,18 @@ test('a manual digest: the output stored with the Git data, the cost and the per
   // A daily is spoken at the stand-up and holds no SHAs, branch names or paths.
   assert.match(call!.prompt, /stand-up/);
   assert.match(call!.prompt, /A daily never holds commit SHAs, branch names, file paths, counts of commits ahead or behind, or the words commit, push, rebase, merge, branch, master or main in any spelling\./);
-  // A daily names work by its key exactly as in the data and says what was done, at most 5 items.
-  assert.match(call!.prompt, /ticket key exactly as in the data and a topic of two to five words/);
-  assert.match(call!.prompt, /each item is "<key> \(<topic>\): <what was done, one plain sentence/);
-  assert.match(call!.prompt, /At most 5 items; when more tickets were done, group related ones into one item by theme, with their keys\./);
+  // Problems, plan and next name work by its key; yesterday and today_done are themed items of
+  // merged work, their keys only in tickets.
+  assert.match(call!.prompt, /In problems, plan and next, name a piece of work by its ticket key exactly as in the data and a topic of two to five words/);
+  assert.match(call!.prompt, /Done means merged: only my commits in daily\[\]\.commits with landed: true and the jobs in daily\[\]\.jobs with state "merged" count as done/);
+  assert.match(call!.prompt, /Each holds at most 5 items, grouped by theme: topic, the theme in two to five words; text, one plain sentence/);
+  assert.match(call!.prompt, /Ticket keys go only in tickets, never in topic or text\./);
   // A branch of mine that is behind and shares an area with landed work is a problem; upkeep alone is not.
   assert.match(call!.prompt, /- problems: what blocks or risks my work, in plain words, only from daily\[\]\.open_branches \(the live ones\), from the data on those branches \(behind, overlap, hit_by\)/);
   assert.match(call!.prompt, /so a conflict is likely/);
   assert.match(call!.prompt, /Not a problem: being behind with nothing shared, duplicate or local-only commits\./);
   assert.match(call!.prompt, /- plan: one plain step per problem/);
-  assert.match(call!.prompt, /then what I do today, each "<key> \(<topic>\): <what I will do>"\./);
+  assert.match(call!.prompt, /- next: only what I will do today, the work still ahead, never what is done \(that is today_done\): each "<key> \(<topic>\): <what I will do>"\./);
   // The SF-172 rules that dropped the problems and the "what was done" are gone.
   assert.doesNotMatch(call!.prompt, /keeping a branch up to date, duplicate or unpushed commits are never a problem/);
   assert.doesNotMatch(call!.prompt, /in product words, one item per ticket/);
@@ -184,6 +192,8 @@ test('a manual digest: the output stored with the Git data, the cost and the per
   assert.deepEqual(data.apps, { shop: ['backend', 'frontend'] });
   assert.equal(data.workspaces[1].description, 'The shop\'s web front end.');
   assert.equal(data.workspaces[0].landed[0].why, 'The shop needs a list of the orders it took.');
+  // The daily's commits: my branch's commit, not on the main branch, with its key.
+  assert.deepEqual(data.daily[0].commits.map((entry: { subject: string; landed: boolean; ticket: string }) => [entry.subject, entry.landed, entry.ticket]), [['SHOP-8: My orders', false, 'SHOP-8'], ['SHOP-8: My orders', false, 'SHOP-8']]);
   // The empty session directory.
   assert.equal(call!.cwd, join(fx.state, 'digest', 'session'));
   assert.deepEqual(await readdir(call!.cwd), []);
@@ -218,6 +228,163 @@ test('the output\'s schema: every model text is {text, en}; an answer with plain
   assert.equal(digestOutput.safeParse({ ...OUTPUT, cross_repo: [{ ...OUTPUT.cross_repo[0]!, by_workspace: { backend: 'Plain.' } }] }).success, false);
   // The JSON schema the model gets asks for both keys.
   assert.match(JSON.stringify(DIGEST_SCHEMA), /"required":\["text","en"\]/);
+});
+
+test('the output\'s schema: yesterday and today_done are required, each at most 5 themed items of {topic, text, tickets}, nothing else', () => {
+  const daily = OUTPUT.dailies[0]!;
+  const parse = (change: Record<string, unknown>): boolean => digestOutput.safeParse({ ...OUTPUT, dailies: [{ ...daily, ...change }] }).success;
+  assert.equal(parse({ yesterday: [item('A', 'SHOP-1', 'SHOP-2')], today_done: [item('B')] }), true);
+  assert.equal(parse({ yesterday: Array.from({ length: 5 }, () => item('A')), today_done: Array.from({ length: 5 }, () => item('B')) }), true);
+  assert.equal(parse({ yesterday: Array.from({ length: 6 }, () => item('A')) }), false);
+  assert.equal(parse({ today_done: Array.from({ length: 6 }, () => item('B')) }), false);
+  const { today_done: _done, ...noDone } = daily;
+  const { yesterday: _yesterday, ...noYesterday } = daily;
+  assert.deepEqual([digestOutput.safeParse({ ...OUTPUT, dailies: [noDone] }).success, digestOutput.safeParse({ ...OUTPUT, dailies: [noYesterday] }).success], [false, false]);
+  // The older shapes: a {text, en} or plain item, a plain topic, keys that are not strings, an extra key.
+  assert.equal(parse({ yesterday: [t('Worked.', 'Worked.')] }), false);
+  assert.equal(parse({ yesterday: ['Worked.'] }), false);
+  assert.equal(parse({ today_done: [{ ...item('B'), topic: 'Plain' }] }), false);
+  assert.equal(parse({ today_done: [{ ...item('B'), tickets: [7] }] }), false);
+  assert.equal(parse({ today_done: [{ topic: t('B', 'B'), text: t('B.', 'B.') }] }), false);
+  assert.equal(parse({ yesterday: [{ ...item('A'), key: 'SHOP-1' }] }), false);
+  // The JSON schema: the item's three keys required, at most 5 items, no extra key.
+  const schema = JSON.stringify(DIGEST_SCHEMA);
+  assert.match(schema, /"required":\["topic","text","tickets"\]/);
+  assert.match(schema, /"maxItems":5/);
+  assert.match(schema, /"required":\["app","workspaces","yesterday","today_done","problems","plan","next"\]/);
+});
+
+// A daily's source: my commits (landed or not) and the factory's jobs, of the app shop.
+const DAYS = { yesterday: { from: '2026-11-09T22:00:00.000Z', to: '2026-11-10T22:00:00.000Z' }, today: { from: '2026-11-10T22:00:00.000Z', to: '2026-11-11T07:00:00.000Z' } };
+function source(app: string, commits: Array<[string, string, boolean, string?]>, jobs: Array<[string, DailyJob['state'], string]> = []): DailySource {
+  return {
+    app, workspaces: ['backend'], open_branches: [],
+    commits: commits.map(([subject, date, landed, ref = 'main']) => ({ sha: 'abc', ref, date, subject, why: '', stat: '', workspace: 'backend', landed })),
+    jobs: jobs.map(([ticket, state, at]) => ({ workspace: 'backend', ticket, title: ticket, state, at, branch: ticket })),
+  };
+}
+const outputWith = (app: string, yesterday: DigestOutput['dailies'][number]['yesterday'], todayDone: DigestOutput['dailies'][number]['today_done']): DigestOutput => ({
+  ...OUTPUT, dailies: [{ ...OUTPUT.dailies[0]!, app, yesterday, today_done: todayDone }],
+});
+
+test('the dailies\' keys: only merged work of the app and the day backs a key; midnight is today; every other key goes with a note, a repeat each time; the items stay', () => {
+  const sources = [
+    source('shop', [
+      ['SHOP-1: Landed yesterday', '2026-11-10T09:00:00.000Z', true],
+      // Midnight: today's, not yesterday's.
+      ['SHOP-2: Landed at midnight', '2026-11-10T22:00:00.000Z', true],
+      // Not on the main branch.
+      ['SHOP-3: Only on my branch', '2026-11-10T09:00:00.000Z', false],
+      // The key from the branch when the subject has none.
+      ['Tidy the list', '2026-11-11T06:00:00.000Z', true, 'SHOP-4-tidy'],
+      // The last moment before midnight is yesterday's.
+      ['SHOP-9: Just before midnight', '2026-11-10T21:59:59.999Z', true],
+    ], [
+      ['SHOP-5', 'merged', '2026-11-11T01:00:00.000Z'],
+      // Handed over or pushed is not merged.
+      ['SHOP-6', 'handed_over', '2026-11-10T10:00:00.000Z'],
+      ['SHOP-7', 'pushed', '2026-11-11T02:00:00.000Z'],
+    ]),
+    // Another app's merged work backs nothing of shop.
+    source('tools', [['SHOP-8: In tools', '2026-11-10T09:00:00.000Z', true]]),
+  ];
+  const output = outputWith('shop',
+    [item('Lists', 'SHOP-1', 'SHOP-2', 'SHOP-9'), item('Mine', 'SHOP-3', 'SHOP-6', 'SHOP-8', 'SHOP-3'), item('No key')],
+    [item('Today', 'SHOP-2', 'SHOP-4', 'SHOP-5', 'SHOP-1', 'SHOP-7')]);
+  const { output: kept, notes } = supportedTickets(output, sources, DAYS);
+  assert.deepEqual(kept.dailies[0]!.yesterday.map((entry) => entry.tickets), [['SHOP-1', 'SHOP-9'], [], []]);
+  assert.deepEqual(kept.dailies[0]!.today_done.map((entry) => entry.tickets), [['SHOP-2', 'SHOP-4', 'SHOP-5']]);
+  // The items and their wording stay as the model wrote them.
+  assert.deepEqual(kept.dailies[0]!.yesterday.map((entry) => [entry.topic, entry.text]), output.dailies[0]!.yesterday.map((entry) => [entry.topic, entry.text]));
+  assert.deepEqual(notes, [
+    'Removed SHOP-2 from shop yesterday: no merged source in that window',
+    'Removed SHOP-3 from shop yesterday: no merged source in that window',
+    'Removed SHOP-6 from shop yesterday: no merged source in that window',
+    'Removed SHOP-8 from shop yesterday: no merged source in that window',
+    'Removed SHOP-3 from shop yesterday: no merged source in that window',
+    'Removed SHOP-1 from shop today_done: no merged source in that window',
+    'Removed SHOP-7 from shop today_done: no merged source in that window',
+  ]);
+  // A daily of an app without a source keeps no key.
+  const none = supportedTickets(outputWith('docs', [item('Docs', 'DOC-1')], []), sources, DAYS);
+  assert.deepEqual([none.output.dailies[0]!.yesterday[0]!.tickets, none.notes], [[], ['Removed DOC-1 from docs yesterday: no merged source in that window']]);
+  assert.deepEqual([...backedTickets(sources[0], DAYS.today, true)], ['SHOP-2', 'SHOP-4', 'SHOP-5']);
+});
+
+test('a run keeps only the keys merged work backs: a job running on a key backs nothing and vetoes nothing; the notes are stored with the record', async () => {
+  // My commit of SHOP-8 is on my branch only; a job of SHOP-8 runs; SHOP-30 was merged by the factory.
+  const fx = await setUp([ok(outputWith('shop', [item('Orders', 'SHOP-8', 'SHOP-30')], [item('Orders', 'SHOP-30', 'SHOP-8')]))]);
+  const jobs = new JobStore(fx.state);
+  const base = { base: 'main', continues: null, builds_on: null, builds_on_commit: null, base_commit: null, target_commit: null, worktree: null, prepared_commit: null, mr_attempts: 0, mr_conflict_turn: false, iteration: 2, fixes: 0, gate_fixes: 0, gate_tokens: 0, session_id: null, created_at: '2026-11-01T08:00:00.000Z' };
+  await jobs.write({ ...base, workspace: 'backend', ticket: 'SHOP-8', branch: 'SHOP-8-mine', state: 'working', updated_at: new Date().toISOString(), mr: null });
+  const { record } = await fx.digests.run('manual');
+  assert.deepEqual(record.in_progress.map((row) => row.ticket), ['SHOP-8']);
+  const daily = record.output!.dailies[0]!;
+  assert.deepEqual([daily.yesterday, daily.today_done].map((part) => part.map((entry) => (typeof entry === 'object' && 'tickets' in entry ? entry.tickets : null))), [[[]], [[]]]);
+  assert.deepEqual(record.notes, ['SHOP-8', 'SHOP-30', 'SHOP-30', 'SHOP-8'].map((key, index) => `Removed ${key} from shop ${index < 2 ? 'yesterday' : 'today_done'}: no merged source in that window`));
+  // The same keys backed by a merged job: they stay, though a job of SHOP-8 still runs.
+  const days = record.daily_days;
+  const merged = source('shop', [], [['SHOP-8', 'merged', days.today.from], ['SHOP-30', 'merged', days.today.to]]);
+  const kept = supportedTickets(outputWith('shop', [], [item('Orders', 'SHOP-30', 'SHOP-8')]), [merged], days);
+  assert.deepEqual([kept.output.dailies[0]!.today_done[0]!.tickets, kept.notes], [['SHOP-30', 'SHOP-8'], []]);
+});
+
+test('a run: my commit landed at the daily\'s yesterday\'s midnight, before the period, is in the daily and backs its key; one a second before backs nothing', async () => {
+  // 2026-11-11 is a Wednesday; at 07:00 every day the period starts Tuesday 07:00, the daily's
+  // yesterday Tuesday 00:00.
+  const now = new Date(2026, 10, 11, 9);
+  const days = dailyDays(now);
+  const midnight = new Date(days.yesterday.from);
+  const seed = join(temp, 'midnight-seed');
+  await mkdir(seed);
+  const commitAt = async (date: Date, file: string, text: string): Promise<void> => {
+    await writeFile(join(seed, file), `${file}\n`);
+    const options = { cwd: seed, stdio: 'ignore' as const, env: { ...process.env, GIT_AUTHOR_DATE: date.toISOString(), GIT_COMMITTER_DATE: date.toISOString() } };
+    const config = ['-c', 'user.name=Me', '-c', `user.email=${ME}`, '-c', 'commit.gpgsign=false'];
+    execFileSync('git', [...config, 'add', file], options);
+    execFileSync('git', [...config, 'commit', '-q', '-m', text], options);
+  };
+  execFileSync('git', ['init', '-q', '-b', 'main'], { cwd: seed });
+  await commitAt(new Date(midnight.getTime() - 1000), 'before.txt', 'SHOP-41: A second before');
+  await commitAt(midnight, 'midnight.txt', 'SHOP-40: At midnight');
+  const origin = join(temp, 'midnight.git');
+  execFileSync('git', ['clone', '-q', '--bare', seed, origin]);
+  const read = join(temp, 'midnight');
+  execFileSync('git', ['clone', '-q', origin, read]);
+  execFileSync('git', ['config', 'user.email', ME], { cwd: read });
+  const fx = await setUp([ok(outputWith('shop', [item('Midnight', 'SHOP-40', 'SHOP-41')], []))], now, { times: ['07:00'], weekdays_only: false }, {
+    shop: { read_checkout: read, app: 'shop', digest: { track: true, my_work: true } },
+  });
+  const { record } = await fx.digests.run('manual');
+  assert.deepEqual(record.period.from, new Date(2026, 10, 10, 7).toISOString());
+  // In the daily's source and the model's input, landed with its key; not in the repositories part.
+  assert.deepEqual(record.daily_sources[0]!.commits.map((entry) => [entry.subject, Date.parse(entry.date), entry.landed]),[['SHOP-40: At midnight', midnight.getTime(), true]]);
+  const data = JSON.parse(/<git_data>\n(.*)\n<\/git_data>/s.exec(fx.calls[0]!.prompt)![1]!);
+  assert.deepEqual(data.daily[0].commits.map((entry: { landed: boolean; ticket: string }) => [entry.ticket, entry.landed]), [['SHOP-40', true]]);
+  assert.deepEqual(data.workspaces[0].my_commits, []);
+  // SHOP-40 stays; SHOP-41 goes with a note.
+  const daily = record.output!.dailies[0]!;
+  assert.deepEqual(daily.yesterday.map((entry) => (typeof entry === 'object' && 'tickets' in entry ? entry.tickets : null)), [['SHOP-40']]);
+  assert.deepEqual(record.notes, ['Removed SHOP-41 from shop yesterday: no merged source in that window']);
+});
+
+test('a record of before the themed items reads as stored: plain and {text, en} texts stay; no today_done, daily jobs or in_progress read as []', async () => {
+  const fx = await setUp([]);
+  const id = '20261101T060000Z-scheduled';
+  await mkdir(join(fx.state, 'digest'), { recursive: true });
+  const dailies = [{ app: 'shop', workspaces: ['backend'], yesterday: ['Plain.', t('Bilingual.', 'Bilingual.')], problems: ['Old.'], plan: [], next: [t('Next.', 'Next.')] }];
+  await writeFile(join(fx.state, 'digest', `${id}.json`), JSON.stringify({
+    id, trigger: 'scheduled', started_at: '2026-11-01T06:00:00.000Z', ended_at: '2026-11-01T06:01:00.000Z', period: { from: '2026-10-31T06:00:00.000Z', to: '2026-11-01T06:00:00.000Z' },
+    workspaces: [], daily_sources: [{ app: 'shop', workspaces: ['backend'], commits: [], open_branches: [] }], cost_usd: null, error: null, notes: [],
+    output: { repos: [], cross_repo: [], dailies },
+  }));
+  const record = (await fx.digests.read(id))!;
+  assert.deepEqual(record.output!.dailies, [{ ...dailies[0], today_done: [] }]);
+  assert.deepEqual(record.daily_sources, [{ app: 'shop', workspaces: ['backend'], commits: [], open_branches: [], jobs: [] }]);
+  assert.deepEqual(record.in_progress, []);
+  // A record whose model call failed keeps its null output.
+  await writeFile(join(fx.state, 'digest', '20261102T060000Z-scheduled.json'), JSON.stringify({ id: '20261102T060000Z-scheduled', trigger: 'scheduled', started_at: '2026-11-02T06:00:00.000Z', workspaces: [], output: null, error: 'boom' }));
+  assert.deepEqual([(await fx.digests.read('20261102T060000Z-scheduled'))!.output, (await fx.digests.read('20261102T060000Z-scheduled'))!.daily_sources], [null, []]);
 });
 
 test('the record holds the bilingual output and in_progress: my live jobs of the my_work workspaces, waiting first; none to the model', async () => {

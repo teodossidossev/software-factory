@@ -366,6 +366,8 @@ export interface MyCommit {
   subject: string;
   why: string;
   stat: string;
+  // Its full SHA is reachable from the main branch (merged work); a record written before has none.
+  landed?: boolean;
 }
 
 export interface RepoData {
@@ -383,7 +385,7 @@ export interface ExtractOptions {
   // The period of the repositories part: (from, to].
   from: Date;
   to: Date;
-  // My commits from here (the earlier of from and the daily's yesterday) until to.
+  // My commits from here, inclusive (the earlier of from and the daily's yesterday), until to.
   since: Date;
   me: string | null;
   myWork: boolean;
@@ -403,6 +405,11 @@ const same = (a: string, b: string | null): boolean => b !== null && a.trim().to
 const inPeriod = (date: string, from: Date, to: Date): boolean => {
   const time = Date.parse(date);
   return time > from.getTime() && time <= to.getTime();
+};
+// My commits' span, [since, to]: since is the daily's yesterday's midnight, which is in its window.
+const fromSince = (date: string, since: Date, to: Date): boolean => {
+  const time = Date.parse(date);
+  return time >= since.getTime() && time <= to.getTime();
 };
 
 // The mirror's main branch: its HEAD, else main, else master.
@@ -631,23 +638,26 @@ async function branchOf(
 }
 
 // My non-merge commits on every ref of the mirror (refs/sf-local/* too), each once, from since
-// until to, newest first; all of them (only the model's input is capped, capModelInput). Git keeps
+// (included) until to, newest first; all of them (only the model's input is capped, capModelInput). Git keeps
 // only commits whose author line holds my email, so the output is mine; the check here is exact.
-async function myCommitsOf(mirror: string, options: ExtractOptions): Promise<MyCommit[]> {
+// The whole history is walked, without --since: Git stops walking past a commit dated before
+// --since, and committer dates need not fall along the history (clock skew, rewritten history),
+// so an older-dated commit could hide a parent of mine in the window. Each commit's own date decides.
+// landed: the commit is an ancestor of the main branch (mainRef).
+async function myCommitsOf(mirror: string, mainRef: string, options: ExtractOptions): Promise<MyCommit[]> {
   if (options.me === null) {
     return [];
   }
-  const after = new Date(options.since.getTime() - 1000).toISOString();
   const me = options.me;
   // The log is read as a stream, record by record, without a size limit: only my commits are kept.
   const found: Array<Omit<MyCommit, 'stat'> & { full: string }> = [];
   const args = [
-    'log', '--all', '--no-merges', '--source', `--since=${after}`, '--fixed-strings', '--regexp-ignore-case', `--author=<${me.trim()}>`,
+    'log', '--all', '--no-merges', '--source', '--fixed-strings', '--regexp-ignore-case', `--author=<${me.trim()}>`,
     `--format=%H${US_FORMAT}%S${US_FORMAT}%cI${US_FORMAT}%ae${US_FORMAT}%B${RS_FORMAT}`,
   ];
   const result = await streamGitRecords(mirror, args, RS.charCodeAt(0), (record) => {
     const [sha, ref, date, email, ...rest] = record.replace(/^\n/, '').split(US);
-    if (sha === undefined || !/^[0-9a-f]{40,64}$/.test(sha) || date === undefined || !same(email ?? '', me) || !inPeriod(date, options.since, options.to)) {
+    if (sha === undefined || !/^[0-9a-f]{40,64}$/.test(sha) || date === undefined || !same(email ?? '', me) || !fromSince(date, options.since, options.to)) {
       return;
     }
     const body = rest.join(US).trimEnd();
@@ -658,9 +668,19 @@ async function myCommitsOf(mirror: string, options: ExtractOptions): Promise<MyC
   }
   const commits: MyCommit[] = [];
   for (const { full, ...commit } of found) {
-    commits.push({ ...commit, stat: (await git(mirror, ['show', '--shortstat', '--format=', full, '--'])).trim() });
+    commits.push({ ...commit, stat: (await git(mirror, ['show', '--shortstat', '--format=', full, '--'])).trim(), landed: await isAncestor(mirror, full, mainRef) });
   }
   return commits;
+}
+
+// Whether commit is reachable from ref: git merge-base --is-ancestor answers 0 (yes) or 1 (no);
+// any other answer is Git's failure, thrown with its reason.
+async function isAncestor(mirror: string, commit: string, ref: string): Promise<boolean> {
+  const result = await runGit(mirror, ['merge-base', '--is-ancestor', commit, ref], 1024, GIT_TIMEOUT_MS, DIGEST_GIT_ENV);
+  if (result.code === 0 || result.code === 1) {
+    return result.code === 0;
+  }
+  throw new DigestGitError(result.code === null ? `git merge-base timed out after ${Math.round(GIT_TIMEOUT_MS / 1000)} s` : reason(result.stderr) || `git merge-base exited with ${result.code}`);
 }
 
 function refName(ref: string): string {
@@ -680,7 +700,7 @@ export async function extractRepo(mirror: string, options: ExtractOptions): Prom
   const notes: string[] = [];
   const landed = await landedOf(mirror, main, options, landedFiles);
   const branches = await branchesOf(mirror, main, landed, landedFiles, options, notes);
-  const myCommits = options.myWork ? await myCommitsOf(mirror, options) : [];
+  const myCommits = options.myWork ? await myCommitsOf(mirror, `refs/heads/${main}`, options) : [];
   return { main, me: options.me, landed, branches, my_commits: myCommits, notes };
 }
 

@@ -143,13 +143,19 @@ test('dailiesOf: a job handed over yesterday makes a daily without commits; one 
   assert.deepEqual(dailiesOf([unread], days, { done: [], current: [] }), []);
 });
 
-test('digestPrompt: yesterday counts the factory\'s jobs, today starts with what is done, problems and plan from the live branches', () => {
+test('digestPrompt: yesterday and today_done are themed items of merged work (landed commits, merged jobs), keys only in tickets; next is the future only; problems and plan from the live branches', () => {
   const prompt = digestPrompt('2026-11-10', 'English', null);
   assert.match(prompt, /from the Git data and the factory's jobs below only/);
   assert.match(prompt, /an app where I have commits, the factory's jobs or live branches/);
-  assert.match(prompt, /the jobs in daily\[\]\.jobs whose `at` is in it \(the factory's work for me counts as mine\), each ticket once/);
-  assert.match(prompt, /first what is already done today \(commits or jobs dated in daily_days\.today\), each "<key> \(<topic>\): done: <what changed>", grouped by theme when more than 5; then what I do today/);
+  assert.match(prompt, /Done means merged: only my commits in daily\[\]\.commits with landed: true and the jobs in daily\[\]\.jobs with state "merged" count as done \(the factory's work for me counts as mine\)\. Work that is not merged is never done/);
+  assert.match(prompt, /- yesterday: what was done yesterday: the landed commits dated in daily_days\.yesterday and the merged jobs whose `at` is in it\. today_done: the same for daily_days\.today\./);
+  assert.match(prompt, /Each holds at most 5 items, grouped by theme: topic, the theme in two to five words; text, one plain sentence of what changed for the product's users or the team; tickets, the keys of the work in the item exactly as in the data \(a commit's ticket, a job's ticket\), each once, \[\] for work without a key\. Ticket keys go only in tickets, never in topic or text\./);
+  assert.match(prompt, /- next: only what I will do today, the work still ahead, never what is done \(that is today_done\)/);
+  assert.doesNotMatch(prompt, /done: <what changed>/);
   assert.match(prompt, /only from daily\[\]\.open_branches \(the live ones\)/);
+  // next, plan and problems stay {text, en}; tickets are plain keys.
+  assert.match(prompt, /Every text of the output is an object \{"text", "en"\}/);
+  assert.match(prompt, /A daily item's tickets is a list of plain keys, not a text\./);
 });
 
 test('digestPrompt: every text is {text, en}, en in plain English (repeating text in English); the rule on English words holds for text only', () => {

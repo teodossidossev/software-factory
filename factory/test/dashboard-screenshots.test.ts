@@ -72,11 +72,13 @@ test('each file of factory/web/ shows its pages; every other file there and ever
     ['board.ts', ['#board']], ['board-cards.ts', ['#board', '#home']], ['coordinator.ts', ['#board']], ['home.ts', ['#board', '#home']],
     ['workflow-view.ts', ['#workflow']], ['workflow-graph.ts', ['#workflow']], ['workflow-planning.ts', ['#workflow']], ['workflow-editor.ts', ['#workflow']],
     ['goals.ts', ['#goals']], ['reports.ts', ['#digest', '#stats']],
-    // The Digest page's brief and the Morning digest's controls on Settings share one script.
-    ['digest-brief.ts', ['#digest', '#settings']],
-    // Settings: its own script, the engine's and the skills'; setup.ts and worklog.ts keep New ticket and Worklog.
+    // The Digest page's words and Copy and the Morning digest's controls on Settings share one
+    // script; the Digest's cards and footer have their own.
+    ['digest-brief.ts', ['#digest', '#settings']], ['digest-cards.ts', ['#digest']],
+    // Settings: its own script, the engine's and the skills'; setup.ts and worklog.ts keep New ticket
+    // and Worklog; worklog.ts draws the Digest's Worklog row too.
     ['settings.ts', ['#settings']], ['engine.ts', ['#settings']], ['skills.ts', ['#settings']],
-    ['worklog.ts', ['#settings', '#worklog']], ['worklog-day.ts', ['#worklog']], ['ticket-page.ts', ['#fixture/SF-4/ticket']], ['planner.ts', ['#fixture/SF-4/ticket']], ['setup.ts', ['#settings', '#new-ticket']],
+    ['worklog.ts', ['#digest', '#settings', '#worklog']], ['worklog-day.ts', ['#worklog']], ['ticket-page.ts', ['#fixture/SF-4/ticket']], ['planner.ts', ['#fixture/SF-4/ticket']], ['setup.ts', ['#settings', '#new-ticket']],
     // The stop card's files show the stopped job too (SF-5, its gate_rounds stop); the stop words and
     // the job's screens also the workflow agents' two stops (SF-9, SF-10) and the board, the stop
     // words also a pinned skill's stop (SF-15); the Merge request screen's files every Merge request
@@ -634,6 +636,14 @@ test('the Goals readiness holds on both versions of the page once both weeks are
   const mr = PAGES.get('#fixture/SF-1/mr')!;
   assert.equal(holds(mr, [{ selectors: ['#mrActions .approved-commit'], text: 'a1b2c3d4e5f6' }]), true);
   assert.equal(holds(mr, [{ selectors: ['#mrActions .approved-commit'], text: 'a1b2c3d4e5f6', drawn: false }]), false);
+  // The Digest: once the Worklog's Approve is in Waits on you (the worklog read after the digest);
+  // a page from before it, once its Brief's first section is drawn.
+  const digest = PAGES.get('#digest')!;
+  const approve: Modelled = { selectors: ['#digest .dg-waits .dg-wait-worklog [data-wl="digest-link"]'], text: 'Approve' };
+  assert.equal(holds(digest, [approve]), true);
+  assert.equal(holds(digest, [{ ...approve, text: 'Open Worklog' }]), false);
+  assert.equal(holds(digest, []), false);
+  assert.equal(holds(digest, [{ selectors: ['.dg-brief .dg-sec'], text: 'Yesterday' }]), true);
 });
 
 // Why the real capture test skips.

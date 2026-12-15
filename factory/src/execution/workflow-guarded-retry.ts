@@ -19,15 +19,23 @@
 // the check retried: fresh); a cancelled run that changed a protected file left no record, so MR
 // preparation's unsettled checks run again; a builtin's stop runs MR preparation again (its Clean and
 // the builtins after it).
+//
+// An after hook's hold outside a review round (workflow-dispatch-hooks.ts's completeHooked: its
+// sandbox did not start, or it changed a protected path) leaves its step's attempt active with the
+// original staged and its result bound: heldHook finds it in the checkpoint alone. A check (tests,
+// e2e) runs again fresh and the MR text's turn runs again, each in a new attempt; any other step
+// cannot run again without its earlier result, so its Retry and every message are refused
+// (HELD_HOOK_REFUSAL: Restart or Abort).
 import { FactoryError } from '../errors.js';
 import type { Job, JobState } from '../jobs.js';
 import type { RunnerRequest } from '../runner.js';
 import { positionOf } from '../workflow-checkpoint.js';
 import type { WorkflowCheckpointV1 } from '../workflow-checkpoint-schema.js';
+import { REVIEW_ROUND_GROUP } from '../workflow-review-input.js';
 import type { EffectiveWorkflow } from '../workflow.js';
 import { type CommandHandler, commandPosition } from './workflow-command-launch.js';
-import { usageKeysOf } from './workflow-dispatch-adapters.js';
-import { validateRecovery, type WorkflowPorts } from './workflow-dispatch-recovery.js';
+import { stepHandler, usageKeysOf } from './workflow-dispatch-adapters.js';
+import { RECOVERY_INVALID, validateRecovery, type WorkflowPorts } from './workflow-dispatch-recovery.js';
 import { atGuardedStop, BUILTIN_UNAVAILABLE, latestBuiltinRefusal, stoppedEvidence } from './workflow-guarded-decisions.js';
 
 export { atGuardedStop };
@@ -93,6 +101,83 @@ export function heldPosition(checkpoint: WorkflowCheckpointV1, workflow: Effecti
   return (record?.disposition === 'active' && record.resultRef === undefined) || (handler === 'evidence' && atCursor && stoppedEvidence(checkpoint, position.attempt)) ? position : undefined;
 }
 
+// The refusal of an after hook's hold at a step that cannot run again (the file's header).
+export const HELD_HOOK_REFUSAL = 'A hook of this step was held; the step cannot run again. Restart or abort the job.';
+const heldHookRefusal = (): FactoryError => new FactoryError('invalid_state', HELD_HOOK_REFUSAL);
+
+// The handlers whose after hook's hold a Retry runs again: the checks run fresh, the MR text's turn again.
+const RERUN_HOOK_HANDLERS = ['tests', 'e2e', 'mr_text'] as const;
+type RerunHookHandler = typeof RERUN_HOOK_HANDLERS[number];
+const rerunsHook = (handler: string): handler is RerunHookHandler => (RERUN_HOOK_HANDLERS as readonly string[]).includes(handler);
+
+// Where an after hook's hold left its step, found in the checkpoint alone: held (its attempt active
+// with its original staged; a builtin binds no result, so the staged entry alone decides), half
+// replaced (the cursor's attempt interrupted by a Retry that stopped before its new attempt began) or
+// replaced (a Retry's new attempt, active, with no result or staged entry, beside an interrupted
+// attempt of the step with one; a child's begun no earlier than its join's attempt).
+export type HeldHook = { stepId: string; attempt: string; handler: string; kind: 'held' | 'half_replaced' | 'replaced' };
+
+// The first held position of the cursor's attempt and its join's children (a review round's reviewers
+// are not: rerunHeldRound runs that round again). Half replaced and replaced count only for a step a
+// Retry runs again (tests, e2e, the MR text).
+export function heldHook(checkpoint: WorkflowCheckpointV1, workflow: EffectiveWorkflow): HeldHook | undefined {
+  const cursor = checkpoint.position.attempt;
+  if (cursor === null) {
+    return undefined;
+  }
+  const join = checkpoint.position.stepId === REVIEW_ROUND_GROUP ? undefined : checkpoint.joins?.[cursor];
+  const joinStart = checkpoint.attempts[cursor]?.startedAt;
+  const staged = (attempt: string): boolean => checkpoint.hook_results?.[attempt] !== undefined;
+  const candidates = [cursor, ...Object.values(join?.childAttempts ?? {})];
+  for (const attempt of candidates) {
+    const record = checkpoint.attempts[attempt];
+    if (record === undefined) {
+      continue;
+    }
+    const handler = stepHandler(workflow, record.stepId) ?? '';
+    const atCursor = attempt === cursor;
+    if (record.disposition === 'active' && staged(attempt)) {
+      return { stepId: record.stepId, attempt, handler, kind: 'held' };
+    }
+    if (!rerunsHook(handler)) {
+      continue;
+    }
+    if (atCursor && record.disposition === 'interrupted' && staged(attempt)) {
+      return { stepId: record.stepId, attempt, handler, kind: 'half_replaced' };
+    }
+    const earlier = Object.entries(checkpoint.attempts).some(([id, each]) => id !== attempt && each.stepId === record.stepId && each.disposition === 'interrupted' && staged(id)
+      && (atCursor || (joinStart !== undefined && each.startedAt >= joinStart)));
+    if (record.disposition === 'active' && record.resultRef === undefined && record.adapterAttempt === undefined && !staged(attempt) && earlier) {
+      return { stepId: record.stepId, attempt, handler, kind: 'replaced' };
+    }
+  }
+  return undefined;
+}
+
+// Refuses, before any change, every message at an after hook's hold of a step that cannot run again
+// (heldHook's held position of any handler but tests, e2e and the MR text) on a job at a guarded stop
+// whose checkpoint is verified and the run's own; anything else passes. Recovery data that does not
+// verify proves no hold.
+export async function refuseHeldHook(ports: WorkflowPorts, job: Job): Promise<void> {
+  if (!atGuardedStop(job) || job.workflow_superseded !== undefined) {
+    return;
+  }
+  let recovery;
+  try {
+    recovery = await validateRecovery(ports, job);
+  } catch (error) {
+    if (error instanceof FactoryError && error.code === RECOVERY_INVALID) {
+      return;
+    }
+    throw error;
+  }
+  const { snapshot, checkpoint } = recovery;
+  const held = checkpoint === undefined || checkpoint.superseded !== undefined ? undefined : heldHook(checkpoint, snapshot.payload.workflow);
+  if (held !== undefined && !rerunsHook(held.handler)) {
+    throw heldHookRefusal();
+  }
+}
+
 // The guarded Retry in the runner (the file's header): job, as the runner read it under its lock;
 // prepare, MR preparation run again (a builtin's stop). Only under the job's lock.
 export async function guardedRetry(ports: GuardedRetryPorts, job: Job, prepare: () => Promise<Prepared>): Promise<Prepared> {
@@ -130,6 +215,18 @@ export async function guardedRetry(ports: GuardedRetryPorts, job: Job, prepare: 
     const now = await ports.store.job(job.workspace, job.ticket);
     return { state: now.state, iteration: now.iteration, branch: now.branch };
   }
+  // An after hook's hold (the file's header): a check fresh, the MR text's turn again, in a new attempt
+  // (none for a replaced one, whose new attempt is begun); any other step refused. A replaced position
+  // gives way to its check's own typed stop since (heldCheck naming it): that stop's route below.
+  const hook = owned ? heldHook(checkpoint!, workflow) : undefined;
+  const rerun = hook?.handler;
+  if (rerun !== undefined && !rerunsHook(rerun)) {
+    throw heldHookRefusal();
+  }
+  if (hook !== undefined && rerun !== undefined && !(hook.kind === 'replaced' && (await heldCheck(ports, job)) === rerun)) {
+    await freshAttempt(store, checkpoint, workflow, hook.kind === 'replaced' ? undefined : hook);
+    return replayFrom(ports, job, rerun === 'mr_text' ? undefined : rerun);
+  }
   const check = await heldCheck(ports, job);
   const held = !owned || check === undefined ? undefined : heldPosition(checkpoint!, workflow, check);
   // A cancelled run that changed a protected file left no record: MR preparation's unsettled checks run again.
@@ -146,16 +243,21 @@ export async function guardedRetry(ports: GuardedRetryPorts, job: Job, prepare: 
 // prelaunch position has no attempt to replace (the dispatch begins one). The evidence check's attempt
 // its gate completed with the stop (stoppedEvidence) is left as it is: the cursor goes back to the
 // step's prelaunch position, as a retry decision puts it, and a new attempt of it begins there, which
-// the MR text step's gate runs the check in again.
+// the MR text step's gate runs the check in again. An after hook's held attempt is replaced the same
+// way, with no usage (the gate settles none for the steps a Retry runs again: tests, e2e, the MR text);
+// the cursor's attempt a Retry interrupted before it stopped (half replaced) only gets its new attempt.
 async function freshAttempt(store: Awaited<ReturnType<typeof validateRecovery>>['store'], checkpoint: WorkflowCheckpointV1 | undefined, workflow: EffectiveWorkflow, held: { stepId: string; attempt: string | null } | undefined): Promise<void> {
   if (held === undefined || held.attempt === null) {
     return;
   }
   const at = new Date().toISOString();
   const group = checkpoint!.position.attempt;
+  const disposition = checkpoint!.attempts[held.attempt]?.disposition;
   if (group !== null && held.attempt !== group) {
     await store.replaceChild(group, held.stepId, at, {}, usageKeysOf(workflow, held.stepId));
-  } else if (checkpoint!.attempts[held.attempt]?.disposition === 'completed') {
+  } else if (disposition === 'interrupted') {
+    await store.beginAttempt(positionOf(checkpoint!), at, usageKeysOf(workflow, held.stepId));
+  } else if (disposition === 'completed') {
     const reopened = await store.amend((next) => {
       next.position = { stepId: held.stepId, attempt: null };
       return true;

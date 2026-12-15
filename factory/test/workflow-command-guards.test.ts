@@ -299,14 +299,20 @@ test('guardMounts: the scratch as /tmp first; the worktree\'s protected folders 
   }
 });
 
-test('runGuardedHook: /bin/sh with the verified script and its stdin, raw output buffers on exit; changed script bytes stop it; a cancellation before the start runs nothing', async () => {
+test('runGuardedHook: /bin/sh with the verified script and its stdin, raw output buffers on exit; script bytes its own check rejects run nothing (rejected, never a typed stop); a cancellation before the start runs nothing', async () => {
   const f = await fixture();
   const script = Buffer.from('cat; echo done >&2; exit 4\n');
   const digest = createHash('sha256').update(script).digest('hex');
   const hook = { script, scriptSha256: digest, stdin: Buffer.from('{"a":1}'), cwd: f.worktree, hidden: [], timeoutMs: 30_000, signal: new AbortController().signal };
   const ran = await runGuardedHook(f.launch, hook);
   assert.deepEqual(ran.kind === 'exited' ? [ran.exit_code, ran.timed_out, ran.stdout.toString(), ran.stderr.toString()] : ran, [4, false, '{"a":1}', 'done\n']);
-  assert.deepEqual(await runGuardedHook(f.launch, { ...hook, scriptSha256: 'e'.repeat(64) }), { kind: 'stopped', code: 'sandbox_integrity_changed', message: 'The hook changed a protected file, or its script is not the registered one.' });
+  // Another digest: script_changed; bytes that hold a NUL, or are not UTF-8, under their own digest: script_invalid.
+  await rm(f.marker, { force: true });
+  assert.deepEqual(await runGuardedHook(f.launch, { ...hook, scriptSha256: 'e'.repeat(64) }), { kind: 'rejected', reason: 'script_changed' });
+  for (const bytes of [Buffer.from('echo a\0b\n'), Buffer.from([0x65, 0x63, 0x68, 0x6f, 0x20, 0xff, 0x0a])]) {
+    assert.deepEqual(await runGuardedHook(f.launch, { ...hook, script: bytes, scriptSha256: createHash('sha256').update(bytes).digest('hex') }), { kind: 'rejected', reason: 'script_invalid' });
+  }
+  assert.equal(existsSync(f.marker), false, 'no sandbox started for a rejected script');
   const aborted = new AbortController();
   aborted.abort();
   const before = existsSync(f.marker);
@@ -316,7 +322,8 @@ test('runGuardedHook: /bin/sh with the verified script and its stdin, raw output
   assert.deepEqual(refused.kind === 'stopped' ? [refused.code, refused.message, refused.refusal?.reason] : refused, ['sandbox_unavailable', 'The workflow command sandbox could not start.', 'credentials_pending']);
   const touching = Buffer.from('echo x > .claude/settings.json\n');
   const touched = await runGuardedHook(f.launch, { ...hook, script: touching, scriptSha256: createHash('sha256').update(touching).digest('hex') });
-  assert.equal(touched.kind === 'stopped' ? touched.code : touched.kind, 'sandbox_integrity_changed');
+  // A changed protected path is still the typed stop, with its words.
+  assert.deepEqual(touched.kind === 'stopped' ? [touched.code, touched.message] : touched.kind, ['sandbox_integrity_changed', 'The hook changed a protected file.']);
   assert.deepEqual(await readdir(f.tmpRoot), []);
 });
 

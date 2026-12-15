@@ -155,20 +155,30 @@ export async function roundReviewers(jobs: JobStore, job: Job, checkpoint: Workf
 // active one interrupted with what its own record measured (the held one's run included), a completed
 // one kept as it ended; the join's completions cleared, so the rerun's results alone decide. Once the
 // hold is published (its refusal names the attempts as they were). Only under the operation lock.
-export async function rerunRound(ports: WorkflowPorts, job: Job, group: string): Promise<WorkflowCheckpointV1> {
+// since: the hold's time (agent-holds.ts's heldAt), for the rerun's own call (rerunHeldRound), which
+// finishes what a stop cut short: only a child whose attempt began before since is replaced (one
+// replaced at the hold already keeps its attempt and is charged once); the completions are cleared
+// only in a call that replaced a child, and a call that replaces none writes nothing. Without since
+// (the hold's own call, #halted) every child is replaced.
+export async function rerunRound(ports: WorkflowPorts, job: Job, group: string, since?: string): Promise<WorkflowCheckpointV1> {
   const at = new Date().toISOString();
   const store = await checkpointStore(ports, job);
   const workflow = (await store.snapshot())!.payload.workflow;
   const start = (await store.load())!;
-  for (const [childId, attempt] of Object.entries(start.joins![group]!.childAttempts)) {
-    if (start.attempts[attempt]?.disposition === 'active') {
-      await store.replaceChild(group, childId, at, (await reviewer(ports.store.jobs, job, childId)).usage, usageKeysOf(workflow, childId));
-    }
+  const stale = (checkpoint: WorkflowCheckpointV1, attempt: string): boolean => since === undefined || (checkpoint.attempts[attempt]?.startedAt ?? since) < since;
+  const toReplace = (checkpoint: WorkflowCheckpointV1, disposition: 'active' | 'completed'): Array<[string, string]> => Object.entries(activeJoin(checkpoint, group).childAttempts)
+    .filter(([, attempt]) => checkpoint.attempts[attempt]?.disposition === disposition && stale(checkpoint, attempt));
+  const active = toReplace(start, 'active');
+  if (since !== undefined && active.length === 0 && toReplace(start, 'completed').length === 0) {
+    return start;
+  }
+  for (const [childId] of active) {
+    await store.replaceChild(group, childId, at, (await reviewer(ports.store.jobs, job, childId)).usage, usageKeysOf(workflow, childId));
   }
   return store.amend((next) => {
     const join = activeJoin(next, group);
     for (const [childId, attempt] of Object.entries(join.childAttempts)) {
-      if (next.attempts[attempt]?.disposition === 'completed') {
+      if (next.attempts[attempt]?.disposition === 'completed' && stale(next, attempt)) {
         const id = freshAttempt(next, at);
         next.attempts[id] = { stepId: childId, startedAt: at, usageKeys: [...new Set(usageKeysOf(workflow, childId))], disposition: 'active', artifacts: [] };
         join.childAttempts = { ...join.childAttempts, [childId]: id };

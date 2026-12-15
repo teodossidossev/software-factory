@@ -494,6 +494,11 @@ export class WorkflowRecovery implements WorkflowSide {
       // declared command is evaluated and before a missed one pins the run: a refused command changes nothing. The Retry at the
       // quality floor's stop is routed by floorRetry below, or refused: never the classic Retry, which pins the run.
       this.#guard(current, request);
+      // A message at an after hook's hold of a step that cannot run again is refused before any Say transition is
+      // evaluated, staged or applied, and before a missed Say pins the run (workflow-guarded-retry.ts's refuseHeldHook).
+      if (kind === 'say') {
+        await (await import('./workflow-guarded-retry.js')).refuseHeldHook(this.#ports, current);
+      }
       await this.#checkUnavailableAccept(current, kind);
       const floor = floorRetryAsked(current, kind, declared && checkpoint !== undefined);
       if (!declared || checkpoint === undefined) {

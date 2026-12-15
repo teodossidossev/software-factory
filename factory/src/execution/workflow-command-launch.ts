@@ -486,25 +486,31 @@ export interface GuardedHook {
 }
 
 // How a hook ended, once its sandbox and scratch are gone: its exit (code, timeout, its raw output),
-// its cancellation (the output so far), an output over its bound (the stream, nothing kept), or a
-// typed stop with its message.
+// its cancellation (the output so far), an output over its bound (the stream, nothing kept), a
+// script its own check rejected before any sandbox (script_changed: its SHA-256 is not the
+// registered one; script_invalid: its bytes are not UTF-8 or hold a NUL; a hook failure, never a
+// hold), or a typed stop of its sandbox with its message.
 export type GuardedHookResult =
   | { kind: 'exited'; exit_code: number | null; timed_out: boolean; stdout: Buffer; stderr: Buffer }
   | { kind: 'cancelled'; stdout: Buffer; stderr: Buffer }
   | { kind: 'overflow'; stream: 'stdout' | 'stderr' }
+  | { kind: 'rejected'; reason: 'script_changed' | 'script_invalid' }
   | { kind: 'stopped'; code: 'sandbox_unavailable' | 'sandbox_integrity_changed'; message: string; refusal?: CommandRefusal };
 
 // The words of a hook's typed stops: a refusal's are the command sandbox's (stops.ts).
 export const HOOK_SANDBOX_MESSAGE = WORKFLOW_COMMAND_SANDBOX_STOP;
-export const HOOK_CHANGED_MESSAGE = 'The hook changed a protected file, or its script is not the registered one.';
+export const HOOK_CHANGED_MESSAGE = 'The hook changed a protected file.';
 
 // Runs one hook (the file's header): /bin/sh with the verified script, its stdin, the worktree
 // read-only, the exact testEnvironment, the limit and the signal. Never throws.
 export async function runGuardedHook(launch: WorkflowCommandLaunch, hook: GuardedHook): Promise<GuardedHookResult> {
   const refuse = (reason: CommandRefusalReason): GuardedHookResult => ({ kind: 'stopped', code: 'sandbox_unavailable', message: HOOK_SANDBOX_MESSAGE, refusal: commandRefusal(launch, reason) });
   const text = hook.script.toString('utf8');
-  if (createHash('sha256').update(hook.script).digest('hex') !== hook.scriptSha256 || !Buffer.from(text, 'utf8').equals(hook.script) || text.includes('\0')) {
-    return { kind: 'stopped', code: 'sandbox_integrity_changed', message: HOOK_CHANGED_MESSAGE };
+  if (createHash('sha256').update(hook.script).digest('hex') !== hook.scriptSha256) {
+    return { kind: 'rejected', reason: 'script_changed' };
+  }
+  if (!Buffer.from(text, 'utf8').equals(hook.script) || text.includes('\0')) {
+    return { kind: 'rejected', reason: 'script_invalid' };
   }
   const stdout: Buffer[] = [];
   const stderr: Buffer[] = [];

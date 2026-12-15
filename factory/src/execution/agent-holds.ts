@@ -54,6 +54,8 @@ import { hookStopError } from './workflow-hook-holds.js';
 import { HOOK_HELD } from './workflow-hooks.js';
 import { REVIEW_ROUND_CHILDREN, REVIEW_ROUND_GROUP } from '../workflow-review-input.js';
 import { atGuardedStop, guardedHold } from './workflow-guarded-decisions.js';
+import { rerunRound } from './workflow-dispatch-hooks.js';
+import { refuseHeldHook } from './workflow-guarded-retry.js';
 
 export { WORKFLOW_SANDBOX_STOP };
 
@@ -268,9 +270,23 @@ async function reviewerHookHold(ports: WorkflowPorts, job: Job): Promise<boolean
 // record of the iteration removed first as sf review's retry does; at an after hook's guarded stop the
 // gate's record too, since every reviewer then reviews anew (its attempt begun anew: workflow-dispatch-hooks.ts's
 // rerunRound); undefined for any other job or message (the Implementer's turn takes it). Only under the job's lock.
+// At the after hook's stop the round's rerun first finishes what the hold began (rerunRound since the
+// hold's time, heldAt: a stop between the hold and its last write left reviewers on attempts begun
+// before it, whose results the rerun must not bind to), before the records rerunRound reads the usage
+// of are removed. Any other message, and Go on at any other hold, is refused at an after hook's hold
+// of a step that cannot run again (workflow-guarded-retry.ts's refuseHeldHook), before any change.
 export async function rerunHeldRound(ports: WorkflowPorts, startReview: (job: Job) => Promise<void>, job: Job, message: string): Promise<{ state: JobState; queued: boolean } | undefined> {
   if (!(await heldRoundGoOn(ports, job, message))) {
+    await refuseHeldHook(ports, job);
     return undefined;
+  }
+  if (atGuardedStop(job)) {
+    const since = await heldAt(ports.store.jobs, job);
+    const group = (await validateRecovery(ports, job)).checkpoint?.position.attempt ?? null;
+    if (since === undefined || group === null) {
+      throw new FactoryError('invalid_state', 'The review round\'s hold has no recorded time or round to run again; restart or abort the job.');
+    }
+    await rerunRound(ports, job, group, since);
   }
   await ports.store.jobs.removeReview(job.workspace, job.ticket, job.iteration);
   await (atGuardedStop(job) ? ports.store.jobs.removeGate(job.workspace, job.ticket, job.iteration) : undefined);
@@ -293,6 +309,18 @@ export async function heldPreparation(jobs: Pick<JobStore, 'eventsPath'>, job: J
 // sandbox_unavailable without a state change) was published as decision_requested with the sandbox
 // words first: that publication counts too.
 export async function heldFrom(jobs: Pick<JobStore, 'eventsPath'>, job: Pick<Job, 'workspace' | 'ticket' | 'error'>): Promise<JobState | undefined> {
+  return (await holdChange(jobs, job))?.from;
+}
+
+// The time of the job's latest hold of its code: the ts of the state change heldFrom reads (the last
+// one in events.jsonl into needs_human with that code); undefined when the log holds none, cannot be
+// read, or that line carries no ts.
+export async function heldAt(jobs: Pick<JobStore, 'eventsPath'>, job: Pick<Job, 'workspace' | 'ticket' | 'error'>): Promise<string | undefined> {
+  return (await holdChange(jobs, job))?.ts;
+}
+
+// The state change of the job's latest hold of its code (heldFrom's search): its from and its ts.
+async function holdChange(jobs: Pick<JobStore, 'eventsPath'>, job: Pick<Job, 'workspace' | 'ticket' | 'error'>): Promise<{ from: JobState | undefined; ts: string | undefined } | undefined> {
   const code = job.error?.code;
   const text = code === undefined ? '' : await readFile(jobs.eventsPath(job.workspace, job.ticket), 'utf8').catch(() => '');
   const requested = workflowSandboxStop(job.error);
@@ -305,9 +333,10 @@ export async function heldFrom(jobs: Pick<JobStore, 'eventsPath'>, job: Pick<Job
       continue;
     }
     try {
-      const state = (JSON.parse(line) as { state?: { from?: JobState | null; to?: string; error?: { code?: string; message?: string } } }).state;
+      const event = JSON.parse(line) as { ts?: unknown; state?: { from?: JobState | null; to?: string; error?: { code?: string; message?: string } } };
+      const { state } = event;
       if (state?.to === 'needs_human' && matches(state.error)) {
-        return state.from ?? undefined;
+        return { from: state.from ?? undefined, ts: typeof event.ts === 'string' ? event.ts : undefined };
       }
     } catch { // a torn line is no state change: the search goes on
       continue;

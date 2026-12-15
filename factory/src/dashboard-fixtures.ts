@@ -119,7 +119,7 @@ export const SHARED: readonly string[] = ['#board', '#workflow', '#goals', '#sta
 const MR_PAGES = [`${J}/mr`, `${L}/mr`, ARCHIVED_PAGE];
 export const WEB_PAGES: Readonly<Record<string, readonly string[]>> = {
   'board.ts': ['#board'], 'board-cards.ts': ['#board', '#home'], 'coordinator.ts': ['#board'], 'home.ts': ['#board', '#home'],
-  'workflow-view.ts': ['#workflow'], 'workflow-graph.ts': ['#workflow'], 'workflow-planning.ts': ['#workflow'], 'workflow-editor.ts': ['#workflow'],
+  'workflow-view.ts': ['#workflow'], 'workflow-graph.ts': ['#workflow'], 'workflow-planning.ts': ['#workflow'], 'workflow-stops.ts': ['#workflow'], 'workflow-editor.ts': ['#workflow'],
   'goals.ts': ['#goals'],
   'reports.ts': ['#digest', '#stats'], 'digest-brief.ts': ['#digest', '#settings'], 'digest-cards.ts': ['#digest'],
   'setup.ts': ['#new-ticket', '#settings'],

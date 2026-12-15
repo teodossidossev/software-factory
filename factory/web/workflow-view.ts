@@ -6,9 +6,10 @@
 // does what", whose chips highlight an actor's rows, and Show step IDs; at the top right the
 // workspace, Edit and Show YAML. Beside the rail a sticky panel: "Where you act", links to the
 // user's own steps, until a step is selected, then that step's details in order: what it does with
-// its actor, when it runs, its settings with their current values and sources, its routes in words,
-// what the workspace overlay may change on it, whether it is the template's or an inserted step, and
-// its ID only with Show step IDs. Close (and Escape, routing.js) goes back to "Where you act" and
+// its actor, when it runs, its settings with their current values and sources, a planning stage's
+// routes in words or a job step's "By itself", "When it stops for you" and "Your answers"
+// (workflow-stops.js), what the workspace overlay may change on it, whether it is the template's or
+// an inserted step, and its ID only with Show step IDs. Close (and Escape, routing.js) goes back to "Where you act" and
 // puts the focus on the step's name. The YAML pane numbers the read-only definition, the selected
 // step's lines marked and, when the selection changes or the pane opens, scrolled into view. The
 // arrows, Home and End move the focus and the selection between the steps' names.
@@ -315,22 +316,28 @@ function wfStageSettings(shown: WfShown, stage: WorkflowViewPlanningStage): Arra
   return rows;
 }
 
-const WF_STATUS: Readonly<Record<WorkflowViewTransition['status'], string>> = { pass: 'on pass', findings: 'on findings', fail: 'on failure', needs_human: 'when it needs you' };
 const wfLower = (text: string): string => `${text.charAt(0).toLowerCase()}${text.slice(1)}`;
 
-// The routes of a job step in words: every transition leaving or entering it or a group around it,
-// "<source>, <status>: <where to>", where to in the rail's words (wpRouteOf).
-function wfStepRoutes(shown: WfShown, step: WorkflowViewStep, groups: readonly WorkflowViewGroup[]): string[] {
-  const own = new Set([step.id, ...groups.map((group) => group.id)]);
-  const { rows, anchors } = wpJobRows(shown);
-  return shown.transitions.filter((edge) => own.has(edge.from) || own.has(edge.to)).flatMap((edge) => {
-    const route = wpRouteOf(shown, rows, anchors, edge);
-    if (route === undefined) {
-      return [];
-    }
-    const when = edge.when === null ? '' : ` and ${edge.when}`;
-    return [`${wpNodeName(shown, edge.from, rows)}, ${WF_STATUS[edge.status]}${when}: ${wfLower(route.label)}.`];
-  });
+// A list of lines, one item each.
+function wfLines(className: string, lines: readonly string[]): HTMLElement {
+  const list = el('ul', className);
+  list.append(...lines.map((line) => el('li', '', line)));
+  return list;
+}
+
+// A job step's routes and stops (workflow-stops.js), each part only when it has something: what
+// happens by itself, when it stops for the user and the user's answers there, for the step and the
+// groups around it.
+function wfStepStops(shown: WfShown, step: WorkflowViewStep, groups: readonly WorkflowViewGroup[]): HTMLElement[] {
+  const nodes = new Set([step.id, ...groups.map((group) => group.id)]);
+  const itself = wpByItself(shown, nodes);
+  const reasons = wpStopReasons(shown, nodes);
+  const answers = wpYourAnswers(shown, nodes);
+  return [
+    ...(itself.length === 0 ? [] : [wfPart('By itself', wfLines('wf-routes', itself))]),
+    ...(reasons.length === 0 ? [] : [wfPart('When it stops for you', wfLines('wf-reasons', reasons))]),
+    ...(answers.length === 0 ? [] : [wfPart('Your answers', wfList(answers, 'wf-dl wf-answers'))]),
+  ];
 }
 
 // A planning stage's routes in words: its loop and the loops back to it.
@@ -352,8 +359,8 @@ function wfPart(title: string, ...content: HTMLElement[]): HTMLElement {
   return part;
 }
 
-function wfList(rows: ReadonlyArray<[string, string]>): HTMLElement {
-  const list = el('dl', 'wf-dl');
+function wfList(rows: ReadonlyArray<[string, string]>, className = 'wf-dl'): HTMLElement {
+  const list = el('dl', className);
   for (const [name, value] of rows) {
     list.append(el('dt', '', name), el('dd', '', value));
   }
@@ -361,7 +368,8 @@ function wfList(rows: ReadonlyArray<[string, string]>): HTMLElement {
 }
 
 // The details of what is selected, in order: what it does with its actor, when it runs, its
-// settings, its routes, what the overlay may change, its origin and, with Show step IDs, its ID.
+// settings, a planning stage's routes or a job step's routes and stops (wfStepStops), what the
+// overlay may change, its origin and, with Show step IDs, its ID.
 function wfDetails(shown: WfShown, found: WfFound): HTMLElement[] {
   const stage = found.kind === 'stage' ? found.stage : null;
   const step = found.kind === 'step' ? found.step : null;
@@ -381,11 +389,12 @@ function wfDetails(shown: WfShown, found: WfFound): HTMLElement[] {
   const parts: HTMLElement[] = [purpose, el('p', 'wf-when', `Runs ${wfLower(when)}.`)];
   const settings = step === null ? wfStageSettings(shown, stage!) : wfStepSettings(shown, step);
   parts.push(wfPart('Settings', settings.length === 0 ? el('p', 'muted fs12', 'It has no settings of its own.') : wfList(settings)));
-  const routes = step === null ? wfStageRoutes(shown, stage!) : wfStepRoutes(shown, step, found.kind === 'step' ? found.groups : []);
+  const routes = step === null ? wfStageRoutes(shown, stage!) : [];
   if (routes.length > 0) {
-    const list = el('ul', 'wf-routes');
-    list.append(...routes.map((route) => el('li', '', route)));
-    parts.push(wfPart('Routes', list));
+    parts.push(wfPart('Routes', wfLines('wf-routes', routes)));
+  }
+  if (step !== null) {
+    parts.push(...wfStepStops(shown, step, groups));
   }
   const paths = step === null ? stage!.overlay_paths : step.overlay_paths;
   const overlay = paths.length === 0 ? [el('p', 'muted fs12', 'Nothing: the planning is the template\'s.')] : [el('p', 'fs12', WF_OVERLAY_RULE), (() => {
@@ -416,12 +425,13 @@ function wfWhereYouAct(shown: WfShown): HTMLElement[] {
   const links: Array<{ key: string; name: string; when: string }> = [];
   for (const row of shown.planning === null ? [] : wpPlanningRows(shown.planning)) {
     const stage = shown.planning!.stages.find((item) => item.id === row.id)!;
-    if (row.key !== null && (stage.user || row.subs.some((sub) => sub.stage.user))) {
+    if (row.key !== null && (stage.user || row.subs.some((sub) => 'stage' in sub && sub.stage.user))) {
       links.push({ key: row.key, name: row.name, when: row.when });
     }
   }
   for (const row of wpJobRows(shown).rows) {
-    for (const [key, actor, name, when] of row.key !== null ? [[row.key, row.actors[0], row.name, row.when] as const] : row.cards.map((card) => [card.key, card.actor, card.name, card.when] as const)) {
+    const subs = row.subs.flatMap((sub) => ('step' in sub ? [[sub.key, wpStepActor(sub.step), wpStepWords(sub.step).name, wpStepWords(sub.step).when] as const] : []));
+    for (const [key, actor, name, when] of row.key !== null ? [[row.key, row.actors[0], row.name, row.when] as const, ...subs] : row.cards.map((card) => [card.key, card.actor, card.name, card.when] as const)) {
       if (actor?.token === 'you') {
         links.push({ key, name, when });
       }

@@ -26,7 +26,7 @@ import { DEFAULT_QUEUE_MIN_DISK_GB, DEFAULT_QUEUE_MIN_MEMORY_GB, defaultQueueMax
 import { sourcedRevisionPolicy } from './plan-revision-settings.js';
 import { configDir, loadRegistry, WORKSPACE_NAME_PATTERN, type WorkspaceEntry } from './registry.js';
 import { type LoadedWorkflow, loadWorkflow, WorkflowError } from './workflow.js';
-import { isBackward, place } from './workflow-graph.js';
+import { isBackward, isCommandTransition, place } from './workflow-graph.js';
 import {
   APPROVAL_POLICY_FIELDS, APPROVAL_STAGE, type Cap, type CapSetting, DEFAULT_APPROVAL_MODE, DEFAULT_PLANNING_SOURCE, type EffectivePlanningStage, type FLOORS, isGroup, type Limits, type Node, PATCH_FIELDS,
   PLAN_REVISION_POLICY_FIELDS, PLAN_REVISION_STAGE, type PlanRevisionPatch, type Planning, type Predicate, REQUEST_POLICY_FIELDS, REQUEST_STAGE, type Status, type Step, TASK_CHECK_POLICY_FIELDS,
@@ -89,7 +89,9 @@ export type WorkflowViewNode = WorkflowViewGroup | WorkflowViewStep;
 // An explicit transition: direction is backward when its destination's entry is not after its
 // source's exit (isBackward), self when it goes from a node onto itself; when: in words; cap as
 // declared, resolved_cap its number (a setting's as sf serve's Config resolves it, as the
-// workflow engine's edgeCapSettings does; null without a cap).
+// workflow engine's edgeCapSettings does; null without a cap). answer and stop: the user's answer
+// and the stop it answers at, each from the one fact of its kind the when requires true (answerOf);
+// command: whether it is a command edge (isCommandTransition), with or without a known answer.
 export type WorkflowViewTransition = {
   id: string;
   from: string;
@@ -99,6 +101,9 @@ export type WorkflowViewTransition = {
   cap: number | { setting: CapSetting } | null;
   resolved_cap: number | null;
   direction: 'forward' | 'backward' | 'self';
+  answer: 'accept' | 'say' | 'retry' | 'simplify' | null;
+  stop: string | null;
+  command: boolean;
 };
 
 // A setting a workflow references, as it holds for the workspace (settingOf): its name, its value
@@ -390,6 +395,36 @@ function resolvedCap(value: Cap | null | undefined, config: WorkflowViewConfig):
   return value.setting === 'SF_MAX_ITERATIONS' ? config.maxIterations : config.gateMaxRounds;
 }
 
+// The facts a condition requires true: a fact's own when it equals true, every one an all's parts
+// require, those each part of an any requires; none from a result or a not.
+function requiredFacts(predicate: Predicate): string[] {
+  if ('fact' in predicate) {
+    return predicate.equals === true ? [predicate.fact] : [];
+  }
+  if ('all' in predicate) {
+    return predicate.all.flatMap(requiredFacts);
+  }
+  if (!('any' in predicate) || predicate.any.length === 0) {
+    return [];
+  }
+  const [first, ...rest] = predicate.any.map(requiredFacts);
+  return first!.filter((fact) => rest.every((part) => part.includes(fact)));
+}
+
+// The user's answers by their command fact, and the stops an answer is recognized at.
+const ANSWERS: Readonly<Record<string, NonNullable<WorkflowViewTransition['answer']>>> = { command_accept: 'accept', command_say: 'say', command_retry: 'retry', command_simplify: 'simplify' };
+const STOP_CODES: ReadonlySet<string> = new Set(['escalated', 'gate_rounds', 'gate_budget', 'gate_failed', 'review_churn', 'review_disputed', 'iteration_limit', 'simplify_offered',
+  'tests_failed', 'e2e_failed', 'tests_unavailable', 'e2e_unavailable']);
+
+// A transition's answer and stop, each the one recognized fact of its kind its when requires true
+// (null without one, or with two different ones).
+function answerOf(when: Predicate | undefined): Pick<WorkflowViewTransition, 'answer' | 'stop'> {
+  const facts = new Set(when === undefined ? [] : requiredFacts(when));
+  const answers = [...facts].filter((fact) => Object.hasOwn(ANSWERS, fact));
+  const stops = [...facts].filter((fact) => STOP_CODES.has(fact));
+  return { answer: answers.length === 1 ? ANSWERS[answers[0]!]! : null, stop: stops.length === 1 ? stops[0]! : null };
+}
+
 function transitionsOf(workflow: Template, config: WorkflowViewConfig): WorkflowViewTransition[] {
   const placed = new Map(place(workflow.flow).map((entry) => [entry.node.id, entry]));
   return (workflow.transitions ?? []).map((edge): WorkflowViewTransition => {
@@ -398,7 +433,7 @@ function transitionsOf(workflow: Template, config: WorkflowViewConfig): Workflow
     const direction = edge.from.node === edge.to ? 'self' : from !== undefined && to !== undefined && isBackward(from, to) ? 'backward' : 'forward';
     return {
       id: edge.id, from: edge.from.node, status: edge.from.status, to: edge.to, when: edge.when === undefined ? null : conditionText(edge.when), cap: capCopy(edge.cap),
-      resolved_cap: resolvedCap(edge.cap, config), direction,
+      resolved_cap: resolvedCap(edge.cap, config), direction, ...answerOf(edge.when), command: isCommandTransition(edge),
     };
   });
 }

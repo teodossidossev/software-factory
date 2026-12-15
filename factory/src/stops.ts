@@ -112,6 +112,15 @@ export const STOPS = {
   // A skill pinned to a workflow job is missing or corrupt (src/execution/workflow-skill-launch.ts):
   // no Go on, no Retry (every routed command is refused); Restart takes the current selection.
   skill_unavailable: row('error', [RESTART, ABORT]),
+  // A guarded workflow command or builtin (src/execution/workflow-command-launch.ts,
+  // workflow-builtin-guards.ts) that could not start, changed a protected file, could not be executed
+  // or lacked its capability: Retry runs the held step again, fresh (workflow-guarded-retry.ts), never
+  // the classic MR preparation's Retry. workflow_sandbox_unavailable is sandbox_unavailable with the
+  // command sandbox's message (canonicalStop), never stored.
+  workflow_sandbox_unavailable: row('error', [RETRY, ABORT]),
+  sandbox_integrity_changed: row('error', [RETRY, ABORT]),
+  command_unavailable: row('error', [RETRY, ABORT]),
+  builtin_unavailable: row('error', [RETRY, ABORT]),
   publish_failed: row('error', [GO_ON, ABORT]),
   mr_conflict: row('error', [action('say', 'Tell it how'), ABORT]),
   // A Bash call of the Implementer hung again after the factory sent the turn's instruction once more (src/tool-stall.ts).
@@ -135,11 +144,26 @@ const rowOf = (code: StopCode): StopRow => STOPS[code];
 
 const ALIASES: ReadonlyMap<string, StopCode> = new Map(STOP_CODES.flatMap((code) => rowOf(code).aliases.map((alias) => [alias, code] as const)));
 
+// The message of a guarded workflow command's sandbox refusal (sandbox_unavailable), and of a
+// builtin's capability refusal (builtin_unavailable).
+export const WORKFLOW_COMMAND_SANDBOX_STOP = 'The workflow command sandbox could not start.';
+export const WORKFLOW_BUILTIN_STOP = 'The workflow builtin lacks the required capability.';
+export const BUILTIN_UNAVAILABLE = 'builtin_unavailable';
+
+// The rows whose Retry is the guarded workflow Retry (src/execution/workflow-guarded-retry.ts): sf
+// retry's MR preparation never takes them (src/execution/errors.ts's MR_RETRY_CODES).
+export const GUARDED_RETRY_STOPS: readonly string[] = ['workflow_sandbox_unavailable', 'sandbox_integrity_changed', 'command_unavailable', 'builtin_unavailable'];
+
 // The row of a stored code: an alias resolves to its row; session_failed with the Claude usage
-// limit's message (usage-limit.ts, its first line) is usage_limit; an unknown code is other.
+// limit's message (usage-limit.ts, its first line) is usage_limit; sandbox_unavailable with the
+// workflow command sandbox's message is workflow_sandbox_unavailable (a workflow agent's keeps its
+// own row); an unknown code is other.
 export function canonicalStop(code: string | null | undefined, message: string | null | undefined, now: Date): StopCode {
   if (code === 'session_failed' && usageLimit(message ?? '', now, 'claude') !== undefined) {
     return 'usage_limit';
+  }
+  if (code === 'sandbox_unavailable' && message === WORKFLOW_COMMAND_SANDBOX_STOP) {
+    return 'workflow_sandbox_unavailable';
   }
   if (typeof code !== 'string') {
     return 'other';

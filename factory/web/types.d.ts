@@ -582,6 +582,9 @@ interface MrView {
   rules: { commit_types: string[]; max_header_chars: number; required_headings: string[]; manual_claim: { source: string; flags: string } };
   commit: { title: string; body: string } | null;
   commit_differs: boolean;
+  // The full OID of the commit a push as it is, or a handed-over branch's push, would send (the branch's tip, or the
+  // handed-over source), resolved as the push resolves it; null when it cannot be read. A plain push sends the prepared commit.
+  push_commit: string | null;
   // The factory's notes for the user (src/mr-notes.ts mrNotes): Markdown, '' without any; never part of the MR text.
   notes: string;
 }

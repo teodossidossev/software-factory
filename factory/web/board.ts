@@ -64,11 +64,13 @@ const mrOff = (job: JobRow): string => (job.mr_host === null || typeof job.mr_ho
 
 // The iteration a job shows, numbered from 1, the same on its card and on its page: the one under
 // way while the Implementer works on it (starting, working, paused in its turn, stopped by its
-// session), else the last one published; never 0.
+// session), else the last one published; never 0. A workflow command's sandbox refusal
+// (sandbox_unavailable, whose stop_code is workflow_sandbox_unavailable) stopped no session: it
+// shows the published iteration.
 const SESSION_CODES: readonly string[] = ['serve_restarted', 'session_failed', 'turn_failed', 'max_turns', 'sandbox_unavailable', 'permission_mode_mismatch', 'publish_failed', 'tool_stalled'];
 function shownIteration(job: JobRow): number {
   const underWay = job.state === 'starting' || job.state === 'working' || (job.availability?.resume === '' && job.paused?.step === 'turn')
-    || (job.state === 'needs_human' && SESSION_CODES.includes(job.error?.code ?? ''));
+    || (job.state === 'needs_human' && SESSION_CODES.includes(job.error?.code ?? '') && job.stop_code !== 'workflow_sandbox_unavailable');
   return Math.max(1, underWay ? job.iteration + 1 : job.iteration);
 }
 

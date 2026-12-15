@@ -46,7 +46,8 @@ const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout
 // takes, the one fake call it makes (fakeActions' or fakeQueue's), what the pages get again, the
 // socket command it mirrors and whether it needs the ticket on the remote port.
 const ROUTES: Record<RouteName, { body: unknown; call: unknown[]; refresh?: PostRoute['refresh']; command?: string; confirm?: true }> = {
-  approve: { body: { as_is: true }, call: ['approve', 'app', 'T-1'], command: 'approve', confirm: true },
+  // The push carries the run and the full commit the page showed (a workflow job pushes only with them).
+  approve: { body: { as_is: true, run: '2026-11-01T10:00:00.000Z', commit: 'a'.repeat(40) }, call: ['approve', 'app', 'T-1', { run: '2026-11-01T10:00:00.000Z', commit: 'a'.repeat(40) }], command: 'approve', confirm: true },
   abort: { body: { discard: true }, call: ['abort', 'app', 'T-1', true], command: 'abort' },
   say: { body: { message: 'hi' }, call: ['say', 'app', 'T-1', 'hi'], command: 'say' },
   // SF-313-2: sf quickfix.
@@ -59,7 +60,7 @@ const ROUTES: Record<RouteName, { body: unknown; call: unknown[]; refresh?: Post
   accept: { body: {}, call: ['acceptGate', 'app', 'T-1'], command: 'accept' },
   settle: { body: { id: 'R1', decision: 'fix', note: 'n' }, call: ['settle', 'app', 'T-1', 'R1', 'fix', 'n'], command: 'settle' },
   archive: { body: {}, call: ['archiveFinished', 'app', 'T-1'], refresh: 'jobs' },
-  'mr-create': { body: {}, call: ['createMergeRequest', 'app', 'T-1'], command: 'mr-create', confirm: true },
+  'mr-create': { body: { run: '2026-11-01T10:00:00.000Z', commit: 'b'.repeat(64) }, call: ['createMergeRequest', 'app', 'T-1', { run: '2026-11-01T10:00:00.000Z', commit: 'b'.repeat(64) }], command: 'mr-create', confirm: true },
   'mr-merge': { body: {}, call: ['mergeMergeRequest', 'app', 'T-1'], command: 'mr-merge', confirm: true },
   'mr-status': { body: {}, call: ['mergeRequestStatus', 'app', 'T-1'], refresh: 'job', command: 'mr-status' },
   pause: { body: {}, call: ['pause', 'app', 'T-1'], command: 'pause' },
@@ -262,6 +263,8 @@ test('dashboard actions: the exact Origin, application/json, a bounded UTF-8 JSO
       ['say', '{"message":["x"]}'], ['say', '{"message":"x","extra":1}'], ['say', '{"message":"x","discard":true}'],
       ['abort', '{"discard":"yes"}'], ['abort', '{"discard":null}'], ['abort', '{"discard":1}'], ['abort', '{"discard":true,"force":true}'], ['abort', '[]'],
       ['approve', '{"x":1}'], ['approve', '[]'], ['approve', 'null'], ['approve', '{"discard":true}'], ['approve', '{"__proto__":{}}'],
+      // A push's approval: a full commit OID (never a prefix) and a run.
+      ['approve', `{"run":"r","commit":"${'a'.repeat(12)}"}`], ['approve', '{"run":1,"commit":"x"}'], ['mr-create', `{"run":"","commit":"${'a'.repeat(40)}"}`], ['mr-create', `{"commit":"${'A'.repeat(40)}"}`],
     ];
     for (const [action, text] of bad) {
       const reply = await act(base, `api/jobs/app/T-1/${action}`, undefined, { body: text });

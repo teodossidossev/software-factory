@@ -34,6 +34,7 @@ import { place } from '../workflow-graph.js';
 import { type ArbiterGrant, carryingDecisions, type DecisionAnswer, type Resolved, stagedHooks } from './workflow-decisions.js';
 import type { WorkflowArbiter } from './workflow-arbiter.js';
 import { skillHeld, skillHeldRefusal } from './agent-holds.js';
+import { guardedRetryAt } from './workflow-guarded-retry.js';
 
 export type Engine = 'classic' | 'workflow';
 // Runs work with the job's run pinned to classic (kind) just before work's first change (Core's).
@@ -280,7 +281,10 @@ export class WorkflowDispatch implements RunnerWork {
     let answered: unknown;
     carryingDecisions.add(key);
     try {
-      if (arbiter) {
+      if (guardedRetryAt(current, { kind })) {
+        // A guarded stop's Retry (workflow-guarded-retry.ts): on the workflow, the user's or the arbiter's, never pinned.
+        answered = await this.#classic.apply({ kind });
+      } else if (arbiter) {
         const routed = await this.#workflow.command(current, { kind }, kind);
         if (routed.kind === 'fallback') {
           throw new FactoryError('invalid_state', 'The workflow declares no edge for the arbiter\'s answer at this stop: it is left to the user.');
@@ -342,7 +346,8 @@ export class WorkflowDispatch implements RunnerWork {
       await this.#workflow.checkSend(job);
     }
     const kind = commandOf(request);
-    if (kind === undefined) {
+    // A guarded stop's Retry (workflow-guarded-retry.ts) stays on the workflow: no command evaluated, no pin.
+    if (kind === undefined || guardedRetryAt(job, request)) {
       return this.#classic.apply(request);
     }
     const routed = await this.#workflow.command(job, request, kind, id);

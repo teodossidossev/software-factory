@@ -54,7 +54,7 @@ export interface ControlMr {
   checkRetryMr(job: Job): void;
   checkMove(job: Job): void;
   moveInRunner(workspaceName: string, ticket: string): Promise<{ state: JobState; iteration: number; branch: string }>;
-  prepareMr(job: Job, sensitive: string[], options?: { onAccepted?: () => Promise<void>; retry?: boolean; note?: DecisionNote }): Promise<{ state: JobState; iteration: number; branch: string }>;
+  prepareMr(job: Job, sensitive: string[], options?: import('./mr-guards.js').PrepareMrOptions): Promise<{ state: JobState; iteration: number; branch: string }>;
   retryMrInRunner(workspaceName: string, ticket: string): Promise<{ state: JobState; iteration: number; branch: string }>;
   settled(workspaceName: string, ticket: string): Promise<void>;
 }

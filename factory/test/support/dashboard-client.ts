@@ -187,8 +187,10 @@ export function openStream(url: URL): Promise<Stream> {
   });
 }
 
-export type Call = ['start', string, string] | ['approve', string, string] | ['abort', string, string, boolean] | ['say', string, string, string] | ['quickFix', string, string, string] | ['retryReview', string, string] | ['retryMr', string, string] | ['acceptGate', string, string] | ['settle', string, string, string, string, string] | ['archiveFinished', string, string]
-  | ['createMergeRequest', string, string] | ['mergeMergeRequest', string, string] | ['mergeRequestStatus', string, string]
+// A push's approval as a request carries it (the run, the commit).
+type Approved = { run?: string; commit: string };
+export type Call =['start', string, string] | ['approve', string, string] | ['approve', string, string, Approved] | ['abort', string, string, boolean] | ['say', string, string, string] | ['quickFix', string, string, string] | ['retryReview', string, string] | ['retryMr', string, string] | ['acceptGate', string, string] | ['settle', string, string, string, string, string] | ['archiveFinished', string, string]
+  | ['createMergeRequest', string, string] | ['createMergeRequest', string, string, Approved] | ['mergeMergeRequest', string, string] | ['mergeRequestStatus', string, string]
   | ['pause', string, string] | ['resumePaused', string, string, string] | ['restart', string, string, boolean]
   | ['handover', string, string] | ['takeback', string, string] | ['handedDone', string, string] | ['markMerged', string, string] | ['checkHandedOver', string, string, number]
   | ['mergeRequestView', string, string] | ['saveMr', string, string, MrInput] | ['resetMr', string, string]
@@ -214,7 +216,8 @@ export function fakeActions(answer: unknown = { state: 'pushed', branch: 'T-1-de
     calls: [],
     answer,
     start: (workspace, ticket) => reply(['start', workspace, ticket]),
-    approve: (workspace, ticket) => reply(['approve', workspace, ticket]),
+    // A push's approval (the run and the commit the page showed) is recorded when the request carries one.
+    approve: (workspace, ticket, _asIs, approved) => reply(approved === undefined ? ['approve', workspace, ticket] : ['approve', workspace, ticket, approved]),
     abort: (workspace, ticket, discard) => reply(['abort', workspace, ticket, discard]),
     say: (workspace, ticket, message) => reply(['say', workspace, ticket, message]),
     quickFix: (workspace, ticket, message) => reply(['quickFix', workspace, ticket, message]),
@@ -224,7 +227,7 @@ export function fakeActions(answer: unknown = { state: 'pushed', branch: 'T-1-de
     settle: ((workspace: string, ticket: string, first: string | StopBatch, decision?: string, note?: string) => (typeof first === 'string'
       ? reply(['settle', workspace, ticket, first, decision ?? '', note ?? '']) : reply(['settleBatch', workspace, ticket, first]))) as FakeActions['settle'],
     archiveFinished: (workspace, ticket) => reply(['archiveFinished', workspace, ticket]),
-    createMergeRequest: (workspace, ticket) => reply(['createMergeRequest', workspace, ticket]),
+    createMergeRequest: (workspace, ticket, approved) => reply(approved === undefined ? ['createMergeRequest', workspace, ticket] : ['createMergeRequest', workspace, ticket, approved]),
     mergeMergeRequest: (workspace, ticket) => reply(['mergeMergeRequest', workspace, ticket]),
     mergeRequestStatus: (workspace, ticket) => reply(['mergeRequestStatus', workspace, ticket]),
     pause: (workspace, ticket) => reply(['pause', workspace, ticket]),

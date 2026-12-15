@@ -144,16 +144,27 @@ export function pushOutcome(failure: MrFailure | undefined): DeliveryOutcome {
 // from ready_for_human_review (the push, then the merge request).
 export type PushRequest = { kind: 'approve'; asIs: boolean } | { kind: 'create_mr' };
 
-// What a caller of the push hands MrPart: the job it began on (its origin) and its attempt.
+// The user's explicit approval of a push: the run (the job's created_at) and the exact commit (its
+// full OID) it sends.
+export interface PushApproval {
+  run: string;
+  oid: string;
+}
+
+// What a caller of the push hands MrPart: the job it began on (its origin), its attempt, and the
+// approval it carries (absent: the request's own, as MrPart read it when it was asked).
 export interface PushDelivery {
   job: Job;
   attempt: DeliveryAttempt;
+  approval?: PushApproval;
 }
 
-// The push of the job (MrPart.approve or MrPart.createMergeRequest) as the attempt given: refused
-// with invalid_state once the runner has settled when the job is no longer the one given (another
-// created_at or iteration); every refusal before the send records nothing.
-export function pushEffect(part: Pick<MrPart, 'approve' | 'createMergeRequest'>, job: Job, request: PushRequest, attempt: DeliveryAttempt): Promise<MrOutcome> {
-  const delivery: PushDelivery = { job, attempt };
+// The push of the job (MrPart.approve or MrPart.createMergeRequest) as the attempt given, with the
+// user's explicit approval of the run and commit (MrPart's #prepareApprovedPush checks it under the
+// lock; absent: the approval of the request as MrPart reads it when asked; the guarded push builtin
+// always gives one): refused with invalid_state once the runner has settled when the job is no
+// longer the one given (another created_at or iteration); every refusal before the send records nothing.
+export function pushEffect(part: Pick<MrPart, 'approve' | 'createMergeRequest'>, job: Job, request: PushRequest, attempt: DeliveryAttempt, approval?: PushApproval): Promise<MrOutcome> {
+  const delivery: PushDelivery = { job, attempt, ...(approval !== undefined ? { approval } : {}) };
   return request.kind === 'approve' ? part.approve(job.workspace, job.ticket, request.asIs, delivery) : part.createMergeRequest(job.workspace, job.ticket, delivery);
 }

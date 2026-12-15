@@ -89,6 +89,7 @@ import { checkpointStore, WorkflowRecovery } from './execution/workflow-dispatch
 import { retriedCheck } from './execution/workflow-command-adapters.js';
 import { pendingFixLaunch } from './execution/continuation-effects.js';
 import { withJournal } from './execution/continuation-journal.js';
+import type { PushApproval } from './execution/delivery-effects.js';
 import { checkAnswer, checkDecisionAuthority, type DecisionAuthority, listDecisions, type PendingDecision, type Resolved } from './execution/workflow-decisions.js';
 
 export { GATE_OVERRIDE_CODES, LEDGER_ACCEPT_CODES, MR_RETRY_CODES } from './execution/errors.js';
@@ -415,12 +416,25 @@ export class Execution implements RunnerWork {
     return this.#parts.mr.retryMr(workspaceName, ticket);
   }
 
-  approve(workspaceName: string, ticket: string, asIs = false): Promise<MrOutcome> {
-    return this.#parts.mr.approve(workspaceName, ticket, asIs);
+  // approved: the run (the job's created_at) and the full commit the user approved: the dashboard sends
+  // both as its page showed them; sf approve and sf mr create --commit give the commit, for the job's run
+  // as it is when the request comes. A workflow claim pushes only with them (src/execution/mr-guards.ts's
+  // checkPushApproval); a classic claim ignores them.
+  async approve(workspaceName: string, ticket: string, asIs = false, approved?: { run?: string; commit: string }): Promise<MrOutcome> {
+    return this.#parts.mr.approve(workspaceName, ticket, asIs, undefined, await this.#approvalOf(workspaceName, ticket, approved));
   }
 
-  createMergeRequest(workspaceName: string, ticket: string): Promise<MrOutcome> {
-    return this.#parts.mr.createMergeRequest(workspaceName, ticket);
+  async createMergeRequest(workspaceName: string, ticket: string, approved?: { run?: string; commit: string }): Promise<MrOutcome> {
+    return this.#parts.mr.createMergeRequest(workspaceName, ticket, undefined, undefined, await this.#approvalOf(workspaceName, ticket, approved));
+  }
+
+  // The approval a request carries: its run, else the job's run when it is asked; none without a commit.
+  async #approvalOf(workspaceName: string, ticket: string, approved: { run?: string; commit: string } | undefined): Promise<PushApproval | undefined> {
+    if (approved === undefined) {
+      return undefined;
+    }
+    const run = approved.run ?? (await this.jobs.read(workspaceName, ticket).catch(() => undefined))?.created_at;
+    return run === undefined ? undefined : { run, oid: approved.commit };
   }
 
   mergeRequestView(workspaceName: string, ticket: string): Promise<MrView | undefined> {
@@ -539,7 +553,9 @@ export class Execution implements RunnerWork {
     return new AutoLand({
       ...serve,
       stateDir: this.#config.stateDir, jobs: this.jobs, locks: core, resolve: (name) => core.resolve(name),
-      createMergeRequest: (workspace, ticket, landing) => mr.createMergeRequest(workspace, ticket, { job: landing.job, attempt: landing.attempt }, landing.id),
+      // The landing's push is approved by the user's standing delegation (ADR 0006, decided by rule): the run and the
+      // prepared commit the landing verified.
+      createMergeRequest: (workspace, ticket, landing) => mr.createMergeRequest(workspace, ticket, { job: landing.job, attempt: landing.attempt, approval: landing.approval }, landing.id),
       mergeMergeRequest: (workspace, ticket, landing) => mr.mergeMergeRequest(workspace, ticket, landing),
       markLanded: (job, id, commit) => markLanded({ store: core, locks: core, settings: core }, job, id, commit),
       archive: (workspace, ticket, id) => control.archiveFinished(workspace, ticket, id),

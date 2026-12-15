@@ -27,8 +27,11 @@ import { StringDecoder } from 'node:string_decoder';
 import { fileURLToPath } from 'node:url';
 import { collectArtifacts, E2E_ARTIFACT_ENV, type E2eArtifacts, makeArtifactFolder, removeArtifactFolder, SETUP_FAILED } from './e2e-artifacts.js';
 import {
-  durationText, failureText, fence, fixEnding, fixOutput, inlineCommand, NODE_HEAP_REASON, runTestCommand, type TestsOutcome, type TestsRecord,
+  type CommandGuard, durationText, failureText, fence, fixEnding, fixOutput, inlineCommand, NODE_HEAP_REASON, runTestCommand, type TestsOutcome, type TestsRecord,
 } from './test-command.js';
+
+// The reason of a guarded run whose port stopped answering after its handshake.
+export const E2E_PORT_LOST = 'an E2E port stopped answering during the run';
 
 // The failing tests a record keeps at most, and the characters of each.
 export const MAX_FAILED_TESTS = 50;
@@ -76,6 +79,8 @@ export interface E2eRun {
   // goes; SETUP_FAILED when the artifact folder could not be set up (the run went on without
   // E2E_ARTIFACT_DIR).
   onArtifacts?: (artifacts: E2eArtifacts) => void;
+  // A workflow claim's guard, handed on to runTestCommand (src/execution/workflow-command-launch.ts).
+  guard?: CommandGuard;
 }
 
 // One run of the e2e command: a test run's record with the ports it could reach and the failing
@@ -403,18 +408,28 @@ export async function runE2eCommand(run: E2eRun): Promise<E2eResult> {
       },
     };
   };
+  // A guarded run whose preparation failed before its sandbox's handshake: the guard's sanitized
+  // prelaunch refusal (sandbox_unavailable, no details); a classic run keeps its record (classic).
+  const refused = async (classic: () => E2eResult): Promise<E2eResult> => {
+    if (run.guard === undefined) {
+      return classic();
+    }
+    const result = await run.guard.refuse({ command: run.command, cwd: run.cwd, hidden: [], timeoutMs: 0, signal: run.signal });
+    return result.aborted ? result : { aborted: false, record: { ...result.record, ports, failed_tests: [] } };
+  };
   const ends: RunEnds = {
     startedAt,
     left: () => deadline - clock(),
     unavailable: (reason) => ended({ timed_out: false, outcome: 'unavailable', reason }),
     timedOut: () => ended({ timed_out: true, outcome: 'failed' }),
+    unprepared: (reason) => refused(() => ended({ timed_out: false, outcome: 'unavailable', reason })),
   };
   const { unavailable } = ends;
   if (run.signal.aborted) {
     return { aborted: true };
   }
   if (ends.left() <= 0) {
-    return ends.timedOut();
+    return refused(ends.timedOut);
   }
   const invalid = ports.find((port) => !Number.isInteger(port) || port < 1 || port > 65535);
   if (invalid !== undefined) {
@@ -429,7 +444,7 @@ export async function runE2eCommand(run: E2eRun): Promise<E2eResult> {
   }
   // Before the silent port: a probe the limit cut short says nothing about its port.
   if (ends.left() <= 0) {
-    return ends.timedOut();
+    return refused(ends.timedOut);
   }
   if (silent !== undefined) {
     return unavailable(`nothing answers on 127.0.0.1:${silent}`);
@@ -438,14 +453,17 @@ export async function runE2eCommand(run: E2eRun): Promise<E2eResult> {
   try {
     made = await mkdtemp(join(run.tmp ?? tmpdir(), `sf-e2e-${process.pid}-`));
   } catch (error) {
-    return unavailable(`the run directory could not be made (${errorText(error)})`);
+    return ends.unprepared(`the run directory could not be made (${errorText(error)})`);
   }
   const bridges = new Bridges();
+  // Set just before runTestCommand is entered: past it, a failure is never a prelaunch refusal.
+  const launch = { started: false };
   try {
     // By its real path: the sandbox mounts it there, and the sockets' paths are measured there.
-    return await inRunDirectory(run, await realpath(made), ports, bridges, ends);
+    return await inRunDirectory(run, await realpath(made), ports, bridges, ends, launch);
   } catch (error) {
-    return unavailable(`the e2e run could not be prepared (${errorText(error)})`);
+    const reason = `the e2e run could not be prepared (${errorText(error)})`;
+    return launch.started ? unavailable(reason) : ends.unprepared(reason);
   } finally {
     await bridges.close();
     await rm(made, { recursive: true, force: true, maxRetries: 3 }).catch((error: unknown) => console.error(`The e2e run directory could not be removed (${errorText(error)}).`));
@@ -454,12 +472,15 @@ export async function runE2eCommand(run: E2eRun): Promise<E2eResult> {
 
 // How runE2eCommand's run ends short of its command's exit, and its limit: its start (since), the
 // ms left before the deadline (startedAt plus timeoutMs, by the run's clock), a run that could not
-// happen (unavailable, with its reason) and one out of time before its sandbox started (timed out).
+// happen (unavailable, with its reason) and one out of time before its sandbox started (timed out);
+// unprepared: a preparation that failed before the sandbox's handshake (a guarded run's sanitized
+// refusal, a classic run's unavailable with the reason).
 interface RunEnds {
   startedAt: Date;
   left: () => number;
   unavailable: (reason: string) => E2eResult;
   timedOut: () => E2eResult;
+  unprepared: (reason: string) => Promise<E2eResult>;
 }
 
 // The run with its directory made: the changed paths, the forwarder and the bridges, the command
@@ -467,11 +488,11 @@ interface RunEnds {
 // prepared, timed out without starting it), then the ports again after a failure (classicEnd),
 // and only then the runner's report collected and its folder removed. The record starts at since,
 // so a timeout names the whole limit.
-async function inRunDirectory(run: E2eRun, dir: string, ports: number[], bridges: Bridges, ends: RunEnds): Promise<E2eResult> {
-  const { unavailable } = ends;
+// launch: started set just before runTestCommand is entered.
+async function inRunDirectory(run: E2eRun, dir: string, ports: number[], bridges: Bridges, ends: RunEnds, launch: { started: boolean }): Promise<E2eResult> {
   await chmod(dir, 0o700);
   if (ports.some((port) => Buffer.byteLength(socketPath(dir, port)) > MAX_SOCKET_PATH_BYTES)) {
-    return unavailable(`the run directory's socket paths are longer than ${MAX_SOCKET_PATH_BYTES} bytes; set a shorter temporary directory`);
+    return ends.unprepared(`the run directory's socket paths are longer than ${MAX_SOCKET_PATH_BYTES} bytes; set a shorter temporary directory`);
   }
   const changedFiles = join(dir, 'changed-files');
   const changed = [...new Set(run.changed)].sort();
@@ -489,8 +510,9 @@ async function inRunDirectory(run: E2eRun, dir: string, ports: number[], bridges
   const artifacts = await makeArtifactFolder(dir);
   try {
     // The same limit from the same start: runTestCommand checks it once its sandbox is prepared.
+    launch.started = true;
     const result = await runTestCommand({
-      command: run.command, cwd: run.cwd, hidden: run.hidden, timeoutMs: run.timeoutMs, since: ends.startedAt.getTime(), signal: run.signal,
+      command: run.command, cwd: run.cwd, hidden: run.hidden, timeoutMs: run.timeoutMs, since: ends.startedAt.getTime(), signal: run.signal, ...(run.guard !== undefined ? { guard: run.guard } : {}),
       ...(run.now !== undefined ? { now: run.now } : {}), ...(run.env !== undefined ? { env: run.env } : {}),
       mounts: ['--ro-bind', dir, dir, ...(artifacts !== undefined ? ['--bind', artifacts, artifacts] : [])],
       ...(wrapper !== undefined ? { wrapper } : {}),
@@ -539,7 +561,12 @@ async function classicEnd(run: E2eRun, record: E2eRecord, bridges: Bridges): Pro
       return { aborted: true };
     }
     if (silent !== undefined) {
-      return { aborted: false, record: { ...record, outcome: 'unavailable', reason: `127.0.0.1:${silent} stopped answering during the run` } };
+      // A guarded run's port loss is its typed stop (command_unavailable), its timeout kept.
+      return {
+        aborted: false,
+        record: run.guard === undefined ? { ...record, outcome: 'unavailable', reason: `127.0.0.1:${silent} stopped answering during the run` }
+          : { ...record, outcome: 'unavailable', reason: E2E_PORT_LOST, stop_code: 'command_unavailable' },
+      };
     }
   }
   return { aborted: false, record };

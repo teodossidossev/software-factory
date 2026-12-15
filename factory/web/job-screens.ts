@@ -1275,7 +1275,7 @@ async function mrSave(key: string): Promise<boolean> {
   };
   let saved = false;
   try {
-    await post(`api/jobs/${jobPath(key)}/mr-save`, body);
+    await post(`api/jobs/${jobPath(key)}/mr-save`, body).then(() => refreshShownJob(key));
     saved = true;
     m.outcome = null;
   } catch (error) {
@@ -1315,7 +1315,7 @@ async function mrReset(key: string): Promise<void> {
   renderMrChecks();
   let done = false;
   try {
-    await post(`api/jobs/${jobPath(key)}/mr-reset`, {});
+    await post(`api/jobs/${jobPath(key)}/mr-reset`, {}).then(() => refreshShownJob(key));
     done = true;
     m.outcome = null;
     m.showChanges = false;

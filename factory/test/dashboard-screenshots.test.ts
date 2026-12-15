@@ -87,7 +87,7 @@ test('each file of factory/web/ shows its pages; every other file there and ever
     // (SF-11 to SF-14).
     ['job-page.ts', [J, S5, S6, `${J}/mr`, `${J}/changes`, ...LANDING_MR]],
     ['job-screens.ts', [J, S5, `${J}/mr`, `${J}/changes`, '#fixture/SF-9', '#fixture/SF-10', ...LANDING_MR, ...PREVIEW_MR]],
-    ['job-rounds.ts', [J, S6, `${J}/mr`, `${J}/changes`]], ['job-delivery.ts', [`${J}/mr`, ...LANDING_MR, ...PREVIEW_MR]],
+    ['job-rounds.ts', [J, S6, `${J}/mr`, `${J}/changes`]], ['job-delivery.ts', [`${J}/mr`, ...LANDING_MR, ...PREVIEW_MR]], ['push-approval.ts', [J, `${J}/mr`]],
     ['routing.ts', ['#board', '#workflow', '#goals', '#stats', J, S5, S6, `${J}/mr`, `${J}/changes`, ...LANDING_MR]],
   ];
   for (const [name, hashes] of cases) {
@@ -630,6 +630,10 @@ test('the Goals readiness holds on both versions of the page once both weeks are
   const step: Modelled = { selectors: ['#jhead .strip .step.current'], text: 'Tests\nCypress: 34 of 81 specs, 23 min so far, about 34 min left (limit 75 min)' };
   assert.equal(holds(strip, [step]), true);
   assert.equal(holds(strip, [{ ...step, text: 'Tests\ne2e running' }]), false);
+  // The ready job's Merge request screen: drawn once its bar shows the commit its push buttons approve.
+  const mr = PAGES.get('#fixture/SF-1/mr')!;
+  assert.equal(holds(mr, [{ selectors: ['#mrActions .approved-commit'], text: 'a1b2c3d4e5f6' }]), true);
+  assert.equal(holds(mr, [{ selectors: ['#mrActions .approved-commit'], text: 'a1b2c3d4e5f6', drawn: false }]), false);
 });
 
 // Why the real capture test skips.

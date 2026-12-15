@@ -66,6 +66,7 @@ import { jobEngine, runEngine } from './workflow-dispatch.js';
 import { checkpointStore, contextOf, validateRecovery, type WorkflowPorts } from './workflow-dispatch-recovery.js';
 import { type ArbiterGrant, CLASSIC_ROUTES, DECISION_REQUESTED, type DecisionAnswer } from './workflow-decisions.js';
 import { refusalProved } from './agent-holds.js';
+import { guardedProof, isGuardedCause } from './workflow-guarded-decisions.js';
 
 // How the arbiter's resolution is carried out: the dispatch's resolution with the grant, then the
 // continuation (a classic route's native command among them).
@@ -143,13 +144,16 @@ export async function gatherFacts(ports: WorkflowPorts, job: Job, checkpoint: Wo
   const { request } = entry;
   const { workflow } = payload;
   const { jobs } = ports.store;
-  // A workflow agent's prelaunch sandbox refusal has no attempt: its own refusal record proves it
-  // (refusalProved, here at admission and at each settlement's recheck alike).
+  // A workflow agent's prelaunch sandbox refusal, and a guarded command's or builtin's prelaunch
+  // refusal, may have no attempt: its own refusal record proves it (refusalProved, guardedProof with
+  // the checkpoint's proof that nothing started; here at admission and at each settlement's recheck alike).
   const sandbox = request.cause.kind === 'infrastructure' && request.cause.code === 'sandbox_unavailable';
-  if (request.origin.attempt === null && !sandbox) {
+  const guarded = isGuardedCause(request.cause);
+  if (request.origin.attempt === null && !sandbox && !guarded) {
     return { hold: 'The request has no recorded attempt.' };
   }
-  if (!(await evidenceIntact(jobs.dir(job.workspace, job.ticket), request.evidence)) || !(await refusalProved(jobs.dir(job.workspace, job.ticket), request))) {
+  const dir = jobs.dir(job.workspace, job.ticket);
+  if (!(await evidenceIntact(dir, request.evidence)) || !(await refusalProved(dir, request)) || !(await guardedProof(dir, request, checkpoint))) {
     return { hold: 'The evidence the request was made on has changed.' };
   }
   const seat = arbiterSeat(workflow, request.category, await implementerVendor(ports, job, checkpoint, workflow));
@@ -161,7 +165,8 @@ export async function gatherFacts(ports: WorkflowPorts, job: Job, checkpoint: Wo
   const workspace = await ports.settings.resolve?.(job.workspace).catch(() => undefined);
   const e2e = await proofRecords(ports, job, 'e2e');
   const context = contextOf(checkpoint, Date.now());
-  const routes = request.offers.flatMap(({ handler }) => (Object.hasOwn(CLASSIC_ROUTES, handler) && CLASSIC_ROUTES[handler]!.stops.includes(request.stop_code) ? [{ handler, kind: CLASSIC_ROUTES[handler]!.kind }] : []));
+  // A guarded Retry is carried out by the guarded Retry (workflow-guarded-retry.ts), never by a command edge.
+  const routes = guarded ? [] : request.offers.flatMap(({ handler }) => (Object.hasOwn(CLASSIC_ROUTES, handler) && CLASSIC_ROUTES[handler]!.stops.includes(request.stop_code) ? [{ handler, kind: CLASSIC_ROUTES[handler]!.kind }] : []));
   const facts: ArbiterFacts = {
     unrouted: routes.filter(({ kind }) => !commandRouted(payload, checkpoint, kind, request.stop_code, context)).map(({ handler }) => handler),
     entry, waived: findWaived(request, ledger, gate, job.iteration), claude: await latestClaude(ports, job), ledger,

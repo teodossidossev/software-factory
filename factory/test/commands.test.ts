@@ -86,7 +86,7 @@ test('every command of the CLI is in sf help once, with its usage line; the line
 test('the one argument message of a command is built from its arguments and flags', () => {
   assert.equal(usageMessage(COMMANDS.accept), 'accept needs <workspace> <ticket>.');
   assert.equal(usageMessage(COMMANDS.settle), 'settle needs <workspace> <ticket> <id> accept|fix [note...].');
-  assert.equal(usageMessage(COMMANDS.approve), 'approve needs <workspace> <ticket> [--as-is].');
+  assert.equal(usageMessage(COMMANDS.approve), 'approve needs <workspace> <ticket> [--as-is] [--commit <oid>].');
   assert.equal(usageMessage(COMMANDS.queueAdd), 'queue add needs <workspace> <ticket> [--at N].');
   assert.equal(usageMessage(COMMANDS.queueOnLimit), 'queue on-limit needs resume-then-queue|resume-only|wait.');
   assert.equal(usageMessage(COMMANDS.queueList), 'queue list takes no arguments.');
@@ -100,6 +100,9 @@ test('checkArgs: the count and the a|b words, then the flags\' values and the na
   assert.deepEqual(checkArgs(COMMANDS.say, ['app', 'T-1', 'hello', 'there']), { args: ['app', 'T-1', 'hello', 'there'], flags: {} });
   assert.deepEqual(checkArgs(COMMANDS.approve, ['app', '--as-is', 'T-1']).args, ['app', 'T-1']);
   assert.equal(checkArgs(COMMANDS.approve, ['app', 'T-1', '--as-is']).flags['as-is'], true);
+  // The approved commit of a push (a workflow job pushes only with it), on sf approve and sf mr create.
+  assert.equal(checkArgs(COMMANDS.approve, ['app', 'T-1', '--commit', 'a'.repeat(40)]).flags.commit, 'a'.repeat(40));
+  assert.equal(checkArgs(COMMANDS.mrCreate, ['app', 'T-1', '--commit', 'b'.repeat(40)]).flags.commit, 'b'.repeat(40));
   assert.equal(checkArgs(COMMANDS.queueAdd, ['app', 'T-1', '--at', '3']).flags.at, '3');
   assert.throws(() => checkArgs(COMMANDS.settle, ['app', 'T-1', 'R1', 'maybe']), usage(usageMessage(COMMANDS.settle)));
   assert.throws(() => checkArgs(COMMANDS.queueOnLimit, ['later']), usage(usageMessage(COMMANDS.queueOnLimit)));

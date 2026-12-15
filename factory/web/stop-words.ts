@@ -169,6 +169,23 @@ const STOPS = {
     reason: 'Pinned skill unavailable', button: () => 'Open the job',
     sentence: () => 'A skill pinned to this job is missing or corrupt. Restart with the current selection, or abort.',
   },
+  // A guarded workflow command or builtin: Retry runs the held step again, fresh.
+  workflow_sandbox_unavailable: {
+    reason: 'Workflow sandbox unavailable', button: () => 'Retry',
+    sentence: () => 'The workflow command sandbox could not start. Fix it on this machine, then retry the step.',
+  },
+  sandbox_integrity_changed: {
+    reason: 'Protected files changed', button: () => 'Retry',
+    sentence: () => 'A workflow command changed a protected file (.git, the agent configuration, a workflow or skill file). Check the worktree, then retry the step.',
+  },
+  command_unavailable: {
+    reason: 'Workflow command unavailable', button: () => 'Retry',
+    sentence: (job: JobRow) => `The workflow command could not run${said(job)}. Fix it on this machine, then retry the step.`,
+  },
+  builtin_unavailable: {
+    reason: 'Workflow builtin unavailable', button: () => 'Retry',
+    sentence: () => 'The workflow builtin lacks the required capability. Retry the step, or abort.',
+  },
   publish_failed: {
     reason: 'Iteration not published', button: () => 'Tell it to go on',
     sentence: (job: JobRow) => `The factory could not publish the Report and Patch of iteration ${shownIteration(job)}. Tell it to go on to try again.`,

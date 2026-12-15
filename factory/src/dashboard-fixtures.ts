@@ -62,6 +62,8 @@ const E2E_BOARD = 'Cypress: 34 of 81 specs, about 34 min left';
 const E2E_NOTE = 'Cypress: 34 of 81 specs, 23 min so far, about 34 min left (limit 75 min)';
 const L = `#${FACTORY_WORKSPACE}/SF-6`;
 const ARCHIVED_PAGE = `#archive/${FACTORY_WORKSPACE}/SF-6/${encodeURIComponent('2026-12-09T09:00:00.000Z')}/mr`;
+// The fixture's one commit: the ready job's prepared commit (the one its push buttons approve), merge commit and base.
+const BASE = 'a1b2c3d4e5f60718293a4b5c6d7e8f9012345678';
 export const PAGES: ReadonlyMap<string, PageReadiness> = new Map<string, PageReadiness>([
   // The board drawn with the preparing job's progress line (the cards are drawn together).
   ['#board', { selector: `#cols .card[data-open="${WS}/SF-6"] .meta.progress`, text: E2E_BOARD }],
@@ -81,7 +83,9 @@ export const PAGES: ReadonlyMap<string, PageReadiness> = new Map<string, PageRea
   [S5, { selector: '#stopblock:has(.sf-finding ~ .sf-finding ~ .sf-finding)', text: 'Claude and Codex' }],
   // The preparing job's strip: the running Tests step with the e2e run's whole note.
   [S6, { selector: '#jhead .strip .step.current', text: E2E_NOTE }],
-  [`${J}/mr`, { selector: '#mrTitle', value: true }],
+  // The ready job's Merge request screen: the commit its push approves beside it in the actions' card (the
+  // prepared commit's first 12 hex digits); an older screen, which shows none, with its title filled.
+  [`${J}/mr`, [{ selector: '#mrActions .approved-commit', text: BASE.slice(0, 12) }, { selector: '#mrTitle', value: true }]],
   [`${J}/changes`, { selector: '#dbody .r .c.add' }],
   [`#${WS}/SF-9`, { selector: '#stopblock', text: 'Agent sign-in required' }],
   [`#${WS}/SF-10`, { selector: '#stopblock', text: 'Workflow agent sandbox could not start' }],
@@ -123,6 +127,8 @@ export const WEB_PAGES: Readonly<Record<string, readonly string[]>> = {
   'composer.ts': [J, S5, ...MR_PAGES], 'last-review.ts': [J], 'stop-words.ts': [J, S5, '#board', ...HELD_PAGES, SKILL_HOLD_PAGE],
   'review-results.ts': [J, `${J}/mr`], 'job-page.ts': [J, S5, S6, `${J}/changes`, ...MR_PAGES], 'job-screens.ts': [J, S5, `${J}/changes`, ...MR_PAGES, ...HELD_PAGES, ...PREVIEW_PAGES],
   'job-rounds.ts': [J, S6, `${J}/mr`, `${J}/changes`], 'job-delivery.ts': [...MR_PAGES, ...PREVIEW_PAGES], 'routing.ts': SHARED,
+  // The commit a push approves: beside the ready job's pushes on its Merge request screen, and in its confirmation.
+  'push-approval.ts': [J, `${J}/mr`],
 };
 
 // The themes each page is drawn in, light first, and how long one page in one theme may take.
@@ -132,7 +138,6 @@ export const PAGE_TIMEOUT_MS = 10_000;
 
 const DAY = '2026-12-10';
 const at = (time: string, day = DAY): string => `${day}T${time}:00.000Z`;
-const BASE = 'a1b2c3d4e5f60718293a4b5c6d7e8f9012345678';
 const MR_TITLE = 'feat(SF-1): Greet the whole world';
 const MR_BODY = '## Summary\n\nThe greeting names the whole world.\n\n## Testing\n\n### Checks\n\n- Workspace tests passed.';
 const TASK_TEXT = '---\nticket: SF-4\ntitle: Fixture planned ticket\nbase: main\n---\n\n# SF-4\n\nFixture task body: the planned ticket the capture opens.\n';
@@ -398,7 +403,7 @@ const MR_VIEW: MrView = {
   branch_editable: true, branch_reason: null, base_editable: true, base_reason: null, problems: [], pushed: false, pushed_at: null, editable: true, readonly_reason: null,
   target: { host: 'github', repository: 'fixture/fixture' },
   rules: { commit_types: ['feat', 'fix', 'refactor', 'docs', 'test', 'chore'], max_header_chars: 72, required_headings: ['## Summary', '## Testing'], manual_claim: { source: '^$', flags: '' } },
-  commit: { title: MR_TITLE, body: MR_BODY }, commit_differs: false, notes: '',
+  commit: { title: MR_TITLE, body: MR_BODY }, commit_differs: false, push_commit: BASE, notes: '',
 };
 // The landing job's MR text: the factory's, read-only while the factory lands it.
 const LANDING_MR_VIEW: MrView = {

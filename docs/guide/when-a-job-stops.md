@@ -195,7 +195,8 @@ job stays `pushed` (or where it was) and the answer says why.
 | `mr_not_open` | The merge request is already merged or closed. | Refresh MR status. |
 | `mr_host_changed` | `origin` now points at another host than the job's merge request. | Restore `origin`, or work on the host directly. |
 | `mr_text_invalid` | The saved MR text breaks the rules, or is not the prepared commit's message. | Fix it on the Merge request screen, or Reset to factory text. |
-| `branch_changed` | The branch tip is not the commit the factory prepared (edited by hand). | Approve with "as it is" (`sf approve --as-is`), or reset the branch. |
+| `branch_changed` | The branch tip is not the commit the factory prepared (edited by hand). | Approve with "as it is" (`sf approve --as-is`; on a workflow job with `--commit <the tip's full OID>` too), or reset the branch. |
+| `push_approval_required` | A workflow job's push carries no approval of its run and of the exact commit it sends, or the job or its commit changed since. | Approve that commit: `sf approve --commit <full OID>` (the message names it), or Approve again from the refreshed page. |
 
 ## Why a queued ticket does not start
 

@@ -227,11 +227,11 @@ function beforeYouPush(detail: JobDetail, delivery: DeliveryView, m: LoadedMr): 
   return card;
 }
 
-// An action of the screen with its hint under it and, when it is off, why (always shown, not only
-// as its title).
+// An action of the screen with its hint under it and, when it is off, why (always shown, not only as its title); a push
+// beside the commit it approves, which its request carries (push-approval.ts's approvedCommitTag; none once pushed).
 function mrActionBlock(node: HTMLButtonElement, hint: HTMLElement | string | null): HTMLElement {
   const block = el('div', 'mr-act');
-  block.append(node);
+  block.append(node, ...(['open', 'push', 'push-as-is'].includes(node.dataset.mr ?? '') && state.key !== null && state.detail?.job.state !== 'pushed' ? approvedCommitTag(state.key, node.dataset.mr === 'push-as-is') : []));
   if (hint !== null) {
     block.append(typeof hint === 'string' ? el('span', 'hint', hint) : hint);
   }

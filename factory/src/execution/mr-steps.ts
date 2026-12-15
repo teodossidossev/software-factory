@@ -48,7 +48,7 @@ import { commitEffect, type DeliveryAttempt, openAttempt, type PushApproval, typ
 import { checkLandingFence, landingStore } from './auto-land.js';
 import { checkLandingHead, checkRecoveryPush } from './auto-land-hooks.js';
 import { editedText, HUMAN_STOP, MrTextStep, type MrTurn } from './mr-text-step.js';
-import { atHeldStep, GO_ON_MESSAGE, heldError, heldPreparation } from './agent-holds.js';
+import { atHeldStep, GO_ON_MESSAGE, heldError, heldPreparation, heldRoundGoOn } from './agent-holds.js';
 import { atGuardedStop, guardedRetry } from './workflow-guarded-retry.js';
 import { type CleanDeps, type CleanOutcome, checkPushApproval, checkPushGuard, guardTermsOf, isGuardError, type PrepareMrOptions, prepareWorkflowClean, pushTerms } from './mr-guards.js';
 import { builtinStop, runLiveBuiltin } from './workflow-builtin-guards.js';
@@ -395,10 +395,12 @@ export class MrPart {
   // The Retry in the runner: MR preparation with the paths the clean path accepted. Those of the last iteration's Claude review, and of its gate when the gate's
   // verdict was clean (as #pickUp builds them); after a gate override, the review's alone (as acceptGate passes them), whatever its verdict. Without the Claude review
   // the last gate.json's: a clean one, or any after an override. On last_review_failed the iteration's last-review.json goes first: it runs again. At a guarded
-  // launch's hold: one of MR preparation is prepared again here, any other goes on as Go on.
+  // launch's hold: one of MR preparation is prepared again here, any other goes on as Go on. At a review round's after hook's guarded stop
+  // (agent-holds.ts's heldRoundGoOn) the Retry is its Go on too: the round runs again.
   async retryMrInRunner(workspaceName: string, ticket: string): Promise<{ state: JobState; iteration: number; branch: string }> {
     const held = await this.#store.jobs.read(workspaceName, ticket);
-    if (held !== undefined && atHeldStep(held) && this.#peers.turns.sayInRunner !== undefined && !(await heldPreparation(this.#store.jobs, held, GO_ON_MESSAGE))) return { ...(await this.#peers.turns.sayInRunner(workspaceName, ticket, GO_ON_MESSAGE)), iteration: held.iteration, branch: held.branch };
+    const goOn = held !== undefined && ((atHeldStep(held) && !(await heldPreparation(this.#store.jobs, held, GO_ON_MESSAGE))) || (atGuardedStop(held) && (await heldRoundGoOn(this.#workflowPorts(), held, GO_ON_MESSAGE))));
+    if (held !== undefined && goOn && this.#peers.turns.sayInRunner !== undefined) return { ...(await this.#peers.turns.sayInRunner(workspaceName, ticket, GO_ON_MESSAGE)), iteration: held.iteration, branch: held.branch };
     return lockedJob(this.#locks, { workspace: workspaceName, ticket }, async () => {
       const job = await this.#store.job(workspaceName, ticket);
       // At a guarded workflow stop, the guarded Retry (workflow-guarded-retry.ts) with its own checks, before any classic one:

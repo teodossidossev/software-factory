@@ -36,11 +36,16 @@ export interface JobStorePort {
 export interface JobScope {
   workspace: string;
   ticket: string;
+  // A Restart's (sf restart): not refused by a failed hook's own pending request (workflow-hook-holds.ts).
+  intent?: 'restart';
 }
 
 // The operation lock, the per-workspace Git lock, and the /proc the sandbox's config lock check scans.
 export interface LockPort {
   locked<T>(work: () => Promise<T>): Promise<T>;
+  // The lock given up while work runs and taken again after, by the turn that holds it (a workflow
+  // step's after hooks); absent in a port made by hand: work runs as it is.
+  unlocked?<T>(work: () => Promise<T>): Promise<T>;
   // The job-scoped entry of a mutation of that job: locked, refused first (invalid_state) while a
   // workflow decision of the job's current run is pending (execution/core.ts). Absent in a port made
   // by hand (a test's): lockedJob falls back to locked. queued: work only queues a request for the

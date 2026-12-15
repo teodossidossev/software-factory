@@ -805,6 +805,64 @@ test('skills: a claimed job\'s pins stay frozen across overlay edits and source 
   }
 });
 
+// The hooks' overlay: a before hook lint on the Implementer's step, registered with the digest given.
+const HOOK_SCRIPT = '#!/bin/sh\necho \'{"schema_version":1}\'\n';
+async function hookOverlay(world: World, digest = sha(HOOK_SCRIPT)): Promise<void> {
+  await mkdir(join(world.env.config, 'workflows'), { recursive: true });
+  await writeFile(join(world.env.config, 'workflows', 'app.yaml'), `schema_version: 1\nextends: classic\nbindings:\n  hooks:\n    lint: {script: lint, sha256: ${digest}, timeout_ms: 5000}\nsteps:\n  implement:\n    hooks: {before: [lint]}\n`);
+}
+async function hookScript(world: World, text: string | undefined): Promise<void> {
+  await mkdir(join(world.env.config, 'hooks'), { recursive: true });
+  await (text === undefined ? rm(join(world.env.config, 'hooks', 'lint.sh'), { force: true }) : writeFile(join(world.env.config, 'hooks', 'lint.sh'), text));
+}
+// The workspace's engine as its recorded switches leave it: workflow, then (rolled back) classic.
+async function engineHistory(world: World, modes: Array<'workflow' | 'classic'>): Promise<void> {
+  const at = new Date().toISOString();
+  const history = modes.map((mode, index) => ({ mode, revision: index + 1, at, actor: 'user', via: 'cli', ...(mode === 'workflow' ? { canaries: [`C-1@${at}`, `C-2@${at}`] } : {}) }));
+  await mkdir(join(world.env.state, 'workspace-engines'), { recursive: true });
+  await writeFile(join(world.env.state, 'workspace-engines', 'app.json'), JSON.stringify({ schema_version: 1, workspace: 'app', mode: modes.at(-1), revision: modes.length, history }));
+}
+const missingHook = { code: 'invalid_content', message: 'hooks/lint.sh: bindings.hooks.lint: The hook\'s script is missing.' };
+const changedHook = { code: 'invalid_content', message: 'hooks/lint.sh: bindings.hooks.lint: The hook\'s script is not the registered one: its SHA-256 differs.' };
+
+test('hooks at the claim: a workflow Start and a canary are refused on a missing or changed script before anything is created; an invalid Restart keeps the old job, its branch and its worktree', TIMEOUT, async () => {
+  const w = await world('wf-hooks-claim');
+  try {
+    await hookOverlay(w);
+    await putTask(w, 'H-1');
+    await hookScript(w, undefined);
+    await assert.rejects(w.execution.start('app', 'H-1', { canary: true }), missingHook);
+    await hookScript(w, `${HOOK_SCRIPT}# edited\n`);
+    await assert.rejects(w.execution.start('app', 'H-1', { canary: true }), changedHook);
+    await nothingOf(w, 'H-1');
+    await engineHistory(w, ['workflow']);
+    for (const queued of [false, true]) {
+      await assert.rejects(w.execution.start('app', 'H-1', { queued }), changedHook, String(queued));
+    }
+    await nothingOf(w, 'H-1');
+    // The registered bytes: the workflow claim goes on.
+    await hookScript(w, HOOK_SCRIPT);
+    await w.execution.start('app', 'H-1');
+    assert.equal((await w.jobs.read('app', 'H-1'))!.engine, 'workflow');
+    await w.execution.abort('app', 'H-1', false);
+    const old = (await w.jobs.read('app', 'H-1'))!;
+    const worktree = old.worktree ?? join(w.env.state, 'worktrees', 'app', 'H-1');
+    await writeFile(join(worktree, 'kept.txt'), 'kept\n');
+    for (const [text, refusal] of [[undefined, missingHook], [`${HOOK_SCRIPT}#\n`, changedHook]] as const) {
+      await hookScript(w, text);
+      for (const keepFiles of [false, true]) {
+        await assert.rejects(w.execution.restart('app', 'H-1', keepFiles), refusal);
+        const after = (await w.jobs.read('app', 'H-1'))!;
+        assert.deepEqual([after.state, after.created_at, after.branch], ['aborted', old.created_at, old.branch]);
+        assert.equal(await readFile(join(worktree, 'kept.txt'), 'utf8'), 'kept\n');
+        assert.deepEqual(await readdir(join(w.env.state, 'jobs', 'app')).then((names) => names.filter((name) => name !== 'H-1')), []);
+      }
+    }
+  } finally {
+    await shutdown(w);
+  }
+});
+
 test('skills: both snapshot readers keep pinless snapshots as they were and refuse pins that do not fit the workflow', TIMEOUT, async () => {
   const { w, pstack } = await skillWorld('wf-skill-read');
   try {
@@ -844,6 +902,64 @@ test('skills: both snapshot readers keep pinless snapshots as they were and refu
     await write(legacy(pinned.payload));
     await assert.rejects(readVerifiedSnapshot(dir), (error: { code?: string }) => error.code === 'snapshot_malformed');
   } finally {
+    await shutdown(w);
+  }
+});
+
+test('hooks at the claim: after the rollback a classic manual and queued Start and a Restart read no script, missing or changed', TIMEOUT, async () => {
+  const w = await world('wf-hooks-classic');
+  try {
+    await hookOverlay(w);
+    await engineHistory(w, ['workflow', 'classic']);
+    await hookScript(w, undefined);
+    await putTask(w, 'H-2');
+    await putTask(w, 'H-3');
+    await w.execution.start('app', 'H-2');
+    await w.execution.start('app', 'H-3', { queued: true });
+    assert.deepEqual([(await w.jobs.read('app', 'H-2'))!.engine, (await w.jobs.read('app', 'H-3'))!.engine], ['classic', 'classic']);
+    await w.execution.abort('app', 'H-2', false);
+    await hookScript(w, `${HOOK_SCRIPT}# changed\n`);
+    const restarted = await w.execution.restart('app', 'H-2');
+    assert.equal(restarted.state === 'starting' || restarted.state === 'working', true);
+    assert.equal((await w.jobs.read('app', 'H-2'))!.engine, 'classic');
+  } finally {
+    await shutdown(w);
+  }
+});
+
+test('hooks at the claim: a script changed while Restart\'s runner drains is not read again once the old worktree and branch are retired; the claim keeps the snapshot its precheck verified, and the launch catches the change (hook_failed)', TIMEOUT, async () => {
+  const w = await world('wf-hooks-drain');
+  const original = ControlPart.prototype.endSession;
+  try {
+    await hookOverlay(w);
+    await hookScript(w, HOOK_SCRIPT);
+    await engineHistory(w, ['workflow']);
+    await putTask(w, 'H-4');
+    await w.execution.start('app', 'H-4');
+    await w.execution.abort('app', 'H-4', false);
+    const old = (await w.jobs.read('app', 'H-4'))!;
+    // While the runner drains (after the precheck verified the script), the script and the overlay's registered digest change.
+    const changed = `${HOOK_SCRIPT}# changed while the runner drained\n`;
+    ControlPart.prototype.endSession = async function (this: ControlPart, ...args: Parameters<ControlPart['endSession']>) {
+      await original.apply(this, args);
+      await hookScript(w, changed);
+      await hookOverlay(w, sha(changed));
+    };
+    await w.execution.restart('app', 'H-4');
+    const restarted = (await w.jobs.read('app', 'H-4'))!;
+    assert.deepEqual([restarted.created_at !== old.created_at, restarted.engine], [true, 'workflow']);
+    // The claim's snapshot is the precheck's: the digest it verified, not the one registered since.
+    assert.equal((await readSnapshot(w, 'H-4')).payload.workflow.bindings.hooks?.lint?.sha256, sha(HOOK_SCRIPT));
+    // At launch the Implementer's before hook finds its script changed: the run's durable stop.
+    const deadline = Date.now() + 60_000;
+    let held = await w.jobs.read('app', 'H-4');
+    while (held?.error?.code !== 'hook_failed' && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      held = await w.jobs.read('app', 'H-4');
+    }
+    assert.deepEqual([held?.state, held?.error?.code], ['needs_human', 'hook_failed']);
+  } finally {
+    ControlPart.prototype.endSession = original;
     await shutdown(w);
   }
 });

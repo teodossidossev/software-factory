@@ -4,6 +4,7 @@
 // for notifications and for JOB_TRANSITIONS in src/jobs.ts), and the runner seams. No job
 // logic: the parts hold it. Core implements the narrow ports of ./ports.ts; each part takes
 // only the ports it uses, and src/execution.ts wires the parts to each other.
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { SNAPSHOT_FILE } from '../workflow-snapshot.js';
@@ -54,7 +55,12 @@ export class Core implements JobStorePort, LockPort, LivePort, RunnerPort, Notic
   readonly live = new Map<string, Live>();
   // The running review of each job, by "<workspace>/<ticket>".
   readonly reviews = new Map<string, RunningReview>();
-  #lock: Promise<unknown> = Promise.resolve();
+  // The operation lock: held or not, the turns waiting for it in order, and the holder's turn, which
+  // its async context carries (#holder) so unlocked can give the lock up for a while.
+  #held = false;
+  readonly #waiting: Array<() => void> = [];
+  readonly #holder = new AsyncLocalStorage<object>();
+  #turn: object | undefined;
   // The operations under locked not settled yet.
   #pending = 0;
   // One Git lock per workspace for the operations on the shared checkout; a lock file under the
@@ -187,13 +193,55 @@ export class Core implements JobStorePort, LockPort, LivePort, RunnerPort, Notic
   // One state-changing operation at a time.
   locked<T>(work: () => Promise<T>): Promise<T> {
     this.#pending += 1;
-    const next = this.#lock.catch(() => undefined).then(work);
-    this.#lock = next;
+    const next = (async () => {
+      const turn = await this.#acquire({});
+      try {
+        return await this.#holder.run(turn, work);
+      } finally {
+        this.#release();
+      }
+    })();
     const settled = (): void => {
       this.#pending -= 1;
     };
     next.then(settled, settled);
     return next;
+  }
+
+  // The lock given up while work runs (the operations waiting go first), then taken again at the end
+  // of the queue, by the holder's own turn; outside a turn that holds it, work simply runs.
+  async unlocked<T>(work: () => Promise<T>): Promise<T> {
+    const turn = this.#holder.getStore();
+    if (turn === undefined || turn !== this.#turn) {
+      return work();
+    }
+    this.#release();
+    try {
+      return await this.#holder.exit(work);
+    } finally {
+      await this.#acquire(turn);
+    }
+  }
+
+  // The lock taken for a turn, in order.
+  async #acquire(turn: object): Promise<object> {
+    if (this.#held) {
+      await new Promise<void>((resolve) => this.#waiting.push(resolve));
+    }
+    this.#held = true;
+    this.#turn = turn;
+    return turn;
+  }
+
+  // The lock handed to the next turn waiting, or freed.
+  #release(): void {
+    this.#turn = undefined;
+    const next = this.#waiting.shift();
+    if (next === undefined) {
+      this.#held = false;
+    } else {
+      next();
+    }
   }
 
   // The job-scoped entry of the operation lock, for a mutation of that job (a command of the user,
@@ -241,7 +289,7 @@ export class Core implements JobStorePort, LockPort, LivePort, RunnerPort, Notic
     if (open) {
       await this.runners!.ensure(scope.workspace, scope.ticket);
     }
-    await refusePendingDecision(ports, job, continuing || (open && queued));
+    await refusePendingDecision(ports, job, continuing || (open && queued), scope.intent);
     return open && queued;
   }
 

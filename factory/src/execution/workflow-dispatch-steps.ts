@@ -51,26 +51,27 @@ import type { DecisionNote } from '../decision-records.js';
 import { PROVIDERS } from '../workflow-checkpoint-schema.js';
 import { resolveWorkflowEffort, resolveWorkflowSession } from '../workflow-agent.js';
 import { FactoryError } from '../errors.js';
-import { claudeReviews, type GateRecord, type Job, type ReviewRecord } from '../jobs.js';
+import { claudeReviews, type Job } from '../jobs.js';
 import type { Workspace } from '../registry.js';
-import { actedVerdict } from '../review.js';
 import type { ResultFinding } from '../review-results.js';
-import { withoutDropped } from '../stops.js';
 import { positionOf, type WorkflowCheckpointStore } from '../workflow-checkpoint.js';
-import type { JoinRecord, Usage, WorkflowCheckpointV1 } from '../workflow-checkpoint-schema.js';
+import type { Usage, WorkflowCheckpointV1 } from '../workflow-checkpoint-schema.js';
+import { hookStopOf } from '../workflow-hook-checkpoint.js';
+import { type Completion, completeHooked, completion, discoverResult, rerunRound, roundReviewers, type Settled } from './workflow-dispatch-hooks.js';
+import { guardedHold } from './workflow-guarded-decisions.js';
+import { publishHookStop } from './workflow-hook-holds.js';
 import { evaluateSequential, type WorkflowDecision, type WorkflowResult } from '../workflow-evaluator.js';
 import { evaluateParallel, planParallel } from '../workflow-parallel.js';
 import { place } from '../workflow-graph.js';
 import { CLAUDE_EFFORTS, CODEX_EFFORTS, isGroup } from '../workflow-schema.js';
 import type { CodexEffort, ReviewEffort } from '../config.js';
-import { isBlocking, type ResultStatus, SKIPPED } from '../workflow-conditions.js';
+import { type ResultStatus, SKIPPED } from '../workflow-conditions.js';
 import type { EffectiveWorkflow } from '../workflow.js';
 import { type DeliveryAttempt } from './delivery-effects.js';
-import { gateSkipped } from './shared.js';
 import { type ClassicPair, jobEngine, runEngine, workflowStop } from './workflow-dispatch.js';
 import { contextOf, pinClassic, RECOVERY_INVALID, stopInvalidRecovery, validateRecovery, type WorkflowPorts } from './workflow-dispatch-recovery.js';
 import { carryProvedChecks, continuedFrom, FLOOR_UNMET, floorRetryTarget, readFloor, requiredChecks, retriedOf } from './workflow-command-adapters.js'; import { guardedEvidence } from './workflow-builtin-guards.js';
-import { discoverResult, journalPublishes, reconcileAtGate, roundJoin, stepHandler } from './workflow-dispatch-adapters.js';
+import { journalPublishes, reconcileAtGate, roundJoin, stepHandler, usageKeysOf } from './workflow-dispatch-adapters.js';
 import { decisionRequestFor } from './workflow-decisions.js';
 import { ownedImplementerSession } from '../agent-scratch.js';
 
@@ -138,28 +139,8 @@ const IMPLEMENTER_HANDLERS: readonly string[] = ['implement', 'fix', 'mr_text'];
 // The action handlers of the delivery steps whose classic outcome is authoritative (#unbound).
 const DELIVERY_HANDLERS: readonly string[] = ['commit', 'handover'];
 
-// A child's settlement: its outcome and usage.
-type Settled = { outcome: StepOutcome; usage: Usage };
-
 // The child a boundary completes in a parallel group.
 const CHILD: Partial<Record<Boundary, string>> = { tests: 'tests', e2e: 'e2e', mr_text: 'mr_text' };
-
-// A finding of a reviewer's item, as the result keeps it.
-const itemFinding = (item: { severity?: string; path?: string | null; problem?: string }, source: string): ResultFinding => ({
-  severity: item.severity === 'blocker' || item.severity === 'major' || item.severity === 'nit' ? item.severity : 'major', path: item.path ?? null, line: null, text: item.problem ?? '', source,
-});
-
-// A reviewer's record of the iteration as a step's outcome: clean is a pass, a Fix its items as
-// findings, a failure (no verdict) fails; with its usage (Claude USD, Codex input plus output tokens).
-function reviewerOutcome(record: ReviewRecord | GateRecord | undefined, source: string): { outcome: StepOutcome; usage: Usage } {
-  if (record === undefined || !('verdict' in record)) {
-    return { outcome: { status: 'fail' }, usage: {} };
-  }
-  const acted = actedVerdict(withoutDropped(record));
-  const items = withoutDropped(record).items;
-  const usage: Usage = 'tokens' in record && record.tokens !== undefined ? { codex: record.tokens.input + record.tokens.output } : { claude: (record as { cost_usd?: number | null }).cost_usd ?? null };
-  return { outcome: acted === 'clean' ? { status: 'pass' } : { status: 'findings', findings: items.map((item) => itemFinding(item, source)) }, usage };
-}
 
 // The step or group a node ID names, with the action handler of a step.
 function nodeOf(workflow: EffectiveWorkflow, id: string): { group: boolean; parallel: boolean; handler: string | undefined; children: string[] } | undefined {
@@ -187,16 +168,8 @@ function endsHere(workflow: EffectiveWorkflow, stepId: string, boundary: Boundar
   return node.group ? node.parallel && node.children.every((child) => handlers.includes(handlerOf(workflow, child) ?? '')) : handlers.includes(node.handler ?? '');
 }
 
-// The providers a step's attempt reports usage for.
-function usageKeys(workflow: EffectiveWorkflow, stepId: string): ('claude' | 'codex')[] {
-  const node = place(workflow.flow).find((placed) => placed.node.id === stepId)?.node;
-  const executors = workflow.bindings.executors ?? {};
-  if (node === undefined || isGroup(node) || !Object.hasOwn(executors, node.executor)) {
-    return [];
-  }
-  const executor = executors[node.executor]!;
-  return executor.kind === 'agent' && (executor.handler === 'claude' || executor.handler === 'codex') ? [executor.handler] : [];
-}
+// The providers a step's attempt reports usage for (the adapters' usageKeysOf).
+const usageKeys = usageKeysOf;
 
 export class WorkflowSteps {
   readonly #ports: WorkflowPorts;
@@ -265,6 +238,11 @@ export class WorkflowSteps {
     if (checkpoint === undefined || checkpoint.superseded !== undefined) {
       return go;
     }
+    if (hookStopOf(checkpoint) !== undefined) {
+      // A hook of the run failed (a branch's included): its durable stop holds before any edge or join; the attempt this boundary ends (a sibling's too) completes with its published original and usage, no hook and no routing.
+      await this.#drained(job, store, workflow, checkpoint, boundary, outcome);
+      return { go: false, job: await publishHookStop(this.#ports, job) };
+    }
     if (boundary === 'dashboard_screenshots' && !place(workflow.flow).some((placed) => handlerOf(workflow, placed.node.id) === 'dashboard_screenshots')) {
       // A workflow frozen before the step (the MR text a child of mr_prep): the capture is classic's alone.
       return go;
@@ -282,7 +260,9 @@ export class WorkflowSteps {
       const childId = CHILD[boundary];
       const child = childId === undefined ? undefined : join?.childAttempts[childId];
       if (child !== undefined && checkpoint.attempts[child]?.disposition === 'active' && outcome.unpublished !== true && (await this.#bind(job, store, checkpoint, child, childId!))) {
-        await store.completeChild(attempt!, { stepId: childId!, attempt: child, status: outcome.status, findings: outcome.findings ?? [] }, [], {});
+        const done = await completeHooked(this.#ports, job, store, child, { stepId: childId!, attempt: child, status: outcome.status, findings: outcome.findings ?? [] }, true,
+          (hooked) => store.completeChild(attempt!, hooked.result, [], {}, completion(hooked)));
+        return done.kind === 'done' && !done.failed ? { go: false, job } : this.#halted(job, done, boundary, (await store.load()) ?? checkpoint);
       }
       return { go: false, job };
     }
@@ -311,8 +291,12 @@ export class WorkflowSteps {
       if (!(await this.#bind(job, store, checkpoint, attempt!, stepId))) {
         return this.#unbound(job, workflow, checkpoint, stepId, boundary, stop);
       }
-      checkpoint = await store.completeAttempt(result, {}, { facts });
-      const decision = evaluateSequential(workflow, positionOf(checkpoint), result, contextOf(checkpoint, Date.now()));
+      const done = await completeHooked(this.#ports, job, store, attempt!, result, true, (hooked) => store.completeAttempt(hooked.result, {}, completion(hooked, facts)));
+      if (done.kind !== 'done' || done.failed) {
+        return this.#halted(job, done, boundary, checkpoint);
+      }
+      checkpoint = done.checkpoint;
+      const decision = evaluateSequential(workflow, positionOf(checkpoint), done.result, contextOf(checkpoint, Date.now()));
       return this.#follow(job, workflow, store, checkpoint, `result:${attempt}`, decision, boundary, passing.classic === undefined ? stop : { ...stop, classic: passing.classic }, facts);
     }
     if (attempt === null || checkpoint.attempts[attempt]?.disposition !== 'active' || !endsHere(workflow, checkpoint.position.stepId, boundary)) {
@@ -332,6 +316,9 @@ export class WorkflowSteps {
     const facts = await this.#facts(job, outcome, boundary, stop);
     const settled = await this.#complete(job, store, workflow, checkpoint, attempt, boundary, outcome, facts);
     checkpoint = settled.checkpoint;
+    if (settled.halt !== undefined) {
+      return this.#halted(job, settled.halt, boundary, checkpoint);
+    }
     if (settled.unbound !== undefined) {
       return this.#unbound(job, workflow, checkpoint, settled.unbound, boundary, stop);
     }
@@ -343,30 +330,38 @@ export class WorkflowSteps {
 
   // The ending attempt completed (a group's child, then the join once every child settled) and the
   // decision there; none while the group waits for its children. unbound: the step or child whose
-  // result could not be bound, left uncompleted (#unbound).
-  async #complete(job: Job, store: WorkflowCheckpointStore, workflow: EffectiveWorkflow, start: WorkflowCheckpointV1, attempt: string, boundary: Boundary, outcome: StepOutcome, facts: Record<string, boolean>):
-    Promise<{ checkpoint: WorkflowCheckpointV1; decision?: WorkflowDecision; id: string; unbound?: string }> {
+  // result could not be bound, left uncompleted (#unbound). Once a child's completion halts the run (or from the start, drain: the
+  // run's stop found at the boundary), every other settled child drains: its published original and usage, no hook, no join.
+  async #complete(job: Job, store: WorkflowCheckpointStore, workflow: EffectiveWorkflow, start: WorkflowCheckpointV1, attempt: string, boundary: Boundary, outcome: StepOutcome, facts: Record<string, boolean>, drain = false):
+    Promise<{ checkpoint: WorkflowCheckpointV1; decision?: WorkflowDecision; id: string; unbound?: string; halt?: Exclude<Completion, { kind: 'done' }> | { kind: 'stop' } }> {
     let checkpoint = start;
     const stepId = checkpoint.position.stepId;
     const join = checkpoint.joins?.[attempt];
     if (join === undefined) {
       const usage = boundary === 'turn' ? await this.#turnUsage(job) : {};
-      const result: WorkflowResult = { stepId, attempt, status: outcome.status, findings: outcome.findings ?? [] };
       if (outcome.unpublished !== true && !(await this.#bind(job, store, checkpoint, attempt, stepId, outcome.attempt))) {
         return { checkpoint, id: '', unbound: stepId };
       }
-      checkpoint = await store.completeAttempt(result, usage, { facts });
+      // The step's after hooks on its bound result (none for one that never ran): the effective result, its receipts and a failure's request completed in one write.
+      const done = await completeHooked(this.#ports, job, store, attempt, { stepId, attempt, status: outcome.status, findings: outcome.findings ?? [] }, outcome.unpublished !== true,
+        (hooked) => store.completeAttempt(hooked.result, usage, completion(hooked, facts)));
+      if (done.kind !== 'done' || done.failed) {
+        return { checkpoint: done.kind === 'done' ? done.checkpoint : checkpoint, id: '', halt: done.kind === 'done' ? { kind: 'stop' } : done };
+      }
+      checkpoint = done.checkpoint;
+      const result = done.result;
       if (boundary === 'turn' && job.session_id !== null) {
         // The Implementer's session the turn left, for the steps that resume it (workflow-agent.ts).
         checkpoint = await store.recordSession(attempt, { provider: 'claude', sourceStepId: stepId, reference: job.session_id });
       }
       return { checkpoint, decision: evaluateSequential(workflow, positionOf(checkpoint), result, contextOf(checkpoint, Date.now())), id: `result:${attempt}` };
     }
-    const reviewers = boundary === 'review' ? await this.#roundReviewers(job, checkpoint, join, outcome) : new Map<string, Settled>();
+    const reviewers = boundary === 'review' ? await roundReviewers(this.#ports.store.jobs, job, checkpoint, join, outcome) : new Map<string, Settled>();
     // A round that did not stop: the join takes the captured round's results, bound to its attempts,
     // when they agree with the round's own decision (a Fix asked: a reviewer blocking; clean: none).
     const read = boundary === 'review' && outcome.status !== 'needs_human' ? await roundJoin(this.#ports.store.jobs, job) : undefined;
     const captured = read !== undefined && (outcome.status === 'findings') === [...read.results.values()].some((each) => each.result.status !== 'pass') ? read : undefined;
+    let halt: Exclude<Completion, { kind: 'done' }> | { kind: 'stop' } | undefined = drain ? { kind: 'stop' } : undefined;
     for (const childId of join.plan.childIds) {
       const child = checkpoint.joins![attempt]!.childAttempts[childId]!;
       if (checkpoint.attempts[child]?.disposition !== 'active') {
@@ -383,12 +378,19 @@ export class WorkflowSteps {
       const after = own === undefined && outcome.status !== 'pass' && CHILD[boundary] !== undefined && join.plan.childIds.indexOf(childId) > join.plan.childIds.indexOf(CHILD[boundary]!);
       const settledAs = own ?? (after ? { outcome: { status: SKIPPED, findings: [] }, usage: {} } : undefined);
       if (settledAs !== undefined) {
-        if (settledAs.outcome.status !== SKIPPED && settledAs.outcome.unpublished !== true && !(await this.#bind(job, store, checkpoint, child, childId))) {
-          return { checkpoint, id: '', unbound: childId };
-        }
-        checkpoint = await store.completeChild(attempt, { stepId: childId, attempt: child, status: settledAs.outcome.status, findings: settledAs.outcome.findings ?? [] }, [], settledAs.usage, { facts });
+        const bound = settledAs.outcome.status === SKIPPED || settledAs.outcome.unpublished === true || (await this.#bind(job, store, checkpoint, child, childId));
+        if (!bound && halt === undefined) return { checkpoint, id: '', unbound: childId };
+        if (!bound) continue; // draining: an unbound child is left as it is
+        // A child that ran: its after hooks first (a skipped or unpublished one, or one draining, runs none); a failure is the run's stop before the join.
+        const plain: WorkflowResult = { stepId: childId, attempt: child, status: settledAs.outcome.status, findings: settledAs.outcome.findings ?? [] };
+        const done = await completeHooked(this.#ports, job, store, child, plain, halt === undefined && settledAs.outcome.status !== SKIPPED && settledAs.outcome.unpublished !== true,
+          (hooked) => store.completeChild(attempt, hooked.result, [], settledAs.usage, completion(hooked, facts)));
+        if (done.kind !== 'done') return { checkpoint, id: '', halt: done }; // stale or held (an after hook's guarded hold, rerun later: #halted): drains nothing
+        halt ??= done.failed ? { kind: 'stop' } : undefined;
+        checkpoint = done.checkpoint;
       }
     }
+    if (halt !== undefined) return { checkpoint, id: '', halt };
     const now = checkpoint.joins![attempt]!;
     const evaluated = evaluateParallel(workflow, { ...positionOf(checkpoint), attempt }, now.plan, now.childAttempts, now.completions, contextOf(checkpoint, Date.now()));
     if (evaluated.kind === 'pending') {
@@ -401,6 +403,38 @@ export class WorkflowSteps {
       ? { source: evaluated.decision.source, findings: evaluated.decision.findings, iterationDelta: 0, kind: 'needs_human', at: checkpoint.position.stepId, reason: { code: 'iteration_cap', cap: captured.cap, edgeId: back.edgeId, edgeIndex: back.edgeIndex } }
       : evaluated.decision;
     return { checkpoint, decision, id: `join:${attempt}` };
+  }
+
+  // The attempt a boundary ends on a run its hook stopped (the cursor's, or this boundary's child), completed with its published original and usage: no hook, no routing, no floor credit of its own.
+  async #drained(job: Job, store: WorkflowCheckpointStore, workflow: EffectiveWorkflow, checkpoint: WorkflowCheckpointV1, boundary: Boundary, outcome: StepOutcome): Promise<void> {
+    const cursor = checkpoint.position.attempt;
+    // A review round's reviewers all end here: each drains from its own record (#complete's drain).
+    if (boundary === 'review' && cursor !== null && checkpoint.joins?.[cursor] !== undefined) return void (await this.#complete(job, store, workflow, checkpoint, cursor, boundary, outcome, {}, true));
+    const childId = CHILD[boundary];
+    const child = cursor === null || childId === undefined ? undefined : checkpoint.joins?.[cursor]?.childAttempts[childId];
+    const attempt = child ?? (cursor !== null && checkpoint.joins?.[cursor] === undefined && endsHere(workflow, checkpoint.position.stepId, boundary) ? cursor : undefined);
+    const stepId = attempt === undefined || checkpoint.attempts[attempt]?.disposition !== 'active' ? undefined : checkpoint.attempts[attempt]!.stepId;
+    if (stepId === undefined || (outcome.unpublished !== true && !(await this.#bind(job, store, checkpoint, attempt!, stepId, outcome.attempt)))) {
+      return;
+    }
+    const result = { stepId, attempt: attempt!, status: outcome.status, findings: outcome.findings ?? [] };
+    const usage = boundary === 'turn' ? await this.#turnUsage(job) : {};
+    await (child !== undefined ? store.completeChild(cursor!, result, [], usage) : store.completeAttempt(result, usage));
+  }
+
+  // What a completion that did not route leaves: a failed hook's durable stop published; an after hook's sandbox stop published as the step's guarded
+  // hold (its native stop; a stale refusal: nothing), then, at a review round, every reviewer begun anew for its rerun (rerunRound); a stale completion: nothing.
+  async #halted(job: Job, halt: Exclude<Completion, { kind: 'done' }> | { kind: 'stop' } | { kind: 'done'; failed: boolean }, boundary: Boundary, checkpoint: WorkflowCheckpointV1): Promise<GateAnswer> {
+    const current = (await this.#ports.store.jobs.read(job.workspace, job.ticket)) ?? job;
+    if (halt.kind === 'stale' || current.created_at !== job.created_at) {
+      return { go: false, job: current };
+    }
+    if (halt.kind !== 'held') {
+      return { go: false, job: await publishHookStop(this.#ports, current) };
+    }
+    const error = await guardedHold(this.#ports, current, halt.held.stop, halt.held.refusal, undefined, true);
+    const published = error === undefined ? current : await this.#stop(current, { source: positionOf(checkpoint), findings: [], iterationDelta: 0, kind: 'needs_human', at: checkpoint.position.stepId, reason: { code: 'result_needs_human' } }, boundary, { classic: error });
+    return { go: false, job: error !== undefined && boundary === 'review' ? await rerunRound(this.#ports, current, checkpoint.position.attempt!).then(() => published) : published };
   }
 
   // The route check (ClassicStop.expect): the steps the evaluator selected to run next (a step, or a
@@ -584,44 +618,6 @@ export class WorkflowSteps {
     return { claude: meta?.cost_usd ?? null };
   }
 
-  // The round's planned reviewers still active, each from its own record (its verdict, items and
-  // usage), aligned with the round's decision as the classic round made it (the status reviews.ts
-  // passes): a stop makes each needs_human; a clean round leaves none blocking (each a pass, its
-  // findings kept); a Fix round with no blocking reviewer (the factory's own items, the ledger's
-  // pending fixes) gives the first planned reviewer the round's Fix item, so the join takes review_fix.
-  async #roundReviewers(job: Job, checkpoint: WorkflowCheckpointV1, join: JoinRecord, outcome: StepOutcome): Promise<Map<string, Settled>> {
-    const reviewers = new Map<string, Settled>();
-    for (const childId of join.plan.childIds) {
-      if (checkpoint.attempts[join.childAttempts[childId]!]?.disposition !== 'active') {
-        continue;
-      }
-      const own = await this.#reviewer(job, childId);
-      const status = outcome.status === 'needs_human' ? 'needs_human' : outcome.status === 'pass' ? 'pass' : own.outcome.status;
-      reviewers.set(childId, { ...own, outcome: { ...own.outcome, status } });
-    }
-    const blocking = [...reviewers.values()].some((each) => isBlocking({ status: each.outcome.status, findings: each.outcome.findings ?? [] }));
-    const first = [...reviewers.keys()][0];
-    if (outcome.status === 'findings' && !blocking && first !== undefined) {
-      const own = reviewers.get(first)!;
-      const fix: ResultFinding = { severity: 'major', path: null, line: null, text: 'The review round asked for a Fix (the factory\'s own items or the ledger\'s open entries).', source: 'factory' };
-      reviewers.set(first, { ...own, outcome: { ...own.outcome, status: 'findings', findings: [...(own.outcome.findings ?? []), fix] } });
-    }
-    return reviewers;
-  }
-
-  // A planned reviewer's outcome from its own record of the iteration.
-  async #reviewer(job: Job, childId: string): Promise<Settled> {
-    const { jobs } = this.#ports.store;
-    const gate = childId === 'codex_gate';
-    const record = gate ? await jobs.readGate(job.workspace, job.ticket, job.iteration).catch(() => undefined) : await jobs.readReview(job.workspace, job.ticket, job.iteration).catch(() => undefined);
-    if (gate && record === undefined && (await gateSkipped(jobs, job))) {
-      // The iteration's gate level skipped the gate: absent, as the classic round counts it. It never
-      // ran, so it published no result; its gate-level record says why.
-      return { outcome: { status: 'pass', unpublished: true }, usage: {} };
-    }
-    return reviewerOutcome(record, gate ? 'codex' : 'claude');
-  }
-
   // A decision followed: applied once, then published (a stop), or the next step begun; steps the
   // classic part already ran in this boundary completed in order, and the evidence check run.
   async #follow(job: Job, workflow: EffectiveWorkflow, store: WorkflowCheckpointStore, start: WorkflowCheckpointV1, firstId: string, firstDecision: WorkflowDecision, boundary: Boundary, stop: ClassicStop, facts: Record<string, boolean>): Promise<GateAnswer> {
@@ -682,8 +678,12 @@ export class WorkflowSteps {
       if (!(await this.#bind(current, store, checkpoint, begun, decision.to))) {
         return this.#unbound(current, workflow, checkpoint, decision.to, boundary, stop);
       }
-      checkpoint = await store.completeAttempt(result, {}, { facts });
-      decision = evaluateSequential(workflow, positionOf(checkpoint), result, contextOf(checkpoint, Date.now()));
+      const done = await completeHooked(this.#ports, current, store, begun, result, true, (hooked) => store.completeAttempt(hooked.result, {}, completion(hooked, facts)));
+      if (done.kind !== 'done' || done.failed) {
+        return this.#halted(current, done, boundary, checkpoint);
+      }
+      checkpoint = done.checkpoint;
+      decision = evaluateSequential(workflow, positionOf(checkpoint), done.result, contextOf(checkpoint, Date.now()));
       id = `result:${begun}`;
       stop = ran.classic === undefined ? stop : { ...stop, classic: ran.classic };
     }

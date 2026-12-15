@@ -41,6 +41,9 @@ export interface PrepareMrOptions {
   onAccepted?: () => Promise<void>;
   retry?: boolean;
   note?: DecisionNote;
+  // The guarded Clean's cancellation (a failed hook of the step): Clean stops before each of its
+  // steps (the rebase's abort, the guard's scan, the target's resolution), throwing the signal's reason.
+  signal?: AbortSignal;
 }
 
 // MR preparation's target: its ref, its commit and whether it is a part's prepared commit.
@@ -194,13 +197,16 @@ export async function prepareWorkflowClean(deps: CleanDeps, job: Job, sensitive:
   }
   const workspace = live?.workspace ?? (await deps.settings.resolve(workspaceName));
   const cwd = job.worktree;
+  options.signal?.throwIfAborted();
   // A rebase left in progress when sf serve restarted during a conflict turn: aborted before the guard reads the worktree, so it sees the change and not the target's files.
   await deps.locks.gitLocked(workspaceName, () => abortRebase(cwd));
+  options.signal?.throwIfAborted();
   await options.beforeGuard?.();
   const scanned = await scanClean(deps, job, workspace, cwd);
   if (scanned !== undefined) {
     return scanned;
   }
+  options.signal?.throwIfAborted();
   const target = await deps.locks.gitLocked(workspaceName, async () => {
     // A rebase left in progress when sf serve restarted during a conflict turn.
     await abortRebase(cwd);

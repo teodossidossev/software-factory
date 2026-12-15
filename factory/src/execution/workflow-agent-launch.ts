@@ -64,6 +64,7 @@ import { claudeExecutable, SANDBOX_UNAVAILABLE } from '../session-wrapper.js';
 import { ARBITER_DEADLINE_MS, ARBITER_REPLY_JSON_SCHEMA, arbiterReplySchema, CODEX_PROBE_MS, parseReply } from '../workflow-arbiter.js';
 import { type ArbiterReply, type ArbiterUsage, type ArbiterVendor, SANDBOX_REFUSAL_REASONS } from '../workflow-decision-records.js';
 import type { WorkflowCheckpointV1 } from '../workflow-checkpoint-schema.js';
+import type { AttemptHooks, HookAgentHold } from './workflow-hooks.js';
 import type { EffectiveWorkflow } from '../workflow.js';
 import { type PinnedLaunch, pinnedLaunch, prepareWorkflowStepSkills, skillFailure, type SkillHold, type StepSkills, trustedLaunch } from './workflow-skill-launch.js';
 
@@ -122,7 +123,7 @@ export interface SandboxRefusal {
 // decision request (sandbox_unavailable) or the native login hold, before any round or Fix logic.
 export type AgentHold =
   | { kind: 'needs_human'; code: typeof SANDBOX_UNAVAILABLE; message: string; refusal: SandboxRefusal }
-  | { kind: 'needs_human'; code: typeof WORKFLOW_AUTH_REFRESH_REQUIRED; message: string; vendor: ArbiterVendor } | SkillHold; // SkillHold: a pinned skill missing or corrupt
+  | { kind: 'needs_human'; code: typeof WORKFLOW_AUTH_REFRESH_REQUIRED; message: string; vendor: ArbiterVendor } | SkillHold | HookAgentHold; // SkillHold: a pinned skill missing or corrupt; HookAgentHold: a hook's stop
 // The first stderr line of an acknowledged launch: this, a space and the attempt's nonce.
 export const ACK_PREFIX = 'SF-ARBITER-READY';
 // The flags `codex exec --help` must show.
@@ -644,6 +645,7 @@ export interface AgentLaunch {
   // ownedImplementerSession), for the writing roles; null: none owned, the session starts fresh.
   ownedSession?: string | null | undefined;
   pinned?: PinnedLaunch | undefined; // a pin-bearing job's selection (pinnedLaunch), in place of skills; undefined: pinless
+  hooks?: AttemptHooks | undefined; // the attempt's before and during.started hooks (src/execution/workflow-hooks.ts); absent: none
 }
 
 // The option SessionOptions, ReviewOptions and GateOptions take; absent: the classic launch.
@@ -673,9 +675,8 @@ export async function agentLaunchFor(ports: WorkflowPorts, job: Job, role: Agent
   const recorded = pinned !== undefined ? undefined : await jobSkills(config.stateDir, ports.store.jobs.eventsPath(job.workspace, job.ticket)).catch(() => undefined);
   const named = (names: readonly string[]): string[] => (recorded === undefined ? [] : names.map((name) => join(recorded.folder, name)));
   const jobDir = ports.store.jobs.dir(job.workspace, job.ticket);
-  // The job's path denials, as its classic sessions get them (the gate's and the Implementer's). A
-  // refusal of their own (user_settings_weaken_sandbox) stops the step with its code, as there; any
-  // other failure leaves none, and the launch refuses.
+  // The job's path denials, as its classic sessions get them (the gate's and the Implementer's). A refusal of their own
+  // (user_settings_weaken_sandbox) stops the step with its code, as there; any other failure leaves none, and the launch refuses.
   const checkout = (await ports.settings.resolve?.(job.workspace).catch(() => undefined))?.workCheckout ?? job.worktree;
   const worktree = job.worktree;
   const buildDenials = (): Promise<AgentLaunch['denials']> => pathDenials({ session: 'job', workspace: job.workspace, checkout, worktree, stateDir: config.stateDir, worktreeRoot: config.worktreeRoot })
@@ -695,14 +696,13 @@ export async function agentLaunchFor(ports: WorkflowPorts, job: Job, role: Agent
   return {
     agentLaunch: {
       context, jobDir, worktree: job.worktree, stateDir: config.stateDir, configDir: configDir(), env: process.env,
-      // The Implementer's chosen skills that exist, as the classic wrapper binds them (a missing one is
-      // the job's skill_missing, never a refusal).
+      // The Implementer's chosen skills that exist, as the classic wrapper binds them (a missing one is the job's skill_missing, never a refusal).
       bwrapPath: findBwrap(), sandboxOn: config.sandbox !== undefined, skills: WRITE_ROLES.includes(role) ? named(recorded?.roles.implementer ?? []).filter(existsSync) : [],
       skillSources: [...new Set([...named(Object.values(recorded?.roles ?? {}).flat()), ...(config.reviewSkill === undefined ? [] : [config.reviewSkill]), ports.store.jobs.lastReviewSkillDir(job.workspace, job.ticket)])],
-      // The grant as the claim froze it for the approved text (the approval is checked at the claim:
-      // the Fix sections the run appends later change the Task's sha256, never the grant).
+      // The grant as the claim froze it for the approved text (the approval is checked at the claim: the Fix sections the run appends later change the Task's sha256, never the grant).
       grant: job.workflow_write_grant, denials, denialsAgain: buildDenials, ...(pinned !== undefined ? { pinned } : {}),
       ...(WRITE_ROLES.includes(role) ? { ownedSession: (await ownedImplementerSession(jobDir, job).catch(() => undefined)) ?? null } : {}),
+      hooks: position === undefined ? undefined : await (await import('./workflow-hooks.js')).attemptHooksFor(ports, job, position),
     },
   };
 }

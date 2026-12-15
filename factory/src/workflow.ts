@@ -13,8 +13,8 @@
 // must be a regular file in a workflows folder that is not a symbolic link either; when the folder
 // or the file does not exist the workspace runs the classic template.
 //
-// The merge: a binding entry of the overlay (an executor, an action, a command or a decision) adds a
-// name or replaces the template's entry whole; a
+// The merge: a binding entry of the overlay (an executor, an action, a command, a decision or a hook)
+// adds a name or replaces the template's entry whole; a
 // patch under steps replaces the named fields of a template step whole (null sets a nullable field
 // to null), and its preview only on the template's builtin handover step, as the template declares
 // it before the overlay changes anything; each insert_after entry puts a step after a step of a sequential group, a template
@@ -40,7 +40,7 @@ import { FactoryError } from './errors.js';
 import { configDir, loadRegistry, WORKSPACE_NAME_PATTERN } from './registry.js';
 import type { TaskOverride, TaskWorkflow } from './task-workflow.js';
 import { checkDecisionBindings } from './workflow-decision-policy.js';
-import { checkWorkflow, type Path, type Problem } from './workflow-graph.js';
+import { checkWorkflow, hookProblems, type Path, type Problem } from './workflow-graph.js';
 import {
   APPROVAL_POLICY_FIELDS, APPROVAL_STAGE, approvalMode, effectiveWorkflowSchema, type Group, isGroup, legacyEffectiveWorkflowSchema, type Node, overlaySchema, PATCH_FIELDS, PLAN_REVISION_POLICY_FIELDS,
   PLAN_REVISION_STAGE, planningSource, PREVIEW_TARGET_ONLY, previewTargets, REQUEST_POLICY_FIELDS, REQUEST_STAGE, type Step, TASK_CHECK_STAGE, type Template, TEMPLATE_ONLY_FIELDS,
@@ -347,15 +347,16 @@ function checkEffective(root: Json, provenance: WeakMap<object, Provenance>, pat
 // A value checked as an effective workflow: the effective schema (the template's, the plan check's
 // policy allowed on the task_check planning stage), then the references and the graph (a literal
 // model only on an agent step, skills only on a Claude or Codex one, each registered when registered
-// is given), and the decision bindings against the registry (src/workflow-decision-policy.ts); cite
-// turns the problems into the error thrown. The one validator of checkEffective and validateEffectiveWorkflow.
+// is given), the steps' hooks (hookProblems: registered, on no human step and no builtin commit,
+// handover or push) and the decision bindings against the registry (src/workflow-decision-policy.ts);
+// cite turns the problems into the error thrown. The one validator of checkEffective and validateEffectiveWorkflow.
 // legacy: a pinless snapshot's workflow, its skills under the rules it was written with (legacyEffectiveWorkflowSchema).
 function checkTemplate(value: unknown, cite: (problems: Problem[]) => WorkflowError, registered?: ReadonlySet<string>, legacy = false): Template {
   const parsed = (legacy ? legacyEffectiveWorkflowSchema : effectiveWorkflowSchema).safeParse(value);
   if (!parsed.success) {
     throw cite(issueProblems(parsed.error.issues, value, []));
   }
-  const problems = [...checkWorkflow(parsed.data, registered, !legacy), ...checkDecisionBindings(parsed.data)];
+  const problems = [...checkWorkflow(parsed.data, registered, !legacy), ...hookProblems(parsed.data), ...checkDecisionBindings(parsed.data)];
   if (problems.length > 0) {
     throw cite(problems);
   }
@@ -381,7 +382,7 @@ function merge(root: Template, overlay: Source, provenance: WeakMap<object, Prov
     provenance.get(target)!.fields.set(field, origin);
   };
   const problems: Diagnostic[] = previewTargets(root, value.steps ?? {}).map((id) => diagnostic({ source: overlay, path: ['steps', id, 'preview'] }, PREVIEW_TARGET_ONLY));
-  for (const map of ['executors', 'actions', 'commands', 'decisions'] as const) {
+  for (const map of ['executors', 'actions', 'commands', 'decisions', 'hooks'] as const) {
     const entries = value.bindings?.[map];
     if (entries === undefined) {
       continue;

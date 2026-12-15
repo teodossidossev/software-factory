@@ -32,6 +32,7 @@ import { CAP_SETTINGS, isGroup } from './workflow-schema.js';
 import { FactoryError } from './errors.js';
 import { canonical, canonicalSha256, isRecord, SHA256, stateError, type VerifiedSnapshot } from './workflow-snapshot.js';
 import { type ContinuationIntent, intentSchema as journalSchema } from './workflow-continuation-journal.js';
+import { type HookReceiptV1, hookReceiptSchema, hooksCoherent, type HookStagedResult, resultEvidenceSchema } from './workflow-hook-checkpoint.js';
 
 export const CHECKPOINT_FILE = 'workflow.checkpoint.json';
 
@@ -157,6 +158,10 @@ export interface WorkflowCheckpointV1 {
   arbitrations?: Record<string, ArbitrationRecordV1>;
   // The notice of each resolution the arbiter made, by resolution ID; absent reads as none.
   arbitration_notices?: Record<string, WorkflowArbitrationNoticeV1>;
+  // The receipts of the run's hook runs, in the order they ran, and the original result each
+  // attempt's after hooks read, by attempt (src/workflow-hook-checkpoint.ts); absent reads as none.
+  hook_receipts?: HookReceiptV1[];
+  hook_results?: Record<string, HookStagedResult>;
 }
 
 // The actions a continuation carries out, and where it goes: the workflow's decision (its classic
@@ -196,7 +201,7 @@ const provider = z.enum(PROVIDERS);
 const edgeUses = z.record(z.string().regex(/^(?:0|[1-9][0-9]*)$/), count);
 const finding = z.strictObject({ severity: z.enum(RESULT_SEVERITIES), path: z.string().nullable(), line: z.int().min(1).nullable(), text: z.string(), source: z.string() });
 // A result's status, or skipped: the step never ran (src/workflow-conditions.ts's SKIPPED).
-const result = z.strictObject({ stepId: id, attempt: z.string(), status: z.enum([...RESULT_STATUSES, 'skipped']), findings: z.array(finding) });
+const result = z.strictObject({ stepId: id, attempt: z.string(), status: z.enum([...RESULT_STATUSES, 'skipped']), findings: z.array(finding), evidence: z.array(resultEvidenceSchema).optional() });
 const source = z.strictObject({ stepId: id, attempt: z.string().nullable(), iterations: count, edgeUses });
 const providerLimit = z.strictObject({ provider, resets_at: time, policy: z.enum(['auto', 'manual']) });
 const edgeRef = { edgeId: id, edgeIndex: count };
@@ -272,6 +277,8 @@ const checkpointSchema = z.strictObject({
   continuations: z.record(z.string().regex(CONTINUATION_KEY), continuationSchema).optional(),
   arbitrations: z.record(z.string().regex(SHA256), arbitrationRecordSchema).optional(),
   arbitration_notices: z.record(z.string().regex(SHA256), arbitrationNoticeSchema).optional(),
+  hook_receipts: z.array(hookReceiptSchema).optional(),
+  hook_results: z.record(attemptId, z.strictObject({ original: result, ref: resultRefSchema.nullable() })).optional(),
 });
 
 // The key of an effect: the canonical SHA-256 of its intent's fields but key and attempt.
@@ -314,7 +321,7 @@ export function effectSettled({ receipt, proof }: EffectRecord, disposition: Att
 // snapshot (src/workflow-decision-records.ts's entryCoherent).
 function coherent(checkpoint: WorkflowCheckpointV1): boolean {
   return Object.entries(checkpoint.decision_requests ?? {}).every(([key, entry]) => entryCoherent(key, entry, checkpoint)) && coherentRun(checkpoint)
-    && Object.entries(checkpoint.continuations ?? {}).every(([key, record]) => continuationCoherent(checkpoint, key, record)) && arbitrationCoherent(checkpoint);
+    && Object.entries(checkpoint.continuations ?? {}).every(([key, record]) => continuationCoherent(checkpoint, key, record)) && arbitrationCoherent(checkpoint) && hooksCoherent(checkpoint);
 }
 
 // The arbiter's records hold together: each arbitration is of a request of the run, under its ID,

@@ -27,6 +27,22 @@ import {
   WORKFLOW_AUTH_REFRESH_REQUIRED,
 } from './workflow-agent-launch.js';
 import { withSkills } from './workflow-skill-launch.js';
+import { hookHold } from './workflow-hooks.js';
+
+// A guarded launch's before hooks (launch.hooks, src/execution/workflow-hooks.ts), run before anything
+// of the attempt is prepared: undefined when the provider may start; the hold of a failed hook; null
+// when the attempt was cancelled meanwhile (nothing starts, nothing is held). signal: the attempt's
+// cancellation, which cancels its hooks too.
+async function hooksBefore(launch: AgentLaunch, signal?: AbortSignal): Promise<AgentHold | null | undefined> {
+  if (launch.hooks === undefined) {
+    return undefined;
+  }
+  if (signal !== undefined) {
+    launch.hooks.link(signal);
+  }
+  const ran = await launch.hooks.before();
+  return ran === 'ok' ? undefined : ran === 'cancelled' ? null : launch.hooks.hold();
+}
 
 // How long a guarded agent's wrapper may take to acknowledge its mounts.
 export const AGENT_ACK_MS = 60_000;
@@ -98,10 +114,25 @@ export class GuardedClaudeSpawn {
   // The wrapper's stderr, the acknowledgement read from it.
   readonly #stderr: EarlyStderr;
 
-  // ackMs: how long the acknowledgement is waited for (AGENT_ACK_MS; tests shorten it).
+  // ackMs: how long the acknowledgement is waited for (AGENT_ACK_MS; tests shorten it). The accepted
+  // acknowledgement is the attempt's confirmed startup: its during.started hooks (launch.hooks) are
+  // signalled then, once; a failed one kills the wrapper (the provider with it).
   constructor(readonly launch: AgentLaunch, readonly prepared: GuardedLaunch, current: () => boolean, readonly ackMs = AGENT_ACK_MS) {
-    this.ack = new Acknowledgement(prepared.nonce, current, () => this.#refuse(), () => approval(this.#child).end(`${prepared.nonce}\n`));
+    this.ack = new Acknowledgement(prepared.nonce, current, () => this.#refuse(), () => {
+      approval(this.#child).end(`${prepared.nonce}\n`);
+      void launch.hooks?.onStarted();
+    });
     this.#stderr = new EarlyStderr(this.ack);
+    launch.hooks?.onCancel(() => this.#child?.kill('SIGKILL'));
+  }
+
+  // A turn that ended with a result: its hold when one of its during.started hooks stopped it
+  // (awaited even when the turn ended first), as a turn failure, with the turn's measured cost (costUsd:
+  // its result's, null when not reported); else undefined.
+  async hookFailure(costUsd: number | null = null): Promise<TurnError | undefined> {
+    const stop = await this.launch.hooks?.settled();
+    const hold = stop === undefined ? undefined : hookHold(stop, { claude: costUsd });
+    return hold === undefined ? undefined : new TurnError(hold.code, hold.message, { hold });
   }
 
   // The listed entry (prepared.listed) the wrapper failed to start on, gone since, while Claude Code
@@ -141,6 +172,8 @@ export class GuardedClaudeSpawn {
     // stdio: the SDK's three pipes, nothing on 3, the approval pipe on APPROVAL_FD (4).
     const child = spawn(this.launch.bwrapPath!, [...wrapper, '--', ...this.prepared.command(script, args)], { cwd: this.launch.worktree, env, signal: options.signal, stdio: ['pipe', 'pipe', 'pipe', 'ignore', 'pipe'] });
     this.#child = child;
+    // The SDK's cancellation of the attempt (a closed session, an aborted turn) cancels its hooks.
+    this.launch.hooks?.link(options.signal);
     approval(child).on('error', () => undefined);
     const timer = setTimeout(() => this.ack.state === 'waiting' && this.#refuse(), this.ackMs);
     this.#closed = new Promise((settle) => {
@@ -164,12 +197,19 @@ export class GuardedClaudeSpawn {
 
   // The hold the attempt ended with, once its process closed (at most CLOSE_WAIT_MS): a wrapper that
   // could not be built or an acknowledgement that never came right (a refusal), else a failed
-  // login; undefined when neither (cancelled attempts included: they are reaped, never held).
-  async hold(cancelled: boolean): Promise<AgentHold | undefined> {
+  // login; undefined when neither (cancelled attempts included: they are reaped, never held). costUsd:
+  // the cost the turn's result reported (null: none reported), carried by a during hook's hold to the
+  // failed attempt's completion; undefined when no result came (the hold carries no usage).
+  async hold(cancelled: boolean, costUsd?: number | null): Promise<AgentHold | undefined> {
     if (this.#closed !== undefined && this.ack.state !== 'ok') {
       let timer: NodeJS.Timeout | undefined;
       await Promise.race([this.#closed, new Promise<void>((settle) => (timer = setTimeout(settle, CLOSE_WAIT_MS)))]);
       clearTimeout(timer);
+    }
+    // A during.started hook that stopped the attempt ends it with its hold, whatever else it ended with.
+    const stop = await this.launch.hooks?.settled();
+    if (stop !== undefined && !cancelled) {
+      return costUsd === undefined ? hookHold(stop) : hookHold(stop, { claude: costUsd });
     }
     if (cancelled) {
       return undefined;
@@ -184,8 +224,13 @@ export class GuardedClaudeSpawn {
 // The guarded spawn of an Implementer turn (src/session.ts): its scratch, policy and lease for the
 // turn; a refusal is the turn's failure with its hold, before anything started. denyRead: the
 // session's read denials, hidden again over the worktree; current: false once the turn was cancelled
-// (the session closed or its turn aborted), when an acknowledgement no longer counts.
-export async function guardedTurn(launch: AgentLaunch, denyRead: readonly string[], current: () => boolean): Promise<GuardedClaudeSpawn> {
+// (the session closed or its turn aborted), when an acknowledgement no longer counts; signal: the
+// turn's cancellation (the session's close, the turn's abort), which cancels its hooks.
+export async function guardedTurn(launch: AgentLaunch, denyRead: readonly string[], current: () => boolean, signal?: AbortSignal): Promise<GuardedClaudeSpawn> {
+  const before = await hooksBefore(launch, signal);
+  if (before !== undefined) {
+    throw before === null ? new TurnError('turn_failed', 'The turn was cancelled before it started.') : new TurnError(before.code, before.message, { hold: before });
+  }
   const prepared = await prepareGuardedLaunch(launch, denyRead);
   if (!('scratch' in prepared)) {
     const hold = prelaunchHold(launch, prepared);
@@ -201,6 +246,12 @@ const prelaunchHold = (launch: AgentLaunch, failed: { refusal: SandboxRefusalRea
 export async function runGuardedStructured<T>(prompt: string, options: ReviewOptions & { agentLaunch: AgentLaunch }, session: StructuredSession<T>): Promise<StructuredOutcome<T>> {
   const { agentLaunch: launch, ...classic } = options;
   const startedAt = new Date().toISOString();
+  const before = await hooksBefore(launch, options.signal);
+  if (before !== undefined) {
+    // A failed before hook starts nothing and costs nothing; a cancelled one is reaped, never held.
+    const hold = before ?? undefined;
+    return { ok: false, message: hold?.message ?? 'The session was cancelled before it started.', usage: null, model: null, startedAt, endedAt: new Date().toISOString(), ...(hold !== undefined ? { hold } : {}) };
+  }
   const prepared = await prepareGuardedLaunch(launch);
   if (!('scratch' in prepared)) {
     const hold = prelaunchHold(launch, prepared);
@@ -215,6 +266,12 @@ export async function runGuardedStructured<T>(prompt: string, options: ReviewOpt
         await classic.onMessage?.(message);
       },
     }, session);
+    // A session that ended with its answer while a during.started hook failed is held all the same, its usage kept.
+    const stop = outcome.ok ? await launch.hooks?.settled() : undefined;
+    const hooked = stop === undefined || !outcome.ok ? undefined : hookHold(stop, { claude: outcome.costUsd });
+    if (hooked !== undefined) {
+      return { ok: false, message: hooked.message, usage: outcome.usage, model: outcome.model, startedAt: outcome.startedAt, endedAt: outcome.endedAt, hold: hooked };
+    }
     const hold = outcome.ok ? undefined : await guarded.hold(options.signal.aborted);
     return hold === undefined || outcome.ok ? outcome : { ...outcome, message: hold.message, hold, ...(hold.code === SANDBOX_UNAVAILABLE ? { usage: null } : {}) };
   } finally {
@@ -263,6 +320,11 @@ async function guardedCodexAttempt<T>(prompt: string, launch: AgentLaunch, class
   const startedAt = new Date().toISOString();
   const held = (hold: AgentHold): { outcome: CodexOutcome<T> } => ({ outcome: { ok: false, message: hold.message, tokens: noTokens(), startedAt, endedAt: new Date().toISOString(), hold } });
   const refused = (reason: SandboxRefusalReason, id?: string): { outcome: CodexOutcome<T> } => held(refusalHold(launch, reason, id));
+  const before = await hooksBefore(launch, signal);
+  if (before !== undefined) {
+    // A failed before hook starts nothing and costs nothing; a cancelled one is reaped, never held.
+    return before === null ? { outcome: { ok: false, message: 'The run was cancelled before it started.', tokens: noTokens(), startedAt, endedAt: new Date().toISOString() } } : held(before);
+  }
   const prepared = await prepareGuardedLaunch(launch, [], classic.images ?? []);
   if (!('scratch' in prepared)) {
     return held(prelaunchHold(launch, prepared));
@@ -282,7 +344,12 @@ async function guardedCodexAttempt<T>(prompt: string, launch: AgentLaunch, class
       approve?.end();
       stop.abort();
     };
-    const ack = new Acknowledgement(prepared.nonce, () => !signal.aborted, refuse, () => approve?.end(`${prepared.nonce}\n`));
+    // The accepted acknowledgement is the run's confirmed startup: its during.started hooks signalled once; a failed one stops the run.
+    const ack = new Acknowledgement(prepared.nonce, () => !signal.aborted, refuse, () => {
+      approve?.end(`${prepared.nonce}\n`);
+      void launch.hooks?.onStarted();
+    });
+    const unhook = launch.hooks?.onCancel(() => stop.abort());
     const stderr = new EarlyStderr(ack);
     const timer = setTimeout(() => ack.state === 'waiting' && refuse(), AGENT_ACK_MS);
     let authFailed = false;
@@ -302,7 +369,16 @@ async function guardedCodexAttempt<T>(prompt: string, launch: AgentLaunch, class
         authFailed ||= codexAuthFailed(event);
         await classic.onEvent?.(event);
       },
-    }, task).finally(() => clearTimeout(timer));
+    }, task).finally(() => {
+      clearTimeout(timer);
+      unhook?.();
+    });
+    // A failed during.started hook holds the run, its measured tokens kept, whatever it ended with.
+    const stopped = await launch.hooks?.settled();
+    if (stopped !== undefined && !signal.aborted) {
+      const hold = hookHold(stopped, { codex: outcome.tokens.input + outcome.tokens.output });
+      return { outcome: outcome.ok ? { ok: false, message: hold.message, tokens: outcome.tokens, startedAt: outcome.startedAt, endedAt: outcome.endedAt, hold } : { ...outcome, message: hold.message, hold } };
+    }
     if (outcome.ok || signal.aborted) {
       return { outcome };
     }

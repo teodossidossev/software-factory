@@ -317,7 +317,8 @@ function overlayPaths(step: Step, kind: WorkflowViewStep['executor_kind'], origi
   if (origin === 'inserted') {
     return ['insert_after[].step'];
   }
-  return PATCH_FIELDS.filter((field) => (field === 'enabled' ? step.optional === true : field === 'command' || field === 'lock' || field === 'ports' ? kind === 'command' : true))
+  // A step's hooks are not listed here: the page does not draw them yet.
+  return PATCH_FIELDS.filter((field) => field !== 'hooks' && (field === 'enabled' ? step.optional === true : field === 'command' || field === 'lock' || field === 'ports' ? kind === 'command' : true))
     .map((field) => {
       const only = kind === 'agent' || kind === null ? undefined : NOT_AGENT_ONLY[field];
       return `steps.${step.id}.${field}${only === undefined ? '' : ` (${only} only)`}`;

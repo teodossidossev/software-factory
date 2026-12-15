@@ -40,13 +40,14 @@ import { createImplementerSession, LOGIN_EXHAUSTED_CODE, LOGIN_EXHAUSTED_MESSAGE
 import { changeNote, type FixPack, fixSectionBlock, freshFixPrompt, implementCommand, pendingFixBlock, readJobFindings, resumedFixPrompt } from './prompts.js';
 import { exists, type FixOptions, type Live } from './shared.js';
 import { pinClassic, type WorkflowPorts } from './workflow-dispatch-recovery.js';
-import { holdDecisionLock, refusePendingDecision, requestHold } from './workflow-decisions.js';
+import { requestHold } from './workflow-decisions.js';
+import { guardedChange, refuseAtHookStop } from './workflow-hook-holds.js';
 import { appendKeyedFix, sayEvidence } from './continuation-effects.js';
 import { goOnChoice, journaledChoice, journaledJobWrite, journaledLaunch, journaledLedger, journaledReset, launchKey, planLaunch } from './continuation-journal.js';
-import type { HeldLock } from '../pid-lock.js';
 import { planSay, recordBatchSettles, recordSay } from '../user-actions.js';
 import { applyRecoveryFix, checkRecoveryFix, type LandingRecovery } from './auto-land-recovery.js';
 import { atHeldStep, heldPreparation, holdOf, publishHold, rerunHeldRound } from './agent-holds.js';
+import { atGuardedStop } from './workflow-guarded-decisions.js';
 
 type Success = Extract<IdleOutcome, { ok: true }>;
 
@@ -576,30 +577,10 @@ export class TurnsPart {
     return this.#peers.control.request(workspaceName, ticket, { kind: 'say', message }) as Promise<{ state: JobState; queued: boolean }>;
   }
 
-  // A change sf serve makes to the job's files outside its runner, which the operation lock cannot
-  // hold (the file's serialized section is held by a Send while it takes that lock and waits for the
-  // runner). Refused first, before any effect, while a workflow decision of the job's run is pending
-  // (the job-scoped lock's check). Then read, first in the change's section (its job read, or its
-  // check before the first removal), takes the decision lock (holdDecisionLock; a staging takes it
-  // too) and checks again; the lock is held until
-  // the change settled, so a staging comes wholly before or after the check and the write. The lock
-  // order is the section, then the decision lock: a staging holds no section.
-  async #guarded<T>(workspaceName: string, ticket: string, change: (read: () => Promise<Job | undefined>) => Promise<T>): Promise<T> {
-    await lockedJob(this.#locks, { workspace: workspaceName, ticket }, async () => undefined);
-    let held: HeldLock | undefined;
-    const read = async (): Promise<Job | undefined> => {
-      held ??= await holdDecisionLock(this.#settings.config.stateDir, { workspace: workspaceName, ticket });
-      const job = await this.#store.jobs.read(workspaceName, ticket);
-      if (job !== undefined) {
-        await refusePendingDecision(this.#holdPorts(), job);
-      }
-      return job;
-    };
-    try {
-      return await change(read);
-    } finally {
-      await held?.release();
-    }
+  // A change sf serve makes to the job's files outside its runner, under the decision lock
+  // (workflow-hook-holds.ts's guardedChange).
+  #guarded<T>(workspaceName: string, ticket: string, change: (read: () => Promise<Job | undefined>) => Promise<T>): Promise<T> {
+    return guardedChange(this.#holdPorts(), { workspace: workspaceName, ticket }, change);
   }
 
   // Send of the last review's comments on the dashboard: the stored texts of the comments the page
@@ -637,6 +618,7 @@ export class TurnsPart {
     if (!statesWith('sayable').includes(job.state)) {
       throw new FactoryError('invalid_state', `sf say needs working, awaiting_review, needs_human, ready_for_human_review or handed_over; the job is ${job.state}.`);
     }
+    refuseAtHookStop(job); // a failed hook takes no message: Restart or Abort
     if (job.state === 'handed_over') {
       this.#peers.handover.checkHandedOverJob(job, 'sf say');
     }
@@ -691,8 +673,8 @@ export class TurnsPart {
         // The last review's comments a Send is sending go only while the job still waits for the
         // User at the iteration the Send checked: a message that came first may have moved it on.
         await checkLastReviewSend(this.#store.jobs, job, message);
-        // Go on at a guarded launch's hold of a review round runs that round again (agent-holds.ts).
-        const rerun = atHeldStep(job) ? await rerunHeldRound(this.#holdPorts(), (next) => this.#peers.reviews.startReview(next), job, message) : undefined;
+        // Go on at a guarded launch's hold of a review round, or at its reviewer's after hook's guarded stop, runs that round again (agent-holds.ts).
+        const rerun = atHeldStep(job) || atGuardedStop(job) ? await rerunHeldRound(this.#holdPorts(), (next) => this.#peers.reviews.startReview(next), job, message) : undefined;
         if (rerun !== undefined) return rerun;
       }
       // Read on the job as it stopped, before anything below changes it; an unreadable ledger

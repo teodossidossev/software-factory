@@ -40,6 +40,8 @@ import type { ClassicPair } from './workflow-dispatch.js';
 import { stepHandler } from './workflow-dispatch-adapters.js';
 import { RECOVERY_INVALID, validateRecovery, type WorkflowPorts } from './workflow-dispatch-recovery.js';
 import { decisionRequestFor } from './workflow-decisions.js';
+import { HOOK_FAILED, HOOK_FAILED_MESSAGE } from '../workflow-hook-checkpoint.js';
+import { hookStopError } from './workflow-hook-holds.js';
 
 export { BUILTIN_UNAVAILABLE, WORKFLOW_BUILTIN_STOP, WORKFLOW_COMMAND_SANDBOX_STOP };
 
@@ -81,6 +83,8 @@ export function guardedStopMessage(stop: GuardedStop, reason?: string): string {
       return 'A workflow command changed a protected file (.git, the agent configuration, a workflow or skill file).';
     case 'command_unavailable':
       return `The workflow command could not run: ${reason ?? 'it could not be executed'}.`;
+    case 'hook_failed':
+      return HOOK_FAILED_MESSAGE;
   }
 }
 
@@ -164,7 +168,14 @@ export function stoppedEvidence(checkpoint: WorkflowCheckpointV1, attempt: strin
 
 // The stop a typed stop publishes (the file's header): the decision_requested pair of its staged
 // request, the native pair, or undefined for a stale refusal (dropped). Only under the operation lock.
-export async function guardedHold(ports: WorkflowPorts, job: Job, stop: GuardedStop, refusal: GuardedRefusal | undefined, reason?: string): Promise<ClassicPair | undefined> {
+// hook: the stop of an after hook of the step (its result bound before its hooks ran): its refusal is
+// the hook's, so neverStarted (the adapter's proof) does not apply; while it is current, its native
+// pair, whose Go on runs the held step again (no request: its proof would be the adapter's).
+export async function guardedHold(ports: WorkflowPorts, job: Job, stop: GuardedStop, refusal: GuardedRefusal | undefined, reason?: string, hook = false): Promise<ClassicPair | undefined> {
+  if (stop === HOOK_FAILED) {
+    // A failed hook of the step: the run's durable stop (workflow-hook-holds.ts), its request's event once.
+    return hookStopError(ports, job);
+  }
   const native: ClassicPair = { code: stop, message: guardedStopMessage(stop, reason) };
   if ((stop !== 'sandbox_unavailable' && stop !== BUILTIN_UNAVAILABLE) || refusal === undefined) {
     return native;
@@ -187,9 +198,9 @@ export async function guardedHold(ports: WorkflowPorts, job: Job, stop: GuardedS
     return native;
   }
   const current = run.snapshot_digest === snapshot.digest && launchCurrent(checkpoint, run) && (run.attempt !== null || run.iterations === checkpoint.counters.iterations)
-    && (stepHandler(snapshot.payload.workflow, run.step_id) ?? '') === run.executor.handler && neverStarted(checkpoint, run);
-  if (!current) {
-    return undefined;
+    && (stepHandler(snapshot.payload.workflow, run.step_id) ?? '') === run.executor.handler && (hook || neverStarted(checkpoint, run));
+  if (!current || hook) {
+    return current ? native : undefined;
   }
   const proof = await recordGuardedRefusal(ports.store.jobs.dir(job.workspace, job.ticket), refusal);
   const decision: Extract<WorkflowDecision, { kind: 'needs_human' }> = { source: { stepId: '', attempt: null, iterations: 0, edgeUses: {} }, findings: [], iterationDelta: 0, kind: 'needs_human', at: '', reason: { code: 'result_needs_human' } };

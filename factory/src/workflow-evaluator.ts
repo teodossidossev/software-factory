@@ -65,8 +65,10 @@ export interface WorkflowPosition {
 }
 
 // A node's result: its status and findings, those of the unified step result.
-// A skipped status: the step never ran (src/workflow-conditions.ts's SKIPPED).
-export type WorkflowResult = { stepId: string; status: ResultStatus } & Pick<ReviewResult, 'attempt' | 'findings'>;
+// A skipped status: the step never ran (src/workflow-conditions.ts's SKIPPED). evidence: the bound
+// result's own evidence, kept with the citations its after hooks added (src/workflow-hook-checkpoint.ts);
+// absent on a result no hook touched.
+export type WorkflowResult = { stepId: string; status: ResultStatus; evidence?: ReviewResult['evidence'] } & Pick<ReviewResult, 'attempt' | 'findings'>;
 
 // A provider's measured total for the job (Claude in API-equivalent USD, Codex in input plus
 // output tokens) and whether every attempt so far was measured.

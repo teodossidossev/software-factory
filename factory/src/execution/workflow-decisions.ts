@@ -69,6 +69,8 @@ import { latestRound, postReviewBudget, unreconciled } from './workflow-dispatch
 import { checkpointStore, contextOf, RECOVERY_INVALID, validateRecovery, type WorkflowPorts } from './workflow-dispatch-recovery.js';
 import { continueWith, goingOn } from './workflow-decision-continue.js';
 import { journalOf } from './continuation-journal.js';
+import { HOOK_FAILED, HOOK_FAILED_MESSAGE } from '../workflow-hook-checkpoint.js';
+import { hookReceiptProved, isHookRequest, refuseAtHookStop, replayHookAbort, restartExempt } from './workflow-hook-holds.js';
 
 export const DECISION_REQUESTED = 'decision_requested';
 
@@ -261,7 +263,7 @@ async function hasRequestEvent(ports: WorkflowPorts, job: Job, id: string): Prom
 }
 
 // The decision_requested event of a request, once, with the native stop code the request kept.
-async function appendRequestEvent(ports: WorkflowPorts, job: Job, entry: Pick<DecisionRequestEntry, 'request' | 'head'>): Promise<void> {
+export async function appendRequestEvent(ports: WorkflowPorts, job: Job, entry: Pick<DecisionRequestEntry, 'request' | 'head'>): Promise<void> {
   if (!(await hasRequestEvent(ports, job, entry.request.id))) {
     const { request } = entry;
     await ports.store.jobs.appendEvent(job.workspace, job.ticket, { ts: now(), iteration: job.iteration, type: 'decision_requested', request_id: request.id, category: request.category, head: entry.head, stop_code: request.stop_code });
@@ -328,6 +330,12 @@ export const carryingDecisions = new Set<string>();
 // <state>/locks/decision-<workspace>-<ticket>.lock, a lock of its holder's process.
 const decisionLockPath = (stateDir: string, job: Pick<Job, 'workspace' | 'ticket'>): string => join(stateDir, 'locks', `decision-${job.workspace}-${job.ticket}.lock`);
 
+// Work under the job's decision lock (a staging's, the failed hook's request with its receipt among
+// them: src/execution/workflow-hooks.ts), waiting while a live process holds it.
+export function withDecisionLock<T>(stateDir: string, job: Pick<Job, 'workspace' | 'ticket'>, work: () => Promise<T>): Promise<T> {
+  return withLock(decisionLockPath(stateDir, job), work);
+}
+
 // The decision lock taken, waiting while a live process holds it; the caller releases it.
 export async function holdDecisionLock(stateDir: string, job: Pick<Job, 'workspace' | 'ticket'>): Promise<HeldLock> {
   for (;;) {
@@ -376,6 +384,10 @@ export async function unfinishedDecisions(ports: WorkflowPorts, job: Job): Promi
   return checkpoint === undefined ? [] : Object.values(checkpoint.decision_requests ?? {}).filter((entry) => !entry.continued && !carried(entry) && (!pinned || record(entry)?.intent !== undefined));
 }
 
+// A job stopped on its recovery data (workflow_recovery_invalid, stopRecovery's; a decision's hold it
+// replaced included): a request of the run neither holds it again nor refuses the stop's own actions.
+const atRecoveryFailure = (job: Pick<Job, 'state' | 'error'>): boolean => job.state === 'needs_human' && job.error?.code === RECOVERY_INVALID;
+
 // Refuses (stops.ts's checkNoPendingDecision, invalid_state) a mutation of the job while a workflow
 // decision of its current run is pending: an unfinished request (unfinishedDecisions; staged holds
 // among them), or the job published at decision_requested. A finished job holds no decision of a run
@@ -385,8 +397,10 @@ export async function unfinishedDecisions(ports: WorkflowPorts, job: Job): Promi
 // carried out, wherever the cursor went): its runner reconciles it before anything else changes the
 // job; continuing: the caller is that continuation's own handler (Core.continueOnFirstChange's), or a
 // request sf serve queues for the runner that reconciles it first (Core.lockedJob), which go on.
-// Takes no lock: Core.lockedJob calls it in the lock's turn, a file's section in its own.
-export async function refusePendingDecision(ports: WorkflowPorts, job: Job, continuing = false): Promise<void> {
+// Takes no lock: Core.lockedJob calls it in the lock's turn, a file's section in its own. At a failed
+// hook's stop (workflow-hook-holds.ts) every mutation but a Restart is refused; a Restart (intent) is
+// not refused by that hold's own unconsumed request.
+export async function refusePendingDecision(ports: WorkflowPorts, job: Job, continuing = false, intent?: 'restart'): Promise<void> {
   if (TERMINAL_STATES.includes(job.state)) {
     return;
   }
@@ -396,8 +410,12 @@ export async function refusePendingDecision(ports: WorkflowPorts, job: Job, cont
     }
     throw error;
   };
-  const unfinished = await unfinishedDecisions(ports, job).catch(invalidAsNone);
+  // At the recovery failure (atRecoveryFailure) the run's requests prove nothing either: only that stop refuses.
+  const unfinished = atRecoveryFailure(job) ? [] : (await unfinishedDecisions(ports, job).catch(invalidAsNone)).filter((entry) => intent !== 'restart' || !restartExempt(job, entry));
   checkNoPendingDecision(job, unfinished.length);
+  if (intent !== 'restart') {
+    refuseAtHookStop(job);
+  }
   if (!continuing && (await unreconciled(ports, job).catch(invalidAsNone)).length > 0) {
     throw new FactoryError('invalid_state', 'A command of this job is not carried out yet: its runner reconciles it first, then takes the next command. Only Abort and Reset change the job meanwhile.');
   }
@@ -518,7 +536,7 @@ export async function resolveDecision(ports: WorkflowPorts, continuations: Decis
     const { resolution } = await store.resolveDecisionRequest(answerInput);
     return { result: { request_id: answer.request, resolution_id: resolution.id, state: job.state } };
   }
-  if (entry.consumed === null && (job.state !== 'needs_human' || job.error?.code !== DECISION_REQUESTED)) {
+  if (entry.consumed === null && (job.state !== 'needs_human' || (job.error?.code !== DECISION_REQUESTED && !(job.error?.code === HOOK_FAILED && isHookRequest(entry.request))))) {
     throw refused(`A decision is resolved at its stop (needs_human with ${DECISION_REQUESTED}); the job is ${job.state}.`);
   }
   const workflow = snapshot.payload.workflow;
@@ -587,7 +605,7 @@ async function recheck(ports: WorkflowPorts, job: Job, digest: string, workflow:
   if (request.created_at !== job.created_at || request.snapshot_digest !== digest || bound?.name !== request.binding || (handler !== undefined && bound.binding.actions[action] !== handler)) {
     throw refused('The decision request no longer matches the job\'s run or workflow.');
   }
-  if (!(await evidenceIntact(ports.store.jobs.dir(job.workspace, job.ticket), request.evidence)) || !(await refusalProved(ports.store.jobs.dir(job.workspace, job.ticket), request)) || (isGuardedCause(request.cause) && !(await guardedProof(ports.store.jobs.dir(job.workspace, job.ticket), request, (await validateRecovery(ports, job)).checkpoint)))) {
+  if (!hookReceiptProved((await validateRecovery(ports, job)).checkpoint, request) || !(await evidenceIntact(ports.store.jobs.dir(job.workspace, job.ticket), request.evidence)) || !(await refusalProved(ports.store.jobs.dir(job.workspace, job.ticket), request)) || (isGuardedCause(request.cause) && !(await guardedProof(ports.store.jobs.dir(job.workspace, job.ticket), request, (await validateRecovery(ports, job)).checkpoint)))) {
     throw refused('The evidence the decision request was made on has changed.');
   }
   const cause = request.cause;
@@ -645,9 +663,18 @@ export async function restoreDecisionHold(ports: WorkflowPorts, job: Job, checkp
   if (checkpoint.superseded !== undefined) {
     return false;
   }
-  const entries = Object.values(checkpoint.decision_requests ?? {}).filter((entry) => !entry.continued);
+  // A failed hook's Stop the Abort consumed and a cut left undone: carried out from its journal first.
+  if (await replayHookAbort(ports, job, checkpoint, owner)) {
+    return true;
+  }
+  // The recovery failure stands: no request writes its hold back over it.
+  if (atRecoveryFailure(job)) {
+    return false;
+  }
+  const entries = Object.values(checkpoint.decision_requests ?? {}).filter((entry) => !entry.continued && hookReceiptProved(checkpoint, entry.request));
   const consumedHandler = (entry: DecisionRequestEntry): string | undefined => handlerOf(entry.request, entry.resolutions.find((each) => each.id === entry.consumed)?.action ?? '');
-  const atStop = job.state === 'needs_human' && job.error?.code === DECISION_REQUESTED;
+  // A failed hook's request holds at its native hook_failed (its row offers Restart and Abort).
+  const atStop = job.state === 'needs_human' && (job.error?.code === DECISION_REQUESTED || (job.error?.code === HOOK_FAILED && entries.some((entry) => isHookRequest(entry.request))));
   // A classic-route answer holds only while the job is at the stop its request saved (or the hold).
   const atSaved = (entry: DecisionRequestEntry): boolean => atStop || (job.state === 'needs_human' && job.error?.code === entry.request.stop_code);
   // A journaled continuation is carried out only by its finalization (resumeDecisions): never marked here.
@@ -670,7 +697,7 @@ export async function restoreDecisionHold(ports: WorkflowPorts, job: Job, checkp
       return true;
     }
     if (job.state === 'needs_human' && job.error?.code === causeCode(entry.request.cause)) {
-      await ports.store.jobs.write({ ...job, error: { code: DECISION_REQUESTED, message: decisionMessage(job, entry.request) } });
+      await (isHookRequest(entry.request) ? undefined : ports.store.jobs.write({ ...job, error: { code: DECISION_REQUESTED, message: decisionMessage(job, entry.request) } }));
       return true;
     }
     if (owner && !journaled(entry)) {
@@ -689,7 +716,7 @@ export async function restoreDecisionHold(ports: WorkflowPorts, job: Job, checkp
   if (atStop) {
     return true;
   }
-  const error = { code: DECISION_REQUESTED, message: decisionMessage(job, held.request) };
+  const error = isHookRequest(held.request) ? { code: HOOK_FAILED, message: HOOK_FAILED_MESSAGE } : { code: DECISION_REQUESTED, message: decisionMessage(job, held.request) };
   switch (action) {
     case 'publish':
       // from: working (stopAction)

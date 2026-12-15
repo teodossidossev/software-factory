@@ -25,8 +25,15 @@ const STATUSES = ['pass', 'findings', 'fail', 'needs_human'] as const;
 export const FLOORS = ['tests', 'e2e', 'review', 'evidence'] as const;
 const COMMAND_SETTINGS = ['test_command', 'e2e_command'] as const;
 // The fields an overlay may set on a template step, each replaced whole (skills too: an empty list
-// clears the template's).
-export const PATCH_FIELDS = ['executor', 'action', 'model', 'effort', 'timeout_ms', 'skills', 'principles', 'budget', 'when', 'session', 'escalate', 'enabled', 'command', 'lock', 'ports'] as const;
+// clears the template's; hooks too: the step's whole hook lists).
+export const PATCH_FIELDS = ['executor', 'action', 'model', 'effort', 'timeout_ms', 'skills', 'principles', 'budget', 'when', 'session', 'escalate', 'enabled', 'command', 'lock', 'ports', 'hooks'] as const;
+
+// A hook's ID, a reference to one and its script's name: lowercase ASCII letters, digits and
+// hyphens, a letter or digit first, at most 64 characters (src/execution/workflow-hooks.ts opens
+// hooks/<script>.sh in the settings folder). The pattern carries no flag (the JSON Schema keeps its source).
+export const HOOK_ID_PATTERN = /^[a-z0-9][a-z0-9-]{0,63}$/;
+// The longest a hook may run, in milliseconds.
+export const MAX_HOOK_TIMEOUT_MS = 60_000;
 
 const id = z.string().regex(ID_PATTERN);
 const ids = z.array(id);
@@ -94,6 +101,16 @@ export type PreviewPolicy = z.output<typeof previewSchema>;
 export const PREVIEW_HANDLER = 'handover';
 export const PREVIEW_TARGET_ONLY = 'Only the template\'s builtin handover step takes a preview.';
 
+// A step's hooks: the registered hooks (bindings.hooks) run before its attempt, at its confirmed
+// startup (during.started) and after its completion, each list in its order, each hook once in it.
+const hookId = z.string().regex(HOOK_ID_PATTERN);
+const hookList = z.array(hookId).refine(distinct, 'Hooks must be distinct.').register(definitions, { uniqueItems: true });
+const stepHooks = z.strictObject({ before: hookList.optional(), during: z.strictObject({ started: hookList.optional() }).optional(), after: hookList.optional() });
+export type StepHooks = z.output<typeof stepHooks>;
+// A registered hook: its script's name, the lowercase SHA-256 of the script's bytes and its limit.
+const hookBinding = z.strictObject({ script: hookId, sha256: z.string().regex(/^[0-9a-f]{64}$/), timeout_ms: z.int().min(1).max(MAX_HOOK_TIMEOUT_MS) });
+export type HookBinding = z.output<typeof hookBinding>;
+
 // The fields both a template step and an overlay's patch may hold, with their types.
 const stepFields = {
   executor: id,
@@ -111,6 +128,7 @@ const stepFields = {
   command: id,
   lock: text.nullable(),
   ports,
+  hooks: stepHooks,
 };
 
 const stepSchema =z.strictObject({
@@ -132,6 +150,7 @@ const stepSchema =z.strictObject({
   command: stepFields.command.optional(),
   lock: stepFields.lock.optional(),
   ports: stepFields.ports.optional(),
+  hooks: stepFields.hooks.optional(),
 });
 
 // An effective step: a template's, with the preview an overlay may merge onto the builtin handover.
@@ -214,6 +233,7 @@ const bindings = z.strictObject({
   actions: z.record(id, action).optional(),
   commands: z.record(id, command).optional(),
   decisions: z.record(id, decision).optional(),
+  hooks: z.record(hookId, hookBinding).optional(),
 });
 
 // The job's limits. The three caps the evaluator applies (src/workflow-evaluator.ts), each null

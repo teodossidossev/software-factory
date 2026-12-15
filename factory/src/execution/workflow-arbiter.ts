@@ -144,6 +144,10 @@ export async function gatherFacts(ports: WorkflowPorts, job: Job, checkpoint: Wo
   const { request } = entry;
   const { workflow } = payload;
   const { jobs } = ports.store;
+  // A failed hook offers Stop alone, which only the user takes: nothing for the arbiter to launch.
+  if (request.cause.kind === 'infrastructure' && request.cause.code === 'hook_failed') {
+    return { hold: 'A failed workflow hook is the user\'s to restart or abort.' };
+  }
   // A workflow agent's prelaunch sandbox refusal, and a guarded command's or builtin's prelaunch
   // refusal, may have no attempt: its own refusal record proves it (refusalProved, guardedProof with
   // the checkpoint's proof that nothing started; here at admission and at each settlement's recheck alike).

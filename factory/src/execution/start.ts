@@ -2,8 +2,7 @@
 // turn), the Task file's copy in the worktree and its images, restart and the rule for a restart of
 // sf serve (recover).
 import { createHash } from 'node:crypto';
-import type { Stats } from 'node:fs';
-import { lstat, mkdir, mkdtemp, readFile, rm, unlink } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { writeFileAtomic } from '../atomic.js';
 import { type ImageRef, jobAttachment, type ResolvedImage, resolveTaskImages, writeImages } from '../attachments.js';
@@ -39,7 +38,9 @@ import { type JobStorePort, type LockPort, lockedJob, type RunnerPort, type Sett
 import { archiveWithFindings } from './archive.js';
 import { checkNotInCheckout } from './errors.js';
 import { findingsBlock, firstPrompt, writeJobFindings } from './prompts.js';
-import { branchName, exists, restartableBranch } from './shared.js';
+import { branchName, exists, lstatOrMissing, ownTaskDir, restartableBranch } from './shared.js';
+import { verifyClaimHooks } from './workflow-hooks.js';
+import { restartRecheck } from './workflow-hook-holds.js';
 import { servePickup, workflowReplay } from './workflow-dispatch-recovery.js';
 import { arbitrationOutstanding, recoverArbitrationNotices } from './workflow-arbiter.js';
 import { checkLandingFence } from './auto-land.js';
@@ -86,34 +87,6 @@ interface Plan {
 
 // The run queue's fetch of a base (fetchBase), as the fetch of a start.
 const FETCH_TIMEOUT_MS = 60_000;
-
-// lstat of path; undefined when nothing is there, any other error thrown.
-async function lstatOrMissing(path: string): Promise<Stats | undefined> {
-  try {
-    return await lstat(path);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
-      return undefined;
-    }
-    throw error;
-  }
-}
-
-// The worktree's .software-factory/ as a folder of its own: anything else in its place (a link the
-// Implementer made, a file) is unlinked, never followed, and the folder made, mode 0o700.
-async function ownTaskDir(worktree: string): Promise<string> {
-  const dir = join(worktree, TASK_DIR);
-  const info = await lstatOrMissing(dir);
-  if (info?.isDirectory() === true) {
-    return dir;
-  }
-  if (info !== undefined) {
-    console.error(`replaced ${dir}: it was not a folder`);
-    await unlink(dir);
-  }
-  await mkdir(dir, { mode: 0o700 });
-  return dir;
-}
 
 // What StartPart calls of the other parts, by just those methods.
 export interface StartControl {
@@ -296,7 +269,10 @@ export class StartPart {
         await this.#checkSlot(workspace.name, ticket);
       }
       return withClaimEngine({ root: this.#settings.config.stateDir, workspace: workspace.name, canary, content: plan.content }, async (engine) => {
-        const [snapshot] = [await this.#snapshot(workspace, plan, engine), await (existing === undefined ? undefined : archiveWithFindings(this.#store, existing))]; // the snapshot before the archive and the claim
+        const snapshot = await this.#snapshot(workspace, plan, engine); // the snapshot before the archive and the claim
+        // A workflow claim's hooks, checked on the exact snapshot before anything is archived (a classic claim reads no script).
+        await (engine.engine === 'workflow' ? verifyClaimHooks(snapshot) : undefined);
+        await (existing === undefined ? undefined : archiveWithFindings(this.#store, existing));
         return { ...(await this.#claim(workspace, ticket, plan, images, queued ? 'rule' : { command: 'start', actor: 'unknown' }, engine, snapshot)), ...approved };
       });
     });
@@ -638,7 +614,7 @@ export class StartPart {
   // (plan_approval_required). keepFiles: the old worktree's changed and new files go into the new
   // worktree before the first turn, whose prompt says so.
   async restart(workspaceName: string, ticket: string, keepFiles = false): Promise<{ branch: string; state: JobState; check_after_minutes: number; worktree: string; archived: string; branch_deleted: string | null; kept: string[] }> {
-    const { claimed, kept, archived, deleted } = await lockedJob(this.#locks, { workspace: workspaceName, ticket }, async () => {
+    const { claimed, kept, archived, deleted } = await lockedJob(this.#locks, { workspace: workspaceName, ticket, intent: 'restart' }, async () => {
       const old = await this.#store.job(workspaceName, ticket);
       checkNotInCheckout(old);
       if (!RESTARTABLE_STATES.includes(old.state)) {
@@ -650,7 +626,12 @@ export class StartPart {
       // Every image the Task file refers to must be usable, and the engine's claim valid, before anything changes.
       const images = await resolveTaskImages(checkout, ticket, plan.content);
       const claimOn = { root: this.#settings.config.stateDir, workspace: workspaceName, canary: false, content: plan.content };
-      await withClaimEngine(claimOn, (engine) => this.#snapshot(workspace, plan, engine)); // the early probe: before the runner stops, the claim validated as it would be now
+      // The early probe: before the runner stops, the claim validated as it would be now, a workflow claim's hooks
+      // checked on its exact snapshot, before anything is retired (hooked: the snapshot they were checked on).
+      const hooked = await withClaimEngine(claimOn, async (engine) => {
+        const snapshot = await this.#snapshot(workspace, plan, engine);
+        return engine.engine === 'workflow' ? verifyClaimHooks(snapshot).then(() => snapshot) : undefined;
+      });
       // The approval the workspace requires, before the runner stops and the kept files, the branch or the worktree are touched.
       const approved = await this.#approval(workspace, ticket, plan);
       // Checked before anything changes, and again below, in the Git lock that deletes the branch,
@@ -674,7 +655,10 @@ export class StartPart {
       // Once the old worktree is gone, the saved files are the only copy: they stay on a failure.
       let removed = false;
       const keptNote = (): string => (removed && saved !== undefined && (saved.paths.length > 0 || saved.skipped) ? ` The files kept from the old worktree are in ${saved.dir}.` : '');
+      let release: (() => Promise<void>) | undefined;
       try {
+        // The runner drained: the job and its hold checked again under the decision lock, held through the archive and the claim (a Stop's settlement is serialized with it).
+        release = await restartRecheck({ store: this.#store, locks: this.#locks, settings: this.#settings }, old);
         const { deleteOld, failure } = await this.#locks.gitLocked(workspaceName, async () => {
           const deleting = await branchCheck();
           const notRemoved = await removeWorktree(checkout, worktree);
@@ -691,7 +675,11 @@ export class StartPart {
         // The engine selected again under its lock, which holds through the archive and the claim (Git and the runner stay outside it).
         return await withClaimEngine(claimOn, async (engine) => {
           // Validated again under the final selection, before the archive: a late failure keeps the old record and the kept files.
-          const [snapshot, name] = [await this.#snapshot(workspace, plan, engine), await archiveWithFindings(this.#store, old)];
+          const fresh = await this.#snapshot(workspace, plan, engine);
+          // A workflow claim reuses the snapshot its precheck verified, hooks included: no script is read once the old worktree
+          // and branch are retired; a script changed since is caught at launch (its hook fails: script_changed).
+          const snapshot = engine.engine === 'workflow' && hooked !== undefined ? hooked : fresh;
+          const name = await archiveWithFindings(this.#store, old);
           const claimed = { ...(await this.#claim(workspace, ticket, plan, images, { command: 'restart', actor: 'unknown' }, engine, snapshot)), ...approved };
           return { claimed, kept: saved, archived: `jobs/${workspaceName}/${name}`, deleted: deleteOld ? old.branch : null };
         });
@@ -705,6 +693,8 @@ export class StartPart {
           throw new FactoryError(error.code, `${error.message}${keptNote()}`);
         }
         throw error;
+      } finally {
+        await release?.();
       }
     });
     const { kept: copied = [], ...started } = await this.#launch(claimed, { kept });

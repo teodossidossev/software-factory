@@ -50,6 +50,7 @@ import type { EffectiveWorkflow } from '../workflow.js';
 import type { WorkflowCheckpointV1 } from '../workflow-checkpoint-schema.js';
 import { stepHandler } from './workflow-dispatch-adapters.js';
 import { validateRecovery, type WorkflowPorts } from './workflow-dispatch-recovery.js';
+import type { AttemptHooks, AttemptStop } from './workflow-hooks.js';
 
 // Why a guarded command or hook refused before its command started (kept with the decision records).
 export { COMMAND_REFUSAL_REASONS };
@@ -108,6 +109,8 @@ export interface WorkflowCommandLaunch {
   tmpRoot?: string | undefined;
   // A refusal decided when the launch was built (its data could not be read): every run refuses.
   refused?: CommandRefusalReason | undefined;
+  // The attempt's before and during.started hooks (src/execution/workflow-hooks.ts); absent: none.
+  hooks?: AttemptHooks | undefined;
 }
 
 // The guard of a workflow claim's command step (commandLaunchFor), or none for a classic claim. A
@@ -180,6 +183,7 @@ export async function commandLaunchFor(ports: WorkflowPorts, job: Job, handler: 
     jobDir: ports.store.jobs.dir(job.workspace, job.ticket), stateDir: config.stateDir, configDir: configDir(), env: process.env, bwrapPath: findBwrap(),
     skillSources: [...new Set([...skillSources, ...(config.reviewSkill === undefined ? [] : [config.reviewSkill]), ports.store.jobs.lastReviewSkillDir(job.workspace, job.ticket)])],
     credentials: Object.keys(binding?.credentials ?? {}), lock: step?.lock, ports: step?.ports, resolvedPorts: [...resolvedPorts],
+    hooks: unverified || position === undefined ? undefined : await (await import('./workflow-hooks.js')).attemptHooksFor(ports, job, position),
   };
 }
 
@@ -347,6 +351,9 @@ const stopEnding = (stop: 'sandbox_unavailable' | 'sandbox_integrity_changed', e
   exit_code: null, timed_out: false, outcome: 'unavailable', reason: stop === 'sandbox_unavailable' ? SANDBOX_UNAVAILABLE_REASON : INTEGRITY_CHANGED_REASON, stop_code: stop, ...extra,
 });
 
+// A record's fields for a failed hook of the step: unavailable, no exit, no failure or floor credit.
+const HOOK_ENDING: Ending = { exit_code: null, timed_out: false, outcome: 'unavailable', reason: 'hook_failed', stop_code: 'hook_failed' };
+
 // Runs one guarded command (the file's header) in place of runTestCommand's classic sandbox, with
 // the same record, limit and cancellation; onRefusal: told the refusal before the record is made.
 // Never throws. The scratch folder goes however the run ends.
@@ -369,12 +376,37 @@ export async function runGuardedCommand(launch: WorkflowCommandLaunch, run: Test
     onRefusal(commandRefusal(launch, reason));
     return finish(stopEnding('sandbox_unavailable'));
   };
+  // The record of a stop the step's hooks made: hook_failed, or their sandbox's typed stop (its
+  // refusal told first, as the command's own would be).
+  const hookEnding = (stop: AttemptStop | undefined, tail: Partial<Ending> = {}): TestsResult => {
+    if (stop?.kind !== 'held') {
+      return finish({ ...HOOK_ENDING, ...tail });
+    }
+    if (stop.held.refusal !== undefined) {
+      onRefusal(stop.held.refusal);
+    }
+    return finish(stopEnding(stop.held.stop, tail));
+  };
   if (run.signal.aborted) {
     return { aborted: true };
   }
   const early = launchRefusal(launch);
   if (early !== undefined) {
     return refuse(early);
+  }
+  // The step's before hooks once nothing refuses it (after its skips and reuses, which never get
+  // here): a failure starts nothing (hook_failed), its sandbox's typed stop is the run's (its refusal
+  // kept for the guarded hold), a cancellation is the run's.
+  const hooks = launch.hooks;
+  if (hooks !== undefined) {
+    hooks.link(run.signal);
+    const ran = await hooks.before();
+    if (ran === 'cancelled') {
+      return { aborted: true };
+    }
+    if (ran !== 'ok') {
+      return hookEnding(hooks.stopped);
+    }
   }
   let heapMb: number | 'off';
   try {
@@ -393,17 +425,29 @@ export async function runGuardedCommand(launch: WorkflowCommandLaunch, run: Test
     }
     const output = new CommandOutput(run.onOutput);
     const gate = new StartGate(output.reader);
+    // The handshake is the step's confirmed startup: its during.started hooks signalled once; a failed one cancels the run.
+    const hooked = new AbortController();
+    const unhook = hooks?.onCancel(() => hooked.abort());
     const end = await spawnCommandSandbox({
       bwrap: launch.bwrapPath, args: bwrapArgs({ command: run.command, cwd: prepared.cwd, hidden: prepared.hidden, mounts: [...guardMounts(prepared, true), ...(run.mounts ?? [])], wrapper: run.wrapper }),
-      cwd: prepared.cwd, env: runEnvironment(run, heapMb), deadline, clock, signal: run.signal, onOutput: gate.reader, onStarted: gate.started,
-    });
-    // After its exit or its cancellation, a path absent before included.
+      cwd: prepared.cwd, env: runEnvironment(run, heapMb), deadline, clock, signal: AbortSignal.any([run.signal, hooked.signal]), onOutput: gate.reader,
+      onStarted: () => {
+        gate.started();
+        void hooks?.onStarted();
+      },
+    }).finally(() => unhook?.());
+    // After its exit or its cancellation, a path absent before included. The started hooks are
+    // waited for even when the run ended first; a protected path's change outranks their failure.
     const changed = firstChange(prepared.before, await pathsFingerprint(prepared.cwd, prepared.names));
-    if (end.aborted) {
+    const stopped = run.signal.aborted ? undefined : await hooks?.settled();
+    if (end.aborted && stopped === undefined) {
       return changed === undefined ? { aborted: true } : { aborted: true, changed };
     }
     if (changed !== undefined) {
       return finish(stopEnding('sandbox_integrity_changed', { exit_code: end.kind === 'exited' ? end.code : null, ...output.tail() }));
+    }
+    if (stopped !== undefined) {
+      return hookEnding(stopped, output.tail());
     }
     if (end.kind === 'spawn_error') {
       return refuse((end.error as NodeJS.ErrnoException).code === 'ENOENT' ? 'bwrap_missing' : 'startup_failed');
@@ -432,13 +476,19 @@ export interface GuardedHook {
   timeoutMs: number;
   signal: AbortSignal;
   now?: () => number;
+  // The most stdout and stderr bytes it may write, each counted as they stream: one byte more kills
+  // it (overflow). Absent: unbounded.
+  maxStdout?: number;
+  maxStderr?: number;
 }
 
 // How a hook ended, once its sandbox and scratch are gone: its exit (code, timeout, its raw output),
-// its cancellation (the output so far), or a typed stop with its message.
+// its cancellation (the output so far), an output over its bound (the stream, nothing kept), or a
+// typed stop with its message.
 export type GuardedHookResult =
   | { kind: 'exited'; exit_code: number | null; timed_out: boolean; stdout: Buffer; stderr: Buffer }
   | { kind: 'cancelled'; stdout: Buffer; stderr: Buffer }
+  | { kind: 'overflow'; stream: 'stdout' | 'stderr' }
   | { kind: 'stopped'; code: 'sandbox_unavailable' | 'sandbox_integrity_changed'; message: string; refusal?: CommandRefusal };
 
 // The words of a hook's typed stops: a refusal's are the command sandbox's (stops.ts).
@@ -456,7 +506,22 @@ export async function runGuardedHook(launch: WorkflowCommandLaunch, hook: Guarde
   const stdout: Buffer[] = [];
   const stderr: Buffer[] = [];
   const raw = (): { stdout: Buffer; stderr: Buffer } => ({ stdout: Buffer.concat(stdout), stderr: Buffer.concat(stderr) });
-  const gate = new StartGate((chunk, stream) => (stream === 'stdout' ? stdout : stderr).push(chunk));
+  // The bound of each stream, counted as it streams: past it, the run is killed and nothing kept.
+  const sizes = { stdout: 0, stderr: 0 };
+  const bounds = { stdout: hook.maxStdout ?? Infinity, stderr: hook.maxStderr ?? Infinity };
+  const over = new AbortController();
+  let overflow: 'stdout' | 'stderr' | undefined;
+  const gate = new StartGate((chunk, stream) => {
+    sizes[stream] += chunk.length;
+    if (sizes[stream] > bounds[stream]) {
+      overflow ??= stream;
+      stdout.length = 0;
+      stderr.length = 0;
+      over.abort();
+    } else if (overflow === undefined) {
+      (stream === 'stdout' ? stdout : stderr).push(chunk);
+    }
+  });
   if (hook.signal.aborted) {
     return { kind: 'cancelled', ...raw() };
   }
@@ -476,11 +541,14 @@ export async function runGuardedHook(launch: WorkflowCommandLaunch, hook: Guarde
     }
     const end = await spawnCommandSandbox({
       bwrap: launch.bwrapPath, args: bwrapArgs({ command: text, cwd: prepared.cwd, hidden: prepared.hidden, mounts: guardMounts(prepared, false) }), cwd: prepared.cwd,
-      env: testEnvironment(launch.env), deadline, clock, signal: hook.signal, stdin: hook.stdin, onOutput: gate.reader, onStarted: gate.started,
+      env: testEnvironment(launch.env), deadline, clock, signal: AbortSignal.any([hook.signal, over.signal]), stdin: hook.stdin, onOutput: gate.reader, onStarted: gate.started,
     });
     const changed = firstChange(prepared.before, await pathsFingerprint(prepared.cwd, prepared.names));
     if (changed !== undefined) {
       return { kind: 'stopped', code: 'sandbox_integrity_changed', message: HOOK_CHANGED_MESSAGE };
+    }
+    if (overflow !== undefined && !hook.signal.aborted) {
+      return { kind: 'overflow', stream: overflow };
     }
     if (end.aborted) {
       return { kind: 'cancelled', ...raw() };

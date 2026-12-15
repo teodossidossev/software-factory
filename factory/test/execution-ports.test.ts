@@ -8,7 +8,7 @@ import { Execution } from '../src/execution.js';
 import type { Workspace } from '../src/registry.js';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { basename, join } from 'node:path';
+import { basename, delimiter, join } from 'node:path';
 import { after, test } from 'node:test';
 import type { Config } from '../src/config.js';
 import { FactoryError } from '../src/errors.js';
@@ -27,12 +27,17 @@ import { tryLock } from '../src/pid-lock.js';
 import { enqueue, lockPath, type RunnerWork } from '../src/runner.js';
 import { checkPushOids, readyStep } from '../src/execution/workflow-dispatch-adapters.js';
 import { WorkflowSteps } from '../src/execution/workflow-dispatch-steps.js';
-import { commandClassic, recordDeliveryResult, writeResult } from '../src/review-result-store.js';
-import { attemptId, commandResult, deliveryResult, metricsOf, simplifyResult } from '../src/review-results.js';
+import { commandClassic, recordDeliveryResult, recordPublishedResult, writeResult } from '../src/review-result-store.js';
+import { attemptId, commandResult, deliveryResult, metricsOf, simplifyResult, verdictResult } from '../src/review-results.js';
+import { receiptKey } from '../src/workflow-hook-checkpoint.js';
+import { guardedStopMessage } from '../src/execution/workflow-guarded-decisions.js';
+import { until } from './support/pause.js';
+import { saveRegistry } from '../src/registry.js';
+import { call, codexScript, fakeBwrapBin, fakeCodex, newEnv, newRepo, putTask, reviewScript, runCli, script, serve, stop, waitFor } from './support/harness.js';
 import { Redactor } from '../src/redact.js';
 import { questionResult, recordImplementerResult } from '../src/implementer-results.js';
 import { exists } from '../src/execution/shared.js';
-import { jobActions, stopFields } from '../src/stops.js';
+import { jobActions, stopFields, WORKFLOW_COMMAND_SANDBOX_STOP } from '../src/stops.js';
 import { buildWorkflow, loadWorkflow } from '../src/workflow.js';
 import type { WorkflowCheckpointStore } from '../src/workflow-checkpoint.js';
 import { CHECKPOINT_FILE } from '../src/workflow-checkpoint-schema.js';
@@ -914,6 +919,173 @@ test('a classic Fix round while every reviewer is clean (the factory\'s own item
     await release();
   }
 });
+
+// A reviewer's clean record and unified result of iteration 1 published at the time given: Claude's
+// (its cost 0.5) or the gate's (its tokens).
+async function reviewerRecord(jobs: JobStore, current: Job, step: 'claude_review' | 'codex_gate', at: string): Promise<void> {
+  const tokens = { input: 300, cached_input: 0, output: 200 };
+  const output = { verdict: 'clean' as const, summary: 'Read.', items: [], accepted_sensitive: [] };
+  const ref = await recordPublishedResult(jobs, current, step, 1, at, (scrub, attempt) => verdictResult(step, 1, output, step === 'claude_review' ? 'claude' : 'codex', metricsOf({
+    startedAt: at, endedAt: at, ...(step === 'codex_gate' ? { tokens } : { costUsd: 0.5 }), role: 'joint',
+  }, scrub), scrub, attempt), () => undefined);
+  assert.ok(ref !== undefined);
+  await (step === 'claude_review' ? jobs.writeReview('app', current.ticket, 1, { reviewer: 'claude', ...output, cost_usd: 0.5, started_at: at, ended_at: at, result_attempt: ref })
+    : jobs.writeGate('app', current.ticket, 1, { reviewer: 'codex', ...output, tokens, started_at: at, ended_at: at, result_attempt: ref }));
+}
+
+// A workflow job awaiting review whose round plans both reviewers, its frozen workflow giving Claude's
+// review a during and an after hook whose script is in no settings folder (so it fails without a
+// sandbox); each reviewer's record and unified result published (Claude's cost, the gate's tokens);
+// the lock held by this process.
+async function atHookedReview(ports: WorkflowPorts, jobs: JobStore, ticket: string): Promise<{ current: Job; children: Record<string, string>; group: string; store: WorkflowCheckpointStore; release: () => Promise<void> }> {
+  Object.assign(ports.settings.config, { review: true, gate: { on: true }, maxIterations: 3, gateMaxRounds: 5, worktreeRoot: join(ports.settings.config.stateDir, 'worktrees') });
+  const current = job(ticket, { state: 'awaiting_review', iteration: 1, worktree: '/work/app', engine: 'workflow' } as Partial<Job>);
+  await jobs.write(current);
+  const workflow = (await loadWorkflow('app', await mkdtemp(join(tmpdir(), 'sf-execution-config-')))).workflow;
+  const flow = JSON.parse(JSON.stringify(workflow.flow)) as { children: Array<{ id: string; children?: Array<Record<string, unknown>> }> };
+  flow.children.find((node) => node.id === 'review_round')!.children![0]!.hooks = { during: { started: ['gone'] }, after: ['gone'] };
+  const hooked = { ...workflow, bindings: { ...workflow.bindings, hooks: { gone: { script: 'gone-hook', sha256: '0'.repeat(64), timeout_ms: 1000 } } }, flow } as unknown as typeof workflow;
+  const payload: WorkflowSnapshotV1 = { schema_version: 1, template_id: workflow.id, workflow: hooked, required_check_ids: [], floor_gaps: [], command_fingerprints: { tests: null, e2e: null } };
+  await writeWorkflowSnapshot(jobs.dir('app', ticket), Buffer.from(JSON.stringify({ digest: workflowSnapshotDigest(payload), payload })));
+  await publish(jobs, ticket, `# Report: ${ticket}, iteration 1`);
+  for (const step of ['claude_review', 'codex_gate'] as const) {
+    await reviewerRecord(jobs, current, step, '2026-11-08T11:30:00.000Z');
+  }
+  const held = await tryLock(lockPath(jobs.dir('app', ticket)));
+  assert.ok('held' in held);
+  const store = await checkpointStore(ports, current);
+  const usage = { claude_usd: { total: 0, complete: true }, codex_tokens: { total: 0, complete: true } };
+  const position = { stepId: 'review_round', attempt: null, iterations: 0, edgeUses: {} };
+  await store.initialize(position, { facts: {}, results: {}, usage, now: 0, edgeCapSettings: { SF_MAX_ITERATIONS: 3, SF_GATE_MAX_ROUNDS: 5 } });
+  const group = (await store.beginAttempt(position, '2026-11-08T11:00:00.000Z', [])).position.attempt!;
+  const joined = await store.beginJoin({ groupId: 'review_round', groupAttempt: group, childIds: ['claude_review', 'codex_gate'] }, '2026-11-08T11:00:00.000Z', (childId) => (childId === 'codex_gate' ? ['codex'] : ['claude']));
+  return { current, children: joined.joins![group]!.childAttempts, group, store, release: () => held.held.release() };
+}
+
+test('a parallel review whose reviewer\'s hook failed: the other reviewer, ended too, drains with its published original and measured usage; no join decides; the job holds on hook_failed (an after hook failing at the boundary, or a stop recorded before it)', async () => {
+  for (const when of ['after', 'during'] as const) {
+    const { jobs, ports } = await workflowPorts(workflowAll);
+    const ticket = when === 'after' ? 'X-8' : 'X-9';
+    const { current, children, group, store, release } = await atHookedReview(ports, jobs, ticket);
+    try {
+      if (when === 'during') {
+        // Claude's review's during hook failed while it ran: the run's durable stop, recorded before the boundary.
+        await store.recordHookReceipt({
+          schema_version: 1, key: receiptKey(children.claude_review!, 'during', 'started', 'gone'), attempt: children.claude_review!, step_id: 'claude_review', trigger: 'during', event: 'started',
+          hook_id: 'gone', started_at: '2026-11-08T11:10:00.000Z', ended_at: '2026-11-08T11:10:00.000Z', outcome: 'failed', reason: 'script_missing', additions: null,
+        });
+      }
+      const answer = await new WorkflowSteps(ports).gate(current, 'review', { status: 'pass' }, { expect: ['clean'] });
+      assert.equal(answer.go, false, when);
+      const stopped = (await jobs.read('app', ticket))!;
+      assert.deepEqual([stopped.state, stopped.error?.code], ['needs_human', 'hook_failed'], when);
+      const checkpoint = (await store.load())!;
+      // The gate, ended with its tokens, drained: completed with its own result and usage.
+      assert.deepEqual([checkpoint.attempts[children.codex_gate!]!.disposition, checkpoint.results.codex_gate?.status, checkpoint.usage.codex_tokens], ['completed', 'pass', { total: 500, complete: true }], when);
+      assert.equal(checkpoint.attempts[children.claude_review!]!.disposition, 'completed', when);
+      if (when === 'during') {
+        assert.deepEqual(checkpoint.usage.claude_usd, { total: 0.5, complete: true }, 'drained with its cost');
+      }
+      // No join decided: the round's attempt is still active, no decision made.
+      assert.deepEqual([checkpoint.attempts[group]!.disposition, checkpoint.decisions.last], ['active', null], when);
+      assert.deepEqual(checkpoint.hook_receipts!.map((receipt) => [receipt.step_id, receipt.trigger, receipt.outcome]), [['claude_review', when, 'failed']], when);
+    } finally {
+      await release();
+    }
+  }
+});
+
+test('a parallel review whose reviewer\'s after hook is held (its sandbox could not start, or a protected path changed), the first or the later one: the job stops at needs_human with that hold; Go on, or the stop\'s Retry, reruns the round, every reviewer on a new attempt, and each after hook runs there', { timeout: 600_000 }, async () => {
+  const cases: Array<[string, readonly string[], 'say' | 'retry', 'unavailable' | 'changed']> = [
+    ['H-1', ['claude_review', 'codex_gate'], 'say', 'unavailable'], ['H-2', ['codex_gate'], 'say', 'unavailable'],
+    ['H-3', ['claude_review', 'codex_gate'], 'retry', 'unavailable'], ['H-4', ['claude_review', 'codex_gate'], 'retry', 'changed'],
+  ];
+  for (const [ticket, after, how, hold] of cases) {
+    await heldReviewRetry(ticket, after, how, hold);
+  }
+});
+
+// One held review round through sf serve and its runner: a workflow job whose reviewers' after hooks
+// are the given ones' (the first to run is held until allowed: its sandbox does not start, or it
+// changes a protected path, the worktree's .codex), the hold published, then Go on (sf say) or the
+// stop's Retry (sf retry) as the command, which reruns the round; the job then goes on to ready.
+async function heldReviewRetry(ticket: string, after: readonly string[], how: 'say' | 'retry', hold: 'unavailable' | 'changed'): Promise<void> {
+  // A bwrap that holds a hook's run until the allow file exists (exits before the start, having
+  // written a file under .codex in the run's folder when the hold is a change); every other run, and the hook's
+  // once allowed, goes to the tests' fake bwrap.
+  const bin = await mkdtemp(join(tmpdir(), 'sf-execution-held-'));
+  roots.push(bin);
+  const allow = join(bin, 'allow');
+  await writeFile(join(bin, 'bwrap'), [
+    '#!/bin/sh', 'hook=0', 'chdir=', 'prev=', 'for arg in "$@"; do', '  [ "$prev" = "--chdir" ] && chdir="$arg"', '  case "$arg" in *sf-test-held-hook*) hook=1 ;; esac', '  prev="$arg"', 'done',
+    `if [ "$hook" = 1 ] && [ ! -e "${allow}" ]; then`, ...(hold === 'changed' ? ['  mkdir -p "$chdir/.codex" && touch "$chdir/.codex/sf-test-held"'] : []), '  exit 1', 'fi', `exec "${join(fakeBwrapBin, 'bwrap')}" "$@"`, '',
+  ].join('\n'), { mode: 0o755 });
+  const env = await newEnv(`held-review-${ticket}`, {
+    SF_REVIEW: 'on', SF_GATE: 'codex', SF_GATE_LEVEL: 'full', SF_CODEX: fakeCodex, PATH: `${bin}${delimiter}${fakeBwrapBin}${delimiter}${process.env.PATH ?? ''}`,
+  });
+  const repo = await newRepo(env, `held-review-${ticket}-repo`, false);
+  await saveRegistry({ workspaces: { app: { read_checkout: repo, work_checkout: repo, test_command: 'echo all tests passed' } } }, env.config);
+  // The workspace on the workflow engine, as its switch leaves it: the job's claim freezes it (job.engine).
+  const at = new Date().toISOString();
+  await mkdir(join(env.state, 'workspace-engines'), { recursive: true });
+  await writeFile(join(env.state, 'workspace-engines', 'app.json'), JSON.stringify({
+    schema_version: 1, workspace: 'app', mode: 'workflow', revision: 1, history: [{ mode: 'workflow', revision: 1, at, actor: 'user', via: 'cli', canaries: [`C-1@${at}`, `C-2@${at}`] }],
+  }));
+  // The registered hook (it answers with nothing to add) and the workspace's overlay giving the reviewers their after hooks.
+  const hook = Buffer.from('#!/bin/sh\n# sf-test-held-hook\necho \'{"schema_version":1}\'\n');
+  await mkdir(join(env.config, 'hooks'), { recursive: true });
+  await writeFile(join(env.config, 'hooks', 'lint.sh'), hook);
+  await mkdir(join(env.config, 'workflows'), { recursive: true });
+  await writeFile(join(env.config, 'workflows', 'app.yaml'), [
+    'schema_version: 1', 'extends: classic', 'bindings:', '  hooks:', `    lint: {script: lint, sha256: ${createHash('sha256').update(hook).digest('hex')}, timeout_ms: 30000}`,
+    'steps:', ...after.flatMap((id) => [`  ${id}:`, '    hooks: {after: [lint]}']), '',
+  ].join('\n'));
+  await putTask(env, repo, ticket, 'Held');
+  const mr = [
+    `feat(${ticket}): Held`, '', '## What', 'x', '## Why', 'The ticket asks for it.', '## How', 'x', '## Why the change', 'x', '## Special things to note', '- None.',
+    '## Change outline', 'x', '## Testing', 'x', '## Screenshots', 'N/A', '## Checklist', '- [x] Branch name', '',
+  ].join('\n');
+  await script(env, [{ write: { 'a.txt': '1\n' } }, { write: { [`.software-factory/${ticket}.mr.md`]: mr }, text: 'prepared' }]);
+  const clean = { output: { verdict: 'clean', summary: 'Looks right.', items: [], accepted_sensitive: [] } };
+  await reviewScript(env, [clean, clean]);
+  await codexScript(env, [clean, clean]);
+  const jobs = new JobStore(env.state);
+  const served = await serve(env);
+  try {
+    await call(served, 'start', { workspace: 'app', ticket });
+    // The hold: published at needs_human (its sandbox's native stop), the job never left waiting at awaiting_review.
+    const held = await waitFor(served, ticket, 'needs_human');
+    const stopped = (await jobs.read('app', ticket))!;
+    const native = hold === 'changed' ? ['sandbox_integrity_changed', guardedStopMessage('sandbox_integrity_changed')] : ['sandbox_unavailable', WORKFLOW_COMMAND_SANDBOX_STOP];
+    assert.deepEqual([stopped.state, stopped.error?.code, stopped.error?.message], ['needs_human', ...native], `${ticket}: ${JSON.stringify(held)}`);
+    // Every reviewer then has a new active attempt waiting for the rerun (begun once the hold was published); no receipt, the round undecided.
+    const checkpointNow = async (): Promise<WorkflowCheckpointV1> => JSON.parse(await readFile(join(jobs.dir('app', ticket), CHECKPOINT_FILE), 'utf8')) as WorkflowCheckpointV1;
+    await until('the round\'s reviewers begun anew', async () => {
+      const now = await checkpointNow();
+      const join = now.joins?.[now.position.attempt ?? ''];
+      return join !== undefined && Object.values(join.childAttempts).every((attempt) => now.attempts[attempt]?.disposition === 'active' && now.attempts[attempt]?.resultRef === undefined);
+    });
+    const before = await checkpointNow();
+    const round = before.position.attempt!;
+    const fresh = before.joins![round]!.childAttempts;
+    assert.deepEqual(Object.values(fresh).map((attempt) => before.attempts[attempt]!.disposition), ['active', 'active'], ticket);
+    assert.deepEqual([before.position.stepId, before.joins![round]!.completions, before.hook_receipts], ['review_round', [], undefined], ticket);
+    // Go on, or the stop's Retry, as the command, once the hook may run (the file the held run wrote under .codex
+    // removed, as the user would): the round runs again through the real path.
+    await rm(join(stopped.worktree!, '.codex', 'sf-test-held'), { force: true });
+    await writeFile(allow, '');
+    const asked = await runCli(env, how === 'say' ? ['say', 'app', ticket, 'Go on.'] : ['retry', 'app', ticket]);
+    assert.equal(asked.code, 0, asked.stderr);
+    await waitFor(served, ticket, 'ready_for_human_review');
+    const done = JSON.parse(await readFile(join(jobs.dir('app', ticket), CHECKPOINT_FILE), 'utf8')) as WorkflowCheckpointV1;
+    // Each reviewer completed on its new attempt, and each after hook ran there.
+    assert.deepEqual(Object.values(fresh).map((attempt) => done.attempts[attempt]!.disposition), ['completed', 'completed'], ticket);
+    assert.deepEqual((done.hook_receipts ?? []).map((receipt) => [receipt.step_id, receipt.attempt === fresh[receipt.step_id], receipt.outcome]), after.map((id) => [id, true, 'ok']), ticket);
+    assert.equal(done.attempts[round]!.disposition, 'completed', `${ticket}: the round decided on the rerun's results`);
+  } finally {
+    await stop(served);
+  }
+}
 
 test('the route check: a step the evaluator selects that the classic continuation does not run stops the job (workflow_route_unsupported) before anything runs', async () => {
   const { jobs, ports } = await workflowPorts(workflowAll);

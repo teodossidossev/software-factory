@@ -603,6 +603,8 @@ export class MrPart {
     // In a continuation's journal the launch mr_prep, bound to its destination or this attempt and a Retry's check.
     await journaledLaunch(next, 'mr_prep', attempt, gated?.fresh ?? null, () => continueCommandChecks(this.#tests, this.#e2e, next, workspace, commands, {
       attempts, passed: (job, at) => this.#screens.continue(job, at, false, (shown, from) => this.#mrText.launch(shown, from, turn)), ...(gated?.fresh !== undefined ? { retried: gated.fresh } : {}),
+      // The quality floor's Retry runs its tests on the job's worktree, never on the merge with the target.
+      ...(gated?.onWorktree === true ? { onWorktree: true } : {}),
     }));
     return { state: next.state, iteration: next.iteration, branch: next.branch };
   }

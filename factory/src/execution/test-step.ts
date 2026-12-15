@@ -7,7 +7,8 @@
 // job's base (the tree and parent of the commit the factory will make), merged as the merge check
 // merges (src/merge-check.ts) in a temporary detached worktree at the target's commit
 // (<worktreeRoot>/<workspace>/.tests-merge-<ticket>-<random>), removed however the run ends and
-// before its end applies. A conflict or any other failure to build the merge runs on the worktree.
+// before its end applies. A conflict or any other failure to build the merge runs on the worktree,
+// as does the quality floor's Retry (TestsContext.onWorktree).
 // A run whose tree (the commit_tree, or the merge's) an earlier run of the job passed on with exactly
 // the same command runs nothing: its record and its tests_reused event say which run it took over.
 // The run's unified result carries its command's proof: the tree the command saw (on the worktree
@@ -43,6 +44,10 @@ export interface TestsContext {
   passed: (job: Job, workspace: Workspace) => void | Promise<void>;
   // The test run takes over no earlier pass on its tree (a workflow Retry: only its own run earns credit).
   fresh?: boolean;
+  // The run goes on the job's worktree, never on the merge with the target, test_merged or not (the
+  // quality floor's Retry: only a run on the iteration's commit_tree meets the floor). No merge is
+  // built and no tests_merge event written.
+  onWorktree?: true;
   // The run stays in the classic sandbox on every engine (a Move's test after its rebase).
   classic?: boolean;
 }
@@ -174,7 +179,8 @@ export class TestStep {
     this.#run(job, workspace, command, running, context).catch((error: unknown) => console.error(error));
   }
 
-  // The run itself: where it runs (#place: the merge with the target, or the job's worktree), its
+  // The run itself: where it runs (#place: the merge with the target, or the job's worktree; always
+  // the worktree for context.onWorktree), its
   // tree (#tree) and an earlier pass of the job on it with the same command to take over (then
   // nothing below runs), the sandbox built from the job's path denials for that folder (session
   // job, as the Implementer's),
@@ -206,8 +212,8 @@ export class TestStep {
     // Set just before runTestCommand is entered: past it, a failure is never a prelaunch refusal.
     let launched = false;
     try {
-      // A refused launch builds no merge either: it runs nothing.
-      place = refused ? { kind: 'run', cwd: job.worktree! } : await this.#place(job, workspace, run, signal);
+      // A refused launch builds no merge either: it runs nothing. Nor does a run held on the worktree.
+      place = refused || context.onWorktree === true ? { kind: 'run', cwd: job.worktree! } : await this.#place(job, workspace, run, signal);
       if (place.kind === 'aborted') {
         result = { aborted: true };
       } else if (place.kind === 'left') {

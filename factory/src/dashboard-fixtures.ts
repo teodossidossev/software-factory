@@ -85,6 +85,7 @@ export const PAGES: ReadonlyMap<string, PageReadiness> = new Map<string, PageRea
   [`${J}/changes`, { selector: '#dbody .r .c.add' }],
   [`#${WS}/SF-9`, { selector: '#stopblock', text: 'Agent sign-in required' }],
   [`#${WS}/SF-10`, { selector: '#stopblock', text: 'Workflow agent sandbox could not start' }],
+  [`#${WS}/SF-15`, { selector: '#stopblock', text: 'Pinned skill unavailable' }],
   // The factory's landing of its own job: the rail at the rebase; the archived earlier run's rail
   // through the updated install.
   [`${L}/mr`, { selector: '#landingRail', text: 'Rebase on main' }],
@@ -100,6 +101,8 @@ export const PAGES: ReadonlyMap<string, PageReadiness> = new Map<string, PageRea
 const HELD_PAGES = [`#${WS}/SF-9`, `#${WS}/SF-10`];
 // The Merge request screens of the four previews.
 const PREVIEW_PAGES = ['SF-11', 'SF-12', 'SF-13', 'SF-14'].map((ticket) => `#${WS}/${ticket}/mr`);
+// The job page of a workflow job stopped at a pinned skill that is missing or corrupt.
+const SKILL_HOLD_PAGE = `#${WS}/SF-15`;
 
 // The pages a file of factory/web/ shows, by its name; any other file there, and every file of
 // factory/static/, shows the shared ones (SHARED: the three Merge request screens among them, the
@@ -117,7 +120,7 @@ export const WEB_PAGES: Readonly<Record<string, readonly string[]>> = {
   'settings.ts': ['#settings'], 'engine.ts': ['#settings'], 'skills.ts': ['#settings'],
   'worklog.ts': ['#worklog', '#settings'], 'worklog-day.ts': ['#worklog'],
   'ticket-page.ts': [`#${WS}/SF-4/ticket`], 'planner.ts': [`#${WS}/SF-4/ticket`],
-  'composer.ts': [J, S5, ...MR_PAGES], 'last-review.ts': [J], 'stop-words.ts': [J, S5, '#board', ...HELD_PAGES],
+  'composer.ts': [J, S5, ...MR_PAGES], 'last-review.ts': [J], 'stop-words.ts': [J, S5, '#board', ...HELD_PAGES, SKILL_HOLD_PAGE],
   'review-results.ts': [J, `${J}/mr`], 'job-page.ts': [J, S5, S6, `${J}/changes`, ...MR_PAGES], 'job-screens.ts': [J, S5, `${J}/changes`, ...MR_PAGES, ...HELD_PAGES, ...PREVIEW_PAGES],
   'job-rounds.ts': [J, S6, `${J}/mr`, `${J}/changes`], 'job-delivery.ts': [...MR_PAGES, ...PREVIEW_PAGES], 'routing.ts': SHARED,
 };
@@ -195,6 +198,12 @@ const SANDBOX_HOLD = jobRow('SF-10', 'Translate the greeting', 'needs_human', {
   review: null, error: { code: 'decision_requested', message: SANDBOX_REQUEST }, stop_code: 'decision_requested', stop_kind: 'decision',
   actions: [{ action: 'abort', label: 'Abort…', primary: false, danger: true }], availability: { abort: '' },
 });
+// A workflow job whose pinned skill is missing or corrupt: an error that offers Restart and Abort alone.
+const SKILL_MISSING = 'A skill pinned to this job is missing or corrupt. Restart with the current selection, or abort.';
+const SKILL_HOLD = jobRow('SF-15', 'Pin the greeting skills', 'needs_human', {
+  review: null, error: { code: 'skill_unavailable', message: SKILL_MISSING }, stop_code: 'skill_unavailable', stop_kind: 'error',
+  actions: [{ action: 'restart', label: 'Restart…', primary: true, danger: false }, { action: 'abort', label: 'Abort…', primary: false, danger: true }], availability: { restart: '', abort: '' },
+});
 // Four handed-over workflow jobs, each with its preview in one state (as the local port sees it;
 // the second as the remote one does, without port and link), after a ready-to-test card.
 const PREVIEW_OF = { created_at: at('09:00'), at: at('10:30'), saved: BASE };
@@ -219,10 +228,10 @@ const JOBS: JobRow[] = [
   READY, WORKING, PUSHED, STOPPED, E2E_RUNNING,
   preparing('SF-7', 'Rebase the greeting on main', { who: 'Implementer', what: 'resolving conflicts with main' }),
   preparing('SF-8', 'Describe the greeting change', { who: 'MR writer', what: 'writing the MR text' }),
-  LOGIN_HOLD, SANDBOX_HOLD, LANDING, ...PREVIEW_JOBS,
+  LOGIN_HOLD, SANDBOX_HOLD, SKILL_HOLD, LANDING, ...PREVIEW_JOBS,
 ];
 // The stop each held job's Stream ends with.
-const HELD_STREAMS: Readonly<Record<string, StreamEntry[]>> = Object.fromEntries([LOGIN_HOLD, SANDBOX_HOLD].map((row) => [row.ticket, [
+const HELD_STREAMS: Readonly<Record<string, StreamEntry[]>> = Object.fromEntries([LOGIN_HOLD, SANDBOX_HOLD, SKILL_HOLD].map((row) => [row.ticket, [
   { k: '0', ts: at('10:40'), it: 1, who: 'factory', t: 'state', from: 'awaiting_review', to: 'needs_human', code: row.error!.code, msg: row.error!.message, stop_code: row.stop_code!, stop_kind: row.stop_kind! },
 ]]));
 

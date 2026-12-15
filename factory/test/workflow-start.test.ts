@@ -12,8 +12,9 @@
 // runs sf serve with the fake Claude and the fake Codex through each setting's first review round
 // and checks the reviewers that ran against the frozen flags.
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { lstat, mkdir, readdir, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { cp, lstat, mkdir, readdir, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import type { Config } from '../src/config.js';
@@ -24,7 +25,12 @@ import { resolveWorkspace, saveRegistry } from '../src/registry.js';
 import { TicketHistory } from '../src/ticket-history.js';
 import { runnerLauncher } from '../src/runner.js';
 import { writeTask } from '../src/task-file.js';
-import { prepareWorkflowSnapshot, workflowSnapshotDigest, type WorkflowSnapshotV1 } from '../src/workflow-snapshot.js';
+import { prepareWorkflowSnapshot, readVerifiedSnapshot, readWorkflowSnapshot, workflowSnapshotDigest, type WorkflowSnapshotV1, writeWorkflowSnapshot } from '../src/workflow-snapshot.js';
+import { skillClaim } from '../src/workflow-skills.js';
+import { contentDigest, materializeSkillSource, openMirror, readSkillFiles } from '../src/skill-source-store.js';
+import { ControlPart } from '../src/execution/control.js';
+import { agentLaunchFor } from '../src/execution/workflow-agent-launch.js';
+import { pinnedLaunch } from '../src/execution/workflow-skill-launch.js';
 import { saveWorkflowOverlay } from '../src/workflow-overlay.js';
 import { isGroup, type Node, type Step } from '../src/workflow-schema.js';
 import { STOCK_EDGES } from '../src/workflow-graph.js';
@@ -68,6 +74,8 @@ async function shutdown(world: World): Promise<void> {
       await world.execution.abort(job.workspace, job.ticket, false).catch(() => undefined);
     }
   }
+  // Sealed skill bundles (0555 folders) made writable again, so the run's folder can be removed.
+  spawnSync('chmod', ['-R', 'u+w', join(world.env.state, 'skill-sources')]);
 }
 
 // The Task file of the ticket with extra front-matter lines.
@@ -533,3 +541,285 @@ test('classic reviewer invocations match the frozen flags: the reviewers that ra
     'V-6': [[], false, false, [], ['review']],
   });
 });
+
+// ---------- Skill selection at the claim (ADR 0006, Part 4B) ----------
+
+const SKILL_ORIGIN = 'https://example.com/skills';
+
+// A source of the settings folder: a bare mirror holding the files at one commit, its pin (the
+// registry's entry, its digest computed from the mirror) and, when sealed, its bundle under the state.
+async function skillSource(world: World, id: string, files: Record<string, string>, skills: Record<string, string>, sealed = true): Promise<{ id: string; origin: string; commit: string; content_sha256: string; skills: Record<string, string> }> {
+  const base = join(world.env.state, '..');
+  const work = join(base, `${id}-${Object.keys(files).join('').length}-${Date.now()}`);
+  await mkdir(work, { recursive: true });
+  git(work, 'init', '-q');
+  for (const [path, text] of Object.entries(files)) {
+    await mkdir(join(work, path, '..'), { recursive: true });
+    await writeFile(join(work, path), text);
+  }
+  git(work, 'add', '-A');
+  git(work, 'commit', '-qm', 'skills');
+  const commit = git(work, 'rev-parse', 'HEAD').trim();
+  const mirror = join(world.env.config, 'skill-repositories', id);
+  await rm(mirror, { recursive: true, force: true });
+  await mkdir(join(world.env.config, 'skill-repositories'), { recursive: true });
+  git(base, 'clone', '-q', '--bare', work, mirror);
+  git(mirror, 'config', 'remote.origin.url', SKILL_ORIGIN);
+  const opened = await openMirror(world.env.config, id);
+  const pin = { id, origin: SKILL_ORIGIN, commit, content_sha256: contentDigest(await readSkillFiles(opened, commit, skills)), skills };
+  if (sealed) {
+    await materializeSkillSource(pin, { configRoot: world.env.config, stateRoot: world.env.state });
+  }
+  return pin;
+}
+
+async function writeSkillRegistry(world: World, sources: unknown[], revision = 1): Promise<void> {
+  await writeFile(join(world.env.config, 'skill-sources.json'), JSON.stringify({ schema_version: 1, revision, sources }), { mode: 0o600 });
+}
+
+// The workspace switched to the workflow engine (its settings file as a recorded switch writes it).
+async function workflowWorkspace(world: World, mode: 'workflow' | 'classic' = 'workflow'): Promise<void> {
+  const dir = join(world.env.state, 'workspace-engines');
+  await mkdir(dir, { recursive: true, mode: 0o700 });
+  const history = [{ mode: 'workflow', revision: 1, at: '2026-12-14T10:00:00.000Z', actor: 'user', via: 'cli', canaries: ['C-1@2026-12-12T10:00:00.000Z', 'C-2@2026-12-12T10:00:00.000Z'] }];
+  if (mode === 'classic') {
+    history.push({ mode: 'classic', revision: 2, at: '2026-12-14T11:00:00.000Z', actor: 'user', via: 'cli' } as never);
+  }
+  await writeFile(join(dir, 'app.json'), JSON.stringify({ schema_version: 1, workspace: 'app', mode, revision: history.length, history }), { mode: 0o600 });
+}
+
+const OVERLAY = 'schema_version: 1\nextends: classic\nsteps:\n  implement: {skills: [tdd, implement]}\n  claude_review: {skills: [frontend-design]}\n';
+
+// Two sources: pstack (tdd with a support file, implement), ux (frontend-design); the overlay selecting them.
+async function skillWorld(name: string): Promise<{ w: World; pstack: Awaited<ReturnType<typeof skillSource>>; ux: Awaited<ReturnType<typeof skillSource>> }> {
+  const w = await world(name);
+  const pstack = await skillSource(w, 'pstack', { 'skills/tdd/SKILL.md': '---\nname: tdd\n---\nRed, green.\n', 'skills/tdd/ref.md': 'more\n', 'skills/implement/SKILL.md': 'Implement.\n' }, { tdd: 'skills/tdd', implement: 'skills/implement' });
+  const ux = await skillSource(w, 'ux', { 'frontend-design/SKILL.md': '---\nname: frontend-design\n---\nDesign.\n' }, { 'frontend-design': 'frontend-design' });
+  await writeSkillRegistry(w, [pstack, ux]);
+  await mkdir(join(w.env.config, 'workflows'), { recursive: true });
+  await writeFile(join(w.env.config, 'workflows', 'app.yaml'), OVERLAY);
+  return { w, pstack, ux };
+}
+
+const pinOf = (source: { commit: string; content_sha256: string; skills: Record<string, string> }) => ({ commit: source.commit, content_sha256: source.content_sha256, skills: source.skills });
+const eventTypes = async (world: World, ticket: string): Promise<string[]> => (await readFile(world.jobs.eventsPath('app', ticket), 'utf8')).trim().split('\n').map((line) => String((JSON.parse(line) as { type?: unknown }).type));
+
+test('skills: manual and queued workflow claims pin their selection (deterministic bytes, no recorded skills); a classic claim stays pinless and reads no registry', TIMEOUT, async () => {
+  const { w, pstack, ux } = await skillWorld('wf-skill-claims');
+  try {
+    await workflowWorkspace(w);
+    const content = await putTask(w, 'K-1', 'overrides: fix:skills=implement, codex_gate:skills=[]');
+    await putTask(w, 'K-2');
+    await w.execution.start('app', 'K-1');
+    await w.execution.start('app', 'K-2', { queued: true });
+    const { bytes, payload } = await readSnapshot(w, 'K-1');
+    assert.deepEqual(payload.skill_pins, { pstack: pinOf(pstack), ux: pinOf(ux) });
+    const workspace = await resolveWorkspace('app', w.env.config);
+    assert.deepEqual(bytes, await prepareWorkflowSnapshot(workspace, w.config, content, undefined, w.env.config, skillClaim(w.env.state, w.env.config)));
+    assert.deepEqual((await readSnapshot(w, 'K-2')).payload.skill_pins, { pstack: pinOf(pstack), ux: pinOf(ux) });
+    for (const ticket of ['K-1', 'K-2']) {
+      assert.ok(!(await eventTypes(w, ticket)).includes('skills'), `${ticket} records no legacy skills`);
+    }
+    // Classic: the registry gone, the same Task claims a pinless snapshot, its digest as before pins.
+    await workflowWorkspace(w, 'classic');
+    await rm(join(w.env.config, 'skill-sources.json'));
+    await removeSealed(join(w.env.state, 'skill-sources'));
+    const classic = await putTask(w, 'K-3', 'overrides: fix:skills=implement');
+    await w.execution.start('app', 'K-3');
+    const pinless = await readSnapshot(w, 'K-3');
+    assert.equal(Object.hasOwn(pinless.payload, 'skill_pins'), false);
+    assert.deepEqual(pinless.bytes, await prepareWorkflowSnapshot(workspace, w.config, classic, undefined, w.env.config));
+    assert.ok((await eventTypes(w, 'K-3')).includes('skills'));
+  } finally {
+    await shutdown(w);
+  }
+});
+
+test('skills: a workflow claim refuses an unregistered ID or a bundle that does not verify (invalid_content) before anything is created; zero skills pin {}', TIMEOUT, async () => {
+  const { w, pstack, ux } = await skillWorld('wf-skill-refused');
+  try {
+    await workflowWorkspace(w);
+    await putTask(w, 'K-4', 'overrides: implement:skills=tdd+nobody');
+    await assert.rejects(w.execution.start('app', 'K-4'), (error: { code?: string; message?: string }) => error.code === 'invalid_content' && error.message === '.software-factory/K-4.md: overrides entry 1: Skill 2 is not registered.');
+    await nothingOf(w, 'K-4');
+    // A bundle that is not materialized refuses, without Git: the mirror is there.
+    await removeSealed(join(w.env.state, 'skill-sources', 'ux'));
+    await putTask(w, 'K-5');
+    await assert.rejects(w.execution.start('app', 'K-5'), (error: { code?: string; message?: string }) => error.code === 'invalid_content' && error.message === 'skill-sources.json: sources.2: The pinned bundle is not materialized or does not verify.');
+    await nothingOf(w, 'K-5');
+    // No step names a skill: the registry is not read (a broken one passes) and the pins are {}.
+    await writeFile(join(w.env.config, 'workflows', 'app.yaml'), 'schema_version: 1\nextends: classic\n');
+    await writeFile(join(w.env.config, 'skill-sources.json'), 'not json', { mode: 0o600 });
+    await w.execution.start('app', 'K-5');
+    assert.deepEqual((await readSnapshot(w, 'K-5')).payload.skill_pins, {});
+    void pstack;
+    void ux;
+  } finally {
+    await shutdown(w);
+  }
+});
+
+test('skills: one registry view serves the membership check and the pins, so a bump in between changes neither', TIMEOUT, async () => {
+  const { w, pstack, ux } = await skillWorld('wf-skill-view');
+  try {
+    const content = await putTask(w, 'K-6');
+    const claim = skillClaim(w.env.state, w.env.config);
+    const bumped = await skillSource(w, 'pstack', { 'skills/tdd/SKILL.md': 'Bumped.\n', 'skills/implement/SKILL.md': 'Implement.\n' }, { tdd: 'skills/tdd', implement: 'skills/implement' });
+    const members = claim.members;
+    let reads = 0;
+    claim.members = async () => {
+      reads += 1;
+      const found = await members();
+      await writeSkillRegistry(w, [bumped, ux], 2); // the bump lands after the membership read
+      return found;
+    };
+    const bytes = await prepareWorkflowSnapshot(await resolveWorkspace('app', w.env.config), w.config, content, undefined, w.env.config, claim);
+    const { payload } = JSON.parse(bytes.toString('utf8')) as { payload: WorkflowSnapshotV1 };
+    assert.equal(reads, 1);
+    assert.deepEqual(payload.skill_pins!.pstack, pinOf(pstack));
+  } finally {
+    await shutdown(w);
+  }
+});
+
+test('skills: Restart validates early before the runner stops (an invalid one keeps job, snapshot, branch and worktree), pins afresh after a bump, revalidates under its final selection, and goes classic after a rollback during the shutdown', TIMEOUT, async () => {
+  const { w, ux } = await skillWorld('wf-skill-restart');
+  const original = ControlPart.prototype.endSession;
+  try {
+    await workflowWorkspace(w);
+    await putTask(w, 'K-7');
+    await w.execution.start('app', 'K-7');
+    await w.execution.abort('app', 'K-7', false);
+    const before = await w.jobs.read('app', 'K-7');
+    const snapshot = await readSnapshot(w, 'K-7');
+    // Early: an invalid selection refuses before the runner stops; nothing of the old run changes.
+    await writeFile(join(w.env.config, 'workflows', 'app.yaml'), OVERLAY.replace('frontend-design', 'unknown-skill'));
+    let ended = 0;
+    ControlPart.prototype.endSession = async function (this: ControlPart, ...args: Parameters<ControlPart['endSession']>) {
+      ended += 1;
+      return original.apply(this, args);
+    };
+    await assert.rejects(w.execution.restart('app', 'K-7'), (error: { code?: string }) => error.code === 'invalid_content');
+    assert.equal(ended, 0);
+    assert.deepEqual(await w.jobs.read('app', 'K-7'), before);
+    assert.deepEqual((await readSnapshot(w, 'K-7')).bytes, snapshot.bytes);
+    assert.notEqual(git(w.repo, 'branch', '--list', `${before!.branch}`).trim(), '');
+    assert.equal(await exists(before!.worktree!), true);
+    // Fresh: a bump pins the new commit.
+    await writeFile(join(w.env.config, 'workflows', 'app.yaml'), OVERLAY);
+    const bumped = await skillSource(w, 'pstack', { 'skills/tdd/SKILL.md': 'Bumped.\n', 'skills/implement/SKILL.md': 'Implement.\n' }, { tdd: 'skills/tdd', implement: 'skills/implement' });
+    await writeSkillRegistry(w, [bumped, ux], 2);
+    await w.execution.restart('app', 'K-7');
+    assert.deepEqual((await readSnapshot(w, 'K-7')).payload.skill_pins, { pstack: pinOf(bumped), ux: pinOf(ux) });
+    await w.execution.abort('app', 'K-7', false);
+    // Final: the selection broken while the runner stops refuses the claim; the old record stays.
+    ControlPart.prototype.endSession = async function (this: ControlPart, ...args: Parameters<ControlPart['endSession']>) {
+      await original.apply(this, args);
+      await removeSealed(join(w.env.state, 'skill-sources', 'ux'));
+    };
+    const held = await w.jobs.read('app', 'K-7');
+    await assert.rejects(w.execution.restart('app', 'K-7', true), (error: { code?: string }) => error.code === 'invalid_content');
+    assert.equal((await w.jobs.read('app', 'K-7'))?.created_at, held!.created_at);
+    await materializeSkillSource(ux, { configRoot: w.env.config, stateRoot: w.env.state });
+    // A rollback during the shutdown: the claim is classic, pinless, without the registry.
+    ControlPart.prototype.endSession = async function (this: ControlPart, ...args: Parameters<ControlPart['endSession']>) {
+      await original.apply(this, args);
+      await workflowWorkspace(w, 'classic');
+    };
+    await w.execution.restart('app', 'K-7');
+    const after = await readSnapshot(w, 'K-7');
+    assert.equal(Object.hasOwn(after.payload, 'skill_pins'), false);
+    assert.equal((await w.jobs.read('app', 'K-7'))?.engine, 'classic');
+  } finally {
+    ControlPart.prototype.endSession = original;
+    await shutdown(w);
+  }
+});
+
+// The prompts the job's runner recorded (its turns' prompt events), within 60 s of the first.
+async function prompts(world: World, ticket: string): Promise<string[]> {
+  const deadline = Date.now() + 60_000;
+  for (;;) {
+    const lines = (await readFile(world.jobs.eventsPath('app', ticket), 'utf8')).trim().split('\n').map((line) => JSON.parse(line) as { prompt?: unknown });
+    const found = lines.flatMap((line) => (typeof line.prompt === 'string' ? [line.prompt] : []));
+    if (found.length > 0 || Date.now() > deadline) {
+      return found;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 200));
+  }
+}
+
+test('skills: a claimed job\'s pins stay frozen across overlay edits and source bumps, on Resume and on a takeover of its folder; its Start prompt carries no /implement, a classic one does', TIMEOUT, async () => {
+  const { w, pstack, ux } = await skillWorld('wf-skill-frozen');
+  try {
+    await workflowWorkspace(w);
+    await putTask(w, 'K-9');
+    await w.execution.start('app', 'K-9');
+    const claimed = (await readSnapshot(w, 'K-9')).payload;
+    // The Start prompt: the Task file's path without /implement, and no recorded skills.
+    const [pinnedStart] = await prompts(w, 'K-9');
+    assert.ok(pinnedStart !== undefined && pinnedStart.includes('.software-factory/K-9.md') && !pinnedStart.includes('/implement'), pinnedStart);
+    // The selection edited and the source bumped after the claim.
+    await writeFile(join(w.env.config, 'workflows', 'app.yaml'), 'schema_version: 1\nextends: classic\nsteps:\n  implement: {skills: [implement]}\n');
+    const bumped = await skillSource(w, 'pstack', { 'skills/tdd/SKILL.md': 'Bumped.\n', 'skills/implement/SKILL.md': 'Bumped too.\n' }, { tdd: 'skills/tdd', implement: 'skills/implement' });
+    await writeSkillRegistry(w, [bumped, ux], 2);
+    const launched = async (jobs: JobStore) => {
+      const job = (await jobs.read('app', 'K-9'))!;
+      const ports = { store: { jobs }, locks: {}, settings: { config: w.config, resolve: (name: string) => resolveWorkspace(name, w.env.config) } } as never;
+      return (await agentLaunchFor(ports, job, 'implementer')).agentLaunch?.pinned;
+    };
+    // The selection a review round's launch takes, from the job folder's frozen snapshot.
+    const reviewSelection = async (jobs: JobStore) => pinnedLaunch({ snapshot: (await readVerifiedSnapshot(jobs.dir('app', 'K-9')))! }, 'review', { stepId: 'claude_review' })?.skills;
+    const expected = { pstack: pinOf(pstack), ux: pinOf(ux) };
+    assert.deepEqual((await launched(w.jobs))?.pins, expected, 'the claim\'s pins, not the bump');
+    assert.deepEqual(await reviewSelection(w.jobs), ['frontend-design'], 'the claim\'s selection, not the edited overlay');
+    assert.deepEqual(claimed.skill_pins, expected);
+    // Resume: the same snapshot, the same pins.
+    await w.execution.pause('app', 'K-9');
+    await w.execution.resumePaused('app', 'K-9', '');
+    assert.deepEqual((await readSnapshot(w, 'K-9')).payload, claimed);
+    assert.deepEqual((await launched(w.jobs))?.pins, expected);
+    // A takeover: another machine receives the job folder; its launch reads the same pins.
+    const other = join(w.env.state, '..', 'takeover-state');
+    await cp(w.jobs.dir('app', 'K-9'), new JobStore(other).dir('app', 'K-9'), { recursive: true });
+    assert.deepEqual((await launched(new JobStore(other)))?.pins, expected);
+    assert.deepEqual(await reviewSelection(new JobStore(other)), ['frontend-design']);
+    // A classic claim keeps /implement.
+    await workflowWorkspace(w, 'classic');
+    await putTask(w, 'K-10');
+    await w.execution.start('app', 'K-10');
+    const [classicStart] = await prompts(w, 'K-10');
+    assert.ok(classicStart !== undefined && classicStart.includes('/implement .software-factory/K-10.md'), classicStart);
+  } finally {
+    await shutdown(w);
+  }
+});
+
+test('skills: both snapshot readers keep pinless snapshots as they were and refuse pins that do not fit the workflow', TIMEOUT, async () => {
+  const { w, pstack } = await skillWorld('wf-skill-read');
+  try {
+    const content = await putTask(w, 'K-8');
+    const workspace = await resolveWorkspace('app', w.env.config);
+    const dir = join(w.env.state, 'read-check');
+    const pinless = await prepareWorkflowSnapshot(workspace, w.config, content, undefined, w.env.config);
+    await writeWorkflowSnapshot(dir, pinless);
+    assert.equal(Object.hasOwn((await readWorkflowSnapshot(dir))!, 'skill_pins'), false);
+    assert.equal((await readVerifiedSnapshot(dir))!.digest, (JSON.parse(pinless.toString('utf8')) as { digest: string }).digest);
+    const pinned = JSON.parse((await prepareWorkflowSnapshot(workspace, w.config, content, undefined, w.env.config, skillClaim(w.env.state, w.env.config))).toString('utf8')) as { payload: WorkflowSnapshotV1 };
+    const write = async (payload: WorkflowSnapshotV1): Promise<void> => writeWorkflowSnapshot(dir, Buffer.from(JSON.stringify({ digest: workflowSnapshotDigest(payload), payload })));
+    await write(pinned.payload);
+    assert.deepEqual((await readWorkflowSnapshot(dir))!.skill_pins, pinned.payload.skill_pins);
+    for (const pins of [{ pstack: pinOf(pstack) }, { ...pinned.payload.skill_pins, extra: pinOf(pstack) }, { pstack: { ...pinOf(pstack), origin: SKILL_ORIGIN } }, { pstack: { ...pinOf(pstack), commit: 'nope' } }]) {
+      await write({ ...pinned.payload, skill_pins: pins as never });
+      await assert.rejects(readVerifiedSnapshot(dir), (error: { code?: string }) => error.code === 'snapshot_malformed', JSON.stringify(pins).slice(0, 80));
+    }
+  } finally {
+    await shutdown(w);
+  }
+});
+
+// Removes a sealed bundle folder (its folders are 0555).
+async function removeSealed(path: string): Promise<void> {
+  spawnSync('chmod', ['-R', 'u+w', path]);
+  await rm(path, { recursive: true, force: true });
+}

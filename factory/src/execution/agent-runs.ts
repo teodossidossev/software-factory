@@ -26,6 +26,7 @@ import {
   Acknowledgement, type AgentHold, type AgentLaunch, APPROVAL_FD, AUTH_REFRESH_INSTRUCTION, type GuardedLaunch, prepareGuardedLaunch, refusalHold, type SandboxRefusalReason,
   WORKFLOW_AUTH_REFRESH_REQUIRED,
 } from './workflow-agent-launch.js';
+import { withSkills } from './workflow-skill-launch.js';
 
 // How long a guarded agent's wrapper may take to acknowledge its mounts.
 export const AGENT_ACK_MS = 60_000;
@@ -151,6 +152,11 @@ export class GuardedClaudeSpawn {
     return child as unknown as SpawnedProcess;
   };
 
+  // The turn's prompt, a pin-bearing launch's skill instructions first (workflow-skill-launch.ts).
+  prompt(text: string): string {
+    return withSkills(text, this.prepared.skills);
+  }
+
   // Every SDK message of the session: a failed login is remembered.
   observe(message: unknown): void {
     this.authFailed ||= claudeAuthFailed(message);
@@ -181,25 +187,28 @@ export class GuardedClaudeSpawn {
 // (the session closed or its turn aborted), when an acknowledgement no longer counts.
 export async function guardedTurn(launch: AgentLaunch, denyRead: readonly string[], current: () => boolean): Promise<GuardedClaudeSpawn> {
   const prepared = await prepareGuardedLaunch(launch, denyRead);
-  if ('refusal' in prepared) {
-    const hold = refusalHold(launch, prepared.refusal);
-    throw new TurnError(SANDBOX_UNAVAILABLE, hold.message, { hold });
+  if (!('scratch' in prepared)) {
+    const hold = prelaunchHold(launch, prepared);
+    throw new TurnError(hold.code, hold.message, { hold });
   }
   return new GuardedClaudeSpawn(launch, prepared, current);
 }
+
+// The hold of a launch that never started its provider: the guard's refusal, or a pinned skill missing or corrupt.
+const prelaunchHold = (launch: AgentLaunch, failed: { refusal: SandboxRefusalReason } | { hold: AgentHold }): AgentHold => ('hold' in failed ? failed.hold : refusalHold(launch, failed.refusal));
 
 // runStructuredSession for a guarded launch: the session in the wrapper, its end carrying the hold.
 export async function runGuardedStructured<T>(prompt: string, options: ReviewOptions & { agentLaunch: AgentLaunch }, session: StructuredSession<T>): Promise<StructuredOutcome<T>> {
   const { agentLaunch: launch, ...classic } = options;
   const startedAt = new Date().toISOString();
   const prepared = await prepareGuardedLaunch(launch);
-  if ('refusal' in prepared) {
-    const hold = refusalHold(launch, prepared.refusal);
+  if (!('scratch' in prepared)) {
+    const hold = prelaunchHold(launch, prepared);
     return { ok: false, message: hold.message, usage: null, model: null, startedAt, endedAt: new Date().toISOString(), hold };
   }
   const guarded = new GuardedClaudeSpawn(launch, prepared, () => !options.signal.aborted);
   try {
-    const outcome = await runStructuredSession(prompt, {
+    const outcome = await runStructuredSession(guarded.prompt(prompt), {
       ...classic, spawnClaudeCodeProcess: guarded.spawn,
       onMessage: async (message) => {
         guarded.observe(message);
@@ -252,13 +261,11 @@ export async function runGuardedCodex<T>(prompt: string, options: GateOptions & 
 async function guardedCodexAttempt<T>(prompt: string, launch: AgentLaunch, classic: GateOptions, task: CodexTask<T>): Promise<{ outcome: CodexOutcome<T>; vanished?: string }> {
   const { signal } = classic;
   const startedAt = new Date().toISOString();
-  const refused = (reason: SandboxRefusalReason, id?: string): { outcome: CodexOutcome<T> } => {
-    const hold = refusalHold(launch, reason, id);
-    return { outcome: { ok: false, message: hold.message, tokens: noTokens(), startedAt, endedAt: new Date().toISOString(), hold } };
-  };
+  const held = (hold: AgentHold): { outcome: CodexOutcome<T> } => ({ outcome: { ok: false, message: hold.message, tokens: noTokens(), startedAt, endedAt: new Date().toISOString(), hold } });
+  const refused = (reason: SandboxRefusalReason, id?: string): { outcome: CodexOutcome<T> } => held(refusalHold(launch, reason, id));
   const prepared = await prepareGuardedLaunch(launch, [], classic.images ?? []);
-  if ('refusal' in prepared) {
-    return refused(prepared.refusal);
+  if (!('scratch' in prepared)) {
+    return held(prelaunchHold(launch, prepared));
   }
   try {
     let wrapper: string[];
@@ -280,7 +287,7 @@ async function guardedCodexAttempt<T>(prompt: string, launch: AgentLaunch, class
     const timer = setTimeout(() => ack.state === 'waiting' && refuse(), AGENT_ACK_MS);
     let authFailed = false;
     const [shell, ...argv] = prepared.command(classic.codexPath, gateArgs({ ...classic, dir: prepared.out }, task));
-    const outcome = await runCodex(prompt, {
+    const outcome = await runCodex(withSkills(prompt, prepared.skills), {
       ...classic, codexPath: shell!, argv, dir: prepared.out, wrapper, env: { ...gateEnvironment(launch.env), ...prepared.env }, privateOutput: true,
       signal: AbortSignal.any([signal, stop.signal]),
       approval: (stream) => {

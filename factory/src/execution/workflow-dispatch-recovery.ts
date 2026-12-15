@@ -76,7 +76,7 @@ export interface WorkflowPorts {
   // gitLocked: the workspace's Git lock (a declared Accept's delivered tree, authorizedAccept).
   locks: Pick<LockPort, 'locked' | 'gitLocked' | 'lockedJob' | 'inFlight' | 'applyInFlight'>;
   // resolve: the workspace as the registry holds it now (absent in a port made by hand: none known).
-  settings: Pick<SettingsPort, 'config' | 'engine'> & Partial<Pick<SettingsPort, 'resolve'>>;
+  settings: Pick<SettingsPort, 'config' | 'engine'> & Partial<Pick<SettingsPort, 'resolve' | 'steps'>>; // steps: the dispatch's trusted launch (agentLaunchFor)
 }
 
 // A job's recovery data as validated: its snapshot, its store and its checkpoint (none on the

@@ -30,7 +30,8 @@ import { CHECK_NEED_MAX_SCOPE, CHECK_NEED_MAX_WORDS, type TaskReview } from '../
 import { taskWorkflow } from '../src/task-workflow.js';
 import { buildWorkflow, formatDiagnostic, loadWorkflow, validateEffectiveWorkflow, WorkflowError, workflowYaml } from '../src/workflow.js';
 import { type FloorReport, validateQualityFloor } from '../src/workflow-quality.js';
-import { approvalMode, type Group, isGroup, planningSource, type Step, type Template, workflowJsonSchema } from '../src/workflow-schema.js';
+import { approvalMode, type Group, isGroup, PATCH_FIELDS, planningSource, type Step, type Template, workflowJsonSchema } from '../src/workflow-schema.js';
+import { skillRegistryView } from '../src/workflow-skills.js';
 import { readPlanningSource } from '../src/planning-source.js';
 import { prepareWorkflowSnapshot, workflowSnapshotBytes, workflowSnapshotDigest, type WorkflowSnapshotV1 } from '../src/workflow-snapshot.js';
 import { E2E_FIX_ROUNDS } from '../src/e2e-command.js';
@@ -354,12 +355,11 @@ test('null clears a nullable field, a field is replaced whole, and null on any o
   ]);
 });
 
-test('protected fields: skills, optional, floor, id and kind cannot be patched; a patch names a template step, never a group or an insert', async () => {
-  const fields = 'schema_version: 1\nextends: classic\nsteps:\n  tests:\n    floor: review\n    optional: true\n    skills: [x]\n    id: other\n';
+test('protected fields: optional, floor, id and kind cannot be patched; a patch names a template step, never a group or an insert', async () => {
+  const fields = 'schema_version: 1\nextends: classic\nsteps:\n  tests:\n    floor: review\n    optional: true\n    id: other\n';
   assert.deepEqual(await failure(async () => loadWorkflow('demo', await settings(fields))), [
     `workflows/demo.yaml:${at(fields, 'floor')}: steps.tests.floor: Unknown field.`,
     `workflows/demo.yaml:${at(fields, 'optional')}: steps.tests.optional: Unknown field.`,
-    `workflows/demo.yaml:${at(fields, 'skills')}: steps.tests.skills: Unknown field.`,
     `workflows/demo.yaml:${at(fields, 'id:')}: steps.tests.id: Unknown field.`,
   ]);
   const names = 'schema_version: 1\nextends: classic\nsteps:\n  review_round: {model: x}\n  nothing: {model: x}\n  extra: {model: x}\ninsert_after:\n  - after: clean\n    step: {id: extra, executor: builtin, action: clean}\n';
@@ -382,11 +382,11 @@ test('toggles: an optional step can be turned off and on again; a required one c
   ]);
 });
 
-test('an inserted step may declare skills, and can be off only with its own optional: true', async () => {
-  const ok = 'schema_version: 1\nextends: classic\ninsert_after:\n  - after: clean\n    step: {id: lint, executor: builtin, action: clean, skills: [lint-rules], optional: true, enabled: false}\n';
+test('an inserted step may declare an empty skills list, and can be off only with its own optional: true', async () => {
+  const ok = 'schema_version: 1\nextends: classic\ninsert_after:\n  - after: clean\n    step: {id: lint, executor: builtin, action: clean, skills: [], optional: true, enabled: false}\n';
   const { workflow } = await loadWorkflow('demo', await settings(ok));
-  assert.deepEqual(workflow.flow.children[5], { id: 'lint', executor: 'builtin', action: 'clean', skills: ['lint-rules'], optional: true, enabled: false });
-  const refused = 'schema_version: 1\nextends: classic\ninsert_after:\n  - after: clean\n    step: {id: lint, executor: builtin, action: clean, skills: [lint-rules], enabled: false}\n';
+  assert.deepEqual(workflow.flow.children[5], { id: 'lint', executor: 'builtin', action: 'clean', skills: [], optional: true, enabled: false });
+  const refused = 'schema_version: 1\nextends: classic\ninsert_after:\n  - after: clean\n    step: {id: lint, executor: builtin, action: clean, skills: [], enabled: false}\n';
   assert.deepEqual(await failure(async () => loadWorkflow('demo', await settings(refused))), [
     `workflows/demo.yaml:${at(refused, 'enabled')}: insert_after.0.step.enabled: Only an optional step can be disabled.`,
   ]);
@@ -1085,7 +1085,7 @@ test('the Workflow page\'s steps (SF-416): what an overlay may set by the execut
   const step = (id: string) => view.nodes.find((node): node is Extract<typeof node, { type: 'step' }> => node.type === 'step' && node.id === id)!;
   const paths = (id: string): string[] => step(id).overlay_paths;
   // An agent step: the agent's fields, enabled only when it is optional.
-  const agent = ['executor', 'action', 'model', 'effort', 'timeout_ms', 'principles', 'budget', 'when', 'session', 'escalate'];
+  const agent = ['executor', 'action', 'model', 'effort', 'timeout_ms', 'skills', 'principles', 'budget', 'when', 'session', 'escalate'];
   assert.deepEqual(paths('implement'), agent.map((field) => `steps.implement.${field}`));
   assert.deepEqual(paths('simplify'), [...agent, 'enabled'].map((field) => `steps.simplify.${field}`));
   // A command step: the agent's list with model and effort null only, session fresh only and escalate false only, then command, lock and ports.
@@ -1318,7 +1318,7 @@ test('the plan approval\'s mode: omitted it is advisory, stated by no field (the
   assert.equal(approvalMode(buildWorkflow('mini', mini([A])).workflow), 'advisory');
   assert.equal(approvalMode(buildWorkflow('mini', planned([stageLine('task_check')])).workflow), 'advisory');
   assert.deepEqual(await failure(async () => loadWorkflow('demo', await settings(approvalOverlay(['mode: required'])), taskWorkflow(taskText('overrides: approval:enabled=false'), TASK))), [`${TASK}: overrides entry 1: Unknown step.`]);
-  assert.throws(() => taskWorkflow(taskText('overrides: approval:mode=advisory'), TASK), /The field must be one of model, effort, executor, enabled\./);
+  assert.throws(() => taskWorkflow(taskText('overrides: approval:mode=advisory'), TASK), /The field must be one of model, effort, executor, enabled, skills\./);
 });
 
 test('the plan approval\'s mode: an invalid mode, an unknown key and a template without the stage refused at their overlay fields, no value quoted; a template cannot declare it; required is refused for the factory\'s own workspace, saved, supplied and by sf workflow validate, advisory taken', async () => {
@@ -1399,7 +1399,7 @@ test('the plan source: omitted it is planner, stated by no field and printed by 
   }
   // A workflow without a request stage is planner.
   assert.equal(planningSource(buildWorkflow('mini', mini([A])).workflow), 'planner');
-  assert.throws(() => taskWorkflow(taskText('overrides: request:planning_source=jira'), TASK), /The field must be one of model, effort, executor, enabled\./);
+  assert.throws(() => taskWorkflow(taskText('overrides: request:planning_source=jira'), TASK), /The field must be one of model, effort, executor, enabled, skills\./);
   assert.deepEqual(await failure(async () => loadWorkflow('demo', await settings(requestOverlay(['planning_source: jira'])), taskWorkflow(taskText('overrides: request:enabled=false'), TASK))), [`${TASK}: overrides entry 1: Unknown step.`]);
 });
 
@@ -1582,7 +1582,7 @@ test('Task input: malformed entries, blank values, repeats, invalid IDs, fields 
     'Task file: overrides entry 2: Expected step-id:field=value.',
     'Task file: overrides entry 3: Step IDs must match ^[a-z][a-z0-9_-]*$.',
     'Task file: overrides entry 4: Step IDs must match ^[a-z][a-z0-9_-]*$.',
-    'Task file: overrides entry 5: The field must be one of model, effort, executor, enabled.',
+    'Task file: overrides entry 5: The field must be one of model, effort, executor, enabled, skills.',
     'Task file: overrides entry 6: The value must not be blank.',
     'Task file: overrides entry 8: The step\'s field is already assigned.',
     'Task file: overrides entry 9: enabled takes true or false.',
@@ -1651,7 +1651,7 @@ test('Task overrides: models and efforts for agents only, the model\'s form, the
   assert.deepEqual(secret, [`${TASK}: overrides entry 1: Must match ^[A-Za-z0-9][A-Za-z0-9._:/-]*$.`]);
   assert.deepEqual(await fails('codex_gate:effort=max'), [`${TASK}: overrides entry 1: Effort must be one of low, medium, high, xhigh.`]);
   assert.deepEqual(await fails('commit:effort=high'), [`${TASK}: overrides entry 1: Only an agent step takes an effort.`]);
-  assert.deepEqual(await fails('simplify:escalate=true'), [`${TASK}: overrides entry 1: The field must be one of model, effort, executor, enabled.`]);
+  assert.deepEqual(await fails('simplify:escalate=true'), [`${TASK}: overrides entry 1: The field must be one of model, effort, executor, enabled, skills.`]);
   const robot = await fails('implement:executor=robot');
   assert.ok(robot.includes(`${TASK}: overrides entry 1: Unknown executor.`), robot.join('\n'));
   assert.deepEqual(await fails('implement:executor=codex'), [`${TASK}: overrides entry 1: The action is bound to another executor.`, `${TASK}: overrides entry 1: The resumed step uses another agent binding.`]);
@@ -1974,7 +1974,7 @@ test('a preview is refused anywhere but the template\'s builtin handover step: a
   const rebound = `${previewOverlay('{command: preview, port: 4173}').replace('bindings:\n', 'bindings:\n  actions:\n    handover: {executor: builtin, handler: commit}\n')}`;
   assert.deepEqual(await failure(async () => loadWorkflow('demo', await settings(rebound))), [`workflows/demo.yaml:${at(rebound, 'preview', 2)}: steps.handover.preview: Only the template's builtin handover step takes a preview.`]);
   // A Task's overrides keep their own fields.
-  assert.throws(() => taskWorkflow(taskText('overrides: handover:preview=npm'), TASK), /The field must be one of model, effort, executor, enabled\./);
+  assert.throws(() => taskWorkflow(taskText('overrides: handover:preview=npm'), TASK), /The field must be one of model, effort, executor, enabled, skills\./);
 });
 
 test('a preview\'s command is a shell binding without credentials; a missing binding, a setting and a credentialed shell are refused at the command', async () => {
@@ -2056,4 +2056,160 @@ test('the quality floor before the commit is met by a passing run whose output n
   } finally {
     await stop(served);
   }
+});
+
+// ---------- Skill selection (ADR 0006, Part 4B) ----------
+
+// A registry of two sources: pstack with implement and tdd, ux with frontend-design.
+const SKILL_REGISTRY = {
+  schema_version: 1, revision: 1, sources: [
+    { id: 'pstack', origin: 'https://github.com/cursor/plugins', commit: 'a'.repeat(40), content_sha256: 'b'.repeat(64), skills: { implement: 'skills/implement', tdd: 'skills/tdd' } },
+    { id: 'ux', origin: 'https://example.com/ux', commit: 'c'.repeat(40), content_sha256: 'd'.repeat(64), skills: { 'frontend-design': 'frontend-design' } },
+  ],
+};
+
+// A settings folder with the overlay and the skill registry (mode 0600; null: none).
+async function skillSettings(overlay?: string, registry: unknown = SKILL_REGISTRY): Promise<string> {
+  const root = await settings(overlay);
+  if (registry !== null) {
+    await writeFile(join(root, 'skill-sources.json'), JSON.stringify(registry), { mode: 0o600 });
+  }
+  return root;
+}
+
+// The membership check of a settings folder, counting its registry reads.
+function countedMembers(root: string): { members: () => Promise<ReadonlySet<string>>; reads: () => number } {
+  let reads = 0;
+  const view = skillRegistryView(root);
+  return { members: () => { reads += 1; return view.members(); }, reads: () => reads };
+}
+
+const loadSkills = async (root: string, task?: string): Promise<Template> => (await loadWorkflow('demo', root, task === undefined ? undefined : taskWorkflow(taskText(task), TASK), undefined, undefined, skillRegistryView(root).members)).workflow;
+
+test('skills: the schema shares one ordered, unique ID list between steps and overlay patches, and the JSON Schema says so', () => {
+  const schema = JSON.stringify(workflowJsonSchema());
+  const lists = schema.match(/"skills":\{"type":"array","items":\{"type":"string","pattern":"\^\[a-z\]\[a-z0-9_-\]\*\$"\},"uniqueItems":true\}/g) ?? [];
+  assert.equal(lists.length, 3, 'a template step\'s skills, an overlay patch\'s and an inserted step\'s');
+  assert.ok(PATCH_FIELDS.includes('skills'));
+});
+
+test('skills: template, overlay and Task layers each replace a step\'s list whole, in order; [] clears; the registry is read once, only when a layer names a skill', async () => {
+  const overlay = 'schema_version: 1\nextends: classic\nsteps:\n  implement: {skills: [tdd, implement]}\n  claude_review: {skills: [frontend-design]}\n  fix: {skills: []}\n';
+  const root = await skillSettings(overlay);
+  const byOverlay = await loadSkills(root);
+  assert.deepEqual([stepOf(byOverlay, 'implement').skills, stepOf(byOverlay, 'claude_review').skills, stepOf(byOverlay, 'fix').skills], [['tdd', 'implement'], ['frontend-design'], []]);
+  const byTask = await loadSkills(root, 'overrides: implement:skills=implement+tdd, claude_review:skills=[], codex_gate:skills=tdd');
+  assert.deepEqual([stepOf(byTask, 'implement').skills, stepOf(byTask, 'claude_review').skills, stepOf(byTask, 'codex_gate').skills], [['implement', 'tdd'], [], ['tdd']]);
+  // One read whatever the layers name; none when no layer names a skill (a clearing list names none).
+  const counted = countedMembers(root);
+  await loadWorkflow('demo', root, taskWorkflow(taskText('overrides: fix:skills=tdd'), TASK), undefined, undefined, counted.members);
+  assert.equal(counted.reads(), 1);
+  const none = await skillSettings('schema_version: 1\nextends: classic\nsteps:\n  implement: {skills: []}\n', null);
+  const silent = countedMembers(none);
+  await loadWorkflow('demo', none, taskWorkflow(taskText('overrides: fix:skills=[]'), TASK), undefined, undefined, silent.members);
+  assert.equal(silent.reads(), 0);
+  // Without the opt-in (a structural load: the dashboard, the routing) unregistered IDs pass.
+  assert.deepEqual(stepOf((await loadWorkflow('demo', none, taskWorkflow(taskText('overrides: fix:skills=nobody'), TASK))).workflow, 'fix').skills, ['nobody']);
+});
+
+test('skills: an unregistered ID is refused at the layer that names it, before a later layer replaces it, by its place and never its ID', async () => {
+  const overlay = 'schema_version: 1\nextends: classic\nsteps:\n  implement: {skills: [tdd, secret-skill]}\n';
+  const root = await skillSettings(overlay);
+  const cited = [`workflows/demo.yaml:${at(overlay, 'skills')}: steps.implement.skills: Skill 2 is not registered.`];
+  assert.deepEqual(await failure(() => loadSkills(root)), cited);
+  // The Task's replacement does not save the overlay's list: it is checked at its own layer first.
+  assert.deepEqual(await failure(() => loadSkills(root, 'overrides: implement:skills=tdd')), cited);
+  const clean = await skillSettings('schema_version: 1\nextends: classic\nsteps:\n  implement: {skills: [tdd]}\n');
+  const lines = await failure(() => loadSkills(clean, 'overrides: fix:model=m, implement:skills=tdd+hidden-name'));
+  assert.deepEqual(lines, [`${TASK}: overrides entry 2: Skill 2 is not registered.`]);
+  assert.ok(!lines.join('\n').includes('hidden-name') && !lines.join('\n').includes('secret-skill'));
+  // An inserted step's list is cited at its insert; no registry at all registers nothing.
+  const inserted = 'schema_version: 1\nextends: classic\ninsert_after:\n  - after: clean\n    step: {id: polish, executor: claude, action: simplify, skills: [tdd]}\n';
+  assert.deepEqual(await failure(async () => loadSkills(await skillSettings(inserted, null))), [`workflows/demo.yaml:${at(inserted, 'skills')}: insert_after.0.step.skills: Skill 1 is not registered.`]);
+  // A registry that cannot be read is its own diagnostic, without its bytes.
+  const unreadable = await skillSettings(overlay, null);
+  await writeFile(join(unreadable, 'skill-sources.json'), '{"schema_version":1,"secret":true}', { mode: 0o600 });
+  assert.deepEqual(await failure(() => loadSkills(unreadable)), ['skill-sources.json: (root): The skill source registry is unreadable or invalid.']);
+});
+
+test('skills: malformed and repeated IDs refused at the overlay\'s field and the Task\'s entry; a group or an unknown step takes none', async () => {
+  const malformed = 'schema_version: 1\nextends: classic\nsteps:\n  implement: {skills: [Bad_Name]}\n  fix: {skills: [tdd, tdd]}\n';
+  assert.deepEqual(await failure(async () => loadSkills(await skillSettings(malformed))), [
+    `workflows/demo.yaml:${at(malformed, 'Bad_Name')}: steps.implement.skills.0: Must match ^[a-z][a-z0-9_-]*$.`,
+    `workflows/demo.yaml:${at(malformed, 'skills', 2)}: steps.fix.skills: Skills must be distinct.`,
+  ]);
+  const entries = 'overrides: implement:skills=a++b, fix:skills=tdd+tdd, simplify:skills=Upper, mr_text:skills=, review_round:skills=tdd, nowhere:skills=tdd';
+  assert.deepEqual(await failure(() => taskWorkflow(taskText(entries), TASK)), [
+    `${TASK}: overrides entry 1: Skill IDs must match ^[a-z][a-z0-9_-]*$, joined by + (or [] for none).`,
+    `${TASK}: overrides entry 2: Skills must be distinct.`,
+    `${TASK}: overrides entry 3: Skill IDs must match ^[a-z][a-z0-9_-]*$, joined by + (or [] for none).`,
+    `${TASK}: overrides entry 4: The value must not be blank.`,
+  ]);
+  assert.deepEqual(await failure(async () => loadSkills(await skillSettings(), 'overrides: review_round:skills=tdd, nowhere:skills=tdd')), [
+    `${TASK}: overrides entry 1: Only steps can be overridden, not groups.`,
+    `${TASK}: overrides entry 2: Unknown step.`,
+  ]);
+  assert.deepEqual(taskWorkflow(taskText('overrides: " implement:skills= implement + tdd " # spaced')).overrides, [{ entry: 1, step: 'implement', field: 'skills', value: ['implement', 'tdd'] }]);
+});
+
+test('skills: only a Claude or Codex agent step takes a nonempty list, at every layer; an empty list goes anywhere', async () => {
+  const command = 'schema_version: 1\nextends: classic\nsteps:\n  tests: {skills: [tdd]}\n  clean: {skills: []}\n';
+  assert.deepEqual(await failure(async () => loadWorkflow('demo', await settings(command))), [`workflows/demo.yaml:${at(command, 'skills')}: steps.tests.skills: Only a Claude or Codex agent step takes skills.`]);
+  assert.deepEqual(await failure(async () => loadWorkflow('demo', await settings(), taskWorkflow(taskText('overrides: handover:skills=tdd'), TASK))), [`${TASK}: overrides entry 1: Only a Claude or Codex agent step takes skills.`]);
+  const other = 'schema_version: 1\nextends: classic\nbindings:\n  executors:\n    gemini: {kind: agent, handler: gemini}\n  actions:\n    gemini_review: {executor: gemini, handler: claude_review}\ninsert_after:\n  - after: clean\n    step: {id: second_look, executor: gemini, action: gemini_review, skills: [tdd]}\n';
+  assert.deepEqual(await failure(async () => loadWorkflow('demo', await settings(other))), [`workflows/demo.yaml:${at(other, 'skills')}: insert_after.0.step.skills: Only a Claude or Codex agent step takes skills.`]);
+  // An executor change that leaves a list on a step no agent runs is cited at the change.
+  const moved = 'schema_version: 1\nextends: classic\nsteps:\n  simplify: {skills: [tdd]}\n';
+  assert.deepEqual(await failure(async () => loadWorkflow('demo', await settings(moved), taskWorkflow(taskText('overrides: simplify:executor=builtin, simplify:model=m'), TASK))).then((lines) => lines.filter((line) => line.includes('skills'))), [`${TASK}: overrides entry 1: Only a Claude or Codex agent step takes skills.`]);
+  assert.deepEqual(stepOf((await loadWorkflow('demo', await settings(command.replace('{skills: [tdd]}', '{skills: []}')))).workflow, 'tests').skills, []);
+});
+
+test('skills: the overrides keep 32 entries and 4096 bytes after overrides:, spaces, quotes and comments included', async () => {
+  const entries = Array.from({ length: 32 }, (_, index) => `step${index}:skills=${index % 2 === 0 ? 'tdd+implement' : '[]'}`);
+  assert.deepEqual(taskWorkflow(taskText(`overrides: ${entries.join(', ')}`)).overrides.map((entry) => entry.value).slice(0, 2), [['tdd', 'implement'], []]);
+  assert.deepEqual(await failure(() => taskWorkflow(taskText(`overrides: ${[...entries, 'fix:skills=[]'].join(', ')}`))), ['Task file: overrides: At most 32 entries are allowed.']);
+  const head = ' "implement:skills=tdd+implement" # é';
+  const fill = (bytes: number): string => head + 'x'.repeat(bytes - Buffer.byteLength(head, 'utf8'));
+  assert.deepEqual(taskWorkflow(taskText(`overrides:${fill(4096)}`)).overrides, [{ entry: 1, step: 'implement', field: 'skills', value: ['tdd', 'implement'] }]);
+  assert.deepEqual(await failure(() => taskWorkflow(taskText(`overrides:${fill(4097)}`))), ['Task file: overrides: The overrides take at most 4096 bytes.']);
+});
+
+test('sf workflow validate: each layer\'s skills checked against skill-sources.json alone (no bundle is read); its diagnostics name the place, never the skill', async () => {
+  const overlay = 'schema_version: 1\nextends: classic\nsteps:\n  implement: {skills: [tdd, private-skill]}\n';
+  const config = await registered(overlay);
+  await writeFile(join(config, 'skill-sources.json'), JSON.stringify(SKILL_REGISTRY), { mode: 0o600 });
+  const refused = sf(['workflow', 'validate', 'demo'], config);
+  assert.equal(refused.status, 1);
+  assert.equal(refused.stderr, `workflows/demo.yaml:${at(overlay, 'skills')}: steps.implement.skills: Skill 2 is not registered.\n`);
+  assert.ok(!refused.stderr.includes('private-skill'));
+  // Registered IDs pass though no bundle was ever materialized.
+  await writeFile(join(config, 'workflows', 'demo.yaml'), overlay.replace('private-skill', 'frontend-design'));
+  const valid = sf(['workflow', 'validate', 'demo'], config);
+  assert.equal(valid.stderr, '');
+  assert.equal(valid.status, 0);
+  assert.ok(valid.stdout.includes('      skills:\n        - tdd\n        - frontend-design\n'), valid.stdout);
+  await writeFile(join(config, 'skill-sources.json'), '{"not": "a registry", "token": "abc"}', { mode: 0o600 });
+  const broken = sf(['workflow', 'validate', 'demo'], config);
+  assert.deepEqual([broken.status, broken.stderr], [1, 'skill-sources.json: (root): The skill source registry is unreadable or invalid.\n']);
+});
+
+test('skills: parallel children of one action handler carry one list (absent and empty alike), so no launch can take a sibling\'s; other handlers and sequential steps differ freely', () => {
+  const template = (r2: unknown, gate: unknown = ['tdd']) => JSON.stringify({
+    schema_version: 1, id: 'par', limits: { iterations: null, cost_usd: null, codex_tokens: null },
+    bindings: { executors: { claude: { kind: 'agent', handler: 'claude' }, codex: { kind: 'agent', handler: 'codex' } }, actions: { review: { executor: 'claude', handler: 'claude_review' }, gate: { executor: 'codex', handler: 'codex_gate' } } },
+    flow: { id: 'root', kind: 'sequential', children: [
+      { id: 'round', kind: 'parallel', children: [{ id: 'r1', executor: 'claude', action: 'review', skills: ['code-review'] }, { id: 'r2', executor: 'claude', action: 'review', ...(r2 === undefined ? {} : { skills: r2 }) }, { id: 'g', executor: 'codex', action: 'gate', skills: gate }] },
+      { id: 'after', executor: 'claude', action: 'review', skills: ['other'] },
+    ] },
+  });
+  const refused = /^par\.yaml:\d+:\d+: flow\.children\.0\.children\.1\.skills: Parallel steps of one handler take the same skills\.$/;
+  for (const r2 of [['tdd'], undefined, []]) {
+    const lines = failureSync(() => buildWorkflow('par', template(r2)));
+    assert.equal(lines.length, 1, JSON.stringify(r2));
+    assert.match(lines[0]!, refused);
+  }
+  assert.equal(buildWorkflow('par', template(['code-review'])).workflow.id, 'par', 'one list, the gate\'s its own');
+  // An overlay that changes one sibling's list is refused at its field.
+  const overlay = 'schema_version: 1\nextends: par\nsteps:\n  r1: {skills: []}\n';
+  assert.deepEqual(failureSync(() => buildWorkflow('par', template(['code-review']), { workspace: 'demo', text: overlay })), [`workflows/demo.yaml:${at(overlay, 'skills')}: steps.r1.skills: Parallel steps of one handler take the same skills.`]);
 });

@@ -330,50 +330,31 @@ function originOf(root: Json, path: Path, provenance: WeakMap<object, Provenance
   return origin;
 }
 
-// A literal model on a step whose executor is declared but not an agent, at every layer (null and
-// an action's bound setting are not literals); the problem also turns on the step's executor and
-// that binding's kind.
-function agentModels(workflow: Template): Problem[] {
-  const executors = workflow.bindings.executors ?? {};
-  const problems: Problem[] = [];
-  const visit = (node: Node, path: Path): void => {
-    if (isGroup(node)) {
-      node.children.forEach((child, index) => visit(child, [...path, 'children', index]));
-      return;
-    }
-    const executor = Object.hasOwn(executors, node.executor) ? executors[node.executor] : undefined;
-    if (node.model !== undefined && node.model !== null && executor !== undefined && executor.kind !== 'agent') {
-      problems.push({ path: [...path, 'model'], message: 'Only an agent step takes a model.', alternatives: [[...path, 'executor'], ['bindings', 'executors', node.executor, 'kind']] });
-    }
-  };
-  visit(workflow.flow, ['flow']);
-  return problems;
-}
-
 // The effective document checked by the template schema and the graph; the parsed workflow, or
 // the diagnostics, each cited where its field is defined (a problem with alternatives cites the
 // first path the latest patch defines, the Task's overrides before the overlay, if any).
-function checkEffective(root: Json, provenance: WeakMap<object, Provenance>, patches: readonly Source[]): Template {
+// registered: the registered skill IDs every step's skills must be among (checkWorkflow's).
+function checkEffective(root: Json, provenance: WeakMap<object, Provenance>, patches: readonly Source[], registered?: ReadonlySet<string>): Template {
   const cite = (problems: Problem[]): WorkflowError => new WorkflowError(problems.map((problem) => {
     const paths = [problem.path, ...(problem.alternatives ?? [])];
     const origins = paths.map((path) => originOf(root, path, provenance));
     const patched = patches.map((source) => origins.find((origin) => origin.source === source)).find((origin) => origin !== undefined);
     return diagnostic(patched ?? origins[0]!, problem.message);
   }));
-  return checkTemplate(root, cite);
+  return checkTemplate(root, cite, registered);
 }
 
 // A value checked as an effective workflow: the effective schema (the template's, the plan check's
-// policy allowed on the task_check planning stage), then the references and the graph, a literal
-// model only on an agent step, and the decision bindings against the registry
-// (src/workflow-decision-policy.ts); cite turns the problems into the error thrown. The one validator
-// of checkEffective and validateEffectiveWorkflow.
-function checkTemplate(value: unknown, cite: (problems: Problem[]) => WorkflowError): Template {
+// policy allowed on the task_check planning stage), then the references and the graph (a literal
+// model only on an agent step, skills only on a Claude or Codex one, each registered when registered
+// is given), and the decision bindings against the registry (src/workflow-decision-policy.ts); cite
+// turns the problems into the error thrown. The one validator of checkEffective and validateEffectiveWorkflow.
+function checkTemplate(value: unknown, cite: (problems: Problem[]) => WorkflowError, registered?: ReadonlySet<string>): Template {
   const parsed = effectiveWorkflowSchema.safeParse(value);
   if (!parsed.success) {
     throw cite(issueProblems(parsed.error.issues, value, []));
   }
-  const problems = [...checkWorkflow(parsed.data), ...agentModels(parsed.data), ...checkDecisionBindings(parsed.data)];
+  const problems = [...checkWorkflow(parsed.data, registered), ...checkDecisionBindings(parsed.data)];
   if (problems.length > 0) {
     throw cite(problems);
   }
@@ -633,7 +614,8 @@ async function readOverlay(root: string, label: string, workspace: string): Prom
 // The Task's overrides as a source of the effective document: no file of its own to point into,
 // its fields cited at their entries.
 type TaskSource = Source & { overrides: readonly TaskOverride[] };
-type Sources = { template: Source; overlay: Source | undefined; task: TaskSource | undefined };
+// registered: the registered skill IDs each layer's skills must be among (loadWorkflow's members).
+type Sources = { template: Source; overlay: Source | undefined; task: TaskSource | undefined; registered?: ReadonlySet<string> | undefined };
 
 // One layer's effective document, built afresh: the template, then the overlay merged (from the
 // overlay layer on), then the Task's overrides (on the task layer), checked; with a hook, the hook's
@@ -650,24 +632,24 @@ function compose(sources: Sources, layer: Layer, hook?: LayerHook): Template {
     applyTask(root as unknown as Template, task, provenance);
   }
   const patches = [task, overlay].filter((source): source is Source => source !== undefined);
-  const workflow = checkEffective(root, provenance, patches);
+  const workflow = checkEffective(root, provenance, patches, sources.registered);
   if (hook === undefined) {
     return workflow;
   }
   hook(root as unknown as Template, layer);
-  return checkEffective(root, provenance, patches);
+  return checkEffective(root, provenance, patches, sources.registered);
 }
 
 // The effective workflow from the template's text (its file <templateId>.yaml), an overlay's source
 // and the Task's overrides: the template checked whole first, then the overlay's shape, each layer
 // checked in turn.
-function build(templateId: string, templateText: string, overlay: Source | undefined, task: TaskWorkflow | undefined, workspace: string | undefined): LoadedWorkflow {
+function build(templateId: string, templateText: string, overlay: Source | undefined, task: TaskWorkflow | undefined, workspace: string | undefined, registered?: ReadonlySet<string>): LoadedWorkflow {
   const template = parseSource(`${templateId}.yaml`, templateText);
   if (checkInput(template, templateSchema).id !== templateId) {
     throw new WorkflowError([diagnostic({ source: template, path: ['id'] }, 'The template\'s id must match its file name.')]);
   }
   const taskSource = task === undefined || task.overrides.length === 0 ? undefined : { label: task.label, doc: undefined, lines: undefined, value: undefined, overrides: task.overrides };
-  const sources: Sources = { template, overlay, task: taskSource };
+  const sources: Sources = { template, overlay, task: taskSource, registered };
   let workflow = compose(sources, 'template');
   if (overlay !== undefined && checkInput(overlay, overlaySchema, templateOnly).extends !== templateId) {
     throw new WorkflowError([diagnostic({ source: overlay, path: ['extends'] }, 'Unknown template.')]);
@@ -695,6 +677,14 @@ function build(templateId: string, templateText: string, overlay: Source | undef
 export function buildWorkflow(templateId: string, templateText: string, overlay?: { workspace: string; text: string }, task?: TaskWorkflow): LoadedWorkflow {
   return build(templateId, templateText, overlay === undefined ? undefined : parseSource(`workflows/${overlay.workspace}.yaml`, overlay.text), task, overlay?.workspace);
 }
+
+// The registered skill IDs a membership check reads (src/workflow-skills.ts's skillRegistryView); a
+// registry that cannot be read is a WorkflowError of its own.
+export type SkillMembers = () => Promise<ReadonlySet<string>>;
+
+// Whether a file's value names a skill: a nonempty skills list at any depth.
+const namesSkills = (value: unknown): boolean => (Array.isArray(value) ? value.some(namesSkills)
+  : isContainer(value) && Object.entries(value).some(([key, item]) => (key === 'skills' && Array.isArray(item) && item.length > 0) || namesSkills(item)));
 
 // The refusal of required plan approval in the factory's own workspace.
 export const FACTORY_APPROVAL_ADVISORY = `The ${FACTORY_WORKSPACE} workspace keeps plan approval advisory.`;
@@ -745,8 +735,10 @@ async function checkRevisionCap(overlay: Source | undefined, workspace: string, 
 // classic. supplied: the overlay's text to check instead of the file's (the dashboard's editor), read
 // as the file would be, whatever the settings folder holds at the overlay's path. caps: the plan
 // revision's cap checked too (checkRevisionCap); without it the checks are structural only (a job's
-// snapshot, the engine's routing). A WorkflowError carries the diagnostics.
-export async function loadWorkflow(workspace: string, configRoot: string = configDir(), task?: TaskWorkflow, supplied?: { text: string }, caps?: CapCheck): Promise<LoadedWorkflow> {
+// snapshot, the engine's routing). members: the registered skill IDs (a workflow claim's and sf
+// workflow validate's opt-in), read once and only when a layer names a skill, each layer's skills
+// checked against them before the next layer replaces them. A WorkflowError carries the diagnostics.
+export async function loadWorkflow(workspace: string, configRoot: string = configDir(), task?: TaskWorkflow, supplied?: { text: string }, caps?: CapCheck, members?: SkillMembers): Promise<LoadedWorkflow> {
   if (!WORKSPACE_NAME_PATTERN.test(workspace)) {
     throw new FactoryError('bad_request', 'The workspace name is not valid.');
   }
@@ -765,7 +757,8 @@ export async function loadWorkflow(workspace: string, configRoot: string = confi
       ? diagnostic({ source: overlay, path: ['extends'] }, 'Unknown template.')
       : selected !== undefined ? { file: task!.label, path: 'workflow', message: 'Unknown template.' } : { file: `${CLASSIC}.yaml`, path: '(root)', message: 'The classic template is missing.' }]);
   }
-  const loaded = build(templateId, templateText, overlay, task, workspace);
+  const named = [parseSource(`${templateId}.yaml`, templateText).value, overlay?.value].some(namesSkills) || (task?.overrides ?? []).some(({ field, value }) => field === 'skills' && (value as string[]).length > 0);
+  const loaded = build(templateId, templateText, overlay, task, workspace, members !== undefined && named ? await members() : undefined);
   if (caps !== undefined) {
     await checkRevisionCap(overlay, workspace, configRoot, caps);
   }

@@ -109,6 +109,9 @@ export const STOPS = {
   // A workflow agent's provider login failed (src/execution/agent-holds.ts): the host signs in again,
   // and Go on runs the held step again; no decision request.
   workflow_auth_refresh_required: row('error', [GO_ON, ABORT]),
+  // A skill pinned to a workflow job is missing or corrupt (src/execution/workflow-skill-launch.ts):
+  // no Go on, no Retry (every routed command is refused); Restart takes the current selection.
+  skill_unavailable: row('error', [RESTART, ABORT]),
   publish_failed: row('error', [GO_ON, ABORT]),
   mr_conflict: row('error', [action('say', 'Tell it how'), ABORT]),
   // A Bash call of the Implementer hung again after the factory sent the turn's instruction once more (src/tool-stall.ts).

@@ -549,12 +549,17 @@ test('competing claims: a claim holding the engines\' lock delays a switch until
   // After the switch: an ordinary claim is workflow without a revision; a canary is refused.
   assert.deepEqual(await withClaimEngine({ root, workspace: ws, canary: false, content, configRoot }, async (engine) => engine), { engine: 'workflow' });
   await assert.rejects(withClaimEngine({ root, workspace: ws, canary: true, content, configRoot }, async () => assert.fail('no claim')), codeOf('workspace_not_classic'));
-  // A workflow claim runs the workspace's routing: executor, enabled and template changes refused; model and effort allowed.
+  // A workflow claim runs the workspace's routing: executor, enabled and template changes refused; model, effort and skills allowed.
   const withOverrides = (line: string): string => content.replace('---\n', `---\n${line}\n`);
-  for (const line of ['overrides: claude_review:executor=codex', 'overrides: simplify:enabled=false', 'workflow: other']) {
+  for (const line of ['overrides: claude_review:executor=codex', 'overrides: simplify:enabled=false', 'workflow: other', 'overrides: implement:skills=tdd, simplify:enabled=false']) {
     await assert.rejects(withClaimEngine({ root, workspace: ws, canary: false, content: withOverrides(line), configRoot }, async () => assert.fail('no claim')), codeOf('workflow_routing_variant'), line);
   }
-  assert.deepEqual(await withClaimEngine({ root, workspace: ws, canary: false, content: withOverrides('overrides: implement:model=opus, implement:effort=high'), configRoot }, async (engine) => engine), { engine: 'workflow' });
+  await assert.rejects(withClaimEngine({ root, workspace: ws, canary: false, content: withOverrides('overrides: implement:skills=tdd, claude_review:executor=codex'), configRoot }, async () => assert.fail('no claim')),
+    (error: unknown) => error instanceof FactoryError && error.message === 'A workflow claim runs the workspace\'s routing; the Task changes claude_review:executor (only model, effort and skills overrides are allowed).');
+  // A skills replacement and a clearing never change the routing (their membership is the snapshot's check, not the routing's).
+  for (const line of ['overrides: implement:model=opus, implement:effort=high', 'overrides: implement:skills=implement+tdd, fix:skills=[]', 'overrides: claude_review:skills=[]']) {
+    assert.deepEqual(await withClaimEngine({ root, workspace: ws, canary: false, content: withOverrides(line), configRoot }, async (engine) => engine), { engine: 'workflow' }, line);
+  }
   // The rollback: new claims are classic at once and take no routing check.
   await setWorkspaceEngine(ws, { mode: 'classic' }, 'cli', { root, configRoot });
   assert.deepEqual(await withClaimEngine({ root, workspace: ws, canary: false, content: withOverrides('overrides: claude_review:executor=codex'), configRoot }, async (engine) => engine), { engine: 'classic' });

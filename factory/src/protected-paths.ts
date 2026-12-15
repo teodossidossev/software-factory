@@ -10,7 +10,11 @@
 // JobStore.lastReviewSkillDir). Hidden: the settings folder (auth.env with it), the state folder, the
 // provider homes (~/.claude, ~/.codex, CLAUDE_CONFIG_DIR, CODEX_HOME) and the real paths their links
 // lead to (their aliases). The inputs a step needs from a hidden folder (its skills) are restored
-// read-only after the hiding, each pinned by the real path it had when the policy was built.
+// read-only after the hiding, each pinned by the real path it had when the policy was built. A
+// pin-bearing launch (src/execution/workflow-skill-launch.ts) hides the host's skill roots
+// (~/.agents/skills, skillsSource().dir), the bundles and its copies' folder with their aliases too,
+// masks the skill discovery folders of the worktree and the scratch read-only after the writable
+// binds, and restores only its own copies, read-only at their mount; it restores no recorded skill.
 //
 // The worktree: writable for the roles that change it (WRITE_ROLES: the Implementer, the MR text,
 // the rebase), read-only for the review, the gate, Simplify and the last review. Inside a writable
@@ -34,6 +38,7 @@ import { SANDBOX_UNAVAILABLE } from './session-wrapper.js';
 import { taskSha256, taskWriteFiles } from './task-file.js';
 import { WATCHED_PATHS, within } from './test-command.js';
 import { readWorkflowSnapshot } from './workflow-snapshot.js';
+import type { PinnedPolicy } from './execution/workflow-skill-launch.js';
 
 // The installed workflow templates, as src/workflow.ts finds them.
 export const INSTALLED_WORKFLOWS = fileURLToPath(new URL('../../workflows/', import.meta.url));
@@ -82,6 +87,9 @@ export interface ProtectedPathInput {
   grant?: WorkflowWriteGrant | undefined;
   denyWrite?: readonly string[] | undefined;
   scratch: string;
+  // A pin-bearing launch's part (src/execution/workflow-skill-launch.ts): the host's skill roots,
+  // bundles and copies hidden with their aliases, the discovery folders masked, the copies' mount.
+  skillPolicy?: PinnedPolicy | undefined;
 }
 
 // A built policy: the worktree and whether it is writable, the folders hidden (aliases included),
@@ -97,6 +105,8 @@ export interface ProtectedPathPolicy {
   restore: Array<{ source: string; target: string }>;
   grants: string[];
   scratch: string;
+  // A pin-bearing launch's discovery folders, masked read-only and empty after the writable binds.
+  masks?: string[];
 }
 
 const unsafe = (message: string): GuardRefusal => new GuardRefusal('mount_unsafe', message);
@@ -152,7 +162,7 @@ export async function protectedPaths(input: ProtectedPathInput): Promise<Protect
   if (installed === undefined || !installed.isDirectory()) {
     throw unsafe('The installed workflow templates are missing or replaced.');
   }
-  const hidden = hiddenRoots(input);
+  const hidden = [...new Set([...hiddenRoots(input), ...(input.skillPolicy?.hide ?? []).flatMap(withAliases)])];
   for (const root of [input.home, ...hidden]) {
     const point = resolve(root);
     if (within(point, worktree) || within(point, scratch)) {
@@ -188,7 +198,7 @@ export async function protectedPaths(input: ProtectedPathInput): Promise<Protect
   // The inputs restored read-only, pinned: each source's real path now (a later relink of a trusted
   // alias, such as the state's skills link, changes nothing of this launch).
   const restore: Array<{ source: string; target: string }> = [];
-  for (const entry of input.restore) {
+  for (const entry of [...input.restore, ...(input.skillPolicy?.mounts ?? [])]) {
     const real = await realpath(entry.source).catch(() => undefined);
     const stat = real === undefined ? undefined : await lstatOrMissing(real);
     if (real === undefined || stat === undefined || !(stat.isDirectory() || stat.isFile())) {
@@ -200,9 +210,9 @@ export async function protectedPaths(input: ProtectedPathInput): Promise<Protect
   const grants = writable ? await grantedFiles(input, worktree, protectedInWorktree) : [];
   // As the classic Implementer's wrapper: the worktree's .git and agent configuration, and every write
   // denial inside it, each that exists, read-only again in a writable worktree.
-  const again = [...WATCHED_PATHS.map((name) => join(worktree, name)), ...(input.denyWrite ?? []).filter((path) => within(resolve(path), worktree))];
+  const again = [...WATCHED_PATHS.map((name) => join(worktree, name)), ...(input.denyWrite ?? []).filter((path) => within(resolve(path), worktree)), ...(input.skillPolicy?.readOnly ?? [])];
   const readOnlyAgain = writable ? [...new Set(again.filter((path) => exists(path)).map(mountPoint))].filter((path) => within(path, mountPoint(worktree))) : [];
-  return { worktree, writable, hidden, protectedInWorktree, readOnlyAgain, restore, grants, scratch };
+  return { worktree, writable, hidden, protectedInWorktree, readOnlyAgain, restore, grants, scratch, ...(input.skillPolicy !== undefined ? { masks: [...input.skillPolicy.masks] } : {}) };
 }
 
 // The files a grant makes writable: of the job's frozen grant (the approval of its Task text is
@@ -235,9 +245,11 @@ async function grantedFiles(input: ProtectedPathInput, worktree: string, protect
 //   3. the protected folders and files of the worktree read-only, shallowest first, then .git, the
 //      agent configuration and the write denials of a writable worktree (readOnlyAgain);
 //   4. each granted file bound read-write over itself, after its read-only folder;
-//   5. the scratch folder read-write;
+//   5. the scratch folder read-write, then a pin-bearing launch's discovery folders masked: an
+//      empty tmpfs remounted read-only over a folder, /dev/null over a file;
 //   6. the restored inputs read-only at their targets, last (a target in the scratch, such as the
-//      skills of a scratch configuration folder, wins over it).
+//      skills of a scratch configuration folder, wins over it; a pin-bearing launch's copies at
+//      their mount in the wrapper's /tmp).
 export function protectedMounts(policy: ProtectedPathPolicy): string[] {
   const hidden = [...new Set(policy.hidden.map(mountPoint))].filter((path) => path !== '/' && exists(path));
   const args = hidden.flatMap((path) => hiding(path));
@@ -248,6 +260,7 @@ export function protectedMounts(policy: ProtectedPathPolicy): string[] {
   args.push(...[...shallowFirst, ...policy.readOnlyAgain].flatMap((path) => ['--ro-bind', path, path]));
   args.push(...policy.grants.flatMap((path) => ['--bind', path, path]));
   args.push('--bind', policy.scratch, policy.scratch);
+  args.push(...(policy.masks ?? []).flatMap((path) => hiding(path).flatMap((arg) => (arg === '--tmpfs' ? [arg, path, '--remount-ro'] : [arg]))));
   args.push(...policy.restore.flatMap((entry) => ['--ro-bind', entry.source, entry.target]));
   return args;
 }

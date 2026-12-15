@@ -19,6 +19,9 @@
 //   sandbox_unavailable stop with the same message.
 // - workflow_auth_refresh_required: the provider's login failed. The native stop, with no decision
 //   request, decided before the usage limit's and the expired login's parking.
+// - skill_unavailable: a pin-bearing launch's pinned skill is missing or corrupt
+//   (src/execution/workflow-skill-launch.ts), before its provider started. The native stop, with no
+//   decision request; it is no held step (atHeldStep): Restart with the current selection or Abort.
 //
 // Go on at the login hold, and the Retry of a sandbox refusal (its request's classic route, or the
 // native stop's Go on), run the held step again: the phase the stop was published from (the state
@@ -40,6 +43,7 @@ import type { ClassicPair } from './workflow-dispatch.js';
 import { stepHandler } from './workflow-dispatch-adapters.js';
 import { RECOVERY_INVALID, validateRecovery, type WorkflowPorts } from './workflow-dispatch-recovery.js';
 import { DECISION_REQUESTED, decisionRequestFor } from './workflow-decisions.js';
+import { SKILL_HELD_REFUSAL, SKILL_UNAVAILABLE, SKILL_UNAVAILABLE_MESSAGE } from './workflow-skill-launch.js';
 import {
   AGENT_ROLES, type AgentHold, type AgentRole, AUTH_REFRESH_INSTRUCTION, launchCurrent, SANDBOX_UNAVAILABLE, type SandboxRefusal, type SandboxRefusalReason, VENDOR_OF, WORKFLOW_AUTH_REFRESH_REQUIRED,
   WORKFLOW_SANDBOX_STOP,
@@ -78,14 +82,23 @@ export function holdOf(outcome: { ok: boolean; hold?: AgentHold | undefined }): 
   return outcome.ok ? undefined : outcome.hold;
 }
 
-// The error a hold publishes: the login's native stop, or the sandbox refusal's (sandboxHold);
-// undefined for a sandbox refusal that is stale: its end is dropped.
+// The error a hold publishes: the login's native stop, a pinned skill's (skill_unavailable, its own
+// native stop: Restart or Abort), or the sandbox refusal's (sandboxHold); undefined for a sandbox
+// refusal that is stale: its end is dropped.
 export async function heldError(ports: WorkflowPorts, job: Job, hold: AgentHold): Promise<ClassicPair | undefined> {
   if (hold.code === WORKFLOW_AUTH_REFRESH_REQUIRED) {
     return { code: WORKFLOW_AUTH_REFRESH_REQUIRED, message: AUTH_REFRESH_INSTRUCTION };
   }
+  if (hold.code === SKILL_UNAVAILABLE) {
+    return { code: SKILL_UNAVAILABLE, message: SKILL_UNAVAILABLE_MESSAGE };
+  }
   return sandboxHold(ports, job, hold);
 }
+
+// Whether the job stopped at a pinned skill that is missing or corrupt: only Restart and Abort go
+// on from there; every routed command is refused before dispatch (skillHeldRefusal).
+export const skillHeld = (job: Pick<Job, 'state' | 'error'>): boolean => job.state === 'needs_human' && job.error?.code === SKILL_UNAVAILABLE;
+export const skillHeldRefusal = (): FactoryError => new FactoryError('invalid_state', SKILL_HELD_REFUSAL);
 
 // Where a hold is published: the step's action (publish: an Implementer turn, verdict: a review round,
 // mr_turn_end: MR preparation) and the decision row's note.

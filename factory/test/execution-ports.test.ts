@@ -761,7 +761,7 @@ test('sessions and effort through workflow-agent.ts: a review step\'s own effort
     assert.equal((await jobs.read('app', 'E-1'))!.error ?? null, null);
     assert.equal((await store.load())!.sessions.claude?.implement?.reference, 'session-1');
     // The Claude review's launch takes high (SF_REVIEW_EFFORT is low); no other launch is overridden.
-    assert.deepEqual(await steps.override(current, 'claude_review'), { effort: 'high', fresh: true });
+    assert.deepEqual(await steps.override(current, 'claude_review'), { effort: 'high', fresh: true, launch: { stepId: 'claude_review', attempt: (await store.load())!.position.attempt! } });
     assert.equal(await steps.override(current, 'codex_gate'), undefined);
   } finally {
     await release();
@@ -874,7 +874,7 @@ test('sessions through workflow-agent.ts: a Fix step that runs fresh makes the F
     assert.equal(await steps.override(current, 'fix'), undefined);
     assert.equal((await steps.gate(current, 'turn', { status: 'pass' })).go, true);
     assert.equal((await store.load())!.position.stepId, 'fix');
-    assert.deepEqual(await steps.override(current, 'fix'), { fresh: true });
+    assert.deepEqual(await steps.override(current, 'fix'), { fresh: true, launch: { stepId: 'fix', attempt: (await store.load())!.position.attempt! } });
   } finally {
     await release();
   }

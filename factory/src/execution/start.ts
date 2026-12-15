@@ -32,6 +32,7 @@ import { claimWriteGrant } from '../protected-paths.js';
 import { isDraft, parseFrontMatter, readTask, TASK_DIR, taskBuildsOn, type TaskFixSession, taskFixSession, taskImportant, taskPoints, type TaskReview, taskReview, taskSha256, TICKET_DESCRIPTION, TICKET_PATTERN } from '../task-file.js';
 import { WorkflowError } from '../workflow.js';
 import { prepareWorkflowSnapshot, writeWorkflowSnapshot } from '../workflow-snapshot.js';
+import { pinBearing, skillClaim } from '../workflow-skills.js';
 import { addWorktree, deleteBranch, removeWorktree } from '../worktree.js';
 import { type ClaimEngine, withClaimEngine } from '../workspace-engine.js';
 import { type JobStorePort, type LockPort, lockedJob, type RunnerPort, type SettingsPort } from './ports.js';
@@ -56,9 +57,8 @@ interface Claimed {
   worktree: string;
   // The images the Task file refers to, read when the start was accepted.
   images: ResolvedImage[];
-  // Where the workspace requires plan approval: the approved Task text the claim read, which the first
-  // turn's copies (the worktree's Task file, task.md, review-task.md) and job.task_sha256 use, whatever
-  // the checkout holds by then. Undefined in advisory mode: the checkout's file is copied.
+  // Where the workspace requires plan approval: the approved Task text the claim read, which the first turn's copies (the worktree's
+  // Task file, task.md, review-task.md) and job.task_sha256 use, whatever the checkout holds by then. Undefined in advisory mode: the checkout's file is copied.
   approved?: string;
 }
 
@@ -70,10 +70,9 @@ interface BuildsOnStart {
 }
 
 // What a start reads from the Task file: the job's base, continues, builds_on and branch, its review and fix_session keys,
-// whether it is important, its points (taskPoints: invalid_content refuses the start before anything changes), the Task
-// text they were read from, and the bytes of the job's workflow snapshot (src/workflow-snapshot.ts: invalid_content too).
+// whether it is important, its points (taskPoints: invalid_content refuses the start before anything changes) and the Task
+// text they were read from, whatever the engine. The workflow snapshot is the claim's (#snapshot), under the engines' lock.
 interface Plan {
-  snapshot: Buffer;
   base: string;
   continues: string | null;
   buildsOn: BuildsOnStart;
@@ -297,8 +296,8 @@ export class StartPart {
         await this.#checkSlot(workspace.name, ticket);
       }
       return withClaimEngine({ root: this.#settings.config.stateDir, workspace: workspace.name, canary, content: plan.content }, async (engine) => {
-        await (existing === undefined ? undefined : archiveWithFindings(this.#store, existing));
-        return { ...(await this.#claim(workspace, ticket, plan, images, queued ? 'rule' : { command: 'start', actor: 'unknown' }, engine)), ...approved };
+        const [snapshot] = [await this.#snapshot(workspace, plan, engine), await (existing === undefined ? undefined : archiveWithFindings(this.#store, existing))]; // the snapshot before the archive and the claim
+        return { ...(await this.#claim(workspace, ticket, plan, images, queued ? 'rule' : { command: 'start', actor: 'unknown' }, engine, snapshot)), ...approved };
       });
     });
     return this.#launch(claimed, { queued });
@@ -323,14 +322,14 @@ export class StartPart {
       commit = point === 'merged' ? null : point.commit;
     }
     const points = taskPoints(fields);
-    const snapshot = await prepareWorkflowSnapshot(workspace, this.#settings.config, content, taskReview(fields)).catch((error: unknown) => {
-      throw error instanceof WorkflowError ? new FactoryError('invalid_content', error.message) : error;
-    });
     return {
       base: fields.get('base')!, continues: taskContinues(fields), buildsOn: { ticket: buildsOn, commit }, branch: branchName(ticket, fields.get('title')!), content, review: taskReview(fields),
-      fixSession: taskFixSession(fields), important: taskImportant(fields), points, snapshot,
+      fixSession: taskFixSession(fields), important: taskImportant(fields), points,
     };
   }
+
+  // The claim's workflow snapshot (src/workflow-snapshot.ts) under the engines' lock: a workflow claim's skills checked against one registry view and pinned (src/workflow-skills.ts's skillClaim), a classic claim's pinless without the registry or a bundle; invalid_content when either does not validate.
+  #snapshot = (workspace: Workspace, plan: Plan, engine: ClaimEngine): Promise<Buffer> => prepareWorkflowSnapshot(workspace, this.#settings.config, plan.content, plan.review, configDir(), engine.engine === 'workflow' ? skillClaim(this.#settings.config.stateDir) : undefined).catch((error: unknown) => Promise.reject(error instanceof WorkflowError ? new FactoryError('invalid_content', error.message) : error));
 
   // The plan approval a new claim needs (src/plan-approval.ts checkPlanApproval) of the text the plan read: plan_approval_required
   // without it where the workspace requires it. Only under the lock. In required mode, the approved text to carry into the claim.
@@ -370,8 +369,8 @@ export class StartPart {
   }
 
   // Writes the record of a new job in starting (the ticket's directory must be free); under the lock. Decided here, once: the job's Claude review (claude_review, its review_setup event), the session of its fix rounds (fix_session, its fix_session_setup event), its skills (synced, its skills event), whether it is important (important), its points (points, frozen) and a workflow claim's write grant of the approved text (workflow_write_grant: taskWriteFiles; Restart claims again, so it recomputes); its Say and Settle are recorded as user_action events (user_actions). The plan's workflow snapshot is published in the job's directory before anything else, and archived with it.
-  // by: who started it (the run queue, sf start, sf restart); engine: the claim's, frozen in job.json.
-  async #claim(workspace: Workspace, ticket: string, plan: Plan, images: ResolvedImage[], by: Decider, engine: ClaimEngine): Promise<Claimed> {
+  // by: who started it (the run queue, sf start, sf restart); engine: the claim's, frozen in job.json; snapshot: its bytes (#snapshot). A workflow claim's pins replace the recorded skills.
+  async #claim(workspace: Workspace, ticket: string, plan: Plan, images: ResolvedImage[], by: Decider, engine: ClaimEngine, snapshot: Buffer): Promise<Claimed> {
     const { base, continues, buildsOn, branch } = plan;
     const created = now();
     const worktree = this.#peers.handover.worktreePath(workspace.name, ticket);
@@ -390,7 +389,7 @@ export class StartPart {
     checkTransition(null, 'starting', 'create');
     // The workflow snapshot before the decision row and the first job.json, over any left by a claim
     // that failed before its record; start_failed when it cannot be published.
-    await writeWorkflowSnapshot(this.#store.jobs.dir(workspace.name, ticket), plan.snapshot).catch((error: unknown) => {
+    await writeWorkflowSnapshot(this.#store.jobs.dir(workspace.name, ticket), snapshot).catch((error: unknown) => {
       throw new FactoryError('start_failed', `The workflow snapshot could not be written (${(error as NodeJS.ErrnoException).code ?? String(error)}).`);
     });
     // The approval snapshot of the exact Task text the plan read (src/ready-to-test.ts); never refuses the claim.
@@ -404,7 +403,7 @@ export class StartPart {
     await (this.#store.decisions === undefined ? write() : this.#store.decisions.record(job, null, 0, 'create', { by, ticket: overrides }, write));
     await this.#store.jobs.appendEvent(workspace.name, ticket, { ts: created, iteration: 0, type: 'review_setup', ...setup });
     await this.#store.jobs.appendEvent(workspace.name, ticket, { ts: created, iteration: 0, type: 'fix_session_setup', ...fixSession });
-    await recordSkills(this.#settings.config.stateDir, (record) => this.#store.jobs.appendEvent(workspace.name, ticket, { ts: created, iteration: 0, ...record }), { job: `${workspace.name}/${ticket}`, log: join(this.#store.jobs.dir(workspace.name, ticket), 'runner.log') });
+    await (engine.engine === 'workflow' ? undefined : recordSkills(this.#settings.config.stateDir, (record) => this.#store.jobs.appendEvent(workspace.name, ticket, { ts: created, iteration: 0, ...record }), { job: `${workspace.name}/${ticket}`, log: join(this.#store.jobs.dir(workspace.name, ticket), 'runner.log') }));
     return { workspace, ticket, base, continues, buildsOn, branch, worktree, images };
   }
 
@@ -471,7 +470,7 @@ export class StartPart {
       // The approved text where the workspace requires approval, after the kept files: an edit since the claim reaches no first copy.
       job = await this.#store.transition(await this.syncTask(workspace, job, claimed.approved), 'working', 'launch');
       // The first turn runs in the job's runner, with the images' blocks.
-      const prompt = factoryPrompt(firstPrompt(ticket, copied?.copied ?? [], rules, (await jobSkills(this.#settings.config.stateDir, this.#store.jobs.eventsPath(workspace.name, ticket))).roles.implementer, findings), ticket, job.iteration + 1, this.#peers.turns.imagesLine(job), job.base_commit, workspace.testCommand !== undefined);
+      const prompt = factoryPrompt(firstPrompt(ticket, copied?.copied ?? [], rules, (await pinBearing(this.#store.jobs.dir(workspace.name, ticket))) ? [] : (await jobSkills(this.#settings.config.stateDir, this.#store.jobs.eventsPath(workspace.name, ticket))).roles.implementer, findings), ticket, job.iteration + 1, this.#peers.turns.imagesLine(job), job.base_commit, workspace.testCommand !== undefined);
       const images = this.#peers.reviews.imageRefs(job, (await this.#store.jobs.readTaskCopy(workspace.name, ticket)) ?? '');
       await this.#runner.serveRunners().queue(workspace.name, ticket, { kind: 'turn', prompt, ...(images.length > 0 ? { images } : {}) });
       return { branch, state: job.state, check_after_minutes: this.#settings.config.checkAfterStartMin, worktree };
@@ -651,7 +650,7 @@ export class StartPart {
       // Every image the Task file refers to must be usable, and the engine's claim valid, before anything changes.
       const images = await resolveTaskImages(checkout, ticket, plan.content);
       const claimOn = { root: this.#settings.config.stateDir, workspace: workspaceName, canary: false, content: plan.content };
-      await withClaimEngine(claimOn, async () => undefined);
+      await withClaimEngine(claimOn, (engine) => this.#snapshot(workspace, plan, engine)); // the early probe: before the runner stops, the claim validated as it would be now
       // The approval the workspace requires, before the runner stops and the kept files, the branch or the worktree are touched.
       const approved = await this.#approval(workspace, ticket, plan);
       // Checked before anything changes, and again below, in the Git lock that deletes the branch,
@@ -691,8 +690,9 @@ export class StartPart {
         }
         // The engine selected again under its lock, which holds through the archive and the claim (Git and the runner stay outside it).
         return await withClaimEngine(claimOn, async (engine) => {
-          const name = await archiveWithFindings(this.#store, old);
-          const claimed = { ...(await this.#claim(workspace, ticket, plan, images, { command: 'restart', actor: 'unknown' }, engine)), ...approved };
+          // Validated again under the final selection, before the archive: a late failure keeps the old record and the kept files.
+          const [snapshot, name] = [await this.#snapshot(workspace, plan, engine), await archiveWithFindings(this.#store, old)];
+          const claimed = { ...(await this.#claim(workspace, ticket, plan, images, { command: 'restart', actor: 'unknown' }, engine, snapshot)), ...approved };
           return { claimed, kept: saved, archived: `jobs/${workspaceName}/${name}`, deleted: deleteOld ? old.branch : null };
         });
       } catch (error) {

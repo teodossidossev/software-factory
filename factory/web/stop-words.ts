@@ -164,6 +164,11 @@ const STOPS = {
     reason: 'Agent sign-in required', button: () => 'Tell it to go on',
     sentence: () => 'Sign in to the agent on this machine, then tell it to go on.',
   },
+  // src/execution/workflow-skill-launch.ts's SKILL_UNAVAILABLE_REASON, _BUTTON and _MESSAGE.
+  skill_unavailable: {
+    reason: 'Pinned skill unavailable', button: () => 'Open the job',
+    sentence: () => 'A skill pinned to this job is missing or corrupt. Restart with the current selection, or abort.',
+  },
   publish_failed: {
     reason: 'Iteration not published', button: () => 'Tell it to go on',
     sentence: (job: JobRow) => `The factory could not publish the Report and Patch of iteration ${shownIteration(job)}. Tell it to go on to try again.`,

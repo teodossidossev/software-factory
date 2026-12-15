@@ -362,6 +362,57 @@ test('LF-3 (LR2-6): a skill folder without SKILL.md fails twice and stops the jo
   }
 });
 
+// The workflow engine (SF_TEST_ENGINE: the runner's dispatch runs the job's frozen workflow), the review on, a test command.
+const WORKFLOW_ENV = { ...ENV, SF_TEST_ENGINE: 'workflow' };
+const checkpointOf = async (env: Env, ticket: string): Promise<{ position: { stepId: string }; results: Record<string, { status: string }> }> =>
+  JSON.parse(await readFile(join(env.state, 'jobs', 'app', ticket, 'workflow.checkpoint.json'), 'utf8')) as never;
+
+test('the workflow engine: the last review launches once, when dispatch reaches its eligible step after the MR text; MR preparation waits for it, and its pass lets dispatch go on to the commit', async () => {
+  const { env, repo } = await lastReviewEnv('last-review-workflow', { command: 'true', settings: WORKFLOW_ENV });
+  await putTask(env, repo, 'L-20', 'Greet the reader');
+  await script(env, cleanTurns('L-20'));
+  await reviewScript(env, [{ output: CLEAN }, { output: ANSWER, startFile: 'lr-started', waitFile: 'lr' }]);
+  const served = await serve(env);
+  try {
+    await call(served, 'start', { workspace: 'app', ticket: 'L-20' });
+    await until(() => exists(join(env.home, 'lr-started')), 'the last review to start');
+    // Launched by dispatch: only once the MR text turn ended, dispatch's cursor at the last review, the commit waiting.
+    assert.equal(await turnsEnded(env, 'L-20'), 2, 'no early launch beside MR preparation');
+    assert.equal((await checkpointOf(env, 'L-20')).position.stepId, 'last_review');
+    const held = await jobOf(env, 'L-20');
+    assert.deepEqual([held.state, held.prepared_commit], ['preparing_mr', null]);
+    await writeFile(join(env.home, 'lr'), '');
+    await waitFor(served, 'L-20', 'ready_for_human_review', 1);
+    assert.equal((await reviewLog(env)).length, 2, 'the Claude review and one last review');
+    assert.equal((await checkpointOf(env, 'L-20')).results.last_review?.status, 'pass');
+    assert.notEqual((await jobOf(env, 'L-20')).prepared_commit, null);
+  } finally {
+    await stop(served);
+  }
+});
+
+test('the workflow engine: a last review dispatch reaches on a job without pinned skills and without last_review_skill cannot start: MR preparation stops (mr_failed) naming the setting, never last_review_failed', async () => {
+  const env = await newEnv('last-review-workflow-unset', WORKFLOW_ENV);
+  const repo = await newRepo(env, 'last-review-workflow-unset-repo', false);
+  await saveRegistry({ workspaces: { app: { read_checkout: repo, work_checkout: repo, test_command: 'true' } } }, env.config);
+  // An overlay that makes the last review eligible without the setting.
+  await mkdir(join(env.config, 'workflows'), { recursive: true });
+  await writeFile(join(env.config, 'workflows', 'app.yaml'), 'schema_version: 1\nextends: classic\nsteps:\n  last_review: {when: {fact: review_enabled, equals: true}}\n');
+  await putTask(env, repo, 'L-21', 'Greet the reader');
+  await script(env, cleanTurns('L-21'));
+  await reviewScript(env, [{ output: CLEAN }]);
+  const served = await serve(env);
+  try {
+    await call(served, 'start', { workspace: 'app', ticket: 'L-21' });
+    const stopped = await waitFor(served, 'L-21', 'needs_human', 1);
+    assert.equal(stopped.error.code, 'mr_failed', JSON.stringify(stopped.error));
+    assert.match(stopped.error.message, /could not start .*last_review_skill in workspaces\.json/);
+    assert.equal((await reviewLog(env)).length, 1, 'no last review ran');
+  } finally {
+    await stop(served);
+  }
+});
+
 test('LF-4: Retry after last_review_failed runs the last review again with the MR preparation; its success makes the job ready', async () => {
   const { env, repo } = await lastReviewEnv('last-review-retry');
   await putTask(env, repo, 'L-9', 'Greet the reader');

@@ -30,6 +30,8 @@ import type { JobStorePort, LivePort, LockPort, RunnerPort, SettingsPort, StopPo
 import { recordLastReview } from './review-result-hooks.js';
 import { publishHold } from './agent-holds.js';
 import { agentLaunchFor } from './workflow-agent-launch.js';
+import { type EngineSelector, jobEngine, runEngine } from './workflow-dispatch.js';
+import { pinBearing } from '../workflow-skills.js';
 import { exists } from './shared.js';
 
 // What LastReviewStep uses: ReviewsPart's ports.
@@ -54,12 +56,12 @@ interface LastReviewRun {
 }
 
 // The record of a run: its comments (lastReviewComments) with the skill's copy, or its error (the
-// time limit's own sentence when it timed out). A success always comes with the copy: the session
-// runs only after it.
+// time limit's own sentence when it timed out). A success comes with the copy (the session runs only
+// after it), or with null for a pin-bearing job, which makes none.
 export function lastReviewRecord(outcome: LastReviewOutcome, skill: SkillCopy | null): LastReviewRecord {
   const times = { started_at: outcome.startedAt, ended_at: outcome.endedAt };
   if (outcome.ok) {
-    return { reviewer: LAST_REVIEWER, ...lastReviewComments(outcome.output), skill: skill!, cost_usd: outcome.costUsd, model: outcome.model, ...times };
+    return { reviewer: LAST_REVIEWER, ...lastReviewComments(outcome.output), skill, cost_usd: outcome.costUsd, model: outcome.model, ...times };
   }
   const error = outcome.timedOut ? `The last review timed out after ${LAST_REVIEW_TIMEOUT_MS / 60_000} minutes.` : outcome.message;
   return { reviewer: LAST_REVIEWER, error, timed_out: outcome.timedOut, skill, ...times };
@@ -67,13 +69,19 @@ export function lastReviewRecord(outcome: LastReviewOutcome, skill: SkillCopy | 
 
 const keyOf = (job: Job): string => `${job.workspace}/${job.ticket}`;
 
-// The stop of an MR preparation before its commit (mrIdle): the message of last_review_failed when
-// the workspace has a last_review_skill (skill, as the registry holds it now), the job is no quick
-// fix, no conflict turn ended (mr_conflict_turn: the move of a part, which runs no last review, or a
-// preparation whose commit passed this check) and its iteration has no successful last review (a
-// failed record, none, or one that cannot be read); undefined when the commit may go on.
-export async function lastReviewStop(jobs: JobStore, job: Job, skill: string | undefined): Promise<string | undefined> {
-  if (skill === undefined || job.quick_fix !== undefined || job.mr_conflict_turn) {
+// Whether dispatch runs the job on the workflow engine (the engine selector dispatch itself uses,
+// select, by default the claim's: classic once pinned): its last review is dispatch's
+// (workflow-dispatch-steps.ts's last_review step), never launched or required early.
+const workflowRun = (job: Job, select: EngineSelector = jobEngine): boolean => runEngine(select, job) === 'workflow';
+
+// The stop of a classic run's MR preparation before its commit (mrIdle): the message of
+// last_review_failed when the workspace has a last_review_skill (skill, as the registry holds it now),
+// the job is no quick fix, no conflict turn ended (mr_conflict_turn: the move of a part, which runs
+// no last review, or a preparation whose commit passed this check) and its iteration has no successful
+// last review (a failed record, none, or one that cannot be read); undefined when the commit may go
+// on. A workflow run: undefined, dispatch's last_review step passes only on a review that ran and passed.
+export async function lastReviewStop(jobs: JobStore, job: Job, skill: string | undefined, select?: EngineSelector): Promise<string | undefined> {
+  if (skill === undefined || job.quick_fix !== undefined || job.mr_conflict_turn || workflowRun(job, select)) {
     return undefined;
   }
   const record = await jobs.readLastReview(job.workspace, job.ticket, job.iteration).catch((error: unknown) => (console.error(error), undefined));
@@ -109,8 +117,13 @@ export class LastReviewStep {
   // stops, the job has no worktree, a run of this iteration is under way or ended (its
   // last-review.json), or the workspace (as the registry holds it now) names no last_review_skill.
   // A run of an earlier iteration is replaced. It runs outside the lock; its end applies under it
-  // (#ended). afterText: called once the MR text turn ended (holds). Only under the lock, in the runner.
-  async start(job: Job, afterText = false): Promise<void> {
+  // (#ended). afterText: called once the MR text turn ended (holds). reached: the start of the
+  // last_review attempt dispatch began once its own evaluation found the step eligible (the mr_text
+  // boundary's wait): a workflow run starts only then, and only when no record of a review that
+  // started since is there (an earlier attempt's record is replaced); a pin-bearing one whatever the
+  // setting, a pinless one only with it (without, nothing starts and MR preparation stops, naming
+  // it). A classic run starts early, with the setting, as before. Only under the lock, in the runner.
+  async start(job: Job, afterText = false, reached?: string): Promise<void> {
     const { runner, stop, settings } = this.#ports;
     runner.runnerJob();
     if (stop.isStopping() || job.worktree === null) {
@@ -123,12 +136,13 @@ export class LastReviewStep {
     }
     // A record that cannot be read is no run: the new run's record replaces it.
     const record = await this.#store.jobs.readLastReview(job.workspace, job.ticket, job.iteration).catch((error: unknown) => (console.error(error), undefined));
-    if (record !== undefined) {
+    const workflow = workflowRun(job, settings.engine);
+    if (record !== undefined && !(workflow && reached !== undefined && record.started_at < reached)) {
       return;
     }
     // A workspace that cannot be resolved counts as one without a last review.
     const workspace = await settings.resolve(job.workspace).catch(() => undefined);
-    if (workspace?.lastReviewSkill === undefined) {
+    if (workspace === undefined || (workflow ? reached === undefined || (workspace.lastReviewSkill === undefined && !(await pinBearing(this.#store.jobs.dir(job.workspace, job.ticket)))) : workspace.lastReviewSkill === undefined)) {
       return;
     }
     // A dashboard change waits for this preparation's screenshots (an older capture of the iteration may be
@@ -142,7 +156,8 @@ export class LastReviewStep {
     earlier?.controller.abort();
     const run: LastReviewRun = { iteration: job.iteration, controller: new AbortController() };
     this.#runs.set(key, run);
-    const pending: Promise<void> = this.#run(job, run, workspace.lastReviewSkill, workspace.workCheckout)
+    // A pin-bearing run copies no skill: without the setting its source is never read (a pinless run starts only with it).
+    const pending: Promise<void> = this.#run(job, run, workspace.lastReviewSkill ?? '', workspace.workCheckout)
       .catch((error: unknown) => console.error(error))
       .finally(() => this.#pending.delete(pending));
     this.#pending.add(pending);
@@ -152,11 +167,11 @@ export class LastReviewStep {
   // run of job.iteration is under way, which then calls resume, under the lock, at its end. With
   // startRun (its MR text turn ended ok, with no conflict turn and no rebase in progress), a job that
   // is no quick fix first starts the run its preparation did not (an Accept over a stop, a Retry), as
-  // start does: only when the iteration has no record of one, or one that cannot be read. Only under
-  // the lock, in the runner.
-  async holds(job: Job, resume: (job: Job) => Promise<void>, startRun: boolean): Promise<boolean> {
+  // start does: only when the iteration has no record of one, or one that cannot be read; reached: as
+  // start's (dispatch's last_review attempt's start). Only under the lock, in the runner.
+  async holds(job: Job, resume: (job: Job) => Promise<void>, startRun: boolean, reached?: string): Promise<boolean> {
     if (startRun && job.quick_fix === undefined) {
-      await this.start(job, true);
+      await this.start(job, true, reached);
     }
     const run = this.#runs.get(keyOf(job));
     if (run === undefined || run.iteration !== job.iteration) {
@@ -229,21 +244,24 @@ export class LastReviewStep {
     let skill: SkillCopy | null = null;
     let outcome: LastReviewOutcome;
     try {
-      skill = await this.#skill(job, source);
+      // A workflow claim's guarded launch (workflow-agent-launch.ts); none on a classic claim. A pin-bearing one's
+      // skills are its step's pinned ones: no legacy copy (a success records skill null) and no review method.
+      const launch = await agentLaunchFor({ store: this.#store, locks: this.#ports.locks, settings }, job, 'last_review');
+      const pinned = launch.agentLaunch?.pinned;
+      skill = pinned !== undefined ? null : await this.#skill(job, source);
       const task = await this.#store.jobs.readReviewTask(workspace, ticket);
       if (task === undefined) {
         throw new Error(`the job has no copy of ${TASK_DIR}/${ticket}.md`);
       }
       const [{ patch }, meta] = await Promise.all([this.#store.jobs.readIteration(workspace, ticket, iteration), this.#store.jobs.readMeta(workspace, ticket, iteration)]);
-      const method = await skillMethod(this.#store.jobs.lastReviewSkillDir(workspace, ticket));
+      const method = pinned !== undefined ? { pinned: pinned.skills.length } : await skillMethod(this.#store.jobs.lastReviewSkillDir(workspace, ticket));
       // A workflow step's own effort (workflow-dispatch-steps.ts), else SF_REVIEW_EFFORT.
       const effort = (await settings.steps?.override(job, 'last_review'))?.effort ?? config.reviewEffort;
       const images = await this.#screenshots(job);
       outcome = await runLastReview(lastReviewPrompt({ ticket, iteration, task, patch, patchTruncated: meta.patch_truncated, method }), {
         cwd: worktree, claudePath: config.claudePath, sandbox: config.sandbox, model: config.reviewModel, effort, maxTurns: config.reviewMaxTurns, signal: run.controller.signal, images,
         pathDenials: (sessionTmp) => pathDenials({ session: 'job', workspace, checkout, worktree, stateDir: config.stateDir, worktreeRoot: config.worktreeRoot, sessionTmp }),
-        // A workflow claim's guarded launch (workflow-agent-launch.ts); none on a classic claim.
-        ...(await agentLaunchFor({ store: this.#store, locks: this.#ports.locks, settings }, job, 'last_review')),
+        ...launch,
       });
     } catch (error) {
       const at = now();

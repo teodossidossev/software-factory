@@ -24,8 +24,9 @@ const EXECUTOR_KINDS = ['agent', 'command', 'builtin', 'human'] as const;
 const STATUSES = ['pass', 'findings', 'fail', 'needs_human'] as const;
 export const FLOORS = ['tests', 'e2e', 'review', 'evidence'] as const;
 const COMMAND_SETTINGS = ['test_command', 'e2e_command'] as const;
-// The fields an overlay may set on a template step, each replaced whole.
-export const PATCH_FIELDS = ['executor', 'action', 'model', 'effort', 'timeout_ms', 'principles', 'budget', 'when', 'session', 'escalate', 'enabled', 'command', 'lock', 'ports'] as const;
+// The fields an overlay may set on a template step, each replaced whole (skills too: an empty list
+// clears the template's).
+export const PATCH_FIELDS = ['executor', 'action', 'model', 'effort', 'timeout_ms', 'skills', 'principles', 'budget', 'when', 'session', 'escalate', 'enabled', 'command', 'lock', 'ports'] as const;
 
 const id = z.string().regex(ID_PATTERN);
 const ids = z.array(id);
@@ -65,6 +66,9 @@ const predicateSchema:z.ZodType<Predicate> = z.xor([
 const session = z.xor([z.literal('fresh'), z.strictObject({ resume: id })]);
 const budget = z.strictObject({ cost_usd: z.number().optional(), codex_tokens: z.int().optional() });
 const ports = z.array(z.int().min(1).max(65_535)).refine(distinct, 'Ports must be distinct.').register(definitions, { uniqueItems: true });
+// A step's skills: registered skill IDs in the order the agent is told to follow them, each once;
+// absent or empty, none (src/workflow-skills.ts).
+const skills = ids.refine(distinct, 'Skills must be distinct.').register(definitions, { uniqueItems: true });
 
 // The managed preview of the handed-over checkout (src/managed-preview.ts), set only by a workspace
 // overlay's patch of the template's builtin handover step (steps.<id>.preview): the shell command
@@ -97,6 +101,7 @@ const stepFields = {
   model: z.string().regex(MODEL_PATTERN).nullable(),
   effort: text.nullable(),
   timeout_ms: positiveInt.nullable(),
+  skills,
   principles: ids,
   budget,
   when: predicateSchema,
@@ -115,7 +120,7 @@ const stepSchema =z.strictObject({
   model: stepFields.model.optional(),
   effort: stepFields.effort.optional(),
   timeout_ms: stepFields.timeout_ms.optional(),
-  skills: ids.optional(),
+  skills: stepFields.skills.optional(),
   principles: stepFields.principles.optional(),
   budget: stepFields.budget.optional(),
   when: stepFields.when.optional(),

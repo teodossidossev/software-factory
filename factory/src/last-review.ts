@@ -62,7 +62,8 @@ export interface SkillCopy {
 // iterations/NNN/last-review.json: the comments kept (dropped: those past MAX_COMMENTS), or the
 // error (timed_out: the session reached LAST_REVIEW_TIMEOUT_MS; skill null when no copy was made).
 export type LastReviewRecord =
-  | { reviewer: string; summary: string; comments: LastReviewComment[]; dropped: number; skill: SkillCopy; cost_usd: number | null; model: string | null; started_at: string; ended_at: string }
+  // skill: null for a pin-bearing job's run, whose skills are its pinned ones (no legacy copy).
+  | { reviewer: string; summary: string; comments: LastReviewComment[]; dropped: number; skill: SkillCopy | null; cost_usd: number | null; model: string | null; started_at: string; ended_at: string }
   | { reviewer: string; error: string; timed_out: boolean; skill: SkillCopy | null; started_at: string; ended_at: string };
 
 // The text's first max characters, never splitting a surrogate pair; a cut text ends in "…".
@@ -262,12 +263,17 @@ export interface LastReviewInput {
   patch: Buffer;
   // The published Patch was cut at its size limit.
   patchTruncated: boolean;
-  // The skill's text (skillMethod).
-  method: { text: string; omitted: string[] };
+  // The skill's text (skillMethod); for a pin-bearing launch, the number of its step's pinned skills
+  // instead (their instructions come first in the prompt, workflow-skill-launch.ts's withSkills).
+  method: { text: string; omitted: string[] } | { pinned: number };
 }
 
-// The prompt of the last review: what it reads and answers, then the review method, the Task file
-// and the Patch.
+// How a pin-bearing last review reviews: by its pinned skills, or without any by the Task and the rules.
+export const PINNED_REVIEW_LINE = 'Review the change the way the skills listed above say. Your comments are advice for the user, who chooses which go to the change\'s author; none of them blocks the change.';
+export const NO_SKILL_REVIEW_LINE = 'Review the Patch and changed files against the Task and repository rules. Give concrete advice anchored to lines on the Patch\'s added side.';
+
+// The prompt of the last review: what it reads and answers, then the review method (none for a
+// pin-bearing launch), the Task file and the Patch.
 export function lastReviewPrompt(input: LastReviewInput): string {
   const { ticket } = input;
   const cut = input.patch.length > MAX_REVIEW_PATCH_BYTES;
@@ -278,21 +284,26 @@ export function lastReviewPrompt(input: LastReviewInput): string {
   if (input.patchTruncated) {
     notes.push('The published Patch was cut at its size limit. Read the changed files in the worktree for the rest.');
   }
-  const omitted = input.method.omitted;
+  const { method } = input;
+  const omitted = 'omitted' in method ? method.omitted : [];
   return [
     `Last review of ticket ${ticket}, iteration ${input.iteration}: its reviewers found the change clean. You read; you change nothing.`,
     "The current directory is the job's worktree: it holds the change, not committed. The factory may commit and rebase it while you read: take each line number from the Patch below (its + side), not from the files. Your tools are Read, Grep and Glob; nothing else is available.",
-    "Review the change the way the review method below says. Your comments are advice for the user, who chooses which go to the change's author; none of them blocks the change.",
-    '- Do not spawn sub-agents and ask nothing. Where the method says to run a command or to read a diff, read the Patch and the files instead.',
+    !('pinned' in method) ? "Review the change the way the review method below says. Your comments are advice for the user, who chooses which go to the change's author; none of them blocks the change."
+      : method.pinned > 0 ? PINNED_REVIEW_LINE : NO_SKILL_REVIEW_LINE,
+    `- Do not spawn sub-agents and ask nothing.${!('pinned' in method) ? ' Where the method says to run a command or to read a diff, read the Patch and the files instead.'
+      : method.pinned > 0 ? ' Where a skill says to run a command or to read a diff, read the Patch and the files instead.' : ''}`,
     '- Each comment: the path, the line of the file as the change leaves it (1 for the whole file), the text, and its kind: change (ask for a change), question (ask why), follow_up (worth a later ticket, not this change).',
     '- summary: one note on the whole change. No comment is a good answer when nothing stands out.',
     '- Answer only with the output schema.',
     '',
-    '<review_method>',
-    input.method.text.trimEnd(),
-    ...(omitted.length > 0 ? [`(Left out of the method, over ${MAX_SKILL_BLOCKS_BYTES / 1024} KiB or not text: ${omitted.join(', ')}.)`] : []),
-    '</review_method>',
-    '',
+    ...('text' in method ? [
+      '<review_method>',
+      method.text.trimEnd(),
+      ...(omitted.length > 0 ? [`(Left out of the method, over ${MAX_SKILL_BLOCKS_BYTES / 1024} KiB or not text: ${omitted.join(', ')}.)`] : []),
+      '</review_method>',
+      '',
+    ] : []),
     `<task_file path="${TASK_DIR}/${ticket}.md">`,
     input.task.trimEnd(),
     '</task_file>',

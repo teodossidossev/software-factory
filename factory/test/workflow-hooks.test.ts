@@ -704,6 +704,27 @@ test('typed stops of a hook\'s sandbox stay the step\'s guarded holds: no receip
   assert.deepEqual(await asRunner(current.dir, () => builtinStop(current.ports, current.job, outcome as Extract<typeof outcome, { kind: 'refused' }>)), { code: 'sandbox_integrity_changed', message: guardedStopMessage('sandbox_integrity_changed') });
 });
 
+test('a guarded run that rejects its script (another digest, bytes not UTF-8 or with a NUL) is a hook failure, never a hold: its failed receipt keeps its reason, and the job stops at hook_failed, where Retry is refused', async () => {
+  for (const reason of ['script_changed', 'script_invalid'] as const) {
+    const ended: GuardedHookResult = { kind: 'rejected', reason };
+    // An after hook: the failed receipt returned for the completion, with its reason; no hold.
+    const current = await world(null);
+    const input = { evidence: [], bound: undefined, jobDir: current.dir, result: { stepId: 'run_tests', attempt: current.attempt, status: 'pass' as const, findings: [] }, adapterAttempt: current.attempt };
+    const run = await asRunner(current.dir, async () => runHooks(await site(current, fakeRun(ended)), 'after', input, true));
+    assert.deepEqual([run.kind, run.kind === 'failed' && [run.receipt.reason, run.receipt.outcome, run.receipt.trigger]], ['failed', [reason, 'failed', 'after']], reason);
+    // Through the attempt's hooks: the hold is hook_failed, published as the run's durable stop.
+    const hooks = new AttemptHooks(await site(current, fakeRun(ended)));
+    assert.equal(await asRunner(current.dir, () => hooks.before()), 'failed', reason);
+    const hold = hooks.hold()!;
+    assert.deepEqual([hold.code, hold.message, 'held' in hold], [HOOK_FAILED, HOOK_FAILED_MESSAGE, false], reason);
+    assert.deepEqual(hookStopOf((await (await checkpointStore(current.ports, current.job)).load())!)?.reason, reason);
+    const error = (await asRunner(current.dir, () => heldError(current.ports, current.job, hold)))!;
+    assert.equal(error.code, HOOK_FAILED, reason);
+    const stopped = await current.core.transition(current.job, 'needs_human', 'mr_turn_end', error);
+    assert.throws(() => refuseAtHookStop(stopped), (thrown: FactoryError) => thrown.code === 'invalid_state' && thrown.message === HOOK_STOP_REFUSAL, reason);
+  }
+});
+
 // A builtin Clean invocation of the world's job with the hooks given.
 function builtinInvocation(current: World, hooks: AttemptHooks, signal = new AbortController().signal): Parameters<typeof runGuardedBuiltin>[2] {
   const workflow = buildWorkflow('mini', JSON.stringify({

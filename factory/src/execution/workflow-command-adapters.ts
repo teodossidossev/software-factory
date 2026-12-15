@@ -487,13 +487,22 @@ export async function carryProvedChecks(
 // continuation's destination: a tests_unavailable Retry's tests, an e2e_unavailable one's e2e, the
 // quality floor's its check without evidence: retriedOf) while
 // that check's child is not completed, its new result not bound yet: a replay of the preparation
-// (MrPart.replayPreparation) runs it again too, whatever the iteration's record says.
+// (MrPart.replayPreparation) runs it again too, whatever the iteration's record says. So does a check
+// whose after hook's hold a Retry replaced (src/execution/workflow-guarded-retry.ts): its child not
+// completed while an interrupted attempt of it, begun no earlier than the join's attempt, has its
+// original staged; its record is a pass, which its new attempt must not take over.
 export function retriedCheck(checkpoint: WorkflowCheckpointV1 | undefined): 'tests' | 'e2e' | undefined {
   const attempt = checkpoint?.position.attempt ?? null;
   const record = attempt === null ? undefined : Object.values(checkpoint!.continuations ?? {}).find((each) => each.action === 'retry' && each.route === 'workflow' && each.destination_attempt === attempt);
   const check = record === undefined ? undefined : retriedOf(record);
-  const child = check === undefined ? undefined : checkpoint!.joins?.[attempt!]?.childAttempts[check];
-  return child !== undefined && checkpoint!.attempts[child]?.disposition !== 'completed' ? check : undefined;
+  const join = attempt === null ? undefined : checkpoint!.joins?.[attempt];
+  const open = (id: 'tests' | 'e2e'): boolean => join?.childAttempts[id] !== undefined && checkpoint!.attempts[join.childAttempts[id]!]?.disposition !== 'completed';
+  if (check !== undefined && open(check)) {
+    return check;
+  }
+  const since = attempt === null ? undefined : checkpoint!.attempts[attempt]?.startedAt;
+  return (['tests', 'e2e'] as const).find((id) => open(id) && since !== undefined && Object.entries(checkpoint!.attempts).some(([each, held]) => held.stepId === id && held.disposition === 'interrupted'
+    && held.startedAt >= since && checkpoint!.hook_results?.[each] !== undefined));
 }
 
 // MR preparation from its command steps on: the test command's run unless the iteration's tests are

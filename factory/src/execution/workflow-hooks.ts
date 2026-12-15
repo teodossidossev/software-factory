@@ -264,6 +264,8 @@ function endOf(ended: GuardedHookResult): { reason: HookFailureReason } | { held
       return 'cancelled';
     case 'overflow':
       return { reason: 'output_overflow' };
+    case 'rejected':
+      return { reason: ended.reason };
     case 'stopped':
       return { held: { stop: ended.code, ...(ended.refusal !== undefined ? { refusal: ended.refusal } : {}) } };
     case 'exited':

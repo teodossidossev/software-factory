@@ -10,11 +10,17 @@ import { after, test } from 'node:test';
 import type { Config } from '../src/config.js';
 import { FactoryError } from '../src/errors.js';
 import { Core } from '../src/execution/core.js';
-import { checkpointStore, type WorkflowPorts } from '../src/execution/workflow-dispatch-recovery.js';
-import { BUILTIN_UNAVAILABLE, guardedHold, guardedProof, type GuardedRefusal, recordGuardedRefusal, WORKFLOW_BUILTIN_STOP, WORKFLOW_COMMAND_SANDBOX_STOP } from '../src/execution/workflow-guarded-decisions.js';
+import { checkpointStore, WorkflowRecovery, type WorkflowPorts } from '../src/execution/workflow-dispatch-recovery.js';
+import { WorkflowDispatch } from '../src/execution/workflow-dispatch.js';
+import {
+  BUILTIN_UNAVAILABLE, guardedHold, guardedProof, type GuardedRefusal, guardedStopMessage, recordGuardedRefusal, WORKFLOW_BUILTIN_STOP, WORKFLOW_COMMAND_SANDBOX_STOP,
+} from '../src/execution/workflow-guarded-decisions.js';
 import { gatherFacts } from '../src/execution/workflow-arbiter.js';
+import { rerunHeldRound } from '../src/execution/agent-holds.js';
 import { DECISION_REQUESTED, listDecisions, resolveDecision } from '../src/execution/workflow-decisions.js';
-import { checkGuardedRetry, guardedRetry, guardedRetryAt, heldCheck } from '../src/execution/workflow-guarded-retry.js';
+import { checkGuardedRetry, guardedRetry, guardedRetryAt, heldCheck, HELD_HOOK_REFUSAL, heldHook, refuseHeldHook } from '../src/execution/workflow-guarded-retry.js';
+import type { WorkflowCheckpointV1 } from '../src/workflow-checkpoint-schema.js';
+import { stageResult } from '../src/workflow-hook-checkpoint.js';
 import type { Job } from '../src/jobs.js';
 import { positionOf } from '../src/workflow-checkpoint.js';
 import { MR_RETRY_CODES } from '../src/execution.js';
@@ -31,9 +37,31 @@ after(() => Promise.all(roots.map((root) => rm(root, { recursive: true, force: t
 const STARTED = '2026-12-14T10:00:00.000Z';
 type World = { core: Core; job: Job; dir: string; ports: WorkflowPorts };
 
+// The mini workflow: Clean, the tests and e2e checks, the evidence check, the commit and the hand-over, in sequence.
+const MINI_FLOW = {
+  id: 'root', kind: 'sequential', children: [
+    { id: 'clean', executor: 'builtin', action: 'clean' }, { id: 'run_tests', executor: 'command', action: 'tests', command: 'tests', lock: null, ports: [] },
+    { id: 'run_e2e', executor: 'command', action: 'e2e', command: 'e2e', lock: null, ports: [] }, { id: 'evidence', executor: 'builtin', action: 'evidence' },
+    { id: 'commit', executor: 'builtin', action: 'commit' }, { id: 'handover', executor: 'builtin', action: 'handover' },
+  ],
+};
+
+// The delivery's shape, as the classic workflow has it: the Implementer's turn, Clean, MR preparation's
+// parallel checks (tests, e2e), the MR text, the evidence check, the commit and the hand-over.
+const DELIVERY_FLOW = {
+  id: 'root', kind: 'sequential', children: [
+    { id: 'implement', executor: 'claude', action: 'implement', model: null, session: 'fresh' }, { id: 'clean', executor: 'builtin', action: 'clean' },
+    { id: 'mr_prep', kind: 'parallel', join: 'all_pass', children: [
+      { id: 'tests', executor: 'command', action: 'tests', command: 'tests', lock: null, ports: [] }, { id: 'e2e', executor: 'command', action: 'e2e', command: 'e2e', lock: null, ports: [] },
+    ] },
+    { id: 'mr_text', executor: 'claude', action: 'mr_text', model: null, session: 'fresh' }, { id: 'evidence', executor: 'builtin', action: 'evidence' },
+    { id: 'commit', executor: 'builtin', action: 'commit' }, { id: 'handover', executor: 'builtin', action: 'handover' },
+  ],
+};
+
 // A workflow job stopped at error, with its snapshot (Clean, the tests and e2e checks, the evidence
 // check, the commit and the hand-over) and its checkpoint at the step given (the tests by default), at its prelaunch position.
-async function world(error: { code: string; message: string }, extra: Partial<Job> = {}, at = 'run_tests', decisions?: Record<string, unknown>): Promise<World> {
+async function world(error: { code: string; message: string }, extra: Partial<Job> = {}, at = 'run_tests', decisions?: Record<string, unknown>, flow: Record<string, unknown> = MINI_FLOW, transitions?: unknown[]): Promise<World> {
   const root = await mkdtemp(join(tmpdir(), 'sf-guarded-retry-'));
   roots.push(root);
   const config = { stateDir: root, worktreeRoot: join(root, 'worktrees'), checkAfterStartMin: 15, checkAfterFixMin: 5, review: true, gate: { on: true }, maxIterations: 3, gateMaxRounds: 5 } as Config;
@@ -51,21 +79,17 @@ async function world(error: { code: string; message: string }, extra: Partial<Jo
   const template = {
     schema_version: 1, id: 'mini', limits: { iterations: null, cost_usd: null, codex_tokens: null },
     bindings: {
-      executors: { command: { kind: 'command', handler: 'command' }, builtin: { kind: 'builtin', handler: 'builtin' } },
+      executors: { command: { kind: 'command', handler: 'command' }, builtin: { kind: 'builtin', handler: 'builtin' }, claude: { kind: 'agent', handler: 'claude' } },
       actions: {
         tests: { executor: 'command', handler: 'tests' }, e2e: { executor: 'command', handler: 'e2e' }, clean: { executor: 'builtin', handler: 'clean' }, commit: { executor: 'builtin', handler: 'commit' },
         handover: { executor: 'builtin', handler: 'handover' }, evidence: { executor: 'builtin', handler: 'evidence' },
+        implement: { executor: 'claude', handler: 'implement' }, mr_text: { executor: 'claude', handler: 'mr_text' },
       },
       commands: { tests: { setting: 'test_command' }, e2e: { setting: 'e2e_command' } },
       ...(decisions === undefined ? {} : { decisions }),
     },
-    flow: {
-      id: 'root', kind: 'sequential', children: [
-        { id: 'clean', executor: 'builtin', action: 'clean' }, { id: 'run_tests', executor: 'command', action: 'tests', command: 'tests', lock: null, ports: [] },
-        { id: 'run_e2e', executor: 'command', action: 'e2e', command: 'e2e', lock: null, ports: [] }, { id: 'evidence', executor: 'builtin', action: 'evidence' },
-        { id: 'commit', executor: 'builtin', action: 'commit' }, { id: 'handover', executor: 'builtin', action: 'handover' },
-      ],
-    },
+    flow,
+    ...(transitions === undefined ? {} : { facts: ['command_say'], transitions }),
   };
   const payload: WorkflowSnapshotV1 = { schema_version: 1, template_id: 'mini', workflow: buildWorkflow('mini', JSON.stringify(template)).workflow, required_check_ids: [], floor_gaps: [], command_fingerprints: { tests: null, e2e: null } };
   await writeWorkflowSnapshot(dir, Buffer.from(`${JSON.stringify({ digest: workflowSnapshotDigest(payload), payload }, null, 2)}\n`));
@@ -396,4 +420,156 @@ test('a refusal record of an earlier stop, retried since, is not the native stop
   await asRunner(current.dir, async () => guardedRetry({ ...current.ports, handover: noHandover, replay: async (_job, check) => void replayed.push(check) }, await current.core.job('app', 'T-1'), prepare));
   const after = (await (await checkpointStore(current.ports, current.job)).load())!;
   assert.deepEqual([replayed, after.attempts[held]!.disposition], [[undefined], 'interrupted']);
+});
+
+// The typed stops an after hook's hold publishes: its sandbox did not start, or it changed a protected path.
+const HOOK_STOPS = [COMMAND_STOP, { code: 'sandbox_integrity_changed', message: guardedStopMessage('sandbox_integrity_changed') }] as const;
+type HookStep = 'tests' | 'e2e' | 'mr_text' | 'clean' | 'implement';
+type HookWorld = World & { held: string; group: string | null };
+
+// A delivery world whose step's after hook was held: the step's attempt (the cursor's, or a child of MR
+// preparation's join) active with its original staged, the hold published from the step's phase with
+// the stop. held: that attempt; group: the join's attempt (null for a step at the cursor). transitions:
+// the workflow's own, if any.
+async function hookHeld(stop: { code: string; message: string }, step: HookStep, transitions?: unknown[]): Promise<HookWorld> {
+  const inJoin = step === 'tests' || step === 'e2e';
+  const from = step === 'implement' ? 'working' : 'preparing_mr';
+  const current = await world(stop, { state: from, error: undefined } as Partial<Job>, inJoin ? 'mr_prep' : step, undefined, DELIVERY_FLOW, transitions);
+  const { held, group } = await asRunner(current.dir, async () => {
+    const store = await checkpointStore(current.ports, current.job);
+    const cursor = (await store.beginAttempt({ stepId: inJoin ? 'mr_prep' : step, attempt: null, iterations: 2, edgeUses: {} }, STARTED, [])).position.attempt!;
+    const attempt = inJoin ? (await store.beginJoin({ groupId: 'mr_prep', groupAttempt: cursor, childIds: ['tests', 'e2e'] }, STARTED, () => [])).joins![cursor]!.childAttempts[step]! : cursor;
+    await store.amend((next) => stageResult(next, attempt, { original: { stepId: step, attempt, status: 'pass', findings: [] }, ref: null }, store.scrub));
+    return { held: attempt, group: inJoin ? cursor : null };
+  });
+  await current.core.transition(await current.core.job('app', 'T-1'), 'needs_human', step === 'implement' ? 'publish' : 'mr_turn_end', stop);
+  return { ...current, held, group };
+}
+
+const load = async (current: World): Promise<WorkflowCheckpointV1> => (await (await checkpointStore(current.ports, current.job)).load())!;
+const attemptsOf = (checkpoint: WorkflowCheckpointV1, step: string): string[] => Object.keys(checkpoint.attempts).filter((id) => checkpoint.attempts[id]!.stepId === step);
+// The step's attempt now: the cursor's, or its child of the join.
+const nowOf = (checkpoint: WorkflowCheckpointV1, current: HookWorld, step: HookStep): string => (current.group === null ? checkpoint.position.attempt! : checkpoint.joins![current.group]!.childAttempts[step]!);
+const noPreparation = async (): Promise<never> => assert.fail('no MR preparation from Clean');
+// A Retry's ports that keep each replay's job state and check.
+const replaying = (current: World, replayed: Array<[string, string]>) => ({ ...current.ports, handover: noHandover, replay: async (job: Job, check: 'tests' | 'e2e' | undefined) => void replayed.push([job.state, check ?? '']) });
+
+test('an after hook held at a check (tests, e2e) or the MR text, by each stop code: Retry replaces the held attempt once (no usage settled) and runs the step again in the new one: a check fresh, the MR text\'s turn again; a message is not refused there', async () => {
+  for (const stop of HOOK_STOPS) {
+    for (const step of ['tests', 'e2e', 'mr_text'] as const) {
+      const name = `${stop.code} ${step}`;
+      const current = await hookHeld(stop, step);
+      const before = await load(current);
+      assert.deepEqual(heldHook(before, (await (await checkpointStore(current.ports, current.job)).snapshot())!.payload.workflow), { stepId: step, attempt: current.held, handler: step, kind: 'held' }, name);
+      // Say (Go on included) keeps its route at such a hold: nothing refused.
+      await refuseHeldHook(current.ports, await current.core.job('app', 'T-1'));
+      const replayed: Array<[string, string]> = [];
+      await asRunner(current.dir, async () => guardedRetry(replaying(current, replayed), await current.core.job('app', 'T-1'), noPreparation));
+      assert.deepEqual(replayed, [['preparing_mr', step === 'mr_text' ? '' : step]], name);
+      const after = await load(current);
+      const now = nowOf(after, current, step);
+      assert.notEqual(now, current.held, `${name}: a new attempt`);
+      assert.deepEqual([after.attempts[current.held]!.disposition, after.attempts[now]!.disposition, after.attempts[now]!.stepId, after.hook_results?.[now]], ['interrupted', 'active', step, undefined], name);
+      assert.equal(attemptsOf(after, step).length, 2, `${name}: one new attempt`);
+      assert.deepEqual(after.usage, before.usage, `${name}: no usage settled`);
+      // Once: the job left its stop.
+      await assert.rejects(asRunner(current.dir, async () => guardedRetry(replaying(current, replayed), await current.core.job('app', 'T-1'), noPreparation)), invalid, name);
+      assert.equal(replayed.length, 1, `${name}: a single Retry`);
+    }
+  }
+});
+
+test('a held after hook\'s Retry cut short: half replaced (the MR text\'s attempt interrupted, none begun) only gets its new attempt; replaced (the new attempt begun) is left as it is; both replay the step; a replaced check whose own run stopped since takes its typed stop\'s route (a new attempt)', async () => {
+  for (const stop of HOOK_STOPS) {
+    // Half replaced: the MR text's held attempt interrupted, no new one begun.
+    const half = await hookHeld(stop, 'mr_text');
+    await asRunner(half.dir, async () => (await checkpointStore(half.ports, half.job)).interruptAttempt(half.held, {}));
+    assert.equal(heldHook(await load(half), (await (await checkpointStore(half.ports, half.job)).snapshot())!.payload.workflow)?.kind, 'half_replaced');
+    const halfReplayed: Array<[string, string]> = [];
+    await asRunner(half.dir, async () => guardedRetry(replaying(half, halfReplayed), await half.core.job('app', 'T-1'), noPreparation));
+    const halfAfter = await load(half);
+    assert.deepEqual([halfReplayed, attemptsOf(halfAfter, 'mr_text').length, halfAfter.attempts[halfAfter.position.attempt!]!.disposition], [[['preparing_mr', '']], 2, 'active'], `${stop.code}: half replaced`);
+    assert.notEqual(halfAfter.position.attempt, half.held);
+
+    // Replaced: the MR text's new attempt begun, and a check's new child begun.
+    for (const step of ['mr_text', 'tests'] as const) {
+      const name = `${stop.code}: replaced ${step}`;
+      const current = await hookHeld(stop, step);
+      await asRunner(current.dir, async () => {
+        const store = await checkpointStore(current.ports, current.job);
+        const later = new Date(Date.parse(STARTED) + 1000).toISOString();
+        if (current.group === null) {
+          await store.beginAttempt(positionOf(await store.interruptAttempt(current.held, {})), later, []);
+        } else {
+          await store.replaceChild(current.group, step, later, {}, []);
+        }
+      });
+      const begun = nowOf(await load(current), current, step);
+      assert.deepEqual(heldHook(await load(current), (await (await checkpointStore(current.ports, current.job)).snapshot())!.payload.workflow), { stepId: step, attempt: begun, handler: step, kind: 'replaced' }, name);
+      const bytes = await readFile(join(current.dir, 'workflow.checkpoint.json'));
+      const replayed: Array<[string, string]> = [];
+      await asRunner(current.dir, async () => guardedRetry(replaying(current, replayed), await current.core.job('app', 'T-1'), noPreparation));
+      assert.deepEqual(replayed, [['preparing_mr', step === 'tests' ? 'tests' : '']], name);
+      assert.ok(bytes.equals(await readFile(join(current.dir, 'workflow.checkpoint.json'))), `${name}: nothing replaced again`);
+    }
+
+    // Replaced, then the check's own run stopped (its record's typed stop): that stop's Retry, a new attempt.
+    const typed = await hookHeld(stop, 'tests');
+    await asRunner(typed.dir, async () => (await checkpointStore(typed.ports, typed.job)).replaceChild(typed.group!, 'tests', new Date(Date.parse(STARTED) + 1000).toISOString(), {}, []));
+    const begun = nowOf(await load(typed), typed, 'tests');
+    await typed.core.jobs.writeTests('app', 'T-1', 2, stopped('sandbox_unavailable'));
+    const replayed: Array<[string, string]> = [];
+    await asRunner(typed.dir, async () => guardedRetry(replaying(typed, replayed), await typed.core.job('app', 'T-1'), noPreparation));
+    const after = await load(typed);
+    assert.deepEqual([replayed, after.attempts[begun]!.disposition, attemptsOf(after, 'tests').length], [[['preparing_mr', 'tests']], 'interrupted', 3], `${stop.code}: a typed stop since`);
+  }
+});
+
+test('an after hook held at a step that cannot run again (Clean, the Implementer\'s turn), by each stop code: Retry, refuseHeldHook and every message (Go on included) are refused with HELD_HOOK_REFUSAL before any change', async () => {
+  const refused = (error: unknown): boolean => error instanceof FactoryError && error.code === 'invalid_state' && error.message === HELD_HOOK_REFUSAL;
+  for (const stop of HOOK_STOPS) {
+    for (const step of ['clean', 'implement'] as const) {
+      const name = `${stop.code} ${step}`;
+      const current = await hookHeld(stop, step);
+      const job = await current.core.job('app', 'T-1');
+      const bytes = await readFile(join(current.dir, 'workflow.checkpoint.json'));
+      const ports = { ...current.ports, handover: noHandover, replay: async () => assert.fail('nothing to replay') };
+      await assert.rejects(asRunner(current.dir, async () => guardedRetry(ports, job, async () => assert.fail('nothing runs'))), refused, `${name}: Retry`);
+      await assert.rejects(refuseHeldHook(current.ports, job), refused, `${name}: refuseHeldHook`);
+      for (const message of ['Go on.', 'Tell me more.']) {
+        await assert.rejects(asRunner(current.dir, async () => rerunHeldRound(current.ports, async () => assert.fail('no review'), job, message)), refused, `${name}: ${message}`);
+      }
+      assert.ok(bytes.equals(await readFile(join(current.dir, 'workflow.checkpoint.json'))), `${name}: the checkpoint unchanged`);
+      assert.deepEqual(await current.core.job('app', 'T-1'), job, `${name}: the job unchanged`);
+    }
+  }
+});
+
+test('a Say through the dispatcher at an after hook\'s hold of a step that cannot run again is refused by the workflow\'s side before its declared Say transition is evaluated: nothing staged, applied or pinned, the classic Say never reached; at the MR text\'s hold the Say keeps its route', async () => {
+  const refused = (error: unknown): boolean => error instanceof FactoryError && error.code === 'invalid_state' && error.message === HELD_HOOK_REFUSAL;
+  for (const stop of HOOK_STOPS) {
+    for (const step of ['clean', 'implement', 'mr_text'] as const) {
+      const name = `${stop.code} ${step}`;
+      // A Say transition from the held step, declared: the workflow's side would evaluate it.
+      const say = { id: `say_${step}`, from: { node: step, status: 'needs_human' }, to: 'implement', when: { fact: 'command_say', equals: true }, cap: null };
+      const current = await hookHeld(stop, step, [say]);
+      const job = await current.core.job('app', 'T-1');
+      const bytes = await readFile(join(current.dir, 'workflow.checkpoint.json'));
+      const side = new WorkflowRecovery(current.ports, () => ({ workspace: 'app', ticket: 'T-1' }), async () => undefined);
+      const reached: string[] = [];
+      const classic = { idle: true, apply: async () => (reached.push('classic'), 'classic'), resume: async () => undefined, stop: async () => undefined, recover: async () => undefined };
+      const dispatch = new WorkflowDispatch(classic as never, side, () => 'workflow', async () => current.core.job('app', 'T-1'), async (_job, kind, work) => (reached.push(`pin ${kind}`), work()));
+      const routed = asRunner(current.dir, () => dispatch.apply({ kind: 'say', message: 'Tell me more.' } as never));
+      if (step !== 'mr_text') {
+        await assert.rejects(routed, refused, name);
+        assert.deepEqual(reached, [], `${name}: no classic Say, no pin`);
+        assert.ok(bytes.equals(await readFile(join(current.dir, 'workflow.checkpoint.json'))), `${name}: the checkpoint unchanged`);
+        assert.deepEqual(await current.core.job('app', 'T-1'), job, `${name}: the job unchanged`);
+      } else {
+        // The control: a hold the Retry runs again keeps today's route, the classic Say (pinned at its first change).
+        await routed;
+        assert.deepEqual(reached, ['pin command', 'classic'], `${name}: today's route`);
+      }
+    }
+  }
 });

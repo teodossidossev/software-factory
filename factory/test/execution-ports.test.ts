@@ -31,6 +31,8 @@ import { commandClassic, recordDeliveryResult, recordPublishedResult, writeResul
 import { attemptId, commandResult, deliveryResult, metricsOf, simplifyResult, verdictResult } from '../src/review-results.js';
 import { receiptKey } from '../src/workflow-hook-checkpoint.js';
 import { guardedStopMessage } from '../src/execution/workflow-guarded-decisions.js';
+import { heldAt, rerunHeldRound } from '../src/execution/agent-holds.js';
+import { rerunRound } from '../src/execution/workflow-dispatch-hooks.js';
 import { until } from './support/pause.js';
 import { saveRegistry } from '../src/registry.js';
 import { call, codexScript, fakeBwrapBin, fakeCodex, newEnv, newRepo, putTask, reviewScript, runCli, script, serve, stop, waitFor } from './support/harness.js';
@@ -282,6 +284,25 @@ test('retriedCheck: the check a Retry continuation\'s destination attempt runs a
   assert.equal(retriedCheck(at('tests_unavailable', 'P1', 'active')), undefined);
   assert.equal(retriedCheck(at('tests_unavailable', 'P2', 'active', 'accept')), undefined);
   assert.equal(retriedCheck(undefined), undefined);
+});
+
+test('retriedCheck after a held after hook\'s Retry: the check whose child is not completed while an interrupted attempt of it, begun no earlier than the join\'s attempt, has its original staged; none once the child completed, or when that attempt is older than the join', () => {
+  const JOINED = '2026-12-15T10:00:00.000Z';
+  const at = (check: 'tests' | 'e2e', child: 'active' | 'completed', heldAt: string, staged = true): WorkflowCheckpointV1 => ({
+    position: { stepId: 'mr_prep', attempt: 'P2', iterations: 1, edgeUses: {} },
+    joins: { P2: { childAttempts: { tests: 'T2', e2e: 'E2' } } },
+    attempts: {
+      P2: { stepId: 'mr_prep', startedAt: JOINED, disposition: 'active' },
+      T2: { stepId: 'tests', startedAt: JOINED, disposition: check === 'tests' ? child : 'completed' }, E2: { stepId: 'e2e', startedAt: JOINED, disposition: check === 'e2e' ? child : 'active' },
+      H1: { stepId: check, startedAt: heldAt, disposition: 'interrupted' },
+    },
+    ...(staged ? { hook_results: { H1: { original: { stepId: check, attempt: 'H1', status: 'pass', findings: [] }, ref: null } } } : {}),
+  } as unknown as WorkflowCheckpointV1);
+  assert.equal(retriedCheck(at('tests', 'active', JOINED)), 'tests', 'begun with the join');
+  assert.equal(retriedCheck(at('e2e', 'active', '2026-12-15T10:05:00.000Z')), 'e2e', 'begun after the join');
+  assert.equal(retriedCheck(at('tests', 'completed', JOINED)), undefined, 'the child completed');
+  assert.equal(retriedCheck(at('tests', 'active', '2026-12-15T09:59:59.999Z')), undefined, 'older than the join');
+  assert.equal(retriedCheck(at('tests', 'active', JOINED, false)), undefined, 'nothing staged');
 });
 
 test('the stop table: each reason\'s job.error and stop row with its actions, or a hold with its own', () => {
@@ -936,16 +957,17 @@ async function reviewerRecord(jobs: JobStore, current: Job, step: 'claude_review
 // A workflow job awaiting review whose round plans both reviewers, its frozen workflow giving Claude's
 // review a during and an after hook whose script is in no settings folder (so it fails without a
 // sandbox); each reviewer's record and unified result published (Claude's cost, the gate's tokens);
-// the lock held by this process.
-async function atHookedReview(ports: WorkflowPorts, jobs: JobStore, ticket: string): Promise<{ current: Job; children: Record<string, string>; group: string; store: WorkflowCheckpointStore; release: () => Promise<void> }> {
+// the lock held by this process. hooked false: the classic workflow as it is, no hook.
+async function atHookedReview(ports: WorkflowPorts, jobs: JobStore, ticket: string, hooked = true): Promise<{ current: Job; children: Record<string, string>; group: string; store: WorkflowCheckpointStore; release: () => Promise<void> }> {
   Object.assign(ports.settings.config, { review: true, gate: { on: true }, maxIterations: 3, gateMaxRounds: 5, worktreeRoot: join(ports.settings.config.stateDir, 'worktrees') });
   const current = job(ticket, { state: 'awaiting_review', iteration: 1, worktree: '/work/app', engine: 'workflow' } as Partial<Job>);
   await jobs.write(current);
   const workflow = (await loadWorkflow('app', await mkdtemp(join(tmpdir(), 'sf-execution-config-')))).workflow;
   const flow = JSON.parse(JSON.stringify(workflow.flow)) as { children: Array<{ id: string; children?: Array<Record<string, unknown>> }> };
   flow.children.find((node) => node.id === 'review_round')!.children![0]!.hooks = { during: { started: ['gone'] }, after: ['gone'] };
-  const hooked = { ...workflow, bindings: { ...workflow.bindings, hooks: { gone: { script: 'gone-hook', sha256: '0'.repeat(64), timeout_ms: 1000 } } }, flow } as unknown as typeof workflow;
-  const payload: WorkflowSnapshotV1 = { schema_version: 1, template_id: workflow.id, workflow: hooked, required_check_ids: [], floor_gaps: [], command_fingerprints: { tests: null, e2e: null } };
+  const withHooks = { ...workflow, bindings: { ...workflow.bindings, hooks: { gone: { script: 'gone-hook', sha256: '0'.repeat(64), timeout_ms: 1000 } } }, flow } as unknown as typeof workflow;
+  const frozenWorkflow = hooked ? withHooks : workflow;
+  const payload: WorkflowSnapshotV1 = { schema_version: 1, template_id: workflow.id, workflow: frozenWorkflow, required_check_ids: [], floor_gaps: [], command_fingerprints: { tests: null, e2e: null } };
   await writeWorkflowSnapshot(jobs.dir('app', ticket), Buffer.from(JSON.stringify({ digest: workflowSnapshotDigest(payload), payload })));
   await publish(jobs, ticket, `# Report: ${ticket}, iteration 1`);
   for (const step of ['claude_review', 'codex_gate'] as const) {
@@ -1005,11 +1027,104 @@ test('a parallel review whose reviewer\'s after hook is held (its sandbox could 
   }
 });
 
-// One held review round through sf serve and its runner: a workflow job whose reviewers' after hooks
-// are the given ones' (the first to run is held until allowed: its sandbox does not start, or it
-// changes a protected path, the worktree's .codex), the hold published, then Go on (sf say) or the
-// stop's Retry (sf retry) as the command, which reruns the round; the job then goes on to ready.
+test('an after hook held at the tests (a test command configured; the hook\'s sandbox does not start) or at the MR text (a protected path changed): sf retry runs the step again on a new attempt, which the hook\'s ok receipt names, and the job reaches ready', { timeout: 600_000 }, async () => {
+  await heldReviewRetry('H-5', ['tests'], 'retry', 'unavailable');
+  await heldReviewRetry('H-6', ['mr_text'], 'retry', 'changed');
+});
+
+// A review round's after hook hold as #halted publishes it, cut short at the given point: the job at
+// needs_human with the hook's native stop, its state change logged at since (heldAt reads it). The
+// gate's attempt was completed before the hold, as a sibling that ended first is; Claude's review is
+// the held one (active). cut: none (the hold published, no reviewer begun anew) or half (Claude's
+// review replaced since, the gate's completed attempt not yet).
+async function heldRound(ports: WorkflowPorts, jobs: JobStore, ticket: string, cut: 'none' | 'half', hooked = true): Promise<{ held: Job; since: string; children: Record<string, string>; group: string; store: WorkflowCheckpointStore; release: () => Promise<void> }> {
+  const { current, children, group, store, release } = await atHookedReview(ports, jobs, ticket, hooked);
+  await store.completeChild(group, { stepId: 'codex_gate', attempt: children.codex_gate!, status: 'pass', findings: [] }, [], { codex: 500 });
+  const since = new Date().toISOString();
+  const error = { code: 'sandbox_unavailable', message: WORKFLOW_COMMAND_SANDBOX_STOP };
+  const held = { ...current, state: 'needs_human', error, updated_at: since } as Job;
+  await jobs.write(held);
+  await jobs.appendEvent('app', ticket, { ts: since, iteration: 1, state: { from: 'awaiting_review', to: 'needs_human', error } });
+  if (cut === 'half') {
+    await store.replaceChild(group, 'claude_review', new Date(Date.parse(since) + 1).toISOString(), { claude: 0.5 }, ['claude']);
+  }
+  return { held, since, children, group, store, release };
+}
+
+test('rerunRound since the hold (heldAt), on a round as the hold left it and on one half replaced: every reviewer ends on an attempt begun at or after the hold, its usage charged once, no completion left; a second call writes nothing and keeps a completion made since', async () => {
+  for (const cut of ['none', 'half'] as const) {
+    const { jobs, ports } = await workflowPorts(workflowAll);
+    const ticket = cut === 'none' ? 'R-1' : 'R-2';
+    const { held, children, group, store, release } = await heldRound(ports, jobs, ticket, cut);
+    try {
+      const since = (await heldAt(jobs, held))!;
+      assert.equal(since, held.updated_at, cut);
+      const rerun = await rerunRound(ports, held, group, since);
+      const fresh = rerun.joins![group]!.childAttempts;
+      for (const childId of ['claude_review', 'codex_gate']) {
+        const record = rerun.attempts[fresh[childId]!]!;
+        assert.notEqual(fresh[childId], children[childId], `${cut}: ${childId} on a new attempt`);
+        assert.ok(record.disposition === 'active' && record.startedAt >= since, `${cut}: ${childId} begun at or after the hold`);
+      }
+      assert.deepEqual([rerun.usage.claude_usd, rerun.usage.codex_tokens, rerun.joins![group]!.completions], [{ total: 0.5, complete: true }, { total: 500, complete: true }, []], cut);
+      assert.equal(rerun.attempts[children.claude_review!]!.disposition, 'interrupted', cut);
+      // A reviewer of the rerun completes; the call again changes nothing, that completion kept.
+      await store.completeChild(group, { stepId: 'codex_gate', attempt: fresh.codex_gate!, status: 'pass', findings: [] }, [], {});
+      const file = join(jobs.dir('app', ticket), CHECKPOINT_FILE);
+      const bytes = await readFile(file);
+      const again = await rerunRound(ports, held, group, since);
+      assert.ok(bytes.equals(await readFile(file)), `${cut}: the second call writes nothing`);
+      assert.equal(again.joins![group]!.completions.length, 1, `${cut}: the completion made since kept`);
+    } finally {
+      await release();
+    }
+  }
+});
+
+test('rerunHeldRound at a reviewer\'s after hook hold, as the hold left it and half replaced: every reviewer starts the rerun on a new attempt, and the rerun\'s review gate binds its results with no checkpoint_conflict', async () => {
+  for (const cut of ['none', 'half'] as const) {
+    const { jobs, ports } = await workflowPorts(workflowAll);
+    const ticket = cut === 'none' ? 'R-3' : 'R-4';
+    const { held, since, children, group, store, release } = await heldRound(ports, jobs, ticket, cut, false);
+    try {
+      let reviewed: Job | undefined;
+      const startReview = async (next: Job): Promise<void> => {
+        // The rerun's reviewers: each round's attempt begun anew before its new record and result.
+        const checkpoint = (await store.load())!;
+        for (const childId of ['claude_review', 'codex_gate']) {
+          const record = checkpoint.attempts[checkpoint.joins![group]!.childAttempts[childId]!]!;
+          assert.ok(record.disposition === 'active' && record.startedAt >= since && checkpoint.joins![group]!.childAttempts[childId] !== children[childId], `${cut}: ${childId} begun anew`);
+        }
+        const at = new Date(Date.now() + 1000).toISOString();
+        for (const step of ['claude_review', 'codex_gate'] as const) {
+          await reviewerRecord(jobs, next, step, at);
+        }
+        reviewed = next;
+      };
+      const answer = await rerunHeldRound(ports, startReview, held, 'Go on.');
+      assert.deepEqual(answer, { state: 'awaiting_review', queued: false }, cut);
+      const gated = await new WorkflowSteps(ports).gate(reviewed!, 'review', { status: 'pass' }, { expect: ['clean'] });
+      assert.equal(gated.go, true, `${cut}: ${JSON.stringify(gated.job.error ?? null)}`);
+      const done = (await store.load())!;
+      const fresh = done.joins?.[group]?.childAttempts ?? {};
+      for (const childId of ['claude_review', 'codex_gate']) {
+        const record = done.attempts[fresh[childId] ?? '']!;
+        assert.ok(record.disposition === 'completed' && record.resultRef !== undefined && record.startedAt >= since, `${cut}: ${childId} bound on its new attempt`);
+      }
+      assert.equal(done.attempts[group]!.disposition, 'completed', `${cut}: the round decided on the rerun`);
+    } finally {
+      await release();
+    }
+  }
+});
+
+// One held after hook through sf serve and its runner: a workflow job whose steps' after hooks are the
+// given ones' (the first to run is held until allowed: its sandbox does not start, or it changes a
+// protected path, the worktree's .codex), the hold published, then Go on (sf say) or the stop's Retry
+// (sf retry) as the command. At the review round's reviewers it reruns the round; at the tests or the
+// MR text (sf retry) it runs that step again on a new attempt. The job then goes on to ready.
 async function heldReviewRetry(ticket: string, after: readonly string[], how: 'say' | 'retry', hold: 'unavailable' | 'changed'): Promise<void> {
+  const atRound = after.every((id) => id === 'claude_review' || id === 'codex_gate');
   // A bwrap that holds a hook's run until the allow file exists (exits before the start, having
   // written a file under .codex in the run's folder when the hold is a change); every other run, and the hook's
   // once allowed, goes to the tests' fake bwrap.
@@ -1045,7 +1160,9 @@ async function heldReviewRetry(ticket: string, after: readonly string[], how: 's
     `feat(${ticket}): Held`, '', '## What', 'x', '## Why', 'The ticket asks for it.', '## How', 'x', '## Why the change', 'x', '## Special things to note', '- None.',
     '## Change outline', 'x', '## Testing', 'x', '## Screenshots', 'N/A', '## Checklist', '- [x] Branch name', '',
   ].join('\n');
-  await script(env, [{ write: { 'a.txt': '1\n' } }, { write: { [`.software-factory/${ticket}.mr.md`]: mr }, text: 'prepared' }]);
+  // The MR text's turn runs again when its own after hook was held.
+  const mrTurn = { write: { [`.software-factory/${ticket}.mr.md`]: mr }, text: 'prepared' };
+  await script(env, [{ write: { 'a.txt': '1\n' } }, mrTurn, ...(after.includes('mr_text') ? [mrTurn] : [])]);
   const clean = { output: { verdict: 'clean', summary: 'Looks right.', items: [], accepted_sensitive: [] } };
   await reviewScript(env, [clean, clean]);
   await codexScript(env, [clean, clean]);
@@ -1058,8 +1175,27 @@ async function heldReviewRetry(ticket: string, after: readonly string[], how: 's
     const stopped = (await jobs.read('app', ticket))!;
     const native = hold === 'changed' ? ['sandbox_integrity_changed', guardedStopMessage('sandbox_integrity_changed')] : ['sandbox_unavailable', WORKFLOW_COMMAND_SANDBOX_STOP];
     assert.deepEqual([stopped.state, stopped.error?.code, stopped.error?.message], ['needs_human', ...native], `${ticket}: ${JSON.stringify(held)}`);
-    // Every reviewer then has a new active attempt waiting for the rerun (begun once the hold was published); no receipt, the round undecided.
     const checkpointNow = async (): Promise<WorkflowCheckpointV1> => JSON.parse(await readFile(join(jobs.dir('app', ticket), CHECKPOINT_FILE), 'utf8')) as WorkflowCheckpointV1;
+    if (!atRound) {
+      // The held step's attempt (the cursor's, or its child of MR preparation's join): active, its original staged, no receipt.
+      const step = after[0]!;
+      const holding = await checkpointNow();
+      const cursor = holding.position.attempt!;
+      const heldAttempt = holding.position.stepId === step ? cursor : holding.joins![cursor]!.childAttempts[step]!;
+      assert.deepEqual([holding.attempts[heldAttempt]!.disposition, holding.hook_results?.[heldAttempt] !== undefined, holding.hook_receipts], ['active', true, undefined], ticket);
+      // The stop's Retry once the hook may run: the step runs again on a new attempt, which the hook's ok receipt names.
+      await rm(join(stopped.worktree!, '.codex', 'sf-test-held'), { force: true });
+      await writeFile(allow, '');
+      const retried = await runCli(env, ['retry', 'app', ticket]);
+      assert.equal(retried.code, 0, retried.stderr);
+      await waitFor(served, ticket, 'ready_for_human_review');
+      const done = await checkpointNow();
+      const receipts = (done.hook_receipts ?? []).filter((receipt) => receipt.step_id === step);
+      assert.deepEqual(receipts.map((receipt) => [receipt.outcome, receipt.attempt !== heldAttempt, done.attempts[receipt.attempt]?.stepId, done.attempts[receipt.attempt]?.disposition]), [['ok', true, step, 'completed']], ticket);
+      assert.equal(done.attempts[heldAttempt]!.disposition, 'interrupted', `${ticket}: the held attempt replaced`);
+      return;
+    }
+    // Every reviewer then has a new active attempt waiting for the rerun (begun once the hold was published); no receipt, the round undecided.
     await until('the round\'s reviewers begun anew', async () => {
       const now = await checkpointNow();
       const join = now.joins?.[now.position.attempt ?? ''];

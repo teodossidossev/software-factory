@@ -30,9 +30,10 @@ const CHECK_STEM = /^[0-9a-f]{16}$/;
 // The stems of the command steps in the job's directory: <stem>-<N>, N the iteration (the classic
 // tests-<N>.json and e2e-<N>.json; the merge check and the dashboard's capture have no classic file
 // of their own).
-const COMMAND_STEMS: Readonly<Record<CommandStep, string>> = { tests: 'tests', e2e: 'e2e', merge_check: 'merge-check', dashboard_screenshots: 'dashboard-screenshots' };
-const JOB_STEMS: Readonly<Record<string, CommandStep>> = { tests: 'tests', e2e: 'e2e', 'merge-check': 'merge_check', 'dashboard-screenshots': 'dashboard_screenshots' };
-const JOB_STEM = /^(tests|e2e|merge-check|dashboard-screenshots)-([1-9][0-9]*)$/;
+// The paired screenshots' visual-<N> has no classic file of its own either (src/visual-result.ts).
+const COMMAND_STEMS: Readonly<Record<CommandStep, string>> = { tests: 'tests', e2e: 'e2e', merge_check: 'merge-check', dashboard_screenshots: 'dashboard-screenshots', visual: 'visual' };
+const JOB_STEMS: Readonly<Record<string, CommandStep>> = { tests: 'tests', e2e: 'e2e', 'merge-check': 'merge_check', 'dashboard-screenshots': 'dashboard_screenshots', visual: 'visual' };
+const JOB_STEM = /^(tests|e2e|merge-check|dashboard-screenshots|visual)-([1-9][0-9]*)$/;
 const RESULT_NAME = /^(.+)\.result-(\d{8}T\d{9}Z-[0-9a-f]{8})\.json$/;
 
 // The classic path a command step's results go beside, in the job's directory jobDir:
@@ -458,6 +459,7 @@ export function canonicalResultPath(step: BoundRef['step'], iteration: number, a
     case 'e2e':
     case 'merge_check':
     case 'dashboard_screenshots':
+    case 'visual':
       return basename(resultPath(commandClassic('', step, iteration), attempt));
     case 'implementer':
       return `implementer.result-${attempt}.json`;

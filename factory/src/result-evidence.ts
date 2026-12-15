@@ -17,7 +17,9 @@
 // failed-<N>.png (N: the screenshot's position in the runner's manifest) as evidence, its exclusions
 // on the result, every file not kept as an omission; a file that cannot be written is one too.
 // The dashboard's capture (saveDashboardScreenshots) keeps its screenshots the same way, as
-// dashboard-<N>.png beside its result, but throws on any failure: its caller stops the job.
+// dashboard-<N>.png beside its result, but throws on any failure: its caller stops the job. The
+// paired screenshots (recordVisualResult) keep theirs as <role>-<index>.png under the checkpoint's
+// own attempt id, never another, and throw too, taking back what they wrote.
 // The dashboard reads a file back only through evidenceBytes: one its result lists, a regular file
 // of at most MAX_EVIDENCE_BYTES (a screenshot: MAX_SCREENSHOT_BYTES) in the attempt's own folder,
 // no link on the way.
@@ -29,13 +31,16 @@ import { ownDir } from './decision-settings.js';
 import { type E2eArtifacts, MAX_SCREENSHOT_BYTES, PNG_SIGNATURE, sanitizeArtifacts } from './e2e-artifacts.js';
 import { FactoryError } from './errors.js';
 import { Redactor } from './redact.js';
-import { commandClassic, resultGapLine, type ResultSite, writeResultAt } from './review-result-store.js';
+import type { Job, JobStore } from './jobs.js';
+import { commandClassic, readCommandAttempt, resultGapLine, resultPath, type ResultSite, writeResultAt } from './review-result-store.js';
 import {
-  attemptId, type CommandStep, DASHBOARD_STEP, dashboardEvidence, dashboardScreenshotsResult, evidenceFolder, pairedDashboardLabels, type ResultEvidence, type ResultOmission, type ReviewResult,
-  type Scrub, screenshotEvidence, SUMMARY_EVIDENCE,
+  ATTEMPT_ID, attemptId, type CommandStep, DASHBOARD_STEP, dashboardEvidence, dashboardScreenshotsResult, evidenceFolder, pairedDashboardLabels, type ResultEvidence, type ResultOmission, type ReviewResult,
+  type Scrub, screenshotEvidence, SUMMARY_EVIDENCE, visualResult,
 } from './review-results.js';
 import { factoryTokens } from './secrets.js';
 import { cleanOutput } from './test-command.js';
+import type { VisualCollection } from './visual-artifacts.js';
+import { VISUAL_REASONS, VISUAL_ROLES, VISUAL_STEP, type VisualCase, visualEvidence, visualFolder } from './visual-result.js';
 
 // The most of an output a log keeps, and the largest evidence file the dashboard serves, in bytes.
 export const MAX_EVIDENCE_BYTES = 256 * 1024;
@@ -429,6 +434,72 @@ export async function saveDashboardScreenshots(jobDir: string, iteration: number
     return result;
   } catch (error) {
     await rm(own.folder, { recursive: true, force: true }).catch(() => undefined);
+    throw error;
+  }
+}
+
+// Publishes the paired screenshots of the job's iteration as the checkpoint's own attempt (attempt,
+// begun at startedAt; src/visual-result.ts): with PNGs to keep, its folder evidence/visual/<attempt>/
+// claimed exclusively (one mkdir, never another id; every folder on the way one of its own), each
+// PNG written as <role>-<index>.png noted by its role; then the result (pass for a complete
+// collection, else needs_human with its reason, VISUAL_REASONS.incomplete when it gives none),
+// published once under that attempt (writeResultAt), read back through readCommandAttempt as exactly
+// the bytes written, each PNG through evidenceBytes as written, the folder holding those files alone.
+// Returns the result and the SHA-256 of its bytes. Throws whatever failed; after the claim, the
+// folder and a result file this call linked go with it (nothing it does not own is removed).
+export async function recordVisualResult(jobs: JobStore, job: Pick<Job, 'workspace' | 'ticket' | 'iteration'>, attempt: string, startedAt: string, compared: { target_commit: string | null; change_tree: string | null }, collection: Pick<VisualCollection, 'complete' | 'profile_sha256' | 'cases' | 'reason' | 'omissions'>): Promise<{ result: ReviewResult; sha256: string }> {
+  if (!ATTEMPT_ID.test(attempt)) {
+    throw new FactoryError('invalid_input', 'A visual result needs its attempt id.');
+  }
+  const jobDir = jobs.dir(job.workspace, job.ticket);
+  const pngs = (collection.cases ?? []).flatMap((entry) => VISUAL_ROLES.filter((role) => entry.pngs[role] !== undefined).map((role) => ({ name: visualEvidence(role, entry.index), role, png: entry.pngs[role]! })));
+  let folder: string | undefined;
+  let linked: string | undefined;
+  try {
+    if (pngs.length > 0) {
+      const stepDir = await ownDir(join(await ownDir(join(await ownDir(jobDir), 'evidence')), VISUAL_STEP));
+      await mkdir(join(stepDir, attempt), { mode: 0o700 });
+      folder = join(stepDir, attempt);
+    }
+    const evidence: ResultEvidence[] = [];
+    for (const { name, role, png } of pngs) {
+      await writeEvidence(folder!, name, png);
+      evidence.push({ kind: 'screenshot', path: `${visualFolder(attempt)}${name}`, note: role, producer: VISUAL_STEP, created_at: new Date().toISOString() });
+    }
+    const cases = collection.cases === null ? null : collection.cases.map((entry): VisualCase => ({
+      index: entry.index, id: entry.id, label: entry.label, status: entry.status, side: entry.side, reason: entry.reason,
+      files: Object.fromEntries(VISUAL_ROLES.filter((role) => entry.pngs[role] !== undefined).map((role) => [role, `${visualFolder(attempt)}${visualEvidence(role, entry.index)}`])),
+    }));
+    const visual = { target_commit: compared.target_commit, change_tree: compared.change_tree, profile_sha256: collection.profile_sha256, cases };
+    const result = collection.complete ? visualResult(job.iteration, 'pass', null, visual, { evidence, omissions: collection.omissions }, { startedAt, endedAt: new Date().toISOString() }, attempt)
+      : visualResult(job.iteration, 'needs_human', collection.reason ?? VISUAL_REASONS.incomplete, visual, { evidence, omissions: collection.omissions }, { startedAt, endedAt: new Date().toISOString() }, attempt);
+    const classic = commandClassic(jobDir, VISUAL_STEP, job.iteration);
+    await writeResultAt(classic, result);
+    linked = resultPath(classic, attempt);
+    const read = await readCommandAttempt(jobs, job, VISUAL_STEP, job.iteration, attempt, { evidence: true });
+    if (read === undefined || !read.bytes.equals(Buffer.from(`${JSON.stringify(result, null, 2)}\n`))) {
+      throw new FactoryError('visual_unsaved', 'The visual result does not read back as written.');
+    }
+    if (folder !== undefined) {
+      const names = (await readdir(folder)).sort();
+      if (names.join('\n') !== pngs.map((each) => each.name).sort().join('\n')) {
+        throw new FactoryError('visual_unsaved', 'The visual evidence folder holds other files than its screenshots.');
+      }
+    }
+    for (const { name, png } of pngs) {
+      const back = await evidenceBytes(jobDir, read.result, `${visualFolder(attempt)}${name}`);
+      if (back === undefined || !back.equals(png)) {
+        throw new FactoryError('visual_unsaved', 'A visual screenshot does not read back as written.');
+      }
+    }
+    return { result: read.result, sha256: read.sha256 };
+  } catch (error) {
+    if (linked !== undefined) {
+      await rm(linked, { force: true }).catch(() => undefined);
+    }
+    if (folder !== undefined) {
+      await rm(folder, { recursive: true, force: true }).catch(() => undefined);
+    }
     throw error;
   }
 }

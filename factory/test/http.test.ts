@@ -116,6 +116,8 @@ test('statusOf maps each code as the dashboard did before SF-139; any other code
     // The workflow editor: a refused draft or an overlay that is not UTF-8, an overlay or its folder
     // that is a link or not regular, an overlay changed since it was read, a source over its bound.
     overlay_invalid: 400, overlay_unsafe: 409, overlay_changed: 409, overlay_too_large: 413,
+    // The paired screenshots' confirmation refused (src/execution/visual-confirm.ts).
+    screenshots_unconfirmable: 409,
   };
   assert.deepEqual({ ...ERROR_STATUS }, before);
   for (const [code, status] of Object.entries(before)) {

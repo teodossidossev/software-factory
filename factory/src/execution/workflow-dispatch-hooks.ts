@@ -59,7 +59,8 @@ export async function discoverResult(jobs: Pick<JobStore, 'readTests'>, job: Job
   const iteration = job.iteration;
   const record = step === 'tests' || step === 'e2e' ? await jobs.readTests(job.workspace, job.ticket, job.iteration, step).catch(() => undefined) : undefined;
   const attached = record?.workflow_result as { attempt?: unknown; source?: unknown } | undefined;
-  const known = step === 'commit' || step === 'handover' ? attempt : step === 'dashboard_screenshots' ? published
+  // The paired screenshots publish under the checkpoint's own attempt: only that exact attempt binds.
+  const known = step === 'commit' || step === 'handover' || step === 'visual' ? attempt : step === 'dashboard_screenshots' ? published
     : typeof attached?.attempt === 'string' && ATTEMPT_ID.test(attached.attempt) ? attached.attempt : undefined;
   const sample = canonicalResultPath(step, iteration, 'X')!;
   const dir = join(jobDir, dirname(sample));

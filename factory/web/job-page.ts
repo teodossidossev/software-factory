@@ -344,7 +344,7 @@ const DONE_TEXT: Readonly<Record<string, string>> = {
   say: 'Message sent', quickfix: 'Quick fix sent', approve: 'Pushed', abort: 'Aborted', review: 'The review runs again', accept: 'The MR is being prepared', settle: 'Settled',
   archive: 'Archived', 'mr-create': 'Merge request opened', 'mr-merge': 'Merged', 'mr-status': 'MR status read',
   pause: 'Paused', resume: 'Resumed', restart: 'Restarted', handover: 'Handed over to your checkout', takeback: 'Taken back', 'handed-done': 'Your push is recorded',
-  'merged-archive': 'Merged and archived',
+  'merged-archive': 'Merged and archived', 'screenshots-confirm': 'Screenshots confirmed',
   'last-review-send': 'Comments sent', 'last-review-dismiss': 'Comments dismissed',
 };
 
@@ -372,6 +372,7 @@ const REMOTE_CONFIRM_TEXT: Readonly<Record<string, string>> = {
   retry: 'it runs the MR preparation again, and pushes again after a failed push.',
   'mr-create': 'it opens the merge request on the Git host, pushing the branch first when it is not pushed yet.',
   'mr-merge': 'it merges the merge request on the Git host.',
+  'screenshots-confirm': 'it lets automatic landing merge this job.',
 };
 
 // The ticket dialog, made on first use: a title, the action's text, the input and two buttons.

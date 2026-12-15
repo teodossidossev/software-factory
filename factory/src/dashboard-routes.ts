@@ -181,6 +181,12 @@ export const POST_ROUTES = {
     call: (actions, _queue, [w, t], body) => actions.saveMr(w, t, body),
   }),
   'mr-reset': job({ ...EMPTY, refresh: 'job', bodyLimit: MAX_MR_BODY_BYTES, call: (actions, _queue, [w, t]) => actions.resetMr(w, t) }),
+  // sf screenshots confirm: the user's confirmation of the current paired screenshots' differences, by the SHA-256 the job's
+  // detail shows (visual_confirmation); it lets the automatic landing merge the job, so the remote port needs the ticket typed again.
+  'screenshots-confirm': job({
+    shape: '{"sha256": string, "confirm"?: string}', body: z.strictObject({ sha256: z.string(), ...CONFIRM }), confirm: true, refresh: 'job', command: 'screenshots-confirm',
+    call: (actions, _queue, [w, t], body) => actions.confirmScreenshots(w, t, body.sha256, 'dashboard'),
+  }),
 
   // The run queue: positions are 1-based; the limit's range is the queue's own check
   // (invalid_limit). Every page gets the tickets again.

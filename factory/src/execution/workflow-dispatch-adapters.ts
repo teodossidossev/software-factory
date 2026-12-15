@@ -187,7 +187,7 @@ export async function readyStep(ports: ReadyPorts, job: Job, cwd: string, worksp
 // The unified result step each action handler's classic step publishes.
 export const RESULT_STEP: Readonly<Record<string, BoundResultRef['step']>> = {
   implement: 'implementer', fix: 'implementer', claude_review: 'claude_review', codex_gate: 'codex_gate', simplify: 'simplify',
-  tests: 'tests', e2e: 'e2e', dashboard_screenshots: 'dashboard_screenshots', mr_text: 'mr_text', last_review: 'last_review', commit: 'commit', handover: 'handover',
+  tests: 'tests', e2e: 'e2e', dashboard_screenshots: 'dashboard_screenshots', mr_text: 'mr_text', last_review: 'last_review', commit: 'commit', handover: 'handover', visual: 'visual',
 };
 
 // The delivery builtins that go the classic way on both engines (ADR 0006): commit, hand-over, push.

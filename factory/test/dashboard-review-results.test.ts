@@ -4,7 +4,10 @@
 // page of test/support/fake-dom.ts) groups them by step, the Task check as ticket-level, each
 // attempt with its iteration, status, findings by severity and measurements, folded by default and
 // hidden for a job without any; an e2e attempt's summary, screenshots (served as image/png),
-// exclusions and omissions, and their refusals. Script checks, not browser acceptance.
+// exclusions and omissions, and their refusals; the paired screenshots (SF-397) after the last
+// review, each case's Base, Change and Diff and the failed cases, a capture without pairs, their PNGs
+// served as image/png, the live refresh on their events and the current result's confirmation.
+// Script checks, not browser acceptance.
 import assert from 'node:assert/strict';
 import { mkdir, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -14,8 +17,9 @@ import type { JobStore } from '../src/jobs.js';
 import { Redactor } from '../src/redact.js';
 import { type E2eArtifacts, MAX_SCREENSHOT_BYTES, PNG_SIGNATURE } from '../src/e2e-artifacts.js';
 import { OutputTail, recordCommandResult, saveDashboardScreenshots } from '../src/result-evidence.js';
-import { recordCheckResult, writeResult } from '../src/review-result-store.js';
-import { type CommandOutcome, commandResult, metricsOf, type ReviewResult, verdictResult } from '../src/review-results.js';
+import { commandClassic, recordCheckResult, writeResult, writeResultAt } from '../src/review-result-store.js';
+import { type CommandOutcome, commandResult, metricsOf, type ResultEvidence, type ReviewResult, verdictResult, visualResult } from '../src/review-results.js';
+import type { VisualCase } from '../src/visual-result.js';
 import { fakeActions, fakeSetup, fetchRaw, openStream, served, servedDetail } from './support/dashboard-client.js';
 import { fixture, withDashboard } from './support/dashboard-state.js';
 import { type FakeElement, loadPage, type Page } from './support/fake-dom.js';
@@ -253,10 +257,11 @@ function detail(results?: unknown[]) {
   return servedDetail(results === undefined ? base : { ...base, review_results: results });
 }
 
-async function openJob(shown: ReturnType<typeof detail>): Promise<Page> {
+// The job page of the detail shown; remote: the page is on the remote port (api/jobs says so).
+async function openJob(shown: ReturnType<typeof detail> & { visual_confirmation?: unknown; confirm_actions?: string[] }, remote = false): Promise<Page> {
   const page = await loadPage(STATIC_DIR, (path) => {
     if (path === 'api/jobs') {
-      return { jobs: [shown.job] };
+      return { jobs: [shown.job], ...(remote ? { remote } : {}) };
     }
     return path === 'api/jobs/app/T-1' ? shown : undefined;
   });
@@ -265,7 +270,7 @@ async function openJob(shown: ReturnType<typeof detail>): Promise<Page> {
   await page.flush();
   const stream = page.streams.at(-1)!;
   stream.emit('open');
-  stream.emit('jobs', { jobs: [shown.job] });
+  stream.emit('jobs', { jobs: [shown.job], ...(remote ? { remote } : {}) });
   stream.emit('job', shown);
   await page.flush();
   return page;
@@ -466,4 +471,219 @@ test('the Dashboard screenshots group: after the command steps\' checks, each at
     ['#board [light]', href(1), '_blank'], ['#board [dark]', href(2), '_blank'], ['#fixture/SF-1/mr [light]', href(3), '_blank'], ['#fixture/SF-1/mr [dark]', href(4), '_blank'],
   ]);
   assert.equal(shot!.textContent.includes('Failed'), false);
+});
+
+// ---------- Paired screenshots (SF-397) ----------
+
+// A case's PNG path in a visual attempt's folder.
+const visualPath = (attempt: string, role: string, index: number): string => `evidence/visual/${attempt}/${role}-${index}.png`;
+const visualFile = (attempt: string, role: string, index: number): ResultEvidence => ({ kind: 'screenshot', path: visualPath(attempt, role, index), note: role, producer: 'visual', created_at: END });
+
+// The PNGs of a visual attempt of app/T-1, each its own bytes: case 1 differs (base, change, diff),
+// case 2 failed on the change with its failure PNG.
+const VISUAL_PNGS: ReadonlyArray<readonly [string, number, Buffer]> = [['base', 1, png(300, 0x11)], ['change', 1, png(301, 0x22)], ['diff', 1, png(302, 0x33)], ['failure', 2, png(200, 0x44)]];
+
+// A visual attempt of app/T-1 on iteration 1, published as the visual step publishes it: its PNGs in
+// evidence/visual/<attempt>/, then its result beside visual-1.json (writeResultAt).
+async function visualAttempt(jobs: JobStore, attempt: string): Promise<ReviewResult> {
+  const jobDir = jobs.dir('app', 'T-1');
+  await mkdir(join(jobDir, 'evidence', 'visual', attempt), { recursive: true });
+  for (const [role, index, bytes] of VISUAL_PNGS) {
+    await writeFile(join(jobDir, visualPath(attempt, role, index)), bytes);
+  }
+  const cases: VisualCase[] = [
+    { index: 1, id: 'board', label: 'Board', status: 'different', side: null, reason: null, files: { base: visualPath(attempt, 'base', 1), change: visualPath(attempt, 'change', 1), diff: visualPath(attempt, 'diff', 1) } },
+    { index: 2, id: 'goals', label: 'Goals', status: 'failed', side: 'change', reason: 'capture_failed', files: { failure: visualPath(attempt, 'failure', 2) } },
+  ];
+  const result = visualResult(1, 'needs_human', 'Visual capture is incomplete.', { target_commit: 'a'.repeat(40), change_tree: 'b'.repeat(40), profile_sha256: 'c'.repeat(64), cases },
+    { evidence: VISUAL_PNGS.map(([role, index]) => visualFile(attempt, role, index)), omissions: [] }, { startedAt: START, endedAt: END }, attempt);
+  await writeResultAt(commandClassic(jobDir, 'visual', 1), result);
+  return result;
+}
+
+test('the live updates: a visual capture, its unsaved evidence and its confirmation each send the open job page its detail; the capture\'s result carries its cases', async () => {
+  await withDashboard('dash-results-visual-live', fakeActions(), async (dashboard, { jobs }) => {
+    const followed = await openStream(new URL('api/stream?job=app/T-1', dashboard.url));
+    assert.equal('review_results' in (await followed.next('job')), false);
+    const visual = await visualAttempt(jobs, '20261211T120000000Z-00000041');
+    await jobs.appendEvent('app', 'T-1', { ts: END, iteration: 1, type: 'visual_capture', attempt: visual.attempt, status: 'needs_human', cases: 2, different: 1 });
+    const sent = await followed.next('job');
+    assert.deepEqual((sent.review_results as ReviewResult[]).map((each) => [each.step, each.attempt, each.status, each.visual?.cases?.map((entry) => [entry.label, entry.status])]), [
+      ['visual', visual.attempt, 'needs_human', [['Board', 'different'], ['Goals', 'failed']]],
+    ]);
+    await jobs.appendEvent('app', 'T-1', { ts: END, iteration: 1, type: 'visual_unsaved', attempt: '20261211T120500000Z-00000042' });
+    assert.equal(((await followed.next('job')).review_results as ReviewResult[]).length, 1);
+    await jobs.appendEvent('app', 'T-1', { ts: END, iteration: 1, type: 'visual_confirmed', sha256: 'd'.repeat(64), actor: 'dashboard', at: END });
+    assert.equal(((await followed.next('job')).review_results as ReviewResult[]).length, 1);
+    followed.close();
+  });
+});
+
+test('the evidence GET of a visual attempt: each PNG it lists as image/png, byte for byte; a file of its folder it does not list, another job\'s route, another step\'s folder, a linked file and a request without the token are an empty 404', async () => {
+  await withDashboard('dash-visual-evidence', fakeActions(), async (dashboard, { jobs }) => {
+    const visual = await visualAttempt(jobs, '20261211T120000000Z-00000043');
+    for (const [role, index, bytes] of VISUAL_PNGS) {
+      const image = await fetchRaw(evidenceUrl(dashboard.url, visual, visualPath(visual.attempt, role, index)));
+      assert.deepEqual([image.status, image.headers['content-type'], image.headers['x-content-type-options']], [200, 'image/png', 'nosniff'], role);
+      assert.deepEqual(image.raw, bytes, role);
+    }
+    const refusedWith = async (url: URL): Promise<void> => {
+      const reply = await fetchRaw(url);
+      assert.deepEqual([reply.status, reply.body], [404, ''], String(url));
+    };
+    const folder = join(jobs.dir('app', 'T-1'), 'evidence', 'visual', visual.attempt);
+    await writeFile(join(folder, 'base-2.png'), png(64));
+    await refusedWith(evidenceUrl(dashboard.url, visual, visualPath(visual.attempt, 'base', 2)));
+    await writeFile(join(folder, 'page.html'), '<p>private</p>');
+    await refusedWith(evidenceUrl(dashboard.url, visual, `evidence/visual/${visual.attempt}/page.html`));
+    await refusedWith(evidenceUrl(dashboard.url, visual, visual.evidence[0]!.path, 'T-0'));
+    await refusedWith(evidenceUrl(dashboard.url, visual, visual.evidence[0]!.path.replace('evidence/visual/', 'evidence/e2e/')));
+    await refusedWith(new URL(`/api/jobs/app/T-1/evidence?attempt=${visual.attempt}&path=${encodeURIComponent(visual.evidence[0]!.path)}`, dashboard.url));
+    await rm(join(folder, 'change-1.png'));
+    await symlink(join(folder, 'base-1.png'), join(folder, 'change-1.png'));
+    await refusedWith(evidenceUrl(dashboard.url, visual, visualPath(visual.attempt, 'change', 1)));
+  });
+});
+
+// A visual result row as the detail carries it, on the job's iteration 2 unless given.
+function visualRow(attempt: string, status: string, reason: string | null, cases: unknown[] | null, evidence: unknown[], iteration = 2) {
+  return { ...result('visual', attempt, iteration, status, []), reason, evidence, visual: { target_commit: 'a'.repeat(40), change_tree: 'b'.repeat(40), profile_sha256: 'c'.repeat(64), cases } };
+}
+// A case of a row: its PNGs those of its roles, at their canonical paths.
+function visualCase(attempt: string, index: number, label: string, status: string, roles: string[], failure: { side: string; reason: string } | null = null) {
+  return { index, id: `case-${index}`, label, status, side: failure?.side ?? null, reason: failure?.reason ?? null, files: Object.fromEntries(roles.map((role) => [role, visualPath(attempt, role, index)])) };
+}
+// The texts and link words of a visual attempt's case lines.
+const caseLines = (item: FakeElement) => item.querySelectorAll('.expected').filter((line) => line.dataset.case !== undefined)
+  .map((line) => [line.dataset.case, line.textContent, line.querySelectorAll('a').map((link) => link.textContent)]);
+
+const VISUAL = '20261211T120000000Z-00000051';
+const VISUAL_ROW = visualRow(VISUAL, 'needs_human', 'Visual capture is incomplete.', [
+  visualCase(VISUAL, 1, 'Board', 'different', ['base', 'change', 'diff']),
+  visualCase(VISUAL, 2, 'Goals', 'failed', ['failure'], { side: 'change', reason: 'capture_failed' }),
+  visualCase(VISUAL, 3, 'Job page', 'equal', ['base', 'change']),
+], [visualFile(VISUAL, 'base', 1), visualFile(VISUAL, 'change', 1), visualFile(VISUAL, 'diff', 1), visualFile(VISUAL, 'failure', 2), visualFile(VISUAL, 'base', 3), visualFile(VISUAL, 'change', 3)]);
+
+test('Paired screenshots: right after the last review, each case with pairs by its label (its id on hover) with Base, Change and Diff one click away, then the failed cases with their failure PNG', async () => {
+  const page = await openJob(detail([
+    result('tests', '20261211T110000000Z-00000050', 2, 'pass', []), VISUAL_ROW,
+    result('last_review', '20261211T103000000Z-00000052', 2, 'pass', [], { role: 'advisory' }),
+  ]));
+  const blocks = page.$('review-results-body').children as FakeElement[];
+  assert.deepEqual(blocks.map((block) => [block.dataset.step, block.querySelector('.bh')!.textContent]), [
+    ['last_review', 'Last review1 attempt'], ['visual', 'Paired screenshots1 attempt'], ['tests', 'Workspace tests1 attempt'],
+  ]);
+  const [item] = blocks[1]!.querySelector('ul.findings')!.children as FakeElement[];
+  assert.deepEqual([item!.querySelector('.verdict')!.textContent, item!.querySelector('.fid')!.textContent, item!.querySelector('.problem')!.textContent], ['needs you', 'iteration 2', 'Visual capture is incomplete.']);
+  assert.deepEqual(caseLines(item!), [
+    ['1', 'Board: differs · Base · Change · Diff', ['Base', 'Change', 'Diff']],
+    ['3', 'Job page: the same on both sides · Base · Change', ['Base', 'Change']],
+    ['2', 'Goals: failed on the change (its capture failed) · Failure', ['Failure']],
+  ]);
+  assert.equal(item!.textContent.includes('Failed cases:'), true);
+  // The case's id is behind its label's hover only; each PNG opens through the evidence GET.
+  // The fake page keeps a title as the plain property the page set.
+  const titleOf = (node: FakeElement): unknown => (node as unknown as { title?: unknown }).title;
+  const board = item!.querySelectorAll('.expected').find((line) => line.dataset.case === '1')!;
+  assert.equal(titleOf((board.children as FakeElement[])[0]!), 'case-1');
+  assert.equal(item!.textContent.includes('case-1'), false);
+  const href = (role: string, index: number): string => `api/jobs/app/T-1/evidence?attempt=${VISUAL}&path=${encodeURIComponent(visualPath(VISUAL, role, index))}`;
+  assert.deepEqual(item!.querySelectorAll('a').map((link) => [link.href, link.target, titleOf(link)]), [
+    [href('base', 1), '_blank', 'base'], [href('change', 1), '_blank', 'change'], [href('diff', 1), '_blank', 'diff'],
+    [href('base', 3), '_blank', 'base'], [href('change', 3), '_blank', 'change'], [href('failure', 2), '_blank', 'failure'],
+  ]);
+});
+
+test('Paired screenshots without pairs: the reason, or that none were captured, and what to do; a failure-only capture lists its failed cases; a case file the result does not list is named, never linked', async () => {
+  const lines = (item: FakeElement) => [item.querySelector('.problem')!.textContent, item.querySelectorAll('.expected').map((line) => line.textContent)];
+  const timedOut = await openJob(detail([visualRow('20261211T120000000Z-00000053', 'needs_human', 'Visual capture timed out.', null, [])]));
+  assert.deepEqual(lines((timedOut.$('review-results-body').querySelector('ul.findings')!.children as FakeElement[])[0]!), ['Visual capture timed out.', ['Restart after correcting the capture setup.']]);
+  const none = await openJob(detail([visualRow('20261211T120000000Z-00000054', 'needs_human', null, null, [])]));
+  assert.deepEqual(lines((none.$('review-results-body').querySelector('ul.findings')!.children as FakeElement[])[0]!), ['No pairs were captured.', ['Restart after correcting the capture setup.']]);
+  const only = '20261211T120000000Z-00000055';
+  const failures = await openJob(detail([visualRow(only, 'needs_human', 'Visual capture is incomplete.', [
+    visualCase(only, 1, 'Board', 'failed', ['failure'], { side: 'both', reason: 'setup_failed' }), visualCase(only, 2, '  ', 'failed', [], { side: 'base', reason: 'dimension_mismatch' }),
+  ], [visualFile(only, 'failure', 1)])]));
+  const item = (failures.$('review-results-body').querySelector('ul.findings')!.children as FakeElement[])[0]!;
+  assert.deepEqual(lines(item), ['Visual capture is incomplete.', [
+    'Restart after correcting the capture setup.', 'Failed cases:', 'Board: failed on both sides (its setup failed) · Failure', 'Case 2: failed on the target (the screenshots are not the same size)',
+  ]]);
+  // A stale reference: the case names a PNG the result's evidence does not list.
+  const stale = '20261211T120000000Z-00000056';
+  const page = await openJob(detail([visualRow(stale, 'pass', null, [visualCase(stale, 1, 'Board', 'equal', ['base', 'change'])], [visualFile(stale, 'base', 1)])]));
+  const shown = (page.$('review-results-body').querySelector('ul.findings')!.children as FakeElement[])[0]!;
+  assert.deepEqual(caseLines(shown), [['1', 'Board: the same on both sides · Base · Change (not listed)', ['Base']]]);
+  assert.equal(page.$('review-results').hasAttribute('open'), false);
+});
+
+test('Paired screenshots\' confirmation: Confirm screenshots on the current result with differences only, opening the section once; its click posts the result\'s SHA-256; then Confirmed with its time', async () => {
+  const sha256 = 'e'.repeat(64);
+  const older = visualRow('20261211T115000000Z-00000057', 'pass', null, [visualCase('20261211T115000000Z-00000057', 1, 'Board', 'different', ['base', 'change', 'diff'])],
+    [visualFile('20261211T115000000Z-00000057', 'base', 1), visualFile('20261211T115000000Z-00000057', 'change', 1), visualFile('20261211T115000000Z-00000057', 'diff', 1)]);
+  const open = { ...detail([older, VISUAL_ROW]), visual_confirmation: { sha256, confirmed: null } };
+  const page = await openJob(open);
+  const panel = section(page);
+  assert.deepEqual([panel.hasAttribute('open'), page.$('review-results-title').textContent], [true, 'Review results (2 attempts) · screenshots to confirm']);
+  const confirmations = () => page.$('review-results-body').querySelectorAll('.expected').filter((line) => line.dataset.confirmation !== undefined);
+  assert.deepEqual(confirmations().map((line) => [line.dataset.confirmation, line.closest('li')?.dataset.attempt ?? null]), [['open', VISUAL]]);
+  const go = confirmations()[0]!.querySelector('button')!;
+  assert.equal(go.textContent, 'Confirm screenshots');
+  // The user folds it: a redraw (a new attempt of another step) keeps the fold for the same result.
+  panel.open = false;
+  await emit(page, { ...detail([older, VISUAL_ROW, result('tests', '20261211T121000000Z-00000059', 2, 'pass', [])]), visual_confirmation: { sha256, confirmed: null } });
+  assert.deepEqual([section(page).hasAttribute('open'), page.$('review-results-title').textContent], [false, 'Review results (3 attempts) · screenshots to confirm']);
+  confirmations()[0]!.querySelector('button')!.click();
+  await page.flush();
+  const posted = page.requests.filter((request) => request.method === 'POST');
+  assert.deepEqual(posted.map((request) => [request.path, JSON.parse(request.body ?? '{}')]), [['api/jobs/app/T-1/screenshots-confirm', { sha256 }]]);
+  const pending = confirmations()[0]!.querySelector('button')!;
+  assert.deepEqual([pending.disabled, pending.textContent], [true, 'Confirming the screenshots…']);
+  posted[0]!.respond(200, { ok: true, result: { sha256, actor: 'dashboard', at: END } });
+  await page.flush();
+  assert.equal(page.$('action-status').textContent.includes('Screenshots confirmed'), true);
+  // The detail with the confirmation: Confirmed with its local time and who confirmed, no button.
+  await emit(page, { ...open, visual_confirmation: { sha256, confirmed: { at: END, actor: 'dashboard' } } });
+  assert.deepEqual(confirmations().map((line) => [line.dataset.confirmation, line.textContent, line.querySelector('button')]), [['confirmed', 'Confirmed 2026-12-11 12:16:30 (on the job page)', null]]);
+  assert.equal(page.$('review-results-title').textContent, 'Review results (2 attempts)');
+  await emit(page, { ...open, visual_confirmation: { sha256, confirmed: { at: END, actor: 'cli' } } });
+  assert.equal(confirmations()[0]!.textContent, 'Confirmed 2026-12-11 12:16:30 (from sf)');
+});
+
+test('Paired screenshots\' confirmation is left out without one in the detail, on a result of an earlier iteration and on a capture without differences', async () => {
+  const sha256 = 'f'.repeat(64);
+  const confirmations = (page: Page) => page.$('review-results-body').querySelectorAll('.expected').filter((line) => line.dataset.confirmation !== undefined);
+  assert.deepEqual(confirmations(await openJob({ ...detail([VISUAL_ROW]), visual_confirmation: null })), []);
+  assert.deepEqual(confirmations(await openJob(detail([VISUAL_ROW]))), []);
+  const earlier = { ...VISUAL_ROW, iteration: 1 };
+  assert.deepEqual(confirmations(await openJob({ ...detail([earlier]), visual_confirmation: { sha256, confirmed: null } })), []);
+  const equal = visualRow('20261211T120000000Z-00000058', 'pass', null, [visualCase('20261211T120000000Z-00000058', 1, 'Board', 'equal', ['base', 'change'])],
+    [visualFile('20261211T120000000Z-00000058', 'base', 1), visualFile('20261211T120000000Z-00000058', 'change', 1)]);
+  const page = await openJob({ ...detail([equal]), visual_confirmation: { sha256, confirmed: null } });
+  assert.deepEqual([confirmations(page), section(page).hasAttribute('open')], [[], false]);
+});
+
+test('Confirm screenshots from another device asks for the ticket first (it lets automatic landing merge the job), then posts the SHA-256 with the ticket; Cancel posts nothing and gives the button back', async () => {
+  const sha256 = 'a'.repeat(64);
+  const page = await openJob({ ...detail([VISUAL_ROW]), visual_confirmation: { sha256, confirmed: null }, confirm_actions: ['screenshots-confirm'] }, true);
+  const button = () => page.$('review-results-body').querySelectorAll('button').find((node) => node.textContent === 'Confirm screenshots' || node.textContent === 'Confirming the screenshots…')!;
+  const type = (value: string): void => {
+    const input = page.$('remote-confirm-input');
+    input.value = value;
+    input.dispatch('input');
+  };
+  button().click();
+  await page.flush();
+  assert.deepEqual([page.$('remote-confirm').hidden, page.$('remote-confirm-title').textContent, page.$('remote-confirm-text').textContent],
+    [false, 'Type T-1 to continue', 'Confirm screenshots from another device: it lets automatic landing merge this job.']);
+  page.$('remote-confirm-cancel').click();
+  await page.flush();
+  assert.deepEqual([page.requests.filter((request) => request.method === 'POST').length, button().textContent, button().disabled], [0, 'Confirm screenshots', false]);
+  button().click();
+  await page.flush();
+  type('T-10');
+  assert.equal(page.$('remote-confirm-ok').disabled, true);
+  type('T-1');
+  page.$('remote-confirm-ok').click();
+  await page.flush();
+  assert.deepEqual(page.requests.filter((request) => request.method === 'POST').map((request) => [request.path, JSON.parse(request.body ?? '{}')]), [['api/jobs/app/T-1/screenshots-confirm', { sha256, confirm: 'T-1' }]]);
 });

@@ -62,6 +62,7 @@ import { hookStopOf } from '../workflow-hook-checkpoint.js';
 import { publishHookStop } from './workflow-hook-holds.js';
 import { withJournal } from './continuation-journal.js';
 import type { LedgerEntry } from '../ledger.js';
+import { visualOutcome } from './workflow-visual.js';
 
 export const RECOVERY_INVALID = 'workflow_recovery_invalid';
 export const RECOVERY_INVALID_MESSAGE = 'Workflow recovery data is missing or invalid.';
@@ -167,6 +168,8 @@ export function sessionUsable(job: Pick<Job, 'session_id'>, reference: string | 
 export interface ReplayAdapters {
   resend?: Resend;
   replayPreparation?: (job: Job, captureSince?: string) => Promise<void>; // captureSince: the preparation's or the capture's attempt began then
+  // The paired screenshots or the evidence check after them: the MR draft validated again, the walk on from the cursor (MrPart.replayVisual).
+  replayVisual?: (job: Job) => Promise<void>;
   republishTurn?: (job: Job) => Promise<void>;
   // A check's Fix decision applied, its Fix turn never sent: the classic Tests or E2E Fix.
   replayCheckFix?: (job: Job) => Promise<void>;
@@ -181,8 +184,9 @@ export interface ReplayAdapters {
 // The steps whose recorded session the Implementer's turns resume.
 const IMPLEMENTER_SESSIONS: readonly string[] = ['implement', 'fix'];
 
-// The steps MR preparation goes on from, by their action's handler: a gate's in passing, the capture, the MR text outside mr_prep.
-const PASSING_HANDLERS: readonly string[] = ['last_review', 'evidence', 'dashboard_screenshots', 'mr_text'];
+// The steps MR preparation goes on from, by their action's handler: a gate's in passing, the capture, the MR text outside mr_prep,
+// the paired screenshots (replayed by replayVisual, as the evidence check after them).
+const PASSING_HANDLERS: readonly string[] = ['last_review', 'evidence', 'dashboard_screenshots', 'mr_text', 'visual'];
 
 
 // A declared Accept's authorization lives with the adapters (src/execution/workflow-dispatch-adapters.ts).
@@ -368,6 +372,14 @@ export class WorkflowRecovery implements WorkflowSide {
         }
       }
       await this.#adapters.replayPreparation(current, outcome.checkpoint.attempts[outcome.attempt]!.startedAt);
+    } else if (outcome.kind === 'running' && current.state === 'preparing_mr' && this.#adapters.replayVisual !== undefined && visualReplay(workflow, outcome.stepId)) {
+      // The paired screenshots (or the evidence check after them): a published capture is settled at its gate, never captured
+      // again; an interrupted one is replaced (no failure, no counter) and captured again; the MR draft is not written again.
+      if (stepHandler(workflow, outcome.stepId) === 'visual' && (await visualOutcome(this.#store.jobs, current, outcome.attempt)) === undefined) {
+        const interrupted = await recovery.store.interruptAttempt(outcome.attempt, {});
+        await recovery.store.beginAttempt(positionOf(interrupted), new Date(now).toISOString(), usageKeysOf(workflow, outcome.stepId));
+      }
+      await this.#adapters.replayVisual(current);
     } else if (outcome.kind === 'running' && current.state === 'preparing_mr' && PASSING_HANDLERS.includes(stepHandler(workflow, outcome.stepId) ?? '') && this.#adapters.replayPreparation !== undefined) {
       // A gate cut off in passing (the last review, the evidence check), or a runner that ended in the capture (its attempt's start given) or
       // the MR text turn: MR preparation goes on (settled checks skipped), and the next gate completes the step where it stands, no failure charged.
@@ -734,3 +746,10 @@ export function implementerStep(workflow: EffectiveWorkflow, stepId: string): bo
 
 // The pins to classic live in src/execution/workflow-pin.ts.
 export { pinClassic, pinDelivery };
+
+// Whether the cursor's step is replayed by replayVisual: the paired screenshots, or the evidence
+// check of a workflow that has them (its MR draft is written before them).
+function visualReplay(workflow: EffectiveWorkflow, stepId: string): boolean {
+  const handler = stepHandler(workflow, stepId);
+  return handler === 'visual' || (handler === 'evidence' && place(workflow.flow).some((placed) => stepHandler(workflow, placed.node.id) === 'visual'));
+}

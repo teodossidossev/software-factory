@@ -8,7 +8,10 @@
 //
 // The order of the rules:
 // 1. A result must belong to the position's step and attempt (else result_mismatch); a
-//    needs_human result stops (result_needs_human).
+//    needs_human result stops (result_needs_human), but at an advisory step: the paired
+//    screenshots (action handler visual with its frozen action setting on_unavailable: evidence),
+//    whose ordinary needs_human (no findings, outside a branch) advances to the next eligible node
+//    when that is the evidence check (a replay's too, as the same inputs give the same decision).
 // 2. A failure while the caller reports a provider limit waits until the reset; at or after it,
 //    the manual policy stops (manual_reset) and the auto policy asks for a new attempt of the same
 //    step, charging no counter. Provider limits come before the edges.
@@ -356,6 +359,19 @@ export class WorkflowRouter {
 
 // One sequential evaluation: the inputs, the conditions with the current result over the stored
 // one, and the router.
+// The action handler of a step node (undefined for a group or an unbound action).
+function handlerOf(workflow: EffectiveWorkflow, node: Node): string | undefined {
+  const actions = workflow.bindings.actions ?? {};
+  return isGroup(node) || !Object.hasOwn(actions, node.action) ? undefined : actions[node.action]!.handler;
+}
+
+// Whether a step is advisory (rule 1): the paired screenshots, bound to the visual handler with
+// the frozen action setting on_unavailable: evidence.
+function advisory(workflow: EffectiveWorkflow, node: Node): boolean {
+  const actions = workflow.bindings.actions ?? {};
+  return !isGroup(node) && handlerOf(workflow, node) === 'visual' && actions[node.action]!.settings?.on_unavailable === 'evidence';
+}
+
 class Evaluation {
   readonly #workflow: EffectiveWorkflow;
   readonly #position: WorkflowPosition;
@@ -401,7 +417,9 @@ class Evaluation {
       return router.stop({ code: 'result_mismatch' });
     }
     if (result.status === 'needs_human') {
-      return router.stop({ code: 'result_needs_human' });
+      // An advisory step (rule 1's exception) goes on to the evidence check after it instead.
+      const next = advisory(this.#workflow, here.node) && result.findings.length === 0 && this.#branch === undefined ? router.successor(here) : undefined;
+      return next !== undefined && handlerOf(this.#workflow, next) === 'evidence' ? router.arrive(next, { kind: 'sequential' }) : router.stop({ code: 'result_needs_human' });
     }
     if (result.status === SKIPPED) {
       // A step that never ran neither advances nor takes an edge.

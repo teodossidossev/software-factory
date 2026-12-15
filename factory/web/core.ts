@@ -48,7 +48,7 @@ const ACTION_LABELS: Readonly<Record<string, string>> = {
   approve: 'Approve', abort: 'Abort', say: 'Send', quickfix: 'Quick fix', review: 'Retry review', retry: 'Retry', accept: 'Accept and prepare MR', settle: 'Settle', archive: 'Archive',
   'mr-create': 'Create merge request', 'mr-merge': 'Merge', 'mr-status': 'Refresh MR status', pause: 'Pause', resume: 'Resume', restart: 'Restart',
   handover: 'Hand over to my checkout', takeback: 'Take it back', 'handed-done': 'I opened the MR myself',
-  'merged-archive': 'Merged — archive',
+  'merged-archive': 'Merged — archive', 'screenshots-confirm': 'Confirm screenshots',
   'review-mr': 'Review the MR and push',
 };
 const PENDING_REASONS: Readonly<Record<string, string>> = {
@@ -71,6 +71,7 @@ const PENDING_REASONS: Readonly<Record<string, string>> = {
   takeback: 'Take it back was requested; waiting for its outcome.',
   'handed-done': 'origin is being asked for your push.',
   'merged-archive': 'marking it merged and archiving; waiting for its outcome.',
+  'screenshots-confirm': 'a confirmation was requested; waiting for its outcome.',
 };
 const PENDING_TEXT: Readonly<Record<string, string>> = {
   accept: 'Accepting over the gate…',
@@ -92,6 +93,7 @@ const PENDING_TEXT: Readonly<Record<string, string>> = {
   takeback: 'Taking the branch back from your checkout…',
   'handed-done': 'Asking origin for your push…',
   'merged-archive': 'Marking it merged and archiving…',
+  'screenshots-confirm': 'Confirming the screenshots…',
 };
 // The actions whose button confirms in place, with its title: the first click arms it (state.armed),
 // a second click runs it; ARM_MS after the first click it is disarmed. No browser confirm().

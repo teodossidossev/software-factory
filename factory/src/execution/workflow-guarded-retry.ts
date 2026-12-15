@@ -36,6 +36,8 @@ export { atGuardedStop };
 // again, fresh (none: its unsettled checks run as they are).
 export interface GuardedRetryPorts extends WorkflowPorts {
   replay(job: Job, check: CommandHandler | undefined): Promise<void>;
+  // The paired screenshots captured again at the cursor's fresh attempt (MrPart.replayVisual); absent: no visual Retry.
+  visual?(job: Job): Promise<void>;
   // The hand-over of a prepared job again (a refused hand-over's Retry), its state after it.
   handover(job: Job): Promise<Prepared>;
 }
@@ -117,6 +119,16 @@ export async function guardedRetry(ports: GuardedRetryPorts, job: Job, prepare: 
     }
     checkGuardedRetry(job, builtin.handler === 'handover');
     return retryBuiltin(ports, job, store, owned ? checkpoint : undefined, workflow, builtin, prepare);
+  }
+  // The paired screenshots' typed stop: exactly the cursor's visual attempt, never completed, replaced once and captured again.
+  const visual = owned && ports.visual !== undefined ? heldPosition(checkpoint!, workflow, 'visual') : undefined;
+  if (visual !== undefined && visual.attempt !== null) {
+    await freshAttempt(store, checkpoint, workflow, visual);
+    // from: needs_human (checkGuardedRetry)
+    const next = await ports.store.transition(job, 'preparing_mr', 'prepare_mr', undefined, undefined, { by: { command: 'retry', actor: 'unknown' } });
+    await ports.visual!(next);
+    const now = await ports.store.job(job.workspace, job.ticket);
+    return { state: now.state, iteration: now.iteration, branch: now.branch };
   }
   const check = await heldCheck(ports, job);
   const held = !owned || check === undefined ? undefined : heldPosition(checkpoint!, workflow, check);

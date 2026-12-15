@@ -2317,7 +2317,8 @@ test('dashboard (SF-126): the remote cookie is __Host- and Secure; api/jobs says
     // confirm routes of POST_ROUTES, on both ports alike.
     const confirmActions = (Object.keys(POST_ROUTES) as RouteName[]).filter((name) => POST_ROUTES[name].confirm === true);
     // SF-443: the four that can write to the Git host; Archive and Merged — archive are not among them.
-    const hostActions = ['approve', 'retry', 'mr-create', 'mr-merge'];
+    // The screenshots' confirmation lets automatic landing merge the job: it asks too.
+    const hostActions = ['approve', 'retry', 'mr-create', 'mr-merge', 'screenshots-confirm'];
     assert.deepEqual(confirmActions, hostActions);
     assert.deepEqual(JSON.parse((await fetchRaw(new URL('api/jobs/app/T-1', remote), { host: 'pc.tail1234.ts.net', headers: LOGIN })).body).confirm_actions, hostActions);
     assert.deepEqual(JSON.parse((await fetchRaw(new URL('api/jobs/app/T-1', base))).body).confirm_actions, hostActions);
@@ -2524,7 +2525,7 @@ test('dashboard (SF-040): no reviewer or subscription in the data; the subscript
   await withDashboard('dash-no-reviewer', fakeActions(), async (dashboard) => {
     const base = dashboard.url;
     const detail = JSON.parse((await fetchRaw(new URL('api/jobs/app/T-1', base))).body);
-    assert.deepEqual(Object.keys(detail).sort(), ['confirm_actions', 'delivery', 'explanation', 'gate', 'history', 'iterations', 'job', 'last_review', 'lead', 'ledger', 'mr', 'mr_title', 'settle_ids', 'steps_facts', 'stop_findings']);
+    assert.deepEqual(Object.keys(detail).sort(), ['confirm_actions', 'delivery', 'explanation', 'gate', 'history', 'iterations', 'job', 'last_review', 'lead', 'ledger', 'mr', 'mr_title', 'settle_ids', 'steps_facts', 'stop_findings', 'visual_confirmation']);
     assert.equal(detail.last_review, null);
     const { jobs: all } = JSON.parse((await fetchRaw(new URL('api/jobs', base))).body);
     assert.ok(all.every((job: Record<string, unknown>) => !('reviewer' in job)));

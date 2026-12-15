@@ -45,8 +45,11 @@ import { readyStep } from '../src/execution/workflow-dispatch-adapters.js';
 import { messageText, mrMessage } from '../src/mr.js';
 import { stateNotifier } from '../src/notify.js';
 import { OutputTail } from '../src/result-evidence.js';
-import { readCommandAttempt, resultPath, writeResult } from '../src/review-result-store.js';
-import type { ResultFinding, ReviewResult } from '../src/review-results.js';
+import { commandClassic, readCommandAttempt, resultPath, writeResult, writeResultAt } from '../src/review-result-store.js';
+import { type ResultEvidence, type ResultFinding, type ReviewResult, visualResult } from '../src/review-results.js';
+import { CASE_ROLES, VISUAL_REASONS, type VisualCase, type VisualCaseStatus, visualEvidence, visualFolder } from '../src/visual-result.js';
+import { confirmScreenshots } from '../src/execution/visual-confirm.js';
+import { createHash } from 'node:crypto';
 import { runnerLauncher } from '../src/runner.js';
 import { Setup } from '../src/setup.js';
 import { Stats } from '../src/stats.js';
@@ -525,6 +528,74 @@ test('landingEligibility: each exclusion in the user\'s words (the landing id wh
   await new AutoLand(r.ports(unmerged)).pass();
   assert.deepEqual((await events(r.jobs)).filter((event) => event.type === 'landing_exclusion' || event.type === 'auto_land'), []);
   assert.deepEqual(r.notes, []);
+});
+
+// SF-397: a visual result of the job's iteration at attempt with cases of the statuses given (no PNG
+// is needed to read it back); the SHA-256 of its bytes.
+async function putVisual(jobs: JobStore, job: Job, attempt: string, statuses: readonly VisualCaseStatus[]): Promise<string> {
+  const cases: VisualCase[] = statuses.map((status, position) => ({
+    index: position + 1, id: `case-${position + 1}`, label: `Case ${position + 1}`, status, side: status === 'failed' ? 'change' : null, reason: status === 'failed' ? 'timeout' : null,
+    files: Object.fromEntries((status === 'failed' ? [] : CASE_ROLES[status]).map((role) => [role, `${visualFolder(attempt)}${visualEvidence(role, position + 1)}`])),
+  }));
+  const evidence: ResultEvidence[] = cases.flatMap((entry) => Object.entries(entry.files).map(([note, path]) => ({ kind: 'screenshot' as const, path, note, producer: 'visual', created_at: T0 })));
+  const status = statuses.includes('failed') ? 'needs_human' : 'pass';
+  const result = visualResult(job.iteration, status, status === 'pass' ? null : VISUAL_REASONS.incomplete, { target_commit: null, change_tree: null, profile_sha256: null, cases },
+    { evidence, omissions: [] }, { startedAt: T0, endedAt: T0 }, attempt);
+  const path = await writeResultAt(commandClassic(jobs.dir(job.workspace, job.ticket), 'visual', job.iteration), result);
+  return createHash('sha256').update(await readFile(path)).digest('hex');
+}
+
+test('SF-397: paired screenshots with differences keep a workflow job from landing until the user confirms the current result (right before the evidence proof); equal or failed captures, none and a classic run are unaffected; an unreadable one is missing proof', async () => {
+  const r = await rig();
+  const ports = { ...r.ports(), evidence: async (): Promise<string | undefined> => undefined };
+  const id = landingId({ workspace: WS, ticket: 'SF-1', created_at: T0, iteration: 1, sha: SHA });
+  const job = jobOf({ engine: 'workflow' });
+  const locks = { locked: <T>(work: () => Promise<T>): Promise<T> => work() };
+  const reset = async (current: Job = job): Promise<void> => {
+    await rm(r.jobs.dir(WS, 'SF-1'), { recursive: true, force: true });
+    await putTask(r.state, 'SF-1');
+    await putJob(r.jobs, current, READY);
+  };
+  const answer = (over: Partial<typeof ports> = {}, current: Job = job): Promise<unknown> => landingEligibility({ ...ports, ...over }, current, r.workspace);
+  const eligible = { kind: 'eligible', id, sha: SHA, readyAt: '2026-12-13T09:30:00.000Z' };
+  const unconfirmed = { kind: 'excluded', id, reason: 'The screenshots differ: confirm them on the job page.' };
+  // None, equal only, failed only: no word of the screenshots.
+  await reset();
+  assert.deepEqual(await answer(), eligible);
+  await putVisual(r.jobs, job, '20261213T091000000Z-00000001', ['equal', 'equal']);
+  assert.deepEqual(await answer(), eligible);
+  await putVisual(r.jobs, job, '20261213T091100000Z-00000002', ['failed', 'failed']);
+  assert.deepEqual(await answer(), eligible);
+  // Unconfirmed differences: excluded, before the evidence proof (whose own reason would come next); a dependency's wait comes first.
+  const first = await putVisual(r.jobs, job, '20261213T091200000Z-00000003', ['equal', 'different']);
+  assert.deepEqual(await answer(), unconfirmed);
+  assert.equal(EXCLUSIONS.screenshots, unconfirmed.reason);
+  assert.deepEqual(await answer({ evidence: async () => 'the test command was not proved' }), unconfirmed);
+  await putTask(r.state, 'SF-1', 'lands_after: [SF-9]\n');
+  assert.deepEqual(await answer({ dependencyStates: async (refs) => refs.map((ref) => ({ ...ref, state: 'pushed' as const })) }), { kind: 'excluded', id, reason: EXCLUSIONS.landsAfter });
+  await putTask(r.state, 'SF-1');
+  // A classic run is unaffected by the same file.
+  assert.deepEqual(await answer({}, jobOf()), eligible);
+  // The confirmation of the current result lands it.
+  await confirmScreenshots({ store: { jobs: r.jobs }, locks }, WS, 'SF-1', first, 'dashboard');
+  assert.deepEqual(await answer(), eligible);
+  // A later capture with differences beside failed cases is unconfirmed: the older confirmation does not stand for it.
+  const partial = await putVisual(r.jobs, job, '20261213T091300000Z-00000004', ['different', 'failed']);
+  assert.deepEqual(await answer(), unconfirmed);
+  await confirmScreenshots({ store: { jobs: r.jobs }, locks }, WS, 'SF-1', partial, 'cli');
+  assert.deepEqual(await answer(), eligible);
+  // A newest result that cannot be read is missing proof.
+  await writeFile(resultPath(commandClassic(r.jobs.dir(WS, 'SF-1'), 'visual', 1), '20261213T091400000Z-00000005'), 'not json\n');
+  assert.deepEqual(await answer(), { kind: 'excluded', id, reason: proofExclusion('readable screenshot evidence'), missing: 'readable screenshot evidence' });
+  // A pass records the exclusion and lands nothing; once confirmed it lands.
+  await reset();
+  const shown = await putVisual(r.jobs, job, '20261213T091500000Z-00000006', ['different']);
+  await new Evidenced(r.ports()).pass();
+  assert.deepEqual(r.calls, []);
+  assert.deepEqual((await events(r.jobs)).filter((event) => event.type === 'landing_exclusion').map((event) => event.detail), [EXCLUSIONS.screenshots]);
+  await confirmScreenshots({ store: { jobs: r.jobs }, locks }, WS, 'SF-1', shown, 'dashboard');
+  await new Evidenced(r.ports()).pass();
+  assert.deepEqual(r.calls, [`create ${id.slice(0, 8)}`, `merge ${SHA.slice(0, 8)}`, 'mark', 'archive']);
 });
 
 test('exclusions: recorded once per run, iteration, landing id and reason (scrubbed), never notified; a new reason or iteration is recorded again; a job changed under the lock records nothing; continues stays a notified refusal', async () => {

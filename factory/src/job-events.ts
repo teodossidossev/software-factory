@@ -126,6 +126,11 @@ export type EventRecord = { ts: string; iteration: number; continuation?: string
   | import('./e2e-command.js').E2eEvent // the e2e step's: waiting for the host-wide lock, the run started, how it ended or its Accept
   // MR preparation's dashboard capture published its screenshots (src/execution/dashboard-screenshots-step.ts): the attempt's id and how many.
   | { type: 'dashboard_screenshots'; attempt: string; shots: number }
+  // The paired screenshots (src/execution/workflow-visual.ts): an attempt's capture published (its checkpoint attempt, its status, how many
+  // cases, how many differ); unsaved: neither its evidence nor its result file could be saved, the notice written once per attempt.
+  | { type: 'visual_capture'; attempt: string; status: 'pass' | 'needs_human'; cases: number; different: number } | { type: 'visual_unsaved'; attempt: string }
+  // The user confirmed the current paired screenshots' differences (src/execution/visual-confirm.ts): the SHA-256 of the result's staged ref, who and when.
+  | { type: 'visual_confirmed'; sha256: string; actor: 'cli' | 'dashboard'; at: string }
   // skills: what a job uses, once at its start (src/skills.ts); skill_missing: the Implementer's session listed no such skill (its slash command reached the model as plain text).
   | import('./skills.js').SkillsEvent | { type: 'skill_missing'; skill: string }
   | import('./quick-fix.js').QuickFixEvent // a quick fix asked, then quick (no review) or full (the review round)

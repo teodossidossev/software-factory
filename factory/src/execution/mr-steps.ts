@@ -3,9 +3,11 @@
 // host and the Merge request screen (the MR text, the branch and the base the user edits); its test
 // and e2e steps are TestStep (src/execution/test-step.ts) and E2eStep (src/execution/e2e-step.ts).
 import { createReadStream } from 'node:fs';
-import { type FileHandle, realpath } from 'node:fs/promises';
+import type { FileHandle } from 'node:fs/promises';
 import { createInterface } from 'node:readline';
-import { resolve as resolvePath } from 'node:path';
+import { hhmm, samePath } from './mr-step-helpers.js';
+import { VisualStep } from './workflow-visual.js';
+import type { GateAnswer } from './workflow-dispatch-steps.js';
 import { MOVE_STATES, notMerged, notMoved, sitsOnPart } from '../builds-on.js';
 import { FactoryError } from '../errors.js';
 import { type Forge, type ForgeKind, forgeFor } from '../forge.js';
@@ -73,21 +75,6 @@ const FIELD_FIXED = {
   handed_over: 'The branch is in your checkout.',
 } as const;
 
-// "10:05" of a timestamp, in the local time of sf serve.
-function hhmm(ts: string): string {
-  const date = new Date(ts);
-  return `${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}`;
-}
-
-// Whether two paths name the same directory (a worktree Git lists, the job's), symlinks resolved.
-async function samePath(a: string, b: string | null): Promise<boolean> {
-  if (b === null) {
-    return false;
-  }
-  const real = (path: string): Promise<string> => realpath(path).catch(() => resolvePath(path));
-  return (await real(a)) === (await real(b));
-}
-
 // What became of the pushed branch on the host after sf mr merge: reason only with kept.
 export interface RemoteBranch { name: string; outcome: 'deleted' | 'gone' | 'kept'; reason?: string }
 
@@ -119,6 +106,8 @@ export class MrPart {
   readonly #screens: DashboardScreenshotsStep;
   // MR preparation's MR text step (src/execution/mr-text-step.ts): its turn, its draft, its attempts.
   readonly #mrText: MrTextStep;
+  // The paired screenshots after the last review (src/execution/workflow-visual.ts).
+  readonly #visual: VisualStep;
 
   constructor(store: JobStorePort, locks: LockPort, sessions: LivePort, runner: RunnerPort, notice: NoticePort, settings: SettingsPort, stop: StopPort, peers: MrPeers) {
     this.#store = store;
@@ -134,6 +123,7 @@ export class MrPart {
     this.#e2e = new E2eStep({ store, locks, sessions, runner, settings, stop, fix: (current, content, options, note) => this.#peers.turns.fix(current, content, options, note) });
     this.#mrText = new MrTextStep({ store, sessions, settings, session: (job, workspace) => this.#peers.turns.session(job, workspace) });
     this.#screens = new DashboardScreenshotsStep({ store, locks, sessions, runner, settings, stop });
+    this.#visual = new VisualStep({ store, locks, sessions, runner, settings, stop });
   }
 
   // The end of a turn of MR preparation (mark_clean). After the MR text turn: validate the text,
@@ -141,8 +131,8 @@ export class MrPart {
   // in progress for one conflict turn, whose end comes back here (conflictIdle). Ready: record
   // the branch tip, remove the worktree and hand the job to the user. A worktree that no longer
   // matches the reviewed iteration's commit_tree is not committed and goes back to review, or,
-  // the second time in a row, stops the job for the user.
-  async mrIdle(job: Job, live: Live, outcome: IdleOutcome): Promise<void> {
+  // the second time in a row, stops the job for the user. visual: the paired screenshots' gate let the job go on (VisualStep): the draft validated again, then its commit.
+  async mrIdle(job: Job, live: Live, outcome: IdleOutcome, visual?: GateAnswer): Promise<void> {
     const cwd = live.cwd;
     // The job as last written: with mr_conflict_turn once the conflict turn is under way; used: the session's workspace with what the checks below read from the registry now, for a stop's decision row.
     let current = job, used: Workspace = { ...live.workspace };
@@ -209,7 +199,10 @@ export class MrPart {
       const targetCommit = job.target_commit!;
       const reviewedTree = (await this.#store.jobs.readMeta(job.workspace, job.ticket, job.iteration)).commit_tree;
       // A workflow job's gate: the MR text settled, the last review and the quality floor checked, the commit's attempt begun. At an eligible last review not run yet (wait) the review starts and MR preparation waits for its end (mrIdle again); one that cannot start is a stop.
-      const gated = await this.#settings.steps?.gate(job, 'mr_text', { status: 'pass' }, { expect: ['commit'] });
+      const gated = visual ?? (await this.#settings.steps?.gate(job, 'mr_text', { status: 'pass' }, { expect: ['commit'] }));
+      if (gated?.go === false && gated.wait === 'visual') { // the paired screenshots' attempt begun: captured outside the lock, then the visual gate and this delivery
+        return this.#visual.start(gated.job, live.workspace, gated.attempt!, (held, answer) => this.mrIdle(held, live, outcome, answer));
+      }
       if (gated?.go === false) {
         await (gated.wait !== 'last_review' ? this.#mrText.settle(job, HUMAN_STOP) : (await this.#peers.reviews.holdsMr?.(gated.job, (held) => this.mrIdle(held, live, outcome), true, gated.attempt?.startedAt ?? '')) ? undefined : needsHuman('mr_failed', `The last review of iteration ${job.iteration} could not start (a job without pinned skills needs last_review_skill in workspaces.json). Retry prepares the MR again.`));
         return;
@@ -405,7 +398,7 @@ export class MrPart {
       const job = await this.#store.job(workspaceName, ticket);
       // At a guarded workflow stop, the guarded Retry (workflow-guarded-retry.ts) with its own checks, before any classic one:
       // the held check again, fresh, in a new attempt; MR preparation again for a builtin's, its accepted paths read then.
-      if (atGuardedStop(job)) return guardedRetry({ ...this.#workflowPorts(), replay: (next, check) => this.replayPreparation(next, undefined, check), handover: (held) => this.#handOverAgain(held) }, job, async () => this.prepareMr(job, await this.#retryAccepted(job), { retry: true }));
+      if (atGuardedStop(job)) return guardedRetry({ ...this.#workflowPorts(), replay: (next, check) => this.replayPreparation(next, undefined, check), visual: (next) => this.replayVisual(next), handover: (held) => this.#handOverAgain(held) }, job, async () => this.prepareMr(job, await this.#retryAccepted(job), { retry: true }));
       this.checkRetryMr(job);
       if (!(await exists(job.worktree!))) {
         throw new FactoryError('invalid_state', `sf retry needs the job's worktree; the job is ${job.state} (${job.error!.code}) and its worktree ${job.worktree} is missing.`);
@@ -637,6 +630,16 @@ export class MrPart {
     await continueCommandChecks(this.#tests, this.#e2e, job, workspace, workspace, {
       attempts: job.mr_attempts, passed: (current, at) => this.#screens.continue(current, at, reuse, (shown, from) => this.#mrText.launch(shown, from, turn)), ...(retried !== undefined ? { retried } : {}),
     });
+  }
+
+  // The replay at the paired screenshots or the evidence check after them (a workflow job's pickup, a visual Retry): the MR
+  // draft the turn left validated again without another MR text turn, and the walk goes on from the cursor (mrIdle's gate: a
+  // published capture settled, else captured). The outcome stands for the turn that wrote the draft. Only under the lock, in the runner.
+  async replayVisual(job: Job): Promise<void> {
+    this.#peers.turns.session(job, await this.#settings.resolve(job.workspace));
+    const live = this.#sessions.live.get(`${job.workspace}/${job.ticket}`)!;
+    live.mr ??= { targetRef: targetBranch(job) };
+    await this.mrIdle(job, live, { ok: true, sessionId: job.session_id ?? '', text: '', denials: [], startedAt: now(), result: {} as Extract<IdleOutcome, { ok: true }>['result'] });
   }
 
   // The hand-over of a prepared job: a workflow claim's runs as its guarded builtin (runLiveBuiltin). A refusal is the

@@ -7,7 +7,9 @@
 // measurements; a command step's with its duration, reason, omitted files and a link to each kept
 // file (output log; an e2e attempt's summary and failed-spec screenshots; the dashboard capture's
 // screenshots, under "Dashboard screenshots", each by its page and theme), and an e2e attempt's
-// excluded known failures. Hidden while the job has none; drawn again
+// excluded known failures; the paired screenshots under "Paired screenshots": each case's Base,
+// Change and Diff, the failed cases, and the current result's Confirm screenshots or when it was
+// confirmed. Hidden while the job has none; drawn again
 // only when what it shows changed. Also the Merge request screen's ready-to-test card, which
 // renderMrChecks puts first in its side panel (readyToTestCards). Also the words of who made a Task
 // check's primary check and what it spent, for the ticket page's Plan check card and the job's Task
@@ -35,14 +37,15 @@ type ReviewResultRow = NonNullable<JobDetail['review_results']>[number];
 type ReviewResultFindingRow = ReviewResultRow['findings'][number];
 type ReviewResultMetricsRow = NonNullable<ReviewResultRow['metrics']['codex']>;
 
-// The steps in the pipeline's order, with their headings.
+// The steps in the pipeline's order, with their headings (the paired screenshots right after the
+// last review, as the workflow runs them).
 const RR_STEPS: ReadonlyArray<readonly [ReviewResultRow['step'], string]> = [
   ['task_check', 'Task check (ticket-level)'], ['claude_review', 'Claude review'], ['codex_gate', 'Codex gate'], ['simplify', 'Simplification pass'], ['last_review', 'Last review'],
-  ['tests', 'Workspace tests'], ['e2e', 'E2E specs'], ['dashboard_screenshots', 'Dashboard screenshots'], ['merge_check', 'Merge check'],
+  ['visual', 'Paired screenshots'], ['tests', 'Workspace tests'], ['e2e', 'E2E specs'], ['dashboard_screenshots', 'Dashboard screenshots'], ['merge_check', 'Merge check'],
 ];
 // The steps that run a command: their attempts show a reason and their files, no findings (the
-// dashboard's capture: its screenshots).
-const RR_COMMAND_STEPS: ReadonlySet<ReviewResultRow['step']> = new Set(['tests', 'e2e', 'dashboard_screenshots', 'merge_check']);
+// dashboard's capture: its screenshots; the paired screenshots: their cases, rrVisualFacts).
+const RR_COMMAND_STEPS: ReadonlySet<ReviewResultRow['step']> = new Set(['tests', 'e2e', 'dashboard_screenshots', 'merge_check', 'visual']);
 // The severities in their fixed order.
 const RR_SEVERITIES: ReadonlyArray<ReviewResultFindingRow['severity']> = ['blocker', 'major', 'nit', 'advice'];
 // Each status's words and its verdict chip's class.
@@ -151,6 +154,129 @@ function rrEvidenceLine(result: ReviewResultRow, file: ReviewResultRow['evidence
   return line;
 }
 
+// ---------- Paired screenshots (the visual step) ----------
+
+type VisualCaseRow = NonNullable<VisualFactsRow['cases']>[number];
+type VisualRoleRow = keyof VisualCaseRow['files'];
+
+// A case's PNGs in the order they are shown, each with its words.
+const RR_VISUAL_ROLES: ReadonlyArray<readonly [VisualRoleRow, string]> = [['base', 'Base'], ['change', 'Change'], ['diff', 'Diff'], ['failure', 'Failure']];
+// Where a failed case failed, and why, in words.
+const RR_VISUAL_SIDES: Readonly<Record<NonNullable<VisualCaseRow['side']>, string>> = { base: 'on the target', change: 'on the change', both: 'on both sides' };
+const RR_VISUAL_FAILURES: Readonly<Record<NonNullable<VisualCaseRow['reason']>, string>> = {
+  setup_failed: 'its setup failed', capture_failed: 'its capture failed', timeout: 'it timed out', artifact_invalid: 'a screenshot was not a valid PNG',
+  dimension_mismatch: 'the screenshots are not the same size',
+};
+// What the job page says once a confirmation was answered (the action's own outcome text is the
+// generic one of job-page.js's describeOutcome).
+const RR_CONFIRMED_TEXT = 'Screenshots confirmed: automatic landing may merge this job once nothing else holds it.';
+
+// The paired screenshots still to confirm that the section was opened for, as "<job> <sha256>":
+// it opens once for each such result, then keeps the user's fold.
+const rrOpenedFor = new Set<string>();
+
+// How a case ended, in words: the same on both sides, different, or where and why it failed.
+function rrCaseWords(entry: VisualCaseRow): string {
+  if (entry.status === 'equal') {
+    return 'the same on both sides';
+  }
+  if (entry.status === 'different') {
+    return 'differs';
+  }
+  return `failed ${entry.side === null ? '' : `${RR_VISUAL_SIDES[entry.side]} `}(${entry.reason === null ? 'no reason given' : RR_VISUAL_FAILURES[entry.reason]})`;
+}
+
+// One case on a line of its own: its label (its id on hover only), how it ended, then each of its
+// PNGs one click away (rrEvidenceLink, through the authenticated evidence GET), in the order Base,
+// Change, Diff, Failure; a file the result does not list is named as not listed, never linked.
+function rrVisualCase(result: ReviewResultRow, entry: VisualCaseRow): HTMLElement {
+  const line = el('div', 'expected');
+  line.dataset.case = String(entry.index);
+  const name = el('span', '', entry.label.trim() === '' ? `Case ${entry.index}` : entry.label);
+  name.title = entry.id;
+  line.append(name, el('span', 'muted', `: ${rrCaseWords(entry)}`));
+  for (const [role, words] of RR_VISUAL_ROLES) {
+    const path = entry.files[role];
+    if (path === undefined) {
+      continue;
+    }
+    const file = result.evidence.find((each) => each.path === path);
+    line.append(el('span', 'muted', ' · '), file === undefined ? el('span', 'muted', `${words} (not listed)`) : rrEvidenceLink(result, file, words));
+  }
+  return line;
+}
+
+// The shown job's current paired screenshots awaiting or holding a confirmation: the detail's
+// visual_confirmation, when result is the latest visual attempt of the job's iteration and has a case
+// whose sides differ; undefined otherwise (an older attempt, another iteration, no differences).
+function rrConfirmationOf(result: ReviewResultRow): NonNullable<JobDetail['visual_confirmation']> | undefined {
+  const detail = shownDetail();
+  const confirmation = detail?.visual_confirmation;
+  if (detail === null || confirmation === null || confirmation === undefined || !(result.visual?.cases ?? []).some((entry) => entry.status === 'different')) {
+    return undefined;
+  }
+  const current = reviewResultsShown().filter((each) => each.step === 'visual' && each.iteration === detail.job.iteration).at(-1);
+  return current?.attempt === result.attempt ? confirmation : undefined;
+}
+
+// The confirmation line of the current paired screenshots: "Confirmed" with its local time and who
+// confirmed; else why it is asked and Confirm screenshots, which posts the result's SHA-256
+// (job-page.js run: from another device it asks for the ticket first), its words while it is out.
+function rrConfirmation(confirmation: NonNullable<JobDetail['visual_confirmation']>): HTMLElement {
+  const line = el('div', 'expected');
+  line.dataset.confirmation = confirmation.confirmed === null ? 'open' : 'confirmed';
+  if (confirmation.confirmed !== null) {
+    line.append(el('span', 'verdict clean', 'Confirmed'), el('span', 'muted', ' '), timeEl(confirmation.confirmed.at),
+      el('span', 'muted', confirmation.confirmed.actor === 'cli' ? ' (from sf)' : ' (on the job page)'));
+    return line;
+  }
+  const action = 'screenshots-confirm';
+  const detail = shownDetail()!;
+  const key = keyOf(detail.job);
+  const pending = state.pending.has(pendingId(action, key));
+  const go = el('button', 'btn btn-sm btn-primary', pending ? PENDING_TEXT[action] ?? '' : ACTION_LABELS[action] ?? '');
+  go.type = 'button';
+  go.disabled = pending;
+  go.addEventListener('click', () => {
+    go.disabled = true;
+    go.textContent = PENDING_TEXT[action] ?? '';
+    void run(action, key, { sha256: confirmation.sha256 }).finally(() => {
+      if (state.outcomes.get(key)?.level === 'ok') {
+        setOutcome(key, { level: 'ok', text: RR_CONFIRMED_TEXT });
+      }
+      rrDrawn = '';
+      renderReviewResults();
+    });
+  });
+  line.append(el('span', 'muted', 'The screenshots differ: judge them against the Task\'s [visual] criteria. Automatic landing waits until you confirm them. '), go);
+  return line;
+}
+
+// A visual attempt after its duration: its reason (a capture with no pair: the reason, or that none
+// was captured, and what to do), each omitted file with why, its cases with pairs in their order,
+// then its failed ones under Failed cases, and the confirmation of the current result's differences.
+function rrVisualFacts(node: HTMLElement, result: ReviewResultRow): void {
+  const cases = result.visual?.cases ?? [];
+  const paired = cases.filter((entry) => entry.status !== 'failed');
+  const failed = cases.filter((entry) => entry.status === 'failed');
+  if (paired.length === 0) {
+    node.append(el('div', 'problem', result.reason ?? 'No pairs were captured.'), el('div', 'expected', 'Restart after correcting the capture setup.'));
+  } else if (result.reason !== null) {
+    node.append(el('div', 'problem', result.reason));
+  }
+  for (const omission of result.omissions) {
+    node.append(el('div', 'expected', `No ${omission.kind}: ${omission.reason}`));
+  }
+  node.append(...paired.map((entry) => rrVisualCase(result, entry)));
+  if (failed.length > 0) {
+    node.append(el('div', 'expected muted', 'Failed cases:'), ...failed.map((entry) => rrVisualCase(result, entry)));
+  }
+  const confirmation = rrConfirmationOf(result);
+  if (confirmation !== undefined) {
+    node.append(rrConfirmation(confirmation));
+  }
+}
+
 // A command step's attempt after its status and iteration: its duration and the run a reuse took
 // over, its reason and the classic one when it says more, each omitted file with why, each kept
 // file as a link that opens it in a tab of its own (rrEvidenceLine), and an e2e attempt's
@@ -161,6 +287,10 @@ function rrCommandFacts(node: HTMLElement, result: ReviewResultRow): void {
     facts.push(`reused the pass of iteration ${result.reused_from}`);
   }
   node.append(el('span', 'muted', facts.join(' · ')));
+  if (result.step === 'visual') {
+    rrVisualFacts(node, result);
+    return;
+  }
   if (result.reason !== null) {
     node.append(el('div', 'problem', result.reason));
   }
@@ -237,12 +367,17 @@ function reviewResultBlocks(results: readonly ReviewResultRow[]): HTMLElement[] 
   });
 }
 
-// The section of the shown job's results: hidden without any; drawn again only when the job or
-// its results changed, so its fold and its scroll stay on every detail event.
+// The section of the shown job's results: hidden without any; drawn again only when the job, its
+// results or the paired screenshots' confirmation (or its request being out) changed, so its fold
+// and its scroll stay on every detail event. Paired screenshots still to confirm name it in the
+// title and open the section once for that result.
 function renderReviewResults(): void {
   const panel = byId('review-results');
   const results = reviewResultsShown();
-  const signature = results.length === 0 ? '' : JSON.stringify([ui.job, results]);
+  const detail = shownDetail();
+  const confirmation = detail?.visual_confirmation ?? null;
+  const pending = detail !== null && state.pending.has(pendingId('screenshots-confirm', keyOf(detail.job)));
+  const signature = results.length === 0 ? '' : JSON.stringify([ui.job, results, confirmation, pending]);
   if (signature === rrDrawn) {
     return;
   }
@@ -253,8 +388,15 @@ function renderReviewResults(): void {
     body.replaceChildren();
     return;
   }
-  byId('review-results-title').textContent = `Review results (${counted(results.length, 'attempt')})`;
-  body.replaceChildren(...reviewResultBlocks(results));
+  const blocks = reviewResultBlocks(results);
+  const asked = confirmation !== null && confirmation.confirmed === null && results.some((result) => result.step === 'visual' && rrConfirmationOf(result) !== undefined);
+  byId('review-results-title').textContent = `Review results (${counted(results.length, 'attempt')})${asked ? ' · screenshots to confirm' : ''}`;
+  body.replaceChildren(...blocks);
+  const opened = `${ui.job ?? ''} ${confirmation?.sha256 ?? ''}`;
+  if (asked && !rrOpenedFor.has(opened)) {
+    rrOpenedFor.add(opened);
+    byIdAs('review-results', 'details').open = true;
+  }
   panel.hidden = false;
 }
 

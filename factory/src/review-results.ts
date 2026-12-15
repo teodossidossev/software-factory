@@ -21,11 +21,12 @@ import type { ReviewItem } from './review.js';
 import type { Suggestion } from './simplify.js';
 import type { CheckFinding, CheckRecord, CheckVerdict } from './task-check.js';
 import type { CommandSource } from './test-command.js';
+import { readVisual, VISUAL_STEP, visualEvidenceNamed, type VisualFacts } from './visual-result.js';
 
 export const RESULT_SCHEMA_VERSION = 1;
 // implementer: an Implementer turn or its question stop (src/implementer-results.ts), in the job's directory.
-// dashboard_screenshots: the dashboard captured for a dashboard change (src/dashboard-screenshots.ts).
-export const RESULT_STEPS = ['claude_review', 'codex_gate', 'last_review', 'simplify', 'task_check', 'tests', 'merge_check', 'e2e', 'implementer', 'dashboard_screenshots'] as const;
+// dashboard_screenshots: the dashboard captured for a dashboard change (src/dashboard-screenshots.ts). visual: the paired screenshots (src/visual-result.ts).
+export const RESULT_STEPS = ['claude_review', 'codex_gate', 'last_review', 'simplify', 'task_check', 'tests', 'merge_check', 'e2e', 'implementer', 'dashboard_screenshots', 'visual'] as const;
 export type ResultStep = (typeof RESULT_STEPS)[number];
 // The delivery steps (src/execution/delivery-effects.ts), apart from the review and command steps:
 // the MR text, the commit and rebase at Clean, the hand-over to the user's checkout and the push.
@@ -36,7 +37,7 @@ export type DeliveryStep = (typeof DELIVERY_STEPS)[number];
 // The steps that run a command (the workspace's test command, the merge check's, the e2e command,
 // the dashboard's capture): their results carry no findings, but an outcome reason and their files
 // as evidence (the dashboard's capture: its screenshots only, DASHBOARD_EVIDENCE).
-export const COMMAND_STEPS = ['tests', 'merge_check', 'e2e', 'dashboard_screenshots'] as const;
+export const COMMAND_STEPS = ['tests', 'merge_check', 'e2e', 'dashboard_screenshots', 'visual'] as const;
 export type CommandStep = (typeof COMMAND_STEPS)[number];
 // Why a file of an attempt is not attached, each a fixed text: the redaction could not be built,
 // the text shows a home dotfile or an environment dump (Redactor.withholds), the file could not be
@@ -159,6 +160,8 @@ export interface ReviewResult {
   // The dashboard capture's labels as it took them: each page in light, then dark, in order; its
   // evidence is checked against them. Absent on older captures (and on every other step).
   dashboard_expected_labels?: string[];
+  // The paired screenshots' comparison and cases (src/visual-result.ts): on a visual result only, always.
+  visual?: VisualFacts;
   metrics: ResultMetrics;
 }
 
@@ -416,7 +419,7 @@ export function metricsOf(measured: Measured, scrub: Scrub): ResultMetrics {
 // What a result holds beyond its findings: a command step's outcome reasons, reuse, omissions and
 // evidence, an e2e attempt's exclusions and a tests or e2e attempt's command proof; none for a
 // review step.
-type Beyond = Pick<ReviewResult, 'reason' | 'classic_reason' | 'reused_from' | 'omissions' | 'evidence' | 'exclusions' | 'command_proof' | 'failed_tests' | 'dashboard_expected_labels'>;
+type Beyond = Pick<ReviewResult, 'reason' | 'classic_reason' | 'reused_from' | 'omissions' | 'evidence' | 'exclusions' | 'command_proof' | 'failed_tests' | 'dashboard_expected_labels' | 'visual'>;
 const NONE_BEYOND: Beyond = { reason: null, classic_reason: null, reused_from: null, omissions: [], evidence: [] };
 
 // Whether a step's result may carry failed spec names: an e2e attempt whose command proof failed.
@@ -426,14 +429,19 @@ const namesFailures = (step: ResultStep | DeliveryStep, proof: CommandProof | un
 // failed spec names only on an e2e attempt whose proof failed, the expected labels only on a
 // dashboard capture, each only when given.
 function result(step: ResultStep, iteration: number | null, status: ResultStatus, findings: ResultFinding[], metrics: ResultMetrics, attempt: string, beyond: Beyond = NONE_BEYOND): ReviewResult {
-  const { reason, classic_reason, reused_from, omissions, evidence, exclusions, command_proof: proof, failed_tests: failed, dashboard_expected_labels: labels } = beyond;
+  const { reason, classic_reason, reused_from, omissions, evidence, exclusions, command_proof: proof, failed_tests: failed, dashboard_expected_labels: labels, visual } = beyond;
   return {
     schema_version: RESULT_SCHEMA_VERSION, step, attempt, iteration, status, reason, classic_reason, reused_from, findings, omissions: [...omissions], evidence: [...evidence],
     ...(step === 'e2e' && exclusions !== undefined ? { exclusions: [...exclusions] } : {}),
     ...(provesCommand(step) && proof !== undefined ? { command_proof: { ...proof, ...(proof.source !== undefined ? { source: { ...proof.source } } : {}) } } : {}),
     ...(namesFailures(step, proof) && failed !== undefined ? { failed_tests: [...failed] } : {}),
-    ...(step === DASHBOARD_STEP && labels !== undefined ? { dashboard_expected_labels: [...labels] } : {}), metrics,
+    ...(step === DASHBOARD_STEP && labels !== undefined ? { dashboard_expected_labels: [...labels] } : {}), ...(step === VISUAL_STEP && visual !== undefined ? { visual } : {}), metrics,
   };
+}
+
+// A visual attempt (src/visual-result.ts): no findings, its reason as given (a fixed one), its PNGs as evidence, its seconds only.
+export function visualResult(iteration: number, status: 'pass' | 'needs_human', reason: string | null, visual: VisualFacts, files: Pick<ReviewResult, 'evidence' | 'omissions'>, times: { startedAt: string; endedAt: string }, attempt: string): ReviewResult {
+  return result(VISUAL_STEP, iteration, status, [], metricsOf({ ...times, role: 'only' }, { freeText: (text) => text }), attempt, { ...NONE_BEYOND, reason, omissions: files.omissions, evidence: files.evidence, visual });
 }
 
 // How a command step's attempt ended, as its mapping decides: its status, the outcome's reason, the
@@ -625,6 +633,9 @@ export const DASHBOARD_NOTE = /^#\S+ \[(?:light|dark)\]$/u;
 // of the dashboard's capture, under its own name, and nothing else of it; a log of any other command
 // step under any plain name; a summary or a screenshot of an e2e attempt only, under its own name.
 function evidenceNamed(kind: unknown, name: string, step: ResultStep | DeliveryStep): kind is EvidenceKind {
+  if (step === VISUAL_STEP) { // a paired screenshot under its role's name (src/visual-result.ts)
+    return visualEvidenceNamed(kind, name);
+  }
   if (step === DASHBOARD_STEP) {
     return kind === 'screenshot' && DASHBOARD_EVIDENCE.test(name);
   }
@@ -731,10 +742,12 @@ export function parseResult(value: unknown, delivery?: readonly DeliveryStep[]):
   const findings = value.findings.map(readFinding);
   const metrics = readMetrics(value.metrics, false);
   const beyond = readBeyond(value, value.step as ResultStep, value.attempt);
-  if (findings.some((finding) => finding === undefined) || metrics === undefined || beyond === undefined) {
+  // A visual result requires its visual field (readVisual); every other leaves one out.
+  const visual = value.step === VISUAL_STEP && beyond !== undefined ? readVisual(value.visual, { ...beyond, attempt: value.attempt, status: value.status as ResultStatus, findings: value.findings }) : undefined;
+  if (findings.some((finding) => finding === undefined) || metrics === undefined || beyond === undefined || (value.step === VISUAL_STEP && visual === undefined)) {
     return undefined;
   }
-  return result(value.step as ResultStep, iteration as number | null, value.status as ResultStatus, findings as ResultFinding[], metrics, value.attempt, beyond);
+  return result(value.step as ResultStep, iteration as number | null, value.status as ResultStatus, findings as ResultFinding[], metrics, value.attempt, { ...beyond, visual });
 }
 
 // A delivery attempt's result, its fields in the order of a review result's.

@@ -334,8 +334,27 @@ interface LastReviewView {
 }
 
 // The step of a unified result: src/review-results.ts RESULT_STEPS (dashboard_screenshots: the
-// dashboard capture's screenshots of a dashboard change).
-type ReviewResultStep = 'claude_review' | 'codex_gate' | 'last_review' | 'simplify' | 'task_check' | 'tests' | 'merge_check' | 'e2e' | 'implementer' | 'dashboard_screenshots';
+// dashboard capture's screenshots of a dashboard change; visual: the paired screenshots).
+type ReviewResultStep = 'claude_review' | 'codex_gate' | 'last_review' | 'simplify' | 'task_check' | 'tests' | 'merge_check' | 'e2e' | 'implementer' | 'dashboard_screenshots' | 'visual';
+
+// The paired screenshots of a visual result (src/visual-result.ts VisualFacts): the target commit and
+// the change's tree compared (null: not resolved), the capture profile's digest and each case (null:
+// none captured): its 1-based index, id, label, how it ended, a failed case's side and reason, and
+// its PNGs by role, each a job-relative evidence path the result lists.
+interface VisualFactsRow {
+  target_commit: string | null;
+  change_tree: string | null;
+  profile_sha256: string | null;
+  cases: Array<{
+    index: number;
+    id: string;
+    label: string;
+    status: 'equal' | 'different' | 'failed';
+    side: 'base' | 'change' | 'both' | null;
+    reason: 'setup_failed' | 'capture_failed' | 'timeout' | 'artifact_invalid' | 'dimension_mismatch' | null;
+    files: { base?: string; change?: string; diff?: string; failure?: string };
+  }> | null;
+}
 
 // A job's detail, api/jobs/<ws>/<ticket> and the stream's job events: src/dashboard.ts jobView.
 interface JobDetail {
@@ -391,6 +410,8 @@ interface JobDetail {
     evidence: Array<{ kind: 'log' | 'summary' | 'screenshot'; path: string; note: string; producer: string; created_at: string }>;
     // An e2e attempt's known failures its run skipped; absent when it reported none.
     exclusions?: string[];
+    // A visual attempt's paired screenshots; absent on every other step.
+    visual?: VisualFactsRow;
     findings: Array<{ severity: 'blocker' | 'major' | 'nit' | 'advice'; path: string | null; line: number | null; text: string; source: string }>;
     // The measurements; executor: who made a Task check's primary check (absent: Claude); codex: the
     // Task check's supplemental Codex part's, when it ran.
@@ -430,6 +451,11 @@ interface JobDetail {
     }>;
     evidence: Array<{ step: 'tests' | 'e2e'; iteration: number; attempt: string; path: string; label: string; accepted_failure: boolean; available: boolean }>;
   };
+  // The current paired screenshots' confirmation (src/execution/visual-confirm.ts): while the job's
+  // current visual result has a case whose sides differ, its staged ref's SHA-256 (what Confirm
+  // screenshots sends back) and the confirmation of it (null: none yet); null otherwise. Optional:
+  // older fixtures hold details without it.
+  visual_confirmation?: { sha256: string; confirmed: { at: string; actor: 'cli' | 'dashboard' } | null } | null;
   // How the job reaches its target (src/dashboard-delivery.ts DeliveryView). Optional: older
   // fixtures hold details without it.
   delivery?: DeliveryView;

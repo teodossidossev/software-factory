@@ -72,6 +72,8 @@ const ROUTES: Record<RouteName, { body: unknown; call: unknown[]; refresh?: Post
   'merged-archive': { body: {}, call: ['markMerged', 'app', 'T-1'], refresh: 'jobs', command: 'handed-done' },
   'mr-save': { body: { title: 't', body: 'b', branch: 'T-1-x' }, call: ['saveMr', 'app', 'T-1', { title: 't', body: 'b', branch: 'T-1-x' }], refresh: 'job' },
   'mr-reset': { body: {}, call: ['resetMr', 'app', 'T-1'], refresh: 'job' },
+  // SF-397: Confirm screenshots, by the SHA-256 of the current visual result; it lets the automatic landing merge.
+  'screenshots-confirm': { body: { sha256: 'c'.repeat(64) }, call: ['confirmScreenshots', 'app', 'T-1', 'c'.repeat(64), 'dashboard'], refresh: 'job', command: 'screenshots-confirm', confirm: true },
   'queue-add': { body: { workspace: 'app', ticket: 'T-5', at: 2 }, call: ['add', 'app', 'T-5', 2], refresh: 'setup', command: 'queue-add' },
   'queue-remove': { body: { workspace: 'app', ticket: 'T-5' }, call: ['remove', 'app', 'T-5'], refresh: 'setup', command: 'queue-remove' },
   'queue-move': { body: { workspace: 'app', ticket: 'T-5', to: 1 }, call: ['move', 'app', 'T-5', 1], refresh: 'setup', command: 'queue-move' },
@@ -90,7 +92,7 @@ test('POST_ROUTES (SF-139): every route as before: its kind, what the pages get 
   assert.deepEqual(ROUTE_NAMES, Object.keys(ROUTES));
   assert.deepEqual(JOB_ROUTES, [
     'approve', 'abort', 'say', 'quickfix', 'last-review-send', 'last-review-dismiss', 'review', 'retry', 'accept', 'settle', 'archive', 'mr-create', 'mr-merge', 'mr-status', 'pause', 'resume', 'restart', 'handover', 'takeback', 'handed-done',
-    'merged-archive', 'mr-save', 'mr-reset',
+    'merged-archive', 'mr-save', 'mr-reset', 'screenshots-confirm',
   ]);
   for (const name of ROUTE_NAMES) {
     const route = POST_ROUTES[name];
@@ -103,8 +105,8 @@ test('POST_ROUTES (SF-139): every route as before: its kind, what the pages get 
     }
   }
   assert.deepEqual(ROUTE_NAMES.filter((name) => openWhileUpdating(POST_ROUTES[name])), ['mr-status', 'pause']);
-  // The confirm routes (SF-443): only those that can write to the Git host.
-  assert.deepEqual(CONFIRM_ACTIONS, ['approve', 'retry', 'mr-create', 'mr-merge']);
+  // The confirm routes (SF-443): only those that can write to the Git host, and Confirm screenshots, which lets the automatic landing merge (SF-397).
+  assert.deepEqual(CONFIRM_ACTIONS, ['approve', 'retry', 'mr-create', 'mr-merge', 'screenshots-confirm']);
 });
 
 test('dashboard actions (SF-139): every route of POST_ROUTES answers as before: POST only, its body strictly, its one call with the arguments, the result passed through', async () => {
@@ -803,7 +805,7 @@ test('dashboard retry (SF-087): POST only, the action checks, Execution.retryMr 
   });
 });
 
-test('dashboard confirm (SF-126, SF-443): on the remote port the confirm routes of POST_ROUTES (approve, retry, mr-create and mr-merge) need "confirm" equal to the ticket, else 409 confirm_required and nothing runs; locally they run without it; Archive and Merged — archive take an omitted or any string "confirm" on both ports; the other job routes need none', async () => {
+test('dashboard confirm (SF-126, SF-443): on the remote port the confirm routes of POST_ROUTES (approve, retry, mr-create, mr-merge and screenshots-confirm) need "confirm" equal to the ticket, else 409 confirm_required and nothing runs; locally they run without it; Archive and Merged — archive take an omitted or any string "confirm" on both ports; the other job routes need none', async () => {
   const remoteOrigin = 'https://pc.tail1234.ts.net';
   const store = await fixture('dash-act-confirm');
   const fake = fakeActions();
@@ -815,8 +817,8 @@ test('dashboard confirm (SF-126, SF-443): on the remote port the confirm routes 
     const remoteAct = (action: string, body: unknown): Promise<Reply> => act(remote, `api/jobs/app/T-1/${action}`, body, { host: 'pc.tail1234.ts.net', headers });
     const methods: Record<string, string> = { approve: 'approve', retry: 'retryMr', 'mr-create': 'createMergeRequest', 'mr-merge': 'mergeMergeRequest' };
     const confirmRoutes = JOB_ROUTES.filter((name) => POST_ROUTES[name].confirm === true);
-    assert.deepEqual(confirmRoutes, Object.keys(methods));
-    for (const action of confirmRoutes) {
+    assert.deepEqual(confirmRoutes, [...Object.keys(methods), 'screenshots-confirm']);
+    for (const action of Object.keys(methods)) {
       const method = methods[action]!;
       // Without confirm, with another ticket, another case or a non-string: refused before anything runs.
       for (const body of [{}, { confirm: 'T-0' }, { confirm: 't-1' }, { confirm: '' }, { confirm: 'app/T-1' }]) {
@@ -839,6 +841,23 @@ test('dashboard confirm (SF-126, SF-443): on the remote port the confirm routes 
     }
     // approve keeps as_is beside confirm.
     assert.equal((await remoteAct('approve', { as_is: true, confirm: 'T-1' })).status, 200);
+    // SF-397: Confirm screenshots lets the automatic landing merge: on the remote port its sha256 goes with the ticket, else
+    // confirm_required and nothing runs; locally it runs without it (one sent is ignored).
+    const sha256 = 'c'.repeat(64);
+    const confirmCall = ['confirmScreenshots', 'app', 'T-1', sha256, 'dashboard'];
+    fake.calls.length = 0;
+    for (const body of [{ sha256 }, { sha256, confirm: 'T-0' }, { sha256, confirm: 't-1' }]) {
+      const reply = await remoteAct('screenshots-confirm', body);
+      assert.deepEqual(error(reply), { status: 409, code: 'confirm_required' }, JSON.stringify(body));
+      assert.equal(JSON.parse(reply.body).error.message, 'From another device, screenshots-confirm needs "confirm": the job\'s ticket (T-1).');
+    }
+    assert.deepEqual(fake.calls, []);
+    assert.equal((await remoteAct('screenshots-confirm', { sha256, confirm: 'T-1' })).status, 200);
+    for (const body of [{ sha256 }, { sha256, confirm: 'T-0' }]) {
+      assert.equal((await act(dashboard.url, 'api/jobs/app/T-1/screenshots-confirm', body)).status, 200, JSON.stringify(body));
+    }
+    assert.deepEqual(fake.calls, [confirmCall, confirmCall, confirmCall]);
+    fake.calls.length = 0;
     // SF-443: Archive and Merged — archive write nothing to the Git host: on either port they take
     // no confirm or any string (an older page sends the ticket), one call each; another type or an
     // extra key is invalid_body and nothing runs.
@@ -869,6 +888,29 @@ test('dashboard confirm (SF-126, SF-443): on the remote port the confirm routes 
   } finally {
     await dashboard.close();
   }
+});
+
+test('dashboard Confirm screenshots (SF-397): the body is {"sha256": string, "confirm"?: string} strictly, the call carries the sha256 and the dashboard as actor, and screenshots_unconfirmable answers 409 with its message', async () => {
+  const fake = fakeActions({ sha256: 'c'.repeat(64), at: '2026-12-15T10:00:00.000Z', actor: 'dashboard' });
+  await withDashboard('dash-act-screenshots', fake, async (dashboard) => {
+    const base = dashboard.url;
+    const path = 'api/jobs/app/T-1/screenshots-confirm';
+    for (const body of [{}, { sha256: 1 }, { sha256: null }, { sha256: ['c'] }, { sha256: 'c'.repeat(64), confirm: 1 }, { sha256: 'c'.repeat(64), extra: true }]) {
+      const reply = await act(base, path, body);
+      assert.deepEqual(error(reply), { status: 400, code: 'invalid_body' }, JSON.stringify(body));
+      assert.equal(JSON.parse(reply.body).error.message, 'screenshots-confirm expects {"sha256": string, "confirm"?: string}; no other keys, no null.');
+    }
+    assert.deepEqual(fake.calls, []);
+    // Any string reaches the Execution, which checks it (an uppercase one included).
+    assert.deepEqual(result(await act(base, path, { sha256: 'C'.repeat(64) })), { sha256: 'c'.repeat(64), at: '2026-12-15T10:00:00.000Z', actor: 'dashboard' });
+    assert.deepEqual(fake.calls, [['confirmScreenshots', 'app', 'T-1', 'C'.repeat(64), 'dashboard']]);
+    fake.calls.length = 0;
+    const message = `These are not the job's current screenshots: the current ones are ${'d'.repeat(64)}.`;
+    fake.answer = new FactoryError('screenshots_unconfirmable', message);
+    const refused = await act(base, path, { sha256: 'c'.repeat(64) });
+    assert.deepEqual([refused.status, JSON.parse(refused.body)], [409, { ok: false, error: { code: 'screenshots_unconfirmable', message } }]);
+    assert.deepEqual(fake.calls, [['confirmScreenshots', 'app', 'T-1', 'c'.repeat(64), 'dashboard']]);
+  });
 });
 
 test('dashboard accept (SF-047): POST only, the action checks, Execution.acceptGate once per request, its refusals mapped', async () => {

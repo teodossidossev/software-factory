@@ -126,7 +126,7 @@ const WORKLOG_GUIDE = 'docs/guide/worklog.md';
 export type DashboardActions = Pick<Execution, 'start' | 'approve' | 'abort' | 'say' | 'quickFix' | 'retryReview' | 'retryMr' | 'acceptGate' | 'settle' | 'archiveFinished'
   | 'createMergeRequest' | 'mergeMergeRequest' | 'mergeRequestStatus' | 'mergeRequestHost' | 'pause' | 'resumePaused' | 'restart'
   | 'handover' | 'takeback' | 'handedDone' | 'markMerged' | 'checkHandedOver' | 'mergeRequestView' | 'saveMr' | 'resetMr'
-  | 'sendLastReview' | 'dismissLastReview'> & Partial<Pick<Execution, 'exclusive'>>;
+  | 'sendLastReview' | 'dismissLastReview' | 'confirmScreenshots'> & Partial<Pick<Execution, 'exclusive'>>;
 
 // The start screen's data and changes: the workspace registry and the Task files (src/setup.ts).
 // jobDependencies: the tickets a live job's Task file lands after. chains: the chains of parts

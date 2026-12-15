@@ -35,7 +35,10 @@
 //   workflow, its child of mr_prep) completes, the flow advances to the last review (completed from the classic one's result), the evidence check (the
 //   frozen quality floor: readCommandCheck and checkCommandEvidence of every required check, a
 //   reuse only on the same tree and command), then the commit, whose attempt (beginAttempt's id and
-//   start) the commit effect records;
+//   start) the commit effect records; at a private overlay's paired screenshots after the last review
+//   its attempt is begun and returned (wait: visual) for the capture outside the lock;
+// - visual: the capture ended (src/execution/workflow-visual.ts): its published result bound to the
+//   attempt (or an advisory needs_human with none), then the evidence check and the commit's attempt;
 // - commit: the commit is ready (readyStep): the hand-over when it is due, whose attempt the
 //   hand-over effect records, or the end of the flow; handover: its outcome.
 // A commit or a hand-over that did not succeed goes the classic way (a conflict turn, a review again,
@@ -72,11 +75,13 @@ import { type ClassicPair, jobEngine, runEngine, workflowStop } from './workflow
 import { contextOf, pinClassic, RECOVERY_INVALID, stopInvalidRecovery, validateRecovery, type WorkflowPorts } from './workflow-dispatch-recovery.js';
 import { carryProvedChecks, continuedFrom, FLOOR_UNMET, floorRetryTarget, readFloor, requiredChecks, retriedOf } from './workflow-command-adapters.js'; import { guardedEvidence } from './workflow-builtin-guards.js';
 import { journalPublishes, reconcileAtGate, roundJoin, stepHandler, usageKeysOf } from './workflow-dispatch-adapters.js';
+import { endsHere, nodeOf } from './workflow-dispatch-ends.js';
+import { visualOutcome } from './workflow-visual.js';
 import { decisionRequestFor } from './workflow-decisions.js';
 import { ownedImplementerSession } from '../agent-scratch.js';
 
-// The classic boundaries a gate stands at.
-export type Boundary = 'turn' | 'review' | 'prepare' | 'tests' | 'e2e' | 'dashboard_screenshots' | 'mr_text' | 'commit' | 'handover';
+// The classic boundaries a gate stands at; visual: the paired screenshots' capture ended (src/execution/workflow-visual.ts).
+export type Boundary = 'turn' | 'review' | 'prepare' | 'tests' | 'e2e' | 'dashboard_screenshots' | 'mr_text' | 'commit' | 'handover' | 'visual';
 
 // What the classic step ended with: the unified status, and for a review round asking for a Fix its
 // blocking findings.
@@ -114,7 +119,7 @@ export interface ClassicStop {
 // A gate's answer: whether the classic continuation runs, the job as the gate left it (carry it into
 // the classic step's state change), and the attempt a delivery effect records.
 export interface GateAnswer {
-  go: boolean; job: Job; attempt?: DeliveryAttempt; wait?: 'last_review'; // wait: dispatch is at a last review not run yet: launch it, then gate again (no stop)
+  go: boolean; job: Job; attempt?: DeliveryAttempt; wait?: 'last_review' | 'visual'; // wait: dispatch is at a last review (or paired screenshots) not run yet: launch it, then gate again (no stop)
   // A Retry continuation's check (#continued): it runs whatever the iteration's record says (an Accept
   // over its unavailable run included) and takes over no earlier pass: only its own new result earns credit.
   fresh?: 'tests' | 'e2e';
@@ -122,12 +127,6 @@ export interface GateAnswer {
   // worktree, never on the merge with the target (TestsContext.onWorktree).
   onWorktree?: true;
 }
-
-// The action handlers each boundary ends (a step of them, or a parallel group of such steps).
-const ENDS: Readonly<Record<Boundary, readonly string[]>> = {
-  turn: ['implement', 'fix'], review: ['claude_review', 'codex_gate'], prepare: ['clean', 'simplify'],
-  tests: ['tests', 'e2e', 'mr_text'], e2e: ['tests', 'e2e', 'mr_text'], dashboard_screenshots: ['dashboard_screenshots'], mr_text: ['tests', 'e2e', 'mr_text'], commit: ['commit'], handover: ['handover'],
-};
 
 // The stop of a workflow job whose workspace has no test command (ADR 0006: the required tests check
 // is unavailable, never met).
@@ -142,31 +141,7 @@ const DELIVERY_HANDLERS: readonly string[] = ['commit', 'handover'];
 // The child a boundary completes in a parallel group.
 const CHILD: Partial<Record<Boundary, string>> = { tests: 'tests', e2e: 'e2e', mr_text: 'mr_text' };
 
-// The step or group a node ID names, with the action handler of a step.
-function nodeOf(workflow: EffectiveWorkflow, id: string): { group: boolean; parallel: boolean; handler: string | undefined; children: string[] } | undefined {
-  const node = place(workflow.flow).find((placed) => placed.node.id === id)?.node;
-  if (node === undefined) {
-    return undefined;
-  }
-  if (isGroup(node)) {
-    return { group: true, parallel: node.kind === 'parallel', handler: undefined, children: node.children.map((child) => child.id) };
-  }
-  const actions = workflow.bindings.actions ?? {};
-  return { group: false, parallel: false, handler: Object.hasOwn(actions, node.action) ? actions[node.action]!.handler : undefined, children: [] };
-}
-
 const handlerOf = stepHandler;
-
-// Whether the cursor's node is one the boundary ends: a step of the boundary's handlers, or a
-// parallel group of such steps.
-function endsHere(workflow: EffectiveWorkflow, stepId: string, boundary: Boundary): boolean {
-  const node = nodeOf(workflow, stepId);
-  const handlers = ENDS[boundary];
-  if (node === undefined) {
-    return false;
-  }
-  return node.group ? node.parallel && node.children.every((child) => handlers.includes(handlerOf(workflow, child) ?? '')) : handlers.includes(node.handler ?? '');
-}
 
 // The providers a step's attempt reports usage for (the adapters' usageKeysOf).
 const usageKeys = usageKeysOf;
@@ -270,6 +245,11 @@ export class WorkflowSteps {
     const continued = boundary === 'prepare' ? await this.#continued(job, workflow, store, checkpoint, outcome, stop) : undefined;
     if (continued !== undefined) {
       return continued;
+    }
+    if (boundary === 'mr_text' && attempt !== null && checkpoint.attempts[attempt]?.disposition === 'active' && handlerOf(workflow, checkpoint.position.stepId) === 'visual') {
+      // The paired screenshots at the cursor: their published capture settles at the visual gate, which walks on to the commit; none yet (a replay), the boundary captures.
+      const published = await visualOutcome(this.#ports.store.jobs, job, attempt);
+      return published !== undefined ? this.gate(job, 'visual', published, stop) : { go: false, job, wait: 'visual', attempt: { id: attempt, startedAt: checkpoint.attempts[attempt]!.startedAt } };
     }
     const last = checkpoint.decisions.last;
     if (last !== null && endsHere(workflow, last.decision.source.stepId, boundary) && attempt !== null && checkpoint.attempts[attempt]?.disposition === 'active'
@@ -666,7 +646,7 @@ export class WorkflowSteps {
       }
       // A step the classic part already ran within this boundary completes at once.
       const ran = await this.#ran(current, workflow, decision.to, boundary, at);
-      if (ran?.wait === true) return { go: false, job: current, wait: 'last_review', attempt: { id: begun, startedAt: at } }; // its attempt begun: the boundary launches the review, then gates again
+      if (ran?.wait === true) return { go: false, job: current, wait: handlerOf(workflow, decision.to) === 'visual' ? 'visual' : 'last_review', attempt: { id: begun, startedAt: at } }; // its attempt begun: the boundary launches the review (or the capture), then gates again
       if (ran === undefined) {
         const routed = this.#route(current, workflow, [decision.to], decision, boundary, stop, checkpoint);
         if (routed !== undefined) {
@@ -706,7 +686,10 @@ export class WorkflowSteps {
       const record = await this.#ports.store.jobs.readLastReview(job.workspace, job.ticket, job.iteration).then((found) => (since === undefined || found === undefined || found.started_at >= since ? found : undefined), () => undefined);
       return record === undefined ? { status: 'needs_human', wait: true } : 'comments' in record ? { status: 'pass' } : { status: 'needs_human', classic: { code: 'last_review_failed', message: `The last review of iteration ${job.iteration} did not pass. The MR was not prepared. Retry runs it again with the MR preparation.` } };
     }
-    if (boundary === 'mr_text' && handler === 'evidence') {
+    if (boundary === 'mr_text' && handler === 'visual') {
+      return { status: 'needs_human', wait: true }; // its capture runs outside the lock, and its end gates at visual
+    }
+    if ((boundary === 'mr_text' || boundary === 'visual') && handler === 'evidence') {
       return this.#evidence(job, workflow);
     }
     return undefined;

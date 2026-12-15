@@ -279,6 +279,19 @@ function recordLines(record: Record<string, unknown>): string[] {
     const count = typeof record.comments === 'number' ? record.comments : 0;
     return [`${prefix} last review: ${count} ${count === 1 ? 'comment' : 'comments'}${ignored}`];
   }
+  // The paired screenshots (src/execution/workflow-visual.ts): a capture published, its evidence not
+  // saved (the notice, once per attempt), the user's confirmation of their differences.
+  if (record.type === 'visual_capture') {
+    const cases = typeof record.cases === 'number' ? record.cases : 0;
+    const different = typeof record.different === 'number' && record.different > 0 ? `, ${record.different} differ` : '';
+    return [`${prefix} paired screenshots: ${cases} ${cases === 1 ? 'case' : 'cases'}${different}${record.status === 'needs_human' ? ' (incomplete)' : ''}`];
+  }
+  if (record.type === 'visual_unsaved') {
+    return [`${prefix} Visual evidence could not be saved.`];
+  }
+  if (record.type === 'visual_confirmed') {
+    return [`${prefix} paired screenshots confirmed ${record.actor === 'cli' ? 'from sf' : 'on the job page'}`];
+  }
   // A step the user's Pause interrupted, and a Task file changed while paused.
   if (record.type === 'interrupted') {
     const who = typeof record.reviewer === 'string' ? ` by ${record.reviewer}` : '';

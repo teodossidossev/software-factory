@@ -172,6 +172,23 @@ refused), and the factory's test command passed in a sandbox without network on 
   the request (the dashboard sends what its page showed; `sf approve --commit`), or, for the
   automatic landing, the commit it verified under your standing delegation; anything else is
   refused before the send (`push_approval_required`).
+- **Paired screenshots see two read-only copies, never the worktree.** A workspace that turns on
+  the optional paired screenshots in its private workflow overlay gets one guarded command after
+  the last review. Before it starts, the factory exports the pinned target's tree and the reviewed
+  change's tree (checked against the iteration's recorded tree) into a private folder, and the
+  command runs in the change's copy. Both copies are read-only. The original worktree is hidden.
+  The job's denials inside the worktree are hidden in both copies too. Only the worktree's own
+  `node_modules`, a plain folder and never a link, is mounted read-only into both copies. The
+  command writes only a private scratch folder and its own artifact folder, and any server it needs
+  runs inside its sandbox. When the workspace lists `e2e_ports`, it also reaches those ports on
+  `127.0.0.1`, through the same forwarder, bridge and host-wide lock as an e2e run. A credential, a
+  named lock, declared ports or a missing timeout stops it before any lock, probe or start, as for
+  any guarded command. The factory then keeps only PNG screenshots from the artifact folder, under a
+  256 KiB manifest, 50 cases, 2 MiB per screenshot and 64 MiB per capture. It reads each file
+  without following links, and a linked, shared or malformed file is dropped. The capture's logs and
+  HTML stay private and are removed with the folder. Case names that may show a secret or a home
+  file are replaced by `withheld-<n>` and "Case <n>". The kept screenshots live with the job's other
+  evidence, and the dashboard serves them only to an authenticated page.
 - **Dashboard screenshots are taken offline.** In the factory's own workspace, a change of the
   dashboard is compiled and drawn before its MR text is written. The data side is the change's
   own: its fixture module (`factory/src/dashboard-fixtures.ts` of the worktree, with the pages, their

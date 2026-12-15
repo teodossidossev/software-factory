@@ -810,7 +810,7 @@ test('mr client: from another device Merge… on the screen asks "Type <ticket> 
 
 test('mr client (SF-443): from another device Archive and Merged — archive submit on their own confirmation, as locally: no ticket typed, one POST with {}', async () => {
   // The server asks for the ticket from another device for these only.
-  assert.deepEqual(CONFIRM_ACTIONS, ['approve', 'retry', 'mr-create', 'mr-merge']);
+  assert.deepEqual(CONFIRM_ACTIONS, ['approve', 'retry', 'mr-create', 'mr-merge', 'screenshots-confirm']);
   const pushed = job('T-1', 'pushed');
   // Archive… (Job ▾): its inline confirmation, then Archive posts.
   const { page: archive } = await openMr(pushed, PUSHED_VIEW, { remote: true });

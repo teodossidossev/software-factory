@@ -337,6 +337,12 @@ export const COMMANDS = {
     description: 'Link a reported bug to a Task\'s first landing',
     run: (s, [w = '', origin = '', bug = ''], { reported }) => s.execution.linkBug(w, origin, bug, typeof reported === 'string' ? reported : ''),
   },
+  // sf screenshots confirm: the user's confirmation of the job's current paired screenshots (src/execution/visual-confirm.ts).
+  screenshotsConfirm: {
+    name: 'screenshots confirm', args: ['<workspace>', '<ticket>', '<sha256>'],
+    description: 'Confirm the differences of the job\'s current paired screenshots, named by the SHA-256 of their result (the refusal names the current one); automatic landing waits for it',
+    run: (s, [w = '', t = '', sha256 = '']) => s.execution.confirmScreenshots(w, t, sha256, 'cli'),
+  },
   // sf skills: the installed skills and each agent role's choice (src/skills.ts, src/skill-roles.ts).
   skills: {
     name: 'skills', args: [], openWhileUpdating: true,

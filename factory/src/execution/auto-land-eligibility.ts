@@ -3,7 +3,8 @@
 // a landing owns or finished never gets an exclusion or a refusal), no cut-off hand-over step, a valid prepared commit, the current
 // iteration's latest state event the job's state (a push not from handed_over), no continues and no workflow canary of a workspace
 // whose engine is not workflow (each refused: reported and notified by the landing), every
-// lands_after ticket merged (dependencyStates, fresh), a builds_on ticket merged and this part moved off it, and the evidence
+// lands_after ticket merged (dependencyStates, fresh), a builds_on ticket merged and this part moved off it, a workflow run's
+// current paired screenshots with differences confirmed by the user (visual-confirm.ts; unreadable ones are missing proof), and the evidence
 // (landingEvidence). Each check that fails says why in the user's words (an exclusion); a closed or merged merge request and an
 // existing landing record say nothing. The outer filters (the job ready or pushed, its workspace opted in) are the callers'.
 //
@@ -22,6 +23,7 @@ import { landsAfter, parseFrontMatter, readTask, type TicketRef } from '../task-
 import { readWorkspaceEngine } from '../workspace-engine.js';
 import { changeProof, commandProof } from './auto-land-evidence.js';
 import { CANARY_REFUSAL, CONTINUES_REFUSAL, FULL_OID, landingId, readLanding } from './auto-land.js';
+import { screenshotsUnconfirmed } from './visual-confirm.js';
 
 // What the eligibility reads: the state folder (the landing records), the job store and the dependency rule's states; evidence:
 // the evaluator of the evidence (landingEvidence unless given: AutoLand gives its own evidence method).
@@ -48,6 +50,7 @@ export const EXCLUSIONS = {
   handedOver: 'This branch was pushed from your IDE checkout.',
   landsAfter: 'A required earlier ticket has yet to merge.',
   buildsOn: 'The earlier part must merge and this branch must move onto the target.',
+  screenshots: 'The screenshots differ: confirm them on the job page.',
 } as const;
 // The exclusion of a revision whose evidence is missing: the evaluator's reason after it.
 export const proofExclusion = (missing: string): string => `Automatic landing needs more proof: ${missing}.`;
@@ -117,6 +120,11 @@ export async function landingEligibility(ports: EligibilityPorts, job: Job, work
   }
   if (job.builds_on !== null && (sitsOnPart(job) || !(await ticketMerged(jobs, { workspace: job.workspace, ticket: job.builds_on }, workspace.workCheckout)))) {
     return excluded(EXCLUSIONS.buildsOn);
+  }
+  // The current iteration's paired screenshots with differences wait for the user's confirmation (visual-confirm.ts); a workflow run's only.
+  const unconfirmed = job.engine === 'workflow' ? await screenshotsUnconfirmed(jobs, job) : false;
+  if (unconfirmed !== false) {
+    return unconfirmed === 'unreadable' ? { kind: 'excluded', id, reason: proofExclusion('readable screenshot evidence'), missing: 'readable screenshot evidence' } : excluded(EXCLUSIONS.screenshots);
   }
   const missing = await (ports.evidence ?? ((at: Job, where: Workspace, commit: string) => landingEvidence(jobs, at, where, commit)))(job, workspace, sha);
   if (missing !== undefined) {

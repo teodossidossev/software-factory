@@ -150,9 +150,10 @@ export function commandPosition(checkpoint: WorkflowCheckpointV1 | undefined, wo
 }
 
 // The guarded launch of a job's command step: none for a classic claim; for a workflow claim, the
-// step the frozen workflow runs the handler as, its binding, lock and ports. Recovery data that does
+// step the frozen workflow runs the handler as (the paired screenshots' visual too,
+// src/execution/workflow-visual.ts), its binding, lock and ports. Recovery data that does
 // not verify still launches guarded: the policy refuses without a verified snapshot (fail closed).
-export async function commandLaunchFor(ports: WorkflowPorts, job: Job, handler: CommandHandler, resolvedPorts: readonly number[] = []): Promise<WorkflowCommandLaunch | undefined> {
+export async function commandLaunchFor(ports: WorkflowPorts, job: Job, handler: CommandHandler | 'visual', resolvedPorts: readonly number[] = []): Promise<WorkflowCommandLaunch | undefined> {
   if (job.engine !== 'workflow' || job.worktree === null) {
     return undefined;
   }
@@ -356,8 +357,10 @@ const HOOK_ENDING: Ending = { exit_code: null, timed_out: false, outcome: 'unava
 
 // Runs one guarded command (the file's header) in place of runTestCommand's classic sandbox, with
 // the same record, limit and cancellation; onRefusal: told the refusal before the record is made.
-// Never throws. The scratch folder goes however the run ends.
-export async function runGuardedCommand(launch: WorkflowCommandLaunch, run: TestRun, onRefusal: (refusal: CommandRefusal) => void): Promise<TestsResult> {
+// readOnly: its folder is bound read-only, its protected paths built for a reviewer (the paired
+// screenshots' change export, src/execution/workflow-visual.ts). Never throws. The scratch folder
+// goes however the run ends.
+export async function runGuardedCommand(launch: WorkflowCommandLaunch, run: TestRun, onRefusal: (refusal: CommandRefusal) => void, readOnly = false): Promise<TestsResult> {
   const clock = run.now ?? Date.now;
   const startedAt = new Date(run.since ?? clock());
   const deadline = startedAt.getTime() + run.timeoutMs;
@@ -414,7 +417,7 @@ export async function runGuardedCommand(launch: WorkflowCommandLaunch, run: Test
   } catch { // an invalid heap setting: the run cannot be prepared
     return refuse('preparation_failed');
   }
-  const prepared = await prepare(launch, run.cwd, run.hidden, true);
+  const prepared = await prepare(launch, run.cwd, run.hidden, !readOnly);
   if (typeof prepared === 'string') {
     return refuse(prepared);
   }
@@ -429,7 +432,7 @@ export async function runGuardedCommand(launch: WorkflowCommandLaunch, run: Test
     const hooked = new AbortController();
     const unhook = hooks?.onCancel(() => hooked.abort());
     const end = await spawnCommandSandbox({
-      bwrap: launch.bwrapPath, args: bwrapArgs({ command: run.command, cwd: prepared.cwd, hidden: prepared.hidden, mounts: [...guardMounts(prepared, true), ...(run.mounts ?? [])], wrapper: run.wrapper }),
+      bwrap: launch.bwrapPath, args: bwrapArgs({ command: run.command, cwd: prepared.cwd, hidden: prepared.hidden, mounts: [...guardMounts(prepared, !readOnly), ...(run.mounts ?? [])], wrapper: run.wrapper, readOnly }),
       cwd: prepared.cwd, env: runEnvironment(run, heapMb), deadline, clock, signal: AbortSignal.any([run.signal, hooked.signal]), onOutput: gate.reader,
       onStarted: () => {
         gate.started();

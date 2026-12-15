@@ -70,6 +70,7 @@ import { E2E_TITLE } from './execution/e2e-step.js';
 import { DENIED_TOOLS } from './rules.js';
 import { endSession } from './session.js';
 import { ControlPart } from './execution/control.js';
+import { type Confirmation, type ConfirmActor, confirmScreenshots } from './execution/visual-confirm.js';
 import { markLanded } from './execution/archive.js';
 import { AutoLand, type AutoLandPorts } from './execution/auto-land.js';
 import { Core } from './execution/core.js';
@@ -230,6 +231,8 @@ export class Execution implements RunnerWork {
       replayClassic: (job: Job, key: string, kind: 'accept' | 'simplify' | 'retry') => withJournal(core.jobs, config.stateDir, job, key, () => core.pinOnFirstChange(job, 'command', () => control.apply({ kind }))),
       // MR preparation from its first step not settled, a Retry's check whose new result is not bound yet included.
       replayPreparation: async (job: Job, captureSince?: string) => mr.replayPreparation(job, captureSince, retriedCheck(await (await checkpointStore({ store: core, locks: core, settings: core }, job)).load())),
+      // The paired screenshots' replay: the MR draft validated again, a published capture settled, an interrupted one captured again.
+      replayVisual: (job: Job) => mr.replayVisual(job),
       // A turn's decision applied, its publication cut off: the job to awaiting_review and its review round.
       republishTurn: async (job: Job) => reviews.startReview(await core.transition(job, 'awaiting_review', 'publish')),
       // A check's Fix decision applied, its turn never sent: the classic Tests or E2E Fix of the failed run.
@@ -571,6 +574,11 @@ export class Execution implements RunnerWork {
   // sf bug link (src/bug-links.ts), under the operation lock.
   linkBug(workspaceName: string, origin: string, bugId: string, reportedAt: string): Promise<{ written: boolean; link: BugLink }> {
     return this.#core.locked(() => new BugLinks(this.#config.stateDir, this.jobs, this.#resolve).link(workspaceName, origin, bugId, reportedAt));
+  }
+
+  // sf screenshots confirm and the job page's Confirm screenshots (src/execution/visual-confirm.ts), under the operation lock.
+  confirmScreenshots(workspaceName: string, ticket: string, sha256: string, actor: ConfirmActor): Promise<Confirmation> {
+    return confirmScreenshots({ store: this.#core, locks: this.#core }, workspaceName, ticket, sha256, actor);
   }
 
   // Runner mode, through execution/workflow-dispatch.ts: the classic part's, or the workflow's side.

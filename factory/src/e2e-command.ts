@@ -48,7 +48,7 @@ export const E2E_CODES: readonly string[] = [E2E_FAILED, E2E_UNAVAILABLE];
 export const E2E_FIX_ROUNDS = 2;
 
 // The longest path a Unix socket may have on Linux, in bytes (sun_path without its NUL).
-const MAX_SOCKET_PATH_BYTES = 107;
+export const MAX_SOCKET_PATH_BYTES = 107;
 
 // One run of runE2eCommand: as a test run (TestRun), with the host ports the sandbox may reach, the
 // job's changed paths (relative to the worktree) and its base commit.
@@ -326,8 +326,9 @@ function joinSockets(a: Socket, b: Socket): void {
 
 // The runner's bridges: per port, a Unix socket server at <dir>/<port>.sock whose every connection
 // goes to a new TCP connection to the host's 127.0.0.1:<port>, never anywhere else; the bytes are
-// not read. close destroys every connection and closes every server.
-class Bridges {
+// not read. close destroys every connection and closes every server. The paired screenshots' capture
+// shares them and the forwarder (src/execution/workflow-visual.ts).
+export class Bridges {
   readonly #servers: Server[] = [];
   readonly #sockets = new Set<Socket>();
 
@@ -379,10 +380,10 @@ async function silentPort(ports: readonly number[], signal: AbortSignal, left: (
 }
 
 // The bridge's socket of a port in the run directory; the forwarder names it the same way.
-const socketPath = (dir: string, port: number): string => join(dir, `${port}.sock`);
+export const socketPath = (dir: string, port: number): string => join(dir, `${port}.sock`);
 
 // The forwarder as the build leaves it beside this module.
-const FORWARDER = fileURLToPath(new URL('./e2e-forward.js', import.meta.url));
+export const FORWARDER = fileURLToPath(new URL('./e2e-forward.js', import.meta.url));
 
 // An error in a reason: its code when it has one (no path of the host), else its message.
 const errorText =(error: unknown): string => (error as NodeJS.ErrnoException).code ?? (error instanceof Error ? error.message : String(error)).slice(0, 300);

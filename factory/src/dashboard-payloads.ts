@@ -32,6 +32,7 @@ import { type JobActions, type JobFacts, jobActions, NO_FACTS, settleEntries, ty
 import { hasStagedFix } from './fix-history.js';
 import { stopFindings } from './stop-findings.js';
 import { jobEngine, runEngine } from './execution/workflow-dispatch.js';
+import { visualConfirmation } from './execution/visual-confirm.js';
 import { type LandingRecord, type LandingStatus, listLandings, OWNING_STATUSES, ticketLandingOwner } from './execution/auto-land.js';
 import { stepsFacts } from './dashboard-strip.js';
 import { type Preparation, preparationFields, preparationOf, readPreparation } from './dashboard-preparation.js';
@@ -777,6 +778,8 @@ async function jobFields(jobs: JobStore, job: Job, gate: boolean, actions: Dashb
     // The unified results of the review steps' attempts, the ticket's Task checks too
     // (src/review-result-store.ts), in the order they started; absent for a job without any.
     ...(results.length > 0 ? { review_results: results } : {}),
+    // The current paired screenshots' differences to confirm, by their result's SHA-256, and the confirmation (src/execution/visual-confirm.ts); null otherwise.
+    visual_confirmation: await visualConfirmation(jobs, job),
     // The ready-to-test hand-over for the Merge request screen (src/ready-to-test.ts); absent in other states.
     ...(readyToTest !== undefined ? { ready_to_test: readyToTest } : {}),
     // What the job page's progress strip reads of the steps (src/dashboard-strip.ts stepsFacts).

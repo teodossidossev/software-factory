@@ -197,10 +197,21 @@ test('checkArgs: string flag values; <workspace> and <ticket> checked as names, 
   assert.equal(cliCommand(['plan', 'approve', 'app', 'T-1'])?.command, COMMANDS.planApprove);
 });
 
-test('the CLI\'s lookup: one word or a group\'s two; a group without one of its words is a usage error; the socket\'s own requests are none', () => {
+test('the CLI\'s lookup: one word or a group\'s two; a group without one of its words is a usage error; the socket\'s own requests are none', async () => {
   assert.equal(cliCommand(['accept', 'app', 'T-1'])?.command, COMMANDS.accept);
   assert.deepEqual(cliCommand(['queue', 'add', 'app', 'T-1'])?.args, ['app', 'T-1']);
   assert.equal(cliCommand(['mr', 'status', 'app', 'T-1'])?.command, COMMANDS.mrStatus);
+  // sf screenshots confirm, the one command of its group, actor cli; the Execution checks the sha256 (screenshots_unconfirmable).
+  assert.deepEqual(cliCommand(['screenshots', 'confirm', 'app', 'T-1', 'c'.repeat(64)]), { command: COMMANDS.screenshotsConfirm, args: ['app', 'T-1', 'c'.repeat(64)] });
+  assert.equal(socketName(COMMANDS.screenshotsConfirm), 'screenshots-confirm');
+  assert.ok(COMMAND_LIST.includes(COMMANDS.screenshotsConfirm));
+  assert.notEqual((COMMANDS.screenshotsConfirm as Command).openWhileUpdating, true);
+  assert.throws(() => cliCommand(['screenshots']), (error: unknown) => error instanceof UsageError && error.message === 'screenshots needs confirm.');
+  assert.throws(() => checkArgs(COMMANDS.screenshotsConfirm, ['app', 'T-1']), (error: unknown) => error instanceof UsageError && error.message === 'screenshots confirm needs <workspace> <ticket> <sha256>.');
+  const confirmed: unknown[] = [];
+  const serve = { execution: { confirmScreenshots: async (...args: unknown[]) => confirmed.push(args) } } as unknown as Serve;
+  await COMMANDS.screenshotsConfirm.run(serve, ['app', 'T-1', 'c'.repeat(64)]);
+  assert.deepEqual(confirmed, [['app', 'T-1', 'c'.repeat(64), 'cli']]);
   // sf skills, and sf skills set: the group's own word wins over the command of the one word.
   assert.deepEqual(cliCommand(['skills']), { command: COMMANDS.skills, args: [] });
   assert.deepEqual(cliCommand(['skills', 'set', 'planner', 'tdd', 'on']), { command: COMMANDS.skillsSet, args: ['planner', 'tdd', 'on'] });

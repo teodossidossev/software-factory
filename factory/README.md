@@ -812,7 +812,22 @@ the switch decides the engine of jobs claimed after it, and a job keeps the engi
   before anything is created. Every other start (the dashboard's Start, the run queue, `sf start`,
   `sf restart`) takes the workspace's mode. A workflow claim runs the workspace's routing: a Task
   whose `workflow:` names another template or whose `overrides:` change a step's `executor` or
-  `enabled` is refused (`workflow_routing_variant`); `model` and `effort` overrides are allowed.
+  `enabled` is refused (`workflow_routing_variant`); `model`, `effort` and `skills` overrides are
+  allowed (a step's skills never change the routing).
+- **Skill selection.** A Claude or Codex agent step may name an ordered list of registered skill IDs
+  (`skills:`, `skill-sources.json`, ADR 0006 Part 4B): the template's list, an overlay's
+  `steps.<id>.skills` and a Task's `overrides: <step>:skills=<id>+<id>` each replace it whole, and
+  `[]` clears it; an absent or empty list loads no skill. A Task's overrides hold at most 32 entries
+  and 4,096 UTF-8 bytes after `overrides:` (spaces, quotes and a comment included, the line ending
+  not). A workflow claim (Start, the run queue, Restart) and `sf workflow validate` check every
+  layer's IDs against one read of the registry, cited by file and field or the Task's one-based
+  entry, never by the ID; the claim also pins each selected skill's source (its commit, content digest
+  and skills map, `skill_pins` in `workflow.snapshot.json`, `{}` for none) after checking its sealed
+  bundle offline, and `sf workflow validate` reads no bundle. A classic claim reads neither. Each
+  agent launch of the job copies its step's pinned skills into a private, read-only mount, tells the
+  agent to read and follow them first, in order, and hides every other skill; a pinned skill that is
+  missing or corrupt stops the job at `skill_unavailable` (Restart or Abort). A pin-bearing job gets
+  none of the roles' skills below, no `/implement` command and no `SF_REVIEW_SKILL`.
 - **Inspection.** `sf workflow engine <ws>` prints `workspace:`, `mode:`, `revision:` and the first
   activation; each `--canary <ticket>` adds the ticket's run: its exact reference
   `<ticket>@<created_at>`, its state, whether it can be a canary (and why not), whether it shows a

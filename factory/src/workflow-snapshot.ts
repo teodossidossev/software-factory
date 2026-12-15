@@ -20,14 +20,18 @@
 //
 // The file: {"digest", "payload"} as UTF-8 JSON, two-space indents and one final LF. The payload's
 // keys are schema_version, template_id, workflow, required_check_ids, floor_gaps and
-// command_fingerprints, in that order; the digest is the lowercase SHA-256 of the payload as
+// command_fingerprints, in that order, and on a workflow claim skill_pins after them (the pins of
+// its skills, src/workflow-skills.ts: by source ID its commit, content_sha256 and registered
+// skills map; {} for none); a classic claim's payload has no skill_pins, so its digest is as it
+// was. The digest is the lowercase SHA-256 of the payload as
 // compact JSON with every object's keys sorted by code unit (arrays keep their order). The
 // workflow keeps setting names and credential mappings (destination name to {env} source), never
 // an environment value; a registry command is kept as its fingerprint only.
 //
 // Read back (readWorkflowSnapshot), the file is verified before anything trusts it: opened as a
 // regular file with one link, never through a symbolic link, its digest recomputed and its
-// payload checked field by field, the workflow by the loader's own checks.
+// payload checked field by field, the workflow by the loader's own checks, skill_pins (when there)
+// by its schema and against the workflow's selection (skillPinsProblem).
 import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
 import { type FileHandle, lstat, mkdir, open } from 'node:fs/promises';
@@ -38,9 +42,10 @@ import { FactoryError } from './errors.js';
 import { configDir, type Workspace } from './registry.js';
 import { parseFrontMatter, TASK_DIR, type TaskReview } from './task-file.js';
 import { taskWorkflow } from './task-workflow.js';
-import { type CapCheck, type CheckedLayer, type Diagnostic, type Layer, type LayerHook, type LoadedWorkflow, loadWorkflow, validateEffectiveWorkflow, WorkflowError } from './workflow.js';
+import { type CapCheck, type CheckedLayer, type Diagnostic, type Layer, type LayerHook, type LoadedWorkflow, loadWorkflow, type SkillMembers, validateEffectiveWorkflow, WorkflowError } from './workflow.js';
 import { type Floor, type FloorReport, validateQualityFloor } from './workflow-quality.js';
 import { type Group, isGroup, type Step, type Template } from './workflow-schema.js';
+import { type SkillPins, skillPinsProblem, skillPinsSchema } from './workflow-skills.js';
 
 export const SNAPSHOT_FILE = 'workflow.snapshot.json';
 
@@ -58,7 +63,16 @@ export type WorkflowSnapshotV1 = {
   // Each registry command a step names, by binding ID: the SHA-256 of its exact UTF-8 bytes, null
   // when the registry has none.
   command_fingerprints: Record<string, string | null>;
+  // A workflow claim's skill pins (the file's header); absent on a pinless snapshot.
+  skill_pins?: SkillPins;
 };
+
+// A workflow claim's skills (src/workflow-skills.ts's skillClaim): the registered IDs the
+// membership check reads, and the pins of the settled workflow's selection.
+export interface SkillClaim {
+  members: SkillMembers;
+  pins(workflow: Template): Promise<SkillPins>;
+}
 
 const CLASSIC = 'classic';
 const FLOOR_TEXT: Record<Floor, string> = { tests: 'the tests', e2e: 'the e2e specs', review: 'a review', evidence: 'the evidence check' };
@@ -171,7 +185,7 @@ export interface VerifiedSnapshot {
 
 // The snapshot's file checked: {digest, payload} and nothing else; a payload of schema version 1
 // (another version: unsupported) whose digest is the one written (else mismatch), the six fields
-// only, the workflow valid on its own (validateEffectiveWorkflow) with the template's ID, each
+// only, or those and skill_pins (by its schema, fitting the workflow's selection), the workflow valid on its own (validateEffectiveWorkflow) with the template's ID, each
 // required check a step of it (or a group of its steps), floor_gaps at most ['review'], and each
 // fingerprint lowercase SHA-256 or null; the fingerprints' bindings exactly those the writer
 // fingerprints (fingerprintedCommands), one missing or extra being a mismatch.
@@ -188,12 +202,13 @@ function parseSnapshot(bytes: Buffer): VerifiedSnapshot {
   if (canonicalSha256(payload) !== value.digest) {
     throw stateError('snapshot', 'mismatch');
   }
-  if (!hasKeys(payload, PAYLOAD_KEYS)) {
+  const pinned = Object.hasOwn(payload, 'skill_pins');
+  if (!hasKeys(payload, pinned ? [...PAYLOAD_KEYS, 'skill_pins'] : PAYLOAD_KEYS)) {
     throw malformed();
   }
   let workflow: Template;
   try {
-    workflow = validateEffectiveWorkflow(payload.workflow);
+    workflow = validateEffectiveWorkflow(payload.workflow, !pinned); // pinless: under the skill rules it was written with
   } catch { // the fixed refusal; the workflow's diagnostics stay out of the state's
     throw malformed();
   }
@@ -212,9 +227,16 @@ function parseSnapshot(bytes: Buffer): VerifiedSnapshot {
   if (!hasKeys(prints, bound)) {
     throw stateError('snapshot', 'mismatch');
   }
+  const pins = pinned ? skillPinsSchema.safeParse(payload.skill_pins) : undefined;
+  if (pins !== undefined && (!pins.success || skillPinsProblem(workflow, pins.data) !== undefined)) {
+    throw malformed();
+  }
   return {
     digest: value.digest,
-    payload: { schema_version: 1, template_id: workflow.id, workflow, required_check_ids: checks as RequiredCheck[], floor_gaps: gaps as 'review'[], command_fingerprints: prints as Record<string, string | null> },
+    payload: {
+      schema_version: 1, template_id: workflow.id, workflow, required_check_ids: checks as RequiredCheck[], floor_gaps: gaps as 'review'[], command_fingerprints: prints as Record<string, string | null>,
+      ...(pins?.success === true ? { skill_pins: pins.data } : {}),
+    },
   };
 }
 
@@ -359,15 +381,16 @@ function fingerprints(workflow: Template, workspace: Workspace): Record<string, 
 // every layer, each layer settled and its quality floor validated: the loaded workflow, the settled
 // layers with their floor reports, and the floor gaps allowed. source: the settings folder
 // (configDir() by default), the overlay's text to check instead of its file's (loadWorkflow's
-// supplied) and the plan revision's cap check (loadWorkflow's caps: the editor's; a job's snapshot
-// passes none). A WorkflowError carries the diagnostics (the file, the field or the Task's entry, the
-// reason), never a supplied value.
+// supplied), the plan revision's cap check (loadWorkflow's caps: the editor's; a job's snapshot
+// passes none) and the registered skill IDs (loadWorkflow's members: a workflow claim's). A
+// WorkflowError carries the diagnostics (the file, the field or the Task's entry, the reason), never
+// a supplied value.
 export async function validateWorkflowLayers(
-  workspace: Workspace, config: Config, content: string, review: TaskReview | undefined, source?: { configRoot: string; overlay?: { text: string }; caps?: CapCheck },
+  workspace: Workspace, config: Config, content: string, review: TaskReview | undefined, source?: { configRoot: string; overlay?: { text: string }; caps?: CapCheck; members?: SkillMembers },
 ): Promise<{ loaded: LoadedWorkflow; settled: Settled; floorGaps: WorkflowSnapshotV1['floor_gaps'] }> {
   const ticket = parseFrontMatter(content)?.get('ticket');
   const task = taskWorkflow(content, ticket === undefined ? 'Task file' : `${TASK_DIR}/${ticket}.md`);
-  const loaded = await loadWorkflow(workspace.name, source?.configRoot ?? configDir(), task, source?.overlay, source?.caps);
+  const loaded = await loadWorkflow(workspace.name, source?.configRoot ?? configDir(), task, source?.overlay, source?.caps, source?.members);
   const settled = settle(loaded.layers, workspace, config, review);
   const reviewGap = settled.reports.some((report) => report.gaps.some((gap) => gap.floor === 'review'));
   const othersHold = settled.reports.every((report) => report.gaps.every((gap) => gap.floor === 'review'));
@@ -398,19 +421,25 @@ export async function validateWorkflowLayers(
 
 // The bytes of workflow.snapshot.json for a job of the workspace from the Task's text (content)
 // and its review key: the effective workflow checked at every layer, settled and validated
-// (validateWorkflowLayers). A WorkflowError carries the diagnostics.
-export async function prepareWorkflowSnapshot(workspace: Workspace, config: Config, content: string, review: TaskReview | undefined, configRoot: string = configDir()): Promise<Buffer> {
-  const { settled, floorGaps } = await validateWorkflowLayers(workspace, config, content, review, { configRoot });
-  return workflowSnapshotBytes(settled.layers.at(-1)!.workflow, settled.reports.at(-1)!, floorGaps, workspace);
+// (validateWorkflowLayers). skills: a workflow claim's (SkillClaim): its layers' skills checked
+// against the registry and the settled selection pinned into skill_pins; without it (a classic
+// claim) the snapshot is pinless and neither the registry nor a bundle is read. A WorkflowError
+// carries the diagnostics.
+export async function prepareWorkflowSnapshot(workspace: Workspace, config: Config, content: string, review: TaskReview | undefined, configRoot: string = configDir(), skills?: SkillClaim): Promise<Buffer> {
+  const { settled, floorGaps } = await validateWorkflowLayers(workspace, config, content, review, { configRoot, ...(skills !== undefined ? { members: skills.members } : {}) });
+  const workflow = settled.layers.at(-1)!.workflow;
+  return workflowSnapshotBytes(workflow, settled.reports.at(-1)!, floorGaps, workspace, skills === undefined ? undefined : await skills.pins(workflow));
 }
 
-// The file's bytes from the settled workflow, its floor report and gaps. The template's planning
-// (the stages before the job) is left out before the payload is serialized and hashed: the job
-// never runs it, and a difference in planning alone gives the same bytes and digest.
-export function workflowSnapshotBytes(settled: Template, report: FloorReport, floorGaps: WorkflowSnapshotV1['floor_gaps'], workspace: Workspace): Buffer {
+// The file's bytes from the settled workflow, its floor report and gaps, and a workflow claim's
+// pins. The template's planning (the stages before the job) is left out before the payload is
+// serialized and hashed: the job never runs it, and a difference in planning alone gives the same
+// bytes and digest.
+export function workflowSnapshotBytes(settled: Template, report: FloorReport, floorGaps: WorkflowSnapshotV1['floor_gaps'], workspace: Workspace, pins?: SkillPins): Buffer {
   const { planning: _planning, ...workflow } = settled;
   const payload: WorkflowSnapshotV1 = {
     schema_version: 1, template_id: workflow.id, workflow, required_check_ids: requiredChecks(report), floor_gaps: floorGaps, command_fingerprints: fingerprints(workflow, workspace),
+    ...(pins !== undefined ? { skill_pins: pins } : {}),
   };
   return Buffer.from(`${JSON.stringify({ digest: workflowSnapshotDigest(payload), payload }, null, 2)}\n`, 'utf8');
 }

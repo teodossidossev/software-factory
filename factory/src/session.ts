@@ -645,9 +645,8 @@ export class ImplementerSession {
       }
     }
     const denials = this.#denials;
-    // The prompt read before the wrapper: a guarded wrapper holds its scratch's lease until the turn's end.
-    const input = await promptInput(prompt, images);
-    const wrapper = await this.#wrapper(denials, this.#tmp);
+    const wrapper = await this.#wrapper(denials, this.#tmp); // A guarded wrapper holds its scratch's lease until the turn's end: a failed prompt read gives it back. Its pinned skills' instructions go first.
+    const input = await promptInput(wrapper !== undefined && 'observe' in wrapper ? wrapper.prompt(prompt) : prompt, images).catch(async (error: unknown) => { await (wrapper !== undefined && 'observe' in wrapper ? wrapper.dispose() : undefined); throw error; });
     // Closed while the folder, the denials or the wrapper were made (an abort): no turn starts.
     // close() waits for this drain, then removes the folder made here.
     if (this.#closed) {

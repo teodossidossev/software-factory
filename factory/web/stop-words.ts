@@ -164,6 +164,11 @@ const STOPS = {
     reason: 'Agent sign-in required', button: () => 'Tell it to go on',
     sentence: () => 'Sign in to the agent on this machine, then tell it to go on.',
   },
+  // src/execution/workflow-skill-launch.ts's SKILL_UNAVAILABLE_REASON, _BUTTON and _MESSAGE.
+  skill_unavailable: {
+    reason: 'Pinned skill unavailable', button: () => 'Open the job',
+    sentence: () => 'A skill pinned to this job is missing or corrupt. Restart with the current selection, or abort.',
+  },
   // A guarded workflow command or builtin: Retry runs the held step again, fresh.
   workflow_sandbox_unavailable: {
     reason: 'Workflow sandbox unavailable', button: () => 'Retry',

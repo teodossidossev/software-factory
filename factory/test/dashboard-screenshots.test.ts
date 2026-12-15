@@ -78,9 +78,10 @@ test('each file of factory/web/ shows its pages; every other file there and ever
     ['settings.ts', ['#settings']], ['engine.ts', ['#settings']], ['skills.ts', ['#settings']],
     ['worklog.ts', ['#settings', '#worklog']], ['worklog-day.ts', ['#worklog']], ['ticket-page.ts', ['#fixture/SF-4/ticket']], ['planner.ts', ['#fixture/SF-4/ticket']], ['setup.ts', ['#settings', '#new-ticket']],
     // The stop card's files show the stopped job too (SF-5, its gate_rounds stop); the stop words and
-    // the job's screens also the workflow agents' two stops (SF-9, SF-10) and the board; the Merge request
-    // screen's files every Merge request screen: the ready job's, the landing job's and the archived run's.
-    ['composer.ts', [J, S5, `${J}/mr`, ...LANDING_MR]], ['last-review.ts', [J]], ['stop-words.ts', ['#board', J, S5, '#fixture/SF-9', '#fixture/SF-10']], ['review-results.ts', [J, `${J}/mr`]],
+    // the job's screens also the workflow agents' two stops (SF-9, SF-10) and the board, the stop
+    // words also a pinned skill's stop (SF-15); the Merge request screen's files every Merge request
+    // screen: the ready job's, the landing job's and the archived run's.
+    ['composer.ts', [J, S5, `${J}/mr`, ...LANDING_MR]], ['last-review.ts', [J]], ['stop-words.ts', ['#board', J, S5, '#fixture/SF-9', '#fixture/SF-10', '#fixture/SF-15']], ['review-results.ts', [J, `${J}/mr`]],
     // The preparing job's strip shows the e2e run's Cypress note (SF-6); the job's screens and the
     // Merge request screen's layout also the Merge request screens of the four managed previews
     // (SF-11 to SF-14).

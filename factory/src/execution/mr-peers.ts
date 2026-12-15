@@ -26,6 +26,7 @@ export interface MrHandover {
 export interface MrReviews {
   startReview(job: Job): Promise<void>;
   unaccepted(job: Job, accepted: string[]): Promise<ReviewItem[]>;
+  holdsMr?(job: Job, resume: (job: Job) => Promise<void>, startRun: boolean, reached?: string): Promise<boolean>;
 }
 
 export interface MrStart {

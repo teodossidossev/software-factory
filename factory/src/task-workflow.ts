@@ -6,9 +6,12 @@
 //
 // overrides: up to MAX_OVERRIDES comma-separated `step-id:field=value` entries on one line, whose
 // raw text after `overrides:` (spaces, quotes and a comment included, the line ending not) takes at
-// most MAX_OVERRIDES_BYTES bytes of UTF-8. A field is model, effort, executor or enabled; a value is
-// taken literally, never substituted; enabled takes exactly true or false. A blank overrides (an
-// only comment included) is refused. Which steps exist, which
+// most MAX_OVERRIDES_BYTES bytes of UTF-8. A field is model, effort, executor, enabled or skills; a
+// value is taken literally, never substituted; enabled takes exactly true or false; skills takes
+// skill IDs joined by + (implement:skills=implement+tdd), in the order they are followed, each once,
+// or [] for none, and replaces the step's list whole. A blank overrides (an only comment included)
+// is refused. Whether a skill ID is registered is src/workflow-skills.ts's check, on a workflow
+// claim and in sf workflow validate. Which steps exist, which
 // executors are declared and what each step accepts is src/workflow.ts's check, against the
 // workflow the Task's overrides apply to. No diagnostic quotes a supplied value.
 import { parseFrontMatter } from './task-file.js';
@@ -17,12 +20,14 @@ import { ID_PATTERN } from './workflow-schema.js';
 
 export const MAX_OVERRIDES = 32;
 export const MAX_OVERRIDES_BYTES = 4096;
-export const OVERRIDE_FIELDS = ['model', 'effort', 'executor', 'enabled'] as const;
+export const OVERRIDE_FIELDS = ['model', 'effort', 'executor', 'enabled', 'skills'] as const;
 export type OverrideField = (typeof OVERRIDE_FIELDS)[number];
+// The value of skills that clears the step's list.
+export const NO_SKILLS = '[]';
 
 // One entry of overrides: its one-based place on the line, the step, the field and its value
-// (a boolean for enabled, the literal text otherwise).
-export type TaskOverride = { entry: number; step: string; field: OverrideField; value: string | boolean };
+// (a boolean for enabled, the ordered skill IDs for skills, the literal text otherwise).
+export type TaskOverride = { entry: number; step: string; field: OverrideField; value: string | boolean | string[] };
 
 export type TaskWorkflow = {
   // The Task file's name in diagnostics.
@@ -143,7 +148,16 @@ function parseOverrides(value: string | undefined, problem: (path: string, messa
       problem(at, `Executor names must match ${ID_PATTERN.source}.`);
       return;
     }
-    overrides.push({ entry, step, field: field as OverrideField, value: field === 'enabled' ? literal === 'true' : literal });
+    const skills = field !== 'skills' ? [] : literal === NO_SKILLS ? [] : literal.split('+').map((part) => part.trim());
+    if (skills.some((skill) => !ID_PATTERN.test(skill))) {
+      problem(at, `Skill IDs must match ${ID_PATTERN.source}, joined by + (or ${NO_SKILLS} for none).`);
+      return;
+    }
+    if (new Set(skills).size !== skills.length) {
+      problem(at, 'Skills must be distinct.');
+      return;
+    }
+    overrides.push({ entry, step, field: field as OverrideField, value: field === 'enabled' ? literal === 'true' : field === 'skills' ? skills : literal });
   });
   return overrides;
 }

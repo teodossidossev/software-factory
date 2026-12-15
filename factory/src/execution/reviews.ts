@@ -497,7 +497,7 @@ export class ReviewsPart {
       userMessages: (await jobUserMessages(this.#store.jobs, name, ticket)).filter((m) => m.iteration <= iteration),
       // A delta round's material; none when its delta can no longer be rebuilt (then recorded as skipped: a whole round).
       ...(await deltaMaterial(meta, patch, { mayTouch: await this.#mayTouch(job), fullPaths: this.#settings.config.gateFullPaths, sensitivePaths: this.#settings.config.sensitivePaths }, this.#deltaReads(job)).then((delta) => (delta === undefined ? {} : { delta }))),
-      ...(await reviewerSkills(await jobSkills(this.#settings.config.stateDir, this.#store.jobs.eventsPath(name, ticket)), role, this.#settings.config.reviewSkill, this.#settings.config.reviewSkillSet)),
+      ...((await (await import('../workflow-skills.js')).pinBearing(this.#store.jobs.dir(name, ticket))) ? await reviewerSkills({ folder: '', roles: { claude_review: [], codex_gate: [] } }, role, undefined) : await reviewerSkills(await jobSkills(this.#settings.config.stateDir, this.#store.jobs.eventsPath(name, ticket)), role, this.#settings.config.reviewSkill, this.#settings.config.reviewSkillSet)), // a pin-bearing job's reviewers: no recorded skill, role block or SF_REVIEW_SKILL
     };
   }
 
@@ -818,9 +818,9 @@ export class ReviewsPart {
   }
 
   // Whether the MR preparation of the job waits for its iteration's last review, which then calls
-  // resume at its end; with startRun, one its preparation did not start starts (LastReviewStep.holds).
-  holdsMr(job: Job, resume: (job: Job) => Promise<void>, startRun: boolean): Promise<boolean> {
-    return this.#lastReview.holds(job, resume, startRun);
+  // resume at its end; with startRun, one its preparation did not start starts (LastReviewStep.holds; reached: dispatch at the workflow's last_review step).
+  holdsMr(job: Job, resume: (job: Job) => Promise<void>, startRun: boolean, reached?: string): Promise<boolean> {
+    return this.#lastReview.holds(job, resume, startRun, reached);
   }
 
   // Whether a last review is under way.

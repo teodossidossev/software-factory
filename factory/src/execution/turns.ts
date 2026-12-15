@@ -80,7 +80,7 @@ export interface TurnsMr { conflictIdle(job: Job, live: Live, outcome: IdleOutco
 
 export interface TurnsReviews {
   startReview(job: Job): Promise<void>;
-  holdsMr(job: Job, resume: (job: Job) => Promise<void>, startRun: boolean): Promise<boolean>;
+  holdsMr(job: Job, resume: (job: Job) => Promise<void>, startRun: boolean, reached?: string): Promise<boolean>;
   imageRefs(job: Job, task: string): ImageRef[];
 }
 
@@ -497,7 +497,7 @@ export class TurnsPart {
         ? await this.#store.transition(counted, 'working', 'tests', undefined, undefined, applied.note)
         // from: awaiting_review, ready_for_human_review (checkFix, or a saved Fix), needs_human (fromStop, or a saved Fix)
         : await this.#store.transition(counted, 'working', 'fix', undefined, undefined, applied.note);
-    const command = implementCommand(ticket, (await jobSkills(this.#settings.config.stateDir, this.#store.jobs.eventsPath(workspaceName, ticket))).roles.implementer, fix);
+    const command = implementCommand(ticket, (await (await import('../workflow-skills.js')).pinBearing(this.#store.jobs.dir(workspaceName, ticket))) ? [] : (await jobSkills(this.#settings.config.stateDir, this.#store.jobs.eventsPath(workspaceName, ticket))).roles.implementer, fix); // a pin-bearing job's Fix: no recorded skill
     // A Fix the Task file shows cut or not at all goes whole in the prompt, right after the command.
     const fixBlock = appended.visibility === 'full' ? '' : fixSectionBlock(fix, appended.fullFix);
     let first = this.withChange(resumedFixPrompt(command, fixBlock), ticket, change);

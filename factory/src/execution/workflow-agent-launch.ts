@@ -65,6 +65,7 @@ import { ARBITER_DEADLINE_MS, ARBITER_REPLY_JSON_SCHEMA, arbiterReplySchema, COD
 import { type ArbiterReply, type ArbiterUsage, type ArbiterVendor, SANDBOX_REFUSAL_REASONS } from '../workflow-decision-records.js';
 import type { WorkflowCheckpointV1 } from '../workflow-checkpoint-schema.js';
 import type { EffectiveWorkflow } from '../workflow.js';
+import { type PinnedLaunch, pinnedLaunch, prepareWorkflowStepSkills, skillFailure, type SkillHold, type StepSkills, trustedLaunch } from './workflow-skill-launch.js';
 
 export { SANDBOX_UNAVAILABLE };
 export const ARBITER_VENDOR_UNAVAILABLE = 'arbiter_vendor_unavailable';
@@ -121,7 +122,7 @@ export interface SandboxRefusal {
 // decision request (sandbox_unavailable) or the native login hold, before any round or Fix logic.
 export type AgentHold =
   | { kind: 'needs_human'; code: typeof SANDBOX_UNAVAILABLE; message: string; refusal: SandboxRefusal }
-  | { kind: 'needs_human'; code: typeof WORKFLOW_AUTH_REFRESH_REQUIRED; message: string; vendor: ArbiterVendor };
+  | { kind: 'needs_human'; code: typeof WORKFLOW_AUTH_REFRESH_REQUIRED; message: string; vendor: ArbiterVendor } | SkillHold; // SkillHold: a pinned skill missing or corrupt
 // The first stderr line of an acknowledged launch: this, a space and the attempt's nonce.
 export const ACK_PREFIX = 'SF-ARBITER-READY';
 // The flags `codex exec --help` must show.
@@ -642,6 +643,7 @@ export interface AgentLaunch {
   // The Implementer's session handle its scratch owns for this run (agent-scratch.ts's
   // ownedImplementerSession), for the writing roles; null: none owned, the session starts fresh.
   ownedSession?: string | null | undefined;
+  pinned?: PinnedLaunch | undefined; // a pin-bearing job's selection (pinnedLaunch), in place of skills; undefined: pinless
 }
 
 // The option SessionOptions, ReviewOptions and GateOptions take; absent: the classic launch.
@@ -665,9 +667,10 @@ export async function agentLaunchFor(ports: WorkflowPorts, job: Job, role: Agent
   });
   const { config } = ports.settings;
   const workflow = recovery?.snapshot.payload.workflow;
-  const position = recovery?.checkpoint === undefined || workflow === undefined ? undefined : launchPosition(recovery.checkpoint, workflow, role);
+  const position = (await trustedLaunch(ports.settings.steps, job, role)) ?? (recovery?.checkpoint === undefined || workflow === undefined ? undefined : launchPosition(recovery.checkpoint, workflow, role)); // dispatch's step first
   const stepId = position?.stepId ?? role;
-  const recorded = await jobSkills(config.stateDir, ports.store.jobs.eventsPath(job.workspace, job.ticket)).catch(() => undefined);
+  const pinned = pinnedLaunch(recovery, role, position); // a pin-bearing snapshot's selection for the step (no recorded skills then)
+  const recorded = pinned !== undefined ? undefined : await jobSkills(config.stateDir, ports.store.jobs.eventsPath(job.workspace, job.ticket)).catch(() => undefined);
   const named = (names: readonly string[]): string[] => (recorded === undefined ? [] : names.map((name) => join(recorded.folder, name)));
   const jobDir = ports.store.jobs.dir(job.workspace, job.ticket);
   // The job's path denials, as its classic sessions get them (the gate's and the Implementer's). A
@@ -698,7 +701,7 @@ export async function agentLaunchFor(ports: WorkflowPorts, job: Job, role: Agent
       skillSources: [...new Set([...named(Object.values(recorded?.roles ?? {}).flat()), ...(config.reviewSkill === undefined ? [] : [config.reviewSkill]), ports.store.jobs.lastReviewSkillDir(job.workspace, job.ticket)])],
       // The grant as the claim froze it for the approved text (the approval is checked at the claim:
       // the Fix sections the run appends later change the Task's sha256, never the grant).
-      grant: job.workflow_write_grant, denials, denialsAgain: buildDenials,
+      grant: job.workflow_write_grant, denials, denialsAgain: buildDenials, ...(pinned !== undefined ? { pinned } : {}),
       ...(WRITE_ROLES.includes(role) ? { ownedSession: (await ownedImplementerSession(jobDir, job).catch(() => undefined)) ?? null } : {}),
     },
   };
@@ -715,6 +718,7 @@ export interface GuardedLaunch {
   // The entries its read denials listed (listedEntries of src/sandbox-restart.ts): what a start that
   // failed on one of them gone since is matched against.
   listed: readonly string[];
+  skills: readonly string[]; // a pin-bearing launch's mounted SKILL.md paths, in order (withSkills)
   wrapper(executable: string, binds?: readonly string[]): string[];
   command(executable: string, args: readonly string[]): string[];
   dispose(): Promise<void>;
@@ -725,8 +729,8 @@ export interface GuardedLaunch {
 // (hidden) are hidden again after every bind but the launch's own folders; its write denials inside
 // a writable worktree are read-only again (protectedPaths). Without denials the launch refuses
 // (mount_unsafe). inputs: files of the job's folder the step reads (the Task's images), restored
-// read-only where they are.
-export async function prepareGuardedLaunch(launch: AgentLaunch, hidden: readonly string[] = [], inputs: readonly string[] = []): Promise<GuardedLaunch | { refusal: SandboxRefusalReason }> {
+// read-only where they are. A pin-bearing launch's missing or corrupt skill is the hold.
+export async function prepareGuardedLaunch(launch: AgentLaunch, hidden: readonly string[] = [], inputs: readonly string[] = []): Promise<GuardedLaunch | { refusal: SandboxRefusalReason } | { hold: AgentHold }> {
   const { context } = launch;
   const vendor = context.executor.vendor;
   const preflight: SandboxRefusalReason | undefined = !launch.sandboxOn ? 'sandbox_disabled' : (launch.platform ?? process.platform) !== 'linux' ? 'unsupported_host'
@@ -747,20 +751,21 @@ export async function prepareGuardedLaunch(launch: AgentLaunch, hidden: readonly
     return { refusal: error instanceof GuardRefusal ? error.reason : 'scratch_unsafe' };
   }
   let policy: ProtectedPathPolicy;
-  let files: string[];
+  let files: string[], skills: StepSkills | undefined;
   const out = join(scratch.tmp, 'out');
   try {
-    const restore = [...launch.skills.map((skill) => ({ source: skill, target: join(scratch.config, 'skills', basename(skill)) })), ...inputs.map((path) => ({ source: path, target: path }))];
-    policy = await protectedPaths({ ...launch, workspace: context.workspace, home, role: context.role, restore, scratch: scratch.dir, denyWrite: launch.denials!.denyWrite });
+    skills = await prepareWorkflowStepSkills(launch, scratch);
+    const restore = [...(launch.pinned !== undefined ? [] : launch.skills).map((skill) => ({ source: skill, target: join(scratch.config, 'skills', basename(skill)) })), ...inputs.map((path) => ({ source: path, target: path }))];
+    policy = await protectedPaths({ ...launch, workspace: context.workspace, home, role: context.role, restore, scratch: scratch.dir, denyWrite: launch.denials!.denyWrite, skillPolicy: skills?.policy });
     files = HOST_FILES[vendor].map((name) => join(hostConfig, name)).filter(bindableFile);
     await mkdir(out, { mode: 0o700 });
   } catch (error) {
-    await scratch.end();
-    return { refusal: error instanceof GuardRefusal ? error.reason : 'mount_unsafe' };
+    await scratch.end().finally(() => skills?.dispose());
+    return skillFailure(error) ?? { refusal: error instanceof GuardRefusal ? error.reason : 'mount_unsafe' };
   }
   const nonce = randomBytes(16).toString('hex');
   return {
-    scratch, nonce, out, listed: listedEntries([...launch.denials!.denyRead, ...hidden]),
+    scratch, nonce, out, listed: listedEntries([...launch.denials!.denyRead, ...hidden]), skills: skills?.paths ?? [],
     env: vendor === 'claude' ? { CLAUDE_CONFIG_DIR: scratch.config, CLAUDE_CODE_TMPDIR: scratch.tmp, TMPDIR: scratch.tmp } : { CODEX_HOME: scratch.config, TMPDIR: scratch.tmp },
     // binds: the session's own temporary folder (its CLAUDE_CODE_TMPDIR, made by the session), read-write.
     wrapper: (executable, binds = []) => {
@@ -783,7 +788,7 @@ export async function prepareGuardedLaunch(launch: AgentLaunch, hidden: readonly
       ];
     },
     command: (executable, args) => guardedCommand(nonce, executable, args),
-    dispose: () => scratch.end(),
+    dispose: () => scratch.end().finally(() => skills?.dispose()),
   };
 }
 

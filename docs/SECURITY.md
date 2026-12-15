@@ -5,7 +5,13 @@ was last checked. The mechanics are in the [trust model](guide/trust-model.md); 
 found the gaps are in [audits/](audits/README.md). Update this file whenever a change moves a line
 between "protected" and "open", and after every audit.
 
-Last checked: 2026-12-14, the managed preview ("A handed-over checkout's preview runs without
+Last checked: 2026-12-14, skill selection on workflow jobs ("A workflow job's agents run guarded"
+below), by its unit tests in a sandbox where bubblewrap cannot start: a job claimed with skill pins
+builds mounts of only its step's pinned skills, as private read-only copies outside the discovery
+folders, hides your installed skills, masks the discovery folders of the worktree and the scratch,
+and stops before any provider starts when a pinned skill is missing or corrupt. The real-bubblewrap
+test of those mounts (`workflow-agent-guards.test.ts`) runs only on a host where bubblewrap starts.
+Before it: 2026-12-14, the managed preview ("A handed-over checkout's preview runs without
 network" below): the sandbox's arguments as built (the checkout read-only, the settings, the state,
 the provider homes, the credentials, `/run`, the other home entries by their real paths, the other
 workspaces' checkouts and the checkout's `.env` files hidden, no network, its own PID namespace,
@@ -293,6 +299,16 @@ refused), and the factory's test command passed in a sandbox without network on 
     review, the gate, Simplify and the last review; its `factory/workflows/`, every selected skill
     inside it, its `.git`, its agent configuration and the job's write denials read-only again;
   - the selected skills restored read-only, pinned by their real path when the launch is built;
+  - on a job claimed with skill pins, only its step's pinned skills: copied per launch from their
+    sealed, verified bundles into a private folder of the job (each `SKILL.md` set to
+    `disable-model-invocation: true`) and mounted read-only in the wrapper's own `/tmp`, outside
+    every skill discovery folder, where they can be neither written nor replaced; your installed
+    skills (`~/.agents/skills`, `SF_SKILLS_DIR`), the bundles and the copies' folder hidden; the
+    worktree's and the scratch's `.claude/skills`, `.agents/skills` and `.codex/skills` and the
+    scratch configuration's `skills` masked empty and read-only (made first where missing, in a
+    writable worktree too, whose `.agents` is then read-only); no recorded skill restored. A pinned
+    skill that is missing or corrupt starts no provider: the job stops at "Pinned skill unavailable"
+    (`skill_unavailable`, Restart or Abort);
   - a private scratch of the job (mode 0700, one writer per session, released on completion,
     Abort, Reset, Restart or supersession) as the provider's configuration folder, with an
     empty-object `.claude.json`; the host's `.credentials.json`, `settings.json` and

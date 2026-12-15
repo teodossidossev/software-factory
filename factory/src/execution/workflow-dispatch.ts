@@ -33,6 +33,7 @@ import { isGroup } from '../workflow-schema.js';
 import { place } from '../workflow-graph.js';
 import { type ArbiterGrant, carryingDecisions, type DecisionAnswer, type Resolved, stagedHooks } from './workflow-decisions.js';
 import type { WorkflowArbiter } from './workflow-arbiter.js';
+import { skillHeld, skillHeldRefusal } from './agent-holds.js';
 import { guardedRetryAt } from './workflow-guarded-retry.js';
 
 export type Engine = 'classic' | 'workflow';
@@ -312,6 +313,10 @@ export class WorkflowDispatch implements RunnerWork {
 
   async apply(request: RunnerRequest, id?: string): Promise<unknown> {
     const { engine, job } = await this.#engine();
+    // A pinned skill missing or corrupt (agent-holds.ts's skillHeld): no command goes on, on either route; Restart and Abort are no runner requests.
+    if (job !== undefined && skillHeld(job)) {
+      throw skillHeldRefusal();
+    }
     if (request.kind === 'limit_reset') {
       if (engine !== 'workflow' || job === undefined) {
         throw new FactoryError('invalid_state', 'The workflow\'s limit reset needs a job on the workflow engine; a classic job is resumed.');

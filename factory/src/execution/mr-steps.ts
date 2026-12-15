@@ -176,7 +176,7 @@ export class MrPart {
         return;
       }
       // No commit without a successful last review where the workspace (as #ready reads it) has one, but after a move's conflict turn.
-      const unreviewed = await lastReviewStop(this.#store.jobs, job, (used.lastReviewSkill = (await this.#settings.resolve(job.workspace).catch(() => live.workspace)).lastReviewSkill));
+      const unreviewed = await lastReviewStop(this.#store.jobs, job, (used.lastReviewSkill = (await this.#settings.resolve(job.workspace).catch(() => live.workspace)).lastReviewSkill), this.#settings.engine);
       if (unreviewed !== undefined) {
         await this.#mrText.settle(job, HUMAN_STOP);
         await needsHuman('last_review_failed', unreviewed);
@@ -208,10 +208,10 @@ export class MrPart {
       const mrText = { text: draft.text };
       const targetCommit = job.target_commit!;
       const reviewedTree = (await this.#store.jobs.readMeta(job.workspace, job.ticket, job.iteration)).commit_tree;
-      // A workflow job's gate: the MR text settled, the last review and the quality floor checked, the commit's attempt begun.
+      // A workflow job's gate: the MR text settled, the last review and the quality floor checked, the commit's attempt begun. At an eligible last review not run yet (wait) the review starts and MR preparation waits for its end (mrIdle again); one that cannot start is a stop.
       const gated = await this.#settings.steps?.gate(job, 'mr_text', { status: 'pass' }, { expect: ['commit'] });
       if (gated?.go === false) {
-        await this.#mrText.settle(job, HUMAN_STOP);
+        await (gated.wait !== 'last_review' ? this.#mrText.settle(job, HUMAN_STOP) : (await this.#peers.reviews.holdsMr?.(gated.job, (held) => this.mrIdle(held, live, outcome), true, gated.attempt?.startedAt ?? '')) ? undefined : needsHuman('mr_failed', `The last review of iteration ${job.iteration} could not start (a job without pinned skills needs last_review_skill in workspaces.json). Retry prepares the MR again.`));
         return;
       }
       // The first push's commit and rebase; a recovered pushed branch's one Clean commit on top of its merge.

@@ -5,24 +5,38 @@
 // workflow_auth_refresh_required hold, published with Go on and Abort and no decision request; and the
 // dashboard's words of both stops.
 import assert from 'node:assert/strict';
-import { chmod, mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
+import { spawnSync } from 'node:child_process';
+import { chmod, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, test } from 'node:test';
 import { authHold, claudeAuthFailed, codexAuthFailed, GuardedClaudeSpawn, runGuardedCodex, runGuardedStructured } from '../src/execution/agent-runs.js';
-import { publishHold, workflowSandboxStop } from '../src/execution/agent-holds.js';
+import { atHeldStep, heldError, publishHold, skillHeld, workflowSandboxStop } from '../src/execution/agent-holds.js';
+import { firstPrompt, implementCommand } from '../src/execution/prompts.js';
+import { frontMatter } from '../src/workflow-skills.js';
+import { pinnedLaunch, trustedLaunch, SKILL_UNAVAILABLE, SKILL_UNAVAILABLE_BUTTON, SKILL_UNAVAILABLE_MESSAGE, SKILL_UNAVAILABLE_REASON, skillHold, withSkills } from '../src/execution/workflow-skill-launch.js';
+import { WorkflowDispatch } from '../src/execution/workflow-dispatch.js';
+import { FactoryError } from '../src/errors.js';
+import { contentDigest, materializeSkillSource, openMirror, readSkillFiles } from '../src/skill-source-store.js';
 import {
   ACK_PREFIX, type AgentLaunch, AUTH_REFRESH_BUTTON, AUTH_REFRESH_INSTRUCTION, AUTH_REFRESH_REASON, type GuardedLaunch, guardedCommand, prepareGuardedLaunch, refusalHold,
   launchCurrent, launchPosition, WORKFLOW_AUTH_REFRESH_REQUIRED, WORKFLOW_SANDBOX_STOP,
 } from '../src/execution/workflow-agent-launch.js';
 import type { WorkflowCheckpointV1 } from '../src/workflow-checkpoint-schema.js';
-import type { Job } from '../src/jobs.js';
-import { STOPS } from '../src/stops.js';
+import { type Job, JobStore } from '../src/jobs.js';
+import { LastReviewStep, lastReviewStop } from '../src/execution/last-review-step.js';
+import { WorkflowSteps } from '../src/execution/workflow-dispatch-steps.js';
+import { recordLastReview } from '../src/execution/review-result-hooks.js';
+import { WorkflowCheckpointStore } from '../src/workflow-checkpoint.js';
+import { Redactor } from '../src/redact.js';
+import { tryLock } from '../src/pid-lock.js';
+import { lockPath } from '../src/runner.js';
+import { canonicalStop, STOPS } from '../src/stops.js';
 import { GATE_TASK, MAX_PRIVATE_OUTPUT_BYTES, runCodex } from '../src/gate.js';
 import { GuardRefusal } from '../src/protected-paths.js';
 import { SANDBOX_RESTARTS, type SandboxRestart, sandboxRestartLine } from '../src/sandbox-restart.js';
 import { runGate } from '../src/gate.js';
-import { runLastReview } from '../src/last-review.js';
+import { lastReviewPrompt, NO_SKILL_REVIEW_LINE, PINNED_REVIEW_LINE, runLastReview } from '../src/last-review.js';
 import { runReview } from '../src/review.js';
 import { type IdleOutcome, ImplementerSession } from '../src/session.js';
 import { runSimplify } from '../src/simplify.js';
@@ -97,7 +111,7 @@ async function fakes(bwrapBody: string): Promise<{ bwrap: string; provider: stri
 // A prepared launch whose wrapper is fixed and whose command is the real acknowledging one.
 function preparedWith(nonce: string): GuardedLaunch & { disposed: number } {
   const prepared = {
-    disposed: 0, scratch: {} as never, env: { CLAUDE_CONFIG_DIR: '/scratch/config' }, nonce, out: '/scratch/out', listed: [] as string[],
+    disposed: 0, scratch: {} as never, env: { CLAUDE_CONFIG_DIR: '/scratch/config' }, nonce, out: '/scratch/out', listed: [] as string[], skills: [] as string[],
     wrapper: () => ['--wrapper'],
     command: (executable: string, args: readonly string[]) => guardedCommand(nonce, executable, args),
     dispose: async () => {
@@ -466,4 +480,479 @@ test('SF-448: a guarded Implementer turn whose wrapper fails on a listed entry g
   assert.equal(always.launches, 1 + SANDBOX_RESTARTS);
   assert.equal(always.lines.length, SANDBOX_RESTARTS);
   assert.equal((await logOf(() => fakeLog(env))).length, 1, 'Claude Code never started under the failing wrappers');
+});
+
+// ---------- Pinned skills at each launch (ADR 0006, Part 4B) ----------
+
+// A source "pstack" (tdd with a support file and an executable, implement) in root's settings
+// folder as a bare mirror, its pin and, when sealed, its bundle under root's state folder.
+async function pstackSource(root: string, sealed = true): Promise<{ id: string; commit: string; content_sha256: string; skills: Record<string, string> }> {
+  const work = join(root, 'pstack-work');
+  const run = (cwd: string, ...args: string[]): string => {
+    const result = spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', ...args], { cwd, encoding: 'utf8' });
+    assert.equal(result.status, 0, result.stderr);
+    return result.stdout.trim();
+  };
+  await mkdir(join(work, 'skills', 'tdd'), { recursive: true });
+  await mkdir(join(work, 'skills', 'implement'), { recursive: true });
+  await writeFile(join(work, 'skills', 'tdd', 'SKILL.md'), '---\nname: tdd\ndisable-model-invocation: false\n---\nRed, then green.\n');
+  await writeFile(join(work, 'skills', 'tdd', 'notes.md'), 'support\n');
+  await writeFile(join(work, 'skills', 'tdd', 'run.sh'), '#!/bin/sh\n');
+  await chmod(join(work, 'skills', 'tdd', 'run.sh'), 0o755);
+  await writeFile(join(work, 'skills', 'implement', 'SKILL.md'), 'Implement it well.\n');
+  run(root, 'init', '-q', work);
+  run(work, 'add', '-A');
+  run(work, 'commit', '-qm', 'skills');
+  const commit = run(work, 'rev-parse', 'HEAD');
+  const mirror = join(root, 'config', 'skill-repositories', 'pstack');
+  await mkdir(join(root, 'config', 'skill-repositories'), { recursive: true });
+  run(root, 'clone', '-q', '--bare', work, mirror);
+  run(mirror, 'config', 'remote.origin.url', 'https://example.com/pstack');
+  const skills = { tdd: 'skills/tdd', implement: 'skills/implement' };
+  const pin = { id: 'pstack', commit, content_sha256: contentDigest(await readSkillFiles(await openMirror(join(root, 'config'), 'pstack'), commit, skills)), skills };
+  if (sealed) {
+    await materializeSkillSource(pin, { configRoot: join(root, 'config'), stateRoot: join(root, 'state') });
+  }
+  return pin;
+}
+
+// e2eLaunch's job made pin-bearing: its snapshot selects tdd then implement on its step, pinned.
+async function pinnedE2eLaunch(home: string, role: AgentLaunch['context']['role'], bwrapPath: string | undefined, sealed = true): Promise<AgentLaunch & { root: string; bundle: string }> {
+  const launch = await e2eLaunch(home, role, bwrapPath);
+  const root = join(launch.stateDir, '..');
+  const pin = await pstackSource(root, sealed);
+  const template = { schema_version: 1, id: 'mini', limits: { iterations: null, cost_usd: null, codex_tokens: null }, bindings: { executors: { claude: { kind: 'agent', handler: 'claude' } }, actions: { think: { executor: 'claude', handler: 'think' } } }, flow: { id: 'root', kind: 'sequential', children: [{ id: 'a', executor: 'claude', action: 'think', skills: ['tdd', 'implement'] }] } };
+  const pins = { pstack: { commit: pin.commit, content_sha256: pin.content_sha256, skills: pin.skills } };
+  const payload: WorkflowSnapshotV1 = { schema_version: 1, template_id: 'mini', workflow: buildWorkflow('mini', JSON.stringify(template)).workflow, required_check_ids: [], floor_gaps: [], command_fingerprints: {}, skill_pins: pins };
+  const digest = workflowSnapshotDigest(payload);
+  await writeWorkflowSnapshot(launch.jobDir, Buffer.from(`${JSON.stringify({ digest, payload }, null, 2)}\n`));
+  const legacy = join(launch.stateDir, 'skills', 'implement');
+  await mkdir(legacy, { recursive: true });
+  return {
+    ...launch, context: { ...launch.context, snapshot_digest: digest }, skills: [legacy], pinned: { pins, stepId: 'a', skills: ['tdd', 'implement'] }, root,
+    bundle: join(launch.stateDir, 'skill-sources', 'pstack', pin.commit, pin.content_sha256),
+  };
+}
+
+const MOUNTED = ['/tmp/sf-pinned-skills/1-tdd/SKILL.md', '/tmp/sf-pinned-skills/2-implement/SKILL.md'];
+const unseal = (path: string): void => {
+  spawnSync('chmod', ['-R', 'u+w', path]);
+};
+
+test('pinnedLaunch: the step dispatch began (a parallel child its own), an Implementer turn at a stop the newest Implementer step, MR rewrites and conflict turns the MR text step; pinless and unselected launches', () => {
+  const template = {
+    schema_version: 1, id: 'sel', limits: { iterations: null, cost_usd: null, codex_tokens: null },
+    bindings: {
+      executors: { claude: { kind: 'agent', handler: 'claude' }, codex: { kind: 'agent', handler: 'codex' } },
+      actions: { implement: { executor: 'claude', handler: 'implement' }, fix: { executor: 'claude', handler: 'fix' }, review: { executor: 'claude', handler: 'claude_review' }, gate: { executor: 'codex', handler: 'codex_gate' }, text: { executor: 'claude', handler: 'mr_text' } },
+    },
+    flow: {
+      id: 'root', kind: 'sequential', children: [
+        { id: 'implement', executor: 'claude', action: 'implement', skills: ['tdd', 'implement'] }, { id: 'fix', executor: 'claude', action: 'fix', skills: ['implement'] },
+        { id: 'round', kind: 'parallel', children: [{ id: 'r', executor: 'claude', action: 'review', skills: ['code-review'] }, { id: 'g', executor: 'codex', action: 'gate' }] },
+        { id: 'mr_text', executor: 'claude', action: 'text', skills: ['writing'] },
+      ],
+    },
+  };
+  const workflow = buildWorkflow('sel', JSON.stringify(template)).workflow;
+  const snapshot = { digest: 'f'.repeat(64), payload: { schema_version: 1, template_id: 'sel', workflow, required_check_ids: [], floor_gaps: [], command_fingerprints: {}, skill_pins: { s: { commit: 'a'.repeat(40), content_sha256: 'b'.repeat(64), skills: { tdd: 't', implement: 'i', 'code-review': 'c', writing: 'w' } } } } } as never;
+  const checkpoint = {
+    position: { stepId: 'round', attempt: 'A2' }, joins: { A2: { childAttempts: { r: 'A3', g: 'A4' } } },
+    attempts: { A0: { stepId: 'implement', startedAt: '2026-12-14T10:00:00.000Z', disposition: 'completed' }, A1: { stepId: 'fix', startedAt: '2026-12-14T11:00:00.000Z', disposition: 'completed' }, A2: { stepId: 'round', startedAt: '2026-12-14T12:00:00.000Z', disposition: 'active' }, A3: { stepId: 'r', startedAt: '2026-12-14T12:00:00.000Z', disposition: 'active' }, A4: { stepId: 'g', startedAt: '2026-12-14T12:00:00.000Z', disposition: 'active' } },
+  } as unknown as WorkflowCheckpointV1;
+  const at = (role: AgentLaunch['context']['role']) => pinnedLaunch({ snapshot, checkpoint }, role, launchPosition(checkpoint, workflow, role));
+  assert.deepEqual([at('review')?.stepId, at('review')?.skills], ['r', ['code-review']]);
+  assert.deepEqual([at('gate')?.stepId, at('gate')?.skills], ['g', []], 'a child without a list loads none');
+  assert.deepEqual([at('implementer')?.stepId, at('implementer')?.skills], ['fix', ['implement']], 'a Say at the round: the newest Implementer attempt');
+  assert.deepEqual([at('mr_text')?.stepId, at('rebase')?.stepId, at('rebase')?.skills], ['mr_text', 'mr_text', ['writing']]);
+  assert.deepEqual(at('simplify'), { pins: (snapshot as { payload: { skill_pins: unknown } }).payload.skill_pins, stepId: undefined, skills: [] });
+  const resumed = { ...checkpoint, position: { stepId: 'implement', attempt: 'A0' }, joins: {} } as unknown as WorkflowCheckpointV1;
+  assert.deepEqual(pinnedLaunch({ snapshot, checkpoint: resumed }, 'implementer', launchPosition(resumed, workflow, 'implementer'))?.skills, ['tdd', 'implement'], 'the step the job resumed at');
+  const pinless = { digest: 'f'.repeat(64), payload: { ...(snapshot as { payload: object }).payload, skill_pins: undefined } } as never;
+  assert.equal(pinnedLaunch({ snapshot: pinless, checkpoint }, 'review', { stepId: 'r' }), undefined);
+  assert.equal(pinnedLaunch(undefined, 'review', undefined), undefined);
+});
+
+test('a pin-bearing launch: the step\'s skills copied in order with model invocation off, bodies and support files kept, told first in every adapter\'s prompt, no recorded skill restored, the copies gone after', async () => {
+  const env = await newEnv('pinned-adapters');
+  const bwrap = await passThroughBwrap();
+  await reviewScript(env, [{ output: { verdict: 'clean', summary: 'Fine.', items: [], accepted_sensitive: [] } }]);
+  await codexScript(env, [{}]);
+  await script(env, [{}]);
+  const launch = await pinnedE2eLaunch(env.home, 'review', bwrap);
+  const prepared = await prepareGuardedLaunch(launch);
+  assert.ok('scratch' in prepared);
+  assert.deepEqual(prepared.skills, MOUNTED);
+  const copies = join(launch.jobDir, 'skill-copies');
+  const [attempt] = await readdir(copies);
+  const tdd = await readFile(join(copies, attempt!, '1-tdd', 'SKILL.md'), 'utf8');
+  assert.equal(tdd, '---\nname: tdd\ndisable-model-invocation: true\n---\nRed, then green.\n');
+  assert.equal(await readFile(join(copies, attempt!, '2-implement', 'SKILL.md'), 'utf8'), '---\ndisable-model-invocation: true\n---\nImplement it well.\n');
+  assert.equal(await readFile(join(copies, attempt!, '1-tdd', 'notes.md'), 'utf8'), 'support\n');
+  assert.equal((await stat(join(copies, attempt!, '1-tdd', 'run.sh'))).mode & 0o777, 0o500);
+  const args = prepared.wrapper('/bin/sh');
+  assert.ok(args.join('\0').includes(['--ro-bind', join(copies, attempt!), '/tmp/sf-pinned-skills'].join('\0')), 'the copies mounted read-only in the wrapper\'s /tmp');
+  assert.ok(!args.some((arg) => arg.endsWith(join('skills', 'implement')) && arg.startsWith(launch.stateDir)), 'no recorded skill restored');
+  await prepared.dispose();
+  assert.deepEqual(await readdir(copies), []);
+  const signal = new AbortController().signal;
+  const options = (agentLaunch: AgentLaunch) => ({ cwd: agentLaunch.worktree, claudePath: FAKE, sandbox: undefined, model: undefined, maxTurns: 3, signal, agentLaunch });
+  const told = (prompt: string, original: string): void => {
+    assert.equal(prompt, withSkills(original, MOUNTED));
+    assert.ok(prompt.startsWith('<skills>\n') && prompt.includes(`1. ${MOUNTED[0]}\n2. ${MOUNTED[1]}\n</skills>\n\n`) && prompt.endsWith(original), prompt);
+  };
+  await withHome(env.home, async () => {
+    assert.equal((await runReview('Review this.', options(launch))).ok, true);
+    const gate = await runGate('Gate this.', { codexPath: fakeCodex, cwd: launch.worktree, dir: launch.jobDir, model: undefined, timeoutMs: 30_000, signal, wrapper: ['--unused'], bwrapPath: bwrap, agentLaunch: { ...launch, context: { ...launch.context, role: 'gate', executor: { handler: '', vendor: 'codex' } } } });
+    assert.ok(gate.ok, gate.ok ? '' : gate.message);
+  });
+  told((await reviewLog(env))[0]!.prompt, 'Review this.');
+  told((await codexLog(env))[0]!.prompt, 'Gate this.');
+  const outcome = await withHome(env.home, () => new Promise<IdleOutcome>((resolve) => {
+    new ImplementerSession({ cwd: launch.worktree, maxTurns: 3, claudePath: FAKE, sandbox: undefined, agentLaunch: async () => ({ ...launch, context: { ...launch.context, role: 'implementer' } }) }, {
+      message: async () => undefined, prompt: async () => undefined, idle: async (ended) => resolve(ended),
+    }).send('Implement it.', []);
+  }));
+  assert.equal(outcome.ok, true, outcome.ok ? '' : outcome.message);
+  told((await fakeLog(env))[0]!.prompt, 'Implement it.');
+  assert.deepEqual(await readdir(copies), [], 'each attempt\'s copies removed at its end');
+  assert.equal(withSkills('Plain.', []), 'Plain.');
+  unseal(launch.root);
+});
+
+test('a missing or corrupt pinned skill is the skill_unavailable hold before any provider starts (no credit, no Fix); an absent bundle is rebuilt from the mirror; the guard\'s refusals stay sandbox_unavailable and come first', async () => {
+  const env = await newEnv('pinned-holds');
+  const bwrap = await passThroughBwrap();
+  await reviewScript(env, [{ output: { verdict: 'clean', summary: 'Fine.', items: [], accepted_sensitive: [] } }]);
+  // Absent: rebuilt from the mirror's local objects, then sealed and used.
+  const rebuilt = await pinnedE2eLaunch(env.home, 'review', bwrap, false);
+  const prepared = await prepareGuardedLaunch(rebuilt);
+  assert.ok('scratch' in prepared);
+  assert.equal((await stat(rebuilt.bundle)).mode & 0o777, 0o555);
+  await prepared.dispose();
+  // Corrupt: the hold, nothing left behind, the scratch's lease back (the next attempt holds the same).
+  unseal(rebuilt.bundle);
+  await writeFile(join(rebuilt.bundle, 'tdd', 'SKILL.md'), 'tampered\n');
+  assert.deepEqual(await prepareGuardedLaunch(rebuilt), { hold: skillHold() });
+  assert.deepEqual(await prepareGuardedLaunch(rebuilt), { hold: skillHold() });
+  assert.deepEqual(await readdir(join(rebuilt.jobDir, 'skill-copies')), []);
+  const signal = new AbortController().signal;
+  const structured = await withHome(env.home, () => runReview('Review this.', { cwd: rebuilt.worktree, claudePath: FAKE, sandbox: undefined, model: undefined, maxTurns: 3, signal, agentLaunch: rebuilt }));
+  assert.ok(!structured.ok && structured.hold?.code === SKILL_UNAVAILABLE && structured.hold.message === SKILL_UNAVAILABLE_MESSAGE);
+  const codex = await runGuardedCodex('Gate.', { codexPath: fakeCodex, cwd: rebuilt.worktree, dir: rebuilt.jobDir, model: undefined, timeoutMs: 1000, signal, wrapper: undefined, bwrapPath: bwrap, agentLaunch: { ...rebuilt, context: { ...rebuilt.context, role: 'gate', executor: { handler: '', vendor: 'codex' } } } }, GATE_TASK);
+  assert.ok(!codex.ok && codex.hold?.code === SKILL_UNAVAILABLE);
+  assert.deepEqual(codex.tokens, { input: 0, cached_input: 0, output: 0 });
+  const turn = await withHome(env.home, () => new Promise<IdleOutcome>((resolve) => {
+    new ImplementerSession({ cwd: rebuilt.worktree, maxTurns: 3, claudePath: FAKE, sandbox: undefined, agentLaunch: async () => ({ ...rebuilt, context: { ...rebuilt.context, role: 'implementer' } }) }, {
+      message: async () => undefined, prompt: async () => undefined, idle: async (ended) => resolve(ended),
+    }).send('Implement it.', []);
+  }));
+  assert.ok(!turn.ok && turn.code === SKILL_UNAVAILABLE && turn.hold?.code === SKILL_UNAVAILABLE);
+  await assert.rejects(readFile(join(env.home, 'fake-review.log')), 'no provider started');
+  // Missing: no bundle and no mirror.
+  const missing = await pinnedE2eLaunch(env.home, 'review', bwrap, false);
+  await rm(join(missing.root, 'config', 'skill-repositories'), { recursive: true, force: true });
+  assert.deepEqual(await prepareGuardedLaunch(missing), { hold: skillHold() });
+  // The guard first: the sandbox off refuses before any skill is read; a discovery folder that leads to / is unsafe.
+  assert.deepEqual(await prepareGuardedLaunch({ ...missing, sandboxOn: false }), { refusal: 'sandbox_disabled' });
+  const rooted = await pinnedE2eLaunch(env.home, 'review', bwrap);
+  await mkdir(join(rooted.worktree, '.claude'), { recursive: true });
+  await symlink('/', join(rooted.worktree, '.claude', 'skills'));
+  assert.deepEqual(await prepareGuardedLaunch(rooted), { refusal: 'mount_unsafe' });
+  for (const launch of [rebuilt, missing, rooted]) {
+    unseal(launch.root);
+  }
+});
+
+test('trusted launch: dispatch\'s one running attempt of the role\'s handler wins over the checkpoint\'s guess; the last review takes its own step begun or next in the flow; rewrites and conflict turns their newest MR text step', async () => {
+  const template = {
+    schema_version: 1, id: 'late', limits: { iterations: null, cost_usd: null, codex_tokens: null },
+    bindings: {
+      executors: { claude: { kind: 'agent', handler: 'claude' } },
+      actions: { text: { executor: 'claude', handler: 'mr_text' }, last: { executor: 'claude', handler: 'last_review' }, review: { executor: 'claude', handler: 'claude_review' } },
+    },
+    flow: {
+      id: 'root', kind: 'sequential', children: [
+        { id: 'text_a', executor: 'claude', action: 'text', skills: ['a'] },
+        { id: 'delivery', kind: 'sequential', children: [{ id: 'text_b', executor: 'claude', action: 'text', skills: ['b'] }, { id: 'last', executor: 'claude', action: 'last', skills: ['l'] }] },
+        { id: 'round', kind: 'parallel', children: [{ id: 'r1', executor: 'claude', action: 'review', skills: ['r'] }, { id: 'r2', executor: 'claude', action: 'review', skills: ['r'] }] },
+      ],
+    },
+  };
+  const workflow = buildWorkflow('late', JSON.stringify(template)).workflow;
+  const snapshot = { digest: 'f'.repeat(64), payload: { workflow, skill_pins: { s: { commit: 'a'.repeat(40), content_sha256: 'b'.repeat(64), skills: { a: 'a', b: 'b', l: 'l', r: 'r' } } } } } as never;
+  const attempt = (stepId: string, startedAt: string, disposition = 'completed') => ({ stepId, startedAt, disposition });
+  // The cursor at the delivery group, text_b begun after text_a: a rewrite and a conflict turn take text_b; the last review, not begun, its own next step.
+  const checkpoint = { position: { stepId: 'delivery', attempt: 'D' }, joins: {}, attempts: { A: attempt('text_a', '2026-12-14T10:00:00.000Z'), B: attempt('text_b', '2026-12-14T11:00:00.000Z'), D: attempt('delivery', '2026-12-14T11:00:00.000Z', 'active') } } as never;
+  for (const role of ['mr_text', 'rebase'] as const) {
+    assert.deepEqual(pinnedLaunch({ snapshot, checkpoint }, role, { stepId: 'delivery' })?.skills, ['b'], role);
+  }
+  assert.deepEqual(pinnedLaunch({ snapshot, checkpoint }, 'last_review', { stepId: 'delivery' })?.stepId, 'last');
+  const early = { ...(checkpoint as object), position: { stepId: 'text_a', attempt: 'A' }, attempts: { A: attempt('text_a', '2026-12-14T10:00:00.000Z', 'active') } } as never;
+  assert.deepEqual(pinnedLaunch({ snapshot, checkpoint: early }, 'mr_text', { stepId: 'text_a' })?.skills, ['a'], 'the running one');
+  assert.deepEqual(pinnedLaunch({ snapshot, checkpoint: early }, 'last_review', { stepId: 'text_a' })?.skills, ['l'], 'beside MR preparation, before its attempt');
+  // Dispatch's trusted step: asked per handler of the role; none or two running (undefined) leaves the checkpoint's.
+  const asked: string[] = [];
+  const steps = (answers: Record<string, { stepId: string; attempt: string } | undefined>) => ({ override: async (_job: Job, handler: string) => {
+    asked.push(handler);
+    return answers[handler] === undefined ? undefined : { launch: answers[handler]! };
+  } });
+  const job = { workspace: 'app', ticket: 'T-1' } as Job;
+  assert.deepEqual(await trustedLaunch(steps({ fix: { stepId: 'fix', attempt: 'F1' } }), job, 'implementer'), { stepId: 'fix', attempt: 'F1' });
+  assert.deepEqual(asked, ['implement', 'fix']);
+  assert.deepEqual(await trustedLaunch(steps({ claude_review: { stepId: 'r2', attempt: 'R2' } }), job, 'review'), { stepId: 'r2', attempt: 'R2' });
+  assert.equal(await trustedLaunch(steps({}), job, 'review'), undefined);
+  assert.equal(await trustedLaunch(undefined, job, 'review'), undefined, 'a launch without dispatch');
+  assert.deepEqual(pinnedLaunch({ snapshot, checkpoint }, 'review', { stepId: 'r2' })?.skills, ['r'], 'same-handler siblings carry one list (src/workflow-graph.ts)');
+});
+
+test('a writable worktree\'s missing discovery folders are made and masked, their parents read-only again; a read-only worktree is left as it is; an unterminated front matter is refused', async () => {
+  const env = await newEnv('pinned-masks');
+  const bwrap = await passThroughBwrap();
+  const writing = await pinnedE2eLaunch(env.home, 'implementer', bwrap);
+  const prepared = await prepareGuardedLaunch({ ...writing, context: { ...writing.context, role: 'implementer' } });
+  assert.ok('scratch' in prepared);
+  const args = prepared.wrapper('/bin/sh').join('\0');
+  for (const name of ['.claude/skills', '.agents/skills', '.codex/skills']) {
+    const path = join(writing.worktree, name);
+    assert.equal((await stat(path)).isDirectory(), true, name);
+    assert.ok(args.includes(['--tmpfs', path, '--remount-ro', path].join('\0')), `${name} masked`);
+  }
+  assert.ok(args.includes(['--ro-bind', join(writing.worktree, '.agents'), join(writing.worktree, '.agents')].join('\0')), '.agents read-only again: it cannot be renamed away');
+  for (const name of ['.claude/skills', '.agents/skills', '.codex/skills', 'config/skills', 'home/.claude/skills']) {
+    assert.ok(args.includes(join(prepared.scratch.dir, name)), `the scratch's ${name} masked`);
+  }
+  await prepared.dispose();
+  const reading = await pinnedE2eLaunch(env.home, 'review', bwrap);
+  const readOnly = await prepareGuardedLaunch(reading);
+  assert.ok('scratch' in readOnly);
+  await assert.rejects(stat(join(reading.worktree, '.agents')), 'nothing made in a read-only worktree');
+  await readOnly.dispose();
+  assert.throws(() => frontMatter('---\nname: x\nNo closing line.\n'), /unterminated/);
+  assert.throws(() => frontMatter('---\nname: x\nmore ---\n'), /unterminated/, 'a line that only ends in ---');
+  assert.deepEqual(frontMatter('No front matter.\n').fields, undefined);
+  // An alias without its anchor parses without an error and fails only when resolved: refused here.
+  assert.throws(() => frontMatter('---\nname: *missing\n---\nBody\n'), /malformed front matter/);
+  assert.deepEqual(frontMatter('---\nbase: &a x\nname: *a\n---\nBody\n').fields, { base: 'x', name: 'x' });
+  assert.equal(frontMatter('---\nname: x\n---\nBody\n').body, 'Body\n');
+  // A discovery parent reached through a link (here to a folder outside the worktree without skills):
+  // a writing role refuses before anything is mounted, a read-only role (which cannot replace it) runs.
+  const outside = join(writing.root, 'outside-agents');
+  await mkdir(outside, { recursive: true });
+  const linked = await pinnedE2eLaunch(env.home, 'implementer', bwrap);
+  await symlink(outside, join(linked.worktree, '.agents'));
+  assert.deepEqual(await prepareGuardedLaunch({ ...linked, context: { ...linked.context, role: 'implementer' } }), { refusal: 'mount_unsafe' });
+  assert.deepEqual(await readdir(outside), [], 'nothing made through the link');
+  const linkedReading = await pinnedE2eLaunch(env.home, 'review', bwrap);
+  await symlink(outside, join(linkedReading.worktree, '.agents'));
+  const allowed = await prepareGuardedLaunch(linkedReading);
+  assert.ok('scratch' in allowed);
+  await allowed.dispose();
+  for (const launch of [writing, reading, linked, linkedReading]) {
+    unseal(launch.root);
+  }
+});
+
+test('lastReviewStop: a classic run requires the last review where the workspace has one; a workflow run is never stopped there (dispatch\'s last_review step decides)', async () => {
+  const jobs = new JobStore(await tempDir());
+  const job = { workspace: 'app', ticket: 'T-1', iteration: 2, created_at: '2026-12-14T10:00:00.000Z', mr_conflict_turn: false } as Job;
+  await mkdir(jobs.iterationDir('app', 'T-1', 2), { recursive: true });
+  assert.equal(await lastReviewStop(jobs, job, undefined), undefined);
+  assert.equal(await lastReviewStop(jobs, job, '/skills/last'), 'The last review of iteration 2 did not run. The MR was not prepared. Retry runs it with the MR preparation.');
+  assert.equal(await lastReviewStop(jobs, { ...job, engine: 'workflow' }, '/skills/last'), undefined);
+  assert.notEqual(await lastReviewStop(jobs, { ...job, engine: 'workflow', workflow_superseded: 'delivery' } as Job, '/skills/last'), undefined, 'a run pinned to classic: as classic');
+});
+
+// A workflow job in MR preparation, its flow text (MR text), last (last review, its when given), commit;
+// the checkpoint's cursor active at the MR text step; dispatch's gate at the MR text's boundary, its
+// transitions, the checkpoint, and a last review's record and unified result written as one that ran.
+async function atLastReview(when: object): Promise<{ gate: () => Promise<{ go: boolean; wait?: string; attempt?: { startedAt: string } }>; checkpoint: () => Promise<WorkflowCheckpointV1>; transitions: string[]; reviewed: (pass: boolean, started?: string) => Promise<void> }> {
+  const state = await tempDir();
+  const jobs = new JobStore(state);
+  const at = '2026-12-14T10:00:00.000Z';
+  const job = {
+    workspace: 'app', ticket: 'T-1', branch: 'T-1-x', base: 'main', base_commit: null, target_commit: null, worktree: '/work/app', prepared_commit: null, mr_attempts: 1, mr_conflict_turn: false,
+    state: 'preparing_mr', iteration: 1, fixes: 0, gate_fixes: 0, gate_tokens: 0, session_id: null, created_at: at, updated_at: at, mr: null, engine: 'workflow',
+  } as unknown as Job;
+  const template = {
+    schema_version: 1, id: 'lr', facts: ['last_review_configured'], limits: { iterations: null, cost_usd: null, codex_tokens: null },
+    bindings: { executors: { claude: { kind: 'agent', handler: 'claude' }, builtin: { kind: 'builtin', handler: 'builtin' } }, actions: { text: { executor: 'claude', handler: 'mr_text' }, last: { executor: 'claude', handler: 'last_review' }, commit: { executor: 'builtin', handler: 'commit' } } },
+    flow: { id: 'root', kind: 'sequential', children: [{ id: 'text', executor: 'claude', action: 'text' }, { id: 'last', executor: 'claude', action: 'last', when }, { id: 'commit', executor: 'builtin', action: 'commit' }] },
+  };
+  const dir = jobs.dir('app', 'T-1');
+  const payload = { schema_version: 1, template_id: 'lr', workflow: buildWorkflow('lr', JSON.stringify(template)).workflow, required_check_ids: [], floor_gaps: [], command_fingerprints: {}, skill_pins: {} } as WorkflowSnapshotV1;
+  await writeWorkflowSnapshot(dir, Buffer.from(JSON.stringify({ digest: workflowSnapshotDigest(payload), payload })));
+  await jobs.write(job);
+  await mkdir(jobs.iterationDir('app', 'T-1', 1), { recursive: true });
+  const held = await tryLock(lockPath(dir));
+  assert.ok('held' in held);
+  const store = new WorkflowCheckpointStore(dir, job, new Redactor({ cwd: dir, env: {}, secrets: [] }));
+  const atText = { stepId: 'text', attempt: null, iterations: 0, edgeUses: {} };
+  await store.initialize(atText, { facts: { last_review_configured: true }, results: {}, usage: { claude_usd: { total: 0, complete: true }, codex_tokens: { total: 0, complete: true } }, now: 0, edgeCapSettings: {} } as never);
+  await store.beginAttempt(atText, at, []);
+  const transitions: string[] = [];
+  const ports = {
+    store: {
+      jobs, job: async (workspace: string, ticket: string) => (await jobs.read(workspace, ticket))!,
+      transition: async (current: Job, to: Job['state'], action: string, error?: { code: string; message: string }) => {
+        transitions.push(`${to} ${action} ${error?.code}`);
+        const next = { ...current, state: to, ...(error !== undefined ? { error } : {}) } as Job;
+        await jobs.write(next);
+        return next;
+      },
+    },
+    locks: { locked: <T>(work: () => Promise<T>) => work(), gitLocked: <T>(_workspace: string, work: () => Promise<T>) => work() },
+    settings: { config: { stateDir: state, review: true, gate: { on: false } }, engine: () => 'workflow', resolve: async () => ({ name: 'app', lastReviewSkill: '/skills/last' }) },
+  } as never;
+  after(() => held.held.release());
+  return {
+    // The MR text valid (its turn ended), unpublished: its pass is the boundary's, no result to bind.
+    gate: async () => new WorkflowSteps(ports).gate((await jobs.read('app', 'T-1')) ?? job, 'mr_text', { status: 'pass', unpublished: true }, { expect: ['commit'] }),
+    checkpoint: async () => (await store.load())!,
+    transitions,
+    // A review that ran, started now (after the attempt the gate began) unless started is given.
+    reviewed: async (pass, started = new Date().toISOString()) => {
+      const ended = { usage: null, model: null, startedAt: started, endedAt: started };
+      await jobs.writeLastReview('app', 'T-1', 1, pass ? { reviewer: 'claude', summary: 'Fine.', comments: [], dropped: 0, skill: null, cost_usd: null, model: null, started_at: started, ended_at: started }
+        : { reviewer: 'claude', error: 'It broke.', timed_out: false, skill: null, started_at: started, ended_at: started });
+      await recordLastReview(jobs, job, 1, (pass ? { ok: true, output: { summary: 'Fine.', comments: [] }, ...ended } : { ok: false, message: 'It broke.', ...ended }) as never, { reviewModel: undefined, reviewEffort: undefined } as never);
+    },
+  };
+}
+
+test('an eligible last_review step dispatch reaches: the boundary waits and launches the review (no stop), and only its pass lets the step pass', async () => {
+  const at = await atLastReview({ result: 'text', status: 'pass' });
+  const waiting = await at.gate();
+  assert.deepEqual([waiting.go, waiting.wait, at.transitions], [false, 'last_review', []], 'wait: the boundary launches the review');
+  const checkpoint = await at.checkpoint();
+  assert.equal(checkpoint.position.stepId, 'last', 'dispatch itself is at the last review, its attempt begun');
+  assert.equal(checkpoint.results.last, undefined);
+  // The review ran and passed: the next gate passes the step and goes on to the commit.
+  await at.reviewed(true);
+  const passed = await at.gate();
+  assert.equal(passed.go, true);
+  assert.equal((await at.checkpoint()).results.last?.status, 'pass');
+  assert.equal((await at.checkpoint()).position.stepId, 'commit');
+  assert.deepEqual(at.transitions, []);
+});
+
+test('a last_review step dispatch finds ineligible is skipped by dispatch\'s own rules: no wait, no launch, the flow goes on to the commit', async () => {
+  const at = await atLastReview({ result: 'text', status: 'fail' });
+  const answer = await at.gate();
+  assert.deepEqual([answer.go, answer.wait], [true, undefined]);
+  assert.equal((await at.checkpoint()).results.last, undefined, 'skipped: no result');
+  assert.equal((await at.checkpoint()).position.stepId, 'commit');
+  assert.deepEqual(at.transitions, []);
+});
+
+test('a last_review step with no launched review never passes: each gate waits again and stops with nothing; a review that ran and failed is the classic stop', async () => {
+  const at = await atLastReview({ fact: 'last_review_configured', equals: true });
+  for (let round = 0; round < 2; round += 1) {
+    const answer = await at.gate();
+    assert.deepEqual([answer.go, answer.wait], [false, 'last_review'], `round ${round}`);
+    assert.notEqual((await at.checkpoint()).results.last?.status, 'pass');
+  }
+  assert.deepEqual(at.transitions, [], 'never last_review_failed for a review nobody launched');
+  await at.reviewed(false);
+  const failed = await at.gate();
+  assert.equal(failed.go, false);
+  assert.deepEqual(at.transitions, ['needs_human mr_turn_end last_review_failed']);
+  assert.notEqual((await at.checkpoint()).results.last?.status, 'pass');
+});
+
+test('a last review record from before the last_review attempt dispatch began is no result for it: the gate waits again (a fresh review launches), never passes on it', async () => {
+  const at = await atLastReview({ fact: 'last_review_configured', equals: true });
+  assert.equal((await at.gate()).wait, 'last_review');
+  const begun = (await at.checkpoint()).attempts[(await at.checkpoint()).position.attempt!]!.startedAt;
+  // A passing record of a review that started before this attempt (an earlier attempt's, or a repeated step's).
+  await at.reviewed(true, '2026-01-01T00:00:00.000Z');
+  const again = await at.gate();
+  assert.deepEqual([again.go, again.wait, again.attempt?.startedAt], [false, 'last_review', begun]);
+  assert.notEqual((await at.checkpoint()).results.last?.status, 'pass');
+  // The review of this attempt passes it.
+  await at.reviewed(true);
+  assert.equal((await at.gate()).go, true);
+  assert.equal((await at.checkpoint()).results.last?.status, 'pass');
+});
+
+test('LastReviewStep on a workflow run: no launch before dispatch reaches the step; reached, a launch even without last_review_skill on a pin-bearing job, none on a pinless one; a record from before the attempt is replaced, one since it is kept', async () => {
+  const state = await tempDir();
+  const jobs = new JobStore(state);
+  const at = '2026-12-14T10:00:00.000Z';
+  const job = { workspace: 'app', ticket: 'T-1', branch: 'T-1-x', base: 'main', iteration: 1, created_at: at, updated_at: at, worktree: state, engine: 'workflow', state: 'preparing_mr' } as unknown as Job;
+  const write = async (pins: object | undefined): Promise<void> => {
+    const template = { schema_version: 1, id: 'lr', limits: { iterations: null, cost_usd: null, codex_tokens: null }, bindings: { executors: { claude: { kind: 'agent', handler: 'claude' } }, actions: { last: { executor: 'claude', handler: 'last_review' } } }, flow: { id: 'root', kind: 'sequential', children: [{ id: 'last', executor: 'claude', action: 'last' }] } };
+    const payload = { schema_version: 1, template_id: 'lr', workflow: buildWorkflow('lr', JSON.stringify(template)).workflow, required_check_ids: [], floor_gaps: [], command_fingerprints: {}, ...(pins === undefined ? {} : { skill_pins: pins }) } as WorkflowSnapshotV1;
+    await writeWorkflowSnapshot(jobs.dir('app', 'T-1'), Buffer.from(JSON.stringify({ digest: workflowSnapshotDigest(payload), payload })));
+  };
+  await mkdir(jobs.iterationDir('app', 'T-1', 1), { recursive: true });
+  const step = new LastReviewStep({
+    store: { jobs, job: async () => job, transition: async (current: Job) => current }, locks: { locked: <T>(work: () => Promise<T>) => work() }, sessions: { afterSession: async () => undefined },
+    runner: { runnerJob: () => undefined }, stop: { isStopping: () => false },
+    settings: { config: { stateDir: state, reviewModel: undefined, reviewMaxTurns: 1, claudePath: '/nonexistent/claude', sandbox: undefined }, resolve: async () => ({ name: 'app', workCheckout: state }) },
+  } as never);
+  const holds = async (reached?: string): Promise<boolean> => {
+    const held = await step.holds(job, async () => undefined, true, reached);
+    await step.stopAll(); // the launched run cancelled: its end is never applied
+    return held;
+  };
+  await write({});
+  assert.equal(await holds(undefined), false, 'not reached: nothing starts, the setting or not');
+  assert.equal(await holds(at), true, 'reached on a pin-bearing job without the setting: the review starts, MR preparation waits');
+  await write(undefined);
+  assert.equal(await holds(at), false, 'a pinless job without last_review_skill: nothing starts (MR preparation stops, naming it)');
+  await write({});
+  await jobs.writeLastReview('app', 'T-1', 1, { reviewer: 'claude', summary: 'Fine.', comments: [], dropped: 0, skill: null, cost_usd: null, model: null, started_at: '2026-12-14T09:00:00.000Z', ended_at: '2026-12-14T09:00:00.000Z' });
+  assert.equal(await holds(at), true, 'a record from before the attempt: a fresh review starts');
+  await jobs.writeLastReview('app', 'T-1', 1, { reviewer: 'claude', summary: 'Fine.', comments: [], dropped: 0, skill: null, cost_usd: null, model: null, started_at: '2026-12-14T10:01:00.000Z', ended_at: '2026-12-14T10:02:00.000Z' });
+  assert.equal(await holds(at), false, 'a record since the attempt: no second run');
+});
+
+test('a pin-bearing job: the last review reviews by its pinned skills or, without any, by the Task and the rules; Start, a fresh Resume and a Fix carry no /implement', () => {
+  const input = { ticket: 'T-1', iteration: 2, task: 'The task.', patch: Buffer.from('+a\n'), patchTruncated: false };
+  const legacy = lastReviewPrompt({ ...input, method: { text: 'The method.', omitted: [] } });
+  assert.ok(legacy.includes('<review_method>\nThe method.\n</review_method>') && legacy.includes('the way the review method below says'));
+  const none = lastReviewPrompt({ ...input, method: { pinned: 0 } });
+  assert.ok(!none.includes('<review_method>') && none.split('\n')[2] === NO_SKILL_REVIEW_LINE, none);
+  assert.equal(none.split('\n')[3], '- Do not spawn sub-agents and ask nothing.', 'no method to read instead');
+  assert.equal(NO_SKILL_REVIEW_LINE, 'Review the Patch and changed files against the Task and repository rules. Give concrete advice anchored to lines on the Patch\'s added side.');
+  const pinned = lastReviewPrompt({ ...input, method: { pinned: 2 } });
+  assert.ok(!pinned.includes('<review_method>') && pinned.split('\n')[2] === PINNED_REVIEW_LINE, pinned);
+  assert.ok(pinned.split('\n')[3]!.includes('Where a skill says to run a command'));
+  assert.ok(!firstPrompt('T-1', [], '', [], '').includes('/implement'));
+  assert.ok(firstPrompt('T-1', [], '').startsWith('/implement '), 'classic: its default');
+  assert.equal(implementCommand('T-1', [], 3), '.software-factory/T-1.md Fix 3');
+});
+
+test('the skill hold publishes its native stop (Restart or Abort, ungrouped, no request); it is no held step and every routed command is refused before dispatch', async () => {
+  const transitions: Array<{ to: string; action: string; error: unknown }> = [];
+  const ports = { store: { transition: async (job: Job, to: string, action: string, error: unknown) => {
+    transitions.push({ to, action, error });
+    return job;
+  } }, locks: {}, settings: { config: {} } } as never;
+  const job = { workspace: 'app', ticket: 'T-1', state: 'working' } as Job;
+  assert.equal(await publishHold(ports, job, { ok: false, hold: skillHold() }, { action: 'publish' }), true);
+  assert.deepEqual(await heldError(ports, job, skillHold()), { code: SKILL_UNAVAILABLE, message: SKILL_UNAVAILABLE_MESSAGE });
+  assert.deepEqual(transitions, [{ to: 'needs_human', action: 'publish', error: { code: 'skill_unavailable', message: 'A skill pinned to this job is missing or corrupt. Restart with the current selection, or abort.' } }]);
+  const held = { state: 'needs_human', error: { code: SKILL_UNAVAILABLE, message: SKILL_UNAVAILABLE_MESSAGE } } as Job;
+  assert.equal(atHeldStep(held), false);
+  assert.equal(skillHeld(held), true);
+  assert.equal(skillHeld({ ...held, state: 'aborted' }), false);
+  assert.deepEqual([STOPS.skill_unavailable.kind, STOPS.skill_unavailable.group, STOPS.skill_unavailable.actions.map((action) => action.id)], ['error', null, ['restart', 'abort']]);
+  assert.equal(canonicalStop(SKILL_UNAVAILABLE, SKILL_UNAVAILABLE_MESSAGE, new Date()), 'skill_unavailable');
+  const source = await readFile(new URL('../../web/stop-words.ts', import.meta.url), 'utf8');
+  const entry = /^ {2}skill_unavailable: \{\n {4}reason: '([^']+)', button: \(\) => '([^']+)',\n {4}sentence: \(\) => '([^']+)',$/m.exec(source);
+  assert.ok(entry !== null, 'web/stop-words.ts has the skill hold\'s words');
+  assert.deepEqual(entry.slice(1), [SKILL_UNAVAILABLE_REASON, SKILL_UNAVAILABLE_BUTTON, SKILL_UNAVAILABLE_MESSAGE]);
+  assert.deepEqual([SKILL_UNAVAILABLE_REASON, SKILL_UNAVAILABLE_BUTTON], ['Pinned skill unavailable', 'Open the job']);
+  // Every command a runner applies is refused at the hold, on either engine, before the workflow routes it.
+  for (const engine of ['workflow', 'classic'] as const) {
+    const applied: string[] = [];
+    const classic = { apply: async (request: { kind: string }) => applied.push(request.kind), resume: async () => undefined } as never;
+    const dispatch = new WorkflowDispatch(classic, { firstTurn: async () => applied.push('firstTurn'), checkResume: async () => undefined, checkSend: async () => undefined, command: async () => ({ kind: 'fallback' }) } as never, () => engine, async () => ({ ...held, workspace: 'app', ticket: 'T-1', engine }) as Job);
+    for (const request of [{ kind: 'say', message: 'Go on.' }, { kind: 'retry' }, { kind: 'accept' }, { kind: 'resume', message: '' }, { kind: 'turn', prompt: 'x' }] as const) {
+      await assert.rejects(dispatch.apply(request), (error: unknown) => error instanceof FactoryError && error.code === 'invalid_state' && /restart the job with the current selection, or abort it/.test(error.message), `${engine} ${request.kind}`);
+    }
+    assert.deepEqual(applied, []);
+  }
 });

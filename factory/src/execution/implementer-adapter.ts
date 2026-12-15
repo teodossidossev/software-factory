@@ -21,6 +21,7 @@ import { pathDenials } from '../sandbox-denials.js';
 import { factoryTokens } from '../secrets.js';
 import { type FinishedTurn, type IdleOutcome, ImplementerSession, type LimitAnswer, type LimitedTurn, type PromptSender, type SettledTurn, type StartedTurn } from '../session.js';
 import { implementerSkills, jobSkills } from '../skills.js';
+import { pinBearing } from '../workflow-skills.js';
 import { CONTINUE_PROMPT, limitDecision, worktreeChanged, type WorktreeState, worktreeState } from '../turn-limit.js';
 import { loginExpired, resolveParkLimit, type UsageLimit, usageLimit } from '../usage-limit.js';
 import type { Diagnostics } from '../turn-failure.js';
@@ -152,7 +153,8 @@ class ImplementerAdapter {
         smokeMode: probe !== undefined,
         // The Implementer's skills the job's start recorded, in the folder it recorded (else the snapshot
         // link), bound read-only under the wrapper of each turn: a later sync or choice does not change them.
-        skills: () => implementerSkills(config.stateDir, jobs.eventsPath(name, ticket)),
+        // A pin-bearing job has none recorded (its pinned skills are its guarded launch's).
+        skills: async () => ((await pinBearing(jobs.dir(name, ticket))) ? [] : implementerSkills(config.stateDir, jobs.eventsPath(name, ticket))),
         // Built by the session's first turn, again for every session the factory creates, with
         // the session's own temporary folder kept; under the wrapper (the sandbox on) its skills readable.
         pathDenials: (sessionTmp) => pathDenials({
@@ -266,7 +268,8 @@ class ImplementerAdapter {
       // it closes the session).
       void this.#recordSession(message.session_id);
     }
-    if (message.type === 'system' && message.subtype === 'init' && !message.slash_commands.includes(IMPLEMENT_SKILL) && (await jobSkills(stateDir, jobs.eventsPath(this.#name, this.#ticket))).roles.implementer.includes(IMPLEMENT_SKILL)) {
+    // A pin-bearing job asks for no implement skill by its command (its pinned skills are read, never invoked).
+    if (message.type === 'system' && message.subtype === 'init' && !message.slash_commands.includes(IMPLEMENT_SKILL) && !(await pinBearing(this.#dir)) && (await jobSkills(stateDir, jobs.eventsPath(this.#name, this.#ticket))).roles.implementer.includes(IMPLEMENT_SKILL)) {
       await this.#recordSkillMissing();
     }
   }

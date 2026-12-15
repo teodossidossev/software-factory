@@ -1035,6 +1035,14 @@
                   }
                 ]
               },
+              "skills": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "pattern": "^[a-z][a-z0-9_-]*$"
+                },
+                "uniqueItems": true
+              },
               "principles": {
                 "type": "array",
                 "items": {
@@ -1207,7 +1215,8 @@
                     "items": {
                       "type": "string",
                       "pattern": "^[a-z][a-z0-9_-]*$"
-                    }
+                    },
+                    "uniqueItems": true
                   },
                   "principles": {
                     "type": "array",
@@ -1408,7 +1417,8 @@
               "items": {
                 "type": "string",
                 "pattern": "^[a-z][a-z0-9_-]*$"
-              }
+              },
+              "uniqueItems": true
             },
             "principles": {
               "type": "array",

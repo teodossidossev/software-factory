@@ -173,6 +173,11 @@ test('jobActions per row: each stop shows its row\'s actions in order, each prec
     assert.deepEqual(shown(stopped(code)), [`*${goOn}`, abort], code);
   }
   assert.deepEqual(shown(stopped('mr_conflict')), ['*say:Tell it how', abort]);
+  // A pinned skill missing or corrupt: an ungrouped error that offers only Restart and Abort, whatever the review.
+  for (const review of [CLEAN, FIX, undefined]) {
+    assert.deepEqual(shown(stopped('skill_unavailable'), { review }), ['*restart:Restart…', abort]);
+  }
+  assert.deepEqual({ kind: STOPS.skill_unavailable.kind, group: STOPS.skill_unavailable.group, settle: STOPS.skill_unavailable.settle, fix: STOPS.skill_unavailable.fix }, { kind: 'error', group: null, settle: null, fix: false });
   for (const code of ['mr_text_missing', 'mr_text_invalid', 'mr_empty', 'odd_code']) {
     assert.deepEqual(shown(stopped(code)), [`*${send}`, abort], code);
   }

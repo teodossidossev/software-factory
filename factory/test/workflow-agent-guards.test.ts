@@ -12,6 +12,7 @@ import {
   AGENT_SCRATCH_DIR, IMPLEMENTER_SCRATCH_KEY, ownedImplementerSession, ownedState, pickUpAgentScratch, prepareAgentScratch, readScratchReferences, reconcileAgentScratch, recordScratchSession, releaseAgentScratch, type ScratchOwner,
 } from '../src/agent-scratch.js';
 import { bindableFile, claimWriteGrant, GuardRefusal, hiddenRoots, type ProtectedPathInput, protectedMounts, protectedPaths } from '../src/protected-paths.js';
+import type { PinnedPolicy } from '../src/execution/workflow-skill-launch.js';
 import { pathDenials } from '../src/sandbox-denials.js';
 import { taskSha256, taskWriteFiles } from '../src/task-file.js';
 import { workflowSnapshotDigest, type WorkflowSnapshotV1, writeWorkflowSnapshot } from '../src/workflow-snapshot.js';
@@ -326,4 +327,67 @@ test('real bwrap: hidden descendants stay hidden, the grant writes one file and 
   await chmod(`${credential}.new`, 0o600);
   await rename(`${credential}.new`, credential);
   assert.match(inBwrap(bound(), `cat '${target}'`).out, /rotated/);
+});
+
+// ---------- Pinned skills (ADR 0006, Part 4B) ----------
+
+// The fixture with a pin-bearing launch's part: the user's installed skills (one reached through a
+// link), discovery folders in the worktree and the scratch, a private copy of one skill and its policy.
+async function pinnedFixture(): Promise<Fixture & { policy: PinnedPolicy; copies: string; installed: string; linked: string }> {
+  const fixed = await fixture();
+  const { root, input } = fixed;
+  const installed = join(input.home, '.agents', 'skills');
+  await mkdir(join(installed, 'secret-skill'), { recursive: true });
+  await writeFile(join(installed, 'secret-skill', 'SKILL.md'), 'installed\n');
+  const linked = join(root, 'elsewhere-skills');
+  await mkdir(linked, { recursive: true });
+  await writeFile(join(linked, 'SKILL.md'), 'linked\n');
+  await mkdir(join(input.worktree, '.claude', 'skills', 'planted'), { recursive: true });
+  await writeFile(join(input.worktree, '.claude', 'skills', 'planted', 'SKILL.md'), 'planted\n');
+  await mkdir(join(input.worktree, '.agents'), { recursive: true });
+  await symlink(linked, join(input.worktree, '.agents', 'skills'));
+  await mkdir(join(input.scratch, 'config', 'skills', 'old'), { recursive: true });
+  const copies = join(input.jobDir, 'skill-copies', 'attempt');
+  await mkdir(join(copies, '1-tdd'), { recursive: true });
+  await writeFile(join(copies, '1-tdd', 'SKILL.md'), '---\ndisable-model-invocation: true\n---\nRed.\n');
+  const policy: PinnedPolicy = {
+    hide: [installed, join(input.stateDir, 'skill-sources'), join(input.jobDir, 'skill-copies')],
+    masks: [join(input.worktree, '.claude', 'skills'), linked, join(input.scratch, 'config', 'skills')],
+    mounts: [{ source: copies, target: '/tmp/sf-pinned-skills' }],
+  };
+  return { ...fixed, input: { ...fixed.input, restore: [], skillPolicy: policy }, policy, copies, installed, linked };
+}
+
+test('protectedPaths with pins: the installed skills and the copies hidden with their aliases, the discovery folders masked read-only after the writable binds, only the copies restored, at their mount', async () => {
+  const { input, copies, installed, linked } = await pinnedFixture();
+  const policy = await protectedPaths(input);
+  for (const hidden of [installed, join(input.jobDir, 'skill-copies'), input.stateDir]) {
+    assert.ok(policy.hidden.includes(hidden), hidden);
+  }
+  assert.deepEqual(policy.restore, [{ source: copies, target: '/tmp/sf-pinned-skills' }]);
+  assert.deepEqual(policy.masks, [join(input.worktree, '.claude', 'skills'), linked, join(input.scratch, 'config', 'skills')]);
+  const mounts = protectedMounts(policy);
+  const scratchBind = mounts.findIndex((arg, index) => arg === '--bind' && mounts[index + 1] === policy.scratch);
+  const mask = mounts.indexOf(join(input.worktree, '.claude', 'skills'));
+  const copiesMount = mounts.indexOf('/tmp/sf-pinned-skills');
+  assert.ok(scratchBind >= 0 && scratchBind < mask && mask < copiesMount, 'the masks after the writable binds, the copies last');
+  assert.deepEqual(mounts.slice(mask - 1, mask + 3), ['--tmpfs', join(input.worktree, '.claude', 'skills'), '--remount-ro', join(input.worktree, '.claude', 'skills')]);
+  // Without pins the policy is as before: no masks.
+  assert.equal((await protectedPaths({ ...input, skillPolicy: undefined })).masks, undefined);
+});
+
+test('real bwrap with pins: the copy reads at its mount and cannot be written or replaced; the installed skills are hidden; the discovery folders are empty and read-only', { skip: bubblewrapStarts() ? false : BWRAP_CANNOT_START }, async () => {
+  const { input, installed, linked, copies } = await pinnedFixture();
+  const mounts = protectedMounts(await protectedPaths(input));
+  assert.match(inBwrap(mounts, 'cat /tmp/sf-pinned-skills/1-tdd/SKILL.md').out, /disable-model-invocation: true\n---\nRed\./);
+  assert.notEqual(inBwrap(mounts, 'echo x >> /tmp/sf-pinned-skills/1-tdd/SKILL.md').status, 0, 'no write');
+  assert.notEqual(inBwrap(mounts, 'touch /tmp/sf-pinned-skills/1-tdd/new').status, 0, 'no new file');
+  assert.notEqual(inBwrap(mounts, 'mv /tmp/sf-pinned-skills /tmp/moved').status, 0, 'no replacement');
+  assert.notEqual(inBwrap(mounts, 'rm -rf /tmp/sf-pinned-skills/1-tdd').status, 0, 'no removal');
+  assert.match(inBwrap(mounts, `test ! -e '${join(installed, 'secret-skill')}' && test ! -e '${join(copies, '1-tdd', 'SKILL.md')}' && echo hidden`).out, /hidden/);
+  const planted = join(input.worktree, '.claude', 'skills');
+  assert.match(inBwrap(mounts, `test -z "$(ls -A '${planted}')" && test -z "$(ls -A '${join(input.worktree, '.agents', 'skills')}/')" && test -z "$(ls -A '${join(input.scratch, 'config', 'skills')}')" && echo empty`).out, /empty/);
+  assert.notEqual(inBwrap(mounts, `mkdir '${join(planted, 'new')}'`).status, 0, 'a masked folder is read-only');
+  assert.equal(await readFile(join(planted, 'planted', 'SKILL.md'), 'utf8'), 'planted\n', 'the host keeps its own');
+  assert.equal(await readFile(join(linked, 'SKILL.md'), 'utf8'), 'linked\n');
 });

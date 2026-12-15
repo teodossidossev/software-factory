@@ -533,8 +533,8 @@ const stepsOf = (node: FlowNode): FlowNode[] => (node.children === undefined ? [
 
 // A workflow claim runs the workspace's routing: a Task whose workflow names another template, or
 // whose overrides change a step's executor or turn an optional step on or off against the
-// workspace's defaults (loadWorkflow without the Task), is refused (workflow_routing_variant). Model
-// and effort overrides are allowed.
+// workspace's defaults (loadWorkflow without the Task), is refused (workflow_routing_variant). Model,
+// effort and skills overrides are allowed: a step's skills never change the routing.
 async function checkRouting(workspace: string, content: string, configRoot: string): Promise<void> {
   const { loadWorkflow, WorkflowError } = await import('./workflow.js');
   const { taskWorkflow } = await import('./task-workflow.js');
@@ -549,7 +549,7 @@ async function checkRouting(workspace: string, content: string, configRoot: stri
       || (field === 'enabled' && value !== (steps.get(step)?.enabled !== false))).map(({ step, field }) => `${step}:${field}`),
   ];
   if (changes.length > 0) {
-    throw new FactoryError('workflow_routing_variant', `A workflow claim runs the workspace's routing; the Task changes ${changes.join(', ')} (only model and effort overrides are allowed).`);
+    throw new FactoryError('workflow_routing_variant', `A workflow claim runs the workspace's routing; the Task changes ${changes.join(', ')} (only model, effort and skills overrides are allowed).`);
   }
 }
 

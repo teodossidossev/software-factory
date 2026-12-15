@@ -498,7 +498,7 @@ export class ControlPart {
     const dir = this.#store.jobs.dir(job.workspace, job.ticket);
     const [rules, findings] = await Promise.all([readJobRules(dir), readJobFindings(dir)]);
     if (message.trim() === '' && job.iteration === 0) {
-      return firstPrompt(job.ticket, [], rules, undefined, findings);
+      return firstPrompt(job.ticket, [], rules, (await (await import('../workflow-skills.js')).pinBearing(dir)) ? [] : undefined, findings); // a pin-bearing job's: no recorded skill, no /implement
     }
     const block = job.state === 'working' ? await pendingFixBlock(this.#store.jobs, job) : undefined;
     return [...sessionBlocks(rules, findings), ...(block === undefined ? [] : [block]), text].join('\n\n');

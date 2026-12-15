@@ -1,7 +1,9 @@
 // The checks of a whole workflow that its schema cannot express (src/workflow-schema.ts), on a
 // document the schema accepted: unique IDs, every reference bound (executors, actions, commands,
-// facts, nodes, resumed steps), each step's fields fit for its executor's kind and handler, and
-// the flow's graph. Each problem names the document path of the field at fault.
+// facts, nodes, resumed steps), each step's fields fit for its executor's kind and handler (a literal
+// model only on an agent step, skills only on a Claude or Codex agent step, each registered when the
+// caller gives the registered IDs), and the flow's graph. Each problem names the document path of
+// the field at fault.
 //
 // The graph: nodes are numbered in depth-first child order, each with an entry and an exit (after
 // its whole subtree). A transition whose destination's entry comes after its source's exit is
@@ -119,6 +121,9 @@ function siblingBranches(a: Placed, b: Placed): boolean {
   return common !== undefined && isGroup(common) && common.kind === 'parallel' && common !== a.node && common !== b.node;
 }
 
+// The agent handlers a step's skills are given to: a step of any other executor takes none.
+export const SKILL_HANDLERS: readonly string[] = ['claude', 'codex'];
+
 class Checker {
   readonly problems: Problem[] = [];
   readonly #workflow: Template;
@@ -126,8 +131,12 @@ class Checker {
   readonly #byId = new Map<string, Placed>();
   readonly #steps: Placed[];
   readonly #facts: ReadonlySet<string>;
+  readonly #registered: ReadonlySet<string> | undefined;
+  readonly #skillRules: boolean;
 
-  constructor(workflow: Template) {
+  constructor(workflow: Template, registered: ReadonlySet<string> | undefined, skillRules: boolean) {
+    this.#registered = registered;
+    this.#skillRules = skillRules;
     this.#workflow = workflow;
     this.#placed = place(workflow.flow);
     this.#steps = this.#placed.filter((placed) => !isGroup(placed.node));
@@ -144,8 +153,37 @@ class Checker {
     for (const placed of this.#steps) {
       this.#step(placed);
     }
+    if (this.#skillRules) {
+      this.#parallelSkills();
+    }
     this.#transitions();
     return this.problems;
+  }
+
+  // The children of a parallel group bound to one action handler carry one skills list (absent and
+  // empty alike): a launch of that handler cannot tell them apart, so none may take a sibling's.
+  #parallelSkills(): void {
+    const actions = this.#workflow.bindings.actions ?? {};
+    for (const placed of this.#placed) {
+      const group = placed.node;
+      if (!isGroup(group) || group.kind !== 'parallel') {
+        continue;
+      }
+      const first = new Map<string, { list: string; index: number }>();
+      group.children.forEach((child, index) => {
+        const handler = isGroup(child) || !Object.hasOwn(actions, child.action) ? undefined : actions[child.action]!.handler;
+        if (handler === undefined) {
+          return;
+        }
+        const list = JSON.stringify((child as Step).skills ?? []);
+        const seen = first.get(handler);
+        if (seen === undefined) {
+          first.set(handler, { list, index });
+        } else if (seen.list !== list) {
+          this.#problem([...placed.path, 'children', index, 'skills'], 'Parallel steps of one handler take the same skills.', [[...placed.path, 'children', seen.index, 'skills']]);
+        }
+      });
+    }
   }
 
   #uniqueNodes(): void {
@@ -199,8 +237,20 @@ class Checker {
     if (step.enabled === false && step.optional !== true) {
       this.#problem(at('enabled'), 'Only an optional step can be disabled.');
     }
+    // Each skill registered (a claim's or sf workflow validate's check): its one-based place, never its ID.
+    (step.skills ?? []).forEach((skill, index) => {
+      if (this.#registered !== undefined && !this.#registered.has(skill)) {
+        this.#problem(at('skills'), `Skill ${index + 1} is not registered.`);
+      }
+    });
     if (executor === undefined) {
       return;
+    }
+    if (this.#skillRules && (step.skills ?? []).length > 0 && (executor.kind !== 'agent' || !SKILL_HANDLERS.includes(executor.handler))) {
+      this.#problem(at('skills'), 'Only a Claude or Codex agent step takes skills.', [...byExecutor, ['bindings', 'executors', step.executor, 'handler']]);
+    }
+    if (step.model !== undefined && step.model !== null && executor.kind !== 'agent') {
+      this.#problem(at('model'), 'Only an agent step takes a model.', byExecutor);
     }
     if (executor.kind === 'command') {
       if (step.command === undefined) {
@@ -356,7 +406,10 @@ class Checker {
 }
 
 // The problems of a workflow the schema accepted, in document order of the checks; none when it
-// is valid.
-export function checkWorkflow(workflow: Template): Problem[] {
-  return new Checker(workflow).check();
+// is valid. registered: the registered skill IDs every step's skills must be among (a workflow
+// claim's and sf workflow validate's membership check); without it, none is checked. skillRules
+// false (a pinless snapshot's workflow, written before skill selection): no skills-only-on-agents
+// or parallel-skills rule.
+export function checkWorkflow(workflow: Template, registered?: ReadonlySet<string>, skillRules = true): Problem[] {
+  return new Checker(workflow, registered, skillRules).check();
 }

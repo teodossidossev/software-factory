@@ -30,7 +30,8 @@ Everything specific to a company lives only there. There is no generic YAML deep
 typed `when`, `session: fresh` or `resume: <step>`, and `escalate` (a repeat may raise the effort
 by one level). Command steps carry a lock and ports. Steps run in order or in parallel groups; a
 group joins with the union of the findings and the worst status, and by default every child must
-pass. Skill overrides wait for Part 4.
+pass. A step's skills are an ordered list of registered skill IDs, given only to a Claude or Codex
+agent step (Part 4B).
 
 **Results.** Every step returns the unified result of SF-359: the status `pass`, `findings`,
 `fail` or `needs_human`, findings with the severities blocker > major > nit > advice, evidence with
@@ -49,7 +50,9 @@ A caller of the evaluator takes its provider limit policy from the run queue's r
 **Tasks.** A Task keeps today's form and may add `points:` (1, 2, 3, 5, 8 or 13, frozen at Start;
 taken from Jira when present, an off-scale value rounded up to the next one, above 13 the ticket is
 split; where missing, the Task check proposes a value the user approves), `workflow:` (a template)
-and bounded overrides: model, effort and executor per step ID, optional steps on or off.
+and bounded overrides: model, effort, executor and skills per step ID, optional steps on or off
+(at most 32 entries in 4,096 UTF-8 bytes after `overrides:`). A Task's skills replace or clear a
+step's list (`implement:skills=implement+tdd`, `implement:skills=[]`).
 
 **Quality floor.** The tests, the e2e specs, at least one review and the evidence check cannot be
 removed by a workspace file or a Task. A required check is met by a pass, by a reused pass only on
@@ -97,6 +100,38 @@ mirrors, registers and materializes pstack and the skills installed from `~/.age
 links each bump's private plan package from its planned Task, and applies the user-approved digest locally.
 The approved pstack pin is `https://github.com/cursor/plugins` at commit
 `c6a1d764ee9eb0308ee099e17c04e566c76128b9`, skills under `harness/pstack/claude-code/skills`.
+
+**Part 4B: skill selection** (amended 2026-12-14, SF-393).
+
+- **Selection.** A Claude or Codex agent step names an ordered list of registered skill IDs, each
+  once. The template's list, a workspace overlay's (`steps.<id>.skills`) and a Task's override
+  (`<step>:skills=<id>+<id>`) each replace it whole, and `[]` clears it. An absent or empty selection
+  loads zero skills (coordinator default). A workflow claim and `sf workflow validate` check every
+  layer's IDs against one read of the registry, at each layer before the next replaces it; a
+  diagnostic names the file and field, or the Task's one-based entry, and the reason, never an ID.
+  `sf workflow validate` reads no bundle. Skills overrides are allowed on workflow claims and never
+  change the routing. Children of a parallel group bound to one action handler carry one list.
+- **Pins.** A workflow claim pins, in its snapshot's optional `skill_pins`, each source that serves
+  a selected skill: by source ID, its commit, content digest and registered skills map (`{}` for
+  none), after verifying the sealed bundles offline without Git and each selected `SKILL.md`'s front
+  matter when it has one. The snapshot is prepared under the engines' lock, before the archive and
+  the claim; Restart checks it before the runner stops and again under its final selection. A
+  classic claim keeps a pinless snapshot and reads neither the registry nor a bundle. A bump changes
+  only later claims: a running job keeps its pins across overlay edits, Retry, Resume and takeover.
+- **Invocation.** Each agent launch of a pin-bearing job loads exactly its step's selection: the
+  step dispatch began (a parallel child its own), the originating MR text step's for MR rewrites and
+  conflict turns, the last review's own step (eligible as dispatch decides it). The skills are copied per launch into a private folder, each `SKILL.md` set to
+  `disable-model-invocation: true`, mounted read-only outside every discovery folder, and the agent
+  is told first to read and follow them in order. The host's installed skills are hidden and the
+  discovery folders of the worktree and the scratch masked. A pin-bearing job gets no recorded role
+  skills, no `/implement` command, no `SF_REVIEW_SKILL` and no last-review skill copy; the last
+  review then reviews by its pinned skills, or without any against the Task and the repository's
+  rules (coordinator default).
+- **Recovery.** An absent bundle is rebuilt from the mirror's exact local Git objects. A pinned skill
+  that is missing or corrupt stops the job before its provider starts, with no credit and no Fix,
+  at the native `skill_unavailable` stop ("Pinned skill unavailable"): an ungrouped error that offers
+  only Restart, with the current selection, and Abort (coordinator default). Replay after a restart
+  or a rollback launches through the same path.
 
 ## Decisions for Parts 3 and 4 (amended 2026-12-12)
 

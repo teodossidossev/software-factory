@@ -109,6 +109,9 @@ export const STOPS = {
   // A workflow agent's provider login failed (src/execution/agent-holds.ts): the host signs in again,
   // and Go on runs the held step again; no decision request.
   workflow_auth_refresh_required: row('error', [GO_ON, ABORT]),
+  // A skill pinned to a workflow job is missing or corrupt (src/execution/workflow-skill-launch.ts):
+  // no Go on, no Retry (every routed command is refused); Restart takes the current selection.
+  skill_unavailable: row('error', [RESTART, ABORT]),
   // A guarded workflow command or builtin (src/execution/workflow-command-launch.ts,
   // workflow-builtin-guards.ts) that could not start, changed a protected file, could not be executed
   // or lacked its capability: Retry runs the held step again, fresh (workflow-guarded-retry.ts), never

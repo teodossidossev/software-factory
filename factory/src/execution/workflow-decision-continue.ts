@@ -8,7 +8,9 @@
 // (continued_at and the request's continued, in one write) once its saved branch reached
 // publication and every effect has its proof. The pickup resumes it from the saved resolution
 // (resumeDecisions), with no answer given again; a second pickup finds it finalized and adds nothing.
-// One kept without intent goes on as before: replayed when the same answer is given again.
+// One kept without intent goes on as before: replayed when the same answer is given again. The last
+// review's triage (select_comments, dismiss_comments) is carried out by continueTriage
+// (src/execution/workflow-last-review-triage.ts), its pickup replay replayTriage's.
 import { FactoryError } from '../errors.js';
 import { type Job, now } from '../jobs.js';
 import type { LedgerEntry } from '../ledger.js';
@@ -24,6 +26,7 @@ import { contextOf, pinClassic, type ReplayAdapters, validateRecovery, type Work
 import type { ReplayContinuation } from './workflow-dispatch-adapters.js';
 import type { CommandRoute } from './workflow-dispatch.js';
 import type { CommandKind } from '../workflow-graph.js';
+import { continueTriage, TRIAGE_HANDLERS } from './workflow-last-review-triage.js';
 import { carryingDecisions, CLASSIC_ROUTES, causeCode, DECISION_REQUESTED, type DecisionContinuations, decisionMessage, type Resolved } from './workflow-decisions.js';
 
 const refused = (message: string): FactoryError => new FactoryError('invalid_state', message);
@@ -67,6 +70,11 @@ async function carryOut(ports: WorkflowPorts, continuations: DecisionContinuatio
     const aborted = job.state === 'aborted' && saved === undefined ? job : await ports.store.transition(job, 'aborted', 'abort');
     await finish(ports, job, store, key, staged, request.id);
     return { result: { ...result, state: aborted.state } };
+  }
+  if (TRIAGE_HANDLERS.includes(handler)) {
+    // The last review's triage, never a classic route (CLASSIC_ROUTES has none for it): settled with
+    // its consumption, its decision applied and carried out here (continueTriage: a selection's Fix, a dismissal's commit).
+    return { result: { ...result, state: (await continueTriage(ports, continuations, job, store, request, resolution, handler)).state } };
   }
   const going = goingOn(handler);
   if (going === undefined) {

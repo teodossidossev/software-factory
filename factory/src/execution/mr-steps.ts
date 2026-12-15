@@ -198,8 +198,8 @@ export class MrPart {
       const mrText = { text: draft.text };
       const targetCommit = job.target_commit!;
       const reviewedTree = (await this.#store.jobs.readMeta(job.workspace, job.ticket, job.iteration)).commit_tree;
-      // A workflow job's gate: the MR text settled, the last review and the quality floor checked, the commit's attempt begun. At an eligible last review not run yet (wait) the review starts and MR preparation waits for its end (mrIdle again); one that cannot start is a stop.
-      const gated = visual ?? (await this.#settings.steps?.gate(job, 'mr_text', { status: 'pass' }, { expect: ['commit'] }));
+      // A workflow job's gate: the MR text settled, the last review, the quality floor and the last review's triage (a hold while its comments wait for a decision) checked, the commit's attempt begun: the commit runs only at that guarded destination. At an eligible last review not run yet (wait) the review starts and MR preparation waits for its end (mrIdle again); one that cannot start is a stop.
+      const gated = visual ?? (await this.#settings.steps?.gate(job, 'mr_text', { status: 'pass' }, { expect: ['last_review_triage', 'commit'] }));
       if (gated?.go === false && gated.wait === 'visual') { // the paired screenshots' attempt begun: captured outside the lock, then the visual gate and this delivery
         return this.#visual.start(gated.job, live.workspace, gated.attempt!, (held, answer) => this.mrIdle(held, live, outcome, answer));
       }

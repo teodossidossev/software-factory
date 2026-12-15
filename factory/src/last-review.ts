@@ -11,6 +11,7 @@ import { basename, dirname, join } from 'node:path';
 import * as z from 'zod/v4';
 import { FactoryError } from './errors.js';
 import { cutBuffer, MAX_REVIEW_PATCH_BYTES, type ReviewOptions, runStructuredSession, type StructuredOutcome } from './review.js';
+import type { ResultAttemptRef } from './review-result-store.js';
 import { MAX_SKILL_BLOCKS_BYTES } from './skills.js';
 import { TASK_DIR } from './task-file.js';
 
@@ -63,7 +64,9 @@ export interface SkillCopy {
 // error (timed_out: the session reached LAST_REVIEW_TIMEOUT_MS; skill null when no copy was made).
 export type LastReviewRecord =
   // skill: null for a pin-bearing job's run, whose skills are its pinned ones (no legacy copy).
-  | { reviewer: string; summary: string; comments: LastReviewComment[]; dropped: number; skill: SkillCopy | null; cost_usd: number | null; model: string | null; started_at: string; ended_at: string }
+  // result_attempt: the unified result this run's last session published (the publication that won
+  // its name, recordLastReview's), which the workflow binds for the triage; absent when none was.
+  | { reviewer: string; summary: string; comments: LastReviewComment[]; dropped: number; skill: SkillCopy | null; cost_usd: number | null; model: string | null; started_at: string; ended_at: string; result_attempt?: ResultAttemptRef }
   | { reviewer: string; error: string; timed_out: boolean; skill: SkillCopy | null; started_at: string; ended_at: string };
 
 // The text's first max characters, never splitting a surrogate pair; a cut text ends in "…".

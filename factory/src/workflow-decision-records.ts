@@ -68,8 +68,10 @@ export type GuardedRefusalReason = (typeof COMMAND_REFUSAL_REASONS)[number] | (t
 // Why a request was made, by category: a cap's frozen limit and the count or usage that reached
 // it, with the exact findings an Accept waives; the simplification pass's attempt, its saved
 // suggestions (their count and the canonicalSha256 of the list) and the findings a Skip waives; the
-// ledger IDs under dispute; the infrastructure stop.
+// ledger IDs under dispute; the infrastructure stop; the last review's comments: the checkpoint
+// attempt its result is bound to (review_attempt) and that result's job-relative path and SHA-256.
 export type DecisionCause =
+  | { kind: 'last_review_comments'; review_attempt: string; path: string; sha256: string }
   | { kind: 'cap'; code: (typeof CAP_CODES)[number]; limit: number; used: number; waived_ids: string[] }
   | { kind: 'simplify'; attempt: string; suggestions: number; suggestions_sha256: string; waived_ids: string[] }
   | { kind: 'dispute'; code: (typeof DISPUTE_CODES)[number]; ledger_ids: string[] }
@@ -157,6 +159,7 @@ const sha256 = z.string().regex(SHA256);
 const count = z.int().min(0);
 const ids = z.array(id);
 const causeSchema = z.union([
+  z.strictObject({ kind: z.literal('last_review_comments'), review_attempt: id, path: id, sha256 }),
   z.strictObject({ kind: z.literal('cap'), code: z.enum(CAP_CODES), limit: z.number().min(0), used: z.number().min(0), waived_ids: ids }),
   z.strictObject({ kind: z.literal('simplify'), attempt: id, suggestions: count, suggestions_sha256: sha256, waived_ids: ids }),
   z.strictObject({ kind: z.literal('dispute'), code: z.enum(DISPUTE_CODES), ledger_ids: ids.min(1) }),
@@ -168,6 +171,7 @@ const causeSchema = z.union([
 const payloadSpecSchema = z.union([
   z.strictObject({ type: z.literal('null') }),
   z.strictObject({ type: z.literal('array'), required_ids: ids.min(1), choices: z.array(z.enum(SETTLE_CHOICES)).min(1) }),
+  z.strictObject({ type: z.literal('string_array'), known_ids: ids.min(1) }),
 ]);
 const offerSchema = z.strictObject({ action: id, handler: id, payload: payloadSpecSchema });
 const originSchema = z.strictObject({ step_id: id, attempt: attemptOrNull, iterations: count });
@@ -176,7 +180,7 @@ export const requestSchema = z.strictObject({
   category: z.enum(DECISION_CATEGORIES), binding: id, mode: z.enum(DECISION_MODES),
   origin: originSchema, cause: causeSchema, offers: z.array(offerSchema).min(1), evidence: z.array(z.strictObject({ path: id, sha256 })), requested_at: time, stop_code: id, stop_message: z.string().optional(),
 });
-const payloadSchema = z.union([z.null(), z.array(z.strictObject({ id, choice: z.enum(SETTLE_CHOICES) })).min(1)]);
+const payloadSchema = z.union([z.null(), z.array(z.strictObject({ id, choice: z.enum(SETTLE_CHOICES) })).min(1), ids.min(1)]);
 const resolutionFields = { id: sha256, request_id: sha256, prior_head: sha256.nullable(), action: id, payload: payloadSchema, at: time, reason: z.string(), superseded: sha256.nullable() };
 export const resolutionSchemaV1 = z.strictObject({ ...resolutionFields, actor: z.literal('user') });
 export const resolutionSchemaV2 = z.strictObject({ schema_version: z.literal(2), ...resolutionFields, actor: z.enum(RESOLUTION_ACTORS) });
@@ -475,7 +479,8 @@ const settleItemSchema = z.strictObject({ id, choice: z.enum(SETTLE_CHOICES) });
 // Each assessment gives its own reason (the waived finding's risk record carries it): never blank.
 const assessmentSchema = z.strictObject({ id, narrowing: z.boolean(), reason: z.string().max(MAX_ARBITER_REASON).refine((reason) => reason.trim() !== '', 'Each assessment gives a reason.'), concern: z.enum(CONCERNS) });
 export const arbiterReplyShape = z.strictObject({
-  decision: z.enum(['resolve', 'decline']), action: id.nullable(), payload: z.array(settleItemSchema).nullable(), reason: z.string().max(MAX_ARBITER_REASON), assessments: z.array(assessmentSchema),
+  // payload: null, a settlement, or a nonempty selection of comment IDs (select_comments).
+  decision: z.enum(['resolve', 'decline']), action: id.nullable(), payload: z.union([z.array(settleItemSchema), ids.min(1)]).nullable(), reason: z.string().max(MAX_ARBITER_REASON), assessments: z.array(assessmentSchema),
 });
 const usageSchema = z.union([z.strictObject({ claude_usd: z.number().min(0) }), z.strictObject({ codex_tokens: z.int().min(0) }), z.null()]);
 export const arbitrationRecordSchema = z.strictObject({

@@ -35,7 +35,10 @@
 // decision is staged with the consumption as decision:<resolution ID>, applied and published once.
 // Until its continuation ran the request stays listed and only the consumed action with its payload
 // carries it out; any other answer after the consumption is history only, its own ID returned.
-// Records of an archived (pinned) run are not listed, answered nor replayed.
+// Records of an archived (pinned) run are not listed, answered nor replayed. The last review's
+// triage (select_comments, dismiss_comments) is staged with its proved cause by its step, settled with
+// its consumption and carried out in src/execution/workflow-last-review-triage.ts; sf decision list
+// shows its verified comments.
 //
 // A stock command edge's continuation (classic.yaml's command edges) is
 // src/execution/workflow-dispatch-adapters.ts's (applyContinuation, settleContinuation,
@@ -50,7 +53,7 @@ import { guardedPrefix, guardedProof, isGuardedCause } from './workflow-guarded-
 import { type Job, now, TERMINAL_STATES } from '../jobs.js';
 import type { LedgerEntry } from '../ledger.js';
 import { type HeldLock, tryLock, withLock } from '../pid-lock.js';
-import { BUILTIN_UNAVAILABLE, checkNoPendingDecision } from '../stops.js';
+import { BUILTIN_UNAVAILABLE, checkNoPendingDecision, DECISION_REQUESTED } from '../stops.js';
 import { acceptWaivedIds, gateItemId } from '../workflow-arbiter.js';
 import { readBoundResult } from '../review-result-store.js';
 import { CHECKPOINT_FILE, type ContinuationAction, type ContinuationRecord, type WorkflowCheckpointV1 } from '../workflow-checkpoint-schema.js';
@@ -71,8 +74,10 @@ import { continueWith, goingOn } from './workflow-decision-continue.js';
 import { journalOf } from './continuation-journal.js';
 import { HOOK_FAILED, HOOK_FAILED_MESSAGE } from '../workflow-hook-checkpoint.js';
 import { hookReceiptProved, isHookRequest, refuseAtHookStop, replayHookAbort, restartExempt } from './workflow-hook-holds.js';
+import { requestProved, settleTriageAnswer, TRIAGE_HANDLERS, type TriageContinuations } from './workflow-last-review-triage.js';
 
-export const DECISION_REQUESTED = 'decision_requested';
+// The stop's code is shared with the classic side (src/stops.ts).
+export { DECISION_REQUESTED };
 
 // The message of a decision_requested stop; a workflow agent's sandbox refusal's starts with WORKFLOW_SANDBOX_STOP, a guarded command's or builtin's with its stop's words (guardedPrefix).
 export const decisionMessage = (job: Pick<Job, 'workspace' | 'ticket'>, request?: Pick<WorkflowDecisionRequestV1, 'stop_code'> & Partial<Pick<WorkflowDecisionRequestV1, 'cause'>>): string => `${guardedPrefix(request) || (request?.stop_code === SANDBOX_UNAVAILABLE ? `${WORKFLOW_SANDBOX_STOP}. ` : '')}Waiting for a decision: sf decision list ${job.workspace} ${job.ticket}`;
@@ -224,6 +229,9 @@ function proofSpec(cause: DecisionCause): { steps: readonly string[]; status?: s
     case 'infrastructure':
       return cause.code === 'tests_unavailable' ? { steps: ['tests'], status: 'needs_human' } : cause.code === 'e2e_unavailable' ? { steps: ['e2e'], status: 'needs_human' }
         : cause.code === 'execution_error' ? { steps: ['implementer'], status: 'fail' } : { steps: [] };
+    case 'last_review_comments':
+      // Proved by its own chain (workflow-last-review-triage.ts's requestProved), never by the cursor's results.
+      return undefined;
   }
 }
 
@@ -421,18 +429,25 @@ export async function refusePendingDecision(ports: WorkflowPorts, job: Job, cont
   }
 }
 
-// An unfinished request as sf decision list shows it.
+// An unfinished request as sf decision list shows it; a last review's triage with its comments, in
+// the review's order, as the verified result keeps them (their redacted text, file and line).
 export interface PendingDecision {
   id: string;
   category: DecisionCategory;
   head: string | null;
   offers: { action: string; payload: WorkflowDecisionRequestV1['offers'][number]['payload'] }[];
+  comments?: Array<{ id: string; text: string; path: string | null; line: number | null }>;
 }
 
-// The job's unfinished requests (unfinishedDecisions) as sf decision list shows them.
+// The job's unfinished requests (unfinishedDecisions) as sf decision list shows them; a triage's
+// comments only when its proof holds (requestProved), none otherwise.
 export async function listDecisions(ports: WorkflowPorts, job: Job): Promise<PendingDecision[]> {
-  return (await unfinishedDecisions(ports, job)).map((entry) => ({
-    id: entry.request.id, category: entry.request.category, head: entry.head, offers: entry.request.offers.map((offer) => ({ action: offer.action, payload: offer.payload })),
+  return Promise.all((await unfinishedDecisions(ports, job)).map(async (entry) => {
+    const review = entry.request.cause.kind === 'last_review_comments' ? await requestProved(ports, job, entry.request) : undefined;
+    return {
+      id: entry.request.id, category: entry.request.category, head: entry.head, offers: entry.request.offers.map((offer) => ({ action: offer.action, payload: offer.payload })),
+      ...(review !== undefined ? { comments: review.comments.map(({ id, text, path, line }) => ({ id, text, path, line })) } : {}),
+    };
   }));
 }
 
@@ -456,12 +471,12 @@ export interface Resolved {
 }
 
 // The stop code a request replaces, by its cause.
-export const causeCode = (cause: DecisionCause): string => (cause.kind === 'simplify' ? 'simplify_offered' : cause.code);
+export const causeCode = (cause: DecisionCause): string => (cause.kind === 'simplify' ? 'simplify_offered' : cause.kind === 'last_review_comments' ? cause.kind : cause.code);
 
 // The ports a resolution's continuation uses beside the workflow's, under the lock: the classic going
 // on (TurnsPart.goOn: the user's Fix items, else the round again) and the publication of a declared
 // command's decision (WorkflowRecovery.publish).
-export interface DecisionContinuations {
+export interface DecisionContinuations extends TriageContinuations {
   goOn(job: Job, ledger: LedgerEntry[]): Promise<unknown>;
   publish(job: Job, workflow: EffectiveWorkflow, id: string, decision: WorkflowDecision): Promise<Job>;
 }
@@ -559,6 +574,8 @@ export async function resolveDecision(ports: WorkflowPorts, continuations: Decis
   // request open and the job at its decision stop.
   await recheck(ports, job, snapshot.digest, workflow, entry.request, answer.action);
   await checkContinuation(ports, job, offer.handler, payload);
+  // The last review's triage: its settlement (the route the evaluator takes, the Fix's size, a dismissal the user's) checked before anything is recorded.
+  const triage = TRIAGE_HANDLERS.includes(offer.handler) ? await settleTriageAnswer(ports, job, workflow, checkpoint, entry.request, offer.handler, payload, answer.actor) : undefined;
   const { resolution } = await store.resolveDecisionRequest(answerInput, arbiter?.alongside);
   const result = { request_id: answer.request, resolution_id: resolution.id, state: job.state };
   const current = (await store.load())!.decision_requests![answer.request]!;
@@ -569,6 +586,12 @@ export async function resolveDecision(ports: WorkflowPorts, continuations: Decis
   // Consumed under the resolution's ID (inert on a replay), in the same replacement as a declared
   // settle's or rerun's decision staged as decision:<resolution ID>, or a classic-route or stop
   // continuation kept under that key; carried out below.
+  if (triage !== undefined) {
+    // The triage's step completed, its facts and decision staged (a selection's cleared results too), with the consumption, in one write; carried out by continueTriage.
+    const original_stop = { code: entry.request.stop_code, message: entry.request.stop_message ?? decisionMessage(job) };
+    await store.consumeDecisionResolution(answer.request, resolution.id, triage.decision, { action: offer.handler as ContinuationAction, original_stop, continued_at: null, route: 'workflow', decision: triage.decision, destination_attempt: null }, triage);
+    return continueWith(ports, continuations, job, store, entry.request, resolution, result);
+  }
   const going = goingOn(offer.handler);
   const evaluated = going === undefined ? undefined : evaluateCommand(workflow, positionOf(checkpoint), going, contextOf(checkpoint, Date.now()));
   // Every consumed answer keeps its continuation, with the stop it answers as natively published: stop
@@ -605,7 +628,7 @@ async function recheck(ports: WorkflowPorts, job: Job, digest: string, workflow:
   if (request.created_at !== job.created_at || request.snapshot_digest !== digest || bound?.name !== request.binding || (handler !== undefined && bound.binding.actions[action] !== handler)) {
     throw refused('The decision request no longer matches the job\'s run or workflow.');
   }
-  if (!hookReceiptProved((await validateRecovery(ports, job)).checkpoint, request) || !(await evidenceIntact(ports.store.jobs.dir(job.workspace, job.ticket), request.evidence)) || !(await refusalProved(ports.store.jobs.dir(job.workspace, job.ticket), request)) || (isGuardedCause(request.cause) && !(await guardedProof(ports.store.jobs.dir(job.workspace, job.ticket), request, (await validateRecovery(ports, job)).checkpoint)))) {
+  if ((request.cause.kind === 'last_review_comments' && (await requestProved(ports, job, request)) === undefined) || !hookReceiptProved((await validateRecovery(ports, job)).checkpoint, request) || !(await evidenceIntact(ports.store.jobs.dir(job.workspace, job.ticket), request.evidence)) || !(await refusalProved(ports.store.jobs.dir(job.workspace, job.ticket), request)) || (isGuardedCause(request.cause) && !(await guardedProof(ports.store.jobs.dir(job.workspace, job.ticket), request, (await validateRecovery(ports, job)).checkpoint)))) {
     throw refused('The evidence the decision request was made on has changed.');
   }
   const cause = request.cause;

@@ -15,6 +15,9 @@ facts:
   - last_review_configured
   - handover_due
   - dashboard_screenshots_required
+  # The current delivery's last review passed, its result bound, and the frozen workflow binds the
+  # last_review_comments decision (src/execution/workflow-dispatch-steps.ts's #facts).
+  - last_review_triage_due
   # The user's commands and what they answer (src/execution/workflow-dispatch-adapters.ts's
   # commandFacts derives them under the runner lock): the command, the original stop, and the
   # Implementer step whose bound attempt owns the change.
@@ -134,6 +137,9 @@ bindings:
     evidence:
       executor: builtin
       handler: evidence
+    last_review_triage:
+      executor: builtin
+      handler: last_review_triage
     commit:
       executor: builtin
       handler: commit
@@ -479,6 +485,14 @@ flow:
           executor: builtin
           action: evidence
           floor: evidence
+    # The last review's comments chosen for a Fix, or dismissed, before the commit: only where the
+    # frozen workflow binds the last_review_comments decision (inactive in this template).
+    - id: last_review_triage
+      executor: builtin
+      action: last_review_triage
+      when:
+        fact: last_review_triage_due
+        equals: true
     - id: commit
       executor: builtin
       action: commit
@@ -518,6 +532,14 @@ transitions:
       status: fail
     to: fix
     cap: 2
+  # The last review's comments chosen for a Fix: one triage Fix per job, then a fresh delivery and
+  # last review.
+  - id: last_review_triage_fix
+    from:
+      node: last_review_triage
+      status: findings
+    to: fix
+    cap: 1
   # The user's commands at the classic stops (src/execution/workflow-dispatch-adapters.ts's
   # STOCK_EDGES holds the same edges): Accept (Skip at the simplification's offer), Simplify, Retry,
   # and Say (Go on too) back to the Implementer step that owns the change. A command edge is neither

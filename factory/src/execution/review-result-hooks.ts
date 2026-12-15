@@ -220,9 +220,10 @@ export async function recordSimplifyInterrupted(jobs: JobStore, job: Job, iterat
 // One session of the last review of the iteration (the first one too when it failed and runs once
 // more), for the job it still belongs to, into that iteration's directory as it is (never made
 // here); its tokens and USD as its session measured them (StructuredOutcome.usage). cancelled: a
-// session launched and then cancelled (abort, reset, stop(), a newer iteration's run).
-export async function recordLastReview(jobs: JobStore, job: Job, iteration: number, outcome: StructuredOutcome<LastReviewOutput>, settings: ClaudeSettings, cancelled = false): Promise<void> {
-  await recordResult(siteOf(jobs, job), 'last_review', classicFile(jobs, job, iteration, 'last-review.json'), outcome.startedAt, (scrub, attempt) => lastReviewResult(iteration, outcome.ok ? outcome.output : undefined, LAST_REVIEWER, metricsOf({
+// session launched and then cancelled (abort, reset, stop(), a newer iteration's run). Returns the
+// publication that won its name (recordPublishedResult), undefined after a gap (logged).
+export async function recordLastReview(jobs: JobStore, job: Job, iteration: number, outcome: StructuredOutcome<LastReviewOutput>, settings: ClaudeSettings, cancelled = false): Promise<ResultAttemptRef | undefined> {
+  return recordPublishedResult(jobs, job, 'last_review', iteration, outcome.startedAt, (scrub, attempt) => lastReviewResult(iteration, outcome.ok ? outcome.output : undefined, LAST_REVIEWER, metricsOf({
     startedAt: outcome.startedAt, endedAt: outcome.endedAt, costUsd: outcome.usage?.costUsd ?? null, tokens: outcome.usage?.tokens ?? null,
     model: settings.reviewModel, reported: outcome.model, effort: settings.reviewEffort, role: 'advisory',
   }, scrub), scrub, attempt, cancelled ? 'cancelled' : undefined));

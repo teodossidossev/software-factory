@@ -175,6 +175,9 @@ export function canonicalStop(code: string | null | undefined, message: string |
   return Object.hasOwn(STOPS, code) ? (code as StopCode) : (ALIASES.get(code) ?? 'other');
 }
 
+// The stop of a job a workflow decision request holds (src/execution/workflow-decisions.ts publishes it).
+export const DECISION_REQUESTED = 'decision_requested';
+
 // The message of a waiting workflow decision (decision_requested).
 export const pendingDecisionMessage = (job: Pick<Job, 'workspace' | 'ticket'>): string => `A decision is pending: sf decision list ${job.workspace} ${job.ticket}`;
 
@@ -184,7 +187,7 @@ export const pendingDecisionMessage = (job: Pick<Job, 'workspace' | 'ticket'>): 
 // calls it before any action check, enqueue or effect; the answer (sf decision resolve), Abort and
 // Reset do not pass it.
 export function checkNoPendingDecision(job: Pick<Job, 'workspace' | 'ticket' | 'state' | 'error'>, pending: number): void {
-  if (pending > 0 || (job.state === 'needs_human' && job.error?.code === 'decision_requested')) {
+  if (pending > 0 || (job.state === 'needs_human' && job.error?.code === DECISION_REQUESTED)) {
     throw new FactoryError('invalid_state', pendingDecisionMessage(job));
   }
 }

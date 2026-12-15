@@ -233,6 +233,9 @@ export class Execution implements RunnerWork {
       replayPreparation: async (job: Job, captureSince?: string) => mr.replayPreparation(job, captureSince, retriedCheck(await (await checkpointStore({ store: core, locks: core, settings: core }, job)).load())),
       // The paired screenshots' replay: the MR draft validated again, a published capture settled, an interrupted one captured again.
       replayVisual: (job: Job) => mr.replayVisual(job),
+      // The last review's triage: a selection's Fix from its stop (the evaluator admitted it over the limits), a dismissal's MR preparation up to its commit.
+      triageFix: (job: Job, content: string, byUser: boolean) => turns.fix(job, content, { fromStop: true, byUser, overLimit: true }),
+      resumePrecommit: (job: Job) => mr.replayPreparation(job),
       // A turn's decision applied, its publication cut off: the job to awaiting_review and its review round.
       republishTurn: async (job: Job) => reviews.startReview(await core.transition(job, 'awaiting_review', 'publish')),
       // A check's Fix decision applied, its turn never sent: the classic Tests or E2E Fix of the failed run.

@@ -125,6 +125,19 @@ test('sf decision: list prints each pending request on one line or that there is
     `request ${id} reviewer_dispute none [{"action":"settle_findings","payload":{"type":"array","required_ids":["R1","R2"],"choices":["accept_risk","must_fix"]}},{"action":"rerun_review","payload":{"type":"null"}}]`,
     `request ${head} cap_reached ${id} [{"action":"rerun_review","payload":{"type":"null"}}]`,
   ]);
+  // A last review's triage: its request, then each comment in the review's order (its redacted text, path and line as JSON on one
+  // line), then the arbiter's proposal for that head (none for a null head).
+  const triage = [{ action: 'select_comments', payload: { type: 'string_array', known_ids: ['C1', 'C2'] } }, { action: 'dismiss_comments', payload: { type: 'null' } }];
+  const comments = [{ id: 'C1', text: '[change] Use "x"\nnot [REDACTED]', path: 'src/a.ts', line: 7 }, { id: 'C2', text: '[question] Why?', path: null, line: null }];
+  const proposal = `proposal ${id} none select_comments ["C1"] "Clear."`;
+  assert.deepEqual(answerLines(COMMANDS.decisionList, { decisions: [{ id, category: 'last_review_comments', head: null, offers: triage, comments, proposal }] }, {}).lines, [
+    `request ${id} last_review_comments none [{"action":"select_comments","payload":{"type":"string_array","known_ids":["C1","C2"]}},{"action":"dismiss_comments","payload":{"type":"null"}}]`,
+    'comment C1 {"text":"[change] Use \\"x\\"\\nnot [REDACTED]","path":"src/a.ts","line":7}',
+    'comment C2 {"text":"[question] Why?","path":null,"line":null}',
+    proposal,
+  ]);
+  // A selection is a payload the CLI takes as it is.
+  assert.equal(checkArgs(COMMANDS.decisionResolve, ['app', 'T-1', id, 'none', 'select_comments', '["C2","C1"]', 'fix', 'these']).args[5], '["C2","C1"]');
   const ok = ['app', 'T-1', id, 'none', 'settle_findings', '[{"id":"R1","choice":"must_fix"}]', 'R1', 'is', 'real.'];
   assert.deepEqual(checkArgs(COMMANDS.decisionResolve, ok).args, ok);
   assert.equal(checkArgs(COMMANDS.decisionResolve, ['app', 'T-1', id, head, 'stop', 'null', 'x'.repeat(2000)]).args.length, 7);

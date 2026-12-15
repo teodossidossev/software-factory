@@ -166,7 +166,8 @@ export interface WorkflowCheckpointV1 {
 
 // The actions a continuation carries out, and where it goes: the workflow's decision (its classic
 // handler run as the decision's adapter), the classic handler pinned, or the stop (Core's Abort).
-export const CONTINUATION_ACTIONS = ['accept', 'skip', 'simplify', 'retry', 'settle_findings', 'rerun_review', 'stop', 'say'] as const;
+// select_comments and dismiss_comments: the last review's triage, settled with its consumption.
+export const CONTINUATION_ACTIONS = ['accept', 'skip', 'simplify', 'retry', 'settle_findings', 'rerun_review', 'stop', 'say', 'select_comments', 'dismiss_comments'] as const;
 export type ContinuationAction = (typeof CONTINUATION_ACTIONS)[number];
 export const CONTINUATION_ROUTES = ['workflow', 'classic', 'stop'] as const;
 

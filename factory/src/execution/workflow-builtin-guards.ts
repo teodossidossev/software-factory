@@ -11,7 +11,9 @@
 //   - commit: the commit and rebase at Clean as one attempt (delivery-effects.ts's commitEffect);
 //   - handover: the hand-over to the user's checkout (delivery-effects.ts's handoverEffect);
 //   - push: the push (delivery-effects.ts's pushEffect, through MrPart's approve or create merge
-//     request), only with the user's explicit approval of this run and of the exact commit sent.
+//     request), only with the user's explicit approval of this run and of the exact commit sent;
+//   - last_review_triage: the verified read of the iteration's last review (workflow-last-review-triage.ts's
+//     verifiedReview), its comments or what its proof misses; the dispatch stages the request.
 //
 // runGuardedBuiltin checks, in order and before any intent is written or the handler entered: the
 // frozen action (an alias of a registered builtin handler), the job (the run the invocation was made
@@ -41,14 +43,15 @@ import { commandPosition } from './workflow-command-launch.js';
 import { validateRecovery, type WorkflowPorts } from './workflow-dispatch-recovery.js';
 import { type AttemptHooks, attemptHooksFor, type AttemptStop, HOOK_FAILED, HOOK_FAILED_MESSAGE, type HookHeld } from './workflow-hooks.js';
 import { hookStopError } from './workflow-hook-holds.js';
+import type { TriageRead } from './workflow-last-review-triage.js';
 
 // The builtin handlers this module registers, and what each needs of the runner.
-export const BUILTIN_HANDLERS = ['clean', 'evidence', 'commit', 'handover', 'push'] as const;
+export const BUILTIN_HANDLERS = ['clean', 'evidence', 'commit', 'handover', 'push', 'last_review_triage'] as const;
 export type BuiltinHandler = (typeof BUILTIN_HANDLERS)[number];
 export const BUILTIN_CAPABILITY_NAMES = ['clean_checks', 'read_results', 'commit_worktree', 'handover_checkout', 'push_branch'] as const;
 export type BuiltinCapability = (typeof BUILTIN_CAPABILITY_NAMES)[number];
 export const BUILTIN_CAPABILITIES: Readonly<Record<BuiltinHandler, readonly BuiltinCapability[]>> = {
-  clean: ['clean_checks'], evidence: ['read_results'], commit: ['commit_worktree'], handover: ['handover_checkout'], push: ['push_branch'],
+  clean: ['clean_checks'], evidence: ['read_results'], commit: ['commit_worktree'], handover: ['handover_checkout'], push: ['push_branch'], last_review_triage: ['read_results'],
 };
 export type BuiltinRefusalReason = (typeof BUILTIN_REFUSAL_REASONS)[number];
 
@@ -69,6 +72,8 @@ export const BUILTIN_INPUTS = {
   handover: z.strictObject({ content: z.custom<MrContent>((value) => typeof value === 'object' && value !== null), attempt: attempt.optional() }),
   // The user's explicit approval of this push: the run (the job's created_at) and the exact commit (its OID) it sends.
   push: z.strictObject({ request: z.union([z.strictObject({ kind: z.literal('approve'), asIs: z.boolean() }), z.strictObject({ kind: z.literal('create_mr') })]), attempt, approval: z.strictObject({ run: z.string().min(1), oid: z.string().regex(/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/u) }) }),
+  // The iteration whose last review is read: the job's own (the handler refuses any other).
+  last_review_triage: z.strictObject({ iteration: z.int().min(1) }),
 } as const;
 export type BuiltinInputs = { [K in BuiltinHandler]: z.output<(typeof BUILTIN_INPUTS)[K]> };
 
@@ -80,13 +85,15 @@ export interface BuiltinBindings {
   commit(job: Job, input: BuiltinInputs['commit']['input'], attempt?: DeliveryAttempt): Promise<CommitEffectResult>;
   handover(job: Job, workspace: Workspace, content: MrContent, attempt?: DeliveryAttempt): Promise<unknown>;
   push(job: Job, request: PushRequest, attempt: DeliveryAttempt, approval: BuiltinInputs['push']['approval']): Promise<MrOutcome>;
+  last_review_triage(job: Job, iteration: number): Promise<TriageRead>;
 }
 
 // The bindings of the delivery builtins (the file's header): each handler to its one function, given
-// the store, the Git lock, Clean's dependencies (MrPart.cleanDeps), the hand-over and the push of MrPart.
+// the store, the Git lock, Clean's dependencies (MrPart.cleanDeps), the hand-over and the push of
+// MrPart. The triage's read is bound by its step (workflow-last-review-triage.ts's triageStep).
 export function deliveryBindings(deps: {
   jobs: JobStore; locks: Pick<LockPort, 'gitLocked'>; clean: CleanDeps; handover: Pick<HandoverPart, 'handOver'>; mr: Pick<MrPart, 'approve' | 'createMergeRequest'>;
-}): BuiltinBindings {
+}): Omit<BuiltinBindings, 'last_review_triage'> {
   return {
     clean: (job, sensitive, options) => prepareWorkflowClean(deps.clean, job, sensitive, options),
     evidence: (job, checks, signal) => checkCommandEvidence(deps.jobs, job, checks, signal),
@@ -101,7 +108,7 @@ export function deliveryBindings(deps: {
 
 // What each handler returns.
 export type BuiltinResults = {
-  clean: CleanOutcome; evidence: EvidenceCheck; commit: CommitEffectResult; handover: unknown; push: MrOutcome;
+  clean: CleanOutcome; evidence: EvidenceCheck; commit: CommitEffectResult; handover: unknown; push: MrOutcome; last_review_triage: TriageRead;
 };
 
 // One invocation: the frozen workflow and the step's action alias, the job it was made for, its
@@ -319,5 +326,7 @@ function invoke(given: Partial<BuiltinBindings>, handler: BuiltinHandler, job: J
       const { request, attempt: given, approval } = inputs as BuiltinInputs['push'];
       return bindings.push(job, request, given, approval);
     }
+    case 'last_review_triage':
+      return bindings.last_review_triage(job, (inputs as BuiltinInputs['last_review_triage']).iteration);
   }
 }

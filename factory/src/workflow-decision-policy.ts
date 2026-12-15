@@ -11,11 +11,13 @@
 // ticket.
 //
 // Payloads: settle_findings takes a nonempty array of strict { id, choice } objects naming every
-// required ledger ID once, choice accept_risk or must_fix; every other action takes null.
+// required ledger ID once, choice accept_risk or must_fix; select_comments a nonempty array of the
+// last review's comment IDs the request names, each once, kept in the review's order
+// (orderedSubset); every other action takes null.
 import type { Path, Problem } from './workflow-graph.js';
 import { type DecisionBinding, ID_PATTERN, type Template } from './workflow-schema.js';
 
-export const DECISION_CATEGORIES = ['cap_reached', 'simplify_offered', 'reviewer_dispute', 'infrastructure_error'] as const;
+export const DECISION_CATEGORIES = ['cap_reached', 'simplify_offered', 'reviewer_dispute', 'infrastructure_error', 'last_review_comments'] as const;
 export type DecisionCategory = (typeof DECISION_CATEGORIES)[number];
 
 // Version 1's registry: each category handler with the action handlers it offers, in their order.
@@ -24,15 +26,17 @@ export const DECISION_REGISTRY_V1: Readonly<Record<DecisionCategory, readonly st
   simplify_offered: ['skip', 'simplify'],
   reviewer_dispute: ['settle_findings', 'rerun_review'],
   infrastructure_error: ['retry', 'stop'],
+  last_review_comments: ['select_comments', 'dismiss_comments'],
 };
 
 export const SETTLE_CHOICES = ['accept_risk', 'must_fix'] as const;
 export type SettleChoice = (typeof SETTLE_CHOICES)[number];
 export type SettleItem = { id: string; choice: SettleChoice };
 
-// The payload an offered action takes: null, or the ledger settlement of exactly required_ids.
-export type PayloadSpec = { type: 'null' } | { type: 'array'; required_ids: string[]; choices: SettleChoice[] };
-export type DecisionPayload = null | SettleItem[];
+// The payload an offered action takes: null, the ledger settlement of exactly required_ids, or a
+// selection among known_ids (the last review's comments, in the review's order).
+export type PayloadSpec = { type: 'null' } | { type: 'array'; required_ids: string[]; choices: SettleChoice[] } | { type: 'string_array'; known_ids: string[] };
+export type DecisionPayload = null | SettleItem[] | string[];
 
 // An action a request offers: its local ID, its registered handler and the payload it takes.
 export interface Offer {
@@ -111,7 +115,8 @@ export function decisionBinding(workflow: Template, category: DecisionCategory):
 }
 
 // The offers of a bound category among the handlers the stop allows, in the registry's order: each
-// local action bound to one of them, with its payload (settle_findings: the required ledger IDs).
+// local action bound to one of them, with its payload (settle_findings: the required ledger IDs;
+// select_comments: the comment IDs it chooses among).
 export function offersFor(binding: DecisionBinding, allowed: readonly string[], requiredIds: readonly string[] = []): Offer[] {
   const order = isCategory(binding.category_handler) ? DECISION_REGISTRY_V1[binding.category_handler] : [];
   return Object.entries(binding.actions)
@@ -122,14 +127,49 @@ export function offersFor(binding: DecisionBinding, allowed: readonly string[], 
 
 // The payload a handler takes.
 export function payloadSpec(handler: string, requiredIds: readonly string[]): PayloadSpec {
+  if (handler === 'select_comments') {
+    return { type: 'string_array', known_ids: [...requiredIds] };
+  }
   return handler === 'settle_findings' ? { type: 'array', required_ids: [...requiredIds], choices: [...SETTLE_CHOICES] } : { type: 'null' };
 }
+
+// A choice among the known IDs (a last review's comments, in their order): the chosen IDs in the
+// known order, or why it is refused: not an array of strings (shape), none chosen (empty), one given
+// twice (duplicate) or one that is not known (unknown), with that ID. The dashboard's Send
+// (last-review-choices.ts's chosen) and the triage's select_comments share it.
+export function orderedSubset(known: readonly string[], ids: unknown): { ok: true; ids: string[] } | { ok: false; reason: 'empty' | 'duplicate' | 'unknown' | 'shape'; id?: string } {
+  if (!Array.isArray(ids) || ids.some((id) => typeof id !== 'string')) {
+    return { ok: false, reason: 'shape' };
+  }
+  if (ids.length === 0) {
+    return { ok: false, reason: 'empty' };
+  }
+  const seen = new Set<string>();
+  for (const id of ids as string[]) {
+    if (seen.has(id)) {
+      return { ok: false, reason: 'duplicate', id };
+    }
+    if (!known.includes(id)) {
+      return { ok: false, reason: 'unknown', id };
+    }
+    seen.add(id);
+  }
+  return { ok: true, ids: known.filter((id) => seen.has(id)) };
+}
+
+const SUBSET_REASONS = {
+  shape: 'This action takes a nonempty array of comment IDs.', empty: 'Choose at least one comment.', duplicate: 'Each comment is chosen once.', unknown: 'Each id must be one the request names.',
+} as const;
 
 // A payload checked against its spec: the payload as kept (a settlement in the required IDs' order),
 // or the reason it is refused.
 export function checkPayload(spec: PayloadSpec, payload: unknown): { ok: true; payload: DecisionPayload } | { ok: false; reason: string } {
   if (spec.type === 'null') {
     return payload === null ? { ok: true, payload: null } : { ok: false, reason: 'This action takes the payload null.' };
+  }
+  if (spec.type === 'string_array') {
+    const chosen = orderedSubset(spec.known_ids, payload);
+    return chosen.ok ? { ok: true, payload: chosen.ids } : { ok: false, reason: SUBSET_REASONS[chosen.reason] };
   }
   if (!Array.isArray(payload) || payload.length === 0) {
     return { ok: false, reason: 'This action takes a nonempty array of {"id","choice"} objects.' };

@@ -161,13 +161,15 @@ test('classic: the tree in order, every step\'s fields, the parallel joins fille
           { id: 'evidence', executor: 'builtin', action: 'evidence', floor: 'evidence' },
         ],
       },
+      // Between delivery and the commit: the last review's triage, under its fact (inactive without a last_review_comments binding).
+      { id: 'last_review_triage', executor: 'builtin', action: 'last_review_triage', when: when('last_review_triage_due') },
       { id: 'commit', executor: 'builtin', action: 'commit' },
       { id: 'handover', executor: 'builtin', action: 'handover', when: when('handover_due'), optional: true },
     ],
   });
   assert.deepEqual(workflow.facts, [
     'fix_due', 'claude_review_eligible', 'gate_eligible', 'review_enabled', 'simplify_due', 'tests_configured', 'e2e_configured', 'last_review_configured', 'handover_due',
-    'dashboard_screenshots_required',
+    'dashboard_screenshots_required', 'last_review_triage_due',
     'command_accept', 'command_simplify', 'command_retry', 'command_say', 'gate_rounds', 'gate_budget', 'gate_failed', 'review_churn', 'review_disputed', 'iteration_limit',
     'simplify_offered', 'tests_failed', 'e2e_failed', 'tests_unavailable', 'e2e_unavailable', 'escalated', 'owns_implement', 'owns_fix',
   ]);
@@ -212,9 +214,12 @@ test('classic: executors, actions with their settings by source name, commands, 
     mr_text: { executor: 'claude', handler: 'mr_text', settings: implementer },
     last_review: { executor: 'claude', handler: 'last_review', settings: { ...reviewer, skill: 'last_review_skill' } },
     evidence: { executor: 'builtin', handler: 'evidence' },
+    last_review_triage: { executor: 'builtin', handler: 'last_review_triage' },
     commit: { executor: 'builtin', handler: 'commit' },
     handover: { executor: 'builtin', handler: 'handover', settings: { mode: 'handoff', default_mode: 'SF_HANDOFF' } },
   });
+  // The classic template binds no decision: the triage stays inactive (its fact false) by default.
+  assert.equal(workflow.bindings.decisions, undefined);
   assert.deepEqual(workflow.bindings.commands, { tests: { setting: 'test_command' }, e2e: { setting: 'e2e_command' } });
   assert.deepEqual({ iterations: workflow.limits.iterations, cost_usd: workflow.limits.cost_usd, codex_tokens: workflow.limits.codex_tokens }, { iterations: null, cost_usd: null, codex_tokens: null });
   // The Task's table, row by row: id, from node, from status, the facts its when's all reads, to.
@@ -261,10 +266,12 @@ test('classic: executors, actions with their settings by source name, commands, 
     { id: 'simplify_failed', from: { node: 'simplify', status: 'fail' }, to: 'delivery' },
     { id: 'tests_fix', from: { node: 'tests', status: 'fail' }, to: 'fix', cap: TEST_FIX_ROUNDS },
     { id: 'e2e_fix', from: { node: 'e2e', status: 'fail' }, to: 'fix', cap: E2E_FIX_ROUNDS },
+    // One triage Fix per job, then a fresh delivery and last review.
+    { id: 'last_review_triage_fix', from: { node: 'last_review_triage', status: 'findings' }, to: 'fix', cap: 1 },
     ...table.map(([id, node, status, when, to]) => ({ id, from: { node, status }, to, when: { all: when.split('+').map((fact) => ({ fact, equals: true })) }, cap: null })),
   ]);
   // The code's table of stock edges is the file's.
-  assert.deepEqual((workflow.transitions ?? []).slice(4), STOCK_EDGES);
+  assert.deepEqual((workflow.transitions ?? []).slice(5), STOCK_EDGES);
   assert.deepEqual([TEST_FIX_ROUNDS, E2E_FIX_ROUNDS], [2, 2]);
 });
 
@@ -334,7 +341,7 @@ test('isolation: one workspace\'s overlay never reaches another\'s workflow or c
   assert.equal((second.workflow.flow.children[1] as { model: unknown }).model, 'sonnet');
   assert.equal(second.workflow.bindings.executors!.claude!.handler, 'claude');
   const classic = await loadWorkflow('demo', await settings());
-  assert.equal(classic.workflow.flow.children.length, 9);
+  assert.equal(classic.workflow.flow.children.length, 10);
   assert.equal((classic.workflow.flow.children[1] as { model: unknown }).model, null);
 });
 
@@ -396,7 +403,7 @@ test('insert order: after the same anchor in declaration order, each insert foll
   const step = (id: string): string => `{id: ${id}, executor: builtin, action: clean}`;
   const text = `schema_version: 1\nextends: classic\ninsert_after:\n  - {after: clean, step: ${step('s1')}}\n  - {after: s1, step: ${step('s2')}}\n  - {after: clean, step: ${step('s3')}}\n  - {after: s2, step: ${step('s4')}}\n  - {after: last_review, step: ${step('s5')}}\n  - {after: handover, step: ${step('s6')}}\n`;
   const { workflow } = await loadWorkflow('demo', await settings(text));
-  assert.deepEqual(workflow.flow.children.map((child) => child.id), ['implement', 'fix', 'review_round', 'review_stop', 'clean', 's1', 's2', 's4', 's3', 'simplify', 'delivery', 'commit', 'handover', 's6']);
+  assert.deepEqual(workflow.flow.children.map((child) => child.id), ['implement', 'fix', 'review_round', 'review_stop', 'clean', 's1', 's2', 's4', 's3', 'simplify', 'delivery', 'last_review_triage', 'commit', 'handover', 's6']);
   assert.deepEqual((workflow.flow.children[10] as { children: { id: string }[] }).children.map((child) => child.id), ['mr_prep', 'dashboard_screenshots', 'mr_text', 'last_review', 's5', 'evidence']);
   const anchors = `schema_version: 1\nextends: classic\ninsert_after:\n  - {after: later, step: ${step('early')}}\n  - {after: clean, step: ${step('later')}}\n  - {after: tests, step: ${step('t')}}\n  - {after: delivery, step: ${step('d')}}\n`;
   assert.deepEqual(await failure(async () => loadWorkflow('demo', await settings(anchors))), [
@@ -1106,9 +1113,9 @@ test('the Workflow page\'s steps (SF-416): what an overlay may set by the execut
   assert.deepEqual([step('implement').model, step('simplify').enabled], ['claude-opus-5-5', false]);
   assert.deepEqual(step('implement').action_settings, [{ field: 'model', setting: 'SF_MODEL' }, { field: 'max_turns', setting: 'SF_MAX_TURNS' }, { field: 'turn_limit_continues', setting: 'SF_TURN_LIMIT_CONTINUES' }]);
   // Each cap resolved: review_fix's SF_MAX_ITERATIONS from the Config, the numbers as they are.
-  assert.deepEqual(view.transitions.slice(0, 4).map((edge) => [edge.id, edge.resolved_cap]), [['review_fix', 3], ['simplify_failed', null], ['tests_fix', 2], ['e2e_fix', 2]]);
+  assert.deepEqual(view.transitions.slice(0, 5).map((edge) => [edge.id, edge.resolved_cap]), [['review_fix', 3], ['simplify_failed', null], ['tests_fix', 2], ['e2e_fix', 2], ['last_review_triage_fix', 1]]);
   // The 36 stock command edges after them, uncapped (cap: null).
-  assert.deepEqual(view.transitions.slice(4).map((edge) => [edge.cap, edge.resolved_cap]), Array.from({ length: 36 }, () => [null, null]));
+  assert.deepEqual(view.transitions.slice(5).map((edge) => [edge.cap, edge.resolved_cap]), Array.from({ length: 36 }, () => [null, null]));
   assert.equal(projectWorkflowView('demo', await loadWorkflow('demo', await settings(overlay)), ENTRY, { ...VIEW_CONFIG, maxIterations: 8 }).transitions[0]!.resolved_cap, 8);
   // A workflow loaded without its template layer: every step counts as the template's.
   const flat = projectWorkflowView('demo', { workflow: (await loadWorkflow('demo', await settings())).workflow, template: 'classic.yaml', layers: () => [] }, ENTRY, VIEW_CONFIG);
@@ -1847,7 +1854,7 @@ test('the snapshot\'s reviewers: flags frozen from SF_REVIEW, the gate, SF_CLAUD
   // at the first layer that misses it.
   const broken = 'schema_version: 1\nextends: classic\nbindings:\n  commands:\n    own: {shell: make check}\nsteps:\n  tests: {command: own}\n';
   assert.deepEqual(await failure(async () => prepare({ config: configWith(false, GATE_OFF), overlay: broken })), [
-    'classic.yaml: flow.children.7: Every route to a delivery step must run a review; one does not.',
+    'classic.yaml: flow.children.8: Every route to a delivery step must run a review; one does not.',
     'workflows/demo.yaml: (root): Every route to a delivery step must run the tests; one does not.',
   ]);
   // And it needs the review on to close it at every layer: an overlay that turns Claude off does
@@ -1871,7 +1878,7 @@ test('the snapshot\'s payload: the classic excerpts, e2e and tests slots, comman
   assert.deepEqual(plain.command_fingerprints, { tests: sha('npm test') });
   assert.equal(JSON.stringify(plain.workflow).includes('"id":"e2e"'), false);
   // Without an e2e step its Fix edge goes; the command edges (from mr_prep, never from e2e) all stay.
-  assert.deepEqual(plain.workflow.transitions!.map((transition) => transition.id), ['review_fix', 'simplify_failed', 'tests_fix', ...STOCK_EDGES.map((edge) => edge.id)]);
+  assert.deepEqual(plain.workflow.transitions!.map((transition) => transition.id), ['review_fix', 'simplify_failed', 'tests_fix', 'last_review_triage_fix', ...STOCK_EDGES.map((edge) => edge.id)]);
   // No test command: the tests slot stays, required, its fingerprint null.
   const { name, readCheckout, workCheckout } = WORKSPACE;
   const untested = (await prepare({ workspace: { name, readCheckout, workCheckout } })).payload;

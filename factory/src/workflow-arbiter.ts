@@ -24,6 +24,12 @@
 // verified blocker or major entries still unsettled; rerun_review answers a contest (review_disputed)
 // a fresh review can resolve; retry, a check that could not run (its classic route runs it again,
 // fresh). Doubt is a decline: the request holds for the user.
+//
+// The last review's triage (version 2 of these rules; a binding still names rule_version v1): the
+// arbiter may only select comments (select_comments; dismiss_comments stays the user's), from the
+// verified, redacted comments of the accepted review, its seat the opposite vendor of that review's
+// frozen executor (missing provenance holds), and only comments stored as [change] requests, whose
+// Fix fits a user's message; a review with none of them holds before any launch.
 import { z } from 'zod';
 import { acceptFindings } from './accepted-findings.js';
 import { FactoryError } from './errors.js';
@@ -31,6 +37,7 @@ import type { GateRecord } from './jobs.js';
 import { entryItem, type LedgerEntry, nextNumber, sameText, userFixItems } from './ledger.js';
 import { fixContent, type ReviewItem } from './review.js';
 import { withoutDropped } from './stops.js';
+import { commentKind, type TriageComment, triageFixText } from './last-review-choices.js';
 import type { TestsRecord } from './test-command.js';
 import type { WorkflowCheckpointV1 } from './workflow-checkpoint-schema.js';
 import { checkPayload, type DecisionPayload, decisionBinding, type SettleItem } from './workflow-decision-policy.js';
@@ -45,7 +52,7 @@ import { canonicalSha256 } from './workflow-snapshot.js';
 import { FACTORY_WORKSPACE } from './workspace-engine.js';
 
 // The version of these rules a reply and its record are bound to.
-export const ARBITER_RULES_VERSION = 1;
+export const ARBITER_RULES_VERSION = 2;
 // The caps the delegated Accept answers.
 export const ELIGIBLE_CAPS = ['review_churn', 'iteration_limit', 'gate_rounds', 'gate_budget'] as const;
 // The arbiter's input, serialized as UTF-8, at most; a larger one holds at no cost.
@@ -64,6 +71,7 @@ export const ARBITER_HANDLERS: Readonly<Record<string, readonly string[]>> = {
   simplify_offered: ['skip'],
   reviewer_dispute: ['settle_findings', 'rerun_review'],
   infrastructure_error: ['retry'],
+  last_review_comments: ['select_comments'],
 };
 
 // What the arbiter may do with a request: resolve it (the delegation), record a proposal the user
@@ -96,7 +104,7 @@ export const ARBITER_REPLY_JSON_SCHEMA: Record<string, unknown> = {
     payload: {
       anyOf: [{ type: 'null' }, {
         type: 'array', items: { type: 'object', additionalProperties: false, required: ['id', 'choice'], properties: { id: { type: 'string' }, choice: { type: 'string', enum: ['accept_risk', 'must_fix'] } } },
-      }],
+      }, { type: 'array', minItems: 1, items: { type: 'string' } }],
     },
     reason: { type: 'string', maxLength: MAX_ARBITER_REASON },
     assessments: {
@@ -164,6 +172,17 @@ export interface ArbiterFacts {
   // The offered classic-route handlers whose command the workflow routes by no edge it declares at
   // this stop (an Accept, Skip or Retry the arbiter may not carry out without leaving the workflow).
   unrouted?: readonly string[];
+  // The last review's triage: the verified, redacted comments of the accepted review (C1 onward) and its iteration.
+  triage?: { iteration: number; comments: readonly TriageComment[] };
+}
+
+// Why the triage's request is not the arbiter's to answer before anything is launched, or undefined:
+// no verified comments, or none stored as a [change] request (only those it may select).
+export function triageProblem(facts: ArbiterFacts): string | undefined {
+  if (facts.triage === undefined) {
+    return 'The last review\'s comments could not be verified.';
+  }
+  return facts.triage.comments.some((each) => commentKind(each.text) === 'change') ? undefined : 'No comment of the last review is a change request: the choice is the user\'s.';
 }
 
 // The waived findings of a request: each found in the ledger by its ID, or among the iteration's gate
@@ -278,6 +297,13 @@ export function checkCandidate(workflow: EffectiveWorkflow, facts: ArbiterFacts,
   if (reply.assessments.length > 0) {
     return no('Only an Accept or a Skip assesses waived findings.');
   }
+  if (handler === 'select_comments') {
+    // Only verified comments stored as [change] requests, whose Fix fits a user's message (an oversized one is discarded: the request holds).
+    const chosen = (facts.triage?.comments ?? []).filter((each) => (checked.payload as string[]).includes(each.id));
+    const problem = triageProblem(facts) ?? (chosen.length !== (checked.payload as string[]).length || chosen.some((each) => commentKind(each.text) !== 'change') ? 'The arbiter selects only the review\'s change requests.' : undefined)
+      ?? (triageFixText(facts.triage!.iteration, chosen).ok ? undefined : 'The chosen comments make a Fix over a message\'s limit.');
+    return problem === undefined ? ok : no(problem);
+  }
   if (handler === 'settle_findings') {
     const verified = (checked.payload as SettleItem[]).every((item) => item.choice === 'must_fix' && facts.ledger.some((entry) => entry.id === item.id && entry.severity !== 'nit' && ['open', 'contested', 'escalated'].includes(entry.status)));
     return verified ? ok : no('The arbiter settles a dispute only as must_fix of a verified blocker or major finding.');
@@ -310,11 +336,12 @@ function vendorOf(workflow: EffectiveWorkflow, name: string): string | undefined
 // The arbiter's vendor and the action binding it runs as: the opposite of the Implementer's frozen
 // executor (implement and fix of one agent vendor, the one the Implementer's verified result was
 // bound to; ambiguous, mixed or unknown: none), through the arbitration's disputed_vendors; with that
-// action's settings (its model and effort, by setting name).
-export function arbiterSeat(workflow: EffectiveWorkflow, category: WorkflowDecisionRequestV1['category'], implementerVendor: string | undefined): { vendor: ArbiterVendor; action: string; settings: Readonly<Record<string, string>> } | undefined {
+// action's settings (its model and effort, by setting name). reviewStep: the last review's triage,
+// whose disputed vendor is that step's frozen executor instead (the accepted review's provenance).
+export function arbiterSeat(workflow: EffectiveWorkflow, category: WorkflowDecisionRequestV1['category'], implementerVendor: string | undefined, reviewStep?: string): { vendor: ArbiterVendor; action: string; settings: Readonly<Record<string, string>> } | undefined {
   const bound = decisionBinding(workflow, category);
   const actions = workflow.bindings.actions ?? {};
-  const frozen = new Set(['implement', 'fix'].filter((name) => Object.hasOwn(actions, name)).map((name) => vendorOf(workflow, name)));
+  const frozen = new Set(reviewStep !== undefined ? [stepVendor(workflow, reviewStep)] : ['implement', 'fix'].filter((name) => Object.hasOwn(actions, name)).map((name) => vendorOf(workflow, name)));
   const disputed = frozen.size === 1 ? [...frozen][0] : undefined;
   if (bound?.binding.arbitration === undefined || disputed === undefined || disputed !== implementerVendor || !(ARBITER_VENDORS as readonly string[]).includes(disputed)) {
     return undefined;
@@ -329,11 +356,12 @@ export const ARBITER_RULES = [
   'You are the workflow arbiter of a software factory: a fresh, independent reviewer from the other vendor.',
   'You decide one decision request by the written rules below, or decline. Never invent an action or a payload.',
   'Rules:',
-  '- Answer with exactly one action the request offers and its exact payload (null, or the settlement it asks for), or decline with action null and payload null.',
+  '- Answer with exactly one action the request offers and its exact payload (null, the settlement it asks for, or for select_comments a nonempty array of comment ids), or decline with action null and payload null.',
   '- Accept (a review cap) and Skip (the simplification\'s suggestions) waive findings: assess every waived finding once, by its id, with narrowing (true only for a blocker or major edge case that its caused_by, malformed input, unusual timing or a rare state supports, the main path unaffected), a reason and its concern (review, floor, tests, build, security, data_loss, push or unknown).',
   '- Waive only review nits and narrowing findings. A failing build or test, a security, data-loss, push or quality-floor concern, and any doubt: decline.',
   '- settle_findings: must_fix only, for each finding that is a verified blocker or major. rerun_review: only when a fresh review can resolve the contest.',
   '- retry: only for a check that could not run.',
+  '- Last review comments: select only verified, clear, in-scope change requests (comments whose text starts with [change]), with at most one triage Fix per job followed by a fresh last review. Never dismiss comments and never select questions or follow-ups: those are the user\'s. If no comment qualifies, decline.',
   '- Each reason is plain text of at most 1,000 characters. Nothing you write runs as a command.',
 ].join('\n');
 
@@ -349,6 +377,8 @@ export function arbiterInput(facts: ArbiterFacts, ticket: string): { text: strin
     tests: proofVeto(facts.tests) ? 'failed' : 'not failed', e2e: facts.e2e === undefined ? 'not configured' : proofVeto(facts.e2e) ? 'failed' : 'not failed',
     disputed: facts.ledger.filter((entry) => disputed.includes(entry.id))
       .map((entry) => ({ id: entry.id, severity: entry.severity, path: entry.path, problem: entry.problem, response: entry.response, evidence: entry.evidence, status: entry.status, caused_by: entry.caused_by })),
+    // The last review's verified, redacted comments (a triage request's only).
+    ...(facts.triage !== undefined ? { comments: facts.triage.comments.map(({ id, text, path, line }) => ({ id, text, path, line })) } : {}),
   };
   const text = JSON.stringify(input);
   return { text, bytes: Buffer.byteLength(text, 'utf8') };

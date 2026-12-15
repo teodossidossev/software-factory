@@ -280,9 +280,7 @@ export class WorkflowCheckpointStore {
         throw conflict();
       }
       const saved = next.sessions[reference.provider]?.[reference.sourceStepId];
-      if (saved?.attempt === attempt && saved.reference === reference.reference) {
-        return undefined;
-      }
+      if (saved?.attempt === attempt && saved.reference === reference.reference) return undefined;
       next.sessions[reference.provider] = { ...next.sessions[reference.provider], [reference.sourceStepId]: { attempt, reference: reference.reference } };
       return next;
     });
@@ -303,16 +301,12 @@ export class WorkflowCheckpointStore {
 
   // stageDecision's change on next: false when inert (applied, or the same staged).
   #stage(next: WorkflowCheckpointV1, snapshot: VerifiedSnapshot, id: string, decision: WorkflowDecision, accept?: AcceptRecord): boolean {
-    if (next.decisions.applied.includes(id)) {
-      return false;
-    }
+    if (next.decisions.applied.includes(id)) return false;
     const kept = parseDecision({ ...decision, findings: decision.findings.map((finding) => scrubFinding(finding, this.#scrub)) });
     if (id === '' || kept.kind === 'wait') {
       throw malformed();
     }
-    if (next.decisions.pending?.id === id && canonical(next.decisions.pending.decision) === canonical(kept)) {
-      return false;
-    }
+    if (next.decisions.pending?.id === id && canonical(next.decisions.pending.decision) === canonical(kept)) return false;
     if (next.decisions.pending !== null || !samePosition(kept.source, positionOf(next))) {
       throw conflict();
     }
@@ -397,9 +391,7 @@ export class WorkflowCheckpointStore {
       if (record?.intent === undefined || record.intent.effects.some((effect) => !effect.done) || (requestIdValue !== undefined && (entry === undefined || entry.consumed === null))) {
         throw conflict();
       }
-      if (record.continued_at !== null && (entry === undefined || entry.continued)) {
-        return undefined;
-      }
+      if (record.continued_at !== null && (entry === undefined || entry.continued)) return undefined;
       record.continued_at ??= at;
       if (entry !== undefined) {
         entry.continued = true;
@@ -442,9 +434,7 @@ export class WorkflowCheckpointStore {
   applyDecision(id: string): Promise<WorkflowCheckpointV1> {
     return this.#change((checkpoint) => {
       const next = existing(checkpoint);
-      if (next.decisions.applied.includes(id)) {
-        return undefined;
-      }
+      if (next.decisions.applied.includes(id)) return undefined;
       const entry = next.decisions.pending;
       if (entry === null || entry.id !== id) {
         throw conflict();
@@ -501,12 +491,22 @@ export class WorkflowCheckpointStore {
   // A request's head resolution consumed and, in the same replacement, its decision staged and its
   // continuation record kept under decision:<resolution ID> (stageDecision's rules: from the current
   // position, nothing else staged). The same resolution again is inert; any other checkpoint_conflict.
-  consumeDecisionResolution(requestIdValue: string, resolution: string, continuation?: WorkflowDecision, record?: ContinuationRecord): Promise<WorkflowCheckpointV1> {
+  // triage: the last review's triage settled with it (completeAttempt's rules for the cursor's attempt:
+  // its result, the facts, and the results a selection's Fix edge clears).
+  consumeDecisionResolution(requestIdValue: string, resolution: string, continuation?: WorkflowDecision, record?: ContinuationRecord, triage?: { result: WorkflowResult; facts: Record<string, boolean>; clear: readonly string[] }): Promise<WorkflowCheckpointV1> {
     return this.#change((checkpoint, snapshot) => {
       const next = existing(checkpoint);
       next.decision_requests = { ...next.decision_requests };
-      if (!consumeResolution(next.decision_requests, requestIdValue, resolution)) {
-        return undefined;
+      if (!consumeResolution(next.decision_requests, requestIdValue, resolution)) return undefined;
+      if (triage !== undefined) {
+        const done = triage.result.stepId === next.position.stepId ? activeAttempt(next, triage.result.attempt) : undefined;
+        if (done === undefined) throw conflict();
+        requireSettled(next, triage.result.attempt, 'completed');
+        done.disposition = 'completed';
+        settle(next, done, {});
+        triage.clear.forEach((id) => delete next.results[id]);
+        next.results[triage.result.stepId] = scrubResult(triage.result, this.#scrub);
+        next.context.facts = { ...next.context.facts, ...triage.facts };
       }
       if (record !== undefined) {
         const message = safeText(record.original_stop.message, this.#scrub);
@@ -622,9 +622,7 @@ export class WorkflowCheckpointStore {
   supersede(kind: Superseded): Promise<WorkflowCheckpointV1> {
     return this.#change((checkpoint) => {
       const next = existing(checkpoint);
-      if (next.superseded !== undefined) {
-        return undefined;
-      }
+      if (next.superseded !== undefined) return undefined;
       next.superseded = kind;
       return next;
     });

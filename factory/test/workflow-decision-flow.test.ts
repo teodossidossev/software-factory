@@ -27,7 +27,7 @@ import {
 } from '../src/execution/workflow-decisions.js';
 import { DECISIONS_FILE } from '../src/decision-records.js';
 import { journaledLedger, withJournal } from '../src/execution/continuation-journal.js';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { callSocket } from '../src/ipc.js';
 import { JobStore, TERMINAL_STATES } from '../src/jobs.js';
@@ -59,13 +59,22 @@ import { canonicalSha256, readWorkflowSnapshot, workflowSnapshotDigest, type Wor
 import { buildWorkflow } from '../src/workflow.js';
 import { atHeldStep, heldFrom, heldPreparation, heldRoundGoOn, publishHold, refusalProved, REFUSALS_DIR, rerunHeldRound, roundHold, sandboxHold, sandboxStopMessage } from '../src/execution/agent-holds.js';
 import { gatherFacts } from '../src/execution/workflow-arbiter.js';
+import { replayTriage, triageSettlement } from '../src/execution/workflow-last-review-triage.js';
+import { ARBITER_RULES, ARBITER_RULES_VERSION, arbiterAuthority, arbitrationNotice, checkCandidate, currentProposal, parseReply, triageProblem } from '../src/workflow-arbiter.js';
+import { WorkflowArbiter } from '../src/execution/workflow-arbiter.js';
+import { WorkflowSteps } from '../src/execution/workflow-dispatch-steps.js';
+import { sendShownComments, shownLastReview } from '../src/last-review-choices.js';
+import { holdTriage, REVIEWED, TRIAGE_BINDING, type TriageWorld, triageWorld } from './support/triage-world.js';
 import { agentLaunchFor } from '../src/execution/workflow-agent-launch.js';
 import { type AgentHold, AUTH_REFRESH_INSTRUCTION, type SandboxRefusal, WORKFLOW_AUTH_REFRESH_REQUIRED, WORKFLOW_SANDBOX_STOP } from '../src/execution/workflow-agent-launch.js';
 import { stepHandler } from '../src/execution/workflow-dispatch-adapters.js';
 import { evidenceIntact } from '../src/workflow-decision-records.js';
 import { STOPS } from '../src/stops.js';
-import { saveRegistry } from '../src/registry.js';
-import { call, git, newEnv, newRepo, putTask, reviewScript, runCli, script, serve, stop, waitFor } from './support/harness.js';
+import { resolveWorkspace, saveRegistry } from '../src/registry.js';
+import { writeTask } from '../src/task-file.js';
+import { jobEngine } from '../src/execution/workflow-dispatch.js';
+import { readEngineSettings, setWorkspaceEngine, WORKSPACE_ENGINES_DIR } from '../src/workspace-engine.js';
+import { call, git, newEnv, newRepo, putTask, reviewScript, runCli, script, serve, stop, task, waitFor } from './support/harness.js';
 
 const roots: string[] = [];
 after(() => Promise.all(roots.map((root) => rm(root, { recursive: true, force: true }))));
@@ -215,7 +224,7 @@ async function fixtureRequest(current: World, category: WorkflowDecisionRequestV
   };
   const request: WorkflowDecisionRequestV1 = {
     schema_version: 1, id: requestId(fields), ...fields, category, binding, mode: 'human', offers: offersFor(BINDINGS[binding] as DecisionBinding, allowed, requiredIds), evidence, requested_at: STARTED,
-    stop_code: cause.kind === 'simplify' ? 'simplify_offered' : cause.code,
+    stop_code: cause.kind === 'simplify' ? 'simplify_offered' : cause.kind === 'last_review_comments' ? cause.kind : cause.code,
   };
   await asRunner(current.dir, () => store.stageDecisionRequest(request));
   const job = await current.core.transition(current.job, 'needs_human', 'verdict', { code: DECISION_REQUESTED, message: WAITING });
@@ -1845,4 +1854,300 @@ test('Retry at the quality floor\'s stop with the tests passed on another tree b
   } finally {
     await stop(served);
   }
+});
+
+// The last review's triage (test/support/triage-world.ts): what its continuation adapters were asked.
+function triageContinuations(calls: string[]) {
+  return {
+    goOn: async () => calls.push('goOn'), publish: async (job: Job) => (calls.push('publish'), job),
+    triageFix: async (job: Job, content: string, byUser: boolean) => calls.push(`fix ${job.state} ${byUser} ${content}`),
+    resumePrecommit: async (job: Job) => calls.push(`precommit ${job.state}`),
+  };
+}
+const triageAnswer = (request: string, action: string, payload: unknown, actor = 'user', head: string | null = null) => ({ request, head, action, payload, reason: 'r', actor });
+
+test('triage, human mode: the user\'s selection settles the step with its consumption (findings, the delivery\'s results cleared, the one Fix charged) and its Fix goes from the stop; a dismissal goes on to the commit through MR preparation', async () => {
+  const current = await triageWorld(roots);
+  const { job } = await holdTriage(current);
+  const store = await checkpointStore(current.ports, job);
+  const request = Object.keys((await store.load())!.decision_requests!)[0]!;
+  const calls: string[] = [];
+  const resolved = await asRunner(current.dir, () => resolveDecision(current.ports, triageContinuations(calls), job, triageAnswer(request, 'select_comments', ['C2', 'C1'])));
+  assert.deepEqual(calls, ['fix needs_human true From the last review of iteration 1:\n- C1 `src/a.ts:7`: [change] Validate input\n- C2 `src/b.ts:3`: [question] Why a loop?']);
+  const after = (await store.load())!;
+  const entry = after.decision_requests![request]!;
+  assert.deepEqual([entry.consumed, entry.continued, resolved.result.resolution_id], [entry.head, true, entry.head]);
+  assert.deepEqual(after.continuations![`decision:${entry.head}`]!.action, 'select_comments');
+  const triage = Object.values(after.attempts).find((each) => each.stepId === 'last_review_triage')!;
+  assert.equal(triage.disposition, 'completed');
+  assert.deepEqual([after.results.last_review_triage!.status, after.results.last_review_triage!.findings.map((finding) => finding.severity)], ['findings', ['major', 'major']]);
+  assert.deepEqual([after.results.last_review, after.results.delivery], [undefined, undefined], 'a fresh delivery and last review follow the Fix');
+  assert.deepEqual([after.position.stepId, after.attempts[after.position.attempt!]!.disposition, after.counters.edgeUses[0], after.context.facts.fix_due, after.context.facts.last_review_triage_due], ['fix', 'active', 1, true, false]);
+  assert.ok(Object.values(after.attempts).some((each) => each.stepId === 'last_review' && each.disposition === 'completed'), 'the historical attempts stay');
+  // A later answer once carried out is kept as history only: the head and the continuation unchanged.
+  const later = await asRunner(current.dir, () => resolveDecision(current.ports, triageContinuations(calls), job, triageAnswer(request, 'dismiss_comments', null, 'user', entry.head)));
+  assert.notEqual(later.result.resolution_id, entry.head);
+  assert.equal((await store.load())!.decision_requests![request]!.head, entry.head);
+  assert.equal(calls.length, 1);
+  // A dismissal: the step passes, the cursor at the commit (its attempt begun by the MR text's gate), MR preparation resumed from preparing_mr.
+  const other = await triageWorld(roots);
+  const { job: held } = await holdTriage(other);
+  const otherStore = await checkpointStore(other.ports, held);
+  const otherRequest = Object.keys((await otherStore.load())!.decision_requests!)[0]!;
+  const dismissed: string[] = [];
+  await asRunner(other.dir, () => resolveDecision(other.ports, triageContinuations(dismissed), held, triageAnswer(otherRequest, 'dismiss_comments', null)));
+  const done = (await otherStore.load())!;
+  assert.deepEqual(dismissed, ['precommit preparing_mr']);
+  assert.deepEqual([done.results.last_review_triage!.status, done.position.stepId, done.position.attempt, done.decision_requests![otherRequest]!.continued], ['pass', 'commit', null, true]);
+  assert.equal((await other.core.jobs.read('app', 'T-1'))!.state, 'preparing_mr');
+});
+
+test('triage refusals before anything is recorded: an oversized selection (invalid_content), a stale head (decision_head_conflict), the arbiter\'s dismissal (decision_authority_required), a second Fix past the edge\'s cap (invalid_state); the request stays held', async () => {
+  const current = await triageWorld(roots);
+  const { job } = await holdTriage(current, [{ path: 'src/a.ts', line: 1, text: 'y'.repeat(900), kind: 'change' }, ...Array.from({ length: 4 }, (_, index) => ({ path: 'src/a.ts', line: index + 2, text: 'z'.repeat(900), kind: 'change' as const }))]);
+  const store = await checkpointStore(current.ports, job);
+  const request = Object.keys((await store.load())!.decision_requests!)[0]!;
+  const calls: string[] = [];
+  const refusedWith = async (answer: ReturnType<typeof triageAnswer>, code: string, grant?: Parameters<typeof resolveDecision>[4]) => {
+    await assert.rejects(asRunner(current.dir, () => resolveDecision(current.ports, triageContinuations(calls), job, answer, grant)), (error: FactoryError) => error.code === code);
+    const entry = (await store.load())!.decision_requests![request]!;
+    assert.deepEqual([entry.resolutions.length, entry.consumed, calls], [0, null, []], code);
+  };
+  await refusedWith(triageAnswer(request, 'select_comments', ['C1', 'C2', 'C3', 'C4', 'C5']), 'invalid_content');
+  await refusedWith(triageAnswer(request, 'select_comments', ['C1'], 'user', 'a'.repeat(64)), 'decision_head_conflict');
+  await refusedWith(triageAnswer(request, 'dismiss_comments', null, 'arbiter'), 'decision_authority_required', { recheck: async () => undefined, alongside: () => undefined });
+  await refusedWith(triageAnswer(request, 'select_comments', []), 'decision_payload_invalid');
+  // The one triage Fix of the job used already.
+  await asRunner(current.dir, () => store.amend((next) => ((next.counters.edgeUses as Record<number, number>)[0] = 1, true)));
+  await refusedWith(triageAnswer(request, 'select_comments', ['C1']), 'invalid_state');
+});
+
+test('triage restart: a consumed selection a cut left before its Fix is carried on by the pickup once (replayTriage), its proof checked again; a second pickup adds nothing', async () => {
+  const current = await triageWorld(roots);
+  const { job, review } = await holdTriage(current);
+  const store = await checkpointStore(current.ports, job);
+  const checkpoint = (await store.load())!;
+  const [entry] = Object.values(checkpoint.decision_requests!);
+  const workflow = current.workflow;
+  // The answer recorded and consumed with its settlement, then the runner ended.
+  await asRunner(current.dir, async () => {
+    const { resolution } = await store.resolveDecisionRequest({ requestId: entry!.request.id, priorHead: null, action: 'select_comments', payload: ['C1'], actor: 'user', at: STARTED, reason: 'r' });
+    const settlement = triageSettlement(workflow, checkpoint, entry!.request, 'select_comments', ['C1'], review);
+    await store.consumeDecisionResolution(entry!.request.id, resolution.id, settlement.decision, { action: 'select_comments', original_stop: { code: 'last_review_comments', message: 'm' }, continued_at: null, route: 'workflow', decision: settlement.decision, destination_attempt: null }, settlement);
+  });
+  const calls: string[] = [];
+  await asRunner(current.dir, async () => replayTriage(current.ports, triageContinuations(calls), job, (await store.load())!));
+  assert.deepEqual(calls, ['fix needs_human true From the last review of iteration 1:\n- C1 `src/a.ts:7`: [change] Validate input']);
+  const after = (await store.load())!;
+  assert.deepEqual([after.position.stepId, after.decision_requests![entry!.request.id]!.continued, after.counters.edgeUses[0]], ['fix', true, 1]);
+  await asRunner(current.dir, async () => replayTriage(current.ports, triageContinuations(calls), job, (await store.load())!));
+  assert.equal(calls.length, 1, 'carried out once');
+});
+
+test('triage, arbiter: the seat opposes the accepted review\'s executor; it selects only verified [change] comments whose Fix fits; never dismisses; a review without a change request holds before any launch', async () => {
+  const arbitration = { actions: ['select_comments'], disputed_vendors: { claude: 'judge_x', codex: 'judge_c' } };
+  const current = await triageWorld(roots, { comments: { ...TRIAGE_BINDING.comments, mode: 'arbiter', arbitration } });
+  const { job } = await holdTriage(current);
+  const store = await checkpointStore(current.ports, job);
+  const checkpoint = (await store.load())!;
+  const [entry] = Object.values(checkpoint.decision_requests!);
+  const snapshot = (await readWorkflowSnapshot(current.dir))!;
+  const gathered = await gatherFacts(current.ports, job, checkpoint, snapshot, entry!);
+  assert.ok(!('hold' in gathered));
+  assert.deepEqual([gathered.seat.vendor, gathered.facts.triage!.comments.map((each) => each.id)], ['codex', ['C1', 'C2', 'C3']]);
+  const reply = (action: string | null, payload: unknown) => ({ decision: action === null ? 'decline' as const : 'resolve' as const, action, payload: payload as string[] | null, reason: 'Clear request.', assessments: [] });
+  assert.deepEqual(checkCandidate(current.workflow, gathered.facts, reply('select_comments', ['C1'])), { ok: true, handler: 'select_comments', payload: ['C1'] });
+  assert.deepEqual(checkCandidate(current.workflow, gathered.facts, reply('select_comments', ['C1', 'C2'])), { ok: false, reason: 'The arbiter selects only the review\'s change requests.' });
+  assert.deepEqual(checkCandidate(current.workflow, gathered.facts, reply('dismiss_comments', null)), { ok: false, reason: 'The action is not on the arbiter\'s allowlist.' });
+  const long = { ...gathered.facts, triage: { iteration: 1, comments: [{ id: 'C1', text: `[change] ${'x'.repeat(4000)}`, path: null, line: null }] } };
+  assert.deepEqual(checkCandidate(current.workflow, long, reply('select_comments', ['C1'])), { ok: false, reason: 'The chosen comments make a Fix over a message\'s limit.' });
+  assert.equal(triageProblem({ ...gathered.facts, triage: { iteration: 1, comments: [{ id: 'C1', text: '[question] Why?', path: null, line: null }] } }), 'No comment of the last review is a change request: the choice is the user\'s.');
+  // The reply's strict schema takes a selection; the rules name it and are version 2.
+  assert.equal(parseReply(reply('select_comments', ['C1'])).ok, true);
+  assert.equal(ARBITER_RULES_VERSION, 2);
+  assert.match(ARBITER_RULES, /select only verified, clear, in-scope change requests/);
+  // Outside the factory's own workspace the arbiter mode only proposes, for the user to confirm; a request of another workspace holds.
+  assert.deepEqual([arbiterAuthority(current.workflow, entry!.request, 'software-factory'), arbiterAuthority(current.workflow, entry!.request, 'app')], ['hold', 'propose']);
+  // The arbiter's allowlisted selection, through the resolution with its grant: carried out as the arbiter's Fix (not the user's), its notice written with it.
+  const calls: string[] = [];
+  const grant = { recheck: async () => undefined, alongside: (next: WorkflowCheckpointV1, resolution: { id: string }) => void (next.arbitration_notices = { ...next.arbitration_notices, [resolution.id]: arbitrationNotice(entry!.request, { id: resolution.id, action: 'select_comments', at: STARTED }, 'Clear.', 1) }) };
+  await asRunner(current.dir, () => resolveDecision(current.ports, triageContinuations(calls), job, triageAnswer(entry!.request.id, 'select_comments', ['C1'], 'arbiter'), grant));
+  assert.deepEqual(calls, ['fix needs_human false From the last review of iteration 1:\n- C1 `src/a.ts:7`: [change] Validate input']);
+  const resolved = (await store.load())!;
+  assert.deepEqual([Object.keys(resolved.arbitration_notices ?? {}).length, resolved.decision_requests![entry!.request.id]!.resolutions[0]!.actor], [1, 'arbiter']);
+  // Changed bytes: the arbiter holds.
+  const file = join(current.dir, (entry!.request.cause as { path: string }).path);
+  await writeFile(file, (await readFile(file, 'utf8')).replace('Validate input', 'Drop it'));
+  assert.ok('hold' in (await gatherFacts(current.ports, job, checkpoint, snapshot, entry!)));
+});
+
+test('triage across a rollback: a hold staged while the workspace runs the workflow engine keeps its frozen claim through the real rollback to classic, is listed and completes with the user\'s answer; after Reset, Start\'s fresh claim is classic: no triage, no request, the classic Send and Dismiss', async () => {
+  const current = await triageWorld(roots);
+  const env = await newEnv('triage-rollback');
+  const repo = await newRepo(env, 'triage-rollback-repo', false);
+  await saveRegistry({ workspaces: { app: { read_checkout: repo, work_checkout: repo } } }, env.config);
+  // The workspace on workflow (its settings as a switch writes them), the job claimed on it.
+  const at = '2026-12-12T09:00:00.000Z';
+  await mkdir(join(current.root, WORKSPACE_ENGINES_DIR), { recursive: true, mode: 0o700 });
+  await writeFile(join(current.root, WORKSPACE_ENGINES_DIR, 'app.json'), JSON.stringify({
+    schema_version: 1, workspace: 'app', mode: 'workflow', revision: 1, history: [{ mode: 'workflow', revision: 1, at, actor: 'user', via: 'cli', canaries: [`X-1@${at}`, `X-2@${at}`] }],
+  }));
+  const { job } = await holdTriage(current);
+  // The rollback while the hold is pending: the workspace is classic, the held job keeps its frozen claim (the selector reads it, jobEngine).
+  assert.deepEqual(await setWorkspaceEngine('app', { mode: 'classic' }, 'cli', { root: current.root, configRoot: env.config }), { workspace: 'app', mode: 'classic', revision: 2, changed: true });
+  assert.equal((await readEngineSettings('app', current.root)).mode, 'classic');
+  const pinned = (await current.core.jobs.read('app', 'T-1'))!;
+  assert.deepEqual([pinned.engine, jobEngine(pinned), current.core.engine(pinned), pinned.error?.code], ['workflow', 'workflow', 'workflow', DECISION_REQUESTED]);
+  const [listed] = await listDecisions(current.ports, pinned);
+  assert.deepEqual([listed!.category, listed!.comments!.map((each) => each.id)], ['last_review_comments', ['C1', 'C2', 'C3']]);
+  assert.equal(await shownLastReview(current.core.jobs, pinned), null, 'the hold is answered by sf decision, not by Send and Dismiss');
+  const calls: string[] = [];
+  await asRunner(current.dir, () => resolveDecision(current.ports, triageContinuations(calls), job, triageAnswer(listed!.id, 'dismiss_comments', null)));
+  const went = (await current.core.jobs.read('app', 'T-1'))!;
+  assert.deepEqual([calls, went.state, went.engine, went.workflow_superseded], [['precommit preparing_mr'], 'preparing_mr', 'workflow', undefined]);
+  assert.deepEqual(await listDecisions(current.ports, went), []);
+  // Reset, then Start claims the ticket again on the rolled-back workspace (its runner launched as a process that ends at once).
+  const home = process.env.HOME;
+  const configRoot = process.env.SF_CONFIG_DIR;
+  process.env.HOME = env.home;
+  process.env.SF_CONFIG_DIR = env.config;
+  try {
+    const config = { ...current.core.config, rulesMaxBytes: 49152, sensitivePaths: [], maxJobs: 3 } as Config;
+    const execution = new Execution(config, (ws) => resolveWorkspace(ws, env.config), () => undefined, '', { launch: () => spawn(process.execPath, ['-e', ''], { stdio: 'ignore' }) });
+    await execution.reset('app', 'T-1');
+    assert.equal(await current.core.jobs.read('app', 'T-1'), undefined);
+    await writeTask({ name: 'app', readCheckout: repo, workCheckout: repo }, 'T-1', task('T-1', 'Fresh claim'), current.core.jobs);
+    await execution.start('app', 'T-1');
+  } finally {
+    process.env.HOME = home;
+    process.env.SF_CONFIG_DIR = configRoot;
+  }
+  const claimed = (await current.core.jobs.read('app', 'T-1'))!;
+  assert.deepEqual([claimed.engine, claimed.canary_revision, jobEngine(claimed), claimed.created_at === job.created_at], ['classic', undefined, 'classic', false]);
+  // The classic run went on to the human review (its progress is not this test's), its last review written.
+  const fresh = { ...claimed, state: 'ready_for_human_review', iteration: 1 } as Job;
+  await current.core.jobs.write(fresh);
+  await mkdir(current.core.jobs.iterationDir('app', 'T-1', 1), { recursive: true });
+  await current.core.jobs.writeLastReview('app', 'T-1', 1, {
+    reviewer: 'last_review', summary: 'S', dropped: 0, skill: null, cost_usd: null, model: null, started_at: REVIEWED, ended_at: REVIEWED,
+    comments: [{ id: 'C1', path: 'src/a.ts', line: 7, text: 'Validate input', kind: 'change' }, { id: 'C2', path: 'src/b.ts', line: 3, text: 'Why a loop?', kind: 'question' }],
+  });
+  // The MR text's gate on a classic claim: the classic continuation, no triage, no checkpoint (so no request).
+  assert.equal((await asRunner(current.dir, () => new WorkflowSteps(current.ports).gate(fresh, 'mr_text', { status: 'pass' }, { expect: ['last_review_triage', 'commit'] }))).go, true);
+  await assert.rejects(readFile(join(current.dir, 'workflow.checkpoint.json')), { code: 'ENOENT' });
+  assert.deepEqual(await listDecisions(current.ports, fresh), []);
+  // The classic Dismiss and Send.
+  const read = async () => (await current.core.jobs.read('app', 'T-1'))!;
+  assert.deepEqual((await shownLastReview(current.core.jobs, fresh))!.comments.map((each) => each.id), ['C1', 'C2']);
+  assert.deepEqual(await dismissShownComments(current.core.jobs, 'app', 'T-1', 1, ['C2'], read), { dismissed: 1 });
+  assert.match(await sendShownComments(current.core.jobs, 'app', 'T-1', 1, { ids: ['C1'], shownIds: ['C1'] }, read, async (message) => message), /Validate input/);
+  const shown = (await shownLastReview(current.core.jobs, fresh))!;
+  assert.deepEqual([shown.comments, shown.sent, shown.dismissed], [[], 1, 1]);
+});
+
+test('triage, propose mode: the arbiter\'s selection is kept as a proposal (nothing resolved, no Fix); the user confirms it with select_comments and its Fix goes from the stop as the user\'s', async () => {
+  const arbitration = { actions: ['select_comments'], disputed_vendors: { claude: 'judge_x', codex: 'judge_c' } };
+  const current = await triageWorld(roots, { comments: { ...TRIAGE_BINDING.comments, mode: 'propose', arbitration } });
+  const { job } = await holdTriage(current);
+  const store = await checkpointStore(current.ports, job);
+  const request = Object.keys((await store.load())!.decision_requests!)[0]!;
+  const reply = { decision: 'resolve' as const, action: 'select_comments', payload: ['C1'], reason: 'A clear change request.', assessments: [] };
+  const session = async () => ({ ok: true as const, reply, usage: { codex_tokens: 100 }, model: 'gpt-x', startedAt: STARTED, endedAt: STARTED });
+  const arbiter = new WorkflowArbiter(current.ports, { session, send: async () => ({ desktop: 'off' as const, ntfy: 'off' as const }), bwrapPath: '/usr/bin/bwrap', checkouts: async () => [] });
+  const calls: string[] = [];
+  const resolveAs = (answer: Parameters<typeof resolveDecision>[3], grant: Parameters<typeof resolveDecision>[4]) => current.ports.locks.locked(() => resolveDecision(current.ports, triageContinuations(calls), job, answer, grant));
+  assert.equal(await asRunner(current.dir, () => arbiter.arbitrate(job, resolveAs)), 'proposed');
+  const proposed = (await store.load())!;
+  const entry = proposed.decision_requests![request]!;
+  assert.deepEqual([entry.resolutions, entry.consumed, calls], [[], null, []]);
+  assert.deepEqual(currentProposal(entry, proposed.arbitrations![request]), { action: 'select_comments', payload: ['C1'], reason: 'A clear change request.' });
+  assert.equal((await current.core.jobs.read('app', 'T-1'))!.error?.code, DECISION_REQUESTED);
+  // The user confirms the proposal.
+  await asRunner(current.dir, () => resolveDecision(current.ports, triageContinuations(calls), job, triageAnswer(request, 'select_comments', ['C1'])));
+  assert.deepEqual(calls, ['fix needs_human true From the last review of iteration 1:\n- C1 `src/a.ts:7`: [change] Validate input']);
+  const confirmed = (await store.load())!.decision_requests![request]!;
+  assert.deepEqual([confirmed.resolutions.map((each) => each.actor), confirmed.consumed, confirmed.continued], [['user'], confirmed.head, true]);
+});
+
+test('triage supersession: an answer recorded but not consumed (the runner ended between the two writes) is superseded by the user\'s answer on its head, which alone is settled and carried out', async () => {
+  const current = await triageWorld(roots);
+  const { job } = await holdTriage(current);
+  const store = await checkpointStore(current.ports, job);
+  const request = Object.keys((await store.load())!.decision_requests!)[0]!;
+  const first = await asRunner(current.dir, () => store.resolveDecisionRequest({ requestId: request, priorHead: null, action: 'select_comments', payload: ['C1'], actor: 'user', at: STARTED, reason: 'First.' }));
+  // Answering the old head again conflicts; the head shown supersedes it.
+  const calls: string[] = [];
+  await assert.rejects(asRunner(current.dir, () => resolveDecision(current.ports, triageContinuations(calls), job, triageAnswer(request, 'dismiss_comments', null))), (error: FactoryError) => error.code === 'decision_head_conflict');
+  await asRunner(current.dir, () => resolveDecision(current.ports, triageContinuations(calls), job, triageAnswer(request, 'dismiss_comments', null, 'user', first.resolution.id)));
+  const after = (await store.load())!;
+  const entry = after.decision_requests![request]!;
+  assert.deepEqual([entry.resolutions.length, entry.resolutions[1]!.superseded, entry.head, entry.consumed, entry.continued], [2, first.resolution.id, entry.resolutions[1]!.id, entry.resolutions[1]!.id, true]);
+  assert.deepEqual([calls, after.results.last_review_triage!.status, after.position.stepId, after.counters.edgeUses[0] ?? 0], [['precommit preparing_mr'], 'pass', 'commit', 0]);
+});
+
+test('triage over the job-wide limits: a selection past the iteration limit or the cost budget is refused (invalid_state) before anything is recorded and the request stays held; past the iteration limit a dismissal still goes, a spent budget stops it too', async () => {
+  for (const [limits, spend, code] of [[{ iterations: 1 }, 0, 'iteration_cap'], [{ cost_usd: 1 }, 1, 'cost_cap']] as const) {
+    const current = await triageWorld(roots, TRIAGE_BINDING, limits);
+    const { job } = await holdTriage(current);
+    const store = await checkpointStore(current.ports, job);
+    await asRunner(current.dir, () => store.amend((next) => ((next.usage.claude_usd.total = spend), true)));
+    const request = Object.keys((await store.load())!.decision_requests!)[0]!;
+    const calls: string[] = [];
+    await assert.rejects(asRunner(current.dir, () => resolveDecision(current.ports, triageContinuations(calls), job, triageAnswer(request, 'select_comments', ['C1']))),
+      (error: FactoryError) => error.code === 'invalid_state' && error.message.includes(`(${code})`), code);
+    const entry = (await store.load())!.decision_requests![request]!;
+    assert.deepEqual([entry.resolutions.length, entry.consumed, calls, (await current.core.jobs.read('app', 'T-1'))!.error?.code], [0, null, [], DECISION_REQUESTED], code);
+    const dismissal = asRunner(current.dir, () => resolveDecision(current.ports, triageContinuations(calls), job, triageAnswer(request, 'dismiss_comments', null)));
+    if (code === 'iteration_cap') {
+      await dismissal;
+      assert.deepEqual(calls, ['precommit preparing_mr'], code);
+    } else {
+      await assert.rejects(dismissal, (error: FactoryError) => error.code === 'invalid_state' && error.message.includes('(cost_cap)'), code);
+      assert.deepEqual([(await store.load())!.decision_requests![request]!.resolutions.length, calls], [0, []], code);
+    }
+  }
+});
+
+test('triage dismissal across a cut: the commit\'s attempt waits for the MR text\'s gate; a pickup after the state change, or during the replayed MR preparation, goes on with MR preparation (never an interrupted delivery, never pinned), and that gate begins the commit', async () => {
+  const pickup = (current: TriageWorld, calls: string[]) => asRunner(current.dir, () => new WorkflowRecovery(current.ports, () => ({ workspace: 'app', ticket: 'T-1' }), async () => undefined, () => undefined, {
+    replayPreparation: async (job: Job) => void calls.push(`preparation ${job.state}`), triageFix: async () => assert.fail('no Fix'), resumePrecommit: async () => assert.fail('resumed by the preparation'),
+  }).recover());
+  // Cut after the state change, before the request was carried out (the answer consumed, its decision applied, the job preparing_mr).
+  const cut = await triageWorld(roots);
+  const { job, review, checkpoint } = await holdTriage(cut);
+  const store = await checkpointStore(cut.ports, job);
+  const request = Object.keys((await store.load())!.decision_requests!)[0]!;
+  await asRunner(cut.dir, async () => {
+    const entry = (await store.load())!.decision_requests![request]!;
+    const { resolution } = await store.resolveDecisionRequest({ requestId: request, priorHead: null, action: 'dismiss_comments', payload: null, actor: 'user', at: STARTED, reason: 'r' });
+    const settlement = triageSettlement(cut.workflow, checkpoint, entry.request, 'dismiss_comments', null, review);
+    await store.consumeDecisionResolution(request, resolution.id, settlement.decision, { action: 'dismiss_comments', original_stop: { code: 'last_review_comments', message: 'm' }, continued_at: null, route: 'workflow', decision: settlement.decision, destination_attempt: null }, settlement);
+    await store.applyDecision(`decision:${resolution.id}`);
+  });
+  await cut.core.transition(job, 'preparing_mr', 'prepare_mr');
+  const cutCalls: string[] = [];
+  await pickup(cut, cutCalls);
+  assert.deepEqual(cutCalls, ['preparation preparing_mr']);
+  const picked = (await store.load())!;
+  assert.deepEqual([picked.position.stepId, picked.position.attempt, picked.decision_requests![request]!.continued, picked.superseded], ['commit', null, true, undefined]);
+  // The replayed preparation's gates: the checks begin nothing; the MR text's gate begins the commit, its guarded destination.
+  const preparing = (await cut.core.jobs.read('app', 'T-1'))!;
+  const steps = new WorkflowSteps(cut.ports);
+  assert.equal((await asRunner(cut.dir, () => steps.gate(preparing, 'tests', { status: 'pass' }))).go, true);
+  assert.equal((await store.load())!.position.attempt, null);
+  const atText = await asRunner(cut.dir, () => steps.gate(preparing, 'mr_text', { status: 'pass' }, { expect: ['last_review_triage', 'commit'] }));
+  const begun = (await store.load())!;
+  assert.deepEqual([atText.go, begun.position.stepId, begun.attempts[begun.position.attempt!]!.disposition, atText.attempt?.id], [true, 'commit', 'active', begun.position.attempt]);
+  // Cut during the replayed MR preparation (the runner ended inside it): the next pickup goes on with it, twice if cut twice.
+  const during = await triageWorld(roots);
+  const { job: held } = await holdTriage(during);
+  const duringStore = await checkpointStore(during.ports, held);
+  const other = Object.keys((await duringStore.load())!.decision_requests!)[0]!;
+  const ended = { ...triageContinuations([]), resumePrecommit: async () => Promise.reject(new Error('the runner ended')) };
+  await assert.rejects(asRunner(during.dir, () => resolveDecision(during.ports, ended, held, triageAnswer(other, 'dismiss_comments', null))), /the runner ended/);
+  const duringCalls: string[] = [];
+  await pickup(during, duringCalls);
+  await pickup(during, duringCalls);
+  const kept = (await duringStore.load())!;
+  assert.deepEqual([duringCalls, kept.position.stepId, kept.position.attempt, kept.superseded, (await during.core.jobs.read('app', 'T-1'))!.state], [['preparation preparing_mr', 'preparation preparing_mr'], 'commit', null, undefined, 'preparing_mr']);
 });

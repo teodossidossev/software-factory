@@ -121,6 +121,10 @@ export const STOPS = {
   sandbox_integrity_changed: row('error', [RETRY, ABORT]),
   command_unavailable: row('error', [RETRY, ABORT]),
   builtin_unavailable: row('error', [RETRY, ABORT]),
+  // A workflow hook failed (src/execution/workflow-hooks.ts): the run's durable stop. Restart runs the
+  // ticket again on a new run (after the hook configuration is checked), Abort ends it; no message,
+  // Go on, Retry or Accept (src/execution/workflow-hook-holds.ts refuses them).
+  hook_failed: row('error', [RESTART, ABORT]),
   publish_failed: row('error', [GO_ON, ABORT]),
   mr_conflict: row('error', [action('say', 'Tell it how'), ABORT]),
   // A Bash call of the Implementer hung again after the factory sent the turn's instruction once more (src/tool-stall.ts).

@@ -49,6 +49,12 @@ import {
   WORKFLOW_SANDBOX_STOP,
 } from './workflow-agent-launch.js';
 
+import { HOOK_FAILED } from '../workflow-hook-checkpoint.js';
+import { hookStopError } from './workflow-hook-holds.js';
+import { HOOK_HELD } from './workflow-hooks.js';
+import { REVIEW_ROUND_CHILDREN, REVIEW_ROUND_GROUP } from '../workflow-review-input.js';
+import { atGuardedStop, guardedHold } from './workflow-guarded-decisions.js';
+
 export { WORKFLOW_SANDBOX_STOP };
 
 // Where the refusal records are kept, in the job's folder.
@@ -83,8 +89,8 @@ export function holdOf(outcome: { ok: boolean; hold?: AgentHold | undefined }): 
 }
 
 // The error a hold publishes: the login's native stop, a pinned skill's (skill_unavailable, its own
-// native stop: Restart or Abort), or the sandbox refusal's (sandboxHold); undefined for a sandbox
-// refusal that is stale: its end is dropped.
+// native stop: Restart or Abort), a hook's (below), or the sandbox refusal's (sandboxHold); undefined
+// for a sandbox refusal that is stale: its end is dropped.
 export async function heldError(ports: WorkflowPorts, job: Job, hold: AgentHold): Promise<ClassicPair | undefined> {
   if (hold.code === WORKFLOW_AUTH_REFRESH_REQUIRED) {
     return { code: WORKFLOW_AUTH_REFRESH_REQUIRED, message: AUTH_REFRESH_INSTRUCTION };
@@ -92,7 +98,12 @@ export async function heldError(ports: WorkflowPorts, job: Job, hold: AgentHold)
   if (hold.code === SKILL_UNAVAILABLE) {
     return { code: SKILL_UNAVAILABLE, message: SKILL_UNAVAILABLE_MESSAGE };
   }
-  return sandboxHold(ports, job, hold);
+  // A failed before or during hook: the run's durable stop (workflow-hook-holds.ts); its sandbox's
+  // typed stop: the step's guarded hold, as a command's (its request, or the native stop).
+  if (hold.code === HOOK_HELD) {
+    return guardedHold(ports, job, hold.held.stop, hold.held.refusal);
+  }
+  return hold.code === HOOK_FAILED ? hookStopError(ports, job, hold.usage) : sandboxHold(ports, job, hold);
 }
 
 // Whether the job stopped at a pinned skill that is missing or corrupt: only Restart and Abort go
@@ -232,14 +243,37 @@ export const atHeldStep = (job: Pick<Job, 'state' | 'error'>): boolean => job.st
 // The message Tell it to go on sends (the dashboard's goon, sf say "Go on.").
 export const GO_ON_MESSAGE = 'Go on.';
 
-// Go on at a hold whose held step was a review round (heldFrom: awaiting_review): the round runs
-// again, its review record of the iteration removed first as sf review's retry does; undefined for
-// any other job or message (the Implementer's turn takes it). Only under the job's lock.
+// Whether a message is Go on at a hold whose held step was a review round (heldFrom: awaiting_review):
+// a reviewer's own hold (atHeldStep), or a reviewer's after hook's guarded stop (atGuardedStop: its
+// sandbox, or a protected path changed) while the run is at that round (reviewerHookHold). Any other
+// guarded stop published from awaiting_review (Clean's) is not: it keeps its own route.
+export async function heldRoundGoOn(ports: WorkflowPorts, job: Job, message: string): Promise<boolean> {
+  if (message.trim() !== GO_ON_MESSAGE || !(atHeldStep(job) || atGuardedStop(job)) || job.worktree === null || (await heldFrom(ports.store.jobs, job)) !== 'awaiting_review') {
+    return false;
+  }
+  return atHeldStep(job) || reviewerHookHold(ports, job);
+}
+
+// Whether a guarded stop is a review round's after hook's: the verified checkpoint's cursor at the
+// review round's group, its join with a reviewer's active attempt (rerunRound began them anew at the
+// hold). Recovery data that does not verify proves none.
+async function reviewerHookHold(ports: WorkflowPorts, job: Job): Promise<boolean> {
+  const checkpoint = await validateRecovery(ports, job).then((recovery) => recovery.checkpoint, () => undefined);
+  const group = checkpoint?.position.attempt;
+  const join = checkpoint === undefined || group === null || group === undefined || checkpoint.position.stepId !== REVIEW_ROUND_GROUP ? undefined : checkpoint.joins?.[group];
+  return join !== undefined && REVIEW_ROUND_CHILDREN.some((id) => checkpoint!.attempts[join.childAttempts[id] ?? '']?.disposition === 'active');
+}
+
+// Go on at a hold whose held step was a review round (heldRoundGoOn): the round runs again, its review
+// record of the iteration removed first as sf review's retry does; at an after hook's guarded stop the
+// gate's record too, since every reviewer then reviews anew (its attempt begun anew: workflow-dispatch-hooks.ts's
+// rerunRound); undefined for any other job or message (the Implementer's turn takes it). Only under the job's lock.
 export async function rerunHeldRound(ports: WorkflowPorts, startReview: (job: Job) => Promise<void>, job: Job, message: string): Promise<{ state: JobState; queued: boolean } | undefined> {
-  if (message.trim() !== GO_ON_MESSAGE || !atHeldStep(job) || job.worktree === null || (await heldFrom(ports.store.jobs, job)) !== 'awaiting_review') {
+  if (!(await heldRoundGoOn(ports, job, message))) {
     return undefined;
   }
   await ports.store.jobs.removeReview(job.workspace, job.ticket, job.iteration);
+  await (atGuardedStop(job) ? ports.store.jobs.removeGate(job.workspace, job.ticket, job.iteration) : undefined);
   // from: needs_human (atHeldStep)
   await startReview(await ports.store.transition(job, 'awaiting_review', 'review_retry'));
   return { state: (await ports.store.job(job.workspace, job.ticket)).state, queued: false };

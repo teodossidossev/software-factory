@@ -92,6 +92,7 @@ export const PAGES: ReadonlyMap<string, PageReadiness> = new Map<string, PageRea
   [`#${WS}/SF-9`, { selector: '#stopblock', text: 'Agent sign-in required' }],
   [`#${WS}/SF-10`, { selector: '#stopblock', text: 'Workflow agent sandbox could not start' }],
   [`#${WS}/SF-15`, { selector: '#stopblock', text: 'Pinned skill unavailable' }],
+  [`#${WS}/SF-16`, { selector: '#stopblock', text: 'Workflow hook failed' }],
   // The factory's landing of its own job: the rail at the rebase; the archived earlier run's rail
   // through the updated install.
   [`${L}/mr`, { selector: '#landingRail', text: 'Rebase on main' }],
@@ -103,8 +104,9 @@ export const PAGES: ReadonlyMap<string, PageReadiness> = new Map<string, PageRea
   [`#${WS}/SF-13/mr`, { selector: '[data-preview="starting"] .hint', text: 'Starting preview…' }],
   [`#${WS}/SF-14/mr`, { selector: '[data-preview="unavailable"] .hint', text: 'The preview port is already in use.' }],
 ]);
-// The job pages of the two stops of a workflow job's agents (the login hold, the sandbox refusal).
-const HELD_PAGES = [`#${WS}/SF-9`, `#${WS}/SF-10`];
+// The job pages of the stops of a workflow job's agents (the login hold, the sandbox refusal, a pinned
+// skill's) and of a failed workflow hook.
+const HELD_PAGES = [`#${WS}/SF-9`, `#${WS}/SF-10`, `#${WS}/SF-15`, `#${WS}/SF-16`];
 // The Merge request screens of the four previews.
 const PREVIEW_PAGES = ['SF-11', 'SF-12', 'SF-13', 'SF-14'].map((ticket) => `#${WS}/${ticket}/mr`);
 // The job page of a workflow job stopped at a pinned skill that is missing or corrupt.
@@ -211,6 +213,11 @@ const SKILL_HOLD = jobRow('SF-15', 'Pin the greeting skills', 'needs_human', {
   review: null, error: { code: 'skill_unavailable', message: SKILL_MISSING }, stop_code: 'skill_unavailable', stop_kind: 'error',
   actions: [{ action: 'restart', label: 'Restart…', primary: true, danger: false }, { action: 'abort', label: 'Abort…', primary: false, danger: true }], availability: { restart: '', abort: '' },
 });
+// A workflow job a failed hook stopped: Restart or Abort.
+const HOOK_HOLD = jobRow('SF-16', 'Check the greeting', 'needs_human', {
+  review: null, error: { code: 'hook_failed', message: 'A workflow hook failed.' }, stop_code: 'hook_failed', stop_kind: 'error',
+  actions: [{ action: 'restart', label: 'Restart…', primary: true, danger: false }, { action: 'abort', label: 'Abort…', primary: false, danger: true }], availability: { restart: '', abort: '' },
+});
 // Four handed-over workflow jobs, each with its preview in one state (as the local port sees it;
 // the second as the remote one does, without port and link), after a ready-to-test card.
 const PREVIEW_OF = { created_at: at('09:00'), at: at('10:30'), saved: BASE };
@@ -235,10 +242,10 @@ const JOBS: JobRow[] = [
   READY, WORKING, PUSHED, STOPPED, E2E_RUNNING,
   preparing('SF-7', 'Rebase the greeting on main', { who: 'Implementer', what: 'resolving conflicts with main' }),
   preparing('SF-8', 'Describe the greeting change', { who: 'MR writer', what: 'writing the MR text' }),
-  LOGIN_HOLD, SANDBOX_HOLD, SKILL_HOLD, LANDING, ...PREVIEW_JOBS,
+  LOGIN_HOLD, SANDBOX_HOLD, SKILL_HOLD, HOOK_HOLD, LANDING, ...PREVIEW_JOBS,
 ];
 // The stop each held job's Stream ends with.
-const HELD_STREAMS: Readonly<Record<string, StreamEntry[]>> = Object.fromEntries([LOGIN_HOLD, SANDBOX_HOLD, SKILL_HOLD].map((row) => [row.ticket, [
+const HELD_STREAMS: Readonly<Record<string, StreamEntry[]>> = Object.fromEntries([LOGIN_HOLD, SANDBOX_HOLD, SKILL_HOLD, HOOK_HOLD].map((row) => [row.ticket, [
   { k: '0', ts: at('10:40'), it: 1, who: 'factory', t: 'state', from: 'awaiting_review', to: 'needs_human', code: row.error!.code, msg: row.error!.message, stop_code: row.stop_code!, stop_kind: row.stop_kind! },
 ]]));
 

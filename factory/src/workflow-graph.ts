@@ -413,3 +413,43 @@ class Checker {
 export function checkWorkflow(workflow: Template, registered?: ReadonlySet<string>, skillRules = true): Problem[] {
   return new Checker(workflow, registered, skillRules).check();
 }
+
+// The builtin handlers no hook runs on: the delivery steps (their effects are classic's).
+export const HOOKLESS_BUILTINS: readonly string[] = ['commit', 'handover', 'push'];
+
+// The problems of the steps' hooks: every reference a registered hook (bindings.hooks); no hooks on a
+// human step, nor on a builtin commit, hand-over or push (the step's action alias resolved through
+// bindings.actions to its handler, and that action's executor through bindings.executors to a builtin).
+export function hookProblems(workflow: Template): Problem[] {
+  const hooks = workflow.bindings.hooks ?? {};
+  const executors = workflow.bindings.executors ?? {};
+  const actions = workflow.bindings.actions ?? {};
+  const problems: Problem[] = [];
+  const visit = (node: Node, path: Path): void => {
+    if (isGroup(node)) {
+      node.children.forEach((child, index) => visit(child, [...path, 'children', index]));
+      return;
+    }
+    const lists: Array<[Path, readonly string[]]> = [[['before'], node.hooks?.before ?? []], [['during', 'started'], node.hooks?.during?.started ?? []], [['after'], node.hooks?.after ?? []]];
+    for (const [field, ids] of lists) {
+      ids.forEach((id, index) => {
+        if (!Object.hasOwn(hooks, id)) {
+          problems.push({ path: [...path, 'hooks', ...field, index], message: 'Unknown hook.' });
+        }
+      });
+    }
+    if (lists.every(([, ids]) => ids.length === 0)) {
+      return;
+    }
+    const executor = Object.hasOwn(executors, node.executor) ? executors[node.executor]! : undefined;
+    const action = Object.hasOwn(actions, node.action) ? actions[node.action]! : undefined;
+    const bound = action !== undefined && Object.hasOwn(executors, action.executor) ? executors[action.executor]! : undefined;
+    if (executor?.kind === 'human' || bound?.kind === 'human') {
+      problems.push({ path: [...path, 'hooks'], message: 'A human step takes no hooks.', alternatives: [[...path, 'executor']] });
+    } else if ((executor?.kind === 'builtin' || bound?.kind === 'builtin') && action !== undefined && HOOKLESS_BUILTINS.includes(action.handler)) {
+      problems.push({ path: [...path, 'hooks'], message: 'The builtin commit, handover and push take no hooks.', alternatives: [[...path, 'action']] });
+    }
+  };
+  visit(workflow.flow, ['flow']);
+  return problems;
+}

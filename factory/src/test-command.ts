@@ -110,8 +110,9 @@ export interface TestsRecord {
 
 // The typed stops of a guarded workflow command run (src/execution/workflow-command-launch.ts): its
 // sandbox refused or could not start before the command's handshake, a protected path changed
-// during it, or after the handshake the command could not be executed or an e2e port stopped answering.
-export const GUARDED_COMMAND_STOPS = ['sandbox_unavailable', 'sandbox_integrity_changed', 'command_unavailable'] as const;
+// during it, or after the handshake the command could not be executed or an e2e port stopped answering;
+// or one of the step's hooks failed (src/execution/workflow-hooks.ts: before it started, or at its startup).
+export const GUARDED_COMMAND_STOPS = ['sandbox_unavailable', 'sandbox_integrity_changed', 'command_unavailable', 'hook_failed'] as const;
 export type GuardedCommandStop = (typeof GUARDED_COMMAND_STOPS)[number];
 
 // The original pass a reused record stands for, as its unified result names it: the iteration it

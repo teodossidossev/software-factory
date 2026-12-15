@@ -186,6 +186,11 @@ const STOPS = {
     reason: 'Workflow builtin unavailable', button: () => 'Retry',
     sentence: () => 'The workflow builtin lacks the required capability. Retry the step, or abort.',
   },
+  // A workflow hook failed: Restart (a new run) or Abort, nothing else.
+  hook_failed: {
+    reason: 'Workflow hook failed', button: () => 'Restart or abort',
+    sentence: () => 'Check the hook configuration, then restart or abort.',
+  },
   publish_failed: {
     reason: 'Iteration not published', button: () => 'Tell it to go on',
     sentence: (job: JobRow) => `The factory could not publish the Report and Patch of iteration ${shownIteration(job)}. Tell it to go on to try again.`,

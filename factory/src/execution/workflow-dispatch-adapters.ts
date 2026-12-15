@@ -3,8 +3,8 @@
 // branch ready for the user's review (readyStep, MrPart's). Each does exactly what the classic step did; the
 // classic parts call them where the step was. The step helpers both sides read (stepHandler, isDeliveryStep, usageKeysOf).
 //
-// And the workflow's proofs at the classic boundaries: the unified result a gate binds to an attempt
-// (discoverResult), a declared Accept's authorization over a proved check failure (authorizedAccept),
+// And the workflow's proofs at the classic boundaries (the unified result a gate binds to an attempt,
+// discoverResult, is src/execution/workflow-dispatch-hooks.ts's): a declared Accept's authorization over a proved check failure (authorizedAccept),
 // a Retry's verified unavailability (verifiedUnavailable), and classic.yaml's command edges: the
 // stock edges (STOCK_EDGES, stockEdge), the facts a command is evaluated with (commandFacts: the
 // original stop, the check planned, the Implementer step that owns the change), the proof of the
@@ -13,7 +13,7 @@
 // the same command again (openContinuation) and picked up after a cut (pickUpContinuations).
 import { createHash } from 'node:crypto';
 import { readdir } from 'node:fs/promises';
-import { basename, dirname, join } from 'node:path';
+import { join } from 'node:path';
 import { sitsOnPart } from '../builds-on.js';
 import { handoffOffNotice } from '../config.js';
 import { readOwnBytes, readOwnEvidence } from '../decision-settings.js';
@@ -23,12 +23,12 @@ import { targetBranch } from '../continues.js';
 import { runGit } from '../git.js';
 import { handoffSensitive, partHandoffSensitive } from '../handoff-sensitive.js';
 import { type FileChange, type Job, type JobStore, now, TERMINAL_STATES } from '../jobs.js';
-import { canonicalResultPath, readBoundResult, readReviewerResult } from '../review-result-store.js';
+import { readBoundResult, readReviewerResult } from '../review-result-store.js';
 import { iterationPath } from '../decision-records.js';
 import { type ReviewRoundInputV1, reviewParallelInput } from '../workflow-review-input.js';
-import { ATTEMPT_ID, type DeliveryResult, readSource, type ReviewResult } from '../review-results.js';
+import { type DeliveryResult, type ReviewResult } from '../review-results.js';
 import { canonicalStop } from '../stops.js';
-import type { CommandSource, TestsRecord } from '../test-command.js';
+import type { TestsRecord } from '../test-command.js';
 import { type AcceptRecord, type AttemptRecord, type BoundResultRef, CHECKPOINT_FILE, type ContinuationAction, type ContinuationRecord, type WorkflowCheckpointV1 } from '../workflow-checkpoint-schema.js';
 import { existsSync } from 'node:fs';
 import { type CommandKind, evaluateCommand, evaluateSequential, isCommandEdge, type Transition, type WorkflowContext, type WorkflowDecision, type WorkflowResult } from '../workflow-evaluator.js';
@@ -57,6 +57,8 @@ import { type DeliveryAttempt, handoverOutcome } from './delivery-effects.js';
 import type { MrContent } from './dto.js';
 import { pinClassic } from './workflow-dispatch-recovery.js';
 import { builtinRefusalStop } from './workflow-guarded-decisions.js';
+import { completeHooked, completion } from './workflow-dispatch-hooks.js';
+import { publishHalted } from './workflow-hook-holds.js';
 import type { WorkflowSteps } from './workflow-dispatch-steps.js';
 import type { JobStorePort, LivePort, LockPort, SettingsPort } from './ports.js';
 
@@ -188,9 +190,6 @@ export const RESULT_STEP: Readonly<Record<string, BoundResultRef['step']>> = {
   tests: 'tests', e2e: 'e2e', dashboard_screenshots: 'dashboard_screenshots', mr_text: 'mr_text', last_review: 'last_review', commit: 'commit', handover: 'handover',
 };
 
-// The result steps a gate completes in passing: their classic step ran before their attempt began.
-const PASSING: readonly string[] = ['simplify', 'last_review'];
-
 // The delivery builtins that go the classic way on both engines (ADR 0006): commit, hand-over, push.
 const DELIVERY_HANDLERS: readonly string[] = ['commit', 'handover', 'push'];
 
@@ -217,53 +216,6 @@ export function stepHandler(workflow: EffectiveWorkflow, stepId: string): string
 
 // A check's classic record of the job's iteration (undefined when it cannot be read).
 const checkRecord = (jobs: Pick<JobStore, 'readTests'>, job: Job, step: Check): Promise<TestsRecord | undefined> => jobs.readTests(job.workspace, job.ticket, job.iteration, step).catch(() => undefined);
-
-// What WorkflowSteps' bind records for an attempt: the unified result its classic step published for
-// the job's iteration, found as the newest sidecar of the step at its canonical path whose result
-// names the step and the iteration, with its lowercase SHA-256 and a reuse's source (a check's
-// attachment). null when there is nothing to bind (a step that publishes none: Clean, the evidence
-// check; an attempt bound already); undefined when no readable sidecar started inside the attempt's
-// start-time bound (the caller fails closed). published: the attempt id the classic step says it
-// published (the dashboard's capture), found only as that one.
-export async function discoverResult(jobs: Pick<JobStore, 'readTests'>, job: Job, jobDir: string, workflow: EffectiveWorkflow, checkpoint: WorkflowCheckpointV1, attempt: string, stepId: string, published?: string):
-  Promise<{ adapterAttempt: string; resultRef: BoundResultRef; sourceRef?: CommandSource } | null | undefined> {
-  const step = RESULT_STEP[stepHandler(workflow, stepId) ?? ''];
-  if (step === undefined || checkpoint.attempts[attempt]?.adapterAttempt !== undefined) {
-    return null;
-  }
-  const iteration = job.iteration;
-  const attached = step === 'tests' || step === 'e2e' ? (await checkRecord(jobs, job, step))?.workflow_result as { attempt?: unknown; source?: unknown } | undefined : undefined;
-  const known = step === 'commit' || step === 'handover' ? attempt : step === 'dashboard_screenshots' ? published
-    : typeof attached?.attempt === 'string' && ATTEMPT_ID.test(attached.attempt) ? attached.attempt : undefined;
-  const sample = canonicalResultPath(step, iteration, 'X')!;
-  const dir = join(jobDir, dirname(sample));
-  const prefix = basename(sample).slice(0, basename(sample).indexOf('X'));
-  // A step binds only a result that started inside its start-time bound, never an earlier run's (an
-  // attempt id's first 19 characters are its start, sortable): a step begun before its classic step
-  // ran, its own attempt's start; a step completed in passing (the simplification pass, the last
-  // review), whose classic step ran before its attempt began, the start of the attempt whose
-  // decision led to it (Clean's, MR preparation's), which began before that classic step ran.
-  const boundFrom = PASSING.includes(step) ? checkpoint.decisions.last?.decision.source.attempt ?? null : attempt;
-  const since = (checkpoint.attempts[boundFrom ?? attempt] ?? checkpoint.attempts[attempt]!).startedAt.replace(/[-:.]/g, '').slice(0, 19);
-  // A known id (a check's attached result, a delivery step's own attempt) is held to the same bound.
-  const names = (known !== undefined ? [`${prefix}${known}.json`] : (await readdir(dir).catch(() => [] as string[])))
-    .filter((name) => name.startsWith(prefix) && name.endsWith('.json') && name.slice(prefix.length, prefix.length + 19) >= since).sort().reverse();
-  for (const name of names) {
-    const id = name.slice(prefix.length, -'.json'.length);
-    const path = canonicalResultPath(step, iteration, id);
-    const bytes = path === undefined || !ATTEMPT_ID.test(id) ? undefined : await readOwnBytes(join(jobDir, path)).catch(() => undefined);
-    if (bytes === undefined) {
-      continue;
-    }
-    const resultRef = { attempt: id, path: path!, step, iteration, sha256: createHash('sha256').update(bytes).digest('hex') };
-    if ((await readBoundResult(jobDir, resultRef)) === undefined) {
-      continue;
-    }
-    const source = attached?.source === undefined ? undefined : readSource(attached.source);
-    return { adapterAttempt: id, resultRef, ...(source !== undefined ? { sourceRef: source } : {}) };
-  }
-  return undefined;
-}
 
 // The check an Accept of a stop credits, by the stop's code: its handler (the step's action).
 const ACCEPT_CHECKS: Readonly<Record<string, Check>> = { tests_failed: 'tests', e2e_failed: 'e2e' };
@@ -490,11 +442,13 @@ export async function roundJoin(jobs: JobStore, job: Job): Promise<{ results: Ma
 // pass, the simplification due), the decision to the simplify step staged, applied and its attempt
 // begun, then that attempt bound to the offer's published result (SimplifyRecord.result_attempt,
 // read back verified) and completed at needs_human; the stock edges at simplify (Skip, Simplify, Say)
-// take it. Nothing for a classic or pinned run, without a published result, or a cursor elsewhere.
-// Only under the operation lock, in the runner.
-export async function settleSimplifyOffer(ports: WorkflowPorts, job: Job, ref: { id: string; path: string } | undefined): Promise<void> {
+// take it. Each completion after its after hooks (completeHooked); a hook that stopped the run (its
+// durable stop, its sandbox's hold, or a run that moved on while the lock was given up) is published
+// here (publishHalted) and true returned: the offer is not. Nothing for a classic or pinned run,
+// without a published result, or a cursor elsewhere. Only under the operation lock, in the runner.
+export async function settleSimplifyOffer(ports: WorkflowPorts, job: Job, ref: { id: string; path: string } | undefined): Promise<boolean> {
   if (ref === undefined || job.workflow_superseded !== undefined || runEngine(ports.settings.engine ?? jobEngine, job) !== 'workflow') {
-    return;
+    return false;
   }
   const { snapshot, store, checkpoint } = await validateRecovery(ports, job);
   const workflow = snapshot.payload.workflow;
@@ -502,14 +456,18 @@ export async function settleSimplifyOffer(ports: WorkflowPorts, job: Job, ref: {
   const active = (at: WorkflowCheckpointV1 | undefined): string | undefined => (at?.position.attempt != null && at.attempts[at.position.attempt]?.disposition === 'active' ? at.position.attempt : undefined);
   const clean = active(current);
   if (current === undefined || current.superseded !== undefined || clean === undefined) {
-    return;
+    return false;
   }
   if (stepHandler(workflow, current.position.stepId) === 'clean') {
-    const result = { stepId: current.position.stepId, attempt: clean, status: 'pass' as const, findings: [] };
-    current = await store.completeAttempt(result, {}, { facts: { simplify_due: true } });
-    const decision = evaluateSequential(workflow, positionOf(current), result, contextOf(current, Date.now()));
+    const plain = { stepId: current.position.stepId, attempt: clean, status: 'pass' as const, findings: [] };
+    const done = await completeHooked(ports, job, store, clean, plain, true, (hooked) => store.completeAttempt(hooked.result, {}, completion(hooked, { simplify_due: true })));
+    if (done.kind !== 'done' || done.failed) {
+      return publishHalted(ports, job, done);
+    }
+    current = done.checkpoint;
+    const decision = evaluateSequential(workflow, positionOf(current), done.result, contextOf(current, Date.now()));
     if (decision.kind !== 'advance' || decision.to === null || stepHandler(workflow, decision.to) !== 'simplify') {
-      return;
+      return false;
     }
     await store.stageDecision(`result:${clean}`, decision);
     current = await store.applyDecision(`result:${clean}`);
@@ -518,14 +476,15 @@ export async function settleSimplifyOffer(ports: WorkflowPorts, job: Job, ref: {
   const attempt = active(current);
   const sidecar = await readOwnEvidence(join(ports.store.jobs.dir(job.workspace, job.ticket), ref.path)).catch(() => undefined);
   if (attempt === undefined || stepHandler(workflow, current.position.stepId) !== 'simplify' || sidecar === undefined) {
-    return;
+    return false;
   }
   const resultRef: BoundResultRef = { attempt: ref.id, path: ref.path, step: 'simplify', iteration: job.iteration, sha256: sidecar.sha256 };
   if ((await readBoundResult(ports.store.jobs.dir(job.workspace, job.ticket), resultRef)) === undefined) {
-    return;
+    return false;
   }
   await store.bindResult(attempt, { adapterAttempt: ref.id, resultRef });
-  await store.completeAttempt({ stepId: current.position.stepId, attempt, status: 'needs_human', findings: [] }, {});
+  const done = await completeHooked(ports, job, store, attempt, { stepId: current.position.stepId, attempt, status: 'needs_human', findings: [] }, true, (hooked) => store.completeAttempt(hooked.result, {}, completion(hooked)));
+  return done.kind !== 'done' || done.failed ? publishHalted(ports, job, done) : false;
 }
 
 // Every bound result of the cursor's attempt and of its joined children reads back verified: the

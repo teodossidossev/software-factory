@@ -3,7 +3,10 @@
 // Execution's options and of a Fix section's options (what the parts that write a Fix section
 // pass). The data shapes are in ./dto.ts, the codes and refusals in ./errors.ts, the Implementer's
 // text in ./prompts.ts and the tests event in ./events.ts.
-import { stat } from 'node:fs/promises';
+import type { Stats } from 'node:fs';
+import { lstat, mkdir, stat, unlink } from 'node:fs/promises';
+import { join } from 'node:path';
+import { TASK_DIR } from '../task-file.js';
 import { FactoryError } from '../errors.js';
 import type { GATE_REVIEWER } from '../gate.js';
 import { runGit } from '../git.js';
@@ -173,4 +176,32 @@ export interface FixOptions {
   // transition's action is recover_landing; from working (after its merge conflict turn) no state
   // changes; no checkFix, written even at SF_MAX_ITERATIONS, counted in fixes.
   fromLanding?: boolean;
+}
+
+// lstat of path; undefined when nothing is there, any other error thrown.
+export async function lstatOrMissing(path: string): Promise<Stats | undefined> {
+  try {
+    return await lstat(path);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+      return undefined;
+    }
+    throw error;
+  }
+}
+
+// The worktree's .software-factory/ as a folder of its own: anything else in its place (a link the
+// Implementer made, a file) is unlinked, never followed, and the folder made, mode 0o700.
+export async function ownTaskDir(worktree: string): Promise<string> {
+  const dir = join(worktree, TASK_DIR);
+  const info = await lstatOrMissing(dir);
+  if (info?.isDirectory() === true) {
+    return dir;
+  }
+  if (info !== undefined) {
+    console.error(`replaced ${dir}: it was not a folder`);
+    await unlink(dir);
+  }
+  await mkdir(dir, { mode: 0o700 });
+  return dir;
 }

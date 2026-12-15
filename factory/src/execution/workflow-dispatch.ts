@@ -34,7 +34,9 @@ import { place } from '../workflow-graph.js';
 import { type ArbiterGrant, carryingDecisions, type DecisionAnswer, type Resolved, stagedHooks } from './workflow-decisions.js';
 import type { WorkflowArbiter } from './workflow-arbiter.js';
 import { skillHeld, skillHeldRefusal } from './agent-holds.js';
-import { guardedRetryAt } from './workflow-guarded-retry.js';
+import { atGuardedStop, guardedRetryAt } from './workflow-guarded-retry.js';
+import { refuseAtHookStop } from './workflow-hook-holds.js';
+import { cancelAfterHooks } from './workflow-dispatch-hooks.js';
 
 export type Engine = 'classic' | 'workflow';
 // Runs work with the job's run pinned to classic (kind) just before work's first change (Core's).
@@ -208,6 +210,9 @@ export interface WorkflowSide {
   classicRefused(job: Job, requestId: string): Promise<void>;
   // RunnerWork.finalize's: the journaled continuations whose effects all have their proof, finalized; absent: nothing.
   finalize?(): Promise<void>;
+  // Whether a Say is Go on at a reviewer's after hook's guarded stop (agent-holds.ts's heldRoundGoOn),
+  // which reruns the review round on the workflow; absent: never.
+  heldRoundGoOn?(job: Job, message: string): Promise<boolean>;
   // A held Say's journal binding (RunnerWork.sayBinding); absent: none.
   sayBinding?(job: Job, id: string): Promise<{ sha256: string; continuation: string } | undefined>;
   // Runs a classic route's native command in its continuation's journal; absent: as it is.
@@ -334,6 +339,8 @@ export class WorkflowDispatch implements RunnerWork {
     if (engine !== 'workflow' || job === undefined) {
       return this.#classic.apply(request);
     }
+    // A failed hook's stop takes no continuation (Say, Go on, Retry, Accept, …): only Restart and Abort, which are no runner request.
+    refuseAtHookStop(job);
     if (request.kind === 'turn') {
       await this.#workflow.firstTurn(job);
       return this.#classic.apply(request);
@@ -346,8 +353,10 @@ export class WorkflowDispatch implements RunnerWork {
       await this.#workflow.checkSend(job);
     }
     const kind = commandOf(request);
-    // A guarded stop's Retry (workflow-guarded-retry.ts) stays on the workflow: no command evaluated, no pin.
-    if (kind === undefined || guardedRetryAt(job, request)) {
+    // A guarded stop's Retry (workflow-guarded-retry.ts), and Go on at a reviewer's after hook's guarded
+    // stop (rerunHeldRound: the round runs again), stay on the workflow: no command evaluated, no pin.
+    const rerun = request.kind === 'say' && atGuardedStop(job) && (await this.#workflow.heldRoundGoOn?.(job, request.message)) === true;
+    if (kind === undefined || guardedRetryAt(job, request) || rerun) {
       return this.#classic.apply(request);
     }
     const routed = await this.#workflow.command(job, request, kind, id);
@@ -398,7 +407,10 @@ export class WorkflowDispatch implements RunnerWork {
 
   // The arbiter's session cancelled (its attempt ends interrupted), then the classic stop.
   async stop(): Promise<void> {
+    // The runner's job's after hooks running with the operation lock given up are cancelled first
+    // (nothing of them is recorded); outside a runner (no arbiter) none run.
     if (this.#arbiter?.jobDir !== undefined) {
+      cancelAfterHooks(this.#arbiter.jobDir);
       stagedHooks.delete(this.#arbiter.jobDir);
     }
     this.#arbiter?.cancel();

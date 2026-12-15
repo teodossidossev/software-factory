@@ -33,12 +33,14 @@ import type { LockPort } from './ports.js';
 import { checkCommandEvidence, type CommandCheck, type EvidenceCheck } from './workflow-command-adapters.js';
 import { commitEffect, type CommitEffectResult, type DeliveryAttempt, handoverEffect, pushEffect, type PushRequest } from './delivery-effects.js';
 import { type CleanDeps, type CleanOutcome, type PrepareMrOptions, prepareWorkflowClean } from './mr-guards.js';
-import { BUILTIN_UNAVAILABLE, type GuardedRefusal, guardedHold, WORKFLOW_BUILTIN_STOP } from './workflow-guarded-decisions.js';
+import { BUILTIN_UNAVAILABLE, type GuardedRefusal, guardedHold, guardedStopMessage, WORKFLOW_BUILTIN_STOP } from './workflow-guarded-decisions.js';
 import { FactoryError } from '../errors.js';
 import { place } from '../workflow-graph.js';
 import { isGroup } from '../workflow-schema.js';
 import { commandPosition } from './workflow-command-launch.js';
 import { validateRecovery, type WorkflowPorts } from './workflow-dispatch-recovery.js';
+import { type AttemptHooks, attemptHooksFor, type AttemptStop, HOOK_FAILED, HOOK_FAILED_MESSAGE, type HookHeld } from './workflow-hooks.js';
+import { hookStopError } from './workflow-hook-holds.js';
 
 // The builtin handlers this module registers, and what each needs of the runner.
 export const BUILTIN_HANDLERS = ['clean', 'evidence', 'commit', 'handover', 'push'] as const;
@@ -74,7 +76,7 @@ export type BuiltinInputs = { [K in BuiltinHandler]: z.output<(typeof BUILTIN_IN
 // the functions named in the file's header), each with its own narrow arguments.
 export interface BuiltinBindings {
   clean(job: Job, sensitive: string[], options: PrepareMrOptions): Promise<CleanOutcome>;
-  evidence(job: Job, checks: readonly CommandCheck[]): Promise<EvidenceCheck>;
+  evidence(job: Job, checks: readonly CommandCheck[], signal?: AbortSignal): Promise<EvidenceCheck>;
   commit(job: Job, input: BuiltinInputs['commit']['input'], attempt?: DeliveryAttempt): Promise<CommitEffectResult>;
   handover(job: Job, workspace: Workspace, content: MrContent, attempt?: DeliveryAttempt): Promise<unknown>;
   push(job: Job, request: PushRequest, attempt: DeliveryAttempt, approval: BuiltinInputs['push']['approval']): Promise<MrOutcome>;
@@ -87,7 +89,7 @@ export function deliveryBindings(deps: {
 }): BuiltinBindings {
   return {
     clean: (job, sensitive, options) => prepareWorkflowClean(deps.clean, job, sensitive, options),
-    evidence: (job, checks) => checkCommandEvidence(deps.jobs, job, checks),
+    evidence: (job, checks, signal) => checkCommandEvidence(deps.jobs, job, checks, signal),
     commit: (job, input, given) => {
       const { cwd, ...rest } = input;
       return commitEffect(deps.jobs, deps.locks, job, cwd, rest, given);
@@ -119,13 +121,15 @@ export interface BuiltinInvocation {
   inputs: unknown;
   // A refusal decided before the invocation (its recovery data did not verify).
   refused?: BuiltinRefusalReason;
+  // The step's before and during.started hooks (src/execution/workflow-hooks.ts); absent: none.
+  hooks?: AttemptHooks | undefined;
 }
 
 // How an invocation ended: done with the handler's result; refused (builtin_unavailable, its message
 // and refusal); stale or cancelled (nothing published).
 export type BuiltinOutcome<H extends BuiltinHandler = BuiltinHandler> =
   | { kind: 'done'; handler: H; value: BuiltinResults[H] }
-  | { kind: 'refused'; code: typeof BUILTIN_UNAVAILABLE; message: string; refusal: GuardedRefusal }
+  | { kind: 'refused'; code: typeof BUILTIN_UNAVAILABLE | typeof HOOK_FAILED | HookHeld['stop']; message: string; refusal: GuardedRefusal }
   | { kind: 'stale' }
   | { kind: 'cancelled' };
 
@@ -178,13 +182,14 @@ export async function runLiveBuiltin(
     workflow: workflow ?? ({ bindings: {}, flow: { id: 'root', kind: 'sequential', children: [] } } as unknown as EffectiveWorkflow), snapshotDigest: recovery?.snapshot.digest ?? '',
     action: action === undefined || isGroup(action) ? handler : action.action, stepId: at.stepId, job, attempt: at.attempt, iterations: recovery?.checkpoint?.counters.iterations ?? 0, current,
     signal: extra.signal ?? new AbortController().signal, inputs, ...(extra.workspace !== undefined ? { workspace: extra.workspace } : {}), ...(recovery === undefined ? { refused: 'recovery_unverified' as const } : {}),
+    hooks: recovery === undefined ? undefined : await attemptHooksFor(ports, job, at),
   });
 }
 
 // The evidence builtin of the live delivery (the dispatch's quality floor before the commit): the
 // evidence check, or a refusal's stop (guardedHold: its decision request, or the native stop).
 export async function guardedEvidence(ports: WorkflowPorts, job: Job, checks: readonly CommandCheck[]): Promise<EvidenceCheck | { status: 'refused'; classic: { code: string; message: string } }> {
-  const outcome = await runLiveBuiltin(ports, job, 'evidence', { evidence: (current, given) => checkCommandEvidence(ports.store.jobs, current, given) }, { checks });
+  const outcome = await runLiveBuiltin(ports, job, 'evidence', { evidence: (current, given, signal) => checkCommandEvidence(ports.store.jobs, current, given, signal) }, { checks });
   if (outcome.kind === 'classic') {
     return checkCommandEvidence(ports.store.jobs, job, checks);
   }
@@ -197,6 +202,13 @@ export async function guardedEvidence(ports: WorkflowPorts, job: Job, checks: re
 
 // The stop a builtin's refusal publishes: its decision request's, or the native builtin_unavailable.
 export async function builtinStop(ports: WorkflowPorts, job: Job, outcome: Extract<BuiltinOutcome, { kind: 'refused' }>): Promise<{ code: string; message: string }> {
+  if (outcome.code === HOOK_FAILED) {
+    return hookStopError(ports, job);
+  }
+  if (outcome.code !== BUILTIN_UNAVAILABLE) {
+    // A hook's sandbox stop: the step's guarded hold, as a command's (its request, the native stop; a stale refusal: the native one).
+    return (await guardedHold(ports, job, outcome.code, outcome.refusal)) ?? { code: outcome.code, message: guardedStopMessage(outcome.code) };
+  }
   return (await guardedHold(ports, job, BUILTIN_UNAVAILABLE, outcome.refusal)) ?? { code: BUILTIN_UNAVAILABLE, message: WORKFLOW_BUILTIN_STOP };
 }
 
@@ -237,7 +249,42 @@ export async function runGuardedBuiltin(bindings: Partial<BuiltinBindings>, capa
   if (!BUILTIN_CAPABILITIES[handler].every((capability) => capabilities.granted.has(capability)) || bindings[handler] === undefined) {
     return refuse('capability_missing');
   }
-  const value = await invoke(bindings, handler, job, parsed.data, invocation.workspace);
+  // The step's before hooks, then its entry signalled to its during.started hooks (a refusal above
+  // signals nothing); their failure stops it at hook_failed, the started ones awaited even when the
+  // handler ended first.
+  const hooks = invocation.hooks;
+  // A hook's stop: hook_failed, or its sandbox's typed stop with the hook's own refusal (builtinStop
+  // publishes either, never the builtin's refusal).
+  const hookStop = (stop: AttemptStop | undefined): BuiltinOutcome => {
+    const refused = refuse('capability_missing') as Extract<BuiltinOutcome, { kind: 'refused' }>;
+    return stop?.kind === 'held' ? { ...refused, code: stop.held.stop, message: guardedStopMessage(stop.held.stop), ...(stop.held.refusal !== undefined ? { refusal: stop.held.refusal } : {}) }
+      : { ...refused, code: HOOK_FAILED, message: HOOK_FAILED_MESSAGE };
+  };
+  hooks?.link(invocation.signal);
+  const before = hooks === undefined ? 'ok' : await hooks.before();
+  if (before !== 'ok') {
+    return before === 'cancelled' ? { kind: 'cancelled' } : hookStop(hooks!.stopped);
+  }
+  // A during stop cancels the invocation: the handler's signal (Clean's and the evidence check's)
+  // aborts, the handler stops at its next step and drains, and nothing of it is published; the hook's
+  // stop is. The handler's own failure stands as it is; only that abort's is the drain's.
+  const cancel = new AbortController();
+  const unhook = hooks?.onCancel(() => cancel.abort());
+  void hooks?.onStarted();
+  // The started hooks are waited for however the handler ends (its own failure too, then thrown as it is).
+  const value = await invoke(bindings, handler, job, parsed.data, invocation.workspace, cancel.signal).catch((error: unknown) => {
+    if (cancel.signal.aborted && error === cancel.signal.reason) {
+      return undefined;
+    }
+    throw error;
+  }).finally(async () => {
+    unhook?.();
+    await hooks?.settled();
+  });
+  const stopped = invocation.signal.aborted ? undefined : await hooks?.settled();
+  if (stopped !== undefined || cancel.signal.aborted) {
+    return hookStop(stopped);
+  }
   // Nothing of an attempt that went stale or was cancelled meanwhile is published.
   if (invocation.signal.aborted) {
     return { kind: 'cancelled' };
@@ -248,17 +295,18 @@ export async function runGuardedBuiltin(bindings: Partial<BuiltinBindings>, capa
   return { kind: 'done', handler, value } as BuiltinOutcome;
 }
 
-// The bound function of a handler, with its parsed inputs only.
-function invoke(given: Partial<BuiltinBindings>, handler: BuiltinHandler, job: Job, inputs: unknown, workspace: Workspace | undefined): Promise<unknown> {
+// The bound function of a handler, with its parsed inputs only; signal: the invocation's
+// cancellation, which the hook-capable handlers (Clean, the evidence check) stop on.
+function invoke(given: Partial<BuiltinBindings>, handler: BuiltinHandler, job: Job, inputs: unknown, workspace: Workspace | undefined, signal: AbortSignal): Promise<unknown> {
   // The caller checked that the handler is bound (runGuardedBuiltin).
   const bindings = given as BuiltinBindings;
   switch (handler) {
     case 'clean': {
       const { sensitive, retry } = inputs as BuiltinInputs['clean'];
-      return bindings.clean(job, sensitive, retry === true ? { retry: true } : {});
+      return bindings.clean(job, sensitive, { ...(retry === true ? { retry: true } : {}), signal });
     }
     case 'evidence':
-      return bindings.evidence(job, (inputs as BuiltinInputs['evidence']).checks);
+      return bindings.evidence(job, (inputs as BuiltinInputs['evidence']).checks, signal);
     case 'commit': {
       const { input, attempt: given } = inputs as BuiltinInputs['commit'];
       return bindings.commit(job, input, given);

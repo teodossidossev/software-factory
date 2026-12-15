@@ -18,7 +18,8 @@ import { existsSync } from 'node:fs';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { Redactor } from './redact.js';
-import { codexPackage, fixUp, hiding, mountPoint, type SandboxDenials } from './sandbox-denials.js';
+import { homedir } from 'node:os';
+import { claudeConfigDir, claudeUserSettings, codexPackage, fixUp, hiding, mountPoint, type SandboxDenials } from './sandbox-denials.js';
 import { listedEntries, StartLine, startedCommand, vanishedEntry } from './sandbox-restart.js';
 import { WATCHED_PATHS, within } from './test-command.js';
 
@@ -145,6 +146,23 @@ export async function prepareClaudeState(claudeDir: string, globalConfig: string
       }
     });
   }
+}
+
+// The classic wrapper of an Implementer turn (the sandbox on, a classic claim): bwrap found on PATH,
+// Claude Code's state folders made (prepareClaudeState), the Implementer's skills read, the job's
+// denials (none given: none). Undefined without bwrap: the caller fails the turn, nothing starts unwrapped.
+export async function classicWrapper(denials: SandboxDenials | undefined, paths: Pick<WrapperPaths, 'worktree' | 'sessionTmp'>, skills: () => Promise<readonly string[]>): Promise<WrappedSpawn | undefined> {
+  // Loaded here: gate.ts imports review.ts, which imports the session and this module.
+  const { findBwrap } = await import('./gate.js');
+  const bwrap = findBwrap();
+  if (bwrap === undefined) {
+    return undefined;
+  }
+  const home = process.env.HOME || homedir();
+  const claudeDir = claudeConfigDir(process.env, home);
+  const globalConfig = claudeUserSettings(process.env, home)[1]!;
+  await prepareClaudeState(claudeDir, globalConfig);
+  return new WrappedSpawn(bwrap, denials ?? { denyRead: [], denyWrite: [] }, { ...paths, home, claudeDir, globalConfig, skills: await skills() });
 }
 
 // The most of bwrap's error output kept, and the first line of it a failure shows.

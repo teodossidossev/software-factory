@@ -57,7 +57,7 @@ import { type DecisionCause, requestId, type WorkflowDecisionRequestV1 } from '.
 import type { WorkflowDecision } from '../src/workflow-evaluator.js';
 import { canonicalSha256, readWorkflowSnapshot, workflowSnapshotDigest, type WorkflowSnapshotV1, writeWorkflowSnapshot } from '../src/workflow-snapshot.js';
 import { buildWorkflow } from '../src/workflow.js';
-import { atHeldStep, heldFrom, heldPreparation, publishHold, refusalProved, REFUSALS_DIR, rerunHeldRound, roundHold, sandboxHold, sandboxStopMessage } from '../src/execution/agent-holds.js';
+import { atHeldStep, heldFrom, heldPreparation, heldRoundGoOn, publishHold, refusalProved, REFUSALS_DIR, rerunHeldRound, roundHold, sandboxHold, sandboxStopMessage } from '../src/execution/agent-holds.js';
 import { gatherFacts } from '../src/execution/workflow-arbiter.js';
 import { agentLaunchFor } from '../src/execution/workflow-agent-launch.js';
 import { type AgentHold, AUTH_REFRESH_INSTRUCTION, type SandboxRefusal, WORKFLOW_AUTH_REFRESH_REQUIRED, WORKFLOW_SANDBOX_STOP } from '../src/execution/workflow-agent-launch.js';
@@ -1590,6 +1590,25 @@ test('Go on at a hold runs its held step again: a review round runs its reviewer
   const heldPrep = (await preparing.core.jobs.read('app', 'T-1'))!;
   assert.equal(await heldPreparation(preparing.core.jobs, heldPrep, 'Go on.'), true);
   assert.equal(await heldPreparation(preparing.core.jobs, { ...heldPrep, mr_conflict_turn: true }, 'Go on.'), false, 'a conflict turn goes on as the Implementer\'s');
+});
+
+test('Go on at Clean\'s guarded stop (builtin_unavailable, published from awaiting_review, the run not at a review round) is not a review round\'s hold: no review or gate record removed, no review started', async () => {
+  const current = await world();
+  const at = '2026-12-12T10:30:00.000Z';
+  const clean = { verdict: 'clean' as const, summary: 'Fine.', items: [], accepted_sensitive: [], started_at: at, ended_at: at };
+  await mkdir(current.core.jobs.iterationDir('app', 'T-1', 1), { recursive: true });
+  await current.core.jobs.writeReview('app', 'T-1', 1, { reviewer: 'claude', ...clean, cost_usd: 0.5 });
+  await current.core.jobs.writeGate('app', 'T-1', 1, { reviewer: 'codex', ...clean, tokens: { input: 1, cached_input: 0, output: 1 } });
+  const worktree = { ...current.job, worktree: '/work/app' };
+  await current.core.jobs.write(worktree);
+  // from: awaiting_review, as MrPart.prepareMr publishes Clean's refusal
+  const held = await current.core.transition(worktree, 'needs_human', 'fix', { code: 'builtin_unavailable', message: 'The workflow builtin could not run: clean.' });
+  assert.equal(await heldFrom(current.core.jobs, held), 'awaiting_review');
+  assert.equal(await heldRoundGoOn(current.ports, held, 'Go on.'), false);
+  assert.equal(await rerunHeldRound(current.ports, async () => assert.fail('no review at Clean\'s stop'), held, 'Go on.'), undefined);
+  assert.notEqual(await current.core.jobs.readReview('app', 'T-1', 1), undefined, 'the review record kept');
+  assert.notEqual(await current.core.jobs.readGate('app', 'T-1', 1), undefined, 'the gate record kept');
+  assert.deepEqual([(await current.core.jobs.read('app', 'T-1'))!.state], ['needs_human']);
 });
 
 // A review round's sandbox refusal staged and published as decision_requested; the request as staged.

@@ -118,6 +118,22 @@ test('jobActions per state: the shown list in order, the first non-dangerous one
   assert.deepEqual(shown(job('pushed', { mr: mr('closed') })), ['mr-create:Create merge request', 'mr-status:Refresh MR status', ...tail]);
 });
 
+test('hook_failed: an ungrouped error row of exactly Restart (primary) then Abort, on either engine; say, goon, retry and accept unavailable', () => {
+  assert.equal(canonicalStop('hook_failed', 'A workflow hook failed.', NOW), 'hook_failed');
+  assert.deepEqual([STOPS.hook_failed.kind, STOPS.hook_failed.group, STOPS.hook_failed.settle, STOPS.hook_failed.fix], ['error', null, null, false]);
+  assert.deepEqual(STOPS.hook_failed.actions.map((each) => each.id), ['restart', 'abort']);
+  const reviews: Array<ReviewRecord | undefined> = [CLEAN, FIX, undefined];
+  for (const engine of ['classic', 'workflow'] as const) {
+    for (const last of reviews) {
+      const actions: string[] = shown(stopped('hook_failed', { engine }), { review: last, engine });
+      assert.deepEqual(actions, ['*restart:Restart…', '!abort:Abort…'], engine);
+    }
+  }
+  assert.equal(reason(stopped('hook_failed'), 'restart'), '');
+  assert.notEqual(reason(stopped('hook_failed'), 'retry'), '');
+  assert.notEqual(reason(stopped('hook_failed'), 'accept'), '');
+});
+
 test('jobActions per row: each stop shows its row\'s actions in order, each precondition both ways', () => {
   const clean = { review: CLEAN };
   const send = 'say:Send';

@@ -468,7 +468,8 @@ test('stopAnswers (SF-131): at iteration_limit Accept whatever the last verdict,
 test('stopAnswers (SF-129): per row, its commands are those of the actions the job page shows, then the settlements, Send a message and Abort; they cannot disagree', () => {
   const ledger = [entry('R1', 'escalated'), entry('R2', 'contested'), entry('R3', 'open')];
   const REVIEWS: Array<ReviewRecord | undefined> = [CLEAN_REVIEW, FIX_REVIEW, undefined];
-  const cases: Array<[string, string]> = [...STOP_CODES.filter((code) => code !== 'usage_limit' && code !== 'other' && code !== 'decision_requested').map((code): [string, string] => [code, `The stop of ${code}.`]),
+  // decision_requested and hook_failed take no message: their own tests below.
+  const cases: Array<[string, string]> = [...STOP_CODES.filter((code) => code !== 'usage_limit' && code !== 'other' && code !== 'decision_requested' && code !== 'hook_failed').map((code): [string, string] => [code, `The stop of ${code}.`]),
     ['session_failed', "You've hit your limit · resets 3am"], ['odd_code', 'Odd.'],
     ...STOP_CODES.flatMap((code) => STOPS[code].aliases.map((alias): [string, string] => [alias, 'Aliased.']))];
   for (const [code, message] of cases) {
@@ -484,6 +485,19 @@ test('stopAnswers (SF-129): per row, its commands are those of the actions the j
         assert.equal(settle.length > 0, ['escalated', 'review_disputed', 'review_churn'].includes(code), code);
       }
     }
+  }
+});
+
+test('a failed workflow hook: the answers are exactly Restart and Abort, the actions the job page shows; no Send, no Go on, no Retry, no Accept', () => {
+  const ledger = [entry('R1', 'escalated')];
+  for (const review of [CLEAN_REVIEW, FIX_REVIEW, undefined]) {
+    const job = stopped('hook_failed', {}, 'A workflow hook failed.');
+    const shown = jobActions(job, { ...NO_FACTS, ledger, review }, new Date()).actions.map((action) => actionCommand(job, action.action));
+    assert.deepEqual(shown, ['sf restart app T-1', 'sf abort app T-1']);
+    assert.deepEqual(stopAnswers(job, { ledger, review }), [
+      { label: 'Restart', command: 'sf restart app T-1' },
+      { label: 'Abort', command: 'sf abort app T-1' },
+    ]);
   }
 });
 

@@ -11,7 +11,6 @@ import { GATE_REVIEWER } from '../gate.js';
 import { recoverInterrupted } from '../implementer-results.js';
 import { claudeReviews, type Job, type JobState, now, PAUSABLE_STATES, type PauseStep, RESUMABLE_STATES, TERMINAL_STATES } from '../jobs.js';
 import { SIMPLIFIER } from '../ledger.js';
-import { gitBusy } from '../mr.js';
 import { factoryPrompt } from '../prompts.js';
 import { DENIED_TOOLS } from '../rules.js';
 import { factoryRoots, reapOrphanedSandboxes } from '../sandbox-reaper.js';
@@ -36,6 +35,7 @@ import { jobEngine, runEngine } from './workflow-dispatch.js';
 import { refuseStagedMeanwhile } from './workflow-decisions.js';
 import { recordSay } from '../user-actions.js';
 import { checkLandingFence, type LandingRecovery, landingRecovery } from './auto-land-recovery.js';
+import { abortJob, type Aborted } from './abort-job.js';
 
 // What a park records beside its state change: given the usage limit as resolved (its reset, or
 // the fallback), the note of the park's decision row.
@@ -191,47 +191,14 @@ export class ControlPart {
     this.#sessions.reviews.delete(key);
   }
 
-  // Ends the job: the runner stops (and with it the session, the review, the gate and a run of the
-  // test command); the worktree stays unless discard, which removes it and the branch.
-  abort(workspaceName: string, ticket: string, discard: boolean): Promise<{ state: JobState; branch: string; discarded: boolean; worktree: string | null; error?: { code: string; message: string } }> {
-    return this.#locks.locked(async () => {
-      const found = await this.#store.job(workspaceName, ticket);
-      if (TERMINAL_STATES.includes(found.state)) {
-        throw new FactoryError('invalid_state', `The job is already ${found.state}.`);
-      }
-      if (discard) {
-        checkNotInCheckout(found);
-      }
-      if (found.state === 'handed_over') {
-        // The checkout holds the branch: no runner may be running.
-        await this.#peers.mr.settled(workspaceName, ticket);
-      }
-      const workspace = await this.#settings.resolve(workspaceName);
-      const existing = async (job: Job): Promise<string | null> => (job.worktree !== null && (await exists(job.worktree)) ? job.worktree : null);
-      const before = await existing(found);
-      if (discard && before !== null && (await gitBusy(before))) {
-        throw new FactoryError('rebase_in_progress', 'A rebase or a Git lock is in progress in the worktree; discard would lose it. Finish or abort it first, or abort without --discard.');
-      }
-      await this.endSession(workspaceName, ticket);
-      // The job as its runner left it; one it handed over meanwhile keeps the checkout as it is.
-      let job = await this.#store.job(workspaceName, ticket);
-      if (discard) {
-        checkNotInCheckout(job);
-      }
-      if (job.state === 'handed_over') {
-        job = await this.#peers.handover.leaveCheckout(job, workspace, false);
-      }
-      const worktree = await existing(job);
-      if (worktree !== null) {
-        await this.clean(job, job.iteration, worktree);
-      }
-      const ending = job;
-      const failure = discard ? await this.#locks.gitLocked(workspaceName, () => this.#discard(workspace.workCheckout, ending, worktree)) : undefined;
-      const kept = discard && failure === undefined ? null : worktree;
-      // from: every state not in TERMINAL_STATES
-      const next = await this.#store.transition({ ...job, worktree: kept }, 'aborted', 'abort', failure);
-      return { state: next.state, branch: next.branch, discarded: discard && failure === undefined, worktree: kept, ...(failure !== undefined ? { error: failure } : {}) };
-    });
+  // Ends the job (abort-job.ts): the runner stops (and with it the session, the review, the gate and a
+  // run of the test command); the worktree stays unless discard, which removes it and the branch; a
+  // failed hook's pending request is answered with the user's Stop.
+  abort(workspaceName: string, ticket: string, discard: boolean): Promise<Aborted> {
+    return abortJob({
+      locks: this.#locks, store: this.#store, settings: this.#settings, settled: (workspace, name) => this.#peers.mr.settled(workspace, name), leaveCheckout: (job, workspace) => this.#peers.handover.leaveCheckout(job, workspace, false),
+      endSession: (workspace, name) => this.endSession(workspace, name), clean: (job, iteration, cwd) => this.clean(job, iteration, cwd), discard: (checkout, job, worktree) => this.#discard(checkout, job, worktree),
+    }, workspaceName, ticket, discard);
   }
 
   // sf pause: stops the job where it is, the way abort does (the runner stops, and with it

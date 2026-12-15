@@ -32,7 +32,8 @@ import type { Job } from './jobs.js';
 import { liveOwner } from './pid-lock.js';
 import { Redactor } from './redact.js';
 import { canonicalResultPath } from './review-result-store.js';
-import { type ResultFinding, safeLine, safePath, safeText, type Scrub } from './review-results.js';
+import { safeText, type Scrub } from './review-results.js';
+import { addReceipt, type HookReceiptV1, scrubFinding, scrubResult } from './workflow-hook-checkpoint.js';
 import { lockPath } from './runner.js';
 import { factoryTokens } from './secrets.js';
 import type { CommandSource } from './test-command.js';
@@ -52,11 +53,14 @@ import { canonical, parseStateJson, readStateBytes, readVerifiedSnapshot, stateE
 export { canonicalResultPath, readBoundResult } from './review-result-store.js';
 
 // What a completion adds beside its result: facts (merged over the context's), the provider limit
-// the attempt hit (null clears the context's) and the artifacts it kept.
+// the attempt hit (null clears the context's), the artifacts it kept, and its after hooks' receipts
+// with the hook_failed request a failed one stages (src/workflow-hook-checkpoint.ts), in the same replacement.
 export interface CompletionMetadata {
   facts?: Readonly<Record<string, boolean>>;
   providerLimit?: ProviderLimit | null;
   artifacts?: readonly string[];
+  receipts?: readonly HookReceiptV1[];
+  request?: WorkflowDecisionRequestV1;
 }
 
 // The redaction a store scrubs with: the worktree the job's attempts run in (on a takeover, the
@@ -97,15 +101,6 @@ export function samePosition(a: WorkflowPosition, b: WorkflowPosition): boolean 
 
 // The checkpoint's position as the evaluator reads it.
 export const positionOf = (checkpoint: WorkflowCheckpointV1): WorkflowPosition => ({ ...checkpoint.position, ...checkpoint.counters });
-
-// A finding as kept: its text and source redacted, a path that is not safe withheld with its line.
-function scrubFinding(finding: ResultFinding, scrub: Scrub): ResultFinding {
-  const path = finding.path === null ? null : safePath(finding.path, scrub);
-  return { severity: finding.severity, path, line: path === null ? null : safeLine(finding.line), text: safeText(finding.text, scrub), source: safeText(finding.source, scrub) };
-}
-
-// A result as kept: its findings scrubbed.
-const scrubResult = (result: WorkflowResult, scrub: Scrub): WorkflowResult => ({ stepId: result.stepId, attempt: result.attempt, status: result.status, findings: result.findings.map((finding) => scrubFinding(finding, scrub)) });
 
 // The usage an ending attempt settles: each reading (a finite number, zero or more) added once, an
 // expected provider without one leaving its total incomplete.
@@ -226,6 +221,7 @@ export class WorkflowCheckpointStore {
       }
       const record = activeAttempt(next, result.attempt);
       requireSettled(next, result.attempt, 'completed');
+      this.#hooks(next, metadata);
       const artifacts = [...(metadata.artifacts ?? [])];
       if (!artifacts.every(safeArtifactPath)) {
         throw malformed();
@@ -244,6 +240,33 @@ export class WorkflowCheckpointStore {
       }
       return next;
     });
+  }
+
+  // A completion's hook receipts and the request a failed one stages, on the copy (addReceipt's and
+  // stageRequest's rules; a request of another run or snapshot is checkpoint_mismatch).
+  // False when nothing changed (no receipt, the same request staged already).
+  #hooks(next: WorkflowCheckpointV1, metadata: Pick<CompletionMetadata, 'receipts' | 'request'>): boolean {
+    for (const receipt of metadata.receipts ?? []) {
+      addReceipt(next, receipt, this.#scrub);
+    }
+    const request = metadata.request;
+    if (request !== undefined && (request.workspace !== next.workspace || request.ticket !== next.ticket || request.created_at !== next.created_at || request.snapshot_digest !== next.snapshot_digest)) {
+      throw mismatch();
+    }
+    next.decision_requests = request === undefined ? next.decision_requests : { ...next.decision_requests };
+    const staged = request !== undefined && stageRequest(next.decision_requests!, request.stop_message === undefined ? request : { ...request, stop_message: safeText(request.stop_message, this.#scrub) });
+    return staged || (metadata.receipts ?? []).length > 0;
+  }
+
+  // A hook's receipt recorded, with the hook_failed request a failure stages, in one replacement
+  // (#hooks). A stale or duplicate receipt is checkpoint_conflict.
+  recordHookReceipt(receipt: HookReceiptV1, request?: WorkflowDecisionRequestV1): Promise<WorkflowCheckpointV1> {
+    return this.amend((next) => this.#hooks(next, { receipts: [receipt], ...(request !== undefined ? { request } : {}) }));
+  }
+
+  // The redaction this store keeps findings with.
+  get scrub(): Scrub {
+    return this.#scrub;
   }
 
   // The session an attempt of the reference's source step left, kept as the latest for its provider
@@ -446,15 +469,7 @@ export class WorkflowCheckpointStore {
   // same request again is inert; another under its ID is checkpoint_conflict. Only for this run and
   // snapshot (else checkpoint_mismatch).
   stageDecisionRequest(request: WorkflowDecisionRequestV1): Promise<WorkflowCheckpointV1> {
-    return this.#change((checkpoint) => {
-      const next = existing(checkpoint);
-      if (request.workspace !== next.workspace || request.ticket !== next.ticket || request.created_at !== next.created_at || request.snapshot_digest !== next.snapshot_digest) {
-        throw mismatch();
-      }
-      next.decision_requests = { ...next.decision_requests };
-      const kept = request.stop_message === undefined ? request : { ...request, stop_message: safeText(request.stop_message, this.#scrub) };
-      return stageRequest(next.decision_requests, kept) ? next : undefined;
-    });
+    return this.amend((next) => this.#hooks(next, { request }));
   }
 
   // An answer to a request (resolveRequest's rules), its reason redacted: the resolution and whether
@@ -696,6 +711,7 @@ export class WorkflowCheckpointStore {
         throw mismatch();
       }
       requireSettled(next, result.attempt, 'completed');
+      this.#hooks(next, metadata);
       const artifacts = [...(metadata.artifacts ?? [])];
       if (!artifacts.every(safeArtifactPath)) {
         throw malformed();

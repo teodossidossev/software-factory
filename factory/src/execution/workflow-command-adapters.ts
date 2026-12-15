@@ -295,8 +295,14 @@ async function checkEvidence(jobs: JobStore, job: Job, check: CommandCheck): Pro
 // The evidence the required checks cite: every check, in the order given, must cite a readable file
 // of its own (checkEvidence); the pass names the first check's. needs_human (no_readable_evidence)
 // with missing, the positions of the checks without one, when any has none, and for no check at all.
-export async function checkCommandEvidence(jobs: JobStore, job: Job, checks: readonly CommandCheck[]): Promise<EvidenceCheck> {
-  const found = await Promise.all(checks.map((check) => checkEvidence(jobs, job, check)));
+// signal: the guarded invocation's cancellation (a failed hook of the step): each check stops before
+// it is read, and the check throws the signal's reason.
+export async function checkCommandEvidence(jobs: JobStore, job: Job, checks: readonly CommandCheck[], signal?: AbortSignal): Promise<EvidenceCheck> {
+  const found = await Promise.all(checks.map((check) => {
+    signal?.throwIfAborted();
+    return checkEvidence(jobs, job, check);
+  }));
+  signal?.throwIfAborted();
   const missing = found.flatMap((each, index) => (each === undefined ? [index] : []));
   const first = found[0];
   return missing.length > 0 || first === undefined ? { status: 'needs_human', reason: 'no_readable_evidence', missing } : { status: 'pass', ...first };

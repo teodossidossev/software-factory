@@ -13,10 +13,11 @@ import { digestOf, journaled, journaledEvent, journalOf, savedEffect, scrubTexts
 import { FactoryError } from '../errors.js';
 import type { Config } from '../config.js';
 import { type CodexRunSettings, GATE_REVIEWER, type GateOutcome } from '../gate.js';
-import { type GateOverride, type Job, type JobStore, now, type SimplifyRecord } from '../jobs.js';
+import { type GateOverride, type GateRecord, type Job, type JobStore, now, type ReviewRecord, type SimplifyRecord } from '../jobs.js';
+import { withoutEmptyReasons } from '../review-delta.js';
 import { LAST_REVIEWER, type LastReviewOutput } from '../last-review.js';
 import { SIMPLIFIER } from '../ledger.js';
-import { REVIEWER, type ReviewOutcome, type StructuredOutcome } from '../review.js';
+import { type RecordedSkills, REVIEWER, type ReviewOutcome, type ReviewOutput, type StructuredOutcome, type Verdict } from '../review.js';
 import { recordPublishedResult, recordResult, type ResultAttemptRef, type ResultSite } from '../review-result-store.js';
 import { lastReviewResult, metricsOf, type ResultRole, simplifyResult, verdictResult } from '../review-results.js';
 import type { SimplifyOutput, Suggestion } from '../simplify.js';
@@ -51,6 +52,48 @@ export async function recordGate(jobs: JobStore, job: Job | undefined, iteration
   return recordPublishedResult(jobs, job, 'codex_gate', iteration, outcome.startedAt, (scrub, attempt) => verdictResult('codex_gate', iteration, outcome.ok ? outcome.output : undefined, GATE_REVIEWER, metricsOf({
     startedAt: outcome.startedAt, endedAt: outcome.endedAt, tokens: outcome.tokens, model: settings.model, effort: settings.reasoning_effort, role,
   }, scrub), scrub, attempt));
+}
+
+// The verdict a review's event records: the reviewer's own and, when the factory's checks change it, the effective one.
+type VerdictOf = (job: Job, output: ReviewOutput) => Promise<{ verdict: Verdict; effective?: Verdict }>;
+
+// A Claude review's end published for the job it belongs to (ReviewsPart's #reviewed, after its
+// result): review.json, with the review method's record and the attempt's reference, and its event
+// (review, or review_failed), ignored when the job no longer awaits review of the iteration.
+export async function publishReviewEnd(jobs: JobStore, job: Job, iteration: number, outcome: ReviewOutcome, method: RecordedSkills, ref: ResultAttemptRef | undefined, verdictOf: (output: ReviewOutput) => ReturnType<VerdictOf>): Promise<void> {
+  const ignored = job.state === 'awaiting_review' && job.iteration === iteration ? {} : { ignored: true as const };
+  const attempt = ref === undefined ? {} : { result_attempt: ref };
+  const record: ReviewRecord = outcome.ok
+    ? { reviewer: REVIEWER, ...withoutEmptyReasons(outcome.output), cost_usd: outcome.costUsd, started_at: outcome.startedAt, ended_at: outcome.endedAt, ...method, ...attempt }
+    : { reviewer: REVIEWER, error: outcome.message, ...method, ...attempt };
+  await jobs.writeReview(job.workspace, job.ticket, iteration, record);
+  await jobs.appendEvent(job.workspace, job.ticket, outcome.ok
+    ? { ts: now(), iteration, type: 'review', reviewer: REVIEWER, ...(await verdictOf(outcome.output)), items: outcome.output.items.length, ...ignored }
+    : { ts: now(), iteration, type: 'review_failed', reviewer: REVIEWER, error: outcome.message, ...ignored });
+}
+
+// A gate run's end published for the job it belongs to (ReviewsPart's #gated, after its result): its
+// tokens counted for the job, gate.json (the settings it started with, its tokens, times, the
+// attempt's reference and the review method's record) and its event (naming a skill it omitted),
+// ignored when the job no longer awaits review of the iteration.
+export async function publishGateEnd(jobs: JobStore, read: Job, iteration: number, outcome: GateOutcome, method: RecordedSkills, settings: CodexRunSettings, ref: ResultAttemptRef | undefined, verdictOf: VerdictOf): Promise<void> {
+  const current = read.state === 'awaiting_review' && read.iteration === iteration;
+  let job = read;
+  const used = outcome.tokens.input + outcome.tokens.output;
+  if (used > 0) {
+    job = { ...job, gate_tokens: job.gate_tokens + used };
+    await jobs.write(job);
+  }
+  const ignored = current ? {} : { ignored: true as const };
+  const run = { started_at: outcome.startedAt, ended_at: outcome.endedAt, ...(ref === undefined ? {} : { result_attempt: ref }) };
+  const record: GateRecord = outcome.ok
+    ? { reviewer: GATE_REVIEWER, ...withoutEmptyReasons(outcome.output), ...settings, tokens: outcome.tokens, ...run, ...method }
+    : { reviewer: GATE_REVIEWER, error: outcome.message, ...settings, tokens: outcome.tokens, ...run, ...method };
+  await jobs.writeGate(job.workspace, job.ticket, iteration, record);
+  const omitted = method.skills_omitted !== undefined && method.skills_omitted.length > 0 ? { skills_omitted: method.skills_omitted } : {};
+  await jobs.appendEvent(job.workspace, job.ticket, outcome.ok
+    ? { ts: now(), iteration, type: 'review', reviewer: GATE_REVIEWER, ...(await verdictOf(job, outcome.output)), items: outcome.output.items.length, ...ignored, ...omitted }
+    : { ts: now(), iteration, type: 'review_failed', reviewer: GATE_REVIEWER, error: outcome.message, ...ignored });
 }
 
 // A simplification pass of the iteration that ended for this job: offered, the suggestions the ledger

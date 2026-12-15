@@ -75,7 +75,12 @@ export type DecisionCause =
   | { kind: 'dispute'; code: (typeof DISPUTE_CODES)[number]; ledger_ids: string[] }
   | { kind: 'infrastructure'; code: Exclude<(typeof INFRASTRUCTURE_CODES)[number], 'sandbox_unavailable'> }
   | { kind: 'infrastructure'; code: 'sandbox_unavailable'; reason: (typeof SANDBOX_REFUSAL_REASONS)[number] }
-  | { kind: 'infrastructure'; code: (typeof GUARDED_CAUSE_CODES)[number]; phase: 'prelaunch'; reason: GuardedRefusalReason };
+  | { kind: 'infrastructure'; code: (typeof GUARDED_CAUSE_CODES)[number]; phase: 'prelaunch'; reason: GuardedRefusalReason }
+  | { kind: 'infrastructure'; code: typeof HOOK_CAUSE_CODE; receipt_key: string; receipt_sha256: string };
+
+// A failed workflow hook (src/workflow-hook-checkpoint.ts): the request binds its receipt by key and
+// canonical SHA-256 (Stop alone; its stop row offers Restart and Abort).
+export const HOOK_CAUSE_CODE = 'hook_failed';
 
 // Where the request was made: the step and its attempt, or the prelaunch position (attempt null).
 export interface DecisionOrigin {
@@ -158,6 +163,7 @@ const causeSchema = z.union([
   z.strictObject({ kind: z.literal('infrastructure'), code: z.enum(INFRASTRUCTURE_CODES).exclude(['sandbox_unavailable']) }),
   z.strictObject({ kind: z.literal('infrastructure'), code: z.literal('sandbox_unavailable'), reason: z.enum(SANDBOX_REFUSAL_REASONS) }),
   z.strictObject({ kind: z.literal('infrastructure'), code: z.enum(GUARDED_CAUSE_CODES), phase: z.literal('prelaunch'), reason: z.enum([...COMMAND_REFUSAL_REASONS, ...BUILTIN_REFUSAL_REASONS]) }),
+  z.strictObject({ kind: z.literal('infrastructure'), code: z.literal(HOOK_CAUSE_CODE), receipt_key: z.string().min(1), receipt_sha256: sha256 }),
 ]);
 const payloadSpecSchema = z.union([
   z.strictObject({ type: z.literal('null') }),

@@ -55,9 +55,11 @@ import {
   verifiedUnavailable, floorRetry, floorRetryAsked,
 } from './workflow-dispatch-adapters.js';
 import {
-  type ArbiterGrant, arbiterRoute, classicRouteEnded, type DecisionAnswer, type DecisionContinuations, decisionRequestFor, pickUpHeld, type Resolved, resolveDecision, restoreDecisionHold, resumeDecisions,
+  type ArbiterGrant, arbiterRoute, classicRouteEnded, type DecisionAnswer, type DecisionContinuations, decisionRequestFor, type Resolved, resolveDecision, restoreDecisionHold, resumeDecisions,
 } from './workflow-decisions.js';
 import { finalizeJournals, sayBindingOf } from './continuation-effects.js';
+import { hookStopOf } from '../workflow-hook-checkpoint.js';
+import { publishHookStop } from './workflow-hook-holds.js';
 import { withJournal } from './continuation-journal.js';
 import type { LedgerEntry } from '../ledger.js';
 
@@ -68,13 +70,13 @@ const invalid = (): FactoryError => new FactoryError(RECOVERY_INVALID, RECOVERY_
 // The states a job may stop from with workflow_recovery_invalid (the recover rows of JOB_TRANSITIONS).
 const RECOVER_FROM: readonly JobState[] = ['working', 'preparing_mr', 'awaiting_review', 'paused', 'waiting_limit', 'ready_for_human_review', 'handed_over'];
 // The states the pickup validates: the job runs.
-const PICKUP_STATES: readonly JobState[] = ['working', 'awaiting_review', 'preparing_mr'];
+export const PICKUP_STATES: readonly JobState[] = ['working', 'awaiting_review', 'preparing_mr'];
 
 // What the workflow's side uses: the job store, the operation lock and the settings (the engine).
 export interface WorkflowPorts {
   store: JobStorePort;
   // gitLocked: the workspace's Git lock (a declared Accept's delivered tree, authorizedAccept).
-  locks: Pick<LockPort, 'locked' | 'gitLocked' | 'lockedJob' | 'inFlight' | 'applyInFlight'>;
+  locks: Pick<LockPort, 'locked' | 'gitLocked' | 'lockedJob' | 'inFlight' | 'applyInFlight' | 'unlocked'>;
   // resolve: the workspace as the registry holds it now (absent in a port made by hand: none known).
   settings: Pick<SettingsPort, 'config' | 'engine'> & Partial<Pick<SettingsPort, 'resolve' | 'steps'>>; // steps: the dispatch's trusted launch (agentLaunchFor)
 }
@@ -282,6 +284,11 @@ export class WorkflowRecovery implements WorkflowSide {
       await this.#repairMirror(job, recovery.checkpoint);
       if (recovery.checkpoint.superseded !== undefined) {
         // The run is the classic engine's: its checkpoint is not replayed.
+        return;
+      }
+      if (hookStopOf(recovery.checkpoint) !== undefined) {
+        // A failed hook (a branch's included) is the run's durable stop: published, nothing replayed.
+        await publishHookStop(this.#ports, job);
         return;
       }
       try {
@@ -567,6 +574,11 @@ export class WorkflowRecovery implements WorkflowSide {
     return withJournal(this.#store.jobs, this.#ports.settings.config.stateDir, job, key, work);
   }
 
+  // Go on at a review round's hold (agent-holds.ts's heldRoundGoOn; loaded when asked: agent-holds.ts reads this module).
+  async heldRoundGoOn(job: Job, message: string): Promise<boolean> {
+    return (await import('./agent-holds.js')).heldRoundGoOn(this.#ports, job, message);
+  }
+
   // A classic-route continuation whose native command ran: it and its request carried out, under the lock.
   classicContinued(job: Job, requestId: string, key: string): Promise<void> {
     return this.#ports.locks.locked(() => classicRouteEnded(this.#ports, job, requestId, key));
@@ -690,10 +702,18 @@ export function stopInvalidRecovery(ports: WorkflowPorts, job: Job): Promise<voi
 }
 
 // The job stops with a recovery's failure (its own code and message), as stopInvalidRecovery does.
-// Only under the operation lock.
+// A job held by a workflow decision (needs_human, decision_requested) takes the failure in place of
+// that hold's stop; a job stopped for any other reason is left as it is. Only under the operation lock.
 export async function stopRecovery(ports: WorkflowPorts, job: Job, failure: { code: string; message: string }): Promise<void> {
   const current = await ports.store.jobs.read(job.workspace, job.ticket);
-  if (current === undefined || current.created_at !== job.created_at || !RECOVER_FROM.includes(current.state)) {
+  if (current === undefined || current.created_at !== job.created_at) {
+    return;
+  }
+  if (current.state === 'needs_human' && current.error?.code === 'decision_requested') {
+    await ports.store.jobs.write({ ...current, error: failure });
+    return;
+  }
+  if (!RECOVER_FROM.includes(current.state)) {
     return;
   }
   // Core implements the job store port; the call keeps the form the transitions test finds.
@@ -702,95 +722,11 @@ export async function stopRecovery(ports: WorkflowPorts, job: Job, failure: { co
   await core.transition(current, 'needs_human', 'recover', failure);
 }
 
-// sf serve's pickup of a workflow job at its start or catch-up (StartPart's recover and
-// ensureResumable), before the classic handling: a job a live runner owns is left alone, and so is a
-// classic one, a paused or parked one (validated on Resume or the reset) and one not running; a
-// running one whose recovery data is invalid stops (undefined: handled). Otherwise the job the
-// classic handling goes on with, since the classic parts run the steps: a valid job's mirror of its
-// checkpoint's superseded that a crash lost is repaired; an interrupted MR preparation
-// (mr_serve_restarted) and a cut-off hand-over (its repair, whatever the recovery data says) are
-// pinned first (delivery); a working job whose turn died needs the user (serve_restarted); a job
-// awaiting review gets a runner, which recovers the workflow when it takes the lock, under
-// startRunners false at the catch-up. Only under the operation lock.
-export async function servePickup(ports: WorkflowPorts, job: Job, owned: boolean): Promise<Job | undefined> {
-  if (owned || runEngine(ports.settings.engine ?? jobEngine, job) !== 'workflow') {
-    return job;
-  }
-  if (job.handover !== undefined && job.handover.step !== null) {
-    return pinDelivery(ports, job);
-  }
-  if (job.state === 'needs_human') {
-    return pickUpHeld(ports, job);
-  }
-  if (!PICKUP_STATES.includes(job.state)) {
-    return job;
-  }
-  let checkpoint: WorkflowCheckpointV1 | undefined;
-  try {
-    ({ checkpoint } = await validateRecovery(ports, job));
-  } catch (error) {
-    if (!(error instanceof FactoryError) || error.code !== RECOVERY_INVALID) {
-      throw error;
-    }
-    await stopInvalidRecovery(ports, job);
-    return undefined;
-  }
-  if (checkpoint?.superseded !== undefined) {
-    const mirrored: Job = { ...job, workflow_superseded: checkpoint.superseded };
-    if (job.workflow_superseded === undefined) {
-      await ports.store.jobs.write(mirrored);
-    }
-    return mirrored;
-  }
-  if (checkpoint !== undefined && (await restoreDecisionHold(ports, job, checkpoint, false))) { // a staged request holds before any classic stop or pin
-    return (await ports.store.jobs.read(job.workspace, job.ticket)) ?? job;
-  }
-  // Only an interrupted delivery step (commit, hand-over, push) goes the classic way, pinned; an
-  // interrupted check or MR text turn is its runner's to replay (workflowReplay).
-  const cursor = checkpoint?.position.stepId;
-  const workflow = (await readVerifiedSnapshot(ports.store.jobs.dir(job.workspace, job.ticket)))?.payload.workflow;
-  return job.state === 'preparing_mr' && cursor !== undefined && workflow !== undefined && isDeliveryStep(workflow, cursor) ? pinDelivery(ports, job) : job;
-}
-
-// Whether sf serve hands a working or preparing_mr job with no runner to a runner that replays it,
-// instead of the classic serve_restarted or mr_serve_restarted: a workflow run, not pinned, whose
-// recovery data is valid and whose cursor's attempt did not complete: an Implementer step (implement
-// or fix), the review round a turn's applied decision began (its publication cut off), MR
-// preparation's group (a check or the MR text turn); or the initial run whose first turn still waits
-// at the queue's head (no checkpoint yet: the runner takes the turn). An interrupted delivery step is
-// never replayed (servePickup pins it). Only under the operation lock.
-export async function workflowReplay(ports: WorkflowPorts, job: Job): Promise<boolean> {
-  if ((job.state !== 'working' && job.state !== 'preparing_mr') || job.workflow_superseded !== undefined || runEngine(ports.settings.engine ?? jobEngine, job) !== 'workflow') {
-    return false;
-  }
-  const recovery = await validateRecovery(ports, job).catch(() => undefined);
-  if (recovery !== undefined && recovery.checkpoint === undefined) {
-    // The initial working run whose first turn waits at the queue's head (validateRecovery's rule).
-    return true;
-  }
-  const checkpoint = recovery?.checkpoint;
-  if (checkpoint === undefined || checkpoint.superseded !== undefined) {
-    return false;
-  }
-  const workflow = recovery!.snapshot.payload.workflow;
-  const cursor = checkpoint.position.stepId;
-  const attempt = checkpoint.position.attempt;
-  if (attempt === null || checkpoint.attempts[attempt]?.disposition === 'completed') {
-    // A decision still to apply or whose next attempt was never begun (the gate or the runner cut
-    // off): the runner's recovery applies it and begins that attempt; never at a delivery step.
-    return !isDeliveryStep(workflow, cursor);
-  }
-  if (job.state === 'preparing_mr') {
-    // A check or the MR text turn of MR preparation, the last review or the evidence check a gate was
-    // completing, a check's Fix decision whose Fix turn was never sent; never a delivery step.
-    return !isDeliveryStep(workflow, cursor);
-  }
-  // A turn that did not end, or a turn's decision (the review round) whose publication was cut off.
-  return implementerStep(workflow, cursor) || phaseOf(workflow, cursor) === 'awaiting_review';
-}
+// sf serve's side of the pickup lives in src/execution/workflow-dispatch-pickup.ts.
+export { servePickup, workflowReplay } from './workflow-dispatch-pickup.js';
 
 // Whether a node is an Implementer step: its action's handler is implement or fix.
-function implementerStep(workflow: EffectiveWorkflow, stepId: string): boolean {
+export function implementerStep(workflow: EffectiveWorkflow, stepId: string): boolean {
   const node = place(workflow.flow).find((placed) => placed.node.id === stepId)?.node;
   const actions = workflow.bindings.actions ?? {};
   return node !== undefined && !isGroup(node) && Object.hasOwn(actions, node.action) && ['implement', 'fix'].includes(actions[node.action]!.handler);

@@ -13,12 +13,12 @@ import { FactoryError } from '../errors.js';
 import { changedLines } from '../gate-level.js';
 import { codexHome, type CodexRunSettings, codexRunSettings, findBwrap, GATE_REVIEWER, type GateOutcome, gatePrompt, noTokens, redactedGateOutcome, runGate } from '../gate.js';
 import { jobUserMessages } from '../job-stream.js';
-import { claudeReviews, type FileChange, type GateOverride, type GateRecord, type IterationMeta, type Job, type JobState, now, type PauseStep, type ReviewRecord, type SimplifyRecord } from '../jobs.js';
+import { claudeReviews, type FileChange, type GateOverride, type GateRecord, type IterationMeta, type Job, type JobState, now, type PauseStep, type SimplifyRecord } from '../jobs.js';
 import { acceptUnapplied, checkBatch, overrideUnapplied, settleBatch, type StopBatch } from '../stop-findings.js';
 import { isSimplification, SIMPLIFIER, type Decision, DECISIONS, LEDGER_ID, type LedgerEntry, FACTORY_PROBLEMS, ruleItems, settle, unsettled } from '../ledger.js';
 import { fileSections, filesOfTree, treeDiff } from '../patch.js';
 import { Redactor } from '../redact.js';
-import { checkedMeta, type DeltaReads, deltaMaterial, dropOutside, judgedChange, roundGateDecision, withClean, withinDelta, withoutEmptyReasons } from '../review-delta.js';
+import { checkedMeta, type DeltaReads, deltaMaterial, dropOutside, judgedChange, roundGateDecision, withClean, withinDelta } from '../review-delta.js';
 import { budgetMessage, type GateBudget, gateBudget, type GatePlace, gatePlace, roundOutcome, roundRuns, type SessionEnd } from '../round.js';
 import { readJobRules } from '../rules-docs.js';
 import { acceptedBefore, actedVerdict, decide, eachRecord, type Verdict, REVIEWER, type ReviewInput, type ReviewItem, type RecordedSkills, reviewerSkills, type ReviewOutcome, type ReviewOutput, reviewPrompt, runReview, type StructuredOutcome, unacceptedItems } from '../review.js';
@@ -52,7 +52,9 @@ import { LastReviewStep } from './last-review-step.js';
 import { markedGroups } from './prompts.js';
 import { QuickFixStep } from './quick-fix-step.js';
 import { exists, type FixOptions, type RunningReview } from './shared.js';
-import { hasEvent, recordClaudeReview, recordGate, recordSimplify, recordSimplifyInterrupted, savedWaiver, writeCheckWaiver, writeGateOverride, writeSkip } from './review-result-hooks.js';
+import {
+  hasEvent, publishGateEnd, publishReviewEnd, recordClaudeReview, recordGate, recordSimplify, recordSimplifyInterrupted, savedWaiver, writeCheckWaiver, writeGateOverride, writeSkip,
+} from './review-result-hooks.js';
 import { journaledEvent, journaledLaunch, journaledLedger, journalOf, planEvent } from './continuation-journal.js';
 import type { EventRecord } from '../job-events.js';
 import { prepareRound, recordBudgetHold, recordReviewRound, type RoundDeps, writeDropped } from './review-round.js';
@@ -554,21 +556,13 @@ export class ReviewsPart {
   // The end of a review. A cancelled one leaves no trace. Any other records its attempt's unified result (src/review-results.ts) first. One that hit a usage limit (limit) while
   // the job still awaits review of the same iteration writes nothing more (the round parks the job). Otherwise review.json (with method, the review method's record, and the attempt's reference) and the event are written; the round applies them. Returns the reference, undefined when none was recorded.
   async #reviewed(reviewed: Job, running: RunningReview, outcome: ReviewOutcome, method: RecordedSkills, place: GatePlace, limit?: UsageLimit): Promise<ResultAttemptRef | undefined> {
-    const { workspace: name, ticket, iteration } = reviewed;
+    const { iteration } = reviewed;
     const job = await this.#ended(reviewed, running);
     const ref = await recordClaudeReview(this.#store.jobs, job, iteration, outcome, place === 'joint' ? 'joint' : 'only', this.#settings.config);
     if (job === undefined || (limit !== undefined && job.state === 'awaiting_review' && job.iteration === iteration)) {
       return ref;
     }
-    const ignored = job.state === 'awaiting_review' && job.iteration === iteration ? {} : { ignored: true as const };
-    const attempt = ref === undefined ? {} : { result_attempt: ref };
-    const record: ReviewRecord = outcome.ok
-      ? { reviewer: REVIEWER, ...withoutEmptyReasons(outcome.output), cost_usd: outcome.costUsd, started_at: outcome.startedAt, ended_at: outcome.endedAt, ...method, ...attempt }
-      : { reviewer: REVIEWER, error: outcome.message, ...method, ...attempt };
-    await this.#store.jobs.writeReview(name, ticket, iteration, record);
-    await this.#store.jobs.appendEvent(name, ticket, outcome.ok
-      ? { ts: now(), iteration, type: 'review', reviewer: REVIEWER, ...(await this.#verdictOf(job, outcome.output)), items: outcome.output.items.length, ...ignored }
-      : { ts: now(), iteration, type: 'review_failed', reviewer: REVIEWER, error: outcome.message, ...ignored });
+    await publishReviewEnd(this.#store.jobs, job, iteration, outcome, method, ref, (output) => this.#verdictOf(job, output));
     return ref;
   }
 
@@ -751,29 +745,14 @@ export class ReviewsPart {
   // left out) are written; the round applies them. A run that hit a usage limit (limit) while the job still awaits review of the same iteration is
   // discarded but for its result: no gate.json, no event, no tokens charged, so a parked rerun never counts to the gate budget. Returns the attempt's reference (in gate.json too), undefined when none was recorded.
   async #gated(gated: Job, running: RunningReview, outcome: GateOutcome, method: RecordedSkills, settings: CodexRunSettings, limit?: UsageLimit): Promise<ResultAttemptRef | undefined> {
-    const { workspace: name, ticket, iteration } = gated;
+    const { iteration } = gated;
     const read = await this.#ended(gated, running);
     const ref = await recordGate(this.#store.jobs, read, iteration, outcome, claudeReviews(gated) ? 'joint' : 'only', settings);
     const current = read !== undefined && read.state === 'awaiting_review' && read.iteration === iteration;
     if (read === undefined || (current && limit !== undefined)) {
       return ref;
     }
-    let job = read;
-    const used = outcome.tokens.input + outcome.tokens.output;
-    if (used > 0) {
-      job = { ...job, gate_tokens: job.gate_tokens + used };
-      await this.#store.jobs.write(job);
-    }
-    const ignored = current ? {} : { ignored: true as const };
-    const run = { started_at: outcome.startedAt, ended_at: outcome.endedAt, ...(ref === undefined ? {} : { result_attempt: ref }) };
-    const record: GateRecord = outcome.ok
-      ? { reviewer: GATE_REVIEWER, ...withoutEmptyReasons(outcome.output), ...settings, tokens: outcome.tokens, ...run, ...method }
-      : { reviewer: GATE_REVIEWER, error: outcome.message, ...settings, tokens: outcome.tokens, ...run, ...method };
-    await this.#store.jobs.writeGate(name, ticket, iteration, record);
-    const omitted = method.skills_omitted !== undefined && method.skills_omitted.length > 0 ? { skills_omitted: method.skills_omitted } : {};
-    await this.#store.jobs.appendEvent(name, ticket, outcome.ok
-      ? { ts: now(), iteration, type: 'review', reviewer: GATE_REVIEWER, ...(await this.#verdictOf(job, outcome.output)), items: outcome.output.items.length, ...ignored, ...omitted }
-      : { ts: now(), iteration, type: 'review_failed', reviewer: GATE_REVIEWER, error: outcome.message, ...ignored });
+    await publishGateEnd(this.#store.jobs, read, iteration, outcome, method, settings, ref, (job, output) => this.#verdictOf(job, output));
     return ref;
   }
 
@@ -925,7 +904,7 @@ export class ReviewsPart {
     }
     // A workflow job's verified offer is settled first (the simplify step at needs_human, bound to its result).
     const ports = { store: this.#store, locks: this.#locks, settings: this.#settings };
-    await settleSimplifyOffer(ports, job, record.result_attempt);
+    if (await settleSimplifyOffer(ports, job, record.result_attempt)) return; // a hook of Clean or the pass stopped the run: its stop, not the offer
     // from: awaiting_review (afterClean from afterClaude, #gated and #pickUp; #simplifyEnded current)
     await this.#store.transition(job, 'needs_human', 'verdict', await requestHold(ports, job, { code: SIMPLIFY_CODE, message: offerMessage(record.suggestions) }));
   }

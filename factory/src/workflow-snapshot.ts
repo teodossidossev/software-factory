@@ -189,7 +189,7 @@ export interface VerifiedSnapshot {
 // required check a step of it (or a group of its steps), floor_gaps at most ['review'], and each
 // fingerprint lowercase SHA-256 or null; the fingerprints' bindings exactly those the writer
 // fingerprints (fingerprintedCommands), one missing or extra being a mismatch.
-function parseSnapshot(bytes: Buffer): VerifiedSnapshot {
+export function parseSnapshot(bytes: Buffer): VerifiedSnapshot {
   const malformed = (): FactoryError => stateError('snapshot', 'malformed');
   const value = parseStateJson(bytes, 'snapshot');
   if (!isRecord(value) || !hasKeys(value, ['digest', 'payload']) || typeof value.digest !== 'string' || !SHA256.test(value.digest) || !isRecord(value.payload)) {

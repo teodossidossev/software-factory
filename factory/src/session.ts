@@ -17,7 +17,6 @@
 // however it ended, before the next one is taken or idle is told; a dropped prompt has none.
 import type { SandboxSettings, SDKMessage, SDKResultMessage, SpawnedProcess, SpawnOptions } from '@anthropic-ai/claude-agent-sdk';
 import type { ChildProcess } from 'node:child_process';
-import { homedir } from 'node:os';
 import { type ImageRef, promptInput } from './attachments.js';
 import { forgetSessionTmp, makeSessionTmp, missing, removeSessionTmp } from './host-tmp.js';
 import { stateDir } from './config.js';
@@ -28,11 +27,11 @@ import { claudeUsage } from './claude-usage.js';
 import { attemptId } from './review-results.js';
 import { IMPLEMENTER_TOOLS } from './rules.js';
 import { jobNodeOptions } from './runner-memory.js';
-import { claudeConfigDir, claudeUserSettings, type PathDenials, withSandboxDenials } from './sandbox-denials.js';
+import { type PathDenials, withSandboxDenials } from './sandbox-denials.js';
 import { type RestartLog, restartOnVanished } from './sandbox-restart.js';
 import { factoryRoots, reapOrphanedSandboxes } from './sandbox-reaper.js';
 import { implementerSkills } from './skills.js';
-import { BWRAP_MISSING, prepareClaudeState, SANDBOX_UNAVAILABLE, WrappedSpawn } from './session-wrapper.js';
+import { BWRAP_MISSING, classicWrapper, SANDBOX_UNAVAILABLE, type WrappedSpawn } from './session-wrapper.js';
 import { type Stall, type StallAction, stallNote, type ToolStallOptions, ToolStallWatch } from './tool-stall.js';
 import { type Diagnostics, failureOf, resultFailure, sandboxFailure, StallError, TurnError } from './turn-failure.js';
 
@@ -556,39 +555,31 @@ export class ImplementerSession {
 
   // The spawner of the wrapper for this turn's query, Claude Code's state folders made; undefined
   // without the sandbox (SF_SANDBOX=off). No bwrap on PATH fails the turn: nothing starts unwrapped.
-  async #wrapper(denials: PathDenials | undefined, tmp: string): Promise<WrappedSpawn | GuardedClaudeSpawn | undefined> {
+  async #wrapper(denials: PathDenials | undefined, tmp: string, signal: AbortSignal): Promise<WrappedSpawn | GuardedClaudeSpawn | undefined> {
     const launch = await this.#options.agentLaunch?.();
     if (launch !== undefined) {
       // The job's recorded session resumes only while this run's scratch owns it; else the turn starts fresh.
       if (launch.ownedSession !== undefined && this.#sessionId === this.#options.sessionId && launch.ownedSession !== this.#sessionId) this.#sessionId = undefined;
-      return (await import('./execution/agent-runs.js')).guardedTurn(launch, denials?.sandbox.denyRead ?? [], () => !this.#closed);
+      return (await import('./execution/agent-runs.js')).guardedTurn(launch, denials?.sandbox.denyRead ?? [], () => !this.#closed, signal);
     }
     if (this.#options.sandbox === undefined) {
       return undefined;
     }
-    // Loaded here: gate.ts imports review.ts, which imports this module.
-    const { findBwrap } = await import('./gate.js');
-    const bwrap = findBwrap();
-    if (bwrap === undefined) {
+    const wrapped = await classicWrapper(denials?.sandbox, { worktree: this.#options.cwd, sessionTmp: tmp }, () => (this.#options.skills === undefined ? implementerSkills(stateDir()) : this.#options.skills()));
+    if (wrapped === undefined) {
       throw new TurnError(SANDBOX_UNAVAILABLE, BWRAP_MISSING);
     }
-    const home = process.env.HOME || homedir();
-    const claudeDir = claudeConfigDir(process.env, home);
-    const globalConfig = claudeUserSettings(process.env, home)[1]!;
-    await prepareClaudeState(claudeDir, globalConfig);
-    const skills = this.#options.skills === undefined ? await implementerSkills(stateDir()) : await this.#options.skills();
-    return new WrappedSpawn(bwrap, denials?.sandbox ?? { denyRead: [], denyWrite: [] }, {
-      worktree: this.#options.cwd, sessionTmp: tmp, home, claudeDir, globalConfig, skills,
-    });
+    return wrapped;
   }
 
   // A turn that failed before Claude Code answered (its result), with a wrapper that failed:
   // sandbox_unavailable with bwrap's own line; else undefined. Messages before the result (its
   // system/init among them) do not count: bwrap may still fail after them. A guarded launch's own hold (a refusal, a failed login), whether or not a result came. Either
   // names the entry it failed on when that vanished before Claude Code started (vanished): restartOnVanished starts it again.
-  async #wrapperFailure(wrapper: WrappedSpawn | GuardedClaudeSpawn | undefined, resulted: boolean): Promise<TurnError | undefined> {
+  // costUsd: the result's total_cost_usd when a result came (null: none reported), which a during hook's hold carries.
+  async #wrapperFailure(wrapper: WrappedSpawn | GuardedClaudeSpawn | undefined, resulted: boolean, costUsd?: number | null): Promise<TurnError | undefined> {
     // A closed session's attempt (Abort, Pause, a new session) is cancelled: reaped, never held.
-    const hold = wrapper !== undefined && 'observe' in wrapper ? await wrapper.hold(this.#closed) : undefined;
+    const hold = wrapper !== undefined && 'observe' in wrapper ? await wrapper.hold(this.#closed, costUsd) : undefined;
     if (hold !== undefined) {
       return sandboxFailure(hold.message, (wrapper as GuardedClaudeSpawn).vanished(), hold.code, { hold });
     }
@@ -645,7 +636,9 @@ export class ImplementerSession {
       }
     }
     const denials = this.#denials;
-    const wrapper = await this.#wrapper(denials, this.#tmp); // A guarded wrapper holds its scratch's lease until the turn's end: a failed prompt read gives it back. Its pinned skills' instructions go first.
+    const abortController = new AbortController();
+    this.#abort = abortController;
+    const wrapper = await this.#wrapper(denials, this.#tmp, abortController.signal); // A guarded wrapper holds its scratch's lease until the turn's end: a failed prompt read gives it back. Its pinned skills' instructions go first.
     const input = await promptInput(wrapper !== undefined && 'observe' in wrapper ? wrapper.prompt(prompt) : prompt, images).catch(async (error: unknown) => { await (wrapper !== undefined && 'observe' in wrapper ? wrapper.dispose() : undefined); throw error; });
     // Closed while the folder, the denials or the wrapper were made (an abort): no turn starts.
     // close() waits for this drain, then removes the folder made here.
@@ -655,8 +648,6 @@ export class ImplementerSession {
     }
     const environment = sessionEnvironment();
     const sandbox = withSandboxEnvDenials(withSandboxDenials(this.#options.sandbox, denials?.sandbox, denials?.claudeTmp), environment);
-    const abortController = new AbortController();
-    this.#abort = abortController;
     const mode = this.permissionMode;
     const allowed = sessionAllowedTools(this.#options);
     // The wrapper's pid, the root the stall probe reads /proc from: the wrapper's own spawner
@@ -713,6 +704,8 @@ export class ImplementerSession {
       if (!abortController.signal.aborted) {
         stuck = true;
         await this.#hooks.streamStuck?.(Math.ceil(graceMs / 1000)).catch((error: unknown) => console.error(error));
+        // The stream ends, not its result's during hooks: they settle, a close() (#abort) still cancelling them; only while this turn owns #abort (one ended or replaced by a queued turn leaves it).
+        if (this.#abort === abortController && !abortController.signal.aborted && wrapper !== undefined && 'observe' in wrapper) wrapper.launch.hooks?.relink((this.#abort = new AbortController()).signal);
         abortController.abort();
       }
     };
@@ -746,7 +739,7 @@ export class ImplementerSession {
     } catch (error) {
       // The safety net ended a stuck stream after its result: the turn goes on with that result.
       if (stuck && result !== undefined) {
-        return this.#finished(text, result);
+        return await this.#resulted(wrapper, text, result);
       }
       // The watch ended a turn whose Bash call hung.
       const hung = stallError();
@@ -755,7 +748,7 @@ export class ImplementerSession {
       }
       // A failure of the wrapper before the result fails the turn as the sandbox's; the session's own
       // refusals (TurnError) and a turn it aborted (closed) stand as they are.
-      const wrapped = error instanceof TurnError || abortController.signal.aborted ? undefined : await this.#wrapperFailure(wrapper, result !== undefined);
+      const wrapped = error instanceof TurnError || abortController.signal.aborted ? undefined : await this.#wrapperFailure(wrapper, result !== undefined, result === undefined ? undefined : result.total_cost_usd ?? null);
       if (wrapped !== undefined) {
         throw wrapped;
       }
@@ -769,6 +762,10 @@ export class ImplementerSession {
       watch?.stop();
       clearTimeout(grace);
       input.done();
+      // A turn that got its result, neither closed nor stalled: its during hooks settle first (bounded by
+      // their own limits), so the abort below never cancels a failure still on its way (an error is thrown
+      // again by #resulted); a closed session, an aborted turn or a stall cancelled them at once.
+      if (result !== undefined && !this.#closed && !abortController.signal.aborted && wrapper !== undefined && 'observe' in wrapper) await wrapper.launch.hooks?.settled().catch(() => undefined);
       // Ends the child process when the turn stopped early (a mismatch or an error); a guarded turn's lease goes back once it was reaped.
       abortController.abort();
       await (wrapper !== undefined && 'observe' in wrapper ? wrapper.dispose() : undefined);
@@ -777,11 +774,14 @@ export class ImplementerSession {
     if (result === undefined) {
       throw stallError() ?? (await this.#wrapperFailure(wrapper, false)) ?? new TurnError('session_failed', 'The Implementer ended the turn without a result.');
     }
-    const held = result.subtype !== 'success' || result.is_error ? await this.#wrapperFailure(wrapper, true) : undefined;
-    if (held !== undefined) {
-      throw held;
-    }
-    return this.#finished(text, result);
+    return this.#resulted(wrapper, text, result);
+  }
+
+  // The end of a turn with its result: a during hook's stop holds it with the result's cost (a failed result's too).
+  async #resulted(wrapper: WrappedSpawn | GuardedClaudeSpawn | undefined, text: string, result: SDKResultMessage): Promise<TurnResult> {
+    const cost = result.total_cost_usd ?? null;
+    const held = result.subtype !== 'success' || result.is_error ? await this.#wrapperFailure(wrapper, true, cost) : wrapper !== undefined && 'observe' in wrapper ? await wrapper.hookFailure(cost) : undefined;
+    return held === undefined ? this.#finished(text, result) : Promise.reject(held);
   }
 
   // The turn's outcome from its result: a sandbox that was not available, a failed result or the

@@ -11,7 +11,9 @@
 // back verified, one vendor that is the frozen executor of implement and fix: the arbiter is the
 // other; mixed, ambiguous, incomplete or unavailable holds), for a delegated Accept or Skip the
 // latest Claude review clean or nit-only and no failed proof, the input at most
-// MAX_ARBITER_INPUT_BYTES (else an attempt refused at no cost), and dispatchBudgetStop clear. An
+// MAX_ARBITER_INPUT_BYTES (else an attempt refused at no cost), and dispatchBudgetStop clear. The last
+// review's triage takes the verified, redacted comments (requestProved) and opposes the accepted
+// review's frozen executor (its seat); without a change request among them it holds. An
 // attempt that left a saved candidate is published without a new launch; one left running by a runner
 // that ended is interrupted (its usage unknown). Another attempt only while mayLaunch allows it.
 //
@@ -51,8 +53,9 @@ import { checkpointRedactor } from '../workflow-checkpoint.js';
 import type { WorkflowCheckpointV1 } from '../workflow-checkpoint-schema.js';
 import {
   ARBITER_RULES_VERSION, arbiterAuthority, arbiterReplay, arbiterInput, arbiterPrompt, arbiterRisks, arbiterSeat, arbitrationNotice, charge, checkCandidate, delegationProblem, findWaived, MAX_ARBITER_INPUT_BYTES, mayLaunch,
-  noticeDue, noticeOutstanding, type ProofRecord, redactedReply, reopenedFix, reopensArbiterRisk, savedCandidate, stepVendor, gateItemsOf, type ArbiterFacts,
+  noticeDue, noticeOutstanding, type ProofRecord, redactedReply, reopenedFix, reopensArbiterRisk, savedCandidate, stepVendor, gateItemsOf, type ArbiterFacts, triageProblem,
 } from '../workflow-arbiter.js';
+import { requestProved, stepWithHandler } from './workflow-last-review-triage.js';
 import {
   type ArbiterReply, type ArbitrationAttemptV1, type AttemptOutcome, type DecisionRequestEntry, evidenceIntact, MAX_ARBITER_REASON, pendingRequests,
   type WorkflowArbitrationNoticeV1, type WorkflowDecisionResolution,
@@ -160,9 +163,15 @@ export async function gatherFacts(ports: WorkflowPorts, job: Job, checkpoint: Wo
   if (!(await evidenceIntact(dir, request.evidence)) || !(await refusalProved(dir, request)) || !(await guardedProof(dir, request, checkpoint))) {
     return { hold: 'The evidence the request was made on has changed.' };
   }
-  const seat = arbiterSeat(workflow, request.category, await implementerVendor(ports, job, checkpoint, workflow));
+  // The last review's triage: its verified, redacted comments, and the accepted review's frozen executor as the provenance the seat opposes.
+  const triage = request.cause.kind === 'last_review_comments' ? await requestProved(ports, job, request) : undefined;
+  const reviewStep = request.cause.kind === 'last_review_comments' ? stepWithHandler(workflow, 'last_review') : undefined;
+  if (request.cause.kind === 'last_review_comments' && (triage === undefined || reviewStep === undefined)) {
+    return { hold: 'The last review\'s comments or their provenance could not be verified.' };
+  }
+  const seat = arbiterSeat(workflow, request.category, reviewStep !== undefined ? stepVendor(workflow, reviewStep) : await implementerVendor(ports, job, checkpoint, workflow), reviewStep);
   if (seat === undefined) {
-    return { hold: 'The Implementer\'s provenance is ambiguous, mixed, incomplete or unavailable.' };
+    return { hold: reviewStep !== undefined ? 'The last review\'s provenance is not one the other vendor can arbitrate.' : 'The Implementer\'s provenance is ambiguous, mixed, incomplete or unavailable.' };
   }
   const ledger = await jobs.readLedger(job.workspace, job.ticket).catch(() => [] as LedgerEntry[]);
   const gate = await jobs.readGate(job.workspace, job.ticket, job.iteration).catch(() => undefined);
@@ -175,6 +184,7 @@ export async function gatherFacts(ports: WorkflowPorts, job: Job, checkpoint: Wo
     unrouted: routes.filter(({ kind }) => !commandRouted(payload, checkpoint, kind, request.stop_code, context)).map(({ handler }) => handler),
     entry, waived: findWaived(request, ledger, gate, job.iteration), claude: await latestClaude(ports, job), ledger,
     tests: await proofRecords(ports, job, 'tests'), e2e: workspace?.e2eCommand !== undefined || e2e.length > 0 ? e2e : undefined,
+    ...(triage !== undefined ? { triage: { iteration: triage.iteration, comments: triage.comments } } : {}),
   };
   return { facts, seat };
 }
@@ -326,7 +336,8 @@ export class WorkflowArbiter {
     const { facts, seat } = gathered;
     // A cap's and a simplification offer's only arbiter action is delegated (Accept, Skip): what bars
     // it holds before any launch.
-    if ((entry.request.category === 'cap_reached' || entry.request.category === 'simplify_offered') && delegationProblem(facts) !== undefined) {
+    // The triage's: no change request to select (triageProblem) holds before any launch.
+    if (((entry.request.category === 'cap_reached' || entry.request.category === 'simplify_offered') && delegationProblem(facts) !== undefined) || (entry.request.category === 'last_review_comments' && triageProblem(facts) !== undefined)) {
       return 'held';
     }
     const config = ports.settings.config;

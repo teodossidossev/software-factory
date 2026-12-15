@@ -85,7 +85,7 @@ function requestOf(workspace: string, category: WorkflowDecisionRequestV1['categ
   const fields = { workspace, ticket: 'T-1', created_at: STARTED, snapshot_digest: digest, origin: { step_id: 'implement', attempt, iterations: 0 }, cause };
   return {
     schema_version: 1, id: requestId(fields), ...fields, category, binding, mode: 'arbiter', offers: offersFor(decisions()[binding] as DecisionBinding, allowed, required), evidence,
-    requested_at: STARTED, stop_code: cause.kind === 'simplify' ? 'simplify_offered' : cause.code,
+    requested_at: STARTED, stop_code: cause.kind === 'simplify' ? 'simplify_offered' : cause.kind === 'last_review_comments' ? cause.kind : cause.code,
   };
 }
 

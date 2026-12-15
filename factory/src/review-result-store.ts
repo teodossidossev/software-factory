@@ -13,7 +13,7 @@ import { randomUUID } from 'node:crypto';
 import { link, lstat, open, readdir, rm } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import { iterationPath } from './decision-records.js';
-import { readOwnFile, readResultBytes } from './decision-settings.js';
+import { readOwnEvidence, readOwnFile, readResultBytes } from './decision-settings.js';
 import type { Job, JobStore } from './jobs.js';
 import { Redactor } from './redact.js';
 import type { ClaudeAttemptUsage } from './claude-usage.js';
@@ -165,12 +165,12 @@ const REVIEWER_CLASSIC: Readonly<Record<ReviewerStep, string>> = { claude_review
 export const reviewerResultPath = (step: ReviewerStep, iteration: number, id: string): string =>
   iterationPath(iteration, basename(resultPath(REVIEWER_CLASSIC[step], id)));
 
-// Records a reviewer's or the simplification pass's attempt of the iteration as recordResult does, at
-// the job's site, beside the step's classic file. Returns the id that won and its canonical path;
-// undefined after a failure, logged as resultGapLine. Never throws.
-export async function recordPublishedResult(jobs: JobStore, job: Job, step: ReviewerStep | 'simplify', iteration: number, startedAt: string, make: (scrub: Scrub, attempt: string) => ReviewResult, log: (line: string) => void = (line) => console.error(line)): Promise<ResultAttemptRef | undefined> {
+// Records a reviewer's, the simplification pass's or the last review's attempt of the iteration as
+// recordResult does, at the job's site, beside the step's classic file. Returns the id that won and
+// its canonical path; undefined after a failure, logged as resultGapLine. Never throws.
+export async function recordPublishedResult(jobs: JobStore, job: Job, step: ReviewerStep | 'simplify' | 'last_review', iteration: number, startedAt: string, make: (scrub: Scrub, attempt: string) => ReviewResult, log: (line: string) => void = (line) => console.error(line)): Promise<ResultAttemptRef | undefined> {
   const site: ResultSite = { workspace: job.workspace, ticket: job.ticket, stateDir: dirname(jobs.root), cwd: job.worktree ?? '' };
-  const classic = join(jobs.iterationDir(job.workspace, job.ticket, iteration), step === 'simplify' ? 'simplify.json' : REVIEWER_CLASSIC[step]);
+  const classic = join(jobs.iterationDir(job.workspace, job.ticket, iteration), step === 'simplify' ? 'simplify.json' : step === 'last_review' ? 'last-review.json' : REVIEWER_CLASSIC[step]);
   const id = await recordAttempt(site, step, classic, startedAt, make, log);
   const path = id === undefined ? undefined : canonicalResultPath(step, iteration, id);
   return id === undefined || path === undefined ? undefined : { id, path };
@@ -483,17 +483,8 @@ export async function readBoundResult(jobDir: string, ref: BoundRef): Promise<Re
 export async function readBoundResult(jobDir: string, ref: BoundRef, options: { evidence: true }): Promise<Evidenced<ReviewResult | DeliveryResult> | undefined>;
 export async function readBoundResult(jobDir: string, ref: BoundRef, options?: { evidence: true }): Promise<ReviewResult | DeliveryResult | Evidenced<ReviewResult | DeliveryResult> | undefined> {
   try {
-    if (ref.path !== canonicalResultPath(ref.step, ref.iteration, ref.attempt) || !/^[0-9a-f]{64}$/.test(ref.sha256)) {
+    if (ref.path !== canonicalResultPath(ref.step, ref.iteration, ref.attempt) || !/^[0-9a-f]{64}$/.test(ref.sha256) || !(await throughOwnDirectories(jobDir, ref.path))) {
       return undefined;
-    }
-    const parts = ref.path.split('/');
-    let dir = jobDir;
-    for (const part of [undefined, ...parts.slice(0, -1)]) {
-      dir = part === undefined ? dir : join(dir, part);
-      const found = await lstat(dir);
-      if (found.isSymbolicLink() || !found.isDirectory()) {
-        return undefined;
-      }
     }
     const read = await readResultBytes(join(jobDir, ref.path), options?.evidence === true);
     if (read === undefined || read.sha256 !== ref.sha256) {
@@ -510,6 +501,43 @@ export async function readBoundResult(jobDir: string, ref: BoundRef, options?: {
     }
     return evidenced(result, read, options);
   } catch { // a missing, linked or malformed sidecar binds nothing: the caller treats it as invalid
+    return undefined;
+  }
+}
+
+// Whether every directory from the job's folder down to the file at the relative path is one of
+// its own (no symbolic link, a directory); throws when one cannot be read.
+async function throughOwnDirectories(jobDir: string, path: string): Promise<boolean> {
+  let dir = jobDir;
+  for (const part of [undefined, ...path.split('/').slice(0, -1)]) {
+    dir = part === undefined ? dir : join(dir, part);
+    const found = await lstat(dir);
+    if (found.isSymbolicLink() || !found.isDirectory()) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// A last review's published attempt of the iteration, read back as proof (the triage's): only at
+// its canonical path iterations/NNN/last-review.result-<attempt>.json (iterationPath), through
+// directories of the job's own (as readBoundResult), from a regular file of a single link opened
+// without following one (readOwnEvidence), its bytes' SHA-256 the one given (when given) and the
+// result parsed from those same bytes a passing last_review of the iteration and attempt. With the
+// bytes and their SHA-256; undefined otherwise. Never throws.
+export async function readLastReviewResult(jobDir: string, iteration: number, attempt: string, sha256?: string): Promise<Evidenced<ReviewResult> | undefined> {
+  try {
+    const path = typeof attempt === 'string' && ATTEMPT_ID.test(attempt) && Number.isSafeInteger(iteration) && iteration >= 1 ? iterationPath(iteration, `last-review.result-${attempt}.json`) : undefined;
+    if (path === undefined || path !== canonicalResultPath('last_review', iteration, attempt) || !(await throughOwnDirectories(jobDir, path))) {
+      return undefined;
+    }
+    const read = await readOwnEvidence(join(jobDir, path));
+    if (read === undefined || (sha256 !== undefined && read.sha256 !== sha256)) {
+      return undefined;
+    }
+    const result = parseResult(JSON.parse(read.bytes.toString('utf8')));
+    return result !== undefined && result.step === 'last_review' && result.status === 'pass' && result.iteration === iteration && result.attempt === attempt ? { result, bytes: read.bytes, sha256: read.sha256 } : undefined;
+  } catch { // a missing, linked, hard-linked or malformed sidecar proves nothing: the triage holds
     return undefined;
   }
 }

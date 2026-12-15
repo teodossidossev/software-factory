@@ -5,7 +5,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { formatDiagnostic, validateEffectiveWorkflow, WorkflowError } from '../src/workflow.js';
-import { checkPayload, DECISION_REGISTRY_V1, decisionBinding, offersFor, payloadSpec } from '../src/workflow-decision-policy.js';
+import { checkPayload, DECISION_CATEGORIES, DECISION_REGISTRY_V1, decisionBinding, offersFor, orderedSubset, payloadSpec } from '../src/workflow-decision-policy.js';
+import { ARBITER_HANDLERS } from '../src/workflow-arbiter.js';
 
 const BASE = {
   schema_version: 1, id: 'mini', limits: { iterations: null, cost_usd: null, codex_tokens: null },
@@ -38,8 +39,43 @@ test('a valid binding of each category validates; the registry offers each categ
     simplify: { category_handler: 'simplify_offered', mode: 'human', rule_version: 'v1', actions: { skip: 'skip', simplify: 'simplify' } },
     disputes: { category_handler: 'reviewer_dispute', mode: 'propose', rule_version: 'v1', actions: { settle_findings: 'settle_findings', rerun_review: 'rerun_review' }, arbitration: { actions: ['settle_findings'], disputed_vendors: ARBITER.disputed_vendors } },
     infra: { category_handler: 'infrastructure_error', mode: 'human', rule_version: 'v1', actions: { retry: 'retry', stop: 'stop' } },
+    comments: { category_handler: 'last_review_comments', mode: 'human', rule_version: 'v1', actions: { select_comments: 'select_comments', dismiss_comments: 'dismiss_comments' } },
   }), []);
-  assert.deepEqual(Object.keys(DECISION_REGISTRY_V1), ['cap_reached', 'simplify_offered', 'reviewer_dispute', 'infrastructure_error']);
+  assert.deepEqual(Object.keys(DECISION_REGISTRY_V1), ['cap_reached', 'simplify_offered', 'reviewer_dispute', 'infrastructure_error', 'last_review_comments']);
+  assert.deepEqual(DECISION_CATEGORIES, ['cap_reached', 'simplify_offered', 'reviewer_dispute', 'infrastructure_error', 'last_review_comments']);
+  assert.deepEqual(DECISION_REGISTRY_V1.last_review_comments, ['select_comments', 'dismiss_comments']);
+  assert.deepEqual(problems({ comments: { category_handler: 'last_review_comments', mode: 'human', rule_version: 'v1', actions: { pick: 'accept' } } }), ['workflow: bindings.decisions.comments.actions.pick: Not an action handler of the category.']);
+});
+
+test('the triage\'s handlers: the arbiter may select comments only, never dismiss them; both offered in the registry\'s order', () => {
+  assert.deepEqual(ARBITER_HANDLERS.last_review_comments, ['select_comments']);
+  const workflow = validateEffectiveWorkflow({ ...BASE, bindings: { ...BASE.bindings, decisions: { comments: { category_handler: 'last_review_comments', mode: 'human', rule_version: 'v1', actions: { drop: 'dismiss_comments', pick: 'select_comments' } } } } });
+  assert.deepEqual(offersFor(decisionBinding(workflow, 'last_review_comments')!.binding, ['select_comments', 'dismiss_comments'], ['C1', 'C2']), [
+    { action: 'pick', handler: 'select_comments', payload: { type: 'string_array', known_ids: ['C1', 'C2'] } },
+    { action: 'drop', handler: 'dismiss_comments', payload: { type: 'null' } },
+  ]);
+});
+
+test('select_comments: a nonempty selection of known IDs, each once, kept in the review\'s order; dismiss_comments takes null', () => {
+  const select = payloadSpec('select_comments', ['C1', 'C2', 'C10']);
+  assert.deepEqual(select, { type: 'string_array', known_ids: ['C1', 'C2', 'C10'] });
+  assert.deepEqual(checkPayload(select, ['C10', 'C1']), { ok: true, payload: ['C1', 'C10'] });
+  assert.deepEqual(checkPayload(select, ['C2']), { ok: true, payload: ['C2'] });
+  assert.deepEqual(checkPayload(select, ['C1', 'C2', 'C10']), { ok: true, payload: ['C1', 'C2', 'C10'] });
+  assert.deepEqual(checkPayload(select, []), { ok: false, reason: 'Choose at least one comment.' });
+  assert.deepEqual(checkPayload(select, ['C1', 'C1']), { ok: false, reason: 'Each comment is chosen once.' });
+  assert.deepEqual(checkPayload(select, ['C3']), { ok: false, reason: 'Each id must be one the request names.' });
+  assert.deepEqual(checkPayload(select, ['c1']), { ok: false, reason: 'Each id must be one the request names.' });
+  for (const payload of [null, 'C1', [1], [{ id: 'C1' }], {}]) {
+    assert.deepEqual(checkPayload(select, payload), { ok: false, reason: 'This action takes a nonempty array of comment IDs.' }, JSON.stringify(payload));
+  }
+  const dismiss = payloadSpec('dismiss_comments', ['C1']);
+  assert.deepEqual(dismiss, { type: 'null' });
+  assert.deepEqual(checkPayload(dismiss, null), { ok: true, payload: null });
+  assert.equal(checkPayload(dismiss, ['C1']).ok, false);
+  assert.deepEqual(orderedSubset(['C1', 'C2'], ['C2', 'C1']), { ok: true, ids: ['C1', 'C2'] });
+  assert.deepEqual(orderedSubset(['C1', 'C2'], ['C2', 'C3']), { ok: false, reason: 'unknown', id: 'C3' });
+  assert.deepEqual(orderedSubset(['C1', 'C2'], ['C2', 'C2']), { ok: false, reason: 'duplicate', id: 'C2' });
 });
 
 test('refused: another rule version, an unknown mode or category, an action handler the category lacks, no actions, unknown fields', () => {

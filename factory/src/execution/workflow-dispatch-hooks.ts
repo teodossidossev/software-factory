@@ -22,7 +22,7 @@ import { basename, dirname, join } from 'node:path';
 import { readOwnBytes } from '../decision-settings.js';
 import type { GateRecord, Job, JobStore, ReviewRecord } from '../jobs.js';
 import { actedVerdict } from '../review.js';
-import { canonicalResultPath, readBoundResult } from '../review-result-store.js';
+import { canonicalResultPath, readBoundResult, readLastReviewResult } from '../review-result-store.js';
 import { ATTEMPT_ID, readSource, type ResultFinding, type ReviewResult } from '../review-results.js';
 import { withoutDropped } from '../stops.js';
 import type { CommandSource } from '../test-command.js';
@@ -49,8 +49,11 @@ const PASSING: readonly string[] = ['simplify', 'last_review'];
 // attachment). null when there is nothing to bind (a step that publishes none: Clean, the evidence
 // check; an attempt bound already); undefined when no readable sidecar started inside the attempt's
 // start-time bound (the caller fails closed). published: the attempt id the classic step says it
-// published (the dashboard's capture), found only as that one.
-export async function discoverResult(jobs: Pick<JobStore, 'readTests'>, job: Job, jobDir: string, workflow: EffectiveWorkflow, checkpoint: WorkflowCheckpointV1, attempt: string, stepId: string, published?: string):
+// published (the dashboard's capture), found only as that one. A last review that passed is bound
+// only as the publication its record saved (result_attempt), read as proof (readLastReviewResult: a
+// single-link file, its digest from the bytes parsed); a Retry's run of the same iteration saves its
+// own, bound to the new attempt.
+export async function discoverResult(jobs: Pick<JobStore, 'readTests' | 'readLastReview'>, job: Job, jobDir: string, workflow: EffectiveWorkflow, checkpoint: WorkflowCheckpointV1, attempt: string, stepId: string, published?: string):
   Promise<{ adapterAttempt: string; resultRef: BoundResultRef; sourceRef?: CommandSource } | null | undefined> {
   const step = RESULT_STEP[stepHandler(workflow, stepId) ?? ''];
   if (step === undefined || checkpoint.attempts[attempt]?.adapterAttempt !== undefined) {
@@ -59,8 +62,10 @@ export async function discoverResult(jobs: Pick<JobStore, 'readTests'>, job: Job
   const iteration = job.iteration;
   const record = step === 'tests' || step === 'e2e' ? await jobs.readTests(job.workspace, job.ticket, job.iteration, step).catch(() => undefined) : undefined;
   const attached = record?.workflow_result as { attempt?: unknown; source?: unknown } | undefined;
+  const review = step === 'last_review' ? await jobs.readLastReview(job.workspace, job.ticket, iteration).catch(() => undefined) : undefined;
+  const saved = review !== undefined && 'comments' in review ? review.result_attempt?.id : undefined;
   // The paired screenshots publish under the checkpoint's own attempt: only that exact attempt binds.
-  const known = step === 'commit' || step === 'handover' || step === 'visual' ? attempt : step === 'dashboard_screenshots' ? published
+  const known = step === 'commit' || step === 'handover' || step === 'visual' ? attempt : step === 'dashboard_screenshots' ? published : saved !== undefined ? saved
     : typeof attached?.attempt === 'string' && ATTEMPT_ID.test(attached.attempt) ? attached.attempt : undefined;
   const sample = canonicalResultPath(step, iteration, 'X')!;
   const dir = join(jobDir, dirname(sample));
@@ -78,11 +83,12 @@ export async function discoverResult(jobs: Pick<JobStore, 'readTests'>, job: Job
   for (const name of names) {
     const id = name.slice(prefix.length, -'.json'.length);
     const path = canonicalResultPath(step, iteration, id);
-    const bytes = path === undefined || !ATTEMPT_ID.test(id) ? undefined : await readOwnBytes(join(jobDir, path)).catch(() => undefined);
+    const proof = saved !== undefined ? await readLastReviewResult(jobDir, iteration, id) : undefined;
+    const bytes = path === undefined || !ATTEMPT_ID.test(id) ? undefined : saved !== undefined ? proof?.bytes : await readOwnBytes(join(jobDir, path)).catch(() => undefined);
     if (bytes === undefined) {
       continue;
     }
-    const resultRef = { attempt: id, path: path!, step, iteration, sha256: createHash('sha256').update(bytes).digest('hex') };
+    const resultRef = { attempt: id, path: path!, step, iteration, sha256: proof?.sha256 ?? createHash('sha256').update(bytes).digest('hex') };
     if ((await readBoundResult(jobDir, resultRef)) === undefined) {
       continue;
     }

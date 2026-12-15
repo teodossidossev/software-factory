@@ -327,9 +327,11 @@ export class LastReviewStep {
       await (preparing ? publishHold({ store: this.#store, locks: this.#ports.locks, settings: this.#ports.settings }, job, outcome, site) : undefined);
       return;
     }
-    await recordLastReview(this.#store.jobs, job, run.iteration, outcome, this.#ports.settings.config);
+    // The publication that won is saved with a success (result_attempt): what the workflow binds for its triage.
+    const published = await recordLastReview(this.#store.jobs, job, run.iteration, outcome, this.#ports.settings.config);
     try {
-      const record = lastReviewRecord(outcome, skill);
+      const made = lastReviewRecord(outcome, skill);
+      const record: LastReviewRecord = 'comments' in made && published !== undefined ? { ...made, result_attempt: published } : made;
       await this.#store.jobs.writeLastReview(workspace, ticket, run.iteration, record);
       await this.#store.jobs.appendEvent(workspace, ticket, {
         ts: now(), iteration: run.iteration, type: 'last_review', comments: 'comments' in record ? record.comments.length : 0,

@@ -133,8 +133,8 @@ export type Phase = 'working' | 'awaiting_review' | 'preparing_mr';
 const PHASES: Readonly<Record<string, Phase>> = {
   implement: 'working', fix: 'working',
   claude_review: 'awaiting_review', codex_gate: 'awaiting_review', review_stop: 'awaiting_review', clean: 'awaiting_review', simplify: 'awaiting_review',
-  tests: 'preparing_mr', e2e: 'preparing_mr', dashboard_screenshots: 'preparing_mr', mr_text: 'preparing_mr', last_review: 'preparing_mr', evidence: 'preparing_mr', commit: 'preparing_mr', handover: 'preparing_mr',
-  visual: 'preparing_mr',
+  tests: 'preparing_mr', e2e: 'preparing_mr', dashboard_screenshots: 'preparing_mr', mr_text: 'preparing_mr', last_review: 'preparing_mr', evidence: 'preparing_mr',
+  last_review_triage: 'preparing_mr', commit: 'preparing_mr', handover: 'preparing_mr', visual: 'preparing_mr',
 };
 
 // The phase of a node: a step's by its action's handler; a group's by its first descendant step's.

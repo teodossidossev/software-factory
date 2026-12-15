@@ -307,9 +307,14 @@ test('workflow client (SF-416): the classic workflow on one rail: the title, the
   assert.deepEqual(root(page).querySelectorAll('.wp-dim'), []);
   // The job in the effective order: Fix under Implement, delivery flattened, the parallel groups one row of cards each.
   const job = rowsOf(page, 'The job');
-  assert.deepEqual(job.map((row) => row.dataset.wfrow), ['implement', 'review_round', 'review_stop', 'clean', 'simplify', 'mr_prep', 'dashboard_screenshots', 'mr_text', 'last_review', 'evidence', 'commit', 'handover']);
+  assert.deepEqual(job.map((row) => row.dataset.wfrow), ['implement', 'review_round', 'review_stop', 'clean', 'simplify', 'mr_prep', 'dashboard_screenshots', 'mr_text', 'last_review', 'evidence', 'last_review_triage', 'commit', 'handover']);
   assert.deepEqual(job.map((row) => row.querySelector('.wp-name')!.textContent), [
-    'Implement', 'Reviews', 'Review stop', 'Clean', 'Simplify', 'Tests and end-to-end', 'Dashboard screenshots', 'Merge request text', 'Last review', 'Evidence check', 'Commit', 'Hand-over',
+    'Implement', 'Reviews', 'Review stop', 'Clean', 'Simplify', 'Tests and end-to-end', 'Dashboard screenshots', 'Merge request text', 'Last review', 'Evidence check', 'Last review triage', 'Commit', 'Hand-over',
+  ]);
+  // The triage's own words: when it runs and what it does.
+  const triage = rowOf(page, 'last_review_triage');
+  assert.deepEqual([triage.querySelector('.wp-when')?.textContent, triage.querySelector('.wp-does')?.textContent], [
+    'when the last review left comments', 'The comments to fix are chosen, by you or, where the workspace allows it, by the arbiter. One Fix and a fresh last review follow.',
   ]);
   // Fix, Implement's sub-step: its name and purpose, a filled sub-dot in the Implementer's colour, no tag of its own (Implement's covers it), its timing left to its details.
   const fix = rowOf(page, 'implement').querySelector('.wp-sub')!;
@@ -368,6 +373,8 @@ test('workflow client (SF-416): the classic routes: only the automatic returns, 
     ['plan_revision', '↺ Back to Plan check, up to 2 rounds'],
     ['review_fix', '↺ Findings go back to Fix, up to 8 rounds'],
     ['tests_fix e2e_fix', '↺ A failure goes back to Fix, up to 2 rounds each'],
+    // The triage's capped route keeps the generic route words.
+    ['last_review_triage_fix', '↺ Findings go back to Fix, up to 1 round'],
   ]);
   assert.doesNotMatch(root(page).querySelector('.wp-railcard')!.textContent, /no round limit/);
   assert.deepEqual(pieces(page, 'simplify_failed'), []);
@@ -378,7 +385,7 @@ test('workflow client (SF-416): the classic routes: only the automatic returns, 
   assert.deepEqual(['plan_revision', 'review_round', 'simplify', 'mr_prep'].map((id) => own(rowOf(page, id), 'wp-looplabel').length), [1, 1, 0, 1]);
   // Two brackets into Implement, Fix's row. The shared one: out of the checks' row, through the rows between, into Implement with the arrowhead; on the outer lane, since it spans the short one.
   const into = root(page).querySelectorAll('.wp-br-in').filter((node) => node.parentNode === rowOf(page, 'implement'));
-  assert.deepEqual(into.map((node) => node.dataset.wfroute), ['review_fix', 'tests_fix e2e_fix']);
+  assert.deepEqual(into.map((node) => node.dataset.wfroute), ['review_fix', 'tests_fix e2e_fix', 'last_review_triage_fix']);
   assert.deepEqual(pieces(page, 'tests_fix e2e_fix'), [
     ['implement', 'wp-br wp-br-in wp-down', '1'], ['review_round', 'wp-br wp-br-through', '1'], ['review_stop', 'wp-br wp-br-through', '1'], ['clean', 'wp-br wp-br-through', '1'],
     ['simplify', 'wp-br wp-br-through', '1'], ['mr_prep', 'wp-br wp-br-out wp-up', '1'],
@@ -386,18 +393,19 @@ test('workflow client (SF-416): the classic routes: only the automatic returns, 
   assert.deepEqual(pieces(page, 'review_fix'), [['implement', 'wp-br wp-br-in wp-down', '0'], ['review_round', 'wp-br wp-br-out wp-up', '0']]);
   assert.deepEqual(pieces(page, 'plan_revision'), [['task_check', 'wp-br wp-br-in wp-down', '0'], ['plan_revision', 'wp-br wp-br-out wp-up', '0']]);
   const band = (label: string) => root(page).querySelectorAll('.wp-band').find((node) => node.getAttribute('aria-label') === label)!;
-  assert.deepEqual([band('Planning').style.getPropertyValue('--lanes'), band('The job').style.getPropertyValue('--lanes')], ['1', '2']);
+  // The job's three lanes: the triage's bracket into Implement spans the checks' one.
+  assert.deepEqual([band('Planning').style.getPropertyValue('--lanes'), band('The job').style.getPropertyValue('--lanes')], ['1', '3']);
   // The bracket takes the colour of the row it enters (Implement: the Implementer's).
   assert.match(into[0]!.className, /wp-a-impl$/);
 
   // Different resolved caps split the shared bracket; each then says its own, a cap of one in the singular.
   const split = { ...selection, transitions: selection.transitions.map((item) => (item.id === 'e2e_fix' ? { ...item, cap: 1, resolved_cap: 1 } : item)) };
   const other = await openWorkflow(split);
-  assert.deepEqual(labels(other).slice(-2), [['tests_fix', '↺ A failure goes back to Fix, up to 2 rounds'], ['e2e_fix', '↺ A failure goes back to Fix, up to 1 round']]);
+  assert.deepEqual(labels(other).slice(-3, -1), [['tests_fix', '↺ A failure goes back to Fix, up to 2 rounds'], ['e2e_fix', '↺ A failure goes back to Fix, up to 1 round']]);
   assert.deepEqual([pieces(other, 'tests_fix')[0]![2], pieces(other, 'e2e_fix')[0]![2]], ['1', '2']);
   // A destination of its own splits it too, with the same words otherwise.
   const elsewhere = { ...selection, transitions: selection.transitions.map((item) => (item.id === 'e2e_fix' ? { ...item, to: 'implement' } : item)) };
-  assert.deepEqual(labels(await openWorkflow(elsewhere)).slice(-2), [['tests_fix', '↺ A failure goes back to Fix, up to 2 rounds'], ['e2e_fix', '↺ A failure goes back to Implement, up to 2 rounds']]);
+  assert.deepEqual(labels(await openWorkflow(elsewhere)).slice(-3, -1), [['tests_fix', '↺ A failure goes back to Fix, up to 2 rounds'], ['e2e_fix', '↺ A failure goes back to Implement, up to 2 rounds']]);
   // Without plan_revision in the registry the loop is off in this workspace.
   const web = await openWorkflow(withoutCommands(await classic('web')));
   assert.equal(labels(web)[0]![1], '↺ Back to Plan check; off in this workspace');
@@ -740,7 +748,7 @@ test('workflow client (SF-416): a step\'s details in order: what it does with it
   assert.deepEqual([settingRows(page).Model, settingRows(page)['Turn limit'], settingRows(page).Session], ['Opus 5.5 (SF_MODEL, environment)', '150 (SF_MAX_TURNS, default)', 'a fresh session']);
   assert.deepEqual([lines('By itself'), lines('When it stops for you'), settingRows(page, 'Your answers')], [[], ['Question for you'], { Send: 'your message goes to the Implementer.' }]);
   stepButton(page, 'fix').click();
-  assert.deepEqual(lines('By itself'), ['Findings go back to Fix, up to 8 rounds.', 'A failure goes back to Fix, up to 2 rounds each.']);
+  assert.deepEqual(lines('By itself'), ['Findings go back to Fix, up to 8 rounds.', 'A failure goes back to Fix, up to 2 rounds each.', 'Findings go back to Fix, up to 1 round.']);
   assert.deepEqual([lines('When it stops for you'), settingRows(page, 'Your answers')], [['Question for you'], { Send: 'your message goes to the Implementer.' }]);
   assert.equal(settingRows(page).Session, 'resumes Implement\'s session');
   // A card of Reviews: its group's stops and answers, each once.
@@ -946,7 +954,8 @@ test('workflow client: the classic checks send both failure routes through the g
   assert.equal(own(checks, 'wp-br').filter((piece) => piece.dataset.wfroute === 'tests_fix e2e_fix').length, 1);
   assert.deepEqual(pieces(page, 'tests_fix e2e_fix').map(([id]) => id), ['implement', 'review_round', 'review_stop', 'clean', 'simplify', 'mr_prep']);
   for (const id of ['dashboard_screenshots', 'mr_text']) {
-    assert.deepEqual(own(rowOf(page, id), 'wp-br'), []);
+    // Only the triage's return passes these rows, on its way up from the triage to Implement.
+    assert.deepEqual(own(rowOf(page, id), 'wp-br').map((piece) => [piece.dataset.wfroute, piece.className]), [['last_review_triage_fix', 'wp-br wp-br-through wp-a-impl']]);
   }
   // The earlier three-card join still describes its cards and uses the same gutter.
   const legacy = await openWorkflow({ ...selection, nodes: selection.nodes.filter((node) => node.id !== 'dashboard_screenshots')

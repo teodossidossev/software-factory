@@ -12,7 +12,9 @@
 // - Dismiss (dismissShownComments): the ids recorded dismissed; they are no longer shown.
 // - The choices: iterations/NNN/last-review-choices.json, { sent: [{id, at}], dismissed: [{id, at}] },
 //   replaced atomically.
-// A Send and a Dismiss of one job's comments run one at a time within the process.
+// A Send and a Dismiss of one job's comments run one at a time within the process. While a workflow
+// decision request holds the job (decision_requested) no review is shown, so both are refused; the
+// workflow's triage of the comments renders its Fix with formatLastReviewTriageFix.
 import { readFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import * as z from 'zod/v4';
@@ -23,6 +25,8 @@ import type { CommentKind, LastReviewComment, LastReviewRecord } from './last-re
 import { noteSha256, waits } from './planner.js';
 import { MAX_USER_MESSAGE_CHARS } from './prompts.js';
 import { oneLine } from './review.js';
+import { orderedSubset } from './workflow-decision-policy.js';
+import { DECISION_REQUESTED } from './stops.js';
 
 // The choices' file in the iteration's directory, beside last-review.json.
 export const CHOICES_FILE = 'last-review-choices.json';
@@ -127,9 +131,11 @@ async function readRecord(jobs: Pick<JobStore, 'readLastReview'>, job: Job): Pro
 }
 
 // The last review the dashboard shows for the job: only while the job waits for the User and its
-// iteration has a record; else null.
+// iteration has a record; else null. Null too while a workflow decision request holds the job
+// (decision_requested, whatever its category): the user answers it with sf decision list and
+// resolve, and the review shows again once it is answered.
 export async function shownLastReview(jobs: Pick<JobStore, 'iterationDir' | 'readLastReview'>, job: Job): Promise<LastReviewView | null> {
-  if (!waits(job.state) || job.iteration < 1) {
+  if (!waits(job.state) || job.iteration < 1 || job.error?.code === DECISION_REQUESTED) {
     return null;
   }
   const record = await readRecord(jobs, job);
@@ -185,6 +191,35 @@ export function lastReviewMessage(iteration: number, comments: LastReviewComment
   return [`From the last review of iteration ${iteration}:`, ...lines].join('\n');
 }
 
+// A comment of the last review's published result as the triage keeps it: its ID (C1 onward, in the
+// review's order), its stored, redacted text ("[change] …"), and its file and line (null when the
+// result withheld or never had them).
+export interface TriageComment {
+  id: string;
+  text: string;
+  path: string | null;
+  line: number | null;
+}
+
+// The kind a comment's stored text starts with ("[change] …", as its published result keeps it); null
+// for any other text.
+export const commentKind = (text: string): CommentKind | null => (/^\[(change|question|follow_up)\] /u.exec(text)?.[1] as CommentKind | undefined) ?? null;
+
+// The Fix the triage's chosen comments become: "From the last review of iteration N:", then one
+// bullet per comment in the given order, its ID, its place (`path:line`, the path alone without a
+// line, nothing without a path) and its stored text, each on one line.
+export function formatLastReviewTriageFix(iteration: number, comments: readonly TriageComment[]): string {
+  const place = (item: TriageComment): string => (item.path === null ? '' : ` \`${oneLine(item.path)}${item.line === null ? '' : `:${item.line}`}\``);
+  return [`From the last review of iteration ${iteration}:`, ...comments.map((item) => `- ${item.id}${place(item)}: ${oneLine(item.text)}`)].join('\n');
+}
+
+// Whether the triage's Fix of the chosen comments fits a user's message (at most
+// MAX_USER_MESSAGE_CHARS UTF-16 units); the text when it does.
+export function triageFixText(iteration: number, comments: readonly TriageComment[]): { ok: true; text: string } | { ok: false; length: number } {
+  const text = formatLastReviewTriageFix(iteration, comments);
+  return text.length > MAX_USER_MESSAGE_CHARS ? { ok: false, length: text.length } : { ok: true, text };
+}
+
 // The HTTP status of this module's own refusal (the dashboard's last-review-send and -dismiss).
 export const LAST_REVIEW_STATUS: Readonly<Record<string, number>> = { review_changed: 409 };
 
@@ -203,18 +238,12 @@ async function chosen(jobs: ChoicesJobs, workspace: string, ticket: string, iter
   if (pageIds !== undefined && (page.size !== pageIds.length || ids.some((id) => !page.has(id)) || page.size !== view.comments.length || view.comments.some((item) => !page.has(item.id)))) {
     throw new FactoryError('review_changed', `The last review of ${workspace}/${ticket} at iteration ${iteration} shows other comments than the page did: reload the page.`);
   }
-  if (ids.length === 0) {
-    throw new FactoryError('invalid_content', 'Choose at least one comment.');
+  // The shared ordered-subset check (the triage's select_comments takes the same).
+  const picked = orderedSubset(view.comments.map((item) => item.id), ids);
+  if (!picked.ok) {
+    throw new FactoryError('invalid_content', picked.reason === 'empty' ? 'Choose at least one comment.' : `${picked.id ?? 'A comment'} is not a comment the page can send: it was sent, dismissed or is not of this review.`);
   }
-  const shown = new Set(view.comments.map((item) => item.id));
-  const seen = new Set<string>();
-  for (const id of ids) {
-    if (!shown.has(id) || seen.has(id)) {
-      throw new FactoryError('invalid_content', `${id} is not a comment the page can send: it was sent, dismissed or is not of this review.`);
-    }
-    seen.add(id);
-  }
-  return view.comments.filter((item) => seen.has(item.id));
+  return view.comments.filter((item) => picked.ids.includes(item.id));
 }
 
 // The ids added to the iteration's choices as sent or dismissed, at the time now, in one write.

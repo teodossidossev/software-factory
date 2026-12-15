@@ -233,6 +233,12 @@ On 2026-12-12, the user approved the Part 3 and Parts 4–5 splits and their rec
 > - **Refresh.** Refresh (the ticket page, `sf plan refresh`) uses the Task's saved source whatever the workspace's source is now; without one it is `jira_plan_missing`. It reads the issue outside every lock, on the saved site (`issue_import_refused` when the configured site differs, `issue_import_off` without the issue read), then, with those `issue_import` settings checked again, commits under the run queue's lock of the ticket, the Execution's lock and the Task write lock, over the sha256 it started from, refused while a job runs (paused aside) even when nothing changed. Equal data keeps the bytes and the History; a change rotates the revision, keeps every local byte and is recorded as edited.
 > - **Staleness and engines.** A changed Refresh is a new revision, A to B to A included, so approvals, checks and proposals bound to the old sha256 go stale. The plan check, the queued-only revision and the plan approval apply to Jira plans on both engines, manual Start and Force included; Force skips only the check. The factory's own workspace keeps approval advisory.
 
+> Amendment 2026-12-12 (SF-396) — Last-review triage
+>
+> - **Where.** A frozen binding of the `last_review_comments` category enables a triage step between delivery and commit. Without that binding the step is skipped and the job commits as before. An empty review advances to the commit.
+> - **Who.** Only the user may dismiss last-review comments or select questions and follow-ups. In human mode the job waits for the user. In propose mode the user confirms an independent recommendation. In arbiter mode the arbiter may resolve allowlisted selections, with recorded reasons and a notice to the user. Missing independent provenance leaves the request held for the user, and the user can supersede an answer.
+> - **What the arbiter selects.** The arbiter selects only verified, clear, in-scope change requests, with at most one triage Fix per job followed by fresh last review (coordinator default). The job-wide limits still apply.
+
 ## Consequences
 
 - Part 2's tickets (workflow files, overrides and snapshot, the evaluator, parallel groups and

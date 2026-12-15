@@ -173,7 +173,7 @@ test('an invalid Task or overlay refuses manual and queued Starts with invalid_c
     await writeFile(join(w.env.config, 'workflows', 'app.yaml'), 'schema_version: 1\nextends: classic\nsteps:\n  evidence: {action: clean}\n');
     await assert.rejects(w.execution.start('app', 'W-4'), {
       code: 'invalid_content',
-      message: 'classic.yaml: flow.children.7: Every route to a delivery step must run a review; one does not.\nworkflows/app.yaml: (root): Every route to a delivery step must run the evidence check; one does not.',
+      message: 'classic.yaml: flow.children.8: Every route to a delivery step must run a review; one does not.\nworkflows/app.yaml: (root): Every route to a delivery step must run the evidence check; one does not.',
     });
     await nothingOf(w, 'W-4');
   } finally {
@@ -219,9 +219,9 @@ test('with a test and an e2e command: the tests and e2e IDs and the fingerprints
     assert.deepEqual(payload.command_fingerprints, { e2e: sha('npm run e2e -- --spec "a b"'), tests: sha('npm test') });
     assert.deepEqual(payload.required_check_ids, ['e2e', 'evidence', 'tests']);
     assert.ok(stepIds(payload.workflow.flow).includes('e2e'));
-    // The four result edges, then the 36 command edges in classic.yaml's order, frozen as they are.
-    assert.deepEqual(payload.workflow.transitions!.map((transition) => transition.id), ['review_fix', 'simplify_failed', 'tests_fix', 'e2e_fix', ...STOCK_EDGES.map((edge) => edge.id)]);
-    assert.deepEqual(payload.workflow.transitions!.slice(4), STOCK_EDGES);
+    // The five result edges, then the 36 command edges in classic.yaml's order, frozen as they are.
+    assert.deepEqual(payload.workflow.transitions!.map((transition) => transition.id), ['review_fix', 'simplify_failed', 'tests_fix', 'e2e_fix', 'last_review_triage_fix', ...STOCK_EDGES.map((edge) => edge.id)]);
+    assert.deepEqual(payload.workflow.transitions!.slice(5), STOCK_EDGES);
     assert.equal(payload.template_id, 'classic');
   } finally {
     await shutdown(w);

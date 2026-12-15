@@ -63,6 +63,8 @@ import { publishHookStop } from './workflow-hook-holds.js';
 import { withJournal } from './continuation-journal.js';
 import type { LedgerEntry } from '../ledger.js';
 import { visualOutcome } from './workflow-visual.js';
+import { checkLastReviewSend } from '../last-review-choices.js';
+import { dismissedToCommit, replayTriage } from './workflow-last-review-triage.js';
 
 export const RECOVERY_INVALID = 'workflow_recovery_invalid';
 export const RECOVERY_INVALID_MESSAGE = 'Workflow recovery data is missing or invalid.';
@@ -179,14 +181,19 @@ export interface ReplayAdapters {
   replay?: ReplayContinuation;
   // A consumed decision's classic route run again: its native command, pinned, in its journal (resumeDecisions), outside the lock.
   replayClassic?: (job: Job, key: string, kind: 'accept' | 'simplify' | 'retry') => Promise<unknown>;
+  // The last review's triage carried out (workflow-last-review-triage.ts): a selection's Fix from the stop (TurnsPart.fix) and a
+  // dismissal's MR preparation resumed up to its commit (MrPart.replayPreparation), under the lock.
+  triageFix?: (job: Job, content: string, byUser: boolean) => Promise<unknown>;
+  resumePrecommit?: (job: Job) => Promise<unknown>;
 }
 
 // The steps whose recorded session the Implementer's turns resume.
 const IMPLEMENTER_SESSIONS: readonly string[] = ['implement', 'fix'];
 
-// The steps MR preparation goes on from, by their action's handler: a gate's in passing, the capture, the MR text outside mr_prep,
-// the paired screenshots (replayed by replayVisual, as the evidence check after them).
-const PASSING_HANDLERS: readonly string[] = ['last_review', 'evidence', 'dashboard_screenshots', 'mr_text', 'visual'];
+// The steps MR preparation goes on from, by their action's handler: a gate's in passing (the last review's triage among them, run
+// again where it stands), the capture, the MR text outside mr_prep, the paired screenshots (replayed by replayVisual, as the
+// evidence check after them).
+const PASSING_HANDLERS: readonly string[] = ['last_review', 'evidence', 'last_review_triage', 'dashboard_screenshots', 'mr_text', 'visual'];
 
 
 // A declared Accept's authorization lives with the adapters (src/execution/workflow-dispatch-adapters.ts).
@@ -250,6 +257,8 @@ export class WorkflowRecovery implements WorkflowSide {
     if (open === undefined || stopped?.checkpoint === undefined) {
       return;
     }
+    // A consumed triage answer a cut left before it was carried out goes first (replayTriage), before any other continuation.
+    await replayTriage(this.#ports, this.#continuations(), open, stopped.checkpoint);
     const replay = this.#adapters.replay;
     const replaying: ReplayContinuation | undefined = replay === undefined ? undefined : (job, key, request) => {
       this.#replayed = true;
@@ -336,6 +345,12 @@ export class WorkflowRecovery implements WorkflowSide {
     }
     const current = (await this.#store.jobs.read(job.workspace, job.ticket)) ?? job;
     const last = outcome.checkpoint.decisions.last;
+    if (outcome.kind === 'dispatch' && current.state === 'preparing_mr' && dismissedToCommit(workflow, outcome.checkpoint) && this.#adapters.replayPreparation !== undefined) {
+      // A dismissal's MR preparation cut off before its MR text's gate began the commit: it goes on (settled checks skipped), and
+      // that gate begins the commit's attempt; never begun here, where the classic recovery would take it for an interrupted delivery.
+      await this.#adapters.replayPreparation(current);
+      return;
+    }
     if (outcome.kind === 'dispatch' && ['working', 'awaiting_review', 'preparing_mr'].includes(current.state)) {
       // A decision applied (by its gate or by this recovery) whose next attempt was never begun: begun
       // now (a parallel group with its plan), and replayed as an attempt the runner had begun.
@@ -499,6 +514,8 @@ export class WorkflowRecovery implements WorkflowSide {
       if (kind === 'say') {
         await (await import('./workflow-guarded-retry.js')).refuseHeldHook(this.#ports, current);
       }
+      // A Say that is the last review's Send goes only while the job still waits at the Send's iteration (checkLastReviewSend), before anything is evaluated.
+      await (request.kind === 'say' ? checkLastReviewSend(this.#store.jobs, current, request.message) : undefined);
       await this.#checkUnavailableAccept(current, kind);
       const floor = floorRetryAsked(current, kind, declared && checkpoint !== undefined);
       if (!declared || checkpoint === undefined) {
@@ -568,7 +585,11 @@ export class WorkflowRecovery implements WorkflowSide {
   // What a decision's continuation goes on with: the classic going on and this side's publication.
   #continuations(): DecisionContinuations {
     const goOn = this.#adapters.goOn ?? (() => Promise.reject(new FactoryError('invalid_state', 'The classic going on after a decision is not available here.')));
-    return { goOn, publish: (current: Job, workflow: EffectiveWorkflow, id: string, decision: WorkflowDecision) => this.publish(current, workflow, id, decision) };
+    const { triageFix, resumePrecommit } = this.#adapters;
+    return {
+      goOn, publish: (current: Job, workflow: EffectiveWorkflow, id: string, decision: WorkflowDecision) => this.publish(current, workflow, id, decision),
+      ...(triageFix !== undefined ? { triageFix } : {}), ...(resumePrecommit !== undefined ? { resumePrecommit } : {}),
+    };
   }
 
   // RunnerWork.finalize's step (src/execution/continuation-effects.ts's finalizeJournals), under the lock; invalid data finalizes nothing.

@@ -434,7 +434,7 @@ export class VisualStep {
       if (published !== undefined) {
         await this.#store.jobs.appendEvent(name, ticket, { ts: now(), iteration, type: 'visual_capture', attempt: attempt.id, status: published.status, cases: published.cases, different: published.different });
       }
-      const gated = await this.#ports.settings.steps?.gate(current, 'visual', outcome, { expect: ['commit'], ...(published !== undefined ? { note: { results: [resultFile(iteration, attempt.id)] } } : {}) });
+      const gated = await this.#ports.settings.steps?.gate(current, 'visual', outcome, { expect: ['last_review_triage', 'commit'], ...(published !== undefined ? { note: { results: [resultFile(iteration, attempt.id)] } } : {}) });
       if (gated?.go === true) {
         await next(gated.job, gated);
       }

@@ -291,3 +291,27 @@ test('LR3-7: Send and Dismiss are refused (review_changed) and write nothing unl
   assert.ok(both[1].status === 'rejected' && both[1].reason instanceof FactoryError && both[1].reason.code === 'invalid_content');
   assert.deepEqual(JSON.parse(await readFile(choicesOf(2), 'utf8')).dismissed.map((item: { id: string }) => item.id), ['C2']);
 });
+
+test('LR3-8: while a workflow decision request holds the job (decision_requested, whatever its category) no last review is shown, so Send and Dismiss are refused; it shows again once answered, the classic Send keeping the record\'s order', async () => {
+  const { jobs, read } = await world('lr-held', 'L-8');
+  await jobs.writeLastReview('app', 'L-8', 3, success());
+  await jobs.write({ ...(await read()), error: { code: 'decision_requested', message: 'Waiting for a decision: sf decision list app L-8' } });
+  assert.equal(await shownLastReview(jobs, await read()), null);
+  assert.equal(lastReviewCount(await shownLastReview(jobs, await read())), null);
+  const said: string[] = [];
+  await refusedWith(sendShownComments(jobs, 'app', 'L-8', 3, { ids: ['C1'], shownIds: ['C1', 'C2', 'C3'] }, read, async (message) => said.push(message)), 'review_changed');
+  await refusedWith(dismissShownComments(jobs, 'app', 'L-8', 3, ['C2'], read), 'review_changed');
+  assert.equal(said.length, 0);
+  // The pending count still names them (the board's), and the review shows again once the request is answered.
+  assert.equal(await pendingReviewComments(jobs, await read()), 3);
+  await jobs.write({ ...(await read()), error: { code: 'last_review_comments', message: 'Choose.' } });
+  assert.deepEqual((await shownLastReview(jobs, await read()))?.comments.map((item) => item.id), ['C1', 'C2', 'C3']);
+  await sendShownComments(jobs, 'app', 'L-8', 3, { ids: ['C3', 'C1'], shownIds: ['C1', 'C2', 'C3'] }, read, async (message) => said.push(message));
+  assert.deepEqual(said, [lastReviewMessage(3, [C1, C3])]);
+  // An id given twice or not shown: invalid_content, as before.
+  await jobs.writeLastReview('app', 'L-8', 3, success());
+  await rm(join(jobs.iterationDir('app', 'L-8', 3), CHOICES_FILE));
+  await refusedWith(sendShownComments(jobs, 'app', 'L-8', 3, { ids: ['C1', 'C1'], shownIds: ['C1', 'C2', 'C3'] }, read, async () => undefined), 'invalid_content');
+  await refusedWith(dismissShownComments(jobs, 'app', 'L-8', 3, ['C1', 'C1'], read), 'invalid_content');
+  await refusedWith(dismissShownComments(jobs, 'app', 'L-8', 3, ['C9'], read), 'invalid_content');
+});

@@ -195,6 +195,13 @@ test('the schema: hooks registered by ID, each with its script, digest and a lim
   (alias.bindings as { actions: Record<string, unknown> }).actions.ship = { executor: 'builtin', handler: 'commit' };
   (alias.flow as { children: Array<Record<string, unknown>> }).children[2] = { id: 'commit', executor: 'builtin', action: 'ship', hooks: { before: ['lint'] } };
   assert.deepEqual(build(alias), ['flow.children.2.hooks: The builtin commit, handover and push take no hooks.']);
+  // The last review's triage, whose answer completes it with the decision (its after hooks would never run), through an alias too.
+  for (const field of [{ before: ['lint'] }, { after: ['lint'] }]) {
+    const triage = template(null);
+    (triage.bindings as { actions: Record<string, unknown> }).actions.sort = { executor: 'builtin', handler: 'last_review_triage' };
+    (triage.flow as { children: Array<Record<string, unknown>> }).children[2] = { id: 'last_review_triage', executor: 'builtin', action: 'sort', hooks: field };
+    assert.deepEqual(build(triage), ['flow.children.2.hooks: The builtin last_review_triage takes no hooks: its decision completes it.']);
+  }
   // A human step.
   const human = template(null);
   (human.bindings as { executors: Record<string, unknown>; actions: Record<string, unknown> }).executors.you = { kind: 'human', handler: 'review_stop' };

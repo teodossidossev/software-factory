@@ -417,9 +417,14 @@ export function checkWorkflow(workflow: Template, registered?: ReadonlySet<strin
 // The builtin handlers no hook runs on: the delivery steps (their effects are classic's).
 export const HOOKLESS_BUILTINS: readonly string[] = ['commit', 'handover', 'push'];
 
+// The builtin handler no hook runs on because a decision completes it: the last review's triage, whose
+// answer settles the step with the request's consumption (src/execution/workflow-last-review-triage.ts).
+export const DECIDED_BUILTINS: readonly string[] = ['last_review_triage'];
+
 // The problems of the steps' hooks: every reference a registered hook (bindings.hooks); no hooks on a
-// human step, nor on a builtin commit, hand-over or push (the step's action alias resolved through
-// bindings.actions to its handler, and that action's executor through bindings.executors to a builtin).
+// human step, nor on a builtin commit, hand-over or push, nor on the last review's triage (the step's
+// action alias resolved through bindings.actions to its handler, and that action's executor through
+// bindings.executors to a builtin).
 export function hookProblems(workflow: Template): Problem[] {
   const hooks = workflow.bindings.hooks ?? {};
   const executors = workflow.bindings.executors ?? {};
@@ -448,6 +453,8 @@ export function hookProblems(workflow: Template): Problem[] {
       problems.push({ path: [...path, 'hooks'], message: 'A human step takes no hooks.', alternatives: [[...path, 'executor']] });
     } else if ((executor?.kind === 'builtin' || bound?.kind === 'builtin') && action !== undefined && HOOKLESS_BUILTINS.includes(action.handler)) {
       problems.push({ path: [...path, 'hooks'], message: 'The builtin commit, handover and push take no hooks.', alternatives: [[...path, 'action']] });
+    } else if ((executor?.kind === 'builtin' || bound?.kind === 'builtin') && action !== undefined && DECIDED_BUILTINS.includes(action.handler)) {
+      problems.push({ path: [...path, 'hooks'], message: 'The builtin last_review_triage takes no hooks: its decision completes it.', alternatives: [[...path, 'action']] });
     }
   };
   visit(workflow.flow, ['flow']);

@@ -34,6 +34,7 @@ function recording(clean: CleanOutcome = { kind: 'stop', workspace: {} as Worksp
     commit: async (_job, input) => (calls.push(`commit ${input.cwd}`), { kind: 'ready' } as never),
     handover: async (_job, workspace) => (calls.push(`handover ${workspace.name}`), { ok: true }),
     push: async (_job, request) => (calls.push(`push ${request.kind}`), { ok: true } as never),
+    last_review_triage: async (_job, iteration) => (calls.push(`last_review_triage ${iteration}`), { missing: 'none read' }),
   };
   return { bindings, calls };
 }
@@ -47,10 +48,11 @@ const INPUTS: Record<string, unknown> = {
   evidence: { checks: [] },
   commit: { input: { cwd: '/wt', baseCommit: 'b'.repeat(40), targetCommit: 't'.repeat(40), mrText: 'feat: x', onlyOwn: false } },
   handover: { content: { title: 'x' }, attempt: ATTEMPT },
+  last_review_triage: { iteration: 2 },
 };
 
 test('every builtin binding of the classic workflow resolves to its registered handler; an agent\'s, a command\'s or an unknown alias does not', () => {
-  for (const handler of ['clean', 'evidence', 'commit', 'handover']) {
+  for (const handler of ['clean', 'evidence', 'commit', 'handover', 'last_review_triage']) {
     assert.equal(resolveBuiltin(CLASSIC, handler), handler, handler);
   }
   assert.equal(resolveBuiltin(CLASSIC, 'dashboard_screenshots'), undefined, 'a builtin this module does not register');

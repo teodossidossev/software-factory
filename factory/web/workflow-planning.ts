@@ -1,4 +1,4 @@
-// workflow-planning.js, the dashboard's script right after goals.js (DASHBOARD_SCRIPTS in
+// workflow-planning.js, the dashboard's script right after workflow-stops.js (DASHBOARD_SCRIPTS in
 // src/dashboard.ts), built from web/workflow-planning.ts into dist/web/: the Workflow page's rail,
 // drawn by workflow-view.js for the selection read and for the editor's validated preview alike.
 // One vertical rail from the request to the hand-over: the template's planning stages (the
@@ -7,26 +7,25 @@
 // a card per child side by side, with "Both must pass" or "All must pass" (its classic words only
 // when its children are the ones they describe, wpGroupWords): a step's card with its actor's tag and
 // when it runs (by the rows' rules), a branch's card (a group inside it) with its own parts inside,
-// numbered in their order when they run one after the other. Each row: its plain name
-// (the classic names, timings and purposes keyed by node ID in WP_COPY; an unknown or inserted step's
-// ID humanized, its condition or "In sequence", "Runs the configured action."), who acts as small
-// tags in the actor tokens (wpStepActor: the effective bindings' kinds and handlers, Implement and
-// Fix the Implementer's), at most one short settings line (wpLine), a dot in its first actor's
-// colour (a ring for the user's own step, a dashed ring for an optional one) and a disabled step
-// marked. Every declared route (the job's transitions, a planning stage's loop) is a dashed bracket
-// in the left gutter with an arrowhead into the row it goes to, on a lane of its own where spans
-// overlap, a compact loop where it starts and ends on one row (on a lane of its own too, beside any
-// other loop or bracket at that row); routes with the same rows, direction
-// and resolved cap share one bracket. A route's label sits in the row it leaves: "Go to <row>",
-// "Back to <row>" or "Repeat <node>" for a node's loop onto itself, with "up to N rounds" ("each"
-// when shared) or "no round limit" for an uncapped return. A flattened group's route leaves from its
-// last row and enters its first; a card's is its group's row's. A route between two nodes of one
-// parallel row draws no bracket: its words ("Go to" or "Back to" the node it goes to, by its
-// declared direction) sit in the card it leaves (wpRouteOf). Step IDs show only behind Show step IDs.
-// Settings and their sources are in the inspector. A disabled revision loop reads off even when
-// the workspace has a cap. Every string of the answer is set as text. A classic script, loaded in order with defer,
-// sharing the page's globals with the others. This file has no import or export on purpose: the
-// compiler keeps it a script, so its top-level names stay the page's globals.
+// numbered in their order when they run one after the other. Fix sits under Implement as its sub-step
+// where the two pair up without doubt on one executor and Fix comes right after that Implement
+// (wpFixPairs); else it keeps
+// a row of its own. Each row: its plain name (the classic names, timings and purposes keyed by node
+// ID in WP_COPY; an unknown or inserted step's ID humanized, its condition or "In sequence", "Runs
+// the configured action."), who acts as small tags in the actor tokens (wpStepActor: the effective
+// bindings' kinds and handlers, Implement and Fix the Implementer's), at most one short settings
+// line (wpLine), a dot in its first actor's colour (a ring for the user's own step, a dashed ring for
+// an optional one) and a disabled step marked. A route is a dashed bracket in the left gutter with an
+// arrowhead into the row it goes to, on a lane of its own where spans overlap, a compact loop where
+// it starts and ends on one row (on a lane of its own too, beside any other loop or bracket at that
+// row), its words in the row it leaves: a planning stage's loop ("Back to <row>"), and the job's
+// automatic returns (workflow-stops.js, which also words each job row's stop line). A flattened
+// group's route leaves from its last row and enters its first; a card's is its group's row's. Step
+// IDs show only behind Show step IDs. Settings and their sources are in the inspector. A disabled
+// revision loop reads off even when the workspace has a cap. Every string of the answer is set as
+// text. A classic script, loaded in order with defer, sharing the page's globals with the others.
+// This file has no import or export on purpose: the compiler keeps it a script, so its top-level
+// names stay the page's globals.
 'use strict';
 
 // The rail's state while the dashboard is open: whether the step IDs show and the actor whose rows
@@ -50,25 +49,38 @@ const WP_ACTOR_ORDER: readonly WpToken[] = ['you', 'chatgpt', 'claude', 'impl', 
 
 // The classic words of a node, by its ID: its name, when it runs, what it does and, for a parallel
 // group, its join in words and the children (their IDs, in order) those words describe; with other
-// children the group's words describe what it holds instead (wpGroupWords). The planning's stages
-// keep the template's own words.
-type WpCopy = { name: string; when: string; does: string; join?: string; children?: readonly string[] };
+// children the group's words describe what it holds instead (wpGroupWords). stops: the stop line's
+// words of a template step or a group, answers: the answers it names beyond its command edges'
+// (wpStopLine). The planning's stages keep the template's own words.
+type WpCopy = { name: string; when: string; does: string; join?: string; children?: readonly string[]; stops?: string; answers?: readonly ('retry' | 'say')[] };
 const WP_COPY: Readonly<Record<string, WpCopy>> = {
-  implement: { name: 'Implement', when: '', does: 'The Implementer writes the change and its tests in the job\'s own worktree.' },
-  fix: { name: 'Fix', when: 'when a review or a check found something', does: 'The Implementer fixes what the reviews and checks found.' },
-  review_round: { name: 'Reviews', when: '', does: 'Two vendors review the same change at once.', join: 'Both must pass.', children: ['claude_review', 'codex_gate'] },
+  implement: { name: 'Implement', when: '', does: 'The Implementer writes the change and its tests in the job\'s own worktree.', stops: 'Stops for you only when the Implementer asks you something.' },
+  fix: { name: 'Fix', when: 'when a review or a check found something', does: 'When a review or a check finds something, the Implementer fixes it in a new round. Then the reviews run again.' },
+  review_round: {
+    name: 'Reviews', when: '', does: 'Two vendors review the same change at once.', join: 'Both must pass.', children: ['claude_review', 'codex_gate'],
+    stops: 'Stops for you only when the reviews cannot settle.',
+  },
   claude_review: { name: 'Claude review', when: '', does: 'Spec and the repository\'s standards.' },
   codex_gate: { name: 'Codex gate', when: '', does: 'An independent check by the other vendor.' },
   review_stop: { name: 'Review stop', when: 'only when review is off', does: 'The job waits for you: you read the change yourself and mark it Clean.' },
   clean: { name: 'Clean', when: '', does: 'The change is declared finished, and the preparation of the merge request starts.' },
-  simplify: { name: 'Simplify', when: 'when it finds something worth it', does: 'Claude suggests simplifications. Applied ones are reviewed like any change; skipped ones are listed.' },
-  mr_prep: { name: 'Tests, end-to-end and the merge request text', when: '', does: 'Three things at once on the finished change.', join: 'All must pass.', children: ['tests', 'e2e', 'mr_text'] },
+  simplify: {
+    name: 'Simplify', when: 'when it finds something worth it', does: 'Claude suggests simplifications. Applied ones are reviewed like any change; skipped ones are listed.',
+    stops: 'Stops for you with its suggestions.',
+  },
+  mr_prep: {
+    name: 'Tests, end-to-end and the merge request text', when: '', does: 'Three things at once on the finished change.', join: 'All must pass.', children: ['tests', 'e2e', 'mr_text'],
+    stops: 'Stops for you when a failure is left after those rounds, or a check cannot run.',
+  },
   tests: { name: 'Tests', when: '', does: 'The workspace\'s test command.' },
   e2e: { name: 'End-to-end', when: '', does: 'Specs of the changed area, where the workspace has them.' },
   dashboard_screenshots: { name: 'Dashboard screenshots', when: 'for changes to the factory\'s dashboard', does: 'Captures the affected dashboard pages in light and dark for the Stream and last review.' },
   mr_text: { name: 'Merge request text', when: '', does: 'Written from the Task and the change.' },
   last_review: { name: 'Last review', when: 'when the workspace has a last review skill', does: 'Claude reviews the finished change once more with the workspace\'s last review skill.' },
-  evidence: { name: 'Evidence check', when: '', does: 'Verifies the evidence the Task requires.' },
+  evidence: {
+    name: 'Evidence check', when: '', does: 'Before the commit, each required check needs readable proof of a pass on this change or of a failure you explicitly accepted.',
+    stops: 'Stops for you when a required check is unmet or has no readable proof.', answers: ['retry', 'say'],
+  },
   commit: { name: 'Commit', when: '', does: 'Prepares the commit.' },
   handover: { name: 'Hand-over', when: 'when due', does: 'Delivers the change to your checkout.' },
 };
@@ -297,11 +309,9 @@ const wpCardOf = (step: WorkflowViewStep): WpCard => ({ key: step.id, step, ...w
 // The cards of parts, in their order.
 const wpPartCards = (parts: readonly WpPart[]): WpCard[] => parts.flatMap((part) => ('card' in part ? [part.card] : wpPartCards(part.parts)));
 
-// A sub-step of a planning row.
-interface WpSub {
-  key: string;
-  stage: WorkflowViewPlanningStage;
-}
+// A sub-step of a row: a planning stage, or the job's Fix under Implement.
+type WpSub = { key: string; stage: WorkflowViewPlanningStage } | { key: string; step: WorkflowViewStep };
+const wpSubActors = (sub: WpSub): WpActor[] => ('stage' in sub ? wpStageActors(sub.stage) : [wpStepActor(sub.step)]);
 
 // A row of the rail. key: the selection's key of what the name selects (a planning stage's
 // "plan:<id>", a job step's ID; null for a parallel row, whose cards are selected instead); parts:
@@ -388,15 +398,55 @@ function wpGroupWords(group: WorkflowViewGroup, tree: WpTree, parts: readonly Wp
 // The rows a node's routes enter and leave by: its first and last row.
 type WpAnchor = { enter: number; leave: number };
 
-// The job's rows in the flow's order, and each node's anchor: a step its row; a sequential group
-// flattened, from its first row to its last; a parallel group one row of cards, its every node
-// anchored on it.
+// The steps Fix may fold under, keyed by Fix's ID: per executor, the one standalone step (in no
+// parallel group) whose action's handler is implement and the one whose handler is fix; an executor
+// with no such pair, or with a second Implement or Fix, pairs nothing.
+function wpFixPairs(shown: WfShown): Map<string, string> {
+  const byId = new Map(shown.nodes.map((node) => [node.id, node]));
+  const standalone = (step: WorkflowViewStep): boolean => {
+    const seen = new Set<string>();
+    for (let at = byId.get(step.parent); at !== undefined && !seen.has(at.id); at = at.parent === null ? undefined : byId.get(at.parent)) {
+      seen.add(at.id);
+      if (at.type === 'group' && at.kind === 'parallel') {
+        return false;
+      }
+    }
+    return true;
+  };
+  const byExecutor = new Map<string, { implement: WorkflowViewStep[]; fix: WorkflowViewStep[] }>();
+  for (const node of shown.nodes) {
+    if (node.type === 'step' && (node.action_handler === 'implement' || node.action_handler === 'fix') && standalone(node)) {
+      const found = byExecutor.get(node.executor) ?? { implement: [], fix: [] };
+      found[node.action_handler].push(node);
+      byExecutor.set(node.executor, found);
+    }
+  }
+  const pairs = new Map<string, string>();
+  for (const { implement, fix } of byExecutor.values()) {
+    if (implement.length === 1 && fix.length === 1) {
+      pairs.set(fix[0]!.id, implement[0]!.id);
+    }
+  }
+  return pairs;
+}
+
+// The job's rows in the flow's order, and each node's anchor: a step its row; Fix, right after
+// its paired Implement's row (wpFixPairs), a sub-step of that row, anchored on it; a sequential
+// group flattened, from its first child's entering row to its last child's leaving row (a folded
+// Fix's included); a parallel group one row of cards, its every node anchored on it.
 function wpJobRows(shown: WfShown): { rows: WpRow[]; anchors: Map<string, WpAnchor> } {
   const rows: WpRow[] = [];
   const anchors = new Map<string, WpAnchor>();
+  const pairs = wpFixPairs(shown);
   const visit = (tree: WpTree): void => {
     const node = tree.node;
     if (node.type === 'step') {
+      const last = rows.at(-1);
+      if (last !== undefined && last.key !== null && pairs.get(node.id) === last.key) {
+        anchors.set(node.id, { enter: rows.length - 1, leave: rows.length - 1 });
+        last.subs.push({ key: node.id, step: node });
+        return;
+      }
       const words = wpStepWords(node);
       const actor = wpStepActor(node);
       anchors.set(node.id, { enter: rows.length, leave: rows.length });
@@ -423,10 +473,10 @@ function wpJobRows(shown: WfShown): { rows: WpRow[]; anchors: Map<string, WpAnch
       });
       return;
     }
-    const first = rows.length;
     tree.children.forEach(visit);
-    if (rows.length > first) {
-      anchors.set(node.id, { enter: first, leave: rows.length - 1 });
+    const inner = tree.children.flatMap((child) => anchors.get(child.node.id) ?? []);
+    if (inner.length > 0) {
+      anchors.set(node.id, { enter: inner[0]!.enter, leave: inner.at(-1)!.leave });
     }
   };
   const root = wpTree(shown.nodes);
@@ -447,18 +497,6 @@ interface WpBracket {
   lane: number;
 }
 
-// A route's words: "Go to" forward, "Back to" for a return, "Repeat" for a node's loop onto itself;
-// then its cap: "up to N rounds" ("each" for a cap several routes share), "no round limit" for an
-// uncapped return or loop, nothing for an uncapped forward route.
-type WpRouteKind = 'go' | 'back' | 'repeat';
-function wpRouteText(kind: WpRouteKind, target: string, cap: number | null, shared: boolean): string {
-  const head = `${kind === 'go' ? 'Go to' : kind === 'back' ? 'Back to' : 'Repeat'} ${target}`;
-  if (cap !== null) {
-    return `${head}, up to ${cap} round${cap === 1 ? '' : 's'}${shared ? ' each' : ''}`;
-  }
-  return kind === 'go' ? head : `${head}, no round limit`;
-}
-
 // A node's name on the page: a step's words; a group's row's name where it has a row of its own (a
 // parallel group, wpGroupWords), else its classic name or its ID humanized.
 function wpNodeName(shown: WfShown, id: string, rows: readonly WpRow[] = []): string {
@@ -469,30 +507,6 @@ function wpNodeName(shown: WfShown, id: string, rows: readonly WpRow[] = []): st
   const row = rows.find((item) => item.key === null && item.id === id);
   return row?.name ?? (Object.hasOwn(WP_COPY, id) ? WP_COPY[id]!.name : wpHuman(id));
 }
-
-// A transition placed: the row it leaves and the row it enters, and its words. A node's loop onto
-// itself repeats that node; a route between two nodes of one row (a parallel group's: both share its
-// row) is inner, its words following the declared direction and naming the node it goes to; any
-// other goes by the rows, naming the row it enters. undefined when a node has no row.
-function wpRouteOf(shown: WfShown, rows: readonly WpRow[], anchors: ReadonlyMap<string, WpAnchor>, edge: WorkflowViewTransition, shared = false):
-  { from: number; to: number; inner: boolean; label: string } | undefined {
-  const from = anchors.get(edge.from)?.leave;
-  const to = anchors.get(edge.to)?.enter;
-  if (from === undefined || to === undefined) {
-    return undefined;
-  }
-  if (edge.from === edge.to) {
-    return { from, to, inner: false, label: wpRouteText('repeat', wpNodeName(shown, edge.to, rows), edge.resolved_cap, shared) };
-  }
-  if (from === to) {
-    return { from, to, inner: true, label: wpRouteText(edge.direction === 'backward' ? 'back' : 'go', wpNodeName(shown, edge.to, rows), edge.resolved_cap, shared) };
-  }
-  return { from, to, inner: false, label: wpRouteText(to < from ? 'back' : 'go', rows[to]!.name, edge.resolved_cap, shared) };
-}
-
-// A route inside a row: its words beside the node it leaves, the routes it stands for, whether it
-// goes forward, and the token of the node it goes to.
-type WpInner = { ids: string[]; label: string; forward: boolean; token: WpToken };
 
 // Lanes for the brackets: the shortest span nearest the rail (a loop on one row first), each on the
 // innermost lane no other bracket of an overlapping span holds, so two loops on one row, or a loop
@@ -514,42 +528,10 @@ function wpLanes(brackets: WpBracket[]): number {
   return placed.length === 0 ? 0 : Math.max(...placed.map((bracket) => bracket.lane)) + 1;
 }
 
-// The job's routes: each transition a bracket from its source's leaving row to its destination's
-// entering row, those with the same rows, direction and resolved cap (and, for a loop, the same node)
-// sharing one; a route inside a row (wpRouteOf) no bracket but its words beside the node it leaves,
-// by that node's ID, shared alike. A route whose node has no row (an empty group) is not drawn.
-function wpJobRoutes(shown: WfShown, rows: readonly WpRow[], anchors: ReadonlyMap<string, WpAnchor>): { brackets: WpBracket[]; inner: Map<string, WpInner[]> } {
-  const shared = new Map<string, { edge: WorkflowViewTransition; ids: string[]; inner: boolean }>();
-  for (const edge of shown.transitions) {
-    const route = wpRouteOf(shown, rows, anchors, edge);
-    if (route === undefined) {
-      continue;
-    }
-    const key = route.inner ? `inner|${edge.from}|${edge.to}|${edge.direction}|${edge.resolved_cap ?? ''}`
-      : `${route.from}|${route.to}|${edge.direction}|${edge.resolved_cap ?? ''}|${edge.from === edge.to ? edge.to : ''}`;
-    const entry = shared.get(key) ?? { edge, ids: [], inner: route.inner };
-    entry.ids.push(edge.id);
-    shared.set(key, entry);
-  }
-  const brackets: WpBracket[] = [];
-  const inner = new Map<string, WpInner[]>();
-  for (const { edge, ids, inner: within } of shared.values()) {
-    const route = wpRouteOf(shown, rows, anchors, edge, ids.length > 1)!;
-    if (within) {
-      const target = shown.nodes.find((node) => node.id === edge.to);
-      const token = target?.type === 'step' ? wpStepActor(target).token : 'other';
-      inner.set(edge.from, [...(inner.get(edge.from) ?? []), { ids, label: route.label, forward: edge.direction !== 'backward', token }]);
-    } else {
-      brackets.push({ from: route.from, to: route.to, ids, label: route.label, token: rows[route.to]!.actors[0]?.token ?? 'other', lane: 0 });
-    }
-  }
-  return { brackets, inner };
-}
-
 // The planning's brackets: each stage's loop back to the stage it names, up to the workspace's
 // rounds ("off in this workspace" without them).
 function wpPlanningBrackets(planning: WorkflowViewPlanning, rows: readonly WpRow[]): WpBracket[] {
-  const at = (id: string): number => rows.findIndex((row) => row.id === id || row.subs.some((sub) => sub.stage.id === id));
+  const at = (id: string): number => rows.findIndex((row) => row.id === id || row.subs.some((sub) => 'stage' in sub && sub.stage.id === id));
   return planning.stages.flatMap((stage): WpBracket[] => {
     const from = at(stage.id);
     const to = stage.loop === null ? -1 : at(stage.loop.to);
@@ -625,12 +607,12 @@ function wpPieces(index: number, brackets: readonly WpBracket[]): HTMLElement[] 
   });
 }
 
-// The routes inside a row, by the ID of the node each leaves (wpJobRoutes).
+// The returns inside a row, by the ID of the node each leaves (wpJobRoutes).
 type WpInnerMap = ReadonlyMap<string, readonly WpInner[]>;
 
-// The words of the routes inside a row that leave a node, beside it.
+// The words of the returns inside a row that leave a node, beside it.
 const wpInnerLabels = (id: string, inner: WpInnerMap): HTMLElement[] => (inner.get(id) ?? []).map((route) => {
-  const label = el('div', `wp-looplabel wp-inner wp-a-${route.token}`, `${route.forward ? '→' : '↺'} ${route.label}`);
+  const label = el('div', `wp-looplabel wp-inner wp-a-${route.token}`, `↺ ${route.label}`);
   label.dataset.wfroute = route.ids.join(' ');
   return label;
 });
@@ -686,13 +668,14 @@ function wpPartBox(part: WpPart, onSelect: (key: string) => void, inner: WpInner
 // A row on the rail: its brackets' pieces, its dot, its name (selecting it, or a heading for a
 // parallel row), its ID, its actors' tags and when it runs; what it does, its settings line, its
 // cards with their join, the labels of the routes it leaves (a parallel row's own routes to its
-// nodes too) and its sub-steps, each with its actors' tags. The highlight of an actor ("Who does
-// what", data-actors) never dims a row that holds one of its sub-steps: such a row's own dot, title,
-// purpose and settings line dim on their own, and each sub-step by its own actors.
-function wpRowOf(row: WpRow, index: number, brackets: readonly WpBracket[], inner: WpInnerMap, onSelect: (key: string) => void): HTMLElement {
+// nodes too), its sub-steps (a planning stage's with its actors' tags; Fix with no tag, Implement's
+// covering it, its timing left to its details) and its stop line. The highlight of an actor ("Who
+// does what", data-actors) never dims a row that holds one of its sub-steps: such a row's own dot,
+// title, purpose and settings line dim on their own, and each sub-step by its own actors.
+function wpRowOf(row: WpRow, index: number, brackets: readonly WpBracket[], inner: WpInnerMap, onSelect: (key: string) => void, stops: string | null): HTMLElement {
   const item = el('li', `wp-stage${row.disabled ? ' wp-off' : ''}`);
   item.dataset.wfrow = row.id;
-  item.dataset.actors = wpTokens(wpDistinct([...row.actors, ...row.subs.flatMap((sub) => wpStageActors(sub.stage))]));
+  item.dataset.actors = wpTokens(wpDistinct([...row.actors, ...row.subs.flatMap(wpSubActors)]));
   const own = (node: HTMLElement): HTMLElement => {
     if (row.subs.length > 0) {
       node.dataset.actors = wpTokens(row.actors);
@@ -731,35 +714,43 @@ function wpRowOf(row: WpRow, index: number, brackets: readonly WpBracket[], inne
   }
   if (row.subs.length > 0) {
     const subs = el('ol', 'wp-subs');
-    for (const { key, stage } of row.subs) {
-      const sub = el('li', 'wp-sub');
-      sub.dataset.wfrow = stage.id;
-      const actors = wpStageActors(stage);
+    for (const entry of row.subs) {
+      const actors = wpSubActors(entry);
+      const step = 'step' in entry ? entry.step : null;
+      const words = 'stage' in entry ? { name: entry.stage.label, does: entry.stage.does } : wpStepWords(entry.step);
+      const id = 'stage' in entry ? entry.stage.id : entry.step.id;
+      const sub = el('li', `wp-sub${step !== null && !step.enabled ? ' wp-off' : ''}`);
+      sub.dataset.wfrow = id;
       sub.dataset.actors = wpTokens(actors);
       const head = el('div', 'wp-title');
-      head.append(wpPick(key, stage.label, 'wp-name', onSelect), wpId(stage.id));
-      for (const actor of actors) {
-        head.append(el('span', `wp-tag wp-a-${actor.token}`, actor.name));
+      head.append(wpPick(entry.key, words.name, 'wp-name', onSelect), wpId(id));
+      if ('stage' in entry) {
+        head.append(...actors.map((actor) => el('span', `wp-tag wp-a-${actor.token}`, actor.name)), el('span', 'wp-when', entry.stage.when));
+      } else if (!entry.step.enabled) {
+        head.append(el('span', 'wp-offtag', 'off in this workspace'));
       }
-      head.append(el('span', 'wp-when', stage.when));
-      sub.append(wpDot(actors, stage.optional ? 'optional' : stage.user ? 'ring' : 'fill', true), head, el('p', 'wp-does', stage.does));
+      const shape = 'stage' in entry ? (entry.stage.optional ? 'optional' : entry.stage.user ? 'ring' : 'fill') : 'fill';
+      sub.append(wpDot(actors, shape, true), head, el('p', 'wp-does', words.does), ...(step === null ? [] : wpInnerLabels(step.id, inner)));
       subs.append(sub);
     }
     item.append(subs);
   }
+  if (stops !== null) {
+    item.append(wpStopLineOf(stops));
+  }
   return item;
 }
 
-// A band of the rail: its heading and note, then its rows with their brackets and the routes inside
-// them, the gutter as wide as its lanes need.
-function wpBand(label: string, note: string, rows: readonly WpRow[], brackets: WpBracket[], onSelect: (key: string) => void, inner: WpInnerMap = new Map()): HTMLElement {
+// A band of the rail: its heading and note, then its rows with their brackets, the routes inside
+// them and their stop lines, the gutter as wide as its lanes need.
+function wpBand(label: string, note: string, rows: readonly WpRow[], brackets: WpBracket[], onSelect: (key: string) => void, inner: WpInnerMap = new Map(), stops: readonly (string | null)[] = []): HTMLElement {
   const band = el('section', 'wp-band');
   band.setAttribute('aria-label', label);
   const head = el('div', 'wp-head');
   head.append(el('h3', '', label), el('span', 'wp-note', note));
   band.style.setProperty('--lanes', String(wpLanes(brackets)));
   const list = el('ol', 'wp-rail');
-  rows.forEach((row, index) => list.append(wpRowOf(row, index, brackets, inner, onSelect)));
+  rows.forEach((row, index) => list.append(wpRowOf(row, index, brackets, inner, onSelect, stops[index] ?? null)));
   band.append(head, list);
   return band;
 }
@@ -784,13 +775,14 @@ function wpRail(shown: WfShown, onSelect: (key: string) => void): HTMLElement {
   }
   const { rows, anchors } = wpJobRows(shown);
   const { brackets, inner } = wpJobRoutes(shown, rows, anchors);
-  rail.append(wpBand('The job', 'after Start, on a branch of its own', rows, brackets, onSelect, inner));
+  const stops = rows.map((_, index) => wpStopLine(shown, rows, anchors, index));
+  rail.append(wpBand('The job', 'after Start, on a branch of its own', rows, brackets, onSelect, inner, stops));
   return rail;
 }
 
 // The actors of a workflow's rows, in WP_ACTOR_ORDER, for the "Who does what" chips.
 function wpActorsOf(shown: WfShown): WpActor[] {
   const rows = [...(shown.planning === null ? [] : wpPlanningRows(shown.planning)), ...wpJobRows(shown).rows];
-  const actors = wpDistinct(rows.flatMap((row) => [...row.actors, ...row.cards.map((card) => card.actor), ...row.subs.flatMap((sub) => wpStageActors(sub.stage))]));
+  const actors = wpDistinct(rows.flatMap((row) => [...row.actors, ...row.cards.map((card) => card.actor), ...row.subs.flatMap(wpSubActors)]));
   return actors.sort((a, b) => WP_ACTOR_ORDER.indexOf(a.token) - WP_ACTOR_ORDER.indexOf(b.token));
 }

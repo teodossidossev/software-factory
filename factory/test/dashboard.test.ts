@@ -30,7 +30,7 @@ import { attachCommandResult, recordCommandRun } from '../src/execution/test-res
 import { commandProved } from '../src/execution/auto-land-evidence.js';
 import type { Workspace } from '../src/registry.js';
 import { OutputTail } from '../src/result-evidence.js';
-import { NOT_SHOWN, readWorkflowView } from '../src/dashboard-workflow.js';
+import { NOT_SHOWN, projectWorkflowView, readWorkflowView } from '../src/dashboard-workflow.js';
 import { markerPath } from '../src/update.js';
 import { ACCEPTANCE_FILE, READY_FILE } from '../src/ready-to-test.js';
 import { type EventRecord, type Job, JobStore } from '../src/jobs.js';
@@ -47,7 +47,8 @@ import type { PlannerSession } from '../src/planner-session.js';
 import { type Config, loadConfig, loadEnvFile } from '../src/config.js';
 import type { HealthCheck } from '../src/health.js';
 import { STOCK_EDGES } from '../src/workflow-graph.js';
-import { buildWorkflow } from '../src/workflow.js';
+import { buildWorkflow, loadWorkflow } from '../src/workflow.js';
+import type { Predicate } from '../src/workflow-schema.js';
 import { tryLock } from '../src/pid-lock.js';
 import { followJobs, lockPath } from '../src/runner.js';
 import { WorkflowCheckpointStore } from '../src/workflow-checkpoint.js';
@@ -141,8 +142,9 @@ test('dashboard: token, static files with the security headers, 404 and 405 with
     // SF-415: the plan source, planning-source.js, right after planner.js; SF-429: the Settings page,
     // settings.js, after skills.js and before health.js; SF-432: the Merge requests page goes,
     // mr-row.js and review-page.js with it; the push approval, push-approval.js, right after job-delivery.js; SF-440: the Digest's cards and
-    // footer, digest-cards.js, right after digest-brief.js).
-    assert.deepEqual([...DASHBOARD_SCRIPTS], ['core.js', 'job-screens.js', 'job-delivery.js', 'push-approval.js', 'job-rounds.js', 'job-page.js', 'composer.js', 'last-review.js', 'review-results.js', 'stop-words.js', 'header.js', 'zen.js', 'board.js', 'board-cards.js', 'routing.js', 'home.js', 'ticket-page.js', 'planner.js', 'planning-source.js', 'reports.js', 'goals.js', 'workflow-planning.js', 'workflow-view.js', 'workflow-editor.js', 'worklog.js', 'worklog-day.js', 'digest-brief.js', 'digest-cards.js', 'setup.js', 'engine.js', 'skills.js', 'settings.js', 'health.js', 'main.js']);
+    // footer, digest-cards.js, right after digest-brief.js; SF-450: the Workflow page's routes and
+    // stops, workflow-stops.js, between goals.js and workflow-planning.js).
+    assert.deepEqual([...DASHBOARD_SCRIPTS], ['core.js', 'job-screens.js', 'job-delivery.js', 'push-approval.js', 'job-rounds.js', 'job-page.js', 'composer.js', 'last-review.js', 'review-results.js', 'stop-words.js', 'header.js', 'zen.js', 'board.js', 'board-cards.js', 'routing.js', 'home.js', 'ticket-page.js', 'planner.js', 'planning-source.js', 'reports.js', 'goals.js', 'workflow-stops.js', 'workflow-planning.js', 'workflow-view.js', 'workflow-editor.js', 'worklog.js', 'worklog-day.js', 'digest-brief.js', 'digest-cards.js', 'setup.js', 'engine.js', 'skills.js', 'settings.js', 'health.js', 'main.js']);
     // SF-136: every script of DASHBOARD_SCRIPTS is served as JavaScript, each with its own text (its
     // header names it); SF-137: none is longer than 2,500 lines.
     for (const file of DASHBOARD_SCRIPTS) {
@@ -689,6 +691,12 @@ test('dashboard (SF-403): GET api/workflows: the registered workspaces sorted an
       ]);
       assert.deepEqual(classic.selection.transitions.filter((edge: { cap: unknown }) => edge.cap === null).length, 37);
       assert.deepEqual(classic.selection.transitions.find((edge: { id: string }) => edge.id === 'say_gate_rounds_fix').when, '(command_say = true and gate_rounds = true and owns_fix = true)');
+      // Each transition's answer and stop from the facts its when requires true; command for every command edge.
+      const answerOf = (id: string) => { const edge = classic.selection.transitions.find((entry: { id: string }) => entry.id === id); return [edge.answer, edge.stop, edge.command]; };
+      assert.deepEqual(['review_fix', 'accept_review_churn', 'say_escalated_fix', 'retry_tests_unavailable', 'apply_simplify', 'skip_simplify'].map(answerOf), [
+        [null, null, false], ['accept', 'review_churn', true], ['say', 'escalated', true], ['retry', 'tests_unavailable', true], ['simplify', 'simplify_offered', true], ['accept', 'simplify_offered', true],
+      ]);
+      assert.deepEqual(classic.selection.transitions.filter((edge: { command: boolean }) => edge.command).map((edge: { id: string }) => edge.id), STOCK_EDGES.map((edge) => edge.id));
       assert.deepEqual([classic.selection.limits.iterations, classic.selection.limits.stalled_gate_rounds, classic.selection.limits.gate_token_budget], [null, 5, { tokens_per_block: 5_000_000, changed_lines_per_block: 2000 }]);
       const joinOf = (id: string) => classic.selection.nodes.find((node: { id: string }) => node.id === id).join;
       assert.deepEqual([joinOf('job'), joinOf('review_round'), joinOf('delivery'), joinOf('mr_prep')], [null, 'all_pass', null, 'all_pass']);
@@ -873,6 +881,32 @@ test('dashboard (SF-416): the settings a workflow references, with values and so
         process.env.SF_MAX_JOBS = saved;
       }
     }
+  });
+});
+
+test('dashboard (SF-450): a transition\'s answer and stop: the one recognized fact of each kind its when requires true, all\'s parts joined and any\'s shared; a false fact, a not, a result, two of a kind or none: null; command for every command edge', async () => {
+  await withConfigDir('dash-workflows-answers', async (config) => {
+    const loaded = await loadWorkflow('app', config);
+    const fact = (name: string, equals = true): Predicate => ({ fact: name, equals });
+    const edge = (id: string, when?: Predicate) => ({ id, from: { node: 'review_round', status: 'needs_human' as const }, to: 'mr_prep', ...(when === undefined ? {} : { when }), cap: null });
+    const transitions = [
+      edge('any_shared', { any: [{ all: [fact('command_accept'), fact('gate_rounds')] }, { all: [fact('command_accept'), fact('gate_budget')] }] }),
+      edge('false_facts', { all: [fact('command_accept', false), fact('command_say'), fact('review_churn', false)] }),
+      edge('negated', { not: { all: [fact('command_say'), fact('escalated')] } }),
+      edge('two_answers', { all: [fact('command_accept'), fact('command_retry'), fact('tests_failed')] }),
+      edge('two_stops', { all: [fact('command_retry'), fact('tests_unavailable'), fact('e2e_unavailable')] }),
+      edge('empty_any', { any: [] }),
+      edge('other_command', { all: [fact('command_fix'), fact('gate_failed')] }),
+      edge('nested', { all: [{ any: [fact('command_say')] }, { all: [fact('iteration_limit'), { result: 'tests', status: 'fail' }] }] }),
+      edge('unknown_stop', { all: [fact('command_say'), fact('owns_fix'), fact('fix_due')] }),
+      edge('no_when'),
+    ];
+    const view = projectWorkflowView('app', { ...loaded, workflow: { ...loaded.workflow, transitions } }, { read_checkout: temp }, loadConfig({ HOME: temp }));
+    assert.deepEqual(view.transitions.map((item) => [item.id, item.answer, item.stop, item.command]), [
+      ['any_shared', 'accept', null, true], ['false_facts', 'say', null, true], ['negated', null, null, true], ['two_answers', null, 'tests_failed', true],
+      ['two_stops', 'retry', null, true], ['empty_any', null, null, false], ['other_command', null, 'gate_failed', true], ['nested', 'say', 'iteration_limit', true],
+      ['unknown_stop', 'say', null, true], ['no_when', null, null, false],
+    ]);
   });
 });
 

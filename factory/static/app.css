@@ -1128,6 +1128,10 @@ pre.raw.doc .heading { font-weight: 700; }
 .wp-branchpart.wp-off { opacity: .65; }
 .wp-branchpart::marker { color: var(--muted); font-size: 12px; }
 .wp-looplabel { margin-top: 6px; color: var(--wp-c); font-size: 12.5px; font-weight: 600; }
+/* A job row's stop line (workflow-stops.js): a small ring in the user's colour before its words. */
+.wp-stops { display: flex; align-items: baseline; gap: 6px; margin: 6px 0 0; color: var(--muted); font-size: 12.5px; max-width: 72ch; }
+.wp-stopring { flex: none; width: 8px; height: 8px; box-sizing: border-box; border: 2px solid var(--a-you); border-radius: 50%; }
+.wp-sub.wp-off > .wp-title .wp-name, .wp-sub.wp-off > .wp-does { opacity: .65; }
 .wp-dim { opacity: .35; }
 /* Inside a dimmed row its dimmed cards stay at the row's level, not dimmer still. */
 .wp-dim .wp-dim { opacity: 1; }

@@ -1513,7 +1513,8 @@ interface WorkflowViewGroup {
 type WorkflowViewNode = WorkflowViewGroup | WorkflowViewStep;
 
 // An explicit transition: src/dashboard-workflow.ts WorkflowViewTransition (resolved_cap: the
-// cap's number, a setting's resolved; null without a cap).
+// cap's number, a setting's resolved; null without a cap; answer and stop: the user's answer and the
+// stop it answers at, null when its condition names none; command: a command edge).
 interface WorkflowViewTransition {
   id: string;
   from: string;
@@ -1523,6 +1524,9 @@ interface WorkflowViewTransition {
   cap: number | { setting: 'SF_MAX_ITERATIONS' | 'SF_GATE_MAX_ROUNDS' } | null;
   resolved_cap: number | null;
   direction: 'forward' | 'backward' | 'self';
+  answer: 'accept' | 'say' | 'retry' | 'simplify' | null;
+  stop: string | null;
+  command: boolean;
 }
 
 // A setting the workflow references: src/dashboard-workflow.ts WorkflowViewSetting (value null:

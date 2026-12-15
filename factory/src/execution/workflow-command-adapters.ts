@@ -309,45 +309,63 @@ export const FLOOR_UNMET = 'workflow_floor_unmet';
 export type RequiredCheck = { id: string; check: Check };
 
 // The quality floor as read: met, or unmet with each required check that does not meet it and why
-// ("<id>: <reason>"), and, when every one meets it, those that cite no readable evidence file of
+// ("<id>: <reason>"), those of them whose iteration's record is a pass on the merge with the target
+// (stale: passOnMerge), and, when every one meets it, those that cite no readable evidence file of
 // their own (noEvidence); refused: the stop of an evidence check that refused to run (the guarded
 // evidence builtin's).
-export type Floor = { met: true } | { met: false; unmet: string[]; noEvidence: RequiredCheck[]; refused?: { code: string; message: string } };
+export type Floor = { met: true } | { met: false; unmet: string[]; noEvidence: RequiredCheck[]; stale: RequiredCheck[]; refused?: { code: string; message: string } };
+
+// Whether the iteration's record of a check is a pass on the merge with the target: passed, with the
+// workspace's command now (command: undefined when none is configured), run on the merge
+// (merged_into), on a tree that differs from the iteration's commit_tree (tree), both trees known.
+// A pass on the merge never meets the floor; it only says a run on the job's worktree may.
+function passOnMerge(record: TestsRecord | undefined, command: string | undefined, tree: string | undefined): boolean {
+  return record !== undefined && record.outcome === 'passed' && command !== undefined && record.command === command
+    && record.merged_into !== undefined && record.tree !== undefined && tree !== undefined && record.tree !== tree;
+}
 
 // The frozen quality floor before the commit: each required check (in the snapshot's order) met by a
 // pass of its own run, a pass reused on the same tree (the iteration's commit_tree) and command, or
 // the user's Accept over a proved failure (readCommandCheck's bypass), and each citing a readable
 // evidence file of its own (evidenceOf: checkCommandEvidence, or the gate's guarded evidence
-// builtin, whose refusal is the floor's refused). No required check: met.
+// builtin, whose refusal is the floor's refused). An unmet check whose record is a pass on the merge
+// (passOnMerge) is stale too; with any check unmet no evidence is read. No required check: met.
 export async function readFloor(
   jobs: JobStore, job: Job, required: readonly RequiredCheck[], workspace: Partial<Pick<Workspace, 'testCommand' | 'e2eCommand'>> | undefined,
   evidenceOf: (checks: CommandCheck[]) => Promise<EvidenceCheck | { status: 'refused'; classic: { code: string; message: string } }> = (checks) => checkCommandEvidence(jobs, job, checks),
 ): Promise<Floor> {
   const tree = (await jobs.readMeta(job.workspace, job.ticket, job.iteration).catch(() => undefined))?.commit_tree;
-  const checks = await Promise.all(required.map(({ check }) => readCommandCheck(jobs, job, check, tree, check === 'e2e' ? workspace?.e2eCommand : workspace?.testCommand, 'bypass')));
+  const commandOf = (check: Check): string | undefined => (check === 'e2e' ? workspace?.e2eCommand : workspace?.testCommand);
+  const checks = await Promise.all(required.map(({ check }) => readCommandCheck(jobs, job, check, tree, commandOf(check), 'bypass')));
   const unmet = checks.flatMap((check, index) => (check.floorEligible ? [] : [`${required[index]!.id}: ${check.reason ?? check.disposition}`]));
   if (unmet.length > 0) {
-    return { met: false, unmet, noEvidence: [] };
+    const onMerge = await Promise.all(required.map(async ({ check }, index) => !checks[index]!.floorEligible && passOnMerge(await readRecord(jobs, job, check), commandOf(check), tree)));
+    return { met: false, unmet, noEvidence: [], stale: required.filter((_, index) => onMerge[index]) };
   }
   const evidence = checks.length > 0 ? await evidenceOf(checks) : undefined;
   if (evidence?.status === 'refused') {
-    return { met: false, unmet: [], noEvidence: [], refused: evidence.classic };
+    return { met: false, unmet: [], noEvidence: [], stale: [], refused: evidence.classic };
   }
-  return evidence === undefined || evidence.status === 'pass' ? { met: true } : { met: false, unmet: [], noEvidence: evidence.missing.map((index) => required[index]!) };
+  return evidence === undefined || evidence.status === 'pass' ? { met: true } : { met: false, unmet: [], noEvidence: evidence.missing.map((index) => required[index]!), stale: [] };
 }
 
 // What a Retry at the quality floor's stop runs again, the same for the stop's message and for the
-// Retry (floorRetry): when every required check meets the floor but some cite no readable evidence,
-// the first of those, with MR preparation's stock edge retry_<check>_unavailable
+// Retry (floorRetry): when every unmet required check is a pass on the merge with the target
+// (stale), the first of those; when every required check meets the floor but some cite no readable
+// evidence, the first of those. Either goes with MR preparation's stock edge retry_<check>_unavailable
 // (src/workflow-graph.ts's STOCK_EDGES, which every workflow frozen from the classic template
 // declares) and that edge node's last completed attempt, which planned the check. Else why not.
 export function floorRetryTarget(
   snapshot: Pick<VerifiedSnapshot['payload'], 'template_id' | 'workflow'>, checkpoint: WorkflowCheckpointV1, floor: Floor, handler: (stepId: string) => string | undefined,
 ): { id: string; check: Check; edgeIndex: number; earlier: WorkflowResult } | string {
-  if (floor.met || floor.unmet.length > 0 || floor.noEvidence.length === 0) {
-    return floor.met ? 'the floor is met now' : `the floor is not met (${floor.unmet.join('; ')})`;
+  if (floor.met) {
+    return 'the floor is met now';
   }
-  const { id, check } = floor.noEvidence[0]!;
+  const rerun = floor.unmet.length > 0 ? (floor.stale.length === floor.unmet.length ? floor.stale : []) : floor.noEvidence;
+  if (rerun.length === 0) {
+    return `the floor is not met (${floor.unmet.join('; ')})`;
+  }
+  const { id, check } = rerun[0]!;
   const transitions = snapshot.workflow.transitions ?? [];
   const edgeIndex = transitions.findIndex((transition) => transition.id === `retry_${check}_unavailable` && isStockTransition(snapshot.template_id, transition));
   const earlier = edgeIndex < 0 ? undefined : checkpoint.results[transitions[edgeIndex]!.from.node];
@@ -357,7 +375,9 @@ export function floorRetryTarget(
 
 // A Retry at the quality floor's stop, routed on the workflow: the job stopped at the evidence step
 // (the cursor's attempt completed at needs_human there), the floor read again (readFloor) and its
-// check without evidence run again through its stock edge (floorRetryTarget), matched on the last
+// check without evidence, or with its pass only on the merge, run again through its stock edge
+// (floorRetryTarget; MR preparation then runs the tests on the job's worktree:
+// GateAnswer.onWorktree), matched on the last
 // attempt of the edge's node (MR preparation) as if that check could not run there
 // (src/workflow-evaluator.ts's evaluateCommand, from). The decision's source is the cursor's position. Refused (invalid_state) otherwise, before
 // anything is written: the Retry never goes to the classic handler, which would pin the run.
@@ -366,7 +386,7 @@ export async function floorRetry(
   jobs: JobStore, job: Job, snapshot: Pick<VerifiedSnapshot['payload'], 'template_id' | 'workflow' | 'required_check_ids'>, checkpoint: WorkflowCheckpointV1,
   settings: { resolve?: (name: string) => Promise<Partial<Pick<Workspace, 'testCommand' | 'e2eCommand'>>> }, context: WorkflowContext, handler: (stepId: string) => string | undefined,
 ): Promise<{ kind: 'decision'; decision: WorkflowDecision }> {
-  const refuse = (why: string): FactoryError => new FactoryError('invalid_state', `sf retry at the quality floor runs the checks again only when a check's evidence is missing; ${why}.`);
+  const refuse = (why: string): FactoryError => new FactoryError('invalid_state', `sf retry at the quality floor runs the checks again only when a check's evidence is missing or its pass is on the merge with the target; ${why}.`);
   const workspace = await settings.resolve?.(job.workspace).catch(() => undefined);
   const position = positionOf(checkpoint);
   const here = checkpoint.results[position.stepId];
@@ -475,7 +495,9 @@ export function retriedCheck(checkpoint: WorkflowCheckpointV1 | undefined): 'tes
 // is configured or the iteration's e2e is settled, its pass going on to context.passed (the MR text
 // turn); with neither to run, context.passed at once. context.retried: a workflow Retry's check, run
 // even when the iteration's record settles it (an Accept over its unavailable run), the test run
-// taking over no earlier pass (fresh): only its own new result earns credit. settings: the workspace's commands as the
+// taking over no earlier pass (fresh): only its own new result earns credit. context.onWorktree: the
+// quality floor's Retry, whose test run goes on the job's worktree, never on the merge with the
+// target (TestsContext.onWorktree). settings: the workspace's commands as the
 // caller resolved them (the registry now, else the workspace in hand); workspace: the one the first
 // step to run is started with (the test run, else the e2e run or context.passed).
 export async function continueCommandChecks(
@@ -484,12 +506,12 @@ export async function continueCommandChecks(
   settings: Pick<Workspace, 'testCommand' | 'e2eCommand' | 'e2ePorts'>, context: Omit<TestsContext, 'fresh'> & { retried?: 'tests' | 'e2e' },
 ): Promise<void> {
   const { testCommand: command, e2eCommand, e2ePorts = [] } = settings;
-  const { attempts, passed, retried } = context;
+  const { attempts, passed, retried, onWorktree } = context;
   const afterTests = async (current: Job, at: Workspace): Promise<void> => (e2eCommand !== undefined && (retried === 'e2e' || !(await e2e.settled(current)))
     ? e2e.start(current, at, { command: e2eCommand, ports: e2ePorts }, { attempts, passed })
     : passed(current, at));
   if (command !== undefined && (retried === 'tests' || !(await tests.settled(job)))) {
-    tests.start(job, workspace, command, { attempts, passed: afterTests, ...(retried === 'tests' ? { fresh: true } : {}) });
+    tests.start(job, workspace, command, { attempts, passed: afterTests, ...(retried === 'tests' ? { fresh: true } : {}), ...(onWorktree === true ? { onWorktree: true } : {}) });
     return;
   }
   await afterTests(job, workspace);

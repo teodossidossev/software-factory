@@ -29,7 +29,8 @@ import { DECISIONS_FILE } from '../src/decision-records.js';
 import { journaledLedger, withJournal } from '../src/execution/continuation-journal.js';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { TERMINAL_STATES } from '../src/jobs.js';
+import { callSocket } from '../src/ipc.js';
+import { JobStore, TERMINAL_STATES } from '../src/jobs.js';
 import { nativeCommand } from './support/decision-child.js';
 import { sayBindingOf } from '../src/execution/continuation-effects.js';
 import { WorkflowDispatch, type WorkflowSide } from '../src/execution/workflow-dispatch.js';
@@ -37,13 +38,13 @@ import type { ContinuationRecord } from '../src/workflow-checkpoint-schema.js';
 import { checkpointStore, pinClassic, servePickup, WorkflowRecovery, type WorkflowPorts } from '../src/execution/workflow-dispatch-recovery.js';
 import { questionResult, recordImplementerResult } from '../src/implementer-results.js';
 import { dismissShownComments } from '../src/last-review-choices.js';
-import type { GateRecord, Job, JobStore } from '../src/jobs.js';
+import type { GateRecord, Job } from '../src/jobs.js';
 import { writeGateOverride, writeSkip } from '../src/execution/review-result-hooks.js';
 import type { LedgerEntry } from '../src/ledger.js';
 import { type HeldLock, tryLock } from '../src/pid-lock.js';
 import { Redactor } from '../src/redact.js';
 import type { Workspace } from '../src/registry.js';
-import { canonicalResultPath, commandClassic, recordDeliveryResult, writeResultAt } from '../src/review-result-store.js';
+import { canonicalResultPath, commandClassic, readCommandAttempt, recordDeliveryResult, writeResultAt } from '../src/review-result-store.js';
 import { attemptId, commandResult, deliveryResult, metricsOf, simplifyResult, verdictResult } from '../src/review-results.js';
 import { enqueue, heldSay, lockPath, sayDelivered, sayMarker, sayScope, takeRequest } from '../src/runner.js';
 import { continuationScope } from '../src/execution/workflow-dispatch.js';
@@ -64,7 +65,7 @@ import { stepHandler } from '../src/execution/workflow-dispatch-adapters.js';
 import { evidenceIntact } from '../src/workflow-decision-records.js';
 import { STOPS } from '../src/stops.js';
 import { saveRegistry } from '../src/registry.js';
-import { call, newEnv, newRepo, putTask, reviewScript, runCli, script, serve, stop, waitFor } from './support/harness.js';
+import { call, git, newEnv, newRepo, putTask, reviewScript, runCli, script, serve, stop, waitFor } from './support/harness.js';
 
 const roots: string[] = [];
 after(() => Promise.all(roots.map((root) => rm(root, { recursive: true, force: true }))));
@@ -1710,7 +1711,7 @@ test('Retry at the quality floor\'s stop with the tests\' evidence missing runs 
     await saveRegistry({ workspaces: { app: { read_checkout: repo, test_command: `${command} # changed` } } }, env.config);
     const refused = await runCli(env, ['retry', 'app', 'T-1']);
     assert.notEqual(refused.code, 0);
-    assert.match(refused.stderr + refused.stdout, /sf retry at the quality floor runs the checks again only when a check's evidence is missing; the floor is not met \(tests: /);
+    assert.match(refused.stderr + refused.stdout, /sf retry at the quality floor runs the checks again only when a check's evidence is missing or its pass is on the merge with the target; the floor is not met \(tests: /);
     const held = await waitFor(served, 'T-1', 'needs_human', 1);
     assert.deepEqual([held.error.code, await testsStarted()], ['workflow_floor_unmet', 1]);
     assert.equal((JSON.parse(await readFile(join(jobDir, 'workflow.checkpoint.json'), 'utf8')) as WorkflowCheckpointV1).superseded, undefined);
@@ -1731,6 +1732,97 @@ test('Retry at the quality floor\'s stop with the tests\' evidence missing runs 
     assert.equal(checkpoint.results.evidence?.status, 'pass');
     const logs = await readdir(join(jobDir, 'evidence', 'tests'));
     assert.equal(logs.length, 2);
+  } finally {
+    await stop(served);
+  }
+});
+
+// SF-449-1: a workflow job in a workspace with test_merged whose target moved after its base, before
+// its tests: they pass on the merge with the target, and the quality floor stops before the commit
+// (tests: no_reusable_pass). The Implementer's first turn waits until origin's main moved.
+async function floorOnMerge(name: string): Promise<{ env: Awaited<ReturnType<typeof newEnv>>; served: Awaited<ReturnType<typeof serve>>; jobDir: string; stopped: Record<string, any>; target: string }> {
+  const env = await newEnv(name, { SF_REVIEW: 'on', SF_TEST_ENGINE: 'workflow' });
+  const repo = await newRepo(env, `${name}-repo`, true);
+  await saveRegistry({ workspaces: { app: { read_checkout: repo, test_command: 'printf \'ok 1\\n\'', test_merged: true } } }, env.config);
+  await putTask(env, repo, 'T-1', 'Change README');
+  await script(env, [{ waitFile: 'moved', write: { 'README.md': 'hello world\n' }, text: 'iteration 1' }, { write: { '.software-factory/T-1.mr.md': FLOOR_MR_TEXT }, text: 'prepared' }]);
+  await reviewScript(env, [{ output: { verdict: 'clean', summary: 'Right.', items: [], accepted_sensitive: [] } }]);
+  const served = await serve(env);
+  try {
+    await call(served, 'start', { workspace: 'app', ticket: 'T-1' });
+    // origin's main moves after the job's base, from a clone of its own.
+    const bare = git(repo, 'remote', 'get-url', 'origin').trim();
+    const pusher = `${bare}-pusher`;
+    execFileSync('git', ['clone', '-q', bare, pusher]);
+    await writeFile(join(pusher, 'MOVED.md'), 'moved\n');
+    git(pusher, 'add', 'MOVED.md');
+    git(pusher, 'commit', '-q', '-m', 'chore: MOVED.md');
+    git(pusher, 'push', '-q', 'origin', 'main');
+    await writeFile(join(env.home, 'moved'), '');
+    const stopped = await waitFor(served, 'T-1', 'needs_human', 1);
+    return { env, served, jobDir: join(env.state, 'jobs', 'app', 'T-1'), stopped, target: git(pusher, 'rev-parse', 'HEAD').trim() };
+  } catch (error) {
+    await stop(served);
+    throw error;
+  }
+}
+
+// The job's events of a type.
+const eventsOf = async (jobDir: string, type: string): Promise<Array<Record<string, unknown>>> =>
+  (await readFile(join(jobDir, 'events.jsonl'), 'utf8')).trim().split('\n').map((line) => JSON.parse(line) as Record<string, unknown>).filter((event) => event.type === type);
+
+test('Retry at the quality floor\'s stop with the tests passed only on the merge with the target runs them again on the job\'s worktree through MR preparation\'s stock Retry edge: no new merge, its proof names the commit_tree, the floor passes and the commit follows', async () => {
+  const { env, served, jobDir, stopped, target } = await floorOnMerge('workflow-floor-merge');
+  try {
+    const jobs = new JobStore(env.state);
+    const commitTree = (await jobs.readMeta('app', 'T-1', 1)).commit_tree!;
+    const onMerge = (await jobs.readTests('app', 'T-1', 1))!;
+    assert.deepEqual([onMerge.outcome, onMerge.merged_into?.ref, onMerge.merged_into?.commit], ['passed', 'origin/main', target]);
+    assert.match(onMerge.tree ?? '', /^[0-9a-f]{40}$/u);
+    assert.notEqual(onMerge.tree, commitTree, 'the merge\'s tree');
+    assert.equal(stopped.error.code, 'workflow_floor_unmet');
+    assert.equal(stopped.error.message, 'The quality floor is not met before the commit (tests: no_reusable_pass). Run the checks again with sf retry, or abort the job.');
+    assert.equal((await eventsOf(jobDir, 'tests_merge')).length, 1);
+    const retried = await runCli(env, ['retry', 'app', 'T-1']);
+    assert.equal(retried.code, 0, retried.stdout + retried.stderr);
+    await waitFor(served, 'T-1', 'ready_for_human_review', 1);
+    // Run again once, on the job's worktree: no merge built for it.
+    assert.deepEqual([(await eventsOf(jobDir, 'tests_started')).length, (await eventsOf(jobDir, 'tests_merge')).length], [2, 1]);
+    const onWorktree = (await jobs.readTests('app', 'T-1', 1))!;
+    assert.deepEqual([onWorktree.outcome, Object.hasOwn(onWorktree, 'merged_into'), Object.hasOwn(onWorktree, 'reused'), onWorktree.tree], ['passed', false, false, commitTree]);
+    const attempt = (onWorktree.workflow_result as { attempt: string }).attempt;
+    const job = (await jobs.read('app', 'T-1'))!;
+    assert.equal((await readCommandAttempt(jobs, job, 'tests', 1, attempt))?.command_proof?.tree, commitTree, 'the proof names the commit_tree');
+    const checkpoint = JSON.parse(await readFile(join(jobDir, 'workflow.checkpoint.json'), 'utf8')) as WorkflowCheckpointV1;
+    assert.equal(checkpoint.superseded, undefined, 'never pinned');
+    const continuation = Object.values(checkpoint.continuations ?? {}).find((record) => record.action === 'retry');
+    assert.deepEqual([continuation?.route, continuation?.original_stop.code], ['workflow', 'workflow_floor_unmet']);
+    const decision = continuation?.route === 'workflow' ? continuation.decision : undefined;
+    const transitions = (await readWorkflowSnapshot(jobDir))!.workflow.transitions ?? [];
+    assert.deepEqual(decision?.kind === 'retry' ? [decision.to, decision.rule] : undefined, ['mr_prep', { kind: 'edge', edgeId: 'retry_tests_unavailable', edgeIndex: transitions.findIndex((edge) => edge.id === 'retry_tests_unavailable') }]);
+    assert.equal(checkpoint.results.evidence?.status, 'pass');
+  } finally {
+    await stop(served);
+  }
+});
+
+test('Retry at the quality floor\'s stop with the tests passed on another tree but not on the merge (no merged_into) is refused before anything changes', async () => {
+  const { env, served, jobDir, stopped } = await floorOnMerge('workflow-floor-merge-gone');
+  try {
+    assert.equal(stopped.error.code, 'workflow_floor_unmet');
+    const jobs = new JobStore(env.state);
+    const { merged_into: _merged, ...record } = (await jobs.readTests('app', 'T-1', 1))!;
+    await jobs.writeTests('app', 'T-1', 1, record);
+    const before = await readFile(join(jobDir, 'workflow.checkpoint.json'), 'utf8');
+    // Through the socket, as sf retry sends it: the refusal's code as well as its text.
+    const refused = await callSocket(served.state, { command: 'retry', args: ['app', 'T-1'] });
+    assert.deepEqual(refused.ok ? undefined : refused.error, {
+      code: 'invalid_state',
+      message: 'sf retry at the quality floor runs the checks again only when a check\'s evidence is missing or its pass is on the merge with the target; the floor is not met (tests: no_reusable_pass).',
+    });
+    const held = await waitFor(served, 'T-1', 'needs_human', 1);
+    assert.deepEqual([held.error.code, (await eventsOf(jobDir, 'tests_started')).length], ['workflow_floor_unmet', 1]);
+    assert.equal(await readFile(join(jobDir, 'workflow.checkpoint.json'), 'utf8'), before, 'the checkpoint is unchanged');
   } finally {
     await stop(served);
   }

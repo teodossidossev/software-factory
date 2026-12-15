@@ -117,6 +117,9 @@ export interface GateAnswer {
   // A Retry continuation's check (#continued): it runs whatever the iteration's record says (an Accept
   // over its unavailable run included) and takes over no earlier pass: only its own new result earns credit.
   fresh?: 'tests' | 'e2e';
+  // A Retry continuation of the quality floor's stop (#continued): its test run goes on the job's
+  // worktree, never on the merge with the target (TestsContext.onWorktree).
+  onWorktree?: true;
 }
 
 // The action handlers each boundary ends (a step of them, or a parallel group of such steps).
@@ -532,8 +535,9 @@ export class WorkflowSteps {
   // MR preparation entered by a stock command edge's continuation (its classic handler, prepareMr,
   // reached this gate with the cursor at the destination it began, applyContinuation): the classic
   // continuation runs, a check's continuation re-entering the preparation it left (carryProvedChecks);
-  // a Retry's own check runs fresh (GateAnswer.fresh), so only its new run earns credit. Undefined when
-  // the cursor is no continuation's destination.
+  // a Retry's own check runs fresh (GateAnswer.fresh), so only its new run earns credit, and the
+  // quality floor's Retry runs its tests on the job's worktree (GateAnswer.onWorktree), where the
+  // proved tree is the iteration's commit_tree. Undefined when the cursor is no continuation's destination.
   // Every check proved already: the join decides at once, the capture or the MR text after it begun for the classic continuation.
   async #continued(job: Job, workflow: EffectiveWorkflow, store: WorkflowCheckpointStore, checkpoint: WorkflowCheckpointV1, outcome: StepOutcome, stop: ClassicStop): Promise<GateAnswer | undefined> {
     const attempt = checkpoint.position.attempt;
@@ -556,7 +560,8 @@ export class WorkflowSteps {
       const facts = await this.#facts(job, outcome, 'prepare', stop);
       return this.#follow(job, workflow, store, await store.completeAttempt(evaluated.result, {}, { facts }), `join:${attempt}`, evaluated.decision, 'prepare', { ...stop, expect: ['dashboard_screenshots', 'mr_text'] }, facts);
     }
-    return { go: true, job: current === checkpoint ? job : (await this.#ports.store.jobs.read(job.workspace, job.ticket)) ?? job, ...(retried !== undefined ? { fresh: retried } : {}) };
+    return { go: true, job: current === checkpoint ? job : (await this.#ports.store.jobs.read(job.workspace, job.ticket)) ?? job, ...(retried !== undefined ? { fresh: retried } : {}),
+      ...(record.action === 'retry' && record.original_stop.code === FLOOR_UNMET ? { onWorktree: true as const } : {}) };
   }
 
   // A completed attempt or child whose result #bind could not bind is not routed on: the job stops

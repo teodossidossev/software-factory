@@ -208,7 +208,7 @@ function parseSnapshot(bytes: Buffer): VerifiedSnapshot {
   }
   let workflow: Template;
   try {
-    workflow = validateEffectiveWorkflow(payload.workflow);
+    workflow = validateEffectiveWorkflow(payload.workflow, !pinned); // pinless: under the skill rules it was written with
   } catch { // the fixed refusal; the workflow's diagnostics stay out of the state's
     throw malformed();
   }

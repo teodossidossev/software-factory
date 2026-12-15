@@ -132,9 +132,11 @@ class Checker {
   readonly #steps: Placed[];
   readonly #facts: ReadonlySet<string>;
   readonly #registered: ReadonlySet<string> | undefined;
+  readonly #skillRules: boolean;
 
-  constructor(workflow: Template, registered?: ReadonlySet<string>) {
+  constructor(workflow: Template, registered: ReadonlySet<string> | undefined, skillRules: boolean) {
     this.#registered = registered;
+    this.#skillRules = skillRules;
     this.#workflow = workflow;
     this.#placed = place(workflow.flow);
     this.#steps = this.#placed.filter((placed) => !isGroup(placed.node));
@@ -151,7 +153,9 @@ class Checker {
     for (const placed of this.#steps) {
       this.#step(placed);
     }
-    this.#parallelSkills();
+    if (this.#skillRules) {
+      this.#parallelSkills();
+    }
     this.#transitions();
     return this.problems;
   }
@@ -242,7 +246,7 @@ class Checker {
     if (executor === undefined) {
       return;
     }
-    if ((step.skills ?? []).length > 0 && (executor.kind !== 'agent' || !SKILL_HANDLERS.includes(executor.handler))) {
+    if (this.#skillRules && (step.skills ?? []).length > 0 && (executor.kind !== 'agent' || !SKILL_HANDLERS.includes(executor.handler))) {
       this.#problem(at('skills'), 'Only a Claude or Codex agent step takes skills.', [...byExecutor, ['bindings', 'executors', step.executor, 'handler']]);
     }
     if (step.model !== undefined && step.model !== null && executor.kind !== 'agent') {
@@ -403,7 +407,9 @@ class Checker {
 
 // The problems of a workflow the schema accepted, in document order of the checks; none when it
 // is valid. registered: the registered skill IDs every step's skills must be among (a workflow
-// claim's and sf workflow validate's membership check); without it, none is checked.
-export function checkWorkflow(workflow: Template, registered?: ReadonlySet<string>): Problem[] {
-  return new Checker(workflow, registered).check();
+// claim's and sf workflow validate's membership check); without it, none is checked. skillRules
+// false (a pinless snapshot's workflow, written before skill selection): no skills-only-on-agents
+// or parallel-skills rule.
+export function checkWorkflow(workflow: Template, registered?: ReadonlySet<string>, skillRules = true): Problem[] {
+  return new Checker(workflow, registered, skillRules).check();
 }

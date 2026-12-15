@@ -128,7 +128,7 @@ export async function resolveWorkflowSkillPins(workflow: Pick<Template, 'flow'>,
     }
     for (const skill of Object.keys(pin.skills).filter((name) => selected.has(name))) {
       try {
-        frontMatter((await readFlat(join(bundle, skill, 'SKILL.md'))).toString('utf8'));
+        disabledSkillText((await readFlat(join(bundle, skill, 'SKILL.md'))).toString('utf8')); // the launch's own transform
       } catch { // its front matter is refused as a whole
         problems.push({ file: REGISTRY_LABEL, path: `${at}.skills`, message: 'A selected skill\'s SKILL.md front matter is not a YAML mapping without duplicate keys.' });
       }
@@ -162,10 +162,10 @@ export async function jobSkillPins(jobDir: string): Promise<SkillPins | undefine
 // SF_REVIEW_SKILL, the last review's copy) are left out.
 export const pinBearing = async (jobDir: string): Promise<boolean> => (await jobSkillPins(jobDir)) !== undefined;
 
-// A SKILL.md's front matter as a YAML document (undefined when the text does not open one): a
-// mapping (or empty) without duplicate keys, aliases or custom tags, closed by a --- line of its
-// own, else an Error.
-export function frontMatter(text: string): { doc: Document | undefined; body: string } {
+// A SKILL.md's front matter as its resolved fields (undefined when the text does not open one): a
+// mapping (or empty) without duplicate keys or custom tags, every alias resolved, closed by a ---
+// line of its own, else an Error.
+export function frontMatter(text: string): { fields: Record<string, unknown> | undefined; body: string } {
   // The closing --- stands on a line of its own (a line that only ends in --- is front matter).
   const match = /^---[ \t]*\r?\n(?:([\s\S]*?)\r?\n)?---[ \t]*(?:\r?\n|$)/.exec(text);
   if (match === null) {
@@ -173,20 +173,25 @@ export function frontMatter(text: string): { doc: Document | undefined; body: st
     if (/^---[ \t]*(?:\r?\n|$)/.test(text)) {
       throw new Error('unterminated front matter');
     }
-    return { doc: undefined, body: text };
+    return { fields: undefined, body: text };
   }
   const doc = parseDocument(match[1] ?? '', { uniqueKeys: true, merge: false, version: '1.2', schema: 'core', strict: true });
   if (doc.errors.length > 0 || doc.warnings.length > 0 || (doc.contents !== null && !isMap(doc.contents))) {
     throw new Error('malformed front matter');
   }
-  return { doc, body: text.slice(match[0].length) };
+  let fields: Record<string, unknown>;
+  try {
+    fields = (doc.toJS() ?? {}) as Record<string, unknown>;
+  } catch { // an alias without its anchor parses cleanly and fails only here: refused as malformed
+    throw new Error('malformed front matter');
+  }
+  return { fields, body: text.slice(match[0].length) };
 }
 
 // The text with DISABLE_KEY true in its front matter (one added when it has none; its other keys
 // and values kept, written again as YAML), its body as it is.
 export function disabledSkillText(text: string): string {
-  const { doc, body } = frontMatter(text);
-  const fields = (doc?.toJS() ?? {}) as Record<string, unknown>;
+  const { fields, body } = frontMatter(text);
   return `---\n${new Document({ ...fields, [DISABLE_KEY]: true }).toString({ lineWidth: 0 })}---\n${body}`;
 }
 

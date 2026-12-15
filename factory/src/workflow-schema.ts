@@ -437,11 +437,15 @@ export const overlaySchema = z.strictObject({
 // planning stage alone, the plan revision's patch on the plan_revision stage alone, the plan
 // approval's mode on the approval stage alone and the plan source on the request stage alone; and a
 // preview on a builtin handover step alone (previewProblems).
-export const effectiveWorkflowSchema = templateSchema.extend({ planning: planningOf(effectiveStageSchema).optional(), flow: effectiveGroupSchema }).superRefine((value, context) => {
+const effectiveOf = (flow: typeof effectiveGroupSchema) => templateSchema.extend({ planning: planningOf(effectiveStageSchema).optional(), flow }).superRefine((value, context) => {
   for (const problem of previewProblems(value)) {
     context.addIssue({ code: 'custom', ...problem });
   }
 });
+export const effectiveWorkflowSchema = effectiveOf(effectiveGroupSchema);
+// A pinless snapshot's workflow (written before skill selection), its steps' skills under the rules
+// it was written with: IDs of the ID pattern, repeats allowed (the graph's skill rules skipped too).
+export const legacyEffectiveWorkflowSchema = effectiveOf(flowSchemas(effectiveStepSchema.extend({ skills: ids.optional() })).group);
 
 // Whether a step is the builtin hand-over by its workflow's bindings: its executor bound as kind
 // builtin and its action bound to the handover handler.

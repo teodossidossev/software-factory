@@ -642,6 +642,14 @@ test('skills: a workflow claim refuses an unregistered ID or a bundle that does 
     await putTask(w, 'K-4', 'overrides: implement:skills=tdd+nobody');
     await assert.rejects(w.execution.start('app', 'K-4'), (error: { code?: string; message?: string }) => error.code === 'invalid_content' && error.message === '.software-factory/K-4.md: overrides entry 1: Skill 2 is not registered.');
     await nothingOf(w, 'K-4');
+    // A selected SKILL.md whose front matter holds an alias without its anchor: refused at the claim
+    // by the launch's own transform, never left to stop the job at its launch.
+    const broken = await skillSource(w, 'broken', { 'alias/SKILL.md': '---\nname: *missing\n---\nBody.\n' }, { alias: 'alias' });
+    await writeSkillRegistry(w, [pstack, ux, broken]);
+    await putTask(w, 'K-6', 'overrides: implement:skills=alias');
+    await assert.rejects(w.execution.start('app', 'K-6'), (error: { code?: string; message?: string }) => error.code === 'invalid_content' && error.message === 'skill-sources.json: sources.3.skills: A selected skill\'s SKILL.md front matter is not a YAML mapping without duplicate keys.');
+    await nothingOf(w, 'K-6');
+    await writeSkillRegistry(w, [pstack, ux]);
     // A bundle that is not materialized refuses, without Git: the mirror is there.
     await removeSealed(join(w.env.state, 'skill-sources', 'ux'));
     await putTask(w, 'K-5');
@@ -726,6 +734,8 @@ test('skills: Restart validates early before the runner stops (an invalid one ke
       await original.apply(this, args);
       await workflowWorkspace(w, 'classic');
     };
+    // The next second first: a Restart archives the old run under a name stamped to the second.
+    await new Promise((done) => setTimeout(done, 1010 - (Date.now() % 1000)));
     await w.execution.restart('app', 'K-7');
     const after = await readSnapshot(w, 'K-7');
     assert.equal(Object.hasOwn(after.payload, 'skill_pins'), false);
@@ -813,6 +823,26 @@ test('skills: both snapshot readers keep pinless snapshots as they were and refu
       await write({ ...pinned.payload, skill_pins: pins as never });
       await assert.rejects(readVerifiedSnapshot(dir), (error: { code?: string }) => error.code === 'snapshot_malformed', JSON.stringify(pins).slice(0, 80));
     }
+    // A pinless snapshot keeps the skill rules it was written under: skills on a builtin step and a
+    // repeated ID read as they are, by both readers; with pins, the same lists are malformed.
+    const legacy = (payload: WorkflowSnapshotV1): WorkflowSnapshotV1 => {
+      const copy = structuredClone(payload);
+      const visit = (node: Record<string, unknown>): void => {
+        (node.children as Array<Record<string, unknown>> | undefined)?.forEach(visit);
+        const skills = ({ handover: ['tdd'], implement: ['tdd', 'tdd'] } as Record<string, string[]>)[node.id as string];
+        if (skills !== undefined) {
+          node.skills = skills;
+        }
+      };
+      visit(copy.workflow.flow as unknown as Record<string, unknown>);
+      return copy;
+    };
+    const old = legacy((JSON.parse(pinless.toString('utf8')) as { payload: WorkflowSnapshotV1 }).payload);
+    await write(old);
+    assert.deepEqual(await readWorkflowSnapshot(dir), old);
+    assert.deepEqual((await readVerifiedSnapshot(dir))!.payload, old);
+    await write(legacy(pinned.payload));
+    await assert.rejects(readVerifiedSnapshot(dir), (error: { code?: string }) => error.code === 'snapshot_malformed');
   } finally {
     await shutdown(w);
   }

@@ -730,7 +730,10 @@ test('a writable worktree\'s missing discovery folders are made and masked, thei
   await readOnly.dispose();
   assert.throws(() => frontMatter('---\nname: x\nNo closing line.\n'), /unterminated/);
   assert.throws(() => frontMatter('---\nname: x\nmore ---\n'), /unterminated/, 'a line that only ends in ---');
-  assert.deepEqual(frontMatter('No front matter.\n').doc, undefined);
+  assert.deepEqual(frontMatter('No front matter.\n').fields, undefined);
+  // An alias without its anchor parses without an error and fails only when resolved: refused here.
+  assert.throws(() => frontMatter('---\nname: *missing\n---\nBody\n'), /malformed front matter/);
+  assert.deepEqual(frontMatter('---\nbase: &a x\nname: *a\n---\nBody\n').fields, { base: 'x', name: 'x' });
   assert.equal(frontMatter('---\nname: x\n---\nBody\n').body, 'Body\n');
   // A discovery parent reached through a link (here to a folder outside the worktree without skills):
   // a writing role refuses before anything is mounted, a read-only role (which cannot replace it) runs.

@@ -42,7 +42,7 @@ import type { TaskOverride, TaskWorkflow } from './task-workflow.js';
 import { checkDecisionBindings } from './workflow-decision-policy.js';
 import { checkWorkflow, type Path, type Problem } from './workflow-graph.js';
 import {
-  APPROVAL_POLICY_FIELDS, APPROVAL_STAGE, approvalMode, effectiveWorkflowSchema, type Group, isGroup, type Node, overlaySchema, PATCH_FIELDS, PLAN_REVISION_POLICY_FIELDS,
+  APPROVAL_POLICY_FIELDS, APPROVAL_STAGE, approvalMode, effectiveWorkflowSchema, type Group, isGroup, legacyEffectiveWorkflowSchema, type Node, overlaySchema, PATCH_FIELDS, PLAN_REVISION_POLICY_FIELDS,
   PLAN_REVISION_STAGE, planningSource, PREVIEW_TARGET_ONLY, previewTargets, REQUEST_POLICY_FIELDS, REQUEST_STAGE, type Step, TASK_CHECK_STAGE, type Template, TEMPLATE_ONLY_FIELDS,
   templateSchema,
 } from './workflow-schema.js';
@@ -349,12 +349,13 @@ function checkEffective(root: Json, provenance: WeakMap<object, Provenance>, pat
 // model only on an agent step, skills only on a Claude or Codex one, each registered when registered
 // is given), and the decision bindings against the registry (src/workflow-decision-policy.ts); cite
 // turns the problems into the error thrown. The one validator of checkEffective and validateEffectiveWorkflow.
-function checkTemplate(value: unknown, cite: (problems: Problem[]) => WorkflowError, registered?: ReadonlySet<string>): Template {
-  const parsed = effectiveWorkflowSchema.safeParse(value);
+// legacy: a pinless snapshot's workflow, its skills under the rules it was written with (legacyEffectiveWorkflowSchema).
+function checkTemplate(value: unknown, cite: (problems: Problem[]) => WorkflowError, registered?: ReadonlySet<string>, legacy = false): Template {
+  const parsed = (legacy ? legacyEffectiveWorkflowSchema : effectiveWorkflowSchema).safeParse(value);
   if (!parsed.success) {
     throw cite(issueProblems(parsed.error.issues, value, []));
   }
-  const problems = [...checkWorkflow(parsed.data, registered), ...checkDecisionBindings(parsed.data)];
+  const problems = [...checkWorkflow(parsed.data, registered, !legacy), ...checkDecisionBindings(parsed.data)];
   if (problems.length > 0) {
     throw cite(problems);
   }
@@ -365,9 +366,9 @@ function checkTemplate(value: unknown, cite: (problems: Problem[]) => WorkflowEr
 // each layer (the template schema, then the references and the graph, a literal model only on an
 // agent step, and the decision bindings) without reading the workspace's settings, an overlay or a template file. A
 // WorkflowError carries the diagnostics, each at the field's path in the value (file: workflow),
-// never a supplied value.
-export function validateEffectiveWorkflow(value: unknown): EffectiveWorkflow {
-  return checkTemplate(value, (problems) => new WorkflowError(problems.map((problem) => ({ file: 'workflow', path: fieldPath(problem.path), message: problem.message }))));
+// never a supplied value. legacy: a pinless snapshot's, without the skill selection's rules (checkTemplate).
+export function validateEffectiveWorkflow(value: unknown, legacy = false): EffectiveWorkflow {
+  return checkTemplate(value, (problems) => new WorkflowError(problems.map((problem) => ({ file: 'workflow', path: fieldPath(problem.path), message: problem.message }))), undefined, legacy);
 }
 
 // The overlay merged into root (the template's adopted copy), in place: its bindings, its step

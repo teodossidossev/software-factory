@@ -61,6 +61,7 @@ import {
   type WorkflowArbitrationNoticeV1, type WorkflowDecisionResolution,
 } from '../workflow-decision-records.js';
 import { dispatchBudgetStop } from '../workflow-evaluator.js';
+import { budgetOf } from '../workflow-checkpoint-budget.js';
 import type { VerifiedSnapshot } from '../workflow-snapshot.js';
 import type { EffectiveWorkflow } from '../workflow.js';
 import { registeredCheckouts, type SessionInput, type SessionOutcome, runArbiterSession } from './workflow-agent-launch.js';
@@ -143,7 +144,7 @@ async function proofRecords(ports: WorkflowPorts, job: Job, kind: 'tests' | 'e2e
 
 // The facts of a request (src/workflow-arbiter.ts's ArbiterFacts; unrouted: a classic-route offer the
 // workflow routes by no edge, commandRouted) and the arbiter's seat, or why the request holds for the user.
-export async function gatherFacts(ports: WorkflowPorts, job: Job, checkpoint: WorkflowCheckpointV1, payload: Pick<VerifiedSnapshot['payload'], 'template_id' | 'workflow'>, entry: DecisionRequestEntry): Promise<{ facts: ArbiterFacts; seat: NonNullable<ReturnType<typeof arbiterSeat>> } | { hold: string }> {
+export async function gatherFacts(ports: WorkflowPorts, job: Job, checkpoint: WorkflowCheckpointV1, payload: Pick<VerifiedSnapshot['payload'], 'template_id' | 'workflow' | 'budget_fuse'>, entry: DecisionRequestEntry): Promise<{ facts: ArbiterFacts; seat: NonNullable<ReturnType<typeof arbiterSeat>> } | { hold: string }> {
   const { request } = entry;
   const { workflow } = payload;
   const { jobs } = ports.store;
@@ -177,7 +178,7 @@ export async function gatherFacts(ports: WorkflowPorts, job: Job, checkpoint: Wo
   const gate = await jobs.readGate(job.workspace, job.ticket, job.iteration).catch(() => undefined);
   const workspace = await ports.settings.resolve?.(job.workspace).catch(() => undefined);
   const e2e = await proofRecords(ports, job, 'e2e');
-  const context = contextOf(checkpoint, Date.now());
+  const context = contextOf(checkpoint, Date.now(), budgetOf({ payload }));
   // A guarded Retry is carried out by the guarded Retry (workflow-guarded-retry.ts), never by a command edge.
   const routes = guarded ? [] : request.offers.flatMap(({ handler }) => (Object.hasOwn(CLASSIC_ROUTES, handler) && CLASSIC_ROUTES[handler]!.stops.includes(request.stop_code) ? [{ handler, kind: CLASSIC_ROUTES[handler]!.kind }] : []));
   // A route is admitted as WorkflowRecovery.command evaluates it, an inconclusive E2E comparison's Retry on its projected result included.
@@ -328,7 +329,7 @@ export class WorkflowArbiter {
     if (saved !== undefined) {
       return { entry, attempt: saved };
     }
-    if (!mayLaunch(checkpoint.arbitrations?.[id]) || dispatchBudgetStop(workflow, checkpoint.usage) !== undefined) {
+    if (!mayLaunch(checkpoint.arbitrations?.[id]) || dispatchBudgetStop(workflow, checkpoint.usage, budgetOf(snapshot)) !== undefined) {
       return 'held';
     }
     const gathered = await gatherFacts(ports, job, checkpoint, snapshot.payload, entry);
@@ -356,12 +357,21 @@ export class WorkflowArbiter {
     // Read before anything is reserved: a registry that cannot be read launches nothing.
     const checkouts = await (this.#options.checkouts ?? (() => registeredCheckouts(this.#options.env)))();
     const oversize = input.bytes > MAX_ARBITER_INPUT_BYTES;
+    let barred = false;
     await store.amend((next) => {
+      // The final admission, under the checkpoint's ownership: usage settled meanwhile may reach a cap.
+      barred = !oversize && dispatchBudgetStop(workflow, next.usage, budgetOf(snapshot)) !== undefined;
+      if (barred) {
+        return false;
+      }
       next.arbitrations = { ...next.arbitrations, [id]: { schema_version: 1, request_id: id, attempts: [...(next.arbitrations?.[id]?.attempts ?? []), oversize
         ? { ...attempt, ended_at: attempt.started_at, outcome: 'refused', reason: `The arbiter's input is ${input.bytes} bytes, over ${MAX_ARBITER_INPUT_BYTES}.`, usage: seat.vendor === 'claude' ? { claude_usd: 0 } : { codex_tokens: 0 } }
         : attempt] } };
       return true;
     });
+    if (barred) {
+      return 'held';
+    }
     if (oversize) {
       return 'refused';
     }
@@ -620,6 +630,6 @@ export async function arbitrationOutstanding(ports: WorkflowPorts, job: Job): Pr
   const workflow = recovery.snapshot.payload.workflow;
   const authority = arbiterAuthority(workflow, entry.request, job.workspace);
   const record = recovery.checkpoint.arbitrations?.[entry.request.id]; // A launch the cost caps bar holds at once: no runner.
-  const launchable = mayLaunch(record) && dispatchBudgetStop(workflow, recovery.checkpoint.usage) === undefined;
+  const launchable = mayLaunch(record) && dispatchBudgetStop(workflow, recovery.checkpoint.usage, budgetOf(recovery.snapshot)) === undefined;
   return (authority === 'resolve' || authority === 'propose') && (savedCandidate(record) !== undefined || record?.attempts.at(-1)?.outcome === 'running' || launchable);
 }

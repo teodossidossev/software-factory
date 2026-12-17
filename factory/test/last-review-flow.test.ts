@@ -391,6 +391,34 @@ test('the workflow engine: the last review launches once, when dispatch reaches 
   }
 });
 
+test('the workflow engine and the budget: a simplification pass that offers nothing and a passing last review each settle their bound result\'s cost; the Claude total stays complete through ready', async () => {
+  const { env, repo } = await lastReviewEnv('last-review-workflow-budget', { command: 'true', settings: { ...WORKFLOW_ENV, SF_SIMPLIFY: 'on' } });
+  await putTask(env, repo, 'L-21', 'Greet the reader');
+  // A Fix round first: the simplification pass runs only after review fixes.
+  await script(env, [
+    { write: { 'README.md': 'hello world\n' }, text: 'Report of iteration 1' },
+    { write: { 'README.md': 'hello reader\n' }, text: '| R1 | fixed | Checked now. |' },
+    { write: { '.software-factory/L-21.mr.md': mrText('L-21') }, text: 'prepared' },
+  ]);
+  await reviewScript(env, [{ output: FIX }, { output: CLEAN }, { output: { summary: 'Nothing to simplify.', suggestions: [] } }, { output: ANSWER }]);
+  const served = await serve(env);
+  try {
+    await call(served, 'start', { workspace: 'app', ticket: 'L-21' });
+    await waitFor(served, 'L-21', 'ready_for_human_review', 2);
+    const checkpoint = await checkpointOf(env, 'L-21') as unknown as { attempts: Record<string, { stepId: string; disposition: string; resultRef?: { path: string } }>; usage: { claude_usd: { total: number; complete: boolean } } };
+    const dir = join(env.state, 'jobs', 'app', 'L-21');
+    for (const stepId of ['simplify', 'last_review']) {
+      const record = Object.values(checkpoint.attempts).find((each) => each.stepId === stepId)!;
+      assert.equal(record.disposition, 'completed', stepId);
+      const bound = JSON.parse(await readFile(join(dir, record.resultRef!.path), 'utf8')) as { metrics: { cost_usd: number | null } };
+      assert.equal(typeof bound.metrics.cost_usd, 'number', `${stepId} measured`);
+    }
+    assert.equal(checkpoint.usage.claude_usd.complete, true, JSON.stringify(checkpoint.usage));
+  } finally {
+    await stop(served);
+  }
+});
+
 test('the workflow engine: a last review dispatch reaches on a job without pinned skills and without last_review_skill cannot start: MR preparation stops (mr_failed) naming the setting, never last_review_failed', async () => {
   const env = await newEnv('last-review-workflow-unset', WORKFLOW_ENV);
   const repo = await newRepo(env, 'last-review-workflow-unset-repo', false);

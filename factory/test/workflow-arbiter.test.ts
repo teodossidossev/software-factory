@@ -41,6 +41,7 @@ import { offersFor } from '../src/workflow-decision-policy.js';
 import { type ArbiterReply, type ArbitrationRecordV1, type DecisionCause, pendingRequests, requestId, type WorkflowDecisionRequestV1 } from '../src/workflow-decision-records.js';
 import type { DecisionBinding } from '../src/workflow-schema.js';
 import { canonicalSha256, workflowSnapshotDigest, type WorkflowSnapshotV1, writeWorkflowSnapshot } from '../src/workflow-snapshot.js';
+import type { FrozenBudgetFuse } from '../src/workflow-budget.js';
 import { buildWorkflow, type EffectiveWorkflow } from '../src/workflow.js';
 
 const roots: string[] = [];
@@ -311,6 +312,8 @@ async function world(workspace = FACTORY, options: {
   mode?: string; fixVendor?: string; limits?: Record<string, number | null>; ledger?: LedgerEntry[];
   // Another request to stage, made from the snapshot's digest, the attempt and its evidence.
   request?: (digest: string, attempt: string, evidence: WorkflowDecisionRequestV1['evidence']) => WorkflowDecisionRequestV1;
+  // A frozen budget fuse: the snapshot opted in with it (src/workflow-budget.ts).
+  fuse?: FrozenBudgetFuse;
 } = {}): Promise<World> {
   const root = await mkdtemp(join(tmpdir(), 'sf-arbiter-'));
   roots.push(root);
@@ -328,8 +331,10 @@ async function world(workspace = FACTORY, options: {
   } as unknown as Job;
   await core.jobs.write(created);
   const dir = core.jobs.dir(workspace, 'T-1');
+  const built = buildWorkflow('arb', JSON.stringify(template(options.mode, options.fixVendor, options.limits))).workflow;
   const payload: WorkflowSnapshotV1 = {
-    schema_version: 1, template_id: 'arb', workflow: buildWorkflow('arb', JSON.stringify(template(options.mode, options.fixVendor, options.limits))).workflow, required_check_ids: [], floor_gaps: [], command_fingerprints: {},
+    schema_version: 1, template_id: 'arb', workflow: options.fuse === undefined ? built : { ...built, limits: { ...built.limits, calibrated_budget: true } }, required_check_ids: [], floor_gaps: [], command_fingerprints: {},
+    ...(options.fuse === undefined ? {} : { budget_fuse: options.fuse }),
   };
   const digest = workflowSnapshotDigest(payload);
   await writeWorkflowSnapshot(dir, Buffer.from(`${JSON.stringify({ digest, payload }, null, 2)}\n`));
@@ -539,6 +544,25 @@ test('what holds before any launch: oversize input refused at no cost, a cost ca
   await asRunner(capped.dir, async () => (await checkpointStore(capped.ports, capped.job)).amend((next) => Boolean((next.usage.codex_tokens.total = 100))));
   assert.equal(await asRunner(capped.dir, () => new WorkflowArbiter(capped.ports, { session: none, send: sender, bwrapPath: '/usr/bin/bwrap', checkouts: noCheckouts }).arbitrate(capped.job, resolveWith(capped))), 'held');
   assert.equal((await loaded(capped)).arbitrations, undefined);
+  // A frozen fuse's calibrated Codex stop (median 30: 90) holds the same way, at exactly 90.
+  const coverage = { unpointed_runs: 0, undated_landings: 0, truncated: 0, unreadable: 0, events_skipped: 0, scan_incomplete: false };
+  const fuse: FrozenBudgetFuse = {
+    window_start: '2026-09-13T09:00:00.000Z', window_end: STARTED, coverage,
+    providers: { claude: { median: null, warning: null, stop: null, reason: 'insufficient_samples', measured: 0 }, codex: { median: 30, warning: 60, stop: 90, reason: null, measured: 5 } },
+  };
+  const fused = await world(FACTORY, { fuse });
+  await asRunner(fused.dir, async () => (await checkpointStore(fused.ports, fused.job)).amend((next) => Boolean((next.usage.codex_tokens.total = 90))));
+  assert.equal(await asRunner(fused.dir, () => new WorkflowArbiter(fused.ports, { session: none, send: sender, bwrapPath: '/usr/bin/bwrap', checkouts: noCheckouts }).arbitrate(fused.job, resolveWith(fused))), 'held');
+  assert.equal((await loaded(fused)).arbitrations, undefined);
+  // The reservation's own admission: a settlement that lands after the admission read, before the
+  // reservation's write (here while the checkouts are read), holds it with nothing reserved.
+  const raced = await world(FACTORY, { fuse });
+  const settleMeanwhile = async (): Promise<string[]> => {
+    await (await checkpointStore(raced.ports, raced.job)).amend((next) => Boolean((next.usage.codex_tokens.total = 95)));
+    return [];
+  };
+  assert.equal(await asRunner(raced.dir, () => new WorkflowArbiter(raced.ports, { session: none, send: sender, bwrapPath: '/usr/bin/bwrap', checkouts: settleMeanwhile }).arbitrate(raced.job, resolveWith(raced))), 'held');
+  assert.deepEqual([(await loaded(raced)).arbitrations, (await loaded(raced)).usage.codex_tokens.total], [undefined, 95]);
   const mixed = await world(FACTORY, { fixVendor: 'codex' });
   assert.equal(await asRunner(mixed.dir, () => new WorkflowArbiter(mixed.ports, { session: none, send: sender, bwrapPath: '/usr/bin/bwrap', checkouts: noCheckouts }).arbitrate(mixed.job, resolveWith(mixed))), 'held');
   assert.equal(none.calls.length, 0);

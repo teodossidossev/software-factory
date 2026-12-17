@@ -23,7 +23,7 @@ import { E2E_BASELINE_PREFIX, hiddenUnder, runE2eBaseline } from '../src/executi
 import { runE2eCommand } from '../src/e2e-command.js';
 import { pathDenials } from '../src/sandbox-denials.js';
 import { BWRAP_CANNOT_START, bubblewrapStarts } from './support/fake-bwrap.js';
-import { comparisonStop } from '../src/execution/workflow-dispatch-adapters.js';
+import { comparisonStop } from '../src/execution/workflow-command-adapters.js';
 import { GuardedCommand, type WorkflowCommandLaunch } from '../src/execution/workflow-command-launch.js';
 import { E2E_BASELINE_INCONCLUSIVE, E2E_BASELINE_NO_FIX, E2E_BASELINE_REPRODUCED, workflowStop } from '../src/execution/workflow-dispatch.js';
 import { type HeldLock, tryLock } from '../src/pid-lock.js';
@@ -1271,7 +1271,7 @@ test('inconclusive comparison stop: the arbiter admits the Retry route as the co
   const gated = await gateAt({ disposition: 'inconclusive', target_commit: TARGET }, inconclusiveComparison);
   assert.equal(gated.job.error?.code, 'e2e_unavailable');
   const payload = { template_id: 'classic', workflow: gated.workflow };
-  const context = contextOf(gated.checkpoint, Date.now());
+  const context = contextOf(gated.checkpoint, Date.now(), undefined);
   // The join's result is fail: unprojected, the stock retry_e2e_unavailable (from needs_human) does not match.
   assert.equal(commandRouted(payload, gated.checkpoint, 'retry', 'e2e_unavailable', context), false);
   const from = await comparisonRetryFrom(gated.dir, gated.job, gated.checkpoint, gated.workflow, 'retry', 'e2e_unavailable');
@@ -1299,7 +1299,7 @@ test('inconclusive comparison stop: an owned Say matches the stock say_e2e_unava
     return true;
   });
   const payload = { template_id: 'classic', workflow: gated.workflow };
-  const context = contextOf(owned, Date.now());
+  const context = contextOf(owned, Date.now(), undefined);
   const say ={ ...context, facts: { ...context.facts, command_say: true } };
   assert.equal(commandRouted(payload, owned, 'say', 'e2e_unavailable', say), false);
   const from = await comparisonRetryFrom(gated.dir, gated.job, owned, gated.workflow, 'say', 'e2e_unavailable');

@@ -1128,6 +1128,44 @@ const nextMove = async (jobs: JobStore, ticket: string, after: string): Promise<
   (await eventsOf(jobs, ticket)).find((event) => (event.state as { from?: string } | undefined)?.from === 'working' && typeof event.ts === 'string' && event.ts >= after);
 
 
+test('the budget: the simplification pass\'s offer settles its attempt once with the pass\'s measured cost, leaving the Claude total complete', TIMEOUT, async () => {
+  const { jobs, served } = await simplifyOffered('budget-simplify-cost', 'event:never_written', [], []);
+  try {
+    const checkpoint = JSON.parse(await readFile(join(jobs.dir('app', 'K-1'), CHECKPOINT_FILE), 'utf8')) as WorkflowCheckpointV1;
+    const pass = Object.values(checkpoint.attempts).find((record) => record.stepId === 'simplify')!;
+    const sidecar = JSON.parse(await readFile(join(jobs.dir('app', 'K-1'), pass.resultRef!.path), 'utf8')) as { metrics: { cost_usd: number | null } };
+    assert.equal(pass.disposition, 'completed');
+    assert.equal(typeof sidecar.metrics.cost_usd, 'number');
+    assert.equal(checkpoint.usage.claude_usd.complete, true, JSON.stringify(checkpoint.usage));
+    assert.ok(checkpoint.usage.claude_usd.total >= sidecar.metrics.cost_usd!);
+  } finally {
+    await stop(served);
+  }
+});
+
+test('the budget: MR preparation after a Skip settles each agent step with what it measured: the MR text step with its own turn\'s record (complete exactly when that turn reported its cost)', TIMEOUT, async () => {
+  const { env, jobs, served } = await simplifyOffered('budget-mr-prep', 'event:never_written', [], [{ output: CLEAN }]);
+  try {
+    const accepted = await runCli(env, ['accept', 'app', 'K-1']);
+    assert.equal(accepted.code, 0, accepted.stderr);
+    await settled(jobs, 'K-1', (job) => job.state === 'ready_for_human_review');
+    const checkpoint = JSON.parse(await readFile(join(jobs.dir('app', 'K-1'), CHECKPOINT_FILE), 'utf8')) as WorkflowCheckpointV1;
+    const mrText = Object.values(checkpoint.attempts).filter((record) => record.stepId === 'mr_text');
+    assert.ok(mrText.length > 0 && mrText.every((record) => record.disposition === 'completed'), JSON.stringify(mrText));
+    // The MR text turn's own record: a resumed session's first turn in a new runner reports no cost (src/session.ts).
+    const dir = jobs.dir('app', 'K-1');
+    const turns = await Promise.all((await readdir(dir)).filter((name) => name.startsWith('implementer.result-'))
+      .map(async (name) => JSON.parse(await readFile(join(dir, name), 'utf8')) as { implementer: { kind: string }; metrics: { cost_usd: number | null } }));
+    const mrTurn = turns.find((turn) => turn.implementer.kind === 'mr_text')!;
+    // Every other Claude step measured (the turns, the reviews, the simplification pass): the total is complete exactly when the MR text turn reported its cost.
+    assert.equal(checkpoint.usage.claude_usd.complete, mrTurn.metrics.cost_usd !== null, JSON.stringify([checkpoint.usage, mrTurn.metrics]));
+    const measured = turns.filter((turn) => turn.implementer.kind === 'implementation').reduce((total, turn) => total + (turn.metrics.cost_usd ?? 0), 0);
+    assert.ok(checkpoint.usage.claude_usd.total >= measured + (mrTurn.metrics.cost_usd ?? 0) - 1e-9);
+  } finally {
+    await stop(served);
+  }
+});
+
 test('a Skip cut after its record, before its simplify_chosen event: at its stop no other command is admitted; the next command through sf serve starts the runner, which reconciles the Skip once (its event, its publication), and only then handles the command; never pinned', TIMEOUT, async () => {
   const { env, jobs, mark, served } = await simplifyOffered('replay-skip-event', 'event:simplify_chosen', [], [{ output: CLEAN }]);
   try {

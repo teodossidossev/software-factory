@@ -720,6 +720,7 @@ test('the printed YAML: keys sorted, two-space indents, joins filled in, explici
     '  kind: sequential',
     'id: mini',
     'limits:',
+    '  calibrated_budget: false',
     '  codex_tokens: null',
     '  cost_usd: 1.5',
     '  iterations: 3',
@@ -2219,4 +2220,33 @@ test('skills: parallel children of one action handler carry one list (absent and
   // An overlay that changes one sibling's list is refused at its field.
   const overlay = 'schema_version: 1\nextends: par\nsteps:\n  r1: {skills: []}\n';
   assert.deepEqual(failureSync(() => buildWorkflow('par', template(['code-review']), { workspace: 'demo', text: overlay })), [`workflows/demo.yaml:${at(overlay, 'skills')}: steps.r1.skills: Parallel steps of one handler take the same skills.`]);
+});
+
+test('the budget fuse\'s switch: limits.calibrated_budget defaults to false (classic, a template without it); an overlay sets it with limits alone, an explicit false over a template\'s true; every other limit, a missing value or a non-boolean is refused at its overlay field; the JSON Schema has it', async () => {
+  const { workflow: classic } = await loadWorkflow('demo', await settings());
+  assert.equal(classic.limits.calibrated_budget, false);
+  assert.equal(buildWorkflow('mini', mini([A])).workflow.limits.calibrated_budget, false);
+  const on = 'schema_version: 1\nextends: classic\nlimits: {calibrated_budget: true}\n';
+  const loaded = await loadWorkflow('demo', await settings(on));
+  assert.deepEqual([loaded.workflow.limits.calibrated_budget, loaded.workflow.limits.cost_usd, loaded.overlay], [true, null, 'workflows/demo.yaml']);
+  // Each layer: the template's default, then the overlay's value.
+  assert.deepEqual(loaded.layers().map((layer) => [layer.layer, layer.workflow.limits.calibrated_budget]), [['template', false], ['overlay', true]]);
+  const opted = mini([A]).replace('limits: {iterations: 3, cost_usd: 1.5, codex_tokens: null}', 'limits: {iterations: 3, cost_usd: 1.5, codex_tokens: null, calibrated_budget: true}');
+  assert.equal(buildWorkflow('mini', opted).workflow.limits.calibrated_budget, true);
+  const off = 'schema_version: 1\nextends: mini\nlimits: {calibrated_budget: false}\n';
+  const overridden = buildWorkflow('mini', opted, { workspace: 'demo', text: off }).workflow;
+  assert.deepEqual([overridden.limits.calibrated_budget, overridden.limits.cost_usd], [false, 1.5]);
+  for (const [text, field, message] of [
+    ['schema_version: 1\nextends: mini\nlimits: {calibrated_budget: yes please}\n', 'calibrated_budget', 'limits.calibrated_budget: Expected boolean.'],
+    ['schema_version: 1\nextends: mini\nlimits: {calibrated_budget: true, cost_usd: 9}\n', 'cost_usd', 'limits.cost_usd: Unknown field.'],
+  ] as const) {
+    assert.deepEqual(failureSync(() => buildWorkflow('mini', opted, { workspace: 'demo', text })), [`workflows/demo.yaml:${at(text, field)}: ${message}`], text);
+  }
+  const empty = 'schema_version: 1\nextends: mini\nlimits: {}\n';
+  assert.deepEqual(failureSync(() => buildWorkflow('mini', opted, { workspace: 'demo', text: empty })).map((line) => line.replace(/^workflows\/demo\.yaml:\d+:\d+: /, '')), ['limits.calibrated_budget: Required field is missing.']);
+  // The generated schema: the template's limits take it (optional), the overlay's limits require it alone.
+  const options = workflowJsonSchema().oneOf as Array<{ properties: { limits: { properties: Record<string, { type?: string }>; required?: string[]; additionalProperties?: boolean } } }>;
+  assert.equal(options[0]!.properties.limits.properties.calibrated_budget!.type, 'boolean');
+  assert.ok(!(options[0]!.properties.limits.required ?? []).includes('calibrated_budget'));
+  assert.deepEqual([Object.keys(options[1]!.properties.limits.properties), options[1]!.properties.limits.required, options[1]!.properties.limits.additionalProperties], [['calibrated_budget'], ['calibrated_budget'], false]);
 });

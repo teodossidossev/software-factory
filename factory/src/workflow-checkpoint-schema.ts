@@ -34,6 +34,7 @@ import { FactoryError } from './errors.js';
 import { canonical, canonicalSha256, isRecord, SHA256, stateError, type VerifiedSnapshot } from './workflow-snapshot.js';
 import { type ContinuationIntent, intentSchema as journalSchema } from './workflow-continuation-journal.js';
 import { type HookReceiptV1, hookReceiptSchema, hooksCoherent, type HookStagedResult, resultEvidenceSchema } from './workflow-hook-checkpoint.js';
+import { budgetEventId, type BudgetWarning, budgetWarningSchema, USAGE_OF } from './workflow-budget.js';
 
 export const CHECKPOINT_FILE = 'workflow.checkpoint.json';
 
@@ -77,6 +78,10 @@ export interface AttemptRecord {
   // A reused check: the original passing run, by its iteration and attempt.
   sourceRef?: CommandSource;
   accept?: AcceptRecord;
+  // When a stock launch of the attempt passed the final budget admission (src/execution/workflow-stock-launch.ts).
+  admitted_at?: string;
+  // The sessions of the attempt already charged to the totals, by their records' ids (src/execution/workflow-sessions.ts).
+  settled_sessions?: string[];
   // A failed e2e attempt's comparison with the job's frozen delivery target (src/workflow-e2e-baseline.ts).
   e2eBaseline?: E2eBaselineRecord;
 }
@@ -175,6 +180,9 @@ export interface WorkflowCheckpointV1 {
   // attempt's after hooks read, by attempt (src/workflow-hook-checkpoint.ts); absent reads as none.
   hook_receipts?: HookReceiptV1[];
   hook_results?: Record<string, HookStagedResult>;
+  // The run's budget warning, committed with the first settlement that reached a frozen warning
+  // (src/workflow-checkpoint-budget.ts); absent: none reached.
+  budget_warning?: BudgetWarning;
 }
 
 // The actions a continuation carries out, and where it goes: the workflow's decision (its classic
@@ -225,6 +233,10 @@ const stopReason = z.union([
   z.strictObject({ code: z.enum(['edge_cap', 'iteration_cap']), cap: z.int().min(1), ...edgeRef }),
   z.strictObject({ code: z.literal('unresolved_edge_cap'), ...edgeRef }),
   z.strictObject({ code: z.enum(['cost_cap', 'usage_incomplete']), usage: z.enum(['claude_usd', 'codex_tokens']) }),
+  // An enriched cost stop (src/workflow-budget.ts): its usage the provider's, its total at or over the cap.
+  z.strictObject({
+    code: z.literal('cost_cap'), usage: z.enum(['claude_usd', 'codex_tokens']), provider, measured_total: z.number().min(0), effective_cap: z.number().positive(), source: z.enum(['absolute', 'calibrated']),
+  }).refine((reason) => USAGE_OF[reason.provider] === reason.usage && reason.measured_total >= reason.effective_cap),
   z.strictObject({ code: z.enum(['e2e_baseline_reproduced', 'e2e_baseline_no_fix', 'e2e_baseline_inconclusive']) }),
 ]);
 const rule = z.union([z.strictObject({ kind: z.enum(['entry', 'sequential', 'complete', 'provider_reset']) }), z.strictObject({ kind: z.literal('edge'), ...edgeRef })]);
@@ -255,6 +267,7 @@ const attemptRecord = z.strictObject({
   stepId: id, startedAt: time, usageKeys: z.array(provider), disposition: z.enum(['active', 'interrupted', 'completed']), artifacts: z.array(z.string()),
   adapterAttempt: attemptId.optional(), resultRef: resultRefSchema.optional(), sourceRef: commandSource.optional(),
   accept: z.strictObject({ at: time, code: id, targetAttempt: attemptId }).optional(),
+  admitted_at: time.optional(), settled_sessions: z.array(attemptId).optional(),
   e2eBaseline: z.strictObject({ disposition: z.enum(BASELINE_DISPOSITIONS), target_commit: z.string().regex(COMMIT), path: z.string().min(1).nullable(), sha256: sha256.nullable() }).optional(),
 });
 const joinRecord = z.strictObject({
@@ -295,6 +308,7 @@ const checkpointSchema = z.strictObject({
   arbitration_notices: z.record(z.string().regex(SHA256), arbitrationNoticeSchema).optional(),
   hook_receipts: z.array(hookReceiptSchema).optional(),
   hook_results: z.record(attemptId, z.strictObject({ original: result, ref: resultRefSchema.nullable() })).optional(),
+  budget_warning: budgetWarningSchema.optional(),
 });
 
 // The key of an effect: the canonical SHA-256 of its intent's fields but key and attempt.
@@ -337,7 +351,8 @@ export function effectSettled({ receipt, proof }: EffectRecord, disposition: Att
 // snapshot (src/workflow-decision-records.ts's entryCoherent).
 function coherent(checkpoint: WorkflowCheckpointV1): boolean {
   return Object.entries(checkpoint.decision_requests ?? {}).every(([key, entry]) => entryCoherent(key, entry, checkpoint)) && coherentRun(checkpoint)
-    && Object.entries(checkpoint.continuations ?? {}).every(([key, record]) => continuationCoherent(checkpoint, key, record)) && arbitrationCoherent(checkpoint) && hooksCoherent(checkpoint);
+    && Object.entries(checkpoint.continuations ?? {}).every(([key, record]) => continuationCoherent(checkpoint, key, record)) && arbitrationCoherent(checkpoint) && hooksCoherent(checkpoint)
+    && (checkpoint.budget_warning === undefined || checkpoint.budget_warning.event_id === budgetEventId(checkpoint.workspace, checkpoint.ticket, checkpoint.created_at, 'budget_warning'));
 }
 
 // The arbiter's records hold together: each arbitration is of a request of the run, under its ID,

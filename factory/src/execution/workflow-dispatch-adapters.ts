@@ -35,15 +35,16 @@ import { type CommandKind, evaluateCommand, evaluateSequential, isCommandEdge, t
 import { jobEngine, runEngine } from './workflow-dispatch.js';
 import { isStockTransition, OWNERSHIP_FACTS, place, STOCK_EDGES } from '../workflow-graph.js';
 import { isGroup } from '../workflow-schema.js';
-import { e2eAttemptOf, verifiedBaseline } from '../workflow-e2e-baseline.js';
 import type { VerifiedSnapshot } from '../workflow-snapshot.js';
 import type { EffectiveWorkflow } from '../workflow.js';
-import { type Check, FLOOR_UNMET, floorRetry, floorRetryAsked } from './workflow-command-adapters.js';
+import { type Check, comparisonStop, FLOOR_UNMET, floorRetry, floorRetryAsked } from './workflow-command-adapters.js';
 import { handedSays, heldSay, owedSays, requeueSay, retireSay, type RunnerRequest, sayDelivered, sayScope } from '../runner.js';
 import { repairEffects, settleDecisionJournals, settleJournal } from './continuation-effects.js';
 import { journalDone } from './continuation-journal.js';
 export { journalPublishes } from './continuation-journal.js';
 import { positionOf } from '../workflow-checkpoint.js';
+import { budgetOf } from '../workflow-checkpoint-budget.js';
+import { admittedOrStopped } from './workflow-budget.js';
 import { planParallel } from '../workflow-parallel.js';
 import { checkpointStore, contextOf, validateRecovery, type WorkflowPorts } from './workflow-dispatch-recovery.js';
 import { worktreeProofTree } from './test-result-hooks.js';
@@ -297,24 +298,6 @@ export async function verifiedUnavailable(jobs: Pick<JobStore, 'readTests' | 'di
   }
 }
 
-// Whether the cursor's stop is an inconclusive E2E comparison's (src/workflow-e2e-baseline.ts): the
-// e2e attempt it originates from (its join's e2e child, or a standalone e2e step's own attempt),
-// completed with a bound failed result, carries a comparison that is inconclusive, or whose proof does
-// not hold against the job's target (verifiedBaseline).
-export async function comparisonStop(jobDir: string, job: Pick<Job, 'target_commit'>, checkpoint: WorkflowCheckpointV1, workflow: EffectiveWorkflow): Promise<boolean> {
-  const attempt = e2eAttemptOf(checkpoint, workflow, checkpoint.position.attempt);
-  const record = attempt === undefined ? undefined : checkpoint.attempts[attempt];
-  if (record?.disposition !== 'completed' || record.e2eBaseline === undefined || record.resultRef === undefined) {
-    return false;
-  }
-  const result = await readBoundResult(jobDir, record.resultRef);
-  if (result === undefined || result.step !== 'e2e' || result.status !== 'fail') {
-    return false;
-  }
-  const verdict = await verifiedBaseline(jobDir, job, checkpoint, attempt);
-  return verdict === 'inconclusive' || verdict === 'unverified';
-}
-
 // The stops a stock command edge reads as facts (the classic stop codes, each true only for the job's
 // own stop), and the check each check fact needs planned in the preparation attempt.
 export const STOP_FACTS = ['gate_rounds', 'gate_budget', 'gate_failed', 'review_churn', 'review_disputed', 'iteration_limit', 'simplify_offered', 'tests_failed', 'e2e_failed', 'tests_unavailable', 'e2e_unavailable', 'escalated'] as const;
@@ -504,13 +487,17 @@ export async function settleSimplifyOffer(ports: WorkflowPorts, job: Job, ref: {
       return publishHalted(ports, job, done);
     }
     current = done.checkpoint;
-    const decision = evaluateSequential(workflow, positionOf(current), done.result, contextOf(current, Date.now()));
+    const decision = evaluateSequential(workflow, positionOf(current), done.result, contextOf(current, Date.now(), budgetOf(snapshot)));
     if (decision.kind !== 'advance' || decision.to === null || stepHandler(workflow, decision.to) !== 'simplify') {
       return false;
     }
     await store.stageDecision(`result:${clean}`, decision);
     current = await store.applyDecision(`result:${clean}`);
-    current = await store.beginAttempt(positionOf(current), new Date().toISOString(), usageKeysOf(workflow, decision.to));
+    const begun = await admittedOrStopped(ports, job, () => store.beginAttempt(positionOf(current!), new Date().toISOString(), usageKeysOf(workflow, decision.to!)));
+    if (begun === undefined) {
+      return true; // refused by the final admission: its budget stop published instead of the offer
+    }
+    current = begun;
   }
   const attempt = active(current);
   const sidecar = await readOwnEvidence(join(ports.store.jobs.dir(job.workspace, job.ticket), ref.path)).catch(() => undefined);
@@ -518,11 +505,14 @@ export async function settleSimplifyOffer(ports: WorkflowPorts, job: Job, ref: {
     return false;
   }
   const resultRef: BoundResultRef = { attempt: ref.id, path: ref.path, step: 'simplify', iteration: job.iteration, sha256: sidecar.sha256 };
-  if ((await readBoundResult(ports.store.jobs.dir(job.workspace, job.ticket), resultRef)) === undefined) {
+  const bound = await readBoundResult(ports.store.jobs.dir(job.workspace, job.ticket), resultRef);
+  if (bound === undefined) {
     return false;
   }
   await store.bindResult(attempt, { adapterAttempt: ref.id, resultRef });
-  const done = await completeHooked(ports, job, store, attempt, { stepId: current.position.stepId, attempt, status: 'needs_human', findings: [] }, true, (hooked) => store.completeAttempt(hooked.result, {}, completion(hooked)));
+  // The pass's measured Claude cost settles the attempt once (null: unknown, its total incomplete).
+  const usage = { claude: 'metrics' in bound ? bound.metrics.cost_usd : null };
+  const done = await completeHooked(ports, job, store, attempt, { stepId: current.position.stepId, attempt, status: 'needs_human', findings: [] }, true, (hooked) => store.completeAttempt(hooked.result, usage, completion(hooked)));
   return done.kind !== 'done' || done.failed ? publishHalted(ports, job, done) : false;
 }
 
@@ -562,7 +552,7 @@ export async function applyContinuation(ports: WorkflowPorts, job: Job, key: str
   const node = place(workflow.flow).find((placed) => placed.node.id === decision.to)?.node;
   // A parallel destination's join, begun with it; completed here when a cut came between the two.
   if (node !== undefined && isGroup(node) && node.kind === 'parallel' && current.joins?.[current.position.attempt!] === undefined) {
-    current = await store.beginJoin(planParallel(workflow, { ...positionOf(current), attempt: current.position.attempt! }, contextOf(current, Date.now())), at, (childId) => usageKeysOf(workflow, childId));
+    current = await store.beginJoin(planParallel(workflow, { ...positionOf(current), attempt: current.position.attempt! }, contextOf(current, Date.now(), budgetOf(snapshot))), at, (childId) => usageKeysOf(workflow, childId));
   }
   await store.setContinuationDestination(key, current.position.attempt!);
 }

@@ -22,6 +22,7 @@
 // decision publishes: a stop's job.error and the stop row whose actions (src/stops.ts) the user is
 // offered, or a hold that keeps the job's state without an error.
 import { AsyncLocalStorage } from 'node:async_hooks';
+import type { DecisionNote } from '../decision-records.js';
 import { FactoryError } from '../errors.js';
 import type { Job, JobAction, JobState } from '../jobs.js';
 import { type RunnerRequest, type RunnerWork, sayScope } from '../runner.js';
@@ -37,6 +38,7 @@ import { skillHeld, skillHeldRefusal } from './agent-holds.js';
 import { atGuardedStop, guardedRetryAt } from './workflow-guarded-retry.js';
 import { refuseAtHookStop } from './workflow-hook-holds.js';
 import { cancelAfterHooks } from './workflow-dispatch-hooks.js';
+import { costStopMessage } from '../workflow-budget.js';
 
 export type Engine = 'classic' | 'workflow';
 // Runs work with the job's run pinned to classic (kind) just before work's first change (Core's).
@@ -65,6 +67,27 @@ export const continuationScope = new AsyncLocalStorage<string>();
 export interface ClassicPair {
   code: string;
   message: string;
+}
+
+// What a stop the gate publishes carries of the classic step it replaces: its code and message, its
+// notification lines, its decision note; its state change's action (a check's stop is tests's).
+export interface ClassicStop {
+  classic?: ClassicPair;
+  lines?: string[];
+  note?: DecisionNote;
+  // handover_due, for the commit's gate: readyStep's decision.
+  handoverDue?: boolean;
+  // What the classic step writes before its own stop (a Fix round's ledger): run before a stop's
+  // state change, never when the classic continuation runs.
+  beforeStop?: () => Promise<void>;
+  // A failed check's bound message (the test or e2e step's failedMessage): the stop of its Fix
+  // edge's cap (tests_fix, e2e_fix) carries it with tests_failed or e2e_failed.
+  failedMessage?: string;
+  // The action handlers the classic continuation runs next (a Fix turn, the review round's reviewers,
+  // Clean, MR preparation's children, the commit, the hand-over): a step the evaluator selects that is
+  // not one of them stops the job (workflow_route_unsupported), so classic never runs a step the
+  // workflow did not choose. Absent: no check (a step completed in passing, the end of the flow).
+  expect?: readonly string[];
 }
 
 // What a workflow stop publishes: a stop with its error and its row's actions, or a hold of the job's
@@ -120,7 +143,7 @@ export function workflowStop(reason: StopReason, at: string, classic?: ClassicPa
     case 'unresolved_edge_cap':
       return stopOf({ code: 'workflow_unresolved_edge_cap', message: `Workflow edge ${reason.edgeId} has no resolved limit.` }, 'other');
     case 'cost_cap':
-      return stopOf({ code: 'workflow_cost_cap', message: `Workflow cost limit reached for ${reason.usage}.` }, 'other');
+      return stopOf({ code: 'workflow_cost_cap', message: costStopMessage(reason) }, 'other');
     case 'usage_incomplete':
       return stopOf({ code: 'workflow_usage_incomplete', message: `Workflow usage is incomplete for ${reason.usage}.` }, 'other');
     // The E2E comparison's stops (src/workflow-e2e-baseline.ts): its e2e_failed rows keep Accept over

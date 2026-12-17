@@ -6,7 +6,7 @@
 // that becomes ready; then the effects: commit and push receipts, exact proof, absence, ambiguity
 // and its explicit resolution.
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, test } from 'node:test';
@@ -18,7 +18,11 @@ import { positionOf, WorkflowCheckpointStore } from '../src/workflow-checkpoint.
 import { CHECKPOINT_FILE, effectKey, type EffectIntent, type EffectProof, type SessionReference, type WorkflowCheckpointV1 } from '../src/workflow-checkpoint-schema.js';
 import type { ProviderLimit } from '../src/workflow-evaluator.js';
 import { recoverWorkflow, type RecoveryOptions, type RecoveryOutcome } from '../src/workflow-recovery.js';
-import { workflowSnapshotDigest, type WorkflowSnapshotV1, writeWorkflowSnapshot } from '../src/workflow-snapshot.js';
+import { readVerifiedSnapshot, workflowSnapshotDigest, type WorkflowSnapshotV1, writeWorkflowSnapshot } from '../src/workflow-snapshot.js';
+import { budgetEventId, type BudgetWarning, type FrozenBudgetFuse } from '../src/workflow-budget.js';
+import { BudgetRefusal } from '../src/workflow-checkpoint-budget.js';
+import { admitStockLaunch, stockLaunch } from '../src/execution/workflow-stock-launch.js';
+import type { Job, JobStore } from '../src/jobs.js';
 
 const root = await mkdtemp(join(tmpdir(), 'sf-recovery-'));
 after(() => rm(root, { recursive: true, force: true }));
@@ -102,6 +106,9 @@ function readyAt(outcome: RecoveryOutcome, stepId: string): string {
 }
 
 const checkpointOf = (outcome: RecoveryOutcome): WorkflowCheckpointV1 => (outcome as { checkpoint: WorkflowCheckpointV1 }).checkpoint;
+
+// A cost stop at an absolute Claude cap: what reached it.
+const absoluteCost = (total: number, cap: number): unknown => ({ code: 'cost_cap', usage: 'claude_usd', provider: 'claude', measured_total: total, effective_cap: cap, source: 'absolute' });
 const bytesOf = (store: WorkflowCheckpointStore): Promise<string> => readFile(join(store.jobDir, CHECKPOINT_FILE), 'utf8');
 
 test('no checkpoint: no_checkpoint; a fresh one is allocated its first attempt with no session', async () => {
@@ -257,7 +264,7 @@ test('cost caps: a total at the cap and incomplete usage stop as cost_stop, befo
   const attempt = readyAt(await recover(over), 'a');
   await over.completeAttempt({ stepId: 'a', attempt, status: 'pass', findings: [] }, { claude: 1.5 });
   const stopped = await recover(over);
-  assert.deepEqual([stopped.kind, (stopped as { decision: { reason: unknown } }).decision.reason], ['cost_stop', { code: 'cost_cap', usage: 'claude_usd' }]);
+  assert.deepEqual([stopped.kind, (stopped as { decision: { reason: unknown } }).decision.reason], ['cost_stop', absoluteCost(1.5, 1)]);
 
   const missing = await job(flow({ ...OPEN, cost_usd: 10 }));
   const first = readyAt(await recover(missing), 'a');
@@ -305,7 +312,7 @@ test('a staged decision never dispatches past the budget: a staged retry after a
   assert.equal(stopped.kind, 'cost_stop');
   await over.stageDecision('user:move', { source: positionOf(checkpointOf(stopped)), findings: [], iterationDelta: 0, kind: 'advance', to: 'b', rule: { kind: 'sequential' } });
   const moved = await recover(over);
-  assert.deepEqual([moved.kind, (moved as { decision: { at: string; reason: unknown } }).decision.at, (moved as { decision: { reason: unknown } }).decision.reason], ['cost_stop', 'b', { code: 'cost_cap', usage: 'claude_usd' }]);
+  assert.deepEqual([moved.kind, (moved as { decision: { at: string; reason: unknown } }).decision.at, (moved as { decision: { reason: unknown } }).decision.reason], ['cost_stop', 'b', absoluteCost(1.5, 1)]);
   assert.deepEqual([checkpointOf(moved).position, Object.keys(checkpointOf(moved).attempts)], [{ stepId: 'b', attempt: null }, [attempt]]);
 });
 
@@ -350,14 +357,14 @@ test('the budget on wake: an auto reset over the cap, and a manual release over 
   const reset = NOW + 1_000;
   const auto = await limited('auto', reset, { ...OPEN, cost_usd: 1 }, 2);
   const woken = await recover(auto.store, { now: reset });
-  assert.deepEqual([woken.kind, (woken as { decision: { reason: unknown } }).decision.reason], ['cost_stop', { code: 'cost_cap', usage: 'claude_usd' }]);
+  assert.deepEqual([woken.kind, (woken as { decision: { reason: unknown } }).decision.reason], ['cost_stop', absoluteCost(2, 1)]);
   assert.deepEqual(checkpointOf(woken).decisions.applied, [`reset:${auto.attempt}`]);
 
   const manual = await limited('manual', reset, { ...OPEN, cost_usd: 1 }, 2);
   const held = await recover(manual.store, { now: reset });
   assert.equal(held.kind, 'human_stop');
   const released = await recover(manual.store, { now: reset, manualReset: positionOf(checkpointOf(held)) });
-  assert.deepEqual([released.kind, (released as { decision: { reason: unknown } }).decision.reason], ['cost_stop', { code: 'cost_cap', usage: 'claude_usd' }]);
+  assert.deepEqual([released.kind, (released as { decision: { reason: unknown } }).decision.reason], ['cost_stop', absoluteCost(2, 1)]);
   assert.equal((await recover(manual.store, { now: reset, manualReset: positionOf(checkpointOf(held)) })).kind, 'cost_stop');
 });
 
@@ -679,4 +686,235 @@ test('a delivery step that did not complete, alone or as a group\'s child, owned
   assert.deepEqual([child.kind, (child as { stepId: string }).stepId, (child as { attempt: string }).attempt], ['delivery_interrupted', 'c2', c2]);
   const after = checkpointOf(child);
   assert.deepEqual([after.attempts[c2]!.disposition, after.attempts[group]!.disposition, after.joins![group]!.childAttempts.c2, after.superseded], ['interrupted', 'active', c2, 'delivery']);
+});
+
+// The budget fuse (src/workflow-budget.ts, src/workflow-checkpoint-budget.ts): a fuse whose Claude
+// median is 1 USD (warning 2, stop 3) and whose Codex cohort is sparse.
+const COVERAGE = { unpointed_runs: 0, undated_landings: 0, truncated: 0, unreadable: 0, events_skipped: 0, scan_incomplete: false };
+const FUSE: FrozenBudgetFuse = {
+  window_start: '2026-09-13T09:00:00.000Z', window_end: JOB.created_at, coverage: COVERAGE,
+  providers: { claude: { median: 1, warning: 2, stop: 3, reason: null, measured: 5 }, codex: { median: null, warning: null, stop: null, reason: 'insufficient_samples', measured: 1 } },
+};
+const FUSED_JOB = { ...JOB, engine: 'workflow' as const, iteration: 2 };
+
+// An opted-in job's snapshot bytes: the workflow's limits with calibrated_budget on, and the fuse
+// unless null; held by this process as its runner. warnings: what the store's publication hook got.
+async function fusedJob(workflow: EffectiveWorkflow, fuse: FrozenBudgetFuse | null = FUSE): Promise<{ store: WorkflowCheckpointStore; dir: string; warnings: BudgetWarning[] }> {
+  jobs += 1;
+  const dir = join(root, `job-${jobs}`);
+  const opted = { ...workflow, limits: { ...workflow.limits, calibrated_budget: true } };
+  const payload: WorkflowSnapshotV1 = { schema_version: 1, template_id: opted.id, workflow: opted, required_check_ids: [], floor_gaps: [], command_fingerprints: {}, ...(fuse === null ? {} : { budget_fuse: fuse }) };
+  await writeWorkflowSnapshot(dir, Buffer.from(`${JSON.stringify({ digest: workflowSnapshotDigest(payload), payload }, null, 2)}\n`));
+  const taken = await tryLock(lockPath(dir));
+  assert.ok('held' in taken);
+  locks.push(taken.held);
+  const warnings: BudgetWarning[] = [];
+  const store = new WorkflowCheckpointStore(dir, FUSED_JOB, new Redactor({ cwd: WORKTREE, env: {}, secrets: [] }), async (warning) => void warnings.push(warning));
+  if (fuse !== null) {
+    await store.initialize({ stepId: workflow.flow.children[0]!.id, attempt: null, iterations: 0, edgeUses: {} }, { facts: {}, results: {}, usage: ZERO, now: NOW, edgeCapSettings: {} });
+  }
+  return { store, dir, warnings };
+}
+
+const calibratedCost = (total: number): unknown => ({ code: 'cost_cap', usage: 'claude_usd', provider: 'claude', measured_total: total, effective_cap: 3, source: 'calibrated' });
+
+test('budget fuse: the first settlement that reaches the calibrated 2× commits the warning once (an overshoot), published once; the next dispatch past 3× stops, also after a takeover', async () => {
+  const { store, dir, warnings } = await fusedJob(flow());
+  const a = readyAt(await recover(store), 'a');
+  const warned = await store.completeAttempt({ stepId: 'a', attempt: a, status: 'pass', findings: [] }, { claude: 2.5 });
+  const expected: BudgetWarning = { event_id: budgetEventId('app', 'R-1', JOB.created_at, 'budget_warning'), ts: warned.budget_warning!.ts, iteration: 2, provider: 'claude', amount: 2.5, unit: 'usd', warning: 2 };
+  assert.deepEqual([warned.budget_warning, warnings], [expected, [expected]]);
+  // Under 3×: b dispatches; its settlement past 3× keeps the first warning and publishes nothing more.
+  const b = readyAt(await recover(store), 'b');
+  const over = await store.completeAttempt({ stepId: 'b', attempt: b, status: 'pass', findings: [] }, { claude: 0.5 });
+  assert.deepEqual([over.budget_warning, warnings.length, over.usage.claude_usd.total], [expected, 1, 3]);
+  // A takeover (a new store of the folder) reads the same frozen caps: the stop at exactly 3×, calibrated.
+  const taken = await recover(new WorkflowCheckpointStore(dir, FUSED_JOB, new Redactor({ cwd: WORKTREE, env: {}, secrets: [] })));
+  assert.deepEqual([taken.kind, (taken as { decision: { reason: unknown } }).decision.reason], ['cost_stop', calibratedCost(3)]);
+});
+
+test('budget fuse: the final admission refuses a new attempt past the cap under the checkpoint\'s ownership, nothing written; an interrupted attempt is settled once, then its retry stops', async () => {
+  const { store } = await fusedJob(flow());
+  const a = readyAt(await recover(store), 'a');
+  const done = await store.completeAttempt({ stepId: 'a', attempt: a, status: 'pass', findings: [] }, { claude: 3.25 });
+  await store.stageDecision(`result:${a}`, { source: positionOf(done), findings: [], iterationDelta: 0, kind: 'advance', to: 'b', rule: { kind: 'sequential' } });
+  const moved = await store.applyDecision(`result:${a}`);
+  const before = await bytesOf(store);
+  await assert.rejects(store.beginAttempt(positionOf(moved), '2026-12-12T12:00:05.000Z', ['claude']), (error: unknown) => error instanceof BudgetRefusal && error.code === 'workflow_cost_cap'
+    && JSON.stringify(error.reason) === JSON.stringify(calibratedCost(3.25)));
+  assert.equal(await bytesOf(store), before);
+  // The recovery applies the same stop at the position (budget:after:<decision>).
+  const stopped = await recover(store);
+  assert.deepEqual([stopped.kind, (stopped as { decision: { reason: unknown } }).decision.reason, checkpointOf(stopped).decisions.applied.at(-1)], ['cost_stop', calibratedCost(3.25), `budget:after:result:${a}`]);
+
+  // An active attempt interrupted with its usage: settled once, then its retry passes the guard and stops.
+  const second = await fusedJob(flow());
+  const active = readyAt(await recover(second.store), 'a');
+  const woken = await recover(second.store, { interruptedUsage: { attempt: active, usage: { claude: 3 } } });
+  assert.deepEqual([woken.kind, (woken as { decision: { reason: unknown } }).decision.reason], ['cost_stop', calibratedCost(3)]);
+  assert.deepEqual([checkpointOf(woken).attempts[active]!.disposition, checkpointOf(woken).usage.claude_usd.total], ['interrupted', 3]);
+  assert.equal((await recover(second.store, { interruptedUsage: { attempt: active, usage: { claude: 3 } } })).kind, 'cost_stop');
+  assert.equal((await second.store.load())!.usage.claude_usd.total, 3);
+});
+
+test('budget fuse: a join\'s interrupted child is settled before its replacement, which the calibrated cap holds; incomplete usage under an enabled cap stops as usage_incomplete', async () => {
+  const { store } = await fusedJob(grouped());
+  const a = readyAt(await recover(store), 'a');
+  await store.completeAttempt({ stepId: 'a', attempt: a, status: 'pass', findings: [] }, { claude: 1 });
+  const group = readyAt(await recover(store), 'grp');
+  const begun = await store.beginJoin({ groupId: 'grp', groupAttempt: group, childIds: ['c1', 'c2'] }, '2026-12-12T12:00:01.000Z', (id) => (id === 'c2' ? ['codex'] : ['claude']));
+  const { c1, c2 } = begun.joins![group]!.childAttempts as { c1: string; c2: string };
+  const replayed = await recover(store, { interruptedUsage: { attempt: c1, usage: { claude: 2.5 } } });
+  assert.deepEqual([replayed.kind, (replayed as { decision: { reason: unknown } }).decision.reason], ['cost_stop', calibratedCost(3.5)]);
+  const checkpoint = checkpointOf(replayed);
+  assert.deepEqual([checkpoint.attempts[c1]!.disposition, checkpoint.joins![group]!.childAttempts.c1, checkpoint.attempts[c2]!.disposition], ['interrupted', c1, 'active']);
+  assert.ok(checkpoint.decisions.applied.includes(`budget:${c1}`));
+
+  // A Claude attempt that reported nothing: the calibrated cap is enabled, so the next dispatch stops.
+  const unknown = await fusedJob(flow());
+  const first = readyAt(await recover(unknown.store), 'a');
+  await unknown.store.completeAttempt({ stepId: 'a', attempt: first, status: 'pass', findings: [] }, {});
+  const incomplete = await recover(unknown.store);
+  assert.deepEqual([incomplete.kind, (incomplete as { decision: { reason: unknown } }).decision.reason], ['cost_stop', { code: 'usage_incomplete', usage: 'claude_usd' }]);
+});
+
+test('budget fuse: the snapshot\'s fuse is digested and verified after the raw digest, against the switch and the job\'s frozen engine; the checkpoint keeps legacy cost stops and refuses incoherent ones', async () => {
+  const fused = await fusedJob(flow());
+  // The workflow engine requires it, the classic one refuses it, an unknown engine reads it.
+  assert.deepEqual((await readVerifiedSnapshot(fused.dir, 'workflow'))!.payload.budget_fuse, FUSE);
+  await assert.rejects(readVerifiedSnapshot(fused.dir, 'classic'), { code: 'snapshot_malformed' });
+  assert.deepEqual((await readVerifiedSnapshot(fused.dir))!.payload.budget_fuse, FUSE);
+  // Opted in without a fuse: malformed on the workflow engine (a takeover refuses to pick it up).
+  const missing = await fusedJob(flow(), null);
+  await assert.rejects(readVerifiedSnapshot(missing.dir, 'workflow'), { code: 'snapshot_malformed' });
+  await assert.rejects(new WorkflowCheckpointStore(missing.dir, FUSED_JOB, new Redactor({ cwd: WORKTREE, env: {}, secrets: [] })).load(), { code: 'snapshot_malformed' });
+  // A valid unavailable block is read; an invalid one, or one beside the switch off, is malformed.
+  const write = async (dir: string, workflow: EffectiveWorkflow, fuse: unknown): Promise<void> => {
+    const payload = { schema_version: 1, template_id: workflow.id, workflow, required_check_ids: [], floor_gaps: [], command_fingerprints: {}, budget_fuse: fuse } as unknown as WorkflowSnapshotV1;
+    await writeWorkflowSnapshot(dir, Buffer.from(JSON.stringify({ digest: workflowSnapshotDigest(payload), payload })));
+  };
+  const opted = { ...flow(), limits: { ...flow().limits, calibrated_budget: true } };
+  const unavailable = { ...FUSE, coverage: null, providers: { claude: { median: null, warning: null, stop: null, reason: 'missing_points', measured: 0 }, codex: { median: null, warning: null, stop: null, reason: 'missing_points', measured: 0 } } };
+  await write(missing.dir, opted, unavailable);
+  assert.deepEqual((await readVerifiedSnapshot(missing.dir, 'workflow'))!.payload.budget_fuse, unavailable);
+  for (const [workflow, fuse] of [
+    [opted, { ...unavailable, coverage: COVERAGE }], [opted, { ...FUSE, providers: { ...FUSE.providers, claude: { ...FUSE.providers.claude, stop: null } } }],
+    [opted, { ...FUSE, providers: { ...FUSE.providers, codex: { ...FUSE.providers.codex, measured: -1 } } }], [opted, { ...FUSE, window_start: 'yesterday' }], [flow(), FUSE],
+    // Against the calibration's invariants: too few runs, thresholds not 2× and 3× the median, a sparse cohort with enough runs or a median, an unusable one with a nonzero median.
+    [opted, { ...FUSE, providers: { ...FUSE.providers, claude: { median: 1, warning: 0, stop: 100, reason: null, measured: 0 } } }],
+    [opted, { ...FUSE, providers: { ...FUSE.providers, claude: { median: 1, warning: 2, stop: 3, reason: null, measured: 4 } } }],
+    [opted, { ...FUSE, providers: { ...FUSE.providers, claude: { median: 1, warning: 2.5, stop: 3, reason: null, measured: 5 } } }],
+    [opted, { ...FUSE, providers: { ...FUSE.providers, codex: { median: null, warning: null, stop: null, reason: 'insufficient_samples', measured: 5 } } }],
+    [opted, { ...FUSE, providers: { ...FUSE.providers, codex: { median: 3, warning: null, stop: null, reason: 'insufficient_samples', measured: 2 } } }],
+    [opted, { ...FUSE, providers: { ...FUSE.providers, codex: { median: 3, warning: null, stop: null, reason: 'unusable_median', measured: 6 } } }],
+  ] as const) {
+    await write(missing.dir, workflow, fuse);
+    await assert.rejects(readVerifiedSnapshot(missing.dir), { code: 'snapshot_malformed' }, JSON.stringify(fuse));
+  }
+  // A legacy snapshot (no switch, no fuse) verifies by its raw digest and reads as opted out on either engine.
+  const { calibrated_budget: _off, ...older } = flow().limits;
+  const legacyPayload = { schema_version: 1, template_id: 'mini', workflow: { ...flow(), limits: older }, required_check_ids: [], floor_gaps: [], command_fingerprints: {} } as unknown as WorkflowSnapshotV1;
+  await writeWorkflowSnapshot(missing.dir, Buffer.from(JSON.stringify({ digest: workflowSnapshotDigest(legacyPayload), payload: legacyPayload })));
+  for (const engine of ['workflow', 'classic'] as const) {
+    const read = (await readVerifiedSnapshot(missing.dir, engine))!;
+    assert.deepEqual([read.payload.workflow.limits.calibrated_budget, read.payload.budget_fuse], [false, undefined]);
+  }
+
+  // The checkpoint: a legacy cost stop (its usage alone) reads back; an enriched one under its cap or of the other provider is malformed.
+  const { store } = await fusedJob(flow());
+  const a = readyAt(await recover(store), 'a');
+  await store.completeAttempt({ stepId: 'a', attempt: a, status: 'pass', findings: [] }, { claude: 3 });
+  await recover(store);
+  const path = join(store.jobDir, CHECKPOINT_FILE);
+  const saved = JSON.parse(await readFile(path, 'utf8')) as WorkflowCheckpointV1;
+  const withReason = (reason: unknown): string => JSON.stringify({ ...saved, decisions: { ...saved.decisions, last: { ...saved.decisions.last!, decision: { ...saved.decisions.last!.decision, reason } } } });
+  await writeFile(path, withReason({ code: 'cost_cap', usage: 'claude_usd' }));
+  assert.deepEqual((await store.load())!.decisions.last!.decision, { ...saved.decisions.last!.decision, reason: { code: 'cost_cap', usage: 'claude_usd' } });
+  for (const reason of [{ ...(calibratedCost(3) as object), measured_total: 2 }, { ...(calibratedCost(3) as object), provider: 'codex' }, { ...(calibratedCost(3) as object), source: 'guess' }]) {
+    await writeFile(path, withReason(reason));
+    await assert.rejects(store.load(), { code: 'checkpoint_malformed' }, JSON.stringify(reason));
+  }
+  // A warning of another run is malformed.
+  await writeFile(path, JSON.stringify({ ...saved, budget_warning: { event_id: 'f'.repeat(64), ts: JOB.created_at, iteration: 0, provider: 'claude', amount: 3, unit: 'usd', warning: 2 } }));
+  await assert.rejects(store.load(), { code: 'checkpoint_malformed' });
+});
+
+test('budget fuse: a sibling\'s settlement and a child\'s replacement race under the checkpoint\'s ownership: settled first, the replacement is refused (the old child still settled once); replaced first, the settlement still counts once', async () => {
+  // Both orders of the same two changes, started together.
+  for (const settledFirst of [true, false]) {
+    const { store, warnings } = await fusedJob(grouped());
+    const a = readyAt(await recover(store), 'a');
+    await store.completeAttempt({ stepId: 'a', attempt: a, status: 'pass', findings: [] }, { claude: 1 });
+    const group = readyAt(await recover(store), 'grp');
+    const begun = await store.beginJoin({ groupId: 'grp', groupAttempt: group, childIds: ['c1', 'c2'] }, '2026-12-12T12:00:01.000Z', (id) => (id === 'c2' ? ['codex'] : ['claude']));
+    const { c1, c2 } = begun.joins![group]!.childAttempts as { c1: string; c2: string };
+    const settle = (): Promise<WorkflowCheckpointV1> => store.completeChild(group, { stepId: 'c1', attempt: c1, status: 'pass', findings: [] }, [], { claude: 2.5 });
+    const replace = (): Promise<WorkflowCheckpointV1> => store.replaceChild(group, 'c2', '2026-12-12T12:00:02.000Z', { codex: 10 }, ['codex']);
+    const [settled, replaced] = settledFirst
+      ? await Promise.allSettled([settle(), replace()])
+      : await Promise.allSettled([replace(), settle()]).then(([one, two]) => [two, one] as const);
+    const after = (await store.load())!;
+    assert.equal(settled.status, 'fulfilled');
+    // The old child's interruption is its own change: its usage settled once whatever the admission said.
+    assert.deepEqual([after.attempts[c2]!.disposition, after.usage.codex_tokens.total], ['interrupted', 10]);
+    if (replaced.status === 'rejected') {
+      // Refused (always when c1 settled first): nothing more written, the old child still the join's.
+      assert.ok(replaced.reason instanceof BudgetRefusal && replaced.reason.code === 'workflow_cost_cap');
+      assert.equal(after.joins![group]!.childAttempts.c2, c2);
+    } else {
+      assert.ok(!settledFirst);
+      assert.notEqual(after.joins![group]!.childAttempts.c2, c2);
+    }
+    assert.ok(!settledFirst || replaced.status === 'rejected');
+    // Either way c1's 2.5 counted once and the overshoot past 2× warned once.
+    assert.deepEqual([after.usage.claude_usd.total, after.budget_warning?.amount, warnings.length], [3.5, 3.5, 1]);
+  }
+});
+
+test('budget fuse: a wake is denied by the calibrated cap: an auto reset over 3× and a manual release over it stop as cost_stop at the frozen cap', async () => {
+  const reset = NOW + 1_000;
+  const failed = async (policy: ProviderLimit['policy']): Promise<{ store: WorkflowCheckpointStore; attempt: string }> => {
+    const { store } = await fusedJob(flow());
+    const attempt = readyAt(await recover(store), 'a');
+    await store.completeAttempt({ stepId: 'a', attempt, status: 'fail', findings: [] }, { claude: 3.5 }, { providerLimit: { provider: 'claude', resets_at: new Date(reset).toISOString(), policy } });
+    return { store, attempt };
+  };
+  const auto = await failed('auto');
+  assert.equal((await recover(auto.store)).kind, 'waiting');
+  const woken = await recover(auto.store, { now: reset });
+  assert.deepEqual([woken.kind, (woken as { decision: { reason: unknown } }).decision.reason, checkpointOf(woken).decisions.applied], ['cost_stop', calibratedCost(3.5), [`reset:${auto.attempt}`]]);
+  const manual = await failed('manual');
+  const held = await recover(manual.store, { now: reset });
+  assert.equal(held.kind, 'human_stop');
+  const released = await recover(manual.store, { now: reset, manualReset: positionOf(checkpointOf(held)) });
+  assert.deepEqual([released.kind, (released as { decision: { reason: unknown } }).decision.reason], ['cost_stop', calibratedCost(3.5)]);
+});
+
+test('budget fuse: a stock launch is admitted under the checkpoint\'s ownership and recorded on its attempt; past a cap it is refused, its attempt settled once as a proven zero; a classic or pinned run, and data the recovery has to judge, launch as before', async () => {
+  const { store, dir } = await fusedJob(grouped());
+  const job = { ...FUSED_JOB, worktree: null } as unknown as Job;
+  const ports = { store: { jobs: { dir: () => dir } as unknown as JobStore }, settings: {} };
+  const a = readyAt(await recover(store), 'a');
+  let launched = 0;
+  assert.equal(await stockLaunch(ports, job, 'think', async () => (launched += 1)), 1);
+  assert.equal(typeof (await store.load())!.attempts[a]!.admitted_at, 'string');
+  await store.completeAttempt({ stepId: 'a', attempt: a, status: 'pass', findings: [] }, { claude: 1 });
+  const group = readyAt(await recover(store), 'grp');
+  const begun = await store.beginJoin({ groupId: 'grp', groupAttempt: group, childIds: ['c1', 'c2'] }, '2026-12-12T12:00:01.000Z', (id) => (id === 'c2' ? ['codex'] : ['claude']));
+  const { c1, c2 } = begun.joins![group]!.childAttempts as { c1: string; c2: string };
+  // The Claude sibling settles past 3× before the gate (c2) launches: the gate's launch is refused.
+  await store.completeChild(group, { stepId: 'c1', attempt: c1, status: 'pass', findings: [] }, [], { claude: 2.5 });
+  await assert.rejects(stockLaunch(ports, job, 'gate', async () => (launched += 1)), (error: unknown) => error instanceof BudgetRefusal && error.code === 'workflow_cost_cap'
+    && error.key === c2 && JSON.stringify(error.reason) === JSON.stringify(calibratedCost(3.5)));
+  const after = (await store.load())!;
+  assert.deepEqual([launched, after.attempts[c2]!.disposition, after.attempts[c2]!.admitted_at, after.usage.codex_tokens], [1, 'interrupted', undefined, { total: 0, complete: true }]);
+  // Refused again: nothing more to settle, and still refused.
+  const before = await bytesOf(store);
+  await assert.rejects(admitStockLaunch(ports, job, 'gate'), BudgetRefusal);
+  assert.equal(await bytesOf(store), before);
+  // Classic (the selector, or a run pinned to classic): no admission.
+  await admitStockLaunch({ ...ports, settings: { engine: () => 'classic' } }, job, 'gate');
+  await admitStockLaunch(ports, { ...job, workflow_superseded: 'quick_fix' } as Job, 'gate');
+  // A job whose data the recovery refuses (another run's created_at) is left to it.
+  await admitStockLaunch(ports, { ...job, created_at: '2026-12-12T09:30:00.000Z' } as Job, 'gate');
 });

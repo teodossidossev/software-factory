@@ -278,7 +278,7 @@ test('a planned step child is dispatched at branch entry by its frozen eligibili
   // The planned step's dispatch still meets the cost caps, and a human step child still stops.
   const capped = mini([par('grp', [step('b', { when: when('go') }), human('h')])], [], { ...NO_CAPS, cost_usd: 5 });
   const spent = context({ usage: { claude_usd: { total: 5, complete: true }, codex_tokens: { total: 0, complete: true } } });
-  assert.deepEqual(reasonOf(evaluateSequential(capped, at('b', null), undefined, spent, 'b')), { code: 'cost_cap', usage: 'claude_usd' });
+  assert.deepEqual(reasonOf(evaluateSequential(capped, at('b', null), undefined, spent, 'b')), { code: 'cost_cap', usage: 'claude_usd', provider: 'claude', measured_total: 5, effective_cap: 5, source: 'absolute' });
   assert.deepEqual(evaluateSequential(capped, at('h', null), undefined, context(), 'h'), decided(at('h', null), [], { kind: 'needs_human', at: 'h', reason: { code: 'human_step' } }));
 });
 
@@ -501,7 +501,7 @@ test('human stops: a joined needs_human stops at the group with the joined findi
   // The cost caps come before a dispatch from the join.
   const costly = mini([step('start'), par('grp', [step('a')]), step('after')], [], { iterations: null, cost_usd: 5, codex_tokens: null });
   const over = joinOf(costly, 'grp', [done(result('a', 'pass'))], context({ usage: { claude_usd: { total: 5, complete: true }, codex_tokens: { total: 0, complete: true } } }));
-  assert.deepEqual(over.decision.kind === 'needs_human' && over.decision.reason, { code: 'cost_cap', usage: 'claude_usd' });
+  assert.deepEqual(over.decision.kind === 'needs_human' && over.decision.reason, { code: 'cost_cap', usage: 'claude_usd', provider: 'claude', measured_total: 5, effective_cap: 5, source: 'absolute' });
   const under = joinOf(costly, 'grp', [done(result('a', 'pass'))], context({ usage: { claude_usd: { total: 4.99, complete: true }, codex_tokens: { total: 0, complete: true } } }));
   assert.equal(under.decision.kind, 'advance');
   // A root parallel flow completes at its join.

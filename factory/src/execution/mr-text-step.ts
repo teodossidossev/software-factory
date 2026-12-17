@@ -55,6 +55,9 @@ export interface MrTextStepPorts {
   readonly settings: SettingsPort;
   // The job's Implementer session, started when it has none (TurnsPart.session).
   session(job: Job, workspace: Workspace): ImplementerSession;
+  // A workflow job's budget admission of a guard rewrite's turn (its earlier drafts counted): false
+  // when refused, its stop published (src/execution/workflow-stock-launch.ts's admittedLaunch).
+  admit?(job: Job): Promise<boolean>;
 }
 
 // A send not settled yet: the job and iteration it began on, and its attempt.
@@ -160,6 +163,9 @@ export class MrTextStep {
         live.mr = { ...live.mr, targetRef, guardTurns: turns + 1 };
         const current = { ...job, mr_attempts: job.mr_attempts + 1 };
         await jobs.write(current);
+        if (this.#ports.admit !== undefined && !(await this.#ports.admit(current))) {
+          return { kind: 'rewrite' }; // refused past the budget: no new turn, the budget stop is published
+        }
         await this.#send(current, live.session, mrPrompt({
           ticket: job.ticket, branch: job.branch, targetRef, targetCommit: job.target_commit!, attempt: current.mr_attempts,
           previousError: `The guard found text that must not be published in this repository in your MR text: ${guardMessage(hits, terms)}. Write the MR text again without it.`,

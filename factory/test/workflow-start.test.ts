@@ -29,6 +29,8 @@ import { prepareWorkflowSnapshot, readVerifiedSnapshot, readWorkflowSnapshot, wo
 import { skillClaim } from '../src/workflow-skills.js';
 import { contentDigest, materializeSkillSource, openMirror, readSkillFiles } from '../src/skill-source-store.js';
 import { ControlPart } from '../src/execution/control.js';
+import { prepareRestartClaim, restartClaimBytes } from '../src/execution/workflow-budget.js';
+import { FactoryError } from '../src/errors.js';
 import { agentLaunchFor } from '../src/execution/workflow-agent-launch.js';
 import { pinnedLaunch } from '../src/execution/workflow-skill-launch.js';
 import { saveWorkflowOverlay } from '../src/workflow-overlay.js';
@@ -969,3 +971,125 @@ async function removeSealed(path: string): Promise<void> {
   spawnSync('chmod', ['-R', 'u+w', path]);
   await rm(path, { recursive: true, force: true });
 }
+
+const BUDGET_OVERLAY = 'schema_version: 1\nextends: classic\nlimits: {calibrated_budget: true}\n';
+
+test('budget fuse at the claim: opted-in manual and queued workflow claims freeze their fuse at their created_at (sparse: no thresholds; unpointed: missing_points), silently; an opted-out and a classic claim freeze none; Restart recalibrates at its new run', TIMEOUT, async () => {
+  const w = await world('wf-budget-claims');
+  try {
+    await workflowWorkspace(w);
+    // Opted out (no overlay): no fuse, the switch off.
+    await putTask(w, 'F-0', 'points: 3');
+    await w.execution.start('app', 'F-0');
+    const off = (await readSnapshot(w, 'F-0')).payload;
+    assert.deepEqual([Object.hasOwn(off, 'budget_fuse'), off.workflow.limits.calibrated_budget], [false, false]);
+    await mkdir(join(w.env.config, 'workflows'), { recursive: true });
+    await writeFile(join(w.env.config, 'workflows', 'app.yaml'), BUDGET_OVERLAY);
+    await putTask(w, 'F-1', 'points: 3');
+    await putTask(w, 'F-2');
+    await w.execution.start('app', 'F-1');
+    await w.execution.start('app', 'F-2', { queued: true });
+    const first = (await w.jobs.read('app', 'F-1'))!;
+    const fuse = (await readVerifiedSnapshot(w.jobs.dir('app', 'F-1'), 'workflow'))!.payload.budget_fuse!;
+    assert.equal(fuse.window_end, first.created_at);
+    assert.equal(Date.parse(fuse.window_end) - Date.parse(fuse.window_start), 90 * 24 * 3_600_000);
+    assert.deepEqual([fuse.providers.claude.reason, fuse.providers.claude.stop, fuse.providers.codex.reason, fuse.coverage === null], ['insufficient_samples', null, 'insufficient_samples', false]);
+    const queued = (await w.jobs.read('app', 'F-2'))!;
+    const unpointed = (await readVerifiedSnapshot(w.jobs.dir('app', 'F-2'), 'workflow'))!.payload.budget_fuse!;
+    assert.deepEqual([unpointed.window_end, unpointed.coverage, unpointed.providers.claude.reason], [queued.created_at, null, 'missing_points']);
+    for (const ticket of ['F-0', 'F-1', 'F-2']) {
+      assert.ok(!(await eventTypes(w, ticket)).includes('budget_calibration_off'), ticket);
+    }
+    // Restart: a new run, calibrated again at its own created_at.
+    await w.execution.abort('app', 'F-1', false);
+    await w.execution.restart('app', 'F-1');
+    const again = (await w.jobs.read('app', 'F-1'))!;
+    const refrozen = (await readVerifiedSnapshot(w.jobs.dir('app', 'F-1'), 'workflow'))!.payload.budget_fuse!;
+    assert.notEqual(again.created_at, first.created_at);
+    assert.equal(refrozen.window_end, again.created_at);
+    // After the rollback a classic claim of the same overlay freezes no fuse and adds no note.
+    await workflowWorkspace(w, 'classic');
+    await putTask(w, 'F-3', 'points: 3');
+    await w.execution.start('app', 'F-3');
+    const classic = (await readSnapshot(w, 'F-3')).payload;
+    assert.deepEqual([Object.hasOwn(classic, 'budget_fuse'), classic.workflow.limits.calibrated_budget, (await w.jobs.read('app', 'F-3'))!.engine], [false, true, 'classic']);
+    assert.ok(!(await eventTypes(w, 'F-3')).includes('budget_calibration_off'));
+  } finally {
+    await shutdown(w);
+  }
+});
+
+test('budget fuse at the claim: a Restart\'s claim prepared before the retirement: the selected engine must prepare; a workflow selection prepares the classic rollback best effort; a classic one prepares nothing of the workflow\'s', async () => {
+  const asked: string[] = [];
+  const prepare = (failing: 'classic' | 'workflow' | null) => async (engine: 'classic' | 'workflow'): Promise<Buffer> => {
+    asked.push(engine);
+    if (engine === failing) {
+      throw new FactoryError('invalid_content', `${engine} does not validate`);
+    }
+    return Buffer.from(engine);
+  };
+  const both = await prepareRestartClaim('workflow', prepare(null));
+  assert.deepEqual([restartClaimBytes(both, 'workflow').toString(), restartClaimBytes(both, 'classic').toString()], ['workflow', 'classic']);
+  // The rollback's claim failed: kept; a rollback during the retirement meets that failure.
+  const failedRollback = await prepareRestartClaim('workflow', prepare('classic'));
+  assert.throws(() => restartClaimBytes(failedRollback, 'classic'), { code: 'invalid_content', message: 'classic does not validate' });
+  // A classic selection reads nothing of the workflow's; a switch to it during the retirement refuses.
+  asked.length = 0;
+  const classic = await prepareRestartClaim('classic', prepare(null));
+  assert.deepEqual([asked, restartClaimBytes(classic, 'classic').toString()], [['classic'], 'classic']);
+  assert.throws(() => restartClaimBytes(classic, 'workflow'), { code: 'restart_failed' });
+  // The selected engine failed: the Restart is refused before anything is retired.
+  await assert.rejects(prepareRestartClaim('workflow', prepare('workflow')), { code: 'invalid_content' });
+});
+
+test('budget fuse at the claim: a Restart whose final claim breaks while its runner stops is refused once it drained, before the old worktree or branch is retired', TIMEOUT, async () => {
+  const w = await world('wf-budget-restart-late');
+  const original = ControlPart.prototype.endSession;
+  try {
+    await workflowWorkspace(w);
+    await mkdir(join(w.env.config, 'workflows'), { recursive: true });
+    await writeFile(join(w.env.config, 'workflows', 'app.yaml'), BUDGET_OVERLAY);
+    await putTask(w, 'F-6', 'points: 3');
+    await w.execution.start('app', 'F-6');
+    await w.execution.abort('app', 'F-6', false);
+    const old = (await w.jobs.read('app', 'F-6'))!;
+    const bytes = await readFile(snapshotPath(w, 'F-6'));
+    // The early probe passes; the overlay is broken while the runner stops.
+    ControlPart.prototype.endSession = async function (this: ControlPart, ...args: Parameters<ControlPart['endSession']>) {
+      await original.apply(this, args);
+      await writeFile(join(w.env.config, 'workflows', 'app.yaml'), 'schema_version: 1\nextends: classic\nlimits: {calibrated_budget: sometimes}\n');
+    };
+    await assert.rejects(w.execution.restart('app', 'F-6'), { code: 'invalid_content' });
+    const kept = (await w.jobs.read('app', 'F-6'))!;
+    assert.deepEqual([kept.state, kept.created_at], ['aborted', old.created_at]);
+    assert.deepEqual(await readFile(snapshotPath(w, 'F-6')), bytes);
+    assert.ok(old.worktree !== null && (await exists(old.worktree)), 'the old worktree stays');
+    assert.equal(git(w.repo, 'branch', '--list', old.branch).trim().replace(/^[*+ ]+/, ''), old.branch);
+  } finally {
+    ControlPart.prototype.endSession = original;
+    await shutdown(w);
+  }
+});
+
+test('budget fuse at the claim: a Restart whose switch no longer validates is refused before anything is retired: the old run, its snapshot, worktree and branch stay', TIMEOUT, async () => {
+  const w = await world('wf-budget-restart');
+  try {
+    await workflowWorkspace(w);
+    await mkdir(join(w.env.config, 'workflows'), { recursive: true });
+    await writeFile(join(w.env.config, 'workflows', 'app.yaml'), BUDGET_OVERLAY);
+    await putTask(w, 'F-5', 'points: 3');
+    await w.execution.start('app', 'F-5');
+    await w.execution.abort('app', 'F-5', false);
+    const old = (await w.jobs.read('app', 'F-5'))!;
+    const bytes = await readFile(snapshotPath(w, 'F-5'));
+    await writeFile(join(w.env.config, 'workflows', 'app.yaml'), 'schema_version: 1\nextends: classic\nlimits: {calibrated_budget: sometimes}\n');
+    await assert.rejects(w.execution.restart('app', 'F-5'), { code: 'invalid_content' });
+    const kept = (await w.jobs.read('app', 'F-5'))!;
+    assert.deepEqual([kept.state, kept.created_at], ['aborted', old.created_at]);
+    assert.deepEqual(await readFile(snapshotPath(w, 'F-5')), bytes);
+    assert.ok(old.worktree !== null && (await exists(old.worktree)), 'the old worktree stays');
+    assert.equal(git(w.repo, 'branch', '--list', old.branch).trim().replace(/^[*+ ]+/, ''), old.branch);
+  } finally {
+    await shutdown(w);
+  }
+});

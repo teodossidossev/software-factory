@@ -25,7 +25,7 @@ import {
   acceptWaivedIds, classicRouteEnded, DECISION_REQUESTED, decisionMessage, decisionRequestFor, evidenceFor, gateItemId, holdDecisionLock, issueDecisionAuthority, listDecisions, refusePendingDecision, requestHold, resolveDecision,
   restoreDecisionHold, resumeDecisions,
 } from '../src/execution/workflow-decisions.js';
-import { DECISIONS_FILE } from '../src/decision-records.js';
+import { DECISIONS_FILE, type DecisionNote } from '../src/decision-records.js';
 import { journaledLedger, withJournal } from '../src/execution/continuation-journal.js';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -35,8 +35,8 @@ import { nativeCommand } from './support/decision-child.js';
 import { sayBindingOf } from '../src/execution/continuation-effects.js';
 import { WorkflowDispatch, type WorkflowSide } from '../src/execution/workflow-dispatch.js';
 import type { ContinuationRecord } from '../src/workflow-checkpoint-schema.js';
-import { checkpointStore, pinClassic, servePickup, WorkflowRecovery, type WorkflowPorts } from '../src/execution/workflow-dispatch-recovery.js';
-import { questionResult, recordImplementerResult } from '../src/implementer-results.js';
+import { checkpointStore, pinClassic, servePickup, validateRecovery, WorkflowRecovery, type WorkflowPorts } from '../src/execution/workflow-dispatch-recovery.js';
+import { questionResult, recordImplementerResult, turnResult } from '../src/implementer-results.js';
 import { dismissShownComments } from '../src/last-review-choices.js';
 import type { GateRecord, Job } from '../src/jobs.js';
 import { writeGateOverride, writeSkip } from '../src/execution/review-result-hooks.js';
@@ -45,17 +45,29 @@ import { type HeldLock, tryLock } from '../src/pid-lock.js';
 import { Redactor } from '../src/redact.js';
 import type { Workspace } from '../src/registry.js';
 import { canonicalResultPath, commandClassic, readCommandAttempt, recordDeliveryResult, writeResultAt } from '../src/review-result-store.js';
-import { attemptId, commandResult, deliveryResult, metricsOf, simplifyResult, verdictResult } from '../src/review-results.js';
+import { attemptId, commandResult, deliveryResult, lastReviewResult, metricsOf, simplifyResult, verdictResult } from '../src/review-results.js';
 import { enqueue, heldSay, lockPath, sayDelivered, sayMarker, sayScope, takeRequest } from '../src/runner.js';
 import { continuationScope } from '../src/execution/workflow-dispatch.js';
 import { pickUpContinuations } from '../src/execution/workflow-dispatch-adapters.js';
 import type { BoundResultRef, WorkflowCheckpointV1 } from '../src/workflow-checkpoint-schema.js';
 import { positionOf } from '../src/workflow-checkpoint.js';
+import { admittedOrStopped, publishRefusedRound, refuseOverBudget, settleDetached, settledBeforeStop, settleParkedRound, stepUsage } from '../src/execution/workflow-budget.js';
+import { admitStockLaunch, admittedLaunch, launchOrStop } from '../src/execution/workflow-stock-launch.js';
+import { continueCommandChecks } from '../src/execution/workflow-command-adapters.js';
+import { roundReviewers } from '../src/execution/workflow-dispatch-hooks.js';
+import { attemptSessions } from '../src/execution/workflow-sessions.js';
+import { chainAdmission } from '../src/execution/implementer-adapter.js';
+import { budgetEventId } from '../src/workflow-budget.js';
+import type { RoundDeps } from '../src/execution/review-round.js';
+import type { DeltaReads } from '../src/review-delta.js';
+import { recordPublishedResult } from '../src/review-result-store.js';
+import { BudgetRefusal, settleUsage } from '../src/workflow-checkpoint-budget.js';
 import { offersFor } from '../src/workflow-decision-policy.js';
 import type { DecisionBinding } from '../src/workflow-schema.js';
 import { type DecisionCause, requestId, type WorkflowDecisionRequestV1 } from '../src/workflow-decision-records.js';
-import type { WorkflowDecision } from '../src/workflow-evaluator.js';
-import { canonicalSha256, readWorkflowSnapshot, workflowSnapshotDigest, type WorkflowSnapshotV1, writeWorkflowSnapshot } from '../src/workflow-snapshot.js';
+import { dispatchBudgetStop, type WorkflowDecision } from '../src/workflow-evaluator.js';
+import { canonicalSha256, fuseSnapshotBytes, readWorkflowSnapshot, workflowSnapshotDigest, type WorkflowSnapshotV1, writeWorkflowSnapshot } from '../src/workflow-snapshot.js';
+import type { FrozenBudgetFuse } from '../src/workflow-budget.js';
 import { buildWorkflow } from '../src/workflow.js';
 import { atHeldStep, heldFrom, heldPreparation, heldRoundGoOn, publishHold, refusalProved, REFUSALS_DIR, rerunHeldRound, roundHold, sandboxHold, sandboxStopMessage } from '../src/execution/agent-holds.js';
 import { gatherFacts } from '../src/execution/workflow-arbiter.js';
@@ -94,7 +106,7 @@ type World = { core: Core; job: Job; dir: string; root: string; config: Config; 
 
 // A workflow job awaiting review on Core's ports (the engine its claim froze), its snapshot frozen
 // with the decision bindings given and its checkpoint at step a.
-async function world(decisions: Record<string, unknown> | null = BINDINGS, extra: Record<string, unknown> = {}): Promise<World> {
+async function world(decisions: Record<string, unknown> | null = BINDINGS, extra: Record<string, unknown> = {}, fuse?: FrozenBudgetFuse): Promise<World> {
   const root = await mkdtemp(join(tmpdir(), 'sf-decision-flow-'));
   roots.push(root);
   const config = { stateDir: root, worktreeRoot: join(root, 'worktrees'), checkAfterStartMin: 15, checkAfterFixMin: 5, review: true, gate: { on: true }, maxIterations: 3, gateMaxRounds: 5 } as Config;
@@ -115,7 +127,9 @@ async function world(decisions: Record<string, unknown> | null = BINDINGS, extra
     flow: { id: 'root', kind: 'sequential', children: [{ id: 'a', executor: 'claude', action: 'think' }] }, ...extra,
   };
   const payload: WorkflowSnapshotV1 = { schema_version: 1, template_id: 'mini', workflow: buildWorkflow('mini', JSON.stringify(template)).workflow, required_check_ids: [], floor_gaps: [], command_fingerprints: {} };
-  await writeWorkflowSnapshot(dir, Buffer.from(`${JSON.stringify({ digest: workflowSnapshotDigest(payload), payload }, null, 2)}\n`));
+  const raw = Buffer.from(`${JSON.stringify({ digest: workflowSnapshotDigest(payload), payload }, null, 2)}\n`);
+  // fuse: an opted-in claim's frozen fuse (its template opts in: limits.calibrated_budget).
+  await writeWorkflowSnapshot(dir, fuse === undefined ? raw : fuseSnapshotBytes(raw, fuse));
   const ports = { store: core, locks: core, settings: core };
   await asRunner(dir, async () => {
     const store = await checkpointStore(ports, job);
@@ -237,6 +251,11 @@ test('an evaluator-counted cap bound to cap_reached stages exactly one durable r
     { reason: { code: 'edge_cap', cap: 3, edgeId: 'review_fix', edgeIndex: 0 }, code: 'iteration_limit', cause: { kind: 'cap', code: 'edge_cap', limit: 3, used: 0, waived_ids: [] }, mode: 'propose' },
     // The usage is the checkpoint's own total (no attempt used any in this fixture).
     { reason: { code: 'cost_cap', usage: 'claude_usd' }, code: 'workflow_cost_cap', cause: { kind: 'cap', code: 'cost_cap', limit: 1, used: 0, waived_ids: [] }, mode: 'arbiter' },
+    // A cost stop since the budget fuse: its effective cap (a calibrated one below the absolute) and the measured total it names.
+    {
+      reason: { code: 'cost_cap', usage: 'claude_usd', provider: 'claude', measured_total: 0.95, effective_cap: 0.9, source: 'calibrated' }, code: 'workflow_cost_cap',
+      cause: { kind: 'cap', code: 'cost_cap', limit: 0.9, used: 0.95, waived_ids: [] }, mode: 'human',
+    },
   ];
   for (const each of cases) {
     const arbitration = each.mode === 'human' ? {} : { arbitration: { actions: ['stop'], disputed_vendors: { claude: 'review', codex: 'think' } } };
@@ -2108,6 +2127,494 @@ test('triage over the job-wide limits: a selection past the iteration limit or t
   }
 });
 
+test('budget fuse: a stock launch refused past the cap settles its attempt as a proven zero, then publishes the Stop-only cap_reached request once with the cap details; a begin the final admission refuses publishes the same stop at the position', async () => {
+  const limits = { limits: { iterations: null, cost_usd: 1, codex_tokens: null } };
+  const current = await world(BINDINGS, limits);
+  const reason = { code: 'cost_cap', usage: 'claude_usd', provider: 'claude', measured_total: 1.25, effective_cap: 1, source: 'absolute' };
+  await asRunner(current.dir, async () => {
+    const store = await checkpointStore(current.ports, current.job);
+    const begun = await store.beginAttempt(positionOf((await store.load())!), STARTED, ['claude']);
+    const attempt = begun.position.attempt!;
+    // Usage another attempt settled after this one began: past the absolute cap before its launch.
+    await store.amend((next) => ((next.usage.claude_usd.total = 1.25), true));
+    let launched = false;
+    await launchOrStop(current.ports, current.job, 'think', async () => void (launched = true));
+    const after = (await store.load())!;
+    assert.deepEqual([launched, after.attempts[attempt]!.disposition, after.usage.claude_usd], [false, 'interrupted', { total: 1.25, complete: true }]);
+    assert.deepEqual([after.decisions.last!.id, (after.decisions.last!.decision as { reason: unknown }).reason], [`budget:${attempt}`, reason]);
+    const job = (await current.core.jobs.read('app', 'T-1'))!;
+    assert.deepEqual([job.state, job.error?.code], ['needs_human', DECISION_REQUESTED]);
+    const listed = await listDecisions(current.ports, job);
+    assert.deepEqual(listed.map((item) => [item.category, item.offers.map((offer) => offer.action)]), [['cap_reached', ['stop']]]);
+    const staged = after.decision_requests![listed[0]!.id]!.request.cause;
+    assert.deepEqual(staged, { kind: 'cap', code: 'cost_cap', limit: 1, used: 1.25, waived_ids: [] });
+    // Again (a replay): the job no longer runs, so nothing more is published.
+    await launchOrStop(current.ports, job, 'think', async () => void (launched = true));
+    assert.equal((await listDecisions(current.ports, job)).length, 1);
+  });
+
+  // A begin refused at the position (no attempt yet): budget:after:start, published the same way.
+  const second = await world(BINDINGS, limits);
+  await asRunner(second.dir, async () => {
+    const store = await checkpointStore(second.ports, second.job);
+    await store.amend((next) => ((next.usage.claude_usd.total = 1.25), true));
+    const begun = await admittedOrStopped(second.ports, second.job, async () => store.beginAttempt(positionOf((await store.load())!), STARTED, ['claude']));
+    const after = (await store.load())!;
+    assert.deepEqual([begun, after.position.attempt, after.decisions.last!.id], [undefined, null, 'budget:after:start']);
+    assert.equal((await second.core.jobs.read('app', 'T-1'))!.error?.code, DECISION_REQUESTED);
+  });
+
+  // A pickup of a workflow job whose snapshot opted in without its fuse: workflow_recovery_invalid.
+  const missing = await world(BINDINGS, limits);
+  const path = join(missing.dir, 'workflow.snapshot.json');
+  const { payload } = JSON.parse(await readFile(path, 'utf8')) as { payload: WorkflowSnapshotV1 };
+  const opted = { ...payload, workflow: { ...payload.workflow, limits: { ...payload.workflow.limits, calibrated_budget: true } } };
+  await writeFile(path, `${JSON.stringify({ digest: workflowSnapshotDigest(opted), payload: opted }, null, 2)}\n`);
+  await assert.rejects(asRunner(missing.dir, () => validateRecovery(missing.ports, missing.job)), refusedWith('workflow_recovery_invalid'));
+});
+
+// A review round (group 'a': the Claude review and the gate, a 1 USD absolute cap): its join begun,
+// one reviewer admitted at its launch and run (its unified result and its clean record written), the
+// other's launch refused once another settlement took Claude past the cap; then the round's end as
+// src/execution/reviews.ts's #round publishes it (publishRefusedRound).
+// ended: how the reviewer that ran ended: clean (its record), failed (an error record with its
+// measured usage), usage-limited (no record: its published result alone), or retried (an earlier
+// attempt's failed record left in place, 999 tokens, then this attempt usage-limited).
+async function refusedBeside(refused: 'claude' | 'gate', ended: 'clean' | 'failed' | 'limited' | 'retried' = 'clean'): Promise<{ current: World; after: WorkflowCheckpointV1; group: string; ran: string; refusedChild: string; notes: Array<DecisionNote | undefined> }> {
+  const bindings = {
+    executors: { claude: { kind: 'agent', handler: 'claude' }, codex: { kind: 'agent', handler: 'codex' } },
+    actions: { claude_review: { executor: 'claude', handler: 'claude_review' }, codex_gate: { executor: 'codex', handler: 'codex_gate' } }, decisions: BINDINGS,
+  };
+  const children = [{ id: 'claude_review', executor: 'claude', action: 'claude_review' }, { id: 'codex_gate', executor: 'codex', action: 'codex_gate' }];
+  const current = await world(BINDINGS, { limits: { iterations: null, cost_usd: 1, codex_tokens: null }, bindings, flow: { id: 'root', kind: 'sequential', children: [{ id: 'a', kind: 'parallel', join: 'all_pass', children }] } });
+  const ranStep = refused === 'gate' ? 'claude_review' : 'codex_gate';
+  const refusedStep = refused === 'gate' ? 'codex_gate' : 'claude_review';
+  const ranAt = '2026-12-12T10:05:00.000Z';
+  return asRunner(current.dir, async () => {
+    const store = await checkpointStore(current.ports, current.job);
+    const group = (await store.beginAttempt(positionOf((await store.load())!), STARTED, [])).position.attempt!;
+    const begun = await store.beginJoin({ groupId: 'a', groupAttempt: group, childIds: ['claude_review', 'codex_gate'] }, STARTED, (id) => (id === 'codex_gate' ? ['codex'] : ['claude']));
+    await admitStockLaunch(current.ports, current.job, ranStep);
+    await store.amend((next) => ((next.usage.claude_usd.total = 1.25), true));
+    const refusal = await admitStockLaunch(current.ports, current.job, refusedStep).then(() => assert.fail('admitted past the cap'), (error: unknown) => error as BudgetRefusal);
+    assert.ok(refusal instanceof BudgetRefusal);
+    // The admitted reviewer ran: its unified result and its clean record (0.5 USD, or 300 + 200 tokens).
+    const gate = ranStep === 'codex_gate';
+    const tokens = { input: 300, cached_input: 0, output: 200 };
+    await mkdir(current.core.jobs.iterationDir('app', 'T-1', 1), { recursive: true });
+    if (ended === 'retried') {
+      const earlierAt = '2026-12-12T10:01:00.000Z';
+      const earlierTokens = { input: 900, cached_input: 0, output: 99 };
+      const earlier = (await recordPublishedResult(current.core.jobs, current.job, ranStep, 1, earlierAt, (scrub, attempt) => verdictResult(ranStep, 1, undefined, 'codex', metricsOf({
+        startedAt: earlierAt, endedAt: earlierAt, tokens: earlierTokens, role: 'joint',
+      }, scrub), scrub, attempt), () => undefined))!;
+      await current.core.jobs.writeGate('app', 'T-1', 1, { reviewer: 'codex', error: 'The earlier gate failed.', tokens: earlierTokens, started_at: earlierAt, ended_at: earlierAt, result_attempt: earlier });
+    }
+    const ref = (await recordPublishedResult(current.core.jobs, current.job, ranStep, 1, ranAt, (scrub, attempt) => verdictResult(ranStep, 1, ended === 'clean' ? { items: [] } : undefined, gate ? 'codex' : 'claude', metricsOf({
+      startedAt: ranAt, endedAt: ranAt, ...(gate ? { tokens } : { costUsd: 0.5 }), role: 'joint',
+    }, scrub), scrub, attempt), () => undefined))!;
+    const clean = { verdict: 'clean' as const, summary: 'Fine.', items: [], accepted_sensitive: [], started_at: ranAt, ended_at: ranAt, result_attempt: ref };
+    if (ended === 'clean') {
+      await (gate ? current.core.jobs.writeGate('app', 'T-1', 1, { reviewer: 'codex', ...clean, tokens }) : current.core.jobs.writeReview('app', 'T-1', 1, { reviewer: 'claude', ...clean, cost_usd: 0.5 }));
+    } else if (ended === 'failed') {
+      await (gate ? current.core.jobs.writeGate('app', 'T-1', 1, { reviewer: 'codex', error: 'The gate failed.', tokens, started_at: ranAt, ended_at: ranAt, result_attempt: ref })
+        : current.core.jobs.writeReview('app', 'T-1', 1, { reviewer: 'claude', error: 'The review failed.', result_attempt: ref }));
+    }
+    const deps: RoundDeps = {
+      jobs: current.core.jobs, config: current.config, withinDelta: async (_job, record) => [record, []], deltaReads: () => ({ meta: async () => ({}) }) as unknown as DeltaReads, unaccepted: async () => [], log: () => undefined,
+    };
+    const end = { result_attempt: ref };
+    const ends = refused === 'gate' ? { claude: end, gate: { refused: refusal } } : { claude: { refused: refusal }, gate: end };
+    // The notes the job's state changes are recorded with (their decision rows'), kept.
+    const notes: Array<DecisionNote | undefined> = [];
+    const core = current.core;
+    const store_ = { jobs: core.jobs, job: (workspace: string, ticket: string) => core.job(workspace, ticket), transition: (...args: Parameters<Core['transition']>) => (notes.push(args[5]), core.transition(...args)) };
+    await publishRefusedRound({ ...current.ports, store: store_ as unknown as Core }, deps, current.job, 'joint', ends, { budget: 5_000_000, lines: undefined }, refusal);
+    const childAttempts = begun.joins![group]!.childAttempts as Record<string, string>;
+    return { current, after: (await store.load())!, group, ran: childAttempts[ranStep]!, refusedChild: childAttempts[refusedStep]!, notes };
+  });
+}
+
+// What both directions share: no child left active, the ran child completed with its bound clean
+// result, the refused one a proven zero, the round captured with the budget stop as its decision, and
+// the budget stop published once as the Stop-only cap_reached request.
+// record: the iteration's record the row names (null: none written, a usage-limited end).
+async function assertRefusedRound(outcome: Awaited<ReturnType<typeof refusedBeside>>, ranStep: string, status = 'pass', record: string | null = ranStep === 'codex_gate' ? 'gate.json' : 'review.json'): Promise<void> {
+  const { current, after, group, ran, refusedChild } = outcome;
+  assert.ok(Object.values(after.joins![group]!.childAttempts).every((child) => after.attempts[child]!.disposition !== 'active'), 'no admitted child stays active');
+  assert.deepEqual([after.attempts[ran]!.disposition, after.attempts[ran]!.resultRef?.step, after.results[ranStep]?.status], ['completed', ranStep, status]);
+  assert.equal(after.attempts[refusedChild]!.disposition, 'interrupted');
+  assert.equal(after.decisions.last!.id, `budget:${refusedChild}`);
+  const job = (await current.core.jobs.read('app', 'T-1'))!;
+  assert.deepEqual([job.state, job.error?.code], ['needs_human', DECISION_REQUESTED]);
+  assert.deepEqual((await listDecisions(current.ports, job)).map((item) => item.category), ['cap_reached']);
+  const dir = current.core.jobs.iterationDir('app', 'T-1', 1);
+  const rounds = (await readdir(dir)).filter((name) => name.startsWith('review-round-'));
+  assert.equal(rounds.length, 1);
+  assert.deepEqual((JSON.parse(await readFile(join(dir, rounds[0]!), 'utf8')) as { classic: unknown }).classic, { kind: 'stop', code: 'workflow_cost_cap', step: null });
+  // The stop's decision row: its note cites the capture, the reviewer's own result and its record, as #applyRound's does.
+  assert.equal(outcome.notes.length, 1);
+  const note = outcome.notes[0]!;
+  assert.ok(note.results!.some((path) => path.endsWith(rounds[0]!)), JSON.stringify(note));
+  assert.ok(note.results!.includes(after.attempts[ran]!.resultRef!.path), JSON.stringify(note));
+  assert.deepEqual(note.iterationResults, record === null ? [] : [record]);
+}
+
+test('budget fuse: a gate refused at its launch beside a Claude review that was admitted and ran: the review recorded and its child completed with its 0.5 USD before the budget stop is published', async () => {
+  const outcome = await refusedBeside('gate');
+  await assertRefusedRound(outcome, 'claude_review');
+  // The review's cost counted once beside the other settlement; the refused gate a proven zero.
+  assert.deepEqual(outcome.after.usage, { claude_usd: { total: 1.75, complete: true }, codex_tokens: { total: 0, complete: true } });
+});
+
+test('budget fuse: a Claude review refused at its launch beside a gate that was admitted and ran: the gate recorded and its child completed with its 500 tokens before the budget stop is published', async () => {
+  const outcome = await refusedBeside('claude');
+  await assertRefusedRound(outcome, 'codex_gate');
+  // The gate's input plus output tokens counted once; the refused review a proven zero, Claude complete.
+  assert.deepEqual(outcome.after.usage, { claude_usd: { total: 1.25, complete: true }, codex_tokens: { total: 500, complete: true } });
+});
+
+test('budget fuse: a failed gate (its error record), a usage-limited one (no record, its published result) and a retried one (an earlier attempt\'s record left in place) beside a refused Claude review: the gate\'s child fails with this attempt\'s 500 measured tokens, Codex complete', async () => {
+  for (const ended of ['failed', 'limited', 'retried'] as const) {
+    const outcome = await refusedBeside('claude', ended);
+    await assertRefusedRound(outcome, 'codex_gate', 'fail', ended === 'limited' ? null : 'gate.json');
+    assert.deepEqual(outcome.after.usage, { claude_usd: { total: 1.25, complete: true }, codex_tokens: { total: 500, complete: true } }, ended);
+  }
+});
+
+// A world past its 1 USD absolute cap (another settlement), and its runner's side.
+async function overCap(): Promise<{ current: World; side: WorkflowRecovery }> {
+  const current = await world(BINDINGS, { limits: { iterations: null, cost_usd: 1, codex_tokens: null } });
+  await asRunner(current.dir, async () => (await checkpointStore(current.ports, current.job)).amend((next) => ((next.usage.claude_usd.total = 1.25), true)));
+  return { current, side: new WorkflowRecovery(current.ports, () => ({ workspace: 'app', ticket: 'T-1' }), async () => undefined) };
+}
+
+test('budget fuse: a cost stop stays Stop-only: Send and a command\'s classic fallback are refused past the cap with its message; a run pinned to classic is left to the classic command', async () => {
+  const { current, side } = await overCap();
+  await assert.rejects(asRunner(current.dir, () => side.checkSend(current.job)), (error: unknown) => error instanceof FactoryError && error.code === 'invalid_state' && /cost limit reached for claude_usd/.test(error.message));
+  const { snapshot, checkpoint } = await asRunner(current.dir, () => validateRecovery(current.ports, current.job));
+  const jobs = current.core.jobs;
+  await assert.rejects(refuseOverBudget(jobs, current.job, snapshot, checkpoint), { code: 'invalid_state' });
+  await refuseOverBudget(jobs, current.job, snapshot, { ...checkpoint!, superseded: 'command' });
+  await refuseOverBudget(jobs, current.job, snapshot, { ...checkpoint!, usage: { ...checkpoint!.usage, claude_usd: { total: 0.5, complete: true } } });
+});
+
+// The settlement at a failure stop itself runs through production (test/budget-failure-stops.test.ts).
+test('budget fuse: Send and a command count an active turn\'s measured session not settled yet: refused past the cap', async () => {
+  const current = await stockWorld('implement');
+  await asRunner(current.dir, async () => {
+    await begunAt(current, 0.8);
+    await admitStockLaunch(current.ports, current.job, 'implement');
+  });
+  // The turn measured 0.3 USD and its session is not settled yet; the job is at a stop for the user.
+  await sessionRecord(current, 'implement', new Date(Date.now() + 1000).toISOString(), 0.3);
+  const stopped = await current.core.transition(current.job, 'needs_human', 'verdict', { code: 'review_failed', message: 'The review failed.' });
+  const side = new WorkflowRecovery(current.ports, () => ({ workspace: 'app', ticket: 'T-1' }), async () => undefined);
+  await assert.rejects(asRunner(current.dir, () => side.checkSend(stopped)), (error: unknown) => error instanceof FactoryError && error.code === 'invalid_state' && /cost limit/.test(error.message));
+  const { snapshot, checkpoint } = await asRunner(current.dir, () => validateRecovery(current.ports, stopped));
+  await assert.rejects(refuseOverBudget(current.core.jobs, stopped, snapshot, checkpoint), { code: 'invalid_state' });
+});
+
+test('budget fuse: a bound simplification offer whose pass reached the cap refuses Simplify, its answer unrecorded, and publishes the Stop-only cap_reached request, which Stop answers; a consumed Accept is not replayed past the cap', async () => {
+  const limits = { limits: { iterations: null, cost_usd: 1, codex_tokens: null } };
+  // The fixture's proved attempt measured nothing: its Claude total is set, complete, here.
+  const pastCap = (current: World, total = 1.25): Promise<unknown> => asRunner(current.dir, async () => (await checkpointStore(current.ports, current.job)).amend((next) => (Object.assign(next.usage.claude_usd, { total, complete: true }), true)));
+  const costRefusal = (error: unknown): boolean => error instanceof FactoryError && error.code === 'invalid_state' && /cost limit reached for claude_usd/.test(error.message) && /Stop-only request is published/.test(error.message);
+  // The simplification pass's settlement took Claude past the cap; its offer was bound before.
+  const offered = await world(BINDINGS, limits);
+  await proved(offered, 'simplify');
+  await mkdir(offered.core.jobs.iterationDir('app', 'T-1', offered.job.iteration), { recursive: true });
+  await offered.core.jobs.writeSimplify('app', 'T-1', offered.job.iteration, { reviewer: 'simplify', summary: 's', suggestions: [SUGGESTION], dropped: [], cost_usd: 1.25, model: null, started_at: STARTED, ended_at: STARTED });
+  const { request, job } = await fixtureRequest(offered, 'simplify_offered', 'simplify', { kind: 'simplify', attempt: 'x', suggestions: 1, suggestions_sha256: canonicalSha256([SUGGESTION]), waived_ids: [] }, ['skip', 'simplify']);
+  await pastCap(offered);
+  for (const action of ['simplify', 'skip']) {
+    await asRunner(offered.dir, () => assert.rejects(resolveDecision(offered.ports, continuations, job, { request: request.id, head: null, action, payload: null, reason: 'Go on.', actor: 'user' }), costRefusal, action));
+  }
+  const listed = await listDecisions(offered.ports, (await offered.core.jobs.read('app', 'T-1'))!);
+  assert.deepEqual(listed.map((item) => [item.category, item.head, item.offers.map((offer) => offer.action)]), [['simplify_offered', null, ['skip', 'simplify']], ['cap_reached', null, ['stop']]]);
+  const budgetStop = (await offered.core.jobs.read('app', 'T-1'))!;
+  assert.deepEqual([budgetStop.state, budgetStop.error?.code], ['needs_human', DECISION_REQUESTED]);
+  const ended = await asRunner(offered.dir, () => resolveDecision(offered.ports, continuations, budgetStop, { request: listed[1]!.id, head: null, action: 'stop', payload: null, reason: 'Enough.', actor: 'user' }));
+  assert.equal(ended.result.state, 'aborted');
+  // A consumed Accept whose native command refused (the hold back): its replay past the cap is refused; Stop answers.
+  const capped = await world(BINDINGS, limits);
+  await capped.core.jobs.writeLedger('app', 'T-1', [entry('R1', 'open')]);
+  await proved(capped, 'claude_review');
+  const held = await fixtureRequest(capped, 'cap_reached', 'caps', { kind: 'cap', code: 'iteration_limit', limit: 3, used: 3, waived_ids: ['R1'] }, ['stop', 'accept']);
+  const accept = { request: held.request.id, head: null, action: 'accept', payload: null, reason: 'Ship it.', actor: 'user' };
+  await pastCap(capped, 0.5); // under the cap when it is first answered
+  const resolved = await asRunner(capped.dir, () => resolveDecision(capped.ports, continuations, held.job, accept));
+  await asRunner(capped.dir, () => classicRouteEnded(capped.ports, held.job, held.request.id));
+  await pastCap(capped);
+  const back = (await capped.core.jobs.read('app', 'T-1'))!;
+  await asRunner(capped.dir, () => assert.rejects(resolveDecision(capped.ports, continuations, back, { ...accept, head: resolved.result.resolution_id }), costRefusal));
+  assert.equal((await capped.core.jobs.read('app', 'T-1'))!.error?.code, DECISION_REQUESTED);
+  const fresh = await world(BINDINGS, limits);
+  await fresh.core.jobs.writeLedger('app', 'T-1', [entry('R1', 'open')]);
+  await proved(fresh, 'claude_review');
+  const open = await fixtureRequest(fresh, 'cap_reached', 'caps', { kind: 'cap', code: 'iteration_limit', limit: 3, used: 3, waived_ids: ['R1'] }, ['stop', 'accept']);
+  await pastCap(fresh);
+  await asRunner(fresh.dir, () => assert.rejects(resolveDecision(fresh.ports, continuations, open.job, { ...accept, request: open.request.id }), costRefusal));
+  const stopped = await asRunner(fresh.dir, () => resolveDecision(fresh.ports, continuations, open.job, { ...accept, request: open.request.id, action: 'stop', reason: 'Enough.' }));
+  assert.equal(stopped.result.state, 'aborted');
+});
+
+test('budget fuse: the pickup does not carry out a consumed answer left unfinished once another settlement reached the cap: the budget stop is published at its stop instead, and the continuation stays open', async () => {
+  const transitions = [{ id: 'reviewed', from: { node: 'a', status: 'findings' }, to: 'a', when: { fact: 'command_review', equals: true }, cap: 2 }];
+  const current = await world(BINDINGS, { facts: ['command_review'], transitions, limits: { iterations: null, cost_usd: 1, codex_tokens: null } });
+  await current.core.jobs.writeLedger('app', 'T-1', [entry('R1', 'escalated')]);
+  await proved(current, 'implementer');
+  const { request, job } = await fixtureRequest(current, 'reviewer_dispute', 'disputes', { kind: 'dispute', code: 'escalated', ledger_ids: ['R1'] }, ['settle_findings', 'rerun_review'], ['R1']);
+  const setTotal = (total: number): Promise<unknown> => asRunner(current.dir, async () => (await checkpointStore(current.ports, job)).amend((next) => (Object.assign(next.usage.claude_usd, { total, complete: true }), true)));
+  await setTotal(0.5);
+  const published: string[] = [];
+  const cut = { goOn: async () => assert.fail('never the classic way'), publish: async (_j: Job, _w: unknown, id: string) => {
+    published.push(id);
+    throw new Error('the runner ended');
+  } };
+  await asRunner(current.dir, () => assert.rejects(resolveDecision(current.ports, cut, job, { request: request.id, head: null, action: 'rerun_review', payload: null, reason: 'Again.', actor: 'user' }), /the runner ended/));
+  await setTotal(1.25); // another settlement took Claude past the cap meanwhile
+  const going = { goOn: async () => assert.fail('never the classic way'), publish: async (j: Job, _w: unknown, id: string) => (published.push(id), j) };
+  const loaded = (await asRunner(current.dir, async () => (await checkpointStore(current.ports, job)).load()))!;
+  const pickedUp = (await current.core.jobs.read('app', 'T-1'))!;
+  await asRunner(current.dir, () => resumeDecisions(current.ports, going, pickedUp, loaded));
+  assert.equal(published.length, 1, 'the pickup published nothing more');
+  const after = (await asRunner(current.dir, async () => (await checkpointStore(current.ports, job)).load()))!;
+  assert.equal(after.decision_requests![request.id]!.continued, false);
+  assert.deepEqual((await listDecisions(current.ports, (await current.core.jobs.read('app', 'T-1'))!)).filter((item) => item.category === 'cap_reached').map((item) => item.offers.map((offer) => offer.action)), [['stop']]);
+});
+
+// A workflow job whose one step a runs the stock handler given, under a 1 USD absolute cap.
+const stockWorld = (handler: string): Promise<World> => world(BINDINGS, {
+  limits: { iterations: null, cost_usd: 1, codex_tokens: null },
+  bindings: { executors: { claude: { kind: 'agent', handler: 'claude' } }, actions: { think: { executor: 'claude', handler } }, decisions: BINDINGS },
+});
+const SESSION_SCRUB = new Redactor({ cwd: '/work/app', env: {}, secrets: [] });
+// A session's record as its step writes it, started at: a last review's unified result (failed or
+// passing) in the iteration, or an Implementer turn's (its kind's) in the job's folder; cost in USD.
+async function sessionRecord(current: World, handler: 'last_review' | 'mr_text' | 'implement', at: string, cost: number | null, passed = true): Promise<string> {
+  const id = attemptId(at);
+  const metrics = metricsOf({ startedAt: at, endedAt: at, costUsd: cost, role: 'only' }, SESSION_SCRUB);
+  if (handler === 'last_review') {
+    const dir = current.core.jobs.iterationDir('app', 'T-1', 1);
+    await mkdir(dir, { recursive: true });
+    await writeFile(join(dir, `last-review.result-${id}.json`), JSON.stringify(lastReviewResult(1, passed ? { summary: 's', comments: [] } : undefined, 'claude', metrics, SESSION_SCRUB, id)));
+  } else {
+    await recordImplementerResult(current.dir, turnResult({ attempt: id, startedAt: at, continued: 0, stalls: 0, end: { kind: 'done' }, result: undefined, model: undefined, costUsd: cost },
+      { iteration: 1, kind: handler === 'mr_text' ? 'mr_text' : 'implementation', endedAt: at, model: undefined }, SESSION_SCRUB));
+  }
+  return id;
+}
+
+// An attempt of step a begun (its first launch admitted) at STARTED, Claude's total set to before.
+async function begunAt(current: World, before: number): Promise<{ store: Awaited<ReturnType<typeof checkpointStore>>; attempt: string }> {
+  const store = await checkpointStore(current.ports, current.job);
+  const attempt = (await store.beginAttempt(positionOf((await store.load())!), STARTED, ['claude'])).position.attempt!;
+  await store.amend((next) => (Object.assign(next.usage.claude_usd, { total: before, complete: true }), true));
+  return { store, attempt };
+}
+
+// A session's start after every admission so far (an admission stamps the time it is made).
+const later = (ms: number): string => new Date(Date.now() + ms).toISOString();
+const usd = (total: number): number => Math.round(total * 100) / 100;
+
+test('budget fuse: a last review\'s failed first session is settled once before its retry is admitted: reaching the cap refuses the retry; under it the checkpoint holds it at once, and the final session adds only its own; a later unknown session keeps what was measured', async () => {
+  for (const before of [0.98, 0.5]) {
+    const current = await stockWorld('last_review');
+    await asRunner(current.dir, async () => {
+      const { store, attempt } = await begunAt(current, before);
+      await admitStockLaunch(current.ports, current.job, 'last_review'); // the first session's launch
+      await sessionRecord(current, 'last_review', later(1000), 0.02, false);
+      const retry = await admitStockLaunch(current.ports, current.job, 'last_review').then(() => undefined, (error: unknown) => error);
+      const after = (await store.load())!;
+      if (before === 0.98) {
+        assert.ok(retry instanceof BudgetRefusal, 'the retry is refused at 0.98 + 0.02');
+        assert.equal(after.attempts[attempt]!.disposition, 'interrupted');
+        assert.deepEqual([usd(after.usage.claude_usd.total), after.usage.claude_usd.complete], [1, true]);
+        return;
+      }
+      assert.equal(retry, undefined);
+      // The first session is in the checkpoint between the sessions, once.
+      assert.deepEqual([after.attempts[attempt]!.disposition, usd(after.usage.claude_usd.total), after.attempts[attempt]!.settled_sessions?.length], ['active', 0.52, 1]);
+      await sessionRecord(current, 'last_review', later(2000), 0.03);
+      const workflow = (await store.snapshot())!.payload.workflow;
+      assert.deepEqual(await stepUsage(current.core.jobs, current.job, store, workflow, attempt, 'result'), { claude: 0 });
+      assert.deepEqual([usd((await store.load())!.usage.claude_usd.total), (await store.load())!.usage.claude_usd.complete], [0.55, true]);
+      // Settled again: nothing more.
+      await stepUsage(current.core.jobs, current.job, store, workflow, attempt, 'result');
+      assert.equal(usd((await store.load())!.usage.claude_usd.total), 0.55);
+    });
+  }
+  // A measured first session, then a retry whose record is lost: 0.2 kept, the total incomplete.
+  const lost = await stockWorld('last_review');
+  await asRunner(lost.dir, async () => {
+    const { store, attempt } = await begunAt(lost, 0.5);
+    await admitStockLaunch(lost.ports, lost.job, 'last_review');
+    // Sessions in real time: the first between the launches, none after the retry's launch.
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    await sessionRecord(lost, 'last_review', new Date().toISOString(), 0.2, false);
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    await admitStockLaunch(lost.ports, lost.job, 'last_review');
+    const workflow = (await store.snapshot())!.payload.workflow;
+    await stepUsage(lost.core.jobs, lost.job, store, workflow, attempt, 'result');
+    const usage = (await store.load())!.usage.claude_usd;
+    assert.deepEqual([usd(usage.total), usage.complete], [0.7, false]);
+  });
+});
+
+test('budget fuse: a failed last review that overshoots the warning and the cap: its retry is refused and the warning is published at once, one event, no pickup needed', async () => {
+  const fuse: FrozenBudgetFuse = {
+    window_start: '2026-09-13T09:00:00.000Z', window_end: STARTED, coverage: { unpointed_runs: 0, undated_landings: 0, truncated: 0, unreadable: 0, events_skipped: 0, scan_incomplete: false },
+    providers: { claude: { median: 1, warning: 2, stop: 3, reason: null, measured: 5 }, codex: { median: null, warning: null, stop: null, reason: 'insufficient_samples', measured: 1 } },
+  };
+  const current = await world(BINDINGS, {
+    limits: { iterations: null, cost_usd: null, codex_tokens: null, calibrated_budget: true },
+    bindings: { executors: { claude: { kind: 'agent', handler: 'claude' } }, actions: { think: { executor: 'claude', handler: 'last_review' } }, decisions: BINDINGS },
+  }, fuse);
+  await asRunner(current.dir, async () => {
+    await begunAt(current, 1.9);
+    await admitStockLaunch(current.ports, current.job, 'last_review');
+    await sessionRecord(current, 'last_review', later(1000), 1.2, false);
+    assert.equal(await admittedLaunch(current.ports, current.job, 'last_review'), false);
+  });
+  const events = (await readFile(current.core.jobs.eventsPath('app', 'T-1'), 'utf8')).split('\n').filter((line) => line.includes('"type":"budget_warning"'));
+  assert.equal(events.length, 1);
+  assert.equal(usd((JSON.parse(events[0]!) as { amount: number }).amount), 3.1);
+});
+
+test('budget fuse: a turn chain\'s continuation is admitted as the Implementer step\'s launch (the adapter\'s handlers): the turn that hit the limit settled first; past the cap refused, the budget stop published, the turn charged once', async () => {
+  const current = await stockWorld('implement');
+  await asRunner(current.dir, async () => {
+    const { store, attempt } = await begunAt(current, 0.8);
+    await sessionRecord(current, 'implement', later(1000), 0.3);
+    assert.equal(await admittedLaunch(current.ports, current.job, ['implement', 'fix', 'mr_text']), false);
+    const after = (await store.load())!;
+    assert.deepEqual([after.attempts[attempt]!.disposition, usd(after.usage.claude_usd.total), after.usage.claude_usd.complete], ['interrupted', 1.1, true]);
+    assert.equal(after.decisions.last!.id, `budget:${attempt}`);
+  });
+});
+
+test('budget fuse: the first turn\'s attempt is begun admitted: while it runs, no record is no unknown session and Send and a command go on; once it ended (its failure stop) without a result file, the session is unknown and Send is refused as incomplete; with its record, its cost', async () => {
+  for (const written of [false, true]) {
+    const current = await stockWorld('implement');
+    // A claim whose first turn has not begun: working at iteration 0, no checkpoint yet.
+    await rm(join(current.dir, 'workflow.checkpoint.json'));
+    const job: Job = { ...current.job, state: 'working', iteration: 0 };
+    await current.core.jobs.write(job);
+    const side = new WorkflowRecovery(current.ports, () => ({ workspace: 'app', ticket: 'T-1' }), async () => undefined);
+    await asRunner(current.dir, () => side.firstTurn(job));
+    const checkpoint = (await asRunner(current.dir, async () => (await checkpointStore(current.ports, job)).load()))!;
+    const first = checkpoint.attempts[checkpoint.position.attempt!]!;
+    assert.equal(first.admitted_at, first.startedAt, 'begun admitted');
+    // Running: no record yet, and no unknown session; the budget checks see nothing of it.
+    assert.deepEqual(await attemptSessions(current.core.jobs, job, 'implement', first), []);
+    await asRunner(current.dir, () => side.checkSend(job));
+    const { snapshot } = await asRunner(current.dir, () => validateRecovery(current.ports, job));
+    await refuseOverBudget(current.core.jobs, job, snapshot, checkpoint);
+    // It ended: its record written, or its write failed (the adapter logs it and clears the receipt).
+    if (written) {
+      await sessionRecord(current, 'implement', later(1000), 0.3);
+    }
+    assert.deepEqual((await attemptSessions(current.core.jobs, job, 'implement', first, true))!.map((session) => session.readings), [{ claude: written ? 0.3 : null }]);
+    // The failed turn's stop settles it (turns.ts through settledBeforeStop).
+    assert.equal(await asRunner(current.dir, () => settledBeforeStop(current.ports, job)), false);
+    const usage = (await asRunner(current.dir, async () => (await checkpointStore(current.ports, job)).load()))!.usage.claude_usd;
+    assert.deepEqual([usd(usage.total), usage.complete], written ? [0.3, true] : [0, false]);
+    const send = asRunner(current.dir, () => side.checkSend(job));
+    await (written ? send : assert.rejects(send, (error: unknown) => error instanceof FactoryError && error.code === 'invalid_state' && /incomplete/.test(error.message)));
+  }
+});
+
+test('budget fuse: the Implementer adapter\'s chain admission, for a continuation and a stall\'s resend alike: under the cap it goes on; a turn whose record is missing is unknown and refused; an admission that fails refuses too; a turn whose chain ends, or a classic run, takes none', async () => {
+  for (const end of [{ kind: 'turn_limit', continued: true }, { kind: 'stall', resent: true }] as const) {
+    const begun = async (current: World): Promise<void> => asRunner(current.dir, async () => {
+      await begunAt(current, 0.2);
+      await admitStockLaunch(current.ports, current.job, 'implement');
+    });
+    const under = await stockWorld('implement');
+    await begun(under);
+    await sessionRecord(under, 'implement', later(1000), 0.3);
+    assert.equal(await asRunner(under.dir, () => chainAdmission(under.ports as never, under.job, end)), undefined, end.kind);
+    const usage = (await asRunner(under.dir, async () => (await checkpointStore(under.ports, under.job)).load()))!.usage.claude_usd;
+    assert.deepEqual([usd(usage.total), usage.complete], [0.5, true], 'the turn settled before the next is admitted');
+    // The turn ran but its record was not written: an unknown session, refused under the enabled cap, the stop published.
+    const lost = await stockWorld('implement');
+    await begun(lost);
+    assert.equal((await asRunner(lost.dir, () => chainAdmission(lost.ports as never, lost.job, end)))?.code, 'workflow_cost_cap', end.kind);
+    const after = (await asRunner(lost.dir, async () => (await checkpointStore(lost.ports, lost.job)).load()))!;
+    assert.deepEqual([after.usage.claude_usd.complete, Object.values(after.attempts)[0]!.disposition], [false, 'interrupted']);
+    assert.equal((await lost.core.jobs.read('app', 'T-1'))!.state, 'needs_human');
+    // The admission itself fails (here: the checkpoint's ownership lost): no next turn either.
+    const broken = await stockWorld('implement');
+    await begun(broken);
+    assert.equal((await chainAdmission(broken.ports as never, broken.job, end))?.code, 'workflow_admission_failed', end.kind);
+  }
+  const done = await stockWorld('implement');
+  assert.equal(await chainAdmission(done.ports as never, done.job, { kind: 'done' }), undefined);
+  assert.equal(await chainAdmission(done.ports as never, { ...done.job, engine: 'classic' } as Job, { kind: 'turn_limit', continued: true }), undefined);
+});
+
+test('budget fuse: an Implementer turn\'s attempt is charged its own turns, never an MR text turn of the same session, nor meta.json\'s session difference', async () => {
+  const current = await stockWorld('implement');
+  await asRunner(current.dir, async () => {
+    const { store, attempt } = await begunAt(current, 0);
+    await sessionRecord(current, 'mr_text', later(1000), 0.2); // charged to the MR text step already
+    await sessionRecord(current, 'implement', later(2000), 0.3);
+    await mkdir(current.core.jobs.iterationDir('app', 'T-1', 1), { recursive: true });
+    await writeFile(join(current.core.jobs.iterationDir('app', 'T-1', 1), 'meta.json'), JSON.stringify({ cost_usd: 0.5 }));
+    const workflow = (await store.snapshot())!.payload.workflow;
+    assert.deepEqual(await stepUsage(current.core.jobs, current.job, store, workflow, attempt, 'turn'), { claude: 0 });
+    assert.equal(usd((await store.load())!.usage.claude_usd.total), 0.3);
+  });
+});
+
+test('budget fuse: session records are verified: another attempt\'s copy, another iteration\'s or step\'s result and a malformed object with a plausible cost are unknown, never charged', async () => {
+  const current = await stockWorld('last_review');
+  await asRunner(current.dir, async () => {
+    const { store, attempt } = await begunAt(current, 0);
+    const dir = current.core.jobs.iterationDir('app', 'T-1', 1);
+    const copied = await sessionRecord(current, 'last_review', later(1000), 0.4);
+    // The same bytes under a later id: its own attempt is not its name.
+    await writeFile(join(dir, `last-review.result-${attemptId(later(2000))}.json`), await readFile(join(dir, `last-review.result-${copied}.json`)));
+    const other = attemptId(later(3000));
+    const scrub = SESSION_SCRUB;
+    const metrics = metricsOf({ startedAt: later(3000), endedAt: later(3000), costUsd: 0.4, role: 'only' }, scrub);
+    await writeFile(join(dir, `last-review.result-${other}.json`), JSON.stringify(lastReviewResult(2, { summary: 's', comments: [] }, 'claude', metrics, scrub, other)));
+    await writeFile(join(dir, `last-review.result-${attemptId(later(4000))}.json`), JSON.stringify({ metrics: { cost_usd: 0.4 } }));
+    const workflow = (await store.snapshot())!.payload.workflow;
+    await stepUsage(current.core.jobs, current.job, store, workflow, attempt, 'result');
+    const usage = (await store.load())!.usage.claude_usd;
+    assert.deepEqual([usd(usage.total), usage.complete], [0.4, false]);
+  });
+});
+
+test('budget fuse: a simplification pass parked on a usage limit before its attempt began is settled before the park: Resume and the automatic reset are denied past the cap; unmeasured, the Claude total is incomplete', async () => {
+  for (const wake of ['resume', 'reset', 'unmeasured'] as const) {
+    const current = await stockWorld('clean');
+    await asRunner(current.dir, async () => {
+      await begunAt(current, 0.8);
+      await mkdir(current.core.jobs.iterationDir('app', 'T-1', 1), { recursive: true });
+      const at = later(1000);
+      const ref = wake === 'unmeasured' ? undefined : await recordPublishedResult(current.core.jobs, current.job, 'simplify', 1, at,
+        (scrub, id) => simplifyResult(1, undefined, 'claude', metricsOf({ startedAt: at, endedAt: at, costUsd: 0.3, role: 'advisory' }, scrub), scrub, id), () => undefined);
+      await settleDetached(current.ports, current.job, 'simplify', ref?.id, at);
+      await settleDetached(current.ports, current.job, 'simplify', ref?.id, at); // once
+    });
+    const usage = (await asRunner(current.dir, async () => (await checkpointStore(current.ports, current.job)).load()))!.usage.claude_usd;
+    assert.deepEqual([usd(usage.total), usage.complete], wake === 'unmeasured' ? [0.8, false] : [1.1, true], wake);
+    const side = new WorkflowRecovery(current.ports, () => ({ workspace: 'app', ticket: 'T-1' }), async () => undefined);
+    const parkedAt = '2026-12-12T10:10:00.000Z';
+    const parked = { ...current.job, state: 'waiting_limit' as const, paused: { from: 'awaiting_review' as const, step: 'simplify' as const, at: parkedAt }, limit: { provider: 'claude' as const, resets_at: '2026-12-12T10:20:00.000Z' } };
+    await current.core.jobs.write(parked);
+    if (wake === 'reset') {
+      assert.equal(await asRunner(current.dir, () => side.limitReset(parked, { kind: 'limit_reset', parkedAt, resume: true })), 'failed');
+      assert.deepEqual((await listDecisions(current.ports, (await current.core.jobs.read('app', 'T-1'))!)).map((item) => item.category), ['cap_reached']);
+    } else {
+      await assert.rejects(asRunner(current.dir, () => side.checkResume(parked)), (error: unknown) => error instanceof FactoryError && error.code === 'invalid_state', wake);
+    }
+  }
+});
+
 test('triage dismissal across a cut: the commit\'s attempt waits for the MR text\'s gate; a pickup after the state change, or during the replayed MR preparation, goes on with MR preparation (never an interrupted delivery, never pinned), and that gate begins the commit', async () => {
   const pickup = (current: TriageWorld, calls: string[]) => asRunner(current.dir, () => new WorkflowRecovery(current.ports, () => ({ workspace: 'app', ticket: 'T-1' }), async () => undefined, () => undefined, {
     replayPreparation: async (job: Job) => void calls.push(`preparation ${job.state}`), triageFix: async () => assert.fail('no Fix'), resumePrecommit: async () => assert.fail('resumed by the preparation'),
@@ -2150,4 +2657,182 @@ test('triage dismissal across a cut: the commit\'s attempt waits for the MR text
   await pickup(during, duringCalls);
   const kept = (await duringStore.load())!;
   assert.deepEqual([duringCalls, kept.position.stepId, kept.position.attempt, kept.superseded, (await during.core.jobs.read('app', 'T-1'))!.state], [['preparation preparing_mr', 'preparation preparing_mr'], 'commit', null, undefined, 'preparing_mr']);
+});
+
+test('budget fuse: an MR text rewrite is admitted with the attempt\'s earlier drafts counted: a first draft reaching the cap refuses the rewrite, charged once; MR text readings skip older and malformed records, and an applicable one that does not read leaves the cost unknown', async () => {
+  const current = await stockWorld('mr_text');
+  await asRunner(current.dir, async () => {
+    // Records of earlier attempts, one of them malformed: never read.
+    await sessionRecord(current, 'mr_text', '2026-12-12T09:00:00.000Z', 0.4);
+    await writeFile(join(current.dir, `implementer.result-${attemptId('2026-12-12T09:30:00.000Z')}.json`), '{ not json');
+    const { store, attempt } = await begunAt(current, 0.95);
+    await admitStockLaunch(current.ports, current.job, 'mr_text');
+    await sessionRecord(current, 'implement', later(500), 0.5); // another kind's turn: not this step's
+    await sessionRecord(current, 'mr_text', later(1000), 0.06);
+    // A rewrite past the cap: refused, the draft's 0.06 charged once in the same change.
+    const refused = await admitStockLaunch(current.ports, current.job, 'mr_text').then(() => undefined, (error: unknown) => error);
+    assert.ok(refused instanceof BudgetRefusal);
+    const after = (await store.load())!;
+    assert.deepEqual([after.attempts[attempt]!.disposition, Math.round(after.usage.claude_usd.total * 100) / 100, after.usage.claude_usd.complete], ['interrupted', 1.01, true]);
+  });
+  // An applicable record of the attempt that does not read: the attempt's MR text cost is unknown.
+  const partial = await stockWorld('mr_text');
+  await asRunner(partial.dir, async () => {
+    const { store, attempt } = await begunAt(partial, 0);
+    await sessionRecord(partial, 'mr_text', '2026-12-12T10:01:00.000Z', 0.06);
+    await writeFile(join(partial.dir, `implementer.result-${attemptId('2026-12-12T10:02:00.000Z')}.json`), '{ not json');
+    const workflow = (await store.snapshot())!.payload.workflow;
+    assert.deepEqual(await stepUsage(partial.core.jobs, partial.job, store, workflow, attempt, 'result'), { claude: 0 });
+    const usage = (await store.load())!.usage.claude_usd;
+    assert.deepEqual([usd(usage.total), usage.complete], [0.06, false], 'what was measured kept beside the unknown one');
+  });
+  // No session at all: unknown.
+  const none = await stockWorld('mr_text');
+  await asRunner(none.dir, async () => {
+    const { store, attempt } = await begunAt(none, 0);
+    assert.deepEqual(await stepUsage(none.core.jobs, none.job, store, (await store.snapshot())!.payload.workflow, attempt, 'result'), {});
+  });
+});
+
+test('budget fuse: a turn parked on a usage limit before its settlement counts at the wake: Resume and the automatic reset are denied when its measured cost takes the total to the cap', async () => {
+  for (const wake of ['resume', 'reset'] as const) {
+    const current = await stockWorld('implement');
+    await asRunner(current.dir, async () => {
+      await begunAt(current, 0.8);
+      await admitStockLaunch(current.ports, current.job, 'implement');
+    });
+    const side = new WorkflowRecovery(current.ports, () => ({ workspace: 'app', ticket: 'T-1' }), async () => undefined);
+    const parkedAt = '2026-12-12T10:10:00.000Z';
+    const parked = { ...current.job, state: 'waiting_limit' as const, paused: { from: 'working' as const, step: 'turn' as const, at: parkedAt }, limit: { provider: 'claude' as const, resets_at: '2026-12-12T10:20:00.000Z' } };
+    await current.core.jobs.write(parked);
+    // Its attempt still active and no record yet: no unknown session (a running launch changes no check); under the cap the wake would go on.
+    if (wake === 'resume') {
+      await asRunner(current.dir, () => side.checkResume(parked));
+    }
+    await sessionRecord(current, 'implement', later(1000), 0.3);
+    if (wake === 'resume') {
+      await assert.rejects(asRunner(current.dir, () => side.checkResume(parked)), (error: unknown) => error instanceof FactoryError && error.code === 'invalid_state' && /cost limit/.test(error.message));
+      continue;
+    }
+    assert.equal(await asRunner(current.dir, () => side.limitReset(parked, { kind: 'limit_reset', parkedAt, resume: true })), 'failed');
+    const job = (await current.core.jobs.read('app', 'T-1'))!;
+    assert.deepEqual([job.state, job.error?.code], ['needs_human', DECISION_REQUESTED]);
+    assert.deepEqual((await listDecisions(current.ports, job)).map((item) => item.category), ['cap_reached']);
+  }
+});
+
+test('budget fuse: a parked job\'s automatic wake past the cap (limitReset) publishes the durable budget stop: the Stop-only cap_reached request, from waiting_limit', async () => {
+  const { current, side } = await overCap();
+  const parkedAt = '2026-12-12T10:10:00.000Z';
+  const parked = { ...current.job, state: 'waiting_limit' as const, paused: { from: 'awaiting_review' as const, step: 'review' as const, at: parkedAt }, limit: { provider: 'claude' as const, resets_at: '2026-12-12T10:20:00.000Z' } };
+  await current.core.jobs.write(parked);
+  assert.equal(await asRunner(current.dir, () => side.limitReset(parked, { kind: 'limit_reset', parkedAt, resume: true })), 'failed');
+  const job = (await current.core.jobs.read('app', 'T-1'))!;
+  assert.deepEqual([job.state, job.error?.code], ['needs_human', DECISION_REQUESTED]);
+  const checkpoint = (await asRunner(current.dir, async () => (await checkpointStore(current.ports, job)).load()))!;
+  assert.deepEqual([checkpoint.decisions.last!.id, (checkpoint.decisions.last!.decision as { reason: { code: string; effective_cap: number; measured_total: number } }).reason],
+    ['budget:after:start', { code: 'cost_cap', usage: 'claude_usd', provider: 'claude', measured_total: 1.25, effective_cap: 1, source: 'absolute' }]);
+  assert.deepEqual((await listDecisions(current.ports, job)).map((item) => [item.category, item.offers.map((offer) => offer.action)]), [['cap_reached', ['stop']]]);
+});
+
+test('budget fuse: a warning a held job committed (an arbiter settlement at its decision stop) whose event the runner did not append is replayed once at the pickup, whatever the pickups', async () => {
+  const current = await world(BINDINGS);
+  const held = await current.core.transition(current.job, 'needs_human', 'verdict', { code: DECISION_REQUESTED, message: WAITING });
+  const warning = { event_id: budgetEventId('app', 'T-1', STARTED, 'budget_warning'), ts: STARTED, iteration: 1, provider: 'claude' as const, amount: 1.25, unit: 'usd' as const, warning: 1 };
+  await asRunner(current.dir, async () => (await checkpointStore(current.ports, held)).amend((next) => ((next.budget_warning = warning), true)));
+  const side = new WorkflowRecovery(current.ports, () => ({ workspace: 'app', ticket: 'T-1' }), async () => undefined);
+  await asRunner(current.dir, () => side.recover());
+  await asRunner(current.dir, () => side.recover());
+  const events = (await readFile(current.core.jobs.eventsPath('app', 'T-1'), 'utf8')).split('\n').filter((line) => line.includes('"type":"budget_warning"'));
+  assert.equal(events.length, 1);
+  assert.equal((JSON.parse(events[0]!) as { event_id: string }).event_id, warning.event_id);
+});
+
+test('budget fuse: each command launch of MR preparation passes the final admission: usage reaching the cap between the test run and the e2e run refuses the e2e launch and publishes the budget stop', async () => {
+  const current = await world(BINDINGS, { limits: { iterations: null, cost_usd: 1, codex_tokens: null } });
+  const launched: string[] = [];
+  await asRunner(current.dir, async () => {
+    const store = await checkpointStore(current.ports, current.job);
+    const tests = {
+      settled: async () => false,
+      start: (job: Job, at: Workspace, _command: string, context: { passed: (job: Job, at: Workspace) => Promise<void> }) => {
+        launched.push('tests');
+        // Another settlement takes Claude past the cap while the tests run.
+        void store.amend((next) => ((next.usage.claude_usd.total = 1.5), true)).then(() => context.passed(job, at));
+      },
+    };
+    const e2e = { settled: async () => false, start: async () => void launched.push('e2e') };
+    const passed = async (): Promise<void> => void launched.push('mr_text');
+    await continueCommandChecks(tests as never, e2e as never, current.job, {} as Workspace, { testCommand: 'npm test', e2eCommand: 'npm run e2e', e2ePorts: [] }, {
+      attempts: 0, passed, admit: (job: Job, handler: 'tests' | 'e2e') => admittedLaunch(current.ports, job, handler),
+    } as never);
+    await new Promise((resolve) => setTimeout(resolve, 200));
+  });
+  assert.deepEqual(launched, ['tests']);
+  const job = (await current.core.jobs.read('app', 'T-1'))!;
+  assert.deepEqual([job.state, job.error?.code], ['needs_human', DECISION_REQUESTED]);
+});
+
+test('budget fuse: a review round parked on the gate\'s usage limit settles its reviewers first: the Claude review that finished completed with its cost, the limited gate replaced after its 500 tokens are charged; past the cap the replacement is refused and Resume is refused', async () => {
+  for (const past of [false, true]) {
+    const bindings = {
+      executors: { claude: { kind: 'agent', handler: 'claude' }, codex: { kind: 'agent', handler: 'codex' } },
+      actions: { claude_review: { executor: 'claude', handler: 'claude_review' }, codex_gate: { executor: 'codex', handler: 'codex_gate' } }, decisions: BINDINGS,
+    };
+    const children = [{ id: 'claude_review', executor: 'claude', action: 'claude_review' }, { id: 'codex_gate', executor: 'codex', action: 'codex_gate' }];
+    const current = await world(BINDINGS, { limits: { iterations: null, cost_usd: 1, codex_tokens: null }, bindings, flow: { id: 'root', kind: 'sequential', children: [{ id: 'a', kind: 'parallel', join: 'all_pass', children }] } });
+    const ranAt = '2026-12-12T10:05:00.000Z';
+    const tokens = { input: 300, cached_input: 0, output: 200 };
+    const after = await asRunner(current.dir, async () => {
+      const store = await checkpointStore(current.ports, current.job);
+      const group = (await store.beginAttempt(positionOf((await store.load())!), STARTED, [])).position.attempt!;
+      const begun = await store.beginJoin({ groupId: 'a', groupAttempt: group, childIds: ['claude_review', 'codex_gate'] }, STARTED, (id) => (id === 'codex_gate' ? ['codex'] : ['claude']));
+      await store.amend((next) => ((next.usage.claude_usd.total = past ? 0.75 : 0), true));
+      await mkdir(current.core.jobs.iterationDir('app', 'T-1', 1), { recursive: true });
+      const publish = (step: 'claude_review' | 'codex_gate', clean: boolean) => recordPublishedResult(current.core.jobs, current.job, step, 1, ranAt, (scrub, attempt) => verdictResult(step, 1, clean ? { items: [] } : undefined,
+        step === 'codex_gate' ? 'codex' : 'claude', metricsOf({ startedAt: ranAt, endedAt: ranAt, ...(step === 'codex_gate' ? { tokens } : { costUsd: 0.5 }), role: 'joint' }, scrub), scrub, attempt), () => undefined);
+      const review = (await publish('claude_review', true))!;
+      await current.core.jobs.writeReview('app', 'T-1', 1, { reviewer: 'claude', verdict: 'clean', summary: 'Fine.', items: [], accepted_sensitive: [], cost_usd: 0.5, started_at: ranAt, ended_at: ranAt, result_attempt: review });
+      const gate = (await publish('codex_gate', false))!; // usage-limited: no gate.json, its published result alone
+      await settleParkedRound(current.ports, current.job, { claude: { result_attempt: review }, gate: { result_attempt: gate } });
+      const childAttempts = begun.joins![group]!.childAttempts as { claude_review: string; codex_gate: string };
+      return { checkpoint: (await store.load())!, childAttempts, group };
+    });
+    const { checkpoint, childAttempts, group } = after;
+    assert.equal(checkpoint.attempts[childAttempts.claude_review]!.disposition, 'completed', String(past));
+    assert.equal(checkpoint.attempts[childAttempts.codex_gate]!.disposition, 'interrupted', String(past));
+    assert.deepEqual(checkpoint.usage, { claude_usd: { total: past ? 1.25 : 0.5, complete: true }, codex_tokens: { total: 500, complete: true } }, String(past));
+    const replaced = checkpoint.joins![group]!.childAttempts.codex_gate!;
+    if (!past) {
+      assert.notEqual(replaced, childAttempts.codex_gate);
+      assert.equal(checkpoint.attempts[replaced]!.disposition, 'active');
+    } else {
+      assert.equal(replaced, childAttempts.codex_gate, 'refused past the cap: no new attempt');
+      const side = new WorkflowRecovery(current.ports, () => ({ workspace: 'app', ticket: 'T-1' }), async () => undefined);
+      await assert.rejects(asRunner(current.dir, () => side.checkResume(current.job)), (error: unknown) => error instanceof FactoryError && error.code === 'invalid_state' && /cost limit/.test(error.message));
+    }
+  }
+});
+
+test('budget fuse: an ordinary round settles a gate its level skipped as a proven zero and a failed gate with its measured tokens', async () => {
+  const current = await world(BINDINGS);
+  await mkdir(current.core.jobs.iterationDir('app', 'T-1', 1), { recursive: true });
+  const checkpoint = { attempts: { g: { disposition: 'active' } }, joins: {} } as unknown as WorkflowCheckpointV1;
+  const join = { plan: { groupId: 'a', groupAttempt: 'x', childIds: ['codex_gate'] }, childAttempts: { codex_gate: 'g' }, completions: [] } as never;
+  await current.core.jobs.writeGateLevel('app', 'T-1', 1, { level: 'none', reasons: ['docs only'], ran: false, files: 1, lines: 10, at: STARTED });
+  const skipped = await roundReviewers(current.core.jobs, current.job, checkpoint, join, { status: 'pass' });
+  assert.deepEqual(skipped.get('codex_gate')!.usage, { codex: 0 });
+  const at = '2026-12-12T10:05:00.000Z';
+  await current.core.jobs.writeGate('app', 'T-1', 1, { reviewer: 'codex', error: 'The gate failed.', tokens: { input: 300, cached_input: 0, output: 200 }, started_at: at, ended_at: at });
+  const failed = await roundReviewers(current.core.jobs, current.job, checkpoint, join, { status: 'needs_human' });
+  assert.deepEqual([failed.get('codex_gate')!.outcome.status, failed.get('codex_gate')!.usage], ['needs_human', { codex: 500 }]);
+  // A gate that launched and failed before it reported usage (gate.ts's all-zero tokens): no measurement,
+  // so Codex is left unknown and its total incomplete under an enabled cap, never a proven zero.
+  await current.core.jobs.writeGate('app', 'T-1', 1, { reviewer: 'codex', error: 'The gate failed.', tokens: { input: 0, cached_input: 0, output: 0 }, started_at: at, ended_at: at });
+  const unmeasured = await roundReviewers(current.core.jobs, current.job, checkpoint, join, { status: 'needs_human' });
+  assert.deepEqual(unmeasured.get('codex_gate')!.usage, {});
+  const settled = { usage: { claude_usd: { total: 0, complete: true }, codex_tokens: { total: 0, complete: true } } } as WorkflowCheckpointV1;
+  settleUsage(settled, { usageKeys: ['codex'] } as never, unmeasured.get('codex_gate')!.usage);
+  assert.deepEqual(settled.usage.codex_tokens, { total: 0, complete: false });
+  assert.deepEqual(dispatchBudgetStop({ limits: { iterations: null, cost_usd: null, codex_tokens: 1000, calibrated_budget: false } } as never, settled.usage), { code: 'usage_incomplete', usage: 'codex_tokens' });
 });

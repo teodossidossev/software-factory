@@ -19,7 +19,7 @@ import type { Workspace } from '../registry.js';
 import { resultGapLine } from '../review-result-store.js';
 import { pathDenials } from '../sandbox-denials.js';
 import { factoryTokens } from '../secrets.js';
-import { type FinishedTurn, type IdleOutcome, ImplementerSession, type LimitAnswer, type LimitedTurn, type PromptSender, type SettledTurn, type StartedTurn } from '../session.js';
+import { type FinishedTurn, type IdleOutcome, ImplementerSession, type LimitAnswer, type LimitedTurn, type PromptSender, type SettledTurn, type StartedTurn, type TurnEnd } from '../session.js';
 import { implementerSkills, jobSkills } from '../skills.js';
 import { pinBearing } from '../workflow-skills.js';
 import { CONTINUE_PROMPT, limitDecision, worktreeChanged, type WorktreeState, worktreeState } from '../turn-limit.js';
@@ -29,6 +29,30 @@ import { FACTORY_WORKSPACE } from '../workspace-engine.js';
 import type { JobStorePort, LockPort, SettingsPort } from './ports.js';
 import { recordScratchSession, scratchKey } from '../agent-scratch.js';
 import { type AgentLaunch, agentLaunchFor, IMPLEMENTER_SESSION } from './workflow-agent-launch.js';
+import { admittedLaunch } from './workflow-stock-launch.js';
+
+// The workflow handlers whose steps run the Implementer's turns (a turn's chain is admitted as theirs).
+const TURN_HANDLERS = ['implement', 'fix', 'mr_text'] as const;
+
+// A workflow job's turn that ended with its chain going on (a continuation after the turn limit, a
+// stall's resend): the next paid turn passes the final admission first (admittedLaunch: this turn's
+// session settled, from its record, or unknown when its record is missing), mandatory. The refusal the
+// session's chain fails with (SettledTurn.refused, src/session.ts): the budget's, its stop published;
+// or, when the admission or the publication itself fails, workflow_admission_failed, so no next turn
+// starts unadmitted. Undefined: the chain may go on, or the turn's chain does not go on, or the job
+// is not a workflow run.
+export async function chainAdmission(ports: AdapterPorts, job: Job, end: TurnEnd): Promise<SettledTurn['refused']> {
+  const goesOn = (end.kind === 'turn_limit' && end.continued) || (end.kind === 'stall' && end.resent);
+  if (!goesOn || job.engine !== 'workflow') {
+    return undefined;
+  }
+  try {
+    return (await admittedLaunch(ports, job, TURN_HANDLERS)) ? undefined : { code: 'workflow_cost_cap', message: 'The workflow budget refused the next turn of the chain.' };
+  } catch (error) {
+    console.error(error);
+    return { code: 'workflow_admission_failed', message: 'The next turn of the chain could not pass the workflow budget\'s admission; Retry or say Go on once the job reads again.' };
+  }
+}
 
 // The skill the Implementer's first prompt runs (/implement, firstPrompt) when chosen, and the event of its absence.
 const IMPLEMENT_SKILL = 'implement';
@@ -233,7 +257,8 @@ class ImplementerAdapter {
       }
       await clearReceipt(this.#dir, this.#createdAt, finished.attempt).catch(() => this.#gap());
     }
-    return { ref, at, limit };
+    const refused = job === undefined ? undefined : await chainAdmission(this.#ports, job, finished.end);
+    return { ref, at, limit, ...(refused !== undefined ? { refused } : {}) };
   }
 
   // say: a held Say's delivery evidence (runner.ts's sayMarker), kept on the prompt's record with the

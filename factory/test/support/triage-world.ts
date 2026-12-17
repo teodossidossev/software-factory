@@ -127,7 +127,7 @@ export async function reachTriage(current: TriageWorld, status: 'pass' | 'fail' 
       await store.bindResult(attempt, found);
     }
     checkpoint = await store.completeAttempt({ stepId: 'last_review', attempt, status, findings: [] }, {});
-    const context = contextOf(checkpoint, Date.now());
+    const context = contextOf(checkpoint, Date.now(), undefined); // no frozen fuse: the absolute caps
     const due = lastReviewTriageDue(current.workflow, checkpoint);
     const decision = evaluateSequential(current.workflow, positionOf(checkpoint), checkpoint.results.last_review, { ...context, facts: { ...context.facts, last_review_triage_due: due } });
     if (decision.kind !== 'advance' || decision.to !== 'last_review_triage') {

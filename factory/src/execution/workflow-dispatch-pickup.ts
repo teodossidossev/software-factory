@@ -4,15 +4,48 @@
 // (src/execution/workflow-dispatch-recovery.ts).
 import { FactoryError } from '../errors.js';
 import type { Job } from '../jobs.js';
+import type { LedgerEntry } from '../ledger.js';
 import type { WorkflowCheckpointV1 } from '../workflow-checkpoint-schema.js';
 import { hookStopOf } from '../workflow-hook-checkpoint.js';
 import { readVerifiedSnapshot } from '../workflow-snapshot.js';
 import { jobEngine, phaseOf, runEngine } from './workflow-dispatch.js';
-import { isDeliveryStep } from './workflow-dispatch-adapters.js';
+import { isDeliveryStep, type ReplayContinuation } from './workflow-dispatch-adapters.js';
 import { implementerStep, PICKUP_STATES, RECOVERY_INVALID, stopInvalidRecovery, validateRecovery, type WorkflowPorts } from './workflow-dispatch-recovery.js';
 import { pickUpHeld, restoreDecisionHold } from './workflow-decisions.js';
 import { publishHookStop } from './workflow-hook-holds.js';
 import { pinDelivery } from './workflow-pin.js';
+
+// The classic turn of a working job sent again, as Resume sends it: session resume, "Continue where
+// you stopped." on the job's session; fresh, a new session with the turn's prompt (the job's rules
+// and findings first; the first prompt at iteration 0). Nothing when a turn of the job runs in this
+// process; else replace (the interrupted attempt replaced in the checkpoint) first. Only under the
+// operation lock.
+export type Resend = (job: Job, replace: () => Promise<void>, session: 'resume' | 'fresh') => Promise<void>;
+
+// The classic entry points the runner's pickup replays a workflow job's interrupted step with: the
+// turn sent again (resend); MR preparation from its first step not settled (MrPart.replayPreparation);
+// a turn's applied decision whose publication was cut off: the job to awaiting_review and its review
+// round (republishTurn). Each only under the operation lock, in the runner.
+export interface ReplayAdapters {
+  resend?: Resend;
+  // captureSince: the preparation's or the capture's attempt began then; fresh: the e2e run goes again whatever its record says.
+  replayPreparation?: (job: Job, captureSince?: string, fresh?: 'e2e') => Promise<void>;
+  // The paired screenshots or the evidence check after them: the MR draft validated again, the walk on from the cursor (MrPart.replayVisual).
+  replayVisual?: (job: Job) => Promise<void>;
+  republishTurn?: (job: Job) => Promise<void>;
+  // A check's Fix decision applied, its Fix turn never sent: the classic Tests or E2E Fix.
+  replayCheckFix?: (job: Job) => Promise<void>;
+  // The classic going on after a decision's settlement (TurnsPart.goOn), under the lock.
+  goOn?: (job: Job, ledger: LedgerEntry[]) => Promise<unknown>;
+  // An open continuation's classic handler run again (pickUpContinuations), outside the lock.
+  replay?: ReplayContinuation;
+  // A consumed decision's classic route run again: its native command, pinned, in its journal (resumeDecisions), outside the lock.
+  replayClassic?: (job: Job, key: string, kind: 'accept' | 'simplify' | 'retry') => Promise<unknown>;
+  // The last review's triage carried out (workflow-last-review-triage.ts): a selection's Fix from the stop (TurnsPart.fix) and a
+  // dismissal's MR preparation resumed up to its commit (MrPart.replayPreparation), under the lock.
+  triageFix?: (job: Job, content: string, byUser: boolean) => Promise<unknown>;
+  resumePrecommit?: (job: Job) => Promise<unknown>;
+}
 
 // sf serve's pickup of a workflow job at its start or catch-up (StartPart's recover and
 // ensureResumable), before the classic handling: a job a live runner owns is left alone, and so is a

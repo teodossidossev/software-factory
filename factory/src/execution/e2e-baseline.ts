@@ -33,6 +33,7 @@ import { comparisonRequest, e2eAttemptOf, e2eStepOf, fixableLabels, stagedProofH
 import type { RecoveryOptions } from '../workflow-recovery.js';
 import type { WorkflowDecisionRequestV1 } from '../workflow-decision-records.js';
 import type { WorkflowCheckpointStore } from '../workflow-checkpoint.js';
+import { budgetOf } from '../workflow-checkpoint-budget.js';
 import type { WorkflowCheckpointV1 } from '../workflow-checkpoint-schema.js';
 import { evaluateCommand, type WorkflowDecision } from '../workflow-evaluator.js';
 import type { EffectiveWorkflow } from '../workflow.js';
@@ -261,7 +262,7 @@ export async function retryOffered(ports: WorkflowPorts, job: Job, payload: Veri
     return true;
   }
   const from = await comparisonRetryFrom(ports.store.jobs.dir(job.workspace, job.ticket), job, checkpoint, payload.workflow, 'retry', E2E_UNAVAILABLE);
-  const context = contextOf(checkpoint, Date.now());
+  const context = contextOf(checkpoint, Date.now(), budgetOf({ payload }));
   const facts = payload.template_id === 'classic' ? commandFacts(checkpoint, payload.workflow, E2E_UNAVAILABLE) : {};
   const evaluated = evaluateCommand(payload.workflow, positionOf(checkpoint), 'retry', { ...context, facts: { ...context.facts, ...facts } }, from);
   return evaluated.kind === 'decision' && evaluated.decision.kind !== 'needs_human' && stockEdge(payload, evaluated.decision) !== undefined;

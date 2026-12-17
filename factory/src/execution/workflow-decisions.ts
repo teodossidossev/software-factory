@@ -58,6 +58,7 @@ import { acceptWaivedIds, gateItemId } from '../workflow-arbiter.js';
 import { readBoundResult } from '../review-result-store.js';
 import { CHECKPOINT_FILE, type ContinuationAction, type ContinuationRecord, type WorkflowCheckpointV1 } from '../workflow-checkpoint-schema.js';
 import { positionOf } from '../workflow-checkpoint.js';
+import { budgetOf } from '../workflow-checkpoint-budget.js';
 import { checkPayload, type DecisionCategory, type DecisionPayload, decisionBinding, type Offer, offersFor, type SettleItem } from '../workflow-decision-policy.js';
 import {
   type DecisionCause, type DecisionEvidence, type DecisionOrigin, type DecisionRequestEntry, evidenceIntact, isUnsettled, REVIEW_CAP_CODES, requestId, type WorkflowDecisionRequestV1,
@@ -68,7 +69,9 @@ import { canonicalSha256 } from '../workflow-snapshot.js';
 import type { EffectiveWorkflow } from '../workflow.js';
 import { readOwnEvidence } from '../decision-settings.js';
 import { type ClassicPair, jobEngine, runEngine, stopAction } from './workflow-dispatch.js';
-import { comparisonStop, latestRound, postReviewBudget, unreconciled } from './workflow-dispatch-adapters.js';
+import { costCapCause, refuseWorkPastBudget } from './workflow-budget.js';
+import { comparisonStop } from './workflow-command-adapters.js';
+import { latestRound, postReviewBudget, unreconciled } from './workflow-dispatch-adapters.js';
 import { createHash } from 'node:crypto';
 import { evidenceBytes } from '../result-evidence.js';
 import type { ReviewResult } from '../review-results.js';
@@ -133,12 +136,7 @@ function classify(checkpoint: WorkflowCheckpointV1, workflow: EffectiveWorkflow,
     const used = reason.code === 'edge_cap' ? checkpoint.counters.edgeUses[reason.edgeIndex] ?? 0 : checkpoint.counters.iterations;
     return { category: 'cap_reached', allowed: ['stop'], cause: { kind: 'cap', code: reason.code, limit: reason.cap, used, waived_ids: [] } };
   }
-  if (reason.code === 'cost_cap') {
-    const limit = reason.usage === 'claude_usd' ? workflow.limits.cost_usd : workflow.limits.codex_tokens;
-    return limit === null || limit === undefined ? undefined
-      : { category: 'cap_reached', allowed: ['stop'], cause: { kind: 'cap', code: 'cost_cap', limit, used: checkpoint.usage[reason.usage].total, waived_ids: [] } };
-  }
-  return undefined;
+  return reason.code === 'cost_cap' ? costCapCause(checkpoint, workflow, { ...reason, code: 'cost_cap' }) : undefined; // the effective cap and the measured total
 }
 
 // The native stops a bound category may stage as a request (classifyNative).
@@ -604,6 +602,7 @@ export async function resolveDecision(ports: WorkflowPorts, continuations: Decis
     const again = answer.action === consumed.action && canonicalSha256(payload) === canonicalSha256(consumed.payload);
     if (again) {
       await recheck(ports, job, snapshot.digest, workflow, entry.request, consumed.action);
+      await refuseWorkPastBudget(ports, job, snapshot, checkpoint, handlerOf(entry.request, consumed.action));
     }
     const { resolution } = await store.resolveDecisionRequest(answerInput);
     const result = { request_id: answer.request, resolution_id: resolution.id, state: job.state };
@@ -614,7 +613,8 @@ export async function resolveDecision(ports: WorkflowPorts, continuations: Decis
   await recheck(ports, job, snapshot.digest, workflow, entry.request, answer.action);
   await checkContinuation(ports, job, offer.handler, payload);
   // The last review's triage: its settlement (the route the evaluator takes, the Fix's size, a dismissal the user's) checked before anything is recorded.
-  const triage = TRIAGE_HANDLERS.includes(offer.handler) ? await settleTriageAnswer(ports, job, workflow, checkpoint, entry.request, offer.handler, payload, answer.actor) : undefined;
+  const triage = TRIAGE_HANDLERS.includes(offer.handler) ? await settleTriageAnswer(ports, job, workflow, checkpoint, entry.request, offer.handler, payload, answer.actor, budgetOf(snapshot)) : undefined;
+  await refuseWorkPastBudget(ports, job, snapshot, checkpoint, offer.handler);
   const { resolution } = await store.resolveDecisionRequest(answerInput, arbiter?.alongside);
   const result = { request_id: answer.request, resolution_id: resolution.id, state: job.state };
   const current = (await store.load())!.decision_requests![answer.request]!;
@@ -632,7 +632,7 @@ export async function resolveDecision(ports: WorkflowPorts, continuations: Decis
     return continueWith(ports, continuations, job, store, entry.request, resolution, result);
   }
   const going = goingOn(offer.handler);
-  const evaluated = going === undefined ? undefined : evaluateCommand(workflow, positionOf(checkpoint), going, contextOf(checkpoint, Date.now()));
+  const evaluated = going === undefined ? undefined : evaluateCommand(workflow, positionOf(checkpoint), going, contextOf(checkpoint, Date.now(), budgetOf(snapshot)));
   // Every consumed answer keeps its continuation, with the stop it answers as natively published: stop
   // (Core's Abort), a classic-route action (its native command, pinned), a settlement or rerun the
   // workflow takes (its decision staged under the same key) or goes on classic (pinned).

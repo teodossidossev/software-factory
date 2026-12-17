@@ -51,11 +51,12 @@
 // ticket histories and the Task checks are read.
 import type { AnsweredQuestion } from './coordinator.js';
 import { approvalTimes, coordinatorAnswers, implementerAnswers, interval, measure, responsesOf, seriesOf, weekResponses } from './goals-decisions.js';
-import { type BudgetCalibration, calibrateBudgets } from './budget-calibration.js';
+import type { BudgetCalibration } from './budget-calibration.js';
+import { readBudgetCalibration, scanBudgetRecords } from './budget-calibration-records.js';
 import { type GoalsHumanFindings, type GoalsLinkedBugs, type TicketBugs, ticketBugs, type TicketFindings, ticketFindings, weekBugs, weekFindings } from './goals-delivery.js';
-import { type AcceptMark, GoalsRecords, type JobFacts, type ReadableDir, sameTime, type TokenRole, usdOf } from './goals-records.js';
+import { type AcceptMark, GoalsRecords, type JobFacts, sameTime, type TokenRole, usdOf } from './goals-records.js';
 import { attemptsThrough, tokensOf } from './goals-usage.js';
-import { type JobStore, sameMr, type TaskPoints, TERMINAL_STATES } from './jobs.js';
+import { type JobStore, sameMr, type TaskPoints } from './jobs.js';
 import { firstLanding, landingMergeTime } from './landings.js';
 import { STATS_CACHE_MS, STATS_MAX_JOBS } from './stats.js';
 import { type HistoryEvent, TicketHistory } from './ticket-history.js';
@@ -509,42 +510,18 @@ export class Goals {
   async #compute(query: GoalsQuery): Promise<GoalsPayload> {
     const now = this.#now();
     const { workspace } = query;
-    const notes: GoalsNotes = { truncated: 0, unreadable: 0, events_skipped: 0 };
-    const dirs = await this.#jobs.listAll();
-    this.records.prune(new Set(dirs.map((dir) => `${dir.workspace}/${dir.name}`)));
-    let readable: ReadableDir[] = [];
-    for (const dir of dirs) {
-      if (workspace !== null && dir.workspace !== workspace) {
-        continue;
-      }
-      if (dir.job === undefined) {
-        notes.unreadable += 1;
-      } else {
-        readable.push(dir as ReadableDir);
-      }
-    }
-    readable.sort((a, b) => b.job.created_at.localeCompare(a.job.created_at));
-    if (readable.length > this.#maxJobs) {
-      notes.truncated = readable.length - this.#maxJobs;
-      readable = readable.slice(0, this.#maxJobs);
-    }
-    // Only a finished or archived job can have landed, or be an earlier run of a Task that did.
+    // The scan the budget calibration shares (src/budget-calibration-records.ts): only a finished or
+    // archived job can have landed, or be an earlier run of a Task that did.
+    const scan = await scanBudgetRecords(this.#jobs, this.records, workspace, this.#maxJobs);
+    const notes: GoalsNotes = { ...scan.notes };
     const tasks = new Map<string, JobFacts[]>();
-    const runs: JobFacts[] = [];
-    for (const dir of readable) {
-      if (!dir.archived && !TERMINAL_STATES.includes(dir.job.state)) {
-        continue;
-      }
-      const facts = await this.records.job(dir);
-      notes.unreadable += facts.unreadable;
-      notes.events_skipped += facts.events === 'skipped' ? 1 : 0;
-      runs.push(facts);
+    for (const { facts } of scan.runs) {
       const key = `${facts.workspace}/${facts.ticket}`;
       tasks.set(key, [...(tasks.get(key) ?? []), facts]);
     }
-    // The calibration counts the scan's omissions so far: the runs' own, not the receipts', the
-    // ticket histories' or the Task checks' read below.
-    const budget = workspace === null ? null : calibrateBudgets(workspace, runs, now, { ...notes });
+    // The calibration counts the scan's omissions so far: the runs' own and their checkpoints', not
+    // the receipts', the ticket histories' or the Task checks' read below.
+    const budget = workspace === null ? null : await readBudgetCalibration(this.#jobs, scan, workspace, now);
 
     const tickets: GoalsTicket[] = [];
     const undated: GoalsTicketRef[] = [];

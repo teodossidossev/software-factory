@@ -30,6 +30,7 @@ import type { JobStorePort, LivePort, LockPort, RunnerPort, SettingsPort, StopPo
 import { recordLastReview } from './review-result-hooks.js';
 import { publishHold } from './agent-holds.js';
 import { agentLaunchFor } from './workflow-agent-launch.js';
+import { admittedLaunch } from './workflow-stock-launch.js';
 import { type EngineSelector, jobEngine, runEngine } from './workflow-dispatch.js';
 import { pinBearing } from '../workflow-skills.js';
 import { exists } from './shared.js';
@@ -219,16 +220,35 @@ export class LastReviewStep {
   // under the lock (#ended).
   async #run(job: Job, run: LastReviewRun, source: string, checkout: string): Promise<void> {
     const redactor = new Redactor({ cwd: job.worktree!, secrets: await factoryTokens(this.#ports.settings.config) });
+    if (!(await this.#admitted(job, run))) {
+      return;
+    }
     let ended = await this.#session(job, run, source, checkout, redactor);
     // A guarded launch's hold is never retried: it waits for the user.
     if (!ended.outcome.ok && !run.controller.signal.aborted && ended.outcome.hold === undefined) {
       const first = ended;
       await this.#ports.locks.locked(() => this.#recordSession(job, run, first.outcome));
       console.error(`${job.workspace}/${job.ticket}: the last review of iteration ${job.iteration} failed; it runs once more: ${ended.outcome.message}`);
+      if (!(await this.#admitted(job, run))) {
+        return;
+      }
       ended = await this.#session(job, run, source, checkout, redactor);
     }
     const last = ended;
     await this.#ports.locks.locked(() => this.#ended(job, run, last.skill, last.outcome));
+  }
+
+  // The budget's final admission of a workflow job's session (src/execution/workflow-stock-launch.ts's
+  // admittedLaunch: a retry's first session counted, its recorded reading): refused, the budget stop
+  // published and the run let go; a classic job's always goes on.
+  async #admitted(job: Job, run: LastReviewRun): Promise<boolean> {
+    if (await admittedLaunch({ store: this.#store, locks: this.#ports.locks, settings: this.#ports.settings }, job, 'last_review')) {
+      return true;
+    }
+    if (this.#runs.get(keyOf(job)) === run) {
+      this.#runs.delete(keyOf(job));
+    }
+    return false;
   }
 
   // One session: the skill's copy, the input (the factory's copy of the Task file, the iteration's

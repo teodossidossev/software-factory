@@ -7,12 +7,17 @@
 // then through the Goals page's records (src/goals-records.ts, src/goals.ts) over temporary state
 // directories with a fixed now; then `sf budget` with sf serve off.
 import assert from 'node:assert/strict';
-import { mkdir, symlink, truncate, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, symlink, truncate, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { BUDGET_WINDOW_MS, type BudgetCalibration, type BudgetCalibrationRow, calibrateBudgets } from '../src/budget-calibration.js';
+import { BUDGET_WINDOW_MS, type BudgetCalibration, type BudgetCalibrationRow, calibrateBudgets, type RunSupplement } from '../src/budget-calibration.js';
+import { arbiterSupplement, readBudgetCalibration, scanBudgetRecords } from '../src/budget-calibration-records.js';
+import { ClaimBudgets, publishCalibrationNote } from '../src/execution/workflow-budget.js';
 import { Goals } from '../src/goals.js';
-import type { Attempt, JobFacts } from '../src/goals-records.js';
+import { type Attempt, GoalsRecords, type JobFacts } from '../src/goals-records.js';
+import { buildWorkflow } from '../src/workflow.js';
+import { budgetEventId, calibrationOff, effectiveCaps, type FrozenBudgetFuse, freezeBudgetFuse } from '../src/workflow-budget.js';
+import { parseSnapshot, workflowSnapshotDigest, type WorkflowSnapshotV1 } from '../src/workflow-snapshot.js';
 import { type EventRecord, type GateTokens, type Job, JobStore, type TaskPoints } from '../src/jobs.js';
 import type { ResultStep, ReviewResult } from '../src/review-results.js';
 import { writeResult } from '../src/review-result-store.js';
@@ -421,4 +426,129 @@ test('sf budget: the text table with plain numbers, fractions kept, nulls as —
   const page = (await new Goals(env.state, jobs, { now: () => new Date(Date.parse(cli.window_end)) }).compute({ workspace: 'app' })).budget_calibration!;
   assert.deepEqual(cli, page);
   assert.equal(rowOf(cli, 2, 'codex').median, null);
+});
+
+// --- The runs' workflow checkpoints (src/budget-calibration-records.ts) and a claim's fuse.
+
+test('calibrateBudgets with checkpoint supplements: the arbiter\'s attempts through the landing add once, a later one does not; an unknown one gaps its provider, a checkpoint gap both', () => {
+  const runs = [1, 2, 3, 4, 5].map(() => measured(1, 100));
+  const attempt = (provider: 'claude' | 'codex', usage: number | null, started = ago(2 * DAY)) => ({ provider, started_at: started, usage });
+  const none = { claude: false, codex: false };
+  // Run 1: an arbiter attempt of 0.5 USD before its landing (a day ago) and one after it; run 2: 20 Codex tokens.
+  const supplemented = calibrateBudgets('app', runs, NOW, NOTES, new Map<JobFacts, RunSupplement>([
+    [runs[0]!, { attempts: [attempt('claude', 0.5), attempt('claude', 9, ago(DAY / 2))], gaps: none }],
+    [runs[1]!, { attempts: [attempt('codex', 20)], gaps: none }],
+  ]));
+  assert.deepEqual(figures(rowOf(supplemented, 3, 'claude')), [5, 5, 0, 0, 1, 1, 2, 3, null]);
+  assert.deepEqual(figures(rowOf(supplemented, 3, 'codex')), [5, 5, 0, 0, 1, 100, 200, 300, null]);
+  // An unknown arbiter usage gaps Claude on run 1; an unreadable checkpoint gaps both on run 2.
+  const gapped = calibrateBudgets('app', runs, NOW, NOTES, new Map<JobFacts, RunSupplement>([
+    [runs[0]!, { attempts: [attempt('claude', null)], gaps: none }],
+    [runs[1]!, { attempts: [], gaps: { claude: true, codex: true } }],
+  ]));
+  assert.deepEqual(figures(rowOf(gapped, 3, 'claude')), [5, 3, 2, 0, 0.6, null, null, null, 'insufficient_samples']);
+  assert.deepEqual(figures(rowOf(gapped, 3, 'codex')), [5, 4, 1, 0, 0.8, null, null, null, 'insufficient_samples']);
+});
+
+test('arbiterSupplement: each recorded attempt once with its vendor and start, as the checkpoint charged it: a launch proven not to have run its recorded zero, a refused session its measured usage or a gap, a measured stale reply counts, an interrupted or running one is unknown; no checkpoint adds nothing', () => {
+  const S = ago(3 * DAY);
+  const entry = (n: number, vendor: 'claude' | 'codex', outcome: string, usage: unknown) => ({ n, receipt: { vendor }, started_at: S, outcome, usage });
+  const complete = { claude_usd: { total: 0.2, complete: true }, codex_tokens: { total: 30, complete: true } };
+  const checkpoint = {
+    usage: complete,
+    arbitrations: {
+      // An oversize input refused at no cost; a refused session (its acknowledgement failed) that measured 12 tokens; one that reported none.
+      ['a'.repeat(64)]: { schema_version: 1, request_id: 'a'.repeat(64), attempts: [entry(1, 'claude', 'resolved', { claude_usd: 0.2 }), entry(2, 'codex', 'refused', { codex_tokens: 0 }), entry(3, 'codex', 'refused', { codex_tokens: 12 }), entry(4, 'codex', 'refused', null)] },
+      ['b'.repeat(64)]: { schema_version: 1, request_id: 'b'.repeat(64), attempts: [entry(1, 'codex', 'stale', { codex_tokens: 30 }), entry(2, 'claude', 'interrupted', null), entry(3, 'claude', 'running', null)] },
+    },
+  } as unknown as Parameters<typeof arbiterSupplement>[0];
+  assert.deepEqual(arbiterSupplement(checkpoint), {
+    attempts: [
+      { provider: 'claude', started_at: S, usage: 0.2 }, { provider: 'codex', started_at: S, usage: 0 }, { provider: 'codex', started_at: S, usage: 12 }, { provider: 'codex', started_at: S, usage: null },
+      { provider: 'codex', started_at: S, usage: 30 }, { provider: 'claude', started_at: S, usage: null }, { provider: 'claude', started_at: S, usage: null },
+    ],
+    gaps: { claude: false, codex: false },
+  });
+  assert.deepEqual(arbiterSupplement(undefined), { attempts: [], gaps: { claude: false, codex: false } });
+  // A total the checkpoint keeps incomplete gaps its provider, beside known journal usage: the run is partial.
+  const unmeasured = arbiterSupplement({ usage: { ...complete, codex_tokens: { total: 30, complete: false } } } as Parameters<typeof arbiterSupplement>[0]);
+  assert.deepEqual(unmeasured, { attempts: [], gaps: { claude: false, codex: true } });
+  const runs = [1, 2, 3, 4, 5].map(() => measured(1, 100));
+  const report = calibrateBudgets('app', runs, NOW, NOTES, new Map([[runs[0]!, unmeasured]]));
+  assert.deepEqual([rowOf(report, 3, 'codex').measured, rowOf(report, 3, 'codex').partial, rowOf(report, 3, 'claude').measured], [4, 1, 5]);
+});
+
+test('readBudgetCalibration: the selected run\'s checkpoint only (the archive preferred); one that cannot be read gaps both providers and counts one unreadable in the calibration alone; Goals and a claim share it at a fixed clock', async () => {
+  const env = await newEnv('budget-checkpoints');
+  const jobs = new JobStore(env.state);
+  const created = ago(6 * DAY);
+  for (const index of [1, 2, 3, 4, 5, 6]) {
+    const name = `K-${index}`;
+    await makeJob(jobs, 'app', name, job('app', name, { points: 3, created_at: created }), [1]);
+    await land(jobs, 'app', name, ago(DAY));
+  }
+  // K-1: a checkpoint that cannot be verified (no snapshot beside it); K-2's current copy has one too,
+  // but its archived copy (the same run) is the one selected.
+  await writeFile(join(jobs.root, 'app', 'K-1', 'workflow.checkpoint.json'), '{"schema_version":1}');
+  await makeJob(jobs, 'app', 'K-2.20261210T000000Z', job('app', 'K-2', { points: 3, created_at: created }), [1]);
+  await land(jobs, 'app', 'K-2.20261210T000000Z', ago(DAY));
+  await writeFile(join(jobs.root, 'app', 'K-2', 'workflow.checkpoint.json'), 'not json');
+  const goals = new Goals(env.state, jobs, { now: () => NOW });
+  const payload = await goals.compute({ workspace: 'app' });
+  const report = payload.budget_calibration!;
+  assert.deepEqual(figures(rowOf(report, 3, 'claude')), [6, 5, 1, 0, 5 / 6, 1, 2, 3, null]);
+  assert.deepEqual([report.coverage.unreadable, report.coverage.scan_incomplete, payload.notes.unreadable], [1, true, 0]);
+  // The same calibration from the shared scan, as a claim reads it (its own records), at the same clock.
+  const scan = await scanBudgetRecords(jobs, new GoalsRecords(jobs), 'app', 500);
+  assert.deepEqual(await readBudgetCalibration(jobs, scan, 'app', NOW), report);
+  assert.deepEqual(scan.runs.map((each) => each.dir.name).sort(), ['K-1', 'K-2', 'K-2.20261210T000000Z', 'K-3', 'K-4', 'K-5', 'K-6']);
+  // A claim of 3 points freezes the report's row; of 8 points the cohort is sparse.
+  const fuse = freezeBudgetFuse(report, 3)!;
+  assert.deepEqual([fuse.providers.claude, fuse.coverage, fuse.window_end], [{ median: 1, warning: 2, stop: 3, reason: null, measured: 5 }, report.coverage, NOW.toISOString()]);
+  assert.equal(freezeBudgetFuse(report, 8)!.providers.claude.reason, 'insufficient_samples');
+  assert.equal(freezeBudgetFuse({ ...report, rows: report.rows.filter((row) => row.points !== 5) }, 5), undefined);
+});
+
+// A claim's snapshot bytes for a mini workflow, the switch on or off.
+function claimBytes(calibrated: boolean): Buffer {
+  const template = {
+    schema_version: 1, id: 'mini', bindings: { executors: { claude: { kind: 'agent', handler: 'claude' } }, actions: { think: { executor: 'claude', handler: 'think' } } },
+    limits: { iterations: null, cost_usd: 4, codex_tokens: null, calibrated_budget: calibrated }, flow: { id: 'root', kind: 'sequential', children: [{ id: 'a', executor: 'claude', action: 'think' }] },
+  };
+  const workflow = buildWorkflow('mini', JSON.stringify(template)).workflow;
+  const payload: WorkflowSnapshotV1 = { schema_version: 1, template_id: 'mini', workflow, required_check_ids: [], floor_gaps: [], command_fingerprints: {} };
+  return Buffer.from(`${JSON.stringify({ digest: workflowSnapshotDigest(payload), payload }, null, 2)}\n`);
+}
+
+test('ClaimBudgets: an opted-in workflow claim freezes its cohort at its created_at, an unpointed one missing_points; a failed scan calibration_failed with one note, appended once; classic and opted-out claims keep their bytes and add no note', async () => {
+  const env = await newEnv('budget-claims');
+  const jobs = new JobStore(env.state);
+  for (const index of [1, 2, 3, 4, 5]) {
+    await makeJob(jobs, 'app', `J-${index}`, job('app', `J-${index}`, { points: 3, created_at: ago(6 * DAY) }), [2]);
+    await land(jobs, 'app', `J-${index}`, ago(DAY));
+  }
+  const budgets = new ClaimBudgets(jobs);
+  const at = NOW.toISOString();
+  const fuseOf = (bytes: Buffer): FrozenBudgetFuse | undefined => parseSnapshot(bytes, 'workflow').payload.budget_fuse;
+  const pointed = fuseOf(await budgets.prepare('workflow', claimBytes(true), 'app', 3, at))!;
+  assert.deepEqual([pointed.providers.claude, pointed.window_end, pointed.window_start], [{ median: 2, warning: 4, stop: 6, reason: null, measured: 5 }, at, new Date(NOW.getTime() - BUDGET_WINDOW_MS).toISOString()]);
+  assert.deepEqual(effectiveCaps(parseSnapshot(claimBytes(true)).payload.workflow.limits, pointed).caps.claude_usd, { cap: 4, source: 'absolute' });
+  const unpointed = fuseOf(await budgets.prepare('workflow', claimBytes(true), 'app', undefined, at))!;
+  assert.deepEqual([unpointed.coverage, unpointed.providers.claude, calibrationOff(unpointed)], [null, { median: null, warning: null, stop: null, reason: 'missing_points', measured: 0 }, false]);
+  // Classic and opted out: the bytes as prepared.
+  for (const [engine, calibrated] of [['classic', true], ['workflow', false]] as const) {
+    assert.deepEqual(await budgets.prepare(engine, claimBytes(calibrated), 'app', 3, at), claimBytes(calibrated));
+  }
+  // A scan that fails: calibration_failed, the claim goes on.
+  const failing = new ClaimBudgets(Object.assign(Object.create(jobs) as JobStore, { listAll: async () => { throw new Error('scan failed'); } }));
+  const failed = fuseOf(await failing.prepare('workflow', claimBytes(true), 'app', 3, at))!;
+  assert.deepEqual([failed.providers.codex.reason, failed.coverage, calibrationOff(failed)], ['calibration_failed', null, true]);
+  // Its note once, whatever the replays; none for the others.
+  const run = { workspace: 'app', ticket: 'J-9', created_at: at };
+  await mkdir(jobs.dir('app', 'J-9'), { recursive: true });
+  await publishCalibrationNote(jobs, run, unpointed);
+  await publishCalibrationNote(jobs, run, failed);
+  await publishCalibrationNote(jobs, run, failed);
+  const lines = (await readFile(jobs.eventsPath('app', 'J-9'), 'utf8')).trim().split('\n').map((line) => JSON.parse(line) as Record<string, unknown>);
+  assert.deepEqual(lines, [{ ts: at, iteration: 0, type: 'budget_calibration_off', event_id: budgetEventId('app', 'J-9', at, 'budget_calibration_off'), reason: 'calibration_failed' }]);
 });

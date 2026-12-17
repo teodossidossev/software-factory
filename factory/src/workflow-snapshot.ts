@@ -23,7 +23,8 @@
 // command_fingerprints, in that order, and on a workflow claim skill_pins after them (the pins of
 // its skills, src/workflow-skills.ts: by source ID its commit, content_sha256 and registered
 // skills map; {} for none); a classic claim's payload has no skill_pins, so its digest is as it
-// was. The digest is the lowercase SHA-256 of the payload as
+// was. An opted-in workflow claim (limits.calibrated_budget) adds budget_fuse last
+// (src/workflow-budget.ts's FrozenBudgetFuse); a classic or opted-out claim has none. The digest is the lowercase SHA-256 of the payload as
 // compact JSON with every object's keys sorted by code unit (arrays keep their order). The
 // workflow keeps setting names and credential mappings (destination name to {env} source), never
 // an environment value; a registry command is kept as its fingerprint only.
@@ -31,7 +32,8 @@
 // Read back (readWorkflowSnapshot), the file is verified before anything trusts it: opened as a
 // regular file with one link, never through a symbolic link, its digest recomputed and its
 // payload checked field by field, the workflow by the loader's own checks, skill_pins (when there)
-// by its schema and against the workflow's selection (skillPinsProblem).
+// by its schema and against the workflow's selection (skillPinsProblem), budget_fuse by its schema
+// and against the budget switch and the job's frozen engine (parseSnapshot).
 import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
 import { type FileHandle, lstat, mkdir, open } from 'node:fs/promises';
@@ -46,6 +48,7 @@ import { type CapCheck, type CheckedLayer, type Diagnostic, type Layer, type Lay
 import { type Floor, type FloorReport, validateQualityFloor } from './workflow-quality.js';
 import { type Group, isGroup, type Step, type Template } from './workflow-schema.js';
 import { type SkillPins, skillPinsProblem, skillPinsSchema } from './workflow-skills.js';
+import { budgetFuseSchema, type FrozenBudgetFuse } from './workflow-budget.js';
 
 export const SNAPSHOT_FILE = 'workflow.snapshot.json';
 
@@ -65,6 +68,9 @@ export type WorkflowSnapshotV1 = {
   command_fingerprints: Record<string, string | null>;
   // A workflow claim's skill pins (the file's header); absent on a pinless snapshot.
   skill_pins?: SkillPins;
+  // An opted-in workflow claim's budget fuse (src/workflow-budget.ts); absent on a classic claim and
+  // an opted-out one.
+  budget_fuse?: FrozenBudgetFuse;
 };
 
 // A workflow claim's skills (src/workflow-skills.ts's skillClaim): the registered IDs the
@@ -189,7 +195,11 @@ export interface VerifiedSnapshot {
 // required check a step of it (or a group of its steps), floor_gaps at most ['review'], and each
 // fingerprint lowercase SHA-256 or null; the fingerprints' bindings exactly those the writer
 // fingerprints (fingerprintedCommands), one missing or extra being a mismatch.
-export function parseSnapshot(bytes: Buffer): VerifiedSnapshot {
+// budget_fuse (src/workflow-budget.ts), after the raw digest is verified and the workflow's defaults
+// applied: on a workflow whose limits.calibrated_budget is on, by its schema; a fuse on one that is off,
+// or on a job claimed on the classic engine, is malformed, and so is a missing one where engine (the
+// job's frozen engine) is workflow and the budget on. Without engine, either is accepted.
+export function parseSnapshot(bytes: Buffer, engine?: SnapshotEngine): VerifiedSnapshot {
   const malformed = (): FactoryError => stateError('snapshot', 'malformed');
   const value = parseStateJson(bytes, 'snapshot');
   if (!isRecord(value) || !hasKeys(value, ['digest', 'payload']) || typeof value.digest !== 'string' || !SHA256.test(value.digest) || !isRecord(value.payload)) {
@@ -203,7 +213,8 @@ export function parseSnapshot(bytes: Buffer): VerifiedSnapshot {
     throw stateError('snapshot', 'mismatch');
   }
   const pinned = Object.hasOwn(payload, 'skill_pins');
-  if (!hasKeys(payload, pinned ? [...PAYLOAD_KEYS, 'skill_pins'] : PAYLOAD_KEYS)) {
+  const fused = Object.hasOwn(payload, 'budget_fuse');
+  if (!hasKeys(payload, [...PAYLOAD_KEYS, ...(pinned ? ['skill_pins'] : []), ...(fused ? ['budget_fuse'] : [])])) {
     throw malformed();
   }
   let workflow: Template;
@@ -231,25 +242,42 @@ export function parseSnapshot(bytes: Buffer): VerifiedSnapshot {
   if (pins !== undefined && (!pins.success || skillPinsProblem(workflow, pins.data) !== undefined)) {
     throw malformed();
   }
+  const fuse = fused ? budgetFuseSchema.safeParse(payload.budget_fuse) : undefined;
+  const budgeted = workflow.limits.calibrated_budget;
+  if ((fuse !== undefined && (!fuse.success || !budgeted || engine === 'classic')) || (fuse === undefined && budgeted && engine === 'workflow')) {
+    throw malformed();
+  }
   return {
     digest: value.digest,
     payload: {
       schema_version: 1, template_id: workflow.id, workflow, required_check_ids: checks as RequiredCheck[], floor_gaps: gaps as 'review'[], command_fingerprints: prints as Record<string, string | null>,
-      ...(pins?.success === true ? { skill_pins: pins.data } : {}),
+      ...(pins?.success === true ? { skill_pins: pins.data } : {}), ...(fuse?.success === true ? { budget_fuse: fuse.data as FrozenBudgetFuse } : {}),
     },
   };
 }
 
-// The job's snapshot verified (parseSnapshot); undefined when there is none. A FactoryError coded
-// snapshot_<problem> otherwise.
-export async function readVerifiedSnapshot(jobDir: string): Promise<VerifiedSnapshot | undefined> {
+// The engine a job was claimed on (job.json's engine, src/execution/workflow-dispatch.ts's jobEngine);
+// undefined where the reader does not know it.
+export type SnapshotEngine = 'classic' | 'workflow' | undefined;
+
+// The job's snapshot verified (parseSnapshot, with the job's frozen engine when known); undefined
+// when there is none. A FactoryError coded snapshot_<problem> otherwise.
+export async function readVerifiedSnapshot(jobDir: string, engine?: SnapshotEngine): Promise<VerifiedSnapshot | undefined> {
   const bytes = await readStateBytes(join(jobDir, SNAPSHOT_FILE), 'snapshot');
-  return bytes === undefined ? undefined : parseSnapshot(bytes);
+  return bytes === undefined ? undefined : parseSnapshot(bytes, engine);
 }
 
 // The job's frozen workflow, verified; undefined when the job has no snapshot.
 export async function readWorkflowSnapshot(jobDir: string): Promise<WorkflowSnapshotV1 | undefined> {
   return (await readVerifiedSnapshot(jobDir))?.payload;
+}
+
+// Prepared snapshot bytes (workflowSnapshotBytes) with a claim's budget fuse added to the payload and
+// the digest computed again over it.
+export function fuseSnapshotBytes(bytes: Buffer, fuse: FrozenBudgetFuse): Buffer {
+  const { payload } = JSON.parse(bytes.toString('utf8')) as { payload: WorkflowSnapshotV1 };
+  const fused: WorkflowSnapshotV1 = { ...payload, budget_fuse: fuse };
+  return Buffer.from(`${JSON.stringify({ digest: workflowSnapshotDigest(fused), payload: fused }, null, 2)}\n`, 'utf8');
 }
 
 // Every step of the flow, depth first.

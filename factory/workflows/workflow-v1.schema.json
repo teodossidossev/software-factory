@@ -361,6 +361,10 @@
                 }
               ]
             },
+            "calibrated_budget": {
+              "default": false,
+              "type": "boolean"
+            },
             "stalled_review_rounds": {
               "type": "integer",
               "exclusiveMinimum": 0,
@@ -1526,6 +1530,18 @@
             ],
             "additionalProperties": false
           }
+        },
+        "limits": {
+          "type": "object",
+          "properties": {
+            "calibrated_budget": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "calibrated_budget"
+          ],
+          "additionalProperties": false
         }
       },
       "required": [

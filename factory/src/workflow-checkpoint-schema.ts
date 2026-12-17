@@ -19,6 +19,7 @@
 // SHA-256 (src/workflow-snapshot.ts's canonicalSha256) of the intent's fields but key and attempt.
 import { z } from 'zod';
 import type { DeliveryResultRef } from './review-result-store.js';
+import { BASELINE_DISPOSITIONS, type E2eBaselineDisposition } from './e2e-baseline-report.js';
 import { ATTEMPT_ID, attemptId as newAttemptId, DELIVERY_STEPS, type DeliveryStep, RESULT_SEVERITIES, RESULT_STATUSES, RESULT_STEPS, type ResultStep } from './review-results.js';
 import type { CommandSource } from './test-command.js';
 import type { LimitProvider } from './usage-limit.js';
@@ -76,6 +77,18 @@ export interface AttemptRecord {
   // A reused check: the original passing run, by its iteration and attempt.
   sourceRef?: CommandSource;
   accept?: AcceptRecord;
+  // A failed e2e attempt's comparison with the job's frozen delivery target (src/workflow-e2e-baseline.ts).
+  e2eBaseline?: E2eBaselineRecord;
+}
+
+// The comparison a completed e2e attempt carries: its verdict, the target commit it ran at, and its
+// evidence file as bound: the path relative to the job's folder and the SHA-256 of its bytes (both
+// null when the file could not be kept or read back, which proves nothing).
+export interface E2eBaselineRecord {
+  disposition: E2eBaselineDisposition;
+  target_commit: string;
+  path: string | null;
+  sha256: string | null;
 }
 
 // A parallel group's attempt as it runs: its plan, each planned child's current attempt, and the
@@ -212,6 +225,7 @@ const stopReason = z.union([
   z.strictObject({ code: z.enum(['edge_cap', 'iteration_cap']), cap: z.int().min(1), ...edgeRef }),
   z.strictObject({ code: z.literal('unresolved_edge_cap'), ...edgeRef }),
   z.strictObject({ code: z.enum(['cost_cap', 'usage_incomplete']), usage: z.enum(['claude_usd', 'codex_tokens']) }),
+  z.strictObject({ code: z.enum(['e2e_baseline_reproduced', 'e2e_baseline_no_fix', 'e2e_baseline_inconclusive']) }),
 ]);
 const rule = z.union([z.strictObject({ kind: z.enum(['entry', 'sequential', 'complete', 'provider_reset']) }), z.strictObject({ kind: z.literal('edge'), ...edgeRef })]);
 const decisionBase = { source, findings: z.array(finding), iterationDelta: z.union([z.literal(0), z.literal(1)]), incrementEdgeIndex: count.optional() };
@@ -241,6 +255,7 @@ const attemptRecord = z.strictObject({
   stepId: id, startedAt: time, usageKeys: z.array(provider), disposition: z.enum(['active', 'interrupted', 'completed']), artifacts: z.array(z.string()),
   adapterAttempt: attemptId.optional(), resultRef: resultRefSchema.optional(), sourceRef: commandSource.optional(),
   accept: z.strictObject({ at: time, code: id, targetAttempt: attemptId }).optional(),
+  e2eBaseline: z.strictObject({ disposition: z.enum(BASELINE_DISPOSITIONS), target_commit: z.string().regex(COMMIT), path: z.string().min(1).nullable(), sha256: sha256.nullable() }).optional(),
 });
 const joinRecord = z.strictObject({
   plan: z.strictObject({ groupId: id, groupAttempt: attemptId, childIds: z.array(id) }),
@@ -589,6 +604,21 @@ export function activeAttempt(checkpoint: WorkflowCheckpointV1, attempt: string)
     throw conflict();
   }
   return record;
+}
+
+// A completed attempt's record on the checkpoint's copy: completed, the artifacts it kept added once,
+// and a completion's E2E comparison kept (a copy) only on an e2e child's or a standalone e2e step's
+// attempt, never a parallel group's, which keeps its joined result alone (checkpoint malformed, before
+// anything changes).
+export function markCompleted(checkpoint: WorkflowCheckpointV1, record: AttemptRecord, attempt: string, artifacts: readonly string[], baseline: E2eBaselineRecord | undefined): void {
+  if (baseline !== undefined && checkpoint.joins?.[attempt] !== undefined) {
+    throw stateError('checkpoint', 'malformed');
+  }
+  record.disposition = 'completed';
+  record.artifacts = [...new Set([...record.artifacts, ...artifacts])];
+  if (baseline !== undefined) {
+    record.e2eBaseline = { ...baseline };
+  }
 }
 
 // Refuses (checkpoint_conflict) ending the attempt this way while an effect it intended is not

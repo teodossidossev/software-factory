@@ -68,7 +68,12 @@ import { canonicalSha256 } from '../workflow-snapshot.js';
 import type { EffectiveWorkflow } from '../workflow.js';
 import { readOwnEvidence } from '../decision-settings.js';
 import { type ClassicPair, jobEngine, runEngine, stopAction } from './workflow-dispatch.js';
-import { latestRound, postReviewBudget, unreconciled } from './workflow-dispatch-adapters.js';
+import { comparisonStop, latestRound, postReviewBudget, unreconciled } from './workflow-dispatch-adapters.js';
+import { createHash } from 'node:crypto';
+import { evidenceBytes } from '../result-evidence.js';
+import type { ReviewResult } from '../review-results.js';
+import { e2eAttemptOf } from '../workflow-e2e-baseline.js';
+import { retryOffered } from './e2e-baseline.js';
 import { checkpointStore, contextOf, RECOVERY_INVALID, validateRecovery, type WorkflowPorts } from './workflow-dispatch-recovery.js';
 import { continueWith, goingOn } from './workflow-decision-continue.js';
 import { journalOf } from './continuation-journal.js';
@@ -213,6 +218,32 @@ async function classifyNative(ports: WorkflowPorts, job: Job, workflow: Effectiv
     ? { category: 'infrastructure_error', allowed: ['stop'], cause: { kind: 'infrastructure', code: 'execution_error' } } : undefined;
 }
 
+// The request of an inconclusive E2E comparison's stop (infrastructure_error: Retry or Stop), bound to
+// the e2e attempt it originates from (its origin: that attempt, the cursor's join child or a
+// standalone step's own): its bound failed result's sidecar read back verified with its SHA-256, and
+// the comparison's evidence file with the SHA-256 the attempt's completion kept, its bytes hashed again
+// to it. Undefined, and the native stop, when it is not such a stop (comparisonStop) or any of that
+// does not read back.
+async function comparisonCause(ports: WorkflowPorts, job: Job, workflow: EffectiveWorkflow, checkpoint: WorkflowCheckpointV1): Promise<Classified | undefined> {
+  const dir = ports.store.jobs.dir(job.workspace, job.ticket);
+  const attempt = e2eAttemptOf(checkpoint, workflow, checkpoint.position.attempt);
+  const record = attempt === undefined ? undefined : checkpoint.attempts[attempt];
+  const baseline = record?.e2eBaseline;
+  if (attempt === undefined || record?.resultRef === undefined || baseline === undefined || baseline.path === null || baseline.sha256 === null || !(await comparisonStop(dir, job, checkpoint, workflow))) {
+    return undefined;
+  }
+  const sidecar = await readBoundResult(dir, record.resultRef, { evidence: true });
+  const bytes = sidecar === undefined || !('command_proof' in sidecar.result) ? undefined : await evidenceBytes(dir, sidecar.result as ReviewResult, baseline.path);
+  if (sidecar === undefined || bytes === undefined || createHash('sha256').update(bytes).digest('hex') !== baseline.sha256) {
+    return undefined;
+  }
+  return {
+    category: 'infrastructure_error', allowed: ['retry', 'stop'], cause: { kind: 'infrastructure', code: 'e2e_unavailable' },
+    extra: [{ path: record.resultRef.path, sha256: sidecar.sha256 }, { path: baseline.path, sha256: baseline.sha256 }],
+    origin: { step_id: record.stepId, attempt, iterations: checkpoint.counters.iterations },
+  };
+}
+
 // The results that prove a cause: the step each must be of and, when it matters, its status. A
 // review cap's and a disputed contest's reviewer results with findings; an escalation's Implementer
 // result; a simplification's own result; an unavailable check's own run at needs_human. An
@@ -282,6 +313,8 @@ export async function appendRequestEvent(ports: WorkflowPorts, job: Job, entry: 
 // undefined for a stop that keeps its native routing (the file's header), and for a stop whose
 // request was consumed already (a republication: the native stop). Only under the operation lock, as
 // the job's runner. given: a cause its caller proved (a sandbox refusal, agent-holds.ts), its evidence its extra alone.
+// An inconclusive E2E comparison's stop (e2e_baseline_inconclusive) is bound to the e2e attempt it
+// originates from (comparisonCause), never classified natively; one that proves nothing keeps the native stop.
 export async function decisionRequestFor(ports: WorkflowPorts, job: Job, decision: Extract<WorkflowDecision, { kind: 'needs_human' }>, error: ClassicPair, given?: Classified): Promise<ClassicPair | undefined> {
   const counted = COUNTED_CAPS.includes(decision.reason.code);
   if ((!counted && given === undefined && !(NATIVE_CODES as readonly string[]).includes(error.code)) || runEngine(ports.settings.engine ?? jobEngine, job) !== 'workflow') {
@@ -292,11 +325,17 @@ export async function decisionRequestFor(ports: WorkflowPorts, job: Job, decisio
     return undefined;
   }
   const workflow = snapshot.payload.workflow;
+  const compared = given === undefined && decision.reason.code === 'e2e_baseline_inconclusive';
+  given = compared ? await comparisonCause(ports, job, workflow, checkpoint) : given;
+  if (compared && given === undefined) {
+    return undefined;
+  }
   const classified: Classified | undefined = given ?? (counted ? classify(checkpoint, workflow, decision.reason) : await classifyNative(ports, job, workflow, checkpoint, error.code));
   const bound = classified === undefined ? undefined : decisionBinding(workflow, classified.category);
   // An infrastructure error offers Stop alone in every mode (filtered before the offers are made).
   const allowed = classified?.category === 'infrastructure_error' && classified.cause.kind === 'infrastructure' && classified.cause.code === 'execution_error' ? ['stop'] : classified?.allowed ?? [];
-  const offers = bound === undefined ? [] : offersFor(bound.binding, allowed, classified!.requiredIds ?? []);
+  const e2eRetry = classified?.cause.kind === 'infrastructure' && classified.cause.code === 'e2e_unavailable' ? await retryOffered(ports, job, snapshot.payload, checkpoint) : true; // a Retry the workflow would refuse is never offered
+  const offers = (bound === undefined ? [] : offersFor(bound.binding, allowed, classified!.requiredIds ?? [])).filter((offer) => e2eRetry || offer.handler !== 'retry');
   // A native stop is proved by its own results (proofSpec), never by counters alone, and by the
   // records its cause binds beside them (a round's capture and cited results, a pass's sidecar).
   const own = offers.length === 0 ? undefined : given !== undefined ? [] : await evidenceFor(ports, job, checkpoint, classified!.cause, counted);

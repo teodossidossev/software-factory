@@ -3977,6 +3977,42 @@ sandbox (ADR-0005): inside it, `git rebase` could not unlink the sandbox's place
    - **The choices.** `sf accept` takes both stops as the test step's and goes on without passing
      e2e specs (the record becomes `accepted_failing`); `sf retry` runs the e2e step again after
      `e2e_unavailable`; `sf say` gives a direction.
+   - **The comparison with the frozen target (workflow claims that opt in).** A workflow whose
+     command binding of `e2e_command` says `baseline: frozen_target` (only an e2e command step may
+     run such a binding) asks the runner for one more file before it exits:
+     `$E2E_ARTIFACT_DIR/spec-results.json`, UTF-8 JSON of at most 256 KiB, a regular file of a single
+     link, `{"schema_version": 1, "specs": [{"id": "<spec>", "outcome": "<outcome>"}]}` with 1 to 50
+     rows, each `id` nonempty, at most 500 characters and unique, each `outcome` one of `passed`,
+     `failed`, `missing` or `skipped`. The job's run lists every spec that failed as `failed`. A
+     job's run that timed out runs nothing at the target: its comparison is inconclusive. When
+     it fails otherwise (not when it could not run), the factory runs the same command with the same ports
+     once more, in the same e2e lock grant, in a detached worktree of the workspace's checkout at
+     the job's delivery target as its last Clean resolved it (with its submodules), under its own
+     `SF_E2E_TIMEOUT_MS`. That worktree gets no install: the job worktree's root `node_modules` is
+     bound read-only into it (each `.env` or `.env.*` file in it that the job's own run hides, ignored
+     ones included, hidden there too), and only when it is a folder of its own and `package-lock.json` has the
+     same bytes in the job's worktree and at the target; otherwise nothing runs there and the
+     comparison is inconclusive with that reason. There `E2E_BASE_COMMIT` is that target and `E2E_SPEC_SELECTION` names a
+     read-only file holding the JSON array of the failed IDs, which the runner runs in place of its
+     own selection by the changed paths and its exclusions. That run reports exactly those IDs, each
+     `passed`, `failed`, `missing` or `skipped`, and exits normally, with 0 exactly when every one
+     passed. `E2E-FAILED:` lines stay for the display only. Every spec failed at the target too:
+     no Fix, `e2e_failed` ("All failed E2E specs also failed on the pinned target."), whose Accept
+     stands on the job's own failed run. Some passed there: an E2E Fix that names only those specs,
+     without the output's tail, within the workflow's capped `e2e_fix`; with no Fix left,
+     `e2e_failed` ("The workflow offers no further E2E Fix."). Anything else (an invalid or partial
+     report, a spec missing or skipped, a timeout, a port that does not answer, a worktree that
+     cannot be set up or removed) is `e2e_unavailable` with its reason:
+     no Fix, no Accept, and `sf retry` runs the e2e step again on the same target (only a new Clean
+     moves it; a Retry whose stored target is gone or is not the one the comparison ran at is
+     refused), through the stock Retry edge of MR preparation (a decision request offers Retry only
+     then). A Retry the workflow routes by an e2e step's own declared edge is refused before anything
+     is written: restart the job (`sf restart`) or abort it (`sf abort`). Each decision the comparison routes is applied only while its proof verifies (the
+     pin read back from `job.json`, the run's bound result and the comparison's bytes); one whose
+     proof does not stays unapplied, and the job stops at `workflow_recovery_invalid`. The comparison is kept beside the job's run as `baseline-comparison.txt` (the
+     target commit, the times, the verdict, its reason and each spec's two outcomes, its labels
+     redacted), shown as "Baseline comparison" in its Review results; it never counts for the
+     quality floor, and the target run's output is not kept.
 3. When that turn ends while the iteration's last review (section Jobs) still runs, or after an
    Accept over a stop or a Retry, if the iteration has no record of a last review run, the job
    stays `preparing_mr` and everything below waits for that run to end (at most its 10 minutes,

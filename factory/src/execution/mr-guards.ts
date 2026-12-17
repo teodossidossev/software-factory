@@ -44,6 +44,9 @@ export interface PrepareMrOptions {
   // The guarded Clean's cancellation (a failed hook of the step): Clean stops before each of its
   // steps (the rebase's abort, the guard's scan, the target's resolution), throwing the signal's reason.
   signal?: AbortSignal;
+  // The stored target an opted-in E2E Retry prepares on (src/execution/e2e-baseline.ts's e2eRetryPin):
+  // every check of Clean runs, but no target is resolved (no fetch, no builds_on resolution).
+  pinned?: MrTarget;
 }
 
 // MR preparation's target: its ref, its commit and whether it is a part's prepared commit.
@@ -212,7 +215,8 @@ export async function prepareWorkflowClean(deps: CleanDeps, job: Job, sensitive:
     await abortRebase(cwd);
     // No turn while the user's checkout holds the branch.
     await checkBranchFree(workspace.workCheckout, cwd, job.branch, ticket);
-    return mrTarget(deps.store.jobs, job, workspace.workCheckout);
+    // A pinned Retry keeps its stored target: only a new Clean resolves one.
+    return options.pinned ?? mrTarget(deps.store.jobs, job, workspace.workCheckout);
   });
   await options.onAccepted?.();
   return { kind: 'pass', workspace, target, afterTextTurn };

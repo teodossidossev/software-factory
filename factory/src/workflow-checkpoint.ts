@@ -41,9 +41,8 @@ import type { ProviderLimit, WorkflowContext, WorkflowDecision, WorkflowPosition
 import { consumeResolution, type ResolutionInput, resolveRequest, stageRequest, type WorkflowDecisionRequestV1, type WorkflowDecisionResolution } from './workflow-decision-records.js';
 import type { ParallelPlan } from './workflow-parallel.js';
 import {
-  type AcceptRecord, activeAttempt, activeAttempts, activeJoin, applyAccept, type AttemptRecord, type BoundResultRef, CHECKPOINT_FILE, type ContinuationRecord, type EffectIntent, effectKey, type EffectProof, type EffectReceipt, effectRecordOf,
-  existing, freshAttempt, joinFits, nodeIds, parseCheckpoint, parseDecision, planFits, PROVIDERS, receiptMatches, requireSettled, safeArtifactPath, type SessionReference, type Superseded, type Usage, type UsageKey, withdrawContinuation,
-  type WorkflowCheckpointV1,
+  type AcceptRecord, activeAttempt, activeAttempts, activeJoin, applyAccept, type AttemptRecord, type BoundResultRef, CHECKPOINT_FILE, type ContinuationRecord, type E2eBaselineRecord, type EffectIntent, effectKey, markCompleted, type EffectProof, type EffectReceipt, effectRecordOf,
+  existing, freshAttempt, joinFits, nodeIds, parseCheckpoint, parseDecision, planFits, PROVIDERS, receiptMatches, requireSettled, safeArtifactPath, type SessionReference, type Superseded, type Usage, type UsageKey, withdrawContinuation, type WorkflowCheckpointV1,
 } from './workflow-checkpoint-schema.js';
 import { appendEffect, type JournalEffect, type JournalKind, markEffect, stagedForm } from './workflow-continuation-journal.js';
 import { canonical, parseStateJson, readStateBytes, readVerifiedSnapshot, stateError, type VerifiedSnapshot } from './workflow-snapshot.js';
@@ -52,15 +51,16 @@ import { canonical, parseStateJson, readStateBytes, readVerifiedSnapshot, stateE
 // callers keep importing them from here.
 export { canonicalResultPath, readBoundResult } from './review-result-store.js';
 
-// What a completion adds beside its result: facts (merged over the context's), the provider limit
-// the attempt hit (null clears the context's), the artifacts it kept, and its after hooks' receipts
-// with the hook_failed request a failed one stages (src/workflow-hook-checkpoint.ts), in the same replacement.
+// What a completion adds beside its result: facts (merged over the context's), the provider limit the attempt hit (null clears the
+// context's), the artifacts it kept, its after hooks' receipts with the hook_failed request a failed one stages (src/workflow-hook-checkpoint.ts),
+// and an e2e attempt's comparison with the frozen target (markCompleted), in the same replacement.
 export interface CompletionMetadata {
   facts?: Readonly<Record<string, boolean>>;
   providerLimit?: ProviderLimit | null;
   artifacts?: readonly string[];
   receipts?: readonly HookReceiptV1[];
   request?: WorkflowDecisionRequestV1;
+  e2eBaseline?: E2eBaselineRecord;
 }
 
 // The redaction a store scrubs with: the worktree the job's attempts run in (on a takeover, the
@@ -226,8 +226,7 @@ export class WorkflowCheckpointStore {
       if (!artifacts.every(safeArtifactPath)) {
         throw malformed();
       }
-      record.disposition = 'completed';
-      record.artifacts = [...new Set([...record.artifacts, ...artifacts])];
+      markCompleted(next, record, result.attempt, artifacts, metadata.e2eBaseline);
       next.results[result.stepId] = scrubResult(result, this.#scrub);
       settle(next, record, usage);
       if (metadata.facts !== undefined) {
@@ -714,8 +713,7 @@ export class WorkflowCheckpointStore {
       if (!artifacts.every(safeArtifactPath)) {
         throw malformed();
       }
-      record.disposition = 'completed';
-      record.artifacts = [...new Set([...record.artifacts, ...artifacts])];
+      markCompleted(next, record, result.attempt, artifacts, metadata.e2eBaseline);
       settle(next, record, usage);
       const kept = scrubResult(result, this.#scrub);
       next.results[result.stepId] = kept;

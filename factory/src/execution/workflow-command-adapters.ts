@@ -275,7 +275,8 @@ async function citedResult(jobs: JobStore, job: Job, attempt: AttemptRef, cited:
 // The evidence of one floor-eligible check: the result it cites once the check still holds
 // (citedResult), and in that result's order the first evidence file evidenceBytes can read (a
 // regular file in the attempt's own folder, no link on the way). An empty file counts for the
-// tests (a test command that printed nothing keeps an empty log), never for the e2e specs.
+// tests (a test command that printed nothing keeps an empty log), never for the e2e specs. An e2e
+// attempt's comparison with the job's frozen delivery target earns no credit: it is never cited.
 async function checkEvidence(jobs: JobStore, job: Job, check: CommandCheck): Promise<{ attempt: AttemptRef; path: string } | undefined> {
   const { attempt, evidenceAttempt: cited } = check;
   const result = !check.floorEligible || check.result === null || attempt === undefined || cited === undefined ? undefined : await citedResult(jobs, job, attempt, cited);
@@ -283,7 +284,7 @@ async function checkEvidence(jobs: JobStore, job: Job, check: CommandCheck): Pro
     return undefined;
   }
   const jobDir = jobs.dir(job.workspace, job.ticket);
-  for (const entry of result.evidence) {
+  for (const entry of result.evidence.filter((each) => each.kind !== 'comparison')) {
     const bytes = await evidenceBytes(jobDir, result, entry.path);
     if (bytes !== undefined && (bytes.length > 0 || cited.step === 'tests')) {
       return { attempt: { step: cited.step, iteration: cited.iteration, attempt: cited.attempt }, path: entry.path };

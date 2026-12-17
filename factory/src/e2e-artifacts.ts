@@ -41,14 +41,25 @@ export const SCREENSHOT_FILE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}\.png$/u;
 // The first eight bytes of every PNG.
 export const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 
+// The spec report a run of a workflow claim whose e2e command opts into the E2E comparison may
+// leave beside the three files (src/e2e-baseline-report.ts parses it), and its bound in bytes.
+export const SPEC_RESULTS_FILE = 'spec-results.json';
+export const MAX_SPEC_REPORT_BYTES = 256 * 1024;
+
+// The spec report as read: its bytes, why it could not be read (a link, a file of more than one
+// link or not regular: unsafe path; past its bound: too large; unreadable: invalid), or absent.
+export type SpecReportRead = { bytes: Buffer } | { reason: ResultOmission['reason'] } | { absent: true };
+
 // What collectArtifacts read of a run, before any redaction: the summary's text, each declared
 // screenshot that is valid on its own (index: its 1-based position in screenshots.json; spec: its
-// label as written), the exclusions, and an omission for each file not kept.
+// label as written), the exclusions, and an omission for each file not kept. specReport: only when
+// the caller asked for the spec report (collectArtifacts' specReport); it never adds an omission.
 export interface E2eArtifacts {
   summary?: string;
   screenshots: Array<{ index: number; spec: string; png: Buffer }>;
   exclusions?: string[];
   omissions: ResultOmission[];
+  specReport?: SpecReportRead;
 }
 
 // What sanitizeArtifacts leaves to store: the summary and each label redacted, the exclusions
@@ -118,8 +129,9 @@ interface Budget {
 // following one and non-blocking, and the same file again on its descriptor), of at most limit bytes
 // and at most what is left of the budget, measured on the descriptor and while reading. A link or
 // anything but a regular file is an unsafe path; past either bound too large; an unreadable one
-// invalid. What is kept counts toward the budget.
-async function readBounded(folder: string, name: string, limit: number, budget: Budget): Promise<Read> {
+// invalid. What is kept counts toward the budget. singleLink: a file of more than one link (a hard
+// link to a file elsewhere) is an unsafe path too.
+async function readBounded(folder: string, name: string, limit: number, budget: Budget, singleLink = false): Promise<Read> {
   const path = join(folder, name);
   let found;
   try {
@@ -143,7 +155,7 @@ async function readBounded(folder: string, name: string, limit: number, budget: 
   }
   try {
     const opened = await handle.stat();
-    if (!opened.isFile() || opened.ino !== found.ino || opened.dev !== found.dev) {
+    if (!opened.isFile() || opened.ino !== found.ino || opened.dev !== found.dev || (singleLink && opened.nlink !== 1)) {
       return { reason: 'unsafe path' };
     }
     if (opened.size > bound) {
@@ -202,8 +214,12 @@ const leadsAway = (file: string): boolean => file.includes('/') || file === '.' 
 // exclusions, the screenshots' manifest and then each PNG it declares, in its order, each read
 // within its bounds (readBounded) and validated; one omission per file not kept (a screenshot's
 // carries no label), every file valid on its own kept. A folder that is not a directory of its own
-// any more is one artifacts omission. Never throws.
-export async function collectArtifacts(folder: string): Promise<E2eArtifacts> {
+// any more is one artifacts omission. With specReport (a workflow claim that opts into the E2E
+// comparison), the spec report is read first, as a file of a single link within
+// MAX_SPEC_REPORT_BYTES and the attempt's budget, into specReport (unsafe path when the folder is
+// not a directory of its own); without it nothing of that file is read and specReport stays absent.
+// Never throws.
+export async function collectArtifacts(folder: string, options: { specReport?: boolean } = {}): Promise<E2eArtifacts> {
   const collected: E2eArtifacts = { screenshots: [], omissions: [] };
   const omit = (kind: ResultOmission['kind'], reason: Reason): void => {
     collected.omissions.push({ kind, reason });
@@ -212,9 +228,15 @@ export async function collectArtifacts(folder: string): Promise<E2eArtifacts> {
     const own = await lstat(folder).catch(() => undefined);
     if (own === undefined || !own.isDirectory()) {
       omit('artifacts', 'unsafe path');
+      if (options.specReport === true) {
+        collected.specReport = { reason: 'unsafe path' };
+      }
       return collected;
     }
     const budget: Budget = { used: 0 };
+    if (options.specReport === true) {
+      collected.specReport = await readBounded(folder, SPEC_RESULTS_FILE, MAX_SPEC_REPORT_BYTES, budget, true);
+    }
     const summary = await readBounded(folder, SUMMARY_FILE, MAX_ARTIFACT_TEXT_BYTES, budget);
     if ('reason' in summary) {
       omit('summary', summary.reason);

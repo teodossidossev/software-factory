@@ -10,7 +10,8 @@
 // host's 127.0.0.1:<port>; the sandbox sees no other socket of the host. Every port must answer
 // before the command runs, else the run is unavailable, and so is a failed run after which one no
 // longer answers. The command gets the job's changed paths (a file named by E2E_CHANGED_FILES) and
-// the base commit (E2E_BASE_COMMIT), and names its failing tests on lines that begin with
+// the base commit (E2E_BASE_COMMIT; the E2E comparison's run at a job's target also the specs to run,
+// a file named by E2E_SPEC_SELECTION), and names its failing tests on lines that begin with
 // "E2E-FAILED: ", which the runner collects as the output comes (and hands on to the caller's
 // reader, when given). The run directory (0700, read-only
 // in the sandbox) goes when the run ends, however it ends but by the runner's own SIGKILL; its one
@@ -81,7 +82,34 @@ export interface E2eRun {
   onArtifacts?: (artifacts: E2eArtifacts) => void;
   // A workflow claim's guard, handed on to runTestCommand (src/execution/workflow-command-launch.ts).
   guard?: CommandGuard;
+  // A workflow claim whose e2e command opts into the E2E comparison (src/e2e-baseline-report.ts):
+  // specReport: onArtifacts' report holds the runner's spec report (collectArtifacts' specReport);
+  // selection: the specs the run at the job's target runs, a JSON array of their IDs in the read-only
+  // file E2E_SPEC_SELECTION names in the run directory, which the runner runs in place of its own
+  // selection by the changed paths and its exclusions. Absent on a classic run: no such file, variable or field.
+  specReport?: boolean;
+  selection?: readonly string[];
+  // Mounts after every other one, in their order: a folder of the host bound read-only at target, or
+  // a path hidden (a file as an empty one, a folder as an empty read-only one), so a hide after a bind
+  // wins over it (the comparison's run at the target: the job worktree's node_modules, then each
+  // .env file in it the job's own run hides); absent: none.
+  dependencyMounts?: readonly DependencyMount[];
+  // The port probes after a failed run count against the run's own deadline (classicEnd's left): the
+  // comparison's run at the target, which must end within its limit. Absent: each probe has its full
+  // E2E_PORT_PROBE_MS, as before.
+  boundedProbes?: boolean;
 }
+
+// One of E2eRun.dependencyMounts.
+export type DependencyMount = { kind: 'bind'; source: string; target: string } | { kind: 'hide'; target: string; directory: boolean };
+
+// A mount's bwrap arguments.
+const mountArgs = (mount: DependencyMount): string[] => (mount.kind === 'bind' ? ['--ro-bind', mount.source, mount.target]
+  : mount.directory ? ['--tmpfs', mount.target, '--remount-ro', mount.target] : ['--ro-bind', '/dev/null', mount.target]);
+
+// The variable that names the selection's file, and its name in the run directory.
+export const E2E_SPEC_SELECTION_ENV = 'E2E_SPEC_SELECTION';
+const SELECTION_FILE = 'spec-selection.json';
 
 // One run of the e2e command: a test run's record with the ports it could reach and the failing
 // tests it named (at most MAX_FAILED_TESTS, in order).
@@ -498,6 +526,10 @@ async function inRunDirectory(run: E2eRun, dir: string, ports: number[], bridges
   const changedFiles = join(dir, 'changed-files');
   const changed = [...new Set(run.changed)].sort();
   await writeFile(changedFiles, changed.map((path) => `${path}\n`).join(''), { flag: 'wx', mode: 0o600 });
+  const selection = run.selection === undefined ? undefined : join(dir, SELECTION_FILE);
+  if (selection !== undefined) {
+    await writeFile(selection, JSON.stringify(run.selection), { flag: 'wx', mode: 0o600 });
+  }
   let wrapper: string[] | undefined;
   if (ports.length > 0) {
     const forwarder = join(dir, 'forward.mjs');
@@ -515,9 +547,12 @@ async function inRunDirectory(run: E2eRun, dir: string, ports: number[], bridges
     const result = await runTestCommand({
       command: run.command, cwd: run.cwd, hidden: run.hidden, timeoutMs: run.timeoutMs, since: ends.startedAt.getTime(), signal: run.signal, ...(run.guard !== undefined ? { guard: run.guard } : {}),
       ...(run.now !== undefined ? { now: run.now } : {}), ...(run.env !== undefined ? { env: run.env } : {}),
-      mounts: ['--ro-bind', dir, dir, ...(artifacts !== undefined ? ['--bind', artifacts, artifacts] : [])],
+      mounts: ['--ro-bind', dir, dir, ...(artifacts !== undefined ? ['--bind', artifacts, artifacts] : []), ...(run.dependencyMounts ?? []).flatMap(mountArgs)],
       ...(wrapper !== undefined ? { wrapper } : {}),
-      extraEnv: { E2E_CHANGED_FILES: changedFiles, E2E_BASE_COMMIT: run.baseCommit, ...(artifacts !== undefined ? { [E2E_ARTIFACT_ENV]: artifacts } : {}) },
+      extraEnv: {
+        E2E_CHANGED_FILES: changedFiles, E2E_BASE_COMMIT: run.baseCommit, ...(artifacts !== undefined ? { [E2E_ARTIFACT_ENV]: artifacts } : {}),
+        ...(selection !== undefined ? { [E2E_SPEC_SELECTION_ENV]: selection } : {}),
+      },
       onOutput: (chunk, stream) => {
         failed.push(chunk, stream);
         run.onOutput?.(chunk, stream);
@@ -527,11 +562,11 @@ async function inRunDirectory(run: E2eRun, dir: string, ports: number[], bridges
       return result;
     }
     // The classic outcome first, its port probe included, so nothing of the report delays it.
-    const ended = await classicEnd(run, { ...result.record, ports, failed_tests: failed.finish() }, bridges);
+    const ended = await classicEnd(run, { ...result.record, ports, failed_tests: failed.finish() }, bridges, run.boundedProbes === true ? ends.left : undefined);
     // After the sandbox exited, before the run directory goes: an aborted run (during the probe
     // too) hands nothing on. The report is shadow evidence only: nothing of it changes the record.
     if (!ended.aborted && run.onArtifacts !== undefined) {
-      const report = artifacts === undefined ? SETUP_FAILED : await collectArtifacts(artifacts);
+      const report = artifacts === undefined ? SETUP_FAILED : await collectArtifacts(artifacts, run.specReport === true ? { specReport: true } : {});
       try {
         run.onArtifacts(report);
       } catch (error) {
@@ -553,13 +588,23 @@ async function inRunDirectory(run: E2eRun, dir: string, ports: number[], bridges
 // first); while every port answers, the heap failure stays. One that failed with another reason, a
 // changed watched path (configChangedReason, src/test-command.ts) or a watched path that is a link,
 // stays failed with it, as a config change overrides every outcome of the test step. The signal's
-// abort during the probe is aborted.
-async function classicEnd(run: E2eRun, record: E2eRecord, bridges: Bridges): Promise<E2eResult> {
+// abort during the probe is aborted. left (a run with boundedProbes: the comparison's run at the
+// target): the probes count against the run's own deadline, each no longer than what is left, and a
+// run whose time is up before or during them is timed out (deadlineSpent), whatever they found.
+async function classicEnd(run: E2eRun, record: E2eRecord, bridges: Bridges, left?: () => number): Promise<E2eResult> {
   if (record.outcome === 'failed' && (record.reason === undefined || record.reason === NODE_HEAP_REASON)) {
     await bridges.close();
-    const silent = await silentPort(record.ports, run.signal);
+    const spent = left === undefined ? undefined : deadlineSpent(record, left);
+    if (spent !== undefined) {
+      return { aborted: false, record: spent };
+    }
+    const silent = await silentPort(record.ports, run.signal, left);
     if (run.signal.aborted) {
       return { aborted: true };
+    }
+    const late = left === undefined ? undefined : deadlineSpent(record, left);
+    if (late !== undefined) {
+      return { aborted: false, record: late };
     }
     if (silent !== undefined) {
       // A guarded run's port loss is its typed stop (command_unavailable), its timeout kept.
@@ -571,6 +616,12 @@ async function classicEnd(run: E2eRun, record: E2eRecord, bridges: Bridges): Pro
     }
   }
   return { aborted: false, record };
+}
+
+// A failed run's record once its deadline is spent (left: the ms before it, 0 or less): timed out, as a
+// run out of time is; undefined while time is left.
+export function deadlineSpent(record: E2eRecord, left: () => number): E2eRecord | undefined {
+  return left() > 0 ? undefined : { ...record, timed_out: true };
 }
 
 // Where the sandbox's network reaches: the ports of this machine, or nothing outside it.

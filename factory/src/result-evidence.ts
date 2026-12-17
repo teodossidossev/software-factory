@@ -15,7 +15,9 @@
 // An e2e attempt also keeps its runner's report (src/e2e-artifacts.ts), sanitized with the same
 // redaction (sanitizeArtifacts) after its log, in the same folder and the same way: summary.txt and
 // failed-<N>.png (N: the screenshot's position in the runner's manifest) as evidence, its exclusions
-// on the result, every file not kept as an omission; a file that cannot be written is one too.
+// on the result, every file not kept as an omission; a file that cannot be written is one too. An
+// e2e attempt of a workflow claim that opts into the E2E comparison keeps that comparison too, as
+// baseline-comparison.txt (keepComparison), before its report; the target run's output is never kept.
 // The dashboard's capture (saveDashboardScreenshots) keeps its screenshots the same way, as
 // dashboard-<N>.png beside its result, but throws on any failure: its caller stops the job. The
 // paired screenshots (recordVisualResult) keep theirs as <role>-<index>.png under the checkpoint's
@@ -29,13 +31,14 @@ import { lstat, mkdir, open, readdir, rename, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { ownDir } from './decision-settings.js';
 import { type E2eArtifacts, MAX_SCREENSHOT_BYTES, PNG_SIGNATURE, sanitizeArtifacts } from './e2e-artifacts.js';
+import { comparisonText, type E2eBaselineComparison } from './e2e-baseline-report.js';
 import { FactoryError } from './errors.js';
 import { Redactor } from './redact.js';
 import type { Job, JobStore } from './jobs.js';
 import { commandClassic, readCommandAttempt, resultGapLine, resultPath, type ResultSite, writeResultAt } from './review-result-store.js';
 import {
-  ATTEMPT_ID, attemptId, type CommandStep, DASHBOARD_STEP, dashboardEvidence, dashboardScreenshotsResult, evidenceFolder, pairedDashboardLabels, type ResultEvidence, type ResultOmission, type ReviewResult,
-  type Scrub, screenshotEvidence, SUMMARY_EVIDENCE, visualResult,
+  ATTEMPT_ID, attemptId, type CommandStep, COMPARISON_EVIDENCE, DASHBOARD_STEP, dashboardEvidence, dashboardScreenshotsResult, evidenceFolder, pairedDashboardLabels, type ResultEvidence, type ResultOmission,
+  type ReviewResult, type Scrub, screenshotEvidence, SUMMARY_EVIDENCE, visualResult,
 } from './review-results.js';
 import { factoryTokens } from './secrets.js';
 import { cleanOutput } from './test-command.js';
@@ -269,6 +272,26 @@ async function keepArtifacts(artifacts: E2eArtifacts, redactor: Redactor | undef
   }
 }
 
+// The note of an e2e attempt's comparison.
+export const COMPARISON_NOTE = 'comparison with the frozen delivery target';
+
+// Keeps an e2e attempt's comparison (comparisonText: every label redacted, an ordinal for one
+// withheld, all of them without a redactor) in its claimed folder as COMPARISON_EVIDENCE, listed in
+// files.evidence; a text past MAX_EVIDENCE_BYTES, or one that cannot be written, is not kept (the
+// comparison has no omission: its absence leaves the comparison unproved, which defers any Fix).
+async function keepComparison(comparison: E2eBaselineComparison, redactor: Redactor | undefined, own: { attempt: string; folder: string }, files: CommandFiles): Promise<void> {
+  const text = comparisonText(comparison, redactor);
+  if (Buffer.byteLength(text, 'utf8') > MAX_EVIDENCE_BYTES) {
+    return;
+  }
+  try {
+    await writeEvidence(own.folder, COMPARISON_EVIDENCE, text);
+    files.evidence.push({ kind: 'comparison', path: `${evidenceFolder('e2e', own.attempt)}${COMPARISON_EVIDENCE}`, note: COMPARISON_NOTE, producer: 'e2e', created_at: new Date().toISOString() });
+  } catch { // not kept (its temp file is gone): the comparison stays unproved
+    return;
+  }
+}
+
 // What a log note says it holds, and how many of its lines were withheld (logText's withheld).
 const noteOf = (cut: boolean, withheld = 0): string => `${cut
   ? `the last ${MAX_EVIDENCE_BYTES / 1024} KiB of the command's combined stdout and stderr, from its first whole line, redacted`
@@ -286,6 +309,9 @@ export interface CommandAttempt {
   // An e2e run's report as collected after its sandbox exited (src/e2e-artifacts.ts); undefined when
   // none was collected (another step, a run that never reached its sandbox).
   artifacts?: E2eArtifacts | undefined;
+  // An e2e run's comparison with the job's frozen delivery target (src/e2e-baseline-report.ts),
+  // kept as COMPARISON_EVIDENCE; undefined for every other run.
+  comparison?: E2eBaselineComparison | undefined;
 }
 
 // The files of an attempt as kept or why not, and an e2e attempt's exclusions.
@@ -344,6 +370,9 @@ export async function recordCommandResult(site: ResultSite, attempt: CommandAtte
       } catch { // the log could not be kept (its temp file is gone): the result says so, under the claimed id
         files.omissions.push({ kind: 'log', reason: 'write failed' });
       }
+    }
+    if (attempt.comparison !== undefined && step === 'e2e') {
+      await keepComparison(attempt.comparison, redactor, own, files);
     }
     if (attempt.artifacts !== undefined) {
       await keepArtifacts(attempt.artifacts, redactor, step, own, files);

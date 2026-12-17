@@ -23,7 +23,9 @@ import { WorkflowDispatch, type WorkflowSide } from '../src/execution/workflow-d
 import { guardedTurn } from '../src/execution/agent-runs.js';
 import type { AgentLaunch } from '../src/execution/workflow-agent-launch.js';
 import { ALL_CAPABILITIES, builtinStop, runGuardedBuiltin } from '../src/execution/workflow-builtin-guards.js';
-import { cancelAfterHooks, type Completion, completeHooked, completion } from '../src/execution/workflow-dispatch-hooks.js';
+import { cancelAfterHooks, type Completion, completeHooked, completion, settleRanReviewers } from '../src/execution/workflow-dispatch-hooks.js';
+import { settleRefused } from '../src/workflow-checkpoint-budget.js';
+import { settleParkedRound } from '../src/execution/workflow-budget.js';
 import { guardedStopMessage } from '../src/execution/workflow-guarded-decisions.js';
 import type { TurnError } from '../src/turn-failure.js';
 import type { WorkflowResult } from '../src/workflow-evaluator.js';
@@ -1190,4 +1192,49 @@ test('the real bubblewrap: a hook reads its input and answers; its output over t
   assert.deepEqual(await runGuardedHook(launch, script('head -c 20000 /dev/zero >&2\n')), { kind: 'overflow', stream: 'stderr' });
   const slow = await runGuardedHook(launch, { ...script('sleep 5\n'), timeoutMs: 300 });
   assert.deepEqual(slow.kind === 'exited' && slow.timed_out, true);
+});
+
+test('budget fuse: a child that ran beside a sibling refused at its launch, held by its after hook\'s guarded stop, is still settled before the budget stop: interrupted with what it measured, nothing left active', async () => {
+  const current = await world(INFRA, 'par');
+  const at = '2026-12-15T10:05:00.000Z';
+  // The child that ran: its record of the iteration, 0.4 USD.
+  await mkdir(current.core.jobs.iterationDir('app', 'T-1', 2), { recursive: true });
+  await current.core.jobs.writeReview('app', 'T-1', 2, { reviewer: 'claude', verdict: 'clean', summary: 'Fine.', items: [], accepted_sensitive: [], cost_usd: 0.4, started_at: at, ended_at: at });
+  const held: GuardedHookResult = { kind: 'stopped', code: 'sandbox_unavailable', message: 'x' } as GuardedHookResult;
+  const after = await asRunner(current.dir, async () => {
+    const store = await checkpointStore(current.ports, current.job);
+    const begun = await store.beginJoin({ groupId: 'par', groupAttempt: current.attempt, childIds: ['left', 'right'] }, STARTED, () => []);
+    const { left, right } = begun.joins![current.attempt]!.childAttempts as { left: string; right: string };
+    // The right sibling's launch was refused: settled as a proven zero (src/execution/workflow-stock-launch.ts).
+    await store.amend((next) => (settleRefused(next, next.attempts[right]!), true));
+    await settleRanReviewers(current.ports, current.job, {}, { root: current.root, run: fakeRun(held), hidden: [] });
+    return { checkpoint: (await store.load())!, left, right };
+  });
+  const { checkpoint, left, right } = after;
+  assert.deepEqual([checkpoint.attempts[left]!.disposition, checkpoint.attempts[right]!.disposition], ['interrupted', 'interrupted']);
+  assert.deepEqual(checkpoint.usage.claude_usd, { total: 0.4, complete: true });
+  assert.equal(checkpoint.hook_receipts, undefined, 'a guarded hold keeps no receipt');
+});
+
+test('budget fuse: a round parking on a usage limit whose finished reviewer\'s after hook fails for good: the reviewer settled with its usage, the hook stop published, no park', async () => {
+  const current = await world(INFRA, 'par');
+  const at = '2026-12-15T10:05:00.000Z';
+  await mkdir(current.core.jobs.iterationDir('app', 'T-1', 2), { recursive: true });
+  await current.core.jobs.writeReview('app', 'T-1', 2, { reviewer: 'claude', verdict: 'clean', summary: 'Fine.', items: [], accepted_sensitive: [], cost_usd: 0.4, started_at: at, ended_at: at });
+  const after = await asRunner(current.dir, async () => {
+    const store = await checkpointStore(current.ports, current.job);
+    const begun = await store.beginJoin({ groupId: 'par', groupAttempt: current.attempt, childIds: ['left', 'right'] }, STARTED, () => []);
+    const { left, right } = begun.joins![current.attempt]!.childAttempts as { left: string; right: string };
+    // The right sibling was limited and settled already; the left one finished clean and its after hook fails.
+    await store.amend((next) => (settleRefused(next, next.attempts[right]!), true));
+    const stopped = await settleParkedRound(current.ports, current.job, {}, { root: current.root, run: fakeRun('nope'), hidden: [] });
+    return { stopped, checkpoint: (await store.load())!, left };
+  });
+  const { stopped, checkpoint, left } = after;
+  assert.equal(stopped, true, 'the caller must not park');
+  assert.equal(checkpoint.attempts[left]!.disposition, 'completed');
+  assert.deepEqual(checkpoint.usage.claude_usd, { total: 0.4, complete: true });
+  assert.equal(checkpoint.hook_receipts?.length, 1, 'the failure\'s receipt is the run\'s durable stop');
+  const job = (await current.core.jobs.read('app', 'T-1'))!;
+  assert.deepEqual([job.state, job.error?.code], ['needs_human', (await hookStopError(current.ports, job)).code]);
 });

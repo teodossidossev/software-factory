@@ -372,8 +372,8 @@ export function validateEffectiveWorkflow(value: unknown, legacy = false): Effec
   return checkTemplate(value, (problems) => new WorkflowError(problems.map((problem) => ({ file: 'workflow', path: fieldPath(problem.path), message: problem.message }))), undefined, legacy);
 }
 
-// The overlay merged into root (the template's adopted copy), in place: its bindings, its step
-// patches and its inserts. Diagnostics for patches and inserts that name no fitting step.
+// The overlay merged into root (the template's adopted copy), in place: its budget fuse switch, its
+// bindings, its step patches and its inserts. Diagnostics for patches and inserts that name no fitting step.
 function merge(root: Template, overlay: Source, provenance: WeakMap<object, Provenance>): void {
   const value = overlaySchema.parse(overlay.value);
   const record = (target: object, field: string, item: unknown, path: Path): void => {
@@ -382,6 +382,9 @@ function merge(root: Template, overlay: Source, provenance: WeakMap<object, Prov
     provenance.get(target)!.fields.set(field, origin);
   };
   const problems: Diagnostic[] = previewTargets(root, value.steps ?? {}).map((id) => diagnostic({ source: overlay, path: ['steps', id, 'preview'] }, PREVIEW_TARGET_ONLY));
+  if (value.limits !== undefined) { // the budget fuse's switch, an explicit false too, cited at its overlay field
+    record(root.limits, 'calibrated_budget', value.limits.calibrated_budget, ['limits', 'calibrated_budget']);
+  }
   for (const map of ['executors', 'actions', 'commands', 'decisions', 'hooks'] as const) {
     const entries = value.bindings?.[map];
     if (entries === undefined) {

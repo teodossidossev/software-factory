@@ -22,11 +22,13 @@ import { basename, dirname, join } from 'node:path';
 import { readOwnBytes } from '../decision-settings.js';
 import type { GateRecord, Job, JobStore, ReviewRecord } from '../jobs.js';
 import { actedVerdict } from '../review.js';
-import { canonicalResultPath, readBoundResult, readLastReviewResult } from '../review-result-store.js';
+import { canonicalResultPath, readBoundResult, readLastReviewResult, readReviewerResult } from '../review-result-store.js';
+import type { SessionEnd } from '../round.js';
 import { ATTEMPT_ID, readSource, type ResultFinding, type ReviewResult } from '../review-results.js';
 import { withoutDropped } from '../stops.js';
 import type { CommandSource } from '../test-command.js';
 import type { CompletionMetadata, WorkflowCheckpointStore } from '../workflow-checkpoint.js';
+import { admitBudget, BudgetRefusal } from '../workflow-checkpoint-budget.js';
 import { activeJoin, type BoundResultRef, freshAttempt, type JoinRecord, type Usage, type WorkflowCheckpointV1 } from '../workflow-checkpoint-schema.js';
 import { isBlocking, SKIPPED } from '../workflow-conditions.js';
 import type { WorkflowDecisionRequestV1 } from '../workflow-decision-records.js';
@@ -124,14 +126,14 @@ async function reviewer(jobs: JobStore, job: Job, childId: string): Promise<Sett
   const record = gate ? await jobs.readGate(job.workspace, job.ticket, job.iteration).catch(() => undefined) : await jobs.readReview(job.workspace, job.ticket, job.iteration).catch(() => undefined);
   if (gate && record === undefined && (await gateSkipped(jobs, job))) {
     // The iteration's gate level skipped the gate: absent, as the classic round counts it. It never
-    // ran, so it published no result; its gate-level record says why.
-    return { outcome: { status: 'pass', unpublished: true }, usage: {} };
+    // ran, so it published no result; its gate-level record says why. Never launched: a proven zero.
+    return { outcome: { status: 'pass', unpublished: true }, usage: { codex: 0 } };
   }
   return reviewerOutcome(record, gate ? 'codex' : 'claude');
 }
 
 // The round's planned reviewers still active, each from its own record (its verdict, items and
-// usage), aligned with the round's decision as the classic round made it (the status reviews.ts
+// usage, ranReviewer: a failed record's measured usage, else its published result's), aligned with the round's decision as the classic round made it (the status reviews.ts
 // passes): a stop makes each needs_human; a clean round leaves none blocking (each a pass, its
 // findings kept); a Fix round with no blocking reviewer (the factory's own items, the ledger's
 // pending fixes) gives the first planned reviewer the round's Fix item, so the join takes review_fix.
@@ -141,7 +143,7 @@ export async function roundReviewers(jobs: JobStore, job: Job, checkpoint: Workf
     if (checkpoint.attempts[join.childAttempts[childId]!]?.disposition !== 'active') {
       continue;
     }
-    const own = await reviewer(jobs, job, childId);
+    const own = await ranReviewer(jobs, job, childId, undefined); // a failed record's measured usage kept, a skipped gate a proven zero
     const status = outcome.status === 'needs_human' ? 'needs_human' : outcome.status === 'pass' ? 'pass' : own.outcome.status;
     reviewers.set(childId, { ...own, outcome: { ...own.outcome, status } });
   }
@@ -166,10 +168,25 @@ export async function roundReviewers(jobs: JobStore, job: Job, checkpoint: Workf
 // replaced at the hold already keeps its attempt and is charged once); the completions are cleared
 // only in a call that replaced a child, and a call that replaces none writes nothing. Without since
 // (the hold's own call, #halted) every child is replaced.
+// Each new attempt passes the final budget admission under the checkpoint's ownership (replaceChild's,
+// admitBudget here); a refusal leaves the round's hold as published, the attempts as far as they got,
+// and its rerun's own launches refused (src/execution/workflow-stock-launch.ts), which publish the stop.
 export async function rerunRound(ports: WorkflowPorts, job: Job, group: string, since?: string): Promise<WorkflowCheckpointV1> {
-  const at = new Date().toISOString();
   const store = await checkpointStore(ports, job);
-  const workflow = (await store.snapshot())!.payload.workflow;
+  try {
+    return await renewRound(ports, job, store, group, since);
+  } catch (error) {
+    if (error instanceof BudgetRefusal) {
+      return (await store.load())!;
+    }
+    throw error;
+  }
+}
+
+async function renewRound(ports: WorkflowPorts, job: Job, store: WorkflowCheckpointStore, group: string, since?: string): Promise<WorkflowCheckpointV1> {
+  const at = new Date().toISOString();
+  const snapshot = (await store.snapshot())!;
+  const workflow = snapshot.payload.workflow;
   const start = (await store.load())!;
   const stale = (checkpoint: WorkflowCheckpointV1, attempt: string): boolean => since === undefined || (checkpoint.attempts[attempt]?.startedAt ?? since) < since;
   const toReplace = (checkpoint: WorkflowCheckpointV1, disposition: 'active' | 'completed'): Array<[string, string]> => Object.entries(activeJoin(checkpoint, group).childAttempts)
@@ -182,6 +199,7 @@ export async function rerunRound(ports: WorkflowPorts, job: Job, group: string, 
     await store.replaceChild(group, childId, at, (await reviewer(ports.store.jobs, job, childId)).usage, usageKeysOf(workflow, childId));
   }
   return store.amend((next) => {
+    admitBudget(next, snapshot);
     const join = activeJoin(next, group);
     for (const [childId, attempt] of Object.entries(join.childAttempts)) {
       if (next.attempts[attempt]?.disposition === 'completed' && stale(next, attempt)) {
@@ -193,6 +211,100 @@ export async function rerunRound(ports: WorkflowPorts, job: Job, group: string, 
     join.completions = [];
     return true;
   });
+}
+
+// An admitted reviewer that ran, as this attempt left it (end: its end in the round). The iteration's
+// record is this attempt's only when it names end's attempt (or end names none): a retry's earlier
+// record is not. Its verdict and measured usage: the own record's (its verdict, else a failure; the
+// review's cost_usd, the gate's input plus output tokens, a failed gate's included), else the
+// attempt's published result's (a usage-limited end writes no record: its status, findings and
+// metrics); a reading neither gives is unknown, all-zero gate tokens too (a launch that reported
+// nothing, not a proven zero). Without a record or a result: as reviewer() reads it (a gate its level
+// skipped: a proven zero).
+async function ranReviewer(jobs: JobStore, job: Job, childId: string, end: SessionEnd | undefined): Promise<Settled> {
+  const gate = childId === 'codex_gate';
+  const record: ReviewRecord | GateRecord | undefined = gate ? await jobs.readGate(job.workspace, job.ticket, job.iteration).catch(() => undefined) : await jobs.readReview(job.workspace, job.ticket, job.iteration).catch(() => undefined);
+  const ref = end?.result_attempt ?? undefined;
+  const own = ref === undefined || ref === null || record?.result_attempt?.id === ref.id ? record : undefined;
+  const at = ref ?? own?.result_attempt;
+  const published = at === undefined || at === null ? undefined : await readReviewerResult(jobs, job, gate ? 'codex_gate' : 'claude_review', job.iteration, at).catch(() => undefined);
+  if (own === undefined && published === undefined) {
+    return record === undefined ? reviewer(jobs, job, childId) : { outcome: { status: 'fail' }, usage: {} };
+  }
+  // All-zero counts are no measurement (a launched gate that failed before it reported usage): unknown.
+  const counted = (value: { input: number; cached_input: number; output: number } | null | undefined): typeof value => (value !== null && value !== undefined && value.input + value.cached_input + value.output > 0 ? value : undefined);
+  const tokens = counted(own !== undefined && 'tokens' in own ? own.tokens : undefined) ?? counted(published?.metrics.tokens);
+  const cost = own !== undefined && typeof (own as { cost_usd?: unknown }).cost_usd === 'number' ? (own as { cost_usd: number }).cost_usd : published?.metrics.cost_usd;
+  const usage: Usage = gate ? (tokens === null || tokens === undefined ? {} : { codex: tokens.input + tokens.output }) : (typeof cost === 'number' ? { claude: cost } : {});
+  if (own !== undefined) {
+    return { outcome: reviewerOutcome(own, gate ? 'codex' : 'claude').outcome, usage };
+  }
+  return { outcome: { status: published!.status, findings: [...published!.findings] }, usage };
+}
+
+// The reviewers of the cursor's round that ran beside one whose launch the budget fuse refused
+// (src/execution/workflow-stock-launch.ts settled that one as a proven zero): each child still active
+// completed with this attempt's verdict and what it measured (ranReviewer: its own record, else its
+// published result; ends: the round's ends by child), its published result bound and its after hooks
+// run, so no admitted attempt stays active and no result or usage is dropped. An after hook's guarded
+// hold, or a completion gone stale, leaves the child of this run interrupted with what it measured
+// instead: the budget stop wins over the hold, the round reruns no reviewer. Before the budget stop is
+// published (src/execution/workflow-budget.ts's publishRefusedRound). Only under the operation lock, in
+// the runner. seams: a test's (completeHooked's).
+// parking: the round parks on a usage limit (reviews.ts's #applyRound) instead: a reviewer that failed
+// (the limited one, or a failed one) is replaced, its attempt interrupted with what it measured and
+// a new one, admitted afresh, left for the round's rerun after the reset; one that finished completes
+// as above, its result kept for the join. A run pinned to classic, and one without a checkpoint, are
+// left as they are. hookFailed: an after hook failed for good (its receipt, the run's durable stop):
+// every child still settled with its usage, the caller publishes the hook stop, never a park.
+export async function settleRanReviewers(ports: WorkflowPorts, job: Job, ends: Partial<Record<string, SessionEnd>> = {}, seams: HookSeams = {}, parking = false): Promise<{ hookFailed: boolean }> {
+  const store = await checkpointStore(ports, job);
+  const snapshot = await store.snapshot();
+  let checkpoint = await store.load();
+  const group = checkpoint?.position.attempt ?? null;
+  const join = group === null ? undefined : checkpoint?.joins?.[group];
+  let hookFailed = false;
+  if (snapshot === undefined || checkpoint === undefined || checkpoint.superseded !== undefined || group === null || join === undefined) {
+    return { hookFailed };
+  }
+  for (const childId of join.plan.childIds) {
+    const child = checkpoint.joins![group]!.childAttempts[childId]!;
+    if (checkpoint.attempts[child]?.disposition !== 'active') {
+      continue;
+    }
+    const own = await ranReviewer(ports.store.jobs, job, childId, ends[childId]);
+    const usage = own.usage;
+    if (parking && own.outcome.status === 'fail') {
+      // Its usage settled, and a new attempt for the rerun after the reset, admitted afresh; refused
+      // past the cap, the child stays interrupted and Resume or the reset publishes the budget stop.
+      checkpoint = await store.replaceChild(group, childId, new Date().toISOString(), usage, usageKeysOf(snapshot.payload.workflow, childId))
+        .catch(async (error: unknown): Promise<WorkflowCheckpointV1> => {
+          if (error instanceof BudgetRefusal) {
+            return (await store.load())!;
+          }
+          throw error;
+        });
+      continue;
+    }
+    const found = await discoverResult(ports.store.jobs, job, store.jobDir, snapshot.payload.workflow, checkpoint, child, childId);
+    if (found !== null && found !== undefined) {
+      checkpoint = await store.bindResult(child, found);
+    }
+    const plain: WorkflowResult = { stepId: childId, attempt: child, status: own.outcome.status, findings: own.outcome.findings ?? [] };
+    const done = await completeHooked(ports, job, store, child, plain, own.outcome.unpublished !== true, (hooked) => store.completeChild(group, hooked.result, [], usage, completion(hooked)), seams);
+    if (done.kind === 'done') {
+      checkpoint = done.checkpoint;
+      hookFailed ||= done.failed;
+      continue;
+    }
+    // Held or stale: the child of this run, still active, interrupted with what it measured (another
+    // run's checkpoint is refused on read, and left as it is).
+    const now = await store.load().catch(() => undefined);
+    if (now?.attempts[child]?.disposition === 'active') {
+      checkpoint = await store.interruptAttempt(child, usage);
+    }
+  }
+  return { hookFailed };
 }
 
 // What an ending attempt completes with once its after hooks ran: the effective result, the receipts

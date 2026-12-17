@@ -514,19 +514,26 @@ export function retriedCheck(checkpoint: WorkflowCheckpointV1 | undefined): 'tes
 // quality floor's Retry, whose test run goes on the job's worktree, never on the merge with the
 // target (TestsContext.onWorktree). settings: the workspace's commands as the
 // caller resolved them (the registry now, else the workspace in hand); workspace: the one the first
-// step to run is started with (the test run, else the e2e run or context.passed).
+// step to run is started with (the test run, else the e2e run or context.passed). context.admit: the
+// budget's final admission of each command launch, the test run's and the e2e run's alike, a retry's
+// and a continuation's included (src/execution/workflow-stock-launch.ts's admittedLaunch): refused,
+// that launch does not start (its stop is published); absent, every launch goes on.
 export async function continueCommandChecks(
   tests: Pick<TestStep, 'start' | 'settled'>, e2e: Pick<E2eStep, 'start' | 'settled'>,
   job: Job, workspace: Workspace,
-  settings: Pick<Workspace, 'testCommand' | 'e2eCommand' | 'e2ePorts'>, context: Omit<TestsContext, 'fresh'> & { retried?: 'tests' | 'e2e' },
+  settings: Pick<Workspace, 'testCommand' | 'e2eCommand' | 'e2ePorts'>,
+  context: Omit<TestsContext, 'fresh'> & { retried?: 'tests' | 'e2e'; admit?: (job: Job, handler: 'tests' | 'e2e') => Promise<boolean> },
 ): Promise<void> {
   const { testCommand: command, e2eCommand, e2ePorts = [] } = settings;
   const { attempts, passed, retried, onWorktree } = context;
+  const admitted = (current: Job, handler: 'tests' | 'e2e'): Promise<boolean> => context.admit?.(current, handler) ?? Promise.resolve(true);
   const afterTests = async (current: Job, at: Workspace): Promise<void> => (e2eCommand !== undefined && (retried === 'e2e' || !(await e2e.settled(current)))
-    ? e2e.start(current, at, { command: e2eCommand, ports: e2ePorts }, { attempts, passed })
+    ? ((await admitted(current, 'e2e')) ? e2e.start(current, at, { command: e2eCommand, ports: e2ePorts }, { attempts, passed }) : undefined)
     : passed(current, at));
   if (command !== undefined && (retried === 'tests' || !(await tests.settled(job)))) {
-    tests.start(job, workspace, command, { attempts, passed: afterTests, ...(retried === 'tests' ? { fresh: true } : {}), ...(onWorktree === true ? { onWorktree: true } : {}) });
+    if (await admitted(job, 'tests')) {
+      tests.start(job, workspace, command, { attempts, passed: afterTests, ...(retried === 'tests' ? { fresh: true } : {}), ...(onWorktree === true ? { onWorktree: true } : {}) });
+    }
     return;
   }
   await afterTests(job, workspace);

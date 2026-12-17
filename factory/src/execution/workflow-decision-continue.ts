@@ -16,6 +16,7 @@ import { type Job, now } from '../jobs.js';
 import type { LedgerEntry } from '../ledger.js';
 import { recordSettle } from '../user-actions.js';
 import { positionOf } from '../workflow-checkpoint.js';
+import { budgetOf } from '../workflow-checkpoint-budget.js';
 import type { ContinuationRecord, WorkflowCheckpointV1 } from '../workflow-checkpoint-schema.js';
 import type { SettleItem } from '../workflow-decision-policy.js';
 import { settleItems, type WorkflowDecisionRequestV1, type WorkflowDecisionResolution } from '../workflow-decision-records.js';
@@ -27,6 +28,7 @@ import type { ReplayContinuation } from './workflow-dispatch-adapters.js';
 import type { CommandRoute } from './workflow-dispatch.js';
 import type { CommandKind } from '../workflow-graph.js';
 import { continueTriage, TRIAGE_HANDLERS } from './workflow-last-review-triage.js';
+import { refuseWorkPastBudget } from './workflow-budget.js';
 import { carryingDecisions, CLASSIC_ROUTES, causeCode, DECISION_REQUESTED, type DecisionContinuations, decisionMessage, type Resolved } from './workflow-decisions.js';
 
 const refused = (message: string): FactoryError => new FactoryError('invalid_state', message);
@@ -154,7 +156,7 @@ async function goOn(ports: WorkflowPorts, continuations: DecisionContinuations, 
   const id = `decision:${resolutionId}`;
   const { pending, last } = checkpoint!.decisions;
   let decision = pending?.id === id ? pending.decision : last?.id === id ? last.decision : undefined;
-  const evaluated = decision === undefined ? evaluateCommand(snapshot.payload.workflow, positionOf(checkpoint!), kind, contextOf(checkpoint!, Date.now())) : undefined;
+  const evaluated = decision === undefined ? evaluateCommand(snapshot.payload.workflow, positionOf(checkpoint!), kind, contextOf(checkpoint!, Date.now(), budgetOf(snapshot))) : undefined;
   if (evaluated?.kind === 'decision') {
     decision = evaluated.decision;
     await store.stageDecision(id, decision);
@@ -181,6 +183,22 @@ export function arbiterRoute(command: (job: Job, request: { kind: 'accept' | 'si
   };
 }
 
+// Whether a consumed continuation of handler, its job still held at the stop request answers, is
+// refused by the frozen budget (its budget stop then published at the stop); a Stop never is.
+async function refusedPastBudget(ports: WorkflowPorts, job: Job, request: WorkflowDecisionRequestV1, handler: string | undefined): Promise<boolean> {
+  const held = job.state === 'needs_human' && (job.error?.code === request.stop_code || job.error?.code === DECISION_REQUESTED);
+  if (!held || handler === undefined || handler === 'stop') {
+    return false;
+  }
+  const { snapshot, checkpoint } = await validateRecovery(ports, job);
+  return refuseWorkPastBudget(ports, job, snapshot, checkpoint, handler).then(() => false, (error: unknown) => {
+    if (error instanceof FactoryError && error.code === 'invalid_state') {
+      return true;
+    }
+    throw error;
+  });
+}
+
 // The pickup's resumption of the consumed decisions whose journaled continuation a cut left, nothing
 // answered again, on a run pinned to classic or an aborted job too: a stop or workflow route carried on
 // from its saved resolution (one whose effects all have their proof only finalized); a classic route
@@ -205,6 +223,11 @@ export async function resumeDecisions(ports: WorkflowPorts, continuations: Decis
       return continueWith(ports, continuations, current, (await validateRecovery(ports, current)).store, entry.request, resolution, { request_id: entry.request.id, resolution_id: resolution.id, state: current.state });
     });
     try {
+      // A continuation that dispatches work, its job still at the stop it answers, past the frozen budget:
+      // not carried out; the budget stop published there instead (refuseWorkPastBudget), and it is left.
+      if (await ports.locks.locked(async () => refusedPastBudget(ports, await read(), entry.request, handlerOf(entry.request, resolution.action)))) {
+        continue;
+      }
       // A native command's route (Accept, Skip, Simplify, Retry); any other (a settlement or a rerun going on classic, a stop) is carried on here.
       if (CLASSIC_ROUTES[handlerOf(entry.request, resolution.action) ?? ''] === undefined) {
         await carry();

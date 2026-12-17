@@ -240,7 +240,8 @@ export interface FinishedTurn extends StartedTurn { end: TurnEnd; result: SDKRes
 // What turnFinished settled: the turn's result file, the time of its settlement (at, also without a
 // limit) and, for a usage limit or an expired login, the limit with its absolute reset (its at: when it
 // was seen); carried to the idle outcome of the last turn.
-export interface SettledTurn { ref?: ResultRef | undefined; at?: string | undefined; limit?: { at: string; provider: 'claude' | 'codex'; resets_at: string; kind?: 'login' } | undefined }
+// refused: the turn's chain may not go on (a workflow budget refused its continuation or resend; its stop is published): the chain fails with it.
+export interface SettledTurn { ref?: ResultRef | undefined; at?: string | undefined; limit?: { at: string; provider: 'claude' | 'codex'; resets_at: string; kind?: 'login' } | undefined; refused?: { code: string; message: string } }
 
 export type IdleOutcome = (
   | {
@@ -435,6 +436,7 @@ export class ImplementerSession {
             throw failure;
           }
           await this.#settle(started, again.stalls > next.stalls ? { kind: 'stall', resent: true } : { kind: 'turn_limit', continued: true });
+          if (this.#settled?.refused !== undefined) throw new TurnError(this.#settled.refused.code, this.#settled.refused.message);
           this.#queue.unshift(again);
           continue;
         }

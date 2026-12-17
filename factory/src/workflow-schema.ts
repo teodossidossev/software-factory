@@ -245,11 +245,15 @@ const bindings = z.strictObject({
 // review and gate rounds without progress; implementer_max_turns (SF_MAX_TURNS);
 // implementer_turn_limit_continues (SF_TURN_LIMIT_CONTINUES, 0 turns them off); review_max_turns
 // (SF_REVIEW_MAX_TURNS); gate_token_budget, round.ts's gateBudget (tokens_per_block for every
-// started changed_lines_per_block changed lines, at least one block).
+// started changed_lines_per_block changed lines, at least one block). calibrated_budget (ADR 0006,
+// "Budget fuse"): a workflow claim freezes the workspace's calibrated thresholds per story point and
+// the job warns at the calibrated 2× and stops dispatching at 3× or the lower absolute cap; false
+// (the default, also when omitted) uses the absolute caps alone. A workspace overlay may set it.
 const limits = z.strictObject({
   iterations: positiveInt.nullable(),
   cost_usd: z.number().positive().nullable(),
   codex_tokens: positiveInt.nullable(),
+  calibrated_budget: z.boolean().default(false),
   stalled_review_rounds: positiveInt.optional(),
   stalled_gate_rounds: positiveInt.optional(),
   implementer_max_turns: positiveInt.optional(),
@@ -450,6 +454,8 @@ export const overlaySchema = z.strictObject({
   }).optional(),
   steps: z.record(id, patch).optional(),
   insert_after: z.array(z.strictObject({ after: id, step: stepSchema })).optional(),
+  // The budget fuse's switch alone (the template's limits stay the template's).
+  limits: z.strictObject({ calibrated_budget: z.boolean() }).optional(),
 });
 
 // The effective workflow (a template with its overlay and a Task's overrides merged, or a job's

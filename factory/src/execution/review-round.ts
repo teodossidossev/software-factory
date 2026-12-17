@@ -224,6 +224,14 @@ export function recordReviewRound(deps: RoundDeps, job: Job, round: PreparedRoun
   return capture(deps, job, round, { gateHeld: false, classic: classicOf(outcome), proposed: outcome.kind === 'park' ? undefined : outcome.ledger, providerLimit: limit });
 }
 
+// Captures a round one of whose reviewers the budget fuse refused before it launched
+// (src/execution/workflow-stock-launch.ts): the reviewer that ran captured from its end and its record,
+// the refused one without an end, the round's classic decision the budget stop (code), the ledger as
+// it is. Returns the paths for the decision row. Only under the lock.
+export function recordRefusedRound(deps: RoundDeps, job: Job, round: PreparedRound, code: string): Promise<string[]> {
+  return capture(deps, job, round, { gateHeld: false, classic: { kind: 'stop', code, step: null }, proposed: undefined, providerLimit: null });
+}
+
 // Captures the gate-only round the gate budget stops before its gate launches (gate_budget): the
 // gate budget_held with no attempt, the ledger as it is. Returns the stop's decision-row note: the
 // capture's path in its results (none when it could not be written).

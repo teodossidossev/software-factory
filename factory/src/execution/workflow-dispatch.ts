@@ -37,6 +37,7 @@ import { skillHeld, skillHeldRefusal } from './agent-holds.js';
 import { atGuardedStop, guardedRetryAt } from './workflow-guarded-retry.js';
 import { refuseAtHookStop } from './workflow-hook-holds.js';
 import { cancelAfterHooks } from './workflow-dispatch-hooks.js';
+import { costStopMessage } from '../workflow-budget.js';
 
 export type Engine = 'classic' | 'workflow';
 // Runs work with the job's run pinned to classic (kind) just before work's first change (Core's).
@@ -120,7 +121,7 @@ export function workflowStop(reason: StopReason, at: string, classic?: ClassicPa
     case 'unresolved_edge_cap':
       return stopOf({ code: 'workflow_unresolved_edge_cap', message: `Workflow edge ${reason.edgeId} has no resolved limit.` }, 'other');
     case 'cost_cap':
-      return stopOf({ code: 'workflow_cost_cap', message: `Workflow cost limit reached for ${reason.usage}.` }, 'other');
+      return stopOf({ code: 'workflow_cost_cap', message: costStopMessage(reason) }, 'other');
     case 'usage_incomplete':
       return stopOf({ code: 'workflow_usage_incomplete', message: `Workflow usage is incomplete for ${reason.usage}.` }, 'other');
   }

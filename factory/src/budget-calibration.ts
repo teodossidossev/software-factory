@@ -1,7 +1,9 @@
 // The budget calibration of a workspace (ADR 0006, "Budgets per point"): for each frozen story-point
 // value and provider, the measured usage of the runs that landed in the rolling landing window, its
 // median and the proposed warning (2×) and stop (3×) thresholds. Read-only: computed from the facts
-// the Goals page reads (src/goals-records.ts), never stored, never enforced.
+// the Goals page reads (src/goals-records.ts) and the runs' workflow checkpoints
+// (src/budget-calibration-records.ts), never stored here; an opted-in workflow claim freezes its
+// cohort's thresholds (src/workflow-budget.ts), which its job enforces.
 //
 // A run is one job directory, archived or finished (the caller passes only those), once per
 // workspace, ticket and created_at (the archive preferred). Its landing is its own earliest landing
@@ -18,16 +20,19 @@
 // least one known value and no gap, partial with known values and gaps, and without usable
 // measurements with no known value (a provider it did not use too). An unknown value gaps the
 // provider whose field it is; an event log that could not be read or was skipped, or one with a
-// malformed line, gaps both.
+// malformed line, gaps both. The run's checkpoint adds the arbiter's attempts that started up to the
+// landing (their usage counted once, an unknown one a gap of its provider) and its own gaps
+// (RunSupplement).
 import { type JobFacts, usdOf } from './goals-records.js';
 import { attemptsThrough, tokensOf } from './goals-usage.js';
 import { TASK_POINTS, type TaskPoints } from './jobs.js';
 import { median } from './stats-arms.js';
+import { BUDGET_MIN_SAMPLES } from './workflow-budget.js';
 
 // The rolling landing window: 90 × 24 hours up to now.
 export const BUDGET_WINDOW_MS = 90 * 24 * 60 * 60 * 1000;
-// The measured runs a cohort needs for a median.
-export const BUDGET_MIN_SAMPLES = 5;
+// The measured runs a cohort needs for a median (src/workflow-budget.ts holds it: the fuse checks it too).
+export { BUDGET_MIN_SAMPLES };
 const WARNING_FACTOR = 2;
 const STOP_FACTOR = 3;
 
@@ -94,18 +99,28 @@ function usageOf(values: ReadonlyArray<number | null>, gapped: boolean): RunUsag
   return gapped || known.length < values.length ? { kind: 'partial' } : { kind: 'measured', total: known.reduce((total, value) => total + value, 0) };
 }
 
-// A run's usage of each provider through its landing.
-function runUsage(facts: JobFacts, landing: string): Record<BudgetProvider, RunUsage> {
+// What a run's workflow checkpoint adds to its records (src/budget-calibration-records.ts): the
+// arbiter's attempts, each once, with its provider, start and usage (null: unknown), and the
+// providers the checkpoint gaps (one that could not be read or validated gaps both).
+export interface RunSupplement {
+  attempts: ReadonlyArray<{ provider: BudgetProvider; started_at: string; usage: number | null }>;
+  gaps: Readonly<Record<BudgetProvider, boolean>>;
+}
+
+// A run's usage of each provider through its landing, with its checkpoint's supplement: the
+// supplement's attempts that started up to the landing, and its gaps.
+function runUsage(facts: JobFacts, landing: string, supplement: RunSupplement | undefined): Record<BudgetProvider, RunUsage> {
   const attempts = attemptsThrough(facts.attempts.filter((attempt) => attempt.step !== 'task_check'), landing);
   const gapped = facts.events !== 'read' || facts.malformed > 0;
+  const extra = (provider: BudgetProvider): Array<number | null> => (supplement?.attempts ?? []).filter((attempt) => attempt.provider === provider && timeMs(attempt.started_at) <= timeMs(landing)).map((attempt) => attempt.usage);
   return {
-    claude: usageOf(attempts.filter((attempt) => 'usd' in attempt).map(usdOf), gapped),
-    codex: usageOf(attempts.filter((attempt) => 'codex' in attempt).map((attempt) => tokensOf(attempt.codex)), gapped),
+    claude: usageOf([...attempts.filter((attempt) => 'usd' in attempt).map(usdOf), ...extra('claude')], gapped || supplement?.gaps.claude === true),
+    codex: usageOf([...attempts.filter((attempt) => 'codex' in attempt).map((attempt) => tokensOf(attempt.codex)), ...extra('codex')], gapped || supplement?.gaps.codex === true),
   };
 }
 
 // The runs of the workspace, once per ticket and creation time: an archived copy over a current one.
-function runsOf(workspace: string, facts: readonly JobFacts[]): JobFacts[] {
+export function runsOf(workspace: string, facts: readonly JobFacts[]): JobFacts[] {
   const runs = new Map<string, JobFacts>();
   for (const one of facts) {
     if (one.workspace !== workspace) {
@@ -136,8 +151,8 @@ function rowOf(points: TaskPoints, provider: BudgetProvider, unit: BudgetCalibra
 }
 
 // The calibration of the workspace from the facts of the scanned runs (archived or finished jobs),
-// at now, with the scan's omissions.
-export function calibrateBudgets(workspace: string, facts: readonly JobFacts[], now: Date, notes: Readonly<BudgetScanNotes>): BudgetCalibration {
+// at now, with the scan's omissions and each selected run's checkpoint supplement (by its facts).
+export function calibrateBudgets(workspace: string, facts: readonly JobFacts[], now: Date, notes: Readonly<BudgetScanNotes>, supplements: ReadonlyMap<JobFacts, RunSupplement> = new Map()): BudgetCalibration {
   const end = now.getTime();
   const start = end - BUDGET_WINDOW_MS;
   const cohorts = new Map<TaskPoints, Array<Record<BudgetProvider, RunUsage>>>();
@@ -157,7 +172,7 @@ export function calibrateBudgets(workspace: string, facts: readonly JobFacts[], 
       unpointed += 1;
       continue;
     }
-    cohorts.set(run.points, [...(cohorts.get(run.points) ?? []), runUsage(run, landing)]);
+    cohorts.set(run.points, [...(cohorts.get(run.points) ?? []), runUsage(run, landing, supplements.get(run))]);
   }
   const rows = TASK_POINTS.flatMap((points) => PROVIDERS.map(({ provider, unit }) => rowOf(points, provider, unit, (cohorts.get(points) ?? []).map((usage) => usage[provider]))));
   const { truncated, unreadable, events_skipped } = notes;

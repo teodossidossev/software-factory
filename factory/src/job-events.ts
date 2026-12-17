@@ -64,6 +64,12 @@ export type EventRecord = { ts: string; iteration: number; continuation?: string
   // finding it waived (ledger IDs, gate:<iteration>:<hash> for a gate item), each waived ID's ledger
   // entry (what sf settle names) and its reason (redacted). Once per resolution.
   | { type: 'workflow_arbitration'; resolution_id: string; request_id: string; category: string; action: string; waived_ids: string[]; ledger_ids?: Record<string, string>; reason: string }
+  // The budget fuse's notes (src/execution/workflow-budget.ts), each once per run by its event ID (the
+  // run's workspace, ticket, created_at and type): the first settlement that reached the calibrated
+  // 2× warning, its provider, the measured total and the warning in the provider's unit; and a claim
+  // whose calibration failed, at iteration 0.
+  | { type: 'budget_warning'; event_id: string; provider: 'claude' | 'codex'; amount: number; unit: 'usd' | 'tokens'; warning: number }
+  | { type: 'budget_calibration_off'; event_id: string; reason: 'calibration_failed' }
   // sf serve's automatic landing (src/execution/auto-land.ts): the landing's ID, what it did and its
   // detail (one line, scrubbed). The titles: AUTO_LAND_TITLES.
   | { type: 'auto_land'; action: AutoLandAction; landing_id: string; detail: string }

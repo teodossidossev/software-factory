@@ -39,7 +39,10 @@ import { retireSay, type RunnerRequest } from '../runner.js';
 import { checkpointRedactor, positionOf, readBoundResult, WorkflowCheckpointStore } from '../workflow-checkpoint.js';
 import type { WorkflowCheckpointV1 } from '../workflow-checkpoint-schema.js';
 import { pinClassic, pinDelivery } from './workflow-pin.js';
-import { dispatchBudgetStop, evaluateCommand, evaluateSequential, type CommandKind, isCommandEdge, type WorkflowContext, type WorkflowDecision } from '../workflow-evaluator.js';
+import { BudgetRefusal, budgetOf } from '../workflow-checkpoint-budget.js';
+import type { EffectiveCaps } from '../workflow-budget.js';
+import { budgetStopNow, publishBudgetNotes, publishBudgetStop, publishBudgetWarning, refuseOverBudget, replayBudgetNotes } from './workflow-budget.js';
+import { evaluateCommand, evaluateSequential, type CommandKind, isCommandEdge, type WorkflowContext, type WorkflowDecision } from '../workflow-evaluator.js';
 import { recoverWorkflow } from '../workflow-recovery.js';
 import { readVerifiedSnapshot, type VerifiedSnapshot } from '../workflow-snapshot.js';
 import type { EffectiveWorkflow } from '../workflow.js';
@@ -105,7 +108,8 @@ async function queueHead(jobDir: string): Promise<RunnerRequest | undefined> {
 // The job's checkpoint store, its redaction the job's worktree and the factory's tokens.
 export async function checkpointStore(ports: WorkflowPorts, job: Job): Promise<WorkflowCheckpointStore> {
   const scrub = await checkpointRedactor({ worktree: job.worktree ?? '', stateDir: ports.settings.config.stateDir });
-  return new WorkflowCheckpointStore(ports.store.jobs.dir(job.workspace, job.ticket), job, scrub);
+  // The run's first budget warning appended as it is committed, its notification sent after the change (src/execution/workflow-budget.ts).
+  return new WorkflowCheckpointStore(ports.store.jobs.dir(job.workspace, job.ticket), job, scrub, (warning) => publishBudgetWarning(ports.store.jobs, job, warning, { detach: true }));
 }
 
 // The job's recovery data, validated (the file's header); invalid (workflow_recovery_invalid)
@@ -116,7 +120,7 @@ export async function validateRecovery(ports: WorkflowPorts, job: Job, firstTurn
   let checkpoint: WorkflowCheckpointV1 | undefined;
   const store = await checkpointStore(ports, job);
   try {
-    snapshot = await readVerifiedSnapshot(dir);
+    snapshot = await readVerifiedSnapshot(dir, jobEngine(job)); // the frozen engine: a fuse it requires or refuses
     checkpoint = snapshot === undefined ? undefined : await store.load();
   } catch (error) {
     if (error instanceof FactoryError) {
@@ -143,10 +147,11 @@ export function edgeCapSettings(ports: WorkflowPorts): { SF_MAX_ITERATIONS: numb
   return { SF_MAX_ITERATIONS: ports.settings.config.maxIterations, SF_GATE_MAX_ROUNDS: ports.settings.config.gateMaxRounds };
 }
 
-// The evaluator's context from the checkpoint at now.
-export function contextOf(checkpoint: WorkflowCheckpointV1, at: number): WorkflowContext {
+// The evaluator's context from the checkpoint at now, with the caps of the job's frozen fuse
+// derived by the caller from the verified snapshot (src/workflow-checkpoint-budget.ts's budgetOf, budgetIn).
+export function contextOf(checkpoint: WorkflowCheckpointV1, at: number, budget: EffectiveCaps | undefined): WorkflowContext {
   const { facts, edgeCapSettings, providerLimit } = checkpoint.context;
-  return { facts, edgeCapSettings, results: checkpoint.results, usage: checkpoint.usage, now: at, ...(providerLimit !== undefined ? { providerLimit } : {}) };
+  return { facts, edgeCapSettings, results: checkpoint.results, usage: checkpoint.usage, now: at, ...(providerLimit !== undefined ? { providerLimit } : {}), ...(budget !== undefined ? { budget } : {}) };
 }
 
 // The classic turn of a working job sent again, as Resume sends it: session resume, "Continue where
@@ -279,6 +284,8 @@ export class WorkflowRecovery implements WorkflowSide {
     return this.#ports.locks.locked(async () => {
       const job = await this.#workflowJob();
       if (job === undefined || !PICKUP_STATES.includes(job.state)) {
+        // A held job's missing budget notes (a decision stop's arbiter settlement), replayed all the same.
+        await (job === undefined ? undefined : replayBudgetNotes(this.#ports, job));
         return;
       }
       let recovery: Recovery;
@@ -291,6 +298,7 @@ export class WorkflowRecovery implements WorkflowSide {
         }
         throw error;
       }
+      await publishBudgetNotes(this.#ports.store.jobs, job, recovery.snapshot, recovery.checkpoint); // a note the log lacks, replayed
       if (recovery.checkpoint === undefined) {
         return;
       }
@@ -307,6 +315,11 @@ export class WorkflowRecovery implements WorkflowSide {
       try {
         await this.#replay(job, recovery);
       } catch (error) {
+        if (error instanceof BudgetRefusal) {
+          // An attempt the final admission refused (a settlement raced the replay): the budget stop, published as a decision's.
+          await publishBudgetStop(this.#ports, job, error);
+          return;
+        }
         // A replay that fails stops the job with its own reason; the runner goes on answering.
         const failure = error instanceof FactoryError ? { code: error.code, message: error.message } : { code: 'workflow_recovery_failed', message: `Workflow recovery failed: ${(error as Error).message}`.slice(0, 1000) };
         console.error(error);
@@ -358,7 +371,7 @@ export class WorkflowRecovery implements WorkflowSide {
       const begun = await recovery.store.beginAttempt(positionOf(outcome.checkpoint), at, usageKeysOf(workflow, outcome.stepId));
       const node = place(workflow.flow).find((placed) => placed.node.id === outcome.stepId)?.node;
       if (node !== undefined && isGroup(node) && node.kind === 'parallel') {
-        await recovery.store.beginJoin(planParallel(workflow, { ...positionOf(begun), attempt: begun.position.attempt! }, contextOf(begun, now)), at, (childId) => usageKeysOf(workflow, childId));
+        await recovery.store.beginJoin(planParallel(workflow, { ...positionOf(begun), attempt: begun.position.attempt! }, contextOf(begun, now, budgetOf(recovery.snapshot))), at, (childId) => usageKeysOf(workflow, childId));
       }
       if (!manualReset) {
         await this.#replay(job, { ...recovery, checkpoint: await recovery.store.load() }, false);
@@ -446,18 +459,23 @@ export class WorkflowRecovery implements WorkflowSide {
       const root = { stepId: workflow.flow.id, attempt: null, iterations: 0, edgeUses: {} };
       const store = recovery.store;
       let checkpoint = await store.initialize(root, { facts: {}, results: {}, usage, now: at, edgeCapSettings: edgeCapSettings(this.#ports) });
-      const entry = evaluateSequential(workflow, positionOf(checkpoint), undefined, contextOf(checkpoint, at));
+      const entry = evaluateSequential(workflow, positionOf(checkpoint), undefined, contextOf(checkpoint, at, budgetOf(recovery.snapshot)));
       checkpoint = await decide(store, 'entry:start', entry);
       if (entry.kind === 'advance' && entry.to !== null) {
-        await store.beginAttempt(positionOf(checkpoint), new Date(at).toISOString(), usageKeysOf(workflow, entry.to));
+        const begun = (await store.beginAttempt(positionOf(checkpoint), new Date(at).toISOString(), usageKeysOf(workflow, entry.to))).position.attempt!;
+        // Its first turn's launch admitted (admitted_at), as a stock launch's: a turn that ran but left
+        // no record is then a missing session of unknown cost (src/execution/workflow-sessions.ts).
+        await store.amend((next) => (next.attempts[begun]!.admitted_at = new Date(at).toISOString(), true));
       }
     });
   }
 
   // Send while the data is invalid refuses (workflow_recovery_invalid), after a pending decision's.
+  // Send past the frozen budget refuses too (a cost stop is Stop-only: src/execution/workflow-budget.ts's refuseOverBudget).
   checkSend(job: Job): Promise<void> {
     return lockedJob(this.#ports.locks, { workspace: job.workspace, ticket: job.ticket }, async () => {
-      await validateRecovery(this.#ports, job);
+      const recovery = await validateRecovery(this.#ports, job);
+      await refuseOverBudget(this.#store.jobs, job, recovery.snapshot, recovery.checkpoint);
     });
   }
 
@@ -475,7 +493,8 @@ export class WorkflowRecovery implements WorkflowSide {
         }
         throw error;
       }
-      const stop = recovery.checkpoint === undefined ? undefined : dispatchBudgetStop(recovery.snapshot.payload.workflow, recovery.checkpoint.usage);
+      // The totals with what a parked attempt measured before it parked (its turn, its pass), unknown ones incomplete.
+      const stop = await budgetStopNow(this.#store.jobs, job, recovery.snapshot, recovery.checkpoint);
       const published = stop === undefined ? undefined : workflowStop(stop, recovery.checkpoint!.position.stepId);
       if (published?.kind === 'stop') {
         throw new FactoryError('invalid_state', published.error.message);
@@ -518,9 +537,11 @@ export class WorkflowRecovery implements WorkflowSide {
       await (request.kind === 'say' ? checkLastReviewSend(this.#store.jobs, current, request.message) : undefined);
       await this.#checkUnavailableAccept(current, kind);
       const floor = floorRetryAsked(current, kind, declared && checkpoint !== undefined);
+      // A classic handler past the frozen budget would launch more work: refused, the cost stop Stop-only (refuseOverBudget).
+      const fallback = async (): Promise<{ kind: 'fallback' }> => (await refuseOverBudget(this.#store.jobs, current, snapshot, checkpoint), { kind: 'fallback' } as const);
       if (!declared || checkpoint === undefined) {
         // The classic handler of a command the workflow does not declare: the dispatch runs it with the run's pin (command) recorded at its first change (Core.pinOnFirstChange).
-        return { kind: 'fallback' } as const;
+        return fallback();
       }
       const stop = originalStop(current, checkpoint);
       const open = await openContinuation(this.#ports, current, checkpoint, kind, stop, requestId);
@@ -536,11 +557,11 @@ export class WorkflowRecovery implements WorkflowSide {
         await this.stopInvalidRecovery(current);
         throw invalid();
       }
-      const context = contextOf(checkpoint, Date.now());
+      const context = contextOf(checkpoint, Date.now(), budgetOf(snapshot));
       const facts = snapshot.payload.template_id === 'classic' ? commandFacts(checkpoint, workflow, stop?.code) : {};
       const evaluated = floor ? await floorRetry(this.#store.jobs, current, snapshot.payload, checkpoint, this.#ports.settings, { ...context, facts: { ...context.facts, ...facts } }, (stepId) => stepHandler(workflow, stepId)) : evaluateCommand(workflow, position, kind, { ...context, facts: { ...context.facts, ...facts } });
       if (evaluated.kind !== 'decision') {
-        return { kind: 'fallback' } as const;
+        return fallback();
       }
       const id = `command:${kind}:${position.attempt ?? 'none'}`;
       const stock = evaluated.decision.kind === 'needs_human' ? undefined : stockEdge(snapshot.payload, evaluated.decision);
@@ -558,7 +579,7 @@ export class WorkflowRecovery implements WorkflowSide {
         const input = kind === 'say' ? await ownedRequest(dir, requestId) : undefined;
         if (kind === 'say' && input === undefined) {
           // A message that is not a held queued request (none to deliver once): the classic Say, pinned.
-          return { kind: 'fallback' } as const;
+          return fallback();
         }
         // Its journal (src/execution/continuation-journal.ts) with the inputs known now: a Say's request.
         const intent = { iteration: current.iteration, effects: input === undefined ? [] : [{ kind: 'say' as const, selector: input.request_id, input_sha256: input.sha256, done: false }] };
@@ -712,13 +733,10 @@ export class WorkflowRecovery implements WorkflowSide {
         }
         throw error;
       }
-      const stop = recovery.checkpoint === undefined ? undefined : dispatchBudgetStop(recovery.snapshot.payload.workflow, recovery.checkpoint.usage);
+      const stop = await budgetStopNow(this.#store.jobs, current, recovery.snapshot, recovery.checkpoint); // with the parked attempts' pending charges
       if (stop !== undefined) {
-        const published = workflowStop(stop, recovery.checkpoint!.position.stepId);
-        if (published.kind === 'stop') {
-          // from: waiting_limit (the guard above)
-          await this.#store.transition(current, 'needs_human', 'limit_reset', published.error);
-        }
+        // The wake denied: the durable budget stop, published as a decision's (Stop-only cap_reached when bound), from: waiting_limit (the guard above).
+        await publishBudgetStop(this.#ports, current, new BudgetRefusal(stop), undefined, { state: 'waiting_limit', action: 'limit_reset' });
         return 'failed';
       }
       return 'resume';

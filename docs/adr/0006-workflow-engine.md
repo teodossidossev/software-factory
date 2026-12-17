@@ -181,6 +181,16 @@ On 2026-12-12, the user approved the Part 3 and Parts 4–5 splits and their rec
 - Sparse cohorts and failed or missing calibration fall back to absolute caps and allow the claim, with one Stream warning for failed or missing calibration (coordinator default).
 - At 2×, Stream warns once per run with a best-effort notice under workspace settings (coordinator default).
 
+### Budget fuse (Part 3 budget fuse)
+
+- Opted-in jobs freeze thresholds at claim, warn at 2× and block new dispatch at 3×, or sooner at a lower absolute cap (coordinator default, 2026-12-15).
+- Per provider, the absolute cap wins a tie with the calibrated stop (coordinator default, 2026-12-15).
+- Sparse or unusable cohorts and unpointed claims fall back to absolute caps silently (coordinator default, 2026-12-15).
+- Failed or absent calibration permits the claim under absolute caps, with one Stream note (coordinator default, 2026-12-15).
+- The 2× warning comes once per run, with a best-effort notification under the workspace's notification settings: title "Budget warning", priority `default`, the workspace and ticket on the first line of the body and the note on the next (coordinator default, 2026-12-15).
+- Only the user may raise hard caps, through a later ticket. The fuse keeps the quality floor and the user's recorded Accept over a proved failure as they are.
+- SF-381 owns the switches: a workspace turns the fuse on only after satisfactory workspace canaries and the user's explicit approval. A recorded rollback routes new claims to classic at once; active workflow jobs can finish there, or be reset and restarted on classic. The product frontend follows the factory in `propose`, enabling features individually.
+
 ### Skills and pinned sources
 
 - The schema-checked registry starts with installed skills and pstack from `https://github.com/cursor/plugins`, commit `c6a1d764ee9eb0308ee099e17c04e566c76128b9`, directory `harness/pstack/claude-code/skills`, with no global install.

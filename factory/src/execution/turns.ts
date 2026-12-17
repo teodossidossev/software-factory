@@ -48,6 +48,7 @@ import { planSay, recordBatchSettles, recordSay } from '../user-actions.js';
 import { applyRecoveryFix, checkRecoveryFix, type LandingRecovery } from './auto-land-recovery.js';
 import { atHeldStep, heldPreparation, holdOf, publishHold, rerunHeldRound } from './agent-holds.js';
 import { atGuardedStop } from './workflow-guarded-decisions.js';
+import { settledBeforeStop } from './workflow-budget.js';
 
 type Success = Extract<IdleOutcome, { ok: true }>;
 
@@ -216,6 +217,10 @@ export class TurnsPart {
         return;
       }
       if (!outcome.ok) {
+        // A workflow run's finished sessions settled first (their warning published); past the cap its budget stop is the stop.
+        if (await settledBeforeStop(this.#holdPorts(), job)) {
+          return;
+        }
         // from: working (#idle: preparing_mr went to mrIdle)
         await this.#store.transition(job, 'needs_human', 'publish', { code: outcome.code, message: outcome.message }, undefined, note);
         return;

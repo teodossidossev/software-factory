@@ -1203,3 +1203,26 @@ test('linked bugs never move to a later run: with the first run beyond the scan,
   const full = await new Goals(env.state, jobs, { now: () => new Date('2026-12-10T00:00:00Z') }).compute({ workspace: null });
   assert.deepEqual(full.weeks.find((entry) => entry.week === '2026-09-28')!.recorded_linked_bugs, { known: 0, merge_time_known: 1, link_gaps: 0, maturity: 'mature' });
 });
+
+test('the shared scan (src/budget-calibration-records.ts): at a fixed clock the weekly output, the overview, the engines, the coverage and the notes stay the same whatever a run\'s checkpoint holds; only the calibration reads it', async () => {
+  const env = await newEnv('goals-scan-parity');
+  const jobs = new JobStore(env.state);
+  // Two landed runs a week apart, one still running (never scanned), one unreadable directory.
+  await makeJob(jobs, 'app', 'P-1', job('app', 'P-1', { points: 3 }), [1.5]);
+  await event(jobs, 'app', 'P-1', on('2026-11-04'), onTarget);
+  await makeJob(jobs, 'app', 'P-2', job('app', 'P-2', { points: 3, created_at: on('2026-11-08', '09:00') }), [2]);
+  await event(jobs, 'app', 'P-2', on('2026-11-10'), onTarget);
+  await makeJob(jobs, 'app', 'P-3', job('app', 'P-3', { state: 'working' }), [1]);
+  await mkdir(join(jobs.root, 'app', 'P-4'), { recursive: true });
+  const compute = (): Promise<GoalsPayload> => new Goals(env.state, jobs, { now: () => NOW }).compute({ workspace: 'app' });
+  const { generated_at: _at, budget_calibration: before, ...plain } = await compute();
+  assert.deepEqual([plain.coverage.completed, plain.notes], [2, { truncated: 0, unreadable: 1, events_skipped: 0 }]);
+  // A checkpoint that cannot be verified beside P-1: the calibration counts it, nothing else does.
+  await writeFile(join(jobs.dir('app', 'P-1'), 'workflow.checkpoint.json'), '{}');
+  const { generated_at: _again, budget_calibration: after, ...same } = await compute();
+  assert.deepEqual(same, plain);
+  assert.deepEqual([before!.coverage.unreadable, after!.coverage.unreadable], [1, 2]);
+  // The scan limit truncates the newest-first runs the same way for both.
+  const limited = await new Goals(env.state, jobs, { now: () => NOW, maxJobs: 1 }).compute({ workspace: 'app' });
+  assert.deepEqual([limited.notes.truncated, limited.budget_calibration!.coverage.truncated, limited.coverage.completed], [2, 2, 1]);
+});

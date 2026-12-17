@@ -54,6 +54,7 @@ import type { EffectiveWorkflow } from '../workflow.js';
 import { builtinStop, runLiveBuiltin } from './workflow-builtin-guards.js';
 import { stepHandler, usageKeysOf } from './workflow-dispatch-adapters.js';
 import { contextOf, validateRecovery, type WorkflowPorts } from './workflow-dispatch-recovery.js';
+import type { EffectiveCaps } from '../workflow-budget.js';
 import { DECISION_REQUESTED } from './workflow-decisions.js';
 
 // The native stop a triage request replaces, and the handlers it offers.
@@ -201,8 +202,9 @@ export interface TriageSettlement {
 
 // An answer's settlement (the file's header), from the triage's active attempt at the request's
 // origin; refused (invalid_state) when the cursor moved or the evaluator does not take the answer's
-// route, and (invalid_content) for a selection whose Fix is over a user's message.
-export function triageSettlement(workflow: EffectiveWorkflow, checkpoint: WorkflowCheckpointV1, request: WorkflowDecisionRequestV1, handler: string, payload: DecisionPayload, review: VerifiedReview): TriageSettlement {
+// route, and (invalid_content) for a selection whose Fix is over a user's message. budget: the run's
+// frozen caps (src/workflow-checkpoint-budget.ts's budgetOf), which the evaluator's cost stops read.
+export function triageSettlement(workflow: EffectiveWorkflow, checkpoint: WorkflowCheckpointV1, request: WorkflowDecisionRequestV1, handler: string, payload: DecisionPayload, review: VerifiedReview, budget?: EffectiveCaps): TriageSettlement {
   const position = positionOf(checkpoint);
   const attempt = position.attempt;
   if (position.stepId !== request.origin.step_id || attempt === null || attempt !== request.origin.attempt || checkpoint.attempts[attempt]?.disposition !== 'active') {
@@ -219,7 +221,7 @@ export function triageSettlement(workflow: EffectiveWorkflow, checkpoint: Workfl
     findings: chosen.map((each) => ({ severity: 'major', path: each.path, line: each.line, text: each.text, source: 'last_review' })),
   };
   const facts = { fix_due: select, last_review_triage_due: false };
-  const context = contextOf(checkpoint, Date.now());
+  const context = contextOf(checkpoint, Date.now(), budget);
   const decision = evaluateSequential(workflow, position, result, { ...context, facts: { ...context.facts, ...facts } });
   const routed = decision.kind === 'needs_human' || decision.kind === 'wait' ? undefined : decision.to === null ? 'end' : stepHandler(workflow, decision.to);
   if (select ? decision.kind !== 'back' || routed !== 'fix' : routed !== 'commit') {
@@ -235,7 +237,7 @@ export function triageSettlement(workflow: EffectiveWorkflow, checkpoint: Workfl
 // An answer's settlement checked before anything is recorded (resolveDecision's): a dismissal only
 // the user's (decision_authority_required for the arbiter), the request still proved (invalid_state),
 // then triageSettlement's own checks.
-export async function settleTriageAnswer(ports: WorkflowPorts, job: Job, workflow: EffectiveWorkflow, checkpoint: WorkflowCheckpointV1, request: WorkflowDecisionRequestV1, handler: string, payload: DecisionPayload, actor: string): Promise<TriageSettlement> {
+export async function settleTriageAnswer(ports: WorkflowPorts, job: Job, workflow: EffectiveWorkflow, checkpoint: WorkflowCheckpointV1, request: WorkflowDecisionRequestV1, handler: string, payload: DecisionPayload, actor: string, budget?: EffectiveCaps): Promise<TriageSettlement> {
   if (handler === 'dismiss_comments' && actor !== 'user') {
     throw new FactoryError('decision_authority_required', 'Only the user dismisses the last review\'s comments.');
   }
@@ -243,7 +245,7 @@ export async function settleTriageAnswer(ports: WorkflowPorts, job: Job, workflo
   if (review === undefined) {
     throw new FactoryError('invalid_state', 'The evidence the decision request was made on has changed.');
   }
-  return triageSettlement(workflow, checkpoint, request, handler, payload, review);
+  return triageSettlement(workflow, checkpoint, request, handler, payload, review, budget);
 }
 
 // What carries a triage's answer out beside the workflow's ports: a selection's Fix (TurnsPart.fix

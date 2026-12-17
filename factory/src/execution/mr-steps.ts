@@ -57,6 +57,8 @@ import { builtinStop, runLiveBuiltin } from './workflow-builtin-guards.js';
 import { builtinRefusalStop } from './workflow-guarded-decisions.js';
 import type { WorkflowPorts } from './workflow-dispatch-recovery.js';
 import { pinClassic } from './workflow-dispatch-recovery.js';
+import { admittedLaunch, launchOrStop } from './workflow-stock-launch.js'; // the budget admission of the command checks and the MR text turn
+import { settledBeforeStop } from './workflow-budget.js';
 import { checkPushOids, readyStep } from './workflow-dispatch-adapters.js';
 
 // The Merge request screen: the needs_human codes of a push that failed or was refused,
@@ -121,7 +123,7 @@ export class MrPart {
     this.#hostReads = new MrHostReads({ store, locks, settings, forge: (job) => this.#forge(job), event: (job, action) => this.#mrEvent(job, action) });
     this.#tests = new TestStep({ store, locks, sessions, runner, settings, stop, fix: (current, content, options, note) => this.#peers.turns.fix(current, content, options, note) });
     this.#e2e = new E2eStep({ store, locks, sessions, runner, settings, stop, fix: (current, content, options, note) => this.#peers.turns.fix(current, content, options, note) });
-    this.#mrText = new MrTextStep({ store, sessions, settings, session: (job, workspace) => this.#peers.turns.session(job, workspace) });
+    this.#mrText = new MrTextStep({ store, sessions, settings, session: (job, workspace) => this.#peers.turns.session(job, workspace), admit: (job) => admittedLaunch({ store, locks, settings }, job, 'mr_text') });
     this.#screens = new DashboardScreenshotsStep({ store, locks, sessions, runner, settings, stop });
     this.#visual = new VisualStep({ store, locks, sessions, runner, settings, stop });
   }
@@ -190,8 +192,8 @@ export class MrPart {
       if (draft.kind === 'rewrite') {
         return;
       }
-      if (draft.kind !== 'valid') {
-        await needsHuman(draft.kind === 'invalid' ? draft.code : 'guard_hit', draft.message);
+      if (draft.kind !== 'valid') { // a workflow run's finished drafts settled first (settledBeforeStop): past the cap its budget stop is the stop
+        await ((await settledBeforeStop(this.#workflowPorts(), job)) ? undefined : needsHuman(draft.kind === 'invalid' ? draft.code : 'guard_hit', draft.message));
         return;
       }
       const { factoryText, userText, saved, usersOwn } = draft;
@@ -597,7 +599,7 @@ export class MrPart {
     // A workflow Retry's check runs again, fresh (the gate's fresh: its record not taken as settled, no earlier pass taken over).
     // In a continuation's journal the launch mr_prep, bound to its destination or this attempt and a Retry's check.
     await journaledLaunch(next, 'mr_prep', attempt, gated?.fresh ?? null, () => continueCommandChecks(this.#tests, this.#e2e, next, workspace, commands, {
-      attempts, passed: (job, at) => this.#screens.continue(job, at, false, (shown, from) => this.#mrText.launch(shown, from, turn)), ...(gated?.fresh !== undefined ? { retried: gated.fresh } : {}),
+      attempts, passed: (job, at) => this.#screens.continue(job, at, false, (shown, from) => launchOrStop({ store: this.#store, locks: this.#locks, settings: this.#settings }, shown, 'mr_text', () => this.#mrText.launch(shown, from, turn))), ...(gated?.fresh !== undefined ? { retried: gated.fresh } : {}), admit: (shown, handler) => admittedLaunch({ store: this.#store, locks: this.#locks, settings: this.#settings }, shown, handler), // admit: each command launch's budget admission
       // The quality floor's Retry runs its tests on the job's worktree, never on the merge with the target.
       ...(gated?.onWorktree === true ? { onWorktree: true } : {}),
     }));
@@ -628,7 +630,7 @@ export class MrPart {
     }
     const reuse = captureSince === undefined || (await capturedSince(this.#store.jobs, job, workspace, captureSince));
     await continueCommandChecks(this.#tests, this.#e2e, job, workspace, workspace, {
-      attempts: job.mr_attempts, passed: (current, at) => this.#screens.continue(current, at, reuse, (shown, from) => this.#mrText.launch(shown, from, turn)), ...(retried !== undefined ? { retried } : {}),
+      attempts: job.mr_attempts, passed: (current, at) => this.#screens.continue(current, at, reuse, (shown, from) => launchOrStop({ store: this.#store, locks: this.#locks, settings: this.#settings }, shown, 'mr_text', () => this.#mrText.launch(shown, from, turn))), ...(retried !== undefined ? { retried } : {}), admit: (shown, handler) => admittedLaunch({ store: this.#store, locks: this.#locks, settings: this.#settings }, shown, handler),
     });
   }
 

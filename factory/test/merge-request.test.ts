@@ -1089,7 +1089,7 @@ test('sf mr status by branch: a merge between the list and the status is recorde
 
 // The MR text step in-process: a session that records what it is sent, the job's worktree as the
 // draft's place, the job store as the results' place.
-async function mrTextWorld(name: string): Promise<{ env: Env; jobs: JobStore; step: MrTextStep; live: Live; sent: string[]; job: Job; draft: (text: string | undefined) => Promise<void> }> {
+async function mrTextWorld(name: string, admit?: MrTextStepPorts['admit']): Promise<{ env: Env; jobs: JobStore; step: MrTextStep; live: Live; sent: string[]; job: Job; draft: (text: string | undefined) => Promise<void> }> {
   const env = await newEnv(name);
   const jobs = new JobStore(env.state);
   const cwd = join(env.state, 'worktree');
@@ -1106,13 +1106,24 @@ async function mrTextWorld(name: string): Promise<{ env: Env; jobs: JobStore; st
   const live: Live = { workspace, session, cwd };
   // The prompts quote the Handbook's Git rules and MR template: the real one.
   const handbook = (await loadHandbook(fileURLToPath(new URL('../../HANDBOOK.md', import.meta.url)))).text;
-  const ports = { store: { jobs }, sessions: { live: new Map([['app/T-1', live]]) }, settings: { handbook }, session: () => session } as unknown as MrTextStepPorts;
+  const ports = { store: { jobs }, sessions: { live: new Map([['app/T-1', live]]) }, settings: { handbook }, session: () => session, ...(admit === undefined ? {} : { admit }) } as unknown as MrTextStepPorts;
   const draft = async (text: string | undefined): Promise<void> => {
     const path = join(cwd, '.software-factory', 'T-1.mr.md');
     await (text === undefined ? rm(path, { force: true }) : writeFile(path, text));
   };
   return { env, jobs, step: new MrTextStep(ports), live, sent, job, draft };
 }
+
+test('budget fuse: a guard rewrite the workflow budget refuses (its first draft reached the cap) sends no new MR text turn; the draft is settled once and the job keeps the rewrite\'s count', async () => {
+  const admitted: Job[] = [];
+  const { jobs, step, live, sent, job, draft } = await mrTextWorld('mr-text-budget', async (current) => (admitted.push(current), false));
+  const terms: GuardTerm[] = [{ kind: 'name', text: 'Secretco', label: 'a workspace name', pattern: /Secretco/g }];
+  await step.launch(job, live.workspace, { targetRef: 'origin/main', targetCommit: 'a'.repeat(40), attempt: 1, previousError: undefined });
+  await draft(mrText(TITLE).replace('Changes the README.', 'Changes the README for Secretco.'));
+  assert.equal((await step.validate(job, live, terms, false)).kind, 'rewrite');
+  assert.deepEqual([sent.length, step.pending(job), admitted.map((each) => each.mr_attempts)], [1, false, [2]]);
+  assert.deepEqual(await deliveryRows(jobs), [['mr_text', 1, 'fail', 'guard refused']]);
+});
 
 test('SF-378 the MR text step: each send one mr_text result, settled once before the resend or the commit: a valid draft passes, an invalid one fails, a guard hit fails and resends until the last turn refuses for the user; the user\'s saved text is chosen; a cancellation is a human stop once; a recreated job gets nothing and nothing is logged', async () => {
   const { jobs, step, live, sent, job, draft } = await mrTextWorld('mr-text-step');

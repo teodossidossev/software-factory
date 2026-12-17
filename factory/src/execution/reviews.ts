@@ -35,9 +35,14 @@ import { requestHold } from './workflow-decisions.js';
 import type { WorkflowPorts } from './workflow-dispatch-recovery.js';
 import { publishHold, roundHold } from './agent-holds.js';
 import { type AgentHold, type AgentLauncherOption, agentLaunchFor } from './workflow-agent-launch.js';
+import { stockLaunch } from './workflow-stock-launch.js';
+import { publishBudgetStop, publishRefusedRound, settleDetached, settleParkedRound } from './workflow-budget.js';
+import { BudgetRefusal } from '../workflow-checkpoint-budget.js';
 import { runSimplifyAttempt } from './simplify-step.js';
 // A reviewer's end in a round, or its guarded launch's hold.
-type HeldEnd = SessionEnd & { hold?: AgentHold };
+// refused: its launch the budget's final admission refused (workflow-stock-launch.ts): the round publishes that stop.
+type HeldEnd = SessionEnd & { hold?: AgentHold; refused?: BudgetRefusal };
+const LAUNCH_HANDLER = { review: 'claude_review', gate: 'codex_gate', simplify: 'simplify' } as const;
 import { fixReopened, reopensArbiterRisk } from './workflow-arbiter.js';
 import { codesWith, codesWithAction, settleCodes, withoutDropped } from '../stops.js';
 import { mayTouch, parseFrontMatter, readTask, TASK_DIR } from '../task-file.js';
@@ -207,8 +212,9 @@ export class ReviewsPart {
       if (read !== undefined && read.created_at === job.created_at && read.state === 'awaiting_review' && read.iteration === job.iteration) {
         // A reviewer's hold ends the round before its outcome: no Fix of its sibling's findings, no credit (agent-holds.ts).
         const hold = roundHold({ claude, gate });
+        const refused = claude?.refused ?? gate?.refused; // a launch the budget refused: the sibling that ran settled first, then its stop, published once
         await this.applying(read, async () => void (hold !== undefined ? await publishHold(this.#holdPorts, read, { ok: false, hold }, { action: 'verdict' })
-          : await this.#applyRound(read, place, { claude, gate }, limit)));
+          : refused !== undefined ? await publishRefusedRound(this.#holdPorts, this.#roundDeps, read, place, { claude, gate }, limit, refused) : await this.#applyRound(read, place, { claude, gate }, limit)));
       }
     });
   }
@@ -226,6 +232,7 @@ export class ReviewsPart {
     await writeDropped(this.#store.jobs, job, round, outcome);
     const iterationResults = [round.stored && 'review.json', round.storedGate && 'gate.json'].filter((name): name is string => typeof name === 'string');
     if (outcome.kind === 'park') {
+      if (await settleParkedRound(this.#holdPorts, job, ends)) return; // admitted reviewers settled first; a failed after hook stops instead
       await this.#peers.control.park(job, outcome.step, outcome.limit, { evidence: async (resolved) => ({ results: await recordReviewRound(this.#roundDeps, job, round, outcome, resolved), iterationResults }) });
       return;
     }
@@ -473,7 +480,7 @@ export class ReviewsPart {
   get #holdPorts(): WorkflowPorts {
     return { store: this.#store, locks: this.#locks, settings: this.#settings };
   }
-  #launch = (role: 'review' | 'gate' | 'simplify'): ((job: Job) => Promise<AgentLauncherOption>) => (job) => agentLaunchFor(this.#holdPorts, job, role);
+  #launch = (role: 'review' | 'gate' | 'simplify'): ((job: Job) => Promise<AgentLauncherOption>) => (job) => stockLaunch(this.#holdPorts, job, LAUNCH_HANDLER[role], () => agentLaunchFor(this.#holdPorts, job, role)); // the budget's final admission first
 
   // The Task file of the job's reviews (readReviewTask): the factory's copy, never the
   // worktree's. A job with no copy of it fails the round.
@@ -526,6 +533,7 @@ export class ReviewsPart {
         onMessage: (message) => this.#sessions.appendLive(job, 'review_message', redactor.reviewMessage(message)), ...(await this.#launch('review')(job)),
       });
     } catch (error) {
+      if (error instanceof BudgetRefusal) return this.#sessions.afterSession(job).then(() => ({ refused: error })); // nothing started: no record, no event, no credit
       const at = now();
       stop = refusalCode(error);
       outcome = { ok: false, message: `The review could not start: ${(error as Error).message}`.slice(0, 1000), startedAt: at, endedAt: at };
@@ -724,6 +732,7 @@ export class ReviewsPart {
         onEvent: (event) => this.#sessions.appendLive(job, 'gate_event', redactor.codexEvent(event)), onRestart: (restart) => this.#store.jobs.appendEvent(name, ticket, { ts: now(), iteration, type: 'sandbox_restarted', ...restart }), ...(await this.#launch('gate')(job)),
       });
     } catch (error) {
+      if (error instanceof BudgetRefusal) return this.#sessions.afterSession(job).then(() => ({ refused: error })); // nothing started: no gate.json, no tokens
       const at = now();
       outcome = { ok: false, message: `The gate could not start: ${(error as Error).message}`.slice(0, 1000), tokens: noTokens(), startedAt: at, endedAt: at };
     }
@@ -842,9 +851,14 @@ export class ReviewsPart {
   // the review's; a failure message is redacted before it is recorded.
   async #runSimplifyPass(job: Job, running: RunningReview, sensitive: string[]): Promise<void> {
     const deps = { settings: this.#settings, store: this.#store, sessions: this.#sessions, redactor: (of: Job) => this.#redactor(of), imageRefs: (of: Job, task: string) => this.imageRefs(of, task),
-      pathDenials: (of: Job, worktree: string, tmp: string) => this.#pathDenials(of, worktree, tmp), launch: this.#launch('simplify') };
+      pathDenials: (of: Job, worktree: string, tmp: string) => this.#pathDenials(of, worktree, tmp), launch: (of: Job) => this.#launch('simplify')(of).catch((error: unknown) => Promise.reject(error instanceof BudgetRefusal ? (refused = error) : error)) };
+    let refused: BudgetRefusal | undefined; // the budget's final admission refused the pass: its stop instead of the pass's end
     const { outcome, limit, stop } = await runSimplifyAttempt(deps, job, running);
-    await this.#locks.locked(() => this.#simplifyEnded(job, running, sensitive, outcome, limit, stop));
+    await this.#locks.locked(async () => {
+      if (refused === undefined) return this.#simplifyEnded(job, running, sensitive, outcome, limit, stop);
+      this.#sessions.reviews.delete(`${job.workspace}/${job.ticket}`);
+      await publishBudgetStop(this.#holdPorts, job, refused);
+    });
   }
 
   // The end of the pass. A cancelled one leaves no trace; any other records its attempt's unified result first. One the job moved on from leaves only that and its
@@ -871,6 +885,7 @@ export class ReviewsPart {
     const guarded = outcome.ok ? guardSuggestions(outcome.output.suggestions, await this.#store.jobs.readLedger(workspace, ticket)) : undefined;
     const published = await recordSimplify(this.#store.jobs, job, iteration, outcome, guarded?.kept, this.#settings.config);
     if (current && limit !== undefined) {
+      await settleDetached(this.#holdPorts, job, 'simplify', published?.id, outcome.startedAt); // a workflow run's totals hold the pass before the park
       await this.#peers.control.park(job, 'simplify', limit);
       return;
     }

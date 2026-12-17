@@ -24,12 +24,16 @@
 // Usage is settled once per attempt, when it ends (interrupted or completed): each reading added
 // to its provider's total (Claude in SDK USD, Codex in input plus output tokens), and an expected
 // provider without a reading leaves its total incomplete. A provider no attempt used stays at zero,
-// complete.
+// complete. The change that reaches the frozen fuse's warning first commits the run's budget_warning,
+// and a new attempt (beginAttempt, beginJoin, replaceChild) passes the final budget admission, both
+// in the same serialized change (src/workflow-checkpoint-budget.ts).
 import { resolve, join } from 'node:path';
 import { writeFileAtomic } from './atomic.js';
 import { FactoryError } from './errors.js';
-import type { Job } from './jobs.js';
+import { type Job, now } from './jobs.js';
 import { liveOwner } from './pid-lock.js';
+import { admitBudget, commitBudgetWarning, settleUsage } from './workflow-checkpoint-budget.js';
+import type { BudgetWarning } from './workflow-budget.js';
 import { Redactor } from './redact.js';
 import { canonicalResultPath } from './review-result-store.js';
 import { safeText, type Scrub } from './review-results.js';
@@ -41,8 +45,8 @@ import type { ProviderLimit, WorkflowContext, WorkflowDecision, WorkflowPosition
 import { consumeResolution, type ResolutionInput, resolveRequest, stageRequest, type WorkflowDecisionRequestV1, type WorkflowDecisionResolution } from './workflow-decision-records.js';
 import type { ParallelPlan } from './workflow-parallel.js';
 import {
-  type AcceptRecord, activeAttempt, activeAttempts, activeJoin, applyAccept, type AttemptRecord, type BoundResultRef, CHECKPOINT_FILE, type ContinuationRecord, type EffectIntent, effectKey, type EffectProof, type EffectReceipt, effectRecordOf,
-  existing, freshAttempt, joinFits, nodeIds, parseCheckpoint, parseDecision, planFits, PROVIDERS, receiptMatches, requireSettled, safeArtifactPath, type SessionReference, type Superseded, type Usage, type UsageKey, withdrawContinuation,
+  type AcceptRecord, activeAttempt, activeAttempts, activeJoin, applyAccept, type BoundResultRef, CHECKPOINT_FILE, type ContinuationRecord, type EffectIntent, effectKey, type EffectProof, type EffectReceipt, effectRecordOf,
+  existing, freshAttempt, joinFits, nodeIds, parseCheckpoint, parseDecision, planFits, receiptMatches, requireSettled, safeArtifactPath, type SessionReference, type Superseded, type Usage, type UsageKey, withdrawContinuation,
   type WorkflowCheckpointV1,
 } from './workflow-checkpoint-schema.js';
 import { appendEffect, type JournalEffect, type JournalKind, markEffect, stagedForm } from './workflow-continuation-journal.js';
@@ -87,8 +91,6 @@ async function serialized<T>(key: string, work: () => Promise<T>): Promise<T> {
   }
 }
 
-const USAGE_TOTAL = { claude: 'claude_usd', codex: 'codex_tokens' } as const satisfies Record<UsageKey, keyof WorkflowContext['usage']>;
-
 const conflict = (): FactoryError => new FactoryError('checkpoint_conflict', 'The checkpoint has changed.');
 const mismatch = (): FactoryError => stateError('checkpoint', 'mismatch');
 const malformed = (): FactoryError => stateError('checkpoint', 'malformed');
@@ -102,22 +104,9 @@ export function samePosition(a: WorkflowPosition, b: WorkflowPosition): boolean 
 // The checkpoint's position as the evaluator reads it.
 export const positionOf = (checkpoint: WorkflowCheckpointV1): WorkflowPosition => ({ ...checkpoint.position, ...checkpoint.counters });
 
-// The usage an ending attempt settles: each reading (a finite number, zero or more) added once, an
-// expected provider without one leaving its total incomplete.
-function settle(checkpoint: WorkflowCheckpointV1, record: AttemptRecord, usage: Usage): void {
-  for (const provider of PROVIDERS) {
-    const reading = usage[provider];
-    const total = checkpoint.usage[USAGE_TOTAL[provider]];
-    if (typeof reading === 'number' && Number.isFinite(reading) && reading >= 0) {
-      total.total += reading;
-    } else if (record.usageKeys.includes(provider)) {
-      total.complete = false;
-    }
-  }
-}
-
-// The run a store is bound to: the job's workspace, ticket and created_at.
-export type CheckpointJob = Pick<Job, 'workspace' | 'ticket' | 'created_at'>;
+// The run a store is bound to: the job's workspace, ticket and created_at; its frozen engine (the
+// snapshot's read, when known) and its iteration (a budget warning's).
+export type CheckpointJob = Pick<Job, 'workspace' | 'ticket' | 'created_at'> & Partial<Pick<Job, 'engine' | 'iteration'>>;
 
 type State = { snapshot: VerifiedSnapshot | undefined; checkpoint: WorkflowCheckpointV1 | undefined; bytes: Buffer | undefined };
 // A change to the state read: the next checkpoint, or undefined when it is made already (inert).
@@ -129,12 +118,15 @@ export class WorkflowCheckpointStore {
   readonly #job: CheckpointJob;
   readonly #scrub: Scrub;
   readonly #path: string;
+  readonly #onWarning: ((warning: BudgetWarning) => Promise<void>) | undefined;
 
   // jobDir: JobStore.dir of the job; job: its run (a restart's new run has a new created_at);
-  // scrub: checkpointRedactor's, or another Scrub.
-  constructor(jobDir: string, job: CheckpointJob, scrub: Scrub) {
+  // scrub: checkpointRedactor's, or another Scrub; onWarning: what publishes the run's budget warning
+  // once its first change committed it, still in the change (best effort: its failure is logged).
+  constructor(jobDir: string, job: CheckpointJob, scrub: Scrub, onWarning?: (warning: BudgetWarning) => Promise<void>) {
     this.jobDir = jobDir;
-    this.#job = { workspace: job.workspace, ticket: job.ticket, created_at: job.created_at };
+    this.#onWarning = onWarning;
+    this.#job = { workspace: job.workspace, ticket: job.ticket, created_at: job.created_at, engine: job.engine, iteration: job.iteration };
     this.#scrub = scrub;
     this.#path = join(jobDir, CHECKPOINT_FILE);
   }
@@ -178,12 +170,13 @@ export class WorkflowCheckpointStore {
   // A new attempt at the expected position (else checkpoint_conflict), whose attempt is none yet or
   // an interrupted one, with no decision staged: a fresh attemptId(startedAt) becomes the cursor's.
   beginAttempt(expectedPosition: WorkflowPosition, startedAt: string, usageKeys: readonly UsageKey[]): Promise<WorkflowCheckpointV1> {
-    return this.#change((checkpoint) => {
+    return this.#change((checkpoint, snapshot) => {
       const next = existing(checkpoint);
       const current = next.position.attempt === null ? undefined : next.attempts[next.position.attempt];
       if (!samePosition(positionOf(next), expectedPosition) || current?.disposition === 'active' || current?.disposition === 'completed' || next.decisions.pending !== null) {
         throw conflict();
       }
+      admitBudget(next, snapshot);
       const id = freshAttempt(next, startedAt);
       next.attempts[id] = { stepId: next.position.stepId, startedAt, usageKeys: [...new Set(usageKeys)], disposition: 'active', artifacts: [] };
       next.position.attempt = id;
@@ -204,7 +197,7 @@ export class WorkflowCheckpointStore {
       }
       requireSettled(next, attempt, 'interrupted');
       record.disposition = 'interrupted';
-      settle(next, record, usage);
+      settleUsage(next, record, usage);
       return next;
     });
   }
@@ -229,7 +222,7 @@ export class WorkflowCheckpointStore {
       record.disposition = 'completed';
       record.artifacts = [...new Set([...record.artifacts, ...artifacts])];
       next.results[result.stepId] = scrubResult(result, this.#scrub);
-      settle(next, record, usage);
+      settleUsage(next, record, usage);
       if (metadata.facts !== undefined) {
         next.context.facts = { ...next.context.facts, ...metadata.facts };
       }
@@ -503,7 +496,7 @@ export class WorkflowCheckpointStore {
         if (done === undefined) throw conflict();
         requireSettled(next, triage.result.attempt, 'completed');
         done.disposition = 'completed';
-        settle(next, done, {});
+        settleUsage(next, done, {});
         triage.clear.forEach((id) => delete next.results[id]);
         next.results[triage.result.stepId] = scrubResult(triage.result, this.#scrub);
         next.context.facts = { ...next.context.facts, ...triage.facts };
@@ -683,6 +676,7 @@ export class WorkflowCheckpointStore {
       if (!planFits(snapshot!, plan)) {
         throw mismatch();
       }
+      admitBudget(next, snapshot);
       const childAttempts: Record<string, string> = {};
       for (const childId of plan.childIds) {
         const id = freshAttempt(next, startedAt);
@@ -716,7 +710,7 @@ export class WorkflowCheckpointStore {
       }
       record.disposition = 'completed';
       record.artifacts = [...new Set([...record.artifacts, ...artifacts])];
-      settle(next, record, usage);
+      settleUsage(next, record, usage);
       const kept = scrubResult(result, this.#scrub);
       next.results[result.stepId] = kept;
       join.completions.push({ groupAttempt, result: kept, descendantResults: descendantResults.map((each) => scrubResult(each, this.#scrub)) });
@@ -729,21 +723,21 @@ export class WorkflowCheckpointStore {
 
   // A child of an active join that ended without a result: interrupted with its usage settled
   // (only once every effect it intended is proven absent), and given a new active attempt in its
-  // place, no failure recorded and nothing charged. An interrupted child is only replaced.
-  replaceChild(groupAttempt: string, childId: string, startedAt: string, usage: Usage, usageKeys: readonly UsageKey[]): Promise<WorkflowCheckpointV1> {
-    return this.#change((checkpoint) => {
+  // place, no failure recorded and nothing charged. An interrupted child is only replaced. The
+  // interruption is its own change, so the usage stays settled when the replacement is refused.
+  async replaceChild(groupAttempt: string, childId: string, startedAt: string, usage: Usage, usageKeys: readonly UsageKey[]): Promise<WorkflowCheckpointV1> {
+    const before = await this.load();
+    const old = before?.joins?.[groupAttempt]?.childAttempts[childId];
+    await (old !== undefined && before!.attempts[old]?.disposition === 'active' ? this.interruptAttempt(old, usage) : undefined);
+    return this.#change((checkpoint, snapshot) => {
       const next = existing(checkpoint);
       const join = activeJoin(next, groupAttempt);
       const current = Object.hasOwn(join.childAttempts, childId) ? join.childAttempts[childId]! : undefined;
       const record = current === undefined ? undefined : next.attempts[current];
-      if (current === undefined || record === undefined || record.disposition === 'completed') {
+      if (current === undefined || record === undefined || record.disposition !== 'interrupted') {
         throw conflict();
       }
-      if (record.disposition === 'active') {
-        requireSettled(next, current, 'interrupted');
-        record.disposition = 'interrupted';
-        settle(next, record, usage);
-      }
+      admitBudget(next, snapshot); // the replacement is a new launch
       const id = freshAttempt(next, startedAt);
       next.attempts[id] = { stepId: childId, startedAt, usageKeys: [...new Set(usageKeys)], disposition: 'active', artifacts: [] };
       join.childAttempts = { ...join.childAttempts, [childId]: id };
@@ -753,7 +747,7 @@ export class WorkflowCheckpointStore {
 
   // The state: the verified snapshot, and the checkpoint verified against it with the bytes read.
   async #read(): Promise<State> {
-    const snapshot = await readVerifiedSnapshot(this.jobDir);
+    const snapshot = await readVerifiedSnapshot(this.jobDir, this.#job.engine);
     const bytes = await readStateBytes(this.#path, 'checkpoint');
     if (bytes === undefined) {
       return { snapshot, checkpoint: undefined, bytes };
@@ -786,12 +780,16 @@ export class WorkflowCheckpointStore {
       if (next === undefined) {
         return state.checkpoint!;
       }
+      commitBudgetWarning(next, state.snapshot, { ...this.#job, iteration: this.#job.iteration ?? 0 }, now());
       const kept = parseCheckpoint(JSON.parse(JSON.stringify(next)));
       const again = await readStateBytes(this.#path, 'checkpoint');
       if ((again === undefined) !== (state.bytes === undefined) || (again !== undefined && !again.equals(state.bytes!))) {
         throw conflict();
       }
       await writeFileAtomic(this.#path, Buffer.from(`${JSON.stringify(kept, null, 2)}\n`, 'utf8'), 0o600);
+      if (kept.budget_warning !== undefined && state.checkpoint?.budget_warning === undefined) {
+        await this.#onWarning?.(kept.budget_warning).catch((error: unknown) => console.error(error));
+      }
       return kept;
     });
   }

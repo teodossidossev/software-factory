@@ -1,7 +1,9 @@
 // Unit tests of the job's Stream builder (SF-082): each events.jsonl record as the typed entries
 // of the dashboard's job page, joined with the job's files through a fake StreamContext.
 import assert from 'node:assert/strict';
-import { mkdir } from 'node:fs/promises';
+import { mkdir, readFile } from 'node:fs/promises';
+import { publishBudgetNotes, publishBudgetWarning } from '../src/execution/workflow-budget.js';
+import { budgetAmount, budgetEventId, type BudgetWarning, costStopMessage } from '../src/workflow-budget.js';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { changeNote, firstPrompt, imagesChangedNote } from '../src/execution.js';
@@ -697,4 +699,55 @@ test('lineEntries: the arbiter\'s resolution is one factory note with its action
   assert.equal((await lineEntries(JSON.stringify({ ts: TS, iteration: 2, ...record, resolution_id: 'c'.repeat(64) }), 9, context)).length, 1);
   // Without a resolution it is the factory's plain note, as sf watch prints it.
   assert.deepEqual(await one({ type: 'workflow_arbitration', action: 'accept', category: 'cap_reached' }), { t: 'note', who: 'factory', text: 'workflow arbitration: accept at cap_reached', k: '7', ts: TS, it: 2 });
+});
+
+test('lineEntries: the budget fuse\'s notes: the warning with its provider and amounts (USD two decimals, tokens whole, halves up, ungrouped) and the calibration-off note, each once per event ID', async () => {
+  const warning = { type: 'budget_warning', event_id: 'a'.repeat(64), provider: 'claude', amount: 6.205, unit: 'usd', warning: 4 };
+  assert.deepEqual(await one(warning), { t: 'note', who: 'factory', text: 'Budget warning: Claude reached 2× typical cost (6.21 USD of 4.00)', k: '7', ts: TS, it: 2 });
+  assert.equal((await one({ ...warning, provider: 'codex', unit: 'tokens', amount: 1234567.5, warning: 1000000.49 })).text, 'Budget warning: Codex reached 2× typical cost (1234568 tokens of 1000000)');
+  assert.equal((await one({ ...warning, amount: 1.005, warning: 0.004 })).text, 'Budget warning: Claude reached 2× typical cost (1.01 USD of 0.00)');
+  assert.deepEqual(await one({ type: 'budget_calibration_off', event_id: 'b'.repeat(64), reason: 'calibration_failed' }), { t: 'note', who: 'factory', text: 'Calibrated budget off', k: '7', ts: TS, it: 2 });
+  // A line whose fields do not hold shows no budget note.
+  for (const broken of [{ ...warning, unit: 'tokens' }, { ...warning, event_id: 7 }, { ...warning, amount: 'lots' }]) {
+    assert.ok((await build(broken)).every((entry) => !String((entry as { text?: unknown }).text ?? '').startsWith('Budget warning')), JSON.stringify(broken));
+  }
+  // The same event appended again (a replay) shows once in one read of the log.
+  const shown = new Set<string>();
+  const context = { ...fakeContext(), seen: (key: string) => (shown.has(key) ? true : (shown.add(key), false)) };
+  const line = JSON.stringify({ ts: TS, iteration: 2, ...warning });
+  assert.deepEqual([(await lineEntries(line, 7, context)).length, (await lineEntries(line, 8, context)).length], [1, 0]);
+  assert.equal(budgetAmount(0.125, 'usd'), '0.13');
+  assert.equal(budgetAmount(2.5, 'tokens'), '3');
+  assert.equal(budgetAmount(1e-7, 'usd'), '0.00');
+  assert.equal(budgetAmount(12345678901, 'tokens'), '12345678901');
+  // The cost stop's message names the total, the effective cap and its source; a legacy stop its usage alone.
+  assert.equal(costStopMessage({ usage: 'claude_usd', provider: 'claude', measured_total: 3.005, effective_cap: 3, source: 'calibrated' }), 'Workflow cost limit reached for claude_usd: 3.01 USD of the calibrated cap 3.00.');
+  assert.equal(costStopMessage({ usage: 'codex_tokens', provider: 'codex', measured_total: 5000, effective_cap: 5000, source: 'absolute' }), 'Workflow cost limit reached for codex_tokens: 5000 tokens of the absolute cap 5000.');
+  assert.equal(costStopMessage({ usage: 'codex_tokens' }), 'Workflow cost limit reached for codex_tokens.');
+});
+
+test('publishBudgetWarning: appended once by its event ID with a notification as the workspace\'s setting has it (full, brief, off), best effort; a replay appends and sends nothing more', async () => {
+  const dir = join(temp, 'budget-notes');
+  const jobs = new JobStore(dir);
+  const at = '2026-12-15T10:00:00.000Z';
+  const warning: BudgetWarning = { event_id: budgetEventId('app', 'W-1', at, 'budget_warning'), ts: at, iteration: 3, provider: 'codex', amount: 2500, unit: 'tokens', warning: 2000 };
+  for (const [ticket, mode] of [['W-1', 'full'], ['W-2', 'brief'], ['W-3', 'off']] as const) {
+    await mkdir(jobs.dir('app', ticket), { recursive: true });
+    const sent: unknown[] = [];
+    const notifier = { modeOf: async () => mode, send: async (notification: unknown) => (sent.push(notification), [{ channel: 'ntfy' as const, status: 'sent' as const, message: '' }]) };
+    const run = { workspace: 'app', ticket, created_at: at };
+    const own = { ...warning, event_id: budgetEventId('app', ticket, at, 'budget_warning') };
+    await publishBudgetWarning(jobs, run, own, notifier);
+    await publishBudgetNotes(jobs, run, undefined, { budget_warning: own }, notifier);
+    const lines = (await readFile(jobs.eventsPath('app', ticket), 'utf8')).trim().split('\n');
+    assert.deepEqual(lines.map((line) => JSON.parse(line)), [{ ts: at, iteration: 3, type: 'budget_warning', event_id: own.event_id, provider: 'codex', amount: 2500, unit: 'tokens', warning: 2000 }], ticket);
+    const body = `app/${ticket}\nBudget warning: Codex reached 2× typical cost (2500 tokens of 2000)`;
+    const full = { title: 'Budget warning', body, priority: 'default', tags: 'warning' };
+    assert.deepEqual(sent, mode === 'off' ? [] : [mode === 'brief' ? { ...full, ntfyBody: 'app · budget_warning' } : full], ticket);
+  }
+  // A failing notification leaves the warning in the log.
+  await mkdir(jobs.dir('app', 'W-4'), { recursive: true });
+  const failing = { modeOf: async () => 'full' as const, send: async () => { throw new Error('ntfy down'); } };
+  await publishBudgetWarning(jobs, { workspace: 'app', ticket: 'W-4', created_at: at }, { ...warning, event_id: budgetEventId('app', 'W-4', at, 'budget_warning') }, failing);
+  assert.match(await readFile(jobs.eventsPath('app', 'W-4'), 'utf8'), /"type":"budget_warning"/);
 });

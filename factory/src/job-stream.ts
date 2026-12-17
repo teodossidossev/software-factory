@@ -20,6 +20,7 @@ import { canonicalStop, type StopCode, type StopKind, STOPS, withoutDropped } fr
 import { STALL_LEAD } from './tool-stall.js';
 import { CONTINUE_PROMPT } from './turn-limit.js';
 import { describeEvent, limitStateText, shortInput } from './watch.js';
+import { budgetStreamText } from './workflow-budget.js';
 
 // The bound of a tool's input and a tool's result in an entry, in characters.
 export const DETAIL_CHARS = 16384;
@@ -700,6 +701,11 @@ async function drafts(raw: string, record: Record<string, unknown>, it: number, 
     const reason = typeof record.reason === 'string' ? scrubText(record.reason).replace(/\s+/gu, ' ').trim() : '';
     const text = `Workflow arbitration: ${String(record.action)} at ${String(record.category)}${waived.length > 0 ? `, waiving ${waived.join(', ')}` : ''}${reason !== '' ? `. ${reason}` : '.'}`;
     return [{ t: 'note', who: 'factory', text }];
+  }
+  // The budget fuse's notes (src/workflow-budget.ts's budgetStreamText), once per event ID.
+  if (record.type === 'budget_warning' || record.type === 'budget_calibration_off') {
+    const text = budgetStreamText(record);
+    return text === undefined ? noteEntry(raw, 'factory') : ctx.seen?.(`${record.type} ${String(record.event_id)}`) === true ? [] : [{ t: 'note', who: 'factory', text }];
   }
   // The MR text: the user's save or reset; a new Clean that kept the user's text.
   if (record.type === 'mr_edited') {

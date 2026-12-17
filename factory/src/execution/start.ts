@@ -34,6 +34,7 @@ import { prepareWorkflowSnapshot, writeWorkflowSnapshot } from '../workflow-snap
 import { pinBearing, skillClaim } from '../workflow-skills.js';
 import { addWorktree, deleteBranch, removeWorktree } from '../worktree.js';
 import { type ClaimEngine, withClaimEngine } from '../workspace-engine.js';
+import { ClaimBudgets, prepareRestartClaim, publishClaimNote, restartClaimBytes } from './workflow-budget.js';
 import { type JobStorePort, type LockPort, lockedJob, type RunnerPort, type SettingsPort } from './ports.js';
 import { archiveWithFindings } from './archive.js';
 import { checkNotInCheckout } from './errors.js';
@@ -122,6 +123,7 @@ export class StartPart {
   readonly #settings: SettingsPort;
   // The parts it calls (src/execution.ts wires them).
   readonly #peers: StartPeers;
+  readonly #budgets: ClaimBudgets; // a workflow claim's budget fuse, its own records kept across claims
 
   constructor(store: JobStorePort, locks: LockPort, runner: RunnerPort, settings: SettingsPort, peers: StartPeers) {
     this.#store = store;
@@ -129,6 +131,7 @@ export class StartPart {
     this.#runner = runner;
     this.#settings = settings;
     this.#peers = peers;
+    this.#budgets = new ClaimBudgets(store.jobs);
   }
 
   // At serve start, jobs with a live runner, paused ones and ones parked on a usage limit are left alone. Without a runner, a workflow job is picked up first (workflow-dispatch-recovery.ts:
@@ -268,12 +271,13 @@ export class StartPart {
       if (queued) {
         await this.#checkSlot(workspace.name, ticket);
       }
+      const created = now(); // the claim's created_at, before the archive: the record's and the budget calibration's
       return withClaimEngine({ root: this.#settings.config.stateDir, workspace: workspace.name, canary, content: plan.content }, async (engine) => {
-        const snapshot = await this.#snapshot(workspace, plan, engine); // the snapshot before the archive and the claim
+        const snapshot = await this.#budgets.prepare(engine.engine, await this.#snapshot(workspace, plan, engine), workspace.name, plan.points, created); // before the archive and the claim
         // A workflow claim's hooks, checked on the exact snapshot before anything is archived (a classic claim reads no script).
         await (engine.engine === 'workflow' ? verifyClaimHooks(snapshot) : undefined);
         await (existing === undefined ? undefined : archiveWithFindings(this.#store, existing));
-        return { ...(await this.#claim(workspace, ticket, plan, images, queued ? 'rule' : { command: 'start', actor: 'unknown' }, engine, snapshot)), ...approved };
+        return { ...(await this.#claim(workspace, ticket, plan, images, queued ? 'rule' : { command: 'start', actor: 'unknown' }, engine, snapshot, created)), ...approved };
       });
     });
     return this.#launch(claimed, { queued });
@@ -346,9 +350,8 @@ export class StartPart {
 
   // Writes the record of a new job in starting (the ticket's directory must be free); under the lock. Decided here, once: the job's Claude review (claude_review, its review_setup event), the session of its fix rounds (fix_session, its fix_session_setup event), its skills (synced, its skills event), whether it is important (important), its points (points, frozen) and a workflow claim's write grant of the approved text (workflow_write_grant: taskWriteFiles; Restart claims again, so it recomputes); its Say and Settle are recorded as user_action events (user_actions). The plan's workflow snapshot is published in the job's directory before anything else, and archived with it.
   // by: who started it (the run queue, sf start, sf restart); engine: the claim's, frozen in job.json; snapshot: its bytes (#snapshot). A workflow claim's pins replace the recorded skills.
-  async #claim(workspace: Workspace, ticket: string, plan: Plan, images: ResolvedImage[], by: Decider, engine: ClaimEngine, snapshot: Buffer): Promise<Claimed> {
+  async #claim(workspace: Workspace, ticket: string, plan: Plan, images: ResolvedImage[], by: Decider, engine: ClaimEngine, snapshot: Buffer, created: string): Promise<Claimed> {
     const { base, continues, buildsOn, branch } = plan;
-    const created = now();
     const worktree = this.#peers.handover.worktreePath(workspace.name, ticket);
     const setup = claudeReviewDecision(this.#settings.config, plan.review);
     const fixSession = fixSessionDecision(this.#settings.config, plan.fixSession, workspace.name, ticket);
@@ -379,6 +382,7 @@ export class StartPart {
     await (this.#store.decisions === undefined ? write() : this.#store.decisions.record(job, null, 0, 'create', { by, ticket: overrides }, write));
     await this.#store.jobs.appendEvent(workspace.name, ticket, { ts: created, iteration: 0, type: 'review_setup', ...setup });
     await this.#store.jobs.appendEvent(workspace.name, ticket, { ts: created, iteration: 0, type: 'fix_session_setup', ...fixSession });
+    await publishClaimNote(this.#store.jobs, job, snapshot); // a failed calibration's one Stream note (src/execution/workflow-budget.ts)
     await (engine.engine === 'workflow' ? undefined : recordSkills(this.#settings.config.stateDir, (record) => this.#store.jobs.appendEvent(workspace.name, ticket, { ts: created, iteration: 0, ...record }), { job: `${workspace.name}/${ticket}`, log: join(this.#store.jobs.dir(workspace.name, ticket), 'runner.log') }));
     return { workspace, ticket, base, continues, buildsOn, branch, worktree, images };
   }
@@ -644,6 +648,7 @@ export class StartPart {
         return oldExists;
       };
       await this.#locks.gitLocked(workspaceName, branchCheck);
+      const created = now(); // the new run's created_at, before the runner stops: the record's and the budget calibration's
       await this.#peers.control.endSession(workspaceName, ticket);
       const worktree = old.worktree ?? this.#peers.handover.worktreePath(workspaceName, ticket);
       let saved: Kept | undefined;
@@ -659,6 +664,9 @@ export class StartPart {
       try {
         // The runner drained: the job and its hold checked again under the decision lock, held through the archive and the claim (a Stop's settlement is serialized with it).
         release = await restartRecheck({ store: this.#store, locks: this.#locks, settings: this.#settings }, old);
+        // The final claim prepared and validated now, before anything is retired: the selected engine's (a failure refuses), the other best effort (workflow-budget.ts).
+        const prepared = await withClaimEngine(claimOn, (engine) => prepareRestartClaim(engine.engine, (each) => this.#snapshot(workspace, plan, { engine: each } as ClaimEngine)
+          .then((fresh) => this.#budgets.prepare(each, each === 'workflow' && hooked !== undefined ? hooked : fresh, workspaceName, plan.points, created))));
         const { deleteOld, failure } = await this.#locks.gitLocked(workspaceName, async () => {
           const deleting = await branchCheck();
           const notRemoved = await removeWorktree(checkout, worktree);
@@ -674,13 +682,11 @@ export class StartPart {
         }
         // The engine selected again under its lock, which holds through the archive and the claim (Git and the runner stay outside it).
         return await withClaimEngine(claimOn, async (engine) => {
-          // Validated again under the final selection, before the archive: a late failure keeps the old record and the kept files.
-          const fresh = await this.#snapshot(workspace, plan, engine);
-          // A workflow claim reuses the snapshot its precheck verified, hooks included: no script is read once the old worktree
-          // and branch are retired; a script changed since is caught at launch (its hook fails: script_changed).
-          const snapshot = engine.engine === 'workflow' && hooked !== undefined ? hooked : fresh;
+          // The bytes prepared for this selection before the retirement (a workflow claim's: the snapshot its precheck verified,
+          // hooks included; a script changed since is caught at launch); recalibrated at this run's created_at.
+          const snapshot = restartClaimBytes(prepared, engine.engine);
           const name = await archiveWithFindings(this.#store, old);
-          const claimed = { ...(await this.#claim(workspace, ticket, plan, images, { command: 'restart', actor: 'unknown' }, engine, snapshot)), ...approved };
+          const claimed = { ...(await this.#claim(workspace, ticket, plan, images, { command: 'restart', actor: 'unknown' }, engine, snapshot, created)), ...approved };
           return { claimed, kept: saved, archived: `jobs/${workspaceName}/${name}`, deleted: deleteOld ? old.branch : null };
         });
       } catch (error) {

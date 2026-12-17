@@ -168,6 +168,38 @@ test('ImplementerSession: at most turnLimitContinues continuations per chain, wh
   }
 });
 
+test('budget fuse: a continuation the turn\'s settlement refuses (the workflow budget) is never sent: the chain fails with the refusal once the turn is settled', async () => {
+  const home = join(temp, 'session-refused');
+  await mkdir(home, { recursive: true });
+  const saved = process.env.HOME;
+  process.env.HOME = home;
+  try {
+    const limit = { maxTurns: true, calls: [bash('make')] };
+    await writeFile(join(home, 'fake-claude.json'), JSON.stringify({ turns: [limit, {}] }));
+    const prompts: string[] = [];
+    const settled: string[] = [];
+    let idle: (outcome: IdleOutcome) => void = () => undefined;
+    const session = new ImplementerSession({ cwd: home, maxTurns: 7, claudePath: FAKE, turnLimitContinues: 1 }, {
+      message: async () => undefined,
+      prompt: async (prompt) => void prompts.push(prompt),
+      turnLimit: async () => ({ prompt: 'go on' }),
+      turnFinished: async (turn) => {
+        settled.push(turn.end.kind);
+        return turn.end.kind === 'turn_limit' && turn.end.continued ? { refused: { code: 'workflow_cost_cap', message: 'The workflow budget refused the next turn of the chain.' } } : undefined;
+      },
+      idle: async (outcome) => idle(outcome),
+    });
+    const outcome = await new Promise<IdleOutcome>((done) => {
+      idle = done;
+      session.send('first', []);
+    });
+    assert.deepEqual([outcome.ok, outcome.ok === false && outcome.code, prompts, settled], [false, 'workflow_cost_cap', ['first'], ['turn_limit']]);
+    await session.close();
+  } finally {
+    process.env.HOME = saved;
+  }
+});
+
 async function started(name: string, ticket: string, turns: unknown[], extra: Record<string, string> = {}) {
   const env = await newEnv(name, { SF_MAX_TURNS: '10', ...extra });
   const repo = await newRepo(env, `${name}-repo`, false);

@@ -27,9 +27,9 @@
 // 5. Without a result, the position's node if eligible, else the next eligible one (entry).
 // A destination is resolved: a disabled step or one whose when is false or unknown is skipped, a
 // sequential group enters its first eligible descendant, a parallel group is returned whole.
-// Arrival at a human step stops (human_step). Every dispatch first checks the cost caps: a
-// measured total at or above an enabled cap stops (cost_cap), then an enabled cap whose usage is
-// incomplete (usage_incomplete). Stops, forward moves, skips and waits charge no counter.
+// Arrival at a human step stops (human_step). Every dispatch first checks the cost caps (the
+// context's budget, a frozen fuse's effective caps, when given): a measured total at or above an
+// enabled cap stops (cost_cap), then an enabled cap whose usage is incomplete (usage_incomplete). Stops, forward moves, skips and waits charge no counter.
 //
 // A command edge is a transition whose when reads a command fact (COMMAND_FACTS, at any depth of
 // all, any and not): it answers the user's command, never a result alone, so every routing above
@@ -53,6 +53,7 @@
 import type { ResultFinding, ReviewResult } from './review-results.js';
 import type { LimitProvider } from './usage-limit.js';
 import type { EffectiveWorkflow } from './workflow.js';
+import { type CapSource, effectiveCaps, type EffectiveCaps } from './workflow-budget.js';
 import { type Conditions, effectiveStatus, evaluatePredicate, isBlocking, own, type ResultStatus, SKIPPED, stepEligible } from './workflow-conditions.js';
 import { COMMAND_FACT_SET, COMMAND_FACTS, type CommandKind, isBackward, isCommandTransition, place, type Placed } from './workflow-graph.js';
 import { type CapSetting, isGroup, type Node } from './workflow-schema.js';
@@ -104,6 +105,8 @@ export interface WorkflowContext {
   // positive integer, leaves a cap naming it unresolved.
   edgeCapSettings: Readonly<Partial<Record<CapSetting, number>>>;
   providerLimit?: ProviderLimit;
+  // The caps of the job's frozen budget fuse (src/workflow-budget.ts); absent: the workflow's absolute caps.
+  budget?: EffectiveCaps;
 }
 
 // A transition by its ID and its zero-based index in the workflow's transitions.
@@ -118,7 +121,9 @@ export type StopReason =
   | ({ code: 'human_step' } & Partial<EdgeRef>)
   | ({ code: 'edge_cap' | 'iteration_cap'; cap: number } & EdgeRef)
   | ({ code: 'unresolved_edge_cap' } & EdgeRef)
-  | { code: 'cost_cap' | 'usage_incomplete'; usage: UsageKey };
+  | { code: 'cost_cap' | 'usage_incomplete'; usage: UsageKey }
+  // An enriched cost stop: what reached which cap (a legacy one names the usage alone).
+  | { code: 'cost_cap'; usage: UsageKey; provider: LimitProvider; measured_total: number; effective_cap: number; source: CapSource };
 
 // source: the position decided from; findings: the current result's, in their order;
 // iterationDelta and incrementEdgeIndex: what the caller charges.
@@ -179,12 +184,16 @@ export function resolveNode(node: Node, conditions: Conditions): Node | undefine
 // the parallel join's, and src/workflow-recovery.ts's before a replacement attempt): a measured
 // total at or above an enabled cap stops (cost_cap), then an enabled cap whose usage is incomplete
 // (usage_incomplete); undefined when dispatch may go on.
-export function dispatchBudgetStop(workflow: EffectiveWorkflow, usage: WorkflowContext['usage']): StopReason | undefined {
-  const { cost_usd: costUsd, codex_tokens: codexTokens } = workflow.limits;
-  const enabled = ([['claude_usd', costUsd], ['codex_tokens', codexTokens]] as const).filter((entry): entry is readonly [UsageKey, number] => entry[1] !== null);
-  const over = enabled.find(([key, cap]) => usage[key].total >= cap);
+// The caps: budget's (the job's frozen fuse with its absolute caps, src/workflow-budget.ts's
+// EffectiveCaps) when given, else the workflow's absolute caps. A cost_cap stop names the provider,
+// the measured total, the effective cap and its source.
+export function dispatchBudgetStop(workflow: EffectiveWorkflow, usage: WorkflowContext['usage'], budget?: EffectiveCaps): StopReason | undefined {
+  const caps = (budget ?? effectiveCaps(workflow.limits, undefined)).caps;
+  const enabled = (['claude_usd', 'codex_tokens'] as const).flatMap((key) => (caps[key] === null ? [] : [[key, caps[key]] as const]));
+  const over = enabled.find(([key, cap]) => usage[key].total >= cap.cap);
   if (over !== undefined) {
-    return { code: 'cost_cap', usage: over[0] };
+    const [key, cap] = over;
+    return { code: 'cost_cap', usage: key, provider: key === 'claude_usd' ? 'claude' : 'codex', measured_total: usage[key].total, effective_cap: cap.cap, source: cap.source };
   }
   const incomplete = enabled.find(([key]) => !usage[key].complete);
   return incomplete === undefined ? undefined : { code: 'usage_incomplete', usage: incomplete[0] };
@@ -318,7 +327,7 @@ export class WorkflowRouter {
 
   // The dispatching decision, or the cost stop that comes before it.
   dispatch(decision: WorkflowDecision): WorkflowDecision {
-    const cost = dispatchBudgetStop(this.#workflow, this.#context.usage);
+    const cost = dispatchBudgetStop(this.#workflow, this.#context.usage, this.#context.budget);
     return cost === undefined ? decision : this.stop(cost);
   }
 

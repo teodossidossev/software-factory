@@ -30,7 +30,8 @@
 //    release:<attempt> after the budget guard. A completion holds (completed).
 // 4a. A parallel group's active attempt with a join (the checkpoint's joins) is replayed: its
 //    settled children kept, each other planned child replaced by a new attempt (an active one
-//    interrupted first, its usage settled once; no failure, no counter charged), the outstanding
+//    interrupted first, its usage settled once; no failure, no counter charged; the budget guard
+//    before each replacement, its stop applied under budget:<child attempt>), the outstanding
 //    ones returned (children); once all settled, the joined result completes the group's attempt
 //    and its decision (evaluateParallel) is staged and applied under join:<group attempt>, also
 //    when a group attempt completed before its decision was kept. A delivery step (isDelivery) that
@@ -42,8 +43,9 @@
 //    allocate nothing (dispatch); stops, releases, staged decisions and settled joins replay as above.
 // 4. An active attempt without a result is interrupted once (its usage settled with
 //    interruptedUsage when it names that attempt) and its step retried: no failure, no counter
-//    charged, the budget guard (src/workflow-evaluator.ts's dispatchBudgetStop) first, its stop
-//    applied under budget:<attempt>.
+//    charged, the budget guard (src/workflow-evaluator.ts's dispatchBudgetStop, with the snapshot's
+//    frozen fuse: src/workflow-checkpoint-budget.ts's budgetOf) first, its stop applied under
+//    budget:<attempt>.
 // 5. A position without an attempt (the first, or one a decision moved the job to, an explicitly
 //    staged one too) passes the budget guard first: its stop is applied under
 //    budget:after:<the last applied decision's ID, or start> and holds there as cost_stop, so no
@@ -63,6 +65,8 @@ import {
   type EffectIntent, type EffectProof, type EffectReceipt, type JoinRecord, PROVIDERS, receiptMatches, type SessionReference, type Usage, type UsageKey, type WorkflowCheckpointV1,
 } from './workflow-checkpoint-schema.js';
 import { isGroup, type Step } from './workflow-schema.js';
+import type { EffectiveCaps } from './workflow-budget.js';
+import { budgetOf } from './workflow-checkpoint-budget.js';
 
 export interface RecoveryOptions {
   // Epoch milliseconds.
@@ -132,7 +136,11 @@ export async function recoverWorkflow(store: WorkflowCheckpointStore, options: R
   if (options.restoreHold !== undefined && (await options.restoreHold(checkpoint))) {
     return { kind: 'held', checkpoint: (await store.load())! };
   }
-  const workflow = (await store.snapshot())!.payload.workflow;
+  const snapshot = (await store.snapshot())!;
+  const workflow = snapshot.payload.workflow;
+  // The frozen fuse's caps (src/workflow-checkpoint-budget.ts's budgetOf): every guard and evaluation below applies them.
+  const budget = budgetOf(snapshot);
+  const contextOf = (at: WorkflowCheckpointV1, now: number): WorkflowContext => contextAt(at, now, budget);
   const effects = await resolveEffects(store, checkpoint, options);
   if ('kind' in effects) {
     return effects;
@@ -152,7 +160,7 @@ export async function recoverWorkflow(store: WorkflowCheckpointStore, options: R
       if (last !== null && samePosition(last.decision.source, position) && holds(last.decision)) {
         return held(checkpoint, last.decision);
       }
-      const stop = dispatchBudgetStop(workflow, checkpoint.usage);
+      const stop = dispatchBudgetStop(workflow, checkpoint.usage, budget);
       if (stop !== undefined) {
         checkpoint = await decide(store, `budget:after:${last?.id ?? 'start'}`, { source: position, findings: [], iterationDelta: 0, kind: 'needs_human', at: position.stepId, reason: stop });
         continue;
@@ -160,7 +168,7 @@ export async function recoverWorkflow(store: WorkflowCheckpointStore, options: R
       return options.ownedElsewhere === true ? { kind: 'dispatch', checkpoint, stepId: position.stepId } : allocate(store, checkpoint, workflow, options, undefined);
     }
     if (last !== null && samePosition(last.decision.source, position)) {
-      const release = releaseDecision(checkpoint, workflow, last.decision, options);
+      const release = releaseDecision(checkpoint, workflow, last.decision, options, budget);
       if (release === undefined) {
         return held(checkpoint, last.decision);
       }
@@ -180,7 +188,7 @@ export async function recoverWorkflow(store: WorkflowCheckpointStore, options: R
       return { kind: 'running', checkpoint, stepId: record.stepId, attempt };
     }
     if (join !== undefined) {
-      const replayed = await replayJoin(store, checkpoint, workflow, join, options);
+      const replayed = await replayJoin(store, checkpoint, workflow, join, options, budget);
       if ('kind' in replayed) {
         return replayed;
       }
@@ -193,7 +201,7 @@ export async function recoverWorkflow(store: WorkflowCheckpointStore, options: R
       continue;
     }
     if (record.disposition === 'interrupted') {
-      const stop = dispatchBudgetStop(workflow, checkpoint.usage);
+      const stop = dispatchBudgetStop(workflow, checkpoint.usage, budget);
       if (stop !== undefined) {
         checkpoint = await decide(store, `budget:${attempt}`, { source: position, findings: [], iterationDelta: 0, kind: 'needs_human', at: position.stepId, reason: stop });
         continue;
@@ -227,7 +235,7 @@ export async function recoverWorkflow(store: WorkflowCheckpointStore, options: R
 // caller (children). Once every child settled, the joined result completes the group's attempt and
 // its decision is staged and applied under join:<group attempt>, the budget guard and caps the
 // evaluator's (evaluateParallel).
-async function replayJoin(store: WorkflowCheckpointStore, start: WorkflowCheckpointV1, workflow: EffectiveWorkflow, join: JoinRecord, options: RecoveryOptions): Promise<RecoveryOutcome | { checkpoint: WorkflowCheckpointV1 }> {
+async function replayJoin(store: WorkflowCheckpointStore, start: WorkflowCheckpointV1, workflow: EffectiveWorkflow, join: JoinRecord, options: RecoveryOptions, budget: EffectiveCaps | undefined): Promise<RecoveryOutcome | { checkpoint: WorkflowCheckpointV1 }> {
   let checkpoint = start;
   const groupAttempt = join.plan.groupAttempt;
   const startedAt = new Date(options.now).toISOString();
@@ -239,12 +247,21 @@ async function replayJoin(store: WorkflowCheckpointStore, start: WorkflowCheckpo
     if (options.isDelivery?.(childId) === true) {
       return pinDelivery(store, checkpoint, current, options);
     }
-    const usage = options.interruptedUsage?.attempt === current ? options.interruptedUsage.usage : {};
-    checkpoint = await store.replaceChild(groupAttempt, childId, startedAt, usage, options.usageKeys(childId));
+    // An active child interrupted first, its usage settled once; its replacement passes the budget
+    // guard, whose stop holds the group (budget:<child attempt>).
+    if (checkpoint.attempts[current]?.disposition === 'active') {
+      checkpoint = await store.interruptAttempt(current, options.interruptedUsage?.attempt === current ? options.interruptedUsage.usage : {});
+    }
+    const stop = dispatchBudgetStop(workflow, checkpoint.usage, budget);
+    if (stop !== undefined) {
+      const position = { ...positionOf(checkpoint), attempt: groupAttempt };
+      return { checkpoint: await decide(store, `budget:${current}`, { source: position, findings: [], iterationDelta: 0, kind: 'needs_human', at: position.stepId, reason: stop }) };
+    }
+    checkpoint = await store.replaceChild(groupAttempt, childId, startedAt, {}, options.usageKeys(childId));
   }
   const now = checkpoint.joins![groupAttempt]!;
   const position = { ...positionOf(checkpoint), attempt: groupAttempt };
-  const outcome = evaluateParallel(workflow, position, now.plan, now.childAttempts, now.completions, contextOf(checkpoint, options.now));
+  const outcome = evaluateParallel(workflow, position, now.plan, now.childAttempts, now.completions, contextAt(checkpoint, options.now, budget));
   if (outcome.kind === 'pending') {
     return { kind: 'children', checkpoint, groupAttempt, children: outcome.outstanding.map((each) => ({ ...each })) };
   }
@@ -265,10 +282,10 @@ async function pinDelivery(store: WorkflowCheckpointStore, start: WorkflowCheckp
   return { kind: 'delivery_interrupted', checkpoint, stepId: checkpoint.attempts[attempt]!.stepId, attempt };
 }
 
-// The evaluator's context from the checkpoint at now.
-function contextOf(checkpoint: WorkflowCheckpointV1, now: number): WorkflowContext {
+// The evaluator's context from the checkpoint at now, with the frozen fuse's caps when there are.
+function contextAt(checkpoint: WorkflowCheckpointV1, now: number, budget: EffectiveCaps | undefined): WorkflowContext {
   const { facts, edgeCapSettings, providerLimit } = checkpoint.context;
-  return { facts, edgeCapSettings, results: checkpoint.results, usage: checkpoint.usage, now, ...(providerLimit !== undefined ? { providerLimit } : {}) };
+  return { facts, edgeCapSettings, results: checkpoint.results, usage: checkpoint.usage, now, ...(providerLimit !== undefined ? { providerLimit } : {}), ...(budget !== undefined ? { budget } : {}) };
 }
 
 // A decision staged and applied under its ID.
@@ -294,7 +311,7 @@ function held(checkpoint: WorkflowCheckpointV1, decision: WorkflowDecision): Rec
 
 // The release of a manual_reset hold: a matching manualReset at or after the reset, the budget
 // guard first; undefined when the hold stays.
-function releaseDecision(checkpoint: WorkflowCheckpointV1, workflow: EffectiveWorkflow, decision: WorkflowDecision, options: RecoveryOptions): WorkflowDecision | undefined {
+function releaseDecision(checkpoint: WorkflowCheckpointV1, workflow: EffectiveWorkflow, decision: WorkflowDecision, options: RecoveryOptions, budget: EffectiveCaps | undefined): WorkflowDecision | undefined {
   const limit = checkpoint.context.providerLimit;
   const position = positionOf(checkpoint);
   if (decision.kind !== 'needs_human' || decision.reason.code !== 'manual_reset' || limit === undefined || options.manualReset === undefined
@@ -302,7 +319,7 @@ function releaseDecision(checkpoint: WorkflowCheckpointV1, workflow: EffectiveWo
     return undefined;
   }
   const base = { source: position, findings: [], iterationDelta: 0 as const };
-  const stop = dispatchBudgetStop(workflow, checkpoint.usage);
+  const stop = dispatchBudgetStop(workflow, checkpoint.usage, budget);
   return stop !== undefined
     ? { ...base, kind: 'needs_human', at: position.stepId, reason: stop }
     : { ...base, kind: 'retry', to: position.stepId, rule: { kind: 'provider_reset' } };

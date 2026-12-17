@@ -12,7 +12,7 @@ import { FactoryError } from './errors.js';
 
 export const STATE_VERSION_FILE = 'state-version';
 // The format this release reads and writes.
-export const STATE_VERSION = 18;
+export const STATE_VERSION = 19;
 
 // One step of the format: the state written at version from becomes the state of version from + 1.
 export interface Migration {
@@ -96,6 +96,13 @@ export const MIGRATIONS: readonly Migration[] = [
   // schema refuses or ignores. A job without the grant has no write grant, one without agent-scratch/
   // has no agent state to resume, and an older request has no such cause, so nothing is rewritten.
   { from: 17, run: async () => undefined },
+  // 18 → 19: a workflow snapshot may hold budget_fuse (an opted-in claim's frozen thresholds) and its
+  // workflow limits.calibrated_budget, a checkpoint budget_warning and an enriched cost_cap stop
+  // (provider, measured_total, effective_cap, source), and the event log budget_warning and
+  // budget_calibration_off events, which an older factory's strict schemas refuse or ignore. A
+  // snapshot without them is opted out, a checkpoint without budget_warning warned of nothing, and a
+  // legacy cost_cap stop names its usage alone, so nothing is rewritten.
+  { from: 18, run: async () => undefined },
 ];
 
 export interface StateVersionOptions {

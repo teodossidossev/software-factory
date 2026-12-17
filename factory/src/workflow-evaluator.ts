@@ -118,7 +118,11 @@ export type StopReason =
   | ({ code: 'human_step' } & Partial<EdgeRef>)
   | ({ code: 'edge_cap' | 'iteration_cap'; cap: number } & EdgeRef)
   | ({ code: 'unresolved_edge_cap' } & EdgeRef)
-  | { code: 'cost_cap' | 'usage_incomplete'; usage: UsageKey };
+  | { code: 'cost_cap' | 'usage_incomplete'; usage: UsageKey }
+  // The E2E comparison's stops (src/workflow-e2e-baseline.ts): every failed spec failed at the frozen
+  // target too, the target passed some but the workflow offers no further E2E Fix, or the
+  // comparison proved nothing.
+  | { code: 'e2e_baseline_reproduced' | 'e2e_baseline_no_fix' | 'e2e_baseline_inconclusive' };
 
 // source: the position decided from; findings: the current result's, in their order;
 // iterationDelta and incrementEdgeIndex: what the caller charges.

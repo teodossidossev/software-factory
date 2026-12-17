@@ -136,10 +136,7 @@
                     "properties": {
                       "setting": {
                         "type": "string",
-                        "enum": [
-                          "test_command",
-                          "e2e_command"
-                        ]
+                        "const": "test_command"
                       },
                       "credentials": {
                         "type": "object",
@@ -160,6 +157,45 @@
                           ],
                           "additionalProperties": false
                         }
+                      }
+                    },
+                    "required": [
+                      "setting"
+                    ],
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "setting": {
+                        "type": "string",
+                        "const": "e2e_command"
+                      },
+                      "credentials": {
+                        "type": "object",
+                        "propertyNames": {
+                          "type": "string",
+                          "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+                        },
+                        "additionalProperties": {
+                          "type": "object",
+                          "properties": {
+                            "env": {
+                              "type": "string",
+                              "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+                            }
+                          },
+                          "required": [
+                            "env"
+                          ],
+                          "additionalProperties": false
+                        }
+                      },
+                      "baseline": {
+                        "type": "string",
+                        "enum": [
+                          "frozen_target"
+                        ]
                       }
                     },
                     "required": [
@@ -774,10 +810,7 @@
                     "properties": {
                       "setting": {
                         "type": "string",
-                        "enum": [
-                          "test_command",
-                          "e2e_command"
-                        ]
+                        "const": "test_command"
                       },
                       "credentials": {
                         "type": "object",
@@ -798,6 +831,45 @@
                           ],
                           "additionalProperties": false
                         }
+                      }
+                    },
+                    "required": [
+                      "setting"
+                    ],
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "setting": {
+                        "type": "string",
+                        "const": "e2e_command"
+                      },
+                      "credentials": {
+                        "type": "object",
+                        "propertyNames": {
+                          "type": "string",
+                          "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+                        },
+                        "additionalProperties": {
+                          "type": "object",
+                          "properties": {
+                            "env": {
+                              "type": "string",
+                              "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+                            }
+                          },
+                          "required": [
+                            "env"
+                          ],
+                          "additionalProperties": false
+                        }
+                      },
+                      "baseline": {
+                        "type": "string",
+                        "enum": [
+                          "frozen_target"
+                        ]
                       }
                     },
                     "required": [

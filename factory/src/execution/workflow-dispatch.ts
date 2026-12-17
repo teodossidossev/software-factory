@@ -123,8 +123,21 @@ export function workflowStop(reason: StopReason, at: string, classic?: ClassicPa
       return stopOf({ code: 'workflow_cost_cap', message: `Workflow cost limit reached for ${reason.usage}.` }, 'other');
     case 'usage_incomplete':
       return stopOf({ code: 'workflow_usage_incomplete', message: `Workflow usage is incomplete for ${reason.usage}.` }, 'other');
+    // The E2E comparison's stops (src/workflow-e2e-baseline.ts): its e2e_failed rows keep Accept over
+    // the proved failure; an inconclusive comparison is the unavailable check's, Retry without Accept.
+    case 'e2e_baseline_reproduced':
+      return stopOf({ code: 'e2e_failed', message: E2E_BASELINE_REPRODUCED }, 'e2e_failed');
+    case 'e2e_baseline_no_fix':
+      return stopOf({ code: 'e2e_failed', message: E2E_BASELINE_NO_FIX }, 'e2e_failed');
+    case 'e2e_baseline_inconclusive':
+      return stopOf(classic?.code === 'e2e_unavailable' ? classic : { code: 'e2e_unavailable', message: E2E_BASELINE_INCONCLUSIVE }, 'e2e_unavailable');
   }
 }
+
+// The messages of the E2E comparison's stops.
+export const E2E_BASELINE_REPRODUCED = 'All failed E2E specs also failed on the pinned target.';
+export const E2E_BASELINE_NO_FIX = 'The workflow offers no further E2E Fix.';
+export const E2E_BASELINE_INCONCLUSIVE = 'The comparison of the failed E2E specs with the pinned target proved nothing, so no E2E Fix is due; run sf retry to run the e2e specs again on the same target.';
 
 // The phase a step runs in, by its action's handler: the Implementer's turns are working, the
 // review round, its stop, Clean and Simplify awaiting_review, and MR preparation's steps
@@ -196,6 +209,9 @@ export interface WorkflowSide {
   // A user's command: decided by the workflow (its reply), a staged continuation the classic handler
   // carries out as its adapter, or the classic command's. requestId: the request's queue ID.
   command(job: Job, request: Exclude<RunnerRequest, { kind: 'turn' }>, kind: CommandKind, requestId?: string): Promise<CommandRoute>;
+  // Whether a decision request's Retry goes through the workflow's own edge (command), never the pinned classic Retry:
+  // an opted-in e2e step's e2e_unavailable request (src/execution/e2e-baseline.ts's workflowRetryRequest). Absent: none does.
+  workflowRetry?(job: Job, requestId: string): Promise<boolean>;
   // Send while the recovery data is invalid: refused (workflow_recovery_invalid).
   checkSend(job: Job): Promise<void>;
   // The validation on Resume of a paused or parked job; the workflow's own reset request.
@@ -290,7 +306,8 @@ export class WorkflowDispatch implements RunnerWork {
       if (guardedRetryAt(current, { kind })) {
         // A guarded stop's Retry (workflow-guarded-retry.ts): on the workflow, the user's or the arbiter's, never pinned.
         answered = await this.#classic.apply({ kind });
-      } else if (arbiter) {
+      } else if (arbiter || (kind === 'retry' && (await this.#workflow.workflowRetry?.(current, requestId)) === true)) {
+        // The arbiter's answer, and the user's Retry of an opted-in e2e step's e2e_unavailable request: the workflow's own declared edge, never pinned.
         const routed = await this.#workflow.command(current, { kind }, kind);
         if (routed.kind === 'fallback') {
           throw new FactoryError('invalid_state', 'The workflow declares no edge for the arbiter\'s answer at this stop: it is left to the user.');

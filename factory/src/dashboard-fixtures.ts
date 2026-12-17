@@ -289,10 +289,19 @@ type ResultRow = NonNullable<JobDetail['review_results']>[number];
 const METRICS: ResultRow['metrics'] = { seconds: 42, cost_usd: null, tokens: null, model: null, model_version: null, effort: null, role: 'only' };
 const TESTS_ATTEMPT = '20261210T101000000Z-0a1b2c3d';
 const SHOTS_ATTEMPT = '20261210T101500000Z-1a2b3c4d';
+const E2E_ATTEMPT = '20261210T101200000Z-2a3b4c5d';
 const RESULTS: ResultRow[] = [
   {
     schema_version: 1, step: 'tests', attempt: TESTS_ATTEMPT, iteration: 1, status: 'pass', reason: null, classic_reason: null, reused_from: null, omissions: [], findings: [], metrics: METRICS,
     evidence: [{ kind: 'log', path: `evidence/tests/${TESTS_ATTEMPT}/output.log`, note: "the command's combined stdout and stderr, redacted", producer: 'tests', created_at: at('10:11') }],
+  },
+  // An e2e attempt of a workflow that opts into the comparison with the frozen target: its failure compared, the comparison one click away.
+  {
+    schema_version: 1, step: 'e2e', attempt: E2E_ATTEMPT, iteration: 1, status: 'fail', reason: 'exited with 1', classic_reason: null, reused_from: null, omissions: [], findings: [], metrics: METRICS,
+    evidence: [
+      { kind: 'log', path: `evidence/e2e/${E2E_ATTEMPT}/output.log`, note: "the command's combined stdout and stderr, redacted", producer: 'e2e', created_at: at('10:13') },
+      { kind: 'comparison', path: `evidence/e2e/${E2E_ATTEMPT}/baseline-comparison.txt`, note: 'comparison with the frozen delivery target', producer: 'e2e', created_at: at('10:13') },
+    ],
   },
   {
     schema_version: 1, step: 'dashboard_screenshots', attempt: SHOTS_ATTEMPT, iteration: 1, status: 'pass', reason: null, classic_reason: null, reused_from: null, omissions: [], findings: [], metrics: METRICS,

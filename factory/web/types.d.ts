@@ -406,8 +406,9 @@ interface JobDetail {
       kind: 'log' | 'summary' | 'screenshot' | 'exclusions' | 'artifacts';
       reason: 'redaction unavailable' | 'output withheld' | 'write failed' | 'unsafe path' | 'too large' | 'invalid';
     }>;
-    // A command's output log; an e2e attempt's summary and failed-spec screenshots (note: the spec).
-    evidence: Array<{ kind: 'log' | 'summary' | 'screenshot'; path: string; note: string; producer: string; created_at: string }>;
+    // A command's output log; an e2e attempt's summary, failed-spec screenshots (note: the spec) and
+    // comparison with the job's frozen delivery target.
+    evidence: Array<{ kind: 'log' | 'summary' | 'screenshot' | 'comparison'; path: string; note: string; producer: string; created_at: string }>;
     // An e2e attempt's known failures its run skipped; absent when it reported none.
     exclusions?: string[];
     // A visual attempt's paired screenshots; absent on every other step.

@@ -19,7 +19,9 @@
 //    first receipt, recorded or proven, asks the caller to finish the step with it
 //    (finalize_effect); with none, the attempt is retried after its absences.
 // 2. A staged decision is applied by its ID (its source the saved position); applying again is
-//    inert.
+//    inert. One whose proof no longer holds (the caller's holds) is not applied (proof_lost); a
+//    decision this recovery evaluates (3, 4a) is rechecked the same way between its staging and its
+//    application, and left pending for this step when its proof is lost.
 // 3. A completed attempt whose result has no decision yet is evaluated (evaluateSequential), a
 //    failure too, and its decision staged and applied under result:<attempt>, or reset:<attempt>
 //    for a failure under a provider limit. Before the reset the job waits, with nothing staged; at
@@ -57,6 +59,7 @@ import type { LimitProvider } from './usage-limit.js';
 import { dispatchBudgetStop, evaluateSequential, type WorkflowContext, type WorkflowDecision, type WorkflowPosition } from './workflow-evaluator.js';
 import { place } from './workflow-graph.js';
 import { evaluateParallel } from './workflow-parallel.js';
+import { type BaselineInput, routeE2eBaseline } from './workflow-e2e-baseline.js';
 import { type EffectiveWorkflow } from './workflow.js';
 import { positionOf, samePosition, type WorkflowCheckpointStore } from './workflow-checkpoint.js';
 import {
@@ -91,6 +94,21 @@ export interface RecoveryOptions {
   // src/execution/workflow-decisions.ts's restoreDecisionHold): true when the job is held, and the
   // recovery then replays nothing (held). Absent: no request holds.
   restoreHold?(checkpoint: WorkflowCheckpointV1): Promise<boolean>;
+  // The verified E2E comparison of the e2e attempt a decision at attempt turns on (its join's e2e
+  // child, or a standalone e2e step's own attempt; src/workflow-e2e-baseline.ts's verifiedBaseline
+  // against the job's stored target): each decision the recovery evaluates (3, 4a) is routed by it
+  // (routeE2eBaseline) before it is staged. Absent: no comparison is read.
+  baseline?(checkpoint: WorkflowCheckpointV1, attempt: string): Promise<BaselineInput>;
+  // Whether a staged decision still stands on its proof (src/workflow-e2e-baseline.ts's
+  // stagedProofHolds), asked just before step 2 applies it, and just after this recovery stages one
+  // it evaluated: false applies nothing and ends the recovery (proof_lost). Absent: every staged
+  // decision is applied.
+  holds?(checkpoint: WorkflowCheckpointV1, id: string, decision: WorkflowDecision): Promise<boolean>;
+}
+
+// A decision the recovery evaluated at attempt, routed by its e2e attempt's comparison (baseline).
+async function routed(checkpoint: WorkflowCheckpointV1, attempt: string, decision: WorkflowDecision, options: RecoveryOptions): Promise<WorkflowDecision> {
+  return options.baseline === undefined ? decision : routeE2eBaseline(decision, await options.baseline(checkpoint, attempt));
 }
 
 type Held = { checkpoint: WorkflowCheckpointV1 };
@@ -111,7 +129,9 @@ export type RecoveryOutcome =
   // ownedElsewhere: the step's attempt the other engine runs, left as it is; the step to dispatch.
   | (Held & { kind: 'running'; stepId: string; attempt: string })
   | (Held & { kind: 'dispatch'; stepId: string })
-  | (Held & { kind: 'needs_human'; intent: EffectIntent; reason: 'conflicting' | 'unavailable' });
+  | (Held & { kind: 'needs_human'; intent: EffectIntent; reason: 'conflicting' | 'unavailable' })
+  // A staged decision whose proof no longer holds (holds): nothing applied; the caller's recovery stop.
+  | (Held & { kind: 'proof_lost' });
 
 // More moves than any recovery makes (an interruption, a staged decision, a release, then the
 // allocation): a loop past it is a bug, not a state.
@@ -141,6 +161,9 @@ export async function recoverWorkflow(store: WorkflowCheckpointStore, options: R
   for (let step = 0; step < MAX_STEPS; step += 1) {
     const pending = checkpoint.decisions.pending;
     if (pending !== null) {
+      if (options.holds !== undefined && !(await options.holds(checkpoint, pending.id, pending.decision))) {
+        return { kind: 'proof_lost', checkpoint };
+      }
       checkpoint = await store.applyDecision(pending.id);
       continue;
     }
@@ -154,7 +177,7 @@ export async function recoverWorkflow(store: WorkflowCheckpointStore, options: R
       }
       const stop = dispatchBudgetStop(workflow, checkpoint.usage);
       if (stop !== undefined) {
-        checkpoint = await decide(store, `budget:after:${last?.id ?? 'start'}`, { source: position, findings: [], iterationDelta: 0, kind: 'needs_human', at: position.stepId, reason: stop });
+        checkpoint = await decide(store, `budget:after:${last?.id ?? 'start'}`, { source: position, findings: [], iterationDelta: 0, kind: 'needs_human', at: position.stepId, reason: stop }, options);
         continue;
       }
       return options.ownedElsewhere === true ? { kind: 'dispatch', checkpoint, stepId: position.stepId } : allocate(store, checkpoint, workflow, options, undefined);
@@ -164,7 +187,7 @@ export async function recoverWorkflow(store: WorkflowCheckpointStore, options: R
       if (release === undefined) {
         return held(checkpoint, last.decision);
       }
-      checkpoint = await decide(store, `release:${attempt}`, release);
+      checkpoint = await decide(store, `release:${attempt}`, release, options);
       continue;
     }
     const join = record.disposition === 'active' && checkpoint.joins !== undefined && Object.hasOwn(checkpoint.joins, attempt) ? checkpoint.joins[attempt]! : undefined;
@@ -195,7 +218,7 @@ export async function recoverWorkflow(store: WorkflowCheckpointStore, options: R
     if (record.disposition === 'interrupted') {
       const stop = dispatchBudgetStop(workflow, checkpoint.usage);
       if (stop !== undefined) {
-        checkpoint = await decide(store, `budget:${attempt}`, { source: position, findings: [], iterationDelta: 0, kind: 'needs_human', at: position.stepId, reason: stop });
+        checkpoint = await decide(store, `budget:${attempt}`, { source: position, findings: [], iterationDelta: 0, kind: 'needs_human', at: position.stepId, reason: stop }, options);
         continue;
       }
       return options.ownedElsewhere === true ? { kind: 'dispatch', checkpoint, stepId: position.stepId } : allocate(store, checkpoint, workflow, options, attempt);
@@ -207,7 +230,7 @@ export async function recoverWorkflow(store: WorkflowCheckpointStore, options: R
       if (outcome.kind === 'pending') {
         throw new Error('A completed group attempt has outstanding children.');
       }
-      checkpoint = await decide(store, `join:${attempt}`, outcome.decision);
+      checkpoint = await decide(store, `join:${attempt}`, await routed(checkpoint, attempt, outcome.decision, options), options);
       continue;
     }
     const result = checkpoint.results[record.stepId];
@@ -216,7 +239,7 @@ export async function recoverWorkflow(store: WorkflowCheckpointStore, options: R
     if (decision.kind === 'wait') {
       return { kind: 'waiting', checkpoint, decision, until: decision.providerLimit.resets_at };
     }
-    checkpoint = await decide(store, `${limited ? 'reset' : 'result'}:${attempt}`, decision);
+    checkpoint = await decide(store, `${limited ? 'reset' : 'result'}:${attempt}`, await routed(checkpoint, attempt, decision, options), options);
   }
   throw new Error('The workflow recovery did not settle.');
 }
@@ -249,7 +272,7 @@ async function replayJoin(store: WorkflowCheckpointStore, start: WorkflowCheckpo
     return { kind: 'children', checkpoint, groupAttempt, children: outcome.outstanding.map((each) => ({ ...each })) };
   }
   checkpoint = await store.completeAttempt(outcome.result, {});
-  return { checkpoint: await decide(store, `join:${groupAttempt}`, outcome.decision) };
+  return { checkpoint: await decide(store, `join:${groupAttempt}`, await routed(checkpoint, groupAttempt, outcome.decision, options), options) };
 }
 
 // A delivery step that did not complete (ADR 0006's delivery exception): an active attempt marked
@@ -272,8 +295,13 @@ function contextOf(checkpoint: WorkflowCheckpointV1, now: number): WorkflowConte
 }
 
 // A decision staged and applied under its ID.
-async function decide(store: WorkflowCheckpointStore, id: string, decision: WorkflowDecision): Promise<WorkflowCheckpointV1> {
-  await store.stageDecision(id, decision);
+// A decision staged, its proof rechecked (options.holds) and applied; one whose proof no longer holds
+// is left pending, so step 2 ends the recovery on it (proof_lost) before anything is applied.
+async function decide(store: WorkflowCheckpointStore, id: string, decision: WorkflowDecision, options: Pick<RecoveryOptions, 'holds'>): Promise<WorkflowCheckpointV1> {
+  const staged = await store.stageDecision(id, decision);
+  if (options.holds !== undefined && !(await options.holds(staged, id, decision))) {
+    return staged;
+  }
   return store.applyDecision(id);
 }
 

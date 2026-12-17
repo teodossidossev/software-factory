@@ -6,8 +6,9 @@
 // hidden for a job without any; an e2e attempt's summary, screenshots (served as image/png),
 // exclusions and omissions, and their refusals; the paired screenshots (SF-397) after the last
 // review, each case's Base, Change and Diff and the failed cases, a capture without pairs, their PNGs
-// served as image/png, the live refresh on their events and the current result's confirmation.
-// Script checks, not browser acceptance.
+// served as image/png, the live refresh on their events and the current result's confirmation; an
+// e2e attempt's comparison with its frozen target as "Baseline comparison", its redacted text
+// served, a foreign one refused. Script checks, not browser acceptance.
 import assert from 'node:assert/strict';
 import { mkdir, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -16,6 +17,7 @@ import { jobDetail } from '../src/dashboard-payloads.js';
 import type { JobStore } from '../src/jobs.js';
 import { Redactor } from '../src/redact.js';
 import { type E2eArtifacts, MAX_SCREENSHOT_BYTES, PNG_SIGNATURE } from '../src/e2e-artifacts.js';
+import { comparisonText, type E2eBaselineComparison } from '../src/e2e-baseline-report.js';
 import { OutputTail, recordCommandResult, saveDashboardScreenshots } from '../src/result-evidence.js';
 import { commandClassic, recordCheckResult, writeResult, writeResultAt } from '../src/review-result-store.js';
 import { type CommandOutcome, commandResult, metricsOf, type ResultEvidence, type ReviewResult, verdictResult, visualResult } from '../src/review-results.js';
@@ -686,4 +688,67 @@ test('Confirm screenshots from another device asks for the ticket first (it lets
   page.$('remote-confirm-ok').click();
   await page.flush();
   assert.deepEqual(page.requests.filter((request) => request.method === 'POST').map((request) => [request.path, JSON.parse(request.body ?? '{}')]), [['api/jobs/app/T-1/screenshots-confirm', { sha256, confirm: 'T-1' }]]);
+});
+
+// ---------- The comparison with the frozen target ----------
+
+// A failed e2e attempt of app/T-1 on iteration 1 compared with its frozen target; the result as read back.
+async function comparedAttempt(jobs: JobStore, comparison: E2eBaselineComparison): Promise<ReviewResult> {
+  const failed: CommandOutcome = { status: 'fail', reason: 'exit 1', classicReason: null, reusedFrom: null };
+  const startedAt = '2026-12-11T10:20:00.000Z';
+  await recordCommandResult({ workspace: 'app', ticket: 'T-1', stateDir: join(jobs.root, '..'), cwd: '/wt' }, { step: 'e2e', jobDir: jobs.dir('app', 'T-1'), iteration: 1, startedAt, output: undefined, comparison },
+    (s, id, files) => commandResult('e2e', 1, failed, files, { startedAt, endedAt: END }, s, id), { redactor: async () => scrub });
+  const found = (await readdir(jobs.dir('app', 'T-1'))).filter((name) => name.startsWith('e2e-1.result-')).sort().at(-1)!;
+  return JSON.parse(await readFile(join(jobs.dir('app', 'T-1'), found), 'utf8')) as ReviewResult;
+}
+
+test('the evidence GET of an e2e comparison: its authorized text as text/plain, labels redacted; a foreign, unlisted, renamed or linked comparison file is an empty 404', async () => {
+  await withDashboard('dash-e2e-comparison', fakeActions(), async (dashboard, { jobs }) => {
+    const comparison: E2eBaselineComparison = {
+      disposition: 'fixable', target_commit: 'e'.repeat(40), started_at: START, ended_at: END, reason: '1 of the 2 failed specs passed at the target',
+      pairs: [{ id: 'login.cy.ts', target: 'passed' }, { id: `${process.env.HOME ?? '/home/someone'}/.ssh/id_rsa spec`, target: 'failed' }],
+    };
+    const result = await comparedAttempt(jobs, comparison);
+    const file = result.evidence.find((each) => each.kind === 'comparison')!;
+    assert.equal(file.path, `evidence/e2e/${result.attempt}/baseline-comparison.txt`);
+    const reply = await fetchRaw(evidenceUrl(dashboard.url, result, file.path));
+    assert.deepEqual([reply.status, reply.headers['content-type'], reply.body], [200, 'text/plain; charset=utf-8', comparisonText(comparison, scrub)]);
+    assert.match(reply.body, /- failed, then passed: login\.cy\.ts\n- failed, then failed: spec 2\n/u);
+    assert.doesNotMatch(reply.body, /\.ssh/u);
+    const refusedWith = async (url: URL): Promise<void> => {
+      const answer = await fetchRaw(url);
+      assert.deepEqual([answer.status, answer.body], [404, ''], String(url));
+    };
+    // Another job's route, and the same name in a tests attempt's folder the tests result does not list.
+    await refusedWith(evidenceUrl(dashboard.url, result, file.path, 'T-0'));
+    const tests = await writeResult(join(jobs.dir('app', 'T-1'), 'tests-1.json'), START, (attempt) =>
+      commandResult('tests', 1, { status: 'fail', reason: 'exit 1', classicReason: null, reusedFrom: null }, { evidence: [], omissions: [] }, { startedAt: START, endedAt: END }, scrub, attempt));
+    const testsResult = JSON.parse(await readFile(tests, 'utf8')) as ReviewResult;
+    await mkdir(join(jobs.dir('app', 'T-1'), 'evidence', 'tests', testsResult.attempt), { recursive: true });
+    await writeFile(join(jobs.dir('app', 'T-1'), 'evidence', 'tests', testsResult.attempt, 'baseline-comparison.txt'), 'forged');
+    await refusedWith(evidenceUrl(dashboard.url, testsResult, `evidence/tests/${testsResult.attempt}/baseline-comparison.txt`));
+    // A file beside it the result does not list, then a link in its place.
+    const folder = join(jobs.dir('app', 'T-1'), 'evidence', 'e2e', result.attempt);
+    await writeFile(join(folder, 'other-comparison.txt'), 'forged');
+    await refusedWith(evidenceUrl(dashboard.url, result, `evidence/e2e/${result.attempt}/other-comparison.txt`));
+    await rm(join(folder, 'baseline-comparison.txt'));
+    await symlink(join(folder, 'other-comparison.txt'), join(folder, 'baseline-comparison.txt'));
+    await refusedWith(evidenceUrl(dashboard.url, result, file.path));
+  });
+});
+
+test('an e2e attempt compared with its frozen target shows its comparison as "Baseline comparison", one click away', async () => {
+  const compared = '20261211T115000000Z-00000026';
+  const file = (kind: string, name: string, note: string) => ({ kind, path: `evidence/e2e/${compared}/${name}`, note, producer: 'e2e', created_at: END });
+  const page = await openJob(detail([{
+    ...result('e2e', compared, 2, 'fail', []), reason: 'exit 1',
+    evidence: [file('log', 'output.log', 'the output'), file('comparison', 'baseline-comparison.txt', 'comparison with the frozen delivery target')],
+  }]));
+  const [block] = page.$('review-results-body').children as FakeElement[];
+  const [attempt] = block!.querySelector('ul.findings')!.children as FakeElement[];
+  assert.deepEqual(attempt!.querySelectorAll('.expected').map((line) => line.textContent), ['output.log (the output)', 'Baseline comparison']);
+  const link = attempt!.querySelectorAll('a').at(-1)!;
+  assert.deepEqual([link.textContent, link.href, link.target, link.rel], [
+    'Baseline comparison', `api/jobs/app/T-1/evidence?attempt=${compared}&path=${encodeURIComponent(`evidence/e2e/${compared}/baseline-comparison.txt`)}`, '_blank', 'noopener noreferrer',
+  ]);
 });

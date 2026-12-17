@@ -157,7 +157,31 @@ class Checker {
       this.#parallelSkills();
     }
     this.#transitions();
+    this.#baselines();
     return this.problems;
+  }
+
+  // A command binding that opts into the E2E comparison (baseline) is run only by e2e command steps:
+  // each step naming it has an action (bindings.actions) of the handler e2e whose executor binding is
+  // a command one. The problem names the binding's baseline, the step's action as its alternative.
+  #baselines(): void {
+    const { executors = {}, actions = {}, commands = {} } = this.#workflow.bindings;
+    for (const [name, binding] of Object.entries(commands)) {
+      if (!('baseline' in binding) || binding.baseline === undefined) {
+        continue;
+      }
+      for (const placed of this.#steps) {
+        const step = placed.node as Step;
+        if (step.command !== name) {
+          continue;
+        }
+        const action = Object.hasOwn(actions, step.action) ? actions[step.action]! : undefined;
+        const executor = action !== undefined && Object.hasOwn(executors, action.executor) ? executors[action.executor]! : undefined;
+        if (action?.handler !== 'e2e' || executor?.kind !== 'command') {
+          this.#problem(['bindings', 'commands', name, 'baseline'], 'Only an e2e command step runs a command with a baseline.', [[...placed.path, 'action']]);
+        }
+      }
+    }
   }
 
   // The children of a parallel group bound to one action handler carry one skills list (absent and

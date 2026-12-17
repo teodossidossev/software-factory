@@ -138,12 +138,15 @@ function rrEvidenceLink(result: ReviewResultRow, file: ReviewResultRow['evidence
 // One kept file of an attempt on a line of its own: an output log by its name with its note after
 // it, an e2e summary as "Summary", a dashboard screenshot by its page and theme (its note, as
 // "#board [light]"), a failed spec's screenshot by its spec's label (its note), or by its file's name
-// when the label is empty or blank, so every screenshot has a link to click.
+// when the label is empty or blank, so every screenshot has a link to click; an e2e attempt's
+// comparison with the job's frozen delivery target as "Baseline comparison".
 function rrEvidenceLine(result: ReviewResultRow, file: ReviewResultRow['evidence'][number]): HTMLElement {
   const line = el('div', 'expected');
   const name = file.path.slice(file.path.lastIndexOf('/') + 1);
   if (file.kind === 'summary') {
     line.append(rrEvidenceLink(result, file, 'Summary'));
+  } else if (file.kind === 'comparison') {
+    line.append(rrEvidenceLink(result, file, 'Baseline comparison'));
   } else if (file.kind === 'screenshot' && result.step === 'dashboard_screenshots') {
     line.append(rrEvidenceLink(result, file, file.note.trim() === '' ? name : file.note));
   } else if (file.kind === 'screenshot') {

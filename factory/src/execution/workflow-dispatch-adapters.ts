@@ -37,7 +37,7 @@ import { isStockTransition, OWNERSHIP_FACTS, place, STOCK_EDGES } from '../workf
 import { isGroup } from '../workflow-schema.js';
 import type { VerifiedSnapshot } from '../workflow-snapshot.js';
 import type { EffectiveWorkflow } from '../workflow.js';
-import { type Check, FLOOR_UNMET, floorRetry, floorRetryAsked } from './workflow-command-adapters.js';
+import { type Check, comparisonStop, FLOOR_UNMET, floorRetry, floorRetryAsked } from './workflow-command-adapters.js';
 import { handedSays, heldSay, owedSays, requeueSay, retireSay, type RunnerRequest, sayDelivered, sayScope } from '../runner.js';
 import { repairEffects, settleDecisionJournals, settleJournal } from './continuation-effects.js';
 import { journalDone } from './continuation-journal.js';
@@ -280,8 +280,13 @@ export async function authorizedAccept(ports: { store: Pick<JobStorePort, 'jobs'
 // child, e2e_unavailable: the e2e child) of the current preparation attempt, completed, its bound
 // result read back of that check and the job's iteration, at needs_human with the command_proof's
 // outcome unavailable, or the iteration's record an Accept over an unavailable run
-// (readCommandCheck's accepted_unavailable). Refused (invalid_state) otherwise, before anything is written.
+// (readCommandCheck's accepted_unavailable). An e2e_unavailable stop of a failed run's comparison
+// with the job's frozen target is verified on the originating e2e attempt instead (comparisonStop):
+// the child's, or a standalone e2e step's own. Refused (invalid_state) otherwise, before anything is written.
 export async function verifiedUnavailable(jobs: Pick<JobStore, 'readTests' | 'dir'>, job: Job, checkpoint: WorkflowCheckpointV1, workflow: EffectiveWorkflow, code: string): Promise<void> {
+  if (code === 'e2e_unavailable' && (await comparisonStop(jobs.dir(job.workspace, job.ticket), job, checkpoint, workflow))) {
+    return;
+  }
   const check: Check | undefined = code === 'tests_unavailable' ? 'tests' : code === 'e2e_unavailable' ? 'e2e' : undefined;
   const found = check === undefined ? undefined : await checkChild(jobs.dir(job.workspace, job.ticket), checkpoint, workflow, check);
   const result = found?.result;
@@ -303,10 +308,25 @@ export { floorRetry, floorRetryAsked, OWNERSHIP_FACTS, STOCK_EDGES };
 // Whether the workflow routes a command at the checkpoint's position by an edge it declares, as
 // WorkflowRecovery.command evaluates it (the original stop's facts), with nothing written: a miss is its
 // fallback, which the dispatch refuses for the arbiter's classic-route answer, checked before that answer is consumed.
-export function commandRouted(snapshot: Pick<VerifiedSnapshot['payload'], 'template_id' | 'workflow'>, checkpoint: WorkflowCheckpointV1, kind: CommandKind, stopCode: string, context: WorkflowContext): boolean {
+// from: the result the command's edges are matched on in place of the position's (comparisonRetryFrom).
+export function commandRouted(snapshot: Pick<VerifiedSnapshot['payload'], 'template_id' | 'workflow'>, checkpoint: WorkflowCheckpointV1, kind: CommandKind, stopCode: string, context: WorkflowContext, from?: WorkflowResult): boolean {
   const facts = snapshot.template_id === 'classic' ? commandFacts(checkpoint, snapshot.workflow, stopCode) : {};
   return (snapshot.workflow.transitions ?? []).some((transition) => isCommandEdge(transition, kind))
-    && evaluateCommand(snapshot.workflow, positionOf(checkpoint), kind, { ...context, facts: { ...context.facts, ...facts } }).kind === 'decision';
+    && evaluateCommand(snapshot.workflow, positionOf(checkpoint), kind, { ...context, facts: { ...context.facts, ...facts } }, from).kind === 'decision';
+}
+
+// The result a Retry or a Say at an inconclusive E2E comparison's stop is matched on (evaluateCommand's
+// from), for WorkflowRecovery.command and the arbiter's route admission alike: the position's own failed
+// result projected as needs_human (the e2e check that could not run), when the stop is e2e_unavailable
+// and comparisonStop verifies it on the originating e2e attempt; undefined otherwise (the edges match
+// the position's result as it is). An Accept is never projected: its authority is the failed result.
+export async function comparisonRetryFrom(jobDir: string, job: Job, checkpoint: WorkflowCheckpointV1, workflow: EffectiveWorkflow, kind: CommandKind, stopCode: string | undefined): Promise<WorkflowResult | undefined> {
+  const position = checkpoint.position;
+  const atPosition = position.attempt === null ? undefined : checkpoint.results[position.stepId];
+  if ((kind !== 'retry' && kind !== 'say') || stopCode !== 'e2e_unavailable' || atPosition === undefined || atPosition.attempt !== position.attempt || atPosition.status !== 'fail') {
+    return undefined;
+  }
+  return (await comparisonStop(jobDir, job, checkpoint, workflow)) ? { ...atPosition, status: 'needs_human', findings: [] } : undefined;
 }
 
 // The stock edge a decision takes: its rule's edge, in a run frozen from the classic template, exactly one

@@ -19,6 +19,7 @@
 // SHA-256 (src/workflow-snapshot.ts's canonicalSha256) of the intent's fields but key and attempt.
 import { z } from 'zod';
 import type { DeliveryResultRef } from './review-result-store.js';
+import { BASELINE_DISPOSITIONS, type E2eBaselineDisposition } from './e2e-baseline-report.js';
 import { ATTEMPT_ID, attemptId as newAttemptId, DELIVERY_STEPS, type DeliveryStep, RESULT_SEVERITIES, RESULT_STATUSES, RESULT_STEPS, type ResultStep } from './review-results.js';
 import type { CommandSource } from './test-command.js';
 import type { LimitProvider } from './usage-limit.js';
@@ -81,6 +82,18 @@ export interface AttemptRecord {
   admitted_at?: string;
   // The sessions of the attempt already charged to the totals, by their records' ids (src/execution/workflow-sessions.ts).
   settled_sessions?: string[];
+  // A failed e2e attempt's comparison with the job's frozen delivery target (src/workflow-e2e-baseline.ts).
+  e2eBaseline?: E2eBaselineRecord;
+}
+
+// The comparison a completed e2e attempt carries: its verdict, the target commit it ran at, and its
+// evidence file as bound: the path relative to the job's folder and the SHA-256 of its bytes (both
+// null when the file could not be kept or read back, which proves nothing).
+export interface E2eBaselineRecord {
+  disposition: E2eBaselineDisposition;
+  target_commit: string;
+  path: string | null;
+  sha256: string | null;
 }
 
 // A parallel group's attempt as it runs: its plan, each planned child's current attempt, and the
@@ -224,6 +237,7 @@ const stopReason = z.union([
   z.strictObject({
     code: z.literal('cost_cap'), usage: z.enum(['claude_usd', 'codex_tokens']), provider, measured_total: z.number().min(0), effective_cap: z.number().positive(), source: z.enum(['absolute', 'calibrated']),
   }).refine((reason) => USAGE_OF[reason.provider] === reason.usage && reason.measured_total >= reason.effective_cap),
+  z.strictObject({ code: z.enum(['e2e_baseline_reproduced', 'e2e_baseline_no_fix', 'e2e_baseline_inconclusive']) }),
 ]);
 const rule = z.union([z.strictObject({ kind: z.enum(['entry', 'sequential', 'complete', 'provider_reset']) }), z.strictObject({ kind: z.literal('edge'), ...edgeRef })]);
 const decisionBase = { source, findings: z.array(finding), iterationDelta: z.union([z.literal(0), z.literal(1)]), incrementEdgeIndex: count.optional() };
@@ -252,8 +266,9 @@ const resultRefSchema = z.strictObject({ attempt: attemptId, path: z.string().mi
 const attemptRecord = z.strictObject({
   stepId: id, startedAt: time, usageKeys: z.array(provider), disposition: z.enum(['active', 'interrupted', 'completed']), artifacts: z.array(z.string()),
   adapterAttempt: attemptId.optional(), resultRef: resultRefSchema.optional(), sourceRef: commandSource.optional(),
-  accept: z.strictObject({ at: time, code: id, targetAttempt: attemptId }).optional(), admitted_at: time.optional(),
-  settled_sessions: z.array(attemptId).optional(),
+  accept: z.strictObject({ at: time, code: id, targetAttempt: attemptId }).optional(),
+  admitted_at: time.optional(), settled_sessions: z.array(attemptId).optional(),
+  e2eBaseline: z.strictObject({ disposition: z.enum(BASELINE_DISPOSITIONS), target_commit: z.string().regex(COMMIT), path: z.string().min(1).nullable(), sha256: sha256.nullable() }).optional(),
 });
 const joinRecord = z.strictObject({
   plan: z.strictObject({ groupId: id, groupAttempt: attemptId, childIds: z.array(id) }),
@@ -604,6 +619,21 @@ export function activeAttempt(checkpoint: WorkflowCheckpointV1, attempt: string)
     throw conflict();
   }
   return record;
+}
+
+// A completed attempt's record on the checkpoint's copy: completed, the artifacts it kept added once,
+// and a completion's E2E comparison kept (a copy) only on an e2e child's or a standalone e2e step's
+// attempt, never a parallel group's, which keeps its joined result alone (checkpoint malformed, before
+// anything changes).
+export function markCompleted(checkpoint: WorkflowCheckpointV1, record: AttemptRecord, attempt: string, artifacts: readonly string[], baseline: E2eBaselineRecord | undefined): void {
+  if (baseline !== undefined && checkpoint.joins?.[attempt] !== undefined) {
+    throw stateError('checkpoint', 'malformed');
+  }
+  record.disposition = 'completed';
+  record.artifacts = [...new Set([...record.artifacts, ...artifacts])];
+  if (baseline !== undefined) {
+    record.e2eBaseline = { ...baseline };
+  }
 }
 
 // Refuses (checkpoint_conflict) ending the attempt this way while an effect it intended is not

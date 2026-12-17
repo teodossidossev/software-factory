@@ -204,7 +204,7 @@ On 2026-12-12, the user approved the Part 3 and Parts 4–5 splits and their rec
 - The user can waive a named principle with a recorded reason by approving the exact Task before its check (coordinator default).
 - `test_behaviour` applies to `ui` or `nontrivial` and requires selected tests to fail on the base and pass on the change.
 - The `prove_it_works` plan flag, normally on for product Tasks and off for factory Tasks, requires fresh e2e or, where e2e is absent, `live_check` to exercise the running change.
-- Opted-in e2e reruns exact failed specs at the frozen target SHA, skips Fix for reproduced failures and routes inconclusive results to infrastructure.
+- Opted-in e2e: Rerun the exact failed specs at the frozen target SHA. Skip Fix for reproduced failures and route inconclusive comparisons to infrastructure. Accept meets the floor only over a proved primary failure. An E2E command that could not run requires an infrastructure rerun. Comparison evidence earns no floor credit.
 
 ### Last-review triage, screenshots and hand-over
 

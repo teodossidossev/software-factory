@@ -9,6 +9,7 @@
 // (attachCommandResult): a failure there is logged as a gap of its own, the classic outcome stands.
 import { dirname } from 'node:path';
 import type { E2eArtifacts } from '../e2e-artifacts.js';
+import type { E2eBaselineComparison } from '../e2e-baseline-report.js';
 import type { FactoryError } from '../errors.js';
 import { worktreeTree } from '../guard.js';
 import { type Job, type JobStore, now } from '../jobs.js';
@@ -94,11 +95,14 @@ async function record(jobs: JobStore, job: Job, step: CommandStep, cwd: string, 
 // merge, else the job's), its output as it came (undefined: no command ran), an e2e run's report
 // (E2eRun.onArtifacts; undefined: none collected), and what its proof binds: the tree the command
 // saw, captured before it ran (undefined: not known), and the original pass a reuse stands for.
+// comparison: a failed e2e run's comparison with the job's frozen delivery target
+// (src/execution/e2e-baseline.ts), kept beside its attempt; undefined for every other run.
 export interface CommandRun {
   cwd: string;
   output?: OutputTail;
   artifacts?: E2eArtifacts;
   proof?: { tree?: string; source?: CommandSource };
+  comparison?: E2eBaselineComparison;
 }
 
 // The tree and source a run's proof binds, as its result and its attachment both hold them: the
@@ -129,6 +133,7 @@ export async function recordCommandRun(jobs: JobStore, job: Job, step: 'tests' |
   const proof: CommandProof = { command_sha256: commandSha256(classic.command), started_at: classic.started_at, ended_at: classic.ended_at, outcome: proofOutcome(classic), ...binding(run, classic) };
   return record(jobs, job, step, run.cwd, {
     iteration: job.iteration, startedAt: classic.started_at, output: fresh ? run.output : undefined, artifacts: fresh ? run.artifacts : undefined,
+    ...(fresh && step === 'e2e' && run.comparison !== undefined ? { comparison: run.comparison } : {}),
   }, commandOutcome(classic), classic.ended_at, proof, step === 'e2e' && fresh ? classic.failed_tests : undefined);
 }
 

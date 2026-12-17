@@ -158,10 +158,12 @@ async function unifiedRuns(jobs: JobStore, job: Job, step: 'tests' | 'e2e'): Pro
 }
 
 // Whether the result's evidence proves its run: at least one file listed, each one readable as the
-// evidence route reads it (evidenceBytes).
+// evidence route reads it (evidenceBytes); an e2e attempt's comparison with the frozen target proves
+// nothing of the run and is left out.
 async function readableEvidence(jobs: JobStore, job: Job, result: ReviewResult): Promise<boolean> {
   const jobDir = jobs.dir(job.workspace, job.ticket);
-  return result.evidence.length > 0 && (await Promise.all(result.evidence.map((entry) => evidenceBytes(jobDir, result, entry.path)))).every((bytes) => bytes !== undefined);
+  const files = result.evidence.filter((entry) => entry.kind !== 'comparison');
+  return files.length > 0 && (await Promise.all(files.map((entry) => evidenceBytes(jobDir, result, entry.path)))).every((bytes) => bytes !== undefined);
 }
 
 // An archived run without its classic record: the latest unified result of the check proves a pass

@@ -8,8 +8,10 @@
 import { pushedBranch } from '../continues.js';
 import type { Forge, MergeRequestStatus } from '../forge.js';
 import { type Job, type JobMr, type JobState, now, sameMr } from '../jobs.js';
-import type { RemoteBranch } from './mr-steps.js';
 import type { JobStorePort, NoticePort } from './ports.js';
+
+// What became of the pushed branch on the host after sf mr merge: reason only with kept.
+export interface RemoteBranch { name: string; outcome: 'deleted' | 'gone' | 'kept'; reason?: string }
 
 export type MrAction = 'created' | 'reused' | 'merged' | 'updated' | 'found';
 

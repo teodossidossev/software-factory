@@ -123,7 +123,11 @@ export type StopReason =
   | ({ code: 'unresolved_edge_cap' } & EdgeRef)
   | { code: 'cost_cap' | 'usage_incomplete'; usage: UsageKey }
   // An enriched cost stop: what reached which cap (a legacy one names the usage alone).
-  | { code: 'cost_cap'; usage: UsageKey; provider: LimitProvider; measured_total: number; effective_cap: number; source: CapSource };
+  | { code: 'cost_cap'; usage: UsageKey; provider: LimitProvider; measured_total: number; effective_cap: number; source: CapSource }
+  // The E2E comparison's stops (src/workflow-e2e-baseline.ts): every failed spec failed at the frozen
+  // target too, the target passed some but the workflow offers no further E2E Fix, or the
+  // comparison proved nothing.
+  | { code: 'e2e_baseline_reproduced' | 'e2e_baseline_no_fix' | 'e2e_baseline_inconclusive' };
 
 // source: the position decided from; findings: the current result's, in their order;
 // iterationDelta and incrementEdgeIndex: what the caller charges.

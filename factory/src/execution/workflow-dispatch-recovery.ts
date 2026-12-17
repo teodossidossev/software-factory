@@ -44,6 +44,7 @@ import type { EffectiveCaps } from '../workflow-budget.js';
 import { budgetStopNow, publishBudgetNotes, publishBudgetStop, publishBudgetWarning, refuseOverBudget, replayBudgetNotes } from './workflow-budget.js';
 import { evaluateCommand, evaluateSequential, type CommandKind, isCommandEdge, type WorkflowContext, type WorkflowDecision } from '../workflow-evaluator.js';
 import { recoverWorkflow } from '../workflow-recovery.js';
+import { baselineRecovery, comparisonAccept, OPTED_RETRY_REFUSAL, optedRetryAt, recoveredE2eStop, replaceUnfinished, STANDALONE_RETRY_REFUSAL, workflowRetryOf } from './e2e-baseline.js';
 import { readVerifiedSnapshot, type VerifiedSnapshot } from '../workflow-snapshot.js';
 import type { EffectiveWorkflow } from '../workflow.js';
 import { place } from '../workflow-graph.js';
@@ -54,7 +55,7 @@ import { type JobStorePort, type LockPort, lockedJob, type SettingsPort } from '
 import { checkAcceptable } from './test-step.js';
 import { type CommandRoute, type EngineSelector, jobEngine, phaseMove, phaseOf, runEngine, stopAction, type WorkflowSide, workflowStop } from './workflow-dispatch.js';
 import {
-  attemptProved, authorizedAccept, commandFacts, continuationAction, isDeliveryStep, openContinuation, originalStop, ownedRequest, pickUpContinuations, type ReplayContinuation, stepHandler, stockEdge, usageKeysOf,
+  attemptProved, authorizedAccept, commandFacts, comparisonRetryFrom, continuationAction, isDeliveryStep, openContinuation, originalStop, ownedRequest, pickUpContinuations, type ReplayContinuation, stepHandler, stockEdge, usageKeysOf,
   verifiedUnavailable, floorRetry, floorRetryAsked,
 } from './workflow-dispatch-adapters.js';
 import {
@@ -64,7 +65,7 @@ import { finalizeJournals, sayBindingOf } from './continuation-effects.js';
 import { hookStopOf } from '../workflow-hook-checkpoint.js';
 import { publishHookStop } from './workflow-hook-holds.js';
 import { withJournal } from './continuation-journal.js';
-import type { LedgerEntry } from '../ledger.js';
+import type { ReplayAdapters } from './workflow-dispatch-pickup.js';
 import { visualOutcome } from './workflow-visual.js';
 import { checkLastReviewSend } from '../last-review-choices.js';
 import { dismissedToCommit, replayTriage } from './workflow-last-review-triage.js';
@@ -154,42 +155,11 @@ export function contextOf(checkpoint: WorkflowCheckpointV1, at: number, budget: 
   return { facts, edgeCapSettings, results: checkpoint.results, usage: checkpoint.usage, now: at, ...(providerLimit !== undefined ? { providerLimit } : {}), ...(budget !== undefined ? { budget } : {}) };
 }
 
-// The classic turn of a working job sent again, as Resume sends it: session resume, "Continue where
-// you stopped." on the job's session; fresh, a new session with the turn's prompt (the job's rules
-// and findings first; the first prompt at iteration 0). Nothing when a turn of the job runs in this
-// process; else replace (the interrupted attempt replaced in the checkpoint) first. Only under the
-// operation lock.
-export type Resend = (job: Job, replace: () => Promise<void>, session: 'resume' | 'fresh') => Promise<void>;
-
 // Whether a recorded session can be resumed, by the classic Go on's check (ControlPart.resumePrompt):
 // classic resumes the job's own session while job.session_id is set; any other session, or none, is
 // not available, and the turn starts fresh.
 export function sessionUsable(job: Pick<Job, 'session_id'>, reference: string | null): boolean {
   return job.session_id !== null && reference === job.session_id;
-}
-
-// The classic entry points the runner's pickup replays a workflow job's interrupted step with: the
-// turn sent again (resend); MR preparation from its first step not settled (MrPart.replayPreparation);
-// a turn's applied decision whose publication was cut off: the job to awaiting_review and its review
-// round (republishTurn). Each only under the operation lock, in the runner.
-export interface ReplayAdapters {
-  resend?: Resend;
-  replayPreparation?: (job: Job, captureSince?: string) => Promise<void>; // captureSince: the preparation's or the capture's attempt began then
-  // The paired screenshots or the evidence check after them: the MR draft validated again, the walk on from the cursor (MrPart.replayVisual).
-  replayVisual?: (job: Job) => Promise<void>;
-  republishTurn?: (job: Job) => Promise<void>;
-  // A check's Fix decision applied, its Fix turn never sent: the classic Tests or E2E Fix.
-  replayCheckFix?: (job: Job) => Promise<void>;
-  // The classic going on after a decision's settlement (TurnsPart.goOn), under the lock.
-  goOn?: (job: Job, ledger: LedgerEntry[]) => Promise<unknown>;
-  // An open continuation's classic handler run again (pickUpContinuations), outside the lock.
-  replay?: ReplayContinuation;
-  // A consumed decision's classic route run again: its native command, pinned, in its journal (resumeDecisions), outside the lock.
-  replayClassic?: (job: Job, key: string, kind: 'accept' | 'simplify' | 'retry') => Promise<unknown>;
-  // The last review's triage carried out (workflow-last-review-triage.ts): a selection's Fix from the stop (TurnsPart.fix) and a
-  // dismissal's MR preparation resumed up to its commit (MrPart.replayPreparation), under the lock.
-  triageFix?: (job: Job, content: string, byUser: boolean) => Promise<unknown>;
-  resumePrecommit?: (job: Job) => Promise<unknown>;
 }
 
 // The steps whose recorded session the Implementer's turns resume.
@@ -351,6 +321,7 @@ export class WorkflowRecovery implements WorkflowSide {
       isDelivery: (stepId) => isDeliveryStep(workflow, stepId),
       // A decision request's hold first: a held job replays nothing (src/execution/workflow-decisions.ts).
       restoreHold: (checkpoint) => restoreDecisionHold(this.#ports, job, checkpoint),
+      ...baselineRecovery(this.#ports, job, workflow), // an e2e comparison's routing and its proof's recheck (else the recovery stop below)
       ...(manualReset && recovery.checkpoint !== undefined ? { manualReset: positionOf(recovery.checkpoint) } : {}),
     });
     if (outcome.kind === 'no_checkpoint' || outcome.kind === 'held') {
@@ -392,14 +363,15 @@ export class WorkflowRecovery implements WorkflowSide {
       }, session);
     } else if (outcome.kind === 'running' && current.state === 'preparing_mr' && join !== undefined && this.#adapters.replayPreparation !== undefined) {
       // MR preparation's runner ended during a check or a frozen join's MR text turn: each child not completed is replaced (no failure,
-      // no counter), and the preparation goes on from its first step not settled; a capture older than the preparation runs afresh.
-      for (const childId of join.plan.childIds) {
-        const child = join.childAttempts[childId]!;
-        if (outcome.checkpoint.attempts[child]?.disposition !== 'completed') {
-          await recovery.store.replaceChild(outcome.attempt, childId, new Date(now).toISOString(), {}, usageKeysOf(workflow, childId));
-        }
-      }
-      await this.#adapters.replayPreparation(current, outcome.checkpoint.attempts[outcome.attempt]!.startedAt);
+      // no counter), and the preparation goes on from its first step not settled; a capture older than the preparation runs afresh,
+      // as does a replaced e2e child that opts into the E2E comparison (replaceUnfinished).
+      const fresh = await replaceUnfinished(this.#ports, current, recovery.store, workflow, outcome.checkpoint, outcome.attempt, new Date(now).toISOString());
+      await this.#adapters.replayPreparation(current, outcome.checkpoint.attempts[outcome.attempt]!.startedAt, fresh);
+    } else if (outcome.kind === 'running' && current.state === 'preparing_mr' && join === undefined && stepHandler(workflow, outcome.stepId) === 'e2e' && this.#adapters.replayPreparation !== undefined) {
+      // A standalone e2e step whose runner ended during its run: its attempt replaced (no failure, no counter) and run afresh.
+      const interrupted = await recovery.store.interruptAttempt(outcome.attempt, {});
+      await recovery.store.beginAttempt(positionOf(interrupted), new Date(now).toISOString(), usageKeysOf(workflow, outcome.stepId));
+      await this.#adapters.replayPreparation(current, undefined, 'e2e');
     } else if (outcome.kind === 'running' && current.state === 'preparing_mr' && this.#adapters.replayVisual !== undefined && visualReplay(workflow, outcome.stepId)) {
       // The paired screenshots (or the evidence check after them): a published capture is settled at its gate, never captured
       // again; an interrupted one is replaced (no failure, no counter) and captured again; the MR draft is not written again.
@@ -421,7 +393,7 @@ export class WorkflowRecovery implements WorkflowSide {
     } else if (outcome.kind === 'delivery_interrupted') {
       // Recovery pinned the run (delivery): job.json mirrors it, and the classic recovery has the step.
       await this.#repairMirror(current, outcome.checkpoint);
-    } else if (outcome.kind === 'needs_human') {
+    } else if (outcome.kind === 'needs_human' || outcome.kind === 'proof_lost') {
       await stopInvalidRecovery(this.#ports, current);
     } else if ((outcome.kind === 'human_stop' || outcome.kind === 'cost_stop') && last !== null) {
       await this.publish(current, workflow, last.id, outcome.decision);
@@ -468,6 +440,11 @@ export class WorkflowRecovery implements WorkflowSide {
         await store.amend((next) => (next.attempts[begun]!.admitted_at = new Date(at).toISOString(), true));
       }
     });
+  }
+
+  // WorkflowSide.workflowRetry: the request's own record in the checkpoint, by workflowRetryRequest (none, or data that cannot be read: false).
+  workflowRetry(job: Job, requestId: string): Promise<boolean> {
+    return workflowRetryOf(this.#ports, job, requestId);
   }
 
   // Send while the data is invalid refuses (workflow_recovery_invalid), after a pending decision's.
@@ -537,6 +514,8 @@ export class WorkflowRecovery implements WorkflowSide {
       await (request.kind === 'say' ? checkLastReviewSend(this.#store.jobs, current, request.message) : undefined);
       await this.#checkUnavailableAccept(current, kind);
       const floor = floorRetryAsked(current, kind, declared && checkpoint !== undefined);
+      // An opted-in e2e step's Retry at e2e_unavailable runs on a declared Retry route only (optedRetryAt refuses it undeclared, never a fallback).
+      const optedRetry = await optedRetryAt(this.#ports, current, kind, checkpoint, declared);
       // A classic handler past the frozen budget would launch more work: refused, the cost stop Stop-only (refuseOverBudget).
       const fallback = async (): Promise<{ kind: 'fallback' }> => (await refuseOverBudget(this.#store.jobs, current, snapshot, checkpoint), { kind: 'fallback' } as const);
       if (!declared || checkpoint === undefined) {
@@ -559,12 +538,19 @@ export class WorkflowRecovery implements WorkflowSide {
       }
       const context = contextOf(checkpoint, Date.now(), budgetOf(snapshot));
       const facts = snapshot.payload.template_id === 'classic' ? commandFacts(checkpoint, workflow, stop?.code) : {};
-      const evaluated = floor ? await floorRetry(this.#store.jobs, current, snapshot.payload, checkpoint, this.#ports.settings, { ...context, facts: { ...context.facts, ...facts } }, (stepId) => stepHandler(workflow, stepId)) : evaluateCommand(workflow, position, kind, { ...context, facts: { ...context.facts, ...facts } });
+      // An inconclusive E2E comparison's stop: Retry and Say matched on the failed result projected as needs_human (comparisonRetryFrom, as the arbiter's admission).
+      const projected = floor ? undefined : await comparisonRetryFrom(dir, current, checkpoint, workflow, kind, stop?.code);
+      const evaluated = floor ? await floorRetry(this.#store.jobs, current, snapshot.payload, checkpoint, this.#ports.settings, { ...context, facts: { ...context.facts, ...facts } }, (stepId) => stepHandler(workflow, stepId)) : evaluateCommand(workflow, position, kind, { ...context, facts: { ...context.facts, ...facts } }, projected);
+      if (evaluated.kind !== 'decision' && ((kind === 'retry' && projected !== undefined) || optedRetry)) throw new FactoryError('invalid_state', OPTED_RETRY_REFUSAL);
       if (evaluated.kind !== 'decision') {
         return fallback();
       }
       const id = `command:${kind}:${position.attempt ?? 'none'}`;
       const stock = evaluated.decision.kind === 'needs_human' ? undefined : stockEdge(snapshot.payload, evaluated.decision);
+      const stopReason = evaluated.decision.kind === 'needs_human' ? evaluated.decision.reason.code : undefined;
+      // An opted-in e2e step's own declared Retry (no stock edge) is not carried out live: refused before anything is staged.
+      // A budget stop (cost_cap, usage_incomplete) has no stock edge either: it is staged and published below, not refused here.
+      if (optedRetry && stock === undefined && stopReason !== 'cost_cap' && stopReason !== 'usage_incomplete') throw new FactoryError('invalid_state', STANDALONE_RETRY_REFUSAL);
       if (stock !== undefined && stop !== undefined) {
         if (!(await attemptProved(dir, checkpoint))) {
           await this.stopInvalidRecovery(current);
@@ -657,7 +643,9 @@ export class WorkflowRecovery implements WorkflowSide {
       return;
     }
     const check = code === 'e2e_unavailable' ? 'e2e' : 'tests';
-    checkAcceptable(await this.#store.jobs.readTests(job.workspace, job.ticket, job.iteration, check), check, job.iteration, true);
+    const record = await this.#store.jobs.readTests(job.workspace, job.ticket, job.iteration, check);
+    checkAcceptable(record, check, job.iteration, true);
+    comparisonAccept(check, record); // an inconclusive E2E comparison's stop: refused
   }
 
   // A decision's publication on job.json, once per decision ID (workflow_decision, written with the
@@ -669,7 +657,7 @@ export class WorkflowRecovery implements WorkflowSide {
     }
     const marked: Job = { ...job, workflow_decision: id };
     if (decision.kind === 'needs_human') {
-      const stop = workflowStop(decision.reason, decision.at);
+      const stop = workflowStop(decision.reason, decision.at, await recoveredE2eStop(this.#ports, job, decision)); // an e2e run that could not run keeps e2e_unavailable
       // A bound, proved stop is staged as a decision request (src/execution/workflow-decisions.ts).
       const error = stop.kind === 'stop' ? (await decisionRequestFor(this.#ports, job, decision, stop.error)) ?? stop.error : undefined;
       switch (error === undefined ? undefined : stopAction(job.state)) {

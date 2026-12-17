@@ -76,7 +76,8 @@ import { AutoLand, type AutoLandPorts } from './execution/auto-land.js';
 import { Core } from './execution/core.js';
 import type { CheckResult, ExclusiveScope, MrInput, MrOutcome, MrSaved, MrStatusOutcome, MrView, Resumed, Retired, StateListener } from './execution/dto.js';
 import { type HandoverRunning, HandoverPart } from './execution/handover-steps.js';
-import { MrPart, type RemoteBranch } from './execution/mr-steps.js';
+import { MrPart } from './execution/mr-steps.js';
+import type { RemoteBranch } from './execution/mr-landing.js';
 import type { JobStorePort, LivePort, LockPort, NoticePort, RunnerPort, SettingsPort, StopPort } from './execution/ports.js';
 import { ReviewsPart } from './execution/reviews.js';
 import type { ExecutionOptions } from './execution/shared.js';
@@ -86,7 +87,8 @@ import { TurnsPart } from './execution/turns.js';
 import { type ArbiterOptions, WorkflowArbiter } from './execution/workflow-arbiter.js';
 import { currentProposal, proposalLine } from './workflow-arbiter.js';
 import { WorkflowDispatch } from './execution/workflow-dispatch.js';
-import { checkpointStore, WorkflowRecovery } from './execution/workflow-dispatch-recovery.js';
+import { checkpointStore, stopInvalidRecovery, WorkflowRecovery } from './execution/workflow-dispatch-recovery.js';
+import { baselineFixContent, comparedFix } from './execution/e2e-baseline.js';
 import { retriedCheck } from './execution/workflow-command-adapters.js';
 import { pendingFixLaunch } from './execution/continuation-effects.js';
 import { withJournal } from './execution/continuation-journal.js';
@@ -229,8 +231,9 @@ export class Execution implements RunnerWork {
       replay: (job: Job, key: string, request: Exclude<RunnerRequest, { kind: 'turn' }>) => core.continueOnFirstChange(job, key, () => control.apply(request)),
       // A consumed decision's classic route run again: its native command pinned (command) at its first change, in its journal.
       replayClassic: (job: Job, key: string, kind: 'accept' | 'simplify' | 'retry') => withJournal(core.jobs, config.stateDir, job, key, () => core.pinOnFirstChange(job, 'command', () => control.apply({ kind }))),
-      // MR preparation from its first step not settled, a Retry's check whose new result is not bound yet included.
-      replayPreparation: async (job: Job, captureSince?: string) => mr.replayPreparation(job, captureSince, retriedCheck(await (await checkpointStore({ store: core, locks: core, settings: core }, job)).load())),
+      // MR preparation from its first step not settled, a Retry's check whose new result is not bound yet included (fresh: the e2e run
+      // of a claim that opts into the E2E comparison, replaced by the recovery, runs again whatever its record says).
+      replayPreparation: async (job: Job, captureSince?: string, fresh?: 'e2e') => mr.replayPreparation(job, captureSince, fresh ?? retriedCheck(await (await checkpointStore({ store: core, locks: core, settings: core }, job)).load())),
       // The paired screenshots' replay: the MR draft validated again, a published capture settled, an interrupted one captured again.
       replayVisual: (job: Job) => mr.replayVisual(job),
       // The last review's triage: a selection's Fix from its stop (the evaluator admitted it over the limits), a dismissal's MR preparation up to its commit.
@@ -239,11 +242,21 @@ export class Execution implements RunnerWork {
       // A turn's decision applied, its publication cut off: the job to awaiting_review and its review round.
       republishTurn: async (job: Job) => reviews.startReview(await core.transition(job, 'awaiting_review', 'publish')),
       // A check's Fix decision applied, its turn never sent: the classic Tests or E2E Fix of the failed run.
+      // A Fix decided on a compared e2e attempt (comparedFix: the attempt the decision was taken on carries a comparison) gets the E2E Fix of its
+      // verified fixable comparison (the specs that pass at the target, no output tail); a proof that no longer holds stops the job
+      // (workflow_recovery_invalid), never a Fix without it.
       replayCheckFix: async (job: Job) => {
         const tests = await core.jobs.readTests(job.workspace, job.ticket, job.iteration, 'tests').catch(() => undefined);
         const e2e = await core.jobs.readTests(job.workspace, job.ticket, job.iteration, 'e2e').catch(() => undefined);
+        const ports = { store, locks, settings };
+        const compared = tests?.outcome !== 'failed' && e2e?.outcome === 'failed' && (await comparedFix(ports, job));
+        const content = compared ? await baselineFixContent(ports, job, e2e as E2eRecord) : undefined;
+        if (compared && content === undefined) {
+          await stopInvalidRecovery(ports, job);
+          return;
+        }
         const failed = tests?.outcome === 'failed' ? { content: testsFixContent(tests), title: TESTS_TITLE, file: `tests-${job.iteration}.json` }
-          : e2e?.outcome === 'failed' ? { content: e2eFixContent(e2e as E2eRecord), title: E2E_TITLE, file: `e2e-${job.iteration}.json` } : undefined;
+          : e2e?.outcome === 'failed' ? { content: content ?? e2eFixContent(e2e as E2eRecord), title: E2E_TITLE, file: `e2e-${job.iteration}.json` } : undefined;
         if (failed !== undefined) {
           await turns.fix(job, failed.content, { title: failed.title, fromTests: true }, { results: [failed.file] });
         }

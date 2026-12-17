@@ -357,12 +357,13 @@ async function deliveryRecord(jobs: JobStore, job: Job, step: Check): Promise<{ 
   return { present: record !== undefined, record: valid ? (record as unknown as TestsRecord) : undefined };
 }
 
-// The evidence a result lists, as references (an empty list is a gap).
+// The evidence a result lists, as references (an empty list is a gap). An e2e attempt's comparison
+// with the job's frozen target is never delivery evidence: it is left out, and never fills a gap.
 function cited(step: Check, result: ReviewResult | undefined, accepted: boolean): StepEvidence {
   if (result === undefined || result.iteration === null) {
     return { gap: 'proof_missing' };
   }
-  const evidence = result.evidence.map((entry) => ({ step, iteration: result.iteration!, attempt: result.attempt, path: entry.path, label: basename(entry.path), accepted_failure: accepted }));
+  const evidence = result.evidence.filter((entry) => entry.kind !== 'comparison').map((entry) => ({ step, iteration: result.iteration!, attempt: result.attempt, path: entry.path, label: basename(entry.path), accepted_failure: accepted }));
   return evidence.length === 0 ? { gap: 'evidence_unavailable' } : { evidence };
 }
 

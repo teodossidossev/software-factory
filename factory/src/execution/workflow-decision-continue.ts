@@ -23,12 +23,14 @@ import { settleItems, type WorkflowDecisionRequestV1, type WorkflowDecisionResol
 import { evaluateCommand } from '../workflow-evaluator.js';
 import { journaledJobWrite, journaledLedger, journalOf, savedEffect, withJournal } from './continuation-journal.js';
 import { settleJournal } from './continuation-effects.js';
-import { contextOf, pinClassic, type ReplayAdapters, validateRecovery, type WorkflowPorts } from './workflow-dispatch-recovery.js';
+import type { ReplayAdapters } from './workflow-dispatch-pickup.js';
+import { contextOf, pinClassic, validateRecovery, type WorkflowPorts } from './workflow-dispatch-recovery.js';
 import type { ReplayContinuation } from './workflow-dispatch-adapters.js';
 import type { CommandRoute } from './workflow-dispatch.js';
 import type { CommandKind } from '../workflow-graph.js';
 import { continueTriage, TRIAGE_HANDLERS } from './workflow-last-review-triage.js';
 import { refuseWorkPastBudget } from './workflow-budget.js';
+import { workflowRetryRequest } from './e2e-baseline.js';
 import { carryingDecisions, CLASSIC_ROUTES, causeCode, DECISION_REQUESTED, type DecisionContinuations, decisionMessage, type Resolved } from './workflow-decisions.js';
 
 const refused = (message: string): FactoryError => new FactoryError('invalid_state', message);
@@ -203,8 +205,9 @@ async function refusedPastBudget(ports: WorkflowPorts, job: Job, request: Workfl
 // answered again, on a run pinned to classic or an aborted job too: a stop or workflow route carried on
 // from its saved resolution (one whose effects all have their proof only finalized); a classic route
 // held at the stop it restored (or at the hold) has its native command run again pinned in its journal
-// (replayClassic, outside the lock), the arbiter's answer through the workflow's own command edge as
-// the live arbiter carries it (arbiterRoute: never pinned, its gates and floor holding delivery), then
+// (replayClassic, outside the lock), the arbiter's answer (and any Retry of an opted-in e2e step's
+// e2e_unavailable request: workflowRetryRequest) through the workflow's own command edge as the live
+// dispatch carries it (arbiterRoute: never pinned, its gates and floor holding delivery), then
 // is finalized, or put back at the hold when the command refuses (an arbiter's the workflow routes by no
 // edge among them); one the job has left is finalized. A failure is logged and leaves it, guarded, for
 // the next pickup. In the runner; takes the operation lock for each step that changes the job.
@@ -235,7 +238,9 @@ export async function resumeDecisions(ports: WorkflowPorts, continuations: Decis
       }
       const current = await read();
       const held = current.state === 'needs_human' && (current.error?.code === entry.request.stop_code || current.error?.code === DECISION_REQUESTED);
-      const route = resolution.actor === 'arbiter' ? arbiterRoute : replayClassic;
+      // The arbiter's answer, and a Retry of an opted-in e2e step's e2e_unavailable request (workflowRetryRequest), through the workflow's own edge; any other pinned.
+      const workflowRoute = resolution.actor === 'arbiter' || (handlerOf(entry.request, resolution.action) === 'retry' && (await workflowRetryRequest(ports, current, entry.request)));
+      const route = workflowRoute ? arbiterRoute : replayClassic;
       if (held && route !== undefined) {
         // The stop restored (its journaled write), then the native command as the dispatch runs it
         // (the arbiter's through the workflow's edge, the decision counted as carried out meanwhile).

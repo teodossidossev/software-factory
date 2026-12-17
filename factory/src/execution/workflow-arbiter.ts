@@ -65,7 +65,7 @@ import { budgetOf } from '../workflow-checkpoint-budget.js';
 import type { VerifiedSnapshot } from '../workflow-snapshot.js';
 import type { EffectiveWorkflow } from '../workflow.js';
 import { registeredCheckouts, type SessionInput, type SessionOutcome, runArbiterSession } from './workflow-agent-launch.js';
-import { commandRouted, latestRound } from './workflow-dispatch-adapters.js';
+import { commandRouted, comparisonRetryFrom, latestRound } from './workflow-dispatch-adapters.js';
 import { jobEngine, runEngine } from './workflow-dispatch.js';
 import { checkpointStore, contextOf, validateRecovery, type WorkflowPorts } from './workflow-dispatch-recovery.js';
 import { type ArbiterGrant, CLASSIC_ROUTES, DECISION_REQUESTED, type DecisionAnswer } from './workflow-decisions.js';
@@ -181,8 +181,10 @@ export async function gatherFacts(ports: WorkflowPorts, job: Job, checkpoint: Wo
   const context = contextOf(checkpoint, Date.now(), budgetOf({ payload }));
   // A guarded Retry is carried out by the guarded Retry (workflow-guarded-retry.ts), never by a command edge.
   const routes = guarded ? [] : request.offers.flatMap(({ handler }) => (Object.hasOwn(CLASSIC_ROUTES, handler) && CLASSIC_ROUTES[handler]!.stops.includes(request.stop_code) ? [{ handler, kind: CLASSIC_ROUTES[handler]!.kind }] : []));
+  // A route is admitted as WorkflowRecovery.command evaluates it, an inconclusive E2E comparison's Retry on its projected result included.
+  const routed = await Promise.all(routes.map(async ({ handler, kind }) => ({ handler, routed: commandRouted(payload, checkpoint, kind, request.stop_code, context, await comparisonRetryFrom(dir, job, checkpoint, workflow, kind, request.stop_code)) })));
   const facts: ArbiterFacts = {
-    unrouted: routes.filter(({ kind }) => !commandRouted(payload, checkpoint, kind, request.stop_code, context)).map(({ handler }) => handler),
+    unrouted: routed.filter((each) => !each.routed).map(({ handler }) => handler),
     entry, waived: findWaived(request, ledger, gate, job.iteration), claude: await latestClaude(ports, job), ledger,
     tests: await proofRecords(ports, job, 'tests'), e2e: workspace?.e2eCommand !== undefined || e2e.length > 0 ? e2e : undefined,
     ...(triage !== undefined ? { triage: { iteration: triage.iteration, comments: triage.comments } } : {}),

@@ -102,12 +102,11 @@ export const CHECK_EXECUTORS = ['claude', 'codex'] as const;
 export type CheckExecutor = (typeof CHECK_EXECUTORS)[number];
 
 // The kinds of evidence: a command's output log; the e2e runner's summary and a failed spec's
-// screenshot (src/e2e-artifacts.ts).
-export const EVIDENCE_KINDS = ['log', 'summary', 'screenshot'] as const;
+// screenshot (src/e2e-artifacts.ts); an e2e attempt's comparison with the job's frozen delivery target (src/e2e-baseline-report.ts), which no quality floor counts.
+export const EVIDENCE_KINDS = ['log', 'summary', 'screenshot', 'comparison'] as const;
 export type EvidenceKind = (typeof EVIDENCE_KINDS)[number];
-// The kinds of an omission: the evidence kinds, the e2e runner's exclusions, and its artifact
-// folder as a whole.
-export const OMISSION_KINDS = [...EVIDENCE_KINDS, 'exclusions', 'artifacts'] as const;
+// The kinds of an omission: the evidence kinds but the comparison, the e2e runner's exclusions, and its artifact folder as a whole.
+export const OMISSION_KINDS = ['log', 'summary', 'screenshot', 'exclusions', 'artifacts'] as const;
 export type OmissionKind = (typeof OMISSION_KINDS)[number];
 
 // A file of the running system an attempt kept, at a path relative to the job's directory: its
@@ -618,6 +617,7 @@ const EVIDENCE_NAME = /^[A-Za-z0-9][A-Za-z0-9_-]*(?:\.[A-Za-z0-9_-]+)*$/u;
 // The names an e2e attempt's own files have in its folder: the summary, and a screenshot by its
 // 1-based position in the runner's manifest.
 export const SUMMARY_EVIDENCE = 'summary.txt';
+export const COMPARISON_EVIDENCE = 'baseline-comparison.txt'; // an e2e attempt's comparison with its frozen delivery target (src/e2e-baseline-report.ts)
 export const screenshotEvidence = (position: number): string => `failed-${position}.png`;
 const SCREENSHOT_EVIDENCE = /^failed-[1-9][0-9]*\.png$/u;
 
@@ -631,7 +631,7 @@ export const DASHBOARD_NOTE = /^#\S+ \[(?:light|dark)\]$/u;
 
 // Whether a file named name in an attempt's folder may be evidence of kind for step: a screenshot
 // of the dashboard's capture, under its own name, and nothing else of it; a log of any other command
-// step under any plain name; a summary or a screenshot of an e2e attempt only, under its own name.
+// step under any plain name; a summary, a screenshot or the comparison of an e2e attempt only, under its own name.
 function evidenceNamed(kind: unknown, name: string, step: ResultStep | DeliveryStep): kind is EvidenceKind {
   if (step === VISUAL_STEP) { // a paired screenshot under its role's name (src/visual-result.ts)
     return visualEvidenceNamed(kind, name);
@@ -642,7 +642,7 @@ function evidenceNamed(kind: unknown, name: string, step: ResultStep | DeliveryS
   if (kind === 'log') {
     return EVIDENCE_NAME.test(name);
   }
-  return step === 'e2e' && ((kind === 'summary' && name === SUMMARY_EVIDENCE) || (kind === 'screenshot' && SCREENSHOT_EVIDENCE.test(name)));
+  return step === 'e2e' && ((kind === 'summary' && name === SUMMARY_EVIDENCE) || (kind === 'screenshot' && SCREENSHOT_EVIDENCE.test(name)) || (kind === 'comparison' && name === COMPARISON_EVIDENCE));
 }
 
 // An evidence entry as read back: a file directly in the attempt's own folder, named as its kind is;

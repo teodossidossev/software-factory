@@ -35,7 +35,7 @@ import { type JobStorePort, type LivePort, type LockPort, lockedJob, type Notice
 import type { MrContent, MrInput, MrOutcome, MrSaved, MrStatusOutcome, MrView } from './dto.js';
 import { MrHostReads } from './mr-host.js';
 import type { MrControl, MrHandover, MrReviews, MrStart, MrStatus, MrTurns } from './mr-peers.js';
-import { landMergeRequest, type MrAction, writeMrEvent } from './mr-landing.js';
+import { landMergeRequest, type MrAction, type RemoteBranch, writeMrEvent } from './mr-landing.js';
 import { cutOffError, MR_RETRY_CODES, mrFailure } from './errors.js';
 import { lastReviewStop, removeLastReview } from './last-review-step.js';
 import { exists, type Live } from './shared.js';
@@ -53,6 +53,7 @@ import { editedText, HUMAN_STOP, MrTextStep, type MrTurn } from './mr-text-step.
 import { atHeldStep, GO_ON_MESSAGE, heldError, heldPreparation, heldRoundGoOn } from './agent-holds.js';
 import { atGuardedStop, guardedRetry } from './workflow-guarded-retry.js';
 import { type CleanDeps, type CleanOutcome, checkPushApproval, checkPushGuard, guardTermsOf, isGuardError, type PrepareMrOptions, prepareWorkflowClean, pushTerms } from './mr-guards.js';
+import { e2eRetryPin } from './e2e-baseline.js';
 import { builtinStop, runLiveBuiltin } from './workflow-builtin-guards.js';
 import { builtinRefusalStop } from './workflow-guarded-decisions.js';
 import type { WorkflowPorts } from './workflow-dispatch-recovery.js';
@@ -76,9 +77,6 @@ const FIELD_FIXED = {
   pushed: 'Fixed after the first push.',
   handed_over: 'The branch is in your checkout.',
 } as const;
-
-// What became of the pushed branch on the host after sf mr merge: reason only with kept.
-export interface RemoteBranch { name: string; outcome: 'deleted' | 'gone' | 'kept'; reason?: string }
 
 // What MrPart calls of the other parts; each one's methods are in mr-peers.ts.
 export interface MrPeers {
@@ -409,12 +407,13 @@ export class MrPart {
       if (job.error!.code === 'last_review_failed') {
         await removeLastReview(this.#store.jobs, job);
       }
+      const pin = await e2eRetryPin(this.#workflowPorts(), job); // an opted-in e2e Retry stays on the stored target: only a new Clean repins
       try {
-        return await this.prepareMr(job, accepted, { retry: true });
+        return await this.prepareMr(job, accepted, { retry: true, ...(pin !== undefined ? { pinned: pin } : {}) });
       } catch (error) {
         // A transient failure again (the fetch) stops the job again with its code, so it can be
-        // retried once more; any other refusal leaves the job as it was.
-        if (error instanceof FactoryError && MR_RETRY_CODES.includes(error.code)) {
+        // retried once more; any other refusal leaves the job as it was (a pinned Retry keeps its stop, and with it its pin).
+        if (error instanceof FactoryError && MR_RETRY_CODES.includes(error.code) && pin === undefined) {
           // from: needs_human (checkRetryMr)
           await this.#store.transition(job, 'needs_human', 'mr_retry', { code: error.code, message: error.message });
         }
@@ -546,7 +545,7 @@ export class MrPart {
   // guard, and stays whatever follows. With onAccepted (acceptGate, which checked the state), the user's Accept is recorded by it once
   // every check has passed, before the job moves on: the gate override, or the Skip.
   // With retry (sf retry, which passes the clean path's accepted paths), the state is checkRetryMr's; the Implementer is told the previous error only when an MR text turn ran.
-  // Clean's checks are mr-guards.ts's prepareWorkflowClean; this dispatches its outcome: the Guard Fix, the stop, or the one transition into preparing_mr.
+  // Clean's checks are mr-guards.ts's prepareWorkflowClean (with options.pinned, e2eRetryPin's, no target resolved); this dispatches its outcome: the Guard Fix, the stop, or the one transition into preparing_mr.
   async prepareMr(job: Job, sensitive: string[], options: PrepareMrOptions = {}): Promise<{ state: JobState; iteration: number; branch: string }> {
     const { workspace: workspaceName, ticket } = job;
     const { onAccepted } = options;

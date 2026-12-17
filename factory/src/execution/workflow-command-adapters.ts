@@ -18,16 +18,36 @@ import { FactoryError } from '../errors.js';
 import type { Job, JobStore } from '../jobs.js';
 import type { Workspace } from '../registry.js';
 import { evidenceBytes } from '../result-evidence.js';
-import { readCommandAttempt } from '../review-result-store.js';
+import { readBoundResult, readCommandAttempt } from '../review-result-store.js';
 import { ATTEMPT_ID, type CommandProof, commandSha256, GIT_OBJECT, isIsoUtc, type ProofOutcome, readSource, type ReviewResult } from '../review-results.js';
 import type { CommandSource, ReusedRun, TestsRecord } from '../test-command.js';
 import type { ContinuationRecord, JoinRecord, WorkflowCheckpointV1 } from '../workflow-checkpoint-schema.js';
 import { positionOf, type WorkflowCheckpointStore } from '../workflow-checkpoint.js';
 import { evaluateCommand, type WorkflowContext, type WorkflowDecision, type WorkflowResult } from '../workflow-evaluator.js';
 import { isStockTransition } from '../workflow-graph.js';
+import { e2eAttemptOf, verifiedBaseline } from '../workflow-e2e-baseline.js';
+import type { EffectiveWorkflow } from '../workflow.js';
 import type { VerifiedSnapshot } from '../workflow-snapshot.js';
 import type { E2eStep } from './e2e-step.js';
 import type { TestsContext, TestStep } from './test-step.js';
+
+// Whether the cursor's stop is an inconclusive E2E comparison's (src/workflow-e2e-baseline.ts): the
+// e2e attempt it originates from (its join's e2e child, or a standalone e2e step's own attempt),
+// completed with a bound failed result, carries a comparison that is inconclusive, or whose proof does
+// not hold against the job's target (verifiedBaseline).
+export async function comparisonStop(jobDir: string, job: Pick<Job, 'target_commit'>, checkpoint: WorkflowCheckpointV1, workflow: EffectiveWorkflow): Promise<boolean> {
+  const attempt = e2eAttemptOf(checkpoint, workflow, checkpoint.position.attempt);
+  const record = attempt === undefined ? undefined : checkpoint.attempts[attempt];
+  if (record?.disposition !== 'completed' || record.e2eBaseline === undefined || record.resultRef === undefined) {
+    return false;
+  }
+  const result = await readBoundResult(jobDir, record.resultRef);
+  if (result === undefined || result.step !== 'e2e' || result.status !== 'fail') {
+    return false;
+  }
+  const verdict = await verifiedBaseline(jobDir, job, checkpoint, attempt);
+  return verdict === 'inconclusive' || verdict === 'unverified';
+}
 
 // The command steps a workflow checks.
 export type Check = 'tests' | 'e2e';
@@ -275,7 +295,8 @@ async function citedResult(jobs: JobStore, job: Job, attempt: AttemptRef, cited:
 // The evidence of one floor-eligible check: the result it cites once the check still holds
 // (citedResult), and in that result's order the first evidence file evidenceBytes can read (a
 // regular file in the attempt's own folder, no link on the way). An empty file counts for the
-// tests (a test command that printed nothing keeps an empty log), never for the e2e specs.
+// tests (a test command that printed nothing keeps an empty log), never for the e2e specs. An e2e
+// attempt's comparison with the job's frozen delivery target earns no credit: it is never cited.
 async function checkEvidence(jobs: JobStore, job: Job, check: CommandCheck): Promise<{ attempt: AttemptRef; path: string } | undefined> {
   const { attempt, evidenceAttempt: cited } = check;
   const result = !check.floorEligible || check.result === null || attempt === undefined || cited === undefined ? undefined : await citedResult(jobs, job, attempt, cited);
@@ -283,7 +304,7 @@ async function checkEvidence(jobs: JobStore, job: Job, check: CommandCheck): Pro
     return undefined;
   }
   const jobDir = jobs.dir(job.workspace, job.ticket);
-  for (const entry of result.evidence) {
+  for (const entry of result.evidence.filter((each) => each.kind !== 'comparison')) {
     const bytes = await evidenceBytes(jobDir, result, entry.path);
     if (bytes !== undefined && (bytes.length > 0 || cited.step === 'tests')) {
       return { attempt: { step: cited.step, iteration: cited.iteration, attempt: cited.attempt }, path: entry.path };

@@ -208,9 +208,14 @@ const transition = z.strictObject({
 const executor = z.strictObject({ kind: z.enum(EXECUTOR_KINDS), handler: id });
 const action = z.strictObject({ executor: id, handler: id, settings: z.record(text, text).optional() });
 const credentials = z.record(envName, z.strictObject({ env: envName })).optional();
+// The E2E comparison a command binding of the registry's e2e_command opts into: frozen_target reruns
+// the specs that failed on the job's worktree at the job's frozen delivery target before a Fix
+// (src/execution/e2e-baseline.ts); src/workflow-graph.ts checks that only an e2e command step uses it.
+export const E2E_BASELINES = ['frozen_target'] as const;
 const command = z.xor([
   z.strictObject({ shell: text, credentials }),
-  z.strictObject({ setting: z.enum(COMMAND_SETTINGS), credentials }),
+  z.strictObject({ setting: z.literal(COMMAND_SETTINGS[0]), credentials }),
+  z.strictObject({ setting: z.literal(COMMAND_SETTINGS[1]), credentials, baseline: z.enum(E2E_BASELINES).optional() }),
 ]);
 // A decision category's binding (src/workflow-decision-policy.ts checks the references): its
 // registered category handler, its mode, the rule version, its actions (a local action ID to a

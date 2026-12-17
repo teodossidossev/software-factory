@@ -129,9 +129,11 @@ export async function commandGuardFor(ports: WorkflowPorts, job: Job, handler: C
   }
 }
 
-// The step of the frozen workflow whose handler is handler, and its position in the checkpoint: the
-// cursor's own attempt when it is that step, else an active child of the cursor's join that is (MR
-// preparation's tests and e2e children), else the step with the prelaunch position.
+// The step of the frozen workflow whose handler is handler that runs now, and its position in the
+// checkpoint (a workflow may have more than one such step): the cursor's own step and attempt when
+// it is one; else, of the cursor's join's children of that handler in plan order, the first whose
+// attempt is active (MR preparation's tests and e2e children run one at a time in that order); else
+// the flow's first such step with the prelaunch position.
 export function commandPosition(checkpoint: WorkflowCheckpointV1 | undefined, workflow: EffectiveWorkflow, handler: string): { stepId: string; attempt: string | null } | undefined {
   const step = place(workflow.flow).map((placed) => placed.node).find((node) => !isGroup(node) && stepHandler(workflow, node.id) === handler);
   if (step === undefined) {
@@ -141,12 +143,13 @@ export function commandPosition(checkpoint: WorkflowCheckpointV1 | undefined, wo
     return { stepId: step.id, attempt: null };
   }
   const { stepId, attempt } = checkpoint.position;
-  if (stepId === step.id) {
+  if (stepHandler(workflow, stepId) === handler) {
     return { stepId, attempt };
   }
-  const children = attempt === null ? [] : Object.values(checkpoint.joins?.[attempt]?.childAttempts ?? {});
-  const child = children.find((each) => checkpoint.attempts[each]?.disposition === 'active' && checkpoint.attempts[each]?.stepId === step.id);
-  return { stepId: step.id, attempt: child ?? null };
+  // The join's children by plan order (childAttempts is made from the plan's childIds, in their order).
+  const children = attempt === null ? [] : Object.entries(checkpoint.joins?.[attempt]?.childAttempts ?? {});
+  const child = children.find(([id, each]) => stepHandler(workflow, id) === handler && checkpoint.attempts[each]?.disposition === 'active');
+  return child === undefined ? { stepId: step.id, attempt: null } : { stepId: child[0], attempt: child[1] };
 }
 
 // The guarded launch of a job's command step: none for a classic claim; for a workflow claim, the

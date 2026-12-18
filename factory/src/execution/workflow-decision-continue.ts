@@ -34,8 +34,9 @@ import { positionOf } from '../workflow-checkpoint.js';
 import { budgetIn, budgetOf } from '../workflow-checkpoint-budget.js';
 import type { ContinuationAction, ContinuationRecord, WorkflowCheckpointV1 } from '../workflow-checkpoint-schema.js';
 import type { SettleItem } from '../workflow-decision-policy.js';
-import { type DecisionRequestEntry, pendingRequests, settleItems, type WorkflowDecisionRequestV1, type WorkflowDecisionResolution } from '../workflow-decision-records.js';
+import { type DecisionRequestEntry, headConflict, pendingRequests, type ResolutionInput, settleItems, type WorkflowDecisionRequestV1, type WorkflowDecisionResolution } from '../workflow-decision-records.js';
 import { evaluateCommand, type WorkflowDecision } from '../workflow-evaluator.js';
+import { canonicalSha256 } from '../workflow-snapshot.js';
 import type { EffectiveWorkflow } from '../workflow.js';
 import { checkContinuation, unapplied } from './workflow-confirmation.js';
 import { journaledJobWrite, journaledLedger, journalOf, savedEffect, withJournal } from './continuation-journal.js';
@@ -101,6 +102,34 @@ type Sibling = { entry: DecisionRequestEntry; resolution: WorkflowDecisionResolu
 // answered siblings applied in place and the sibling that leads (none: the answer itself leads), with
 // a leading triage's settlement.
 export type SiblingPlan = { hold: boolean; inPlace: Sibling[]; lead?: Sibling & { triage?: TriageSettlement } };
+
+// The request's head whose settlement a cut left applied in place (carrySiblings: its ledger written,
+// the runner ended before the write that consumes it), checked before anything is written: applied,
+// that head, and left, what of its payload the ledger still lacks; with no head, or none of it
+// applied, applied is undefined and left is the answer's own payload. Only that head's action and
+// payload given again finish it, as that head (nothing recorded), checked then only on what it has not
+// applied, and only when the answer names the request's current head or exactly repeats the applied
+// resolution itself (store.findReceipt on the input that would record the answer: its request, actor,
+// prior head, action, payload and reason, under resolveRequest's receipt rules). Any other head is
+// stale (resolveRequest's decision_head_conflict), whatever the action; any other action or payload is
+// refused, as the ledger would keep a settlement no answer stands for.
+export async function appliedHead(ports: WorkflowPorts, job: Job, store: Store, entry: DecisionRequestEntry, input: ResolutionInput, payload: unknown): Promise<{ applied?: WorkflowDecisionResolution; left: unknown }> {
+  const head = entry.resolutions.find((each) => each.id === entry.head);
+  if (head === undefined) {
+    return { left: payload };
+  }
+  const left = unapplied(await ports.store.jobs.readLedger(job.workspace, job.ticket).catch(() => []), head);
+  if (canonicalSha256(left) === canonicalSha256(head.payload)) {
+    return { left: payload };
+  }
+  if (input.priorHead !== entry.head && (await store.findReceipt(input))?.id !== head.id) {
+    throw headConflict();
+  }
+  if (input.action !== head.action || canonicalSha256(payload) !== canonicalSha256(head.payload)) {
+    throw refused('This request\'s answer is already applied in the ledger by a carry-out that was cut off: give the same answer again to finish it.');
+  }
+  return { applied: head, left };
+}
 
 // The plan of an answer (entry, handler, payload) at the job's decision stop, every check run before
 // anything is recorded: each answered sibling's own checks again (recheck; checkContinuation on the

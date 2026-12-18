@@ -39,6 +39,7 @@ import { atGuardedStop, guardedRetryAt } from './workflow-guarded-retry.js';
 import { refuseAtHookStop } from './workflow-hook-holds.js';
 import { cancelAfterHooks } from './workflow-dispatch-hooks.js';
 import { costStopMessage } from '../workflow-budget.js';
+import { type BatchRequest, classicDecision, type Confirmed } from './workflow-confirmation.js';
 
 export type Engine = 'classic' | 'workflow';
 // Runs work with the job's run pinned to classic (kind) just before work's first change (Core's).
@@ -243,6 +244,8 @@ export interface WorkflowSide {
   // An answer to a decision request (src/execution/workflow-decisions.ts's resolveDecision): the
   // user's, or the arbiter's with the grant only the runner's arbitration holds.
   resolveDecision(job: Job, request: DecisionAnswer, grant?: ArbiterGrant): Promise<Resolved>;
+  // The user's answer to a decision batch (src/execution/workflow-confirmation.ts's confirmBatch); absent: no batch is answered.
+  confirmDecisionBatch?(job: Job, request: BatchRequest): Promise<Confirmed>;
   // A classic-route continuation whose native command ran: it and its request carried out (once).
   classicContinued(job: Job, requestId: string, key: string): Promise<void>;
   // A classic-route continuation whose native command refused: the job, still at the saved stop on
@@ -311,7 +314,7 @@ export class WorkflowDispatch implements RunnerWork {
       if (job === undefined || runEngine(this.#select, job) !== 'workflow') {
         throw new FactoryError('invalid_state', 'The job is gone or no longer on the workflow engine.');
       }
-      return this.#carryOut(job, answer.request, await this.#workflow.resolveDecision(job, answer, grant), true);
+      return this.#carryOut(job, answer.request, await this.#workflow.resolveDecision(job, answer, grant));
     });
   }
 
@@ -321,12 +324,15 @@ export class WorkflowDispatch implements RunnerWork {
   // (WorkflowRecovery.command) carries it, its native handler the edge's adapter
   // (continueOnFirstChange), so the frozen workflow's gates and quality floor hold delivery; a command
   // the workflow does not route there is refused, left to the user. Refused (before any change: the
-  // run unpinned), the job goes back to its decision stop and the refusal is the reply.
-  async #carryOut(job: Job, requestId: string, resolved: Resolved, arbiter = false): Promise<unknown> {
+  // run unpinned), the job goes back to its decision stop and the refusal is the reply. The route is the
+  // carried resolution's actor's (Resolved.classic.arbiter), not the caller's: a sibling's held answer
+  // goes as its own actor's when another answer completes the set, as the pickup carries it.
+  async #carryOut(job: Job, answeredId: string, resolved: Resolved): Promise<unknown> {
     if (resolved.classic === undefined) {
       return resolved.result;
     }
-    const { key, kind } = resolved.classic;
+    // The request whose native command runs: a leading sibling's (carrySiblings), else the answered one.
+    const { key, kind, requestId = answeredId, arbiter = false } = resolved.classic;
     const current = (await this.#job()) ?? job;
     let answered: unknown;
     carryingDecisions.add(key);
@@ -374,13 +380,21 @@ export class WorkflowDispatch implements RunnerWork {
       }
       return this.#workflow.limitReset(job, request);
     }
-    if (request.kind === 'resolve_decision') {
-      if (engine !== 'workflow' || job === undefined) {
-        throw new FactoryError('invalid_state', 'Decision requests are a workflow job\'s; this job runs on the classic engine.');
+    if (request.kind === 'resolve_decision' || request.kind === 'confirm_decision_batch') {
+      // A batch's answer goes to the workflow's side on either engine: an exact repeat of its recorded answer is its receipt on a run
+      // pinned since too (its pickup's going on pinned it after the repeat was queued); anything else there is stale (confirmBatch).
+      const batch = request.kind === 'confirm_decision_batch' && this.#workflow.confirmDecisionBatch !== undefined;
+      if ((engine !== 'workflow' && !batch) || job === undefined || (request.kind === 'confirm_decision_batch' && !batch)) {
+        throw classicDecision(request);
       }
       // The user's answer recorded, consumed and carried out by the workflow's side (#carryOut): a
-      // queued request never carries the arbiter's grant.
-      return this.#carryOut(job, request.request, await this.#workflow.resolveDecision(job, request));
+      // queued request never carries the arbiter's grant. A batch's Yes carries its last member out so.
+      if (request.kind === 'resolve_decision') {
+        return this.#carryOut(job, request.request, await this.#workflow.resolveDecision(job, request));
+      }
+      const { receipt, carried } = await this.#workflow.confirmDecisionBatch!(job, request);
+      await (carried === undefined ? undefined : this.#carryOut(job, carried.requestId, carried.resolved));
+      return receipt;
     }
     if (engine !== 'workflow' || job === undefined) {
       return this.#classic.apply(request);

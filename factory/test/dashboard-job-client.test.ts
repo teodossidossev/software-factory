@@ -1705,3 +1705,101 @@ test('job client (SF-313-3, QF3-3): a job whose availability.quickfix is a reaso
   await ready.flush();
   assert.equal(posts(ready, 'quickfix').length, 0);
 });
+
+// A batch of the job's workflow confirmation as the detail sends it.
+const BATCH = 'b'.repeat(64);
+const batchView = (selector: string, disposition: string, extra: Record<string, unknown> = {}) => ({
+  selector, kind: 'ordinary', disposition, receipt: null,
+  proposals: [
+    { request_id: '1'.repeat(64), head: null, action: 'settle_findings', handler: 'settle_findings', reason: 'R2 is a verified major.', payload: [{ id: 'R2', choice: 'must_fix' }] },
+    { request_id: '2'.repeat(64), head: 'h'.repeat(64), action: 'rerun', handler: 'rerun_review', reason: 'A fresh review settles it.', payload: null },
+  ], ...extra,
+});
+
+test('job client: the workflow confirmation above the composer: the title with the user\'s ring and You tag, the proposals in order (plain action, reason, payload as text), Yes and No; IDs under Details; History folded; a manual follow-up; none without batches', async () => {
+  const stopped = job('needs_human', { error: { code: 'decision_requested', message: 'Waiting for a decision: sf decision list app T-1' } });
+  const confirmation = {
+    batches: [
+      batchView(`app/T-1@${BATCH}`, 'pending'),
+      { ...batchView(`app/T-1@${'c'.repeat(64)}`, 'yes'), kind: 'urgent', receipt: { batch_id: 'c'.repeat(64), answer: 'yes', answered_at: '2026-11-01T10:30:00.000Z' } },
+      batchView(`app/T-1@${'d'.repeat(64)}`, 'manual'), batchView(`app/T-1@${'e'.repeat(64)}`, 'stale'),
+    ],
+    manual_follow_up: ['f'.repeat(64)],
+  };
+  const page = await openJob(detail(stopped, { workflow_confirmation: confirmation } as Partial<Omit<Detail, 'job'>>));
+  const panel = page.$('workflow-confirmation');
+  assert.equal(panel.hidden, false);
+  const head = panel.children[0] as FakeElement;
+  assert.deepEqual(texts(head), ['', 'Confirm workflow proposals', 'You']);
+  assert.deepEqual([(head.children[0] as FakeElement).className, (head.children[2] as FakeElement).className], ['youdot', 'wc-you']);
+  const pending = panel.children[1] as FakeElement;
+  assert.deepEqual(pending.querySelectorAll('.wc-action').map((node) => node.textContent), ['Settle the disputed findings', 'Run the review again']);
+  assert.deepEqual(pending.querySelectorAll('.wc-reason').map((node) => node.textContent), ['R2 is a verified major.', 'A fresh review settles it.']);
+  assert.deepEqual(pending.querySelectorAll('.wc-payload').map((node) => node.textContent), [JSON.stringify([{ id: 'R2', choice: 'must_fix' }])]);
+  assert.equal(pending.querySelector('.wc-ask')!.textContent, 'Approve these proposals?');
+  assert.deepEqual(pending.querySelectorAll('[data-wc]').map((node) => [node.textContent, node.dataset.wc, node.disabled]), [['Yes', `yes:app/T-1@${BATCH}`, false], ['No', `no:app/T-1@${BATCH}`, false]]);
+  // The selector and the record IDs only under Details.
+  assert.ok(pending.querySelector('.wc-details')!.textContent.includes(`app/T-1@${BATCH}`));
+  assert.equal(pending.querySelector('.wc-proposals')!.textContent.includes(BATCH), false);
+  assert.ok(panel.querySelector('.wc-followup')!.textContent.startsWith('Manual follow-up required'));
+  const history = panel.querySelector('.wc-history')!;
+  assert.equal(history.querySelector('summary')!.textContent, 'History (3)');
+  assert.deepEqual(history.querySelectorAll('.wc-pastitem > b').map((node) => node.textContent.split(' · ')[0]), ['Yes', 'Manual resolution', 'Proposal changed']);
+  assert.equal(history.querySelectorAll('[data-wc]').length, 0, 'only pending has controls');
+  // An urgent batch (its one proposal) asks for "this proposal".
+  await show(page, detail(stopped, { workflow_confirmation: { batches: [{ ...batchView(`app/T-1@${BATCH}`, 'pending'), kind: 'urgent', proposals: [batchView('x', 'pending').proposals[1]] }], manual_follow_up: [] } } as Partial<Omit<Detail, 'job'>>));
+  assert.equal(panel.querySelector('.wc-ask')!.textContent, 'Approve this proposal?');
+  // Nothing to confirm: the panel is hidden.
+  await show(page, detail(stopped, { workflow_confirmation: null } as Partial<Omit<Detail, 'job'>>));
+  assert.equal(panel.hidden, true);
+});
+
+test('job client: a proposal is named by its resolved handler, never by its local action ID: an action named stop that retries asks to retry, one named retry that reruns the review asks for the review; the local ID is under Details', async () => {
+  const stopped = job('needs_human', { error: { code: 'decision_requested', message: 'Waiting for a decision: sf decision list app T-1' } });
+  const proposals = [
+    { request_id: '1'.repeat(64), head: null, action: 'stop', handler: 'retry', reason: 'The runner was busy.', payload: null },
+    { request_id: '2'.repeat(64), head: null, action: 'retry', handler: 'rerun_review', reason: 'A fresh review settles it.', payload: null },
+    { request_id: '3'.repeat(64), head: null, action: 'look_again', handler: 'custom_check', reason: 'An own handler.', payload: null },
+    { request_id: '4'.repeat(64), head: null, action: 'gone', handler: null, reason: 'Not offered any more.', payload: null },
+  ];
+  const page = await openJob(detail(stopped, { workflow_confirmation: { batches: [{ ...batchView(`app/T-1@${BATCH}`, 'pending'), proposals }], manual_follow_up: [] } } as Partial<Omit<Detail, 'job'>>));
+  const pending = page.$('workflow-confirmation').children[1] as FakeElement;
+  assert.deepEqual(pending.querySelectorAll('.wc-action').map((node) => node.textContent), ['Retry the check', 'Run the review again', 'Custom check', 'An action the request no longer offers']);
+  assert.equal(pending.querySelector('.wc-proposals')!.textContent.includes('Stop the job'), false);
+  assert.ok(pending.querySelector('.wc-details')!.textContent.includes(`Request ${'1'.repeat(64)}, action stop, head none`));
+});
+
+test('job client: Yes posts decide once with both controls disabled while it is out; a stale answer hides the batch\'s controls, reads the detail again and needs a fresh click on a new batch; another refusal shows on the outcome line', async () => {
+  const stopped = job('needs_human', { error: { code: 'decision_requested', message: 'Waiting for a decision: sf decision list app T-1' } });
+  const shown = detail(stopped, { workflow_confirmation: { batches: [batchView(`app/T-1@${BATCH}`, 'pending')], manual_follow_up: [] } } as Partial<Omit<Detail, 'job'>>);
+  const page = await openJob(shown);
+  const panel = page.$('workflow-confirmation');
+  const controls = (): FakeElement[] => panel.querySelectorAll('[data-wc]');
+  controls()[0]!.click();
+  await page.flush();
+  assert.deepEqual(posts(page, 'decide').map((request) => request.body), [JSON.stringify({ batch_id: BATCH, answer: 'yes' })]);
+  assert.deepEqual(controls().map((node) => node.disabled), [true, true]);
+  // A second click while it is out sends nothing.
+  controls()[1]!.click();
+  await page.flush();
+  assert.equal(posts(page, 'decide').length, 1);
+  const reads = gets(page, 'api/jobs/app/T-1').length;
+  posts(page, 'decide')[0]!.respond(409, { ok: false, error: { code: 'decision_batch_stale', message: 'The proposals changed since they were shown: show them again and answer anew.' } });
+  await page.flush();
+  assert.equal(controls().length, 0);
+  assert.equal(gets(page, 'api/jobs/app/T-1').length, reads + 1, 'the detail is read again');
+  assert.equal(panel.querySelector('.wc-history')!.querySelectorAll('.wc-pastitem > b').map((node) => node.textContent)[0], 'Proposal changed');
+  // The same batch shown again keeps no controls; a new batch has its own, for a fresh click.
+  await show(page, shown);
+  assert.equal(controls().length, 0);
+  const fresh = `app/T-1@${'9'.repeat(64)}`;
+  await show(page, detail(stopped, { workflow_confirmation: { batches: [batchView(fresh, 'pending')], manual_follow_up: [] } } as Partial<Omit<Detail, 'job'>>));
+  assert.deepEqual(controls().map((node) => [node.dataset.wc, node.disabled]), [[`yes:${fresh}`, false], [`no:${fresh}`, false]]);
+  assert.equal(posts(page, 'decide').length, 1, 'nothing resent');
+  controls()[1]!.click();
+  await page.flush();
+  posts(page, 'decide')[1]!.respond(409, { ok: false, error: { code: 'invalid_state', message: 'The job moved on.' } });
+  await page.flush();
+  assert.equal(posts(page, 'decide')[1]!.body, JSON.stringify({ batch_id: '9'.repeat(64), answer: 'no' }));
+  assert.ok(page.$('job').textContent.includes('The job moved on.'));
+});

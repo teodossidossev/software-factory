@@ -33,6 +33,7 @@ import { firstPrompt, imagesChangedNote, pendingFixBlock, readJobFindings, sessi
 import { exists, type FixOptions, gateSkipped } from './shared.js';
 import { jobEngine, runEngine } from './workflow-dispatch.js';
 import { refuseStagedMeanwhile } from './workflow-decisions.js';
+import { checkDecisionRequest, classicDecision, queueRequest } from './workflow-confirmation.js';
 import { recordSay } from '../user-actions.js';
 import { checkLandingFence, type LandingRecovery, landingRecovery } from './auto-land-recovery.js';
 import { abortJob, type Aborted } from './abort-job.js';
@@ -590,22 +591,9 @@ export class ControlPart {
     return { archived: `jobs/${workspaceName}/${archived}`, branch: job.branch, ...(workspace === undefined ? { checkout: 'unavailable' as const } : {}) };
   }
 
-  // sf serve's side of a request: under the lock (so approve, abort and reset see it queued), the
-  // state is checked first, so a request the runner would refuse starts no runner, and the request
-  // is queued; then the runner's reply, outside the lock, is the result. The runner checks again
-  // when it applies the request. A pending workflow decision refuses every request but its answer
-  // first (the job-scoped lock); an unreconciled stock continuation does not: its runner reconciles it, then checks (reconciling).
-  async request(workspaceName: string, ticket: string, request: Exclude<RunnerRequest, { kind: 'turn' }>): Promise<unknown> {
-    const scope = { workspace: workspaceName, ticket };
-    const lock = <T>(work: (reconciling: boolean) => Promise<T>): Promise<T> => (request.kind === 'resolve_decision' ? this.#locks.locked(() => work(false)) : lockedJob(this.#locks, scope, work, true));
-    const id = await lock(async (reconciling) => {
-      const job = await this.#store.job(workspaceName, ticket);
-      if (!reconciling) this.#check(job, request);
-      // Ask for changes and every other answer of the user is not a new start: the run queue's
-      // limit does not apply.
-      return this.#runner.serveRunners().queue(workspaceName, ticket, request);
-    });
-    return this.#runner.serveRunners().reply(workspaceName, ticket, id);
+  // sf serve's side of a request (workflow-confirmation.ts's queueRequest); the runner checks again when it applies it.
+  request(workspaceName: string, ticket: string, request: Exclude<RunnerRequest, { kind: 'turn' }>): Promise<unknown> {
+    return queueRequest({ locks: this.#locks, store: this.#store, runner: this.#runner, check: (job) => this.#check(job, request) }, { workspace: workspaceName, ticket }, request);
   }
 
   // The state checks of a request, for the workflow's owner before a declared command (the guards
@@ -651,13 +639,8 @@ export class ControlPart {
         this.#checkResume(job, request.message);
         break;
       case 'resolve_decision':
-        // Only the trusted user, and only a job a runner still serves: a finished job decides nothing.
-        if (request.actor !== 'user') {
-          throw new FactoryError('decision_authority_required', 'Only the user resolves a decision request.');
-        }
-        if (TERMINAL_STATES.includes(job.state)) {
-          throw new FactoryError('invalid_state', `A decision is resolved on a job that is not finished; the job is ${job.state}.`);
-        }
+      case 'confirm_decision_batch':
+        checkDecisionRequest(job, request);
         break;
       case 'recover_landing':
         this.recovery.check(job, request.landing_id);
@@ -703,7 +686,8 @@ export class ControlPart {
       case 'limit_reset':
         throw new FactoryError('invalid_state', 'A classic job parked on a usage limit is resumed, not reset by its runner.');
       case 'resolve_decision':
-        throw new FactoryError('invalid_state', 'Decision requests are a workflow job\'s; this job runs on the classic engine.');
+      case 'confirm_decision_batch':
+        throw classicDecision(request);
       case 'recover_landing':
         return this.recovery.recoverInRunner(workspace, ticket, request);
     }

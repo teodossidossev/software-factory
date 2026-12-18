@@ -468,6 +468,9 @@ interface JobDetail {
   // How the job reaches its target (src/dashboard-delivery.ts DeliveryView). Optional: older
   // fixtures hold details without it.
   delivery?: DeliveryView;
+  // The run's decision batches and manual follow-ups (src/workflow-confirmation.ts
+  // WorkflowConfirmationView); null without a checkpoint. Optional: older fixtures hold details without it.
+  workflow_confirmation?: WorkflowConfirmationView | null;
   // The managed preview of the handed-over checkout (src/dashboard-payloads.ts PreviewDetail): the
   // hand-over it belongs to (the run's created_at, at and saved) and its status; ready has the port
   // and url on the local port only. Absent when the job has none.
@@ -487,6 +490,32 @@ interface LandingStep {
   state: 'done' | 'current' | 'waiting' | 'failed';
   detail: string | null;
 }
+// The user's answer to a decision batch (src/workflow-confirmation.ts WorkflowDecisionBatchReceipt):
+// answered_at UTC.
+interface WorkflowDecisionBatchReceipt {
+  batch_id: string;
+  answer: 'yes' | 'no';
+  answered_at: string;
+}
+
+// A frozen decision batch as the job page shows it (src/workflow-confirmation.ts
+// WorkflowDecisionBatchView): its selector, kind, disposition (only pending takes an answer), its
+// proposals in order (each payload any JSON value, shown as text; handler: what the action does) and its receipt.
+interface WorkflowDecisionBatchView {
+  selector: string;
+  kind: 'urgent' | 'ordinary';
+  disposition: 'pending' | 'yes' | 'no' | 'manual' | 'stale';
+  proposals: Array<{ request_id: string; head: string | null; action: string; handler: string | null; reason: string; payload: unknown }>;
+  receipt: WorkflowDecisionBatchReceipt | null;
+}
+
+// The job's workflow confirmation (src/workflow-confirmation.ts WorkflowConfirmationView): its batches
+// and the correction IDs whose follow-up is manual.
+interface WorkflowConfirmationView {
+  batches: WorkflowDecisionBatchView[];
+  manual_follow_up: string[];
+}
+
 // How a job reaches its target (src/dashboard-delivery.ts DeliveryView): whether its workspace lands
 // its own jobs (auto_land) and an update of the install is still to come; manual (the user pushes)
 // or automatic (the factory lands it); the one reason it stays manual (an exclusion, a refusal or a

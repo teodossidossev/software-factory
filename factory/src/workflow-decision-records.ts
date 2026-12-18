@@ -32,7 +32,7 @@ import { FactoryError } from './errors.js';
 import type { LedgerEntry } from './ledger.js';
 import { checkPayload, DECISION_CATEGORIES, type DecisionCategory, type DecisionPayload, type Offer, SETTLE_CHOICES, type SettleItem } from './workflow-decision-policy.js';
 import { DECISION_MODES } from './workflow-schema.js';
-import { canonical, canonicalSha256, SHA256 } from './workflow-snapshot.js';
+import { canonical, canonicalSha256, SHA256, stateError } from './workflow-snapshot.js';
 
 // The longest reason a resolution takes as the user gives it (before redaction), in UTF-16 code
 // units.
@@ -78,7 +78,18 @@ export type DecisionCause =
   | { kind: 'infrastructure'; code: Exclude<(typeof INFRASTRUCTURE_CODES)[number], 'sandbox_unavailable'> }
   | { kind: 'infrastructure'; code: 'sandbox_unavailable'; reason: (typeof SANDBOX_REFUSAL_REASONS)[number] }
   | { kind: 'infrastructure'; code: (typeof GUARDED_CAUSE_CODES)[number]; phase: 'prelaunch'; reason: GuardedRefusalReason }
-  | { kind: 'infrastructure'; code: typeof HOOK_CAUSE_CODE; receipt_key: string; receipt_sha256: string };
+  | { kind: 'infrastructure'; code: typeof HOOK_CAUSE_CODE; receipt_key: string; receipt_sha256: string }
+  | FollowUpCause;
+
+// A follow-up of an applied reviewer dispute the user corrected after its consumption: the
+// correction (its resolution ID), the consumed continuation's journal key (decision:<resolution ID>)
+// and the canonicalSha256 of the correction's action and payload. Its request offers the rerun alone.
+export interface FollowUpCause {
+  kind: 'follow_up';
+  correction: string;
+  effect: string;
+  inputs_sha256: string;
+}
 
 // A failed workflow hook (src/workflow-hook-checkpoint.ts): the request binds its receipt by key and
 // canonical SHA-256 (Stop alone; its stop row offers Restart and Abort).
@@ -167,6 +178,7 @@ const causeSchema = z.union([
   z.strictObject({ kind: z.literal('infrastructure'), code: z.literal('sandbox_unavailable'), reason: z.enum(SANDBOX_REFUSAL_REASONS) }),
   z.strictObject({ kind: z.literal('infrastructure'), code: z.enum(GUARDED_CAUSE_CODES), phase: z.literal('prelaunch'), reason: z.enum([...COMMAND_REFUSAL_REASONS, ...BUILTIN_REFUSAL_REASONS]) }),
   z.strictObject({ kind: z.literal('infrastructure'), code: z.literal(HOOK_CAUSE_CODE), receipt_key: z.string().min(1), receipt_sha256: sha256 }),
+  z.strictObject({ kind: z.literal('follow_up'), correction: sha256, effect: z.string().regex(/^decision:[0-9a-f]{64}$/), inputs_sha256: sha256 }),
 ]);
 const payloadSpecSchema = z.union([
   z.strictObject({ type: z.literal('null') }),
@@ -202,7 +214,7 @@ export function resolutionId(resolution: Omit<WorkflowDecisionResolutionV1, 'id'
 
 // A path relative to the job's folder that stays in it (src/workflow-checkpoint-schema.ts's
 // safeArtifactPath's rule, repeated to keep the schemas apart).
-const insideJob = (path: string): boolean => path !== '' && !path.startsWith('~') && !/[\\\u0000-\u001f\u007f]/.test(path) && path.split('/').every((part) => part !== '' && part !== '.' && part !== '..');
+export const insideJob = (path: string): boolean => path !== '' && !path.startsWith('~') && !/[\\\u0000-\u001f\u007f]/.test(path) && path.split('/').every((part) => part !== '' && part !== '.' && part !== '..');
 
 // Whether an entry holds together against its key and the checkpoint's run: the request's ID is
 // derived from it and is the key; it binds the checkpoint's run and snapshot; its evidence stays in
@@ -315,6 +327,15 @@ export function consumeResolution(requests: DecisionRequests, requestIdValue: st
   return true;
 }
 
+// Sibling answers applied in place beside a consumed one (src/execution/workflow-decision-continue.ts):
+// each head consumed (consumeResolution's rules) and carried out, with no continuation of its own.
+export function consumeInPlace(requests: DecisionRequests, members: readonly { request: string; resolution: string }[]): void {
+  for (const member of members) {
+    consumeResolution(requests, member.request, member.resolution);
+    requests[member.request]!.continued = true;
+  }
+}
+
 // The ledger with each listed entry settled (accept_risk: accepted_risk, the ledger's accept;
 // must_fix: user_fix, its fix) with the note and the resolution's time, and the IDs it changed. An
 // entry already settled with exactly that choice, note and time is this settlement replayed (a runner
@@ -342,8 +363,201 @@ export function settleItems(ledger: LedgerEntry[], items: readonly SettleItem[],
   };
 }
 
-// The pending requests: those no resolution was consumed for, in the order they were staged.
-export const pendingRequests = (requests: DecisionRequests | undefined): DecisionRequestEntry[] => Object.values(requests ?? {}).filter((entry) => entry.consumed === null);
+// Whether a follow-up request still binds its applied dispute: the correction it was offered for is
+// that dispute's latest answer, with the same action and payload, its consumed continuation the effect
+// it names. Any other request: true.
+export function followUpHolds(requests: DecisionRequests | undefined, request: WorkflowDecisionRequestV1): boolean {
+  const { cause } = request;
+  if (cause.kind !== 'follow_up') {
+    return true;
+  }
+  const original = Object.values(requests ?? {}).find((entry) => entry.consumed !== null && `decision:${entry.consumed}` === cause.effect);
+  const latest = original?.resolutions.at(-1);
+  return original?.continued === true && latest?.id === cause.correction && canonicalSha256({ action: latest.action, payload: latest.payload }) === cause.inputs_sha256;
+}
+
+// Whether a request waits for an answer: no resolution consumed for it, and a follow-up still bound
+// (followUpHolds; one a later correction of its dispute retired is answered by nobody: no hold).
+export const isPending = (entry: DecisionRequestEntry, requests: DecisionRequests | undefined): boolean => entry.consumed === null && followUpHolds(requests, entry.request);
+
+// The pending requests (isPending), in the order they were staged.
+export const pendingRequests = (requests: DecisionRequests | undefined): DecisionRequestEntry[] => Object.values(requests ?? {}).filter((entry) => isPending(entry, requests));
+
+// A request staged in the checkpoint copy's requests (stageRequest's rules, on a copy of the map), its
+// stop message scrubbed: checkpoint_mismatch for a request of another run or snapshot.
+export function stageIn(next: BatchState, request: WorkflowDecisionRequestV1, scrub: (text: string) => string): boolean {
+  if (request.workspace !== next.workspace || request.ticket !== next.ticket || request.created_at !== next.created_at || request.snapshot_digest !== next.snapshot_digest) {
+    throw stateError('checkpoint', 'mismatch');
+  }
+  next.decision_requests = { ...next.decision_requests };
+  return stageRequest(next.decision_requests, request.stop_message === undefined ? request : { ...request, stop_message: scrub(request.stop_message) });
+}
+
+// An answer recorded in the checkpoint copy's requests (resolveRequest's rules, on a copy of the map).
+export function resolveIn(next: { decision_requests?: DecisionRequests }, input: ResolutionInput): { resolution: WorkflowDecisionResolution; receipt: boolean } {
+  next.decision_requests = { ...next.decision_requests };
+  return resolveRequest(next.decision_requests, input);
+}
+
+// The resolution an answer exactly repeats (resolveRequest's receipt), found on a copy; undefined for
+// any other answer.
+export function receiptOf(requests: DecisionRequests | undefined, input: ResolutionInput): WorkflowDecisionResolution | undefined {
+  try {
+    const answer = resolveRequest(structuredClone(requests ?? {}), input);
+    return answer.receipt ? answer.resolution : undefined;
+  } catch { // an answer that is no receipt (refused, or new): none; the caller refuses it
+    return undefined;
+  }
+}
+
+// A decision batch (ADR 0006, decision modes, batches): the proposals of one run frozen together for
+// the user's one Yes or No. urgent: a cap_reached or infrastructure_error request's proposal, alone;
+// ordinary: the run's one batch of the other categories' proposals, in request-ID order. manual: an
+// incompatible set, frozen to spend the run's ordinary opportunity, every member left to manual
+// resolution (never answered). Each member binds the request, the head it proposes for, the exact
+// proposal (action, payload, the arbiter's reason), the request's evidence and the proposing attempt
+// (its number and vendor). The ID is the canonicalSha256 of the run, the snapshot, the kind, manual
+// and the members. The receipt is the user's answer and its UTC time, written once: Yes with every
+// member's user resolution in the same replacement; No alone (the members stay manual requests).
+export const BATCH_KINDS = ['urgent', 'ordinary'] as const;
+export const BATCH_ANSWERS = ['yes', 'no'] as const;
+export type BatchAnswer = (typeof BATCH_ANSWERS)[number];
+// The categories whose proposals go alone, before any ordinary batch.
+export const URGENT_CATEGORIES: readonly DecisionCategory[] = ['cap_reached', 'infrastructure_error'];
+
+export interface DecisionBatchMember {
+  request_id: string;
+  head: string | null;
+  action: string;
+  payload: DecisionPayload;
+  reason: string;
+  evidence: DecisionEvidence[];
+  attempt: number;
+  vendor: ArbiterVendor;
+}
+
+export interface WorkflowDecisionBatchV1 {
+  schema_version: 1;
+  id: string;
+  workspace: string;
+  ticket: string;
+  created_at: string;
+  snapshot_digest: string;
+  kind: (typeof BATCH_KINDS)[number];
+  manual: boolean;
+  members: DecisionBatchMember[];
+  frozen_at: string;
+  receipt: { answer: BatchAnswer; answered_at: string } | null;
+}
+
+const batchMemberSchema = z.strictObject({
+  request_id: sha256, head: sha256.nullable(), action: id, payload: payloadSchema, reason: z.string(), evidence: z.array(z.strictObject({ path: id, sha256 })), attempt: z.int().min(1), vendor: z.enum(['claude', 'codex']),
+});
+export const batchSchema = z.strictObject({
+  schema_version: z.literal(1), id: sha256, workspace: id, ticket: id, created_at: time, snapshot_digest: sha256, kind: z.enum(BATCH_KINDS), manual: z.boolean(),
+  members: z.array(batchMemberSchema).min(1), frozen_at: time, receipt: z.strictObject({ answer: z.enum(BATCH_ANSWERS), answered_at: time }).nullable(),
+});
+
+// A batch's ID (the header above).
+export const batchId = (batch: Omit<WorkflowDecisionBatchV1, 'id' | 'frozen_at' | 'receipt' | 'schema_version'>): string =>
+  canonicalSha256(['decision_batch', batch.workspace, batch.ticket, batch.created_at, batch.snapshot_digest, batch.kind, batch.manual, batch.members]);
+
+// What the batch transformations read and change of a checkpoint.
+export interface BatchState {
+  workspace: string;
+  ticket: string;
+  created_at: string;
+  snapshot_digest: string;
+  decision_requests?: DecisionRequests;
+  decision_batches?: Record<string, WorkflowDecisionBatchV1>;
+}
+
+// Whether a batch holds together against its key and the checkpoint: its ID derived and the key, of
+// this run and snapshot, its members in strict request-ID order, each a request of the run; an
+// urgent one has a single member.
+export function batchCoherent(key: string, batch: WorkflowDecisionBatchV1, state: BatchState): boolean {
+  const requests = state.decision_requests ?? {};
+  return batch.id === key && batchId(batch) === key && batch.workspace === state.workspace && batch.ticket === state.ticket && batch.created_at === state.created_at
+    && batch.snapshot_digest === state.snapshot_digest && (batch.kind === 'ordinary' || batch.members.length === 1)
+    && batch.members.every((member, index) => Object.hasOwn(requests, member.request_id) && (index === 0 || batch.members[index - 1]!.request_id < member.request_id));
+}
+
+// The selectors a run no longer answers, or a conflicting answer: decision_batch_stale.
+export const batchStale = (): FactoryError => new FactoryError('decision_batch_stale', 'The proposals changed since they were shown: show them again and answer anew.');
+
+// A batch frozen in the checkpoint copy: true when added, false when the same batch is there (its
+// time aside); checkpoint_conflict for another under its ID, a second ordinary batch of the run, or
+// a second urgent batch of one request; checkpoint_malformed for one that does not hold together.
+export function freezeBatch(next: BatchState, batch: WorkflowDecisionBatchV1): boolean {
+  const kept = batchSchema.parse(batch) as WorkflowDecisionBatchV1;
+  if (!batchCoherent(kept.id, kept, next) || kept.receipt !== null) {
+    throw new FactoryError('checkpoint_malformed', 'The checkpoint is malformed.');
+  }
+  const batches = next.decision_batches ?? {};
+  const existing = Object.hasOwn(batches, kept.id) ? batches[kept.id]! : undefined;
+  if (existing !== undefined) {
+    if (canonical({ ...existing, frozen_at: kept.frozen_at, receipt: null }) === canonical(kept)) {
+      return false;
+    }
+    throw requestConflict();
+  }
+  const taken = Object.values(batches).some((each) => each.kind === kept.kind && (kept.kind === 'ordinary' || each.members[0]!.request_id === kept.members[0]!.request_id));
+  if (taken) {
+    throw requestConflict();
+  }
+  next.decision_batches = { ...batches, [kept.id]: kept };
+  return true;
+}
+
+// The user's answer to a batch in the checkpoint copy (the header above): its receipt, and whether it
+// is an exact repeat of the recorded one (nothing to write then). decision_batch_stale for a batch
+// this run does not hold, a manual one, another answer than the recorded one, or a member whose
+// request is gone, consumed or answered meanwhile (its head moved); a Yes whose member resolveRequest
+// refuses is stale too. Yes records every member's user resolution (the reason the arbiter's,
+// scrubbed by the caller, named as confirmed in this batch) before the receipt; nothing is consumed.
+export function answerBatch(next: BatchState, id: string, answer: BatchAnswer, at: string, scrub: (text: string) => string): { batch: WorkflowDecisionBatchV1; repeat: boolean } {
+  const batches = next.decision_batches ?? {};
+  const found = Object.hasOwn(batches, id) ? structuredClone(batches[id]!) : undefined;
+  if (found === undefined || found.manual || (found.receipt !== null && found.receipt.answer !== answer)) {
+    throw batchStale();
+  }
+  if (found.receipt !== null) {
+    return { batch: found, repeat: true };
+  }
+  const requests = next.decision_requests ?? {};
+  if (!found.members.every((member) => Object.hasOwn(requests, member.request_id) && requests[member.request_id]!.consumed === null && requests[member.request_id]!.head === member.head)) {
+    throw batchStale();
+  }
+  for (const member of answer === 'yes' ? found.members : []) {
+    try {
+      resolveIn(next, { requestId: member.request_id, priorHead: member.head, action: member.action, payload: member.payload, actor: 'user', at, reason: scrub(`Confirmed in decision batch ${found.id}: ${member.reason}`) });
+    } catch (error) {
+      throw error instanceof FactoryError ? batchStale() : error;
+    }
+  }
+  found.receipt = { answer, answered_at: at };
+  next.decision_batches = { ...batches, [found.id]: found };
+  return { batch: found, repeat: false };
+}
+
+// The user resolution a Yes recorded for a member: the head's, when it is the confirmed answer.
+export function confirmedResolution(batch: WorkflowDecisionBatchV1, member: DecisionBatchMember, requests: DecisionRequests | undefined): WorkflowDecisionResolution | undefined {
+  const entry = requests?.[member.request_id];
+  const resolution = entry?.resolutions.find((each) => each.actor === 'user' && each.prior_head === member.head && each.action === member.action && each.reason.includes(batch.id));
+  // A resolution keeps its payload as the offer takes it (resolveRequest: an array in the offer's order); the member, as proposed.
+  const offer = entry?.request.offers.find((each) => each.action === member.action);
+  const checked = offer === undefined ? undefined : checkPayload(offer.payload, member.payload);
+  return batch.receipt?.answer === 'yes' && resolution !== undefined && checked?.ok === true && canonical(resolution.payload) === canonical(checked.payload) ? resolution : undefined;
+}
+
+// Whether a continuation key is a confirmed Yes's member's (decision:<its confirmed resolution>) whose
+// request is not carried out yet: the batch's replay applies it (src/execution/workflow-confirmation.ts's
+// replayConfirmed), never the pickup of open continuations, which would drop it before it is applied.
+export const confirmedMemberKey = (checkpoint: { decision_batches?: Record<string, WorkflowDecisionBatchV1>; decision_requests?: DecisionRequests }, key: string): boolean =>
+  Object.values(checkpoint.decision_batches ?? {}).some((batch) => batch.members.some((member) => {
+    const resolution = confirmedResolution(batch, member, checkpoint.decision_requests);
+    return resolution !== undefined && key === `decision:${resolution.id}` && checkpoint.decision_requests?.[member.request_id]?.continued === false;
+  }));
 
 // Whether each evidence file still has its recorded bytes: under the job's folder, through
 // directories of its own (no symbolic link), a regular file of a single link opened without following

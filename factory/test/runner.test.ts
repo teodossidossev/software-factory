@@ -10,7 +10,7 @@
 import assert from 'node:assert/strict';
 import { type ChildProcess, execFileSync, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { chmod, mkdir, readdir, readFile, rename, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { chmod, cp, link, mkdir, readdir, readFile, rename, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { basename, join } from 'node:path';
 import { test } from 'node:test';
 import type { Config } from '../src/config.js';
@@ -30,8 +30,11 @@ import { type Job, JobStore, now } from '../src/jobs.js';
 import { liveOwner, startTime, tryLock, withLock } from '../src/pid-lock.js';
 import { Redactor } from '../src/redact.js';
 import { saveRegistry } from '../src/registry.js';
-import { advisoryPaths, enqueue, hasRequests, heldSay, heldSays, lockPath, requeueSay, retireSay, runJob, type RunnerRequest, Runners, sayDelivered, sayMarker, sayScope, takeRequest } from '../src/runner.js';
+import { advisoryPaths, enqueue, followJobs, hasRequests, heldSay, heldSays, lockPath, requeueSay, retireSay, runJob, type RunnerRequest, Runners, sayDelivered, sayMarker, sayScope, takeRequest } from '../src/runner.js';
 import { advisoryOnly, MARKER_STUCK, RUNNER_REPLACED } from '../src/runner-advisory.js';
+import { batchId, requestId } from '../src/workflow-decision-records.js';
+import { readWorkflowConfirmation } from '../src/workflow-confirmation.js';
+import { ARBITER_RULES_VERSION } from '../src/workflow-arbiter.js';
 import { buildWorkflow } from '../src/workflow.js';
 import { readBoundResult, WorkflowCheckpointStore } from '../src/workflow-checkpoint.js';
 import { jobActions, stopFields } from '../src/stops.js';
@@ -878,6 +881,203 @@ async function workflowJob(name: string): Promise<string> {
 }
 
 const isCode = (code: string) => (error: unknown): boolean => error instanceof FactoryError && error.code === code;
+
+// A workflow job at decision_requested with one infrastructure request (its evidence given), its
+// runner lock held by the test.
+async function followedJob(name: string, evidence: Array<{ path: string; sha256: string }> = []) {
+  const jobs = new JobStore(join(temp, name));
+  const created = '2026-12-12T09:00:00.000Z';
+  const job = {
+    workspace: 'app', ticket: 'C-1', branch: 'C-1-x', base: 'main', continues: null, builds_on: null, builds_on_commit: null, base_commit: null, target_commit: null, worktree: null,
+    prepared_commit: null, mr_attempts: 0, mr_conflict_turn: false, state: 'needs_human', iteration: 1, fixes: 0, gate_fixes: 0, gate_tokens: 0, session_id: null,
+    created_at: created, updated_at: created, mr: null, engine: 'workflow', error: { code: 'decision_requested', message: 'Waiting.' },
+  } as unknown as Job;
+  await jobs.write(job);
+  const dir = jobs.dir('app', 'C-1');
+  const template = {
+    schema_version: 1, id: 'mini', limits: { iterations: null, cost_usd: null, codex_tokens: null },
+    bindings: { executors: { claude: { kind: 'agent', handler: 'claude' } }, actions: { think: { executor: 'claude', handler: 'think' } } },
+    flow: { id: 'root', kind: 'sequential', children: [{ id: 'a', executor: 'claude', action: 'think' }] },
+  };
+  const payload: WorkflowSnapshotV1 = { schema_version: 1, template_id: 'mini', workflow: buildWorkflow('mini', JSON.stringify(template)).workflow, required_check_ids: [], floor_gaps: [], command_fingerprints: {} };
+  const digest = workflowSnapshotDigest(payload);
+  await writeWorkflowSnapshot(dir, Buffer.from(JSON.stringify({ digest, payload })));
+  const held = await tryLock(lockPath(dir));
+  assert.ok('held' in held);
+  const store = new WorkflowCheckpointStore(dir, job, new Redactor({ cwd: dir, env: {}, secrets: [] }));
+  await store.initialize({ stepId: 'a', attempt: null, iterations: 0, edgeUses: {} }, { facts: {}, results: {}, usage: { claude_usd: { total: 0, complete: true }, codex_tokens: { total: 0, complete: true } }, now: 0, edgeCapSettings: {} });
+  const fields = { workspace: 'app', ticket: 'C-1', created_at: created, snapshot_digest: digest, origin: { step_id: 'a', attempt: null, iterations: 0 }, cause: { kind: 'infrastructure' as const, code: 'tests_unavailable' as const } };
+  const request = {
+    schema_version: 1 as const, id: requestId(fields), ...fields, category: 'infrastructure_error' as const, binding: 'infra', mode: 'propose' as const,
+    offers: [{ action: 'retry', handler: 'retry', payload: { type: 'null' as const } }], evidence, requested_at: created, stop_code: 'tests_unavailable',
+  };
+  await store.stageDecisionRequest(request);
+  return { jobs, job, dir, created, digest, held: held.held, store, request };
+}
+
+// A followed job whose request's evidence (proof, at path in its folder) the arbiter proposed Retry
+// for, its urgent batch frozen: pending.
+async function pendingBatch(name: string, path: string) {
+  const proof = Buffer.from('{"proof":1}\n');
+  const current = await followedJob(name, [{ path, sha256: createHash('sha256').update(proof).digest('hex') }]);
+  await mkdir(join(current.dir, path, '..'), { recursive: true });
+  await writeFile(join(current.dir, path), proof);
+  const { created, request, store } = current;
+  const candidate = { decision: 'resolve' as const, action: 'retry', payload: null, reason: 'Retry it.', assessments: [] };
+  await store.amend((next) => {
+    next.arbitrations = { [request.id]: { schema_version: 1, request_id: request.id, attempts: [{
+      n: 1, version: ARBITER_RULES_VERSION, receipt: { created_at: created, request_id: request.id, snapshot_digest: current.digest, head: null, vendor: 'codex' }, model: null, effort: null,
+      started_at: created, ended_at: created, outcome: 'proposed', candidate, reason: candidate.reason, usage: { codex_tokens: 10 }, resolution: null,
+    }] } };
+    return true;
+  });
+  const members = [{ request_id: request.id, head: null, action: 'retry', payload: null, reason: 'Retry it.', evidence: request.evidence, attempt: 1, vendor: 'codex' as const }];
+  const batchFields = { workspace: 'app', ticket: 'C-1', created_at: created, snapshot_digest: current.digest, kind: 'urgent' as const, manual: false, members };
+  const id = batchId(batchFields);
+  await store.stageDecisionBatch({ schema_version: 1, id, ...batchFields, frozen_at: created, receipt: null });
+  const disposition = async () => (await readWorkflowConfirmation(current.jobs, current.job))?.batches.map((batch) => batch.disposition);
+  assert.deepEqual(await disposition(), ['pending']);
+  return { ...current, id, disposition };
+}
+
+test('followJobs: what evidenceIntact refuses is seen without a checkpoint write: a second hard link to the evidence file, or a folder on its path put back as a symbolic link to it (the file itself unchanged); each turns the batch stale with one onCheckpoint', async () => {
+  const pauseFor = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+  const layouts: Array<[string, (dir: string) => Promise<void>]> = [
+    ['hard link', (dir) => link(join(dir, 'proof', 'evidence.json'), join(dir, 'second-link.json'))],
+    ['folder link', async (dir) => {
+      await rename(join(dir, 'proof'), join(dir, 'real-proof'));
+      await symlink('real-proof', join(dir, 'proof'));
+    }],
+  ];
+  for (const [name, change] of layouts) {
+    const current = await pendingBatch(`follow-${name.replace(' ', '-')}`, 'proof/evidence.json');
+    const checkpoints: string[] = [];
+    const followed = followJobs(current.jobs, () => undefined, 100, { watch: false, onCheckpoint: (workspace, ticket) => checkpoints.push(`${workspace}/${ticket}`) });
+    try {
+      await pauseFor(300);
+      assert.deepEqual(checkpoints, [], name);
+      const bytes = await readFile(join(current.dir, CHECKPOINT_FILE));
+      await change(current.dir);
+      await pauseFor(400);
+      assert.deepEqual([checkpoints, await current.disposition(), (await readFile(join(current.dir, CHECKPOINT_FILE))).equals(bytes)], [['app/C-1'], ['stale'], true], name);
+    } finally {
+      followed.close();
+      await current.held.release();
+    }
+  }
+});
+
+test('followJobs: a view that fails to read from the first look on is news once it reads (job.json the same): one onCheckpoint', { skip: process.getuid?.() === 0 ? 'root reads anything' : false }, async () => {
+  const current = await pendingBatch('follow-first-failed', 'evidence.json');
+  await chmod(join(current.dir, CHECKPOINT_FILE), 0o000);
+  const checkpoints: string[] = [];
+  const pauseFor = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+  const followed = followJobs(current.jobs, () => undefined, 100, { watch: false, onCheckpoint: (workspace, ticket) => checkpoints.push(`${workspace}/${ticket}`) });
+  try {
+    await pauseFor(400);
+    assert.deepEqual(checkpoints, [], 'a failed read is no view change');
+    await chmod(join(current.dir, CHECKPOINT_FILE), 0o600);
+    await pauseFor(400);
+    assert.deepEqual([checkpoints, await current.disposition()], [['app/C-1'], ['pending']]);
+  } finally {
+    followed.close();
+    await current.held.release();
+  }
+});
+
+test('followJobs: an evidence file changed alone (no checkpoint write) turns a pending batch stale, seen at the next look; a view that fails to read calls nothing and is read again until it reads', { skip: process.getuid?.() === 0 ? 'root reads anything' : false }, async () => {
+  const current = await pendingBatch('follow-evidence', 'evidence.json');
+  const { dir, created, id, disposition } = current;
+  const checkpoints: string[] = [];
+  const pauseFor = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+  const followed = followJobs(current.jobs, () => undefined, 100, { watch: false, onCheckpoint: (workspace, ticket) => checkpoints.push(`${workspace}/${ticket}`) });
+  try {
+    await pauseFor(400);
+    assert.deepEqual(checkpoints, []);
+    // The evidence rewritten, the checkpoint untouched: the batch shows stale, one onCheckpoint.
+    await writeFile(join(dir, 'evidence.json'), '{"proof":2}\n');
+    await pauseFor(400);
+    assert.deepEqual([checkpoints, await disposition()], [['app/C-1'], ['stale']]);
+    // The checkpoint replaced at once by an unreadable one holding the batch answered No (made on a copy of the job's folder).
+    const scratch = join(temp, 'follow-evidence-scratch');
+    await cp(dir, scratch, { recursive: true, filter: (path) => basename(path) !== basename(lockPath(dir)) });
+    const scratchHeld = await tryLock(lockPath(scratch));
+    assert.ok('held' in scratchHeld);
+    await new WorkflowCheckpointStore(scratch, current.job, new Redactor({ cwd: scratch, env: {}, secrets: [] })).answerDecisionBatch(id, 'no', created);
+    await scratchHeld.held.release();
+    await writeFile(join(dir, 'unreadable.tmp'), await readFile(join(scratch, CHECKPOINT_FILE)), { mode: 0o000 });
+    await rename(join(dir, 'unreadable.tmp'), join(dir, CHECKPOINT_FILE));
+    await pauseFor(400);
+    assert.deepEqual(checkpoints, ['app/C-1'], 'a failed read is no view change');
+    // Readable again (its inode, time and size the same): read again, the answer seen once.
+    await chmod(join(dir, CHECKPOINT_FILE), 0o600);
+    await pauseFor(400);
+    assert.deepEqual([checkpoints, await disposition()], [['app/C-1', 'app/C-1'], ['no']]);
+  } finally {
+    followed.close();
+    await current.held.release();
+  }
+});
+
+test('followJobs: a checkpoint-only change of a job\'s confirmation view calls onCheckpoint once; an unchanged view (another checkpoint write) none; a job.json change in the same look goes to the listener alone', async () => {
+  const { jobs, job, created, digest, held, store, request } = await followedJob('follow-checkpoint');
+  const seen: string[] = [];
+  const checkpoints: string[] = [];
+  const pauseFor = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+  const followed = followJobs(jobs, (changed) => seen.push(`${changed.ticket} ${changed.state}`), 100, { watch: false, onCheckpoint: (workspace, ticket) => checkpoints.push(`${workspace}/${ticket}`) });
+  try {
+    await pauseFor(400);
+    assert.deepEqual([seen, checkpoints], [[], []]);
+    // Another checkpoint write that leaves the view as it was (a session recorded): nothing.
+    await store.amend((next) => (next.context.facts = { probe: true }, true));
+    await pauseFor(400);
+    assert.deepEqual([seen, checkpoints], [[], []]);
+    // A batch frozen, job.json untouched: one onCheckpoint, no listener call.
+    const members = [{ request_id: request.id, head: null, action: 'retry', payload: null, reason: 'Retry it.', evidence: [], attempt: 1, vendor: 'codex' as const }];
+    const batchFields = { workspace: 'app', ticket: 'C-1', created_at: created, snapshot_digest: digest, kind: 'urgent' as const, manual: false, members };
+    await store.stageDecisionBatch({ schema_version: 1, id: batchId(batchFields), ...batchFields, frozen_at: created, receipt: null });
+    await pauseFor(400);
+    assert.deepEqual([seen, checkpoints], [[], ['app/C-1']]);
+    // job.json and the view changed in one look (the batch answered No): the listener alone (it refreshes the job anyway).
+    await store.answerDecisionBatch(batchId(batchFields), 'no', created);
+    await jobs.write({ ...job, updated_at: '2026-12-12T09:01:00.000Z' });
+    await pauseFor(400);
+    assert.deepEqual([seen, checkpoints], [['C-1 needs_human'], ['app/C-1']]);
+  } finally {
+    followed.close();
+    await held.release();
+  }
+});
+
+test('followJobs: a correction recorded on a finished job (its applied dispute corrected after the abort) adds a manual follow-up: one onCheckpoint, no listener call', async () => {
+  const { jobs, job, created, digest, held, store } = await followedJob('follow-finished');
+  await jobs.write({ ...job, state: 'aborted', error: undefined } as unknown as Job);
+  // An applied reviewer dispute: answered, consumed and carried out before the job finished.
+  const fields = { workspace: 'app', ticket: 'C-1', created_at: created, snapshot_digest: digest, origin: { step_id: 'a', attempt: null, iterations: 1 }, cause: { kind: 'dispute' as const, code: 'escalated' as const, ledger_ids: ['R1'] } };
+  const dispute = {
+    schema_version: 1 as const, id: requestId(fields), ...fields, category: 'reviewer_dispute' as const, binding: 'disputes', mode: 'human' as const,
+    offers: [{ action: 'rerun', handler: 'rerun_review', payload: { type: 'null' as const } }], evidence: [], requested_at: created, stop_code: 'escalated',
+  };
+  await store.stageDecisionRequest(dispute);
+  const { resolution: applied } = await store.resolveDecisionRequest({ requestId: dispute.id, priorHead: null, action: 'rerun', payload: null, actor: 'user', at: created, reason: 'Rerun.' });
+  await store.consumeDecisionResolution(dispute.id, applied.id);
+  await store.markDecisionContinued(dispute.id);
+  const seen: string[] = [];
+  const checkpoints: string[] = [];
+  const pauseFor = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+  const followed = followJobs(jobs, (changed) => seen.push(`${changed.ticket} ${changed.state}`), 100, { watch: false, onCheckpoint: (workspace, ticket) => checkpoints.push(`${workspace}/${ticket}`) });
+  try {
+    await pauseFor(400);
+    assert.deepEqual([seen, checkpoints], [[], []]);
+    const { resolution: correction } = await store.resolveDecisionRequest({ requestId: dispute.id, priorHead: applied.id, action: 'rerun', payload: null, actor: 'user', at: created, reason: 'It was wrong.' });
+    await pauseFor(400);
+    const finished = (await jobs.read('app', 'C-1'))!;
+    assert.deepEqual([seen, checkpoints, (await readWorkflowConfirmation(jobs, finished))?.manual_follow_up], [[], ['app/C-1'], [correction.id]]);
+  } finally {
+    followed.close();
+    await held.release();
+  }
+});
 
 test('the checkpoint is the runner\'s: two allocations of one position in one resume commit one; a second runner, no lock and a live foreign owner change no byte', async () => {
   const dir = await workflowJob('checkpoint-race');

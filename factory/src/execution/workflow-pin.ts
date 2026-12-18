@@ -5,6 +5,7 @@ import { FactoryError } from '../errors.js';
 import type { Job } from '../jobs.js';
 import { pendingDecisionMessage } from '../stops.js';
 import type { Superseded } from '../workflow-checkpoint-schema.js';
+import { pendingRequests } from '../workflow-decision-records.js';
 import { journaledJobWrite } from './continuation-journal.js';
 import { jobEngine, runEngine } from './workflow-dispatch.js';
 import { checkpointStore, type WorkflowPorts } from './workflow-dispatch-recovery.js';
@@ -27,7 +28,7 @@ export async function pinClassic(ports: WorkflowPorts, job: Job, kind: Supersede
   const checkpoint = await store.load().catch(() => undefined);
   // A pending (unanswered) decision request blocks the pin: the run stays on the workflow, where
   // it is answered.
-  if (Object.values(checkpoint?.decision_requests ?? {}).some((entry) => entry.consumed === null)) {
+  if (pendingRequests(checkpoint?.decision_requests).length > 0) {
     throw new FactoryError('invalid_state', pendingDecisionMessage(job));
   }
   if (checkpoint !== undefined) {

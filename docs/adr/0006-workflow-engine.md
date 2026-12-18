@@ -249,6 +249,14 @@ On 2026-12-12, the user approved the Part 3 and Parts 4–5 splits and their rec
 > - **Who.** Only the user may dismiss last-review comments or select questions and follow-ups. In human mode the job waits for the user. In propose mode the user confirms an independent recommendation. In arbiter mode the arbiter may resolve allowlisted selections, with recorded reasons and a notice to the user. Missing independent provenance leaves the request held for the user, and the user can supersede an answer.
 > - **What the arbiter selects.** The arbiter selects only verified, clear, in-scope change requests, with at most one triage Fix per job followed by fresh last review (coordinator default). The job-wide limits still apply.
 
+> Amendment 2026-12-15 (SF-388) — Batched confirmation
+>
+> - **One batch per run.** A run freezes at most one immutable ordinary batch of the arbiter's proposals, for the user's confirmation on the dashboard, in the chat or with `sf decide`.
+> - **Urgent first.** Urgent requests (`cap_reached`, `infrastructure_error`) are offered singly, in request-ID order. While any of them is unresolved, declined or stale ones included, no ordinary batch is frozen or shown.
+> - **Separate decisions.** A quality-floor Accept, a push, a hard cap's increase and a ledger `accept_risk` never join a batch: each stays a single request for the user's own decision.
+> - **Yes and No.** Yes approves every member atomically. No returns them all to manual resolution.
+> - **Late proposals and overrides.** A proposal made after the batch froze stays a manual request. An override is a superseding decision.
+
 ## Consequences
 
 - Part 2's tickets (workflow files, overrides and snapshot, the evaluator, parallel groups and

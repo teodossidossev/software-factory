@@ -86,7 +86,6 @@ import { StatusPart } from './execution/status.js';
 import { TurnsPart } from './execution/turns.js';
 import { type ArbiterOptions, WorkflowArbiter } from './execution/workflow-arbiter.js';
 import type { VisualStepOptions } from './execution/workflow-visual.js';
-import { currentProposal, proposalLine } from './workflow-arbiter.js';
 import { WorkflowDispatch } from './execution/workflow-dispatch.js';
 import { checkpointStore, stopInvalidRecovery, WorkflowRecovery } from './execution/workflow-dispatch-recovery.js';
 import { baselineFixContent, comparedFix } from './execution/e2e-baseline.js';
@@ -95,6 +94,10 @@ import { pendingFixLaunch } from './execution/continuation-effects.js';
 import { withJournal } from './execution/continuation-journal.js';
 import type { PushApproval } from './execution/delivery-effects.js';
 import { checkAnswer, checkDecisionAuthority, type DecisionAuthority, listDecisions, type PendingDecision, type Resolved } from './execution/workflow-decisions.js';
+import { type Admit, recordedReceipt } from './execution/workflow-confirmation.js';
+import { guardedRetryAt } from './execution/workflow-guarded-retry.js';
+import { type BatchAnswer, batchStale } from './workflow-decision-records.js';
+import { readWorkflowConfirmation, type WorkflowConfirmationView, type WorkflowDecisionBatchReceipt } from './workflow-confirmation.js';
 
 export { GATE_OVERRIDE_CODES, LEDGER_ACCEPT_CODES, MR_RETRY_CODES } from './execution/errors.js';
 export { MERGED_EVERY_MS, MERGED_FIRST_MS } from './execution/archive.js';
@@ -103,6 +106,15 @@ export { branchName, MAX_REPORT_BYTES, slugify } from './execution/shared.js';
 export type { CheckResult, ExclusiveScope, MrInput, MrOutcome, MrSaved, MrStatusOutcome, MrView, Resumed, Retired, ReviewStatus, StateListener } from './execution/dto.js';
 export type { HandoverRunning } from './execution/handover-steps.js';
 export type { ExecutionOptions } from './execution/shared.js';
+
+// The pickup's run of a consumed decision's classic route (ReplayAdapters.replayClassic), as the
+// dispatch runs it live (WorkflowDispatch's #carryOut): a guarded stop's Retry on the workflow, never
+// pinned (workflow-guarded-retry.ts); any other native command pinned (command) at its first change,
+// in its journal. pin, journal, apply: Core.pinOnFirstChange, withJournal and the classic command.
+type ClassicKind = 'accept' | 'simplify' | 'retry';
+export const replayClassicRoute = (pin: (job: Job, work: () => Promise<unknown>) => Promise<unknown>, journal: (job: Job, key: string, work: () => Promise<unknown>) => Promise<unknown>,
+  apply: (request: { kind: ClassicKind }) => Promise<unknown>) => (job: Job, key: string, kind: ClassicKind): Promise<unknown> =>
+  (guardedRetryAt(job, { kind }) ? apply({ kind }) : journal(job, key, () => pin(job, () => apply({ kind }))));
 
 // The parts some part built before them reaches late (the constructor's mutual pairs).
 interface LateParts {
@@ -234,13 +246,21 @@ export class Execution implements RunnerWork {
       const launch = await pendingFixLaunch({ store: core, locks: core, settings: core }, job);
       turns.session(current, workspace).send(factoryPrompt(text, job.ticket, job.iteration + 1, turns.imagesLine(current), job.base_commit, workspace.testCommand !== undefined), DENIED_TOOLS, blocks, 'factory', undefined, undefined, launch);
     };
+    // A batched Yes's admission of its last continuation off the workflow (workflow-confirmation.ts's Admit): the native handler's own
+    // checks with no effect: the Retry's whole (MrPart.admitRetry: sf serve's and the runner's, its clean verdict included), an Accept's
+    // or a Skip's before anything is written (ReviewsPart.admitAccept: its clean review and marked paths), another command's state checks,
+    // the classic going on's on the projected ledger, a triage selection's Fix from the stop at the step it routes to.
+    const admit: Admit = async (job, request) => {
+      await (request.kind === 'go_on' ? turns.admitGoOn(job, request.ledger) : request.kind === 'triage_fix' ? turns.admitFix(job, request.step) : request.kind === 'retry' ? mr.admitRetry(job) : request.kind === 'accept' ? reviews.admitAccept(job) : control.checkRequest(job, request));
+    };
     const adapters = {
       resend,
+      admit,
       goOn: (job: Job, ledger: LedgerEntry[]) => turns.goOn(job, ledger),
       // An open stock continuation's classic handler run again under it (its effects found by its key).
       replay: (job: Job, key: string, request: Exclude<RunnerRequest, { kind: 'turn' }>) => core.continueOnFirstChange(job, key, () => control.apply(request)),
-      // A consumed decision's classic route run again: its native command pinned (command) at its first change, in its journal.
-      replayClassic: (job: Job, key: string, kind: 'accept' | 'simplify' | 'retry') => withJournal(core.jobs, config.stateDir, job, key, () => core.pinOnFirstChange(job, 'command', () => control.apply({ kind }))),
+      // A consumed decision's classic route run again as the dispatch runs it live (replayClassicRoute).
+      replayClassic: replayClassicRoute((job, work) => core.pinOnFirstChange(job, 'command', work), (job, key, work) => withJournal(core.jobs, config.stateDir, job, key, work), (request) => control.apply(request)),
       // MR preparation from its first step not settled, a Retry's check whose new result is not bound yet included (fresh: the e2e run
       // of a claim that opts into the E2E comparison, replaced by the recovery, runs again whatever its record says).
       replayPreparation: async (job: Job, captureSince?: string, fresh?: 'e2e') => mr.replayPreparation(job, captureSince, fresh ?? retriedCheck(await (await checkpointStore({ store: core, locks: core, settings: core }, job)).load())),
@@ -273,14 +293,25 @@ export class Execution implements RunnerWork {
       },
     };
     const side = new WorkflowRecovery({ store, locks, settings }, () => runner.runnerJob(), () => control.apply({ kind: 'resume', message: '' }), (job, request) => control.checkRequest(job, request), adapters);
-    // The arbiter runs in a job's runner only (src/execution/workflow-arbiter.ts).
-    const arbiter = options.runner === undefined ? undefined : new WorkflowArbiter({ store, locks, settings }, { jobDir: core.jobs.dir(options.runner.workspace, options.runner.ticket), ...options.arbiter });
+    // The arbiter runs in a job's runner only (src/execution/workflow-arbiter.ts); the classic part's
+    // work is the runner's other work it waits for before freezing the run's batches (a screenshot
+    // judgement is advice and stages no request: the arbiter does not wait for it, or a runner kept by
+    // one alone would never count as advisory), whose preflight admits a continuation off the workflow
+    // by the native handler's own checks (admit).
+    const arbiter = options.runner === undefined ? undefined : new WorkflowArbiter({ store, locks, settings }, {
+      jobDir: core.jobs.dir(options.runner.workspace, options.runner.ticket), working: () => !settledButAdvice(), admit, ...options.arbiter,
+    });
     this.#dispatch = new WorkflowDispatch(classic, side, core.engine, runnerJob, (job, kind, work) => core.pinOnFirstChange(job, kind, work), (job, key, work) => core.continueOnFirstChange(job, key, work), arbiter);
     this.#core = core;
     this.#config = config;
     this.#resolve = resolve;
     this.jobs = core.jobs;
+    this.admission = admit;
   }
+
+  // A batched Yes's admission of its last continuation off the workflow, as the freeze, the answer and
+  // the pickup's replay run it (the native handlers' own checks with no effect).
+  readonly admission: Admit;
 
   // Runner mode: no turn runs or waits, no review, gate or last review runs, no state change is in
   // progress.
@@ -378,8 +409,10 @@ export class Execution implements RunnerWork {
   }
 
   // sf decision list: the job's pending workflow decision requests, as its checkpoint loads (none on
-  // a classic job), each with the arbiter's proposal for its current head when it made one.
-  async listDecisions(workspaceName: string, ticket: string): Promise<Array<PendingDecision & { proposal?: string }>> {
+  // a classic job), each with a follow-up's bound rerun as the sf decision resolve command that
+  // answers it (its configured action). The arbiter's proposals are shown only as frozen batches
+  // (decisionConfirmation: frozen before display, none while an urgent request is unresolved).
+  async listDecisions(workspaceName: string, ticket: string): Promise<Array<PendingDecision & { rerun?: string }>> {
     const core = this.#core;
     const ports = { store: core, locks: core, settings: core };
     const job = await core.job(workspaceName, ticket);
@@ -387,9 +420,14 @@ export class Execution implements RunnerWork {
     const checkpoint = pending.length === 0 ? undefined : await (await checkpointStore(ports, job)).load();
     return pending.map((decision) => {
       const entry = checkpoint?.decision_requests?.[decision.id];
-      const proposal = entry === undefined ? undefined : currentProposal(entry, checkpoint?.arbitrations?.[decision.id]);
-      return proposal === undefined ? decision : { ...decision, proposal: proposalLine(decision.id, decision.head, proposal.action, proposal.payload, proposal.reason) };
+      const rerun = entry?.request.cause.kind === 'follow_up' && entry.consumed === null ? entry.request.offers.find((offer) => offer.handler === 'rerun_review') : undefined;
+      return { ...decision, ...(rerun === undefined ? {} : { rerun: `sf decision resolve ${workspaceName} ${ticket} ${decision.id} ${decision.head ?? 'none'} ${rerun.action} null <reason...>` }) };
     });
+  }
+
+  // sf decision list's batches and manual follow-ups, and the job page's: src/workflow-confirmation.ts's view.
+  async decisionConfirmation(workspaceName: string, ticket: string): Promise<WorkflowConfirmationView | null> {
+    return readWorkflowConfirmation(this.#core.jobs, await this.#core.job(workspaceName, ticket));
   }
 
   // sf decision resolve: the user's answer, authorized only by sf serve's local CLI socket handler
@@ -400,7 +438,7 @@ export class Execution implements RunnerWork {
   // checkpoint), any other valid answer is kept as history only (resolveRequest's rules), written
   // under the job's runner lock, which sf serve takes for the write; no continuation runs.
   async resolveDecision(workspaceName: string, ticket: string, answer: { request: string; head: string | null; action: string; payload: unknown; reason: string }, authority?: DecisionAuthority): Promise<Resolved['result']> {
-    checkDecisionAuthority(authority);
+    checkDecisionAuthority(authority, ['local_cli']);
     const core = this.#core;
     const job = await core.job(workspaceName, ticket);
     if (!TERMINAL_STATES.includes(job.state)) {
@@ -435,6 +473,24 @@ export class Execution implements RunnerWork {
     } finally {
       await taken.held.release();
     }
+  }
+
+  // sf decide and the dashboard's answer: the user's Yes or No to a frozen decision batch
+  // (src/execution/workflow-confirmation.ts). The authority is checked before anything is read: the
+  // local CLI's or the dashboard's batch authority (src/dashboard-posts.ts); MCP and the agents hold
+  // none (decision_authority_required). An exact repeat of the recorded answer gets its receipt here,
+  // in any state (a Yes's member a cut left is its runner's pickup's to carry out); a selector the job's current run does not hold, or another answer, is
+  // decision_batch_stale; a new answer is queued to the job's runner (ControlPart.request), actor user.
+  async confirmDecisionBatch(workspaceName: string, ticket: string, batchId: string, answer: BatchAnswer, authority?: DecisionAuthority): Promise<WorkflowDecisionBatchReceipt> {
+    checkDecisionAuthority(authority, ['local_cli', 'dashboard_batch']);
+    const core = this.#core;
+    const job = await core.jobs.read(workspaceName, ticket);
+    if (job === undefined) {
+      // A job reset or archived: its run's selectors are retired.
+      throw batchStale();
+    }
+    const receipt = await recordedReceipt({ store: core, locks: core, settings: core }, job, batchId, answer);
+    return receipt ?? (this.#parts.control.request(workspaceName, ticket, { kind: 'confirm_decision_batch', batch: batchId, answer, actor: 'user' }) as Promise<WorkflowDecisionBatchReceipt>);
   }
 
   simplify(workspaceName: string, ticket: string): Promise<{ state: JobState; iteration: number; check_after_minutes: number }> {

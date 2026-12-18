@@ -4,8 +4,10 @@
 // job's runner may recover it) and makes no Git write or remote call: the probes are the caller's.
 //
 // The order:
-// 0. A decision request's hold, when the caller gives restoreHold: a request that holds the job
-//    stops the recovery there (held), before any effect, decision or attempt is replayed.
+// 0. A confirmed decision batch's Yes a cut left, when the caller gives replayConfirmed: replayed
+//    first, its proof checked by the hook. Then a decision request's hold, when the caller gives
+//    restoreHold: a request that holds the job stops the recovery there (held), before any effect,
+//    decision or attempt is replayed.
 // 1. Unfinished effects first, in the order their intents were recorded: the latest record of each
 //    whose attempt is still active and whose absence is not recorded (the store completes an
 //    attempt only once each of its effects has a receipt or is proven absent, interrupts it only
@@ -108,6 +110,11 @@ export interface RecoveryOptions {
   // it evaluated: false applies nothing and ends the recovery (proof_lost). Absent: every staged
   // decision is applied.
   holds?(checkpoint: WorkflowCheckpointV1, id: string, decision: WorkflowDecision): Promise<boolean>;
+  // A confirmed decision batch's Yes a cut left before its members were consumed
+  // (src/execution/workflow-confirmation.ts's replayConfirmed), once its proof (the receipt and each
+  // member's confirmed head) is checked: replayed before any hold or dispatch. True when it replayed
+  // anything (the checkpoint is read again). Absent: none.
+  replayConfirmed?(checkpoint: WorkflowCheckpointV1): Promise<boolean>;
 }
 
 // A decision the recovery evaluated at attempt, routed by its e2e attempt's comparison (baseline).
@@ -153,6 +160,9 @@ export async function recoverWorkflow(store: WorkflowCheckpointStore, options: R
   if (checkpoint === undefined) {
     return { kind: 'no_checkpoint' };
   }
+  if (options.replayConfirmed !== undefined && (await options.replayConfirmed(checkpoint))) {
+    checkpoint = (await store.load())!;
+  }
   if (options.restoreHold !== undefined && (await options.restoreHold(checkpoint))) {
     return { kind: 'held', checkpoint: (await store.load())! };
   }
@@ -160,7 +170,6 @@ export async function recoverWorkflow(store: WorkflowCheckpointStore, options: R
   const workflow = snapshot.payload.workflow;
   // The frozen fuse's caps (src/workflow-checkpoint-budget.ts's budgetOf): every guard and evaluation below applies them.
   const budget = budgetOf(snapshot);
-  const contextOf = (at: WorkflowCheckpointV1, now: number): WorkflowContext => contextAt(at, now, budget);
   const effects = await resolveEffects(store, checkpoint, options);
   if ('kind' in effects) {
     return effects;
@@ -234,7 +243,7 @@ export async function recoverWorkflow(store: WorkflowCheckpointStore, options: R
     const joined = checkpoint.joins !== undefined && Object.hasOwn(checkpoint.joins, attempt) ? checkpoint.joins[attempt]! : undefined;
     if (joined !== undefined) {
       // The group's attempt completed before its join's decision was kept: the join decides again.
-      const outcome = evaluateParallel(workflow, { ...position, attempt }, joined.plan, joined.childAttempts, joined.completions, contextOf(checkpoint, options.now));
+      const outcome = evaluateParallel(workflow, { ...position, attempt }, joined.plan, joined.childAttempts, joined.completions, contextOf(checkpoint, options.now, budget));
       if (outcome.kind === 'pending') {
         throw new Error('A completed group attempt has outstanding children.');
       }
@@ -243,7 +252,7 @@ export async function recoverWorkflow(store: WorkflowCheckpointStore, options: R
     }
     const result = checkpoint.results[record.stepId];
     const limited = result?.status === 'fail' && checkpoint.context.providerLimit !== undefined;
-    const decision = evaluateSequential(workflow, position, result, contextOf(checkpoint, options.now));
+    const decision = evaluateSequential(workflow, position, result, contextOf(checkpoint, options.now, budget));
     if (decision.kind === 'wait') {
       return { kind: 'waiting', checkpoint, decision, until: decision.providerLimit.resets_at };
     }
@@ -284,7 +293,7 @@ async function replayJoin(store: WorkflowCheckpointStore, start: WorkflowCheckpo
   }
   const now = checkpoint.joins![groupAttempt]!;
   const position = { ...positionOf(checkpoint), attempt: groupAttempt };
-  const outcome = evaluateParallel(workflow, position, now.plan, now.childAttempts, now.completions, contextAt(checkpoint, options.now, budget));
+  const outcome = evaluateParallel(workflow, position, now.plan, now.childAttempts, now.completions, contextOf(checkpoint, options.now, budget));
   if (outcome.kind === 'pending') {
     return { kind: 'children', checkpoint, groupAttempt, children: outcome.outstanding.map((each) => ({ ...each })) };
   }
@@ -305,10 +314,19 @@ async function pinDelivery(store: WorkflowCheckpointStore, start: WorkflowCheckp
   return { kind: 'delivery_interrupted', checkpoint, stepId: checkpoint.attempts[attempt]!.stepId, attempt };
 }
 
-// The evaluator's context from the checkpoint at now, with the frozen fuse's caps when there are.
-function contextAt(checkpoint: WorkflowCheckpointV1, now: number, budget: EffectiveCaps | undefined): WorkflowContext {
+// The evaluator's context from the checkpoint at now (epoch milliseconds), with the caps of the job's
+// frozen fuse when there are, derived by the caller from the verified snapshot
+// (src/workflow-checkpoint-budget.ts's budgetOf, budgetIn).
+export function contextOf(checkpoint: WorkflowCheckpointV1, now: number, budget: EffectiveCaps | undefined): WorkflowContext {
   const { facts, edgeCapSettings, providerLimit } = checkpoint.context;
   return { facts, edgeCapSettings, results: checkpoint.results, usage: checkpoint.usage, now, ...(providerLimit !== undefined ? { providerLimit } : {}), ...(budget !== undefined ? { budget } : {}) };
+}
+
+// Whether a recorded session can be resumed, by the classic Go on's check (ControlPart.resumePrompt):
+// classic resumes the job's own session while job.session_id is set; any other session, or none, is
+// not available, and the turn starts fresh.
+export function sessionUsable(job: { session_id: string | null }, reference: string | null): boolean {
+  return job.session_id !== null && reference === job.session_id;
 }
 
 // A decision staged and applied under its ID.

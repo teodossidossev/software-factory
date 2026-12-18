@@ -31,6 +31,7 @@ import type * as SkillRoles from '../../src/skill-roles.js';
 import type * as Skills from '../../src/skills.js';
 import type * as Stats from '../../src/stats.js';
 import type * as TicketHistory from '../../src/ticket-history.js';
+import type * as WorkflowConfirmation from '../../src/workflow-confirmation.js';
 import type * as WorkflowOverlay from '../../src/workflow-overlay.js';
 import type * as Worklog from '../../src/worklog.js';
 import type * as WorklogStore from '../../src/worklog-store.js';
@@ -249,6 +250,9 @@ export interface Checks {
   CheckProof: Same<CheckProof, DashboardDelivery.CheckProof>;
   LandingStep: Copy<LandingStep, DashboardDelivery.LandingStep>;
   DeliveryView: Copy<DeliveryView, ServerDetail['delivery']>;
+  WorkflowConfirmationView: Copy<WorkflowConfirmationView, NonNullable<ServerDetail['workflow_confirmation']>>;
+  WorkflowDecisionBatchView: Copy<WorkflowDecisionBatchView, WorkflowConfirmation.WorkflowDecisionBatchView>;
+  WorkflowDecisionBatchReceipt: Copy<WorkflowDecisionBatchReceipt, WorkflowConfirmation.WorkflowDecisionBatchReceipt>;
   ArchivedMrView: Copy<ArchivedMrView, NonNullable<Awaited<ReturnType<typeof DashboardReads.archivedMrView>>>>;
   LandingSearch: Copy<LandingSearch, Awaited<ReturnType<DashboardLandings.Landings['search']>>>;
   WorkspaceRow: Copy<WorkspaceRow, ServerWorkspaces['workspaces'][number]>;

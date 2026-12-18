@@ -89,6 +89,8 @@ test('statusOf maps each code as the dashboard did before SF-139; any other code
     takeback_changed: 409, takeback_switch_failed: 409, branch_in_checkout: 409, not_pushed: 409, handed_over: 409, handover_interrupted: 409, ask_interrupted: 409,
     // SF-313-2: a quick fix on a job without a commit to measure the fix against.
     quick_fix_unavailable: 409,
+    // SF-388: a decision batch's answer whose proposals changed, or whose selector the run no longer holds.
+    decision_batch_stale: 409,
     invalid_content: 400, invalid_ticket: 400, invalid_name: 400, workspace_invalid: 400, unknown_role: 400, skill_not_installed: 400, invalid_request: 400,
     mr_not_mergeable: 409, mr_check_failed: 409, runner_stopping: 409, mr_not_open: 409, mr_token_missing: 409, mr_host_unsupported: 409, mr_host_changed: 409, mr_text_missing: 409,
     // SF-340: a continues job without an open merge request of its branch.

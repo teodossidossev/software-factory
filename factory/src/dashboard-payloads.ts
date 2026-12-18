@@ -40,6 +40,7 @@ import { type Preparation, preparationFields, preparationOf, readPreparation } f
 import { visionPages } from './vision.js';
 import type { PreviewReason, PreviewView } from './managed-preview.js';
 import { shortInput } from './watch.js';
+import { readWorkflowConfirmation } from './workflow-confirmation.js';
 
 // The file counts of the last published iteration: every file, the undeclared sensitive
 // ones and the deleted ones; zeros before the first iteration or for an iteration without a list.
@@ -789,5 +790,7 @@ async function jobFields(jobs: JobStore, job: Job, gate: boolean, actions: Dashb
     steps_facts: await stepsFacts(jobs, job, { gate, results, events, landings, progress, configRoot: normsDir, cypress: preparation?.cypress?.detail }),
     // How the job reaches its target: manual or the automatic landing, with its rail (src/dashboard-delivery.ts).
     delivery: await deliveryView(jobs, job, setup, { events, landings, mrText: mrText !== undefined }),
+    // The run's decision batches and manual follow-ups (src/workflow-confirmation.ts); null without a checkpoint.
+    workflow_confirmation: await readWorkflowConfirmation(jobs, job),
   };
 }

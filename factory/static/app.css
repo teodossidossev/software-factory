@@ -246,6 +246,22 @@ code, pre, .mono { font-family: var(--mono); }
 .lastreview .lr-note { font-weight: 400; white-space: pre-wrap; overflow-wrap: anywhere; min-width: 0; }
 .lastreview .lr-acts { display: flex; flex-wrap: wrap; gap: 6px 10px; align-items: center; font-size: 12px; }
 .lastreview .lr-kind { margin: 4px 0 0; font-size: 12px; font-weight: 600; }
+/* The workflow's proposals the user confirms (workflow-confirmation.js), above the composer: the
+   user's ring dot and You tag in --a-you, the proposals in order, Yes and No; History folded. */
+.wconfirm { flex: none; min-width: 0; max-height: 45vh; overflow-y: auto; margin: 8px max(16px, env(safe-area-inset-right, 0px)) 0 max(16px, env(safe-area-inset-left, 0px)); padding: 8px 12px; border: 1px solid var(--a-you); border-radius: var(--radius-sm); background: var(--panel); }
+.wconfirm .wc-head { display: flex; align-items: center; gap: 8px; }
+.wconfirm .wc-title { margin: 0; font-size: 14px; }
+.wc-you { color: var(--a-you); border: 1px solid var(--a-you); border-radius: 999px; padding: 0 7px; font: 600 11px/16px var(--sans); }
+.wconfirm .wc-proposals { margin: 6px 0; padding-left: 20px; }
+.wconfirm .wc-reason { margin: 2px 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.wconfirm .wc-payload { margin: 2px 0; padding: 4px 8px; background: var(--panel-2); border: 1px solid var(--border); border-radius: var(--radius-sm); font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.wconfirm .wc-ask { margin: 6px 0 4px; font-weight: 600; }
+.wconfirm .wc-acts { display: flex; gap: 8px; }
+.wconfirm .wc-details, .wconfirm .wc-history, .wconfirm .wc-followup { margin-top: 6px; font-size: 12px; color: var(--muted); }
+.wconfirm .wc-ids, .wconfirm .wc-past { margin: 4px 0; padding-left: 18px; overflow-wrap: anywhere; font-family: var(--mono); }
+.wconfirm .wc-past { font-family: var(--sans); }
+.wconfirm .wc-pastwhat { margin-left: 8px; }
+.wconfirm .wc-followup > b { color: var(--fg); }
 .lastreview .finding input { margin: 0; align-self: center; }
 .sev { font: 600 11px var(--sans); border-radius: 999px; padding: 0 7px; white-space: nowrap; }
 .sev-blocker { color: var(--del); background: var(--del-bg); }

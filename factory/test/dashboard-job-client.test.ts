@@ -1754,6 +1754,22 @@ test('job client: the workflow confirmation above the composer: the title with t
   assert.equal(panel.hidden, true);
 });
 
+test('job client (SF-467): switching jobs hides and empties the confirmation panel before the new job\'s detail arrives; a job without decision bindings keeps it hidden and empty', async () => {
+  const stopped = job('needs_human', { error: { code: 'decision_requested', message: 'Waiting for a decision: sf decision list app T-1' } });
+  const other = { ...job('working'), ticket: 'T-2', branch: 'T-2-demo', title: 'Other' };
+  const confirmation = { batches: [batchView(`app/T-1@${BATCH}`, 'pending'), batchView(`app/T-1@${'e'.repeat(64)}`, 'stale')], manual_follow_up: ['f'.repeat(64)] };
+  const page = await openJob(detail(stopped, { workflow_confirmation: confirmation } as Partial<Omit<Detail, 'job'>>), () => undefined, undefined, [other]);
+  const panel = page.$('workflow-confirmation');
+  assert.deepEqual([panel.hidden, panel.querySelectorAll('[data-wc]').length, panel.querySelector('.wc-history') !== null, panel.querySelector('.wc-followup') !== null], [false, 2, true, true]);
+  // T-2 opens; its detail is held back: nothing of T-1 is left.
+  await goTo(page, '#app/T-2');
+  assert.equal(t1(page).textContent, 'T-2Other');
+  assert.deepEqual([panel.hidden, panel.children.length, panel.textContent], [true, 0, '']);
+  // Its detail without decision bindings: still hidden and empty.
+  await show(page, detail(other));
+  assert.deepEqual([t1(page).textContent, panel.hidden, panel.children.length, panel.textContent], ['T-2Other', true, 0, '']);
+});
+
 test('job client: a proposal is named by its resolved handler, never by its local action ID: an action named stop that retries asks to retry, one named retry that reruns the review asks for the review; the local ID is under Details', async () => {
   const stopped = job('needs_human', { error: { code: 'decision_requested', message: 'Waiting for a decision: sf decision list app T-1' } });
   const proposals = [
@@ -1802,4 +1818,145 @@ test('job client: Yes posts decide once with both controls disabled while it is 
   await page.flush();
   assert.equal(posts(page, 'decide')[1]!.body, JSON.stringify({ batch_id: '9'.repeat(64), answer: 'no' }));
   assert.ok(page.$('job').textContent.includes('The job moved on.'));
+});
+
+test('job client (SF-467): a refused batch gets Yes and No back once a projection omits it or marks it stale and the server offers it again; a still-pending one keeps them hidden; one fresh click, one POST', async () => {
+  const stopped = job('needs_human', { error: { code: 'decision_requested', message: 'Waiting for a decision: sf decision list app T-1' } });
+  const selector = `app/T-1@${BATCH}`;
+  const offered = (batches: unknown[]): Detail => detail(stopped, { workflow_confirmation: { batches, manual_follow_up: [] } } as Partial<Omit<Detail, 'job'>>);
+  const gone = { omitted: offered([batchView(`app/T-1@${'9'.repeat(64)}`, 'yes')]), stale: offered([batchView(selector, 'stale')]) };
+  for (const [how, absent] of Object.entries(gone)) {
+    const page = await openJob(offered([batchView(selector, 'pending')]));
+    const controls = (): Array<[string | undefined, boolean]> => page.$('workflow-confirmation').querySelectorAll('[data-wc]').map((node) => [node.dataset.wc, node.disabled]);
+    page.$('workflow-confirmation').querySelector('[data-wc]')!.click();
+    await page.flush();
+    posts(page, 'decide')[0]!.respond(409, { ok: false, error: { code: 'decision_batch_stale', message: 'The proposals changed.' } });
+    await page.flush();
+    assert.deepEqual(controls(), [], how);
+    // Still pending: the controls stay hidden, and a click on a stale button sends nothing.
+    await show(page, offered([batchView(selector, 'pending')]));
+    assert.deepEqual(controls(), [], how);
+    // Omitted or stale, then the same selector offered again: Yes and No back, nothing sent yet.
+    await show(page, absent);
+    assert.deepEqual(controls(), [], how);
+    await show(page, offered([batchView(selector, 'pending')]));
+    assert.deepEqual(controls(), [[`yes:${selector}`, false], [`no:${selector}`, false]], how);
+    assert.equal(posts(page, 'decide').length, 1, how);
+    // A fresh click sends exactly one answer, both controls off while it is out.
+    page.$('workflow-confirmation').querySelectorAll('[data-wc]')[1]!.click();
+    page.$('workflow-confirmation').querySelectorAll('[data-wc]')[0]!.click();
+    await page.flush();
+    assert.deepEqual(posts(page, 'decide').map((request) => request.body), [JSON.stringify({ batch_id: BATCH, answer: 'yes' }), JSON.stringify({ batch_id: BATCH, answer: 'no' })], how);
+    assert.deepEqual(controls(), [[`yes:${selector}`, true], [`no:${selector}`, true]], how);
+  }
+});
+
+test('job client (SF-467): a refusal expires only by its own job\'s projection: another job\'s detail without the selector leaves it, and its own job\'s still-pending one keeps the controls hidden', async () => {
+  const stopped = job('needs_human', { error: { code: 'decision_requested', message: 'Waiting for a decision: sf decision list app T-1' } });
+  const other = { ...job('working'), ticket: 'T-2', branch: 'T-2-demo', title: 'Other' };
+  const selector = `app/T-1@${BATCH}`;
+  const shown = detail(stopped, { workflow_confirmation: { batches: [batchView(selector, 'pending')], manual_follow_up: [] } } as Partial<Omit<Detail, 'job'>>);
+  const page = await openJob(shown, () => undefined, undefined, [other]);
+  page.$('workflow-confirmation').querySelector('[data-wc]')!.click();
+  await page.flush();
+  posts(page, 'decide')[0]!.respond(409, { ok: false, error: { code: 'decision_batch_stale', message: 'The proposals changed.' } });
+  await page.flush();
+  // Job T-2's detail, which knows nothing of T-1's batch, then back on T-1, still pending.
+  await goTo(page, '#app/T-2', detail(other));
+  await goTo(page, '#app/T-1', shown);
+  assert.equal(page.$('workflow-confirmation').querySelectorAll('[data-wc]').length, 0);
+});
+
+test('job client (SF-467): a detail without the batch that arrives while its answer is out ends no refusal: the refusal after it still hides the controls of the same batch offered again', async () => {
+  const stopped = job('needs_human', { error: { code: 'decision_requested', message: 'Waiting for a decision: sf decision list app T-1' } });
+  const offered = (batches: unknown[]): Detail => detail(stopped, { workflow_confirmation: { batches, manual_follow_up: [] } } as Partial<Omit<Detail, 'job'>>);
+  const shown = offered([batchView(`app/T-1@${BATCH}`, 'pending')]);
+  const page = await openJob(shown);
+  page.$('workflow-confirmation').querySelector('[data-wc]')!.click();
+  await page.flush();
+  await show(page, offered([]));
+  await show(page, shown);
+  posts(page, 'decide')[0]!.respond(409, { ok: false, error: { code: 'decision_batch_stale', message: 'The proposals changed.' } });
+  await page.flush();
+  await show(page, shown);
+  assert.deepEqual([page.$('workflow-confirmation').querySelectorAll('[data-wc]').length, posts(page, 'decide').length], [0, 1]);
+});
+
+// The page with T-1 open on shown (as openJob), each later read of T-1's detail held for the test to
+// answer (heldRead).
+async function openJobHeld(shown: Detail, others: Job[] = []): Promise<Page> {
+  let opened = false;
+  const page = await loadPage(STATIC_DIR, (path) => {
+    if (path === 'api/jobs') {
+      return { jobs: [shown.job, ...others] };
+    }
+    return path === 'api/jobs/app/T-1' && !opened ? shown : undefined;
+  });
+  page.location.hash = '#app/T-1';
+  page.document.dispatch('DOMContentLoaded');
+  await page.flush();
+  page.streams.at(-1)!.emit('open');
+  page.streams.at(-1)!.emit('jobs', { jobs: [shown.job, ...others] });
+  page.streams.at(-1)!.emit('job', shown);
+  await page.flush();
+  opened = true;
+  return page;
+}
+
+// Answers the index-th read of T-1's detail with shown.
+async function heldRead(page: Page, index: number, shown: Detail): Promise<void> {
+  page.requests.filter((request) => request.method === 'GET' && request.path === 'api/jobs/app/T-1')[index]!.respond(200, shown);
+  await page.flush();
+}
+
+// The page refuses the click on the shown batch's first control as changed.
+async function refuseClick(page: Page): Promise<void> {
+  page.$('workflow-confirmation').querySelector('[data-wc]')!.click();
+  await page.flush();
+  posts(page, 'decide').at(-1)!.respond(409, { ok: false, error: { code: 'decision_batch_stale', message: 'The proposals changed.' } });
+  await page.flush();
+}
+
+test('job client (SF-467): the read after a refusal ends it even when it answers while another job is shown: back on the job, the batch offered again has Yes and No', async () => {
+  const stopped = job('needs_human', { error: { code: 'decision_requested', message: 'Waiting for a decision: sf decision list app T-1' } });
+  const other = { ...job('working'), ticket: 'T-2', branch: 'T-2-demo', title: 'Other' };
+  const selector = `app/T-1@${BATCH}`;
+  const offered = (disposition: string): Detail => detail(stopped, { workflow_confirmation: { batches: [batchView(selector, disposition)], manual_follow_up: [] } } as Partial<Omit<Detail, 'job'>>);
+  const page = await openJobHeld(offered('pending'), [other]);
+  const reads = gets(page, 'api/jobs/app/T-1').length;
+  await refuseClick(page);
+  assert.equal(gets(page, 'api/jobs/app/T-1').length, reads + 1, 'the refusal reads the detail again');
+  // T-2 opens; T-1's held read then answers with the batch marked stale.
+  await goTo(page, '#app/T-2', detail(other));
+  await heldRead(page, reads, offered('stale'));
+  assert.deepEqual([t1(page).textContent, page.$('workflow-confirmation').hidden], ['T-2Other', true]);
+  // Back on T-1, the same batch pending again: Yes and No, nothing sent yet.
+  await goTo(page, '#app/T-1', offered('pending'));
+  const controls = page.$('workflow-confirmation').querySelectorAll('[data-wc]');
+  assert.deepEqual(controls.map((node) => [node.dataset.wc, node.disabled]), [[`yes:${selector}`, false], [`no:${selector}`, false]]);
+  assert.equal(posts(page, 'decide').length, 1);
+});
+
+test('job client (SF-467): a read started before a refusal ends none of it when it answers after it: the batch still pending keeps its controls hidden until a read started after the refusal omits it', async () => {
+  const stopped = job('needs_human', { error: { code: 'decision_requested', message: 'Waiting for a decision: sf decision list app T-1' } });
+  const selector = `app/T-1@${BATCH}`;
+  const offered = (batches: unknown[]): Detail => detail(stopped, { workflow_confirmation: { batches, manual_follow_up: [] } } as Partial<Omit<Detail, 'job'>>);
+  const pending = offered([batchView(selector, 'pending')]);
+  const page = await openJobHeld(pending);
+  const controls = (): number => page.$('workflow-confirmation').querySelectorAll('[data-wc]').length;
+  const first = gets(page, 'api/jobs/app/T-1').length;
+  // The first refusal; its read is held. The stream marks the batch stale, then offers it again.
+  await refuseClick(page);
+  await show(page, offered([batchView(selector, 'stale')]));
+  await show(page, pending);
+  assert.equal(controls(), 2);
+  // The second refusal; the first read (started before it) answers now without the batch.
+  await refuseClick(page);
+  await heldRead(page, first, offered([]));
+  await show(page, pending);
+  assert.equal(controls(), 0, 'an older read ends no newer refusal');
+  // The second refusal's own read without the batch ends it: offered again, Yes and No.
+  await heldRead(page, first + 1, offered([]));
+  await show(page, pending);
+  assert.deepEqual([controls(), posts(page, 'decide').length], [2, 2]);
 });

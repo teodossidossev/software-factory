@@ -4,17 +4,26 @@
 // (src/workflow-confirmation.ts). Each pending batch shows its proposals in order (what the action does
 // in plain words, by its resolved handler, the arbiter's reason and the payload as JSON text) and asks Yes or No; selectors and record
 // IDs are under Details. Only a pending batch has controls: both are disabled while its answer is out,
-// and a batch the server refused as changed (decision_batch_stale) loses them for good, the detail
-// read again, so a new batch needs a fresh click. Answered, manual and changed batches are in the
+// and a batch the server refused as changed (decision_batch_stale) loses them, the detail read again,
+// until a detail of its job read after the refusal omits it or marks it stale, even while another job
+// is shown: offered again after that, it has them back for
+// a fresh click. Switching jobs empties the panel at once. Answered, manual and changed batches are in the
 // folded History, and a corrected dispute that needs a manual follow-up says so. Every string is set as
 // text. A classic script, loaded in order with defer, sharing the page's globals with the others. This
 // file has no import or export on purpose: the compiler keeps it a script, so its top-level names stay
 // the page's globals.
 'use strict';
 
-// The batches whose answer is out, and those the server refused as changed, by selector.
+// The batches whose answer is out, by selector, and those the server refused as changed: selector to
+// its job's key and its place in wcClock, until a later detail of that job omits the selector or marks
+// it stale.
 const wcInFlight = new Set<string>();
-const wcRefused = new Set<string>();
+const wcRefused = new Map<string, { key: string; at: number }>();
+// The order of refusals and detail reads: a detail ends only the refusals recorded before its read
+// started (a Stream event's, before it arrived).
+let wcClock = 0;
+// The details a read gave, whose refusals that read already ended.
+const wcReads = new WeakSet<JobDetail>();
 // What the panel last drew (its signature), so a detail that did not change it leaves it alone.
 let wcDrawn = '';
 
@@ -126,12 +135,40 @@ function wcBlock(view: WorkflowConfirmationView): HTMLElement[] {
   return parts;
 }
 
-// The panel drawn again when what it shows changed (job-page.js's renderDetail calls it), hidden
-// without a batch or a follow-up.
-function renderWorkflowConfirmation(): void {
+// A detail of its job whose read started at since: each refusal of that job recorded before then whose
+// selector it no longer lists as pending is over, so the batch's next pending offer has Yes and No
+// again. A refusal it still lists as pending, a later one and any other job's stay.
+function wcExpire(fresh: JobDetail, since: number): void {
+  const key = keyOf(fresh.job);
+  const pending = new Set((fresh.workflow_confirmation?.batches ?? []).filter((batch) => batch.disposition === 'pending').map((batch) => batch.selector));
+  for (const [selector, refusal] of wcRefused) {
+    if (refusal.key === key && refusal.at < since && !pending.has(selector)) {
+      wcRefused.delete(selector);
+    }
+  }
+}
+
+// A read of a job's detail, its text asked for now (job-page.js's readDetail): the detail, having
+// ended the refusals of its job recorded before now, whichever job is shown when it answers.
+async function wcRead(text: Promise<string>): Promise<JobDetail> {
+  const since = ++wcClock;
+  const detail = payload<JobDetail>(await text);
+  wcExpire(detail, since);
+  wcReads.add(detail);
+  return detail;
+}
+
+// The panel drawn again when what it shows changed, hidden and empty without a batch or a follow-up
+// or while the shown job's detail loads. job-page.js's renderDetail passes the detail it received:
+// a Stream event's ends the refusals it no longer offers (a read's did on its answer, wcRead);
+// routing.js's renderJobScreen passes none.
+function renderWorkflowConfirmation(fresh?: JobDetail): void {
+  if (fresh !== undefined && !wcReads.has(fresh)) {
+    wcExpire(fresh, ++wcClock);
+  }
   const panel = byId('workflow-confirmation');
   const shown = wcShown();
-  const signature = shown === null ? '' : JSON.stringify([shown.key, shown.view, [...wcInFlight], [...wcRefused]]);
+  const signature = shown === null ? '' : JSON.stringify([shown.key, shown.view, [...wcInFlight], [...wcRefused.keys()]]);
   if (signature === wcDrawn && panel.hidden === (shown === null)) {
     return;
   }
@@ -162,7 +199,7 @@ async function wcAnswer(key: string, selector: string, answer: 'yes' | 'no'): Pr
     await post(`api/jobs/${jobPath(key)}/decide`, { batch_id: selector.slice(selector.lastIndexOf('@') + 1), answer });
   } catch (error) {
     if (error instanceof ActionError && error.code === 'decision_batch_stale') {
-      wcRefused.add(selector);
+      wcRefused.set(selector, { key, at: ++wcClock });
     } else {
       setOutcome(key, { level: 'error', text: error instanceof Error ? error.message : String(error) });
     }

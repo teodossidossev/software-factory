@@ -134,7 +134,7 @@ function renderDetail(detail: JobDetail): void {
   renderComposer();
   refreshStop();
   renderLastReview();
-  renderWorkflowConfirmation();
+  renderWorkflowConfirmation(detail);
   // Approve… on a Your turn card opens its confirmation once the job is shown, and a card's button
   // its stop or its message box.
   openWantedConfirm();
@@ -577,7 +577,7 @@ async function run(action: string, key: string, body: Readonly<Record<string, un
 }
 
 async function readDetail(key: string): Promise<JobDetail> {
-  return payload<JobDetail>(await getText(`api/jobs/${jobPath(key)}`));
+  return wcRead(getText(`api/jobs/${jobPath(key)}`));
 }
 
 // A read that never answers must not hold the controls without a way out.

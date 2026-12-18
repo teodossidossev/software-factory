@@ -85,6 +85,7 @@ import { StartPart } from './execution/start.js';
 import { StatusPart } from './execution/status.js';
 import { TurnsPart } from './execution/turns.js';
 import { type ArbiterOptions, WorkflowArbiter } from './execution/workflow-arbiter.js';
+import type { VisualStepOptions } from './execution/workflow-visual.js';
 import { currentProposal, proposalLine } from './workflow-arbiter.js';
 import { WorkflowDispatch } from './execution/workflow-dispatch.js';
 import { checkpointStore, stopInvalidRecovery, WorkflowRecovery } from './execution/workflow-dispatch-recovery.js';
@@ -122,8 +123,9 @@ export class Execution implements RunnerWork {
   // handbook: the loaded Handbook text; MR preparation sends its Git rules and MR template, the
   // review its review rules.
   // options.arbiter: the runner's arbiter's session, environment, bwrap and notice sender (tests
-  // give fixtures; src/execution/workflow-arbiter.ts's defaults otherwise).
-  constructor(config: Config, resolve: (name: string) => Promise<Workspace>, onStateChange: StateListener = () => {}, handbook = '', options: ExecutionOptions & { arbiter?: ArbiterOptions } = {}) {
+  // give fixtures; src/execution/workflow-arbiter.ts's defaults otherwise). options.visual: the paired
+  // screenshots' judgement session and scratch root (tests give fixtures; the configured Codex's otherwise).
+  constructor(config: Config, resolve: (name: string) => Promise<Workspace>, onStateChange: StateListener = () => {}, handbook = '', options: ExecutionOptions & { arbiter?: ArbiterOptions; visual?: VisualStepOptions } = {}) {
     const core = new Core(config, resolve, onStateChange, handbook, options);
     // Core implements every port; each part takes only the ones it uses.
     const store: JobStorePort = core;
@@ -178,6 +180,7 @@ export class Execution implements RunnerWork {
       start,
       status,
       get turns() { return late('turns'); },
+      ...(options.visual !== undefined ? { visual: options.visual } : {}),
     });
     const turns = new TurnsPart(store, locks, sessions, runner, settings, stop, {
       get control() { return late('control'); },
@@ -192,13 +195,20 @@ export class Execution implements RunnerWork {
     this.#parts = { start, turns, reviews, mr, handover, control, status };
     // The runner's work by engine (execution/workflow-dispatch.ts): the classic part's, and the
     // workflow's side for a job whose run is on the workflow engine.
+    // Nothing runs but, perhaps, a screenshot judgement (mr.judgements): no state change, review, last review or turn.
+    const settledButAdvice = (): boolean => core.pending === 0 && core.reviews.size === 0 && !reviews.lastReviewRuns() && ![...core.live.values()].some((live) => live.session.busy);
     const classic: RunnerWork = {
       apply: (request) => control.apply(request),
       resume: () => control.resume(),
       recover: async () => undefined,
       stop: () => control.stop(),
+      // A screenshot judgement keeps the runner, never as a running review: requests go on meanwhile, and
+      // sf serve counts a runner kept by it alone (advisory) as settled for delivery, leaving it running.
       get idle() {
-        return core.pending === 0 && core.reviews.size === 0 && !reviews.lastReviewRuns() && ![...core.live.values()].some((live) => live.session.busy);
+        return settledButAdvice() && !mr.judgements.judging();
+      },
+      get advisory() {
+        return settledButAdvice() && mr.judgements.judging();
       },
     };
     const runnerJob = async (): Promise<Job | undefined> => (options.runner === undefined ? undefined : core.jobs.read(options.runner.workspace, options.runner.ticket));
@@ -276,6 +286,11 @@ export class Execution implements RunnerWork {
   // progress.
   get idle(): boolean {
     return this.#dispatch.idle;
+  }
+
+  // Runner mode: nothing runs but advisory work (a screenshot judgement), which delivery does not wait for.
+  get advisory(): boolean {
+    return this.#dispatch.advisory;
   }
 
   // execution/start.ts in sf serve (its start's recovery); in runner mode the runner's pickup of a

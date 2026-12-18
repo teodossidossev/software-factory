@@ -309,6 +309,29 @@ const RESULTS: ResultRow[] = [
   },
 ];
 
+// The ready job's paired screenshots: three cases differ (Codex's verdict on two: expected, unexpected;
+// none yet on the third), one is equal and one failed; their differences still to confirm.
+const VISUAL_ATTEMPT = '20261210T101700000Z-2a3b4c5d';
+const VISUAL_SHA256 = 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855';
+const visualCase = (index: number, id: string, label: string, status: 'equal' | 'different' | 'failed') => ({
+  index, id, label, status, side: status === 'failed' ? 'change' as const : null, reason: status === 'failed' ? 'capture_failed' as const : null,
+  files: Object.fromEntries((status === 'failed' ? ['failure'] : status === 'equal' ? ['base', 'change'] : ['base', 'change', 'diff']).map((role) => [role, `evidence/visual/${VISUAL_ATTEMPT}/${role}-${index}.png`])),
+});
+const VISUAL_CASES = [visualCase(1, 'board', 'Board', 'different'), visualCase(2, 'job-page', 'Job page', 'different'), visualCase(3, 'goals', 'Goals', 'different'),
+  visualCase(4, 'settings', 'Settings', 'equal'), visualCase(5, 'workflow', 'Workflow', 'failed')];
+const VISUAL_RESULT: ResultRow = {
+  schema_version: 1, step: 'visual', attempt: VISUAL_ATTEMPT, iteration: 1, status: 'needs_human', reason: 'Visual capture is incomplete.', classic_reason: null, reused_from: null, omissions: [], findings: [], metrics: METRICS,
+  evidence: VISUAL_CASES.flatMap((entry) => Object.entries(entry.files).map(([role, path]) => ({ kind: 'screenshot' as const, path, note: role, producer: 'visual', created_at: at('10:17') }))),
+  visual: { target_commit: BASE, change_tree: BASE, profile_sha256: 'c'.repeat(64), cases: VISUAL_CASES },
+};
+const VISUAL_CONFIRMATION: NonNullable<JobDetail['visual_confirmation']> = { sha256: VISUAL_SHA256, confirmed: null };
+const VISUAL_JUDGEMENT: NonNullable<JobDetail['visual_judgement']> = {
+  sha256: VISUAL_SHA256, verdicts: {
+    board: { kind: 'expected', criterion: 'V1', text: '[visual] The board greets the whole world in one line.' },
+    'job-page': { kind: 'unexpected', reason: 'The header lost its bottom border and the title moved down.' },
+  },
+};
+
 // The ready job's last review, its two comments shown.
 const LAST_REVIEW: LastReviewView = {
   iteration: 1, summary: 'Two small things before you push.', sent: 0, dismissed: 0, error: null, timed_out: false, ended_at: at('10:18'),
@@ -397,7 +420,7 @@ function detail(row: JobRow): JobDetail {
     job: row, iterations: ready || landing ? [ITERATION] : stopped ? [STOPPED_ITERATION] : [], mr: ready || landing || previewed,
     mr_title: ready || previewed ? MR_TITLE : landing ? LANDING_TITLE : null, confirm_actions: [],
     ledger: stopped ? STOP_LEDGER : [], settle_ids: [], stop_findings: stopped ? STOP_FINDINGS : null, explanation: null, last_review: ready ? LAST_REVIEW : null,
-    ...(ready ? { review_results: RESULTS } : {}), ...(e2e ? { steps_facts: E2E_FACTS } : {}), delivery: landing ? LANDING_DELIVERY : MANUAL_DELIVERY,
+    ...(ready ? { review_results: [...RESULTS, VISUAL_RESULT], visual_confirmation: VISUAL_CONFIRMATION, visual_judgement: VISUAL_JUDGEMENT } : {}), ...(e2e ? { steps_facts: E2E_FACTS } : {}), delivery: landing ? LANDING_DELIVERY : MANUAL_DELIVERY,
     ...(previewed ? { ready_to_test: PREVIEW_READY, preview: PREVIEWS[row.ticket]! } : {}),
   };
 }

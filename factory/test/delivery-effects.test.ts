@@ -578,7 +578,11 @@ test('stop(): a pending MR text draft is settled as a human stop under the opera
   };
   const peers = {
     handover: {}, start: {}, turns: {},
-    mr: { cancelMrText: async (workspace: string, ticket: string) => void order.push(`cancel ${workspace}/${ticket}`) },
+    mr: {
+      cancelMrText: async (workspace: string, ticket: string) => void order.push(`cancel ${workspace}/${ticket}`),
+      // No screenshot judgement runs here: its cancellation and drain are no-ops.
+      judgements: { cancelJudgement: () => undefined, cancelJudgements: () => undefined, drainJudgements: async () => undefined },
+    },
     reviews: { stopLastReviews: async () => void order.push('last reviews') },
   } as unknown as ConstructorParameters<typeof ControlPart>[6];
   const control = new ControlPart(core, core, core, core, core, core, peers);

@@ -50,6 +50,7 @@ export interface ControlHandover {
 
 export interface ControlMr {
   cancelMrText(workspaceName: string, ticket: string): Promise<void>;
+  readonly judgements: { cancelJudgement(workspaceName: string, ticket: string): void; cancelJudgements(): void; drainJudgements(): Promise<void> };
   checkPrepareMr(job: Job, accepted?: boolean): boolean;
   checkRetryMr(job: Job): void;
   checkMove(job: Job): void;
@@ -489,6 +490,8 @@ export class ControlPart {
     const key = `${workspace}/${ticket}`;
     await this.#peers.mr.cancelMrText(workspace, ticket).catch((error: unknown) => console.error(error));
     this.#cancelReview(key);
+    // The paired screenshots' advisory judgement records nothing after it (abort, Restart, reset).
+    this.#peers.mr.judgements.cancelJudgement(workspace, ticket);
     const live = this.#sessions.live.get(key);
     this.#sessions.live.delete(key);
     await live?.session.close();
@@ -728,14 +731,16 @@ export class ControlPart {
   }
 
   // Runner mode, on SIGTERM (abort, reset): the turn, the review, the gate, a run of the test
-  // command and the last review end and their outcome is never applied; resolves once the last
-  // reviews' sessions have written their results (before a reset archives the job's directory) and
-  // the state change in progress, if any, is written.
+  // command and the last review end and their outcome is never applied; a screenshot judgement is
+  // cancelled. Resolves once the last reviews' sessions have written their results (before a reset
+  // archives the job's directory), the judgements have removed their copies and scratch, and the
+  // state change in progress, if any, is written.
   async stop(): Promise<void> {
     this.#stop.setStopping();
     for (const key of [...this.#sessions.reviews.keys()]) {
       this.#cancelReview(key);
     }
+    this.#peers.mr.judgements.cancelJudgements();
     const lastReviews = this.#peers.reviews.stopLastReviews();
     // The MR text sends not settled yet end as human stops, under the lock, before their sessions
     // retire (an idle already queued on the lock settles its own first; each settles once).
@@ -750,8 +755,9 @@ export class ControlPart {
     this.#sessions.live.clear();
     await Promise.all(sessions.map((session) => session.close()));
     await reapOrphanedSandboxes(factoryRoots(this.#settings.config)); // the orphaned Bash sandboxes of the factory's sessions; never throws
-    // Outside the lock: the results are written under it.
+    // Outside the lock: the results are written under it; the cancelled screenshot judgements' copies and scratch removed.
     await lastReviews;
+    await this.#peers.mr.judgements.drainJudgements();
     await this.#locks.locked(async () => undefined);
   }
 }

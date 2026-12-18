@@ -356,6 +356,9 @@ interface VisualFactsRow {
   }> | null;
 }
 
+// One advisory verdict on a differing case (src/execution/screenshot-judgement.ts Verdict).
+type VisualVerdictRow = { kind: 'expected'; criterion: string; text: string } | { kind: 'unexpected'; reason: string };
+
 // A job's detail, api/jobs/<ws>/<ticket> and the stream's job events: src/dashboard.ts jobView.
 interface JobDetail {
   job: JobSummary;
@@ -457,6 +460,11 @@ interface JobDetail {
   // screenshots sends back) and the confirmation of it (null: none yet); null otherwise. Optional:
   // older fixtures hold details without it.
   visual_confirmation?: { sha256: string; confirmed: { at: string; actor: 'cli' | 'dashboard' } | null } | null;
+  // Codex's advisory verdicts on the current paired screenshots' differences
+  // (src/execution/screenshot-judgement.ts): the current result's SHA-256 and, by differing case id,
+  // expected (the V-number and the scrubbed frozen criterion) or unexpected (the reason); null without
+  // a valid batch for the current capture. Optional: older fixtures hold details without it.
+  visual_judgement?: { sha256: string; verdicts: Record<string, VisualVerdictRow> } | null;
   // How the job reaches its target (src/dashboard-delivery.ts DeliveryView). Optional: older
   // fixtures hold details without it.
   delivery?: DeliveryView;

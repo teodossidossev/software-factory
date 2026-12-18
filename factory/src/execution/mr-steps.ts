@@ -6,7 +6,7 @@ import { createReadStream } from 'node:fs';
 import type { FileHandle } from 'node:fs/promises';
 import { createInterface } from 'node:readline';
 import { hhmm, samePath } from './mr-step-helpers.js';
-import { VisualStep } from './workflow-visual.js';
+import { VisualStep, type VisualStepOptions } from './workflow-visual.js';
 import type { GateAnswer } from './workflow-dispatch-steps.js';
 import { MOVE_STATES, notMerged, notMoved, sitsOnPart } from '../builds-on.js';
 import { FactoryError } from '../errors.js';
@@ -78,14 +78,14 @@ const FIELD_FIXED = {
   handed_over: 'The branch is in your checkout.',
 } as const;
 
-// What MrPart calls of the other parts; each one's methods are in mr-peers.ts.
+// What MrPart calls of the other parts (their methods in mr-peers.ts); visual: the screenshot judgement's session (a test's), else Codex.
 export interface MrPeers {
   readonly control: MrControl;
   readonly handover: MrHandover;
   readonly reviews: MrReviews;
   readonly start: MrStart;
   readonly status: MrStatus;
-  readonly turns: MrTurns;
+  readonly turns: MrTurns; readonly visual?: VisualStepOptions;
 }
 
 export class MrPart {
@@ -123,7 +123,7 @@ export class MrPart {
     this.#e2e = new E2eStep({ store, locks, sessions, runner, settings, stop, fix: (current, content, options, note) => this.#peers.turns.fix(current, content, options, note) });
     this.#mrText = new MrTextStep({ store, sessions, settings, session: (job, workspace) => this.#peers.turns.session(job, workspace), admit: (job) => admittedLaunch({ store, locks, settings }, job, 'mr_text') });
     this.#screens = new DashboardScreenshotsStep({ store, locks, sessions, runner, settings, stop });
-    this.#visual = new VisualStep({ store, locks, sessions, runner, settings, stop });
+    this.#visual = new VisualStep({ store, locks, sessions, runner, settings, stop }, peers.visual);
   }
 
   // The end of a turn of MR preparation (mark_clean). After the MR text turn: validate the text,
@@ -263,6 +263,7 @@ export class MrPart {
     }
   }
 
+  get judgements(): Pick<VisualStep, 'judging' | 'cancelJudgement' | 'cancelJudgements' | 'drainJudgements'> { return this.#visual; } // the advisory judgements (VisualStep's handles): liveness, cancellation
   // The job's MR text send not settled yet ends as a human stop (the session retires: abort, pause, reset, the runner's stop). Only under the operation lock.
   cancelMrText(workspaceName: string, ticket: string): Promise<void> {
     return this.#mrText.cancel(workspaceName, ticket);

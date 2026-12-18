@@ -137,6 +137,10 @@ export type EventRecord = { ts: string; iteration: number; continuation?: string
   | { type: 'visual_capture'; attempt: string; status: 'pass' | 'needs_human'; cases: number; different: number } | { type: 'visual_unsaved'; attempt: string }
   // The user confirmed the current paired screenshots' differences (src/execution/visual-confirm.ts): the SHA-256 of the result's staged ref, who and when.
   | { type: 'visual_confirmed'; sha256: string; actor: 'cli' | 'dashboard'; at: string }
+  // Codex's advisory verdicts on a capture's differences (src/execution/screenshot-judgement.ts), once per capture: the run (its created_at), the
+  // capture's attempt and its result's SHA-256, one verdict per differing case in capture order (expected: the V-number of a frozen [visual]
+  // criterion; unexpected: the scrubbed reason). One per capture. Never a stop, a hold or a gate.
+  | { type: 'visual_judgement'; version: 1; created_at: string; attempt: string; sha256: string; verdicts: import('./execution/screenshot-judgement.js').CaseVerdict[] }
   // skills: what a job uses, once at its start (src/skills.ts); skill_missing: the Implementer's session listed no such skill (its slash command reached the model as plain text).
   | import('./skills.js').SkillsEvent | { type: 'skill_missing'; skill: string }
   | import('./quick-fix.js').QuickFixEvent // a quick fix asked, then quick (no review) or full (the review round)

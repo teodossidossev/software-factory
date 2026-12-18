@@ -276,6 +276,10 @@ export class StartPart {
         const snapshot = await this.#budgets.prepare(engine.engine, await this.#snapshot(workspace, plan, engine), workspace.name, plan.points, created); // before the archive and the claim
         // A workflow claim's hooks, checked on the exact snapshot before anything is archived (a classic claim reads no script).
         await (engine.engine === 'workflow' ? verifyClaimHooks(snapshot) : undefined);
+        // The claim validated: a runner an ended run left (its screenshot judgement's advice still running after a push) is
+        // stopped right before its folder is archived and claimed again, so it never sees the new run's requests
+        // (src/runner-advisory.ts); a Start refused before this leaves it and its advice running.
+        await this.#runner.runners?.stop(workspace.name, ticket);
         await (existing === undefined ? undefined : archiveWithFindings(this.#store, existing));
         return { ...(await this.#claim(workspace, ticket, plan, images, queued ? 'rule' : { command: 'start', actor: 'unknown' }, engine, snapshot, created)), ...approved };
       });

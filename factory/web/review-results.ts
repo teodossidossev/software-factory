@@ -191,7 +191,8 @@ function rrCaseWords(entry: VisualCaseRow): string {
 
 // One case on a line of its own: its label (its id on hover only), how it ended, then each of its
 // PNGs one click away (rrEvidenceLink, through the authenticated evidence GET), in the order Base,
-// Change, Diff, Failure; a file the result does not list is named as not listed, never linked.
+// Change, Diff, Failure; a file the result does not list is named as not listed, never linked; a
+// differing case of the current result with its advisory verdict under it (rrVerdict).
 function rrVisualCase(result: ReviewResultRow, entry: VisualCaseRow): HTMLElement {
   const line = el('div', 'expected');
   line.dataset.case = String(entry.index);
@@ -205,6 +206,33 @@ function rrVisualCase(result: ReviewResultRow, entry: VisualCaseRow): HTMLElemen
     }
     const file = result.evidence.find((each) => each.path === path);
     line.append(el('span', 'muted', ' · '), file === undefined ? el('span', 'muted', `${words} (not listed)`) : rrEvidenceLink(result, file, words));
+  }
+  const advice = rrVerdict(result, entry);
+  if (advice !== undefined) {
+    line.append(advice);
+  }
+  return line;
+}
+
+// Codex's advisory verdict under a differing case of the current paired screenshots (the detail's
+// visual_judgement of the same SHA-256 as visual_confirmation): Expected with the criterion it
+// fulfils, Unexpected with the reason, or No verdict while none is there (pending, failed or invalid);
+// it stays once the screenshots are Confirmed. Nothing on an equal or failed case or an older result.
+function rrVerdict(result: ReviewResultRow, entry: VisualCaseRow): HTMLElement | undefined {
+  const confirmation = entry.status === 'different' ? rrConfirmationOf(result) : undefined;
+  if (confirmation === undefined) {
+    return undefined;
+  }
+  const judgement = shownDetail()?.visual_judgement;
+  const verdict = judgement !== null && judgement !== undefined && judgement.sha256 === confirmation.sha256 && Object.hasOwn(judgement.verdicts, entry.id) ? judgement.verdicts[entry.id] : undefined;
+  const line = el('div', 'muted');
+  line.dataset.verdict = verdict?.kind ?? 'none';
+  if (verdict === undefined) {
+    line.append(el('span', 'muted', 'No verdict'));
+  } else if (verdict.kind === 'expected') {
+    line.append(el('span', 'verdict clean', 'Expected'), el('span', 'muted', ` ${verdict.criterion}: ${verdict.text}`));
+  } else {
+    line.append(el('span', 'verdict fix', 'Unexpected'), el('span', 'muted', ` ${verdict.reason}`));
   }
   return line;
 }
@@ -371,7 +399,7 @@ function reviewResultBlocks(results: readonly ReviewResultRow[]): HTMLElement[] 
 }
 
 // The section of the shown job's results: hidden without any; drawn again only when the job, its
-// results or the paired screenshots' confirmation (or its request being out) changed, so its fold
+// results, the paired screenshots' verdicts or their confirmation (or its request being out) changed, so its fold
 // and its scroll stay on every detail event. Paired screenshots still to confirm name it in the
 // title and open the section once for that result.
 function renderReviewResults(): void {
@@ -380,7 +408,8 @@ function renderReviewResults(): void {
   const detail = shownDetail();
   const confirmation = detail?.visual_confirmation ?? null;
   const pending = detail !== null && state.pending.has(pendingId('screenshots-confirm', keyOf(detail.job)));
-  const signature = results.length === 0 ? '' : JSON.stringify([ui.job, results, confirmation, pending]);
+  const judgement = detail?.visual_judgement ?? null;
+  const signature = results.length === 0 ? '' : JSON.stringify([ui.job, results, confirmation, judgement, pending]);
   if (signature === rrDrawn) {
     return;
   }

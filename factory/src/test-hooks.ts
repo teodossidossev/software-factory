@@ -19,6 +19,10 @@ export interface TestHooks {
   // serve and in each sf run it starts, which inherits it with the environment; undefined: the
   // factory's own selector (classic).
   readonly engine: 'workflow' | undefined;
+  // SF_TEST_JUDGEMENT_WAIT (a file) with SF_TEST_JUDGEMENT_REPLY (Codex's JSON reply): each paired screenshots' judgement
+  // session waits until that file exists, then answers the reply (src/execution/screenshot-judgement.ts heldJudgement), in
+  // every sf run, which inherits them with the environment; undefined: the configured Codex's session.
+  readonly judgement: { wait: string; reply: string } | undefined;
 }
 
 const wholeNumber = (raw: string | undefined): number | undefined => (raw !== undefined && /^\d+$/.test(raw) ? Number(raw) : undefined);
@@ -28,12 +32,14 @@ const wholeNumber = (raw: string | undefined): number | undefined => (raw !== un
 export function readTestHooks(env: NodeJS.ProcessEnv): TestHooks {
   const on = env.SF_TEST_HOOKS === 'on';
   const procDir = env.SF_TEST_PROC_DIR;
+  const wait = env.SF_TEST_JUDGEMENT_WAIT;
   return Object.freeze({
     socketCommands: on,
     taskCheckDelayMs: on ? wholeNumber(env.SF_TEST_TASK_CHECK_DELAY_MS) : undefined,
     markerPollMs: on ? wholeNumber(env.SF_TEST_MARKER_POLL_MS) : undefined,
     procDir: on && procDir !== undefined && procDir !== '' ? procDir : undefined,
     engine: on && env.SF_TEST_ENGINE === 'workflow' ? 'workflow' : undefined,
+    judgement: on && wait !== undefined && wait !== '' ? { wait, reply: env.SF_TEST_JUDGEMENT_REPLY ?? '{}' } : undefined,
   });
 }
 

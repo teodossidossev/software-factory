@@ -189,6 +189,22 @@ refused), and the factory's test command passed in a sandbox without network on 
   HTML stay private and are removed with the folder. Case names that may show a secret or a home
   file are replaced by `withheld-<n>` and "Case <n>". The kept screenshots live with the job's other
   evidence, and the dashboard serves them only to an authenticated page.
+- **Screenshot verdicts see only criteria and image copies.** When a capture has differences, one
+  fresh Codex session judges them in the background. It runs in the arbiter's isolated sandbox,
+  with the configured Codex executable, model and effort and a 120-second limit. The home, the job's
+  worktree, the state folder, the worktree root and every registered checkout stay hidden. The
+  session gets only two inputs. The first is the `[visual]` criteria of the Task as approved at the
+  claim, numbered and scrubbed of secrets. The second is the Base, Change and Diff screenshots of
+  each differing case. Those are private copies of the bytes the factory verified when it saved the
+  capture, kept in a folder outside the session's writable scratch, mounted read-only and attached
+  as images. A linked input, a missing one, one inside a hidden folder, one that holds a hidden folder or one
+  that holds the scratch stops the launch. The copies and the scratch are removed when the session ends. A reply needs
+  exactly one valid verdict per differing case, with a reason of at most 500 characters. Any other
+  reply is dropped whole. Reasons are scrubbed too. The factory keeps one `visual_judgement` event
+  per capture in the job's log, with the run, the iteration, the attempt, the capture's SHA-256 and
+  the verdicts. It writes the event only while that capture is still the job's current one. The
+  dashboard shows the verdicts only while that capture is current. They never stop, hold or gate
+  the job, and the user's confirmation stays the only thing automatic landing waits for.
 - **Dashboard screenshots are taken offline.** In the factory's own workspace, a change of the
   dashboard is compiled and drawn before its MR text is written. The data side is the change's
   own: its fixture module (`factory/src/dashboard-fixtures.ts` of the worktree, with the pages, their

@@ -32,6 +32,7 @@ import { type JobActions, type JobFacts, jobActions, NO_FACTS, settleEntries, ty
 import { hasStagedFix } from './fix-history.js';
 import { stopFindings } from './stop-findings.js';
 import { jobEngine, runEngine } from './execution/workflow-dispatch.js';
+import { visualJudgement } from './execution/screenshot-judgement.js';
 import { visualConfirmation } from './execution/visual-confirm.js';
 import { type LandingRecord, type LandingStatus, listLandings, OWNING_STATUSES, ticketLandingOwner } from './execution/auto-land.js';
 import { stepsFacts } from './dashboard-strip.js';
@@ -780,6 +781,8 @@ async function jobFields(jobs: JobStore, job: Job, gate: boolean, actions: Dashb
     ...(results.length > 0 ? { review_results: results } : {}),
     // The current paired screenshots' differences to confirm, by their result's SHA-256, and the confirmation (src/execution/visual-confirm.ts); null otherwise.
     visual_confirmation: await visualConfirmation(jobs, job),
+    // Codex's advisory verdicts on the current capture's differences, by case id (src/execution/screenshot-judgement.ts); null otherwise.
+    visual_judgement: await visualJudgement(jobs, job, events),
     // The ready-to-test hand-over for the Merge request screen (src/ready-to-test.ts); absent in other states.
     ...(readyToTest !== undefined ? { ready_to_test: readyToTest } : {}),
     // What the job page's progress strip reads of the steps (src/dashboard-strip.ts stepsFacts).

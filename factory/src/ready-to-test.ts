@@ -301,6 +301,12 @@ function parseAcceptance(value: unknown, job: Identity): ApprovedAcceptance | un
   return isIsoUtc(at) && receiptOk && (gap === 'no_criteria') === (criteria.length === 0) && (gap === null || gap === 'no_criteria') ? (value as unknown as ApprovedAcceptance) : undefined;
 }
 
+// The job's approval snapshot (approved-acceptance.json, frozen at the claim) read back and
+// validated for exactly this run; undefined when it is missing, linked, malformed or another run's.
+export async function readApprovedAcceptance(jobs: Pick<JobStore, 'dir'>, job: Identity): Promise<ApprovedAcceptance | undefined> {
+  return parseAcceptance(await readRecord(jobs.dir(job.workspace, job.ticket), ACCEPTANCE_FILE), job);
+}
+
 const PACKAGE_KEYS = ['schema_version', 'workspace', 'ticket', 'run', 'created_at', 'iteration', 'handover_at', 'commit', 'tree', 'e2e_required', 'evidence', 'gaps'] as const;
 const EVIDENCE_KEYS = ['step', 'iteration', 'attempt', 'path', 'label', 'accepted_failure'] as const;
 const isEvidenceRef = (value: unknown): value is EvidenceRef => isObject(value) && hasKeys(value, EVIDENCE_KEYS) && isStep(value.step) && isCount(value.iteration, 1)
@@ -566,7 +572,7 @@ export async function readReadyToTest(jobs: JobStore, job: Job): Promise<ReadyTo
     return undefined;
   }
   const dir = jobs.dir(job.workspace, job.ticket);
-  const acceptance = parseAcceptance(await readRecord(dir, ACCEPTANCE_FILE), job);
+  const acceptance = await readApprovedAcceptance(jobs, job);
   const criteria = acceptance?.criteria ?? [];
   const gaps: Gap[] = acceptance === undefined ? [{ code: 'checklist_unavailable', step: null }] : acceptance.gap === null ? [] : [{ code: acceptance.gap, step: null }];
   const base = { run: job.created_at, criteria, tree: null, evidence: [] };

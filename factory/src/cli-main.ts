@@ -34,6 +34,8 @@ import { FactoryError } from './errors.js';
 import { currentExplanation, Explainer, explanationLines } from './explain.js';
 import { issueImporter } from './planning-source.js';
 import { Execution, type ExecutionOptions, MERGED_EVERY_MS, MERGED_FIRST_MS, type Retired, type StateListener } from './execution.js';
+import { heldJudgement } from './execution/screenshot-judgement.js';
+import type { VisualStepOptions } from './execution/workflow-visual.js';
 import { startFindingsRefresh } from './findings-checklist.js';
 import { checkForgeToken, chooseForge, forgeSettings } from './forge.js';
 import { findBwrap, gateInfoRow, warnCodexUpgrade } from './gate.js';
@@ -632,11 +634,13 @@ async function viaServer(command: Command, args: string[]): Promise<void> {
 // What every Execution of sf serve, its runners and sf check-task is given: the /proc of a
 // test hook (TestHooks.procDir) for the sandbox's config lock check, the real one without
 // it; and the run queue's limit for its own starts, max_running of queue.json read at each.
-function executionOptions(config: Config, hooks: TestHooks): ExecutionOptions {
+function executionOptions(config: Config, hooks: TestHooks): ExecutionOptions & { visual?: VisualStepOptions } {
   return {
     ...(hooks.procDir !== undefined ? { lockProc: hooks.procDir } : {}),
     // The test hook's selector, the same in sf serve and in every sf run (test-hooks.ts).
     ...(hooks.engine !== undefined ? { engine: () => hooks.engine! } : {}),
+    // The test hook's judgement session, held until its file exists (test-hooks.ts).
+    ...(hooks.judgement !== undefined ? { visual: { judge: () => heldJudgement(hooks.judgement!) } } : {}),
     maxRunning: async () => (await new QueueStore(config.stateDir, config.maxJobs).read()).max_running,
   };
 }

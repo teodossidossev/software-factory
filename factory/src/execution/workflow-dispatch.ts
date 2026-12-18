@@ -294,6 +294,11 @@ export class WorkflowDispatch implements RunnerWork {
     return this.#classic.idle && this.#arbiter?.busy !== true;
   }
 
+  // Nothing runs but advisory work (the classic part's: a screenshot judgement), the arbiter's included.
+  get advisory(): boolean {
+    return this.#classic.advisory === true && this.#arbiter?.busy !== true;
+  }
+
   // The arbiter kicked for the runner's job (its own checks find whether anything is to decide),
   // outside the scopes of whatever kicked it: its continuation records no other command's key or Say.
   #arbitrate(): void {

@@ -3,8 +3,11 @@
 // sf serve leaves a working job alone. One runner per job, guarded by runner.pid in the job
 // directory (src/pid-lock.ts). sf serve talks to it only through files: each request is a JSON
 // file in queue/ (taken oldest first), the runner's answer to it a file of the same name in
-// replies/; abort, pause, restart and reset stop it with SIGTERM. The runner exits when
-// nothing is left to run: the job waits for a person or has ended. Its output goes to runner.log in the job directory.
+// replies/ (none for Start's initial turn, which nobody waits for); abort, pause, restart and reset
+// stop it with SIGTERM. A runner that runs nothing but advisory work counts as settled for sf serve's
+// delivery and is left running (the advisory marker's protocol: src/runner-advisory.ts). The runner
+// exits when nothing is left to run: the job waits for a person or has ended. Its output goes to
+// runner.log in the job directory.
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { type ChildProcess, spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
@@ -13,6 +16,7 @@ import { mkdir, readdir, readFile, rename, rm } from 'node:fs/promises';
 import { basename, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { writeFileAtomic } from './atomic.js';
+import { ADVISORY_FILE, AdvisoryMarker, advisoryOnly, JobFolder, markerStuck, RUNNER_REPLACED } from './runner-advisory.js';
 import type { ImageRef } from './attachments.js';
 import { FactoryError } from './errors.js';
 import { internalError } from './http.js';
@@ -122,6 +126,9 @@ async function queued(jobDir: string): Promise<string[]> {
 export async function hasRequests(jobDir: string): Promise<boolean> {
   return (await queued(jobDir)).length > 0;
 }
+
+// The paths the advisory marker's protocol reads (src/runner-advisory.ts).
+export const advisoryPaths = (jobDir: string): { marker: string; queue: string; replies: string } => ({ marker: join(jobDir, ADVISORY_FILE), queue: queueDir(jobDir), replies: repliesDir(jobDir) });
 
 // A Say taken off the queue is held, its file kept as enqueue wrote it (mode 0600) under a name the
 // queue skips (.say-<id>.json), so it is taken once and a workflow continuation can bind its bytes
@@ -345,10 +352,16 @@ export class Runners {
   }
 
   // Whether the job is left to sf serve: its runner, if one runs, has ended within timeoutMs (a
-  // runner exits once the job waits for a person) and no request waits for one.
+  // runner exits once the job waits for a person) and no request waits for one. A runner that runs
+  // nothing but advisory work (a screenshot judgement: advisoryOnly) counts as settled at once and is
+  // left running, its advice free to come later: advice never holds the job.
   async settled(workspace: string, ticket: string, timeoutMs = 10_000): Promise<boolean> {
     const deadline = Date.now() + timeoutMs;
+    const dir = this.#jobs.dir(workspace, ticket);
     while (await this.#running(workspace, ticket)) {
+      if (await advisoryOnly(advisoryPaths(dir), await this.owner(workspace, ticket))) {
+        return true;
+      }
       if (Date.now() > deadline) {
         return false;
       }
@@ -511,6 +524,9 @@ export interface RunnerWork {
   sayBinding?(id: string): Promise<{ sha256: string; continuation: string } | undefined>;
   // Nothing runs: no turn, no review or gate, no state change in progress.
   readonly idle: boolean;
+  // Nothing runs but advisory work (a screenshot judgement): sf serve counts such a runner as settled
+  // for delivery and leaves it running (Runners.settled). Absent: never.
+  readonly advisory?: boolean;
   // Ends the turn, the review and the gate without applying their outcome.
   stop(): Promise<void>;
 }
@@ -534,6 +550,8 @@ export async function runJob(jobDir: string, work: RunnerWork, options: RunOptio
     throw new FactoryError('runner_running', `The job already has a runner (pid ${first.owner}).`);
   }
   let held: typeof first.held | undefined = first.held;
+  const folder = await JobFolder.of(jobDir); // the folder it took the lock in: another run's once replaced (src/runner-advisory.ts)
+  let fatal: string | undefined;
   let stopped: Promise<void> | undefined;
   let wake: (() => void) | undefined;
   const onSignal = (): void => {
@@ -542,6 +560,8 @@ export async function runJob(jobDir: string, work: RunnerWork, options: RunOptio
   };
   process.on('SIGTERM', onSignal);
   process.on('SIGINT', onSignal);
+  // The advisory marker (src/runner-advisory.ts): cleared before any active work, set only while advice alone runs.
+  const marker = new AdvisoryMarker(join(jobDir, ADVISORY_FILE));
   // The Says handed on in this process whose message has not been seen delivered yet (shared with the
   // continuations' pickup and replay).
   const handed = handedSays;
@@ -560,12 +580,24 @@ export async function runJob(jobDir: string, work: RunnerWork, options: RunOptio
     const binding = await bindingOf(id);
     return binding === 'failed' ? undefined : sayDelivered(jobDir, id, binding === undefined ? undefined : { ...binding, journal: true });
   };
+  // The Says this runner handed on whose message has been delivered meanwhile, retired (before it lets go, and before it
+  // sets its advisory marker: a held Say is work to sf serve).
+  const retireDelivered = async (): Promise<void> => {
+    for (const id of handed) {
+      if ((await delivered(id)) === true) {
+        await retireSay(jobDir, id);
+        handed.delete(id);
+      }
+    }
+  };
   try {
     let resumed = false;
     for (;;) {
       if (stopped === undefined) {
         // A recovery that fails is logged with its own reason and the loop goes on: the queued
-        // requests are answered all the same (the work stops the job itself when it can).
+        // requests are answered all the same (the work stops the job itself when it can). Like all
+        // active work, only with the advisory marker proved cleared.
+        await marker.beforeWork();
         await work.recover().catch((error: unknown) => console.error(error));
         // The held Says: one delivered is retired; one handed on in this process (a pickup's replay
         // among them) stays while its turn may still start, as does one an open continuation owes
@@ -583,7 +615,8 @@ export async function runJob(jobDir: string, work: RunnerWork, options: RunOptio
         }
       }
       while (stopped === undefined) {
-        const next = await takeRequest(jobDir);
+        // The queue checked, the marker cleared, then the request taken off the queue.
+        const next = (await hasRequests(jobDir)) ? await folder.check().then(() => marker.beforeWork()).then(() => takeRequest(jobDir)) : undefined;
         if (next !== undefined) {
           let reply: RunnerReply;
           try {
@@ -596,7 +629,10 @@ export async function runJob(jobDir: string, work: RunnerWork, options: RunOptio
             }
             reply = { ok: false, error: error instanceof FactoryError ? { code: error.code, message: error.message } : internalError('The request failed inside the runner.') };
           }
-          await writeReply(jobDir, next.id, reply);
+          // Start's initial turn has nobody waiting for its reply (the outcome is the job's state): none is left behind.
+          if (next.request.kind !== 'turn') {
+            await writeReply(jobDir, next.id, reply);
+          }
           // A refused Say delivered nothing: retired, unless an open continuation still owes it or a
           // journal binds it (or that check fails: held); an accepted one stays held until its message
           // reached the Implementer (sayDelivered).
@@ -610,6 +646,7 @@ export async function runJob(jobDir: string, work: RunnerWork, options: RunOptio
           continue;
         }
         if (!resumed) {
+          await marker.beforeWork();
           resumed = true;
           await work.resume();
           continue;
@@ -617,23 +654,22 @@ export async function runJob(jobDir: string, work: RunnerWork, options: RunOptio
         if (work.idle) {
           break;
         }
+        // The marker set (a fresh nonce) while advice alone runs, after every reply was published and the
+        // delivered Says retired (a held one is work to sf serve); cleared otherwise.
+        await (work.advisory !== true ? marker.beforeWork() : marker.isSet ? undefined : retireDelivered().then(() => marker.set()));
         await new Promise<void>((resolve) => {
           wake = resolve;
           setTimeout(resolve, pollMs);
         });
         wake = undefined;
       }
+      // No finalize, settle or release while the marker may be in force, nor in another run's folder.
+      await folder.check().then(() => marker.beforeWork());
       if (stopped !== undefined) {
         await stopped;
         break;
       }
-      // A Say this runner handed on whose message has been delivered meanwhile is retired before it lets go.
-      for (const id of handed) {
-        if ((await delivered(id)) === true) {
-          await retireSay(jobDir, id);
-          handed.delete(id);
-        }
-      }
+      await retireDelivered();
       // The journaled continuations whose last proof came after their handler ended (a turn's keyed
       // prompt; a pinned run has no gate to settle them) finalized before the runner lets go; nothing replayed.
       await work.finalize?.().catch((error: unknown) => console.error(error));
@@ -645,15 +681,28 @@ export async function runJob(jobDir: string, work: RunnerWork, options: RunOptio
       if (!(await hasRequests(jobDir))) {
         break;
       }
+      await folder.check();
       const again = await tryLock(lockPath(jobDir));
       if ('owner' in again) {
         break;
       }
       held = again.held;
     }
+  } catch (error) {
+    // Every exceptional end (its marker stuck, its folder another run's, a queue or reply it could not read or write): its work
+    // stopped and drained as at a shutdown (a judgement's copies and scratch removed) before the error, whatever the clearance below proves.
+    fatal = error instanceof FactoryError ? error.code : 'error';
+    await (stopped ??= work.stop()).catch((stopError: unknown) => console.error(stopError));
+    throw error;
   } finally {
     process.off('SIGTERM', onSignal);
     process.off('SIGINT', onSignal);
+    // A marker that cannot be cleared: no settle and no release (MARKER_STUCK, its lock left to its dead pid); another run's
+    // folder: its marker never touched (this runner's went with its own folder).
+    if (fatal !== RUNNER_REPLACED && !(await marker.clear())) {
+      await (stopped ??= work.stop()).catch((error: unknown) => console.error(error));
+      throw markerStuck();
+    }
     await options.settle?.();
     await held?.release();
   }

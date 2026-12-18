@@ -18,7 +18,7 @@ import { messageText, mrMessage } from '../src/mr.js';
 import { resolveWorkspace, saveRegistry } from '../src/registry.js';
 import { commitMessagePath } from '../src/handoff.js';
 import { COMMIT_TYPES, MANUAL_CLAIM, MR_REQUIRED_HEADINGS } from '../src/rules.js';
-import { enqueue, runnerLauncher } from '../src/runner.js';
+import { enqueue, lockPath, runJob, runnerLauncher } from '../src/runner.js';
 import { jobNotification } from '../src/notify.js';
 import { GUARD_MAX_MR_TURNS, type GuardTerm } from '../src/guard.js';
 import { MrTextStep, type MrTextStepPorts } from '../src/execution/mr-text-step.js';
@@ -26,13 +26,22 @@ import type { Live } from '../src/execution/shared.js';
 import type { Workspace } from '../src/registry.js';
 import type { ImplementerSession } from '../src/session.js';
 import type { DeliveryResult } from '../src/review-results.js';
+import { Core } from '../src/execution/core.js';
+import { checkpointStore } from '../src/execution/workflow-dispatch-recovery.js';
+import type { IsolatedOutcome } from '../src/execution/workflow-agent-launch.js';
+import { currentVisualResult } from '../src/execution/visual-confirm.js';
+import { liveOwner, tryLock } from '../src/pid-lock.js';
+import { freezeApprovedAcceptance } from '../src/ready-to-test.js';
+import { taskSha256, writeTask } from '../src/task-file.js';
+import { buildWorkflow } from '../src/workflow.js';
+import { workflowSnapshotDigest, type WorkflowSnapshotV1, writeWorkflowSnapshot } from '../src/workflow-snapshot.js';
 import { loadHandbook } from '../src/server.js';
 import { fileURLToPath } from 'node:url';
 import { describeEvent } from '../src/watch.js';
 import { act, fakeActions, fetchRaw, openStream } from './support/dashboard-client.js';
 import { withDashboard } from './support/dashboard-state.js';
 import { FAKE_MERGE_SHA, type FakeMr, startFakeForge } from './support/fake-forge.js';
-import { call, type Env, FAKE, git, newEnv, newRepo, processEnv, putTask, runCli, script, serve, stop, temp, waitFor } from './support/harness.js';
+import { call, type Env, FAKE, git, newEnv, newRepo, processEnv, putTask, reviewScript, runCli, script, serve, stop, temp, waitFor } from './support/harness.js';
 
 const TOKEN = 'github_pat_E2ESECRET0123456789abcdefgh';
 const GL_TOKEN = 'glpat-E2ESECRET0123456789';
@@ -467,6 +476,7 @@ interface MrWorld {
   prepared: string;
   target: string;
   job: Job;
+  config: Config;
 }
 
 // A job ready for review as Clean leaves it, without a session: its worktree on the branch with
@@ -504,7 +514,7 @@ async function mrWorld(name: string, extra: Partial<Job> = {}, forge: Partial<Co
   await jobs.write(job);
   await jobs.appendEvent('app', 'T-1', { ts: job.updated_at, iteration: 1, state: { from: 'preparing_mr', to: 'ready_for_human_review' } });
   await jobs.writeMrText('app', 'T-1', mrText(TITLE));
-  return { env, repo, origin, worktree, execution, jobs, prepared, target, job };
+  return { env, repo, origin, worktree, execution, jobs, prepared, target, job, config };
 }
 
 const refusal = async (work: Promise<unknown>): Promise<{ code: string; message: string }> => {
@@ -770,6 +780,279 @@ test('SF-080 base change after a push that failed but reached origin: refused (b
   git(repo, 'remote', 'set-url', 'origin', world.origin);
   // Not on origin: the base changes.
   assert.equal((await execution.saveMr('app', 'T-1', { title: TITLE, body, base: 'release' })).base, 'release');
+});
+
+// SF-398: delivery never waits for advice, through production. The job's runner is a runner-mode Execution (runJob): its pickup
+// at the paired screenshots captures, publishes and walks on to the hand-over, while its VisualStep's judgement (injected,
+// deferred) pends; the runner is then advisory through Execution.advisory, WorkflowDispatch.advisory and the classic part.
+// sf serve's approve settles at once (Runners.settled) and pushes; the judgement then resolves and publishes for the unchanged capture.
+const VISUAL_TEMPLATE = {
+  schema_version: 1, id: 'mini', limits: { iterations: null, cost_usd: null, codex_tokens: null },
+  bindings: {
+    executors: { command: { kind: 'command', handler: 'command' }, builtin: { kind: 'builtin', handler: 'builtin' } },
+    actions: { visual: { executor: 'command', handler: 'visual', settings: { on_unavailable: 'evidence' } }, evidence: { executor: 'builtin', handler: 'evidence' }, commit: { executor: 'builtin', handler: 'commit' } },
+    commands: { visual: { shell: 'sh "$SF_VISUAL_CHANGE_DIR/capture.sh"' } },
+  },
+  flow: {
+    id: 'root', kind: 'sequential', children: [
+      { id: 'visual', executor: 'command', action: 'visual', command: 'visual', timeout_ms: 30_000, lock: null, ports: [] },
+      { id: 'evidence', executor: 'builtin', action: 'evidence', floor: 'evidence' }, { id: 'commit', executor: 'builtin', action: 'commit' },
+    ],
+  },
+};
+// The change's capture: one equal pair and one pair with its diff.
+const CAPTURE_SCRIPT = [
+  'a="$SF_VISUAL_ARTIFACT_DIR"', 'for n in b1 c1 b2 c2 d2; do cp fixtures/eq.png "$a/$n.png"; done',
+  `printf '%s' '${JSON.stringify({ schema_version: 1, profile_sha256: 'a'.repeat(64), cases: [
+    { id: 'board', label: 'Board', status: 'equal', base: 'b1.png', change: 'c1.png' }, { id: 'job-page', label: 'Job page', status: 'different', base: 'b2.png', change: 'c2.png', diff: 'd2.png' },
+  ] })}' > "$a/visual.json"`, 'exit 1', '',
+].join('\n');
+
+test('SF-398 approve while the runner\'s screenshot judgement pends: the runner-mode Execution counts as advisory, sf serve settles at once and pushes; the judgement then publishes for the unchanged capture', async () => {
+  const world = await mrWorld('mr-approve-advice', { engine: 'workflow', state: 'preparing_mr' });
+  const { jobs, worktree, target, origin, config } = world;
+  const dir = jobs.dir('app', 'T-1');
+  // The prepared commit carries the capture's script and fixture (its message, the MR text, kept).
+  const png = Buffer.alloc(33);
+  Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52, 0, 0, 0, 4, 0, 0, 0, 3]).copy(png);
+  await mkdir(join(worktree, 'fixtures'));
+  await writeFile(join(worktree, 'fixtures', 'eq.png'), png);
+  await writeFile(join(worktree, 'capture.sh'), CAPTURE_SCRIPT);
+  git(worktree, 'add', '-A');
+  git(worktree, 'commit', '-q', '--amend', '--cleanup=verbatim', '-C', 'HEAD');
+  const job: Job = { ...world.job, prepared_commit: git(worktree, 'rev-parse', 'HEAD').trim() };
+  await jobs.write(job);
+  await mkdir(jobs.iterationDir('app', 'T-1', 1), { recursive: true });
+  await writeFile(join(jobs.iterationDir('app', 'T-1', 1), 'meta.json'), JSON.stringify({ iteration: 1, base_commit: target, commit_tree: git(worktree, 'rev-parse', 'HEAD^{tree}').trim() }));
+  // The MR text turn's draft, as it leaves it in the worktree.
+  await mkdir(join(worktree, '.software-factory'), { recursive: true });
+  await writeFile(join(worktree, '.software-factory', 'T-1.mr.md'), mrText(TITLE));
+  // The frozen workflow, its cursor at the paired screenshots with an active attempt, and the approval with one [visual] criterion.
+  const workflow = buildWorkflow('mini', JSON.stringify(VISUAL_TEMPLATE)).workflow;
+  const payload: WorkflowSnapshotV1 = { schema_version: 1, template_id: 'mini', workflow, required_check_ids: [], floor_gaps: [], command_fingerprints: {} };
+  await writeWorkflowSnapshot(dir, Buffer.from(`${JSON.stringify({ digest: workflowSnapshotDigest(payload), payload }, null, 2)}\n`));
+  const core = new Core(config, (name) => resolveWorkspace(name, world.env.config), () => undefined, '', {});
+  const taken = await tryLock(lockPath(dir));
+  assert.ok('held' in taken);
+  const position = { stepId: 'visual', attempt: null, iterations: 1, edgeUses: {} };
+  const store = await checkpointStore({ store: core, locks: core, settings: core }, job);
+  await store.initialize(position, { facts: {}, results: {}, usage: { claude_usd: { total: 0, complete: true }, codex_tokens: { total: 0, complete: true } }, now: 0, edgeCapSettings: {} });
+  await store.beginAttempt(position, '2026-11-04T10:06:00.000Z', []);
+  await taken.held.release();
+  const task = '# T-1: Change the readme\n\n## Acceptance\n\n- [visual] The board stays as it was.\n';
+  await freezeApprovedAcceptance(dir, { read: async () => [{ ts: job.created_at, kind: 'plan_approved', by: 'you', sha256: taskSha256(task) }] }, job, task);
+  // A fake bwrap on PATH: it enters --chdir and runs the command.
+  const bin = join(world.env.state, 'fake-bin');
+  await mkdir(bin);
+  await writeFile(join(bin, 'bwrap'), ['#!/bin/sh', 'dir=', 'while [ "$#" -gt 0 ] && [ "$1" != "--" ]; do', '  if [ "$1" = --chdir ]; then dir=$2; fi', '  shift', 'done', 'shift',
+    'if [ -n "$dir" ]; then cd "$dir" || exit 1; fi', 'exec "$@"', ''].join('\n'));
+  await chmod(join(bin, 'bwrap'), 0o755);
+  await mkdir(join(world.env.state, 'judgement-tmp'));
+  // The runner's judgement: pending until released.
+  let release!: () => void;
+  const released = new Promise<void>((resolve) => (release = resolve));
+  let judged = 0;
+  const judge = () => async (): Promise<IsolatedOutcome<unknown>> => {
+    judged += 1;
+    await released;
+    return { ok: true, reply: { verdicts: [{ id: 'job-page', kind: 'unexpected', criterion: null, reason: 'The header moved.' }] }, usage: null, model: null, startedAt: job.created_at, endedAt: job.created_at };
+  };
+  const path = process.env.PATH;
+  process.env.PATH = `${bin}:${path}`;
+  const runner = new Execution(config, (name) => resolveWorkspace(name, world.env.config), () => {}, '', {
+    runner: { workspace: 'app', ticket: 'T-1' }, engine: () => 'workflow', visual: { judge, tmpRoot: join(world.env.state, 'judgement-tmp') },
+  });
+  const loop = runJob(dir, runner, { pollMs: 10 });
+  try {
+    // The pickup captured, published and walked on: the job prepared, the runner advisory (its marker set) while the judgement pends.
+    for (const deadline = Date.now() + 60_000; !(judged === 1 && runner.advisory && (await readFile(join(dir, 'runner-advisory'), 'utf8').catch(() => '')).startsWith(`${process.pid} `));) {
+      assert.ok(Date.now() < deadline, `the runner never became advisory: ${JSON.stringify((await jobs.read('app', 'T-1'))?.error ?? (await jobs.read('app', 'T-1'))?.state)}`);
+      await sleep(20);
+    }
+    const ready = (await jobs.read('app', 'T-1'))!;
+    assert.deepEqual([ready.state, runner.idle, runner.advisory], ['ready_for_human_review', false, true]);
+    const current = await currentVisualResult(jobs, ready);
+    assert.ok(typeof current === 'object');
+    const started = Date.now();
+    const pushed = await world.execution.approve('app', 'T-1', false, { run: ready.created_at, commit: ready.prepared_commit! });
+    assert.equal(pushed.state, 'pushed');
+    assert.ok(Date.now() - started < 9_000, 'the push did not wait for the judgement');
+    assert.equal(git(origin, 'rev-parse', `refs/heads/${BRANCH}`).trim(), ready.prepared_commit);
+    // The judgement still pending: nothing published, the runner still advisory.
+    assert.deepEqual([(await readFile(jobs.eventsPath('app', 'T-1'), 'utf8')).includes('"visual_judgement"'), runner.advisory], [false, true]);
+    release();
+    await loop;
+    // Published for the unchanged capture after the push; the job as the push left it.
+    const events = (await readFile(jobs.eventsPath('app', 'T-1'), 'utf8')).split('\n').filter((line) => line.includes('"visual_judgement"')).map((line) => JSON.parse(line) as Record<string, unknown>);
+    assert.deepEqual(events.map((event) => [event.attempt, event.sha256, event.verdicts]), [[current.result.attempt, current.sha256, [{ id: 'job-page', kind: 'unexpected', reason: 'The header moved.' }]]]);
+    assert.equal((await jobs.read('app', 'T-1'))!.state, 'pushed');
+  } finally {
+    process.env.PATH = path;
+    release();
+    await runner.stop().catch(() => undefined);
+  }
+});
+
+// SF-398: the whole run through sf serve and its runner (sf run: a runner-mode Execution), on the workflow engine with the
+// paired screenshots inserted by the workspace's private overlay. Start's initial turn leaves no reply behind; the runner's
+// capture publishes and its judgement (the SF_TEST_JUDGEMENT_WAIT hook) is held; the job is prepared and its runner left
+// running for the advice alone; sf serve's approve settles at once and pushes; the judgement then publishes for the unchanged capture.
+// The world of a whole run (named name): sf serve's settings with the held judgement (released by writing release), workspace
+// app with its origin, a passing test command, the capture on main and the overlay inserting the paired screenshots; Task T-9
+// with one [visual] criterion; for each of runs runs, the Implementer's turn and the MR text turn, and a clean review.
+async function visualRunWorld(name: string, runs = 1): Promise<{ env: Env; repo: string; release: string; ticket: string }> {
+  const release = join(temp, `${name}-judge`);
+  const reply = { verdicts: [{ id: 'job-page', kind: 'expected', criterion: 'V1', reason: null }] };
+  const env = await newEnv(name, { SF_REVIEW: 'on', SF_TEST_ENGINE: 'workflow', SF_TEST_JUDGEMENT_WAIT: release, SF_TEST_JUDGEMENT_REPLY: JSON.stringify(reply) });
+  const repo = await newRepo(env, `${name}-repo`, true);
+  // The workflow engine requires the tests check: a test command that passes.
+  await saveRegistry({ workspaces: { app: { read_checkout: repo, work_checkout: repo, test_command: 'true' } } }, env.config);
+  // The capture the change carries (on main, so both the target and the change have it): one equal pair, one with its diff.
+  const png = Buffer.alloc(33);
+  Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52, 0, 0, 0, 4, 0, 0, 0, 3]).copy(png);
+  await mkdir(join(repo, 'fixtures'));
+  await writeFile(join(repo, 'fixtures', 'eq.png'), png);
+  await writeFile(join(repo, 'capture.sh'), CAPTURE_SCRIPT);
+  git(repo, 'add', '-A');
+  git(repo, 'commit', '-q', '-m', 'capture');
+  git(repo, 'push', '-q', 'origin', 'main');
+  // The workspace's private overlay: the paired screenshots after the last review.
+  await mkdir(join(env.config, 'workflows'), { recursive: true });
+  await writeFile(join(env.config, 'workflows', 'app.yaml'), [
+    'schema_version: 1', 'extends: classic', 'bindings:', '  actions:', '    visual: {executor: command, handler: visual, settings: {on_unavailable: evidence}}',
+    '  commands:', '    visual: {shell: "sh capture.sh"}', 'insert_after:', '  - after: last_review',
+    '    step: {id: visual, executor: command, action: visual, command: visual, timeout_ms: 60000, lock: null, ports: []}', '',
+  ].join('\n'));
+  // The Task with one [visual] criterion, approved before the claim; the Implementer's turn and the MR text turn; a clean review.
+  const ticket = 'T-9';
+  await writeTask({ name: 'app', readCheckout: repo, workCheckout: repo }, ticket,
+    `---\nticket: ${ticket}\ntitle: Greet the reader\nbase: main\n---\n\n# ${ticket}: Greet the reader\n\nChange the README.\n\n## Acceptance\n\n- [visual] The job page shows the greeting.\n`, new JobStore(env.state));
+  const turns = [{ write: { 'README.md': 'hello reader\n' }, text: 'Report of iteration 1' }, { write: { [`.software-factory/${ticket}.mr.md`]: mrText(`feat(${ticket}): Greet the reader`) }, text: 'prepared' }];
+  await script(env, Array.from({ length: runs }, () => turns).flat());
+  await reviewScript(env, Array.from({ length: runs }, () => ({ output: { verdict: 'clean', summary: 'Looks right.', items: [], accepted_sensitive: [] } })));
+  // The fake bubblewrap hides nothing: the capture's own mounts are another test's matter (test/workflow-visual.test.ts).
+  await writeFile(join(env.home, 'fake-bwrap.json'), JSON.stringify({ open: true }));
+  return { env, repo, release, ticket };
+}
+
+// Starts the world's ticket as a workflow canary of the classic workspace (its claim's engine frozen as workflow: the paired
+// screenshots run on it alone), its Task approved first; resolves once the job is prepared and its runner advisory (marker set).
+async function preparedRun(env: Env, served: Awaited<ReturnType<typeof serve>>, ticket: string): Promise<{ jobs: JobStore; dir: string; job: Job }> {
+  const approved = await runCli(env, ['plan', 'approve', 'app', ticket]);
+  assert.equal(approved.code, 0, approved.stderr);
+  const canary = await runCli(env, ['start', 'app', ticket, '--workflow-canary']);
+  assert.equal(canary.code, 0, canary.stderr);
+  const jobs = new JobStore(env.state);
+  const dir = jobs.dir('app', ticket);
+  await waitFor(served, ticket, 'ready_for_human_review', 1);
+  for (const deadline = Date.now() + 20_000; !(await readFile(join(dir, 'runner-advisory'), 'utf8').catch(() => '')).includes(' ');) {
+    assert.ok(Date.now() < deadline, 'the runner never marked itself advisory');
+    await sleep(50);
+  }
+  return { jobs, dir, job: (await jobs.read('app', ticket))! };
+}
+
+test('SF-398 the whole run: Start\'s initial turn leaves no reply; the runner captures and holds its judgement; sf serve approves and pushes while it pends; it then publishes for the unchanged capture', async () => {
+  const { env, release, ticket } = await visualRunWorld('mr-visual-run');
+  const served = await serve(env);
+  try {
+    const { jobs, dir, job } = await preparedRun(env, served, ticket);
+    // The initial turn's request was taken and answered by the job's state alone: no reply left behind.
+    assert.deepEqual(await readdir(join(dir, 'replies')).catch(() => []), []);
+    // The capture published with its difference; the judgement held, the runner still there for it alone.
+    const prepared = job.prepared_commit!;
+    const current = await currentVisualResult(jobs, job);
+    assert.ok(typeof current === 'object', 'a published capture');
+    assert.equal((current.result.visual?.cases ?? []).filter((entry) => entry.status === 'different').length, 1);
+    const hasJudgement = async (): Promise<boolean> => (await readFile(jobs.eventsPath('app', ticket), 'utf8')).includes('"visual_judgement"');
+    assert.equal(await hasJudgement(), false);
+    // sf serve's approve: settled at once (the runner left running), pushed.
+    const started = Date.now();
+    const pushed = await runCli(env, ['approve', 'app', ticket, '--commit', prepared]);
+    assert.equal(pushed.code, 0, pushed.stderr);
+    assert.equal((await jobs.read('app', ticket))!.state, 'pushed');
+    assert.ok(Date.now() - started < 9_000, 'the push did not wait for the judgement');
+    assert.equal(git(join(temp, 'mr-visual-run-repo-origin.git'), 'rev-parse', `refs/heads/${job.branch}`).trim(), prepared);
+    assert.equal(await hasJudgement(), false);
+    // The judgement released: published for the unchanged capture; the job as the push left it.
+    await writeFile(release, '');
+    for (const deadline = Date.now() + 20_000; !(await hasJudgement());) {
+      assert.ok(Date.now() < deadline, 'the judgement never published');
+      await sleep(50);
+    }
+    const events = (await readFile(jobs.eventsPath('app', ticket), 'utf8')).split('\n').filter((line) => line.includes('"visual_judgement"')).map((line) => JSON.parse(line) as Record<string, unknown>);
+    assert.deepEqual(events.map((event) => [event.attempt, event.sha256, event.verdicts]), [[current.result.attempt, current.sha256, [{ id: 'job-page', kind: 'expected', criterion: 'V1' }]]]);
+    assert.equal((await jobs.read('app', ticket))!.state, 'pushed');
+  } finally {
+    await writeFile(release, '').catch(() => undefined);
+    await stop(served);
+  }
+});
+
+// SF-398: a Start of the ticket that its claim refuses (here the overlay no longer valid) while the pushed run's judgement
+// pends: the old runner is stopped only once a claim is validated, so it and its advice live on and publish.
+test('SF-398 a refused Start while the pushed run\'s judgement pends: the old runner and its judgement live on, which then publishes for the unchanged capture', async () => {
+  const { env, release, ticket } = await visualRunWorld('mr-visual-refused', 2);
+  const served = await serve(env);
+  try {
+    const first = await preparedRun(env, served, ticket);
+    const current = await currentVisualResult(first.jobs, first.job);
+    assert.ok(typeof current === 'object', 'a published capture');
+    const pushed = await runCli(env, ['approve', 'app', ticket, '--commit', first.job.prepared_commit!]);
+    assert.equal(pushed.code, 0, pushed.stderr);
+    const old = (await liveOwner(lockPath(first.dir)))!;
+    // The overlay broken: the new claim's snapshot does not validate, and the Start is refused.
+    await writeFile(join(env.config, 'workflows', 'app.yaml'), 'schema_version: 1\nextends: classic\nsteps: [\n');
+    const refusedStart = await runCli(env, ['start', 'app', ticket, '--workflow-canary']);
+    assert.notEqual(refusedStart.code, 0);
+    // Refused at the claim's snapshot, inside the claim (after the point where the old runner used to be stopped).
+    assert.match(refusedStart.stderr, /workflows\/app\.yaml.*Invalid YAML/u);
+    // The old runner still there with its advisory marker, the job as the push left it.
+    assert.equal(await liveOwner(lockPath(first.dir)), old);
+    assert.ok((await readFile(join(first.dir, 'runner-advisory'), 'utf8')).startsWith(`${old} `));
+    assert.deepEqual([(await first.jobs.read('app', ticket))!.state, (await first.jobs.read('app', ticket))!.created_at], ['pushed', first.job.created_at]);
+    // Its judgement released: published for the unchanged capture.
+    await writeFile(release, '');
+    for (const deadline = Date.now() + 20_000; !(await readFile(first.jobs.eventsPath('app', ticket), 'utf8')).includes('"visual_judgement"');) {
+      assert.ok(Date.now() < deadline, 'the judgement never published');
+      await sleep(50);
+    }
+    const events = (await readFile(first.jobs.eventsPath('app', ticket), 'utf8')).split('\n').filter((line) => line.includes('"visual_judgement"')).map((line) => JSON.parse(line) as Record<string, unknown>);
+    assert.deepEqual(events.map((event) => [event.created_at, event.attempt, event.sha256]), [[first.job.created_at, current.result.attempt, current.sha256]]);
+  } finally {
+    await writeFile(release, '').catch(() => undefined);
+    await stop(served);
+  }
+});
+
+// SF-398: a new run of the ticket while the pushed run's judgement still pends. Start stops the old run's runner (its
+// judgement cancelled and drained) before it archives the folder and claims it again; the new run's initial turn runs in a
+// runner of its own, under its own lock, and the old run's advice never reaches the new run's log.
+test('SF-398 a new run of the ticket while the pushed run\'s judgement pends: the old runner is stopped first; the new initial turn runs under its own lock', async () => {
+  const { env, repo, release, ticket } = await visualRunWorld('mr-visual-rerun', 2);
+  const served = await serve(env);
+  try {
+    const first = await preparedRun(env, served, ticket);
+    const pushed = await runCli(env, ['approve', 'app', ticket, '--commit', first.job.prepared_commit!]);
+    assert.equal(pushed.code, 0, pushed.stderr);
+    // The pushed run's runner left running for its pending judgement alone.
+    const old = (await liveOwner(lockPath(first.dir)))!;
+    assert.notEqual(old, undefined);
+    // A new run: the Task's title changed (a new branch), approved again, started again.
+    await writeTask({ name: 'app', readCheckout: repo, workCheckout: repo }, ticket,
+      `---\nticket: ${ticket}\ntitle: Greet the reader again\nbase: main\n---\n\n# ${ticket}: Greet the reader again\n\nChange the README.\n\n## Acceptance\n\n- [visual] The job page shows the greeting.\n`, new JobStore(env.state));
+    const second = await preparedRun(env, served, ticket);
+    // The old runner gone, its judgement never published here; the new run's initial turn ran (the job prepared) under its own lock.
+    assert.notEqual(second.job.created_at, first.job.created_at);
+    assert.throws(() => process.kill(old, 0));
+    const owner = await liveOwner(lockPath(second.dir));
+    assert.ok(owner !== undefined && owner !== old, `the new run's own runner holds its lock (${String(owner)})`);
+    assert.ok((await readFile(second.jobs.eventsPath('app', ticket), 'utf8')).includes('"visual_capture"'));
+    assert.equal((await readFile(second.jobs.eventsPath('app', ticket), 'utf8')).includes('"visual_judgement"'), false);
+  } finally {
+    await writeFile(release, '').catch(() => undefined);
+    await stop(served);
+  }
 });
 
 test('SF-080 approve refuses while mr.md fails the rules or is not the prepared commit\'s message; a valid save clears it and the pushed commit carries the saved text', async () => {

@@ -14,8 +14,10 @@ import { mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from 
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, test } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
 import { COMMANDS, type Serve } from '../src/commands.js';
-import type { Config } from '../src/config.js';
+import { type Config, loadConfig, sandboxSettings } from '../src/config.js';
+import { worktreeTree } from '../src/guard.js';
 import type { DashboardActions } from '../src/dashboard.js';
 import { POST_ROUTES } from '../src/dashboard-routes.js';
 import { FactoryError } from '../src/errors.js';
@@ -39,7 +41,7 @@ import type { ContinuationRecord } from '../src/workflow-checkpoint-schema.js';
 import { checkpointStore, pinClassic, servePickup, validateRecovery, WorkflowRecovery, type WorkflowPorts } from '../src/execution/workflow-dispatch-recovery.js';
 import { questionResult, recordImplementerResult, turnResult } from '../src/implementer-results.js';
 import { dismissShownComments } from '../src/last-review-choices.js';
-import type { GateRecord, Job } from '../src/jobs.js';
+import type { GateRecord, IterationMeta, Job } from '../src/jobs.js';
 import { writeGateOverride, writeSkip } from '../src/execution/review-result-hooks.js';
 import type { LedgerEntry } from '../src/ledger.js';
 import { type HeldLock, tryLock } from '../src/pid-lock.js';
@@ -94,7 +96,7 @@ import { resolveWorkspace, saveRegistry } from '../src/registry.js';
 import { writeTask } from '../src/task-file.js';
 import { jobEngine } from '../src/execution/workflow-dispatch.js';
 import { readEngineSettings, setWorkspaceEngine, WORKSPACE_ENGINES_DIR } from '../src/workspace-engine.js';
-import { call, git, newEnv, newRepo, putTask, reviewScript, runCli, script, serve, stop, task, waitFor } from './support/harness.js';
+import { call, FAKE, git, newEnv, newRepo, processEnv, putTask, reviewScript, runCli, script, serve, stop, task, waitFor } from './support/harness.js';
 
 const roots: string[] = [];
 after(() => Promise.all(roots.map((root) => rm(root, { recursive: true, force: true }))));
@@ -3939,17 +3941,66 @@ test('a batched Retry runs the native Retry\'s own checks before its Yes is reco
   const bytes = await checkpointBytes(retry);
   await assert.rejects(yesThroughRunner(retry, batch!.id), refusedWith('invalid_state', 'sf retry needs a clean Claude review of the last iteration (1); tell the Implementer to go on.'));
   assert.deepEqual([await checkpointBytes(retry), await memberState(retry, batch!.id), (await jobNow(retry)).error?.code], [bytes, { receipt: null, consumed: false, resolutions: 0 }, DECISION_REQUESTED]);
-  // The review clean now: admitted. The Retry runs (MR preparation resolves the workspace first, which this runner refuses).
+  // The review clean now: admitted. The Retry runs through MR preparation: the reviewed change committed, its MR text saved.
   await reviewed(retry, 'clean');
-  const resolved: string[] = [];
-  const noWorkspace = async (name: string): Promise<Workspace> => {
-    resolved.push(name);
-    throw new FactoryError('workspace_unknown', `No workspace ${name}.`);
-  };
-  await assert.rejects(yesThroughRunner(retry, batch!.id, noWorkspace), refusedWith('workspace_unknown', 'No workspace app.'));
-  // Asked twice: by the member's eligibility (its facts, which take a refusal as no workspace), then by the Retry's MR preparation
-  // (prepareWorkflowClean), whose refusal is the reply; the job is back at its hold, the consumed answer repeatable.
-  assert.deepEqual([await memberState(retry, batch!.id), resolved, (await jobNow(retry)).error?.code], [{ receipt: 'yes', consumed: true, resolutions: 1 }, ['app', 'app'], DECISION_REQUESTED]);
+  const env = await newEnv('decision-batch-retry');
+  await script(env, [{ write: { '.software-factory/T-1.mr.md': FLOOR_MR_TEXT }, text: 'prepared' }]);
+  const given = processEnv(env);
+  const saved = { HOME: process.env.HOME, PATH: process.env.PATH, SF_CONFIG_DIR: process.env.SF_CONFIG_DIR };
+  try {
+    // env.home: the fake Claude's script and the Git identity; PATH: the fake bwrap first; env.config: the launch settings.
+    for (const key of Object.keys(saved) as Array<keyof typeof saved>) process.env[key] = given[key];
+    const workspace: Workspace = { ...(await gitWorktree(retry)), handoff: 'off' };
+    // The reviewed change, uncommitted in the job's worktree, as iteration 1's meta.json records it.
+    const worktree = retry.job.worktree!;
+    await writeFile(join(worktree, 'README.md'), 'hello world\n');
+    const base = (await jobNow(retry)).base_commit!;
+    const meta: IterationMeta = {
+      iteration: 1, started_at: STARTED, ended_at: STARTED, denials: [], changed_files: [{ path: 'README.md', added: 1, removed: 0 }],
+      files: [{ path: 'README.md', status: 'added', sensitive: 'no', scope: 'none', additions: 1, deletions: 0 }], patch_truncated: false, submodule_changed: [],
+      cost_usd: null, cost_usd_total: null, duration_ms: null, base_commit: base, commit_tree: await worktreeTree(worktree, base),
+    };
+    await writeFile(join(retry.core.jobs.iterationDir('app', 'T-1', 1), 'meta.json'), JSON.stringify(meta));
+    // The runner's Execution: the factory's defaults under the world's settings, the fake Claude, sandboxed, a handbook with the MR turn's sections.
+    const config: Config = { ...loadConfig(given), ...retry.config, claudePath: FAKE, sandbox: sandboxSettings({}) };
+    const handbook = '# Handbook\n\n## Git rules\n\nConventional commits.\n\n## MR template\n\nWhat, Why, How.\n';
+    const runner = new Execution(config, async () => workspace, () => undefined, handbook, { runner: { workspace: 'app', ticket: 'T-1' } });
+    const receipt = await asRunner(retry.dir, async () => {
+      try {
+        // The reply comes once the MR text turn's prompt is sent; the turn and the commit go on after it.
+        const answered = await runner.apply({ kind: 'confirm_decision_batch', batch: batch!.id, answer: 'yes', actor: 'user' });
+        const deadline = Date.now() + 60_000;
+        for (let job = await jobNow(retry); job.state === 'preparing_mr' && !runner.idle; job = await jobNow(retry)) {
+          assert.ok(Date.now() < deadline, `MR preparation did not finish within 60 s: ${job.state} ${JSON.stringify(job.error)}`);
+          await delay(100);
+        }
+        return answered;
+      } finally {
+        await runner.stop();
+      }
+    });
+    const ready = await jobNow(retry);
+    assert.equal(ready.state, 'ready_for_human_review', `${ready.state} ${JSON.stringify(ready.error)}`);
+    // The Yes recorded and consumed: its receipt the reply and the checkpoint's; the one request's one resolution consumed.
+    const checkpoint = (await (await checkpointStore(retry.ports, retry.job)).load())!;
+    const stored = checkpoint.decision_batches![batch!.id]!.receipt!;
+    assert.deepEqual(receipt, { batch_id: batch!.id, answer: 'yes', answered_at: stored.answered_at });
+    assert.equal(stored.answer, 'yes');
+    const requests = Object.values(checkpoint.decision_requests!);
+    assert.equal(requests.length, 1);
+    assert.equal(requests[0]!.resolutions.length, 1);
+    assert.equal(requests[0]!.consumed, requests[0]!.resolutions[0]!.id);
+    // The Retry's commit: the branch's tip, past the base, with the reviewed README; its MR text saved.
+    assert.equal(ready.prepared_commit, git(worktree, 'rev-parse', 'T-1-x').trim());
+    assert.notEqual(ready.prepared_commit, ready.base_commit);
+    assert.equal(git(worktree, 'show', `${ready.prepared_commit}:README.md`), 'hello world\n');
+    assert.equal(await retry.core.jobs.readMrText('app', 'T-1'), FLOOR_MR_TEXT);
+  } finally {
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
 });
 
 // The job's iteration 1 reviewed clean by Claude, as the review round captured it: its verified
@@ -4402,10 +4453,10 @@ test('a held native answer goes as its own resolution\'s actor when another answ
   await reviewed(unrouted, 'clean');
   const workspace = await gitWorktree(unrouted);
   const consumedHead = (await (await checkpointStore(unrouted.ports, unrouted.job)).load())!.decision_requests![noEdge!.id]!.head;
-  const repeated = await asRunner(unrouted.dir, () => runnerOf(unrouted, async () => workspace).apply({ kind: 'resolve_decision', request: noEdge!.id, head: consumedHead, action: 'retry', payload: null, reason: 'By hand.', actor: 'user' })).catch((error: unknown) => error);
+  // Past the Retry's MR preparation into the MR text's prompt, which this runner's empty handbook cannot build: the reply, never the arbiter's refusal.
+  await assert.rejects(asRunner(unrouted.dir, () => runnerOf(unrouted, async () => workspace).apply({ kind: 'resolve_decision', request: noEdge!.id, head: consumedHead, action: 'retry', payload: null, reason: 'By hand.', actor: 'user' })),
+    (error: unknown) => error instanceof Error && error.message === 'The handbook has no "## Git rules" section.');
   const retried = await jobNow(unrouted);
-  // Past the Retry's MR preparation (the MR text's launch, which this world has no handbook for, ends the reply), never the arbiter's refusal.
-  assert.ok(!(repeated instanceof Error && repeated.message.includes('declares no edge')), String(repeated));
   assert.deepEqual([retried.state, retried.workflow_superseded], ['preparing_mr', 'command']);
   // The reverse: the user's held Retry led by the arbiter's settlement goes as the user's (the classic route the dispatch pins).
   const reverse = await routed([unavailable(), settleOne('R1')], SETTLE_ROUTED);

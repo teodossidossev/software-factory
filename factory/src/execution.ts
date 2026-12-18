@@ -63,10 +63,6 @@ import { lockPath, type RunnerRequest, type RunnerWork } from './runner.js';
 import { tryLock } from './pid-lock.js';
 import { DEFAULT_PAGE_BYTES } from './repo-files.js';
 import { factoryPrompt } from './prompts.js';
-import { e2eFixContent, type E2eRecord } from './e2e-command.js';
-import { testsFixContent } from './test-command.js';
-import { TESTS_TITLE } from './execution/test-step.js';
-import { E2E_TITLE } from './execution/e2e-step.js';
 import { DENIED_TOOLS } from './rules.js';
 import { endSession } from './session.js';
 import { ControlPart } from './execution/control.js';
@@ -87,8 +83,8 @@ import { TurnsPart } from './execution/turns.js';
 import { type ArbiterOptions, WorkflowArbiter } from './execution/workflow-arbiter.js';
 import type { VisualStepOptions } from './execution/workflow-visual.js';
 import { WorkflowDispatch } from './execution/workflow-dispatch.js';
-import { checkpointStore, stopInvalidRecovery, WorkflowRecovery } from './execution/workflow-dispatch-recovery.js';
-import { baselineFixContent, comparedFix } from './execution/e2e-baseline.js';
+import { checkpointStore, WorkflowRecovery } from './execution/workflow-dispatch-recovery.js';
+import { replayCheckFix } from './execution/e2e-baseline.js';
 import { retriedCheck } from './execution/workflow-command-adapters.js';
 import { pendingFixLaunch } from './execution/continuation-effects.js';
 import { withJournal } from './execution/continuation-journal.js';
@@ -271,26 +267,10 @@ export class Execution implements RunnerWork {
       resumePrecommit: (job: Job) => mr.replayPreparation(job),
       // A turn's decision applied, its publication cut off: the job to awaiting_review and its review round.
       republishTurn: async (job: Job) => reviews.startReview(await core.transition(job, 'awaiting_review', 'publish')),
-      // A check's Fix decision applied, its turn never sent: the classic Tests or E2E Fix of the failed run.
-      // A Fix decided on a compared e2e attempt (comparedFix: the attempt the decision was taken on carries a comparison) gets the E2E Fix of its
-      // verified fixable comparison (the specs that pass at the target, no output tail); a proof that no longer holds stops the job
-      // (workflow_recovery_invalid), never a Fix without it.
-      replayCheckFix: async (job: Job) => {
-        const tests = await core.jobs.readTests(job.workspace, job.ticket, job.iteration, 'tests').catch(() => undefined);
-        const e2e = await core.jobs.readTests(job.workspace, job.ticket, job.iteration, 'e2e').catch(() => undefined);
-        const ports = { store, locks, settings };
-        const compared = tests?.outcome !== 'failed' && e2e?.outcome === 'failed' && (await comparedFix(ports, job));
-        const content = compared ? await baselineFixContent(ports, job, e2e as E2eRecord) : undefined;
-        if (compared && content === undefined) {
-          await stopInvalidRecovery(ports, job);
-          return;
-        }
-        const failed = tests?.outcome === 'failed' ? { content: testsFixContent(tests), title: TESTS_TITLE, file: `tests-${job.iteration}.json` }
-          : e2e?.outcome === 'failed' ? { content: content ?? e2eFixContent(e2e as E2eRecord), title: E2E_TITLE, file: `e2e-${job.iteration}.json` } : undefined;
-        if (failed !== undefined) {
-          await turns.fix(job, failed.content, { title: failed.title, fromTests: true }, { results: [failed.file] });
-        }
-      },
+      // A check's Fix decision applied, its turn never sent: the Fix of the failed run (src/execution/e2e-baseline.ts's replayCheckFix:
+      // the compared E2E Fix of an opted-in e2e failure's verified fixable comparison, else the guarded recovery stop; otherwise the
+      // classic Tests or E2E Fix).
+      replayCheckFix: (job: Job) => replayCheckFix({ store, locks, settings }, job, (fixed, content, fixOptions, note) => turns.fix(fixed, content, fixOptions, note)),
     };
     const side = new WorkflowRecovery({ store, locks, settings }, () => runner.runnerJob(), () => control.apply({ kind: 'resume', message: '' }), (job, request) => control.checkRequest(job, request), adapters);
     // The arbiter runs in a job's runner only (src/execution/workflow-arbiter.ts); the classic part's

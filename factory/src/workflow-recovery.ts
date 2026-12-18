@@ -38,7 +38,9 @@
 //    before each replacement, its stop applied under budget:<child attempt>), the outstanding
 //    ones returned (children); once all settled, the joined result completes the group's attempt
 //    and its decision (evaluateParallel) is staged and applied under join:<group attempt>, also
-//    when a group attempt completed before its decision was kept. A delivery step (isDelivery) that
+//    when a group attempt completed before its decision was kept. A join that cannot finish on its
+//    proof (the caller's lostJoinProof) ends the recovery (proof_lost) before any child is replaced
+//    or left running, and where its evaluation stays pending. A delivery step (isDelivery) that
 //    did not complete, alone or a group's child, is never replaced or retried: an active one is
 //    marked interrupted, the run is pinned to classic (superseded: delivery) and the step goes the
 //    classic way (delivery_interrupted), whatever ownedElsewhere says.
@@ -100,10 +102,12 @@ export interface RecoveryOptions {
   // src/execution/workflow-decisions.ts's restoreDecisionHold): true when the job is held, and the
   // recovery then replays nothing (held). Absent: no request holds.
   restoreHold?(checkpoint: WorkflowCheckpointV1): Promise<boolean>;
-  // The verified E2E comparison of the e2e attempt a decision at attempt turns on (its join's e2e
-  // child, or a standalone e2e step's own attempt; src/workflow-e2e-baseline.ts's verifiedBaseline
-  // against the job's stored target): each decision the recovery evaluates (3, 4a) is routed by it
-  // (routeE2eBaseline) before it is staged. Absent: no comparison is read.
+  // The E2E comparison of the opted-in e2e failure a decision at attempt turns on (its join's e2e
+  // child, or a standalone e2e step's own attempt; src/workflow-e2e-baseline.ts's failureVerdict
+  // against the job's stored target): its verified verdict, unverified when its proof is lost (no
+  // comparison kept included), undefined when the decision turns on no such failure. Each decision
+  // the recovery evaluates (3, 4a) is routed by it (routeE2eBaseline) before it is staged. Absent:
+  // no comparison is read.
   baseline?(checkpoint: WorkflowCheckpointV1, attempt: string): Promise<BaselineInput>;
   // Whether a staged decision still stands on its proof (src/workflow-e2e-baseline.ts's
   // stagedProofHolds), asked just before step 2 applies it, and just after this recovery stages one
@@ -115,11 +119,22 @@ export interface RecoveryOptions {
   // member's confirmed head) is checked: replayed before any hold or dispatch. True when it replayed
   // anything (the checkpoint is read again). Absent: none.
   replayConfirmed?(checkpoint: WorkflowCheckpointV1): Promise<boolean>;
+  // Whether a join cannot finish on its proof (src/workflow-e2e-baseline.ts's lostJoinProof: an
+  // opted-in e2e child completed on a failed run, its exact failed completion missing), asked for a
+  // group's attempt with a join before an active one is left running (ownedElsewhere) or its
+  // unfinished children replaced, and where its evaluation stays pending (4a, and a completed group's
+  // join deciding again): true ends the recovery (proof_lost), nothing staged. Absent: never.
+  lostJoinProof?(checkpoint: WorkflowCheckpointV1, groupAttempt: string): Promise<boolean>;
 }
 
-// A decision the recovery evaluated at attempt, routed by its e2e attempt's comparison (baseline).
+// A decision the recovery evaluated at attempt, routed by the comparison of the e2e failure it turns on (baseline).
 async function routed(checkpoint: WorkflowCheckpointV1, attempt: string, decision: WorkflowDecision, options: RecoveryOptions): Promise<WorkflowDecision> {
   return options.baseline === undefined ? decision : routeE2eBaseline(decision, await options.baseline(checkpoint, attempt));
+}
+
+// Whether the join of a group's attempt cannot finish on its proof (lostJoinProof); false without the option.
+async function lostProof(checkpoint: WorkflowCheckpointV1, groupAttempt: string, options: RecoveryOptions): Promise<boolean> {
+  return options.lostJoinProof !== undefined && (await options.lostJoinProof(checkpoint, groupAttempt));
 }
 
 type Held = { checkpoint: WorkflowCheckpointV1 };
@@ -215,6 +230,9 @@ export async function recoverWorkflow(store: WorkflowCheckpointStore, options: R
     if (delivery !== undefined) {
       return pinDelivery(store, checkpoint, delivery, options);
     }
+    if (join !== undefined && (await lostProof(checkpoint, attempt, options))) {
+      return { kind: 'proof_lost', checkpoint };
+    }
     const unsettled = join !== undefined && join.plan.childIds.some((childId) => attempts[join.childAttempts[childId]!]?.disposition !== 'completed');
     if (options.ownedElsewhere === true && record.disposition === 'active' && (join === undefined || unsettled)) {
       return { kind: 'running', checkpoint, stepId: record.stepId, attempt };
@@ -245,6 +263,9 @@ export async function recoverWorkflow(store: WorkflowCheckpointStore, options: R
       // The group's attempt completed before its join's decision was kept: the join decides again.
       const outcome = evaluateParallel(workflow, { ...position, attempt }, joined.plan, joined.childAttempts, joined.completions, contextOf(checkpoint, options.now, budget));
       if (outcome.kind === 'pending') {
+        if (await lostProof(checkpoint, attempt, options)) {
+          return { kind: 'proof_lost', checkpoint };
+        }
         throw new Error('A completed group attempt has outstanding children.');
       }
       checkpoint = await decide(store, `join:${attempt}`, await routed(checkpoint, attempt, outcome.decision, options), options);
@@ -295,6 +316,9 @@ async function replayJoin(store: WorkflowCheckpointStore, start: WorkflowCheckpo
   const position = { ...positionOf(checkpoint), attempt: groupAttempt };
   const outcome = evaluateParallel(workflow, position, now.plan, now.childAttempts, now.completions, contextOf(checkpoint, options.now, budget));
   if (outcome.kind === 'pending') {
+    if (await lostProof(checkpoint, groupAttempt, options)) {
+      return { kind: 'proof_lost', checkpoint };
+    }
     return { kind: 'children', checkpoint, groupAttempt, children: outcome.outstanding.map((each) => ({ ...each })) };
   }
   checkpoint = await store.completeAttempt(outcome.result, {});

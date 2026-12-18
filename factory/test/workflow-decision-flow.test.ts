@@ -4372,17 +4372,34 @@ async function carriedOnce(current: Proposing, label: string): Promise<void> {
   assert.deepEqual([await settleEvents(current), await listDecisions(current.ports, job)], [['R1', 'R2'], []], label);
 }
 
-test('manual siblings whose carry-out a cut left after an in-place settlement\'s ledger write stay at their decision stop: the same answer given again, the last one or the one applied, finishes it once (one settle event per entry); changing the applied answer is refused with no byte changed', async () => {
-  for (const again of ['last', 'applied'] as const) {
+// A settlement answer through the job's runner with the head and reason given (a stale or repeated answer).
+const settleAs = (current: Proposing, request: WorkflowDecisionRequestV1, head: string | null, id: string, reason: string): Promise<unknown> =>
+  asRunner(current.dir, () => runnerOf(current).apply({ kind: 'resolve_decision', request: request.id, head, action: 'settle_findings', payload: fixOf(id), reason, actor: 'user' }));
+// The job's checkpoint, ledger, job state and event log, byte for byte.
+const jobFiles = (current: Proposing): Promise<Buffer[]> => Promise.all([checkpointBytes(current), ...['ledger.json', 'job.json', 'events.jsonl'].map((name) => readFile(join(current.core.jobs.dir('app', 'T-1'), name)))]);
+
+test('manual siblings whose carry-out a cut left after an in-place settlement\'s ledger write stay at their decision stop: the same answer given again, the last one, the one applied on its current head or its exact repeat, finishes it once (one settle event per entry); changing the applied answer, or giving it on a stale head that repeats no recorded answer, is refused with no byte changed', async () => {
+  for (const again of ['last', 'applied', 'receipt'] as const) {
     const { current, first, second } = await heldSettlements();
     // The second answer recorded, the first's settlement applied in place (its ledger and event), then the cut.
-    await recordOnly(current, second, 'settle_findings', fixOf('R2'));
-    await asRunner(current.dir, async () => settleMember(current.ports, await jobNow(current), await headOf(current, first)));
-    assert.deepEqual([(await jobNow(current)).error?.code, await settleEvents(current)], [DECISION_REQUESTED, ['R1']], again);
-    const bytes = await checkpointBytes(current);
+    const other = await recordOnly(current, second, 'settle_findings', fixOf('R2'));
+    const applied = await headOf(current, first);
+    await asRunner(current.dir, async () => settleMember(current.ports, await jobNow(current), applied));
+    assert.deepEqual([(await jobNow(current)).error?.code, await settleEvents(current), applied.prior_head, applied.reason], [DECISION_REQUESTED, ['R1'], null, 'By hand.'], again);
+    const bytes = await jobFiles(current);
     await assert.rejects(answerThroughRunner(current, first, 'rerun', null), (error: unknown) => error instanceof FactoryError && error.code === 'invalid_state' && error.message.startsWith('This request\'s answer is already applied'));
-    assert.deepEqual(await checkpointBytes(current), bytes, again);
-    await (again === 'last' ? answerThroughRunner(current, second, 'settle_findings', fixOf('R2')) : answerThroughRunner(current, first, 'settle_findings', fixOf('R1')));
+    assert.deepEqual(await jobFiles(current), bytes, again);
+    // The applied answer on a head that is not the request's (the other request's) or on its recorded prior head with another reason: no receipt of it.
+    for (const [head, reason] of [[other.id, 'By hand.'], [null, 'Another reason.']] as const) {
+      await assert.rejects(settleAs(current, first, head, 'R1', reason), refusedWith('decision_head_conflict', 'The decision request was answered meanwhile; list it again and answer its current head.'));
+      assert.deepEqual(await jobFiles(current), bytes, `${again}: ${head} ${reason}`);
+    }
+    if (again === 'receipt') {
+      const result = await settleAs(current, first, null, 'R1', 'By hand.') as { resolution_id: string };
+      assert.equal(result.resolution_id, applied.id);
+    } else {
+      await (again === 'last' ? answerThroughRunner(current, second, 'settle_findings', fixOf('R2')) : answerThroughRunner(current, first, 'settle_findings', fixOf('R1')));
+    }
     await carriedOnce(current, again);
   }
 });

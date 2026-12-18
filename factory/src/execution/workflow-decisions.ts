@@ -77,12 +77,12 @@ import type { ReviewResult } from '../review-results.js';
 import { e2eAttemptOf } from '../workflow-e2e-baseline.js';
 import { retryOffered } from './e2e-baseline.js';
 import { checkpointStore, RECOVERY_INVALID, validateRecovery, type WorkflowPorts } from './workflow-dispatch-recovery.js';
-import { carrySiblings, continueWith, planSiblings } from './workflow-decision-continue.js';
+import { appliedHead, carrySiblings, continueWith, planSiblings } from './workflow-decision-continue.js';
 import { journalOf } from './continuation-journal.js';
 import { HOOK_FAILED, HOOK_FAILED_MESSAGE } from '../workflow-hook-checkpoint.js';
 import { hookReceiptProved, isHookRequest, refuseAtHookStop, replayHookAbort, restartExempt } from './workflow-hook-holds.js';
 import { requestProved, settleTriageAnswer, TRIAGE_HANDLERS, type TriageContinuations } from './workflow-last-review-triage.js';
-import { checkAnswer, checkContinuation, offerFollowUp, protectedStop, unapplied } from './workflow-confirmation.js';
+import { checkAnswer, checkContinuation, offerFollowUp, protectedStop } from './workflow-confirmation.js';
 
 // The stop's code is shared with the classic side (src/stops.ts).
 export { DECISION_REQUESTED };
@@ -601,20 +601,13 @@ export async function resolveDecision(ports: WorkflowPorts, continuations: Decis
   // Every check of the continuation runs before anything is recorded: a refused answer leaves the
   // request open and the job at its decision stop.
   await recheck(ports, job, snapshot.digest, workflow, entry.request, answer.action);
-  // A head whose settlement a cut left applied in place (carrySiblings): the same action and payload
-  // given again finish it as that head (nothing recorded), checked only on what it has not applied;
-  // any other answer is refused, as the ledger would keep a settlement no answer stands for.
-  const head = entry.resolutions.find((each) => each.id === entry.head);
-  const left = head === undefined ? payload : unapplied(await readLedger(ports, job), head);
-  const applied = head !== undefined && canonicalSha256(left) !== canonicalSha256(head.payload) ? head : undefined;
-  if (applied !== undefined && (answer.action !== applied.action || canonicalSha256(payload) !== canonicalSha256(applied.payload))) {
-    throw refused('This request\'s answer is already applied in the ledger by a carry-out that was cut off: give the same answer again to finish it.');
-  }
-  await checkContinuation(ports, job, offer.handler, applied === undefined ? payload : left);
+  // A head whose settlement a cut left applied in place, finished only by its own answer on the current head or its exact repeat (appliedHead).
+  const { applied, left } = await appliedHead(ports, job, store, entry, answerInput, payload);
+  await checkContinuation(ports, job, offer.handler, left);
   // The last review's triage: its settlement (the route the evaluator takes, the Fix's size, a dismissal the user's) checked before anything is recorded.
   const triage = TRIAGE_HANDLERS.includes(offer.handler) ? await settleTriageAnswer(ports, job, workflow, checkpoint, entry.request, offer.handler, payload, answer.actor, budgetOf(snapshot)) : undefined;
   // Its sibling requests' answers (src/execution/workflow-decision-continue.ts's header), checked too.
-  const plan = await planSiblings(ports, job, snapshot.digest, workflow, checkpoint, entry, offer.handler, applied === undefined ? payload : left);
+  const plan = await planSiblings(ports, job, snapshot.digest, workflow, checkpoint, entry, offer.handler, left);
   // Past the frozen budget, nothing of the answer recorded: the budget stop is published instead.
   await refuseWorkPastBudget(ports, job, snapshot, checkpoint, offer.handler);
   const { resolution } = applied !== undefined ? { resolution: applied } : await store.resolveDecisionRequest(answerInput, arbiter?.alongside);

@@ -238,6 +238,9 @@ export function entryCoherent(key: string, entry: DecisionRequestEntry, run: { w
 }
 
 const requestConflict = (): FactoryError => new FactoryError('checkpoint_conflict', 'The checkpoint has changed.');
+// An answer on a head that is no longer the request's (resolveRequest's, and the runner's check of a
+// settlement a cut left applied: src/execution/workflow-decision-continue.ts's appliedHead).
+export const headConflict = (): FactoryError => new FactoryError('decision_head_conflict', 'The decision request was answered meanwhile; list it again and answer its current head.');
 
 // The request staged in the checkpoint's requests (its ID derived again): true when added, false when
 // the same request is there already (a stop published again, whatever its requested_at; the first
@@ -297,7 +300,7 @@ export function resolveRequest(requests: DecisionRequests, input: ResolutionInpu
     return { resolution: repeat, receipt: true };
   }
   if (input.priorHead !== entry.head) {
-    throw new FactoryError('decision_head_conflict', 'The decision request was answered meanwhile; list it again and answer its current head.');
+    throw headConflict();
   }
   const historyOnly = entry.consumed !== null;
   const fields: Omit<WorkflowDecisionResolutionV2, 'id'> = {

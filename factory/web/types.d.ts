@@ -26,7 +26,7 @@ type OnLimitRule = 'resume-then-queue' | 'resume-only' | 'wait';
 type HandoffMode = 'checkout' | 'off';
 
 // What a paused job stopped in: src/jobs.ts PAUSE_STEPS.
-type PauseStep = 'turn' | 'review' | 'gate' | 'simplify';
+type PauseStep = 'turn' | 'review' | 'gate' | 'simplify' | 'mr_text' | 'mr_rebase' | 'move_rebase';
 
 // A stop's kind and group: src/stops.ts StopKind and StopGroup.
 type StopKind = 'decision' | 'error';

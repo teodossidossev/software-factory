@@ -653,7 +653,7 @@ export class TurnsPart {
     }
     // A parked job has no session to queue a message in: Resume carries it.
     if (job.state === 'waiting_limit') {
-      throw new FactoryError('invalid_state', `The job waits for the usage limit to reset. Resume the job with a message: sf resume ${job.workspace} ${job.ticket} [message]`);
+      throw new FactoryError('invalid_state', `The job waits for the usage limit to reset. Resume the job with sf resume ${job.workspace} ${job.ticket}.`);
     }
     if (!statesWith('sayable').includes(job.state)) {
       throw new FactoryError('invalid_state', `sf say needs working, awaiting_review, needs_human, ready_for_human_review or handed_over; the job is ${job.state}.`);

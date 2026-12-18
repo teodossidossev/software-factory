@@ -119,7 +119,7 @@ async function world(name: string, extra: Partial<Job> = {}, forge: Partial<Conf
   let mr: MrPart | undefined;
   const handover = new HandoverPart(core, core, core, { get mr() { return mr!; }, status: { lastFiles: async () => [] } });
   mr = new MrPart(core, core, core, core, core, core, core, {
-    control: { request: async () => unused() }, handover, reviews: { startReview: async () => undefined, unaccepted: async () => [] },
+    control: { request: async () => unused(), park: async () => unused() }, handover, reviews: { startReview: async () => undefined, unaccepted: async () => [] },
     start: { syncTask: async (_workspace, job) => job }, status: { lastFiles: async () => [] }, turns: { fix: async () => unused(), publish: async () => unused(), session: unused },
   });
   const job = baseJob({ base_commit: target, target_commit: target, worktree, prepared_commit: prepared, ...extra });

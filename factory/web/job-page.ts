@@ -152,13 +152,9 @@ const preparationKnown = (job: JobRow): boolean => job.state === 'preparing_mr' 
 // Why an action is unavailable for the job, or '' when the page lets it through. Guidance only:
 // the factory's own guards decide, and their refusal is shown as it comes.
 function availability(action: string, job: JobRow | null): string {
-  if (job === null) {
-    return 'the job is loading.';
-  }
+  if (job === null) return 'the job is loading.';
   // Review the MR and push only opens the Merge request screen.
-  if (action === 'review-mr') {
-    return mrAvailable() ? '' : 'no MR text yet: written at Clean.';
-  }
+  if (action === 'review-mr') return mrAvailable() ? '' : 'no MR text yet: written at Clean.';
   if (state.pending.has(pendingId(action, keyOf(job)))) {
     // An action without a PENDING_REASONS entry gets the fallback, so it stays off too.
     return PENDING_REASONS[action] ?? 'its request is out; waiting for its outcome.';
@@ -316,7 +312,10 @@ function describeOutcome(action: string, result: unknown): Outcome {
       : { level: 'warn', text: `Not paused: the step had ended as the job stopped; the job is ${data.state}.` };
   }
   if (action === 'resume') {
-    const changed = data.task_changed === true ? ' The changed Task file went with it.' : '';
+    // A parked MR preparation runs its cut step again on the previous Task copy; the reply is the job as that step left it.
+    const mrStep = ({ mr_text: 'the MR text turn', mr_rebase: 'the rebase of MR preparation', move_rebase: 'the move onto the base' } as Record<string, string>)[String(data.step)];
+    const changed = data.task_changed !== true ? '' : mrStep !== undefined ? ' The Task file changed while the job was parked; MR preparation uses the previous copy.' : ' The changed Task file went with it.';
+    if (mrStep !== undefined) return data.state === 'working' ? { level: 'ok', text: `Resumed: ${mrStep} went on, and the Implementer works on the Fix saved for it.${changed}` } : ['preparing_mr', 'awaiting_review', 'ready_for_human_review', 'handed_over'].includes(String(data.state)) ? { level: 'ok', text: `Resumed: ${mrStep} runs again.${changed}` } : { level: 'warn', text: `Resumed, but ${mrStep} stopped again; the job is ${data.state}.${changed}` };
     return data.step === 'turn' || data.state === 'working'
       ? { level: 'ok', text: `Resumed: the Implementer goes on with iteration ${Number(data.iteration) + 1}.${changed}` }
       : { level: 'ok', text: `Resumed: ${data.step ? `the ${data.step} of iteration ${data.iteration} runs again` : `the job awaits review of iteration ${data.iteration}`}.${changed}` };

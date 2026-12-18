@@ -91,8 +91,9 @@ export type EventRecord = { ts: string; iteration: number; continuation?: string
   // The images of the job, resolved and copied at Start, Restart or a Resume that found them
   // changed: name, type, size and sha256 of each, never their bytes.
   | { type: 'attachments'; images: Array<{ name: string; type: string; bytes: number; sha256: string }> }
-  // The Task file changed while the job was paused: the sha256 the job had, and the new one.
-  | { type: 'task_changed'; from: string | null; to: string }
+  // The Task file changed while the job was paused: the sha256 the job had, and the new one; applied false: a
+  // parked MR preparation's Resume, which goes on with the previous copy (absent: the new one is in use).
+  | { type: 'task_changed'; from: string | null; to: string; applied?: false }
   // An Implementer turn ended at the turn limit while making progress and the factory sent a continuation: its
   // number in the chain, the chain's allowance, the turn's maxTurns, the worktree's changed paths and tool calls.
   | { type: 'turn_limit_continued'; continued: number; allowed: number; max_turns: number; changed_paths: number; tool_calls: number }

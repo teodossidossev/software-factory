@@ -1342,6 +1342,43 @@ test('usage limit (SF-072): resume-only resumes and holds the queue by hand; wai
   }
 });
 
+test('usage limit: a parked classic MR preparation is resumed by the timer under resume-then-queue and resume-only, back to preparing_mr, and only marked under wait', TIMEOUT, async () => {
+  const w = await world('queue-limit-mr');
+  const clock = { now: T0 };
+  const { queue, notes } = limitQueue(w, clock);
+  const mrParked = (ticket: string, at: string, resetsAt: string, step: 'mr_text' | 'mr_rebase' | 'move_rebase'): Job => {
+    const job = parked('app', ticket, at, resetsAt);
+    return { ...job, paused: { from: 'preparing_mr', step, at, mr: { target_ref: 'origin/main' } } };
+  };
+  try {
+    // resume-then-queue (the default): resumed into preparing_mr, the queue not held.
+    await w.jobs.write(mrParked('M-1', iso(T0 - 1000), iso(T0 + 1000), 'mr_text'));
+    clock.now = T0 + 1000;
+    await queue.schedule();
+    await queue.idle();
+    assert.deepEqual([w.execution.resets, (await w.jobs.read('app', 'M-1'))!.state, (await w.store.read()).held], [['app/M-1 resume'], 'preparing_mr', false]);
+    // resume-only: resumed too, the queue held by hand.
+    await queue.rule('resume-only');
+    await w.jobs.write(mrParked('M-2', iso(T0 + 1500), iso(T0 + 2000), 'mr_rebase'));
+    clock.now = T0 + 2000;
+    await queue.schedule();
+    await queue.idle();
+    assert.deepEqual([w.execution.resets.at(-1), (await w.jobs.read('app', 'M-2'))!.state, (await w.store.read()).hold_reason], ['app/M-2 resume', 'preparing_mr', LIMIT_RESET_HOLD_REASON]);
+    // wait: marked, still parked, the queue held by hand.
+    await queue.rule('wait');
+    await queue.release();
+    await w.jobs.write(mrParked('M-3', iso(T0 + 2500), iso(T0 + 3000), 'move_rebase'));
+    clock.now = T0 + 3000;
+    await queue.schedule();
+    await queue.idle();
+    const waiting = (await w.jobs.read('app', 'M-3'))!;
+    assert.deepEqual([w.execution.resets.at(-1), waiting.state, waiting.limit?.reset_seen, waiting.paused?.from, (await w.store.read()).held], ['app/M-3 wait', 'waiting_limit', true, 'preparing_mr', true]);
+    assert.deepEqual(notes, ['Usage limit reset: 1 job resumed', 'Usage limit reset: 1 job resumed', 'Usage limit reset: 1 job waits for you']);
+  } finally {
+    queue.close();
+  }
+});
+
 test('usage limit (SF-072): a job aborted, reset or resumed by hand before its reset is skipped; a timed resume that fails leaves the job in needs_human', TIMEOUT, async () => {
   const w = await world('queue-limit-skip');
   const clock = { now: T0 };

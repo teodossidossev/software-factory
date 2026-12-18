@@ -1,7 +1,8 @@
 // What MrPart (src/execution/mr-steps.ts) calls of each other part, by just those methods; MrPeers
 // there groups them.
 import type { DecisionNote } from '../decision-records.js';
-import type { FileChange, Handover, Job, JobState } from '../jobs.js';
+import type { FileChange, Handover, Job, JobState, PauseStep } from '../jobs.js';
+import type { UsageLimit } from '../usage-limit.js';
 import type { Patch } from '../patch.js';
 import type { Workspace } from '../registry.js';
 import type { ReviewItem } from '../review.js';
@@ -13,6 +14,9 @@ import type { FixOptions, Live } from './shared.js';
 
 export interface MrControl {
   request(workspaceName: string, ticket: string, request: Exclude<RunnerRequest, { kind: 'turn' }>): Promise<unknown>;
+  // The park of a classic MR preparation's cut turn on a usage limit (src/execution/mr-limit.ts): ControlPart.park with the
+  // settlement's time (at) and record (result) when it gave them, and the replay inputs (mr).
+  park(job: Job, step: PauseStep, limit: UsageLimit, options?: { at?: string; result?: string; mr?: NonNullable<Job['paused']>['mr'] }): Promise<void>;
 }
 
 export interface MrHandover {

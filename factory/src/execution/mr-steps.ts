@@ -48,6 +48,7 @@ import { commitEffect, type DeliveryAttempt, openAttempt, type PushApproval, typ
 import { checkLandingFence, landingStore } from './auto-land.js';
 import { checkLandingHead, checkRecoveryPush } from './auto-land-hooks.js';
 import { editedText, HUMAN_STOP, MrTextStep, type MrTurn } from './mr-text-step.js';
+import { MrLimit } from './mr-limit.js';
 import { atHeldStep, GO_ON_MESSAGE, heldError, heldPreparation, heldRoundGoOn } from './agent-holds.js';
 import { admitGuardedRetry, atGuardedStop, guardedRetry } from './workflow-guarded-retry.js';
 import { type CleanDeps, type CleanOutcome, checkPushApproval, checkPushGuard, guardTermsOf, isGuardError, type PrepareMrOptions, prepareWorkflowClean, pushTerms, retryAccepted, retryReady } from './mr-guards.js';
@@ -105,7 +106,7 @@ export class MrPart {
   // MR preparation's MR text step (src/execution/mr-text-step.ts): its turn, its draft, its attempts.
   readonly #mrText: MrTextStep;
   // The paired screenshots after the last review (src/execution/workflow-visual.ts).
-  readonly #visual: VisualStep;
+  readonly #visual: VisualStep; readonly #limit: MrLimit; // the usage limit's park and replay of a classic MR preparation (src/execution/mr-limit.ts)
 
   constructor(store: JobStorePort, locks: LockPort, sessions: LivePort, runner: RunnerPort, notice: NoticePort, settings: SettingsPort, stop: StopPort, peers: MrPeers) {
     this.#store = store;
@@ -122,6 +123,7 @@ export class MrPart {
     this.#mrText = new MrTextStep({ store, sessions, settings, session: (job, workspace) => this.#peers.turns.session(job, workspace), admit: (job) => admittedLaunch({ store, locks, settings }, job, 'mr_text') });
     this.#screens = new DashboardScreenshotsStep({ store, locks, sessions, runner, settings, stop });
     this.#visual = new VisualStep({ store, locks, sessions, runner, settings, stop }, peers.visual);
+    this.#limit = new MrLimit({ store, locks, sessions, settings, stop, mrText: this.#mrText, control: () => this.#peers.control, session: (job, at) => this.#peers.turns.session(job, at), ready: (job, cwd, at, text) => this.#ready(job, cwd, at, text), moved: (job, at, cwd) => this.#moved(job, at, cwd) });
   }
 
   // The end of a turn of MR preparation (mark_clean). After the MR text turn: validate the text,
@@ -144,6 +146,8 @@ export class MrPart {
         return;
       }
       // Each stop before the draft's validation settles its send first. A guarded launch's hold settles as a human stop (no failure counted) with its own pair; a stale one publishes nothing.
+      // A classic job's usage limit parks it first (mr-limit.ts).
+      if (await this.#limit.writerIdle(job, live, outcome)) return;
       if (!outcome.ok) {
         const held = outcome.hold === undefined ? undefined : await heldError({ store: this.#store, locks: this.#locks, settings: this.#settings }, job, outcome.hold);
         await this.#mrText.settle(job, outcome.hold === undefined ? { status: 'fail', reason: 'provider failed' } : HUMAN_STOP);
@@ -185,9 +189,7 @@ export class MrPart {
       const product = (used.product = (await this.#settings.resolve(job.workspace).catch(() => live.workspace)).product) === true; // as the registry holds it now
       // The draft, settled: invalid, sent back to the turn for new text, refused by the guard, or the text to commit.
       const draft = await this.#mrText.validate(job, live, terms, product);
-      if (draft.kind === 'rewrite') {
-        return;
-      }
+      if (draft.kind === 'rewrite') return;
       if (draft.kind !== 'valid') { // a workflow run's finished drafts settled first (settledBeforeStop): past the cap its budget stop is the stop
         await ((await settledBeforeStop(this.#workflowPorts(), job)) ? undefined : needsHuman(draft.kind === 'invalid' ? draft.code : 'guard_hit', draft.message));
         return;
@@ -234,9 +236,7 @@ export class MrPart {
       if (userText !== undefined) {
         await this.#store.jobs.writeMrFactoryText(job.workspace, job.ticket, factoryText);
         // The user's text as committed, with its ### Checks.
-        if (usersOwn && userText !== saved) {
-          await this.#store.jobs.writeMrText(job.workspace, job.ticket, userText);
-        }
+        if (usersOwn && userText !== saved) await this.#store.jobs.writeMrText(job.workspace, job.ticket, userText);
         await this.#store.jobs.appendEvent(job.workspace, job.ticket, { ts: now(), iteration: job.iteration, type: 'mr_edited', action: 'factory_new' });
       } else {
         await this.#store.jobs.writeMrText(job.workspace, job.ticket, factoryText);
@@ -245,7 +245,7 @@ export class MrPart {
       if (prepared.kind === 'conflict') {
         // The job stays preparing_mr while the Implementer resolves the conflicts.
         const targetRef = live.mr?.targetRef ?? job.base;
-        live.mr = { targetRef, conflicts: prepared.files };
+        live.mr = { targetRef, conflicts: prepared.files, origin: 'mr' };
         // From here a stop may leave a resolution no reviewer saw: no Retry.
         current = { ...job, mr_conflict_turn: true };
         await this.#store.jobs.write(current);
@@ -275,7 +275,10 @@ export class MrPart {
     const files = live.mr?.conflicts ?? (await unmergedPaths(cwd));
     const targetRef = live.mr?.targetRef ?? job.base;
     const targetCommit = job.target_commit!;
+    const origin = live.mr?.origin;
     live.mr = { targetRef };
+    // A classic job's usage limit: the rebase aborted, the job parked (mr-limit.ts).
+    if (await this.#limit.conflictIdle(job, live, outcome, origin, targetRef)) return;
     if (!outcome.ok) {
       await this.#locks.gitLocked(job.workspace, () => abortRebase(cwd));
       const message = `The rebase had conflicts in ${files.join(', ')}; the conflict turn failed (${outcome.code}: ${outcome.message}). The rebase was aborted.`;
@@ -400,9 +403,7 @@ export class MrPart {
       if (atGuardedStop(job)) return guardedRetry({ ...this.#workflowPorts(), replay: (next, check) => this.replayPreparation(next, undefined, check), visual: (next) => this.replayVisual(next), handover: (held) => this.#handOverAgain(held) }, job, async () => this.prepareMr(job, await retryAccepted(this.#store.jobs, job), { retry: true }));
       this.checkRetryMr(job);
       const accepted = await retryReady(this.#store.jobs, job);
-      if (job.error!.code === 'last_review_failed') {
-        await removeLastReview(this.#store.jobs, job);
-      }
+      if (job.error!.code === 'last_review_failed') await removeLastReview(this.#store.jobs, job);
       const pin = await e2eRetryPin(this.#workflowPorts(), job); // an opted-in e2e Retry stays on the stored target: only a new Clean repins
       try {
         return await this.prepareMr(job, accepted, { retry: true, ...(pin !== undefined ? { pinned: pin } : {}) });
@@ -462,9 +463,7 @@ export class MrPart {
       this.checkMove(job);
       const workspace = await this.#settings.resolve(workspaceName);
       const buildsOn = job.builds_on!;
-      if (!(await ticketMerged(this.#store.jobs, { workspace: workspaceName, ticket: buildsOn }, workspace.workCheckout))) {
-        throw notMerged(job.ticket, buildsOn);
-      }
+      if (!(await ticketMerged(this.#store.jobs, { workspace: workspaceName, ticket: buildsOn }, workspace.workCheckout))) throw notMerged(job.ticket, buildsOn);
       // stored: the job before the take back; the checkout holds a handed-over part's branch until then.
       const stored = job;
       const handedOver = stored.state === 'handed_over';
@@ -495,22 +494,10 @@ export class MrPart {
           current = { ...current, mr_conflict_turn: true };
           await this.#store.jobs.write(current);
           const session = this.#peers.turns.session(current, workspace);
-          this.#sessions.live.get(`${workspaceName}/${ticket}`)!.mr = { targetRef: target.ref, conflicts: moved.files };
+          this.#sessions.live.get(`${workspaceName}/${ticket}`)!.mr = { targetRef: target.ref, conflicts: moved.files, origin: 'move' };
           session.send(conflictPrompt({ ticket, targetRef: target.ref, targetCommit: target.commit, files: moved.files }), DENIED_TOOLS);
         } else {
-          current = { ...current, base_commit: target.commit };
-          await this.#store.jobs.write(current);
-          // The MR text the prepared commit carries, as the job store keeps it.
-          const mrText = (await this.#store.jobs.readMrText(workspaceName, ticket)) ?? '';
-          const command = workspace.testCommand;
-          if (await this.#stagedChecksFix(current)) {
-            current = await this.#store.job(workspaceName, ticket);
-          } else if (command !== undefined) {
-            this.#tests.start(current, workspace, command, { attempts: current.mr_attempts, passed: (next, at) => this.#ready(next, cwd, at, mrText), classic: true });
-          } else {
-            await this.#ready(current, cwd, workspace, mrText);
-            current = await this.#store.job(workspaceName, ticket);
-          }
+          current = await this.#moved(current, workspace, cwd);
         }
       } catch (error) {
         let failure: { code: string; message: string };
@@ -521,9 +508,7 @@ export class MrPart {
           failure = { code: 'mr_failed', message: `Moving ${ticket} onto ${job.base} failed inside the factory: ${(error as Error).message}`.slice(0, 1000) };
         }
         const latest = await this.#store.jobs.read(workspaceName, ticket);
-        if (latest === undefined || latest.state !== 'preparing_mr' || latest.created_at !== job.created_at) {
-          throw error;
-        }
+        if (latest === undefined || latest.state !== 'preparing_mr' || latest.created_at !== job.created_at) throw error;
         // No conflict turn ran (sending it is the last step): a rebase left in progress is aborted,
         // so the branch holds the part's commit as it was, and Retry runs MR preparation again.
         await this.#locks.gitLocked(workspaceName, () => abortRebase(cwd)).catch((abortError: unknown) => console.error(abortError));
@@ -532,6 +517,23 @@ export class MrPart {
       }
       return { state: current.state, iteration: current.iteration, branch: current.branch };
     });
+  }
+
+  // The move's end after its clean rebase (moveInRunner, and a parked move's replay): base_commit is the target; a staged Fix, else the
+  // test step on the moved worktree, then the ready step with the MR text the prepared commit carries (as the job store keeps it). The job then.
+  async #moved(job: Job, workspace: Workspace, cwd: string): Promise<Job> {
+    const current = { ...job, base_commit: job.target_commit };
+    await this.#store.jobs.write(current);
+    const mrText = (await this.#store.jobs.readMrText(job.workspace, job.ticket)) ?? '';
+    if (await this.#stagedChecksFix(current)) return this.#store.job(job.workspace, job.ticket);
+    if (workspace.testCommand === undefined) return this.#ready(current, cwd, workspace, mrText).then(() => this.#store.job(job.workspace, job.ticket));
+    this.#tests.start(current, workspace, workspace.testCommand, { attempts: current.mr_attempts, passed: (next, at) => this.#ready(next, cwd, at, mrText), classic: true });
+    return current;
+  }
+
+  // The Resume of a classic MR preparation parked on a usage limit, back in preparing_mr: its cut step replayed (mr-limit.ts). Only under the lock, in the runner.
+  replayParkedMr(job: Job, pause: NonNullable<Job['paused']>): Promise<Job> {
+    return this.#limit.replay(job, pause);
   }
 
   // The work of mark_clean, also run for a clean verdict of the review. Only under the lock. With beforeGuard (an Accept over a
@@ -618,9 +620,7 @@ export class MrPart {
   async replayPreparation(job: Job, captureSince?: string, retried?: 'tests' | 'e2e'): Promise<void> {
     const workspace = await this.#settings.resolve(job.workspace);
     const turn: MrTurn = { targetRef: targetBranch(job), targetCommit: job.target_commit!, attempt: job.mr_attempts, previousError: undefined };
-    if (await this.#stagedChecksFix(job)) {
-      return;
-    }
+    if (await this.#stagedChecksFix(job)) return;
     const reuse = captureSince === undefined || (await capturedSince(this.#store.jobs, job, workspace, captureSince));
     await continueCommandChecks(this.#tests, this.#e2e, job, workspace, workspace, {
       attempts: job.mr_attempts, passed: (current, at) => this.#screens.continue(current, at, reuse, (shown, from) => launchOrStop({ store: this.#store, locks: this.#locks, settings: this.#settings }, shown, 'mr_text', () => this.#mrText.launch(shown, from, turn))), ...(retried !== undefined ? { retried } : {}), admit: (shown, handler) => admittedLaunch({ store: this.#store, locks: this.#locks, settings: this.#settings }, shown, handler),
@@ -774,9 +774,7 @@ export class MrPart {
   async #checkBuildsOnMerged(job: Job, checkout: string): Promise<void> {
     const buildsOn = job.builds_on;
     const refusal = buildsOn === null ? undefined : !(await ticketMerged(this.#store.jobs, { workspace: job.workspace, ticket: buildsOn }, checkout)) ? notMerged(job.ticket, buildsOn) : sitsOnPart(job) ? notMoved(job.ticket, buildsOn, job.base) : undefined;
-    if (refusal !== undefined) {
-      throw refusal;
-    }
+    if (refusal !== undefined) throw refusal;
   }
 
   // The push of approve. With open (sf mr create from ready_for_human_review), the merge request
@@ -1050,9 +1048,7 @@ export class MrPart {
   // that quotes the text says only which field fails.
   async #shownProblems(job: Job, message: MrContent): Promise<MrView['problems']> {
     const problems = mrProblems(job.ticket, message, job.branch, job.base);
-    if (problems.length === 0) {
-      return problems;
-    }
+    if (problems.length === 0) return problems;
     let terms: GuardTerm[] | undefined;
     try {
       terms = await pushTerms(this.#settings, await this.#settings.resolve(job.workspace));
@@ -1223,9 +1219,7 @@ export class MrPart {
       }
       // Applied: the message, then the rename.
       const next: Job = { ...job, prepared_commit: rewrite ? await rewriteMessage(worktree!, message) : prepared, base };
-      if (!renaming) {
-        return next;
-      }
+      if (!renaming) return next;
       const args = ['branch', '-m', job.branch, branch];
       const renamed = await runGit(checkout, args);
       if (renamed.code !== 0) {
@@ -1287,9 +1281,7 @@ export class MrPart {
     if (base === branch || !(await validBranchName(checkout, base))) {
       throw new FactoryError('base_unrelated', `"${base}" cannot be the base of ${branch}.`);
     }
-    if (job.target_commit === null) {
-      throw unrelated;
-    }
+    if (job.target_commit === null) throw unrelated;
     // A push that failed may still have reached origin (the connection dropped after the remote took
     // the branch): the branch on origin means pushed, whatever the job's state says. An origin that
     // cannot be asked refuses too (branch_locked, "Could not check origin for <branch>: …").
@@ -1301,9 +1293,7 @@ export class MrPart {
     if (fetched.code !== 0) {
       throw new FactoryError('base_unrelated', /couldn't find remote ref/i.test(fetched.stderr) ? `The base ${base} does not exist on origin.` : `${gitFailure(args, fetched)}.`);
     }
-    if ((await runGit(checkout, ['merge-base', '--is-ancestor', job.target_commit, 'FETCH_HEAD'])).code !== 0) {
-      throw unrelated;
-    }
+    if ((await runGit(checkout, ['merge-base', '--is-ancestor', job.target_commit, 'FETCH_HEAD'])).code !== 0) throw unrelated;
   }
 
   // Before a push: the MR text is valid and is the message of the commit the push would

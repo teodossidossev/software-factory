@@ -70,6 +70,8 @@ export const ERROR_STATUS: Readonly<Record<string, number>> = {
   quick_fix_unavailable: 409,
   // A confirmation of paired screenshots that are not the job's current ones with differences (src/execution/visual-confirm.ts).
   screenshots_unconfirmable: 409,
+  // A decision batch's answer whose proposals changed, or whose selector the job's run no longer holds.
+  decision_batch_stale: 409,
   invalid_content: 400, invalid_ticket: 400, invalid_name: 400, workspace_invalid: 400,
   // The agent roles' skills (src/skill-roles.ts): no such role, or a skill that is not installed.
   unknown_role: 400, skill_not_installed: 400,

@@ -52,8 +52,7 @@
 // cut-off gate is completed where it stands. Any other cursor that is not at the step that ended
 // stops the job (workflow_recovery_invalid).
 import { dashboardEligiblePaths } from '../dashboard-screenshots.js';
-import { PROVIDERS } from '../workflow-checkpoint-schema.js';
-import { resolveWorkflowEffort, resolveWorkflowSession } from '../workflow-agent.js';
+import { resolveAgent } from './workflow-agent-session.js';
 import { FactoryError } from '../errors.js';
 import { claudeReviews, type Job } from '../jobs.js';
 import type { Workspace } from '../registry.js';
@@ -62,6 +61,7 @@ import { positionOf, type WorkflowCheckpointStore } from '../workflow-checkpoint
 import type { JoinRecord, WorkflowCheckpointV1 } from '../workflow-checkpoint-schema.js';
 import { type BaselineGiven, completionBaseline, routedDecision } from '../workflow-e2e-baseline.js';
 import { beginAdmitted, budgetIn, budgetOf, stepUsage } from './workflow-budget.js';
+import { pendingRequests } from '../workflow-decision-records.js';
 import { hookStopOf } from '../workflow-hook-checkpoint.js';
 import { type Completion, completeHooked, completion, discoverResult, rerunRound, roundReviewers, type Settled } from './workflow-dispatch-hooks.js';
 import { guardedHold } from './workflow-guarded-decisions.js';
@@ -69,7 +69,6 @@ import { publishHookStop } from './workflow-hook-holds.js';
 import { evaluateSequential, type WorkflowDecision, type WorkflowResult } from '../workflow-evaluator.js';
 import { evaluateParallel, planParallel } from '../workflow-parallel.js';
 import { place } from '../workflow-graph.js';
-import { CLAUDE_EFFORTS, CODEX_EFFORTS, isGroup } from '../workflow-schema.js';
 import type { CodexEffort, ReviewEffort } from '../config.js';
 import { type ResultStatus, SKIPPED } from '../workflow-conditions.js';
 import type { EffectiveWorkflow } from '../workflow.js';
@@ -118,9 +117,6 @@ export interface GateAnswer {
 // The stop of a workflow job whose workspace has no test command (ADR 0006: the required tests check
 // is unavailable, never met).
 const NO_TEST_COMMAND = 'The workspace has no test command, so the required tests check cannot be met on the workflow engine. Add a test_command to the workspace and run sf retry, or roll the workspace back to classic.';
-
-// The action handlers of the Implementer's turns (its session, no effort).
-const IMPLEMENTER_HANDLERS: readonly string[] = ['implement', 'fix', 'mr_text'];
 
 // The action handlers of the delivery steps whose classic outcome is authoritative (#unbound).
 const DELIVERY_HANDLERS: readonly string[] = ['commit', 'handover'];
@@ -225,7 +221,7 @@ export class WorkflowSteps {
     const unreconciled = await reconcileAtGate(this.#ports, job, checkpoint, this.#ports.locks.inFlight?.(job));
     checkpoint = (await store.load())!;
     const continuations = checkpoint.continuations ?? {};
-    if (unreconciled.length > 0 || Object.values(checkpoint.decision_requests ?? {}).some((entry) => entry.consumed === null || (!entry.continued && continuations[`decision:${entry.consumed}`]?.route !== 'classic'))) {
+    if (unreconciled.length > 0 || pendingRequests(checkpoint.decision_requests).length > 0 || Object.values(checkpoint.decision_requests ?? {}).some((entry) => entry.consumed !== null && !entry.continued && continuations[`decision:${entry.consumed}`]?.route !== 'classic')) {
       // A stock command's continuation still unreconciled, a decision held for the user, or one answered
       // and not yet carried out (its publication pending): nothing routes, nothing new starts. A check, or the MR text, that
       // ended meanwhile keeps its bound result as its child's; the join decides once it is carried out.
@@ -444,69 +440,10 @@ export class WorkflowSteps {
     return this.#stop(job, stopped, boundary, { classic: { code: 'workflow_route_unsupported', message } }).then((stoppedJob) => ({ go: false, job: stoppedJob }));
   }
 
-  // The agent step's session and effort (src/workflow-agent.ts: the step, its executor and action,
-  // the job's frozen fix_session, the sessions the checkpoint recorded oldest first; the effort from
-  // the classic base, SF_REVIEW_EFFORT or SF_CODEX_EFFORT, raised by escalate after a failed attempt
-  // of its own) as the launch applies them (override): a review session's effort; a Fix round fresh or
-  // resuming the job's session. unsupported: why a launch cannot take it (an Implementer turn's
-  // effort, a resume of another session than the job's, a fresh MR text turn, a review session that
-  // resumes); undefined for a step that is no agent's. owned: the Implementer session this run's scratch owns (null: none), whose reference alone is available; undefined: not asked.
-  #resolveAgent(job: Job, workflow: EffectiveWorkflow, checkpoint: WorkflowCheckpointV1, stepId: string, owned?: string | null): { effort: string | undefined; fresh: boolean; unsupported?: string } | undefined {
-    const node = place(workflow.flow).find((placed) => placed.node.id === stepId)?.node;
-    const executors = workflow.bindings.executors ?? {};
-    const actions = workflow.bindings.actions ?? {};
-    if (node === undefined || isGroup(node) || !Object.hasOwn(executors, node.executor) || !Object.hasOwn(actions, node.action)) {
-      return undefined;
-    }
-    const executor = executors[node.executor]!;
-    const action = actions[node.action]!;
-    const executorOf = (id: string): string => {
-      const source = place(workflow.flow).find((placed) => placed.node.id === id)?.node;
-      return source === undefined || isGroup(source) ? '' : source.executor;
-    };
-    const references = PROVIDERS.flatMap((provider) => Object.entries(checkpoint.sessions[provider] ?? {}).map(([id, saved]) => [id, saved, provider] as const))
-      .sort(([, a], [, b]) => a.attempt.localeCompare(b.attempt))
-      .map(([sourceStepId, saved, provider]) => ({ sourceStepId, executorId: executorOf(sourceStepId), reference: saved.reference, available: owned === undefined || (provider === 'claude' && saved.reference === owned) }));
-    const session = resolveWorkflowSession(node, executor, action, job.fix_session, references);
-    if (session === undefined) {
-      return undefined;
-    }
-    const { config } = this.#ports.settings;
-    const prior = Object.values(checkpoint.attempts).filter((attempt) => attempt.stepId === stepId && attempt.disposition === 'completed').length;
-    const failed = ['fail', 'findings'].includes(checkpoint.results[stepId]?.status ?? '') ? prior : 0;
-    const resolvedSession = session.kind === 'resume' ? session.reference : undefined;
-    if (IMPLEMENTER_HANDLERS.includes(action.handler)) {
-      // An Implementer turn takes no effort; it resumes the job's own session, or (a Fix) starts fresh.
-      const effort = resolveWorkflowEffort(node, executor, undefined, failed);
-      if (effort !== undefined) {
-        return { effort: undefined, fresh: false, unsupported: `the step ${stepId} sets the effort ${effort}, which an Implementer turn does not take` };
-      }
-      if (resolvedSession !== undefined && resolvedSession !== job.session_id) {
-        return { effort: undefined, fresh: false, unsupported: `the step ${stepId} resumes another session than the job's own` };
-      }
-      if (resolvedSession === undefined && action.handler === 'mr_text') {
-        return { effort: undefined, fresh: false, unsupported: `the step ${stepId} starts a fresh session, which the MR text turn does not take` };
-      }
-      return { effort: undefined, fresh: resolvedSession === undefined && action.handler === 'fix' };
-    }
-    // A review session (the review, the gate, the simplification pass, the last review) always starts
-    // fresh and takes its effort.
-    if (resolvedSession !== undefined) {
-      return { effort: undefined, fresh: true, unsupported: `the step ${stepId} resumes a session, which a review session does not take` };
-    }
-    const codex = action.handler === 'codex_gate';
-    const effort = resolveWorkflowEffort(node, executor, codex ? config.codexEffort : config.reviewEffort, failed);
-    if (effort !== undefined && !(codex ? CODEX_EFFORTS : CLAUDE_EFFORTS).some((known) => known === effort)) {
-      return { effort: undefined, fresh: true, unsupported: `the step ${stepId} sets the effort ${effort}, which its review session does not take` };
-    }
-    return { effort, fresh: true };
-  }
-
-  // The per-attempt override of an agent step's launch: the one step of this handler whose attempt runs (the cursor's, or a child of its join) as
-  // launch (the trusted destination a guarded launch takes its pinned skills and identity from), with its session and effort as the workflow resolves
-  // them (none where its launch cannot take them); undefined for a job not on the workflow engine, a pinned run, no such attempt or two of them
-  // (the launch uses its own settings).
-  async override<H extends string>(job: Job, handler: H): Promise<{ effort?: H extends 'codex_gate' ? CodexEffort : ReviewEffort; fresh?: boolean; launch: { stepId: string; attempt: string } } | undefined> {
+  // The run an agent launch's override reads: its frozen workflow, its checkpoint and the Implementer
+  // session its scratch owns (null: none); undefined for a job not on the workflow engine, a pinned run
+  // or no current checkpoint (the launch uses its own settings).
+  async #agentRun(job: Job): Promise<{ workflow: EffectiveWorkflow; checkpoint: WorkflowCheckpointV1; owned: string | null } | undefined> {
     if (job.workflow_superseded !== undefined || this.#pinPending(job) || runEngine(this.#ports.settings.engine ?? jobEngine, job) !== 'workflow') {
       return undefined;
     }
@@ -515,22 +452,37 @@ export class WorkflowSteps {
     if (recovery === undefined || checkpoint === undefined || checkpoint.superseded !== undefined) {
       return undefined;
     }
-    const workflow = recovery.snapshot.payload.workflow;
+    const owned = (await ownedImplementerSession(this.#ports.store.jobs.dir(job.workspace, job.ticket), job).catch(() => undefined)) ?? null;
+    return { workflow: recovery.snapshot.payload.workflow, checkpoint, owned };
+  }
+
+  // The per-attempt override of an agent step's launch: the one step of this handler whose attempt runs (the cursor's, or a child of its join) as
+  // launch (the trusted destination a guarded launch takes its pinned skills and identity from), with its session and effort as the workflow resolves
+  // them (src/execution/workflow-agent-session.ts; none where its launch cannot take them); undefined for a job not on the workflow engine, a pinned
+  // run, no such attempt or two of them (the launch uses its own settings).
+  async override<H extends string>(job: Job, handler: H): Promise<{ effort?: H extends 'codex_gate' ? CodexEffort : ReviewEffort; fresh?: boolean; launch: { stepId: string; attempt: string } } | undefined> {
+    const run = await this.#agentRun(job);
+    if (run === undefined) {
+      return undefined;
+    }
+    const { workflow, checkpoint } = run;
     const cursor = checkpoint.position.attempt;
     const join = cursor === null ? undefined : checkpoint.joins?.[cursor];
     const running = [cursor, ...Object.values(join?.childAttempts ?? {})].filter((attempt): attempt is string => attempt !== null && checkpoint.attempts[attempt]?.disposition === 'active');
     const matching = running.filter((attempt) => handlerOf(workflow, checkpoint.attempts[attempt]!.stepId) === handler);
     const stepId = matching.length === 1 ? checkpoint.attempts[matching[0]!]!.stepId : undefined;
-    const owned = (await ownedImplementerSession(this.#ports.store.jobs.dir(job.workspace, job.ticket), job).catch(() => undefined)) ?? null;
-    const resolved = stepId === undefined ? undefined : this.#resolveAgent(job, workflow, checkpoint, stepId, owned);
-    // #resolveAgent checked the effort against its launch's list (CODEX_EFFORTS for the gate).
+    const resolved = stepId === undefined ? undefined : resolveAgent(this.#ports.settings.config, job, workflow, checkpoint, stepId, run.owned);
+    // resolveAgent checked the effort against its launch's list (CODEX_EFFORTS for the gate).
     return resolved === undefined ? undefined : { ...(resolved.unsupported !== undefined ? {} : { ...(resolved.effort !== undefined ? { effort: resolved.effort as H extends 'codex_gate' ? CodexEffort : ReviewEffort } : {}), fresh: resolved.fresh }), launch: { stepId: stepId!, attempt: matching[0]! } };
   }
 
-  // Why an agent step's resolved session or effort is one no launch takes (#resolveAgent); undefined
-  // when its launch can apply it.
-  #agentMismatch(job: Job, workflow: EffectiveWorkflow, checkpoint: WorkflowCheckpointV1, stepId: string): string | undefined {
-    return this.#resolveAgent(job, workflow, checkpoint, stepId)?.unsupported;
+  // Whether the launch of stepId's next attempt, not begun yet (a triage selection's Fix, before its
+  // answer moves the cursor), starts fresh as override will resolve it once that attempt runs, with
+  // nothing written; undefined where override gives none (the launch's own settings decide).
+  async freshAt(job: Job, stepId: string): Promise<boolean | undefined> {
+    const run = await this.#agentRun(job);
+    const resolved = run === undefined ? undefined : resolveAgent(this.#ports.settings.config, job, run.workflow, run.checkpoint, stepId, run.owned);
+    return resolved?.unsupported === undefined ? resolved?.fresh : undefined;
   }
 
   // An attempt of the checkpoint bound to the unified result its classic step published for the
@@ -628,7 +580,7 @@ export class WorkflowSteps {
       const plan = next?.parallel === true ? planParallel(workflow, { ...positionOf(checkpoint), attempt: begun }, contextOf(checkpoint, Date.now(), await budgetIn(store))) : undefined;
       // Each agent step about to run: its session and effort as the workflow resolves them, which the
       // classic launch must be able to apply.
-      const unsupported = [decision.to, ...(plan?.childIds ?? [])].map((id) => this.#agentMismatch(current, workflow, checkpoint, id)).find((reason) => reason !== undefined);
+      const unsupported = [decision.to, ...(plan?.childIds ?? [])].map((id) => resolveAgent(this.#ports.settings.config, current, workflow, checkpoint, id)?.unsupported).find((reason) => reason !== undefined);
       if (unsupported !== undefined) {
         const stopped: Extract<WorkflowDecision, { kind: 'needs_human' }> = { source: positionOf(checkpoint), findings: [], iterationDelta: 0, kind: 'needs_human', at: decision.to, reason: { code: 'result_needs_human' } };
         const message = `The workflow's settings for this step cannot be applied by the classic launch: ${unsupported}. Change the workflow, or roll the workspace back to classic.`;

@@ -20,6 +20,9 @@ import type { Job, JobState, JobStore } from './jobs.js';
 import type { Decision } from './ledger.js';
 import { isAlive, liveOwner, staleOwner, tryLock } from './pid-lock.js';
 import { PreparationLogs } from './preparation-log.js';
+import { CHECKPOINT_FILE } from './workflow-checkpoint-schema.js';
+import { confirmationStamp, readConfirmation } from './workflow-confirmation.js';
+import type { BatchAnswer } from './workflow-decision-records.js';
 
 // What sf serve asks of a job's runner. turn: the first turn of a started job (its prompt, and the
 // image blocks that go with it), sent without a reply being awaited; the others are the
@@ -55,6 +58,9 @@ export type RunnerRequest =
   // user saw (null for none), the action, its payload and the reason (redacted when kept); actor is set
   // by sf serve, never taken from the command line.
   | { kind: 'resolve_decision'; request: string; head: string | null; action: string; payload: unknown; reason: string; actor: 'user' }
+  // The user's Yes or No to a frozen decision batch (sf decide, the dashboard's answer): its ID; actor
+  // set by sf serve, as above.
+  | { kind: 'confirm_decision_batch'; batch: string; answer: BatchAnswer; actor: 'user' }
   // sf serve's automatic landing only (src/execution/auto-land.ts), never a user's command: the
   // recovery of a pushed job whose merge check failed twice or conflicted, with the landing's id and
   // the Fix's text (src/execution/auto-land-recovery.ts).
@@ -661,10 +667,13 @@ export async function runJob(jobDir: string, work: RunnerWork, options: RunOptio
 
 // What followJobs tells besides the state changes: onPreparationEvent, once per look for a job in
 // MR preparation whose events.jsonl got a complete line of PREPARATION_EVENTS (src/preparation-log.ts)
-// of its current iteration since the last look; watch: whether fs.watch starts looks too (default:
-// true; false: the interval alone).
+// of its current iteration since the last look; onCheckpoint, once per look for a job whose
+// job.json did not change but whose confirmation view (src/workflow-confirmation.ts, read from its
+// workflow.checkpoint.json) did since the last look; watch: whether fs.watch starts looks too
+// (default: true; false: the interval alone).
 export interface FollowOptions {
   onPreparationEvent?: (workspace: string, ticket: string) => void;
+  onCheckpoint?: (workspace: string, ticket: string) => void;
   watch?: boolean;
 }
 
@@ -672,12 +681,21 @@ export interface FollowOptions {
 // look go to the listener with their previous state; for each job in MR preparation, its log is read
 // on from where the last look left it (src/preparation-log.ts: also when its job.json did not change),
 // and a run's event there goes to options.onPreparationEvent once per look; a job that left MR
-// preparation or the list loses its offset. A look follows each change under the jobs directory to
-// a job.json or an events.jsonl (fs.watch, unless options.watch is false; every state change
-// appends its line to events.jsonl after job.json is written, so the look after it sees the new
-// state), at most every 100 ms, and runs every interval regardless.
+// preparation or the list loses its offset. With options.onCheckpoint, each job's (a finished one's too)
+// confirmation view (src/workflow-confirmation.ts's readConfirmation: read again only when its job.json,
+// its checkpoint file or an evidence file the last read named changed (confirmationStamp), or
+// that read failed) is compared with the last look's, serialized: a change of it alone (job.json the
+// same) goes there, a job.json change goes to the listener only (it refreshes the job anyway), and a
+// view that cannot be read is skipped for that look and read again at the next, the job's other news
+// unaffected (a job whose view was never read compared as null, as the dashboard shows it then); an
+// evidence file's change is seen by the interval's look. A look follows each change under the
+// jobs directory to a job.json, an events.jsonl or a workflow.checkpoint.json (fs.watch, unless
+// options.watch is false; every state change appends its line to events.jsonl after job.json is
+// written, so the look after it sees the new state), at most every 100 ms, and runs every interval
+// regardless.
 export function followJobs(jobs: JobStore, listener: (job: Job, from: JobState | null) => void, intervalMs = 1_000, options: FollowOptions = {}): { close(): void } {
   const seen = new Map<string, { text: string; state: JobState }>();
+  const views = new Map<string, { stamp: string; view: string; inputs: string[] }>();
   const logs = new PreparationLogs();
   let first = true;
   let busy = false;
@@ -695,7 +713,29 @@ export function followJobs(jobs: JobStore, listener: (job: Job, from: JobState |
       }
       const text = JSON.stringify(job);
       const before = seen.get(key);
+      // A finished job's too (a correction recorded on it afterwards adds a manual follow-up). The view
+      // is read again only when job.json, its checkpoint file or an input the last read named
+      // (confirmationStamp) changed since the last look, or that read failed.
+      const kept = views.get(key);
+      const stamp = options.onCheckpoint === undefined ? undefined : await confirmationStamp(jobs.dir(job.workspace, job.ticket), kept?.inputs ?? []);
+      const fresh = kept?.stamp === stamp && before?.text === text;
+      const read = stamp === undefined || fresh ? undefined
+        : await readConfirmation(jobs, job).then(({ view, inputs }) => ({ view: JSON.stringify(view), inputs }), () => undefined);
+      const viewChanged = read !== undefined && kept !== undefined && kept.view !== read.view;
+      if (read !== undefined) {
+        // Stamped before the read, so a change during it is read again; inputs new to this read are
+        // stamped only by the next look (read again then).
+        const same = JSON.stringify(read.inputs) === JSON.stringify(kept?.inputs ?? []);
+        views.set(key, { stamp: same ? stamp! : '', view: read.view, inputs: read.inputs });
+      } else if (stamp !== undefined && !fresh) {
+        // A failed read: read again at the next look, the last view kept for the comparison (none read
+        // yet: null, the dashboard's view of it, so the first view read later is news).
+        views.set(key, { ...(kept ?? { view: JSON.stringify(null), inputs: [] }), stamp: '' });
+      }
       if (before?.text === text) {
+        if (viewChanged && !first) {
+          options.onCheckpoint!(job.workspace, job.ticket);
+        }
         continue;
       }
       seen.set(key, { text, state: job.state });
@@ -732,7 +772,7 @@ export function followJobs(jobs: JobStore, listener: (job: Job, from: JobState |
   try {
     mkdirSync(jobs.root, { recursive: true, mode: 0o700 });
     watcher = options.watch === false ? undefined : watch(jobs.root, { recursive: true }, (_event, name) => {
-      if (name === null || ['job.json', 'events.jsonl'].includes(basename(name))) {
+      if (name === null || ['job.json', 'events.jsonl', CHECKPOINT_FILE].includes(basename(name))) {
         tick();
       }
     });

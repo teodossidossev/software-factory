@@ -25,7 +25,8 @@ import type { CommandSource } from './test-command.js';
 import type { LimitProvider } from './usage-limit.js';
 import type { WorkflowContext, WorkflowDecision, WorkflowPosition, WorkflowResult } from './workflow-evaluator.js';
 import {
-  type ArbitrationRecordV1, arbitrationNoticeSchema, arbitrationRecordSchema, type DecisionRequests, entryCoherent, entrySchema, type WorkflowArbitrationNoticeV1,
+  type ArbitrationRecordV1, arbitrationNoticeSchema, arbitrationRecordSchema, batchCoherent, batchSchema, type DecisionRequests, entryCoherent, entrySchema, type WorkflowArbitrationNoticeV1,
+  type WorkflowDecisionBatchV1,
 } from './workflow-decision-records.js';
 import type { ChildAttempts, ParallelCompletion, ParallelPlan } from './workflow-parallel.js';
 import { COMMAND_KINDS, place } from './workflow-graph.js';
@@ -176,6 +177,9 @@ export interface WorkflowCheckpointV1 {
   arbitrations?: Record<string, ArbitrationRecordV1>;
   // The notice of each resolution the arbiter made, by resolution ID; absent reads as none.
   arbitration_notices?: Record<string, WorkflowArbitrationNoticeV1>;
+  // The run's frozen decision batches, by batch ID (src/workflow-decision-records.ts); absent (a
+  // checkpoint written before batches) reads as none.
+  decision_batches?: Record<string, WorkflowDecisionBatchV1>;
   // The receipts of the run's hook runs, in the order they ran, and the original result each
   // attempt's after hooks read, by attempt (src/workflow-hook-checkpoint.ts); absent reads as none.
   hook_receipts?: HookReceiptV1[];
@@ -306,6 +310,7 @@ const checkpointSchema = z.strictObject({
   continuations: z.record(z.string().regex(CONTINUATION_KEY), continuationSchema).optional(),
   arbitrations: z.record(z.string().regex(SHA256), arbitrationRecordSchema).optional(),
   arbitration_notices: z.record(z.string().regex(SHA256), arbitrationNoticeSchema).optional(),
+  decision_batches: z.record(z.string().regex(SHA256), batchSchema).optional(),
   hook_receipts: z.array(hookReceiptSchema).optional(),
   hook_results: z.record(attemptId, z.strictObject({ original: result, ref: resultRefSchema.nullable() })).optional(),
   budget_warning: budgetWarningSchema.optional(),
@@ -348,9 +353,10 @@ export function effectSettled({ receipt, proof }: EffectRecord, disposition: Att
 // derived from its intent, a receipt or present proof matching its intent, each of an attempt of
 // the intent's step and settled as that attempt's disposition requires (effectSettled); a session
 // is of an attempt of its source step; each decision request holds together and binds this run and
-// snapshot (src/workflow-decision-records.ts's entryCoherent).
+// snapshot (src/workflow-decision-records.ts's entryCoherent), and so does each decision batch (batchCoherent).
 function coherent(checkpoint: WorkflowCheckpointV1): boolean {
   return Object.entries(checkpoint.decision_requests ?? {}).every(([key, entry]) => entryCoherent(key, entry, checkpoint)) && coherentRun(checkpoint)
+    && Object.entries(checkpoint.decision_batches ?? {}).every(([key, batch]) => batchCoherent(key, batch, checkpoint))
     && Object.entries(checkpoint.continuations ?? {}).every(([key, record]) => continuationCoherent(checkpoint, key, record)) && arbitrationCoherent(checkpoint) && hooksCoherent(checkpoint)
     && (checkpoint.budget_warning === undefined || checkpoint.budget_warning.event_id === budgetEventId(checkpoint.workspace, checkpoint.ticket, checkpoint.created_at, 'budget_warning'));
 }

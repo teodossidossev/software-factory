@@ -321,32 +321,37 @@ export class ReviewsPart {
     return code;
   }
 
+  // The override's own checks before anything is written: acceptGateInRunner's, and with no effect a batched Yes's admission of an Accept or a
+  // Skip (src/execution/workflow-batch-admission.ts) on the job back at its saved stop, refused in the Accept's own words. The stop sf accept takes
+  // on, then with the Claude review on, but at the Fix round limit, its clean verdict of the last iteration and no marked path it leaves unaccepted.
+  // Returns the stop's code, the last gate.json and the paths the deciding review accepted: Claude's (whatever its verdict at the Fix round limit),
+  // or with the Claude review off the last gate.json's. prepareMr refuses the marked paths they leave (sensitive_unacknowledged).
+  async admitAccept(job: Job): Promise<{ code: string; gate: GateRecord | undefined; gateAccepted: string[]; accepted: string[] }> {
+    const code = this.checkAcceptGate(job);
+    const gate = job.iteration > 0 ? await this.#store.jobs.readGate(job.workspace, job.ticket, job.iteration) : undefined;
+    const gateAccepted = gate !== undefined && 'verdict' in gate ? gate.accepted_sensitive : [];
+    if (!claudeReviews(job)) {
+      return { code, gate, gateAccepted, accepted: gateAccepted };
+    }
+    const review = job.iteration > 0 ? await this.#store.jobs.readReview(job.workspace, job.ticket, job.iteration) : undefined;
+    if (code !== 'iteration_limit') { // items the ledger dropped (they reopened an accepted risk) never count
+      if (review === undefined || !('verdict' in review) || actedVerdict(withoutDropped(review)) !== 'clean') {
+        const what = review === undefined ? 'has none' : !('verdict' in review) ? 'failed' : review.verdict === 'fix' ? 'says fix' : 'says clean with a blocker or major item';
+        throw new FactoryError('invalid_state', `sf accept needs a clean Claude review of the last iteration (${job.iteration}); it ${what}.`);
+      }
+      const unaccepted = await this.unaccepted(job, review.accepted_sensitive);
+      if (markedGroups(unaccepted).length > 0) { // the marked paths only: a standing rule finding never refuses the Accept
+        throw new FactoryError('invalid_state', `sf accept needs a clean Claude review of the last iteration (${job.iteration}); it does not accept the ${markedGroups(unaccepted).map((group) => `${group.label} ${group.paths.join(', ')}`).join(' and the ')}.`);
+      }
+    }
+    return { code, gate, gateAccepted, accepted: review !== undefined && 'verdict' in review ? review.accepted_sensitive : [] };
+  }
+
   // The override in the runner.
   acceptGateInRunner(workspaceName: string, ticket: string): Promise<{ state: JobState; iteration: number; branch: string }> {
     return lockedJob(this.#locks, { workspace: workspaceName, ticket }, async () => {
       const job = await this.#store.job(workspaceName, ticket);
-      const code = this.checkAcceptGate(job);
-      const gate = job.iteration > 0 ? await this.#store.jobs.readGate(workspaceName, ticket, job.iteration) : undefined;
-      const gateAccepted = gate !== undefined && 'verdict' in gate ? gate.accepted_sensitive : [];
-      // The paths the deciding review accepted: Claude's (whatever its verdict at the Fix round
-      // limit), or with the Claude review off the last gate.json's. prepareMr refuses the
-      // marked paths they leave (sensitive_unacknowledged).
-      let accepted = gateAccepted;
-      if (claudeReviews(job)) {
-        const review = job.iteration > 0 ? await this.#store.jobs.readReview(workspaceName, ticket, job.iteration) : undefined;
-        // Items the ledger dropped (they reopened an accepted risk) never count.
-        if (code !== 'iteration_limit') {
-          if (review === undefined || !('verdict' in review) || actedVerdict(withoutDropped(review)) !== 'clean') {
-            const what = review === undefined ? 'has none' : !('verdict' in review) ? 'failed' : review.verdict === 'fix' ? 'says fix' : 'says clean with a blocker or major item';
-            throw new FactoryError('invalid_state', `sf accept needs a clean Claude review of the last iteration (${job.iteration}); it ${what}.`);
-          }
-          const unaccepted = await this.unaccepted(job, review.accepted_sensitive);
-          if (markedGroups(unaccepted).length > 0) { // the marked paths only: a standing rule finding never refuses the Accept
-            throw new FactoryError('invalid_state', `sf accept needs a clean Claude review of the last iteration (${job.iteration}); it does not accept the ${markedGroups(unaccepted).map((group) => `${group.label} ${group.paths.join(', ')}`).join(' and the ')}.`);
-          }
-        }
-        accepted = review !== undefined && 'verdict' in review ? review.accepted_sensitive : [];
-      }
+      const { code, gate, gateAccepted, accepted } = await this.admitAccept(job);
       if ((codesWith('tests') as string[]).includes(code)) {
         return this.#acceptTests(job, accepted, gate, TEST_CODES.includes(code) ? 'tests' : 'e2e');
       }

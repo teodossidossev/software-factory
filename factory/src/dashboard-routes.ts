@@ -10,6 +10,9 @@
 import * as z from 'zod/v4';
 import { socketCommand } from './commands.js';
 import type { DashboardActions, DashboardQueue } from './dashboard.js';
+import type { DecisionAuthority } from './execution/workflow-confirmation.js';
+import { SHA256 } from './plan-approval.js';
+import { BATCH_ANSWERS } from './workflow-decision-records.js';
 import { MAX_COMMENTS } from './last-review.js';
 import { DECISIONS } from './ledger.js';
 import { MAX_MR_TEXT_BYTES } from './mr.js';
@@ -38,10 +41,12 @@ interface RouteBase<S extends z.ZodType> {
   command?: string;
 }
 
-// A job's action: the job is looked up first (a missing one is an empty 404).
+// A job's action: the job is looked up first (a missing one is an empty 404), but for decide, whose
+// retired selector is the Execution's 409. authority: the dashboard's batch authority, given to decide
+// alone (src/dashboard-posts.ts).
 export interface JobRoute<S extends z.ZodType = z.ZodType> extends RouteBase<S> {
   kind: 'job';
-  call(actions: DashboardActions, queue: DashboardQueue | undefined, key: JobKey, body: z.infer<S>): Promise<unknown>;
+  call(actions: DashboardActions, queue: DashboardQueue | undefined, key: JobKey, body: z.infer<S>, authority?: DecisionAuthority): Promise<unknown>;
 }
 
 // A change of the run queue; none without a run queue (an empty 404).
@@ -109,6 +114,13 @@ export const POST_ROUTES = {
   'last-review-dismiss': job({
     shape: LAST_REVIEW_SHAPE, body: LAST_REVIEW_BODY, refresh: 'job',
     call: (actions, _queue, [w, t], body) => actions.dismissLastReview(w, t, body.iteration, body.ids),
+  }),
+  // sf decide on the job page's confirmation panel: the batch ID (64 lowercase hexadecimal digits)
+  // and the literal answer, as the CLI checks them; a selector the job's run no longer holds, or
+  // proposals that changed, is decision_batch_stale (409).
+  decide: job({
+    shape: '{"batch_id": string, "answer": "yes" | "no"}', body: z.strictObject({ batch_id: z.string().regex(SHA256), answer: z.enum(BATCH_ANSWERS) }), command: 'decide', refresh: 'job',
+    call: (actions, _queue, [w, t], body, authority) => actions.confirmDecisionBatch(w, t, body.batch_id, body.answer, authority),
   }),
   // sf review: the Execution refuses any state but needs_human with review_failed.
   review: job({ ...EMPTY, command: 'review', call: (actions, _queue, [w, t]) => actions.retryReview(w, t) }),

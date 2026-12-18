@@ -107,8 +107,9 @@ export interface SettingsPort {
   readonly engine?: EngineSelector;
   // The workflow's gates at the classic boundaries (execution/workflow-dispatch-steps.ts); absent in a
   // port made by hand: every classic continuation runs. override: the effort and session a workflow
-  // step resolved for the launch the handler names (undefined: the classic settings).
-  readonly steps?: Pick<WorkflowSteps, 'gate' | 'override'>;
+  // step resolved for the launch the handler names (undefined: the classic settings); freshAt: the
+  // session a step not begun yet resolves for its launch (absent in a port made by hand).
+  readonly steps?: Pick<WorkflowSteps, 'gate' | 'override'> & Partial<Pick<WorkflowSteps, 'freshAt'>>;
 }
 
 // Runner mode: once stop() was called, nothing new starts.

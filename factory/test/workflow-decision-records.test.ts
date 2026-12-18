@@ -5,7 +5,7 @@
 // one replacement, the evidence refused once linked or changed, and every refusal leaving the bytes.
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { link, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { chmod, link, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, test } from 'node:test';
@@ -16,7 +16,11 @@ import { lockPath } from '../src/runner.js';
 import { buildWorkflow, type EffectiveWorkflow } from '../src/workflow.js';
 import { WorkflowCheckpointStore } from '../src/workflow-checkpoint.js';
 import { CHECKPOINT_FILE, type WorkflowCheckpointV1 } from '../src/workflow-checkpoint-schema.js';
-import { evidenceIntact, pendingRequests, requestId, resolutionId, type WorkflowDecisionRequestV1, type WorkflowDecisionResolutionV2 } from '../src/workflow-decision-records.js';
+import {
+  batchId, confirmedResolution, evidenceIntact, pendingRequests, requestId, resolutionId, type WorkflowDecisionBatchV1, type WorkflowDecisionRequestV1, type WorkflowDecisionResolutionV2,
+} from '../src/workflow-decision-records.js';
+import { readWorkflowConfirmation, shownReason, type WorkflowConfirmationView } from '../src/workflow-confirmation.js';
+import type { Job } from '../src/jobs.js';
 import { workflowSnapshotDigest, type WorkflowSnapshotV1, writeWorkflowSnapshot } from '../src/workflow-snapshot.js';
 
 const root = await mkdtemp(join(tmpdir(), 'sf-decision-records-'));
@@ -337,4 +341,178 @@ test('the arbiter\'s notice is written in the same replacement as its resolution
     await writeFile(join(dir, CHECKPOINT_FILE), JSON.stringify(edited));
     await refuses(store.load(), 'checkpoint_malformed');
   }
+});
+
+// Decision batches: two dispute requests of the run (their origins apart), each with the arbiter's
+// proposal of a rerun for its head, frozen as one ordinary batch.
+const PROPOSED_AT = '2026-12-12T10:02:00.000Z';
+function disputed(checkpoint: WorkflowCheckpointV1, iterations: number, evidence: { path: string; sha256: string }[] = []): WorkflowDecisionRequestV1 {
+  const base = request(checkpoint, evidence);
+  const fields = { ...base, origin: { ...base.origin, iterations } };
+  return { ...fields, id: requestId(fields) };
+}
+
+// The arbiter's proposal of a rerun for a request's head, as its attempt records it.
+function propose(next: WorkflowCheckpointV1, id: string, head: string | null = null): boolean {
+  const candidate = { decision: 'resolve' as const, action: 'rerun_review', payload: null, reason: 'A fresh review settles the contest.', assessments: [] };
+  next.arbitrations = {
+    ...next.arbitrations, [id]: {
+      schema_version: 1, request_id: id, attempts: [{
+        n: 1, version: 1, receipt: { created_at: JOB.created_at, request_id: id, snapshot_digest: next.snapshot_digest, head, vendor: 'codex' }, model: null, effort: null,
+        started_at: PROPOSED_AT, ended_at: PROPOSED_AT, outcome: 'proposed', candidate, reason: candidate.reason, usage: { codex_tokens: 10 }, resolution: null,
+      }],
+    },
+  };
+  return true;
+}
+
+function batchOf(checkpoint: WorkflowCheckpointV1, requests: WorkflowDecisionRequestV1[], kind: 'ordinary' | 'urgent' = 'ordinary'): WorkflowDecisionBatchV1 {
+  const members = requests.map((each) => ({ request_id: each.id, head: null, action: 'rerun_review', payload: null, reason: 'A fresh review settles the contest.', evidence: each.evidence, attempt: 1, vendor: 'codex' as const }))
+    .sort((a, b) => (a.request_id < b.request_id ? -1 : 1));
+  const fields = { workspace: JOB.workspace, ticket: JOB.ticket, created_at: JOB.created_at, snapshot_digest: checkpoint.snapshot_digest, kind, manual: false, members };
+  return { schema_version: 1, id: batchId(fields), ...fields, frozen_at: '2026-12-12T10:03:00.000Z', receipt: null };
+}
+
+// A job with two proposed dispute requests; with evidence, the first one's evidence file.
+async function batchJob(evidence = false): Promise<{ dir: string; store: WorkflowCheckpointStore; first: WorkflowDecisionRequestV1; second: WorkflowDecisionRequestV1; batch: WorkflowDecisionBatchV1 }> {
+  const { dir, store, checkpoint } = await job();
+  const bytes = Buffer.from('{"round":1}\n');
+  if (evidence) {
+    await mkdir(join(dir, 'evidence'), { recursive: true });
+    await writeFile(join(dir, 'evidence', 'round 1.json'), bytes);
+  }
+  const first = disputed(checkpoint, 0, evidence ? [{ path: 'evidence/round 1.json', sha256: createHash('sha256').update(bytes).digest('hex') }] : []);
+  const second = disputed(checkpoint, 1);
+  await asRunner(dir, async () => {
+    await store.stageDecisionRequest(first);
+    await store.stageDecisionRequest(second);
+    await store.amend((next) => propose(next, first.id) && propose(next, second.id));
+  });
+  return { dir, store, first, second, batch: batchOf(checkpoint, [first, second]) };
+}
+
+const confirmation = (dir: string): Promise<WorkflowConfirmationView | null> => readWorkflowConfirmation({ dir: () => dir, root: join(root, 'jobs'), readLedger: async () => [] }, { ...JOB, worktree: null } as unknown as Job);
+
+test('decision batches: a legacy checkpoint holds none and loads; a batch freezes once, its membership as frozen; a second ordinary batch, a broken or answered one, are refused without a byte changed', async () => {
+  const { dir, store, first, second, batch } = await batchJob();
+  assert.equal((await store.load())!.decision_batches, undefined);
+  assert.deepEqual(await confirmation(dir), { batches: [], manual_follow_up: [] });
+  await asRunner(dir, async () => {
+    const frozen = await store.stageDecisionBatch(batch);
+    assert.deepEqual(frozen.decision_batches, { [batch.id]: batch });
+    const bytes = await readFile(join(dir, CHECKPOINT_FILE));
+    // The same batch again (another time) is inert.
+    await store.stageDecisionBatch({ ...batch, frozen_at: '2026-12-12T11:00:00.000Z' });
+    assert.deepEqual(await readFile(join(dir, CHECKPOINT_FILE)), bytes);
+    // The run's one ordinary batch: another one conflicts; an urgent one of a single member does not.
+    const other = batchOf((await store.load())!, [first]);
+    await refuses(store.stageDecisionBatch(other), 'checkpoint_conflict');
+    // Not derived, out of request-ID order, an urgent batch of two, an answered one, another run's: malformed.
+    const reversed = { ...batch, members: [...batch.members].reverse() };
+    for (const broken of [{ ...batch, id: '0'.repeat(64) }, { ...reversed, id: batchId(reversed) }, batchOf((await store.load())!, [first, second], 'urgent'),
+      { ...batch, receipt: { answer: 'yes' as const, answered_at: PROPOSED_AT } }, { ...batch, created_at: '2026-12-12T09:00:01.000Z', id: batchId({ ...batch, created_at: '2026-12-12T09:00:01.000Z' }) }]) {
+      await refuses(store.stageDecisionBatch(broken), 'checkpoint_malformed');
+    }
+    assert.deepEqual(await readFile(join(dir, CHECKPOINT_FILE)), bytes);
+  });
+  const view = await confirmation(dir);
+  assert.deepEqual(view?.batches.map((each) => [each.selector, each.kind, each.disposition, each.proposals.map((proposal) => proposal.request_id), each.receipt]),
+    [[`app/T-1@${batch.id}`, 'ordinary', 'pending', batch.members.map((member) => member.request_id), null]]);
+});
+
+test('decision batches: Yes records every member\'s user resolution and the receipt in one write, nothing consumed; an exact repeat is its receipt; No afterwards is stale; replayed after advancement it is still the receipt', async () => {
+  const { dir, store, batch } = await batchJob();
+  await asRunner(dir, async () => {
+    await store.stageDecisionBatch(batch);
+    const yes = await store.answerDecisionBatch(batch.id, 'yes', '2026-12-12T10:10:00.000Z');
+    assert.equal(yes.repeat, false);
+    assert.deepEqual(yes.batch.receipt, { answer: 'yes', answered_at: '2026-12-12T10:10:00.000Z' });
+    for (const member of batch.members) {
+      const entry = yes.checkpoint.decision_requests![member.request_id]!;
+      const resolution = confirmedResolution(yes.batch, member, yes.checkpoint.decision_requests)!;
+      assert.deepEqual([entry.head, entry.consumed, resolution.actor, resolution.action, resolution.prior_head], [resolution.id, null, 'user', 'rerun_review', null]);
+      assert.ok(resolution.reason.includes(batch.id));
+    }
+    const bytes = await readFile(join(dir, CHECKPOINT_FILE));
+    const again = await store.answerDecisionBatch(batch.id, 'yes', '2026-12-12T10:20:00.000Z');
+    assert.deepEqual([again.repeat, again.batch.receipt], [true, yes.batch.receipt]);
+    await refuses(store.answerDecisionBatch(batch.id, 'no', '2026-12-12T10:20:00.000Z'), 'decision_batch_stale');
+    assert.deepEqual(await readFile(join(dir, CHECKPOINT_FILE)), bytes);
+    // A member consumed and carried out (the run advanced): the exact repeat is still the receipt.
+    const member = batch.members[0]!;
+    await store.consumeDecisionResolution(member.request_id, confirmedResolution(yes.batch, member, yes.checkpoint.decision_requests)!.id);
+    await store.markDecisionContinued(member.request_id);
+    assert.deepEqual((await store.answerDecisionBatch(batch.id, 'yes', '2026-12-12T10:30:00.000Z')).batch.receipt, yes.batch.receipt);
+  });
+  assert.equal((await confirmation(dir))?.batches[0]?.disposition, 'yes');
+});
+
+test('decision batches: competing answers, one winner: a No leaves the members manual requests and refuses a later Yes; a member answered meanwhile makes the batch stale with no byte changed; an unknown selector is stale', async () => {
+  const { dir, store, batch } = await batchJob();
+  await asRunner(dir, async () => {
+    await store.stageDecisionBatch(batch);
+    await refuses(store.answerDecisionBatch('f'.repeat(64), 'yes', PROPOSED_AT), 'decision_batch_stale');
+    const no = await store.answerDecisionBatch(batch.id, 'no', '2026-12-12T10:10:00.000Z');
+    assert.deepEqual(batch.members.map((member) => no.checkpoint.decision_requests![member.request_id]!.head), [null, null]);
+    await refuses(store.answerDecisionBatch(batch.id, 'yes', '2026-12-12T10:11:00.000Z'), 'decision_batch_stale');
+  });
+  assert.equal((await confirmation(dir))?.batches[0]?.disposition, 'no');
+  const other = await batchJob();
+  await asRunner(other.dir, async () => {
+    await other.store.stageDecisionBatch(other.batch);
+    // The user answered one member by hand first: its head moved, so the batch no longer stands.
+    await other.store.resolveDecisionRequest(answer(other.batch.members[1]!.request_id, null, { action: 'rerun_review', payload: null }));
+    const bytes = await readFile(join(other.dir, CHECKPOINT_FILE));
+    await refuses(other.store.answerDecisionBatch(other.batch.id, 'yes', PROPOSED_AT), 'decision_batch_stale');
+    assert.deepEqual(await readFile(join(other.dir, CHECKPOINT_FILE)), bytes);
+  });
+  assert.equal((await confirmation(other.dir))?.batches[0]?.disposition, 'stale');
+});
+
+test('decision batches: a member\'s evidence that changed or became a link shows the batch stale, derived without a write', async () => {
+  const { dir, store, batch } = await batchJob(true);
+  await asRunner(dir, () => store.stageDecisionBatch(batch));
+  assert.equal((await confirmation(dir))?.batches[0]?.disposition, 'pending');
+  const bytes = await readFile(join(dir, CHECKPOINT_FILE));
+  await writeFile(join(dir, 'evidence', 'round 1.json'), '{"round":2}\n');
+  assert.equal((await confirmation(dir))?.batches[0]?.disposition, 'stale');
+  await rm(join(dir, 'evidence', 'round 1.json'));
+  await writeFile(join(dir, 'real.json'), '{"round":1}\n');
+  await symlink(join(dir, 'real.json'), join(dir, 'evidence', 'round 1.json'));
+  assert.equal((await confirmation(dir))?.batches[0]?.disposition, 'stale');
+  assert.deepEqual(await readFile(join(dir, CHECKPOINT_FILE)), bytes);
+});
+
+test('decision batches: a Yes whose atomic write fails changes nothing (no resolution, no receipt) and can be given again', { skip: process.getuid?.() === 0 ? 'root writes into a read-only folder' : false }, async () => {
+  const { dir, store, batch } = await batchJob();
+  await asRunner(dir, async () => {
+    await store.stageDecisionBatch(batch);
+    const bytes = await readFile(join(dir, CHECKPOINT_FILE));
+    await chmod(dir, 0o500);
+    try {
+      await assert.rejects(store.answerDecisionBatch(batch.id, 'yes', PROPOSED_AT), (error: unknown) => (error as NodeJS.ErrnoException).code === 'EACCES');
+    } finally {
+      await chmod(dir, 0o700);
+    }
+    assert.deepEqual(await readFile(join(dir, CHECKPOINT_FILE)), bytes);
+    assert.equal((await store.answerDecisionBatch(batch.id, 'yes', PROPOSED_AT)).repeat, false);
+  });
+});
+
+test('decision batches: a shown reason has paths under the worktree relative to it, any other absolute path withheld, whatever the environment holds', () => {
+  // An empty environment: nothing hides the worktree's path as an environment value would.
+  const scrub = new Redactor({ cwd: '/srv/wt', env: {}, home: '/home/u', secrets: ['sf-token-0123456789'] });
+  const shown = (reason: string, worktree: string | null = '/srv/wt/'): string => shownReason(reason, worktree, scrub);
+  assert.equal(shown('Retry: /srv/wt/logs/tests.log shows it.'), 'Retry: logs/tests.log shows it.');
+  assert.equal(shown('see "/srv/wt/a b.txt" and (/srv/wt/src/x.ts:12)'), 'see "a b.txt" and (src/x.ts:12)');
+  // The worktree itself, a sibling whose name only starts the same, a longer path holding it, another path.
+  assert.equal(shown('in /srv/wt now'), 'in [path withheld] now');
+  assert.equal(shown('in /srv/wt-old/x'), 'in [path withheld]');
+  assert.equal(shown('in /mnt/srv/wt/x'), 'in [path withheld]');
+  assert.equal(shown('in /etc/passwd'), 'in [path withheld]');
+  // A worktree path with regular expression characters; no worktree; the factory's token.
+  assert.equal(shown('at /srv/w+t (1)/f.ts', '/srv/w+t (1)'), 'at f.ts');
+  assert.equal(shown('at /srv/wt/f.ts', null), 'at [path withheld]');
+  assert.equal(shown('token sf-token-0123456789 leaked'), 'token [redacted] leaked');
+  assert.equal(shown(''), '');
 });

@@ -26,7 +26,9 @@ import { attemptId } from '../src/review-results.js';
 import { readyStep } from '../src/execution/workflow-dispatch-adapters.js';
 import { execFileSync } from 'node:child_process';
 import { mkdir } from 'node:fs/promises';
+import { retryAccepted } from '../src/execution/mr-guards.js';
 import { checkpointStore, type WorkflowPorts } from '../src/execution/workflow-dispatch-recovery.js';
+import { admitGuardedRetry, guardedRetry } from '../src/execution/workflow-guarded-retry.js';
 import {
   atGuardedStop, BUILTIN_UNAVAILABLE, builtinRefusalStop, GUARDED_REFUSALS_DIR, guardedHold, guardedPrefix, guardedProof, type GuardedRefusal, guardedStopMessage, recordGuardedRefusal, isGuardedCause, WORKFLOW_BUILTIN_STOP, WORKFLOW_COMMAND_SANDBOX_STOP,
 } from '../src/execution/workflow-guarded-decisions.js';
@@ -50,8 +52,9 @@ const INFRA = { infra: { category_handler: 'infrastructure_error', mode: 'human'
 type World = { core: Core; job: Job; dir: string; ports: WorkflowPorts };
 
 // A workflow job in MR preparation on Core's ports, its snapshot frozen with a tests command step and
-// a builtin commit step, the bindings given, and its checkpoint at the tests step's prelaunch position.
-async function world(decisions: Record<string, unknown> | null = INFRA): Promise<World> {
+// a builtin commit step (builtin: that step's handler, commit by default), the bindings given, and its
+// checkpoint at the tests step's prelaunch position.
+async function world(decisions: Record<string, unknown> | null = INFRA, builtin = 'commit'): Promise<World> {
   const root = await mkdtemp(join(tmpdir(), 'sf-guarded-decisions-'));
   roots.push(root);
   const config = { stateDir: root, worktreeRoot: join(root, 'worktrees'), checkAfterStartMin: 15, checkAfterFixMin: 5, review: true, gate: { on: true }, maxIterations: 3, gateMaxRounds: 5 } as Config;
@@ -70,7 +73,7 @@ async function world(decisions: Record<string, unknown> | null = INFRA): Promise
     schema_version: 1, id: 'mini', limits: { iterations: null, cost_usd: null, codex_tokens: null },
     bindings: {
       executors: { command: { kind: 'command', handler: 'command' }, builtin: { kind: 'builtin', handler: 'builtin' } },
-      actions: { tests: { executor: 'command', handler: 'tests' }, commit: { executor: 'builtin', handler: 'commit' } }, commands: { tests: { setting: 'test_command' } },
+      actions: { tests: { executor: 'command', handler: 'tests' }, commit: { executor: 'builtin', handler: builtin } }, commands: { tests: { setting: 'test_command' } },
       ...(decisions === null ? {} : { decisions }),
     },
     flow: { id: 'root', kind: 'sequential', children: [{ id: 'run_tests', executor: 'command', action: 'tests', command: 'tests', lock: null, ports: [] }, { id: 'commit', executor: 'builtin', action: 'commit' }] },
@@ -454,3 +457,39 @@ test('the guarded words and the schema: the stop messages, the request prefix, t
     assert.equal(atGuardedStop(job(code, 'x', { workflow_superseded: {} } as unknown as Partial<Job>)), true, `${code} pinned`);
   }
 });
+
+test('a guarded Retry\'s admission (a batched Yes\'s, before its receipt) runs the guarded Retry\'s own checks with no effect, in its words: a held builtin is admitted; one the checkpoint no longer holds is refused as guardedRetry refuses it; a held Clean needs the clean verdict its MR preparation reads (retryAccepted)', async () => {
+  const bytes = (current: World) => readFile(join(current.dir, 'workflow.checkpoint.json'));
+  for (const builtin of ['commit', 'clean']) {
+    const current = await world(INFRA, builtin);
+    // The checkpoint at the builtin step's prelaunch position, its capability refusal recorded there; the job at that guarded stop.
+    await asRunner(current.dir, async () => {
+      await rm(join(current.dir, 'workflow.checkpoint.json'));
+      await (await checkpointStore(current.ports, current.job)).initialize({ stepId: 'commit', attempt: null, iterations: 2, edgeUses: {} }, { facts: {}, results: {}, usage: { claude_usd: { total: 0, complete: true }, codex_tokens: { total: 0, complete: true } }, now: 0, edgeCapSettings: {} });
+    });
+    await recordGuardedRefusal(current.dir, await refusal(current, { step_id: 'commit', executor: { kind: 'builtin', handler: builtin } }, 'c'.repeat(32), 'capability_missing'));
+    const atStop = { ...current.job, state: 'needs_human', error: { code: BUILTIN_UNAVAILABLE, message: WORKFLOW_BUILTIN_STOP } } as Job;
+    const before = await bytes(current);
+    const verdict = () => retryAccepted(current.core.jobs, atStop);
+    if (builtin === 'clean') {
+      // No Claude review of iteration 2: the Retry's own refusal, before the guarded Retry's new attempt.
+      await assert.rejects(asRunner(current.dir, () => admitGuardedRetry(current.ports, atStop, verdict)), refusedWith('invalid_state', 'sf retry needs a clean Claude review of the last iteration (2); tell the Implementer to go on.'));
+    } else {
+      await asRunner(current.dir, () => admitGuardedRetry(current.ports, atStop, () => assert.fail('only a held Clean reads the verdict')));
+    }
+    assert.deepEqual(await bytes(current), before, builtin);
+    // The checkpoint no longer holds the step (its cursor back at the tests step): refused in the guarded Retry's own words, nothing written by either.
+    await asRunner(current.dir, async () => (await checkpointStore(current.ports, current.job)).amend((next) => {
+      next.position = { stepId: 'run_tests', attempt: null };
+      return true;
+    }));
+    const moved = await bytes(current);
+    const gone = refusedWith('invalid_state', 'No refused builtin of app/T-1 is left to retry, or the workflow no longer holds its step there.');
+    await assert.rejects(asRunner(current.dir, () => admitGuardedRetry(current.ports, atStop, verdict)), gone);
+    const ports = { ...current.ports, replay: () => assert.fail('no replay'), handover: () => assert.fail('no hand-over') };
+    await assert.rejects(asRunner(current.dir, () => guardedRetry(ports, atStop, () => assert.fail('no preparation'))), gone);
+    assert.deepEqual(await bytes(current), moved, builtin);
+  }
+});
+
+const refusedWith = (code: string, message: string) => (error: unknown): boolean => error instanceof FactoryError && error.code === code && error.message === message;

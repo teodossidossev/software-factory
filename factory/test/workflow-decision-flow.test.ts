@@ -10,7 +10,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, test } from 'node:test';
@@ -19,10 +19,11 @@ import type { Config } from '../src/config.js';
 import type { DashboardActions } from '../src/dashboard.js';
 import { POST_ROUTES } from '../src/dashboard-routes.js';
 import { FactoryError } from '../src/errors.js';
-import { Execution } from '../src/execution.js';
+import { Execution, replayClassicRoute } from '../src/execution.js';
+import { HOOK_FAILED } from '../src/workflow-hook-checkpoint.js';
 import { Core } from '../src/execution/core.js';
 import {
-  acceptWaivedIds, classicRouteEnded, DECISION_REQUESTED, decisionMessage, decisionRequestFor, evidenceFor, gateItemId, holdDecisionLock, issueDecisionAuthority, listDecisions, refusePendingDecision, requestHold, resolveDecision,
+  acceptWaivedIds, classicRouteEnded, consumeAnswer, DECISION_REQUESTED, decisionMessage, decisionRequestFor, evidenceFor, gateItemId, holdDecisionLock, issueDecisionAuthority, listDecisions, refusePendingDecision, requestHold, resolveDecision,
   restoreDecisionHold, resumeDecisions,
 } from '../src/execution/workflow-decisions.js';
 import { DECISIONS_FILE, type DecisionNote } from '../src/decision-records.js';
@@ -64,19 +65,26 @@ import { recordPublishedResult } from '../src/review-result-store.js';
 import { BudgetRefusal, settleUsage } from '../src/workflow-checkpoint-budget.js';
 import { offersFor } from '../src/workflow-decision-policy.js';
 import type { DecisionBinding } from '../src/workflow-schema.js';
-import { type DecisionCause, requestId, type WorkflowDecisionRequestV1 } from '../src/workflow-decision-records.js';
+import {
+  batchId, confirmedResolution, type DecisionBatchMember, type DecisionCause, requestId, settleItems, type WorkflowDecisionBatchV1, type WorkflowDecisionRequestV1, type WorkflowDecisionResolution,
+} from '../src/workflow-decision-records.js';
 import { dispatchBudgetStop, type WorkflowDecision } from '../src/workflow-evaluator.js';
 import { canonicalSha256, fuseSnapshotBytes, readWorkflowSnapshot, workflowSnapshotDigest, type WorkflowSnapshotV1, writeWorkflowSnapshot } from '../src/workflow-snapshot.js';
 import type { FrozenBudgetFuse } from '../src/workflow-budget.js';
 import { buildWorkflow } from '../src/workflow.js';
 import { atHeldStep, heldFrom, heldPreparation, heldRoundGoOn, publishHold, refusalProved, REFUSALS_DIR, rerunHeldRound, roundHold, sandboxHold, sandboxStopMessage } from '../src/execution/agent-holds.js';
-import { gatherFacts } from '../src/execution/workflow-arbiter.js';
+import { type ArbiterOptions, type ArbiterSession, arbitrationOutstanding, gatherFacts, WorkflowArbiter } from '../src/execution/workflow-arbiter.js';
 import { replayTriage, triageSettlement } from '../src/execution/workflow-last-review-triage.js';
 import { ARBITER_RULES, ARBITER_RULES_VERSION, arbiterAuthority, arbitrationNotice, checkCandidate, currentProposal, parseReply, triageProblem } from '../src/workflow-arbiter.js';
-import { WorkflowArbiter } from '../src/execution/workflow-arbiter.js';
 import { WorkflowSteps } from '../src/execution/workflow-dispatch-steps.js';
 import { sendShownComments, shownLastReview } from '../src/last-review-choices.js';
 import { holdTriage, REVIEWED, TRIAGE_BINDING, type TriageWorld, triageWorld } from './support/triage-world.js';
+import { recordSettle } from '../src/user-actions.js';
+import type { SettleItem } from '../src/workflow-decision-policy.js';
+import { type Admit, confirmBatch, freezeDecisionBatches, offerFollowUp, recordedReceipt, replayConfirmed, separateDecision } from '../src/execution/workflow-confirmation.js';
+import { settleMember } from '../src/execution/workflow-decision-continue.js';
+import { DECISION_ANSWERS, DECISION_COMMANDS } from '../src/decision-commands.js';
+import { readConfirmation, readWorkflowConfirmation } from '../src/workflow-confirmation.js';
 import { agentLaunchFor } from '../src/execution/workflow-agent-launch.js';
 import { type AgentHold, AUTH_REFRESH_INSTRUCTION, type SandboxRefusal, WORKFLOW_AUTH_REFRESH_REQUIRED, WORKFLOW_SANDBOX_STOP } from '../src/execution/workflow-agent-launch.js';
 import { stepHandler } from '../src/execution/workflow-dispatch-adapters.js';
@@ -238,7 +246,7 @@ async function fixtureRequest(current: World, category: WorkflowDecisionRequestV
   };
   const request: WorkflowDecisionRequestV1 = {
     schema_version: 1, id: requestId(fields), ...fields, category, binding, mode: 'human', offers: offersFor(BINDINGS[binding] as DecisionBinding, allowed, requiredIds), evidence, requested_at: STARTED,
-    stop_code: cause.kind === 'simplify' ? 'simplify_offered' : cause.kind === 'last_review_comments' ? cause.kind : cause.code,
+    stop_code: cause.kind === 'simplify' ? 'simplify_offered' : cause.kind === 'last_review_comments' || cause.kind === 'follow_up' ? cause.kind : cause.code,
   };
   await asRunner(current.dir, () => store.stageDecisionRequest(request));
   const job = await current.core.transition(current.job, 'needs_human', 'verdict', { code: DECISION_REQUESTED, message: WAITING });
@@ -2835,4 +2843,1605 @@ test('budget fuse: an ordinary round settles a gate its level skipped as a prove
   settleUsage(settled, { usageKeys: ['codex'] } as never, unmeasured.get('codex_gate')!.usage);
   assert.deepEqual(settled.usage.codex_tokens, { total: 0, complete: false });
   assert.deepEqual(dispatchBudgetStop({ limits: { iterations: null, cost_usd: null, codex_tokens: 1000, calibrated_budget: false } } as never, settled.usage), { code: 'usage_incomplete', usage: 'codex_tokens' });
+});
+
+// ---------- Decision batches (src/execution/workflow-confirmation.ts) ----------
+
+const ARBITRATION = (actions: string[]) => ({ actions, disputed_vendors: { claude: 'codex_arbiter', codex: 'claude_arbiter' } });
+// Every category in propose mode; the dispute's rerun under an alias (rerun), its allowlist checked by handler.
+const PROPOSE = {
+  caps: { category_handler: 'cap_reached', mode: 'propose', rule_version: 'v1', actions: { stop: 'stop', accept: 'accept' }, arbitration: ARBITRATION(['stop', 'accept']) },
+  disputes: { category_handler: 'reviewer_dispute', mode: 'propose', rule_version: 'v1', actions: { settle_findings: 'settle_findings', rerun: 'rerun_review' }, arbitration: ARBITRATION(['settle_findings', 'rerun']) },
+  infra: { category_handler: 'infrastructure_error', mode: 'propose', rule_version: 'v1', actions: { retry: 'retry', stop: 'stop' }, arbitration: ARBITRATION(['retry', 'stop']) },
+};
+// The arbiter's seat proved: implement and fix on Claude, the Codex arbiter the other vendor.
+const PROPOSING = {
+  schema_version: 1, id: 'arb', limits: { iterations: null, cost_usd: null, codex_tokens: null },
+  bindings: {
+    executors: { claude: { kind: 'agent', handler: 'claude' }, codex: { kind: 'agent', handler: 'codex' } },
+    actions: { implement: { executor: 'claude', handler: 'implement' }, fix: { executor: 'claude', handler: 'fix' }, claude_arbiter: { executor: 'claude', handler: 'arbiter' }, codex_arbiter: { executor: 'codex', handler: 'arbiter' } },
+    decisions: PROPOSE,
+  },
+  flow: { id: 'root', kind: 'sequential', children: [{ id: 'implement', executor: 'claude', action: 'implement' }, { id: 'fix', executor: 'claude', action: 'fix' }] },
+};
+const RERUN = { action: 'rerun', payload: null };
+// A Retry command edge at the implement step's stop: the arbiter's Retry is routed (checkCandidate's unrouted), so its proposal stands.
+const RETRY_ROUTED = { facts: ['command_retry'], transitions: [{ id: 'retried', from: { node: 'implement', status: 'needs_human' }, to: 'fix', when: { fact: 'command_retry', equals: true }, cap: 2 }] };
+// stop: the request's saved stop (default: an infrastructure cause's code, else escalated).
+type Made = { category: WorkflowDecisionRequestV1['category']; binding: keyof typeof PROPOSE; cause: DecisionCause; allowed: string[]; required?: string[]; proposal?: { action: string; payload: unknown }; stop?: string };
+// A contest a fresh review can resolve (review_disputed: the arbiter's rules take its rerun).
+const dispute = (proposal?: Made['proposal']): Made => ({ category: 'reviewer_dispute', binding: 'disputes', cause: { kind: 'dispute', code: 'review_disputed', ledger_ids: ['R1', 'R2'] }, allowed: ['settle_findings', 'rerun_review'], required: ['R1', 'R2'], ...(proposal === undefined ? {} : { proposal }) });
+const unavailable = (proposal?: Made['proposal']): Made => ({ category: 'infrastructure_error', binding: 'infra', cause: { kind: 'infrastructure', code: 'tests_unavailable' }, allowed: ['retry', 'stop'], ...(proposal === undefined ? {} : { proposal }) });
+type Proposing = World & { requests: WorkflowDecisionRequestV1[]; digest: string };
+
+// The arbiter's proposal for a request's head, as its attempt records it (the Codex seat).
+function proposed(next: WorkflowCheckpointV1, request: WorkflowDecisionRequestV1, proposal: { action: string; payload: unknown }): boolean {
+  const candidate = { decision: 'resolve' as const, action: proposal.action, payload: proposal.payload as never, reason: `Proposed: ${proposal.action}.`, assessments: [] };
+  next.arbitrations = {
+    ...next.arbitrations, [request.id]: {
+      schema_version: 1, request_id: request.id, attempts: [{
+        n: 1, version: ARBITER_RULES_VERSION, receipt: { created_at: STARTED, request_id: request.id, snapshot_digest: next.snapshot_digest, head: next.decision_requests![request.id]!.head, vendor: 'codex' }, model: null, effort: null,
+        started_at: STARTED, ended_at: STARTED, outcome: 'proposed', candidate, reason: candidate.reason, usage: { codex_tokens: 10 }, resolution: null,
+      }],
+    },
+  };
+  return true;
+}
+
+// A job of the propose-mode workflow at decision_requested: the Implementer's verified result bound to
+// the implement attempt, the ledger's R1 and R2 contested, each request made (its origin's iterations
+// apart) staged with the Implementer's evidence and, when it has one, the arbiter's proposal. engine:
+// the selector Core takes (production's by default); decisions: the workflow's decision bindings;
+// extra: the workflow's other fields (its facts and transitions). The job's worktree is a folder on disk.
+async function proposing(made: Made[], engine?: (job: Job) => 'classic' | 'workflow', decisions: Partial<typeof PROPOSE> = PROPOSE, extra: Record<string, unknown> = {}): Promise<Proposing> {
+  const root = await mkdtemp(join(tmpdir(), 'sf-decision-batch-'));
+  roots.push(root);
+  const config = { stateDir: root, worktreeRoot: join(root, 'worktrees'), checkAfterStartMin: 15, checkAfterFixMin: 5, review: true, gate: { on: true }, maxIterations: 3, gateMaxRounds: 5 } as Config;
+  const core = new Core(config, async (): Promise<Workspace> => {
+    throw new Error('not resolved here');
+  }, () => undefined, '', engine === undefined ? {} : { engine });
+  const worktree = join(root, 'worktrees', 'T-1');
+  await mkdir(worktree, { recursive: true });
+  const created = {
+    workspace: 'app', ticket: 'T-1', branch: 'T-1-x', base: 'main', continues: null, builds_on: null, builds_on_commit: null, base_commit: null, target_commit: null, worktree,
+    prepared_commit: null, mr_attempts: 0, mr_conflict_turn: false, state: 'awaiting_review', iteration: 1, fixes: 0, gate_fixes: 0, gate_tokens: 0, session_id: null,
+    created_at: STARTED, updated_at: STARTED, mr: null, engine: 'workflow',
+  } as unknown as Job;
+  await core.jobs.write(created);
+  const dir = core.jobs.dir('app', 'T-1');
+  const payload: WorkflowSnapshotV1 = { schema_version: 1, template_id: 'arb', workflow: buildWorkflow('arb', JSON.stringify({ ...PROPOSING, bindings: { ...PROPOSING.bindings, decisions }, ...extra })).workflow, required_check_ids: [], floor_gaps: [], command_fingerprints: {} };
+  const digest = workflowSnapshotDigest(payload);
+  await writeWorkflowSnapshot(dir, Buffer.from(`${JSON.stringify({ digest, payload }, null, 2)}\n`));
+  await core.jobs.writeLedger('app', 'T-1', [entry('R1', 'contested'), entry('R2', 'contested')]);
+  const ports = { store: core, locks: core, settings: core };
+  const requests = await asRunner(dir, async () => {
+    const store = await checkpointStore(ports, created);
+    await store.initialize({ stepId: 'implement', attempt: null, iterations: 0, edgeUses: {} }, { facts: {}, results: {}, usage: { claude_usd: { total: 0, complete: true }, codex_tokens: { total: 0, complete: true } }, now: 0, edgeCapSettings: {} });
+    const begun = (await store.beginAttempt({ stepId: 'implement', attempt: null, iterations: 0, edgeUses: {} }, STARTED, ['claude'])).position.attempt!;
+    const id = attemptId(STARTED);
+    const written = await recordImplementerResult(dir, questionResult(id, 1, STARTED, null));
+    await store.bindResult(begun, { adapterAttempt: id, resultRef: { attempt: id, path: written.path, step: 'implementer', iteration: 1, sha256: written.sha256 } });
+    const staged: WorkflowDecisionRequestV1[] = [];
+    for (const [index, each] of made.entries()) {
+      const fields = { workspace: 'app', ticket: 'T-1', created_at: STARTED, snapshot_digest: digest, origin: { step_id: 'implement', attempt: begun, iterations: index }, cause: each.cause };
+      const request: WorkflowDecisionRequestV1 = {
+        schema_version: 1, id: requestId(fields), ...fields, category: each.category, binding: each.binding, mode: 'propose', offers: offersFor(decisions[each.binding] as DecisionBinding, each.allowed, each.required ?? []),
+        evidence: [{ path: written.path, sha256: written.sha256 }], requested_at: STARTED, stop_code: each.stop ?? (each.cause.kind === 'infrastructure' ? each.cause.code : 'escalated'),
+      };
+      await store.stageDecisionRequest(request);
+      if (each.proposal !== undefined) {
+        await store.amend((next) => proposed(next, request, each.proposal!));
+      }
+      staged.push(request);
+    }
+    return staged;
+  });
+  const job = await core.transition(created, 'needs_human', 'verdict', { code: DECISION_REQUESTED, message: WAITING });
+  return { core, job, dir, root, config, ports, requests, digest };
+}
+
+// The native command's state checks as the runner gives them to preflight: here, every command admitted.
+const admitAll: Admit = () => undefined;
+// The requests made on a workflow with command edges (extra: its facts and transitions; the Retry's by
+// default), the Implementer's attempt completed at its stop (an edge routes from its result).
+async function routed(made: Made[], extra: Record<string, unknown> = RETRY_ROUTED): Promise<Proposing> {
+  const current = await proposing(made, undefined, PROPOSE, extra);
+  await asRunner(current.dir, async () => {
+    const store = await checkpointStore(current.ports, current.job);
+    await store.completeAttempt({ stepId: 'implement', attempt: (await store.load())!.position.attempt!, status: 'needs_human', findings: [] }, {});
+  });
+  return current;
+}
+// admit null: none given (an admission off the workflow unproved).
+const freeze = (current: Proposing, admit: Admit | null = admitAll): Promise<void> => asRunner(current.dir, async () => freezeDecisionBatches(current.ports, (await current.core.jobs.read('app', 'T-1'))!, admit ?? undefined));
+const batchesOf = async (current: Proposing) => Object.values((await (await checkpointStore(current.ports, current.job)).load())!.decision_batches ?? {});
+const counted = () => {
+  const calls: string[] = [];
+  return { calls, goOn: async () => void calls.push('goOn'), publish: async (job: Job) => (calls.push('publish'), job) };
+};
+const confirm = (current: Proposing, batch: string, answer: 'yes' | 'no', going = counted(), actor: 'user' = 'user', admit: Admit = admitAll) =>
+  asRunner(current.dir, async () => confirmBatch(current.ports, going, (await current.core.jobs.read('app', 'T-1'))!, { kind: 'confirm_decision_batch', batch, answer, actor }, admit));
+const byRequestId = (requests: WorkflowDecisionRequestV1[]): string[] => requests.map((request) => request.id).sort();
+
+test('freezing: the run\'s one ordinary batch of the eligible proposals (an alias by its handler), frozen before display; no proposal, an accept_risk payload, a separate decision or a held request stay single; a late proposal stays a manual request', async () => {
+  const settleRisk = { action: 'settle_findings', payload: [{ id: 'R1', choice: 'accept_risk' }, { id: 'R2', choice: 'must_fix' }] };
+  const current = await proposing([dispute(RERUN), dispute(settleRisk), dispute()]);
+  const [rerun, risky, none] = current.requests;
+  assert.deepEqual(await (await import('../src/workflow-confirmation.js')).readWorkflowConfirmation(current.core.jobs, current.job), { batches: [], manual_follow_up: [] });
+  await freeze(current);
+  const [batch, ...others] = await batchesOf(current);
+  assert.deepEqual(others, []);
+  // Manual: the rerun's classic going on (no declared edge) would be refused while the two others are pending.
+  assert.deepEqual([batch!.kind, batch!.manual, batch!.members.map((member) => [member.request_id, member.action, member.payload, member.vendor, member.attempt])], ['ordinary', true, [[rerun!.id, 'rerun', null, 'codex', 1]]]);
+  // A late proposal (the request without one gets it now) stays a manual request: no second ordinary batch.
+  await asRunner(current.dir, async () => (await checkpointStore(current.ports, current.job)).amend((next) => proposed(next, none!, RERUN)));
+  await freeze(current);
+  assert.deepEqual((await batchesOf(current)).map((each) => each.id), [batch!.id]);
+  const listed = (await listDecisions(current.ports, (await current.core.jobs.read('app', 'T-1'))!)).map((each) => each.id).sort();
+  assert.deepEqual(listed, byRequestId([rerun!, risky!, none!]));
+  // The separate decisions by their resolved handler and exact payload.
+  assert.equal(separateDecision(risky!, 'settle_findings', settleRisk.payload), true);
+  assert.equal(separateDecision(rerun!, 'rerun_review', null), false);
+  assert.equal(separateDecision({ ...rerun!, stop_code: 'tests_failed' }, 'accept', null), true, 'a quality-floor Accept, whatever its action ID');
+  assert.equal(separateDecision({ ...rerun!, cause: { kind: 'cap', code: 'iteration_cap', limit: 2, used: 2, waived_ids: [] } }, 'accept', null), true, 'a hard cap\'s increase');
+  for (const handler of ['push', 'approve', 'merge', 'raise_cap']) {
+    assert.equal(separateDecision(rerun!, handler, null), true, handler);
+  }
+});
+
+test('an incompatible set (two reruns that no declared edge routes: both need the stop\'s continuation slot) is frozen manual, spends the run\'s ordinary opportunity, takes no answer and shows Manual resolution', async () => {
+  const current = await proposing([dispute(RERUN), dispute(RERUN)]);
+  await freeze(current);
+  const [batch] = await batchesOf(current);
+  assert.deepEqual([batch!.manual, batch!.members.map((member) => member.request_id)], [true, byRequestId(current.requests)]);
+  const bytes = await checkpointBytes(current);
+  await assert.rejects(confirm(current, batch!.id, 'yes'), refusedWith('decision_batch_stale'));
+  assert.deepEqual(await checkpointBytes(current), bytes);
+  await freeze(current);
+  assert.equal((await batchesOf(current)).length, 1);
+  const view = await (await import('../src/workflow-confirmation.js')).readWorkflowConfirmation(current.core.jobs, current.job);
+  assert.equal(view?.batches[0]?.disposition, 'manual');
+});
+
+test('urgent first: the lowest unresolved urgent request\'s proposal is offered alone; while an urgent request is unresolved (declined included) no ordinary batch freezes or shows; once resolved the ordinary batch freezes', async () => {
+  const current = await routed([unavailable({ action: 'retry', payload: null }), unavailable({ action: 'retry', payload: null }), dispute(RERUN)]);
+  const [infraA, infraB, rerun] = current.requests;
+  const lowest = byRequestId([infraA!, infraB!])[0]!;
+  await freeze(current);
+  const [urgent, ...rest] = await batchesOf(current);
+  // Manual: its Retry's native command is refused while the other requests are pending; it takes no answer, the request stays the user's.
+  assert.deepEqual([rest.length, urgent!.kind, urgent!.manual, urgent!.members.map((member) => member.request_id)], [0, 'urgent', true, [lowest]]);
+  const bytes = await checkpointBytes(current);
+  await assert.rejects(confirm(current, urgent!.id, 'no'), refusedWith('decision_batch_stale'));
+  assert.deepEqual(await checkpointBytes(current), bytes);
+  // Nothing else is offered meanwhile.
+  await freeze(current);
+  assert.equal((await batchesOf(current)).length, 1);
+  // Both urgent requests resolved by hand: the ordinary batch freezes.
+  await asRunner(current.dir, async () => {
+    const store = await checkpointStore(current.ports, current.job);
+    for (const request of [infraA!, infraB!]) {
+      const { resolution } = await store.resolveDecisionRequest({ requestId: request.id, priorHead: null, action: 'stop', payload: null, actor: 'user', at: STARTED, reason: 'r' });
+      await store.consumeDecisionResolution(request.id, resolution.id);
+      await store.markDecisionContinued(request.id);
+    }
+  });
+  await freeze(current);
+  const ordinary = (await batchesOf(current)).find((each) => each.kind === 'ordinary');
+  assert.deepEqual(ordinary?.members.map((member) => member.request_id), [rerun!.id]);
+});
+
+test('urgent order: a batch frozen for a higher urgent request while a lower one is unresolved is neither shown nor answered (stale, no byte changed); an ordinary batch of any disposition waits out the urgent hold', async () => {
+  const retry = { action: 'retry', payload: null };
+  const current = await routed([unavailable(retry), unavailable(retry), dispute(RERUN)]);
+  const [low, high] =byRequestId(current.requests.slice(0, 2)).map((id) => current.requests.find((request) => request.id === id)!);
+  const rerun = current.requests[2]!;
+  const memberOf = (request: WorkflowDecisionRequestV1, proposal: { action: string; payload: null }): DecisionBatchMember =>
+    ({ request_id: request.id, head: null, ...proposal, reason: `Proposed: ${proposal.action}.`, evidence: request.evidence.map((item) => ({ ...item })), attempt: 1, vendor: 'codex' });
+  const frozen = (kind: 'urgent' | 'ordinary', members: DecisionBatchMember[]): WorkflowDecisionBatchV1 => {
+    const fields = { workspace: 'app', ticket: 'T-1', created_at: STARTED, snapshot_digest: current.digest, kind, manual: false, members };
+    return { schema_version: 1, id: batchId(fields), ...fields, frozen_at: STARTED, receipt: null };
+  };
+  // Left by earlier freezes: the higher urgent request's batch, and the ordinary one answered No.
+  const early = frozen('urgent', [memberOf(high!, retry)]);
+  const ordinary = frozen('ordinary', [memberOf(rerun, RERUN)]);
+  await asRunner(current.dir, async () => {
+    const store = await checkpointStore(current.ports, current.job);
+    await store.stageDecisionBatch(early);
+    await store.stageDecisionBatch(ordinary);
+    await store.answerDecisionBatch(ordinary.id, 'no', STARTED);
+  });
+  const resolveByHand = (request: WorkflowDecisionRequestV1, action = 'stop') => asRunner(current.dir, async () => {
+    const store = await checkpointStore(current.ports, current.job);
+    const { resolution } = await store.resolveDecisionRequest({ requestId: request.id, priorHead: null, action, payload: null, actor: 'user', at: STARTED, reason: 'r' });
+    await store.consumeDecisionResolution(request.id, resolution.id);
+    await store.markDecisionContinued(request.id);
+  });
+  // The dispute answered by hand (its batch answered No stays one of any disposition): only the urgent requests are left.
+  await resolveByHand(rerun, 'rerun');
+  const shown = async () => (await readWorkflowConfirmation(current.core.jobs, (await current.core.jobs.read('app', 'T-1'))!))!.batches.map((batch) => [batch.selector, batch.disposition]);
+  assert.deepEqual(await shown(), []);
+  const bytes = await checkpointBytes(current);
+  await assert.rejects(confirm(current, early.id, 'yes'), refusedWith('decision_batch_stale'));
+  assert.deepEqual(await checkpointBytes(current), bytes);
+  // The lowest one's batch freezes and is the only one shown: manual, its Retry refused while the higher one is pending.
+  await freeze(current);
+  const lowest = (await batchesOf(current)).find((batch) => batch.members[0]!.request_id === low!.id)!;
+  assert.deepEqual(await shown(), [[`app/T-1@${lowest.id}`, 'manual']]);
+  await assert.rejects(confirm(current, lowest.id, 'no'), refusedWith('decision_batch_stale'));
+  // The lower one resolved by hand: the higher one's turn, now alone, so answered; both resolved: the ordinary batch shows again.
+  await resolveByHand(low!);
+  assert.deepEqual(await shown(), [[`app/T-1@${early.id}`, 'pending'], [`app/T-1@${lowest.id}`, 'manual']]);
+  assert.equal((await confirm(current, early.id, 'no')).receipt.answer, 'no', 'answered once it is the lowest');
+  await resolveByHand(high!);
+  const sorted = (rows: string[][]) => [...rows].sort((a, b) => a[0]!.localeCompare(b[0]!));
+  assert.deepEqual(sorted(await shown()), sorted([[`app/T-1@${early.id}`, 'no'], [`app/T-1@${ordinary.id}`, 'no'], [`app/T-1@${lowest.id}`, 'manual']]));
+});
+
+test('Yes: every member\'s user resolution and the receipt in one write before consumption, then carried out once; the exact repeat is its receipt (single consumption); another answer, a forged actor or a changed member is stale with no byte changed', async () => {
+  const current = await proposing([dispute(RERUN)]);
+  await freeze(current);
+  const [batch] = await batchesOf(current);
+  await assert.rejects(confirm(current, batch!.id, 'yes', counted(), 'robot' as 'user'), refusedWith('decision_authority_required'));
+  const going = counted();
+  const yes = await confirm(current, batch!.id, 'yes', going);
+  assert.deepEqual([yes.receipt.batch_id, yes.receipt.answer, typeof yes.receipt.answered_at, yes.carried?.requestId], [batch!.id, 'yes', 'string', current.requests[0]!.id]);
+  const entryOf = async () => (await (await checkpointStore(current.ports, current.job)).load())!.decision_requests![current.requests[0]!.id]!;
+  const consumed = await entryOf();
+  assert.deepEqual([consumed.resolutions.length, consumed.resolutions[0]!.actor, consumed.consumed, consumed.continued, going.calls], [1, 'user', consumed.resolutions[0]!.id, true, ['goOn']]);
+  const again = await confirm(current, batch!.id, 'yes', going);
+  assert.deepEqual([again.receipt, again.carried, going.calls, (await entryOf()).resolutions.length], [yes.receipt, undefined, ['goOn'], 1]);
+  const bytes = await checkpointBytes(current);
+  await assert.rejects(confirm(current, batch!.id, 'no'), refusedWith('decision_batch_stale'));
+  assert.deepEqual(await checkpointBytes(current), bytes);
+  // A member answered by hand before the Yes: the batch no longer stands.
+  const other = await proposing([dispute(RERUN)]);
+  await freeze(other);
+  const [frozen] = await batchesOf(other);
+  await asRunner(other.dir, async () => (await checkpointStore(other.ports, other.job)).resolveDecisionRequest({ requestId: other.requests[0]!.id, priorHead: null, action: 'rerun', payload: null, actor: 'user', at: STARTED, reason: 'Mine.' }));
+  const before = await checkpointBytes(other);
+  await assert.rejects(confirm(other, frozen!.id, 'yes'), refusedWith('decision_batch_stale'));
+  assert.deepEqual(await checkpointBytes(other), before);
+});
+
+test('the authority: sf decide and the dashboard\'s batch answer take the local CLI\'s or the dashboard\'s batch authority; none, a forged one, or the dashboard\'s for an individual resolution is decision_authority_required before anything is read', async () => {
+  const current = await proposing([dispute(RERUN)]);
+  await freeze(current);
+  const [batch] = await batchesOf(current);
+  const execution = new Execution(current.config, async () => assert.fail('no registry'), () => undefined, '', {});
+  for (const authority of [undefined, { kind: 'local_cli' as const }, { kind: 'dashboard_batch' as const }]) {
+    await assert.rejects(execution.confirmDecisionBatch('app', 'T-1', batch!.id, 'yes', authority), refusedWith('decision_authority_required'));
+    await assert.rejects(execution.confirmDecisionBatch('app', 'GONE-1', batch!.id, 'yes', authority), refusedWith('decision_authority_required'), 'before any read');
+  }
+  const answer = { request: current.requests[0]!.id, head: null, action: 'rerun', payload: null, reason: 'r' };
+  await assert.rejects(execution.resolveDecision('app', 'T-1', answer, issueDecisionAuthority('dashboard_batch')), refusedWith('decision_authority_required'));
+  // Answered in the runner, the exact repeat is read back as its receipt for either authority.
+  const yes = await confirm(current, batch!.id, 'yes');
+  for (const kind of ['local_cli', 'dashboard_batch'] as const) {
+    assert.deepEqual(await execution.confirmDecisionBatch('app', 'T-1', batch!.id, 'yes', issueDecisionAuthority(kind)), yes.receipt, kind);
+  }
+});
+
+test('takeover after the commit: a Yes recorded whose carry-out a cut left is replayed by the pickup before any hold (consumed in its journal) and carried out once; a second pickup and the repeat consume nothing more', async () => {
+  const current = await proposing([dispute(RERUN)]);
+  await freeze(current);
+  const [batch] = await batchesOf(current);
+  await asRunner(current.dir, async () => (await checkpointStore(current.ports, current.job)).answerDecisionBatch(batch!.id, 'yes', STARTED));
+  const id = current.requests[0]!.id;
+  // The taken-over job (its worktree relocated, the same run) keeps the selector.
+  const taken = { ...(await current.core.jobs.read('app', 'T-1'))!, worktree: join(current.root, 'relocated') };
+  await current.core.jobs.write(taken);
+  const load = async () => (await (await checkpointStore(current.ports, taken)).load())!;
+  // The repeat of the Yes is its receipt while a member is left too: carrying it out is the pickup's.
+  assert.deepEqual(await recordedReceipt(current.ports, taken, batch!.id, 'yes'), { batch_id: batch!.id, answer: 'yes', answered_at: STARTED });
+  assert.equal((await load()).decision_requests![id]!.consumed, null, 'the receipt carries nothing out');
+  // The runner's reconcile (before any request, at needs_human too): the member consumed in its journal, then carried out once.
+  const going = counted();
+  const side = new WorkflowRecovery(current.ports, () => ({ workspace: 'app', ticket: 'T-1' }), async () => undefined, () => undefined, { goOn: going.goOn, admit: admitAll });
+  await asRunner(current.dir, () => side.reconcile());
+  const consumed = (await load()).decision_requests![id]!;
+  assert.deepEqual([consumed.consumed !== null, consumed.continued, (await load()).continuations?.[`decision:${consumed.consumed}`]?.intent !== undefined, going.calls], [true, true, true, ['goOn']]);
+  assert.deepEqual(await recordedReceipt(current.ports, (await current.core.jobs.read('app', 'T-1'))!, batch!.id, 'yes'), { batch_id: batch!.id, answer: 'yes', answered_at: STARTED });
+  await asRunner(current.dir, () => side.reconcile());
+  await asRunner(current.dir, async () => resumeDecisions(current.ports, going, taken, await load()));
+  assert.deepEqual(going.calls, ['goOn']);
+  assert.equal(await asRunner(current.dir, async () => replayConfirmed(current.ports, taken, await load())), false);
+  const repeat = await confirm(current, batch!.id, 'yes', going);
+  assert.deepEqual([repeat.receipt.answer, repeat.carried, going.calls, (await load()).decision_requests![id]!.resolutions.length], ['yes', undefined, ['goOn'], 1]);
+});
+
+test('sf serve\'s start finds the confirmation work a runner left (arbitrationOutstanding): the last proposal made before its freeze, and a Yes recorded before its member was carried out; frozen, carried out or answered No, none', async () => {
+  const current = await proposing([dispute(RERUN)]);
+  const outstanding = async (world: Proposing) => arbitrationOutstanding(world.ports, (await world.core.jobs.read('app', 'T-1'))!);
+  // Cut after the last proposal, before the freeze: every request proposed for, no batch.
+  assert.deepEqual(await batchesOf(current), []);
+  assert.equal(await outstanding(current), true);
+  await freeze(current);
+  const [batch] = await batchesOf(current);
+  assert.equal(await outstanding(current), false);
+  // Cut after the Yes's commit, before its member was carried out.
+  await asRunner(current.dir, async () => (await checkpointStore(current.ports, current.job)).answerDecisionBatch(batch!.id, 'yes', STARTED));
+  assert.equal(await outstanding(current), true);
+  // The runner it gets: its pickup replays the Yes and carries it out once; nothing is left.
+  const going = counted();
+  const side = new WorkflowRecovery(current.ports, () => ({ workspace: 'app', ticket: 'T-1' }), async () => undefined, () => undefined, { goOn: going.goOn, admit: admitAll });
+  await asRunner(current.dir, () => side.reconcile());
+  assert.deepEqual([going.calls, await outstanding(current)], [['goOn'], false]);
+  // A No leaves the members to the user: nothing for a runner.
+  const declined = await proposing([dispute(RERUN)]);
+  await freeze(declined);
+  await confirm(declined, (await batchesOf(declined))[0]!.id, 'no');
+  assert.equal(await outstanding(declined), false);
+});
+
+test('an sf serve that starts under an update (startRunners false) leaves a held job\'s confirmation work to the catch-up, which gives it a runner: the last proposal made before its freeze, a Yes recorded before its carry-out; frozen and unanswered, no runner', async () => {
+  for (const cut of ['freeze', 'commit', 'none'] as const) {
+    const current = await proposing([dispute(RERUN)]);
+    if (cut !== 'freeze') {
+      await freeze(current);
+    }
+    if (cut === 'commit') {
+      await asRunner(current.dir, async () => (await checkpointStore(current.ports, current.job)).answerDecisionBatch((await batchesOf(current))[0]!.id, 'yes', STARTED));
+    }
+    const launched: string[] = [];
+    const execution = new Execution(current.config, async () => assert.fail('no registry'), () => undefined, '', {
+      launch: (workspace, ticket) => (launched.push(`${workspace}/${ticket}`), spawn(process.execPath, ['-e', ''], { stdio: 'ignore' })),
+    });
+    await execution.recover({ startRunners: false });
+    assert.deepEqual(launched, [], `${cut}: gated`);
+    await execution.ensureResumable();
+    assert.deepEqual(launched, cut === 'none' ? [] : ['app/T-1'], `${cut}: the catch-up`);
+  }
+});
+
+test('a proposal for an offered action outside the binding\'s arbitration.actions joins no batch and is due no freeze; a batch holding it is stale with no byte changed', async () => {
+  const narrowed = { ...PROPOSE, disputes: { ...PROPOSE.disputes, arbitration: ARBITRATION(['settle_findings']) } };
+  const current = await proposing([dispute(RERUN)], undefined, narrowed);
+  const [request] = current.requests;
+  await freeze(current);
+  assert.deepEqual([await batchesOf(current), await arbitrationOutstanding(current.ports, current.job)], [[], false]);
+  const members: DecisionBatchMember[] = [{ request_id: request!.id, head: null, ...RERUN, reason: 'Proposed: rerun.', evidence: request!.evidence.map((item) => ({ ...item })), attempt: 1, vendor: 'codex' }];
+  const fields = { workspace: 'app', ticket: 'T-1', created_at: STARTED, snapshot_digest: current.digest, kind: 'ordinary' as const, manual: false, members };
+  const batch: WorkflowDecisionBatchV1 = { schema_version: 1, id: batchId(fields), ...fields, frozen_at: STARTED, receipt: null };
+  await asRunner(current.dir, async () => (await checkpointStore(current.ports, current.job)).stageDecisionBatch(batch));
+  const bytes = await checkpointBytes(current);
+  await assert.rejects(confirm(current, batch.id, 'yes'), refusedWith('decision_batch_stale'));
+  assert.deepEqual(await checkpointBytes(current), bytes);
+});
+
+test('a confirmed member\'s settlement cut after its ledger write, or between its events, records each missing settle event once on the replay; the ledger is written once', async () => {
+  const items = [{ id: 'R1', choice: 'must_fix' }, { id: 'R2', choice: 'must_fix' }];
+  const resolution = { id: 'e'.repeat(64), action: 'settle_findings', payload: items, actor: 'user', at: '2026-12-12T10:05:00.000Z', reason: 'r' } as unknown as WorkflowDecisionResolution;
+  const settles = async (world: Proposing) => (await readFile(world.core.jobs.eventsPath('app', 'T-1'), 'utf8').catch(() => '')).split('\n').filter((line) => line.includes('"action":"settle"')).map((line) => JSON.parse(line).id as string).sort();
+  // The ledger file's identity: each write replaces it (a new inode).
+  const ledgerFile = async (world: Proposing) => (await stat(join(world.dir, 'ledger.json'))).ino;
+  const cut = async (events: string[]) => {
+    const world = await proposing([dispute()]);
+    const written = settleItems(await world.core.jobs.readLedger('app', 'T-1'), items as SettleItem[], `Settled by workflow decision ${resolution.id}.`, resolution.at);
+    assert.ok(typeof written !== 'string');
+    await world.core.jobs.writeLedger('app', 'T-1', written.ledger);
+    for (const id of events) {
+      await recordSettle(world.core.jobs, 'app', 'T-1', 1, written.ledger, id);
+    }
+    return world;
+  };
+  for (const logged of [[], ['R1']]) {
+    const world = await cut(logged);
+    const before = await ledgerFile(world);
+    await asRunner(world.dir, () => settleMember(world.ports, world.job, resolution));
+    assert.deepEqual([await settles(world), await ledgerFile(world)], [['R1', 'R2'], before], `logged before: ${logged.join(',')}`);
+    await asRunner(world.dir, () => settleMember(world.ports, world.job, resolution));
+    assert.deepEqual([await settles(world), await ledgerFile(world)], [['R1', 'R2'], before], 'a second replay adds none');
+  }
+  // Uncut: the ledger and both events once.
+  const fresh = await proposing([dispute()]);
+  await asRunner(fresh.dir, () => settleMember(fresh.ports, fresh.job, resolution));
+  assert.deepEqual([await settles(fresh), (await fresh.core.jobs.readLedger('app', 'T-1')).map((each) => [each.id, each.status, each.settled?.at])], [['R1', 'R2'], [['R1', 'user_fix', resolution.at], ['R2', 'user_fix', resolution.at]]]);
+});
+
+test('corrections: after an applied dispute, the user\'s correction is history and is offered a follow-up (mode human, its rerun alone, bound to the correction), listed with the command that answers it; a later correction makes that rerun stale and is offered its own, which the job goes on with', async () => {
+  const current = await proposing([dispute(RERUN)]);
+  const [request] = current.requests;
+  // The dispute applied: its rerun consumed and carried out.
+  const applied = await asRunner(current.dir, async () => {
+    const store = await checkpointStore(current.ports, current.job);
+    const { resolution } = await store.resolveDecisionRequest({ requestId: request!.id, priorHead: null, action: 'rerun', payload: null, actor: 'user', at: STARTED, reason: 'Rerun.' });
+    await store.consumeDecisionResolution(request!.id, resolution.id);
+    await store.markDecisionContinued(request!.id);
+    return resolution;
+  });
+  const at = (await current.core.jobs.read('app', 'T-1'))!;
+  const settle = { request: request!.id, head: applied.id, action: 'settle_findings', payload: [{ id: 'R1', choice: 'must_fix' }, { id: 'R2', choice: 'must_fix' }], reason: 'Both are real.', actor: 'user' };
+  const corrected = await asRunner(current.dir, () => current.core.locked(() => resolveDecision(current.ports, counted(), at, settle)));
+  const load = async () => (await (await checkpointStore(current.ports, current.job)).load())!;
+  const entryNow = (await load()).decision_requests![request!.id]!;
+  assert.deepEqual([entryNow.head, entryNow.consumed, entryNow.resolutions.length], [applied.id, applied.id, 2]);
+  const followUp = Object.values((await load()).decision_requests!).find((each) => each.request.cause.kind === 'follow_up')!;
+  assert.deepEqual([followUp.request.category, followUp.request.mode, followUp.request.offers.map((offer) => [offer.action, offer.handler]), followUp.request.cause],
+    ['reviewer_dispute', 'human', [['rerun', 'rerun_review']], { kind: 'follow_up', correction: corrected.result.resolution_id, effect: `decision:${applied.id}`, inputs_sha256: canonicalSha256({ action: 'settle_findings', payload: settle.payload }) }]);
+  assert.equal((await current.core.jobs.read('app', 'T-1'))!.error?.code, DECISION_REQUESTED);
+  const workspace = { name: 'app', workCheckout: current.root } as unknown as Workspace;
+  const execution = new Execution(current.config, async () => workspace, () => undefined, '', {});
+  const listed = await execution.listDecisions('app', 'T-1');
+  assert.equal(listed.find((each) => each.id === followUp.request.id)?.rerun, `sf decision resolve app T-1 ${followUp.request.id} none rerun null <reason...>`);
+  assert.deepEqual((await execution.decisionConfirmation('app', 'T-1'))?.manual_follow_up, []);
+  // A second correction retires the first follow-up (its rerun refused before any write, no longer
+  // unfinished) and is offered its own, at the stop the first one saved: the job can go on.
+  const second = await asRunner(current.dir, () => current.core.locked(async () => resolveDecision(current.ports, counted(), (await current.core.jobs.read('app', 'T-1'))!, { ...settle, reason: 'Second thoughts.' })));
+  const bytes = await checkpointBytes(current);
+  const rerun = { request: followUp.request.id, head: null, action: 'rerun', payload: null, reason: 'Go.', actor: 'user' };
+  await assert.rejects(asRunner(current.dir, () => current.core.locked(async () => resolveDecision(current.ports, counted(), (await current.core.jobs.read('app', 'T-1'))!, rerun))), refusedWith('invalid_state'));
+  assert.deepEqual(await checkpointBytes(current), bytes);
+  const successor = Object.values((await load()).decision_requests!).find((each) => each.request.cause.kind === 'follow_up' && each.request.cause.correction === second.result.resolution_id)!;
+  assert.deepEqual([successor.request.stop_code, successor.request.offers.map((offer) => offer.handler)], [followUp.request.stop_code, ['rerun_review']]);
+  assert.deepEqual((await execution.listDecisions('app', 'T-1')).map((each) => each.id), [successor.request.id]);
+  assert.deepEqual((await execution.decisionConfirmation('app', 'T-1'))?.manual_follow_up, []);
+  assert.equal((await current.core.jobs.read('app', 'T-1'))!.error?.code, DECISION_REQUESTED);
+  const going = counted();
+  await asRunner(current.dir, () => current.core.locked(async () => resolveDecision(current.ports, going, (await current.core.jobs.read('app', 'T-1'))!, { ...rerun, request: successor.request.id })));
+  const answered = (await load()).decision_requests![successor.request.id]!;
+  assert.deepEqual([answered.consumed !== null, answered.continued, going.calls], [true, true, ['goOn']]);
+  assert.deepEqual(await listDecisions(current.ports, (await current.core.jobs.read('app', 'T-1'))!), []);
+});
+
+test('a correction committed before its follow-up was offered (a runner that ended between them) is offered on an exact retry, once: one request, one event, the hold published; a retry once a follow-up of it is staged, or of an earlier correction, is a receipt: nothing staged, the job\'s stop and error as they are', async () => {
+  const settlePayload = [{ id: 'R1', choice: 'must_fix' }, { id: 'R2', choice: 'must_fix' }];
+  const world = async () => {
+    const current = await proposing([dispute(RERUN)]);
+    const [request] = current.requests;
+    const applied = await asRunner(current.dir, async () => {
+      const store = await checkpointStore(current.ports, current.job);
+      const { resolution } = await store.resolveDecisionRequest({ requestId: request!.id, priorHead: null, action: 'rerun', payload: null, actor: 'user', at: STARTED, reason: 'Rerun.' });
+      await store.consumeDecisionResolution(request!.id, resolution.id);
+      await store.markDecisionContinued(request!.id);
+      return resolution;
+    });
+    await current.core.jobs.write({ ...(await current.core.jobs.read('app', 'T-1'))!, error: { code: 'escalated', message: 'The reviewers disagree.' } });
+    const settle = { request: request!.id, head: applied.id, action: 'settle_findings', payload: settlePayload, reason: 'Both are real.', actor: 'user' };
+    const answer = (given = settle) => asRunner(current.dir, () => current.core.locked(async () => resolveDecision(current.ports, counted(), (await current.core.jobs.read('app', 'T-1'))!, given)));
+    const followUps = async () => Object.values((await (await checkpointStore(current.ports, current.job)).load())!.decision_requests!).filter((each) => each.request.cause.kind === 'follow_up');
+    const events = async (id: string) => (await readFile(current.core.jobs.eventsPath('app', 'T-1'), 'utf8')).split('\n').filter((line) => line.includes('"type":"decision_requested"') && line.includes(`"request_id":"${id}"`)).length;
+    return { current, request: request!, settle, answer, followUps, events };
+  };
+  // The correction committed, the runner gone before offerFollowUp: the exact retry is a receipt and offers it.
+  const cut = await world();
+  const committed = await asRunner(cut.current.dir, async () => (await checkpointStore(cut.current.ports, cut.current.job)).resolveDecisionRequest({ requestId: cut.request.id, priorHead: cut.settle.head, action: cut.settle.action, payload: cut.settle.payload, actor: 'user', at: STARTED, reason: cut.settle.reason }));
+  assert.deepEqual(await cut.followUps(), []);
+  const retried = await cut.answer();
+  assert.equal(retried.result.resolution_id, committed.resolution.id);
+  const [offered] = await cut.followUps();
+  assert.deepEqual([offered?.request.cause, offered?.request.stop_code, offered?.request.stop_message], [
+    { kind: 'follow_up', correction: committed.resolution.id, effect: `decision:${cut.settle.head}`, inputs_sha256: canonicalSha256({ action: 'settle_findings', payload: settlePayload }) }, 'escalated', 'The reviewers disagree.']);
+  assert.deepEqual([await cut.events(offered!.request.id), (await cut.current.core.jobs.read('app', 'T-1'))!.error?.code], [1, DECISION_REQUESTED]);
+  assert.deepEqual((await listDecisions(cut.current.ports, (await cut.current.core.jobs.read('app', 'T-1'))!)).map((each) => each.id), [offered!.request.id]);
+  // Done: a further retry changes no byte and adds no event.
+  const bytes = await checkpointBytes(cut.current);
+  await cut.answer();
+  assert.deepEqual([await checkpointBytes(cut.current), (await cut.followUps()).length, await cut.events(offered!.request.id)], [bytes, 1, 1]);
+  // The follow-up staged, the runner gone before its event and hold: the retry is a receipt, nothing
+  // staged, the job's stop and error as they are.
+  const staged = await world();
+  const eventsBefore = await readFile(staged.current.core.jobs.eventsPath('app', 'T-1'), 'utf8');
+  const jobBefore = (await staged.current.core.jobs.read('app', 'T-1'))!;
+  await staged.answer();
+  const [first] = await staged.followUps();
+  await writeFile(staged.current.core.jobs.eventsPath('app', 'T-1'), eventsBefore);
+  await staged.current.core.jobs.write(jobBefore);
+  const stagedBytes = await checkpointBytes(staged.current);
+  await staged.answer();
+  assert.deepEqual([await checkpointBytes(staged.current), await staged.events(first!.request.id), (await staged.current.core.jobs.read('app', 'T-1'))!.error], [stagedBytes, 0, jobBefore.error]);
+  // After the hold was published (the job's stop now the follow-up's own): the retry still adds nothing.
+  await staged.current.core.jobs.write({ ...jobBefore, error: { code: DECISION_REQUESTED, message: 'Waiting.' } });
+  await staged.answer();
+  assert.deepEqual([await checkpointBytes(staged.current), (await staged.followUps()).length, await staged.events(first!.request.id), (await staged.current.core.jobs.read('app', 'T-1'))!.error],
+    [stagedBytes, 1, 0, { code: DECISION_REQUESTED, message: 'Waiting.' }]);
+  // A second correction offers its own follow-up; a retry of the first (no longer the latest) offers none.
+  const second = await staged.answer({ ...staged.settle, reason: 'Second thoughts.' });
+  const afterSecond = await checkpointBytes(staged.current);
+  await staged.answer();
+  assert.deepEqual([await checkpointBytes(staged.current), (await staged.followUps()).map((each) => each.request.cause.kind === 'follow_up' && each.request.cause.correction)],
+    [afterSecond, [first!.request.cause.kind === 'follow_up' && first!.request.cause.correction, second.result.resolution_id]]);
+});
+
+test('a correction whose follow-up was answered and rerun, the job at a later needs_human stop (the cursor moved on): the same resolve repeated is a receipt, no second follow-up, the error unchanged', async () => {
+  const current = await proposing([dispute(RERUN)]);
+  const [request] = current.requests;
+  const applied = await asRunner(current.dir, async () => {
+    const store = await checkpointStore(current.ports, current.job);
+    const { resolution } = await store.resolveDecisionRequest({ requestId: request!.id, priorHead: null, action: 'rerun', payload: null, actor: 'user', at: STARTED, reason: 'Rerun.' });
+    await store.consumeDecisionResolution(request!.id, resolution.id);
+    await store.markDecisionContinued(request!.id);
+    return resolution;
+  });
+  const settle = { request: request!.id, head: applied.id, action: 'settle_findings', payload: [{ id: 'R1', choice: 'must_fix' }, { id: 'R2', choice: 'must_fix' }], reason: 'Both are real.', actor: 'user' };
+  const resolve = (answer: { request: string; head: string | null; action: string; payload: unknown; reason: string; actor: string }) => asRunner(current.dir, () => current.core.locked(async () => resolveDecision(current.ports, counted(), (await current.core.jobs.read('app', 'T-1'))!, answer)));
+  const corrected = await resolve(settle);
+  const load = async () => (await (await checkpointStore(current.ports, current.job)).load())!;
+  const followUps = async () => Object.values((await load()).decision_requests!).filter((each) => each.request.cause.kind === 'follow_up');
+  const [followUp] = await followUps();
+  // The follow-up answered (its rerun), the review run again on the workflow (this fixture's
+  // continuation pins it to classic: undone here), the cursor moved on, a later stop.
+  await resolve({ request: followUp!.request.id, head: null, action: 'rerun', payload: null, reason: 'Go.', actor: 'user' });
+  assert.notEqual((await load()).decision_requests![followUp!.request.id]!.consumed, null);
+  await asRunner(current.dir, async () => (await checkpointStore(current.ports, current.job)).amend((next) => {
+    delete next.superseded;
+    next.counters = { ...next.counters, iterations: next.counters.iterations + 1 };
+    return true;
+  }));
+  const later = { code: 'escalated', message: 'The reviewers disagree again.' };
+  await current.core.jobs.write({ ...(await current.core.jobs.read('app', 'T-1'))!, state: 'needs_human', error: later });
+  const bytes = await checkpointBytes(current);
+  const repeated = await resolve(settle);
+  assert.equal(repeated.result.resolution_id, corrected.result.resolution_id);
+  assert.deepEqual([(await followUps()).map((each) => each.request.id), await checkpointBytes(current), (await current.core.jobs.read('app', 'T-1'))!.error], [[followUp!.request.id], bytes, later]);
+});
+
+test('a follow-up retired by a correction that is offered none (not the user\'s) no longer holds the job: it goes back to the stop the follow-up saved, and the correction shows as a manual follow-up', async () => {
+  const current = await proposing([dispute(RERUN)]);
+  const [request] = current.requests;
+  const applied = await asRunner(current.dir, async () => {
+    const store = await checkpointStore(current.ports, current.job);
+    const { resolution } = await store.resolveDecisionRequest({ requestId: request!.id, priorHead: null, action: 'rerun', payload: null, actor: 'user', at: STARTED, reason: 'Rerun.' });
+    await store.consumeDecisionResolution(request!.id, resolution.id);
+    await store.markDecisionContinued(request!.id);
+    return resolution;
+  });
+  await current.core.jobs.write({ ...(await current.core.jobs.read('app', 'T-1'))!, error: { code: 'escalated', message: 'The reviewers disagree.' } });
+  const settle = { request: request!.id, head: applied.id, action: 'settle_findings', payload: [{ id: 'R1', choice: 'must_fix' }, { id: 'R2', choice: 'must_fix' }], reason: 'Both are real.', actor: 'user' };
+  await asRunner(current.dir, () => current.core.locked(async () => resolveDecision(current.ports, counted(), (await current.core.jobs.read('app', 'T-1'))!, settle)));
+  const load = async () => (await (await checkpointStore(current.ports, current.job)).load())!;
+  const followUp = Object.values((await load()).decision_requests!).find((each) => each.request.cause.kind === 'follow_up')!;
+  assert.deepEqual([followUp.request.stop_code, followUp.request.stop_message, (await current.core.jobs.read('app', 'T-1'))!.error?.code], ['escalated', 'The reviewers disagree.', DECISION_REQUESTED]);
+  // A later correction recorded by another actor: retires the follow-up, offers none.
+  const later = await asRunner(current.dir, async () => (await checkpointStore(current.ports, current.job)).resolveDecisionRequest({ requestId: request!.id, priorHead: applied.id, action: 'settle_findings', payload: settle.payload, actor: 'user', at: STARTED, reason: 'Again.' }));
+  const entryNow = (await load()).decision_requests![request!.id]!;
+  await asRunner(current.dir, () => current.core.locked(async () => offerFollowUp(current.ports, (await current.core.jobs.read('app', 'T-1'))!, entryNow, { ...later.resolution, actor: 'arbiter' } as typeof later.resolution)));
+  const job = (await current.core.jobs.read('app', 'T-1'))!;
+  assert.deepEqual(job.error, { code: 'escalated', message: 'The reviewers disagree.' });
+  assert.deepEqual(await listDecisions(current.ports, job), []);
+  assert.equal(Object.values((await load()).decision_requests!).filter((each) => each.request.cause.kind === 'follow_up').length, 1);
+  assert.deepEqual((await readWorkflowConfirmation(current.core.jobs, job))?.manual_follow_up, [later.resolution.id]);
+});
+
+// The arbiter of a proposing job with a Codex session that answers Retry for an infrastructure
+// request (no edge routes it here: held) and settles a dispute's findings as must-fix (proposed),
+// recording the requests it was asked about in turn (the one whose attempt is reserved, running).
+const MUST_FIX_BOTH = [{ id: 'R1', choice: 'must_fix' }, { id: 'R2', choice: 'must_fix' }];
+function proposingArbiter(current: Proposing, options: ArbiterOptions = {}): { arbiter: WorkflowArbiter; asked: string[]; kick: () => void } {
+  const asked: string[] = [];
+  const session: ArbiterSession = async (prompt) => {
+    const infra = prompt.includes('"infrastructure_error"');
+    const arbitrations = (await (await checkpointStore(current.ports, current.job)).load())!.arbitrations ?? {};
+    asked.push(Object.values(arbitrations).find((record) => record.attempts.at(-1)?.outcome === 'running')!.request_id);
+    const reply = infra
+      ? { decision: 'resolve' as const, action: 'retry', payload: null, reason: 'Retry it.', assessments: [] }
+      : { decision: 'resolve' as const, action: 'settle_findings', payload: MUST_FIX_BOTH as never, reason: 'Both are real.', assessments: [] };
+    return { ok: true, reply, usage: { codex_tokens: 10 }, model: 'gpt-x', startedAt: STARTED, endedAt: STARTED };
+  };
+  const arbiter = new WorkflowArbiter(current.ports, { session, send: async (notice) => notice.channels, bwrapPath: '/usr/bin/bwrap', checkouts: async () => [], pollMs: 1, ...options });
+  const kick = (): void => arbiter.kick(() => current.core.jobs.read('app', 'T-1'), async () => assert.fail('propose mode resolves nothing'));
+  return { arbiter, asked, kick };
+}
+
+// A sibling's dispute request staged at the job's decision stop (the next origin iterations).
+async function stageSibling(current: Proposing, iterations: number): Promise<WorkflowDecisionRequestV1> {
+  const [first] = current.requests;
+  const fields = { workspace: 'app', ticket: 'T-1', created_at: STARTED, snapshot_digest: current.digest, origin: { ...first!.origin, iterations }, cause: first!.cause };
+  const request: WorkflowDecisionRequestV1 = { ...first!, id: requestId(fields), ...fields };
+  await (await checkpointStore(current.ports, current.job)).stageDecisionRequest(request);
+  return request;
+}
+
+const proposalOf = async (current: Proposing, request: WorkflowDecisionRequestV1) => {
+  const checkpoint = (await (await checkpointStore(current.ports, current.job)).load())!;
+  return currentProposal(checkpoint.decision_requests![request.id]!, checkpoint.arbitrations?.[request.id])?.action;
+};
+
+test('the arbiter takes every pending sibling in turn, urgent first, each in request-ID order: both disputes proposed for; the urgent one held, so nothing freezes', async () => {
+  const current = await proposing([dispute(), unavailable(), dispute()]);
+  const [first, infra, second] = current.requests;
+  const { arbiter, asked, kick } = proposingArbiter(current);
+  await asRunner(current.dir, async () => {
+    kick();
+    await arbiter.settled();
+  });
+  assert.deepEqual(asked, [infra!.id, ...byRequestId([first!, second!])]);
+  assert.deepEqual(await Promise.all(current.requests.map((request) => proposalOf(current, request))), ['settle_findings', undefined, 'settle_findings']);
+  assert.deepEqual(await batchesOf(current), []);
+  // sf decision list shows the three requests and none of the proposals while the urgent one is unresolved.
+  const held = await listedLines(current);
+  assert.deepEqual([held.filter((line) => line.startsWith('request ')).length, held.filter((line) => line.startsWith('proposal ') || line.startsWith('batch '))], [3, []]);
+  // Without the urgent request, the siblings' proposals freeze together as the run's one ordinary batch;
+  // while one is still to be arbitrated, sf decision list shows no proposal; frozen, each once, under its batch.
+  const ordinary = await proposing([dispute(RERUN), dispute()]);
+  const pending = await listedLines(ordinary);
+  assert.deepEqual([pending.filter((line) => line.startsWith('request ')).length, pending.filter((line) => line.startsWith('proposal ') || line.startsWith('batch '))], [2, []]);
+  const tool = proposingArbiter(ordinary);
+  await asRunner(ordinary.dir, async () => {
+    tool.kick();
+    await tool.arbiter.settled();
+  });
+  const [frozen] = await batchesOf(ordinary);
+  assert.deepEqual([frozen!.kind, frozen!.members.map((member) => member.request_id)], ['ordinary', byRequestId(ordinary.requests)]);
+  const shownLines = await listedLines(ordinary);
+  const proposals = shownLines.filter((line) => line.startsWith('proposal '));
+  assert.deepEqual([proposals.map((line) => line.split(' ')[1]), shownLines.indexOf(proposals[0]!) - shownLines.findIndex((line) => line.startsWith('batch '))], [frozen!.members.map((member) => member.request_id), 1]);
+});
+
+// sf decision list's lines for the job, as the CLI prints them.
+async function listedLines(current: Proposing): Promise<string[]> {
+  const runner = runnerOf(current);
+  const result = { decisions: await runner.listDecisions('app', 'T-1'), confirmation: await runner.decisionConfirmation('app', 'T-1') };
+  return DECISION_ANSWERS.find(([command]) => command === DECISION_COMMANDS.decisionList)![1](result).lines;
+}
+
+test('freezing waits while the runner\'s other work runs: a sibling\'s request staged meanwhile is proposed for too and joins the run\'s one ordinary batch', async () => {
+  const current = await proposing([dispute(), dispute()]);
+  let busy = true;
+  let waiting!: () => void;
+  const reached = new Promise<void>((resolve) => (waiting = resolve));
+  const { arbiter, asked, kick } = proposingArbiter(current, { working: () => (waiting(), busy) });
+  const third = await asRunner(current.dir, async () => {
+    kick();
+    await reached;
+    // Both siblings proposed for, nothing frozen while the other work runs; that work stages a third request.
+    assert.deepEqual([asked.length, await batchesOf(current)], [2, []]);
+    const staged = await stageSibling(current, 2);
+    busy = false;
+    await arbiter.settled();
+    return staged;
+  });
+  assert.equal(await proposalOf(current, third), 'settle_findings');
+  const [batch, ...others] = await batchesOf(current);
+  assert.deepEqual([others.length, batch!.kind, batch!.members.map((member) => member.request_id)], [0, 'ordinary', byRequestId([...current.requests, third])]);
+});
+
+test('a sibling staged ahead of the freeze\'s lock (with its kick, or before its kick came) sends the freeze back to arbitration: it is proposed for and joins the ordinary set; one staged after the durable freeze stays a manual request', async () => {
+  for (const kicked of [true, false]) {
+    const current = await proposing([dispute()]);
+    let staged: Promise<WorkflowDecisionRequestV1> | undefined;
+    let tool!: ReturnType<typeof proposingArbiter>;
+    // Right before the freeze takes the lock: a sibling's staging (and its kick) queued ahead of it.
+    const working = (): boolean => {
+      staged ??= current.core.locked(async () => {
+        const request = await stageSibling(current, 1);
+        if (kicked) tool.kick();
+        return request;
+      });
+      return false;
+    };
+    tool = proposingArbiter(current, { working });
+    await asRunner(current.dir, async () => {
+      tool.kick();
+      await tool.arbiter.settled();
+    });
+    const sibling = await staged!;
+    assert.deepEqual([tool.asked.length, await proposalOf(current, sibling)], [2, 'settle_findings'], `kicked: ${kicked}`);
+    const members = byRequestId([current.requests[0]!, sibling]);
+    assert.deepEqual((await batchesOf(current)).map((batch) => [batch.kind, batch.members.map((member) => member.request_id)]), [['ordinary', members]], `kicked: ${kicked}`);
+    // After the durable freeze: a third request is proposed for and stays a manual request (no second ordinary batch).
+    const late = await asRunner(current.dir, () => stageSibling(current, 2));
+    await asRunner(current.dir, async () => {
+      tool.kick();
+      await tool.arbiter.settled();
+    });
+    assert.deepEqual([await proposalOf(current, late), (await batchesOf(current)).map((batch) => batch.members.map((member) => member.request_id))], ['settle_findings', [members]], `kicked: ${kicked}`);
+  }
+});
+
+test('retired selectors: a rollback (the classic selector), a Restart (another run), a Reset (the job gone) and a classic Start are decision_batch_stale; the runner on the classic engine refuses it the same', async () => {
+  const authority = issueDecisionAuthority();
+  // A rollback: the job's claim no longer selects the workflow engine.
+  const rolled = await proposing([dispute(RERUN)], () => 'classic');
+  await asRunner(rolled.dir, async () => freezeDecisionBatches({ ...rolled.ports, settings: { ...rolled.ports.settings, engine: () => 'workflow' } } as WorkflowPorts, rolled.job));
+  const [batch] = await batchesOf(rolled);
+  const classic = new Execution(rolled.config, async () => assert.fail('no registry'), () => undefined, '', { engine: () => 'classic' });
+  await assert.rejects(classic.confirmDecisionBatch('app', 'T-1', batch!.id, 'yes', authority), refusedWith('decision_batch_stale'));
+  const runner = new Execution(rolled.config, async () => assert.fail('no registry'), () => undefined, '', { engine: () => 'classic', runner: { workspace: 'app', ticket: 'T-1' } });
+  await assert.rejects(runner.apply({ kind: 'confirm_decision_batch', batch: batch!.id, answer: 'yes', actor: 'user' }), refusedWith('decision_batch_stale'));
+  // A Restart: the same ticket, another run.
+  const restarted = await proposing([dispute(RERUN)]);
+  await freeze(restarted);
+  const [old] = await batchesOf(restarted);
+  await restarted.core.jobs.write({ ...(await restarted.core.jobs.read('app', 'T-1'))!, created_at: '2026-12-13T10:00:00.000Z' });
+  const execution = new Execution(restarted.config, async () => assert.fail('no registry'), () => undefined, '', {});
+  await assert.rejects(execution.confirmDecisionBatch('app', 'T-1', old!.id, 'yes', authority), refusedWith('decision_batch_stale'));
+  // A Reset: the job is gone.
+  await rm(restarted.dir, { recursive: true, force: true });
+  await assert.rejects(execution.confirmDecisionBatch('app', 'T-1', old!.id, 'yes', authority), refusedWith('decision_batch_stale'));
+  // A classic Start: a job of that ticket without a checkpoint.
+  const started = await world(null);
+  await rm(join(started.dir, 'workflow.checkpoint.json'));
+  const fresh = new Execution(started.config, async () => assert.fail('no registry'), () => undefined, '', {});
+  await assert.rejects(fresh.confirmDecisionBatch('app', 'T-1', old!.id, 'no', authority), refusedWith('decision_batch_stale'));
+});
+
+// A rerun the workflow routes: its review edge from the Implementer's stop to the Fix (the first of two
+// reruns takes it; the second, at the Fix not begun, goes on the classic way).
+const ROUTED = { facts: ['command_review'], transitions: [{ id: 'reviewed', from: { node: 'implement', status: 'needs_human' }, to: 'fix', when: { fact: 'command_review', equals: true }, cap: 2 }] };
+const runnerOf = (current: Proposing, resolve: (name: string) => Promise<Workspace> = async () => assert.fail('no registry')) =>
+  new Execution(current.config, resolve, () => undefined, '', { runner: { workspace: 'app', ticket: 'T-1' } });
+const pickupSide = (current: Proposing, going: ReturnType<typeof counted>) => new WorkflowRecovery(current.ports, () => ({ workspace: 'app', ticket: 'T-1' }), async () => undefined, () => undefined, { goOn: going.goOn, admit: admitAll });
+
+test('a Yes cut between a member\'s consumption and its application: the pickup of open continuations leaves its staged continuation to the batch\'s replay, which applies it once; the last member is carried out once; a second pickup changes nothing', async () => {
+  const current = await proposing([dispute(RERUN), dispute(RERUN)], undefined, PROPOSE, ROUTED);
+  const store = await checkpointStore(current.ports, current.job);
+  // The Implementer's attempt completed at its stop: the edge routes from its result.
+  await asRunner(current.dir, async () => {
+    const at = (await store.load())!.position;
+    await store.completeAttempt({ stepId: 'implement', attempt: at.attempt!, status: 'needs_human', findings: [] }, {});
+  });
+  await freeze(current);
+  const [batch] = await batchesOf(current);
+  assert.deepEqual([batch!.manual, batch!.members.length], [false, 2]);
+  const [first, second] = batch!.members;
+  // The Yes committed and its first member consumed (its workflow decision staged with it), the runner cut before the decision was applied.
+  await asRunner(current.dir, async () => {
+    const answered = await store.answerDecisionBatch(batch!.id, 'yes', STARTED);
+    const checkpoint = (await store.load())!;
+    const resolution = confirmedResolution(answered.batch, first!, checkpoint.decision_requests)!;
+    const staged = await consumeAnswer(current.job, store, checkpoint, (await store.snapshot())!.payload.workflow, checkpoint.decision_requests![first!.request_id]!.request, 'rerun_review', resolution.id, false);
+    assert.equal(staged?.kind, 'advance');
+  });
+  const going = counted();
+  const side = pickupSide(current, going);
+  await asRunner(current.dir, () => side.reconcile());
+  const after = (await store.load())!;
+  const key = `decision:${after.decision_requests![first!.request_id]!.consumed}`;
+  assert.deepEqual([first, second].map((member) => [after.decision_requests![member!.request_id]!.consumed !== null, after.decision_requests![member!.request_id]!.continued]), [[true, true], [true, true]]);
+  assert.deepEqual([after.decisions.applied.filter((id) => id === key).length, typeof after.continuations![key]?.continued_at, after.position.stepId, going.calls], [1, 'string', 'fix', ['goOn']]);
+  await asRunner(current.dir, () => side.reconcile());
+  assert.deepEqual([(await store.load())!.decisions.applied.filter((id) => id === key).length, going.calls], [1, ['goOn']]);
+});
+
+test('a last continuation off the workflow beside another pending request is never committed: the rerun no edge routes and the urgent Retry are frozen manual; Yes through the runner\'s dispatch is stale with no byte changed; the job stays at its stop and every request stays answerable; alone, the rerun is confirmed', async () => {
+  for (const made of [[dispute(RERUN), dispute()], [unavailable({ action: 'retry', payload: null }), dispute()]]) {
+    const current = await routed(made);
+    await freeze(current);
+    const [batch] = await batchesOf(current);
+    assert.deepEqual([batch!.manual, batch!.members.map((member) => member.request_id)], [true, [current.requests[0]!.id]]);
+    const bytes = await checkpointBytes(current);
+    await assert.rejects(runnerOf(current).apply({ kind: 'confirm_decision_batch', batch: batch!.id, answer: 'yes', actor: 'user' }), refusedWith('decision_batch_stale'));
+    assert.deepEqual(await checkpointBytes(current), bytes);
+    const job = (await current.core.jobs.read('app', 'T-1'))!;
+    assert.deepEqual([job.state, job.error?.code, job.workflow_superseded], ['needs_human', DECISION_REQUESTED, undefined]);
+    assert.deepEqual((await listDecisions(current.ports, job)).map((each) => each.id).sort(), byRequestId(current.requests));
+  }
+  const alone = await proposing([dispute(RERUN)]);
+  await freeze(alone);
+  const [batch] = await batchesOf(alone);
+  assert.equal(batch!.manual, false);
+  assert.equal((await confirm(alone, batch!.id, 'yes')).receipt.answer, 'yes');
+});
+
+test('a correction at a protected stop is offered no follow-up: a failed hook\'s stop (no infrastructure binding) and a guarded step\'s keep their code and message, nothing is staged, and the correction shows as a manual follow-up', async () => {
+  for (const error of [{ code: HOOK_FAILED, message: 'A workflow hook failed.' }, { code: 'builtin_unavailable', message: 'A builtin was unavailable.' }]) {
+    const current = await proposing([dispute(RERUN)], undefined, { caps: PROPOSE.caps, disputes: PROPOSE.disputes });
+    const [request] = current.requests;
+    const applied = await asRunner(current.dir, async () => {
+      const store = await checkpointStore(current.ports, current.job);
+      const { resolution } = await store.resolveDecisionRequest({ requestId: request!.id, priorHead: null, action: 'rerun', payload: null, actor: 'user', at: STARTED, reason: 'Rerun.' });
+      await store.consumeDecisionResolution(request!.id, resolution.id);
+      await store.markDecisionContinued(request!.id);
+      return resolution;
+    });
+    await current.core.jobs.write({ ...(await current.core.jobs.read('app', 'T-1'))!, error });
+    const settle = { request: request!.id, head: applied.id, action: 'settle_findings', payload: MUST_FIX_BOTH, reason: 'Both are real.', actor: 'user' };
+    const corrected = await asRunner(current.dir, () => current.core.locked(async () => resolveDecision(current.ports, counted(), (await current.core.jobs.read('app', 'T-1'))!, settle)));
+    const job = (await current.core.jobs.read('app', 'T-1'))!;
+    const checkpoint = (await (await checkpointStore(current.ports, job)).load())!;
+    assert.deepEqual([job.state, job.error], ['needs_human', error], error.code);
+    assert.deepEqual(Object.values(checkpoint.decision_requests!).filter((each) => each.request.cause.kind === 'follow_up'), [], error.code);
+    assert.deepEqual((await readWorkflowConfirmation(current.core.jobs, job))?.manual_follow_up, [corrected.result.resolution_id], error.code);
+  }
+});
+
+test('a correction at an agent\'s native hold is offered no follow-up: a login hold published from MR preparation keeps its code and message, nothing is staged, the correction shows as a manual follow-up, and Go on still prepares the MR again; so for a native sandbox refusal and a missing pinned skill', async () => {
+  const holds: (AgentHold | { code: string; message: string })[] = [
+    { kind: 'needs_human', code: WORKFLOW_AUTH_REFRESH_REQUIRED, message: AUTH_REFRESH_INSTRUCTION, vendor: 'claude' },
+    { code: 'sandbox_unavailable', message: sandboxStopMessage('bwrap_missing') },
+    { code: 'skill_unavailable', message: 'The pinned skill is missing.' },
+  ];
+  for (const hold of holds) {
+    const current = await proposing([dispute(RERUN)], undefined, { caps: PROPOSE.caps, disputes: PROPOSE.disputes });
+    const [request] = current.requests;
+    const applied = await asRunner(current.dir, async () => {
+      const store = await checkpointStore(current.ports, current.job);
+      const { resolution } = await store.resolveDecisionRequest({ requestId: request!.id, priorHead: null, action: 'rerun', payload: null, actor: 'user', at: STARTED, reason: 'Rerun.' });
+      await store.consumeDecisionResolution(request!.id, resolution.id);
+      await store.markDecisionContinued(request!.id);
+      return resolution;
+    });
+    // The later MR preparation step held: the login hold as the launch publishes it; the others as their stops read.
+    const { error: _published, ...read } = (await current.core.jobs.read('app', 'T-1'))!;
+    const preparing: Job = { ...read, state: 'preparing_mr' };
+    await current.core.jobs.write(preparing);
+    await ('kind' in hold ? publishHold(current.ports, preparing, { ok: false, hold }, { action: 'mr_turn_end' }) : current.core.transition(preparing, 'needs_human', 'mr_turn_end', hold));
+    const before = (await current.core.jobs.read('app', 'T-1'))!;
+    const stop = { code: hold.code, message: hold.message };
+    assert.deepEqual([before.state, before.error], ['needs_human', stop], hold.code);
+    const settle = { request: request!.id, head: applied.id, action: 'settle_findings', payload: MUST_FIX_BOTH, reason: 'Both are real.', actor: 'user' };
+    const corrected = await asRunner(current.dir, () => current.core.locked(async () => resolveDecision(current.ports, counted(), (await current.core.jobs.read('app', 'T-1'))!, settle)));
+    const job = (await current.core.jobs.read('app', 'T-1'))!;
+    const checkpoint = (await (await checkpointStore(current.ports, job)).load())!;
+    assert.deepEqual([job.state, job.error], ['needs_human', stop], hold.code);
+    assert.deepEqual(Object.values(checkpoint.decision_requests!).filter((each) => each.request.cause.kind === 'follow_up'), [], hold.code);
+    assert.deepEqual((await readWorkflowConfirmation(current.core.jobs, job))?.manual_follow_up, [corrected.result.resolution_id], hold.code);
+    // Go on's route stays open: no pending decision refuses it, and at a held step it prepares the MR again.
+    await refusePendingDecision(current.ports, job);
+    assert.equal(await heldPreparation(current.core.jobs, job, 'Go on.'), hold.code !== 'skill_unavailable', hold.code);
+  }
+});
+
+test('the pickup runs a consumed guarded Retry as the dispatch runs it live: on the workflow, never pinned; a Retry at a stop that is not guarded is pinned in its journal', async () => {
+  for (const guarded of [true, false]) {
+    const current = await world();
+    const store = await checkpointStore(current.ports, current.job);
+    const cause: DecisionCause = guarded ? { kind: 'infrastructure', code: 'builtin_unavailable', phase: 'prelaunch', reason: 'capability_missing' } : { kind: 'infrastructure', code: 'tests_unavailable' };
+    const at = (await store.load())!;
+    const fields = { workspace: 'app', ticket: 'T-1', created_at: STARTED, snapshot_digest: (await store.snapshot())!.digest, origin: { step_id: at.position.stepId, attempt: at.position.attempt, iterations: at.counters.iterations }, cause };
+    const request: WorkflowDecisionRequestV1 = {
+      schema_version: 1, id: requestId(fields), ...fields, category: 'infrastructure_error', binding: 'infra', mode: 'human', offers: offersFor(BINDINGS.infra as DecisionBinding, ['retry', 'stop']), evidence: [], requested_at: STARTED,
+      stop_code: cause.code, stop_message: 'The step could not run.',
+    };
+    // Committed and consumed in its journal, the runner cut before the native Retry ran.
+    await asRunner(current.dir, async () => {
+      await store.stageDecisionRequest(request);
+      const { resolution } = await store.resolveDecisionRequest({ requestId: request.id, priorHead: null, action: 'retry', payload: null, actor: 'user', at: STARTED, reason: 'Again.' });
+      await consumeAnswer(current.job, store, (await store.load())!, (await store.snapshot())!.payload.workflow, request, 'retry', resolution.id, true);
+    });
+    await current.core.transition(current.job, 'needs_human', 'verdict', { code: DECISION_REQUESTED, message: WAITING });
+    const route = replayClassicRoute((job, work) => current.core.pinOnFirstChange(job, 'command', work), (job, key, work) => withJournal(current.core.jobs, current.config.stateDir, job, key, work),
+      async () => current.core.transition((await current.core.jobs.read('app', 'T-1'))!, 'preparing_mr', 'prepare_mr'));
+    await asRunner(current.dir, async () => resumeDecisions(current.ports, continuations, (await current.core.jobs.read('app', 'T-1'))!, (await store.load())!, route));
+    const job = (await current.core.jobs.read('app', 'T-1'))!;
+    assert.deepEqual([job.state, job.workflow_superseded, (await store.load())!.superseded], ['preparing_mr', guarded ? undefined : 'command', guarded ? undefined : 'command'], `guarded: ${guarded}`);
+  }
+});
+
+test('an exact repeat of a Yes queued before the pickup carried it out (its classic going on pinned the run) is its receipt through the runner\'s dispatch; another answer is stale', async () => {
+  const current = await proposing([dispute(RERUN)]);
+  await freeze(current);
+  const [batch] = await batchesOf(current);
+  await asRunner(current.dir, async () => (await checkpointStore(current.ports, current.job)).answerDecisionBatch(batch!.id, 'yes', STARTED));
+  // sf serve answers a repeat with its receipt, a member left or not (one queued earlier still reaches the runner).
+  assert.deepEqual(await recordedReceipt(current.ports, (await current.core.jobs.read('app', 'T-1'))!, batch!.id, 'yes'), { batch_id: batch!.id, answer: 'yes', answered_at: STARTED });
+  // The runner's recovery first: the member carried out, the run pinned by its classic going on.
+  const going = counted();
+  await asRunner(current.dir, () => pickupSide(current, going).reconcile());
+  assert.deepEqual([going.calls, (await current.core.jobs.read('app', 'T-1'))!.workflow_superseded], [['goOn'], 'command']);
+  // Then the queued repeat reaches the dispatch: its receipt, nothing carried out again.
+  const runner = runnerOf(current);
+  assert.deepEqual(await runner.apply({ kind: 'confirm_decision_batch', batch: batch!.id, answer: 'yes', actor: 'user' }), { batch_id: batch!.id, answer: 'yes', answered_at: STARTED });
+  await assert.rejects(runner.apply({ kind: 'confirm_decision_batch', batch: batch!.id, answer: 'no', actor: 'user' }), refusedWith('decision_batch_stale'));
+  assert.deepEqual(going.calls, ['goOn']);
+});
+
+test('No revalidates the frozen members first: a settlement whose ledger entry was settled since the freeze is stale with no byte changed, and shown stale (sf decision list\'s batch row, the job page\'s disposition, which has no controls); unchanged, No is recorded', async () => {
+  // What sf decision list prints for the job, and the disposition the job page renders (its controls only for pending).
+  const shown = async (current: Proposing) => {
+    const view = await runnerOf(current).decisionConfirmation('app', 'T-1');
+    const listed = DECISION_ANSWERS.find(([command]) => command === DECISION_COMMANDS.decisionList)![1]({ decisions: [], confirmation: view }).lines;
+    return [view?.batches.map((each) => each.disposition), listed.filter((line) => line.startsWith('batch '))];
+  };
+  for (const settledSince of [true, false]) {
+    const current = await proposing([dispute({ action: 'settle_findings', payload: MUST_FIX_BOTH })]);
+    await freeze(current);
+    const [batch] = await batchesOf(current);
+    assert.equal(batch!.manual, false);
+    assert.deepEqual(await shown(current), [['pending'], [`batch app/T-1@${batch!.id} ordinary pending`]]);
+    // The ledger is an input the dashboard's follower watches for this batch (a change of it alone is news).
+    assert.ok((await readConfirmation(current.core.jobs, await jobNow(current))).inputs.includes(join(current.dir, 'ledger.json')));
+    if (settledSince) {
+      const settled = settleItems(await current.core.jobs.readLedger('app', 'T-1'), [{ id: 'R1', choice: 'must_fix' }] as SettleItem[], 'By hand.', STARTED);
+      assert.ok(typeof settled !== 'string');
+      await current.core.jobs.writeLedger('app', 'T-1', settled.ledger);
+      assert.deepEqual(await shown(current), [['stale'], [`batch app/T-1@${batch!.id} ordinary stale`]]);
+      const bytes = await checkpointBytes(current);
+      await assert.rejects(confirm(current, batch!.id, 'no'), refusedWith('decision_batch_stale'));
+      assert.deepEqual(await checkpointBytes(current), bytes);
+    } else {
+      assert.equal((await confirm(current, batch!.id, 'no')).receipt.answer, 'no');
+    }
+  }
+});
+
+// A triage held in propose mode, the arbiter's selection of C1 proposed and frozen (admitOf: the selection's Fix admission in its world).
+async function triageBatch(admitOf: (current: TriageWorld) => Admit | undefined = () => undefined) {
+  const arbitration = { actions: ['select_comments'], disputed_vendors: { claude: 'judge_x', codex: 'judge_c' } };
+  const reply = { decision: 'resolve' as const, action: 'select_comments', payload: ['C1'], reason: 'A clear change request.', assessments: [] };
+  const current = await triageWorld(roots, { comments: { ...TRIAGE_BINDING.comments, mode: 'propose', arbitration } });
+  const { job } = await holdTriage(current);
+  const store = await checkpointStore(current.ports, job);
+  const request = Object.keys((await store.load())!.decision_requests!)[0]!;
+  const session = async () => ({ ok: true as const, reply, usage: { codex_tokens: 100 }, model: 'gpt-x', startedAt: STARTED, endedAt: STARTED });
+  const arbiter = new WorkflowArbiter(current.ports, { session, send: async () => ({ desktop: 'off' as const, ntfy: 'off' as const }), bwrapPath: '/usr/bin/bwrap', checkouts: async () => [] });
+  const calls: string[] = [];
+  const resolveAs = (answer: Parameters<typeof resolveDecision>[3], grant: Parameters<typeof resolveDecision>[4]) => current.ports.locks.locked(() => resolveDecision(current.ports, triageContinuations(calls), job, answer, grant));
+  assert.equal(await asRunner(current.dir, () => arbiter.arbitrate(job, resolveAs)), 'proposed');
+  await asRunner(current.dir, async () => freezeDecisionBatches(current.ports, (await current.core.jobs.read('app', 'T-1'))!, admitOf(current)));
+  const batches = Object.values((await store.load())!.decision_batches ?? {});
+  return { current, store, request, batches, batch: batches[0]!, calls };
+}
+
+test('triage, propose mode, through confirmation: the arbiter\'s selection alone is the run\'s ordinary batch; Yes settles it through the triage\'s own chain, its Fix from the stop as the user\'s; a cut after the commit is replayed by the pickup once; without its Fix\'s admission it is frozen manual', async () => {
+  const fix = 'fix needs_human true From the last review of iteration 1:\n- C1 `src/a.ts:7`: [change] Validate input';
+  const unproved = await triageBatch();
+  assert.equal(unproved.batch.manual, true);
+  for (const cut of [false, true]) {
+    const { current, store, request, batches, batch, calls } = await triageBatch(() => admitAll);
+    assert.deepEqual([batches.length, batch.kind, batch.manual, batch.members.map((member) => [member.request_id, member.action, member.payload])], [1, 'ordinary', false, [[request, 'select_comments', ['C1']]]]);
+    if (cut) {
+      await asRunner(current.dir, () => store.answerDecisionBatch(batch.id, 'yes', STARTED));
+      const side = new WorkflowRecovery(current.ports, () => ({ workspace: 'app', ticket: 'T-1' }), async () => undefined, () => undefined, { ...triageContinuations(calls), admit: admitAll });
+      await asRunner(current.dir, () => side.reconcile());
+      await asRunner(current.dir, () => side.reconcile());
+    } else {
+      const confirmed = await asRunner(current.dir, async () => confirmBatch(current.ports, triageContinuations(calls), (await current.core.jobs.read('app', 'T-1'))!, { kind: 'confirm_decision_batch', batch: batch.id, answer: 'yes', actor: 'user' }, admitAll));
+      assert.equal(confirmed.receipt.answer, 'yes');
+    }
+    assert.deepEqual(calls, [fix], `cut: ${cut}`);
+    const entry = (await store.load())!.decision_requests![request]!;
+    assert.deepEqual([entry.resolutions.map((each) => each.actor), entry.consumed, entry.continued], [['user'], entry.head, true], `cut: ${cut}`);
+  }
+});
+
+// The workspace's checkout of a triage world's job (its branch T-1-x not checked out), the Task file
+// there referring to the image 1.png, which is there; admitOf: the job's runner's admission
+// (TurnsPart.admitFix through Execution's Admit) on the triage world's state.
+async function triageCheckout(): Promise<{ checkout: string; image: string; admitOf: (current: TriageWorld) => Admit }> {
+  const checkout = await mkdtemp(join(tmpdir(), 'sf-triage-checkout-'));
+  roots.push(checkout);
+  execFileSync('git', ['init', '-q', '-b', 'main', checkout]);
+  await writeFile(join(checkout, 'a.txt'), 'a\n');
+  git(checkout, 'add', '-A');
+  git(checkout, 'commit', '-q', '-m', 'init');
+  git(checkout, 'branch', 'T-1-x');
+  await mkdir(join(checkout, '.software-factory', 'T-1'), { recursive: true });
+  await writeFile(join(checkout, '.software-factory', 'T-1.md'), `${task('T-1', 'Triage')}\n![](T-1/1.png)\n`);
+  const image = join(checkout, '.software-factory', 'T-1', '1.png');
+  await writeFile(image, PNG);
+  const workspace = { name: 'app', readCheckout: checkout, workCheckout: checkout } as unknown as Workspace;
+  const admitOf = (current: TriageWorld): Admit => new Execution({ stateDir: current.root, worktreeRoot: join(current.root, 'worktrees'), checkAfterStartMin: 15, checkAfterFixMin: 5, review: true, gate: { on: true }, maxIterations: 3, gateMaxRounds: 5 } as Config,
+    async () => workspace, () => undefined, '', { runner: { workspace: 'app', ticket: 'T-1' } }).admission;
+  return { checkout, image, admitOf };
+}
+
+// A PNG's signature and a body: what the Task's image check takes as a PNG.
+const PNG = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.from('png-body')]);
+
+test('a batched triage selection admits its Fix from the stop as the Fix takes it: the job\'s branch checked out in the user\'s checkout since the freeze refuses the Yes branch_in_checkout before the receipt, no byte changed (request, cursor, counters), no Fix; a committed Yes the pickup finds so stays unconsumed with its receipt; the branch free again, its Fix goes once', async () => {
+  const { checkout, admitOf } = await triageCheckout();
+  const { current, store, request, batch, calls } = await triageBatch(admitOf);
+  assert.equal(batch.manual, false, 'the branch free at the freeze: admitted');
+  const admit = admitOf(current);
+  git(checkout, 'switch', '-q', 'T-1-x');
+  const checkpointFile = () => readFile(join(current.dir, 'workflow.checkpoint.json'));
+  const bytes = await checkpointFile();
+  const yes = { kind: 'confirm_decision_batch' as const, batch: batch.id, answer: 'yes' as const, actor: 'user' as const };
+  await assert.rejects(asRunner(current.dir, async () => confirmBatch(current.ports, triageContinuations(calls), (await current.core.jobs.read('app', 'T-1'))!, yes, admit)), refusedWith('branch_in_checkout'));
+  assert.deepEqual([await checkpointFile(), calls], [bytes, []]);
+  // A Yes committed (its receipt and resolution) and cut before its consumption: the pickup admits it again and leaves it.
+  await asRunner(current.dir, () => store.answerDecisionBatch(batch.id, 'yes', STARTED));
+  const committed = (await store.load())!;
+  const side = new WorkflowRecovery(current.ports, () => ({ workspace: 'app', ticket: 'T-1' }), async () => undefined, () => undefined, { ...triageContinuations(calls), admit });
+  await asRunner(current.dir, () => side.reconcile());
+  const left = (await store.load())!;
+  const entry = left.decision_requests![request]!;
+  assert.deepEqual([left.decision_batches![batch.id]!.receipt?.answer, entry.consumed, entry.resolutions.length, left.position, left.counters, left.continuations ?? {}, calls],
+    ['yes', null, 1, committed.position, committed.counters, committed.continuations ?? {}, []]);
+  // The branch back out of the checkout: consumed and its Fix sent once.
+  git(checkout, 'switch', '-q', 'main');
+  await asRunner(current.dir, () => side.reconcile());
+  await asRunner(current.dir, () => side.reconcile());
+  const done = (await store.load())!.decision_requests![request]!;
+  assert.deepEqual([calls, done.consumed, done.continued], [['fix needs_human true From the last review of iteration 1:\n- C1 `src/a.ts:7`: [change] Validate input'], done.head, true]);
+});
+
+test('a batched triage selection\'s Fix admission resolves the Fix step it routes to, not begun yet, as its launch will: the workflow\'s Fix with no session setting is fresh (the job has no fix_session), so the Task\'s image gone since the freeze refuses the Yes attachment_invalid before the receipt, no byte changed, no Fix; a committed Yes the pickup finds so stays unconsumed; the image back, its Fix goes once', async () => {
+  const { image, admitOf } = await triageCheckout();
+  const { current, store, request, batch, calls } = await triageBatch(admitOf);
+  assert.deepEqual([batch.manual, current.job.fix_session, current.workflow.flow.kind === 'sequential' && current.workflow.flow.children.find((child) => child.id === 'fix')], [false, undefined, { id: 'fix', executor: 'claude', action: 'fix', when: { fact: 'fix_due', equals: true } }]);
+  const admit = admitOf(current);
+  await rm(image);
+  const checkpointFile = () => readFile(join(current.dir, 'workflow.checkpoint.json'));
+  const bytes = await checkpointFile();
+  const yes = { kind: 'confirm_decision_batch' as const, batch: batch.id, answer: 'yes' as const, actor: 'user' as const };
+  await assert.rejects(asRunner(current.dir, async () => confirmBatch(current.ports, triageContinuations(calls), (await current.core.jobs.read('app', 'T-1'))!, yes, admit)), refusedWith('attachment_invalid'));
+  assert.deepEqual([await checkpointFile(), calls], [bytes, []]);
+  // A Yes committed and cut before its consumption: the pickup admits it again and leaves it.
+  await asRunner(current.dir, () => store.answerDecisionBatch(batch.id, 'yes', STARTED));
+  const committed = (await store.load())!;
+  const side = new WorkflowRecovery(current.ports, () => ({ workspace: 'app', ticket: 'T-1' }), async () => undefined, () => undefined, { ...triageContinuations(calls), admit });
+  await asRunner(current.dir, () => side.reconcile());
+  const left = (await store.load())!;
+  const entry = left.decision_requests![request]!;
+  assert.deepEqual([left.decision_batches![batch.id]!.receipt?.answer, entry.consumed, entry.resolutions.length, left.position, left.counters, left.continuations ?? {}, calls],
+    ['yes', null, 1, committed.position, committed.counters, committed.continuations ?? {}, []]);
+  await writeFile(image, PNG);
+  await asRunner(current.dir, () => side.reconcile());
+  await asRunner(current.dir, () => side.reconcile());
+  const done = (await store.load())!.decision_requests![request]!;
+  assert.deepEqual([calls.length, done.consumed, done.continued], [1, done.head, true]);
+});
+
+test('a pending batch of a job that finished (an Abort) shows stale: nothing answers it any more; an answered one keeps its receipt', async () => {
+  const view = async (current: Proposing) => (await readWorkflowConfirmation(current.core.jobs, (await current.core.jobs.read('app', 'T-1'))!))!.batches.map((each) => [each.disposition, each.receipt?.answer ?? null]);
+  const abort = async (current: Proposing) => current.core.transition((await current.core.jobs.read('app', 'T-1'))!, 'aborted', 'abort');
+  const pending = await proposing([dispute(RERUN)]);
+  await freeze(pending);
+  assert.deepEqual(await view(pending), [['pending', null]]);
+  await abort(pending);
+  assert.deepEqual(await view(pending), [['stale', null]]);
+  const answered = await proposing([dispute(RERUN)]);
+  await freeze(answered);
+  await confirm(answered, (await batchesOf(answered))[0]!.id, 'no');
+  await abort(answered);
+  assert.deepEqual(await view(answered), [['no', 'no']]);
+});
+
+test('a follow-up (mode human) is never arbitrated, whatever its category\'s binding: hold authority, nothing outstanding for a runner, no arbiter launched; its human rerun stays listed', async () => {
+  const current = await proposing([dispute(RERUN)]);
+  const [request] = current.requests;
+  const applied = await asRunner(current.dir, async () => {
+    const store = await checkpointStore(current.ports, current.job);
+    const { resolution } = await store.resolveDecisionRequest({ requestId: request!.id, priorHead: null, action: 'rerun', payload: null, actor: 'user', at: STARTED, reason: 'Rerun.' });
+    await store.consumeDecisionResolution(request!.id, resolution.id);
+    await store.markDecisionContinued(request!.id);
+    return resolution;
+  });
+  const settle = { request: request!.id, head: applied.id, action: 'settle_findings', payload: MUST_FIX_BOTH, reason: 'Both are real.', actor: 'user' };
+  await asRunner(current.dir, () => current.core.locked(async () => resolveDecision(current.ports, counted(), (await current.core.jobs.read('app', 'T-1'))!, settle)));
+  const store = await checkpointStore(current.ports, current.job);
+  const followUp = Object.values((await store.load())!.decision_requests!).find((each) => each.request.cause.kind === 'follow_up')!;
+  assert.notEqual(followUp.request.origin.attempt, null, 'its origin attempt is recorded');
+  assert.equal(arbiterAuthority((await store.snapshot())!.payload.workflow, followUp.request, 'app'), 'hold');
+  const job = (await current.core.jobs.read('app', 'T-1'))!;
+  assert.equal(await arbitrationOutstanding(current.ports, job), false);
+  const { arbiter, asked, kick } = proposingArbiter(current);
+  await asRunner(current.dir, async () => {
+    kick();
+    await arbiter.settled();
+  });
+  assert.deepEqual([asked, (await store.load())!.arbitrations?.[followUp.request.id]], [[], undefined]);
+  assert.deepEqual((await listDecisions(current.ports, job)).map((each) => each.id), [followUp.request.id]);
+});
+
+// The user's Yes through the job's runner (its dispatch and its own native checks: ControlPart.checkRequest).
+const yesThroughRunner = (current: Proposing, batch: string, resolve?: (name: string) => Promise<Workspace>) =>
+  asRunner(current.dir, () => runnerOf(current, resolve).apply({ kind: 'confirm_decision_batch', batch, answer: 'yes', actor: 'user' }));
+const jobNow = async (current: Proposing): Promise<Job> => (await current.core.jobs.read('app', 'T-1'))!;
+
+// The iteration's Claude review (clean, or with a major finding) and its clean gate, as the reviewers record them.
+async function reviewed(current: Proposing, review: 'clean' | 'major'): Promise<void> {
+  const at = { started_at: STARTED, ended_at: STARTED };
+  const items = review === 'clean' ? [] : [{ path: 'src/a.ts', problem: 'It breaks.', expected: 'It works.', severity: 'major' as const, reopens: '', caused_by: '' }];
+  await mkdir(current.core.jobs.iterationDir('app', 'T-1', 1), { recursive: true });
+  await current.core.jobs.writeReview('app', 'T-1', 1, { reviewer: 'claude', verdict: review === 'clean' ? 'clean' : 'fix', summary: 'Read.', items, accepted_sensitive: [], cost_usd: 0.1, ...at });
+  await current.core.jobs.writeGate('app', 'T-1', 1, { reviewer: 'codex', verdict: 'clean', summary: 'Fine.', items: [], accepted_sensitive: [], tokens: { input: 1, cached_input: 0, output: 1 }, ...at });
+}
+// What a Yes left of the batch's one member: its receipt, the request's consumption and its resolutions.
+const memberState = async (current: Proposing, batch: string) => {
+  const checkpoint = (await (await checkpointStore(current.ports, current.job)).load())!;
+  const entry = checkpoint.decision_requests![current.requests[0]!.id]!;
+  return { receipt: checkpoint.decision_batches![batch]!.receipt?.answer ?? null, consumed: entry.consumed !== null, resolutions: entry.resolutions.length };
+};
+
+test('a batched Retry runs the native Retry\'s own checks before its Yes is recorded: without a clean Claude review of the iteration (#retryAccepted) the Yes is refused in the Retry\'s words, no byte changed, nothing consumed; with one, the Yes is recorded, consumed and the Retry runs into MR preparation; no native check given, unproved', async () => {
+  const unproved = await routed([unavailable({ action: 'retry', payload: null })]);
+  await freeze(unproved, null);
+  assert.equal((await batchesOf(unproved))[0]!.manual, true);
+  const retry = await routed([unavailable({ action: 'retry', payload: null })]);
+  await freeze(retry);
+  const [batch] = await batchesOf(retry);
+  assert.equal(batch!.manual, false);
+  await reviewed(retry, 'major');
+  const bytes = await checkpointBytes(retry);
+  await assert.rejects(yesThroughRunner(retry, batch!.id), refusedWith('invalid_state', 'sf retry needs a clean Claude review of the last iteration (1); tell the Implementer to go on.'));
+  assert.deepEqual([await checkpointBytes(retry), await memberState(retry, batch!.id), (await jobNow(retry)).error?.code], [bytes, { receipt: null, consumed: false, resolutions: 0 }, DECISION_REQUESTED]);
+  // The review clean now: admitted. The Retry runs (MR preparation resolves the workspace first, which this runner refuses).
+  await reviewed(retry, 'clean');
+  const resolved: string[] = [];
+  const noWorkspace = async (name: string): Promise<Workspace> => {
+    resolved.push(name);
+    throw new FactoryError('workspace_unknown', `No workspace ${name}.`);
+  };
+  await assert.rejects(yesThroughRunner(retry, batch!.id, noWorkspace), refusedWith('workspace_unknown', 'No workspace app.'));
+  // Asked twice: by the member's eligibility (its facts, which take a refusal as no workspace), then by the Retry's MR preparation
+  // (prepareWorkflowClean), whose refusal is the reply; the job is back at its hold, the consumed answer repeatable.
+  assert.deepEqual([await memberState(retry, batch!.id), resolved, (await jobNow(retry)).error?.code], [{ receipt: 'yes', consumed: true, resolutions: 1 }, ['app', 'app'], DECISION_REQUESTED]);
+});
+
+// The job's iteration 1 reviewed clean by Claude, as the review round captured it: its verified
+// result and the round's capture (the arbiter's latest Claude review reads both).
+async function cleanRound(current: World): Promise<void> {
+  const scrub = new Redactor({ cwd: '/work/app', env: {}, secrets: [] });
+  const iterationDir = current.core.jobs.iterationDir('app', 'T-1', 1);
+  await mkdir(iterationDir, { recursive: true });
+  const attempt = attemptId(STARTED);
+  const metrics = metricsOf({ startedAt: STARTED, endedAt: STARTED, costUsd: 0.1, role: 'joint' }, scrub);
+  await writeResultAt(join(iterationDir, 'review.json'), verdictResult('claude_review', 1, { items: [] } as never, 'claude', metrics, scrub, attempt));
+  const path = canonicalResultPath('claude_review', 1, attempt)!;
+  const status = (JSON.parse(await readFile(join(current.dir, path), 'utf8')) as { status: string }).status;
+  const child = (eligibility: string, ref: { id: string; path: string } | null, childStatus: string | null) => ({ eligibility, origin: ref === null ? null : 'fresh', result_attempt: ref, status: childStatus, gap: null, findings: [], dropped: [] });
+  await writeFile(join(iterationDir, 'review-round-20261212T100000000Z-0123abcd.json'), JSON.stringify({
+    schema_version: 1, job_created_at: STARTED, iteration: 1, captured_at: STARTED, group_attempt: '20261212T100000000Z-0123abcd', place: 'joint',
+    children: { claude_review: child('eligible', { id: attempt, path }, status), codex_gate: child('disabled', null, null) },
+    policy: {}, ledger: { before: [], proposed: null }, classic: { kind: 'simplify', code: null, step: null },
+  }));
+}
+
+test('a batched Accept runs the native Accept\'s own checks before its Yes is recorded: a clean review whose acceptance of a marked path is gone since the freeze refuses the Yes in the Accept\'s words, no byte changed, nothing consumed; a committed Yes the pickup finds so stays unconsumed; at the Fix round limit and for a Skip the native rule holds as well', async () => {
+  const marked = '.github/workflows/ci.yml';
+  const churn: Made = { category: 'cap_reached', binding: 'caps', cause: { kind: 'cap', code: 'review_churn', limit: 3, used: 3, waived_ids: [] }, allowed: ['stop', 'accept'], proposal: { action: 'accept', payload: null }, stop: 'review_churn' };
+  // An Accept command edge at the implement step's stop: the arbiter's Accept is routed, so its proposal stands.
+  const current = await routed([churn], { facts: ['command_accept'], transitions: [{ id: 'accepted', from: { node: 'implement', status: 'needs_human' }, to: 'fix', when: { fact: 'command_accept', equals: true }, cap: 2 }] });
+  const at = { started_at: STARTED, ended_at: STARTED };
+  const review = (accepted: string[]) => current.core.jobs.writeReview('app', 'T-1', 1, { reviewer: 'claude', verdict: 'clean', summary: 'Read.', items: [], accepted_sensitive: accepted, cost_usd: 0.1, ...at });
+  // The round's capture the arbiter's rules read (its Claude review clean), then the review and gate records the Accept reads.
+  await cleanRound(current);
+  await reviewed(current, 'clean');
+  const meta = { iteration: 1, ...at, denials: [], changed_files: [], files: [{ path: marked, status: 'added', sensitive: 'undeclared', scope: 'none', additions: 1, deletions: 0 }], patch_truncated: false, submodule_changed: [], cost_usd: null, cost_usd_total: null, duration_ms: null };
+  await writeFile(join(current.core.jobs.iterationDir('app', 'T-1', 1), 'meta.json'), JSON.stringify(meta));
+  await review([marked]);
+  const runner = runnerOf(current);
+  await freeze(current, runner.admission);
+  const [batch] = await batchesOf(current);
+  assert.deepEqual([batch!.manual, batch!.members.map((member) => member.action)], [false, ['accept']], 'the path accepted at the freeze: admitted');
+  // The review no longer accepts the marked path: the native Accept's refusal, before anything is written.
+  await review([]);
+  const refusal = `sf accept needs a clean Claude review of the last iteration (1); it does not accept the undeclared sensitive path(s) ${marked}.`;
+  const bytes = await checkpointBytes(current);
+  await assert.rejects(yesThroughRunner(current, batch!.id), refusedWith('invalid_state', refusal));
+  assert.deepEqual([await checkpointBytes(current), await memberState(current, batch!.id), (await jobNow(current)).error?.code], [bytes, { receipt: null, consumed: false, resolutions: 0 }, DECISION_REQUESTED]);
+  // A Yes committed and cut before its consumption: the pickup admits it again and leaves it.
+  const store = await checkpointStore(current.ports, current.job);
+  await asRunner(current.dir, () => store.answerDecisionBatch(batch!.id, 'yes', STARTED));
+  const committed = (await store.load())!;
+  const going = counted();
+  const side = new WorkflowRecovery(current.ports, () => ({ workspace: 'app', ticket: 'T-1' }), async () => undefined, () => undefined, { goOn: going.goOn, admit: runner.admission });
+  await asRunner(current.dir, () => side.reconcile());
+  const left = (await store.load())!;
+  assert.deepEqual([await memberState(current, batch!.id), left.position, left.counters, left.continuations ?? {}, going.calls], [{ receipt: 'yes', consumed: false, resolutions: 1 }, committed.position, committed.counters, committed.continuations ?? {}, []]);
+  // The native rule in its other states: a Skip is refused alike; at the Fix round limit no clean review is needed.
+  const job = await jobNow(current);
+  await assert.rejects(Promise.resolve(runner.admission({ ...job, error: { code: 'simplify_offered', message: 'm' } }, { kind: 'accept' })), refusedWith('invalid_state', refusal));
+  await runner.admission({ ...job, error: { code: 'iteration_limit', message: 'm' } }, { kind: 'accept' });
+});
+
+test('a batched classic going on is admitted by the going on\'s own checks on the projected ledger: a rerun goes the round again, refused in its words when the worktree is gone; a settlement whose projected ledger holds the user\'s Fix goes the Fix\'s way, which needs no worktree but the workspace; neither Yes changes a byte', async () => {
+  // The admission is given the ledger as the settlement would leave it, not the one on disk.
+  const projected: Array<[string, string[]]> = [];
+  const settle = await proposing([dispute({ action: 'settle_findings', payload: MUST_FIX_BOTH })]);
+  await freeze(settle, (_job, request) => void (request.kind === 'go_on' && projected.push([request.kind, request.ledger.map((each) => each.status)])));
+  assert.deepEqual([projected, (await settle.core.jobs.readLedger('app', 'T-1')).map((each) => each.status)], [[['go_on', ['user_fix', 'user_fix']]], ['contested', 'contested']]);
+  for (const [made, refusal] of [[RERUN, ['worktree_missing', 'The worktree of app/T-1 is missing; sf reset the ticket and start again.']], [{ action: 'settle_findings', payload: MUST_FIX_BOTH }, ['workspace_unknown', 'No workspace app.']]] as const) {
+    const current = await proposing([dispute(made)]);
+    // Not yet asked in a Fix of this iteration: settled to fix, they make the user's Fix (userFixItems).
+    await current.core.jobs.writeLedger('app', 'T-1', (await current.core.jobs.readLedger('app', 'T-1')).map((each) => ({ ...each, asked: 0 })));
+    await freeze(current);
+    const [batch] = await batchesOf(current);
+    assert.equal(batch!.manual, false);
+    await rm(current.job.worktree!, { recursive: true });
+    const bytes = await checkpointBytes(current);
+    await assert.rejects(yesThroughRunner(current, batch!.id, async (name) => {
+      throw new FactoryError('workspace_unknown', `No workspace ${name}.`);
+    }), refusedWith(refusal[0], refusal[1]));
+    assert.deepEqual([await checkpointBytes(current), await memberState(current, batch!.id)], [bytes, { receipt: null, consumed: false, resolutions: 0 }]);
+  }
+});
+
+test('takeover after a committed Yes admits its last continuation again before consuming it, at either pickup (reconcile, recover): a Retry whose review is no longer clean, a going on whose worktree is gone, stay unconsumed with their receipt; admitted again, carried out once', async () => {
+  const side = (current: Proposing, going: ReturnType<typeof counted>) => new WorkflowRecovery(current.ports, () => ({ workspace: 'app', ticket: 'T-1' }), async () => undefined, () => undefined, { goOn: going.goOn, admit: runnerOf(current).admission });
+  const committed = async (current: Proposing): Promise<string> => {
+    await freeze(current);
+    const [batch] = await batchesOf(current);
+    assert.equal(batch!.manual, false);
+    await asRunner(current.dir, async () => (await checkpointStore(current.ports, current.job)).answerDecisionBatch(batch!.id, 'yes', STARTED));
+    return batch!.id;
+  };
+  for (const entry of ['reconcile', 'recover'] as const) {
+    // A Retry committed with a clean review, its review rewritten with a major finding before the pickup.
+    const retry = await routed([unavailable({ action: 'retry', payload: null })]);
+    await reviewed(retry, 'clean');
+    const retried = await committed(retry);
+    await reviewed(retry, 'major');
+    const going = counted();
+    await asRunner(retry.dir, () => side(retry, going)[entry]());
+    assert.deepEqual([await memberState(retry, retried), going.calls], [{ receipt: 'yes', consumed: false, resolutions: 1 }, []], `retry, ${entry}`);
+    // A going on whose worktree is gone: left; the worktree back, consumed and carried out once.
+    const rerun = await proposing([dispute(RERUN)]);
+    const rerunBatch = await committed(rerun);
+    await rm(rerun.job.worktree!, { recursive: true });
+    await asRunner(rerun.dir, () => side(rerun, going)[entry]());
+    assert.deepEqual([await memberState(rerun, rerunBatch), going.calls], [{ receipt: 'yes', consumed: false, resolutions: 1 }, []], `going on, ${entry}`);
+    await mkdir(rerun.job.worktree!, { recursive: true });
+    await asRunner(rerun.dir, () => side(rerun, going)[entry]());
+    assert.deepEqual([await memberState(rerun, rerunBatch), going.calls], [{ receipt: 'yes', consumed: true, resolutions: 1 }, ['goOn']], `going on again, ${entry}`);
+  }
+});
+
+// A settlement whose projected ledger makes the user's Fix, in a job whose worktree is a Git worktree on
+// its branch of the workspace's checkout, the Task file there referring to an image that does not exist.
+async function fixWorld(): Promise<{ current: Proposing; workspace: Workspace; head: () => string }> {
+  const current = await proposing([dispute({ action: 'settle_findings', payload: MUST_FIX_BOTH })]);
+  await current.core.jobs.writeLedger('app', 'T-1', (await current.core.jobs.readLedger('app', 'T-1')).map((each) => ({ ...each, asked: 0 })));
+  const checkout = join(current.root, 'checkout');
+  execFileSync('git', ['init', '-q', '-b', 'main', checkout]);
+  await mkdir(join(checkout, '.software-factory'), { recursive: true });
+  await writeFile(join(checkout, '.software-factory', 'T-1.md'), `${task('T-1', 'Fix')}\n![](T-1/1.png)\n`);
+  git(checkout, 'add', '-A');
+  git(checkout, 'commit', '-q', '-m', 'init');
+  git(checkout, 'branch', 'T-1-x');
+  await rm(current.job.worktree!, { recursive: true });
+  git(checkout, 'worktree', 'add', '-q', current.job.worktree!, 'T-1-x');
+  const workspace = { name: 'app', readCheckout: checkout, workCheckout: checkout } as unknown as Workspace;
+  return { current, workspace, head: () => git(current.job.worktree!, 'rev-parse', '--abbrev-ref', 'HEAD').trim() };
+}
+
+test('the going on\'s Fix admission reads Git only: a detached worktree the Fix would switch back first is unproved (frozen manual), and freezing and No leave it detached; on its branch it is admitted; a fresh fix round whose Task refers to an image gone since the freeze refuses the Yes attachment_invalid before the receipt, the ledger and the pin', async () => {
+  const detached = await fixWorld();
+  git(detached.current.job.worktree!, 'switch', '-q', '--detach');
+  const runner = runnerOf(detached.current, async () => detached.workspace);
+  await freeze(detached.current, runner.admission);
+  const [manual] = await batchesOf(detached.current);
+  assert.deepEqual([manual!.manual, detached.head()], [true, 'HEAD']);
+  await assert.rejects(asRunner(detached.current.dir, () => runner.apply({ kind: 'confirm_decision_batch', batch: manual!.id, answer: 'no', actor: 'user' })), refusedWith('decision_batch_stale'));
+  assert.equal(detached.head(), 'HEAD');
+  // On its branch: admitted.
+  const onBranch = await fixWorld();
+  await freeze(onBranch.current, runnerOf(onBranch.current, async () => onBranch.workspace).admission);
+  assert.deepEqual([(await batchesOf(onBranch.current))[0]!.manual, onBranch.head()], [false, 'T-1-x']);
+  // A fresh fix round: its Task's images resolved as the Fix resolves them, refused before anything is written.
+  const fresh = await fixWorld();
+  await fresh.current.core.jobs.write({ ...(await jobNow(fresh.current)), fix_session: 'fresh' });
+  await freeze(fresh.current);
+  const [batch] = await batchesOf(fresh.current);
+  assert.equal(batch!.manual, false);
+  const bytes = await checkpointBytes(fresh.current);
+  const ledger = await fresh.current.core.jobs.readLedger('app', 'T-1');
+  await assert.rejects(yesThroughRunner(fresh.current, batch!.id, async () => fresh.workspace), (error: unknown) => error instanceof FactoryError && error.code === 'attachment_invalid');
+  assert.deepEqual([await checkpointBytes(fresh.current), await memberState(fresh.current, batch!.id), await fresh.current.core.jobs.readLedger('app', 'T-1'), (await jobNow(fresh.current)).workflow_superseded], [bytes, { receipt: null, consumed: false, resolutions: 0 }, ledger, undefined]);
+});
+
+test('a declared workflow continuation beside an unanswered request is frozen manual (its publication would leave that request unanswerable): Yes through the runner is stale with no byte changed; the job stays at decision_requested and the unanswered request takes the user\'s own answer', async () => {
+  const current = await routed([dispute(RERUN), dispute()], ROUTED);
+  await freeze(current);
+  const [batch] = await batchesOf(current);
+  const [proposed, unanswered] = current.requests;
+  assert.deepEqual([batch!.manual, batch!.members.map((member) => member.request_id)], [true, [proposed!.id]]);
+  const bytes = await checkpointBytes(current);
+  await assert.rejects(yesThroughRunner(current, batch!.id), refusedWith('decision_batch_stale'));
+  assert.deepEqual([await checkpointBytes(current), (await jobNow(current)).state, (await jobNow(current)).error?.code], [bytes, 'needs_human', DECISION_REQUESTED]);
+  assert.deepEqual((await listDecisions(current.ports, await jobNow(current))).map((each) => each.id).sort(), byRequestId(current.requests));
+  const answer = { request: unanswered!.id, head: null, action: 'rerun', payload: null, reason: 'By hand.', actor: 'user' };
+  const resolved = await asRunner(current.dir, () => current.core.locked(async () => resolveDecision(current.ports, counted(), await jobNow(current), answer)));
+  assert.equal(resolved.result.request_id, unanswered!.id);
+});
+
+test('the pickup checks each confirmed member again before applying it: evidence changed after the Yes commit stops the replay at the first member (nothing consumed or applied, the cursor and the ledger as they were); the exact repeat is still its receipt, through sf serve and through the runner', async () => {
+  const current = await routed([dispute(RERUN), dispute(RERUN)], ROUTED);
+  await freeze(current);
+  const [batch] = await batchesOf(current);
+  assert.deepEqual([batch!.manual, batch!.members.length], [false, 2]);
+  const store = await checkpointStore(current.ports, current.job);
+  await asRunner(current.dir, () => store.answerDecisionBatch(batch!.id, 'yes', STARTED));
+  await writeFile(join(current.dir, current.requests[0]!.evidence[0]!.path), '{"changed":true}\n');
+  const before = (await store.load())!;
+  const ledger = await current.core.jobs.readLedger('app', 'T-1');
+  const going = counted();
+  await asRunner(current.dir, () => pickupSide(current, going).reconcile());
+  const after = (await store.load())!;
+  assert.deepEqual([after.position, after.decisions.pending, going.calls], [before.position, before.decisions.pending, []]);
+  assert.deepEqual(batch!.members.map((member) => after.decision_requests![member.request_id]!.consumed), [null, null]);
+  assert.deepEqual(await current.core.jobs.readLedger('app', 'T-1'), ledger);
+  const receipt = { batch_id: batch!.id, answer: 'yes', answered_at: STARTED };
+  assert.deepEqual(await recordedReceipt(current.ports, await jobNow(current), batch!.id, 'yes'), receipt);
+  assert.deepEqual(await yesThroughRunner(current, batch!.id), receipt);
+  assert.deepEqual(batch!.members.map((member) => after.decision_requests![member.request_id]!.consumed), [null, null]);
+});
+
+// A dispute over one ledger entry, the arbiter's must_fix of it proposed.
+const settleOne = (id: string): Made => ({
+  category: 'reviewer_dispute', binding: 'disputes', cause: { kind: 'dispute', code: 'review_disputed', ledger_ids: [id] }, allowed: ['settle_findings', 'rerun_review'], required: [id],
+  proposal: { action: 'settle_findings', payload: [{ id, choice: 'must_fix' }] },
+});
+const SETTLE_ROUTED = { facts: ['command_settle'], transitions: [{ id: 'settled', from: { node: 'implement', status: 'needs_human' }, to: 'fix', when: { fact: 'command_settle', equals: true }, cap: 2 }] };
+const settleEvents = async (current: Proposing): Promise<string[]> =>
+  (await readFile(current.core.jobs.eventsPath('app', 'T-1'), 'utf8')).split('\n').filter((line) => line.includes('"settle"')).map((line) => JSON.parse(line) as Record<string, unknown>).filter((record) => record.action === 'settle').map((record) => String(record.id)).sort();
+
+test('the pickup\'s checks account for a confirmed settlement a cut left applied in the ledger: its own write does not refuse it; both members carried out once, one settle event per entry', async () => {
+  const current = await routed([settleOne('R1'), settleOne('R2')], SETTLE_ROUTED);
+  await freeze(current);
+  const [batch] = await batchesOf(current);
+  assert.deepEqual([batch!.manual, batch!.members.length], [false, 2]);
+  const store = await checkpointStore(current.ports, current.job);
+  // The Yes committed, the first member's ledger written, then the cut.
+  await asRunner(current.dir, async () => {
+    const answered = await store.answerDecisionBatch(batch!.id, 'yes', STARTED);
+    const first = confirmedResolution(answered.batch, answered.batch.members[0]!, (await store.load())!.decision_requests)!;
+    await settleMember(current.ports, await jobNow(current), first);
+  });
+  const going = counted();
+  await asRunner(current.dir, () => pickupSide(current, going).recover());
+  const after = (await store.load())!;
+  assert.deepEqual(batch!.members.map((member) => after.decision_requests![member.request_id]!.continued), [true, true]);
+  assert.deepEqual((await current.core.jobs.readLedger('app', 'T-1')).map((each) => [each.id, each.status]), [['R1', 'user_fix'], ['R2', 'user_fix']]);
+  assert.deepEqual([await settleEvents(current), going.calls], [['R1', 'R2'], ['goOn']]);
+});
+
+test('a proposed settlement is checked again by the arbiter\'s written rules: an entry turned nit while still contested drops it from the freeze; once frozen, the change makes Yes stale with no byte changed, and the batch shows stale', async () => {
+  const nit = async (current: Proposing) => current.core.jobs.writeLedger('app', 'T-1', (await current.core.jobs.readLedger('app', 'T-1')).map((each) => (each.id === 'R1' ? { ...each, severity: 'nit' as const } : each)));
+  const early = await proposing([dispute({ action: 'settle_findings', payload: MUST_FIX_BOTH })]);
+  await nit(early);
+  await freeze(early);
+  assert.deepEqual(await batchesOf(early), []);
+  const late = await proposing([dispute({ action: 'settle_findings', payload: MUST_FIX_BOTH })]);
+  await freeze(late);
+  const [batch] = await batchesOf(late);
+  assert.equal(batch!.manual, false);
+  await nit(late);
+  const bytes = await checkpointBytes(late);
+  await assert.rejects(confirm(late, batch!.id, 'yes'), refusedWith('decision_batch_stale'));
+  assert.deepEqual(await checkpointBytes(late), bytes);
+  assert.deepEqual((await readWorkflowConfirmation(late.core.jobs, await jobNow(late)))?.batches.map((each) => each.disposition), ['stale']);
+});
+
+test('a proposal whose array the offer takes in another order is kept as proposed: a reversed settlement joins the batch exactly so and Yes settles both, live and replayed after a cut; a reversed selection of the last review\'s comments too', async () => {
+  const reversed = [{ id: 'R2', choice: 'must_fix' }, { id: 'R1', choice: 'must_fix' }];
+  for (const cut of [false, true]) {
+    const current = await proposing([dispute({ action: 'settle_findings', payload: reversed })]);
+    await freeze(current);
+    const [batch] = await batchesOf(current);
+    assert.deepEqual([batch!.manual, batch!.members[0]!.payload], [false, reversed], `cut: ${cut}`);
+    const going = counted();
+    if (cut) {
+      await asRunner(current.dir, async () => (await checkpointStore(current.ports, current.job)).answerDecisionBatch(batch!.id, 'yes', STARTED));
+      await asRunner(current.dir, () => pickupSide(current, going).reconcile());
+    } else {
+      await confirm(current, batch!.id, 'yes', going);
+    }
+    assert.deepEqual([(await current.core.jobs.readLedger('app', 'T-1')).map((each) => each.status), going.calls], [['user_fix', 'user_fix'], ['goOn']], `cut: ${cut}`);
+  }
+  // The last review's two change requests, selected C2 then C1.
+  const arbitration = { actions: ['select_comments'], disputed_vendors: { claude: 'judge_x', codex: 'judge_c' } };
+  const reply = { decision: 'resolve' as const, action: 'select_comments', payload: ['C2', 'C1'], reason: 'Both are change requests.', assessments: [] };
+  const world = await triageWorld(roots, { comments: { ...TRIAGE_BINDING.comments, mode: 'propose', arbitration } });
+  const { job } = await holdTriage(world, [{ path: 'src/a.ts', line: 7, text: 'Validate input', kind: 'change' }, { path: 'src/b.ts', line: 3, text: 'Check the bounds', kind: 'change' }]);
+  const store = await checkpointStore(world.ports, job);
+  const session = async () => ({ ok: true as const, reply, usage: { codex_tokens: 100 }, model: 'gpt-x', startedAt: STARTED, endedAt: STARTED });
+  const arbiter = new WorkflowArbiter(world.ports, { session, send: async () => ({ desktop: 'off' as const, ntfy: 'off' as const }), bwrapPath: '/usr/bin/bwrap', checkouts: async () => [] });
+  const calls: string[] = [];
+  const resolveAs = (answer: Parameters<typeof resolveDecision>[3], grant: Parameters<typeof resolveDecision>[4]) => world.ports.locks.locked(() => resolveDecision(world.ports, triageContinuations(calls), job, answer, grant));
+  assert.equal(await asRunner(world.dir, () => arbiter.arbitrate(job, resolveAs)), 'proposed');
+  await asRunner(world.dir, async () => freezeDecisionBatches(world.ports, (await world.core.jobs.read('app', 'T-1'))!, admitAll));
+  const [selection] = Object.values((await store.load())!.decision_batches ?? {});
+  assert.deepEqual([selection!.manual, selection!.members[0]!.payload], [false, ['C2', 'C1']]);
+  await asRunner(world.dir, async () => confirmBatch(world.ports, triageContinuations(calls), (await world.core.jobs.read('app', 'T-1'))!, { kind: 'confirm_decision_batch', batch: selection!.id, answer: 'yes', actor: 'user' }, admitAll));
+  assert.equal(calls.length, 1);
+  assert.ok(calls[0]!.includes('C1 `src/a.ts:7`') && calls[0]!.includes('C2 `src/b.ts:3`'), calls[0]);
+});
+
+// The user's own answer to one request through the job's runner (sf decision resolve), on its current head.
+async function answerThroughRunner(current: Proposing, request: WorkflowDecisionRequestV1, action: string, payload: unknown): Promise<unknown> {
+  const head = (await (await checkpointStore(current.ports, current.job)).load())!.decision_requests![request.id]!.head;
+  return asRunner(current.dir, () => runnerOf(current).apply({ kind: 'resolve_decision', request: request.id, head, action, payload, reason: 'By hand.', actor: 'user' }));
+}
+
+// Manual siblings answered one by one through the runner: the first recorded alone (the job held at its
+// decision stop, nothing consumed, advanced or pinned, both still answerable), the second carrying out
+// the compatible continuation: the first's settlement applied in place, the second's settlement taken by
+// the declared settle edge into the Fix, on the workflow.
+async function answerSiblings(current: Proposing, first: [WorkflowDecisionRequestV1, string, unknown], second: [WorkflowDecisionRequestV1, string, unknown], label: string): Promise<void> {
+  const store = await checkpointStore(current.ports, current.job);
+  const ledger = await current.core.jobs.readLedger('app', 'T-1');
+  await answerThroughRunner(current, ...first);
+  const held = await jobNow(current);
+  const recorded = (await store.load())!.decision_requests![first[0].id]!;
+  assert.deepEqual([held.state, held.error?.code, held.workflow_superseded, recorded.head !== null, recorded.consumed, (await store.load())!.position.stepId], ['needs_human', DECISION_REQUESTED, undefined, true, null, 'implement'], label);
+  assert.deepEqual([(await listDecisions(current.ports, held)).map((each) => each.id).sort(), await current.core.jobs.readLedger('app', 'T-1')], [byRequestId([first[0], second[0]]), ledger], label);
+  await answerThroughRunner(current, ...second);
+  const after = (await store.load())!;
+  const job = await jobNow(current);
+  assert.deepEqual([first[0], second[0]].map((request) => [after.decision_requests![request.id]!.consumed !== null, after.decision_requests![request.id]!.continued]), [[true, true], [true, true]], label);
+  assert.deepEqual([(await current.core.jobs.readLedger('app', 'T-1')).map((each) => [each.id, each.status]), after.position.stepId, job.workflow_superseded, after.superseded], [[['R1', 'user_fix'], ['R2', 'user_fix']], 'fix', undefined, undefined], label);
+  assert.deepEqual([await settleEvents(current), await listDecisions(current.ports, job)], [['R1', 'R2'], []], label);
+}
+
+test('manual siblings of an incompatible set stay answerable until both are answered, each answer through the runner recorded by itself; the last one carries out the compatible continuation once, on the workflow', async () => {
+  // Two reruns no edge routes: the one before the last moves no cursor (in either request-ID order), so the set is frozen manual.
+  const current = await routed([{ ...settleOne('R1'), proposal: RERUN }, { ...settleOne('R2'), proposal: RERUN }], SETTLE_ROUTED);
+  await freeze(current);
+  const [batch] = await batchesOf(current);
+  assert.equal(batch!.manual, true);
+  const [first, second] = current.requests;
+  await answerSiblings(current, [first!, 'settle_findings', [{ id: 'R1', choice: 'must_fix' }]], [second!, 'settle_findings', [{ id: 'R2', choice: 'must_fix' }]], 'incompatible');
+});
+
+test('the members of a batch answered No stay answerable until both are answered, each answer through the runner recorded by itself; the last one carries out the compatible continuation once, on the workflow; two answers that each run their own command are refused with nothing recorded', async () => {
+  const current = await routed([settleOne('R1'), settleOne('R2')], SETTLE_ROUTED);
+  await freeze(current);
+  const [batch] = await batchesOf(current);
+  assert.equal(batch!.manual, false);
+  await asRunner(current.dir, () => runnerOf(current).apply({ kind: 'confirm_decision_batch', batch: batch!.id, answer: 'no', actor: 'user' }));
+  const [first, second] = current.requests;
+  await answerSiblings(current, [first!, 'settle_findings', [{ id: 'R1', choice: 'must_fix' }]], [second!, 'settle_findings', [{ id: 'R2', choice: 'must_fix' }]], 'after No');
+  // An urgent Retry and a Stop beside each other: the Stop carried out alone at once; a Retry beside a held Retry is refused.
+  const twoRetries = await routed([unavailable(), unavailable()]);
+  const [one, two] = twoRetries.requests;
+  await answerThroughRunner(twoRetries, one!, 'retry', null);
+  const bytes = await checkpointBytes(twoRetries);
+  await assert.rejects(answerThroughRunner(twoRetries, two!, 'retry', null), (error: unknown) => error instanceof FactoryError && error.code === 'invalid_state' && error.message.startsWith('More than one of the answers at this stop runs its own command'));
+  assert.deepEqual([await checkpointBytes(twoRetries), (await jobNow(twoRetries)).error?.code], [bytes, DECISION_REQUESTED]);
+  await answerThroughRunner(twoRetries, two!, 'stop', null);
+  assert.equal((await jobNow(twoRetries)).state, 'aborted');
+});
+
+const fixOf = (id: string) => [{ id, choice: 'must_fix' }];
+// The job's worktree made a Git worktree on its branch of a workspace checkout; the workspace.
+async function gitWorktree(current: Proposing): Promise<Workspace> {
+  const checkout = join(current.root, 'checkout');
+  execFileSync('git', ['init', '-q', '-b', 'main', checkout]);
+  await mkdir(join(checkout, '.software-factory'), { recursive: true });
+  await writeFile(join(checkout, '.software-factory', 'T-1.md'), `${task('T-1', 'Retry')}\n`);
+  git(checkout, 'add', '-A');
+  git(checkout, 'commit', '-q', '-m', 'init');
+  git(checkout, 'branch', 'T-1-x');
+  await rm(current.job.worktree!, { recursive: true });
+  git(checkout, 'worktree', 'add', '-q', current.job.worktree!, 'T-1-x');
+  await current.core.jobs.write({ ...(await jobNow(current)), base_commit: git(checkout, 'rev-parse', 'HEAD').trim() });
+  return { name: 'app', readCheckout: checkout, workCheckout: checkout } as unknown as Workspace;
+}
+// An answer recorded as its request's head, nothing carried out (a runner cut right after it).
+async function recordOnly(current: Proposing, request: WorkflowDecisionRequestV1, action: string, payload: unknown, actor: 'user' | 'arbiter' = 'user'): Promise<WorkflowDecisionResolution> {
+  const store = await checkpointStore(current.ports, current.job);
+  const head = (await store.load())!.decision_requests![request.id]!.head;
+  return asRunner(current.dir, async () => (await store.resolveDecisionRequest({ requestId: request.id, priorHead: head, action, payload, actor, at: STARTED, reason: 'Cut.' })).resolution);
+}
+const headOf = async (current: Proposing, request: WorkflowDecisionRequestV1): Promise<WorkflowDecisionResolution> => {
+  const entry = (await (await checkpointStore(current.ports, current.job)).load())!.decision_requests![request.id]!;
+  return entry.resolutions.find((each) => each.id === entry.head)!;
+};
+// Two settling siblings after a No, the first answered through the runner (held).
+async function heldSettlements(): Promise<{ current: Proposing; first: WorkflowDecisionRequestV1; second: WorkflowDecisionRequestV1 }> {
+  const current = await routed([settleOne('R1'), settleOne('R2')], SETTLE_ROUTED);
+  await freeze(current);
+  const [batch] = await batchesOf(current);
+  await asRunner(current.dir, () => runnerOf(current).apply({ kind: 'confirm_decision_batch', batch: batch!.id, answer: 'no', actor: 'user' }));
+  const [first, second] = current.requests;
+  await answerThroughRunner(current, first!, 'settle_findings', fixOf('R1'));
+  return { current, first: first!, second: second! };
+}
+// Both siblings consumed and carried out once: R1 and R2 user_fix with one settle event each, the declared settle edge taken into the Fix, on the workflow.
+async function carriedOnce(current: Proposing, label: string): Promise<void> {
+  const after = (await (await checkpointStore(current.ports, current.job)).load())!;
+  const job = await jobNow(current);
+  assert.deepEqual(current.requests.map((request) => [after.decision_requests![request.id]!.consumed !== null, after.decision_requests![request.id]!.continued]), [[true, true], [true, true]], label);
+  assert.deepEqual([(await current.core.jobs.readLedger('app', 'T-1')).map((each) => [each.id, each.status]), after.position.stepId, job.workflow_superseded, after.superseded], [[['R1', 'user_fix'], ['R2', 'user_fix']], 'fix', undefined, undefined], label);
+  assert.deepEqual([await settleEvents(current), await listDecisions(current.ports, job)], [['R1', 'R2'], []], label);
+}
+
+test('manual siblings whose carry-out a cut left after an in-place settlement\'s ledger write stay at their decision stop: the same answer given again, the last one or the one applied, finishes it once (one settle event per entry); changing the applied answer is refused with no byte changed', async () => {
+  for (const again of ['last', 'applied'] as const) {
+    const { current, first, second } = await heldSettlements();
+    // The second answer recorded, the first's settlement applied in place (its ledger and event), then the cut.
+    await recordOnly(current, second, 'settle_findings', fixOf('R2'));
+    await asRunner(current.dir, async () => settleMember(current.ports, await jobNow(current), await headOf(current, first)));
+    assert.deepEqual([(await jobNow(current)).error?.code, await settleEvents(current)], [DECISION_REQUESTED, ['R1']], again);
+    const bytes = await checkpointBytes(current);
+    await assert.rejects(answerThroughRunner(current, first, 'rerun', null), (error: unknown) => error instanceof FactoryError && error.code === 'invalid_state' && error.message.startsWith('This request\'s answer is already applied'));
+    assert.deepEqual(await checkpointBytes(current), bytes, again);
+    await (again === 'last' ? answerThroughRunner(current, second, 'settle_findings', fixOf('R2')) : answerThroughRunner(current, first, 'settle_findings', fixOf('R1')));
+    await carriedOnce(current, again);
+  }
+});
+
+test('manual siblings whose carry-out a cut left after the one write that consumes them (the leading answer with its journal, the other carried out in place) are finished by the pickup once; a second pickup changes nothing', async () => {
+  const { current, first, second } = await heldSettlements();
+  const lead = await recordOnly(current, second, 'settle_findings', fixOf('R2'));
+  await asRunner(current.dir, async () => {
+    const job = await jobNow(current);
+    const inPlace = await headOf(current, first);
+    await settleMember(current.ports, job, inPlace);
+    const store = await checkpointStore(current.ports, job);
+    await consumeAnswer(job, store, (await store.load())!, (await readWorkflowSnapshot(current.dir))!.workflow, second, 'settle_findings', lead.id, true, [{ request: first.id, resolution: inPlace.id }]);
+  });
+  const cut = (await (await checkpointStore(current.ports, current.job)).load())!.decision_requests!;
+  assert.deepEqual([[cut[first.id]!.consumed !== null, cut[first.id]!.continued], [cut[second.id]!.consumed, cut[second.id]!.continued]], [[true, true], [lead.id, false]]);
+  const going = counted();
+  await asRunner(current.dir, () => pickupSide(current, going).reconcile());
+  await carriedOnce(current, 'pickup');
+  const bytes = await checkpointBytes(current);
+  await asRunner(current.dir, () => pickupSide(current, going).reconcile());
+  assert.deepEqual([await checkpointBytes(current), await settleEvents(current)], [bytes, ['R1', 'R2']]);
+});
+
+// A settle edge into the Fix and a review edge back to the Implementer: a settlement's and a rerun's routes differ.
+const MIXED_ROUTED = {
+  facts: ['command_settle', 'command_review'], transitions: [...SETTLE_ROUTED.transitions, { id: 'reviewed', from: { node: 'implement', status: 'needs_human' }, to: 'implement', when: { fact: 'command_review', equals: true }, cap: 2 }],
+};
+
+test('a rerun goes with other reruns only: a settlement and a rerun at one stop, in either order and with distinct declared routes, are refused at the last answer with no byte changed, both still answerable; two settlements take the settle edge, two reruns are carried out together by the last one\'s review edge', async () => {
+  for (const [one, two] of [['rerun', 'settle_findings'], ['settle_findings', 'rerun']] as const) {
+    const current = await routed([settleOne('R1'), settleOne('R2')], MIXED_ROUTED);
+    await freeze(current);
+    const [batch] = await batchesOf(current);
+    await asRunner(current.dir, () => runnerOf(current).apply({ kind: 'confirm_decision_batch', batch: batch!.id, answer: 'no', actor: 'user' }));
+    const [first, second] = current.requests;
+    const payload = (action: string, id: string) => (action === 'rerun' ? null : fixOf(id));
+    await answerThroughRunner(current, first!, one, payload(one, 'R1'));
+    const bytes = await checkpointBytes(current);
+    await assert.rejects(answerThroughRunner(current, second!, two, payload(two, 'R2')), (error: unknown) => error instanceof FactoryError && error.code === 'invalid_state' && error.message.startsWith('A rerun of the review goes with other reruns only'));
+    const held = await jobNow(current);
+    assert.deepEqual([await checkpointBytes(current), held.error?.code, (await listDecisions(current.ports, held)).map((each) => each.id).sort()], [bytes, DECISION_REQUESTED, byRequestId([first!, second!])], one);
+    // The second answered as the first was: carried out together.
+    await answerThroughRunner(current, second!, one, payload(one, 'R2'));
+    const after = (await (await checkpointStore(current.ports, current.job)).load())!;
+    assert.deepEqual([first!, second!].map((request) => after.decision_requests![request.id]!.continued), [true, true], one);
+    assert.deepEqual([(await current.core.jobs.readLedger('app', 'T-1')).map((each) => each.status), after.position.stepId, after.superseded],
+      one === 'rerun' ? [['contested', 'contested'], 'implement', undefined] : [['user_fix', 'user_fix'], 'fix', undefined], one);
+  }
+});
+
+test('a held native answer goes as its own resolution\'s actor when another answer completes the set: the arbiter\'s Retry led by the user\'s settlement takes the workflow\'s Retry edge, never pinned, and is refused where no edge routes it, after which the user\'s same Retry runs the native command pinned; the user\'s Retry led by the arbiter\'s settlement is the user\'s', async () => {
+  const routedRetry = await routed([unavailable(), settleOne('R1')], { facts: [...RETRY_ROUTED.facts, ...SETTLE_ROUTED.facts], transitions: [RETRY_ROUTED.transitions[0]!, { ...SETTLE_ROUTED.transitions[0]!, id: 'settled' }] });
+  const [infra, disputed] = routedRetry.requests;
+  await recordOnly(routedRetry, infra!, 'retry', null, 'arbiter');
+  await answerThroughRunner(routedRetry, disputed!, 'settle_findings', fixOf('R1'));
+  const after = (await (await checkpointStore(routedRetry.ports, routedRetry.job)).load())!;
+  assert.deepEqual([after.position.stepId, after.superseded, (await jobNow(routedRetry)).workflow_superseded, [infra!, disputed!].map((request) => after.decision_requests![request.id]!.consumed !== null)],
+    ['fix', undefined, undefined, [true, true]]);
+  // No Retry edge: refused as the arbiter's, the job back at its decision stop, never pinned.
+  const unrouted = await routed([unavailable(), settleOne('R1')], SETTLE_ROUTED);
+  const [noEdge, settled] = unrouted.requests;
+  await recordOnly(unrouted, noEdge!, 'retry', null, 'arbiter');
+  await assert.rejects(answerThroughRunner(unrouted, settled!, 'settle_findings', fixOf('R1')), (error: unknown) => error instanceof FactoryError && error.message.includes('declares no edge for the arbiter\'s answer'));
+  const refused = await jobNow(unrouted);
+  assert.deepEqual([refused.state, refused.error?.code, refused.workflow_superseded, (await (await checkpointStore(unrouted.ports, unrouted.job)).load())!.superseded], ['needs_human', DECISION_REQUESTED, undefined, undefined]);
+  // The user's same Retry, given through the runner, runs by the user's route: the native Retry pinned to classic, the job off its decision stop.
+  await reviewed(unrouted, 'clean');
+  const workspace = await gitWorktree(unrouted);
+  const consumedHead = (await (await checkpointStore(unrouted.ports, unrouted.job)).load())!.decision_requests![noEdge!.id]!.head;
+  const repeated = await asRunner(unrouted.dir, () => runnerOf(unrouted, async () => workspace).apply({ kind: 'resolve_decision', request: noEdge!.id, head: consumedHead, action: 'retry', payload: null, reason: 'By hand.', actor: 'user' })).catch((error: unknown) => error);
+  const retried = await jobNow(unrouted);
+  // Past the Retry's MR preparation (the MR text's launch, which this world has no handbook for, ends the reply), never the arbiter's refusal.
+  assert.ok(!(repeated instanceof Error && repeated.message.includes('declares no edge')), String(repeated));
+  assert.deepEqual([retried.state, retried.workflow_superseded], ['preparing_mr', 'command']);
+  // The reverse: the user's held Retry led by the arbiter's settlement goes as the user's (the classic route the dispatch pins).
+  const reverse = await routed([unavailable(), settleOne('R1')], SETTLE_ROUTED);
+  const [userRetry, arbiterSettles] = reverse.requests;
+  await recordOnly(reverse, userRetry!, 'retry', null);
+  const grant = { recheck: async () => undefined, alongside: () => undefined };
+  const resolved = await asRunner(reverse.dir, () => reverse.ports.locks.locked(async () => resolveDecision(reverse.ports, counted(), await jobNow(reverse),
+    { request: arbiterSettles!.id, head: null, action: 'settle_findings', payload: fixOf('R1'), reason: 'Real.', actor: 'arbiter' }, grant)));
+  assert.deepEqual([resolved.classic?.kind, resolved.classic?.requestId, resolved.classic?.arbiter], ['retry', userRetry!.id, undefined]);
+});
+
+test('a batch that mixes a rerun with a settlement is frozen manual, in either request-ID order and with distinct declared routes (a ledger entry asked below the current iteration): the review asked for would not run; Yes is stale with no byte changed', async () => {
+  for (const rerunFirst of [true, false]) {
+    const bare = (id: string): Made => {
+      const { proposal: _proposal, ...made } = settleOne(id);
+      return made;
+    };
+    const current = await routed([bare('R1'), bare('R2')], MIXED_ROUTED);
+    // R1 and R2 asked in iteration 0, below the job's iteration 1.
+    await current.core.jobs.writeLedger('app', 'T-1', (await current.core.jobs.readLedger('app', 'T-1')).map((each) => ({ ...each, asked: 0 })));
+    // The first by request ID proposed the rerun (or the settlement), the second the other.
+    const [low, high] = [...current.requests].sort((a, b) => (a.id < b.id ? -1 : 1));
+    const rerunOn = rerunFirst ? low! : high!;
+    const settleOn = rerunFirst ? high! : low!;
+    const idOf = (request: WorkflowDecisionRequestV1): string => (request.cause as { ledger_ids: string[] }).ledger_ids[0]!;
+    await asRunner(current.dir, async () => {
+      const store = await checkpointStore(current.ports, current.job);
+      await store.amend((next) => proposed(next, rerunOn, RERUN));
+      await store.amend((next) => proposed(next, settleOn, { action: 'settle_findings', payload: fixOf(idOf(settleOn)) }));
+    });
+    await freeze(current);
+    const [batch] = await batchesOf(current);
+    assert.deepEqual([batch!.members.map((member) => member.action), batch!.manual], [rerunFirst ? ['rerun', 'settle_findings'] : ['settle_findings', 'rerun'], true], `rerun first: ${rerunFirst}`);
+    const bytes = await checkpointBytes(current);
+    const ledger = await current.core.jobs.readLedger('app', 'T-1');
+    await assert.rejects(yesThroughRunner(current, batch!.id), refusedWith('decision_batch_stale'));
+    assert.deepEqual([await checkpointBytes(current), await current.core.jobs.readLedger('app', 'T-1'), (await jobNow(current)).error?.code], [bytes, ledger, DECISION_REQUESTED], `rerun first: ${rerunFirst}`);
+  }
 });

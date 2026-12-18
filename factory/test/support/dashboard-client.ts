@@ -199,7 +199,9 @@ export type Call =['start', string, string] | ['approve', string, string] | ['ap
   // The stop card's batch of a stop's findings.
   | ['settleBatch', string, string, StopBatch]
   // The paired screenshots' Confirm screenshots (SF-397).
-  | ['confirmScreenshots', string, string, string, string];
+  | ['confirmScreenshots', string, string, string, string]
+  // A decision batch's Yes or No (decide), with the authority the dashboard gave it (undefined: none).
+  | ['confirmDecisionBatch', string, string, string, string, unknown];
 
 export interface FakeActions extends DashboardActions {
   calls: Call[];
@@ -260,6 +262,7 @@ export function fakeActions(answer: unknown = { state: 'pushed', branch: 'T-1-de
     sendLastReview: (workspace, ticket, iteration, ids, shownIds) => reply(['sendLastReview', workspace, ticket, iteration, ids, shownIds]),
     dismissLastReview: (workspace, ticket, iteration, ids) => reply(['dismissLastReview', workspace, ticket, iteration, ids]),
     confirmScreenshots: (workspace, ticket, sha256, actor) => reply(['confirmScreenshots', workspace, ticket, sha256, actor]),
+    confirmDecisionBatch: (workspace, ticket, batch, answer, authority) => reply(['confirmDecisionBatch', workspace, ticket, batch, answer, authority]),
   };
   async function reply(call: Call): Promise<any> {
     fake.calls.push(call);

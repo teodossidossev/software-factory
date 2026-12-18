@@ -12,6 +12,9 @@
 // replay applies the saved branch and scan), then under the Git lock the rebase aborted again, the
 // branch free of the user's checkout and the target resolved, and last onAccepted (the user's Accept
 // recorded once every check passed).
+//
+// A Retry's checks before MR preparation (retryReady: the worktree on disk, then retryAccepted: the
+// clean verdict it needs and the paths it accepts), shared by the Retry and its admission.
 import { buildsOnPoint, buildsOnTarget, notReadyAtPreparation } from '../builds-on.js';
 import { envFilePath } from '../config.js';
 import { targetBranch } from '../continues.js';
@@ -23,7 +26,9 @@ import {
   scanMrText, withheldHit, worktreeTree,
 } from '../guard.js';
 import { checkBranchFree } from '../handoff.js';
-import type { Job } from '../jobs.js';
+import { claudeReviews, type Job, type JobStore } from '../jobs.js';
+import { actedVerdict } from '../review.js';
+import { withoutDropped } from '../stops.js';
 import { abortRebase, refuseGuardedLfs, resolveTarget } from '../mr.js';
 import { configDir, type Workspace } from '../registry.js';
 import { readTask } from '../task-file.js';
@@ -57,6 +62,39 @@ export interface MrTarget {
 }
 
 const GUARD_ERRORS: readonly string[] = ['guard_terms_invalid', 'guard_failed'];
+
+// A Retry's checks in the runner before MR preparation (MrPart.retryMrInRunner, and its admission
+// with no effect, MrPart.admitRetry): the worktree on disk and the clean verdict it needs
+// (retryAccepted); the paths that preparation accepts.
+export async function retryReady(jobs: Pick<JobStore, 'readGate' | 'readGateOverride' | 'readReview'>, job: Job): Promise<string[]> {
+  if (!(await exists(job.worktree!))) {
+    throw new FactoryError('invalid_state', `sf retry needs the job's worktree; the job is ${job.state} (${job.error!.code}) and its worktree ${job.worktree} is missing.`);
+  }
+  return retryAccepted(jobs, job);
+}
+
+// The paths a Retry's MR preparation accepts (MrPart.retryMrInRunner's header): those of the last
+// iteration's Claude review, and of its gate when the gate's verdict was clean; after a gate override,
+// the review's alone, whatever its verdict; without the Claude review the gate's (a clean one, or any
+// after an override). invalid_state without the clean verdict it needs.
+export async function retryAccepted(jobs: Pick<JobStore, 'readGate' | 'readGateOverride' | 'readReview'>, job: Job): Promise<string[]> {
+  const { workspace: workspaceName, ticket } = job;
+  const gate = job.iteration > 0 ? await jobs.readGate(workspaceName, ticket, job.iteration) : undefined;
+  const overridden = (await jobs.readGateOverride(workspaceName, ticket, job.iteration)) !== undefined;
+  const gateClean = gate !== undefined && 'verdict' in gate && actedVerdict(withoutDropped(gate)) === 'clean';
+  if (claudeReviews(job)) {
+    const review = job.iteration > 0 ? await jobs.readReview(workspaceName, ticket, job.iteration) : undefined;
+    if (review === undefined || !('verdict' in review) || (!overridden && actedVerdict(withoutDropped(review)) !== 'clean')) {
+      throw new FactoryError('invalid_state', `sf retry needs a clean Claude review of the last iteration (${job.iteration}); tell the Implementer to go on.`);
+    }
+    return [...new Set([...review.accepted_sensitive, ...(!overridden && gateClean ? gate.accepted_sensitive : [])])];
+  }
+  if (!overridden && !gateClean) {
+    throw new FactoryError('invalid_state', `sf retry needs a clean gate verdict of the last iteration (${job.iteration}); tell the Implementer to go on.`);
+  }
+  return gate !== undefined && 'verdict' in gate ? gate.accepted_sensitive : [];
+}
+
 // Whether an error is one of the guard's own (its terms could not be read, or its scan failed).
 export const isGuardError = (error: unknown): error is FactoryError => error instanceof FactoryError && GUARD_ERRORS.includes(error.code);
 

@@ -89,6 +89,8 @@ test('each file of factory/web/ shows its pages; every other file there and ever
     // (SF-11 to SF-14).
     ['job-page.ts', [J, S5, S6, `${J}/mr`, `${J}/changes`, ...LANDING_MR]],
     ['job-screens.ts', [J, S5, `${J}/mr`, `${J}/changes`, '#fixture/SF-9', '#fixture/SF-10', '#fixture/SF-15', '#fixture/SF-16', ...LANDING_MR, ...PREVIEW_MR]],
+    // The confirmation of workflow proposals: the stopped job's pending batch above its composer.
+    ['workflow-confirmation.ts', [S5]],
     ['job-rounds.ts', [J, S6, `${J}/mr`, `${J}/changes`]], ['job-delivery.ts', [`${J}/mr`, ...LANDING_MR, ...PREVIEW_MR]], ['push-approval.ts', [J, `${J}/mr`]],
     ['routing.ts', ['#board', '#workflow', '#goals', '#stats', J, S5, S6, `${J}/mr`, `${J}/changes`, ...LANDING_MR]],
   ];

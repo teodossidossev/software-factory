@@ -12,6 +12,7 @@
   <script src="job-delivery.js" defer></script>
   <script src="push-approval.js" defer></script>
   <script src="job-rounds.js" defer></script>
+  <script src="workflow-confirmation.js" defer></script>
   <script src="job-page.js" defer></script>
   <script src="composer.js" defer></script>
   <script src="last-review.js" defer></script>
@@ -168,6 +169,8 @@
         <div id="review-results-body"></div>
       </details>
       <div class="streamwrap" id="streamwrap" tabindex="-1"><div class="rounds-bar" id="rounds-bar"></div><ol id="stream" aria-label="Stream"></ol></div>
+      <!-- The workflow's proposals the user confirms (workflow-confirmation.js), above the composer. -->
+      <div class="wconfirm" id="workflow-confirmation" aria-label="Confirm workflow proposals" hidden></div>
       <div class="composer" id="composer">
         <div class="cs" id="composer-sentence"></div>
         <div class="planner" id="planner" aria-label="Planner" hidden></div>

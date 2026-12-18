@@ -14,6 +14,7 @@ import { implementerStep, PICKUP_STATES, RECOVERY_INVALID, stopInvalidRecovery, 
 import { pickUpHeld, restoreDecisionHold } from './workflow-decisions.js';
 import { publishHookStop } from './workflow-hook-holds.js';
 import { pinDelivery } from './workflow-pin.js';
+import type { Admit } from './workflow-batch-admission.js';
 
 // The classic turn of a working job sent again, as Resume sends it: session resume, "Continue where
 // you stopped." on the job's session; fresh, a new session with the turn's prompt (the job's rules
@@ -35,8 +36,9 @@ export interface ReplayAdapters {
   republishTurn?: (job: Job) => Promise<void>;
   // A check's Fix decision applied, its Fix turn never sent: the classic Tests or E2E Fix.
   replayCheckFix?: (job: Job) => Promise<void>;
-  // The classic going on after a decision's settlement (TurnsPart.goOn), under the lock.
+  // The classic going on after a decision's settlement (TurnsPart.goOn), under the lock; admit: a batched Yes's admission, also at its replay (workflow-batch-admission.ts).
   goOn?: (job: Job, ledger: LedgerEntry[]) => Promise<unknown>;
+  admit?: Admit;
   // An open continuation's classic handler run again (pickUpContinuations), outside the lock.
   replay?: ReplayContinuation;
   // A consumed decision's classic route run again: its native command, pinned, in its journal (resumeDecisions), outside the lock.

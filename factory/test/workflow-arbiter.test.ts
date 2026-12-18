@@ -35,7 +35,7 @@ import { attemptId, metricsOf, verdictResult } from '../src/review-results.js';
 import { lockPath } from '../src/runner.js';
 import {
   acceptWaivedIds, arbiterAuthority, arbiterInput, arbiterRisks, arbiterSeat, arbitrationNotice, checkCandidate, currentProposal, findWaived, gateItemId, mayLaunch, MAX_ARBITER_INPUT_BYTES, parseReply, proofVeto,
-  proposalLine, reopensArbiterRisk, waiverProblem, type ArbiterFacts, type WaivedFinding,
+  arbitrationQueue, proposalLine, reopensArbiterRisk, waiverProblem, type ArbiterFacts, type WaivedFinding,
 } from '../src/workflow-arbiter.js';
 import { offersFor } from '../src/workflow-decision-policy.js';
 import { type ArbiterReply, type ArbitrationRecordV1, type DecisionCause, pendingRequests, requestId, type WorkflowDecisionRequestV1 } from '../src/workflow-decision-records.js';
@@ -86,7 +86,7 @@ function requestOf(workspace: string, category: WorkflowDecisionRequestV1['categ
   const fields = { workspace, ticket: 'T-1', created_at: STARTED, snapshot_digest: digest, origin: { step_id: 'implement', attempt, iterations: 0 }, cause };
   return {
     schema_version: 1, id: requestId(fields), ...fields, category, binding, mode: 'arbiter', offers: offersFor(decisions()[binding] as DecisionBinding, allowed, required), evidence,
-    requested_at: STARTED, stop_code: cause.kind === 'simplify' ? 'simplify_offered' : cause.kind === 'last_review_comments' ? cause.kind : cause.code,
+    requested_at: STARTED, stop_code: cause.kind === 'simplify' ? 'simplify_offered' : cause.kind === 'last_review_comments' || cause.kind === 'follow_up' ? cause.kind : cause.code,
   };
 }
 
@@ -469,6 +469,40 @@ test('two attempts at most: a timeout is final; an interruption of known cost is
   assert.equal(await asRunner(unknown.dir, () => barred.arbitrate(unknown.job, resolveWith(unknown))), 'interrupted');
   assert.equal(await asRunner(unknown.dir, () => barred.arbitrate(unknown.job, resolveWith(unknown))), 'held');
   assert.deepEqual((await loaded(unknown)).usage.codex_tokens, { total: 0, complete: false });
+});
+
+test('the arbiter never supersedes an answer the user gave and the job holds for its sibling: the answered request leaves the queue; at pickup a candidate a runner saved for that answer\'s head is not published, no session runs, and the user\'s answer stays the head, unconsumed', async () => {
+  const current = await world();
+  // A second dispute staged beside the first (its origin another iteration count).
+  const second = await asRunner(current.dir, async () => {
+    const fields = { ...current.request, origin: { ...current.request.origin, iterations: 1 } };
+    const request: WorkflowDecisionRequestV1 = { ...fields, id: requestId({ workspace: fields.workspace, ticket: fields.ticket, created_at: fields.created_at, snapshot_digest: fields.snapshot_digest, origin: fields.origin, cause: fields.cause }) };
+    await (await checkpointStore(current.ports, current.job)).stageDecisionRequest(request);
+    return request;
+  });
+  const workflow = workflowOf();
+  const [first] = arbitrationQueue(await loaded(current), workflow, FACTORY);
+  // The user answers the request first in turn: held for its unanswered sibling.
+  await asRunner(current.dir, () => current.ports.locks.locked(() => resolveDecision(current.ports, continuations, current.job, { request: first!.request.id, head: null, action: 'rerun_review', payload: null, reason: 'Mine.', actor: 'user' })));
+  const answeredEntry = (await loaded(current)).decision_requests![first!.request.id]!;
+  assert.deepEqual([answeredEntry.head !== null, answeredEntry.consumed], [true, null]);
+  assert.deepEqual(arbitrationQueue(await loaded(current), workflow, FACTORY).map((entry) => entry.request.id), []);
+  // A runner's saved candidate on the user's head (admitted after the answer, before this fix): left alone at pickup.
+  await asRunner(current.dir, async () => (await checkpointStore(current.ports, current.job)).amend((next) => {
+    next.arbitrations = { [first!.request.id]: { schema_version: 1, request_id: first!.request.id, attempts: [{
+      n: 1, version: 1, receipt: { created_at: STARTED, request_id: first!.request.id, snapshot_digest: first!.request.snapshot_digest, head: answeredEntry.head, vendor: 'codex' }, model: null, effort: null,
+      started_at: STARTED, ended_at: STARTED, outcome: 'candidate', candidate: MUST_FIX, reason: '', usage: { codex_tokens: 7 }, resolution: null,
+    }] } };
+    return true;
+  }));
+  const none = sessions();
+  const arbiter = new WorkflowArbiter(current.ports, { session: none, send: sender, bwrapPath: '/usr/bin/bwrap', checkouts: noCheckouts });
+  assert.equal(await asRunner(current.dir, () => arbiter.arbitrate(current.job, resolveWith(current))), 'held');
+  const after = (await loaded(current)).decision_requests!;
+  assert.deepEqual([none.calls.length, after[first!.request.id]!.head, after[first!.request.id]!.consumed, after[first!.request.id]!.resolutions.map((each) => each.actor)], [0, answeredEntry.head, null, ['user']]);
+  // The sibling (whichever of the two came second in request-ID order) still unanswered.
+  const sibling = first!.request.id === second.id ? current.request : second;
+  assert.deepEqual([after[sibling.id]!.head, after[sibling.id]!.consumed], [null, null]);
 });
 
 test('a runner cut off mid-session leaves its attempt interrupted at unknown cost; a saved candidate is published without a relaunch; cancellation interrupts the session', async () => {

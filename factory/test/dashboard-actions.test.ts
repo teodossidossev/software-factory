@@ -15,6 +15,7 @@ import { socketCommand } from '../src/commands.js';
 import { DASHBOARD_SCRIPTS, MAX_ACTION_BODY_BYTES, startDashboard } from '../src/dashboard.js';
 import { CONFIRM_ACTIONS, MAX_MR_BODY_BYTES, openWhileUpdating, POST_ROUTES, type PostRoute, type RouteName } from '../src/dashboard-routes.js';
 import { FactoryError } from '../src/errors.js';
+import { checkDecisionAuthority } from '../src/execution/workflow-confirmation.js';
 import { JobStore } from '../src/jobs.js';
 import type { DashboardQueue } from '../src/dashboard.js';
 import type { QueueView } from '../src/queue.js';
@@ -55,6 +56,8 @@ const ROUTES: Record<RouteName, { body: unknown; call: unknown[]; refresh?: Post
   // SF-309-3: the last review's comments, on the dashboard only.
   'last-review-send': { body: { iteration: 3, ids: ['C1', 'C3'], shown_ids: ['C1', 'C2', 'C3'] }, call: ['sendLastReview', 'app', 'T-1', 3, ['C1', 'C3'], ['C1', 'C2', 'C3']], refresh: 'job' },
   'last-review-dismiss': { body: { iteration: 2, ids: ['C2'] }, call: ['dismissLastReview', 'app', 'T-1', 2, ['C2']], refresh: 'job' },
+  // A decision batch's answer, with the dashboard's own batch authority.
+  decide: { body: { batch_id: 'a'.repeat(64), answer: 'yes' }, call: ['confirmDecisionBatch', 'app', 'T-1', 'a'.repeat(64), 'yes', { kind: 'dashboard_batch' }], refresh: 'job', command: 'decide' },
   review: { body: {}, call: ['retryReview', 'app', 'T-1'], command: 'review' },
   retry: { body: {}, call: ['retryMr', 'app', 'T-1'], command: 'retry', confirm: true },
   accept: { body: {}, call: ['acceptGate', 'app', 'T-1'], command: 'accept' },
@@ -91,7 +94,7 @@ const routePath = (name: RouteName): string => (POST_ROUTES[name].kind === 'job'
 test('POST_ROUTES (SF-139): every route as before: its kind, what the pages get again, its body bound, its socket command (an entry of commands.ts), the update gate (pause and mr-status open) and the confirm routes', () => {
   assert.deepEqual(ROUTE_NAMES, Object.keys(ROUTES));
   assert.deepEqual(JOB_ROUTES, [
-    'approve', 'abort', 'say', 'quickfix', 'last-review-send', 'last-review-dismiss', 'review', 'retry', 'accept', 'settle', 'archive', 'mr-create', 'mr-merge', 'mr-status', 'pause', 'resume', 'restart', 'handover', 'takeback', 'handed-done',
+    'approve', 'abort', 'say', 'quickfix', 'last-review-send', 'last-review-dismiss', 'decide', 'review', 'retry', 'accept', 'settle', 'archive', 'mr-create', 'mr-merge', 'mr-status', 'pause', 'resume', 'restart', 'handover', 'takeback', 'handed-done',
     'merged-archive', 'mr-save', 'mr-reset', 'screenshots-confirm',
   ]);
   for (const name of ROUTE_NAMES) {
@@ -166,6 +169,34 @@ test('dashboard actions (SF-309-3): last-review-send and last-review-dismiss ref
     fake.answer = new FactoryError('review_changed', 'The last review of app/T-1 at iteration 1 shows other comments than the page did: reload the page.');
     assert.deepEqual(error(await act(base, 'api/jobs/app/T-1/last-review-send', { iteration: 1, ids: ['C1'], shown_ids: ['C1'] })), { status: 409, code: 'review_changed' });
     assert.deepEqual(fake.calls, [['sendLastReview', 'app', 'T-1', 1, [], ['C1']], ['dismissLastReview', 'app', 'T-1', 1, []], ['sendLastReview', 'app', 'T-1', 1, ['C1'], ['C1']]]);
+  });
+});
+
+test('dashboard decide: a strict {batch_id, answer} (64 lowercase hex, literal yes or no), the dashboard\'s own batch authority (never the local CLI\'s), closed while sf update works, a retired selector 409 even for a job that is gone', async () => {
+  const fake = fakeActions({ batch_id: 'a'.repeat(64), answer: 'no', answered_at: '2026-12-15T10:00:00.000Z' });
+  await withDashboard('dash-act-decide', fake, async (dashboard) => {
+    const base = dashboard.url;
+    const id = 'a'.repeat(64);
+    for (const body of [{}, { batch_id: id }, { answer: 'yes' }, { batch_id: id.toUpperCase(), answer: 'yes' }, { batch_id: id.slice(1), answer: 'yes' }, { batch_id: `${id}0`, answer: 'yes' },
+      { batch_id: id, answer: 'Yes' }, { batch_id: id, answer: 'y' }, { batch_id: id, answer: true }, { batch_id: null, answer: 'no' }, { batch_id: id, answer: 'no', selector: 'x' }]) {
+      const reply = await act(base, 'api/jobs/app/T-1/decide', body);
+      assert.deepEqual(error(reply), { status: 400, code: 'invalid_body' }, JSON.stringify(body));
+      assert.equal(JSON.parse(reply.body).error.message, 'decide expects {"batch_id": string, "answer": "yes" | "no"}; no other keys, no null.');
+    }
+    const calls = fake.calls as unknown[][];
+    assert.equal(calls.length, 0);
+    assert.deepEqual(result(await act(base, 'api/jobs/app/T-1/decide', { batch_id: id, answer: 'no' })), { batch_id: id, answer: 'no', answered_at: '2026-12-15T10:00:00.000Z' });
+    // The authority it carried is the dashboard's batch kind: enough for a batch, never for an individual resolution.
+    const authority = calls[0]![5];
+    checkDecisionAuthority(authority, ['local_cli', 'dashboard_batch']);
+    assert.throws(() => checkDecisionAuthority(authority, ['local_cli']), (failure: unknown) => failure instanceof FactoryError && failure.code === 'decision_authority_required');
+    assert.throws(() => checkDecisionAuthority({ kind: 'dashboard_batch' }, ['dashboard_batch']), (failure: unknown) => failure instanceof FactoryError && failure.code === 'decision_authority_required');
+    // A selector the job's run no longer holds (a Reset's job is gone: no existence 404 first).
+    fake.answer = new FactoryError('decision_batch_stale', 'The proposals changed since they were shown: show them again and answer anew.');
+    assert.deepEqual(error(await act(base, 'api/jobs/app/GONE-1/decide', { batch_id: id, answer: 'yes' })), { status: 409, code: 'decision_batch_stale' });
+    assert.deepEqual(calls.at(-1)?.slice(0, 5), ['confirmDecisionBatch', 'app', 'GONE-1', id, 'yes']);
+    // Closed while sf update drains or builds (its command, sf decide, is no read).
+    assert.equal(openWhileUpdating(POST_ROUTES.decide), false);
   });
 });
 

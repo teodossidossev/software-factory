@@ -14,7 +14,7 @@ import { type Forge, type ForgeKind, forgeFor } from '../forge.js';
 import { runGit } from '../git.js';
 import { type GuardTerm, maskedMrTextProblem, maskTerms } from '../guard.js';
 import { checkBranchFree, isAncestor, savedRef, settleAfterPush, subjectOf } from '../handoff.js';
-import { claudeReviews, type Job, type JobMr, type JobState, now } from '../jobs.js';
+import { type Job, type JobMr, type JobState, now } from '../jobs.js';
 import { checkContinuesOpen, pushedBranch, targetBranch } from '../continues.js';
 import { abortRebase, branchesOnOrigin, commitMessage, continueRebase, gitFailure, MAX_UNREVIEWED_PATHS, mergeRequestLink, messageText, mrMessage, mrProblems, mrTextProblem, originUrl, parseOrigin, PROTECTED_BRANCHES, pushBranch, rebaseOnto, rebaseInProgress, resolveTarget, rewriteMessage, sameMessage, unmergedPaths, unreviewedAgainMessage, unreviewedNote, validBranchName, worktreesOn } from '../mr.js';
 import { type MergeCheckObservation, MergeChecks } from '../merge-check.js';
@@ -24,9 +24,7 @@ import { conflictPrompt } from '../prompts.js';
 import { COMMIT_TYPES, DENIED_TOOLS, MANUAL_CLAIM, MAX_HEADER_CHARS, MR_REQUIRED_HEADINGS } from '../rules.js';
 import type { Workspace } from '../registry.js';
 import { ticketMerged } from '../setup.js';
-import { actedVerdict } from '../review.js';
 import { endSession, type IdleOutcome } from '../session.js';
-import { withoutDropped } from '../stops.js';
 import { implementerQuestion, recordQuestion } from '../question-stop.js';
 import { TEST_CODES } from '../test-command.js';
 import { E2E_CODES } from '../e2e-command.js';
@@ -51,8 +49,8 @@ import { checkLandingFence, landingStore } from './auto-land.js';
 import { checkLandingHead, checkRecoveryPush } from './auto-land-hooks.js';
 import { editedText, HUMAN_STOP, MrTextStep, type MrTurn } from './mr-text-step.js';
 import { atHeldStep, GO_ON_MESSAGE, heldError, heldPreparation, heldRoundGoOn } from './agent-holds.js';
-import { atGuardedStop, guardedRetry } from './workflow-guarded-retry.js';
-import { type CleanDeps, type CleanOutcome, checkPushApproval, checkPushGuard, guardTermsOf, isGuardError, type PrepareMrOptions, prepareWorkflowClean, pushTerms } from './mr-guards.js';
+import { admitGuardedRetry, atGuardedStop, guardedRetry } from './workflow-guarded-retry.js';
+import { type CleanDeps, type CleanOutcome, checkPushApproval, checkPushGuard, guardTermsOf, isGuardError, type PrepareMrOptions, prepareWorkflowClean, pushTerms, retryAccepted, retryReady } from './mr-guards.js';
 import { e2eRetryPin } from './e2e-baseline.js';
 import { builtinStop, runLiveBuiltin } from './workflow-builtin-guards.js';
 import { builtinRefusalStop } from './workflow-guarded-decisions.js';
@@ -398,12 +396,9 @@ export class MrPart {
       const job = await this.#store.job(workspaceName, ticket);
       // At a guarded workflow stop, the guarded Retry (workflow-guarded-retry.ts) with its own checks, before any classic one:
       // the held check again, fresh, in a new attempt; MR preparation again for a builtin's, its accepted paths read then.
-      if (atGuardedStop(job)) return guardedRetry({ ...this.#workflowPorts(), replay: (next, check) => this.replayPreparation(next, undefined, check), visual: (next) => this.replayVisual(next), handover: (held) => this.#handOverAgain(held) }, job, async () => this.prepareMr(job, await this.#retryAccepted(job), { retry: true }));
+      if (atGuardedStop(job)) return guardedRetry({ ...this.#workflowPorts(), replay: (next, check) => this.replayPreparation(next, undefined, check), visual: (next) => this.replayVisual(next), handover: (held) => this.#handOverAgain(held) }, job, async () => this.prepareMr(job, await retryAccepted(this.#store.jobs, job), { retry: true }));
       this.checkRetryMr(job);
-      if (!(await exists(job.worktree!))) {
-        throw new FactoryError('invalid_state', `sf retry needs the job's worktree; the job is ${job.state} (${job.error!.code}) and its worktree ${job.worktree} is missing.`);
-      }
-      const accepted = await this.#retryAccepted(job);
+      const accepted = await retryReady(this.#store.jobs, job);
       if (job.error!.code === 'last_review_failed') {
         await removeLastReview(this.#store.jobs, job);
       }
@@ -422,23 +417,21 @@ export class MrPart {
     });
   }
 
-  // The paths a Retry's MR preparation accepts (retryMrInRunner's header); invalid_state without the clean verdict it needs.
-  async #retryAccepted(job: Job): Promise<string[]> {
-    const { workspace: workspaceName, ticket } = job;
-    const gate = job.iteration > 0 ? await this.#store.jobs.readGate(workspaceName, ticket, job.iteration) : undefined;
-    const overridden = (await this.#store.jobs.readGateOverride(workspaceName, ticket, job.iteration)) !== undefined;
-    const gateClean = gate !== undefined && 'verdict' in gate && actedVerdict(withoutDropped(gate)) === 'clean';
-    if (claudeReviews(job)) {
-      const review = job.iteration > 0 ? await this.#store.jobs.readReview(workspaceName, ticket, job.iteration) : undefined;
-      if (review === undefined || !('verdict' in review) || (!overridden && actedVerdict(withoutDropped(review)) !== 'clean')) {
-        throw new FactoryError('invalid_state', `sf retry needs a clean Claude review of the last iteration (${job.iteration}); tell the Implementer to go on.`);
-      }
-      return [...new Set([...review.accepted_sensitive, ...(!overridden && gateClean ? gate.accepted_sensitive : [])])];
+  // The Retry's own checks with no effect, in the order the Retry runs them (a batched Yes's preflight,
+  // src/execution/workflow-batch-admission.ts), as retryMrInRunner takes it: at a guarded stop, a review
+  // round's after hook's goes on as Go on, any other is the guarded Retry's (admitGuardedRetry, a held
+  // Clean's clean verdict included); else sf serve's (checkRetryMr), then the runner's before MR
+  // preparation (retryReady) and an opted-in E2E Retry's stored target (e2eRetryPin), but for a hold's
+  // Retry that goes on as Go on. A refusal is the Retry's own error.
+  async admitRetry(job: Job): Promise<void> {
+    if (atGuardedStop(job)) {
+      return (await heldRoundGoOn(this.#workflowPorts(), job, GO_ON_MESSAGE)) ? undefined : admitGuardedRetry(this.#workflowPorts(), job, () => retryAccepted(this.#store.jobs, job));
     }
-    if (!overridden && !gateClean) {
-      throw new FactoryError('invalid_state', `sf retry needs a clean gate verdict of the last iteration (${job.iteration}); tell the Implementer to go on.`);
+    this.checkRetryMr(job);
+    if (!atHeldStep(job) || (await heldPreparation(this.#store.jobs, job, GO_ON_MESSAGE))) {
+      await retryReady(this.#store.jobs, job);
+      await e2eRetryPin(this.#workflowPorts(), job);
     }
-    return gate !== undefined && 'verdict' in gate ? gate.accepted_sensitive : [];
   }
 
   // The state check of the move of a part onto its base (sf serve and the runner): a part waiting

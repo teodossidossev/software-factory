@@ -75,7 +75,7 @@ import type { EffectiveWorkflow } from '../workflow.js';
 import { type DeliveryAttempt } from './delivery-effects.js';
 import { type ClassicPair, type ClassicStop, jobEngine, runEngine, workflowStop } from './workflow-dispatch.js';
 import { contextOf, pinClassic, RECOVERY_INVALID, stopInvalidRecovery, validateRecovery, type WorkflowPorts } from './workflow-dispatch-recovery.js';
-import { stagedApply } from './e2e-baseline.js';
+import { stagedApply, stopLostJoinProof } from './e2e-baseline.js';
 import { carryProvedChecks, continuedFrom, FLOOR_UNMET, floorRetryTarget, readFloor, requiredChecks, retriedOf } from './workflow-command-adapters.js'; import { guardedEvidence } from './workflow-builtin-guards.js';
 import { journalPublishes, reconcileAtGate, roundJoin, stepHandler, usageKeysOf } from './workflow-dispatch-adapters.js';
 import { endsHere, nodeOf } from './workflow-dispatch-ends.js';
@@ -384,9 +384,9 @@ export class WorkflowSteps {
     if (halt !== undefined) return { checkpoint, id: '', halt };
     const now = checkpoint.joins![attempt]!;
     const evaluated = evaluateParallel(workflow, { ...positionOf(checkpoint), attempt }, now.plan, now.childAttempts, now.completions, contextOf(checkpoint, Date.now(), await budgetIn(store)));
-    if (evaluated.kind === 'pending') {
-      return { checkpoint, id: '' };
-    }
+    // A join that cannot finish on its proof (an opted-in e2e child completed on a failure without its join completion): the recovery stop, then #halted's stale answer.
+    const lost = evaluated.kind === 'pending' && (await stopLostJoinProof(this.#ports, job, workflow, checkpoint, attempt));
+    if (evaluated.kind === 'pending') return lost ? { checkpoint, id: '', halt: { kind: 'stale' } } : { checkpoint, id: '' };
     checkpoint = await store.completeAttempt(evaluated.result, {}, { facts });
     // The classic stalled-Fix cap the round was judged under, checked at the join: a Fix past it stops.
     const back = evaluated.decision.kind === 'back' && evaluated.decision.rule.kind === 'edge' ? evaluated.decision.rule : undefined;

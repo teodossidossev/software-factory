@@ -25,11 +25,16 @@ import { join, relative, resolve, sep } from 'node:path';
 import { DEFAULT_E2E_TIMEOUT_MS } from '../config.js';
 import { compareTarget, type E2eBaselineComparison, e2eBaselineFixContent, inconclusive, primaryFailures } from '../e2e-baseline-report.js';
 import type { SpecReportRead } from '../e2e-artifacts.js';
-import { type DependencyMount, E2E_UNAVAILABLE, type E2eRecord, type E2eResult, runE2eCommand } from '../e2e-command.js';
+import { type DependencyMount, E2E_UNAVAILABLE, e2eFixContent, type E2eRecord, type E2eResult, runE2eCommand } from '../e2e-command.js';
 import { targetBranch } from '../continues.js';
+import type { DecisionNote } from '../decision-records.js';
 import { FactoryError } from '../errors.js';
 import type { MrTarget } from './mr-guards.js';
-import { comparisonRequest, e2eAttemptOf, e2eStepOf, fixableLabels, stagedProofHolds, stepOptsIn, storedPin, verifiedBaseline } from '../workflow-e2e-baseline.js';
+import type { FixOptions } from './shared.js';
+import { TESTS_TITLE } from './test-step.js';
+import {
+  appliedFailure, comparisonRequest, e2eAttemptOf, e2eStepOf, failureRecord, failureVerdict, fixableLabels, lostJoinProof, stagedProofHolds, stepOptsIn, storedPin,
+} from '../workflow-e2e-baseline.js';
 import type { RecoveryOptions } from '../workflow-recovery.js';
 import type { WorkflowDecisionRequestV1 } from '../workflow-decision-records.js';
 import type { WorkflowCheckpointStore } from '../workflow-checkpoint.js';
@@ -40,13 +45,13 @@ import type { EffectiveWorkflow } from '../workflow.js';
 import type { Job } from '../jobs.js';
 import { addCheckWorktree, type CheckWorktreeOptions, checkWorktreePath, removeCheckWorktree, removeLeftovers } from '../merge-check.js';
 import { pathDenials } from '../sandbox-denials.js';
-import { configFingerprint, firstChange } from '../test-command.js';
+import { configFingerprint, firstChange, testsFixContent } from '../test-command.js';
 import { GuardedCommand } from './workflow-command-launch.js';
-import { contextOf, stopInvalidRecovery, validateRecovery, type WorkflowPorts } from './workflow-dispatch-recovery.js';
+import { contextOf, RECOVERY_INVALID, stopInvalidRecovery, validateRecovery, type WorkflowPorts } from './workflow-dispatch-recovery.js';
 import { commandFacts, comparisonRetryFrom, stepHandler, stockEdge, usageKeysOf } from './workflow-dispatch-adapters.js';
 import { positionOf } from '../workflow-checkpoint.js';
 import { readBoundResult } from '../review-result-store.js';
-import { unavailableMessage } from './e2e-step.js';
+import { E2E_TITLE, unavailableMessage } from './e2e-step.js';
 import type { VerifiedSnapshot } from '../workflow-snapshot.js';
 
 // The folder name of a comparison's worktree starts with this, then the ticket, "-" and 12 hex digits.
@@ -238,15 +243,28 @@ export async function workflowRetryOf(ports: WorkflowPorts, job: Job, requestId:
   return entry !== undefined && (await workflowRetryRequest(ports, job, entry.request));
 }
 
-// The comparison's part of a workflow recovery (recoverWorkflow's options): a decision after an e2e attempt with a
-// comparison routed by it, verified against the job's stored target (its pin); a staged decision it routed applied
-// only while its proof holds, the pin read back from job.json at the check.
-export function baselineRecovery(ports: WorkflowPorts, job: Job, workflow: EffectiveWorkflow): Pick<RecoveryOptions, 'baseline' | 'holds'> {
+// The comparison's part of a workflow recovery (recoverWorkflow's options): a decision on an opted-in e2e failure
+// routed by its comparison, verified against the job's stored target (its pin), a lost proof as unverified
+// (failureVerdict); a staged decision it routed applied only while its proof holds, the pin read back from job.json
+// at the check; a join whose opted-in e2e child completed on a failure without its exact completion ends the recovery.
+export function baselineRecovery(ports: WorkflowPorts, job: Job, workflow: EffectiveWorkflow): Pick<RecoveryOptions, 'baseline' | 'holds' | 'lostJoinProof'> {
   const dir = ports.store.jobs.dir(job.workspace, job.ticket);
   return {
-    baseline: (checkpoint, attempt) => verifiedBaseline(dir, job, checkpoint, e2eAttemptOf(checkpoint, workflow, attempt)),
+    baseline: (checkpoint, attempt) => failureVerdict(dir, job, workflow, checkpoint, attempt),
     holds: (checkpoint, id, decision) => stagedProofHolds(dir, () => storedPin(ports.store.jobs, job), workflow, checkpoint, id, decision),
+    lostJoinProof: (checkpoint, groupAttempt) => lostJoinProof(dir, workflow, checkpoint, groupAttempt),
   };
+}
+
+// A live gate's join whose evaluation stays pending: when it cannot finish on its proof (lostJoinProof: an opted-in
+// e2e child completed on a failure without its exact join completion), the job stops at the guarded recovery stop
+// (stopInvalidRecovery) and true; false otherwise (the join waits for its children as before).
+export async function stopLostJoinProof(ports: WorkflowPorts, job: Job, workflow: EffectiveWorkflow, checkpoint: WorkflowCheckpointV1, groupAttempt: string): Promise<boolean> {
+  if (!(await lostJoinProof(ports.store.jobs.dir(job.workspace, job.ticket), workflow, checkpoint, groupAttempt))) {
+    return false;
+  }
+  await stopInvalidRecovery(ports, job);
+  return true;
 }
 
 // The refusal of an opted-in e2e step's Retry that the workflow routes by its own declared edge, not
@@ -280,19 +298,49 @@ export async function workflowRetryRequest(ports: WorkflowPorts, job: Job, reque
   return comparisonRequest(request) || (await baselineOptIn(ports, job));
 }
 
-// Whether the E2E Fix the checkpoint's last decision applied is a compared failure's: the e2e attempt
-// that decision was taken on (e2eAttemptOf its source attempt: the standalone e2e step's own, or the
-// join's e2e child that carries a comparison) carries one. In a workflow with more than one e2e step
-// this is the step whose run failed, whichever the cursor stands on now (the Fix step). False when
-// the recovery data cannot be read.
-export async function comparedFix(ports: WorkflowPorts, job: Job): Promise<boolean> {
-  const recovery = await validateRecovery(ports, job).catch((error: unknown) => (console.error(error), undefined));
-  const checkpoint = recovery?.checkpoint;
-  if (recovery === undefined || checkpoint === undefined) {
-    return false;
+// WorkflowRecovery's replayCheckFix: a check's Fix decision applied, its Fix turn never sent, sent now through launch
+// (the decision charged its iteration and edge; the replay charges nothing more). The applied decision's source is
+// read first (appliedFailure: the latest applied ID with its source from decisions.last when that entry is the ID's;
+// when the two disagree, either empty included, every ID decisions.applied holds and decisions.last's, each with a
+// null source): when it turns on
+// an opted-in e2e failure (decisionFailure, at the attempt the decision's ID names; in a workflow with more than one e2e step the step whose run failed,
+// whichever the cursor stands on now), only the compared E2E Fix goes: its comparison verified fixable at the stored
+// pin with at least one spec that passed there (baselineFixContent) over the iteration's failed e2e record, that
+// record the failure's own run (failureRecord: its command, times and attachment the bound result's). Without any of
+// them (a parallel group's decision whose join record is gone, a standalone attempt whose record is gone, a bound
+// failure without its command proof, a decision whose source attempt is missing or not the one its ID names,
+// decisions.applied and decisions.last that disagree, included),
+// or with recovery data that does not validate, the job stops at the
+// guarded recovery stop (stopInvalidRecovery) and neither Fix is sent. Every other
+// replay (a run pinned to classic, superseded, included) is the classic Fix of the failed run: the Tests Fix of a
+// failed tests record first, else the E2E Fix of a failed e2e record, each noting its record's file.
+export async function replayCheckFix(ports: WorkflowPorts, job: Job, launch: (job: Job, content: string, options: FixOptions, note: DecisionNote) => Promise<unknown>): Promise<void> {
+  const recovery = await validateRecovery(ports, job).catch((error: unknown) => {
+    if (error instanceof FactoryError && error.code === RECOVERY_INVALID) {
+      return undefined;
+    }
+    throw error;
+  });
+  if (recovery === undefined) {
+    await stopInvalidRecovery(ports, job);
+    return;
   }
-  const attempt = e2eAttemptOf(checkpoint, recovery.snapshot.payload.workflow, checkpoint.decisions.last?.decision.source.attempt ?? null);
-  return attempt !== undefined && checkpoint.attempts[attempt]?.e2eBaseline !== undefined;
+  const checkpoint = recovery.checkpoint?.superseded === undefined ? recovery.checkpoint : undefined;
+  const failure = checkpoint === undefined ? undefined : await appliedFailure(ports.store.jobs.dir(job.workspace, job.ticket), recovery.snapshot.payload.workflow, checkpoint);
+  const tests = await ports.store.jobs.readTests(job.workspace, job.ticket, job.iteration, 'tests').catch(() => undefined);
+  const e2e = await ports.store.jobs.readTests<E2eRecord>(job.workspace, job.ticket, job.iteration, 'e2e').catch(() => undefined);
+  const own = failure !== undefined && e2e?.outcome === 'failed' && (await failureRecord(ports.store.jobs.dir(job.workspace, job.ticket), checkpoint!, failure, e2e));
+  const compared = own ? await baselineFixContent(ports, job, e2e!) : undefined;
+  if (failure !== undefined && compared === undefined) {
+    await stopInvalidRecovery(ports, job);
+    return;
+  }
+  const failed = compared !== undefined ? { content: compared, title: E2E_TITLE, file: `e2e-${job.iteration}.json` }
+    : tests?.outcome === 'failed' ? { content: testsFixContent(tests), title: TESTS_TITLE, file: `tests-${job.iteration}.json` }
+      : e2e?.outcome === 'failed' ? { content: e2eFixContent(e2e), title: E2E_TITLE, file: `e2e-${job.iteration}.json` } : undefined;
+  if (failed !== undefined) {
+    await launch(job, failed.content, { title: failed.title, fromTests: true }, { results: [failed.file] });
+  }
 }
 
 // The E2E Fix of a compared failure (e2eBaselineFixContent): the specs a verified fixable comparison

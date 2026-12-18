@@ -29,13 +29,13 @@ import { E2E_BASELINE_INCONCLUSIVE, E2E_BASELINE_NO_FIX, E2E_BASELINE_REPRODUCED
 import { type HeldLock, tryLock } from '../src/pid-lock.js';
 import { Redactor } from '../src/redact.js';
 import { COMPARISON_NOTE, recordCommandResult } from '../src/result-evidence.js';
-import { canonicalResultPath, commandClassic } from '../src/review-result-store.js';
+import { canonicalResultPath, commandClassic, readBoundResult } from '../src/review-result-store.js';
 import { commandResult, commandSha256, parseResult } from '../src/review-results.js';
 import { lockPath } from '../src/runner.js';
 import { buildWorkflow, type EffectiveWorkflow, validateEffectiveWorkflow, WorkflowError } from '../src/workflow.js';
 import { positionOf, WorkflowCheckpointStore } from '../src/workflow-checkpoint.js';
-import { markCompleted, type WorkflowCheckpointV1 } from '../src/workflow-checkpoint-schema.js';
-import { completionBaseline, e2eAttemptOf, fixableLabels, routeE2eBaseline, verifiedBaseline } from '../src/workflow-e2e-baseline.js';
+import { CHECKPOINT_FILE, markCompleted, type WorkflowCheckpointV1 } from '../src/workflow-checkpoint-schema.js';
+import { type BaselineGiven, completionBaseline, e2eAttemptOf, fixableLabels, routeE2eBaseline, verifiedBaseline } from '../src/workflow-e2e-baseline.js';
 import type { WorkflowDecision, WorkflowPosition } from '../src/workflow-evaluator.js';
 import { recoverWorkflow, type RecoveryOptions } from '../src/workflow-recovery.js';
 import { workflowSnapshotDigest, type WorkflowSnapshotV1, writeWorkflowSnapshot } from '../src/workflow-snapshot.js';
@@ -714,8 +714,9 @@ async function gateAt(given: { disposition: 'reproduced' | 'fixable' | 'inconclu
 // A preparing job of the opted-in classic workflow at MR preparation's join (tests passed), its e2e run failed and compared
 // (comparison: its evidence, published and attached to the e2e record), with the ports a gate or a recovery runs on.
 // unavailable: the e2e run could not run (a needs_human result, its proof and record unavailable), nothing compared.
+// passed: the e2e run passed (a pass result, its proof and record passed), nothing compared.
 // testsBound: the passing tests child's own result published and bound to it.
-async function atJoin(comparison: E2eBaselineComparison, options: { requests?: boolean; target?: string; noRetry?: boolean; unavailable?: boolean; testsBound?: boolean } = {}) {
+async function atJoin(comparison: E2eBaselineComparison, options: { requests?: boolean; target?: string; noRetry?: boolean; unavailable?: boolean; passed?: boolean; testsBound?: boolean } = {}) {
   gates += 1;
   const root = join(root0, `gate-${gates}`);
   const { JobStore } = await import('../src/jobs.js');
@@ -752,12 +753,14 @@ async function atJoin(comparison: E2eBaselineComparison, options: { requests?: b
   }
   await store.completeChild(group, { stepId: 'tests', attempt: joined.joins![group]!.childAttempts.tests!, status: 'pass', findings: [] }, [], {});
   const down = options.unavailable === true;
-  const reason = down ? 'port 4200 did not answer' : 'exited with 1';
-  const adapter = await recordCommandResult({ workspace: 'app', ticket: 'G-1', stateDir: root, cwd: '/work/app' }, { step: 'e2e', jobDir: dir, iteration: 1, startedAt, output: undefined, ...(down ? {} : { comparison }) },
-    (scrub, id, files) => commandResult('e2e', 1, { status: down ? 'needs_human' : 'fail', reason, classicReason: null, reusedFrom: null }, files, { startedAt, endedAt: startedAt }, scrub, id,
-      { command_sha256: commandSha256('npm run e2e'), started_at: startedAt, ended_at: startedAt, outcome: down ? 'unavailable' : 'failed' }), { redactor: async () => redactor });
+  const passed = options.passed === true;
+  const reason = down ? 'port 4200 did not answer' : passed ? null : 'exited with 1';
+  const outcome = down ? 'unavailable' : passed ? 'passed' : 'failed';
+  const adapter = await recordCommandResult({ workspace: 'app', ticket: 'G-1', stateDir: root, cwd: '/work/app' }, { step: 'e2e', jobDir: dir, iteration: 1, startedAt, output: undefined, ...(down || passed ? {} : { comparison }) },
+    (scrub, id, files) => commandResult('e2e', 1, { status: down ? 'needs_human' : passed ? 'pass' : 'fail', reason, classicReason: null, reusedFrom: null }, files, { startedAt, endedAt: startedAt }, scrub, id,
+      { command_sha256: commandSha256('npm run e2e'), started_at: startedAt, ended_at: startedAt, outcome }), { redactor: async () => redactor });
   await writeFile(join(dir, 'e2e-1.json'), JSON.stringify({
-    command: 'npm run e2e', started_at: startedAt, ended_at: startedAt, duration_ms: 1, exit_code: down ? null : 1, timed_out: false, outcome: down ? 'unavailable' : 'failed', ...(down ? { reason } : {}), output: '', output_truncated: false, ports: [], failed_tests: [], workflow_result: { attempt: adapter },
+    command: 'npm run e2e', started_at: startedAt, ended_at: startedAt, duration_ms: 1, exit_code: down ? null : passed ? 0 : 1, timed_out: false, outcome, ...(down ? { reason } : {}), output: '', output_truncated: false, ports: [], failed_tests: [], workflow_result: { attempt: adapter },
   }));
   const transitions: string[] = [];
   const ports = {
@@ -813,6 +816,144 @@ test('join gate: fixable takes the evaluator capped e2e_fix (its Fix list the ve
   assert.equal(moved.job.error?.code, 'workflow_recovery_invalid');
   assert.equal(moved.checkpoint.decisions.last, null);
   assert.deepEqual((moved.checkpoint.decisions.pending!.decision as { reason: unknown }).reason, { code: 'e2e_baseline_inconclusive' });
+});
+
+// The job's checkpoint file rewritten by edit, as a loss of one record leaves it (a join's completion, an attempt's comparison).
+async function editCheckpoint(dir: string, edit: (checkpoint: WorkflowCheckpointV1) => void): Promise<void> {
+  const path = join(dir, CHECKPOINT_FILE);
+  const checkpoint = JSON.parse(await readFile(path, 'utf8')) as WorkflowCheckpointV1;
+  edit(checkpoint);
+  await writeFile(path, `${JSON.stringify(checkpoint, null, 2)}\n`);
+}
+// The edit that drops the join completion of stepId from group's join (exactly one), keeping everything else.
+const dropCompletion = (group: string, stepId: string) => (checkpoint: WorkflowCheckpointV1): void => {
+  const join = checkpoint.joins![group]!;
+  const kept = join.completions.filter((done) => done.result.stepId !== stepId);
+  assert.equal(kept.length, join.completions.length - 1);
+  join.completions = kept;
+};
+// The edit that drops an attempt's kept comparison record (it must have one), keeping its completion and bound result.
+const dropBaseline = (attempt: string) => (checkpoint: WorkflowCheckpointV1): void => {
+  assert.ok(checkpoint.attempts[attempt]!.e2eBaseline !== undefined);
+  delete checkpoint.attempts[attempt]!.e2eBaseline;
+};
+
+// The loss that leaves an attempt's bound result readable as a failure without its command proof, as commandResult publishes
+// one whose proof does not read back (out of order, say): the failure and its evidence kept, no command_proof; the attempt's
+// bound reference rehashed to the new bytes, so the result still reads back.
+async function dropProof(dir: string, attempt: string): Promise<void> {
+  const ref = (JSON.parse(await readFile(join(dir, CHECKPOINT_FILE), 'utf8')) as WorkflowCheckpointV1).attempts[attempt]!.resultRef!;
+  const result = JSON.parse(await readFile(join(dir, ref.path), 'utf8')) as { command_proof?: unknown };
+  assert.ok(result.command_proof !== undefined);
+  delete result.command_proof;
+  const bytes = Buffer.from(`${JSON.stringify(result, null, 2)}\n`);
+  const sha256 = createHash('sha256').update(bytes).digest('hex');
+  await writeFile(join(dir, ref.path), bytes);
+  await editCheckpoint(dir, (checkpoint) => void (checkpoint.attempts[attempt]!.resultRef!.sha256 = sha256));
+  const read = await readBoundResult(dir, { ...ref, sha256 });
+  assert.ok(read !== undefined && read.status === 'fail' && !('command_proof' in read && read.command_proof !== undefined));
+}
+
+// The edit that drops a group attempt's whole join record (it must have one), keeping its attempts and results.
+const dropJoin = (group: string) => (checkpoint: WorkflowCheckpointV1): void => {
+  assert.ok(checkpoint.joins?.[group] !== undefined);
+  delete checkpoint.joins![group];
+};
+
+// The guarded stop of a lost proof: the job at workflow_recovery_invalid on its iteration, the decision id still pending
+// (undefined: none staged) and none applied, the counters as they were (charged), and no Fix (transitions: the recover one alone).
+function guardedStop(job: import('../src/jobs.js').Job, checkpoint: WorkflowCheckpointV1, id: string | undefined, charged: WorkflowCheckpointV1['counters'], transitions?: string[]): void {
+  assert.equal(job.state, 'needs_human');
+  assert.equal(job.error?.code, 'workflow_recovery_invalid');
+  assert.equal(job.iteration, 1);
+  assert.equal(checkpoint.decisions.pending?.id, id);
+  if (id === undefined) {
+    assert.equal(checkpoint.decisions.pending, null);
+  } else {
+    assert.equal(checkpoint.decisions.last, null);
+  }
+  assert.deepEqual([checkpoint.counters.iterations, checkpoint.counters.edgeUses], [charged.iterations, charged.edgeUses]);
+  if (transitions !== undefined) {
+    assert.deepEqual(transitions, ['needs_human recover workflow_recovery_invalid']);
+  }
+}
+const UNCHARGED = { iterations: 0, edgeUses: {} };
+
+// A preparing job of twoE2e's sequence at its opted-in e2e_compared step (standalone), its run failed and published with its
+// comparison (bound, attached to the e2e record), and the real gate at the e2e boundary given baseline (none: no comparison).
+async function standaloneGate(baseline: BaselineGiven | undefined) {
+  const { WorkflowSteps } = await import('../src/execution/workflow-dispatch-steps.js');
+  const { jobs, store, dir, job, attempt } = await twoJob(twoE2e(false), 'e2e_compared');
+  const adapter = await published(store, dir, attempt, fixable);
+  await writeFile(join(dir, 'e2e-1.json'), JSON.stringify({ command: 'npm run e2e', started_at: '', ended_at: '', duration_ms: 1, exit_code: 1, timed_out: false, outcome: 'failed', output: '', output_truncated: false, ports: [], failed_tests: [], workflow_result: { attempt: adapter } }));
+  await mkdir(jobs.iterationDir('app', 'M-1', 1), { recursive: true });
+  await writeFile(join(jobs.iterationDir('app', 'M-1', 1), 'meta.json'), JSON.stringify({ iteration: 1, changed_files: [{ path: 'src/a.ts', added: 1, removed: 0 }] }));
+  const transitions: string[] = [];
+  const ports = gatePorts(jobs, transitions);
+  const answer = await new WorkflowSteps(ports).gate(job, 'e2e', { status: 'fail', stepId: 'e2e_compared', ...(baseline !== undefined ? { e2eBaseline: baseline } : {}) }, { failedMessage: 'The e2e specs still fail.', expect: ['fix'] });
+  return { answer, checkpoint: (await store.load())!, job: (await jobs.read('app', 'M-1'))!, attempt, transitions };
+}
+
+// The ports a gate runs on over a real job store, each transition kept as `<state> <action> <code>`.
+function gatePorts(jobs: import('../src/jobs.js').JobStore, transitions: string[]): import('../src/execution/workflow-dispatch-recovery.js').WorkflowPorts {
+  return {
+    store: {
+      jobs, job: async (workspace: string, ticket: string) => (await jobs.read(workspace, ticket))!,
+      transition: async (current: import('../src/jobs.js').Job, to: import('../src/jobs.js').Job['state'], action: string, error?: { code: string; message: string }) => {
+        transitions.push(`${to} ${action} ${error?.code}`);
+        const next = { ...current, state: to, ...(error !== undefined ? { error } : {}) } as import('../src/jobs.js').Job;
+        await jobs.write(next);
+        return next;
+      },
+    },
+    locks: { locked: <T>(work: () => Promise<T>) => work(), gitLocked: <T>(_workspace: string, work: () => Promise<T>) => work() },
+    settings: { config: { stateDir: root0, maxIterations: 8, gateMaxRounds: 5, review: true, gate: { on: true } }, engine: () => 'workflow', resolve: async () => ({ name: 'app', e2eCommand: 'npm run e2e' }) },
+  } as unknown as import('../src/execution/workflow-dispatch-recovery.js').WorkflowPorts;
+}
+
+test('join and standalone gate: a bound opted-in failure whose comparison does not verify, or whose outcome carries none, stops at the guarded recovery stop; its decision left pending, nothing charged, no Fix', async () => {
+  const { WorkflowSteps } = await import('../src/execution/workflow-dispatch-steps.js');
+  // Unverifiable: the run's comparison names another target than the job's; none: the gate's outcome carries no comparison.
+  for (const baseline of [{ disposition: 'fixable' as const, target_commit: 'c'.repeat(40) }, undefined]) {
+    const label = baseline === undefined ? 'no comparison' : 'unverifiable';
+    const at = await atJoin(fixable);
+    const answer = await new WorkflowSteps(at.ports).gate(at.job, 'e2e', { status: 'fail', ...(baseline !== undefined ? { e2eBaseline: baseline } : {}) }, { failedMessage: 'The e2e specs still fail.', expect: ['fix'] });
+    const checkpoint = (await at.store.load())!;
+    assert.equal(answer.go, false, label);
+    assert.equal(checkpoint.attempts[at.child]?.disposition, 'completed');
+    assert.equal(checkpoint.attempts[at.child]?.e2eBaseline?.target_commit, baseline?.target_commit);
+    guardedStop((await at.jobs.read('app', 'G-1'))!, checkpoint, `join:${at.group}`, UNCHARGED, at.transitions);
+    assert.deepEqual((checkpoint.decisions.pending!.decision as { reason: unknown }).reason, { code: 'e2e_baseline_inconclusive' });
+    const standalone = await standaloneGate(baseline);
+    assert.equal(standalone.answer.go, false, label);
+    assert.equal(standalone.checkpoint.attempts[standalone.attempt]?.disposition, 'completed');
+    guardedStop(standalone.job, standalone.checkpoint, `result:${standalone.attempt}`, UNCHARGED, standalone.transitions);
+    assert.deepEqual((standalone.checkpoint.decisions.pending!.decision as { reason: unknown }).reason, { code: 'e2e_baseline_inconclusive' });
+  }
+  // The standalone step's verified comparison: its capped e2e_fix goes on.
+  const intact = await standaloneGate({ disposition: 'fixable', target_commit: TARGET });
+  assert.equal(intact.answer.go, true);
+  assert.equal(intact.checkpoint.decisions.pending, null);
+  assert.equal(intact.checkpoint.decisions.last?.id, `result:${intact.attempt}`);
+  assert.equal(intact.checkpoint.counters.iterations, 1);
+});
+
+test('live gate: an e2e child completed on its failed run whose join completion is gone stops the join at the guarded recovery stop; nothing staged, nothing charged, no Fix', async () => {
+  const { WorkflowSteps } = await import('../src/execution/workflow-dispatch-steps.js');
+  const at = await atJoin(fixable);
+  const path = canonicalResultPath('e2e', 1, at.adapter)!;
+  await at.store.bindResult(at.child, { adapterAttempt: at.adapter, resultRef: { attempt: at.adapter, path, step: 'e2e', iteration: 1, sha256: createHash('sha256').update(await readFile(join(at.dir, path))).digest('hex') } });
+  await at.store.completeChild(at.group, { stepId: 'e2e', attempt: at.child, status: 'fail', findings: [] }, [], {},
+    await completionBaseline(at.dir, at.store, (await at.store.load())!, at.child, { disposition: 'fixable', target_commit: TARGET }));
+  await editCheckpoint(at.dir, dropCompletion(at.group, 'e2e'));
+  const answer = await new WorkflowSteps(at.ports).gate(at.job, 'e2e', { status: 'fail', e2eBaseline: { disposition: 'fixable', target_commit: TARGET } }, { failedMessage: 'The e2e specs still fail.', expect: ['fix'] });
+  assert.equal(answer.go, false);
+  assert.equal(answer.job.error?.code, 'workflow_recovery_invalid');
+  const checkpoint = (await at.store.load())!;
+  assert.equal(checkpoint.attempts[at.group]?.disposition, 'active');
+  assert.equal(checkpoint.attempts[at.child]?.e2eBaseline?.disposition, 'fixable');
+  guardedStop((await at.jobs.read('app', 'G-1'))!, checkpoint, undefined, UNCHARGED, at.transitions);
+  assert.equal(checkpoint.decisions.last, null);
 });
 
 test('fix launch: the compared E2E Fix reads the pin back from job.json just before it verifies; a pin changed since the decision, a job that cannot be read or another run gives no Fix', async () => {
@@ -886,6 +1027,28 @@ test('pickup: an e2e run that could not run, its child completed when the runner
     assert.deepEqual([entry?.request.stop_code, entry?.request.cause], ['e2e_unavailable', { kind: 'infrastructure', code: 'e2e_unavailable' }]);
     assert.deepEqual(entry!.request.offers.map((offer) => offer.handler).sort(), ['retry', 'stop']);
   }
+});
+
+test('pickup: an opted-in e2e run that passed, its child completed when the runner ended, advances without a comparison; no recovery stop', async () => {
+  const { discoverResult } = await import('../src/execution/workflow-dispatch-hooks.js');
+  const { WorkflowRecovery } = await import('../src/execution/workflow-dispatch-recovery.js');
+  const at = await atJoin(fixable, { passed: true });
+  const found = await discoverResult(at.jobs, at.job, at.dir, at.workflow, (await at.store.load())!, at.child, 'e2e', at.adapter);
+  assert.ok(found !== undefined && found !== null);
+  await at.store.bindResult(at.child, found);
+  await at.store.completeChild(at.group, { stepId: 'e2e', attempt: at.child, status: 'pass', findings: [] }, [], {});
+  const replayed: string[] = [];
+  await new WorkflowRecovery(at.ports, () => ({ workspace: 'app', ticket: 'G-1' }), async () => undefined, () => undefined, {
+    replayPreparation: async () => void replayed.push('preparation'), replayCheckFix: async () => void replayed.push('fix'),
+  } as unknown as ConstructorParameters<typeof WorkflowRecovery>[4]).recover();
+  const checkpoint = (await at.store.load())!;
+  assert.equal(checkpoint.attempts[at.child]?.e2eBaseline, undefined);
+  const last = checkpoint.decisions.last!;
+  assert.equal(last.id, `join:${at.group}`);
+  assert.equal(last.decision.kind, 'advance');
+  assert.equal(checkpoint.decisions.pending, null);
+  assert.notEqual((await at.jobs.read('app', 'G-1'))!.error?.code, 'workflow_recovery_invalid');
+  assert.ok(!replayed.includes('fix'));
 });
 
 test('request offers: an opted-in step whose workflow declares no matching Retry route offers Stop alone; a Retry answer is refused before anything is consumed, the request still open', async () => {
@@ -1070,6 +1233,28 @@ test('pickup: a compared e2e child completed when the runner ended (its join not
       assert.equal((await at.store.load())!.attempts[at.child]?.e2eBaseline?.disposition, comparison.disposition);
     }
   }
+  // The child completed on its failed run but its join completion gone before anything was staged (the group open, or
+  // completed): the join cannot finish on its proof; nothing staged, no preparation replayed, the guarded recovery stop.
+  for (const joined of [false, true]) {
+    const at = await atJoin(fixable);
+    const path = canonicalResultPath('e2e', 1, at.adapter)!;
+    await at.store.bindResult(at.child, { adapterAttempt: at.adapter, resultRef: { attempt: at.adapter, path, step: 'e2e', iteration: 1, sha256: createHash('sha256').update(await readFile(join(at.dir, path))).digest('hex') } });
+    await at.store.completeChild(at.group, { stepId: 'e2e', attempt: at.child, status: 'fail', findings: [] }, [], {},
+      await completionBaseline(at.dir, at.store, (await at.store.load())!, at.child, { disposition: 'fixable', target_commit: TARGET }));
+    if (joined) {
+      await at.store.completeAttempt({ stepId: 'mr_prep', attempt: at.group, status: 'fail', findings: [] }, {});
+    }
+    await editCheckpoint(at.dir, dropCompletion(at.group, 'e2e'));
+    const replayed: string[] = [];
+    await new WorkflowRecovery(at.ports, () => ({ workspace: 'app', ticket: 'G-1' }), async () => undefined, () => undefined, {
+      replayPreparation: async () => void replayed.push('preparation'), replayCheckFix: async () => void replayed.push('fix'),
+    } as unknown as ConstructorParameters<typeof WorkflowRecovery>[4]).recover();
+    const checkpoint = (await at.store.load())!;
+    guardedStop((await at.jobs.read('app', 'G-1'))!, checkpoint, undefined, UNCHARGED, at.transitions);
+    assert.equal(checkpoint.decisions.last, null, `join ${joined ? 'completed' : 'open'}`);
+    assert.equal(checkpoint.attempts[at.group]?.disposition, joined ? 'completed' : 'active');
+    assert.deepEqual(replayed, []);
+  }
 });
 
 test('arbiter Retry: at an inconclusive comparison stop the arbiter\'s Retry goes on through the stock edge\'s continuation (the classic Retry its adapter), never a fallback', async () => {
@@ -1191,6 +1376,151 @@ test('staged recheck: an e2e_baseline_inconclusive stop staged on a verified com
   await lostWith(async (at) => at.jobs.write({ ...(await at.jobs.read('app', 'G-1'))!, target_commit: 'c'.repeat(40) }));
 });
 
+test('staged recheck: a staged e2e_fix whose e2e completion, whose comparison record, or whose group\'s whole join record is gone from the checkpoint, or whose bound result reads back without its command proof, stays pending at pickup, the guarded recovery stop taken; nothing charged, no Fix', async () => {
+  const { WorkflowRecovery } = await import('../src/execution/workflow-dispatch-recovery.js');
+  // The evaluator's capped e2e_fix as the gate takes it on a verified fixable comparison (its edge index the workflow's).
+  const reference = (await gateAt({ disposition: 'fixable', target_commit: TARGET }, fixable)).checkpoint.decisions.last!.decision;
+  assert.ok(reference.kind === 'back' && reference.rule.kind === 'edge' && reference.rule.edgeId === 'e2e_fix');
+  // Lost: the e2e child's join completion; its comparison record; or the group attempt's whole join record (its children's
+  // attempts kept), so nothing names the e2e child it ran; or the command proof of its bound result (the failure and its
+  // comparison kept); or the staged decision's source attempt, made null or another attempt (the child's own) than the group
+  // attempt its ID names (its failure, comparison and join all kept).
+  for (const lose of ['completion', 'baseline', 'join', 'proof', 'null source', 'other source'] as const) {
+    const { at, completed } = await joinCompleted(fixable);
+    const id = `join:${at.group}`;
+    await at.store.stageDecision(id, { ...reference, source: positionOf(completed) });
+    assert.equal(positionOf(completed).attempt, at.group);
+    if (lose === 'proof') {
+      await dropProof(at.dir, at.child);
+    } else if (lose === 'null source' || lose === 'other source') {
+      await editCheckpoint(at.dir, (checkpoint) => void (checkpoint.decisions.pending!.decision.source.attempt = lose === 'null source' ? null : at.child));
+    } else {
+      await editCheckpoint(at.dir, lose === 'completion' ? dropCompletion(at.group, 'e2e') : lose === 'baseline' ? dropBaseline(at.child) : dropJoin(at.group));
+    }
+    const replayed: string[] = [];
+    await new WorkflowRecovery(at.ports, () => ({ workspace: 'app', ticket: 'G-1' }), async () => undefined, () => undefined, {
+      replayPreparation: async () => void replayed.push('preparation'), replayCheckFix: async () => void replayed.push('fix'),
+    } as unknown as ConstructorParameters<typeof WorkflowRecovery>[4]).recover();
+    guardedStop((await at.jobs.read('app', 'G-1'))!, (await at.store.load())!, id, UNCHARGED, at.transitions);
+    assert.deepEqual(replayed, [], lose);
+  }
+});
+
+test('join replay: a join\'s applied e2e_fix replayed on its verified comparison and the iteration\'s record of that run is the compared Fix; with the group\'s join record gone since, the guarded recovery stop and no Fix, nothing charged', async () => {
+  const { replayCheckFix } = await import('../src/execution/e2e-baseline.js');
+  for (const lose of [false, true]) {
+    // The gate applied the capped e2e_fix (charged once); atJoin wrote the iteration's failed e2e record of the bound run.
+    const gated = await gateAt({ disposition: 'fixable', target_commit: TARGET }, fixable);
+    assert.equal(gated.answer.go, true);
+    const decided = (await gated.store.load())!;
+    assert.equal(decided.decisions.last?.id, `join:${gated.group}`);
+    if (lose) {
+      await editCheckpoint(gated.dir, dropJoin(gated.group));
+    }
+    const transitions = gated.transitions.length;
+    const launched: string[] = [];
+    await replayCheckFix(gated.ports, gated.job, async (_job, content) => void launched.push(content));
+    const checkpoint = (await gated.store.load())!;
+    assert.deepEqual([checkpoint.counters.iterations, checkpoint.counters.edgeUses], [decided.counters.iterations, decided.counters.edgeUses]);
+    assert.equal(checkpoint.decisions.last?.id, `join:${gated.group}`);
+    if (!lose) {
+      assert.equal(launched.length, 1);
+      assert.match(launched[0]!, /login\.cy\.ts/u);
+      assert.doesNotMatch(launched[0]!, /cart\.cy\.ts/u);
+      continue;
+    }
+    assert.deepEqual(launched, []);
+    const stopped = (await gated.jobs.read('app', 'G-1'))!;
+    assert.deepEqual([stopped.state, stopped.error?.code, stopped.iteration], ['needs_human', 'workflow_recovery_invalid', 1]);
+    assert.deepEqual(gated.transitions.slice(transitions), ['needs_human recover workflow_recovery_invalid']);
+  }
+});
+
+// A reproduced opted-in failure at MR preparation's join (gateAt), the user's Accept of its e2e_failed stop staged and applied
+// through the stock accept_e2e_failed edge (its workflow continuation), the next preparation attempt begun as its destination
+// with its join, and its e2e child carried as carryProvedChecks carries it (bound to the accepted attempt's failed result,
+// completed as pass); the tests child left active. The job back at preparing_mr, as the Accept's handler leaves it.
+async function acceptedCarry() {
+  const gated = await gateAt({ disposition: 'reproduced', target_commit: TARGET }, reproducedComparison);
+  assert.equal(gated.job.error?.code, 'e2e_failed');
+  const accept = { at: '2026-12-15T10:10:00.000Z', code: 'e2e_failed', targetAttempt: gated.adapter };
+  const { key, group, tests, e2e, carried } = await reenter(gated.store, gated.workflow, gated.child, { code: 'e2e_failed', message: E2E_BASELINE_REPRODUCED }, '2026-12-15T10:11:00.000Z', accept);
+  const { error: _error, ...rest } = gated.job;
+  await gated.jobs.write({ ...rest, state: 'preparing_mr' } as typeof gated.job);
+  // The ports of the Accept's own handler: its continuation the one in flight (the gate's reconciliation leaves it open).
+  const ports = { ...gated.ports, locks: { ...gated.ports.locks, inFlight: () => key } } as typeof gated.ports;
+  return { gated, carried, group, tests, e2e, ports, job: (await gated.jobs.read('app', 'G-1'))! };
+}
+
+// MR preparation re-entered from the cursor's failed preparation attempt by the user's Accept of stop (staged with accept, when
+// given) through its stock accept edge, the new attempt begun at begunAt as its destination with its join, and its e2e child
+// carried from the earlier e2e child from (as carryProvedChecks carries it: bound to from's adapter attempt and result,
+// completed as pass); its tests child left active.
+async function reenter(store: WorkflowCheckpointStore, workflow: EffectiveWorkflow, from: string, stop: { code: 'e2e_failed' | 'tests_failed'; message: string }, begunAt: string, accept?: { at: string; code: string; targetAttempt: string }) {
+  const { evaluateCommand } = await import('../src/workflow-evaluator.js');
+  const { contextOf } = await import('../src/execution/workflow-dispatch-recovery.js');
+  const stopped = (await store.load())!;
+  const evaluated = evaluateCommand(workflow, positionOf(stopped), 'accept', { ...contextOf(stopped, NOW, undefined), facts: { ...stopped.context.facts, [stop.code]: true } }, stopped.results.mr_prep);
+  assert.ok(evaluated.kind === 'decision' && evaluated.decision.kind === 'retry' && evaluated.decision.rule.kind === 'edge' && evaluated.decision.rule.edgeId === `accept_${stop.code}`);
+  const key = `command:accept:${stopped.position.attempt!}`;
+  await store.stageContinuation(key, { action: 'accept', original_stop: stop, continued_at: null, route: 'workflow', decision: evaluated.decision, destination_attempt: null }, accept);
+  const applied = await store.applyDecision(key);
+  const group = (await store.beginAttempt(positionOf(applied), begunAt, [])).position.attempt!;
+  await store.setContinuationDestination(key, group);
+  const joined = await store.beginJoin({ groupId: 'mr_prep', groupAttempt: group, childIds: ['tests', 'e2e'] }, begunAt, () => []);
+  const { tests, e2e } = joined.joins![group]!.childAttempts as { tests: string; e2e: string };
+  const earlier = joined.attempts[from]!;
+  await store.bindResult(e2e, { adapterAttempt: earlier.adapterAttempt!, resultRef: earlier.resultRef! });
+  const carried = await store.completeChild(group, { stepId: 'e2e', attempt: e2e, status: 'pass', findings: [] }, [], {});
+  return { key, group, tests, e2e, carried };
+}
+
+test('accept carry: the e2e child an Accept over a reproduced opted-in failure carries into the next preparation (completed as pass on the accepted failed result) is no new failure: the join advances live and on pickup, and again after a second re-entry; a pass there without that Accept leaves the join unable to finish on its proof (unverified)', async () => {
+  const { WorkflowSteps } = await import('../src/execution/workflow-dispatch-steps.js');
+  const { WorkflowRecovery } = await import('../src/execution/workflow-dispatch-recovery.js');
+  const { comparedFailure, failureVerdict, lostJoinProof } = await import('../src/workflow-e2e-baseline.js');
+  const carry = await acceptedCarry();
+  // Its sibling still running: the join waits, nothing lost; the carried child is no failure the join turns on.
+  assert.equal(await lostJoinProof(carry.gated.dir, carry.gated.workflow, carry.carried, carry.group), false);
+  assert.equal(await comparedFailure(carry.gated.dir, carry.gated.workflow, carry.carried, carry.group), undefined);
+  assert.equal(await failureVerdict(carry.gated.dir, carry.job, carry.gated.workflow, carry.carried, carry.group), undefined);
+  // Live: the tests child completed, the preparation's gate (its continuation's destination) decides the join and applies its
+  // advance, the cursor on to the MR text (whose launch this fixture's ports cannot serve: no recovery stop is what counts).
+  await carry.gated.store.completeChild(carry.group, { stepId: 'tests', attempt: carry.tests, status: 'pass', findings: [] }, [], {});
+  await new WorkflowSteps(carry.ports).gate(carry.job, 'prepare', { status: 'pass' }, { expect: ['tests', 'e2e', 'mr_text'] });
+  const live = (await carry.gated.store.load())!;
+  assert.deepEqual([live.decisions.pending, live.decisions.last?.id, live.decisions.last?.decision.kind, live.position.stepId, live.attempts[carry.group]?.disposition],
+    [null, `join:${carry.group}`, 'advance', 'mr_text', 'completed']);
+  assert.equal(carry.gated.transitions.some((each) => each.endsWith('workflow_recovery_invalid')), false);
+  // Pickup: the same carry with both children completed when the runner ended; the recovery decides the join and goes on.
+  const picked = await acceptedCarry();
+  await picked.gated.store.completeChild(picked.group, { stepId: 'tests', attempt: picked.tests, status: 'pass', findings: [] }, [], {});
+  const replayed: string[] = [];
+  await new WorkflowRecovery(picked.gated.ports, () => ({ workspace: 'app', ticket: 'G-1' }), async () => undefined, () => undefined, {
+    replayPreparation: async () => void replayed.push('preparation'), replayCheckFix: async () => void replayed.push('fix'),
+  } as unknown as ConstructorParameters<typeof WorkflowRecovery>[4]).recover();
+  const recovered = (await picked.gated.store.load())!;
+  assert.deepEqual([recovered.decisions.pending, recovered.decisions.last?.id], [null, `join:${picked.group}`]);
+  assert.notEqual((await picked.gated.jobs.read('app', 'G-1'))!.error?.code, 'workflow_recovery_invalid');
+  // Gone on: the MR text's preparation replayed, never a Fix.
+  assert.deepEqual(replayed, ['preparation']);
+  // The same pass without the Accept it stands on (the earlier group attempt's Accept gone): a completed child whose bound
+  // run failed lacks its failed completion, so the join cannot finish on its proof.
+  const unexplained = await acceptedCarry();
+  await editCheckpoint(unexplained.gated.dir, (checkpoint) => void delete checkpoint.attempts[unexplained.gated.group]!.accept);
+  const without = (await unexplained.gated.store.load())!;
+  assert.equal(await lostJoinProof(unexplained.gated.dir, unexplained.gated.workflow, without, unexplained.group), true);
+  assert.equal(await failureVerdict(unexplained.gated.dir, unexplained.job, unexplained.gated.workflow, without, unexplained.group), 'unverified');
+  // A second re-entry: the next preparation stopped on its tests (its e2e child the carried pass), that stop's own Accept
+  // began a third one, whose e2e child is carried again from the second's, still bound to the first Accept's failed result.
+  const twice = await acceptedCarry();
+  await twice.gated.store.completeChild(twice.group, { stepId: 'tests', attempt: twice.tests, status: 'fail', findings: [] }, [], {});
+  await twice.gated.store.completeAttempt({ stepId: 'mr_prep', attempt: twice.group, status: 'fail', findings: [] }, {});
+  const third = await reenter(twice.gated.store, twice.gated.workflow, twice.e2e, { code: 'tests_failed', message: 'The tests failed.' }, '2026-12-15T10:20:00.000Z');
+  assert.equal(await lostJoinProof(twice.gated.dir, twice.gated.workflow, third.carried, third.group), false);
+  assert.equal(await failureVerdict(twice.gated.dir, twice.job, twice.gated.workflow, third.carried, third.group), undefined);
+});
+
 // ---- more than one e2e step -----------------------------------------------------------------
 
 // fix, then two e2e steps (plain: not opted in; compared: opted in), one after the other or as a parallel group's children.
@@ -1298,25 +1628,145 @@ test('more than one e2e step: baselineOptIn reads the running step of a real che
   assert.equal(await optIn('e2e_compared', 'e2e_plain'), false);
 });
 
-test('more than one e2e step: a replayed Fix, after its decision moved the cursor to the Fix step, is the compared one only for the e2e attempt that carries a comparison', async () => {
-  const { comparedFix } = await import('../src/execution/e2e-baseline.js');
+test('more than one e2e step: a replayed Fix, after its decision moved the cursor to the Fix step, is the compared one only for the opted-in e2e attempt whose run failed; its comparison record lost, the guarded recovery stop and no Fix', async () => {
+  const { replayCheckFix } = await import('../src/execution/e2e-baseline.js');
+  const { e2eFixContent } = await import('../src/e2e-command.js');
   const workflow = twoE2e(false);
-  // The e2e step's run failed (with its comparison for the opted-in one), and the recovery applied its Fix decision.
-  const fixedAt = async (stepId: 'e2e_plain' | 'e2e_compared'): Promise<boolean> => {
-    const { store, dir, ports, job, attempt } = await twoJob(workflow, stepId);
-    await published(store, dir, attempt, stepId === 'e2e_compared' ? fixable : undefined);
+  // The iteration's failed e2e record of the published run (its command, times and attachment: published's).
+  const ran = new Date(NOW).toISOString();
+  const record = { command: 'npm run e2e', started_at: ran, ended_at: ran, duration_ms: 1, exit_code: 1, timed_out: false, outcome: 'failed' as const, output: 'TAIL', output_truncated: false, ports: [], failed_tests: [] };
+  type Written = typeof record & { workflow_result?: { attempt: string } };
+  // The e2e step's run failed (with its comparison for the opted-in one), the recovery applied its Fix decision (the cursor at
+  // the Fix step) and the iteration's failed e2e record was written (written: from the run's adapter attempt); then lose ran,
+  // and the replay with a launcher spy.
+  const replayAt = async (stepId: 'e2e_plain' | 'e2e_compared', lose?: (dir: string, attempt: string) => Promise<void>, written: (adapter: string) => Written = (adapter) => ({ ...record, workflow_result: { attempt: adapter } })) => {
+    const { jobs, store, dir, job, attempt } = await twoJob(workflow, stepId);
+    const adapter = await published(store, dir, attempt, stepId === 'e2e_compared' ? fixable : undefined);
     const kept = stepId === 'e2e_compared' ? await completionBaseline(dir, store, (await store.load())!, attempt, { disposition: 'fixable', target_commit: TARGET }) : {};
     await store.completeAttempt({ stepId, attempt, status: 'fail', findings: [] }, {}, kept);
     const outcome = await recoverWorkflow(store, recovery(async (checkpoint, at) => verifiedBaseline(dir, { target_commit: TARGET }, checkpoint, e2eAttemptOf(checkpoint, workflow, at))));
     assert.equal((outcome as { stepId: string }).stepId, 'fix');
+    const decided = (await store.load())!;
+    assert.equal(decided.position.stepId, 'fix');
+    assert.equal(decided.decisions.last?.decision.source.attempt, attempt);
+    assert.equal(decided.decisions.last?.id, `result:${attempt}`);
+    await jobs.writeTests('app', 'M-1', 1, written(adapter), 'e2e');
+    await lose?.(dir, attempt);
+    const damaged = (await store.load())!;
+    const transitions: string[] = [];
+    const launched: Array<{ content: string; options: unknown; note: unknown }> = [];
+    await replayCheckFix(gatePorts(jobs, transitions), job, async (_job, content, options, note) => void launched.push({ content, options, note }));
     const checkpoint = (await store.load())!;
-    assert.equal(checkpoint.position.stepId, 'fix');
-    assert.equal(checkpoint.decisions.last?.decision.source.attempt, attempt);
-    return comparedFix(ports, job);
+    // The replay charges nothing: the counters stay as the applied decision left them.
+    assert.deepEqual([checkpoint.counters.iterations, checkpoint.counters.edgeUses], [decided.counters.iterations, decided.counters.edgeUses]);
+    return { launched, transitions, job: (await jobs.read('app', 'M-1'))!, checkpoint, decided, damaged };
   };
-  // The plain step comes first in the flow, the compared one second: each Fix is its own step's.
-  assert.equal(await fixedAt('e2e_compared'), true);
-  assert.equal(await fixedAt('e2e_plain'), false);
+  // The compared step's verified fixable comparison: its E2E Fix lists the specs that passed at the target, no output tail.
+  const compared = await replayAt('e2e_compared');
+  assert.equal(compared.launched.length, 1);
+  const [launch] = compared.launched;
+  assert.match(launch!.content, new RegExp(`at the delivery target ${TARGET}`, 'u'));
+  assert.match(launch!.content, /login\.cy\.ts/u);
+  assert.doesNotMatch(launch!.content, /cart\.cy\.ts|TAIL/u);
+  assert.deepEqual([launch!.options, launch!.note], [{ title: 'E2E', fromTests: true }, { results: ['e2e-1.json'] }]);
+  assert.deepEqual(compared.transitions, []);
+  // The plain step (not opted in, first in the flow): the ordinary E2E Fix of its record.
+  const plain = await replayAt('e2e_plain');
+  assert.deepEqual(plain.launched, [{ content: e2eFixContent(record), options: { title: 'E2E', fromTests: true }, note: { results: ['e2e-1.json'] } }]);
+  // The applied ID's decision entry gone (decisions.last cleared, the ID still applied): the plain step's replay stays the
+  // ordinary E2E Fix (its ID turns on no opted-in failure).
+  const clearLast = (dir: string): Promise<void> => editCheckpoint(dir, (checkpoint) => void (checkpoint.decisions.last = null));
+  const plainCleared = await replayAt('e2e_plain', clearLast);
+  assert.equal(plainCleared.checkpoint.decisions.last, null);
+  assert.deepEqual(plainCleared.launched, plain.launched);
+  // The mirror, the applied ID removed (decisions.last kept): the plain step's replay stays the ordinary E2E Fix too.
+  const dropApplied = (dir: string, attempt: string): Promise<void> => editCheckpoint(dir, (checkpoint) => {
+    assert.ok(checkpoint.decisions.applied.includes(`result:${attempt}`));
+    checkpoint.decisions.applied = checkpoint.decisions.applied.filter((id) => id !== `result:${attempt}`);
+  });
+  const plainDropped = await replayAt('e2e_plain', dropApplied);
+  assert.equal(plainDropped.checkpoint.decisions.last?.id, plainDropped.decided.decisions.last?.id);
+  assert.deepEqual(plainDropped.launched, plain.launched);
+  // No Fix of either kind, the guarded recovery stop, the applied decision as it was and nothing charged: the compared step's
+  // comparison record gone from the checkpoint (its bound failure kept); its whole attempt record gone (its failure still
+  // among the checkpoint's results, the applied decision's source naming its step); its bound result read back without its
+  // command proof (the comparison kept); the applied decision's source attempt made null or another attempt than the one its
+  // ID names (all proof kept); its decision entry cleared or made another ID's (its ID still applied, all proof kept), or the mirror,
+  // its applied ID removed or made another (decisions.last kept, all proof kept); its applied ID no longer the latest (another ID
+  // applied after it) with decisions.last cleared; or the iteration's record another failed run's: its attachment naming another
+  // adapter attempt, null or not an object, or (none attached) another start or another command than the bound result's.
+  const cases: Array<[string, Parameters<typeof replayAt>[1], Parameters<typeof replayAt>[2]]> = [
+    ['comparison record lost', (dir, attempt) => editCheckpoint(dir, dropBaseline(attempt)), undefined],
+    ['attempt record lost', (dir, attempt) => editCheckpoint(dir, (checkpoint) => {
+      assert.deepEqual([checkpoint.results['e2e_compared']?.attempt, checkpoint.results['e2e_compared']?.status], [attempt, 'fail']);
+      delete checkpoint.attempts[attempt];
+    }), undefined],
+    ['command proof dropped', (dir, attempt) => dropProof(dir, attempt), undefined],
+    ['null source attempt', (dir) => editCheckpoint(dir, (checkpoint) => void (checkpoint.decisions.last!.decision.source.attempt = null)), undefined],
+    ['source names another attempt', (dir) => editCheckpoint(dir, (checkpoint) => void (checkpoint.decisions.last!.decision.source.attempt = A(9))), undefined],
+    ['decision entry lost', clearLast, undefined],
+    ['decision entry another ID\'s', (dir) => editCheckpoint(dir, (checkpoint) => void (checkpoint.decisions.last!.id = `release:${A(9)}`)), undefined],
+    ['applied ID removed', dropApplied, undefined],
+    ['applied ID another', (dir, attempt) => editCheckpoint(dir, (checkpoint) => {
+      checkpoint.decisions.applied = checkpoint.decisions.applied.map((id) => id === `result:${attempt}` ? `release:${A(9)}` : id);
+    }), undefined],
+    ['applied ID earlier, last cleared', (dir, attempt) => editCheckpoint(dir, (checkpoint) => {
+      assert.equal(checkpoint.decisions.applied.at(-1), `result:${attempt}`);
+      checkpoint.decisions.applied = [...checkpoint.decisions.applied, `release:${A(9)}`];
+      checkpoint.decisions.last = null;
+    }), undefined],
+    ['another attempt attached', undefined, () => ({ ...record, workflow_result: { attempt: A(9) } })],
+    ['null attachment', undefined, () => ({ ...record, workflow_result: null } as unknown as Written)],
+    ['attachment not an object', undefined, (adapter) => ({ ...record, workflow_result: [adapter] } as unknown as Written)],
+    ['another start', undefined, () => ({ ...record, started_at: '2026-12-15T10:05:00.000Z' })],
+    ['another command', undefined, () => ({ ...record, command: 'npm run e2e:ci' })],
+  ];
+  for (const [label, lose, written] of cases) {
+    const lost = await replayAt('e2e_compared', lose, written);
+    assert.deepEqual(lost.launched, [], label);
+    assert.equal(lost.checkpoint.decisions.pending, null);
+    // The replay leaves the decisions as it found them (damaged or not).
+    assert.deepEqual(lost.checkpoint.decisions, lost.damaged.decisions, label);
+    guardedStop(lost.job, lost.checkpoint, undefined, lost.decided.counters, lost.transitions);
+  }
+});
+
+test('more than one e2e step: a join whose compared child completed on its failed run without its join completion ends the recovery (proof_lost) before its unfinished sibling is left running or replaced', async () => {
+  const { lostJoinProof } = await import('../src/workflow-e2e-baseline.js');
+  const workflow = twoE2e(true);
+  const { store, dir, attempt: group } = await twoJob(workflow, 'checks');
+  const joined = await store.beginJoin({ groupId: 'checks', groupAttempt: group, childIds: ['e2e_plain', 'e2e_compared'] }, new Date(NOW).toISOString(), () => []);
+  const plain = joined.joins![group]!.childAttempts.e2e_plain!;
+  const compared = joined.joins![group]!.childAttempts.e2e_compared!;
+  const adapter = await published(store, dir, compared, fixable);
+  await store.completeChild(group, { stepId: 'e2e_compared', attempt: compared, status: 'fail', findings: [] }, [], {},
+    await completionBaseline(dir, store, (await store.load())!, compared, { disposition: 'fixable', target_commit: TARGET }));
+  const options = { ...recovery(), lostJoinProof: (checkpoint: WorkflowCheckpointV1, at: string) => lostJoinProof(dir, workflow, checkpoint, at) };
+  // With its completion the join waits for its sibling: left running (another engine runs it).
+  assert.equal(await lostJoinProof(dir, workflow, (await store.load())!, group), false);
+  assert.equal((await recoverWorkflow(store, { ...options, ownedElsewhere: true })).kind, 'running');
+  await editCheckpoint(dir, dropCompletion(group, 'e2e_compared'));
+  assert.equal(await lostJoinProof(dir, workflow, (await store.load())!, group), true);
+  // An attempt that is not a join's group has none to lose.
+  assert.equal(await lostJoinProof(dir, workflow, (await store.load())!, compared), false);
+  for (const ownedElsewhere of [true, false]) {
+    const outcome = await recoverWorkflow(store, { ...options, ownedElsewhere });
+    assert.equal(outcome.kind, 'proof_lost', String(ownedElsewhere));
+    const checkpoint = (await store.load())!;
+    assert.equal(checkpoint.joins![group]!.childAttempts.e2e_plain, plain);
+    assert.equal(checkpoint.attempts[plain]?.disposition, 'active');
+    assert.deepEqual([checkpoint.decisions.pending, checkpoint.decisions.last], [null, null]);
+  }
+  // Without the option the recovery goes on as before: the sibling left running.
+  assert.equal((await recoverWorkflow(store, { ...recovery(), ownedElsewhere: true })).kind, 'running');
+  // Its bound result unreadable and its comparison record gone too: the step's result of that attempt still records the failure.
+  await rm(join(dir, canonicalResultPath('e2e', 1, adapter)!));
+  await editCheckpoint(dir, dropBaseline(compared));
+  assert.equal((await store.load())!.results.e2e_compared?.attempt, compared);
+  assert.equal(await lostJoinProof(dir, workflow, (await store.load())!, group), true);
+  // With no record of the failure left at all, nothing tells it failed: the join waits as before.
+  await editCheckpoint(dir, (checkpoint) => void delete checkpoint.results.e2e_compared);
+  assert.equal(await lostJoinProof(dir, workflow, (await store.load())!, group), false);
 });
 
 test('more than one e2e step: the guarded launch runs the step that runs now (the cursor\'s own, or the first active child of its join of that handler)', async () => {

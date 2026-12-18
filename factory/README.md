@@ -1305,6 +1305,12 @@ sandbox refusal); a decision request's infrastructure cause may be `sandbox_unav
 `reason`. Its migration from 17 changes nothing, since a job without the grant has no write grant,
 one without `agent-scratch/` has no agent state to resume, and an older request has no such cause.
 
+Version 20: `job.json` may hold `paused.from` `preparing_mr`, a `paused.step` `mr_text`,
+`mr_rebase` or `move_rebase` and `paused.mr` (`target_ref`, `guard_turns`, `previous_error`, `source_commit`: a
+classic MR preparation parked on a usage limit, section Usage limit), and the event log a
+`task_changed` with `applied: false` and an `interrupted` event of those steps. Its migration from
+19 changes nothing, since a job without them parked no MR preparation.
+
 A new file or event that no older factory reads, and that changes the meaning of nothing it does
 read, is not a change of the format. So SF-128 kept `STATE_VERSION` at 1: its `tests-<N>.json`
 records are read only by the factory that writes them, `job.json` gained no field (the Tests Fix
@@ -3436,6 +3442,7 @@ any other is refused with `illegal_transition`.
 | `waiting_limit` | `needs_human` | `recover` |
 | `waiting_limit` | `needs_human` | `repair_handover` |
 | `waiting_limit` | `needs_human` | `limit_reset` |
+| `waiting_limit` | `preparing_mr` | `resume` |
 | `waiting_limit` | `aborted` | `abort` |
 | `ready_for_human_review` | `working` | `fix` |
 | `ready_for_human_review` | `working` | `say` |
@@ -3471,6 +3478,7 @@ any other is refused with `illegal_transition`.
 | `preparing_mr` | `needs_human` | `ready` |
 | `preparing_mr` | `needs_human` | `move` |
 | `preparing_mr` | `needs_human` | `pause` |
+| `preparing_mr` | `waiting_limit` | `park` |
 | `preparing_mr` | `ready_for_human_review` | `repair_handover` |
 | `preparing_mr` | `ready_for_human_review` | `ready` |
 | `preparing_mr` | `handed_over` | `ready` |
@@ -3625,9 +3633,13 @@ SF-072. When a session hits the plan's usage limit ("You've hit your 5-hour limi
   "resets <time>" is the next such time after now in the named IANA zone, "resets <Mon D>, <time>"
   that date (next year when past), "try again in <duration>" now plus the duration; no zone or an
   unknown one is `sf serve`'s; nothing parseable: the queue tries again 30 minutes after the park.
-  MR preparation (`preparing_mr`) is not parked: it stops in `needs_human` as before, and so do the
-  Task checks (their stored error names the limit). A round the job had moved on from is recorded
-  as before, `ignored`. SF-407: an expired Claude login (`loginExpired(text, status?)`) parks an
+  In a classic MR preparation (`preparing_mr`; the claim's frozen engine, `jobEngine`, is classic)
+  the MR text turn and a conflict turn (MR preparation's rebase or the move's onto the base: the turn
+  kind its dequeue recorded, `mr_text` or `rebase`) that end `session_failed` or `turn_failed` with
+  a Claude usage limit park too; an expired login there does not. A workflow claim's MR preparation
+  (a superseded claim and a canary included) keeps its stops and its own recovery (ADR 0006), and the
+  Task checks still stop in `needs_human` (their stored error names the limit). A round the job
+  had moved on from is recorded as before, `ignored`. SF-407: an expired Claude login (`loginExpired(text, status?)`) parks an
   Implementer turn too, only for a working job of the factory's own workspace (`software-factory`,
   `FACTORY_WORKSPACE`) whose turn ended `session_failed` or `turn_failed` and matched no usage limit
   (a usage limit goes first). It reads the turn's diagnostics, not the failure message: a failed
@@ -3656,10 +3668,50 @@ SF-072. When a session hits the plan's usage limit ("You've hit your 5-hour limi
   the times; Go on or Send from that stop clears them, and Restart claims a job without any. The
   Working card says "The Claude login expired; the factory retries at HH:MM.", then under `wait`
   "The Claude login retry is due. Open the job to resume.".
+  A classic MR preparation parks with `paused.from` `preparing_mr` and `paused.step` `mr_text` (the
+  MR text turn), `mr_rebase` (MR preparation's conflict turn) or `move_rebase` (the move's), one
+  `interrupted` event on the job's iteration, and `paused.mr`: `target_ref`, and for the MR text
+  turn `guard_turns` and `previous_error` (its inputs), for a conflict turn `source_commit` (the
+  commit its aborted rebase left on the job's branch). The park is admitted under the lock only
+  while the job is still the one the turn ran for (state, `created_at`, iteration, `mr_attempts`),
+  its live session the registered one and the runner not stopping, checked again after the draft's
+  settlement or the rebase's abort: an abort or another stop that comes first wins, and nothing
+  parks. The open MR text draft is settled once as a human stop (`needs_human`, `human stop`): no
+  delivery failure is charged. A conflict turn's rebase is aborted first, under the Git lock (HEAD
+  back on its pre-rebase commit); `mr_conflict_turn` is cleared and the MR text and every commit
+  field of `job.json` are kept; an abort that fails, or leaves the worktree off the job's branch,
+  takes the conflict turn's `mr_conflict` stop.
+  The commit attempt keeps its `needs_human` / `rebase conflict` outcome; the move opens none.
 - **Commands** on a parked job: `sf resume [message...]` goes on now, before the reset (the message
-  rule of a paused job: a message only after a turn); `sf abort`, `sf reset` and `sf restart` as
-  for a paused job. `sf say` is refused (`invalid_state`, "Resume the job with a message: sf resume
-  <ws> <ticket> [message]"), and so is `sf pause`.
+  rule of a paused job: a message only after a turn; a parked MR preparation takes none:
+  `invalid_content`, "MR preparation resumes without a message. Run sf resume without a
+  message."); `sf abort`, `sf reset` and `sf restart` as for a paused job. `sf say` is refused
+  (`invalid_state`, "The job waits for the usage limit to reset. Resume the job with sf resume
+  <ws> <ticket>."), and so is `sf pause`.
+- **Resume of a parked MR preparation** (by hand or at the reset): the job goes back to
+  `preparing_mr` and the cut step runs again on the Task copies, recorded `task_sha256` and images
+  of its cut launch: no image is resolved or copied and the Task file is not synced. A Task text
+  changed while parked is reported (`task_changed: true` in the reply, and a `task_changed` event
+  with `applied: false`, which `sf watch` and the Stream show as "The Task file changed while the
+  job was parked. MR preparation uses the previous copy.") but not used. The MR text turn runs
+  again with the same MR attempt, target ref, `target_commit`, guard count and previous error (no
+  guard rewrite is spent). Each replayed step first needs the job's branch in its worktree and out
+  of your checkout, as every Implementer turn does, and no rebase in progress and no unmerged files
+  in the worktree (a conflicted merge or stash apply); otherwise nothing is launched or rebased,
+  what was found there is left as it is, and the job stops in `needs_human` (`branch_in_checkout`,
+  `rebase_in_progress` or `mr_conflict`). A failure aborts only a rebase
+  the replay itself started. A conflict step rebases onto `target_commit`
+  again under the Git lock
+  (only the commits after `base_commit` for the move and for a part that builds on another), and
+  only while the worktree is on the job's branch at `source_commit` with no unmerged files: a branch
+  edited or switched while parked, or unmerged files left there (a conflicted merge or stash), is
+  not rebased, the files stay as they are, and the job stops in `needs_human` (`mr_conflict`; a
+  message sends the iteration to review again). A conflict takes the conflict turn again, only
+  while the replayed rebase is in progress (`mr_conflict_turn` set, the usual prompt; its
+  resolution goes back to review), else MR preparation's ready step goes on with the saved MR text, or the
+  move's test step and ready step. A rebase that fails stops the job as its step does
+  (`mr_turn_end` or `move`). The iteration, Accept, the test and E2E passes or waivers and the
+  screenshots stay; unchanged work starts no review.
 - **The limit hold**: while any job is `waiting_limit` the run queue starts nothing, whichever
   provider's limit it is; jobs that run go on, and one that hits its own limit parks too. This hold
   is computed, never stored: `sf queue release` does not end it. A start by hand, a restart or a
@@ -3673,7 +3725,7 @@ SF-072. When a session hits the plan's usage limit ("You've hit your 5-hour limi
   queue to go on"); `wait` resumes nothing, marks the job `limit.reset_seen` (with
   `limit.notified_at`; the timer skips it from then on) and holds the queue by hand, and the card
   says "The usage limit reset. Open the job to resume.". The resume is SF-067's Resume without a message (a turn goes on in
-  the same session, a round runs again); one that fails (`worktree_missing`) hands the job to the
+  the same session, a round runs again, a parked MR preparation replays its cut step); one that fails (`worktree_missing`) hands the job to the
   user in `needs_human` with that error. A session that hits a limit again parks the job again.
   `sf queue on-limit <rule>` and the rules of the run queue under the board's Waiting heading set the rule (`invalid_rule` otherwise);
   `sf queue list` prints it and the limit hold.
@@ -5478,7 +5530,7 @@ words of each row, keyed by `stop_code`:
 | `review_failed` | error | Claude review could not run | Retry review |
 | `serve_restarted` | error | Interrupted by a restart | Tell it to go on |
 | `mr_serve_restarted`, `mr_interrupted` | error | MR preparation interrupted | Retry (Tell it to go on after a conflict turn) |
-| `session_failed` with the usage-limit message (a job stopped before SF-072; an MR preparation still stops so) | error | Usage limit reached | Tell it to go on |
+| `session_failed` with the usage-limit message (a job stopped before SF-072; a workflow claim's MR preparation still stops so, a classic one parks) | error | Usage limit reached | Tell it to go on |
 | `session_failed`, `turn_failed`, `permission_mode_mismatch` | error | Implementer session failed | Tell it to go on |
 | `sandbox_unavailable` | error | Sandbox unavailable | Tell it to go on |
 | `publish_failed` | error | Iteration not published | Tell it to go on |

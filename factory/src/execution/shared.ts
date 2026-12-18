@@ -116,8 +116,10 @@ export interface Live {
   // The session's cwd: the job's worktree.
   cwd: string;
   // During MR preparation: the target's ref name, the files of a stopped rebase while the
-  // conflict turn runs, and the MR text turns the guard asked for (absent: 0).
-  mr?: { targetRef: string; conflicts?: string[]; guardTurns?: number };
+  // conflict turn runs, the MR text turns the guard asked for (absent: 0), the previous error the
+  // MR text turn's prompt carried, and whose rebase the conflict turn resolves (origin: MR
+  // preparation's, or the move's onto the base), for a park on a usage limit (mr-limit.ts).
+  mr?: { targetRef: string; conflicts?: string[]; guardTurns?: number; previousError?: string; origin?: 'mr' | 'move' };
 }
 
 // The reviewer name of MR preparation's dashboard capture among the running reviews

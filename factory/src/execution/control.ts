@@ -59,7 +59,11 @@ export interface ControlMr {
   prepareMr(job: Job, sensitive: string[], options?: import('./mr-guards.js').PrepareMrOptions): Promise<{ state: JobState; iteration: number; branch: string }>;
   retryMrInRunner(workspaceName: string, ticket: string): Promise<{ state: JobState; iteration: number; branch: string }>;
   settled(workspaceName: string, ticket: string): Promise<void>;
+  replayParkedMr(job: Job, pause: NonNullable<Job['paused']>): Promise<Job>; // a parked classic MR preparation's cut step again (mr-limit.ts): the job then
 }
+
+// The reviewer of an interrupted step's event: a review round's; none for an Implementer turn.
+const REVIEWERS: Partial<Record<PauseStep, string>> = { review: REVIEWER, gate: GATE_REVIEWER, simplify: SIMPLIFIER };
 
 export interface ControlReviews {
   acceptGateInRunner(workspaceName: string, ticket: string): Promise<{ state: JobState; iteration: number; branch: string }>;
@@ -246,8 +250,7 @@ export class ControlPart {
         paused = rest;
       }
       if (step !== null) {
-        const reviewer = { review: REVIEWER, gate: GATE_REVIEWER, simplify: SIMPLIFIER, turn: undefined }[step];
-        await this.#store.jobs.appendEvent(workspaceName, ticket, { ts: now(), iteration, type: 'interrupted', step, ...(reviewer !== undefined ? { reviewer } : {}) });
+        await this.#store.jobs.appendEvent(workspaceName, ticket, { ts: now(), iteration, type: 'interrupted', step, ...(REVIEWERS[step] !== undefined ? { reviewer: REVIEWERS[step] } : {}) });
       }
       // from: working, awaiting_review (the guard above)
       const next = await this.#store.transition(paused, 'paused', 'pause');
@@ -256,28 +259,28 @@ export class ControlPart {
   }
 
   // A session of the job hit the plan's usage limit: the job parks in waiting_limit, as a
-  // pause would leave it (paused: from working for the turn, awaiting_review for a round; the
-  // interrupted event, so the round is due again on Resume; a simplification pass not used up), with
-  // the limit: its provider and when the run queue goes on (the parsed reset, else paused.at + 30
-  // minutes). Nothing of the round is recorded as a verdict. Only under the lock, in the runner.
+  // pause would leave it (paused: from working for the turn, awaiting_review for a round, preparing_mr
+  // for a classic MR preparation's cut turn, with its replay inputs options.mr; the interrupted event on
+  // the turn's iteration, else the job's, so the step is due again on Resume; a simplification pass not
+  // used up), with the limit: its provider and when the run queue goes on (the parsed reset, else
+  // paused.at + 30 minutes). Nothing of the round is recorded as a verdict. Only under the lock, in the runner.
   // options.at and options.result: the Implementer turn's settlement already resolved the limit
   // (resolveParkLimit) at its time at, and recorded result (job-relative), named in the decision row.
   // options.evidence: a review round's capture (execution/review-round.ts), given the resolved limit
   // before the interrupted event; the note it returns goes on the park's decision row.
-  async park(job: Job, step: PauseStep, limit: UsageLimit, options: { at?: string; result?: string; evidence?: ParkEvidence } = {}): Promise<void> {
-    const from = job.state === 'working' ? 'working' as const : 'awaiting_review' as const;
+  async park(job: Job, step: PauseStep, limit: UsageLimit, options: { at?: string; result?: string; evidence?: ParkEvidence; mr?: NonNullable<Job['paused']>['mr'] } = {}): Promise<void> {
+    const from = job.state === 'working' || job.state === 'preparing_mr' ? job.state : 'awaiting_review' as const;
     const iteration = from === 'working' ? job.iteration + 1 : job.iteration;
     const at = options.at ?? now();
     const resolved: ResolvedLimit = resolveParkLimit(limit, at);
     // The pass runs again on Resume: its one run per job was not used up.
     const { simplify_iteration: _started, ...withoutPass } = job;
-    const parked: Job = { ...(step === 'simplify' ? withoutPass : job), paused: { from, step, at }, limit: { ...resolved } };
-    const reviewer = { review: REVIEWER, gate: GATE_REVIEWER, simplify: SIMPLIFIER, turn: undefined }[step];
+    const parked: Job = { ...(step === 'simplify' ? withoutPass : job), paused: { from, step, at, ...(options.mr !== undefined ? { mr: options.mr } : {}) }, limit: { ...resolved } };
     const evidence = await options.evidence?.({ ...resolved });
     const results = [...(options.result === undefined ? [] : [options.result]), ...(evidence?.results ?? [])];
     const note = evidence === undefined && results.length === 0 ? undefined : { ...evidence, ...(results.length > 0 ? { results } : {}) };
-    await this.#store.jobs.appendEvent(job.workspace, job.ticket, { ts: at, iteration, type: 'interrupted', step, ...(reviewer !== undefined ? { reviewer } : {}) });
-    // from: working (#idle), awaiting_review (#reviewed, #gated, #simplifyEnded: current)
+    await this.#store.jobs.appendEvent(job.workspace, job.ticket, { ts: at, iteration, type: 'interrupted', step, ...(REVIEWERS[step] !== undefined ? { reviewer: REVIEWERS[step] } : {}) });
+    // from: working (#idle), awaiting_review (#reviewed, #gated, #simplifyEnded: current), preparing_mr (mr-limit.ts: the job admitted)
     await this.#store.transition(parked, 'waiting_limit', 'park', undefined, undefined, note);
   }
 
@@ -320,9 +323,7 @@ export class ControlPart {
         return fail(error);
       }
     });
-    if (queued === 'waiting' || queued === 'skipped' || queued === 'failed') {
-      return queued;
-    }
+    if (queued === 'waiting' || queued === 'skipped' || queued === 'failed') return queued;
     try {
       const reply = await this.#runner.serveRunners().reply(workspaceName, ticket, queued);
       return workflow ? reply as 'resumed' | 'waiting' | 'failed' | 'skipped' : 'resumed';
@@ -338,12 +339,8 @@ export class ControlPart {
   // review: due while its gate.json is missing.
   async #interruptedStep(job: Job): Promise<PauseStep | null> {
     const { workspace, ticket, iteration } = job;
-    if (job.state === 'working') {
-      return 'turn';
-    }
-    if (iteration === 0) {
-      return null;
-    }
+    if (job.state === 'working') return 'turn';
+    if (iteration === 0) return null;
     const gate = await this.#store.jobs.readGate(workspace, ticket, iteration);
     if (!claudeReviews(job)) {
       if (gate === undefined) {
@@ -386,17 +383,16 @@ export class ControlPart {
   }
 
   // sf resume needs a paused job, or one parked on a usage limit (resumed now, before the
-  // reset); a message only when a turn was paused, and then plain text. From waiting_limit the job
-  // already holds its slot.
+  // reset); a message only when a turn was paused, and then plain text (never for a parked MR
+  // preparation). From waiting_limit the job already holds its slot.
   #checkResume(job: Job, message: string): void {
     if (!RESUMABLE_STATES.includes(job.state)) {
       throw new FactoryError('invalid_state', `sf resume needs paused or waiting_limit; the job is ${job.state}.`);
     }
-    if (message.includes('\0')) {
-      throw new FactoryError('invalid_content', 'The message must be text.');
-    }
+    if (message.includes('\0')) throw new FactoryError('invalid_content', 'The message must be text.');
     if (message.trim() !== '' && job.paused?.from !== 'working') {
-      throw new FactoryError('invalid_content', `The job was paused ${job.paused?.step != null ? `during the ${job.paused.step}, which runs again` : 'awaiting review'} on Resume; Resume takes no message then. Resume without one, then send it with sf say.`);
+      throw new FactoryError('invalid_content', job.paused?.from === 'preparing_mr' ? 'MR preparation resumes without a message. Run sf resume without a message.'
+        : `The job was paused ${job.paused?.step != null ? `during the ${job.paused.step}, which runs again` : 'awaiting review'} on Resume; Resume takes no message then. Resume without one, then send it with sf say.`);
     }
   }
 
@@ -410,16 +406,18 @@ export class ControlPart {
       }
       const workspace = await this.#settings.resolve(workspaceName);
       const pause = job.paused ?? { from: 'working' as const, step: 'turn' as const };
+      // A parked MR preparation goes on with its cut launch's Task copies, recorded sha256 and images: a change is only reported (applied: false).
+      const mr = job.paused?.from === 'preparing_mr' ? job.paused : undefined;
       // The images the Task file refers to now, from the folder: an image changed while
       // paused is found even when the text did not change; one that cannot be used refuses the
       // Resume before anything changes (the job stays paused).
-      const images = await resolveTaskImages(workspace.workCheckout, ticket, await readTask(workspace, ticket));
+      const images = mr !== undefined ? [] : await resolveTaskImages(workspace.workCheckout, ticket, await readTask(workspace, ticket));
       const before: JobAttachment[] = job.attachments ?? [];
       const records = images.map(jobAttachment);
-      const imagesChanged = sameImages(before, records) ? undefined : changedImages(before, records);
+      const imagesChanged = mr !== undefined || sameImages(before, records) ? undefined : changedImages(before, records);
       const change = await this.taskChange(workspace, job);
       if (change !== undefined) {
-        await this.#store.jobs.appendEvent(workspaceName, ticket, { ts: now(), iteration: job.iteration, type: 'task_changed', from: job.task_sha256 ?? null, to: change.sha256 });
+        await this.#store.jobs.appendEvent(workspaceName, ticket, { ts: now(), iteration: job.iteration, type: 'task_changed', from: job.task_sha256 ?? null, to: change.sha256, ...(mr !== undefined ? { applied: false as const } : {}) });
       }
       let current = job;
       if (imagesChanged !== undefined) {
@@ -439,9 +437,10 @@ export class ControlPart {
         // factory's "Continue where you stopped." (or first prompt).
         const by = message.trim() !== '' ? 'user' : 'factory';
         this.#peers.turns.session(next, workspace).send(factoryPrompt(text, ticket, next.iteration + 1, this.#peers.turns.imagesLine(next), next.base_commit, workspace.testCommand !== undefined), DENIED_TOOLS, blocks, by, by === 'user' ? message : undefined);
-        if (by === 'user') {
-          await recordSay(this.#store.jobs, workspaceName, ticket, next.iteration);
-        }
+        if (by === 'user') await recordSay(this.#store.jobs, workspaceName, ticket, next.iteration);
+      } else if (mr !== undefined) {
+        // from: waiting_limit (#checkResume; a park of preparing_mr). The reply is the job as the replay left it.
+        next = await this.#peers.mr.replayParkedMr(await this.#store.transition(job, 'preparing_mr', 'resume'), mr);
       } else {
         // The reviewers read the new Task file (copyTask writes it into the worktree and as their copy,
         // review-task.md) and its sha256 is recorded; task.md keeps what the Implementer was last given,

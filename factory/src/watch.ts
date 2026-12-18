@@ -74,13 +74,20 @@ export function formatEvent(raw: string): string[] {
   return describeEvent(raw)?.lines ?? [];
 }
 
+// The interrupted line of each step of a classic MR preparation that a usage limit parks (src/execution/mr-limit.ts).
+const MR_LIMIT_CUTS: Readonly<Record<string, string>> = {
+  mr_text: 'The usage limit cut the MR text turn; it runs again on Resume.',
+  mr_rebase: 'The usage limit cut the conflict turn of MR preparation; the rebase was undone and runs again on Resume.',
+  move_rebase: 'The usage limit cut the conflict turn of the move onto the base; the rebase was undone and runs again on Resume.',
+};
+
 // The line of a state change into or out of waiting_limit: parked on a usage limit, or
-// resumed from it into the turn or the review; undefined for any other change.
+// resumed from it into the turn, the review or MR preparation; undefined for any other change.
 export function limitStateText(from: unknown, to: unknown): string | undefined {
   if (to === 'waiting_limit') {
     return 'Parked: usage limit reached';
   }
-  if (from === 'waiting_limit' && (to === 'working' || to === 'awaiting_review')) {
+  if (from === 'waiting_limit' && (to === 'working' || to === 'awaiting_review' || to === 'preparing_mr')) {
     return 'Resumed after the usage limit reset';
   }
   return undefined;
@@ -294,6 +301,11 @@ function recordLines(record: Record<string, unknown>): string[] {
   }
   // A step the user's Pause interrupted, and a Task file changed while paused.
   if (record.type === 'interrupted') {
+    // A classic MR preparation's turn the usage limit cut: in words, never its step ID.
+    const cut = typeof record.step === 'string' ? MR_LIMIT_CUTS[record.step] : undefined;
+    if (cut !== undefined) {
+      return [`${prefix} ${cut}`];
+    }
     const who = typeof record.reviewer === 'string' ? ` by ${record.reviewer}` : '';
     return [`${prefix} ${String(record.step)}${who} interrupted by the pause (no verdict; it runs again on Resume)`];
   }
@@ -303,7 +315,7 @@ function recordLines(record: Record<string, unknown>): string[] {
     return [`${prefix} attachments: ${images.length === 0 ? 'none' : images.join(', ')}`];
   }
   if (record.type === 'task_changed') {
-    return [`${prefix} the Task file changed while the job was paused; the new one is in use`];
+    return [record.applied === false ? `${prefix} The Task file changed while the job was parked. MR preparation uses the previous copy.` : `${prefix} the Task file changed while the job was paused; the new one is in use`];
   }
   // An Implementer turn ended at the turn limit while making progress; the factory went on.
   if (record.type === 'turn_limit_continued') {

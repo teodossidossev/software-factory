@@ -32,7 +32,7 @@ export type JobState = (typeof JOB_STATES)[number];
 //   active: the session may be alive; nothing of a paused job runs, a handed_over job's changes wait in the user's checkout.
 //   running: counts against the run queue's limit max_running in every workspace: works, is reviewed, or holds its slot on a usage limit.
 //   terminal: a new job for the same ticket may start.
-//   pausable: sf pause takes it (and it is the paused job's paused.from).
+//   pausable: sf pause takes it (and it is a paused job's paused.from; a usage limit also parks preparing_mr).
 //   restartable: sf restart takes it: the job waits for the user or has ended, not pushed, or is parked on a usage limit.
 //   resumable: sf resume takes it.
 //   sayable: it takes a message (sf say).
@@ -54,8 +54,7 @@ export const STATE_TRAITS: Readonly<Record<JobState, readonly Trait[]>> = {
   needs_human: ['active', 'restartable', 'sayable', 'notified', 'waiting', 'idle', 'stopped'],
   // The user paused the job: nothing runs; sf resume goes on where it stopped.
   paused: ['restartable', 'resumable', 'notified', 'idle'],
-  // A session hit the plan's usage limit: parked, the job keeps its slot; the run queue resumes it when the limit
-  // resets, or sf resume does now.
+  // A session hit the plan's usage limit: parked, the job keeps its slot; the run queue resumes it when the limit resets, or sf resume does now.
   waiting_limit: ['running', 'restartable', 'resumable', 'notified', 'idle'],
   ready_for_human_review: ['active', 'sayable', 'notified', 'waiting', 'ready', 'idle', 'past_reviews'],
   // The job's changes are in the workspace's checkout on its branch: the user reviews them there.
@@ -71,11 +70,11 @@ export const RUNNING_STATES = statesWith('running');
 // The running jobs of every workspace (RUNNING_STATES): what the run queue's limit counts.
 export const runningJobs = (jobs: Job[]): Job[] => jobs.filter((job) => RUNNING_STATES.includes(job.state));
 export const TERMINAL_STATES = statesWith('terminal');
-// A tuple for z.enum (paused.from); it equals statesWith('pausable'). PAUSE_STEPS: what was interrupted when the job was
-// paused: the Implementer's turn, or a round of the Claude review, the gate or the simplification pass (none when nothing
-// ran, as while awaiting review with the review off).
+// The states sf pause takes; it equals statesWith('pausable'). PAUSE_STEPS: what was interrupted when the job was paused or parked: the
+// Implementer's turn, a round of the Claude review, the gate or the simplification pass (none when nothing ran, as while awaiting review
+// with the review off), or a classic MR preparation's MR text turn, its conflict turn or the move's conflict turn (a usage limit only).
 export const PAUSABLE_STATES = ['working', 'awaiting_review'] as const;
-export const PAUSE_STEPS = ['turn', 'review', 'gate', 'simplify'] as const;
+export const PAUSE_STEPS = ['turn', 'review', 'gate', 'simplify', 'mr_text', 'mr_rebase', 'move_rebase'] as const;
 export type PauseStep = (typeof PAUSE_STEPS)[number];
 export const RESTARTABLE_STATES = statesWith('restartable');
 export const RESUMABLE_STATES = statesWith('resumable');
@@ -147,8 +146,8 @@ export const JOB_TRANSITIONS: readonly JobTransition[] = Object.freeze([
   ...rows('abort', JOB_STATES.filter((state) => !TERMINAL_STATES.includes(state)), ['aborted']),
   ...rows('pause', ['working', 'awaiting_review'], ['paused']),
   ...rows('pause', ['preparing_mr'], ['needs_human']),
-  ...rows('resume', ['paused', 'waiting_limit'], ['working', 'awaiting_review']),
-  ...rows('park', ['working', 'awaiting_review'], ['waiting_limit']),
+  ...rows('resume', ['paused', 'waiting_limit'], ['working', 'awaiting_review']), ...rows('resume', ['waiting_limit'], ['preparing_mr']), // preparing_mr: a classic MR preparation's park
+  ...rows('park', ['working', 'awaiting_review', 'preparing_mr'], ['waiting_limit']),
   ...rows('limit_reset', ['waiting_limit'], ['needs_human']),
   ...rows('fix', ['awaiting_review', 'needs_human', 'ready_for_human_review'], ['working', 'needs_human']),
   ...rows('say', ['awaiting_review', 'needs_human', 'ready_for_human_review', 'handed_over'], ['working']),
@@ -297,8 +296,9 @@ const jobSchema = z.strictObject({
     bytes: z.number().int().min(0),
     sha256: z.string().regex(/^[0-9a-f]{64}$/),
   })).optional(),
-  // While paused or waiting_limit: the state the job was paused in, what was interrupted, and when.
-  paused: z.strictObject({ from: z.enum(PAUSABLE_STATES), step: z.enum(PAUSE_STEPS).nullable(), at: timestamp }).optional(),
+  // While paused or waiting_limit: the state the job was paused in, what was interrupted, and when; a parked MR preparation's replay inputs (mr): the target's ref name, for
+  // the MR text turn the guard's rewrites so far and the previous error its prompt carried, for a conflict turn the commit its aborted rebase left (src/execution/mr-limit.ts).
+  paused: z.strictObject({ from: z.enum([...PAUSABLE_STATES, 'preparing_mr']), step: z.enum(PAUSE_STEPS).nullable(), at: timestamp, mr: z.strictObject({ target_ref: z.string().min(1), guard_turns: z.number().int().min(0).optional(), previous_error: z.string().optional(), source_commit: commit.optional() }).optional() }).optional(),
   // While waiting_limit: whose usage limit the session hit and when the run queue goes on (the parsed reset, else paused.at + 30 minutes); reset_seen once
   // that time passed under the rule wait (the user resumes), with when the user was told. kind login: an expired Claude login (paused.at + 2 minutes); absent: a usage limit.
   limit: z.strictObject({

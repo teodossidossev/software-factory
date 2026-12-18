@@ -12,7 +12,7 @@ import { FactoryError } from './errors.js';
 
 export const STATE_VERSION_FILE = 'state-version';
 // The format this release reads and writes.
-export const STATE_VERSION = 19;
+export const STATE_VERSION = 20;
 
 // One step of the format: the state written at version from becomes the state of version from + 1.
 export interface Migration {
@@ -103,6 +103,11 @@ export const MIGRATIONS: readonly Migration[] = [
   // snapshot without them is opted out, a checkpoint without budget_warning warned of nothing, and a
   // legacy cost_cap stop names its usage alone, so nothing is rewritten.
   { from: 18, run: async () => undefined },
+  // 19 → 20: job.json may hold paused.from preparing_mr, the paused.step mr_text, mr_rebase or move_rebase and
+  // paused.mr with its source_commit (a classic MR preparation parked on a usage limit), and the event log a task_changed applied: false
+  // and an interrupted event of those steps, which an older factory's strict schemas refuse. A job without them
+  // parked no MR preparation, so nothing is rewritten.
+  { from: 19, run: async () => undefined },
 ];
 
 export interface StateVersionOptions {

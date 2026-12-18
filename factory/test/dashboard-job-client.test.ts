@@ -1075,6 +1075,30 @@ test('job client (SF-072): a job waiting for limits offers Resume now beside Job
   assert.equal(posted().at(-1)!.body, '{}');
 });
 
+test('job client: a parked MR preparation\'s Resume now posts no message and says in words which step runs again, that a changed Task file is not used, and when the step stopped again', async () => {
+  const parked = job('waiting_limit', { iteration: 1, paused: { from: 'preparing_mr', step: 'mr_text', at: '2026-11-01T10:04:00.000Z' }, limit: { provider: 'claude', resets_at: '2026-11-05T01:00:00.000Z' } });
+  const page = await openJob(detail(parked));
+  const posted = (): FetchRequest[] => page.requests.filter((request) => request.method === 'POST' && request.path === 'api/jobs/app/T-1/resume');
+  assert.equal(page.$('msg').disabled, true);
+  page.$('resume-button').click();
+  await page.flush();
+  assert.deepEqual(posted().map((request) => request.body), ['{}']);
+  posted()[0]!.respond(200, { ok: true, result: { state: 'preparing_mr', iteration: 1, step: 'mr_text', task_changed: true } });
+  await page.flush();
+  assert.equal(page.$('action-status').textContent, 'Resumed: the MR text turn runs again. The Task file changed while the job was parked; MR preparation uses the previous copy.');
+  page.$('resume-button').click();
+  await page.flush();
+  posted().at(-1)!.respond(200, { ok: true, result: { state: 'needs_human', iteration: 1, step: 'mr_rebase', task_changed: false } });
+  await page.flush();
+  assert.equal(page.$('action-status').textContent, 'Resumed, but the rebase of MR preparation stopped again; the job is needs_human.');
+  // A move's replay that went on to its saved Fix: the Implementer works, nothing stopped.
+  page.$('resume-button').click();
+  await page.flush();
+  posted().at(-1)!.respond(200, { ok: true, result: { state: 'working', iteration: 2, step: 'move_rebase', task_changed: false } });
+  await page.flush();
+  assert.equal(page.$('action-status').textContent, 'Resumed: the move onto the base went on, and the Implementer works on the Fix saved for it.');
+});
+
 test('job client (SF-087): fetch_failed offers Retry first and posts it once; mr_failed offers Retry before Tell it to go on, not after a conflict turn; mr_push_failed leads to the Merge request screen', async () => {
   const fetchFailed = job('needs_human', { error: { code: 'fetch_failed', message: 'git fetch origin main failed.' } });
   const page = await openJob(detail(fetchFailed));

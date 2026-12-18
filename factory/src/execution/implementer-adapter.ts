@@ -4,7 +4,8 @@
 // as an attempt (src/implementer-results.ts): at its dequeue the receipt of the turn running
 // (implementer.active.json) with its iteration and kind; at its settlement, without the job's lock
 // (close() settles while abort holds it), its record, the usage limit or the expired Claude login a
-// working turn's failure reports (its absolute reset, shared with the park), and the receipt removed;
+// working turn's failure reports, or the usage limit of a classic MR preparation's MR text or conflict
+// turn (its absolute reset, shared with the park), and the receipt removed;
 // the SDK messages go to events.jsonl scrubbed of the login's secrets. A record or a
 // receipt that cannot be written is logged as one line and changes nothing of the classic routing.
 import type { SDKMessage } from '@anthropic-ai/claude-agent-sdk';
@@ -30,6 +31,7 @@ import type { JobStorePort, LockPort, SettingsPort } from './ports.js';
 import { recordScratchSession, scratchKey } from '../agent-scratch.js';
 import { type AgentLaunch, agentLaunchFor, IMPLEMENTER_SESSION } from './workflow-agent-launch.js';
 import { admittedLaunch } from './workflow-stock-launch.js';
+import { jobEngine } from './workflow-dispatch.js';
 
 // The workflow handlers whose steps run the Implementer's turns (a turn's chain is admitted as theirs).
 const TURN_HANDLERS = ['implement', 'fix', 'mr_text'] as const;
@@ -106,16 +108,28 @@ export function loginRecovery(failure: Failure, job: Job | undefined, at: string
   return kept.length >= LOGIN_RETRY_BUDGET ? { kind: 'exhausted' } : { kind: 'park', limit, retries: [...kept, at] };
 }
 
-// The limit a failed turn of a working job reports, seen at at, with its absolute reset: a usage
-// limit first, else an expired login that may still park (loginRecovery).
-export function settledLimit(turn: FinishedTurn, job: Job | undefined, at: string): SettledTurn['limit'] {
+// Whether a usage limit may park a failed turn of a classic MR preparation (jobEngine: the claim's
+// frozen engine; a workflow claim keeps its stops): its MR text turn or a conflict turn (kind, as the
+// turn's dequeue recorded it) that failed with session_failed or turn_failed. An expired login does not.
+export function mrLimitParkable(failure: Failure, job: Job | undefined, kind: TurnKind | undefined): job is Job {
+  return job?.state === 'preparing_mr' && jobEngine(job) === 'classic' && (kind === 'mr_text' || kind === 'rebase') && (failure.code === 'session_failed' || failure.code === 'turn_failed');
+}
+
+// The limit a failed turn reports, seen at at, with its absolute reset: a working job's usage limit
+// first, else an expired login that may still park (loginRecovery); a classic MR preparation's turn of
+// kind (mrLimitParkable) only its usage limit.
+export function settledLimit(turn: FinishedTurn, job: Job | undefined, at: string, kind?: TurnKind): SettledTurn['limit'] {
   const { end } = turn;
-  if (end.kind !== 'failed' || !parkable(end, job)) {
+  const mr = end.kind === 'failed' && mrLimitParkable(end, job, kind);
+  if (end.kind !== 'failed' || (!mr && !parkable(end, job))) {
     return undefined;
   }
   const found = usageLimit(end.message, new Date(at), 'claude');
   if (found !== undefined) {
     return { at, ...resolveParkLimit(found, at) };
+  }
+  if (mr) {
+    return undefined;
   }
   const login = loginRecovery(end, job, at);
   return login?.kind === 'park' ? { at, ...resolveParkLimit(login.limit, at) } : undefined;
@@ -243,8 +257,8 @@ class ImplementerAdapter {
   async #turnFinished(finished: FinishedTurn): Promise<SettledTurn | undefined> {
     const at = now();
     const job = await this.#ownJob();
-    const limit = settledLimit(finished, job, at);
     const turn = this.#turn?.attempt === finished.attempt ? this.#turn : undefined;
+    const limit = settledLimit(finished, job, at, turn?.kind);
     this.#turn = undefined;
     let ref: SettledTurn['ref'];
     if (job !== undefined && turn !== undefined) {

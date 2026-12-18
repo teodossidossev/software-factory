@@ -30,12 +30,14 @@ export function editedText(factory: string | undefined, text: string | undefined
   return factory !== undefined && text !== undefined && !sameMessage(mrMessage(factory), mrMessage(text));
 }
 
-// What the MR text turn of a preparation is given (MrPart.prepareMr).
+// What the MR text turn of a preparation is given (MrPart.prepareMr); guardTurns: the guard's rewrites
+// already spent, for the replay of a turn a usage limit cut (src/execution/mr-limit.ts; absent: 0).
 export interface MrTurn {
   targetRef: string;
   targetCommit: string;
   attempt: number;
   previousError: string | undefined;
+  guardTurns?: number;
 }
 
 // What the validation of a draft found: a draft that breaks the rules (invalid, the masked message
@@ -79,19 +81,28 @@ export class MrTextStep {
   }
 
   // The MR text turn, in the job's session; a quick fix's is given the job's MR text, to keep but
-  // where the fix makes it wrong (null: it could not be read, and the turn is told so).
+  // where the fix makes it wrong (null: it could not be read, and the turn is told so). Its inputs
+  // stay on the live session (Live.mr), which a park on a usage limit saves for the replay.
   async launch(job: Job, workspace: Workspace, turn: MrTurn): Promise<void> {
+    const prompt = await this.#prompt(job, turn);
+    const session = this.#ports.session(job, workspace);
+    this.#ports.sessions.live.get(keyOf(job))!.mr = {
+      targetRef: turn.targetRef, ...(turn.guardTurns !== undefined ? { guardTurns: turn.guardTurns } : {}), ...(turn.previousError !== undefined ? { previousError: turn.previousError } : {}),
+    };
+    await this.#send(job, session, prompt);
+  }
+
+  // The MR text turn's prompt, the same for its launch, a guard rewrite and a replay after a usage
+  // limit: a quick fix's carries the job's MR text (null: it could not be read).
+  async #prompt(job: Job, turn: MrTurn): Promise<string> {
     const mrText = job.quick_fix === undefined ? undefined : await this.#ports.store.jobs.readMrText(job.workspace, job.ticket).catch((error: unknown) => {
       console.error(error);
       return null;
     });
-    const prompt = mrPrompt({
+    return mrPrompt({
       ticket: job.ticket, branch: job.branch, targetRef: turn.targetRef, targetCommit: turn.targetCommit, attempt: turn.attempt,
       previousError: turn.previousError, handbook: this.#ports.settings.handbook, mrText,
     });
-    const session = this.#ports.session(job, workspace);
-    this.#ports.sessions.live.get(keyOf(job))!.mr = { targetRef: turn.targetRef };
-    await this.#send(job, session, prompt);
   }
 
   // A send as one attempt, opened just before the prompt goes. A draft of the job still open (none
@@ -160,17 +171,14 @@ export class MrTextStep {
       if (turns < GUARD_MAX_MR_TURNS) {
         await this.settle(job, { status: 'fail', reason: 'guard refused' });
         const targetRef = live.mr?.targetRef ?? job.base;
-        live.mr = { ...live.mr, targetRef, guardTurns: turns + 1 };
+        const previousError = `The guard found text that must not be published in this repository in your MR text: ${guardMessage(hits, terms)}. Write the MR text again without it.`;
+        live.mr = { ...live.mr, targetRef, guardTurns: turns + 1, previousError };
         const current = { ...job, mr_attempts: job.mr_attempts + 1 };
         await jobs.write(current);
         if (this.#ports.admit !== undefined && !(await this.#ports.admit(current))) {
           return { kind: 'rewrite' }; // refused past the budget: no new turn, the budget stop is published
         }
-        await this.#send(current, live.session, mrPrompt({
-          ticket: job.ticket, branch: job.branch, targetRef, targetCommit: job.target_commit!, attempt: current.mr_attempts,
-          previousError: `The guard found text that must not be published in this repository in your MR text: ${guardMessage(hits, terms)}. Write the MR text again without it.`,
-          handbook: this.#ports.settings.handbook,
-        }));
+        await this.#send(current, live.session, await this.#prompt(current, { targetRef, targetCommit: job.target_commit!, attempt: current.mr_attempts, previousError }));
         return { kind: 'rewrite' };
       }
       await this.settle(job, { status: 'needs_human', reason: 'guard refused' });

@@ -423,6 +423,33 @@ test('settledLimit and turnKind: a working job\'s failure with a usage limit, pa
   assert.equal(await turnKind({ ...job, mr_conflict_turn: true } as Job, cwd), 'rebase');
 });
 
+test('settledLimit in MR preparation: a classic job\'s MR text or conflict turn takes its usage limit, parsed or by the fallback; a workflow claim (superseded or a canary), another kind or code, and an expired login do not', () => {
+  const at = '2026-12-12T10:00:00.000Z';
+  const classic = { workspace: 'software-factory', state: 'preparing_mr', target_commit: 'a'.repeat(40), mr_conflict_turn: false } as unknown as Job;
+  const failed = (message: string, code = 'turn_failed', extra: { diagnostics?: string[]; status?: number } = {}): FinishedTurn => finished({ kind: 'failed', code, message, ...extra });
+  const parsed = { at, provider: 'claude', resets_at: '2026-12-12T12:00:00.000Z' };
+  const fallback = { at, provider: 'claude', resets_at: new Date(Date.parse(at) + LIMIT_RETRY_MS).toISOString() };
+  // The MR text turn and a conflict turn, each with session_failed or turn_failed; an absent engine is classic.
+  assert.deepEqual(settledLimit(failed("You've hit your limit · try again in 2 hours"), classic, at, 'mr_text'), parsed);
+  assert.deepEqual(settledLimit(failed("You've hit your limit", 'session_failed'), classic, at, 'rebase'), fallback);
+  assert.deepEqual(settledLimit(failed("You've hit your limit"), { ...classic, engine: 'classic' }, at, 'mr_text'), fallback);
+  // Not without the recorded kind, not for an implementation turn, not for another code or a failure without the limit.
+  assert.equal(settledLimit(failed("You've hit your limit"), classic, at), undefined);
+  assert.equal(settledLimit(failed("You've hit your limit"), classic, at, 'implementation'), undefined);
+  assert.equal(settledLimit(failed("You've hit your limit", 'mr_failed'), classic, at, 'mr_text'), undefined);
+  assert.equal(settledLimit(failed('plain failure'), classic, at, 'mr_text'), undefined);
+  // A workflow claim keeps its stop: its own, a superseded one (pinned classic) and a canary alike.
+  for (const workflow of [{ engine: 'workflow' }, { engine: 'workflow', workflow_superseded: 'move' }, { engine: 'workflow', canary_revision: 0 }]) {
+    assert.equal(settledLimit(failed("You've hit your limit"), { ...classic, ...workflow } as Job, at, 'mr_text'), undefined, JSON.stringify(workflow));
+    assert.equal(settledLimit(failed("You've hit your limit"), { ...classic, ...workflow } as Job, at, 'rebase'), undefined, JSON.stringify(workflow));
+  }
+  // An expired OAuth login of the factory's own workspace parks a working turn, never a classic MR turn.
+  const expired = failed('Failed to authenticate. API Error: 401 OAuth token has expired.', 'session_failed', { diagnostics: ['Failed to authenticate. API Error: 401 OAuth token has expired.'], status: 401 });
+  assert.equal(settledLimit(expired, { ...classic, state: 'working' }, at, 'implementation')?.kind, 'login');
+  assert.equal(settledLimit(expired, classic, at, 'mr_text'), undefined);
+  assert.equal(settledLimit(expired, classic, at, 'rebase'), undefined);
+});
+
 test('receipts: written at 0600, cleared only for its own job and attempt; recovery records interrupted once, a valid record wins, another job\'s receipt stays, an unreadable one is a gap', async () => {
   const dir = await freshDir('receipts');
   const receipt: ActiveReceipt = { created_at: '2026-12-01T00:00:00.000Z', started_at: STARTED, iteration: 3, attempt: ATTEMPT, kind: 'mr_text' };

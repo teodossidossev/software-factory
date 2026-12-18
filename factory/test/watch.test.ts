@@ -146,6 +146,23 @@ test('the park on a usage limit and the resume from it (SF-072): their own lines
   assert.deepEqual(formatEvent(state('waiting_limit', 'awaiting_review')), ['10:11:12 [1] Resumed after the usage limit reset']);
   assert.deepEqual(formatEvent(state('waiting_limit', 'aborted')), ['10:11:12 [1] state waiting_limit -> aborted']);
   assert.deepEqual(formatEvent(state('waiting_limit', 'needs_human', { error: { code: 'worktree_missing', message: 'gone' } })), ['10:11:12 [1] state waiting_limit -> needs_human (worktree_missing: gone)']);
+  // A classic MR preparation's park and its resume.
+  assert.deepEqual(formatEvent(state('preparing_mr', 'waiting_limit')), ['10:11:12 [1] Parked: usage limit reached']);
+  assert.deepEqual(formatEvent(state('waiting_limit', 'preparing_mr')), ['10:11:12 [1] Resumed after the usage limit reset']);
+  // Its interrupted step in words, never its ID; a paused turn keeps its line.
+  const interrupted = (step: string): string => JSON.stringify({ ts: TS, iteration: 1, type: 'interrupted', step });
+  assert.deepEqual(['mr_text', 'mr_rebase', 'move_rebase', 'turn'].map((step) => formatEvent(interrupted(step))), [
+    ['10:11:12 [1] The usage limit cut the MR text turn; it runs again on Resume.'],
+    ['10:11:12 [1] The usage limit cut the conflict turn of MR preparation; the rebase was undone and runs again on Resume.'],
+    ['10:11:12 [1] The usage limit cut the conflict turn of the move onto the base; the rebase was undone and runs again on Resume.'],
+    ['10:11:12 [1] turn interrupted by the pause (no verdict; it runs again on Resume)'],
+  ]);
+});
+
+test('a Task file changed while the job was paused: in use; while an MR preparation was parked (applied: false): not used', () => {
+  const changed = (extra: Record<string, unknown>): string => JSON.stringify({ ts: TS, iteration: 1, type: 'task_changed', from: 'a'.repeat(64), to: 'b'.repeat(64), ...extra });
+  assert.deepEqual(formatEvent(changed({})), ['10:11:12 [1] the Task file changed while the job was paused; the new one is in use']);
+  assert.deepEqual(formatEvent(changed({ applied: false })), ['10:11:12 [1] The Task file changed while the job was parked. MR preparation uses the previous copy.']);
 });
 
 test('the job\'s images (SF-065): one attachments line with each name, type and size; none when the set became empty', () => {

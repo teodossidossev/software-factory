@@ -470,7 +470,7 @@ test('usage limit (SF-072): a parked job counts against max_running for the queu
   assert.equal(await execution.limitReset('app', 'L-1', at, true), 'skipped', 'already handled under wait');
   // Restartable and resumable: the refusals name waiting_limit.
   await assert.rejects(execution.resumePaused('app', 'L-2'), { code: 'invalid_state', message: 'sf resume needs paused or waiting_limit; the job is aborted.' });
-  await assert.rejects(execution.say('app', 'L-1', 'hello'), { code: 'invalid_state', message: 'The job waits for the usage limit to reset. Resume the job with a message: sf resume app L-1 [message]' });
+  await assert.rejects(execution.say('app', 'L-1', 'hello'), { code: 'invalid_state', message: 'The job waits for the usage limit to reset. Resume the job with sf resume app L-1.' });
   await assert.rejects(execution.pause('app', 'L-1'), { code: 'invalid_state', message: 'sf pause needs working or awaiting_review; the job is waiting_limit.' });
 });
 

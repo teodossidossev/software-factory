@@ -16,10 +16,12 @@ import type { Config } from '../src/config.js';
 import { FactoryError } from '../src/errors.js';
 import { Execution } from '../src/execution.js';
 import { Core } from '../src/execution/core.js';
-import { arbitrationOutstanding, finishNotices, recoverArbitrationNotices, type ArbiterResolve, type ArbiterSession, WorkflowArbiter } from '../src/execution/workflow-arbiter.js';
+import { acceptNote } from '../src/accepted-findings.js';
+import { arbitrationOutstanding, finishNotices, type NoticeSender, recoverArbitrationNotices, type ArbiterResolve, type ArbiterSession, WorkflowArbiter } from '../src/execution/workflow-arbiter.js';
 import type { SessionOutcome } from '../src/execution/workflow-agent-launch.js';
+import { freezeDecisionBatches } from '../src/execution/workflow-confirmation.js';
 import { continueWith } from '../src/execution/workflow-decision-continue.js';
-import { DECISION_REQUESTED, resolveDecision, stagedHooks } from '../src/execution/workflow-decisions.js';
+import { classicRouteEnded, DECISION_REQUESTED, resolveDecision, stagedHooks } from '../src/execution/workflow-decisions.js';
 import { WorkflowDispatch, type WorkflowSide } from '../src/execution/workflow-dispatch.js';
 import { checkpointStore, WorkflowRecovery, type WorkflowPorts } from '../src/execution/workflow-dispatch-recovery.js';
 import { questionResult, recordImplementerResult } from '../src/implementer-results.js';
@@ -34,11 +36,11 @@ import type { ReviewItem } from '../src/review.js';
 import { attemptId, metricsOf, verdictResult } from '../src/review-results.js';
 import { lockPath } from '../src/runner.js';
 import {
-  acceptWaivedIds, arbiterAuthority, arbiterInput, arbiterRisks, arbiterSeat, arbitrationNotice, checkCandidate, currentProposal, findWaived, gateItemId, mayLaunch, MAX_ARBITER_INPUT_BYTES, parseReply, proofVeto,
+  acceptWaivedIds, ARBITER_RULES_VERSION, arbiterAuthority, arbiterInput, arbiterRisks, arbiterSeat, arbitrationNotice, checkCandidate, currentProposal, findWaived, gateItemId, mayLaunch, MAX_ARBITER_INPUT_BYTES, parseReply, proofVeto,
   arbitrationQueue, proposalLine, reopensArbiterRisk, waiverProblem, type ArbiterFacts, type WaivedFinding,
 } from '../src/workflow-arbiter.js';
 import { offersFor } from '../src/workflow-decision-policy.js';
-import { type ArbiterReply, type ArbitrationRecordV1, type DecisionCause, pendingRequests, requestId, type WorkflowDecisionRequestV1 } from '../src/workflow-decision-records.js';
+import { type ArbiterReply, type ArbitrationAttemptV1, type ArbitrationRecordV1, type DecisionCause, pendingRequests, requestId, type WorkflowDecisionRequestV1 } from '../src/workflow-decision-records.js';
 import type { DecisionBinding } from '../src/workflow-schema.js';
 import { canonicalSha256, workflowSnapshotDigest, type WorkflowSnapshotV1, writeWorkflowSnapshot } from '../src/workflow-snapshot.js';
 import type { FrozenBudgetFuse } from '../src/workflow-budget.js';
@@ -417,7 +419,120 @@ test('in software-factory the arbiter resolves as the arbiter: a version 2 recor
   assert.equal(JSON.parse(events[0]!).resolution_id, resolution.id);
 });
 
-test('outside software-factory, and in propose mode, the arbiter only proposes; sf decision list shows the proposal for the current head', async () => {
+const arbitrationEvents = async (current: World): Promise<string[]> => (await readFile(current.core.jobs.eventsPath(FACTORY, 'T-1'), 'utf8').catch(() => '')).split('\n').filter((line) => line.includes('"type":"workflow_arbitration"'));
+const fixtureClassic = { apply: async () => ({}), resume: async () => undefined, recover: async () => undefined, stop: async () => undefined, idle: true };
+// The workflow's side of a dispatch for the fixtures: resolveDecision with the user's continuations, the rest given.
+const sideOf = (current: World, rest: Partial<WorkflowSide> = {}): WorkflowSide => ({ resolveDecision: (job: Job, answer: Parameters<WorkflowSide['resolveDecision']>[1], grant?: Parameters<WorkflowSide['resolveDecision']>[2]) => current.ports.locks.locked(() => resolveDecision(current.ports, continuations, job, answer, grant)), ...rest }) as unknown as WorkflowSide;
+
+// Two compatible disputes at one stop in software-factory (R1 and R2; R3): the arbiter's real
+// settlement of the first in request-ID order, held for the other by its kick, settled; the dispatch
+// (its arbiter that one, sending by send) and the user's answer to the other.
+async function heldArbiterAnswer(send: NoticeSender) {
+  const current = await world(FACTORY, { ledger: [ledgerEntry('R1', 'contested'), ledgerEntry('R2', 'contested'), ledgerEntry('R3', 'contested')] });
+  const other = requestOf(FACTORY, 'reviewer_dispute', 'disputes', { kind: 'dispute', code: 'review_disputed', ledger_ids: ['R3'] }, ['settle_findings', 'rerun_review'], ['R3'], current.request.snapshot_digest, current.request.origin.attempt, current.request.evidence);
+  await asRunner(current.dir, async () => (await checkpointStore(current.ports, current.job)).stageDecisionRequest(other));
+  const [first, second] = [current.request, other].sort((a, b) => (a.id < b.id ? -1 : 1));
+  const mustFix = (request: WorkflowDecisionRequestV1) => (request.cause as Extract<DecisionCause, { kind: 'dispute' }>).ledger_ids.map((id) => ({ id, choice: 'must_fix' as const }));
+  const session = sessions(answered({ ...MUST_FIX, payload: mustFix(first!) }));
+  const arbiter = new WorkflowArbiter(current.ports, { session, send, bwrapPath: '/usr/bin/bwrap', checkouts: noCheckouts });
+  const jobOf = () => current.core.jobs.read(FACTORY, 'T-1');
+  await asRunner(current.dir, async () => {
+    arbiter.kick(jobOf, resolveWith(current));
+    await arbiter.settled();
+  });
+  const entry = (await loaded(current)).decision_requests![first!.id]!;
+  assert.deepEqual([entry.resolutions.map((each) => each.actor), entry.consumed, session.calls.length], [['arbiter'], null, 1]);
+  const dispatch = new WorkflowDispatch(fixtureClassic, sideOf(current), () => 'workflow', jobOf, undefined, undefined, arbiter);
+  const answer = { kind: 'resolve_decision' as const, request: second!.id, head: null, action: 'settle_findings', payload: mustFix(second!), reason: 'Mine.', actor: 'user' as const };
+  return { current, arbiter, dispatch, jobOf, first: first!, second: second!, resolution: entry.head!, answer };
+}
+
+test('in software-factory the arbiter\'s settlement held for a sibling is carried out by the user\'s answer through the dispatch, which finishes its notice: one event and one notification before any recovery, none again on a later pass', async () => {
+  const { current, arbiter, dispatch, first, second, resolution, answer } = await heldArbiterAnswer(sender);
+  sent.length = 0;
+  const result = await asRunner(current.dir, () => dispatch.apply(answer));
+  assert.equal((result as { request_id: string }).request_id, second.id);
+  const checkpoint = await loaded(current);
+  const entry = checkpoint.decision_requests![first.id]!;
+  assert.deepEqual([entry.consumed, entry.continued, checkpoint.arbitration_notices![resolution]!.event, checkpoint.arbitration_notices![resolution]!.channels], [resolution, true, 'appended', { desktop: 'sent', ntfy: 'off' }]);
+  assert.deepEqual([(await arbitrationEvents(current)).length, sent.length], [1, 1]);
+  assert.equal(JSON.parse((await arbitrationEvents(current))[0]!).resolution_id, resolution);
+  await asRunner(current.dir, () => arbiter.finishNotices(current.job));
+  await recoverArbitrationNotices(current.ports, current.job, sender);
+  assert.deepEqual([(await arbitrationEvents(current)).length, sent.length], [1, 1]);
+});
+
+test('a notice pass that fails after the user\'s answer is logged and keeps the answer\'s own outcome, carried out or refused before its carry-out; a later kick sends the notice still due without a second event', async () => {
+  let failing = true;
+  let calls = 0;
+  const flaky: NoticeSender = async () => {
+    calls += 1;
+    if (failing) {
+      throw new Error('The channel is down.');
+    }
+    return { desktop: 'sent', ntfy: 'off' };
+  };
+  const { current, arbiter, dispatch, jobOf, second, resolution, answer } = await heldArbiterAnswer(flaky);
+  const refusal = new FactoryError('invalid_state', 'Refused before any carry-out.');
+  // The refused answer comes to the job on the workflow (the fixture template's going on pinned it to classic once carried out).
+  const onWorkflow = async (): Promise<Job> => {
+    const job = { ...(await jobOf())! };
+    delete job.workflow_superseded;
+    return job;
+  };
+  const refusing = new WorkflowDispatch(fixtureClassic, sideOf(current, { resolveDecision: async () => Promise.reject(refusal) }), () => 'workflow', onWorkflow, undefined, undefined, arbiter);
+  const errors: unknown[] = [];
+  const logged = console.error;
+  console.error = (...args: unknown[]) => void errors.push(args[0]);
+  let result: unknown;
+  try {
+    result = await asRunner(current.dir, () => dispatch.apply(answer));
+    await assert.rejects(asRunner(current.dir, () => refusing.apply(answer)), (error: unknown) => error === refusal);
+  } finally {
+    console.error = logged;
+  }
+  // Each pass ran and failed (logged); the carried-out answer's result stands, the refusal is the refusal.
+  assert.equal((result as { request_id: string }).request_id, second.id);
+  assert.deepEqual([calls, errors.map((each) => (each as Error).message)], [2, ['The channel is down.', 'The channel is down.']]);
+  let notice = (await loaded(current)).arbitration_notices![resolution]!;
+  assert.deepEqual([notice.event, notice.channels, (await arbitrationEvents(current)).length], ['appended', { desktop: 'pending', ntfy: 'pending' }, 1]);
+  failing = false;
+  await asRunner(current.dir, async () => {
+    arbiter.kick(jobOf, resolveWith(current));
+    await arbiter.settled();
+  });
+  notice = (await loaded(current)).arbitration_notices![resolution]!;
+  assert.deepEqual([notice.channels, calls, (await arbitrationEvents(current)).length], [{ desktop: 'sent', ntfy: 'off' }, 3, 1]);
+});
+
+// An attempt of the current rules as a runner left it for a request's head: running, or proposing MUST_FIX.
+const attemptFor = (request: WorkflowDecisionRequestV1, head: string | null, outcome: 'running' | 'proposed'): ArbitrationAttemptV1 => ({
+  n: 1, version: ARBITER_RULES_VERSION, receipt: { created_at: STARTED, request_id: request.id, snapshot_digest: request.snapshot_digest, head, vendor: 'codex' }, model: null, effort: null,
+  started_at: STARTED, ended_at: outcome === 'running' ? null : STARTED, outcome, candidate: outcome === 'running' ? null : MUST_FIX, reason: outcome === 'running' ? '' : MUST_FIX.reason,
+  usage: outcome === 'running' ? null : { codex_tokens: 7 }, resolution: null,
+});
+const recordOf = (attempt: ArbitrationAttemptV1): ArbitrationRecordV1 => ({ schema_version: 1, request_id: attempt.receipt.request_id, attempts: [attempt] });
+
+// A second dispute of R1 and R2 staged beside the world's (its origin another iteration count), and
+// the user's Rerun of the first of the two in request-ID order, held for the other: that request, its
+// head and the unanswered sibling.
+async function heldBeside(current: World): Promise<{ held: WorkflowDecisionRequestV1; head: string; sibling: WorkflowDecisionRequestV1 }> {
+  const second = await asRunner(current.dir, async () => {
+    const fields = { ...current.request, origin: { ...current.request.origin, iterations: 1 } };
+    const request: WorkflowDecisionRequestV1 = { ...fields, id: requestId({ workspace: fields.workspace, ticket: fields.ticket, created_at: fields.created_at, snapshot_digest: fields.snapshot_digest, origin: fields.origin, cause: fields.cause }) };
+    await (await checkpointStore(current.ports, current.job)).stageDecisionRequest(request);
+    return request;
+  });
+  const [held, sibling] = [current.request, second].sort((a, b) => (a.id < b.id ? -1 : 1));
+  await asRunner(current.dir, () => current.ports.locks.locked(() => resolveDecision(current.ports, continuations, current.job, { request: held!.id, head: null, action: 'rerun_review', payload: null, reason: 'Mine.', actor: 'user' })));
+  const entry = (await loaded(current)).decision_requests![held!.id]!;
+  assert.deepEqual([entry.head === null, entry.consumed], [false, null]);
+  return { held: held!, head: entry.head!, sibling: sibling! };
+}
+
+const batchMembers = async (current: World) => Object.values((await loaded(current)).decision_batches ?? {}).map((batch) => [batch.manual, batch.members.map((member) => member.request_id)]);
+
+test('outside software-factory, and in propose mode, the arbiter only proposes; sf decision list shows the proposal for the current head; a request the user answered first is neither arbitrated nor proposed', async () => {
   for (const [workspace, mode] of [['app', 'arbiter'], [FACTORY, 'propose']] as const) {
     const current = await world(workspace, { mode });
     const arbiter = new WorkflowArbiter(current.ports, { session: sessions(answered(MUST_FIX)), send: sender, bwrapPath: '/usr/bin/bwrap', checkouts: noCheckouts });
@@ -426,6 +541,25 @@ test('outside software-factory, and in propose mode, the arbiter only proposes; 
     const entry = checkpoint.decision_requests![current.request.id]!;
     assert.deepEqual([entry.resolutions, entry.consumed], [[], null]);
     assert.deepEqual(currentProposal(entry, checkpoint.arbitrations![current.request.id]), { action: 'settle_findings', payload: MUST_FIX.payload, reason: MUST_FIX.reason });
+  }
+  for (const [workspace, mode] of [['app', 'arbiter'], [FACTORY, 'propose']] as const) {
+    const current = await world(workspace, { mode });
+    const { held, head, sibling } = await heldBeside(current);
+    // With the user's answer held and no attempt before it, only the unanswered sibling launches.
+    const session = sessions(answered(MUST_FIX));
+    const arbiter = new WorkflowArbiter(current.ports, { session, send: sender, bwrapPath: '/usr/bin/bwrap', checkouts: noCheckouts });
+    assert.equal(await asRunner(current.dir, () => arbiter.arbitrate(current.job, resolveWith(current))), 'proposed', workspace);
+    assert.equal(await asRunner(current.dir, () => arbiter.arbitrate(current.job, resolveWith(current))), 'held', workspace);
+    assert.deepEqual([session.calls.length, Object.keys((await loaded(current)).arbitrations ?? {})], [1, [sibling.id]], workspace);
+    // An otherwise valid proposal saved for the held head is no proposal: the frozen batch leaves that request out.
+    await asRunner(current.dir, async () => (await checkpointStore(current.ports, current.job)).amend((next) => {
+      next.arbitrations = { ...next.arbitrations, [held.id]: recordOf(attemptFor(held, head, 'proposed')) };
+      return true;
+    }));
+    const seeded = await loaded(current);
+    assert.equal(currentProposal(seeded.decision_requests![held.id]!, seeded.arbitrations![held.id]), undefined, workspace);
+    await asRunner(current.dir, async () => freezeDecisionBatches(current.ports, (await current.core.jobs.read(workspace, 'T-1'))!));
+    assert.deepEqual((await batchMembers(current)).map(([, members]) => members), [[sibling.id]], workspace);
   }
 });
 
@@ -539,6 +673,29 @@ test('a runner cut off mid-session leaves its attempt interrupted at unknown cos
   });
   cancelled = new WorkflowArbiter(stopped.ports, { session: waiting, send: sender, bwrapPath: '/usr/bin/bwrap', checkouts: noCheckouts });
   assert.equal(await asRunner(stopped.dir, () => cancelled!.arbitrate(stopped.job, resolveWith(stopped))), 'interrupted');
+  // The user's answer held, its attempt a runner left running, beside a sibling with an eligible saved proposal.
+  const heldCut = await world(FACTORY, { mode: 'propose' });
+  const { held, head, sibling } = await heldBeside(heldCut);
+  await asRunner(heldCut.dir, async () => (await checkpointStore(heldCut.ports, heldCut.job)).amend((next) => {
+    next.arbitrations = { [held.id]: recordOf(attemptFor(held, head, 'running')), [sibling.id]: recordOf(attemptFor(sibling, null, 'proposed')) };
+    return true;
+  }));
+  // sf serve's start finds the abandoned work; meanwhile the running attempt blocks the freeze.
+  const job = (await heldCut.core.jobs.read(FACTORY, 'T-1'))!;
+  assert.equal(await arbitrationOutstanding(heldCut.ports, job), true);
+  await asRunner(heldCut.dir, () => freezeDecisionBatches(heldCut.ports, job));
+  assert.deepEqual(await batchMembers(heldCut), []);
+  // The pickup's kick, settled: interrupted at unknown cost, the user's head kept, no session, the sibling's batch frozen manual alone.
+  const pickup = new WorkflowArbiter(heldCut.ports, { session: none, send: sender, bwrapPath: '/usr/bin/bwrap', checkouts: noCheckouts });
+  await asRunner(heldCut.dir, async () => {
+    pickup.kick(() => heldCut.core.jobs.read(FACTORY, 'T-1'), resolveWith(heldCut));
+    await pickup.settled();
+  });
+  const picked = await loaded(heldCut);
+  const entry = picked.decision_requests![held.id]!;
+  assert.deepEqual(picked.arbitrations![held.id]!.attempts.map((each) => [each.outcome, each.usage, typeof each.ended_at]), [['interrupted', null, 'string']]);
+  assert.deepEqual([entry.head, entry.consumed, entry.resolutions.map((each) => each.actor), picked.usage.codex_tokens.complete, none.calls.length], [head, null, ['user'], false, 0]);
+  assert.deepEqual(await batchMembers(heldCut), [[true, [sibling.id]]]);
 });
 
 test('in the runner: a recovery and a staged request kick the arbiter; the runner is not idle while it works; the runner\'s stop cancels the session and waits for its record', async () => {
@@ -1081,6 +1238,48 @@ test('an Accept\'s written risks are the arbiter\'s as soon as its resolution is
   assert.deepEqual([notice.event, notice.ledger_ids, sent.length], ['appended', { R1: 'R1', R2: 'R2', [gateId]: 'R3' }, 1]);
   const event = (await readFile(current.core.jobs.eventsPath(FACTORY, 'T-1'), 'utf8')).split('\n').filter((line) => line.includes('"type":"workflow_arbitration"')).map((line) => JSON.parse(line) as Record<string, unknown>);
   assert.deepEqual(event.map((each) => each.ledger_ids), [{ R1: 'R1', R2: 'R2', [gateId]: 'R3' }]);
+});
+
+test('an arbiter\'s Accept held for a sibling, carried out by the user\'s answer, whose native Accept fails after writing a risk: the dispatch propagates the failure and attributes only that risk; the event and the notification wait', async () => {
+  const capOf = (digest: string, attempt: string, evidence: WorkflowDecisionRequestV1['evidence']): WorkflowDecisionRequestV1 =>
+    requestOf(FACTORY, 'cap_reached', 'caps', { kind: 'cap', code: 'iteration_limit', limit: 3, used: 3, waived_ids: ['R1', 'R2'] }, ['stop', 'accept'], [], digest, attempt, evidence);
+  const current = await world(FACTORY, { request: capOf, ledger: [ledgerEntry('R1', 'open', 'nit'), ledgerEntry('R2', 'open', 'nit'), ledgerEntry('R3', 'contested')] });
+  const cap = current.request;
+  const dispute = requestOf(FACTORY, 'reviewer_dispute', 'disputes', { kind: 'dispute', code: 'review_disputed', ledger_ids: ['R3'] }, ['settle_findings', 'rerun_review'], ['R3'], cap.snapshot_digest, cap.origin.attempt, cap.evidence);
+  const candidate: ArbiterReply = { decision: 'resolve', action: 'accept', payload: null, reason: 'Two nits.', assessments: [narrowing('R1', { narrowing: false, reason: 'A nit.' }), narrowing('R2', { narrowing: false, reason: 'Another nit.' })] };
+  const store = await checkpointStore(current.ports, current.job);
+  // The arbiter's Accept recorded with its notice, held for the dispute (unconsumed).
+  const resolution = await asRunner(current.dir, async () => {
+    await store.stageDecisionRequest(dispute);
+    const { resolution: made } = await store.resolveDecisionRequest({ requestId: cap.id, priorHead: null, action: 'accept', payload: null, actor: 'arbiter', at: STARTED, reason: candidate.reason }, (next, recorded) => {
+      next.arbitrations = { [cap.id]: recordOf({ ...attemptFor(cap, null, 'proposed'), outcome: 'resolved', candidate, resolution: recorded.id }) };
+      next.arbitration_notices = { [recorded.id]: arbitrationNotice(cap, recorded, candidate.reason, 1) };
+    });
+    return made;
+  });
+  // The native Accept writes R1's risk as the classic Accept does, then fails.
+  const failure = new Error('The Accept failed after its first write.');
+  const classic = { ...fixtureClassic, apply: async () => {
+    const ledger = await current.core.jobs.readLedger(FACTORY, 'T-1');
+    await current.core.jobs.writeLedger(FACTORY, 'T-1', ledger.map((entry) => (entry.id === 'R1' ? { ...entry, status: 'accepted_risk' as const, settled: { decision: 'accept' as const, note: acceptNote('iteration_limit', 1), at: STARTED } } : entry)));
+    throw failure;
+  } };
+  const side = sideOf(current, {
+    command: async () => ({ kind: 'continue', key: 'fixture:accept' }),
+    classicRefused: (job: Job, requestId: string) => current.ports.locks.locked(() => classicRouteEnded(current.ports, job, requestId)),
+    classicContinued: async () => assert.fail('the Accept failed: nothing continued'),
+  });
+  const arbiter = new WorkflowArbiter(current.ports, { session: sessions(), send: sender, bwrapPath: '/usr/bin/bwrap', checkouts: noCheckouts });
+  const dispatch = new WorkflowDispatch(classic, side, () => 'workflow', () => current.core.jobs.read(FACTORY, 'T-1'), undefined, undefined, arbiter);
+  sent.length = 0;
+  const answer = { kind: 'resolve_decision' as const, request: dispute.id, head: null, action: 'settle_findings', payload: [{ id: 'R3', choice: 'must_fix' }], reason: 'Mine.', actor: 'user' as const };
+  await assert.rejects(asRunner(current.dir, () => dispatch.apply(answer)), (error: unknown) => error === failure);
+  const checkpoint = await loaded(current);
+  assert.deepEqual([checkpoint.decision_requests![cap.id]!.consumed, checkpoint.decision_requests![cap.id]!.continued], [resolution.id, false]);
+  const ledger = await current.core.jobs.readLedger(FACTORY, 'T-1');
+  assert.deepEqual(ledger.map((each) => [each.id, each.status, each.settled?.by, each.settled?.reason]), [['R1', 'accepted_risk', 'arbiter', 'A nit.'], ['R2', 'open', undefined, undefined], ['R3', 'user_fix', undefined, undefined]]);
+  const notice = checkpoint.arbitration_notices![resolution.id]!;
+  assert.deepEqual([notice.event, notice.channels, sent.length, (await arbitrationEvents(current)).length], ['pending', { desktop: 'pending', ntfy: 'pending' }, 0, 0]);
 });
 
 // The MR text a fake Implementer turn writes at MR preparation.

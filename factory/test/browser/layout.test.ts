@@ -101,6 +101,43 @@ browserTest('narrow width: at 390 x 844 the job page has no horizontal scroll an
   assert.ok(scrollWidth <= innerWidth, `scrollWidth ${scrollWidth} > innerWidth ${innerWidth}`);
 });
 
+// The heads whose back button is their direct child (Digest, Worklog, Workflow) at 1440 and
+// 2000 px: the button as wide as its label (under 200 px), the title at most 40 px after it, the
+// tools inside the window and the head not scrolling sideways.
+const BACK_HEADS = [
+  // The page, and what its head shows once it is drawn.
+  ['digest', '#digest .jhead [data-dg="generate"]'],
+  ['worklog', '#worklog .jhead .title'],
+  ['workflow', '#workflow .jhead [data-wf="yaml"]'],
+] as const;
+
+browserTest('page heads: on Digest, Worklog and Workflow at 1440 and 2000 px the back button keeps its width, the title follows it and the tools stay in the window', async (fx) => {
+  for (const width of [1440, 2000] as const) {
+    await fx.page.setViewportSize({ width, height: 900 });
+    for (const [name, drawn] of BACK_HEADS) {
+      await fx.open(name);
+      await fx.page.locator(drawn).waitFor();
+      const head = await fx.page.evaluate((id) => {
+        const node = document.querySelector<HTMLElement>(`#${id} .jhead`)!;
+        const box = (selector: string): { left: number; right: number; width: number } => {
+          const rect = node.querySelector(selector)!.getBoundingClientRect();
+          return { left: rect.left, right: rect.right, width: rect.width };
+        };
+        return {
+          back: box(':scope > .back'), title: box(':scope > .t1'), tools: box(':scope > .tools'),
+          scrollWidth: node.scrollWidth, clientWidth: node.clientWidth, innerWidth,
+        };
+      }, name);
+      const at = `#${name} at ${width} px`;
+      assert.ok(head.back.width < 200, `${at}: the back button is ${head.back.width} px wide`);
+      assert.ok(head.title.left >= head.back.right, `${at}: the title starts at ${head.title.left}, before the button's right edge ${head.back.right}`);
+      assert.ok(head.title.left - head.back.right <= 40, `${at}: the title starts ${head.title.left - head.back.right} px after the button`);
+      assert.ok(head.tools.right <= head.innerWidth, `${at}: the tools end at ${head.tools.right}, past the window's ${head.innerWidth}`);
+      assert.ok(head.scrollWidth <= head.clientWidth, `${at}: the head's scrollWidth ${head.scrollWidth} > clientWidth ${head.clientWidth}`);
+    }
+  }
+});
+
 // SF-113: the job page's Stream at three widths, with an Implementer call whose failed result makes
 // its line about 250 characters long and a Codex gate command of about 130. The Stream spans its
 // scroller, the lines are as wide as their rows (cut with an ellipsis where they do not fit), the

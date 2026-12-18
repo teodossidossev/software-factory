@@ -703,7 +703,7 @@ function optedIn(requests: boolean, noRetry = false): EffectiveWorkflow {
 let gates = 0;
 // A preparing job of the opted-in classic workflow at MR preparation's join (tests passed), its e2e run failed and compared
 // (comparison: its evidence; given: what the run hands its gate) and the gate at the e2e boundary; what it answered and left.
-async function gateAt(given: { disposition: 'reproduced' | 'fixable' | 'inconclusive'; target_commit: string }, comparison: E2eBaselineComparison, options: { requests?: boolean; target?: string; noRetry?: boolean } = {}) {
+async function gateAt(given: { disposition: 'reproduced' | 'fixable' | 'inconclusive'; target_commit: string }, comparison: E2eBaselineComparison, options: { requests?: boolean; target?: string; noRetry?: boolean; testsBound?: boolean } = {}) {
   const { WorkflowSteps } = await import('../src/execution/workflow-dispatch-steps.js');
   const { job, store, ports, transitions, jobs, dir, workflow, group, child, adapter } = await atJoin(comparison, options);
   const answer = await new WorkflowSteps(ports).gate(job, 'e2e', { status: 'fail', e2eBaseline: given }, { failedMessage: 'The e2e specs still fail.', expect: ['fix'] });
@@ -714,7 +714,8 @@ async function gateAt(given: { disposition: 'reproduced' | 'fixable' | 'inconclu
 // A preparing job of the opted-in classic workflow at MR preparation's join (tests passed), its e2e run failed and compared
 // (comparison: its evidence, published and attached to the e2e record), with the ports a gate or a recovery runs on.
 // unavailable: the e2e run could not run (a needs_human result, its proof and record unavailable), nothing compared.
-async function atJoin(comparison: E2eBaselineComparison, options: { requests?: boolean; target?: string; noRetry?: boolean; unavailable?: boolean } = {}) {
+// testsBound: the passing tests child's own result published and bound to it.
+async function atJoin(comparison: E2eBaselineComparison, options: { requests?: boolean; target?: string; noRetry?: boolean; unavailable?: boolean; testsBound?: boolean } = {}) {
   gates += 1;
   const root = join(root0, `gate-${gates}`);
   const { JobStore } = await import('../src/jobs.js');
@@ -740,8 +741,16 @@ async function atJoin(comparison: E2eBaselineComparison, options: { requests?: b
   await store.initialize(position, { facts: { tests_configured: true, e2e_configured: true }, results: {}, usage: ZERO, now: 0, edgeCapSettings: {} });
   const group = (await store.beginAttempt(position, at, [])).position.attempt!;
   const joined = await store.beginJoin({ groupId: 'mr_prep', groupAttempt: group, childIds: ['tests', 'e2e'] }, at, () => []);
-  await store.completeChild(group, { stepId: 'tests', attempt: joined.joins![group]!.childAttempts.tests!, status: 'pass', findings: [] }, [], {});
   const startedAt = '2026-12-15T10:05:00.000Z';
+  const tests = options.testsBound === true ? await recordCommandResult({ workspace: 'app', ticket: 'G-1', stateDir: root, cwd: '/work/app' }, { step: 'tests', jobDir: dir, iteration: 1, startedAt, output: undefined },
+    (scrub, id, files) => commandResult('tests', 1, { status: 'pass', reason: 'exited with 0', classicReason: null, reusedFrom: null }, files, { startedAt, endedAt: startedAt }, scrub, id,
+      { command_sha256: commandSha256('npm test'), started_at: startedAt, ended_at: startedAt, outcome: 'passed' }), { redactor: async () => redactor }) : undefined;
+  if (tests !== undefined) {
+    const path = canonicalResultPath('tests', 1, tests)!;
+    const sha256 = createHash('sha256').update(await readFile(join(dir, path))).digest('hex');
+    await store.bindResult(joined.joins![group]!.childAttempts.tests!, { adapterAttempt: tests, resultRef: { attempt: tests, path, step: 'tests', iteration: 1, sha256 } });
+  }
+  await store.completeChild(group, { stepId: 'tests', attempt: joined.joins![group]!.childAttempts.tests!, status: 'pass', findings: [] }, [], {});
   const down = options.unavailable === true;
   const reason = down ? 'port 4200 did not answer' : 'exited with 1';
   const adapter = await recordCommandResult({ workspace: 'app', ticket: 'G-1', stateDir: root, cwd: '/work/app' }, { step: 'e2e', jobDir: dir, iteration: 1, startedAt, output: undefined, ...(down ? {} : { comparison }) },
@@ -903,6 +912,93 @@ test('Retry pin after the stop: the stored pin of the comparison\'s target is th
   const replaced = { ...native.job, target_commit: 'c'.repeat(40) };
   await native.jobs.write(replaced);
   await assert.rejects(e2eRetryPin(native.ports, replaced), (error: Error & { code?: string }) => error.code === 'invalid_state');
+});
+
+// An inconclusive comparison's e2e_unavailable request for the user, its Retry's other checks passing (the job's worktree on
+// disk, the iteration's clean review and gate), with the runner's admission (Execution.admission) and the batch member of its Retry.
+async function batchedRetry(options: { testsBound?: boolean } = {}) {
+  const { Execution } = await import('../src/execution.js');
+  const requested = await gateAt({ disposition: 'inconclusive', target_commit: TARGET }, inconclusiveComparison, { requests: true, ...options });
+  const [entry] = Object.values(requested.checkpoint.decision_requests ?? {});
+  const retry = entry!.request.offers.find((offer) => offer.handler === 'retry')!;
+  // The job's worktree on disk and the iteration's clean review and gate: the Retry's other checks pass.
+  const worktree = await mkdtemp(join(root, 'worktree-'));
+  await requested.jobs.write({ ...(await requested.jobs.read('app', 'G-1'))!, worktree });
+  const at = { started_at: '2026-12-15T10:00:00.000Z', ended_at: '2026-12-15T10:00:00.000Z' };
+  await requested.jobs.writeReview('app', 'G-1', 1, { reviewer: 'claude', verdict: 'clean', summary: 'Read.', items: [], accepted_sensitive: [], cost_usd: 0.1, ...at });
+  await requested.jobs.writeGate('app', 'G-1', 1, { reviewer: 'codex', verdict: 'clean', summary: 'Fine.', items: [], accepted_sensitive: [], tokens: { input: 1, cached_input: 0, output: 1 }, ...at });
+  const config = (requested.ports.settings as unknown as { config: { stateDir: string } }).config;
+  const workspace = { name: 'app', testCommand: 'npm test', e2eCommand: 'npm run e2e', readCheckout: worktree, workCheckout: worktree };
+  const admit = new Execution({ ...config, worktreeRoot: join(config.stateDir, 'worktrees'), checkAfterStartMin: 15, checkAfterFixMin: 5 } as never, async () => workspace as never, () => undefined, '', { runner: { workspace: 'app', ticket: 'G-1' } }).admission;
+  const member = { request_id: entry!.request.id, head: null, action: retry.action, payload: null, reason: 'Run it again.', evidence: entry!.request.evidence, attempt: 1, vendor: 'codex' };
+  return { requested, entry: entry!, admit, member };
+}
+
+test('a batched Retry of an opted-in e2e_unavailable request is admitted with its stored pin (MrPart.admitRetry): a pin lost or replaced after freezing refuses the Yes\'s preflight in the Retry\'s words, no checkpoint byte changed; a takeover finds it so (admitReplayed) and refuses it too', async () => {
+  const { E2E_RETRY_PIN_LOST } = await import('../src/execution/e2e-baseline.js');
+  const { preflight, admitReplayed } = await import('../src/execution/workflow-batch-admission.js');
+  const { validateRecovery } = await import('../src/execution/workflow-dispatch-recovery.js');
+  const { requested, entry, admit, member } = await batchedRetry();
+  const checks = async (target: string | null) => {
+    const job = { ...(await requested.jobs.read('app', 'G-1'))!, target_commit: target };
+    await requested.jobs.write(job);
+    const recovery = await validateRecovery(requested.ports, job);
+    const checkpoint = (await requested.store.load())!;
+    return {
+      preflight: await preflight(requested.ports, job, { ...recovery, checkpoint }, [member as never], admit),
+      replayed: await admitReplayed(requested.ports, job, checkpoint, requested.workflow, entry.request, 'retry', null, admit),
+    };
+  };
+  assert.deepEqual(await checks(TARGET), { preflight: undefined, replayed: undefined }, 'the stored pin intact: admitted');
+  const bytes = await readFile(join(requested.dir, 'workflow.checkpoint.json'));
+  for (const target of [null, 'c'.repeat(40)]) {
+    const refused = await checks(target);
+    for (const refusal of [refused.preflight, refused.replayed]) {
+      assert.deepEqual([refusal?.code, refusal?.message], ['invalid_state', E2E_RETRY_PIN_LOST], `target ${target}`);
+    }
+    assert.deepEqual(await readFile(join(requested.dir, 'workflow.checkpoint.json')), bytes, `target ${target}`);
+  }
+});
+
+test('a batched Retry the workflow\'s own Retry route carries is admitted by that route\'s proof too: the passing tests child\'s bound result gone after freezing refuses the Yes\'s preflight as WorkflowRecovery.command refuses it (workflow_recovery_invalid), no checkpoint byte changed and the job left at its decision; a committed Yes the takeover finds so stays unconsumed with its receipt; the result back, the takeover consumes it once', async () => {
+  const { preflight } = await import('../src/execution/workflow-batch-admission.js');
+  const { replayConfirmed } = await import('../src/execution/workflow-confirmation.js');
+  const { RECOVERY_INVALID, RECOVERY_INVALID_MESSAGE, validateRecovery } = await import('../src/execution/workflow-dispatch-recovery.js');
+  const { batchId } = await import('../src/workflow-decision-records.js');
+  const { requested, entry, admit, member } = await batchedRetry({ testsBound: true });
+  const frozen = (await requested.store.load())!;
+  const testsAttempt = frozen.joins![requested.group]!.childAttempts.tests!;
+  const ref = frozen.attempts[testsAttempt]!.resultRef!;
+  assert.equal(ref.step, 'tests', 'the tests child carries its own bound result');
+  const job = (await requested.jobs.read('app', 'G-1'))!;
+  const preflighted = async () => preflight(requested.ports, job, { ...(await validateRecovery(requested.ports, job)), checkpoint: (await requested.store.load())! }, [member as never], admit);
+  assert.equal(await preflighted(), undefined, 'every bound result there at the freeze: admitted');
+  const fields = { workspace: 'app', ticket: 'G-1', created_at: job.created_at, snapshot_digest: frozen.snapshot_digest, kind: 'urgent' as const, manual: false, members: [member] };
+  const batch = { schema_version: 1 as const, id: batchId(fields as never), ...fields, frozen_at: '2026-12-15T10:10:00.000Z', receipt: null };
+  await requested.store.stageDecisionBatch(batch as never);
+  // The tests child's result removed after the freeze: the Yes is refused before its receipt, nothing written, the job not stopped.
+  const result = await readFile(join(requested.dir, ref.path));
+  await rm(join(requested.dir, ref.path));
+  const bytes = await readFile(join(requested.dir, 'workflow.checkpoint.json'));
+  const refusal = await preflighted();
+  assert.deepEqual([refusal?.code, refusal?.message], [RECOVERY_INVALID, RECOVERY_INVALID_MESSAGE]);
+  assert.deepEqual(await readFile(join(requested.dir, 'workflow.checkpoint.json')), bytes);
+  const stopped = (await requested.jobs.read('app', 'G-1'))!;
+  assert.deepEqual([stopped.state, stopped.error?.code], [job.state, job.error?.code]);
+  // A Yes committed before a cut: the takeover admits its Retry again and leaves it unconsumed, its receipt kept.
+  await requested.store.answerDecisionBatch(batch.id, 'yes', '2026-12-15T10:11:00.000Z');
+  const committed = (await requested.store.load())!;
+  const state = (checkpoint: typeof committed) => ({ receipt: checkpoint.decision_batches?.[batch.id]?.receipt?.answer, consumed: checkpoint.decision_requests?.[entry.request.id]?.consumed, resolutions: checkpoint.decision_requests?.[entry.request.id]?.resolutions.length });
+  assert.deepEqual(state(committed), { receipt: 'yes', consumed: null, resolutions: 1 });
+  assert.equal(await replayConfirmed(requested.ports, job, committed, admit), false);
+  const left = (await requested.store.load())!;
+  assert.deepEqual([state(left), left.position, left.counters, left.continuations ?? {}], [state(committed), committed.position, committed.counters, committed.continuations ?? {}]);
+  // The result back: the takeover consumes it, once.
+  await writeFile(join(requested.dir, ref.path), result);
+  assert.equal(await replayConfirmed(requested.ports, job, (await requested.store.load())!, admit), true);
+  const consumed = (await requested.store.load())!;
+  assert.equal(state(consumed).consumed, consumed.decision_requests?.[entry.request.id]?.head);
+  assert.equal(await replayConfirmed(requested.ports, job, consumed, admit), false);
 });
 
 // A pin read back as the stagedProofHolds check reads it (storedPin's place).

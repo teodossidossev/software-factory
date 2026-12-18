@@ -623,6 +623,8 @@ export class FakeActions {
       mergeMergeRequest: record('mergeMergeRequest'), mergeRequestStatus: record('mergeRequestStatus'), pause: record('pause'), resumePaused: record('resumePaused'),
       restart: record('restart'), handover: record('handover'), takeback: record('takeback'), handedDone: record('handedDone'), markMerged: record('markMerged'),
       resetMr: record('resetMr'),
+      // A decision batch's answer: recorded, its receipt as the Execution's at a fixed time.
+      confirmDecisionBatch: record('confirmDecisionBatch', async (_workspace: string, _ticket: string, batch: string, answer: 'yes' | 'no') => ({ batch_id: batch, answer, answered_at: '2026-12-15T10:00:00.000Z' })),
       say: record('say', (workspace: string, ticket: string) => this.#say(workspace, ticket)),
       saveMr: record('saveMr', (workspace: string, ticket: string, input: { title: string; body: string; branch?: string; base?: string }) => this.#saveMr(workspace, ticket, input)),
       // Read on every payload: not recorded.

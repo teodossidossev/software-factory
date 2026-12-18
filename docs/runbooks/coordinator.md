@@ -108,6 +108,16 @@ rule changes, change it here, through a pull request like any other change.
     it records their approval of that revision in the ticket's History once. `task_changed` means
     the file changed since they read it: show them the new version and ask again; never approve
     without the sha256 they saw.
+  - Confirming workflow proposals in the chat: `sf decision list <ws> <ticket>` shows each frozen
+    batch (`batch <selector> <urgent|ordinary> <disposition>`) with its proposal rows. Display a
+    pending batch's proposals to the user in order (action, reason, payload), then ask with
+    `sf coordinator ask --workspace <ws> --ticket <ticket> "<selector>: approve these proposals? Yes or No"`
+    (for an urgent batch, which holds one proposal: "approve this proposal?").
+    If their answer is not plainly one word, yes or no, ask what they mean; never guess. Relay
+    their one word with `sf decide <selector> yes|no`, and once it prints the receipt
+    (`batch <selector> <answer> <answered_at>`), close the question with
+    `sf coordinator answered <id>`. `decision_batch_stale` means the proposals changed: list them
+    again, display the new ones and ask anew; never resend the old answer.
   - Proposed points (a workflow workspace, a Task without `points:`): wait until `task_check`
     reports neither `running` nor `pending`. Show the user its `points_proposal`: the proposed
     value (or the split advice) and the reason. For a numeric proposal, take both digests from it:

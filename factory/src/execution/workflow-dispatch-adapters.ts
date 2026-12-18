@@ -30,6 +30,7 @@ import { type DeliveryResult, type ReviewResult } from '../review-results.js';
 import { canonicalStop } from '../stops.js';
 import type { TestsRecord } from '../test-command.js';
 import { type AcceptRecord, type AttemptRecord, type BoundResultRef, CHECKPOINT_FILE, type ContinuationAction, type ContinuationRecord, type WorkflowCheckpointV1 } from '../workflow-checkpoint-schema.js';
+import { confirmedMemberKey, pendingRequests } from '../workflow-decision-records.js';
 import { existsSync } from 'node:fs';
 import { type CommandKind, evaluateCommand, evaluateSequential, isCommandEdge, type Transition, type WorkflowContext, type WorkflowDecision, type WorkflowResult } from '../workflow-evaluator.js';
 import { jobEngine, runEngine } from './workflow-dispatch.js';
@@ -346,7 +347,7 @@ export function originalStop(job: Job, checkpoint: WorkflowCheckpointV1): { code
   if (job.error.code === 'decision_requested') {
     // The request the job holds for: the unanswered one, else one consumed whose continuation has not run.
     const open = Object.values(checkpoint.decision_requests ?? {}).filter((entry) => !entry.continued);
-    const held = open.find((entry) => entry.consumed === null) ?? open[0];
+    const held = pendingRequests(checkpoint.decision_requests)[0] ?? open.find((entry) => entry.consumed !== null);
     return held === undefined ? undefined : { code: held.request.stop_code, message: job.error.message };
   }
   return { code: job.error.code === FLOOR_UNMET ? FLOOR_UNMET : canonicalStop(job.error.code, job.error.message, new Date()), message: job.error.message };
@@ -683,7 +684,7 @@ const commandOfAction = (action: string): string => (action === 'skip' ? 'accept
 export async function openContinuation(ports: WorkflowPorts, job: Job, checkpoint: WorkflowCheckpointV1, kind: string, stop: { code: string } | undefined, requestId: string | undefined): Promise<string | undefined> {
   const store = await checkpointStore(ports, job);
   for (const [key, record] of Object.entries(checkpoint.continuations ?? {})) {
-    if (record.continued_at !== null || record.route !== 'workflow') {
+    if (record.continued_at !== null || record.route !== 'workflow' || (record.intent === undefined && confirmedMemberKey(checkpoint, key))) { // a confirmed batch member's is its replay's
       continue;
     }
     if (!checkpoint.decisions.applied.includes(key)) {
@@ -738,7 +739,8 @@ export async function pickUpContinuations(ports: WorkflowPorts, job: Job, checkp
   const store = await checkpointStore(ports, job);
   const dir = ports.store.jobs.dir(job.workspace, job.ticket);
   for (const [key, record] of Object.entries(checkpoint.continuations ?? {})) {
-    if (record.continued_at !== null || record.route !== 'workflow' || (journaledOnly && record.intent === undefined)) {
+    // A confirmed batch member's applied in place (no journal) is left to the batch's replay (confirmedMemberKey), which applies it once.
+    if (record.continued_at !== null || record.route !== 'workflow' || (record.intent === undefined && (journaledOnly || confirmedMemberKey(checkpoint, key)))) {
       continue;
     }
     const request = record.input?.request_id;

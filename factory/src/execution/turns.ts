@@ -11,7 +11,8 @@ import { FactoryError } from '../errors.js';
 import { checkStagedState, type FixStage, hasStagedFix, sameTaskBase, stagedFix, withoutPointerSuffixes } from '../fix-history.js';
 import { runGit } from '../git.js';
 import { worktreeTree } from '../guard.js';
-import { attachWorktree, checkBranchFree, isAncestor } from '../handoff.js';
+import { attachWorktree, branchFree, checkBranchFree, isAncestor } from '../handoff.js';
+import { batchStale } from '../workflow-decision-records.js';
 import { iterationTime } from '../iteration-time.js';
 import { jobUserMessages } from '../job-stream.js';
 import { claudeReviews, type FileChange, type Handover, type Job, type JobState, now, type PauseStep, statesWith } from '../jobs.js';
@@ -60,6 +61,13 @@ const LIMIT_STOPS: readonly string[] = ['iteration_limit', 'gate_rounds', 'gate_
 // those it raised and reopened), iteration the one an Accept takes.
 export function iterationLimitMessage(stalled: number, max: number, round: RoundProgress, iteration: number): string {
   return `${stalled} of the job's review rounds made no progress (SF_MAX_ITERATIONS is ${max}): each left no fewer open blocker and major findings than the fewest before, or reopened a fixed or left one. Open blocker or major findings: ${round.open} (${round.raised} raised by the last review, ${round.reopened} of them reopened; ${round.open - round.raised} carried from earlier rounds). The user decides how to go on: sf accept takes iteration ${iteration} as it is (the open findings go unapplied and are listed on the Merge request screen), sf say goes on: the count starts again, and the held-back findings go with the message.`;
+}
+
+// The round again needs the job's worktree on disk (goOn, and its admission).
+async function worktreeOnDisk(job: Job): Promise<void> {
+  if (job.worktree === null || !(await exists(job.worktree))) {
+    throw new FactoryError('worktree_missing', `The worktree of ${job.workspace}/${job.ticket} is missing; sf reset the ticket and start again.`);
+  }
 }
 
 // What TurnsPart calls of the other parts, by just those methods.
@@ -373,15 +381,42 @@ export class TurnsPart {
       await this.fix(job, fixContent(`The user settled the stop (${job.error?.code}): ${decided} to fix.`, fix.items, 'the user'), { ledger: fix.ledger, fromStop: true, byUser: true }, { by: { command: 'settle', actor: 'user' } });
       return 'working';
     }
-    if (job.worktree === null || !(await exists(job.worktree))) {
-      throw new FactoryError('worktree_missing', `The worktree of ${workspaceName}/${ticket} is missing; sf reset the ticket and start again.`);
-    }
+    await worktreeOnDisk(job);
     await journaledReset(this.#store.jobs, job, 'gate');
     if (choice === 'rerun_review') await journaledReset(this.#store.jobs, job, 'review');
     await planLaunch(job, 'review', iteration, null);
     // from: needs_human (checkSettle)
     await this.#peers.reviews.startReview(await this.#store.transition(job, 'awaiting_review', 'go_on'));
     return (await this.#store.job(workspaceName, ticket)).state;
+  }
+
+  // goOn's own checks with no effect, on the ledger it would go on with (a batched Yes's preflight, its
+  // projection: src/execution/workflow-batch-admission.ts): the user's Fix as fix() takes it from the
+  // stop (a saved Fix's state, the workspace, the user's checkout free of the branch with Git only read,
+  // and for a fresh fix round the Task's images), else the round again in the worktree on disk. A
+  // refusal is the native one's error; a detached worktree the Fix would switch back to its branch
+  // first proves nothing without that switch (decision_batch_stale).
+  async admitGoOn(job: Job, ledger: LedgerEntry[]): Promise<void> {
+    return userFixItems(ledger, job.iteration).items.length === 0 ? worktreeOnDisk(job) : this.admitFix(job);
+  }
+
+  // fix()'s own checks with no effect for a Fix from the stop over the limits (the user's Fix of
+  // goOn; a batched Yes's triage selection, src/execution/workflow-batch-admission.ts): admitGoOn's above.
+  // step: the Fix step a triage selection routes to, its attempt not begun yet: fresh as its launch will
+  // resolve it (WorkflowSteps.freshAt); none: the running Fix attempt's override, as fix() reads it.
+  async admitFix(job: Job, step?: string): Promise<void> {
+    if ((await stagedFix(this.#store.jobs, job)) !== undefined) {
+      checkNotInCheckout(job);
+      checkStagedState(job);
+    }
+    const workspace = await this.#settings.resolve(job.workspace);
+    if (!(await this.#locks.gitLocked(job.workspace, () => branchFree(workspace.workCheckout, job.worktree, job.branch, job.ticket)))) {
+      throw batchStale();
+    }
+    const fresh = step === undefined ? (await this.#settings.steps?.override(job, 'fix'))?.fresh : await this.#settings.steps?.freshAt?.(job, step);
+    if (fresh ?? job.fix_session === 'fresh') {
+      await resolveTaskImages(workspace.workCheckout, job.ticket, await readTask(workspace, job.ticket));
+    }
   }
 
   // After Clean the branch holds the one commit: a further fix or message works on in the worktree,

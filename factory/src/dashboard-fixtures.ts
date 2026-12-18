@@ -130,7 +130,7 @@ export const WEB_PAGES: Readonly<Record<string, readonly string[]>> = {
   'ticket-page.ts': [`#${WS}/SF-4/ticket`], 'planner.ts': [`#${WS}/SF-4/ticket`],
   'composer.ts': [J, S5, ...MR_PAGES], 'last-review.ts': [J], 'stop-words.ts': [J, S5, '#board', ...HELD_PAGES, SKILL_HOLD_PAGE],
   'review-results.ts': [J, `${J}/mr`], 'job-page.ts': [J, S5, S6, `${J}/changes`, ...MR_PAGES], 'job-screens.ts': [J, S5, `${J}/changes`, ...MR_PAGES, ...HELD_PAGES, ...PREVIEW_PAGES],
-  'job-rounds.ts': [J, S6, `${J}/mr`, `${J}/changes`], 'job-delivery.ts': [...MR_PAGES, ...PREVIEW_PAGES], 'routing.ts': SHARED,
+  'job-rounds.ts': [J, S6, `${J}/mr`, `${J}/changes`], 'workflow-confirmation.ts': [S5], 'job-delivery.ts': [...MR_PAGES, ...PREVIEW_PAGES], 'routing.ts': SHARED,
   // The commit a push approves: beside the ready job's pushes on its Merge request screen, and in its confirmation.
   'push-approval.ts': [J, `${J}/mr`],
 };
@@ -398,9 +398,22 @@ function detail(row: JobRow): JobDetail {
     mr_title: ready || previewed ? MR_TITLE : landing ? LANDING_TITLE : null, confirm_actions: [],
     ledger: stopped ? STOP_LEDGER : [], settle_ids: [], stop_findings: stopped ? STOP_FINDINGS : null, explanation: null, last_review: ready ? LAST_REVIEW : null,
     ...(ready ? { review_results: RESULTS } : {}), ...(e2e ? { steps_facts: E2E_FACTS } : {}), delivery: landing ? LANDING_DELIVERY : MANUAL_DELIVERY,
-    ...(previewed ? { ready_to_test: PREVIEW_READY, preview: PREVIEWS[row.ticket]! } : {}),
+    ...(previewed ? { ready_to_test: PREVIEW_READY, preview: PREVIEWS[row.ticket]! } : {}), workflow_confirmation: stopped ? STOP_CONFIRMATION : null,
   };
 }
+
+// The stopped job's workflow proposals: one pending ordinary batch of two, above its composer.
+const BATCH_ID = 'b'.repeat(64);
+const STOP_CONFIRMATION: WorkflowConfirmationView = {
+  batches: [{
+    selector: `${WS}/SF-5@${BATCH_ID}`, kind: 'ordinary', disposition: 'pending', receipt: null,
+    proposals: [
+      { request_id: '1'.repeat(64), head: null, action: 'settle_findings', handler: 'settle_findings', reason: 'R2 is a verified major: the Implementer must fix it.', payload: [{ id: 'R2', choice: 'must_fix' }] },
+      { request_id: '2'.repeat(64), head: null, action: 'skip', handler: 'skip', reason: 'The suggestions are style only.', payload: null },
+    ],
+  }],
+  manual_follow_up: [],
+};
 
 const STREAM: StreamEntry[] = [
   { k: '0', ts: at('09:01'), it: 0, who: 'factory', t: 'prompt', kind: 'implement', text: 'Implement SF-1.', first: 'Implement SF-1.', task_changed: false },

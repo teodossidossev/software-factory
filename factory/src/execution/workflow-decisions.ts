@@ -56,15 +56,14 @@ import { type HeldLock, tryLock, withLock } from '../pid-lock.js';
 import { BUILTIN_UNAVAILABLE, checkNoPendingDecision, DECISION_REQUESTED } from '../stops.js';
 import { acceptWaivedIds, gateItemId } from '../workflow-arbiter.js';
 import { readBoundResult } from '../review-result-store.js';
-import { CHECKPOINT_FILE, type ContinuationAction, type ContinuationRecord, type WorkflowCheckpointV1 } from '../workflow-checkpoint-schema.js';
-import { positionOf } from '../workflow-checkpoint.js';
+import { CHECKPOINT_FILE, type ContinuationRecord, type WorkflowCheckpointV1 } from '../workflow-checkpoint-schema.js';
 import { budgetOf } from '../workflow-checkpoint-budget.js';
-import { checkPayload, type DecisionCategory, type DecisionPayload, decisionBinding, type Offer, offersFor, type SettleItem } from '../workflow-decision-policy.js';
+import { type DecisionCategory, decisionBinding, offersFor } from '../workflow-decision-policy.js';
 import {
-  type DecisionCause, type DecisionEvidence, type DecisionOrigin, type DecisionRequestEntry, evidenceIntact, isUnsettled, REVIEW_CAP_CODES, requestId, type WorkflowDecisionRequestV1,
+  type DecisionCause, type DecisionEvidence, type DecisionOrigin, type DecisionRequestEntry, evidenceIntact, followUpHolds, isPending, REVIEW_CAP_CODES, requestId, type WorkflowDecisionRequestV1,
   type WorkflowDecisionResolution,
 } from '../workflow-decision-records.js';
-import { evaluateCommand, type StopReason, type WorkflowDecision } from '../workflow-evaluator.js';
+import type { StopReason, WorkflowDecision } from '../workflow-evaluator.js';
 import { canonicalSha256 } from '../workflow-snapshot.js';
 import type { EffectiveWorkflow } from '../workflow.js';
 import { readOwnEvidence } from '../decision-settings.js';
@@ -77,12 +76,13 @@ import { evidenceBytes } from '../result-evidence.js';
 import type { ReviewResult } from '../review-results.js';
 import { e2eAttemptOf } from '../workflow-e2e-baseline.js';
 import { retryOffered } from './e2e-baseline.js';
-import { checkpointStore, contextOf, RECOVERY_INVALID, validateRecovery, type WorkflowPorts } from './workflow-dispatch-recovery.js';
-import { continueWith, goingOn } from './workflow-decision-continue.js';
+import { checkpointStore, RECOVERY_INVALID, validateRecovery, type WorkflowPorts } from './workflow-dispatch-recovery.js';
+import { carrySiblings, continueWith, planSiblings } from './workflow-decision-continue.js';
 import { journalOf } from './continuation-journal.js';
 import { HOOK_FAILED, HOOK_FAILED_MESSAGE } from '../workflow-hook-checkpoint.js';
 import { hookReceiptProved, isHookRequest, refuseAtHookStop, replayHookAbort, restartExempt } from './workflow-hook-holds.js';
 import { requestProved, settleTriageAnswer, TRIAGE_HANDLERS, type TriageContinuations } from './workflow-last-review-triage.js';
+import { checkAnswer, checkContinuation, offerFollowUp, protectedStop, unapplied } from './workflow-confirmation.js';
 
 // The stop's code is shared with the classic side (src/stops.ts).
 export { DECISION_REQUESTED };
@@ -106,27 +106,11 @@ const classicAdmits = (request: WorkflowDecisionRequestV1, handler: string): boo
 // The stop reasons the evaluator counts, the only ones staged.
 const COUNTED_CAPS: readonly string[] = ['edge_cap', 'iteration_cap', 'cost_cap'];
 
-const unknownAction = (): FactoryError => new FactoryError('decision_action_unknown', 'The request does not offer this action.');
 const refused = (message: string): FactoryError => new FactoryError('invalid_state', message);
 
-// The authority Execution.resolveDecision requires: issued to sf serve's local CLI socket handler
-// alone (src/ipc-handlers.ts); any other caller (MCP, the dashboard) holds none.
-export type DecisionAuthority = { readonly kind: 'local_cli' };
-const AUTHORITIES = new WeakSet<object>();
-
-// A new authority for sf decision resolve, recognized by checkDecisionAuthority alone.
-export function issueDecisionAuthority(): DecisionAuthority {
-  const authority: DecisionAuthority = Object.freeze({ kind: 'local_cli' });
-  AUTHORITIES.add(authority);
-  return authority;
-}
-
-// decision_authority_required unless authority is one issueDecisionAuthority issued.
-export function checkDecisionAuthority(authority: unknown): void {
-  if (typeof authority !== 'object' || authority === null || !AUTHORITIES.has(authority)) {
-    throw new FactoryError('decision_authority_required', 'Only the user resolves a decision request, with sf decision resolve.');
-  }
-}
+// The user's authority, an answer's own checks and the decision batches live in
+// src/execution/workflow-confirmation.ts; re-exported here for their importers.
+export { checkAnswer, checkContinuation, checkDecisionAuthority, type DecisionAuthority, issueDecisionAuthority } from './workflow-confirmation.js';
 
 // The cap request of an evaluator-counted stop: the frozen limit and the counter or usage that
 // reached it, with Stop the only handler it allows; undefined for any other stop (classifyNative's) and for a
@@ -260,6 +244,8 @@ function proofSpec(cause: DecisionCause): { steps: readonly string[]; status?: s
         : cause.code === 'execution_error' ? { steps: ['implementer'], status: 'fail' } : { steps: [] };
     case 'last_review_comments':
       // Proved by its own chain (workflow-last-review-triage.ts's requestProved), never by the cursor's results.
+      return undefined;
+    case 'follow_up':
       return undefined;
   }
 }
@@ -411,7 +397,8 @@ export async function requestHold(ports: WorkflowPorts, job: Job, error: Classic
 
 // The current run's unfinished requests (not yet continued: staged holds among them), in the order
 // they were staged; none on a classic run, a finished job (its run ended: nothing is resolved there but
-// receipts and history) or a job without a checkpoint. A run claimed on the workflow engine and pinned
+// receipts and history) or a job without a checkpoint; never a follow-up a later correction retired
+// (unanswerable: offerFollowUp offers its successor). A run claimed on the workflow engine and pinned
 // since keeps only its consumed answers whose journaled continuation is not finalized (its pin cut
 // off): their records are archival otherwise. A checkpoint that fails its checks is the error it fails with.
 export async function unfinishedDecisions(ports: WorkflowPorts, job: Job): Promise<DecisionRequestEntry[]> {
@@ -426,7 +413,9 @@ export async function unfinishedDecisions(ports: WorkflowPorts, job: Job): Promi
   // else the job back at its original stop. That handler is no mutation to refuse.
   const carried = (entry: DecisionRequestEntry): boolean => record(entry)?.route === 'classic' && (record(entry)!.intent !== undefined
     ? journalOf(job)?.key === `decision:${entry.consumed}` || carryingDecisions.has(`decision:${entry.consumed}`) : job.error?.code !== DECISION_REQUESTED);
-  return checkpoint === undefined ? [] : Object.values(checkpoint.decision_requests ?? {}).filter((entry) => !entry.continued && !carried(entry) && (!pinned || record(entry)?.intent !== undefined));
+  // A follow-up a later correction of its dispute retired (isPending) is answered by nobody: not unfinished.
+  const retired = (entry: DecisionRequestEntry): boolean => entry.consumed === null && !isPending(entry, checkpoint?.decision_requests);
+  return checkpoint === undefined ? [] : Object.values(checkpoint.decision_requests ?? {}).filter((entry) => !entry.continued && !carried(entry) && !retired(entry) && (!pinned || record(entry)?.intent !== undefined));
 }
 
 // A job stopped on its recovery data (workflow_recovery_invalid, stopRecovery's; a decision's hold it
@@ -482,7 +471,9 @@ export async function listDecisions(ports: WorkflowPorts, job: Job): Promise<Pen
   return Promise.all((await unfinishedDecisions(ports, job)).map(async (entry) => {
     const review = entry.request.cause.kind === 'last_review_comments' ? await requestProved(ports, job, entry.request) : undefined;
     return {
-      id: entry.request.id, category: entry.request.category, head: entry.head, offers: entry.request.offers.map((offer) => ({ action: offer.action, payload: offer.payload })),
+      id: entry.request.id, category: entry.request.category, head: entry.head,
+      // The gated offers (a classic route its native handler refuses at the saved stop: checkAnswer's) left out.
+      offers: entry.request.offers.filter((offer) => !classicRefuses(entry.request, offer.handler)).map((offer) => ({ action: offer.action, payload: offer.payload })),
       ...(review !== undefined ? { comments: review.comments.map(({ id, text, path, line }) => ({ id, text, path, line })) } : {}),
     };
   }));
@@ -504,11 +495,16 @@ export interface DecisionAnswer {
 // out (WorkflowSide.classicContinued).
 export interface Resolved {
   result: { request_id: string; resolution_id: string; state: Job['state'] };
-  classic?: { key: string; kind: 'accept' | 'simplify' | 'retry' };
+  // requestId: the sibling request whose answer this is, when not the answered one (carrySiblings);
+  // arbiter: that answer's resolution is the arbiter's (its route the workflow's edge, never pinned).
+  classic?: { key: string; kind: 'accept' | 'simplify' | 'retry'; requestId?: string; arbiter?: boolean };
 }
 
 // The stop code a request replaces, by its cause.
-export const causeCode = (cause: DecisionCause): string => (cause.kind === 'simplify' ? 'simplify_offered' : cause.kind === 'last_review_comments' ? cause.kind : cause.code);
+export const causeCode = (cause: DecisionCause): string => (cause.kind === 'simplify' ? 'simplify_offered' : cause.kind === 'last_review_comments' ? cause.kind
+  : cause.kind === 'follow_up' ? FOLLOW_UP_CODE : cause.code);
+// The stop code a follow-up request's going on restores before it is published.
+export const FOLLOW_UP_CODE = 'decision_follow_up';
 
 // The ports a resolution's continuation uses beside the workflow's, under the lock: the classic going
 // on (TurnsPart.goOn: the user's Fix items, else the round again) and the publication of a declared
@@ -548,27 +544,8 @@ async function suggestionsDigest(ports: WorkflowPorts, job: Job): Promise<string
 
 // The handler a request binds to a local action.
 const handlerOf = (request: WorkflowDecisionRequestV1, action: string): string | undefined => request.offers.find((offer) => offer.action === action)?.handler;
-
-// An answer checked against the checkpoint's requests before anything is written: the request
-// (decision_request_unknown, also for a pinned run's archival records), an offered action that is
-// not a classic route its native handler refuses (decision_action_unknown) and its payload as kept
-// (decision_payload_invalid).
-export function checkAnswer(checkpoint: WorkflowCheckpointV1 | undefined, answer: Pick<DecisionAnswer, 'request' | 'action' | 'payload'>): { entry: DecisionRequestEntry; offer: Offer; payload: DecisionPayload } {
-  const requests = checkpoint === undefined || checkpoint.superseded !== undefined ? {} : checkpoint.decision_requests ?? {};
-  const entry = Object.hasOwn(requests, answer.request) ? requests[answer.request]! : undefined;
-  if (entry === undefined) {
-    throw new FactoryError('decision_request_unknown', 'No such decision request.');
-  }
-  const offer = entry.request.offers.find((candidate) => candidate.action === answer.action);
-  if (offer === undefined || (CLASSIC_ROUTE_HANDLERS.includes(offer.handler) && !classicAdmits(entry.request, offer.handler))) {
-    throw unknownAction();
-  }
-  const checked = checkPayload(offer.payload, answer.payload);
-  if (!checked.ok) {
-    throw new FactoryError('decision_payload_invalid', checked.reason);
-  }
-  return { entry, offer, payload: checked.payload };
-}
+// Whether a classic-route offer's native handler admits the request's saved stop (checkAnswer's).
+export const classicRefuses = (request: WorkflowDecisionRequestV1, handler: string): boolean => CLASSIC_ROUTE_HANDLERS.includes(handler) && !classicAdmits(request, handler);
 
 // The user's answer resolved in the job's runner (the file's header). Only under the operation lock.
 export async function resolveDecision(ports: WorkflowPorts, continuations: DecisionContinuations, given: Job, answer: DecisionAnswer, arbiter?: ArbiterGrant): Promise<Resolved> {
@@ -584,8 +561,11 @@ export async function resolveDecision(ports: WorkflowPorts, continuations: Decis
   await arbiter?.recheck(job, entry);
   const answerInput = { requestId: answer.request, priorHead: answer.head, action: answer.action, payload: answer.payload, actor: answer.actor, at: now(), reason: answer.reason };
   if (entry.continued) {
-    // Carried out already: a receipt, or a correction kept as history only.
+    // Carried out already: a receipt, or a correction kept as history only. An applied dispute's
+    // correction is offered its follow-up (src/execution/workflow-confirmation.ts's offerFollowUp),
+    // again on an exact retry: a runner that ended after the correction was recorded left it unoffered.
     const { resolution } = await store.resolveDecisionRequest(answerInput);
+    await offerFollowUp(ports, job, entry, resolution);
     return { result: { request_id: answer.request, resolution_id: resolution.id, state: job.state } };
   }
   if (entry.consumed === null && (job.state !== 'needs_human' || (job.error?.code !== DECISION_REQUESTED && !(job.error?.code === HOOK_FAILED && isHookRequest(entry.request))))) {
@@ -606,66 +586,68 @@ export async function resolveDecision(ports: WorkflowPorts, continuations: Decis
     }
     const { resolution } = await store.resolveDecisionRequest(answerInput);
     const result = { request_id: answer.request, resolution_id: resolution.id, state: job.state };
-    return again ? continueWith(ports, continuations, job, store, entry.request, consumed, result) : { result };
+    if (!again) {
+      return { result };
+    }
+    const carried = await continueWith(ports, continuations, job, store, entry.request, consumed, result);
+    // The user's own repeat runs by the user's route (its native command pinned), whoever's answer was
+    // consumed; the arbiter's route stays the arbiter's own repeat's and the pickup's.
+    if (answer.actor !== 'user' || carried.classic === undefined) {
+      return carried;
+    }
+    const { arbiter: _arbiter, ...classic } = carried.classic;
+    return { ...carried, classic };
   }
   // Every check of the continuation runs before anything is recorded: a refused answer leaves the
   // request open and the job at its decision stop.
   await recheck(ports, job, snapshot.digest, workflow, entry.request, answer.action);
-  await checkContinuation(ports, job, offer.handler, payload);
+  // A head whose settlement a cut left applied in place (carrySiblings): the same action and payload
+  // given again finish it as that head (nothing recorded), checked only on what it has not applied;
+  // any other answer is refused, as the ledger would keep a settlement no answer stands for.
+  const head = entry.resolutions.find((each) => each.id === entry.head);
+  const left = head === undefined ? payload : unapplied(await readLedger(ports, job), head);
+  const applied = head !== undefined && canonicalSha256(left) !== canonicalSha256(head.payload) ? head : undefined;
+  if (applied !== undefined && (answer.action !== applied.action || canonicalSha256(payload) !== canonicalSha256(applied.payload))) {
+    throw refused('This request\'s answer is already applied in the ledger by a carry-out that was cut off: give the same answer again to finish it.');
+  }
+  await checkContinuation(ports, job, offer.handler, applied === undefined ? payload : left);
   // The last review's triage: its settlement (the route the evaluator takes, the Fix's size, a dismissal the user's) checked before anything is recorded.
   const triage = TRIAGE_HANDLERS.includes(offer.handler) ? await settleTriageAnswer(ports, job, workflow, checkpoint, entry.request, offer.handler, payload, answer.actor, budgetOf(snapshot)) : undefined;
+  // Its sibling requests' answers (src/execution/workflow-decision-continue.ts's header), checked too.
+  const plan = await planSiblings(ports, job, snapshot.digest, workflow, checkpoint, entry, offer.handler, applied === undefined ? payload : left);
+  // Past the frozen budget, nothing of the answer recorded: the budget stop is published instead.
   await refuseWorkPastBudget(ports, job, snapshot, checkpoint, offer.handler);
-  const { resolution } = await store.resolveDecisionRequest(answerInput, arbiter?.alongside);
+  const { resolution } = applied !== undefined ? { resolution: applied } : await store.resolveDecisionRequest(answerInput, arbiter?.alongside);
   const result = { request_id: answer.request, resolution_id: resolution.id, state: job.state };
   const current = (await store.load())!.decision_requests![answer.request]!;
-  if (current.head !== resolution.id) {
-    // A receipt of an answer that is no longer the head: nothing to carry out.
+  if (current.head !== resolution.id || plan.hold) {
+    // A receipt of an answer that is no longer the head, or an answer recorded alone while a sibling is unanswered: nothing to carry out.
     return { result };
   }
-  // Consumed under the resolution's ID (inert on a replay), in the same replacement as a declared
-  // settle's or rerun's decision staged as decision:<resolution ID>, or a classic-route or stop
-  // continuation kept under that key; carried out below.
-  if (triage !== undefined) {
-    // The triage's step completed, its facts and decision staged (a selection's cleared results too), with the consumption, in one write; carried out by continueTriage.
-    const original_stop = { code: entry.request.stop_code, message: entry.request.stop_message ?? decisionMessage(job) };
-    await store.consumeDecisionResolution(answer.request, resolution.id, triage.decision, { action: offer.handler as ContinuationAction, original_stop, continued_at: null, route: 'workflow', decision: triage.decision, destination_attempt: null }, triage);
-    return continueWith(ports, continuations, job, store, entry.request, resolution, result);
-  }
-  const going = goingOn(offer.handler);
-  const evaluated = going === undefined ? undefined : evaluateCommand(workflow, positionOf(checkpoint), going, contextOf(checkpoint, Date.now(), budgetOf(snapshot)));
-  // Every consumed answer keeps its continuation, with the stop it answers as natively published: stop
-  // (Core's Abort), a classic-route action (its native command, pinned), a settlement or rerun the
-  // workflow takes (its decision staged under the same key) or goes on classic (pinned).
-  const decided = evaluated?.kind === 'decision' ? evaluated.decision : undefined;
-  const original_stop = { code: entry.request.stop_code, message: entry.request.stop_message ?? decisionMessage(job) };
-  // Its journal (src/execution/continuation-journal.ts) persisted with the consumption, before it is applied.
-  const kept = { action: offer.handler as ContinuationAction, original_stop, continued_at: null, intent: { iteration: job.iteration, effects: [] } };
-  const record: ContinuationRecord = offer.handler === 'stop' ? { ...kept, route: 'stop' }
-    : decided !== undefined ? { ...kept, route: 'workflow', decision: decided, destination_attempt: null } : { ...kept, route: 'classic' };
-  await store.consumeDecisionResolution(answer.request, resolution.id, decided, record);
-  return continueWith(ports, continuations, job, store, entry.request, resolution, result);
+  return carrySiblings(ports, continuations, job, store, workflow, plan, { entry: current, resolution, handler: offer.handler, ...(triage === undefined ? {} : { triage }) }, result);
 }
 
-// The continuation's own checks: a settlement's entries still unsettled.
-async function checkContinuation(ports: WorkflowPorts, job: Job, handler: string, payload: unknown): Promise<void> {
-  if (handler === 'settle_findings' && Array.isArray(payload)) {
-    const ledger = await readLedger(ports, job);
-    const stale = (payload as SettleItem[]).find((item) => !ledger.some((entry) => entry.id === item.id && isUnsettled(entry)));
-    if (stale !== undefined) {
-      throw refused(`${stale.id} is no longer unsettled.`);
-    }
-  }
-}
+// An answer's consumption (consumeAnswer, consumeTriage) lives in src/execution/workflow-decision-continue.ts; re-exported for its importers.
+export { consumeAnswer, consumeTriage, type InPlace } from './workflow-decision-continue.js';
 
 // The request still holds: of this run and snapshot, its binding still binds its category with the
 // action's handler, its evidence reads back with its recorded bytes, an Accept's waived IDs are
-// exactly those the stop's classic Accept waives now (acceptWaivedIds), and a Skip's or Simplify's
-// saved suggestions are those bound.
-async function recheck(ports: WorkflowPorts, job: Job, digest: string, workflow: EffectiveWorkflow, request: WorkflowDecisionRequestV1, action: string): Promise<void> {
+// exactly those the stop's classic Accept waives now (acceptWaivedIds), a Skip's or Simplify's
+// saved suggestions are those bound, and a follow-up's correction is still the latest answer of its
+// applied dispute (followUpHolds), at a stop that is not protected (protectedStop: a failed hook's, a
+// guarded step's, an agent's native hold).
+export async function recheck(ports: WorkflowPorts, job: Job, digest: string, workflow: EffectiveWorkflow, request: WorkflowDecisionRequestV1, action: string): Promise<void> {
   const bound = decisionBinding(workflow, request.category);
   const handler = handlerOf(request, action);
   if (request.created_at !== job.created_at || request.snapshot_digest !== digest || bound?.name !== request.binding || (handler !== undefined && bound.binding.actions[action] !== handler)) {
     throw refused('The decision request no longer matches the job\'s run or workflow.');
+  }
+  const held = (await validateRecovery(ports, job)).checkpoint;
+  if (!followUpHolds(held?.decision_requests, request)) {
+    throw refused('The correction this follow-up was offered for is no longer the latest answer of its dispute.');
+  }
+  if (request.cause.kind === 'follow_up' && held !== undefined && protectedStop(job, held)) {
+    throw refused('A failed hook, a guarded step or an agent\'s hold holds the job: its follow-up is manual; answer that stop first.');
   }
   if ((request.cause.kind === 'last_review_comments' && (await requestProved(ports, job, request)) === undefined) || !hookReceiptProved((await validateRecovery(ports, job)).checkpoint, request) || !(await evidenceIntact(ports.store.jobs.dir(job.workspace, job.ticket), request.evidence)) || !(await refusalProved(ports.store.jobs.dir(job.workspace, job.ticket), request)) || (isGuardedCause(request.cause) && !(await guardedProof(ports.store.jobs.dir(job.workspace, job.ticket), request, (await validateRecovery(ports, job)).checkpoint)))) {
     throw refused('The evidence the decision request was made on has changed.');
@@ -733,7 +715,8 @@ export async function restoreDecisionHold(ports: WorkflowPorts, job: Job, checkp
   if (atRecoveryFailure(job)) {
     return false;
   }
-  const entries = Object.values(checkpoint.decision_requests ?? {}).filter((entry) => !entry.continued && hookReceiptProved(checkpoint, entry.request));
+  // A follow-up a later correction retired (isPending) holds nothing.
+  const entries = Object.values(checkpoint.decision_requests ?? {}).filter((entry) => !entry.continued && hookReceiptProved(checkpoint, entry.request) && (entry.consumed !== null || isPending(entry, checkpoint.decision_requests)));
   const consumedHandler = (entry: DecisionRequestEntry): string | undefined => handlerOf(entry.request, entry.resolutions.find((each) => each.id === entry.consumed)?.action ?? '');
   // A failed hook's request holds at its native hook_failed (its row offers Restart and Abort).
   const atStop = job.state === 'needs_human' && (job.error?.code === DECISION_REQUESTED || (job.error?.code === HOOK_FAILED && entries.some((entry) => isHookRequest(entry.request))));

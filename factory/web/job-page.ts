@@ -1,9 +1,8 @@
-// job-page.js, the dashboard's third script (DASHBOARD_SCRIPTS in src/dashboard.ts), built from
-// web/job-page.ts into dist/web/: the job page's header and the job's detail and actions
-// (availability, the outcome line, the requests, the confirmations and the ticket dialog); the
-// composer is composer.js's. A classic script, loaded in order with defer, sharing the page's
-// globals with the others. This file has no import or export on purpose: the compiler keeps
-// it a script, so its top-level names stay the page's globals.
+// job-page.js, a dashboard script (DASHBOARD_SCRIPTS in src/dashboard.ts) right after workflow-confirmation.js,
+// built from web/job-page.ts into dist/web/: the job page's header and the job's detail and actions (availability,
+// the outcome line, the requests, the confirmations and the ticket dialog); the composer is composer.js's. A classic
+// script, loaded in order with defer, sharing the page's globals with the others. This file has no import or export
+// on purpose: the compiler keeps it a script, so its top-level names stay the page's globals.
 'use strict';
 
 // The element with the id, where the page requires it as that tag (dashboard.html has it so, or
@@ -135,6 +134,7 @@ function renderDetail(detail: JobDetail): void {
   renderComposer();
   refreshStop();
   renderLastReview();
+  renderWorkflowConfirmation();
   // Approve… on a Your turn card opens its confirmation once the job is shown, and a card's button
   // its stop or its message box.
   openWantedConfirm();

@@ -43,7 +43,7 @@ import type { WorkflowCheckpointV1 } from './workflow-checkpoint-schema.js';
 import { checkPayload, type DecisionPayload, decisionBinding, type SettleItem } from './workflow-decision-policy.js';
 import {
   ARBITER_VENDORS, type ArbiterReply, type ArbiterUsage, type ArbiterVendor, arbiterReplyShape, type ArbitrationAttemptV1, type ArbitrationRecordV1, CONCERNS, type DecisionRequestEntry,
-  MAX_ARBITER_REASON, MAX_ARBITRATION_ATTEMPTS, NOTICE_CHANNELS, type WaiverAssessment, type WorkflowArbitrationNoticeV1, type WorkflowDecisionRequestV1,
+  MAX_ARBITER_REASON, MAX_ARBITRATION_ATTEMPTS, NOTICE_CHANNELS, pendingRequests, URGENT_CATEGORIES, type WaiverAssessment, type WorkflowArbitrationNoticeV1, type WorkflowDecisionRequestV1,
 } from './workflow-decision-records.js';
 import { place } from './workflow-graph.js';
 import { isGroup } from './workflow-schema.js';
@@ -85,7 +85,8 @@ export function arbiterAuthority(workflow: EffectiveWorkflow, request: WorkflowD
     return 'inactive';
   }
   const { binding } = bound;
-  if (bound.name !== request.binding || binding.mode === 'human' || binding.rule_version !== 'v1' || binding.arbitration === undefined || request.workspace !== workspace) {
+  // A request staged in mode human (a corrected dispute's follow-up, whatever its category's binding) is the user's alone.
+  if (bound.name !== request.binding || binding.mode === 'human' || request.mode === 'human' || binding.rule_version !== 'v1' || binding.arbitration === undefined || request.workspace !== workspace) {
     return 'hold';
   }
   return binding.mode === 'arbiter' && workspace === FACTORY_WORKSPACE ? 'resolve' : 'propose';
@@ -305,8 +306,7 @@ export function checkCandidate(workflow: EffectiveWorkflow, facts: ArbiterFacts,
     return problem === undefined ? ok : no(problem);
   }
   if (handler === 'settle_findings') {
-    const verified = (checked.payload as SettleItem[]).every((item) => item.choice === 'must_fix' && facts.ledger.some((entry) => entry.id === item.id && entry.severity !== 'nit' && ['open', 'contested', 'escalated'].includes(entry.status)));
-    return verified ? ok : no('The arbiter settles a dispute only as must_fix of a verified blocker or major finding.');
+    return settlementVerified(checked.payload, facts.ledger) ? ok : no('The arbiter settles a dispute only as must_fix of a verified blocker or major finding.');
   }
   if (handler === 'rerun_review') {
     return cause.kind === 'dispute' && cause.code === 'review_disputed' ? ok : no('Only a contest a fresh review can resolve is reviewed again.');
@@ -320,6 +320,12 @@ export function checkCandidate(workflow: EffectiveWorkflow, facts: ArbiterFacts,
   }
   return ok;
 }
+
+// The arbiter's settlement rule (checkCandidate's, and the shown batch's stale check in
+// src/workflow-confirmation.ts): every item must_fix of a ledger entry that is a blocker or major
+// finding still open, contested or escalated.
+export const settlementVerified = (payload: unknown, ledger: readonly LedgerEntry[]): boolean => Array.isArray(payload)
+  && (payload as SettleItem[]).every((item) => item.choice === 'must_fix' && ledger.some((entry) => entry.id === item.id && entry.severity !== 'nit' && ['open', 'contested', 'escalated'].includes(entry.status)));
 
 // The IDs a request's answer waives: a cap's or a simplification's waived_ids.
 export const waivedIdsOf = (request: WorkflowDecisionRequestV1): string[] => (request.cause.kind === 'cap' || request.cause.kind === 'simplify' ? [...request.cause.waived_ids] : []);
@@ -390,6 +396,21 @@ export const arbiterPrompt = (inputText: string): string => `${ARBITER_RULES}\n\
 // One line of sf decision list for the arbiter's proposal of a request's current head.
 export const proposalLine = (requestIdValue: string, head: string | null, action: string, payload: DecisionPayload, why: string): string =>
   `proposal ${requestIdValue} ${head ?? 'none'} ${action} ${JSON.stringify(payload)} ${JSON.stringify(why)}`;
+
+// The requests the arbiter takes in turn: the run's pending urgent requests (URGENT_CATEGORIES), then
+// the others, each in request-ID order; one it may resolve only first in that order (nothing is carried
+// out past another unanswered request) and only while it has no answer (an answer held for its
+// siblings, src/execution/workflow-decision-continue.ts, is never superseded by the arbiter), one it
+// may propose for anywhere (the siblings' proposals frozen together:
+// src/execution/workflow-confirmation.ts); any other authority none.
+export function arbitrationQueue(checkpoint: Pick<WorkflowCheckpointV1, 'decision_requests'>, workflow: EffectiveWorkflow, workspace: string): DecisionRequestEntry[] {
+  const pending = pendingRequests(checkpoint.decision_requests).sort((a, b) => (a.request.id < b.request.id ? -1 : a.request.id > b.request.id ? 1 : 0));
+  const urgent = (entry: DecisionRequestEntry): boolean => URGENT_CATEGORIES.includes(entry.request.category);
+  return [...pending.filter(urgent), ...pending.filter((entry) => !urgent(entry))].filter((entry, index) => {
+    const authority = arbiterAuthority(workflow, entry.request, workspace);
+    return authority === 'propose' || (authority === 'resolve' && index === 0 && entry.head === null);
+  });
+}
 
 // The arbiter's current proposal of a request: the last attempt's, proposed for the head the request
 // still has; undefined otherwise.

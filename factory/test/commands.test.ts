@@ -126,7 +126,7 @@ test('sf decision: list prints each pending request on one line or that there is
     `request ${head} cap_reached ${id} [{"action":"rerun_review","payload":{"type":"null"}}]`,
   ]);
   // A last review's triage: its request, then each comment in the review's order (its redacted text, path and line as JSON on one
-  // line), then the arbiter's proposal for that head (none for a null head).
+  // line). The arbiter's proposals show only in frozen batches: a live one the list is given is not printed.
   const triage = [{ action: 'select_comments', payload: { type: 'string_array', known_ids: ['C1', 'C2'] } }, { action: 'dismiss_comments', payload: { type: 'null' } }];
   const comments = [{ id: 'C1', text: '[change] Use "x"\nnot [REDACTED]', path: 'src/a.ts', line: 7 }, { id: 'C2', text: '[question] Why?', path: null, line: null }];
   const proposal = `proposal ${id} none select_comments ["C1"] "Clear."`;
@@ -134,7 +134,6 @@ test('sf decision: list prints each pending request on one line or that there is
     `request ${id} last_review_comments none [{"action":"select_comments","payload":{"type":"string_array","known_ids":["C1","C2"]}},{"action":"dismiss_comments","payload":{"type":"null"}}]`,
     'comment C1 {"text":"[change] Use \\"x\\"\\nnot [REDACTED]","path":"src/a.ts","line":7}',
     'comment C2 {"text":"[question] Why?","path":null,"line":null}',
-    proposal,
   ]);
   // A selection is a payload the CLI takes as it is.
   assert.equal(checkArgs(COMMANDS.decisionResolve, ['app', 'T-1', id, 'none', 'select_comments', '["C2","C1"]', 'fix', 'these']).args[5], '["C2","C1"]');
@@ -174,6 +173,61 @@ test('sf decision resolve is authorized by sf serve\'s local CLI socket handler 
   } finally {
     await rm(state, { recursive: true, force: true });
   }
+});
+
+test('sf decide: the selector <workspace>/<ticket>@<64 lowercase hex> and the literal yes or no, refused before anything is sent; the receipt printed as batch <selector> <answer> <answered_at>, an exact repeat the same receipt; a stale batch\'s refusal passes through; the local CLI\'s authority goes with it', async () => {
+  const usage = (message: string) => (error: unknown): boolean => error instanceof UsageError && error.code === 'bad_request' && error.message === message;
+  const id = 'c'.repeat(64);
+  const selector = `app/T-1@${id}`;
+  assert.deepEqual(checkArgs(COMMANDS.decide, [selector, 'yes']).args, [selector, 'yes']);
+  assert.deepEqual(checkArgs(COMMANDS.decide, ['software-factory/SF-388.2@' + id, 'no']).args, [`software-factory/SF-388.2@${id}`, 'no']);
+  const badSelector = usage('The selector must be <workspace>/<ticket>@<batch-id> as sf decision list shows it.');
+  for (const wrong of [`app/T-1@${id.toUpperCase()}`, `app/T-1@${id.slice(1)}`, `app/T-1@${id}0`, `App/T-1@${id}`, `app/-T@${id}`, `app/T-1/x@${id}`, `app@${id}`, `/T-1@${id}`, 'app/T-1', `app/T-1@@${id}`, `app/T 1@${id}`]) {
+    assert.throws(() => checkArgs(COMMANDS.decide, [wrong, 'yes']), badSelector, wrong);
+  }
+  for (const answer of ['Yes', 'y', 'NO', 'true', '']) {
+    assert.throws(() => checkArgs(COMMANDS.decide, [selector, answer]), (error: unknown) => error instanceof UsageError, answer);
+  }
+  assert.throws(() => checkArgs(COMMANDS.decide, [selector]), usage(usageMessage(COMMANDS.decide)));
+  const asked: unknown[] = [];
+  const receipt = { batch_id: id, answer: 'yes', answered_at: '2026-12-15T10:00:00.000Z' };
+  const authority = { kind: 'local_cli' };
+  const serve = { execution: { confirmDecisionBatch: async (...args: unknown[]) => (asked.push(args), receipt) }, decisionAuthority: authority } as unknown as Serve;
+  const decide: Command = COMMANDS.decide;
+  const first = await decide.run(serve, [selector, 'yes'], {}) as Record<string, unknown>;
+  const again = await decide.run(serve, [selector, 'yes'], {}) as Record<string, unknown>;
+  assert.deepEqual(first, again);
+  assert.deepEqual(asked, [['app', 'T-1', id, 'yes', authority], ['app', 'T-1', id, 'yes', authority]]);
+  assert.deepEqual(answerLines(COMMANDS.decide, first, {}), { lines: [`batch ${selector} yes 2026-12-15T10:00:00.000Z`], failed: false });
+  const stale = new FactoryError('decision_batch_stale', 'The proposals changed since they were shown: show them again and answer anew.');
+  const staleServe = { execution: { confirmDecisionBatch: async () => { throw stale; } } } as unknown as Serve;
+  await assert.rejects(Promise.resolve(decide.run(staleServe, [selector, 'no'], {})), (error: unknown) => error === stale);
+  // Through sf serve's socket handler: the local CLI's own authority reaches the Execution.
+  const state = await mkdtemp(join(tmpdir(), 'sf-decide-socket-'));
+  try {
+    const execution = { confirmDecisionBatch: async (_w: string, _t: string, _b: string, answer: string, given?: unknown) => (checkDecisionAuthority(given, ['local_cli']), { ...receipt, answer }) };
+    const handler = socketHandler({ stateDir: state, testHooks: { socketCommands: false }, execution, onQueueChange: () => undefined, onCoordinatorChange: () => undefined } as unknown as SocketHandlerOptions);
+    assert.deepEqual(await handler({ command: socketName(COMMANDS.decide), args: [selector, 'no'] }), { selector, answer: 'no', answered_at: receipt.answered_at });
+  } finally {
+    await rm(state, { recursive: true, force: true });
+  }
+});
+
+test('sf decision list: each frozen batch with its kind and disposition and its proposal rows, a follow-up\'s bound rerun as its resolve command, each manual follow-up', () => {
+  const id = 'a'.repeat(64);
+  const batch = { selector: `app/T-1@${'c'.repeat(64)}`, kind: 'ordinary', disposition: 'pending', receipt: null, proposals: [{ request_id: id, head: null, action: 'rerun', reason: 'A fresh review.', payload: null }] };
+  const rerun = `sf decision resolve app T-1 ${id} none rerun null <reason...>`;
+  const lines = answerLines(COMMANDS.decisionList, {
+    decisions: [{ id, category: 'reviewer_dispute', head: null, offers: [{ action: 'rerun', payload: { type: 'null' } }], rerun }],
+    confirmation: { batches: [batch, { ...batch, kind: 'urgent', disposition: 'stale' }], manual_follow_up: ['d'.repeat(64)] },
+  }, {}).lines;
+  assert.deepEqual(lines, [
+    `request ${id} reviewer_dispute none [{"action":"rerun","payload":{"type":"null"}}]`, rerun,
+    `batch ${batch.selector} ordinary pending`, `proposal ${id} none rerun null "A fresh review."`,
+    `batch ${batch.selector} urgent stale`, `proposal ${id} none rerun null "A fresh review."`,
+    `Manual follow-up required: correction ${'d'.repeat(64)}`,
+  ]);
+  assert.deepEqual(answerLines(COMMANDS.decisionList, { decisions: [], confirmation: null }, {}).lines, ['No pending decisions.']);
 });
 
 test('checkArgs: string flag values; <workspace> and <ticket> checked as names, <sha256> as a full lowercase sha256, N still a whole number', () => {

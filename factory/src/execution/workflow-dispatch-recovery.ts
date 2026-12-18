@@ -40,11 +40,11 @@ import { checkpointRedactor, positionOf, readBoundResult, WorkflowCheckpointStor
 import type { WorkflowCheckpointV1 } from '../workflow-checkpoint-schema.js';
 import { pinClassic, pinDelivery } from './workflow-pin.js';
 import { BudgetRefusal, budgetOf } from '../workflow-checkpoint-budget.js';
-import type { EffectiveCaps } from '../workflow-budget.js';
 import { budgetStopNow, publishBudgetNotes, publishBudgetStop, publishBudgetWarning, refuseOverBudget, replayBudgetNotes } from './workflow-budget.js';
-import { evaluateCommand, evaluateSequential, type CommandKind, isCommandEdge, type WorkflowContext, type WorkflowDecision } from '../workflow-evaluator.js';
-import { recoverWorkflow } from '../workflow-recovery.js';
+import { evaluateCommand, evaluateSequential, type CommandKind, isCommandEdge, type WorkflowDecision } from '../workflow-evaluator.js';
+import { contextOf, recoverWorkflow, sessionUsable } from '../workflow-recovery.js';
 import { baselineRecovery, comparisonAccept, OPTED_RETRY_REFUSAL, optedRetryAt, recoveredE2eStop, replaceUnfinished, STANDALONE_RETRY_REFUSAL, workflowRetryOf } from './e2e-baseline.js';
+import { type BatchRequest, confirmBatch, type Confirmed, replayAtStop, replayConfirmed } from './workflow-confirmation.js';
 import { readVerifiedSnapshot, type VerifiedSnapshot } from '../workflow-snapshot.js';
 import type { EffectiveWorkflow } from '../workflow.js';
 import { place } from '../workflow-graph.js';
@@ -148,19 +148,7 @@ export function edgeCapSettings(ports: WorkflowPorts): { SF_MAX_ITERATIONS: numb
   return { SF_MAX_ITERATIONS: ports.settings.config.maxIterations, SF_GATE_MAX_ROUNDS: ports.settings.config.gateMaxRounds };
 }
 
-// The evaluator's context from the checkpoint at now, with the caps of the job's frozen fuse
-// derived by the caller from the verified snapshot (src/workflow-checkpoint-budget.ts's budgetOf, budgetIn).
-export function contextOf(checkpoint: WorkflowCheckpointV1, at: number, budget: EffectiveCaps | undefined): WorkflowContext {
-  const { facts, edgeCapSettings, providerLimit } = checkpoint.context;
-  return { facts, edgeCapSettings, results: checkpoint.results, usage: checkpoint.usage, now: at, ...(providerLimit !== undefined ? { providerLimit } : {}), ...(budget !== undefined ? { budget } : {}) };
-}
-
-// Whether a recorded session can be resumed, by the classic Go on's check (ControlPart.resumePrompt):
-// classic resumes the job's own session while job.session_id is set; any other session, or none, is
-// not available, and the turn starts fresh.
-export function sessionUsable(job: Pick<Job, 'session_id'>, reference: string | null): boolean {
-  return job.session_id !== null && reference === job.session_id;
-}
+export { contextOf, sessionUsable }; // they live in src/workflow-recovery.ts, re-exported here for their importers
 
 // The steps whose recorded session the Implementer's turns resume.
 const IMPLEMENTER_SESSIONS: readonly string[] = ['implement', 'fix'];
@@ -169,7 +157,6 @@ const IMPLEMENTER_SESSIONS: readonly string[] = ['implement', 'fix'];
 // again where it stands), the capture, the MR text outside mr_prep, the paired screenshots (replayed by replayVisual, as the
 // evidence check after them).
 const PASSING_HANDLERS: readonly string[] = ['last_review', 'evidence', 'last_review_triage', 'dashboard_screenshots', 'mr_text', 'visual'];
-
 
 // A declared Accept's authorization lives with the adapters (src/execution/workflow-dispatch-adapters.ts).
 export { authorizedAccept };
@@ -193,6 +180,8 @@ export class WorkflowRecovery implements WorkflowSide {
   // A continuation's handler run again by this reconcile (pickUpContinuations' replay): it launched the
   // job's next step in this process, which the pickup's own replay of the checkpoint leaves alone.
   #replayed = false;
+  // A confirmed batch's members this pickup replayed: a reconcile right after carries out their last one's journal.
+  #batchReplayed = false;
 
   // resume: the classic Resume of a paused or parked job without a message (the reset's); guard: the
   // classic request's state checks (ControlPart.checkRequest), the owner's before a declared command;
@@ -221,9 +210,9 @@ export class WorkflowRecovery implements WorkflowSide {
   // The continuations a cut left open, at any state and outside the operation lock (a replay runs
   // the classic handler, which takes it): the pickup's first step, and the runner's before each
   // request. Invalid recovery data is the pickup's stop to report (Send refuses on it); any other
-  // failure is logged. Then the consumed decisions a cut left in their journal, carried on from their
-  // saved resolutions (resumeDecisions): also on a run claimed on the workflow engine and pinned to
-  // classic since (its classic route's pin) or aborted (its Stop), whose other continuations are archival.
+  // failure is logged. Then a confirmed batch's Yes a cut left at its stop (replayAtStop), and the consumed decisions a cut left
+  // in their journal, carried on from their saved resolutions (resumeDecisions): also on a run claimed on the workflow engine and
+  // pinned to classic since (its classic route's pin) or aborted (its Stop), whose other continuations are archival.
   async reconcile(): Promise<void> {
     const { workspace, ticket } = this.#runnerJob();
     const open = await this.#ports.store.jobs.read(workspace, ticket);
@@ -240,18 +229,20 @@ export class WorkflowRecovery implements WorkflowSide {
       return replay(job, key, request);
     };
     await pickUpContinuations(this.#ports, open, stopped.checkpoint, replaying, stopped.checkpoint.superseded !== undefined || open.workflow_superseded !== undefined);
+    await replayAtStop(this.#ports, this.#continuations(), open, { store: stopped.store, checkpoint: stopped.checkpoint }, this.#adapters.admit);
     await resumeDecisions(this.#ports, this.#continuations(), open, (await stopped.store.load()) ?? stopped.checkpoint, this.#adapters.replayClassic, replaying && arbiterRoute((job, request, kind) => this.command(job, request, kind), replaying));
   }
 
   // The pickup (the file's header). Only in the runner, as the lock's owner.
   async recover(): Promise<void> {
     this.#replayed = false;
+    this.#batchReplayed = false;
     await this.reconcile();
     if (this.#replayed) {
       // A handler run again launched the job's next step here: the checkpoint's replay would launch it twice.
       return;
     }
-    return this.#ports.locks.locked(async () => {
+    await this.#ports.locks.locked(async () => {
       const job = await this.#workflowJob();
       if (job === undefined || !PICKUP_STATES.includes(job.state)) {
         // A held job's missing budget notes (a decision stop's arbiter settlement), replayed all the same.
@@ -296,6 +287,7 @@ export class WorkflowRecovery implements WorkflowSide {
         await stopRecovery(this.#ports, job, failure);
       }
     });
+    await (this.#batchReplayed ? this.reconcile() : undefined); // a confirmed batch's last member's journal, carried out
   }
 
   // The checkpoint replayed as the lock's owner (src/workflow-recovery.ts's recoverWorkflow), with the
@@ -319,7 +311,8 @@ export class WorkflowRecovery implements WorkflowSide {
       // Delivery writes no intents: there is never an effect to probe.
       probeEffect: async () => ({ kind: 'unavailable' }),
       isDelivery: (stepId) => isDeliveryStep(workflow, stepId),
-      // A decision request's hold first: a held job replays nothing (src/execution/workflow-decisions.ts).
+      // A confirmed batch's Yes a cut left (workflow-confirmation.ts), then a request's hold: a held job replays nothing (workflow-decisions.ts).
+      replayConfirmed: async (checkpoint) => (this.#batchReplayed = await replayConfirmed(this.#ports, job, checkpoint, this.#adapters.admit)),
       restoreHold: (checkpoint) => restoreDecisionHold(this.#ports, job, checkpoint),
       ...baselineRecovery(this.#ports, job, workflow), // an e2e comparison's routing and its proof's recheck (else the recovery stop below)
       ...(manualReset && recovery.checkpoint !== undefined ? { manualReset: positionOf(recovery.checkpoint) } : {}),
@@ -587,6 +580,11 @@ export class WorkflowRecovery implements WorkflowSide {
   // An answer to a decision request, the user's or the arbiter's with its grant (src/execution/workflow-decisions.ts), under the lock.
   resolveDecision(job: Job, request: DecisionAnswer, grant?: ArbiterGrant): Promise<Resolved> {
     return this.#ports.locks.locked(() => resolveDecision(this.#ports, this.#continuations(), job, request, grant));
+  }
+
+  // The user's answer to a decision batch, under the lock (confirmBatch; its preflight admits a continuation off the workflow by the adapters' admit).
+  confirmDecisionBatch(job: Job, request: BatchRequest): Promise<Confirmed> {
+    return this.#ports.locks.locked(() => confirmBatch(this.#ports, this.#continuations(), job, request, this.#adapters.admit));
   }
 
   // What a decision's continuation goes on with: the classic going on and this side's publication.

@@ -220,23 +220,30 @@ async function liveWorktree(checkout: string, path: string | null): Promise<bool
 // refuses while another checkout has the branch. branch_in_checkout otherwise. A missing worktree,
 // or one with a rebase in progress (MR preparation aborts it), is left to the caller.
 export async function checkBranchFree(checkout: string, worktree: string | null, branch: string, ticket: string): Promise<void> {
+  if (!(await branchFree(checkout, worktree, branch, ticket))) {
+    await switchBack(worktree!, branch, ticket);
+  }
+}
+
+// checkBranchFree's checks with no effect (Git only read): branch_in_checkout as it refuses; true
+// when the branch is free, false when the detached worktree would be switched back to it first.
+export async function branchFree(checkout: string, worktree: string | null, branch: string, ticket: string): Promise<boolean> {
   const refuse = (why: string): FactoryError => new FactoryError('branch_in_checkout', `${ticket}: ${why}; the Implementer does not work on the job until the branch is back in its worktree. Switch your checkout to another branch (your changes on ${branch} are yours to commit or move), then try again.`);
   if ((await currentRef(checkout)) === `refs/heads/${branch}`) {
     throw refuse(`the branch ${branch} is checked out in your checkout`);
   }
   if (worktree === null || !(await liveWorktree(checkout, worktree))) {
-    return;
+    return true;
   }
   const ref = await currentRef(worktree);
-  if (ref === `refs/heads/${branch}`) {
-    return;
-  }
-  if (ref !== undefined) {
+  if (ref !== undefined && ref !== `refs/heads/${branch}`) {
     throw refuse(`the job's worktree is on ${ref.replace(/^refs\/heads\//, '')}, not on ${branch}`);
   }
-  if (await rebaseInProgress(worktree)) {
-    return;
-  }
+  return ref !== undefined || (await rebaseInProgress(worktree));
+}
+
+// A detached worktree switched back to the job's branch (checkBranchFree).
+async function switchBack(worktree: string, branch: string, ticket: string): Promise<void> {
   const switched = await git(worktree, ['switch', '-q', branch]);
   if (switched.code !== 0) {
     throw new FactoryError('branch_in_checkout', `${ticket}: the job's worktree could not be put back on ${branch} (${switched.stderr.trim().slice(0, 300)}); the Implementer does not work on the job until it is. Fix it in the worktree (sf status shows its path), then try again.`);

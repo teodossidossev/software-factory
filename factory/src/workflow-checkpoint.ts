@@ -42,7 +42,9 @@ import { lockPath } from './runner.js';
 import { factoryTokens } from './secrets.js';
 import type { CommandSource } from './test-command.js';
 import type { ProviderLimit, WorkflowContext, WorkflowDecision, WorkflowPosition, WorkflowResult } from './workflow-evaluator.js';
-import { consumeResolution, type ResolutionInput, resolveRequest, stageRequest, type WorkflowDecisionRequestV1, type WorkflowDecisionResolution } from './workflow-decision-records.js';
+import {
+  answerBatch, type BatchAnswer, consumeInPlace, consumeResolution, freezeBatch, receiptOf, type ResolutionInput, resolveIn, stageIn, type WorkflowDecisionBatchV1, type WorkflowDecisionRequestV1, type WorkflowDecisionResolution,
+} from './workflow-decision-records.js';
 import type { ParallelPlan } from './workflow-parallel.js';
 import {
   type AcceptRecord, activeAttempt, activeAttempts, activeJoin, applyAccept, type BoundResultRef, CHECKPOINT_FILE, type ContinuationRecord, type E2eBaselineRecord, type EffectIntent, effectKey, type EffectProof, type EffectReceipt, effectRecordOf,
@@ -241,12 +243,7 @@ export class WorkflowCheckpointStore {
     for (const receipt of metadata.receipts ?? []) {
       addReceipt(next, receipt, this.#scrub);
     }
-    const request = metadata.request;
-    if (request !== undefined && (request.workspace !== next.workspace || request.ticket !== next.ticket || request.created_at !== next.created_at || request.snapshot_digest !== next.snapshot_digest)) {
-      throw mismatch();
-    }
-    next.decision_requests = request === undefined ? next.decision_requests : { ...next.decision_requests };
-    const staged = request !== undefined && stageRequest(next.decision_requests!, request.stop_message === undefined ? request : { ...request, stop_message: safeText(request.stop_message, this.#scrub) });
+    const staged = metadata.request !== undefined && stageIn(next, metadata.request, (text) => safeText(text, this.#scrub));
     return staged || (metadata.receipts ?? []).length > 0;
   }
 
@@ -447,11 +444,9 @@ export class WorkflowCheckpointStore {
     });
   }
 
-  // A decision request staged under its ID (src/workflow-decision-records.ts's stageRequest): the
-  // same request again is inert; another under its ID is checkpoint_conflict. Only for this run and
-  // snapshot (else checkpoint_mismatch).
+  // A decision request staged under its ID (src/workflow-decision-records.ts's stageIn and stageRequest).
   stageDecisionRequest(request: WorkflowDecisionRequestV1): Promise<WorkflowCheckpointV1> {
-    return this.amend((next) => this.#hooks(next, { request }));
+    return this.amend((next) => stageIn(next, request, (text) => safeText(text, this.#scrub)));
   }
 
   // An answer to a request (resolveRequest's rules), its reason redacted: the resolution and whether
@@ -459,37 +454,43 @@ export class WorkflowCheckpointStore {
   // same replacement with a new resolution (the arbiter's notice). A refusal changes no byte of the file.
   async resolveDecisionRequest(input: ResolutionInput, alongside?: (next: WorkflowCheckpointV1, resolution: WorkflowDecisionResolution) => void): Promise<{ checkpoint: WorkflowCheckpointV1; resolution: WorkflowDecisionResolution; receipt: boolean }> {
     let answer: { resolution: WorkflowDecisionResolution; receipt: boolean } | undefined;
-    const checkpoint = await this.#change((current) => {
-      const next = existing(current);
-      next.decision_requests = { ...next.decision_requests };
-      answer = resolveRequest(next.decision_requests, { ...input, reason: safeText(input.reason, this.#scrub) });
+    const write = (next: WorkflowCheckpointV1): WorkflowCheckpointV1 | undefined => {
+      answer = resolveIn(next, { ...input, reason: safeText(input.reason, this.#scrub) });
       alongside?.(next, answer.resolution);
       return answer.receipt ? undefined : next;
-    });
-    return { checkpoint, ...answer! };
+    };
+    return { checkpoint: await this.#change((current) => write(existing(current))), ...answer! };
   }
 
   // The resolution an answer exactly repeats (resolveRequest's receipt), read without a change or the runner's lock; else undefined.
   async findReceipt(input: ResolutionInput): Promise<WorkflowDecisionResolution | undefined> {
-    const requests = structuredClone((await this.load())?.decision_requests ?? {});
-    try {
-      const answer = resolveRequest(requests, { ...input, reason: safeText(input.reason, this.#scrub) });
-      return answer.receipt ? answer.resolution : undefined;
-    } catch { // an answer that is no receipt (refused, or new): none; the caller refuses it
-      return undefined;
-    }
+    return receiptOf((await this.load())?.decision_requests, { ...input, reason: safeText(input.reason, this.#scrub) });
+  }
+
+  // A decision batch frozen (src/workflow-decision-records.ts's freezeBatch): the same batch again is inert.
+  stageDecisionBatch(batch: WorkflowDecisionBatchV1): Promise<WorkflowCheckpointV1> {
+    return this.amend((next) => freezeBatch(next, batch));
+  }
+
+  // The user's answer to a batch (answerBatch's rules, in one replacement); a repeat writes nothing, a refusal no byte.
+  async answerDecisionBatch(id: string, answer: BatchAnswer, at: string): Promise<{ checkpoint: WorkflowCheckpointV1; batch: WorkflowDecisionBatchV1; repeat: boolean }> {
+    let answered: { batch: WorkflowDecisionBatchV1; repeat: boolean } | undefined;
+    const write = (next: WorkflowCheckpointV1): WorkflowCheckpointV1 | undefined => ((answered = answerBatch(next, id, answer, at, (text) => safeText(text, this.#scrub))).repeat ? undefined : next);
+    return { checkpoint: await this.#change((current) => write(existing(current))), ...answered! };
   }
 
   // A request's head resolution consumed and, in the same replacement, its decision staged and its
   // continuation record kept under decision:<resolution ID> (stageDecision's rules: from the current
   // position, nothing else staged). The same resolution again is inert; any other checkpoint_conflict.
   // triage: the last review's triage settled with it (completeAttempt's rules for the cursor's attempt:
-  // its result, the facts, and the results a selection's Fix edge clears).
-  consumeDecisionResolution(requestIdValue: string, resolution: string, continuation?: WorkflowDecision, record?: ContinuationRecord, triage?: { result: WorkflowResult; facts: Record<string, boolean>; clear: readonly string[] }): Promise<WorkflowCheckpointV1> {
+  // its result, the facts, and the results a selection's Fix edge clears). inPlace: siblings carried out with it (consumeInPlace).
+  consumeDecisionResolution(requestIdValue: string, resolution: string, continuation?: WorkflowDecision, record?: ContinuationRecord, triage?: { result: WorkflowResult; facts: Record<string, boolean>; clear: readonly string[] },
+    inPlace: readonly { request: string; resolution: string }[] = []): Promise<WorkflowCheckpointV1> {
     return this.#change((checkpoint, snapshot) => {
       const next = existing(checkpoint);
       next.decision_requests = { ...next.decision_requests };
       if (!consumeResolution(next.decision_requests, requestIdValue, resolution)) return undefined;
+      consumeInPlace(next.decision_requests, inPlace);
       if (triage !== undefined) {
         const done = triage.result.stepId === next.position.stepId ? activeAttempt(next, triage.result.attempt) : undefined;
         if (done === undefined) throw conflict();

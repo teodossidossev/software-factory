@@ -17,6 +17,7 @@ import { type DashboardContext, isJsonContentType, isOctetStream, jobKey, planne
 import { discussable, ticketEntry } from './dashboard-payloads.js';
 import { type JobKey, type JobRoute, openWhileUpdating, type PostRoute, type QueueRoute } from './dashboard-routes.js';
 import { FactoryError } from './errors.js';
+import { issueDecisionAuthority } from './execution/workflow-confirmation.js';
 import { internalError, sendJson, statusOf } from './http.js';
 import { LAST_REVIEW_STATUS } from './last-review-choices.js';
 import type { ResultStart } from './planner-session.js';
@@ -152,6 +153,9 @@ const setupBody = (route: SetupRoute): { route: SetupRoute; shape: string } => (
 // The posts' handlers, each a Post for handle in startDashboard or undefined (an empty 404).
 export function postHandlers(ctx: DashboardContext, feed: Pick<DashboardFeed, 'changed' | 'jobChanged'>) {
   const { stateDir, remoteOrigins, onWorkspacesChanged, jobs, actions, setup, checks, queue, digests, planner, issues, worklog, empty } = ctx;
+  // The dashboard's own batch authority, kept here and given to decide alone: a batch's Yes or No, never
+  // an individual resolution (src/execution/workflow-confirmation.ts).
+  const batchAuthority = issueDecisionAuthority('dashboard_batch');
   // The workspace change succeeded: the hook hears of it (a failing hook is logged).
   const workspacesChanged = <T>(result: T): T => {
     try {
@@ -173,17 +177,19 @@ export function postHandlers(ctx: DashboardContext, feed: Pick<DashboardFeed, 'c
   }
 
   // A job or queue action of POST_ROUTES as the one call it stands for, its body checked by
-  // the route's schema only. A job's action gets the job (key), which is looked up first; a queue's
-  // needs the run queue (none without it: an empty 404).
+  // the route's schema only. A job's action gets the job (key), which is looked up first (decide's is
+  // not: a retired selector is the Execution's decision_batch_stale); a queue's needs the run queue
+  // (none without it: an empty 404).
   function routePost(name: string, route: JobRoute, key: JobKey): Post;
   function routePost(name: string, route: QueueRoute): Post | undefined;
   function routePost(name: string, route: PostRoute, key?: JobKey): Post | undefined {
     let run: (body: unknown) => Promise<unknown>;
+    const decide = name === 'decide';
     if (route.kind === 'job') {
       if (key === undefined) {
         return undefined;
       }
-      run = (body) => route.call(actions, queue, key, body);
+      run = (body) => route.call(actions, queue, key, body, decide ? batchAuthority : undefined);
     } else {
       const runQueue = queue;
       if (runQueue === undefined) {
@@ -194,7 +200,7 @@ export function postHandlers(ctx: DashboardContext, feed: Pick<DashboardFeed, 'c
     const { body, shape, bodyLimit, refresh } = route;
     return {
       route: name, shape, openWhileUpdating: openWhileUpdating(route), bodyLimit,
-      exists: key === undefined ? undefined : async () => (await jobs.read(...key)) !== undefined,
+      exists: key === undefined || decide ? undefined : async () => (await jobs.read(...key)) !== undefined,
       confirm: route.confirm === true ? key?.[1] : undefined,
       refreshJob: refresh === 'job' ? key : undefined, refreshJobs: refresh === 'jobs', refreshSetup: refresh === 'setup',
       // Only the last review's Send and Dismiss throw its code: a 409, not statusOf's 500.

@@ -152,13 +152,15 @@ export class StartPart {
   }
 
   // The catch-up after an update: a runner for each job awaiting review that has something to resume and none running, as recover() starts them;
-  // and for each job, at any state, with a continuation its runner still reconciles (unreconciled's records: a pinned or aborted run's journaled one among them).
+  // and for each job, at any state, with a continuation its runner still reconciles (unreconciled's records: a pinned or aborted run's journaled one among them);
+  // and for each held job with arbitration or confirmation work left (arbitrationOutstanding: a freeze due, a confirmed Yes to carry out), as recover() starts them.
   ensureResumable(): Promise<void> {
     return this.#locks.locked(async () => {
       const runners = this.#runner.serveRunners();
       for (const job of await this.#store.jobs.list()) {
         const ports = { store: this.#store, locks: this.#locks, settings: this.#settings };
-        if ((await runners.owner(job.workspace, job.ticket)) === undefined && (await unreconciled(ports, job, true).catch(() => [] as string[])).length > 0) {
+        const unowned = (await runners.owner(job.workspace, job.ticket)) === undefined;
+        if (unowned && ((await unreconciled(ports, job, true).catch(() => [] as string[])).length > 0 || (await arbitrationOutstanding(ports, job).catch(() => false)))) {
           await runners.ensure(job.workspace, job.ticket).catch((error: unknown) => console.error(error));
           continue;
         }

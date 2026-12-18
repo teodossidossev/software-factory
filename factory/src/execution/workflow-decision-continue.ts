@@ -11,16 +11,33 @@
 // One kept without intent goes on as before: replayed when the same answer is given again. The last
 // review's triage (select_comments, dismiss_comments) is carried out by continueTriage
 // (src/execution/workflow-last-review-triage.ts), its pickup replay replayTriage's.
+//
+// Sibling requests (several pending at one stop: an incompatible set frozen manual, a batch answered
+// No): each answer is recorded by itself while another sibling is unanswered, nothing carried out (the
+// job stays at its decision stop, every sibling answerable, nothing advanced or pinned). The answer
+// that leaves none unanswered carries out the compatible continuation (planSiblings, carrySiblings):
+// the one answer that runs a native command or a triage leads (else the answer just given), as its own
+// resolution's actor (the arbiter's on the workflow's edge, the user's pinned); every other answered
+// sibling's settlement is applied in place first, then the leading answer is consumed with its journal
+// and every other one consumed and carried out in the same write. A cut before that write is finished
+// by the same answer given again (a settlement already applied by its own resolution is not refused),
+// one after it by the pickup. A Stop is carried out at once, alone. Two answers that each lead, or a
+// rerun beside anything but reruns (its review would not run), are incompatible: refused before
+// anything is recorded, every answer still the user's to change.
+import { readFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import { FactoryError } from '../errors.js';
 import { type Job, now } from '../jobs.js';
 import type { LedgerEntry } from '../ledger.js';
 import { recordSettle } from '../user-actions.js';
 import { positionOf } from '../workflow-checkpoint.js';
-import { budgetOf } from '../workflow-checkpoint-budget.js';
-import type { ContinuationRecord, WorkflowCheckpointV1 } from '../workflow-checkpoint-schema.js';
+import { budgetIn, budgetOf } from '../workflow-checkpoint-budget.js';
+import type { ContinuationAction, ContinuationRecord, WorkflowCheckpointV1 } from '../workflow-checkpoint-schema.js';
 import type { SettleItem } from '../workflow-decision-policy.js';
-import { settleItems, type WorkflowDecisionRequestV1, type WorkflowDecisionResolution } from '../workflow-decision-records.js';
-import { evaluateCommand } from '../workflow-evaluator.js';
+import { type DecisionRequestEntry, pendingRequests, settleItems, type WorkflowDecisionRequestV1, type WorkflowDecisionResolution } from '../workflow-decision-records.js';
+import { evaluateCommand, type WorkflowDecision } from '../workflow-evaluator.js';
+import type { EffectiveWorkflow } from '../workflow.js';
+import { checkContinuation, unapplied } from './workflow-confirmation.js';
 import { journaledJobWrite, journaledLedger, journalOf, savedEffect, withJournal } from './continuation-journal.js';
 import { settleJournal } from './continuation-effects.js';
 import type { ReplayAdapters } from './workflow-dispatch-pickup.js';
@@ -28,18 +45,127 @@ import { contextOf, pinClassic, validateRecovery, type WorkflowPorts } from './w
 import type { ReplayContinuation } from './workflow-dispatch-adapters.js';
 import type { CommandRoute } from './workflow-dispatch.js';
 import type { CommandKind } from '../workflow-graph.js';
-import { continueTriage, TRIAGE_HANDLERS } from './workflow-last-review-triage.js';
+import { continueTriage, settleTriageAnswer, TRIAGE_HANDLERS, type TriageSettlement } from './workflow-last-review-triage.js';
 import { refuseWorkPastBudget } from './workflow-budget.js';
 import { workflowRetryRequest } from './e2e-baseline.js';
-import { carryingDecisions, CLASSIC_ROUTES, causeCode, DECISION_REQUESTED, type DecisionContinuations, decisionMessage, type Resolved } from './workflow-decisions.js';
+import { carryingDecisions, CLASSIC_ROUTES, causeCode, DECISION_REQUESTED, type DecisionContinuations, decisionMessage, recheck, type Resolved } from './workflow-decisions.js';
 
 const refused = (message: string): FactoryError => new FactoryError('invalid_state', message);
 const handlerOf = (request: WorkflowDecisionRequestV1, action: string): string | undefined => request.offers.find((offer) => offer.action === action)?.handler;
+// The ledger note of a resolution's settlement.
+const noteOf = (resolutionId: string): string => `Settled by workflow decision ${resolutionId}.`;
 
 // The user command a settlement or a rerun goes on as.
 export const goingOn = (handler: string): 'settle' | 'review' | undefined => (handler === 'settle_findings' ? 'settle' : handler === 'rerun_review' ? 'review' : undefined);
 
 type Store = Awaited<ReturnType<typeof validateRecovery>>['store'];
+
+// An answer consumed under its resolution's ID (inert on a replay), in the same replacement as a
+// declared settle's or rerun's decision staged as decision:<resolution ID>, or a classic-route or stop
+// continuation kept under that key. Every consumed answer keeps its continuation, with the stop it
+// answers as natively published: stop (Core's Abort), a classic-route action (its native command,
+// pinned), a settlement or rerun the workflow takes (its decision staged under the same key) or goes
+// on classic (pinned). journaled: its journal (src/execution/continuation-journal.ts) persisted with
+// the consumption, before it is applied; else (a confirmed batch's member applied in place) none.
+// inPlace: sibling answers consumed and carried out in the same write (carrySiblings). The workflow
+// decision it staged, if any.
+export async function consumeAnswer(job: Job, store: Store, checkpoint: WorkflowCheckpointV1, workflow: EffectiveWorkflow, request: WorkflowDecisionRequestV1, handler: string, resolution: string,
+  journaled: boolean, inPlace: readonly InPlace[] = []): Promise<WorkflowDecision | undefined> {
+  const going = goingOn(handler);
+  // Under the frozen fuse's caps (budgetIn: the store's verified snapshot), as the evaluator applies them everywhere.
+  const evaluated = going === undefined ? undefined : evaluateCommand(workflow, positionOf(checkpoint), going, contextOf(checkpoint, Date.now(), await budgetIn(store)));
+  const decided = evaluated?.kind === 'decision' ? evaluated.decision : undefined;
+  const original_stop = { code: request.stop_code, message: request.stop_message ?? decisionMessage(job) };
+  const kept = { action: handler as ContinuationAction, original_stop, continued_at: null, ...(journaled ? { intent: { iteration: job.iteration, effects: [] } } : {}) };
+  const record: ContinuationRecord = handler === 'stop' ? { ...kept, route: 'stop' }
+    : decided !== undefined ? { ...kept, route: 'workflow', decision: decided, destination_attempt: null } : { ...kept, route: 'classic' };
+  await store.consumeDecisionResolution(request.id, resolution, decided, record, undefined, inPlace);
+  return decided;
+}
+
+// A sibling answer carried out in place with another's consumption: its request and head resolution.
+export type InPlace = { request: string; resolution: string };
+
+// A triage's answer consumed: its step completed, its facts and decision staged (a selection's cleared
+// results too), with the consumption (and inPlace's siblings), in one write; carried out by
+// continueTriage (a cut: replayTriage).
+export async function consumeTriage(job: Job, store: Store, request: WorkflowDecisionRequestV1, handler: string, resolution: string, triage: TriageSettlement, inPlace: readonly InPlace[] = []): Promise<void> {
+  const original_stop = { code: request.stop_code, message: request.stop_message ?? decisionMessage(job) };
+  await store.consumeDecisionResolution(request.id, resolution, triage.decision, { action: handler as ContinuationAction, original_stop, continued_at: null, route: 'workflow', decision: triage.decision, destination_attempt: null }, triage, inPlace);
+}
+
+// An answered sibling: its request, its head resolution and that answer's handler.
+type Sibling = { entry: DecisionRequestEntry; resolution: WorkflowDecisionResolution; handler: string };
+
+// What an answer goes with among its siblings (the file's header): hold, recorded alone; else the
+// answered siblings applied in place and the sibling that leads (none: the answer itself leads), with
+// a leading triage's settlement.
+export type SiblingPlan = { hold: boolean; inPlace: Sibling[]; lead?: Sibling & { triage?: TriageSettlement } };
+
+// The plan of an answer (entry, handler, payload) at the job's decision stop, every check run before
+// anything is recorded: each answered sibling's own checks again (recheck; checkContinuation on the
+// ledger as the settlements before it leave it, so two settling one entry are refused; a leading
+// triage's settlement), then the answer's on what they leave (payload: what it has not applied yet).
+// invalid_state when two answers lead, or a rerun is among answers that are not all reruns.
+export async function planSiblings(ports: WorkflowPorts, job: Job, digest: string, workflow: EffectiveWorkflow, checkpoint: WorkflowCheckpointV1, entry: DecisionRequestEntry, handler: string, payload: unknown): Promise<SiblingPlan> {
+  const siblings = handler === 'stop' ? [] : pendingRequests(checkpoint.decision_requests).filter((each) => each.request.id !== entry.request.id);
+  if (siblings.some((each) => each.head === null)) {
+    return { hold: true, inPlace: [] };
+  }
+  const answered = siblings.map((each): Sibling => {
+    const resolution = each.resolutions.find((candidate) => candidate.id === each.head)!;
+    return { entry: each, resolution, handler: handlerOf(each.request, resolution.action)! };
+  });
+  const leads = answered.filter((each) => goingOn(each.handler) === undefined);
+  const kinds = [...answered.map((each) => goingOn(each.handler)), goingOn(handler)];
+  if (kinds.filter((each) => each === undefined).length > 1) {
+    throw refused('More than one of the answers at this stop runs its own command (a native command, a Stop or the last review\'s triage): change one of them to a settlement or a rerun first.');
+  }
+  // A rerun is carried out only by a rerun (the one that goes on runs the review once for them all):
+  // beside a settlement or a command, whichever went on, the review asked for would not run.
+  if (kinds.includes('review') && kinds.some((each) => each !== 'review')) {
+    throw refused('A rerun of the review goes with other reruns only: beside a settlement or a command at this stop it would not run. Change it, or the other answers, first.');
+  }
+  let ledger = await ports.store.jobs.readLedger(job.workspace, job.ticket);
+  for (const sibling of answered) {
+    await recheck(ports, job, digest, workflow, sibling.entry.request, sibling.resolution.action);
+    // Its items a cut left applied in place (settleMember wrote them, its note and time) are not refused by its own write.
+    await checkContinuation(ports, job, sibling.handler, unapplied(ledger, sibling.resolution), ledger);
+    const outcome = sibling.handler === 'settle_findings' ? settleItems(ledger, sibling.resolution.payload as SettleItem[], noteOf(sibling.resolution.id), sibling.resolution.at) : undefined;
+    ledger = outcome === undefined || typeof outcome === 'string' ? ledger : outcome.ledger;
+  }
+  await checkContinuation(ports, job, handler, payload, ledger);
+  const lead = leads[0];
+  const triage = lead !== undefined && TRIAGE_HANDLERS.includes(lead.handler)
+    ? await settleTriageAnswer(ports, job, workflow, checkpoint, lead.entry.request, lead.handler, lead.resolution.payload, lead.resolution.actor, budgetOf((await validateRecovery(ports, job)).snapshot)) : undefined;
+  return { hold: false, inPlace: answered.filter((each) => each !== lead), ...(lead === undefined ? {} : { lead: { ...lead, ...(triage === undefined ? {} : { triage }) } }) };
+}
+
+// The compatible continuation of a plan not held, once the answer (own, with its triage's settlement)
+// is recorded as its request's head. The leading answer is the plan's sibling, else own; every other
+// one is applied in place: first each settlement's ledger and events (settleMember: a repeat after a
+// cut finds its ledger written and records only the events missing), then, in one checkpoint write,
+// the leading answer consumed with its journal and every other one consumed and carried out with no
+// continuation of its own (consumeInPlace). A cut before that write leaves every answer unconsumed
+// and the job at its decision stop: the same answer given again finishes it (planSiblings and
+// resolveDecision check only what a settlement has not applied); a cut after it leaves the leading
+// answer's journal, which the pickup resumes (resumeDecisions). Then the leading answer is carried out
+// as an individual answer is, returned with its request (its classic route's native command is the
+// dispatch's to run, by its own resolution's actor). Only under the operation lock.
+export async function carrySiblings(ports: WorkflowPorts, continuations: DecisionContinuations, job: Job, store: Store, workflow: EffectiveWorkflow, plan: SiblingPlan,
+  own: Sibling & { triage?: TriageSettlement }, result: Resolved['result']): Promise<Resolved> {
+  const lead = plan.lead ?? own;
+  const inPlace = plan.lead === undefined ? plan.inPlace : [...plan.inPlace, own];
+  for (const sibling of inPlace) {
+    await (sibling.handler === 'settle_findings' ? settleMember(ports, job, sibling.resolution) : undefined);
+  }
+  const members = inPlace.map((each) => ({ request: each.entry.request.id, resolution: each.resolution.id }));
+  const { request } = lead.entry;
+  await (lead.triage !== undefined ? consumeTriage(job, store, request, lead.handler, lead.resolution.id, lead.triage, members)
+    : consumeAnswer(job, store, (await store.load())!, workflow, request, lead.handler, lead.resolution.id, true, members));
+  const carried = await continueWith(ports, continuations, job, store, request, lead.resolution, { request_id: request.id, resolution_id: lead.resolution.id, state: job.state });
+  return { result: { ...result, state: carried.result.state }, ...(carried.classic === undefined ? {} : { classic: { ...carried.classic, requestId: request.id } }) };
+}
 
 // The continuation carried out once it ran: a journaled one reconciled and finalized when every
 // effect has its proof (else left open for the pickup); one without intent marked, with its request.
@@ -92,7 +218,8 @@ async function carryOut(ports: WorkflowPorts, continuations: DecisionContinuatio
       // A native command that refused put the hold back (classicRouteEnded): the restore, done before, is made again.
       await (saved?.entry.done === true ? ports.store.jobs.write(restored) : journaledJobWrite(ports.store.jobs, 'restore_stop', restored));
     }
-    return { result, classic: { key, kind: CLASSIC_ROUTES[handler]!.kind } };
+    // The route is the resolution's actor's (the pickup's rule too: resumeDecisions), whoever gave the answer that carried it.
+    return { result, classic: { key, kind: CLASSIC_ROUTES[handler]!.kind, ...(resolution.actor === 'arbiter' ? { arbiter: true } : {}) } };
   }
   // A settlement in one ledger write (replayed as applied once written; in a journal, the saved
   // ledger), then the job goes on as the user's settle command would; a rerun goes on with the ledger
@@ -113,7 +240,9 @@ async function carryOut(ports: WorkflowPorts, continuations: DecisionContinuatio
     // A replay's settled entries: the resolution's own, settled at its time in the saved ledger.
     const ids = journal !== undefined && changed.length === 0
       ? (resolution.payload as SettleItem[]).map((item) => item.id).filter((id) => ledger.find((entry) => entry.id === id)?.settled?.at === resolution.at) : changed;
-    for (const id of ids) {
+    // An entry whose settle event the log holds already (its settlement applied in place before a cut, settleMember's) is not recorded again.
+    const logged = await settlesLoggedAt(ports, job, resolution.at);
+    for (const id of ids.filter((each) => !logged.has(each))) {
       await recordSettle(ports.store.jobs, job.workspace, job.ticket, job.iteration, ledger, id);
     }
   }
@@ -121,6 +250,43 @@ async function carryOut(ports: WorkflowPorts, continuations: DecisionContinuatio
   // Carried out once published (a replay finds the job gone on and only marks it).
   await finish(ports, job, store, key, staged, request.id);
   return { result: { ...result, state: (await ports.store.jobs.read(job.workspace, job.ticket))?.state ?? job.state } };
+}
+
+// The settle events the job's log holds at a time: the IDs of its complete user_action settle lines
+// stamped at it (a torn line proves nothing).
+async function settlesLoggedAt(ports: WorkflowPorts, job: Job, at: string): Promise<Set<string>> {
+  const text = await readFile(join(ports.store.jobs.dir(job.workspace, job.ticket), 'events.jsonl'), 'utf8').catch(() => '');
+  const ids = new Set<string>();
+  for (const line of text.split('\n').filter((each) => each.includes('"settle"'))) {
+    try {
+      const record = JSON.parse(line) as Record<string, unknown>;
+      if (record.type === 'user_action' && record.action === 'settle' && record.ts === at && typeof record.id === 'string') {
+        ids.add(record.id);
+      }
+    } catch { // a torn line records nothing
+    }
+  }
+  return ids;
+}
+
+// A confirmed batch member's settlement (src/execution/workflow-confirmation.ts), applied in place
+// without a journal: its ledger in one write (settleItems: a replay finds it applied and writes
+// nothing), then a settle event for each of its entries the ledger holds settled by it (its note, at
+// its time) that the log does not hold at that time yet: a cut between the write and the events, or
+// among the events, leaves each missing one recorded once by the replay.
+export async function settleMember(ports: WorkflowPorts, job: Job, resolution: WorkflowDecisionResolution): Promise<void> {
+  const note = noteOf(resolution.id);
+  const items = resolution.payload as SettleItem[];
+  const outcome = settleItems(await ports.store.jobs.readLedger(job.workspace, job.ticket), items, note, resolution.at);
+  if (typeof outcome === 'string') {
+    throw refused(outcome);
+  }
+  await (outcome.changed.length === 0 ? undefined : ports.store.jobs.writeLedger(job.workspace, job.ticket, outcome.ledger));
+  const logged = await settlesLoggedAt(ports, job, resolution.at);
+  for (const { id } of items) {
+    const settled = outcome.ledger.find((each) => each.id === id)?.settled;
+    await (settled?.note !== note || settled.at !== resolution.at || logged.has(id) ? undefined : recordSettle(ports.store.jobs, job.workspace, job.ticket, job.iteration, outcome.ledger, id));
+  }
 }
 
 // A classic-route continuation once its native command ended (the dispatch's; only under the lock).

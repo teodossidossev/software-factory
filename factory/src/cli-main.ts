@@ -373,7 +373,7 @@ async function serve(options: { tunnel?: 'off' } = {}): Promise<{ dashboard: URL
     execution.afterJobChange(job, from).catch((error: unknown) => console.error(error));
     reschedule(job, from);
     landingPass(job);
-  }, undefined, { onPreparationEvent: () => dashboard?.refreshJobs() }); // a run's event in MR preparation: the board's Now line
+  }, undefined, { onPreparationEvent: () => dashboard?.refreshJobs(), onCheckpoint: (w, t) => dashboard?.refreshJob(w, t) }); // a run's event in MR preparation: the board's Now line; a checkpoint-only change: the job's confirmation panel
   execution.handOverLocked().catch((error: unknown) => console.error(error));
   scheduling = true;
   void runQueue.schedule();

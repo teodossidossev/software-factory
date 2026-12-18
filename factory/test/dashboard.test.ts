@@ -53,6 +53,7 @@ import { tryLock } from '../src/pid-lock.js';
 import { followJobs, lockPath } from '../src/runner.js';
 import { WorkflowCheckpointStore } from '../src/workflow-checkpoint.js';
 import { CHECKPOINT_FILE } from '../src/workflow-checkpoint-schema.js';
+import { batchId, requestId } from '../src/workflow-decision-records.js';
 import { SNAPSHOT_FILE, workflowSnapshotDigest, type WorkflowSnapshotV1, writeWorkflowSnapshot } from '../src/workflow-snapshot.js';
 import { fixture, withDashboard } from './support/dashboard-state.js';
 import { call, git, newEnv, newRepo, putTask, runCli, script, serve, stop, temp, waitFor } from './support/harness.js';
@@ -143,8 +144,9 @@ test('dashboard: token, static files with the security headers, 404 and 405 with
     // settings.js, after skills.js and before health.js; SF-432: the Merge requests page goes,
     // mr-row.js and review-page.js with it; the push approval, push-approval.js, right after job-delivery.js; SF-440: the Digest's cards and
     // footer, digest-cards.js, right after digest-brief.js; SF-450: the Workflow page's routes and
-    // stops, workflow-stops.js, between goals.js and workflow-planning.js).
-    assert.deepEqual([...DASHBOARD_SCRIPTS], ['core.js', 'job-screens.js', 'job-delivery.js', 'push-approval.js', 'job-rounds.js', 'job-page.js', 'composer.js', 'last-review.js', 'review-results.js', 'stop-words.js', 'header.js', 'zen.js', 'board.js', 'board-cards.js', 'routing.js', 'home.js', 'ticket-page.js', 'planner.js', 'planning-source.js', 'reports.js', 'goals.js', 'workflow-stops.js', 'workflow-planning.js', 'workflow-view.js', 'workflow-editor.js', 'worklog.js', 'worklog-day.js', 'digest-brief.js', 'digest-cards.js', 'setup.js', 'engine.js', 'skills.js', 'settings.js', 'health.js', 'main.js']);
+    // stops, workflow-stops.js, between goals.js and workflow-planning.js; SF-388: the job page's
+    // confirmation of workflow proposals, workflow-confirmation.js, right before job-page.js).
+    assert.deepEqual([...DASHBOARD_SCRIPTS], ['core.js', 'job-screens.js', 'job-delivery.js', 'push-approval.js', 'job-rounds.js', 'workflow-confirmation.js', 'job-page.js', 'composer.js', 'last-review.js', 'review-results.js', 'stop-words.js', 'header.js', 'zen.js', 'board.js', 'board-cards.js', 'routing.js', 'home.js', 'ticket-page.js', 'planner.js', 'planning-source.js', 'reports.js', 'goals.js', 'workflow-stops.js', 'workflow-planning.js', 'workflow-view.js', 'workflow-editor.js', 'worklog.js', 'worklog-day.js', 'digest-brief.js', 'digest-cards.js', 'setup.js', 'engine.js', 'skills.js', 'settings.js', 'health.js', 'main.js']);
     // SF-136: every script of DASHBOARD_SCRIPTS is served as JavaScript, each with its own text (its
     // header names it); SF-137: none is longer than 2,500 lines.
     for (const file of DASHBOARD_SCRIPTS) {
@@ -2527,7 +2529,7 @@ test('dashboard (SF-040): no reviewer or subscription in the data; the subscript
   await withDashboard('dash-no-reviewer', fakeActions(), async (dashboard) => {
     const base = dashboard.url;
     const detail = JSON.parse((await fetchRaw(new URL('api/jobs/app/T-1', base))).body);
-    assert.deepEqual(Object.keys(detail).sort(), ['confirm_actions', 'delivery', 'explanation', 'gate', 'history', 'iterations', 'job', 'last_review', 'lead', 'ledger', 'mr', 'mr_title', 'settle_ids', 'steps_facts', 'stop_findings', 'visual_confirmation']);
+    assert.deepEqual(Object.keys(detail).sort(), ['confirm_actions', 'delivery', 'explanation', 'gate', 'history', 'iterations', 'job', 'last_review', 'lead', 'ledger', 'mr', 'mr_title', 'settle_ids', 'steps_facts', 'stop_findings', 'visual_confirmation', 'workflow_confirmation']);
     assert.equal(detail.last_review, null);
     const { jobs: all } = JSON.parse((await fetchRaw(new URL('api/jobs', base))).body);
     assert.ok(all.every((job: Record<string, unknown>) => !('reviewer' in job)));
@@ -2547,6 +2549,49 @@ test('dashboard (SF-040): no reviewer or subscription in the data; the subscript
       stream.close();
     }
   });
+});
+
+test('dashboard: the detail\'s workflow_confirmation is the current run\'s batches projected without a write, each reason scrubbed again (the job\'s worktree); null for a job without a checkpoint', async () => {
+  const { jobs, job } = await fixture('dash-confirmation');
+  const worktree = join(temp, 'dash-confirmation-worktree');
+  const shown: Job = { ...job, worktree };
+  const dir = jobs.dir('app', 'T-1');
+  const template = {
+    schema_version: 1, id: 'mini', limits: { iterations: null, cost_usd: null, codex_tokens: null },
+    bindings: { executors: { claude: { kind: 'agent', handler: 'claude' } }, actions: { think: { executor: 'claude', handler: 'think' } } },
+    flow: { id: 'root', kind: 'sequential', children: [{ id: 'a', executor: 'claude', action: 'think' }] },
+  };
+  const payload: WorkflowSnapshotV1 = { schema_version: 1, template_id: 'mini', workflow: buildWorkflow('mini', JSON.stringify(template)).workflow, required_check_ids: [], floor_gaps: [], command_fingerprints: {} };
+  const digest = workflowSnapshotDigest(payload);
+  await writeWorkflowSnapshot(dir, Buffer.from(JSON.stringify({ digest, payload })));
+  const held = await tryLock(lockPath(dir));
+  assert.ok('held' in held);
+  const reason = `Retry: ${worktree}/logs/tests.log shows the runner was gone.`;
+  try {
+    const store = new WorkflowCheckpointStore(dir, shown, { freeText: (text: string) => text });
+    await store.initialize({ stepId: 'a', attempt: null, iterations: 0, edgeUses: {} }, { facts: {}, results: {}, usage: { claude_usd: { total: 0, complete: true }, codex_tokens: { total: 0, complete: true } }, now: 0, edgeCapSettings: {} });
+    const fields = { workspace: 'app', ticket: 'T-1', created_at: job.created_at, snapshot_digest: digest, origin: { step_id: 'a', attempt: null, iterations: 0 }, cause: { kind: 'infrastructure' as const, code: 'tests_unavailable' as const } };
+    const request = {
+      schema_version: 1 as const, id: requestId(fields), ...fields, category: 'infrastructure_error' as const, binding: 'infra', mode: 'propose' as const,
+      offers: [{ action: 'retry', handler: 'retry', payload: { type: 'null' as const } }], evidence: [], requested_at: job.created_at, stop_code: 'tests_unavailable',
+    };
+    await store.stageDecisionRequest(request);
+    const members = [{ request_id: request.id, head: null, action: 'retry', payload: null, reason, evidence: [], attempt: 1, vendor: 'codex' as const }];
+    const batch = { workspace: 'app', ticket: 'T-1', created_at: job.created_at, snapshot_digest: digest, kind: 'urgent' as const, manual: false, members };
+    await store.stageDecisionBatch({ schema_version: 1, id: batchId(batch), ...batch, frozen_at: job.created_at, receipt: null });
+  } finally {
+    await held.held.release();
+  }
+  const bytes = await readFile(join(dir, CHECKPOINT_FILE));
+  const detail = await jobDetail(jobs, shown, true, fakeActions(), fakeSetup());
+  const [view] = detail.workflow_confirmation!.batches;
+  assert.deepEqual([view!.selector.startsWith('app/T-1@'), view!.kind, view!.receipt, view!.proposals.length], [true, 'urgent', null, 1]);
+  // Never proposed by the arbiter for this head: derived stale, the file untouched.
+  assert.equal(view!.disposition, 'stale');
+  // Relative to the worktree whatever the environment holds (a TMPDIR above it or none).
+  assert.equal(view!.proposals[0]!.reason, 'Retry: logs/tests.log shows the runner was gone.');
+  assert.deepEqual(await readFile(join(dir, CHECKPOINT_FILE)), bytes);
+  assert.equal((await jobDetail(jobs, { ...job, ticket: 'T-0', state: 'failed' }, true, fakeActions(), fakeSetup())).workflow_confirmation, null);
 });
 
 test('dashboard (SF-219): the detail\'s lead: the clock of a running job to now, and of a pushed job to its push, with the size and target of its Task copy and the norms', async () => {

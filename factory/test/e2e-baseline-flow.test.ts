@@ -142,8 +142,9 @@ const guard = (): GuardedCommand => new GuardedCommand({
 });
 
 const specs = (rows: Array<[string, string]>): { bytes: Buffer } => ({ bytes: Buffer.from(JSON.stringify({ schema_version: 1, specs: rows.map(([id, outcome]) => ({ id, outcome })) })) });
+// A stubbed target run that exited with code, its forwarder's matching ending with it.
 const ran = (run: E2eRun, code: number) => ({
-  aborted: false as const,
+  aborted: false as const, ending: { kind: 'exit' as const, code },
   record: { command: run.command, started_at: new Date(run.since!).toISOString(), ended_at: new Date().toISOString(), duration_ms: 5, exit_code: code, timed_out: false, outcome: code === 0 ? 'passed' as const : 'failed' as const, output: '', output_truncated: false, ports: [...run.ports], failed_tests: [] },
 });
 const leftovers = (worktreeRoot: string, checkout: string): string[] => [
@@ -197,6 +198,30 @@ test('target run: a detached worktree at the exact target, leftovers reclaimed f
   assert.equal(comparison.disposition, 'fixable');
   assert.equal(comparison.target_commit, at.target);
   assert.deepEqual(comparison.pairs, [{ id: 'a.cy.ts', target: 'passed' }, { id: 'c d.cy.ts', target: 'failed' }]);
+  assert.deepEqual(leftovers(at.worktreeRoot, at.checkout), []);
+});
+
+test('target run: its command\'s ending reaches the comparison; a verified SIGTERM or no ending is inconclusive before its complete mixed report, an exit of 143 is compared', async () => {
+  const at = await site('target-ending');
+  const verdicts: string[] = [];
+  for (const ending of [{ kind: 'signal' as const, signal: 'SIGTERM' as const }, undefined, { kind: 'exit' as const, code: 143 }]) {
+    const outcome = await runE2eBaseline({
+      job: { workspace: 'app', ticket: 'T-1', worktree: at.worktree, target_commit: at.target }, checkout: at.checkout, worktreeRoot: at.worktreeRoot, stateDir: at.stateDir,
+      gitLocked: (work) => work(), command: 'npm run e2e', ports: [], primary: specs([['a', 'failed'], ['b', 'failed']]), guard: guard(), signal: new AbortController().signal, env: at.env,
+      primaryHidden: [],
+      run: async (run) => {
+        run.onArtifacts!({ screenshots: [], omissions: [], specReport: specs([['a', 'passed'], ['b', 'failed']]) });
+        const { ending: _ending, ...result } = ran(run, 143);
+        return ending === undefined ? result : { ...result, ending };
+      },
+    });
+    assert.equal(outcome.kind, 'compared');
+    const comparison = (outcome as { comparison: E2eBaselineComparison }).comparison;
+    verdicts.push(`${comparison.disposition}: ${comparison.reason}`);
+  }
+  assert.deepEqual(verdicts, [
+    'inconclusive: the run at the target ended on SIGTERM', 'inconclusive: the run at the target gave no proof that it exited normally', 'fixable: 1 of the 2 failed specs passed at the target',
+  ]);
   assert.deepEqual(leftovers(at.worktreeRoot, at.checkout), []);
 });
 

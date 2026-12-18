@@ -18,11 +18,13 @@
 // writable child, the run's own artifact folder (E2E_ARTIFACT_DIR, src/e2e-artifacts.ts), is
 // collected once the sandbox has exited and goes before it. Also the
 // run's record, the Fix section of a failure, the MR text's ### Checks line and the e2e events.
+// A run at the target always has the forwarder, ports or not, which says on fd 3 how the command
+// ended (E2eResult's ending).
 // This module knows processes, sockets and text; it knows nothing about jobs or the host-wide lock.
 import { chmod, copyFile, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { constants as fsConstants } from 'node:fs';
 import { createConnection, createServer, type Server, type Socket } from 'node:net';
-import { tmpdir } from 'node:os';
+import { constants as osConstants, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import { fileURLToPath } from 'node:url';
@@ -115,8 +117,60 @@ const SELECTION_FILE = 'spec-selection.json';
 // tests it named (at most MAX_FAILED_TESTS, in order).
 export type E2eRecord = TestsRecord & { ports: number[]; failed_tests: string[] };
 
-// What a run returns, as runTestCommand does.
-export type E2eResult = { aborted: false; record: E2eRecord } | { aborted: true; changed?: string };
+// How the command of a run at the comparison's target ended, as its forwarder saw its direct child
+// (src/e2e-forward.ts, target mode): an exit code, or the signal that killed it.
+export type TargetEnding = { kind: 'exit'; code: number } | { kind: 'signal'; signal: NodeJS.Signals };
+
+// What a run returns, as runTestCommand does; ending: a run with a selection (the comparison's run at
+// the target) whose fd 3 gave a valid transcript (targetEnding).
+export type E2eResult = { aborted: false; record: E2eRecord; ending?: TargetEnding } | { aborted: true; changed?: string };
+
+// The bytes of fd 3 a run at the target keeps at most; more makes its transcript invalid.
+export const MAX_FD3_BYTES = 128;
+
+// The whole fd 3 transcript of a run at the target: "started" (the start script's handshake), then
+// the forwarder's one record, "\nexit <code>\n" (canonical decimal, 0 to 255) or "\nsignal <NAME>\n"
+// (a signal node:os knows), LF only and nothing else; the ending it gives, or undefined for any other
+// byte stream (absent, cut short, malformed, an unknown signal, a second record, extra bytes).
+export function targetEnding(transcript: Buffer): TargetEnding | undefined {
+  const match = /^started\n(?:exit (0|[1-9][0-9]{0,2})|signal (SIG[A-Z0-9]+))\n$/u.exec(transcript.toString('latin1'));
+  if (match === null) {
+    return undefined;
+  }
+  if (match[1] !== undefined) {
+    const code = Number(match[1]);
+    return code <= 255 ? { kind: 'exit', code } : undefined;
+  }
+  const signal = match[2]!;
+  return Object.hasOwn(osConstants.signals, signal) ? { kind: 'signal', signal: signal as NodeJS.Signals } : undefined;
+}
+
+// A run's fd 3 as it comes, chunk by chunk, at most MAX_FD3_BYTES (more: overflowed, never valid);
+// ending: the transcript's, read once the stream has closed.
+export class Fd3Transcript {
+  readonly #chunks: Buffer[] = [];
+  #bytes = 0;
+  #overflowed = false;
+
+  // Takes one chunk of fd 3 (SandboxSpawn.onFd3); past MAX_FD3_BYTES in all, drops what it holds.
+  readonly push = (chunk: Buffer): void => {
+    if (this.#overflowed) {
+      return;
+    }
+    this.#bytes += chunk.length;
+    if (this.#bytes > MAX_FD3_BYTES) {
+      this.#overflowed = true;
+      this.#chunks.length = 0;
+      return;
+    }
+    this.#chunks.push(chunk);
+  };
+
+  // The ending of the whole transcript (targetEnding), none after an overflow.
+  ending(): TargetEnding | undefined {
+    return this.#overflowed ? undefined : targetEnding(Buffer.concat(this.#chunks));
+  }
+}
 
 // The e2e events of a job: waiting for the host-wide lock (holder: its holder), the run started
 // (ports: [] without any; timeout_ms: the run's limit, absent in older logs), a Cypress spec started
@@ -531,11 +585,13 @@ async function inRunDirectory(run: E2eRun, dir: string, ports: number[], bridges
     await writeFile(selection, JSON.stringify(run.selection), { flag: 'wx', mode: 0o600 });
   }
   let wrapper: string[] | undefined;
-  if (ports.length > 0) {
+  // A run at the target always has the forwarder, ports or not: its fd 3 says how the command ended.
+  const transcript = selection !== undefined ? new Fd3Transcript() : undefined;
+  if (ports.length > 0 || transcript !== undefined) {
     const forwarder = join(dir, 'forward.mjs');
     await copyFile(FORWARDER, forwarder, fsConstants.COPYFILE_EXCL);
     await bridges.open(dir, ports);
-    wrapper = [process.execPath, forwarder, dir, ...ports.map(String), '--'];
+    wrapper = [process.execPath, forwarder, dir, ...(transcript !== undefined ? ['--ending'] : []), ...ports.map(String), '--'];
   }
   const failed = new FailedTests();
   // The run's own artifact folder, the only writable place of the run directory; without it the
@@ -557,10 +613,12 @@ async function inRunDirectory(run: E2eRun, dir: string, ports: number[], bridges
         failed.push(chunk, stream);
         run.onOutput?.(chunk, stream);
       },
+      ...(transcript !== undefined ? { onFd3: transcript.push } : {}),
     });
     if (result.aborted) {
       return result;
     }
+    const ending = transcript?.ending();
     // The classic outcome first, its port probe included, so nothing of the report delays it.
     const ended = await classicEnd(run, { ...result.record, ports, failed_tests: failed.finish() }, bridges, run.boundedProbes === true ? ends.left : undefined);
     // After the sandbox exited, before the run directory goes: an aborted run (during the probe
@@ -573,7 +631,7 @@ async function inRunDirectory(run: E2eRun, dir: string, ports: number[], bridges
         console.error(`The e2e run's report could not be handed on (${errorText(error)}).`);
       }
     }
-    return ended;
+    return ended.aborted || ending === undefined ? ended : { ...ended, ending };
   } finally {
     // However the run ended: what the runner left there goes, unreadable folders too.
     if (artifacts !== undefined) {

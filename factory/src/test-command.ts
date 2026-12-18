@@ -198,6 +198,8 @@ export interface TestRun {
   extraEnv?: Readonly<Record<string, string>>;
   // Each chunk of the output as it comes, by its stream.
   onOutput?: (chunk: Buffer, stream: 'stdout' | 'stderr') => void;
+  // Each raw chunk of the sandbox's fd 3 as it comes, the handshake included (SandboxSpawn.onFd3).
+  onFd3?: (chunk: Buffer) => void;
   // A workflow claim's guard: it runs the command instead of the classic sandbox (CommandGuard).
   guard?: CommandGuard;
 }
@@ -513,7 +515,7 @@ async function sandboxed(run: TestRun, cwd: string, hidden: readonly HiddenMount
   // The environment is the sandbox's, so nothing else of the factory's reaches bwrap or the command.
   const end = await spawnCommandSandbox({
     args: bwrapArgs({ command: run.command, cwd, hidden, mounts: run.mounts, wrapper: run.wrapper }), cwd, env: runEnvironment(run, heapMb),
-    deadline: limit.deadline, clock: limit.clock, signal: run.signal, onOutput: output.reader,
+    deadline: limit.deadline, clock: limit.clock, signal: run.signal, onOutput: output.reader, ...(run.onFd3 !== undefined ? { onFd3: run.onFd3 } : {}),
   });
   if (end.aborted) {
     return { aborted: true };

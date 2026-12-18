@@ -1,7 +1,9 @@
 // The E2E comparison's report contract (src/e2e-baseline-report.ts) and its file read
 // (src/e2e-artifacts.ts's specReport): the exact selection a target run must report, malformed and
 // partial reports each refused with its reason, links and files of more than one link, the bounds
-// (rows, characters, bytes), the agreement of the target's exit code with its report, and the
+// (rows, characters, bytes), the target command's ending (a signal, or none that matches its exit
+// status, proves nothing) and the order of the checks before the report, the agreement of the
+// target's exit code with its report, and the
 // comparison's evidence text with its labels redacted (an ordinal for a withheld one), read back.
 // Classic runs read no spec report and gain no field.
 import assert from 'node:assert/strict';
@@ -13,7 +15,7 @@ import { collectArtifacts, MAX_SPEC_REPORT_BYTES, SPEC_RESULTS_FILE, type SpecRe
 import {
   compareTarget, comparisonText, type E2eBaselineComparison, e2eBaselineFixContent, inconclusive, MAX_REPORT_SPECS, MAX_SPEC_ID_CHARS, parseSpecReport, primaryFailures, readComparison,
 } from '../src/e2e-baseline-report.js';
-import type { E2eRecord } from '../src/e2e-command.js';
+import type { E2eRecord, TargetEnding } from '../src/e2e-command.js';
 import { Redactor } from '../src/redact.js';
 
 const root = await mkdtemp(join(tmpdir(), 'sf-baseline-report-'));
@@ -34,6 +36,10 @@ function record(code: number | null, extra: Partial<E2eRecord> = {}): E2eRecord 
     outcome: code === 0 ? 'passed' : 'failed', output: '', output_truncated: false, ports: [], failed_tests: [], ...extra,
   };
 }
+
+// The comparison with the ending that matches the record's exit (none without an exit): its command exited normally.
+const compare = (failed: readonly string[], run: E2eRecord, read: SpecReportRead | undefined, target: string): E2eBaselineComparison =>
+  compareTarget(failed, run, read, target, run.exit_code === null ? undefined : { kind: 'exit', code: run.exit_code });
 
 test('report: a valid report reads back; absent, unreadable, not UTF-8, not JSON, another version and an empty list are each refused with a reason', () => {
   assert.deepEqual(parseSpecReport(report([['a.cy.ts', 'failed'], ['b.cy.ts', 'passed']])), { report: { schema_version: 1, specs: [{ id: 'a.cy.ts', outcome: 'failed' }, { id: 'b.cy.ts', outcome: 'passed' }] } });
@@ -90,47 +96,87 @@ test('primary: the job run lists every failed spec as failed; a report with none
 
 test('selection: the target must report exactly the selected specs, each passed, failed, missing or skipped', () => {
   const selected = ['a', 'b'];
-  const extra = compareTarget(selected, record(1), report([['a', 'failed'], ['b', 'failed'], ['c', 'failed']]), TARGET);
+  const extra = compare(selected, record(1), report([['a', 'failed'], ['b', 'failed'], ['c', 'failed']]), TARGET);
   assert.equal(extra.disposition, 'inconclusive');
   assert.equal(extra.reason, 'the run at the target reported a spec that was not selected');
   assert.deepEqual(extra.pairs, [{ id: 'a', target: 'not run' }, { id: 'b', target: 'not run' }]);
-  const partial = compareTarget(selected, record(1), report([['a', 'failed']]), TARGET);
+  const partial = compare(selected, record(1), report([['a', 'failed']]), TARGET);
   assert.equal(partial.disposition, 'inconclusive');
   assert.equal(partial.reason, 'the run at the target did not report every selected spec');
-  const missing = compareTarget(selected, record(1), report([['a', 'failed'], ['b', 'missing']]), TARGET);
+  const missing = compare(selected, record(1), report([['a', 'failed'], ['b', 'missing']]), TARGET);
   assert.equal(missing.disposition, 'inconclusive');
   assert.equal(missing.reason, '1 of the 2 selected specs was missing or skipped at the target');
   assert.deepEqual(missing.pairs, [{ id: 'a', target: 'failed' }, { id: 'b', target: 'missing' }]);
-  const skipped = compareTarget(selected, record(1), report([['a', 'skipped'], ['b', 'skipped']]), TARGET);
+  const skipped = compare(selected, record(1), report([['a', 'skipped'], ['b', 'skipped']]), TARGET);
   assert.equal(skipped.reason, '2 of the 2 selected specs were missing or skipped at the target');
   // A pass beside a missing spec is still inconclusive: no Fix is due on a partial comparison.
-  assert.equal(compareTarget(selected, record(1), report([['a', 'passed'], ['b', 'missing']]), TARGET).disposition, 'inconclusive');
+  assert.equal(compare(selected, record(1), report([['a', 'passed'], ['b', 'missing']]), TARGET).disposition, 'inconclusive');
 });
 
 test('verdict: every spec failed again is reproduced, any that passed is fixable; the times and target are kept', () => {
-  const reproduced = compareTarget(['a', 'b'], record(1), report([['b', 'failed'], ['a', 'failed']]), TARGET);
+  const reproduced = compare(['a', 'b'], record(1), report([['b', 'failed'], ['a', 'failed']]), TARGET);
   assert.deepEqual(reproduced, {
     disposition: 'reproduced', target_commit: TARGET, started_at: '2026-12-15T10:00:00.000Z', ended_at: '2026-12-15T10:01:00.000Z', reason: 'every failed spec also failed at the target',
     pairs: [{ id: 'a', target: 'failed' }, { id: 'b', target: 'failed' }],
   });
-  const fixable = compareTarget(['a', 'b'], record(1), report([['a', 'passed'], ['b', 'failed']]), TARGET);
+  const fixable = compare(['a', 'b'], record(1), report([['a', 'passed'], ['b', 'failed']]), TARGET);
   assert.equal(fixable.disposition, 'fixable');
   assert.equal(fixable.reason, '1 of the 2 failed specs passed at the target');
-  const all = compareTarget(['a', 'b'], record(0), report([['a', 'passed'], ['b', 'passed']]), TARGET);
+  const all = compare(['a', 'b'], record(0), report([['a', 'passed'], ['b', 'passed']]), TARGET);
   assert.equal(all.disposition, 'fixable');
 });
 
 test('exit agreement: a normal exit, 0 exactly when every spec passed; a timeout, a run that could not happen or no exit is inconclusive', () => {
   const passed = report([['a', 'passed']]);
   const failed = report([['a', 'failed']]);
-  assert.equal(compareTarget(['a'], record(1), passed, TARGET).reason, 'the run at the target exited with 1, which disagrees with its spec report');
-  assert.equal(compareTarget(['a'], record(0), failed, TARGET).reason, 'the run at the target exited with 0, which disagrees with its spec report');
-  assert.equal(compareTarget(['a'], record(1), failed, TARGET).disposition, 'reproduced');
-  assert.equal(compareTarget(['a'], record(null, { timed_out: true }), failed, TARGET).reason, 'the run at the target timed out');
-  assert.equal(compareTarget(['a'], record(null, { outcome: 'unavailable', reason: 'nothing answers on 127.0.0.1:4200' }), failed, TARGET).reason,
+  assert.equal(compare(['a'], record(1), passed, TARGET).reason, 'the run at the target exited with 1, which disagrees with its spec report');
+  assert.equal(compare(['a'], record(0), failed, TARGET).reason, 'the run at the target exited with 0, which disagrees with its spec report');
+  assert.equal(compare(['a'], record(1), failed, TARGET).disposition, 'reproduced');
+  assert.equal(compare(['a'], record(null, { timed_out: true }), failed, TARGET).reason, 'the run at the target timed out');
+  assert.equal(compare(['a'], record(null, { outcome: 'unavailable', reason: 'nothing answers on 127.0.0.1:4200' }), failed, TARGET).reason,
     'the run at the target could not happen (nothing answers on 127.0.0.1:4200)');
-  assert.equal(compareTarget(['a'], record(null), failed, TARGET).reason, 'the run at the target did not exit normally');
-  assert.equal(compareTarget(['a'], record(1), { absent: true }, TARGET).reason, 'the run at the target: the run left no spec report');
+  assert.equal(compare(['a'], record(null), failed, TARGET).reason, 'the run at the target did not exit normally');
+  assert.equal(compare(['a'], record(1), { absent: true }, TARGET).reason, 'the run at the target: the run left no spec report');
+});
+
+test('ending: a complete mixed report proves nothing after a verified SIGTERM, without an ending or with one that disagrees with the exit status; an exit of 143 by the command itself is compared', () => {
+  const mixed = report([['a', 'passed'], ['b', 'failed']]);
+  const at = (ending: TargetEnding | undefined, code = 143): E2eBaselineComparison => compareTarget(['a', 'b'], record(code), mixed, TARGET, ending);
+  const notRun = [{ id: 'a', target: 'not run' }, { id: 'b', target: 'not run' }];
+  const term = at({ kind: 'signal', signal: 'SIGTERM' });
+  assert.deepEqual(term, {
+    disposition: 'inconclusive', target_commit: TARGET, started_at: '2026-12-15T10:00:00.000Z', ended_at: '2026-12-15T10:01:00.000Z', reason: 'the run at the target ended on SIGTERM', pairs: notRun,
+  });
+  assert.equal(at({ kind: 'signal', signal: 'SIGKILL' }, 137).reason, 'the run at the target ended on SIGKILL');
+  const proofless = 'the run at the target gave no proof that it exited normally';
+  for (const [name, ending, code] of [
+    ['absent', undefined, 143], ['exit mismatch', { kind: 'exit', code: 1 }, 143], ['exit mismatch by 128', { kind: 'exit', code: 15 }, 143],
+    ['signal mismatch', { kind: 'signal', signal: 'SIGKILL' }, 143], ['signal against its own number', { kind: 'signal', signal: 'SIGTERM' }, 15],
+    ['absent on exit 0', undefined, 0],
+  ] as Array<[string, TargetEnding | undefined, number]>) {
+    const comparison = at(ending, code);
+    assert.deepEqual([comparison.disposition, comparison.reason, comparison.pairs], ['inconclusive', proofless, notRun], name);
+  }
+  // A normal exit of 143 goes on to the report and its agreement rules.
+  assert.deepEqual([at({ kind: 'exit', code: 143 }).disposition, at({ kind: 'exit', code: 143 }).reason], ['fixable', '1 of the 2 failed specs passed at the target']);
+  assert.equal(compareTarget(['a', 'b'], record(143), report([['a', 'failed'], ['b', 'failed']]), TARGET, { kind: 'exit', code: 143 }).disposition, 'reproduced');
+  assert.equal(compareTarget(['a'], record(143), report([['a', 'passed']]), TARGET, { kind: 'exit', code: 143 }).reason, 'the run at the target exited with 143, which disagrees with its spec report');
+});
+
+test('order: a timeout before a run that could not happen, that before no exit status, and that before the ending', () => {
+  const mixed = report([['a', 'passed'], ['b', 'failed']]);
+  const term: TargetEnding = { kind: 'signal', signal: 'SIGTERM' };
+  const reason = (run: E2eRecord, ending?: TargetEnding): string => compareTarget(['a', 'b'], run, mixed, TARGET, ending).reason;
+  assert.equal(reason(record(143, { timed_out: true, outcome: 'unavailable', reason: 'x' }), term), 'the run at the target timed out');
+  assert.equal(reason(record(null, { timed_out: true, outcome: 'unavailable' })), 'the run at the target timed out');
+  assert.equal(reason(record(127, { outcome: 'unavailable', reason: 'the command was not found (exit 127)' }), term), 'the run at the target could not happen (the command was not found (exit 127))');
+  assert.equal(reason(record(null, { outcome: 'unavailable' })), 'the run at the target could not happen');
+  assert.equal(reason(record(null), term), 'the run at the target did not exit normally');
+  assert.equal(reason(record(null), { kind: 'exit', code: 1 }), 'the run at the target did not exit normally');
+  assert.equal(reason(record(null)), 'the run at the target did not exit normally');
+  // The ending before the report: an absent report is not reached.
+  assert.equal(compareTarget(['a'], record(1), { absent: true }, TARGET, term).reason, 'the run at the target gave no proof that it exited normally');
+  assert.equal(compareTarget(['a'], record(143), { absent: true }, TARGET, term).reason, 'the run at the target ended on SIGTERM');
 });
 
 test('file: read only when asked, as a regular file of a single link within 256 KiB; a link, a hard link, a folder or a larger file is refused; classic reads none', async () => {

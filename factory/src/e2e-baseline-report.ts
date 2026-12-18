@@ -14,8 +14,9 @@
 // The comparison is kept as baseline-comparison.txt beside the job's e2e attempt (src/result-evidence.ts):
 // the target commit, the times known, the verdict, its reason and each selected spec's two
 // outcomes, every label redacted (comparisonText) and an ordinal in place of a withheld one.
+import { constants as osConstants } from 'node:os';
 import { MAX_SPEC_REPORT_BYTES, type SpecReportRead } from './e2e-artifacts.js';
-import type { E2eRecord } from './e2e-command.js';
+import type { E2eRecord, TargetEnding } from './e2e-command.js';
 import type { Redactor } from './redact.js';
 import { cleanOutput, fence, fixEnding, inlineCommand } from './test-command.js';
 
@@ -132,12 +133,19 @@ export function primaryFailures(read: SpecReportRead | undefined): { failed: str
   return failed.length === 0 ? { invalid: "the job's run failed but its spec report lists no failed spec" } : { failed };
 }
 
-// The comparison of the job's failed specs (failed, in order) with the target run: its record and
-// its report. Inconclusive when the run did not end normally (a timeout, a run that could not
-// happen, no exit code), its report is invalid, names another set of specs than those selected or
+// Whether the command's ending (its forwarder's record on fd 3) agrees with the sandbox's exit
+// status: an exit by that status itself, a signal by 128 plus its number.
+const endingAgrees = (ending: TargetEnding, status: number): boolean => (ending.kind === 'exit' ? ending.code === status : 128 + osConstants.signals[ending.signal] === status);
+
+// The comparison of the job's failed specs (failed, in order) with the target run: its record, its
+// report and how its command ended (ending: the forwarder's record, absent when its fd 3 gave none
+// that is valid). Inconclusive when the run did not end normally (a timeout, a run that could not
+// happen, no exit code, then an ending that is absent or disagrees with the exit status, or a signal
+// that killed the command), its report is invalid, names another set of specs than those selected or
 // disagrees with the exit code (0 exactly when every spec passed), or a spec was missing or skipped;
-// otherwise reproduced when every spec failed again, else fixable.
-export function compareTarget(failed: readonly string[], record: E2eRecord, read: SpecReportRead | undefined, target: string): E2eBaselineComparison {
+// otherwise reproduced when every spec failed again, else fixable. An exit of 143 by the command's
+// own exit is an exit like any other.
+export function compareTarget(failed: readonly string[], record: E2eRecord, read: SpecReportRead | undefined, target: string, ending?: TargetEnding): E2eBaselineComparison {
   const times = { started_at: record.started_at, ended_at: record.ended_at };
   const notRun = (reason: string): E2eBaselineComparison => ({ disposition: 'inconclusive', target_commit: target, ...times, reason, pairs: failed.map((id) => ({ id, target: 'not run' })) });
   if (record.timed_out) {
@@ -148,6 +156,12 @@ export function compareTarget(failed: readonly string[], record: E2eRecord, read
   }
   if (record.exit_code === null) {
     return notRun('the run at the target did not exit normally');
+  }
+  if (ending === undefined || !endingAgrees(ending, record.exit_code)) {
+    return notRun('the run at the target gave no proof that it exited normally');
+  }
+  if (ending.kind === 'signal') {
+    return notRun(`the run at the target ended on ${ending.signal}`);
   }
   const parsed = parseSpecReport(read);
   if ('invalid' in parsed) {

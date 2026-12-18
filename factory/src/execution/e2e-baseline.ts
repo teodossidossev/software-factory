@@ -497,5 +497,6 @@ async function atTarget(input: E2eBaselineRun, path: string, target: string, ids
   if (result.record.stop_code === 'sandbox_integrity_changed') {
     return { kind: 'integrity', changed: 'a protected path of the target worktree' };
   }
-  return { kind: 'compared', comparison: compareTarget(ids, result.record, read, target) };
+  // The command's ending only for the verdict: no record keeps it.
+  return { kind: 'compared', comparison: compareTarget(ids, result.record, read, target, result.ending) };
 }

@@ -9,7 +9,7 @@
 // bwrap there (an exec of the command, no sandbox), as do the forwarder's own tests, which run it
 // alone, outside any sandbox, on a free port.
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { createServer, type Server } from 'node:net';
@@ -18,9 +18,12 @@ import { delimiter, dirname, join } from 'node:path';
 import { after, before, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
-  E2E_FAILED_PREFIX, E2E_PORT_PROBE_MS, type E2eRecord, e2eChecksLine, e2eFixContent, FailedTests, MAX_FAILED_TESTS, runE2eCommand,
+  E2E_FAILED_PREFIX, E2E_PORT_PROBE_MS, type E2eRecord, e2eChecksLine, e2eFixContent, FailedTests, Fd3Transcript, MAX_FAILED_TESTS, MAX_FD3_BYTES, runE2eCommand, type TargetEnding, targetEnding,
 } from '../src/e2e-command.js';
-import type { E2eArtifacts } from '../src/e2e-artifacts.js';
+import type { E2eArtifacts, SpecReportRead } from '../src/e2e-artifacts.js';
+import { compareTarget } from '../src/e2e-baseline-report.js';
+import { buildWorkflow } from '../src/workflow.js';
+import { workflowSnapshotDigest, type WorkflowSnapshotV1, writeWorkflowSnapshot } from '../src/workflow-snapshot.js';
 import { GuardedCommand } from '../src/execution/workflow-command-launch.js';
 import { E2E_RUNNER, e2eEvent } from '../src/execution/events.js';
 import { bwrapArgs, cleanOutput, configChangedReason, NODE_HEAP_REASON, type TestsRecord } from '../src/test-command.js';
@@ -591,8 +594,12 @@ test('a run directory whose socket paths would be longer than 107 bytes makes th
 });
 
 // Runs the forwarder alone, outside any sandbox: its fd 3 read as the runner reads it.
-async function forward(dir: string, port: number, command: string): Promise<{ code: number | null; started: string; stdout: string; stderr: string }> {
-  const child = spawn(process.execPath, [FORWARDER, dir, String(port), '--', '/bin/sh', '-c', START_SCRIPT, 'sh', command], { stdio: ['ignore', 'pipe', 'pipe', 'pipe'] });
+const forward = (dir: string, port: number, command: string): Promise<{ code: number | null; started: string; stdout: string; stderr: string }> =>
+  forwardWith([dir, String(port), '--', '/bin/sh', '-c', START_SCRIPT, 'sh', command]);
+
+// The forwarder alone on its argv.
+async function forwardWith(args: readonly string[]): Promise<{ code: number | null; started: string; stdout: string; stderr: string }> {
+  const child = spawn(process.execPath, [FORWARDER, ...args], { stdio: ['ignore', 'pipe', 'pipe', 'pipe'] });
   const seen = { started: '', stdout: '', stderr: '' };
   (child.stdio[3] as NodeJS.ReadableStream).on('data', (chunk: Buffer) => (seen.started += chunk.toString('utf8')));
   child.stdout!.on('data', (chunk: Buffer) => (seen.stdout += chunk.toString('utf8')));
@@ -628,6 +635,140 @@ test("the forwarder: a listened port piped to its socket, started only once boun
   } finally {
     await closeServer(behind);
   }
+});
+
+test('the forwarder in target mode: started then exactly one ending on fd 3, with a port and without; its own usage error; a legacy argv keeps the legacy one', async () => {
+  const dir = await realpath(await mkdtemp(join(tmp, 'fwd-')));
+  const port = await freePort();
+  const behind = createServer((socket) => socket.end('via-socket'));
+  await new Promise<void>((resolve) => behind.listen(join(dir, `${port}.sock`), resolve));
+  const start = (command: string): string[] => ['--', '/bin/sh', '-c', START_SCRIPT, 'sh', command];
+  try {
+    for (const ports of [[String(port)], []]) {
+      const exited = await forwardWith([dir, '--ending', ...ports, ...start('echo out; exit 3')]);
+      assert.deepEqual(exited, { code: 3, started: 'started\nexit 3\n', stdout: 'out\n', stderr: '' }, `exit, ports ${ports.join()}`);
+      assert.deepEqual(await forwardWith([dir, '--ending', ...ports, ...start('exit 143')]), { code: 143, started: 'started\nexit 143\n', stdout: '', stderr: '' });
+      assert.deepEqual(await forwardWith([dir, '--ending', ...ports, ...start('exit 0')]), { code: 0, started: 'started\nexit 0\n', stdout: '', stderr: '' });
+      assert.deepEqual(await forwardWith([dir, '--ending', ...ports, ...start('kill -TERM $$')]), { code: 143, started: 'started\nsignal SIGTERM\n', stdout: '', stderr: '' });
+      assert.deepEqual(await forwardWith([dir, '--ending', ...ports, ...start('kill -KILL $$')]), { code: 137, started: 'started\nsignal SIGKILL\n', stdout: '', stderr: '' });
+      // A descendant's signal the shell reports as 128 + n is the shell's own exit.
+      assert.deepEqual(await forwardWith([dir, '--ending', ...ports, ...start("sh -c 'kill -TERM $$' 2>/dev/null; exit $?")]), { code: 143, started: 'started\nexit 143\n', stdout: '', stderr: '' });
+    }
+    const usage = 'e2e-forward: usage: e2e-forward <run directory> --ending [<port>...] -- /bin/sh <argument>...\n';
+    for (const args of [
+      [dir, '--ending'], [dir, '--ending', String(port)], [dir, '--ending', '0', ...start('true')], [dir, '--ending', '65536', ...start('true')], [dir, '--ending', 'x', ...start('true')],
+      [dir, '--ending', '--', '/usr/bin/touch', join(dir, 'other')], [dir, '--ending', '--'], [dir, '--ending', '--', '/bin/sh'], [dir, '--ending', String(port), '--', '/bin/sh'],
+    ]) {
+      assert.deepEqual(await forwardWith(args), { code: 1, started: '', stdout: '', stderr: usage }, args.join(' '));
+    }
+    const legacy = 'e2e-forward: usage: e2e-forward <run directory> <port>... -- /bin/sh <argument>...\n';
+    // --ending anywhere but right after the run directory, or no port without it: the legacy argv.
+    for (const args of [[dir, String(port), '--ending', ...start('true')], [dir, ...start('true')]]) {
+      assert.deepEqual(await forwardWith(args), { code: 1, started: '', stdout: '', stderr: legacy }, args.join(' '));
+    }
+    assert.equal(existsSync(join(dir, 'other')), false);
+  } finally {
+    await closeServer(behind);
+  }
+});
+
+test('targetEnding and Fd3Transcript: only "started" then one exit or signal record, LF-ended, in any chunks; anything else, or more than 128 bytes, is no ending', () => {
+  const of = (...chunks: string[]): TargetEnding | undefined => {
+    const transcript = new Fd3Transcript();
+    for (const chunk of chunks) {
+      transcript.push(Buffer.from(chunk, 'latin1'));
+    }
+    return transcript.ending();
+  };
+  // Coalesced and split at every byte.
+  const exit = 'started\nexit 143\n';
+  assert.deepEqual(of(exit), { kind: 'exit', code: 143 });
+  for (let at = 0; at <= exit.length; at += 1) {
+    assert.deepEqual(of(exit.slice(0, at), exit.slice(at)), { kind: 'exit', code: 143 }, `split at ${at}`);
+  }
+  assert.deepEqual(of(...'started\nsignal SIGTERM\n'), { kind: 'signal', signal: 'SIGTERM' });
+  assert.deepEqual(of('started', '\nsignal SIGKILL\n'), { kind: 'signal', signal: 'SIGKILL' });
+  assert.deepEqual([of('started\nexit 0\n'), of('started\nexit 255\n')], [{ kind: 'exit', code: 0 }, { kind: 'exit', code: 255 }]);
+  for (const bad of [
+    '', 'started', 'started\n', '\nexit 0\n', 'exit 0\n', 'started\nexit', 'started\nexit 1', 'started\nsignal SIGTERM', 'started\nsignal \n',
+    'started\nexit 256\n', 'started\nexit 01\n', 'started\nexit -1\n', 'started\nexit +1\n', 'started\nexit 1.0\n', 'started\nexit  1\n', 'started\nexit 1\r\n', 'started\r\nexit 1\n',
+    'started\nsignal SIGNOPE\n', 'started\nsignal sigterm\n', 'started\nsignal TERM\n', 'started\nsignal 15\n', 'started\nsignal constructor\n', 'started\nsignal SIGTERM \n',
+    'started\nexit 0\nexit 0\n', 'started\nexit 0\nsignal SIGTERM\n', 'startedstarted\nexit 0\n', 'started\nexit 0\n\n', 'started\nexit 0\nx', 'Started\nexit 0\n', 'started\nexit 0\né',
+  ]) {
+    assert.equal(of(bad), undefined, JSON.stringify(bad));
+    assert.equal(targetEnding(Buffer.from(bad, 'latin1')), undefined, JSON.stringify(bad));
+  }
+  // Overflow: invalid whatever follows, at exactly one byte past MAX_FD3_BYTES; at it, the bytes decide.
+  const padded = `started\nexit 1${' '.repeat(MAX_FD3_BYTES)}\n`;
+  assert.equal(of(padded.slice(0, MAX_FD3_BYTES + 1)), undefined);
+  assert.equal(of('x'.repeat(MAX_FD3_BYTES + 1), exit), undefined);
+  assert.equal(of(exit, 'x'.repeat(MAX_FD3_BYTES)), undefined);
+  assert.equal(of(exit.padStart(MAX_FD3_BYTES, 'x')), undefined, 'at the limit, invalid bytes');
+});
+
+// The spec report of a target run with one selected spec passed and one failed, then how the top
+// shell ends.
+const mixedReport = (end: string): string =>
+  `printf '%s' '${JSON.stringify({ schema_version: 1, specs: [{ id: 'a.cy.ts', outcome: 'passed' }, { id: 'b.cy.ts', outcome: 'failed' }] })}' > "$E2E_ARTIFACT_DIR/spec-results.json"; ${end}`;
+
+// A guard for the target run whose launch is allowed, bwrap the real one or the harness's fake.
+async function targetGuard(): Promise<GuardedCommand> {
+  const [stateDir, configDir] = [join(root, 'state'), join(root, 'config')];
+  const jobDir = join(stateDir, 'jobs', 'app', 'T-1');
+  for (const dir of [jobDir, configDir]) {
+    await mkdir(dir, { recursive: true });
+  }
+  // The job's verified workflow snapshot, without which the guard refuses: one e2e step.
+  const template = {
+    schema_version: 1, id: 'mini', limits: { iterations: null, cost_usd: null, codex_tokens: null },
+    bindings: { executors: { command: { kind: 'command', handler: 'command' } }, actions: { e2e: { executor: 'command', handler: 'e2e' } }, commands: { e2e: { setting: 'e2e_command' } } },
+    flow: { id: 'root', kind: 'sequential', children: [{ id: 'run_e2e', executor: 'command', action: 'e2e', command: 'e2e', lock: null, ports: [] }] },
+  };
+  const payload: WorkflowSnapshotV1 = {
+    schema_version: 1, template_id: 'mini', workflow: buildWorkflow('mini', JSON.stringify(template)).workflow, required_check_ids: [], floor_gaps: [], command_fingerprints: { e2e: null },
+  };
+  await writeWorkflowSnapshot(jobDir, Buffer.from(JSON.stringify({ digest: workflowSnapshotDigest(payload), payload })));
+  return new GuardedCommand({
+    context: { workspace: 'app', ticket: 'T-1', created_at: '2026-12-15T09:00:00.000Z', snapshot_digest: 'd'.repeat(64), step_id: 'run_e2e', attempt: null, iterations: 0, executor: { kind: 'command', handler: 'e2e' } },
+    jobDir, stateDir, configDir, env: { HOME: root, PATH: process.env.PATH }, platform: 'linux', skillSources: [], credentials: [], lock: undefined, ports: undefined, resolvedPorts: [],
+    bwrapPath: bubblewrapStarts() ? spawnSync('sh', ['-c', 'command -v bwrap'], { encoding: 'utf8' }).stdout.trim() : join(fakeBwrapBin, 'bwrap'),
+  });
+}
+
+for (const [guarded, withPort] of [[false, false], [true, false], [false, true], [true, true]] as const) {
+  const name = `Target reports distinguish SIGTERM from exit 143: ${guarded ? 'a guarded run' : 'an unguarded run'} ${withPort ? 'with one forwarded port' : 'without ports'}`;
+  (withPort ? sandboxTest : test)(name, async () => {
+    // Kept live through the probe after the failed run.
+    const host = await hostServer('host');
+    try {
+      const verdicts: string[] = [];
+      for (const end of ['kill -TERM $$', 'exit 143']) {
+        let read: SpecReportRead | undefined;
+        const guard = guarded ? await targetGuard() : undefined;
+        const result = await run(mixedReport(end), {
+          ports: withPort ? [host.port] : [], env: withPort ? process.env : anyBwrap(), selection: ['a.cy.ts', 'b.cy.ts'], specReport: true,
+          onArtifacts: (artifacts) => (read = artifacts.specReport), ...(guard !== undefined ? { guard } : {}),
+        });
+        assert.equal(result.aborted, false, end);
+        const { record, ending } = result as Extract<typeof result, { aborted: false }>;
+        assert.deepEqual([record.exit_code, record.outcome, record.timed_out], [143, 'failed', false], `${end}: ${record.reason ?? ''} ${guard?.refusal?.reason ?? ''} ${record.output}`);
+        assert.deepEqual(ending, end === 'exit 143' ? { kind: 'exit', code: 143 } : { kind: 'signal', signal: 'SIGTERM' }, end);
+        const comparison = compareTarget(['a.cy.ts', 'b.cy.ts'], record, read, 'c'.repeat(40), ending);
+        verdicts.push(`${comparison.disposition}: ${comparison.reason}`);
+      }
+      assert.deepEqual(verdicts, ['inconclusive: the run at the target ended on SIGTERM', 'fixable: 1 of the 2 failed specs passed at the target']);
+      assert.deepEqual(await leftDirs(), []);
+    } finally {
+      await closeServer(host.server);
+    }
+  });
+}
+
+test('a run without a selection has no ending, its forwarder in the legacy mode or none', async () => {
+  const result = await run('exit 143', { env: anyBwrap() });
+  assert.equal(result.aborted, false);
+  assert.equal('ending' in result, false);
+  assert.equal((result as Extract<typeof result, { aborted: false }>).record.exit_code, 143);
 });
 
 test('EC-9 bwrapArgs: the mounts after the hidden paths, the wrapper before the start script', () => {

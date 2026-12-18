@@ -31,6 +31,9 @@ export interface SandboxSpawn {
   onOutput?: (chunk: Buffer, stream: 'stdout' | 'stderr') => void;
   // Told once when the handshake comes on fd 3.
   onStarted?: () => void;
+  // Every chunk that comes on fd 3, raw, the handshake included (the e2e comparison's run at the
+  // target reads its command's ending there, src/e2e-command.ts); any of them marks the start.
+  onFd3?: (chunk: Buffer) => void;
 }
 
 // How a spawn ended: bwrap could not be spawned (its error), or it ended with an exit code or a
@@ -94,11 +97,12 @@ export function spawnCommandSandbox(options: SandboxSpawn): Promise<SandboxEnd> 
         earlyStderr += chunk.toString('utf8');
       }
     });
-    (child.stdio[3] as NodeJS.ReadableStream).on('data', () => {
+    (child.stdio[3] as NodeJS.ReadableStream).on('data', (chunk: Buffer) => {
       if (!started) {
         started = true;
         options.onStarted?.();
       }
+      options.onFd3?.(chunk);
     });
     let settled = false;
     const done = (end: SandboxEnd): void => {

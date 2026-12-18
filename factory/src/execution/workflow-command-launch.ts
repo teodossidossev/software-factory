@@ -437,6 +437,7 @@ export async function runGuardedCommand(launch: WorkflowCommandLaunch, run: Test
     const end = await spawnCommandSandbox({
       bwrap: launch.bwrapPath, args: bwrapArgs({ command: run.command, cwd: prepared.cwd, hidden: prepared.hidden, mounts: [...guardMounts(prepared, !readOnly), ...(run.mounts ?? [])], wrapper: run.wrapper, readOnly }),
       cwd: prepared.cwd, env: runEnvironment(run, heapMb), deadline, clock, signal: AbortSignal.any([run.signal, hooked.signal]), onOutput: gate.reader,
+      ...(run.onFd3 !== undefined ? { onFd3: run.onFd3 } : {}),
       onStarted: () => {
         gate.started();
         void hooks?.onStarted();

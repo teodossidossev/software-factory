@@ -8,7 +8,7 @@
 // alone: two allocations in one resume commit one, another runner or a process without the lock
 // changes no byte, and the classic routing neither makes nor reads one.
 import assert from 'node:assert/strict';
-import { execFileSync, spawn } from 'node:child_process';
+import { type ChildProcess, execFileSync, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { chmod, cp, link, mkdir, readdir, readFile, rename, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { basename, join } from 'node:path';
@@ -30,7 +30,8 @@ import { type Job, JobStore, now } from '../src/jobs.js';
 import { liveOwner, startTime, tryLock, withLock } from '../src/pid-lock.js';
 import { Redactor } from '../src/redact.js';
 import { saveRegistry } from '../src/registry.js';
-import { enqueue, followJobs, hasRequests, heldSay, heldSays, lockPath, requeueSay, retireSay, runJob, type RunnerRequest, Runners, sayDelivered, sayMarker, sayScope, takeRequest } from '../src/runner.js';
+import { advisoryPaths, enqueue, followJobs, hasRequests, heldSay, heldSays, lockPath, requeueSay, retireSay, runJob, type RunnerRequest, Runners, sayDelivered, sayMarker, sayScope, takeRequest } from '../src/runner.js';
+import { advisoryOnly, MARKER_STUCK, RUNNER_REPLACED } from '../src/runner-advisory.js';
 import { batchId, requestId } from '../src/workflow-decision-records.js';
 import { readWorkflowConfirmation } from '../src/workflow-confirmation.js';
 import { ARBITER_RULES_VERSION } from '../src/workflow-arbiter.js';
@@ -2319,5 +2320,294 @@ for (const broken of ['unreadable', 'missing', 'partial'] as const) test(`the co
     assert.deepEqual(jobActions(stopped, { ledger: [], review: undefined, gate: undefined, mrHost: null }, new Date()).actions.map((action) => action.action).includes('retry'), true);
   } finally {
     await stop(served);
+  }
+});
+
+// SF-398: the advisory marker's protocol (src/runner-advisory.ts). A runner kept alive only by advisory work (a pending
+// screenshot judgement) counts as settled for delivery (approve, MR creation, the automatic landing: Runners.settled) and
+// is left running; a request queued, being applied, or answered and not collected never is.
+
+// Until check holds (at most 10 s).
+async function soon(check: () => Promise<boolean>, what: string): Promise<void> {
+  for (const deadline = Date.now() + 10_000; !(await check());) {
+    assert.ok(Date.now() < deadline, `timed out waiting for ${what}`);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+}
+
+// The advisory marker of the job folder dir: its pid and nonce; undefined without one.
+async function markerOf(dir: string): Promise<{ pid: string; nonce: string } | undefined> {
+  const [pid, nonce] = (await readFile(join(dir, 'runner-advisory'), 'utf8').catch(() => '')).trim().split(' ');
+  return pid !== undefined && pid !== '' && nonce !== undefined ? { pid, nonce } : undefined;
+}
+
+// A real runner loop (runJob) in a child process: work that never goes idle, advisory or busy, until SIGUSR2 ends it; its
+// stop() and its settle leave marks in the job's folder.
+const ADVISORY_CHILD = [
+  'const [runnerUrl, dir, mode] = process.argv.slice(1);',
+  'const { runJob } = await import(runnerUrl);',
+  'const { writeFileSync } = await import("node:fs");',
+  'let done = false;',
+  'process.on("SIGUSR2", () => (done = true));',
+  'await runJob(dir, { apply: async () => undefined, resume: async () => undefined, recover: async () => undefined, get idle() { return done; }, get advisory() { return mode === "advisory" && !done; },',
+  '  stop: async () => writeFileSync(`${dir}/stopped`, "") }, { pollMs: 10, settle: async () => writeFileSync(`${dir}/settled`, "") });',
+].join('\n');
+
+test('settlement: a runner that runs nothing but advisory work marks itself (pid and nonce) and counts as settled at once, left running; a busy runner still holds the job', async () => {
+  const jobs = new JobStore(join(temp, 'advisory-state'));
+  const runnerUrl = new URL('../src/runner.js', import.meta.url).href;
+  for (const mode of ['advisory', 'busy'] as const) {
+    const ticket = mode === 'advisory' ? 'A-1' : 'A-2';
+    const dir = jobs.dir('app', ticket);
+    await mkdir(dir, { recursive: true });
+    const runners = new Runners(jobs, () => spawn(process.execPath, ['--input-type=module', '-e', ADVISORY_CHILD, runnerUrl, dir, mode], { detached: true, stdio: 'ignore' }));
+    assert.equal(await runners.ensure('app', ticket), true);
+    try {
+      await soon(async () => (await runners.owner('app', ticket)) !== undefined, 'the runner\'s lock');
+      const owner = String(await runners.owner('app', ticket));
+      if (mode === 'advisory') {
+        await soon(async () => (await markerOf(dir))?.pid === owner, 'the advisory marker');
+        const started = Date.now();
+        assert.equal(await runners.settled('app', ticket), true);
+        assert.ok(Date.now() - started < 2_000, 'settled without waiting for the runner');
+        // Neither stopped nor waited for: it goes on with its advice.
+        assert.deepEqual([await exists(join(dir, 'stopped')), (await markerOf(dir))?.pid, String(await runners.owner('app', ticket))], [false, owner, owner]);
+      } else {
+        // Busy work: no marker, and the job is not settled while it runs (runner_active for a delivery).
+        assert.equal(await runners.settled('app', ticket, 500), false);
+        assert.equal(await markerOf(dir), undefined);
+      }
+    } finally { // stopped by sf serve as abort stops it; a failed check leaves no runner behind
+      await runners.stop('app', ticket);
+    }
+    assert.deepEqual([await exists(join(dir, 'stopped')), await markerOf(dir), await runners.owner('app', ticket)], [true, undefined, undefined]);
+  }
+});
+
+// A runner (this process) whose work is a pending screenshot judgement until done(), each request's apply pending until released;
+// its job folder dir, the requests applied and the loop's own promise.
+async function advisoryRunner(name: string, onStop: () => Promise<void> = async () => undefined) {
+  const jobs = new JobStore(join(temp, name));
+  const dir = jobs.dir('app', 'B-1');
+  await mkdir(dir, { recursive: true });
+  const applied: Array<{ kind: string; release: (value: unknown) => void }> = [];
+  let finished = false;
+  let settles = 0;
+  // The work's stop(): the pending judgement cancelled and drained (its cleanup takes a moment).
+  let drained = false;
+  const loop = runJob(dir, {
+    apply: (request) => new Promise((release) => void applied.push({ kind: request.kind, release })), resume: async () => undefined, recover: async () => undefined,
+    stop: async () => {
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      await onStop();
+      drained = true;
+    },
+    get idle() { return finished; }, get advisory() { return !finished; },
+  }, { pollMs: 10, settle: async () => void (settles += 1) });
+  await soon(async () => (await markerOf(dir))?.pid === String(process.pid), 'the advisory marker');
+  return {
+    jobs, dir, applied, loop, settles: () => settles, drained: () => drained, done: () => void (finished = true), runners: new Runners(jobs, () => assert.fail('the runner runs in this process')),
+  };
+}
+
+test('settlement interleaved with the runner\'s requests: queued, being applied, or answered and not collected is never advisory; collected, or Start\'s initial turn (no reply left behind), is; the marker set again with a fresh nonce only after the reply', async () => {
+  const run = await advisoryRunner('advisory-requests');
+  const settledNow = (): Promise<boolean> => run.runners.settled('app', 'B-1', 200);
+  assert.equal(await settledNow(), true);
+  const before = (await markerOf(run.dir))!.nonce;
+  // Queued: not settled. Taken: the marker cleared before the request left the queue.
+  const id = await enqueue(run.dir, { kind: 'review' });
+  assert.equal(await settledNow(), false);
+  await soon(async () => run.applied.length === 1, 'the request applied');
+  assert.deepEqual([await hasRequests(run.dir), await markerOf(run.dir)], [false, undefined]);
+  assert.equal(await settledNow(), false);
+  // Answered: the reply waits in replies/ for sf serve, the marker set again only after it, with a new nonce.
+  run.applied[0]!.release({ reviewed: true });
+  await soon(async () => (await markerOf(run.dir)) !== undefined, 'the marker set again');
+  assert.equal(await exists(join(run.dir, 'replies', `${id}.json`)), true);
+  assert.notEqual((await markerOf(run.dir))!.nonce, before);
+  assert.equal(await settledNow(), false);
+  assert.deepEqual(await run.runners.reply('app', 'B-1', id), { reviewed: true });
+  assert.equal(await settledNow(), true);
+  // Start's initial turn: applied, no reply left behind (nobody waits for it); the advice alone again: settled.
+  await enqueue(run.dir, { kind: 'turn', prompt: 'Implement B-1.' });
+  await soon(async () => run.applied.length === 2, 'the initial turn applied');
+  run.applied[1]!.release({});
+  await soon(async () => (await markerOf(run.dir)) !== undefined, 'the marker set again');
+  assert.deepEqual(await readdir(join(run.dir, 'replies')), []);
+  assert.equal(await settledNow(), true);
+  run.done();
+  await run.loop;
+  assert.deepEqual([await markerOf(run.dir), run.settles() > 0], [undefined, true]);
+});
+
+test('settlement in one check: a request taken, answered and the marker set again between the check\'s two marker reads is never advisory (the nonce changed)', async () => {
+  const run = await advisoryRunner('advisory-one-check');
+  let id = '';
+  const pause = async (after: 'marker' | 'queue' | 'replies'): Promise<void> => {
+    if (after === 'marker') {
+      // Right after the first read: a request queued and taken (the marker cleared before it left the queue).
+      id = await enqueue(run.dir, { kind: 'review' });
+      await soon(async () => run.applied.length === 1, 'the request applied');
+    }
+    if (after === 'replies') {
+      // After the queue and replies/ were read empty: the reply published and the marker set again.
+      run.applied[0]!.release({ reviewed: true });
+      await soon(async () => (await markerOf(run.dir)) !== undefined && (await exists(join(run.dir, 'replies', `${id}.json`))), 'the reply and the marker');
+    }
+  };
+  const owner = (await run.runners.owner('app', 'B-1'))!;
+  assert.equal(await advisoryOnly(advisoryPaths(run.dir), owner, pause), false);
+  // A marker read only once (at the end) would have taken it for advice: there is one, of the live owner.
+  assert.equal((await markerOf(run.dir))?.pid, String(owner));
+  assert.deepEqual(await run.runners.reply('app', 'B-1', id), { reviewed: true });
+  assert.equal(await advisoryOnly(advisoryPaths(run.dir), owner), true);
+  run.done();
+  await run.loop;
+});
+
+test('settlement and a marker that cannot be removed: before a take the runner takes nothing, stops and drains its pending judgement, and ends with an error, no settle and no release', async () => {
+  const run = await advisoryRunner('advisory-stuck-take');
+  // The marker replaced by a folder that rm cannot remove (a removal that fails, MARKER_TRIES times).
+  await rm(join(run.dir, 'runner-advisory'));
+  await mkdir(join(run.dir, 'runner-advisory', 'held'), { recursive: true });
+  await enqueue(run.dir, { kind: 'review' });
+  let drainedAtError: boolean | undefined;
+  await assert.rejects(run.loop.catch((error: unknown) => {
+    drainedAtError = run.drained();
+    throw error;
+  }), { code: MARKER_STUCK });
+  // Its work stopped and drained before the error; not taken, nothing applied, no settle, the lock kept (its pid's to void).
+  assert.equal(drainedAtError, true);
+  assert.deepEqual([await hasRequests(run.dir), run.applied.length, run.settles(), await exists(lockPath(run.dir))], [true, 0, 0, true]);
+});
+
+test('settlement and a marker whose removal fails before a take, then recovers: the fatal end stands, its judgement stopped and drained before the error; with clearance proved at the end, settle and release go on', async () => {
+  const marker = (dir: string): string => join(dir, 'runner-advisory');
+  let dir = '';
+  // The work's stop() (the shutdown the fatal end decides) clears the obstruction: the last clearance then succeeds.
+  const run = await advisoryRunner('advisory-stuck-recovers', async () => rm(marker(dir), { recursive: true, force: true }));
+  dir = run.dir;
+  await rm(marker(dir));
+  await mkdir(join(marker(dir), 'held'), { recursive: true });
+  await enqueue(dir, { kind: 'review' });
+  let drainedAtError: boolean | undefined;
+  await assert.rejects(run.loop.catch((error: unknown) => {
+    drainedAtError = run.drained();
+    throw error;
+  }), { code: MARKER_STUCK });
+  // Stopped and drained before the error although the last clearance succeeded; nothing taken; settled and released then.
+  assert.equal(drainedAtError, true);
+  assert.deepEqual([await hasRequests(dir), run.applied.length, run.settles(), await exists(marker(dir)), await exists(lockPath(dir))], [true, 0, 1, false, false]);
+});
+
+test('a runner whose queue cannot be read (any exceptional end, its marker cleared): its pending judgement stopped and drained before the error, which stays its own; settle and release then', async () => {
+  const run = await advisoryRunner('advisory-queue-fails');
+  // queue/ replaced by a file: reading the queue fails (ENOTDIR) at the next poll.
+  await rm(join(run.dir, 'queue'), { recursive: true, force: true });
+  await writeFile(join(run.dir, 'queue'), '');
+  let drainedAtError: boolean | undefined;
+  await assert.rejects(run.loop.catch((error: unknown) => {
+    drainedAtError = run.drained();
+    throw error;
+  }), { code: 'ENOTDIR' });
+  assert.equal(drainedAtError, true);
+  // The marker cleared, so settle and release went on.
+  assert.deepEqual([run.applied.length, await markerOf(run.dir), run.settles(), await exists(lockPath(run.dir))], [0, undefined, 1, false]);
+});
+
+test('a runner whose job folder is archived and claimed again (a new run of the ticket) takes none of its requests: it ends (runner_replaced), its work stopped and drained, the new folder\'s queue, marker and lock untouched', async () => {
+  const run = await advisoryRunner('advisory-replaced');
+  // The folder archived (moved aside) and claimed again: a new folder at the same path, the new run's initial turn queued there.
+  await rename(run.dir, `${run.dir}.archived`);
+  await mkdir(run.dir, { recursive: true });
+  await enqueue(run.dir, { kind: 'turn', prompt: 'Implement B-1.' });
+  let drainedAtError: boolean | undefined;
+  await assert.rejects(run.loop.catch((error: unknown) => {
+    drainedAtError = run.drained();
+    throw error;
+  }), { code: RUNNER_REPLACED });
+  assert.equal(drainedAtError, true);
+  // Not taken; no marker and no lock of the old runner in the new folder; the old folder keeps its own marker.
+  assert.deepEqual([await hasRequests(run.dir), run.applied.length, await exists(join(run.dir, 'runner-advisory')), await exists(lockPath(run.dir))], [true, 0, false, false]);
+  assert.equal((await markerOf(`${run.dir}.archived`))?.pid, String(process.pid));
+});
+
+test('settlement and a readable marker whose removal fails (its folder read-only): the marker is revoked first, so settled() is false while the runner ends with an error; its nonce and content stay as they were', async () => {
+  const run = await advisoryRunner('advisory-revoked');
+  const before = await markerOf(run.dir);
+  const owner = (await run.runners.owner('app', 'B-1'))!;
+  assert.equal(await advisoryOnly(advisoryPaths(run.dir), owner), true);
+  // The job's folder read-only: the marker can be revoked (its own time) but not removed.
+  await chmod(run.dir, 0o555);
+  try {
+    run.done();
+    await assert.rejects(run.loop, { code: MARKER_STUCK });
+    // The marker still there, its content intact (the same nonce of the live owner), and not advisory: not settled.
+    assert.deepEqual(await markerOf(run.dir), before);
+    assert.equal(await advisoryOnly(advisoryPaths(run.dir), owner), false);
+    assert.equal(await run.runners.settled('app', 'B-1', 200), false);
+    assert.equal(run.settles(), 0);
+  } finally {
+    await chmod(run.dir, 0o755);
+  }
+});
+
+test('settlement and a held Say: an undelivered held Say of an otherwise advisory runner, replies/ empty, is work: not settled', async () => {
+  const run = await advisoryRunner('advisory-held-say');
+  assert.equal(await run.runners.settled('app', 'B-1', 200), true);
+  await mkdir(join(run.dir, 'queue'), { recursive: true });
+  await writeFile(join(run.dir, 'queue', '.say-held.json'), JSON.stringify({ kind: 'say', message: 'Go on.' }));
+  assert.deepEqual(await readdir(join(run.dir, 'replies')).catch(() => []), []);
+  assert.equal(await run.runners.settled('app', 'B-1', 200), false);
+  // Retired (or requeued and taken): advice alone again.
+  await rm(join(run.dir, 'queue', '.say-held.json'));
+  assert.equal(await run.runners.settled('app', 'B-1', 200), true);
+  run.done();
+  await run.loop;
+});
+
+test('settlement and a marker write that fails: the runner clears the uncertain marker and writes a fresh one once it can, settled at once while its judgement still pends', async () => {
+  const run = await advisoryRunner('advisory-write-fails');
+  // A request taken (the marker cleared); while it is applied, the marker's name is taken by a folder its write cannot replace.
+  const id = await enqueue(run.dir, { kind: 'review' });
+  await soon(async () => run.applied.length === 1, 'the request applied');
+  await mkdir(join(run.dir, 'runner-advisory', 'held'), { recursive: true });
+  run.applied[0]!.release({ reviewed: true });
+  assert.deepEqual(await run.runners.reply('app', 'B-1', id), { reviewed: true });
+  // The write failed: no marker, not settled.
+  assert.equal(await run.runners.settled('app', 'B-1', 200), false);
+  // The folder gone: the next poll clears the uncertain marker and writes a fresh one; settled, the judgement still pending.
+  await rm(join(run.dir, 'runner-advisory'), { recursive: true });
+  await soon(async () => (await markerOf(run.dir))?.pid === String(process.pid), 'the marker written again');
+  assert.equal(await run.runners.settled('app', 'B-1', 200), true);
+  run.done();
+  await run.loop;
+});
+
+test('settlement and a marker that cannot be removed at the loop\'s end: no settle and no release, the runner ends with an error; settled() is not true until it has exited', async () => {
+  const jobs = new JobStore(join(temp, 'advisory-stuck-end'));
+  const dir = jobs.dir('app', 'B-2');
+  await mkdir(dir, { recursive: true });
+  let child: ChildProcess | undefined;
+  const runners = new Runners(jobs, () => (child = spawn(process.execPath, ['--input-type=module', '-e', ADVISORY_CHILD, new URL('../src/runner.js', import.meta.url).href, dir, 'advisory'], { stdio: 'ignore' })));
+  await runners.ensure('app', 'B-2');
+  const exited = new Promise<number | null>((resolve) => child!.once('exit', (code) => resolve(code)));
+  try {
+    await soon(async () => (await markerOf(dir)) !== undefined, 'the advisory marker');
+    assert.equal(await runners.settled('app', 'B-2', 200), true);
+    // The marker made unremovable: not advisory any more (its marker unreadable), and not settled while the runner lives.
+    await rm(join(dir, 'runner-advisory'));
+    await mkdir(join(dir, 'runner-advisory', 'held'), { recursive: true });
+    assert.equal(await runners.settled('app', 'B-2', 200), false);
+    // Its advice ends: the loop's end cannot clear the marker; settled() turns true only once the runner exited.
+    child!.kill('SIGUSR2');
+    assert.equal(await runners.settled('app', 'B-2'), true);
+    assert.notEqual(child!.exitCode, null);
+    assert.notEqual(await exited, 0);
+    // No settle and no release: the lock left to the dead pid, which voids it.
+    assert.deepEqual([await exists(join(dir, 'settled')), await exists(lockPath(dir)), await runners.owner('app', 'B-2')], [false, true, undefined]);
+  } finally {
+    child?.kill('SIGKILL');
   }
 });

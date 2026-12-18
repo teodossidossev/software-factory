@@ -19,7 +19,7 @@ import { WORKFLOW_COMMAND_SANDBOX_STOP } from '../src/execution/workflow-guarded
 import { type Captured, runWorkflowVisual, VISUAL_ENV, visualInputs, visualSettings, VisualStep } from '../src/execution/workflow-visual.js';
 import type { WorkflowCommandLaunch } from '../src/execution/workflow-command-launch.js';
 import { worktreeTree } from '../src/guard.js';
-import type { Job } from '../src/jobs.js';
+import { type Job, now } from '../src/jobs.js';
 import { type HeldLock, tryLock } from '../src/pid-lock.js';
 import type { Workspace } from '../src/registry.js';
 import { recordVisualResult } from '../src/result-evidence.js';
@@ -32,6 +32,15 @@ import { buildWorkflow } from '../src/workflow.js';
 import { requiredChecks } from '../src/execution/workflow-command-adapters.js';
 import { stepHandler } from '../src/execution/workflow-dispatch-adapters.js';
 import { BWRAP_CANNOT_START, bubblewrapStarts } from './support/fake-bwrap.js';
+import type { JudgementSessionInput } from '../src/execution/screenshot-judgement.js';
+import { visualJudgement } from '../src/execution/screenshot-judgement.js';
+import { confirmScreenshots, currentVisualResult, screenshotsUnconfirmed } from '../src/execution/visual-confirm.js';
+import type { IsolatedOutcome } from '../src/execution/workflow-agent-launch.js';
+import { MergeChecks } from '../src/merge-check.js';
+import { EXCLUSIONS, landingEligibility } from '../src/execution/auto-land-eligibility.js';
+import { landingId } from '../src/execution/auto-land.js';
+import { freezeApprovedAcceptance } from '../src/ready-to-test.js';
+import { taskSha256 } from '../src/task-file.js';
 
 const roots: string[] = [];
 after(() => Promise.all(roots.map((root) => rm(root, { recursive: true, force: true }))));
@@ -378,14 +387,54 @@ test('timeout and cancellation: a run past its limit is "Visual capture timed ou
   assert.deepEqual((await readdir(join(cancelled.root, 'tmp'))).filter((name) => name.startsWith('sf-visual-') || name.startsWith('sf-command-')), []);
 });
 
+// The stub launcher of the tests that are not about the screenshot judgement: no verdict, nothing spent.
+const QUIET_JUDGE = { judge: () => async (): Promise<IsolatedOutcome<unknown>> => ({ ok: false, code: 'cancelled', message: 'stub', usage: null, model: null, startedAt: STARTED, endedAt: STARTED }) };
+
+// A judgement session that waits for the test's answer (it ignores its own cancellation, as a late
+// reply would): each call's prompt, signal and image bytes.
+function deferredJudge() {
+  const calls: Array<{ prompt: string; input: JudgementSessionInput; bytes: Buffer[] }> = [];
+  let answer!: (reply: unknown) => void;
+  const replied = new Promise<unknown>((resolve) => (answer = resolve));
+  const judge = () => async (prompt: string, input: JudgementSessionInput): Promise<IsolatedOutcome<unknown>> => {
+    calls.push({ prompt, input, bytes: await Promise.all(input.images.map((path) => readFile(path))) });
+    return { ok: true, reply: await replied, usage: { codex_tokens: 1 }, model: null, startedAt: STARTED, endedAt: STARTED };
+  };
+  return { calls, answer, judge };
+}
+
+// The Task the world's job was claimed with, approved: one [visual] criterion.
+const VISUAL_TASK = '# T-1: Lamps\n\n## Acceptance\n\n- [visual] The job page shows the new lamps.\n- The tests pass.\n';
+async function approve(w: World): Promise<void> {
+  await freezeApprovedAcceptance(w.dir, { read: async () => [{ ts: STARTED, kind: 'plan_approved', by: 'you', sha256: taskSha256(VISUAL_TASK) }] }, w.job, VISUAL_TASK);
+}
+
+// Until check holds (at most 5 s).
+async function until(check: () => boolean | Promise<boolean>, what: string): Promise<void> {
+  for (let tries = 0; tries < 500; tries += 1) {
+    if (await check()) {
+      return;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  assert.fail(`timed out waiting for ${what}`);
+}
+
+// The job's visual_judgement events.
+async function judgements(w: World): Promise<Array<Record<string, unknown>>> {
+  const text = await readFile(w.core.jobs.eventsPath('app', 'T-1'), 'utf8').catch(() => '');
+  return text.split('\n').filter((line) => line.includes('"visual_judgement"')).map((line) => JSON.parse(line) as Record<string, unknown>);
+}
+
 // The visual step's ports with a recording gate in place of the workflow's: each gate call, and a
 // promise of the step's end (its gate, or its stop).
-function stepPorts(w: World, go = false) {
+// extra: the engine selector of the runner (ExecutionOptions.engine), and the job store in place of the world's.
+function stepPorts(w: World, go = false, extra: { engine?: (job: Job) => 'classic' | 'workflow'; jobs?: Core['jobs'] } = {}) {
   const gates: Array<{ boundary: string; outcome: Record<string, unknown> }> = [];
   let ended!: () => void;
   const done = new Promise<void>((resolve) => (ended = resolve));
   const store = {
-    jobs: w.core.jobs, job: w.core.job.bind(w.core),
+    jobs: extra.jobs ?? w.core.jobs, job: w.core.job.bind(w.core),
     transition: async (...args: Parameters<Core['transition']>) => {
       const next = await w.core.transition(...args);
       ended();
@@ -394,6 +443,7 @@ function stepPorts(w: World, go = false) {
   };
   const settings = Object.assign(Object.create(w.core) as Core, {
     steps: { gate: async (job: Job, boundary: string, outcome: Record<string, unknown>) => (gates.push({ boundary, outcome }), ended(), { go, job }), override: async () => undefined },
+    ...(extra.engine !== undefined ? { engine: extra.engine } : {}),
   });
   const reviews = new Map();
   return { gates, done, reviews, ports: { store, locks: w.core, sessions: { reviews, live: new Map() }, runner: { runnerJob: () => ({ workspace: 'app', ticket: 'T-1' }) }, settings, stop: { isStopping: () => false } } as never };
@@ -404,7 +454,7 @@ test('publication: the capture is published under the checkpoint\'s attempt, the
   const attempt = await cursor(w);
   const { gates, done, ports } = stepPorts(w);
   await asRunner(w.dir, () => onPath(w.root, async () => {
-    new VisualStep(ports).start(w.job, w.workspace, { id: attempt, startedAt: STARTED }, async () => assert.fail('the recording gate never lets it go on'));
+    new VisualStep(ports, QUIET_JUDGE).start(w.job, w.workspace, { id: attempt, startedAt: STARTED }, async () => assert.fail('the recording gate never lets it go on'));
     await done;
   }));
   assert.deepEqual(gates.map((gate) => [gate.boundary, gate.outcome]), [['visual', { status: 'needs_human', attempt }]]);
@@ -418,7 +468,7 @@ test('publication: the capture is published under the checkpoint\'s attempt, the
   await mkdir(join(taken.dir, 'evidence', 'visual', takenAttempt), { recursive: true });
   const second = stepPorts(taken);
   await asRunner(taken.dir, () => onPath(taken.root, async () => {
-    new VisualStep(second.ports).start(taken.job, taken.workspace, { id: takenAttempt, startedAt: STARTED }, async () => undefined);
+    new VisualStep(second.ports, QUIET_JUDGE).start(taken.job, taken.workspace, { id: takenAttempt, startedAt: STARTED }, async () => undefined);
     await second.done;
   }));
   const fallback = await readCommandAttempt(taken.core.jobs, taken.job, 'visual', 1, takenAttempt);
@@ -432,7 +482,7 @@ test('publication: the capture is published under the checkpoint\'s attempt, the
   await writeFile(join(lost.dir, `visual-1.result-${lostAttempt}.json`), 'taken');
   const third = stepPorts(lost);
   await asRunner(lost.dir, () => onPath(lost.root, async () => {
-    new VisualStep(third.ports).start(lost.job, lost.workspace, { id: lostAttempt, startedAt: STARTED }, async () => undefined);
+    new VisualStep(third.ports, QUIET_JUDGE).start(lost.job, lost.workspace, { id: lostAttempt, startedAt: STARTED }, async () => undefined);
     await third.done;
   }));
   assert.deepEqual(third.gates[0]!.outcome, { status: 'needs_human', unpublished: true });
@@ -445,7 +495,7 @@ test('a cancelled capture (the user\'s abort, the runner\'s stop) publishes noth
   const attempt = await cursor(w);
   const { gates, ports, reviews } = stepPorts(w);
   await asRunner(w.dir, async () => {
-    new VisualStep(ports).start(w.job, w.workspace, { id: attempt, startedAt: STARTED }, async () => undefined);
+    new VisualStep(ports, QUIET_JUDGE).start(w.job, w.workspace, { id: attempt, startedAt: STARTED }, async () => undefined);
     // Abort while it runs (the user's abort, the runner's stop).
     const running = [...(reviews as Map<string, { controller: AbortController }>).values()][0]!;
     running.controller.abort();
@@ -460,7 +510,7 @@ test('a typed stop of the guard holds the job at its native stop (Retry and Abor
   const attempt = await cursor(w);
   const { done, ports } = stepPorts(w);
   // A host without bwrap: the launch (commandLaunchFor's own) finds none on PATH.
-  const step = new VisualStep(ports);
+  const step = new VisualStep(ports, QUIET_JUDGE);
   await asRunner(w.dir, () => onPath(null, async () => {
     step.start(w.job, w.workspace, { id: attempt, startedAt: STARTED }, async () => assert.fail('held'));
     await done;
@@ -535,6 +585,225 @@ test('pickup: a published capture is replayed without capturing again; an interr
   }
 });
 
+// ---------- The advisory screenshot verdicts (SF-398) ----------
+
+// The world's capture run by a VisualStep with the given judgement session and the recording gate.
+async function judgedCapture(w: World, judge: () => ReturnType<ReturnType<typeof deferredJudge>['judge']>, extra: Parameters<typeof stepPorts>[2] = {}) {
+  const attempt = await cursor(w);
+  const sp = stepPorts(w, false, extra);
+  const step = new VisualStep(sp.ports, { judge, tmpRoot: join(w.root, 'tmp') });
+  await asRunner(w.dir, () => onPath(w.root, async () => {
+    step.start(w.job, w.workspace, { id: attempt, startedAt: STARTED }, async () => undefined);
+    await sp.done;
+  }));
+  return { ...sp, step, attempt };
+}
+
+const MR = { host: 'github', number: 3, url: 'https://example.test/3', state: 'open' } as Job['mr'];
+
+test('judgement: an incomplete capture\'s usable pair is judged in the background with its verified bytes; the gate goes on at once; the verdict is recorded after the job moved on (MR, needs_human) and shown while current', async () => {
+  const w = await world();
+  await approve(w);
+  const judge = deferredJudge();
+  const { gates, reviews, step, attempt } = await judgedCapture(w, judge.judge);
+  // The gate went on before any verdict: the capture's settlement never waits for it.
+  assert.deepEqual(gates.map((gate) => gate.outcome), [{ status: 'needs_human', attempt }]);
+  await until(() => judge.calls.length === 1, 'the judgement session');
+  assert.deepEqual([step.judging(), reviews.size], [true, 0]);
+  const { prompt, bytes, input } = judge.calls[0]!;
+  assert.match(prompt, /V1: \[visual\] The job page shows the new lamps\./u);
+  assert.ok(!prompt.includes('The tests pass.'));
+  assert.match(prompt, /Case "job-page"/u);
+  assert.ok(!prompt.includes('"board"') && !prompt.includes('"goals"'));
+  // The bytes the published result's evidence holds, as private copies outside the job's folders.
+  assert.deepEqual(bytes, await Promise.all(['base', 'change', 'diff'].map((role) => readFile(join(w.dir, 'evidence', 'visual', attempt, `${role}-2.png`)))));
+  assert.ok(input.images.every((path) => !path.startsWith(w.worktree) && !path.startsWith(w.dir) && path.startsWith(`${input.readOnly[0]}/`)));
+  // The job moves on meanwhile: a merge request, then a stop for the user.
+  const moved = (await w.core.jobs.read('app', 'T-1'))!;
+  await w.core.jobs.write({ ...moved, state: 'needs_human', error: { code: 'mr_failed', message: 'The host failed.' }, mr: MR });
+  judge.answer({ verdicts: [{ id: 'job-page', kind: 'expected', criterion: 'V1', reason: null }] });
+  await until(() => !step.judging(), 'the judgement end');
+  const current = await currentVisualResult(w.core.jobs, w.job);
+  assert.ok(typeof current === 'object');
+  const verdicts = [{ id: 'job-page', kind: 'expected', criterion: 'V1' }];
+  const recorded = await judgements(w);
+  assert.deepEqual(recorded.map((event) => [event.version, event.created_at, event.iteration, event.attempt, event.sha256, event.verdicts]), [[1, STARTED, 1, attempt, current.sha256, verdicts]]);
+  assert.deepEqual(await visualJudgement(w.core.jobs, w.job), { sha256: current.sha256, verdicts: { 'job-page': { kind: 'expected', criterion: 'V1', text: '[visual] The job page shows the new lamps.' } } });
+  assert.deepEqual((await readdir(join(w.root, 'tmp'))).filter((name) => name.startsWith('sf-judgement-')), []);
+});
+
+test('judgement: abort or Restart (cancelJudgement), the runner\'s stop (cancelJudgements) and a newer capture cancel it; its late reply records nothing', async () => {
+  for (const how of ['abort', 'stop', 'newer'] as const) {
+    const w = await world();
+    await approve(w);
+    const judge = deferredJudge();
+    const { step, attempt, reviews } = await judgedCapture(w, judge.judge);
+    await until(() => judge.calls.length === 1, 'the judgement session');
+    if (how === 'abort') {
+      step.cancelJudgement('app', 'T-1');
+    } else if (how === 'stop') {
+      step.cancelJudgements();
+    } else {
+      // A newer capture starts (cancelled right away itself: it publishes nothing).
+      await asRunner(w.dir, async () => {
+        step.start(w.job, w.workspace, { id: attempt, startedAt: STARTED }, async () => undefined);
+        (reviews as Map<string, { controller: AbortController }>).get('app/T-1')!.controller.abort();
+      });
+    }
+    assert.equal(judge.calls[0]!.input.signal.aborted, true, how);
+    // The cancelled judgement still counts until its cleanup ends (the runner waits for it); its late reply records nothing.
+    judge.answer({ verdicts: [{ id: 'job-page', kind: 'unexpected', criterion: null, reason: 'Late.' }] });
+    await step.drainJudgements();
+    assert.equal(step.judging(), false, how);
+    await w.core.locked(async () => undefined);
+    assert.deepEqual(await judgements(w), [], how);
+    assert.deepEqual((await readdir(join(w.root, 'tmp'))).filter((name) => name.startsWith('sf-judgement-')), [], how);
+  }
+});
+
+test('judgement: a runner that begins to stop while the capture is being published starts none', async () => {
+  const w = await world();
+  await approve(w);
+  const attempt = await cursor(w);
+  let stopping = false;
+  const sp = stepPorts(w);
+  (sp.ports as unknown as { stop: { isStopping: () => boolean } }).stop = { isStopping: () => stopping };
+  const judge = deferredJudge();
+  const step = new VisualStep(sp.ports, { judge: judge.judge, tmpRoot: join(w.root, 'tmp') });
+  await asRunner(w.dir, () => onPath(w.root, async () => {
+    step.start(w.job, w.workspace, { id: attempt, startedAt: STARTED }, async () => undefined);
+    // The stop comes after the capture started and before its end is published (its stop() cancelled whatever ran then).
+    stopping = true;
+    step.cancelJudgements();
+    await sp.done;
+  }));
+  assert.notEqual(await readCommandAttempt(w.core.jobs, w.job, 'visual', 1, attempt), undefined);
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  assert.deepEqual([judge.calls.length, step.judging()], [0, false]);
+});
+
+// A capture whose cases are all equal.
+const EQUAL = [
+  'a="$SF_VISUAL_ARTIFACT_DIR"', 'cp fixtures/eq.png "$a/b1.png"; cp fixtures/eq.png "$a/c1.png"',
+  `printf '%s' '${JSON.stringify({ schema_version: 1, profile_sha256: 'a'.repeat(64), cases: [{ id: 'board', label: 'Board', status: 'equal', base: 'b1.png', change: 'c1.png' }] })}' > "$a/visual.json"`, 'exit 0', '',
+].join('\n');
+
+test('judgement: none for a classic or superseded run or a capture without differences; a pickup that settles a published capture never judges it', async () => {
+  const cases: Array<[string, () => Promise<World>, Parameters<typeof stepPorts>[2]]> = [
+    ['classic', () => world(), { engine: () => 'classic' }],
+    ['superseded', () => world(mini(), { job: { workflow_superseded: 'delivery' } as Partial<Job> }), {}],
+    ['equal', () => world(mini(), { capture: EQUAL }), {}],
+  ];
+  for (const [name, make, extra] of cases) {
+    const w = await make();
+    await approve(w);
+    const judge = deferredJudge();
+    const { step, attempt, gates } = await judgedCapture(w, judge.judge, extra);
+    assert.equal(gates.length, 1, name);
+    assert.notEqual(await readCommandAttempt(w.core.jobs, w.job, 'visual', 1, attempt), undefined, name);
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    assert.deepEqual([judge.calls.length, step.judging()], [0, false], name);
+  }
+  // Pickup: the MR text's gate settles the published capture (what the replay's mrIdle runs) and walks on; no judgement.
+  const w = await world();
+  await approve(w);
+  const attempt = await cursor(w);
+  const pair = { base: png(4, 3), change: png(4, 3), diff: png(4, 3) };
+  await recordVisualResult(w.core.jobs, w.job, attempt, STARTED, { target_commit: w.job.target_commit, change_tree: null }, {
+    complete: true, profile_sha256: 'a'.repeat(64), cases: [{ index: 1, id: 'board', label: 'Board', status: 'different', side: null, reason: null, pngs: pair }], reason: null, omissions: [],
+  });
+  assert.equal((await asRunner(w.dir, () => new WorkflowSteps(w.ports).gate(w.job, 'mr_text', { status: 'pass' }, { expect: ['commit'] }))).go, true);
+  assert.deepEqual(await judgements(w), []);
+});
+
+test('judgement pending: a manual merge and a merge check start meanwhile and leave it running; automatic landing waits for the confirmation alike with pending, failed, expected and unexpected advice', async () => {
+  for (const advice of ['pending', 'failed', 'expected', 'unexpected'] as const) {
+    const w = await world();
+    await approve(w);
+    const judge = deferredJudge();
+    const { step } = await judgedCapture(w, advice === 'failed' ? QUIET_JUDGE.judge : judge.judge);
+    if (advice === 'expected' || advice === 'unexpected') {
+      await until(() => judge.calls.length === 1, 'the judgement session');
+      judge.answer({ verdicts: [advice === 'expected' ? { id: 'job-page', kind: 'expected', criterion: 'V1', reason: null } : { id: 'job-page', kind: 'unexpected', criterion: null, reason: 'The header moved.' }] });
+    }
+    if (advice !== 'pending') {
+      await until(() => !step.judging(), 'the judgement end');
+      assert.equal((await judgements(w)).length, advice === 'failed' ? 0 : 1, advice);
+    }
+    let job = (await w.core.jobs.read('app', 'T-1'))!;
+    assert.equal(await screenshotsUnconfirmed(w.core.jobs, job), true, advice);
+    if (advice === 'pending') {
+      await until(() => judge.calls.length === 1, 'the judgement session');
+      await w.core.jobs.write({ ...job, state: 'pushed', mr: MR });
+      // The runner's running reviews hold no judgement: a manual merge (no test command) and a merge check both start.
+      const sessions = { reviews: new Map(), live: new Map() };
+      const stop = { isStopping: () => false };
+      const manual = new MergeChecks({ store: w.core, locks: w.core, sessions, settings: w.core, stop } as never);
+      assert.equal(await manual.merge('app', 'T-1', async () => 'prepared', async (_job, prepared, head) => `${prepared}:${String(head)}`), 'prepared:undefined');
+      const checking = Object.assign(Object.create(w.core) as Core, { resolve: async () => ({ ...w.workspace, testCommand: 'true' }) });
+      let prepared = 0;
+      const refused = await new MergeChecks({ store: w.core, locks: w.core, sessions, settings: checking, stop } as never).merge('app', 'T-1', async () => (prepared += 1), async () => 'merged').then(() => undefined, (error: Error & { code?: string }) => error);
+      // The check started (prepared, its running check registered); it fails on its own (this branch has no remote), never as refused.
+      assert.equal(prepared, 1);
+      assert.notEqual(refused?.code, 'invalid_state', refused?.message);
+      assert.deepEqual([step.judging(), judge.calls[0]!.input.signal.aborted], [true, false]);
+    }
+    // The prepared job as the automatic landing sees it: excluded for the screenshots until they are confirmed, whatever the advice.
+    job = await readyForLanding(w);
+    assert.deepEqual(await landingEligibility(eligibilityPorts(w), job, w.workspace), { kind: 'excluded', id: landingId({ ...job, sha: job.prepared_commit! }), reason: EXCLUSIONS.screenshots }, advice);
+    const current = await currentVisualResult(w.core.jobs, job);
+    assert.ok(typeof current === 'object');
+    await confirmScreenshots({ store: w.core, locks: w.core }, 'app', 'T-1', current.sha256, 'cli');
+    assert.equal((await landingEligibility(eligibilityPorts(w), job, w.workspace)).kind, 'eligible', advice);
+    if (advice === 'pending') {
+      // The verdict that comes after the confirmation is still recorded; the landing stays eligible.
+      judge.answer({ verdicts: [{ id: 'job-page', kind: 'unexpected', criterion: null, reason: 'The header moved.' }] });
+      await until(() => !step.judging(), 'the judgement end');
+      assert.equal((await judgements(w)).length, 1);
+      assert.equal((await landingEligibility(eligibilityPorts(w), job, w.workspace)).kind, 'eligible');
+    }
+  }
+});
+
+// The automatic landing's ports for the world: its state folder, no dependency, the evidence proved.
+const eligibilityPorts = (w: World) => ({ stateDir: w.core.config.stateDir, jobs: w.core.jobs, dependencyStates: async () => [], evidence: async () => undefined });
+
+// The world's job prepared for review at its iteration (its Task file in the checkout, its prepared commit the base), as the landing reads it.
+async function readyForLanding(w: World): Promise<Job> {
+  await mkdir(join(w.worktree, '.software-factory'), { recursive: true });
+  await writeFile(join(w.worktree, '.software-factory', 'T-1.md'), `---\nticket: T-1\ntitle: Lamps\nbase: main\n---\n\n${VISUAL_TASK}`);
+  const current = (await w.core.jobs.read('app', 'T-1'))!;
+  const ready = { ...current, state: 'ready_for_human_review' as const, mr: null, prepared_commit: w.job.base_commit };
+  await w.core.jobs.write(ready);
+  await w.core.jobs.appendEvent('app', 'T-1', { ts: now(), iteration: ready.iteration, state: { from: current.state, to: 'ready_for_human_review' } });
+  return ready;
+}
+
+test('judgement: a verdict whose record cannot be written stops nothing; the job stays as the gate left it', async () => {
+  const w = await world();
+  await approve(w);
+  const real = w.core.jobs;
+  const jobs = new Proxy(real, {
+    get: (target, prop) => (prop === 'appendEvent'
+      ? async (...args: Parameters<Core['jobs']['appendEvent']>) => {
+        if ((args[2] as { type?: string }).type === 'visual_judgement') {
+          throw new Error('disk full');
+        }
+        return target.appendEvent(...args);
+      }
+      : typeof Reflect.get(target, prop) === 'function' ? (Reflect.get(target, prop) as (...args: unknown[]) => unknown).bind(target) : Reflect.get(target, prop)),
+  });
+  const judge = deferredJudge();
+  const { step, gates } = await judgedCapture(w, judge.judge, { jobs });
+  const before = (await real.read('app', 'T-1'))!;
+  await until(() => judge.calls.length === 1, 'the judgement session');
+  judge.answer({ verdicts: [{ id: 'job-page', kind: 'unexpected', criterion: null, reason: 'The header moved.' }] });
+  await until(() => !step.judging(), 'the judgement end');
+  const after = (await real.read('app', 'T-1'))!;
+  assert.deepEqual([after.state, after.error, after.updated_at, gates.length], [before.state, before.error, before.updated_at, 1]);
+  assert.deepEqual(await judgements(w), []);
+});
+
 // ---------- The visual step's hooks ----------
 
 // A hook that answers with nothing to add, and one that fails.
@@ -585,7 +854,7 @@ async function runStep(w: World): Promise<'next' | 'stopped'> {
   const ports = { store: w.core, locks: w.core, sessions: { reviews: new Map(), live: new Map() }, runner: { runnerJob: () => ({ workspace: 'app', ticket: 'T-1' }) }, settings, stop: { isStopping: () => false } } as never;
   const attempt = await cursor(w);
   return asRunner(w.dir, () => onPath(w.root, async () => {
-    new VisualStep(ports).start(w.job, w.workspace, { id: attempt, startedAt: STARTED }, async () => ended('next'));
+    new VisualStep(ports, QUIET_JUDGE).start(w.job, w.workspace, { id: attempt, startedAt: STARTED }, async () => ended('next'));
     return done;
   }));
 }

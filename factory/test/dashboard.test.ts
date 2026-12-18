@@ -24,7 +24,9 @@ import { coordinatorView } from '../src/dashboard-reads.js';
 import { Landings, LANDINGS_READ_MS } from '../src/dashboard-landings.js';
 import { landingId, type LandingRecord, type LandingStatus, listLandings, writeLanding } from '../src/execution/auto-land.js';
 import { archivedDelivery, type DeliveryView, deliveryView } from '../src/dashboard-delivery.js';
-import { readCommandAttempt } from '../src/review-result-store.js';
+import { commandClassic, readCommandAttempt, writeResultAt } from '../src/review-result-store.js';
+import { visualResult } from '../src/review-results.js';
+import { type VisualCase, visualFolder } from '../src/visual-result.js';
 import type { ArchivedMrView } from '../src/dashboard-reads.js';
 import { attachCommandResult, recordCommandRun } from '../src/execution/test-result-hooks.js';
 import { commandProved } from '../src/execution/auto-land-evidence.js';
@@ -32,7 +34,8 @@ import type { Workspace } from '../src/registry.js';
 import { OutputTail } from '../src/result-evidence.js';
 import { NOT_SHOWN, projectWorkflowView, readWorkflowView } from '../src/dashboard-workflow.js';
 import { markerPath } from '../src/update.js';
-import { ACCEPTANCE_FILE, READY_FILE } from '../src/ready-to-test.js';
+import { ACCEPTANCE_FILE, freezeApprovedAcceptance, READY_FILE } from '../src/ready-to-test.js';
+import { taskSha256 } from '../src/task-file.js';
 import { type EventRecord, type Job, JobStore } from '../src/jobs.js';
 import { buildPatch, fileChanges } from '../src/patch.js';
 import { saveRegistry } from '../src/registry.js';
@@ -2525,11 +2528,53 @@ test('dashboard: a pins.json from before keeps its exact bytes through a start a
   assert.deepEqual(naming, ['state-version.ts']);
 });
 
+test('dashboard (SF-398): visual_judgement is null without a current capture, the matching batch by case id (expected ones with their frozen criterion) while its capture is current, null for a stale one or one the approval does not bear out', async () => {
+  await withDashboard('dash-visual-judgement', fakeActions(), async (dashboard, { jobs, job }) => {
+    const judgementOf = async (): Promise<unknown> => JSON.parse((await fetchRaw(new URL('api/jobs/app/T-1', dashboard.url))).body).visual_judgement;
+    assert.equal(await judgementOf(), null);
+    // A capture of the job's iteration with one equal and two differing cases.
+    const put = async (attempt: string): Promise<string> => {
+      const cases: VisualCase[] = (['equal', 'different', 'different'] as const).map((status, position) => ({
+        index: position + 1, id: `case-${position + 1}`, label: `Case ${position + 1}`, status, side: null, reason: null,
+        files: Object.fromEntries((status === 'equal' ? ['base', 'change'] : ['base', 'change', 'diff']).map((role) => [role, `${visualFolder(attempt)}${role}-${position + 1}.png`])),
+      }));
+      const evidence = cases.flatMap((entry) => Object.entries(entry.files).map(([role, path]) => ({ kind: 'screenshot' as const, path, note: role, producer: 'visual', created_at: job.created_at })));
+      const result = visualResult(1, 'pass', null, { target_commit: null, change_tree: null, profile_sha256: null, cases }, { evidence, omissions: [] }, { startedAt: job.created_at, endedAt: job.created_at }, attempt);
+      return createHash('sha256').update(await readFile(await writeResultAt(commandClassic(jobs.dir('app', 'T-1'), 'visual', 1), result))).digest('hex');
+    };
+    const first = '20261215T100000000Z-0000000a';
+    const sha256 = await put(first);
+    // Differences without advice: still null.
+    assert.equal(await judgementOf(), null);
+    const verdicts = [{ id: 'case-2', kind: 'expected' as const, criterion: 'V1' }, { id: 'case-3', kind: 'unexpected' as const, reason: 'The header moved.' }];
+    const eventOf = (attempt: string, sha: string, given: unknown[] = verdicts) => ({ ts: job.created_at, iteration: 1, type: 'visual_judgement' as const, version: 1 as const, created_at: job.created_at, attempt, sha256: sha, verdicts: given as never });
+    await jobs.appendEvent('app', 'T-1', eventOf(first, sha256));
+    // A later event that does not validate (another run, a missing case) changes nothing.
+    await jobs.appendEvent('app', 'T-1', { ...eventOf(first, sha256), created_at: '2026-11-02T10:00:00.000Z' });
+    await jobs.appendEvent('app', 'T-1', eventOf(first, sha256, [verdicts[0]!]));
+    // Without the run's approval snapshot the expected verdict names no criterion: no verdict at all.
+    assert.equal(await judgementOf(), null);
+    // The approval frozen at the claim: V1 shown with its frozen text.
+    const task = '# T-1: Lamps\n\n## Acceptance\n\n- [visual] The board shows the lamps.\n- The tests pass.\n';
+    await freezeApprovedAcceptance(jobs.dir('app', 'T-1'), { read: async () => [{ ts: job.created_at, kind: 'plan_approved', by: 'you', sha256: taskSha256(task) }] }, job, task);
+    assert.deepEqual(await judgementOf(), {
+      sha256, verdicts: { 'case-2': { kind: 'expected', criterion: 'V1', text: '[visual] The board shows the lamps.' }, 'case-3': { kind: 'unexpected', reason: 'The header moved.' } },
+    });
+    // Newer captures: an ineligible V-number, or a stored criterion text, is no verdict; the older advice is stale.
+    for (const [attempt, expected] of [['20261215T110000000Z-0000000b', { id: 'case-2', kind: 'expected', criterion: 'V2' }], ['20261215T120000000Z-0000000c', { ...verdicts[0], text: 'Anything.' }]] as const) {
+      const newer = await put(attempt);
+      assert.equal(await judgementOf(), null, attempt);
+      await jobs.appendEvent('app', 'T-1', eventOf(attempt, newer, [expected, verdicts[1]]));
+      assert.equal(await judgementOf(), null, attempt);
+    }
+  });
+});
+
 test('dashboard (SF-040): no reviewer or subscription in the data; the subscriptions, test event and nudge routes are gone', async () => {
   await withDashboard('dash-no-reviewer', fakeActions(), async (dashboard) => {
     const base = dashboard.url;
     const detail = JSON.parse((await fetchRaw(new URL('api/jobs/app/T-1', base))).body);
-    assert.deepEqual(Object.keys(detail).sort(), ['confirm_actions', 'delivery', 'explanation', 'gate', 'history', 'iterations', 'job', 'last_review', 'lead', 'ledger', 'mr', 'mr_title', 'settle_ids', 'steps_facts', 'stop_findings', 'visual_confirmation', 'workflow_confirmation']);
+    assert.deepEqual(Object.keys(detail).sort(), ['confirm_actions', 'delivery', 'explanation', 'gate', 'history', 'iterations', 'job', 'last_review', 'lead', 'ledger', 'mr', 'mr_title', 'settle_ids', 'steps_facts', 'stop_findings', 'visual_confirmation', 'visual_judgement', 'workflow_confirmation']);
     assert.equal(detail.last_review, null);
     const { jobs: all } = JSON.parse((await fetchRaw(new URL('api/jobs', base))).body);
     assert.ok(all.every((job: Record<string, unknown>) => !('reviewer' in job)));

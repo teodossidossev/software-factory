@@ -30,6 +30,13 @@
 // hooks skipped. Either failure writes the visual_unsaved notice once. The visual gate then completes
 // the attempt and walks on through the evidence check to the commit, whose attempt MrPart delivers.
 // A cancelled or superseded capture publishes nothing.
+//
+// The advisory verdicts: a capture of a workflow run whose own result was published with differences
+// (an incomplete one's usable pairs too) starts its screenshot judgement (src/execution/screenshot-
+// judgement.ts) in the background, under a handle of its own (never a running review), while the gate
+// goes on at once. Abort, Restart, the runner's stop() and a newer capture cancel it (MrPart exposes
+// the handle for that and for the runner's liveness); a pickup that settles an already published
+// capture never judges it again.
 import { constants as fsConstants } from 'node:fs';
 import { chmod, copyFile, lstat, mkdir, mkdtemp, readFile, realpath, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -47,15 +54,17 @@ import { readCommandAttempt } from '../review-result-store.js';
 import { pathDenials } from '../sandbox-denials.js';
 import { factoryTokens } from '../secrets.js';
 import { type TestsResult, within } from '../test-command.js';
-import { collectVisualArtifacts, type VisualCollection } from '../visual-artifacts.js';
+import { type CollectedCase, collectVisualArtifacts, type VisualCollection } from '../visual-artifacts.js';
 import { VISUAL_REASONS, type VisualReason } from '../visual-result.js';
 import { place } from '../workflow-graph.js';
 import { isGroup } from '../workflow-schema.js';
 import type { EffectiveWorkflow } from '../workflow.js';
 import type { DeliveryAttempt } from './delivery-effects.js';
 import type { JobStorePort, LivePort, LockPort, RunnerPort, SettingsPort, StopPort } from './ports.js';
+import { codexJudgement, judgeScreenshots, type JudgementSession, recordJudgement } from './screenshot-judgement.js';
 import { type RunningReview, VISUAL_RUNNER } from './shared.js';
 import { type CommandRefusal, type CommandRefusalReason, commandLaunchFor, commandRefusal, launchRefusal, runGuardedCommand, type WorkflowCommandLaunch } from './workflow-command-launch.js';
+import { jobEngine, runEngine } from './workflow-dispatch.js';
 import { stepHandler } from './workflow-dispatch-adapters.js';
 import { validateRecovery, type WorkflowPorts } from './workflow-dispatch-recovery.js';
 import type { GateAnswer, StepOutcome } from './workflow-dispatch-steps.js';
@@ -361,14 +370,66 @@ export type AfterVisual = (job: Job, gated: GateAnswer) => Promise<void>;
 // The result file of an attempt, for a decision row's note.
 const resultFile = (iteration: number, attempt: string): string => `visual-${iteration}.result-${attempt}.json`;
 
+// What VisualStep takes beside its ports: the session that judges a job's capture (default: the
+// configured Codex's, codexJudgement) and where the judgement's private copies go (default: os.tmpdir()).
+export interface VisualStepOptions {
+  judge?: (job: Job) => JudgementSession;
+  tmpRoot?: string;
+}
+
+// A publication's summary for the gate and its event, and, for the capture's own result (not the
+// unsaved one), the result, its SHA-256 and the PNGs recordVisualResult verified.
+interface Published {
+  status: 'pass' | 'needs_human';
+  cases: number;
+  different: number;
+  judged?: { result: Awaited<ReturnType<typeof recordVisualResult>>['result']; sha256: string; cases: readonly CollectedCase[] };
+}
+
 export class VisualStep {
   readonly #ports: VisualStepPorts;
   // The job store, held apart so every state change of the step is written as this.#store.transition.
   readonly #store: JobStorePort;
+  readonly #options: VisualStepOptions;
+  // The running screenshot judgements by job ("<workspace>/<ticket>"): each its own cancellation
+  // handle, never a running review, so later steps, merge checks and landings never wait for it.
+  readonly #judgements = new Map<string, AbortController>();
+  // Every judgement not ended yet, a cancelled or replaced one still cleaning up among them.
+  readonly #running = new Set<Promise<void>>();
 
-  constructor(ports: VisualStepPorts) {
+  constructor(ports: VisualStepPorts, options: VisualStepOptions = {}) {
     this.#ports = ports;
     this.#store = ports.store;
+    this.#options = options;
+  }
+
+  // Whether a screenshot judgement runs or is still cleaning up after its cancellation (the runner
+  // stays while one does).
+  judging(): boolean {
+    return this.#running.size > 0;
+  }
+
+  // The job's running screenshot judgement cancelled (abort, Restart, a newer capture); it records nothing.
+  cancelJudgement(workspace: string, ticket: string): void {
+    const key = `${workspace}/${ticket}`;
+    this.#judgements.get(key)?.abort();
+    this.#judgements.delete(key);
+  }
+
+  // Every running screenshot judgement cancelled (the runner's stop()).
+  cancelJudgements(): void {
+    for (const handle of this.#judgements.values()) {
+      handle.abort();
+    }
+    this.#judgements.clear();
+  }
+
+  // Resolves once every judgement started has ended, its private copies and scratch removed (the
+  // runner's stop() waits for it before the process exits). Never rejects.
+  async drainJudgements(): Promise<void> {
+    while (this.#running.size > 0) {
+      await Promise.allSettled([...this.#running]);
+    }
   }
 
   #workflowPorts(): WorkflowPorts {
@@ -386,6 +447,8 @@ export class VisualStep {
     }
     const key = `${job.workspace}/${job.ticket}`;
     sessions.reviews.get(key)?.controller.abort();
+    // A newer capture replaces the judgement of an earlier one.
+    this.cancelJudgement(job.workspace, job.ticket);
     const running: RunningReview = { reviewer: VISUAL_RUNNER, iteration: job.iteration, controller: new AbortController() };
     sessions.reviews.set(key, running);
     const startedAt = now();
@@ -434,6 +497,10 @@ export class VisualStep {
       if (published !== undefined) {
         await this.#store.jobs.appendEvent(name, ticket, { ts: now(), iteration, type: 'visual_capture', attempt: attempt.id, status: published.status, cases: published.cases, different: published.different });
       }
+      // The advisory verdicts on its differences, in the background: the gate below goes on at once.
+      if (published?.judged !== undefined && published.different > 0) {
+        this.#judge(current, attempt.id, published.judged);
+      }
       const gated = await this.#ports.settings.steps?.gate(current, 'visual', outcome, { expect: ['last_review_triage', 'commit'], ...(published !== undefined ? { note: { results: [resultFile(iteration, attempt.id)] } } : {}) });
       if (gated?.go === true) {
         await next(gated.job, gated);
@@ -450,13 +517,14 @@ export class VisualStep {
 
   // The attempt's result published (recordVisualResult), else the one with no cases and the unsaved
   // reason; undefined when neither could be. A failure writes the visual_unsaved notice once.
-  async #publish(job: Job, attempt: string, startedAt: string, compared: Compared, collection: Pick<VisualCollection, 'complete' | 'profile_sha256' | 'cases' | 'reason' | 'omissions'>): Promise<{ status: 'pass' | 'needs_human'; cases: number; different: number } | undefined> {
+  async #publish(job: Job, attempt: string, startedAt: string, compared: Compared, collection: Pick<VisualCollection, 'complete' | 'profile_sha256' | 'cases' | 'reason' | 'omissions'>): Promise<Published | undefined> {
     const jobs = this.#store.jobs;
-    const summary = (result: Awaited<ReturnType<typeof recordVisualResult>>['result']): { status: 'pass' | 'needs_human'; cases: number; different: number } => ({
+    const summary = (result: Awaited<ReturnType<typeof recordVisualResult>>['result']): Published => ({
       status: result.status === 'pass' ? 'pass' : 'needs_human', cases: result.visual?.cases?.length ?? 0, different: (result.visual?.cases ?? []).filter((entry) => entry.status === 'different').length,
     });
     try {
-      return summary((await recordVisualResult(jobs, job, attempt, startedAt, compared, collection)).result);
+      const recorded = await recordVisualResult(jobs, job, attempt, startedAt, compared, collection);
+      return { ...summary(recorded.result), judged: { result: recorded.result, sha256: recorded.sha256, cases: collection.cases ?? [] } };
     } catch (error) {
       console.error(`${job.workspace}/${job.ticket}: the paired screenshots of attempt ${attempt} could not be saved (${(error as NodeJS.ErrnoException).code ?? (error as Error).name}).`);
     }
@@ -467,6 +535,50 @@ export class VisualStep {
       console.error(`${job.workspace}/${job.ticket}: the paired screenshots' result of attempt ${attempt} could not be saved (${(error as NodeJS.ErrnoException).code ?? (error as Error).name}).`);
       return undefined;
     }
+  }
+
+  // The advisory verdicts of a just-published capture with differences (src/execution/screenshot-judgement.ts), only
+  // for a run on the workflow engine (the caller checked it is not superseded): started outside the operation and Git
+  // locks under the job's own handle, recorded under the operation lock while that handle is still this one's. Its
+  // failures stay its own: the capture's settlement never sees them. Only under the lock (the handle is set at once).
+  #judge(job: Job, attempt: string, judged: NonNullable<Published['judged']>): void {
+    let engine: string;
+    try {
+      engine = runEngine(this.#ports.settings.engine ?? jobEngine, job);
+    } catch (error) { // a selector that fails judges nothing; the capture's settlement never sees it
+      console.error(`${job.workspace}/${job.ticket}: no screenshot judgement (${(error as Error).name}).`);
+      return;
+    }
+    // A runner that is stopping (its stop() may have cancelled every judgement already) starts none.
+    if (engine !== 'workflow' || this.#ports.stop.isStopping()) {
+      return;
+    }
+    const key = `${job.workspace}/${job.ticket}`;
+    this.#judgements.get(key)?.abort();
+    const handle = new AbortController();
+    this.#judgements.set(key, handle);
+    const owned = (): boolean => this.#judgements.get(key) === handle && !handle.signal.aborted;
+    const { config } = this.#ports.settings;
+    const ran: Promise<void> = (async () => {
+      try {
+        const redactor = await factoryTokens({ stateDir: config.stateDir }).then((secrets) => new Redactor({ cwd: job.worktree ?? this.#store.jobs.dir(job.workspace, job.ticket), secrets }), () => undefined);
+        const verdicts = await judgeScreenshots({
+          jobs: this.#store.jobs, job, result: judged.result, pngs: new Map(judged.cases.map((entry) => [entry.index, entry.pngs])), redactor,
+          session: (this.#options.judge ?? ((of: Job) => codexJudgement(config, of)))(job), signal: handle.signal, ...(this.#options.tmpRoot !== undefined ? { tmpRoot: this.#options.tmpRoot } : {}),
+        });
+        if (verdicts !== undefined && owned()) {
+          await recordJudgement({ store: this.#store, locks: this.#ports.locks }, { workspace: job.workspace, ticket: job.ticket, created_at: job.created_at, iteration: job.iteration, attempt, sha256: judged.sha256 }, verdicts, owned);
+        }
+      } catch (error) {
+        console.error(`${key}: the screenshot judgement of attempt ${attempt} failed (${(error as NodeJS.ErrnoException).code ?? (error as Error).name}).`);
+      } finally {
+        if (this.#judgements.get(key) === handle) {
+          this.#judgements.delete(key);
+        }
+      }
+    })();
+    this.#running.add(ran);
+    void ran.finally(() => this.#running.delete(ran));
   }
 }
 

@@ -11,7 +11,10 @@
 // executable) and its credentials read-only, and a private scratch folder; the home, the job's
 // worktree, the state folder and every registered checkout hidden again wherever one of those mounts
 // would show them. Files inside the bound program and library folders are not filtered. Codex keeps
-// its read-only shell inside it; Claude gets no tools.
+// its read-only shell inside it; Claude gets no tools. The same launch runs a screenshot judgement's
+// Codex session (runIsolatedCodex, src/execution/screenshot-judgement.ts) with its own task, its
+// private PNG copies bound read-only after every other mount and attached as images. The sessions
+// themselves are src/execution/workflow-isolated-session.ts's, re-exported here.
 //
 // prepareWorkflowAgentLaunch validates every mount before anything starts (a credential reached
 // through a symbolic link, or one that is not a regular file of a single link, and a runtime path
@@ -38,7 +41,6 @@
 // with ephemeral, read-only arguments, --skip-git-repo-check, --ignore-user-config and --ignore-rules,
 // after `codex exec --help` showed all three within CODEX_PROBE_MS (else arbiter_vendor_unavailable);
 // its usage is the input plus output tokens of its turn.completed events (null without one).
-import type { SpawnedProcess, SpawnOptions as SdkSpawnOptions } from '@anthropic-ai/claude-agent-sdk';
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { closeSync, existsSync, lstatSync, openSync, readlinkSync, readSync } from 'node:fs';
@@ -46,23 +48,21 @@ import { lstat, mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { type AgentScratch, IMPLEMENTER_SESSION, ownedImplementerSession, prepareAgentScratch, scratchKey } from '../agent-scratch.js';
-import type { CodexEffort, ReviewEffort } from '../config.js';
 import { FactoryError } from '../errors.js';
-import { codexHome, type CodexTask, findBwrap, gateArgs, runCodex } from '../gate.js';
+import { codexHome, findBwrap } from '../gate.js';
 import type { Job } from '../jobs.js';
 import { bindableFile, GuardRefusal, type ProtectedPathPolicy, protectedMounts, protectedPaths, type WorkflowWriteGrant } from '../protected-paths.js';
 import { configDir, loadRegistry } from '../registry.js';
-import { runStructuredSession } from '../review.js';
 import { claudeConfigDir, hiding, mountPoint, pathDenials, USER_SETTINGS_WEAKEN_SANDBOX } from '../sandbox-denials.js';
 import { listedEntries } from '../sandbox-restart.js';
 import { jobSkills } from '../skills.js';
 import { within } from '../test-command.js';
-import { filterSupports, spawnSeccomped } from '../seccomp.js';
+import { filterSupports } from '../seccomp.js';
 import { stepHandler } from './workflow-dispatch-adapters.js';
 import { validateRecovery, type WorkflowPorts } from './workflow-dispatch-recovery.js';
-import { claudeExecutable, SANDBOX_UNAVAILABLE } from '../session-wrapper.js';
-import { ARBITER_DEADLINE_MS, ARBITER_REPLY_JSON_SCHEMA, arbiterReplySchema, CODEX_PROBE_MS, parseReply } from '../workflow-arbiter.js';
-import { type ArbiterReply, type ArbiterUsage, type ArbiterVendor, SANDBOX_REFUSAL_REASONS } from '../workflow-decision-records.js';
+import { SANDBOX_UNAVAILABLE } from '../session-wrapper.js';
+import { CODEX_PROBE_MS } from '../workflow-arbiter.js';
+import { type ArbiterVendor, SANDBOX_REFUSAL_REASONS } from '../workflow-decision-records.js';
 import type { WorkflowCheckpointV1 } from '../workflow-checkpoint-schema.js';
 import type { AttemptHooks, HookAgentHold } from './workflow-hooks.js';
 import type { EffectiveWorkflow } from '../workflow.js';
@@ -130,8 +130,6 @@ export const ACK_PREFIX = 'SF-ARBITER-READY';
 export const CODEX_FLAGS = ['--skip-git-repo-check', '--ignore-user-config', '--ignore-rules'] as const;
 // One turn: the reply is the session's only answer.
 export const ARBITER_MAX_TURNS = 1;
-const CODEX_SCHEMA_FILE = 'arbiter-schema.json';
-const CODEX_OUTPUT_FILE = 'arbiter-output.json';
 
 // The environment the child keeps from the host's: the runtime's, the locale's, the timezone's and
 // the proxies', and per provider its authentication variables.
@@ -218,17 +216,18 @@ export async function registeredCheckouts(env: NodeJS.ProcessEnv = process.env):
   return Object.values(workspaces).flatMap((entry) => [entry.read_checkout, ...(entry.work_checkout === undefined ? [] : [entry.work_checkout])]);
 }
 
-// The SDK's own variables of the CLI it starts, kept under the prepared environment.
-const SDK_NAMES = /^CLAUDE_(CODE_ENTRYPOINT|AGENT_SDK_VERSION)$/;
-
 // What a launch is prepared from: the vendor, the host's environment (HOME, CLAUDE_CONFIG_DIR and
 // CODEX_HOME resolved from it), the folders to hide beside the home (the job's worktree, the state
-// folder, every registered checkout) and where the scratch folder goes.
+// folder, every registered checkout), where the scratch folder goes, and the session's own inputs
+// (readOnly: absolute paths that do not hold the scratch, each a regular file or a folder reached
+// through no symbolic link, neither inside a hidden folder nor holding one, bound read-only at the
+// same path after every other mount; a screenshot judgement's private PNG copies).
 export interface LaunchInput {
   vendor: ArbiterVendor;
   env: NodeJS.ProcessEnv;
   hide: readonly string[];
   tmpRoot: string;
+  readOnly?: readonly string[];
 }
 
 // A prepared launch: the scratch folder and its parts, the child's environment, the attempt's nonce,
@@ -287,15 +286,36 @@ export async function credentialFiles(vendor: ArbiterVendor, configDir: string):
   return found;
 }
 
+// The session's read-only inputs (LaunchInput.readOnly), each checked: absolute, reached through no
+// symbolic link, a regular file or a folder, neither inside a hidden folder nor holding one (its bind
+// comes after the hiding mounts and would show it again); else sandbox_unavailable.
+async function readOnlyInputs(paths: readonly string[], hidden: readonly string[]): Promise<string[]> {
+  const checked: string[] = [];
+  for (const path of paths) {
+    const found = isAbsolute(path) && (await unlinked(path).catch(() => false)) ? await lstat(path).catch(() => undefined) : undefined;
+    if (found === undefined || !(found.isFile() || found.isDirectory()) || hidden.some((each) => within(resolve(path), each) || within(each, resolve(path)))) {
+      throw unavailable('A read-only input of the session is not a file or folder of its own outside the hidden folders.');
+    }
+    checked.push(resolve(path));
+  }
+  return checked;
+}
+
 // The launch prepared (the file's header); sandbox_unavailable when a mount does not hold.
 export async function prepareWorkflowAgentLaunch(input: LaunchInput): Promise<PreparedLaunch> {
   const home = input.env.HOME || homedir();
   // The host's configuration folder, resolved before the scratch overrides it.
   const configDir = resolve(input.vendor === 'claude' ? input.env.CLAUDE_CONFIG_DIR || join(home, '.claude') : codexHome(input.env));
   const credentials = await credentialFiles(input.vendor, configDir);
+  const hidden = [...new Set([home, ...input.hide].map((path) => mountPoint(path)))].filter((path) => path !== '/');
+  const readOnly = await readOnlyInputs(input.readOnly ?? [], hidden);
   const scratch = await mkdtemp(join(input.tmpRoot, 'sf-arbiter-'));
   const parts = { work: join(scratch, 'work'), out: join(scratch, 'out'), config: join(scratch, 'config'), home: join(scratch, 'home'), tmp: join(scratch, 'tmp') };
   try {
+    // An input that holds the scratch would cover its writable bind.
+    if (readOnly.some((path) => within(mountPoint(scratch), path))) {
+      throw unavailable('A read-only input of the session holds its scratch folder.');
+    }
     for (const dir of Object.values(parts)) {
       await mkdir(dir, { mode: 0o700 });
     }
@@ -308,7 +328,6 @@ export async function prepareWorkflowAgentLaunch(input: LaunchInput): Promise<Pr
     ...kept, HOME: parts.home, TMPDIR: parts.tmp,
     ...(input.vendor === 'claude' ? { CLAUDE_CONFIG_DIR: parts.config, CLAUDE_CODE_TMPDIR: parts.tmp, CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1' } : { CODEX_HOME: parts.config }),
   };
-  const hidden = [...new Set([home, ...input.hide].map((path) => mountPoint(path)))].filter((path) => path !== '/');
   const nativeHome = mountPoint(join(home, '.local', 'share', 'claude'));
   const nonce = randomBytes(16).toString('hex');
   return {
@@ -336,6 +355,8 @@ export async function prepareWorkflowAgentLaunch(input: LaunchInput): Promise<Pr
         ...hidden.filter((path) => mounted.some((dir) => within(path, dir))).flatMap((path) => hiding(path)),
         '--bind', scratch, scratch,
         ...credentials.flatMap((path) => ['--ro-bind', path, join(parts.config, relative(configDir, path))]),
+        // The session's own inputs, read-only, after every other mount.
+        ...readOnly.flatMap((path) => ['--ro-bind', path, path]),
         '--chdir', parts.work,
       ];
     },
@@ -398,159 +419,8 @@ export function guardedCommand(nonce: string, executable: string, args: readonly
   return ['/bin/sh', '-c', script, nonce, ...(nodeScript(real) ? [mountPoint(process.execPath), real] : [real]), ...args];
 }
 
-// What one session gave: a validated reply, or why not (sandbox_unavailable and
-// arbiter_vendor_unavailable: the launch refused; timeout; cancelled; invalid: no valid reply), with
-// its usage (null when unknown) and model.
-export type SessionOutcome = { usage: ArbiterUsage; model: string | null; startedAt: string; endedAt: string }
-  & ({ ok: true; reply: ArbiterReply } | { ok: false; code: 'sandbox_unavailable' | 'arbiter_vendor_unavailable' | 'timeout' | 'cancelled' | 'invalid'; message: string });
-
-// What a session runs with: the provider's executable (Claude's CLI, else the SDK's own; Codex's),
-// the bwrap executable, the model and effort, the host's environment, the folders to hide, the
-// scratch root, the attempt's signal, whether the attempt is still current, and the deadline.
-export interface SessionInput {
-  vendor: ArbiterVendor;
-  executable: string | undefined;
-  bwrapPath: string | undefined;
-  model: string | undefined;
-  effort: string | undefined;
-  env: NodeJS.ProcessEnv;
-  hide: readonly string[];
-  tmpRoot: string;
-  signal: AbortSignal;
-  current: () => boolean;
-  deadlineMs?: number;
-  platform?: NodeJS.Platform;
-}
-
-// The usage nothing was spent on: a launch refused before the provider ran.
-const zero = (vendor: ArbiterVendor): ArbiterUsage => (vendor === 'claude' ? { claude_usd: 0 } : { codex_tokens: 0 });
-
-// Runs one arbiter session (the file's header). Never throws: every failure is an outcome.
-export async function runArbiterSession(prompt: string, input: SessionInput): Promise<SessionOutcome> {
-  const startedAt = new Date().toISOString();
-  const refuse = (code: 'sandbox_unavailable' | 'arbiter_vendor_unavailable', message: string): SessionOutcome => (
-    { ok: false, code, message: message.slice(0, 1000), usage: zero(input.vendor), model: null, startedAt, endedAt: new Date().toISOString() }
-  );
-  // An attempt cancelled before its provider started (before the probe, the preparation or the
-  // launch) starts nothing: nothing spent.
-  const cancelled = (): SessionOutcome | undefined => (input.signal.aborted
-    ? { ok: false, code: 'cancelled', message: 'The arbitration was cancelled before it started.', usage: zero(input.vendor), model: null, startedAt, endedAt: new Date().toISOString() }
-    : undefined);
-  const early = cancelled();
-  if (early !== undefined) {
-    return early;
-  }
-  if (input.bwrapPath === undefined || (input.platform ?? process.platform) !== 'linux') {
-    return refuse(SANDBOX_UNAVAILABLE, 'The arbiter runs only inside bubblewrap, on Linux.');
-  }
-  const deadlineAt = Date.now() + (input.deadlineMs ?? ARBITER_DEADLINE_MS);
-  if (input.vendor === 'codex' && (input.executable === undefined || !(await codexHasFlags(input.executable, input.env)))) {
-    return cancelled() ?? refuse(ARBITER_VENDOR_UNAVAILABLE, `Codex is missing, or its exec does not offer ${CODEX_FLAGS.join(', ')}.`);
-  }
-  let prepared: PreparedLaunch;
-  try {
-    prepared = await prepareWorkflowAgentLaunch({ vendor: input.vendor, env: input.env, hide: input.hide, tmpRoot: input.tmpRoot });
-  } catch (error) {
-    return cancelled() ?? refuse(SANDBOX_UNAVAILABLE, error instanceof FactoryError ? error.message : `The arbiter's scratch folder could not be made: ${(error as Error).message}`);
-  }
-  const late = cancelled();
-  if (late !== undefined) {
-    await prepared.dispose().catch((error: unknown) => console.error(error));
-    return late;
-  }
-  // Stops the session: the deadline, the attempt's cancellation, or a refused acknowledgement.
-  const stop = new AbortController();
-  let timedOut = false;
-  const timer = setTimeout(() => {
-    timedOut = true;
-    stop.abort();
-  }, Math.max(0, deadlineAt - Date.now()));
-  const onCancel = (): void => stop.abort();
-  input.signal.addEventListener('abort', onCancel, { once: true });
-  const ack = new Acknowledgement(prepared.nonce, () => !input.signal.aborted && input.current(), () => stop.abort());
-  try {
-    const ran = input.vendor === 'claude' ? await claudeSession(prompt, input, prepared, ack, stop.signal) : await codexSession(prompt, input, prepared, ack, stop.signal, deadlineAt);
-    // A launch that never acknowledged never ran the provider: nothing was spent.
-    const usage = ack.state === 'waiting' ? zero(input.vendor) : ran.usage;
-    const failed = (code: 'sandbox_unavailable' | 'timeout' | 'cancelled', message: string): SessionOutcome => ({ ...ran, usage, ok: false, code, message });
-    if (input.signal.aborted) {
-      return failed('cancelled', 'The arbitration was cancelled.');
-    }
-    if (ack.state !== 'ok') {
-      return failed(SANDBOX_UNAVAILABLE, 'The arbiter\'s sandbox did not acknowledge its mounts and filter for this attempt.');
-    }
-    return timedOut ? failed('timeout', 'The arbiter gave no valid reply within its deadline.') : { ...ran, usage };
-  } finally {
-    clearTimeout(timer);
-    input.signal.removeEventListener('abort', onCancel);
-    await prepared.dispose().catch((error: unknown) => console.error(error));
-  }
-}
-
-// One Claude session in the wrapper (runStructuredSession with the guarded spawn).
-async function claudeSession(prompt: string, input: SessionInput, prepared: PreparedLaunch, ack: Acknowledgement, signal: AbortSignal): Promise<SessionOutcome> {
-  const spawnGuarded = (options: SdkSpawnOptions): SpawnedProcess => {
-    const sdk = Object.fromEntries(Object.entries(options.env).filter((entry): entry is [string, string] => entry[1] !== undefined && SDK_NAMES.test(entry[0])));
-    // The CLI itself (the script after a runtime, else the command), started as command() does from
-    // the paths the wrapper binds; the runtime the SDK named is not used.
-    const script = claudeExecutable(options);
-    const args = script === resolve(options.command) ? options.args : options.args.slice(1);
-    const child = spawnSeccomped(input.bwrapPath!, prepared.wrapper(script), prepared.command(script, args), {
-      cwd: prepared.work, env: { ...sdk, ...prepared.env }, signal: options.signal, stdio: ['pipe', 'pipe', 'pipe'],
-    });
-    child.stderr?.on('data', (chunk: Buffer) => ack.chunk(chunk.toString('utf8')));
-    return child as unknown as SpawnedProcess;
-  };
-  const outcome = await runStructuredSession(prompt, {
-    cwd: prepared.work, claudePath: input.executable, sandbox: undefined, model: input.model, effort: (input.effort ?? 'high') as ReviewEffort, maxTurns: ARBITER_MAX_TURNS, signal,
-    tools: [], settingSources: [], spawnClaudeCodeProcess: spawnGuarded,
-  }, { schema: ARBITER_REPLY_JSON_SCHEMA, output: arbiterReplySchema, noun: 'arbitration', outputNoun: 'reply' });
-  const usd = outcome.usage?.costUsd ?? (outcome.ok ? outcome.costUsd : null);
-  const usage: ArbiterUsage = typeof usd === 'number' && Number.isFinite(usd) && usd >= 0 ? { claude_usd: usd } : null;
-  const { model, startedAt, endedAt } = outcome;
-  return outcome.ok ? { ok: true, reply: outcome.output as ArbiterReply, usage, model, startedAt, endedAt } : { ok: false, code: 'invalid', message: outcome.message, usage, model, startedAt, endedAt };
-}
-
-// One Codex run in the wrapper (runCodex with the isolated argv and environment).
-async function codexSession(prompt: string, input: SessionInput, prepared: PreparedLaunch, ack: Acknowledgement, signal: AbortSignal, deadlineAt: number): Promise<SessionOutcome> {
-  const executable = input.executable!;
-  // The gate's argv (ephemeral, read-only, no memories; the scratch's work folder, schema and output)
-  // with the isolating flags after its sandbox.
-  const gate = gateArgs({ cwd: prepared.work, dir: prepared.out, model: input.model, effort: input.effort as CodexEffort | undefined }, { schemaFile: CODEX_SCHEMA_FILE, outputFile: CODEX_OUTPUT_FILE });
-  const sandboxAt = gate.indexOf('read-only') + 1;
-  const args = [...gate.slice(0, sandboxAt), ...CODEX_FLAGS, ...gate.slice(sandboxAt)];
-  const startedAt = new Date().toISOString();
-  let wrapper: string[];
-  try {
-    wrapper = prepared.wrapper(executable);
-  } catch (error) {
-    return { ok: false, code: 'invalid', message: (error as Error).message, usage: zero('codex'), model: null, startedAt, endedAt: startedAt };
-  }
-  const [shell, ...argv] = prepared.command(executable, args);
-  let measured: number | null = null;
-  const task: CodexTask<ArbiterReply> = {
-    noun: 'arbitration', schema: ARBITER_REPLY_JSON_SCHEMA, schemaFile: CODEX_SCHEMA_FILE, outputFile: CODEX_OUTPUT_FILE,
-    parse: (json) => {
-      const parsed = parseReply(json);
-      return parsed.ok ? { ok: true, output: parsed.reply } : { ok: false, message: parsed.message };
-    },
-  };
-  const outcome = await runCodex(prompt, {
-    codexPath: shell!, argv, env: prepared.env, cwd: prepared.work, dir: prepared.out, model: input.model, effort: input.effort as CodexEffort | undefined,
-    timeoutMs: Math.max(1, deadlineAt - Date.now()), signal, wrapper, bwrapPath: input.bwrapPath, platform: input.platform,
-    onStderr: (chunk) => ack.chunk(chunk),
-    onEvent: async (event) => {
-      const usage = (event as { type?: unknown; usage?: Record<string, unknown> }).type === 'turn.completed' ? (event as { usage?: Record<string, unknown> }).usage : undefined;
-      const valid = (value: unknown): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
-      if (usage !== undefined && valid(usage.input_tokens) && valid(usage.output_tokens)) {
-        measured = (measured ?? 0) + usage.input_tokens + usage.output_tokens;
-      }
-    },
-  }, task);
-  const usage: ArbiterUsage = measured === null ? null : { codex_tokens: measured };
-  const base = { usage, model: input.model ?? null, startedAt: outcome.startedAt, endedAt: outcome.endedAt };
-  return outcome.ok ? { ok: true, reply: outcome.output, ...base } : { ok: false, code: 'invalid', message: outcome.message, ...base };
-}
+// The sessions this launch runs (runArbiterSession, runIsolatedCodex) and their types.
+export { type IsolatedOutcome, runArbiterSession, runIsolatedCodex, type SessionInput, type SessionOutcome } from './workflow-isolated-session.js';
 
 // Whether `codex exec --help` shows every flag the isolated session needs, within CODEX_PROBE_MS.
 export function codexHasFlags(codexPath: string, env: NodeJS.ProcessEnv): Promise<boolean> {

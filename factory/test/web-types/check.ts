@@ -219,6 +219,7 @@ export interface Checks {
   LastReviewComment: Copy<LastReviewComment, NonNullable<ServerDetail['last_review']>['comments'][number]>;
   ReviewResultStep: Same<ReviewResultStep, NonNullable<ServerDetail['review_results']>[number]['step']>;
   VisualFactsRow: Copy<VisualFactsRow, NonNullable<NonNullable<ServerDetail['review_results']>[number]['visual']>>;
+  VisualVerdictRow: Copy<VisualVerdictRow, NonNullable<ServerDetail['visual_judgement']>['verdicts'][string]>;
   MergeRequestStatus: Copy<MergeRequestStatus, NonNullable<Awaited<ReturnType<ServerActions['mergeRequestStatus']>>['status']>>;
   CheckOutput: Copy<CheckOutput, NonNullable<NonNullable<ServerCheckView['check']>['output']>>;
   CheckView: Copy<CheckView, ServerCheckView>;

@@ -21,7 +21,7 @@ const COMPUTED: readonly string[] = [
   'update.ts: file',
   'service.ts: file',
   'notify.ts: executable',
-  'runner.ts: process.execPath',
+  'runner-process.ts: process.execPath',
   // The automatic landing's updater (SF-405, spawnLandingUpdater): this Node on the factory's own CLI, sf update --landing <id>, never git.
   'update.ts: process.execPath',
   // The tunnel script (scripts/sf-tunnel.sh or SF_TUNNEL_SCRIPT), sf serve's child.

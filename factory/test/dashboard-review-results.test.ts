@@ -14,6 +14,8 @@ import { mkdir, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promis
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { jobDetail } from '../src/dashboard-payloads.js';
+import { freezeApprovedAcceptance } from '../src/ready-to-test.js';
+import { taskSha256 } from '../src/task-file.js';
 import type { JobStore } from '../src/jobs.js';
 import { Redactor } from '../src/redact.js';
 import { type E2eArtifacts, MAX_SCREENSHOT_BYTES, PNG_SIGNATURE } from '../src/e2e-artifacts.js';
@@ -260,7 +262,7 @@ function detail(results?: unknown[]) {
 }
 
 // The job page of the detail shown; remote: the page is on the remote port (api/jobs says so).
-async function openJob(shown: ReturnType<typeof detail> & { visual_confirmation?: unknown; confirm_actions?: string[] }, remote = false): Promise<Page> {
+async function openJob(shown: ReturnType<typeof detail> & { visual_confirmation?: unknown; visual_judgement?: unknown; confirm_actions?: string[] }, remote = false): Promise<Page> {
   const page = await loadPage(STATIC_DIR, (path) => {
     if (path === 'api/jobs') {
       return { jobs: [shown.job], ...(remote ? { remote } : {}) };
@@ -751,4 +753,64 @@ test('an e2e attempt compared with its frozen target shows its comparison as "Ba
   assert.deepEqual([link.textContent, link.href, link.target, link.rel], [
     'Baseline comparison', `api/jobs/app/T-1/evidence?attempt=${compared}&path=${encodeURIComponent(`evidence/e2e/${compared}/baseline-comparison.txt`)}`, '_blank', 'noopener noreferrer',
   ]);
+});
+
+// ---------- The advisory screenshot verdicts (SF-398) ----------
+
+test('the live updates: Codex\'s verdicts on the current capture send the open job page its detail without a state change, with visual_judgement by case id', async () => {
+  await withDashboard('dash-results-visual-judgement', fakeActions(), async (dashboard, { jobs, job }) => {
+    // The run's approval frozen at the claim: an approved Task with no [visual] criterion, so only unexpected verdicts show.
+    const task = '# T-1: Demo\n\n## Acceptance\n\n- The tests pass.\n';
+    await freezeApprovedAcceptance(jobs.dir('app', 'T-1'), { read: async () => [{ ts: job.created_at, kind: 'plan_approved', by: 'you', sha256: taskSha256(task) }] }, job, task);
+    const followed = await openStream(new URL('api/stream?job=app/T-1', dashboard.url));
+    await followed.next('job');
+    const visual = await visualAttempt(jobs, '20261211T120000000Z-00000061');
+    await jobs.appendEvent('app', 'T-1', { ts: END, iteration: 1, type: 'visual_capture', attempt: visual.attempt, status: 'needs_human', cases: 2, different: 1 });
+    const captured = await followed.next('job');
+    assert.equal(captured.visual_judgement, null);
+    const sha256 = (captured.visual_confirmation as { sha256: string }).sha256;
+    const verdicts = [{ id: 'board', kind: 'unexpected' as const, reason: 'The header moved.' }];
+    await jobs.appendEvent('app', 'T-1', { ts: END, iteration: 1, type: 'visual_judgement', version: 1, created_at: job.created_at, attempt: visual.attempt, sha256, verdicts });
+    const judged = await followed.next('job');
+    assert.deepEqual(judged.visual_judgement, { sha256, verdicts: { board: { kind: 'unexpected', reason: 'The header moved.' } } });
+    assert.equal((judged.job as { state: string }).state, 'awaiting_review');
+    followed.close();
+  });
+});
+
+// Each case line of the shown visual attempts with its advisory verdict: the attempt, the case, the verdict's kind and text (null: none shown).
+const verdictLines = (page: Page) => page.$('review-results-body').querySelectorAll('.expected').filter((line) => line.dataset.case !== undefined).map((line) => {
+  const advice = line.querySelectorAll('div').find((node) => node.dataset.verdict !== undefined);
+  return [line.closest('li')?.dataset.attempt ?? null, line.dataset.case, advice?.dataset.verdict ?? null, advice?.textContent ?? null];
+});
+
+test('Paired screenshots\' verdicts: No verdict on each current differing case until the advice comes, then Expected with its criterion or Unexpected with its reason; they stay once Confirmed; a newer capture shows No verdict and asks its own confirmation', async () => {
+  const sha256 = 'e'.repeat(64);
+  const open = { ...detail([VISUAL_ROW]), visual_confirmation: { sha256, confirmed: null } };
+  const page = await openJob({ ...open, visual_judgement: null });
+  // Only the differing case of the current result: the failed and the equal case keep their lines as they were.
+  assert.deepEqual(verdictLines(page), [[VISUAL, '1', 'none', 'No verdict'], [VISUAL, '3', null, null], [VISUAL, '2', null, null]]);
+  await emit(page, { ...open, visual_judgement: { sha256, verdicts: { 'case-1': { kind: 'expected', criterion: 'V2', text: '[visual] The board shows the lamps.' } } } });
+  assert.deepEqual(verdictLines(page)[0], [VISUAL, '1', 'expected', 'Expected V2: [visual] The board shows the lamps.']);
+  await emit(page, { ...open, visual_judgement: { sha256, verdicts: { 'case-1': { kind: 'unexpected', reason: 'The header moved.' } } } });
+  const judged = { ...open, visual_judgement: { sha256, verdicts: { 'case-1': { kind: 'unexpected', reason: 'The header moved.' } } } };
+  assert.deepEqual(verdictLines(page)[0], [VISUAL, '1', 'unexpected', 'Unexpected The header moved.']);
+  // Advice of another SHA-256 than the current result's is none.
+  await emit(page, { ...open, visual_judgement: { sha256: 'f'.repeat(64), verdicts: { 'case-1': { kind: 'unexpected', reason: 'Stale.' } } } });
+  assert.deepEqual(verdictLines(page)[0], [VISUAL, '1', 'none', 'No verdict']);
+  await emit(page, judged);
+  // Confirm posts the capture's SHA-256; once Confirmed, the verdict stays.
+  page.$('review-results-body').querySelectorAll('button').find((node) => node.textContent === 'Confirm screenshots')!.click();
+  await page.flush();
+  assert.deepEqual(page.requests.filter((request) => request.method === 'POST').map((request) => [request.path, JSON.parse(request.body ?? '{}')]), [['api/jobs/app/T-1/screenshots-confirm', { sha256 }]]);
+  await emit(page, { ...judged, visual_confirmation: { sha256, confirmed: { at: END, actor: 'dashboard' } } });
+  assert.deepEqual(verdictLines(page)[0], [VISUAL, '1', 'unexpected', 'Unexpected The header moved.']);
+  // A newer capture of the iteration: its differing case shows No verdict and asks its own confirmation; the older one shows none.
+  const newer = '20261211T130000000Z-00000062';
+  const newerRow = visualRow(newer, 'pass', null, [visualCase(newer, 1, 'Board', 'different', ['base', 'change', 'diff'])], [visualFile(newer, 'base', 1), visualFile(newer, 'change', 1), visualFile(newer, 'diff', 1)]);
+  const next = 'a'.repeat(64);
+  await emit(page, { ...detail([VISUAL_ROW, newerRow]), visual_confirmation: { sha256: next, confirmed: null }, visual_judgement: judged.visual_judgement });
+  const lines = verdictLines(page);
+  assert.deepEqual(lines.filter((line) => line[2] !== null), [[newer, '1', 'none', 'No verdict']]);
+  assert.deepEqual(page.$('review-results-body').querySelectorAll('.expected').filter((line) => line.dataset.confirmation !== undefined).map((line) => [line.dataset.confirmation, line.closest('li')?.dataset.attempt]), [['open', newer]]);
 });

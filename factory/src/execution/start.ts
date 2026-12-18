@@ -14,7 +14,7 @@ import { recoverInterrupted } from '../implementer-results.js';
 import { claudeReviewDecision, fixSessionDecision } from '../config.js';
 import { buildsOnPoint, buildsOnTarget, notReadyAtStart } from '../builds-on.js';
 import { startBranch, taskContinues } from '../continues.js';
-import { checkTransition, claudeReviews, type Handover, type Job, type JobState, now, RESTARTABLE_STATES, runningJobs, type TaskPoints, TERMINAL_STATES } from '../jobs.js';
+import { checkTransition, claudeReviews, type Handover, type Job, type JobState, now, RESTARTABLE_STATES, runningJobs, TERMINAL_STATES } from '../jobs.js';
 import { resolveTarget } from '../mr.js';
 import { copyKept, type Kept, logKeptStays, saveKept } from './kept-files.js';
 import { removeSandboxPlaceholders } from '../placeholders.js';
@@ -28,7 +28,7 @@ import { Runners } from '../runner.js';
 import { jobSkills, recordSkills } from '../skills.js';
 import { pickUpAgentScratch, releaseAllAgentScratch } from '../agent-scratch.js';
 import { claimWriteGrant } from '../protected-paths.js';
-import { isDraft, parseFrontMatter, readTask, TASK_DIR, taskBuildsOn, type TaskFixSession, taskFixSession, taskImportant, taskPoints, type TaskReview, taskReview, taskSha256, TICKET_DESCRIPTION, TICKET_PATTERN } from '../task-file.js';
+import { isDraft, parseFrontMatter, readTask, TASK_DIR, taskBuildsOn, taskFixSession, taskImportant, taskPoints, taskReview, taskSha256, TICKET_DESCRIPTION, TICKET_PATTERN } from '../task-file.js';
 import { WorkflowError } from '../workflow.js';
 import { prepareWorkflowSnapshot, writeWorkflowSnapshot } from '../workflow-snapshot.js';
 import { pinBearing, skillClaim } from '../workflow-skills.js';
@@ -47,6 +47,10 @@ import { arbitrationOutstanding, recoverArbitrationNotices } from './workflow-ar
 import { checkLandingFence } from './auto-land.js';
 import type { LandingRecovery } from './auto-land-recovery.js';
 import { unreconciled } from './workflow-dispatch-adapters.js';
+import type {
+  BuildsOnStart,
+  Plan,
+} from './start-plan.js';
 
 // A job record claimed by start or restart, before its worktree exists.
 interface Claimed {
@@ -62,28 +66,6 @@ interface Claimed {
   // Where the workspace requires plan approval: the approved Task text the claim read, which the first turn's copies (the worktree's
   // Task file, task.md, review-task.md) and job.task_sha256 use, whatever the checkout holds by then. Undefined in advisory mode: the checkout's file is copied.
   approved?: string;
-}
-
-// The ticket a job builds on (src/builds-on.ts) and the prepared commit of its job the job starts from; commit null when
-// that ticket is merged (the job starts from its base); ticket null without builds_on.
-interface BuildsOnStart {
-  ticket: string | null;
-  commit: string | null;
-}
-
-// What a start reads from the Task file: the job's base, continues, builds_on and branch, its review and fix_session keys,
-// whether it is important, its points (taskPoints: invalid_content refuses the start before anything changes) and the Task
-// text they were read from, whatever the engine. The workflow snapshot is the claim's (#snapshot), under the engines' lock.
-interface Plan {
-  base: string;
-  continues: string | null;
-  buildsOn: BuildsOnStart;
-  branch: string;
-  content: string;
-  review: TaskReview | undefined;
-  fixSession: TaskFixSession | undefined;
-  important: boolean;
-  points: TaskPoints | undefined;
 }
 
 // The run queue's fetch of a base (fetchBase), as the fetch of a start.
@@ -278,6 +260,10 @@ export class StartPart {
         const snapshot = await this.#budgets.prepare(engine.engine, await this.#snapshot(workspace, plan, engine), workspace.name, plan.points, created); // before the archive and the claim
         // A workflow claim's hooks, checked on the exact snapshot before anything is archived (a classic claim reads no script).
         await (engine.engine === 'workflow' ? verifyClaimHooks(snapshot) : undefined);
+        // The claim validated: a runner an ended run left (its screenshot judgement's advice still running after a push) is
+        // stopped right before its folder is archived and claimed again, so it never sees the new run's requests
+        // (src/runner-advisory.ts); a Start refused before this leaves it and its advice running.
+        await this.#runner.runners?.stop(workspace.name, ticket);
         await (existing === undefined ? undefined : archiveWithFindings(this.#store, existing));
         return { ...(await this.#claim(workspace, ticket, plan, images, queued ? 'rule' : { command: 'start', actor: 'unknown' }, engine, snapshot, created)), ...approved };
       });

@@ -399,24 +399,32 @@ export const proposalLine = (requestIdValue: string, head: string | null, action
 
 // The requests the arbiter takes in turn: the run's pending urgent requests (URGENT_CATEGORIES), then
 // the others, each in request-ID order; one it may resolve only first in that order (nothing is carried
-// out past another unanswered request) and only while it has no answer (an answer held for its
-// siblings, src/execution/workflow-decision-continue.ts, is never superseded by the arbiter), one it
-// may propose for anywhere (the siblings' proposals frozen together:
-// src/execution/workflow-confirmation.ts); any other authority none.
+// out past another unanswered request), one it may propose for anywhere (the siblings' proposals frozen
+// together: src/execution/workflow-confirmation.ts), each only while it has no answer (an answer held
+// for its siblings, src/execution/workflow-decision-continue.ts, is never superseded or arbitrated by
+// the arbiter); any other authority none.
 export function arbitrationQueue(checkpoint: Pick<WorkflowCheckpointV1, 'decision_requests'>, workflow: EffectiveWorkflow, workspace: string): DecisionRequestEntry[] {
   const pending = pendingRequests(checkpoint.decision_requests).sort((a, b) => (a.request.id < b.request.id ? -1 : a.request.id > b.request.id ? 1 : 0));
   const urgent = (entry: DecisionRequestEntry): boolean => URGENT_CATEGORIES.includes(entry.request.category);
   return [...pending.filter(urgent), ...pending.filter((entry) => !urgent(entry))].filter((entry, index) => {
     const authority = arbiterAuthority(workflow, entry.request, workspace);
-    return authority === 'propose' || (authority === 'resolve' && index === 0 && entry.head === null);
+    return entry.head === null && (authority === 'propose' || (authority === 'resolve' && index === 0));
   });
 }
 
-// The arbiter's current proposal of a request: the last attempt's, proposed for the head the request
-// still has; undefined otherwise.
+// The pending requests (pendingRequests: held heads included, consumed requests and retired
+// follow-ups not) whose last attempt is running with no session of this process on it (inFlight:
+// the runner's requests in flight; none at sf serve's start): left by a runner that ended.
+export function abandonedAttempts(checkpoint: Pick<WorkflowCheckpointV1, 'decision_requests' | 'arbitrations'>, inFlight: ReadonlySet<string> = new Set()): string[] {
+  return pendingRequests(checkpoint.decision_requests).map((entry) => entry.request.id)
+    .filter((id) => checkpoint.arbitrations?.[id]?.attempts.at(-1)?.outcome === 'running' && !inFlight.has(id));
+}
+
+// The arbiter's current proposal of a request: the last attempt's, proposed for the request while it
+// has no answer (a held head is the user's: no proposal) and is not consumed; undefined otherwise.
 export function currentProposal(entry: DecisionRequestEntry, record: ArbitrationRecordV1 | undefined): { action: string; payload: DecisionPayload; reason: string } | undefined {
   const last = record?.attempts.at(-1);
-  const candidate = last?.outcome === 'proposed' && last.receipt.head === entry.head && entry.consumed === null ? last.candidate : null;
+  const candidate = last?.outcome === 'proposed' && entry.head === null && last.receipt.head === entry.head && entry.consumed === null ? last.candidate : null;
   return candidate === null || candidate === undefined || candidate.action === null ? undefined : { action: candidate.action, payload: candidate.payload, reason: candidate.reason };
 }
 

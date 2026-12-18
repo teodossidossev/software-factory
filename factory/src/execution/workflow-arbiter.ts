@@ -18,9 +18,9 @@
 // latest Claude review clean or nit-only and no failed proof, the input at most
 // MAX_ARBITER_INPUT_BYTES (else an attempt refused at no cost), and dispatchBudgetStop clear. The last
 // review's triage takes the verified, redacted comments (requestProved) and opposes the accepted
-// review's frozen executor (its seat); without a change request among them it holds. An
-// attempt that left a saved candidate is published without a new launch; one left running by a runner
-// that ended is interrupted (its usage unknown). Another attempt only while mayLaunch allows it.
+// review's frozen executor (its seat); without a change request among them it holds. Before all of it,
+// every attempt a runner that ended left running is interrupted (abandonedAttempts, its usage unknown).
+// An attempt that left a saved candidate is published without a new launch. Another attempt only while mayLaunch allows it.
 //
 // The attempt is reserved in the checkpoint (outcome running, bound to the run, request, snapshot,
 // head and vendor), the lock is released while the provider works, and its end is saved once under
@@ -57,7 +57,7 @@ import { lockPath } from '../runner.js';
 import { checkpointRedactor } from '../workflow-checkpoint.js';
 import type { WorkflowCheckpointV1 } from '../workflow-checkpoint-schema.js';
 import {
-  ARBITER_RULES_VERSION, arbiterAuthority, arbiterReplay, arbitrationQueue, arbiterInput, arbiterPrompt, arbiterRisks, arbiterSeat, arbitrationNotice, charge, checkCandidate, delegationProblem, findWaived, MAX_ARBITER_INPUT_BYTES, mayLaunch,
+  abandonedAttempts, ARBITER_RULES_VERSION, arbiterAuthority, arbiterReplay, arbitrationQueue, arbiterInput, arbiterPrompt, arbiterRisks, arbiterSeat, arbitrationNotice, charge, checkCandidate, delegationProblem, findWaived, MAX_ARBITER_INPUT_BYTES, mayLaunch,
   noticeDue, noticeOutstanding, type ProofRecord, redactedReply, reopenedFix, reopensArbiterRisk, savedCandidate, stepVendor, gateItemsOf, type ArbiterFacts, triageProblem,
 } from '../workflow-arbiter.js';
 import { requestProved, stepWithHandler } from './workflow-last-review-triage.js';
@@ -89,8 +89,10 @@ export type ArbiterSession = (prompt: string, input: SessionInput) => Promise<Se
 // workspace's by default; a registry that cannot be read refuses the launch). working: whether the
 // runner's other work runs now (a sibling step that may still stage a request: the run's batches are
 // frozen only once it ended), looked at every pollMs (SIBLING_POLL_MS by default); none: never.
-// admit: the native command's state checks the freeze's preflight runs (ControlPart.checkRequest's;
-// none: a continuation off the workflow is unproved, its batch frozen manual).
+// admit: the native command's checks the freeze's preflight runs, without writes (src/execution.ts:
+// Retry by MrPart.admitRetry, Accept by ReviewsPart.admitAccept, Go on with the projected ledger by
+// TurnsPart.admitGoOn, the Fix after the triage by TurnsPart.admitFix, any other command by
+// ControlPart.checkRequest; none: a continuation off the workflow is unproved, its batch frozen manual).
 export interface ArbiterOptions {
   working?: () => boolean;
   admit?: Admit;
@@ -209,9 +211,6 @@ export async function gatherFacts(ports: WorkflowPorts, job: Job, checkpoint: Wo
 // An admission: the request, its attempt and, for a new one, its launch; else what happened instead.
 type Admission = { entry: DecisionRequestEntry; attempt: ArbitrationAttemptV1; launch?: { prompt: string; input: Omit<SessionInput, 'signal' | 'current'> } };
 type Admitted = Admission | 'none' | 'held' | AttemptOutcome;
-
-// The last attempt of a request's record in the checkpoint copy.
-const lastAttempt = (next: WorkflowCheckpointV1, requestId: string): ArbitrationAttemptV1 | undefined => next.arbitrations?.[requestId]?.attempts.at(-1);
 
 // The runner's arbiter (the file's header). One arbitration at a time per runner; a kick while one
 // runs makes it look again once it ends.
@@ -365,10 +364,18 @@ export class WorkflowArbiter {
     if (job === undefined || job.created_at !== given.created_at || runEngine(ports.settings.engine ?? jobEngine, job) !== 'workflow' || job.state !== 'needs_human' || job.error?.code !== DECISION_REQUESTED) {
       return 'none';
     }
-    const { snapshot, store, checkpoint } = await validateRecovery(ports, job);
-    if (checkpoint === undefined || checkpoint.superseded !== undefined) {
+    const { snapshot, store, checkpoint: found } = await validateRecovery(ports, job);
+    if (found === undefined || found.superseded !== undefined) {
       return 'none';
     }
+    // Attempts a runner that ended left running (abandonedAttempts, a held head's too), interrupted in one write before any replay or admission, their usage unknown.
+    const checkpoint = abandonedAttempts(found, this.#inFlight).length === 0 ? found : await store.amend((next) => {
+      for (const kept of abandonedAttempts(next, this.#inFlight).map((id) => next.arbitrations![id]!.attempts.at(-1)!)) {
+        Object.assign(kept, { outcome: 'interrupted', ended_at: now(), reason: 'The runner ended while the arbiter worked.', usage: null });
+        charge(next, kept.receipt.vendor, null);
+      }
+      return true;
+    });
     // The arbiter's own answer consumed, its continuation cut off by a runner that ended: repeated (once a kick).
     const replay = arbiterReplay(checkpoint);
     if (replay !== undefined) {
@@ -388,25 +395,13 @@ export class WorkflowArbiter {
   }
 
   // One request's admission (the file's header), under the lock: the attempt reserved with its launch,
-  // or the saved candidate not published yet this kick; the job admitted anew once a runner's
-  // left-over attempt was interrupted; refused for an input over the limit; else held.
+  // or the saved candidate not published yet this kick; refused for an input over the limit; else held.
   async #admitEntry(job: Job, recovery: Pick<Awaited<ReturnType<typeof validateRecovery>>, 'snapshot' | 'store'> & { checkpoint: WorkflowCheckpointV1 }, entry: DecisionRequestEntry): Promise<Admitted> {
     const ports = this.#ports;
     const { snapshot, store, checkpoint } = recovery;
     const workflow = snapshot.payload.workflow;
     const id = entry.request.id;
     this.#looked.add(id);
-    const last = checkpoint.arbitrations?.[id]?.attempts.at(-1);
-    if (last?.outcome === 'running' && !this.#inFlight.has(id)) {
-      // Left running by a runner that ended: interrupted, its usage unknown.
-      await store.amend((next) => {
-        const kept = lastAttempt(next, id)!;
-        Object.assign(kept, { outcome: 'interrupted', ended_at: now(), reason: 'The runner ended while the arbiter worked.', usage: null });
-        charge(next, kept.receipt.vendor, null);
-        return true;
-      });
-      return this.#admit(job);
-    }
     const saved = savedCandidate(checkpoint.arbitrations?.[id]);
     if (saved !== undefined) {
       return this.#handled.has(`${id}#${saved.n}`) ? 'held' : { entry, attempt: saved };
@@ -694,15 +689,20 @@ export async function recoverArbitrationNotices(ports: WorkflowPorts, job: Job, 
   }
 }
 
-// Whether a job at its decision stop has arbitration left for a runner: the arbiter's resolved answer
-// consumed and not carried out (the job at the hold or the request's own stop: #admit replays it), or a
-// pending request the arbiter takes (arbitrationQueue) with a saved candidate, an attempt a runner left
-// running, or room for another attempt; or confirmation work at the decision stop (a freeze due, a
-// confirmed Yes left to carry out: confirmationOutstanding). Recovery data that fails its checks has none.
+// Whether a job at its decision stop has arbitration left for a runner: an attempt a runner left
+// running (abandonedAttempts, whatever the request's eligibility or the budget: the pickup interrupts
+// it), the arbiter's resolved answer consumed and not carried out (the job at the hold or the request's
+// own stop: #admit replays it), or a pending request the arbiter takes (arbitrationQueue) with a saved
+// candidate or room for another attempt; or confirmation work at the decision stop (a freeze due, a
+// confirmed Yes left to carry out: confirmationOutstanding). Recovery data that fails its checks has
+// none. Only for a job no runner owns (its callers in src/execution/start.ts check that).
 export async function arbitrationOutstanding(ports: WorkflowPorts, job: Job): Promise<boolean> {
   const recovery = job.state !== 'needs_human' || runEngine(ports.settings.engine ?? jobEngine, job) !== 'workflow' ? undefined : await validateRecovery(ports, job).catch(() => undefined);
   if (recovery?.checkpoint === undefined || recovery.checkpoint.superseded !== undefined) {
     return false;
+  }
+  if (job.error?.code === DECISION_REQUESTED && abandonedAttempts(recovery.checkpoint).length > 0) {
+    return true;
   }
   const replay = arbiterReplay(recovery.checkpoint);
   if (replay !== undefined) {
@@ -717,6 +717,6 @@ export async function arbitrationOutstanding(ports: WorkflowPorts, job: Job): Pr
   const budget = dispatchBudgetStop(workflow, checkpoint.usage, budgetOf(recovery.snapshot)) === undefined;
   return arbitrationQueue(checkpoint, workflow, job.workspace).some((entry) => {
     const record = checkpoint.arbitrations?.[entry.request.id];
-    return savedCandidate(record) !== undefined || record?.attempts.at(-1)?.outcome === 'running' || (mayLaunch(record) && budget);
+    return savedCandidate(record) !== undefined || (mayLaunch(record) && budget);
   }) || (await confirmationOutstanding(ports, job));
 }

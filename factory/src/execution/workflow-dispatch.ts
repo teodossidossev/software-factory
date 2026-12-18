@@ -389,8 +389,15 @@ export class WorkflowDispatch implements RunnerWork {
       }
       // The user's answer recorded, consumed and carried out by the workflow's side (#carryOut): a
       // queued request never carries the arbiter's grant. A batch's Yes carries its last member out so.
+      // The arbiter's notices finished after it, whatever its outcome (a held arbiter answer it carried
+      // out, an Accept's risks written before a failure); a failing pass is logged, retried by the next
+      // kick or recovery, and never replaces the answer's own result or error.
       if (request.kind === 'resolve_decision') {
-        return this.#carryOut(job, request.request, await this.#workflow.resolveDecision(job, request));
+        try {
+          return await this.#carryOut(job, request.request, await this.#workflow.resolveDecision(job, request));
+        } finally {
+          await this.#arbiter?.finishNotices(job).catch((error: unknown) => console.error(error));
+        }
       }
       const { receipt, carried } = await this.#workflow.confirmDecisionBatch!(job, request);
       await (carried === undefined ? undefined : this.#carryOut(job, carried.requestId, carried.resolved));

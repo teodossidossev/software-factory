@@ -136,10 +136,11 @@ function readBoardQuery(query: string): void {
   state.search = params.get('q') ?? '';
 }
 
-// The job page's screen (the prototype's renderJobScreen): the header, and the Stream, the Changes
-// or the Merge request screen.
+// The job page's screen (the prototype's renderJobScreen): the header, the workflow confirmation (hidden and empty while
+// the job's detail loads), and the Stream, the Changes or the Merge request screen; an open action's confirmation and the delivery timers follow the screen.
 function renderJobScreen(): void {
   renderHead();
+  renderWorkflowConfirmation();
   byId('scrStream').hidden = ui.screen !== 'stream';
   byId('scrChanges').hidden = ui.screen !== 'changes';
   byId('scrMr').hidden = ui.screen !== 'mr';
@@ -151,7 +152,6 @@ function renderJobScreen(): void {
   } else if (ui.screen === 'mr') {
     showMr();
   }
-  // A confirmation follows the screen it shows on; the delivery timers follow the screen.
   placeConfirm();
   syncDeliveryTimers();
 }

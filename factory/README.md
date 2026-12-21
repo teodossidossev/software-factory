@@ -1364,23 +1364,28 @@ runs it by itself after each change of a Task file (below); the user can always 
     - `failed`: a retry, triggered once the record's `ended_at` is 15 minutes old (the trigger's
       60 s follow), at most 3 per Task sha256. The count lives in memory: a restart of `sf serve`
       starts it again (up to 3 more retries, and a second notification).
-    - `not_ready`: a re-check when the base's tip (`resolveTarget` on the work checkout, fetched
-      from origin when there is one: the commit a new check would read) is not the record's
-      `commit` and `git diff --name-only <commit> <tip>` lists a path the Task's `scope` or
-      `may_touch` names (`matchesGlob`); without either, any changed path counts. A `commit` Git no
-      longer knows counts as moved, every path changed. A record that read a prepared commit
-      (`builds_on` `prepared`) is not re-checked for a moved base while it counts: a new check would
-      read that same commit. Once it no longer counts (Storage, below), the run queue has the part
-      checked again. The tip is resolved at most once per
-      workspace and base in a sweep, only for a workspace with a queued `not_ready` ticket; a fetch
-      or Git error skips that workspace for the sweep, logged once on stderr ("warning: the
-      re-check of the not-ready Task checks of <ws> skipped this sweep: …"); the next sweep tries
-      again.
+    - `not_ready`: one re-check once a ticket the Task lists in `lands_after` landed after the
+      record's check started (SF-473): by the dependency rule (its last job, live or archived, in
+      its own workspace) it counts as merged now, and its run's merge time is strictly later than
+      the record's `started_at`. The merge time is the `merged_at` of the run's first dated landing
+      mark, else that of its merged merge request (`ticketLandedAt`, `src/setup-dependencies.ts`);
+      a merge without either does not count, and a later event that only records finding an older
+      merge does not make it recent. The new record starts after that landing, so the next sweep
+      finds none until another `lands_after` ticket lands. A commit on the base or the continued
+      branch never counts by itself, whatever paths it touches, and a Task without `lands_after`
+      gets no such re-check. A record that read a prepared commit (`builds_on` `prepared`) is not
+      re-checked while it counts: a new check would read that same commit. Once it no longer
+      counts (Storage, below), the run queue has the part checked again. Once a landing counts,
+      the Task's target (its base, or its `continues`) is resolved on the work checkout
+      (`resolveTarget`, fetched from origin when there is one) at most once per workspace and
+      branch in a sweep; a fetch or Git error skips that workspace's `not_ready` re-checks for the
+      sweep, logged once on stderr ("warning: the re-check of the not-ready Task checks of <ws>
+      skipped this sweep: …"); the next sweep tries again.
     - `ready`: never re-checked.
 
     A re-check is a trigger like the others (`AutoChecks.trigger` with `recheck: 'retry'` or
     `'moved'`): every guard above still applies, except that it runs on a record of its kind
-    (`failed` for a retry, `not_ready` for a moved base). Its record replaces the old one (same
+    (`failed` for a retry, `not_ready` for a re-check after a landing). Its record replaces the old one (same
     sha256, same file). A retry counts toward the 3 once it ran and stored a record; one that was
     dropped (a job started meanwhile, an update) is triggered again at a later sweep.
   - **At most `SF_TASK_CHECK_PARALLEL`** automatic checks run at once over every workspace; the
@@ -1405,7 +1410,7 @@ runs it by itself after each change of a Task file (below); the user can always 
     on `sf serve`'s stderr ("<ws>/<ticket>: plan-check notification via <channel> failed: …"),
     nothing is stored. A ready one, a cancelled one and a manual one are not notified; nor a failed
     one a retry follows (its ticket queued, not forced, fewer than 3 retries of its Task text), nor a
-    re-check after a moved base that ends `not_ready` again.
+    re-check after a `lands_after` ticket landed that ends `not_ready` again.
 
 - **The run**: a fresh Agent SDK `query()` with the Claude review's session options (section Jobs,
   the review): the tools `Read`, `Grep` and `Glob` only, the review's denied tools, sandbox and
@@ -4985,7 +4990,8 @@ the same channels with the same settings: "<ticket>: plan not ready" with "N blo
 <workspace>" (the Claude check's and the Codex check's findings together), or "<ticket>: plan check failed" with the first line of its error; `Priority:
 default`, `Tags: warning`. A failed channel is logged on `sf serve`'s stderr; nothing is stored. A
 ready, cancelled or manual check is not notified, nor a failed one that a retry of the queue's
-re-checks follows, nor a re-check after a moved base that ends `not_ready` again.
+re-checks follows, nor the queue's re-check after a `lands_after` ticket landed that ends `not_ready`
+again.
 
 A queued start that could not fetch its base (SF-236, section Run queue) is notified once, at its
 first failure: "<ticket>: start failed" with "<ticket> could not fetch <base>; the queue tries
@@ -5130,8 +5136,8 @@ last started a queued ticket, written with the entry's removal before each start
   blocker, M major", "plan check failed", "plan being checked" (a check runs or is pending) or
   "plan not checked" (no check of this version; also with `SF_TASK_CHECK_AUTO=off`: press Check or
   force it). A "plan check failed" entry is retried by itself, and a "plan not ready" one checked
-  again when its base changes a path in its scope (section Task check, Re-checks of a queued
-  ticket). A "plan not checked" one gets its check asked for in every pass once nothing else holds
+  again once a ticket its Task lists in `lands_after` landed after its check started (section Task
+  check, Re-checks of a queued ticket). A "plan not checked" one gets its check asked for in every pass once nothing else holds
   it (not forced, no next try ahead, its `lands_after` tickets merged and the ticket it builds on
   merged or with a prepared commit to build on), whatever the free slots (`onUnchecked`;
   `sf serve`: `AutoChecks.triggerIfUnchecked`, which does nothing when a check of that version

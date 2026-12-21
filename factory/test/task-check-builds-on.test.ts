@@ -477,11 +477,13 @@ test('PC-6: a check that read the Task file it builds on stops counting once tha
   assert.equal((await checks.view('app', 'T-2')).stale, true);
 });
 
-test('PC-7: the sweep does not re-check a not-ready check that read a prepared commit while it counts; one that read the Task file is', async (t) => {
+test('PC-7: once a dependency lands, the sweep does not re-check a not-ready check that read a prepared commit while it counts; one that read the Task file is', async (t) => {
+  // Both plans land after L-1, which lands after their checks started.
+  const landsAfter = (text: string): string => text.replace('base: main\n', 'base: main\nlands_after: [L-1]\n');
   const t1 = taskText('T-1');
-  const t2 = taskText('T-2', 'T-1');
+  const t2 = landsAfter(taskText('T-2', 'T-1'));
   const u1 = taskText('U-1');
-  const u2 = taskText('U-2', 'U-1');
+  const u2 = landsAfter(taskText('U-2', 'U-1'));
   const { env, repo, workspace, jobs } = await checkEnv('prepared-sweep', { 'T-1': t1, 'T-2': t2, 'U-1': u1, 'U-2': u2 });
   const prepared = 'b'.repeat(40);
   await jobs.write(preparedJob('T-1', 'ready_for_human_review', prepared));
@@ -493,21 +495,59 @@ test('PC-7: the sweep does not re-check a not-ready check that read a prepared c
   });
   await auto.start();
   t.after(() => auto.close());
+  const started = new Date(Date.now() - 60 * 60_000).toISOString();
   const at = new Date().toISOString();
   const notReady: CheckOutput = { ...OUTPUT, findings: [{ kind: 'missing', severity: 'blocker', where: 'w', problem: 'p', expected: 'e' }], verdict: 'not_ready' };
-  const record = { status: 'checked', output: notReady, error: null, model: 'fake-model', cost_usd: 0.01, started_at: at, ended_at: at } as const;
+  const record = { status: 'checked', output: notReady, error: null, model: 'fake-model', cost_usd: 0.01, started_at: started, ended_at: at } as const;
   await runner.store.write({
     workspace: 'app', ticket: 'T-2', sha256: await currentCheckSha256(workspace, 'T-2', t2), builds_on: [{ ticket: 'T-1', sha256: taskSha256(t1), how: 'prepared', commit: prepared }], commit: prepared, ...record,
   });
   await runner.store.write({
     workspace: 'app', ticket: 'U-2', sha256: await currentCheckSha256(workspace, 'U-2', u2), builds_on: [{ ticket: 'U-1', sha256: taskSha256(u1), how: 'sent' }], commit: git(repo, 'rev-parse', 'HEAD').trim(), ...record,
   });
-  await writeFile(join(repo, 'notes.md'), 'A commit on the base.\n');
-  git(repo, 'add', 'notes.md');
-  git(repo, 'commit', '-q', '-m', 'notes');
+  // L-1 merged 30 minutes after the checks started.
+  const merged = mergedJob('L-1');
+  await jobs.write({ ...merged, mr: { ...merged.mr!, merged_at: new Date(Date.now() - 30 * 60_000).toISOString() } });
   for (let left = SWEEP_MS + AUTO_CHECK_DELAY_MS; left > 0; left -= 60_000) {
     clock.advance(60_000);
     await auto.idle();
   }
   assert.deepEqual(runner.starts, ['auto app/U-2']);
+});
+
+test('PC-8: a moved re-check whose not-ready record stops counting during the trigger delay (the ticket it builds on gets a prepared commit) is dropped, not run against the prepared commit', async (t) => {
+  const u1 = taskText('U-1');
+  const u2 = taskText('U-2', 'U-1').replace('base: main\n', 'base: main\nlands_after: [L-1]\n');
+  const { env, repo, workspace, jobs } = await checkEnv('prepared-during-delay', { 'U-1': u1, 'U-2': u2 });
+  const clock = new FakeClock();
+  const runner = new FakeRunner(env.state);
+  const auto = new AutoChecks({
+    checks: runner, jobs, resolve: async () => workspace, workspaces: async () => [], parallel: 1, timers: clock,
+    queued: async () => [{ workspace: 'app', ticket: 'U-2', force: false }], now: () => Date.now(),
+  });
+  await auto.start();
+  t.after(() => auto.close());
+  const notReady: CheckOutput = { ...OUTPUT, findings: [{ kind: 'missing', severity: 'blocker', where: 'w', problem: 'p', expected: 'e' }], verdict: 'not_ready' };
+  const sha256 = await currentCheckSha256(workspace, 'U-2', u2);
+  await runner.store.write({
+    workspace: 'app', ticket: 'U-2', sha256, builds_on: [{ ticket: 'U-1', sha256: taskSha256(u1), how: 'sent' }], commit: git(repo, 'rev-parse', 'HEAD').trim(),
+    status: 'checked', output: notReady, error: null, model: 'fake-model', cost_usd: 0.01, started_at: new Date(Date.now() - 60 * 60_000).toISOString(), ended_at: new Date().toISOString(),
+  });
+  // L-1 merged 30 minutes after the check started: the sweep asks for a moved re-check of U-2.
+  const merged = mergedJob('L-1');
+  await jobs.write({ ...merged, mr: { ...merged.mr!, merged_at: new Date(Date.now() - 30 * 60_000).toISOString() } });
+  for (let left = SWEEP_MS; left > 0; left -= 60_000) {
+    clock.advance(60_000);
+    await auto.idle();
+  }
+  assert.equal(auto.isPending('app', 'U-2'), true);
+  // During the delay U-1's job prepares a commit: the record read U-1's Task text and no longer counts.
+  await jobs.write(preparedJob('U-1', 'ready_for_human_review', 'b'.repeat(40)));
+  assert.equal(await runner.store.read('app', 'U-2', sha256), undefined);
+  for (let left = AUTO_CHECK_DELAY_MS; left > 0; left -= 60_000) {
+    clock.advance(60_000);
+    await auto.idle();
+  }
+  assert.deepEqual(runner.starts, []);
+  assert.equal(auto.isPending('app', 'U-2'), false);
 });

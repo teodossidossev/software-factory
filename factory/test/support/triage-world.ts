@@ -22,7 +22,8 @@ import { lockPath } from '../../src/runner.js';
 import { positionOf } from '../../src/workflow-checkpoint.js';
 import type { WorkflowCheckpointV1 } from '../../src/workflow-checkpoint-schema.js';
 import { evaluateSequential } from '../../src/workflow-evaluator.js';
-import { readVerifiedSnapshot, workflowSnapshotDigest, type WorkflowSnapshotV1, writeWorkflowSnapshot } from '../../src/workflow-snapshot.js';
+import type { FrozenBudgetFuse } from '../../src/workflow-budget.js';
+import { fuseSnapshotBytes, readVerifiedSnapshot, workflowSnapshotDigest, type WorkflowSnapshotV1, writeWorkflowSnapshot } from '../../src/workflow-snapshot.js';
 import { buildWorkflow, type EffectiveWorkflow } from '../../src/workflow.js';
 
 export const STARTED = '2026-12-12T10:00:00.000Z';
@@ -37,10 +38,11 @@ export const COMMENTS: LastReviewOutput['comments'] = [
 export type TriageWorld = { core: Core; job: Job; dir: string; root: string; ports: WorkflowPorts; workflow: EffectiveWorkflow; review?: ResultAttemptRef };
 
 // The mini workflow, with the decision binding given (none: the triage is inactive), the review's
-// executor (its provenance), the arbiter's seats and the job-wide limits.
-function template(decisions: Record<string, unknown> | null, limits: Partial<Record<'iterations' | 'cost_usd' | 'codex_tokens', number>>): string {
+// executor (its provenance), the arbiter's seats and the job-wide limits; fused: it opts in to the
+// calibrated budget (limits.calibrated_budget).
+function template(decisions: Record<string, unknown> | null, limits: Partial<Record<'iterations' | 'cost_usd' | 'codex_tokens', number>>, fused: boolean): string {
   return JSON.stringify({
-    schema_version: 1, id: 'mini', limits: { iterations: null, cost_usd: null, codex_tokens: null, ...limits }, facts: ['fix_due', 'last_review_triage_due'],
+    schema_version: 1, id: 'mini', limits: { iterations: null, cost_usd: null, codex_tokens: null, ...limits, ...(fused ? { calibrated_budget: true } : {}) }, facts: ['fix_due', 'last_review_triage_due'],
     bindings: {
       executors: { claude: { kind: 'agent', handler: 'claude' }, codex: { kind: 'agent', handler: 'codex' }, builtin: { kind: 'builtin', handler: 'builtin' } },
       actions: {
@@ -73,8 +75,9 @@ export async function asRunner<T>(dir: string, work: () => Promise<T>): Promise<
 }
 
 // A workflow job preparing its MR at iteration 1, its checkpoint at the last review; roots collects
-// the folder for the caller's cleanup; limits: the workflow's job-wide limits (none by default).
-export async function triageWorld(roots: string[], decisions: Record<string, unknown> | null = TRIAGE_BINDING, limits: Partial<Record<'iterations' | 'cost_usd' | 'codex_tokens', number>> = {}): Promise<TriageWorld> {
+// the folder for the caller's cleanup; limits: the workflow's job-wide limits (none by default); fuse:
+// an opted-in claim's frozen fuse, frozen into the snapshot (none by default: the absolute caps alone).
+export async function triageWorld(roots: string[], decisions: Record<string, unknown> | null = TRIAGE_BINDING, limits: Partial<Record<'iterations' | 'cost_usd' | 'codex_tokens', number>> = {}, fuse?: FrozenBudgetFuse): Promise<TriageWorld> {
   const root = await mkdtemp(join(tmpdir(), 'sf-triage-'));
   roots.push(root);
   const config = { stateDir: root, worktreeRoot: join(root, 'worktrees'), checkAfterStartMin: 15, checkAfterFixMin: 5, review: true, gate: { on: true }, maxIterations: 3, gateMaxRounds: 5 } as Config;
@@ -89,9 +92,10 @@ export async function triageWorld(roots: string[], decisions: Record<string, unk
   await core.jobs.write(job);
   const dir = core.jobs.dir('app', 'T-1');
   await mkdir(core.jobs.iterationDir('app', 'T-1', 1), { recursive: true });
-  const workflow = buildWorkflow('mini', template(decisions, limits)).workflow;
+  const workflow = buildWorkflow('mini', template(decisions, limits, fuse !== undefined)).workflow;
   const payload: WorkflowSnapshotV1 = { schema_version: 1, template_id: 'mini', workflow, required_check_ids: [], floor_gaps: [], command_fingerprints: {} };
-  await writeWorkflowSnapshot(dir, Buffer.from(`${JSON.stringify({ digest: workflowSnapshotDigest(payload), payload }, null, 2)}\n`));
+  const raw = Buffer.from(`${JSON.stringify({ digest: workflowSnapshotDigest(payload), payload }, null, 2)}\n`);
+  await writeWorkflowSnapshot(dir, fuse === undefined ? raw : fuseSnapshotBytes(raw, fuse));
   const ports = { store: core, locks: core, settings: core };
   await asRunner(dir, async () => {
     const store = await checkpointStore(ports, job);

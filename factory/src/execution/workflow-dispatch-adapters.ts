@@ -62,6 +62,7 @@ import { pinClassic } from './workflow-dispatch-recovery.js';
 import { builtinRefusalStop } from './workflow-guarded-decisions.js';
 import { completeHooked, completion } from './workflow-dispatch-hooks.js';
 import { publishHalted } from './workflow-hook-holds.js';
+import { triageOutstanding } from './workflow-last-review-triage.js';
 import type { WorkflowSteps } from './workflow-dispatch-steps.js';
 import type { JobStorePort, LivePort, LockPort, SettingsPort } from './ports.js';
 
@@ -635,7 +636,8 @@ export async function unreconciled(ports: WorkflowPorts, job: Job, records = fal
     const { input, intent } = checkpoint!.continuations![key]!;
     return !records && input !== undefined && (intent !== undefined ? handedSays.has(input.request_id) : await sayDelivered(ports.store.jobs.dir(job.workspace, job.ticket), input.request_id, { sha256: input.sha256, continuation: key }));
   }));
-  return keys.filter((_key, index) => !delivered[index]);
+  // records: the triage work its runner's pickup still has (a consumed answer not carried out, an answer-time budget stop not fully published) too.
+  return [...keys.filter((_key, index) => !delivered[index]), ...(records ? await triageOutstanding(ports, job, checkpoint) : [])];
 }
 
 // The gate barrier's reconciliation, at every boundary: each open continuation (openKeys) but the one

@@ -57,7 +57,6 @@ import { BUILTIN_UNAVAILABLE, checkNoPendingDecision, DECISION_REQUESTED } from 
 import { acceptWaivedIds, gateItemId } from '../workflow-arbiter.js';
 import { readBoundResult } from '../review-result-store.js';
 import { CHECKPOINT_FILE, type ContinuationRecord, type WorkflowCheckpointV1 } from '../workflow-checkpoint-schema.js';
-import { budgetOf } from '../workflow-checkpoint-budget.js';
 import { type DecisionCategory, decisionBinding, offersFor } from '../workflow-decision-policy.js';
 import {
   type DecisionCause, type DecisionEvidence, type DecisionOrigin, type DecisionRequestEntry, evidenceIntact, followUpHolds, isPending, REVIEW_CAP_CODES, requestId, type WorkflowDecisionRequestV1,
@@ -81,7 +80,7 @@ import { appliedHead, carrySiblings, continueWith, planSiblings } from './workfl
 import { journalOf } from './continuation-journal.js';
 import { HOOK_FAILED, HOOK_FAILED_MESSAGE } from '../workflow-hook-checkpoint.js';
 import { hookReceiptProved, isHookRequest, refuseAtHookStop, replayHookAbort, restartExempt } from './workflow-hook-holds.js';
-import { requestProved, settleTriageAnswer, TRIAGE_HANDLERS, type TriageContinuations } from './workflow-last-review-triage.js';
+import { budgetTookOver, requestProved, settleTriageAtStop, TRIAGE_HANDLERS, type TriageContinuations } from './workflow-last-review-triage.js';
 import { checkAnswer, checkContinuation, offerFollowUp, protectedStop } from './workflow-confirmation.js';
 
 // The stop's code is shared with the classic side (src/stops.ts).
@@ -280,7 +279,7 @@ export async function evidenceFor(ports: WorkflowPorts, job: Job, checkpoint: Wo
 }
 
 // Whether the job's log holds the decision_requested event of a request.
-async function hasRequestEvent(ports: WorkflowPorts, job: Job, id: string): Promise<boolean> {
+export async function hasRequestEvent(ports: WorkflowPorts, job: Job, id: string): Promise<boolean> {
   const text = await readFile(ports.store.jobs.eventsPath(job.workspace, job.ticket), 'utf8').catch(() => '');
   return text.includes(`"request_id":"${id}"`);
 }
@@ -413,8 +412,8 @@ export async function unfinishedDecisions(ports: WorkflowPorts, job: Job): Promi
   // else the job back at its original stop. That handler is no mutation to refuse.
   const carried = (entry: DecisionRequestEntry): boolean => record(entry)?.route === 'classic' && (record(entry)!.intent !== undefined
     ? journalOf(job)?.key === `decision:${entry.consumed}` || carryingDecisions.has(`decision:${entry.consumed}`) : job.error?.code !== DECISION_REQUESTED);
-  // A follow-up a later correction of its dispute retired (isPending) is answered by nobody: not unfinished.
-  const retired = (entry: DecisionRequestEntry): boolean => entry.consumed === null && !isPending(entry, checkpoint?.decision_requests);
+  // A follow-up a later correction of its dispute retired (isPending), and a triage the budget's stop took over (budgetTookOver), are answered by nobody: not unfinished.
+  const retired = (entry: DecisionRequestEntry): boolean => entry.consumed === null && (!isPending(entry, checkpoint?.decision_requests) || budgetTookOver(checkpoint!, entry));
   return checkpoint === undefined ? [] : Object.values(checkpoint.decision_requests ?? {}).filter((entry) => !entry.continued && !carried(entry) && !retired(entry) && (!pinned || record(entry)?.intent !== undefined));
 }
 
@@ -604,8 +603,8 @@ export async function resolveDecision(ports: WorkflowPorts, continuations: Decis
   // A head whose settlement a cut left applied in place, finished only by its own answer on the current head or its exact repeat (appliedHead).
   const { applied, left } = await appliedHead(ports, job, store, entry, answerInput, payload);
   await checkContinuation(ports, job, offer.handler, left);
-  // The last review's triage: its settlement (the route the evaluator takes, the Fix's size, a dismissal the user's) checked before anything is recorded.
-  const triage = TRIAGE_HANDLERS.includes(offer.handler) ? await settleTriageAnswer(ports, job, workflow, checkpoint, entry.request, offer.handler, payload, answer.actor, budgetOf(snapshot)) : undefined;
+  // The last review's triage: the budget guard first (past it, the budget's stop published, nothing recorded), then its settlement checked (the route, the Fix's size, a dismissal the user's).
+  const triage = TRIAGE_HANDLERS.includes(offer.handler) ? await settleTriageAtStop(ports, job, snapshot, checkpoint, entry.request, offer.handler, payload, answer.actor) : undefined;
   // Its sibling requests' answers (src/execution/workflow-decision-continue.ts's header), checked too.
   const plan = await planSiblings(ports, job, snapshot.digest, workflow, checkpoint, entry, offer.handler, left);
   // Past the frozen budget, nothing of the answer recorded: the budget stop is published instead.
@@ -708,8 +707,8 @@ export async function restoreDecisionHold(ports: WorkflowPorts, job: Job, checkp
   if (atRecoveryFailure(job)) {
     return false;
   }
-  // A follow-up a later correction retired (isPending) holds nothing.
-  const entries = Object.values(checkpoint.decision_requests ?? {}).filter((entry) => !entry.continued && hookReceiptProved(checkpoint, entry.request) && (entry.consumed !== null || isPending(entry, checkpoint.decision_requests)));
+  // A follow-up a later correction retired (isPending), and a triage the budget's stop took over (budgetTookOver: that stop stands), hold nothing.
+  const entries = Object.values(checkpoint.decision_requests ?? {}).filter((entry) => !entry.continued && hookReceiptProved(checkpoint, entry.request) && (entry.consumed !== null || (isPending(entry, checkpoint.decision_requests) && !budgetTookOver(checkpoint, entry))));
   const consumedHandler = (entry: DecisionRequestEntry): string | undefined => handlerOf(entry.request, entry.resolutions.find((each) => each.id === entry.consumed)?.action ?? '');
   // A failed hook's request holds at its native hook_failed (its row offers Restart and Abort).
   const atStop = job.state === 'needs_human' && (job.error?.code === DECISION_REQUESTED || (job.error?.code === HOOK_FAILED && entries.some((entry) => isHookRequest(entry.request))));

@@ -24,7 +24,8 @@
 // a cost_cap stop requests cap_reached with Stop alone, its limit the effective cap and its usage the
 // measured total (costCapCause); an attempt the checkpoint's final admission refuses
 // (src/workflow-checkpoint-budget.ts's BudgetRefusal) becomes that stop at its position
-// (beginAdmitted).
+// (beginAdmitted); a consumed decision's destination refused at the job's decision stop becomes the
+// budget's stop at that hold, under a key tied to the decision and resumable after a cut (admittedOrHeld).
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { readBoundResult } from '../review-result-store.js';
@@ -43,7 +44,7 @@ import { STATS_MAX_JOBS } from '../stats.js';
 import { budgetEventId, type BudgetWarning, budgetWarningText, calibrationOff, type FrozenBudgetFuse, freezeBudgetFuse, unavailableFuse } from '../workflow-budget.js';
 import { BudgetRefusal, budgetOf } from '../workflow-checkpoint-budget.js';
 import { checkpointStore, type WorkflowPorts } from './workflow-dispatch-recovery.js';
-import { DECISION_REQUESTED, decisionRequestFor } from './workflow-decisions.js';
+import { DECISION_REQUESTED, decisionRequestFor, hasRequestEvent } from './workflow-decisions.js';
 import { stopAction, workflowStop } from './workflow-dispatch.js';
 import { prepareRound, recordRefusedRound, type RoundDeps } from './review-round.js';
 import { type HookSeams, settleRanReviewers } from './workflow-dispatch-hooks.js';
@@ -232,7 +233,8 @@ export async function publishBudgetStop(ports: WorkflowPorts, given: Job, refusa
   const id = `budget:${refusal.key ?? `after:${checkpoint.decisions.last?.id ?? 'start'}`}`;
   const decision = { source: positionOf(checkpoint), findings: [], iterationDelta: 0 as const, kind: 'needs_human' as const, at: checkpoint.position.stepId, reason: refusal.reason };
   if (!checkpoint.decisions.applied.includes(id)) {
-    await store.stageDecision(id, decision);
+    // Staged already (a cut before its application): applied as it was staged.
+    await (checkpoint.decisions.pending?.id === id ? undefined : store.stageDecision(id, decision));
     checkpoint = await store.applyDecision(id);
   }
   const stop = workflowStop(refusal.reason, decision.at);
@@ -356,9 +358,25 @@ export async function refuseWorkPastBudget(ports: WorkflowPorts, job: Job, snaps
     return;
   }
   const published = await publishBudgetStop(ports, job, new BudgetRefusal(stop), undefined, { state: 'needs_human' });
+  throw pastBudget(stop, checkpoint.position.stepId, published);
+}
+
+// The refusal of an answer at a published budget stop: the stop's words, then what holds the job (its
+// Stop-only request, or Abort for the native stop).
+function pastBudget(stop: StopReason, at: string, published: Job): FactoryError {
   const bound = published.error?.code === DECISION_REQUESTED;
-  const reached = workflowStop(stop, checkpoint.position.stepId);
-  throw new FactoryError('invalid_state', `${reached.kind === 'stop' ? reached.error.message : 'The workflow budget is reached.'} ${bound ? `Its Stop-only request is published: ${published.error!.message}` : 'Abort ends the job.'}`);
+  const reached = workflowStop(stop, at);
+  return new FactoryError('invalid_state', `${reached.kind === 'stop' ? reached.error.message : 'The workflow budget is reached.'} ${bound ? `Its Stop-only request is published: ${published.error!.message}` : 'Abort ends the job.'}`);
+}
+
+// An answer at a decision stop whose budget stop is staged or applied already (src/execution/
+// workflow-last-review-triage.ts's budgetStopOver: id and its saved decision): that stop's missing
+// publication finished from what it saved (finishHeldBudgetStop), then the answer refused as
+// refuseWorkPastBudget refuses it, with nothing of it recorded and no other budget stop staged. Only
+// under the operation lock, in the runner.
+export async function refuseAtHeldStop(ports: WorkflowPorts, job: Job, id: string, decision: { source: WorkflowDecision['source']; reason: StopReason }): Promise<never> {
+  await finishHeldBudgetStop(ports, await ports.store.job(job.workspace, job.ticket), id, decision);
+  throw pastBudget(decision.reason, decision.source.stepId, await ports.store.job(job.workspace, job.ticket));
 }
 
 // A review round that parks on a usage limit (src/execution/reviews.ts's #applyRound), its admitted
@@ -396,6 +414,64 @@ export async function admittedOrStopped(ports: WorkflowPorts, job: Job, begin: (
     await publishBudgetStop(ports, job, error);
     return undefined;
   }
+}
+
+// A consumed decision's destination begun at the job's decision stop (src/execution/
+// workflow-last-review-triage.ts's selection: its Fix, its decision applied under key): begin's
+// checkpoint when the final admission takes it. Refused (the frozen fuse's cap or the absolute one),
+// the budget's stop is published at the hold (publishBudgetStop from needs_human: the Stop-only
+// cap_reached request when bound, else the native stop) under budget:after:<key>, tied to that
+// decision, and undefined returned. Resumable: once a stop is staged or applied under that ID (a
+// publication a cut left unfinished), the destination is never admitted again and the stop is
+// published with the reason it saved, so its request is the same one whatever the usage since, and
+// only a missing application, request, event or hold is added. checkpoint: as the decision's
+// application left it. Only under the operation lock.
+export async function admittedOrHeld(ports: WorkflowPorts, job: Job, checkpoint: WorkflowCheckpointV1, key: string, begin: () => Promise<WorkflowCheckpointV1>): Promise<WorkflowCheckpointV1 | undefined> {
+  const id = `after:${key}`;
+  const { applied, pending, last } = checkpoint.decisions;
+  const saved = pending?.id === `budget:${id}` ? pending.decision : last?.id === `budget:${id}` ? last.decision : undefined;
+  let reason = saved?.kind === 'needs_human' ? saved.reason : undefined;
+  if (!applied.includes(`budget:${id}`) && pending?.id !== `budget:${id}`) {
+    try {
+      return await begin();
+    } catch (error) {
+      if (!(error instanceof BudgetRefusal)) {
+        throw error;
+      }
+      reason = error.reason;
+    }
+  }
+  // Applied, but another decision after it: the job moved on from that stop, nothing to publish again.
+  await (reason === undefined ? undefined : publishBudgetStop(ports, job, new BudgetRefusal(reason, id), undefined, { state: 'needs_human' }));
+  return undefined;
+}
+
+// A budget stop applied at a held job (decision: its ID's, budget:<key>, and its saved needs_human
+// decision) and its publication: whether it is complete, the job showing the stop as publishBudgetStop
+// leaves it: the native stop's code, or decision_requested with the Stop-only request staged at the
+// stop's source (its step, attempt and iterations) and that request's event logged. A job that shows
+// neither (a cut before the request, its event or the hold) is not.
+export async function heldStopPublished(ports: WorkflowPorts, job: Job, checkpoint: WorkflowCheckpointV1, decision: { source: WorkflowDecision['source']; reason: StopReason }): Promise<boolean> {
+  const stop = workflowStop(decision.reason, decision.source.stepId);
+  if (stop.kind === 'stop' && job.error?.code === stop.error.code) {
+    return true;
+  }
+  const { source, reason } = decision;
+  const request = Object.values(checkpoint.decision_requests ?? {}).find(({ request: each }) => each.cause.kind === 'cap' && each.cause.code === reason.code
+    && each.origin.step_id === source.stepId && each.origin.attempt === source.attempt && each.origin.iterations === source.iterations);
+  return job.state === 'needs_human' && job.error?.code === DECISION_REQUESTED && request !== undefined && (await hasRequestEvent(ports, job, request.request.id));
+}
+
+// An answer-time budget stop (refuseWorkPastBudget's, at a decision stop) whose publication a cut left
+// unfinished (heldStopPublished), finished by the job's runner from what it saved: under its ID (id:
+// budget:<key>) with its saved reason, whatever the usage since, only its missing request, event or
+// hold added (publishBudgetStop, held). A complete one is left as it is. Only under the operation lock.
+export async function finishHeldBudgetStop(ports: WorkflowPorts, job: Job, id: string, decision: { source: WorkflowDecision['source']; reason: StopReason }): Promise<void> {
+  const checkpoint = await (await checkpointStore(ports, job)).load();
+  if (checkpoint === undefined || job.state !== 'needs_human' || (await heldStopPublished(ports, job, checkpoint, decision))) {
+    return;
+  }
+  await publishBudgetStop(ports, job, new BudgetRefusal(decision.reason, id.slice('budget:'.length)), undefined, { state: 'needs_human' });
 }
 
 type Appender = Pick<JobStore, 'appendEvent' | 'dir'>;

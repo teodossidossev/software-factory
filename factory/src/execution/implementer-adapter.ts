@@ -1,11 +1,13 @@
 // The Implementer session of a job (createImplementerSession): the session driver with the job's
 // options and hooks. The hooks write the prompt, message, stall and turn-limit events, decide a turn
 // limit's continuation, record the session id and a missing implement skill, and record each turn
-// as an attempt (src/implementer-results.ts): at its dequeue the receipt of the turn running
+// as an attempt (src/implementer-results.ts): at its dequeue, a fused workflow run's turn stamped on
+// its step's attempt (stampImplementerTurn), then the receipt of the turn running
 // (implementer.active.json) with its iteration and kind; at its settlement, without the job's lock
 // (close() settles while abort holds it), its record, the usage limit or the expired Claude login a
 // working turn's failure reports, or the usage limit of a classic MR preparation's MR text or conflict
-// turn (its absolute reset, shared with the park), and the receipt removed;
+// turn (its absolute reset, shared with the park), and the receipt removed (a fused run's stamped turn
+// whose record could not be written settled as unknown: settleUnrecordedTurn);
 // the SDK messages go to events.jsonl scrubbed of the login's secrets. A record or a
 // receipt that cannot be written is logged as one line and changes nothing of the classic routing.
 import type { SDKMessage } from '@anthropic-ai/claude-agent-sdk';
@@ -30,11 +32,14 @@ import { FACTORY_WORKSPACE } from '../workspace-engine.js';
 import type { JobStorePort, LockPort, SettingsPort } from './ports.js';
 import { recordScratchSession, scratchKey } from '../agent-scratch.js';
 import { type AgentLaunch, agentLaunchFor, IMPLEMENTER_SESSION } from './workflow-agent-launch.js';
-import { admittedLaunch } from './workflow-stock-launch.js';
-import { jobEngine } from './workflow-dispatch.js';
-
-// The workflow handlers whose steps run the Implementer's turns (a turn's chain is admitted as theirs).
-const TURN_HANDLERS = ['implement', 'fix', 'mr_text'] as const;
+import { admittedLaunch, TURN_HANDLERS } from './workflow-stock-launch.js';
+import { FactoryError } from '../errors.js';
+import { activeAttempts, type WorkflowCheckpointV1 } from '../workflow-checkpoint-schema.js';
+import { readVerifiedSnapshot } from '../workflow-snapshot.js';
+import { stepHandler } from './workflow-dispatch-adapters.js';
+import { jobEngine, runEngine } from './workflow-dispatch.js';
+import { checkpointStore } from './workflow-dispatch-recovery.js';
+import { attemptSessions, settleSessions } from './workflow-sessions.js';
 
 // A workflow job's turn that ended with its chain going on (a continuation after the turn limit, a
 // stall's resend): the next paid turn passes the final admission first (admittedLaunch: this turn's
@@ -54,6 +59,79 @@ export async function chainAdmission(ports: AdapterPorts, job: Job, end: TurnEnd
     console.error(error);
     return { code: 'workflow_admission_failed', message: 'The next turn of the chain could not pass the workflow budget\'s admission; Retry or say Go on once the job reads again.' };
   }
+}
+
+// The workflow handlers whose attempt a turn of each kind runs as: an implementation or a rebase the
+// Implementer step's (implement or fix), an MR text turn the MR text step's (a join's child too).
+const STAMPED: Readonly<Record<TurnKind, readonly string[]>> = { implementation: ['implement', 'fix'], rebase: ['implement', 'fix'], mr_text: ['mr_text'] };
+
+// A fused workflow run's turn taken from the queue, stamped on the one active attempt its kind runs as
+// (ADR 0006, "Budget fuse"): in one change of the checkpoint, the attempt's earlier sessions settled
+// (an earlier stamped turn that ended without its record: unknown cost, src/execution/workflow-sessions.ts),
+// then the turn's id in admitted_turn and its start in admitted_at. Once the turn ended without a
+// readable record of that id, its cost is unknown. The same turn again changes nothing. A job not on the
+// workflow engine, or whose snapshot is missing, unverifiable or unfused, is left unstamped and the
+// call resolves; a checkpoint that cannot be read or changed (checkpoint_conflict too), or no single
+// attempt to stamp, rejects: the caller logs the gap and the turn runs unstamped. Budget checks stay
+// at the stock admission, chainAdmission and the dispatch.
+export async function stampImplementerTurn(ports: AdapterPorts, job: Job, kind: TurnKind, started: StartedTurn): Promise<void> {
+  if (runEngine(ports.settings.engine ?? jobEngine, job) !== 'workflow') {
+    return;
+  }
+  const snapshot = await readVerifiedSnapshot(ports.store.jobs.dir(job.workspace, job.ticket), jobEngine(job)).catch(() => undefined); // the recovery's validation judges it
+  if (snapshot?.payload.budget_fuse === undefined) {
+    return;
+  }
+  const { workflow } = snapshot.payload;
+  const matching = (checkpoint: WorkflowCheckpointV1): string[] =>
+    [...activeAttempts(checkpoint)].filter((id) => checkpoint.attempts[id]?.disposition === 'active' && STAMPED[kind].includes(stepHandler(workflow, checkpoint.attempts[id].stepId) ?? ''));
+  const store = await checkpointStore(ports, job);
+  const read = await store.load();
+  const found = read === undefined ? [] : matching(read);
+  if (found.length !== 1) {
+    throw new FactoryError('turn_unmatched', `No single active attempt runs this ${kind} turn (${found.length} found).`);
+  }
+  const id = found[0]!;
+  const record = read!.attempts[id]!;
+  if (record.admitted_turn === started.attempt) {
+    return;
+  }
+  const sessions = (await attemptSessions(ports.store.jobs, job, stepHandler(workflow, record.stepId), record, true)) ?? []; // a new turn: the earlier ones ended
+  await store.amend((next) => {
+    const current = next.attempts[id];
+    if (current?.admitted_turn === started.attempt) {
+      return false;
+    }
+    const again = matching(next);
+    if (current === undefined || again.length !== 1 || again[0] !== id || next.snapshot_digest !== snapshot.digest || current.admitted_turn !== record.admitted_turn || current.admitted_at !== record.admitted_at) {
+      throw new FactoryError('checkpoint_conflict', 'The attempt to stamp changed before its turn was stamped.');
+    }
+    settleSessions(next, current, sessions);
+    current.admitted_at = started.startedAt;
+    current.admitted_turn = started.attempt;
+    return true;
+  });
+}
+
+// A fused workflow run's stamped turn that ended with no record of its own (its publication failed),
+// settled at once: the active attempt stamped with turn has its sessions settled in ended mode, each
+// once, that turn's unknown keyed by its id (src/execution/workflow-sessions.ts). Otherwise only the
+// budget's pending view would hold it, and an Abort from a park would drop it. Not a workflow run, an
+// unfused snapshot or no attempt stamped with turn: nothing. A read or a change that fails rejects.
+export async function settleUnrecordedTurn(ports: AdapterPorts, job: Job, turn: string): Promise<void> {
+  if (runEngine(ports.settings.engine ?? jobEngine, job) !== 'workflow') {
+    return;
+  }
+  const store = await checkpointStore(ports, job);
+  const snapshot = await store.snapshot();
+  const read = snapshot?.payload.budget_fuse === undefined ? undefined : await store.load();
+  const id = Object.keys(read?.attempts ?? {}).find((key) => read!.attempts[key]!.disposition === 'active' && read!.attempts[key]!.admitted_turn === turn);
+  if (id === undefined) {
+    return;
+  }
+  const record = read!.attempts[id]!;
+  const sessions = (await attemptSessions(ports.store.jobs, job, stepHandler(snapshot!.payload.workflow, record.stepId), record, true)) ?? []; // the turn ended
+  await store.amend((next) => next.attempts[id]?.disposition === 'active' && next.attempts[id].admitted_turn === turn && settleSessions(next, next.attempts[id], sessions));
 }
 
 // The skill the Implementer's first prompt runs (/implement, firstPrompt) when chosen, and the event of its absence.
@@ -246,6 +324,8 @@ class ImplementerAdapter {
       }
       const turn = { attempt: started.attempt, iteration: job.iteration + 1, kind: await turnKind(job, this.#cwd) };
       this.#turn = turn;
+      // The stamp before the receipt and any result; best effort: a gap is logged and the turn runs unstamped.
+      await stampImplementerTurn(this.#ports, job, turn.kind, started).catch(() => this.#gap());
       await writeReceipt(this.#dir, { created_at: this.#createdAt, started_at: started.startedAt, ...turn });
     } catch { // the receipt only: logged, and the turn runs as it would
       this.#gap();
@@ -270,6 +350,8 @@ class ImplementerAdapter {
         this.#gap();
       }
       await clearReceipt(this.#dir, this.#createdAt, finished.attempt).catch(() => this.#gap());
+      // No record of the turn: a fused run's stamped turn charged unknown now, so a park or an Abort cannot lose it.
+      await (ref === undefined ? settleUnrecordedTurn(this.#ports, job, finished.attempt).catch(() => this.#gap()) : undefined);
     }
     const refused = job === undefined ? undefined : await chainAdmission(this.#ports, job, finished.end);
     return { ref, at, limit, ...(refused !== undefined ? { refused } : {}) };

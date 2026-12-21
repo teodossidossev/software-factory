@@ -7,7 +7,8 @@
 // type), state (appendEvent of a state change, by <from>><to>, after job.json was written), history
 // (TicketHistory's appendLine, by its kind, a continuation's record only), write (JobStore's write of
 // job.json, by the job's state), mark (WorkflowCheckpointStore's markContinuation and
-// finalizeContinuation, by the key's command kind).
+// finalizeContinuation, by the key's command kind), link (node:fs's promises.link publishing an
+// Implementer turn's result, implementer.result-<id>.json, in the job folder of the ticket given).
 //
 // SF_TEST_FAULT_MODE=kill: the process kills itself with SIGKILL right after the matching write
 // completed (a runner cut between two writes). Writers: sidecar (a journal's saved input, by its
@@ -24,7 +25,9 @@
 // (SF_TEST_FAULT=<writer>:<match>,<writer>:<match>) kills at each cut once, in that order: a
 // recovery cut again. SF_TEST_FAULT_SKIP=<n>: the first n matching calls of the first cut pass (a
 // later Say's prompt).
-import { appendFileSync, existsSync, readFileSync } from 'node:fs';
+import { appendFileSync, existsSync, promises as fsPromises, readFileSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
+import { basename, dirname } from 'node:path';
 import { journalScope } from '../../src/execution/continuation-journal.js';
 import { JobStore } from '../../src/jobs.js';
 import { TicketHistory } from '../../src/ticket-history.js';
@@ -198,6 +201,17 @@ if (!kill && spec !== undefined && mark !== undefined) {
       fault(args[0].state === match);
       return write.apply(this, args);
     };
+  } else if (writer === 'link') {
+    // An Implementer turn's result published in the ticket's job folder (jobs/<workspace>/<match>/):
+    // publishOnce's link of its temp file to implementer.result-<id>.json fails, the temp file then removed.
+    const link = fsPromises.link;
+    fsPromises.link = async function (...args: Parameters<typeof fsPromises.link>) {
+      const target = String(args[1]);
+      const folder = dirname(target);
+      fault(/^implementer\.result-.+\.json$/.test(basename(target)) && basename(folder) === match && basename(dirname(dirname(folder))) === 'jobs');
+      return link.apply(this, args);
+    };
+    syncBuiltinESMExports();
   } else if (writer === 'mark') {
     const markContinuation = WorkflowCheckpointStore.prototype.markContinuation;
     WorkflowCheckpointStore.prototype.markContinuation = async function (this: WorkflowCheckpointStore, ...args: Parameters<WorkflowCheckpointStore['markContinuation']>) {

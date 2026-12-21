@@ -2,7 +2,7 @@
 // turn), the Task file's copy in the worktree and its images, restart and the rule for a restart of
 // sf serve (recover).
 import { createHash } from 'node:crypto';
-import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdir, readFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { writeFileAtomic } from '../atomic.js';
 import { type ImageRef, jobAttachment, type ResolvedImage, resolveTaskImages, writeImages } from '../attachments.js';
@@ -16,7 +16,7 @@ import { buildsOnPoint, buildsOnTarget, notReadyAtStart } from '../builds-on.js'
 import { startBranch, taskContinues } from '../continues.js';
 import { checkTransition, claudeReviews, type Handover, type Job, type JobState, now, RESTARTABLE_STATES, runningJobs, TERMINAL_STATES } from '../jobs.js';
 import { resolveTarget } from '../mr.js';
-import { copyKept, type Kept, logKeptStays, saveKept } from './kept-files.js';
+import { copyKept, type Kept, logKeptStays } from './kept-files.js';
 import { removeSandboxPlaceholders } from '../placeholders.js';
 import { checkPlanApproval } from '../plan-approval.js';
 import { factoryPrompt } from '../prompts.js';
@@ -32,16 +32,16 @@ import { isDraft, parseFrontMatter, readTask, TASK_DIR, taskBuildsOn, taskFixSes
 import { WorkflowError } from '../workflow.js';
 import { prepareWorkflowSnapshot, writeWorkflowSnapshot } from '../workflow-snapshot.js';
 import { pinBearing, skillClaim } from '../workflow-skills.js';
-import { addWorktree, deleteBranch, removeWorktree } from '../worktree.js';
+import { addWorktree, removeOwnWorktree } from '../worktree.js';
 import { type ClaimEngine, withClaimEngine } from '../workspace-engine.js';
-import { ClaimBudgets, prepareRestartClaim, publishClaimNote, restartClaimBytes } from './workflow-budget.js';
+import { ClaimBudgets, publishClaimNote } from './workflow-budget.js';
 import { type JobStorePort, type LockPort, lockedJob, type RunnerPort, type SettingsPort } from './ports.js';
 import { archiveWithFindings } from './archive.js';
 import { checkNotInCheckout } from './errors.js';
 import { findingsBlock, firstPrompt, writeJobFindings } from './prompts.js';
-import { branchName, exists, lstatOrMissing, ownTaskDir, restartableBranch } from './shared.js';
+import { branchName, lstatOrMissing, ownTaskDir, restartableBranch } from './shared.js';
 import { verifyClaimHooks } from './workflow-hooks.js';
-import { restartRecheck } from './workflow-hook-holds.js';
+import { discardRestartHold, retireAndClaim } from './restart-retirement.js';
 import { servePickup, workflowReplay } from './workflow-dispatch-recovery.js';
 import { arbitrationOutstanding, recoverArbitrationNotices } from './workflow-arbiter.js';
 import { checkLandingFence } from './auto-land.js';
@@ -381,7 +381,8 @@ export class StartPart {
   // not saved or copied (named in the log, src/execution/kept-files.ts). queued (the run queue's own start): a fetch of
   // the start branch that fails (fetch_failed, before any branch or worktree exists) removes the record claimed, so no
   // job is left and the queue tries again (src/queue.ts).
-  async #launch(claimed: Claimed, { kept, queued = false }: { kept?: Kept; queued?: boolean } = {}): Promise<{ branch: string; state: JobState; check_after_minutes: number; worktree: string; kept?: string[] }> {
+  // blocked: a failure that stops the launch before its Git lock (Restart's lock left held), handled as Git's.
+  async #launch(claimed: Claimed, { kept, queued = false, blocked }: { kept?: Kept; queued?: boolean; blocked?: FactoryError } = {}): Promise<{ branch: string; state: JobState; check_after_minutes: number; worktree: string; kept?: string[] }> {
     const { workspace, ticket, base, continues, buildsOn, branch, worktree } = claimed;
     const keptNote = kept !== undefined && (kept.paths.length > 0 || kept.skipped) ? ` The files kept from the previous job are in ${kept.dir}.` : '';
     let copied: Awaited<ReturnType<typeof copyKept>> | undefined;
@@ -389,6 +390,9 @@ export class StartPart {
     const keptStays = (): void => (kept?.skipped === true && copied === undefined ? logKeptStays(kept.dir, `${workspace.name}/${ticket}`) : undefined);
     let baseCommit: string;
     try {
+      if (blocked !== undefined) {
+        throw blocked;
+      }
       baseCommit = await this.#locks.gitLocked(workspace.name, () => this.#createWorktree(workspace.workCheckout, base, continues, buildsOn.commit, branch, worktree));
     } catch (error) {
       const failure = error instanceof FactoryError ? error : new FactoryError('start_failed', 'Git failed while creating the worktree.');
@@ -410,7 +414,13 @@ export class StartPart {
     const result = await this.#locks.locked(async () => {
       let job = await this.#store.jobs.read(workspace.name, ticket);
       if (job === undefined || job.state !== 'starting') {
-        await removeWorktree(workspace.workCheckout, worktree);
+        // Only the worktree this launch made goes, under the Git lock; other registrations are left alone (no prune).
+        // A Git lock not taken or not released is logged like a failed removal: job_ended and keptNote still reach the caller.
+        const failure = await this.#locks.gitLocked(workspace.name, () => removeOwnWorktree(workspace.workCheckout, worktree))
+          .catch((error: unknown) => `the Git lock around removing the worktree failed: ${error instanceof Error ? error.message : String(error)}`);
+        if (failure !== undefined) {
+          console.error(`${workspace.name}/${ticket}: ${failure}`);
+        }
         throw new FactoryError('job_ended', `The job for ${workspace.name}/${ticket} ended while it was starting.${keptNote}`);
       }
       job = { ...job, base_commit: baseCommit };
@@ -600,13 +610,14 @@ export class StartPart {
 
   // sf restart: the ticket starts again from its current Task file, as a new job on a fresh worktree and branch from
   // the Task's base, for a job that is paused, parked on a usage limit, aborted, failed or needs the user, on the
-  // workspace's engine now. The old job is retired as reset does (its runner stopped, its worktree removed, its
-  // directory archived), and its branch deleted, only when it has no commit beyond the job's base and was never pushed;
+  // workspace's engine now. The old job is retired (its runner stopped, its worktree and its branch set aside, its
+  // directory archived), its branch only when it has no commit beyond the job's base and was never pushed;
   // otherwise nothing is touched (restart_refused), as with a Task text without the approval its workspace requires
-  // (plan_approval_required). keepFiles: the old worktree's changed and new files go into the new
-  // worktree before the first turn, whose prompt says so.
+  // (plan_approval_required). A refusal of the final engine selection puts the old worktree and branch back
+  // (restart-retirement.ts); once the new claim is recorded they are dropped. keepFiles: the old worktree's changed
+  // and new files go into the new worktree before the first turn, whose prompt says so.
   async restart(workspaceName: string, ticket: string, keepFiles = false): Promise<{ branch: string; state: JobState; check_after_minutes: number; worktree: string; archived: string; branch_deleted: string | null; kept: string[] }> {
-    const { claimed, kept, archived, deleted } = await lockedJob(this.#locks, { workspace: workspaceName, ticket, intent: 'restart' }, async () => {
+    const { claimed, kept, archived, retired } = await lockedJob(this.#locks, { workspace: workspaceName, ticket, intent: 'restart' }, async () => {
       const old = await this.#store.job(workspaceName, ticket);
       checkNotInCheckout(old);
       if (!RESTARTABLE_STATES.includes(old.state)) {
@@ -626,8 +637,8 @@ export class StartPart {
       });
       // The approval the workspace requires, before the runner stops and the kept files, the branch or the worktree are touched.
       const approved = await this.#approval(workspace, ticket, plan);
-      // Checked before anything changes, and again below, in the Git lock that deletes the branch,
-      // once the runner has stopped: nothing can add a commit between that check and the deletion.
+      // Checked before anything changes, and again in the Git lock that sets the branch aside (restart-retirement.ts),
+      // once the runner has stopped: nothing can add a commit between that check and the retirement.
       const branchCheck = async (): Promise<boolean> => {
         const oldExists = await restartableBranch(checkout, old);
         if (plan.branch !== old.branch && (await runGit(checkout, ['rev-parse', '--verify', '--quiet', `refs/heads/${plan.branch}`])).code === 0) {
@@ -638,61 +649,27 @@ export class StartPart {
       await this.#locks.gitLocked(workspaceName, branchCheck);
       const created = now(); // the new run's created_at, before the runner stops: the record's and the budget calibration's
       await this.#peers.control.endSession(workspaceName, ticket);
-      const worktree = old.worktree ?? this.#peers.handover.worktreePath(workspaceName, ticket);
-      let saved: Kept | undefined;
-      if (keepFiles && old.base_commit !== null && (await exists(worktree))) {
-        await mkdir(join(this.#settings.config.stateDir, 'tmp'), { recursive: true, mode: 0o700 });
-        const dir = await mkdtemp(join(this.#settings.config.stateDir, 'tmp', `restart-${ticket}-`));
-        saved = await saveKept(worktree, old.base_commit, dir, `${workspaceName}/${ticket}`);
-      }
-      // Once the old worktree is gone, the saved files are the only copy: they stay on a failure.
-      let removed = false;
-      const keptNote = (): string => (removed && saved !== undefined && (saved.paths.length > 0 || saved.skipped) ? ` The files kept from the old worktree are in ${saved.dir}.` : '');
-      let release: (() => Promise<void>) | undefined;
-      try {
-        // The runner drained: the job and its hold checked again under the decision lock, held through the archive and the claim (a Stop's settlement is serialized with it).
-        release = await restartRecheck({ store: this.#store, locks: this.#locks, settings: this.#settings }, old);
-        // The final claim prepared and validated now, before anything is retired: the selected engine's (a failure refuses), the other best effort (workflow-budget.ts).
-        const prepared = await withClaimEngine(claimOn, (engine) => prepareRestartClaim(engine.engine, (each) => this.#snapshot(workspace, plan, { engine: each } as ClaimEngine)
-          .then((fresh) => this.#budgets.prepare(each, each === 'workflow' && hooked !== undefined ? hooked : fresh, workspaceName, plan.points, created))));
-        const { deleteOld, failure } = await this.#locks.gitLocked(workspaceName, async () => {
-          const deleting = await branchCheck();
-          const notRemoved = await removeWorktree(checkout, worktree);
-          if (notRemoved !== undefined) {
-            return { deleteOld: deleting, failure: `${notRemoved} Nothing else was changed; the job is ${old.state}.` };
-          }
-          removed = true;
-          const notDeleted = deleting ? await deleteBranch(checkout, old.branch) : undefined;
-          return { deleteOld: deleting, failure: notDeleted === undefined ? undefined : `${notDeleted} The old worktree was removed; the branch and the job (${old.state}) are as they were.` };
-        });
-        if (failure !== undefined) {
-          throw new FactoryError('restart_failed', failure);
-        }
-        // The engine selected again under its lock, which holds through the archive and the claim (Git and the runner stay outside it).
-        return await withClaimEngine(claimOn, async (engine) => {
-          // The bytes prepared for this selection before the retirement (a workflow claim's: the snapshot its precheck verified,
-          // hooks included; a script changed since is caught at launch); recalibrated at this run's created_at.
-          const snapshot = restartClaimBytes(prepared, engine.engine);
-          const name = await archiveWithFindings(this.#store, old);
-          const claimed = { ...(await this.#claim(workspace, ticket, plan, images, { command: 'restart', actor: 'unknown' }, engine, snapshot, created)), ...approved };
-          return { claimed, kept: saved, archived: `jobs/${workspaceName}/${name}`, deleted: deleteOld ? old.branch : null };
-        });
-      } catch (error) {
-        if (saved !== undefined && !removed) {
-          await rm(saved.dir, { recursive: true, force: true });
-        } else if (saved?.skipped === true) {
-          logKeptStays(saved.dir, `${workspaceName}/${ticket}`);
-        }
-        if (error instanceof FactoryError && keptNote() !== '') {
-          throw new FactoryError(error.code, `${error.message}${keptNote()}`);
-        }
-        throw error;
-      } finally {
-        await release?.();
-      }
+      // The kept files staged, the job checked again, the claim prepared, the old worktree and branch set aside reversibly, then archived and claimed (restart-retirement.ts).
+      const done = await retireAndClaim({
+        ports: { store: this.#store, locks: this.#locks, settings: this.#settings }, old, checkout, worktree: old.worktree ?? this.#peers.handover.worktreePath(workspaceName, ticket), keepFiles, claim: claimOn, branchCheck,
+        // A workflow claim's bytes are the hook-verified snapshot: the early probe's, else (the workspace switched to workflow since) the fresh one, its hooks checked now, before anything is retired.
+        prepare: (each) => this.#snapshot(workspace, plan, { engine: each })
+          .then(async (fresh) => {
+            if (each === 'workflow' && hooked === undefined) {
+              await verifyClaimHooks(fresh);
+            }
+            return each === 'workflow' ? (hooked ?? fresh) : fresh;
+          })
+          .then((bytes) => this.#budgets.prepare(each, bytes, workspaceName, plan.points, created)),
+        claimWith: async (engine, snapshot) => ({ ...(await this.#claim(workspace, ticket, plan, images, { command: 'restart', actor: 'unknown' }, engine, snapshot, created)), ...approved }),
+      });
+      return { claimed: done.claim, kept: done.saved, archived: done.archived, retired: done.retired };
     });
-    const { kept: copied = [], ...started } = await this.#launch(claimed, { kept });
-    return { ...started, archived, branch_deleted: deleted, kept: copied };
+    // The new claim recorded: the old worktree and branch held aside go (a failure is logged; the launch goes on,
+    // unless the Git lock was left held and could not be freed: the launch then fails as if Git had).
+    const blocked = await discardRestartHold(this.#locks, workspaceName, ticket, retired, join(this.#settings.config.stateDir, 'locks', `git-${workspaceName}.lock`));
+    const { kept: copied = [], ...started } = await this.#launch(claimed, { kept, blocked });
+    return { ...started, archived, branch_deleted: retired.branch, kept: copied };
   }
 
 }

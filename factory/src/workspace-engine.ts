@@ -557,9 +557,10 @@ async function checkRouting(workspace: string, content: string, configRoot: stri
 // the ticket's old job and the new claim's publication) run while it is held, so no switch lands
 // between the selection and the claim. A canary is refused (workspace_not_classic) unless the
 // workspace is classic; an ordinary claim takes the workspace's mode. Refused or corrupt settings
-// refuse the claim.
-export function withClaimEngine<T>(claim: ClaimRequest, work: (engine: ClaimEngine) => Promise<T>): Promise<T> {
-  return engineLocked(claim.root, async () => {
+// refuse the claim. A release of the lock that fails after a refusal or a failed work would replace
+// that error (withLock): the refusal or the work's error is kept and the release's failure logged.
+export async function withClaimEngine<T>(claim: ClaimRequest, work: (engine: ClaimEngine) => Promise<T>): Promise<T> {
+  const select = async (): Promise<T> => {
     const settings = await readEngineSettings(claim.workspace, claim.root);
     if (claim.canary && settings.mode !== 'classic') {
       throw new FactoryError('workspace_not_classic', `A workflow canary is claimed on a classic workspace; ${claim.workspace} runs the workflow engine (revision ${settings.revision}).`);
@@ -569,5 +570,18 @@ export function withClaimEngine<T>(claim: ClaimRequest, work: (engine: ClaimEngi
       await checkRouting(claim.workspace, claim.content, claim.configRoot ?? configDir());
     }
     return work(claim.canary ? { engine, canary_revision: settings.revision } : { engine });
-  });
+  };
+  let own: { error: unknown } | undefined;
+  try {
+    return await engineLocked(claim.root, () => select().catch((error: unknown) => {
+      own = { error };
+      throw error;
+    }));
+  } catch (error) {
+    if (own !== undefined && own.error !== error) {
+      console.error(`${claim.workspace}: the workspace engines' lock could not be released: ${error instanceof Error ? error.message : String(error)}`);
+      throw own.error;
+    }
+    throw error;
+  }
 }

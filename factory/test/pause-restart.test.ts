@@ -12,6 +12,7 @@ import type { Config } from '../src/config.js';
 import { JobStore, TERMINAL_STATES } from '../src/jobs.js';
 import { Execution, firstPrompt } from '../src/execution.js';
 import { copyEntry, copyKept, saveKept } from '../src/execution/kept-files.js';
+import { callSocket, listenSocket } from '../src/ipc.js';
 import { resolveWorkspace } from '../src/registry.js';
 import { runnerLauncher } from '../src/runner.js';
 import { taskSha256, writeTask } from '../src/task-file.js';
@@ -376,8 +377,8 @@ test('Restart never deletes a branch with commits or a pushed branch: refused wi
     const onBackup = await runCli(env, ['restart', 'app', 'R-2']);
     assert.equal(onBackup.code, 1);
     assert.match(onBackup.stderr, /^sf: .*the branch R-2-pushed is on the remote backup: it was pushed/);
-    // R-2's branch also checked out in a worktree of its own: the job's worktree goes, then the
-    // branch delete fails; the job stays, and the files kept from the gone worktree stay too.
+    // R-3's branch also checked out in a worktree of its own: refused before anything is set aside;
+    // the job, its worktree and its branch stay, and no kept files are left behind.
     await putTask(env, repo, 'R-3', 'Held');
     await script(env, [{ write: { 'c.txt': 'c\n' } }]);
     await call(served, 'start', { workspace: 'app', ticket: 'R-3' });
@@ -385,14 +386,20 @@ test('Restart never deletes a branch with commits or a pushed branch: refused wi
     assert.equal((await runCli(env, ['abort', 'app', 'R-3'])).code, 0);
     const holder = join(env.home, 'holder');
     git(repo, 'worktree', 'add', '-q', '--force', holder, 'R-3-held');
-    const held = await runCli(env, ['restart', 'app', 'R-3', '--keep-files']);
-    assert.equal(held.code, 1);
-    const kept = /The files kept from the old worktree are in (\S+)\.\n/.exec(held.stderr);
-    assert.match(held.stderr, /^sf: git branch -D R-3-held failed: .* The old worktree was removed; the branch and the job \(aborted\) are as they were\. The files kept/);
-    assert.ok(kept !== null, held.stderr);
-    assert.equal(await readFile(join(kept[1]!, 'c.txt'), 'utf8'), 'c\n');
+    const tip = git(repo, 'rev-parse', '--verify', 'refs/heads/R-3-held').trim();
+    const staging = async (): Promise<string[]> => (await readdir(join(env.state, 'tmp')).catch(() => [] as string[])).filter((name) => name.startsWith('restart-R-3-'));
+    const held = await callSocket(env.state, { command: 'restart', args: ['app', 'R-3', '--keep-files'] });
+    assert.equal(held.ok, false);
+    const refusal = (held as { error: { code: string; message: string } }).error;
+    assert.equal(refusal.code, 'restart_failed');
+    assert.match(refusal.message, /the branch R-3-held is checked out in another checkout/);
+    assert.doesNotMatch(refusal.message, /files kept/);
+    assert.deepEqual(await staging(), []);
     assert.equal((await new JobStore(env.state).read('app', 'R-3'))!.state, 'aborted');
-    assert.equal(await exists(worktreeOf(env, 'R-3')), false);
+    assert.equal(await readFile(join(worktreeOf(env, 'R-3'), 'c.txt'), 'utf8'), 'c\n');
+    assert.equal(git(worktreeOf(env, 'R-3'), 'symbolic-ref', 'HEAD').trim(), 'refs/heads/R-3-held');
+    assert.equal(git(repo, 'rev-parse', '--verify', 'refs/heads/R-3-held').trim(), tip);
+    assert.equal((await readdir(join(env.state, 'jobs', 'app'))).filter((name) => name.startsWith('R-3.')).length, 0);
     for (const [ticket, branch] of [['R-1', 'R-1-committed'], ['R-2', 'R-2-pushed']]) {
       const job = (await new JobStore(env.state).read('app', ticket!))!;
       assert.equal(job.state, 'aborted');
@@ -548,7 +555,15 @@ test('Restart whose snapshot cannot be published: start_failed with the old job 
       await mkdir(join(execution.jobs.dir(workspace, ticket), SNAPSHOT), { recursive: true });
       return name;
     });
-    await assert.rejects(execution.restart('app', 'R-8'), { code: 'start_failed', message: 'The workflow snapshot could not be written (EISDIR).' });
+    // Once the archive began, the old worktree and branch stay held aside, named in the message.
+    let recovery: RegExpExecArray | null = null;
+    await assert.rejects(execution.restart('app', 'R-8'), (error: { code?: string; message?: string }) => {
+      recovery = /^The workflow snapshot could not be written \(EISDIR\)\. Recovery: the old worktree is held at (\S+); the old branch R-8-blocked is kept as (sf-retired\/app\/R-8-[0-9a-f]{8}) \([0-9a-f]{40}\)\.$/.exec(error.message ?? '');
+      return error.code === 'start_failed' && recovery !== null;
+    });
+    const [, heldAt, backup] = recovery!;
+    assert.equal(await readFile(join(heldAt!, 'README.md'), 'utf8'), 'hello\n');
+    assert.notEqual(git(repo, 'branch', '--list', backup!).trim(), '');
     blocked.mock.restore();
     const names = (await readdir(join(env.state, 'jobs', 'app'))).filter((name) => name.startsWith('R-8.'));
     assert.equal(names.length, 1);
@@ -563,6 +578,56 @@ test('Restart whose snapshot cannot be published: start_failed with the old job 
     assert.deepEqual(await readFile(live), first);
     assert.equal(await exists(worktreeOf(env, 'R-8')), true);
   } finally {
+    for (const job of await execution.jobs.list()) {
+      if (!TERMINAL_STATES.includes(job.state)) {
+        await execution.abort(job.workspace, job.ticket, false).catch(() => undefined);
+      }
+    }
+  }
+});
+
+test('Restart whose archive fails with a system error: through the socket restart_failed with its code alone, the held worktree, the backup branch and the kept files named', async () => {
+  const env = await newEnv('restart-archive-failed');
+  const repo = await newRepo(env, 'restart-archive-failed-repo', false);
+  await putTask(env, repo, 'R-10', 'Archive');
+  await script(env, [{ delayMs: LONG }, { delayMs: LONG }]);
+  process.env.HOME = env.home;
+  process.env.SF_CONFIG_DIR = env.config;
+  const config: Config = {
+    stateDir: env.state, checkAfterStartMin: 15, checkAfterFixMin: 5, maxTurns: 10, turnLimitContinues: 1, maxIterations: 5, quickFixMaxLines: 30, quickFixMaxFiles: 2, claudePath: FAKE,
+    sandbox: undefined, model: undefined, worktreeRoot: join(env.state, 'worktrees'), maxJobs: 3, sensitivePaths: [],
+    review: false, reviewModel: undefined, reviewMaxTurns: 60, simplify: false, taskCheckMaxTurns: 30, taskCheckAuto: false, taskCheckParallel: 1, rulesMaxBytes: 49152,
+    gate: { on: false, reason: 'SF_GATE=off' }, codexModel: undefined, gateMaxRounds: 3, gateMaxTokens: 5_000_000, gateTimeoutMs: 900_000, gateLevel: 'auto', gateFullPaths: [],
+    forge: { githubToken: undefined, githubApi: 'https://api.github.com', gitlabToken: undefined, gitlabUrl: undefined }, handoff: 'off', smokeProbeAllow: undefined,
+  };
+  const execution = new Execution(config, (workspace) => resolveWorkspace(workspace, env.config), () => {}, '', { launch: runnerLauncher(processEnv(env)) });
+  const socket = await listenSocket(env.state, (request) => execution.restart(request.args[0]!, request.args[1]!, request.args.includes('--keep-files')));
+  const logged = mock.method(console, 'error', () => undefined);
+  try {
+    await execution.start('app', 'R-10');
+    await execution.abort('app', 'R-10', false);
+    const old = (await execution.jobs.read('app', 'R-10'))!;
+    await writeFile(join(old.worktree!, 'x.txt'), 'x\n');
+    // The archive's rename fails as the file system would say it, a host path in its text.
+    const failing = mock.method(execution.jobs, 'archive', async () => {
+      throw Object.assign(new Error(`ENOTEMPTY: directory not empty, rename '${env.state}/jobs/app/R-10' -> '${env.state}/jobs/app/R-10.x'`), { code: 'ENOTEMPTY' });
+    });
+    const answer = await callSocket(env.state, { command: 'restart', args: ['app', 'R-10', '--keep-files'] });
+    failing.mock.restore();
+    assert.equal(answer.ok, false);
+    const { code, message } = (answer as { error: { code: string; message: string } }).error;
+    assert.equal(code, 'restart_failed');
+    const found = new RegExp(`^The restart failed \\(ENOTEMPTY\\)\\. Recovery: the old worktree is held at (\\S+); the old branch ${old.branch} is kept as (sf-retired/app/R-10-[0-9a-f]{8}) \\([0-9a-f]{40}\\)\\. The files kept from the old worktree are in (\\S+)\\.$`).exec(message);
+    assert.ok(found !== null, message);
+    assert.doesNotMatch(message, /directory not empty/);
+    const [, heldAt, backup, kept] = found;
+    assert.equal(await readFile(join(heldAt!, 'x.txt'), 'utf8'), 'x\n');
+    assert.notEqual(git(repo, 'branch', '--list', backup!).trim(), '');
+    assert.equal(await readFile(join(kept!, 'x.txt'), 'utf8'), 'x\n');
+    assert.equal((await execution.jobs.read('app', 'R-10'))!.state, 'aborted');
+  } finally {
+    logged.mock.restore();
+    await socket.close();
     for (const job of await execution.jobs.list()) {
       if (!TERMINAL_STATES.includes(job.state)) {
         await execution.abort(job.workspace, job.ticket, false).catch(() => undefined);

@@ -29,6 +29,7 @@ import { e2eAttemptOf, verifiedBaseline } from '../workflow-e2e-baseline.js';
 import type { EffectiveWorkflow } from '../workflow.js';
 import type { VerifiedSnapshot } from '../workflow-snapshot.js';
 import type { E2eStep } from './e2e-step.js';
+import { type EngineSelector, jobEngine, runEngine } from './workflow-dispatch.js';
 import type { TestsContext, TestStep } from './test-step.js';
 
 // Whether the cursor's stop is an inconclusive E2E comparison's (src/workflow-e2e-baseline.ts): the
@@ -332,41 +333,85 @@ export async function checkCommandEvidence(jobs: JobStore, job: Job, checks: rea
 // The stop of the quality floor before the commit (the evidence step, src/execution/workflow-dispatch-steps.ts).
 export const FLOOR_UNMET = 'workflow_floor_unmet';
 
+// The pin a run on the merge is current for: the target commit a preparation selected and the job's base.
+export type Pin = { target: string | null; base: string | null };
+
+// The job's own pin: the target its preparation saved and its base.
+export const pinOf = (job: Pick<Job, 'target_commit' | 'base_commit'>): Pin => ({ target: job.target_commit, base: job.base_commit });
+
+// Where a classic record's pass ran, against pin: on the merge into the pinned target from the job's
+// base (current: merged_into names both), on another merge (stale: a different target commit or
+// base, even with the same tree; a malformed merged_into, or a pin without a target or a base,
+// too), or not on a merge (none: the worktree,
+// and every record that is no pass, an Accept on the merge included).
+function mergeOf(record: TestsRecord | undefined, pin: Pin): 'current' | 'stale' | 'none' {
+  const merged: unknown = record?.outcome === 'passed' ? record.merged_into : undefined;
+  if (merged === undefined) {
+    return 'none';
+  }
+  return isObject(merged) && pin.target !== null && pin.base !== null && merged.commit === pin.target && merged.base === pin.base ? 'current' : 'stale';
+}
+
+// The check as the quality floor and a continuation read it (readCommandCheck's bypass): a pass on
+// the merge into the pinned target (mergeOf current) asked on its own recorded tree (none recorded:
+// the tree is not known, so readCommandCheck proves no pass), any other
+// record on tree (the iteration's commit_tree); a pass on another merge proves nothing
+// (no_reusable_pass) and runs again in the next preparation (staleCheck).
+async function pinnedCheck(jobs: JobStore, job: Job, check: Check, tree: string | undefined, command: string | undefined, pin: Pin): Promise<CommandCheck> {
+  const record = command === undefined ? undefined : await readRecord(jobs, job, check);
+  const merge = mergeOf(record, pin);
+  if (merge === 'stale') {
+    return unproved('skip', 'no_reusable_pass');
+  }
+  return readCommandCheck(jobs, job, check, merge === 'current' ? record!.tree : tree, command, 'bypass');
+}
+
+// Whether the iteration's record of check is, on a workflow run (runEngine with engine, else the
+// claim's), a pass on another merge than the job's pin (mergeOf stale): it no longer settles the
+// check, so MR preparation runs it again (continueCommandChecks' stale). A classic run never; a
+// record that cannot be read is none: the check's own settled() decides.
+export const staleCheck = (jobs: JobStore, engine: EngineSelector = jobEngine) => async (job: Job, check: Check): Promise<boolean> =>
+  runEngine(engine, job) === 'workflow' && mergeOf(await readRecord(jobs, job, check), pinOf(job)) === 'stale';
+
 // A required check of the frozen quality floor: its step's ID and its command.
 export type RequiredCheck = { id: string; check: Check };
 
 // The quality floor as read: met, or unmet with each required check that does not meet it and why
-// ("<id>: <reason>"), those of them whose iteration's record is a pass on the merge with the target
-// (stale: passOnMerge), and, when every one meets it, those that cite no readable evidence file of
-// their own (noEvidence); refused: the stop of an evidence check that refused to run (the guarded
+// ("<id>: <reason>"), those of them whose iteration's record is a pass on a merge (stale:
+// passOnMerge), and, when every one meets it, those that cite no readable evidence file of their
+// own (noEvidence); refused: the stop of an evidence check that refused to run (the guarded
 // evidence builtin's).
 export type Floor = { met: true } | { met: false; unmet: string[]; noEvidence: RequiredCheck[]; stale: RequiredCheck[]; refused?: { code: string; message: string } };
 
-// Whether the iteration's record of a check is a pass on the merge with the target: passed, with the
-// workspace's command now (command: undefined when none is configured), run on the merge
-// (merged_into), on a tree that differs from the iteration's commit_tree (tree), both trees known.
-// A pass on the merge never meets the floor; it only says a run on the job's worktree may.
-function passOnMerge(record: TestsRecord | undefined, command: string | undefined, tree: string | undefined): boolean {
-  return record !== undefined && record.outcome === 'passed' && command !== undefined && record.command === command
-    && record.merged_into !== undefined && record.tree !== undefined && tree !== undefined && record.tree !== tree;
+// Whether the iteration's record of a check is a pass on a merge (merged_into), with the
+// workspace's command now (command: undefined when none is configured): on another merge than the
+// job's pin, or on the current one without its proof (its attachment not written, say) on a tree
+// that differs from the iteration's commit_tree (tree), both trees known. Asked only of a check that
+// does not meet the floor; it says a run on the job's worktree (the floor's Retry) may.
+function passOnMerge(record: TestsRecord | undefined, command: string | undefined, job: Job, tree: string | undefined): boolean {
+  const merge = mergeOf(record, pinOf(job));
+  return record !== undefined && command !== undefined && record.command === command
+    && (merge === 'stale' || (merge === 'current' && record.tree !== undefined && tree !== undefined && record.tree !== tree));
 }
 
 // The frozen quality floor before the commit: each required check (in the snapshot's order) met by a
-// pass of its own run, a pass reused on the same tree (the iteration's commit_tree) and command, or
-// the user's Accept over a proved failure (readCommandCheck's bypass), and each citing a readable
-// evidence file of its own (evidenceOf: checkCommandEvidence, or the gate's guarded evidence
-// builtin, whose refusal is the floor's refused). An unmet check whose record is a pass on the merge
-// (passOnMerge) is stale too; with any check unmet no evidence is read. No required check: met.
+// pass of its own run, a pass reused on the same tree and command, or the user's Accept over a
+// proved failure (pinnedCheck: readCommandCheck's bypass on the iteration's commit_tree, a pass on
+// the merge into the job's pinned target from its base on its own recorded tree), and each citing a
+// readable evidence file of its own (evidenceOf: checkCommandEvidence, or the gate's guarded
+// evidence builtin, whose refusal is the floor's refused). An unmet check whose record is a pass on
+// a merge (passOnMerge) is stale too; with any check unmet no evidence is read. No required check:
+// met.
 export async function readFloor(
   jobs: JobStore, job: Job, required: readonly RequiredCheck[], workspace: Partial<Pick<Workspace, 'testCommand' | 'e2eCommand'>> | undefined,
   evidenceOf: (checks: CommandCheck[]) => Promise<EvidenceCheck | { status: 'refused'; classic: { code: string; message: string } }> = (checks) => checkCommandEvidence(jobs, job, checks),
 ): Promise<Floor> {
   const tree = (await jobs.readMeta(job.workspace, job.ticket, job.iteration).catch(() => undefined))?.commit_tree;
   const commandOf = (check: Check): string | undefined => (check === 'e2e' ? workspace?.e2eCommand : workspace?.testCommand);
-  const checks = await Promise.all(required.map(({ check }) => readCommandCheck(jobs, job, check, tree, commandOf(check), 'bypass')));
+  const checks = await Promise.all(required.map(({ check }) => pinnedCheck(jobs, job, check, tree, commandOf(check), pinOf(job))));
   const unmet = checks.flatMap((check, index) => (check.floorEligible ? [] : [`${required[index]!.id}: ${check.reason ?? check.disposition}`]));
   if (unmet.length > 0) {
-    const onMerge = await Promise.all(required.map(async ({ check }, index) => !checks[index]!.floorEligible && passOnMerge(await readRecord(jobs, job, check), commandOf(check), tree)));
+    const onMerge = await Promise.all(required.map(async ({ check }, index) => !checks[index]!.floorEligible && passOnMerge(await readRecord(jobs, job, check), commandOf(check), job, tree)));
     return { met: false, unmet, noEvidence: [], stale: required.filter((_, index) => onMerge[index]) };
   }
   const evidence = checks.length > 0 ? await evidenceOf(checks) : undefined;
@@ -377,8 +422,8 @@ export async function readFloor(
 }
 
 // What a Retry at the quality floor's stop runs again, the same for the stop's message and for the
-// Retry (floorRetry): when every unmet required check is a pass on the merge with the target
-// (stale), the first of those; when every required check meets the floor but some cite no readable
+// Retry (floorRetry): when every unmet required check is a pass on a merge that does not meet the
+// floor (stale), the first of those; when every required check meets the floor but some cite no readable
 // evidence, the first of those. Either goes with MR preparation's stock edge retry_<check>_unavailable
 // (src/workflow-graph.ts's STOCK_EDGES, which every workflow frozen from the classic template
 // declares) and that edge node's last completed attempt, which planned the check. Else why not.
@@ -402,7 +447,7 @@ export function floorRetryTarget(
 
 // A Retry at the quality floor's stop, routed on the workflow: the job stopped at the evidence step
 // (the cursor's attempt completed at needs_human there), the floor read again (readFloor) and its
-// check without evidence, or with its pass only on the merge, run again through its stock edge
+// check without evidence, or with its pass only on a merge, run again through its stock edge
 // (floorRetryTarget; MR preparation then runs the tests on the job's worktree:
 // GateAnswer.onWorktree), matched on the last
 // attempt of the edge's node (MR preparation) as if that check could not run there
@@ -476,13 +521,15 @@ export function continuedFrom(checkpoint: WorkflowCheckpointV1, record: Extract<
 
 // MR preparation re-entered by a check's stock continuation (an Accept over a proved failure, a
 // Retry) at its destination attempt: each planned child whose check the iteration's record already
-// proves (readCommandCheck's bypass: a pass of its own run, a reuse on the same tree and command, the
-// user's Accept over the named failure) completes at once with the result the earlier attempt (before:
-// the source attempt's join) bound, as the classic step skips it; a Retry's own check (retried) never
-// does. handler: a child's action handler. Returns the checkpoint as it is after.
+// proves (pinnedCheck against pin, the target this preparation selected and the job's base: a pass
+// of its own run, a reuse on the same tree and command, a pass on the merge into that target, the
+// user's Accept over the named failure) completes at once with the result the earlier attempt
+// (before: the source attempt's join) bound, as the classic step skips it; a Retry's own check
+// (retried) never does, nor a pass on another merge (stale: MR preparation runs it again). handler:
+// a child's action handler. Returns the checkpoint as it is after.
 export async function carryProvedChecks(
   jobs: JobStore, job: Job, workspace: Partial<Pick<Workspace, 'testCommand' | 'e2eCommand'>> | undefined, store: WorkflowCheckpointStore, checkpoint: WorkflowCheckpointV1,
-  attempt: string, before: JoinRecord | undefined, handler: (childId: string) => string | undefined, retried: 'tests' | 'e2e' | undefined,
+  attempt: string, before: JoinRecord | undefined, handler: (childId: string) => string | undefined, retried: 'tests' | 'e2e' | undefined, pin: Pin = pinOf(job),
 ): Promise<WorkflowCheckpointV1> {
   const join = checkpoint.joins![attempt]!;
   const tree = (await jobs.readMeta(job.workspace, job.ticket, job.iteration).catch(() => undefined))?.commit_tree;
@@ -493,7 +540,7 @@ export async function carryProvedChecks(
     if ((check !== 'tests' && check !== 'e2e') || check === retried || earlier?.resultRef === undefined || earlier.adapterAttempt === undefined) {
       continue;
     }
-    const proved = await readCommandCheck(jobs, job, check, tree, check === 'e2e' ? workspace?.e2eCommand : workspace?.testCommand, 'bypass');
+    const proved = await pinnedCheck(jobs, job, check, tree, check === 'e2e' ? workspace?.e2eCommand : workspace?.testCommand, pin);
     if (proved.result?.status !== 'pass' || proved.attempt?.attempt !== earlier.adapterAttempt) {
       continue;
     }
@@ -526,6 +573,27 @@ export function retriedCheck(checkpoint: WorkflowCheckpointV1 | undefined): 'tes
     && held.startedAt >= since && checkpoint!.hook_results?.[each] !== undefined));
 }
 
+// The checks a pickup's replay of the cursor's preparation runs again, fresh, apart from (and beside)
+// a workflow Retry's own check: each (tests, then e2e) whose child in the join is not completed while
+// the iteration's record already settles it (passed or accepted). Its runner ended after the run
+// wrote that record and before its gate completed the child (a stale rerun's pass on the new pin
+// among them): a replay that took the record as settled would leave the child, and the join, open;
+// one that took the pass over could reuse a record whose proof was never attached. None without such
+// a check or a join at the cursor.
+export async function interruptedChecks(jobs: JobStore, job: Job, checkpoint: WorkflowCheckpointV1 | undefined): Promise<Check[]> {
+  const attempt = checkpoint?.position.attempt ?? null;
+  const join = attempt === null ? undefined : checkpoint!.joins?.[attempt];
+  const found: Check[] = [];
+  for (const check of ['tests', 'e2e'] as const) {
+    const child = join?.childAttempts[check];
+    const outcome = child === undefined || checkpoint!.attempts[child]?.disposition === 'completed' ? undefined : (await readRecord(jobs, job, check))?.outcome;
+    if (outcome === 'passed' || outcome === 'accepted_failing') {
+      found.push(check);
+    }
+  }
+  return found;
+}
+
 // MR preparation from its command steps on: the test command's run unless the iteration's tests are
 // settled (passed or accepted), its pass going on to the e2e step; the e2e command's run unless none
 // is configured or the iteration's e2e is settled, its pass going on to context.passed (the MR text
@@ -538,22 +606,29 @@ export function retriedCheck(checkpoint: WorkflowCheckpointV1 | undefined): 'tes
 // step to run is started with (the test run, else the e2e run or context.passed). context.admit: the
 // budget's final admission of each command launch, the test run's and the e2e run's alike, a retry's
 // and a continuation's included (src/execution/workflow-stock-launch.ts's admittedLaunch): refused,
-// that launch does not start (its stop is published); absent, every launch goes on.
+// that launch does not start (its stop is published); absent, every launch goes on. context.stale
+// (staleCheck): whether a check's record is a pass on another merge than the job's pin; such a
+// record settles nothing, so the check runs (once per preparation, as any unsettled check), not
+// fresh: a pass on the same tree and command may still be taken over, recorded for the new pin.
+// context.rerun (interruptedChecks): checks run again, fresh, whatever their record says, beside
+// context.retried (both a pickup's interrupted tests and a pending e2e Retry run).
 export async function continueCommandChecks(
   tests: Pick<TestStep, 'start' | 'settled'>, e2e: Pick<E2eStep, 'start' | 'settled'>,
   job: Job, workspace: Workspace,
   settings: Pick<Workspace, 'testCommand' | 'e2eCommand' | 'e2ePorts'>,
-  context: Omit<TestsContext, 'fresh'> & { retried?: 'tests' | 'e2e'; admit?: (job: Job, handler: 'tests' | 'e2e') => Promise<boolean> },
+  context: Omit<TestsContext, 'fresh'> & { retried?: 'tests' | 'e2e'; rerun?: readonly Check[]; admit?: (job: Job, handler: 'tests' | 'e2e') => Promise<boolean>; stale?: (job: Job, check: Check) => Promise<boolean> },
 ): Promise<void> {
   const { testCommand: command, e2eCommand, e2ePorts = [] } = settings;
   const { attempts, passed, retried, onWorktree } = context;
+  const forced = (check: Check): boolean => retried === check || context.rerun?.includes(check) === true;
   const admitted = (current: Job, handler: 'tests' | 'e2e'): Promise<boolean> => context.admit?.(current, handler) ?? Promise.resolve(true);
-  const afterTests = async (current: Job, at: Workspace): Promise<void> => (e2eCommand !== undefined && (retried === 'e2e' || !(await e2e.settled(current)))
+  const settled = async (step: Pick<TestStep, 'settled'>, current: Job, check: Check): Promise<boolean> => (await step.settled(current)) && !(await context.stale?.(current, check));
+  const afterTests = async (current: Job, at: Workspace): Promise<void> => (e2eCommand !== undefined && (forced('e2e') || !(await settled(e2e, current, 'e2e')))
     ? ((await admitted(current, 'e2e')) ? e2e.start(current, at, { command: e2eCommand, ports: e2ePorts }, { attempts, passed }) : undefined)
     : passed(current, at));
-  if (command !== undefined && (retried === 'tests' || !(await tests.settled(job)))) {
+  if (command !== undefined && (forced('tests') || !(await settled(tests, job, 'tests')))) {
     if (await admitted(job, 'tests')) {
-      tests.start(job, workspace, command, { attempts, passed: afterTests, ...(retried === 'tests' ? { fresh: true } : {}), ...(onWorktree === true ? { onWorktree: true } : {}) });
+      tests.start(job, workspace, command, { attempts, passed: afterTests, ...(forced('tests') ? { fresh: true } : {}), ...(onWorktree === true ? { onWorktree: true } : {}) });
     }
     return;
   }

@@ -21,7 +21,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { FactoryError } from '../src/errors.js';
 import { attachCommandResult, attachmentGapLine, type CommandRun, commandOutcome, MergeCheckShadow, mergeRunOutcome, recordCommandRun } from '../src/execution/test-result-hooks.js';
-import { type AttemptRef, type Check, checkCommandEvidence, type CommandCheck, readCommandCheck, reusedSource } from '../src/execution/workflow-command-adapters.js';
+import { type AttemptRef, type Check, checkCommandEvidence, type CommandCheck, readCommandCheck, readFloor, reusedSource } from '../src/execution/workflow-command-adapters.js';
 import { type Job, JobStore } from '../src/jobs.js';
 import type { MergeCheck, MergeCheckRun } from '../src/merge-check.js';
 import { Redactor, WITHHELD_LINE } from '../src/redact.js';
@@ -1339,4 +1339,86 @@ test('the evidence check needs a readable file of every floor-eligible check, ne
     await writeFile(join(folder, 'first.log'), 'first\n');
     assert.deepEqual(await checkCommandEvidence(jobs, job, [check]), { status: 'pass', attempt: ref('tests', 1, id), path: `evidence/tests/${id}/first.log` });
   });
+});
+
+// The quality floor on a run on the merge (SF-449): the job's pinned target and base, the merge's tree.
+const [TARGET, BASE, MERGED] = ['d'.repeat(40), 'e'.repeat(40), 'f'.repeat(40)];
+const onMerge = (commit = TARGET, base = BASE): NonNullable<TestsRecord['merged_into']> => ({ ref: 'origin/main', commit, base });
+const TESTS_FLOOR = [{ id: 'tests', check: 'tests' as const }];
+
+// The iteration's meta.json with its commit_tree, as publish writes it.
+async function putMeta(jobs: JobStore, iteration: number, tree: string): Promise<void> {
+  await jobs.writeIteration('app', 'T-1', {
+    report: 'r', patch: Buffer.from(''),
+    meta: { iteration, started_at: START, ended_at: END, denials: [], changed_files: [], patch_truncated: false, submodule_changed: [], cost_usd: null, cost_usd_total: null, duration_ms: null, commit_tree: tree, base_commit: BASE },
+  });
+}
+
+test('the quality floor credits a pass on the merge into the job\'s pinned target from its base, fresh or reused, on the merge\'s tree; another target, base, command or proof tree, no evidence, or an Accept on the merge does not meet it', async () => {
+  const floor = (jobs: JobStore, job: Job, command = COMMAND) => readFloor(jobs, job, TESTS_FLOOR, { testCommand: command });
+  const unmet = (reason: string, stale: boolean) => ({ met: false, unmet: [`tests: ${reason}`], noEvidence: [], stale: stale ? TESTS_FLOOR : [] });
+  await withState(async ({ jobs, job: bare }) => {
+    const job = { ...bare, target_commit: TARGET, base_commit: BASE };
+    await putMeta(jobs, 1, TREE);
+    await ended(jobs, job, 'tests', record({ tree: MERGED, merged_into: onMerge() }), { tree: MERGED }, 'ok\n');
+    assert.deepEqual(await floor(jobs, job), { met: true }, 'a fresh pass on the current merge');
+    // Another target commit or base: stale, the pass proves nothing (floor Retry may run it on the worktree).
+    assert.deepEqual(await floor(jobs, { ...job, target_commit: OTHER }), unmet('no_reusable_pass', true), 'a newer target');
+    assert.deepEqual(await floor(jobs, { ...job, base_commit: OTHER }), unmet('no_reusable_pass', true), 'another base');
+    assert.deepEqual(await floor(jobs, { ...job, target_commit: null }), unmet('no_reusable_pass', true), 'no pinned target');
+    assert.deepEqual(await floor(jobs, job, 'npm  test'), unmet('no_reusable_pass', false), 'another command');
+    // Stale even when the merge's tree is the iteration's own.
+    await putMeta(jobs, 1, MERGED);
+    assert.deepEqual(await floor(jobs, { ...job, target_commit: OTHER }), unmet('no_reusable_pass', true), 'same tree, older target');
+    assert.deepEqual(await floor(jobs, job), { met: true });
+  });
+  // A pass on the current merge whose attachment was never written: unproved, but its Retry on the worktree stays open (stale).
+  await withState(async ({ jobs, job: bare }) => {
+    const job = { ...bare, target_commit: TARGET, base_commit: BASE };
+    await putMeta(jobs, 1, TREE);
+    await ended(jobs, job, 'tests', record({ tree: MERGED, merged_into: onMerge() }), { tree: MERGED }, 'ok\n');
+    await rewrite(jobs, job, ({ workflow_result: _attachment, ...each }) => each);
+    assert.deepEqual(await floor(jobs, job), unmet('no_reusable_pass', true));
+    // Without a recorded tree, or on the iteration's own tree, an unproved pass on the current merge offers no Retry.
+    await rewrite(jobs, job, ({ tree: _tree, ...each }) => each);
+    assert.deepEqual(await floor(jobs, job), unmet('no_reusable_pass', false), 'no recorded tree');
+    await rewrite(jobs, job, (each) => ({ ...each, tree: TREE }));
+    assert.deepEqual(await floor(jobs, job), unmet('no_reusable_pass', false), 'the iteration\'s tree');
+    // On an older merge, the same records stay stale: its Retry is open.
+    assert.deepEqual(await floor(jobs, { ...job, target_commit: OTHER }), unmet('no_reusable_pass', true), 'an older target');
+  });
+  // A proof on another tree than the record's merge: unproved, its Retry on the worktree open.
+  await withState(async ({ jobs, job: bare }) => {
+    const job = { ...bare, target_commit: TARGET, base_commit: BASE };
+    await putMeta(jobs, 1, TREE);
+    await ended(jobs, job, 'tests', record({ tree: MERGED, merged_into: onMerge() }), { tree: OTHER }, 'ok\n');
+    assert.deepEqual(await floor(jobs, job), unmet('no_reusable_pass', true));
+  });
+  // No readable evidence: met by its proof, refused at the evidence.
+  await withState(async ({ jobs, job: bare }) => {
+    const job = { ...bare, target_commit: TARGET, base_commit: BASE };
+    await putMeta(jobs, 1, TREE);
+    await ended(jobs, job, 'tests', record({ tree: MERGED, merged_into: onMerge() }), { tree: MERGED });
+    assert.deepEqual(await floor(jobs, job), { met: false, unmet: [], noEvidence: TESTS_FLOOR, stale: [] });
+  });
+  // An Accept over a failure on the merge counts only on the iteration's tree.
+  await withState(async ({ jobs, job: bare }) => {
+    const job = { ...bare, target_commit: TARGET, base_commit: BASE };
+    await putMeta(jobs, 1, TREE);
+    await ended(jobs, job, 'tests', record({ outcome: 'failed', exit_code: 1, tree: MERGED, merged_into: onMerge() }), { tree: MERGED }, 'not ok\n');
+    await rewrite(jobs, job, accept('failed'));
+    assert.deepEqual(await floor(jobs, job), unmet('proof_gap', false));
+  });
+  // A reuse on the current merge of an earlier iteration's pass on an older merge, the same tree and command: met, citing that pass's log.
+  await withState(async ({ jobs, job: bare }) => {
+    const job = { ...bare, target_commit: TARGET, base_commit: BASE };
+    const first = { ...job, iteration: 1 };
+    await putMeta(jobs, 2, TREE);
+    const original = await ended(jobs, first, 'tests', record({ tree: MERGED, merged_into: onMerge(OTHER) }), { tree: MERGED }, 'first\n');
+    const source = await reusedSource(jobs, job, 'tests', { iteration: 1, record: await classicOf(jobs, first) }, MERGED, COMMAND);
+    await ended(jobs, job, 'tests', { ...reuseOf(1), tree: MERGED, merged_into: onMerge() }, { tree: MERGED, source: source! });
+    assert.deepEqual(await floor(jobs, job), { met: true });
+    assert.deepEqual(await checkCommandEvidence(jobs, job, [await readCommandCheck(jobs, job, 'tests', MERGED, COMMAND, 'bypass')]), { status: 'pass', attempt: ref('tests', 1, original), path: `evidence/tests/${original}/output.log` });
+    assert.deepEqual(await floor(jobs, { ...job, target_commit: OTHER }), unmet('no_reusable_pass', true), 'the reuse on an older merge');
+  }, 2);
 });

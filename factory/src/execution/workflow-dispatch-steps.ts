@@ -76,7 +76,7 @@ import { type DeliveryAttempt } from './delivery-effects.js';
 import { type ClassicPair, type ClassicStop, jobEngine, runEngine, workflowStop } from './workflow-dispatch.js';
 import { contextOf, pinClassic, RECOVERY_INVALID, stopInvalidRecovery, validateRecovery, type WorkflowPorts } from './workflow-dispatch-recovery.js';
 import { stagedApply, stopLostJoinProof } from './e2e-baseline.js';
-import { carryProvedChecks, continuedFrom, FLOOR_UNMET, floorRetryTarget, readFloor, requiredChecks, retriedOf } from './workflow-command-adapters.js'; import { guardedEvidence } from './workflow-builtin-guards.js';
+import { carryProvedChecks, continuedFrom, FLOOR_UNMET, floorRetryTarget, pinOf, readFloor, requiredChecks, retriedOf } from './workflow-command-adapters.js'; import { guardedEvidence } from './workflow-builtin-guards.js';
 import { journalPublishes, reconcileAtGate, roundJoin, stepHandler, usageKeysOf } from './workflow-dispatch-adapters.js';
 import { endsHere, nodeOf } from './workflow-dispatch-ends.js';
 import { visualOutcome } from './workflow-visual.js';
@@ -100,6 +100,7 @@ export interface StepOutcome {
   e2eBaseline?: BaselineGiven; // a failed e2e run's comparison with the frozen target, kept on its attempt and routed by
   // The step the run belongs to (a check's guarded launch's own step), the join's child its boundary completes (childOf).
   stepId?: string;
+  target?: string; // prepare: the target commit Clean selected for this preparation, not saved yet (a continuation's carried proof is pinned to it)
 }
 
 // A gate's answer: whether the classic continuation runs, the job as the gate left it (carry it into
@@ -526,7 +527,8 @@ export class WorkflowSteps {
     const before = continuedFrom(checkpoint, record, attempt!);
     const retried = retriedOf(record);
     const workspace = await this.#ports.settings.resolve?.(job.workspace).catch(() => undefined);
-    const current = await carryProvedChecks(this.#ports.store.jobs, job, workspace, store, checkpoint, attempt!, before, (childId) => handlerOf(workflow, childId), retried);
+    const pin = { ...pinOf(job), target: outcome.target ?? job.target_commit }; // the target this preparation selected: a pass on an older merge is not carried
+    const current = await carryProvedChecks(this.#ports.store.jobs, job, workspace, store, checkpoint, attempt!, before, (childId) => handlerOf(workflow, childId), retried, pin);
     const now = current.joins![attempt!]!;
     const evaluated = now.plan.childIds.some((id) => current.attempts[now.childAttempts[id]!]?.disposition === 'active') ? undefined : evaluateParallel(workflow, { ...positionOf(current), attempt: attempt! }, now.plan, now.childAttempts, now.completions, contextOf(current, Date.now(), await budgetIn(store)));
     if (evaluated !== undefined && evaluated.kind !== 'pending') {

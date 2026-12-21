@@ -8,8 +8,9 @@
 // ticket merged and moved off; its prepared commit's tree the reviewed commit_tree, or its change from the target it was prepared on exactly the reviewed
 // change (auto-land-evidence.ts); the review proved by the iteration's unified results (a gate's Accept waives the findings it named, no other); the test
 // and e2e commands, when configured, proved passed with the command configured now: on classic by the iteration's record and its embedded output, on the
-// reviewed tree or the prepared commit's (the record and its attachment on one tree), else (and on the workflow engine) on the reviewed tree by the unified
-// results (a pass, a reuse on the same tree and command, or a failure the user accepted) and a readable evidence file.
+// reviewed tree or the prepared commit's (the record and its attachment on one tree), else on the reviewed tree by the unified results (a pass, a reuse on
+// the same tree and command, or a failure the user accepted) and a readable evidence file; on the workflow engine by those results alone, a pass on either
+// tree, an Accept on the reviewed tree only.
 // Anything missing stays with the user, its reason recorded once as the job's landing_exclusion event (never notified). Order: the latest readiness, oldest first (else the push's time, else updated_at), then workspace and ticket.
 // The claim, under the operation lock with the job read again, creates <stateDir>/auto-land/<id>.json exclusively before any effect (id: the SHA-256 hex of
 // [workspace, ticket, created_at, iteration, sha]); a record not finished owns the slot and its ticket (Start, Reset, the Archive, Merged — archive, the pass of

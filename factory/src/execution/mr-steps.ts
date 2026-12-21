@@ -43,7 +43,7 @@ import { TestStep } from './test-step.js';
 import { E2eStep } from './e2e-step.js';
 import { DashboardScreenshotsStep } from './dashboard-screenshots-step.js';
 import { capturedSince, DASHBOARD_SCREENSHOTS_MISSING, missingMessage, screenshotsReady } from '../dashboard-screenshots.js';
-import { continueCommandChecks, FLOOR_UNMET } from './workflow-command-adapters.js';
+import { continueCommandChecks, FLOOR_UNMET, interruptedChecks, staleCheck } from './workflow-command-adapters.js';
 import { commitEffect, type DeliveryAttempt, openAttempt, type PushApproval, type PushDelivery, pushOutcome, type PushRequest, recordedContinue, recoveryCommitEffect, settleDelivery } from './delivery-effects.js';
 import { checkLandingFence, landingStore } from './auto-land.js';
 import { checkLandingHead, checkRecoveryPush } from './auto-land-hooks.js';
@@ -56,7 +56,7 @@ import { e2eRetryPin } from './e2e-baseline.js';
 import { builtinStop, runLiveBuiltin } from './workflow-builtin-guards.js';
 import { builtinRefusalStop } from './workflow-guarded-decisions.js';
 import type { WorkflowPorts } from './workflow-dispatch-recovery.js';
-import { pinClassic } from './workflow-dispatch-recovery.js';
+import { checkpointStore, pinClassic } from './workflow-dispatch-recovery.js';
 import { admittedLaunch, launchOrStop } from './workflow-stock-launch.js'; // the budget admission of the command checks and the MR text turn
 import { settledBeforeStop } from './workflow-budget.js';
 import { checkPushOids, readyStep } from './workflow-dispatch-adapters.js';
@@ -576,8 +576,8 @@ export class MrPart {
     // A part records the prepared commit its change now sits on, null once it is on its base.
     const onPart = job.builds_on !== null ? { builds_on_commit: target.onPart ? target.commit : null } : {};
     // from: awaiting_review, or needs_human: the retry and Accept or Skip (checkPrepareMr, checkAcceptGate), the Retry (checkRetryMr)
-    // A workflow job's gate (workflow-dispatch-steps.ts): Clean settled, MR preparation's children begun.
-    const gated = await this.#settings.steps?.gate(job, 'prepare', { status: 'pass' }, { expect: ['tests', 'e2e', 'mr_text'] });
+    // A workflow job's gate (workflow-dispatch-steps.ts): Clean settled, MR preparation's children begun; given the target Clean selected, saved below.
+    const gated = await this.#settings.steps?.gate(job, 'prepare', { status: 'pass', target: target.commit }, { expect: ['tests', 'e2e', 'mr_text'] });
     if (gated?.go === false) {
       const stopped = await this.#store.job(workspaceName, ticket);
       return { state: stopped.state, iteration: stopped.iteration, branch: stopped.branch };
@@ -594,7 +594,7 @@ export class MrPart {
     // A workflow Retry's check runs again, fresh (the gate's fresh: its record not taken as settled, no earlier pass taken over).
     // In a continuation's journal the launch mr_prep, bound to its destination or this attempt and a Retry's check.
     await journaledLaunch(next, 'mr_prep', attempt, gated?.fresh ?? null, () => continueCommandChecks(this.#tests, this.#e2e, next, workspace, commands, {
-      attempts, passed: (job, at) => this.#screens.continue(job, at, false, (shown, from) => launchOrStop({ store: this.#store, locks: this.#locks, settings: this.#settings }, shown, 'mr_text', () => this.#mrText.launch(shown, from, turn))), ...(gated?.fresh !== undefined ? { retried: gated.fresh } : {}), admit: (shown, handler) => admittedLaunch({ store: this.#store, locks: this.#locks, settings: this.#settings }, shown, handler), // admit: each command launch's budget admission
+      attempts, passed: (job, at) => this.#screens.continue(job, at, false, (shown, from) => launchOrStop({ store: this.#store, locks: this.#locks, settings: this.#settings }, shown, 'mr_text', () => this.#mrText.launch(shown, from, turn))), ...(gated?.fresh !== undefined ? { retried: gated.fresh } : {}), admit: (shown, handler) => admittedLaunch({ store: this.#store, locks: this.#locks, settings: this.#settings }, shown, handler), stale: staleCheck(this.#store.jobs, this.#settings.engine), // admit: each command launch's budget admission; stale: a pass on an older merge runs again
       // The quality floor's Retry runs its tests on the job's worktree, never on the merge with the target.
       ...(gated?.onWorktree === true ? { onWorktree: true } : {}),
     }));
@@ -616,14 +616,16 @@ export class MrPart {
   // settled, as prepareMr runs them, on the target it resolved; the iteration's complete published
   // capture used as it is, but one older than captureSince (the start of the cut-off preparation's or
   // capture's attempt): the capture then runs afresh; retried: a workflow Retry's check whose new
-  // result is not bound yet (retriedCheck), run again, fresh. Only under the lock, in the runner.
+  // result is not bound yet (retriedCheck), and on a pickup (captureSince) each check whose open child its record already settles (interruptedChecks),
+  // run again, fresh. Only under the lock, in the runner.
   async replayPreparation(job: Job, captureSince?: string, retried?: 'tests' | 'e2e'): Promise<void> {
+    const rerun = captureSince === undefined ? [] : await interruptedChecks(this.#store.jobs, job, await (await checkpointStore(this.#workflowPorts(), job)).load().catch(() => undefined));
     const workspace = await this.#settings.resolve(job.workspace);
     const turn: MrTurn = { targetRef: targetBranch(job), targetCommit: job.target_commit!, attempt: job.mr_attempts, previousError: undefined };
     if (await this.#stagedChecksFix(job)) return;
     const reuse = captureSince === undefined || (await capturedSince(this.#store.jobs, job, workspace, captureSince));
     await continueCommandChecks(this.#tests, this.#e2e, job, workspace, workspace, {
-      attempts: job.mr_attempts, passed: (current, at) => this.#screens.continue(current, at, reuse, (shown, from) => launchOrStop({ store: this.#store, locks: this.#locks, settings: this.#settings }, shown, 'mr_text', () => this.#mrText.launch(shown, from, turn))), ...(retried !== undefined ? { retried } : {}), admit: (shown, handler) => admittedLaunch({ store: this.#store, locks: this.#locks, settings: this.#settings }, shown, handler),
+      attempts: job.mr_attempts, passed: (current, at) => this.#screens.continue(current, at, reuse, (shown, from) => launchOrStop({ store: this.#store, locks: this.#locks, settings: this.#settings }, shown, 'mr_text', () => this.#mrText.launch(shown, from, turn))), ...(retried !== undefined ? { retried } : {}), rerun, admit: (shown, handler) => admittedLaunch({ store: this.#store, locks: this.#locks, settings: this.#settings }, shown, handler), stale: staleCheck(this.#store.jobs, this.#settings.engine), // on the saved target
     });
   }
 

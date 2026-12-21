@@ -731,7 +731,7 @@ export class ReviewsPart {
       const build = async (): Promise<GateSandbox> => gateSandboxFor(await this.#denialScope(job, worktree), { worktree, codexPath: gate.codexPath, codexHome: codexHome(), iterationDir: dir, images, tmp: tmpdir() });
       const sandbox = this.#settings.config.sandbox === undefined ? undefined : await build();
       outcome = await runGate(gatePrompt({ ...input, baseCommit: job.base_commit, onlyReviewer: !claudeReviews(job) }), {
-        codexPath: gate.codexPath, cwd: job.worktree, dir, model: codexModel, effort: codexEffort, images, wrapper: sandbox?.wrapper, ...(sandbox === undefined ? {} : { listed: sandbox.listed, rewrap: build }), bwrapPath: findBwrap(),
+        codexPath: gate.codexPath, cwd: job.worktree, dir, model: codexModel, effort: codexEffort, images, wrapper: sandbox?.wrapper, ...(sandbox === undefined ? {} : { listed: sandbox.listed, configBind: sandbox.configBind, rewrap: build }), bwrapPath: findBwrap(),
         timeoutMs: this.#settings.config.gateTimeoutMs, signal: running.controller.signal,
         // The run live in events.jsonl, and each restart of its sandbox (sandbox_restarted).
         onEvent: (event) => this.#sessions.appendLive(job, 'gate_event', redactor.codexEvent(event)), onRestart: (restart) => this.#store.jobs.appendEvent(name, ticket, { ts: now(), iteration, type: 'sandbox_restarted', ...restart }), ...(await this.#launch('gate')(job)),

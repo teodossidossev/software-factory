@@ -9,16 +9,59 @@
 // guarded launch). The Implementer's wrapper (src/session-wrapper.ts, restartOnVanished in
 // src/session.ts), the guarded Implementer's and gate's (src/execution/agent-runs.ts) and the Codex
 // gate's (src/gate.ts, runCodex's rewrap) take it.
-import { randomBytes } from 'node:crypto';
+// A classic start (the Implementer's wrapper, the Codex gate's runCodex) that lost a race with Claude
+// Code rewriting its global config (configBindFailed: bwrap no longer finds the config's bind in its
+// mount table) begins again too, after a short wait (configBindWait), under the same limit.
+import { randomBytes, randomInt } from 'node:crypto';
 import { lstatSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, relative, resolve } from 'node:path';
-import { type DenialScope, gateWrapper, type GateWrapperOptions, mountPoint, pathDenials } from './sandbox-denials.js';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { claudeUserSettings, type DenialScope, gateWrapper, type GateWrapperOptions, mountPoint, pathDenials } from './sandbox-denials.js';
 import { within } from './test-command.js';
 
-// How many times a start that failed on a vanished entry (vanishedEntry) begins again, its denials
-// built anew before each; after the last, the failure stands as it is.
+// How many times a start that failed on a vanished entry (vanishedEntry) or on the config's bind
+// (configBindFailed) begins again, both counted together, its denials built anew before each; after
+// the last, the failure stands as it is.
 export const SANDBOX_RESTARTS = 2;
+
+// The bind of Claude Code's global config a wrapper makes, as its arguments give it: source and
+// destination, the operands of the bind (the Implementer's "--bind <path> <path>", the gate's hide
+// "--ro-bind /dev/null <path>", the path the config's mountPoint); entry, the config as selected
+// (claudeUserSettings(env, home)[1], CLAUDE_CONFIG_DIR included), made absolute; home, the home it
+// was selected under.
+export interface ConfigBind {
+  source: string;
+  destination: string;
+  entry: string;
+  home: string;
+}
+
+// The config bind of wrapper (ConfigBind) for the config entry under home: the Implementer's own
+// read-write bind of it (self: "--bind <mount point> <mount point>") or the gate's hide of it (hide:
+// "--ro-bind /dev/null <mount point>"); undefined when the wrapper has no such bind. Its entry is
+// made absolute (a relative CLAUDE_CONFIG_DIR, from the working folder), links left as spelled.
+export function configBindOf(wrapper: readonly string[], kind: 'self' | 'hide', entry: string, home: string): ConfigBind | undefined {
+  const destination = mountPoint(entry);
+  const [flag, source] = kind === 'self' ? ['--bind', destination] : ['--ro-bind', '/dev/null'];
+  const at = wrapper.findIndex((arg, index) => arg === flag && wrapper[index + 1] === source && wrapper[index + 2] === destination);
+  return at === -1 ? undefined : { source, destination, entry: resolve(entry), home };
+}
+
+// Whether a start failed on bind's mount: bwrap's error output (stderr, whole and uncut) is that one
+// line and nothing else, a final newline allowed: "bwrap: Can't bind mount /oldroot<source> on
+// /newroot<destination>: Unable to find "/newroot<destination>" in mount table". bwrap writes it when
+// the config was replaced while it set up the sandbox. The caller also makes sure the start closed
+// with a nonzero code, its stderr was not cut and the provider never spoke.
+export function configBindFailed(stderr: string, bind: ConfigBind): boolean {
+  const line = stderr.endsWith('\n') ? stderr.slice(0, -1) : stderr;
+  const destination = `/newroot${bind.destination}`;
+  return line === `bwrap: Can't bind mount /oldroot${bind.source} on ${destination}: Unable to find "${destination}" in mount table`;
+}
+
+// The wait before a start that failed on the config's bind begins again: a fresh random 100 to 400
+// ms, so Claude Code's rewrite of its config is over; it always runs to its end.
+export const configBindWait = (): Promise<void> => sleep(randomInt(100, 401));
 
 // bwrap's two wordings when it cannot make the mount point of a hidden path on the read-only root.
 const MOUNT_POINT_FAILURES = ["Can't create file at", "Can't mkdir"];
@@ -29,15 +72,23 @@ export const listedEntries = (denyRead: readonly string[]): string[] => [...new 
 
 // The Codex gate's wrapper and the entries its denials listed (listedEntries), from denials built
 // anew: gateWrapperFor's, with what a start that failed on one of them is matched against. A
-// temporary folder the wrapper mounts a tmpfs on is not one of them.
+// temporary folder the wrapper mounts a tmpfs on is not one of them. configBind: the wrapper's hide
+// of Claude Code's global config (configBindOf's hide), only when the wrapper has that exact bind.
 export interface GateSandbox {
   wrapper: string[];
   listed: string[];
+  configBind?: ConfigBind | undefined;
 }
 
+// The config is the one of the scope's environment (else the factory's) and its HOME (else the
+// account's home).
 export async function gateSandboxFor(scope: DenialScope, options: GateWrapperOptions): Promise<GateSandbox> {
   const denials = await pathDenials(scope);
-  return { wrapper: gateWrapper(denials, options), listed: listedEntries(denials.sandbox.denyRead) };
+  const wrapper = gateWrapper(denials, options);
+  const env = scope.env ?? process.env;
+  const home = env.HOME || homedir();
+  const configBind = configBindOf(wrapper, 'hide', claudeUserSettings(env, home)[1]!, home);
+  return { wrapper, listed: listedEntries(denials.sandbox.denyRead), ...(configBind === undefined ? {} : { configBind }) };
 }
 
 // Whether nothing is at path now: lstat says ENOENT or ENOTDIR. A path that cannot be looked at
@@ -114,25 +165,33 @@ export class StartLine {
 }
 
 // A start that begins again, as its log records it (the job's event sandbox_restarted): whose
-// sandbox (what), the vanished entry (the home spelled ~), which restart (1 for the first) and of how
-// many.
+// sandbox (what), the vanished entry or the config whose bind failed (the home spelled ~), which
+// restart (1 for the first) and of how many; reason: config_bind for a failed config bind
+// (configBindFailed), absent for a vanished entry.
 export interface SandboxRestart {
   what: string;
   entry: string;
   restart: number;
   of: number;
+  reason?: 'config_bind';
 }
 
-// The record of a start that begins again (restart: 1 for the first) on entry, gone since; home: the
-// home folder its entry is spelled ~ in.
-export function sandboxRestart(what: string, entry: string, restart: number, home: string): SandboxRestart {
+// The record of a start that begins again (restart: 1 for the first) on entry, gone since, or with
+// reason config_bind on the bind of entry, Claude Code's config; home: the home folder its entry is
+// spelled ~ in.
+export function sandboxRestart(what: string, entry: string, restart: number, home: string, reason?: 'config_bind'): SandboxRestart {
   const shown = home !== '' && resolve(home) !== '/' && within(entry, home) ? join('~', relative(home, entry)) : entry;
-  return { what, entry: shown, restart, of: SANDBOX_RESTARTS };
+  return { what, entry: shown, restart, of: SANDBOX_RESTARTS, ...(reason === undefined ? {} : { reason }) };
 }
 
-// A restart's one line, naming its entry on one line.
+// A restart's one line, naming its entry on one line; a reason other than config_bind (none, or one
+// not known) reads as a vanished entry.
 export function sandboxRestartLine(restart: SandboxRestart): string {
-  return `${restart.what} did not start: ${JSON.stringify(restart.entry)}, a denied entry, vanished before bwrap could hide it; its denials are built again and it starts again (restart ${restart.restart} of ${restart.of}).`;
+  const entry = JSON.stringify(restart.entry);
+  if (restart.reason === 'config_bind') {
+    return `${restart.what} did not start: bwrap could not find the bind mount for ${entry} in its mount table. Starting again (restart ${restart.restart} of ${restart.of}).`;
+  }
+  return `${restart.what} did not start: ${entry}, a denied entry, vanished before bwrap could hide it; its denials are built again and it starts again (restart ${restart.restart} of ${restart.of}).`;
 }
 
 // Where a restart is written: the log of the job (or of the gate) it belongs to, the job's
@@ -156,20 +215,33 @@ export async function logSandboxRestart(restart: SandboxRestart, log: RestartLog
 
 // Runs start; when it throws an error that names a vanished entry (its vanished field, a string:
 // VanishedEntryFailure of src/turn-failure.ts, read by its field since that module imports this
-// one's users) and prepareRestart() agrees (it drops the denials, so the next start builds them
-// anew; false when the start must not begin again, a closed session), writes the restart to log
-// (logSandboxRestart) and starts again, at most SANDBOX_RESTARTS times. Any other error, a refused
-// restart or the last start's error is thrown as it is.
+// one's users) or a failed config bind (its configBind field, a string: ConfigBindFailure, after
+// configBindWait, which runs to its end) and prepareRestart() agrees (it drops the denials, so the
+// next start builds them anew; false when the start must not begin again, a closed session), writes
+// the restart to log (logSandboxRestart) and starts again, at most SANDBOX_RESTARTS times for both
+// together. Any other error, a refused restart or the last start's error is thrown as it is. The
+// Implementer's session (src/session.ts) runs each turn's start through it, the prompt told once:
+// a start whose wrapper failed so begins again with its denials built anew, unless the session was
+// closed meanwhile (its turn then ends as interrupted).
 export async function restartOnVanished<T>(what: string, start: () => Promise<T>, prepareRestart: () => boolean, log?: RestartLog, home = process.env.HOME || homedir()): Promise<T> {
   for (let restarts = 0; ; restarts += 1) {
     try {
       return await start();
     } catch (error) {
-      const entry = (error as { vanished?: unknown } | undefined)?.vanished;
-      if (typeof entry !== 'string' || restarts >= SANDBOX_RESTARTS || !prepareRestart()) {
+      const failure = error as { vanished?: unknown; configBind?: unknown } | undefined;
+      const vanished = typeof failure?.vanished === 'string' ? failure.vanished : undefined;
+      const config = vanished === undefined && typeof failure?.configBind === 'string' ? failure.configBind : undefined;
+      const entry = vanished ?? config;
+      if (entry === undefined || restarts >= SANDBOX_RESTARTS) {
         throw error;
       }
-      await logSandboxRestart(sandboxRestart(what, entry, restarts + 1, home), log);
+      if (config !== undefined) {
+        await configBindWait();
+      }
+      if (!prepareRestart()) {
+        throw error;
+      }
+      await logSandboxRestart(sandboxRestart(what, entry, restarts + 1, home, config === undefined ? undefined : 'config_bind'), log);
     }
   }
 }

@@ -337,9 +337,10 @@ function recordLines(record: Record<string, unknown>): string[] {
   if (record.type === 'sandbox_lock_removed') {
     return [`${prefix} removed the config lock the sandbox left: ${String(record.path)}`];
   }
-  // A sandbox start that failed on a denied entry gone since, started again with its denials built anew.
+  // A sandbox start that failed on a denied entry gone since or on the config's bind, started again with its denials built anew.
   if (record.type === 'sandbox_restarted') {
-    return [`${prefix} ${sandboxRestartLine({ what: String(record.what), entry: String(record.entry), restart: Number(record.restart), of: Number(record.of) })}`];
+    const reason = record.reason === 'config_bind' ? { reason: 'config_bind' as const } : {};
+    return [`${prefix} ${sandboxRestartLine({ what: String(record.what), entry: String(record.entry), restart: Number(record.restart), of: Number(record.of), ...reason })}`];
   }
   // The MR text: the user's save or reset, or a new Clean that kept the user's text.
   if (record.type === 'mr_edited') {

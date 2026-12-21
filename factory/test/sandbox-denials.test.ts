@@ -8,7 +8,7 @@ import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { existsSync, realpathSync } from 'node:fs';
 import { chmod, lstat, mkdir, mkdtemp, readdir, realpath, rename, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { delimiter, dirname, join, resolve } from 'node:path';
+import { delimiter, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { sandboxAllowRead, sandboxSettings } from '../src/config.js';
@@ -20,7 +20,9 @@ import {
   absoluteRule, BACKGROUND_REFUSAL, claudeProjectName, claudeUserSettings, cliRuleList, type DenialScope, FACTORY_MCP_SERVER, FILE_GUARD, gateWrapper, gateWrapperFor, HOME_CREDENTIALS, installDir,
   DENIED_FOLDER_MISSING, PATH_DENIAL_UNREPRESENTABLE, type PathDenials, pathDenials, prepareTaskChecksDir, STATE_REFUSAL, taskChecksDir, USER_SETTINGS_WEAKEN_SANDBOX, userSettingsWeakening, withSandboxDenials,
 } from '../src/sandbox-denials.js';
-import { gateSandboxFor, listedEntries, logSandboxRestart, restartOnVanished, SANDBOX_RESTARTS, type SandboxRestart, sandboxRestart, sandboxRestartLine, StartLine, STARTED_PREFIX, startedCommand, vanishedEntry } from '../src/sandbox-restart.js';
+import {
+  type ConfigBind, configBindFailed, configBindOf, gateSandboxFor, listedEntries, logSandboxRestart, restartOnVanished, SANDBOX_RESTARTS, type SandboxRestart, sandboxRestart, sandboxRestartLine, StartLine, STARTED_PREFIX, startedCommand, vanishedEntry,
+} from '../src/sandbox-restart.js';
 import { spawnSeccomped } from '../src/seccomp.js';
 import { type IdleOutcome, ImplementerSession, sessionEnvironment, withSandboxEnvDenials } from '../src/session.js';
 import { implementerWrapper, prepareClaudeState, type WrapperPaths } from '../src/session-wrapper.js';
@@ -445,6 +447,142 @@ test('restartOnVanished (SF-448): a failure naming a vanished entry starts again
   assert.equal(await restartOnVanished('The x', async () => ((starts += 1) === 1 ? Promise.reject(vanishing(starts)) : 'ran'), () => true, undefined, '/h'), 'ran');
   logged.mock.restore();
   assert.deepEqual(logged.mock.calls.map((call) => call.arguments[0]), [sandboxRestartLine(sandboxRestart('The x', '/h/gone 1', 1, '/h'))]);
+});
+
+// bwrap's line when the config's bind fails (SF-471), as it writes it: the source under /oldroot, the destination under /newroot twice.
+const bindLine = (bind: Pick<ConfigBind, 'source' | 'destination'>): string => `bwrap: Can't bind mount /oldroot${bind.source} on /newroot${bind.destination}: Unable to find "/newroot${bind.destination}" in mount table\n`;
+
+test('configBindOf and configBindFailed (SF-471): the Implementer\'s own --bind of the config and the gate\'s hide of it, at its mount point; bwrap\'s whole line for that bind matches, default and custom config paths, a spaced one included; another path or source, extra stderr or another bind does not', async () => {
+  const root = await realpath(await mkdtemp(join(temp, 'config-bind-')));
+  const home = join(root, 'home');
+  const custom = join(root, 'claude config');
+  await mkdir(home);
+  await mkdir(custom);
+  await writeFile(join(home, '.claude.json'), '{}');
+  await writeFile(join(custom, '.claude.json'), '{}');
+  for (const entry of [join(home, '.claude.json'), join(custom, '.claude.json')]) {
+    const self = configBindOf(['--ro-bind', '/', '/', '--ro-bind', '/dev/null', join(home, 'x'), '--bind', entry, entry], 'self', entry, home);
+    assert.deepEqual(self, { source: entry, destination: entry, entry, home });
+    const hide = configBindOf(['--tmpfs', '/tmp', '--ro-bind', '/dev/null', entry, '--ro-bind', entry, entry], 'hide', entry, home);
+    assert.deepEqual(hide, { source: '/dev/null', destination: entry, entry, home });
+    for (const bind of [self!, hide!]) {
+      assert.equal(configBindFailed(bindLine(bind), bind), true, entry);
+      assert.equal(configBindFailed(bindLine(bind).trimEnd(), bind), true, entry);
+      // bwrap's line must be all the start wrote.
+      for (const stderr of [`${bindLine(bind)}\n`, `warning\n${bindLine(bind)}`, `${bindLine(bind)}Error: the provider failed\n`, ` ${bindLine(bind)}`, '']) {
+        assert.equal(configBindFailed(stderr, bind), false, JSON.stringify(stderr));
+      }
+      // Another path or source, and the operands without bwrap's roots.
+      assert.equal(configBindFailed(bindLine({ ...bind, destination: `${bind.destination}x` }), bind), false);
+      assert.equal(configBindFailed(bindLine({ ...bind, source: '/dev/zero' }), bind), false);
+      assert.equal(configBindFailed(`bwrap: Can't bind mount ${bind.source} on ${bind.destination}: Unable to find "${bind.destination}" in mount table\n`, bind), false);
+      assert.equal(configBindFailed(`bwrap: Can't mkdir ${bind.destination}: Read-only file system\n`, bind), false);
+    }
+  }
+  // A config reached through a link: bound at its real path, named as selected.
+  const linked = join(root, 'linked.json');
+  const real = join(custom, '.claude.json');
+  await symlink(real, linked);
+  assert.deepEqual(configBindOf(['--bind', real, real], 'self', linked, home), { source: real, destination: real, entry: linked, home });
+  assert.equal(configBindOf(['--bind', linked, linked], 'self', linked, home), undefined);
+  // A relative config (a relative CLAUDE_CONFIG_DIR): named absolute, the link it may hold kept as spelled.
+  const relativeLinked = relative(process.cwd(), linked);
+  assert.deepEqual(configBindOf(['--bind', real, real], 'self', relativeLinked, home), { source: real, destination: real, entry: linked, home });
+  // Not the exact bind: none.
+  const entry = join(home, '.claude.json');
+  for (const wrapper of [[], ['--bind', entry, join(root, 'elsewhere')], ['--ro-bind', entry, entry], ['--tmpfs', entry], ['--ro-bind', '/dev/zero', entry], ['--bind', '/dev/null', entry]]) {
+    assert.equal(configBindOf(wrapper, 'self', entry, home), undefined, wrapper.join(' '));
+    assert.equal(configBindOf(wrapper, 'hide', entry, home), undefined, wrapper.join(' '));
+  }
+});
+
+test('gateSandboxFor (SF-471): configBind only when the wrapper hides the config with --ro-bind /dev/null, the config of the scope\'s environment (CLAUDE_CONFIG_DIR, a spaced one or a relative one, included) under its HOME', async () => {
+  const root = await realpath(await mkdtemp(join(temp, 'sandbox-for-config-')));
+  try {
+    const at = (...parts: string[]): string => join(root, ...parts);
+    const own = at('state', 'worktrees', 'app', 'A-1');
+    for (const dir of [own, at('checkout'), at('config'), at('home', '.claude'), at('iteration'), at('custom')]) {
+      await mkdir(dir, { recursive: true });
+    }
+    await saveRegistry({ workspaces: { app: { read_checkout: at('checkout') } } }, at('config'));
+    const codex = await codexInstall('sandbox-for-config-codex');
+    // The home and the custom configs' folder bound back read-only (as images): the config inside is
+    // hidden again after them, so the hide bind is there wherever the fixture lies (under /tmp, whose
+    // empty tmpfs would otherwise hide it whole, or not).
+    const options = { worktree: own, codexPath: codex.linked, codexHome: at('codex-home'), iterationDir: at('iteration'), images: [at('home'), at('custom')], tmp: '/tmp' };
+    const scopeOf = (env: NodeJS.ProcessEnv): DenialScope => ({
+      session: 'job', workspace: 'app', checkout: at('checkout'), worktree: own, stateDir: at('state'), worktreeRoot: at('state', 'worktrees'), configDir: at('config'),
+      env: { HOME: at('home'), SF_CONFIG_DIR: at('config'), SF_ENV_FILE: at('none.env'), ...env }, systemRoot: at('sys'),
+    });
+    // No ~/.claude.json: nothing hides it.
+    const without = await gateSandboxFor(scopeOf({}), options);
+    assert.equal('configBind' in without, false);
+    const config = at('home', '.claude.json');
+    await writeFile(config, '{}');
+    const hidden = await gateSandboxFor(scopeOf({}), options);
+    assert.deepEqual(hidden.configBind, { source: '/dev/null', destination: config, entry: config, home: at('home') });
+    assert.ok(hidden.wrapper.some((arg, index) => arg === '--ro-bind' && hidden.wrapper[index + 1] === '/dev/null' && hidden.wrapper[index + 2] === config), JSON.stringify(hidden.wrapper));
+    // CLAUDE_CONFIG_DIR, outside the home and spaced: its .claude.json, the home still the scope's.
+    const custom = at('custom', 'claude config');
+    await mkdir(custom);
+    await writeFile(join(custom, '.claude.json'), '{}');
+    const customized = await gateSandboxFor(scopeOf({ CLAUDE_CONFIG_DIR: custom }), options);
+    assert.deepEqual(customized.configBind, { source: '/dev/null', destination: join(custom, '.claude.json'), entry: join(custom, '.claude.json'), home: at('home') });
+    // A relative CLAUDE_CONFIG_DIR (from the working folder), outside the home: its entry absolute, so
+    // its restart record names it absolute.
+    const relativeDir = relative(process.cwd(), custom);
+    assert.ok(!isAbsolute(relativeDir), relativeDir);
+    const relativeBind = (await gateSandboxFor(scopeOf({ CLAUDE_CONFIG_DIR: relativeDir }), options)).configBind;
+    assert.deepEqual(relativeBind, { source: '/dev/null', destination: join(custom, '.claude.json'), entry: join(custom, '.claude.json'), home: at('home') });
+    assert.equal(sandboxRestart('The x', relativeBind!.entry, 1, relativeBind!.home, 'config_bind').entry, join(custom, '.claude.json'));
+    // The same config bound otherwise (not the hide): none.
+    assert.equal(configBindOf(customized.wrapper.map((arg) => (arg === '/dev/null' ? '/dev/zero' : arg)), 'hide', join(custom, '.claude.json'), at('home')), undefined);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('restartOnVanished (SF-471): a vanished entry, then a failed config bind (after its wait), then a third failure: two restarts in all, the third failure ends the start; a session closed during the wait starts no more', async (t) => {
+  const logged = t.mock.method(console, 'error', () => undefined);
+  const written: SandboxRestart[] = [];
+  const log = async (restart: SandboxRestart): Promise<void> => void written.push(restart);
+  const failures = [
+    Object.assign(new Error('failed 1'), { vanished: '/h/gone 1' }),
+    Object.assign(new Error('failed 2'), { configBind: '/h/.claude.json' }),
+    Object.assign(new Error('failed 3'), { configBind: '/h/.claude.json' }),
+  ];
+  let starts = 0;
+  const prepared: number[] = [];
+  const startedAt: number[] = [];
+  await assert.rejects(restartOnVanished('The x', async () => (startedAt.push(Date.now()), Promise.reject(failures[(starts += 1) - 1])), () => (prepared.push(Date.now()), true), log, '/h'), { message: 'failed 3' });
+  assert.equal(starts, 3);
+  assert.equal(prepared.length, SANDBOX_RESTARTS);
+  assert.deepEqual(written, [sandboxRestart('The x', '/h/gone 1', 1, '/h'), sandboxRestart('The x', '/h/.claude.json', 2, '/h', 'config_bind')]);
+  assert.deepEqual(written[1], { what: 'The x', entry: '~/.claude.json', restart: 2, of: SANDBOX_RESTARTS, reason: 'config_bind' });
+  // The config bind's restart came after its wait (at least 100 ms); the vanished entry's at once.
+  assert.ok(prepared[1]! - startedAt[1]! >= 95, JSON.stringify([startedAt, prepared]));
+  // Closed during the wait: prepareRestart, asked after it, refuses; the failure stands and nothing is written.
+  let closed = false;
+  starts = 0;
+  const closing = restartOnVanished('The x', async () => {
+    starts += 1;
+    throw failures[1];
+  }, () => !closed, log, '/h');
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  closed = true;
+  await assert.rejects(closing, { message: 'failed 2' });
+  assert.equal(starts, 1);
+  assert.equal(written.length, 2);
+  logged.mock.restore();
+  assert.equal(logged.mock.callCount(), 0);
+});
+
+test('sandboxRestartLine (SF-471): config_bind names the config in bwrap\'s words, ~ under the home and absolute elsewhere; no reason or an unknown one reads as a vanished entry', () => {
+  assert.equal(sandboxRestartLine(sandboxRestart("The gate's sandbox", '/h/.claude.json', 1, '/h', 'config_bind')), `The gate's sandbox did not start: bwrap could not find the bind mount for "~/.claude.json" in its mount table. Starting again (restart 1 of ${SANDBOX_RESTARTS}).`);
+  assert.equal(sandboxRestartLine(sandboxRestart('The x', '/c d/.claude.json', 2, '/h', 'config_bind')), `The x did not start: bwrap could not find the bind mount for "/c d/.claude.json" in its mount table. Starting again (restart 2 of ${SANDBOX_RESTARTS}).`);
+  assert.equal('reason' in sandboxRestart('The x', '/h/gone', 1, '/h'), false);
+  const unknown = { ...sandboxRestart('The x', '/h/gone', 1, '/h'), reason: 'other' } as unknown as SandboxRestart;
+  assert.equal(sandboxRestartLine(unknown), sandboxRestartLine(sandboxRestart('The x', '/h/gone', 1, '/h')));
 });
 
 test('the Task checks\' parent: made 0700, a wider mode narrowed, a link or a file refused with task_check_dir_unsafe', async () => {

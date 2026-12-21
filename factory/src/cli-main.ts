@@ -1616,6 +1616,9 @@ async function main(argv: string[]): Promise<void> {
     await status(rest);
     return;
   }
+  if (command === 'wait') {
+    return void (process.exitCode = await (await import('./wait-command.js')).waitCommand(rest));
+  }
   if (command === 'watch') {
     await watch(rest);
     return;

@@ -12,7 +12,7 @@ import { FactoryError } from './errors.js';
 
 export const STATE_VERSION_FILE = 'state-version';
 // The format this release reads and writes.
-export const STATE_VERSION = 20;
+export const STATE_VERSION = 21;
 
 // One step of the format: the state written at version from becomes the state of version from + 1.
 export interface Migration {
@@ -108,6 +108,10 @@ export const MIGRATIONS: readonly Migration[] = [
   // and an interrupted event of those steps, which an older factory's strict schemas refuse. A job without them
   // parked no MR preparation, so nothing is rewritten.
   { from: 19, run: async () => undefined },
+  // 20 → 21: a checkpoint attempt may hold admitted_turn (a fused run's Implementer turn stamped at
+  // its dequeue), which an older factory's strict schema refuses. An attempt without it has no turn
+  // stamped, its admitted_at read as before, so nothing is rewritten.
+  { from: 20, run: async () => undefined },
 ];
 
 export interface StateVersionOptions {

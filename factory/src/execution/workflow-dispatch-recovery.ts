@@ -41,6 +41,7 @@ import type { WorkflowCheckpointV1 } from '../workflow-checkpoint-schema.js';
 import { pinClassic, pinDelivery } from './workflow-pin.js';
 import { BudgetRefusal, budgetOf } from '../workflow-checkpoint-budget.js';
 import { budgetStopNow, publishBudgetNotes, publishBudgetStop, publishBudgetWarning, refuseOverBudget, replayBudgetNotes } from './workflow-budget.js';
+import { settleActive } from './workflow-sessions.js';
 import { evaluateCommand, evaluateSequential, type CommandKind, isCommandEdge, type WorkflowDecision } from '../workflow-evaluator.js';
 import { contextOf, recoverWorkflow, sessionUsable } from '../workflow-recovery.js';
 import { baselineRecovery, comparisonAccept, OPTED_RETRY_REFUSAL, optedRetryAt, recoveredE2eStop, replaceUnfinished, STANDALONE_RETRY_REFUSAL, workflowRetryOf } from './e2e-baseline.js';
@@ -350,15 +351,15 @@ export class WorkflowRecovery implements WorkflowSide {
       // the session the turn ran in, job.session_id), else fresh.
       const recorded = IMPLEMENTER_SESSIONS.map((id) => outcome.checkpoint.sessions.claude?.[id]).filter((saved) => saved !== undefined).sort((a, b) => a.attempt.localeCompare(b.attempt)).at(-1);
       const session = usable(current, recorded === undefined ? current.session_id : recorded.reference) ? 'resume' : 'fresh';
-      await this.#adapters.resend(current, async () => {
-        const interrupted = await recovery.store.interruptAttempt(outcome.attempt, {});
+      await this.#adapters.resend(current, async () => { // the cut-off turn's sessions settled first, each once (its lost record: unknown, keyed by its id)
+        const interrupted = await settleActive(this.#store.jobs, current, recovery.store, workflow).then(() => recovery.store.interruptAttempt(outcome.attempt, {}));
         await recovery.store.beginAttempt(positionOf(interrupted), new Date(now).toISOString(), usageKeysOf(workflow, outcome.stepId));
       }, session);
     } else if (outcome.kind === 'running' && current.state === 'preparing_mr' && join !== undefined && this.#adapters.replayPreparation !== undefined) {
       // MR preparation's runner ended during a check or a frozen join's MR text turn: each child not completed is replaced (no failure,
       // no counter), and the preparation goes on from its first step not settled; a capture older than the preparation runs afresh,
-      // as does a replaced e2e child that opts into the E2E comparison (replaceUnfinished).
-      const fresh = await replaceUnfinished(this.#ports, current, recovery.store, workflow, outcome.checkpoint, outcome.attempt, new Date(now).toISOString());
+      // as does a replaced e2e child that opts into the E2E comparison (replaceUnfinished). The children's sessions are settled first, each once.
+      const fresh = await settleActive(this.#store.jobs, current, recovery.store, workflow).then(() => replaceUnfinished(this.#ports, current, recovery.store, workflow, outcome.checkpoint, outcome.attempt, new Date(now).toISOString()));
       await this.#adapters.replayPreparation(current, outcome.checkpoint.attempts[outcome.attempt]!.startedAt, fresh);
     } else if (outcome.kind === 'running' && current.state === 'preparing_mr' && join === undefined && stepHandler(workflow, outcome.stepId) === 'e2e' && this.#adapters.replayPreparation !== undefined) {
       // A standalone e2e step whose runner ended during its run: its attempt replaced (no failure, no counter) and run afresh.
@@ -428,9 +429,8 @@ export class WorkflowRecovery implements WorkflowSide {
       checkpoint = await decide(store, 'entry:start', entry);
       if (entry.kind === 'advance' && entry.to !== null) {
         const begun = (await store.beginAttempt(positionOf(checkpoint), new Date(at).toISOString(), usageKeysOf(workflow, entry.to))).position.attempt!;
-        // Its first turn's launch admitted (admitted_at), as a stock launch's: a turn that ran but left
-        // no record is then a missing session of unknown cost (src/execution/workflow-sessions.ts).
-        await store.amend((next) => (next.attempts[begun]!.admitted_at = new Date(at).toISOString(), true));
+        // Unfused, its first turn's launch admitted (admitted_at: no record, unknown cost); fused, its dequeue stamps it (stampImplementerTurn).
+        await (recovery.snapshot.payload.budget_fuse !== undefined ? undefined : store.amend((next) => (next.attempts[begun]!.admitted_at = new Date(at).toISOString(), true)));
       }
     });
   }

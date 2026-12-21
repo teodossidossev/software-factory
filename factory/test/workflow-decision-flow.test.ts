@@ -58,8 +58,9 @@ import { admittedOrStopped, publishRefusedRound, refuseOverBudget, settleDetache
 import { admitStockLaunch, admittedLaunch, launchOrStop } from '../src/execution/workflow-stock-launch.js';
 import { continueCommandChecks } from '../src/execution/workflow-command-adapters.js';
 import { roundReviewers } from '../src/execution/workflow-dispatch-hooks.js';
-import { attemptSessions } from '../src/execution/workflow-sessions.js';
-import { chainAdmission } from '../src/execution/implementer-adapter.js';
+import { attemptSessions, pendingOf, settleSessions } from '../src/execution/workflow-sessions.js';
+import { attemptStart } from '../src/goals-records.js';
+import { chainAdmission, stampImplementerTurn } from '../src/execution/implementer-adapter.js';
 import { budgetEventId } from '../src/workflow-budget.js';
 import type { RoundDeps } from '../src/execution/review-round.js';
 import type { DeltaReads } from '../src/review-delta.js';
@@ -2562,6 +2563,158 @@ test('budget fuse: the Implementer adapter\'s chain admission, for a continuatio
   const done = await stockWorld('implement');
   assert.equal(await chainAdmission(done.ports as never, done.job, { kind: 'done' }), undefined);
   assert.equal(await chainAdmission(done.ports as never, { ...done.job, engine: 'classic' } as Job, { kind: 'turn_limit', continued: true }), undefined);
+});
+
+// A frozen fuse: Claude warns at 2 USD and stops at 3; Codex has none.
+const STAMP_FUSE: FrozenBudgetFuse = {
+  window_start: '2026-09-13T09:00:00.000Z', window_end: STARTED, coverage: { unpointed_runs: 0, undated_landings: 0, truncated: 0, unreadable: 0, events_skipped: 0, scan_incomplete: false },
+  providers: { claude: { median: 1, warning: 2, stop: 3, reason: null, measured: 5 }, codex: { median: null, warning: null, stop: null, reason: 'insufficient_samples', measured: 1 } },
+};
+// A turn taken from the queue at at, as the session tells it (its id of that time).
+const startedTurn = (at: string): { attempt: string; startedAt: string; continued: number; stalls: number } => ({ attempt: attemptId(at), startedAt: at, continued: 0, stalls: 0 });
+
+test('budget fuse: a fused run\'s MR text turn is stamped by its id on the join\'s current mr_text child at its dequeue; the same turn again changes nothing; running it is no unknown; ended without its record, one unknown keyed by its id, which another id of the same time does not satisfy, settled once', async () => {
+  const bindings = {
+    executors: { claude: { kind: 'agent', handler: 'claude' } },
+    actions: { text: { executor: 'claude', handler: 'mr_text' }, review: { executor: 'claude', handler: 'claude_review' } }, decisions: BINDINGS,
+  };
+  const children = [{ id: 'text', executor: 'claude', action: 'text' }, { id: 'review', executor: 'claude', action: 'review' }];
+  const current = await world(BINDINGS, { limits: { iterations: null, cost_usd: null, codex_tokens: null, calibrated_budget: true }, bindings, flow: { id: 'root', kind: 'sequential', children: [{ id: 'a', kind: 'parallel', join: 'all_pass', children }] } }, STAMP_FUSE);
+  const path = join(current.dir, 'workflow.checkpoint.json');
+  await asRunner(current.dir, async () => {
+    const store = await checkpointStore(current.ports, current.job);
+    const group = (await store.beginAttempt(positionOf((await store.load())!), STARTED, [])).position.attempt!;
+    const joined = await store.beginJoin({ groupId: 'a', groupAttempt: group, childIds: ['text', 'review'] }, STARTED, () => ['claude']);
+    const { text: child, review } = joined.joins![group]!.childAttempts;
+    const at = later(1000);
+    const turn = startedTurn(at);
+    await stampImplementerTurn(current.ports as never, current.job, 'mr_text', turn);
+    const stamped = (await store.load())!;
+    assert.deepEqual([stamped.attempts[child!]!.admitted_turn, stamped.attempts[child!]!.admitted_at], [turn.attempt, at]);
+    assert.deepEqual([stamped.attempts[review!]!.admitted_turn, stamped.attempts[review!]!.admitted_at], [undefined, undefined]);
+    // The same turn again (a replay of its dequeue): the checkpoint byte for byte as it was.
+    const bytes = await readFile(path, 'utf8');
+    await stampImplementerTurn(current.ports as never, current.job, 'mr_text', turn);
+    assert.equal(await readFile(path, 'utf8'), bytes);
+    // Running, no record yet: no session, no unknown.
+    assert.deepEqual(await attemptSessions(current.core.jobs, current.job, 'mr_text', stamped.attempts[child!]!), []);
+    // Another session's record of the same time (another id) ended: the stamped turn's record is still missing.
+    const other = await sessionRecord(current, 'mr_text', at, 0.4);
+    assert.notEqual(other, turn.attempt);
+    assert.equal(attemptStart(other), attemptStart(turn.attempt));
+    const ended = (await attemptSessions(current.core.jobs, current.job, 'mr_text', stamped.attempts[child!]!, true))!;
+    assert.deepEqual(ended.map((session) => [session.id, session.readings]), [[other, { claude: 0.4 }], [turn.attempt, { claude: null }]]);
+    // Settled twice: the same totals and settled sessions.
+    const workflow = (await store.snapshot())!.payload.workflow;
+    for (const round of [1, 2]) {
+      await stepUsage(current.core.jobs, current.job, store, workflow, child!, 'result');
+      const after = (await store.load())!;
+      assert.deepEqual([usd(after.usage.claude_usd.total), after.usage.claude_usd.complete, after.attempts[child!]!.settled_sessions], [0.4, false, [other, turn.attempt]], `round ${round}`);
+    }
+  });
+});
+
+test('budget fuse: a runner cut during a join\'s MR text turn: the recovery settles the MR text child\'s sessions before it replaces the child (its measured one kept, the cut-off stamped turn without its record unknown, keyed by its id, once)', async () => {
+  const bindings = {
+    executors: { claude: { kind: 'agent', handler: 'claude' } },
+    actions: { text: { executor: 'claude', handler: 'mr_text' }, review: { executor: 'claude', handler: 'claude_review' } }, decisions: BINDINGS,
+  };
+  const children = [{ id: 'text', executor: 'claude', action: 'text' }, { id: 'review', executor: 'claude', action: 'review' }];
+  // A fuse frozen without a usable cohort (no cap): the recovery reaches the join's replacement, no budget stop before it.
+  const uncapped: FrozenBudgetFuse = { ...STAMP_FUSE, providers: { ...STAMP_FUSE.providers, claude: { median: null, warning: null, stop: null, reason: 'insufficient_samples', measured: 1 } } };
+  const current = await world(BINDINGS, { limits: { iterations: null, cost_usd: null, codex_tokens: null, calibrated_budget: true }, bindings, flow: { id: 'root', kind: 'sequential', children: [{ id: 'a', kind: 'parallel', join: 'all_pass', children }] } }, uncapped);
+  const job: Job = { ...current.job, state: 'preparing_mr' };
+  await current.core.jobs.write(job);
+  const turn = startedTurn(later(2000));
+  const child = await asRunner(current.dir, async () => {
+    const store = await checkpointStore(current.ports, job);
+    await store.amend((next) => (Object.assign(next.usage.claude_usd, { total: 0.7, complete: true }), true));
+    const group = (await store.beginAttempt(positionOf((await store.load())!), STARTED, [])).position.attempt!;
+    const joined = await store.beginJoin({ groupId: 'a', groupAttempt: group, childIds: ['text', 'review'] }, STARTED, () => ['claude']);
+    await stampImplementerTurn(current.ports as never, job, 'mr_text', turn);
+    return joined.joins![group]!.childAttempts.text!;
+  });
+  // An earlier MR text session of the child, its record published late (after the stamp): measured, not settled yet.
+  const earlier = await sessionRecord(current, 'mr_text', later(1000), 0.3);
+  const replayed: string[] = [];
+  const side = new WorkflowRecovery(current.ports, () => ({ workspace: 'app', ticket: 'T-1' }), async () => undefined, () => undefined, {
+    replayPreparation: async () => void replayed.push('preparation'),
+  } as unknown as ConstructorParameters<typeof WorkflowRecovery>[4]);
+  await asRunner(current.dir, () => side.recover());
+  assert.deepEqual(replayed, ['preparation']);
+  const after = (await asRunner(current.dir, async () => (await checkpointStore(current.ports, job)).load()))!;
+  assert.deepEqual([after.attempts[child]!.disposition, after.attempts[child]!.settled_sessions], ['interrupted', [earlier, turn.attempt]]);
+  assert.deepEqual([usd(after.usage.claude_usd.total), after.usage.claude_usd.complete], [1, false]);
+});
+
+test('budget fuse: a fused Implementer turn\'s stamp settles the attempt\'s earlier stamped turn (missing record: unknown, keyed by its id) before it replaces it; an unfused Fix is left unstamped; a fused entry attempt is begun without admitted_at', async () => {
+  const fixHandler = (fuse?: FrozenBudgetFuse): Promise<World> => world(BINDINGS, {
+    limits: { iterations: null, cost_usd: null, codex_tokens: null, ...(fuse === undefined ? {} : { calibrated_budget: true }) },
+    bindings: { executors: { claude: { kind: 'agent', handler: 'claude' } }, actions: { think: { executor: 'claude', handler: 'fix' } }, decisions: BINDINGS },
+  }, fuse);
+  const fused = await fixHandler(STAMP_FUSE);
+  await asRunner(fused.dir, async () => {
+    const { store, attempt } = await begunAt(fused, 0.5);
+    const first = startedTurn(later(1000));
+    await stampImplementerTurn(fused.ports as never, fused.job, 'implementation', first);
+    const second = startedTurn(later(2000));
+    await stampImplementerTurn(fused.ports as never, fused.job, 'rebase', second);
+    const after = (await store.load())!;
+    const record = after.attempts[attempt]!;
+    assert.deepEqual([record.admitted_turn, record.admitted_at, record.settled_sessions], [second.attempt, second.startedAt, [first.attempt]]);
+    assert.deepEqual([usd(after.usage.claude_usd.total), after.usage.claude_usd.complete], [0.5, false]);
+  });
+  const unfused = await fixHandler();
+  await asRunner(unfused.dir, async () => {
+    const { store, attempt } = await begunAt(unfused, 0);
+    const bytes = await readFile(join(unfused.dir, 'workflow.checkpoint.json'), 'utf8');
+    await stampImplementerTurn(unfused.ports as never, unfused.job, 'implementation', startedTurn(later(1000)));
+    assert.equal(await readFile(join(unfused.dir, 'workflow.checkpoint.json'), 'utf8'), bytes);
+    assert.deepEqual([(await store.load())!.attempts[attempt]!.admitted_turn, (await store.load())!.attempts[attempt]!.admitted_at], [undefined, undefined]);
+  });
+  // A fused claim's first turn: its entry attempt begun, its stamp left to the turn's dequeue.
+  const entry = await world(BINDINGS, {
+    limits: { iterations: null, cost_usd: null, codex_tokens: null, calibrated_budget: true },
+    bindings: { executors: { claude: { kind: 'agent', handler: 'claude' } }, actions: { think: { executor: 'claude', handler: 'implement' } }, decisions: BINDINGS },
+  }, STAMP_FUSE);
+  await rm(join(entry.dir, 'workflow.checkpoint.json'));
+  const job: Job = { ...entry.job, state: 'working', iteration: 0 };
+  await entry.core.jobs.write(job);
+  const side = new WorkflowRecovery(entry.ports, () => ({ workspace: 'app', ticket: 'T-1' }), async () => undefined);
+  await asRunner(entry.dir, () => side.firstTurn(job));
+  const begun = (await asRunner(entry.dir, async () => (await checkpointStore(entry.ports, job)).load()))!;
+  assert.equal(begun.attempts[begun.position.attempt!]!.admitted_at, undefined);
+});
+
+test('budget fuse: a stamped turn without its record is pending unknown cost once the job runs no turn (parked, paused), never while it may still run; a job folder that cannot be listed gives that unknown keyed by the turn\'s id, settled once', async () => {
+  const current = await world(BINDINGS, {
+    limits: { iterations: null, cost_usd: null, codex_tokens: null, calibrated_budget: true },
+    bindings: { executors: { claude: { kind: 'agent', handler: 'claude' } }, actions: { think: { executor: 'claude', handler: 'implement' } }, decisions: BINDINGS },
+  }, STAMP_FUSE);
+  const turn = startedTurn(later(1000));
+  const { attempt, checkpoint } = await asRunner(current.dir, async () => {
+    const begun = await begunAt(current, 0.5);
+    await stampImplementerTurn(current.ports as never, current.job, 'implementation', turn);
+    return { attempt: begun.attempt, checkpoint: (await begun.store.load())! };
+  });
+  const workflow = (await readWorkflowSnapshot(current.dir))!.workflow;
+  for (const state of ['starting', 'working', 'preparing_mr', 'waiting_limit', 'paused'] as const) {
+    const ran = !['starting', 'working', 'preparing_mr'].includes(state);
+    assert.deepEqual(await pendingOf(current.core.jobs, { ...current.job, state }, checkpoint, workflow), ran ? [{ claude: null }] : [], state);
+  }
+  // A job folder that cannot be listed (here: a file in its place), the stamped turn ended: its unknown keyed by its id.
+  const notFolder = join(current.root, 'not-a-folder');
+  await writeFile(notFolder, '');
+  const jobs = { dir: () => notFolder, iterationDir: () => notFolder };
+  const record = checkpoint.attempts[attempt]!;
+  const sessions = (await attemptSessions(jobs, current.job, 'implement', record, true))!;
+  assert.deepEqual(sessions, [{ id: turn.attempt, readings: { claude: null } }]);
+  // Running: the folder hides what ran, an unknown of no id as before.
+  assert.deepEqual(await attemptSessions(jobs, current.job, 'implement', record), [{ readings: { claude: null } }]);
+  const next = structuredClone(checkpoint);
+  assert.equal(settleSessions(next, next.attempts[attempt]!, sessions), true);
+  assert.equal(settleSessions(next, next.attempts[attempt]!, (await attemptSessions(jobs, current.job, 'implement', next.attempts[attempt]!, true))!), false);
+  assert.deepEqual([next.attempts[attempt]!.settled_sessions, usd(next.usage.claude_usd.total), next.usage.claude_usd.complete], [[turn.attempt], 0.5, false]);
 });
 
 test('budget fuse: an Implementer turn\'s attempt is charged its own turns, never an MR text turn of the same session, nor meta.json\'s session difference', async () => {

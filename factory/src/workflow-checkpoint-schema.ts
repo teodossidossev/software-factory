@@ -81,6 +81,9 @@ export interface AttemptRecord {
   accept?: AcceptRecord;
   // When a stock launch of the attempt passed the final budget admission (src/execution/workflow-stock-launch.ts).
   admitted_at?: string;
+  // A fused run's Implementer turn stamped at its dequeue (src/execution/implementer-adapter.ts's
+  // stampImplementerTurn): its id; admitted_at then holds the turn's start.
+  admitted_turn?: string;
   // The sessions of the attempt already charged to the totals, by their records' ids (src/execution/workflow-sessions.ts).
   settled_sessions?: string[];
   // A failed e2e attempt's comparison with the job's frozen delivery target (src/workflow-e2e-baseline.ts).
@@ -271,7 +274,7 @@ const attemptRecord = z.strictObject({
   stepId: id, startedAt: time, usageKeys: z.array(provider), disposition: z.enum(['active', 'interrupted', 'completed']), artifacts: z.array(z.string()),
   adapterAttempt: attemptId.optional(), resultRef: resultRefSchema.optional(), sourceRef: commandSource.optional(),
   accept: z.strictObject({ at: time, code: id, targetAttempt: attemptId }).optional(),
-  admitted_at: time.optional(), settled_sessions: z.array(attemptId).optional(),
+  admitted_at: time.optional(), admitted_turn: attemptId.optional(), settled_sessions: z.array(attemptId).optional(),
   e2eBaseline: z.strictObject({ disposition: z.enum(BASELINE_DISPOSITIONS), target_commit: z.string().regex(COMMIT), path: z.string().min(1).nullable(), sha256: sha256.nullable() }).optional(),
 });
 const joinRecord = z.strictObject({

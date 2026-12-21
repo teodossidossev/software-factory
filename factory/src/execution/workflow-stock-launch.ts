@@ -11,7 +11,9 @@
 // its continuation) are settled first in that change, each once (src/execution/workflow-sessions.ts's
 // settleSessions: known readings added, an unknown one leaving its total incomplete), so a first
 // warning they cross is committed with it and published by the store's warning publisher. The
-// attempts are then marked admitted (admitted_at) when the totals are under the caps. When they are
+// attempts are then marked admitted (admitted_at) when the totals are under the caps; a fused run's
+// Implementer attempt (implement, fix, mr_text) has its stamp cleared instead, the turn's dequeue
+// stamping it again (src/execution/implementer-adapter.ts's stampImplementerTurn). When they are
 // not, the launch is refused before anything starts: each attempt is interrupted in the same change
 // with a zero reading of each provider beyond its settled sessions (src/workflow-checkpoint-budget.ts's
 // settleRefused), and a BudgetRefusal is thrown, keyed by the first of them. The caller publishes it
@@ -33,6 +35,9 @@ import { type EngineSelector, jobEngine, runEngine } from './workflow-dispatch.j
 import { publishBudgetStop, publishBudgetWarning } from './workflow-budget.js';
 import { attemptSessions, type Session, settleSessions } from './workflow-sessions.js';
 import type { WorkflowPorts } from './workflow-dispatch-recovery.js';
+
+// The workflow handlers whose steps run the Implementer's turns (a turn's chain is admitted as theirs).
+export const TURN_HANDLERS = ['implement', 'fix', 'mr_text'] as const;
 
 // What the admission reads: the job store, and the engine selector (production's: jobEngine).
 export interface StockLaunchPorts {
@@ -64,6 +69,8 @@ export async function admitStockLaunch(ports: StockLaunchPorts, job: Job, handle
   const { workflow } = snapshot.payload;
   const caps = budgetOf(snapshot);
   const at = now();
+  // A fused run's Implementer turn is stamped at its own dequeue (implementer-adapter.ts's stampImplementerTurn), not here.
+  const turnStamped = (stepId: string): boolean => snapshot.payload.budget_fuse !== undefined && (TURN_HANDLERS as readonly string[]).includes(stepHandler(workflow, stepId) ?? '');
   const launchingOf = (checkpoint: WorkflowCheckpointV1): string[] =>
     [...activeAttempts(checkpoint)].filter((id) => checkpoint.attempts[id]?.disposition === 'active' && handlers.includes(stepHandler(workflow, checkpoint.attempts[id].stepId) ?? ''));
   // Each launching attempt's earlier sessions, read before the change from records only they wrote.
@@ -81,7 +88,10 @@ export async function admitStockLaunch(ports: StockLaunchPorts, job: Job, handle
     const stop = dispatchBudgetStop(workflow, next.usage, caps);
     refused = stop === undefined ? undefined : { stop, attempts: launching };
     for (const id of launching) {
-      if (stop === undefined) {
+      if (stop === undefined && turnStamped(next.attempts[id]!.stepId)) {
+        delete next.attempts[id]!.admitted_at;
+        delete next.attempts[id]!.admitted_turn;
+      } else if (stop === undefined) {
         next.attempts[id]!.admitted_at = at;
       } else {
         settleRefused(next, next.attempts[id]!);

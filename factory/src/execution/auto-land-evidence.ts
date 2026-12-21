@@ -1,8 +1,9 @@
 // What the automatic landing (auto-land.ts) proves of a job's iteration beyond its review: that
 // the prepared commit lands the change that was reviewed (changeProof), and that each configured
-// command passed on the reviewed tree, or, by a classic record, on the prepared commit's tree
-// (commandProof). Both read only; both answer why the proof is missing (changeProof: or, when it
-// holds, the prepared tree). Anything not proved stays with the user.
+// command passed on the reviewed tree, or on the prepared commit's tree (commandProof: a classic
+// record, or a workflow pass with its evidence). Both read only; both answer why the proof is
+// missing (changeProof: or, when it holds, the prepared tree). Anything not proved stays with the
+// user.
 import { createHash, type Hash } from 'node:crypto';
 import { runGit, runGitToHash } from '../git.js';
 import type { IterationMeta, Job, JobStore } from '../jobs.js';
@@ -158,11 +159,17 @@ function classicGap(record: unknown, check: Check, eligible: readonly string[], 
 }
 
 // The unified results' proof (readCommandCheck as a bypass, checkCommandEvidence): a pass proved on
-// the tree with the command (fresh, or a reuse proved on the same tree and command) or the user's
-// recorded Accept of a failure, each citing a readable evidence file; which of the two it is, and
-// the end of the run the evidence is of (the original pass's on a reuse; null when its proof keeps none).
-async function resultsGap(jobs: JobStore, job: Job, check: Check, tree: string, command: string): Promise<Proved> {
-  const read = await readCommandCheck(jobs, job, check, tree, command, 'bypass');
+// the reviewed tree or on preparedTree (the prepared commit's, a run on the merge) with the command
+// (fresh, or a reuse proved on the same tree and command), or the user's recorded Accept of a
+// failure on the reviewed tree only, each citing a readable evidence file; which of the two it is,
+// and the end of the run the evidence is of (the original pass's on a reuse; null when its proof
+// keeps none). A gap names the reviewed tree's reason.
+async function resultsGap(jobs: JobStore, job: Job, check: Check, tree: string, command: string, preparedTree: string): Promise<Proved> {
+  let read = await readCommandCheck(jobs, job, check, tree, command, 'bypass');
+  if (!['fresh_pass', 'reused_pass', 'accepted_failure'].includes(read.disposition) && preparedTree !== tree) {
+    const prepared = await readCommandCheck(jobs, job, check, preparedTree, command, 'bypass');
+    read = ['fresh_pass', 'reused_pass'].includes(prepared.disposition) ? prepared : read;
+  }
   if (!['fresh_pass', 'reused_pass', 'accepted_failure'].includes(read.disposition)) {
     return { gap: `the ${label(check)} has no proved pass (${read.reason ?? read.disposition})` };
   }
@@ -183,8 +190,9 @@ export type Proved = { gap: string } | { accepted: boolean; ended_at: string | n
 // classic): on classic, the iteration's classic record proves it on the reviewed tree or on
 // preparedTree, the tree of the commit to land once changeProof proved it carries the reviewed
 // change (classicGap: its embedded output is the evidence), else the unified results do on the
-// reviewed tree (an Accept, a proved reuse); on the workflow engine, the unified results alone, on
-// the reviewed tree, with a readable evidence file.
+// reviewed tree (an Accept, a proved reuse); on the workflow engine, the unified results alone, a
+// pass on the reviewed tree or on preparedTree, an Accept on the reviewed tree, with a readable
+// evidence file.
 export async function commandProof(jobs: JobStore, job: Job, check: Check, tree: string, command: string, preparedTree: string): Promise<string | undefined> {
   const proved = await commandProved(jobs, job, check, tree, command, preparedTree);
   return 'gap' in proved ? proved.gap : undefined;
@@ -196,7 +204,7 @@ export async function commandProof(jobs: JobStore, job: Job, check: Check, tree:
 // it (the classic record's own run, the unified result's, on a reuse the original pass's); else the gap.
 export async function commandProved(jobs: JobStore, job: Job, check: Check, tree: string, command: string, preparedTree: string): Promise<Proved> {
   if (runEngine(jobEngine, job) !== 'classic') {
-    return resultsGap(jobs, job, check, tree, command);
+    return resultsGap(jobs, job, check, tree, command, preparedTree);
   }
   const record: unknown = await jobs.readTests(job.workspace, job.ticket, job.iteration, check).catch(() => null);
   const gap = classicGap(record, check, [tree, preparedTree], command);
@@ -204,6 +212,6 @@ export async function commandProved(jobs: JobStore, job: Job, check: Check, tree
     // classicGap passed it: a record of a run of its own that passed.
     return { accepted: false, ended_at: (record as TestsRecord).ended_at };
   }
-  const results = await resultsGap(jobs, job, check, tree, command);
+  const results = await resultsGap(jobs, job, check, tree, command, tree); // the reviewed tree only: classicGap covered preparedTree
   return 'gap' in results ? { gap: `the ${label(check)} has no proved pass (${gap})` } : results;
 }

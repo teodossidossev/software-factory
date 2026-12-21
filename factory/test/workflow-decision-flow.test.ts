@@ -10,6 +10,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { existsSync, writeFileSync } from 'node:fs';
 import { mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -98,6 +99,7 @@ import { writeTask } from '../src/task-file.js';
 import { jobEngine } from '../src/execution/workflow-dispatch.js';
 import { readEngineSettings, setWorkspaceEngine, WORKSPACE_ENGINES_DIR } from '../src/workspace-engine.js';
 import { call, FAKE, git, newEnv, newRepo, processEnv, putTask, reviewScript, runCli, script, serve, stop, task, waitFor } from './support/harness.js';
+import { exists, until } from './support/pause.js';
 
 const roots: string[] = [];
 after(() => Promise.all(roots.map((root) => rm(root, { recursive: true, force: true }))));
@@ -1795,30 +1797,45 @@ test('Retry at the quality floor\'s stop with the tests\' evidence missing runs 
   }
 });
 
-// SF-449-1: a workflow job in a workspace with test_merged whose target moved after its base, before
-// its tests: they pass on the merge with the target, and the quality floor stops before the commit
-// (tests: no_reusable_pass). The Implementer's first turn waits until origin's main moved.
-async function floorOnMerge(name: string): Promise<{ env: Awaited<ReturnType<typeof newEnv>>; served: Awaited<ReturnType<typeof serve>>; jobDir: string; stopped: Record<string, any>; target: string }> {
+// origin's main moved by one commit adding file, from a clone of its own (made once, pulled after):
+// the new target commit.
+function moveMain(repo: string, file: string): string {
+  const bare = git(repo, 'remote', 'get-url', 'origin').trim();
+  const pusher = `${bare}-pusher`;
+  if (existsSync(pusher)) {
+    git(pusher, 'pull', '-q', '--ff-only');
+  } else {
+    execFileSync('git', ['clone', '-q', bare, pusher]);
+  }
+  writeFileSync(join(pusher, file), `${file}\n`);
+  git(pusher, 'add', file);
+  git(pusher, 'commit', '-q', '-m', `chore: ${file}`);
+  git(pusher, 'push', '-q', 'origin', 'main');
+  return git(pusher, 'rev-parse', 'HEAD').trim();
+}
+
+// SF-449: a workflow job in a workspace with test_merged whose target moved after its base, before
+// its tests: they pass on the merge into that target. The Implementer's first turn waits until
+// origin's main moved; its MR text turn waits, once started, for seed (the tests' record rewritten
+// before the quality floor reads it), then the job is awaited at state.
+async function floorOnMerge(name: string, state: string, seed?: (jobs: JobStore, base: string) => Promise<void>): Promise<{ env: Awaited<ReturnType<typeof newEnv>>; served: Awaited<ReturnType<typeof serve>>; jobDir: string; stopped: Record<string, any>; target: string }> {
   const env = await newEnv(name, { SF_REVIEW: 'on', SF_TEST_ENGINE: 'workflow' });
   const repo = await newRepo(env, `${name}-repo`, true);
   await saveRegistry({ workspaces: { app: { read_checkout: repo, test_command: 'printf \'ok 1\\n\'', test_merged: true } } }, env.config);
   await putTask(env, repo, 'T-1', 'Change README');
-  await script(env, [{ waitFile: 'moved', write: { 'README.md': 'hello world\n' }, text: 'iteration 1' }, { write: { '.software-factory/T-1.mr.md': FLOOR_MR_TEXT }, text: 'prepared' }]);
+  await script(env, [{ waitFile: 'moved', write: { 'README.md': 'hello world\n' }, text: 'iteration 1' }, { startFile: 'mr-started', waitFile: 'mr-release', write: { '.software-factory/T-1.mr.md': FLOOR_MR_TEXT }, text: 'prepared' }]);
   await reviewScript(env, [{ output: { verdict: 'clean', summary: 'Right.', items: [], accepted_sensitive: [] } }]);
   const served = await serve(env);
   try {
     await call(served, 'start', { workspace: 'app', ticket: 'T-1' });
-    // origin's main moves after the job's base, from a clone of its own.
-    const bare = git(repo, 'remote', 'get-url', 'origin').trim();
-    const pusher = `${bare}-pusher`;
-    execFileSync('git', ['clone', '-q', bare, pusher]);
-    await writeFile(join(pusher, 'MOVED.md'), 'moved\n');
-    git(pusher, 'add', 'MOVED.md');
-    git(pusher, 'commit', '-q', '-m', 'chore: MOVED.md');
-    git(pusher, 'push', '-q', 'origin', 'main');
+    const target = moveMain(repo, 'MOVED.md');
     await writeFile(join(env.home, 'moved'), '');
-    const stopped = await waitFor(served, 'T-1', 'needs_human', 1);
-    return { env, served, jobDir: join(env.state, 'jobs', 'app', 'T-1'), stopped, target: git(pusher, 'rev-parse', 'HEAD').trim() };
+    await until('the MR text turn to start', () => exists(join(env.home, 'mr-started')), 60_000);
+    const jobs = new JobStore(env.state);
+    await seed?.(jobs, (await jobs.read('app', 'T-1'))!.base_commit!);
+    await writeFile(join(env.home, 'mr-release'), '');
+    const stopped = await waitFor(served, 'T-1', state, 1);
+    return { env, served, jobDir: join(env.state, 'jobs', 'app', 'T-1'), stopped, target };
   } catch (error) {
     await stop(served);
     throw error;
@@ -1829,13 +1846,45 @@ async function floorOnMerge(name: string): Promise<{ env: Awaited<ReturnType<typ
 const eventsOf = async (jobDir: string, type: string): Promise<Array<Record<string, unknown>>> =>
   (await readFile(join(jobDir, 'events.jsonl'), 'utf8')).trim().split('\n').map((line) => JSON.parse(line) as Record<string, unknown>).filter((event) => event.type === type);
 
-test('Retry at the quality floor\'s stop with the tests passed only on the merge with the target runs them again on the job\'s worktree through MR preparation\'s stock Retry edge: no new merge, its proof names the commit_tree, the floor passes and the commit follows', async () => {
-  const { env, served, jobDir, stopped, target } = await floorOnMerge('workflow-floor-merge');
+// The codes of the job's stops, in order (its state changes into needs_human).
+const stopsOf = async (jobDir: string): Promise<string[]> => (await readFile(join(jobDir, 'events.jsonl'), 'utf8')).trim().split('\n')
+  .map((line) => (JSON.parse(line) as { state?: { to: string; error?: { code: string } } }).state).flatMap((state) => (state?.to === 'needs_human' ? [state.error?.code ?? ''] : []));
+
+test('test_merged: tests that pass on the merge into the pinned target meet the quality floor: one run, no floor stop, ready with its proof on the merge\'s tree', async () => {
+  const { env, served, jobDir, target } = await floorOnMerge('workflow-floor-merged-ready', 'ready_for_human_review');
+  try {
+    const jobs = new JobStore(env.state);
+    const record = (await jobs.readTests('app', 'T-1', 1))!;
+    const job = (await jobs.read('app', 'T-1'))!;
+    // The job's base is the target once ready; the run merged from the base the iteration was built on.
+    const meta = await jobs.readMeta('app', 'T-1', 1);
+    assert.deepEqual([record.outcome, record.merged_into?.commit, record.merged_into?.base, job.target_commit], ['passed', target, meta.base_commit, target]);
+    assert.notEqual(record.tree, meta.commit_tree, 'the merge\'s tree');
+    assert.deepEqual([(await eventsOf(jobDir, 'tests_started')).length, (await eventsOf(jobDir, 'tests_merge')).length], [1, 1]);
+    const attempt = (record.workflow_result as { attempt: string }).attempt;
+    assert.equal((await readCommandAttempt(jobs, job, 'tests', 1, attempt))?.command_proof?.tree, record.tree);
+    assert.deepEqual(await stopsOf(jobDir), [], 'no stop on the way');
+    const checkpoint = JSON.parse(await readFile(join(jobDir, 'workflow.checkpoint.json'), 'utf8')) as WorkflowCheckpointV1;
+    assert.deepEqual([checkpoint.superseded, checkpoint.results.evidence?.status], [undefined, 'pass']);
+  } finally {
+    await stop(served);
+  }
+});
+
+// The floor's Retry of a pass on a merge that does not meet the floor (seed: the record as rewritten
+// before the floor reads it; older: merged into an older target, else on the current merge without
+// its proof): its tests run again, fresh, on the job's worktree, and the commit follows.
+async function floorRetryOnWorktree(name: string, older: boolean): Promise<void> {
+  const seed = async (jobs: JobStore, base: string): Promise<void> => {
+    const { workflow_result: attachment, ...record } = (await jobs.readTests('app', 'T-1', 1))!;
+    await jobs.writeTests('app', 'T-1', 1, older ? { ...record, workflow_result: attachment, merged_into: { ...record.merged_into!, commit: base } } : record);
+  };
+  const { env, served, jobDir, stopped, target } = await floorOnMerge(name, 'needs_human', seed);
   try {
     const jobs = new JobStore(env.state);
     const commitTree = (await jobs.readMeta('app', 'T-1', 1)).commit_tree!;
     const onMerge = (await jobs.readTests('app', 'T-1', 1))!;
-    assert.deepEqual([onMerge.outcome, onMerge.merged_into?.ref, onMerge.merged_into?.commit], ['passed', 'origin/main', target]);
+    assert.deepEqual([onMerge.outcome, onMerge.merged_into?.ref, onMerge.merged_into?.commit], ['passed', 'origin/main', older ? (await jobs.read('app', 'T-1'))!.base_commit : target]);
     assert.match(onMerge.tree ?? '', /^[0-9a-f]{40}$/u);
     assert.notEqual(onMerge.tree, commitTree, 'the merge\'s tree');
     assert.equal(stopped.error.code, 'workflow_floor_unmet');
@@ -1862,15 +1911,22 @@ test('Retry at the quality floor\'s stop with the tests passed only on the merge
   } finally {
     await stop(served);
   }
-});
+}
+
+test('Retry at the quality floor\'s stop with the tests passed only on a merge into an older target runs them again on the job\'s worktree through MR preparation\'s stock Retry edge: no new merge, its proof names the commit_tree, the floor passes and the commit follows', () => floorRetryOnWorktree('workflow-floor-merge', true));
+
+test('Retry at the quality floor\'s stop with the tests passed on the current merge but their proof never attached runs them again on the job\'s worktree: the floor passes and the commit follows', () => floorRetryOnWorktree('workflow-floor-merge-unproved', false));
 
 test('Retry at the quality floor\'s stop with the tests passed on another tree but not on the merge (no merged_into) is refused before anything changes', async () => {
-  const { env, served, jobDir, stopped } = await floorOnMerge('workflow-floor-merge-gone');
-  try {
-    assert.equal(stopped.error.code, 'workflow_floor_unmet');
-    const jobs = new JobStore(env.state);
+  // Seeded before the floor reads it: the pass on the merge's tree without its merged_into.
+  const gone = async (jobs: JobStore): Promise<void> => {
     const { merged_into: _merged, ...record } = (await jobs.readTests('app', 'T-1', 1))!;
     await jobs.writeTests('app', 'T-1', 1, record);
+  };
+  const { served, jobDir, stopped } = await floorOnMerge('workflow-floor-merge-gone', 'needs_human', gone);
+  try {
+    assert.equal(stopped.error.code, 'workflow_floor_unmet');
+    assert.equal(stopped.error.message, 'The quality floor is not met before the commit (tests: no_reusable_pass). Tell the Implementer what to do, or abort the job.');
     const before = await readFile(join(jobDir, 'workflow.checkpoint.json'), 'utf8');
     // Through the socket, as sf retry sends it: the refusal's code as well as its text.
     const refused = await callSocket(served.state, { command: 'retry', args: ['app', 'T-1'] });
@@ -1883,6 +1939,202 @@ test('Retry at the quality floor\'s stop with the tests passed on another tree b
     assert.equal(await readFile(join(jobDir, 'workflow.checkpoint.json'), 'utf8'), before, 'the checkpoint is unchanged');
   } finally {
     await stop(served);
+  }
+});
+
+// The e2e command of the stale-rerun flows: it fails on every run (a proved failure the user may accept).
+const FAILING_E2E = 'echo "E2E-FAILED: login.cy.ts › shows an error"; exit 1';
+
+// The registry of the stale-rerun flows: test_merged, the test command given and FAILING_E2E.
+const mergedRegistry = (env: Awaited<ReturnType<typeof newEnv>>, repo: string, testCommand: string): Promise<void> =>
+  saveRegistry({ workspaces: { app: { read_checkout: repo, test_command: testCommand, test_merged: true, e2e_command: FAILING_E2E } } }, env.config);
+
+// SF-449: a workflow job with test_merged whose e2e specs fail on every run. origin's main moves
+// (MOVED.md: first) after the job's base, before its first turn; its tests fail on the first
+// testsFail iterations (two Tests Fix rounds: the Fix allowance used up; the marker tests-ok, which
+// the test command may need, is created as the next turn starts), then pass on the merge into first
+// while the e2e specs fail, until e2e_failed (two E2E Fix rounds). Then main moves again (MOVED2.md:
+// second, a new target and merge tree), before the Accept's preparation of the same iteration.
+async function e2eFailedOnMovedTarget(name: string, testCommand: (home: string) => string, testsFail: 0 | 2 = 0) {
+  const env = await newEnv(name, { SF_REVIEW: 'on', SF_TEST_ENGINE: 'workflow' });
+  const repo = await newRepo(env, `${name}-repo`, true);
+  await mergedRegistry(env, repo, testCommand(env.home));
+  await putTask(env, repo, 'T-1', 'Change README');
+  const iterations = testsFail + 3;
+  const turns = Array.from({ length: iterations }, (_, index) => ({
+    ...(index === 0 ? { waitFile: 'moved' } : {}), ...(testsFail > 0 && index === testsFail ? { startFile: 'passing-started', waitFile: 'passing' } : {}),
+    write: { 'README.md': `iteration ${index + 1}\n` }, text: `iteration ${index + 1}`,
+  }));
+  await script(env, [...turns, { write: { '.software-factory/T-1.mr.md': FLOOR_MR_TEXT }, text: 'prepared' }]);
+  await reviewScript(env, turns.map(() => ({ output: { verdict: 'clean', summary: 'Right.', items: [], accepted_sensitive: [] } })));
+  const served = await serve(env);
+  try {
+    await call(served, 'start', { workspace: 'app', ticket: 'T-1' });
+    const first = moveMain(repo, 'MOVED.md');
+    await writeFile(join(env.home, 'moved'), '');
+    if (testsFail > 0) {
+      await until('the turn after the failing tests', () => exists(join(env.home, 'passing-started')), 120_000);
+      await writeFile(join(env.home, 'tests-ok'), '');
+      await writeFile(join(env.home, 'passing'), '');
+    }
+    const stopped = await waitFor(served, 'T-1', 'needs_human', iterations);
+    assert.equal(stopped.error.code, 'e2e_failed');
+    const second = moveMain(repo, 'MOVED2.md');
+    return { env, repo, served, jobDir: join(env.state, 'jobs', 'app', 'T-1'), iteration: iterations, first, second };
+  } catch (error) {
+    await stop(served);
+    throw error;
+  }
+}
+
+// The commits of the iteration's runs on the merge, in order.
+const mergedInto = async (jobDir: string, iteration: number): Promise<unknown[]> => (await eventsOf(jobDir, 'tests_merge')).filter((event) => event.iteration === iteration).map((event) => event.commit);
+const startedOn = async (jobDir: string, type: string, iteration: number): Promise<number> => (await eventsOf(jobDir, type)).filter((event) => event.iteration === iteration).length;
+
+test('a later preparation of the same iteration that pins a newer target runs the stale tests once on the new merge: the Accept over the proved e2e failure keeps the e2e settled, the floor is met, ready', async () => {
+  const { env, served, jobDir, iteration, first, second } = await e2eFailedOnMovedTarget('workflow-stale-rerun', () => 'printf \'ok 1\\n\'');
+  try {
+    const jobs = new JobStore(env.state);
+    const stale = (await jobs.readTests('app', 'T-1', iteration))!;
+    assert.deepEqual([stale.outcome, stale.merged_into?.commit], ['passed', first]);
+    const accepted = await runCli(env, ['accept', 'app', 'T-1']);
+    assert.equal(accepted.code, 0, accepted.stdout + accepted.stderr);
+    await waitFor(served, 'T-1', 'ready_for_human_review', iteration);
+    // Once on the new merge: a new merge tree, the e2e specs not run again.
+    assert.deepEqual(await mergedInto(jobDir, iteration), [first, second]);
+    assert.deepEqual([await startedOn(jobDir, 'tests_started', iteration), (await eventsOf(jobDir, 'e2e_started')).length], [2, 3]);
+    const record = (await jobs.readTests('app', 'T-1', iteration))!;
+    assert.deepEqual([record.outcome, record.merged_into?.commit, Object.hasOwn(record, 'reused')], ['passed', second, false]);
+    assert.notEqual(record.tree, stale.tree, 'the merge\'s tree changed');
+    assert.deepEqual([(await jobs.readTests('app', 'T-1', iteration, 'e2e'))!.outcome, (await jobs.read('app', 'T-1'))!.target_commit], ['accepted_failing', second]);
+    assert.deepEqual(await stopsOf(jobDir), ['e2e_failed'], 'no floor stop');
+    const checkpoint = JSON.parse(await readFile(join(jobDir, 'workflow.checkpoint.json'), 'utf8')) as WorkflowCheckpointV1;
+    assert.deepEqual([checkpoint.superseded, checkpoint.results.evidence?.status], [undefined, 'pass']);
+  } finally {
+    await stop(served);
+  }
+});
+
+test('a stale tests rerun that fails on the new merge with the Tests Fix allowance used up takes the ordinary check stop (tests_failed), not the floor\'s', async () => {
+  const { env, served, jobDir, iteration, first, second } = await e2eFailedOnMovedTarget('workflow-stale-failed', (home) => `test -e '${home}/tests-ok' && test ! -e MOVED2.md`, 2);
+  try {
+    const accepted = await runCli(env, ['accept', 'app', 'T-1']);
+    assert.equal(accepted.code, 0, accepted.stdout + accepted.stderr);
+    const stopped = await waitFor(served, 'T-1', 'needs_human', iteration);
+    assert.equal(stopped.error.code, 'tests_failed');
+    assert.deepEqual(await mergedInto(jobDir, iteration), [first, second]);
+    const record = (await new JobStore(env.state).readTests('app', 'T-1', iteration))!;
+    assert.deepEqual([record.outcome, record.merged_into?.commit], ['failed', second]);
+    assert.deepEqual(await stopsOf(jobDir), ['e2e_failed', 'tests_failed']);
+  } finally {
+    await stop(served);
+  }
+});
+
+test('a stale tests rerun that cannot run on the new merge takes the normal unavailable stop (tests_unavailable), naming that merge', async () => {
+  const { env, served, jobDir, iteration, first, second } = await e2eFailedOnMovedTarget('workflow-stale-unavailable', () => 'if [ -e MOVED2.md ]; then exit 127; fi; printf \'ok 1\\n\'');
+  try {
+    const accepted = await runCli(env, ['accept', 'app', 'T-1']);
+    assert.equal(accepted.code, 0, accepted.stdout + accepted.stderr);
+    const stopped = await waitFor(served, 'T-1', 'needs_human', iteration);
+    assert.equal(stopped.error.code, 'tests_unavailable');
+    assert.ok(String(stopped.error.message).includes(`merged into origin/main (${second.slice(0, 12)})`), stopped.error.message);
+    assert.deepEqual(await mergedInto(jobDir, iteration), [first, second]);
+    assert.deepEqual(await stopsOf(jobDir), ['e2e_failed', 'tests_unavailable']);
+  } finally {
+    await stop(served);
+  }
+});
+
+// A runner killed during the stale tests rerun; written: after the rerun wrote its pass on the new
+// pin, before its proof was attached and its gate completed the workflow's child (the record put as
+// the test step writes it first). Pickup runs it again, fresh, on the saved target: ready.
+async function staleRerunKilled(name: string, written: boolean): Promise<void> {
+  const { env, repo, served, jobDir, iteration, first, second } = await e2eFailedOnMovedTarget(name, () => 'printf \'ok 1\\n\'');
+  const jobs = new JobStore(env.state);
+  const stale = (await jobs.readTests('app', 'T-1', iteration))!;
+  try {
+    await mergedRegistry(env, repo, 'sleep 30');
+    const accepted = await runCli(env, ['accept', 'app', 'T-1']);
+    assert.equal(accepted.code, 0, accepted.stdout + accepted.stderr);
+    await until('the stale rerun to start', async () => (await startedOn(jobDir, 'tests_started', iteration)) === 2, 60_000);
+    // The runner dies while the rerun runs on the merge into the new target.
+    process.kill(Number((await readFile(join(jobDir, 'runner.pid'), 'utf8')).split(/\s/)[0]), 'SIGKILL');
+  } finally {
+    await stop(served);
+  }
+  assert.equal((await jobs.read('app', 'T-1'))!.target_commit, second, 'the saved target');
+  await mergedRegistry(env, repo, 'printf \'ok 1\\n\'');
+  if (written) {
+    const { workflow_result: _attachment, ...record } = stale;
+    const at = new Date().toISOString();
+    await jobs.writeTests('app', 'T-1', iteration, { ...record, started_at: at, ended_at: at, merged_into: { ...stale.merged_into!, commit: second } });
+  }
+  const restarted = await serve(env);
+  try {
+    await waitFor(restarted, 'T-1', 'ready_for_human_review', iteration);
+    assert.deepEqual(await mergedInto(jobDir, iteration), [first, second, second]);
+    assert.deepEqual([await startedOn(jobDir, 'tests_started', iteration), (await eventsOf(jobDir, 'e2e_started')).length], [3, 3]);
+    const record = (await jobs.readTests('app', 'T-1', iteration))!;
+    assert.deepEqual([record.outcome, record.merged_into?.commit, Object.hasOwn(record, 'reused'), typeof record.workflow_result], ['passed', second, false, 'object']);
+    assert.deepEqual(await stopsOf(jobDir), ['e2e_failed'], 'no floor stop');
+  } finally {
+    await stop(restarted);
+  }
+}
+
+test('a runner killed during the stale tests rerun: pickup runs it again on the saved target and the job reaches ready', () => staleRerunKilled('workflow-stale-pickup', false));
+
+test('a runner killed after the stale tests rerun wrote its pass, before its proof and the workflow\'s child: pickup runs it again, fresh, and the job reaches ready', () => staleRerunKilled('workflow-stale-pickup-written', true));
+
+test('an e2e Retry on a newer target whose stale tests rerun is killed after writing its pass: pickup runs the tests again, fresh, then the pending e2e Retry; the join and the evidence step complete, ready', async () => {
+  const env = await newEnv('workflow-stale-e2e-retry', { SF_REVIEW: 'on', SF_TEST_ENGINE: 'workflow' });
+  const repo = await newRepo(env, 'workflow-stale-e2e-retry-repo', true);
+  // The e2e command cannot run (exit 127: e2e_unavailable) until the test creates e2e-ok.
+  const e2eCommand = `if [ -e '${env.home}/e2e-ok' ]; then echo 'ok 1'; else exit 127; fi`;
+  const registry = (testCommand: string): Promise<void> => saveRegistry({ workspaces: { app: { read_checkout: repo, test_command: testCommand, test_merged: true, e2e_command: e2eCommand } } }, env.config);
+  await registry('printf \'ok 1\\n\'');
+  await putTask(env, repo, 'T-1', 'Change README');
+  await script(env, [{ waitFile: 'moved', write: { 'README.md': 'hello world\n' }, text: 'iteration 1' }, { write: { '.software-factory/T-1.mr.md': FLOOR_MR_TEXT }, text: 'prepared' }]);
+  await reviewScript(env, [{ output: { verdict: 'clean', summary: 'Right.', items: [], accepted_sensitive: [] } }]);
+  const jobDir = join(env.state, 'jobs', 'app', 'T-1');
+  const jobs = new JobStore(env.state);
+  let first = '';
+  let second = '';
+  const served = await serve(env);
+  try {
+    await call(served, 'start', { workspace: 'app', ticket: 'T-1' });
+    first = moveMain(repo, 'MOVED.md');
+    await writeFile(join(env.home, 'moved'), '');
+    assert.equal((await waitFor(served, 'T-1', 'needs_human', 1)).error.code, 'e2e_unavailable');
+    second = moveMain(repo, 'MOVED2.md');
+    await registry('sleep 30');
+    const retried = await runCli(env, ['retry', 'app', 'T-1']);
+    assert.equal(retried.code, 0, retried.stdout + retried.stderr);
+    await until('the stale tests rerun to start', async () => (await startedOn(jobDir, 'tests_started', 1)) === 2, 60_000);
+    process.kill(Number((await readFile(join(jobDir, 'runner.pid'), 'utf8')).split(/\s/)[0]), 'SIGKILL');
+  } finally {
+    await stop(served);
+  }
+  // As the rerun leaves it once its pass on the new pin is written: no proof attached, its child open.
+  const { workflow_result: _attachment, ...stale } = (await jobs.readTests('app', 'T-1', 1))!;
+  const at = new Date().toISOString();
+  await jobs.writeTests('app', 'T-1', 1, { ...stale, started_at: at, ended_at: at, merged_into: { ...stale.merged_into!, commit: second } });
+  await registry('printf \'ok 1\\n\'');
+  await writeFile(join(env.home, 'e2e-ok'), '');
+  const restarted = await serve(env);
+  try {
+    await waitFor(restarted, 'T-1', 'ready_for_human_review', 1);
+    assert.deepEqual(await mergedInto(jobDir, 1), [first, second, second]);
+    assert.deepEqual([await startedOn(jobDir, 'tests_started', 1), await startedOn(jobDir, 'e2e_started', 1)], [3, 2]);
+    const tests = (await jobs.readTests('app', 'T-1', 1))!;
+    assert.deepEqual([tests.outcome, tests.merged_into?.commit, Object.hasOwn(tests, 'reused'), typeof tests.workflow_result], ['passed', second, false, 'object']);
+    assert.equal((await jobs.readTests('app', 'T-1', 1, 'e2e'))!.outcome, 'passed');
+    assert.deepEqual(await stopsOf(jobDir), ['e2e_unavailable'], 'no floor or recovery stop');
+    const checkpoint = JSON.parse(await readFile(join(jobDir, 'workflow.checkpoint.json'), 'utf8')) as WorkflowCheckpointV1;
+    assert.deepEqual([checkpoint.superseded, checkpoint.results.mr_prep?.status, checkpoint.results.evidence?.status], [undefined, 'pass', 'pass']);
+  } finally {
+    await stop(restarted);
   }
 });
 

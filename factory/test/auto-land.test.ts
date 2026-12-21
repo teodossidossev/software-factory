@@ -1732,7 +1732,7 @@ test('auto_land: a classic job reviewed on an older main lands when its prepared
   assert.equal(await blank.land.evidence(blank.job, blank.r.workspace, m.prepared), undefined);
 });
 
-test('auto_land: a classic job whose test and e2e passed on the prepared commit\'s tree (test_merged) lands that commit, the e2e tree from its attachment alone, evidence: []; the workflow engine still needs the reviewed tree', async () => {
+test('auto_land: a classic job whose test and e2e passed on the prepared commit\'s tree (test_merged) lands that commit, the e2e tree from its attachment alone, evidence: []; on the workflow engine a pass there with its evidence file lands, an Accept there alone does not', async () => {
   const m = await movedMain();
   const preparedTree = git(m.w.repo, 'rev-parse', `${m.prepared}^{tree}`).trim();
   assert.notEqual(preparedTree, m.tree, 'main moved: the trees differ');
@@ -1755,12 +1755,31 @@ test('auto_land: a classic job whose test and e2e passed on the prepared commit\
     await putCommand(jobs, job, 'e2e', e2ePass(), preparedTree, undefined);
   });
   assert.equal(await mixed.land.evidence(mixed.job, mixed.r.workspace, m.prepared), undefined);
-  // The workflow engine's unified results prove a pass on the reviewed tree only, evidence files or not.
+  // The workflow engine's unified results prove a pass on the prepared commit's tree too (a run on the
+  // merge), with a readable evidence file: it lands.
   const workflow = await movedJob(m, m.prepared, async (jobs, job) => {
     await putCommand(jobs, job, 'tests', testsPass(preparedTree), preparedTree, 'ok 1\n');
     await putCommand(jobs, job, 'e2e', e2ePass(), preparedTree, 'ok 1\n');
   }, { engine: 'workflow' });
-  assert.match((await workflow.land.evidence(workflow.job, workflow.r.workspace, m.prepared)) ?? '', /^the test command has no proved pass \(/);
+  assert.equal(await workflow.land.evidence(workflow.job, workflow.r.workspace, m.prepared), undefined);
+  await workflow.land.pass();
+  assert.deepEqual(workflow.r.calls, [`create ${id.slice(0, 8)}`, `merge ${m.prepared.slice(0, 8)}`, 'mark', 'archive'], workflow.logged.join('\n'));
+  // Without its evidence file, it does not.
+  const unread = await movedJob(m, m.prepared, async (jobs, job) => {
+    await putCommand(jobs, job, 'tests', testsPass(preparedTree), preparedTree, undefined);
+    await putCommand(jobs, job, 'e2e', e2ePass(), preparedTree, 'ok 1\n');
+  }, { engine: 'workflow' });
+  assert.equal(await unread.land.evidence(unread.job, unread.r.workspace, m.prepared), 'the test command\'s evidence cannot be read');
+  // The user's Accept of a failure counts on the reviewed tree only: one on the prepared tree alone leaves the job unlanded.
+  const accepted = await movedJob(m, m.prepared, async (jobs, job) => {
+    await putCommand(jobs, job, 'tests', testsPass(preparedTree, { outcome: 'failed', exit_code: 1 }), preparedTree, 'not ok 1\n');
+    const failed = (await jobs.readTests(job.workspace, job.ticket, job.iteration))!;
+    await jobs.writeTests(job.workspace, job.ticket, job.iteration, { ...failed, outcome: 'accepted_failing', accepted_at: '2026-12-13T09:20:00.000Z', accepted_from: 'failed' });
+    await putCommand(jobs, job, 'e2e', e2ePass(), preparedTree, 'ok 1\n');
+  }, { engine: 'workflow' });
+  assert.match((await accepted.land.evidence(accepted.job, accepted.r.workspace, m.prepared)) ?? '', /^the test command has no proved pass \(/);
+  await accepted.land.pass();
+  assert.deepEqual(accepted.r.calls, []);
 });
 
 test('auto_land: a submodule pointer counts in both changes, whatever the checkout\'s settings ignore: another prepared pointer is refused, the reviewed one lands', async () => {

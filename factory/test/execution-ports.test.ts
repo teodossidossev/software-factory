@@ -246,7 +246,7 @@ test('the dispatch hands a decision answer to the workflow\'s side alone: a clas
   assert.ok(refusing.calls.includes(`workflow:classicRefused:${answer.request}`));
 });
 
-test('MR preparation\'s command steps: a workflow Retry\'s check runs even when its record settles it (an Accept over its unavailable run), the test run fresh (no earlier pass taken over); an ordinary preparation skips a settled check', async () => {
+test('MR preparation\'s command steps: a workflow Retry\'s check runs even when its record settles it (an Accept over its unavailable run), the test run fresh (no earlier pass taken over); an ordinary preparation skips a settled check, but runs a stale pass on an older merge', async () => {
   const started: Array<boolean | undefined> = [];
   const tests = { start: (_job: unknown, _workspace: unknown, _command: string, context: { fresh?: boolean }) => void started.push(context.fresh), settled: async () => false };
   const e2e = { start: () => assert.fail('no e2e command'), settled: async () => false };
@@ -269,6 +269,24 @@ test('MR preparation\'s command steps: a workflow Retry\'s check runs even when 
   await continueCommandChecks(settledTests as never, settledE2e as never, job('F-1'), workspace, both, { attempts: 1, passed: async () => void (went += 1), retried: 'e2e' });
   await continueCommandChecks(settledTests as never, settledE2e as never, job('F-1'), workspace, both, { attempts: 1, passed: async () => void (went += 1) });
   assert.deepEqual([ran, went, started.length], [['npm run e2e'], 2, 3]);
+  // A settled pass on an older merge than the job's pin (stale): an ordinary preparation runs it, not
+  // fresh (a pass on the same tree may still be taken over); a settled e2e beside it stays skipped.
+  const asked: string[] = [];
+  const stale = async (_job: unknown, check: string) => (asked.push(check), check === 'tests');
+  await continueCommandChecks(settledTests as never, settledE2e as never, job('F-1'), workspace, both, { attempts: 1, passed: async () => assert.fail('the tests run first'), stale });
+  assert.deepEqual([started, ran, asked], [[true, undefined, true, undefined], ['npm run e2e'], ['tests']]);
+  // Its pass then goes on past the settled e2e to the MR text.
+  let afterTests: Promise<void> | undefined;
+  const passedOn = { ...settledTests, start: (current: unknown, at: unknown, _command: string, context: { passed: (job: unknown, at: unknown) => Promise<void> }) => void (afterTests = context.passed(current, at)) };
+  await continueCommandChecks(passedOn as never, settledE2e as never, job('F-1'), workspace, both, { attempts: 1, passed: async () => void (went += 1), stale });
+  await afterTests;
+  assert.deepEqual([ran, went, asked], [['npm run e2e'], 3, ['tests', 'tests', 'e2e']]);
+  // A pickup's interrupted tests (rerun) beside a pending e2e Retry: the tests run fresh whatever their record says, then the e2e command.
+  const fresh: Array<boolean | undefined> = [];
+  const interrupted = { settled: async () => true, start: (current: unknown, at: unknown, _command: string, context: { fresh?: boolean; passed: (job: unknown, at: unknown) => Promise<void> }) => void (fresh.push(context.fresh), afterTests = context.passed(current, at)) };
+  await continueCommandChecks(interrupted as never, settledE2e as never, job('F-1'), workspace, both, { attempts: 1, passed: async () => assert.fail('the e2e Retry runs first'), retried: 'e2e', rerun: ['tests'] });
+  await afterTests;
+  assert.deepEqual([fresh, ran], [[true], ['npm run e2e', 'npm run e2e']]);
 });
 
 test('retriedCheck: the check a Retry continuation\'s destination attempt runs again (tests_unavailable: tests, e2e_unavailable: e2e) while its child is not completed; none once completed, for another attempt or without a Retry', () => {

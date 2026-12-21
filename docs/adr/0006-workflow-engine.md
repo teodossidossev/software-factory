@@ -57,6 +57,10 @@ step's list (`implement:skills=implement+tdd`, `implement:skills=[]`).
 **Quality floor.** The tests, the e2e specs, at least one review and the evidence check cannot be
 removed by a workspace file or a Task. A required check is met by a pass, by a reused pass only on
 the same tree and the same command, or by the user's explicit, recorded Accept over a failure. A
+pass on the merge into the job's pinned target counts on the merge's tree while that target commit
+and the job's base are still the ones it merged; an Accept counts only on the iteration's tree
+(SF-449). A later MR preparation of the same iteration that pins a newer target runs each required
+check whose pass is on an older merge again, once, before the floor decides (SF-449). A
 workspace without an e2e command has no e2e step. A workspace without a test command leaves the
 required tests check unavailable, never met (SF-371). An e2e run passes with its exclusions counted
 and kept (SF-362). The user's Accept qualifies only over a proved failure: over a run that could not

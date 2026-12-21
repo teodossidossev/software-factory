@@ -271,7 +271,7 @@ export interface SessionHooks {
   // A Bash call of a turn hung and the session ended the turn: action resent, its instruction goes
   // again next; stopped, the chain had its resend and the turn fails with tool_stalled.
   toolStalled?(stall: Stall, action: StallAction): Promise<void>;
-  // A turn's start failed on a denied entry gone since and starts again (restartOnVanished); without it, its line goes to stderr.
+  // A turn's start failed on a denied entry gone since or the config's bind and starts again (restartOnVanished); without it, its line goes to stderr.
   sandboxRestarted?: RestartLog;
   // A turn was taken from the queue, before its prompt hook; a failure is logged.
   turnStarted?(turn: StartedTurn): Promise<void>;
@@ -574,11 +574,8 @@ export class ImplementerSession {
     return wrapped;
   }
 
-  // A turn that failed before Claude Code answered (its result), with a wrapper that failed:
-  // sandbox_unavailable with bwrap's own line; else undefined. Messages before the result (its
-  // system/init among them) do not count: bwrap may still fail after them. A guarded launch's own hold (a refusal, a failed login), whether or not a result came. Either
-  // names the entry it failed on when that vanished before Claude Code started (vanished): restartOnVanished starts it again.
-  // costUsd: the result's total_cost_usd when a result came (null: none reported), which a during hook's hold carries.
+  // A classic wrapper's failure (WrappedSpawn.failure), else a guarded launch's own hold (a refusal, a failed login), whether or not a result came; else undefined.
+  // A vanished entry (either) or a failed config bind (classic) makes it one restartOnVanished starts again. costUsd: the result's total_cost_usd (null: none reported), for a during hook's hold.
   async #wrapperFailure(wrapper: WrappedSpawn | GuardedClaudeSpawn | undefined, resulted: boolean, costUsd?: number | null): Promise<TurnError | undefined> {
     // A closed session's attempt (Abort, Pause, a new session) is cancelled: reaped, never held.
     const hold = wrapper !== undefined && 'observe' in wrapper ? await wrapper.hold(this.#closed, costUsd) : undefined;
@@ -586,11 +583,10 @@ export class ImplementerSession {
       return sandboxFailure(hold.message, (wrapper as GuardedClaudeSpawn).vanished(), hold.code, { hold });
     }
     const failure = wrapper === undefined || 'observe' in wrapper || resulted ? undefined : await wrapper.failure();
-    return failure === undefined ? undefined : sandboxFailure(failure, (wrapper as WrappedSpawn).vanished());
+    return failure === undefined ? undefined : sandboxFailure(failure, (wrapper as WrappedSpawn).vanished(), undefined, undefined, (wrapper as WrappedSpawn).configBindFailure());
   }
 
-  // The prompt told once; a start whose wrapper failed on a denied entry gone since begins again with
-  // its denials built anew (restartOnVanished), unless the session was closed meanwhile; each restart goes to sandboxRestarted.
+  // The prompt told once, then the start, begun again as restartOnVanished says; each restart goes to sandboxRestarted.
   async #turn(next: Queued, attempt: string): Promise<TurnResult> {
     this.#calls = [];
     await this.#hooks.prompt(next.prompt, next.continued, next.images, next.by, next.said, next.say, attempt, next.launch);

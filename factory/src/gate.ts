@@ -21,7 +21,7 @@ import type { AgentHold, AgentLaunch } from './execution/workflow-agent-launch.j
 import type { GateTokens } from './jobs.js';
 import type { Redactor } from './redact.js';
 import { jobNodeOptions } from './runner-memory.js';
-import { type GateSandbox, logSandboxRestart, type RestartLog, SANDBOX_RESTARTS, sandboxRestart, StartLine, startedCommand, vanishedEntry } from './sandbox-restart.js';
+import { type ConfigBind, configBindFailed, configBindWait, type GateSandbox, logSandboxRestart, type RestartLog, SANDBOX_RESTARTS, sandboxRestart, StartLine, startedCommand, vanishedEntry } from './sandbox-restart.js';
 import { filterSupports, spawnSeccomped } from './seccomp.js';
 import { issues, oneLine, REVIEW_SCHEMA, reviewBody, type ReviewInput, reviewOutput, type ReviewOutput } from './review.js';
 
@@ -117,8 +117,10 @@ export interface GateOptions {
   // with them from denials built anew (gateSandboxFor): a start under a wrapper that failed on one of
   // them gone since (vanishedEntry), its start line never written, runs again under a new one, at most
   // SANDBOX_RESTARTS times. Without both, nothing starts again; a guarded launch starts again its
-  // own way (runGuardedCodex).
+  // own way (runGuardedCodex). configBind: the wrapper's hide of Claude Code's global config
+  // (gateSandboxFor's): a start whose bind of it failed (configBindFailed) runs again too, after a short wait.
   listed?: readonly string[] | undefined;
+  configBind?: ConfigBind | undefined;
   rewrap?: (() => Promise<GateSandbox>) | undefined;
   // Where each such restart is written (logSandboxRestart: the job's events.jsonl), the guarded
   // launch's too; without it, its line goes to stderr.
@@ -523,7 +525,7 @@ export function runGate(prompt: string, options: GateOptions): Promise<GateOutco
 
 // Runs one codex exec for task. Never throws: a non-zero exit, a timeout, a Codex error event, or a
 // missing or invalid output (task.parse) is a failed outcome. Nothing is retried but a wrapper that
-// failed to start on a hidden entry gone since (options.rewrap).
+// failed to start on a hidden entry gone since or on its hide of the config (options.rewrap).
 export async function runCodex<T>(prompt: string, options: GateOptions, task: CodexTask<T>): Promise<CodexOutcome<T>> {
   if (options.agentLaunch !== undefined) {
     // Loaded here: the guarded launch's module imports this one.
@@ -550,6 +552,8 @@ export async function runCodex<T>(prompt: string, options: GateOptions, task: Co
   }
   const errors: string[] = [];
   let stderr = '';
+  // Whether this start's stderr outgrew MAX_STDERR_BYTES (what is kept is then cut).
+  let overflowed = false;
   // The start line of a start that may begin again (startedCommand: options.rewrap and listed).
   let startLine: StartLine | undefined;
   let timedOut = false;
@@ -570,6 +574,7 @@ export async function runCodex<T>(prompt: string, options: GateOptions, task: Co
   // Codex's stderr (its start line cut out): its last MAX_STDERR_BYTES kept, and each piece handed on.
   const heard = (text: string): void => {
     if (text !== '') {
+      overflowed ||= stderr.length + text.length > MAX_STDERR_BYTES;
       stderr = (stderr + text).slice(-MAX_STDERR_BYTES);
       options.onStderr?.(text);
     }
@@ -616,7 +621,9 @@ export async function runCodex<T>(prompt: string, options: GateOptions, task: Co
         onLine(line);
       }
     });
-    child.stderr!.on('data', (chunk: Buffer) => heard(line === undefined ? chunk.toString('utf8') : line.chunk(chunk.toString('utf8'))));
+    // Decoded as a stream: a character split between two chunks stays whole.
+    child.stderr!.setEncoding('utf8');
+    child.stderr!.on('data', (text: string) => heard(line === undefined ? text : line.chunk(text)));
     // Codex may exit before it reads the whole prompt; that shows in its exit.
     child.stdin!.on('error', () => {});
     child.stdin!.end(prompt);
@@ -643,20 +650,31 @@ export async function runCodex<T>(prompt: string, options: GateOptions, task: Co
   });
   let wrapper = options.wrapper;
   let listed = options.listed;
+  let configBind = options.configBind;
   let ended = await start(wrapper);
   // A wrapper that failed to start on one of its listed entries gone since (vanishedEntry: bwrap's
   // one line all the start wrote on stderr, and no start line, so Codex never ran) starts again under
-  // a wrapper built anew (rewrap), at most SANDBOX_RESTARTS times, each written to onRestart; then, or
-  // cancelled meanwhile, the last start's failure stands as any other. A wrapper that cannot be built
-  // again fails the run as one that could not start.
+  // a wrapper built anew (rewrap); one whose hide of the config failed (configBindFailed: the same,
+  // its child closed with a nonzero code and its stderr whole) after configBindWait, unless cancelled
+  // meanwhile. At most SANDBOX_RESTARTS times for both, each written to onRestart with the failed
+  // start's entry; then, or cancelled meanwhile, the last start's failure stands as any other. A
+  // wrapper that cannot be built again fails the run as one that could not start.
   for (let restarts = 0; restarts < SANDBOX_RESTARTS && options.rewrap !== undefined && wrapper !== undefined && listed !== undefined; restarts += 1) {
     const silent = !('spawnError' in ended) && ended.code !== 0 && !timedOut && !options.signal.aborted && startLine?.started === false;
     const vanished = silent ? vanishedEntry(stderr, listed) : undefined;
-    if (vanished === undefined) {
+    const closedNonzero = silent && !('spawnError' in ended) && ended.code !== null && !overflowed;
+    const bind = vanished === undefined && closedNonzero && configBind !== undefined && configBindFailed(stderr, configBind) ? configBind : undefined;
+    if (vanished === undefined && bind === undefined) {
       break;
     }
+    if (bind !== undefined) {
+      await configBindWait();
+      if (options.signal.aborted) {
+        break;
+      }
+    }
     try {
-      ({ wrapper, listed } = await options.rewrap());
+      ({ wrapper, listed, configBind } = await options.rewrap());
     } catch (error) {
       await delivered;
       return failed(`The ${task.noun} could not start: ${error instanceof Error ? error.message : String(error)}`);
@@ -664,12 +682,16 @@ export async function runCodex<T>(prompt: string, options: GateOptions, task: Co
     if (options.signal.aborted) {
       break;
     }
-    await logSandboxRestart(sandboxRestart(`The ${task.noun}'s sandbox`, vanished, restarts + 1, options.env?.HOME || process.env.HOME || homedir()), options.onRestart);
+    const restart = bind === undefined
+      ? sandboxRestart(`The ${task.noun}'s sandbox`, vanished!, restarts + 1, options.env?.HOME || process.env.HOME || homedir())
+      : sandboxRestart(`The ${task.noun}'s sandbox`, bind.entry, restarts + 1, bind.home, 'config_bind');
+    await logSandboxRestart(restart, options.onRestart);
     // Cancelled while the restart was written: nothing starts again.
     if (options.signal.aborted) {
       break;
     }
     stderr = '';
+    overflowed = false;
     ended = await start(wrapper);
   }
   await delivered;

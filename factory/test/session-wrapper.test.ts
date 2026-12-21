@@ -15,7 +15,7 @@ import { findBwrap } from '../src/gate.js';
 import { within } from '../src/test-command.js';
 import type { PathDenials, SandboxDenials } from '../src/sandbox-denials.js';
 import { SANDBOX_RESTARTS, type SandboxRestart, startedCommand } from '../src/sandbox-restart.js';
-import { type IdleOutcome, ImplementerSession, type SessionOptions } from '../src/session.js';
+import { type FinishedTurn, type IdleOutcome, ImplementerSession, type SessionOptions } from '../src/session.js';
 import { implementerSkills, skillsSnapshot, syncSkills } from '../src/skills.js';
 import { BWRAP_MISSING, CLAUDE_WRITTEN, claudeExecutable, implementerWrapper, prepareClaudeState, type WrapperPaths } from '../src/session-wrapper.js';
 import { bwrapLog, FAKE, fakeBwrapBin, fakeLog, newEnv, script, temp, useFakeBwrap } from './support/harness.js';
@@ -517,6 +517,183 @@ test('SF-448: a Claude Code that started (the start line came) and fails with on
   assert.ok(!outcome.ok && outcome.code === 'sandbox_unavailable' && outcome.message.startsWith("bwrap: Can't mkdir ") && outcome.message.endsWith(': Read-only file system'), JSON.stringify(outcome));
   assert.equal(builds(), 1);
   assert.deepEqual(restartLines(logged.mock.calls), []);
+});
+
+// SF-471: how a bwrap of configBindStarts fails: bwrap's line for the wrapper's bind of the config
+// (line), for another path (other), the line then more output past what the wrapper keeps (overflow),
+// the line with its error output held open by a child left behind (open), or the line written by
+// what the start shell runs, after the start line (started).
+type BindFailure = 'line' | 'other' | 'overflow' | 'open' | 'started';
+
+// SF-471: a bwrap (bin/bwrap) that logs each launch and fails its first `fails` starts as bwrap
+// does when Claude Code rewrote its global config while bwrap set up the sandbox, its line derived
+// from the wrapper's own "--bind <path> <path>" of the config (the path ending in /.claude.json), as
+// `how` says; then runs as the harness's fake bwrap. The session's path denials, counted, each build
+// <n> denying writes to a file of its own (protected <n>, in the worktree, which the wrapper binds
+// back read-only), so the wrapper of each launch (launched: its arguments, a line each) shows which
+// build it came from. open: the pid of the child left behind is written to bin/held.
+async function configBindStarts(env: Awaited<ReturnType<typeof newEnv>>, fails: number, how: BindFailure = 'line'): Promise<{ bin: string; builds: () => number; launches: () => Promise<number>; launched: () => Promise<string[]>; pathDenials: NonNullable<SessionOptions['pathDenials']> }> {
+  const bin = join(env.home, 'config-bind-bin');
+  await mkdir(bin);
+  await mkdir(join(env.home, 'work'), { recursive: true });
+  for (const n of [1, 2, 3]) {
+    await writeFile(join(env.home, 'work', `protected ${n}`), 'kept\n');
+  }
+  const [counter, launchLog] = [join(env.home, 'bwrap-fails'), join(env.home, 'bwrap-launches')];
+  await writeFile(counter, `${fails}\n`);
+  const line = (path: string): string => `printf "bwrap: Can't bind mount /oldroot%s on /newroot%s: Unable to find \\"/newroot%s\\" in mount table${how === 'overflow' ? '' : '\\n'}" "${path}" "${path}" "${path}" >&2`;
+  const provider = join(bin, 'provider');
+  await writeFile(provider, ['#!/bin/sh', line('$SF_BOUND'), 'exit 1', ''].join('\n'));
+  await chmod(provider, 0o755);
+  const fail = {
+    line: [line('$bound'), 'exit 1'],
+    other: [line('$bound.other'), 'exit 1'],
+    overflow: [line('$bound'), "head -c 300 /dev/zero | tr '\\0' x >&2", 'exit 1'],
+    open: [line('$bound'), `(sleep 5 </dev/null >/dev/null) & echo $! > '${join(bin, 'held')}'`, 'exit 1'],
+    started: ['shift', `SF_BOUND=$bound exec "$1" "$2" "$3" "$4" '${provider}'`],
+  }[how];
+  await writeFile(join(bin, 'bwrap'), [
+    '#!/bin/sh',
+    // The command's own arguments may hold newlines: one line a launch all the same.
+    `{ printf '%s' "$*" | tr '\\n' ' '; echo; } >> '${launchLog}'`,
+    `left=$(cat '${counter}')`,
+    'if [ "$left" -gt 0 ]; then',
+    `  echo $((left - 1)) > '${counter}'`,
+    '  bound=',
+    '  while [ "$1" != "--" ]; do',
+    '    if [ "$1" = --bind ] && [ "$2" = "$3" ]; then case "$2" in */.claude.json) bound=$2 ;; esac; fi',
+    '    shift',
+    '  done',
+    ...fail.map((command) => `  ${command}`),
+    'fi',
+    `exec '${join(fakeBwrapBin, 'bwrap')}' "$@"`,
+    '',
+  ].join('\n'));
+  await chmod(join(bin, 'bwrap'), 0o755);
+  let built = 0;
+  const pathDenials = async (): Promise<PathDenials> => {
+    built += 1;
+    return { tools: [], sandbox: { denyRead: [], denyWrite: [join(env.home, 'work', `protected ${built}`)] }, claudeTmp: { denyRead: [], allowRead: [], allowWrite: [] }, kept: [], hooks: undefined };
+  };
+  const launched = async (): Promise<string[]> => (await readFile(launchLog, 'utf8').catch(() => '')).split('\n').filter((entry) => entry !== '');
+  return { bin, builds: () => built, launches: async () => (await launched()).length, launched, pathDenials };
+}
+
+// The lines of console.error a test caught that name a failed config bind.
+const bindLines = (calls: ReadonlyArray<{ arguments: unknown[] }>): string[] => calls.map((call) => String(call.arguments[0])).filter((line) => line.includes('mount table'));
+
+// Runs run without CLAUDE_CONFIG_DIR (the test's process may have one): the config is ~/.claude.json.
+async function withoutConfigDir<T>(run: () => Promise<T>): Promise<T> {
+  const saved = process.env.CLAUDE_CONFIG_DIR;
+  delete process.env.CLAUDE_CONFIG_DIR;
+  try {
+    return await run();
+  } finally {
+    if (saved !== undefined) {
+      process.env.CLAUDE_CONFIG_DIR = saved;
+    }
+  }
+}
+
+test('SF-471: a wrapper whose first start fails on the config\'s bind, Claude Code having rewritten it, starts again after a short wait with its sandbox built anew; the turn ends as the second start ends; one config restart names the config', async (t) => {
+  const env = await newEnv('wrapper-config-once');
+  await mkdir(join(env.home, 'work'), { recursive: true });
+  await script(env, [{}]);
+  const { bin, builds, launched, pathDenials } = await configBindStarts(env, 1);
+  const logged = t.mock.method(console, 'error', () => undefined);
+  const restarts: SandboxRestart[] = [];
+  const outcome = await withoutConfigDir(() => oneTurn(env, `${bin}:${process.env.PATH ?? ''}`, [], undefined, pathDenials, restarts));
+  logged.mock.restore();
+  assert.equal(outcome.ok, true, JSON.stringify(outcome));
+  // The second start's sandbox built anew: its denials built again (protected 2), and the second
+  // launch's wrapper carries them, not the first build's (protected 1).
+  assert.equal(builds(), 2);
+  const [first, second, ...more] = await launched();
+  assert.deepEqual(more, []);
+  const work = await realpath(join(env.home, 'work'));
+  const guards = (args: string | undefined, n: number): boolean => args!.includes(`--ro-bind ${join(work, `protected ${n}`)} ${join(work, `protected ${n}`)} `);
+  assert.ok(guards(first, 1) && !guards(first, 2), first);
+  assert.ok(guards(second, 2) && !guards(second, 1), second);
+  assert.equal((await fakeLog(env)).length, 1);
+  assert.deepEqual(restarts, [{ what: "The Implementer's sandbox", entry: '~/.claude.json', restart: 1, of: SANDBOX_RESTARTS, reason: 'config_bind' }]);
+  assert.deepEqual(bindLines(logged.mock.calls), []);
+});
+
+test('SF-471: a start whose config bind line came after the start line (before Claude Code\'s init), one naming another path, one whose error output outgrew what the wrapper keeps, and one whose output had not closed when the wait for it ended, are not started again: sandbox_unavailable', async (t) => {
+  for (const how of ['started', 'other', 'overflow', 'open'] as const) {
+    const env = await newEnv(`wrapper-config-${how}`);
+    await mkdir(join(env.home, 'work'), { recursive: true });
+    await script(env, [{}]);
+    const { bin, builds, launches, pathDenials } = await configBindStarts(env, 1, how);
+    // overflow: a config path long enough that bwrap's line alone fills all the wrapper keeps of its
+    // error output (8192 characters, the path three times in it), so what is kept is that line, whole.
+    let configDir: string | undefined;
+    if (how === 'overflow') {
+      const target = (8192 - "bwrap: Can't bind mount /oldroot on /newroot: Unable to find \"/newroot\" in mount table".length) / 3 - '/.claude.json'.length;
+      configDir = await realpath(env.home);
+      while (configDir.length < target) {
+        const room = target - configDir.length - 1;
+        configDir = join(configDir, 'c'.repeat(room > 200 ? 150 : room));
+      }
+    }
+    const seen: string[] = [];
+    const logged = t.mock.method(console, 'error', () => undefined);
+    const restarts: SandboxRestart[] = [];
+    const outcome = await withoutConfigDir(() => oneTurn(env, `${bin}:${process.env.PATH ?? ''}`, seen, configDir, pathDenials, restarts));
+    logged.mock.restore();
+    if (how === 'open') {
+      process.kill(Number((await readFile(join(bin, 'held'), 'utf8')).trim()));
+    }
+    assert.ok(!outcome.ok && outcome.code === 'sandbox_unavailable' && outcome.message.startsWith("bwrap: Can't bind mount "), `${how}: ${JSON.stringify(outcome)}`);
+    assert.equal(await launches(), 1, how);
+    assert.equal(builds(), 1, how);
+    assert.deepEqual(restarts, [], how);
+    assert.deepEqual(seen, [], how);
+    assert.deepEqual(bindLines(logged.mock.calls), [], how);
+    assert.equal(existsSync(join(env.home, 'fake-claude.log')), false, how);
+  }
+});
+
+test('SF-471: a session closed while a failed config bind waits to start again starts no more once the wait ends: one launch, and the turn ends interrupted', async () => {
+  const env = await newEnv('wrapper-config-closed');
+  await mkdir(join(env.home, 'work'), { recursive: true });
+  await script(env, [{}]);
+  const { bin, launches, pathDenials } = await configBindStarts(env, 1);
+  const saved = { HOME: process.env.HOME, PATH: process.env.PATH, CLAUDE_CONFIG_DIR: process.env.CLAUDE_CONFIG_DIR };
+  Object.assign(process.env, { HOME: env.home, PATH: `${bin}:${process.env.PATH ?? ''}` });
+  delete process.env.CLAUDE_CONFIG_DIR;
+  try {
+    await syncSkills(env.state);
+    const finished: FinishedTurn[] = [];
+    const restarts: SandboxRestart[] = [];
+    const session = new ImplementerSession({ cwd: join(env.home, 'work'), maxTurns: 3, claudePath: FAKE, sandbox: sandboxSettings({}), skills: () => implementerSkills(env.state), pathDenials }, {
+      message: async () => undefined, prompt: async () => undefined, idle: async () => undefined,
+      turnFinished: async (turn) => {
+        finished.push(turn);
+        return undefined;
+      },
+      sandboxRestarted: async (restart) => void restarts.push(restart),
+    });
+    session.send('go', []);
+    while ((await launches()) === 0) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    // The start has failed by then and its wait (100 ms at least) runs: close() waits for it to end.
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    await session.close();
+    assert.equal(await launches(), 1);
+    assert.deepEqual(finished.map((turn) => turn.end.kind), ['interrupted']);
+    assert.deepEqual(restarts, []);
+    assert.equal(existsSync(join(env.home, 'fake-claude.log')), false);
+  } finally {
+    for (const [name, value] of Object.entries(saved)) {
+      if (value === undefined) {
+        delete process.env[name];
+      } else {
+        process.env[name] = value;
+      }
+    }
+  }
 });
 
 // Whether the real bwrap starts a wrapper like the Implementer's here (not inside another sandbox).

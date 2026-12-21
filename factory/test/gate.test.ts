@@ -965,3 +965,118 @@ test('SF-448: a Codex that started never starts again, though it fails writing b
     }
   }
 });
+
+// SF-471: a fake bwrap that logs each launch's arguments (a line each) and fails its first `fails`
+// launches as bwrap does when Claude Code rewrote its config while bwrap set up the sandbox, its line
+// derived from the wrapper's hide of the config (the last --ro-bind /dev/null <path>), then runs the
+// command; a fake Codex that answers Clean and logs each run; and rewrap, each call a wrapper hiding
+// a new config (<root>/<home> <n>/.claude <n>.json) with its configBind under <root>/<home> <n>, counted.
+// split: bwrap writes its line in two pieces, a moment apart, cut inside the first multibyte
+// character of home (which then holds one), as a pipe may hand it on.
+async function configBindGate(name: string, fails: number, home = 'home', split = false): Promise<{ options: GateOptions; root: string; rewraps: () => number; launches: () => Promise<string[]>; runs: () => Promise<number> }> {
+  const root = join(temp, name);
+  const dir = join(root, 'iteration');
+  await mkdir(dir, { recursive: true });
+  const counter = join(root, 'fails');
+  await writeFile(counter, `${fails}\n`);
+  const [launchLog, runLog] = [join(root, 'launches'), join(root, 'runs')];
+  const bwrap = join(root, 'bwrap');
+  const prefix = "bwrap: Can't bind mount /oldroot/dev/null on /newroot";
+  const multibyte = [...`${root}/${home}`].findIndex((char) => Buffer.byteLength(char) > 1);
+  // The bytes of the first piece: up to and into the multibyte character, one byte of it.
+  const cut = Buffer.byteLength(prefix) + Buffer.byteLength([...`${root}/${home}`].slice(0, multibyte).join('')) + 1;
+  assert.ok(!split || multibyte !== -1, home);
+  await writeFile(bwrap, [
+    '#!/bin/sh',
+    // Codex's own arguments may hold newlines: one line a launch all the same.
+    `{ printf '%s' "$*" | tr '\\n' ' '; echo; } >> '${launchLog}'`,
+    `left=$(cat '${counter}')`,
+    'if [ "$left" -gt 0 ]; then',
+    `  echo $((left - 1)) > '${counter}'`,
+    '  hidden=',
+    '  while [ "$1" != "--" ]; do if [ "$1" = --ro-bind ] && [ "$2" = /dev/null ]; then hidden=$3; fi; shift; done',
+    `  line=$(printf "${prefix}%s: Unable to find \\"/newroot%s\\" in mount table" "$hidden" "$hidden")`,
+    ...(split
+      ? [`  printf '%s\\n' "$line" | head -c ${cut} >&2`, '  sleep 0.2', `  printf '%s\\n' "$line" | tail -c +${cut + 1} >&2`]
+      : [`  printf '%s\\n' "$line" >&2`]),
+    '  exit 1',
+    'fi',
+    'while [ "$1" != "--" ]; do shift; done',
+    'shift',
+    'exec "$@"',
+    '',
+  ].join('\n'));
+  const codex = join(root, 'codex');
+  await writeFile(codex, `#!${process.execPath}
+const { appendFileSync, writeFileSync } = require('node:fs');
+const argv = process.argv.slice(2);
+appendFileSync(${JSON.stringify(runLog)}, 'run\\n');
+process.stdin.resume();
+process.stdin.on('end', () => {
+  writeFileSync(argv[argv.indexOf('--output-last-message') + 1], JSON.stringify(${JSON.stringify(GATE_CLEAN)}));
+  process.exit(0);
+});
+`);
+  await chmod(bwrap, 0o755);
+  await chmod(codex, 0o755);
+  let rewraps = 0;
+  const wrapping = (n: number): GateSandbox => {
+    const [folder, entry] = [join(root, `${home} ${n}`), join(root, `${home} ${n}`, `.claude ${n}.json`)];
+    return { wrapper: ['--die-with-parent', '--ro-bind', '/', '/', '--ro-bind', '/dev/null', entry], listed: [], configBind: { source: '/dev/null', destination: entry, entry, home: folder } };
+  };
+  const options: GateOptions = {
+    codexPath: codex, cwd: dir, dir, model: undefined, timeoutMs: 30_000, signal: new AbortController().signal, bwrapPath: bwrap, platform: 'linux',
+    ...wrapping(0), rewrap: async () => wrapping((rewraps += 1)),
+  };
+  const lines = async (path: string): Promise<string[]> => (await readFile(path, 'utf8').catch(() => '')).split('\n').filter((line) => line !== '');
+  return { options, root, rewraps: () => rewraps, launches: () => lines(launchLog), runs: async () => (await lines(runLog)).length };
+}
+
+test('SF-471: the gate\'s bubblewrap that fails once on its hide of the config, rewritten meanwhile, starts again after a short wait under a wrapper built anew; Codex runs once and one config restart names the failed start\'s config under its home', async () => {
+  const { options, root, rewraps, launches, runs } = await configBindGate('gate-config-once', 1);
+  const restarts: SandboxRestart[] = [];
+  const started = Date.now();
+  const outcome = await runGate('the prompt', { ...options, onRestart: async (restart) => void restarts.push(restart) });
+  assert.ok(outcome.ok, JSON.stringify(outcome));
+  assert.deepEqual(outcome.output, GATE_CLEAN);
+  // Two launches, the second under the wrapper built anew: its hide of the new config, not the first's.
+  const launched = await launches();
+  assert.equal(launched.length, 2);
+  assert.ok(launched[0]!.includes(`--ro-bind /dev/null ${join(root, 'home 0', '.claude 0.json')} --`), launched[0]);
+  assert.ok(launched[1]!.includes(`--ro-bind /dev/null ${join(root, 'home 1', '.claude 1.json')} --`) && !launched[1]!.includes('.claude 0.json'), launched[1]);
+  assert.equal(rewraps(), 1);
+  assert.equal(await runs(), 1);
+  // The failed start's config, spelled ~ under its own home (home 0), not the rebuilt one's.
+  assert.deepEqual(restarts, [{ what: "The gate's sandbox", entry: '~/.claude 0.json', restart: 1, of: SANDBOX_RESTARTS, reason: 'config_bind' }]);
+  assert.ok(Date.now() - started >= 100);
+});
+
+test('SF-471: bwrap\'s line on a failed config bind, its config\'s path holding a multibyte character and the line handed on in two pieces cut inside that character, still matches: the gate starts again', async () => {
+  const { options, root, launches, runs } = await configBindGate('gate-config-split', 1, 'hôme', true);
+  const restarts: SandboxRestart[] = [];
+  const heard: string[] = [];
+  const outcome = await runGate('the prompt', { ...options, onStderr: (text) => void heard.push(text), onRestart: async (restart) => void restarts.push(restart) });
+  assert.ok(outcome.ok, JSON.stringify(outcome));
+  assert.equal((await launches()).length, 2);
+  assert.equal(await runs(), 1);
+  assert.deepEqual(restarts, [{ what: "The gate's sandbox", entry: '~/.claude 0.json', restart: 1, of: SANDBOX_RESTARTS, reason: 'config_bind' }]);
+  // The line came in two pieces, none of them holding a broken character.
+  const entry = join(root, 'hôme 0', '.claude 0.json');
+  assert.ok(heard.length >= 2, JSON.stringify(heard));
+  assert.equal(heard.join(''), `bwrap: Can't bind mount /oldroot/dev/null on /newroot${entry}: Unable to find "/newroot${entry}" in mount table\n`);
+  assert.ok(heard.every((text) => !text.includes('�')), JSON.stringify(heard));
+});
+
+test('SF-471: a gate cancelled while it waits to start again after a failed config bind starts no more: one launch, nothing built again or written, cancelled', async () => {
+  const { options, rewraps, launches, runs } = await configBindGate('gate-config-cancelled', 1);
+  const controller = new AbortController();
+  const restarts: SandboxRestart[] = [];
+  // Cancelled 60 ms after bwrap's line: its start has ended by then, and the wait (100 ms at least) still runs.
+  const onStderr = (text: string): void => void (text.includes('in mount table') && setTimeout(() => controller.abort(), 60));
+  const outcome = await runGate('the prompt', { ...options, signal: controller.signal, onStderr, onRestart: async (restart) => void restarts.push(restart) });
+  assert.ok(!outcome.ok && outcome.message === 'The gate was cancelled.', JSON.stringify(outcome));
+  assert.equal((await launches()).length, 1);
+  assert.equal(rewraps(), 0);
+  assert.equal(await runs(), 0);
+  assert.deepEqual(restarts, []);
+});

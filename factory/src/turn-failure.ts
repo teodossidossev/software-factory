@@ -32,8 +32,20 @@ export class VanishedEntryFailure extends TurnError {
   }
 }
 
-// A failed wrapper's failure (sandbox_unavailable by default): a VanishedEntryFailure when it names a vanished entry.
-export const sandboxFailure = (message: string, vanished: string | undefined, code = SANDBOX_UNAVAILABLE, diagnostics?: Diagnostics): TurnError => (vanished === undefined ? new TurnError(code, message, diagnostics) : new VanishedEntryFailure(code, message, vanished, diagnostics));
+// A classic wrapper that failed to start on the bind of Claude Code's global config, rewritten
+// meanwhile (configBind: the config's path; WrappedSpawn.configBindFailure): sandbox_unavailable with
+// bwrap's line, which the session starts again after a short wait (restartOnVanished).
+export class ConfigBindFailure extends TurnError {
+  constructor(code: string, message: string, readonly configBind: string, diagnostics?: Diagnostics) {
+    super(code, message, diagnostics);
+  }
+}
+
+// A failed wrapper's failure (sandbox_unavailable by default): a VanishedEntryFailure when it names a
+// vanished entry, else a ConfigBindFailure when it names a failed config bind (configBind).
+export const sandboxFailure = (message: string, vanished: string | undefined, code = SANDBOX_UNAVAILABLE, diagnostics?: Diagnostics, configBind?: string): TurnError => (
+  vanished !== undefined ? new VanishedEntryFailure(code, message, vanished, diagnostics) : configBind !== undefined ? new ConfigBindFailure(code, message, configBind, diagnostics) : new TurnError(code, message, diagnostics)
+);
 
 // A turn the session ended because a Bash call of it hung.
 export class StallError extends TurnError {

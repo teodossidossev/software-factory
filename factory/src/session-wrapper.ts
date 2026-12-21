@@ -11,7 +11,8 @@
 // The host's network namespace (Claude Code reaches the API) and no socket filter (the Bash sandbox,
 // a bwrap nested inside, makes its own sockets). A missing bwrap or a wrapper that does not start
 // fails the turn with sandbox_unavailable; Claude Code is never started unwrapped. A start that failed
-// on a denied entry gone since its denials were built (vanished) is the session's to start again.
+// on a denied entry gone since its denials were built (vanished) or on the bind of the global config
+// Claude Code rewrote meanwhile (configBindFailure) is the session's to start again.
 import type { SpawnedProcess, SpawnOptions } from '@anthropic-ai/claude-agent-sdk';
 import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
@@ -20,7 +21,7 @@ import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { Redactor } from './redact.js';
 import { homedir } from 'node:os';
 import { claudeConfigDir, claudeUserSettings, codexPackage, fixUp, hiding, mountPoint, type SandboxDenials } from './sandbox-denials.js';
-import { listedEntries, StartLine, startedCommand, vanishedEntry } from './sandbox-restart.js';
+import { type ConfigBind, configBindFailed, configBindOf, listedEntries, StartLine, startedCommand, vanishedEntry } from './sandbox-restart.js';
 import { WATCHED_PATHS, within } from './test-command.js';
 
 export const SANDBOX_UNAVAILABLE = 'sandbox_unavailable';
@@ -186,6 +187,12 @@ export class WrappedSpawn {
   #exitedCleanly = false;
   // The start line of the spawn (startedCommand): whether Claude Code may have started.
   #startLine: StartLine | undefined;
+  // The spawn's bind of the global config (configBindOf's self), its exit code, whether its child
+  // closed (its output whole) and whether its error output outgrew STDERR_KEPT.
+  #configBind: ConfigBind | undefined;
+  #exitCode: number | null | undefined;
+  #childClosed = false;
+  #overflowed = false;
 
   constructor(bwrapPath: string, denials: SandboxDenials, paths: Omit<WrapperPaths, 'executable'>) {
     this.#bwrap = bwrapPath;
@@ -198,6 +205,7 @@ export class WrappedSpawn {
     try {
       wrapper = implementerWrapper(this.#denials, { ...this.#paths, executable: claudeExecutable(options) });
       this.#listed = listedEntries(this.#denials.denyRead);
+      this.#configBind = configBindOf(wrapper, 'self', this.#paths.globalConfig, this.#paths.home);
     } catch (error) {
       this.#failed = `The Implementer's wrapper could not be built: ${error instanceof Error ? error.message : String(error)}`;
       throw error;
@@ -207,13 +215,18 @@ export class WrappedSpawn {
     const child = spawn(this.#bwrap, [...wrapper, ...chdir, '--', ...startedCommand(line.nonce, [options.command, ...options.args])], {
       cwd: options.cwd, env: options.env, signal: options.signal, stdio: ['pipe', 'pipe', 'pipe'],
     });
+    this.#exitCode = undefined;
+    this.#childClosed = false;
+    this.#overflowed = false;
     // bwrap's error output, the start line cut out.
     const kept = (text: string): void => {
+      this.#overflowed ||= this.#stderr.length + text.length > STDERR_KEPT;
       this.#stderr = (this.#stderr + text).slice(0, STDERR_KEPT);
     };
     this.#closed = new Promise((settle) => {
       child.once('close', () => {
         kept(line.end());
+        this.#childClosed = true;
         settle();
       });
       child.once('error', () => settle());
@@ -224,6 +237,7 @@ export class WrappedSpawn {
       this.#failed ??= `bwrap could not be started: ${error.message}`;
     });
     child.on('exit', (code) => {
+      this.#exitCode = code;
       if (code !== null && code !== 0) {
         this.#failed ??= `bwrap exited with code ${code} before Claude Code answered.`;
       }
@@ -232,9 +246,11 @@ export class WrappedSpawn {
     return child;
   };
 
-  // Why the wrapper failed, for a turn that ended before Claude Code answered: the first line of
-  // bwrap's error output (else what failed), redacted; undefined when it did not fail. Waits for
-  // bwrap's output to close, at most CLOSE_WAIT_MS, so its error line is in.
+  // Why the wrapper failed, for a turn that ended before Claude Code answered (its result): the first
+  // line of bwrap's error output (else what failed), redacted; the session fails the turn with it as
+  // sandbox_unavailable. Messages before the result (its system/init among them) do not count: bwrap
+  // may still fail after them. Undefined when it did not fail. Waits for bwrap's output to close, at
+  // most CLOSE_WAIT_MS, so its error line is in; past that wait it reports what it has.
   async failure(): Promise<string | undefined> {
     // A bwrap that exited 0 failed nothing: no wait.
     if (this.#exitedCleanly) {
@@ -259,5 +275,16 @@ export class WrappedSpawn {
   // ran. Read after failure(), which waits for that output.
   vanished(): string | undefined {
     return this.#failed === undefined || this.#startLine?.started !== false ? undefined : vanishedEntry(this.#stderr, this.#listed);
+  }
+
+  // The global config (its entry, ConfigBind) whose bind the wrapper's start failed on because Claude
+  // Code rewrote it meanwhile (configBindFailed: bwrap's line all the start wrote, unredacted): bwrap
+  // exited with a nonzero code, its child closed (its output whole, not cut at STDERR_KEPT) and the
+  // start line never came (StartLine), so Claude Code never ran; undefined otherwise, a start still
+  // open when failure() stopped waiting included. Read after failure().
+  configBindFailure(): string | undefined {
+    const bind = this.#configBind;
+    const failed = typeof this.#exitCode === 'number' && this.#exitCode !== 0 && this.#childClosed && !this.#overflowed && this.#startLine?.started === false;
+    return failed && bind !== undefined && configBindFailed(this.#stderr, bind) ? bind.entry : undefined;
   }
 }

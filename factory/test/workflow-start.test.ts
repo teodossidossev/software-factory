@@ -14,9 +14,11 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import fs from 'node:fs';
 import { cp, lstat, mkdir, readdir, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
-import { test } from 'node:test';
+import { syncBuiltinESMExports } from 'node:module';
+import { basename, delimiter, dirname, join } from 'node:path';
+import { mock, test } from 'node:test';
 import type { Config } from '../src/config.js';
 import { Execution } from '../src/execution.js';
 import { type Job, JobStore, TERMINAL_STATES } from '../src/jobs.js';
@@ -29,7 +31,11 @@ import { prepareWorkflowSnapshot, readVerifiedSnapshot, readWorkflowSnapshot, wo
 import { skillClaim } from '../src/workflow-skills.js';
 import { contentDigest, materializeSkillSource, openMirror, readSkillFiles } from '../src/skill-source-store.js';
 import { ControlPart } from '../src/execution/control.js';
-import { prepareRestartClaim, restartClaimBytes } from '../src/execution/workflow-budget.js';
+import { Core } from '../src/execution/core.js';
+import { discardRestartHold } from '../src/execution/restart-retirement.js';
+import { ClaimBudgets, prepareRestartClaim, restartClaimBytes } from '../src/execution/workflow-budget.js';
+import { inspectWorkspaceEngine, setWorkspaceEngine } from '../src/workspace-engine.js';
+import { RetirementError, removeOwnWorktree, restoreRetiredWorktree, retireWorktree } from '../src/worktree.js';
 import { FactoryError } from '../src/errors.js';
 import { agentLaunchFor } from '../src/execution/workflow-agent-launch.js';
 import { pinnedLaunch } from '../src/execution/workflow-skill-launch.js';
@@ -1090,6 +1096,1284 @@ test('budget fuse at the claim: a Restart whose switch no longer validates is re
     assert.ok(old.worktree !== null && (await exists(old.worktree)), 'the old worktree stays');
     assert.equal(git(w.repo, 'branch', '--list', old.branch).trim().replace(/^[*+ ]+/, ''), old.branch);
   } finally {
+    await shutdown(w);
+  }
+});
+
+// ------------------------------------------------------------------ Restart's reversible retirement
+
+// The Git calls the trap below recognizes: retirement's `branch --move <old> sf-retired/…` (by its
+// backup destination), `worktree list --porcelain -z`, the discard's `branch -D sf-retired/…`, a
+// branch tip lookup (`for-each-ref … refs/heads/<name>`, backups excluded), a HEAD inspection
+// (`symbolic-ref -q HEAD`), `worktree repair`, `worktree unlock`, `worktree add`, `worktree lock`
+// the restore's `branch --move sf-retired/… <old>` (unmove) and the branch check's
+// `rev-parse --verify --quiet refs/heads/<name>` (verify, backups excluded).
+type GitCall = 'move' | 'list' | 'delete' | 'tip' | 'head' | 'repair' | 'unlock' | 'add' | 'lock' | 'unmove' | 'verify';
+
+interface TrapOptions {
+  pause?: GitCall;
+  // The match of pause that pauses (1: the first).
+  nth?: number;
+  fail?: GitCall | GitCall[];
+  // With fail: only this match of the fail calls fails (1: the first); every other one runs.
+  failNth?: number;
+  failAfter?: GitCall;
+  // A branch move that moves only the ref (update-ref), then exits 1: cut off before Git renames the branch's settings.
+  refOnly?: GitCall;
+  // With refOnly: the branch's settings under the name it moves from are removed too, so neither name keeps them.
+  dropSettings?: boolean;
+}
+
+// A delegating git put first on PATH: the nth call of pause writes ready and waits for release;
+// every call of fail (one call or several; with failNth only that match) exits 1 without running; every call of failAfter runs,
+// then exits 1; refOnly and dropSettings as above. Every recognized call is logged ("<call> <last
+// argument>", calls()). restore releases it and puts PATH back.
+async function gitTrap(world: World, { pause, nth = 1, fail, failNth, failAfter, refOnly, dropSettings = false }: TrapOptions): Promise<{ ready: string; release: () => Promise<void>; restore: () => Promise<void>; calls: () => Promise<string[]> }> {
+  const dir = join(world.env.home, `git-trap-${Date.now()}`);
+  await mkdir(dir, { recursive: true });
+  const real = spawnSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).stdout.trim();
+  const ready = join(dir, 'ready');
+  const released = join(dir, 'release');
+  const log = join(dir, 'calls');
+  await writeFile(join(dir, 'git'), [
+    '#!/bin/bash',
+    'call=""',
+    'last="${!#}"',
+    'case " $* " in',
+    '  *" branch --move sf-retired/"*) call=unmove ;;',
+    '  *" branch --move "*) [[ "$last" == sf-retired/* ]] && call=move ;;',
+    '  *" worktree lock "*) call=lock ;;',
+    '  *" worktree list --porcelain -z "*) call=list ;;',
+    '  *" branch -D sf-retired/"*) call=delete ;;',
+    '  *" rev-parse --verify --quiet refs/heads/"*) [[ "$last" != refs/heads/sf-retired/* && "$last" != *^* ]] && call=verify ;;',
+    '  *" for-each-ref "*) [[ "$last" == refs/heads/* && "$last" != refs/heads/sf-retired/* ]] && call=tip ;;',
+    '  *" symbolic-ref -q HEAD "*) call=head ;;',
+    '  *" worktree repair "*) call=repair ;;',
+    '  *" worktree unlock "*) call=unlock ;;',
+    '  *" worktree add "*) call=add ;;',
+    'esac',
+    `if [ -n "$call" ]; then echo "$call $last" >> "${log}"; fi`,
+    `if [ -n "$call" ] && [ "$call" = "${pause ?? ''}" ]; then`,
+    '  n=1',
+    `  while ! mkdir "${dir}/seen-$n" 2>/dev/null; do n=$((n + 1)); done`,
+    `  if [ "$n" = "${nth}" ]; then`,
+    `    : > "${ready}"`,
+    `    while [ ! -e "${released}" ]; do sleep 0.05; done`,
+    '  fi',
+    'fi',
+    `if [ -n "$call" ] && [ "$call" = "${refOnly ?? ''}" ]; then`,
+    '  from="${@: -2:1}"',
+    `  oid=$("${real}" rev-parse --verify "refs/heads/$from") && "${real}" update-ref "refs/heads/$last" "$oid" && "${real}" update-ref -d "refs/heads/$from"`,
+    ...(dropSettings ? [`  "${real}" config --remove-section "branch.$from"`] : []),
+    '  echo "git trap: $call cut off after the ref moved" >&2; exit 1',
+    'fi',
+    `if [ -n "$call" ] && [[ " ${[fail ?? []].flat().join(' ')} " == *" $call "* ]]; then`,
+    ...(failNth === undefined ? [] : [
+      '  n=1',
+      `  while ! mkdir "${dir}/failed-$n" 2>/dev/null; do n=$((n + 1)); done`,
+      `  if [ "$n" = "${failNth}" ]; then echo "git trap: $call refused" >&2; exit 1; fi`,
+    ]),
+    ...(failNth === undefined ? ['  echo "git trap: $call refused" >&2; exit 1'] : []),
+    'fi',
+    `if [ -n "$call" ] && [ "$call" = "${failAfter ?? ''}" ]; then "${real}" "$@" >/dev/null 2>&1; echo "git trap: $call failed after its change" >&2; exit 1; fi`,
+    `exec "${real}" "$@"`,
+    '',
+  ].join('\n'), { mode: 0o755 });
+  const path = process.env.PATH;
+  process.env.PATH = `${dir}${delimiter}${path ?? ''}`;
+  const release = (): Promise<void> => writeFile(released, '');
+  return { ready, release, calls: async () => (await readFile(log, 'utf8').catch(() => '')).split('\n').filter((line) => line !== ''), restore: async () => {
+    await release();
+    process.env.PATH = path;
+  } };
+}
+
+type Outcome = { result: Awaited<ReturnType<Execution['restart']>> } | { error: unknown };
+
+// A Restart held in Git at call (after its claim was prepared, before the final engine selection)
+// while during runs; its outcome once released, with the trap's log of recognized calls. options:
+// the trap's others (nth: which match of call pauses).
+async function pausedRestart(world: World, ticket: string, keepFiles: boolean, call: GitCall, during: () => Promise<void>, options: Omit<TrapOptions, 'pause'> = {}): Promise<Outcome & { calls: string[] }> {
+  const trap = await gitTrap(world, { ...options, pause: call });
+  try {
+    let settled = false;
+    const outcome = world.execution.restart('app', ticket, keepFiles).then((result): Outcome => ({ result }), (error: unknown): Outcome => ({ error })).finally(() => {
+      settled = true;
+    });
+    while (!settled && !(await exists(trap.ready))) {
+      await new Promise((done) => setTimeout(done, 50));
+    }
+    assert.equal(settled, false, `the Restart did not pause at ${call}`);
+    await during();
+    await trap.release();
+    return { ...(await outcome), calls: await trap.calls() };
+  } finally {
+    await trap.restore();
+  }
+}
+
+function refusalOf(outcome: Outcome): { code: string; message: string } {
+  assert.ok('error' in outcome, `the Restart was not refused: ${JSON.stringify(outcome)}`);
+  const { code, message } = outcome.error as { code: string; message: string };
+  return { code, message };
+}
+
+// Every kind of change in the old worktree: staged, unstaged, untracked, ignored, and an
+// initialized submodule with a change of its own.
+async function dirty(world: World, worktree: string): Promise<void> {
+  const sub = join(world.env.home, `sub-${basename(worktree)}`);
+  git(world.env.home, 'init', '-q', '-b', 'main', sub);
+  await writeFile(join(sub, 's.txt'), 's\n');
+  git(sub, 'add', '.');
+  git(sub, 'commit', '-q', '-m', 'sub');
+  git(worktree, '-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', sub, 'sub');
+  await writeFile(join(worktree, 'sub', 's.txt'), 'changed in the submodule\n');
+  await writeFile(join(worktree, 'staged.txt'), 'staged\n');
+  git(worktree, 'add', 'staged.txt');
+  await writeFile(join(worktree, 'README.md'), 'unstaged\n');
+  await writeFile(join(worktree, 'untracked.txt'), 'untracked\n');
+  await writeFile(join(worktree, 'ignored.log'), 'ignored\n');
+}
+
+// What a complete reversal leaves as it was: the old run's job.json and snapshot bytes, its archives,
+// the checkout's registrations, refs and branch settings, the old worktree's HEAD, status (ignored
+// files included), index and submodule, the kept files' staging and any hold beside the worktree.
+async function oldRun(world: World, ticket: string, worktree: string): Promise<Record<string, unknown>> {
+  const dir = world.jobs.dir('app', ticket);
+  const there = await exists(worktree);
+  return {
+    job: (await readFile(join(dir, 'job.json'))).toString('base64'),
+    snapshot: (await readFile(join(dir, 'workflow.snapshot.json'))).toString('base64'),
+    archives: (await readdir(join(world.env.state, 'jobs', 'app'))).filter((name) => name.startsWith(`${ticket}.`)),
+    worktrees: git(world.repo, 'worktree', 'list', '--porcelain'),
+    refs: git(world.repo, 'for-each-ref', '--format=%(refname) %(objectname)'),
+    config: spawnSync('git', ['config', '--get-regexp', '^branch\\.'], { cwd: world.repo, encoding: 'utf8' }).stdout,
+    head: there ? `${spawnSync('git', ['symbolic-ref', '-q', 'HEAD'], { cwd: worktree, encoding: 'utf8' }).stdout}${git(worktree, 'rev-parse', 'HEAD')}` : null,
+    status: there ? git(worktree, 'status', '--porcelain', '--ignored', '--untracked-files=all') : null,
+    index: there ? git(worktree, 'diff', '--cached') : null,
+    sub: (await exists(join(worktree, 'sub'))) ? git(join(worktree, 'sub'), 'status', '--porcelain') : null,
+    staging: (await readdir(join(world.env.state, 'tmp')).catch(() => [] as string[])).filter((name) => name.startsWith(`restart-${ticket}-`)),
+    holds: (await readdir(dirname(worktree)).catch(() => [] as string[])).filter((name) => name.startsWith('.retired-')),
+  };
+}
+
+// A started and aborted job of the ticket (the workspace's engine as it is).
+async function abortedJob(world: World, ticket: string): Promise<Job> {
+  await putTask(world, ticket);
+  await world.execution.start('app', ticket);
+  await world.execution.abort('app', ticket, false);
+  return (await world.jobs.read('app', ticket))!;
+}
+
+async function breakEngineSettings(world: World): Promise<void> {
+  await mkdir(join(world.env.state, 'workspace-engines'), { recursive: true, mode: 0o700 });
+  await writeFile(join(world.env.state, 'workspace-engines', 'app.json'), 'not json');
+}
+
+test('retirement: a Restart refused at its last check (the overlay broken while Git sets the branch aside: invalid_content) puts the old run back whole with --keep-files: job, snapshot, registration, HEAD, tip, staged, unstaged, untracked, ignored and submodule changes, no archive, no staging', TIMEOUT, async () => {
+  const w = await world('wf-retire-routing');
+  try {
+    await workflowWorkspace(w);
+    const old = await abortedJob(w, 'V-1');
+    await dirty(w, old.worktree!);
+    const before = await oldRun(w, 'V-1', old.worktree!);
+    const outcome = await pausedRestart(w, 'V-1', true, 'move', async () => {
+      await mkdir(join(w.env.config, 'workflows'), { recursive: true });
+      await writeFile(join(w.env.config, 'workflows', 'app.yaml'), 'schema_version: [\n');
+    });
+    const refusal = refusalOf(outcome);
+    assert.equal(refusal.code, 'invalid_content', refusal.message);
+    assert.doesNotMatch(refusal.message, /Recovery|files kept/);
+    assert.deepEqual(await oldRun(w, 'V-1', old.worktree!), before);
+  } finally {
+    await shutdown(w);
+  }
+});
+
+test('retirement: engine settings broken while Git sets the branch aside refuse with engine_settings_invalid and the old run is put back whole without --keep-files', TIMEOUT, async () => {
+  const w = await world('wf-retire-settings');
+  try {
+    const old = await abortedJob(w, 'V-2');
+    await dirty(w, old.worktree!);
+    const before = await oldRun(w, 'V-2', old.worktree!);
+    const refusal = refusalOf(await pausedRestart(w, 'V-2', false, 'move', () => breakEngineSettings(w)));
+    assert.equal(refusal.code, 'engine_settings_invalid', refusal.message);
+    assert.doesNotMatch(refusal.message, /Recovery/);
+    assert.deepEqual(await oldRun(w, 'V-2', old.worktree!), before);
+  } finally {
+    await shutdown(w);
+  }
+});
+
+test('retirement: a recorded switch to classic while Git sets the branch aside archives the old run and launches classic at the same path and branch; the hold is dropped', TIMEOUT, async () => {
+  const w = await world('wf-retire-rollback');
+  try {
+    await workflowWorkspace(w);
+    const old = await abortedJob(w, 'V-3');
+    const outcome = await pausedRestart(w, 'V-3', false, 'move', async () => {
+      const written = await setWorkspaceEngine('app', { mode: 'classic' }, 'cli', { root: w.env.state, configRoot: w.env.config });
+      assert.equal(written.changed, true);
+    });
+    assert.ok('result' in outcome, JSON.stringify(outcome));
+    const { result } = outcome;
+    assert.deepEqual([result.worktree, result.branch, result.branch_deleted, result.state], [old.worktree, old.branch, old.branch, 'working']);
+    const job = (await w.jobs.read('app', 'V-3'))!;
+    assert.deepEqual([job.engine, job.created_at !== old.created_at], ['classic', true]);
+    assert.equal((await readdir(join(w.env.state, 'jobs', 'app'))).filter((name) => name.startsWith('V-3.')).length, 1);
+    assert.deepEqual((await readdir(dirname(old.worktree!))).filter((name) => name.startsWith('.retired-')), []);
+    assert.equal(git(w.repo, 'for-each-ref', 'refs/heads/sf-retired/'), '');
+    assert.equal(git(old.worktree!, 'symbolic-ref', 'HEAD').trim(), `refs/heads/${old.branch}`);
+    assert.doesNotMatch(git(w.repo, 'worktree', 'list', '--porcelain'), /locked/);
+  } finally {
+    await shutdown(w);
+  }
+});
+
+test('retirement: a switch to classic whose rollback claim could not be prepared refuses with that failure after the switch, and the old run is put back', TIMEOUT, async () => {
+  const w = await world('wf-retire-rollback-failed');
+  const original = ClaimBudgets.prototype.prepare;
+  let armed = false;
+  ClaimBudgets.prototype.prepare = async function (this: ClaimBudgets, ...args: Parameters<ClaimBudgets['prepare']>) {
+    if (armed && args[0] === 'classic') {
+      throw new FactoryError('budget_unavailable', 'The classic claim could not be prepared.');
+    }
+    return original.apply(this, args);
+  };
+  try {
+    await workflowWorkspace(w);
+    const old = await abortedJob(w, 'V-4');
+    const before = await oldRun(w, 'V-4', old.worktree!);
+    armed = true;
+    const refusal = refusalOf(await pausedRestart(w, 'V-4', false, 'move', async () => {
+      await setWorkspaceEngine('app', { mode: 'classic' }, 'cli', { root: w.env.state, configRoot: w.env.config });
+    }));
+    assert.deepEqual(refusal, { code: 'budget_unavailable', message: 'The classic claim could not be prepared.' });
+    assert.deepEqual(await oldRun(w, 'V-4', old.worktree!), before);
+  } finally {
+    ClaimBudgets.prototype.prepare = original;
+    await shutdown(w);
+  }
+});
+
+test('retirement: a recorded switch to workflow while Git sets the branch aside refuses a classic Restart (restart_failed) and the old run is put back', TIMEOUT, async () => {
+  const w = await world('wf-retire-activation');
+  try {
+    const factory = join(w.env.home, 'factory-checkout');
+    await mkdir(factory, { recursive: true });
+    await saveRegistry({ workspaces: { app: { read_checkout: w.repo, work_checkout: w.repo }, 'software-factory': { read_checkout: factory, work_checkout: factory } } }, w.env.config);
+    const at = '2026-12-12T10:00:00.000Z';
+    await mkdir(join(w.env.state, 'workspace-engines'), { recursive: true, mode: 0o700 });
+    await writeFile(join(w.env.state, 'workspace-engines', 'software-factory.json'), JSON.stringify({
+      schema_version: 1, workspace: 'software-factory', mode: 'workflow', revision: 1, history: [{ mode: 'workflow', revision: 1, at, actor: 'user', via: 'cli', canaries: [`F-1@${at}`, `F-2@${at}`] }],
+    }), { mode: 0o600 });
+    const old = await abortedJob(w, 'V-5');
+    assert.equal(old.engine, 'classic');
+    // Two eligible canaries of app at its current classic revision (0).
+    for (const ticket of ['C-1', 'C-2']) {
+      await w.jobs.write({
+        workspace: 'app', ticket, branch: `${ticket}-x`, base: 'main', continues: null, builds_on: null, builds_on_commit: null, base_commit: null, target_commit: null, worktree: null,
+        prepared_commit: null, mr_attempts: 0, mr_conflict_turn: false, state: 'ready_for_human_review', iteration: 1, fixes: 0, gate_fixes: 0, gate_tokens: 0, session_id: null,
+        created_at: at, updated_at: at, mr: null, engine: 'workflow', canary_revision: 0,
+      } as Job);
+    }
+    const before = await oldRun(w, 'V-5', old.worktree!);
+    const options = { root: w.env.state, configRoot: w.env.config };
+    const refusal = refusalOf(await pausedRestart(w, 'V-5', false, 'move', async () => {
+      const digest = (await inspectWorkspaceEngine('app', ['C-1', 'C-2'], options)).inspection_sha256;
+      assert.ok(digest !== null);
+      const written = await setWorkspaceEngine('app', { mode: 'workflow', yes: true, canaries: [`C-1@${at}`, `C-2@${at}`], inspection_sha256: digest }, 'cli', options);
+      assert.deepEqual([written.mode, written.changed], ['workflow', true]);
+    }));
+    assert.deepEqual(refusal, { code: 'restart_failed', message: 'The workspace switched to the workflow engine while the old run was retired; restart the job again.' });
+    assert.deepEqual(await oldRun(w, 'V-5', old.worktree!), before);
+  } finally {
+    await shutdown(w);
+  }
+});
+
+test('retirement: a branch move that fails after the worktree was moved aside is undone: restart_failed naming the step, the old run as it was, no staging', TIMEOUT, async () => {
+  const w = await world('wf-retire-compensate');
+  try {
+    const old = await abortedJob(w, 'V-6');
+    await dirty(w, old.worktree!);
+    const before = await oldRun(w, 'V-6', old.worktree!);
+    const trap = await gitTrap(w, { fail: 'move' });
+    let refusal: { code: string; message: string };
+    try {
+      refusal = refusalOf(await w.execution.restart('app', 'V-6', true).then((result): Outcome => ({ result }), (error: unknown): Outcome => ({ error })));
+    } finally {
+      await trap.restore();
+    }
+    assert.equal(refusal.code, 'restart_failed');
+    assert.match(refusal.message, new RegExp(`^The restart failed while moving the branch ${old.branch} aside: git branch --move ${old.branch} sf-retired/app/V-6-[0-9a-f]{8} failed: git trap: move refused\\. Everything was put back; the old worktree and branch are as they were\\.$`));
+    assert.deepEqual(await oldRun(w, 'V-6', old.worktree!), before);
+  } finally {
+    await shutdown(w);
+  }
+});
+
+test('retirement: a final refusal that finds the original path taken keeps its code, names the hold and keeps the staged files', TIMEOUT, async () => {
+  const w = await world('wf-retire-occupied');
+  try {
+    const old = await abortedJob(w, 'V-7');
+    await writeFile(join(old.worktree!, 'kept.txt'), 'kept\n');
+    const job = await readFile(join(w.jobs.dir('app', 'V-7'), 'job.json'));
+    const refusal = refusalOf(await pausedRestart(w, 'V-7', true, 'move', async () => {
+      await mkdir(old.worktree!, { recursive: true });
+      await writeFile(join(old.worktree!, 'other.txt'), 'someone else\n');
+      await breakEngineSettings(w);
+    }));
+    assert.equal(refusal.code, 'engine_settings_invalid');
+    const found = new RegExp(`^workspace-engines/app\\.json is not JSON; fix or remove it \\(missing is classic\\)\\. Restoring the old worktree and branch failed while checking that the original names are free: the old worktree's path is taken\\. Recovery: the old worktree is held at (\\S+); the old branch ${old.branch} is kept as (sf-retired/app/V-7-[0-9a-f]{8}) \\(([0-9a-f]{40})\\)\\. The files kept from the old worktree are in (\\S+)\\.$`).exec(refusal.message);
+    assert.ok(found !== null, refusal.message);
+    const [, held, backup, tip, kept] = found;
+    assert.equal(await readFile(join(held!, 'kept.txt'), 'utf8'), 'kept\n');
+    assert.equal(git(w.repo, 'rev-parse', backup!).trim(), tip);
+    assert.equal(await readFile(join(kept!, 'kept.txt'), 'utf8'), 'kept\n');
+    assert.equal(await readFile(join(old.worktree!, 'other.txt'), 'utf8'), 'someone else\n');
+    assert.deepEqual(await readFile(join(w.jobs.dir('app', 'V-7'), 'job.json')), job);
+    assert.equal(git(w.repo, 'branch', '--list', old.branch).trim(), '');
+  } finally {
+    await shutdown(w);
+  }
+});
+
+test('retirement: a backup branch that cannot be deleted after the claim is logged with its location; the launch goes on and branch_deleted names the freed branch', TIMEOUT, async () => {
+  const w = await world('wf-retire-discard');
+  const logged = mock.method(console, 'error', () => undefined);
+  try {
+    const old = await abortedJob(w, 'V-8');
+    const tip = git(w.repo, 'rev-parse', old.branch).trim();
+    const trap = await gitTrap(w, { fail: 'delete' });
+    let result: Awaited<ReturnType<Execution['restart']>>;
+    try {
+      result = await w.execution.restart('app', 'V-8');
+    } finally {
+      await trap.restore();
+    }
+    assert.deepEqual([result.state, result.worktree, result.branch, result.branch_deleted], ['working', old.worktree, old.branch, old.branch]);
+    const backups = git(w.repo, 'for-each-ref', '--format=%(refname:short) %(objectname)', 'refs/heads/sf-retired/').trim();
+    assert.match(backups, new RegExp(`^sf-retired/app/V-8-[0-9a-f]{8} ${tip}$`));
+    const warning = logged.mock.calls.map((each) => String(each.arguments[0])).find((text) => text.includes('not fully discarded'));
+    assert.match(warning ?? '', new RegExp(`^app/V-8: The old run's hold was not fully discarded: git branch -D ${backups.split(' ')[0]} failed: git trap: delete refused\\. Recovery: the old branch ${old.branch} is kept as ${backups.split(' ')[0]} \\(${tip}\\)\\.$`));
+    assert.deepEqual((await readdir(dirname(old.worktree!))).filter((name) => name.startsWith('.retired-')), []);
+  } finally {
+    logged.mock.restore();
+    await shutdown(w);
+  }
+});
+
+test('retirement: a detached old worktree whose branch is gone is put back detached, the branch not recreated (paused at retirement\'s first worktree list, --keep-files staging removed)', TIMEOUT, async () => {
+  const w = await world('wf-retire-detached');
+  try {
+    const old = await abortedJob(w, 'V-9');
+    git(old.worktree!, 'checkout', '-q', '--detach');
+    git(w.repo, 'branch', '-D', old.branch);
+    const before = await oldRun(w, 'V-9', old.worktree!);
+    // With --keep-files the first worktree list is checkRetirable's, before preparation: the second is retirement's.
+    const outcome = await pausedRestart(w, 'V-9', true, 'list', () => breakEngineSettings(w), { nth: 2 });
+    const refusal = refusalOf(outcome);
+    assert.equal(refusal.code, 'engine_settings_invalid', refusal.message);
+    // Retired after the pause (locked, moved aside and repaired to the hold), then put back (repaired at its path, unlocked).
+    // Branch lookups left out: the branch check's and retirement's confirmation that the branch is absent.
+    assert.deepEqual(outcome.calls.filter((call) => !/^(verify|tip) /.test(call)).slice(0, 3), ['list -z', 'list -z', `lock ${old.worktree}`]);
+    const moves = outcome.calls.filter((call) => /^(lock|repair|unlock|move|unmove) /.test(call));
+    assert.equal(moves.length, 4, moves.join('\n'));
+    assert.equal(moves[0], `lock ${old.worktree}`);
+    assert.match(moves[1]!, new RegExp(`^repair ${dirname(old.worktree!)}/\\.retired-V-9-[0-9a-f]{8}$`));
+    assert.deepEqual(moves.slice(2), [`repair ${old.worktree}`, `unlock ${old.worktree}`]);
+    assert.equal(spawnSync('git', ['symbolic-ref', '-q', 'HEAD'], { cwd: old.worktree! }).status, 1);
+    assert.equal(git(w.repo, 'branch', '--list', old.branch).trim(), '');
+    assert.deepEqual(await oldRun(w, 'V-9', old.worktree!), before);
+    assert.match(before.worktrees as string, /\ndetached\n/);
+  } finally {
+    await shutdown(w);
+  }
+});
+
+test('retirement: with the old directory and branch both gone, the stale registration is held and put back and an unrelated stale one is never pruned; neither directory nor branch is recreated', TIMEOUT, async () => {
+  const w = await world('wf-retire-stale');
+  try {
+    const old = await abortedJob(w, 'V-10');
+    const unrelated = join(w.env.home, 'unrelated');
+    git(w.repo, 'worktree', 'add', '-q', '--detach', unrelated);
+    await rm(unrelated, { recursive: true, force: true });
+    await rm(old.worktree!, { recursive: true, force: true });
+    git(w.repo, 'update-ref', '-d', `refs/heads/${old.branch}`);
+    const before = await oldRun(w, 'V-10', old.worktree!);
+    assert.equal((before.worktrees as string).match(/^prunable /gm)?.length, 2);
+    const refusal = refusalOf(await pausedRestart(w, 'V-10', false, 'list', () => breakEngineSettings(w)));
+    assert.equal(refusal.code, 'engine_settings_invalid', refusal.message);
+    assert.deepEqual(await oldRun(w, 'V-10', old.worktree!), before);
+    assert.equal(await exists(old.worktree!), false);
+  } finally {
+    await shutdown(w);
+  }
+});
+
+const settle = <T>(work: Promise<T>): Promise<{ result: T } | { error: unknown }> => work.then((result) => ({ result }), (error: unknown) => ({ error }));
+
+// work with the git trap of options first on PATH; PATH put back after.
+async function trapped<T>(world: World, options: Parameters<typeof gitTrap>[1], work: () => Promise<T>): Promise<T> {
+  const trap = await gitTrap(world, options);
+  try {
+    return await work();
+  } finally {
+    await trap.restore();
+  }
+}
+
+async function restoreFailure(retired: Parameters<typeof restoreRetiredWorktree>[0]): Promise<RetirementError> {
+  const error = await restoreRetiredWorktree(retired).then(() => undefined, (failure: unknown) => failure);
+  assert.ok(error instanceof RetirementError, `the restore did not fail with a RetirementError: ${String(error)}`);
+  assert.equal(error.restored, false);
+  return error;
+}
+
+test('retirement: a tip lookup of the old branch that fails after the branch check passed refuses the Restart before any change (restart_failed, restored), the old run as it was', TIMEOUT, async () => {
+  const w = await world('wf-retire-tip');
+  try {
+    const old = await abortedJob(w, 'V-11');
+    const before = await oldRun(w, 'V-11', old.worktree!);
+    const outcome = await trapped(w, { fail: 'tip' }, () => settle(w.execution.restart('app', 'V-11')));
+    const refusal = refusalOf(outcome);
+    assert.equal(refusal.code, 'restart_failed');
+    assert.match(refusal.message, new RegExp(`^The restart was refused: inspecting the old worktree failed: git for-each-ref \\S+ refs/heads/${old.branch} failed: git trap: tip refused\\. Nothing was changed\\.$`));
+    assert.equal((outcome as { error: RetirementError }).error.restored, true);
+    assert.deepEqual(await oldRun(w, 'V-11', old.worktree!), before);
+  } finally {
+    await shutdown(w);
+  }
+});
+
+test('retirement: a branch check under the retirement\'s Git lock that fails to look up the existing branch refuses the Restart before any change once the branch is found (restart_failed, restored), the old run as it was', TIMEOUT, async () => {
+  const w = await world('wf-retire-verify');
+  try {
+    const old = await abortedJob(w, 'V-30');
+    await writeFile(join(old.worktree!, 'kept.txt'), 'kept\n');
+    const before = await oldRun(w, 'V-30', old.worktree!);
+    // The first lookup is the Restart's own branch check, the second the one repeated under the retirement's Git lock.
+    const outcome = await trapped(w, { fail: 'verify', failNth: 2 }, () => settle(w.execution.restart('app', 'V-30', true)));
+    const refusal = refusalOf(outcome);
+    assert.equal(refusal.code, 'restart_failed');
+    assert.equal(refusal.message, `The restart was refused: the branch ${old.branch} exists, though the branch check found none; run the restart again. Nothing was changed.`);
+    assert.equal((outcome as { error: RetirementError }).error.restored, true);
+    assert.deepEqual(await oldRun(w, 'V-30', old.worktree!), before);
+    assert.equal((await w.jobs.read('app', 'V-30'))!.state, 'aborted');
+  } finally {
+    await shutdown(w);
+  }
+});
+
+test('retirement: a restore never moves back a backup whose tip changed nor counts a removed backup as restored; the other steps still put the worktree back', TIMEOUT, async () => {
+  const w = await world('wf-retire-backup-changed');
+  try {
+    const old = await abortedJob(w, 'V-12');
+    const tip = git(w.repo, 'rev-parse', old.branch).trim();
+    const retired = await retireWorktree(w.repo, old.worktree!, old.branch, 'app', 'V-12');
+    const moved = git(w.repo, '-c', 'user.name=t', '-c', 'user.email=t@example.com', 'commit-tree', `${tip}^{tree}`, '-p', tip, '-m', 'moved').trim();
+    git(w.repo, 'update-ref', `refs/heads/${retired.backup}`, moved);
+    const changed = await restoreFailure(retired);
+    for (const part of [
+      `moving the branch ${old.branch} back (${retired.backup} points at ${moved}, not at ${tip}; it was left as it is)`,
+      `the branch ${old.branch} is not back`,
+      `Recovery: the old branch ${old.branch} is kept as ${retired.backup} (${moved}).`,
+    ]) {
+      assert.ok(changed.message.includes(part), `${part}\nnot in\n${changed.message}`);
+    }
+    assert.equal(git(w.repo, 'rev-parse', retired.backup).trim(), moved);
+    assert.equal(git(w.repo, 'branch', '--list', old.branch).trim(), '');
+    // The steps after the branch went on: the worktree is back at its path, registered and unlocked.
+    assert.deepEqual([await exists(retired.held!), await exists(join(old.worktree!, 'README.md'))], [false, true]);
+    assert.match(git(w.repo, 'worktree', 'list', '--porcelain'), new RegExp(`^worktree ${old.worktree}$`, 'm'));
+    assert.doesNotMatch(git(w.repo, 'worktree', 'list', '--porcelain'), /^locked/m);
+
+    const gone = await abortedJob(w, 'V-13');
+    const removed = await retireWorktree(w.repo, gone.worktree!, gone.branch, 'app', 'V-13');
+    git(w.repo, 'update-ref', '-d', `refs/heads/${removed.backup}`);
+    const lost = await restoreFailure(removed);
+    assert.ok(lost.message.startsWith('Restoring the old worktree and branch failed while checking the result: '), lost.message);
+    assert.ok(lost.message.includes(`the branch ${gone.branch} is not back`), lost.message);
+    assert.doesNotMatch(lost.message, /Recovery/);
+    assert.equal(await exists(join(gone.worktree!, 'README.md')), true);
+  } finally {
+    await shutdown(w);
+  }
+});
+
+test('retirement: a HEAD inspection that fails during a restore is reported, not ignored; run again it puts the retargeted HEAD back without creating the branch', TIMEOUT, async () => {
+  const w = await world('wf-retire-head');
+  try {
+    const old = await abortedJob(w, 'V-14');
+    git(w.repo, 'update-ref', '-d', `refs/heads/${old.branch}`);
+    const retired = await retireWorktree(w.repo, old.worktree!, null, 'app', 'V-14');
+    assert.equal(retired.retarget, `refs/heads/${old.branch}`);
+    const error = await trapped(w, { fail: 'head' }, () => restoreFailure(retired));
+    for (const part of [
+      'failed while retargeting the held HEAD back (git symbolic-ref -q HEAD failed: git trap: head refused)',
+      'the old worktree\'s HEAD could not be inspected (git symbolic-ref -q HEAD failed: git trap: head refused)',
+    ]) {
+      assert.ok(error.message.includes(part), `${part}\nnot in\n${error.message}`);
+    }
+    await restoreRetiredWorktree(retired);
+    assert.equal(git(old.worktree!, 'symbolic-ref', 'HEAD').trim(), `refs/heads/${old.branch}`);
+    assert.equal(git(w.repo, 'for-each-ref', `refs/heads/${old.branch}`, 'refs/heads/sf-retired/'), '');
+  } finally {
+    await shutdown(w);
+  }
+});
+
+test('retirement: a restore that finds a branch created since on the absent ref the held HEAD was on leaves that branch and the hold as they are (restored false, the hold named); once the branch is gone again it puts the HEAD back', TIMEOUT, async () => {
+  const w = await world('wf-retire-absent-created');
+  try {
+    const old = await abortedJob(w, 'V-33');
+    git(w.repo, 'update-ref', '-d', `refs/heads/${old.branch}`);
+    const retired = await retireWorktree(w.repo, old.worktree!, null, 'app', 'V-33');
+    assert.equal(retired.retarget, `refs/heads/${old.branch}`);
+    const other = git(w.repo, 'commit-tree', 'HEAD^{tree}', '-m', 'someone else\'s').trim();
+    git(w.repo, 'update-ref', `refs/heads/${old.branch}`, other);
+    const error = await restoreFailure(retired);
+    assert.equal(error.message, `Restoring the old worktree and branch failed while checking that the original names are free: the branch ${old.branch} is taken, though the old worktree's HEAD was on it while it was absent. Recovery: the old worktree is held at ${retired.held}.`);
+    assert.equal(git(w.repo, 'rev-parse', `refs/heads/${old.branch}`).trim(), other);
+    assert.equal(git(retired.held!, 'symbolic-ref', 'HEAD').trim(), `refs/heads/${retired.backup}`);
+    assert.equal(await exists(old.worktree!), false);
+    assert.match(git(w.repo, 'worktree', 'list', '--porcelain'), new RegExp(`^locked ${retired.reason}$`, 'm'));
+    git(w.repo, 'update-ref', '-d', `refs/heads/${old.branch}`);
+    await restoreRetiredWorktree(retired);
+    assert.equal(git(old.worktree!, 'symbolic-ref', 'HEAD').trim(), `refs/heads/${old.branch}`);
+    assert.equal(git(w.repo, 'for-each-ref', `refs/heads/${old.branch}`, 'refs/heads/sf-retired/'), '');
+  } finally {
+    await shutdown(w);
+  }
+});
+
+test('retirement: a branch created on the absent ref while the restore runs (after its names were checked) makes the restoration incomplete, naming the branch', TIMEOUT, async () => {
+  const w = await world('wf-retire-absent-race');
+  try {
+    const old = await abortedJob(w, 'V-34');
+    git(w.repo, 'update-ref', '-d', `refs/heads/${old.branch}`);
+    const retired = await retireWorktree(w.repo, old.worktree!, null, 'app', 'V-34');
+    const other = git(w.repo, 'commit-tree', 'HEAD^{tree}', '-m', 'someone else\'s').trim();
+    // Paused at the restore's repair of the original registration: the HEAD is back on the absent ref by then.
+    const trap = await gitTrap(w, { pause: 'repair' });
+    let error: unknown;
+    try {
+      let settled = false;
+      const pending = restoreRetiredWorktree(retired).then(() => undefined, (failure: unknown) => failure).finally(() => {
+        settled = true;
+      });
+      while (!settled && !(await exists(trap.ready))) {
+        await new Promise((done) => setTimeout(done, 50));
+      }
+      assert.equal(settled, false, 'the restore did not pause at its repair');
+      git(w.repo, 'update-ref', `refs/heads/${old.branch}`, other);
+      await trap.release();
+      error = await pending;
+    } finally {
+      await trap.restore();
+    }
+    assert.ok(error instanceof RetirementError, String(error));
+    assert.equal(error.restored, false);
+    assert.equal(error.message, `Restoring the old worktree and branch failed while checking the result: the branch ${old.branch} exists (${other}), though it was absent when the old worktree's HEAD was set aside.`);
+    assert.equal(git(w.repo, 'rev-parse', `refs/heads/${old.branch}`).trim(), other);
+  } finally {
+    await shutdown(w);
+  }
+});
+
+test('retirement: a directory put at the original path while the restore moves the branch back (after its names were checked) is never replaced: it and the hold stay, the restoration is incomplete; once it is gone a second restore puts the old run back', TIMEOUT, async () => {
+  const w = await world('wf-retire-path-race');
+  try {
+    const old = await abortedJob(w, 'V-37');
+    await dirty(w, old.worktree!);
+    const before = await oldRun(w, 'V-37', old.worktree!);
+    const retired = await retireWorktree(w.repo, old.worktree!, old.branch, 'app', 'V-37');
+    // Paused at the restore's move back of the branch: the original path was found free before it.
+    const trap = await gitTrap(w, { pause: 'unmove' });
+    let error: unknown;
+    try {
+      let settled = false;
+      const pending = restoreRetiredWorktree(retired).then(() => undefined, (failure: unknown) => failure).finally(() => {
+        settled = true;
+      });
+      while (!settled && !(await exists(trap.ready))) {
+        await new Promise((done) => setTimeout(done, 50));
+      }
+      assert.equal(settled, false, 'the restore did not pause at its move back of the branch');
+      await mkdir(old.worktree!);
+      await trap.release();
+      error = await pending;
+    } finally {
+      await trap.restore();
+    }
+    assert.ok(error instanceof RetirementError, String(error));
+    assert.equal(error.restored, false);
+    assert.equal(error.message, `Restoring the old worktree and branch failed while moving the old worktree back (the old worktree's path is taken; what is there was left as it is): the old worktree is not back at ${old.worktree}. Recovery: the old worktree is held at ${retired.held}.`);
+    // The occupant stays as it was (empty), the hold keeps the old worktree with its registration and the restart's lock.
+    assert.deepEqual(await readdir(old.worktree!), []);
+    assert.equal(await readFile(join(retired.held!, 'untracked.txt'), 'utf8'), 'untracked\n');
+    assert.match(git(w.repo, 'worktree', 'list', '--porcelain'), new RegExp(`worktree ${retired.held}\\n[^]*?locked sf restart: held at ${retired.held}`));
+    // As the message says: the path freed, the restore run again puts the old run back whole.
+    await rm(old.worktree!, { recursive: true });
+    await restoreRetiredWorktree(retired);
+    assert.deepEqual(await oldRun(w, 'V-37', old.worktree!), before);
+  } finally {
+    await shutdown(w);
+  }
+});
+
+test('retirement: a restore whose repair fails names the registration still to repair and its lock; one whose unlock fails after unlocking is complete', TIMEOUT, async () => {
+  const w = await world('wf-retire-repair');
+  try {
+    const old = await abortedJob(w, 'V-15');
+    const before = await oldRun(w, 'V-15', old.worktree!);
+    const retired = await retireWorktree(w.repo, old.worktree!, old.branch, 'app', 'V-15');
+    const error = await trapped(w, { fail: 'repair' }, () => restoreFailure(retired));
+    assert.equal(error.message, `Restoring the old worktree and branch failed while repairing the original registration (git worktree repair ${old.worktree} failed: git trap: repair refused): the old worktree at ${old.worktree} is not registered with Git (its registration still names ${retired.held} and is locked by the restart); git worktree repair ${old.worktree} reconnects it.`);
+    // As the message says: repaired by hand, the restore run again releases its lock.
+    git(w.repo, 'worktree', 'repair', old.worktree!);
+    await restoreRetiredWorktree(retired);
+    assert.deepEqual(await oldRun(w, 'V-15', old.worktree!), before);
+
+    const next = await abortedJob(w, 'V-16');
+    const nextBefore = await oldRun(w, 'V-16', next.worktree!);
+    const held = await retireWorktree(w.repo, next.worktree!, next.branch, 'app', 'V-16');
+    await trapped(w, { failAfter: 'unlock' }, () => restoreRetiredWorktree(held));
+    assert.deepEqual(await oldRun(w, 'V-16', next.worktree!), nextBefore);
+  } finally {
+    await shutdown(w);
+  }
+});
+
+test('retirement: an old worktree directory Git does not know is refused (restart_failed) before anything is staged, with and without --keep-files', TIMEOUT, async () => {
+  const w = await world('wf-retire-unregistered');
+  try {
+    const old = await abortedJob(w, 'V-17');
+    git(w.repo, 'worktree', 'remove', '--force', old.worktree!);
+    await mkdir(old.worktree!, { recursive: true });
+    await writeFile(join(old.worktree!, 'stray.txt'), 'stray\n');
+    for (const keepFiles of [true, false]) {
+      const refusal = refusalOf(await settle(w.execution.restart('app', 'V-17', keepFiles)));
+      assert.deepEqual(refusal, { code: 'restart_failed', message: 'The restart was refused: the old worktree directory exists but Git does not know it as a worktree; move it away first. Nothing was changed.' });
+      assert.deepEqual((await readdir(join(w.env.state, 'tmp')).catch(() => [] as string[])).filter((name) => name.startsWith('restart-V-17-')), []);
+      assert.equal((await w.jobs.read('app', 'V-17'))!.state, 'aborted');
+      assert.equal(await readFile(join(old.worktree!, 'stray.txt'), 'utf8'), 'stray\n');
+    }
+  } finally {
+    await shutdown(w);
+  }
+});
+
+test('hooks at the claim: a workspace switched to workflow while Restart\'s runner stops has the fresh snapshot\'s hooks checked before anything is retired (invalid_content); the old run stays as it was', TIMEOUT, async () => {
+  const w = await world('wf-retire-hooks-switch');
+  const original = ControlPart.prototype.endSession;
+  try {
+    await hookOverlay(w);
+    await engineHistory(w, ['workflow', 'classic']);
+    await hookScript(w, undefined);
+    const old = await abortedJob(w, 'V-18');
+    assert.equal(old.engine, 'classic');
+    const before = await oldRun(w, 'V-18', old.worktree!);
+    ControlPart.prototype.endSession = async function (this: ControlPart, ...args: Parameters<ControlPart['endSession']>) {
+      await engineHistory(w, ['workflow', 'classic', 'workflow']);
+      return original.apply(this, args);
+    };
+    assert.deepEqual(refusalOf(await settle(w.execution.restart('app', 'V-18'))), missingHook);
+    assert.deepEqual(await oldRun(w, 'V-18', old.worktree!), before);
+  } finally {
+    ControlPart.prototype.endSession = original;
+    await shutdown(w);
+  }
+});
+
+test('retirement: a Restart whose new job is aborted while its worktree is made removes only that worktree (job_ended); an unrelated stale registration is never pruned', TIMEOUT, async () => {
+  const w = await world('wf-retire-launch-ended');
+  try {
+    const old = await abortedJob(w, 'V-19');
+    const unrelated = join(w.env.home, 'unrelated');
+    git(w.repo, 'worktree', 'add', '-q', '--detach', unrelated);
+    await rm(unrelated, { recursive: true, force: true });
+    const refusal = refusalOf(await pausedRestart(w, 'V-19', false, 'add', async () => {
+      await w.execution.abort('app', 'V-19', false);
+    }));
+    assert.equal(refusal.code, 'job_ended', refusal.message);
+    assert.equal(await exists(old.worktree!), false);
+    const list = git(w.repo, 'worktree', 'list', '--porcelain');
+    assert.match(list, new RegExp(`^worktree ${unrelated}$`, 'm'));
+    assert.doesNotMatch(list, new RegExp(`^worktree ${old.worktree}$`, 'm'));
+  } finally {
+    await shutdown(w);
+  }
+});
+
+test('retirement: a Restart --keep-files whose new job is aborted while its worktree is made, the Git lock of that worktree\'s removal not taken or not released, still ends job_ended naming the kept files; the lock failure is logged', TIMEOUT, async () => {
+  const w = await world('wf-retire-launch-ended-lock');
+  const logged = mock.method(console, 'error', () => undefined);
+  let failing: ReturnType<typeof mock.method> | undefined;
+  try {
+    for (const [ticket, phase] of [['V-35', 'taken'], ['V-36', 'released']] as const) {
+      const old = await abortedJob(w, ticket);
+      await writeFile(join(old.worktree!, 'kept.txt'), 'kept\n');
+      const original = Core.prototype.gitLocked;
+      const refusal = refusalOf(await pausedRestart(w, ticket, true, 'add', async () => {
+        await w.execution.abort('app', ticket, false);
+        // The next Git lock is the removal's of the worktree the launch made: it fails once, the later ones run.
+        let calls = 0;
+        failing = mock.method(Core.prototype, 'gitLocked', async function (this: Core, workspace: string, work: () => Promise<unknown>) {
+          calls += 1;
+          if (calls === 1 && phase === 'taken') {
+            throw new Error('the Git lock could not be taken');
+          }
+          const result = await original.call(this, workspace, work);
+          if (calls === 1) {
+            throw new Error('the Git lock could not be released');
+          }
+          return result;
+        });
+      }));
+      failing!.mock.restore();
+      assert.equal(refusal.code, 'job_ended', refusal.message);
+      const found = new RegExp(`^The job for app/${ticket} ended while it was starting\\. The files kept from the previous job are in (\\S+)\\.$`).exec(refusal.message);
+      assert.ok(found !== null, refusal.message);
+      assert.equal(await readFile(join(found[1]!, 'kept.txt'), 'utf8'), 'kept\n');
+      assert.ok(logged.mock.calls.some((each) => String(each.arguments[0]) === `app/${ticket}: the Git lock around removing the worktree failed: the Git lock could not be ${phase}`));
+      // A lock not taken removed nothing; one not released removed the worktree first.
+      assert.equal(await exists(old.worktree!), phase === 'taken');
+    }
+  } finally {
+    failing?.mock.restore();
+    logged.mock.restore();
+    await shutdown(w);
+  }
+});
+
+test('removing a launch\'s own worktree whose directory is gone leaves a locked registration in place with a warning; an unlocked one goes', TIMEOUT, async () => {
+  const w = await world('wf-remove-own-locked');
+  try {
+    const gone = join(w.env.home, 'gone');
+    git(w.repo, 'worktree', 'add', '-q', '--detach', gone);
+    git(w.repo, 'worktree', 'lock', '--reason', 'kept on purpose', gone);
+    await rm(gone, { recursive: true, force: true });
+    assert.equal(await removeOwnWorktree(w.repo, gone), `The worktree's registration is locked (kept on purpose), so it was left in place though its directory is gone; git worktree unlock ${gone} releases it.`);
+    const list = git(w.repo, 'worktree', 'list', '--porcelain');
+    assert.match(list, new RegExp(`^worktree ${gone}$`, 'm'));
+    assert.match(list, /^locked kept on purpose$/m);
+    git(w.repo, 'worktree', 'unlock', gone);
+    assert.equal(await removeOwnWorktree(w.repo, gone), undefined);
+    assert.doesNotMatch(git(w.repo, 'worktree', 'list', '--porcelain'), new RegExp(`^worktree ${gone}$`, 'm'));
+  } finally {
+    await shutdown(w);
+  }
+});
+
+test('retirement: another checkout on the old branch name whose ref is absent refuses the Restart before retirement (restart_failed), the old run as it was', TIMEOUT, async () => {
+  const w = await world('wf-retire-absent-taken');
+  try {
+    const old = await abortedJob(w, 'V-20');
+    git(old.worktree!, 'checkout', '-q', '--detach');
+    git(w.repo, 'branch', '-D', old.branch);
+    const other = join(w.env.home, 'other');
+    git(w.repo, 'worktree', 'add', '-q', '--detach', other);
+    git(other, 'symbolic-ref', 'HEAD', `refs/heads/${old.branch}`);
+    const before = await oldRun(w, 'V-20', old.worktree!);
+    assert.deepEqual(refusalOf(await settle(w.execution.restart('app', 'V-20', true))), {
+      code: 'restart_failed', message: `The restart was refused: the branch ${old.branch} is checked out in another checkout; switch that checkout off it first. Nothing was changed.`,
+    });
+    assert.deepEqual(await oldRun(w, 'V-20', old.worktree!), before);
+  } finally {
+    await shutdown(w);
+  }
+});
+
+test('retirement: a move back of the branch cut off after its ref moved leaves its settings under the backup name: the restoration is incomplete, the settings named and the staged files kept', TIMEOUT, async () => {
+  const w = await world('wf-retire-config');
+  try {
+    const old = await abortedJob(w, 'V-21');
+    git(w.repo, 'config', `branch.${old.branch}.description`, 'kept settings');
+    await writeFile(join(old.worktree!, 'kept.txt'), 'kept\n');
+    const refusal = refusalOf(await pausedRestart(w, 'V-21', true, 'move', () => breakEngineSettings(w), { refOnly: 'unmove' }));
+    assert.equal(refusal.code, 'engine_settings_invalid', refusal.message);
+    const found = new RegExp(`moving the branch ${old.branch} back \\(git branch --move (sf-retired/app/V-21-[0-9a-f]{8}) ${old.branch} failed: git trap: unmove cut off after the ref moved\\).* Recovery: the old branch ${old.branch}'s settings are kept under branch\\.\\1 in the checkout's Git config\\. The files kept from the old worktree are in (\\S+)\\.$`).exec(refusal.message);
+    assert.ok(found !== null, refusal.message);
+    const [, backup, kept] = found;
+    assert.equal(git(w.repo, 'config', `branch.${backup}.description`).trim(), 'kept settings');
+    assert.equal(spawnSync('git', ['config', `branch.${old.branch}.description`], { cwd: w.repo }).status, 1);
+    assert.notEqual(git(w.repo, 'branch', '--list', old.branch).trim(), '');
+    assert.equal(await readFile(join(kept!, 'kept.txt'), 'utf8'), 'kept\n');
+  } finally {
+    await shutdown(w);
+  }
+});
+
+test('retirement: a move back of the branch cut off after its ref moved, its settings under neither name: the restoration is incomplete, the missing settings named and the staged files kept', TIMEOUT, async () => {
+  const w = await world('wf-retire-config-lost');
+  try {
+    const old = await abortedJob(w, 'V-24');
+    git(w.repo, 'config', `branch.${old.branch}.description`, 'lost settings');
+    await writeFile(join(old.worktree!, 'kept.txt'), 'kept\n');
+    const refusal = refusalOf(await pausedRestart(w, 'V-24', true, 'move', () => breakEngineSettings(w), { refOnly: 'unmove', dropSettings: true }));
+    assert.equal(refusal.code, 'engine_settings_invalid', refusal.message);
+    const found = new RegExp(`moving the branch ${old.branch} back \\(git branch --move (sf-retired/app/V-24-[0-9a-f]{8}) ${old.branch} failed: git trap: unmove cut off after the ref moved\\): .*the old branch ${old.branch}'s settings are not back under branch\\.${old.branch} in the checkout's Git config\\. The files kept from the old worktree are in (\\S+)\\.$`).exec(refusal.message);
+    assert.ok(found !== null, refusal.message);
+    const [, backup, kept] = found;
+    assert.equal(spawnSync('git', ['config', `branch.${backup}.description`], { cwd: w.repo }).status, 1);
+    assert.equal(spawnSync('git', ['config', `branch.${old.branch}.description`], { cwd: w.repo }).status, 1);
+    assert.notEqual(git(w.repo, 'branch', '--list', old.branch).trim(), '');
+    assert.equal(await readFile(join(kept!, 'kept.txt'), 'utf8'), 'kept\n');
+  } finally {
+    await shutdown(w);
+  }
+});
+
+// Core's Git lock, the nth call's release failing after its work ran (the real lock released); the mock and the failures it gave.
+function releaseFailsAt(nth: number): { failing: ReturnType<typeof mock.method>; failed: Error[] } {
+  const original = Core.prototype.gitLocked;
+  const failed: Error[] = [];
+  let calls = 0;
+  const failing = mock.method(Core.prototype, 'gitLocked', async function (this: Core, workspace: string, work: () => Promise<unknown>) {
+    calls += 1;
+    const outcome = await original.call(this, workspace, work).then((result) => ({ result }), (error: unknown) => ({ error }));
+    if (calls === nth) {
+      const release = new Error('the Git lock could not be released');
+      failed.push(release);
+      throw release;
+    }
+    if ('error' in outcome) {
+      throw outcome.error;
+    }
+    return outcome.result;
+  });
+  return { failing, failed };
+}
+
+test('retirement: a retirement that fails part way, its compensation incomplete, then its Git lock failing to release keeps the retirement\'s error and the staged files', TIMEOUT, async () => {
+  const w = await world('wf-retire-fail-release');
+  const logged = mock.method(console, 'error', () => undefined);
+  let failing: ReturnType<typeof mock.method> | undefined;
+  try {
+    const old = await abortedJob(w, 'V-25');
+    await writeFile(join(old.worktree!, 'kept.txt'), 'kept\n');
+    // The Restart's Git locks: its branch check, checkRetirable, then the retirement's, whose callback rejects and whose release fails.
+    const lock = releaseFailsAt(3);
+    failing = lock.failing;
+    const refusal = refusalOf(await trapped(w, { fail: ['move', 'unlock'] }, () => settle(w.execution.restart('app', 'V-25', true))));
+    failing.mock.restore();
+    assert.equal(lock.failed.length, 1);
+    assert.equal(refusal.code, 'restart_failed');
+    const found = new RegExp(`^The restart failed while moving the branch ${old.branch} aside: .*git trap: move refused\\. Putting it back failed too: Restoring the old worktree and branch failed while unlocking the original registration \\(.*git trap: unlock refused\\): the old worktree's registration is still locked by the restart; git worktree unlock ${old.worktree} releases it\\. The files kept from the old worktree are in (\\S+)\\.$`).exec(refusal.message);
+    assert.ok(found !== null, refusal.message);
+    assert.equal(await readFile(join(found[1]!, 'kept.txt'), 'utf8'), 'kept\n');
+    assert.ok(logged.mock.calls.some((each) => String(each.arguments[0]) === 'app/V-25: the workspace\'s Git lock could not be released: the Git lock could not be released'));
+    assert.equal((await w.jobs.read('app', 'V-25'))!.state, 'aborted');
+  } finally {
+    failing?.mock.restore();
+    logged.mock.restore();
+    await shutdown(w);
+  }
+});
+
+test('retirement: a restore after a final refusal that fails, then its Git lock failing to release keeps the restore\'s error naming what is not back', TIMEOUT, async () => {
+  const w = await world('wf-restore-fail-release');
+  const logged = mock.method(console, 'error', () => undefined);
+  let failing: ReturnType<typeof mock.method> | undefined;
+  try {
+    const old = await abortedJob(w, 'V-26');
+    await writeFile(join(old.worktree!, 'kept.txt'), 'kept\n');
+    // The Restart's Git locks: its branch check, checkRetirable, the retirement's, then the restore's, whose callback rejects and whose release fails.
+    const lock = releaseFailsAt(4);
+    failing = lock.failing;
+    const refusal = refusalOf(await pausedRestart(w, 'V-26', true, 'move', () => breakEngineSettings(w), { fail: 'unlock' }));
+    failing.mock.restore();
+    assert.equal(lock.failed.length, 1);
+    assert.equal(refusal.code, 'engine_settings_invalid', refusal.message);
+    const found = new RegExp(` Restoring the old worktree and branch failed while unlocking the original registration \\(.*git trap: unlock refused\\): the old worktree's registration is still locked by the restart; git worktree unlock ${old.worktree} releases it\\. The files kept from the old worktree are in (\\S+)\\.$`).exec(refusal.message);
+    assert.ok(found !== null, refusal.message);
+    assert.equal(await readFile(join(found[1]!, 'kept.txt'), 'utf8'), 'kept\n');
+    assert.ok(logged.mock.calls.some((each) => String(each.arguments[0]) === 'app/V-26: the workspace\'s Git lock could not be released: the Git lock could not be released'));
+    assert.equal((await w.jobs.read('app', 'V-26'))!.state, 'aborted');
+  } finally {
+    failing?.mock.restore();
+    logged.mock.restore();
+    await shutdown(w);
+  }
+});
+
+test('retirement: a retirement fully undone after its branch move failed, then its Git lock failing to release, is not reported put back: the failing step kept, the release named by its code, the staged files kept', TIMEOUT, async () => {
+  const w = await world('wf-retire-undone-release');
+  const logged = mock.method(console, 'error', () => undefined);
+  let failing: ReturnType<typeof mock.method> | undefined;
+  try {
+    const old = await abortedJob(w, 'V-29');
+    await writeFile(join(old.worktree!, 'kept.txt'), 'kept\n');
+    const before = await oldRun(w, 'V-29', old.worktree!);
+    // The Restart's Git locks: its branch check, checkRetirable, then the retirement's, whose callback rejects (undone) and whose release fails.
+    const lock = releaseFailsAt(3);
+    failing = lock.failing;
+    const refusal = refusalOf(await trapped(w, { fail: 'move' }, () => settle(w.execution.restart('app', 'V-29', true))));
+    failing.mock.restore();
+    assert.equal(lock.failed.length, 1);
+    assert.equal(refusal.code, 'restart_failed');
+    const found = new RegExp(`^The restart failed while moving the branch ${old.branch} aside: git branch --move ${old.branch} sf-retired/app/V-29-[0-9a-f]{8} failed: git trap: move refused\\. The workspace's Git lock could not be released afterwards \\(an unexpected error\\), so the old worktree and branch are not confirmed as they were; check them before relying on them\\. The files kept from the old worktree are in (\\S+)\\.$`).exec(refusal.message);
+    assert.ok(found !== null, refusal.message);
+    assert.doesNotMatch(refusal.message, /Everything was put back/);
+    assert.equal(await readFile(join(found[1]!, 'kept.txt'), 'utf8'), 'kept\n');
+    const after = await oldRun(w, 'V-29', old.worktree!);
+    assert.equal((after.staging as string[]).length, 1);
+    assert.deepEqual(after, { ...before, staging: after.staging });
+    assert.ok(logged.mock.calls.some((each) => String(each.arguments[0]) === 'app/V-29: the workspace\'s Git lock could not be released: the Git lock could not be released'));
+  } finally {
+    failing?.mock.restore();
+    logged.mock.restore();
+    await shutdown(w);
+  }
+});
+
+// Every removal of a path that matches fails (EIO), the path left in place; undo puts rm back and
+// removes the paths left.
+function rmFails(match: (path: string) => boolean): { failed: string[]; undo: () => Promise<void> } {
+  const original = fs.promises.rm;
+  const failed: string[] = [];
+  fs.promises.rm = async (path, options) => {
+    if (match(String(path))) {
+      failed.push(String(path));
+      throw Object.assign(new Error(`EIO: i/o error, rm '${String(path)}'`), { code: 'EIO' });
+    }
+    return original(path, options);
+  };
+  syncBuiltinESMExports();
+  return { failed, undo: async () => {
+    fs.promises.rm = original;
+    syncBuiltinESMExports();
+    for (const path of new Set(failed)) {
+      await original(path, { recursive: true, force: true });
+    }
+  } };
+}
+
+// Every release of the lock file named name fails (rmFails).
+const lockReleaseFails = (name: string): ReturnType<typeof rmFails> => rmFails((path) => basename(path) === name);
+
+test('retirement: a final refusal (engine settings broken) whose engine lock then fails to release keeps engine_settings_invalid, the release logged; the old run is put back whole and the staging removed', TIMEOUT, async () => {
+  const w = await world('wf-retire-engine-release');
+  const logged = mock.method(console, 'error', () => undefined);
+  let lock: ReturnType<typeof lockReleaseFails> | undefined;
+  try {
+    const old = await abortedJob(w, 'V-27');
+    await dirty(w, old.worktree!);
+    const before = await oldRun(w, 'V-27', old.worktree!);
+    const refusal = refusalOf(await pausedRestart(w, 'V-27', true, 'move', async () => {
+      await breakEngineSettings(w);
+      lock = lockReleaseFails('workspace-engines.lock');
+    }));
+    const failed = lock!.failed.length;
+    await lock!.undo();
+    lock = undefined;
+    assert.equal(failed, 1);
+    assert.equal(refusal.code, 'engine_settings_invalid', refusal.message);
+    assert.doesNotMatch(refusal.message, /Recovery|kept from the old worktree/);
+    assert.deepEqual(await oldRun(w, 'V-27', old.worktree!), before);
+    assert.ok(logged.mock.calls.some((each) => /^app: the workspace engines' lock could not be released: EIO: /.test(String(each.arguments[0]))));
+  } finally {
+    await lock?.undo();
+    logged.mock.restore();
+    await shutdown(w);
+  }
+});
+
+test('retirement: a Restart whose recheck refuses (another run recorded while its runner stopped) and whose decision lock then fails to release keeps invalid_state, the release logged; nothing retired, the staging removed', TIMEOUT, async () => {
+  const w = await world('wf-recheck-release');
+  const logged = mock.method(console, 'error', () => undefined);
+  let lock: ReturnType<typeof lockReleaseFails> | undefined;
+  try {
+    const old = await abortedJob(w, 'V-28');
+    await writeFile(join(old.worktree!, 'kept.txt'), 'kept\n');
+    const before = await oldRun(w, 'V-28', old.worktree!);
+    // Paused at checkRetirable's worktree list, before the staging and the recheck.
+    const outcome = await pausedRestart(w, 'V-28', true, 'list', async () => {
+      await w.jobs.write({ ...old, created_at: '2026-12-18T00:00:00.000Z' });
+      lock = lockReleaseFails('decision-app-V-28.lock');
+    });
+    const failed = lock!.failed.length;
+    await lock!.undo();
+    lock = undefined;
+    assert.equal(failed, 1);
+    const refusal = refusalOf(outcome);
+    assert.equal(refusal.code, 'invalid_state', refusal.message);
+    assert.equal(refusal.message, 'The job changed while its runner stopped; it is aborted. Look at it again before a Restart.');
+    assert.deepEqual({ ...(await oldRun(w, 'V-28', old.worktree!)), job: before.job }, before);
+    assert.ok(logged.mock.calls.some((each) => /^app\/V-28: the restart's decision lock could not be released: EIO: /.test(String(each.arguments[0]))));
+  } finally {
+    await lock?.undo();
+    logged.mock.restore();
+    await shutdown(w);
+  }
+});
+
+const notFinished = (branch: string, ticket: string, cleanup: string): RegExp => new RegExp(`^The restart failed while moving the branch ${branch} aside: git branch --move ${branch} sf-retired/app/${ticket}-[0-9a-f]{8} failed: git trap: move refused\\. ${cleanup} \\(EIO\\) afterwards, so the restart did not finish cleaning up; check the old worktree and branch before relying on them\\.$`);
+
+test('retirement: a retirement fully undone after its branch move failed, then the kept files\' staging failing to be removed, is not reported put back: the failing step kept, the removal named by its code and logged', TIMEOUT, async () => {
+  const w = await world('wf-retire-undone-staging');
+  const logged = mock.method(console, 'error', () => undefined);
+  let removal: ReturnType<typeof rmFails> | undefined;
+  try {
+    const old = await abortedJob(w, 'V-31');
+    await writeFile(join(old.worktree!, 'kept.txt'), 'kept\n');
+    const before = await oldRun(w, 'V-31', old.worktree!);
+    removal = rmFails((path) => basename(path).startsWith('restart-V-31-'));
+    const outcome = await trapped(w, { fail: 'move' }, () => settle(w.execution.restart('app', 'V-31', true)));
+    const failed = removal.failed.length;
+    await removal.undo();
+    removal = undefined;
+    assert.equal(failed, 1);
+    const refusal = refusalOf(outcome);
+    assert.equal(refusal.code, 'restart_failed');
+    assert.match(refusal.message, notFinished(old.branch, 'V-31', 'The kept files\' staging could not be removed'));
+    assert.equal((outcome as { error: RetirementError }).error.restored, false);
+    assert.deepEqual(await oldRun(w, 'V-31', old.worktree!), before);
+    assert.ok(logged.mock.calls.some((each) => /^app\/V-31: the kept files' staging \S+ could not be removed: EIO: /.test(String(each.arguments[0]))));
+  } finally {
+    await removal?.undo();
+    logged.mock.restore();
+    await shutdown(w);
+  }
+});
+
+test('retirement: a retirement fully undone after its branch move failed, then the decision lock failing to release, is not reported put back: the failing step kept, the release named by its code and logged, the staging removed', TIMEOUT, async () => {
+  const w = await world('wf-retire-undone-decision');
+  const logged = mock.method(console, 'error', () => undefined);
+  let lock: ReturnType<typeof lockReleaseFails> | undefined;
+  try {
+    const old = await abortedJob(w, 'V-32');
+    await writeFile(join(old.worktree!, 'kept.txt'), 'kept\n');
+    const before = await oldRun(w, 'V-32', old.worktree!);
+    // Paused at the branch move, the decision lock held since the recheck; the move then fails.
+    const outcome = await pausedRestart(w, 'V-32', true, 'move', async () => {
+      lock = lockReleaseFails('decision-app-V-32.lock');
+    }, { fail: 'move' });
+    const failed = lock!.failed.length;
+    await lock!.undo();
+    lock = undefined;
+    assert.equal(failed, 1);
+    const refusal = refusalOf(outcome);
+    assert.equal(refusal.code, 'restart_failed');
+    assert.match(refusal.message, notFinished(old.branch, 'V-32', 'The restart\'s decision lock could not be released'));
+    assert.equal((outcome as { error: RetirementError }).error.restored, false);
+    assert.deepEqual(await oldRun(w, 'V-32', old.worktree!), before);
+    assert.ok(logged.mock.calls.some((each) => /^app\/V-32: the restart's decision lock could not be released: EIO: /.test(String(each.arguments[0]))));
+  } finally {
+    await lock?.undo();
+    logged.mock.restore();
+    await shutdown(w);
+  }
+});
+
+test('retirement: a Git lock that fails to release after the retirement is not an untouched refusal: restart_failed naming the hold, the staged files kept', TIMEOUT, async () => {
+  const w = await world('wf-retire-lock-release');
+  const logged = mock.method(console, 'error', () => undefined);
+  let failing: ReturnType<typeof mock.method> | undefined;
+  try {
+    const old = await abortedJob(w, 'V-22');
+    await writeFile(join(old.worktree!, 'kept.txt'), 'kept\n');
+    const original = Core.prototype.gitLocked;
+    let calls = 0;
+    // The Restart's Git locks: its branch check, checkRetirable, then the retirement's, whose release fails.
+    failing = mock.method(Core.prototype, 'gitLocked', async function (this: Core, workspace: string, work: () => Promise<unknown>) {
+      calls += 1;
+      const result = await original.call(this, workspace, work);
+      if (calls === 3) {
+        throw new Error('the Git lock could not be released');
+      }
+      return result;
+    });
+    const refusal = refusalOf(await settle(w.execution.restart('app', 'V-22', true)));
+    failing.mock.restore();
+    assert.equal(refusal.code, 'restart_failed');
+    const found = new RegExp(`^The restart failed \\(an unexpected error\\)\\. Recovery: the old worktree is held at (\\S+); the old branch ${old.branch} is kept as sf-retired/app/V-22-[0-9a-f]{8} \\([0-9a-f]{40}\\)\\. The files kept from the old worktree are in (\\S+)\\.$`).exec(refusal.message);
+    assert.ok(found !== null, refusal.message);
+    assert.equal(await readFile(join(found[1]!, 'kept.txt'), 'utf8'), 'kept\n');
+    assert.equal(await readFile(join(found[2]!, 'kept.txt'), 'utf8'), 'kept\n');
+    assert.equal((await w.jobs.read('app', 'V-22'))!.state, 'aborted');
+  } finally {
+    failing?.mock.restore();
+    logged.mock.restore();
+    await shutdown(w);
+  }
+});
+
+test('retirement: a discard whose Git lock is not acquired logs the hold\'s surviving locations and returns, so the launch goes on', TIMEOUT, async () => {
+  const w = await world('wf-retire-discard-lock');
+  const logged = mock.method(console, 'error', () => undefined);
+  try {
+    const old = await abortedJob(w, 'V-23');
+    const tip = git(w.repo, 'rev-parse', old.branch).trim();
+    const retired = await retireWorktree(w.repo, old.worktree!, old.branch, 'app', 'V-23');
+    assert.equal(await discardRestartHold({ gitLocked: () => Promise.reject(new Error('The Git lock could not be taken.')) }, 'app', 'V-23', retired, join(w.config.stateDir, 'locks', 'git-app.lock')), undefined);
+    const warning = logged.mock.calls.map((each) => String(each.arguments[0])).find((text) => text.startsWith('app/V-23:'));
+    assert.equal(warning, `app/V-23: The Git lock could not be taken. The old run's hold was not discarded. Recovery: the old worktree is held at ${retired.held}; the old branch ${old.branch} is kept as ${retired.backup} (${tip}).`);
+    assert.equal(await exists(retired.held!), true);
+  } finally {
+    logged.mock.restore();
+    await shutdown(w);
+  }
+});
+
+// Only the next removal of the workspace's Git lock file fails (rmFails): the release of the lock
+// held when it is called.
+function nextReleaseFails(world: World): ReturnType<typeof rmFails> & { file: string } {
+  const file = join(world.config.stateDir, 'locks', 'git-app.lock');
+  let armed = true;
+  const fails = rmFails((path) => {
+    if (path !== file || !armed) {
+      return false;
+    }
+    armed = false;
+    return true;
+  });
+  return { ...fails, file };
+}
+
+test('retirement: a discard whose Git lock fails to release (its file left naming this process) frees that file, so the launch goes on rather than wait on it for ever', TIMEOUT, async () => {
+  const w = await world('wf-retire-discard-release');
+  const logged = mock.method(console, 'error', () => undefined);
+  let lock: ReturnType<typeof nextReleaseFails> | undefined;
+  try {
+    const old = await abortedJob(w, 'V-38');
+    // Paused at the discard's deletion of the backup, inside its Git lock.
+    const outcome = await pausedRestart(w, 'V-38', false, 'delete', async () => {
+      lock = nextReleaseFails(w);
+    });
+    assert.ok('result' in outcome, JSON.stringify(outcome));
+    assert.deepEqual([outcome.result.state, outcome.result.worktree, outcome.result.branch_deleted], ['working', old.worktree, old.branch]);
+    assert.deepEqual(lock!.failed, [lock!.file]);
+    const lines = logged.mock.calls.map((each) => String(each.arguments[0]));
+    assert.ok(lines.includes(`app/V-38: EIO: i/o error, rm '${lock!.file}' (the Git lock's release after the old run's hold was discarded)`), lines.join('\n'));
+    assert.ok(lines.includes(`app/V-38: the workspace's Git lock ${lock!.file} was left held after its release failed; it was freed.`), lines.join('\n'));
+    assert.equal(git(w.repo, 'for-each-ref', 'refs/heads/sf-retired/').trim(), '');
+    assert.deepEqual((await readdir(dirname(old.worktree!))).filter((name) => name.startsWith('.retired-')), []);
+    // The file was freed already: undo must not remove a lock taken since.
+    lock!.failed.splice(0);
+  } finally {
+    await lock?.undo();
+    logged.mock.restore();
+    await shutdown(w);
+  }
+});
+
+test('retirement: a discard whose Git lock fails to release and cannot be freed fails the launch (start_failed) naming the lock file and the kept files, instead of waiting on it for ever', TIMEOUT, async () => {
+  const w = await world('wf-retire-discard-stuck');
+  const logged = mock.method(console, 'error', () => undefined);
+  let lock: ReturnType<typeof nextReleaseFails> | undefined;
+  const rename = fs.promises.rename;
+  try {
+    const old = await abortedJob(w, 'V-39');
+    await writeFile(join(old.worktree!, 'kept.txt'), 'kept\n');
+    const outcome = await pausedRestart(w, 'V-39', true, 'delete', async () => {
+      lock = nextReleaseFails(w);
+      // Moving the lock file aside fails too.
+      fs.promises.rename = async (from, to) => (String(from) === lock!.file ? Promise.reject(Object.assign(new Error(`EIO: i/o error, rename '${String(from)}'`), { code: 'EIO' })) : rename(from, to));
+      syncBuiltinESMExports();
+    });
+    fs.promises.rename = rename;
+    syncBuiltinESMExports();
+    const refusal = refusalOf(outcome);
+    assert.equal(refusal.code, 'start_failed');
+    const found = new RegExp(`^The workspace's Git lock ${lock!.file} was left held after the old run's hold was discarded and could not be freed \\(EIO\\), so the new worktree was not made; remove that file once no other Git work of the factory runs, then sf restart the ticket\\. The files kept from the previous job are in (\\S+)\\.$`).exec(refusal.message);
+    assert.ok(found !== null, refusal.message);
+    assert.equal(await readFile(join(found[1]!, 'kept.txt'), 'utf8'), 'kept\n');
+    const job = (await w.jobs.read('app', 'V-39'))!;
+    assert.deepEqual([job.state, job.error?.code], ['failed', 'start_failed']);
+    // As the message says: the file is still there, naming this process.
+    assert.equal((await readFile(lock!.file, 'utf8')).split(' ')[0]!.trim(), String(process.pid));
+  } finally {
+    fs.promises.rename = rename;
+    syncBuiltinESMExports();
+    await lock?.undo();
+    logged.mock.restore();
+    await shutdown(w);
+  }
+});
+
+// Only the next removal of a temp file of the workspace's Git lock (pid-lock.ts tryLock's
+// .git-app.lock.<uuid>.tmp, removed after its link to the lock file) fails (rmFails).
+function nextTakingFails(world: World): ReturnType<typeof rmFails> & { file: string } {
+  const file = join(world.config.stateDir, 'locks', 'git-app.lock');
+  let armed = true;
+  const fails = rmFails((path) => {
+    if (!armed || dirname(path) !== dirname(file) || !/^\.git-app\.lock\.[0-9a-f-]+\.tmp$/.test(basename(path))) {
+      return false;
+    }
+    armed = false;
+    return true;
+  });
+  return { ...fails, file };
+}
+
+// A Restart paused inside its retirement's Git lock (at the branch move), during which the next taking
+// of that lock (the discard's) is made to fail after its link; with rename failing too when stuck.
+async function takingFailsRestart(w: World, ticket: string, keepFiles: boolean, stuck: boolean): Promise<{ outcome: Outcome; taking: ReturnType<typeof nextTakingFails>; lines: string[] }> {
+  const logged = mock.method(console, 'error', () => undefined);
+  const rename = fs.promises.rename;
+  let taking: ReturnType<typeof nextTakingFails> | undefined;
+  try {
+    const outcome = await pausedRestart(w, ticket, keepFiles, 'move', async () => {
+      taking = nextTakingFails(w);
+      if (stuck) {
+        fs.promises.rename = async (from, to) => (String(from) === taking!.file ? Promise.reject(Object.assign(new Error(`EIO: i/o error, rename '${String(from)}'`), { code: 'EIO' })) : rename(from, to));
+        syncBuiltinESMExports();
+      }
+    });
+    return { outcome, taking: taking!, lines: logged.mock.calls.map((each) => String(each.arguments[0])) };
+  } finally {
+    fs.promises.rename = rename;
+    syncBuiltinESMExports();
+    logged.mock.restore();
+  }
+}
+
+test('retirement: a discard whose Git lock taking fails after making the lock file (its temp file not removed) frees that file, so the launch goes on and the hold stays for recovery', TIMEOUT, async () => {
+  const w = await world('wf-retire-discard-taking');
+  let taking: ReturnType<typeof nextTakingFails> | undefined;
+  try {
+    const old = await abortedJob(w, 'V-40');
+    const run = await takingFailsRestart(w, 'V-40', false, false);
+    taking = run.taking;
+    const { outcome, lines } = run;
+    assert.ok('result' in outcome, JSON.stringify(outcome));
+    assert.deepEqual([outcome.result.state, outcome.result.worktree, outcome.result.branch_deleted], ['working', old.worktree, old.branch]);
+    assert.equal(taking.failed.length, 1);
+    const held = (await readdir(dirname(old.worktree!))).filter((name) => name.startsWith('.retired-'));
+    assert.equal(held.length, 1);
+    const backup = git(w.repo, 'for-each-ref', '--format=%(refname:short)', 'refs/heads/sf-retired/').trim();
+    assert.match(backup, /^sf-retired\/app\/V-40-/);
+    const warning = `app/V-40: EIO: i/o error, rm '${taking.failed[0]}' The old run's hold was not discarded. Recovery: the old worktree is held at ${join(dirname(old.worktree!), held[0]!)}; the old branch ${old.branch} is kept as ${backup}`;
+    assert.ok(lines.some((line) => line.startsWith(warning)), lines.join('\n'));
+    assert.ok(lines.includes(`app/V-40: the workspace's Git lock ${taking.file} was left held after its taking failed; it was freed.`), lines.join('\n'));
+  } finally {
+    await taking?.undo();
+    await shutdown(w);
+  }
+});
+
+test('retirement: a discard whose Git lock taking fails after making the lock file, which cannot be freed, fails the launch (start_failed) naming the lock file and the kept files', TIMEOUT, async () => {
+  const w = await world('wf-retire-discard-taking-stuck');
+  let taking: ReturnType<typeof nextTakingFails> | undefined;
+  try {
+    const old = await abortedJob(w, 'V-41');
+    await writeFile(join(old.worktree!, 'kept.txt'), 'kept\n');
+    const run = await takingFailsRestart(w, 'V-41', true, true);
+    taking = run.taking;
+    const refusal = refusalOf(run.outcome);
+    assert.equal(refusal.code, 'start_failed');
+    const found = new RegExp(`^The workspace's Git lock ${taking.file} was left held after its taking for the discard of the old run's hold failed and could not be freed \\(EIO\\), so the new worktree was not made; remove that file once no other Git work of the factory runs, then sf restart the ticket\\. The files kept from the previous job are in (\\S+)\\.$`).exec(refusal.message);
+    assert.ok(found !== null, refusal.message);
+    assert.equal(await readFile(join(found[1]!, 'kept.txt'), 'utf8'), 'kept\n');
+    const job = (await w.jobs.read('app', 'V-41'))!;
+    assert.deepEqual([job.state, job.error?.code], ['failed', 'start_failed']);
+    assert.equal((await readFile(taking.file, 'utf8')).split(' ')[0]!.trim(), String(process.pid));
+  } finally {
+    // The lock file left is removed so the world's shutdown does not wait on it.
+    await rm(join(w.config.stateDir, 'locks', 'git-app.lock'), { force: true });
+    await taking?.undo();
     await shutdown(w);
   }
 });

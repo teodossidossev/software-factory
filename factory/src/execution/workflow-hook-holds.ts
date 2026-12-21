@@ -153,7 +153,8 @@ export async function guardedChange<T>(ports: WorkflowPorts, scope: { workspace:
 // whose release is returned (held through the archive and the claim, so a Stop's settlement and the
 // Restart never interleave), the job read again: the same run, still restartable, and nothing pending
 // that refuses a Restart (refusePendingDecision with its intent: a Stop the Abort consumed meanwhile
-// refuses it). invalid_state otherwise, the lock released.
+// refuses it). invalid_state otherwise, the lock released; a failed release is logged and never
+// replaces the refusal.
 export async function restartRecheck(ports: WorkflowPorts, observed: Job): Promise<() => Promise<void>> {
   const decision = await holdDecisionLock(ports.settings.config.stateDir, observed);
   try {
@@ -164,7 +165,7 @@ export async function restartRecheck(ports: WorkflowPorts, observed: Job): Promi
     await refusePendingDecision(ports, job, false, 'restart');
     return () => decision.release();
   } catch (error) {
-    await decision.release();
+    await decision.release().catch((failure: unknown) => console.error(`${observed.workspace}/${observed.ticket}: the restart's decision lock could not be released: ${failure instanceof Error ? failure.message : String(failure)}`));
     throw error;
   }
 }

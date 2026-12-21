@@ -1019,12 +1019,49 @@ test('followJobs: an evidence file changed alone (no checkpoint write) turns a p
   }
 });
 
+// The job store a follower reads, whose looks can be held at their start (its jobs.list): hold()
+// resolves once the next look waits there, when no look is midway (they run one at a time); release()
+// lets it go on. Changes made while it waits are all seen by that one look.
+function heldLooks(jobs: JobStore): { jobs: JobStore; hold(): Promise<void>; release(): void } {
+  let gate: Promise<void> | undefined;
+  let open = (): void => undefined;
+  let waiting = (): void => undefined;
+  const list = async (): ReturnType<JobStore['list']> => {
+    if (gate !== undefined) {
+      waiting();
+      await gate;
+    }
+    return jobs.list();
+  };
+  const store = new Proxy(jobs, {
+    get: (target, property) => {
+      if (property === 'list') {
+        return list;
+      }
+      const value: unknown = Reflect.get(target, property, target);
+      return typeof value === 'function' ? value.bind(target) : value;
+    },
+  });
+  return {
+    jobs: store,
+    hold: () => {
+      gate = new Promise((resolve) => (open = resolve));
+      return new Promise((resolve) => (waiting = resolve));
+    },
+    release: () => {
+      gate = undefined;
+      open();
+    },
+  };
+}
+
 test('followJobs: a checkpoint-only change of a job\'s confirmation view calls onCheckpoint once; an unchanged view (another checkpoint write) none; a job.json change in the same look goes to the listener alone', async () => {
   const { jobs, job, created, digest, held, store, request } = await followedJob('follow-checkpoint');
   const seen: string[] = [];
   const checkpoints: string[] = [];
   const pauseFor = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
-  const followed = followJobs(jobs, (changed) => seen.push(`${changed.ticket} ${changed.state}`), 100, { watch: false, onCheckpoint: (workspace, ticket) => checkpoints.push(`${workspace}/${ticket}`) });
+  const looks = heldLooks(jobs);
+  const followed = followJobs(looks.jobs, (changed) => seen.push(`${changed.ticket} ${changed.state}`), 100, { watch: false, onCheckpoint: (workspace, ticket) => checkpoints.push(`${workspace}/${ticket}`) });
   try {
     await pauseFor(400);
     assert.deepEqual([seen, checkpoints], [[], []]);
@@ -1039,8 +1076,11 @@ test('followJobs: a checkpoint-only change of a job\'s confirmation view calls o
     await pauseFor(400);
     assert.deepEqual([seen, checkpoints], [[], ['app/C-1']]);
     // job.json and the view changed in one look (the batch answered No): the listener alone (it refreshes the job anyway).
+    // The follower's next look held at its start while both are written, so no look falls between the two writes.
+    await looks.hold();
     await store.answerDecisionBatch(batchId(batchFields), 'no', created);
     await jobs.write({ ...job, updated_at: '2026-12-12T09:01:00.000Z' });
+    looks.release();
     await pauseFor(400);
     assert.deepEqual([seen, checkpoints], [['C-1 needs_human'], ['app/C-1']]);
   } finally {

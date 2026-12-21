@@ -17,7 +17,9 @@
 // again); an empty review passes; comments stage the request (decisionRequestFor with the proved
 // cause) and hold the job at decision_requested, the step's attempt left active (triageHold).
 //
-// The answer (triageSettlement): dismiss_comments completes the step pass; select_comments completes
+// The answer (settleTriageAtStop): the shared budget guard first (refuseWorkPastBudget): past the
+// budget either answer publishes the budget's own stop and records nothing. Then (triageSettlement):
+// dismiss_comments completes the step pass; select_comments completes
 // it findings, one derived major per chosen comment, fix_due set, and the decision is the evaluator's
 // (evaluateSequential: the edge's cap, the iteration cap and the budget); anything but the Fix edge
 // for a selection, or but the commit for a dismissal, is refused and the request stays held. The
@@ -29,7 +31,10 @@
 // the job is still at its stop, the review attempt the cause names proved again first; the
 // decision applied under decision:<resolution ID>, then a selection's Fix (its attempt begun;
 // TurnsPart.fix from the stop, over the limits the evaluator already admitted; a Fix already applied
-// for the iteration is not sent again) or a dismissal's MR preparation resumed (prepare_mr, the request
+// for the iteration is not sent again; a Fix the final budget admission refuses starts nothing: the
+// budget's stop published at the hold under budget:after:decision:<resolution ID>, resumed after a
+// cut with its saved reason, admittedOrHeld, and the continuation and its request closed, the Fix's
+// edge use and iteration kept counted) or a dismissal's MR preparation resumed (prepare_mr, the request
 // carried out, then MR preparation from its first step not settled: the draft validated again, and the
 // MR text's gate begins the commit's attempt and applies its guards; dismissedToCommit). The commit's
 // attempt is never begun before that gate: a pickup that finds the job preparing_mr with the cursor at
@@ -46,15 +51,18 @@ import { positionOf } from '../workflow-checkpoint.js';
 import type { WorkflowCheckpointV1 } from '../workflow-checkpoint-schema.js';
 import type { DecisionPayload } from '../workflow-decision-policy.js';
 import { decisionBinding } from '../workflow-decision-policy.js';
-import type { DecisionCause, WorkflowDecisionRequestV1, WorkflowDecisionResolution } from '../workflow-decision-records.js';
-import { evaluateSequential, type WorkflowDecision, type WorkflowResult } from '../workflow-evaluator.js';
+import type { DecisionCause, DecisionRequestEntry, WorkflowDecisionRequestV1, WorkflowDecisionResolution } from '../workflow-decision-records.js';
+import { evaluateSequential, type StopReason, type WorkflowDecision, type WorkflowResult } from '../workflow-evaluator.js';
 import { place } from '../workflow-graph.js';
 import { isGroup } from '../workflow-schema.js';
 import type { EffectiveWorkflow } from '../workflow.js';
 import { builtinStop, runLiveBuiltin } from './workflow-builtin-guards.js';
 import { stepHandler, usageKeysOf } from './workflow-dispatch-adapters.js';
-import { contextOf, validateRecovery, type WorkflowPorts } from './workflow-dispatch-recovery.js';
+import { checkpointStore, contextOf, validateRecovery, type WorkflowPorts } from './workflow-dispatch-recovery.js';
 import type { EffectiveCaps } from '../workflow-budget.js';
+import { budgetOf } from '../workflow-checkpoint-budget.js';
+import type { VerifiedSnapshot } from '../workflow-snapshot.js';
+import { admittedOrHeld, finishHeldBudgetStop, heldStopPublished, refuseAtHeldStop, refuseWorkPastBudget } from './workflow-budget.js';
 import { DECISION_REQUESTED } from './workflow-decisions.js';
 
 // The native stop a triage request replaces, and the handlers it offers.
@@ -127,6 +135,48 @@ async function provedAttempt(ports: WorkflowPorts, job: Job, checkpoint: Workflo
   }
   const comments = read.result.findings.map((finding, index): TriageComment => ({ id: `C${index + 1}`, text: finding.text, path: finding.path, line: finding.line }));
   return { comments, iteration: ref.iteration, cause: { kind: 'last_review_comments', review_attempt: attempt, path: ref.path, sha256: read.sha256 } };
+}
+
+// The budget's stop that took over an unconsumed triage request (an answer refused past the budget,
+// settleTriageAtStop's): the run's staged decision (a cut before its application) or else its last one,
+// a budget stop (budget:…, needs_human on cost_cap or usage_incomplete) whose source is the request's
+// origin (its step, attempt and iterations). Its ID, source and saved reason; undefined otherwise.
+// The budget only grows, so that stop stands for the run.
+export function budgetStopOver(checkpoint: WorkflowCheckpointV1, entry: DecisionRequestEntry): { id: string; source: WorkflowDecision['source']; reason: StopReason } | undefined {
+  const last = checkpoint.decisions.pending ?? checkpoint.decisions.last;
+  const decision = last?.decision;
+  const origin = entry.request.origin;
+  if (entry.consumed !== null || entry.request.cause.kind !== 'last_review_comments' || last === null || !last.id.startsWith('budget:') || decision?.kind !== 'needs_human'
+    || !['cost_cap', 'usage_incomplete'].includes(decision.reason.code) || decision.source.stepId !== origin.step_id || decision.source.attempt !== origin.attempt || decision.source.iterations !== origin.iterations) {
+    return undefined;
+  }
+  return { id: last.id, source: decision.source, reason: decision.reason };
+}
+
+// Whether the budget's stop took over the triage request (budgetStopOver): no hold and no pending answer.
+export const budgetTookOver = (checkpoint: WorkflowCheckpointV1, entry: DecisionRequestEntry): boolean => budgetStopOver(checkpoint, entry) !== undefined;
+
+// The triage work the runner's pickup still has (replayTriage's), so sf serve starts the runner of a
+// job no runner owns (src/execution/workflow-dispatch-adapters.ts's unreconciled, its records): a
+// consumed answer not carried out, the job at its stop; and an answer-time budget stop that took over
+// a request, its publication unfinished (heldStopPublished). Their keys (decision:<resolution ID>, the
+// stop's budget:<key>); none on a run pinned to classic.
+export async function triageOutstanding(ports: WorkflowPorts, job: Job, checkpoint: WorkflowCheckpointV1 | undefined): Promise<string[]> {
+  if (checkpoint === undefined || checkpoint.superseded !== undefined || job.state !== 'needs_human') {
+    return [];
+  }
+  const keys: string[] = [];
+  for (const entry of Object.values(checkpoint.decision_requests ?? {})) {
+    const resolution = entry.consumed === null || entry.continued ? undefined : entry.resolutions.find((each) => each.id === entry.consumed);
+    const handler = resolution === undefined ? undefined : entry.request.offers.find((offer) => offer.action === resolution.action)?.handler;
+    const over = budgetStopOver(checkpoint, entry);
+    if (handler !== undefined && TRIAGE_HANDLERS.includes(handler)) {
+      keys.push(`decision:${resolution!.id}`);
+    } else if (over !== undefined && !(await heldStopPublished(ports, job, checkpoint, over))) {
+      keys.push(over.id);
+    }
+  }
+  return keys;
 }
 
 // A triage request still proved (the file's header): the review attempt its cause names proved again,
@@ -234,18 +284,41 @@ export function triageSettlement(workflow: EffectiveWorkflow, checkpoint: Workfl
   return { result, facts, decision, clear, ...(fix?.ok === true ? { fix: fix.text } : {}) };
 }
 
-// An answer's settlement checked before anything is recorded (resolveDecision's): a dismissal only
-// the user's (decision_authority_required for the arbiter), the request still proved (invalid_state),
-// then triageSettlement's own checks.
-export async function settleTriageAnswer(ports: WorkflowPorts, job: Job, workflow: EffectiveWorkflow, checkpoint: WorkflowCheckpointV1, request: WorkflowDecisionRequestV1, handler: string, payload: DecisionPayload, actor: string, budget?: EffectiveCaps): Promise<TriageSettlement> {
+// A dismissal is only the user's (decision_authority_required for the arbiter).
+function checkDismissal(handler: string, actor: string): void {
   if (handler === 'dismiss_comments' && actor !== 'user') {
     throw new FactoryError('decision_authority_required', 'Only the user dismisses the last review\'s comments.');
   }
+}
+
+// An answer's settlement checked before anything is recorded (settleTriageAtStop's, a sibling's, a
+// confirmed batch's): a dismissal only the user's, the request still proved (invalid_state), then
+// triageSettlement's own checks.
+export async function settleTriageAnswer(ports: WorkflowPorts, job: Job, workflow: EffectiveWorkflow, checkpoint: WorkflowCheckpointV1, request: WorkflowDecisionRequestV1, handler: string, payload: DecisionPayload, actor: string, budget?: EffectiveCaps): Promise<TriageSettlement> {
+  checkDismissal(handler, actor);
   const review = await requestProved(ports, job, request);
   if (review === undefined) {
     throw new FactoryError('invalid_state', 'The evidence the decision request was made on has changed.');
   }
   return triageSettlement(workflow, checkpoint, request, handler, payload, review, budget);
+}
+
+// The user's or the arbiter's answer at the triage's stop (resolveDecision's): the shared budget guard
+// runs before the settlement (refuseWorkPastBudget: the frozen fuse's cap or the workflow's absolute
+// cost cap, with the active attempts' pending charges). When the budget refuses, either answer
+// publishes the budget's own stop at the hold (Stop-only when bound, else the native stop) and is
+// refused with nothing of it recorded: no resolution, no settlement, the cursor where it was. Under
+// the budget, settleTriageAnswer's checks (at the iteration limit alone a selection is still refused
+// and a dismissal goes on). A request whose budget stop is published already (budgetStopOver: an
+// answer again, after a cut or not) is refused at that stop: its missing publication finished from
+// the saved refusal (refuseAtHeldStop), never a second budget stop whatever the usage since.
+export async function settleTriageAtStop(ports: WorkflowPorts, job: Job, snapshot: VerifiedSnapshot, checkpoint: WorkflowCheckpointV1, request: WorkflowDecisionRequestV1, handler: string, payload: DecisionPayload, actor: string): Promise<TriageSettlement> {
+  checkDismissal(handler, actor);
+  const entry = checkpoint.decision_requests?.[request.id];
+  const over = entry === undefined ? undefined : budgetStopOver(checkpoint, entry);
+  await (over === undefined ? undefined : refuseAtHeldStop(ports, job, over.id, over));
+  await refuseWorkPastBudget(ports, job, snapshot, checkpoint, handler);
+  return settleTriageAnswer(ports, job, snapshot.payload.workflow, checkpoint, request, handler, payload, actor, budgetOf(snapshot));
 }
 
 // What carries a triage's answer out beside the workflow's ports: a selection's Fix (TurnsPart.fix
@@ -274,7 +347,15 @@ export async function continueTriage(ports: WorkflowPorts, continuations: Triage
   // A selection's Fix begun here; a dismissal's commit is begun by the MR text's gate of the replayed MR preparation, so a cut
   // before that gate leaves no active commit attempt (which a pickup takes for an interrupted delivery): it goes on as MR preparation.
   if (checkpoint.position.attempt === null && handler === 'select_comments') {
-    checkpoint = await store.beginAttempt(positionOf(checkpoint), now(), usageKeysOf(workflow, checkpoint.position.stepId));
+    const fixAt = checkpoint;
+    const begun = await admittedOrHeld(ports, current, fixAt, key, () => store.beginAttempt(positionOf(fixAt), now(), usageKeysOf(workflow, fixAt.position.stepId)));
+    if (begun === undefined) {
+      // The budget refused the Fix (its edge use and iteration stay counted): its stop is the job's; the
+      // continuation and its consumed request closed, so no later pickup carries the Fix on.
+      await carriedOut(store, key, request.id);
+      return (await ports.store.jobs.read(job.workspace, job.ticket)) ?? job;
+    }
+    checkpoint = begun;
     await store.setContinuationDestination(key, checkpoint.position.attempt!).catch(() => undefined);
   }
   if (atStop && handler === 'select_comments') {
@@ -314,10 +395,18 @@ async function carriedOut(store: Store, key: string, requestId: string): Promise
 }
 
 // The pickup's replay of a consumed triage answer a cut left before it was carried out (before any
-// other continuation is reconciled): carried on from its saved resolution, under the lock. A failure is
-// logged and leaves it for the next pickup.
-export async function replayTriage(ports: WorkflowPorts, continuations: TriageContinuations, job: Job, checkpoint: WorkflowCheckpointV1): Promise<void> {
+// other continuation is reconciled): carried on from its saved resolution, under the lock; and an
+// answer-time budget stop that took over a request (budgetStopOver), its publication a cut left
+// unfinished, finished from its saved ID and reason (finishHeldBudgetStop). A failure is logged and
+// leaves it for the next pickup. The checkpoint as the replay left it (the given one when it does not
+// read), which the pickup reconciles the other continuations against.
+export async function replayTriage(ports: WorkflowPorts, continuations: TriageContinuations, job: Job, checkpoint: WorkflowCheckpointV1): Promise<WorkflowCheckpointV1> {
   for (const entry of Object.values(checkpoint.decision_requests ?? {})) {
+    const over = checkpoint.superseded === undefined ? budgetStopOver(checkpoint, entry) : undefined;
+    if (over !== undefined) {
+      await ports.locks.locked(async () => finishHeldBudgetStop(ports, await ports.store.job(job.workspace, job.ticket), over.id, over)).catch((error: unknown) => console.error(error));
+      continue;
+    }
     const resolution = entry.consumed === null || entry.continued ? undefined : entry.resolutions.find((each) => each.id === entry.consumed);
     const handler = resolution === undefined ? undefined : entry.request.offers.find((offer) => offer.action === resolution.action)?.handler;
     if (resolution === undefined || handler === undefined || !TRIAGE_HANDLERS.includes(handler) || checkpoint.superseded !== undefined) {
@@ -328,4 +417,5 @@ export async function replayTriage(ports: WorkflowPorts, continuations: TriageCo
       await continueTriage(ports, continuations, current, (await validateRecovery(ports, current)).store, entry.request, resolution, handler);
     }).catch((error: unknown) => console.error(error));
   }
+  return (await (await checkpointStore(ports, job)).load().catch(() => undefined)) ?? checkpoint;
 }

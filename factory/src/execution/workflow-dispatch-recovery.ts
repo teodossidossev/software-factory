@@ -222,15 +222,15 @@ export class WorkflowRecovery implements WorkflowSide {
     if (open === undefined || stopped?.checkpoint === undefined) {
       return;
     }
-    // A consumed triage answer a cut left before it was carried out goes first (replayTriage), before any other continuation.
-    await replayTriage(this.#ports, this.#continuations(), open, stopped.checkpoint);
+    // A consumed triage answer a cut left before it was carried out goes first (replayTriage); the others are reconciled against the checkpoint it left.
+    const checkpoint = await replayTriage(this.#ports, this.#continuations(), open, stopped.checkpoint);
     const replay = this.#adapters.replay;
     const replaying: ReplayContinuation | undefined = replay === undefined ? undefined : (job, key, request) => {
       this.#replayed = true;
       return replay(job, key, request);
     };
-    await pickUpContinuations(this.#ports, open, stopped.checkpoint, replaying, stopped.checkpoint.superseded !== undefined || open.workflow_superseded !== undefined);
-    await replayAtStop(this.#ports, this.#continuations(), open, { store: stopped.store, checkpoint: stopped.checkpoint }, this.#adapters.admit);
+    await pickUpContinuations(this.#ports, open, checkpoint, replaying, checkpoint.superseded !== undefined || open.workflow_superseded !== undefined);
+    await replayAtStop(this.#ports, this.#continuations(), open, { store: stopped.store, checkpoint }, this.#adapters.admit);
     await resumeDecisions(this.#ports, this.#continuations(), open, (await stopped.store.load()) ?? stopped.checkpoint, this.#adapters.replayClassic, replaying && arbiterRoute((job, request, kind) => this.command(job, request, kind), replaying));
   }
 

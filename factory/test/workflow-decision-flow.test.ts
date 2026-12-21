@@ -26,7 +26,7 @@ import { Execution, replayClassicRoute } from '../src/execution.js';
 import { HOOK_FAILED } from '../src/workflow-hook-checkpoint.js';
 import { Core } from '../src/execution/core.js';
 import {
-  acceptWaivedIds, classicRouteEnded, consumeAnswer, DECISION_REQUESTED, decisionMessage, decisionRequestFor, evidenceFor, gateItemId, holdDecisionLock, issueDecisionAuthority, listDecisions, refusePendingDecision, requestHold, resolveDecision,
+  acceptWaivedIds, classicRouteEnded, consumeAnswer, consumeTriage, DECISION_REQUESTED, decisionMessage, decisionRequestFor, evidenceFor, gateItemId, holdDecisionLock, issueDecisionAuthority, listDecisions, refusePendingDecision, requestHold, resolveDecision,
   restoreDecisionHold, resumeDecisions,
 } from '../src/execution/workflow-decisions.js';
 import { DECISIONS_FILE, type DecisionNote } from '../src/decision-records.js';
@@ -52,9 +52,9 @@ import { canonicalResultPath, commandClassic, readCommandAttempt, recordDelivery
 import { attemptId, commandResult, deliveryResult, lastReviewResult, metricsOf, simplifyResult, verdictResult } from '../src/review-results.js';
 import { enqueue, heldSay, lockPath, sayDelivered, sayMarker, sayScope, takeRequest } from '../src/runner.js';
 import { continuationScope } from '../src/execution/workflow-dispatch.js';
-import { pickUpContinuations } from '../src/execution/workflow-dispatch-adapters.js';
+import { pickUpContinuations, unreconciled } from '../src/execution/workflow-dispatch-adapters.js';
 import type { BoundResultRef, WorkflowCheckpointV1 } from '../src/workflow-checkpoint-schema.js';
-import { positionOf } from '../src/workflow-checkpoint.js';
+import { positionOf, WorkflowCheckpointStore } from '../src/workflow-checkpoint.js';
 import { admittedOrStopped, publishRefusedRound, refuseOverBudget, settleDetached, settledBeforeStop, settleParkedRound, stepUsage } from '../src/execution/workflow-budget.js';
 import { admitStockLaunch, admittedLaunch, launchOrStop } from '../src/execution/workflow-stock-launch.js';
 import { continueCommandChecks } from '../src/execution/workflow-command-adapters.js';
@@ -66,11 +66,11 @@ import { budgetEventId } from '../src/workflow-budget.js';
 import type { RoundDeps } from '../src/execution/review-round.js';
 import type { DeltaReads } from '../src/review-delta.js';
 import { recordPublishedResult } from '../src/review-result-store.js';
-import { BudgetRefusal, settleUsage } from '../src/workflow-checkpoint-budget.js';
+import { BudgetRefusal, budgetOf, settleUsage } from '../src/workflow-checkpoint-budget.js';
 import { offersFor } from '../src/workflow-decision-policy.js';
 import type { DecisionBinding } from '../src/workflow-schema.js';
 import {
-  batchId, confirmedResolution, type DecisionBatchMember, type DecisionCause, requestId, settleItems, type WorkflowDecisionBatchV1, type WorkflowDecisionRequestV1, type WorkflowDecisionResolution,
+  batchId, confirmedResolution, type DecisionBatchMember, type DecisionCause, type DecisionRequestEntry, requestId, settleItems, type WorkflowDecisionBatchV1, type WorkflowDecisionRequestV1, type WorkflowDecisionResolution,
 } from '../src/workflow-decision-records.js';
 import { dispatchBudgetStop, type WorkflowDecision } from '../src/workflow-evaluator.js';
 import { canonicalSha256, fuseSnapshotBytes, readWorkflowSnapshot, workflowSnapshotDigest, type WorkflowSnapshotV1, writeWorkflowSnapshot } from '../src/workflow-snapshot.js';
@@ -2367,26 +2367,271 @@ test('triage supersession: an answer recorded but not consumed (the runner ended
   assert.deepEqual([calls, after.results.last_review_triage!.status, after.position.stepId, after.counters.edgeUses[0] ?? 0], [['precommit preparing_mr'], 'pass', 'commit', 0]);
 });
 
-test('triage over the job-wide limits: a selection past the iteration limit or the cost budget is refused (invalid_state) before anything is recorded and the request stays held; past the iteration limit a dismissal still goes, a spent budget stops it too', async () => {
-  for (const [limits, spend, code] of [[{ iterations: 1 }, 0, 'iteration_cap'], [{ cost_usd: 1 }, 1, 'cost_cap']] as const) {
-    const current = await triageWorld(roots, TRIAGE_BINDING, limits);
+// The triage's binding with cap_reached bound to Stop (the budget's Stop-only request), and a frozen
+// fuse whose Claude cap is 3 USD (Codex has none).
+const TRIAGE_CAPS = { ...TRIAGE_BINDING, caps: { category_handler: 'cap_reached', mode: 'human', rule_version: 'v1', actions: { stop: 'stop' } } };
+const TRIAGE_FUSE: FrozenBudgetFuse = {
+  window_start: '2026-09-13T09:00:00.000Z', window_end: STARTED, coverage: { unpointed_runs: 0, undated_landings: 0, truncated: 0, unreadable: 0, events_skipped: 0, scan_incomplete: false },
+  providers: { claude: { median: 1, warning: 2, stop: 3, reason: null, measured: 5 }, codex: { median: null, warning: null, stop: null, reason: 'insufficient_samples', measured: 1 } },
+};
+// The budget's cases: past a frozen fuse's cap (the absolute cap off), or past the absolute cap without a fuse; bound: cap_reached bound to Stop.
+const BUDGET_CASES = [
+  { name: 'frozen cap', limits: {}, fuse: TRIAGE_FUSE, spend: 3.5, cap: 3, bound: true },
+  { name: 'absolute cap', limits: { cost_usd: 1 }, fuse: undefined, spend: 1, cap: 1, bound: true },
+  { name: 'absolute cap, no Stop binding', limits: { cost_usd: 1 }, fuse: undefined, spend: 1, cap: 1, bound: false },
+] as const;
+// The run's cap_reached requests (the budget's) and the decision_requested events of the job's log naming one of them.
+async function budgetRequests(current: TriageWorld): Promise<{ requests: DecisionRequestEntry[]; events: number }> {
+  const checkpoint = (await (await checkpointStore(current.ports, current.job)).load())!;
+  const requests = Object.values(checkpoint.decision_requests ?? {}).filter((entry) => entry.request.category === 'cap_reached');
+  const log = (await readFile(current.core.jobs.eventsPath('app', 'T-1'), 'utf8')).split('\n').filter((line) => line.includes('"type":"decision_requested"'));
+  return { requests, events: log.filter((line) => requests.some((entry) => line.includes(`"request_id":"${entry.request.id}"`))).length };
+}
+
+test('triage over the job-wide limits: past a frozen cap or the absolute cost cap either answer publishes the budget\'s own stop (Stop-only when bound, else native) with no triage resolution, consumption, result or routing change; past the iteration limit a selection is refused and a dismissal still goes', async () => {
+  // The iteration limit alone: the evaluator takes no Fix (invalid_state), nothing recorded, the request held; a dismissal goes on.
+  const limited = await triageWorld(roots, TRIAGE_BINDING, { iterations: 1 });
+  const { job: held } = await holdTriage(limited);
+  const limitedStore = await checkpointStore(limited.ports, held);
+  const limitedRequest = Object.keys((await limitedStore.load())!.decision_requests!)[0]!;
+  const went: string[] = [];
+  await assert.rejects(asRunner(limited.dir, () => resolveDecision(limited.ports, triageContinuations(went), held, triageAnswer(limitedRequest, 'select_comments', ['C1']))),
+    (error: FactoryError) => error.code === 'invalid_state' && error.message.includes('(iteration_cap)'));
+  const kept = (await limitedStore.load())!.decision_requests![limitedRequest]!;
+  assert.deepEqual([kept.resolutions.length, kept.consumed, went, (await limited.core.jobs.read('app', 'T-1'))!.error?.code], [0, null, [], DECISION_REQUESTED]);
+  await asRunner(limited.dir, () => resolveDecision(limited.ports, triageContinuations(went), held, triageAnswer(limitedRequest, 'dismiss_comments', null)));
+  assert.deepEqual(went, ['precommit preparing_mr']);
+  // The budget: each answer on a fresh hold.
+  for (const each of BUDGET_CASES) {
+    for (const [action, payload] of [['select_comments', ['C1']], ['dismiss_comments', null]] as const) {
+      const label = `${each.name}: ${action}`;
+      const current = await triageWorld(roots, each.bound ? TRIAGE_CAPS : TRIAGE_BINDING, each.limits, each.fuse);
+      const { job } = await holdTriage(current);
+      const store = await checkpointStore(current.ports, job);
+      await asRunner(current.dir, () => store.amend((next) => ((next.usage.claude_usd.total = each.spend), true)));
+      const before = (await store.load())!;
+      const request = Object.keys(before.decision_requests!)[0]!;
+      const calls: string[] = [];
+      await assert.rejects(asRunner(current.dir, () => resolveDecision(current.ports, triageContinuations(calls), job, triageAnswer(request, action, payload))),
+        (error: FactoryError) => error.code === 'invalid_state' && error.message.includes(each.bound ? 'Its Stop-only request is published' : 'Abort ends the job.'), label);
+      const after = (await store.load())!;
+      const entry = after.decision_requests![request]!;
+      assert.deepEqual([entry.resolutions.length, entry.consumed, entry.continued, calls], [0, null, false, []], label);
+      assert.deepEqual([after.results.last_review_triage, after.position, after.counters, after.context.facts, after.attempts[before.position.attempt!]!.disposition],
+        [undefined, before.position, before.counters, before.context.facts, 'active'], label);
+      const stopped = (await current.core.jobs.read('app', 'T-1'))!;
+      const { requests, events } = await budgetRequests(current);
+      if (each.bound) {
+        assert.deepEqual([stopped.state, stopped.error?.code, requests.length, events], ['needs_human', DECISION_REQUESTED, 1, 1], label);
+        assert.deepEqual([requests[0]!.request.offers.map((offer) => offer.action), requests[0]!.request.cause], [['stop'], { kind: 'cap', code: 'cost_cap', limit: each.cap, used: each.spend, waived_ids: [] }], label);
+      } else {
+        assert.deepEqual([stopped.state, stopped.error?.code, requests.length], ['needs_human', 'workflow_cost_cap', 0], label);
+      }
+      // The budget's stop took over the triage: only its own request is presented, and sf serve's pickup (no runner) keeps the stop as published.
+      const presented = each.bound ? [[requests[0]!.request.id, 'cap_reached']] : [];
+      assert.deepEqual((await listDecisions(current.ports, stopped)).map((listed) => [listed.id, listed.category]), presented, label);
+      assert.deepEqual(await unreconciled(current.ports, stopped, true), [], `${label}: nothing left for a runner`);
+      const picked = (await servePickup(current.ports, stopped, false))!;
+      assert.deepEqual([picked.state, picked.error, (await current.core.jobs.read('app', 'T-1'))!.error], ['needs_human', stopped.error, stopped.error], label);
+      assert.deepEqual((await listDecisions(current.ports, picked)).map((listed) => [listed.id, listed.category]), presented, label);
+      // The same answer again by its request's ID, more usage settled since: refused at the same stop, no other budget stop, request or event.
+      await asRunner(current.dir, () => store.amend((next) => ((next.usage.claude_usd.total = each.spend + 1), true)));
+      await assert.rejects(asRunner(current.dir, () => resolveDecision(current.ports, triageContinuations(calls), picked, triageAnswer(request, action, payload))), (error: FactoryError) => error.code === 'invalid_state', `${label}: again`);
+      const again = await budgetRequests(current);
+      assert.deepEqual([again.requests.map((each) => each.request.id), again.events, (await store.load())!.decisions.last!.id, (await store.load())!.decision_requests![request]!.resolutions.length],
+        [requests.map((each) => each.request.id), events, after.decisions.last!.id, 0], `${label}: again`);
+    }
+  }
+});
+
+// The console's error lines written while work runs (the runner's log), but the budget warning's
+// notification, sent detached and best effort, whose failure depends on the machine's desktop.
+async function errorsDuring(work: () => Promise<unknown>): Promise<string[]> {
+  const original = console.error;
+  const lines: string[] = [];
+  console.error = (...args: unknown[]) => void lines.push(args.map((arg) => (arg instanceof Error ? `${arg.name}: ${arg.message}` : String(arg))).join(' '));
+  try {
+    await work();
+  } finally {
+    console.error = original;
+  }
+  return lines.filter((line) => !line.includes('the budget warning\'s notification'));
+}
+
+// Where a budget stop's publication is cut (the runner killed once): before its staged decision is
+// applied, before its request is staged, before its request's event is appended (triage: the triage
+// request's own event is never cut), or before the job's native hold is written.
+type BudgetCut = 'none' | 'apply' | 'request' | 'event' | 'hold';
+
+// The cut armed on the world's store and on the checkpoint store's class (every store of the file);
+// the returned function disarms it.
+function cutOnce(current: TriageWorld, at: BudgetCut, triage: string): () => void {
+  let armed = at !== 'none';
+  const kill = (): never => {
+    armed = false;
+    throw new Error('killed');
+  };
+  const proto = WorkflowCheckpointStore.prototype;
+  const { applyDecision, stageDecisionRequest } = proto;
+  const jobs = current.core.jobs;
+  const [append, write] = [jobs.appendEvent.bind(jobs), jobs.write.bind(jobs)];
+  proto.applyDecision = async function (this: WorkflowCheckpointStore, id: string) {
+    return armed && at === 'apply' && id.startsWith('budget:') ? kill() : applyDecision.call(this, id);
+  };
+  proto.stageDecisionRequest = async function (this: WorkflowCheckpointStore, request: WorkflowDecisionRequestV1) {
+    return armed && at === 'request' && request.category === 'cap_reached' ? kill() : stageDecisionRequest.call(this, request);
+  };
+  jobs.appendEvent = async (...args: Parameters<typeof append>) => {
+    const event = args[2] as { type?: string; request_id?: string };
+    return armed && at === 'event' && event.type === 'decision_requested' && event.request_id !== triage ? kill() : append(...args);
+  };
+  jobs.write = async (job: Job) => (armed && at === 'hold' && job.error?.code === 'workflow_cost_cap' ? kill() : write(job));
+  return () => {
+    Object.assign(proto, { applyDecision, stageDecisionRequest });
+    Object.assign(jobs, { appendEvent: append, write });
+  };
+}
+
+test('triage restart publishes one Stop-only request when the budget refuses a consumed selection: the Fix edge use and iteration stay counted, no Fix starts, the continuation and request close; a cut publication is finished once with its saved reason; further pickups add nothing and log nothing; sf serve starts the runner for it; Stop aborts and keeps the worktree; without a Stop binding the native stop', async () => {
+  for (const each of [...BUDGET_CASES.map((budget) => ({ ...budget, cut: 'none' as BudgetCut })), { ...BUDGET_CASES[0], cut: 'event' as BudgetCut }, { ...BUDGET_CASES[0], cut: 'apply' as BudgetCut }]) {
+    const label = `${each.name}${each.cut === 'none' ? '' : `, cut before ${each.cut}`}`;
+    const current = await triageWorld(roots, each.bound ? TRIAGE_CAPS : TRIAGE_BINDING, each.limits, each.fuse);
+    // A real fixture worktree, the job's.
+    const repo = join(current.root, 'repo');
+    await mkdir(repo);
+    git(repo, 'init', '-q', '-b', 'main');
+    await writeFile(join(repo, 'README.md'), 'hello\n');
+    git(repo, 'add', '.');
+    git(repo, 'commit', '-q', '-m', 'initial');
+    const worktree = join(current.root, 'worktrees', 'T-1');
+    git(repo, 'worktree', 'add', '-q', '-b', 'T-1-x', worktree);
+    current.job = { ...current.job, worktree };
+    await current.core.jobs.write(current.job);
+    const { job, review } = await holdTriage(current);
+    const store = await checkpointStore(current.ports, job);
+    const checkpoint = (await store.load())!;
+    const [entry] = Object.values(checkpoint.decision_requests!);
+    // Consumed below the cap with its settlement (the answer's own write), then the runner ended before its Fix; the usage then past the cap.
+    const resolution = await asRunner(current.dir, async () => {
+      const { resolution: made } = await store.resolveDecisionRequest({ requestId: entry!.request.id, priorHead: null, action: 'select_comments', payload: ['C1'], actor: 'user', at: STARTED, reason: 'r' });
+      const snapshot = (await store.snapshot())!;
+      await consumeTriage(job, store, entry!.request, 'select_comments', made.id, triageSettlement(current.workflow, checkpoint, entry!.request, 'select_comments', ['C1'], review, budgetOf(snapshot)));
+      await store.amend((next) => ((next.usage.claude_usd.total = each.spend), true));
+      return made;
+    });
+    const consumed = (await store.load())!;
+    const key = `decision:${resolution.id}`;
+    // sf serve starts the runner of the held job no runner owns for it (src/execution/start.ts: unreconciled's records).
+    assert.deepEqual(await unreconciled(current.ports, (await current.core.jobs.read('app', 'T-1'))!, true), [key], label);
+    const fixes: string[] = [];
+    const side = new WorkflowRecovery(current.ports, () => ({ workspace: 'app', ticket: 'T-1' }), async () => undefined, undefined, {
+      triageFix: async () => fixes.push('fix'), resumePrecommit: async () => fixes.push('precommit'),
+    });
+    // Full pickups (reconcile, then the replay under the lock): none fails (no checkpoint_conflict). After a cut, more usage
+    // settles before the next pickup: the stop keeps the reason it saved.
+    const pickups: string[][] = [];
+    const disarm = cutOnce(current, each.cut, entry!.request.id);
+    try {
+      pickups.push(await errorsDuring(() => asRunner(current.dir, () => side.recover())));
+    } finally {
+      disarm();
+    }
+    if (each.cut !== 'none') {
+      await asRunner(current.dir, () => store.amend((next) => ((next.usage.claude_usd.total = each.spend + 1), true)));
+      assert.deepEqual(await unreconciled(current.ports, (await current.core.jobs.read('app', 'T-1'))!, true), [key], `${label}: the cut publication still needs the runner`);
+    }
+    for (let pickup = 1; pickup < 3; pickup += 1) {
+      pickups.push(await errorsDuring(() => asRunner(current.dir, () => side.recover())));
+    }
+    // The publishing pickup (the second after a cut, whose first logged only the kill) is the last that may log; the ones after log nothing.
+    assert.deepEqual(pickups, each.cut !== 'none' ? [['Error: killed'], [], []] : [[], [], []], label);
+    assert.deepEqual(await unreconciled(current.ports, (await current.core.jobs.read('app', 'T-1'))!, true), [], `${label}: nothing left for a runner`);
+    const after = (await store.load())!;
+    assert.deepEqual([after.decision_requests![entry!.request.id]!.continued, typeof after.continuations![key]!.continued_at], [true, 'string'], label);
+    assert.deepEqual([after.position, after.counters.edgeUses[0], after.counters.iterations], [{ stepId: 'fix', attempt: null }, 1, consumed.counters.iterations + 1], label);
+    assert.deepEqual([fixes, Object.values(after.attempts).filter((attempt) => attempt.stepId === 'fix').length], [[], 0], label);
+    assert.ok(after.decisions.applied.includes(`budget:after:${key}`), label);
+    const stopped = (await current.core.jobs.read('app', 'T-1'))!;
+    const { requests, events } = await budgetRequests(current);
+    if (!each.bound) {
+      // The native budget stop: no request, the triage's no longer listed.
+      assert.deepEqual([stopped.state, stopped.error?.code, requests.length, await listDecisions(current.ports, stopped)], ['needs_human', 'workflow_cost_cap', 0, []], label);
+      continue;
+    }
+    assert.deepEqual([stopped.state, stopped.error?.code, requests.length, events], ['needs_human', DECISION_REQUESTED, 1, 1], label);
+    assert.deepEqual(requests[0]!.request.cause, { kind: 'cap', code: 'cost_cap', limit: each.cap, used: each.spend, waived_ids: [] }, label);
+    const listed = await listDecisions(current.ports, stopped);
+    assert.deepEqual(listed.map((item) => [item.id, item.category, item.offers.map((offer) => offer.action)]), [[requests[0]!.request.id, 'cap_reached', ['stop']]], label);
+    // Stop aborts the job and keeps its worktree.
+    const resolved = await asRunner(current.dir, () => resolveDecision(current.ports, triageContinuations([]), stopped, { request: listed[0]!.id, head: null, action: 'stop', payload: null, reason: 'Over budget.', actor: 'user' }));
+    const aborted = (await current.core.jobs.read('app', 'T-1'))!;
+    assert.deepEqual([resolved.result.state, aborted.state, aborted.worktree, existsSync(join(worktree, 'README.md'))], ['aborted', 'aborted', worktree, true], label);
+    assert.ok(git(repo, 'worktree', 'list', '--porcelain').includes(`worktree ${worktree}\n`), label);
+  }
+});
+
+test('a triage answer refused past the budget, its stop\'s publication cut before its application, its request, its event or its native hold: sf serve starts the runner, whose pickup finishes it once from the saved refusal with no answer given again (or the original answer again finishes it); the triage is no longer presented; further pickups and the answer again add nothing', async () => {
+  const cases = [
+    { ...BUDGET_CASES[0], cut: 'apply' as BudgetCut, retryFirst: false }, { ...BUDGET_CASES[0], cut: 'request' as BudgetCut, retryFirst: false }, { ...BUDGET_CASES[0], cut: 'event' as BudgetCut, retryFirst: false },
+    { ...BUDGET_CASES[2], cut: 'hold' as BudgetCut, retryFirst: false }, { ...BUDGET_CASES[0], cut: 'request' as BudgetCut, retryFirst: true }, { ...BUDGET_CASES[2], cut: 'apply' as BudgetCut, retryFirst: true },
+  ];
+  // The original answer given again: refused at the budget's stop (its Stop-only request, or Abort for the native stop), nothing of it recorded.
+  const pastBudget = (bound: boolean) => (error: FactoryError): boolean => error.code === 'invalid_state' && error.message.includes(bound ? 'Its Stop-only request is published' : 'Abort ends the job.');
+  for (const each of cases) {
+    const label = `${each.name}, cut before ${each.cut}${each.retryFirst ? ', the answer given again' : ''}`;
+    const current = await triageWorld(roots, each.bound ? TRIAGE_CAPS : TRIAGE_BINDING, each.limits, each.fuse);
     const { job } = await holdTriage(current);
     const store = await checkpointStore(current.ports, job);
-    await asRunner(current.dir, () => store.amend((next) => ((next.usage.claude_usd.total = spend), true)));
+    await asRunner(current.dir, () => store.amend((next) => ((next.usage.claude_usd.total = each.spend), true)));
     const request = Object.keys((await store.load())!.decision_requests!)[0]!;
     const calls: string[] = [];
-    await assert.rejects(asRunner(current.dir, () => resolveDecision(current.ports, triageContinuations(calls), job, triageAnswer(request, 'select_comments', ['C1']))),
-      (error: FactoryError) => error.code === 'invalid_state' && error.message.includes(`(${code})`), code);
-    const entry = (await store.load())!.decision_requests![request]!;
-    assert.deepEqual([entry.resolutions.length, entry.consumed, calls, (await current.core.jobs.read('app', 'T-1'))!.error?.code], [0, null, [], DECISION_REQUESTED], code);
-    const dismissal = asRunner(current.dir, () => resolveDecision(current.ports, triageContinuations(calls), job, triageAnswer(request, 'dismiss_comments', null)));
-    if (code === 'iteration_cap') {
-      await dismissal;
-      assert.deepEqual(calls, ['precommit preparing_mr'], code);
-    } else {
-      await assert.rejects(dismissal, (error: FactoryError) => error.code === 'invalid_state' && error.message.includes('(cost_cap)'), code);
-      assert.deepEqual([(await store.load())!.decision_requests![request]!.resolutions.length, calls], [0, []], code);
+    const disarm = cutOnce(current, each.cut, request);
+    try {
+      await assert.rejects(asRunner(current.dir, () => resolveDecision(current.ports, triageContinuations(calls), job, triageAnswer(request, 'select_comments', ['C1']))), /killed/, label);
+    } finally {
+      disarm();
     }
+    // Cut before its application, the stop is staged (pending); else applied (the last decision).
+    const cutAt = (await store.load())!.decisions;
+    const stop = (each.cut === 'apply' ? cutAt.pending : cutAt.last)!;
+    assert.ok(stop.id.startsWith('budget:'), label);
+    // More usage settles before any pickup; the job no runner owns has work for one (src/execution/start.ts: unreconciled's records).
+    await asRunner(current.dir, () => store.amend((next) => ((next.usage.claude_usd.total = each.spend + 1), true)));
+    assert.deepEqual(await unreconciled(current.ports, (await current.core.jobs.read('app', 'T-1'))!, true), [stop.id], label);
+    if (each.retryFirst) {
+      // The original answer again, before any pickup: it finishes the stop as saved and is refused.
+      const again = (await current.core.jobs.read('app', 'T-1'))!;
+      await assert.rejects(asRunner(current.dir, () => resolveDecision(current.ports, triageContinuations(calls), again, triageAnswer(request, 'select_comments', ['C1']))), pastBudget(each.bound), label);
+      assert.deepEqual(await unreconciled(current.ports, (await current.core.jobs.read('app', 'T-1'))!, true), [], `${label}: finished by the answer`);
+    }
+    const side = new WorkflowRecovery(current.ports, () => ({ workspace: 'app', ticket: 'T-1' }), async () => undefined);
+    const pickups: string[][] = [];
+    for (let pickup = 0; pickup < 2; pickup += 1) {
+      pickups.push(await errorsDuring(() => asRunner(current.dir, () => side.recover())));
+    }
+    assert.deepEqual(pickups, [[], []], label);
+    // The original answer again after the recovery, more usage settled still: refused at the same stop, nothing more published.
+    await asRunner(current.dir, () => store.amend((next) => ((next.usage.claude_usd.total = each.spend + 2), true)));
+    const recovered = (await current.core.jobs.read('app', 'T-1'))!;
+    const retried = asRunner(current.dir, () => resolveDecision(current.ports, triageContinuations(calls), recovered, triageAnswer(request, 'select_comments', ['C1'])));
+    await assert.rejects(retried, each.bound ? pastBudget(true) : (error: FactoryError) => error.code === 'invalid_state', label);
+    const after = (await store.load())!;
+    const entry = after.decision_requests![request]!;
+    assert.deepEqual([entry.resolutions.length, entry.consumed, calls, after.results.last_review_triage, after.decisions.last!.id, after.decisions.pending], [0, null, [], undefined, stop.id, null], label);
+    assert.equal(after.decisions.applied.filter((id) => id.startsWith('budget:')).length, 1, `${label}: one budget stop`);
+    assert.deepEqual(await unreconciled(current.ports, (await current.core.jobs.read('app', 'T-1'))!, true), [], `${label}: nothing left for a runner`);
+    const stopped = (await current.core.jobs.read('app', 'T-1'))!;
+    const { requests, events } = await budgetRequests(current);
+    if (each.bound) {
+      assert.deepEqual([stopped.error?.code, requests.length, events, requests[0]!.request.cause], [DECISION_REQUESTED, 1, 1, { kind: 'cap', code: 'cost_cap', limit: each.cap, used: each.spend, waived_ids: [] }], label);
+    } else {
+      assert.deepEqual([stopped.error?.code, requests.length], ['workflow_cost_cap', 0], label);
+    }
+    const presented = each.bound ? [[requests[0]!.request.id, 'cap_reached']] : [];
+    assert.deepEqual((await listDecisions(current.ports, stopped)).map((listed) => [listed.id, listed.category]), presented, label);
+    // sf serve's pickup keeps the stop as published.
+    assert.deepEqual((await servePickup(current.ports, stopped, false))!.error, stopped.error, label);
+    assert.deepEqual((await current.core.jobs.read('app', 'T-1'))!.error, stopped.error, label);
   }
 });
 

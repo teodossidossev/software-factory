@@ -4,7 +4,7 @@
 // queue without a check (added, or found by a pass once nothing else holds it). A new trigger
 // cancels the ticket's pending check and its running automatic one (a cancelled run stores nothing). When it fires, nothing runs for a missing file or a skeleton,
 // a Task file that already has a check record (unless the trigger is a re-check of that record: a
-// retry of a failed one, a not_ready one after its base moved; src/task-check-recheck.ts), one that
+// retry of a failed one, a not_ready one after a lands_after ticket landed; src/task-check-recheck.ts), one that
 // needs no check (checkNeed), or a ticket whose job runs (non-terminal and not paused, as
 // write_task's guard); such a trigger is dropped. At most `parallel` checks run at
 // once over every workspace, a manual Check included (it never waits); the others wait in trigger
@@ -13,7 +13,8 @@
 // of its ticket runs waits for it to end. A job that starts cancels the ticket's pending and running
 // automatic checks (cancel). With the run queue's entries (queued), a sweep every sweepMs triggers
 // the re-checks of the queued tickets; a failed automatic check is notified only when no retry
-// follows, a re-check after the base moved that ends not_ready again not at all. One that ends
+// follows, the sweep's re-check after a lands_after ticket landed (moved) that ends not_ready again
+// not at all; a commit on the base alone starts no re-check. One that ends
 // ready goes to onReady (sf serve: the run queue's addByItself, for a workspace with auto_queue).
 // The factory's plan revision (src/plan-revision.ts) triggers after_revision and after_landing
 // re-checks: full checks that go first among the due tickets, are kept over a later trigger of
@@ -31,8 +32,9 @@ import type { PlanCheck } from './queue.js';
 import type { Workspace } from './registry.js';
 import { type CheckRecord, currentCheckSha256, recordCounts, recordVerdict, type TaskChecks } from './task-check.js';
 import { type CheckGate, DEFAULT_TASK_CHECK_POLICY } from './task-check-settings.js';
-import { priorityRecheck, type QueuedTicket, type Recheck, recheckApplies, Rechecks, SWEEP_MS } from './task-check-recheck.js';
-import { checkNeed, isDraft, observedTaskVersion, readTask, TASK_DIR, TICKET_PATTERN, withTaskWriteLock } from './task-file.js';
+import { priorityRecheck, type QueuedTicket, type Recheck, recheckApplies, type RecheckOf, Rechecks, sameRecord, SWEEP_MS } from './task-check-recheck.js';
+import { checkNeed, isDraft, observedTaskVersion, readTask, TASK_DIR, TICKET_PATTERN, type TicketRef, withTaskWriteLock } from './task-file.js';
+import { ticketLandedAt } from './setup-dependencies.js';
 import { TicketHistory } from './ticket-history.js';
 import type { LookReads } from './queue-reads.js';
 import { shared } from './setup-reads.js';
@@ -71,7 +73,9 @@ export type AutoCheckRunner = Pick<TaskChecks, 'startAuto' | 'isRunning' | 'runn
 
 export interface AutoChecksOptions {
   checks: AutoCheckRunner;
-  jobs: Pick<JobStore, 'read'>;
+  // The job store; with its root and eventsPath too (sf serve's JobStore), the sweep reads when the
+  // lands_after tickets of a queued not_ready Task landed (ticketLandedAt), else it finds no landing.
+  jobs: Pick<JobStore, 'read'> & Partial<Pick<JobStore, 'root' | 'eventsPath'>>;
   resolve: (name: string) => Promise<Workspace>;
   // The registered workspaces, read again for the watcher (the registry).
   workspaces: () => Promise<Array<Pick<Workspace, 'name' | 'workCheckout'>>>;
@@ -110,12 +114,13 @@ const ALWAYS_ON =(): Promise<CheckGate> => Promise.resolve({ kind: 'on', policy:
 // A ticket's automatic check: scheduled (its timer runs), due (fired; waits for a slot or for the
 // ticket's running check to end), starting (being looked at and started) or running. gen counts the
 // triggers, so a step that awaited sees whether a newer trigger or a cancel came meanwhile. recheck:
-// the re-check its last trigger asked for, if any.
+// the re-check its last trigger asked for, if any; of: the record that re-check is for, if given.
 interface Entry {
   workspace: string;
   ticket: string;
   gen: number;
   recheck: Recheck | undefined;
+  of: RecheckOf | undefined;
   phase: 'scheduled' | 'due' | 'starting' | 'running';
   timer: unknown;
   controller: AbortController | undefined;
@@ -193,11 +198,18 @@ export class AutoChecks {
     this.#stateDir = dirname(this.#checks.store.root);
     this.#history = new TicketHistory(this.#stateDir);
     const queued = options.queued;
+    const jobs = options.jobs;
+    const root = jobs.root;
+    const eventsPath = jobs.eventsPath?.bind(jobs);
+    // The landing lookup: a ticket's merge Git decides is read in its own workspace's read checkout.
+    const landedAt = root === undefined || eventsPath === undefined ? undefined
+      : (ref: TicketRef) => ticketLandedAt({ read: (workspace, ticket) => jobs.read(workspace, ticket), root, eventsPath }, ref, async () => (await this.#resolve(ref.workspace)).readCheckout);
     this.#rechecks = queued === undefined ? undefined : new Rechecks({
       queued, resolve: this.#resolve, store: this.#checks.store, now: options.now ?? Date.now, fullDue: (workspace, ticket) => this.#fullDue(workspace, ticket),
+      ...(landedAt !== undefined ? { landedAt } : {}),
       allowed: (workspace) => this.automatic(workspace),
       busy: (workspace, ticket) => this.isPending(workspace, ticket) || this.#checks.isRunning(workspace, ticket),
-      trigger: (workspace, ticket, recheck) => this.trigger(workspace, ticket, recheck),
+      trigger: (workspace, ticket, recheck, of) => this.trigger(workspace, ticket, recheck, of),
     });
     this.#checks.observe({
       // A manual Check goes at once: the ticket's pending automatic check is dropped.
@@ -216,7 +228,9 @@ export class AutoChecks {
   // automatic one. recheck: the sweep's re-check of the stored record, or the plan revision's (none for
   // every other trigger). A plan revision's re-check the ticket has pending is kept: another trigger
   // reschedules it as that re-check, and the same re-check again changes nothing while it waits.
-  trigger(workspace: string, ticket: string, recheck?: Recheck): void {
+  // of: the record the re-check is for (the sweep's moved one); a moved re-check given it runs only
+  // while that record is the Task's current one.
+  trigger(workspace: string, ticket: string, recheck?: Recheck, of?: RecheckOf): void {
     if (this.#closed) {
       return;
     }
@@ -226,10 +240,11 @@ export class AutoChecks {
       return;
     }
     const kind = found !== undefined && priorityRecheck(found.recheck) && !priorityRecheck(recheck) ? found.recheck : recheck;
-    const entry = found ?? { workspace, ticket, gen: 0, recheck: kind, phase: 'scheduled' as const, timer: undefined, controller: undefined };
+    const entry = found ?? { workspace, ticket, gen: 0, recheck: kind, of: undefined, phase: 'scheduled' as const, timer: undefined, controller: undefined };
     this.#stop(key, entry);
     const gen = entry.gen;
     entry.recheck = kind;
+    entry.of = kind === recheck ? of : undefined;
     entry.phase = 'scheduled';
     entry.timer = this.#timers.setTimeout(() => this.#fire(key, gen), this.#delayMs);
     this.#entries.set(key, entry);
@@ -378,7 +393,7 @@ export class AutoChecks {
       let run: boolean;
       const recheck = entry.recheck;
       try {
-        run = await this.#shouldRun(entry.workspace, entry.ticket, recheck);
+        run = await this.#shouldRun(entry.workspace, entry.ticket, recheck, entry.of);
       } catch (error) {
         console.error(error);
         run = false;
@@ -461,7 +476,7 @@ export class AutoChecks {
   }
 
   // Whether an automatic check that ended not ready or failed is notified: a failed one unless a
-  // retry follows, a not_ready one unless it is a re-check after the base moved or the plan revision
+  // retry follows, a not_ready one unless it is the sweep's re-check after a lands_after ticket landed (moved) or the plan revision
   // acts on it (managed: its coordinator question tells the user what it needs).
   async #notifies(record: CheckRecord, recheck: Recheck | undefined): Promise<boolean> {
     if (recordVerdict(record) === 'failed') {
@@ -473,7 +488,7 @@ export class AutoChecks {
   // Whether the ticket's check runs now: its workspace's automatic checks are on (a valid, enabled
   // policy), a Task file that is not a skeleton, has no check record yet (or one the re-check is
   // for), needs a check, and whose ticket has no running job (a paused one does not count).
-  async #shouldRun(workspace: string, ticket: string, recheck: Recheck | undefined): Promise<boolean> {
+  async #shouldRun(workspace: string, ticket: string, recheck: Recheck | undefined, of: RecheckOf | undefined): Promise<boolean> {
     if (!(await this.automatic(workspace))) {
       return false;
     }
@@ -495,6 +510,14 @@ export class AutoChecks {
     }
     const record = await this.#checks.store.read(workspace, ticket, await currentCheckSha256(resolved, ticket, task));
     if (record !== undefined && !recheckApplies(recheck, record)) {
+      return false;
+    }
+    // The sweep's moved re-check needs the not_ready record it was asked for (of), still counting and
+    // not one that read a prepared builds_on commit. One gone meanwhile (CheckStore.read no longer
+    // counts it, or the Task text changed) drops the trigger, and the run queue's pass asks for a
+    // fresh check of the ticket instead; one replaced by another check of the same text (a manual
+    // Check that started after the landing) drops it too: the sweep looks at that record next time.
+    if (recheck === 'moved' && (record === undefined || record.builds_on?.[0]?.how === 'prepared' || (of !== undefined && !sameRecord(record, of)))) {
       return false;
     }
     const job = await this.#jobs.read(workspace, ticket);

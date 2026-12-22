@@ -28,6 +28,7 @@ import type { ExecutionOptions, Live, RunningReview } from './shared.js';
 import type { Superseded } from '../workflow-checkpoint-schema.js';
 import { continuationScope, type EngineSelector, jobEngine } from './workflow-dispatch.js';
 import { pinClassic } from './workflow-dispatch-recovery.js';
+import { pinningExplicitly } from './workflow-pin.js';
 import { refusePendingDecision } from './workflow-decisions.js';
 import { applyContinuation, settleContinuation, unreconciled } from './workflow-dispatch-adapters.js';
 import { WorkflowSteps } from './workflow-dispatch-steps.js';
@@ -157,7 +158,9 @@ export class Core implements JobStorePort, LockPort, LivePort, RunnerPort, Notic
   }
 
   // The job's pending pin, recorded once before its first change (JobStore's beforeChange); only
-  // for the run it was set for. A pending continuation is applied the same way.
+  // for the run it was set for. A pending continuation is applied the same way. An explicit pin being
+  // written for the job in this turn of the lock (workflow-pin.ts's pinGuardFix, the run still
+  // unpinned when it began) takes the pending one's place: dropped, never recorded over it.
   async #applyPendingPin(workspace: string, ticket: string): Promise<void> {
     const key = `${workspace}/${ticket}`;
     await this.applyInFlight({ workspace, ticket });
@@ -166,6 +169,9 @@ export class Core implements JobStorePort, LockPort, LivePort, RunnerPort, Notic
       return;
     }
     this.#pendingPins.delete(key);
+    if (pinningExplicitly(workspace, ticket)) {
+      return;
+    }
     const job = await this.jobs.read(workspace, ticket);
     if (job !== undefined && job.created_at === pending.createdAt) {
       await pinClassic({ store: this, locks: this, settings: this }, job, pending.kind);

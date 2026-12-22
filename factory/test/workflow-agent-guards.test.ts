@@ -142,7 +142,7 @@ test('protectedPaths: the grant makes only existing single-link regular protecte
   assert.ok(!guarded.readOnlyAgain.includes('/etc/hosts'));
   const guardedArgs = protectedMounts(guarded);
   const gitAt = guardedArgs.findIndex((_, index) => guardedArgs[index] === '--ro-bind' && guardedArgs[index + 1] === join(input.worktree, '.git'));
-  assert.ok(gitAt > guardedArgs.indexOf(input.worktree) && gitAt < guardedArgs.lastIndexOf(policy.grants[0]!) - 1);
+  assert.ok(gitAt > guardedArgs.indexOf(input.worktree) && gitAt < guardedArgs.lastIndexOf(join(input.worktree, 'factory', 'workflows')) - 1);
   assert.deepEqual((await protectedPaths({ ...input, role: 'review', denyWrite: [join(input.worktree, 'src', 'denied.ts')] })).readOnlyAgain, []);
   for (const role of ['review', 'gate', 'simplify', 'last_review'] as const) {
     const readOnly = await protectedPaths({ ...input, role });
@@ -151,18 +151,102 @@ test('protectedPaths: the grant makes only existing single-link regular protecte
   for (const role of ['implementer', 'mr_text', 'rebase'] as const) {
     assert.equal((await protectedPaths({ ...input, role })).writable, true, role);
   }
-  // The mounts: hidden roots first, the worktree, its protected folder read-only, the grant after it.
+  // The mounts: hidden roots first, the worktree, its protected folder read-only, then the granted
+  // file's folder open, its sibling read-only and the granted file no mount point.
   const args = protectedMounts(policy);
   const at = (needle: string[]): number => args.findIndex((_, index) => needle.every((part, offset) => args[index + offset] === part));
   const workflows = join(input.worktree, 'factory', 'workflows');
   assert.ok(at(['--tmpfs', input.stateDir]) >= 0);
   assert.ok(at(['--bind', input.worktree, input.worktree]) > at(['--tmpfs', input.stateDir]));
   assert.ok(at(['--ro-bind', workflows, workflows]) > at(['--bind', input.worktree, input.worktree]));
-  assert.ok(at(['--bind', policy.grants[0]!, policy.grants[0]!]) > at(['--ro-bind', workflows, workflows]));
+  assert.ok(at(['--bind', workflows, workflows]) > at(['--ro-bind', workflows, workflows]));
+  assert.ok(at(['--ro-bind', hard, hard]) > at(['--bind', workflows, workflows]));
+  assert.ok(!args.includes(policy.grants[0]!));
   assert.ok(at(['--ro-bind', input.restore[0]!.source, input.restore[0]!.target]) > at(['--bind', input.scratch, input.scratch]));
   const reviewArgs = protectedMounts(await protectedPaths({ ...input, role: 'review' }));
   assert.ok(reviewArgs.join(' ').includes(`--ro-bind ${input.worktree} ${input.worktree}`));
   assert.ok(!reviewArgs.join(' ').includes(`--bind ${input.worktree} ${input.worktree}`));
+});
+
+test('protectedMounts: only the direct folder of a granted file opens, a nested one after the folder above it; a write denial stays read-only; a folder with a symbolic link stays closed, its granted file written in place', async () => {
+  const { input } = await fixture();
+  const workflows = join(input.worktree, 'factory', 'workflows');
+  const deep = join(workflows, 'sub', 'deep');
+  await mkdir(deep, { recursive: true });
+  await writeFile(join(deep, 'c.yaml'), 'c\n');
+  await writeFile(join(deep, 'd.yaml'), 'd\n');
+  const grant = { task_sha256: SHA, paths: ['factory/workflows/sub/deep/c.yaml', 'factory/workflows/a.yaml'] };
+  // The mounts from the first one that opens a folder up to the scratch's.
+  const opened = async (over: Partial<ProtectedPathInput> = {}): Promise<string[]> => {
+    const args = protectedMounts(await protectedPaths({ ...input, grant, ...over }));
+    const closed = args.findIndex((arg, index) => arg === '--ro-bind' && args[index + 1] === workflows);
+    return args.slice(closed + 3, args.findIndex((arg, index) => arg === '--bind' && args[index + 1] === input.scratch));
+  };
+  const bind = (path: string): string[] => ['--bind', path, path];
+  const readOnly = (path: string): string[] => ['--ro-bind', path, path];
+  const nested = [...bind(deep), ...readOnly(join(deep, 'd.yaml'))];
+  assert.deepEqual(await opened({ grant: { ...grant, paths: grant.paths.slice(0, 1) } }), nested, 'the folders above stay closed');
+  const both = await opened();
+  assert.deepEqual(both.slice(0, 3), bind(workflows));
+  assert.deepEqual(both.slice(-nested.length), nested, 'the nested folder after the one above it');
+  assert.deepEqual(both.slice(3, -nested.length).filter((arg) => arg !== '--ro-bind').sort(), [join(workflows, 'b.yaml'), join(workflows, 'b.yaml'), join(workflows, 'sub'), join(workflows, 'sub')]);
+  // A granted file that is a write denial opens nothing.
+  const denied = await opened({ denyWrite: [join(workflows, 'a.yaml')] });
+  assert.deepEqual(denied, [...readOnly(join(workflows, 'a.yaml')), ...nested]);
+  // Neither does one inside a denied folder: its own, or one above it.
+  assert.deepEqual(await opened({ denyWrite: [workflows] }), readOnly(workflows), 'a denied folder above both');
+  const deniedSub = await opened({ denyWrite: [join(workflows, 'sub')] });
+  assert.deepEqual(deniedSub.slice(0, 6), [...readOnly(join(workflows, 'sub')), ...bind(workflows)]);
+  assert.ok(!deniedSub.includes(deep), 'a denied ancestor of the nested grant');
+  assert.ok(!(await opened({ denyWrite: [deep] })).join(' ').includes(`--bind ${deep} `), 'the denied folder of the nested grant');
+  await symlink('b.yaml', join(workflows, 'link.yaml'));
+  assert.deepEqual(await opened(), [...bind(join(workflows, 'a.yaml')), ...nested]);
+});
+
+test('protectedMounts: a granted skill file inside the agent configuration opens nothing', async () => {
+  const { input } = await fixture();
+  const skill = join(input.worktree, '.claude', 'skills', 'review');
+  await mkdir(skill, { recursive: true });
+  await writeFile(join(skill, 'SKILL.md'), 's\n');
+  const policy = await protectedPaths({ ...input, skillSources: [skill], grant: { task_sha256: SHA, paths: ['.claude/skills/review/SKILL.md'] } });
+  assert.deepEqual(policy.grants, [join(skill, 'SKILL.md')]);
+  const args = protectedMounts(policy);
+  assert.ok(!args.some((arg, index) => arg === '--bind' && args[index + 1]!.startsWith(join(input.worktree, '.claude'))));
+});
+
+test('protectedMounts: a granted file deleted or replaced since the policy was built opens nothing, and is read-only in a folder another grant opens', async () => {
+  const changes: Record<string, (path: string, root: string) => Promise<void>> = {
+    deleted: (path) => rm(path),
+    'a folder': async (path) => { await rm(path); await mkdir(path); },
+    'a second link': (path, root) => link(path, join(root, 'second.yaml')),
+    'a symbolic link': async (path, root) => { await rm(path); await symlink(join(root, 'home'), path); },
+    'reached through a link': async (path, root) => { await rename(join(path, '..'), join(root, 'moved')); await symlink(join(root, 'moved'), join(path, '..')); },
+  };
+  for (const [name, change] of Object.entries(changes)) {
+    const { root, input } = await fixture();
+    const policy = await protectedPaths(input);
+    const [granted] = policy.grants;
+    const workflows = join(input.worktree, 'factory', 'workflows');
+    await change(granted!, root);
+    const args = protectedMounts(policy);
+    assert.ok(!args.some((arg, index) => arg === '--bind' && [workflows, granted].includes(args[index + 1])), name);
+  }
+  const { input } = await fixture();
+  const policy = await protectedPaths({ ...input, grant: { task_sha256: SHA, paths: ['factory/workflows/a.yaml', 'factory/workflows/b.yaml'] } });
+  const [replaced, kept] = policy.grants as [string, string];
+  await changes['a folder']!(replaced, input.home);
+  const args = protectedMounts(policy);
+  assert.ok(args.some((arg, index) => arg === '--ro-bind' && args[index + 1] === replaced));
+  assert.ok(!args.includes(kept));
+});
+
+test('protectedMounts: a sibling whose name is not valid UTF-8 refuses the launch', async () => {
+  const { input } = await fixture();
+  const policy = await protectedPaths(input);
+  await writeFile(Buffer.concat([Buffer.from(join(input.worktree, 'factory', 'workflows', 'x')), Buffer.from([0xff])]), 'x\n');
+  assert.throws(() => protectedMounts(policy), refused('mount_unsafe'));
+  // Without a grant the folder is bound whole, so the name does not matter.
+  assert.ok(protectedMounts(await protectedPaths({ ...input, grant: undefined })).length > 0);
 });
 
 test('protectedPaths: a selected skill named through an alias outside the worktree that leads into it is protected by its real folder, read-only after the writable worktree', async () => {
@@ -327,6 +411,44 @@ test('real bwrap: hidden descendants stay hidden, the grant writes one file and 
   await chmod(`${credential}.new`, 0o600);
   await rename(`${credential}.new`, credential);
   assert.match(inBwrap(bound(), `cat '${target}'`).out, /rotated/);
+});
+
+test('real bwrap: a granted file is replaced by a rename, again in the next launch; its siblings and subfolders stay read-only, and so does a file an earlier launch created there; no grant, a reading role and a missing file open nothing', { skip: bubblewrapStarts() ? false : BWRAP_CANNOT_START }, async () => {
+  const { input } = await fixture();
+  const workflows = join(input.worktree, 'factory', 'workflows');
+  const [granted, sibling, created] = [join(workflows, 'a.yaml'), join(workflows, 'b.yaml'), join(workflows, 'new.yaml')];
+  await mkdir(join(workflows, 'sub'));
+  await writeFile(join(workflows, 'sub', 'c.yaml'), 'c\n');
+  // Each launch builds its policy and mounts anew, as a step does.
+  const launch = async (script: string, over: Partial<ProtectedPathInput> = {}): Promise<{ status: number | null; out: string }> => inBwrap(protectedMounts(await protectedPaths({ ...input, ...over })), script);
+  const replace = (text: string): string => `echo ${text} > '${granted}.tmp' && mv -f '${granted}.tmp' '${granted}'`;
+  // One launch: the rename, a new file, then each forbidden change, which prints its name if it passes.
+  const forbidden = {
+    write: `echo x >> '${sibling}'`, rename: `echo x > '${workflows}/t' && mv -f '${workflows}/t' '${sibling}'`, remove: `rm -f '${sibling}'`,
+    subfolder: `echo x >> '${join(workflows, 'sub', 'c.yaml')}'`, subfolderNew: `touch '${join(workflows, 'sub', 'new.yaml')}'`, subfolderMoved: `mv '${join(workflows, 'sub')}' '${workflows}/moved'`,
+  };
+  const first = await launch(`${replace('one')} && echo new > '${created}' && echo replaced; ${Object.entries(forbidden).map(([name, script]) => `(${script}) 2>/dev/null && echo passed-${name}`).join('; ')}; rm -f '${workflows}/t'`);
+  assert.match(first.out, /replaced/);
+  assert.doesNotMatch(first.out, /passed-/);
+  assert.equal(await readFile(granted, 'utf8'), 'one\n');
+  assert.equal(await readFile(sibling, 'utf8'), 'b\n');
+  assert.equal(await readFile(join(workflows, 'sub', 'c.yaml'), 'utf8'), 'c\n');
+  await assert.rejects(lstat(join(workflows, 'sub', 'new.yaml')));
+  // The next launch: the replaced file is granted again, the file created before is read-only.
+  assert.equal((await launch(replace('two'))).status, 0);
+  assert.equal(await readFile(granted, 'utf8'), 'two\n');
+  assert.notEqual((await launch(`echo x >> '${created}'`)).status, 0);
+  assert.notEqual((await launch(`rm -f '${created}'`)).status, 0);
+  assert.equal(await readFile(created, 'utf8'), 'new\n');
+  const closed: Array<[string, Partial<ProtectedPathInput>]> = [
+    ['no grant', { grant: undefined }], ['a reading role', { role: 'review' }], ['a missing file', { grant: { task_sha256: SHA, paths: ['factory/workflows/missing.yaml'] } }],
+  ];
+  for (const [name, over] of closed) {
+    const run = await launch(`echo started; touch '${join(workflows, 'missing.yaml')}'`, over);
+    assert.match(run.out, /started/, name);
+    assert.notEqual(run.status, 0, name);
+    await assert.rejects(lstat(join(workflows, 'missing.yaml')), name);
+  }
 });
 
 // ---------- Pinned skills (ADR 0006, Part 4B) ----------

@@ -25,7 +25,8 @@
 // The pin: every classic handler that changes a workflow job, after its guards and before it
 // changes anything, records the checkpoint's superseded and mirrors it on job.json
 // (workflow_superseded): a quick fix, a move, the classic recovery of an interrupted delivery step
-// (the runner's pickup, or sf serve's under the job's runner lock it takes for the change), and a
+// (the runner's pickup, or sf serve's under the job's runner lock it takes for the change), the
+// Guard Fix MR preparation's worktree scan selects (delivery, pinGuardFix), and a
 // command the workflow misses (undeclared, or no edge of it matches; at its classic handler's first
 // change of the job's files,
 // Core.pinOnFirstChange). The run is classic from then on, whatever the selector
@@ -38,7 +39,7 @@ import { ownedImplementerSession } from '../agent-scratch.js';
 import { retireSay, type RunnerRequest } from '../runner.js';
 import { checkpointRedactor, positionOf, readBoundResult, WorkflowCheckpointStore } from '../workflow-checkpoint.js';
 import type { WorkflowCheckpointV1 } from '../workflow-checkpoint-schema.js';
-import { pinClassic, pinDelivery } from './workflow-pin.js';
+import { pinClassic, pinDelivery, pinGuardFix } from './workflow-pin.js';
 import { BudgetRefusal, budgetOf } from '../workflow-checkpoint-budget.js';
 import { budgetStopNow, publishBudgetNotes, publishBudgetStop, publishBudgetWarning, refuseOverBudget, replayBudgetNotes } from './workflow-budget.js';
 import { settleActive } from './workflow-sessions.js';
@@ -66,7 +67,7 @@ import { finalizeJournals, sayBindingOf } from './continuation-effects.js';
 import { hookStopOf } from '../workflow-hook-checkpoint.js';
 import { publishHookStop } from './workflow-hook-holds.js';
 import { withJournal } from './continuation-journal.js';
-import type { ReplayAdapters } from './workflow-dispatch-pickup.js';
+import { carriedReplay, guardedReplay, repairHeldPin, type ReplayAdapters, resumeGuardFix } from './workflow-dispatch-pickup.js';
 import { visualOutcome } from './workflow-visual.js';
 import { checkLastReviewSend } from '../last-review-choices.js';
 import { dismissedToCommit, replayTriage } from './workflow-last-review-triage.js';
@@ -231,9 +232,12 @@ export class WorkflowRecovery implements WorkflowSide {
       this.#replayed = true;
       return replay(job, key, request);
     };
-    await pickUpContinuations(this.#ports, open, checkpoint, replaying, checkpoint.superseded !== undefined || open.workflow_superseded !== undefined);
+    await pickUpContinuations(this.#ports, open, checkpoint, replaying && carriedReplay(checkpoint, replaying), checkpoint.superseded !== undefined || open.workflow_superseded !== undefined);
     await replayAtStop(this.#ports, this.#continuations(), open, { store: stopped.store, checkpoint }, this.#adapters.admit);
-    await resumeDecisions(this.#ports, this.#continuations(), open, (await stopped.store.load()) ?? stopped.checkpoint, this.#adapters.replayClassic, replaying && arbiterRoute((job, request, kind) => this.command(job, request, kind), replaying));
+    await resumeDecisions(this.#ports, this.#continuations(), open, (await stopped.store.load()) ?? stopped.checkpoint, ...[this.#adapters.replayClassic, replaying && arbiterRoute((job, request, kind) => this.command(job, request, kind), replaying)]
+      .map((route) => guardedReplay(this.#ports, route, this.#adapters.replayClassic)));
+    // A run pinned for its Guard Fix whose journal still owes the Fix's turn: sent now, keyed with it.
+    await resumeGuardFix(this.#ports, this.#runnerJob(), this.#adapters.resend);
   }
 
   // The pickup (the file's header). Only in the runner, as the lock's owner.
@@ -254,8 +258,8 @@ export class WorkflowRecovery implements WorkflowSide {
     await this.#ports.locks.locked(async () => {
       const job = await this.#workflowJob();
       if (job === undefined || !PICKUP_STATES.includes(job.state)) {
-        // A held job's missing budget notes (a decision stop's arbiter settlement), replayed all the same.
-        await (job === undefined ? undefined : replayBudgetNotes(this.#ports, job));
+        // A held job's lost pin mirror, then its missing budget notes (a decision stop's arbiter settlement), replayed all the same.
+        await (job === undefined ? undefined : repairHeldPin(this.#ports, job).then((held) => replayBudgetNotes(this.#ports, held)));
         return;
       }
       let recovery: Recovery;
@@ -785,7 +789,7 @@ export function implementerStep(workflow: EffectiveWorkflow, stepId: string): bo
 }
 
 // The pins to classic live in src/execution/workflow-pin.ts.
-export { pinClassic, pinDelivery };
+export { pinClassic, pinDelivery, pinGuardFix };
 
 // Whether the cursor's step is replayed by replayVisual: the paired screenshots, or the evidence
 // check of a workflow that has them (its MR draft is written before them).

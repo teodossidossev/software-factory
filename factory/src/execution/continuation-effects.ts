@@ -18,7 +18,8 @@ import { digestOf, hasKeyedPrompt, journaled, journalOf, reconcileJournal, scrub
 import { TicketHistory } from '../ticket-history.js';
 import type { ContinuationRecord } from '../workflow-checkpoint-schema.js';
 import { hasEvent } from './review-result-hooks.js';
-import { continuationScope } from './workflow-dispatch.js';
+import { continuationScope, jobEngine } from './workflow-dispatch.js';
+import { readInput } from '../continuation-inputs.js';
 import { checkpointStore, RECOVERY_INVALID, validateRecovery, type WorkflowPorts } from './workflow-dispatch-recovery.js';
 import { readdir, readFile } from 'node:fs/promises';
 import { ACTIVE_RECEIPT } from '../implementer-results.js';
@@ -232,8 +233,73 @@ export async function pendingFixLaunch(ports: WorkflowPorts, job: Job): Promise<
   if (!existsSync(join(ports.store.jobs.dir(job.workspace, job.ticket), CHECKPOINT_FILE))) {
     return undefined;
   }
+  const guard = await pendingGuardFix(ports, job).catch(() => undefined); // unreadable still: the lookup below, as for any other Fix
+  if (guard !== undefined) {
+    return guard.key;
+  }
   const checkpoint = await (await checkpointStore(ports, job)).load().catch(() => undefined);
   return Object.entries(checkpoint?.continuations ?? {}).find(([, record]) => record.continued_at === null && record.intent?.effects.some((effect) => effect.kind === 'launch' && effect.selector === 'fix' && !effect.done))?.[0];
+}
+
+// Whether an open journal is of a native command that ran: a stock command edge's whose decision was
+// applied, or a user's decision's whose request consumed that very resolution and is not carried out.
+function commandRan(checkpoint: WorkflowCheckpointV1, key: string): boolean {
+  return key.startsWith('decision:')
+    ? Object.values(checkpoint.decision_requests ?? {}).some((entry) => entry.consumed === key.slice('decision:'.length) && !entry.continued)
+    : key.startsWith('command:') && checkpoint.decisions.applied.includes(key);
+}
+
+// The Guard Fix of a native command's journal (a stock command edge's, or a consumed decision's
+// classic route: commandRan) whose turn a cut left unqueued on a pinned run (MrPart.prepareMr's
+// pinGuardFix: the pin, then the Fix, its working and its launch): a workflow run working at the
+// Fix's iteration whose validated checkpoint holds the pin (job.json's mirror may be cut off), and
+// that open journal with the Guard Fix saved at that iteration and its fix launch without its proof
+// (launchProved). The continuation's key and the run's pin, which the runner's pickup mirrors and
+// sends the classic turn again with, keyed with that key (Execution's resend, pendingFixLaunch) so
+// the journal finalizes; undefined only when none is owed. A read that fails (the checkpoint, a saved
+// input) tells nothing: probed again, PROBES times in all, then the failure is the caller's.
+export async function pendingGuardFix(ports: WorkflowPorts, job: Job): Promise<PendingGuardFix | undefined> {
+  for (let probe = 1; ; probe += 1) {
+    try {
+      return await probeGuardFix(ports, job);
+    } catch (error) {
+      if (probe >= PROBES) {
+        throw error;
+      }
+      await new Promise((resolve) => setTimeout(resolve, PROBE_PAUSE_MS));
+    }
+  }
+}
+
+type PendingGuardFix = { key: string; superseded: NonNullable<WorkflowCheckpointV1['superseded']> };
+const PROBES = 4;
+const PROBE_PAUSE_MS = 100;
+
+// pendingGuardFix's one probe; throws when a record it needs cannot be read or fails its checks.
+async function probeGuardFix(ports: WorkflowPorts, job: Job): Promise<PendingGuardFix | undefined> {
+  const dir = ports.store.jobs.dir(job.workspace, job.ticket);
+  if (job.state !== 'working' || (ports.settings.engine ?? jobEngine)(job) !== 'workflow' || !existsSync(join(dir, CHECKPOINT_FILE))) {
+    return undefined;
+  }
+  const { checkpoint } = await validateRecovery(ports, job);
+  if (checkpoint?.superseded === undefined) {
+    return undefined;
+  }
+  for (const [key, record] of Object.entries(checkpoint.continuations ?? {})) {
+    const effects = record.intent?.effects ?? [];
+    const launch = effects.find((effect) => effect.kind === 'launch' && effect.selector === 'fix');
+    const fix = effects.find((effect) => effect.kind === 'fix' && effect.selector === String(job.iteration));
+    if (record.continued_at !== null || !commandRan(checkpoint, key) || launch === undefined || launch.done || fix === undefined) {
+      continue;
+    }
+    const saved = await readInput<FixInput>(dir, 'fix', fix.input_sha256!);
+    const binding = await readInput<{ binding: string | number }>(dir, 'launch', launch.input_sha256!);
+    await readFile(ports.store.jobs.eventsPath(job.workspace, job.ticket)); // unreadable, it would show no keyed prompt: a turn sent twice
+    if (saved.title === 'Guard' && !(await launchProved(ports.store.jobs, job, checkpoint, key, 'fix', binding))) {
+      return { key, superseded: checkpoint.superseded };
+    }
+  }
+  return undefined;
 }
 
 // A journaled continuation reconciled (continuation-journal.ts's reconcileJournal, with the probes

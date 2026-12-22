@@ -27,7 +27,8 @@ import { pathDenials } from '../sandbox-denials.js';
 import { factoryTokens } from '../secrets.js';
 import { TASK_DIR } from '../task-file.js';
 import type { JobStorePort, LivePort, LockPort, RunnerPort, SettingsPort, StopPort } from './ports.js';
-import { recordLastReview } from './review-result-hooks.js';
+import { type ClaudeSettings, recordLastReview } from './review-result-hooks.js';
+import { launchModel } from './workflow-step-model.js';
 import { publishHold } from './agent-holds.js';
 import { agentLaunchFor } from './workflow-agent-launch.js';
 import { admittedLaunch } from './workflow-stock-launch.js';
@@ -47,6 +48,9 @@ export interface LastReviewStepPorts {
 
 // The outcome of one run (runLastReview's).
 export type LastReviewOutcome = StructuredOutcome<LastReviewOutput> & { timedOut: boolean };
+
+// One session of a run as its end records it; settings: the model it was launched with and SF_REVIEW_EFFORT.
+interface LastReviewSession { skill: SkillCopy | null; outcome: LastReviewOutcome; settings: ClaudeSettings }
 
 // A run of the job's last review: the iteration it reads, what cancels it, and the MR
 // preparation that waits for its end (holds).
@@ -227,7 +231,7 @@ export class LastReviewStep {
     // A guarded launch's hold is never retried: it waits for the user.
     if (!ended.outcome.ok && !run.controller.signal.aborted && ended.outcome.hold === undefined) {
       const first = ended;
-      await this.#ports.locks.locked(() => this.#recordSession(job, run, first.outcome));
+      await this.#ports.locks.locked(() => this.#recordSession(job, run, first));
       console.error(`${job.workspace}/${job.ticket}: the last review of iteration ${job.iteration} failed; it runs once more: ${ended.outcome.message}`);
       if (!(await this.#admitted(job, run))) {
         return;
@@ -235,7 +239,7 @@ export class LastReviewStep {
       ended = await this.#session(job, run, source, checkout, redactor);
     }
     const last = ended;
-    await this.#ports.locks.locked(() => this.#ended(job, run, last.skill, last.outcome));
+    await this.#ports.locks.locked(() => this.#ended(job, run, last));
   }
 
   // The budget's final admission of a workflow job's session (src/execution/workflow-stock-launch.ts's
@@ -252,17 +256,19 @@ export class LastReviewStep {
   }
 
   // One session: the skill's copy, the input (the factory's copy of the Task file, the iteration's
-  // Patch, the copy's method), then the session (the review's settings, SF_REVIEW_MODEL, the job's
-  // path denials; no live messages; as images only the iteration's dashboard screenshots, #screenshots).
+  // Patch, the copy's method), then the session (its step's model on the workflow engine, else
+  // SF_REVIEW_MODEL: workflow-step-model.ts; the review's settings, the job's path denials; no live
+  // messages; as images only the iteration's dashboard screenshots, #screenshots).
   // Any error before the session ends is a failed one.
   // The output and a failure message are redacted; then the sandbox's leftovers go.
-  async #session(job: Job, run: LastReviewRun, source: string, checkout: string, redactor: Redactor): Promise<{ skill: SkillCopy | null; outcome: LastReviewOutcome }> {
+  async #session(job: Job, run: LastReviewRun, source: string, checkout: string, redactor: Redactor): Promise<LastReviewSession> {
     const { settings, sessions } = this.#ports;
     const { config } = settings;
     const { workspace, ticket, iteration } = job;
     const worktree = job.worktree!;
     let skill: SkillCopy | null = null;
     let outcome: LastReviewOutcome;
+    const { model } = await launchModel({ store: this.#store, settings }, job, 'last_review');
     try {
       // A workflow claim's guarded launch (workflow-agent-launch.ts); none on a classic claim. A pin-bearing one's
       // skills are its step's pinned ones: no legacy copy (a success records skill null) and no review method.
@@ -279,7 +285,7 @@ export class LastReviewStep {
       const effort = (await settings.steps?.override(job, 'last_review'))?.effort ?? config.reviewEffort;
       const images = await this.#screenshots(job);
       outcome = await runLastReview(lastReviewPrompt({ ticket, iteration, task, patch, patchTruncated: meta.patch_truncated, method }), {
-        cwd: worktree, claudePath: config.claudePath, sandbox: config.sandbox, model: config.reviewModel, effort, maxTurns: config.reviewMaxTurns, signal: run.controller.signal, images,
+        cwd: worktree, claudePath: config.claudePath, sandbox: config.sandbox, model, effort, maxTurns: config.reviewMaxTurns, signal: run.controller.signal, images,
         pathDenials: (sessionTmp) => pathDenials({ session: 'job', workspace, checkout, worktree, stateDir: config.stateDir, worktreeRoot: config.worktreeRoot, sessionTmp }),
         ...launch,
       });
@@ -291,7 +297,7 @@ export class LastReviewStep {
     }
     outcome = outcome.ok ? { ...outcome, output: redactor.output(outcome.output) } : { ...outcome, message: redactor.failure(outcome.message) };
     await sessions.afterSession(job).catch((error: unknown) => console.error(error));
-    return { skill, outcome };
+    return { skill, outcome, settings: { reviewModel: model, reviewEffort: config.reviewEffort } };
   }
 
   // The iteration's dashboard screenshots as the session's images, verified (verifiedScreenshots),
@@ -311,14 +317,14 @@ export class LastReviewStep {
   // (then as cancelled, and only when its session was launched: a cancel before that leaves none).
   // Written only for the job that started the run (its created_at), into the run's iteration's
   // directory as it is; nothing else of it is written. Only under the lock, as #ended.
-  async #recordSession(started: Job, run: LastReviewRun, outcome: LastReviewOutcome): Promise<void> {
+  async #recordSession(started: Job, run: LastReviewRun, { outcome, settings }: LastReviewSession): Promise<void> {
     const cancelled = this.#runs.get(keyOf(started)) !== run || run.controller.signal.aborted;
     if (cancelled && outcome.usage === undefined) {
       return;
     }
     const job = await this.#store.jobs.read(started.workspace, started.ticket).catch((error: unknown) => void console.error(error));
     if (job !== undefined && job.created_at === started.created_at) {
-      await recordLastReview(this.#store.jobs, job, run.iteration, outcome, this.#ports.settings.config, cancelled);
+      await recordLastReview(this.#store.jobs, job, run.iteration, outcome, settings, cancelled);
     }
   }
 
@@ -327,11 +333,12 @@ export class LastReviewStep {
   // result, the iteration's last-review.json and the last_review event are written (ignored: the
   // job is past the run's iteration); then an MR preparation it held goes on, when the job is still
   // preparing_mr at the run's iteration, with the job as it is now.
-  async #ended(started: Job, run: LastReviewRun, skill: SkillCopy | null, outcome: LastReviewOutcome): Promise<void> {
+  async #ended(started: Job, run: LastReviewRun, session: LastReviewSession): Promise<void> {
+    const { skill, outcome, settings } = session;
     const { workspace, ticket } = started;
     const key = keyOf(started);
     if (this.#runs.get(key) !== run || run.controller.signal.aborted) {
-      await this.#recordSession(started, run, outcome);
+      await this.#recordSession(started, run, session);
       return;
     }
     this.#runs.delete(key);
@@ -348,7 +355,7 @@ export class LastReviewStep {
       return;
     }
     // The publication that won is saved with a success (result_attempt): what the workflow binds for its triage.
-    const published = await recordLastReview(this.#store.jobs, job, run.iteration, outcome, this.#ports.settings.config);
+    const published = await recordLastReview(this.#store.jobs, job, run.iteration, outcome, settings);
     try {
       const made = lastReviewRecord(outcome, skill);
       const record: LastReviewRecord = 'comments' in made && published !== undefined ? { ...made, result_attempt: published } : made;

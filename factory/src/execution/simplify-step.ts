@@ -1,8 +1,9 @@
-// One attempt of the simplification pass (src/simplify.ts): its session with the review's settings
-// (SF_REVIEW_MODEL, SF_REVIEW_MAX_TURNS, the sandbox, the workflow step's effort), its messages in
-// events.jsonl redacted as the review's, and its end as ReviewsPart applies it under the lock: the
-// outcome (a failure message redacted, the suggestions redacted), the plan's usage limit read before
-// redaction, and the code of a pass refused before it started (user_settings_weaken_sandbox). A
+// One attempt of the simplification pass (src/simplify.ts): its session with its step's model on the
+// workflow engine, else SF_REVIEW_MODEL (execution/workflow-step-model.ts), and the review's settings
+// (SF_REVIEW_MAX_TURNS, the sandbox, the workflow step's effort), its messages in events.jsonl redacted
+// as the review's, and its end as ReviewsPart applies it under the lock: the outcome (a failure message
+// redacted, the suggestions redacted), the plan's usage limit read before redaction, the code of a pass
+// refused before it started (user_settings_weaken_sandbox), and the settings its result records. A
 // guarded workflow launch's hold (src/execution/agent-holds.ts) is carried on the outcome as it came:
 // its message is the factory's own, never the session's.
 import type { ImageRef } from '../attachments.js';
@@ -18,6 +19,8 @@ import type { JobStorePort, LivePort, SettingsPort } from './ports.js';
 import type { RunningReview } from './shared.js';
 import { simplifyInput } from './workflow-dispatch-adapters.js';
 import type { AgentLauncherOption } from './workflow-agent-launch.js';
+import type { ClaudeSettings } from './review-result-hooks.js';
+import { launchModel } from './workflow-step-model.js';
 
 // What the attempt reads: the settings, the job store and the live sessions, and of the review part
 // the session's redactor, its path denials and the Task's images, and the guarded launch of a
@@ -37,6 +40,7 @@ export interface SimplifyEnd {
   outcome: StructuredOutcome<SimplifyOutput>;
   limit: UsageLimit | undefined;
   stop: string | undefined;
+  settings: ClaudeSettings;
 }
 
 // Runs the pass once and returns its end; never throws but what afterSession throws.
@@ -44,6 +48,7 @@ export async function runSimplifyAttempt(deps: SimplifyDeps, job: Job, running: 
   let outcome: StructuredOutcome<SimplifyOutput>;
   let stop: string | undefined;
   const redactor = await deps.redactor(job);
+  const { model } = await launchModel(deps, job, 'simplify');
   try {
     if (job.worktree === null) {
       throw new Error('the job has no worktree');
@@ -54,7 +59,7 @@ export async function runSimplifyAttempt(deps: SimplifyDeps, job: Job, running: 
     const { config } = deps.settings;
     const effort = (await deps.settings.steps?.override(job, 'simplify'))?.effort ?? config.reviewEffort;
     outcome = await runSimplify(simplifyPrompt(input), {
-      cwd: worktree, claudePath: config.claudePath, sandbox: config.sandbox, model: config.reviewModel, effort,
+      cwd: worktree, claudePath: config.claudePath, sandbox: config.sandbox, model, effort,
       pathDenials: (sessionTmp) => deps.pathDenials(job, worktree, sessionTmp),
       maxTurns: config.reviewMaxTurns, signal: running.controller.signal, images: deps.imageRefs(job, input.task),
       onMessage: (message) => deps.sessions.appendLive(job, 'review_message', redactor.reviewMessage(message), SIMPLIFIER),
@@ -76,5 +81,5 @@ export async function runSimplifyAttempt(deps: SimplifyDeps, job: Job, running: 
     outcome = { ...outcome, output: redactor.output(outcome.output) };
   }
   await deps.sessions.afterSession(job);
-  return { outcome, limit, stop };
+  return { outcome, limit, stop, settings: { reviewModel: model, reviewEffort: deps.settings.config.reviewEffort } };
 }

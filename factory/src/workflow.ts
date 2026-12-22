@@ -2,7 +2,7 @@
 // folder) merged over the template it extends (factory/workflows/<id>.yaml), or the classic
 // template alone when the workspace has no overlay. Both files and the merged document are
 // checked: the schema (src/workflow-schema.ts), then the references and the graph
-// (src/workflow-graph.ts), and a literal model only on an agent step. Every failure is a diagnostic naming the file that defines the field at
+// (src/workflow-graph.ts), and a literal model only on an agent step whose launch takes one. Every failure is a diagnostic naming the file that defines the field at
 // fault, its one-based line and column, and the field's path in that file: an overlay's field (a
 // patched step field, a binding entry, an inserted step) cites the overlay, everything else the
 // template. No diagnostic quotes a supplied value or an excerpt of a file.
@@ -40,7 +40,7 @@ import { FactoryError } from './errors.js';
 import { configDir, loadRegistry, WORKSPACE_NAME_PATTERN } from './registry.js';
 import type { TaskOverride, TaskWorkflow } from './task-workflow.js';
 import { checkDecisionBindings } from './workflow-decision-policy.js';
-import { checkWorkflow, hookProblems, type Path, type Problem } from './workflow-graph.js';
+import { checkWorkflow, hookProblems, modelProblems, type Path, type Problem } from './workflow-graph.js';
 import {
   APPROVAL_POLICY_FIELDS, APPROVAL_STAGE, approvalMode, effectiveWorkflowSchema, type Group, isGroup, legacyEffectiveWorkflowSchema, type Node, overlaySchema, PATCH_FIELDS, PLAN_REVISION_POLICY_FIELDS,
   PLAN_REVISION_STAGE, planningSource, PREVIEW_TARGET_ONLY, previewTargets, REQUEST_POLICY_FIELDS, REQUEST_STAGE, type Step, TASK_CHECK_STAGE, type Template, TEMPLATE_ONLY_FIELDS,
@@ -341,7 +341,7 @@ function checkEffective(root: Json, provenance: WeakMap<object, Provenance>, pat
     const patched = patches.map((source) => origins.find((origin) => origin.source === source)).find((origin) => origin !== undefined);
     return diagnostic(patched ?? origins[0]!, problem.message);
   }));
-  return checkTemplate(root, cite, registered);
+  return checkTemplate(root, cite, registered, false, modelProblems);
 }
 
 // A value checked as an effective workflow: the effective schema (the template's, the plan check's
@@ -351,12 +351,13 @@ function checkEffective(root: Json, provenance: WeakMap<object, Provenance>, pat
 // handover or push) and the decision bindings against the registry (src/workflow-decision-policy.ts);
 // cite turns the problems into the error thrown. The one validator of checkEffective and validateEffectiveWorkflow.
 // legacy: a pinless snapshot's workflow, its skills under the rules it was written with (legacyEffectiveWorkflowSchema).
-function checkTemplate(value: unknown, cite: (problems: Problem[]) => WorkflowError, registered?: ReadonlySet<string>, legacy = false): Template {
+// launches: the models no launch can apply (modelProblems), of a loaded layer only: a snapshot's launch uses its setting.
+function checkTemplate(value: unknown, cite: (problems: Problem[]) => WorkflowError, registered?: ReadonlySet<string>, legacy = false, launches: (workflow: Template) => Problem[] = () => []): Template {
   const parsed = (legacy ? legacyEffectiveWorkflowSchema : effectiveWorkflowSchema).safeParse(value);
   if (!parsed.success) {
     throw cite(issueProblems(parsed.error.issues, value, []));
   }
-  const problems = [...checkWorkflow(parsed.data, registered, !legacy), ...hookProblems(parsed.data), ...checkDecisionBindings(parsed.data)];
+  const problems = [...checkWorkflow(parsed.data, registered, !legacy), ...hookProblems(parsed.data), ...checkDecisionBindings(parsed.data), ...launches(parsed.data)];
   if (problems.length > 0) {
     throw cite(problems);
   }

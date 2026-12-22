@@ -70,6 +70,8 @@ import type { ReplayAdapters } from './workflow-dispatch-pickup.js';
 import { visualOutcome } from './workflow-visual.js';
 import { checkLastReviewSend } from '../last-review-choices.js';
 import { dismissedToCommit, replayTriage } from './workflow-last-review-triage.js';
+import { conflictPickup } from './workflow-commit-conflict.js';
+import { refuseConflictHold } from '../turn-admission.js';
 
 export const RECOVERY_INVALID = 'workflow_recovery_invalid';
 export const RECOVERY_INVALID_MESSAGE = 'Workflow recovery data is missing or invalid.';
@@ -238,6 +240,12 @@ export class WorkflowRecovery implements WorkflowSide {
   async recover(): Promise<void> {
     this.#replayed = false;
     this.#batchReplayed = false;
+    // A rebase conflict's rollback record at Commit left behind: the recovery stop, before any replay or pin (workflow-commit-conflict.ts).
+    const conflicted = await this.#ports.locks.locked(async () => {
+      const job = await this.#workflowJob();
+      return job !== undefined && (await conflictPickup(this.#ports, job));
+    });
+    if (conflicted) return;
     await this.reconcile();
     if (this.#replayed) {
       // A handler run again launched the job's next step here: the checkpoint's replay would launch it twice.
@@ -442,7 +450,9 @@ export class WorkflowRecovery implements WorkflowSide {
 
   // Send while the data is invalid refuses (workflow_recovery_invalid), after a pending decision's.
   // Send past the frozen budget refuses too (a cost stop is Stop-only: src/execution/workflow-budget.ts's refuseOverBudget).
-  checkSend(job: Job): Promise<void> {
+  // A hold of Commit's conflict turn refuses first, with its own words, before any budget or recovery check (turn-admission.ts).
+  async checkSend(job: Job): Promise<void> {
+    refuseConflictHold(job);
     return lockedJob(this.#ports.locks, { workspace: job.workspace, ticket: job.ticket }, async () => {
       const recovery = await validateRecovery(this.#ports, job);
       await refuseOverBudget(this.#store.jobs, job, recovery.snapshot, recovery.checkpoint);

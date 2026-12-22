@@ -37,6 +37,7 @@ facts:
   - tests_unavailable
   - e2e_unavailable
   - escalated
+  - mr_conflict
   - owns_implement
   - owns_fix
 bindings:
@@ -724,4 +725,14 @@ transitions:
     from: { node: mr_prep, status: needs_human }
     to: fix
     when: { all: [{ fact: command_say, equals: true }, { fact: e2e_unavailable, equals: true }, { fact: owns_fix, equals: true }] }
+    cap: null
+  - id: say_mr_conflict_implement
+    from: { node: commit, status: needs_human }
+    to: implement
+    when: { all: [{ fact: command_say, equals: true }, { fact: mr_conflict, equals: true }, { fact: owns_implement, equals: true }] }
+    cap: null
+  - id: say_mr_conflict_fix
+    from: { node: commit, status: needs_human }
+    to: fix
+    when: { all: [{ fact: command_say, equals: true }, { fact: mr_conflict, equals: true }, { fact: owns_fix, equals: true }] }
     cap: null

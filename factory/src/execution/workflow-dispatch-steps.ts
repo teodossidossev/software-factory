@@ -43,6 +43,8 @@
 //   where it is due, and the commit's attempt;
 // - commit: the commit is ready (readyStep): the hand-over when it is due, whose attempt the
 //   hand-over effect records, or the end of the flow; handover: its outcome.
+// A proved rebase conflict at Commit stays there while it is resolved (src/execution/workflow-commit-conflict.ts, never
+// through this gate); its resolution's plain decision back to the review round begins the fresh round here (conflictReview).
 // A commit or a hand-over that did not succeed goes the classic way (a conflict turn, a review again,
 // the hand-over's refusal): the run is pinned (delivery), ADR 0006's delivery exception. A job not on the workflow engine, a pinned
 // run and one a missed command's classic handler is about to pin (Core.pinOnFirstChange) let the
@@ -687,6 +689,29 @@ export class WorkflowSteps {
     return { go: true, job: current, ...(delivery ? { attempt: { id: attempt, startedAt: checkpoint.attempts[attempt]!.startedAt } } : {}) };
   }
 
+  // A rebase conflict resolved at Commit (src/execution/workflow-commit-conflict.ts): its plain decision back to the
+  // review round staged and applied once (no proof to recheck, no counter, no continuation), then the fresh round begun as
+  // any decision's destination is (#follow): the budget's admission, the agent settings and the route check, a refusal
+  // published as the stop; its decision ID published with the job's next state change (takeMark). The job: its new
+  // iteration written. Invalid recovery data stops the job (workflow_recovery_invalid).
+  async conflictReview(job: Job, id: string, decision: WorkflowDecision): Promise<GateAnswer> {
+    const recovery = await validateRecovery(this.#ports, job).catch((error: unknown) => {
+      if (error instanceof FactoryError && error.code === RECOVERY_INVALID) return undefined;
+      throw error;
+    });
+    if (recovery?.checkpoint === undefined) {
+      await stopInvalidRecovery(this.#ports, job);
+      return { go: false, job: (await this.#ports.store.jobs.read(job.workspace, job.ticket)) ?? job };
+    }
+    const { store, snapshot, checkpoint } = recovery;
+    let applied = checkpoint;
+    if (!checkpoint.decisions.applied.includes(id)) {
+      await (checkpoint.decisions.pending?.id === id ? undefined : store.stageDecision(id, decision));
+      applied = await store.applyDecision(id);
+    }
+    return this.#follow(job, snapshot.payload.workflow, store, applied, id, decision, 'turn', { expect: ['claude_review', 'codex_gate'] }, {});
+  }
+
   // The decision's ID kept for the state change that publishes it (once); the job as job.json holds it.
   // A turn's gate is given the job its Report and Patch were published for, an iteration ahead of
   // job.json until the state change writes it: what that publication set (the iteration, its carried
@@ -701,6 +726,12 @@ export class WorkflowSteps {
     if (read.created_at !== job.created_at || job.iteration <= read.iteration) return read;
     const { iteration, base_commit, mr_conflict_turn, unpublished_cost_usd } = job;
     return { ...read, iteration, base_commit, mr_conflict_turn, ...(unpublished_cost_usd !== undefined ? { unpublished_cost_usd } : {}) };
+  }
+
+  // A decision applied outside the gates (a stop of the conflict at Commit, src/execution/workflow-commit-conflict.ts),
+  // published with the job's next state change as a gate's is, in place of any mark not taken yet.
+  markDecision(job: Pick<Job, 'workspace' | 'ticket' | 'created_at'>, id: string): void {
+    this.#marks.set(`${job.workspace}/${job.ticket}`, { createdAt: job.created_at, id });
   }
 
   // The decision a gate applied for the job, for the state change that publishes it (once).

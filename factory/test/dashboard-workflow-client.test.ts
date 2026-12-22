@@ -330,6 +330,8 @@ test('workflow client (SF-416): the classic workflow on one rail: the title, the
     ['simplify', 'Stops for you with its suggestions. You apply them, skip them or answer.'],
     ['mr_prep', 'Stops for you when a failure is left after those rounds, or a check cannot run. You accept, run it again or answer.'],
     ['evidence', 'Stops for you when a required check is unmet or has no readable proof. You run it again or answer.'],
+    // A rebase conflict its resolution turn could not resolve: the stock Say routes from Commit.
+    ['commit', 'Can stop for you. You answer.'],
   ]);
   assert.deepEqual(own(rowOf(page, 'review_round'), 'wp-stops')[0]!.querySelector('.wp-stopring')!.getAttribute('aria-hidden'), 'true');
   assert.deepEqual((rowOf(page, 'implement').children as FakeElement[]).slice(-2).map((node) => node.className), ['wp-subs', 'wp-stops']);
@@ -763,8 +765,12 @@ test('workflow client (SF-416): a step\'s details in order: what it does with it
   stepButton(page, 'simplify').click();
   assert.deepEqual([lines('By itself'), lines('When it stops for you')], [['On failure: goes on to Tests and end-to-end.'], ['Simplification offered']]);
   assert.deepEqual(settingRows(page, 'Your answers'), { Skip: 'goes on to Tests and end-to-end.', 'sf simplify': 'goes back to Fix.', Send: 'your message goes to the Implementer.' });
-  // A step without routes or stops: none of the three parts.
+  // Commit: a rebase conflict its resolution turn left, answered by Send through the stock Say routes; no route by itself.
   stepButton(page, 'commit').click();
+  assert.deepEqual(partNames(), ['wf-ihead', 'wf-purpose', 'wf-when', 'Settings', 'When it stops for you', 'Your answers', 'What the workspace overlay may change', 'wf-origin']);
+  assert.deepEqual([lines('When it stops for you'), settingRows(page, 'Your answers')], [['Rebase conflict'], { Send: 'your message goes to the Implementer.' }]);
+  // A step without routes or stops: none of the three parts.
+  stepButton(page, 'handover').click();
   assert.deepEqual(partNames(), ['wf-ihead', 'wf-purpose', 'wf-when', 'Settings', 'What the workspace overlay may change', 'wf-origin']);
   // Evidence check: its stop line's answers are the rail's copy only.
   stepButton(page, 'evidence').click();

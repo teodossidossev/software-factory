@@ -276,9 +276,32 @@ const WORKFLOW_SANDBOX: Readonly<Record<'native' | 'request', StopWords>> = {
     sentence: (job: JobRow) => `${WORKFLOW_SANDBOX_STOP}. Answer the decision with sf decision resolve (Retry or Stop): sf decision list ${job.workspace} ${job.ticket}. Or abort the job.`,
   },
 };
+// The last words of a hold of a rebase conflict's resolution at Commit (src/stops.ts's CONFLICT_HOLD_TAIL):
+// its sandbox refusal, its failed sign-in, or the recovery stop that keeps its record. Its persisted
+// message is its instructions, shown whole; only Restart and Abort go on.
+// The recovery stop's code has no row of its own (its stop_code is other): its first words tell it.
+const CONFLICT_HOLD_TAIL = 'Restart or Abort the job.';
+const RECOVERY_INVALID_WORDS = 'Workflow recovery data is missing or invalid.';
+const CONFLICT_HOLD_REASONS: Readonly<Record<string, string>> = {
+  sandbox_unavailable: 'Workflow agent sandbox could not start', workflow_auth_refresh_required: 'Agent sign-in required', other: 'Conflict resolution interrupted',
+};
+// The words of a conflict hold, or undefined for any other stop.
+function conflictHoldWords(code: unknown, message: unknown): StopWords | undefined {
+  if (typeof message !== 'string' || typeof code !== 'string' || !Object.hasOwn(CONFLICT_HOLD_REASONS, code) || !message.endsWith(` ${CONFLICT_HOLD_TAIL}`) || (code === 'other' && !message.startsWith(RECOVERY_INVALID_WORDS))) {
+    return undefined;
+  }
+  return { reason: CONFLICT_HOLD_REASONS[code]!, button: () => 'Restart or abort', sentence: (job: JobRow) => firstLine(job.error?.message) };
+}
+// Whether a job waits at a conflict hold: its board card says its saved instructions (web/board-cards.ts's nextStep).
+const conflictHeld = (job: JobRow): boolean => job.state === 'needs_human' && conflictHoldWords(job.stop_code, job.error?.message) !== undefined;
 // The entry of STOPS for a stop's canonical code (the server's stop_code); message: the stop's
-// message, which tells a workflow agent's sandbox refusal from the Implementer's classic one.
+// message, which tells a workflow agent's sandbox refusal from the Implementer's classic one, and a
+// conflict hold at Commit by its last words.
 function stopEntry(code: unknown, message?: unknown): StopWords {
+  const held = conflictHoldWords(code, message);
+  if (held !== undefined) {
+    return held;
+  }
   if (typeof message === 'string' && message.startsWith(WORKFLOW_SANDBOX_STOP) && (code === 'sandbox_unavailable' || code === 'decision_requested')) {
     return code === 'sandbox_unavailable' ? WORKFLOW_SANDBOX.native : WORKFLOW_SANDBOX.request;
   }

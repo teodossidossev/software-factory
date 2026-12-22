@@ -35,7 +35,7 @@ import { heldAt, rerunHeldRound } from '../src/execution/agent-holds.js';
 import { rerunRound } from '../src/execution/workflow-dispatch-hooks.js';
 import { until } from './support/pause.js';
 import { saveRegistry } from '../src/registry.js';
-import { call, codexScript, fakeBwrapBin, fakeCodex, newEnv, newRepo, putTask, reviewScript, runCli, script, serve, stop, waitFor } from './support/harness.js';
+import { call, codexScript, FAKE, fakeBwrapBin, fakeCodex, newEnv, newRepo, putTask, reviewScript, runCli, script, serve, stop, temp, waitFor } from './support/harness.js';
 import { Redactor } from '../src/redact.js';
 import { questionResult, recordImplementerResult } from '../src/implementer-results.js';
 import { exists } from '../src/execution/shared.js';
@@ -46,6 +46,19 @@ import { CHECKPOINT_FILE } from '../src/workflow-checkpoint-schema.js';
 import { continueCommandChecks, retriedCheck } from '../src/execution/workflow-command-adapters.js';
 import type { WorkflowCheckpointV1 } from '../src/workflow-checkpoint-schema.js';
 import { workflowSnapshotDigest, type WorkflowSnapshotV1, writeWorkflowSnapshot } from '../src/workflow-snapshot.js';
+import type { SDKResultMessage } from '@anthropic-ai/claude-agent-sdk';
+import { commitConflictIdle, CONFLICT_ROUTES, conflictFailure, enterCommitConflict, readConflictRecord } from '../src/execution/workflow-commit-conflict.js';
+import { commandFacts } from '../src/execution/workflow-dispatch-adapters.js';
+import { attemptSessions, pendingOf, refusalProvesZero, settleSessions } from '../src/execution/workflow-sessions.js';
+import { admitConflictTurn, refuseConflictHold } from '../src/turn-admission.js';
+import { STOCK_EDGES } from '../src/workflow-graph.js';
+import { turnResult } from '../src/implementer-results.js';
+import { type IdleOutcome, ImplementerSession, type SessionOptions } from '../src/session.js';
+import { createImplementerSession } from '../src/execution/implementer-adapter.js';
+import { NO_FACTS } from '../src/stops.js';
+
+// The stop table's facts of a workflow run.
+const NO_FACTS_ENGINE = { ...NO_FACTS, engine: 'workflow' as const };
 
 const roots: string[] = [];
 after(async () => {
@@ -1493,4 +1506,869 @@ test('check reads the running review from the live port, the Report from the job
   // With the review off in the settings, no gate status.
   const off = new StatusPart(store, sessions, { ...settings, config: { ...settings.config, review: false } });
   assert.deepEqual((await off.check('app', 'C-1')).review, { status: 'off' });
+});
+
+// ---------- A rebase conflict at a workflow run's Commit (src/execution/workflow-commit-conflict.ts) ----------
+
+const gitIn = (cwd: string, ...args: string[]): string => execFileSync('git', args, {
+  cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
+  env: { ...process.env, GIT_CONFIG_NOSYSTEM: '1', GIT_AUTHOR_NAME: 'T', GIT_AUTHOR_EMAIL: 't@example.com', GIT_COMMITTER_NAME: 'T', GIT_COMMITTER_EMAIL: 't@example.com' },
+}).trim();
+
+// A worktree whose rebase onto its target stopped on a conflict in a.txt: the base, the reviewed head and its tree, the target.
+// twice: the branch's second commit conflicts again once the first is resolved (its continue fails); linked: the job's worktree
+// is a linked one (its Git folder elsewhere); apply: the rebase runs Git's apply backend.
+async function conflictedWorktree(options: { twice?: boolean; linked?: boolean; apply?: boolean } = {}): Promise<{ cwd: string; base: string; head: string; tree: string; target: string }> {
+  const main = await mkdtemp(join(tmpdir(), 'sf-commit-conflict-'));
+  roots.push(main);
+  gitIn(main, 'init', '-q', '-b', 'main');
+  await writeFile(join(main, 'a.txt'), 'one\n');
+  gitIn(main, 'add', 'a.txt');
+  gitIn(main, 'commit', '-q', '-m', 'base');
+  const base = gitIn(main, 'rev-parse', 'HEAD');
+  const cwd = options.linked === true ? join(main, '..', `${basename(main)}-wt`) : main;
+  if (options.linked === true) {
+    roots.push(cwd);
+    gitIn(main, 'worktree', 'add', '-q', '-b', 'CC-x', cwd);
+    gitIn(main, 'checkout', '-q', 'main');
+  } else {
+    gitIn(cwd, 'checkout', '-q', '-b', 'CC-x');
+  }
+  await writeFile(join(cwd, 'a.txt'), 'mine\n');
+  gitIn(cwd, 'commit', '-q', '-am', 'change');
+  if (options.twice === true) {
+    await writeFile(join(cwd, 'a.txt'), 'mine again\n');
+    gitIn(cwd, 'commit', '-q', '-am', 'change again');
+  }
+  const [head, tree] = [gitIn(cwd, 'rev-parse', 'HEAD'), gitIn(cwd, 'rev-parse', 'HEAD^{tree}')];
+  if (options.linked !== true) gitIn(cwd, 'checkout', '-q', 'main');
+  await writeFile(join(main, 'a.txt'), 'theirs\n');
+  gitIn(main, 'commit', '-q', '-am', 'target');
+  const target = gitIn(main, 'rev-parse', 'main');
+  if (options.linked !== true) gitIn(cwd, 'checkout', '-q', 'CC-x');
+  assert.throws(() => gitIn(cwd, 'rebase', ...(options.apply === true ? ['--apply'] : []), '--onto', target, base));
+  return { cwd, base, head, tree, target };
+}
+
+// The classic template frozen with the stock conflict Say routes given (both by default), its limits as given.
+// infrastructureBinding: an infrastructure decision binding frozen too (the user's hold for an infrastructure stop).
+async function frozenConflict(jobs: JobStore, ticket: string, routes: readonly string[] = CONFLICT_ROUTES, limits: Partial<WorkflowSnapshotV1['workflow']['limits']> = {}, infrastructureBinding = false): Promise<void> {
+  const loaded = (await loadWorkflow('app', await mkdtemp(join(tmpdir(), 'sf-execution-config-')))).workflow;
+  const conflictEdge = (id: string): boolean => (CONFLICT_ROUTES as readonly string[]).includes(id);
+  const others = (loaded.transitions ?? []).filter((edge) => !conflictEdge(edge.id));
+  const wanted = STOCK_EDGES.filter((edge) => conflictEdge(edge.id) && routes.includes(edge.id));
+  // The conflict's fact after escalated, as the template declares it.
+  const facts = (loaded.facts ?? []).includes('mr_conflict') ? loaded.facts : (loaded.facts ?? []).flatMap((fact) => (fact === 'escalated' ? [fact, 'mr_conflict'] : [fact]));
+  const infra = { infra: { category_handler: 'infrastructure_error', mode: 'human', rule_version: 'v1', actions: { retry: 'retry', stop: 'stop' } } };
+  const bindings = infrastructureBinding ? { ...loaded.bindings, decisions: { ...loaded.bindings.decisions, ...infra } } : loaded.bindings;
+  const workflow = { ...loaded, facts, bindings, transitions: [...others, ...wanted], limits: { ...loaded.limits, ...limits } } as WorkflowSnapshotV1['workflow'];
+  const payload: WorkflowSnapshotV1 = { schema_version: 1, template_id: workflow.id, workflow, required_check_ids: [], floor_gaps: [], command_fingerprints: { tests: null, e2e: null } };
+  await writeWorkflowSnapshot(jobs.dir('app', ticket), Buffer.from(JSON.stringify({ digest: workflowSnapshotDigest(payload), payload })));
+}
+
+const CONFLICT_STARTED = '2026-11-08T11:00:00.000Z';
+
+// A workflow job preparing its MR, its rebase stopped on a conflict, the checkpoint's cursor at Commit with its attempt active and
+// (detection, unless null) that attempt's delivery result recorded; the runner's lock held by this process.
+async function atCommit(ticket: string, options: { routes?: readonly string[]; detection?: { status: 'needs_human' | 'fail'; reason: 'rebase conflict' | 'unreviewed change' } | null; limits?: Partial<WorkflowSnapshotV1['workflow']['limits']>; repo?: Parameters<typeof conflictedWorktree>[0]; infrastructureBinding?: boolean } = {}) {
+  const { jobs, ports, changes } = await workflowPorts(workflowAll);
+  const repo = await conflictedWorktree(options.repo);
+  const preparing = job(ticket, { state: 'preparing_mr', iteration: 1, worktree: repo.cwd, base_commit: repo.base, target_commit: repo.target });
+  await jobs.write(preparing);
+  await jobs.writeIteration('app', ticket, {
+    report: '# Report\n', patch: Buffer.from('diff --git a/a.txt b/a.txt\n'),
+    meta: { iteration: 1, started_at: CONFLICT_STARTED, ended_at: CONFLICT_STARTED, denials: [], changed_files: [], patch_truncated: false, submodule_changed: [], cost_usd: null, cost_usd_total: null, duration_ms: null, base_commit: repo.base, commit_tree: repo.tree },
+  });
+  await frozenConflict(jobs, ticket, options.routes ?? CONFLICT_ROUTES, options.limits ?? {}, options.infrastructureBinding === true);
+  const held = await tryLock(lockPath(jobs.dir('app', ticket)));
+  assert.ok('held' in held);
+  const store = await checkpointStore(ports, preparing);
+  const usage = { claude_usd: { total: 0, complete: true }, codex_tokens: { total: 0, complete: true } };
+  const position = { stepId: 'commit', attempt: null, iterations: 1, edgeUses: {} };
+  await store.initialize(position, { facts: {}, results: {}, usage, now: 0, edgeCapSettings: {} });
+  const attempt = (await store.beginAttempt(position, CONFLICT_STARTED, [])).position.attempt!;
+  if (options.detection !== null) {
+    await recordDeliveryResult(jobs.dir('app', ticket), deliveryResult('commit', 1, options.detection ?? { status: 'needs_human', reason: 'rebase conflict' }, { startedAt: CONFLICT_STARTED, endedAt: CONFLICT_STARTED }, attempt));
+  }
+  const enter = (given = attempt) => enterCommitConflict(ports, preparing, repo.cwd, { attempt: { id: given, startedAt: CONFLICT_STARTED }, files: ['a.txt'], targetRef: 'main', targetCommit: repo.target });
+  let locked = true;
+  const release = async (): Promise<void> => {
+    if (locked) await held.held.release();
+    locked = false;
+  };
+  return { jobs, ports, changes, repo, preparing, store, attempt, dir: jobs.dir('app', ticket), enter, release };
+}
+
+// A turn as the session takes it from the queue at time.
+const turnId = (time: string): string => attemptId(time, '0000c0de');
+const takenAt = (time: string) => ({ attempt: turnId(time), startedAt: time, continued: 0, stalls: 0 });
+const CONFLICT_TURN = '2026-11-08T11:05:00.000Z';
+// The conflict entered and its turn admitted (stamped) at CONFLICT_TURN: the turn.
+async function enteredAndStamped(at: Awaited<ReturnType<typeof atCommit>>): Promise<ReturnType<typeof takenAt>> {
+  assert.equal(await at.enter(), 'entered');
+  const turn = takenAt(CONFLICT_TURN);
+  await admitConflictTurn(at.ports, at.preparing, turn);
+  return turn;
+}
+const inProgress = (cwd: string): boolean => execFileSync('git', ['status'], { cwd, encoding: 'utf8' }).includes('rebase in progress');
+// The job's rollback record rewritten with the fields given (still a valid record, no longer the bytes bound at the entry).
+async function rewriteRecord(at: Awaited<ReturnType<typeof atCommit>>, change: Record<string, unknown>): Promise<void> {
+  const path = join(at.dir, 'commit-conflict.json');
+  await writeFile(path, JSON.stringify({ ...JSON.parse(await readFile(path, 'utf8')), ...change }));
+}
+
+// The Implementer record of a turn (its kind, iteration and measured USD), written as the adapter writes it.
+async function conflictTurnRecord(dir: string, turn: ReturnType<typeof takenAt>, kind: 'rebase' | 'implementation', iteration: number, costUsd: number | null): Promise<{ path: string; sha256: string }> {
+  const finished = { ...turn, end: { kind: 'done' as const }, result: undefined, model: undefined, costUsd };
+  return recordImplementerResult(dir, turnResult(finished, { iteration, kind, endedAt: turn.startedAt, model: undefined }, { freeText: (text: string) => text }));
+}
+
+const liveAt = (cwd: string) => ({ workspace: {} as Workspace, session: {} as ImplementerSession, cwd });
+// The ends of the conflict turn (turn: the settled turn's id, the stamped one's by default).
+const failedTurn = (extra: Record<string, unknown> = {}, turn = turnId(CONFLICT_TURN)) => ({ ok: false as const, code: 'turn_failed', message: 'The turn failed.', startedAt: CONFLICT_STARTED, settled: { turn }, ...extra });
+const doneTurn = (turn = turnId(CONFLICT_TURN)) => ({ ok: true as const, sessionId: 's-1', text: 'Resolved.', denials: [], startedAt: CONFLICT_STARTED, result: { total_cost_usd: 0 } as unknown as SDKResultMessage, settled: { turn } });
+
+// The conflict's end with stubs for the publication and the review's start, each call kept.
+function conflictDeps(ports: WorkflowPorts) {
+  const published: Array<{ job: Job; sections: string[] }> = [];
+  const reviews: Job[] = [];
+  return {
+    published, reviews,
+    deps: {
+      ports,
+      publish: async (current: Job, _live: unknown, _outcome: unknown, _built: unknown, sections: string[]) => (published.push({ job: current, sections }), { job: { ...current, iteration: current.iteration + 1 }, changes: [] }),
+      startReview: async (current: Job) => void reviews.push(current),
+    },
+  };
+}
+
+test('Commit\'s conflict entry: proved (verified classic snapshot with both stock routes, an in-progress rebase with unmerged files, the active commit attempt\'s needs_human rebase conflict result), the record written and the result bound, the attempt left active with Claude expected; without both routes the classic path; missing or mismatched proof stops at workflow_recovery_invalid', async () => {
+  const at = await atCommit('CC-1');
+  try {
+    assert.equal(await at.enter(), 'entered');
+    assert.deepEqual(await readConflictRecord(at.dir), {
+      kind: 'valid', sha256: createHash('sha256').update(await readFile(join(at.dir, 'commit-conflict.json'))).digest('hex'), record: {
+        schema_version: 1, workspace: 'app', ticket: 'CC-1', created_at: at.preparing.created_at, snapshot_digest: (await at.store.snapshot())!.digest, commit_step: 'commit', commit_attempt: at.attempt,
+        source_iteration: 1, pre_rebase_oid: at.repo.head, target_ref: 'main', target_oid: at.repo.target, files: ['a.txt'],
+      },
+    });
+    const checkpoint = (await at.store.load())!;
+    const record = checkpoint.attempts[at.attempt]!;
+    // Bound, active at the cursor, its workflow result pending; the job still preparing.
+    assert.deepEqual([checkpoint.position, record.disposition, record.adapterAttempt, record.resultRef?.step, record.usageKeys, checkpoint.results.commit], [{ stepId: 'commit', attempt: at.attempt }, 'active', at.attempt, 'commit', ['claude'], undefined]);
+    // The record's bytes bound to the attempt (written after that change).
+    assert.deepEqual(record.conflict_record, { sha256: createHash('sha256').update(await readFile(join(at.dir, 'commit-conflict.json'))).digest('hex') });
+    assert.deepEqual([(await at.jobs.read('app', 'CC-1'))!.state, at.changes], ['preparing_mr', []]);
+  } finally {
+    await at.release();
+  }
+  // A snapshot missing either route, or both: the classic path, nothing written.
+  for (const [ticket, routes] of [['CC-2a', ['say_mr_conflict_fix']], ['CC-2b', ['say_mr_conflict_implement']], ['CC-2c', []]] as const) {
+    const classic = await atCommit(ticket, { routes });
+    try {
+      assert.equal(await classic.enter(), 'classic', ticket);
+      assert.deepEqual([(await readConflictRecord(classic.dir)).kind, (await classic.store.load())!.attempts[classic.attempt]!.adapterAttempt, inProgress(classic.repo.cwd)], ['none', undefined, true], ticket);
+    } finally {
+      await classic.release();
+    }
+  }
+  // A workflow run whose snapshot does not verify: never the classic turn; the recovery stop.
+  const unverified = await atCommit('CC-2d');
+  try {
+    await writeFile(join(unverified.dir, 'workflow.snapshot.json'), '{"digest":"0","payload":{}}');
+    assert.equal(await unverified.enter(), 'stopped');
+    assert.deepEqual([(await unverified.jobs.read('app', 'CC-2d'))!.error?.code, (await readConflictRecord(unverified.dir)).kind], ['workflow_recovery_invalid', 'none']);
+  } finally {
+    await unverified.release();
+  }
+  // A linked worktree's conflict, and one of Git's apply backend: the original head read from the backend that stopped.
+  for (const [ticket, repo] of [['CC-2e', { linked: true }], ['CC-2f', { apply: true }], ['CC-2g', { linked: true, apply: true }]] as const) {
+    const other = await atCommit(ticket, { repo });
+    try {
+      assert.equal(await other.enter(), 'entered', ticket);
+      const read = await readConflictRecord(other.dir);
+      assert.equal(read.kind === 'valid' && read.record.pre_rebase_oid, other.repo.head, ticket);
+    } finally {
+      await other.release();
+    }
+  }
+  // No detection result, another outcome, another attempt: workflow_recovery_invalid, no record.
+  for (const [ticket, options, given] of [['CC-3', { detection: null }, undefined], ['CC-4', { detection: { status: 'needs_human', reason: 'unreviewed change' } }, undefined], ['CC-5', {}, attemptId('2026-11-08T11:00:30.000Z')]] as const) {
+    const bad = await atCommit(ticket, options);
+    try {
+      assert.equal(await bad.enter(given ?? bad.attempt), 'stopped', ticket);
+      assert.deepEqual([(await bad.jobs.read('app', ticket))!.error?.code, (await readConflictRecord(bad.dir)).kind], ['workflow_recovery_invalid', 'none'], ticket);
+    } finally {
+      await bad.release();
+    }
+  }
+});
+
+test('Commit\'s conflict entry past the frozen budget (pending usage included): the rebase aborted, the attempt completed with its bound detection result, the budget stop published and no record left', async () => {
+  const at = await atCommit('CC-6', { limits: { cost_usd: 1 } });
+  try {
+    // Marks taken by the state change that publishes them, as Core's are; a gate's mark for the move into Commit still pending.
+    const steps = new WorkflowSteps(at.ports);
+    (at.ports.settings as { steps?: unknown }).steps = steps;
+    const transition = at.ports.store.transition;
+    at.ports.store.transition = async (current, to, action, error) => {
+      const mark = steps.takeMark(current);
+      return transition(mark === undefined ? current : { ...current, workflow_decision: mark }, to, action, error);
+    };
+    steps.markDecision(at.preparing, 'result:earlier');
+    await at.store.amend((next) => ((next.usage.claude_usd.total = 2), true));
+    assert.equal(await at.enter(), 'stopped');
+    assert.equal((await at.jobs.read('app', 'CC-6'))!.workflow_decision, `budget:${at.attempt}`);
+    assert.equal(execFileSync('git', ['status'], { cwd: at.repo.cwd, encoding: 'utf8' }).includes('rebase in progress'), false);
+    const checkpoint = (await at.store.load())!;
+    assert.deepEqual([checkpoint.attempts[at.attempt]!.disposition, checkpoint.results.commit?.status, checkpoint.attempts[at.attempt]!.adapterAttempt], ['completed', 'needs_human', at.attempt]);
+    const stopped = (await at.jobs.read('app', 'CC-6'))!;
+    assert.deepEqual([stopped.state, stopped.mr_conflict_turn, (await readConflictRecord(at.dir)).kind], ['needs_human', false, 'none']);
+    assert.ok(checkpoint.decisions.applied.includes(`budget:${at.attempt}`), JSON.stringify(checkpoint.decisions));
+  } finally {
+    await at.release();
+  }
+});
+
+test('the conflict turn\'s dequeue admission and accounting: no record refuses before any stamp; the stamp names the turn on an unfused run, once; only the stamped turn\'s verified rebase record of the next iteration counts, pending and settled once; an unstamped attempt has no session; a missing or wrong-kind record of an ended turn is unknown', async () => {
+  const at = await atCommit('CC-7');
+  try {
+    const turn = takenAt('2026-11-08T11:05:00.000Z');
+    await assert.rejects(admitConflictTurn(at.ports, at.preparing, turn), (error: unknown) => error instanceof FactoryError && error.code === 'workflow_recovery_invalid');
+    assert.equal((await at.store.load())!.attempts[at.attempt]!.turn_stamp, undefined);
+    assert.equal(await at.enter(), 'entered');
+    const recordOf = async () => (await at.store.load())!.attempts[at.attempt]!;
+    // Unstamped: no session, so the attempt settles zero.
+    assert.deepEqual(await attemptSessions(at.jobs, at.preparing, 'commit', await recordOf(), true), []);
+    await admitConflictTurn(at.ports, at.preparing, turn);
+    assert.deepEqual((await recordOf()).turn_stamp, { role: 'rebase', turn: turn.attempt, at: turn.startedAt, iteration: 2, iterations: 1 });
+    await admitConflictTurn(at.ports, at.preparing, turn);
+    await assert.rejects(admitConflictTurn(at.ports, at.preparing, takenAt('2026-11-08T11:06:00.000Z')), (error: unknown) => error instanceof FactoryError && error.code === 'workflow_recovery_invalid');
+    // Running, no record yet: nothing pending; ended: unknown, keyed by the turn.
+    assert.deepEqual(await attemptSessions(at.jobs, at.preparing, 'commit', await recordOf(), false), []);
+    assert.deepEqual(await attemptSessions(at.jobs, at.preparing, 'commit', await recordOf(), true), [{ id: turn.attempt, readings: { claude: null } }]);
+    // A record of another kind under the turn's id is no reading of it.
+    await conflictTurnRecord(at.dir, turn, 'implementation', 2, 0.75);
+    assert.deepEqual(await attemptSessions(at.jobs, at.preparing, 'commit', await recordOf(), true), [{ id: turn.attempt, readings: { claude: null } }]);
+    await rm(join(at.dir, `implementer.result-${turn.attempt}.json`));
+    // An unrelated rebase record (another turn) counts for nothing.
+    await conflictTurnRecord(at.dir, takenAt('2026-11-08T11:07:00.000Z'), 'rebase', 2, 9);
+    await conflictTurnRecord(at.dir, turn, 'rebase', 2, 0.75);
+    assert.deepEqual(await attemptSessions(at.jobs, at.preparing, 'commit', await recordOf(), false), [{ id: turn.attempt, readings: { claude: 0.75 } }]);
+    const workflow = (await at.store.snapshot())!.payload.workflow;
+    assert.deepEqual(await pendingOf(at.jobs, at.preparing, (await at.store.load())!, workflow), [{ claude: 0.75 }]);
+    // Settled twice: charged once.
+    for (let round = 0; round < 2; round += 1) {
+      const sessions = (await attemptSessions(at.jobs, at.preparing, 'commit', await recordOf(), true))!;
+      await at.store.amend((next) => settleSessions(next, next.attempts[at.attempt]!, sessions));
+    }
+    const settled = (await at.store.load())!;
+    assert.deepEqual([settled.usage.claude_usd, settled.attempts[at.attempt]!.settled_sessions], [{ total: 0.75, complete: true }, [turn.attempt]]);
+    assert.deepEqual(await pendingOf(at.jobs, at.preparing, settled, workflow), []);
+  } finally {
+    await at.release();
+  }
+});
+
+test('the conflict turn\'s admission checks the record against the job and its Commit before any stamp: another source iteration, another target, other conflicted files, another pre-rebase commit, a lost detection, no Claude expected, another stamp or an unwritable checkpoint refuse it', async () => {
+  const cases: Array<[string, (at: Awaited<ReturnType<typeof atCommit>>) => Promise<unknown>]> = [
+    ['CC-20', (at) => rewriteRecord(at, { source_iteration: 2 })],
+    ['CC-21', (at) => rewriteRecord(at, { target_oid: at.repo.base })],
+    // The record's other fields, still valid but not the ones bound to the attempt at the entry.
+    ['CC-20b', (at) => rewriteRecord(at, { files: ['b.txt'] })],
+    ['CC-20c', (at) => rewriteRecord(at, { pre_rebase_oid: at.repo.base })],
+    ['CC-22', async (at) => writeFile(join(at.dir, (await at.store.load())!.attempts[at.attempt]!.resultRef!.path), '{}')],
+    ['CC-23', (at) => at.store.amend((next) => ((next.attempts[at.attempt]!.usageKeys = []), true))],
+    ['CC-24', (at) => at.store.amend((next) => ((next.attempts[at.attempt]!.turn_stamp = { role: 'rebase', turn: turnId('2026-11-08T11:04:00.000Z'), at: '2026-11-08T11:04:00.000Z', iteration: 2, iterations: 1 }), true))],
+    ['CC-25', (at) => at.release()], // the checkpoint can no longer be written by this process
+  ];
+  for (const [ticket, change] of cases) {
+    const at = await atCommit(ticket);
+    try {
+      assert.equal(await at.enter(), 'entered', ticket);
+      const before = (await at.store.load())!.attempts[at.attempt]!.turn_stamp;
+      await change(at);
+      await assert.rejects(admitConflictTurn(at.ports, at.preparing, takenAt(CONFLICT_TURN)), (error: unknown) => error instanceof FactoryError && error.code === 'workflow_recovery_invalid', ticket);
+      assert.deepEqual((await at.store.load())!.attempts[at.attempt]!.turn_stamp, ticket === 'CC-24' ? { role: 'rebase', turn: turnId('2026-11-08T11:04:00.000Z'), at: '2026-11-08T11:04:00.000Z', iteration: 2, iterations: 1 } : before, ticket);
+    } finally {
+      await at.release();
+    }
+  }
+});
+
+test('through the real Implementer adapter, a conflict turn whose stamp cannot be written fails at its dequeue: no prompt recorded, no provider launched, its idle workflow_recovery_invalid', async () => {
+  const at = await atCommit('CC-26');
+  try {
+    assert.equal(await at.enter(), 'entered');
+    await at.release();
+    let ended!: (outcome: IdleOutcome) => void;
+    const idle = new Promise<IdleOutcome>((resolve) => { ended = resolve; });
+    const config = { stateDir: join(at.dir, '..', '..', '..'), maxTurns: 3, claudePath: join(at.dir, 'no-claude-here'), turnLimitContinues: 1, toolStallMin: 0 } as unknown as Config;
+    const session = createImplementerSession({ store: at.ports.store, locks: at.ports.locks as never, settings: { ...at.ports.settings, config } as never }, { ...at.preparing, mr_conflict_turn: true }, { workCheckout: at.repo.cwd } as Workspace, async (outcome) => ended(outcome));
+    session.sendAdmitted('Resolve the conflicts.', []);
+    const outcome = await idle;
+    assert.deepEqual([outcome.ok, !outcome.ok && outcome.code], [false, 'workflow_recovery_invalid']);
+    const events = await readFile(at.jobs.eventsPath('app', 'CC-26'), 'utf8').catch(() => '');
+    assert.equal(events.split('\n').some((line) => line.includes('"prompt":')), false);
+    const before = await readFile(join(at.dir, 'workflow.checkpoint.json'), 'utf8');
+    assert.equal((await at.store.load())!.attempts[at.attempt]!.turn_stamp, undefined);
+    // Its end, still without the checkpoint's lock: nothing to settle, so no change of the checkpoint is tried; the
+    // guarded recovery stop, the record and the stopped rebase kept, never MR preparation's own stop.
+    const { deps, published } = conflictDeps(at.ports);
+    assert.equal(await commitConflictIdle(deps, { ...at.preparing, mr_conflict_turn: true }, liveAt(at.repo.cwd) as never, outcome as never), true);
+    const stopped = (await at.jobs.read('app', 'CC-26'))!;
+    assert.deepEqual([stopped.error?.code, stopped.error?.message.includes(at.repo.head), published.length, inProgress(at.repo.cwd), (await readConflictRecord(at.dir)).kind], ['workflow_recovery_invalid', true, 0, true, 'valid']);
+    assert.equal(await readFile(join(at.dir, 'workflow.checkpoint.json'), 'utf8'), before);
+    assert.throws(() => refuseConflictHold(stopped), (error: unknown) => error instanceof FactoryError && error.code === 'invalid_state');
+  } finally {
+    await at.release();
+  }
+});
+
+test('through the real Implementer adapter, a conflict turn whose session is closed while its end is being settled (its provider done, its result measured): no idle, and Commit is charged that turn once', async () => {
+  const at = await atCommit('CC-26b');
+  const home = join(temp, 'cc-26b-home');
+  await rm(home, { recursive: true, force: true });
+  await mkdir(home, { recursive: true });
+  await writeFile(join(home, 'fake-claude.json'), JSON.stringify({ turns: [{ text: 'Resolved.', costTotal: 0.3 }] }));
+  const saved = process.env.HOME;
+  process.env.HOME = home;
+  try {
+    assert.equal(await at.enter(), 'entered');
+    await at.jobs.write({ ...at.preparing, mr_conflict_turn: true });
+    // The close comes with the first read of the job once the provider's result is in: the adapter's own settlement of the turn.
+    let resulted = false;
+    let session: ImplementerSession | undefined;
+    let closing: Promise<void> | undefined;
+    const jobs = new Proxy(at.jobs, {
+      get(target, property) {
+        if (property === 'appendEvent') {
+          return async (...args: Parameters<JobStore['appendEvent']>) => {
+            resulted ||= (args[2] as { message?: { type?: string } }).message?.type === 'result';
+            return target.appendEvent(...args);
+          };
+        }
+        if (property === 'read') {
+          return async (...args: Parameters<JobStore['read']>) => {
+            if (resulted && closing === undefined) closing = session!.close();
+            return target.read(...args);
+          };
+        }
+        const value = Reflect.get(target, property, target) as unknown;
+        return typeof value === 'function' ? (value as (...args: unknown[]) => unknown).bind(target) : value;
+      },
+    });
+    let idled = 0;
+    let idleOutcome: IdleOutcome | undefined;
+    const config = { stateDir: join(at.dir, '..', '..', '..'), worktreeRoot: join(home, 'worktrees'), maxTurns: 3, claudePath: FAKE, turnLimitContinues: 1, toolStallMin: 0 } as unknown as Config;
+    session = createImplementerSession({ store: { ...at.ports.store, jobs }, locks: at.ports.locks as never, settings: { ...at.ports.settings, config } as never }, { ...at.preparing, mr_conflict_turn: true }, { workCheckout: at.repo.cwd } as Workspace, async (outcome) => {
+      idled += 1;
+      idleOutcome = outcome;
+    });
+    session.sendAdmitted('Resolve the conflicts.', []);
+    await until('the close during the settlement', async () => closing !== undefined || idled > 0);
+    assert.ok(closing !== undefined, JSON.stringify(idleOutcome));
+    await closing;
+    const checkpoint = (await at.store.load())!;
+    const stamp = checkpoint.attempts[at.attempt]!.turn_stamp!;
+    assert.deepEqual([idled, checkpoint.usage.claude_usd, checkpoint.attempts[at.attempt]!.settled_sessions, checkpoint.attempts[at.attempt]!.disposition], [0, { total: 0.3, complete: true }, [stamp.turn], 'active']);
+    // Closed again (an Abort after a Pause): nothing charged twice.
+    await session.close();
+    assert.deepEqual((await at.store.load())!.usage.claude_usd, { total: 0.3, complete: true });
+  } finally {
+    process.env.HOME = saved;
+    await at.release();
+  }
+});
+
+test('an admitted turn runs once: a turn limit fails it with no continuation asked or sent, and a stalled call fails it with no resend', async () => {
+  const run = async (name: string, turns: unknown[], extra: Partial<SessionOptions>) => {
+    const home = join(temp, name);
+    await rm(home, { recursive: true, force: true });
+    await mkdir(home, { recursive: true });
+    await writeFile(join(home, 'fake-claude.json'), JSON.stringify({ turns }));
+    const saved = process.env.HOME;
+    process.env.HOME = home;
+    try {
+      const prompts: string[] = [];
+      const asked: unknown[] = [];
+      const stalls: string[] = [];
+      let ended!: (outcome: IdleOutcome) => void;
+      const idle = new Promise<IdleOutcome>((resolve) => { ended = resolve; });
+      const session = new ImplementerSession({ cwd: home, maxTurns: 5, claudePath: FAKE, turnLimitContinues: 1, ...extra }, {
+        message: async () => undefined, prompt: async (text) => void prompts.push(text), admit: async () => undefined,
+        turnLimit: async (turn) => (asked.push(turn), { prompt: 'go on' }), toolStalled: async (_stall, action) => void stalls.push(action), idle: async (outcome) => ended(outcome),
+      });
+      session.sendAdmitted('Resolve the conflicts.', []);
+      const outcome = await idle;
+      await session.close();
+      return { outcome, prompts, asked, stalls };
+    } finally {
+      process.env.HOME = saved;
+    }
+  };
+  const limited = await run('admitted-limit', [{ maxTurns: true, calls: [{ name: 'Bash', input: { command: 'make' } }] }, {}], {});
+  assert.deepEqual([limited.outcome.ok, !limited.outcome.ok && limited.outcome.code, limited.prompts, limited.asked], [false, 'max_turns', ['Resolve the conflicts.'], []]);
+  const stalled = await run('admitted-stall', [{ hangTool: {} }, { text: 'never' }], { toolStall: { afterMs: 150, checkMs: 40, probe: async () => 'none' as const } });
+  assert.deepEqual([stalled.outcome.ok, !stalled.outcome.ok && stalled.outcome.code, stalled.prompts, stalled.stalls], [false, 'tool_stalled', ['Resolve the conflicts.'], ['stopped']]);
+});
+
+test('a turn sent with sendAdmitted: a refused admission (or none) fails it before its prompt is delivered or its provider launched', async () => {
+  for (const [admit, code] of [[async () => { throw new FactoryError('workflow_recovery_invalid', 'Not admitted.'); }, 'workflow_recovery_invalid'], [undefined, 'turn_unadmitted']] as const) {
+    const prompts: string[] = [];
+    let ended!: (outcome: { ok: boolean; code?: string }) => void;
+    const idle = new Promise<{ ok: boolean; code?: string }>((resolve) => { ended = resolve; });
+    const session = new ImplementerSession({ cwd: tmpdir(), maxTurns: 1 } as SessionOptions, {
+      message: async () => undefined, prompt: async (text) => void prompts.push(text), idle: async (outcome) => ended(outcome as { ok: boolean; code?: string }), ...(admit !== undefined ? { admit } : {}),
+    });
+    session.sendAdmitted('Resolve the conflicts.', []);
+    const outcome = await idle;
+    assert.deepEqual([outcome.ok, outcome.code, prompts], [false, code, []]);
+  }
+});
+
+test('the conflict turn\'s end: a failed turn or markers left abort the rebase and stop at mr_conflict on the same attempt (record gone, no Retry); a resolved one publishes against the target, completes Commit and hands the new iteration back to review by the plain decision, counters unchanged, record gone', async () => {
+  const failed = await atCommit('CC-8');
+  try {
+    await enteredAndStamped(failed);
+    const { deps } = conflictDeps(failed.ports);
+    assert.equal(await commitConflictIdle(deps, failed.preparing, liveAt(failed.repo.cwd) as never, failedTurn() as never), true);
+    const checkpoint = (await failed.store.load())!;
+    const stopped = (await failed.jobs.read('app', 'CC-8'))!;
+    assert.deepEqual([stopped.state, stopped.error?.code, stopped.mr_conflict_turn, checkpoint.attempts[failed.attempt]!.disposition, checkpoint.results.commit?.status], ['needs_human', 'mr_conflict', false, 'completed', 'needs_human']);
+    // The stop's decision published with it.
+    assert.deepEqual([stopped.workflow_decision, checkpoint.decisions.last?.id], [`result:${failed.attempt}`, `result:${failed.attempt}`]);
+    assert.deepEqual([(await readConflictRecord(failed.dir)).kind, execFileSync('git', ['status'], { cwd: failed.repo.cwd, encoding: 'utf8' }).includes('rebase in progress')], ['none', false]);
+    assert.equal(jobActions(stopped, NO_FACTS_ENGINE, new Date()).actions.some((action) => action.action === 'retry'), false);
+    // Its Say routes on the stock conflict edge, back to the owning step; the Retry finds no route of its own.
+    const facts = commandFacts(checkpoint, (await failed.store.snapshot())!.payload.workflow, 'mr_conflict');
+    assert.deepEqual([facts.mr_conflict, facts.tests_unavailable], [true, false]);
+  } finally {
+    await failed.release();
+  }
+  const marked = await atCommit('CC-9');
+  try {
+    await enteredAndStamped(marked);
+    assert.equal(await commitConflictIdle(conflictDeps(marked.ports).deps, marked.preparing, liveAt(marked.repo.cwd) as never, doneTurn() as never), true);
+    const stopped = (await marked.jobs.read('app', 'CC-9'))!;
+    assert.deepEqual([stopped.error?.code, stopped.error?.message.includes('conflict markers are left in a.txt')], ['mr_conflict', true]);
+  } finally {
+    await marked.release();
+  }
+  const resolved = await atCommit('CC-10');
+  try {
+    await enteredAndStamped(resolved);
+    await writeFile(join(resolved.repo.cwd, 'a.txt'), 'mine and theirs\n');
+    const { deps, published, reviews } = conflictDeps(resolved.ports);
+    const steps = new WorkflowSteps(resolved.ports);
+    Object.assign(resolved.ports.settings, { steps });
+    const before = (await resolved.store.load())!.counters;
+    assert.equal(await commitConflictIdle(deps, resolved.preparing, liveAt(resolved.repo.cwd) as never, doneTurn() as never), true);
+    // The decision's ID marked for the job's move to awaiting_review (Core.transition takes it).
+    assert.equal(steps.takeMark(resolved.preparing), `commit-conflict-review:${resolved.attempt}`);
+    // One publication against the recorded target, one review started.
+    assert.deepEqual([published.length, published[0]!.job.base_commit, published[0]!.job.target_commit, reviews.length, reviews[0]!.state], [1, resolved.repo.target, resolved.repo.target, 1, 'awaiting_review']);
+    assert.equal(gitIn(resolved.repo.cwd, 'rev-parse', 'HEAD^'), resolved.repo.target);
+    const checkpoint = (await resolved.store.load())!;
+    assert.deepEqual(checkpoint.decisions.last, {
+      id: `commit-conflict-review:${resolved.attempt}`,
+      decision: { source: { stepId: 'commit', attempt: resolved.attempt, iterations: 1, edgeUses: {} }, findings: [], iterationDelta: 0, kind: 'back', to: 'review_round', rule: { kind: 'commit_conflict_review' } },
+    });
+    assert.equal('incrementEdgeIndex' in checkpoint.decisions.last!.decision, false);
+    assert.deepEqual([checkpoint.counters, checkpoint.continuations, checkpoint.attempts[resolved.attempt]!.disposition, checkpoint.results.commit?.status], [before, undefined, 'completed', 'needs_human']);
+    // A fresh review round begun with its join.
+    const round = checkpoint.position.attempt!;
+    assert.deepEqual([checkpoint.position.stepId, checkpoint.attempts[round]!.disposition, checkpoint.joins?.[round] !== undefined], ['review_round', 'active', true]);
+    assert.deepEqual([(await resolved.jobs.read('app', 'CC-10'))!.state, (await resolved.jobs.read('app', 'CC-10'))!.iteration, (await readConflictRecord(resolved.dir)).kind], ['awaiting_review', 2, 'none']);
+  } finally {
+    await resolved.release();
+  }
+});
+
+test('the conflict turn\'s end, continued but failing: a second conflict in the continue saves the resolution diff, aborts the rebase and stops at mr_conflict on the same attempt, record gone; a lost record, a turn its admission refused, another turn\'s end or a changed record take the recovery stop instead, nothing continued or published', async () => {
+  const twice = await atCommit('CC-27', { repo: { twice: true } });
+  try {
+    await enteredAndStamped(twice);
+    await writeFile(join(twice.repo.cwd, 'a.txt'), 'resolved\n');
+    const { deps, published } = conflictDeps(twice.ports);
+    assert.equal(await commitConflictIdle(deps, twice.preparing, liveAt(twice.repo.cwd) as never, doneTurn() as never), true);
+    const stopped = (await twice.jobs.read('app', 'CC-27'))!;
+    assert.equal(stopped.error?.code, 'mr_conflict');
+    const saved = /saved in (.+?), a patch/.exec(stopped.error!.message)?.[1];
+    assert.ok(saved !== undefined && (await readFile(saved, 'utf8')).includes('resolved'), stopped.error!.message);
+    const checkpoint = (await twice.store.load())!;
+    assert.deepEqual([published.length, inProgress(twice.repo.cwd), checkpoint.attempts[twice.attempt]!.disposition, (await readConflictRecord(twice.dir)).kind], [0, false, 'completed', 'none']);
+    assert.equal(gitIn(twice.repo.cwd, 'rev-parse', 'HEAD'), twice.repo.head);
+  } finally {
+    await twice.release();
+  }
+  const recovery = async (ticket: string, change: (at: Awaited<ReturnType<typeof atCommit>>) => Promise<unknown>, outcome: unknown, words: RegExp) => {
+    const at = await atCommit(ticket);
+    try {
+      await enteredAndStamped(at);
+      await writeFile(join(at.repo.cwd, 'a.txt'), 'resolved\n');
+      await change(at);
+      const { deps, published } = conflictDeps(at.ports);
+      assert.equal(await commitConflictIdle(deps, { ...at.preparing, mr_conflict_turn: true }, liveAt(at.repo.cwd) as never, outcome as never), true, ticket);
+      const stopped = (await at.jobs.read('app', ticket))!;
+      const checkpoint = (await at.store.load())!;
+      assert.deepEqual([stopped.error?.code, published.length, inProgress(at.repo.cwd), checkpoint.attempts[at.attempt]!.disposition], ['workflow_recovery_invalid', 0, true, 'active'], ticket);
+      assert.match(stopped.error!.message, words, ticket);
+      // Nothing staged by a continue (the conflicted file still unmerged); the stamped turn (no reading of it) settled unknown once, whatever the record proves.
+      assert.equal(gitIn(at.repo.cwd, 'diff', '--name-only', '--diff-filter=U'), 'a.txt', ticket);
+      assert.deepEqual([checkpoint.usage.claude_usd, checkpoint.attempts[at.attempt]!.settled_sessions], [{ total: 0, complete: false }, [turnId(CONFLICT_TURN)]], ticket);
+      if (!words.source.includes('commit before')) assert.equal(stopped.error!.message.includes(at.repo.head) || stopped.error!.message.includes(at.repo.base), false, ticket);
+    } finally {
+      await at.release();
+    }
+  };
+  await recovery('CC-28', (at) => rm(join(at.dir, 'commit-conflict.json')), doneTurn(), /is missing/);
+  await recovery('CC-29', async () => undefined, failedTurn({ code: 'workflow_recovery_invalid', message: 'Not admitted.' }), /commit before the rebase was [0-9a-f]{40}/);
+  await recovery('CC-30', async () => undefined, doneTurn(attemptId('2026-11-08T11:09:00.000Z')), /commit before the rebase was [0-9a-f]{40}/);
+  await recovery('CC-31', (at) => rewriteRecord(at, { target_oid: at.repo.base }), doneTurn(), /does not verify/);
+  // Another conflicted file (the real one would go unchecked for markers) or another pre-rebase commit: never used or named.
+  await recovery('CC-31b', (at) => rewriteRecord(at, { files: ['b.txt'] }), doneTurn(), /does not verify/);
+  await recovery('CC-31c', (at) => rewriteRecord(at, { pre_rebase_oid: at.repo.base }), doneTurn(), /does not verify/);
+});
+
+test('the conflict turn\'s end with the rebase no longer stopped (Git continued or aborted it before the idle): the recovery stop naming the pre-rebase commit, the record and the worktree as found, nothing published, the turn settled once', async () => {
+  for (const [ticket, git] of [['CC-31d', ['rebase', '--abort']], ['CC-31e', ['-c', 'core.editor=true', 'rebase', '--continue']]] as const) {
+    const at = await atCommit(ticket);
+    try {
+      await enteredAndStamped(at);
+      await conflictTurnRecord(at.dir, takenAt(CONFLICT_TURN), 'rebase', 2, 0.25);
+      await writeFile(join(at.repo.cwd, 'a.txt'), 'resolved\n');
+      gitIn(at.repo.cwd, 'add', 'a.txt');
+      gitIn(at.repo.cwd, ...git);
+      const head = gitIn(at.repo.cwd, 'rev-parse', 'HEAD');
+      const bytes = await readFile(join(at.dir, 'commit-conflict.json'), 'utf8');
+      const { deps, published } = conflictDeps(at.ports);
+      for (const outcome of [doneTurn(), failedTurn()]) {
+        assert.equal(await commitConflictIdle(deps, { ...at.preparing, mr_conflict_turn: true }, liveAt(at.repo.cwd) as never, outcome as never), true, ticket);
+      }
+      const stopped = (await at.jobs.read('app', ticket))!;
+      assert.deepEqual([stopped.error?.code, stopped.error?.message.includes(at.repo.head), published.length], ['workflow_recovery_invalid', true, 0], ticket);
+      assert.deepEqual([gitIn(at.repo.cwd, 'rev-parse', 'HEAD'), await readFile(join(at.dir, 'commit-conflict.json'), 'utf8')], [head, bytes], ticket);
+      const checkpoint = (await at.store.load())!;
+      assert.deepEqual([checkpoint.usage.claude_usd, checkpoint.attempts[at.attempt]!.disposition], [{ total: 0.25, complete: true }, 'active'], ticket);
+    } finally {
+      await at.release();
+    }
+  }
+});
+
+test('MR preparation\'s failure after a workflow conflict\'s entry: a record left is the recovery stop; a published handoff or stop already durable is kept; otherwise MR preparation\'s own stop', async () => {
+  const left = await atCommit('CC-32');
+  try {
+    await enteredAndStamped(left);
+    assert.equal(await conflictFailure(left.ports, left.preparing), true);
+    assert.equal((await left.jobs.read('app', 'CC-32'))!.error?.code, 'workflow_recovery_invalid');
+    // Published meanwhile (the record gone): the conflict turn's failure keeps the newer durable state; a failure of MR
+    // preparation that is not the conflict's (no flag, as after an unreviewed change's hand-off) keeps its own stop.
+    await rm(join(left.dir, 'commit-conflict.json'));
+    const moved = { ...(await left.jobs.read('app', 'CC-32'))!, state: 'awaiting_review' as const, iteration: 2, error: undefined };
+    await left.jobs.write(moved);
+    assert.equal(await conflictFailure(left.ports, left.preparing), false);
+    assert.equal(await conflictFailure(left.ports, { ...left.preparing, mr_conflict_turn: true }), true);
+    assert.deepEqual([(await left.jobs.read('app', 'CC-32'))!.state, (await left.jobs.read('app', 'CC-32'))!.iteration], ['awaiting_review', 2]);
+    // Still at the step that failed, no record: MR preparation's own stop; but the conflict turn's flag without its record is the recovery stop.
+    await left.jobs.write(left.preparing);
+    assert.equal(await conflictFailure(left.ports, left.preparing), false);
+    assert.equal(await conflictFailure(left.ports, { ...left.preparing, mr_conflict_turn: true }), true);
+    assert.match((await left.jobs.read('app', 'CC-32'))!.error!.message, /is missing/);
+  } finally {
+    await left.release();
+  }
+  // The review's start fails after the handoff is durable: MR preparation's ordinary stop from the handed-off job, no
+  // conflict stop; the new iteration and the applied decision stay, no record is left and no Retry is offered.
+  const handed = await atCommit('CC-32c');
+  try {
+    await enteredAndStamped(handed);
+    await writeFile(join(handed.repo.cwd, 'a.txt'), 'mine and theirs\n');
+    const ended = { ...handed.preparing, mr_conflict_turn: true };
+    const { deps } = conflictDeps(handed.ports);
+    const failingStart = { ...deps, startReview: async () => { throw new Error('the review could not start'); } };
+    assert.equal(await commitConflictIdle(failingStart, ended, liveAt(handed.repo.cwd) as never, doneTurn() as never), true);
+    const [stopped, checkpoint] = [(await handed.jobs.read('app', 'CC-32c'))!, (await handed.store.load())!];
+    assert.deepEqual([stopped.state, stopped.error, stopped.iteration], ['needs_human', { code: 'mr_failed', message: 'MR preparation failed inside the factory: the review could not start' }, 2]);
+    assert.deepEqual([checkpoint.decisions.last?.id, checkpoint.position.stepId, (await readConflictRecord(handed.dir)).kind], [`commit-conflict-review:${handed.attempt}`, 'review_round', 'none']);
+    assert.equal(jobActions(stopped, NO_FACTS_ENGINE, new Date()).actions.some((action) => action.action === 'retry'), false);
+  } finally {
+    await handed.release();
+  }
+  // The recovery's own stop fails once: the job is still stopped from its current durable state, never MR preparation's stop.
+  const failing = await atCommit('CC-32b');
+  try {
+    await enteredAndStamped(failing);
+    const transition = failing.ports.store.transition;
+    let calls = 0;
+    failing.ports.store.transition = async (...args) => {
+      calls += 1;
+      if (calls === 1) throw new Error('disk full');
+      return transition(...args);
+    };
+    assert.equal(await conflictFailure(failing.ports, failing.preparing), true);
+    const stopped = (await failing.jobs.read('app', 'CC-32b'))!;
+    assert.deepEqual([stopped.state, stopped.error?.code, stopped.error?.message.includes('could not be settled'), (await readConflictRecord(failing.dir)).kind], ['needs_human', 'workflow_recovery_invalid', true, 'valid']);
+  } finally {
+    await failing.release();
+  }
+});
+
+test('the conflict turn\'s holds at Commit: a matching prelaunch sandbox refusal and a failed sign-in roll back, settle the same attempt and publish their native codes with Restart and Abort alone; the refusal\'s evidence proves zero (still after cleanup), a wrong-role one does not; a sign-in failure is charged as measured, else unknown', async () => {
+  const hold = async (ticket: string, kind: 'sandbox' | 'wrong_role' | 'wrong_attempt' | 'sign_in' | 'sign_in_unknown') => {
+    // An infrastructure decision binding frozen: the holds still publish their native stops, no request staged.
+    const at = await atCommit(ticket, { infrastructureBinding: true });
+    assert.ok(Object.hasOwn((await at.store.snapshot())!.payload.workflow.bindings.decisions ?? {}, 'infra'));
+    const turn = await enteredAndStamped(at);
+    const ref = kind === 'sign_in_unknown' ? undefined : await conflictTurnRecord(at.dir, turn, 'rebase', 2, kind === 'sign_in' ? 0.4 : null);
+    const checkpoint = (await at.store.load())!;
+    const context = {
+      workspace: 'app', ticket, created_at: at.preparing.created_at, snapshot_digest: checkpoint.snapshot_digest, step_id: 'commit', attempt: kind === 'wrong_attempt' ? attemptId('2026-11-08T11:00:30.000Z') : at.attempt,
+      iterations: checkpoint.counters.iterations, executor: { handler: 'commit', vendor: 'claude' }, role: kind === 'wrong_role' ? 'implementer' : 'rebase',
+    };
+    const refusal = { reason: 'bwrap_missing', launch_id: 'ab'.repeat(16), refused_at: '2026-11-08T11:05:01.000Z', context };
+    const held = kind.startsWith('sign_in') ? { kind: 'needs_human', code: 'workflow_auth_refresh_required', message: 'login', vendor: 'claude' } : { kind: 'needs_human', code: 'sandbox_unavailable', message: 'refused', refusal };
+    const outcome = failedTurn({ code: held.code, hold: held, settled: { turn: turn.attempt, ...(ref !== undefined ? { ref } : {}) } });
+    assert.equal(await commitConflictIdle(conflictDeps(at.ports).deps, at.preparing, liveAt(at.repo.cwd) as never, outcome as never), true);
+    return at;
+  };
+  const sandbox = await hold('CC-11', 'sandbox');
+  try {
+    const stopped = (await sandbox.jobs.read('app', 'CC-11'))!;
+    assert.deepEqual([stopped.error, stopped.mr_conflict_turn], [{ code: 'sandbox_unavailable', message: 'The workflow agent sandbox could not start: bubblewrap (bwrap) is not installed. Restart or Abort the job.' }, false]);
+    const checkpoint = (await sandbox.store.load())!;
+    const record = checkpoint.attempts[sandbox.attempt]!;
+    assert.deepEqual([record.disposition, record.adapterAttempt, record.turn_refusal?.path, checkpoint.usage.claude_usd], ['completed', sandbox.attempt, `agent-refusals/${'ab'.repeat(16)}.json`, { total: 0, complete: true }]);
+    assert.deepEqual([(await readConflictRecord(sandbox.dir)).kind, execFileSync('git', ['status'], { cwd: sandbox.repo.cwd, encoding: 'utf8' }).includes('rebase in progress')], ['none', false]);
+    // The evidence still proves zero after the record's cleanup, for this turn and attempt alone; no decision request was staged.
+    const identity = { attempt: sandbox.attempt, snapshot: checkpoint.snapshot_digest, iterations: 1 };
+    assert.deepEqual(record.turn_refusal, { path: `agent-refusals/${'ab'.repeat(16)}.json`, sha256: record.turn_refusal!.sha256, turn: turnId(CONFLICT_TURN), attempt: sandbox.attempt, snapshot_digest: checkpoint.snapshot_digest, iterations: 1 });
+    assert.equal(await refusalProvesZero(sandbox.dir, sandbox.preparing, record, identity), true);
+    // Copied onto another attempt, or the stamp's turn changed (its time kept): no proof.
+    assert.equal(await refusalProvesZero(sandbox.dir, sandbox.preparing, record, { ...identity, attempt: attemptId('2026-11-08T11:00:30.000Z') }), false);
+    assert.equal(await refusalProvesZero(sandbox.dir, sandbox.preparing, { ...record, turn_stamp: { ...record.turn_stamp!, turn: attemptId('2026-11-08T11:05:00.500Z') } }, identity), false);
+    assert.equal(await refusalProvesZero(sandbox.dir, sandbox.preparing, record, undefined), false);
+    // The refusal and its binding agree with each other (iteration 1) but the checkpoint expects another workflow
+    // iteration: no proof, so the ended turn's usage reads unknown.
+    assert.equal(await refusalProvesZero(sandbox.dir, sandbox.preparing, record, { ...identity, iterations: 2 }), false);
+    assert.deepEqual(await attemptSessions(sandbox.jobs, sandbox.preparing, 'commit', record, true, { ...identity, iterations: 2 }), [{ id: turnId(CONFLICT_TURN), readings: { claude: null } }]);
+    assert.deepEqual(await attemptSessions(sandbox.jobs, sandbox.preparing, 'commit', record, true, identity), [{ id: turnId(CONFLICT_TURN), readings: { claude: 0 } }]);
+    assert.equal(Object.keys(checkpoint.decision_requests ?? {}).length, 0);
+    // The hold's decision (Commit's result) published with its state change.
+    assert.equal(stopped.workflow_decision, `result:${sandbox.attempt}`);
+    assert.ok(checkpoint.decisions.applied.includes(`result:${sandbox.attempt}`));
+    assert.deepEqual(jobActions(stopped, NO_FACTS_ENGINE, new Date()).actions.map((action) => action.action), ['restart', 'abort']);
+    assert.throws(() => refuseConflictHold(stopped), (error: unknown) => error instanceof FactoryError && error.code === 'invalid_state' && error.message === 'Conflict resolution is stopped. Restart or Abort the job.');
+  } finally {
+    await sandbox.release();
+  }
+  for (const [ticket, kind] of [['CC-12', 'wrong_role'], ['CC-12b', 'wrong_attempt']] as const) {
+    const wrong = await hold(ticket, kind);
+    try {
+      const checkpoint = (await wrong.store.load())!;
+      assert.deepEqual([checkpoint.attempts[wrong.attempt]!.turn_refusal, checkpoint.usage.claude_usd.complete], [undefined, false], ticket);
+    } finally {
+      await wrong.release();
+    }
+  }
+  // Another turn's end (not the stamped one) proves nothing: the recovery stop, nothing bound, the rebase left as found.
+  const other = await atCommit('CC-12c');
+  try {
+    const turn = await enteredAndStamped(other);
+    const checkpoint = (await other.store.load())!;
+    const context = { workspace: 'app', ticket: 'CC-12c', created_at: other.preparing.created_at, snapshot_digest: checkpoint.snapshot_digest, step_id: 'commit', attempt: other.attempt, iterations: 1, executor: { handler: 'commit', vendor: 'claude' }, role: 'rebase' };
+    const held = { kind: 'needs_human', code: 'sandbox_unavailable', message: 'refused', refusal: { reason: 'bwrap_missing', launch_id: 'cd'.repeat(16), refused_at: '2026-11-08T11:05:01.000Z', context } };
+    const outcome = failedTurn({ code: held.code, hold: held }, attemptId('2026-11-08T11:05:00.500Z'));
+    assert.equal(await commitConflictIdle(conflictDeps(other.ports).deps, other.preparing, liveAt(other.repo.cwd) as never, outcome as never), true);
+    const after = (await other.store.load())!;
+    assert.deepEqual([(await other.jobs.read('app', 'CC-12c'))!.error?.code, after.attempts[other.attempt]!.turn_refusal, after.usage.claude_usd.complete, inProgress(other.repo.cwd)], ['workflow_recovery_invalid', undefined, false, true]);
+    assert.notEqual(turn.attempt, attemptId('2026-11-08T11:05:00.500Z'));
+  } finally {
+    await other.release();
+  }
+  const signIn = await hold('CC-13', 'sign_in');
+  try {
+    const stopped = (await signIn.jobs.read('app', 'CC-13'))!;
+    assert.deepEqual(stopped.error, { code: 'workflow_auth_refresh_required', message: 'Sign in to the agent on this machine before restarting. Restart or Abort the job.' });
+    const checkpoint = (await signIn.store.load())!;
+    assert.deepEqual(checkpoint.usage.claude_usd, { total: 0.4, complete: true });
+    // Rolled back and settled at Commit, the record gone, its decision published; no request despite the binding.
+    assert.deepEqual([checkpoint.attempts[signIn.attempt]!.disposition, stopped.mr_conflict_turn, stopped.workflow_decision, (await readConflictRecord(signIn.dir)).kind, inProgress(signIn.repo.cwd)], ['completed', false, `result:${signIn.attempt}`, 'none', false]);
+    assert.equal(Object.keys(checkpoint.decision_requests ?? {}).length, 0);
+    assert.deepEqual(jobActions(stopped, NO_FACTS_ENGINE, new Date()).actions.map((action) => action.action), ['restart', 'abort']);
+  } finally {
+    await signIn.release();
+  }
+  const unknown = await hold('CC-14', 'sign_in_unknown');
+  try {
+    assert.deepEqual((await unknown.store.load())!.usage.claude_usd, { total: 0, complete: false });
+  } finally {
+    await unknown.release();
+  }
+});
+
+test('pickup of a conflict record left behind: sf serve\'s and the runner\'s stop at workflow_recovery_invalid naming the pre-rebase commit, keep the record and the worktree as found, settle the turn once and refuse every continuation; a durable stop whose cleanup was cut takes the error in place; a malformed record says so', async () => {
+  const serveSide = await atCommit('CC-15');
+  try {
+    const turn = await enteredAndStamped(serveSide);
+    await conflictTurnRecord(serveSide.dir, turn, 'rebase', 2, 0.5);
+    const recordBytes = await readFile(join(serveSide.dir, 'commit-conflict.json'), 'utf8');
+    // sf serve's pickup takes the job's runner lock itself.
+    await serveSide.release();
+    for (let round = 0; round < 2; round += 1) {
+      assert.equal(await servePickup(serveSide.ports, (await serveSide.jobs.read('app', 'CC-15'))!, false), undefined);
+    }
+    const stopped = (await serveSide.jobs.read('app', 'CC-15'))!;
+    assert.equal(stopped.error?.code, 'workflow_recovery_invalid');
+    assert.ok(stopped.error!.message.includes(serveSide.repo.head) && stopped.error!.message.endsWith('Restart or Abort the job.'), stopped.error!.message);
+    assert.equal(await readFile(join(serveSide.dir, 'commit-conflict.json'), 'utf8'), recordBytes);
+    assert.equal(execFileSync('git', ['status'], { cwd: serveSide.repo.cwd, encoding: 'utf8' }).includes('rebase in progress'), true);
+    assert.deepEqual((await serveSide.store.load())!.usage.claude_usd, { total: 0.5, complete: true });
+    assert.deepEqual(jobActions(stopped, NO_FACTS_ENGINE, new Date()).actions.map((action) => action.action), ['restart', 'abort']);
+    assert.throws(() => refuseConflictHold(stopped), (error: unknown) => error instanceof FactoryError && error.code === 'invalid_state');
+  } finally {
+    await serveSide.release();
+  }
+  // The runner's pickup, at a durable mr_conflict stop whose record's removal was cut off.
+  const runnerSide = await atCommit('CC-16');
+  try {
+    await runnerSide.enter();
+    await runnerSide.jobs.write({ ...(await runnerSide.jobs.read('app', 'CC-16'))!, state: 'needs_human', error: { code: 'mr_conflict', message: 'The rebase had conflicts in a.txt.' } });
+    await new WorkflowRecovery(runnerSide.ports, () => ({ workspace: 'app', ticket: 'CC-16' }), async () => undefined).recover();
+    const stopped = (await runnerSide.jobs.read('app', 'CC-16'))!;
+    assert.deepEqual([stopped.state, stopped.error?.code, stopped.error?.message.includes(runnerSide.repo.head)], ['needs_human', 'workflow_recovery_invalid', true]);
+    assert.equal((await readConflictRecord(runnerSide.dir)).kind, 'valid');
+  } finally {
+    await runnerSide.release();
+  }
+  // A malformed record: the stop names none, the record kept.
+  const malformed = await atCommit('CC-17');
+  try {
+    await writeFile(join(malformed.dir, 'commit-conflict.json'), '{"schema_version":1}\n');
+    await malformed.release();
+    assert.equal(await servePickup(malformed.ports, malformed.preparing, false), undefined);
+    const stopped = (await malformed.jobs.read('app', 'CC-17'))!;
+    assert.deepEqual([stopped.error?.code, stopped.error?.message.includes('does not verify')], ['workflow_recovery_invalid', true]);
+    assert.equal(await readFile(join(malformed.dir, 'commit-conflict.json'), 'utf8'), '{"schema_version":1}\n');
+  } finally {
+    await malformed.release();
+  }
+});
+
+test('sf serve\'s pickup of a conflict record takes the job\'s runner lock itself: a lock a live runner holds leaves the job to that runner; free, a stamped turn with no reading settles unknown once and the stop names the pre-rebase commit', async () => {
+  const at = await atCommit('CC-15b');
+  try {
+    const turn = await enteredAndStamped(at);
+    const checkpointBytes = await readFile(join(at.dir, 'workflow.checkpoint.json'), 'utf8');
+    // The fixture's lock stands for a live runner's: sf serve leaves the job as it is.
+    assert.deepEqual(await servePickup(at.ports, at.preparing, false), at.preparing);
+    assert.deepEqual([(await at.jobs.read('app', 'CC-15b'))!.state, await readFile(join(at.dir, 'workflow.checkpoint.json'), 'utf8')], ['preparing_mr', checkpointBytes]);
+    // No runner: sf serve's own lock, the turn (no record of it) settled unknown once over two pickups.
+    await at.release();
+    for (let round = 0; round < 2; round += 1) {
+      assert.equal(await servePickup(at.ports, (await at.jobs.read('app', 'CC-15b'))!, false), undefined);
+    }
+    const stopped = (await at.jobs.read('app', 'CC-15b'))!;
+    assert.deepEqual([stopped.error?.code, stopped.error?.message.includes(at.repo.head), inProgress(at.repo.cwd)], ['workflow_recovery_invalid', true, true]);
+    const checkpoint = (await at.store.load())!;
+    assert.deepEqual([checkpoint.usage.claude_usd, checkpoint.attempts[at.attempt]!.settled_sessions, checkpoint.attempts[at.attempt]!.disposition], [{ total: 0, complete: false }, [turn.attempt], 'active']);
+    // The lock was given back: a runner can take it.
+    const again = await tryLock(lockPath(at.dir));
+    assert.ok('held' in again);
+    await again.held.release();
+  } finally {
+    await at.release();
+  }
+});
+
+test('pickup across the conflict\'s life: a stamped turn without its record settles unknown once; a stale record (another attempt or run) names no commit; after the continue and after the publication the record and worktree stay as found and the commit is named; a completed stop whose record\'s removal was cut takes the error in place', async () => {
+  const stop = async (at: Awaited<ReturnType<typeof atCommit>>): Promise<Job> => {
+    await new WorkflowRecovery(at.ports, () => ({ workspace: 'app', ticket: at.preparing.ticket }), async () => undefined).recover();
+    return (await at.jobs.read('app', at.preparing.ticket))!;
+  };
+  const unrecorded = await atCommit('CC-33');
+  try {
+    const turn = await enteredAndStamped(unrecorded);
+    for (let round = 0; round < 2; round += 1) await stop(unrecorded);
+    const checkpoint = (await unrecorded.store.load())!;
+    assert.deepEqual([checkpoint.usage.claude_usd, checkpoint.attempts[unrecorded.attempt]!.settled_sessions], [{ total: 0, complete: false }, [turn.attempt]]);
+  } finally {
+    await unrecorded.release();
+  }
+  for (const [ticket, change] of [['CC-34', { commit_attempt: turnId('2026-11-08T10:59:00.000Z') }], ['CC-35', { created_at: '2026-11-07T10:00:00.000Z' }]] as const) {
+    const stale = await atCommit(ticket);
+    try {
+      const turn = await enteredAndStamped(stale);
+      await conflictTurnRecord(stale.dir, turn, 'rebase', 2, 0.4);
+      await rewriteRecord(stale, change);
+      const stopped = await stop(stale);
+      assert.deepEqual([stopped.error?.code, stopped.error?.message.includes('does not verify'), stopped.error?.message.includes(stale.repo.head)], ['workflow_recovery_invalid', true, false], ticket);
+      // The interrupted turn the checkpoint proves (its Commit, detection and stamp) is still charged, once.
+      await stop(stale);
+      const checkpoint = (await stale.store.load())!;
+      assert.deepEqual([checkpoint.usage.claude_usd, checkpoint.attempts[stale.attempt]!.settled_sessions], [{ total: 0.4, complete: true }, [turn.attempt]], ticket);
+    } finally {
+      await stale.release();
+    }
+  }
+  // Right after the record's publication, before any turn is stamped: both pickups verify it and name the commit.
+  for (const [ticket, side] of [['CC-35b', 'serve'], ['CC-35c', 'runner']] as const) {
+    const entered = await atCommit(ticket);
+    try {
+      assert.equal(await entered.enter(), 'entered');
+      await entered.release();
+      const stopped = side === 'serve'
+        ? (await servePickup(entered.ports, entered.preparing, false), (await entered.jobs.read('app', ticket))!)
+        : await stop(entered);
+      assert.deepEqual([stopped.error?.code, stopped.error?.message.includes(entered.repo.head), inProgress(entered.repo.cwd)], ['workflow_recovery_invalid', true, true], ticket);
+      assert.deepEqual((await entered.store.load())!.usage.claude_usd, { total: 0, complete: true }, ticket);
+    } finally {
+      await entered.release();
+    }
+  }
+  // After Git's continue, then after the publication (the Commit completed, the new iteration counted): found as they are.
+  const continued = await atCommit('CC-36');
+  try {
+    await enteredAndStamped(continued);
+    await writeFile(join(continued.repo.cwd, 'a.txt'), 'resolved\n');
+    gitIn(continued.repo.cwd, 'add', 'a.txt');
+    gitIn(continued.repo.cwd, '-c', 'core.editor=true', 'rebase', '--continue');
+    const head = gitIn(continued.repo.cwd, 'rev-parse', 'HEAD');
+    const afterContinue = await stop(continued);
+    assert.deepEqual([afterContinue.error?.code, afterContinue.error?.message.includes(continued.repo.head), gitIn(continued.repo.cwd, 'rev-parse', 'HEAD'), (await readConflictRecord(continued.dir)).kind], ['workflow_recovery_invalid', true, head, 'valid']);
+    await continued.store.completeAttempt({ stepId: 'commit', attempt: continued.attempt, status: 'needs_human', findings: [] }, { claude: 0 });
+    await continued.jobs.write({ ...continued.preparing, iteration: 2, base_commit: continued.repo.target });
+    const afterPublish = await stop(continued);
+    assert.deepEqual([afterPublish.error?.code, afterPublish.error?.message.includes(continued.repo.head), gitIn(continued.repo.cwd, 'rev-parse', 'HEAD'), (await readConflictRecord(continued.dir)).kind], ['workflow_recovery_invalid', true, head, 'valid']);
+  } finally {
+    await continued.release();
+  }
+  // A real mr_conflict stop, its record's removal cut off: the error in place, the aborted rebase as it was, nothing settled again.
+  const durable = await atCommit('CC-37');
+  try {
+    await enteredAndStamped(durable);
+    const bytes = await readFile(join(durable.dir, 'commit-conflict.json'));
+    await commitConflictIdle(conflictDeps(durable.ports).deps, durable.preparing, liveAt(durable.repo.cwd) as never, failedTurn() as never);
+    const usage = (await durable.store.load())!.usage;
+    await writeFile(join(durable.dir, 'commit-conflict.json'), bytes);
+    const stopped = await stop(durable);
+    assert.deepEqual([stopped.state, stopped.error?.code, stopped.error?.message.includes(durable.repo.head), inProgress(durable.repo.cwd), (await durable.store.load())!.usage], ['needs_human', 'workflow_recovery_invalid', true, false, usage]);
+  } finally {
+    await durable.release();
+  }
+});
+
+test('Send at a conflict hold whose usage reached the budget refuses with the hold\'s words, before the budget\'s', async () => {
+  const at = await atCommit('CC-38', { limits: { cost_usd: 1 } });
+  try {
+    await enteredAndStamped(at);
+    await at.store.amend((next) => ((next.usage.claude_usd.total = 2), true));
+    const held = { ...at.preparing, state: 'needs_human' as const, error: { code: 'workflow_auth_refresh_required', message: 'Sign in to the agent on this machine before restarting. Restart or Abort the job.' } };
+    await at.jobs.write(held);
+    await assert.rejects(new WorkflowRecovery(at.ports, () => ({ workspace: 'app', ticket: 'CC-38' }), async () => undefined).checkSend(held),
+      (error: unknown) => error instanceof FactoryError && error.code === 'invalid_state' && error.message === 'Conflict resolution is stopped. Restart or Abort the job.');
+  } finally {
+    await at.release();
+  }
 });

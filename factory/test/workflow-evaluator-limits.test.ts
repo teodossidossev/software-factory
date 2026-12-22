@@ -241,12 +241,16 @@ test('classic: its limits are the classic defaults with the evaluator\'s caps of
     gate_token_budget: { tokens_per_block: 5_000_000, changed_lines_per_block: 2000 },
   });
   const caps = Object.fromEntries((workflow.transitions ?? []).map((transition) => [transition.id, transition.cap]));
-  // The five result edges keep their caps; each of the 36 command edges after them is uncapped.
+  // The five result edges keep their caps; each of the 38 command edges after them is uncapped.
   assert.deepEqual(caps, {
     review_fix: { setting: 'SF_MAX_ITERATIONS' }, simplify_failed: undefined, tests_fix: TEST_FIX_ROUNDS, e2e_fix: E2E_FIX_ROUNDS, last_review_triage_fix: 1,
     ...Object.fromEntries(STOCK_EDGES.map((edge) => [edge.id, null])),
   });
-  assert.equal(STOCK_EDGES.length, 36);
+  assert.equal(STOCK_EDGES.length, 38);
+  // The last two: a rebase conflict at Commit back to the owning Implementer step, uncapped.
+  assert.deepEqual(STOCK_EDGES.slice(-2).map((edge) => [edge.id, edge.from.node, edge.from.status, edge.to, edge.cap]), [
+    ['say_mr_conflict_implement', 'commit', 'needs_human', 'implement', null], ['say_mr_conflict_fix', 'commit', 'needs_human', 'fix', null],
+  ]);
   assert.deepEqual((workflow.transitions ?? []).slice(5), STOCK_EDGES);
   assert.deepEqual([TEST_FIX_ROUNDS, E2E_FIX_ROUNDS], [2, 2]);
   await mkdir(join(root, 'workflows'));

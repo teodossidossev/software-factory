@@ -79,6 +79,8 @@ const STOCK_ROWS: readonly (readonly [string, string, Status, readonly string[],
   ...OWNERS.map((owner) => [`say_escalated_${owner}`, owner, 'needs_human', ['command_say', 'escalated'], owner] as const),
   ...([['tests_failed', 'fail'], ['e2e_failed', 'fail'], ['tests_unavailable', 'needs_human'], ['e2e_unavailable', 'needs_human']] as const)
     .flatMap(([stop, status]) => OWNERS.map((owner) => [`say_${stop}_${owner}`, 'mr_prep', status, ['command_say', stop, OWNERSHIP_FACTS[owner]], owner] as const)),
+  // A rebase conflict at Commit its resolution turn could not resolve (src/execution/workflow-commit-conflict.ts).
+  ...OWNERS.map((owner) => [`say_mr_conflict_${owner}`, 'commit', 'needs_human', ['command_say', 'mr_conflict', OWNERSHIP_FACTS[owner]], owner] as const),
 ];
 
 // classic.yaml's command edges as its transitions.

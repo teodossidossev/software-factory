@@ -15,6 +15,8 @@
 // Each turn taken from the queue (a prompt sent, a continuation, a resend) is an attempt with its own id
 // (attemptId of the time it was taken): turnStarted is told then, and turnFinished once it ended,
 // however it ended, before the next one is taken or idle is told; a dropped prompt has none.
+// A turn sent with sendAdmitted passes the admit hook once taken, before its prompt is told or its
+// query starts (a rejection fails it), and runs once: no continuation, no resend.
 import type { SandboxSettings, SDKMessage, SDKResultMessage, SpawnedProcess, SpawnOptions } from '@anthropic-ai/claude-agent-sdk';
 import type { ChildProcess } from 'node:child_process';
 import { type ImageRef, promptInput } from './attachments.js';
@@ -26,7 +28,6 @@ import type { AgentLaunch } from './execution/workflow-agent-launch.js';
 import { claudeUsage } from './claude-usage.js';
 import { attemptId } from './review-results.js';
 import { IMPLEMENTER_TOOLS } from './rules.js';
-import { jobNodeOptions } from './runner-memory.js';
 import { type PathDenials, withSandboxDenials } from './sandbox-denials.js';
 import { type RestartLog, restartOnVanished } from './sandbox-restart.js';
 import { factoryRoots, reapOrphanedSandboxes } from './sandbox-reaper.js';
@@ -35,56 +36,10 @@ import { BWRAP_MISSING, classicWrapper, SANDBOX_UNAVAILABLE, type WrappedSpawn }
 import { type Stall, type StallAction, stallNote, type ToolStallOptions, ToolStallWatch } from './tool-stall.js';
 import { type Diagnostics, failureOf, resultFailure, sandboxFailure, StallError, TurnError } from './turn-failure.js';
 
-// Markers a running Claude Code session sets for its children; a session inheriting them acts as
-// a child and may not save its transcript.
-const CLAUDE_SESSION_MARKERS = new Set([
-  'CLAUDE_CODE_CHILD_SESSION', 'CLAUDE_CODE_SESSION_ID', 'CLAUDE_CODE_BRIDGE_SESSION_ID', 'CLAUDE_CODE_SESSION_ATTENDED', 'CLAUDE_CODE_MESSAGING_SOCKET',
-  'CLAUDE_CODE_MESSAGING_TOKEN', 'CLAUDE_CODE_ENTRYPOINT', 'CLAUDE_CODE_EXECPATH', 'CLAUDE_PID', 'CLAUDE_EFFORT',
-]);
-// No SSH_AUTH_SOCK: the factory fetches and pushes itself, outside the sandbox, so no session needs the user's SSH agent.
-const KEPT_NAMES = new Set(['PATH', 'HOME', 'LANG', 'LANGUAGE', 'TERM', 'USER', 'LOGNAME', 'SHELL', 'TMPDIR', 'TZ']);
-const KEPT_PATTERN = /^(LC_\w+|XDG_\w+|(HTTPS?|ALL|NO)_PROXY|(https?|all|no)_proxy|ANTHROPIC_\w+|CLAUDE_\w+)$/;
-// The cloud providers' credentials: passed only when Claude Code itself runs on Bedrock or
-// Vertex, whose provider needs them; a workspace never does.
-const CLOUD_PATTERN = /^(AWS_\w+|GOOGLE_\w+|CLOUD_ML_\w+)$/;
-const CLOUD_PROVIDER_SWITCHES = ['CLAUDE_CODE_USE_BEDROCK', 'CLAUDE_CODE_USE_VERTEX'];
-// A provider switch is on unless it is unset or plainly off; an unknown value counts as on, so a
-// Bedrock or Vertex setup never loses its credentials.
-const switchOn = (value: string | undefined): boolean => value !== undefined && !['', '0', 'false', 'no', 'off'].includes(value.trim().toLowerCase());
-// The passed variables sandboxed commands never see: the Anthropic and cloud credentials and the OAuth token Claude Code uses.
-const SANDBOX_HIDDEN_PATTERN = /^(ANTHROPIC_\w+|AWS_\w+|GOOGLE_\w+|CLOUD_ML_\w+|CLAUDE_CODE_OAUTH_TOKEN)$/;
+import { sessionEnvironment, withSandboxEnvDenials } from './session-environment.js';
 
-// The child's environment: the basics, proxies and the Anthropic/Claude auth variables, and the
-// cloud provider's when Claude Code runs on Bedrock or Vertex; nothing of the factory (SF_*) and no
-// inherited Claude session markers. NODE_OPTIONS only as a job runner's heap cap (src/runner-memory.ts),
-// never the given environment's.
-export function sessionEnvironment(env: NodeJS.ProcessEnv = process.env): Record<string, string> {
-  const cloud = CLOUD_PROVIDER_SWITCHES.some((name) => switchOn(env[name]));
-  const result: Record<string, string> = {};
-  for (const [name, value] of Object.entries(env)) {
-    if (value !== undefined && (KEPT_NAMES.has(name) || KEPT_PATTERN.test(name) || (cloud && CLOUD_PATTERN.test(name))) && !CLAUDE_SESSION_MARKERS.has(name)) {
-      result[name] = value;
-    }
-  }
-  const nodeOptions = jobNodeOptions();
-  return nodeOptions === undefined ? result : { ...result, NODE_OPTIONS: nodeOptions };
-}
-
-// One credentials.envVars deny entry of the sandbox settings (the installed SDK's shape) for each
-// credential of the given environment (sessionEnvironment's result) that sandboxed commands may not see.
-export function sandboxEnvDenials(environment: Record<string, string>): Array<{ name: string; mode: 'deny' }> {
-  return Object.keys(environment).filter((name) => SANDBOX_HIDDEN_PATTERN.test(name)).map((name) => ({ name, mode: 'deny' as const }));
-}
-
-// The sandbox settings with the environment's credentials hidden from sandboxed commands
-// (sandboxEnvDenials), after any credentials.envVars entries already there; undefined stays undefined.
-export function withSandboxEnvDenials(sandbox: SandboxSettings | undefined, environment: Record<string, string>): SandboxSettings | undefined {
-  const denied = sandboxEnvDenials(environment);
-  if (sandbox === undefined || denied.length === 0) {
-    return sandbox;
-  }
-  return { ...sandbox, credentials: { ...sandbox.credentials, envVars: [...(sandbox.credentials?.envVars ?? []), ...denied] } };
-}
+// The child's environment and its credentials hidden from sandboxed commands (src/session-environment.ts).
+export { sandboxEnvDenials, sessionEnvironment, withSandboxEnvDenials } from './session-environment.js';
 
 export interface SessionOptions {
   cwd: string;
@@ -207,6 +162,8 @@ interface Queued {
   launch?: string | undefined;
   // The image blocks sent after the prompt text; a continuation has none.
   images?: ImageRef[] | undefined;
+  // A turn its dequeue admits (sendAdmitted): it runs once, with no continuation and no resend.
+  admitted?: true;
   // Continuations sent before this prompt in its chain: 0 for a prompt sent, n for the nth continuation.
   continued: number;
   // Stalls before this prompt in its chain: 0 for a prompt sent, 1 once its instruction was resent.
@@ -241,7 +198,8 @@ export interface FinishedTurn extends StartedTurn { end: TurnEnd; result: SDKRes
 // limit) and, for a usage limit or an expired login, the limit with its absolute reset (its at: when it
 // was seen); carried to the idle outcome of the last turn.
 // refused: the turn's chain may not go on (a workflow budget refused its continuation or resend; its stop is published): the chain fails with it.
-export interface SettledTurn { ref?: ResultRef | undefined; at?: string | undefined; limit?: { at: string; provider: 'claude' | 'codex'; resets_at: string; kind?: 'login' } | undefined; refused?: { code: string; message: string } }
+// turn: the settled turn's attempt id, whether or not its record could be written.
+export interface SettledTurn { ref?: ResultRef | undefined; at?: string | undefined; limit?: { at: string; provider: 'claude' | 'codex'; resets_at: string; kind?: 'login' } | undefined; refused?: { code: string; message: string }; turn?: string }
 
 export type IdleOutcome = (
   | {
@@ -275,6 +233,12 @@ export interface SessionHooks {
   sandboxRestarted?: RestartLog;
   // A turn was taken from the queue, before its prompt hook; a failure is logged.
   turnStarted?(turn: StartedTurn): Promise<void>;
+  // A turn sent with sendAdmitted, taken from the queue: its admission after turnStarted and before its prompt hook and its
+  // launch, mandatory. A rejection (or no hook) fails the turn with the rejection's code and message: nothing delivered or launched.
+  admit?(turn: StartedTurn): Promise<void>;
+  // The queue's end once close() was called, in place of idle: the last settled turn (outcome.settled), however it
+  // ended, even when it had finished before the close; undefined when no turn ran. A failure is logged.
+  closed?(outcome: IdleOutcome | undefined): Promise<void>;
   // A turn ended (also by close(), which waits for it); awaited before the next turn or idle, its
   // answer goes on the idle outcome. A failure is logged and settles nothing.
   turnFinished?(turn: FinishedTurn): Promise<SettledTurn | undefined>;
@@ -393,6 +357,19 @@ export class ImplementerSession {
     }
   }
 
+  // A factory prompt as one turn its dequeue admits (SessionHooks.admit) before anything is delivered or launched; a turn
+  // limit or a stall ends it as a failed turn, with no continuation and no resend.
+  sendAdmitted(prompt: string, disallowedTools: string[]): void {
+    if (this.#closed) {
+      throw new Error('The session is closed.');
+    }
+    this.#queue.push({ prompt, disallowedTools, by: 'factory', admitted: true, continued: 0, stalls: 0 });
+    if (!this.#running) {
+      this.#running = true;
+      this.#drained = this.#drain();
+    }
+  }
+
   // The session's temporary folder, once its first turn has made it.
   get tmp(): string | undefined {
     return this.#tmp;
@@ -425,6 +402,7 @@ export class ImplementerSession {
         const started = await this.#started(next);
         let turn: TurnResult;
         try {
+          await (next.admitted === true ? this.#admit(started) : undefined);
           turn = await this.#turn(next, started.attempt);
         } catch (error) {
           let again: Queued;
@@ -451,6 +429,8 @@ export class ImplementerSession {
     }
     this.#running = false;
     if (this.#closed) {
+      // No idle once closed, however the last turn ended (close() waits for this).
+      await this.#hooks.closed?.(outcome).catch((error: unknown) => console.error(error));
       return;
     }
     try {
@@ -471,6 +451,16 @@ export class ImplementerSession {
     }
     await this.#hooks.turnStarted?.(started).catch((error: unknown) => console.error(error));
     return started;
+  }
+
+  // The admission of a turn sent with sendAdmitted (SessionHooks.admit): its rejection, or no hook, as the turn's failure.
+  async #admit(started: StartedTurn): Promise<void> {
+    try {
+      await (this.#hooks.admit === undefined ? Promise.reject(new TurnError('turn_unadmitted', 'The turn has no admission.')) : this.#hooks.admit(started));
+    } catch (error) {
+      const code = (error as { code?: unknown } | null)?.code;
+      throw error instanceof TurnError ? error : new TurnError(typeof code === 'string' ? code : 'turn_unadmitted', error instanceof Error ? error.message : String(error));
+    }
   }
 
   // The end of a turn, told to turnFinished with what the SDK reported; its USD is the running
@@ -509,7 +499,7 @@ export class ImplementerSession {
     if (error instanceof StallError) {
       return this.#resend(turn, error);
     }
-    if (!(error instanceof TurnError) || error.code !== 'max_turns') {
+    if (!(error instanceof TurnError) || error.code !== 'max_turns' || turn.admitted === true) {
       throw error;
     }
     const continuation = await this.#continuation(turn);
@@ -530,7 +520,7 @@ export class ImplementerSession {
     if (this.#closed) {
       throw error;
     }
-    const action: StallAction = turn.stalls === 0 ? 'resent' : 'stopped';
+    const action: StallAction = turn.stalls === 0 && turn.admitted !== true ? 'resent' : 'stopped';
     await this.#hooks.toolStalled?.(error.stall, action).catch((failure: unknown) => console.error(failure));
     if (action === 'stopped' || this.#closed) {
       throw error;

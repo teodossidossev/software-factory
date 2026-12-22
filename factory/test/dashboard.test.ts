@@ -696,12 +696,13 @@ test('dashboard (SF-403): GET api/workflows: the registered workspaces sorted an
         // or the Simplify back to the Implementer step (onto it again at its own escalation).
         ...STOCK_EDGES.map((edge) => [edge.id, edge.from.node, edge.from.status, edge.to, null, edge.from.node === edge.to ? 'self' : edge.to === 'mr_prep' ? 'forward' : 'backward']),
       ]);
-      assert.deepEqual(classic.selection.transitions.filter((edge: { cap: unknown }) => edge.cap === null).length, 37);
+      assert.deepEqual(classic.selection.transitions.filter((edge: { cap: unknown }) => edge.cap === null).length, 39);
       assert.deepEqual(classic.selection.transitions.find((edge: { id: string }) => edge.id === 'say_gate_rounds_fix').when, '(command_say = true and gate_rounds = true and owns_fix = true)');
       // Each transition's answer and stop from the facts its when requires true; command for every command edge.
       const answerOf = (id: string) => { const edge = classic.selection.transitions.find((entry: { id: string }) => entry.id === id); return [edge.answer, edge.stop, edge.command]; };
-      assert.deepEqual(['review_fix', 'accept_review_churn', 'say_escalated_fix', 'retry_tests_unavailable', 'apply_simplify', 'skip_simplify'].map(answerOf), [
+      assert.deepEqual(['review_fix', 'accept_review_churn', 'say_escalated_fix', 'retry_tests_unavailable', 'apply_simplify', 'skip_simplify', 'say_mr_conflict_implement', 'say_mr_conflict_fix'].map(answerOf), [
         [null, null, false], ['accept', 'review_churn', true], ['say', 'escalated', true], ['retry', 'tests_unavailable', true], ['simplify', 'simplify_offered', true], ['accept', 'simplify_offered', true],
+        ['say', 'mr_conflict', true], ['say', 'mr_conflict', true],
       ]);
       assert.deepEqual(classic.selection.transitions.filter((edge: { command: boolean }) => edge.command).map((edge: { id: string }) => edge.id), STOCK_EDGES.map((edge) => edge.id));
       assert.deepEqual([classic.selection.limits.iterations, classic.selection.limits.stalled_gate_rounds, classic.selection.limits.gate_token_budget], [null, 5, { tokens_per_block: 5_000_000, changed_lines_per_block: 2000 }]);

@@ -43,6 +43,7 @@ import { exists, type FixOptions, type Live } from './shared.js';
 import { pinClassic, type WorkflowPorts } from './workflow-dispatch-recovery.js';
 import { requestHold } from './workflow-decisions.js';
 import { guardedChange, refuseAtHookStop } from './workflow-hook-holds.js';
+import { refuseConflictHold } from '../turn-admission.js';
 import { appendKeyedFix, sayEvidence } from './continuation-effects.js';
 import { goOnChoice, journaledChoice, journaledJobWrite, journaledLaunch, journaledLedger, journaledReset, launchKey, planLaunch } from './continuation-journal.js';
 import { planSay, recordBatchSettles, recordSay } from '../user-actions.js';
@@ -659,6 +660,7 @@ export class TurnsPart {
       throw new FactoryError('invalid_state', `sf say needs working, awaiting_review, needs_human, ready_for_human_review or handed_over; the job is ${job.state}.`);
     }
     refuseAtHookStop(job); // a failed hook takes no message: Restart or Abort
+    refuseConflictHold(job); // nor a hold of Commit's conflict turn (turn-admission.ts)
     if (job.state === 'handed_over') {
       this.#peers.handover.checkHandedOverJob(job, 'sf say');
     }
@@ -696,7 +698,9 @@ export class TurnsPart {
   // guarded launch's hold of MR preparation prepares the MR again (agent-holds.ts's heldPreparation). A
   // message ends a quick fix: its record goes, and the next iteration gets a review round.
   async sayInRunner(workspaceName: string, ticket: string, message: string): Promise<{ state: JobState; queued: boolean }> {
-    const retry = (await heldPreparation(this.#store.jobs, await this.#store.jobs.read(workspaceName, ticket), message)) ? this.#peers.mr.retryMrInRunner : undefined;
+    const held = await this.#store.jobs.read(workspaceName, ticket);
+    refuseConflictHold(held); // checked again as the runner takes it: a queued Go on or Say neither pins the run nor starts work
+    const retry = (await heldPreparation(this.#store.jobs, held, message)) ? this.#peers.mr.retryMrInRunner : undefined;
     return retry === undefined ? this.#userTurn(workspaceName, ticket, message, false) : { ...(await retry.call(this.#peers.mr, workspaceName, ticket)), queued: false };
   }
 

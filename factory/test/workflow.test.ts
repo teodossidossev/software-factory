@@ -171,7 +171,7 @@ test('classic: the tree in order, every step\'s fields, the parallel joins fille
     'fix_due', 'claude_review_eligible', 'gate_eligible', 'review_enabled', 'simplify_due', 'tests_configured', 'e2e_configured', 'last_review_configured', 'handover_due',
     'dashboard_screenshots_required', 'last_review_triage_due',
     'command_accept', 'command_simplify', 'command_retry', 'command_say', 'gate_rounds', 'gate_budget', 'gate_failed', 'review_churn', 'review_disputed', 'iteration_limit',
-    'simplify_offered', 'tests_failed', 'e2e_failed', 'tests_unavailable', 'e2e_unavailable', 'escalated', 'owns_implement', 'owns_fix',
+    'simplify_offered', 'tests_failed', 'e2e_failed', 'tests_unavailable', 'e2e_unavailable', 'escalated', 'mr_conflict', 'owns_implement', 'owns_fix',
   ]);
 });
 
@@ -260,6 +260,9 @@ test('classic: executors, actions with their settings by source name, commands, 
     ['say_tests_unavailable_fix', 'mr_prep', 'needs_human', 'command_say+tests_unavailable+owns_fix', 'fix'],
     ['say_e2e_unavailable_implement', 'mr_prep', 'needs_human', 'command_say+e2e_unavailable+owns_implement', 'implement'],
     ['say_e2e_unavailable_fix', 'mr_prep', 'needs_human', 'command_say+e2e_unavailable+owns_fix', 'fix'],
+    // A rebase conflict at Commit its turn could not resolve: back to the owning Implementer step.
+    ['say_mr_conflict_implement', 'commit', 'needs_human', 'command_say+mr_conflict+owns_implement', 'implement'],
+    ['say_mr_conflict_fix', 'commit', 'needs_human', 'command_say+mr_conflict+owns_fix', 'fix'],
   ];
   assert.deepEqual(workflow.transitions, [
     { id: 'review_fix', from: { node: 'review_round', status: 'findings' }, to: 'fix', cap: { setting: 'SF_MAX_ITERATIONS' } },
@@ -1115,8 +1118,8 @@ test('the Workflow page\'s steps (SF-416): what an overlay may set by the execut
   assert.deepEqual(step('implement').action_settings, [{ field: 'model', setting: 'SF_MODEL' }, { field: 'max_turns', setting: 'SF_MAX_TURNS' }, { field: 'turn_limit_continues', setting: 'SF_TURN_LIMIT_CONTINUES' }]);
   // Each cap resolved: review_fix's SF_MAX_ITERATIONS from the Config, the numbers as they are.
   assert.deepEqual(view.transitions.slice(0, 5).map((edge) => [edge.id, edge.resolved_cap]), [['review_fix', 3], ['simplify_failed', null], ['tests_fix', 2], ['e2e_fix', 2], ['last_review_triage_fix', 1]]);
-  // The 36 stock command edges after them, uncapped (cap: null).
-  assert.deepEqual(view.transitions.slice(5).map((edge) => [edge.cap, edge.resolved_cap]), Array.from({ length: 36 }, () => [null, null]));
+  // The 38 stock command edges after them, uncapped (cap: null).
+  assert.deepEqual(view.transitions.slice(5).map((edge) => [edge.cap, edge.resolved_cap]), Array.from({ length: 38 }, () => [null, null]));
   assert.equal(projectWorkflowView('demo', await loadWorkflow('demo', await settings(overlay)), ENTRY, { ...VIEW_CONFIG, maxIterations: 8 }).transitions[0]!.resolved_cap, 8);
   // A workflow loaded without its template layer: every step counts as the template's.
   const flat = projectWorkflowView('demo', { workflow: (await loadWorkflow('demo', await settings())).workflow, template: 'classic.yaml', layers: () => [] }, ENTRY, VIEW_CONFIG);
@@ -2249,4 +2252,16 @@ test('the budget fuse\'s switch: limits.calibrated_budget defaults to false (cla
   assert.equal(options[0]!.properties.limits.properties.calibrated_budget!.type, 'boolean');
   assert.ok(!(options[0]!.properties.limits.required ?? []).includes('calibrated_budget'));
   assert.deepEqual([Object.keys(options[1]!.properties.limits.properties), options[1]!.properties.limits.required, options[1]!.properties.limits.additionalProperties], [['calibrated_budget'], ['calibrated_budget'], false]);
+});
+
+test('ADR 0006, Snapshot and restart: the delivery exception stays as it was, followed by the dated approval of the rebase conflict at Commit on the workflow engine, its pickup stop and its holds\' Restart and Abort', async () => {
+  const adr = (await readFile(join(PACKAGE, '..', 'docs', 'adr', '0006-workflow-engine.md'), 'utf8')).replace(/\s+/g, ' ');
+  const paragraph = adr.slice(adr.indexOf('**Snapshot and restart.**'), adr.indexOf('**Switch and rollback**'));
+  const kept = 'Delivery steps (commit, hand-over, push) are the exception for now (amended 2026-12-12, coordinator default): on both engines they use classic\'s delivery and its recovery, so an interrupted delivery step goes the classic way (a stop for the user or the hand-over repair) instead of a new attempt; exact resume for delivery waits for a later ticket if a canary shows the need.';
+  const added = [
+    'The user approved on 2026-12-21, in the split of SF-472 into SF-472-1 and SF-472-2, that a proved rebase conflict at Commit on a workflow run with the stock conflict Say routes resolves on the workflow engine and returns to review on success.',
+    'Pickup in SF-472-1 stops at `workflow_recovery_invalid` when it finds `commit-conflict.json` and leaves the worktree and record in place.',
+    'In this part, a sandbox or sign-in hold of that conflict turn offers Restart and Abort without a Retry decision request.',
+  ];
+  assert.ok(paragraph.includes(`${kept} ${added.join(' ')}`), paragraph);
 });

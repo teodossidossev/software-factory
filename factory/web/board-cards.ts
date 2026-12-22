@@ -172,6 +172,10 @@ function nextStep(job: JobRow): { say: string; sayClass: string; action: HTMLEle
   if (job.stop_code === 'mr_push_failed' || job.stop_code === 'mr_push_protected') {
     return { say: stop.reason, sayClass: 'err', action: button('btn primary small', 'View merge request', { open: key, screen: 'mr' }) };
   }
+  if (conflictHeld(job)) {
+    // A hold of a rebase conflict's turn at Commit: its saved instructions; only Restart or Abort go on.
+    return { say: stop.sentence(job), sayClass: 'err', action: button('btn primary small', stop.button(job), { open: key, focus: 'composer' }) };
+  }
   if (job.stop_kind === 'error') {
     return { say: stop.reason, sayClass: 'err', action: button('btn primary small', 'Restart or archive', { open: key, focus: 'composer' }) };
   }

@@ -60,6 +60,7 @@ bin/sf coordinator ask <text...>  # a question that waits for the user's answer 
 bin/sf coordinator answered <id>  # take the answered question off the card (unknown_question for an id not open); needs sf serve
 bin/sf coordinator link <url> | --clear  # the chat's link for Open the chat: an https://claude.ai/ URL only (bad_link otherwise); --clear removes it; needs sf serve
 bin/sf coordinator wait-request [--timeout N]  # wait until a status is asked for (POST api/coordinator/request) and print "status requested at <time>" (exit 0; an open request answers at once, an expired one does not count); --timeout N gives up after N seconds (0 looks once): "no status request before the timeout", exit 3; exit 1 when sf serve is not running, updating or stops while it waits (serve_stopping); for a background task of the coordinator's session; writes nothing; needs sf serve
+bin/sf wait <condition>... [--timeout <minutes>]  # wait until a job, a Task check, the run queue or sf serve reaches a state (section sf wait): stopped, ready, landed, checked, idle <workspace>/<ticket> (stopped also any), held, updated; prints the matches, exit 0; --timeout: the open conditions, exit 3; usage exit 2; writes nothing; needs sf serve only for updated
 bin/sf norms [workspace]          # the norms in force (section Norms): each value of norms.json with its source (default, file or workspace), then the file's problems; exit 0 with problems too; needs sf serve
 bin/sf checks [workspace]         # the rule checks (section Rule checks): each workspace's rules of checks.json with kind, pattern or limit, paths and message, then the file's problems; exit 0 with problems too; needs sf serve
 bin/sf vision                     # the stored visions (section Vision): one row per workspace and language with its files and last put; needs sf serve
@@ -263,6 +264,64 @@ token, with an unusable one, or with `SF_DASHBOARD=off`, the line is left out.
 - `ELAPSED` is wall-clock time since `created_at` as `HH:MM:SS` (hours go beyond 23), including
   waiting for review, for the user and for MR preparation. For a job in `pushed`, `aborted` or
   `failed` it ends at `updated_at` and stops growing; for every other state it ends now.
+
+### sf wait
+
+`sf wait <condition>... [--timeout <minutes>]` waits until a job, a Task check, the run queue or
+`sf serve` reaches the state the coordinator waits for. Each verb and its operand are separate
+arguments; the operand is `<workspace>/<ticket>`. The whole command is checked before the first
+look: a malformed condition or timeout, an unregistered workspace, or for `checked` a Task file
+that does not exist prints the usage to stderr and exits 2. The conditions are looked at at once,
+then every five seconds (counted from the start of the look before), on the records as they are
+at that look: the local records first, in argument order, then the ping of `updated`, so a slow
+ping never holds up a local look. The wait writes nothing.
+
+| Condition | Matches | State printed | Time printed |
+|---|---|---|---|
+| `stopped <workspace>/<ticket>` | the job is `needs_human`, `aborted` or `failed` | the job's state | its `updated_at` |
+| `stopped any` | the first current job in one of those states, in `sf status` order | the job's state | its `updated_at` |
+| `ready <workspace>/<ticket>` | the job is `ready_for_human_review` or `handed_over` (the checkout hand-over can reach it straight from MR preparation) | the job's state | its `updated_at` |
+| `landed <workspace>/<ticket>` | the current run, else the newest readable archived one, has a dated landing mark (`merged_on_target`, or `merge_request` with `mr_state` `merged`, whatever its MR fields) or a merge request recorded `merged` | `merged` | the earliest mark's valid `merged_at`, else its `ts` (a tie: the first in the log); with no mark, the MR's valid `merged_at`, else the look's time |
+| `checked <workspace>/<ticket>` | a finished check (`failed` too) of the current Task file, its images and `builds_on` chain as they are now, that still counts | `<verdict> <blockers>/<majors>`, the combined verdict and counts with the Codex check's | its `ended_at` |
+| `idle <workspace>/<ticket>` | the job is `needs_human`, `paused`, `waiting_limit`, `ready_for_human_review`, `handed_over`, `pushed`, `aborted` or `failed`; or it has no current job | the job's state, or `gone` | its `updated_at`, or the look's time for `gone` |
+| `held` | the run queue is held by hand (saved in `queue.json`) or by a job parked on a usage limit, as `sf queue list` shows | `saved` (also when both apply), else `usage_limit` | the look's time |
+| `updated` | no updating marker, before the ping and once it is answered, and `sf serve` answers the ping (its smoke may still run) | `up` | the look's time |
+
+The first look with a match prints one line per matching condition, in argument order, and exits
+0. Each line is `<condition>`, a tab, the ticket as `<workspace>/<ticket>` (the matched job's for
+`stopped any`) or `-`, a tab, the state, a tab, the time in UTC as `YYYY-MM-DDTHH:mm:ss.sssZ`:
+
+```text
+stopped any	app/T-2	failed	2026-04-30T10:15:30.250Z
+held	-	saved	2026-05-01T08:00:05.000Z
+```
+
+The condition is printed as given, the verb and operand joined by one space. Without `--timeout`
+the wait has no end. `--timeout` takes positive decimal minutes (`0.5`, `2`) and sets one deadline
+at the start, which a restart of `sf serve` does not move; a look that ends after it counts as open.
+Once it passes, the wait prints one line
+per condition in argument order, with the named ticket or `-`, the state `open` and the same time,
+and exits 3:
+
+```text
+ready app/T-1	app/T-1	open	2026-05-01T08:30:00.000Z
+updated	-	open	2026-05-01T08:30:00.000Z
+```
+
+The local conditions go on through a restart of `sf serve`. A ping that fails or is not answered
+within one second (or the time left before the deadline, when shorter) is closed and leaves
+`updated` open for the next look. A record that cannot be read or parsed leaves its condition
+open and prints one stderr line naming it by its path in the state directory and the error, once
+per record and error; it never ends the wait by itself. That covers a `job.json` (named the same
+whichever condition read it), `queue.json`, a check record that is not a finished check of that
+ticket (checked with a readable output, or failed with none, for its own check and a Codex check
+beside it), an events log that is too large or has a line that is not a JSON object, and the
+records the check's `builds_on` read needs: the job it builds on and, for a prepared one that is
+pushed, its events log. A record that is not a regular file (a FIFO, a device) is one that cannot
+be read, never one the wait blocks on; so is an image of the Task file that is a FIFO or a device.
+`stopped any` stays open while a current job before the first stopped one cannot be read. An
+archived run whose `job.json` cannot be read is named, and `landed` uses the newest one that can.
+When several `updated` conditions ping in one look, each counts by when its own ping ends.
 
 ### sf metrics
 

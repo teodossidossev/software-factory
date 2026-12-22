@@ -113,11 +113,20 @@ export async function listenSocket(stateDir: string, handler: IpcHandler): Promi
 }
 
 // Sends one request; a missing socket or refused connection means no server is running.
-export function callSocket(stateDir: string, request: IpcRequest): Promise<IpcResponse> {
+// timeoutMs: with it, a response not complete within that many milliseconds closes the connection
+// and rejects with serve_timeout; without it, the call waits as long as the connection stays open.
+export function callSocket(stateDir: string, request: IpcRequest, options: { timeoutMs?: number } = {}): Promise<IpcResponse> {
   const path = socketPath(stateDir);
   return new Promise((resolve, reject) => {
     const socket = connect(path);
     let output = '';
+    if (options.timeoutMs !== undefined) {
+      const timer = setTimeout(() => {
+        socket.destroy();
+        reject(new FactoryError('serve_timeout', 'sf serve did not answer in time.'));
+      }, Math.max(0, options.timeoutMs));
+      socket.once('close', () => clearTimeout(timer));
+    }
     socket.setEncoding('utf8');
     socket.once('connect', () => socket.write(`${JSON.stringify(request)}\n`));
     socket.on('data', (chunk: string) => (output += chunk));

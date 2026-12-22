@@ -20,14 +20,17 @@
 // the rebase), read-only for the review, the gate, Simplify and the last review. Inside a writable
 // worktree every protected folder is bound read-only again; a write grant (the job's frozen
 // workflow_write_grant, of the approved Task's ## Files, taskWriteFiles) makes one existing regular
-// file of a single link inside such a folder writable in place, bound after its folder, so its
-// siblings stay read-only. The approval is checked when the claim freezes the grant (src/execution/start.ts).
+// file of a single link inside such a folder writable: the folder that directly holds it opens, so a
+// temporary file beside it can be renamed over it (as Edit and Write save), and every other entry the
+// folder has at the launch is bound read-only over itself (grantMounts). A new file there is the
+// change's own, left to the review; the next launch binds it read-only too. The approval is checked
+// when the claim freezes the grant (src/execution/start.ts).
 //
 // protectedPaths refuses (GuardRefusal, sandbox_unavailable with the reason mount_unsafe) a missing
 // required source, a source replaced by a symbolic link or by another kind of file, and an unsafe
 // overlap: a worktree or scratch folder that holds a hidden root (the home, the state, the settings,
 // a provider home), or a scratch folder and a worktree that hold each other.
-import { lstatSync, realpathSync, statSync } from 'node:fs';
+import { lstatSync, readdirSync, realpathSync, statSync } from 'node:fs';
 import { lstat, realpath } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -244,7 +247,7 @@ async function grantedFiles(input: ProtectedPathInput, worktree: string, protect
 //      hidden again (fixUp);
 //   3. the protected folders and files of the worktree read-only, shallowest first, then .git, the
 //      agent configuration and the write denials of a writable worktree (readOnlyAgain);
-//   4. each granted file bound read-write over itself, after its read-only folder;
+//   4. the folder of each granted file read-write, its other entries read-only again (grantMounts);
 //   5. the scratch folder read-write, then a pin-bearing launch's discovery folders masked: an
 //      empty tmpfs remounted read-only over a folder, /dev/null over a file;
 //   6. the restored inputs read-only at their targets, last (a target in the scratch, such as the
@@ -258,11 +261,55 @@ export function protectedMounts(policy: ProtectedPathPolicy): string[] {
   args.push(...binds.get(worktree)!, ...fixUp(hidden, binds));
   const shallowFirst = [...policy.protectedInWorktree].sort((a, b) => a.split(sep).length - b.split(sep).length);
   args.push(...[...shallowFirst, ...policy.readOnlyAgain].flatMap((path) => ['--ro-bind', path, path]));
-  args.push(...policy.grants.flatMap((path) => ['--bind', path, path]));
+  args.push(...grantMounts(policy));
   args.push('--bind', policy.scratch, policy.scratch);
   args.push(...(policy.masks ?? []).flatMap((path) => hiding(path).flatMap((arg) => (arg === '--tmpfs' ? [arg, path, '--remount-ro'] : [arg]))));
   args.push(...policy.restore.flatMap((entry) => ['--ro-bind', entry.source, entry.target]));
   return args;
+}
+
+// The mounts of a policy's grants: each folder that directly holds a granted file read-write, then
+// every other entry it has now read-only over itself, a subfolder whole. The granted file is no mount
+// point, which a rename could not replace. Shallowest first, so a granted file's folder inside another
+// one opens after that one closed it. A granted file that is, or lies inside, a path of readOnlyAgain
+// (.git, the agent configuration, a write denial) stays read-only and opens nothing, and so does one
+// that is no longer what grantedFiles accepted (stillGranted). No mount can hold a symbolic link in
+// its place (bwrap mounts over what it leads to), so a folder with one stays read-only and its granted
+// files are bound read-write in place: written, but not replaced. A name that is not valid UTF-8
+// cannot be given to bwrap as it is, so its entry could not be bound: the launch refuses.
+function grantMounts(policy: ProtectedPathPolicy): string[] {
+  const read = <T>(from: () => T): T => {
+    try {
+      return from();
+    } catch (error) {
+      throw unsafe(`A granted file or its folder could not be read (${(error as NodeJS.ErrnoException).code ?? 'error'}).`);
+    }
+  };
+  const worktree = mountPoint(policy.worktree);
+  const granted = new Set(policy.grants.map((path) => join(worktree, relative(policy.worktree, path)))
+    .filter((path) => !policy.readOnlyAgain.some((denied) => within(path, denied)) && read(() => stillGranted(path))));
+  const folders = [...new Set([...granted].map((path) => dirname(path)))].sort((a, b) => a.split(sep).length - b.split(sep).length);
+  return folders.flatMap((folder) => {
+    const entries = read(() => readdirSync(folder, { withFileTypes: true, encoding: 'buffer' }));
+    if (entries.some((entry) => entry.isSymbolicLink())) {
+      return [...granted].filter((path) => dirname(path) === folder).flatMap((path) => ['--bind', path, path]);
+    }
+    const siblings = entries.map((entry) => {
+      const name = entry.name.toString('utf8');
+      if (!Buffer.from(name, 'utf8').equals(entry.name)) {
+        throw unsafe('The folder of a granted file holds a name that is not valid UTF-8.');
+      }
+      return join(folder, name);
+    }).filter((path) => !granted.has(path));
+    return ['--bind', folder, folder, ...siblings.flatMap((path) => ['--ro-bind', path, path])];
+  });
+}
+
+// Whether a granted file, by its path below the worktree's real path, is still a regular file of a
+// single link reached without a symbolic link.
+function stillGranted(path: string): boolean {
+  const stat = lstatSync(path, { throwIfNoEntry: false });
+  return stat !== undefined && stat.isFile() && stat.nlink === 1 && realpathSync(path) === path;
 }
 
 // Whether a path exists now (a missing hidden root needs no mount).

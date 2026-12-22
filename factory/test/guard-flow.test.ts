@@ -5,14 +5,15 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { chmod, mkdir, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
-import { delimiter, join } from 'node:path';
+import { basename, delimiter, dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { JobStore } from '../src/jobs.js';
 import { mrMessage, pushBranch } from '../src/mr.js';
 import { mrNotes } from '../src/mr-notes.js';
 import { act, fetchRaw } from './support/dashboard-client.js';
 import { startFakeForge } from './support/fake-forge.js';
-import { call, type Env, fakeLog, git, newEnv, newRepo, putTask, reviewLog, reviewScript, runCli, script, serve, stop, temp, waitFor } from './support/harness.js';
+import { killGroup } from './support/children.js';
+import { call, codexScript, type Env, fakeCodex, fakeLog, git, newEnv, newRepo, putTask, reviewLog, reviewScript, runCli, script, serve, stop, temp, waitFor } from './support/harness.js';
 
 const TITLE = 'feat(T-1): Change the README';
 const NOTE_LINE = 11;
@@ -27,9 +28,9 @@ function mrText(header: string, note = '- None.'): string {
   ].join('\n');
 }
 
-// Workspace app (guarded or not) with an origin, and a second workspace product-frontend with a
-// Task file ABC-1.md, set in workspaces.json by hand.
-async function guardEnv(name: string, guard: boolean, extra: Record<string, string> = {}): Promise<{ env: Env; repo: string; origin: string }> {
+// Workspace app (guarded or not; settings: more of its settings) with an origin, and a second
+// workspace product-frontend with a Task file ABC-1.md, set in workspaces.json by hand.
+async function guardEnv(name: string, guard: boolean, extra: Record<string, string> = {}, settings: Record<string, unknown> = {}): Promise<{ env: Env; repo: string; origin: string }> {
   const env = await newEnv(name, extra);
   const repo = await newRepo(env, `${name}-repo`, true);
   const pf = join(temp, `${name}-pf`);
@@ -40,8 +41,14 @@ async function guardEnv(name: string, guard: boolean, extra: Record<string, stri
   await writeFile(join(pf, '.software-factory', 'ABC-1.md'), '# ABC-1\n');
   git(pf, 'add', '.');
   git(pf, 'commit', '-q', '-m', 'task');
-  await writeFile(join(env.config, 'workspaces.json'), `${JSON.stringify({ workspaces: { app: { read_checkout: repo, ...(guard ? { guard: true } : {}) }, 'product-frontend': { read_checkout: pf } } }, null, 2)}\n`);
+  await writeApp(env, repo, guard, settings);
   return { env, repo, origin: join(temp, `${name}-repo-origin.git`) };
+}
+
+// guardEnv's workspaces.json, written again with app's settings.
+async function writeApp(env: Env, repo: string, guard: boolean, settings: Record<string, unknown> = {}): Promise<void> {
+  const pf = join(temp, `${basename(dirname(env.config))}-pf`);
+  await writeFile(join(env.config, 'workspaces.json'), `${JSON.stringify({ workspaces: { app: { read_checkout: repo, ...(guard ? { guard: true } : {}), ...settings }, 'product-frontend': { read_checkout: pf } } }, null, 2)}\n`);
 }
 
 const taskText = (repo: string, ticket: string): Promise<string> => readFile(join(repo, '.software-factory', `${ticket}.md`), 'utf8');
@@ -91,6 +98,9 @@ test('Clean: a ticket key of another workspace is a Guard fix naming its place; 
     assert.equal(task.includes('ABC-123'), false);
     assert.equal((await call(served, 'mark_clean', { workspace: 'app', ticket: 'T-1' })).state, 'preparing_mr');
     await waitFor(served, 'T-1', 'ready_for_human_review', 2);
+    // A classic job: no workflow run, nothing pinned.
+    assert.equal(JSON.parse(await jobJson(env, 'T-1')).workflow_superseded, undefined);
+    assert.equal(await exists(join(env.state, 'jobs', 'app', 'T-1', 'workflow.checkpoint.json')), false);
   } finally {
     await stop(served);
   }
@@ -124,6 +134,265 @@ test('Clean: a term never removed stops the job after two Guard fixes, each revi
     await waitFor(served, 'T-1', 'ready_for_human_review', 3);
   } finally {
     await stop(served);
+  }
+});
+
+// Workflow jobs (the stock workflow; the Codex gate in full where the round needs it) with a ticket
+// key of another workspace in their change: a Guard Fix found by MR preparation pins the run to
+// classic (delivery) before it is written, from every way into Clean, and its turn, review and MR
+// preparation go the classic way to ready; an already-started MR preparation replays without a
+// second scan; the guard's own stop needs no pin and keeps its Say and Retry.
+const CLEAN_REVIEW = { output: { verdict: 'clean', summary: 'Right.', items: [], accepted_sensitive: [] } };
+const GATE_FIX_ITEM = { path: 'README.md', problem: 'It greets the world.', expected: 'It greets the reader.', severity: 'major' };
+const HIT = { 'src/a.txt': 'one\nsee ABC-123 here\n' };
+const REMOVED = { write: { 'src/a.txt': 'one\nsee the other ticket here\n' }, text: 'Guard fixed.' };
+const PREPARED = (ticket = 'T-1'): Record<string, unknown> => ({ write: { [`.software-factory/${ticket}.mr.md`]: mrText(TITLE.replace('T-1', ticket)) }, text: 'prepared' });
+const WORKFLOW = { SF_TEST_ENGINE: 'workflow', SF_REVIEW: 'on' };
+const jobOf = async (env: Env, ticket = 'T-1'): Promise<Record<string, any>> => JSON.parse(await jobJson(env, ticket)) as Record<string, any>;
+const checkpointOf = async (env: Env, ticket = 'T-1'): Promise<Record<string, any>> => JSON.parse(await readFile(join(env.state, 'jobs', 'app', ticket, 'workflow.checkpoint.json'), 'utf8')) as Record<string, any>;
+const guardHeadings = async (repo: string, ticket = 'T-1'): Promise<number> => (await taskText(repo, ticket)).match(/^## Fix \d+: Guard(?=$| \(full text: )/gmu)?.length ?? 0;
+
+async function exists(path: string): Promise<boolean> {
+  return stat(path).then(() => true, () => false);
+}
+
+// Waits (polling) for a file; fails after 60 s naming what.
+async function until(path: string, what: string): Promise<void> {
+  const deadline = Date.now() + 60_000;
+  while (!(await exists(path))) {
+    assert.ok(Date.now() < deadline, `timed out waiting for ${what}`);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+}
+
+// sf serve and T-1's runner die as in a crash (the runner's process group, its sessions and commands with it).
+async function crash(env: Env, served: Awaited<ReturnType<typeof serve>>): Promise<void> {
+  const pid = Number((await readFile(join(env.state, 'jobs', 'app', 'T-1', 'runner.pid'), 'utf8')).trim().split(' ')[0]);
+  await stop(served, 'SIGKILL');
+  assert.ok(await killGroup(pid), 'the runner to die');
+}
+
+// The run pinned to classic for its Guard Fix (delivery), on the checkpoint and its job.json mirror.
+async function pinnedForGuard(env: Env): Promise<void> {
+  assert.deepEqual([(await jobOf(env)).workflow_superseded, (await checkpointOf(env)).superseded], ['delivery', 'delivery']);
+}
+
+test('a workflow job accepted at review_churn: the Guard Fix MR preparation finds pins the run to classic (delivery) before it is written; the next iteration removes the hit, is reviewed and reaches ready', async () => {
+  const { env, repo } = await guardEnv('guard-churn', true, { ...WORKFLOW, SF_GATE: 'codex', SF_GATE_LEVEL: 'full', SF_CODEX: fakeCodex });
+  await putTask(env, repo, 'T-1', 'Change README');
+  await script(env, [
+    { write: { 'README.md': 'hello world\n', ...HIT }, text: 'iteration 1' },
+    { write: { 'README.md': 'hello reader\n' }, text: '| R1 | fixed | Done. |' },
+    REMOVED, PREPARED(),
+  ]);
+  const caused = { verdict: 'fix', summary: 'The fix broke b.', items: [{ path: 'b.txt', problem: 'The fix broke b.', expected: 'b works.', severity: 'major', caused_by: 'R1' }], accepted_sensitive: [] };
+  await reviewScript(env, [CLEAN_REVIEW, CLEAN_REVIEW, CLEAN_REVIEW]);
+  await codexScript(env, [{ output: { verdict: 'fix', summary: 'Wrong.', items: [GATE_FIX_ITEM], accepted_sensitive: [] } }, { output: caused }, CLEAN_REVIEW]);
+  const served = await serve(env);
+  try {
+    await call(served, 'start', { workspace: 'app', ticket: 'T-1' });
+    assert.equal((await waitFor(served, 'T-1', 'needs_human', 2)).error.code, 'review_churn');
+    const accepted = await runCli(env, ['accept', 'app', 'T-1']);
+    assert.equal(accepted.code, 0, accepted.stdout + accepted.stderr);
+    await waitFor(served, 'T-1', 'ready_for_human_review', 3);
+    assert.equal(await guardHeadings(repo), 1);
+    await pinnedForGuard(env);
+    // The Accept's journal: the pin's mirror once, before its Guard Fix; finalized.
+    const accept = Object.values((await checkpointOf(env)).continuations as Record<string, any>).find((record) => record.action === 'accept');
+    const effects = (accept.intent.effects as Array<{ kind: string; selector: string }>).map((effect) => `${effect.kind}:${effect.selector}`);
+    assert.deepEqual(effects.filter((effect) => effect === 'job_write:pin'), ['job_write:pin']);
+    assert.ok(effects.indexOf('job_write:pin') < effects.findIndex((effect) => effect.startsWith('fix:')), effects.join(' '));
+    assert.equal(typeof accept.continued_at, 'string');
+    // The Guard Fix's iteration reviewed as usual, by Claude and the gate.
+    const events = (await readFile(join(env.state, 'jobs', 'app', 'T-1', 'events.jsonl'), 'utf8')).split('\n').filter((line) => line !== '').map((line) => JSON.parse(line) as Record<string, unknown>);
+    assert.deepEqual(events.filter((event) => event.type === 'review' && event.iteration === 3).map((event) => event.reviewer).sort(), ['claude', 'codex']);
+  } finally {
+    await stop(served);
+  }
+});
+
+test('a workflow job whose clean review reaches Clean: its Guard Fix pins the run (delivery) and reaches ready; a hit never removed stops it after exactly two Guard Fixes', async () => {
+  const { env, repo } = await guardEnv('guard-wf-review', true, WORKFLOW);
+  await putTask(env, repo, 'T-1', 'Change README');
+  await putTask(env, repo, 'T-2', 'Change README again');
+  await script(env, [{ write: HIT, text: 'iteration 1' }, REMOVED, PREPARED(), { write: HIT, text: 'iteration 1' }, { write: { 'b.txt': 'b\n' }, text: 'kept' }, { write: { 'c.txt': 'c\n' }, text: 'kept' }]);
+  await reviewScript(env, Array.from({ length: 5 }, () => CLEAN_REVIEW));
+  const served = await serve(env);
+  try {
+    await call(served, 'start', { workspace: 'app', ticket: 'T-1' });
+    await waitFor(served, 'T-1', 'ready_for_human_review', 2);
+    assert.equal(await guardHeadings(repo), 1);
+    await pinnedForGuard(env);
+
+    await call(served, 'start', { workspace: 'app', ticket: 'T-2' });
+    const stopped = await waitFor(served, 'T-2', 'needs_human', 3);
+    assert.equal(stopped.error.code, 'guard_hit');
+    assert.match(stopped.error.message, /after 2 Guard fixes/);
+    assert.equal(await guardHeadings(repo, 'T-2'), 2);
+    assert.deepEqual([(await jobOf(env, 'T-2')).workflow_superseded, (await checkpointOf(env, 'T-2')).superseded], ['delivery', 'delivery']);
+  } finally {
+    await stop(served);
+  }
+});
+
+test('a recorded workflow claim (the production selector, fix_session resume) whose runner goes on without a cut: the Guard Fix starts a new session, never the one whose scratch the pin released, told the Fix and the report before it; the next turn resumes the new one', async () => {
+  const { env, repo } = await guardEnv('guard-wf-claim', true, { SF_REVIEW: 'on', SF_FIX_SESSION: 'resume' });
+  await putTask(env, repo, 'T-1', 'Change README');
+  await script(env, [{ write: HIT, text: 'iteration 1' }, REMOVED, PREPARED()]);
+  await reviewScript(env, [CLEAN_REVIEW, CLEAN_REVIEW]);
+  const served = await serve(env);
+  try {
+    const started = await runCli(env, ['start', 'app', 'T-1', '--workflow-canary']);
+    assert.equal(started.code, 0, started.stdout + started.stderr);
+    await waitFor(served, 'T-1', 'ready_for_human_review', 2);
+    const job = await jobOf(env);
+    assert.deepEqual([job.engine, job.fix_session], ['workflow', 'resume']);
+    await pinnedForGuard(env);
+    const [first, guard, text, ...more] = await fakeLog(env);
+    const resumed = (run: { argv: string[] }): string | undefined => run.argv.find((arg) => arg.startsWith('--resume='))?.slice('--resume='.length) ?? (run.argv.includes('--resume') ? run.argv[run.argv.indexOf('--resume') + 1] : undefined);
+    assert.equal(more.length, 0);
+    assert.equal(resumed(guard!), undefined, guard!.argv.join(' '));
+    assert.notEqual(guard!.sessionId, first!.sessionId);
+    assert.match(guard!.prompt, /\.software-factory\/T-1\.md Fix 1\n[\s\S]*<previous_report iteration="1">\niteration 1\n/);
+    assert.equal(resumed(text!), guard!.sessionId);
+  } finally {
+    await stop(served);
+  }
+});
+
+test('a workflow MR Retry that reruns Clean over a hit in the worktree: its Guard Fix pins the run (delivery), and the classic run reaches ready', async () => {
+  const { env, repo } = await guardEnv('guard-wf-retry', true, WORKFLOW, { test_command: 'exit 127' });
+  await putTask(env, repo, 'T-1', 'Change README');
+  await script(env, [{ write: { 'README.md': 'hello reader\n' }, text: 'iteration 1' }, REMOVED, PREPARED()]);
+  await reviewScript(env, [CLEAN_REVIEW, CLEAN_REVIEW]);
+  const served = await serve(env);
+  try {
+    await call(served, 'start', { workspace: 'app', ticket: 'T-1' });
+    assert.equal((await waitFor(served, 'T-1', 'needs_human', 1)).error.code, 'tests_unavailable');
+    assert.equal((await jobOf(env)).workflow_superseded, undefined);
+    // A hit in the worktree after Clean's scan passed, and a test command that runs now.
+    await mkdir(join(env.state, 'worktrees', 'app', 'T-1', 'src'), { recursive: true });
+    await writeFile(join(env.state, 'worktrees', 'app', 'T-1', 'src', 'a.txt'), HIT['src/a.txt']);
+    await writeApp(env, repo, true, { test_command: 'echo all tests passed' });
+    const retried = await runCli(env, ['retry', 'app', 'T-1']);
+    assert.equal(retried.code, 0, retried.stdout + retried.stderr);
+    await waitFor(served, 'T-1', 'ready_for_human_review', 2);
+    assert.equal(await guardHeadings(repo), 1);
+    await pinnedForGuard(env);
+  } finally {
+    await stop(served);
+  }
+});
+
+test('a workflow review picked up after sf serve restarted reaches Clean: its Guard Fix pins the run (delivery), and the classic run reaches ready', async () => {
+  const { env, repo } = await guardEnv('guard-wf-pickup', true, WORKFLOW);
+  await putTask(env, repo, 'T-1', 'Change README');
+  await script(env, [{ write: HIT, text: 'iteration 1' }, REMOVED, PREPARED()]);
+  await reviewScript(env, [{ ...CLEAN_REVIEW, startFile: 'review-started', waitFile: 'never-made' }, CLEAN_REVIEW, CLEAN_REVIEW]);
+  const served = await serve(env);
+  try {
+    await call(served, 'start', { workspace: 'app', ticket: 'T-1' });
+    await until(join(env.home, 'review-started'), 'the first review to start');
+  } catch (error) {
+    await stop(served);
+    throw error;
+  }
+  await crash(env, served);
+  const restarted = await serve(env);
+  try {
+    await waitFor(restarted, 'T-1', 'ready_for_human_review', 2);
+    assert.equal(await guardHeadings(repo), 1);
+    await pinnedForGuard(env);
+  } finally {
+    await stop(restarted);
+  }
+});
+
+test('a workflow MR preparation already started, its runner gone during the tests: the replay goes on from its saved stage, with no second scan, no Guard Fix and no pin', async () => {
+  const { env, repo } = await guardEnv('guard-wf-replay', true, WORKFLOW);
+  const started = join(temp, 'guard-wf-replay-tests-started');
+  await writeApp(env, repo, true, { test_command: `if [ -e '${started}' ]; then echo all tests passed; else touch '${started}'; sleep 30; fi` });
+  await putTask(env, repo, 'T-1', 'Change README');
+  await script(env, [{ write: { 'README.md': 'hello zebra\n' }, text: 'iteration 1' }, PREPARED()]);
+  await reviewScript(env, [CLEAN_REVIEW]);
+  const served = await serve(env);
+  try {
+    await call(served, 'start', { workspace: 'app', ticket: 'T-1' });
+    await until(started, 'the tests to start');
+  } catch (error) {
+    await stop(served);
+    throw error;
+  }
+  await crash(env, served);
+  // A term of the change, private after the preparation's scan: a second scan would hit it; the replay scans nothing.
+  await writeFile(join(env.config, 'guard-terms.txt'), 'zebra\n');
+  const restarted = await serve(env);
+  try {
+    await waitFor(restarted, 'T-1', 'ready_for_human_review', 1);
+    assert.equal(await guardHeadings(repo), 0);
+    assert.deepEqual([(await jobOf(env)).workflow_superseded, (await checkpointOf(env)).superseded], [undefined, undefined]);
+  } finally {
+    await stop(restarted);
+  }
+});
+
+test('a workflow sf retry no edge takes (at a guard stop) whose new scan selects a Guard Fix: the command fallback\'s pending pin yields to the delivery pin, and the classic run reaches ready', async () => {
+  const { env, repo } = await guardEnv('guard-wf-fallback', true, WORKFLOW);
+  await putTask(env, repo, 'T-1', 'Change README');
+  await writeFile(join(env.config, 'guard-terms.txt'), 're:(unclosed\n');
+  await script(env, [{ write: HIT, text: 'iteration 1' }, REMOVED, PREPARED()]);
+  await reviewScript(env, [CLEAN_REVIEW, CLEAN_REVIEW]);
+  const served = await serve(env);
+  try {
+    await call(served, 'start', { workspace: 'app', ticket: 'T-1' });
+    assert.equal((await waitFor(served, 'T-1', 'needs_human', 1)).error.code, 'guard_terms_invalid');
+    await writeFile(join(env.config, 'guard-terms.txt'), 'zebra\n');
+    const retried = await runCli(env, ['retry', 'app', 'T-1']);
+    assert.equal(retried.code, 0, retried.stdout + retried.stderr);
+    await waitFor(served, 'T-1', 'ready_for_human_review', 2);
+    assert.equal(await guardHeadings(repo), 1);
+    await pinnedForGuard(env);
+  } finally {
+    await stop(served);
+  }
+});
+
+test('a workflow guard stop (an invalid guard list) is no pin: its code and message survive sf serve\'s pickup, and once the list is right sf retry and sf say each reach ready', async () => {
+  const { env, repo } = await guardEnv('guard-wf-stop', true, WORKFLOW);
+  await putTask(env, repo, 'T-1', 'Change README');
+  await putTask(env, repo, 'T-2', 'Change README again');
+  await writeFile(join(env.config, 'guard-terms.txt'), 're:(unclosed\n');
+  await script(env, [{ write: { 'a.txt': '1\n' }, text: 'iteration 1' }, { write: { 'b.txt': '1\n' }, text: 'iteration 1' }, PREPARED(), { write: { 'b.txt': '2\n' }, text: 'told' }, PREPARED('T-2')]);
+  await reviewScript(env, [CLEAN_REVIEW, CLEAN_REVIEW, CLEAN_REVIEW]);
+  const stops: Record<string, unknown> = {};
+  const served = await serve(env);
+  try {
+    for (const ticket of ['T-1', 'T-2']) {
+      await call(served, 'start', { workspace: 'app', ticket });
+      stops[ticket] = (await waitFor(served, ticket, 'needs_human', 1)).error;
+      assert.equal((stops[ticket] as { code: string }).code, 'guard_terms_invalid');
+      assert.deepEqual([(await jobOf(env, ticket)).workflow_superseded, (await checkpointOf(env, ticket)).superseded], [undefined, undefined]);
+    }
+  } finally {
+    await stop(served);
+  }
+  const restarted = await serve(env);
+  try {
+    for (const ticket of ['T-1', 'T-2']) {
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      const held = await call(restarted, 'check', { workspace: 'app', ticket });
+      assert.deepEqual([held.state, held.error], ['needs_human', stops[ticket]]);
+    }
+    await writeFile(join(env.config, 'guard-terms.txt'), 'zebra\n');
+    const retried = await runCli(env, ['retry', 'app', 'T-1']);
+    assert.equal(retried.code, 0, retried.stdout + retried.stderr);
+    await waitFor(restarted, 'T-1', 'ready_for_human_review', 1);
+    const said = await runCli(env, ['say', 'app', 'T-2', 'Go on.']);
+    assert.equal(said.code, 0, said.stdout + said.stderr);
+    await waitFor(restarted, 'T-2', 'ready_for_human_review', 2);
+    assert.deepEqual([await guardHeadings(repo), await guardHeadings(repo, 'T-2')], [0, 0]);
+  } finally {
+    await stop(restarted);
   }
 });
 

@@ -181,13 +181,14 @@ On 2026-12-12, the user approved the Part 3 and Parts 4–5 splits and their rec
 
 - Typical cost is median measured usage by workspace, provider and exact frozen story-point size.
 - Calibration uses at least five measured runs per cohort in an inclusive rolling 90-day landing window, visible in Goals and `sf budget` (coordinator default).
-- Opted-in jobs freeze thresholds at claim, warn at 2× and block new dispatch at 3×, or sooner at a lower absolute cap.
+- Opted-in jobs freeze thresholds at claim, warn at 2× and block new dispatch at 3× (Claude only, see Budget fuse), or sooner at a lower absolute cap.
 - Sparse cohorts and failed or missing calibration fall back to absolute caps and allow the claim, with one Stream warning for failed or missing calibration (coordinator default).
 - At 2×, Stream warns once per run with a best-effort notice under workspace settings (coordinator default).
 
 ### Budget fuse (Part 3 budget fuse)
 
 - Opted-in jobs freeze thresholds at claim, warn at 2× and block new dispatch at 3×, or sooner at a lower absolute cap (coordinator default, 2026-12-15).
+- Calibrated Codex usage warns at 2× and never stops a job; Claude keeps the 3× stop; snapshots frozen before keep their thresholds (user, 2026-12-22, SF-485).
 - Per provider, the absolute cap wins a tie with the calibrated stop (coordinator default, 2026-12-15).
 - Sparse or unusable cohorts and unpointed claims fall back to absolute caps silently (coordinator default, 2026-12-15).
 - Failed or absent calibration permits the claim under absolute caps, with one Stream note (coordinator default, 2026-12-15).

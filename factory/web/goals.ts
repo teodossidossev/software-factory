@@ -456,7 +456,7 @@ function glMeasures(data: GoalsPayload, shown: readonly GoalsOverviewWeek[]): [H
     const format = (row: BudgetCalibrationRow, value: number | null): string => (value === null ? 'none' : row.unit === 'usd' ? stMoney(value) : `${stTokens(value)} tokens`);
     const provider = (row: BudgetCalibrationRow): string => (row.provider === 'claude' ? 'Claude' : 'Codex');
     if (usable.length > 0) {
-      measured.push(glItem('Budget calibration', `${usable.map((row) => `${row.points} pt ${provider(row)}: median ${format(row, row.median)}, warning ${format(row, row.proposed_warning)}, stop ${format(row, row.proposed_stop)} (${row.measured} of ${row.observed} runs measured)`).join('; ')}.`));
+      measured.push(glItem('Budget calibration', `${usable.map((row) => `${row.points} pt ${provider(row)}: median ${format(row, row.median)}, warning ${format(row, row.proposed_warning)}, ${row.provider === 'codex' ? 'warning only' : `stop ${format(row, row.proposed_stop)}`} (${row.measured} of ${row.observed} runs measured)`).join('; ')}.`));
     } else {
       const most = [...report.rows].sort((a, b) => b.measured - a.measured)[0];
       const zero = report.rows.filter((row) => row.reason === 'unusable_median').length;
@@ -621,7 +621,7 @@ function glBudget(data: GoalsPayload): HTMLElement {
     section.append(el('p', 'muted fs13', `Loading the budget calibration of ${gl.workspace}…`));
     return section;
   }
-  section.append(el('p', 'muted fs13', `Landing window (UTC): ${report.window_start} to ${report.window_end}. Minimum measured runs: ${report.minimum_samples}. Typical cost is the median of the measured runs of the same story-point size and provider (Claude in the SDK's API-equivalent USD, Codex in input plus output tokens); the proposed warning is 2× the median and the stop 3×. Proposed only: nothing is enforced.`));
+  section.append(el('p', 'muted fs13', `Landing window (UTC): ${report.window_start} to ${report.window_end}. Minimum measured runs: ${report.minimum_samples}. Typical cost is the median of the measured runs of the same story-point size and provider (Claude in the SDK's API-equivalent USD, Codex in input plus output tokens). Codex usage only warns, at 2× the median; Claude cost warns at 2× and stops at 3×.`));
   const observed = report.rows.filter((row) => row.observed > 0);
   section.append(observed.length === 0
     ? el('p', 'muted fs13', `No run of ${report.workspace} with story points landed in this window: give its Tasks points (points: in the Task file) and land them to fill this table.`)

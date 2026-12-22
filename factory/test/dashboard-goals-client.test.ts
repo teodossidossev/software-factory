@@ -94,7 +94,8 @@ function payload(extra: Record<string, unknown> = {}) {
 }
 
 // A workspace's budget calibration: every cohort empty but the 3-point one (Claude with thresholds,
-// Codex with a zero median); usable false leaves Claude's short of samples too.
+// Codex with a zero median), the 5-point Claude one (two runs) and the 8-point Codex one (a warning
+// and no stop); usable false leaves Claude's short of samples and the 8-point one empty too.
 function calibration(workspace: string, coverage: Record<string, unknown> = {}, usable = true) {
   const rows = [1, 2, 3, 5, 8, 13].flatMap((points) => (['claude', 'codex'] as const).map((provider) => ({
     points, provider, unit: provider === 'claude' ? 'usd' : 'tokens', observed: 0, measured: 0, partial: 0, without_usable_measurements: 0,
@@ -105,6 +106,9 @@ function calibration(workspace: string, coverage: Record<string, unknown> = {}, 
     : { ...rows[4]!, observed: 4, measured: 4, measured_share: 1 };
   rows[5] = { ...rows[5]!, observed: 6, measured: 5, without_usable_measurements: 1, measured_share: 5 / 6, median: 0, reason: 'unusable_median' };
   rows[6] = { ...rows[6]!, observed: 2, measured: 2, measured_share: 1 };
+  if (usable) {
+    rows[9] = { ...rows[9]!, observed: 5, measured: 5, measured_share: 1, median: 1_250_000, proposed_warning: 2_500_000, reason: null };
+  }
   return {
     workspace, window_start: '2026-08-14T12:05:00.000Z', window_end: '2026-11-12T12:05:00.000Z', minimum_samples: 5, rows,
     coverage: { unpointed_runs: 2, undated_landings: 1, truncated: 0, unreadable: 0, events_skipped: 0, scan_incomplete: false, ...coverage },
@@ -401,7 +405,7 @@ test('goals client: not measured yet with what is missing and how to get it: no 
     await page.flush();
   };
   await pickApp(usable, measuredPayload({}, { workspace: 'app', budget_calibration: calibration('app') }));
-  assert.ok(listOf(usable, 'Measured over these weeks')!.includes('Budget calibration. 3 pt Claude: median $1.13, warning $2.25, stop $3.38 (5 of 6 runs measured).'));
+  assert.ok(listOf(usable, 'Measured over these weeks')!.includes('Budget calibration. 3 pt Claude: median $1.13, warning $2.25, stop $3.38 (5 of 6 runs measured); 8 pt Codex: median 1.3M tokens, warning 2.5M tokens, warning only (5 of 5 runs measured).'));
   // Sparse: no cohort with enough measured runs.
   const sparse = await openGoals(measuredPayload());
   await pickApp(sparse, measuredPayload({}, { workspace: 'app', budget_calibration: calibration('app', {}, false) }));
@@ -579,7 +583,11 @@ test('goals client: the budget calibration: the prompt for every workspace; the 
     ['3', 'Claude', 'USD', '6', '5', String(5 / 6), '1', '0', '1.125', '2.25', '3.375', ''],
     ['3', 'Codex', 'tokens', '6', '5', String(5 / 6), '0', '1', '0', '', '', 'Unusable median'],
     ['5', 'Claude', 'USD', '2', '2', '1', '0', '0', '', '', '', 'Insufficient samples'],
+    // A usable Codex cohort warns and has no stop: its cell is empty.
+    ['8', 'Codex', 'tokens', '5', '5', '1', '0', '0', '1250000', '2500000', '', ''],
   ]);
+  assert.match(section.textContent, /\. Codex usage only warns, at 2× the median; Claude cost warns at 2× and stops at 3×\./);
+  assert.doesNotMatch(section.textContent, /nothing is enforced/);
   assert.match(section.textContent, /2 runs without points · 1 merged run without a landing time · 0 older jobs left out \(scan limit\) · 0 files could not be read · 0 event logs too large to read/);
   assert.match(section.textContent, /Scan complete\./);
   assert.doesNotMatch(section.textContent, /web/);

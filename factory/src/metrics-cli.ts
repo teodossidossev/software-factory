@@ -29,13 +29,15 @@ export const BUDGET_COLUMNS = ['Points', 'Provider', 'Unit', 'Observed', 'Measur
 // A value as the text shows it: a number in full, a null as —.
 const cell = (value: number | string | null): string => (value === null ? '—' : String(value));
 
-// The calibration as text: the workspace, the window, the sample minimum, the table and the coverage.
+// The calibration as text: the workspace, the window, the sample minimum, what the
+// thresholds do, the table and the coverage.
 export function budgetLines(report: BudgetCalibration): string[] {
   const { coverage } = report;
   return [
     `Workspace: ${report.workspace}`,
     `Landing window (UTC): ${report.window_start} to ${report.window_end}`,
     `Minimum measured runs: ${report.minimum_samples}`,
+    'Codex usage only warns, at 2× the median; Claude cost warns at 2× and stops at 3×.',
     '',
     BUDGET_COLUMNS.join(' | '),
     ...report.rows.map((row) => [

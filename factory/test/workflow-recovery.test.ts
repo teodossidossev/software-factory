@@ -21,8 +21,11 @@ import { recoverWorkflow, type RecoveryOptions, type RecoveryOutcome } from '../
 import { readVerifiedSnapshot, workflowSnapshotDigest, type WorkflowSnapshotV1, writeWorkflowSnapshot } from '../src/workflow-snapshot.js';
 import { budgetEventId, type BudgetWarning, type FrozenBudgetFuse } from '../src/workflow-budget.js';
 import { BudgetRefusal } from '../src/workflow-checkpoint-budget.js';
+import { publishBudgetWarning, replayBudgetNotes } from '../src/execution/workflow-budget.js';
+import type { WorkflowPorts } from '../src/execution/workflow-dispatch-recovery.js';
 import { admitStockLaunch, stockLaunch } from '../src/execution/workflow-stock-launch.js';
-import type { Job, JobStore } from '../src/jobs.js';
+import { lineEntries, streamContext } from '../src/job-stream.js';
+import { type Job, JobStore } from '../src/jobs.js';
 
 const root = await mkdtemp(join(tmpdir(), 'sf-recovery-'));
 after(() => rm(root, { recursive: true, force: true }));
@@ -699,9 +702,10 @@ const FUSED_JOB = { ...JOB, engine: 'workflow' as const, iteration: 2 };
 
 // An opted-in job's snapshot bytes: the workflow's limits with calibrated_budget on, and the fuse
 // unless null; held by this process as its runner. warnings: what the store's publication hook got.
-async function fusedJob(workflow: EffectiveWorkflow, fuse: FrozenBudgetFuse | null = FUSE): Promise<{ store: WorkflowCheckpointStore; dir: string; warnings: BudgetWarning[] }> {
+// log: the job store whose folder of the job is used and whose event log gets each warning.
+async function fusedJob(workflow: EffectiveWorkflow, fuse: FrozenBudgetFuse | null = FUSE, log?: JobStore): Promise<{ store: WorkflowCheckpointStore; dir: string; warnings: BudgetWarning[] }> {
   jobs += 1;
-  const dir = join(root, `job-${jobs}`);
+  const dir = log?.dir(FUSED_JOB.workspace, FUSED_JOB.ticket) ?? join(root, `job-${jobs}`);
   const opted = { ...workflow, limits: { ...workflow.limits, calibrated_budget: true } };
   const payload: WorkflowSnapshotV1 = { schema_version: 1, template_id: opted.id, workflow: opted, required_check_ids: [], floor_gaps: [], command_fingerprints: {}, ...(fuse === null ? {} : { budget_fuse: fuse }) };
   await writeWorkflowSnapshot(dir, Buffer.from(`${JSON.stringify({ digest: workflowSnapshotDigest(payload), payload }, null, 2)}\n`));
@@ -709,7 +713,10 @@ async function fusedJob(workflow: EffectiveWorkflow, fuse: FrozenBudgetFuse | nu
   assert.ok('held' in taken);
   locks.push(taken.held);
   const warnings: BudgetWarning[] = [];
-  const store = new WorkflowCheckpointStore(dir, FUSED_JOB, new Redactor({ cwd: WORKTREE, env: {}, secrets: [] }), async (warning) => void warnings.push(warning));
+  const store = new WorkflowCheckpointStore(dir, FUSED_JOB, new Redactor({ cwd: WORKTREE, env: {}, secrets: [] }), async (warning) => {
+    warnings.push(warning);
+    await (log === undefined ? undefined : publishBudgetWarning(log, FUSED_JOB, warning, { modeOf: async () => 'off' }));
+  });
   if (fuse !== null) {
     await store.initialize({ stepId: workflow.flow.children[0]!.id, attempt: null, iterations: 0, edgeUses: {} }, { facts: {}, results: {}, usage: ZERO, now: NOW, edgeCapSettings: {} });
   }
@@ -731,6 +738,67 @@ test('budget fuse: the first settlement that reaches the calibrated 2× commits 
   // A takeover (a new store of the folder) reads the same frozen caps: the stop at exactly 3×, calibrated.
   const taken = await recover(new WorkflowCheckpointStore(dir, FUSED_JOB, new Redactor({ cwd: WORKTREE, env: {}, secrets: [] })));
   assert.deepEqual([taken.kind, (taken as { decision: { reason: unknown } }).decision.reason], ['cost_stop', calibratedCost(3)]);
+});
+
+// The fuse with a usable Codex cohort of median 100 tokens: warning only as a claim freezes it now,
+// or with the stop an older claim froze.
+const codexFuse = (stop: number | null): FrozenBudgetFuse => ({ ...FUSE, providers: { ...FUSE.providers, codex: { median: 100, warning: 200, stop, reason: null, measured: 5 } } });
+
+// Three Codex steps, c1 to c3, under the given absolute caps; every attempt is expected to report Codex usage.
+function codexFlow(limits: Limits = OPEN): EffectiveWorkflow {
+  const children = ['c1', 'c2', 'c3'].map((id) => ({ id, executor: 'codex', action: 'gate' }));
+  return buildWorkflow('mini', JSON.stringify({ schema_version: 1, id: 'mini', bindings: BINDINGS, limits, flow: { id: 'root', kind: 'sequential', children } })).workflow;
+}
+const CODEX = { usageKeys: () => ['codex' as const] };
+const codexCost = (total: number, cap: number, source: 'absolute' | 'calibrated'): unknown => ({ code: 'cost_cap', usage: 'codex_tokens', provider: 'codex', measured_total: total, effective_cap: cap, source });
+const stopOf = (outcome: RecoveryOutcome): unknown => {
+  assert.equal(outcome.kind, 'cost_stop', JSON.stringify(outcome));
+  return (outcome as { decision: { reason: unknown } }).decision.reason;
+};
+
+test('budget fuse: Codex usage past 3× its median on a warning-only snapshot admits the next step; the Stream shows one warning through later settlements and a pickup', async () => {
+  const log = new JobStore(join(root, 'warning-only'));
+  const { store, dir, warnings } = await fusedJob(codexFlow(), codexFuse(null), log);
+  const stream = async (): Promise<string[]> => {
+    const lines = (await readFile(log.eventsPath('app', 'R-1'), 'utf8')).trim().split('\n');
+    // One line in the log too: the Stream's own deduplication by event ID must not be what hides a second.
+    assert.equal(lines.length, 1);
+    const context = streamContext(log, 'app', 'R-1');
+    const entries = await Promise.all(lines.map((line, index) => lineEntries(line, index, context)));
+    return entries.flat().map((entry) => (entry as { text: string }).text);
+  };
+  const shown = ['Budget warning: Codex reached 2× typical cost (350 tokens of 200)'];
+  const c1 = readyAt(await recover(store, CODEX), 'c1');
+  await store.completeAttempt({ stepId: 'c1', attempt: c1, status: 'pass', findings: [] }, { codex: 350 });
+  assert.deepEqual(await stream(), shown);
+  const c2 = readyAt(await recover(store, CODEX), 'c2');
+  const later = await store.completeAttempt({ stepId: 'c2', attempt: c2, status: 'pass', findings: [] }, { codex: 400 });
+  assert.deepEqual([later.usage.codex_tokens, later.budget_warning?.amount, warnings.length], [{ total: 750, complete: true }, 350, 1]);
+  assert.deepEqual(await stream(), shown);
+  // A pickup (a new store of the folder, the notes replayed): the next step still, no second warning.
+  const ports = { store: { jobs: log }, settings: { config: { stateDir: root } } } as unknown as WorkflowPorts;
+  await replayBudgetNotes(ports, { ...FUSED_JOB, worktree: null } as unknown as Job);
+  readyAt(await recover(new WorkflowCheckpointStore(dir, FUSED_JOB, new Redactor({ cwd: WORKTREE, env: {}, secrets: [] })), CODEX), 'c3');
+  assert.deepEqual(await stream(), shown);
+});
+
+test('budget fuse: an absolute Codex cap stops at its value and on incomplete usage below it; without a cap incomplete Codex usage is recorded and the next step admitted; an older snapshot\'s Codex stop holds', async () => {
+  const settled = async (limits: Limits, stop: number | null, usage: { codex?: number }): Promise<RecoveryOutcome> => {
+    const { store } = await fusedJob(codexFlow(limits), codexFuse(stop));
+    const c1 = readyAt(await recover(store, CODEX), 'c1');
+    await store.completeAttempt({ stepId: 'c1', attempt: c1, status: 'pass', findings: [] }, usage);
+    return recover(store, CODEX);
+  };
+  const capped = { ...OPEN, codex_tokens: 1000 };
+  readyAt(await settled(capped, null, { codex: 999 }), 'c2');
+  assert.deepEqual(stopOf(await settled(capped, null, { codex: 1000 })), codexCost(1000, 1000, 'absolute'));
+  assert.deepEqual(stopOf(await settled(capped, null, {})), { code: 'usage_incomplete', usage: 'codex_tokens' });
+  const open = await settled(OPEN, null, {});
+  readyAt(open, 'c2');
+  assert.deepEqual(checkpointOf(open).usage.codex_tokens, { total: 0, complete: false });
+  readyAt(await settled(OPEN, 300, { codex: 299 }), 'c2');
+  assert.deepEqual(stopOf(await settled(OPEN, 300, { codex: 300 })), codexCost(300, 300, 'calibrated'));
+  assert.deepEqual(stopOf(await settled(OPEN, 300, {})), { code: 'usage_incomplete', usage: 'codex_tokens' });
 });
 
 test('budget fuse: the final admission refuses a new attempt past the cap under the checkpoint\'s ownership, nothing written; an interrupted attempt is settled once, then its retry stops', async () => {
@@ -797,10 +865,16 @@ test('budget fuse: the snapshot\'s fuse is digested and verified after the raw d
   const unavailable = { ...FUSE, coverage: null, providers: { claude: { median: null, warning: null, stop: null, reason: 'missing_points', measured: 0 }, codex: { median: null, warning: null, stop: null, reason: 'missing_points', measured: 0 } } };
   await write(missing.dir, opted, unavailable);
   assert.deepEqual((await readVerifiedSnapshot(missing.dir, 'workflow'))!.payload.budget_fuse, unavailable);
+  // A usable Codex entry: warning only, or with an older claim's 3× stop, read back as frozen.
+  for (const stop of [null, 300]) {
+    await write(missing.dir, opted, codexFuse(stop));
+    assert.deepEqual((await readVerifiedSnapshot(missing.dir, 'workflow'))!.payload.budget_fuse, codexFuse(stop));
+  }
   for (const [workflow, fuse] of [
+    [opted, codexFuse(250)], [opted, codexFuse(0)],
     [opted, { ...unavailable, coverage: COVERAGE }], [opted, { ...FUSE, providers: { ...FUSE.providers, claude: { ...FUSE.providers.claude, stop: null } } }],
     [opted, { ...FUSE, providers: { ...FUSE.providers, codex: { ...FUSE.providers.codex, measured: -1 } } }], [opted, { ...FUSE, window_start: 'yesterday' }], [flow(), FUSE],
-    // Against the calibration's invariants: too few runs, thresholds not 2× and 3× the median, a sparse cohort with enough runs or a median, an unusable one with a nonzero median.
+    // Against the calibration's invariants: too few runs, thresholds not 2× and 3× the median (above: a Codex stop neither null nor 3×, a Claude stop of null), a sparse cohort with enough runs or a median, an unusable one with a nonzero median.
     [opted, { ...FUSE, providers: { ...FUSE.providers, claude: { median: 1, warning: 0, stop: 100, reason: null, measured: 0 } } }],
     [opted, { ...FUSE, providers: { ...FUSE.providers, claude: { median: 1, warning: 2, stop: 3, reason: null, measured: 4 } } }],
     [opted, { ...FUSE, providers: { ...FUSE.providers, claude: { median: 1, warning: 2.5, stop: 3, reason: null, measured: 5 } } }],

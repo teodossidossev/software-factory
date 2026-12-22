@@ -66,7 +66,7 @@ test('calibrateBudgets: no runs gives twelve empty rows in point order, Claude U
   assert.deepEqual(report.coverage, { unpointed_runs: 0, undated_landings: 0, truncated: 0, unreadable: 0, events_skipped: 0, scan_incomplete: false });
 });
 
-test('calibrateBudgets: four measured runs are too few; five give the odd median, six the even one (the middle pair averaged); warning 2×, stop 3×; fractional tokens kept', () => {
+test('calibrateBudgets: four measured runs are too few; five give the odd median, six the even one (the middle pair averaged); warning 2×, stop 3× for Claude alone; fractional tokens kept', () => {
   const four = [1, 2, 3, 4].map((usd) => measured(usd, usd * 10, { points: 1 }));
   const five = [5, 1, 3, 2, 4].map((usd, index) => measured(usd, [10.5, 20.25, 30.125, 40, 50][index]!, { points: 2 }));
   const six = [1, 2, 3, 4, 5, 6.5].map((usd, index) => measured(usd, [1.5, 2, 3.25, 4.5, 5, 6][index]!, { points: 3 }));
@@ -74,13 +74,13 @@ test('calibrateBudgets: four measured runs are too few; five give the odd median
   assert.deepEqual(figures(rowOf(report, 1, 'claude')), [4, 4, 0, 0, 1, null, null, null, 'insufficient_samples']);
   assert.deepEqual(figures(rowOf(report, 1, 'codex')), [4, 4, 0, 0, 1, null, null, null, 'insufficient_samples']);
   assert.deepEqual(figures(rowOf(report, 2, 'claude')), [5, 5, 0, 0, 1, 3, 6, 9, null]);
-  assert.deepEqual(figures(rowOf(report, 2, 'codex')), [5, 5, 0, 0, 1, 30.125, 60.25, 90.375, null]);
+  assert.deepEqual(figures(rowOf(report, 2, 'codex')), [5, 5, 0, 0, 1, 30.125, 60.25, null, null]);
   assert.deepEqual(figures(rowOf(report, 3, 'claude')), [6, 6, 0, 0, 1, 3.5, 7, 10.5, null]);
-  assert.deepEqual(figures(rowOf(report, 3, 'codex')), [6, 6, 0, 0, 1, (3.25 + 4.5) / 2, 7.75, 11.625, null]);
+  assert.deepEqual(figures(rowOf(report, 3, 'codex')), [6, 6, 0, 0, 1, (3.25 + 4.5) / 2, 7.75, null, null]);
   // A run's total sums its attempts: two Claude attempts and the input plus output of the gate.
   const summed = [0, 1, 2, 3, 4].map(() => run({ points: 5, attempts: [claude(0.25), claude(0.5), codex(100, 20, ago(2 * DAY), 60)] }));
   assert.deepEqual(figures(rowOf(calibrate(summed), 5, 'claude')).slice(5), [0.75, 1.5, 2.25, null]);
-  assert.deepEqual(figures(rowOf(calibrate(summed), 5, 'codex')).slice(5), [120, 240, 360, null]);
+  assert.deepEqual(figures(rowOf(calibrate(summed), 5, 'codex')).slice(5), [120, 240, null, null]);
 });
 
 test('calibrateBudgets: a supported zero median stays visible without thresholds (unusable_median); a zero USD counts only beside its own known tokens', () => {
@@ -182,7 +182,7 @@ test('calibrateBudgets: measured, partial and without usable measurements per pr
   // The measured ones: the post-landing run, the Task check run, the run with the landing-time
   // attempts and the two runs measured for one provider (each 1 USD or 15 tokens).
   assert.deepEqual(figures(rowOf(report, 3, 'claude')).slice(5), [1, 2, 3, null]);
-  assert.deepEqual(figures(rowOf(report, 3, 'codex')).slice(5), [15, 30, 45, null]);
+  assert.deepEqual(figures(rowOf(report, 3, 'codex')).slice(5), [15, 30, null, null]);
 });
 
 test('calibrateBudgets: undated landings count per run whatever the window or points; unpointed runs in the window count apart; any scan omission marks the scan incomplete and the thresholds stay', () => {
@@ -306,7 +306,7 @@ test('Goals: the calibration of the chosen workspace from its records: classic c
   // Claude: $1 each, and M-2's two reviews and its zero last review: 1, 1, 1, 1, 2.
   assert.deepEqual(figures(rowOf(report, 3, 'claude')), [5, 5, 0, 0, 1, 1, 2, 3, null]);
   // Codex: one attempt of 120 tokens each (M-1's classic copy not counted twice).
-  assert.deepEqual(figures(rowOf(report, 3, 'codex')), [5, 5, 0, 0, 1, 120, 240, 360, null]);
+  assert.deepEqual(figures(rowOf(report, 3, 'codex')), [5, 5, 0, 0, 1, 120, 240, null, null]);
   // 5 points: P-1 partial for Claude; P-2 partial for Codex; P-3 partial for Claude, Codex unused;
   // P-4 measured for both (110 Codex tokens, the classic copy left out).
   assert.deepEqual(figures(rowOf(report, 5, 'claude')).slice(0, 5), [4, 2, 2, 0, 0.5]);
@@ -316,7 +316,7 @@ test('Goals: the calibration of the chosen workspace from its records: classic c
   const p4Dir = (await jobs.listAll()).find((dir) => dir.name === 'P-4') as Parameters<typeof goals.records.job>[0];
   const p4Facts = await goals.records.job(p4Dir);
   const copies = [0, 1, 2, 3, 4].map((index) => ({ ...p4Facts, ticket: `P-4-${index}` }));
-  assert.deepEqual(figures(rowOf(calibrateBudgets('app', copies, NOW, NOTES), 5, 'codex')).slice(5), [110, 220, 330, null]);
+  assert.deepEqual(figures(rowOf(calibrateBudgets('app', copies, NOW, NOTES), 5, 'codex')).slice(5), [110, 220, null, null]);
   // The unreadable Task check record is never read for the calibration, but the page's Goals notes count it.
   assert.equal(app.notes.unreadable, 1);
   assert.equal((await goals.compute({ workspace: null })).budget_calibration, null);
@@ -372,6 +372,7 @@ test('sf budget: in the help; a missing or extra workspace and an unknown option
   const help = await runCli(env, ['help']);
   assert.equal(help.code, 0);
   assert.match(help.stdout, /\n {2}sf metrics [^\n]*\n {2}sf budget <workspace> \[--json\] {2,}\S/);
+  assert.match(help.stdout, /\n {2}sf budget [^\n]*Claude cost warns at 2× and stops at 3×, Codex usage only warns, at 2×/);
   for (const args of [['budget'], ['budget', 'app', 'web'], ['budget', 'app', '--bogus'], ['budget', '--json']]) {
     const result = await runCli(env, args);
     assert.equal(result.code, 2, args.join(' '));
@@ -387,10 +388,11 @@ test('sf budget: in the help; a missing or extra workspace and an unknown option
   assert.equal(lines[0], 'Workspace: app');
   assert.match(lines[1]!, /^Landing window \(UTC\): \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z to \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/);
   assert.equal(lines[2], 'Minimum measured runs: 5');
-  assert.equal(lines[4], 'Points | Provider | Unit | Observed | Measured | Measured share | Partial | Without usable measurements | Median | Warning | Stop | Reason');
-  assert.deepEqual(lines.slice(5, 7), ['1 | claude | usd | 0 | 0 | — | 0 | 0 | — | — | — | insufficient_samples', '1 | codex | tokens | 0 | 0 | — | 0 | 0 | — | — | — | insufficient_samples']);
-  assert.equal(lines.slice(5, 17).length, 12);
-  assert.deepEqual(lines.slice(18), ['Coverage:', 'Unpointed runs: 0', 'Undated landings: 0', 'Truncated: 0', 'Unreadable: 0', 'Events skipped: 0', 'Scan incomplete: no']);
+  assert.deepEqual(lines.slice(3, 5), ['Codex usage only warns, at 2× the median; Claude cost warns at 2× and stops at 3×.', '']);
+  assert.equal(lines[5], 'Points | Provider | Unit | Observed | Measured | Measured share | Partial | Without usable measurements | Median | Warning | Stop | Reason');
+  assert.deepEqual(lines.slice(6, 8), ['1 | claude | usd | 0 | 0 | — | 0 | 0 | — | — | — | insufficient_samples', '1 | codex | tokens | 0 | 0 | — | 0 | 0 | — | — | — | insufficient_samples']);
+  assert.equal(lines.slice(6, 18).length, 12);
+  assert.deepEqual(lines.slice(19), ['Coverage:', 'Unpointed runs: 0', 'Undated landings: 0', 'Truncated: 0', 'Unreadable: 0', 'Events skipped: 0', 'Scan incomplete: no']);
 
   const json = await runCli(env, ['budget', 'app', '--json']);
   assert.equal(json.code, 0, json.stderr);
@@ -399,7 +401,7 @@ test('sf budget: in the help; a missing or extra workspace and an unknown option
   assert.deepEqual([report.workspace, report.rows.length, report.rows.every((row) => row.observed === 0 && row.reason === 'insufficient_samples')], ['app', 12, true]);
 });
 
-test('sf budget: the text table with plain numbers, fractions kept, nulls as — and the reason codes; JSON agrees with the Goals page for the same records', async () => {
+test('sf budget: the text table with plain numbers, fractions kept, nulls as — and the reason codes; usable cohorts of both providers warn, Claude\'s alone stops; JSON agrees with the Goals page for the same records', async () => {
   const env = await newEnv('budget-cli-rows');
   const jobs = new JobStore(env.state);
   const now = Date.now();
@@ -411,6 +413,13 @@ test('sf budget: the text table with plain numbers, fractions kept, nulls as —
     await land(jobs, 'app', name, before(DAY));
   }
   await gate(jobs, 'app', 'C-0', before(5 * DAY), { input: 10.5, cached_input: 0, output: 2 });
+  // Five 3-point runs measured for both providers: $1 to $5, and 110 to 510 tokens (input plus output).
+  for (const n of [1, 2, 3, 4, 5]) {
+    const name = `D-${n}`;
+    await makeJob(jobs, 'app', name, job('app', name, { points: 3, created_at: before(6 * DAY) }), [n]);
+    await gate(jobs, 'app', name, before(5 * DAY), { input: n * 100, cached_input: 0, output: 10 });
+    await land(jobs, 'app', name, before(DAY));
+  }
   // An unpointed run.
   await makeJob(jobs, 'app', 'N-1', job('app', 'N-1', { created_at: before(6 * DAY) }), [1]);
   await land(jobs, 'app', 'N-1', before(DAY));
@@ -418,7 +427,9 @@ test('sf budget: the text table with plain numbers, fractions kept, nulls as —
   const text = await runCli(env, ['budget', 'app']);
   assert.equal(text.code, 0, text.stderr);
   const lines = text.stdout.trimEnd().split('\n');
-  assert.deepEqual(lines.slice(7, 9), ['2 | claude | usd | 5 | 5 | 1 | 0 | 0 | 2 | 4 | 6 | —', '2 | codex | tokens | 5 | 1 | 0.2 | 0 | 4 | — | — | — | insufficient_samples']);
+  assert.equal(lines[3], 'Codex usage only warns, at 2× the median; Claude cost warns at 2× and stops at 3×.');
+  assert.deepEqual(lines.slice(10, 12), ['3 | claude | usd | 5 | 5 | 1 | 0 | 0 | 3 | 6 | 9 | —', '3 | codex | tokens | 5 | 5 | 1 | 0 | 0 | 310 | 620 | — | —']);
+  assert.deepEqual(lines.slice(8, 10), ['2 | claude | usd | 5 | 5 | 1 | 0 | 0 | 2 | 4 | 6 | —', '2 | codex | tokens | 5 | 1 | 0.2 | 0 | 4 | — | — | — | insufficient_samples']);
   assert.ok(lines.includes('Unpointed runs: 1'));
 
   const json = await runCli(env, ['budget', 'app', '--json']);
@@ -426,6 +437,7 @@ test('sf budget: the text table with plain numbers, fractions kept, nulls as —
   const page = (await new Goals(env.state, jobs, { now: () => new Date(Date.parse(cli.window_end)) }).compute({ workspace: 'app' })).budget_calibration!;
   assert.deepEqual(cli, page);
   assert.equal(rowOf(cli, 2, 'codex').median, null);
+  assert.deepEqual([figures(rowOf(cli, 3, 'claude')).slice(5), figures(rowOf(cli, 3, 'codex')).slice(5)], [[3, 6, 9, null], [310, 620, null, null]]);
 });
 
 // --- The runs' workflow checkpoints (src/budget-calibration-records.ts) and a claim's fuse.
@@ -440,7 +452,7 @@ test('calibrateBudgets with checkpoint supplements: the arbiter\'s attempts thro
     [runs[1]!, { attempts: [attempt('codex', 20)], gaps: none }],
   ]));
   assert.deepEqual(figures(rowOf(supplemented, 3, 'claude')), [5, 5, 0, 0, 1, 1, 2, 3, null]);
-  assert.deepEqual(figures(rowOf(supplemented, 3, 'codex')), [5, 5, 0, 0, 1, 100, 200, 300, null]);
+  assert.deepEqual(figures(rowOf(supplemented, 3, 'codex')), [5, 5, 0, 0, 1, 100, 200, null, null]);
   // An unknown arbiter usage gaps Claude on run 1; an unreadable checkpoint gaps both on run 2.
   const gapped = calibrateBudgets('app', runs, NOW, NOTES, new Map<JobFacts, RunSupplement>([
     [runs[0]!, { attempts: [attempt('claude', null)], gaps: none }],
@@ -519,6 +531,25 @@ function claimBytes(calibrated: boolean): Buffer {
   const payload: WorkflowSnapshotV1 = { schema_version: 1, template_id: 'mini', workflow, required_check_ids: [], floor_gaps: [], command_fingerprints: {} };
   return Buffer.from(`${JSON.stringify({ digest: workflowSnapshotDigest(payload), payload }, null, 2)}\n`);
 }
+
+test('ClaimBudgets: a claim over five measured runs of each provider freezes both medians and 2× warnings, Claude\'s 3× stop and no Codex stop, and its snapshot parses', async () => {
+  const env = await newEnv('budget-claim-both');
+  const jobs = new JobStore(env.state);
+  for (const n of [1, 2, 3, 4, 5]) {
+    const name = `B-${n}`;
+    await makeJob(jobs, 'app', name, job('app', name, { points: 3, created_at: ago(6 * DAY) }), [n]);
+    await gate(jobs, 'app', name, ago(5 * DAY), { input: n * 100, cached_input: 0, output: 10 });
+    await land(jobs, 'app', name, ago(DAY));
+  }
+  const bytes = await new ClaimBudgets(jobs).prepare('workflow', claimBytes(true), 'app', 3, NOW.toISOString());
+  const { workflow, budget_fuse: fuse } = parseSnapshot(bytes, 'workflow').payload;
+  assert.deepEqual(fuse!.providers, {
+    claude: { median: 3, warning: 6, stop: 9, reason: null, measured: 5 },
+    codex: { median: 310, warning: 620, stop: null, reason: null, measured: 5 },
+  });
+  // The claim's workflow has a Claude cap of 4 USD and none for Codex.
+  assert.deepEqual(effectiveCaps(workflow.limits, fuse), { caps: { claude_usd: { cap: 4, source: 'absolute' }, codex_tokens: null }, warnings: { claude_usd: 6, codex_tokens: 620 } });
+});
 
 test('ClaimBudgets: an opted-in workflow claim freezes its cohort at its created_at, an unpointed one missing_points; a failed scan calibration_failed with one note, appended once; classic and opted-out claims keep their bytes and add no note', async () => {
   const env = await newEnv('budget-claims');

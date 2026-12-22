@@ -252,7 +252,8 @@ const bindings = z.strictObject({
 // (SF_REVIEW_MAX_TURNS); gate_token_budget, round.ts's gateBudget (tokens_per_block for every
 // started changed_lines_per_block changed lines, at least one block). calibrated_budget (ADR 0006,
 // "Budget fuse"): a workflow claim freezes the workspace's calibrated thresholds per story point and
-// the job warns at the calibrated 2× and stops dispatching at 3× or the lower absolute cap; false
+// the job warns at the calibrated 2× and stops dispatching at Claude's calibrated 3× or the lower
+// absolute cap (calibrated Codex usage only warns; a stop an older snapshot froze still holds); false
 // (the default, also when omitted) uses the absolute caps alone. A workspace overlay may set it.
 const limits = z.strictObject({
   iterations: positiveInt.nullable(),

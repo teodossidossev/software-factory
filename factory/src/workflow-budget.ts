@@ -6,9 +6,10 @@
 // The fuse: the calibration window (ISO, both ends included), the calibration's coverage (null when
 // no calibration was read) and, by provider, the cohort's median, the warning (2×) and stop (3×)
 // thresholds, the reason they are missing and the measured runs behind them, as the workspace's
-// calibration (src/budget-calibration.ts) gave them for the claim's frozen points. An unpointed claim
-// freezes missing_points and a calibration that failed or gave no report calibration_failed: zero
-// samples, every amount null, coverage null.
+// calibration (src/budget-calibration.ts) gave them for the claim's frozen points. Codex usage only
+// warns: its stop is null, except in a snapshot frozen before that, whose 3× stop still holds. An
+// unpointed claim freezes missing_points and a calibration that failed or gave no report
+// calibration_failed: zero samples, every amount null, coverage null.
 //
 // The effective cap of a provider: the lower of the absolute cap (limits.cost_usd, limits.codex_tokens)
 // and the frozen stop, the absolute one on a tie; either alone when the other is off; none without
@@ -82,8 +83,9 @@ const coverageSchema = z.strictObject({
 // calibration_failed) with no sample and no amount; sparse (insufficient_samples) under
 // BUDGET_MIN_SAMPLES measured runs, without a median or thresholds; unusable (unusable_median) with
 // enough runs and a median of zero, without thresholds; supported (no reason) with enough runs, a
-// positive median and its 2× warning and 3× stop.
-const entryValid = (entry: BudgetFuseEntry): boolean => {
+// positive median, its 2× warning and its 3× stop, or for Codex no stop (the 3× one is of a snapshot
+// frozen when Codex still stopped).
+const entryValid = (provider: BudgetProvider, entry: BudgetFuseEntry): boolean => {
   const none = entry.warning === null && entry.stop === null;
   switch (entry.reason) {
     case 'missing_points':
@@ -94,7 +96,8 @@ const entryValid = (entry: BudgetFuseEntry): boolean => {
     case 'unusable_median':
       return entry.measured >= BUDGET_MIN_SAMPLES && entry.median === 0 && none;
     case null:
-      return entry.measured >= BUDGET_MIN_SAMPLES && entry.median !== null && entry.median > 0 && entry.warning === entry.median * 2 && entry.stop === entry.median * 3;
+      return entry.measured >= BUDGET_MIN_SAMPLES && entry.median !== null && entry.median > 0 && entry.warning === entry.median * 2
+        && (entry.stop === entry.median * 3 || (provider === 'codex' && entry.stop === null));
   }
 };
 export const budgetFuseSchema = z.strictObject({
@@ -105,7 +108,7 @@ export const budgetFuseSchema = z.strictObject({
   const unavailable = entries.filter((entry) => entry.reason === 'missing_points' || entry.reason === 'calibration_failed');
   // Unavailable for both providers alike, with no coverage; otherwise a coverage read.
   const alike = unavailable.length === 0 ? fuse.coverage !== null : unavailable.length === entries.length && fuse.coverage === null && entries.every((entry) => entry.reason === entries[0]!.reason);
-  return alike && entries.every(entryValid) && Date.parse(fuse.window_start) <= Date.parse(fuse.window_end);
+  return alike && BUDGET_PROVIDERS.every((provider) => entryValid(provider, fuse.providers[provider])) && Date.parse(fuse.window_start) <= Date.parse(fuse.window_end);
 });
 export const budgetWarningSchema = z.strictObject({
   event_id: z.string().regex(/^[0-9a-f]{64}$/), ts: time, iteration: count, provider: z.enum(BUDGET_PROVIDERS), amount: z.number().min(0), unit: z.enum(['usd', 'tokens']),

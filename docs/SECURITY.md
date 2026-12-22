@@ -5,7 +5,14 @@ was last checked. The mechanics are in the [trust model](guide/trust-model.md); 
 found the gaps are in [audits/](audits/README.md). Update this file whenever a change moves a line
 between "protected" and "open", and after every audit.
 
-Last checked: 2026-12-14, skill selection on workflow jobs ("A workflow job's agents run guarded"
+Last checked: 2026-12-21, the prototype mount of a design claim ("A workflow job's agents run
+guarded" below), by `workflow-start.test.ts` with a stand-in bubblewrap, through a job's runner for
+Implement, Fix and a resumed turn: the claim's source read without following links and checked
+against its SHA-256, the job's copy read again at each Implement and Fix launch, the private
+read-only copy mounted after every writable bind and removed with the launch, the session's tools
+allowed exactly that file beside the temporary paths they already had, and no provider started,
+nor a result accepted, without the acknowledgement that names it.
+Before it: 2026-12-14, skill selection on workflow jobs ("A workflow job's agents run guarded"
 below), by its unit tests in a sandbox where bubblewrap cannot start: a job claimed with skill pins
 builds mounts of only its step's pinned skills, as private read-only copies outside the discovery
 folders, hides your installed skills, masks the discovery folders of the worktree and the scratch,
@@ -348,7 +355,22 @@ refused), and the factory's test command passed in a sandbox without network on 
     `settings.local.json` (Codex: `auth.json` and `config.toml`) bound read-only into it at each
     spawn, each a regular file of one link reached without a link. A login refresh is the host's:
     a failed login stops the job at "Agent sign-in required" (`workflow_auth_refresh_required`);
-    you sign in on this machine and tell it to go on.
+    you sign in on this machine and tell it to go on;
+  - on a Task whose design claim pins a prototype, each Implement and Fix turn only: the job's own
+    copy (published at the claim from the planning folder's file, after its SHA-256 was checked)
+    read again through real folders as a regular file of one link within 4 MiB and of the pinned
+    SHA-256, copied for that launch alone into a private folder of the state's `tmp` (a real folder
+    of yours, no link; the copy's real path outside every writable bind, the session's own
+    included; removed with the launch) and mounted read-only at `/tmp/sf-prototype/<name>` after
+    every writable bind. The policy comes only from the snapshot the run's checkpoint is bound to.
+    The mount adds exactly that file to what the session's file tools and command sandbox may read
+    under `/tmp`, beside the temporary paths they could already read (the session's own temporary
+    folder, and its worktree, checkout and check folder when one lies under a temporary root);
+    nothing else under `/tmp/sf-prototype`. The wrapper's shell checks that file before its acknowledgement, which names it; a
+    job's copy or launch copy that fails a check is `mount_unsafe`, a missing, wrong or late
+    acknowledgement `startup_failed`, and a turn's result, a successful one too, counts only with
+    that launch's accepted acknowledgement. Either stops the job at "The workflow agent sandbox
+    could not start (<reason>).", with Go on and Abort.
 
   Codex also gets the socket filter, runs ephemeral, and its schema and answer stay in the
   attempt's private folder, read back only as a bounded regular file of one link. A launch that

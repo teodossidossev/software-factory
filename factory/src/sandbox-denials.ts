@@ -44,10 +44,13 @@ export type SandboxDenials = Required<Pick<NonNullable<SandboxSettings['filesyst
 // only into a Claude session's (not the gate's or a test run's); kept: the paths under the home
 // directory a job's sandboxed commands may still read, real; hooks: the file-tool guard, the
 // hooks option of every job session's query().
+// The temporary roots' lists of a Claude session (ClaudeTmp), and the files its guarded launch mounts read-only inside its
+// wrapper (DenialScope's mounted), read back as given: they exist only inside the wrapper.
+export type MountedTmp = ClaudeTmp & { mounted?: readonly string[] };
 export interface PathDenials {
   tools: string[];
   sandbox: SandboxDenials;
-  claudeTmp: ClaudeTmp;
+  claudeTmp: MountedTmp;
   kept: string[];
   hooks: Options['hooks'];
 }
@@ -65,6 +68,10 @@ export interface DenialScope {
   sessionTmp?: string | undefined;
   // The Implementer in its bwrap wrapper, whose <config dir>/skills is the skills snapshot, read-only.
   wrappedSkills?: boolean | undefined;
+  // The files a guarded launch mounts read-only inside its wrapper's private /tmp (an Implement or Fix turn's prototype at
+  // /tmp/sf-prototype/<name>): the file tools read each exactly, by the path given (never resolved on the host), and the
+  // command sandbox reads it back from the temporary roots' denial; nothing else of /tmp.
+  mounted?: readonly string[] | undefined;
   // A Task check's own folder (its check-* folder under the Task checks' parent), kept readable and writable.
   checkFolder?: string | undefined;
   stateDir: string;
@@ -520,7 +527,9 @@ export async function pathDenials(scope: DenialScope): Promise<PathDenials> {
   const specific = { denyRead: [...denyRead], denyWrite: [...denyWrite] };
   const kept = await keptPaths(scope, home, specific.denyRead);
   // What a Claude session reads in the host's temporary roots (claudeTmp.denyRead): its kept paths.
-  const claudeTmp = await claudeTmpOf({ ...scope, tmp: scope.tmp ?? tmpdir(), systemRoot: scope.systemRoot ?? '/' });
+  const tmpRead = await claudeTmpOf({ ...scope, tmp: scope.tmp ?? tmpdir(), systemRoot: scope.systemRoot ?? '/' });
+  const mounted = [...new Set((scope.mounted ?? []).filter((path) => isAbsolute(path)).map((path) => resolve(path)))];
+  const claudeTmp: MountedTmp = { ...tmpRead, ...(mounted.length > 0 ? { mounted } : {}) };
   // The Implementer, the review and the simplification pass load the user settings (settingSources
   // "user"): one that weakens the sandbox, the temporary roots' denial included, stops the session
   // before it starts. Their sandboxed commands read nothing in the home directory but the kept
@@ -547,7 +556,7 @@ export async function pathDenials(scope: DenialScope): Promise<PathDenials> {
   const guard = await fileGuard({
     worktree: scope.worktree, roots, stateRoots: [...new Set(await Promise.all(stateRoots.map(async (path) => (await realOrUndefined(path)) ?? path)))],
     own: await Promise.all([scope.worktree, scope.sessionTmp, scope.checkFolder].filter((path) => path !== undefined).map((path) => realTarget(resolve(path)))), tmpRoots: claudeTmp.denyRead,
-    kept: [...new Set([...kept, ...claudeTmp.allowRead])], projects: ownProjects, skills,
+    kept: [...new Set([...kept, ...tmpRead.allowRead])], projects: ownProjects, skills, mounted,
   });
   return { tools: [...tools], sandbox, claudeTmp, kept, hooks: guardHooksOf(guard) };
 }
@@ -569,7 +578,8 @@ const GLOB_CHARS = /[*?[\]{}]/;
 // guarded roots, the state directory and the worktree root (stateRoots), the session's own folders
 // read there (own: its worktree, temporary folder and check folder), the temporary roots, the
 // kept paths, the session's own Claude project folders and the wrapped Implementer's skills folder
-// (as given, never resolved: <config dir>/skills).
+// (as given, never resolved: <config dir>/skills), and the files its guarded launch mounts read-only
+// (mounted, as given, never resolved: each read exactly).
 interface FileGuard {
   worktree: string | undefined;
   roots: string[];
@@ -579,6 +589,7 @@ interface FileGuard {
   kept: string[];
   projects: string[];
   skills: string[];
+  mounted?: string[] | undefined;
 }
 
 // The guard of the given paths, each by the real path it lands on.
@@ -785,8 +796,9 @@ export async function fileGuardReason(guard: FileGuard, tool: string, input: unk
     if ('unreadable' in found) {
       return `${FILE_GUARD} refuses this ${tool}: the path ${found.unreadable} cannot be checked (give a plain absolute path, no ~).`;
     }
-    // A read in the skills folder passes by the path given, unresolved: in the wrapper it is the skills snapshot.
-    const checked = (path: string): boolean => WRITE_TOOLS.has(tool) || !guard.skills.some((dir) => within(path, dir));
+    // A read in the skills folder passes by the path given, unresolved: in the wrapper it is the skills snapshot; so does a read
+    // of exactly a file the wrapper mounts read-only (the prototype in its private /tmp).
+    const checked = (path: string): boolean => WRITE_TOOLS.has(tool) || !(guard.skills.some((dir) => within(path, dir)) || (guard.mounted ?? []).includes(path));
     for (const path of found.paths.filter(checked)) {
       const real = await realTarget(path);
       if (WRITE_TOOLS.has(tool)) {
@@ -1045,13 +1057,15 @@ function present(path: string): boolean {
 // claudeTmp, merged into their filesystem lists; undefined (no sandbox, SF_SANDBOX=off) stays
 // undefined. A path gone since the denials were built (a .env file removed) is left out, so the
 // sandbox leaves no placeholder in its place.
-export function withSandboxDenials(sandbox: SandboxSettings | undefined, denials: SandboxDenials | undefined, claudeTmp?: ClaudeTmp): SandboxSettings | undefined {
+export function withSandboxDenials(sandbox: SandboxSettings | undefined, denials: SandboxDenials | undefined, claudeTmp?: MountedTmp): SandboxSettings | undefined {
   if (sandbox === undefined || denials === undefined) {
     return sandbox;
   }
   const filesystem = sandbox.filesystem ?? {};
   const merged = (key: 'denyRead' | 'denyWrite' | 'allowRead' | 'allowWrite', paths: readonly string[]): string[] => [...new Set([...(filesystem[key] ?? []), ...paths.filter(present)])];
+  // The files the wrapper mounts exist only inside it: read back as given, never filtered by the host's view.
   const allowRead = [...(denials.allowRead ?? []), ...(claudeTmp?.allowRead ?? [])];
+  const mounted = claudeTmp?.mounted ?? [];
   const allowWrite = [...(denials.allowWrite ?? []), ...(claudeTmp?.allowWrite ?? [])];
   const allows = claudeTmp !== undefined || denials.allowRead !== undefined || denials.allowWrite !== undefined;
   return {
@@ -1060,7 +1074,7 @@ export function withSandboxDenials(sandbox: SandboxSettings | undefined, denials
       ...filesystem,
       denyRead: merged('denyRead', [...denials.denyRead, ...(claudeTmp?.denyRead ?? [])]),
       denyWrite: merged('denyWrite', denials.denyWrite),
-      ...(allows ? { allowRead: merged('allowRead', allowRead), allowWrite: merged('allowWrite', allowWrite) } : {}),
+      ...(allows ? { allowRead: [...new Set([...merged('allowRead', allowRead), ...mounted])], allowWrite: merged('allowWrite', allowWrite) } : {}),
     },
   };
 }

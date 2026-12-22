@@ -99,11 +99,11 @@ export interface SessionOptions {
   model?: string | undefined;
   // Continuations after a turn limit per chain (SF_TURN_LIMIT_CONTINUES); default 0.
   turnLimitContinues?: number | undefined;
-  // Builds the session's path denials (src/sandbox-denials.ts) for its temporary folder: called
-  // once, by the first turn before its query(); its tools go on top of every prompt's deny list, its
-  // sandbox lists and claudeTmp into the sandbox settings of every query and its hooks (the
-  // file-tool guard) are every query's hooks. A failure fails that turn.
-  pathDenials?: ((sessionTmp: string) => Promise<PathDenials>) | undefined;
+  // Builds the session's path denials (src/sandbox-denials.ts) for its temporary folder and the files the turn's guarded launch
+  // mounts (launchMounts; none without one): called by the first turn before its query(), and again by a turn whose launch mounts
+  // others; its tools go on top of every prompt's deny list, its sandbox lists and claudeTmp into the sandbox settings of every
+  // query and its hooks (the file-tool guard) are every query's hooks. A failure fails that turn.
+  pathDenials?: ((sessionTmp: string, mounted?: readonly string[]) => Promise<PathDenials>) | undefined;
   // Where the session's temporary folder is made (default: os.tmpdir()).
   tmp?: string | undefined;
   // Commands allowed past the permission check: one exact allowedTools rule
@@ -556,9 +556,8 @@ export class ImplementerSession {
   }
 
   // The spawner of the wrapper for this turn's query, Claude Code's state folders made; undefined
-  // without the sandbox (SF_SANDBOX=off). No bwrap on PATH fails the turn: nothing starts unwrapped.
-  async #wrapper(denials: PathDenials | undefined, tmp: string, signal: AbortSignal): Promise<WrappedSpawn | GuardedClaudeSpawn | undefined> {
-    const launch = await this.#options.agentLaunch?.();
+  // without the sandbox (SF_SANDBOX=off). No bwrap on PATH fails the turn: nothing starts unwrapped. launch: the turn's guarded one.
+  async #wrapper(launch: AgentLaunch | undefined, denials: PathDenials | undefined, tmp: string, signal: AbortSignal): Promise<WrappedSpawn | GuardedClaudeSpawn | undefined> {
     if (launch !== undefined) {
       // The job's recorded session resumes only while this run's scratch owns it; else the turn starts fresh.
       if (launch.ownedSession !== undefined && this.#sessionId === this.#options.sessionId && launch.ownedSession !== this.#sessionId) this.#sessionId = undefined;
@@ -624,9 +623,13 @@ export class ImplementerSession {
       this.#tmp = await makeSessionTmp(this.#options.tmp);
       droppedSessions.register(this, this.#tmp, this);
     }
+    // The turn's guarded launch, before the denials: its tools read exactly the files it mounts, denials built for others built anew.
+    const launch = await this.#options.agentLaunch?.();
+    const mounted = launch === undefined ? [] : (await import('./execution/agent-runs.js')).launchMounts(launch);
+    if ((this.#denials?.claudeTmp.mounted ?? []).join('\n') !== mounted.join('\n')) this.#denials = undefined;
     if (this.#denials === undefined && this.#options.pathDenials !== undefined) {
       try {
-        this.#denials = await this.#options.pathDenials(this.#tmp);
+        this.#denials = await this.#options.pathDenials(this.#tmp, mounted);
       } catch (error) {
         // A refusal with its own code (such as user_settings_weaken_sandbox) keeps it for the job.
         const code = (error as { code?: unknown }).code;
@@ -636,7 +639,7 @@ export class ImplementerSession {
     const denials = this.#denials;
     const abortController = new AbortController();
     this.#abort = abortController;
-    const wrapper = await this.#wrapper(denials, this.#tmp, abortController.signal); // A guarded wrapper holds its scratch's lease until the turn's end: a failed prompt read gives it back. Its pinned skills' instructions go first.
+    const wrapper = await this.#wrapper(launch, denials, this.#tmp, abortController.signal); // A guarded wrapper holds its scratch's lease until the turn's end: a failed prompt read gives it back. Its pinned skills' instructions go first.
     const input = await promptInput(wrapper !== undefined && 'observe' in wrapper ? wrapper.prompt(prompt) : prompt, images).catch(async (error: unknown) => { await (wrapper !== undefined && 'observe' in wrapper ? wrapper.dispose() : undefined); throw error; });
     // Closed while the folder, the denials or the wrapper were made (an abort): no turn starts.
     // close() waits for this drain, then removes the folder made here.

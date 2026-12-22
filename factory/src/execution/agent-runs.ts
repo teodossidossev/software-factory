@@ -6,7 +6,10 @@
 // wrapper's APPROVAL_FD only for an accepted one of a current attempt; the wrapper starts the provider
 // only on that approval (guardedCommand). None within AGENT_ACK_MS, a wrong or malformed one, a
 // cancellation or an early end stops the attempt as a refusal (startup_failed), and its provider
-// never started. Each watches for a failed provider login
+// never started; a result, a successful one too, that no accepted acknowledgement of the same launch
+// confirms is that refusal as well. A launch that mounts a prototype expects its line to name it
+// (ackLine), and an Implement or Fix turn's prompt carries the frozen design block after any skills
+// block (withDesign). Each watches for a failed provider login
 // (claudeAuthFailed, codexAuthFailed). Every end carries its typed hold (AgentHold) on the failure; a
 // cancelled attempt carries none (it is reaped, never held), and a refusal costs nothing.
 import type { SpawnedProcess, SpawnOptions as SdkSpawnOptions } from '@anthropic-ai/claude-agent-sdk';
@@ -27,7 +30,15 @@ import {
   WORKFLOW_AUTH_REFRESH_REQUIRED,
 } from './workflow-agent-launch.js';
 import { withSkills } from './workflow-skill-launch.js';
+import { PROTOTYPE_MOUNT, withDesign } from '../workflow-principles.js';
 import { hookHold } from './workflow-hooks.js';
+
+// The files a guarded launch mounts read-only, which its session's file tools and command sandbox may read (src/session.ts builds
+// the turn's path denials from them): an Implement or Fix turn's prototype at PROTOTYPE_MOUNT/<name>, from the frozen design policy
+// the launch itself carries (the snapshot its recovery verified); none for any other launch, nor one without that policy (it
+// refuses, mount_unsafe, and mounts nothing).
+export const launchMounts = (launch: AgentLaunch): string[] =>
+  (typeof launch.design === 'object' && launch.design?.prototype != null ? [`${PROTOTYPE_MOUNT}/${launch.design.prototype.name}`] : []);
 
 // A guarded launch's before hooks (launch.hooks, src/execution/workflow-hooks.ts), run before anything
 // of the attempt is prepared: undefined when the provider may start; the hold of a failed hook; null
@@ -121,18 +132,24 @@ export class GuardedClaudeSpawn {
     this.ack = new Acknowledgement(prepared.nonce, current, () => this.#refuse(), () => {
       approval(this.#child).end(`${prepared.nonce}\n`);
       void launch.hooks?.onStarted();
-    });
+    }, prepared.prototype);
     this.#stderr = new EarlyStderr(this.ack);
     launch.hooks?.onCancel(() => this.#child?.kill('SIGKILL'));
   }
 
   // A turn that ended with a result: its hold when one of its during.started hooks stopped it
   // (awaited even when the turn ended first), as a turn failure, with the turn's measured cost (costUsd:
-  // its result's, null when not reported); else undefined.
+  // its result's, null when not reported); else, when this launch's acknowledgement was never accepted,
+  // the refusal (startup_failed), whatever the result said; else undefined.
   async hookFailure(costUsd: number | null = null): Promise<TurnError | undefined> {
     const stop = await this.launch.hooks?.settled();
-    const hold = stop === undefined ? undefined : hookHold(stop, { claude: costUsd });
+    const hold = stop === undefined ? this.unconfirmed() : hookHold(stop, { claude: costUsd });
     return hold === undefined ? undefined : new TurnError(hold.code, hold.message, { hold });
+  }
+
+  // The refusal of a result this launch's accepted acknowledgement does not confirm; undefined once it was accepted.
+  unconfirmed(): AgentHold | undefined {
+    return this.ack.state === 'ok' ? undefined : refusalHold(this.launch, this.wrapperRefusal ?? 'startup_failed', this.prepared.nonce);
   }
 
   // The listed entry (prepared.listed) the wrapper failed to start on, gone since, while Claude Code
@@ -175,7 +192,8 @@ export class GuardedClaudeSpawn {
     // The SDK's cancellation of the attempt (a closed session, an aborted turn) cancels its hooks.
     this.launch.hooks?.link(options.signal);
     approval(child).on('error', () => undefined);
-    const timer = setTimeout(() => this.ack.state === 'waiting' && this.#refuse(), this.ackMs);
+    // The deadline refuses for good (Acknowledgement's expire): a line read after it changes nothing.
+    const timer = setTimeout(() => this.ack.expire(), this.ackMs);
     this.#closed = new Promise((settle) => {
       child.once('close', () => settle());
       child.once('error', () => settle());
@@ -185,9 +203,10 @@ export class GuardedClaudeSpawn {
     return child as unknown as SpawnedProcess;
   };
 
-  // The turn's prompt, a pin-bearing launch's skill instructions first (workflow-skill-launch.ts).
+  // The turn's prompt, a pin-bearing launch's skill instructions first (workflow-skill-launch.ts),
+  // then an Implement or Fix turn's design block (src/workflow-principles.ts's withDesign).
   prompt(text: string): string {
-    return withSkills(text, this.prepared.skills);
+    return withSkills(withDesign(text, this.prepared.design), this.prepared.skills);
   }
 
   // Every SDK message of the session: a failed login is remembered.
@@ -266,9 +285,10 @@ export async function runGuardedStructured<T>(prompt: string, options: ReviewOpt
         await classic.onMessage?.(message);
       },
     }, session);
-    // A session that ended with its answer while a during.started hook failed is held all the same, its usage kept.
+    // A session that ended with its answer while a during.started hook failed is held all the same, its usage kept; one
+    // whose launch's acknowledgement was never accepted is the refusal, whatever it answered.
     const stop = outcome.ok ? await launch.hooks?.settled() : undefined;
-    const hooked = stop === undefined || !outcome.ok ? undefined : hookHold(stop, { claude: outcome.costUsd });
+    const hooked = !outcome.ok ? undefined : stop === undefined ? guarded.unconfirmed() : hookHold(stop, { claude: outcome.costUsd });
     if (hooked !== undefined) {
       return { ok: false, message: hooked.message, usage: outcome.usage, model: outcome.model, startedAt: outcome.startedAt, endedAt: outcome.endedAt, hold: hooked };
     }
@@ -348,10 +368,10 @@ async function guardedCodexAttempt<T>(prompt: string, launch: AgentLaunch, class
     const ack = new Acknowledgement(prepared.nonce, () => !signal.aborted, refuse, () => {
       approve?.end(`${prepared.nonce}\n`);
       void launch.hooks?.onStarted();
-    });
+    }, prepared.prototype);
     const unhook = launch.hooks?.onCancel(() => stop.abort());
     const stderr = new EarlyStderr(ack);
-    const timer = setTimeout(() => ack.state === 'waiting' && refuse(), AGENT_ACK_MS);
+    const timer = setTimeout(() => ack.expire(), AGENT_ACK_MS); // refused for good: a line read after it changes nothing
     let authFailed = false;
     const [shell, ...argv] = prepared.command(classic.codexPath, gateArgs({ ...classic, dir: prepared.out }, task));
     const outcome = await runCodex(withSkills(prompt, prepared.skills), {
@@ -379,8 +399,13 @@ async function guardedCodexAttempt<T>(prompt: string, launch: AgentLaunch, class
       const hold = hookHold(stopped, { codex: outcome.tokens.input + outcome.tokens.output });
       return { outcome: outcome.ok ? { ok: false, message: hold.message, tokens: outcome.tokens, startedAt: outcome.startedAt, endedAt: outcome.endedAt, hold } : { ...outcome, message: hold.message, hold } };
     }
-    if (outcome.ok || signal.aborted) {
+    if (signal.aborted || (outcome.ok && ack.state === 'ok')) {
       return { outcome };
+    }
+    if (outcome.ok) {
+      // An answer no accepted acknowledgement of this launch confirms: the refusal, its tokens kept.
+      const hold = refusalHold(launch, 'startup_failed', prepared.nonce);
+      return { outcome: { ok: false, message: hold.message, tokens: outcome.tokens, startedAt: outcome.startedAt, endedAt: outcome.endedAt, hold } };
     }
     if (ack.state !== 'ok') {
       const vanished = stderr.vanished(prepared.listed);

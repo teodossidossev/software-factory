@@ -5,10 +5,14 @@
 // (0700, never through a link) and gives the workspace's planning copy Write and Edit there alone
 // (src/planning-copy.ts); the planner's Write tool makes a ticket's folder and its files. The
 // dashboard shows a ticket's prototype read-only, in a sandboxed frame of a page of its own, and
-// lists a ticket's prototypes (src/dashboard-reads.ts).
+// lists a ticket's prototypes (src/dashboard-reads.ts). A Task's design claim pins one by name and
+// SHA-256: its claim reads and verifies the source, publishes the bytes in the job's folder, and each
+// Implement or Fix launch reads that copy again (the section at the end).
+import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
-import { type FileHandle, lstat, mkdir, open, readdir, realpath } from 'node:fs/promises';
+import { type FileHandle, lstat, mkdir, mkdtemp, open, readdir, realpath, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { writeFileAtomic } from './atomic.js';
 import { FactoryError } from './errors.js';
 import { WORKSPACE_NAME_PATTERN } from './registry.js';
 import { TICKET_PATTERN } from './task-file.js';
@@ -171,6 +175,184 @@ export async function listPrototypes(root: string, workspace: string, ticket: st
 
 // <planning dir>/prototypes.
 export const prototypesRoot = (planningDir: string): string => join(planningDir, PROTOTYPES_DIR);
+
+// ---------- A design claim's prototype (src/workflow-principles.ts) ----------
+
+// Why a pinned prototype read failed: the folder or file could not be checked, a part is missing,
+// a link, of the wrong type or hard-linked, over MAX_PROTOTYPE_BYTES, or not the declared digest.
+export type PinnedProblem = 'unchecked' | 'missing' | 'linked' | 'large' | 'mismatch';
+export class PinnedPrototypeError extends Error {
+  constructor(readonly problem: PinnedProblem) {
+    super(`The prototype read failed (${problem}).`);
+  }
+}
+
+// The claim's refusals of its source (invalid_content), by problem.
+const CLAIM_MESSAGES: Record<PinnedProblem, string> = {
+  unchecked: 'The planning folder or source for prototype could not be checked.',
+  missing: 'The declared prototype was not found.',
+  linked: 'prototype must be a single-link regular file reached through real directories.',
+  large: 'prototype exceeds 4 MiB.',
+  mismatch: 'prototype does not match the declared SHA-256.',
+};
+
+// The folder at path, opened without following a link, through which work reads; the open's
+// failure as a problem (missing, linked) for below, unchecked for the root itself.
+async function inPinned<T>(path: string, root: boolean, work: (dir: string) => Promise<T>): Promise<T> {
+  let handle: FileHandle;
+  try {
+    handle = await open(path, FOLDER_FLAGS);
+  } catch (error) {
+    const code = errorCode(error);
+    throw new PinnedPrototypeError(root ? 'unchecked' : code === 'ENOENT' ? 'missing' : code === 'ELOOP' || code === 'ENOTDIR' ? 'linked' : 'unchecked');
+  }
+  try {
+    return await work(`/proc/self/fd/${handle.fd}`);
+  } finally {
+    await handle.close();
+  }
+}
+
+// The bytes of root/<folders...>/<name>: every folder below root a real one opened through its
+// parent's handle, the file a regular one of one link opened without following a link or waiting
+// on a pipe, at most MAX_PROTOTYPE_BYTES as read, whose SHA-256 is sha256. A PinnedPrototypeError
+// otherwise.
+async function readPinned(root: string, folders: readonly string[], name: string, sha256: string): Promise<Buffer> {
+  const below = (dir: string, rest: readonly string[]): Promise<Buffer> => (rest.length === 0 ? pinnedFile(join(dir, name), sha256) : inPinned(join(dir, rest[0]!), false, (next) => below(next, rest.slice(1))));
+  return inPinned(root, true, (dir) => below(dir, folders));
+}
+
+// The file of readPinned at path (in its folder's handle), checked and hashed as it says.
+async function pinnedFile(path: string, sha256: string): Promise<Buffer> {
+  let handle: FileHandle;
+  try {
+    handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  } catch (error) {
+    const code = errorCode(error);
+    if (code === 'ENOENT' || code === 'ELOOP') {
+      throw new PinnedPrototypeError(code === 'ENOENT' ? 'missing' : 'linked');
+    }
+    // An entry that cannot be opened for reading (a socket's ENXIO, say): of the wrong type when it is no regular file of one link.
+    const found = await lstat(path).catch(() => undefined);
+    throw new PinnedPrototypeError(found !== undefined && (!found.isFile() || found.nlink !== 1) ? 'linked' : 'unchecked');
+  }
+  try {
+    const stats = await handle.stat().catch(() => Promise.reject(new PinnedPrototypeError('unchecked')));
+    if (!stats.isFile() || stats.nlink !== 1) {
+      throw new PinnedPrototypeError('linked');
+    }
+    // One byte more than the bound tells a file larger than it, whatever its size said.
+    const buffer = Buffer.alloc(MAX_PROTOTYPE_BYTES + 1);
+    let length = 0;
+    for (;;) {
+      const { bytesRead } = await handle.read(buffer, length, buffer.length - length, null).catch(() => Promise.reject(new PinnedPrototypeError('unchecked')));
+      length += bytesRead;
+      if (bytesRead === 0 || length === buffer.length) {
+        break;
+      }
+    }
+    if (length > MAX_PROTOTYPE_BYTES) {
+      throw new PinnedPrototypeError('large');
+    }
+    const bytes = buffer.subarray(0, length);
+    if (createHash('sha256').update(bytes).digest('hex') !== sha256) {
+      throw new PinnedPrototypeError('mismatch');
+    }
+    return Buffer.from(bytes);
+  } finally {
+    await handle.close();
+  }
+}
+
+// A design claim's prototype source: prototypes/<workspace>/<ticket>/<name> beneath the planning
+// folder (planningDir, resolved here, then opened without following a link), read as readPinned
+// does; invalid_content with the problem's message otherwise.
+export async function readClaimPrototype(planningDir: () => string, workspace: string, ticket: string, name: string, sha256: string): Promise<Buffer> {
+  try {
+    if (!validNames(workspace, ticket) || !PROTOTYPE_FILE.test(name)) {
+      throw new PinnedPrototypeError('unchecked');
+    }
+    let root: string;
+    try {
+      root = await realpath(planningDir());
+    } catch { // not configured or not resolvable: the source cannot be checked
+      throw new PinnedPrototypeError('unchecked');
+    }
+    return await readPinned(root, [PROTOTYPES_DIR, workspace, ticket], name, sha256);
+  } catch (error) {
+    throw new FactoryError('invalid_content', CLAIM_MESSAGES[error instanceof PinnedPrototypeError ? error.problem : 'unchecked']);
+  }
+}
+
+// The job's copy of its prototype: <jobDir>/prototype/<name>.
+export const JOB_PROTOTYPE_DIR = 'prototype';
+
+// Publishes a claim's verified prototype bytes as <jobDir>/prototype/<name>: the folders made with
+// mode 0700 when missing; the prototype folder must be a real one of this user, made 0700 through its
+// own handle when it was left broader; the file written whole to a temporary file (0600) and renamed
+// over it. Throws when the folder is not, or cannot be made, private.
+export async function publishJobPrototype(jobDir: string, name: string, bytes: Buffer): Promise<void> {
+  const dir = join(jobDir, JOB_PROTOTYPE_DIR);
+  await mkdir(dir, { recursive: true, mode: 0o700 });
+  const handle = await open(dir, FOLDER_FLAGS);
+  try {
+    const found = await handle.stat();
+    if (!found.isDirectory() || (process.getuid !== undefined && found.uid !== process.getuid())) {
+      throw new Error(`${dir} is not a folder of this user.`);
+    }
+    if ((found.mode & 0o7777) !== 0o700) {
+      await handle.chmod(0o700);
+    }
+    if (((await handle.stat()).mode & 0o7777) !== 0o700) {
+      throw new Error(`${dir} could not be made private.`);
+    }
+  } finally {
+    await handle.close();
+  }
+  await writeFileAtomic(join(dir, name), bytes, 0o600);
+}
+
+// The job's copy read back for a launch (readPinned beneath the job's folder, opened without
+// following a link); a PinnedPrototypeError when it is not the pinned file.
+export function readJobPrototype(jobDir: string, name: string, sha256: string): Promise<Buffer> {
+  return PROTOTYPE_FILE.test(name) ? readPinned(jobDir, [JOB_PROTOTYPE_DIR], name, sha256) : Promise.reject(new PinnedPrototypeError('unchecked'));
+}
+
+// A launch's private copy of the job's prototype: the job's copy read again as its claim pinned it
+// (readJobPrototype), its verified bytes written (0600, never over an entry) into a folder of its own
+// (0700, mkdtemp) in the state's tmp folder, which must be a real folder of this user (no link), and
+// removed with the launch. Its real path is what the launch's wrapper binds, once it found it outside
+// every writable bind (src/execution/workflow-agent-launch.ts's privateCopy). null when the job's copy
+// is not the pinned file or the copy cannot be made.
+export interface LaunchCopy {
+  name: string;
+  path: string; // the copy's real path
+  dir: string; // the real path of its own folder
+  dispose(): Promise<void>;
+}
+export async function launchPrototype(jobDir: string, stateDir: string, name: string, sha256: string): Promise<LaunchCopy | null> {
+  let dir: string | undefined;
+  try {
+    const bytes = await readJobPrototype(jobDir, name, sha256);
+    const parent = join(stateDir, 'tmp');
+    await mkdir(parent, { recursive: true, mode: 0o700 });
+    const found = await lstat(parent);
+    if (!found.isDirectory() || (process.getuid !== undefined && found.uid !== process.getuid())) {
+      throw new PinnedPrototypeError('unchecked'); // the state's tmp folder is not a real folder of this user
+    }
+    dir = await mkdtemp(join(parent, 'prototype-'));
+    await writeFile(join(dir, name), bytes, { mode: 0o600, flag: 'wx' });
+    const made = dir;
+    const real = await realpath(made);
+    return { name, path: join(real, name), dir: real, dispose: () => rm(made, { recursive: true, force: true }) };
+  } catch (error) {
+    if (!(error instanceof PinnedPrototypeError)) {
+      console.error(error);
+    }
+    await (dir === undefined ? undefined : rm(dir, { recursive: true, force: true }).catch((failure: unknown) => console.error(failure)));
+    return null;
+  }
+}
 
 // The code of a prototypes folder whose path cannot be checked (lstat or realpath failed).
 export const PROTOTYPES_UNCHECKED = 'prototypes_folder_unchecked';

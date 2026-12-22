@@ -63,10 +63,13 @@ import { validateRecovery, type WorkflowPorts } from './workflow-dispatch-recove
 import { SANDBOX_UNAVAILABLE } from '../session-wrapper.js';
 import { CODEX_PROBE_MS } from '../workflow-arbiter.js';
 import { type ArbiterVendor, SANDBOX_REFUSAL_REASONS } from '../workflow-decision-records.js';
-import type { WorkflowCheckpointV1 } from '../workflow-checkpoint-schema.js';
+import { CHECKPOINT_FILE, parseCheckpoint, type WorkflowCheckpointV1 } from '../workflow-checkpoint-schema.js';
+import { parseStateJson, readStateBytes } from '../workflow-snapshot.js';
 import type { AttemptHooks, HookAgentHold } from './workflow-hooks.js';
 import type { EffectiveWorkflow } from '../workflow.js';
 import { type PinnedLaunch, pinnedLaunch, prepareWorkflowStepSkills, skillFailure, type SkillHold, type StepSkills, trustedLaunch } from './workflow-skill-launch.js';
+import { type LaunchCopy, launchPrototype } from '../prototypes.js';
+import { type DesignPrinciples, PROTOTYPE_MOUNT } from '../workflow-principles.js';
 
 export { SANDBOX_UNAVAILABLE };
 export const ARBITER_VENDOR_UNAVAILABLE = 'arbiter_vendor_unavailable';
@@ -77,6 +80,8 @@ export const ARBITER_VENDOR_UNAVAILABLE = 'arbiter_vendor_unavailable';
 // store it); nothing else (no path, no diagnostic) leaves the launcher with a refusal.
 export { SANDBOX_REFUSAL_REASONS };
 export type SandboxRefusalReason = (typeof SANDBOX_REFUSAL_REASONS)[number];
+// The refusals of a prototype launch held natively with Go on and Abort (refusalHold): its mount's and its acknowledgement's.
+const PROTOTYPE_HOLDS: readonly SandboxRefusalReason[] = ['mount_unsafe', 'startup_failed'];
 
 // The native hold of a workflow agent whose provider login failed (Claude's authentication_failed,
 // Codex's 401 or refresh failure): the host refreshes the login, the user tells the job to go on.
@@ -122,7 +127,9 @@ export interface SandboxRefusal {
 // ReviewOutcome and CodexOutcome carry it on their failure). The executions layer turns it into a
 // decision request (sandbox_unavailable) or the native login hold, before any round or Fix logic.
 export type AgentHold =
-  | { kind: 'needs_human'; code: typeof SANDBOX_UNAVAILABLE; message: string; refusal: SandboxRefusal }
+  // prototype: the refusal of a launch that mounts a design claim's prototype, published as its own message (agent-holds.ts's sandboxHold);
+  // unbound: the refusal of an Implement or Fix launch whose design is unbound (agentLaunchFor), published the same way
+  | { kind: 'needs_human'; code: typeof SANDBOX_UNAVAILABLE; message: string; refusal: SandboxRefusal; prototype?: true; unbound?: true }
   | { kind: 'needs_human'; code: typeof WORKFLOW_AUTH_REFRESH_REQUIRED; message: string; vendor: ArbiterVendor } | SkillHold | HookAgentHold; // SkillHold: a pinned skill missing or corrupt; HookAgentHold: a hook's stop
 // The first stderr line of an acknowledged launch: this, a space and the attempt's nonce.
 export const ACK_PREFIX = 'SF-ARBITER-READY';
@@ -371,8 +378,9 @@ export async function prepareWorkflowAgentLaunch(input: LaunchInput): Promise<Pr
 
 // The acknowledgement of one launch: the first stderr line, judged once. ok when it is the nonce's
 // line and the attempt is still current when it came; refused otherwise (onRefused then stops the
-// session); waiting while no line came (the provider never ran).
+// session), or once its deadline passed with no line (expire); waiting while no line came (the provider never ran).
 // onAccepted: told once the line is accepted (a guarded launch then approves its exec, guardedCommand).
+// prototype: the name a launch that mounts a prototype expects after the nonce (ackLine).
 export class Acknowledgement {
   readonly #expected: string;
   readonly #current: () => boolean;
@@ -381,8 +389,8 @@ export class Acknowledgement {
   #seen = '';
   state: 'waiting' | 'ok' | 'refused' = 'waiting';
 
-  constructor(nonce: string, current: () => boolean, onRefused: () => void, onAccepted: () => void = () => undefined) {
-    this.#expected = `${ACK_PREFIX} ${nonce}`;
+  constructor(nonce: string, current: () => boolean, onRefused: () => void, onAccepted: () => void = () => undefined, prototype?: string) {
+    this.#expected = ackLine(nonce, prototype);
     this.#current = current;
     this.#onRefused = onRefused;
     this.#onAccepted = onAccepted;
@@ -401,10 +409,23 @@ export class Acknowledgement {
     this.state = end >= 0 && this.#seen.slice(0, end) === this.#expected && this.#current() ? 'ok' : 'refused';
     (this.state === 'refused' ? this.#onRefused : this.#onAccepted)();
   }
+
+  // The deadline passed: a launch still waiting is refused for good, before onRefused closes the
+  // approval pipe or stops the wrapper, so a line read after it (one already buffered) counts for nothing.
+  expire(): void {
+    if (this.state === 'waiting') {
+      this.state = 'refused';
+      this.#onRefused();
+    }
+  }
 }
 
 // The file descriptor a guarded launch's wrapper reads the host's approval from (guardedCommand).
 export const APPROVAL_FD = 4;
+
+// The acknowledgement's line (without its LF): ACK_PREFIX and the nonce, then, for a launch that
+// mounts a prototype, prototype=<its name>.
+export const ackLine = (nonce: string, prototype?: string): string => `${ACK_PREFIX} ${nonce}${prototype === undefined ? '' : ` prototype=${prototype}`}`;
 
 // The command a guarded workflow agent's wrapper runs: a shell that writes ACK_PREFIX and the nonce
 // as the first line of stderr (after bwrap made every mount and loaded the filter), then waits for the
@@ -413,9 +434,14 @@ export const APPROVAL_FD = 4;
 // cancelled attempt, the pipe closed, the wrapper killed) ends the shell before the provider is
 // started: the exec comes only after that approval, the approval's descriptor closed first. The
 // provider by the real path the wrapper binds (a node script through node's bound executable).
-export function guardedCommand(nonce: string, executable: string, args: readonly string[]): string[] {
+// prototype: the name of the prototype the launch mounts (a PROTOTYPE_FILE name, nothing to quote):
+// the shell first checks that PROTOTYPE_MOUNT/<name> is a readable regular file and no symbolic link,
+// and its line names it (ackLine); a check that fails writes nothing and ends the shell.
+export function guardedCommand(nonce: string, executable: string, args: readonly string[], prototype?: string): string[] {
   const real = mountPoint(executable);
-  const script = `printf '${ACK_PREFIX} %s\\n' "$0" >&2 && IFS= read -r approved <&${APPROVAL_FD} && [ "$approved" = "$0" ] && exec ${APPROVAL_FD}<&- && exec "$@"`;
+  const mounted = `${PROTOTYPE_MOUNT}/${prototype}`;
+  const check = prototype === undefined ? '' : `[ -f '${mounted}' ] && [ ! -L '${mounted}' ] && [ -r '${mounted}' ] && `;
+  const script = `${check}printf '${ackLine('%s', prototype)}\\n' "$0" >&2 && IFS= read -r approved <&${APPROVAL_FD} && [ "$approved" = "$0" ] && exec ${APPROVAL_FD}<&- && exec "$@"`;
   return ['/bin/sh', '-c', script, nonce, ...(nodeScript(real) ? [mountPoint(process.execPath), real] : [real]), ...args];
 }
 
@@ -453,6 +479,10 @@ export function codexHasFlags(codexPath: string, env: NodeJS.ProcessEnv): Promis
 // AGENT_ACK_MS, a wrong or malformed one, a cancelled attempt or an early end is a refusal
 // (startup_failed, a cancellation holding nothing), and the attempt's provider never started. Every refusal is the typed
 // sandbox_unavailable hold; a failed provider login is the workflow_auth_refresh_required hold.
+// An Implement or Fix turn whose frozen design policy pins a prototype (src/workflow-principles.ts) gets a private copy of the
+// job's verified copy, read-only at PROTOTYPE_MOUNT/<name> after every writable bind; its shell checks the mounted file before
+// its acknowledgement, which names it (ackLine). A job's copy that is not the pinned file, or a copy that cannot be made, is
+// mount_unsafe.
 
 // The source step the Implementer's session scratch is kept under (src/agent-scratch.ts).
 export { IMPLEMENTER_SESSION };
@@ -516,11 +546,46 @@ export interface AgentLaunch {
   ownedSession?: string | null | undefined;
   pinned?: PinnedLaunch | undefined; // a pin-bearing job's selection (pinnedLaunch), in place of skills; undefined: pinless
   hooks?: AttemptHooks | undefined; // the attempt's before and during.started hooks (src/execution/workflow-hooks.ts); absent: none
+  // An Implement or Fix turn's frozen design policy (design_principles of the snapshot its recovery verified and bound to the
+  // checkpoint, null for none); unbound: it verified, but its snapshot is not the one its checkpoint is bound to (a file swapped
+  // before the checkpoint's own read), or it failed while the checkpoint read alone still names the run (a file swapped for that
+  // read: runCheckpoint); unverified: it failed with no such checkpoint; either refuses (mount_unsafe); absent: any other step.
+  design?: DesignPrinciples | null | 'unverified' | 'unbound' | undefined;
 }
 
 // The option SessionOptions, ReviewOptions and GateOptions take; absent: the classic launch.
 export interface AgentLauncherOption {
   agentLaunch?: AgentLaunch;
+}
+
+// Whether a verified recovery's snapshot is the one its checkpoint is bound to (a first turn without a checkpoint has the snapshot alone).
+const boundRecovery = (recovery: Awaited<ReturnType<typeof validateRecovery>>): boolean => recovery.checkpoint === undefined || recovery.checkpoint.snapshot_digest === recovery.snapshot.digest;
+
+// The frozen design policy of a verified recovery (agentLaunchFor's design): unbound when its snapshot is not the one its
+// checkpoint is bound to, or, without a verified recovery, when the checkpoint file alone still names the run (bound, from
+// runCheckpoint); unverified without either.
+function designOf(recovery: Awaited<ReturnType<typeof validateRecovery>> | undefined, bound: WorkflowCheckpointV1 | undefined): AgentLaunch['design'] {
+  if (recovery === undefined) {
+    return bound === undefined ? 'unverified' : 'unbound';
+  }
+  return boundRecovery(recovery) ? recovery.snapshot.payload.design_principles ?? null : 'unbound';
+}
+
+// The run's checkpoint read alone, without the snapshot check (store.load()'s), for an Implement or Fix launch whose recovery
+// failed: a snapshot swapped for the checkpoint's own read (after the recovery's first read saw the run's) fails that check, yet
+// the checkpoint still names the run's snapshot, cursor and iterations, which the refusal's context needs to be judged current
+// (sandboxHold verifies them again). undefined when the file is missing, unreadable, malformed or another run's.
+async function runCheckpoint(jobDir: string, job: Job): Promise<WorkflowCheckpointV1 | undefined> {
+  try {
+    const bytes = await readStateBytes(join(jobDir, CHECKPOINT_FILE), 'checkpoint');
+    const checkpoint = bytes === undefined ? undefined : parseCheckpoint(parseStateJson(bytes, 'checkpoint'));
+    return checkpoint?.workspace === job.workspace && checkpoint.ticket === job.ticket && checkpoint.created_at === job.created_at ? checkpoint : undefined;
+  } catch (error) {
+    if (error instanceof FactoryError) {
+      return undefined;
+    }
+    throw error;
+  }
 }
 
 // The guarded launch of a job's agent step in a role: none for a classic claim; for a workflow
@@ -538,13 +603,16 @@ export async function agentLaunchFor(ports: WorkflowPorts, job: Job, role: Agent
     throw error;
   });
   const { config } = ports.settings;
+  const jobDir = ports.store.jobs.dir(job.workspace, job.ticket);
   const workflow = recovery?.snapshot.payload.workflow;
   const position = (await trustedLaunch(ports.settings.steps, job, role)) ?? (recovery?.checkpoint === undefined || workflow === undefined ? undefined : launchPosition(recovery.checkpoint, workflow, role)); // dispatch's step first
-  const stepId = position?.stepId ?? role;
+  // An Implement or Fix launch without a verified recovery: the run as its checkpoint alone names it (runCheckpoint), the cursor its step.
+  const bound = recovery === undefined && role === 'implementer' ? await runCheckpoint(jobDir, job) : undefined;
+  const at = position ?? (bound === undefined ? undefined : { stepId: bound.position.stepId, attempt: bound.position.attempt });
+  const stepId = at?.stepId ?? role;
   const pinned = pinnedLaunch(recovery, role, position); // a pin-bearing snapshot's selection for the step (no recorded skills then)
   const recorded = pinned !== undefined ? undefined : await jobSkills(config.stateDir, ports.store.jobs.eventsPath(job.workspace, job.ticket)).catch(() => undefined);
   const named = (names: readonly string[]): string[] => (recorded === undefined ? [] : names.map((name) => join(recorded.folder, name)));
-  const jobDir = ports.store.jobs.dir(job.workspace, job.ticket);
   // The job's path denials, as its classic sessions get them (the gate's and the Implementer's). A refusal of their own
   // (user_settings_weaken_sandbox) stops the step with its code, as there; any other failure leaves none, and the launch refuses.
   const checkout = (await ports.settings.resolve?.(job.workspace).catch(() => undefined))?.workCheckout ?? job.worktree;
@@ -558,9 +626,13 @@ export async function agentLaunchFor(ports: WorkflowPorts, job: Job, role: Agent
       return undefined;
     });
   const denials = await buildDenials();
+  // The run's snapshot is the one its checkpoint is bound to (store.load() checked it against its own read): a refusal of a launch
+  // whose first read was another file still names the run's (sandboxHold's check), not the replacement's; so does one whose
+  // checkpoint's own read was another file (the checkpoint read alone, bound).
+  const checkpoint = recovery?.checkpoint ?? bound;
   const context: AgentLaunchContext = {
-    workspace: job.workspace, ticket: job.ticket, created_at: job.created_at, snapshot_digest: recovery?.snapshot.digest ?? '', step_id: stepId,
-    attempt: position?.attempt ?? null, iterations: recovery?.checkpoint?.counters.iterations ?? 0,
+    workspace: job.workspace, ticket: job.ticket, created_at: job.created_at, snapshot_digest: checkpoint?.snapshot_digest ?? recovery?.snapshot.digest ?? '', step_id: stepId,
+    attempt: at?.attempt ?? null, iterations: checkpoint?.counters.iterations ?? 0,
     executor: { handler: (workflow === undefined ? undefined : stepHandler(workflow, stepId)) ?? '', vendor: VENDOR_OF[role] }, role,
   };
   return {
@@ -573,6 +645,12 @@ export async function agentLaunchFor(ports: WorkflowPorts, job: Job, role: Agent
       grant: job.workflow_write_grant, denials, denialsAgain: buildDenials, ...(pinned !== undefined ? { pinned } : {}),
       ...(WRITE_ROLES.includes(role) ? { ownedSession: (await ownedImplementerSession(jobDir, job).catch(() => undefined)) ?? null } : {}),
       hooks: position === undefined ? undefined : await (await import('./workflow-hooks.js')).attemptHooksFor(ports, job, position),
+      // An Implement or Fix turn's design policy: the one of the snapshot the recovery verified, which must be the one the run's
+      // checkpoint is bound to (its snapshot_digest; the checkpoint's own check read the snapshot again, so a file swapped
+      // between the two reads differs here, and one swapped for that second read fails it). Without that recovery, or bound
+      // elsewhere, none can be trusted: the launch refuses (mount_unsafe). It is unbound when its context still names the run
+      // (the checkpoint's snapshot, cursor and iterations), and its refusal is then the run's native stop (refusalHold).
+      ...(role === 'implementer' ? { design: designOf(recovery, bound) } : {}),
     },
   };
 }
@@ -589,6 +667,8 @@ export interface GuardedLaunch {
   // failed on one of them gone since is matched against.
   listed: readonly string[];
   skills: readonly string[]; // a pin-bearing launch's mounted SKILL.md paths, in order (withSkills)
+  design?: DesignPrinciples | undefined; // an Implement or Fix turn's frozen design policy, for its prompt (withDesign)
+  prototype?: string | undefined; // the prototype's name a launch mounts, which its acknowledgement names
   wrapper(executable: string, binds?: readonly string[]): string[];
   command(executable: string, args: readonly string[]): string[];
   dispose(): Promise<void>;
@@ -605,9 +685,15 @@ export async function prepareGuardedLaunch(launch: AgentLaunch, hidden: readonly
   const vendor = context.executor.vendor;
   const preflight: SandboxRefusalReason | undefined = !launch.sandboxOn ? 'sandbox_disabled' : (launch.platform ?? process.platform) !== 'linux' ? 'unsupported_host'
     : launch.bwrapPath === undefined ? 'bwrap_missing' : vendor === 'codex' && !filterSupports(launch.arch ?? process.arch) ? 'seccomp_missing'
-      : launch.denials === undefined ? 'mount_unsafe' : undefined;
+      : launch.denials === undefined || launch.design === 'unverified' || launch.design === 'unbound' ? 'mount_unsafe' : undefined;
   if (preflight !== undefined) {
     return { refusal: preflight };
+  }
+  const design = typeof launch.design === 'object' && launch.design !== null ? launch.design : undefined;
+  // The job's prototype checked again and copied for this launch alone, before anything else is made.
+  const copy = design?.prototype == null ? undefined : await launchPrototype(launch.jobDir, launch.stateDir, design.prototype.name, design.prototype.sha256);
+  if (copy === null) {
+    return { refusal: 'mount_unsafe' };
   }
   const home = launch.env.HOME || homedir();
   const hostConfig = resolve(vendor === 'claude' ? claudeConfigDir(launch.env, home) : codexHome(launch.env));
@@ -618,6 +704,7 @@ export async function prepareGuardedLaunch(launch: AgentLaunch, hidden: readonly
   try {
     scratch = await prepareAgentScratch({ jobDir: launch.jobDir, key: scratchKey(WRITE_ROLES.includes(context.role) ? IMPLEMENTER_SESSION : context.role, session), owner: { workspace: context.workspace, ticket: context.ticket, created_at: context.created_at, vendor, step_id: session } });
   } catch (error) {
+    await copy?.dispose();
     return { refusal: error instanceof GuardRefusal ? error.reason : 'scratch_unsafe' };
   }
   let policy: ProtectedPathPolicy;
@@ -630,12 +717,12 @@ export async function prepareGuardedLaunch(launch: AgentLaunch, hidden: readonly
     files = HOST_FILES[vendor].map((name) => join(hostConfig, name)).filter(bindableFile);
     await mkdir(out, { mode: 0o700 });
   } catch (error) {
-    await scratch.end().finally(() => skills?.dispose());
+    await scratch.end().finally(() => skills?.dispose()).finally(() => copy?.dispose());
     return skillFailure(error) ?? { refusal: error instanceof GuardRefusal ? error.reason : 'mount_unsafe' };
   }
   const nonce = randomBytes(16).toString('hex');
   return {
-    scratch, nonce, out, listed: listedEntries([...launch.denials!.denyRead, ...hidden]), skills: skills?.paths ?? [],
+    scratch, nonce, out, listed: listedEntries([...launch.denials!.denyRead, ...hidden]), skills: skills?.paths ?? [], design, prototype: copy?.name,
     env: vendor === 'claude' ? { CLAUDE_CONFIG_DIR: scratch.config, CLAUDE_CODE_TMPDIR: scratch.tmp, TMPDIR: scratch.tmp } : { CODEX_HOME: scratch.config, TMPDIR: scratch.tmp },
     // binds: the session's own temporary folder (its CLAUDE_CODE_TMPDIR, made by the session), read-write.
     wrapper: (executable, binds = []) => {
@@ -648,23 +735,53 @@ export async function prepareGuardedLaunch(launch: AgentLaunch, hidden: readonly
       // Every read denial but those holding a folder the launch needs, and those under the private /tmp
       // (nothing of the host's /tmp is there).
       const denied = [...new Set([...launch.denials!.denyRead, ...hidden].map(mountPoint))].filter((path) => path !== '/' && !within(path, '/tmp') && !needed.some((each) => within(each, path)));
+      // The prototype's private copy, outside every writable bind below (the worktree's, the grants', the scratch's and the session's).
+      const source = copy === undefined ? undefined : privateCopy(copy, [policy.worktree, ...policy.grants, policy.scratch, scratch.tmp, ...binds]);
       return [
         '--die-with-parent', '--unshare-pid', '--new-session', ...(vendor === 'codex' ? ['--seccomp', '3'] : []),
         '--ro-bind', '/', '/', '--dev', '/dev', '--proc', '/proc', '--tmpfs', '/tmp',
         ...protectedMounts(policy), ...[scratch.tmp, ...binds].flatMap((path) => ['--bind', path, path]),
         ...runtime.flatMap((path) => ['--ro-bind', path, path]), ...denied.flatMap((path) => hiding(path)),
         ...files.flatMap((path) => ['--ro-bind', path, join(scratch.config, basename(path))]),
+        // The prototype's private copy, read-only, after every writable bind.
+        ...(source === undefined ? [] : ['--ro-bind', source, `${PROTOTYPE_MOUNT}/${copy!.name}`]),
         '--chdir', policy.worktree,
       ];
     },
-    command: (executable, args) => guardedCommand(nonce, executable, args),
-    dispose: () => scratch.end().finally(() => skills?.dispose()),
+    command: (executable, args) => guardedCommand(nonce, executable, args, copy?.name),
+    dispose: () => scratch.end().finally(() => skills?.dispose()).finally(() => copy?.dispose()),
   };
 }
 
+// The launch copy's source for its read-only bind, checked against the wrapper's writable binds (writable: their sources): the
+// copy still the regular file of one link it made, at its real path, and neither its folder inside a writable bind (by either's
+// real path) nor a writable bind inside its folder, so no writable alias reaches the bytes the provider reads. mount_unsafe otherwise.
+function privateCopy(copy: LaunchCopy, writable: readonly string[]): string {
+  let found: ReturnType<typeof lstatSync> | undefined;
+  try {
+    found = lstatSync(copy.path);
+  } catch { // gone since it was made
+    found = undefined;
+  }
+  const real = writable.map((path) => mountPoint(path));
+  if (found === undefined || !found.isFile() || found.nlink !== 1 || mountPoint(copy.path) !== copy.path || real.some((path) => within(copy.dir, path) || within(path, copy.dir))) {
+    throw new GuardRefusal('mount_unsafe', 'The prototype\'s launch copy is not a private file outside the writable mounts.');
+  }
+  return copy.path;
+}
+
 // The typed hold of a refusal: its reason, the launch's ID (the nonce, or a fresh one when nothing
-// was prepared) and time, and the launch's context.
+// was prepared) and time, and the launch's context; prototype for a mount_unsafe or startup_failed
+// refusal of a launch whose frozen design policy pins a prototype (its hold keeps this message when
+// published, PROTOTYPE_HOLDS). Its other refusals (a disabled sandbox, no bubblewrap, ...) are held as any launch's.
+// unbound for any refusal of a launch whose design is unbound (agentLaunchFor): its context names the checkpoint's snapshot, but its
+// step's handler came from another file read (or none was read), so it is held natively too, with this message, never through a
+// decision request.
 export function refusalHold(launch: AgentLaunch, reason: SandboxRefusalReason, launchId = randomBytes(16).toString('hex')): AgentHold {
-  return { kind: 'needs_human', code: SANDBOX_UNAVAILABLE, message: `${WORKFLOW_SANDBOX_STOP} (${reason}).`, refusal: { reason, launch_id: launchId, refused_at: new Date().toISOString(), context: launch.context } };
+  const prototype = typeof launch.design === 'object' && launch.design?.prototype != null && PROTOTYPE_HOLDS.includes(reason);
+  return {
+    kind: 'needs_human', code: SANDBOX_UNAVAILABLE, message: `${WORKFLOW_SANDBOX_STOP} (${reason}).`, refusal: { reason, launch_id: launchId, refused_at: new Date().toISOString(), context: launch.context },
+    ...(prototype ? { prototype: true as const } : {}), ...(launch.design === 'unbound' ? { unbound: true as const } : {}),
+  };
 }
 

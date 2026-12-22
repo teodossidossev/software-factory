@@ -228,6 +228,14 @@ function scrubbed(value: unknown): unknown {
 }
 
 // The job's session with its worktree as cwd; idle: the end of its queue (TurnsPart's #idle).
+// The guarded launch of an Implementer turn of kind (agentLaunchFor in its role; none for a classic claim). An Implement or Fix
+// turn's (an implementation, a resumed one too) carries the run's frozen design policy from the snapshot its recovery verified and
+// bound to the checkpoint, the one its context names (design: null without one; unbound or unverified without that recovery, and
+// the launch then refuses, mount_unsafe).
+export async function implementerLaunch(ports: AdapterPorts, job: Job, kind: TurnKind): Promise<AgentLaunch | undefined> {
+  return (await agentLaunchFor(ports, job, kind === 'implementation' ? 'implementer' : kind)).agentLaunch;
+}
+
 export function createImplementerSession(ports: AdapterPorts, job: Job, workspace: Workspace, idle: (outcome: IdleOutcome) => Promise<void>): ImplementerSession {
   return new ImplementerAdapter(ports, job, workspace, idle).session;
 }
@@ -273,9 +281,11 @@ class ImplementerAdapter {
         skills: async () => ((await pinBearing(jobs.dir(name, ticket))) ? [] : implementerSkills(config.stateDir, jobs.eventsPath(name, ticket))),
         // Built by the session's first turn, again for every session the factory creates, with
         // the session's own temporary folder kept; under the wrapper (the sandbox on) its skills readable.
-        pathDenials: (sessionTmp) => pathDenials({
+        // A workflow run's Implement and Fix turns read the prototype their guarded launch mounts (mounted: agent-runs.ts's
+        // launchMounts of the turn's own launch, from the policy that launch carries; never a snapshot read of its own).
+        pathDenials: (sessionTmp, mounted) => pathDenials({
           session: 'job', workspace: name, checkout: workspace.workCheckout, worktree: cwd, sessionTmp, stateDir: config.stateDir, worktreeRoot: config.worktreeRoot,
-          wrappedSkills: config.sandbox !== undefined,
+          wrappedSkills: config.sandbox !== undefined, mounted,
         }),
         // A workflow claim's guarded launch of each turn, in the turn's role (turnKind), from the job as
         // it is then (the claim's job when it can no longer be read: never the classic wrapper).
@@ -474,10 +484,9 @@ class ImplementerAdapter {
     });
   }
 
-  // The guarded launch of the turn about to start (the job as it is now, else the claim's), in its role.
+  // The guarded launch of the turn about to start (the job as it is now, else the claim's), in its role (implementerLaunch).
   async #agentLaunch(claimed: Job): Promise<AgentLaunch | undefined> {
     const job = (await this.#ownJob()) ?? claimed;
-    const kind = await turnKind(job, this.#cwd);
-    return (await agentLaunchFor(this.#ports, job, kind === 'implementation' ? 'implementer' : kind)).agentLaunch;
+    return implementerLaunch(this.#ports, job, await turnKind(job, this.#cwd));
   }
 }

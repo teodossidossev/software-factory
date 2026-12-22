@@ -8,7 +8,10 @@
 // A launch never stops over its model. A file of the run that cannot be read is logged and leaves the
 // setting. So does a step that holds what the loader refuses (src/workflow-graph.ts's modelProblems),
 // which only a snapshot frozen before that check can.
-import { type ModelLaunch, resolveWorkflowModel, takesModel } from '../workflow-agent.js';
+//
+// The read of the frozen run (frozenRun, stepOf) is shared with the command launches' settings
+// (workflow-command-settings.ts), which log an unreadable run in their own words.
+import { type ActionBinding, type ModelLaunch, resolveWorkflowModel, takesModel } from '../workflow-agent.js';
 import type { Job } from '../jobs.js';
 import { READ_ONLY_SCRUB } from '../workflow-checkpoint-budget.js';
 import { activeAttempts, type WorkflowCheckpointV1 } from '../workflow-checkpoint-schema.js';
@@ -36,11 +39,11 @@ export interface StepModel {
 
 const TURN_HANDLERS: readonly string[] = ['implement', 'fix', 'mr_text'] satisfies ModelLaunch[];
 
-// A step of the frozen flow: its resolved action handler and the group it is a child of.
-interface FrozenStep { step: Step; handler: string | undefined; parent: Group | undefined }
+// A step of the frozen flow: its action binding with its handler, and the group it is a child of.
+export interface FrozenStep { step: Step; action: ActionBinding | undefined; handler: string | undefined; parent: Group | undefined }
 
 // The frozen run a selection reads, its steps in flow order; checkpoint: undefined when there is none yet.
-interface FrozenRun { workflow: EffectiveWorkflow; steps: FrozenStep[]; checkpoint: WorkflowCheckpointV1 | undefined }
+export interface FrozenRun { workflow: EffectiveWorkflow; steps: FrozenStep[]; checkpoint: WorkflowCheckpointV1 | undefined }
 
 // The factory setting a launch uses without a frozen step.
 function settingOf(ports: StepModelPorts, handler: ModelLaunch): StepModel {
@@ -49,7 +52,8 @@ function settingOf(ports: StepModelPorts, handler: ModelLaunch): StepModel {
 }
 
 // The job's run while it is on the workflow engine (the file's header); undefined otherwise.
-async function frozenRun(ports: StepModelPorts, given: Job): Promise<FrozenRun | undefined> {
+// unreadable: logs a run that cannot be read in place of the model launches' own line.
+export async function frozenRun(ports: StepModelPorts, given: Job, unreadable?: (error: unknown) => void): Promise<FrozenRun | undefined> {
   const { workspace, ticket } = given;
   try {
     const job = await ports.store.jobs.read(workspace, ticket);
@@ -64,12 +68,20 @@ async function frozenRun(ports: StepModelPorts, given: Job): Promise<FrozenRun |
     }
     const { workflow } = snapshot.payload;
     const actions = workflow.bindings.actions ?? {};
-    const steps = place(workflow.flow).flatMap(({ node, ancestors }): FrozenStep[] => (isGroup(node) ? [] : [{
-      step: node, handler: Object.hasOwn(actions, node.action) ? actions[node.action]!.handler : undefined, parent: ancestors.at(-2) as Group | undefined,
-    }]));
+    const steps = place(workflow.flow).flatMap(({ node, ancestors }): FrozenStep[] => {
+      if (isGroup(node)) {
+        return [];
+      }
+      const action = Object.hasOwn(actions, node.action) ? actions[node.action] : undefined;
+      return [{ step: node, action, handler: action?.handler, parent: ancestors.at(-2) as Group | undefined }];
+    });
     return { workflow, steps, checkpoint };
   } catch (error) {
-    console.error(`${workspace}/${ticket}: the workflow run cannot be read; the launch uses the factory's model setting:`, error);
+    if (unreadable !== undefined) {
+      unreadable(error);
+    } else {
+      console.error(`${workspace}/${ticket}: the workflow run cannot be read; the launch uses the factory's model setting:`, error);
+    }
     return undefined;
   }
 }
@@ -80,16 +92,15 @@ function modelOf(ports: StepModelPorts, run: FrozenRun | undefined, at: FrozenSt
   if (run === undefined || at === undefined) {
     return settingOf(ports, launch);
   }
-  const { step, handler, parent } = at;
-  const { executors = {}, actions = {} } = run.workflow.bindings;
-  const action = Object.hasOwn(actions, step.action) ? actions[step.action] : undefined;
+  const { step, action, handler, parent } = at;
+  const { executors = {} } = run.workflow.bindings;
   const literal = typeof step.model === 'string';
   const untaken = literal && !takesModel(Object.hasOwn(executors, step.executor) ? executors[step.executor] : undefined, action);
   const differs = parent?.kind === 'parallel' && run.steps.some((other) => other.parent === parent && other.handler === handler && (other.step.model ?? null) !== (step.model ?? null));
   return untaken || differs ? settingOf(ports, launch) : { model: resolveWorkflowModel(step, action, ports.settings.config), literal };
 }
 
-const stepOf = (run: FrozenRun, stepId: string): FrozenStep | undefined => run.steps.find((each) => each.step.id === stepId);
+export const stepOf = (run: FrozenRun, stepId: string): FrozenStep | undefined => run.steps.find((each) => each.step.id === stepId);
 
 // The step of one of the handlers the workflow stands on: one whose attempt runs (the cursor's, or a
 // child's of a parallel attempt), else the cursor's own.

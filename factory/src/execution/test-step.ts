@@ -8,14 +8,14 @@
 // merges (src/merge-check.ts) in a temporary detached worktree at the target's commit
 // (<worktreeRoot>/<workspace>/.tests-merge-<ticket>-<random>), removed however the run ends and
 // before its end applies. A conflict or any other failure to build the merge runs on the worktree,
-// as does the quality floor's Retry (TestsContext.onWorktree).
+// as does the quality floor's Retry (TestsContext.onWorktree). On the workflow engine the frozen
+// workflow's own limit, lane and merged choice come before these settings (workflow-command-settings.ts).
 // A run whose tree (the commit_tree, or the merge's) an earlier run of the job passed on with exactly
 // the same command runs nothing: its record and its tests_reused event say which run it took over.
 // The run's unified result carries its command's proof: the tree the command saw (on the worktree
 // captured under the Git lock before the command's clock starts, or at a reuse's lookup; on the
 // merge its tree), and a reuse's original pass when its result proves it (reusedSource); its id
 // goes back onto the record (attachCommandResult) before the tests event.
-import { DEFAULT_TEST_TIMEOUT_MS } from '../config.js';
 import { targetBranch } from '../continues.js';
 import type { DecisionNote } from '../decision-records.js';
 import { FactoryError } from '../errors.js';
@@ -31,6 +31,7 @@ import { OutputTail } from '../result-evidence.js';
 import { attachCommandResult, type CommandRun, recordCommandRun, worktreeProofTree } from './test-result-hooks.js';
 import { reusedSource } from './workflow-command-adapters.js';
 import { commandGuardFor, type GuardedCommand, launchRefusal } from './workflow-command-launch.js';
+import { type TestLaunchSettings, testLaunchSettings } from './workflow-command-settings.js';
 import type { WorkflowPorts } from './workflow-dispatch-recovery.js';
 import { guardedHold, guardedStopMessage } from './workflow-guarded-decisions.js';
 import type { JobStorePort, LivePort, LockPort, RunnerPort, SettingsPort, StopPort } from './ports.js';
@@ -209,11 +210,13 @@ export class TestStep {
     // frozen claim (a Move's test stays classic); its prelaunch refusal comes before any reuse, lane or spawn.
     const guard = context.classic === true ? undefined : await commandGuardFor(this.#workflowPorts(), job, 'tests');
     const refused = guard !== undefined && launchRefusal(guard.launch) !== undefined;
+    // The run's limit, lane and merged-tree choice, selected once for the guard's step (never throws).
+    const launch = await testLaunchSettings(this.#workflowPorts(), job, guard);
     // Set just before runTestCommand is entered: past it, a failure is never a prelaunch refusal.
     let launched = false;
     try {
       // A refused launch builds no merge either: it runs nothing. Nor does a run held on the worktree.
-      place = refused || context.onWorktree === true ? { kind: 'run', cwd: job.worktree! } : await this.#place(job, workspace, run, signal);
+      place = refused || context.onWorktree === true ? { kind: 'run', cwd: job.worktree! } : await this.#place(job, workspace, run, signal, launch.merged);
       if (place.kind === 'aborted') {
         result = { aborted: true };
       } else if (place.kind === 'left') {
@@ -246,7 +249,7 @@ export class TestStep {
           const denials = await pathDenials({ session: 'job', workspace: job.workspace, checkout: workspace.workCheckout, worktree: place.cwd, stateDir: settings.config.stateDir, worktreeRoot: settings.config.worktreeRoot });
           // On the worktree the proof's tree is captured in the lane, before the command's clock.
           const capture = place.merge === undefined ? () => worktreeProofTree(locks, job, tree) : undefined;
-          result = await this.#inLane(job, command, run, denials.sandbox.denyRead, place.cwd, signal, shadow, capture, guard, () => (launched = true));
+          result = await this.#inLane(job, launch, command, run, denials.sandbox.denyRead, place.cwd, signal, shadow, capture, guard, () => (launched = true));
           reached = true;
         }
       }
@@ -293,8 +296,10 @@ export class TestStep {
     return { store, locks, settings };
   }
 
-  // Where the run goes. On the merge when the workspace has test_merged (as the registry holds it
-  // now; one that cannot be read counts as without), the job builds on no other ticket, its target
+  // Where the run goes. On the merge when wanted says so (the workflow's own literal, or false for a
+  // quality floor's Retry replayed after its runner ended, workflow-command-settings.ts; undefined: when
+  // the workspace has test_merged, as the registry holds it now; one that cannot be read counts as
+  // without), the job builds on no other ticket, its target
   // moved since its base and the iteration has a commit_tree: the leftovers of earlier runs on the
   // merge removed, the change as a commit (#changeCommit), a detached worktree at the target's commit
   // and the merge of that commit in it, as the merge check builds its own; then one tests_merge
@@ -302,14 +307,14 @@ export class TestStep {
   // removed (left, with why, when that removal fails or cannot be verified). An abort during it:
   // aborted, no event, its worktree removed. Otherwise: the job's worktree. Removes its worktree
   // before it throws (only a failed tests_merge append throws; a failed removal joins its message).
-  async #place(job: Job, workspace: Workspace, run: string, signal: AbortSignal): Promise<RunPlace> {
+  async #place(job: Job, workspace: Workspace, run: string, signal: AbortSignal, wanted: boolean | undefined): Promise<RunPlace> {
     const { settings, locks } = this.#ports;
     const { workspace: name, ticket, iteration, base_commit: base, target_commit: target } = job;
     const onWorktree: RunPlace = { kind: 'run', cwd: job.worktree! };
     if (base === null || target === null || target === base || job.builds_on !== null) {
       return onWorktree;
     }
-    if ((await settings.resolve(name).catch(() => undefined))?.testMerged !== true) {
+    if ((wanted ?? (await settings.resolve(name).catch(() => undefined))?.testMerged) !== true) {
       return onWorktree;
     }
     const tree = (await this.#store.jobs.readMeta(name, ticket, iteration).catch((error: unknown) => (console.error(error), undefined)))?.commit_tree;
@@ -375,21 +380,21 @@ export class TestStep {
     return meta?.base_commit !== undefined && meta.base_commit === job.base_commit ? meta.commit_tree : undefined;
   }
 
-  // The command in the machine-wide test lane (src/test-lane.ts) when SF_TEST_LANE is on: a wait
+  // The command in the machine-wide test lane (src/test-lane.ts) when launch.lane is on: a wait
   // says so (tests_waiting), an abort during it ends the run as aborted, and a lane that cannot be
   // taken lets the run go on without it (tests_lane_skipped); a failed tests_waiting append rejects.
   // From the grant on (at once without the lane): the tests_started event, then the command in cwd
-  // (the merge's worktree or the job's), whose record and SF_TEST_TIMEOUT_MS start at the grant,
+  // (the merge's worktree or the job's), whose record and limit (launch.timeoutMs) start at the grant,
   // its output also kept in shadow.output, and the lane let go however the run ends. capture (a run
   // on the worktree): the proof's tree, taken once the lane is held, before the grant's clock.
   // guard: a workflow claim's guarded launch, which runs the command (runTestCommand's guard).
   // launched: called just before runTestCommand is entered. Once the command ran, its result stands: a
   // lane that cannot be released then is logged, never thrown (the run is not a prelaunch failure).
-  async #inLane(job: Job, command: string, run: string, hidden: readonly string[], cwd: string, signal: AbortSignal, shadow: CommandRun, capture?: () => Promise<string | undefined>, guard?: GuardedCommand, launched?: () => void): Promise<TestsResult> {
+  async #inLane(job: Job, launch: TestLaunchSettings, command: string, run: string, hidden: readonly string[], cwd: string, signal: AbortSignal, shadow: CommandRun, capture?: () => Promise<string | undefined>, guard?: GuardedCommand, launched?: () => void): Promise<TestsResult> {
     const { config } = this.#ports.settings;
     const { workspace: name, ticket, iteration } = job;
     let lane: TestLane | undefined;
-    if (config.testLane === true) {
+    if (launch.lane) {
       let waitFailed = false;
       try {
         lane = await takeTestLane({
@@ -428,7 +433,7 @@ export class TestStep {
       const output = new OutputTail();
       shadow.output = output;
       launched?.();
-      ran = await runTestCommand({ command, cwd, hidden, timeoutMs: config.testTimeoutMs ?? DEFAULT_TEST_TIMEOUT_MS, since: granted, signal, onOutput: (chunk) => output.push(chunk), ...(guard !== undefined ? { guard } : {}) });
+      ran = await runTestCommand({ command, cwd, hidden, timeoutMs: launch.timeoutMs, since: granted, signal, onOutput: (chunk) => output.push(chunk), ...(guard !== undefined ? { guard } : {}) });
       return ran;
     } finally {
       await lane?.release().catch((error: unknown) => {

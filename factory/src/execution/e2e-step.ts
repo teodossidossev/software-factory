@@ -4,13 +4,13 @@
 // e2e lock, src/e2e-lock.ts, held around the run only), registered as the job's running review, and
 // its end under the lock: a pass goes on through the caller's passed; a failure is an E2E Fix, past
 // E2E_FIX_ROUNDS a stop (e2e_failed); a run that could not happen stops the job (e2e_unavailable).
-// Its e2e_started event names the run's limit (timeout_ms), and each first Cypress spec header of
+// Its e2e_started event names the run's limit (timeout_ms: on the workflow engine the frozen step's
+// own before SF_E2E_TIMEOUT_MS, workflow-command-settings.ts), and each first Cypress spec header of
 // its output is an e2e_progress event (src/cypress-progress.ts), written before the run's end.
 // The run's unified result carries its command's proof, its tree captured under the Git lock once
 // the e2e lock is held, before the command's clock starts; its id goes back onto the record
 // (attachCommandResult) before the e2e event.
 import { join } from 'node:path';
-import { DEFAULT_E2E_TIMEOUT_MS } from '../config.js';
 import { CypressProgress } from '../cypress-progress.js';
 import { E2E_FAILED, E2E_FIX_ROUNDS, E2E_UNAVAILABLE, e2eFixContent, type E2eRecord, type E2eResult, runE2eCommand } from '../e2e-command.js';
 import { E2E_LOCK_FILE, type E2eLock, takeE2eLock } from '../e2e-lock.js';
@@ -27,6 +27,7 @@ import { attachCommandResult, type CommandRun, recordCommandRun, worktreeProofTr
 import type { TestsContext, TestStepPorts } from './test-step.js';
 import { baselineFixContent, baselineOptIn, runE2eBaseline } from './e2e-baseline.js';
 import { commandGuardFor, type GuardedCommand, INTEGRITY_CHANGED_REASON, launchRefusal } from './workflow-command-launch.js';
+import { type E2eLaunchSettings, e2eLaunchSettings } from './workflow-command-settings.js';
 import { stopInvalidRecovery, type WorkflowPorts } from './workflow-dispatch-recovery.js';
 import { E2E_BASELINE_INCONCLUSIVE } from './workflow-dispatch.js';
 import { guardedHold, guardedStopMessage } from './workflow-guarded-decisions.js';
@@ -145,9 +146,11 @@ export class E2eStep {
     // The E2E comparison of a workflow claim whose frozen workflow opts its e2e command into it (src/execution/e2e-baseline.ts),
     // asked of the step the guarded launch runs (its declarations, hooks and attempt), never another e2e step of the workflow.
     const baseline = guard !== undefined && (await baselineOptIn(this.#workflowPorts(), job, guard.launch.context.step_id));
+    // The run's limit and its comparison's, selected once for the guard's step (never throws).
+    const launch = await e2eLaunchSettings(this.#workflowPorts(), job, guard);
     let result: E2eResult;
     try {
-      result = await this.#locked(job, workspace, settings, running.controller.signal, run, shadow, progress.reader, guard, baseline);
+      result = await this.#locked(job, workspace, settings, launch,running.controller.signal, run, shadow, progress.reader, guard, baseline);
     } catch (error) {
       // Not one of the reasons #locked gives (an event that could not be written): no run.
       result = this.#unavailable(settings, run, `the e2e run could not be prepared: ${errorMessage(error)}`);
@@ -192,7 +195,7 @@ export class E2eStep {
   // is compared with the job's frozen target in the same grant, before the lock is let go
   // (runE2eBaseline: the comparison to shadow.comparison; a cancellation during it is aborted, an
   // integrity change the guard's sandbox_integrity_changed stop on the run's record).
-  async #locked(job: Job, workspace: Workspace, settings: E2eRunSettings, signal: AbortSignal, run: string, shadow: CommandRun, progress: CypressProgress, guard?: GuardedCommand, baseline = false): Promise<E2eResult> {
+  async #locked(job: Job, workspace: Workspace, settings: E2eRunSettings, { timeoutMs, boundedProbes }: E2eLaunchSettings, signal: AbortSignal, run: string, shadow: CommandRun, progress: CypressProgress, guard?: GuardedCommand, baseline = false): Promise<E2eResult> {
     const { config } = this.#ports.settings;
     const { workspace: name, ticket, iteration } = job;
     if (guard !== undefined && launchRefusal(guard.launch) !== undefined) {
@@ -248,12 +251,12 @@ export class E2eStep {
       const classicTree = meta.base_commit !== undefined && meta.base_commit === job.base_commit ? meta.commit_tree : undefined;
       const tree = await worktreeProofTree(this.#ports.locks, job, classicTree);
       shadow.proof = tree === undefined ? {} : { tree };
-      // SF_E2E_TIMEOUT_MS and the run's record start once the lock is held and the tree captured,
+      // The limit (timeoutMs) and the run's record start once the lock is held and the tree captured,
       // by the clock: the e2e_started event, the port probes, the setup and the sandbox's
-      // preparation count.
+      // preparation count, and with the frozen step's own limit the probes after a failure
+      // (boundedProbes).
       const granted = Date.now();
       const ports = [...settings.ports];
-      const timeoutMs = config.e2eTimeoutMs ?? DEFAULT_E2E_TIMEOUT_MS;
       await this.#store.jobs.appendEvent(name, ticket, { ts: now(), iteration, type: 'e2e_started', run, command: settings.command, ports, timeout_ms: timeoutMs });
       ran = await runE2eCommand({
         command: settings.command, cwd: job.worktree!, hidden, ports, changed: changedPaths(meta), baseCommit, timeoutMs, since: granted, signal,
@@ -265,7 +268,7 @@ export class E2eStep {
             console.error(`${name}/${ticket}: the e2e output could not be read for its progress: ${errorMessage(error)}`);
           }
         },
-        onArtifacts: (artifacts) => (shadow.artifacts = artifacts), ...(guard !== undefined ? { guard } : {}), ...(baseline ? { specReport: true } : {}),
+        onArtifacts: (artifacts) => (shadow.artifacts = artifacts), ...(guard !== undefined ? { guard } : {}), ...(baseline ? { specReport: true } : {}), ...(boundedProbes ? { boundedProbes } : {}),
       });
       if (baseline && guard !== undefined && !ran.aborted && ran.record.outcome === 'failed' && ran.record.stop_code === undefined) {
         const compared = await runE2eBaseline({

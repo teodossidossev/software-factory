@@ -24,7 +24,9 @@
 // its skills, src/workflow-skills.ts: by source ID its commit, content_sha256 and registered
 // skills map; {} for none); a classic claim's payload has no skill_pins, so its digest is as it
 // was. An opted-in workflow claim (limits.calibrated_budget) adds budget_fuse last
-// (src/workflow-budget.ts's FrozenBudgetFuse); a classic or opted-out claim has none. The digest is the lowercase SHA-256 of the payload as
+// (src/workflow-budget.ts's FrozenBudgetFuse); a classic or opted-out claim has none. A workflow
+// claim with a design claim adds design_principles (src/workflow-principles.ts's DesignPrinciples),
+// checked on read for its shape and consistency, and refused on a classic job; any other has none. The digest is the lowercase SHA-256 of the payload as
 // compact JSON with every object's keys sorted by code unit (arrays keep their order). The
 // workflow keeps setting names and credential mappings (destination name to {env} source), never
 // an environment value; a registry command is kept as its fingerprint only.
@@ -49,6 +51,7 @@ import { type Floor, type FloorReport, validateQualityFloor } from './workflow-q
 import { type Group, isGroup, type Step, type Template } from './workflow-schema.js';
 import { type SkillPins, skillPinsProblem, skillPinsSchema } from './workflow-skills.js';
 import { budgetFuseSchema, type FrozenBudgetFuse } from './workflow-budget.js';
+import { type DesignPrinciples, parseDesignPrinciples } from './workflow-principles.js';
 
 export const SNAPSHOT_FILE = 'workflow.snapshot.json';
 
@@ -71,6 +74,8 @@ export type WorkflowSnapshotV1 = {
   // An opted-in workflow claim's budget fuse (src/workflow-budget.ts); absent on a classic claim and
   // an opted-out one.
   budget_fuse?: FrozenBudgetFuse;
+  // A workflow claim's frozen design policy (src/workflow-principles.ts); absent without a design claim.
+  design_principles?: DesignPrinciples;
 };
 
 // A workflow claim's skills (src/workflow-skills.ts's skillClaim): the registered IDs the
@@ -214,7 +219,12 @@ export function parseSnapshot(bytes: Buffer, engine?: SnapshotEngine): VerifiedS
   }
   const pinned = Object.hasOwn(payload, 'skill_pins');
   const fused = Object.hasOwn(payload, 'budget_fuse');
-  if (!hasKeys(payload, [...PAYLOAD_KEYS, ...(pinned ? ['skill_pins'] : []), ...(fused ? ['budget_fuse'] : [])])) {
+  const designed = Object.hasOwn(payload, 'design_principles');
+  if (!hasKeys(payload, [...PAYLOAD_KEYS, ...(pinned ? ['skill_pins'] : []), ...(fused ? ['budget_fuse'] : []), ...(designed ? ['design_principles'] : [])])) {
+    throw malformed();
+  }
+  const design = designed ? parseDesignPrinciples(payload.design_principles) : undefined;
+  if (designed && (design === undefined || engine === 'classic')) {
     throw malformed();
   }
   let workflow: Template;
@@ -251,7 +261,7 @@ export function parseSnapshot(bytes: Buffer, engine?: SnapshotEngine): VerifiedS
     digest: value.digest,
     payload: {
       schema_version: 1, template_id: workflow.id, workflow, required_check_ids: checks as RequiredCheck[], floor_gaps: gaps as 'review'[], command_fingerprints: prints as Record<string, string | null>,
-      ...(pins?.success === true ? { skill_pins: pins.data } : {}), ...(fuse?.success === true ? { budget_fuse: fuse.data as FrozenBudgetFuse } : {}),
+      ...(pins?.success === true ? { skill_pins: pins.data } : {}), ...(fuse?.success === true ? { budget_fuse: fuse.data as FrozenBudgetFuse } : {}), ...(design !== undefined ? { design_principles: design } : {}),
     },
   };
 }
@@ -278,6 +288,14 @@ export function fuseSnapshotBytes(bytes: Buffer, fuse: FrozenBudgetFuse): Buffer
   const { payload } = JSON.parse(bytes.toString('utf8')) as { payload: WorkflowSnapshotV1 };
   const fused: WorkflowSnapshotV1 = { ...payload, budget_fuse: fuse };
   return Buffer.from(`${JSON.stringify({ digest: workflowSnapshotDigest(fused), payload: fused }, null, 2)}\n`, 'utf8');
+}
+
+// Prepared snapshot bytes with a design claim's frozen policy added to the payload and the digest
+// computed again over it.
+export function designSnapshotBytes(bytes: Buffer, policy: DesignPrinciples): Buffer {
+  const { payload } = JSON.parse(bytes.toString('utf8')) as { payload: WorkflowSnapshotV1 };
+  const designed: WorkflowSnapshotV1 = { ...payload, design_principles: policy };
+  return Buffer.from(`${JSON.stringify({ digest: workflowSnapshotDigest(designed), payload: designed }, null, 2)}\n`, 'utf8');
 }
 
 // Every step of the flow, depth first.

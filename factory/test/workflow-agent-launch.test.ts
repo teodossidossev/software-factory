@@ -154,8 +154,9 @@ test('the acknowledgement comes before the provider: a wrapper that acknowledges
 });
 
 test('no acknowledgement within its deadline: the wrapper is stopped, the provider never started, a refusal; an acknowledgement after the attempt was cancelled runs nothing and holds nothing', async () => {
+  // The deadline refuses for good (Acknowledgement's expire): a line after it would count for nothing.
   const late = await spawnThrough('sleep 5', { ackMs: 200 });
-  assert.deepEqual([late.ack, late.started], ['waiting', false]);
+  assert.deepEqual([late.ack, late.started], ['refused', false]);
   assert.ok(late.hold?.code === 'sandbox_unavailable' && late.hold.refusal.reason === 'startup_failed');
   // The right acknowledgement, for an attempt cancelled meanwhile (the session closed), from a wrapper
   // that would start the provider: refused, never approved, stopped; no hold.

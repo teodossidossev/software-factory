@@ -83,7 +83,7 @@ import { readClassicProof } from './classic-proof.js';
 import { type CheckRecord, checkerWords, CheckStore, checkLines, checkSettings, codexSettings, commitCheck, drainCheckAttempts, gateReader, manualCheckSettings, recordVerdict, refuseDraft, runTaskCheck, TaskChecks } from './task-check.js';
 import { AutoChecks, planCheck } from './task-check-auto.js';
 import { readOnlyPlanCheck } from './plan-revision-admission.js';
-import { checkPlanApproval } from './plan-approval.js';
+import { queuePlanApproval as principlesQueueApproval } from './workflow-principles.js';
 import { coordinatorQuestions, runRevision } from './task-check-codex.js';
 import { TicketHistory } from './ticket-history.js';
 import { parseFrontMatter, readTask, TASK_DIR, TICKET_DESCRIPTION, TICKET_PATTERN } from './task-file.js';
@@ -982,8 +982,8 @@ function newestJob(all: Job[]): string | undefined {
   return all.map((job) => job.created_at).sort().at(-1);
 }
 
-// The run queue's plan approval of a queued ticket (sf serve, sf health): checkPlanApproval of its saved Task file, read through history (in a view, through its look's reads).
-const queuePlanApproval = (history: TicketHistory): PlanApprovalCheck => async (workspace, ticket, reads) => void (await checkPlanApproval(await (reads?.workspace(workspace, resolveWorkspace) ?? resolveWorkspace(workspace)), ticket, configDir(), history, undefined, reads));
+// The run queue's plan approval of a queued ticket (sf serve, sf health): checkPlanApproval of its saved Task file, read through history; in a view (through its look's reads), its principle waivers' approval too, in every mode.
+const queuePlanApproval = (history: TicketHistory): PlanApprovalCheck => principlesQueueApproval(history, (name) => resolveWorkspace(name), configDir);
 
 // The run queue as sf health sees it: a read-only RunQueue of its own, the plan checks as stored, with the revision's holds and the plan approvals.
 async function localQueueFacts(config: Config): Promise<QueueFacts> {

@@ -7,19 +7,23 @@
 // and queued claims freeze; the frozen reviewer flags match the classic engine's choice at the
 // claim; where the workspace requires plan approval, every new claim (manual, queued, canary,
 // Restart with or without kept files) needs the approval of the exact text it read, and an edit after
-// it reaches none of the first copies. Those tests run a real Execution in this process (the fake Claude Code as the
+// it reaches none of the first copies; a Task's design claim is admitted, approved, frozen and published at every claim,
+// and its Implement and Fix launches mount the pinned prototype (the section at the end). Those tests run a real Execution in this process (the fake Claude Code as the
 // Implementer, its turn held so no review starts) and abort their live jobs at the end. The last
 // runs sf serve with the fake Claude and the fake Codex through each setting's first review round
 // and checks the reviewers that ran against the frozen flags.
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { type ChildProcess, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
-import { cp, lstat, mkdir, readdir, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { chmod, cp, link, lstat, mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
+import { createServer, type Server } from 'node:net';
+import { tmpdir } from 'node:os';
 import { basename, delimiter, dirname, join } from 'node:path';
 import { mock, test } from 'node:test';
-import type { Config } from '../src/config.js';
+import { type Config, sandboxSettings } from '../src/config.js';
+import type { IdleOutcome } from '../src/session.js';
 import { Execution } from '../src/execution.js';
 import { type Job, JobStore, TERMINAL_STATES } from '../src/jobs.js';
 import { approvePlan } from '../src/plan-approval.js';
@@ -42,7 +46,23 @@ import { pinnedLaunch } from '../src/execution/workflow-skill-launch.js';
 import { saveWorkflowOverlay } from '../src/workflow-overlay.js';
 import { isGroup, type Node, type Step } from '../src/workflow-schema.js';
 import { STOCK_EDGES } from '../src/workflow-graph.js';
-import { call, codexScript, type Env, FAKE, fakeCodex, git, newEnv, newRepo, processEnv, reviewScript, script, serve, stop, task, waitFor } from './support/harness.js';
+import { call, codexScript, type Env, FAKE, fakeCodex, fakeLog, git, newEnv, newRepo, probeLog, processEnv, reviewLog, reviewScript, script, serve, stop, task, waitFor } from './support/harness.js';
+import { canonicalStop, STOPS } from '../src/stops.js';
+import type { ExclusiveScope } from '../src/execution.js';
+import { GuardedClaudeSpawn, guardedTurn } from '../src/execution/agent-runs.js';
+import { createImplementerSession, implementerLaunch, turnKind } from '../src/execution/implementer-adapter.js';
+import { ACK_PREFIX, Acknowledgement, type AgentLaunch, prepareGuardedLaunch, refusalHold } from '../src/execution/workflow-agent-launch.js';
+import { heldError } from '../src/execution/agent-holds.js';
+import { GuardRefusal } from '../src/protected-paths.js';
+import { withSkills } from '../src/execution/workflow-skill-launch.js';
+import { statusOf } from '../src/http.js';
+import { QueueStore, RunQueue } from '../src/queue.js';
+import { Setup } from '../src/setup.js';
+import type { TurnError } from '../src/turn-failure.js';
+import { CHECKPOINT_FILE } from '../src/workflow-checkpoint-schema.js';
+import { designClaim, queuePlanApproval } from '../src/workflow-principles.js';
+import { taskWorkflow } from '../src/task-workflow.js';
+import { WorkflowError } from '../src/workflow.js';
 
 const TIMEOUT = { timeout: 90_000 };
 
@@ -64,7 +84,8 @@ const BASE: Config = {
 
 // A workspace "app" with the registry entry's extra fields, the settings folder this process reads
 // (SF_CONFIG_DIR), and an Execution whose Implementer's first turn waits long enough for the test.
-async function world(name: string, entry: Record<string, unknown> = {}, settings: Partial<Config> = {}): Promise<World> {
+// runnerEnv: what the job runners' environment adds or replaces.
+async function world(name: string, entry: Record<string, unknown> = {}, settings: Partial<Config> = {}, runnerEnv: NodeJS.ProcessEnv = {}): Promise<World> {
   const env = await newEnv(name);
   const repo = await newRepo(env, `${name}-repo`, false);
   await saveRegistry({ workspaces: { app: { read_checkout: repo, work_checkout: repo, ...entry } } }, env.config);
@@ -72,7 +93,7 @@ async function world(name: string, entry: Record<string, unknown> = {}, settings
   process.env.HOME = env.home;
   process.env.SF_CONFIG_DIR = env.config;
   const config: Config = { ...BASE, stateDir: env.state, worktreeRoot: join(env.state, 'worktrees'), ...settings };
-  const execution = new Execution(config, (workspace) => resolveWorkspace(workspace, env.config), () => {}, '', { launch: runnerLauncher(processEnv(env)), maxRunning: async () => 5 });
+  const execution = new Execution(config, (workspace) => resolveWorkspace(workspace, env.config), () => {}, '', { launch: runnerLauncher({ ...processEnv(env), ...runnerEnv }), maxRunning: async () => 5 });
   return { env, repo, config, execution, jobs: new JobStore(env.state) };
 }
 
@@ -599,8 +620,9 @@ async function workflowWorkspace(world: World, mode: 'workflow' | 'classic' = 'w
 const OVERLAY = 'schema_version: 1\nextends: classic\nsteps:\n  implement: {skills: [tdd, implement]}\n  claude_review: {skills: [frontend-design]}\n';
 
 // Two sources: pstack (tdd with a support file, implement), ux (frontend-design); the overlay selecting them.
-async function skillWorld(name: string): Promise<{ w: World; pstack: Awaited<ReturnType<typeof skillSource>>; ux: Awaited<ReturnType<typeof skillSource>> }> {
-  const w = await world(name);
+// runnerEnv: as world's.
+async function skillWorld(name: string, runnerEnv: NodeJS.ProcessEnv = {}): Promise<{ w: World; pstack: Awaited<ReturnType<typeof skillSource>>; ux: Awaited<ReturnType<typeof skillSource>> }> {
+  const w = await world(name, {}, {}, runnerEnv);
   const pstack = await skillSource(w, 'pstack', { 'skills/tdd/SKILL.md': '---\nname: tdd\n---\nRed, green.\n', 'skills/tdd/ref.md': 'more\n', 'skills/implement/SKILL.md': 'Implement.\n' }, { tdd: 'skills/tdd', implement: 'skills/implement' });
   const ux = await skillSource(w, 'ux', { 'frontend-design/SKILL.md': '---\nname: frontend-design\n---\nDesign.\n' }, { 'frontend-design': 'frontend-design' });
   await writeSkillRegistry(w, [pstack, ux]);
@@ -2375,5 +2397,1239 @@ test('retirement: a discard whose Git lock taking fails after making the lock fi
     await rm(join(w.config.stateDir, 'locks', 'git-app.lock'), { force: true });
     await taking?.undo();
     await shutdown(w);
+  }
+});
+
+// ------------------------------------------------------------------ Design claims (ADR 0006, "Principles and proof")
+
+const PROTO = '<!doctype html>\n<title>flow</title>\n<p>The approved layout.</p>\n';
+const PROTO_NAME = 'flow.html';
+const invalidClaim = (key: string): { code: string; message: string } => ({ code: 'invalid_content', message: `Invalid design claim in ${key}.` });
+const NEEDS_WORKFLOW = { code: 'design_needs_workflow', message: 'The design principles need the workflow engine.' };
+const WAIVER_UNAPPROVED = { code: 'plan_approval_required', message: 'Approve the exact Task revision to use its principle exceptions.' };
+const SOURCE = {
+  unchecked: 'The planning folder or source for prototype could not be checked.',
+  missing: 'The declared prototype was not found.',
+  linked: 'prototype must be a single-link regular file reached through real directories.',
+  large: 'prototype exceeds 4 MiB.',
+  mismatch: 'prototype does not match the declared SHA-256.',
+};
+const BLOCK_HEAD = ['<design-principles>', 'Follow this run’s frozen design policy.'];
+const PROTOTYPE_LINE = `For experience_first, read the approved prototype at /tmp/sf-prototype/${PROTO_NAME} before editing the UI. Use it as the reference for the UI’s layout and interactions. The prototype is read-only.`;
+
+// A world whose planning folder (SF_PLANNING_DIR, read by every claim of this process) is under its home.
+async function designWorld(name: string, runnerEnv: NodeJS.ProcessEnv = {}): Promise<World> {
+  const w = await world(name, {}, {}, runnerEnv);
+  process.env.SF_PLANNING_DIR = planningRoot(w);
+  return w;
+}
+const planningRoot = (world: World): string => join(world.env.home, 'planning');
+const prototypeDir = (world: World, ticket: string, workspace = 'app'): string => join(planningRoot(world), 'prototypes', workspace, ticket);
+const sourceOf = (world: World, ticket: string): string => join(prototypeDir(world, ticket), PROTO_NAME);
+const bytesSha = (bytes: string | Buffer): string => createHash('sha256').update(bytes).digest('hex');
+
+// The planner's prototype of the ticket (these bytes), its SHA-256.
+async function plannedPrototype(world: World, ticket: string, bytes: string | Buffer = PROTO, workspace = 'app'): Promise<string> {
+  await mkdir(prototypeDir(world, ticket, workspace), { recursive: true });
+  await writeFile(join(prototypeDir(world, ticket, workspace), PROTO_NAME), bytes);
+  return bytesSha(bytes);
+}
+const prototypeLine = (digest: string, name = PROTO_NAME): string => `prototype: ${name}@${digest}`;
+const exceptionsLine = (reasons: Record<string, string>): string => `principle_exceptions: ${JSON.stringify(reasons)}`;
+const jobCopyOf = (world: World, ticket: string): string => join(world.jobs.dir('app', ticket), 'prototype', PROTO_NAME);
+// A lone carriage return, U+2028 and U+2029: line breaks to other readers, never to the front matter's (LF and CRLF only).
+const [CR, LS, PS] = [0x0d, 0x2028, 0x2029].map((code) => String.fromCharCode(code)) as [string, string, string];
+// A Unix socket listening at path, bound by its name from its folder (a socket's path is short; the test's folders are not).
+async function socketAt(path: string): Promise<Server> {
+  const cwd = process.cwd();
+  process.chdir(dirname(path));
+  try {
+    const server = createServer();
+    await new Promise<void>((done, fail) => {
+      server.once('error', fail);
+      server.listen(basename(path), () => done());
+    });
+    return server;
+  } finally {
+    process.chdir(cwd);
+  }
+}
+
+test('design claims: every malformed key refuses manual, queued and canary Starts with invalid_content naming it, before the engine\'s refusals and before anything is created; a valid claim on classic is design_needs_workflow (HTTP 409) even when waived; the workflow canary refuses each unwaived review principle and an unapproved waiver', TIMEOUT, async () => {
+  const w = await designWorld('wf-design-claims');
+  try {
+    const digest = await plannedPrototype(w, 'D-1');
+    await plannedPrototype(w, 'D-2');
+    const proto = prototypeLine(digest);
+    const cases: Array<[string, string[]]> = [
+      ['plan_flags', ['plan_flags: ui', proto]],
+      ['plan_flags', ['plan_flags:']],
+      ['plan_flags', ['plan_flags: ""']],
+      ['plan_flags', ['plan_flags: [ui, ui]', proto]],
+      ['plan_flags', ['plan_flags: ["ui"]', proto]],
+      ['plan_flags', ['plan_flags: [ui,]', proto]],
+      ['plan_flags', ['plan_flags: [prove_it_works]']],
+      ['plan_flags', ['plan_flags: [UI]', proto]],
+      ['plan_flags', ['plan_flags: [ui]', 'plan_flags: [ui]', proto]],
+      ['plan_flags', ['plan_flags:', '  - ui', proto]],
+      ['prototype', ['plan_flags: [ui]']],
+      ['prototype', ['plan_flags: [ui]', 'prototype:']],
+      ['prototype', ['plan_flags: [ui]', `prototype: Flow.html@${digest}`]],
+      ['prototype', ['plan_flags: [ui]', `prototype: flow.htm@${digest}`]],
+      ['prototype', ['plan_flags: [ui]', `prototype: ${PROTO_NAME}@${digest.toUpperCase()}`]],
+      ['prototype', ['plan_flags: [ui]', `prototype: ${PROTO_NAME}@${digest.slice(1)}`]],
+      ['prototype', ['plan_flags: [ui]', `prototype: ${PROTO_NAME}`]],
+      ['prototype', ['plan_flags: [ui]', proto, proto]],
+      ['prototype', ['plan_flags: [ui]', `prototype: ${PROTO_NAME}@`, `  ${digest}`]],
+      ['prototype', [proto]],
+      ['prototype', ['plan_flags: [nontrivial]', proto, exceptionsLine({ build_the_lever: 'Small.' })]],
+      ['prototype', ['plan_flags: [ui]', proto, exceptionsLine({ experience_first: 'No UI change after all.' })]],
+      ['principle_exceptions', ['plan_flags: [nontrivial]', 'principle_exceptions: {}']],
+      ['principle_exceptions', ['plan_flags: [nontrivial]', 'principle_exceptions:']],
+      ['principle_exceptions', ['plan_flags: [nontrivial]', 'principle_exceptions: build_the_lever']],
+      ['principle_exceptions', ['plan_flags: [nontrivial]', `principle_exceptions: '${JSON.stringify({ build_the_lever: 'Quoted.' })}'`]],
+      ['principle_exceptions', ['plan_flags: [nontrivial]', `${exceptionsLine({ build_the_lever: 'Small.' })} # a comment`]],
+      ['principle_exceptions', ['plan_flags: [nontrivial]', `${exceptionsLine({ build_the_lever: 'Small.' })} {}`]],
+      ['principle_exceptions', ['plan_flags: [nontrivial]', 'principle_exceptions: {"build_the_lever": "a", "build_the_lever": "b"}']],
+      ['principle_exceptions', ['plan_flags: [nontrivial]', 'principle_exceptions: {"build_the_lever": "a", "build_the_lev\\u0065r": "b"}']],
+      ['principle_exceptions', ['plan_flags: [nontrivial]', exceptionsLine({ redesign_from_first_principles: 'Not flagged.' })]],
+      ['principle_exceptions', ['plan_flags: [nontrivial]', exceptionsLine({ build_the_lever: '   ' })]],
+      ['principle_exceptions', ['plan_flags: [nontrivial]', exceptionsLine({ build_the_lever: '' })]],
+      ['principle_exceptions', ['plan_flags: [nontrivial]', exceptionsLine({ build_the_lever: 'x'.repeat(501) })]],
+      ['principle_exceptions', ['plan_flags: [nontrivial]', 'principle_exceptions: {"build_the_lever": 1}']],
+      ['principle_exceptions', ['plan_flags: [nontrivial]', 'principle_exceptions: ["build_the_lever"]']],
+      ['principle_exceptions', ['plan_flags: [nontrivial]', 'principle_exceptions: {"build_the_lever":', '  "Small."}']],
+      ['principle_exceptions', [exceptionsLine({ build_the_lever: 'No flag.' })]],
+      // A lone carriage return, U+2028 or U+2029 on a key's line, or before the key on its line: refused, never read as no key.
+      ['principle_exceptions', [`principle_exceptions: {"build_the_lever": "One${LS}line"}`]],
+      ['principle_exceptions', [`principle_exceptions: {"build_the_lever": "One${PS}line"}`]],
+      ['principle_exceptions', ['plan_flags: [nontrivial]', `principle_exceptions: {"build_the_lever": "Sm${CR}all."}`]],
+      ['plan_flags', [`plan_flags: [redesign]${CR}# a note`]],
+      ['plan_flags', [`plan_flags: [ui]${LS}`, proto]],
+      ['plan_flags', [`note: first${CR}plan_flags: [redesign]`]],
+      ['prototype', ['plan_flags: [ui]', `${proto}${PS}`]],
+      ['prototype', ['plan_flags: [ui]', `note: first${LS}${proto}`]],
+    ];
+    for (const [key, lines] of cases) {
+      await putTask(w, 'D-1', ...lines);
+      for (const options of [{}, { queued: true }, { canary: true }]) {
+        await assert.rejects(w.execution.start('app', 'D-1', options), invalidClaim(key), `${lines.join(' | ')} ${JSON.stringify(options)}`);
+      }
+      await nothingOf(w, 'D-1');
+    }
+    // Valid claims on the classic engine: refused for the engine before their principles or approval are looked at.
+    for (const lines of [['plan_flags: [redesign]'], ['plan_flags: [ui]', proto], ['plan_flags: [nontrivial]', exceptionsLine({ build_the_lever: 'Unapproved.' })]]) {
+      await putTask(w, 'D-2', ...lines);
+      for (const options of [{}, { queued: true }]) {
+        await assert.rejects(w.execution.start('app', 'D-2', options), NEEDS_WORKFLOW, lines.join(' | '));
+      }
+    }
+    assert.equal(statusOf(NEEDS_WORKFLOW.code), 409);
+    // The canary claims on the workflow engine: each unwaived review principle, then an unapproved waiver.
+    await putTask(w, 'D-2', 'plan_flags: [redesign]');
+    await assert.rejects(w.execution.start('app', 'D-2', { canary: true }), { code: 'invalid_content', message: 'redesign_from_first_principles requires an approved waiver in this release.' });
+    await putTask(w, 'D-2', 'plan_flags: [ui, nontrivial]', proto);
+    await assert.rejects(w.execution.start('app', 'D-2', { canary: true }), { code: 'invalid_content', message: 'build_the_lever requires an approved waiver in this release.' });
+    await putTask(w, 'D-2', 'plan_flags: [ui, nontrivial]', proto, exceptionsLine({ build_the_lever: 'Small.' }));
+    await assert.rejects(w.execution.start('app', 'D-2', { canary: true }), WAIVER_UNAPPROVED);
+    await nothingOf(w, 'D-2');
+    // Approved, the canary claims it.
+    await approve(w, 'D-2');
+    await w.execution.start('app', 'D-2', { canary: true });
+    assert.deepEqual((await readSnapshot(w, 'D-2')).payload.design_principles?.flags, ['ui', 'nontrivial']);
+  } finally {
+    await shutdown(w);
+  }
+});
+
+test('design claims: the forms the grammar allows are taken as written: comments and outer quotes on plan_flags and prototype, spaces in the list, [] or no key for no claim, a reason of 500 characters, " #" kept inside a reason, keys decoded from escapes', () => {
+  const head = (...lines: string[]): string => task('D-9', 'T').replace('---\n', `---\n${lines.map((line) => `${line}\n`).join('')}`);
+  const digest = 'a'.repeat(64);
+  assert.equal(designClaim(head()), undefined);
+  assert.equal(designClaim(head('plan_flags: []')), undefined);
+  assert.equal(designClaim(head('plan_flags: [ ]  # none yet')), undefined);
+  assert.deepEqual(designClaim(head('plan_flags: \'[ui , nontrivial]\' # flags', `prototype: "flow.html@${digest}" # the approved one`, 'principle_exceptions: {"build_\\u0074he_lever": "Small # not a comment"}')),
+    { flags: ['ui', 'nontrivial'], prototype: { name: 'flow.html', sha256: digest }, exceptions: new Map([['build_the_lever', 'Small # not a comment']]) });
+  const long = 'é'.repeat(500);
+  assert.equal(designClaim(head('plan_flags: [redesign]', exceptionsLine({ redesign_from_first_principles: long })))?.exceptions.get('redesign_from_first_principles'), long);
+  assert.throws(() => designClaim(head('plan_flags: [redesign]', exceptionsLine({ redesign_from_first_principles: `${long}é` }))), invalidClaim('principle_exceptions'));
+  // CRLF line ends are the front matter's own; U+2028 written as a JSON escape in a reason is a character of it.
+  const escaped = `principle_exceptions: {"redesign_from_first_principles": "One${String.fromCharCode(92)}u2028line"}`;
+  assert.deepEqual(designClaim(head('plan_flags: [redesign]', escaped).replace(/\n/g, '\r\n'))?.exceptions.get('redesign_from_first_principles'), `One${LS}line`);
+  // The workflow's keys are refused the same way on a line with another line break, never read as absent.
+  for (const line of [`workflow: app${CR}# note`, `note: first${LS}workflow: app`, `overrides: implement:model=x${PS}`]) {
+    assert.throws(() => taskWorkflow(head(line)), (error: unknown) => error instanceof WorkflowError && error.message.includes('The value must stay on one line.'), JSON.stringify(line));
+  }
+});
+
+test('design claims: an empty claim starts on both engines as before (no design field in the snapshot, the checkpoint or job.json, no prototype folder); legacy snapshots read; a malformed, inconsistent or digest-mismatched policy is refused on read, and any policy on a classic job', TIMEOUT, async () => {
+  const w = await designWorld('wf-design-empty');
+  try {
+    await putTask(w, 'E-1', 'plan_flags: []');
+    await w.execution.start('app', 'E-1');
+    await workflowWorkspace(w);
+    await putTask(w, 'E-2', 'plan_flags: [] # nothing claimed');
+    await w.execution.start('app', 'E-2');
+    for (const ticket of ['E-1', 'E-2']) {
+      const dir = w.jobs.dir('app', ticket);
+      for (const file of ['job.json', 'workflow.snapshot.json', CHECKPOINT_FILE]) {
+        const text = await readFile(join(dir, file), 'utf8').catch(() => '');
+        assert.doesNotMatch(text, /"design_principles"|"plan_flags"|"principle_exceptions"|"prototype"/, `${ticket} ${file}`);
+      }
+      assert.equal(await exists(join(dir, 'prototype')), false);
+    }
+    assert.deepEqual([(await w.jobs.read('app', 'E-1'))?.engine, (await w.jobs.read('app', 'E-2'))?.engine], ['classic', 'workflow']);
+    // The legacy snapshot (no field) reads on its engine.
+    assert.ok((await readVerifiedSnapshot(w.jobs.dir('app', 'E-2'), 'workflow')) !== undefined);
+    // Policies written into a copy of it, each with its digest computed over the payload.
+    const { payload } = await readSnapshot(w, 'E-2');
+    const scratch = join(w.env.home, 'snapshots');
+    const policy = {
+      version: 1, flags: ['ui', 'redesign'], approval: { task_sha256: 'b'.repeat(64), approved_at: '2026-12-21T09:00:00.000Z' }, prototype: { name: PROTO_NAME, sha256: 'c'.repeat(64) },
+      principles: [{ id: 'experience_first', waived: false, reason: null }, { id: 'redesign_from_first_principles', waived: true, reason: 'Not now.' }],
+    };
+    const written = async (value: unknown, digestOf?: unknown): Promise<string> => {
+      const dir = join(scratch, String(Math.random()).slice(2));
+      const designed = { ...payload, design_principles: value };
+      await writeWorkflowSnapshot(dir, Buffer.from(`${JSON.stringify({ digest: workflowSnapshotDigest((digestOf ?? designed) as WorkflowSnapshotV1), payload: designed }, null, 2)}\n`));
+      return dir;
+    };
+    const good = await written(policy);
+    assert.deepEqual((await readVerifiedSnapshot(good, 'workflow'))?.payload.design_principles, policy);
+    await assert.rejects(readVerifiedSnapshot(good, 'classic'), { code: 'snapshot_malformed' });
+    await assert.rejects(readVerifiedSnapshot(await written({ ...policy, flags: ['ui', 'nontrivial'] }, { ...payload, design_principles: policy })), { code: 'snapshot_mismatch' });
+    const [first, second] = policy.principles;
+    const broken: unknown[] = [
+      { ...policy, version: 2 }, { ...policy, extra: true }, { ...policy, flags: [] }, { ...policy, flags: ['ui', 'ui'] }, { ...policy, flags: ['redesign', 'ui'] },
+      { ...policy, principles: [first] }, { ...policy, principles: [second, first] }, { ...policy, principles: [first, { ...second, reason: null }] },
+      { ...policy, principles: [first, { ...second, waived: false, reason: null }] }, { ...policy, principles: [{ ...first, reason: 'Unwaived.' }, second] },
+      { ...policy, principles: [first, { ...second, reason: ' ' }] }, { ...policy, approval: null }, { ...policy, approval: { ...policy.approval, approved_at: 'yesterday' } },
+      // Over the 500-character bound; times of the right form that the calendar does not have.
+      { ...policy, principles: [first, { ...second, reason: 'x'.repeat(501) }] }, { ...policy, principles: [first, { ...second, reason: '😀'.repeat(501) }] },
+      ...['2026-99-99T99:99:99Z', '2026-02-30T09:00:00.000Z', '2026-12-21T24:00:00Z', '2026-12-21T09:60:00Z', '2026-12-21T09:00:60Z'].map((approvedAt) => ({ ...policy, approval: { ...policy.approval, approved_at: approvedAt } })),
+      { ...policy, approval: { ...policy.approval, task_sha256: 'B'.repeat(64) } }, { ...policy, prototype: null }, { ...policy, prototype: { name: 'Flow.html', sha256: 'c'.repeat(64) } },
+      { ...policy, prototype: { ...policy.prototype, sha256: 'c' } }, { ...policy, principles: [{ ...first, waived: true, reason: 'Waived.' }, second] },
+      { version: 1, flags: ['nontrivial'], principles: [{ id: 'build_the_lever', waived: false, reason: null }], approval: null, prototype: null },
+      { version: 1, flags: ['nontrivial'], principles: [{ id: 'build_the_lever', waived: true, reason: 'Small.' }], approval: null, prototype: null },
+      null, [], 'policy',
+    ];
+    for (const value of broken) {
+      await assert.rejects(readVerifiedSnapshot(await written(value), 'workflow'), { code: 'snapshot_malformed' }, JSON.stringify(value));
+    }
+    // At the bound (500 code points, 1000 UTF-16 units) and on a leap day: read as written.
+    const bounded = { ...policy, approval: { ...policy.approval, approved_at: '2028-02-29T23:59:59Z' }, principles: [first, { ...second, reason: '😀'.repeat(500) }] };
+    assert.deepEqual((await readVerifiedSnapshot(await written(bounded), 'workflow'))?.payload.design_principles, bounded);
+  } finally {
+    await shutdown(w);
+  }
+});
+
+test('design claims: a prototype claim publishes the verified bytes (0600 in a 0700 folder, an existing folder open to others made private first) before the snapshot and job record and freezes its exact policy; a blocked or linked publication fails the Start with start_failed and claims nothing', TIMEOUT, async () => {
+  const w = await designWorld('wf-design-publish');
+  try {
+    await workflowWorkspace(w);
+    const digest = await plannedPrototype(w, 'F-1');
+    await putTask(w, 'F-1', 'plan_flags: [ui]', prototypeLine(digest));
+    const dir = w.jobs.dir('app', 'F-1');
+    // The snapshot blocked: the prototype was published before it.
+    await mkdir(snapshotPath(w, 'F-1'), { recursive: true });
+    await assert.rejects(w.execution.start('app', 'F-1'), { code: 'start_failed', message: 'The workflow snapshot could not be written (EISDIR).' });
+    assert.equal(await readFile(jobCopyOf(w, 'F-1'), 'utf8'), PROTO);
+    assert.equal(await exists(join(dir, 'job.json')), false);
+    await rm(snapshotPath(w, 'F-1'), { recursive: true });
+    // The prototype's publication blocked (a file where its folder goes): no snapshot, no record.
+    await rm(join(dir, 'prototype'), { recursive: true });
+    await writeFile(join(dir, 'prototype'), 'not a folder');
+    await assert.rejects(w.execution.start('app', 'F-1'), { code: 'start_failed', message: 'The job\'s prototype could not be written.' });
+    assert.deepEqual([await exists(snapshotPath(w, 'F-1')), await exists(join(dir, 'job.json'))], [false, false]);
+    await rm(join(dir, 'prototype'));
+    // A link where its folder goes, to a folder of the home: refused the same way, nothing written through it.
+    await mkdir(join(w.env.home, 'linked-prototype'), { mode: 0o700 });
+    await symlink(join(w.env.home, 'linked-prototype'), join(dir, 'prototype'));
+    await assert.rejects(w.execution.start('app', 'F-1'), { code: 'start_failed', message: 'The job\'s prototype could not be written.' });
+    assert.deepEqual([await readdir(join(w.env.home, 'linked-prototype')), await exists(snapshotPath(w, 'F-1')), await exists(join(dir, 'job.json'))], [[], false, false]);
+    await rm(join(dir, 'prototype'));
+    // A real folder left open to others (0755, a retry's): made private before the bytes go in.
+    await mkdir(join(dir, 'prototype'));
+    await chmod(join(dir, 'prototype'), 0o755);
+    // Published: both files there at the first job.json.
+    const original = w.execution.jobs.write.bind(w.execution.jobs);
+    let seen: boolean[] | undefined;
+    w.execution.jobs.write = async (job: Job) => {
+      seen ??= [await exists(jobCopyOf(w, 'F-1')), await exists(snapshotPath(w, 'F-1'))];
+      return original(job);
+    };
+    await w.execution.start('app', 'F-1');
+    assert.deepEqual(seen, [true, true]);
+    assert.equal(await readFile(jobCopyOf(w, 'F-1'), 'utf8'), PROTO);
+    assert.deepEqual([(await stat(jobCopyOf(w, 'F-1'))).mode & 0o777, (await stat(join(dir, 'prototype'))).mode & 0o777], [0o600, 0o700]);
+    const { digest: written, payload } = await readSnapshot(w, 'F-1');
+    assert.deepEqual(payload.design_principles, { version: 1, flags: ['ui'], principles: [{ id: 'experience_first', waived: false, reason: null }], approval: null, prototype: { name: PROTO_NAME, sha256: digest } });
+    assert.equal((await readVerifiedSnapshot(dir, 'workflow'))?.digest, written);
+    assert.equal(written, workflowSnapshotDigest(payload));
+    const job = (await w.jobs.read('app', 'F-1'))!;
+    assert.equal(Object.keys(job).some((key) => /design|prototype|principle/.test(key)), false);
+  } finally {
+    await shutdown(w);
+  }
+});
+
+test('design claims: a prototype-only claim in a workspace without required approval keeps its admitted text: an edit after admission (a waiver added, another digest) reaches neither the worktree\'s Task file, task.md, review-task.md nor task_sha256, on Start and on Restart', TIMEOUT, async () => {
+  const w = await designWorld('wf-design-admitted');
+  try {
+    await workflowWorkspace(w);
+    const digest = await plannedPrototype(w, 'P-1');
+    const admitted = await putTask(w, 'P-1', 'plan_flags: [ui]', prototypeLine(digest));
+    const edited = admitted.replace(prototypeLine(digest), `${prototypeLine('e'.repeat(64))}\n${exceptionsLine({ experience_first: 'Added after the check.' })}`);
+    assert.notEqual(edited, admitted);
+    // The edit lands once the claim was admitted and its record is being written, before the worktree's first copy.
+    const original = w.execution.jobs.write.bind(w.execution.jobs);
+    w.execution.jobs.write = async (job: Job) => {
+      if (job.ticket === 'P-1' && job.state === 'starting' && (await readFile(join(w.repo, '.software-factory', 'P-1.md'), 'utf8')) === admitted) {
+        await writeFile(join(w.repo, '.software-factory', 'P-1.md'), edited);
+      }
+      return original(job);
+    };
+    const copies = async (): Promise<string[]> => {
+      const job = (await w.jobs.read('app', 'P-1'))!;
+      return [
+        await readFile(join(job.worktree!, '.software-factory', 'P-1.md'), 'utf8'), (await w.jobs.readTaskCopy('app', 'P-1'))!, await readFile(join(w.jobs.dir('app', 'P-1'), 'review-task.md'), 'utf8'), job.task_sha256!,
+      ];
+    };
+    await w.execution.start('app', 'P-1');
+    assert.deepEqual(await copies(), [admitted, admitted, admitted, sha(admitted)]);
+    assert.equal((await readSnapshot(w, 'P-1')).payload.design_principles?.prototype?.sha256, digest);
+    // Restart: the same, from the text its checks admitted.
+    await w.execution.abort('app', 'P-1', false);
+    await writeFile(join(w.repo, '.software-factory', 'P-1.md'), admitted);
+    await w.execution.restart('app', 'P-1');
+    assert.deepEqual(await copies(), [admitted, admitted, admitted, sha(admitted)]);
+  } finally {
+    await shutdown(w);
+  }
+});
+
+test('design claims: an unflagged Task in a workspace without required approval keeps an ordinary edit made at the claim, but an edit that adds a design claim (a waiver, a UI declaration) reaches no first copy, on both engines and on Restart: the worktree\'s Task file, task.md, review-task.md and task_sha256 are the admitted text, and the snapshot has no policy', TIMEOUT, async () => {
+  const w = await designWorld('wf-design-unflagged');
+  try {
+    // The edit of each ticket lands once its claim was admitted and its record is being written, before the worktree's first copy.
+    const edits = new Map<string, { admitted: string; edited: string }>();
+    const original = w.execution.jobs.write.bind(w.execution.jobs);
+    w.execution.jobs.write = async (job: Job) => {
+      const edit = edits.get(job.ticket);
+      if (edit !== undefined && job.state === 'starting' && (await readFile(join(w.repo, '.software-factory', `${job.ticket}.md`), 'utf8')) === edit.admitted) {
+        await writeFile(join(w.repo, '.software-factory', `${job.ticket}.md`), edit.edited);
+      }
+      return original(job);
+    };
+    const copies = async (ticket: string): Promise<string[]> => {
+      const job = (await w.jobs.read('app', ticket))!;
+      return [
+        await readFile(join(job.worktree!, '.software-factory', `${ticket}.md`), 'utf8'), (await w.jobs.readTaskCopy('app', ticket))!, await readFile(join(w.jobs.dir('app', ticket), 'review-task.md'), 'utf8'), job.task_sha256!,
+      ];
+    };
+    const added = {
+      ordinary: 'points: 2',
+      waiver: `plan_flags: [nontrivial]\n${exceptionsLine({ build_the_lever: 'Added at the claim.' })}`,
+      ui: `plan_flags: [ui]\n${prototypeLine('a'.repeat(64))}`,
+    };
+    let number = 0;
+    for (const engine of ['classic', 'workflow'] as const) {
+      await (engine === 'workflow' ? workflowWorkspace(w) : undefined);
+      for (const [label, lines] of Object.entries(added)) {
+        const ticket = `U-${++number}`;
+        const admitted = await putTask(w, ticket);
+        const edited = admitted.replace('---\n', `---\n${lines}\n`);
+        edits.set(ticket, { admitted, edited });
+        await w.execution.start('app', ticket);
+        const kept = label === 'ordinary' ? edited : admitted;
+        assert.deepEqual(await copies(ticket), [kept, kept, kept, sha(kept)], `${engine} ${label}`);
+        assert.equal((await w.jobs.read('app', ticket))?.engine, engine, `${engine} ${label}`);
+        assert.equal((await readSnapshot(w, ticket)).payload.design_principles, undefined, `${engine} ${label}`);
+      }
+    }
+    // Restart: the same, from the text its checks admitted.
+    const ticket = `U-${number}`;
+    await w.execution.abort('app', ticket, false);
+    await writeFile(join(w.repo, '.software-factory', `${ticket}.md`), edits.get(ticket)!.admitted);
+    await w.execution.restart('app', ticket);
+    const { admitted } = edits.get(ticket)!;
+    assert.deepEqual(await copies(ticket), [admitted, admitted, admitted, sha(admitted)], 'restart');
+    assert.equal((await readSnapshot(w, ticket)).payload.design_principles, undefined, 'restart');
+  } finally {
+    await shutdown(w);
+  }
+});
+
+test('design claims: every source refusal of the prototype, with its message, on Start and on Restart\'s first check, before anything is created or the old run touched', TIMEOUT, async () => {
+  const w = await designWorld('wf-design-source');
+  try {
+    await workflowWorkspace(w);
+    const old = await abortedJob(w, 'S-1');
+    const digest = bytesSha(PROTO);
+    await putTask(w, 'S-1', 'plan_flags: [ui]', prototypeLine(digest));
+    await putTask(w, 'S-2', 'plan_flags: [ui]', prototypeLine(digest));
+    const before = await oldRun(w, 'S-1', old.worktree!);
+    const refused = async (message: string, label: string): Promise<void> => {
+      await assert.rejects(w.execution.start('app', 'S-2'), { code: 'invalid_content', message }, `Start: ${label}`);
+      await nothingOf(w, 'S-2');
+      await assert.rejects(w.execution.restart('app', 'S-1'), { code: 'invalid_content', message }, `Restart: ${label}`);
+      assert.deepEqual(await oldRun(w, 'S-1', old.worktree!), before, label);
+    };
+    // Each condition made for both tickets from an empty planning folder.
+    const each = async (make: (ticket: string) => Promise<void>): Promise<void> => {
+      await rm(join(planningRoot(w), 'prototypes'), { recursive: true, force: true });
+      await mkdir(planningRoot(w), { recursive: true });
+      for (const ticket of ['S-1', 'S-2']) {
+        await make(ticket);
+      }
+    };
+    await each(async (ticket) => void (await plannedPrototype(w, ticket)));
+    process.env.SF_PLANNING_DIR = join(w.env.home, 'nowhere');
+    await refused(SOURCE.unchecked, 'a planning folder that does not exist');
+    process.env.SF_PLANNING_DIR = 'planning';
+    await refused(SOURCE.unchecked, 'a planning folder that is not absolute');
+    process.env.SF_PLANNING_DIR = planningRoot(w);
+    await each(async () => undefined);
+    await refused(SOURCE.missing, 'no prototypes folder');
+    await each(async (ticket) => void (await mkdir(prototypeDir(w, ticket), { recursive: true })));
+    await refused(SOURCE.missing, 'no file');
+    await each(async (ticket) => {
+      await mkdir(join(planningRoot(w), 'elsewhere', ticket), { recursive: true });
+      await writeFile(join(planningRoot(w), 'elsewhere', ticket, PROTO_NAME), PROTO);
+      await mkdir(join(prototypeDir(w, ticket), '..'), { recursive: true });
+      await symlink(join(planningRoot(w), 'elsewhere', ticket), prototypeDir(w, ticket));
+    });
+    await refused(SOURCE.linked, 'a linked ticket folder');
+    await each(async (ticket) => {
+      await mkdir(prototypeDir(w, ticket), { recursive: true });
+      await writeFile(join(prototypeDir(w, ticket), 'real.html'), PROTO);
+      await symlink(join(prototypeDir(w, ticket), 'real.html'), sourceOf(w, ticket));
+    });
+    await refused(SOURCE.linked, 'a linked file');
+    await each(async (ticket) => {
+      await plannedPrototype(w, ticket);
+      await link(sourceOf(w, ticket), join(prototypeDir(w, ticket), 'second.html'));
+    });
+    await refused(SOURCE.linked, 'a hard-linked file');
+    await each(async (ticket) => void (await mkdir(sourceOf(w, ticket), { recursive: true })));
+    await refused(SOURCE.linked, 'a folder at the file');
+    await each(async (ticket) => {
+      await mkdir(prototypeDir(w, ticket), { recursive: true });
+      spawnSync('mkfifo', [sourceOf(w, ticket)]);
+    });
+    await refused(SOURCE.linked, 'a pipe at the file');
+    // A socket at the file, whose open for reading fails (ENXIO) before its type is read: the wrong type all the same.
+    const sockets: Server[] = [];
+    await each(async (ticket) => {
+      await mkdir(prototypeDir(w, ticket), { recursive: true });
+      sockets.push(await socketAt(sourceOf(w, ticket)));
+    });
+    try {
+      assert.ok((await lstat(sourceOf(w, 'S-2'))).isSocket());
+      await refused(SOURCE.linked, 'a socket at the file');
+    } finally {
+      await Promise.all(sockets.map((server) => new Promise((done) => server.close(done))));
+    }
+    await each(async (ticket) => void (await plannedPrototype(w, ticket, Buffer.alloc(4 * 1024 * 1024 + 1, 0x20))));
+    await refused(SOURCE.large, 'one byte over 4 MiB');
+    await each(async (ticket) => void (await plannedPrototype(w, ticket, `${PROTO}<!-- changed -->\n`)));
+    await refused(SOURCE.mismatch, 'other bytes');
+    if (process.getuid?.() !== 0) {
+      await each(async (ticket) => {
+        await plannedPrototype(w, ticket);
+        await chmod(prototypeDir(w, ticket), 0o000);
+      });
+      await refused(SOURCE.unchecked, 'an unreadable ticket folder');
+      for (const ticket of ['S-1', 'S-2']) {
+        await chmod(prototypeDir(w, ticket), 0o700);
+      }
+    }
+    // Exactly at the bound, with its digest: Start claims it.
+    const bound = Buffer.alloc(4 * 1024 * 1024, 0x20);
+    await putTask(w, 'S-2', 'plan_flags: [ui]', prototypeLine(await plannedPrototype(w, 'S-2', bound)));
+    await w.execution.start('app', 'S-2');
+    assert.deepEqual(await readFile(jobCopyOf(w, 'S-2')), bound);
+  } finally {
+    process.env.SF_PLANNING_DIR = planningRoot(w);
+    await shutdown(w);
+  }
+});
+
+test('design claims: Restart checks the claim before the runner drains and prepares it again before the retirement: a source changed between the checks refuses with the old run kept; a switch to classic during the retirement refuses with design_needs_workflow and puts the old run back; then a Restart publishes the pinned bytes', TIMEOUT, async () => {
+  const w = await designWorld('wf-design-restart');
+  const original = ControlPart.prototype.endSession;
+  try {
+    await workflowWorkspace(w);
+    const old = await abortedJob(w, 'R-1');
+    const digest = await plannedPrototype(w, 'R-1');
+    await putTask(w, 'R-1', 'plan_flags: [ui]', prototypeLine(digest));
+    const before = await oldRun(w, 'R-1', old.worktree!);
+    // The first check passes; the source changes while the runner drains.
+    ControlPart.prototype.endSession = async function (this: ControlPart, ...args: Parameters<ControlPart['endSession']>) {
+      await original.apply(this, args);
+      await writeFile(sourceOf(w, 'R-1'), 'changed while the runner drained\n');
+    };
+    await assert.rejects(w.execution.restart('app', 'R-1'), { code: 'invalid_content', message: SOURCE.mismatch });
+    assert.deepEqual(await oldRun(w, 'R-1', old.worktree!), before);
+    ControlPart.prototype.endSession = original;
+    await plannedPrototype(w, 'R-1');
+    // A recorded switch to classic while Git sets the branch aside: the classic claim's refusal, carried to the final selection.
+    const refusal = refusalOf(await pausedRestart(w, 'R-1', false, 'move', async () => {
+      await setWorkspaceEngine('app', { mode: 'classic' }, 'cli', { root: w.env.state, configRoot: w.env.config });
+    }));
+    assert.deepEqual(refusal, NEEDS_WORKFLOW);
+    assert.deepEqual(await oldRun(w, 'R-1', old.worktree!), before);
+    // Back on workflow, with the source changed after the Restart's checks: the job keeps the pinned bytes.
+    await workflowWorkspace(w);
+    await w.execution.restart('app', 'R-1');
+    await writeFile(sourceOf(w, 'R-1'), 'changed after the Restart\n');
+    assert.equal(await readFile(jobCopyOf(w, 'R-1'), 'utf8'), PROTO);
+    assert.deepEqual((await readSnapshot(w, 'R-1')).payload.design_principles?.prototype, { name: PROTO_NAME, sha256: digest });
+  } finally {
+    ControlPart.prototype.endSession = original;
+    await shutdown(w);
+  }
+});
+
+// The advisory workspace software-factory (the factory's own) on the workflow engine, alone in the registry.
+const SF = 'software-factory';
+async function factoryWorkspace(world: World): Promise<void> {
+  await saveRegistry({ workspaces: { [SF]: { read_checkout: world.repo, work_checkout: world.repo } } }, world.env.config);
+  const dir = join(world.env.state, 'workspace-engines');
+  await mkdir(dir, { recursive: true, mode: 0o700 });
+  const history = [{ mode: 'workflow', revision: 1, at: '2026-12-14T10:00:00.000Z', actor: 'user', via: 'cli', canaries: ['C-1@2026-12-12T10:00:00.000Z', 'C-2@2026-12-12T10:00:00.000Z'] }];
+  await writeFile(join(dir, `${SF}.json`), JSON.stringify({ schema_version: 1, workspace: SF, mode: 'workflow', revision: 1, history }), { mode: 0o600 });
+}
+async function factoryTask(world: World, ticket: string, ...lines: string[]): Promise<string> {
+  const content = task(ticket, `Task ${ticket}`).replace('---\n', `---\n${lines.map((line) => `${line}\n`).join('')}`);
+  await writeTask({ name: SF, readCheckout: world.repo, workCheckout: world.repo }, ticket, content, world.jobs);
+  return content;
+}
+const approveFactory = async (world: World, ticket: string): Promise<string> => (await approvePlan(await resolveWorkspace(SF, world.env.config), ticket, new TicketHistory(world.env.state), world.jobs)).approved_at;
+
+test('design claims (advisory software-factory): a waiver needs the approval of the exact text in every mode: missing, unreadable or of an earlier text refuses with plan_approval_required; an approved claim keeps the approved text (task.md, review-task.md, task_sha256) when the file is edited at the claim and freezes the approval and the scrubbed reasons; a Fix appended needs a fresh approval for the next claim', TIMEOUT, async () => {
+  const w = await designWorld('wf-design-waivers');
+  try {
+    await factoryWorkspace(w);
+    // A credentials-file path, which scrubCredentials removes, so the scrub is tested without any key in this file.
+    const reason = 'Layout only # not a comment; see /home/someone/.claude/.credentials.json kept out';
+    const lines = ['plan_flags: [redesign, nontrivial]', exceptionsLine({ build_the_lever: 'A one-off.', redesign_from_first_principles: reason })];
+    const content = await factoryTask(w, 'A-1', ...lines);
+    const nothing = async (): Promise<void> => assert.equal(await exists(join(w.jobs.dir(SF, 'A-1'), 'job.json')), false);
+    for (const options of [{}, { queued: true }]) {
+      await assert.rejects(w.execution.start(SF, 'A-1', options), WAIVER_UNAPPROVED, `missing ${JSON.stringify(options)}`);
+    }
+    await nothing();
+    // The History unreadable.
+    const history = join(w.env.state, 'tickets', SF, 'A-1', 'history.jsonl');
+    await mkdir(history, { recursive: true });
+    await assert.rejects(w.execution.start(SF, 'A-1'), WAIVER_UNAPPROVED, 'unreadable');
+    await rm(history, { recursive: true });
+    await nothing();
+    // An earlier text approved, then edited: refused.
+    await approveFactory(w, 'A-1');
+    const edited = await factoryTask(w, 'A-1', ...lines, 'points: 3');
+    await assert.rejects(w.execution.start(SF, 'A-1'), WAIVER_UNAPPROVED, 'edited after the approval');
+    await nothing();
+    // The exact text approved; an edit at the claim reaches none of the job's copies.
+    await factoryTask(w, 'A-1', ...lines);
+    const approvedAt = await approveFactory(w, 'A-1');
+    const original = w.execution.jobs.write.bind(w.execution.jobs);
+    let done = false;
+    w.execution.jobs.write = async (job: Job) => {
+      if (!done && job.ticket === 'A-1' && job.state === 'starting') {
+        done = true;
+        await writeFile(join(w.repo, '.software-factory', 'A-1.md'), edited);
+      }
+      return original(job);
+    };
+    await w.execution.start(SF, 'A-1');
+    const job = (await w.jobs.read(SF, 'A-1'))!;
+    assert.deepEqual([
+      await readFile(join(job.worktree!, '.software-factory', 'A-1.md'), 'utf8'), await w.jobs.readTaskCopy(SF, 'A-1'), await readFile(join(w.jobs.dir(SF, 'A-1'), 'review-task.md'), 'utf8'), job.task_sha256,
+    ], [content, content, content, sha(content)]);
+    const { payload } = JSON.parse(await readFile(join(w.jobs.dir(SF, 'A-1'), 'workflow.snapshot.json'), 'utf8')) as { payload: WorkflowSnapshotV1 };
+    assert.deepEqual(payload.design_principles, {
+      version: 1, flags: ['redesign', 'nontrivial'], prototype: null, approval: { task_sha256: sha(content), approved_at: approvedAt },
+      principles: [{ id: 'redesign_from_first_principles', waived: true, reason: 'Layout only # not a comment; see [redacted] kept out' }, { id: 'build_the_lever', waived: true, reason: 'A one-off.' }],
+    });
+    // A Fix appended to the approved text: the next claim (Restart) needs its own approval.
+    await w.execution.abort(SF, 'A-1', false);
+    const fixed = await factoryTask(w, 'A-1', ...lines);
+    await writeFile(join(w.repo, '.software-factory', 'A-1.md'), `${fixed}\n## Fix 1\n\nKeep the README short.\n`);
+    await assert.rejects(w.execution.restart(SF, 'A-1'), WAIVER_UNAPPROVED);
+    assert.equal((await w.jobs.read(SF, 'A-1'))?.state, 'aborted');
+    await approveFactory(w, 'A-1');
+    await w.execution.restart(SF, 'A-1');
+    assert.equal((await w.jobs.read(SF, 'A-1'))?.task_sha256, sha(`${fixed}\n## Fix 1\n\nKeep the README short.\n`));
+  } finally {
+    await shutdown(w);
+  }
+});
+
+test('design claims (required approval): the design claim is admitted before the workspace\'s approval on Start as on Restart: a waived claim missing, unreadable or of an earlier text is the waiver\'s own plan_approval_required on manual, queued and canary Start and on Restart, before anything is created or the old run touched; on classic it is design_needs_workflow; a Task without waivers keeps the workspace\'s diagnostic, before a snapshot check that fails (a missing hook); the approved text starts', TIMEOUT, async () => {
+  const w = await designWorld('wf-design-required');
+  try {
+    await requireApproval(w);
+    const lines = ['plan_flags: [nontrivial]', exceptionsLine({ build_the_lever: 'A one-off.' })];
+    const content = await putTask(w, 'Q-1', ...lines);
+    await w.jobs.write(failedJob('Q-1'));
+    const oldKept = async (label: string): Promise<void> => {
+      const job = await w.jobs.read('app', 'Q-1');
+      assert.deepEqual([job?.state, job?.branch], ['failed', 'Q-1-old'], label);
+      assert.equal(await exists(snapshotPath(w, 'Q-1')), false, label);
+      assert.equal(git(w.repo, 'branch', '--list', 'Q-1-*').trim(), '', label);
+      assert.equal(await exists(join(w.env.state, 'worktrees', 'app', 'Q-1')), false, label);
+    };
+    // Classic: the canary's workflow claim meets the waiver's approval; a classic claim refuses the claim itself.
+    await assert.rejects(w.execution.start('app', 'Q-1', { canary: true }), WAIVER_UNAPPROVED, 'canary');
+    await assert.rejects(w.execution.start('app', 'Q-1'), { code: 'design_needs_workflow', message: 'The design principles need the workflow engine.' }, 'classic');
+    await assert.rejects(w.execution.restart('app', 'Q-1'), { code: 'design_needs_workflow' }, 'classic restart');
+    await oldKept('classic');
+    await workflowWorkspace(w);
+    const refused = async (label: string): Promise<void> => {
+      for (const options of [{}, { queued: true }]) {
+        await assert.rejects(w.execution.start('app', 'Q-1', options), WAIVER_UNAPPROVED, `${label} ${JSON.stringify(options)}`);
+      }
+      await assert.rejects(w.execution.restart('app', 'Q-1'), WAIVER_UNAPPROVED, `${label} restart`);
+      await oldKept(label);
+    };
+    await refused('missing');
+    const history = join(w.env.state, 'tickets', 'app', 'Q-1', 'history.jsonl');
+    await mkdir(history, { recursive: true });
+    await refused('unreadable');
+    await rm(history, { recursive: true });
+    await approve(w, 'Q-1');
+    await putTask(w, 'Q-1', ...lines, 'points: 3');
+    await refused('an earlier text approved');
+    // Without waivers: the workspace's own diagnostic.
+    const plain = await putTask(w, 'Q-2');
+    await assert.rejects(w.execution.start('app', 'Q-2'), unapproved('Q-2', sha(plain)));
+    await nothingOf(w, 'Q-2');
+    // A Task without a design claim keeps the workspace's approval first, then a queued Start's slot, before the snapshot's
+    // preparation and the hooks' check: with a registered hook whose script is missing, it is still the workspace's diagnostic,
+    // manual and queued; once approved, the hook's own refusal. A design claim's admission still comes first (the waiver's message).
+    const required = await readFile(join(w.env.config, 'workflows', 'app.yaml'), 'utf8');
+    await writeFile(join(w.env.config, 'workflows', 'app.yaml'), `${required}bindings:\n  hooks:\n    lint: {script: lint, sha256: ${sha(HOOK_SCRIPT)}, timeout_ms: 5000}\nsteps:\n  implement:\n    hooks: {before: [lint]}\n`);
+    await hookScript(w, undefined);
+    for (const options of [{}, { queued: true }]) {
+      await assert.rejects(w.execution.start('app', 'Q-2', options), unapproved('Q-2', sha(plain)), `missing hook ${JSON.stringify(options)}`);
+      await assert.rejects(w.execution.start('app', 'Q-1', options), WAIVER_UNAPPROVED, `missing hook, waiver ${JSON.stringify(options)}`);
+    }
+    await nothingOf(w, 'Q-2');
+    await oldKept('missing hook');
+    await approve(w, 'Q-2');
+    await assert.rejects(w.execution.start('app', 'Q-2'), missingHook, 'approved: the hook\'s refusal');
+    await nothingOf(w, 'Q-2');
+    await writeFile(join(w.env.config, 'workflows', 'app.yaml'), required);
+    // The exact text approved: the claim starts and freezes that approval.
+    await putTask(w, 'Q-1', ...lines);
+    const approvedAt = await approve(w, 'Q-1').then(async () => (await new TicketHistory(w.env.state).approvedAt('app', 'Q-1', sha(content)))!);
+    await w.execution.start('app', 'Q-1');
+    const { payload } = JSON.parse(await readFile(snapshotPath(w, 'Q-1'), 'utf8')) as { payload: WorkflowSnapshotV1 };
+    assert.deepEqual(payload.design_principles?.approval, { task_sha256: sha(content), approved_at: approvedAt });
+    assert.equal((await w.jobs.read('app', 'Q-1'))?.task_sha256, sha(content));
+  } finally {
+    await shutdown(w);
+  }
+});
+
+test('design claims (advisory software-factory): the queue\'s rows show an unapproved waiver as plan approval required, an entry edited after its approval again; Start anyway is taken and, with the production approval check, the scheduler meets Start\'s refusal, which holds the forced entry for the pass (back in place, last_start restored, no queue error) while the next eligible entry starts', TIMEOUT, async () => {
+  const w = await designWorld('wf-design-queue');
+  try {
+    await factoryWorkspace(w);
+    const lines = ['plan_flags: [nontrivial]', exceptionsLine({ build_the_lever: 'A one-off.' })];
+    await factoryTask(w, 'Q-1', ...lines);
+    const resolve = (name: string) => resolveWorkspace(name, w.env.config);
+    const store = new QueueStore(w.env.state, 3);
+    const setup = new Setup({ configDir: w.env.config, jobs: w.jobs, exclusive: (work) => work({} as ExclusiveScope) });
+    const looked = new RunQueue(store, w.execution, setup, w.jobs, { resolve, planApproval: queuePlanApproval(new TicketHistory(w.env.state), resolve, () => w.env.config) });
+    const rows = async (queue: RunQueue): Promise<Array<[string, string | null, boolean]>> => (await queue.view()).entries.map((row) => [row.ticket, row.plan_reason, row.force]);
+    await looked.hold();
+    await looked.add(SF, 'Q-1');
+    assert.deepEqual(await rows(looked), [['Q-1', 'plan approval required', false]]);
+    await approveFactory(w, 'Q-1');
+    assert.deepEqual(await rows(looked), [['Q-1', null, false]]);
+    await factoryTask(w, 'Q-1', ...lines, 'points: 2');
+    assert.deepEqual(await rows(looked), [['Q-1', 'plan approval required', false]]);
+    // Start anyway is taken: the start meets Start's own claim check. The row still says why.
+    assert.deepEqual(await looked.force(SF, 'Q-1'), { force: true });
+    assert.deepEqual(await rows(looked), [['Q-1', 'plan approval required', true]]);
+    // The production scheduler lets the forced entry through to Start, which refuses: held for the pass, back in place,
+    // last_start as it was, no queue error, nothing claimed.
+    await store.write({ ...(await store.read()), held: false, hold_reason: null, last_start: '2026-12-01T08:00:00.000Z' });
+    const before = await readFile(store.path);
+    await looked.schedule();
+    await looked.idle();
+    assert.deepEqual(await readFile(store.path), before);
+    assert.deepEqual((await store.read()).errors, []);
+    assert.equal(await exists(join(w.jobs.dir(SF, 'Q-1'), 'job.json')), false);
+    // An eligible entry after it starts in the same pass; the held one stays first, unclaimed.
+    await factoryTask(w, 'Q-2');
+    await looked.hold();
+    await looked.add(SF, 'Q-2');
+    await store.write({ ...(await store.read()), held: false, hold_reason: null });
+    await looked.schedule();
+    await looked.idle();
+    const after = await store.read();
+    assert.deepEqual([after.entries.map((entry) => [entry.ticket, entry.force === true]), after.errors], [[['Q-1', true]], []]);
+    assert.notEqual(after.last_start, '2026-12-01T08:00:00.000Z');
+    assert.deepEqual([await exists(join(w.jobs.dir(SF, 'Q-1'), 'job.json')), (await w.jobs.read(SF, 'Q-2'))?.ticket], [false, 'Q-2']);
+  } finally {
+    await shutdown(w);
+  }
+});
+
+// A stand-in bubblewrap that makes the prototype's read-only bind as a copy under its own root (the
+// target /tmp/sf-prototype/<name> mapped there, in the command's words too) and execs the command
+// after "--"; a provider that copies what it reads at the mount into seen.
+async function prototypeBwrap(world: World, label: string): Promise<{ bwrap: string; provider: string; seen: string }> {
+  const dir = join(world.env.home, `bwrap-${label}`);
+  const root = join(dir, 'root');
+  await mkdir(root, { recursive: true });
+  const seen = join(dir, 'seen');
+  const bwrap = join(dir, 'bwrap');
+  await writeFile(bwrap, [
+    '#!/bin/bash',
+    `root='${root}'`,
+    'while [ "$#" -gt 0 ] && [ "$1" != "--" ]; do',
+    '  if [ "$1" = "--ro-bind" ] && [[ "$3" == /tmp/sf-prototype/* ]]; then',
+    '    target="$root/sf-prototype/${3#/tmp/sf-prototype/}"',
+    '    mkdir -p "$root/sf-prototype" && rm -f "$target" && cp "$2" "$target" && chmod 0444 "$target" || exit 1',
+    '    shift 3',
+    '    continue',
+    '  fi',
+    '  shift',
+    'done',
+    'shift',
+    'args=()',
+    'for a in "$@"; do args+=("${a//\\/tmp\\/sf-prototype\\//$root/sf-prototype/}"); done',
+    'exec "${args[@]}"',
+    '',
+  ].join('\n'), { mode: 0o755 });
+  const provider = join(dir, 'provider');
+  await writeFile(provider, `#!/bin/sh\ncat '${root}/sf-prototype/${PROTO_NAME}' > '${seen}' 2>/dev/null || : > '${seen}'\n`, { mode: 0o755 });
+  return { bwrap, provider, seen };
+}
+
+// One guarded launch of the Implementer through bwrap: its wrapper's arguments, the prototype copy it
+// mounted and the copy's modes while it ran, the turn's prompt as the provider gets it, the
+// acknowledgement, the hold, whether the provider started (and what it read), and whether the copy
+// is gone once the launch ended.
+async function launchThrough(launch: AgentLaunch, bwrap: string, provider: string, seen: string, ackMs?: number): Promise<{
+  args: string[]; copy: { path: string; bytes: string; modes: [number, number] } | undefined; prompt: string; ack: string; hold: unknown; read: string | undefined; gone: boolean; unconfirmed: unknown;
+}> {
+  await rm(seen, { force: true });
+  const prepared = await prepareGuardedLaunch({ ...launch, sandboxOn: true, bwrapPath: bwrap });
+  assert.ok('scratch' in prepared, JSON.stringify(prepared));
+  const args = prepared.wrapper(provider);
+  const at = args.findIndex((arg, index) => arg === '--ro-bind' && args[index + 2]?.startsWith('/tmp/sf-prototype/'));
+  const copy = at < 0 ? undefined : {
+    path: args[at + 1]!, bytes: await readFile(args[at + 1]!, 'utf8'),
+    modes: [(await stat(args[at + 1]!)).mode & 0o777, (await stat(dirname(args[at + 1]!))).mode & 0o777] as [number, number],
+  };
+  if (copy !== undefined) {
+    assert.equal(args[at + 2], `/tmp/sf-prototype/${PROTO_NAME}`);
+    assert.ok(at > args.lastIndexOf('--bind'), 'the read-only copy is bound after every writable bind');
+    for (const writable of [launch.worktree, prepared.scratch.dir, prepared.scratch.tmp]) {
+      assert.ok(!copy.path.startsWith(`${writable}/`), `${copy.path} is outside ${writable}`);
+    }
+  }
+  const guarded = new GuardedClaudeSpawn({ ...launch, sandboxOn: true, bwrapPath: bwrap }, prepared, () => true, ackMs);
+  const child = guarded.spawn({ command: provider, args: [], cwd: launch.worktree, env: { PATH: process.env.PATH }, signal: new AbortController().signal }) as unknown as ChildProcess;
+  await new Promise((settle) => child.once('close', settle));
+  const hold = await guarded.hold(false);
+  const unconfirmed = await guarded.hookFailure(null);
+  const prompt = guarded.prompt('Implement the Task.');
+  await guarded.dispose();
+  const read = await readFile(seen, 'utf8').catch(() => undefined);
+  return { args, copy, prompt, ack: guarded.ack.state, hold, read, gone: copy === undefined || !(await exists(dirname(copy.path))), unconfirmed };
+}
+
+const launchPorts = (world: World): never => ({ store: { jobs: world.jobs }, locks: {}, settings: { config: world.config, resolve: (name: string) => resolveWorkspace(name, world.env.config) } }) as never;
+// The launch an Implementer turn of the job takes (its kind as the adapter finds it).
+const turnLaunch = async (world: World, job: Job): Promise<AgentLaunch> => (await implementerLaunch(launchPorts(world), job, await turnKind(job, job.worktree!)))!;
+
+test('design claims: an Implementer launch uses the verified snapshot: the pinned bytes though the planning source changed, a private copy mounted read-only at /tmp/sf-prototype after the writable binds and removed with the launch, the acknowledgement naming it before the provider starts, and the exact design block; a waiver-only claim has the block alone', TIMEOUT, async () => {
+  // The runners' own turns refuse at once (no sandbox), so they never hold the Implementer's scratch.
+  const w = await designWorld('wf-design-launch', { SF_SANDBOX: 'off' });
+  try {
+    await workflowWorkspace(w);
+    const digest = await plannedPrototype(w, 'L-1');
+    await putTask(w, 'L-1', 'plan_flags: [ui, redesign]', prototypeLine(digest), exceptionsLine({ redesign_from_first_principles: 'Not this time.' }));
+    await approve(w, 'L-1');
+    await w.execution.start('app', 'L-1');
+    await writeFile(sourceOf(w, 'L-1'), 'changed after the Start\n');
+    const fake = await prototypeBwrap(w, 'L-1');
+    const expected = [...BLOCK_HEAD, PROTOTYPE_LINE, 'The user waived redesign_from_first_principles for this run.', '</design-principles>', '', 'Implement the Task.'].join('\n');
+    const launch1 = await turnLaunch(w, (await w.jobs.read('app', 'L-1'))!);
+    assert.deepEqual(launch1.design, (await readVerifiedSnapshot(w.jobs.dir('app', 'L-1'), 'workflow'))?.payload.design_principles);
+    const run1 = await launchThrough(launch1, fake.bwrap, fake.provider, fake.seen);
+    assert.deepEqual([run1.ack, run1.hold, run1.unconfirmed, run1.read], ['ok', undefined, undefined, PROTO]);
+    assert.deepEqual([run1.copy?.bytes, run1.copy?.modes, run1.gone], [PROTO, [0o600, 0o700], true]);
+    assert.equal(run1.prompt, expected);
+    // A waiver-only claim: no prototype, no mount, the acknowledgement as before; the block names each waiver in mapping order.
+    await putTask(w, 'L-2', 'plan_flags: [nontrivial, ui]', exceptionsLine({ build_the_lever: 'A one-off.', experience_first: 'No screen changes.' }));
+    await approve(w, 'L-2');
+    await w.execution.start('app', 'L-2');
+    const launch = await turnLaunch(w, (await w.jobs.read('app', 'L-2'))!);
+    const run = await launchThrough(launch, fake.bwrap, fake.provider, fake.seen);
+    assert.deepEqual([run.ack, run.hold, run.copy, run.args.some((arg) => arg.includes('sf-prototype'))], ['ok', undefined, undefined, false]);
+    assert.equal(run.prompt, [...BLOCK_HEAD, 'The user waived experience_first for this run.', 'The user waived build_the_lever for this run.', '</design-principles>', '', 'Implement the Task.'].join('\n'));
+    // No claim: the prompt as it was.
+    await putTask(w, 'L-3');
+    await w.execution.start('app', 'L-3');
+    const plain = await launchThrough(await turnLaunch(w, (await w.jobs.read('app', 'L-3'))!), fake.bwrap, fake.provider, fake.seen);
+    assert.deepEqual([plain.ack, plain.prompt, plain.copy], ['ok', 'Implement the Task.', undefined]);
+    // A review's launch carries no design policy.
+    const ports = launchPorts(w);
+    assert.equal((await agentLaunchFor(ports, (await w.jobs.read('app', 'L-1'))!, 'review')).agentLaunch?.design, undefined);
+  } finally {
+    await shutdown(w);
+  }
+});
+
+test('design claims (session): the Implementer session\'s file tools and command sandbox read exactly what the turn\'s own guarded launch mounts: denials built while a replaced snapshot gave no policy (that turn refused, mount_unsafe, no provider) are built again once the original is back, and the next turn of the same session reads the pinned prototype', TIMEOUT, async () => {
+  // The runner's own turns refuse at once (no sandbox); this process runs the job's session, through a stand-in bubblewrap.
+  const w = await designWorld('wf-design-session', { SF_SANDBOX: 'off' });
+  const fake = await runnerBwrap();
+  const path = process.env.PATH;
+  try {
+    await workflowWorkspace(w);
+    const digest = await plannedPrototype(w, 'P-1');
+    await putTask(w, 'P-1', 'plan_flags: [ui]', prototypeLine(digest));
+    await w.execution.start('app', 'P-1');
+    const job = await jobIn(w, 'P-1', 'needs_human');
+    const dir = w.jobs.dir('app', 'P-1');
+    const mount = `/tmp/sf-prototype/${PROTO_NAME}`;
+    const frozen = await readFile(snapshotPath(w, 'P-1'));
+    const { payload } = JSON.parse(frozen.toString('utf8')) as { payload: WorkflowSnapshotV1 };
+    assert.equal(payload.design_principles?.prototype?.name, PROTO_NAME);
+    const { design_principles: _policy, ...without } = payload;
+    const replace = async (bytes: Buffer): Promise<void> => {
+      await rm(snapshotPath(w, 'P-1'));
+      await writeWorkflowSnapshot(dir, bytes);
+    };
+    await script(w.env, [{ text: 'Read it.', calls: [{ tool: 'Read', input: { file_path: mount } }, { tool: 'Read', input: { file_path: '/tmp/elsewhere.txt' } }] }]);
+    process.env.PATH = `${fake.bin}${delimiter}${path ?? ''}`;
+    const ports = {
+      store: { jobs: w.jobs }, locks: { locked: <T>(work: () => Promise<T>): Promise<T> => work() },
+      settings: { config: { ...w.config, sandbox: sandboxSettings({}), claudePath: FAKE }, resolve: (name: string) => resolveWorkspace(name, w.env.config) },
+    } as never;
+    const outcomes: IdleOutcome[] = [];
+    let settled: (() => void) | undefined;
+    const session = createImplementerSession(ports, job, await resolveWorkspace('app', w.env.config), async (outcome) => {
+      outcomes.push(outcome);
+      settled?.();
+    });
+    const turn = (prompt: string): Promise<IdleOutcome> => new Promise<void>((done) => {
+      settled = done;
+      session.send(prompt, []);
+    }).then(() => outcomes.at(-1)!);
+    try {
+      // A replacement of a valid digest of its own, without the policy, kept while the first turn's launch reads it.
+      await replace(Buffer.from(`${JSON.stringify({ digest: workflowSnapshotDigest(without as WorkflowSnapshotV1), payload: without }, null, 2)}\n`));
+      const refused = await turn('Implement the Task.');
+      assert.ok(!refused.ok && refused.code === 'sandbox_unavailable' && refused.hold?.code === 'sandbox_unavailable' && refused.hold.refusal.reason === 'mount_unsafe', JSON.stringify(refused));
+      assert.equal(await exists(join(w.env.home, 'fake-claude.log')), false, 'no provider started');
+      // The original back: the same session's next turn mounts the prototype, and its tools may read it.
+      await replace(frozen);
+      const ran = await turn('Go on.');
+      assert.ok(ran.ok, JSON.stringify(ran));
+    } finally {
+      await session.close();
+    }
+    const [run, ...more] = await fakeLog(w.env);
+    assert.equal(more.length, 0);
+    const { filesystem } = (JSON.parse(run!.argv[run!.argv.indexOf('--settings') + 1]!) as { sandbox: { filesystem: { allowRead: string[]; denyRead: string[] } } }).sandbox;
+    assert.ok(filesystem.allowRead.includes(mount) && filesystem.denyRead.includes('/tmp'), JSON.stringify(filesystem));
+    assert.ok(!filesystem.allowRead.some((entry) => entry.startsWith('/tmp/sf-prototype') && entry !== mount));
+    const probes = (await probeLog(w.env)).filter((probe) => probe.tool === 'Read');
+    assert.deepEqual(probes.map((probe) => [probe.input.file_path, probe.decision]), [[mount, 'allow'], ['/tmp/elsewhere.txt', 'deny']]);
+  } finally {
+    process.env.PATH = path;
+    await shutdown(w);
+    await rm(dirname(fake.bin), { recursive: true, force: true });
+  }
+});
+
+test('design claims: a pin-bearing job\'s prompt has the skills block first, then the design block, then the turn\'s prompt', TIMEOUT, async () => {
+  const { w } = await skillWorld('wf-design-skills', { SF_SANDBOX: 'off' });
+  try {
+    process.env.SF_PLANNING_DIR = planningRoot(w);
+    await workflowWorkspace(w);
+    const digest = await plannedPrototype(w, 'K-1');
+    await putTask(w, 'K-1', 'plan_flags: [ui]', prototypeLine(digest));
+    await w.execution.start('app', 'K-1');
+    const fake = await prototypeBwrap(w, 'K-1');
+    const claimed = await turnLaunch(w, (await w.jobs.read('app', 'K-1'))!);
+    assert.ok(claimed.pinned !== undefined);
+    // The implement step's pinned selection (the runner's own refused turn has moved the cursor on).
+    const launch = { ...claimed, pinned: pinnedLaunch({ snapshot: (await readVerifiedSnapshot(w.jobs.dir('app', 'K-1'), 'workflow'))! }, 'implementer', { stepId: 'implement' }) };
+    const prepared = await prepareGuardedLaunch({ ...launch, sandboxOn: true, bwrapPath: fake.bwrap });
+    assert.ok('scratch' in prepared && prepared.skills.length > 0, JSON.stringify(prepared));
+    const guarded = new GuardedClaudeSpawn(launch, prepared, () => true);
+    const block = [...BLOCK_HEAD, PROTOTYPE_LINE, '</design-principles>'].join('\n');
+    assert.equal(guarded.prompt('Implement the Task.'), withSkills(`${block}\n\nImplement the Task.`, prepared.skills));
+    assert.ok(guarded.prompt('Implement the Task.').startsWith('<skills>\n'));
+    await guarded.dispose();
+  } finally {
+    await shutdown(w);
+  }
+});
+
+test('design claims: a job copy tampered with, or a launch copy that is linked or inside a writable bind, refuses the launch before anything starts (mount_unsafe); an absent, malformed, stale or late acknowledgement is startup_failed and the provider never starts; a line after the deadline changes nothing', TIMEOUT, async () => {
+  const w = await designWorld('wf-design-tamper', { SF_SANDBOX: 'off' });
+  try {
+    await workflowWorkspace(w);
+    const digest = await plannedPrototype(w, 'T-1');
+    await putTask(w, 'T-1', 'plan_flags: [ui]', prototypeLine(digest));
+    await w.execution.start('app', 'T-1');
+    const job = (await w.jobs.read('app', 'T-1'))!;
+    const fake = await prototypeBwrap(w, 'T-1');
+    const launch = { ...(await turnLaunch(w, job)), sandboxOn: true, bwrapPath: fake.bwrap };
+    const copy = jobCopyOf(w, 'T-1');
+    const unsafe = { code: 'sandbox_unavailable', message: 'The workflow agent sandbox could not start (mount_unsafe).' };
+    const refusedLaunch = async (label: string): Promise<void> => {
+      assert.deepEqual(await prepareGuardedLaunch(launch), { refusal: 'mount_unsafe' }, label);
+      await assert.rejects(guardedTurn(launch, [], () => true), (error: TurnError) => {
+        const hold = (error.diagnostics as { hold?: { refusal?: { reason?: string } } } | undefined)?.hold;
+        return error.code === unsafe.code && error.message === unsafe.message && hold?.refusal?.reason === 'mount_unsafe';
+      }, label);
+    };
+    const restore = async (): Promise<void> => {
+      await rm(join(w.jobs.dir('app', 'T-1'), 'prototype'), { recursive: true, force: true });
+      await mkdir(join(w.jobs.dir('app', 'T-1'), 'prototype'), { mode: 0o700 });
+      await writeFile(copy, PROTO, { mode: 0o600 });
+    };
+    await writeFile(copy, 'tampered\n');
+    await refusedLaunch('other bytes');
+    await restore();
+    await rm(copy);
+    await refusedLaunch('missing');
+    await restore();
+    await rm(copy);
+    await writeFile(join(w.env.home, 'outside.html'), PROTO);
+    await symlink(join(w.env.home, 'outside.html'), copy);
+    await refusedLaunch('a link');
+    await restore();
+    await link(copy, join(w.env.home, 'second.html'));
+    await refusedLaunch('a hard link');
+    await rm(join(w.env.home, 'second.html'));
+    await rm(join(w.jobs.dir('app', 'T-1'), 'prototype'), { recursive: true });
+    await mkdir(join(w.env.home, 'elsewhere'));
+    await writeFile(join(w.env.home, 'elsewhere', PROTO_NAME), PROTO);
+    await symlink(join(w.env.home, 'elsewhere'), join(w.jobs.dir('app', 'T-1'), 'prototype'));
+    await refusedLaunch('a linked folder');
+    await restore();
+    // The launch copy's folder: the state's tmp folder a link into the worktree is refused before anything is written there;
+    // a real one inside a writable bind (the worktree, a session's bound folder) is refused by the wrapper (mount_unsafe).
+    const linkedState = join(w.env.home, 'linked-state');
+    await mkdir(linkedState);
+    await mkdir(join(job.worktree!, 'state-tmp'));
+    await symlink(join(job.worktree!, 'state-tmp'), join(linkedState, 'tmp'));
+    assert.deepEqual(await prepareGuardedLaunch({ ...launch, stateDir: linkedState }), { refusal: 'mount_unsafe' });
+    assert.deepEqual(await readdir(join(job.worktree!, 'state-tmp')), []);
+    await rm(join(job.worktree!, 'state-tmp'), { recursive: true });
+    // In the worktree: refused while the launch is prepared (a state folder in a writable worktree), the copy removed.
+    const inWorktree = join(job.worktree!, '.state');
+    await mkdir(inWorktree);
+    assert.deepEqual(await prepareGuardedLaunch({ ...launch, stateDir: inWorktree }), { refusal: 'mount_unsafe' });
+    assert.deepEqual(await readdir(join(inWorktree, 'tmp')), []);
+    await rm(inWorktree, { recursive: true });
+    // In a session's bound folder (made writable only when the wrapper is built): refused by the wrapper, the copy removed with the launch.
+    const bound = join(w.env.home, 'bound');
+    await mkdir(bound);
+    const boundLaunch = await prepareGuardedLaunch({ ...launch, stateDir: bound });
+    assert.ok('scratch' in boundLaunch, JSON.stringify(boundLaunch));
+    assert.ok(boundLaunch.wrapper(fake.provider, [join(w.env.home, 'elsewhere')]).includes(`/tmp/sf-prototype/${PROTO_NAME}`), 'outside the binds it is mounted');
+    assert.throws(() => boundLaunch.wrapper(fake.provider, [bound]), (error: unknown) => error instanceof GuardRefusal && error.reason === 'mount_unsafe');
+    await boundLaunch.dispose();
+    assert.deepEqual(await readdir(join(bound, 'tmp')), []);
+    await rm(bound, { recursive: true });
+    // The acknowledgements: each from a wrapper that would then run the acknowledging command.
+    const bwrapWith = async (body: string): Promise<string> => {
+      const path = join(w.env.home, `bwrap-${Math.random().toString(16).slice(2)}`);
+      await writeFile(path, `#!/bin/bash\n${body}\nexec '${fake.bwrap}' "$@"\n`, { mode: 0o755 });
+      return path;
+    };
+    const startupFailed = (run: Awaited<ReturnType<typeof launchThrough>>, label: string): void => {
+      const hold = run.hold as { code?: string; message?: string; refusal?: { reason?: string } } | undefined;
+      assert.deepEqual([hold?.code, hold?.message, hold?.refusal?.reason, run.read], ['sandbox_unavailable', 'The workflow agent sandbox could not start (startup_failed).', 'startup_failed', undefined], label);
+      assert.ok(run.ack !== 'ok', label);
+      assert.equal((run.unconfirmed as TurnError | undefined)?.code, 'sandbox_unavailable', label);
+      assert.equal(run.gone, true, label);
+    };
+    startupFailed(await launchThrough(launch, await bwrapWith('exit 1'), fake.provider, fake.seen), 'absent');
+    startupFailed(await launchThrough(launch, await bwrapWith(`printf 'garbage that is longer than any acknowledgement line of a launch\\n' >&2`), fake.provider, fake.seen), 'malformed');
+    // Stale: another launch's line, and this launch's nonce in the line of a launch without the prototype.
+    startupFailed(await launchThrough(launch, await bwrapWith(`printf '${ACK_PREFIX} ${'d'.repeat(32)} prototype=${PROTO_NAME}\\n' >&2`), fake.provider, fake.seen), 'another launch\'s nonce');
+    // The nonce: the fourth word after "--" (/bin/sh -c <script> <nonce> ...).
+    const plainLine = await bwrapWith(`after=0; for a in "$@"; do if [ "$after" -gt 0 ]; then after=$((after + 1)); [ "$after" = 5 ] && printf '${ACK_PREFIX} %s\\n' "$a" >&2 && break; fi; [ "$a" = "--" ] && after=1; done`);
+    startupFailed(await launchThrough(launch, plainLine, fake.provider, fake.seen), 'without the prototype');
+    startupFailed(await launchThrough(launch, await bwrapWith('sleep 5'), fake.provider, fake.seen, 200), 'late');
+    // A mount the shell finds missing: no acknowledgement at all.
+    const unmounted = join(w.env.home, 'bwrap-unmounted');
+    await writeFile(unmounted, '#!/bin/bash\nwhile [ "$#" -gt 0 ] && [ "$1" != "--" ]; do shift; done\nshift\nexec "$@"\n', { mode: 0o755 });
+    startupFailed(await launchThrough(launch, unmounted, fake.provider, fake.seen), 'the mount missing');
+    // The deadline passed, then the exact line arrives (one already read into the pipe): it counts for nothing, no approval is
+    // written, and the end is the refusal, a result's settlement included.
+    const accepted: string[] = [];
+    const ack = new Acknowledgement('n'.repeat(32), () => true, () => accepted.push('refused'), () => accepted.push('accepted'), PROTO_NAME);
+    ack.expire();
+    ack.chunk(`${ACK_PREFIX} ${'n'.repeat(32)} prototype=${PROTO_NAME}\n`);
+    ack.expire();
+    assert.deepEqual([ack.state, accepted], ['refused', ['refused']]);
+    await rm(fake.seen, { force: true });
+    const slow = { ...launch, bwrapPath: await bwrapWith('sleep 2') };
+    const prepared = await prepareGuardedLaunch(slow);
+    assert.ok('scratch' in prepared);
+    const late = new GuardedClaudeSpawn(slow, prepared, () => true, 100);
+    const child = late.spawn({ command: fake.provider, args: [], cwd: launch.worktree, env: { PATH: process.env.PATH }, signal: new AbortController().signal }) as unknown as ChildProcess;
+    await new Promise((done) => setTimeout(done, 300));
+    late.ack.chunk(`${ACK_PREFIX} ${prepared.nonce} prototype=${PROTO_NAME}\n`);
+    await new Promise((settle) => child.once('close', settle));
+    assert.equal(late.ack.state, 'refused');
+    const lateHold = await late.hold(false);
+    const lateResult = await late.hookFailure(0.01);
+    assert.deepEqual([lateHold?.code, lateHold?.message, lateResult?.code, lateResult?.message], ['sandbox_unavailable', 'The workflow agent sandbox could not start (startup_failed).', 'sandbox_unavailable', 'The workflow agent sandbox could not start (startup_failed).']);
+    assert.equal(await readFile(fake.seen, 'utf8').catch(() => undefined), undefined, 'the provider never started');
+    await late.dispose();
+  } finally {
+    await shutdown(w);
+  }
+});
+
+// The workspace's overlay binding the infrastructure category for the user (Retry and Stop).
+async function bindInfra(world: World): Promise<void> {
+  await mkdir(join(world.env.config, 'workflows'), { recursive: true });
+  await writeFile(join(world.env.config, 'workflows', 'app.yaml'), 'schema_version: 1\nextends: classic\nbindings:\n  decisions:\n    infra: {category_handler: infrastructure_error, mode: human, rule_version: v1, actions: {retry: retry, stop: stop}}\n');
+}
+
+test('design claims: a prototype job\'s refusal that is not its mount\'s or acknowledgement\'s (a disabled sandbox) keeps its bound infrastructure decision: the runner\'s Implement turn stages the request (Retry and Stop) proved by its refusal record, as on any job', TIMEOUT, async () => {
+  const w = await designWorld('wf-design-infra', { SF_SANDBOX: 'off' });
+  try {
+    await workflowWorkspace(w);
+    await bindInfra(w);
+    const digest = await plannedPrototype(w, 'I-1');
+    await putTask(w, 'I-1', 'plan_flags: [ui]', prototypeLine(digest));
+    await w.execution.start('app', 'I-1');
+    const held = await jobIn(w, 'I-1', 'needs_human');
+    assert.deepEqual(held.error, { code: 'decision_requested', message: 'The workflow agent sandbox could not start. Waiting for a decision: sf decision list app I-1' });
+    const dir = w.jobs.dir('app', 'I-1');
+    const { decision_requests: requests } = JSON.parse(await readFile(join(dir, CHECKPOINT_FILE), 'utf8')) as { decision_requests: Record<string, { request: { cause: unknown; offers: Array<{ handler: string }>; evidence: Array<{ path: string }> } }> };
+    const [entry, ...others] = Object.values(requests);
+    assert.deepEqual(others, []);
+    assert.deepEqual(entry!.request.cause, { kind: 'infrastructure', code: 'sandbox_unavailable', reason: 'sandbox_disabled' });
+    assert.deepEqual(entry!.request.offers.map((offer) => offer.handler), ['retry', 'stop']);
+    const [record] = entry!.request.evidence;
+    assert.ok(record!.path.startsWith('agent-refusals/'), record!.path);
+    const refusal = JSON.parse(await readFile(join(dir, record!.path), 'utf8')) as { reason: string; role: string };
+    assert.deepEqual([refusal.reason, refusal.role], ['sandbox_disabled', 'implementer']);
+  } finally {
+    await shutdown(w);
+  }
+});
+
+// A stand-in bubblewrap for a job's runner (first on its PATH), every guarded launch through it: the prototype's read-only bind
+// made as a copy under its own root, the guarded shell's words for the mount (/tmp/sf-prototype/) mapped there, the provider
+// told that root (SF_TEST_PROTOTYPE_ROOT), the command after "--" run from --chdir. With $HOME/bypass-ack it skips the guarded
+// shell and starts the provider at once, as a wrapper that never acknowledged would.
+async function runnerBwrap(): Promise<{ bin: string; root: string }> {
+  const dir = await mkdtemp(join(tmpdir(), 'sf-proto-bwrap-'));
+  const [bin, root] = [join(dir, 'bin'), join(dir, 'root')];
+  await mkdir(bin);
+  await mkdir(root);
+  await writeFile(join(bin, 'bwrap'), [
+    '#!/bin/bash',
+    `root='${root}'`,
+    'chdir=',
+    'while [ "$#" -gt 0 ] && [ "$1" != "--" ]; do',
+    '  if [ "$1" = "--ro-bind" ] && [[ "$3" == /tmp/sf-prototype/* ]]; then',
+    '    target="$root/sf-prototype/${3#/tmp/sf-prototype/}"',
+    '    mkdir -p "$root/sf-prototype" && rm -f "$target" && cp "$2" "$target" && chmod 0444 "$target" || exit 1',
+    '    shift 3',
+    '    continue',
+    '  fi',
+    '  [ "$1" = "--chdir" ] && chdir="$2"',
+    '  shift',
+    'done',
+    'shift',
+    '[ -n "$chdir" ] && cd "$chdir"',
+    'export SF_TEST_PROTOTYPE_ROOT="$root/sf-prototype"',
+    'if [ "$1" != /bin/sh ]; then exec "$@"; fi',
+    'if [ -e "$HOME/bypass-ack" ]; then shift 4; exec "$@"; fi',
+    // Only the guarded shell's script (/bin/sh -c <script> ...) speaks of the mount; the provider's own arguments stay as given.
+    'script="${3//\\/tmp\\/sf-prototype\\//$root/sf-prototype/}"',
+    'shift 3',
+    'exec /bin/sh -c "$script" "$@"',
+    '',
+  ].join('\n'), { mode: 0o755 });
+  return { bin, root };
+}
+
+// Polls the job until it is in one of states (at most 90 s).
+async function jobIn(world: World, ticket: string, ...states: string[]): Promise<Job> {
+  for (const deadline = Date.now() + 90_000; ;) {
+    const job = await world.jobs.read('app', ticket);
+    if (job !== undefined && states.includes(job.state)) {
+      return job;
+    }
+    assert.ok(Date.now() < deadline, `${ticket} is ${job?.state}, not ${states.join(' or ')}`);
+    await new Promise((done) => setTimeout(done, 100));
+  }
+}
+const MAJOR_FINDING = { verdict: 'fix', summary: 'Not the approved layout.', items: [{ path: 'README.md', problem: 'It greets the world.', expected: 'It greets the reader.', severity: 'major' }], accepted_sensitive: [] };
+
+test('design claims (end to end): the job\'s runner runs Implement, Fix and a paused turn\'s Resume through the guarded launch, with an approved waiver and the steps\' selected skills: each provider reads the pinned bytes at /tmp/sf-prototype though the planning source and the Task changed, its file tools and command sandbox may read that file and nothing else of /tmp, its prompt has the skills block, then the frozen design block (the waiver line included), then the turn\'s; a tampered job copy stops the next Fix with the exact mount_unsafe hold (Go on and Abort, no request, no provider) though the workflow binds infrastructure decisions; a snapshot replaced by one of a valid digest of its own, kept or seen by either of the recovery\'s two reads alone, gives no policy against the run\'s checkpoint (mount_unsafe), and its refusal publishes as the run\'s native stop once the original is back while another attempt\'s or run\'s is dropped; a result no acknowledgement confirmed stops with the exact startup_failed hold', { timeout: 300_000 }, async () => {
+  const fake = await runnerBwrap();
+  // The Claude review on for the claim's snapshot and for the runner alike.
+  const w = await world('wf-design-e2e', {}, { review: true }, { PATH: `${fake.bin}${delimiter}${process.env.PATH ?? ''}`, SF_REVIEW: 'on' });
+  process.env.SF_PLANNING_DIR = planningRoot(w);
+  try {
+    await workflowWorkspace(w);
+    // Skills selected for Implement and Fix, and the infrastructure category bound for the user.
+    const pstack = await skillSource(w, 'pstack', { 'skills/tdd/SKILL.md': '---\nname: tdd\n---\nRed, green.\n', 'skills/implement/SKILL.md': 'Implement.\n' }, { tdd: 'skills/tdd', implement: 'skills/implement' });
+    await writeSkillRegistry(w, [pstack]);
+    await bindInfra(w);
+    await writeFile(join(w.env.config, 'workflows', 'app.yaml'), `${await readFile(join(w.env.config, 'workflows', 'app.yaml'), 'utf8')}steps:\n  implement: {skills: [tdd]}\n  fix: {skills: [implement]}\n`);
+    const digest = await plannedPrototype(w, 'E-9');
+    const lines = ['plan_flags: [ui, nontrivial]', prototypeLine(digest), exceptionsLine({ build_the_lever: 'A one-off.' })];
+    const approvedText = await putTask(w, 'E-9', ...lines);
+    await approve(w, 'E-9');
+    const mount = `/tmp/sf-prototype/${PROTO_NAME}`;
+    const copy = jobCopyOf(w, 'E-9');
+    // A turn that copies what its provider reads at the mount into $HOME/seen-<label>, then reads the mount and another file of /tmp through its tools.
+    const reads = (label: string): { run: string[][]; calls: Array<{ tool: string; input: Record<string, unknown> }> } => ({
+      run: [['sh', '-c', `cat "$SF_TEST_PROTOTYPE_ROOT/${PROTO_NAME}" > "$HOME/seen-${label}"`]],
+      calls: [{ tool: 'Read', input: { file_path: mount } }, { tool: 'Read', input: { file_path: '/tmp/elsewhere.txt' } }],
+    });
+    await script(w.env, [
+      { write: { 'README.md': 'hello reader\n' }, text: 'Report of iteration 1', ...reads('implement') },
+      { write: { 'README.md': 'hello, reader\n' }, text: 'Report of iteration 2', ...reads('fix') },
+      { startFile: 'paused-fix-started', waitFile: 'never-made', text: 'Paused before it ran.' },
+      { text: 'Report of iteration 3', calls: reads('resume').calls, run: [...reads('resume').run, ['sh', '-c', `printf 'tampered\\n' > '${copy}'`]] },
+      { text: 'A result without a confirmed start.' },
+    ]);
+    await reviewScript(w.env, [{ output: MAJOR_FINDING }, { output: MAJOR_FINDING }, { output: MAJOR_FINDING }]);
+    await w.execution.start('app', 'E-9');
+    await writeFile(sourceOf(w, 'E-9'), 'changed after the Start\n');
+    // A new revision of the Task, its waiver gone and never approved: the run keeps its frozen approval and waiver.
+    await writeFile(join(w.repo, '.software-factory', 'E-9.md'), approvedText.replace(`${lines[2]}\n`, 'points: 2\n').replace(lines[0]!, 'plan_flags: [ui]'));
+    // Implement and Fix run; the second Fix is paused while its provider waits, then resumed: the session goes on.
+    for (const deadline = Date.now() + 120_000; !(await exists(join(w.env.home, 'paused-fix-started')));) {
+      assert.ok(Date.now() < deadline, `turns so far: ${(await fakeLog(w.env).catch(() => [])).length}; the job: ${JSON.stringify(await w.jobs.read('app', 'E-9').then((job) => [job?.state, job?.error]))}`);
+      await new Promise((done) => setTimeout(done, 100));
+    }
+    await w.execution.pause('app', 'E-9');
+    await jobIn(w, 'E-9', 'paused');
+    await w.execution.resumePaused('app', 'E-9');
+    // The resumed turn tampered with the job's copy as its last step: the next Fix's launch refuses.
+    const held = await jobIn(w, 'E-9', 'needs_human');
+    assert.deepEqual(held.error, { code: 'sandbox_unavailable', message: 'The workflow agent sandbox could not start (mount_unsafe).' });
+    assert.deepEqual(STOPS[canonicalStop(held.error?.code, held.error?.message, new Date()) as keyof typeof STOPS].actions.map((action) => action.id), ['goon', 'abort']);
+    assert.equal(await exists(join(w.jobs.dir('app', 'E-9'), 'agent-refusals')), false, 'no decision request\'s evidence');
+    // The provider logs a turn as it ends: the paused one is not there.
+    const turns = await fakeLog(w.env);
+    assert.equal(turns.length, 3, 'the refused Fix started no provider');
+    const block = [...BLOCK_HEAD, PROTOTYPE_LINE, 'The user waived build_the_lever for this run.', '</design-principles>'].join('\n');
+    for (const [index, [label, skill]] of [['Implement', 'tdd'], ['Fix', 'implement'], ['Resume', 'implement']].entries()) {
+      const turn = turns[index]!;
+      // The step's pinned skills first (its own selection, one file), then the design block, then the turn's prompt.
+      const skillsEnd = turn.prompt.indexOf('</skills>\n\n');
+      const skills = turn.prompt.slice(0, skillsEnd).trimEnd().split('\n');
+      assert.deepEqual([skills[0], skills.length, skills[2]], ['<skills>', 3, `1. /tmp/sf-pinned-skills/1-${skill}/SKILL.md`], `${label}: ${turn.prompt.slice(0, 400)}`);
+      assert.ok(turn.prompt.slice(skillsEnd + '</skills>\n\n'.length).startsWith(`${block}\n\n`), `${label}: ${turn.prompt.slice(0, 800)}`);
+      const { filesystem } = (JSON.parse(turn.argv[turn.argv.indexOf('--settings') + 1]!) as { sandbox: { filesystem: { allowRead: string[]; denyRead: string[] } } }).sandbox;
+      assert.ok(filesystem.allowRead.includes(mount) && filesystem.denyRead.includes('/tmp'), `${label}: ${JSON.stringify(filesystem)}`);
+      assert.ok(!filesystem.allowRead.some((path) => path.startsWith('/tmp/sf-prototype') && path !== mount), label);
+    }
+    assert.ok(turns[2]!.prompt.includes('Continue where you stopped.'), `the Resume's own prompt: ${turns[2]!.prompt.slice(-300)}`);
+    for (const label of ['implement', 'fix', 'resume']) {
+      assert.equal(await readFile(join(w.env.home, `seen-${label}`), 'utf8'), PROTO, label);
+    }
+    const probes = (await probeLog(w.env)).filter((probe) => probe.tool === 'Read'); // the reviews' answers are logged there too
+    assert.deepEqual(probes.map((probe) => [probe.input.file_path, probe.decision]), [mount, '/tmp/elsewhere.txt', mount, '/tmp/elsewhere.txt', mount, '/tmp/elsewhere.txt'].map((path, index) => [path, index % 2 === 0 ? 'allow' : 'deny']));
+    // The policy comes only from the snapshot the run's checkpoint is bound to: a replacement of a valid digest of its own gives none.
+    const dir = w.jobs.dir('app', 'E-9');
+    const frozen = await readFile(snapshotPath(w, 'E-9'));
+    const { payload } = JSON.parse(frozen.toString('utf8')) as { payload: WorkflowSnapshotV1 };
+    const { design_principles: policy, ...without } = payload;
+    // The approval and the waiver frozen at the claim, whatever the Task now says.
+    assert.equal(policy?.approval?.task_sha256, sha(approvedText));
+    assert.deepEqual(policy?.principles, [{ id: 'experience_first', waived: false, reason: null }, { id: 'build_the_lever', waived: true, reason: 'A one-off.' }]);
+    assert.ok(await exists(join(dir, CHECKPOINT_FILE)), 'the run\'s checkpoint is there');
+    const other = { ...payload, design_principles: { ...policy!, prototype: { name: PROTO_NAME, sha256: 'f'.repeat(64) } } };
+    const runDigest = (JSON.parse(frozen.toString('utf8')) as { digest: string }).digest;
+    const runPosition = (JSON.parse(await readFile(join(dir, CHECKPOINT_FILE), 'utf8')) as { position: { stepId: string; attempt: string | null } }).position;
+    // The refusal of a launch that took no policy, as the runner publishes it once the original snapshot is back (publishHold's pair,
+    // heldError): the run's own native stop with Go on and Abort, never a stale refusal dropped with the job left working; another
+    // attempt's or another run's refusal of the same kind is still stale (dropped).
+    const publishedAsRunStop = async (swapped: AgentLaunch, label: string): Promise<void> => {
+      assert.equal(swapped.design, 'unbound', label);
+      assert.equal(swapped.context.snapshot_digest, runDigest, `${label}: the launch names the run's snapshot`);
+      assert.deepEqual([swapped.context.step_id, swapped.context.attempt], [runPosition.stepId, runPosition.attempt], `${label}: and the run's cursor`);
+      assert.deepEqual(await prepareGuardedLaunch({ ...swapped, sandboxOn: true, bwrapPath: join(fake.bin, 'bwrap') }), { refusal: 'mount_unsafe' }, label);
+      assert.ok((await readVerifiedSnapshot(dir, 'workflow'))?.digest === runDigest, `${label}: the original is back`);
+      const stop = await heldError(launchPorts(w), held, refusalHold(swapped, 'mount_unsafe'));
+      assert.deepEqual(stop, { code: 'sandbox_unavailable', message: 'The workflow agent sandbox could not start (mount_unsafe).' }, `${label}: a recoverable stop`);
+      assert.deepEqual(STOPS[canonicalStop(stop.code, stop.message, new Date()) as keyof typeof STOPS].actions.map((action) => action.id), ['goon', 'abort'], label);
+      for (const context of [{ ...swapped.context, attempt: 'stale-attempt' }, { ...swapped.context, created_at: '2000-01-01T00:00:00.000Z' }]) {
+        assert.equal(await heldError(launchPorts(w), held, refusalHold({ ...swapped, context }, 'mount_unsafe')), undefined, `${label}: stale`);
+      }
+    };
+    // Kept: both of the recovery's reads see the replacement, so the checkpoint's own check fails; the checkpoint alone still names the run.
+    for (const [label, next] of [['no policy', without], ['another prototype', other]] as const) {
+      await rm(snapshotPath(w, 'E-9'));
+      await writeWorkflowSnapshot(dir, Buffer.from(`${JSON.stringify({ digest: workflowSnapshotDigest(next as WorkflowSnapshotV1), payload: next }, null, 2)}\n`));
+      assert.ok((await readVerifiedSnapshot(dir, 'workflow')) !== undefined, `${label}: the replacement verifies on its own`);
+      const swapped = (await implementerLaunch(launchPorts(w), held, 'implementation'))!;
+      await rm(snapshotPath(w, 'E-9'));
+      await writeWorkflowSnapshot(dir, frozen);
+      await publishedAsRunStop(swapped, `kept, ${label}`);
+    }
+    assert.deepEqual((await implementerLaunch(launchPorts(w), held, 'implementation'))?.design, policy);
+    // A replacement read by one of the recovery's two reads alone, the original for the other. The first read's: the recovery
+    // verifies, but its snapshot is not the one the checkpoint is bound to. The second's (the checkpoint's own): its check fails.
+    // Either way the launch takes no policy (mount_unsafe), and its refusal names the run's snapshot and cursor.
+    for (const [read, which] of [['first', 0], ['second', 1]] as const) {
+      for (const [label, next] of [['no policy', without], ['another prototype', other]] as const) {
+        const replacement = join(w.env.home, `replacement-${label.replace(' ', '-')}.json`);
+        await writeFile(replacement, `${JSON.stringify({ digest: workflowSnapshotDigest(next as WorkflowSnapshotV1), payload: next }, null, 2)}\n`);
+        const open = fs.promises.open;
+        let reads = 0;
+        fs.promises.open = async (path, ...rest) => {
+          const swap = String(path) === snapshotPath(w, 'E-9') && reads++ === which;
+          return open(swap ? replacement : path, ...rest);
+        };
+        syncBuiltinESMExports();
+        let swapped: AgentLaunch;
+        try {
+          swapped = (await implementerLaunch(launchPorts(w), held, 'implementation'))!;
+        } finally {
+          fs.promises.open = open;
+          syncBuiltinESMExports();
+        }
+        assert.ok(reads >= 2, `${read} read, ${label}: the snapshot read twice`);
+        await publishedAsRunStop(swapped, `${read} read, ${label}`);
+      }
+    }
+    assert.equal(await exists(join(dir, 'agent-refusals')), false, 'no decision request\'s evidence');
+    assert.deepEqual((await implementerLaunch(launchPorts(w), held, 'implementation'))?.design, policy);
+    // The copy put back, then a wrapper that starts the provider without the acknowledgement: its successful result is refused.
+    await writeFile(copy, PROTO, { mode: 0o600 });
+    await writeFile(join(w.env.home, 'bypass-ack'), '');
+    await w.execution.say('app', 'E-9', 'Go on.');
+    for (const deadline = Date.now() + 90_000; (await fakeLog(w.env)).length < 4;) {
+      assert.ok(Date.now() < deadline, 'the provider of the Go on ran');
+      await new Promise((done) => setTimeout(done, 100));
+    }
+    const unconfirmed = await jobIn(w, 'E-9', 'needs_human');
+    assert.deepEqual(unconfirmed.error, { code: 'sandbox_unavailable', message: 'The workflow agent sandbox could not start (startup_failed).' });
+    assert.equal((await reviewLog(w.env)).length, 3, 'no review of a result without a confirmed start');
+  } finally {
+    await shutdown(w);
+    await rm(dirname(fake.bin), { recursive: true, force: true });
   }
 });

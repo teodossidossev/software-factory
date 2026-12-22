@@ -2,7 +2,8 @@
 // without .yaml) and `overrides:` (bounded changes to the effective workflow's steps). Both are read
 // from the front matter as parseFrontMatter reads every key (a trailing comment and one pair of
 // surrounding quotes dropped); the raw header is scanned as well, so that either key given twice,
-// or continued on a following line as YAML would continue it, is refused rather than half read.
+// continued on a following line as YAML would continue it, or on a line holding a lone carriage
+// return, U+2028 or U+2029 (or starting after one), is refused rather than half read.
 //
 // overrides: up to MAX_OVERRIDES comma-separated `step-id:field=value` entries on one line, whose
 // raw text after `overrides:` (spaces, quotes and a comment included, the line ending not) takes at
@@ -37,14 +38,61 @@ export type TaskWorkflow = {
   overrides: readonly TaskOverride[];
 };
 
-const KEY_LINE = /^([A-Za-z_][A-Za-z0-9_-]*):(.*)$/;
+// A key's line, its value whatever characters it holds (a carriage return, U+2028 or U+2029 included: s), so that a key
+// parseFrontMatter skips for one of them is still found here, never read as absent.
+const KEY_LINE = /^([A-Za-z_][A-Za-z0-9_-]*):(.*)$/s;
 const KEYS: ReadonlySet<string> = new Set(['workflow', 'overrides']);
+// The design claim's keys (src/workflow-principles.ts), scanned as workflow and overrides are.
+export const DESIGN_KEYS = ['plan_flags', 'prototype', 'principle_exceptions'] as const;
+export type DesignKey = (typeof DESIGN_KEYS)[number];
 
 // The front matter's raw lines, as parseFrontMatter finds them; [] without a front matter.
 function headerLines(content: string): string[] {
   const lines = content.split(/\r?\n/);
   const end = lines[0] === '---' ? lines.indexOf('---', 1) : -1;
   return end < 0 ? [] : lines.slice(1, end);
+}
+
+// The characters other readers take as a line's end but parseFrontMatter does not (it splits on LF and CRLF only, and
+// skips a line that holds one): a lone carriage return, U+2028 and U+2029.
+const OTHER_BREAK = new RegExp([0x0d, 0x2028, 0x2029].map((code) => String.fromCharCode(code)).join('|'));
+
+// One key of the raw header: its text after the colon on its first line (the line ending not),
+// whether it is given more than once, whether a following line continues it as YAML would, and
+// whether its line holds another line break (OTHER_BREAK) or it starts after one.
+export type RawKey = { raw: string; repeated: boolean; continued: boolean; broken: boolean };
+
+// The raw header's lines of keys: each one found, in the order first given. A key that starts after another line break
+// within a line is found too, broken, as is one whose own line holds one.
+export function rawHeaderKeys(content: string, keys: ReadonlySet<string>): Map<string, RawKey> {
+  const found = new Map<string, RawKey>();
+  const add = (key: string, raw: string, broken: boolean): RawKey => {
+    const seen = found.get(key);
+    if (seen !== undefined) {
+      seen.repeated = true;
+      seen.broken ||= broken;
+    }
+    const entry = seen ?? { raw, repeated: false, continued: false, broken };
+    found.set(key, entry);
+    return entry;
+  };
+  let open: RawKey | undefined;
+  for (const line of headerLines(content)) {
+    const match = KEY_LINE.exec(line);
+    if (match !== null) {
+      open = keys.has(match[1]!) ? add(match[1]!, match[2]!, OTHER_BREAK.test(match[2]!)) : undefined;
+    } else if (open !== undefined && line.trim() !== '' && !/^\s*#/.test(line)) {
+      open.continued = true;
+      open = undefined;
+    }
+    for (const part of line.split(OTHER_BREAK).slice(1)) {
+      const key = KEY_LINE.exec(part)?.[1];
+      if (key !== undefined && keys.has(key)) {
+        add(key, part.slice(key.length + 1), true);
+      }
+    }
+  }
+  return found;
 }
 
 // The Task's workflow and overrides, checked for their form; a WorkflowError carries the
@@ -54,29 +102,16 @@ export function taskWorkflow(content: string, label = 'Task file'): TaskWorkflow
   const problem = (path: string, message: string): void => {
     problems.push({ file: label, path, message });
   };
-  // The raw header: each key once, never continued, the raw overrides within its byte limit.
-  const seen = new Set<string>();
-  let open: string | undefined;
-  for (const line of headerLines(content)) {
-    const match = KEY_LINE.exec(line);
-    if (match === null) {
-      if (open !== undefined && line.trim() !== '' && !/^\s*#/.test(line)) {
-        problem(open, 'The value must stay on one line.');
-        open = undefined;
-      }
-      continue;
-    }
-    const key = match[1]!;
-    open = KEYS.has(key) ? key : undefined;
-    if (open === undefined) {
-      continue;
-    }
-    if (seen.has(key)) {
+  // The raw header: each key once, never continued nor broken, the raw overrides within its byte limit.
+  for (const [key, { raw, repeated, continued, broken }] of rawHeaderKeys(content, KEYS)) {
+    if (repeated) {
       problem(key, 'The key is given more than once.');
     }
-    seen.add(key);
-    if (key === 'overrides' && Buffer.byteLength(match[2]!, 'utf8') > MAX_OVERRIDES_BYTES) {
+    if (key === 'overrides' && Buffer.byteLength(raw, 'utf8') > MAX_OVERRIDES_BYTES) {
       problem(key, `The overrides take at most ${MAX_OVERRIDES_BYTES} bytes.`);
+    }
+    if (continued || broken) {
+      problem(key, 'The value must stay on one line.');
     }
   }
   if (problems.length > 0) {

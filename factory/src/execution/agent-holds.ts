@@ -16,7 +16,13 @@
 //   decisionRequestFor stages (Retry and Stop, as the binding offers them; stop_message
 //   WORKFLOW_SANDBOX_STOP and the reason's words). Without a binding, or on a run whose recovery data
 //   proves nothing (a classic or pinned run, a checkpoint that fails its checks), the native
-//   sandbox_unavailable stop with the same message.
+//   sandbox_unavailable stop with the same message. A current mount_unsafe or startup_failed refusal of
+//   an Implement or Fix launch that mounts a design claim's prototype (its hold's prototype) is the native
+//   stop with the hold's own message ("The workflow agent sandbox could not start (<reason>)."): Go on and
+//   Abort, no request. Its other refusals take the path above. So is any current refusal of an Implement
+//   or Fix launch whose recovery read a snapshot its checkpoint is not bound to, or failed while the checkpoint
+//   alone still named the run (its hold's unbound): its context names the checkpoint's snapshot, cursor and
+//   iterations, and its handler, read from another file or none, is not checked.
 // - workflow_auth_refresh_required: the provider's login failed. The native stop, with no decision
 //   request, decided before the usage limit's and the expired login's parking.
 // - skill_unavailable: a pin-bearing launch's pinned skill is missing or corrupt
@@ -143,7 +149,9 @@ export async function publishHold(ports: WorkflowPorts, job: Job, outcome: { ok:
 // request, the native pair, or undefined for a stale refusal. Only under the operation lock.
 export async function sandboxHold(ports: WorkflowPorts, job: Job, hold: Extract<AgentHold, { code: typeof SANDBOX_UNAVAILABLE }>): Promise<ClassicPair | undefined> {
   const { refusal } = hold;
-  const native: ClassicPair = { code: SANDBOX_UNAVAILABLE, message: sandboxStopMessage(refusal.reason) };
+  // A prototype launch's refusal, or an unbound launch's, keeps its own message (The workflow agent sandbox could not start (<reason>).): the native stop.
+  const own = hold.prototype === true || hold.unbound === true;
+  const native: ClassicPair = { code: SANDBOX_UNAVAILABLE, message: own ? hold.message : sandboxStopMessage(refusal.reason) };
   const run = refusal.context;
   if (run.workspace !== job.workspace || run.ticket !== job.ticket || run.created_at !== job.created_at) {
     return undefined;
@@ -162,11 +170,16 @@ export async function sandboxHold(ports: WorkflowPorts, job: Job, hold: Extract<
     return native;
   }
   // The cursor's own attempt, or an active child of its join (a parallel round's refusing reviewer: launchPosition).
+  // An unbound launch's handler came from the snapshot its checkpoint is not bound to: its run, snapshot, step, attempt and
+  // iterations are still checked (a stale attempt's refusal is dropped), its handler is not.
   const current = run.snapshot_digest === snapshot.digest && launchCurrent(checkpoint, run)
-    && (run.attempt !== null || run.iterations === checkpoint.counters.iterations) && (stepHandler(snapshot.payload.workflow, run.step_id) ?? '') === run.executor.handler
+    && (run.attempt !== null || run.iterations === checkpoint.counters.iterations) && (hold.unbound === true || (stepHandler(snapshot.payload.workflow, run.step_id) ?? '') === run.executor.handler)
     && (AGENT_ROLES as readonly string[]).includes(run.role) && run.executor.vendor === VENDOR_OF[run.role];
   if (!current || !LAUNCH_ID.test(refusal.launch_id)) {
     return undefined;
+  }
+  if (own) {
+    return native; // Go on and Abort, no decision request
   }
   const proof = await recordSandboxRefusal(ports.store.jobs.dir(job.workspace, job.ticket), refusal);
   const decision: Extract<WorkflowDecision, { kind: 'needs_human' }> = { source: { stepId: '', attempt: null, iterations: 0, edgeUses: {} }, findings: [], iterationDelta: 0, kind: 'needs_human', at: '', reason: { code: 'result_needs_human' } };

@@ -22,6 +22,8 @@ import { continuationScope } from './workflow-dispatch.js';
 import { checkpointStore, RECOVERY_INVALID, validateRecovery, type WorkflowPorts } from './workflow-dispatch-recovery.js';
 import { readdir, readFile } from 'node:fs/promises';
 import { ACTIVE_RECEIPT } from '../implementer-results.js';
+import { effectId } from '../workflow-continuation-journal.js';
+import { FOLLOW_UP_CODE } from './workflow-decisions.js';
 
 // The line a continuation's Fix section carries under its heading: the continuation's key.
 export const fixMarker = (continuation: string): string => `<!-- continuation: ${continuation} -->`;
@@ -238,12 +240,13 @@ export async function pendingFixLaunch(ports: WorkflowPorts, job: Job): Promise<
 // the dispatch alone has: a Say's delivery by the journal's evidence, sayDelivered's journal; a
 // launch by its proof, launchProved; the written records by their saved input, a Fix's parts made
 // again from it) and, once every effect has its proof, finalized with its consumed request in one
-// write and a Say's request retired. True when finalized; false leaves it open (its guards hold).
+// write and a Say's request retired; a follow-up's rerun not published yet (unpublishedFollowUp) never
+// is. True when finalized; false leaves it open (its guards hold).
 export async function settleJournal(ports: WorkflowPorts, job: Job, store: WorkflowCheckpointStore, checkpoint: WorkflowCheckpointV1, key: string): Promise<boolean> {
   const { jobs } = ports.store;
   const dir = jobs.dir(job.workspace, job.ticket);
   const record = checkpoint.continuations?.[key];
-  if (record?.intent === undefined) {
+  if (record?.intent === undefined || unpublishedFollowUp(job, checkpoint, key)) {
     return false;
   }
   const history = new TicketHistory(ports.settings.config.stateDir);
@@ -288,6 +291,46 @@ export async function settleJournal(ports: WorkflowPorts, job: Job, store: Workf
   return true;
 }
 
+// Whether a continuation's handler never moved the job on: the job still at the stop it answers (a
+// held request's stop included) and the cursor still at the destination it began, active (or not
+// begun). A job that went on and came back to the same stop code moved on.
+// A journaled continuation is judged by the job alone: its publication is a job.json write of its journal, whatever the cursor did at a gate before it.
+// A follow-up's going on restores decision_follow_up, not its saved stop: that stop counts as the original one for its own continuation alone (atRestoredFollowUp).
+export function atOriginalStop(job: Job, checkpoint: WorkflowCheckpointV1, record: ContinuationRecord, key: string): boolean {
+  const destination = record.route === 'workflow' ? record.destination_attempt : null;
+  const stayed = record.intent !== undefined || destination === null || (checkpoint.position.attempt === destination && checkpoint.attempts[destination]?.disposition === 'active');
+  return stayed && ((job.state === 'needs_human' && (job.error?.code === record.original_stop.code || job.error?.code === 'decision_requested')) || atRestoredFollowUp(job, checkpoint, key));
+}
+
+// The workflow's native budget stops (src/execution/workflow-dispatch.ts's workflowStop): a reached
+// cost cap (dollars or Codex tokens) and incomplete usage.
+export const BUDGET_STOPS: readonly string[] = ['workflow_cost_cap', 'workflow_usage_incomplete'];
+
+// Whether key is the continuation of a follow-up request's consumed resolution.
+const followUpKey = (checkpoint: WorkflowCheckpointV1, key: string): boolean =>
+  Object.values(checkpoint.decision_requests ?? {}).some((entry) => entry.request.cause.kind === 'follow_up' && entry.consumed !== null && `decision:${entry.consumed}` === key);
+
+// The job at the stop a follow-up's going on restored (src/execution/workflow-decision-continue.ts's
+// goOn: decision_follow_up), or at the native budget stop a refusal published over it in place (its
+// held write keeps the restore's tag), for the continuation key alone: key is the continuation of a
+// follow-up request's consumed resolution, job.json carries that continuation's journaled restore_stop
+// write, and the decision it publishes under key is not published yet.
+function atRestoredFollowUp(job: Job, checkpoint: WorkflowCheckpointV1, key: string): boolean {
+  const restored = job.continuation_write?.continuation === key && job.continuation_write.effect === effectId('job_write', 'restore_stop');
+  const code = job.error?.code ?? '';
+  return job.state === 'needs_human' && (code === FOLLOW_UP_CODE || BUDGET_STOPS.includes(code)) && restored && job.workflow_decision !== key && followUpKey(checkpoint, key);
+}
+
+// A follow-up's rerun whose decision under key is staged, or applied and not published: job.json does
+// not carry it (workflow_decision) and no decision but a budget stop (budget:<…>, whose publication
+// marks none) was applied after it. Never finalized (settleJournal): the rerun stays unfinished.
+function unpublishedFollowUp(job: Job, checkpoint: WorkflowCheckpointV1, key: string): boolean {
+  const { pending, applied } = checkpoint.decisions;
+  const at = applied.indexOf(key);
+  const decided = pending?.id === key || (at >= 0 && applied.slice(at + 1).every((id) => id.startsWith('budget:')));
+  return decided && job.workflow_decision !== key && followUpKey(checkpoint, key);
+}
+
 // The consumed decisions' journaled continuations that left their stop (published) and whose effects
 // all have their proof now, finalized with their requests (settleJournal): the gate barrier's step for
 // decisions, so a launch proved after the continuation's own end (a Fix turn's keyed prompt) finalizes
@@ -299,8 +342,7 @@ export async function settleDecisionJournals(ports: WorkflowPorts, given: Job, c
   for (const entry of Object.values(checkpoint.decision_requests ?? {})) {
     const key = `decision:${entry.consumed}`;
     const record = entry.consumed === null || entry.continued ? undefined : checkpoint.continuations?.[key];
-    const held = job.state === 'needs_human' && (job.error?.code === entry.request.stop_code || job.error?.code === 'decision_requested');
-    if (record?.intent !== undefined && record.continued_at === null && !held) {
+    if (record?.intent !== undefined && record.continued_at === null && !atOriginalStop(job, checkpoint, record, key)) {
       await settleJournal(ports, job, store, (await store.load())!, key).catch((error: unknown) => console.error(error));
     }
   }

@@ -40,7 +40,7 @@ import type { VerifiedSnapshot } from '../workflow-snapshot.js';
 import type { EffectiveWorkflow } from '../workflow.js';
 import { type Check, comparisonStop, FLOOR_UNMET, floorRetry, floorRetryAsked } from './workflow-command-adapters.js';
 import { handedSays, heldSay, owedSays, requeueSay, retireSay, type RunnerRequest, sayDelivered, sayScope } from '../runner.js';
-import { repairEffects, settleDecisionJournals, settleJournal } from './continuation-effects.js';
+import { atOriginalStop, repairEffects, settleDecisionJournals, settleJournal } from './continuation-effects.js';
 import { journalDone } from './continuation-journal.js';
 export { journalPublishes } from './continuation-journal.js';
 import { positionOf } from '../workflow-checkpoint.js';
@@ -603,16 +603,6 @@ export async function settleContinuation(ports: WorkflowPorts, job: Job, key: st
   }
 }
 
-// Whether a continuation's handler never moved the job on: the job still at the stop it answers (a
-// held request's stop included) and the cursor still at the destination it began, active (or not
-// begun). A job that went on and came back to the same stop code moved on.
-// A journaled continuation is judged by the job alone: its publication is a job.json write of its journal, whatever the cursor did at a gate before it.
-function atOriginalStop(job: Job, checkpoint: WorkflowCheckpointV1, record: ContinuationRecord): boolean {
-  const destination = record.route === 'workflow' ? record.destination_attempt : null;
-  const stayed = record.intent !== undefined || destination === null || (checkpoint.position.attempt === destination && checkpoint.attempts[destination]?.disposition === 'active');
-  return stayed && job.state === 'needs_human' && (job.error?.code === record.original_stop.code || job.error?.code === 'decision_requested');
-}
-
 // The keys of a checkpoint's stock command continuations not reconciled yet: applied, not carried out.
 const openKeys = (checkpoint: WorkflowCheckpointV1): string[] => Object.entries(checkpoint.continuations ?? {})
   .filter(([key, record]) => key.startsWith('command:') && record.route === 'workflow' && record.continued_at === null && checkpoint.decisions.applied.includes(key)).map(([key]) => key);
@@ -656,12 +646,12 @@ export async function reconcileAtGate(ports: WorkflowPorts, job: Job, checkpoint
       // journal's evidence) with every effect proved goes on when its finalization alone failed (the pickup makes it): a delivered Say guards nothing more.
       const store = await checkpointStore(ports, job);
       const said = async (): Promise<boolean> => request !== undefined && journalDone((await store.load())?.continuations?.[key]) && (await sayDelivered(dir, request, { sha256: record.input!.sha256, continuation: key, journal: true }));
-      if (atOriginalStop(job, checkpoint, record) || (!(await settleJournal(ports, job, store, checkpoint, key).catch((error: unknown) => (console.error(error), false))) && !(await said()))) {
+      if (atOriginalStop(job, checkpoint, record, key) || (!(await settleJournal(ports, job, store, checkpoint, key).catch((error: unknown) => (console.error(error), false))) && !(await said()))) {
         open.push(key);
       }
       continue;
     }
-    if (request !== undefined ? !(await sayDelivered(dir, request, { sha256: record.input!.sha256, continuation: key })) : atOriginalStop(job, checkpoint, record) || !(await repairEffects(ports, job, key, record, true))) {
+    if (request !== undefined ? !(await sayDelivered(dir, request, { sha256: record.input!.sha256, continuation: key })) : atOriginalStop(job, checkpoint, record, key) || !(await repairEffects(ports, job, key, record, true))) {
       open.push(key);
       continue;
     }
@@ -749,7 +739,7 @@ export async function pickUpContinuations(ports: WorkflowPorts, job: Job, checkp
     const held = request === undefined ? undefined : await heldSay(dir, request);
     const owned = held !== undefined && held.sha256 === record.input!.sha256 ? held : undefined;
     // A journaled one cut before its first change is no refusal: replayed while the job is at its stop.
-    const cutBefore = record.intent !== undefined && atOriginalStop((await ports.store.jobs.read(job.workspace, job.ticket)) ?? job, checkpoint, record);
+    const cutBefore = record.intent !== undefined && atOriginalStop((await ports.store.jobs.read(job.workspace, job.ticket)) ?? job, checkpoint, record, key);
     if (!checkpoint.decisions.applied.includes(key) && !cutBefore) {
       await store.dropContinuation(key);
       if (owned !== undefined) {
@@ -762,11 +752,11 @@ export async function pickUpContinuations(ports: WorkflowPorts, job: Job, checkp
     const current = (await ports.store.jobs.read(job.workspace, job.ticket)) ?? job;
     // Journaled and published: its journal reconciled and finalized; a Say not proved delivered is
     // delivered again below, any other effect without its proof left open (its guards hold).
-    if (record.intent !== undefined && !atOriginalStop(current, checkpoint, record)) {
+    if (record.intent !== undefined && !atOriginalStop(current, checkpoint, record, key)) {
       if ((await settleJournal(ports, current, store, checkpoint, key).catch((error: unknown) => (console.error(error), false))) || request === undefined) {
         continue;
       }
-    } else if (!atOriginalStop(current, checkpoint, record) && (request === undefined || (await sayDelivered(dir, request, { sha256: record.input!.sha256, continuation: key })))) {
+    } else if (!atOriginalStop(current, checkpoint, record, key) && (request === undefined || (await sayDelivered(dir, request, { sha256: record.input!.sha256, continuation: key })))) {
       // Published: each keyed effect still missing is made now, by the continuation's key, then it is carried out.
       await repairEffects(ports, current, key, record, true);
       await store.markContinuation(key, now());

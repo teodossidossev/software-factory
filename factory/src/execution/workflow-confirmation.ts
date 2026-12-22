@@ -78,6 +78,8 @@ import { atGuardedStop } from './workflow-guarded-decisions.js';
 import { atHookStop } from './workflow-hook-holds.js';
 import { atHeldStep, skillHeld } from './agent-holds.js';
 import { budgetOf } from '../workflow-checkpoint-budget.js';
+import { budgetStopNow } from './workflow-budget.js';
+import { BUDGET_STOPS } from './continuation-effects.js';
 import { replayTriage, settleTriageAnswer, TRIAGE_HANDLERS, type TriageSettlement } from './workflow-last-review-triage.js';
 
 export { type Admit, preflight, separateDecision };
@@ -438,7 +440,9 @@ export const protectedStop = (job: Job, checkpoint: WorkflowCheckpointV1): boole
   atHookStop(job) || hookStopOf(checkpoint) !== undefined || atGuardedStop(job) || atHeldStep(job) || skillHeld(job);
 
 // An applied reviewer dispute's correction offered its follow-up (the header): while the job waits at
-// a stop that is not protected (protectedStop: there the correction shows as a manual follow-up) with
+// a stop that is not protected (protectedStop: there the correction shows as a manual follow-up) nor
+// a native budget stop (BUDGET_STOPS, the job's own or a retired follow-up's saved one), with budget
+// room (budgetStopNow: the frozen budget with the active attempts' pending charges) and with
 // no other request pending (the dispute's earlier follow-up this correction retired aside:
 // followUpHolds), a request of the dispute's category, mode human, offering the workflow's rerun
 // alone, staged and its hold published at the stop the job waited at before (a retired follow-up's
@@ -462,14 +466,21 @@ export async function offerFollowUp(ports: WorkflowPorts, given: Job, entry: Dec
   if (Object.values(requests!).some(({ request: { cause } }) => cause.kind === 'follow_up' && cause.effect === effect && cause.correction === correction.id)) {
     return;
   }
-  const retired = Object.values(requests!).find(({ request, consumed }) => consumed === null && request.cause.kind === 'follow_up' && request.cause.effect === effect && !followUpHolds(requests, request));
+  // The follow-up that held the job right before this correction: the dispute's latest one (offered for
+  // its latest correction among them), when unanswered and retired by this correction; an older one,
+  // retired or answered before it, never holds it.
+  const offeredAt = ({ request: { cause } }: DecisionRequestEntry): number =>
+    (cause.kind === 'follow_up' && cause.effect === effect ? current.resolutions.findIndex((each) => each.id === cause.correction) : -1);
+  const latest = Object.values(requests!).filter((each) => offeredAt(each) >= 0).sort((a, b) => offeredAt(a) - offeredAt(b)).at(-1);
+  const retired = latest?.consumed === null && !followUpHolds(requests, latest.request) ? latest : undefined;
   // The stop the job waits at: a retired follow-up's saved one when that follow-up holds it, else its own.
   const back = retired !== undefined && job.error?.code === DECISION_REQUESTED;
   const stop = back ? { code: retired.request.stop_code, message: retired.request.stop_message } : { code: job.error?.code ?? DECISION_REQUESTED, message: job.error?.message };
   const bound = decisionBinding(snapshot.payload.workflow, entry.request.category);
   const offers = bound === undefined ? [] : offersFor({ ...bound.binding, mode: 'human' }, ['rerun_review']);
   const held = pendingRequests(requests).length > 0;
-  if (correction.actor !== 'user' || held || offers.length !== 1 || bound === undefined || protectedStop(job, checkpoint)) {
+  if (correction.actor !== 'user' || held || offers.length !== 1 || bound === undefined || protectedStop(job, checkpoint) || BUDGET_STOPS.includes(stop.code)
+    || (await budgetStopNow(ports.store.jobs, job, snapshot, checkpoint)) !== undefined) {
     await (back && !held ? ports.store.jobs.write({ ...job, error: { code: stop.code, message: stop.message ?? decisionMessage(job) } }) : undefined);
     return;
   }

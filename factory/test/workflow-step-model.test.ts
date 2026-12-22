@@ -217,7 +217,31 @@ async function guardedWorld(name: string): Promise<World> {
 const NAMES_TICKET = { write: { 'a.txt': 'see ABC-123 here\n' }, text: 'one' };
 const NAMES_NONE = { write: { 'a.txt': 'see the other ticket\n' }, text: 'two' };
 
-test('a Guard Fix after the Fix step\'s turn, a turn of no step of its own, keeps that step\'s model', TIMEOUT, async () => {
+test('a rebase conflict\'s turn, taken while the workflow stands on Commit, takes the model of the step that ran last, the MR text', TIMEOUT, async () => {
+  const w = await world('step-model-conflict', OWN);
+  await script(w.env, [held('world'), MR_TURN, turn('world and upstream')]);
+  await reviewScript(w.env, [CLEAN, LAST, FAILED]);
+  await serving(w.env, async (served) => {
+    await start(served);
+    await started(w, 'world');
+    // The target moves in the line the job changes.
+    await writeFile(join(w.repo, 'README.md'), 'hello upstream\n');
+    git(w.repo, 'commit', '-q', '-am', 'upstream');
+    await release(w, 'world');
+    // The resolution goes back to review, whose failure ends the case.
+    await waitFor(served, T, 'needs_human', 2);
+  });
+  const turns = await fakeLog(w.env);
+  assert.match(String(turns[2]!.prompt), /conflict/);
+  assert.equal(resumed(turns[2]!), turns[1]!.sessionId);
+  assert.deepEqual([modelArgs(turns), await turnResults(w)], [['own-implement', 'own-mr_text', 'own-mr_text'], ['own-implement', 'own-mr_text', 'own-mr_text']]);
+  // The turn is Commit's own on the workflow engine, not a classic one.
+  const { superseded, attempts } = await checkpointOf(w);
+  assert.deepEqual([(await jobOf(w)).workflow_superseded, superseded, Object.values(attempts).filter((record) => record.turn_stamp !== undefined).map((record) => [record.stepId, record.turn_stamp!.role])],
+    [undefined, undefined, [['commit', 'rebase']]]);
+});
+
+test('a Guard Fix, which pins the run to the classic engine before it is written, uses the setting', TIMEOUT, async () => {
   const w = await guardedWorld('step-model-guard');
   await script(w.env, [turn('world'), NAMES_TICKET, NAMES_NONE, MR_TURN]);
   await reviewScript(w.env, [FIX, CLEAN, SIMPLE, LAST]);
@@ -226,7 +250,8 @@ test('a Guard Fix after the Fix step\'s turn, a turn of no step of its own, keep
     await until('the Guard Fix\'s result', async () => (await turnResults(w)).length >= 3);
   });
   assert.match((await w.jobs.readFix('app', T, { kind: 'iteration', n: 2 }))!, /^## Fix 2: Guard$/m);
-  assert.deepEqual([(await turnArgs(w)).slice(0, 3), (await turnResults(w)).slice(0, 3)], [['own-implement', 'own-fix', 'own-fix'], ['own-implement', 'own-fix', 'own-fix']]);
+  assert.deepEqual([(await jobOf(w)).workflow_superseded, (await checkpointOf(w)).superseded], ['delivery', 'delivery']);
+  assert.deepEqual([(await turnArgs(w)).slice(0, 3), (await turnResults(w)).slice(0, 3)], [['own-implement', 'own-fix', 'set-implementer'], ['own-implement', 'own-fix', 'set-implementer']]);
 });
 
 // The run pinned as its command would, with sf serve and the runner gone.

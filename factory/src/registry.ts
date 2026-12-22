@@ -33,7 +33,9 @@
 // the last check; absent: no revision) and an optional `auto_land` (src/execution/auto-land.ts: sf
 // serve lands the workspace's ready jobs by itself; only the workspace software-factory without
 // product may set it (autoLandEligible), by editing the file or with the dashboard's Edit of the
-// workspace, which saves handoff "off" with it; absent: false).
+// workspace, which saves handoff "off" with it; absent: false) and an optional `auto_land_update`
+// (src/execution/auto-land.ts: false lands without the sf update after each landing, read only while
+// auto_land is on; the same workspace alone may set it, true or false, by editing the file; absent: true).
 // The registry's optional top-level `worklog` sets the daily worklog (worklogSettings; absent or
 // off: no runs).
 import { mkdir, readFile, realpath } from 'node:fs/promises';
@@ -229,6 +231,7 @@ const registrySchema = z.strictObject({
       issue_import: issueImportSchema.optional(),
       plan_revision: planRevisionSchema.optional(),
       auto_land: z.boolean().optional(),
+      auto_land_update: z.boolean().optional(),
       // The heap cap in MB of the Node processes of the workspace's job agents (src/runner-memory.ts).
       job_node_heap_mb: z.number().int().positive().optional(),
     }).refine((entry) => entry.e2e_ports === undefined || entry.e2e_command !== undefined, { message: 'e2e_ports needs e2e_command', path: ['e2e_ports'] }),
@@ -241,17 +244,27 @@ const registrySchema = z.strictObject({
     if (entry.auto_land === true && !autoLandEligible(name, entry)) {
       context.addIssue({ code: 'custom', message: `auto_land is only for the workspace ${AUTO_LAND_WORKSPACE} without product`, path: ['workspaces', name, 'auto_land'] });
     }
+    if (entry.auto_land_update !== undefined && !autoLandEligible(name, entry)) {
+      context.addIssue({ code: 'custom', message: `auto_land_update is only for the workspace ${AUTO_LAND_WORKSPACE} without product`, path: ['workspaces', name, 'auto_land_update'] });
+    }
   }
 });
 
 // The one workspace whose ready jobs sf serve may land by itself (auto_land), the factory's own.
 export const AUTO_LAND_WORKSPACE = 'software-factory';
 
-// Whether a workspace may set auto_land: the factory's own (AUTO_LAND_WORKSPACE) without product.
-// The one rule of registrySchema, the Setup's rows (src/setup-display.ts rowOf), its Edit
-// (src/setup.ts editWorkspace) and resolveWorkspace.
+// Whether a workspace may set auto_land and auto_land_update: the factory's own (AUTO_LAND_WORKSPACE)
+// without product. The one rule of registrySchema, the Setup's rows (src/setup-display.ts rowOf), its
+// Edit (src/setup.ts editWorkspace) and resolveWorkspace.
 export function autoLandEligible(name: string, entry: { product?: boolean | undefined }): boolean {
   return name === AUTO_LAND_WORKSPACE && entry.product !== true;
+}
+
+// Whether the automatic landings of a registry go on without updating the install: the landing
+// workspace has auto_land on and auto_land_update false.
+export function landingUpdatesOff(registry: Registry): boolean {
+  const entry = Object.hasOwn(registry.workspaces, AUTO_LAND_WORKSPACE) ? registry.workspaces[AUTO_LAND_WORKSPACE] : undefined;
+  return entry?.auto_land === true && entry.auto_land_update === false;
 }
 
 export type Registry = z.infer<typeof registrySchema>;
@@ -381,7 +394,8 @@ export async function setWorkspaceAutoPlanner(name: string, on: boolean, dir = c
 // key, 'auto' the color key, and digest with both false the digest key; each field left out keeps
 // the entry's own value, so an edit of some fields leaves the others as stored. work_checkout,
 // rules_skip, guard, product, test_command, test_merged, e2e_command, e2e_ports, notify,
-// auto_queue, auto_planner, last_review_skill and issue_import stay as they are.
+// auto_queue, auto_planner, last_review_skill, issue_import and auto_land_update (also when the edit
+// removes auto_land) stay as they are.
 export interface WorkspaceEdit {
   read_checkout: string;
   description?: string;
@@ -482,6 +496,8 @@ export interface Workspace {
   planRevision?: PlanRevisionSettings;
   // "auto_land": true in workspaces.json (only software-factory without product, registrySchema); absent otherwise.
   autoLand?: boolean;
+  // The workspace's auto_land_update as set: false lands without the update after each landing; absent as true.
+  autoLandUpdate?: boolean;
 }
 
 export interface PlanRevisionSettings {
@@ -636,6 +652,7 @@ export async function resolveWorkspace(name: string, dir = configDir()): Promise
       ...(entry.last_review_skill !== undefined ? { lastReviewSkill: entry.last_review_skill } : {}),
       ...(entry.plan_revision !== undefined ? { planRevision: { rounds: entry.plan_revision.rounds, forceMajors: entry.plan_revision.force_majors === true } } : {}),
       ...(entry.auto_land === true && autoLandEligible(name, entry) ? { autoLand: true } : {}),
+      ...(entry.auto_land_update !== undefined && autoLandEligible(name, entry) ? { autoLandUpdate: entry.auto_land_update } : {}),
     };
   } catch (error) {
     if (error instanceof FactoryError) {

@@ -25,7 +25,7 @@ import { activityFile, plannerActivity, plannerSession, recordLink, removeRecord
 import { parseRegistry, resolveWorkspace, saveRegistry, type Workspace } from '../src/registry.js';
 import type { IdleOutcome, ImplementerSession } from '../src/session.js';
 import { runLandingUpdate, smokeAfterRestart, type UpdateOptions } from '../src/update.js';
-import { describeEvent } from '../src/watch.js';
+import { describeEvent, followLines } from '../src/watch.js';
 import {
   AutoLand, type AutoLandPorts, CANARY_REFUSAL, checkLandingFence, claimLanding, CONTINUES_REFUSAL, landingId, landingPath, type LandingRecord, listLandings, readLanding,
   writeLanding, PLANNER_QUIET_MS, UPDATE_CAP_MS, CHECK_RETRY_CAP_MS, UPDATER_START_MS,
@@ -37,7 +37,7 @@ import { commandProved } from '../src/execution/auto-land-evidence.js';
 import { checkRecoveryPush, commitMerge, LANDING_FIX_FILE, LandingRecovery, mergeBase, recoveryFix } from '../src/execution/auto-land-recovery.js';
 import type { JobStorePort, LockPort, SettingsPort } from '../src/execution/ports.js';
 import type { Live } from '../src/execution/shared.js';
-import { chmod, lstat, readdir } from 'node:fs/promises';
+import { appendFile, chmod, lstat, readdir, rename } from 'node:fs/promises';
 import type { Config } from '../src/config.js';
 import { Execution } from '../src/execution.js';
 import { attachCommandResult, type CommandRun, recordCommandRun } from '../src/execution/test-result-hooks.js';
@@ -55,7 +55,10 @@ import { Setup } from '../src/setup.js';
 import { Stats } from '../src/stats.js';
 import type { TestsRecord } from '../src/test-command.js';
 import { startFakeForge, type FakeForge } from './support/fake-forge.js';
-import { call, FAKE, fakeBwrapBin, newEnv, newRepo, processEnv, putTask as putHarnessTask, reviewScript, script, serve, stop } from './support/harness.js';
+import { call, FAKE, fakeBwrapBin, newEnv, newRepo, processEnv, putTask as putHarnessTask, reviewScript, runCli, script, serve, stop } from './support/harness.js';
+import { archivedMrView } from '../src/dashboard-reads.js';
+import { landingHolds } from '../src/execution/auto-land-holds.js';
+import { QueueStore, RunQueue } from '../src/queue.js';
 
 const root = await mkdtemp(join(process.env.TMPDIR ?? tmpdir(), 'sf-auto-land-'));
 after(() => rm(root, { recursive: true, force: true }));
@@ -181,7 +184,7 @@ async function rig(checkout?: string): Promise<Rig> {
   const r: Omit<Rig, 'ports'> = { state, jobs, workspace, calls: [], notes: [], holds: [], queue: { reason: null }, spawned: [], recovered: [], clock: { now: Date.parse('2026-12-13T10:00:00.000Z') }, load: { value: 0 } };
   const ports = (over: Partial<AutoLandPorts> = {}): AutoLandPorts => ({
     stateDir: state, jobs, locks: { locked: (work) => work(), gitLocked: (_name, work) => work() },
-    resolve: async (name) => (name === WS ? workspace : { ...workspace, name, autoLand: undefined }),
+    resolve: async (name) => (name === WS ? workspace : { ...workspace, name, autoLand: undefined }), updatesOff: async () => false,
     createMergeRequest: async (w, t, landing) => {
       r.calls.push(`create ${landing.id.slice(0, 8)}`);
       const job = (await jobs.read(w, t))!;
@@ -1977,7 +1980,7 @@ const MR_TEXT = [
 // ticket archive bound exactly as sf serve binds it, and the automatic landing on its parts.
 interface Wired { w: Awaited<ReturnType<typeof world>>; fake: FakeForge; execution: Execution; setup: Setup; state: string; config: string; notes: Array<[string, string]>; land: AutoLand }
 
-async function wired(): Promise<Wired> {
+async function wired(over: Partial<Parameters<Execution['autoLand']>[0]> = {}): Promise<Wired> {
   const w = await world();
   const root = await fresh('wired');
   const state = join(root, 'state');
@@ -2011,6 +2014,7 @@ async function wired(): Promise<Wired> {
     plannerActivity: async () => undefined, spawnUpdater: () => undefined, updaterAlive: () => true, notify: (_w, _t, action, detail) => void notes.push([action, detail]),
     archiveTask: async (workspace, ticket, id) => void await setup!.archiveTicket(workspace, ticket, id).catch((error: unknown) => (error instanceof FactoryError && error.code === 'task_not_found' ? undefined : Promise.reject(error))),
     log: () => undefined,
+    ...over,
   });
   return { w, fake, execution, setup, state, config, notes, land };
 }
@@ -2492,5 +2496,387 @@ test('a replayed updated result (the record finished by no sf serve yet) finishe
     await new Evidenced(r.ports()).pass();
     assert.deepEqual([(await readLanding(r.state, id))!.status, r.holds, r.queue.reason], ['finished', [], before === 'user' ? 'the user\'s own hold' : null]);
     assert.deepEqual(r.notes.map(([action]) => action), ['updated']);
+  }
+});
+
+const UPDATE_OFF = { code: 'auto_land_update_off', reason: 'Automatic landing updates are off.' };
+
+// The production wiring with the run queue's own holds (a real RunQueue on the state folder), the updater's launches and the
+// taken holds recorded, a clock the test moves, and the registry's auto_land_update set as the user edits workspaces.json.
+interface Updates extends Wired {
+  queue: RunQueue; store: QueueStore; spawned: string[]; taken: string[]; clock: { now: number }; planner: { at: number | undefined };
+  set(value: boolean | undefined, more?: Record<string, unknown>): Promise<void>;
+}
+
+async function wiredUpdates(): Promise<Updates> {
+  const spawned: string[] = [];
+  const taken: string[] = [];
+  const clock = { now: Date.now() };
+  const planner: { at: number | undefined } = { at: undefined };
+  let store: QueueStore | undefined;
+  let holds: ReturnType<typeof landingHolds> | undefined;
+  const x = await wired({
+    queueHeld: async () => (await store!.read()).held, holdReason: async () => (await store!.read()).hold_reason,
+    holdIfFree: async (reason) => {
+      taken.push(reason);
+      return holds!.holdIfFree(reason);
+    },
+    releaseIfOwn: (reason) => holds!.releaseIfOwn(reason), replaceHoldIfOwn: (own, failure) => holds!.replaceHoldIfOwn(own, failure),
+    spawnUpdater: (id) => void spawned.push(id), plannerActivity: async () => planner.at, clock: () => clock.now,
+  });
+  store = new QueueStore(x.state, 3);
+  const queue = new RunQueue(store, { start: async () => ({}) as never, fetchBase: async () => undefined, limitReset: async () => 'skipped' as const }, x.setup, x.execution.jobs);
+  holds = landingHolds(queue);
+  const set = (value: boolean | undefined, more: Record<string, unknown> = {}): Promise<unknown> => writeFile(join(x.config, 'workspaces.json'), JSON.stringify({
+    workspaces: { [WS]: { read_checkout: x.w.repo, auto_land: true, handoff: 'off', ...(value !== undefined ? { auto_land_update: value } : {}), ...more } },
+  }));
+  return { ...x, queue, store, spawned, taken, clock, planner, set: async (value, more) => void await set(value, more) };
+}
+
+// A ready job of its own branch and commit; its landing's id.
+async function readyBranch(x: Wired, ticket: string): Promise<string> {
+  git(x.w.repo, 'checkout', '-q', '-b', `${ticket}-x`, 'main');
+  const tip = commitWithMrText(x.w.repo, `${ticket}.txt`, `${ticket}\n`, ticket);
+  git(x.w.repo, 'checkout', '-q', 'main');
+  await readyJob(x, jobOf({ ticket, branch: `${ticket}-x`, prepared_commit: tip }));
+  return landingId({ workspace: WS, ticket, created_at: T0, iteration: 1, sha: tip });
+}
+
+// What the archived job of a landing shows: its update_skipped events, the skips in its Stream and its delivery's rail.
+async function archivedShows(x: Wired, id: string): Promise<{ logged: unknown[]; skips: string[]; rail: string[]; pending: boolean }> {
+  const record = (await readLanding(x.state, id))!;
+  const name = record.archive_dir!.split('/').at(-1)!;
+  const jobs = x.execution.jobs;
+  const lines: string[] = [];
+  await followLines(jobs.eventsPath(WS, name), false, (line) => void lines.push(line)); // the Stream's reader: a line without its newline is not shown
+  const context = streamContext(jobs, WS, name);
+  const entries: Array<{ text?: string }> = [];
+  for (const [n, line] of lines.entries()) {
+    entries.push(...await lineEntries(line, n, context) as Array<{ text?: string }>);
+  }
+  const { delivery } = (await archivedMrView(jobs, x.state, WS, record.key.ticket, record.key.created_at))!;
+  return {
+    logged: lines.map((line) => JSON.parse(line) as Record<string, unknown>).filter((event) => event.type === 'auto_land' && event.action === 'update_skipped').map((event) => [event.action, event.landing_id, event.detail]),
+    skips: entries.flatMap((entry) => (entry.text?.startsWith('Update skipped') === true ? [entry.text] : [])),
+    rail: delivery.steps.map((step) => step.label), pending: delivery.update_pending,
+  };
+}
+
+// An archived landing waiting for the planners' quiet, its archived job on disk.
+async function waiting(x: Updates, ticket: string, extra: Partial<LandingRecord> = {}): Promise<{ id: string; record: LandingRecord }> {
+  await putJob(x.execution.jobs, jobOf({ ticket, branch: `${ticket}-x`, state: 'pushed', mr: { ...MR, state: 'merged' } }), READY);
+  const name = await x.execution.jobs.archive(WS, ticket);
+  const key = { workspace: WS, ticket, created_at: T0, iteration: 1, sha: SHA };
+  const id = landingId(key);
+  const record: LandingRecord = {
+    key, status: 'planner_wait', ready_at: T0, retries: 0, check_deadline: null, update_deadline: new Date(x.clock.now + UPDATE_CAP_MS).toISOString(), update_started_at: null,
+    request_id: null, merge_commit: null, archive_dir: `jobs/${WS}/${name}`, mr: null, updater: null, steps: {}, result: null, ...extra,
+  };
+  await writeLanding(x.state, id, record);
+  return { id, record };
+}
+
+test('auto_land_update: true and false on the workspace software-factory without product only, a boolean only; an Edit of another field, also one that turns auto_land off, keeps it', async () => {
+  const checkout = await fresh('update-reg');
+  git(checkout, 'init', '-q', '-b', 'main');
+  const config = await fresh('update-reg-config');
+  const refused = (name: string, entry: Record<string, unknown>, message: RegExp): void => {
+    assert.throws(() => parseRegistry(JSON.stringify({ workspaces: { [name]: { read_checkout: checkout, ...entry } } })),
+      (error: unknown) => error instanceof FactoryError && error.code === 'registry_invalid' && message.test(error.message), JSON.stringify([name, entry]));
+  };
+  for (const value of [true, false]) {
+    for (const autoLand of [{}, { auto_land: true }, { auto_land: false }]) {
+      await saveRegistry({ workspaces: { [WS]: { read_checkout: checkout, ...autoLand, auto_land_update: value } } }, config);
+      assert.equal((await resolveWorkspace(WS, config)).autoLandUpdate, value);
+    }
+    refused('app', { auto_land_update: value }, /workspaces\.app\.auto_land_update: auto_land_update is only for the workspace software-factory without product/);
+    refused(WS, { product: true, auto_land_update: value }, /auto_land_update is only for/);
+  }
+  for (const value of ['false', 0, null, {}]) {
+    refused(WS, { auto_land: true, auto_land_update: value }, /auto_land_update/);
+  }
+  const x = await wiredUpdates();
+  try {
+    await x.set(false);
+    const stored = async (): Promise<Record<string, unknown>> => (JSON.parse(await readFile(join(x.config, 'workspaces.json'), 'utf8')) as { workspaces: Record<string, Record<string, unknown>> }).workspaces[WS]!;
+    await x.setup.editWorkspace(WS, { description: 'The factory' });
+    assert.deepEqual([(await stored()).description, (await stored()).auto_land, (await stored()).auto_land_update], ['The factory', true, false]);
+    await x.setup.editWorkspace(WS, { auto_land: false });
+    assert.deepEqual([(await stored()).auto_land === true, (await stored()).auto_land_update], [false, false]);
+  } finally {
+    x.queue.close();
+    await x.fake.close();
+  }
+});
+
+test('auto_land_update false, production wiring: two ready jobs land in order beside a running one, each finished without an update, told once in its Stream, its rail ending at Archive; true or no key updates again', async () => {
+  const x = await wiredUpdates();
+  try {
+    await x.set(false);
+    const jobs = x.execution.jobs;
+    const ids = [await readyBranch(x, 'SF-2'), await readyBranch(x, 'SF-3')];
+    await putJob(jobs, jobOf({ ticket: 'SF-9', branch: 'SF-9-x', state: 'working', prepared_commit: null }), [[null, 'starting', 0, T0], ['starting', 'working', 1, T0]]);
+    const running = [await jobs.read(WS, 'SF-9'), await events(jobs, 'SF-9')];
+    x.planner.at = x.clock.now; // a planner at work
+    await x.land.pass();
+    assert.deepEqual([(await readLanding(x.state, ids[0]!))?.status, await readLanding(x.state, ids[1]!)], ['finished', undefined], JSON.stringify(x.notes));
+    for (let pass = 0; pass < 3; pass += 1) {
+      await x.land.pass();
+    }
+    assert.deepEqual(x.fake.mrs.map((mr) => [mr.branch, mr.state]), [['SF-2-x', 'merged'], ['SF-3-x', 'merged']]);
+    for (const id of ids) {
+      const record = (await readLanding(x.state, id))!;
+      assert.deepEqual([record.status, record.result, record.update_started_at], ['finished', UPDATE_OFF, null]);
+      const shown = await archivedShows(x, id);
+      assert.deepEqual(shown.logged, [['update_skipped', id, UPDATE_OFF.reason]]);
+      assert.deepEqual(shown.skips, [`Update skipped: ${UPDATE_OFF.reason}`]);
+      assert.deepEqual([shown.rail.at(-1), shown.pending], ['Archive the job and its Task', false]);
+    }
+    assert.deepEqual([x.spawned, x.taken, (await x.store.read()).held], [[], [], false]);
+    assert.deepEqual([await jobs.read(WS, 'SF-9'), await events(jobs, 'SF-9')], running);
+    assert.deepEqual(x.notes.map(([action]) => action), ['archived', 'archived']);
+
+    // Updates on again, by true and by no key: the next landing waits for the planners, holds the queue and starts the updater once.
+    for (const [ticket, value] of [['SF-4', true], ['SF-5', undefined]] as const) {
+      await x.set(value);
+      x.spawned.length = 0;
+      x.taken.length = 0;
+      const id = await readyBranch(x, ticket);
+      x.planner.at = x.clock.now;
+      await x.land.pass();
+      await x.land.pass();
+      assert.deepEqual([(await readLanding(x.state, id))?.status, x.spawned, x.taken], ['planner_wait', [], []], ticket);
+      assert.deepEqual([(await archivedShows(x, id)).rail.at(-1), (await archivedShows(x, id)).pending], ['Update the factory', true]);
+      x.clock.now += PLANNER_QUIET_MS + 60_000;
+      await x.land.pass();
+      await x.land.pass();
+      const launched = (await readLanding(x.state, id))!;
+      const own = ownHold(launched, id);
+      assert.deepEqual([x.spawned, x.taken, (await x.store.read()).hold_reason], [[id], [own], own], ticket);
+      // The updater's outcome: finished, its own hold released.
+      await writeLanding(x.state, id, { ...launched, status: 'updating', updater: { pid: 1, start: 'x' }, result: { code: 'updated', reason: 'Updated.' } });
+      await x.land.pass();
+      assert.deepEqual([(await readLanding(x.state, id))!.status, (await x.store.read()).held], ['finished', false]);
+      assert.deepEqual((await archivedShows(x, id)).skips, []);
+    }
+  } finally {
+    x.queue.close();
+    await x.fake.close();
+  }
+});
+
+test('auto_land_update turned off during the planner wait: the next pass finishes the landing whatever the planners do, a user\'s hold kept, its own released; an updater launched already is followed to its outcome', async () => {
+  const x = await wiredUpdates();
+  try {
+    await x.set(true);
+    x.planner.at = x.clock.now;
+    const first = await waiting(x, 'SF-2');
+    await x.land.pass();
+    assert.deepEqual([(await readLanding(x.state, first.id))!.status, x.spawned], ['planner_wait', []]);
+    await x.set(false);
+    await x.queue.hold('the user\'s own hold');
+    await x.land.pass();
+    await x.land.pass();
+    assert.deepEqual([(await readLanding(x.state, first.id))!.status, (await readLanding(x.state, first.id))!.result], ['finished', UPDATE_OFF]);
+    assert.deepEqual([x.spawned, x.taken, (await x.store.read()).hold_reason], [[], [], 'the user\'s own hold']);
+    assert.equal((await archivedShows(x, first.id)).skips.length, 1);
+    // Stopped between the landing's own hold and the launch's record: the hold is released with the finish.
+    await x.queue.release();
+    const held = await waiting(x, 'SF-3');
+    await x.queue.hold(ownHold(held.record, held.id));
+    await x.land.pass();
+    assert.deepEqual([(await readLanding(x.state, held.id))!.status, (await x.store.read()).held, x.spawned], ['finished', false, []]);
+    // Launched already: waited for, then an updater that never started holds the queue; one that finished is told as updated.
+    const launched = await waiting(x, 'SF-4', { update_started_at: new Date(x.clock.now).toISOString() });
+    await x.land.pass();
+    assert.deepEqual([(await readLanding(x.state, launched.id))!.status, (await readLanding(x.state, launched.id))!.result], ['planner_wait', null]);
+    x.clock.now += UPDATER_START_MS;
+    await x.land.pass();
+    assert.equal((await readLanding(x.state, launched.id))!.result?.code, 'update_interrupted');
+    assert.match((await x.store.read()).hold_reason ?? '', /update_interrupted/);
+    await x.queue.release();
+    const updating = await waiting(x, 'SF-5', { status: 'updating', update_started_at: new Date(x.clock.now).toISOString(), updater: { pid: 1, start: 'x' } });
+    await x.land.pass();
+    assert.deepEqual([(await readLanding(x.state, updating.id))!.status, (await readLanding(x.state, updating.id))!.result], ['updating', null]);
+    await writeLanding(x.state, updating.id, { ...updating.record, result: { code: 'updated', reason: 'Updated.' } });
+    await x.land.pass();
+    assert.deepEqual([(await readLanding(x.state, updating.id))!.status, (await readLanding(x.state, updating.id))!.result?.code], ['finished', 'updated']);
+    assert.deepEqual((await archivedShows(x, launched.id)).skips.concat((await archivedShows(x, updating.id)).skips), []);
+  } finally {
+    x.queue.close();
+    await x.fake.close();
+  }
+});
+
+test('auto_land_update: a skip cut off after its result, or after its event, is completed once even with updates on again; a registry that cannot be read neither skips nor updates; auto_land off leaves the setting without effect', async () => {
+  const x = await wiredUpdates();
+  try {
+    await x.set(true);
+    x.planner.at = x.clock.now;
+    const result = await waiting(x, 'SF-2', { result: UPDATE_OFF });
+    const event = await waiting(x, 'SF-3', { result: UPDATE_OFF });
+    await x.execution.jobs.appendEvent(WS, event.record.archive_dir!.split('/').at(-1)!, { ts: T0, iteration: 1, type: 'auto_land', action: 'update_skipped', landing_id: event.id, detail: UPDATE_OFF.reason } as never);
+    assert.deepEqual([(await archivedShows(x, result.id)).rail.at(-1), (await archivedShows(x, result.id)).pending], ['Archive the job and its Task', false]);
+    await x.land.pass();
+    await x.land.pass();
+    for (const { id } of [result, event]) {
+      assert.deepEqual([(await readLanding(x.state, id))!.status, (await archivedShows(x, id)).logged.length, (await archivedShows(x, id)).skips.length], ['finished', 1, 1]);
+    }
+    // Unreadable: the wait goes on past the quiet minutes; readable again, the setting decides.
+    const unknown = await waiting(x, 'SF-4');
+    x.clock.now += PLANNER_QUIET_MS + 60_000;
+    await writeFile(join(x.config, 'workspaces.json'), '{ not json');
+    await x.land.pass();
+    assert.deepEqual([(await readLanding(x.state, unknown.id))!.status, (await readLanding(x.state, unknown.id))!.result, x.spawned, x.taken], ['planner_wait', null, [], []]);
+    await x.set(false);
+    await x.land.pass();
+    assert.deepEqual([(await readLanding(x.state, unknown.id))!.result, x.spawned], [UPDATE_OFF, []]);
+    const off = await waiting(x, 'SF-5');
+    await x.set(false, { auto_land: false });
+    x.clock.now += PLANNER_QUIET_MS + 60_000;
+    await x.land.pass();
+    assert.deepEqual([(await readLanding(x.state, off.id))!.result, x.spawned], [null, [off.id]]);
+  } finally {
+    x.queue.close();
+    await x.fake.close();
+  }
+});
+
+test('auto_land_update false: an archived log that cannot be read or written keeps the recorded skip and the slot; once it can, also with updates on again, the event is there exactly once and the landing finished', async () => {
+  const x = await wiredUpdates();
+  try {
+    const jobs = x.execution.jobs;
+    const logOf = (record: LandingRecord): string => jobs.eventsPath(WS, record.archive_dir!.split('/').at(-1)!);
+    const skipped = (id: string): string => JSON.stringify({ ts: T0, iteration: 1, type: 'auto_land', action: 'update_skipped', landing_id: id, detail: UPDATE_OFF.reason });
+    // 0o200: not readable, the event there already or not; 0o400: readable, not appendable.
+    for (const [ticket, mode, there] of [['SF-2', 0o200, false], ['SF-3', 0o200, true], ['SF-4', 0o400, false]] as const) {
+      await x.set(false);
+      const { id, record } = await waiting(x, ticket);
+      const log = logOf(record);
+      if (there) await appendFile(log, `${skipped(id)}\n`);
+      const before = await readFile(log, 'utf8');
+      await chmod(log, mode);
+      await x.land.pass();
+      await x.land.pass();
+      const kept = (await readLanding(x.state, id))!;
+      assert.deepEqual([kept.status, kept.result, kept.update_started_at], ['planner_wait', UPDATE_OFF, null], ticket);
+      await chmod(log, 0o600);
+      assert.equal(await readFile(log, 'utf8'), before, ticket);
+      await x.set(true);
+      x.clock.now += PLANNER_QUIET_MS + 60_000;
+      await x.land.pass();
+      await x.land.pass();
+      assert.deepEqual([(await readLanding(x.state, id))!.status, (await readLanding(x.state, id))!.result], ['finished', UPDATE_OFF], ticket);
+      const shown = await archivedShows(x, id);
+      assert.deepEqual([shown.logged.length, shown.skips.length], [1, 1], ticket);
+    }
+    // An append cut off by a full disk is no event: its line is closed, the event written whole.
+    await x.set(false);
+    const torn = await waiting(x, 'SF-5');
+    await appendFile(logOf(torn.record), skipped(torn.id).slice(0, -5));
+    await x.land.pass();
+    const lines = (await readFile(logOf(torn.record), 'utf8')).split('\n');
+    assert.deepEqual([lines.at(-3), (JSON.parse(lines.at(-2)!) as { landing_id: string }).landing_id, lines.at(-1)], [skipped(torn.id).slice(0, -5), torn.id, '']);
+    assert.equal((await readLanding(x.state, torn.id))!.status, 'finished');
+    // The archived job removed by hand: no Stream is left, so the slot is not kept for it.
+    const gone = await waiting(x, 'SF-6');
+    await rm(join(x.state, gone.record.archive_dir!), { recursive: true });
+    await x.land.pass();
+    assert.deepEqual([(await readLanding(x.state, gone.id))!.status, (await readLanding(x.state, gone.id))!.result], ['finished', UPDATE_OFF]);
+    assert.deepEqual([x.spawned, x.taken], [[], []]);
+  } finally {
+    x.queue.close();
+    await x.fake.close();
+  }
+});
+
+test('auto_land_update false: a whole skip event missing only its newline is closed, not written again, before the landing finishes; a failed repair keeps the skip and the slot, also with updates on again', async () => {
+  const x = await wiredUpdates();
+  try {
+    for (const [ticket, repairFails, after] of [['SF-2', false, false], ['SF-3', false, true], ['SF-4', true, false], ['SF-5', true, true]] as const) {
+      await x.set(false);
+      const { id, record } = await waiting(x, ticket, { result: UPDATE_OFF });
+      const log = x.execution.jobs.eventsPath(WS, record.archive_dir!.split('/').at(-1)!);
+      await appendFile(log, JSON.stringify({ ts: T0, iteration: 1, type: 'auto_land', action: 'update_skipped', landing_id: id, detail: UPDATE_OFF.reason }));
+      const before = await readFile(log, 'utf8');
+      assert.deepEqual((await archivedShows(x, id)).skips, [], ticket); // not in the Stream yet
+      if (repairFails) {
+        await chmod(log, 0o400);
+        await x.land.pass();
+        assert.deepEqual([(await readLanding(x.state, id))!.status, (await readLanding(x.state, id))!.result], ['planner_wait', UPDATE_OFF], ticket);
+        await chmod(log, 0o600);
+        assert.equal(await readFile(log, 'utf8'), before, ticket);
+      }
+      await x.set(after);
+      x.clock.now += PLANNER_QUIET_MS + 60_000;
+      await x.land.pass();
+      await x.land.pass();
+      assert.equal(await readFile(log, 'utf8'), `${before}\n`, ticket);
+      const shown = await archivedShows(x, id);
+      assert.deepEqual([(await readLanding(x.state, id))!.status, shown.logged.length, shown.skips.length], ['finished', 1, 1], ticket);
+    }
+    assert.deepEqual([x.spawned, x.taken], [[], []]);
+  } finally {
+    x.queue.close();
+    await x.fake.close();
+  }
+});
+
+test('auto_land_update during the planner wait with the checkout gone: false finishes the landing, true and no key wait for the planners and start the updater', async () => {
+  const x = await wiredUpdates();
+  try {
+    await rename(x.w.repo, `${x.w.repo}.away`);
+    await assert.rejects(resolveWorkspace(WS, x.config),(error: unknown) => error instanceof FactoryError && error.code === 'workspace_invalid');
+    await x.set(false);
+    x.planner.at = x.clock.now;
+    const off = await waiting(x, 'SF-2');
+    await x.land.pass();
+    assert.deepEqual([(await readLanding(x.state, off.id))!.status, (await readLanding(x.state, off.id))!.result, x.spawned, x.taken], ['finished', UPDATE_OFF, [], []]);
+    assert.equal((await archivedShows(x, off.id)).skips.length, 1);
+    for (const [ticket, value] of [['SF-3', true], ['SF-4', undefined]] as const) {
+      await x.set(value);
+      x.spawned.length = 0;
+      x.planner.at = x.clock.now;
+      const { id } = await waiting(x, ticket);
+      await x.land.pass();
+      assert.deepEqual([(await readLanding(x.state, id))!.status, x.spawned], ['planner_wait', []], ticket);
+      x.clock.now += PLANNER_QUIET_MS + 60_000;
+      await x.land.pass();
+      await x.land.pass();
+      const launched = (await readLanding(x.state, id))!;
+      assert.deepEqual([x.spawned, launched.result, (await x.store.read()).hold_reason], [[id], null, ownHold(launched, id)], ticket);
+      await writeLanding(x.state, id, { ...launched, status: 'updating', updater: { pid: 1, start: 'x' }, result: { code: 'updated', reason: 'Updated.' } });
+      await x.land.pass();
+      assert.equal((await readLanding(x.state, id))!.status, 'finished', ticket);
+    }
+  } finally {
+    x.queue.close();
+    await x.fake.close();
+  }
+});
+
+test('sf queue list on a running sf serve: "Landing updates are off." right after held, once, only while auto_land is on and auto_land_update false, each edit of workspaces.json read without a restart', async () => {
+  const env = await newEnv('auto-land-queue-list');
+  const repo = await newRepo(env, WS, false);
+  const set = (entry: Record<string, unknown>): Promise<void> => writeFile(join(env.config, 'workspaces.json'), JSON.stringify({ workspaces: { [WS]: { read_checkout: repo, handoff: 'off', ...entry } } }));
+  await set({ auto_land: true, auto_land_update: false });
+  const served = await serve(env);
+  try {
+    const list = async (): Promise<string[]> => {
+      const run = await runCli(env, ['queue', 'list']);
+      assert.equal(run.code, 0, run.stderr);
+      return run.stdout.trimEnd().split('\n');
+    };
+    const line = 'Landing updates are off.';
+    const off = await list();
+    assert.deepEqual([off.filter((one) => one === line).length, off[off.indexOf(line) - 1]], [1, 'held: no']);
+    for (const entry of [{ auto_land: true, auto_land_update: true }, { auto_land: true }, { auto_land: false, auto_land_update: false }, { auto_land_update: false }]) {
+      await set(entry);
+      assert.deepEqual(await list(), off.filter((one) => one !== line), JSON.stringify(entry));
+    }
+    await set({ auto_land: true, auto_land_update: false });
+    assert.deepEqual(await list(), off);
+  } finally {
+    await stop(served);
   }
 });

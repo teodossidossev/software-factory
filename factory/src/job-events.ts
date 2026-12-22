@@ -13,6 +13,7 @@ export const AUTO_LAND_TITLES = {
   archived: 'Merged and archived',
   updated: 'Install updated',
   held: 'Update held',
+  update_skipped: 'Update skipped',
 } as const;
 export type AutoLandAction = keyof typeof AUTO_LAND_TITLES;
 

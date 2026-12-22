@@ -1,9 +1,9 @@
 // The budget calibration of a workspace (ADR 0006, "Budgets per point"): for each frozen story-point
 // value and provider, the measured usage of the runs that landed in the rolling landing window, its
-// median and the proposed warning (2×) and stop (3×) thresholds. Read-only: computed from the facts
-// the Goals page reads (src/goals-records.ts) and the runs' workflow checkpoints
-// (src/budget-calibration-records.ts), never stored here; an opted-in workflow claim freezes its
-// cohort's thresholds (src/workflow-budget.ts), which its job enforces.
+// median and the proposed warning (2×) and, for Claude alone, stop (3×) thresholds (Codex usage only
+// warns). Read-only: computed from the facts the Goals page reads (src/goals-records.ts) and the
+// runs' workflow checkpoints (src/budget-calibration-records.ts), never stored here; an opted-in
+// workflow claim freezes its cohort's thresholds (src/workflow-budget.ts), which its job applies.
 //
 // A run is one job directory, archived or finished (the caller passes only those), once per
 // workspace, ticket and created_at (the archive preferred). Its landing is its own earliest landing
@@ -34,7 +34,8 @@ export const BUDGET_WINDOW_MS = 90 * 24 * 60 * 60 * 1000;
 // The measured runs a cohort needs for a median (src/workflow-budget.ts holds it: the fuse checks it too).
 export { BUDGET_MIN_SAMPLES };
 const WARNING_FACTOR = 2;
-const STOP_FACTOR = 3;
+// Null: the provider's usage only warns.
+const STOP_FACTOR: Readonly<Record<BudgetProvider, number | null>> = { claude: 3, codex: null };
 
 export type BudgetProvider = 'claude' | 'codex';
 
@@ -57,9 +58,9 @@ export interface BudgetCalibrationRow {
   without_usable_measurements: number;
   // measured over observed; null with none observed.
   measured_share: number | null;
-  // The median of the measured runs' totals and twice and three times it; null with fewer than
-  // BUDGET_MIN_SAMPLES measured runs (insufficient_samples), and the thresholds null for a median
-  // of zero (unusable_median).
+  // The median of the measured runs' totals, twice it and (Claude alone; always null for Codex) three
+  // times it; null with fewer than BUDGET_MIN_SAMPLES measured runs (insufficient_samples), and the
+  // thresholds null for a median of zero (unusable_median).
   median: number | null;
   proposed_warning: number | null;
   proposed_stop: number | null;
@@ -143,10 +144,11 @@ function rowOf(points: TaskPoints, provider: BudgetProvider, unit: BudgetCalibra
   const supported = totals.length >= BUDGET_MIN_SAMPLES;
   const mid = supported ? median(totals) : null;
   const reason = mid === null ? 'insufficient_samples' : mid === 0 ? 'unusable_median' : null;
+  const stopFactor = STOP_FACTOR[provider];
   return {
     points, provider, unit, observed, measured: totals.length, partial: usages.filter((usage) => usage.kind === 'partial').length,
     without_usable_measurements: usages.filter((usage) => usage.kind === 'without').length, measured_share: observed === 0 ? null : totals.length / observed,
-    median: mid, proposed_warning: reason === null ? mid! * WARNING_FACTOR : null, proposed_stop: reason === null ? mid! * STOP_FACTOR : null, reason,
+    median: mid, proposed_warning: reason === null ? mid! * WARNING_FACTOR : null, proposed_stop: reason === null && stopFactor !== null ? mid! * stopFactor : null, reason,
   };
 }
 

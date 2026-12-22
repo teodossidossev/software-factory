@@ -10,9 +10,9 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { mkdir, readdir, readFile, rename, rm, symlink, utimes, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, readdir, readFile, rename, rm, symlink, utimes, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
-import { test } from 'node:test';
+import { test, type TestContext } from 'node:test';
 import { answerLines, COMMANDS } from '../src/commands.js';
 import { type Config, loadConfig } from '../src/config.js';
 import { ticketsPayload } from '../src/dashboard-payloads.js';
@@ -856,9 +856,865 @@ test('a watch that breaks is taken down and made again at the next re-read', asy
   auto.close();
 });
 
-// sf serve with the automatic check on, 300 ms after the last trigger.
-async function autoEnv(name: string): Promise<{ env: Env; repo: string }> {
-  const env = await newEnv(name, { SF_TASK_CHECK_AUTO: 'on', SF_TEST_TASK_CHECK_DELAY_MS: '300', SF_REVIEW_MODEL: 'fake-checker' });
+// The automatic checks across restarts of sf serve: one workspace folder and one state folder; each
+// start a new fake runner, fake clock and AutoChecks at the time at (ms), recovered first, as sf
+// serve's start recovers before the run queue's first pass. queued: the run queue's tickets.
+interface Life {
+  auto: AutoChecks;
+  runner: SavingRunner;
+  clock: FakeClock;
+  advance(ms: number): Promise<void>;
+  // sf serve stops: what AutoChecks.close settles on (the saved checks' writes and removals) is
+  // awaited, and nothing else, as sf serve before it exits.
+  stop(): Promise<void>;
+}
+
+// As TaskChecks: counted from the call on, it reads the Task text once set up (after hold), refuses
+// another text than expect (task_changed) and hands the one it read to onRun before the check runs.
+class SavingRunner extends FakeRunner {
+  hold: Promise<void> = Promise.resolve();
+
+  constructor(state: string, readonly dir: string) {
+    super(state);
+  }
+
+  override async startAuto(workspace: string, ticket: string, signal: AbortSignal, options: Parameters<TaskChecks['startAuto']>[3] = {}): Promise<{ started: true; sha256: string; ended: Promise<CheckRecord | undefined> }> {
+    const started = await super.startAuto(workspace, ticket, signal);
+    await this.hold;
+    const content = await readFile(join(this.dir, '.software-factory', `${ticket}.md`), 'utf8');
+    if (options.expect !== undefined && taskSha256(content) !== options.expect) {
+      await this.end(workspace, ticket);
+      throw new FactoryError('task_changed', `The Task file of ${workspace}/${ticket} changed.`);
+    }
+    // A throw of onRun refuses the check: it ends before it ran.
+    await options.onRun?.(taskSha256(content)).catch(async (error: unknown) => {
+      await this.end(workspace, ticket);
+      throw error;
+    });
+    return started;
+  }
+}
+
+// Yields to the event loop until ready() holds.
+async function until(ready: () => boolean): Promise<void> {
+  for (let turn = 0; !ready(); turn += 1) {
+    assert.ok(turn < 1_000, 'the awaited state did not come');
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+}
+
+const T_START = Date.parse('2026-12-20T09:00:00.000Z');
+const iso = (ms: number): string => new Date(ms).toISOString();
+
+interface LifeOptions {
+  queued?: string[];
+  sweepMs?: number;
+  parallel?: number;
+  gate?: (workspace: string) => Promise<CheckGate>;
+  jobs?: Map<string, Job>;
+  update?: { updating(): boolean; skipped(workspace: string, ticket: string): Promise<void> };
+  // Runs once AutoChecks is made, before the recovery is called (sf serve's requests and watchers come from then on).
+  before?: (auto: AutoChecks) => void;
+  // Runs while the recovery runs, before the start awaits it.
+  during?: (auto: AutoChecks, runner: SavingRunner) => Promise<void>;
+  // Awaited by each lookup of the workspace, before it answers.
+  resolving?: () => Promise<void>;
+  // The watch of the workspace's .software-factory folder (none: no workspace is watched).
+  watch?: WatchFolder;
+}
+
+async function restartRig(name: string): Promise<{
+  dir: string; state: string; put(ticket: string, content?: string): Promise<string>; saved(ticket: string): Promise<Record<string, unknown> | undefined>; savedNames(): Promise<string[]>;
+  start(at: number, options?: LifeOptions): Promise<Life>;
+}> {
+  const dir = join(temp, name);
+  const state = join(dir, 'state');
+  await mkdir(join(dir, '.software-factory'), { recursive: true });
+  const workspace: Workspace = { name: 'app', readCheckout: dir, workCheckout: dir };
+  const records = join(state, 'auto-checks', 'app');
+  return {
+    dir, state,
+    put: async (ticket, content = text(ticket)) => {
+      await writeFile(join(dir, '.software-factory', `${ticket}.md`), content);
+      return content;
+    },
+    saved: async (ticket) => {
+      const path = join(records, `${ticket}.json`);
+      return existsSync(path) ? JSON.parse(await readFile(path, 'utf8')) as Record<string, unknown> : undefined;
+    },
+    savedNames: async () => (existsSync(records) ? (await readdir(records)).sort() : []),
+    start: async (at, options = {}) => {
+      const clock = new FakeClock();
+      const runner = new SavingRunner(state, dir);
+      const auto = new AutoChecks({
+        checks: runner, jobs: { read: async (ws, ticket) => options.jobs?.get(`${ws}/${ticket}`) }, parallel: options.parallel ?? 2, timers: clock, now: () => at + clock.now,
+        resolve: async () => {
+          await options.resolving?.();
+          return workspace;
+        },
+        workspaces: async () => (options.watch !== undefined ? [workspace] : []), ...(options.watch !== undefined ? { watch: options.watch } : {}),
+        queued: async () => (options.queued ?? []).map((ticket) => ({ workspace: 'app', ticket, force: false })), ...(options.sweepMs !== undefined ? { sweepMs: options.sweepMs } : {}),
+        ...(options.gate !== undefined ? { gate: options.gate } : {}), ...(options.update !== undefined ? { update: options.update } : {}),
+      });
+      options.before?.(auto);
+      // sf serve logs a recovery that fails as a whole and goes on.
+      const recovered = auto.recover().catch((error: unknown) => console.error(error));
+      await options.during?.(auto, runner);
+      await recovered;
+      return {
+        auto, runner, clock,
+        advance: async (ms) => {
+          clock.advance(ms);
+          await auto.idle();
+        },
+        stop: () => auto.close(),
+      };
+    },
+  };
+}
+
+// The service log (console.error) from now on, line by line.
+function serviceLog(t: TestContext): () => string[] {
+  const error = t.mock.method(console, 'error', () => undefined);
+  return () => error.mock.calls.map((call) => call.arguments.map((part) => (part instanceof Error ? part.message : String(part))).join(' '));
+}
+
+test('a restart: a check a change scheduled runs once after it, at its saved time while that is ahead, at once when it has passed; its record goes with the verdict', async () => {
+  const r = await restartRig('auto-restart-due');
+  const a = await r.put('A-1');
+  const b = await r.put('B-1');
+  const first = await r.start(T_START);
+  // Saved before changed settles: the Task text, its due time.
+  assert.equal(await first.auto.changed('app', 'A-1'), true);
+  assert.deepEqual(await r.saved('A-1'), { workspace: 'app', ticket: 'A-1', phase: 'scheduled', task_sha256: taskSha256(a), due_at: iso(T_START + MINUTE), interrupted: 0 });
+  await first.advance(50_000);
+  assert.equal(await first.auto.changed('app', 'B-1'), true);
+  await first.stop();
+  assert.deepEqual(first.runner.starts, []);
+  assert.deepEqual(await r.savedNames(), ['A-1.json', 'B-1.json']);
+  // 90 s after the first start: A-1 was due 30 s ago and runs at once, B-1 is due in 20 s.
+  const second = await r.start(T_START + 90_000);
+  assert.deepEqual([second.auto.isPending('app', 'A-1'), second.auto.isPending('app', 'B-1')], [true, true]);
+  await second.advance(0);
+  assert.deepEqual(second.runner.starts, ['auto app/A-1']);
+  // Its schedule gave way to the record of the running attempt.
+  assert.deepEqual(await r.saved('A-1'), { workspace: 'app', ticket: 'A-1', phase: 'running', task_sha256: taskSha256(a), due_at: iso(T_START + 90_000), interrupted: 0 });
+  await second.advance(19_000);
+  assert.deepEqual(second.runner.starts, ['auto app/A-1']);
+  await second.advance(1_000);
+  assert.deepEqual(second.runner.starts, ['auto app/A-1', 'auto app/B-1']);
+  await second.runner.end('app', 'A-1', checkRecord('app', 'A-1', a, 'ready'));
+  await second.runner.end('app', 'B-1', checkRecord('app', 'B-1', b, 'not_ready'));
+  await second.auto.idle();
+  assert.deepEqual(await r.savedNames(), []);
+  await second.advance(10 * MINUTE);
+  assert.equal(second.runner.starts.length, 2);
+  await second.stop();
+  // Nothing is left for a later start.
+  const third = await r.start(T_START + 60 * MINUTE);
+  await third.advance(10 * MINUTE);
+  assert.deepEqual(third.runner.starts, []);
+  await third.stop();
+});
+
+test('a restart: a Task edited or deleted while sf serve was stopped, or a skeleton, loses its saved check; a trigger of the new text schedules it, and only that text is checked', async () => {
+  const r = await restartRig('auto-restart-edit');
+  for (const ticket of ['E-1', 'D-1', 'S-1']) {
+    await r.put(ticket);
+  }
+  await r.put('S-2', DRAFT('S-2'));
+  const first = await r.start(T_START);
+  for (const ticket of ['E-1', 'D-1', 'S-1', 'S-2']) {
+    assert.equal(await first.auto.changed('app', ticket), true);
+  }
+  await first.stop();
+  const edited = await r.put('E-1', text('E-1', 'Edited while sf serve was stopped.'));
+  await rm(join(r.dir, '.software-factory', 'D-1.md'));
+  await r.put('S-1', DRAFT('S-1'));
+  const second = await r.start(T_START + 10_000);
+  assert.deepEqual(['E-1', 'D-1', 'S-1', 'S-2'].map((ticket) => second.auto.isPending('app', ticket)), [false, false, false, false]);
+  assert.deepEqual(await r.savedNames(), []);
+  await second.advance(10 * MINUTE);
+  assert.deepEqual(second.runner.starts, []);
+  // The edit is not replayed; the next trigger of the new text schedules it, and it is that text that runs.
+  assert.equal(await second.auto.changed('app', 'E-1'), true);
+  assert.equal((await r.saved('E-1'))?.task_sha256, taskSha256(edited));
+  await second.advance(MINUTE);
+  assert.deepEqual(second.runner.starts, ['auto app/E-1']);
+  assert.deepEqual([(await r.saved('E-1'))?.phase, (await r.saved('E-1'))?.task_sha256], ['running', taskSha256(edited)]);
+  await second.stop();
+});
+
+test('a restart: a check a stop interrupted before its verdict runs again once, also after a further stop before it started; a second interruption leaves it to the coordinator with a log line, a queued one to the queue\'s pass', async (t) => {
+  const log = serviceLog(t);
+  const r = await restartRig('auto-restart-interrupted');
+  const a = await r.put('A-1');
+  await r.put('Q-1');
+  const first = await r.start(T_START);
+  await first.auto.changed('app', 'A-1');
+  await first.auto.changed('app', 'Q-1');
+  await first.advance(MINUTE);
+  assert.deepEqual(first.runner.starts, ['auto app/A-1', 'auto app/Q-1']);
+  const attempt = { workspace: 'app', ticket: 'A-1', phase: 'running', task_sha256: taskSha256(a), due_at: iso(T_START + MINUTE), interrupted: 0 };
+  assert.deepEqual(await r.saved('A-1'), attempt);
+  // The stop cancels the running checks (nothing stored) and keeps their records.
+  await first.stop();
+  assert.deepEqual([first.runner.isRunning('app', 'A-1'), await first.runner.store.last('app', 'A-1')], [false, undefined]);
+  assert.deepEqual(await r.saved('A-1'), attempt);
+  // A start that stops before the retry started: the retry stays available.
+  const brief = await r.start(T_START + 2 * MINUTE);
+  assert.equal(brief.auto.isPending('app', 'A-1'), true);
+  await brief.stop();
+  assert.deepEqual([brief.runner.starts, await r.saved('A-1')], [[], attempt]);
+  // The retry is due at the start.
+  const second = await r.start(T_START + 3 * MINUTE, { queued: ['Q-1'] });
+  await second.advance(0);
+  assert.deepEqual(second.runner.starts, ['auto app/A-1', 'auto app/Q-1']);
+  assert.deepEqual(await r.saved('A-1'), { ...attempt, due_at: iso(T_START + 3 * MINUTE), interrupted: 1 });
+  await second.stop();
+  // The second interruption of the same text: left, one line for the ticket outside the queue.
+  const third = await r.start(T_START + 4 * MINUTE, { queued: ['Q-1'] });
+  assert.deepEqual([third.auto.isPending('app', 'A-1'), third.auto.isPending('app', 'Q-1')], [false, false]);
+  assert.deepEqual(log().filter((line) => line.includes('interrupted twice')), ['app/A-1: its automatic Task check was interrupted twice and is left to a manual Check.']);
+  assert.deepEqual(await r.savedNames(), []);
+  await third.advance(10 * MINUTE);
+  assert.deepEqual(third.runner.starts, []);
+  // The queue's pass for its unchecked entry schedules the queued ticket's check again, as without a restart.
+  await third.auto.triggerIfUnchecked('app', 'Q-1');
+  await third.advance(MINUTE);
+  assert.deepEqual(third.runner.starts, ['auto app/Q-1']);
+  await third.stop();
+});
+
+test('a restart: a Task whose current text has a check record and a Task with no saved trigger stay idle', async () => {
+  const r = await restartRig('auto-restart-verdict');
+  const running = await r.put('V-1');
+  const scheduled = await r.put('V-2');
+  await r.put('N-1');
+  const first = await r.start(T_START);
+  await first.auto.changed('app', 'V-1');
+  await first.advance(MINUTE);
+  await first.auto.changed('app', 'V-2');
+  await first.stop();
+  assert.deepEqual([(await r.saved('V-1'))?.phase, (await r.saved('V-2'))?.phase], ['running', 'scheduled']);
+  // V-1's verdict was stored as the stop came; V-2 got one from a manual Check (a failed one counts too).
+  await first.runner.store.write(checkRecord('app', 'V-1', running, 'ready'));
+  await first.runner.store.write(checkRecord('app', 'V-2', scheduled, 'failed'));
+  const second = await r.start(T_START + 2 * MINUTE);
+  assert.deepEqual(['V-1', 'V-2', 'N-1'].map((ticket) => second.auto.isPending('app', ticket)), [false, false, false]);
+  assert.deepEqual(await r.savedNames(), []);
+  await second.advance(10 * MINUTE);
+  assert.deepEqual(second.runner.starts, []);
+  await second.stop();
+});
+
+test('a restart: an unreadable or invalid saved check is logged and dropped; a valid one still runs', async (t) => {
+  const log = serviceLog(t);
+  const r = await restartRig('auto-restart-invalid');
+  const a = await r.put('A-1');
+  for (const ticket of ['X-1', 'Y-1', 'Z-1']) {
+    await r.put(ticket);
+  }
+  const first = await r.start(T_START);
+  await first.auto.changed('app', 'A-1');
+  await first.stop();
+  const records = join(r.state, 'auto-checks', 'app');
+  const valid = { workspace: 'app', ticket: 'Z-1', phase: 'scheduled', task_sha256: taskSha256(a), due_at: iso(T_START), interrupted: 0 };
+  await writeFile(join(records, 'X-1.json'), '{"workspace": "app", ');
+  await writeFile(join(records, 'Y-1.json'), JSON.stringify({ ...valid, ticket: 'Y-1', phase: 'later', interrupted: 7 }));
+  // A record in the file of another ticket.
+  await writeFile(join(records, 'Z-1.json'), JSON.stringify({ ...valid, ticket: 'A-1' }));
+  const second = await r.start(T_START + MINUTE);
+  const dropped = log().filter((line) => line.includes('is unreadable or invalid and is dropped'));
+  assert.deepEqual(dropped.map((line) => /automatic Task check of (\S+) is/.exec(line)?.[1]), ['app/X-1', 'app/Y-1', 'app/Z-1']);
+  assert.deepEqual(await r.savedNames(), ['A-1.json']);
+  await second.advance(0);
+  assert.deepEqual(second.runner.starts, ['auto app/A-1']);
+  await second.stop();
+});
+
+test('a restart: only checks a change of the Task scheduled are saved; a plain trigger, the plan revision\'s re-check and the sweep\'s retry are not, and the sweep finds its retry again after the start', async () => {
+  const r = await restartRig('auto-restart-kinds');
+  for (const ticket of ['P-1', 'R-1', 'S-1']) {
+    await r.put(ticket);
+  }
+  const failed = checkRecord('app', 'F-1', await r.put('F-1'), 'failed');
+  await new CheckStore(r.state).write(failed);
+  // The failed check is old enough for the sweep's retry.
+  const at = Date.parse(failed.ended_at) + RETRY_AFTER_MS;
+  const first = await r.start(at, { queued: ['F-1'], sweepMs: MINUTE });
+  await first.auto.start();
+  await first.advance(MINUTE);
+  assert.equal(first.auto.isPending('app', 'F-1'), true);
+  first.auto.trigger('app', 'P-1');
+  first.auto.trigger('app', 'R-1', 'after_revision');
+  // The plan revision's re-check replaces the saved check of a change.
+  assert.equal(await first.auto.changed('app', 'S-1'), true);
+  first.auto.trigger('app', 'S-1', 'after_revision');
+  await first.auto.idle();
+  assert.deepEqual(['F-1', 'P-1', 'R-1', 'S-1'].map((ticket) => first.auto.isPending('app', ticket)), [true, true, true, true]);
+  assert.deepEqual(await r.savedNames(), []);
+  await first.stop();
+  const second = await r.start(at + 2 * MINUTE, { queued: ['F-1'], sweepMs: MINUTE });
+  assert.deepEqual(['F-1', 'P-1', 'R-1', 'S-1'].map((ticket) => second.auto.isPending('app', ticket)), [false, false, false, false]);
+  await second.auto.start();
+  await second.advance(MINUTE);
+  assert.equal(second.auto.isPending('app', 'F-1'), true);
+  await second.advance(MINUTE);
+  assert.deepEqual(second.runner.starts, ['auto app/F-1']);
+  await second.stop();
+});
+
+test('a restart: a save that fails keeps the check in this service alone, with a warning; changed still settles', async (t) => {
+  const log = serviceLog(t);
+  const r = await restartRig('auto-restart-save-fails');
+  await r.put('A-1');
+  // The records' folder cannot be made: a file is in its place.
+  await mkdir(r.state, { recursive: true });
+  await writeFile(join(r.state, 'auto-checks'), 'not a folder');
+  const first = await r.start(T_START);
+  assert.equal(await first.auto.changed('app', 'A-1'), false);
+  assert.ok(log().some((line) => line.startsWith('warning: the automatic Task check of app/A-1 could not be saved; a restart of the service loses it: ')), log().join('\n'));
+  assert.equal(first.auto.isPending('app', 'A-1'), true);
+  await first.advance(MINUTE);
+  assert.deepEqual(first.runner.starts, ['auto app/A-1']);
+  await first.stop();
+});
+
+test('a restart: a recovered check whose Task text changed before its launch does not run, and the log says why, at the look before the start and in TaskChecks\' own read', async (t) => {
+  const log = serviceLog(t);
+  const r = await restartRig('auto-restart-changed');
+  await r.put('A-1');
+  const first = await r.start(T_START);
+  await first.auto.changed('app', 'A-1');
+  await first.stop();
+  const second = await r.start(T_START + 10_000);
+  assert.equal(second.auto.isPending('app', 'A-1'), true);
+  // An edit the watcher has not reported yet.
+  await r.put('A-1', text('A-1', 'Edited after the start.'));
+  await second.advance(MINUTE);
+  assert.deepEqual(second.runner.starts, []);
+  assert.deepEqual(log().filter((line) => line.includes('does not run')), ['app/A-1: its saved automatic Task check does not run: the Task file changed since it was saved.']);
+  assert.deepEqual(await r.savedNames(), []);
+  await second.stop();
+  // Over TaskChecks: the edit lands while the start sets the check up, after AutoChecks' look.
+  const { checks, dir, release, block } = await realChecks('auto-restart-changed-real');
+  const content = text('R-8').replace('base: main', 'base: -nope');
+  await writeFile(join(dir, '.software-factory', 'R-8.md'), content);
+  release();
+  const workspace: Workspace = { name: 'app', readCheckout: dir, workCheckout: dir };
+  const life = (clock: FakeClock): AutoChecks => new AutoChecks({ checks, jobs: { read: async () => undefined }, resolve: async () => workspace, workspaces: async () => [], parallel: 1, timers: clock, now: () => T_START + clock.now });
+  const before = life(new FakeClock());
+  assert.equal(await before.changed('app', 'R-8'), true);
+  before.close();
+  const clock = new FakeClock();
+  const after = life(clock);
+  await after.recover();
+  block();
+  clock.advance(MINUTE);
+  const until = Date.now() + 5_000;
+  while (!checks.isRunning('app', 'R-8')) {
+    assert.ok(Date.now() < until, 'the recovered check did not start');
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  await writeFile(join(dir, '.software-factory', 'R-8.md'), `${content}More.\n`);
+  release();
+  await after.idle();
+  assert.deepEqual([checks.isRunning('app', 'R-8'), await checks.store.last('app', 'R-8')], [false, undefined]);
+  assert.equal(log().filter((line) => line === 'app/R-8: its saved automatic Task check does not run: the Task file changed since it was saved.').length, 1);
+  assert.equal(existsSync(join(dir, 'state', 'auto-checks', 'app', 'R-8.json')), false);
+  after.close();
+});
+
+test('TaskChecks.startAuto with an expected text: another text is refused (task_changed) and nothing runs or is stored; the expected one runs', async () => {
+  const { checks, dir, release } = await realChecks('auto-real-expect');
+  const content = text('R-9').replace('base: main', 'base: -nope');
+  await writeFile(join(dir, '.software-factory', 'R-9.md'), content);
+  release();
+  await assert.rejects(checks.startAuto('app', 'R-9', new AbortController().signal, { expect: taskSha256(text('R-9')) }), (error: FactoryError) => error.code === 'task_changed');
+  assert.deepEqual([checks.runningCount(), await checks.store.last('app', 'R-9')], [0, undefined]);
+  const started = await checks.startAuto('app', 'R-9', new AbortController().signal, { expect: taskSha256(content) });
+  // The bad base fails the check at once: it ran on the expected text.
+  assert.equal((await started.ended)?.sha256, taskSha256(content));
+});
+
+test('a restart: while the recovery runs, a save, a re-check and a cancel of a ticket keep their own, also for a ticket already recovered; a plain trigger runs the recovered text', async () => {
+  const r = await restartRig('auto-restart-during');
+  const b = await r.put('B-1');
+  for (const ticket of ['A-1', 'C-1', 'D-1']) {
+    await r.put(ticket);
+  }
+  const first = await r.start(T_START);
+  for (const ticket of ['A-1', 'B-1', 'C-1', 'D-1']) {
+    await first.auto.changed('app', ticket);
+  }
+  await first.stop();
+  // The recovery looks at A-1 (recovered), then waits on B-1's gate while the others come.
+  let reached!: () => void, open!: () => void;
+  const atB = new Promise<void>((resolve) => (reached = resolve));
+  const opened = new Promise<void>((resolve) => (open = resolve));
+  let calls = 0;
+  const gate = async (): Promise<CheckGate> => {
+    calls += 1;
+    if (calls === 2) {
+      reached();
+      await opened;
+    }
+    return gateOf('on');
+  };
+  let edited = '';
+  const second = await r.start(T_START + 10_000, {
+    gate, parallel: 4,
+    during: async (auto) => {
+      await atB;
+      edited = await r.put('A-1', text('A-1', 'Edited while the recovery runs.'));
+      // write_task's save of a ticket recovered already: it answers once saved, and the record stays.
+      assert.equal(await auto.changed('app', 'A-1'), true);
+      auto.cancel('app', 'C-1');
+      auto.trigger('app', 'D-1', 'after_revision');
+      // A plain trigger (the queue's) of the ticket being looked at.
+      auto.trigger('app', 'B-1');
+      open();
+    },
+  });
+  await second.auto.idle();
+  assert.deepEqual([(await r.saved('A-1'))?.phase, (await r.saved('A-1'))?.task_sha256], ['scheduled', taskSha256(edited)]);
+  assert.deepEqual([(await r.saved('B-1'))?.phase, (await r.saved('B-1'))?.task_sha256], ['scheduled', taskSha256(b)]);
+  assert.deepEqual(await r.savedNames(), ['A-1.json', 'B-1.json']);
+  assert.deepEqual(['A-1', 'B-1', 'C-1', 'D-1'].map((ticket) => second.auto.isPending('app', ticket)), [true, true, false, true]);
+  await second.advance(MINUTE);
+  assert.deepEqual([...second.runner.starts].sort(), ['auto app/A-1', 'auto app/B-1', 'auto app/D-1']);
+  assert.deepEqual([(await r.saved('A-1'))?.phase, (await r.saved('A-1'))?.task_sha256], ['running', taskSha256(edited)]);
+  assert.deepEqual([(await r.saved('B-1'))?.phase, (await r.saved('B-1'))?.task_sha256], ['running', taskSha256(b)]);
+  await second.stop();
+});
+
+test('a restart: the running record names the text the start read; a stop before it is written keeps the retry, so a text runs at most once after its first attempt', async (t) => {
+  const log = serviceLog(t);
+  const r = await restartRig('auto-restart-transition');
+  await r.put('A-1');
+  const first = await r.start(T_START);
+  await first.auto.changed('app', 'A-1');
+  // An edit between AutoChecks' look and the start's own read, before the watcher reports it.
+  let open!: () => void;
+  first.runner.hold = new Promise<void>((resolve) => (open = resolve));
+  first.clock.advance(MINUTE);
+  await until(() => first.runner.starts.length === 1);
+  const edited = await r.put('A-1', text('A-1', 'Edited as the check starts.'));
+  open();
+  await first.auto.idle();
+  const attempt = { workspace: 'app', ticket: 'A-1', phase: 'running', task_sha256: taskSha256(edited), due_at: iso(T_START + MINUTE), interrupted: 0 };
+  assert.deepEqual(await r.saved('A-1'), attempt);
+  await first.stop();
+  // The retry is cut off while the start sets it up, before its running record: it stays available.
+  const second = await r.start(T_START + 2 * MINUTE);
+  second.runner.hold = new Promise<void>((resolve) => (open = resolve));
+  second.clock.advance(0);
+  await until(() => second.runner.starts.length === 1);
+  await second.stop();
+  open();
+  await second.auto.idle();
+  assert.deepEqual(await r.saved('A-1'), attempt);
+  // The retry that got its running record, then a stop: the next start leaves it.
+  const third = await r.start(T_START + 3 * MINUTE);
+  await third.advance(0);
+  assert.deepEqual(await r.saved('A-1'), { ...attempt, due_at: iso(T_START + 3 * MINUTE), interrupted: 1 });
+  await third.stop();
+  const fourth = await r.start(T_START + 4 * MINUTE);
+  await fourth.advance(10 * MINUTE);
+  assert.deepEqual([third.runner.starts, fourth.runner.starts, await r.savedNames()], [['auto app/A-1'], [], []]);
+  assert.equal(log().filter((line) => line.includes('interrupted twice')).length, 1);
+  await fourth.stop();
+});
+
+test('a restart: the stop waits for the saved checks\' writes and removals asked for before it, and none follows', async () => {
+  const r = await restartRig('auto-restart-shutdown');
+  await r.put('A-1');
+  await r.put('B-1');
+  const first = await r.start(T_START);
+  await first.auto.changed('app', 'B-1');
+  // Still being written, and still being removed, as the stop comes.
+  const saving = first.auto.changed('app', 'A-1');
+  first.auto.cancel('app', 'B-1');
+  await first.stop();
+  assert.deepEqual([(await r.saved('A-1'))?.phase, await r.savedNames()], ['scheduled', ['A-1.json']]);
+  assert.equal(await saving, true);
+  assert.equal(await first.auto.changed('app', 'B-1'), false);
+  await first.auto.idle();
+  assert.deepEqual(await r.savedNames(), ['A-1.json']);
+});
+
+test('a restart: an entry of the records folder that is no workspace folder, a linked one and a record that is a link are skipped or dropped without following the link; the valid records still run', async (t) => {
+  const log = serviceLog(t);
+  const r = await restartRig('auto-restart-entries');
+  await r.put('A-1');
+  const first = await r.start(T_START);
+  await first.auto.changed('app', 'A-1');
+  await first.stop();
+  const root = join(r.state, 'auto-checks');
+  const outside = join(r.dir, 'outside');
+  await mkdir(outside);
+  await writeFile(join(outside, 'X-1.json'), '{ not a record');
+  await writeFile(join(outside, 'L-1.json'), JSON.stringify(await r.saved('A-1')));
+  await writeFile(join(root, 'stray.txt'), 'no folder');
+  await symlink(outside, join(root, 'linked'));
+  await symlink(join(outside, 'L-1.json'), join(root, 'app', 'L-1.json'));
+  const second = await r.start(T_START + MINUTE);
+  assert.ok(log().some((line) => line.includes('auto-checks/linked is no folder of saved automatic Task checks')), log().join('\n'));
+  assert.ok(log().some((line) => line.includes('auto-checks/stray.txt is no folder of saved automatic Task checks')), log().join('\n'));
+  assert.ok(log().some((line) => line.startsWith('warning: the saved automatic Task check of app/L-1 is unreadable or invalid and is dropped: it is no regular file')), log().join('\n'));
+  // The link went, what it points to stays.
+  assert.deepEqual([existsSync(join(outside, 'X-1.json')), existsSync(join(outside, 'L-1.json')), await r.savedNames()], [true, true, ['A-1.json']]);
+  await second.advance(0);
+  assert.deepEqual(second.runner.starts, ['auto app/A-1']);
+  await second.stop();
+  // A records folder that cannot be read: logged, the start goes on.
+  await rm(root, { recursive: true });
+  await writeFile(root, 'not a folder');
+  const third = await r.start(T_START + 2 * MINUTE);
+  assert.ok(log().some((line) => line.startsWith('warning: the folder of the saved automatic Task checks cannot be read')), log().join('\n'));
+  await third.stop();
+});
+
+test('a restart: a saved check of a workspace whose automatic checks are off, or of a ticket whose job uses its Task file, is not armed again', async () => {
+  const r = await restartRig('auto-restart-ineligible');
+  await r.put('G-1');
+  await r.put('J-1');
+  const first = await r.start(T_START);
+  await first.auto.changed('app', 'G-1');
+  await first.stop();
+  let kind: CheckGate['kind'] = 'off';
+  const second = await r.start(T_START + MINUTE, { gate: async () => gateOf(kind) });
+  assert.deepEqual([second.auto.isPending('app', 'G-1'), await r.savedNames()], [false, []]);
+  kind = 'on';
+  await second.advance(10 * MINUTE);
+  assert.deepEqual(second.runner.starts, []);
+  await second.auto.changed('app', 'J-1');
+  await second.stop();
+  const jobs = new Map([['app/J-1', jobOf('app', 'J-1', 'working')]]);
+  const third = await r.start(T_START + 20 * MINUTE, { jobs });
+  assert.deepEqual([third.auto.isPending('app', 'J-1'), await r.savedNames()], [false, []]);
+  jobs.clear();
+  await third.advance(10 * MINUTE);
+  assert.deepEqual(third.runner.starts, []);
+  await third.stop();
+});
+
+test('a restart: a plain trigger of a recovered check keeps its record and its text; an edit before the launch then still stops it', async (t) => {
+  const log = serviceLog(t);
+  const r = await restartRig('auto-restart-catch-up');
+  await r.put('A-1');
+  const first = await r.start(T_START);
+  await first.auto.changed('app', 'A-1');
+  await first.stop();
+  const record = await r.saved('A-1');
+  const second = await r.start(T_START + 10 * MINUTE);
+  // The queue's or the update's catch-up: the check is pending again from now, the record as it was.
+  second.auto.trigger('app', 'A-1');
+  await second.auto.triggerIfUnchecked('app', 'A-1');
+  await second.auto.idle();
+  assert.deepEqual([second.auto.isPending('app', 'A-1'), await r.saved('A-1')], [true, record]);
+  await r.put('A-1', text('A-1', 'Edited before the launch.'));
+  await second.advance(MINUTE);
+  assert.deepEqual([second.runner.starts, await r.savedNames()], [[], []]);
+  assert.deepEqual(log().filter((line) => line.includes('does not run')), ['app/A-1: its saved automatic Task check does not run: the Task file changed since it was saved.']);
+  await second.stop();
+});
+
+test('a restart: during an update the saved record stays until the update\'s catch-up has the ticket; a stop or a failure meanwhile keeps it for the next start', async (t) => {
+  const log = serviceLog(t);
+  const r = await restartRig('auto-restart-update');
+  await r.put('A-1');
+  let updating = true;
+  let open!: () => void;
+  let fail = false;
+  const skipped: string[] = [];
+  const update = {
+    updating: () => updating,
+    skipped: async (workspace: string, ticket: string): Promise<void> => {
+      skipped.push(`${workspace}/${ticket}`);
+      await new Promise<void>((resolve) => (open = resolve));
+      if (fail) throw new Error('the skipped checks cannot be written');
+    },
+  };
+  const first = await r.start(T_START, { update });
+  await first.auto.changed('app', 'A-1');
+  first.clock.advance(MINUTE);
+  await until(() => skipped.length === 1);
+  // A stop while the catch-up's record is written.
+  await first.stop();
+  assert.deepEqual([(await r.saved('A-1'))?.phase, first.runner.starts], ['scheduled', []]);
+  open();
+  // A failed hand-over keeps the record too.
+  fail = true;
+  const second = await r.start(T_START + 2 * MINUTE, { update });
+  second.clock.advance(0);
+  await until(() => skipped.length === 2);
+  open();
+  await second.auto.idle();
+  assert.ok(log().some((line) => line.includes('the skipped checks cannot be written')), log().join('\n'));
+  assert.equal((await r.saved('A-1'))?.phase, 'scheduled');
+  await second.stop();
+  // One that succeeds lets it go.
+  fail = false;
+  const third = await r.start(T_START + 3 * MINUTE, { update });
+  third.clock.advance(0);
+  await until(() => skipped.length === 3);
+  open();
+  await third.auto.idle();
+  assert.deepEqual([await r.savedNames(), third.runner.starts], [[], []]);
+  updating = false;
+  await third.stop();
+});
+
+test('a restart: a recovered check whose Task became a skeleton or needs no check before its launch does not run, and the log says why', async (t) => {
+  const log = serviceLog(t);
+  const r = await restartRig('auto-restart-changed-ineligible');
+  await r.put('S-1');
+  await r.put('N-1');
+  const first = await r.start(T_START);
+  await first.auto.changed('app', 'S-1');
+  await first.auto.changed('app', 'N-1');
+  await first.stop();
+  const second = await r.start(T_START + 10_000);
+  assert.deepEqual([second.auto.isPending('app', 'S-1'), second.auto.isPending('app', 'N-1')], [true, true]);
+  await r.put('S-1', DRAFT('S-1'));
+  await r.put('N-1', small('N-1'));
+  await second.advance(MINUTE);
+  assert.deepEqual([second.runner.starts, await r.savedNames()], [[], []]);
+  assert.deepEqual(log().filter((line) => line.includes('does not run')).sort(), ['N-1', 'S-1'].map((ticket) => `app/${ticket}: its saved automatic Task check does not run: the Task file changed since it was saved.`));
+  await second.stop();
+});
+
+// A gate whose call number `at` waits until open(); reached settles once that call came.
+function heldGate(at: number): { gate: () => Promise<CheckGate>; reached: Promise<void>; open: () => void } {
+  let reach!: () => void, open!: () => void;
+  const reached = new Promise<void>((resolve) => (reach = resolve));
+  const opened = new Promise<void>((resolve) => (open = resolve));
+  let calls = 0;
+  const gate = async (): Promise<CheckGate> => {
+    calls += 1;
+    if (calls === at) {
+      reach();
+      await opened;
+    }
+    return gateOf('on');
+  };
+  return { gate, reached, open };
+}
+
+test('a restart: a save already being written when the recovery begins keeps its record; the recovery leaves the ticket to it and only the new text runs', async () => {
+  const r = await restartRig('auto-restart-early-save');
+  await r.put('A-1');
+  const first = await r.start(T_START);
+  await first.auto.changed('app', 'A-1');
+  await first.stop();
+  const edited = await r.put('A-1', text('A-1', 'Edited as sf serve starts.'));
+  // write_task's save comes before the recovery is called (the MCP endpoint answers from then on); its write waits on the
+  // workspace's lookup while the recovery reads the old record.
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => (release = resolve));
+  let lookups = 0, saving: Promise<boolean> | undefined;
+  const second = await r.start(T_START + MINUTE, {
+    resolving: async () => {
+      lookups += 1;
+      if (lookups === 1) await held;
+    },
+    before: (auto) => {
+      saving = auto.changed('app', 'A-1');
+    },
+    during: async () => {
+      for (let turn = 0; turn < 50; turn += 1) {
+        await new Promise((resolve) => setImmediate(resolve));
+      }
+      release();
+    },
+  });
+  assert.equal(await saving, true);
+  await second.auto.idle();
+  const scheduled = { workspace: 'app', ticket: 'A-1', phase: 'scheduled', task_sha256: taskSha256(edited), due_at: iso(T_START + 2 * MINUTE), interrupted: 0 };
+  assert.deepEqual(await r.saved('A-1'), scheduled);
+  await second.advance(MINUTE);
+  assert.deepEqual([second.runner.starts, await r.saved('A-1')], [['auto app/A-1'], { ...scheduled, phase: 'running' }]);
+  await second.stop();
+});
+
+test('a restart: a save of the same text before the recovery reaches an interrupted check keeps its count, so a further interruption leaves it to the coordinator', async (t) => {
+  const log = serviceLog(t);
+  const r = await restartRig('auto-restart-same-text');
+  await r.put('A-1');
+  const b = await r.put('B-1');
+  const first = await r.start(T_START);
+  await first.auto.changed('app', 'B-1');
+  await first.advance(MINUTE);
+  await first.auto.changed('app', 'A-1');
+  // B-1's attempt is cut off by the stop; A-1 is only scheduled.
+  await first.stop();
+  assert.deepEqual([first.runner.starts, (await r.saved('B-1'))?.phase], [['auto app/B-1'], 'running']);
+  // The recovery waits on A-1's gate while write_task saves B-1 again with the same text.
+  const { gate, reached, open } = heldGate(1);
+  const second = await r.start(T_START + 2 * MINUTE, {
+    gate, parallel: 4,
+    during: async (auto) => {
+      await reached;
+      assert.equal(await auto.changed('app', 'B-1'), true);
+      open();
+    },
+  });
+  await second.auto.idle();
+  assert.deepEqual(await r.saved('B-1'), { workspace: 'app', ticket: 'B-1', phase: 'scheduled', task_sha256: taskSha256(b), due_at: iso(T_START + 3 * MINUTE), interrupted: 1 });
+  await second.advance(MINUTE);
+  assert.deepEqual([...second.runner.starts].sort(), ['auto app/A-1', 'auto app/B-1']);
+  assert.deepEqual([(await r.saved('B-1'))?.phase, (await r.saved('B-1'))?.interrupted], ['running', 1]);
+  // Interrupted again: the next start leaves it.
+  await second.stop();
+  const third = await r.start(T_START + 4 * MINUTE);
+  await third.advance(10 * MINUTE);
+  assert.ok(!third.runner.starts.includes('auto app/B-1'), third.runner.starts.join(', '));
+  assert.ok(log().includes('app/B-1: its automatic Task check was interrupted twice and is left to a manual Check.'), log().join('\n'));
+  await third.stop();
+});
+
+test('a restart: a retry whose running record can be neither written nor removed does not start; the next start still has its one retry, and no more', async (t) => {
+  const log = serviceLog(t);
+  const r = await restartRig('auto-restart-stuck-record');
+  await r.put('A-1');
+  const first = await r.start(T_START);
+  await first.auto.changed('app', 'A-1');
+  await first.advance(MINUTE);
+  await first.stop();
+  const attempt = await r.saved('A-1');
+  assert.equal(attempt?.phase, 'running');
+  // The workspace's records folder turns read-only: the record can be neither replaced nor removed.
+  const records = join(r.state, 'auto-checks', 'app');
+  await chmod(records, 0o500);
+  const second = await r.start(T_START + 2 * MINUTE);
+  try {
+    await second.advance(0);
+  } finally {
+    await chmod(records, 0o700);
+  }
+  assert.deepEqual([second.runner.isRunning('app', 'A-1'), second.auto.isPending('app', 'A-1'), await r.saved('A-1')], [false, false, attempt]);
+  assert.ok(log().some((line) => line.startsWith('warning: the automatic Task check of app/A-1 does not start: its saved record can be neither updated nor removed')), log().join('\n'));
+  await second.stop();
+  // The folder writable again: the one retry runs; cut off as well, the start after leaves it.
+  const third = await r.start(T_START + 3 * MINUTE);
+  await third.advance(0);
+  assert.deepEqual([third.runner.starts, (await r.saved('A-1'))?.interrupted], [['auto app/A-1'], 1]);
+  await third.stop();
+  const fourth = await r.start(T_START + 4 * MINUTE);
+  await fourth.advance(10 * MINUTE);
+  assert.deepEqual([fourth.runner.starts, await r.savedNames()], [[], []]);
+  await fourth.stop();
+});
+
+test('a restart: a manual Check while the recovery runs drops the saved automatic check of its ticket the recovery has not reached; when it ends without a verdict nothing runs again, now or at the next start', async () => {
+  const r = await restartRig('auto-restart-manual');
+  const a = await r.put('A-1');
+  await r.put('B-1');
+  const first = await r.start(T_START);
+  await first.auto.changed('app', 'A-1');
+  await first.auto.changed('app', 'B-1');
+  await first.stop();
+  // The recovery waits on A-1's gate while a manual Check of B-1 starts.
+  const { gate, reached, open } = heldGate(1);
+  const second = await r.start(T_START + 2 * MINUTE, {
+    gate, parallel: 4,
+    during: async (_auto, runner) => {
+      await reached;
+      runner.manual('app', 'B-1');
+      open();
+    },
+  });
+  await second.auto.idle();
+  assert.deepEqual([second.auto.isPending('app', 'B-1'), await r.savedNames()], [false, ['A-1.json']]);
+  // The manual Check ends without a verdict.
+  await second.runner.end('app', 'B-1');
+  await second.advance(10 * MINUTE);
+  assert.deepEqual(second.runner.starts, ['manual app/B-1', 'auto app/A-1']);
+  await second.runner.end('app', 'A-1', checkRecord('app', 'A-1', a, 'ready'));
+  await second.auto.idle();
+  await second.stop();
+  const third = await r.start(T_START + 20 * MINUTE);
+  await third.advance(10 * MINUTE);
+  assert.deepEqual([third.runner.starts, await r.savedNames()], [[], []]);
+  await third.stop();
+});
+
+test('a restart: a records folder that is a link, or a workspace folder in it that is one, is never read, written or removed through; a save fails with a warning and a cancel touches nothing', async (t) => {
+  const log = serviceLog(t);
+  const r = await restartRig('auto-restart-linked-root');
+  await r.put('A-1');
+  await r.put('B-1');
+  const outside = join(r.dir, 'outside');
+  await mkdir(join(outside, 'app'), { recursive: true });
+  await writeFile(join(outside, 'app', 'A-1.json'), '{ not a record');
+  const untouched = async (): Promise<void> => {
+    assert.deepEqual([await readdir(join(outside, 'app')), await readFile(join(outside, 'app', 'A-1.json'), 'utf8')], [['A-1.json'], '{ not a record']);
+  };
+  await mkdir(r.state, { recursive: true });
+  await symlink(outside, join(r.state, 'auto-checks'));
+  // A job's start cancels A-1 before the recovery, write_task saves B-1 after it.
+  const first = await r.start(T_START, { before: (auto) => auto.cancel('app', 'A-1') });
+  assert.equal(await first.auto.changed('app', 'B-1'), false);
+  await first.auto.idle();
+  assert.ok(log().some((line) => line.startsWith('warning: the folder of the saved automatic Task checks cannot be read; its checks are kept for the next start: it is no folder; a link is not followed')), log().join('\n'));
+  assert.ok(log().some((line) => line.startsWith('warning: the saved automatic Task check of app/A-1 could not be removed: auto-checks is no folder; a link is not followed')), log().join('\n'));
+  assert.ok(log().some((line) => line.startsWith('warning: the automatic Task check of app/B-1 could not be saved; a restart of the service loses it: auto-checks is no folder; a link is not followed')), log().join('\n'));
+  await untouched();
+  await first.stop();
+  // A real records folder whose workspace folder is a link.
+  await rm(join(r.state, 'auto-checks'));
+  await mkdir(join(r.state, 'auto-checks'));
+  await symlink(join(outside, 'app'), join(r.state, 'auto-checks', 'app'));
+  const second = await r.start(T_START + MINUTE, { before: (auto) => auto.cancel('app', 'A-1') });
+  assert.equal(await second.auto.changed('app', 'B-1'), false);
+  await second.auto.idle();
+  assert.ok(log().some((line) => line.startsWith('warning: the saved automatic Task check of app/A-1 could not be removed: auto-checks/app is no folder; a link is not followed')), log().join('\n'));
+  assert.ok(log().some((line) => line.startsWith('warning: the automatic Task check of app/B-1 could not be saved; a restart of the service loses it: auto-checks/app is no folder; a link is not followed')), log().join('\n'));
+  await untouched();
+  await second.stop();
+});
+
+test('a restart: with the watchers on before the recovery (as sf serve starts them), a Task saved while the recovery runs drops its old saved check and schedules the new text, which alone runs', async () => {
+  const r = await restartRig('auto-restart-watched-edit');
+  await r.put('A-1');
+  await r.put('B-1');
+  const first = await r.start(T_START);
+  await first.auto.changed('app', 'A-1');
+  await first.auto.changed('app', 'B-1');
+  await first.stop();
+  let onName: (name: string | null) => void = () => {};
+  const watch: WatchFolder = (_dir, listener) => {
+    onName = listener;
+    return { close: () => {} };
+  };
+  // The recovery waits on A-1's gate while the dashboard saves B-1 (no call of its own: the watcher reports it).
+  const { gate, reached, open } = heldGate(1);
+  let edited = '';
+  const second = await r.start(T_START + 10_000, {
+    gate, watch, parallel: 4,
+    before: (auto) => void auto.start(),
+    during: async (auto) => {
+      await reached;
+      await until(() => auto.watched().length === 1);
+      edited = await r.put('B-1', text('B-1', 'Saved on the dashboard while the recovery runs.'));
+      onName('B-1.md');
+      await auto.idle();
+      open();
+    },
+  });
+  await second.auto.idle();
+  assert.deepEqual([(await r.saved('B-1'))?.phase, (await r.saved('B-1'))?.task_sha256], ['scheduled', taskSha256(edited)]);
+  await second.advance(MINUTE);
+  assert.deepEqual([...second.runner.starts].sort(), ['auto app/A-1', 'auto app/B-1']);
+  assert.deepEqual([(await r.saved('B-1'))?.phase, (await r.saved('B-1'))?.task_sha256], ['running', taskSha256(edited)]);
+  await second.stop();
+});
+
+// sf serve with the automatic check on, delayMs (default 300 ms) after the last trigger.
+async function autoEnv(name: string, delayMs = '300'): Promise<{ env: Env; repo: string }> {
+  const env = await newEnv(name, { SF_TASK_CHECK_AUTO: 'on', SF_TEST_TASK_CHECK_DELAY_MS: delayMs, SF_REVIEW_MODEL: 'fake-checker' });
   const repo = await newRepo(env, `${name}-repo`, false);
   // The folder exists when sf serve starts, so it is watched from the start.
   await mkdir(join(repo, '.software-factory'));
@@ -923,6 +1779,76 @@ test('sf serve: a Task file written through write_task is checked without a clic
     assert.equal((await runCli(env, ['queue', 'force', 'app', 'A-9'])).code, 1);
     assert.equal((await runCli(env, ['queue', 'force', 'app'])).code, 2);
     assert.match((await runCli(env, ['queue', 'list'])).stdout, /1\. app\/A-2 {2}forced \(Start anyway\)\n/);
+  } finally {
+    await stop(served);
+  }
+});
+
+test('sf serve: a check write_task scheduled before a restart runs once after it; its record is saved before write_task answers and goes with the verdict', { timeout: 60_000 }, async () => {
+  const { env } = await autoEnv('auto-serve-restart', '4000');
+  await reviewScript(env, [{ output: OUTPUT }]);
+  const content = task('A-1', 'Restarted');
+  const saved = join(env.state, 'auto-checks', 'app', 'A-1.json');
+  const before = await serve(env);
+  try {
+    const written = (await before.client.callTool({ name: 'write_task', arguments: { workspace: 'app', ticket: 'A-1', content } })).structuredContent as Record<string, unknown>;
+    assert.equal(written.check, 'scheduled');
+    const record = JSON.parse(await readFile(saved, 'utf8')) as Record<string, unknown>;
+    assert.deepEqual([record.phase, record.task_sha256, record.interrupted], ['scheduled', taskSha256(content), 0]);
+  } finally {
+    await stop(before);
+  }
+  assert.deepEqual(await reviewLog(env).catch(() => []), []);
+  assert.equal(existsSync(saved), true);
+  const after = await serve(env);
+  try {
+    const taskCheck = async (): Promise<Record<string, any>> => (await after.client.callTool({ name: 'task_check', arguments: { workspace: 'app', ticket: 'A-1' } })).structuredContent as Record<string, any>;
+    const deadline = Date.now() + 30_000;
+    for (;;) {
+      const read = await taskCheck();
+      if (!read.pending && !read.running && read.verdict !== 'none') {
+        assert.equal(read.verdict, 'ready');
+        break;
+      }
+      assert.ok(Date.now() < deadline, 'the recovered check did not end');
+      await pause(100);
+    }
+    await pause(500);
+    assert.equal((await reviewLog(env)).length, 1);
+    assert.equal(existsSync(saved), false);
+  } finally {
+    await stop(after);
+  }
+});
+
+test('sf serve: when the check write_task scheduled cannot be saved, write_task still answers scheduled, the service log has a warning and the check runs in that service', { timeout: 60_000 }, async () => {
+  const { env } = await autoEnv('auto-serve-save-fails');
+  await reviewScript(env, [{ output: OUTPUT }]);
+  // The records' folder cannot be made: a file is in its place.
+  await mkdir(env.state, { recursive: true });
+  await writeFile(join(env.state, 'auto-checks'), 'not a folder');
+  const served = await serve(env);
+  let log = '';
+  served.child.stderr!.on('data', (chunk: Buffer) => (log += chunk.toString('utf8')));
+  try {
+    const written = (await served.client.callTool({ name: 'write_task', arguments: { workspace: 'app', ticket: 'A-1', content: task('A-1', 'Unsaved') } })).structuredContent as Record<string, unknown>;
+    assert.equal(written.check, 'scheduled');
+    // Written before the answer; the pipe may bring it a moment later.
+    for (const warnedBy = Date.now() + 5_000; !log.includes('warning: the automatic Task check of app/A-1 could not be saved; a restart of the service loses it: ');) {
+      assert.ok(Date.now() < warnedBy, `no warning in the service log:\n${log}`);
+      await pause(50);
+    }
+    const deadline = Date.now() + 30_000;
+    for (;;) {
+      const read = (await served.client.callTool({ name: 'task_check', arguments: { workspace: 'app', ticket: 'A-1' } })).structuredContent as Record<string, any>;
+      if (!read.pending && !read.running && read.verdict !== 'none') {
+        assert.equal(read.verdict, 'ready');
+        break;
+      }
+      assert.ok(Date.now() < deadline, 'the check did not run');
+      await pause(100);
+    }
+    assert.equal((await reviewLog(env)).length, 1);
   } finally {
     await stop(served);
   }

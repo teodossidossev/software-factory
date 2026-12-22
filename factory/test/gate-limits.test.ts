@@ -421,7 +421,11 @@ test('sf accept (SF-047): after gate_rounds with a clean Claude review the job g
   const env = await newEnv('gate-accept', gateEnv({ SF_GATE_MAX_ROUNDS: '1' }));
   const repo = await newRepo(env, 'gate-accept-repo', false);
   await putTask(env, repo, 'G-8', 'Accept over the gate');
-  const stillWrong = { ...GATE_FIX, summary: 'Still wrong.', items: [{ path: 'a.txt', problem: 'A narrower variant.', expected: 'Even narrower.', severity: 'major' }] };
+  // R1 reopened in another file, and a finding its fix caused, which is no entry of the ledger.
+  const stillWrong = { ...GATE_FIX, summary: 'Still wrong.', items: [
+    { path: 'a.txt', problem: 'A narrower variant.', expected: 'Even narrower.', severity: 'major', reopens: 'R1', caused_by: '' },
+    { path: 'a.txt', problem: 'A new one.', expected: 'None.', severity: 'major', reopens: '', caused_by: 'R1' },
+  ] };
   await script(env, [
     { write: { 'a.txt': '1\n' } },
     { write: { 'a.txt': '2\n' }, text: '| R1 | fixed | Done. |' },
@@ -455,20 +459,24 @@ test('sf accept (SF-047): after gate_rounds with a clean Claude review the job g
 
     const override = JSON.parse(await readFile(join(iterationDir(env, 'G-8', 2), 'gate-override.json'), 'utf8'));
     assert.match(override.at, /^\d{4}-\d\d-\d\dT/);
-    assert.deepEqual({ ...override, at: undefined }, { at: undefined, code: 'gate_rounds', unapplied: stillWrong.items.map((item) => ({ ...item, reopens: '', caused_by: '' })) });
+    // The gate's items as written, each with the ledger entry its finding of the verdict's result reopens.
+    assert.deepEqual({ ...override, at: undefined }, { at: undefined, code: 'gate_rounds', unapplied: stillWrong.items.map((item, at) => ({ ...item, ledger_id: at === 0 ? 'R1' : null })) });
+    const linked = JSON.parse(await readFile(join(iterationDir(env, 'G-8', 2), 'gate.json'), 'utf8')) as { result_attempt: { id: string } };
+    const result = JSON.parse(await readFile(join(iterationDir(env, 'G-8', 2), `gate.result-${linked.result_attempt.id}.json`), 'utf8')) as { findings: Array<Record<string, unknown>> };
+    assert.deepEqual(result.findings.map((finding) => [finding.path, 'ledger_id' in finding, finding.ledger_id]), [['a.txt', true, 'R1'], ['a.txt', false, undefined]]);
     const events = await eventsOf(env, 'G-8');
     const index = events.findIndex((record) => record.type === 'gate_overridden');
-    assert.deepEqual({ ...events[index], ts: undefined }, { ts: undefined, iteration: 2, type: 'gate_overridden', code: 'gate_rounds', unapplied: 1 });
+    assert.deepEqual({ ...events[index], ts: undefined }, { ts: undefined, iteration: 2, type: 'gate_overridden', code: 'gate_rounds', unapplied: 2 });
     // Recorded before the job moved on to MR preparation.
     assert.deepEqual((events[index + 1]!.state as { from: string; to: string }), { from: 'needs_human', to: 'preparing_mr' });
-    assert.match((await runCli(env, ['watch', 'app', 'G-8', '--once'])).stdout, /^\d\d:\d\d:\d\d \[2\] gate overridden by the user \(gate_rounds\): 1 Codex item not applied$/m);
+    assert.match((await runCli(env, ['watch', 'app', 'G-8', '--once'])).stdout, /^\d\d:\d\d:\d\d \[2\] gate overridden by the user \(gate_rounds\): 2 Codex items not applied$/m);
 
     // The dashboard: the override in the iteration and in the state history.
     const detail = JSON.parse((await fetchRaw(new URL('api/jobs/app/G-8', served.dashboard!))).body);
     assert.equal(detail.gate, true);
     assert.deepEqual(detail.iterations[1].gate_override, override);
     assert.deepEqual(detail.history.filter((entry: Record<string, unknown>) => entry.event === 'gate_overridden').map(({ ts: _ts, ...entry }: Record<string, unknown>) => entry), [
-      { event: 'gate_overridden', code: 'gate_rounds', unapplied: 1 },
+      { event: 'gate_overridden', code: 'gate_rounds', unapplied: 2 },
     ]);
     assert.deepEqual([detail.job.fixes, detail.job.gate_fixes], [1, 1]);
 
@@ -518,7 +526,7 @@ test('sf accept (SF-115, SF-131): at iteration_limit the job goes on to MR prepa
 
     const override = JSON.parse(await readFile(join(iterationDir(env, 'G-15', 2), 'gate-override.json'), 'utf8'));
     assert.match(override.at, /^\d{4}-\d\d-\d\dT/);
-    assert.deepEqual({ ...override, at: undefined }, { at: undefined, code: 'iteration_limit', unapplied: another.items.map((item) => ({ id: 'R2', path: item.path, problem: item.problem, expected: item.expected, severity: item.severity })) });
+    assert.deepEqual({ ...override, at: undefined }, { at: undefined, code: 'iteration_limit', unapplied: another.items.map((item) => ({ id: 'R2', path: item.path, problem: item.problem, expected: item.expected, severity: item.severity, ledger_id: 'R2' })) });
     const events = await eventsOf(env, 'G-15');
     const index = events.findIndex((record) => record.type === 'gate_overridden');
     assert.deepEqual({ ...events[index], ts: undefined }, { ts: undefined, iteration: 2, type: 'gate_overridden', code: 'iteration_limit', unapplied: 1 });

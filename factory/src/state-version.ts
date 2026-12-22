@@ -12,7 +12,7 @@ import { FactoryError } from './errors.js';
 
 export const STATE_VERSION_FILE = 'state-version';
 // The format this release reads and writes.
-export const STATE_VERSION = 21;
+export const STATE_VERSION = 22;
 
 // One step of the format: the state written at version from becomes the state of version from + 1.
 export interface Migration {
@@ -112,6 +112,11 @@ export const MIGRATIONS: readonly Migration[] = [
   // its dequeue), which an older factory's strict schema refuses. An attempt without it has no turn
   // stamped, its admitted_at read as before, so nothing is rewritten.
   { from: 20, run: async () => undefined },
+  // 21 → 22: a gate result's finding may hold ledger_id, and a gate override's item (gate-override.json
+  // and its saved continuation input) holds ledger_id or null, which an older factory ignores: it would
+  // judge an Accept by path and text alone. A finding without it names no ledger entry and an item
+  // without it is judged by path and text, so nothing is rewritten.
+  { from: 21, run: async () => undefined },
 ];
 
 export interface StateVersionOptions {

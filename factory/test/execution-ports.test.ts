@@ -1214,10 +1214,13 @@ async function heldReviewRetry(ticket: string, after: readonly string[], how: 's
       return;
     }
     // Every reviewer then has a new active attempt waiting for the rerun (begun once the hold was published); no receipt, the round undecided.
+    // The reviewers are replaced one by one: until its turn the later one's old attempt is active without a result too, so only the start time tells
+    // (the hold's time, from job.json: its event is appended after it).
+    const since = stopped.updated_at;
     await until('the round\'s reviewers begun anew', async () => {
       const now = await checkpointNow();
       const join = now.joins?.[now.position.attempt ?? ''];
-      return join !== undefined && Object.values(join.childAttempts).every((attempt) => now.attempts[attempt]?.disposition === 'active' && now.attempts[attempt]?.resultRef === undefined);
+      return join !== undefined && Object.values(join.childAttempts).every((attempt) => now.attempts[attempt]?.disposition === 'active' && now.attempts[attempt]?.resultRef === undefined && now.attempts[attempt]!.startedAt >= since);
     });
     const before = await checkpointNow();
     const round = before.position.attempt!;

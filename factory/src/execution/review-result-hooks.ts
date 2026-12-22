@@ -16,9 +16,9 @@ import { type CodexRunSettings, GATE_REVIEWER, type GateOutcome } from '../gate.
 import { type GateOverride, type GateRecord, type Job, type JobStore, now, type ReviewRecord, type SimplifyRecord } from '../jobs.js';
 import { withoutEmptyReasons } from '../review-delta.js';
 import { LAST_REVIEWER, type LastReviewOutput } from '../last-review.js';
-import { SIMPLIFIER } from '../ledger.js';
+import { type LedgerEntry, SIMPLIFIER } from '../ledger.js';
 import { type RecordedSkills, REVIEWER, type ReviewOutcome, type ReviewOutput, type StructuredOutcome, type Verdict } from '../review.js';
-import { recordPublishedResult, recordResult, type ResultAttemptRef, type ResultSite } from '../review-result-store.js';
+import { readReviewerResult, recordPublishedResult, recordResult, type ResultAttemptRef, type ResultSite } from '../review-result-store.js';
 import { lastReviewResult, metricsOf, type ResultRole, simplifyResult, verdictResult } from '../review-results.js';
 import type { SimplifyOutput, Suggestion } from '../simplify.js';
 import type { EventRecord } from '../job-events.js';
@@ -44,14 +44,23 @@ export async function recordClaudeReview(jobs: JobStore, job: Job | undefined, i
 }
 
 // A gate run of the iteration, as recordClaudeReview; its tokens, and the model and effort its
-// settings read as it started (codexRunSettings).
-export async function recordGate(jobs: JobStore, job: Job | undefined, iteration: number, outcome: GateOutcome, role: ResultRole, settings: CodexRunSettings): Promise<ResultAttemptRef | undefined> {
+// settings read as it started (codexRunSettings). ledger: the ledger the run was given; a finding
+// whose item reopens one of its entries keeps that entry's id (ledger_id).
+export async function recordGate(jobs: JobStore, job: Job | undefined, iteration: number, outcome: GateOutcome, role: ResultRole, settings: CodexRunSettings, ledger: readonly LedgerEntry[] = []): Promise<ResultAttemptRef | undefined> {
   if (job === undefined) {
     return undefined;
   }
-  return recordPublishedResult(jobs, job, 'codex_gate', iteration, outcome.startedAt, (scrub, attempt) => verdictResult('codex_gate', iteration, outcome.ok ? outcome.output : undefined, GATE_REVIEWER, metricsOf({
-    startedAt: outcome.startedAt, endedAt: outcome.endedAt, tokens: outcome.tokens, model: settings.model, effort: settings.reasoning_effort, role,
-  }, scrub), scrub, attempt));
+  return recordPublishedResult(jobs, job, 'codex_gate', iteration, outcome.startedAt, (scrub, attempt) => {
+    const made = verdictResult('codex_gate', iteration, outcome.ok ? outcome.output : undefined, GATE_REVIEWER, metricsOf({
+      startedAt: outcome.startedAt, endedAt: outcome.endedAt, tokens: outcome.tokens, model: settings.model, effort: settings.reasoning_effort, role,
+    }, scrub), scrub, attempt);
+    // verdictResult gives one finding per item, in the items' order.
+    const items = outcome.ok ? outcome.output.items : [];
+    return { ...made, findings: made.findings.map((finding, index) => {
+      const entry = ledger.find((each) => each.id === items[index]?.reopens?.trim());
+      return entry === undefined ? finding : { ...finding, ledger_id: entry.id };
+    }) };
+  });
 }
 
 // The verdict a review's event records: the reviewer's own and, when the factory's checks change it, the effective one.
@@ -147,17 +156,35 @@ export async function writeSkip(jobs: JobStore, job: Job, record: SimplifyRecord
   });
 }
 
+// The unapplied items of an override, each with the ledger entry it stands for (ledger_id, null for
+// none): a ledger-backed item its own id, an item copied from the stopped verdict (gate) the one its
+// finding holds in the verdict's linked result. A copy may be redacted, reordered or one of a part of
+// the verdict's items, so it is found by its content, redacted alike; equal items reopen the same
+// entry. A linked result that is missing, unreadable or of other items gives none. A failed gate's
+// error stays a string.
+async function withLedgerIds(jobs: JobStore, job: Job, listed: GateOverride['unapplied'], gate: GateRecord | undefined): Promise<GateOverride['unapplied']> {
+  const unapplied = scrubTexts(job, listed);
+  if (!Array.isArray(unapplied)) {
+    return unapplied;
+  }
+  const verdict = gate !== undefined && 'verdict' in gate ? gate : undefined;
+  const result = verdict?.result_attempt === undefined ? undefined : await readReviewerResult(jobs, job, 'codex_gate', job.iteration, verdict.result_attempt);
+  const digests = (verdict?.items ?? []).map((item) => digestOf(scrubTexts(job, item)));
+  const findings = result?.findings.length === digests.length ? result.findings : [];
+  return unapplied.map((item) => ({ ...item, ledger_id: item.id ?? findings[digests.indexOf(digestOf(item))]?.ledger_id ?? null }));
+}
+
 // The user's Accept over a review stop: the iteration's gate override (the findings the Accept waives,
-// exactly as listed) and its gate_overridden event; once per iteration, as writeSkip (a continuation's
-// key on both; a replay writes the override no more, and its event only when the log has none of it).
-// In a continuation's journal: gate_override <iteration> (the exact override, its text redacted) and
-// event gate_overridden.
-export async function writeGateOverride(jobs: JobStore, job: Job, override: GateOverride): Promise<void> {
+// as listed, each with its ledger entry: withLedgerIds) and its gate_overridden event; once per
+// iteration, as writeSkip (a continuation's key on both; a replay writes the override no more, and its
+// event only when the log has none of it). gate: the verdict the job stopped with. In a continuation's
+// journal: gate_override <iteration> (the exact override, its text redacted) and event gate_overridden.
+export async function writeGateOverride(jobs: JobStore, job: Job, override: GateOverride, gate?: GateRecord): Promise<void> {
   const journal = journalOf(job);
   if (journal !== undefined) {
     const iteration = job.iteration;
-    const fresh = { at: override.at, code: override.code, unapplied: scrubTexts(job, override.unapplied) as GateOverride['unapplied'] };
-    const saved = await journaled(job, 'gate_override', String(iteration), () => ({ source_iteration: iteration, override: fresh }),
+    const fresh = async (): Promise<GateOverride> => ({ at: override.at, code: override.code, unapplied: await withLedgerIds(jobs, job, override.unapplied, gate) });
+    const saved = await journaled(job, 'gate_override', String(iteration), async () => ({ source_iteration: iteration, override: await fresh() }),
       async (input) => (await jobs.readGateOverride(job.workspace, job.ticket, input.source_iteration).catch(() => undefined))?.continuation === journal.key,
       (input) => jobs.writeGateOverride(job.workspace, job.ticket, input.source_iteration, { ...input.override, continuation: journal.key }));
     const unapplied = saved.override.unapplied;
@@ -168,7 +195,7 @@ export async function writeGateOverride(jobs: JobStore, job: Job, override: Gate
   const keyed = continuation === undefined ? {} : { continuation };
   const saved = await jobs.readGateOverride(job.workspace, job.ticket, job.iteration).catch(() => undefined);
   if (saved === undefined) {
-    await jobs.writeGateOverride(job.workspace, job.ticket, job.iteration, { ...override, ...keyed });
+    await jobs.writeGateOverride(job.workspace, job.ticket, job.iteration, { ...override, unapplied: await withLedgerIds(jobs, job, override.unapplied, gate), ...keyed });
   } else if (continuation === undefined || saved.continuation !== continuation || (await hasEvent(jobs, job, 'gate_overridden', continuation))) {
     return;
   }

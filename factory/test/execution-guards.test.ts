@@ -317,7 +317,7 @@ test('the Fix round limit by default (SF-131): the fourth Fix is refused; its it
     assert.equal(accepted.code, 0, accepted.stderr);
     await waitFor(served, 'LIM-1', 'ready_for_human_review', 4);
     const override = await jobs.readGateOverride('app', 'LIM-1', 4);
-    assert.deepEqual(override?.unapplied, [{ id: 'R4', path: 'a.txt', problem: 'Problem 4.', expected: 'Solved 4.', severity: 'major' }]);
+    assert.deepEqual(override?.unapplied, [{ id: 'R4', path: 'a.txt', problem: 'Problem 4.', expected: 'Solved 4.', severity: 'major', ledger_id: 'R4' }]);
     const mr = (await jobs.readMrText('app', 'LIM-1'))!;
     assert.ok(!mr.includes('### Accepted over a stop') && !mr.includes('The user accepted'), mr);
     const notes = await mrNotes(jobs, (await jobs.read('app', 'LIM-1'))!);

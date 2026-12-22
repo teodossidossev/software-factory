@@ -461,11 +461,12 @@ export type GateRecord = (
 // is when, unapplied the Codex items of the iteration's gate.json the change goes without, or the
 // gate's error when it failed ([] when no gate ran on the iteration). Over a ledger stop
 // (review_churn, review_disputed) or the Fix round limit (iteration_limit) unapplied are the ledger's
-// open findings, each with its id, and the gate's items that reopen none of them.
+// open findings, each with its id, and the gate's items that reopen none of them. ledger_id: the
+// ledger entry the item stands for, null for none; absent in an override written without it.
 export interface GateOverride {
   at: string;
   code: string;
-  unapplied: Array<ReviewItem & { id?: string }> | string; continuation?: string; // the key of the workflow continuation that wrote it
+  unapplied: Array<ReviewItem & { id?: string; ledger_id?: string | null }> | string; continuation?: string; // the key of the workflow continuation that wrote it
 }
 
 // iterations/NNN/gate-level.json: the gate level of the iteration, decided once at its

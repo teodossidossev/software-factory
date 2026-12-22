@@ -69,8 +69,8 @@ export interface ResultFinding {
   path: string | null;
   line: number | null;
   text: string;
-  // The reviewer that gave it: claude, codex, last_review or simplify.
-  source: string;
+  // The reviewer that gave it: claude, codex, last_review or simplify. ledger_id: the entry a gate's item reopens, of the ledger its run was given; absent without one.
+  source: string; ledger_id?: string;
 }
 
 export interface ResultTokens {
@@ -603,10 +603,10 @@ function readFinding(value: unknown): ResultFinding | undefined {
   if (!isObject(value) || !(RESULT_SEVERITIES as readonly unknown[]).includes(value.severity) || !nullableString(value.path) || typeof value.text !== 'string' || typeof value.source !== 'string') {
     return undefined;
   }
-  if (value.line !== null && safeLine(value.line) === null) {
+  if ((value.line !== null && safeLine(value.line) === null) || (value.ledger_id !== undefined && typeof value.ledger_id !== 'string')) {
     return undefined;
   }
-  return { severity: value.severity as ResultSeverity, path: value.path, line: value.line as number | null, text: value.text, source: value.source };
+  return { severity: value.severity as ResultSeverity, path: value.path, line: value.line as number | null, text: value.text, source: value.source, ...(value.ledger_id === undefined ? {} : { ledger_id: value.ledger_id }) };
 }
 
 // The folder of an attempt's evidence, relative to the job's directory: evidence/<step>/<attempt>/.

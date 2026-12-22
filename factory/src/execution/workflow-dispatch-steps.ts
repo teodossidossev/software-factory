@@ -687,12 +687,20 @@ export class WorkflowSteps {
     return { go: true, job: current, ...(delivery ? { attempt: { id: attempt, startedAt: checkpoint.attempts[attempt]!.startedAt } } : {}) };
   }
 
-  // job.json marked with the decision's ID (published once); the job as written.
+  // The decision's ID kept for the state change that publishes it (once); the job as job.json holds it.
+  // A turn's gate is given the job its Report and Patch were published for, an iteration ahead of
+  // job.json until the state change writes it: what that publication set (the iteration, its carried
+  // spend, its base and its conflict turn) stays the given job's, so a stop is published at the
+  // iteration of the Report that raised it, as the classic turn's is.
   async #mark(job: Job, id: string): Promise<Job> {
     // Written with the publication's own state change (Core.transition takes it, takeMark), never
     // before it: a cut-off gate leaves no marker of a publication that did not happen.
     this.#marks.set(`${job.workspace}/${job.ticket}`, { createdAt: job.created_at, id });
-    return (await this.#ports.store.jobs.read(job.workspace, job.ticket)) ?? job;
+    const read = await this.#ports.store.jobs.read(job.workspace, job.ticket);
+    if (read === undefined) return job;
+    if (read.created_at !== job.created_at || job.iteration <= read.iteration) return read;
+    const { iteration, base_commit, mr_conflict_turn, unpublished_cost_usd } = job;
+    return { ...read, iteration, base_commit, mr_conflict_turn, ...(unpublished_cost_usd !== undefined ? { unpublished_cost_usd } : {}) };
   }
 
   // The decision a gate applied for the job, for the state change that publishes it (once).

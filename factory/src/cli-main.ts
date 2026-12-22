@@ -247,15 +247,14 @@ async function serve(options: { tunnel?: 'off' } = {}): Promise<{ dashboard: URL
       dashboard?.coordinatorChanged();
     },
   });
-  // The automatic Task checks, unless SF_TASK_CHECK_AUTO=off: write_task, the watcher of every
-  // workspace's .software-factory folder, the run queue and its re-check sweep trigger them; a check
-  // that ends not ready or failed is notified like a job, except as task-check-auto.ts says.
+  // The automatic Task checks, unless SF_TASK_CHECK_AUTO=off: write_task, the watcher of every workspace's .software-factory
+  // folder, the run queue and its re-check sweep trigger them; a check that ends not ready or failed is notified like a job,
+  // except as task-check-auto.ts says. Those a change scheduled are saved, and armed again at the start (recover, below).
   if (config.taskCheckAuto) {
     autoChecks = new AutoChecks({
       checks, jobs, resolve: (name) => resolveWorkspace(name), parallel: config.taskCheckParallel,
       queued: async () => (await queueStore.read()).entries.map((entry) => ({ ...entry, force: entry.force === true })),
-      // A test hook: a shorter time from the last trigger to the check.
-      ...(tests.taskCheckDelayMs !== undefined ? { delayMs: tests.taskCheckDelayMs } : {}),
+      ...(tests.taskCheckDelayMs !== undefined ? { delayMs: tests.taskCheckDelayMs } : {}), // a test hook: a shorter time from the last trigger to the check
       workspaces: async () => Object.entries((await loadRegistry()).workspaces).map(([name, entry]) => ({ name, workCheckout: entry.read_checkout })),
       onCheckEnded: (record) => {
         dashboard?.refreshSetup();
@@ -322,6 +321,7 @@ async function serve(options: { tunnel?: 'off' } = {}): Promise<{ dashboard: URL
   // The managed previews of handed-over workflow jobs (src/managed-preview.ts), reconciled once the listeners run.
   const preview = servePreview({ jobs, stateDir: config.stateDir, worktreeRoot: config.worktreeRoot, configDir: configDir(), sandboxOn: config.sandbox !== undefined, onChange: (w, t) => dashboard?.refreshJob(w, t) });
   try {
+    await autoChecks?.start(); // the watchers before the dashboard and the recovery: an edit the dashboard saves is seen from its first request on
     if (dashboardOn()) {
       // The ticket page's planner session (src/planner-session.ts), with this service's environment and folders.
       const sessionDeps = { env: process.env, stateDir: config.stateDir, configDir: configDir() };
@@ -346,7 +346,7 @@ async function serve(options: { tunnel?: 'off' } = {}): Promise<{ dashboard: URL
     }
   } catch (error) {
     await putMarkerBack(config.stateDir, atStart.taken).catch((putError: unknown) => console.error(putError));
-    await Promise.all([server.close(), socket.close(), preview.close()]);
+    await Promise.all([server.close(), socket.close(), preview.close(), autoChecks?.close()]);
     throw error;
   }
   preview.start();
@@ -377,13 +377,13 @@ async function serve(options: { tunnel?: 'off' } = {}): Promise<{ dashboard: URL
     landingPass(job);
   }, undefined, { onPreparationEvent: () => dashboard?.refreshJobs(), onCheckpoint: (w, t) => dashboard?.refreshJob(w, t) }); // a run's event in MR preparation: the board's Now line; a checkpoint-only change: the job's confirmation panel
   execution.handOverLocked().catch((error: unknown) => console.error(error));
+  await autoChecks?.recover().catch((error: unknown) => console.error(error)); // the saved automatic checks, before the queue's first pass looks
   scheduling = true;
   void runQueue.schedule();
   void revisions.wake();
   // The automatic landing (src/auto-land-serve.ts): a pass now, after the recovery, on every ready or pushed state change and every PASS_EVERY_MS.
   const landing = startAutoLand(execution, { stateDir: config.stateDir, queueStore, runQueue, setup, sf: join(PACKAGE_ROOT, 'bin', 'sf'), cli: fileURLToPath(new URL('./cli.js', import.meta.url)) });
   autoLand = landing.autoLand;
-  await autoChecks?.start();
   timers.start();
   // The updating marker while sf serve runs: its poll; the catch-up once the marker is gone
   // (what the gates held back), the resume of the jobs of an update that finished or died.
@@ -434,7 +434,7 @@ async function serve(options: { tunnel?: 'off' } = {}): Promise<{ dashboard: URL
     markerWatch.close();
     runQueue.close();
     revisions.close();
-    autoChecks?.close();
+    const savedChecks = autoChecks?.close(); // the writes and removals of the saved automatic checks, waited for below
     timers.close();
     explainer.close();
     upkept.close();
@@ -444,7 +444,7 @@ async function serve(options: { tunnel?: 'off' } = {}): Promise<{ dashboard: URL
     findingsRefresh?.close();
     // The waits of sf coordinator wait-request end first: their open connections would hold the socket's close.
     endRequestWaits();
-    Promise.all([server.close(), socket.close(), dashboard?.close(), tunnel?.stop(), drainCheckAttempts(), preview.close()]).then(
+    Promise.all([server.close(), socket.close(), dashboard?.close(), tunnel?.stop(), drainCheckAttempts(), preview.close(), savedChecks]).then(
       () => process.exit(0),
       (error: unknown) => {
         console.error(error);

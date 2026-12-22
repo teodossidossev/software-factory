@@ -814,19 +814,19 @@ export class TaskChecks {
   // Starts a check of the current Task file and answers at once; the record is stored when it ends.
   // A draft, a missing Task file and a check already running or being set up for the ticket are
   // refused. The observers hear of it first: a pending automatic check of the ticket goes.
-  async start(name: string, ticket: string): Promise<{ started: true; sha256: string }> {
-    const { started, sha256 } = await this.#launch(name, ticket, undefined);
-    return { started, sha256 };
+  start(name: string, ticket: string): Promise<{ started: true; sha256: string }> {
+    return this.#launch(name, ticket, undefined).then(({ started, sha256 }) => ({ started, sha256 }));
   }
 
-  // An automatic check: as start, with signal passed to the check. A check cancelled
-  // through signal stores nothing. ended settles with the stored record, or undefined when the
-  // check was cancelled or could not be stored. full: never a follow-up (the plan revision's re-checks).
-  startAuto(name: string, ticket: string, signal: AbortSignal, options: { full?: boolean } = {}): Promise<{ started: true; sha256: string; ended: Promise<CheckRecord | undefined> }> {
-    return this.#launch(name, ticket, signal, options.full === true);
+  // An automatic check: as start, with signal passed to the check. A check cancelled through signal stores nothing. ended
+  // settles with the stored record, or undefined when the check was cancelled or could not be stored. full: never a follow-up
+  // (the plan revision's re-checks). expect: the taskSha256 the Task text must have; another is refused (task_changed), unchecked.
+  // onRun: awaited with the taskSha256 of the text it checks once the check is set up, before it runs (a throw refuses it).
+  startAuto(name: string, ticket: string, signal: AbortSignal, options: { full?: boolean; expect?: string; onRun?: (sha256: string) => Promise<void> } = {}): Promise<{ started: true; sha256: string; ended: Promise<CheckRecord | undefined> }> {
+    return this.#launch(name, ticket, signal, options);
   }
 
-  async #launch(name: string, ticket: string, signal: AbortSignal | undefined, full = false): Promise<{ started: true; sha256: string; ended: Promise<CheckRecord | undefined> }> {
+  async #launch(name: string, ticket: string, signal: AbortSignal | undefined, { full = false, expect, onRun }: Parameters<TaskChecks['startAuto']>[3] = {}): Promise<{ started: true; sha256: string; ended: Promise<CheckRecord | undefined> }> {
     const key = `${name}/${ticket}`;
     if (this.#running.has(key)) {
       throw new FactoryError('check_running', `A Task check of ${key} is already running.`);
@@ -840,14 +840,14 @@ export class TaskChecks {
         observer.manualStart?.(name, ticket);
       }
     }
-    let workspace: Workspace;
-    let task: string;
-    let settings: CheckSettings;
+    let workspace: Workspace, task: string, settings: CheckSettings;
     try {
       workspace = await this.#options.resolve(name);
       task = await readTask(workspace, ticket);
+      if (expect !== undefined && taskSha256(task) !== expect) throw new FactoryError('task_changed', `The Task file of ${key} is not the text this check was saved for.`);
       refuseDraft(ticket, task);
       settings = await this.#settings(name, signal !== undefined);
+      await onRun?.(taskSha256(task));
     } catch (error) {
       void tracked();
       this.#end(key, name, ticket, undefined);

@@ -416,9 +416,9 @@ const relativePath = (what: string) => z.string().min(1).max(MAX_PATH_LENGTH).de
 // and the stored checks (write_task's already_checked).
 export type ServerChecks = Pick<TaskChecks, 'current' | 'isRunning' | 'store'>;
 
-// The automatic Task checks: write_task triggers one, after reading the workspace's plan check gate
-// (none: always on); task_check says whether one is pending.
-export type ServerAutoChecks = Pick<AutoChecks, 'trigger' | 'isPending'> & Partial<Pick<AutoChecks, 'gate'>>;
+// The automatic Task checks: write_task triggers one (changed: saved for a restart), after reading
+// the workspace's plan check gate (none: always on); task_check says whether one is pending.
+export type ServerAutoChecks = Pick<AutoChecks, 'changed' | 'isPending'> & Partial<Pick<AutoChecks, 'gate'>>;
 
 // What write_task says of the automatic check of the Task file it wrote.
 export const WRITE_CHECK_STATES = ['scheduled', 'off', 'already_checked', 'draft', 'not_needed'] as const;
@@ -649,11 +649,11 @@ function createMcpServer(
     },
   );
 
-  // The automatic check of a Task file write_task wrote (the write has succeeded): off without the
-  // automatic checks (SF_TASK_CHECK_AUTO=off); else a skeleton is a draft, a workspace whose plan check
-  // policy cannot be read is off with check_reason (a safe diagnostic), a text with a check record is
-  // already_checked, one in a workspace that turned its plan checks off or that needs no check
-  // (checkNeed) is not_needed with check_reason and joins the run queue by itself, else scheduled.
+  // The automatic check of a Task file write_task wrote (the write has succeeded): off without the automatic checks
+  // (SF_TASK_CHECK_AUTO=off); else a skeleton is a draft, a workspace whose plan check policy cannot be read is off with
+  // check_reason (a safe diagnostic), a text with a check record is already_checked, one in a workspace that turned its plan
+  // checks off or that needs no check (checkNeed) is not_needed with check_reason and joins the run queue by itself, else
+  // scheduled, answered once the schedule is saved or its save failed (logged; the check then runs in this service alone).
   async function writeCheck(workspace: string, ticket: string, content: string, sha256: string): Promise<{ check: (typeof WRITE_CHECK_STATES)[number]; check_after_seconds?: number; check_reason?: string }> {
     if (auto === undefined) {
       return { check: 'off' };
@@ -675,7 +675,7 @@ function createMcpServer(
       void queue?.addByItself(workspace, ticket, undefined, again).catch((error: unknown) => console.error(error));
       return { check: 'not_needed', check_reason: need.reason };
     }
-    auto.trigger(workspace, ticket);
+    await auto.changed(workspace, ticket);
     return { check: 'scheduled', check_after_seconds: CHECK_AFTER_SECONDS };
   }
 

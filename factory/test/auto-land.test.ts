@@ -45,7 +45,12 @@ import { readyStep } from '../src/execution/workflow-dispatch-adapters.js';
 import { messageText, mrMessage } from '../src/mr.js';
 import { stateNotifier } from '../src/notify.js';
 import { OutputTail } from '../src/result-evidence.js';
-import { commandClassic, readCommandAttempt, resultPath, writeResult, writeResultAt } from '../src/review-result-store.js';
+import { publishGateEnd, recordGate, writeGateOverride } from '../src/execution/review-result-hooks.js';
+import type { GateOutcome } from '../src/gate.js';
+import { applyVerdict, type LedgerEntry } from '../src/ledger.js';
+import type { ReviewItem } from '../src/review.js';
+import { overrideUnapplied } from '../src/stop-findings.js';
+import { commandClassic, readCommandAttempt, readReviewerResult, resultPath, writeResult, writeResultAt } from '../src/review-result-store.js';
 import { type ResultEvidence, type ResultFinding, type ReviewResult, visualResult } from '../src/review-results.js';
 import { CASE_ROLES, VISUAL_REASONS, type VisualCase, type VisualCaseStatus, visualEvidence, visualFolder } from '../src/visual-result.js';
 import { confirmScreenshots } from '../src/execution/visual-confirm.js';
@@ -1646,6 +1651,135 @@ test('evidence on real records: a proved pass and a recorded Accept of a proved 
   assert.equal(await gateCase('fail', [], []), 'the gate of the iteration has no clean result');
   assert.equal(await gateCase('findings', [blocker], []), 'the gate\'s Accept does not name every finding');
   assert.equal(await gateCase('findings', [blocker], [{ path: 'README.md', problem: 'It greets anyone.', expected: 'Check the reader first.', severity: 'blocker' }]), undefined);
+});
+
+// A workflow job of iteration 3 whose last gate was accepted, made by the production writers: the gate's result published against
+// the ledger its run had, its verdict applied to the ledger (the Fix round limit's and a ledger stop's), the Accept's findings and
+// its override. failed: the gate fails instead; edit: a change of the written override's items (a legacy one, one that misses some).
+interface AcceptedGate { r: Rig; job: Job; land: AutoLand; logged: string[]; result: ReviewResult; items: Array<Record<string, unknown>> | string }
+const T_GATE = '2026-12-13T09:15:00.000Z';
+const ledgerEntry = (id: string, path: string, problem: string, extra: Partial<LedgerEntry> = {}): LedgerEntry => ({
+  id, iteration: 1, reviewer: 'codex', severity: 'major', path, problem, expected: 'Better.', status: 'fixed', response: 'Done.', evidence: '', reopened: 0, asked: 1, caused_by: '', dispute: null, settled: null, ...extra,
+});
+const gateItem = (path: string, problem: string, extra: Partial<ReviewItem> = {}): ReviewItem => ({ path, problem, expected: 'Fine.', severity: 'major', reopens: '', caused_by: '', ...extra });
+async function acceptedGate(code: string, ledger: LedgerEntry[], items: ReviewItem[], options: { failed?: boolean; edit?: (items: Array<ReviewItem & { id?: string; ledger_id?: string | null }>) => Array<ReviewItem & { id?: string; ledger_id?: string | null }> } = {}): Promise<AcceptedGate> {
+  const w = await world();
+  const tree = git(w.repo, 'rev-parse', `${w.sha}^{tree}`).trim();
+  await putTask(w.repo, 'SF-1');
+  const r = await rig(w.repo);
+  r.workspace.testCommand = COMMAND;
+  const reviewed = jobOf({ engine: 'workflow', iteration: 3, prepared_commit: null, worktree: '/wt/SF-1', state: 'awaiting_review' });
+  await r.jobs.write(reviewed);
+  await putIteration(r.jobs, 'SF-1', 3, tree);
+  await putResult(r.jobs, 'SF-1', 3, 'claude_review', 'pass');
+  // The gate's run, published as the review round does.
+  const times = { tokens: { input: 0, cached_input: 0, output: 0 }, startedAt: T_GATE, endedAt: T_GATE };
+  const outcome: GateOutcome = options.failed === true ? { ok: false, message: 'Codex broke.', ...times } : { ok: true, output: { verdict: 'fix', summary: 'Still wrong.', items, accepted_sensitive: [] }, ...times };
+  const settings = { model: null, model_source: 'unknown' as const, reasoning_effort: null, reasoning_effort_source: 'unknown' as const };
+  const ref = await recordGate(r.jobs, reviewed, 3, outcome, 'joint', settings, ledger);
+  assert.ok(ref !== undefined);
+  await publishGateEnd(r.jobs, reviewed, 3, outcome, { review_method: 'none' }, settings, ref, async () => ({ verdict: 'fix' }));
+  // The stop and its Accept.
+  const applied = applyVerdict({ ledger, items, extra: [], reviewer: 'codex', iteration: 3 });
+  if (code === 'review_churn') {
+    assert.deepEqual([applied.kind, (applied as { code?: string }).code], ['stop', 'review_churn']);
+  }
+  await r.jobs.writeLedger(WS, 'SF-1', code === 'review_churn' || code === 'iteration_limit' ? applied.ledger : ledger);
+  const gate = await r.jobs.readGate(WS, 'SF-1', 3);
+  await writeGateOverride(r.jobs, reviewed, { at: RESULT_AT, code, unapplied: await overrideUnapplied(r.jobs, reviewed, gate, code, RESULT_AT) }, gate);
+  const written = (await r.jobs.readGateOverride(WS, 'SF-1', 3))!;
+  if (options.edit !== undefined && typeof written.unapplied !== 'string') {
+    await r.jobs.writeGateOverride(WS, 'SF-1', 3, { ...written, unapplied: options.edit(written.unapplied) });
+  }
+  // Prepared and ready.
+  const job: Job = { ...(await r.jobs.read(WS, 'SF-1'))!, state: 'ready_for_human_review', prepared_commit: w.sha };
+  await putJob(r.jobs, job, [[null, 'starting', 0, T0], ['preparing_mr', 'ready_for_human_review', 3, '2026-12-13T09:30:00.000Z']]);
+  await putCommand(r.jobs, job, 'tests', testsPass(tree), tree, 'ok 1\n');
+  const logged: string[] = [];
+  const result = (await readReviewerResult(r.jobs, job, 'codex_gate', 3, ref))!;
+  return { r, job, logged, result, items: written.unapplied as AcceptedGate['items'], land: new AutoLand(r.ports({ log: (line) => logged.push(line), remoteTip: async () => w.sha })) };
+}
+const UNNAMED = 'the gate\'s Accept does not name every finding';
+async function assertLands({ r, job, land, logged }: AcceptedGate, what: string): Promise<void> {
+  await land.pass();
+  const id = landingId({ workspace: WS, ticket: 'SF-1', created_at: T0, iteration: 3, sha: job.prepared_commit! });
+  assert.deepEqual(r.calls, [`create ${id.slice(0, 8)}`, `merge ${job.prepared_commit!.slice(0, 8)}`, 'mark', 'archive'], `${what}: ${logged.join('\n')}`);
+}
+async function assertRefused({ r, land, logged }: AcceptedGate, what: string, reason = UNNAMED): Promise<void> {
+  await land.pass();
+  assert.deepEqual([r.calls, logged, (await listLandings(r.state)).records], [[], [`${WS}/SF-1: not landed by itself: ${reason}.`], []], what);
+}
+const without = <T extends { ledger_id?: string | null }>(item: T): T => {
+  const { ledger_id: _dropped, ...legacy } = item;
+  return legacy as T;
+};
+
+const AUTO = 'factory/src/task-check-auto.ts';
+const AUTO_STATE = 'factory/src/task-check-auto-state.ts';
+const MOVED = 'The automatic check can still be started twice when its saved state is read before the lock.';
+// The ledger the third gate run had, and its verdict: R1 reopened a second time (review_churn) in another file, R2 and R3 reopened
+// in place, and a finding of no entry.
+const CHURN_LEDGER = [ledgerEntry('R1', AUTO, 'The check starts twice.', { reopened: 1 }), ledgerEntry('R2', 'README.md', 'It greets anyone.'), ledgerEntry('R3', 'feature.txt', 'It is empty.')];
+const CHURN_ITEMS = [
+  gateItem(AUTO_STATE, MOVED, { severity: 'blocker', reopens: 'R1' }), gateItem('README.md', 'It still greets anyone.', { reopens: 'R2' }),
+  gateItem('feature.txt', 'It is still empty.', { reopens: ' R3 ' }), gateItem('other.txt', 'It is missing.', { caused_by: 'R2' }),
+];
+
+test('auto_land: an Accept over review_churn in iteration 3 lands a workflow job whose gate finding moved to another file: the finding and the item name the same ledger entry', async () => {
+  const accepted = await acceptedGate('review_churn', CHURN_LEDGER, CHURN_ITEMS);
+  // The gate's own words and paths, each with the entry it reopens; caused_by names none.
+  assert.deepEqual(accepted.result.findings.map((finding) => [finding.path, finding.ledger_id, 'ledger_id' in finding]), [[AUTO_STATE, 'R1', true], ['README.md', 'R2', true], ['feature.txt', 'R3', true], ['other.txt', undefined, false]]);
+  assert.ok(accepted.result.findings[0]!.text.includes(MOVED));
+  // The item keeps the entry's file.
+  assert.deepEqual((accepted.items as Array<Record<string, unknown>>).map((item) => [item.id, item.path, item.ledger_id]), [['R1', AUTO, 'R1'], ['R2', 'README.md', 'R2'], ['R3', 'feature.txt', 'R3'], ['R4', 'other.txt', 'R4']]);
+  await assertLands(accepted, 'every finding named');
+});
+
+test('auto_land: a gate Accept that leaves a finding out, names the same words and file under another ledger entry or under none, or knows a moved finding only by caused_by does not land the job', async () => {
+  // An extra blocker of a different problem that the Accept does not list.
+  await assertRefused(await acceptedGate('review_churn', CHURN_LEDGER, CHURN_ITEMS, { edit: (items) => items.filter((item) => item.path !== 'other.txt') }), 'an extra blocker');
+  // Two entries of the same first words in the same file: the item of the one never stands for the other.
+  const same = 'The same words begin both of these problems, up to well past the prefix that is compared: ';
+  const twins = [ledgerEntry('R1', 'a.ts', `${same}one.`, { reopened: 1 }), ledgerEntry('R2', 'a.ts', `${same}two.`)];
+  const reopened = [gateItem('a.ts', `${same}one.`, { reopens: 'R1' }), gateItem('a.ts', `${same}two.`, { severity: 'blocker', reopens: 'R2' })];
+  await assertLands(await acceptedGate('review_churn', twins, reopened), 'both entries named');
+  await assertRefused(await acceptedGate('review_churn', twins, reopened, { edit: (items) => items.filter((item) => item.id === 'R1') }), 'another entry');
+  await assertRefused(await acceptedGate('review_churn', twins, reopened, { edit: (items) => items.map((item) => (item.id === 'R2' ? { ...item, ledger_id: null } : item)) }), 'an item of no entry');
+  // caused_by names the fix that made the finding, not the finding: a moved one stays unnamed by R1's item.
+  const caused = await acceptedGate('review_churn', [ledgerEntry('R1', AUTO, MOVED, { status: 'open' })], [gateItem(AUTO_STATE, MOVED, { caused_by: 'R1' })], { edit: (items) => items.filter((item) => item.id === 'R1') });
+  assert.equal('ledger_id' in caused.result.findings[0]!, false);
+  assert.equal((caused.items as unknown[]).length, 2);
+  await assertRefused(caused, 'caused_by alone');
+});
+
+test('auto_land: without a ledger identity on either side a gate Accept is judged by text and file: an override written without ledger_id lands a same-file finding and refuses a moved one, as does a new override for a finding of no entry', async () => {
+  const legacy = { edit: <T extends { ledger_id?: string | null }>(items: T[]): T[] => items.map(without) };
+  // R1 reopened in its own file: the entry holds the finding's words.
+  await assertLands(await acceptedGate('review_churn', CHURN_LEDGER, [gateItem(AUTO, MOVED, { reopens: 'R1' }), ...CHURN_ITEMS.slice(1)], legacy), 'legacy, same file');
+  await assertRefused(await acceptedGate('review_churn', CHURN_LEDGER, CHURN_ITEMS, legacy), 'legacy, moved');
+  // A new override at the gate's own stop; reopens of an id the run's ledger does not hold is no identity.
+  const own = [gateItem('a.ts', 'A new problem.'), gateItem('b.ts', 'Another one.', { reopens: 'R9' })];
+  const fresh = await acceptedGate('gate_rounds', CHURN_LEDGER, own);
+  assert.deepEqual(fresh.result.findings.map((finding) => 'ledger_id' in finding), [false, false]);
+  assert.deepEqual((fresh.items as Array<Record<string, unknown>>).map((item) => item.ledger_id), [null, null]);
+  await assertLands(fresh, 'new, no entry');
+  await assertRefused(await acceptedGate('gate_rounds', CHURN_LEDGER, own, { edit: (items) => items.map((item) => ({ ...item, path: 'c.ts' })) }), 'new, no entry, moved');
+});
+
+test('auto_land: an Accept at each gate stop takes the identity from the verdict\'s linked result, at the Fix round limit from the ledger; a failed gate keeps its error and never lands', async () => {
+  const items = [gateItem(AUTO_STATE, MOVED, { reopens: 'R1' }), gateItem('other.txt', 'It is missing.', { caused_by: 'R2' })];
+  const ledger = [ledgerEntry('R1', AUTO, 'The check starts twice.'), ledgerEntry('R2', 'README.md', 'It greets anyone.')];
+  for (const code of ['gate_rounds', 'gate_budget']) {
+    const stopped = await acceptedGate(code, ledger, items);
+    assert.deepEqual(stopped.items, items.map((item, index) => ({ ...item, ledger_id: index === 0 ? 'R1' : null })), code);
+    await assertLands(stopped, code);
+  }
+  const limited = await acceptedGate('iteration_limit', ledger, items.slice(0, 1));
+  assert.deepEqual((limited.items as Array<Record<string, unknown>>).map((item) => [item.id, item.path, item.ledger_id]), [['R1', AUTO, 'R1']]);
+  await assertLands(limited, 'iteration_limit');
+  const failed = await acceptedGate('gate_failed', ledger, [], { failed: true });
+  assert.equal(failed.items, 'Codex broke.');
+  await assertRefused(failed, 'gate_failed', 'the gate of the iteration has no clean result');
 });
 
 // --- A change reviewed on an older main, and the classic records' own proof ----------------------------------

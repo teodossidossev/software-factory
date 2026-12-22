@@ -370,7 +370,7 @@ export class ReviewsPart {
         const made = await journaledLedger(this.#store.jobs, job, 'accept', async () => acceptUnapplied({ code, ledger: await this.#store.jobs.readLedger(workspaceName, ticket), gate, iteration: job.iteration, at }) as { ledger: LedgerEntry[]; unapplied: unknown[] });
         override.unapplied = made.unapplied as GateOverride['unapplied'];
       } : undefined;
-      return this.#peers.mr.prepareMr(job, accepted, { beforeGuard, onAccepted: () => writeGateOverride(this.#store.jobs, job, override) });
+      return this.#peers.mr.prepareMr(job, accepted, { beforeGuard, onAccepted: () => writeGateOverride(this.#store.jobs, job, override, gate) });
     });
   }
 
@@ -714,6 +714,7 @@ export class ReviewsPart {
     const settings = await codexRunSettings({ model: codexModel, effort: codexEffort });
     let outcome: GateOutcome;
     let method: RecordedSkills = { review_method: 'none' };
+    let ledger: ReviewInput['ledger'];
     const redactor = await this.#redactor(job);
     try {
       if (!gate.on) {
@@ -723,7 +724,7 @@ export class ReviewsPart {
         throw new Error('the job has no worktree or base commit');
       }
       const input = await this.#reviewInput(job, job.worktree, 'codex_gate');
-      method = input.recorded;
+      ({ recorded: method, ledger } = input);
       const dir = this.#store.jobs.iterationDir(name, ticket, iteration);
       const images = this.imageRefs(job, input.task).map((image) => image.path);
       // Codex inside bubblewrap under the sessions' read denials, built anew for a start that failed on a denied entry gone since (rewrap); unwrapped with SF_SANDBOX=off.
@@ -750,18 +751,18 @@ export class ReviewsPart {
     const limit = outcome.ok ? undefined : usageLimit(outcome.message, new Date(), 'codex');
     const ended = redactedGateOutcome(outcome, redactor);
     await this.#sessions.afterSession(job);
-    const result_attempt = await this.#locks.locked(() => this.#gated(job, running, ended, method, settings, limit));
+    const result_attempt = await this.#locks.locked(() => this.#gated(job, running, ended, method, settings, ledger, limit));
     return { limit, code: ended.ok ? undefined : ended.code, result_attempt };
   }
 
-  // The end of a gate run. A cancelled one leaves no trace; any other records its attempt's unified result first. Then its tokens count for the job, and
+  // The end of a gate run. A cancelled one leaves no trace; any other records its attempt's unified result first (against ledger, the one its prompt held). Then its tokens count for the job, and
   // gate.json (with method: the review method's record and skills' names; settings: the model and effort the attempt started with) and the event (naming a skill
   // left out) are written; the round applies them. A run that hit a usage limit (limit) while the job still awaits review of the same iteration is
   // discarded but for its result: no gate.json, no event, no tokens charged, so a parked rerun never counts to the gate budget. Returns the attempt's reference (in gate.json too), undefined when none was recorded.
-  async #gated(gated: Job, running: RunningReview, outcome: GateOutcome, method: RecordedSkills, settings: CodexRunSettings, limit?: UsageLimit): Promise<ResultAttemptRef | undefined> {
+  async #gated(gated: Job, running: RunningReview, outcome: GateOutcome, method: RecordedSkills, settings: CodexRunSettings, ledger: ReviewInput['ledger'], limit?: UsageLimit): Promise<ResultAttemptRef | undefined> {
     const { iteration } = gated;
     const read = await this.#ended(gated, running);
-    const ref = await recordGate(this.#store.jobs, read, iteration, outcome, claudeReviews(gated) ? 'joint' : 'only', settings);
+    const ref = await recordGate(this.#store.jobs, read, iteration, outcome, claudeReviews(gated) ? 'joint' : 'only', settings, ledger);
     const current = read !== undefined && read.state === 'awaiting_review' && read.iteration === iteration;
     if (read === undefined || (current && limit !== undefined)) {
       return ref;

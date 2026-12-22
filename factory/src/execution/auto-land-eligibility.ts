@@ -9,7 +9,7 @@
 // existing landing record say nothing. The outer filters (the job ready or pushed, its workspace opted in) are the callers'.
 //
 // The evidence: the iteration's recorded tree; the prepared commit's change the reviewed one (auto-land-evidence.ts changeProof); the
-// review proved by the iteration's unified results (a gate's Accept waives the findings it named, no other); the test and e2e commands,
+// review proved by the iteration's unified results (a gate's Accept waives the findings it named, by their ledger entry or their text, no other); the test and e2e commands,
 // when configured, proved passed with the command configured now (auto-land-evidence.ts commandProof).
 import { readFile } from 'node:fs/promises';
 import { sitsOnPart } from '../builds-on.js';
@@ -193,9 +193,14 @@ async function reviewProof(jobs: JobStore, job: Job): Promise<string | undefined
   if (override === undefined || gate?.status !== 'findings' || blocking(gate).length === 0 || !Array.isArray(override.unapplied)) {
     return 'the gate of the iteration has no clean result';
   }
-  // A finding's text is its item's problem, then "Expected: ..." (scrubbed): an item names it by
-  // its problem's start, on the same path when the finding has one.
+  // A finding that reopens a ledger entry is named by that entry alone, wherever either places it: an
+  // item of another entry, or of none (null), never names it. Without an entry, or for an item
+  // written without ledger_id: a finding's text is its item's problem, then "Expected: ..."
+  // (scrubbed), and an item names it by its problem's start, on the same path when the finding has one.
   const names = (finding: ReviewResult['findings'][number], item: (typeof override.unapplied)[number]): boolean => {
+    if (finding.ledger_id !== undefined && item.ledger_id !== undefined) {
+      return item.ledger_id === finding.ledger_id;
+    }
     const problem = String(item.problem ?? '').trim().slice(0, 60);
     return problem !== '' && finding.text.includes(problem) && (finding.path === null || finding.path === String(item.path ?? ''));
   };

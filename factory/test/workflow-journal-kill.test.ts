@@ -8,7 +8,7 @@
 // stays within the test runner's time per file.
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync } from 'node:fs';
-import { mkdtemp, readdir, readFile, stat, writeFile } from 'node:fs/promises';
+import { mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -210,8 +210,47 @@ for (const [index, writer] of ['override', 'event:gate_overridden', 'record:laun
     const events = await eventsOf(jobs);
     assert.deepEqual(events.filter((event) => event.type === 'gate_overridden').map((event) => event.continuation), [key]);
     assert.equal(moves(events, 'needs_human', 'preparing_mr'), 1);
-    const override = JSON.parse(await readFile(join(jobs.iterationDir('app', 'K-1', 2), 'gate-override.json'), 'utf8')) as { code?: string; continuation?: string };
+    const override = await overrideOf(jobs);
     assert.deepEqual([override.code, override.continuation], ['iteration_limit', key]);
+    // Each item the ledger entry it lists, the ones the journal saved.
+    assert.ok(override.unapplied.length > 0);
+    assert.deepEqual(override.unapplied.map((item) => item.ledger_id), override.unapplied.map((item) => item.id));
+    assert.deepEqual(override.unapplied, await savedUnapplied(jobs));
+  });
+}
+
+interface SavedItem { id?: string; path: string; ledger_id?: string | null }
+// The override of iteration 2, and the items of the input the Accept's journal saved for it.
+const overrideOf = async (jobs: JobStore): Promise<{ code?: string; continuation?: string; unapplied: SavedItem[] }> =>
+  JSON.parse(await readFile(join(jobs.iterationDir('app', 'K-1', 2), 'gate-override.json'), 'utf8')) as Awaited<ReturnType<typeof overrideOf>>;
+async function savedUnapplied(jobs: JobStore): Promise<SavedItem[]> {
+  const record = Object.values((await checkpointOf(jobs)).continuations ?? {}).find((each) => each.action === 'accept');
+  const entry = record?.intent?.effects.find((effect) => effect.kind === 'gate_override');
+  assert.ok(entry !== undefined, JSON.stringify(record));
+  return (JSON.parse(await readFile(join(jobs.dir('app', 'K-1'), 'continuation-inputs', `${entry.input_sha256}.json`), 'utf8')) as { payload: { override: { unapplied: SavedItem[] } } }).payload.override.unapplied;
+}
+
+// An Accept at the gate's own round limit: its items are the verdict's, with the ledger entry the
+// verdict's linked result names. The linked result is gone before the pickup: only the journal's
+// saved input can give the replay the identities.
+for (const [index, writer] of ['record:gate_override', 'override'].entries()) {
+  test(`an Accept at gate_rounds whose runner is SIGKILLed right after ${writer}: the replay writes the saved override, its ledger identities with it, and one event; a second pickup adds nothing`, TIMEOUT, async () => {
+    const moved = { ...FIX_ITEM, path: 'other.md', problem: 'It greets anyone, from another file.', reopens: 'R1', caused_by: '' };
+    const caused = { ...FIX_ITEM, problem: 'It checks twice.', reopens: '', caused_by: 'R1' };
+    const { env, jobs, mark, served } = await stoppedAt(`kill-gate-rounds-${index}`, writer, { test_command: 'echo all tests passed' },
+      [{ write: { 'README.md': 'hello world\n' }, text: 'iteration 1' }, { write: { 'README.md': 'hello you\n' }, text: '| R1 | fixed | Checked. |' }, PREPARED], [CLEAN, CLEAN], 'gate_rounds', { ...gated(), SF_GATE_MAX_ROUNDS: '1' }, 0,
+      (_repo, at) => codexScript(at, [FIX, { output: { ...FIX.output, items: [moved, caused] } }]));
+    let saved: SavedItem[] = [];
+    await killedAndPickedUp(env, jobs, served, mark, ['accept', 'app', 'K-1'], (job) => job.state === 'ready_for_human_review', 1, async () => {
+      saved = await savedUnapplied(jobs);
+      const gate = JSON.parse(await readFile(join(jobs.iterationDir('app', 'K-1', 2), 'gate.json'), 'utf8')) as { result_attempt: { path: string } };
+      await rm(join(jobs.dir('app', 'K-1'), gate.result_attempt.path));
+    });
+    assert.deepEqual(saved, [{ ...moved, ledger_id: 'R1' }, { ...caused, ledger_id: null }]);
+    const key = await finalized(jobs, 'accept');
+    const override = await overrideOf(jobs);
+    assert.deepEqual([override.code, override.continuation, override.unapplied], ['gate_rounds', key, saved]);
+    assert.deepEqual((await eventsOf(jobs)).filter((event) => event.type === 'gate_overridden').map((event) => [event.continuation, event.unapplied]), [[key, 2]]);
   });
 }
 

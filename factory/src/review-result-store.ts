@@ -1,6 +1,7 @@
 // The sidecar files of the unified review results (src/review-results.ts): one file per attempt,
 // <classic stem>.result-<attempt>.json beside the classic file of its step (review.json, gate.json,
-// last-review.json and simplify.json in the iteration's directory; a Task check's <sha256, first 16
+// last-review.json and simplify.json in the iteration's directory, and there design-review.json, the
+// Design review's, which has no classic file of its own; a Task check's <sha256, first 16
 // hex>.json in the ticket's checks directory; a command step's tests-<N>.json, e2e-<N>.json,
 // merge-check-<N>.json and dashboard-screenshots-<N>.json in the job's directory, N the iteration,
 // the last two with no classic file of their own; their evidence: src/result-evidence.ts). A file is written once, complete (a temp file linked
@@ -24,7 +25,7 @@ import { factoryTokens } from './secrets.js';
 import type { CheckRecord, CheckVerdict } from './task-check.js';
 
 // The classic stems of the steps of a job's iteration.
-const ITERATION_STEMS: Readonly<Record<string, ResultStep>> = { review: 'claude_review', gate: 'codex_gate', 'last-review': 'last_review', simplify: 'simplify' };
+const ITERATION_STEMS: Readonly<Record<string, ResultStep>> = { review: 'claude_review', gate: 'codex_gate', 'last-review': 'last_review', 'design-review': 'design_review', simplify: 'simplify' };
 // A Task check's stem: the first 16 hex of its sha256 (checkId of src/task-check.ts).
 const CHECK_STEM = /^[0-9a-f]{16}$/;
 // The stems of the command steps in the job's directory: <stem>-<N>, N the iteration (the classic
@@ -392,7 +393,7 @@ export async function jobReviewResults(jobs: JobStore, job: Pick<Job, 'workspace
 }
 
 // The results of one iteration of a job directory, current or archived (name: its directory's name,
-// as JobStore.listAll gives it), each with its classic stem (review, gate, last-review, simplify),
+// as JobStore.listAll gives it), each with its stem (review, gate, last-review, design-review, simplify),
 // as jobReviewResults reads them, and the files left out. Never throws.
 export function iterationResults(jobs: JobStore, workspace: string, name: string, iteration: number): Promise<StemmedResults> {
   return readStemmed(jobs.iterationDir(workspace, name, iteration), iteration, iteration);
@@ -453,6 +454,8 @@ export function canonicalResultPath(step: BoundRef['step'], iteration: number, a
       return reviewerResultPath(step, iteration, attempt);
     case 'last_review':
       return iterationPath(iteration, basename(resultPath('last-review.json', attempt)));
+    case 'design_review':
+      return iterationPath(iteration, basename(resultPath('design-review.json', attempt)));
     case 'simplify':
       return iterationPath(iteration, basename(resultPath('simplify.json', attempt)));
     case 'tests':

@@ -307,9 +307,15 @@ test('workflow client (SF-416): the classic workflow on one rail: the title, the
   assert.deepEqual(root(page).querySelectorAll('.wp-dim'), []);
   // The job in the effective order: Fix under Implement, delivery flattened, the parallel groups one row of cards each.
   const job = rowsOf(page, 'The job');
-  assert.deepEqual(job.map((row) => row.dataset.wfrow), ['implement', 'review_round', 'review_stop', 'clean', 'simplify', 'mr_prep', 'dashboard_screenshots', 'mr_text', 'last_review', 'evidence', 'last_review_triage', 'commit', 'handover']);
+  assert.deepEqual(job.map((row) => row.dataset.wfrow), ['implement', 'review_round', 'review_stop', 'clean', 'simplify', 'mr_prep', 'dashboard_screenshots', 'mr_text', 'last_review', 'evidence', 'design_review', 'last_review_triage', 'commit', 'handover']);
   assert.deepEqual(job.map((row) => row.querySelector('.wp-name')!.textContent), [
-    'Implement', 'Reviews', 'Review stop', 'Clean', 'Simplify', 'Tests and end-to-end', 'Dashboard screenshots', 'Merge request text', 'Last review', 'Evidence check', 'Last review triage', 'Commit', 'Hand-over',
+    'Implement', 'Reviews', 'Review stop', 'Clean', 'Simplify', 'Tests and end-to-end', 'Dashboard screenshots', 'Merge request text', 'Last review', 'Evidence check', 'Design review', 'Last review triage', 'Commit', 'Hand-over',
+  ]);
+  // The Design review, the one step the template leaves off: dimmed, said in words, Claude's.
+  assert.deepEqual(job.filter((row) => row.classList.contains('wp-off')).map((row) => row.dataset.wfrow), ['design_review']);
+  const design = rowOf(page, 'design_review');
+  assert.deepEqual([design.querySelector('.wp-offtag')?.textContent, own(design, 'wp-title')[0]!.querySelectorAll('.wp-tag').map((tag) => `${tag.textContent}:${tag.className}`), design.querySelector('.wp-when')?.textContent, design.querySelector('.wp-does')?.textContent], [
+    'off in this workspace', ['Claude:wp-tag wp-a-claude'], 'when the Task claims a design principle to judge', 'A fresh Claude session judges the change against the design principles its Task claims.',
   ]);
   // The triage's own words: when it runs and what it does.
   const triage = rowOf(page, 'last_review_triage');

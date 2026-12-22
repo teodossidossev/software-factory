@@ -52,7 +52,7 @@ export type PageReadiness = Readiness | readonly Readiness[];
 // worklog's list read after the digest), the Stats tiles, the
 // Settings with the workspace's engine read, the worklog's day, the planned ticket's Task, New ticket's plan
 // checker under its workspace (the classic workflow's: Claude), the ready job's Stream with its
-// last review's comments, its MR title and added line, the stopped job's stop card, the e2e job's
+// last review's comments and its design rationales, its MR title and added line, the stopped job's stop card, the e2e job's
 // strip with its whole Cypress note, and the landing rails of the factory's own job and of its
 // archived run.
 const J = `#${WS}/SF-1`;
@@ -78,9 +78,10 @@ export const PAGES: ReadonlyMap<string, PageReadiness> = new Map<string, PageRea
   ['#worklog', { selector: '.wl-dayitem' }],
   [`#${WS}/SF-4/ticket`, { selector: '#ticket', text: 'Fixture task body' }],
   ['#new-ticket', { selector: '#new-ticket form #new-ticket-checker', text: 'Claude' }],
-  // The Stream drawn, and the last review's two comments shown above it (the text a check asks for
-  // is every counted element's: each comment names its line).
-  [J, { selector: '#scrStream:has(#stream li.e) #last-review .finding', text: 'src/greeting.ts:2', min: 2 }],
+  // The Stream drawn with the last review's two comments above it (one list per kind), and the Design
+  // review's two rationales in Review results, which the screenshots still to confirm open (the text
+  // a check asks for is every counted element's: each rationale names the file).
+  [J, { selector: '#scrStream:has(#stream li.e):has(#last-review .findings ~ .findings) #review-results[open] [data-step="design_review"] .problem li.finding', text: 'src/greeting.ts', min: 2 }],
   // The stopped job's stop card with its three findings, the one both reviewers raised among them.
   [S5, { selector: '#stopblock:has(.sf-finding ~ .sf-finding ~ .sf-finding)', text: 'Claude and Codex' }],
   // The preparing job's strip: the running Tests step with the e2e run's whole note.
@@ -324,6 +325,15 @@ const VISUAL_RESULT: ResultRow = {
   evidence: VISUAL_CASES.flatMap((entry) => Object.entries(entry.files).map(([role, path]) => ({ kind: 'screenshot' as const, path, note: role, producer: 'visual', created_at: at('10:17') }))),
   visual: { target_commit: BASE, change_tree: BASE, profile_sha256: 'c'.repeat(64), cases: VISUAL_CASES },
 };
+// The ready job's Design review: one principle found wanting, the other passed, each with its rationale.
+const DESIGN_RESULT: ResultRow = {
+  schema_version: 1, step: 'design_review', attempt: '20261210T101600000Z-3a4b5c6d', iteration: 1, status: 'findings', reason: null, classic_reason: null, reused_from: null, omissions: [], evidence: [],
+  metrics: { ...METRICS, role: 'advisory' },
+  findings: [
+    { severity: 'major', path: 'src/greeting.ts', line: null, source: 'claude', text: '[redesign_from_first_principles] The greeting in src/greeting.ts still branches on the old locale flag beside the new one, and the Report gives no reason to keep both.' },
+    { severity: 'advice', path: 'src/greeting.ts', line: null, source: 'claude', text: '[build_the_lever] The change edits one line of src/greeting.ts by hand; the Report says why it is one-off, and that is sufficient.' },
+  ],
+};
 const VISUAL_CONFIRMATION: NonNullable<JobDetail['visual_confirmation']> = { sha256: VISUAL_SHA256, confirmed: null };
 const VISUAL_JUDGEMENT: NonNullable<JobDetail['visual_judgement']> = {
   sha256: VISUAL_SHA256, verdicts: {
@@ -420,7 +430,7 @@ function detail(row: JobRow): JobDetail {
     job: row, iterations: ready || landing ? [ITERATION] : stopped ? [STOPPED_ITERATION] : [], mr: ready || landing || previewed,
     mr_title: ready || previewed ? MR_TITLE : landing ? LANDING_TITLE : null, confirm_actions: [],
     ledger: stopped ? STOP_LEDGER : [], settle_ids: [], stop_findings: stopped ? STOP_FINDINGS : null, explanation: null, last_review: ready ? LAST_REVIEW : null,
-    ...(ready ? { review_results: [...RESULTS, VISUAL_RESULT], visual_confirmation: VISUAL_CONFIRMATION, visual_judgement: VISUAL_JUDGEMENT } : {}), ...(e2e ? { steps_facts: E2E_FACTS } : {}), delivery: landing ? LANDING_DELIVERY : MANUAL_DELIVERY,
+    ...(ready ? { review_results: [...RESULTS, VISUAL_RESULT, DESIGN_RESULT], visual_confirmation: VISUAL_CONFIRMATION, visual_judgement: VISUAL_JUDGEMENT } : {}), ...(e2e ? { steps_facts: E2E_FACTS } : {}), delivery: landing ? LANDING_DELIVERY : MANUAL_DELIVERY,
     ...(previewed ? { ready_to_test: PREVIEW_READY, preview: PREVIEWS[row.ticket]! } : {}), workflow_confirmation: stopped ? STOP_CONFIRMATION : null,
   };
 }

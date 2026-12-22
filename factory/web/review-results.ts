@@ -38,10 +38,11 @@ type ReviewResultFindingRow = ReviewResultRow['findings'][number];
 type ReviewResultMetricsRow = NonNullable<ReviewResultRow['metrics']['codex']>;
 
 // The steps in the pipeline's order, with their headings (the paired screenshots right after the
-// last review, as the workflow runs them).
+// last review, as the workflow runs them; the Design review, which judges the checked change, last).
 const RR_STEPS: ReadonlyArray<readonly [ReviewResultRow['step'], string]> = [
   ['task_check', 'Task check (ticket-level)'], ['claude_review', 'Claude review'], ['codex_gate', 'Codex gate'], ['simplify', 'Simplification pass'], ['last_review', 'Last review'],
   ['visual', 'Paired screenshots'], ['tests', 'Workspace tests'], ['e2e', 'E2E specs'], ['dashboard_screenshots', 'Dashboard screenshots'], ['merge_check', 'Merge check'],
+  ['design_review', 'Design review'],
 ];
 // The steps that run a command: their attempts show a reason and their files, no findings (the
 // dashboard's capture: its screenshots; the paired screenshots: their cases, rrVisualFacts).

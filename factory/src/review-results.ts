@@ -25,8 +25,8 @@ import { readVisual, VISUAL_STEP, visualEvidenceNamed, type VisualFacts } from '
 
 export const RESULT_SCHEMA_VERSION = 1;
 // implementer: an Implementer turn or its question stop (src/implementer-results.ts), in the job's directory.
-// dashboard_screenshots: the dashboard captured for a dashboard change (src/dashboard-screenshots.ts). visual: the paired screenshots (src/visual-result.ts).
-export const RESULT_STEPS = ['claude_review', 'codex_gate', 'last_review', 'simplify', 'task_check', 'tests', 'merge_check', 'e2e', 'implementer', 'dashboard_screenshots', 'visual'] as const;
+// design_review: a design principle's judgment (src/execution/workflow-principle-review.ts). dashboard_screenshots: the dashboard captured for a dashboard change (src/dashboard-screenshots.ts). visual: the paired screenshots (src/visual-result.ts).
+export const RESULT_STEPS = ['claude_review', 'codex_gate', 'last_review', 'design_review', 'simplify', 'task_check', 'tests', 'merge_check', 'e2e', 'implementer', 'dashboard_screenshots', 'visual'] as const;
 export type ResultStep = (typeof RESULT_STEPS)[number];
 // The delivery steps (src/execution/delivery-effects.ts), apart from the review and command steps:
 // the MR text, the commit and rebase at Clean, the hand-over to the user's checkout and the push.
@@ -54,7 +54,7 @@ export const RESULT_SEVERITIES = ['blocker', 'major', 'nit', 'advice'] as const;
 export type ResultSeverity = (typeof RESULT_SEVERITIES)[number];
 // The reviewer's role in its step: the only reviewer of the round or one of a joint round's two
 // (the Claude review, the gate), the Task check's primary (Claude) and supplemental (Codex) checker,
-// or advisory (the last review and the simplification pass, which decide nothing).
+// or advisory (the last review, the Design review and the simplification pass, outside the round).
 export const RESULT_ROLES = ['only', 'joint', 'primary', 'supplemental', 'advisory'] as const;
 export type ResultRole = (typeof RESULT_ROLES)[number];
 // Why a Task check or a last review failed as an attempt, whatever its output: cancelled after its

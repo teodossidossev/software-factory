@@ -685,7 +685,7 @@ test('dashboard (SF-403): GET api/workflows: the registered workspaces sorted an
       assert.deepEqual([classic.workspaces, classic.selection.workspace, classic.selection.state, classic.selection.template_id, classic.selection.schema_version, classic.selection.overlay], [['app', 'bad', 'web'], 'app', 'ok', 'classic', 1, false]);
       assert.deepEqual(classic.selection.nodes.map((node: { id: string; parent: string | null }) => `${node.parent ?? '-'}>${node.id}`), [
         '->job', 'job>implement', 'job>fix', 'job>review_round', 'review_round>claude_review', 'review_round>codex_gate', 'job>review_stop', 'job>clean', 'job>simplify', 'job>delivery',
-        'delivery>mr_prep', 'mr_prep>tests', 'mr_prep>e2e', 'delivery>dashboard_screenshots', 'delivery>mr_text', 'delivery>last_review', 'delivery>evidence', 'job>last_review_triage', 'job>commit', 'job>handover',
+        'delivery>mr_prep', 'mr_prep>tests', 'mr_prep>e2e', 'delivery>dashboard_screenshots', 'delivery>mr_text', 'delivery>last_review', 'delivery>evidence', 'delivery>design_review', 'job>last_review_triage', 'job>commit', 'job>handover',
       ]);
       assert.deepEqual(classic.selection.transitions.map((edge: { id: string; from: string; status: string; to: string; cap: unknown; direction: string }) => [edge.id, edge.from, edge.status, edge.to, edge.cap, edge.direction]), [
         ['review_fix', 'review_round', 'findings', 'fix', { setting: 'SF_MAX_ITERATIONS' }, 'backward'], ['simplify_failed', 'simplify', 'fail', 'delivery', null, 'forward'],
@@ -696,7 +696,8 @@ test('dashboard (SF-403): GET api/workflows: the registered workspaces sorted an
         // or the Simplify back to the Implementer step (onto it again at its own escalation).
         ...STOCK_EDGES.map((edge) => [edge.id, edge.from.node, edge.from.status, edge.to, null, edge.from.node === edge.to ? 'self' : edge.to === 'mr_prep' ? 'forward' : 'backward']),
       ]);
-      assert.deepEqual(classic.selection.transitions.filter((edge: { cap: unknown }) => edge.cap === null).length, 39);
+      // Uncapped: the command edges and simplify_failed.
+      assert.deepEqual(classic.selection.transitions.filter((edge: { cap: unknown }) => edge.cap === null).length, STOCK_EDGES.length + 1);
       assert.deepEqual(classic.selection.transitions.find((edge: { id: string }) => edge.id === 'say_gate_rounds_fix').when, '(command_say = true and gate_rounds = true and owns_fix = true)');
       // Each transition's answer and stop from the facts its when requires true; command for every command edge.
       const answerOf = (id: string) => { const edge = classic.selection.transitions.find((entry: { id: string }) => entry.id === id); return [edge.answer, edge.stop, edge.command]; };

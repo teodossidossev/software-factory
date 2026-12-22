@@ -81,9 +81,9 @@ const WP_COPY: Readonly<Record<string, WpCopy>> = {
     name: 'Evidence check', when: '', does: 'Before the commit, each required check needs readable proof of a pass on this change or of a failure you explicitly accepted.',
     stops: 'Stops for you when a required check is unmet or has no readable proof.', answers: ['retry', 'say'],
   },
+  design_review: { name: 'Design review', when: 'when the Task claims a design principle to judge', does: 'A fresh Claude session judges the change against the design principles its Task claims.' },
   last_review_triage: {
-    name: 'Last review triage', when: 'when the last review left comments',
-    does: 'The comments to fix are chosen, by you or, where the workspace allows it, by the arbiter. One Fix and a fresh last review follow.',
+    name: 'Last review triage', when: 'when the last review left comments', does: 'The comments to fix are chosen, by you or, where the workspace allows it, by the arbiter. One Fix and a fresh last review follow.',
   },
   commit: { name: 'Commit', when: '', does: 'Prepares the commit.' },
   handover: { name: 'Hand-over', when: 'when due', does: 'Delivers the change to your checkout.' },

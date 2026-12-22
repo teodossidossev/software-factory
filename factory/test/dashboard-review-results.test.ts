@@ -16,6 +16,7 @@ import { test } from 'node:test';
 import { jobDetail } from '../src/dashboard-payloads.js';
 import { freezeApprovedAcceptance } from '../src/ready-to-test.js';
 import { taskSha256 } from '../src/task-file.js';
+import { fixtureReply } from '../src/dashboard-fixtures.js';
 import type { JobStore } from '../src/jobs.js';
 import { Redactor } from '../src/redact.js';
 import { type E2eArtifacts, MAX_SCREENSHOT_BYTES, PNG_SIGNATURE } from '../src/e2e-artifacts.js';
@@ -286,6 +287,24 @@ async function emit(page: Page, data: unknown): Promise<void> {
 }
 
 const section = (page: Page): FakeElement => page.$('review-results');
+
+test('Stream shows design verdicts and rationales: the ready fixture job\'s Design review attempt, its status and both principles\' rationales with their cited path, in the section its screenshots to confirm open', async () => {
+  const reply = fixtureReply('/api/jobs/fixture/SF-1', new URLSearchParams());
+  assert.ok(reply?.kind === 'json');
+  const ready = JSON.parse(JSON.stringify(reply.body)) as { review_results: ReviewResult[]; visual_confirmation: unknown };
+  const design = ready.review_results.find((each) => each.step === 'design_review')!;
+  assert.deepEqual(design.findings.map((each) => [each.severity, each.text.split(' ')[0]]), [['major', '[redesign_from_first_principles]'], ['advice', '[build_the_lever]']]);
+  const page = await openJob({ ...detail(ready.review_results.map((each) => ({ ...each, iteration: 2 }))), visual_confirmation: ready.visual_confirmation });
+  assert.equal((section(page) as unknown as { open: boolean }).open, true);
+  const block = (page.$('review-results-body').children as FakeElement[]).find((each) => each.dataset.step === 'design_review')!;
+  assert.equal(block.querySelector('.bh')!.textContent, 'Design review1 attempt');
+  assert.deepEqual(block.querySelectorAll('.verdict').map((each) => each.textContent), ['findings']);
+  const rationales = block.querySelectorAll('.problem li.finding').map((each) => each.textContent);
+  assert.equal(rationales.length, 2);
+  for (const [index, { path, text }] of design.findings.entries()) {
+    assert.ok(rationales[index]!.includes(text) && rationales[index]!.includes(path!), rationales[index]);
+  }
+});
 
 test('the Review results section: folded by default, the steps in the pipeline\'s order, each attempt with its iteration, status, counts by severity, findings and measurements; the ticket\'s Task check is left out', async () => {
   const page = await openJob(detail(RESULTS));

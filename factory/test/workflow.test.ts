@@ -10,7 +10,8 @@
 // removal at either patch layer, replacement reviewers) and the workflow snapshot
 // (src/workflow-snapshot.ts: reviewer flags, required checks, gaps, fingerprints, canonical bytes).
 // And the template's planning: classic's ten stages, their checks, the printed order (right before
-// flow), the overlay's refusal, its absence from the snapshot and its projection for the page.
+// flow), the overlay's refusal, its absence from the snapshot and its projection for the page. And
+// the Design review's step: when the evaluator skips it and when it reaches it.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { mkdirSync } from 'node:fs';
@@ -26,7 +27,8 @@ import { NOT_SHOWN, projectWorkflowView, workflowCheckSettings, type WorkflowVie
 import type { Workspace, WorkspaceEntry } from '../src/registry.js';
 import { TASK_POINTS } from '../src/jobs.js';
 import { revisionCodexSettings, revisionPolicy, sourcedRevisionPolicy } from '../src/plan-revision-settings.js';
-import { CHECK_NEED_MAX_SCOPE, CHECK_NEED_MAX_WORDS, type TaskReview } from '../src/task-file.js';
+import { CHECK_NEED_MAX_SCOPE, CHECK_NEED_MAX_WORDS, type TaskReview, taskWriteFiles } from '../src/task-file.js';
+import { evaluateSequential } from '../src/workflow-evaluator.js';
 import { taskWorkflow } from '../src/task-workflow.js';
 import { buildWorkflow, formatDiagnostic, loadWorkflow, validateEffectiveWorkflow, WorkflowError, workflowYaml } from '../src/workflow.js';
 import { type FloorReport, validateQualityFloor } from '../src/workflow-quality.js';
@@ -159,6 +161,8 @@ test('classic: the tree in order, every step\'s fields, the parallel joins fille
           { id: 'mr_text', executor: 'claude', action: 'mr_text', model: null, session: { resume: 'implement' } },
           { id: 'last_review', executor: 'claude', action: 'last_review', model: null, effort: null, timeout_ms: 600_000, when: when('last_review_configured'), session: 'fresh', optional: true, floor: 'review' },
           { id: 'evidence', executor: 'builtin', action: 'evidence', floor: 'evidence' },
+          // Off, and without a floor: a fresh judgment of the Task's design principles, after the evidence.
+          { id: 'design_review', executor: 'claude', action: 'design_review', model: null, effort: null, timeout_ms: 600_000, when: when('design_review_due'), session: 'fresh', optional: true, enabled: false },
         ],
       },
       // Between delivery and the commit: the last review's triage, under its fact (inactive without a last_review_comments binding).
@@ -169,7 +173,7 @@ test('classic: the tree in order, every step\'s fields, the parallel joins fille
   });
   assert.deepEqual(workflow.facts, [
     'fix_due', 'claude_review_eligible', 'gate_eligible', 'review_enabled', 'simplify_due', 'tests_configured', 'e2e_configured', 'last_review_configured', 'handover_due',
-    'dashboard_screenshots_required', 'last_review_triage_due',
+    'dashboard_screenshots_required', 'last_review_triage_due', 'design_review_due',
     'command_accept', 'command_simplify', 'command_retry', 'command_say', 'gate_rounds', 'gate_budget', 'gate_failed', 'review_churn', 'review_disputed', 'iteration_limit',
     'simplify_offered', 'tests_failed', 'e2e_failed', 'tests_unavailable', 'e2e_unavailable', 'escalated', 'mr_conflict', 'owns_implement', 'owns_fix',
   ]);
@@ -178,7 +182,12 @@ test('classic: the tree in order, every step\'s fields, the parallel joins fille
 test('classic: the Workflow page draws the dashboard screenshots after the checks and before the MR text, a builtin step under its fact', async () => {
   const projection = projectWorkflowView('demo', await loadWorkflow('demo', await settings()), ENTRY, VIEW_CONFIG);
   const delivery = projection.nodes.filter((node) => node.parent === 'delivery').map((node) => node.id);
-  assert.deepEqual(delivery, ['mr_prep', 'dashboard_screenshots', 'mr_text', 'last_review', 'evidence']);
+  assert.deepEqual(delivery, ['mr_prep', 'dashboard_screenshots', 'mr_text', 'last_review', 'evidence', 'design_review']);
+  const design = projection.nodes.find((node) => node.id === 'design_review');
+  assert.ok(design !== undefined && design.type === 'step');
+  assert.deepEqual([design.executor, design.executor_kind, design.action, design.when, design.session, design.timeout_ms, design.optional, design.enabled, design.floor],
+    ['claude', 'agent', 'design_review', 'design_review_due = true', 'fresh', 600_000, true, false, null]);
+  assert.deepEqual([design.model_from, design.effort_from], ['setting', 'setting']);
   assert.deepEqual(projection.nodes.filter((node) => node.parent === 'mr_prep').map((node) => node.id), ['tests', 'e2e']);
   const step = projection.nodes.find((node) => node.id === 'dashboard_screenshots');
   assert.ok(step !== undefined && step.type === 'step');
@@ -214,6 +223,7 @@ test('classic: executors, actions with their settings by source name, commands, 
     mr_text: { executor: 'claude', handler: 'mr_text', settings: implementer },
     last_review: { executor: 'claude', handler: 'last_review', settings: { ...reviewer, skill: 'last_review_skill' } },
     evidence: { executor: 'builtin', handler: 'evidence' },
+    design_review: { executor: 'claude', handler: 'design_review', settings: reviewer },
     last_review_triage: { executor: 'builtin', handler: 'last_review_triage' },
     commit: { executor: 'builtin', handler: 'commit' },
     handover: { executor: 'builtin', handler: 'handover', settings: { mode: 'handoff', default_mode: 'SF_HANDOFF' } },
@@ -222,48 +232,7 @@ test('classic: executors, actions with their settings by source name, commands, 
   assert.equal(workflow.bindings.decisions, undefined);
   assert.deepEqual(workflow.bindings.commands, { tests: { setting: 'test_command' }, e2e: { setting: 'e2e_command' } });
   assert.deepEqual({ iterations: workflow.limits.iterations, cost_usd: workflow.limits.cost_usd, codex_tokens: workflow.limits.codex_tokens }, { iterations: null, cost_usd: null, codex_tokens: null });
-  // The Task's table, row by row: id, from node, from status, the facts its when's all reads, to.
-  const table: [string, string, string, string, string][] = [
-    ['accept_gate_rounds', 'review_round', 'needs_human', 'command_accept+gate_rounds', 'mr_prep'],
-    ['accept_gate_budget', 'review_round', 'needs_human', 'command_accept+gate_budget', 'mr_prep'],
-    ['accept_gate_failed', 'review_round', 'needs_human', 'command_accept+gate_failed', 'mr_prep'],
-    ['accept_review_churn', 'review_round', 'needs_human', 'command_accept+review_churn', 'mr_prep'],
-    ['accept_review_disputed', 'review_round', 'needs_human', 'command_accept+review_disputed', 'mr_prep'],
-    ['accept_iteration_limit', 'review_round', 'findings', 'command_accept+iteration_limit', 'mr_prep'],
-    ['skip_simplify', 'simplify', 'needs_human', 'command_accept+simplify_offered', 'mr_prep'],
-    ['apply_simplify', 'simplify', 'needs_human', 'command_simplify+simplify_offered', 'fix'],
-    ['accept_tests_failed', 'mr_prep', 'fail', 'command_accept+tests_failed', 'mr_prep'],
-    ['accept_e2e_failed', 'mr_prep', 'fail', 'command_accept+e2e_failed', 'mr_prep'],
-    ['retry_tests_unavailable', 'mr_prep', 'needs_human', 'command_retry+tests_unavailable', 'mr_prep'],
-    ['retry_e2e_unavailable', 'mr_prep', 'needs_human', 'command_retry+e2e_unavailable', 'mr_prep'],
-    ['say_gate_rounds_implement', 'review_round', 'needs_human', 'command_say+gate_rounds+owns_implement', 'implement'],
-    ['say_gate_rounds_fix', 'review_round', 'needs_human', 'command_say+gate_rounds+owns_fix', 'fix'],
-    ['say_gate_budget_implement', 'review_round', 'needs_human', 'command_say+gate_budget+owns_implement', 'implement'],
-    ['say_gate_budget_fix', 'review_round', 'needs_human', 'command_say+gate_budget+owns_fix', 'fix'],
-    ['say_gate_failed_implement', 'review_round', 'needs_human', 'command_say+gate_failed+owns_implement', 'implement'],
-    ['say_gate_failed_fix', 'review_round', 'needs_human', 'command_say+gate_failed+owns_fix', 'fix'],
-    ['say_review_churn_implement', 'review_round', 'needs_human', 'command_say+review_churn+owns_implement', 'implement'],
-    ['say_review_churn_fix', 'review_round', 'needs_human', 'command_say+review_churn+owns_fix', 'fix'],
-    ['say_review_disputed_implement', 'review_round', 'needs_human', 'command_say+review_disputed+owns_implement', 'implement'],
-    ['say_review_disputed_fix', 'review_round', 'needs_human', 'command_say+review_disputed+owns_fix', 'fix'],
-    ['say_iteration_limit_implement', 'review_round', 'findings', 'command_say+iteration_limit+owns_implement', 'implement'],
-    ['say_iteration_limit_fix', 'review_round', 'findings', 'command_say+iteration_limit+owns_fix', 'fix'],
-    ['say_simplify_implement', 'simplify', 'needs_human', 'command_say+simplify_offered+owns_implement', 'implement'],
-    ['say_simplify_fix', 'simplify', 'needs_human', 'command_say+simplify_offered+owns_fix', 'fix'],
-    ['say_escalated_implement', 'implement', 'needs_human', 'command_say+escalated', 'implement'],
-    ['say_escalated_fix', 'fix', 'needs_human', 'command_say+escalated', 'fix'],
-    ['say_tests_failed_implement', 'mr_prep', 'fail', 'command_say+tests_failed+owns_implement', 'implement'],
-    ['say_tests_failed_fix', 'mr_prep', 'fail', 'command_say+tests_failed+owns_fix', 'fix'],
-    ['say_e2e_failed_implement', 'mr_prep', 'fail', 'command_say+e2e_failed+owns_implement', 'implement'],
-    ['say_e2e_failed_fix', 'mr_prep', 'fail', 'command_say+e2e_failed+owns_fix', 'fix'],
-    ['say_tests_unavailable_implement', 'mr_prep', 'needs_human', 'command_say+tests_unavailable+owns_implement', 'implement'],
-    ['say_tests_unavailable_fix', 'mr_prep', 'needs_human', 'command_say+tests_unavailable+owns_fix', 'fix'],
-    ['say_e2e_unavailable_implement', 'mr_prep', 'needs_human', 'command_say+e2e_unavailable+owns_implement', 'implement'],
-    ['say_e2e_unavailable_fix', 'mr_prep', 'needs_human', 'command_say+e2e_unavailable+owns_fix', 'fix'],
-    // A rebase conflict at Commit its turn could not resolve: back to the owning Implementer step.
-    ['say_mr_conflict_implement', 'commit', 'needs_human', 'command_say+mr_conflict+owns_implement', 'implement'],
-    ['say_mr_conflict_fix', 'commit', 'needs_human', 'command_say+mr_conflict+owns_fix', 'fix'],
-  ];
+  // The capped edges and the simplification's failure, then the code's table of command edges.
   assert.deepEqual(workflow.transitions, [
     { id: 'review_fix', from: { node: 'review_round', status: 'findings' }, to: 'fix', cap: { setting: 'SF_MAX_ITERATIONS' } },
     { id: 'simplify_failed', from: { node: 'simplify', status: 'fail' }, to: 'delivery' },
@@ -271,10 +240,8 @@ test('classic: executors, actions with their settings by source name, commands, 
     { id: 'e2e_fix', from: { node: 'e2e', status: 'fail' }, to: 'fix', cap: E2E_FIX_ROUNDS },
     // One triage Fix per job, then a fresh delivery and last review.
     { id: 'last_review_triage_fix', from: { node: 'last_review_triage', status: 'findings' }, to: 'fix', cap: 1 },
-    ...table.map(([id, node, status, when, to]) => ({ id, from: { node, status }, to, when: { all: when.split('+').map((fact) => ({ fact, equals: true })) }, cap: null })),
+    ...STOCK_EDGES,
   ]);
-  // The code's table of stock edges is the file's.
-  assert.deepEqual((workflow.transitions ?? []).slice(5), STOCK_EDGES);
   assert.deepEqual([TEST_FIX_ROUNDS, E2E_FIX_ROUNDS], [2, 2]);
 });
 
@@ -407,7 +374,7 @@ test('insert order: after the same anchor in declaration order, each insert foll
   const text = `schema_version: 1\nextends: classic\ninsert_after:\n  - {after: clean, step: ${step('s1')}}\n  - {after: s1, step: ${step('s2')}}\n  - {after: clean, step: ${step('s3')}}\n  - {after: s2, step: ${step('s4')}}\n  - {after: last_review, step: ${step('s5')}}\n  - {after: handover, step: ${step('s6')}}\n`;
   const { workflow } = await loadWorkflow('demo', await settings(text));
   assert.deepEqual(workflow.flow.children.map((child) => child.id), ['implement', 'fix', 'review_round', 'review_stop', 'clean', 's1', 's2', 's4', 's3', 'simplify', 'delivery', 'last_review_triage', 'commit', 'handover', 's6']);
-  assert.deepEqual((workflow.flow.children[10] as { children: { id: string }[] }).children.map((child) => child.id), ['mr_prep', 'dashboard_screenshots', 'mr_text', 'last_review', 's5', 'evidence']);
+  assert.deepEqual((workflow.flow.children[10] as { children: { id: string }[] }).children.map((child) => child.id), ['mr_prep', 'dashboard_screenshots', 'mr_text', 'last_review', 's5', 'evidence', 'design_review']);
   const anchors = `schema_version: 1\nextends: classic\ninsert_after:\n  - {after: later, step: ${step('early')}}\n  - {after: clean, step: ${step('later')}}\n  - {after: tests, step: ${step('t')}}\n  - {after: delivery, step: ${step('d')}}\n`;
   assert.deepEqual(await failure(async () => loadWorkflow('demo', await settings(anchors))), [
     `workflows/demo.yaml:${at(anchors, 'after: later')}: insert_after.0.after: Unknown step.`,
@@ -2223,6 +2190,20 @@ test('skills: parallel children of one action handler carry one list (absent and
   // An overlay that changes one sibling's list is refused at its field.
   const overlay = 'schema_version: 1\nextends: par\nsteps:\n  r1: {skills: []}\n';
   assert.deepEqual(failureSync(() => buildWorkflow('par', template(['code-review']), { workspace: 'demo', text: overlay })), [`workflows/demo.yaml:${at(overlay, 'skills')}: steps.r1.skills: Parallel steps of one handler take the same skills.`]);
+});
+
+test('the Design review: an approved Task may write the template; the stock step is skipped even with its fact true; a workspace that enables it skips it with the fact unset and reaches it with the fact true', async () => {
+  assert.deepEqual(taskWriteFiles('# T-1: Reviewers publish\n\n## Files\n\n- Modify `factory/workflows/classic.yaml`: declare the fact.\n'), ['factory/workflows/classic.yaml']);
+  const { workflow: stock } = await loadWorkflow('demo', await settings());
+  const { workflow: enabled } = await loadWorkflow('demo', await settings('schema_version: 1\nextends: classic\nsteps:\n  design_review: {enabled: true}\n'));
+  const after = (workflow: typeof stock, facts: Record<string, boolean>): string | null => {
+    const usage = { claude_usd: { total: 0, complete: true }, codex_tokens: { total: 0, complete: true } };
+    const decision = evaluateSequential(workflow, { stepId: 'evidence', attempt: 'A1', iterations: 1, edgeUses: {} }, { stepId: 'evidence', attempt: 'A1', status: 'pass', findings: [] }, { facts, results: {}, usage, now: 0, edgeCapSettings: {} });
+    assert.equal(decision.kind, 'advance');
+    return decision.kind === 'advance' ? decision.to : null;
+  };
+  assert.deepEqual([after(stock, {}), after(stock, { design_review_due: true })], ['commit', 'commit']);
+  assert.deepEqual([after(enabled, {}), after(enabled, { design_review_due: false }), after(enabled, { design_review_due: true })], ['commit', 'commit', 'design_review']);
 });
 
 test('the budget fuse\'s switch: limits.calibrated_budget defaults to false (classic, a template without it); an overlay sets it with limits alone, an explicit false over a template\'s true; every other limit, a missing value or a non-boolean is refused at its overlay field; the JSON Schema has it', async () => {

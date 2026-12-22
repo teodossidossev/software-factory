@@ -335,7 +335,7 @@ interface LastReviewView {
 
 // The step of a unified result: src/review-results.ts RESULT_STEPS (dashboard_screenshots: the
 // dashboard capture's screenshots of a dashboard change; visual: the paired screenshots).
-type ReviewResultStep = 'claude_review' | 'codex_gate' | 'last_review' | 'simplify' | 'task_check' | 'tests' | 'merge_check' | 'e2e' | 'implementer' | 'dashboard_screenshots' | 'visual';
+type ReviewResultStep = 'claude_review' | 'codex_gate' | 'last_review' | 'design_review' | 'simplify' | 'task_check' | 'tests' | 'merge_check' | 'e2e' | 'implementer' | 'dashboard_screenshots' | 'visual';
 
 // The paired screenshots of a visual result (src/visual-result.ts VisualFacts): the target commit and
 // the change's tree compared (null: not resolved), the capture profile's digest and each case (null:

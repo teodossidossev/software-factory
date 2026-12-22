@@ -18,6 +18,9 @@ facts:
   # The current delivery's last review passed, its result bound, and the frozen workflow binds the
   # last_review_comments decision (src/execution/workflow-dispatch-steps.ts's #facts).
   - last_review_triage_due
+  # The Task claims a design principle a fresh reviewer must judge. Declared for the disabled Design
+  # review step; its derivation for a live job comes later, so no run sets it.
+  - design_review_due
   # The user's commands and what they answer (src/execution/workflow-dispatch-adapters.ts's
   # commandFacts derives them under the runner lock): the command, the original stop, and the
   # Implementer step whose bound attempt owns the change.
@@ -138,6 +141,13 @@ bindings:
     evidence:
       executor: builtin
       handler: evidence
+    design_review:
+      executor: claude
+      handler: design_review
+      settings:
+        model: SF_REVIEW_MODEL
+        effort: SF_REVIEW_EFFORT
+        max_turns: SF_REVIEW_MAX_TURNS
     last_review_triage:
       executor: builtin
       handler: last_review_triage
@@ -486,6 +496,18 @@ flow:
           executor: builtin
           action: evidence
           floor: evidence
+        - id: design_review
+          executor: claude
+          action: design_review
+          model: null
+          effort: null
+          timeout_ms: 600000
+          when:
+            fact: design_review_due
+            equals: true
+          session: fresh
+          optional: true
+          enabled: false
     # The last review's comments chosen for a Fix, or dismissed, before the commit: only where the
     # frozen workflow binds the last_review_comments decision (inactive in this template).
     - id: last_review_triage

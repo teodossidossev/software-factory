@@ -31,25 +31,26 @@ import { type Job, now } from '../jobs.js';
 import type { LedgerEntry } from '../ledger.js';
 import { recordSettle } from '../user-actions.js';
 import { positionOf } from '../workflow-checkpoint.js';
-import { budgetIn, budgetOf } from '../workflow-checkpoint-budget.js';
+import { budgetIn, budgetOf, BudgetRefusal } from '../workflow-checkpoint-budget.js';
 import type { ContinuationAction, ContinuationRecord, WorkflowCheckpointV1 } from '../workflow-checkpoint-schema.js';
 import type { SettleItem } from '../workflow-decision-policy.js';
 import { type DecisionRequestEntry, headConflict, pendingRequests, type ResolutionInput, settleItems, type WorkflowDecisionRequestV1, type WorkflowDecisionResolution } from '../workflow-decision-records.js';
 import { evaluateCommand, type WorkflowDecision } from '../workflow-evaluator.js';
-import { canonicalSha256 } from '../workflow-snapshot.js';
+import { canonicalSha256, type VerifiedSnapshot } from '../workflow-snapshot.js';
 import type { EffectiveWorkflow } from '../workflow.js';
 import { checkContinuation, unapplied } from './workflow-confirmation.js';
 import { journaledJobWrite, journaledLedger, journalOf, savedEffect, withJournal } from './continuation-journal.js';
-import { settleJournal } from './continuation-effects.js';
+import { atOriginalStop, settleJournal } from './continuation-effects.js';
 import type { ReplayAdapters } from './workflow-dispatch-pickup.js';
 import { contextOf, pinClassic, validateRecovery, type WorkflowPorts } from './workflow-dispatch-recovery.js';
 import type { ReplayContinuation } from './workflow-dispatch-adapters.js';
-import type { CommandRoute } from './workflow-dispatch.js';
+import { type CommandRoute, workflowStop } from './workflow-dispatch.js';
 import type { CommandKind } from '../workflow-graph.js';
 import { continueTriage, settleTriageAnswer, TRIAGE_HANDLERS, type TriageSettlement } from './workflow-last-review-triage.js';
-import { refuseWorkPastBudget } from './workflow-budget.js';
+import { budgetStopNow, refuseWorkPastBudget } from './workflow-budget.js';
+import { settleActive } from './workflow-sessions.js';
 import { workflowRetryRequest } from './e2e-baseline.js';
-import { carryingDecisions, CLASSIC_ROUTES, causeCode, DECISION_REQUESTED, type DecisionContinuations, decisionMessage, recheck, type Resolved } from './workflow-decisions.js';
+import { carryingDecisions, CLASSIC_ROUTES, causeCode, DECISION_REQUESTED, type DecisionContinuations, decisionMessage, decisionRequestFor, recheck, type Resolved } from './workflow-decisions.js';
 
 const refused = (message: string): FactoryError => new FactoryError('invalid_state', message);
 const handlerOf = (request: WorkflowDecisionRequestV1, action: string): string | undefined => request.offers.find((offer) => offer.action === action)?.handler;
@@ -380,20 +381,44 @@ export function arbiterRoute(command: (job: Job, request: { kind: 'accept' | 'si
   };
 }
 
-// Whether a consumed continuation of handler, its job still held at the stop request answers, is
-// refused by the frozen budget (its budget stop then published at the stop); a Stop never is.
-async function refusedPastBudget(ports: WorkflowPorts, job: Job, request: WorkflowDecisionRequestV1, handler: string | undefined): Promise<boolean> {
-  const held = job.state === 'needs_human' && (job.error?.code === request.stop_code || job.error?.code === DECISION_REQUESTED);
-  if (!held || handler === undefined || handler === 'stop') {
+// Whether a consumed continuation of handler, its job still held at the stop it answers (held:
+// atOriginalStop, a follow-up's restored stop included), is refused by the frozen budget (its budget
+// stop then published at the stop); a Stop never is. One whose own decision is still staged under key
+// (a going on cut after its restore) keeps it: the stop is published over it in place (refusedStaged).
+async function refusedPastBudget(ports: WorkflowPorts, job: Job, held: (job: Job) => boolean, handler: string | undefined, key: string): Promise<boolean> {
+  if (!held(job) || handler === undefined || handler === 'stop') {
     return false;
   }
-  const { snapshot, checkpoint } = await validateRecovery(ports, job);
+  const { snapshot, store, checkpoint } = await validateRecovery(ports, job);
+  if (checkpoint !== undefined && checkpoint.superseded === undefined && checkpoint.decisions.pending?.id === key) {
+    return refusedStaged(ports, job, snapshot, store);
+  }
   return refuseWorkPastBudget(ports, job, snapshot, checkpoint, handler).then(() => false, (error: unknown) => {
     if (error instanceof FactoryError && error.code === 'invalid_state') {
       return true;
     }
     throw error;
   });
+}
+
+// The frozen budget's stop (budgetStopNow, after the active attempts' settled sessions are charged:
+// settleActive) at a held job whose consumed continuation's decision is staged: published on job.json
+// as publishBudgetStop's held write leaves it (the Stop-only cap_reached request when bound, else the
+// native stop), with no budget decision staged over the continuation's (checkpoint_conflict), so its
+// decision and journal stay for the rerun, unfinished. True when the budget stops dispatch.
+async function refusedStaged(ports: WorkflowPorts, job: Job, snapshot: VerifiedSnapshot, store: Store): Promise<boolean> {
+  await settleActive(ports.store.jobs, job, store, snapshot.payload.workflow);
+  const checkpoint = (await store.load())!;
+  const reason = await budgetStopNow(ports.store.jobs, job, snapshot, checkpoint);
+  if (reason === undefined) {
+    return false;
+  }
+  const decision = { source: positionOf(checkpoint), findings: [], iterationDelta: 0 as const, kind: 'needs_human' as const, at: checkpoint.position.stepId, reason };
+  const stop = workflowStop(reason, decision.at);
+  const refusal = new BudgetRefusal(reason);
+  const error = stop.kind === 'stop' ? (await decisionRequestFor(ports, job, decision, stop.error)) ?? stop.error : { code: refusal.code, message: refusal.message };
+  await ports.store.jobs.write({ ...((await ports.store.jobs.read(job.workspace, job.ticket)) ?? job), error });
+  return true;
 }
 
 // The pickup's resumption of the consumed decisions whose journaled continuation a cut left, nothing
@@ -416,6 +441,8 @@ export async function resumeDecisions(ports: WorkflowPorts, continuations: Decis
       continue;
     }
     const read = async (): Promise<Job> => (await ports.store.jobs.read(job.workspace, job.ticket)) ?? job;
+    // Still at the stop it answers (the hold, or a follow-up's restored stop): atOriginalStop.
+    const atStop = (current: Job): boolean => atOriginalStop(current, checkpoint, record, key);
     const carry = (): Promise<Resolved> => ports.locks.locked(async () => {
       const current = await read();
       return continueWith(ports, continuations, current, (await validateRecovery(ports, current)).store, entry.request, resolution, { request_id: entry.request.id, resolution_id: resolution.id, state: current.state });
@@ -423,7 +450,7 @@ export async function resumeDecisions(ports: WorkflowPorts, continuations: Decis
     try {
       // A continuation that dispatches work, its job still at the stop it answers, past the frozen budget:
       // not carried out; the budget stop published there instead (refuseWorkPastBudget), and it is left.
-      if (await ports.locks.locked(async () => refusedPastBudget(ports, await read(), entry.request, handlerOf(entry.request, resolution.action)))) {
+      if (await ports.locks.locked(async () => refusedPastBudget(ports, await read(), atStop, handlerOf(entry.request, resolution.action), key))) {
         continue;
       }
       // A native command's route (Accept, Skip, Simplify, Retry); any other (a settlement or a rerun going on classic, a stop) is carried on here.
@@ -432,7 +459,7 @@ export async function resumeDecisions(ports: WorkflowPorts, continuations: Decis
         continue;
       }
       const current = await read();
-      const held = current.state === 'needs_human' && (current.error?.code === entry.request.stop_code || current.error?.code === DECISION_REQUESTED);
+      const held = atStop(current);
       // The arbiter's answer, and a Retry of an opted-in e2e step's e2e_unavailable request (workflowRetryRequest), through the workflow's own edge; any other pinned.
       const workflowRoute = resolution.actor === 'arbiter' || (handlerOf(entry.request, resolution.action) === 'retry' && (await workflowRetryRequest(ports, current, entry.request)));
       const route = workflowRoute ? arbiterRoute : replayClassic;

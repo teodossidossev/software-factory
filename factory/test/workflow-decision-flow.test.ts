@@ -51,11 +51,11 @@ import type { Workspace } from '../src/registry.js';
 import { canonicalResultPath, commandClassic, readCommandAttempt, recordDeliveryResult, writeResultAt } from '../src/review-result-store.js';
 import { attemptId, commandResult, deliveryResult, lastReviewResult, metricsOf, simplifyResult, verdictResult } from '../src/review-results.js';
 import { enqueue, heldSay, lockPath, sayDelivered, sayMarker, sayScope, takeRequest } from '../src/runner.js';
-import { continuationScope } from '../src/execution/workflow-dispatch.js';
+import { continuationScope, workflowStop } from '../src/execution/workflow-dispatch.js';
 import { pickUpContinuations, unreconciled } from '../src/execution/workflow-dispatch-adapters.js';
 import type { BoundResultRef, WorkflowCheckpointV1 } from '../src/workflow-checkpoint-schema.js';
 import { positionOf, WorkflowCheckpointStore } from '../src/workflow-checkpoint.js';
-import { admittedOrStopped, publishRefusedRound, refuseOverBudget, settleDetached, settledBeforeStop, settleParkedRound, stepUsage } from '../src/execution/workflow-budget.js';
+import { admittedOrStopped, budgetStopNow, publishRefusedRound, refuseOverBudget, settleDetached, settledBeforeStop, settleParkedRound, stepUsage } from '../src/execution/workflow-budget.js';
 import { admitStockLaunch, admittedLaunch, launchOrStop } from '../src/execution/workflow-stock-launch.js';
 import { continueCommandChecks } from '../src/execution/workflow-command-adapters.js';
 import { roundReviewers } from '../src/execution/workflow-dispatch-hooks.js';
@@ -3936,6 +3936,35 @@ test('corrections: after an applied dispute, the user\'s correction is history a
   assert.deepEqual(await listDecisions(current.ports, (await current.core.jobs.read('app', 'T-1'))!), []);
 });
 
+test('Pickup finishes a follow-up after the runner dies restoring its stop: the follow-up\'s rerun (bound, at escalated, the review edge declared) cut right after its restore_stop write leaves the job at decision_follow_up with the saved native stop and its rerun pending; the pickup takes the review edge once, publishes under the continuation key and finalizes the journal and request once; a second pickup changes nothing', async () => {
+  const made = await correctable({ code: 'escalated', message: 'The reviewers disagree.' }, ROUTED);
+  const { current, store } = made;
+  await made.answer();
+  const [followUp] = await made.followUps();
+  assert.ok(followUp !== undefined);
+  assert.equal((await jobNow(current)).error?.code, DECISION_REQUESTED);
+  killedAfter(current, { request: followUp.request.id, head: null, action: 'rerun', payload: null, reason: 'Go.', actor: 'user' }, 'write:needs_human');
+  const cut = await jobNow(current);
+  const before = (await store.load())!;
+  const key = `decision:${before.decision_requests![followUp.request.id]!.consumed}`;
+  assert.deepEqual([cut.state, cut.error?.code, cut.continuation_write], ['needs_human', 'decision_follow_up', { continuation: key, effect: 'job_write:restore_stop' }]);
+  assert.deepEqual(before.continuations![key]!.original_stop, { code: 'escalated', message: 'The reviewers disagree.' });
+  assert.deepEqual([before.decisions.pending?.id, before.decisions.applied.includes(key), before.continuations![key]!.continued_at, before.decision_requests![followUp.request.id]!.continued], [key, false, null, false]);
+  // The pickup, twice, nothing answered again.
+  const side = pickupSide(current, counted());
+  await asRunner(current.dir, () => side.recover());
+  const after = (await store.load())!;
+  const record = after.continuations![key]!;
+  // ROUTED's review edge taken once: its decision applied under the key, once, the cursor at the Fix.
+  assert.deepEqual([after.position.stepId, after.decisions.last?.id, (after.decisions.last?.decision as { rule?: unknown } | undefined)?.rule, after.decisions.applied.filter((id) => id === key).length],
+    ['fix', key, { kind: 'edge', edgeId: 'reviewed', edgeIndex: 0 }, 1]);
+  assert.equal((await jobNow(current)).workflow_decision, key);
+  assert.deepEqual([after.decision_requests![followUp.request.id]!.continued, typeof record.continued_at, record.intent!.effects.filter((effect) => !effect.done)], [true, 'string', []]);
+  const [bytes, logs] = [await checkpointBytes(current), await logsOf(current)];
+  await asRunner(current.dir, () => side.recover());
+  assert.deepEqual([await checkpointBytes(current), await logsOf(current)], [bytes, logs], 'a second pickup changes nothing');
+});
+
 test('a correction committed before its follow-up was offered (a runner that ended between them) is offered on an exact retry, once: one request, one event, the hold published; a retry once a follow-up of it is staged, or of an earlier correction, is a receipt: nothing staged, the job\'s stop and error as they are', async () => {
   const settlePayload = [{ id: 'R1', choice: 'must_fix' }, { id: 'R2', choice: 'must_fix' }];
   const world = async () => {
@@ -4286,6 +4315,230 @@ test('a correction at a protected stop is offered no follow-up: a failed hook\'s
     assert.deepEqual(Object.values(checkpoint.decision_requests!).filter((each) => each.request.cause.kind === 'follow_up'), [], error.code);
     assert.deepEqual((await readWorkflowConfirmation(current.core.jobs, job))?.manual_follow_up, [corrected.result.resolution_id], error.code);
   }
+});
+
+// A propose-mode job under a 1 USD Claude cap and a 1000-token Codex cap with cap_reached unbound (the
+// dispute's rerun binding alone), its Implementer's attempt completed at its stop (extra's command edges
+// route from it) and measured at nothing (both totals complete: budget room), its dispute's rerun
+// applied (consumed and carried out), then the job at the stop given; the user's correction of the
+// dispute (both findings must-fix), given through resolveDecision.
+async function correctable(stop: { code: string; message: string }, extra: Record<string, unknown> = {}) {
+  const current = await proposing([dispute(RERUN)], undefined, { disputes: PROPOSE.disputes }, { limits: { iterations: null, cost_usd: 1, codex_tokens: 1000 }, ...extra });
+  const [request] = current.requests;
+  const store = await checkpointStore(current.ports, current.job);
+  const applied = await asRunner(current.dir, async () => {
+    await store.completeAttempt({ stepId: 'implement', attempt: (await store.load())!.position.attempt!, status: 'needs_human', findings: [] }, {});
+    await store.amend((next) => (Object.assign(next.usage, { claude_usd: { total: 0, complete: true }, codex_tokens: { total: 0, complete: true } }), true));
+    const { resolution } = await store.resolveDecisionRequest({ requestId: request!.id, priorHead: null, action: 'rerun', payload: null, actor: 'user', at: STARTED, reason: 'Rerun.' });
+    await store.consumeDecisionResolution(request!.id, resolution.id);
+    await store.markDecisionContinued(request!.id);
+    return resolution;
+  });
+  await current.core.jobs.write({ ...(await jobNow(current)), error: stop });
+  const settle = { request: request!.id, head: applied.id, action: 'settle_findings', payload: MUST_FIX_BOTH, reason: 'Both are real.', actor: 'user' };
+  const answer = async (given: Parameters<typeof resolveDecision>[3] = settle, going: Parameters<typeof resolveDecision>[1] = counted()) =>
+    asRunner(current.dir, () => current.core.locked(async () => resolveDecision(current.ports, going, await jobNow(current), given)));
+  // The run's totals as the checkpoint holds them (each provider's given, the other left as it is).
+  const usage = (totals: Partial<Record<'claude_usd' | 'codex_tokens', { total: number; complete: boolean }>>) =>
+    asRunner(current.dir, () => store.amend((next) => (Object.assign(next.usage, totals), true)));
+  const followUps = async () => Object.values((await store.load())!.decision_requests!).filter((each) => each.request.cause.kind === 'follow_up');
+  return { current, store, request: request!, settle, answer, usage, followUps };
+}
+
+// The native budget stop the job's frozen budget publishes now (budgetStopNow, workflowStop), as job.json carries it.
+async function nativeStop(made: Awaited<ReturnType<typeof correctable>>): Promise<{ code: string; message: string }> {
+  const reason = await budgetStopNow(made.current.core.jobs, await jobNow(made.current), (await made.store.snapshot())!, await made.store.load());
+  assert.ok(reason !== undefined, 'the budget stops dispatch');
+  const stop = workflowStop(reason, 'implement');
+  assert.ok(stop.kind === 'stop');
+  return stop.error;
+}
+
+// The correction made, the job as it was before it, the request events unchanged and no follow-up
+// staged: the correction shows as a manual follow-up in the detail view and in sf decision list.
+async function correctedManually(made: Awaited<ReturnType<typeof correctable>>, label: string): Promise<void> {
+  const before = await jobNow(made.current);
+  const events = await requestEvents(made.current);
+  const corrected = await made.answer();
+  const correction = corrected.result.resolution_id;
+  const after = await jobNow(made.current);
+  assert.deepEqual([after.state, after.error], [before.state, before.error], label);
+  assert.deepEqual([await made.followUps(), await requestEvents(made.current)], [[], events], label);
+  assert.deepEqual((await runnerOf(made.current).decisionConfirmation('app', 'T-1'))?.manual_follow_up, [correction], label);
+  assert.deepEqual(await listedLines(made.current), [`Manual follow-up required: correction ${correction}`], label);
+}
+
+test('A correction keeps a native budget stop: at a reached cost cap (Claude\'s dollars, Codex\'s tokens) and at incomplete usage (settled complete since too), cap_reached unbound, the state, stop code and message stay, nothing is staged, no request event is appended, and the correction shows as a manual follow-up', async () => {
+  const cases = [
+    { name: 'Claude cost cap', at: { claude_usd: { total: 1.25, complete: true } }, code: 'workflow_cost_cap' },
+    { name: 'Codex token cap', at: { codex_tokens: { total: 1500, complete: true } }, code: 'workflow_cost_cap' },
+    { name: 'incomplete usage', at: { claude_usd: { total: 0.5, complete: false } }, code: 'workflow_usage_incomplete' },
+    // The stop published while the usage was incomplete, its session settled since under the cap: the native stop alone withholds the offer.
+    { name: 'incomplete usage settled since', at: { claude_usd: { total: 0.5, complete: false } }, code: 'workflow_usage_incomplete', since: { claude_usd: { total: 0.5, complete: true } } },
+  ];
+  for (const each of cases) {
+    const made = await correctable({ code: 'escalated', message: 'The reviewers disagree.' });
+    await made.usage(each.at);
+    const stop = await nativeStop(made);
+    assert.equal(stop.code, each.code, each.name);
+    await made.current.core.jobs.write({ ...(await jobNow(made.current)), error: stop });
+    await (each.since === undefined ? undefined : made.usage(each.since));
+    await correctedManually(made, each.name);
+  }
+});
+
+test('A spent budget leaves a correction manual at an ordinary stop: at escalated with the cost cap reached, the stop and message stay and nothing is staged; a follow-up offered with budget room and retired by a later correction once the cap is reached puts the job back at the stop it saved', async () => {
+  const made = await correctable({ code: 'escalated', message: 'The reviewers disagree.' });
+  await made.usage({ claude_usd: { total: 1.25, complete: true } });
+  await correctedManually(made, 'escalated');
+  // Offered while there is budget room, then retired by a correction once the cap is reached.
+  const retired = await correctable({ code: 'escalated', message: 'The reviewers disagree.' });
+  await retired.answer();
+  const [offered] = await retired.followUps();
+  assert.deepEqual([offered?.request.stop_code, (await jobNow(retired.current)).error?.code], ['escalated', DECISION_REQUESTED]);
+  await retired.usage({ claude_usd: { total: 1.25, complete: true } });
+  const later = await retired.answer({ ...retired.settle, reason: 'Second thoughts.' });
+  assert.deepEqual((await jobNow(retired.current)).error, { code: 'escalated', message: 'The reviewers disagree.' });
+  assert.deepEqual((await retired.followUps()).map((each) => each.request.id), [offered!.request.id]);
+  assert.deepEqual((await runnerOf(retired.current).decisionConfirmation('app', 'T-1'))?.manual_follow_up, [later.result.resolution_id]);
+  assert.deepEqual(await listedLines(retired.current), [`Manual follow-up required: correction ${later.result.resolution_id}`]);
+});
+
+test('A correction that retires the latest of several follow-ups of a dispute goes by that follow-up\'s saved stop: the first follow-up retired by a second correction, whose follow-up the job went on with (the review edge, published), then a third correction offered its follow-up at a later stop; a fourth correction is offered its own at that later stop, and with the budget spent puts the job back there', async () => {
+  const later = { code: 'review_rounds_spent', message: 'The review rounds are spent.' };
+  for (const spent of [false, true]) {
+    const made = await correctable({ code: 'escalated', message: 'The reviewers disagree.' }, ROUTED);
+    const { current, store } = made;
+    const label = spent ? 'budget spent' : 'budget room';
+    const correct = (reason: string) => made.answer({ ...made.settle, reason });
+    const offeredFor = async (correction: string) => (await made.followUps()).find((each) => each.request.cause.kind === 'follow_up' && each.request.cause.correction === correction);
+    const first = await offeredFor((await correct('Both are real.')).result.resolution_id);
+    const second = await offeredFor((await correct('Second thoughts.')).result.resolution_id);
+    assert.deepEqual([first?.request.stop_code, second?.request.stop_code], ['escalated', 'escalated'], label);
+    // The second follow-up answered: its rerun goes on by the review edge and is published (the runner's own publication).
+    const side = pickupSide(current, counted());
+    await asRunner(current.dir, async () => side.resolveDecision(await jobNow(current), { request: second!.request.id, head: null, action: 'rerun', payload: null, reason: 'Go.', actor: 'user' }));
+    assert.equal((await store.load())!.decision_requests![second!.request.id]!.continued, true, label);
+    // The job at a later stop, the third correction offered its follow-up there.
+    await current.core.jobs.write({ ...(await jobNow(current)), error: later });
+    const third = await offeredFor((await correct('Third thoughts.')).result.resolution_id);
+    assert.deepEqual([third?.request.stop_code, third?.request.stop_message, (await jobNow(current)).error?.code], [later.code, later.message, DECISION_REQUESTED], label);
+    assert.equal((await store.load())!.decision_requests![first!.request.id]!.consumed, null, `${label}: the first follow-up is retired, unanswered`);
+    await (spent ? made.usage({ claude_usd: { total: 1.25, complete: true } }) : undefined);
+    const fourth = (await correct('Fourth thoughts.')).result.resolution_id;
+    if (spent) {
+      assert.deepEqual((await jobNow(current)).error, later, label);
+      assert.equal(await offeredFor(fourth), undefined, label);
+      assert.deepEqual((await runnerOf(current).decisionConfirmation('app', 'T-1'))?.manual_follow_up, [fourth], label);
+    } else {
+      const offered = await offeredFor(fourth);
+      assert.deepEqual([offered?.request.stop_code, offered?.request.stop_message, (await jobNow(current)).error?.code], [later.code, later.message, DECISION_REQUESTED], label);
+    }
+  }
+});
+
+test('Answering a follow-up at a native budget stop keeps the existing budget refusal: the follow-up offered with budget room, its rerun consumed, applied and cut before its publication; once the cap is reached the runner\'s reconcile publishes the native cost stop (cap_reached unbound) and its finalization leaves the unpublished rerun unfinished; the same answer again is refused as invalid_state with the budget\'s reason and "Abort ends the job.", the stop stays and the rerun stays unfinished through a later pickup and finalization', async () => {
+  const made = await correctable({ code: 'escalated', message: 'The reviewers disagree.' }, ROUTED);
+  await made.answer();
+  const [followUp] = await made.followUps();
+  assert.ok(followUp !== undefined, 'offered with budget room');
+  const rerun = { request: followUp.request.id, head: null, action: 'rerun', payload: null, reason: 'Go.', actor: 'user' };
+  const cut = { goOn: async () => assert.fail('the review edge routes it'), publish: async (): Promise<Job> => {
+    throw new Error('the runner ended');
+  } };
+  await assert.rejects(made.answer(rerun, cut), /the runner ended/);
+  const consumed = (await made.store.load())!.decision_requests![followUp.request.id]!;
+  const key = `decision:${consumed.consumed}`;
+  assert.ok(consumed.consumed !== null);
+  assert.deepEqual([(await made.store.load())!.decisions.applied.includes(key), (await jobNow(made.current)).workflow_decision === key], [true, false], 'applied, not published');
+  const unfinished = async (label: string) => {
+    const after = (await made.store.load())!;
+    assert.deepEqual([after.decision_requests![followUp.request.id]!.continued, after.continuations![key]!.continued_at], [false, null], label);
+  };
+  // The cap reached since: the runner reconciles before the queued answer, which publishes the
+  // workflow's own stop (no Stop-only request is bound), then finalizes before it releases its lock.
+  await made.usage({ claude_usd: { total: 1.25, complete: true } });
+  const stop = await nativeStop(made);
+  const side = pickupSide(made.current, counted());
+  await asRunner(made.current.dir, async () => {
+    await side.reconcile();
+    await side.finalize();
+  });
+  assert.deepEqual([(await jobNow(made.current)).state, (await jobNow(made.current)).error], ['needs_human', stop]);
+  await unfinished('reconciled and finalized');
+  await assert.rejects(made.answer(rerun, counted()), refusedWith('invalid_state', `${stop.message} Abort ends the job.`));
+  assert.deepEqual([(await jobNow(made.current)).state, (await jobNow(made.current)).error], ['needs_human', stop]);
+  await unfinished('refused');
+  await asRunner(made.current.dir, async () => {
+    await side.recover();
+    await side.finalize();
+  });
+  assert.deepEqual((await jobNow(made.current)).error, stop);
+  await unfinished('a later pickup');
+  await assert.rejects(made.answer(rerun, counted()), refusedWith('invalid_state', `${stop.message} Abort ends the job.`));
+});
+
+test('An unpublished follow-up rerun is never finalized: applied and cut before its publication, refused at incomplete usage by the reconcile (the native stop published), then its usage settled complete under the cap; the pickup that carries it on and the runner\'s finalization leave it unfinished', async () => {
+  const made = await correctable({ code: 'escalated', message: 'The reviewers disagree.' }, ROUTED);
+  await made.answer();
+  const [followUp] = await made.followUps();
+  assert.ok(followUp !== undefined);
+  const rerun = { request: followUp.request.id, head: null, action: 'rerun', payload: null, reason: 'Go.', actor: 'user' };
+  await assert.rejects(made.answer(rerun, { goOn: async () => assert.fail('the review edge routes it'), publish: async (): Promise<Job> => {
+    throw new Error('the runner ended');
+  } }), /the runner ended/);
+  const key = `decision:${(await made.store.load())!.decision_requests![followUp.request.id]!.consumed}`;
+  await made.usage({ claude_usd: { total: 0.5, complete: false } });
+  const stop = await nativeStop(made);
+  assert.equal(stop.code, 'workflow_usage_incomplete');
+  const side = pickupSide(made.current, counted());
+  await asRunner(made.current.dir, () => side.reconcile());
+  assert.deepEqual((await jobNow(made.current)).error, stop);
+  await made.usage({ claude_usd: { total: 0.5, complete: true } });
+  await asRunner(made.current.dir, async () => {
+    await side.recover();
+    await side.finalize();
+  });
+  const after = (await made.store.load())!;
+  assert.notEqual((await jobNow(made.current)).workflow_decision, key);
+  assert.deepEqual([after.decision_requests![followUp.request.id]!.continued, after.continuations![key]!.continued_at], [false, null]);
+});
+
+test('A follow-up cut right after its restore_stop write, its rerun still staged, keeps it once the budget is spent: the pickup publishes the native cost stop in place (cap_reached unbound) with no checkpoint conflict and no budget decision staged over the rerun; a second pickup and the runner\'s finalization change nothing and leave the rerun staged and unfinished', async () => {
+  const made = await correctable({ code: 'escalated', message: 'The reviewers disagree.' }, ROUTED);
+  const { current, store } = made;
+  await made.answer();
+  const [followUp] = await made.followUps();
+  assert.ok(followUp !== undefined);
+  killedAfter(current, { request: followUp.request.id, head: null, action: 'rerun', payload: null, reason: 'Go.', actor: 'user' }, 'write:needs_human');
+  const key = `decision:${(await store.load())!.decision_requests![followUp.request.id]!.consumed}`;
+  assert.deepEqual([(await jobNow(current)).error?.code, (await store.load())!.decisions.pending?.id], ['decision_follow_up', key]);
+  await made.usage({ claude_usd: { total: 1.25, complete: true } });
+  const stop = await nativeStop(made);
+  const kept = async (label: string) => {
+    const after = (await store.load())!;
+    assert.deepEqual([(await jobNow(current)).state, (await jobNow(current)).error], ['needs_human', stop], label);
+    assert.deepEqual([after.decisions.pending?.id, after.decisions.applied.filter((id) => id === key || id.startsWith('budget:'))], [key, []], label);
+    assert.deepEqual([after.decision_requests![followUp.request.id]!.continued, after.continuations![key]!.continued_at, after.continuations![key]!.intent !== undefined], [false, null, true], label);
+  };
+  const errors: unknown[][] = [];
+  const logged = console.error;
+  console.error = (...args: unknown[]) => void errors.push(args);
+  try {
+    const side = pickupSide(current, counted());
+    await asRunner(current.dir, () => side.recover());
+    await kept('the first pickup');
+    const [bytes, logs] = [await checkpointBytes(current), await logsOf(current)];
+    await asRunner(current.dir, async () => {
+      await side.recover();
+      await side.finalize();
+    });
+    await kept('a second pickup and the finalization');
+    assert.deepEqual([await checkpointBytes(current), await logsOf(current)], [bytes, logs], 'a second pickup and the finalization change nothing');
+  } finally {
+    console.error = logged;
+  }
+  assert.deepEqual(errors, [], 'no pickup failed (no checkpoint conflict)');
 });
 
 test('a correction at an agent\'s native hold is offered no follow-up: a login hold published from MR preparation keeps its code and message, nothing is staged, the correction shows as a manual follow-up, and Go on still prepares the MR again; so for a native sandbox refusal and a missing pinned skill', async () => {

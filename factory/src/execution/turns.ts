@@ -41,6 +41,7 @@ import { createImplementerSession, LOGIN_EXHAUSTED_CODE, LOGIN_EXHAUSTED_MESSAGE
 import { changeNote, type FixPack, fixSectionBlock, freshFixPrompt, implementCommand, pendingFixBlock, readJobFindings, resumedFixPrompt } from './prompts.js';
 import { exists, type FixOptions, type Live } from './shared.js';
 import { pinClassic, type WorkflowPorts } from './workflow-dispatch-recovery.js';
+import { sessionReleased } from './workflow-pin.js';
 import { requestHold } from './workflow-decisions.js';
 import { guardedChange, refuseAtHookStop } from './workflow-hook-holds.js';
 import { refuseConflictHold } from '../turn-admission.js';
@@ -506,8 +507,8 @@ export class TurnsPart {
     await this.#locks.gitLocked(workspaceName, () => checkBranchFree(workspace.workCheckout, free.worktree, free.branch, ticket));
     // A fresh fix round gives the images the Task file refers to now, read as a Resume reads them:
     // one that cannot be used refuses the Fix (attachment_invalid) before anything is written. Fresh:
-    // the workflow Fix step's session (workflow-dispatch-steps.ts), else fix_session.
-    const fresh = (await this.#settings.steps?.override(job, 'fix'))?.fresh ?? job.fix_session === 'fresh';
+    // the workflow Fix step's session (workflow-dispatch-steps.ts), else fix_session, or a session whose scratch the run's pin released.
+    const fresh = (await this.#settings.steps?.override(job, 'fix'))?.fresh ?? (job.fix_session === 'fresh' || (await sessionReleased(this.#store.jobs, job)));
     const images = fresh ? await resolveTaskImages(workspace.workCheckout, ticket, await readTask(workspace, ticket)) : undefined;
     if (job.state === 'ready_for_human_review') {
       job = await this.#reopen(job, workspace);

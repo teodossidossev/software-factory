@@ -3,7 +3,7 @@
 // runner that replays its checkpoint. The runner's own pickup is WorkflowRecovery.recover
 // (src/execution/workflow-dispatch-recovery.ts).
 import { FactoryError } from '../errors.js';
-import type { Job } from '../jobs.js';
+import { type Job, now } from '../jobs.js';
 import type { LedgerEntry } from '../ledger.js';
 import type { WorkflowCheckpointV1 } from '../workflow-checkpoint-schema.js';
 import { hookStopOf } from '../workflow-hook-checkpoint.js';
@@ -11,13 +11,15 @@ import { readVerifiedSnapshot } from '../workflow-snapshot.js';
 import { jobEngine, phaseOf, runEngine } from './workflow-dispatch.js';
 import { isDeliveryStep, type ReplayContinuation } from './workflow-dispatch-adapters.js';
 import { implementerStep, PICKUP_STATES, RECOVERY_INVALID, stopInvalidRecovery, validateRecovery, type WorkflowPorts } from './workflow-dispatch-recovery.js';
-import { pickUpHeld, restoreDecisionHold } from './workflow-decisions.js';
+import { carryingDecisions, pickUpHeld, restoreDecisionHold } from './workflow-decisions.js';
 import { publishHookStop } from './workflow-hook-holds.js';
 import { pinDelivery } from './workflow-pin.js';
 import type { Admit } from './workflow-batch-admission.js';
 import { conflictPickup, conflictRecorded } from './workflow-commit-conflict.js';
 import { tryLock } from '../pid-lock.js';
 import { lockPath } from '../runner.js';
+import { pendingGuardFix } from './continuation-effects.js';
+import { guardedRetryAt } from './workflow-guarded-retry.js';
 
 // The classic turn of a working job sent again, as Resume sends it: session resume, "Continue where
 // you stopped." on the job's session; fresh, a new session with the turn's prompt (the job's rules
@@ -52,6 +54,82 @@ export interface ReplayAdapters {
   resumePrecommit?: (job: Job) => Promise<unknown>;
 }
 
+// A held job whose checkpoint a cut left pinned without job.json's mirror (outside a command journal,
+// whose replay writes it): the mirror written, its stop kept as it is, so the job's next command is
+// the classic engine's; the job as it is now. A run not pinned, and recovery data that fails its
+// checks (the stop's to report), change nothing. Only under the operation lock.
+export async function repairHeldPin(ports: WorkflowPorts, job: Job): Promise<Job> {
+  if (job.state !== 'needs_human' || job.workflow_superseded !== undefined) {
+    return job;
+  }
+  const superseded = (await validateRecovery(ports, job).catch(() => undefined))?.checkpoint?.superseded;
+  if (superseded === undefined) {
+    return job;
+  }
+  const pinned: Job = { ...job, workflow_superseded: superseded };
+  await ports.store.jobs.write(pinned);
+  return pinned;
+}
+
+// The replay of a consumed decision's native command (resumeDecisions' route) with a guarded stop's
+// Retry (guardedRetryAt) taken as the live dispatch takes it, whoever answered: the classic Retry,
+// outside the journal, which so owns no mirror write: a pin a cut left on the checkpoint alone is
+// mirrored first (repairHeldPin), or the Retry's own checks refuse the run. Any other command goes by
+// its route as it is, its journal replaying its own mirror write.
+export function guardedReplay(ports: WorkflowPorts, route: ReplayAdapters['replayClassic'], classic: ReplayAdapters['replayClassic']): ReplayAdapters['replayClassic'] {
+  return route === undefined || classic === undefined ? route
+    : async (job, key, kind) => (guardedRetryAt(job, { kind }) ? classic(await ports.locks.locked(() => repairHeldPin(ports, job)), key, kind) : route(job, key, kind));
+}
+
+// The replay of a stock command's open continuation (pickUpContinuations') under the authority of the
+// consumed decision that issued it, when one did: an arbiter's Accept, Skip, Simplify or Retry, or an
+// opted-in Retry, runs through the workflow's own command edge, so a cut leaves both journals open.
+// The decision counts as carried out meanwhile (carryingDecisions, as the live dispatch's #carryOut),
+// so its own command is not refused; the command keeps its key, its saved choices and its pin, and
+// the decision's journal is finalized after it (resumeDecisions finds the job past its stop).
+export function carriedReplay(checkpoint: WorkflowCheckpointV1, replay: ReplayContinuation): ReplayContinuation {
+  return async (job, key, request) => {
+    const command = checkpoint.continuations?.[key];
+    const issuer = Object.values(checkpoint.decision_requests ?? {}).map((entry) => {
+      const decision = entry.consumed === null || entry.continued ? undefined : checkpoint.continuations?.[`decision:${entry.consumed}`];
+      return decision?.route === 'classic' && decision.intent !== undefined && decision.action === command?.action && decision.original_stop.code === command.original_stop.code
+        && decision.intent.iteration === command.intent?.iteration ? `decision:${entry.consumed}` : undefined;
+    }).find((id) => id !== undefined);
+    if (issuer === undefined) {
+      return replay(job, key, request);
+    }
+    carryingDecisions.add(issuer);
+    try {
+      return await replay(job, key, request);
+    } finally {
+      carryingDecisions.delete(issuer);
+    }
+  };
+}
+
+// Whether a working job, as sf serve's pickup read it with no runner holding it, is a runner's by now:
+// its journal still owes a Guard Fix's turn (pendingGuardFix: an open journal, for which the pickup
+// starts the job's runner, which sends it), or, its run pinned, the runner started for that journal
+// has sent it since: job.json is no longer as it was read, as the runner writes it before it sends
+// the turn (resumeGuardFix). The launch's proof is read before the job, so a turn sent meanwhile is
+// never missed. A runner that only settles a journal whose launch was proved before this pickup
+// changes nothing of the job: its turn was cut off, and the classic recovery of one goes on. Records
+// that stay unreadable over every probe (logged) leave the job to that recovery too: no runner could
+// send the turn from them, and its stop shows the job needs the user.
+async function runnersGuardFix(ports: WorkflowPorts, job: Job): Promise<boolean> {
+  if (job.state !== 'working' || (ports.settings.engine ?? jobEngine)(job) !== 'workflow') {
+    return false;
+  }
+  if ((await pendingGuardFix(ports, job).catch((error: unknown) => void console.error(error))) !== undefined) {
+    return true;
+  }
+  if (job.workflow_superseded === undefined) {
+    return false;
+  }
+  const current = await ports.store.jobs.read(job.workspace, job.ticket);
+  return current === undefined || current.created_at !== job.created_at || current.state !== job.state || current.iteration !== job.iteration || current.updated_at !== job.updated_at;
+}
+
 // sf serve's pickup of a workflow job at its start or catch-up (StartPart's recover and
 // ensureResumable), before the classic handling: a job a live runner owns is left alone, and so is a
 // classic one; one whose rebase conflict record at Commit is left behind stops at once, in any state
@@ -63,8 +141,13 @@ export interface ReplayAdapters {
 // interrupted MR preparation (mr_serve_restarted) and a cut-off hand-over (its repair, whatever the
 // recovery data says) are pinned first (delivery); a working job whose turn died needs the user
 // (serve_restarted); a job awaiting review gets a runner, which recovers the workflow when it takes
-// the lock, under startRunners false at the catch-up. Only under the operation lock.
+// the lock, under startRunners false at the catch-up. First, a Guard Fix's turn its journal owes is
+// the runner's alone (runnersGuardFix: handled), and a held job's lost pin mirror is written
+// (repairHeldPin). Only under the operation lock.
 export async function servePickup(ports: WorkflowPorts, job: Job, owned: boolean): Promise<Job | undefined> {
+  if (!owned && (await runnersGuardFix(ports, job))) {
+    return undefined;
+  }
   if (owned || runEngine(ports.settings.engine ?? jobEngine, job) !== 'workflow') {
     return job;
   }
@@ -77,7 +160,7 @@ export async function servePickup(ports: WorkflowPorts, job: Job, owned: boolean
     return pinDelivery(ports, job);
   }
   if (job.state === 'needs_human') {
-    return pickUpHeld(ports, job);
+    return pickUpHeld(ports, await repairHeldPin(ports, job));
   }
   if (!PICKUP_STATES.includes(job.state)) {
     return job;
@@ -168,4 +251,28 @@ export async function workflowReplay(ports: WorkflowPorts, job: Job): Promise<bo
   }
   // A turn that did not end, or a turn's decision (the review round) whose publication was cut off.
   return implementerStep(workflow, cursor) || phaseOf(workflow, cursor) === 'awaiting_review';
+}
+
+// The runner's pickup of a run pinned for its Guard Fix whose native command's journal still owes the
+// Fix's turn (pendingGuardFix: the Fix written and working published, its turn never queued), after
+// the journals were reconciled: job.json's mirror of the checkpoint's pin written when a cut lost it,
+// then the classic turn sent once (resend) in a new session, since the pin released the old one's
+// scratch and it never heard of the Fix: its prompt carries the saved Fix. It is keyed with the
+// continuation, whose journal then finalizes on the launch's proof. Whether a turn was owed. Under
+// the operation lock, which it takes; only in the runner.
+export function resumeGuardFix(ports: WorkflowPorts, scope: { workspace: string; ticket: string }, resend: Resend | undefined): Promise<boolean> {
+  return ports.locks.locked(async () => {
+    const job = await ports.store.jobs.read(scope.workspace, scope.ticket);
+    const pending = job === undefined || resend === undefined ? undefined : await pendingGuardFix(ports, job).catch((error: unknown) => void console.error(error));
+    if (pending === undefined) {
+      return false;
+    }
+    const pinned: Job = { ...job!, workflow_superseded: job!.workflow_superseded ?? pending.superseded, session_id: null, updated_at: now() };
+    // Written before the turn is sent, its time new (sf serve's pickup tells by it that this runner has
+    // the turn: runnersGuardFix), only once the resend found no turn running here. The prompt's copy alone shows the Fix
+    // as left out, so the new session's prompt carries its saved text whole (pendingFixBlock).
+    const told: Job = { ...pinned, last_applied_fix: { n: pinned.iteration, visibility: 'omitted' } };
+    await resend!(told, () => ports.store.jobs.write(pinned), 'fresh');
+    return true;
+  });
 }

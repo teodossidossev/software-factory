@@ -56,7 +56,7 @@ import { e2eRetryPin } from './e2e-baseline.js';
 import { builtinStop, runLiveBuiltin } from './workflow-builtin-guards.js';
 import { builtinRefusalStop } from './workflow-guarded-decisions.js';
 import type { WorkflowPorts } from './workflow-dispatch-recovery.js';
-import { checkpointStore, pinClassic } from './workflow-dispatch-recovery.js';
+import { checkpointStore, pinClassic, pinGuardFix } from './workflow-dispatch-recovery.js';
 import { admittedLaunch, launchOrStop } from './workflow-stock-launch.js'; // the budget admission of the command checks and the MR text turn
 import { settledBeforeStop } from './workflow-budget.js';
 import { checkPushOids, readyStep } from './workflow-dispatch-adapters.js';
@@ -575,7 +575,8 @@ export class MrPart {
       return { state: next.state, iteration: next.iteration, branch: next.branch };
     }
     if (clean.kind === 'fix') {
-      const { iteration } = await this.#peers.turns.fix(job, clean.content, { title: 'Guard', fromStop: job.state === 'needs_human' }, { by: 'rule', workspace: { ...clean.workspace, guard: clean.guarded } });
+      // A workflow run's Guard Fix goes the classic way, pinned (delivery) before the Fix is written (pinGuardFix).
+      const { iteration } = await this.#peers.turns.fix(await pinGuardFix(this.#workflowPorts(), job), clean.content, { title: 'Guard', fromStop: job.state === 'needs_human' }, { by: 'rule', workspace: { ...clean.workspace, guard: clean.guarded } });
       return { state: 'working', iteration, branch: job.branch };
     }
     const { workspace, target, afterTextTurn } = clean;

@@ -82,7 +82,10 @@ in the split of SF-472 into SF-472-1 and SF-472-2, that a proved rebase conflict
 workflow run with the stock conflict Say routes resolves on the workflow engine and returns to review
 on success. Pickup in SF-472-1 stops at `workflow_recovery_invalid` when it finds
 `commit-conflict.json` and leaves the worktree and record in place. In this part, a sandbox or
-sign-in hold of that conflict turn offers Restart and Abort without a Retry decision request.
+sign-in hold of that conflict turn offers Restart and Abort without a Retry decision request. A Guard
+Fix that MR preparation's worktree scan starts falls under the delivery exception: the run is pinned
+to classic (delivery) before the Fix is written, so its turn, review and MR preparation go the
+classic way.
 
 **Switch and rollback** (amended 2026-12-12). The user chose to be guided by the end result rather
 than by consistency between the two engines: there is no shadow comparison and no count of

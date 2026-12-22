@@ -19,17 +19,36 @@
 // (finalizeContinuation), ledger (writeLedger), override (writeGateOverride), simplify
 // (writeSimplify), tests (writeTests, by its kind), fixledger (writeFixLedger), fixbody (writeFix),
 // task (the Task file: killed as its fix_added is about to be appended, the Task written), write
-// (job.json, by its state), prompt (a Say's marked prompt record: the cut between prompt and
+// (job.json, by its state), supersede (the checkpoint's pin to classic, by its kind), pin (the first
+// write of job.json carrying the pin's mirror, by its kind), launched (a prompt record keyed with a
+// continuation's launch), prompt (a Say's marked prompt record: the cut between prompt and
 // response), event, state and history as above. attempt, join, ledger, fixledger and fixbody match
 // only inside an open journal (the run's own steps, reviews and Fixes write them too). A sequence
 // (SF_TEST_FAULT=<writer>:<match>,<writer>:<match>) kills at each cut once, in that order: a
 // recovery cut again. SF_TEST_FAULT_SKIP=<n>: the first n matching calls of the first cut pass (a
 // later Say's prompt).
+//
+// SF_TEST_FAULT_MODE=handoff: no fault, an order. In sf serve alone, a runner it starts
+// (Runners.ensure) is waited for until the events file SF_TEST_FAULT names holds a prompt keyed with
+// a continuation's launch: the runner sent its turn before sf serve's pickup goes on with the job it
+// read. The marker file gets a line "handoff" each time.
+// SF_TEST_FAULT_MODE=settling: the other order. A runner about to finalize a continuation holds its
+// lock (the marker file gets "settling") until the events file SF_TEST_FAULT names shows
+// serve_restarted, 10 s at most; sf serve goes on with its pickup only once the runner is there.
+//
+// SF_TEST_FAULT_MODE=probe: sf serve's first checkpoint read once it started a runner fails, and every
+// other process (that runner) starts 3 s late.
+//
+// The default mode's unread:<branch>: the checkpoint's first read after that branch choice was saved
+// fails. SF_TEST_FAULT_REFUSE=clean, beside any mode: the guarded Clean refused once.
 import { appendFileSync, existsSync, promises as fsPromises, readFileSync } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { basename, dirname } from 'node:path';
 import { journalScope } from '../../src/execution/continuation-journal.js';
+import { BUILTIN_CAPABILITIES } from '../../src/execution/workflow-builtin-guards.js';
+import { FactoryError } from '../../src/errors.js';
 import { JobStore } from '../../src/jobs.js';
+import { Runners } from '../../src/runner.js';
 import { TicketHistory } from '../../src/ticket-history.js';
 import { WorkflowCheckpointStore } from '../../src/workflow-checkpoint.js';
 
@@ -158,6 +177,15 @@ function install(each: string): void {
     case 'write':
       patch(jobs, 'write', (args) => args[0]?.state === match);
       break;
+    case 'supersede':
+      patch(store, 'supersede', (args) => args[0] === match);
+      break;
+    case 'pin':
+      patch(jobs, 'write', (args) => args[0]?.workflow_superseded === match);
+      break;
+    case 'launched':
+      patch(jobs, 'appendEvent', (args) => typeof args[2]?.prompt === 'string' && typeof args[2]?.launch === 'string');
+      break;
     case 'event':
       patch(jobs, 'appendEvent', (args) => args[2]?.type === match);
       break;
@@ -173,9 +201,95 @@ function install(each: string): void {
   }
 }
 
-if (!kill && spec !== undefined && mark !== undefined) {
+const handoff = process.env.SF_TEST_FAULT_MODE === 'handoff';
+if (handoff && spec !== undefined && mark !== undefined && process.argv.includes('serve')) {
+  const ensure = Runners.prototype.ensure;
+  Runners.prototype.ensure = async function (this: Runners, ...args: Parameters<Runners['ensure']>) {
+    const started = await ensure.apply(this, args);
+    const sent = (): boolean => existsSync(spec) && readFileSync(spec, 'utf8').split('\n').some((line) => line.includes('"prompt":') && line.includes('"launch":'));
+    for (const deadline = Date.now() + 30_000; started && !sent() && Date.now() < deadline;) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    appendFileSync(mark, started && sent() ? 'handoff\n' : '');
+    return started;
+  };
+}
+
+const settling = process.env.SF_TEST_FAULT_MODE === 'settling';
+if (settling && spec !== undefined && mark !== undefined && process.argv.includes('serve')) {
+  const ensure = Runners.prototype.ensure;
+  Runners.prototype.ensure = async function (this: Runners, ...args: Parameters<Runners['ensure']>) {
+    const started = await ensure.apply(this, args);
+    for (const deadline = Date.now() + 30_000; started && !existsSync(mark) && Date.now() < deadline;) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    return started;
+  };
+} else if (settling && spec !== undefined && mark !== undefined) {
+  const finalizeContinuation = WorkflowCheckpointStore.prototype.finalizeContinuation;
+  WorkflowCheckpointStore.prototype.finalizeContinuation = async function (this: WorkflowCheckpointStore, ...args: Parameters<WorkflowCheckpointStore['finalizeContinuation']>) {
+    appendFileSync(mark, 'settling\n');
+    for (const deadline = Date.now() + 10_000; !readFileSync(spec, 'utf8').includes('serve_restarted') && Date.now() < deadline;) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    return finalizeContinuation.apply(this, args);
+  };
+}
+
+const probe = process.env.SF_TEST_FAULT_MODE === 'probe';
+if (probe && mark !== undefined && process.argv.includes('serve')) {
+  let started = false;
+  const ensure = Runners.prototype.ensure;
+  Runners.prototype.ensure = async function (this: Runners, ...args: Parameters<Runners['ensure']>) {
+    const fresh = await ensure.apply(this, args);
+    started ||= fresh;
+    return fresh;
+  };
+  const load = WorkflowCheckpointStore.prototype.load;
+  WorkflowCheckpointStore.prototype.load = async function (this: WorkflowCheckpointStore) {
+    if (started && fires(true)) {
+      throw new FactoryError('checkpoint_unreadable', 'injected fault');
+    }
+    return load.apply(this);
+  };
+} else if (probe) {
+  await new Promise((resolve) => setTimeout(resolve, 3_000));
+}
+
+// SF_TEST_FAULT_REFUSE=clean: the guarded Clean refused once across the test's processes, for a
+// capability it lacks (runGuardedBuiltin's own check of what the handler needs).
+if (process.env.SF_TEST_FAULT_REFUSE === 'clean' && mark !== undefined) {
+  Object.defineProperty(BUILTIN_CAPABILITIES.clean, 'every', { value: () => {
+    if (existsSync(`${mark}.refused`)) {
+      return true;
+    }
+    appendFileSync(`${mark}.refused`, `${process.pid}\n`);
+    return false;
+  } });
+}
+
+if (!kill && !handoff && !settling && !probe && spec !== undefined && mark !== undefined) {
   const [writer, match] = spec.split(':');
-  if (writer === 'event') {
+  if (writer === 'unread') {
+    // The checkpoint's first read after a continuation's prepare branch (the guard's scan) was saved.
+    let scanned = false;
+    const markContinuationEffect = WorkflowCheckpointStore.prototype.markContinuationEffect;
+    WorkflowCheckpointStore.prototype.markContinuationEffect = async function (this: WorkflowCheckpointStore, ...args: Parameters<WorkflowCheckpointStore['markContinuationEffect']>) {
+      const marked = await markContinuationEffect.apply(this, args);
+      scanned ||= args[1] === 'branch' && args[2] === match;
+      return marked;
+    };
+    const load = WorkflowCheckpointStore.prototype.load;
+    WorkflowCheckpointStore.prototype.load = async function (this: WorkflowCheckpointStore) {
+      if (scanned) {
+        scanned = false;
+        if (fires(true)) {
+          throw new FactoryError('checkpoint_unreadable', 'injected fault');
+        }
+      }
+      return load.apply(this);
+    };
+  } else if (writer === 'event') {
     const appendEvent = JobStore.prototype.appendEvent;
     JobStore.prototype.appendEvent = async function (this: JobStore, ...args: Parameters<JobStore['appendEvent']>) {
       fault((args[2] as { type?: unknown }).type === match);

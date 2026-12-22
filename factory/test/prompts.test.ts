@@ -118,6 +118,24 @@ test('the findings block in the prompts that open a session (SF-318-2): after th
   assert.deepEqual(sessionBlocks('', ''), []);
 });
 
+test('the first prompt of a restart whose base moved: the paragraph of the kept files, then a sentence for each group that has files, each list cut at 50; the opening alone before them when nothing was written', () => {
+  const start = '/implement .software-factory/PROJ-1.md\n\nThis job restarts an earlier job of PROJ-1.';
+  const written = ' The files that job had changed or added were copied into this worktree before this turn, uncommitted: a.ts, b.ts, c.ts. They may predate the current Task file: keep what fits it, change or remove the rest.';
+  const merged = ' The base changed these files too, and both changes were merged: b.ts. Check that they fit together.';
+  const conflicted = " The base and the earlier job changed the same lines of these files: c.ts. Resolve Git's conflict markers in them first: keep the base's change and fit the earlier job's change to it.";
+  const notCarried = ' These files of the earlier job were not carried over, because the base changed or removed them: d.bin, e.ts. Make the change again where the Task still asks for it.';
+  const groups = { merged: ['b.ts'], conflicted: ['c.ts'], notCarried: ['d.bin', 'e.ts'] };
+  const none: typeof groups = { merged: [], conflicted: [], notCarried: [] };
+  const prompt = (kept: string[], of = none): string => firstPrompt('PROJ-1', kept, '', ['implement'], '', of);
+  assert.equal(prompt(['a.ts', 'b.ts', 'c.ts'], groups), `${start}${written}${merged}${conflicted}${notCarried}`);
+  assert.equal(prompt(['a.ts', 'b.ts', 'c.ts']), `${start}${written}`);
+  assert.equal(prompt([], { ...none, notCarried: groups.notCarried }), `${start}${notCarried}`);
+  assert.equal(prompt([]), '/implement .software-factory/PROJ-1.md');
+  const many = Array.from({ length: 52 }, (_, index) => `f${index}.ts`);
+  const cut = `: ${many.slice(0, 50).join(', ')}, and 2 more. `;
+  assert.equal(prompt(many, { merged: many, conflicted: many, notCarried: many }).split(cut).length, 5);
+});
+
 test('the block of a Fix the Task shows cut or not at all: its exact saved text framed with its UTF-16 length, right after the fix command in both session modes', () => {
   // Astral characters count two UTF-16 units, a combining accent one, a LF one.
   const saved = '## Fix 3: Simplify\n\nKeep 😀 and é\n```\n## Fix 9\n```\n';

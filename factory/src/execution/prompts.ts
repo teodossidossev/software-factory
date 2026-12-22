@@ -8,6 +8,7 @@ import type { FileChange, Job, JobStore } from '../jobs.js';
 import { SCOPE_PROBLEM, SENSITIVE_PROBLEM } from '../ledger.js';
 import type { ReviewItem } from '../review.js';
 import { TASK_DIR } from '../task-file.js';
+import type { KeptGroups } from './kept-files.js';
 
 // The paths of the factory's fix items (src/review.ts, unacceptedItems) by kind, each with its
 // label: the undeclared sensitive paths, then the paths outside the Task's scope.
@@ -24,8 +25,13 @@ export function imagesChangedNote(names: readonly string[]): string {
   return `The Task's images changed while the job was paused: ${names.join(', ')}.`;
 }
 
-// How many kept files the first prompt names.
+// How many kept files each list of the first prompt names.
 const MAX_KEPT_NAMED = 50;
+
+function namedPaths(paths: readonly string[]): string {
+  const more = paths.length > MAX_KEPT_NAMED ? `, and ${paths.length - MAX_KEPT_NAMED} more` : '';
+  return `${paths.slice(0, MAX_KEPT_NAMED).join(', ')}${more}`;
+}
 
 // What the Implementer is told of a Task file that changed since it was last given it (on
 // Resume, or the next Fix section or sf say after a review round resumed): its diff, or, when none
@@ -151,16 +157,16 @@ export function freshFixPrompt(command: string, rules: string, pack: FixPack, ba
 
 // The first prompt of a job: its command (implementCommand), then the job's <rules> and
 // <recurring_findings> blocks when it has them; after sf restart --keep-files, with the files kept
-// from the previous job.
-export function firstPrompt(ticket: string, kept: string[], rules = '', skills: readonly string[] = ['implement'], findings = ''): string {
+// from the previous job (kept: every one the restart wrote) and those the base had changed too (groups).
+export function firstPrompt(ticket: string, kept: string[], rules = '', skills: readonly string[] = ['implement'], findings = '', groups: KeptGroups = { merged: [], conflicted: [], notCarried: [] }): string {
   const command = [implementCommand(ticket, skills), ...sessionBlocks(rules, findings).flatMap((block) => ['', block])].join('\n');
-  if (kept.length === 0) {
-    return command;
-  }
-  const more = kept.length > MAX_KEPT_NAMED ? `, and ${kept.length - MAX_KEPT_NAMED} more` : '';
-  return [
-    command,
-    '',
-    `This job restarts an earlier job of ${ticket}. The files that job had changed or added were copied into this worktree before this turn, uncommitted: ${kept.slice(0, MAX_KEPT_NAMED).join(', ')}${more}. They may predate the current Task file: keep what fits it, change or remove the rest.`,
-  ].join('\n');
+  const { merged, conflicted, notCarried } = groups;
+  const sentences = [
+    ...(kept.length > 0 ? [`The files that job had changed or added were copied into this worktree before this turn, uncommitted: ${namedPaths(kept)}. They may predate the current Task file: keep what fits it, change or remove the rest.`] : []),
+    ...(merged.length > 0 ? [`The base changed these files too, and both changes were merged: ${namedPaths(merged)}. Check that they fit together.`] : []),
+    ...(conflicted.length > 0 ? [`The base and the earlier job changed the same lines of these files: ${namedPaths(conflicted)}. Resolve Git's conflict markers in them first: keep the base's change and fit the earlier job's change to it.`] : []),
+    ...(notCarried.length > 0 ? [`These files of the earlier job were not carried over, because the base changed or removed them: ${namedPaths(notCarried)}. Make the change again where the Task still asks for it.`] : []),
+  ];
+  // The opening is what src/job-stream.ts knows the paragraph by.
+  return sentences.length === 0 ? command : [command, '', [`This job restarts an earlier job of ${ticket}.`, ...sentences].join(' ')].join('\n');
 }

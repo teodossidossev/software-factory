@@ -5,19 +5,22 @@
 // Restart refuses, archives and freezes anew while a Resume keeps it. Pause and Resume themselves are
 // test/pause.test.ts's; the shared helpers are test/support/pause.ts's.
 import assert from 'node:assert/strict';
-import { chmod, mkdir, open, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { spawnSync } from 'node:child_process';
+import crypto from 'node:crypto';
+import { chmod, mkdir, open, readdir, readFile, readlink, rm, symlink, writeFile } from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
+import { delimiter, join, relative } from 'node:path';
 import { mock, test } from 'node:test';
 import type { Config } from '../src/config.js';
 import { JobStore, TERMINAL_STATES } from '../src/jobs.js';
 import { Execution, firstPrompt } from '../src/execution.js';
-import { copyEntry, copyKept, saveKept } from '../src/execution/kept-files.js';
+import { carryKept, copyEntry, copyKept, saveKept } from '../src/execution/kept-files.js';
 import { callSocket, listenSocket } from '../src/ipc.js';
 import { resolveWorkspace } from '../src/registry.js';
 import { runnerLauncher } from '../src/runner.js';
 import { taskSha256, writeTask } from '../src/task-file.js';
 import { type OverlayService, readWorkflowOverlay, saveWorkflowOverlay } from '../src/workflow-overlay.js';
-import { call, FAKE, fakeLog, git, newEnv, newRepo, processEnv, putRules, putTask, runCli, script, serve, stop, task, turnsStarted, waitFor, jobPrompt } from './support/harness.js';
+import { call, FAKE, fakeBwrapBin, fakeLog, git, newEnv, newRepo, processEnv, putRules, putTask, runCli, script, serve, stop, task, turnsStarted, waitFor, jobPrompt } from './support/harness.js';
 import { exists, LONG, worktreeOf } from './support/pause.js';
 
 test('Restart: a new job from the current Task file on a fresh branch; the old job archived and its branch deleted; --keep-files copies the old files in', async () => {
@@ -299,6 +302,379 @@ test('Restart --keep-files: a write that takes part of a chunk is repeated until
   assert.deepEqual(await readdir(worktree), []);
   assert.ok(lines.some((line) => line.includes('the kept file big.bin was not copied into the worktree: it could not be copied: ENOSPC')), lines.join('\n'));
   assert.equal(lines.at(-1), `warning: app/W-1: the files kept from the previous job stay in ${from}.`);
+});
+
+// The tests of a merge need a Git with --attr-source (2.41); what an older one does has its own test.
+const mergeTest = { skip: spawnSync('git', ['--attr-source=HEAD', 'version']).status === 0 ? false : 'this Git has no --attr-source' };
+
+// The ten lines of a text file, those of changes replaced; end: its line end.
+function tenLines(changes: Record<number, string> = {}, end = '\n'): string {
+  return Array.from({ length: 10 }, (_, index) => `${changes[index + 1] ?? `line ${index + 1}`}${end}`).join('');
+}
+
+test('Restart --keep-files after the base moved: each kept file is copied, merged, left with conflict markers, left alone or not carried over, and the first prompt, the result and the log name them', mergeTest, async () => {
+  const env = await newEnv('restart-moved');
+  const repo = await newRepo(env, 'restart-moved-repo', false);
+  const put = async (files: Record<string, string>): Promise<void> => {
+    for (const [path, content] of Object.entries(files)) {
+      await writeFile(join(repo, path), content);
+    }
+  };
+  await mkdir(join(repo, 'src'));
+  await put({
+    '.gitattributes': 'crlf.txt text eol=crlf\n', 'crlf.txt': tenLines(), 'src/merge.sh': tenLines(), 'src/chmod.sh': tenLines(), 'conflict.txt': tenLines(), 'same.txt': 'old\n', 'gone.txt': 'old\n',
+    'image.bin': 'a\0old\n', 'mine.txt': 'old\n', 'theirs.txt': 'old\n',
+  });
+  await symlink('mine.txt', join(repo, 'link'));
+  await symlink('mine.txt', join(repo, 'same-link'));
+  git(repo, 'add', '.gitattributes', 'crlf.txt', 'src', 'conflict.txt', 'same.txt', 'gone.txt', 'image.bin', 'mine.txt', 'theirs.txt', 'link', 'same-link');
+  git(repo, 'commit', '-q', '-m', 'files');
+  await putTask(env, repo, 'M-1', 'Moved');
+  await script(env, [
+    {
+      write: {
+        'crlf.txt': tenLines({ 2: 'job' }, '\r\n'), 'src/merge.sh': tenLines({ 2: 'job' }), 'src/chmod.sh': tenLines({ 2: 'job' }), 'conflict.txt': tenLines({ 5: 'job' }), 'same.txt': 'both\n', 'gone.txt': 'job\n',
+        'image.bin': 'a\0job\n', 'mine.txt': 'job\n', 'added.txt': 'job\n', 'new.txt': 'job\n',
+      },
+      run: [['chmod', '755', 'src/chmod.sh'], ['ln', '-sfn', 'new.txt', 'link'], ['ln', '-sfn', 'same.txt', 'same-link']],
+    },
+    { write: {} },
+  ]);
+  const served = await serve(env);
+  let log = '';
+  served.child.stderr!.on('data', (chunk: Buffer) => (log += chunk.toString('utf8')));
+  try {
+    await call(served, 'start', { workspace: 'app', ticket: 'M-1' });
+    await waitFor(served, 'M-1', 'awaiting_review', 1);
+    assert.equal((await runCli(env, ['abort', 'app', 'M-1'])).code, 0);
+
+    // Another ticket lands on the base.
+    await put({
+      'crlf.txt': tenLines({ 9: 'base' }), 'src/merge.sh': tenLines({ 9: 'base' }), 'src/chmod.sh': tenLines({ 9: 'base' }), 'conflict.txt': tenLines({ 5: 'base' }), 'same.txt': 'both\n',
+      'image.bin': 'a\0base\n', 'theirs.txt': 'base\n', 'added.txt': 'base\n',
+    });
+    await chmod(join(repo, 'src', 'merge.sh'), 0o755);
+    for (const [link, target] of [['link', 'theirs.txt'], ['same-link', 'same.txt']] as const) {
+      await rm(join(repo, link));
+      await symlink(target, join(repo, link));
+    }
+    git(repo, 'rm', '-q', '-f', 'gone.txt');
+    git(repo, 'add', '-u');
+    git(repo, 'add', 'added.txt');
+    git(repo, 'commit', '-q', '-m', 'landed');
+
+    const restarted = await runCli(env, ['restart', 'app', 'M-1', '--keep-files']);
+    assert.equal(restarted.code, 0, restarted.stderr);
+    const written = ['conflict.txt', 'crlf.txt', 'mine.txt', 'src/chmod.sh', 'src/merge.sh', 'new.txt'];
+    assert.deepEqual(JSON.parse(/^kept: (.*)$/m.exec(restarted.stdout)![1]!), written);
+    await waitFor(served, 'M-1', 'awaiting_review', 1);
+
+    const worktree = worktreeOf(env, 'M-1');
+    const read = (path: string): Promise<string> => readFile(join(worktree, path), 'utf8');
+    // Copied: only the job changed them.
+    assert.deepEqual([await read('mine.txt'), await read('new.txt')], ['job\n', 'job\n']);
+    // Merged: both changes, and the mode of the side that changed it.
+    assert.equal(await read('src/merge.sh'), tenLines({ 2: 'job', 9: 'base' }));
+    assert.equal(await read('src/chmod.sh'), tenLines({ 2: 'job', 9: 'base' }));
+    assert.equal(await read('crlf.txt'), tenLines({ 2: 'job', 9: 'base' }, '\r\n'));
+    assert.match(git(worktree, 'diff', 'HEAD', '--', 'src/merge.sh'), /^index [0-9a-f]+\.\.[0-9a-f]+ 100755$/m);
+    assert.match(git(worktree, 'diff', 'HEAD', '--', 'src/chmod.sh'), /^old mode 100644\nnew mode 100755$/m);
+    // The same lines changed: the base's first between the markers.
+    assert.equal(await read('conflict.txt'), tenLines({ 5: '<<<<<<< base\nbase\n=======\njob\n>>>>>>> earlier job' }));
+    // Every other path is as the new base has it, and nothing of a merge is left beside a file.
+    const changed = (await git(worktree, 'status', '--porcelain', '-uall')).split('\n').filter((line) => line !== '' && !line.includes('.software-factory/')).map((line) => line.slice(3));
+    assert.deepEqual(changed.sort(), [...written].sort());
+    assert.deepEqual([await read('image.bin'), await read('added.txt'), await readlink(join(worktree, 'link')), await exists(join(worktree, 'gone.txt'))], ['a\0base\n', 'base\n', 'theirs.txt', false]);
+
+    const first = (await fakeLog(env)).at(-1)!;
+    const notCarried = ['gone.txt', 'image.bin', 'link', 'added.txt'];
+    assert.equal(first.prompt, await jobPrompt(env, firstPrompt('M-1', written, '', ['implement'], '', { merged: ['crlf.txt', 'src/chmod.sh', 'src/merge.sh'], conflicted: ['conflict.txt'], notCarried }), 'M-1', 1));
+    assert.ok(!first.prompt.includes('same.txt') && !first.prompt.includes('same-link'), first.prompt);
+
+    // The saved files stay, named once; the merges' own folders are gone.
+    const left = await readdir(join(env.state, 'tmp'));
+    assert.equal(left.length, 1);
+    const dir = join(env.state, 'tmp', left[0]!);
+    assert.equal(await readFile(join(dir, 'conflict.txt'), 'utf8'), tenLines({ 5: 'job' }));
+    assert.deepEqual([...log.matchAll(/^warning: app\/M-1: the kept file (\S+) was not carried over: [^\n]+\.$/gm)].map((match) => match[1]), notCarried);
+    assert.equal(log.split(`warning: app/M-1: the files kept from the previous job stay in ${dir}.`).length, 2, log);
+  } finally {
+    await stop(served);
+  }
+});
+
+test('Restart --keep-files: a version Git cannot read from the repository is not carried over; the first turn still starts, its prompt with the opening alone before the sentence', mergeTest, async () => {
+  const env = await newEnv('restart-unreadable');
+  const repo = await newRepo(env, 'restart-unreadable-repo', false);
+  const lost = git(repo, 'rev-parse', 'HEAD:README.md').trim();
+  // A git first on the PATH that fails on the earlier base's version of README.md, as on a lost object.
+  const bin = join(env.home, 'bin');
+  await mkdir(bin);
+  await writeFile(join(bin, 'git'), `#!/bin/sh\nPATH='${process.env.PATH}'\nfor arg in "$@"; do\n  if [ "$arg" = ${lost} ]; then echo 'fatal: bad object' >&2; exit 128; fi\ndone\nexec git "$@"\n`);
+  await chmod(join(bin, 'git'), 0o755);
+  env.extra = { PATH: `${bin}${delimiter}${fakeBwrapBin}${delimiter}${process.env.PATH ?? ''}` };
+  await putTask(env, repo, 'U-1', 'Unreadable');
+  await script(env, [{ write: { 'README.md': 'hello\njob\n' } }, { write: {} }]);
+  const served = await serve(env);
+  let log = '';
+  served.child.stderr!.on('data', (chunk: Buffer) => (log += chunk.toString('utf8')));
+  try {
+    await call(served, 'start', { workspace: 'app', ticket: 'U-1' });
+    await waitFor(served, 'U-1', 'awaiting_review', 1);
+    assert.equal((await runCli(env, ['abort', 'app', 'U-1'])).code, 0);
+    await writeFile(join(repo, 'README.md'), 'base\nhello\n');
+    git(repo, 'commit', '-q', '-m', 'landed', 'README.md');
+    const restarted = await runCli(env, ['restart', 'app', 'U-1', '--keep-files']);
+    assert.equal(restarted.code, 0, restarted.stderr);
+    assert.match(restarted.stdout, /^kept: \[\]$/m);
+    await waitFor(served, 'U-1', 'awaiting_review', 1);
+    assert.equal(await readFile(join(worktreeOf(env, 'U-1'), 'README.md'), 'utf8'), 'base\nhello\n');
+    assert.ok((await fakeLog(env)).at(-1)!.prompt.startsWith('/implement .software-factory/U-1.md\n\nThis job restarts an earlier job of U-1. These files of the earlier job were not carried over, because the base changed or removed them: README.md. '));
+    assert.match(log, /^warning: app\/U-1: the kept file README\.md was not carried over: Git could not read its version at the commit [0-9a-f]{40}\.$/m);
+    const left = await readdir(join(env.state, 'tmp'));
+    assert.equal(left.length, 1);
+    assert.equal(await readFile(join(env.state, 'tmp', left[0]!, 'README.md'), 'utf8'), 'hello\njob\n');
+  } finally {
+    await stop(served);
+  }
+});
+
+test('Restart --keep-files: a merged file that cannot be written leaves the base\'s version whole; a commit Git cannot look up carries nothing over', mergeTest, async () => {
+  const env = await newEnv('kept-merge-fails');
+  const repo = await newRepo(env, 'kept-merge-fails-repo', false);
+  const from = git(repo, 'rev-parse', 'HEAD').trim();
+  await writeFile(join(repo, 'README.md'), 'base\nhello\n');
+  git(repo, 'commit', '-q', '-m', 'landed', 'README.md');
+  const to = git(repo, 'rev-parse', 'HEAD').trim();
+  const dir = join(env.home, 'kept');
+  await mkdir(dir);
+  await writeFile(join(dir, 'README.md'), 'hello\njob\n');
+  const tmpRoot = join(env.home, 'tmp');
+  const kept = { dir, paths: ['README.md'], skipped: false };
+  const none = { merged: [], conflicted: [], notCarried: ['README.md'], copied: [], written: [], skipped: true };
+  const logged = mock.method(console, 'error', () => undefined);
+  const probe = await open(join(dir, 'README.md'));
+  const full = mock.method(Object.getPrototypeOf(probe) as { write: () => Promise<unknown> }, 'write', () => Promise.reject(new Error('ENOSPC: no space left on device, write')));
+  await probe.close();
+  try {
+    assert.deepEqual(await carryKept(kept, repo, { from, to, tmpRoot }, 'app/F-1'), none);
+    full.mock.restore();
+    assert.match(String(logged.mock.calls[0]!.arguments[0]), /^warning: app\/F-1: the kept file README\.md was not carried over: it could not be copied: ENOSPC/);
+    assert.deepEqual(await carryKept(kept, repo, { from: '1'.repeat(40), to, tmpRoot }, 'app/F-1'), none);
+    assert.equal(git(repo, 'status', '--porcelain').trim(), '');
+    assert.equal(await readFile(join(repo, 'README.md'), 'utf8'), 'base\nhello\n');
+    assert.deepEqual(await readdir(tmpRoot), []);
+  } finally {
+    full.mock.restore();
+    logged.mock.restore();
+  }
+});
+
+test('Restart --keep-files: a file is merged when the state directory, and so the merge\'s folder, is a relative path', mergeTest, async () => {
+  const env = await newEnv('kept-merge-relative');
+  const repo = await newRepo(env, 'kept-merge-relative-repo', false);
+  const readme = join(repo, 'README.md');
+  await writeFile(readme, tenLines());
+  git(repo, 'commit', '-q', '-m', 'lines', 'README.md');
+  const from = git(repo, 'rev-parse', 'HEAD').trim();
+  await writeFile(readme, tenLines({ 9: 'base' }));
+  git(repo, 'commit', '-q', '-m', 'landed', 'README.md');
+  const to = git(repo, 'rev-parse', 'HEAD').trim();
+  const state = relative(process.cwd(), join(env.home, 'state'));
+  const dir = join(state, 'tmp', 'kept');
+  await mkdir(dir, { recursive: true });
+  await writeFile(join(dir, 'README.md'), tenLines({ 2: 'job' }));
+  assert.deepEqual(await carryKept({ dir, paths: ['README.md'], skipped: false }, repo, { from, to, tmpRoot: join(state, 'tmp') }, 'app/S-1'), {
+    merged: ['README.md'], conflicted: [], notCarried: [], copied: [], written: ['README.md'], skipped: false,
+  });
+  assert.equal(await readFile(readme, 'utf8'), tenLines({ 2: 'job', 9: 'base' }));
+  assert.deepEqual(await readdir(join(state, 'tmp')), ['kept']);
+});
+
+test('Restart --keep-files: a merged file is never written, nor cleaned up, through a folder that is a link; one that cannot take its place is removed again', mergeTest, async () => {
+  const env = await newEnv('kept-merge-link');
+  const repo = await newRepo(env, 'kept-merge-link-repo', false);
+  await mkdir(join(repo, 'src'));
+  await writeFile(join(repo, 'src', 'a.txt'), tenLines());
+  git(repo, 'add', 'src');
+  git(repo, 'commit', '-q', '-m', 'files');
+  const from = git(repo, 'rev-parse', 'HEAD').trim();
+  await writeFile(join(repo, 'src', 'a.txt'), tenLines({ 9: 'base' }));
+  git(repo, 'commit', '-q', '-m', 'landed', 'src');
+  const to = git(repo, 'rev-parse', 'HEAD').trim();
+  const dir = join(env.home, 'kept');
+  await mkdir(join(dir, 'src'), { recursive: true });
+  await writeFile(join(dir, 'src', 'a.txt'), tenLines({ 2: 'job' }));
+  const tmpRoot = join(env.home, 'tmp');
+  const kept = { dir, paths: ['src/a.txt'], skipped: false };
+  const none = { merged: [], conflicted: [], notCarried: ['src/a.txt'], copied: [], written: [], skipped: true };
+  // The folder outside holds files at both names the merge uses.
+  const uuid = '00000000-0000-4000-8000-000000000000';
+  const outside = join(env.home, 'outside');
+  await mkdir(outside);
+  await writeFile(join(outside, `.merged-${uuid}`), 'outside\n');
+  await writeFile(join(outside, 'a.txt'), 'outside\n');
+  await rm(join(repo, 'src'), { recursive: true });
+  await symlink(outside, join(repo, 'src'));
+  const logged = mock.method(console, 'error', () => undefined);
+  const named = mock.method(crypto, 'randomUUID', () => uuid);
+  syncBuiltinESMExports();
+  try {
+    assert.deepEqual(await carryKept(kept, repo, { from, to, tmpRoot }, 'app/L-1'), none);
+    assert.equal(named.mock.callCount(), 1);
+    assert.equal(logged.mock.calls[0]!.arguments.join(' '), 'warning: app/L-1: the kept file src/a.txt was not carried over: src is a link or not a folder.');
+    assert.deepEqual((await readdir(outside)).sort(), [`.merged-${uuid}`, 'a.txt']);
+    for (const name of await readdir(outside)) {
+      assert.equal(await readFile(join(outside, name), 'utf8'), 'outside\n');
+    }
+
+    // A folder at the file's own path: the rename fails, and nothing stays beside it.
+    await rm(join(repo, 'src'));
+    await mkdir(join(repo, 'src', 'a.txt'), { recursive: true });
+    assert.deepEqual(await carryKept(kept, repo, { from, to, tmpRoot }, 'app/L-1'), none);
+    assert.deepEqual(await readdir(join(repo, 'src')), ['a.txt']);
+    assert.deepEqual(await readdir(tmpRoot), []);
+  } finally {
+    named.mock.restore();
+    syncBuiltinESMExports();
+    logged.mock.restore();
+  }
+});
+
+test('Restart --keep-files: a filter that hangs on the earlier base\'s versions is stopped with its processes; those files are not carried over, the others are', mergeTest, async () => {
+  const env = await newEnv('kept-filter-hangs');
+  const repo = await newRepo(env, 'kept-filter-hangs-repo', false);
+  // Only the earlier base's attributes choose the filter, so the new worktree's checkout never runs it.
+  const slow = ['a.slow', 'b.slow', 'c.slow'];
+  const seconds = `60.${String(Math.floor(Math.random() * 1_000_000)).padStart(6, '0')}`;
+  const ran = join(env.home, 'filter-ran');
+  git(repo, 'config', 'filter.slow.smudge', `echo x >> '${ran}'; sleep ${seconds}; cat`);
+  git(repo, 'config', 'filter.slow.clean', 'cat');
+  await writeFile(join(repo, '.gitattributes'), '*.slow filter=slow\n');
+  for (const path of [...slow, 'mine.txt']) {
+    await writeFile(join(repo, path), tenLines());
+  }
+  git(repo, 'add', '.gitattributes', ...slow, 'mine.txt');
+  git(repo, 'commit', '-q', '-m', 'files');
+  const from = git(repo, 'rev-parse', 'HEAD').trim();
+  git(repo, 'rm', '-q', '.gitattributes');
+  for (const path of slow) {
+    await writeFile(join(repo, path), tenLines({ 9: 'base' }));
+  }
+  git(repo, 'commit', '-q', '-a', '-m', 'landed');
+  const to = git(repo, 'rev-parse', 'HEAD').trim();
+  const dir = join(env.home, 'kept');
+  await mkdir(dir);
+  for (const path of [...slow, 'mine.txt']) {
+    await writeFile(join(dir, path), tenLines({ 2: 'job' }));
+  }
+  const tmpRoot = join(env.home, 'tmp');
+  const logged = mock.method(console, 'error', () => undefined);
+  try {
+    const startedAt = Date.now();
+    const carried = await carryKept({ dir, paths: [...slow, 'mine.txt'], skipped: false }, repo, { from, to, tmpRoot, gitTimeoutMs: 1000 }, 'app/H-1');
+    assert.ok(Date.now() - startedAt < 20_000, 'the filter was waited for');
+    assert.deepEqual(carried, { merged: [], conflicted: [], notCarried: slow, copied: ['mine.txt'], written: ['mine.txt'], skipped: true });
+    // Any commit: once the time for reads is spent, the last file's first read is refused already.
+    const lines = logged.mock.calls.map((call) => String(call.arguments[0]).replace(/[0-9a-f]{40}/, '<commit>'));
+    assert.deepEqual(lines, [
+      ...slow.map((path) => `warning: app/H-1: the kept file ${path} was not carried over: Git did not read its version at the commit <commit> in time.`),
+      `warning: app/H-1: the files kept from the previous job stay in ${dir}.`,
+    ]);
+    // All files share the time for reads: the filter hung twice, never once per file.
+    assert.equal(await readFile(ran, 'utf8'), 'x\nx\n');
+    for (const name of (await readdir('/proc')).filter((entry) => /^\d+$/.test(entry))) {
+      assert.ok(!(await readFile(`/proc/${name}/cmdline`, 'utf8').catch(() => '')).includes(seconds), 'a process of the filter still runs');
+    }
+    assert.equal(await readFile(join(repo, 'a.slow'), 'utf8'), tenLines({ 9: 'base' }));
+    assert.equal(await readFile(join(dir, 'a.slow'), 'utf8'), tenLines({ 2: 'job' }));
+  } finally {
+    logged.mock.restore();
+  }
+});
+
+test('Restart --keep-files with a Git before 2.41, which cannot read a version with its own commit\'s attributes: a file the base changed too is not merged with the wrong ones but not carried over; one it did not change is copied', async () => {
+  const env = await newEnv('kept-old-git');
+  const repo = await newRepo(env, 'kept-old-git-repo', false);
+  // The base drops the line endings the earlier commit's attributes gave the file.
+  await writeFile(join(repo, '.gitattributes'), 'a.txt text eol=crlf\n');
+  await writeFile(join(repo, 'a.txt'), tenLines());
+  await writeFile(join(repo, 'mine.txt'), 'old\n');
+  await symlink('mine.txt', join(repo, 'link'));
+  git(repo, 'add', '.gitattributes', 'a.txt', 'mine.txt', 'link');
+  git(repo, 'commit', '-q', '-m', 'files');
+  const from = git(repo, 'rev-parse', 'HEAD').trim();
+  git(repo, 'rm', '-q', '.gitattributes');
+  await writeFile(join(repo, 'a.txt'), tenLines({ 9: 'base' }));
+  await rm(join(repo, 'link'));
+  await symlink('a.txt', join(repo, 'link'));
+  git(repo, 'commit', '-q', '-a', '-m', 'landed');
+  const to = git(repo, 'rev-parse', 'HEAD').trim();
+  const dir = join(env.home, 'kept');
+  await mkdir(dir);
+  await writeFile(join(dir, 'a.txt'), tenLines({ 2: 'job' }, '\r\n'));
+  await writeFile(join(dir, 'mine.txt'), 'job\n');
+  await symlink('a.txt', join(dir, 'link'));
+  // A git first on the PATH that refuses the option and ignores the variable, as an older Git does.
+  const bin = join(env.home, 'bin');
+  await mkdir(bin);
+  const path = process.env.PATH ?? '';
+  await writeFile(join(bin, 'git'), `#!/bin/sh\nPATH='${path}'\nunset GIT_ATTR_SOURCE\nfor arg in "$@"; do\n  case "$arg" in --attr-source*) echo "unknown option: $arg" >&2; exit 129;; esac\ndone\nexec git "$@"\n`);
+  await chmod(join(bin, 'git'), 0o755);
+  const tmpRoot = join(env.home, 'tmp');
+  const logged = mock.method(console, 'error', () => undefined);
+  process.env.PATH = `${bin}${delimiter}${path}`;
+  try {
+    assert.deepEqual(await carryKept({ dir, paths: ['a.txt', 'link', 'mine.txt'], skipped: false }, repo, { from, to, tmpRoot }, 'app/O-1'), {
+      merged: [], conflicted: [], notCarried: ['a.txt'], copied: ['mine.txt'], written: ['mine.txt'], skipped: true,
+    });
+    assert.deepEqual(logged.mock.calls.map((call) => call.arguments.join(' ')), [
+      'warning: app/O-1: the kept file a.txt was not carried over: the base changed it too, and comparing or merging it needs Git 2.41 or later.',
+      `warning: app/O-1: the files kept from the previous job stay in ${dir}.`,
+    ]);
+    assert.equal(await readFile(join(repo, 'a.txt'), 'utf8'), tenLines({ 9: 'base' }));
+    assert.equal(await readFile(join(dir, 'a.txt'), 'utf8'), tenLines({ 2: 'job' }, '\r\n'));
+  } finally {
+    process.env.PATH = path;
+    logged.mock.restore();
+  }
+});
+
+test('Restart --keep-files: a base that moves between its lookup and the creation of the worktree changes nothing: the worktree starts at the recorded base commit', async () => {
+  const env = await newEnv('restart-race');
+  const repo = await newRepo(env, 'restart-race-repo', false);
+  const base = git(repo, 'rev-parse', 'HEAD').trim();
+  const branch = git(repo, 'symbolic-ref', 'HEAD').trim();
+  await writeFile(join(repo, 'README.md'), 'base\nhello\n');
+  git(repo, 'commit', '-q', '-m', 'landed', 'README.md');
+  const landed = git(repo, 'rev-parse', 'HEAD').trim();
+  git(repo, 'reset', '-q', '--hard', base);
+  // A git first on the PATH that, once armed, moves the base right before `git worktree add`.
+  const bin = join(env.home, 'bin');
+  const armed = join(env.home, 'armed');
+  await mkdir(bin);
+  await writeFile(join(bin, 'git'), `#!/bin/sh\nPATH='${process.env.PATH}'\ncase " $* " in\n  *' worktree add '*) if rm '${armed}' 2>/dev/null; then git -C '${repo}' update-ref '${branch}' ${landed}; fi;;\nesac\nexec git "$@"\n`);
+  await chmod(join(bin, 'git'), 0o755);
+  env.extra = { PATH: `${bin}${delimiter}${fakeBwrapBin}${delimiter}${process.env.PATH ?? ''}` };
+  await putTask(env, repo, 'V-1', 'Race');
+  await script(env, [{ write: { 'README.md': 'hello\njob\n' } }, { write: {} }]);
+  const served = await serve(env);
+  try {
+    await call(served, 'start', { workspace: 'app', ticket: 'V-1' });
+    await waitFor(served, 'V-1', 'awaiting_review', 1);
+    assert.equal((await runCli(env, ['abort', 'app', 'V-1'])).code, 0);
+    await writeFile(armed, '');
+    const restarted = await runCli(env, ['restart', 'app', 'V-1', '--keep-files']);
+    assert.equal(restarted.code, 0, restarted.stderr);
+    await waitFor(served, 'V-1', 'awaiting_review', 1);
+    assert.equal(git(repo, 'rev-parse', branch).trim(), landed);
+    const worktree = worktreeOf(env, 'V-1');
+    assert.equal((await new JobStore(env.state).read('app', 'V-1'))!.base_commit, base);
+    assert.equal(git(worktree, 'rev-parse', 'HEAD').trim(), base);
+    assert.equal(await readFile(join(worktree, 'README.md'), 'utf8'), 'hello\njob\n');
+  } finally {
+    await stop(served);
+  }
 });
 
 test('coding rules (SF-059): a Resume that opens a new session gives the <rules> block first (the first prompt without a message), a Restart gives it in its first prompt', async () => {

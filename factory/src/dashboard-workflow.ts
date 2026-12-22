@@ -415,7 +415,7 @@ function requiredFacts(predicate: Predicate): string[] {
 // The user's answers by their command fact, and the stops an answer is recognized at.
 const ANSWERS: Readonly<Record<string, NonNullable<WorkflowViewTransition['answer']>>> = { command_accept: 'accept', command_say: 'say', command_retry: 'retry', command_simplify: 'simplify' };
 const STOP_CODES: ReadonlySet<string> = new Set(['escalated', 'gate_rounds', 'gate_budget', 'gate_failed', 'review_churn', 'review_disputed', 'iteration_limit', 'simplify_offered',
-  'tests_failed', 'e2e_failed', 'tests_unavailable', 'e2e_unavailable']);
+  'tests_failed', 'e2e_failed', 'tests_unavailable', 'e2e_unavailable', 'mr_conflict']);
 
 // A transition's answer and stop, each the one recognized fact of its kind its when requires true
 // (null without one, or with two different ones).

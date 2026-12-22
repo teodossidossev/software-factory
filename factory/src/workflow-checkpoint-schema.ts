@@ -88,6 +88,36 @@ export interface AttemptRecord {
   settled_sessions?: string[];
   // A failed e2e attempt's comparison with the job's frozen delivery target (src/workflow-e2e-baseline.ts).
   e2eBaseline?: E2eBaselineRecord;
+  // The Commit's rollback record (commit-conflict.json) bound to the attempt before it was written
+  // (src/execution/workflow-commit-conflict.ts): the SHA-256 of its bytes, so a changed record proves nothing.
+  conflict_record?: { sha256: string };
+  // The Commit's rebase conflict turn, stamped at its dequeue (src/turn-admission.ts): its role, the
+  // turn's id and start, the iteration its Implementer record carries (the source iteration's
+  // successor) and the workflow iteration (the checkpoint's counter) it ran at.
+  turn_stamp?: TurnStamp;
+  // That turn's sandbox refusal from before its provider started, bound before the attempt settled
+  // (src/execution/workflow-commit-conflict.ts): the refusal record's job-relative path and SHA-256, and
+  // what it was bound to: the stamped turn, the Commit attempt, the snapshot and the workflow iteration.
+  turn_refusal?: TurnRefusal;
+}
+
+// The sandbox refusal bound to a Commit's conflict turn (AttemptRecord.turn_refusal).
+export interface TurnRefusal {
+  path: string;
+  sha256: string;
+  turn: string;
+  attempt: string;
+  snapshot_digest: string;
+  iterations: number;
+}
+
+// The stamp of a Commit's rebase conflict turn (AttemptRecord.turn_stamp).
+export interface TurnStamp {
+  role: 'rebase';
+  turn: string;
+  at: string;
+  iteration: number;
+  iterations: number;
 }
 
 // The comparison a completed e2e attempt carries: its verdict, the target commit it ran at, and its
@@ -246,7 +276,7 @@ const stopReason = z.union([
   }).refine((reason) => USAGE_OF[reason.provider] === reason.usage && reason.measured_total >= reason.effective_cap),
   z.strictObject({ code: z.enum(['e2e_baseline_reproduced', 'e2e_baseline_no_fix', 'e2e_baseline_inconclusive']) }),
 ]);
-const rule = z.union([z.strictObject({ kind: z.enum(['entry', 'sequential', 'complete', 'provider_reset']) }), z.strictObject({ kind: z.literal('edge'), ...edgeRef })]);
+const rule = z.union([z.strictObject({ kind: z.enum(['entry', 'sequential', 'complete', 'provider_reset', 'commit_conflict_review']) }), z.strictObject({ kind: z.literal('edge'), ...edgeRef })]);
 const decisionBase = { source, findings: z.array(finding), iterationDelta: z.union([z.literal(0), z.literal(1)]), incrementEdgeIndex: count.optional() };
 const decisionSchema = z.union([
   z.strictObject({ ...decisionBase, kind: z.literal('advance'), to: id.nullable(), rule }),
@@ -276,6 +306,9 @@ const attemptRecord = z.strictObject({
   accept: z.strictObject({ at: time, code: id, targetAttempt: attemptId }).optional(),
   admitted_at: time.optional(), admitted_turn: attemptId.optional(), settled_sessions: z.array(attemptId).optional(),
   e2eBaseline: z.strictObject({ disposition: z.enum(BASELINE_DISPOSITIONS), target_commit: z.string().regex(COMMIT), path: z.string().min(1).nullable(), sha256: sha256.nullable() }).optional(),
+  conflict_record: z.strictObject({ sha256 }).optional(),
+  turn_stamp: z.strictObject({ role: z.literal('rebase'), turn: attemptId, at: time, iteration, iterations: count }).optional(),
+  turn_refusal: z.strictObject({ path: z.string().regex(/^agent-refusals\/[0-9a-f]{32}\.json$/), sha256, turn: attemptId, attempt: attemptId, snapshot_digest: sha256, iterations: count }).optional(),
 });
 const joinRecord = z.strictObject({
   plan: z.strictObject({ groupId: id, groupAttempt: attemptId, childIds: z.array(id) }),

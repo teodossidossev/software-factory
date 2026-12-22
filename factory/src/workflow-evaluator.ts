@@ -112,8 +112,9 @@ export interface WorkflowContext {
 // A transition by its ID and its zero-based index in the workflow's transitions.
 export type EdgeRef = { edgeId: string; edgeIndex: number };
 
-// Why a decision dispatches where it does.
-export type DispatchRule = { kind: 'entry' } | { kind: 'sequential' } | { kind: 'complete' } | { kind: 'provider_reset' } | ({ kind: 'edge' } & EdgeRef);
+// Why a decision dispatches where it does; commit_conflict_review: a rebase conflict resolved at Commit
+// goes back to review (src/execution/workflow-commit-conflict.ts), never decided by the evaluator.
+export type DispatchRule = { kind: 'entry' } | { kind: 'sequential' } | { kind: 'complete' } | { kind: 'provider_reset' } | { kind: 'commit_conflict_review' } | ({ kind: 'edge' } & EdgeRef);
 
 // Why the job stops for the user, with the edge or the usage it turns on.
 export type StopReason =

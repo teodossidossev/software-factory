@@ -14,6 +14,10 @@
 // A fused run's Implementer turn stamped at its dequeue (admitted_turn, its start in admitted_at) is
 // matched by its id alone: once ended without a record of that id, it is one session of unknown Claude
 // cost keyed by that id, so it is settled once; an attempt without admitted_turn reads admitted_at.
+// A Commit attempt's rebase conflict turn (turn_stamp, src/turn-admission.ts) is its only session:
+// the verified Implementer rebase record of the stamped turn and iteration alone (none stamped: none,
+// zero); once ended without a reading, unknown, unless the sandbox refusal bound to the attempt
+// (turn_refusal) still proves the turn never started its provider (zero).
 //
 // Settlement (settleSessions): each session charged once, under the checkpoint's ownership, its id kept
 // on the attempt (settled_sessions): its known readings added, an unknown one leaving its total
@@ -21,7 +25,7 @@
 // settled yet, which the budget sees before they are (Resume, the reset, Send, a retry's admission).
 import { readdir } from 'node:fs/promises';
 import { join } from 'node:path';
-import { readOwnBytes } from '../decision-settings.js';
+import { readOwnBytes, readOwnEvidence } from '../decision-settings.js';
 import { attemptStart } from '../goals-records.js';
 import { type ImplementerKind, parseImplementerResult } from '../implementer-results.js';
 import type { Job, JobState, JobStore } from '../jobs.js';
@@ -80,8 +84,12 @@ async function verified(dir: string, name: string, id: string, where: Where, job
 // else the caller records its end: a relaunch's admission, the step's end, a stop's settlement). Only
 // then is a launch with no record a missing session of unknown cost: a session still running has
 // written none yet, and changes no budget check while it runs.
-export async function attemptSessions(jobs: Pick<JobStore, 'dir' | 'iterationDir'>, job: Job, handler: string | undefined, record: Pick<AttemptRecord, 'startedAt' | 'usageKeys' | 'admitted_at'> & Partial<Pick<AttemptRecord, 'disposition' | 'admitted_turn'>>,
-  ended = record.disposition !== undefined && record.disposition !== 'active'): Promise<Session[] | undefined> {
+export async function attemptSessions(jobs: Pick<JobStore, 'dir' | 'iterationDir'>, job: Job, handler: string | undefined,
+  record: Pick<AttemptRecord, 'startedAt' | 'usageKeys' | 'admitted_at'> & Partial<Pick<AttemptRecord, 'disposition' | 'admitted_turn' | 'stepId' | 'turn_stamp' | 'turn_refusal'>>,
+  ended = record.disposition !== undefined && record.disposition !== 'active', identity?: AttemptIdentity): Promise<Session[] | undefined> {
+  if (handler === 'commit' && (record.usageKeys.includes('claude') || record.turn_stamp !== undefined)) {
+    return conflictTurnSessions(jobs.dir(job.workspace, job.ticket), job, record, ended, identity);
+  }
   const where = handler !== undefined && Object.hasOwn(SESSIONS, handler) ? SESSIONS[handler]! : undefined;
   if (where === undefined) {
     return undefined;
@@ -131,6 +139,55 @@ export async function attemptSessions(jobs: Pick<JobStore, 'dir' | 'iterationDir
   return sessions;
 }
 
+// Which attempt a record is, the snapshot of its checkpoint and the checkpoint's workflow iteration: what a bound refusal must name to prove zero.
+export interface AttemptIdentity { attempt: string; snapshot: string; iterations: number }
+
+// The identity of a checkpoint's attempt (AttemptIdentity).
+export const identityOf = (checkpoint: Pick<WorkflowCheckpointV1, 'snapshot_digest' | 'counters'>, attempt: string): AttemptIdentity => ({ attempt, snapshot: checkpoint.snapshot_digest, iterations: checkpoint.counters.iterations });
+
+// A Commit attempt's conflict turn as its one session (the file's header).
+async function conflictTurnSessions(jobDir: string, job: Job, record: Partial<Pick<AttemptRecord, 'stepId' | 'turn_stamp' | 'turn_refusal'>>, ended: boolean, identity: AttemptIdentity | undefined): Promise<Session[]> {
+  const stamp = record.turn_stamp;
+  if (stamp === undefined) {
+    return [];
+  }
+  const value = await readOwnBytes(join(jobDir, `implementer.result-${stamp.turn}.json`)).then((bytes) => (bytes === undefined ? undefined : JSON.parse(bytes.toString('utf8')) as unknown)).catch(() => undefined);
+  const result = parseImplementerResult(value);
+  const own = result !== undefined && result.implementer.kind === 'rebase' && result.attempt === stamp.turn && result.iteration === stamp.iteration;
+  const reading = own ? readingsOf(result.metrics, ['claude']).claude : null;
+  if (typeof reading === 'number') {
+    return [{ id: stamp.turn, readings: { claude: reading } }];
+  }
+  return ended ? [{ id: stamp.turn, readings: { claude: (await refusalProvesZero(jobDir, job, record, identity)) ? 0 : null } }] : [];
+}
+
+// Whether the sandbox refusal bound to a Commit attempt (turn_refusal) still proves its stamped turn never
+// started its provider: bound to that very turn, attempt (identity), snapshot and the workflow iteration the
+// checkpoint expects (identity, the one the turn was stamped at); the record read back through no link with the
+// bound SHA-256, of the job's run, that attempt's step, snapshot and workflow iteration, the rebase role, Claude
+// and the Commit handler, refused at or after the turn's stamp. No identity: no proof.
+export async function refusalProvesZero(jobDir: string, job: Pick<Job, 'workspace' | 'ticket' | 'created_at'>, record: Partial<Pick<AttemptRecord, 'stepId' | 'turn_stamp' | 'turn_refusal'>>, identity: AttemptIdentity | undefined): Promise<boolean> {
+  const bound = record.turn_refusal;
+  const stamp = record.turn_stamp;
+  if (bound === undefined || stamp === undefined || identity === undefined || bound.turn !== stamp.turn || bound.attempt !== identity.attempt || bound.snapshot_digest !== identity.snapshot
+    || bound.iterations !== identity.iterations || stamp.iterations !== identity.iterations) {
+    return false;
+  }
+  const read = await readOwnEvidence(join(jobDir, bound.path)).catch(() => undefined);
+  if (read === undefined || read.sha256 !== bound.sha256) {
+    return false;
+  }
+  try {
+    const value = JSON.parse(read.bytes.toString('utf8')) as Record<string, unknown>;
+    const executor = value.executor as { handler?: unknown; vendor?: unknown } | undefined;
+    return value.workspace === job.workspace && value.ticket === job.ticket && value.created_at === job.created_at && value.step_id === record.stepId && value.role === 'rebase'
+      && value.attempt === bound.attempt && value.snapshot_digest === bound.snapshot_digest && value.iterations === bound.iterations
+      && executor?.handler === 'commit' && executor.vendor === 'claude' && typeof value.refused_at === 'string' && Date.parse(value.refused_at) >= Date.parse(stamp.at);
+  } catch { // a record that does not parse proves nothing
+    return false;
+  }
+}
+
 // The sessions the attempt has not settled yet.
 export const unsettled = (record: Pick<AttemptRecord, 'settled_sessions'>, sessions: readonly Session[]): Session[] =>
   sessions.filter((session) => session.id === undefined || !(record.settled_sessions ?? []).includes(session.id));
@@ -157,8 +214,8 @@ export async function pendingOf(jobs: Pick<JobStore, 'dir' | 'iterationDir'>, jo
   const readings: Readings[] = [];
   for (const [id, record] of Object.entries(checkpoint.attempts)) {
     if (record.disposition === 'active' && record.usageKeys.length > 0 && (only === undefined || only.has(id))) {
-      const ended = record.admitted_turn !== undefined && !TURN_STATES.has(job.state);
-      readings.push(...unsettled(record, (await attemptSessions(jobs, job, stepHandler(workflow, record.stepId), record, ended)) ?? []).map((session) => session.readings));
+      const ended = (record.admitted_turn ?? record.turn_stamp) !== undefined && !TURN_STATES.has(job.state);
+      readings.push(...unsettled(record, (await attemptSessions(jobs, job, stepHandler(workflow, record.stepId), record, ended, identityOf(checkpoint, id))) ?? []).map((session) => session.readings));
     }
   }
   return readings;
@@ -171,7 +228,7 @@ export async function settleActive(jobs: Pick<JobStore, 'dir' | 'iterationDir'>,
   const sessions = new Map<string, Session[]>();
   for (const [id, record] of Object.entries(read?.attempts ?? {})) {
     if (record.disposition === 'active' && record.usageKeys.length > 0) {
-      sessions.set(id, unsettled(record, (await attemptSessions(jobs, job, stepHandler(workflow, record.stepId), record, true)) ?? [])); // at a stop: its sessions ended
+      sessions.set(id, unsettled(record, (await attemptSessions(jobs, job, stepHandler(workflow, record.stepId), record, true, identityOf(read!, id))) ?? [])); // at a stop: its sessions ended
     }
   }
   if ([...sessions.values()].some((open) => open.length > 0)) {

@@ -12,7 +12,7 @@ import { FactoryError } from './errors.js';
 
 export const STATE_VERSION_FILE = 'state-version';
 // The format this release reads and writes.
-export const STATE_VERSION = 22;
+export const STATE_VERSION = 23;
 
 // One step of the format: the state written at version from becomes the state of version from + 1.
 export interface Migration {
@@ -117,6 +117,14 @@ export const MIGRATIONS: readonly Migration[] = [
   // judge an Accept by path and text alone. A finding without it names no ledger entry and an item
   // without it is judged by path and text, so nothing is rewritten.
   { from: 21, run: async () => undefined },
+  // 22 → 23: a checkpoint decision may hold the rule commit_conflict_review (a resolved rebase
+  // conflict at Commit back to review), a checkpoint attempt conflict_record (the digest of the
+  // Commit's rollback record), turn_stamp (the Commit's conflict turn stamped at its dequeue) and
+  // turn_refusal (that turn's bound sandbox refusal), and a job's folder
+  // commit-conflict.json (the conflict's rollback record), which an older factory's strict schemas
+  // refuse or ignore. A checkpoint without them resolved no conflict at Commit and a job without the
+  // record has none under way, so nothing is rewritten.
+  { from: 22,run: async () => undefined },
 ];
 
 export interface StateVersionOptions {

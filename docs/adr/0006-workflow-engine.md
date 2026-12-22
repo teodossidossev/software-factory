@@ -77,7 +77,12 @@ attempt without a recorded failure, and a session that cannot resume starts fres
 steps (commit, hand-over, push) are the exception for now (amended 2026-12-12, coordinator default):
 on both engines they use classic's delivery and its recovery, so an interrupted delivery step goes
 the classic way (a stop for the user or the hand-over repair) instead of a new attempt; exact resume
-for delivery waits for a later ticket if a canary shows the need.
+for delivery waits for a later ticket if a canary shows the need. The user approved on 2026-12-21,
+in the split of SF-472 into SF-472-1 and SF-472-2, that a proved rebase conflict at Commit on a
+workflow run with the stock conflict Say routes resolves on the workflow engine and returns to review
+on success. Pickup in SF-472-1 stops at `workflow_recovery_invalid` when it finds
+`commit-conflict.json` and leaves the worktree and record in place. In this part, a sandbox or
+sign-in hold of that conflict turn offers Restart and Abort without a Retry decision request.
 
 **Switch and rollback** (amended 2026-12-12). The user chose to be guided by the end result rather
 than by consistency between the two engines: there is no shadow comparison and no count of

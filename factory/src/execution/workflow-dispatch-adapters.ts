@@ -302,7 +302,7 @@ export async function verifiedUnavailable(jobs: Pick<JobStore, 'readTests' | 'di
 
 // The stops a stock command edge reads as facts (the classic stop codes, each true only for the job's
 // own stop), and the check each check fact needs planned in the preparation attempt.
-export const STOP_FACTS = ['gate_rounds', 'gate_budget', 'gate_failed', 'review_churn', 'review_disputed', 'iteration_limit', 'simplify_offered', 'tests_failed', 'e2e_failed', 'tests_unavailable', 'e2e_unavailable', 'escalated'] as const;
+export const STOP_FACTS = ['gate_rounds', 'gate_budget', 'gate_failed', 'review_churn', 'review_disputed', 'iteration_limit', 'simplify_offered', 'tests_failed', 'e2e_failed', 'tests_unavailable', 'e2e_unavailable', 'escalated', 'mr_conflict'] as const;
 const CHECK_FACTS: Readonly<Record<string, Check>> = { tests_failed: 'tests', e2e_failed: 'e2e', tests_unavailable: 'tests', e2e_unavailable: 'e2e' };
 // The ownership facts, by the handler of the Implementer step whose bound attempt is the newest; the quality floor's Retry (WorkflowRecovery.command).
 export { floorRetry, floorRetryAsked, OWNERSHIP_FACTS, STOCK_EDGES };

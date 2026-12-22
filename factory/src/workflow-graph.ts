@@ -15,6 +15,7 @@
 // exit to its destination's entry, so the resumed step must lie on every path from the flow's
 // entry; it must also have no `when`, not be disabled, use the same agent binding and not sit in
 // a sibling branch of a parallel group.
+import { takesModel } from './workflow-agent.js';
 import { CLAUDE_EFFORTS, CODEX_EFFORTS, type Group, isGroup, type Node, type Predicate, type Status, type Step, type Template } from './workflow-schema.js';
 
 export type Path = readonly (string | number)[];
@@ -438,6 +439,45 @@ class Checker {
 // or parallel-skills rule.
 export function checkWorkflow(workflow: Template, registered?: ReadonlySet<string>, skillRules = true): Problem[] {
   return new Checker(workflow, registered, skillRules).check();
+}
+
+// The problems of the steps' literal models that no launch can apply, for a workflow checkWorkflow
+// accepted (a loaded layer's; in a frozen snapshot the launch uses its setting): a literal on an agent step
+// whose resolved handler and executor are none of the launches that take one (src/workflow-agent.ts),
+// and different models (absent and null alike) on the children of a parallel group bound to one
+// action handler, whose launches cannot tell them apart (one problem per handler of a group). Each
+// names model fields the workflow holds.
+export function modelProblems(workflow: Template): Problem[] {
+  const { executors = {}, actions = {} } = workflow.bindings;
+  const problems: Problem[] = [];
+  const actionOf = (step: Step): (typeof actions)[string] | undefined => (Object.hasOwn(actions, step.action) ? actions[step.action] : undefined);
+  for (const { node, path } of place(workflow.flow)) {
+    if (!isGroup(node)) {
+      const executor = Object.hasOwn(executors, node.executor) ? executors[node.executor] : undefined;
+      if (typeof node.model === 'string' && executor?.kind === 'agent' && !takesModel(executor, actionOf(node))) {
+        problems.push({ path: [...path, 'model'], message: 'This step\'s launch takes no model.' });
+      }
+      continue;
+    }
+    const byHandler = new Map<string, Array<{ model: Step['model']; path: Path }>>();
+    for (const [index, child] of (node.kind === 'parallel' ? node.children : []).entries()) {
+      const handler = isGroup(child) ? undefined : actionOf(child)?.handler;
+      if (!isGroup(child) && handler !== undefined) {
+        byHandler.set(handler, [...(byHandler.get(handler) ?? []), { model: child.model, path: [...path, 'children', index, 'model'] }]);
+      }
+    }
+    for (const steps of byHandler.values()) {
+      const differs = (step: { model: Step['model'] }): boolean => (step.model ?? null) !== (steps[0]!.model ?? null);
+      if (!steps.some(differs)) {
+        continue;
+      }
+      // Only fields that exist are cited: a child without a model has no line to point at.
+      const written = steps.filter((step) => step.model !== undefined);
+      const [cited, ...alternatives] = [...written.filter(differs), ...written.filter((step) => !differs(step))].map((step) => step.path);
+      problems.push({ path: cited!, message: 'Parallel steps of one handler take the same model.', alternatives });
+    }
+  }
+  return problems;
 }
 
 // The builtin handlers no hook runs on: the delivery steps (their effects are classic's).

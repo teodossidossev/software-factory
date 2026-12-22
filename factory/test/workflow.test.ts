@@ -1008,7 +1008,7 @@ test('planning is left out of the job snapshot: the classic snapshot holds none,
   const digest = (bytes: Buffer): string => (JSON.parse(bytes.toString('utf8')) as { digest: string }).digest;
   assert.equal(digest(one), digest(without));
   // The rest still counts: a change of the flow changes the bytes.
-  assert.notDeepEqual(snapshot(planned([stageLine('s_one')]).replace('session: fresh', 'session: fresh, model: opus')), without);
+  assert.notDeepEqual(snapshot(planned([stageLine('s_one')]).replace('session: fresh', 'session: fresh, effort: high')), without);
 });
 
 // The parts of sf serve's Config the Workflow page's projection reads, at loadConfig's defaults with
@@ -1651,9 +1651,51 @@ test('a literal model only on an agent step, at every layer: the template\'s, an
   // A template step's literal model kept while an overlay moves the step to a builtin executor:
   // the overlay's executor is cited.
   const moved = 'schema_version: 1\nbindings:\n  actions:\n    think: {executor: bot, handler: think}\nextends: mini\n';
-  const withModel = mini(['- {id: a, executor: claude, action: think, model: m}']);
+  const withModel = mini(['- {id: a, executor: claude, action: think, model: m}']).replace('handler: think', 'handler: simplify');
   const movedText = `${moved}steps:\n  a: {executor: bot}\n`;
   assert.deepEqual(await failure(() => buildWorkflow('mini', withModel, { workspace: 'demo', text: movedText })), [`workflows/demo.yaml:${at(movedText, 'executor: bot}')}: steps.a.executor: Only an agent step takes a model.`]);
+});
+
+test('a literal model no launch takes is refused, from an overlay and from a Task override: a step without an agent, an action no launch reads a model for, parallel children of one handler with different models', async () => {
+  const NO_AGENT = 'Only an agent step takes a model.';
+  const NO_LAUNCH = 'This step\'s launch takes no model.';
+  const TWINS = 'Parallel steps of one handler take the same model.';
+  const overlay = (bindings: string[], models: Array<[step: string, model: string]> = []): string => ['schema_version: 1', 'extends: classic', ...bindings,
+    ...(models.length === 0 ? [] : ['steps:', ...models.flatMap(([step, model]) => [`  ${step}:`, `    model: ${model}`])]), ''].join('\n');
+  const arbiter = ['bindings:', '  actions:', '    mr_text: {executor: claude, handler: arbiter}'];
+  const twins = ['bindings:', '  executors:', '    codex: {kind: agent, handler: claude}', '  actions:', '    codex_gate: {executor: codex, handler: claude_review}'];
+  const load = async (text: string, overrides?: string) => loadWorkflow('demo', await settings(text), overrides === undefined ? undefined : taskWorkflow(taskText(`overrides: ${overrides}`), TASK));
+  for (const [bindings, step, message] of [[[], 'tests', NO_AGENT], [arbiter, 'mr_text', NO_LAUNCH], [twins, 'claude_review', TWINS]] as Array<[string[], string, string]>) {
+    const text = overlay(bindings, [[step, 'opus']]);
+    assert.deepEqual(await failure(() => load(text)), [`workflows/demo.yaml:${at(text, 'model: opus')}: steps.${step}.model: ${message}`]);
+    assert.deepEqual(await failure(() => load(overlay(bindings), `${step}:model=opus`)), [`${TASK}: overrides entry 1: ${message}`]);
+    // Null is the same as no model.
+    await load(overlay(bindings, [[step, 'null']]));
+  }
+  // Two literals that differ are refused too, one model on both is not.
+  await assert.rejects(load(overlay(twins, [['claude_review', 'opus'], ['codex_gate', 'sonnet']])), WorkflowError);
+  await load(overlay(twins, [['claude_review', 'opus'], ['codex_gate', 'opus']]));
+  await load(overlay(twins), 'claude_review:model=opus, codex_gate:model=opus');
+});
+
+test('parallel children of one handler with different models: the model field that exists is cited, the one a patch set first', async () => {
+  const TWINS = 'Parallel steps of one handler take the same model.';
+  const group = (...models: string[]): string => mini([`- {id: p, kind: parallel, children: [${models.map((model, index) => `{id: s${index}, executor: claude, action: think${model}}`).join(', ')}]}`]).replace('handler: think', 'handler: simplify');
+  const cites = async (text: string, needle: string, child: number): Promise<void> => {
+    assert.deepEqual(await failure(() => buildWorkflow('mini', text)), [`mini.yaml:${at(text, needle)}: flow.children.0.children.${child}.model: ${TWINS}`]);
+  };
+  // The first child's literal, the others without a model: one diagnostic, at the literal.
+  await cites(group(', model: one', ''), 'model: one', 0);
+  await cites(group(', model: one', '', ''), 'model: one', 0);
+  await cites(group('', ', model: two'), 'model: two', 1);
+  await cites(group(', model: one', ', model: two'), 'model: two', 1);
+  await cites(group(', model: one', ', model: null'), 'model: null', 1);
+  buildWorkflow('mini', group('', ', model: null'));
+  // An overlay's patch is cited before the template's fields, whichever child it sets.
+  for (const [text, step, model] of [[group(', model: one', ', model: one'), 's0', 'null'], [group(', model: one', ', model: one', ', model: one'), 's1', 'null'], [group('', ''), 's0', 'two']] as const) {
+    const overlay = `schema_version: 1\nextends: mini\nsteps:\n  ${step}: {model: ${model}}\n`;
+    assert.deepEqual(await failure(() => buildWorkflow('mini', text, { workspace: 'demo', text: overlay })), [`workflows/demo.yaml:${at(overlay, 'model')}: steps.${step}.model: ${TWINS}`]);
+  }
 });
 
 test('Task overrides: resume references are checked again, cited at the entry that breaks them', async () => {

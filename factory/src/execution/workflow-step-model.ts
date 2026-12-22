@@ -1,0 +1,135 @@
+// The model each agent launch of a job requests, while its run is on the workflow engine: its step's in
+// the workflow frozen at the claim (src/workflow-agent.ts's resolveWorkflowModel: the literal, else the
+// setting the action binding names), for the reviewers' launches (launchModel) and each Implementer
+// turn (turnModel). Everywhere else the factory setting of the launch: a classic claim, a run pinned to
+// the classic engine (in job.json or in its checkpoint) and a launch whose step is not found.
+//
+// The run is read from the job's folder as the launch starts, never from the caller's copy of the job.
+// A launch never stops over its model. A file of the run that cannot be read is logged and leaves the
+// setting. So does a step that holds what the loader refuses (src/workflow-graph.ts's modelProblems),
+// which only a snapshot frozen before that check can.
+import { type ModelLaunch, resolveWorkflowModel, takesModel } from '../workflow-agent.js';
+import type { Job } from '../jobs.js';
+import { READ_ONLY_SCRUB } from '../workflow-checkpoint-budget.js';
+import { activeAttempts, type WorkflowCheckpointV1 } from '../workflow-checkpoint-schema.js';
+import { WorkflowCheckpointStore } from '../workflow-checkpoint.js';
+import { SKIPPED } from '../workflow-conditions.js';
+import { place } from '../workflow-graph.js';
+import { type Group, isGroup, type Step } from '../workflow-schema.js';
+import { readVerifiedSnapshot } from '../workflow-snapshot.js';
+import type { EffectiveWorkflow } from '../workflow.js';
+import type { JobStorePort, SettingsPort } from './ports.js';
+import { jobEngine, runEngine } from './workflow-dispatch.js';
+
+// What the selection reads: the job's files, the engine selector and the factory's model settings.
+export interface StepModelPorts {
+  store: Pick<JobStorePort, 'jobs'>;
+  settings: Pick<SettingsPort, 'config' | 'engine'>;
+}
+
+// A launch's model as requested (undefined: the provider's own default) and whether the frozen step
+// holds it as a literal.
+export interface StepModel {
+  model: string | undefined;
+  literal: boolean;
+}
+
+const TURN_HANDLERS: readonly string[] = ['implement', 'fix', 'mr_text'] satisfies ModelLaunch[];
+
+// A step of the frozen flow: its resolved action handler and the group it is a child of.
+interface FrozenStep { step: Step; handler: string | undefined; parent: Group | undefined }
+
+// The frozen run a selection reads, its steps in flow order; checkpoint: undefined when there is none yet.
+interface FrozenRun { workflow: EffectiveWorkflow; steps: FrozenStep[]; checkpoint: WorkflowCheckpointV1 | undefined }
+
+// The factory setting a launch uses without a frozen step.
+function settingOf(ports: StepModelPorts, handler: ModelLaunch): StepModel {
+  const { config } = ports.settings;
+  return { model: handler === 'codex_gate' ? config.codexModel : TURN_HANDLERS.includes(handler) ? config.model : config.reviewModel, literal: false };
+}
+
+// The job's run while it is on the workflow engine (the file's header); undefined otherwise.
+async function frozenRun(ports: StepModelPorts, given: Job): Promise<FrozenRun | undefined> {
+  const { workspace, ticket } = given;
+  try {
+    const job = await ports.store.jobs.read(workspace, ticket);
+    if (job === undefined || job.created_at !== given.created_at || runEngine(ports.settings.engine ?? jobEngine, job) !== 'workflow') {
+      return undefined;
+    }
+    const dir = ports.store.jobs.dir(workspace, ticket);
+    const snapshot = await readVerifiedSnapshot(dir, jobEngine(job));
+    const checkpoint = await new WorkflowCheckpointStore(dir, job, READ_ONLY_SCRUB).load();
+    if (snapshot === undefined || checkpoint?.superseded !== undefined) {
+      return undefined;
+    }
+    const { workflow } = snapshot.payload;
+    const actions = workflow.bindings.actions ?? {};
+    const steps = place(workflow.flow).flatMap(({ node, ancestors }): FrozenStep[] => (isGroup(node) ? [] : [{
+      step: node, handler: Object.hasOwn(actions, node.action) ? actions[node.action]!.handler : undefined, parent: ancestors.at(-2) as Group | undefined,
+    }]));
+    return { workflow, steps, checkpoint };
+  } catch (error) {
+    console.error(`${workspace}/${ticket}: the workflow run cannot be read; the launch uses the factory's model setting:`, error);
+    return undefined;
+  }
+}
+
+// The model of the frozen step a launch runs for; the setting without one, and for a step the loader
+// would refuse now: a literal its launch does not take, or parallel steps of one handler that differ.
+function modelOf(ports: StepModelPorts, run: FrozenRun | undefined, at: FrozenStep | undefined, launch: ModelLaunch): StepModel {
+  if (run === undefined || at === undefined) {
+    return settingOf(ports, launch);
+  }
+  const { step, handler, parent } = at;
+  const { executors = {}, actions = {} } = run.workflow.bindings;
+  const action = Object.hasOwn(actions, step.action) ? actions[step.action] : undefined;
+  const literal = typeof step.model === 'string';
+  const untaken = literal && !takesModel(Object.hasOwn(executors, step.executor) ? executors[step.executor] : undefined, action);
+  const differs = parent?.kind === 'parallel' && run.steps.some((other) => other.parent === parent && other.handler === handler && (other.step.model ?? null) !== (step.model ?? null));
+  return untaken || differs ? settingOf(ports, launch) : { model: resolveWorkflowModel(step, action, ports.settings.config), literal };
+}
+
+const stepOf = (run: FrozenRun, stepId: string): FrozenStep | undefined => run.steps.find((each) => each.step.id === stepId);
+
+// The step of one of the handlers the workflow stands on: one whose attempt runs (the cursor's, or a
+// child's of a parallel attempt), else the cursor's own.
+function standing(run: FrozenRun, handlers: readonly string[]): FrozenStep | undefined {
+  const { checkpoint } = run;
+  if (checkpoint === undefined) {
+    return undefined;
+  }
+  const running = [...activeAttempts(checkpoint)].map((id) => checkpoint.attempts[id]).filter((record) => record?.disposition === 'active').map((record) => record!.stepId);
+  return [...running, checkpoint.position.stepId].map((id) => stepOf(run, id)).find((each) => each?.handler !== undefined && handlers.includes(each.handler));
+}
+
+// The simplification step of a pass that starts while the workflow stands on Clean: the first enabled
+// one after it in flow order.
+function afterClean(run: FrozenRun): FrozenStep | undefined {
+  const clean = run.steps.findIndex((each) => each.step.id === run.checkpoint?.position.stepId && each.handler === 'clean');
+  return clean < 0 ? undefined : run.steps.slice(clean + 1).find((each) => each.handler === 'simplify' && each.step.enabled !== false);
+}
+
+// The Implementer step whose attempt started last; a parallel child settled as skipped never ran.
+function lastRan(run: FrozenRun): FrozenStep | undefined {
+  const { attempts = {}, joins = {} } = run.checkpoint ?? {};
+  const skipped = new Set(Object.values(joins).flatMap((join) => join.completions.flatMap((done) => [done.result, ...done.descendantResults]))
+    .filter((result) => result.status === SKIPPED).map((result) => result.attempt));
+  const last = Object.entries(attempts).filter(([id, record]) => !skipped.has(id) && TURN_HANDLERS.includes(stepOf(run, record.stepId)?.handler ?? ''))
+    .sort(([, a], [, b]) => Date.parse(a.startedAt) - Date.parse(b.startedAt)).at(-1);
+  return last === undefined ? undefined : stepOf(run, last[1].stepId);
+}
+
+// The model of a reviewer's launch, read as it starts: the step's it runs for.
+export async function launchModel(ports: StepModelPorts, job: Job, handler: ModelLaunch): Promise<StepModel> {
+  const run = await frozenRun(ports, job);
+  const at = run === undefined ? undefined : standing(run, [handler]) ?? (handler === 'simplify' ? afterClean(run) : undefined);
+  return modelOf(ports, run, at, handler);
+}
+
+// The model of an Implementer turn, read once as the turn is taken from its session's queue: the
+// Implementer step's the workflow stands on, else the one's that ran last, else Implement's.
+export async function turnModel(ports: StepModelPorts, job: Job): Promise<StepModel> {
+  const run = await frozenRun(ports, job);
+  const at = run === undefined ? undefined : standing(run, TURN_HANDLERS) ?? lastRan(run) ?? run.steps.find((each) => each.handler === 'implement');
+  return modelOf(ports, run, at, 'implement');
+}

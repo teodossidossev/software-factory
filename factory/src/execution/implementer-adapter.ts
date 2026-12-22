@@ -40,6 +40,7 @@ import { stepHandler } from './workflow-dispatch-adapters.js';
 import { jobEngine, runEngine } from './workflow-dispatch.js';
 import { checkpointStore } from './workflow-dispatch-recovery.js';
 import { attemptSessions, identityOf, settleSessions } from './workflow-sessions.js';
+import { turnModel } from './workflow-step-model.js';
 import { admitConflictTurn } from '../turn-admission.js';
 
 // A workflow job's turn that ended with its chain going on (a continuation after the turn limit, a
@@ -278,8 +279,10 @@ class ImplementerAdapter {
     const toolStallMin = config.toolStallMin ?? DEFAULT_TOOL_STALL_MIN;
     this.session = new ImplementerSession(
       {
-        cwd, maxTurns: config.maxTurns, claudePath: config.claudePath, sessionId: job.session_id ?? undefined, sandbox: config.sandbox, model: config.model,
+        cwd, maxTurns: config.maxTurns, claudePath: config.claudePath, sessionId: job.session_id ?? undefined, sandbox: config.sandbox,
         turnLimitContinues: config.turnLimitContinues,
+        // Each turn's model: its step's while the run is on the workflow engine, else SF_MODEL (workflow-step-model.ts).
+        turnModel: async () => (await turnModel(ports, job)).model,
         // The watch of the turns' Bash calls; SF_TOOL_STALL_MIN=0 leaves it out.
         ...(toolStallMin > 0 ? { toolStall: { afterMs: toolStallMin * 60_000 } } : {}),
         // sf smoke's probe only, in mode dontAsk: undefined and false for every real job's state directory.
@@ -376,7 +379,7 @@ class ImplementerAdapter {
       const { config } = this.#ports.settings;
       try {
         const scrub = new Redactor({ cwd: this.#cwd, secrets: await factoryTokens({ stateDir: config.stateDir }) });
-        ref = await recordImplementerResult(this.#dir, turnResult(finished, { iteration: turn.iteration, kind: turn.kind, endedAt: at, model: config.model, limit }, scrub));
+        ref = await recordImplementerResult(this.#dir, turnResult(finished, { iteration: turn.iteration, kind: turn.kind, endedAt: at, model: finished.requested, limit }, scrub));
       } catch { // the record only: logged, the classic outcome stands
         this.#gap();
       }

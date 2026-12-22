@@ -50,8 +50,10 @@ export interface SessionOptions {
   // Claude Code's sandbox for every turn, and the bwrap wrapper of its process (session-wrapper.ts)
   // under the path denials' lists; undefined (SF_SANDBOX=off) runs without either, as the gate does.
   sandbox?: SandboxSettings | undefined;
-  // The model option of query(); undefined leaves the user's Claude Code default.
+  // The model option of query(); undefined leaves the user's Claude Code default. turnModel: each turn's own in its
+  // place, asked once as the turn starts and kept over its sandbox restarts.
   model?: string | undefined;
+  turnModel?: (() => Promise<string | undefined>) | undefined;
   // Continuations after a turn limit per chain (SF_TURN_LIMIT_CONTINUES); default 0.
   turnLimitContinues?: number | undefined;
   // Builds the session's path denials (src/sandbox-denials.ts) for its temporary folder and the files the turn's guarded launch
@@ -96,9 +98,8 @@ export const STREAM_GRACE_MS = 120_000;
 // A factory turn is synchronous: it waits for its commands.
 export const SESSION_SHELL_ENV = { BASH_DEFAULT_TIMEOUT_MS: '1200000', BASH_MAX_TIMEOUT_MS: '3600000', CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: '1' } as const;
 
-// How long after a query's end its orphaned sandboxes are looked for: the query is aborted
-// as it ends, and Claude Code's process, whose sandboxes are orphaned only once it has exited, may
-// take that long.
+// How long after a query's end its orphaned sandboxes are looked for: Claude Code's process, whose
+// sandboxes are orphaned only once it has exited, may take that long.
 const REAP_AFTER_QUERY_MS = 3_000;
 
 // The settings every Claude session of a job passes on top of its own: no hook from a settings
@@ -189,10 +190,10 @@ export interface StartedTurn { attempt: string; startedAt: string; continued: nu
 // src/turn-failure.ts); or closed (interrupted).
 export type TurnEnd = { kind: 'done' } | { kind: 'turn_limit'; continued: boolean } | { kind: 'stall'; resent: boolean } | ({ kind: 'failed'; code: string; message: string } & Diagnostics) | { kind: 'interrupted' };
 
-// A finished turn and what the SDK reported of it: its last result (also one an error or the close
-// followed), the model its init named, and its USD as the session's running total minus the total
-// before it (0 for a new session; null when either is unknown).
-export interface FinishedTurn extends StartedTurn { end: TurnEnd; result: SDKResultMessage | undefined; model: string | undefined; costUsd: number | null }
+// A finished turn, the model it requested, and what the SDK reported of it: its last result (also one an
+// error or the close followed), the model its init named, and its USD as the session's running total
+// minus the total before it (0 for a new session; null when either is unknown).
+export interface FinishedTurn extends StartedTurn { end: TurnEnd; requested?: string | undefined; result: SDKResultMessage | undefined; model: string | undefined; costUsd: number | null }
 
 // What turnFinished settled: the turn's result file, the time of its settlement (at, also without a
 // limit) and, for a usage limit or an expired login, the limit with its absolute reset (its at: when it
@@ -306,13 +307,11 @@ export class ImplementerSession {
   #drained: Promise<void> = Promise.resolve();
   // The path denials, once the first turn has built them (again for a new folder).
   #denials: PathDenials | undefined;
-  // The session's own temporary folder (CLAUDE_CODE_TMPDIR of every query), made by its first turn
-  // and kept for the session's life, replaced by a new one at the start of a turn when it was
-  // removed meanwhile: removed when the session is closed, when it is dropped without being closed
-  // (once collected, droppedSessions) or when its process exits.
+  // The session's own temporary folder (CLAUDE_CODE_TMPDIR of every query), made by its first turn and
+  // again by one that finds it gone; removed on close(), once collected (droppedSessions) or at exit.
   #tmp: string | undefined;
-  // What the SDK reported of the turn running (or last run): its last result and its init's model.
-  #seen: { result?: SDKResultMessage; model?: string } = {};
+  // The turn running (or last run): the model it requests, and the SDK's last result and its init's model.
+  #seen: { requested?: string | undefined; result?: SDKResultMessage; model?: string } = {};
   // The session's running USD total after the last turn; null when unknown (a resumed session's
   // first turn in this driver, a turn without one).
   #costTotal: number | null = null;
@@ -466,13 +465,13 @@ export class ImplementerSession {
   // The end of a turn, told to turnFinished with what the SDK reported; its USD is the running
   // total's growth, null when either total is unknown (as claudeUsage: a zero only beside known tokens).
   async #settle(started: StartedTurn, end: TurnEnd): Promise<void> {
-    const { result, model } = this.#seen;
+    const { requested, result, model } = this.#seen;
     const total = result === undefined ? null : claudeUsage(result).costUsd;
     const costUsd = total === null || this.#costTotal === null ? null : Math.round((total - this.#costTotal) * 1e6) / 1e6;
     this.#costTotal = total;
     this.#settled = undefined;
     try {
-      this.#settled = (await this.#hooks.turnFinished?.({ ...started, end, result, model, costUsd })) ?? undefined;
+      this.#settled = (await this.#hooks.turnFinished?.({ ...started, end, requested, result, model, costUsd })) ?? undefined;
     } catch (error) {
       console.error(error);
     }
@@ -575,9 +574,11 @@ export class ImplementerSession {
     return failure === undefined ? undefined : sandboxFailure(failure, (wrapper as WrappedSpawn).vanished(), undefined, undefined, (wrapper as WrappedSpawn).configBindFailure());
   }
 
-  // The prompt told once, then the start, begun again as restartOnVanished says; each restart goes to sandboxRestarted.
+  // The turn's model asked and its prompt told once, then the start, begun again as restartOnVanished says; each restart goes to sandboxRestarted.
   async #turn(next: Queued, attempt: string): Promise<TurnResult> {
+    const { model, turnModel } = this.#options;
     this.#calls = [];
+    this.#seen.requested = turnModel === undefined ? model : await turnModel();
     await this.#hooks.prompt(next.prompt, next.continued, next.images, next.by, next.said, next.say, attempt, next.launch);
     return restartOnVanished("The Implementer's sandbox", () => this.#start(next, attempt), () => {
       this.#denials = this.#closed ? this.#denials : undefined;
@@ -594,18 +595,14 @@ export class ImplementerSession {
     if (this.#closed) {
       throw new TurnError('closed', 'The session was closed before the turn started.');
     }
-    // A folder removed since the last turn (the sweep of a factory in another pid namespace that
-    // shares /tmp, a /tmp cleaner): forgotten, with the denials that keep it, so that a new one is
-    // made below and the denials built again for it. Its path is never made again by name: another
-    // account may have taken it.
+    // A folder removed since the last turn (another factory's sweep, a /tmp cleaner): forgotten with its
+    // denials, both made anew below. Its path is never made again by name: another account may hold it.
     if (this.#tmp !== undefined && (await missing(this.#tmp))) {
       const gone = this.#tmp;
       this.#tmp = undefined;
       this.#denials = undefined;
       droppedSessions.unregister(this);
-      // Out of the folders removed at exit, nothing removed at its path: whatever is there now is
-      // not the session's.
-      forgetSessionTmp(gone);
+      forgetSessionTmp(gone); // nothing is removed at its path: whatever is there now is not the session's
       console.error("The Implementer session's temporary folder was removed between two turns; the next turn runs in a new one.");
     }
     // The session's temporary folder, before its path denials, which keep it.
@@ -631,8 +628,7 @@ export class ImplementerSession {
     this.#abort = abortController;
     const wrapper = await this.#wrapper(launch, denials, this.#tmp, abortController.signal); // A guarded wrapper holds its scratch's lease until the turn's end: a failed prompt read gives it back. Its pinned skills' instructions go first.
     const input = await promptInput(wrapper !== undefined && 'observe' in wrapper ? wrapper.prompt(prompt) : prompt, images).catch(async (error: unknown) => { await (wrapper !== undefined && 'observe' in wrapper ? wrapper.dispose() : undefined); throw error; });
-    // Closed while the folder, the denials or the wrapper were made (an abort): no turn starts.
-    // close() waits for this drain, then removes the folder made here.
+    // Closed meanwhile (an abort): no turn starts; close() waits for this drain, then removes the folder made here.
     if (this.#closed) {
       await (wrapper !== undefined && 'observe' in wrapper ? wrapper.dispose() : undefined);
       throw new TurnError('closed', 'The session was closed before the turn started.');
@@ -669,7 +665,7 @@ export class ImplementerSession {
         ...(sandbox !== undefined ? { sandbox } : {}),
         // The file-tool guard, in every permission mode.
         ...(denials?.hooks !== undefined ? { hooks: denials.hooks } : {}),
-        ...(this.#options.model !== undefined ? { model: this.#options.model } : {}),
+        ...(this.#seen.requested !== undefined ? { model: this.#seen.requested } : {}),
         ...(this.#options.claudePath !== undefined ? { pathToClaudeCodeExecutable: this.#options.claudePath } : {}),
         ...(spawnTracked !== undefined ? { spawnClaudeCodeProcess: spawnTracked } : {}),
       },
@@ -753,9 +749,8 @@ export class ImplementerSession {
       watch?.stop();
       clearTimeout(grace);
       input.done();
-      // A turn that got its result, neither closed nor stalled: its during hooks settle first (bounded by
-      // their own limits), so the abort below never cancels a failure still on its way (an error is thrown
-      // again by #resulted); a closed session, an aborted turn or a stall cancelled them at once.
+      // A turn that got its result, neither closed nor stalled: its during hooks settle first (within their own
+      // limits), so the abort below never cancels a failure still on its way (thrown again by #resulted).
       if (result !== undefined && !this.#closed && !abortController.signal.aborted && wrapper !== undefined && 'observe' in wrapper) await wrapper.launch.hooks?.settled().catch(() => undefined);
       // Ends the child process when the turn stopped early (a mismatch or an error); a guarded turn's lease goes back once it was reaped.
       abortController.abort();

@@ -19,9 +19,10 @@
 // A conflict goes to recovery at once; a failed or timed-out check retries once on a calm machine (the 5-minute load below availableParallelism, sampled every
 // 30 s) or after 30 minutes, then goes to recovery with its diagnostic and output tail (auto-land-recovery.ts); a cancelled check leaves the job pushed; any
 // other refusal leaves the revision to the user. After the archive: ten quiet planner minutes (at most two hours), then a detached `sf update --landing <id>`
-// (src/update.ts); a failure holds the run queue on a free queue only, and the landing's own hold (ownHold) is released by the landing alone.
+// (src/update.ts); a failure holds the run queue on a free queue only, and the landing's own hold (ownHold) is released by the landing alone. With
+// auto_land_update false (read live after the archive and at every pass of the wait, until the updater is launched) the landing finishes at once instead.
 import { createHash } from 'node:crypto';
-import { lstat, mkdir, open, readdir, readFile } from 'node:fs/promises';
+import { appendFile, lstat, mkdir, open, readdir, readFile } from 'node:fs/promises';
 import { availableParallelism, loadavg } from 'node:os';
 import { join } from 'node:path';
 import * as z from 'zod/v4';
@@ -33,7 +34,7 @@ import { runGit } from '../git.js';
 import type { AutoLandAction } from '../job-events.js';
 import { type Job, type JobMr, type JobStore, now } from '../jobs.js';
 import { Redactor, scrubCredentials } from '../redact.js';
-import type { Workspace } from '../registry.js';
+import { landingUpdatesOff, loadRegistry, type Workspace } from '../registry.js';
 import type { MergeCheckObservation } from '../merge-check.js';
 import type { DependencyRow } from '../setup.js';
 import type { TicketRef } from '../task-file.js';
@@ -58,6 +59,8 @@ export const PASS_EVERY_MS = 5_000, CHECK_RETRY_CAP_MS = 30 * 60_000, LOAD_SAMPL
 export const CONTINUES_REFUSAL = "continues another ticket's MR: lands by hand", CANARY_REFUSAL = 'a workflow canary of a classic workspace: waits for the switch to the workflow engine, or lands by hand';
 // The updater's outcomes that hold the queue and finish the landing: a failed build, rollback or smoke, a restart not come back, an interruption.
 const HOLD_CODES: readonly string[] = ['update_failed', 'rollback_failed', 'smoke_failed', 'serve_not_started', 'update_interrupted'];
+// The result of a landing finished without an update (auto_land_update false).
+export const UPDATE_OFF_CODE = 'auto_land_update_off', UPDATE_OFF_REASON = 'Automatic landing updates are off.';
 
 const iso = z.iso.datetime();
 export const FULL_OID = /^[0-9a-f]{40}([0-9a-f]{24})?$/u, oid = z.string().regex(FULL_OID);
@@ -234,6 +237,8 @@ export interface AutoLandPorts {
   notify(workspace: string, ticket: string, action: AutoLandAction, detail: string): void;
   // origin's tip of the branch ('' when unreadable) and whether origin's fetched base contains the commit; default: Git in the checkout under its Git lock.
   remoteTip?: (workspace: Workspace, branch: string) => Promise<string>; baseContains?: (workspace: Workspace, base: string, sha: string) => Promise<boolean>;
+  // Whether the landing updates are off now (landingUpdatesOff); default: the registry file, read without its checkouts.
+  updatesOff?: () => Promise<boolean>;
   // The clock (ms), the 5-minute load average and the parallelism it is compared with, the log.
   clock?: () => number; load?: () => number; parallelism?: () => number; log?: (line: string) => void;
 }
@@ -622,7 +627,7 @@ export class AutoLand {
   }
 
   // The archive: the job (still of the key) archived with its Task file; one archived before an
-  // interruption is found by its created_at and its Task file's move resumed. Then the planner wait.
+  // interruption is found by its created_at and its Task file's move resumed. Then the planner wait, or the finish when updates are off.
   async #archive(id: string, start: LandingRecord): Promise<void> {
     const { jobs } = this.#ports;
     const { workspace, ticket, created_at } = start.key;
@@ -649,6 +654,60 @@ export class AutoLand {
       this.#ports.notify(workspace, ticket, 'archived', scrubDetail(`Merged and archived (${archived}).`, this.#ports.stateDir));
     } catch (error) {
       this.#logOnce(`archive ${id}`, `${workspace}/${ticket}: the landed job could not be archived yet: ${error instanceof Error ? error.message : String(error)}`);
+      return;
+    }
+    await this.#withoutUpdate(id, record);
+  }
+
+  // An archived landing whose updater is not launched, by the workspace's auto_land_update now: off, its result recorded first (a later pass completes
+  // it whatever the setting says then), its update_skipped event once, then finished. Whether the update must not start in this pass: finished, or tried
+  // again at the next pass, as the registry (the setting is not known) or the job's log (the event is not known to be there) cannot be read or written.
+  // The registry alone is read, never the checkout. A workspace no longer registered has no setting: updates on.
+  async #withoutUpdate(id: string, start: LandingRecord): Promise<boolean> {
+    const { workspace, ticket } = start.key;
+    let record = start;
+    if (record.result?.code !== UPDATE_OFF_CODE) {
+      try {
+        if (!(await (this.#ports.updatesOff ?? (async () => landingUpdatesOff(await loadRegistry())))())) return false;
+      } catch (error) {
+        this.#logOnce(`update setting ${id}`, `${workspace}/${ticket}: the update waits, auto_land_update cannot be read: ${error instanceof Error ? error.message : String(error)}`);
+        return true;
+      }
+      record = await this.#write(id, { ...record, result: { code: UPDATE_OFF_CODE, reason: UPDATE_OFF_REASON } });
+    }
+    try {
+      await this.#tellSkipped(id, record);
+    } catch (error) {
+      this.#logOnce(`update skipped ${id}`, `${workspace}/${ticket}: the landing waits, its update_skipped event could not be confirmed or written: ${error instanceof Error ? error.message : String(error)}`);
+      return true;
+    }
+    await this.#finish(id, record);
+    return true;
+  }
+
+  // The archived job's update_skipped event, unless its log has it already; a last line without its newline is closed first, the event itself too, as the
+  // Stream shows closed lines only (followLines). Throws while the log cannot be read or written; an archived job whose directory is gone has no Stream.
+  async #tellSkipped(id: string, record: LandingRecord): Promise<void> {
+    const { jobs } = this.#ports;
+    const { workspace, ticket, iteration } = record.key;
+    const name = archivedName(record) ?? ticket;
+    const missing = (error: unknown): boolean => (error as NodeJS.ErrnoException).code === 'ENOENT';
+    const text = await readFile(jobs.eventsPath(workspace, name), 'utf8').catch((error: unknown) => (missing(error) ? '' : Promise.reject(error)));
+    const told = text.split('\n').some((line) => {
+      try {
+        const event = JSON.parse(line) as { type?: unknown; action?: unknown; landing_id?: unknown } | null;
+        return event?.type === 'auto_land' && event.action === 'update_skipped' && event.landing_id === id;
+      } catch { // an empty or cut-off line is no event
+        return false;
+      }
+    });
+    try {
+      if (text !== '' && !text.endsWith('\n')) await appendFile(jobs.eventsPath(workspace, name), '\n');
+      if (told) return;
+      await jobs.appendEvent(workspace, name, { ts: now(), iteration, type: 'auto_land', action: 'update_skipped', landing_id: id, detail: UPDATE_OFF_REASON });
+    } catch (error) {
+      if (!missing(error)) throw error;
+      this.#log(`${workspace}/${ticket}: the archived job is gone, so its update_skipped event is written nowhere.`);
     }
   }
 
@@ -664,6 +723,7 @@ export class AutoLand {
       }
       return;
     }
+    if (await this.#withoutUpdate(id, record)) return;
     // Quiet since the archive (the deadline less the cap) and since the planners' last activity, whichever is later.
     const deadline = record.update_deadline === null ? this.#now() : Date.parse(record.update_deadline);
     const quietSince = Math.max(deadline - UPDATE_CAP_MS, (await this.#ports.plannerActivity()) ?? Number.NEGATIVE_INFINITY);

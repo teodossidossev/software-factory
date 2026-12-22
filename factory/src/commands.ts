@@ -18,7 +18,7 @@ import { localTime } from './local-time.js';
 import { NORMS_ANSWERS, NORMS_COMMANDS } from './norms.js';
 import { SHA256 } from './plan-approval.js';
 import { MAX_RUNNING, MIN_RUNNING, ON_LIMIT_RULES, type QueueView, type RunQueue } from './queue.js';
-import { WORKSPACE_NAME_DESCRIPTION, WORKSPACE_NAME_PATTERN } from './registry.js';
+import { landingUpdatesOff, loadRegistry, WORKSPACE_NAME_DESCRIPTION, WORKSPACE_NAME_PATTERN } from './registry.js';
 import { CHECKS_ANSWERS, CHECKS_COMMANDS } from './rule-checks.js';
 import type { Setup } from './setup.js';
 import { ROLES } from './skill-roles.js';
@@ -106,7 +106,15 @@ export const COMMANDS = {
   queueList: {
     name: 'queue list', args: [], openWhileUpdating: true,
     description: 'The run queue: the limit of jobs at once, the running count, held or not (by hand, or by a job parked on a usage limit), the rule at a limit\'s reset, and the queued tickets in order with what each waits for, and the starts that failed',
-    run: (s) => s.queue.view(),
+    // landing_updates_off only while it applies, by the registry as it is now; one that cannot be read
+    // (logged) leaves the line out and the queue still shown.
+    run: async (s) => {
+      const off = await loadRegistry().then(landingUpdatesOff, (error: unknown) => {
+        console.error(`sf queue list: whether the landing updates are off is not known: ${error instanceof Error ? error.message : String(error)}`);
+        return false;
+      });
+      return { ...(await s.queue.view()), ...(off ? { landing_updates_off: true } : {}) };
+    },
   },
   queueAdd: {
     name: 'queue add', args: ['<workspace>', '<ticket>'], flags: ['--at N'],
@@ -545,14 +553,15 @@ function resultLines(result: Result): string[] {
   return Object.entries(result).map(([key, value]) => `${key}: ${show(value)}`);
 }
 
-// sf queue list: the limit, the running count, held or not, the entries in order with what each
-// waits for, the next one to start and the starts that failed.
-function queueLines(view: QueueView): string[] {
+// sf queue list: the limit, the running count, held or not, the landing updates when they are off, the
+// entries in order with what each waits for, the next one to start and the starts that failed.
+function queueLines(view: QueueView & { landing_updates_off?: true }): string[] {
   const ref = (row: { workspace: string; ticket: string }): string => `${row.workspace}/${row.ticket}`;
   const lines = [
     `limit: ${view.max_running} job${view.max_running === 1 ? '' : 's'} at once`,
     `running: ${view.running}`,
     `held: ${view.held ? `yes${view.hold_reason !== null ? ` (${view.hold_reason})` : ''}` : 'no'}`,
+    ...(view.landing_updates_off === true ? ['Landing updates are off.'] : []),
     // The limit hold: parked jobs hold the queue, whatever the hold by hand.
     ...(view.limit_hold !== null ? [`usage limit: ${view.limit_hold.parked} parked job${view.limit_hold.parked === 1 ? ' holds' : 's hold'} the queue${view.limit_hold.resets_at !== null ? `, resets at ${localTime(view.limit_hold.resets_at)}` : ''}`] : []),
     `on limit reset: ${view.on_limit}`,

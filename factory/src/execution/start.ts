@@ -16,7 +16,7 @@ import { buildsOnPoint, buildsOnTarget, notReadyAtStart } from '../builds-on.js'
 import { startBranch, taskContinues } from '../continues.js';
 import { checkTransition, claudeReviews, type Handover, type Job, type JobState, now, RESTARTABLE_STATES, runningJobs, TERMINAL_STATES } from '../jobs.js';
 import { resolveTarget } from '../mr.js';
-import { copyKept, type Kept, logKeptStays } from './kept-files.js';
+import { type Carried, carryKept, type Kept, logKeptStays } from './kept-files.js';
 import { removeSandboxPlaceholders } from '../placeholders.js';
 import { checkPlanApproval } from '../plan-approval.js';
 import { factoryPrompt } from '../prompts.js';
@@ -380,18 +380,19 @@ export class StartPart {
   }
 
   // The claimed job's worktree, then its first turn. kept (sf restart --keep-files): the previous job's files, saved
-  // aside, copied into the worktree before the first turn, whose prompt names only those copied (kept in the result);
-  // the directory goes once they are copied, and stays when the job could not start (named in the error) or a file was
-  // not saved or copied (named in the log, src/execution/kept-files.ts). queued (the run queue's own start): a fetch of
+  // aside, carried into the worktree before the first turn from earlierBase, the previous job's base commit: copied, or
+  // merged when the base changed them since; the prompt names those written (kept in the result) and those the base had changed;
+  // the directory goes once they are carried over, and stays when the job could not start (named in the error) or a file was
+  // not saved or carried over (named in the log, src/execution/kept-files.ts). queued (the run queue's own start): a fetch of
   // the start branch that fails (fetch_failed, before any branch or worktree exists) removes the record claimed, so no
   // job is left and the queue tries again (src/queue.ts).
   // blocked: a failure that stops the launch before its Git lock (Restart's lock left held), handled as Git's.
-  async #launch(claimed: Claimed, { kept, queued = false, blocked }: { kept?: Kept; queued?: boolean; blocked?: FactoryError } = {}): Promise<{ branch: string; state: JobState; check_after_minutes: number; worktree: string; kept?: string[] }> {
+  async #launch(claimed: Claimed, { kept, earlierBase = null, queued = false, blocked }: { kept?: Kept; earlierBase?: string | null; queued?: boolean; blocked?: FactoryError } = {}): Promise<{ branch: string; state: JobState; check_after_minutes: number; worktree: string; kept?: string[] }> {
     const { workspace, ticket, base, continues, buildsOn, branch, worktree } = claimed;
     const keptNote = kept !== undefined && (kept.paths.length > 0 || kept.skipped) ? ` The files kept from the previous job are in ${kept.dir}.` : '';
-    let copied: Awaited<ReturnType<typeof copyKept>> | undefined;
-    // A start that fails before copyKept (which logs it itself) still names a kept directory that a skip keeps.
-    const keptStays = (): void => (kept?.skipped === true && copied === undefined ? logKeptStays(kept.dir, `${workspace.name}/${ticket}`) : undefined);
+    let carried: Carried | undefined;
+    // A start that fails before carryKept (which logs it itself) still names a kept directory that a skip keeps.
+    const keptStays = (): void => (kept?.skipped === true && carried === undefined ? logKeptStays(kept.dir, `${workspace.name}/${ticket}`) : undefined);
     let baseCommit: string;
     try {
       if (blocked !== undefined) {
@@ -446,14 +447,15 @@ export class StartPart {
       }
       const findings = await this.#storeFindings(workspace.name, ticket);
       job = { ...job, findings_checklist: findings === '' ? null : createHash('sha256').update(findings, 'utf8').digest('hex') };
-      copied = kept === undefined ? undefined : await copyKept(kept, worktree, `${workspace.name}/${ticket}`);
+      // Files are kept only of a job with a base commit (restart-retirement.ts), so earlierBase is set beside kept.
+      carried = kept === undefined ? undefined : await carryKept(kept, worktree, { from: earlierBase!, to: baseCommit, tmpRoot: join(this.#settings.config.stateDir, 'tmp') }, `${workspace.name}/${ticket}`);
       job = await this.storeImages(job, claimed.images);
       // from: starting (checked when the job was read above)
       // After the kept files, the approved text where the workspace requires approval (a design claim's admitted text): an edit since the claim reaches no first copy. Otherwise the checkout's, read once, unless it now makes a design claim the claim never admitted (the snapshot has no policy for it): then the admitted text.
       const text = claimed.approved ?? (await readFile(join(workspace.workCheckout, TASK_DIR, `${ticket}.md`), 'utf8').then((now) => (touchesDesign(now) ? claimed.admitted : now)));
       job = await this.#store.transition(await this.syncTask(workspace, job, text), 'working', 'launch');
       // The first turn runs in the job's runner, with the images' blocks.
-      const prompt = factoryPrompt(firstPrompt(ticket, copied?.copied ?? [], rules, (await pinBearing(this.#store.jobs.dir(workspace.name, ticket))) ? [] : (await jobSkills(this.#settings.config.stateDir, this.#store.jobs.eventsPath(workspace.name, ticket))).roles.implementer, findings), ticket, job.iteration + 1, this.#peers.turns.imagesLine(job), job.base_commit, workspace.testCommand !== undefined);
+      const prompt = factoryPrompt(firstPrompt(ticket, carried?.written ?? [], rules, (await pinBearing(this.#store.jobs.dir(workspace.name, ticket))) ? [] : (await jobSkills(this.#settings.config.stateDir, this.#store.jobs.eventsPath(workspace.name, ticket))).roles.implementer, findings, carried), ticket, job.iteration + 1, this.#peers.turns.imagesLine(job), job.base_commit, workspace.testCommand !== undefined);
       const images = this.#peers.reviews.imageRefs(job, (await this.#store.jobs.readTaskCopy(workspace.name, ticket)) ?? '');
       await this.#runner.serveRunners().queue(workspace.name, ticket, { kind: 'turn', prompt, ...(images.length > 0 ? { images } : {}) });
       return { branch, state: job.state, check_after_minutes: this.#settings.config.checkAfterStartMin, worktree };
@@ -461,10 +463,10 @@ export class StartPart {
       keptStays();
       throw error;
     });
-    if (kept !== undefined && copied?.skipped !== true) {
+    if (kept !== undefined && carried?.skipped !== true) {
       await rm(kept.dir, { recursive: true, force: true });
     }
-    return copied === undefined ? result : { ...result, kept: copied.copied };
+    return carried === undefined ? result : { ...result, kept: carried.written };
   }
 
   // The job's coding rules, collected once at its first base commit and stored in its
@@ -519,12 +521,13 @@ export class StartPart {
     if (!(await valid(branch))) {
       throw new FactoryError('invalid_ticket', `"${branch}" is not a valid branch name.`);
     }
-    const { ref, commit } = buildsOnCommit !== null ? await buildsOnTarget(checkout, { ref: buildsOnCommit, commit: buildsOnCommit }) : await resolveTarget(checkout, await startBranch(checkout, base, continues));
+    const { commit } = buildsOnCommit !== null ? await buildsOnTarget(checkout, { ref: buildsOnCommit, commit: buildsOnCommit }) : await resolveTarget(checkout, await startBranch(checkout, base, continues));
     if ((await runGit(checkout, ['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`])).code === 0) {
       throw new FactoryError('branch_exists', `The branch ${branch} already exists in the checkout.`);
     }
     await mkdir(join(path, '..'), { recursive: true, mode: 0o700 });
-    await addWorktree(checkout, path, branch, { create: true, ref });
+    // From the commit, not its ref: a fetch outside the factory may move the ref in between.
+    await addWorktree(checkout, path, branch, { create: true, ref: commit });
     return commit;
   }
 
@@ -616,7 +619,7 @@ export class StartPart {
   // (restart-retirement.ts); once the new claim is recorded they are dropped. keepFiles: the old worktree's changed
   // and new files go into the new worktree before the first turn, whose prompt says so.
   async restart(workspaceName: string, ticket: string, keepFiles = false): Promise<{ branch: string; state: JobState; check_after_minutes: number; worktree: string; archived: string; branch_deleted: string | null; kept: string[] }> {
-    const { claimed, kept, archived, retired } = await lockedJob(this.#locks, { workspace: workspaceName, ticket, intent: 'restart' }, async () => {
+    const { claimed, kept, earlierBase, archived, retired } = await lockedJob(this.#locks, { workspace: workspaceName, ticket, intent: 'restart' }, async () => {
       const old = await this.#store.job(workspaceName, ticket);
       checkNotInCheckout(old);
       if (!RESTARTABLE_STATES.includes(old.state)) {
@@ -663,13 +666,13 @@ export class StartPart {
           .then((bytes) => this.#budgets.prepare(each, bytes, workspaceName, plan.points, created)),
         claimWith: async (engine, snapshot) => ({ ...(await this.#claim(workspace, ticket, plan, images, { command: 'restart', actor: 'unknown' }, engine, snapshot, created, designs)), ...approved }),
       });
-      return { claimed: done.claim, kept: done.saved, archived: done.archived, retired: done.retired };
+      return { claimed: done.claim, kept: done.saved, earlierBase: old.base_commit, archived: done.archived, retired: done.retired };
     });
     // The new claim recorded: the old worktree and branch held aside go (a failure is logged; the launch goes on,
     // unless the Git lock was left held and could not be freed: the launch then fails as if Git had).
     const blocked = await discardRestartHold(this.#locks, workspaceName, ticket, retired, join(this.#settings.config.stateDir, 'locks', `git-${workspaceName}.lock`));
-    const { kept: copied = [], ...started } = await this.#launch(claimed, { kept, blocked });
-    return { ...started, archived, branch_deleted: retired.branch, kept: copied };
+    const { kept: written = [], ...started } = await this.#launch(claimed, { kept, earlierBase, blocked });
+    return { ...started, archived, branch_deleted: retired.branch, kept: written };
   }
 
 }

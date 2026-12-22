@@ -3678,8 +3678,17 @@ SF-067. To change course without abort, reset and a branch deleted by hand.
   answering); push or delete the branch
   by hand first. With `--keep-files` the old worktree's changed and new files (the Patch's paths
   against its base: ignored and credential-like files left out; deleted files not repeated) are
-  saved under `<state dir>/tmp/`, copied into the new worktree before the first turn, and the first
-  prompt names them; `kept` in the result lists them. Once the old worktree is removed, a failure
+  saved under `<state dir>/tmp/` and carried into the new worktree before the first turn. A file the
+  base did not change since the old job's base commit is copied. A text file both changed is merged
+  (`git merge-file`); where both changed the same lines, Git's conflict markers stay in it, and the
+  first prompt asks the turn to resolve them. A file the base removed, and a link, a binary file or
+  a file both added that differs from the base's, is not carried over, nor is one whose versions Git
+  cannot read or merge in time (30 s for one Git command with the filters it runs, 60 s for all
+  reads of versions): the worktree keeps the base's version, the log gives the path and the reason,
+  and the saved files stay in the folder the log names. Merging needs Git 2.41 or later
+  (`--attr-source`, to read each version with its own commit's attributes): with an older one no
+  regular file that the base changed too is carried over. The first prompt names every file
+  written, merged, left with markers or not carried over; `kept` in the result lists those written. Once the old worktree is removed, a failure
   (a branch delete that fails, `restart_failed`, or the new job failing to start) leaves the saved
   files where the error says.
 - Notifications: `paused` is notified (default priority, "Paused during the <step>; Resume goes on

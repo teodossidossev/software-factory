@@ -75,6 +75,11 @@ test('lineEntries: prompt kinds by the first line; the rules block never in text
   const kept = await one({ prompt: factoryPrompt(firstPrompt('T-1', ['a.ts', 'b.ts']), 'T-1', 1) });
   assert.deepEqual([kept.t, kept.kind, kept.first], ['prompt', 'implement', '/implement .software-factory/T-1.md']);
   assert.match(kept.text, /a\.ts, b\.ts/);
+  // A restart that wrote no kept file, only named those not carried over: still the factory's.
+  const notCarried = firstPrompt('T-1', [], '<rules>\nR\n</rules>', ['implement'], '', { merged: [], conflicted: [], notCarried: ['c.ts'] });
+  const unwritten = await one({ prompt: factoryPrompt(notCarried, 'T-1', 1) });
+  assert.deepEqual([unwritten.t, unwritten.who, unwritten.kind], ['prompt', 'factory', 'implement']);
+  assert.match(unwritten.text, /^\/implement \.software-factory\/T-1\.md\n\nThis job restarts an earlier job of T-1\. These files of the earlier job were not carried over, [^\n]*: c\.ts\./);
 
   const task = '# T-1\n\n## Fix 1\n\n1. [R1, major] a.ts: one.\n\n## Fix 2: Simplify\n\n```\n## not a heading\n```\n1. [R2, nit] b.ts: two.\n';
   const fix = await one({ prompt: factoryPrompt('/implement .software-factory/T-1.md Fix 2', 'T-1', 3) }, { task });

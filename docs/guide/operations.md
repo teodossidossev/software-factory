@@ -25,9 +25,10 @@ fast-forward (`install_not_clean`, `install_not_on_main`, `install_diverged`) be
 job. Then it writes the `updating` marker and drains: while the marker exists `sf serve` refuses
 every command and dashboard action that changes something (`update_in_progress`; Pause, the merge
 request's status and the reads still answer), and the run queue, the automatic Task checks and the
-hand-over after `config_locked` wait. It pauses every job in `working` or `awaiting_review` (a job
-it could not pause is named, with the state it reached), waits until every job is idle and no
-runner is left, then pulls, runs `npm ci` when the lockfile changed, builds and typechecks, with
+hand-over after `config_locked` wait. It pauses every job in `working` or `awaiting_review`, and on
+the workflow engine one in `preparing_mr`, except while its commit is made or it is handed over
+(then it asks again until it can). A job it could not pause is named, with the state it reached. It
+waits until every job is idle and no runner is left, then pulls, runs `npm ci` when the lockfile changed, builds and typechecks, with
 the output in `update.log` in the state directory. A failed step resets the install to the commit
 it started from, rebuilds it and resumes the paused jobs on the old code (`update_failed`). A good
 build restarts the service; the new `sf serve` resumes the jobs the update paused (jobs you had

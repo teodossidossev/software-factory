@@ -485,6 +485,33 @@ test('a pause refused with invalid_state is classified again; a job that parks m
   assert.equal((await jobs.read('app', 'A-1'))!.state, 'awaiting_review');
 });
 
+test('a job that prepares its MR is paused like a working one and resumed after the restart; one whose Pause is refused is asked again at each look until it is idle', async () => {
+  const r = await repos('preparing');
+  const target = await push(r, 'second', { 'factory/code.txt': 'v2\n' });
+  const run = setup(r);
+  const jobs = run.server.jobs;
+  await jobs.write(job('app', 'A-1', 'preparing_mr'));
+  await jobs.write(job('app', 'B-1', 'preparing_mr'));
+  run.server.onPause.set('app/A-1', async (ref) => {
+    await setState(jobs, ref, 'paused', { paused: { from: 'preparing_mr', step: null, at: now() } });
+    return { ok: true, result: { state: 'paused' } };
+  });
+  // B-1 makes its commit: refused twice, then it is ready and asked no more.
+  let asked = 0;
+  run.server.onPause.set('app/B-1', async (ref) => {
+    asked += 1;
+    if (asked === 2) {
+      await setState(jobs, ref, 'ready_for_human_review');
+    }
+    return { ok: false, error: { code: 'invalid_state', message: 'The job is preparing the MR' } };
+  });
+  assert.equal(await runUpdate(run.options), 0, run.lines.join('\n'));
+  assert.equal(head(r), target);
+  assert.match(run.lines.join('\n'), /paused app\/A-1 \(it was preparing_mr\)/);
+  assert.deepEqual(run.server.sent(), ['pause app A-1', 'pause app B-1', 'pause app B-1', 'resume app A-1']);
+  assert.deepEqual([(await jobs.read('app', 'A-1'))!.state, (await jobs.read('app', 'B-1'))!.state], ['preparing_mr', 'ready_for_human_review']);
+});
+
 test('a job in starting is waited for, reaches working with its first turn and is then paused; a runner started past a gate is paused too', async () => {
   const r = await repos('starting');
   await push(r, 'second', { 'factory/code.txt': 'v2\n' });

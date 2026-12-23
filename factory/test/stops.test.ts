@@ -93,7 +93,10 @@ test('jobActions per state: the shown list in order, the first non-dangerous one
   for (const state of ['starting', 'working', 'awaiting_review'] as const) {
     assert.deepEqual(shown(job(state)), ['*say:Send', 'pause:Pause', '!abort:Abort…'], state);
   }
+  // preparing_mr: Pause on the workflow engine only.
   assert.deepEqual(shown(job('preparing_mr')), ['!abort:Abort…']);
+  assert.deepEqual(shown(job('preparing_mr'), { engine: 'classic' }), ['!abort:Abort…']);
+  assert.deepEqual(shown(job('preparing_mr'), { engine: 'workflow' }), ['*pause:Pause', '!abort:Abort…']);
   assert.deepEqual(shown(job('paused')), ['*resume:Resume', 'restart:Restart…', '!abort:Abort…']);
   assert.deepEqual(shown(job('waiting_limit')), ['*resume:Resume now', '!abort:Abort…']);
   // ready_for_human_review: the workspace's way to finish first (its hand-over setting).
@@ -219,6 +222,8 @@ test('availability: every action has an entry, \'\' or its one-line reason, as t
   assert.equal(reason(job('preparing_mr'), 'approve'), 'the branch is being prepared.');
   assert.equal(reason(stopped('gate_rounds'), 'approve'), 'approve pushes a branch prepared at Clean; this job has none yet.');
   assert.equal(reason(job('preparing_mr'), 'pause'), 'the MR is being prepared (commit, rebase); it cannot be paused now.');
+  assert.equal(reason(job('preparing_mr'), 'pause', { engine: 'classic' }), 'the MR is being prepared (commit, rebase); it cannot be paused now.');
+  assert.equal(reason(job('preparing_mr'), 'pause', { engine: 'workflow' }), '');
   assert.equal(reason(job('paused'), 'pause'), 'only while the Implementer works or the reviewers review.');
   assert.equal(reason(job('working'), 'resume'), 'only for a paused job, or one waiting for limits.');
   assert.equal(reason(job('working'), 'restart'), 'only for a paused, waiting for limits, aborted, failed or needs_human job.');

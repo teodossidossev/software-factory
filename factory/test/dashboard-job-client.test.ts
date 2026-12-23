@@ -1121,6 +1121,44 @@ test('job client: a parked MR preparation\'s Resume now posts no message and say
   assert.equal(page.$('action-status').textContent, 'Resumed: the move onto the base went on, and the Implementer works on the Fix saved for it.');
 });
 
+test('job client: a paused MR preparation\'s Resume says that it goes on at the cut step, or that it stopped again, and that a changed Task file is not used; a pause that cut off nothing of a review keeps its words', async () => {
+  const page = await openJob(detail(job('paused', { iteration: 1, paused: { from: 'preparing_mr', step: null, at: '2026-11-01T10:04:00.000Z' } })));
+  const posted = (): FetchRequest[] => page.requests.filter((request) => request.method === 'POST' && request.path === 'api/jobs/app/T-1/resume');
+  const goesOn = 'Resumed: MR preparation goes on at the step that was cut off.';
+  const stoppedAgain = (state: string): string => `Resumed, but MR preparation stopped again; the job is ${state}.`;
+  const previousCopy = ' The Task file changed while the job was paused; MR preparation uses the previous copy.';
+  for (const [state, changed, text, level] of [
+    ['preparing_mr', false, goesOn, 'ok'], ['preparing_mr', true, `${goesOn}${previousCopy}`, 'ok'],
+    ['ready_for_human_review', false, goesOn, 'ok'], ['handed_over', true, `${goesOn}${previousCopy}`, 'ok'],
+    ['needs_human', false, stoppedAgain('needs_human'), 'warn'], ['waiting_limit', true, `${stoppedAgain('waiting_limit')}${previousCopy}`, 'warn'],
+    ['awaiting_review', false, 'Resumed: the job awaits review of iteration 1.', 'ok'], ['awaiting_review', true, 'Resumed: the job awaits review of iteration 1. The changed Task file went with it.', 'ok'],
+    ['working', false, 'Resumed: the Implementer goes on with iteration 2.', 'ok'], ['working', true, 'Resumed: the Implementer goes on with iteration 2. The changed Task file went with it.', 'ok'],
+  ] as const) {
+    page.$('resume-button').click();
+    await page.flush();
+    assert.equal(posted().at(-1)!.body, '{}');
+    posted().at(-1)!.respond(200, { ok: true, result: { state, iteration: 1, step: null, task_changed: changed } });
+    await page.flush();
+    assert.equal(page.$('action-status').textContent, text);
+    assert.ok(page.$('action-status').className.split(' ').includes(level), `${state}: ${page.$('action-status').className}`);
+  }
+});
+
+test('job client: a paused job whose Task file changed says what Resume does with it: a paused MR preparation keeps the previous copy, a paused turn or review is given the change', async () => {
+  const at = '2026-11-01T10:04:00.000Z';
+  const handed = 'Task file changed since the job started: Resume hands the change to the Implementer and the reviewers.';
+  const kept = 'Task file changed since the job started: MR preparation goes on with the previous copy.';
+  const page = await openJob(detail(job('paused', { iteration: 1, task_changed: true, paused: { from: 'preparing_mr', step: null, at } })));
+  const notices = (): string[] => texts(page.$('composer-sentence')).filter((text) => text.startsWith('Task file changed'));
+  assert.deepEqual(notices(), [kept]);
+  for (const [from, step] of [['working', 'turn'], ['awaiting_review', 'review'], ['awaiting_review', null]] as const) {
+    await show(page, detail(job('paused', { iteration: 1, task_changed: true, paused: { from, step, at } })));
+    assert.deepEqual(notices(), [handed], `${from} ${step}`);
+  }
+  await show(page, detail(job('paused', { iteration: 1, task_changed: false, paused: { from: 'preparing_mr', step: null, at } })));
+  assert.deepEqual(notices(), []);
+});
+
 test('job client (SF-087): fetch_failed offers Retry first and posts it once; mr_failed offers Retry before Tell it to go on, not after a conflict turn; mr_push_failed leads to the Merge request screen', async () => {
   const fetchFailed = job('needs_human', { error: { code: 'fetch_failed', message: 'git fetch origin main failed.' } });
   const page = await openJob(detail(fetchFailed));

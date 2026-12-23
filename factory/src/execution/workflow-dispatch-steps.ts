@@ -100,7 +100,7 @@ export interface StepOutcome {
   attempt?: string;
   // The step never ran (the tests without a test command, a gate its gate level skipped), so it
   // published no result to bind.
-  unpublished?: true; wait?: true; // wait: a last review dispatch reached has not run yet (#ran)
+  unpublished?: true; wait?: true; gateHeld?: true; // wait: a last review dispatch reached has not run yet (#ran); gateHeld: a review round whose gate its token budget held
   e2eBaseline?: BaselineGiven; // a failed e2e run's comparison with the frozen target, kept on its attempt and routed by
   // The step the run belongs to (a check's guarded launch's own step), the join's child its boundary completes (childOf).
   stepId?: string;

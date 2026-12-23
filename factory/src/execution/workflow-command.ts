@@ -319,6 +319,16 @@ export async function retireSource(ports: WorkflowPorts, job: Job, store: Workfl
     return refuseUnproved(ports, job);
   }
   await settleActive(ports.store.jobs, job, store, workflow);
+  await closeCursor(store);
+}
+
+// What the cursor still has active interrupted, its group after its children, before a decision moves it
+// (an entry's source, a Guard Fix's: workflow-guard-fix.ts), once the caller has charged the ended
+// sessions (settleActive). A completed attempt keeps its record and evidence. An attempt whose sessions
+// were charged adds nothing more; one without any leaves its providers' totals incomplete (unknown). An
+// effect that may have run refuses the interruption (the store's checkpoint_conflict). Inert for what an
+// earlier call closed. Only in the runner, as the lock's owner.
+export async function closeCursor(store: WorkflowCheckpointStore): Promise<void> {
   const checkpoint = await store.load();
   const cursor = checkpoint?.position.attempt;
   if (checkpoint === undefined || cursor === null || cursor === undefined) {

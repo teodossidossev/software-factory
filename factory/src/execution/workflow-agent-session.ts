@@ -2,11 +2,12 @@
 // WorkflowSteps.freshAt, src/execution/workflow-dispatch-steps.ts, whose dispatch also stops a step
 // whose launch cannot take them): the session from
 // src/workflow-agent.ts (the step, its executor and action, the job's frozen fix_session, the
-// sessions the checkpoint recorded oldest first); the effort from the classic base, SF_REVIEW_EFFORT
-// or SF_CODEX_EFFORT, raised by escalate after a failed attempt of its own. A review session's effort;
-// a Fix round fresh or resuming the job's session. unsupported: why a launch cannot take it (an
-// Implementer turn's effort, a resume of another session than the job's, a fresh MR text turn, a
-// review session that resumes); undefined for a step that is no agent's.
+// sessions the checkpoint recorded oldest first; for a Fix or an MR text turn that resumes implement,
+// the latest one of any implement or fix step, whatever its ID); the effort from the classic base,
+// SF_REVIEW_EFFORT or SF_CODEX_EFFORT, raised by escalate after a failed attempt of its own. A review
+// session's effort; a Fix round fresh or resuming the job's session. unsupported: why a launch cannot
+// take it (an Implementer turn's effort, a resume of another session than the job's, a fresh MR text
+// turn, a review session that resumes); undefined for a step that is no agent's.
 import type { Config } from '../config.js';
 import type { Job } from '../jobs.js';
 import { resolveWorkflowEffort, resolveWorkflowSession } from '../workflow-agent.js';
@@ -14,6 +15,7 @@ import { PROVIDERS, type WorkflowCheckpointV1 } from '../workflow-checkpoint-sch
 import { place } from '../workflow-graph.js';
 import { CLAUDE_EFFORTS, CODEX_EFFORTS, isGroup } from '../workflow-schema.js';
 import type { EffectiveWorkflow } from '../workflow.js';
+import { stepHandler } from './workflow-dispatch-adapters.js';
 
 // The action handlers of the Implementer's turns (its session, no effort).
 const IMPLEMENTER_HANDLERS: readonly string[] = ['implement', 'fix', 'mr_text'];
@@ -33,7 +35,10 @@ export function resolveAgent(config: Pick<Config, 'reviewEffort' | 'codexEffort'
     const source = place(workflow.flow).find((placed) => placed.node.id === id)?.node;
     return source === undefined || isGroup(source) ? '' : source.executor;
   };
-  const references = PROVIDERS.flatMap((provider) => Object.entries(checkpoint.sessions[provider] ?? {}).map(([id, saved]) => [id, saved, provider] as const))
+  // The Implementer's turns share the job's session: for one that resumes implement, what any implement or fix step left counts as implement's.
+  const shared = ['fix', 'mr_text'].includes(action.handler) && typeof node.session === 'object' && node.session.resume === 'implement';
+  const sourceOf = (id: string): string => (shared && ['implement', 'fix'].includes(stepHandler(workflow, id) ?? '') ? 'implement' : id);
+  const references = PROVIDERS.flatMap((provider) => Object.entries(checkpoint.sessions[provider] ?? {}).map(([id, saved]) => [sourceOf(id), saved, provider] as const))
     .sort(([, a], [, b]) => a.attempt.localeCompare(b.attempt))
     .map(([sourceStepId, saved, provider]) => ({ sourceStepId, executorId: executorOf(sourceStepId), reference: saved.reference, available: owned === undefined || (provider === 'claude' && saved.reference === owned) }));
   const session = resolveWorkflowSession(node, executor, action, job.fix_session, references);

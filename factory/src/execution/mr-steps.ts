@@ -409,6 +409,11 @@ export class MrPart {
     if (held !== undefined && goOn && this.#peers.turns.sayInRunner !== undefined) return { ...(await this.#peers.turns.sayInRunner(workspaceName, ticket, GO_ON_MESSAGE)), iteration: held.iteration, branch: held.branch };
     return lockedJob(this.#locks, { workspace: workspaceName, ticket }, async () => {
       const job = await this.#store.job(workspaceName, ticket);
+      // A Fix saved there and cut off before its turn goes on as saved, before the held step is looked for: its entry may have left that step.
+      if (atGuardedStop(job) && (await this.#stagedChecksFix(job))) {
+        const { state, iteration, branch } = await this.#store.job(workspaceName, ticket);
+        return { state, iteration, branch };
+      }
       // At a guarded workflow stop, the guarded Retry (workflow-guarded-retry.ts) with its own checks, before any classic one:
       // the held check again, fresh, in a new attempt; MR preparation again for a builtin's, its accepted paths read then.
       if (atGuardedStop(job)) return guardedRetry({ ...this.#workflowPorts(), replay: (next, check) => this.replayPreparation(next, undefined, check), visual: (next) => this.replayVisual(next), handover: (held) => this.#handOverAgain(held) }, job, async () => this.prepareMr(job, await retryAccepted(this.#store.jobs, job), { retry: true }));
@@ -581,8 +586,10 @@ export class MrPart {
       return { state: next.state, iteration: next.iteration, branch: next.branch };
     }
     if (clean.kind === 'fix') {
-      // A workflow run's Guard Fix goes the classic way, pinned (delivery) before the Fix is written (pinGuardFix).
-      const { iteration } = await this.#peers.turns.fix(await pinGuardFix(this.#workflowPorts(), job), clean.content, { title: 'Guard', fromStop: job.state === 'needs_human' }, { by: 'rule', workspace: { ...clean.workspace, guard: clean.guarded } });
+      // Asked before anything of the Fix is written: a workflow run's Guard Fix enters its frozen workflow's step
+      // (takesGuardFix, workflow-guard-fix.ts); one that cannot take it is pinned to classic (delivery, pinGuardFix); a classic claim's changes nothing.
+      const fixing = (await this.#settings.steps?.takesGuardFix?.(job)) === true ? job : await pinGuardFix(this.#workflowPorts(), job);
+      const { iteration } = await this.#peers.turns.fix(fixing, clean.content, { title: 'Guard', fromStop: job.state === 'needs_human' }, { by: 'rule', workspace: { ...clean.workspace, guard: clean.guarded } });
       return { state: 'working', iteration, branch: job.branch };
     }
     const { workspace, target, afterTextTurn } = clean;

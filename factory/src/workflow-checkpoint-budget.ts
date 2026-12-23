@@ -13,10 +13,10 @@
 // overshoot included, and the warning, with its event's ID, the time and the job's iteration.
 //
 // Final admission (admitBudget): a new attempt (the cursor's, a join's children, a child's
-// replacement) is refused while the checkpoint's usage reaches an enabled effective cap, or an enabled
-// cap's usage is incomplete (src/workflow-evaluator.ts's dispatchBudgetStop, with the snapshot's
-// caps): a BudgetRefusal carrying the stop, coded as the workflow's stop is (workflow_cost_cap,
-// workflow_usage_incomplete), and nothing written.
+// replacement) is refused while the checkpoint's measured usage reaches an enabled effective cap,
+// incomplete or not (src/workflow-evaluator.ts's dispatchBudgetStop, with the snapshot's caps): a
+// BudgetRefusal carrying the stop, coded as the workflow's stop is (workflow_cost_cap), and nothing
+// written. Its other code, workflow_usage_incomplete, republishes an older run's saved stop.
 import { FactoryError } from './errors.js';
 import { type BudgetUsageKey, effectiveCaps, type EffectiveCaps, reachedWarning, USAGE_OF } from './workflow-budget.js';
 import { type AttemptRecord, PROVIDERS, type Usage, type WorkflowCheckpointV1 } from './workflow-checkpoint-schema.js';

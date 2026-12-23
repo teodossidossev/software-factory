@@ -262,7 +262,18 @@ test('an advance to the end completes and holds; a human step stops there', asyn
   assert.deepEqual([(stop as { decision: { at: string; reason: unknown } }).decision.at, (stop as { decision: { reason: unknown } }).decision.reason], ['h', { code: 'human_step' }]);
 });
 
-test('cost caps: a total at the cap and incomplete usage stop as cost_stop, before a dispatch and before a replacement', async () => {
+// A job under a 10 USD Claude cap whose step a was interrupted twice, first without a reading, then
+// (lost) with 10 USD measured: the total at the cap and incomplete, and the recovery's outcome there.
+async function interruptedAtCap(): Promise<{ store: WorkflowCheckpointStore; lost: string; stopped: RecoveryOutcome }> {
+  const store = await job(flow({ ...OPEN, cost_usd: 10 }));
+  readyAt(await recover(store), 'a');
+  const lost = readyAt(await recover(store), 'a');
+  const stopped = await recover(store, { interruptedUsage: { attempt: lost, usage: { claude: 10 } } });
+  assert.deepEqual(checkpointOf(stopped).usage.claude_usd, { total: 10, complete: false });
+  return { store, lost, stopped };
+}
+
+test('cost caps: a total at the cap stops as cost_stop, incomplete or not, before a dispatch and before a replacement; incomplete usage below it goes on', async () => {
   const over = await job(flow({ ...OPEN, cost_usd: 1 }));
   const attempt = readyAt(await recover(over), 'a');
   await over.completeAttempt({ stepId: 'a', attempt, status: 'pass', findings: [] }, { claude: 1.5 });
@@ -273,30 +284,69 @@ test('cost caps: a total at the cap and incomplete usage stop as cost_stop, befo
   const first = readyAt(await recover(missing), 'a');
   await missing.completeAttempt({ stepId: 'a', attempt: first, status: 'pass', findings: [] }, {});
   const incomplete = await recover(missing);
-  assert.deepEqual([incomplete.kind, (incomplete as { decision: { reason: unknown } }).decision.reason], ['cost_stop', { code: 'usage_incomplete', usage: 'claude_usd' }]);
+  const second = readyAt(incomplete, 'b');
+  assert.deepEqual(checkpointOf(incomplete).usage.claude_usd, { total: 0, complete: false });
+  // The total still incomplete once b's measured cost reaches the cap: the next dispatch stops.
+  await missing.completeAttempt({ stepId: 'b', attempt: second, status: 'pass', findings: [] }, { claude: 10 });
+  const reached = await recover(missing);
+  assert.deepEqual([reached.kind, (reached as { decision: { reason: unknown } }).decision.reason], ['cost_stop', absoluteCost(10, 10)]);
+  assert.deepEqual(checkpointOf(reached).usage.claude_usd, { total: 10, complete: false });
 
-  // An interrupted attempt with no reading: the budget guard stops the replacement.
+  // An interrupted attempt with no reading gets its replacement, no stop applied.
   const replaced = await job(flow({ ...OPEN, cost_usd: 10 }));
   const lost = readyAt(await recover(replaced), 'a');
-  const guarded = await recover(replaced);
-  assert.deepEqual([guarded.kind, (guarded as { decision: { reason: unknown } }).decision.reason], ['cost_stop', { code: 'usage_incomplete', usage: 'claude_usd' }]);
-  assert.deepEqual(checkpointOf(guarded).decisions.applied, [`budget:${lost}`]);
-  assert.equal(checkpointOf(guarded).attempts[lost]?.disposition, 'interrupted');
-  assert.equal((await recover(replaced)).kind, 'cost_stop');
+  const replacing = await recover(replaced);
+  assert.notEqual(readyAt(replacing, 'a'), lost);
+  assert.deepEqual([checkpointOf(replacing).decisions.applied, checkpointOf(replacing).attempts[lost]?.disposition], [[], 'interrupted']);
+  assert.deepEqual(checkpointOf(replacing).usage.claude_usd, { total: 0, complete: false });
+  // At the cap the budget guard stops the replacement.
+  const capped = await interruptedAtCap();
+  assert.deepEqual([capped.stopped.kind, (capped.stopped as { decision: { reason: unknown } }).decision.reason], ['cost_stop', absoluteCost(10, 10)]);
+  assert.deepEqual(checkpointOf(capped.stopped).decisions.applied, [`budget:${capped.lost}`]);
+  assert.equal(checkpointOf(capped.stopped).attempts[capped.lost]?.disposition, 'interrupted');
+  assert.equal((await recover(capped.store)).kind, 'cost_stop');
+});
+
+test('a retry staged after an interrupted attempt with no reading goes on under the cap', async () => {
+  const store = await job(flow({ ...OPEN, cost_usd: 10 }));
+  const lost = readyAt(await recover(store), 'a');
+  const interrupted = await store.interruptAttempt(lost, {});
+  await store.stageDecision('user:retry', { source: positionOf(interrupted), findings: [], iterationDelta: 0, kind: 'retry', to: 'a', rule: { kind: 'provider_reset' } });
+  const retried = await recover(store);
+  assert.notEqual(readyAt(retried, 'a'), lost);
+  assert.deepEqual([checkpointOf(retried).decisions.applied, checkpointOf(retried).usage.claude_usd], [['user:retry'], { total: 0, complete: false }]);
+});
+
+test('an older run stopped at usage_incomplete still loads and keeps its stop, after a takeover and with its usage settled complete since; a retry staged at it goes on', async () => {
+  const store = await job(flow({ ...OPEN, cost_usd: 10 }));
+  const lost = readyAt(await recover(store), 'a');
+  const reason = { code: 'usage_incomplete', usage: 'claude_usd' } as const;
+  // As the guard of that run staged and applied it: the attempt interrupted without a reading, then its stop.
+  const source = positionOf(await store.interruptAttempt(lost, {}));
+  await store.stageDecision(`budget:${lost}`, { source, findings: [], iterationDelta: 0, kind: 'needs_human', at: 'a', reason });
+  await store.applyDecision(`budget:${lost}`);
+  const bytes = await bytesOf(store);
+  const taken = new WorkflowCheckpointStore(store.jobDir, JOB, new Redactor({ cwd: WORKTREE, env: {}, secrets: [] }));
+  const held = await recover(taken);
+  assert.deepEqual([held.kind, (held as { decision: { reason: unknown } }).decision.reason], ['cost_stop', reason]);
+  assert.equal(await bytesOf(store), bytes);
+  await taken.amend((next) => (Object.assign(next.usage.claude_usd, { total: 1, complete: true }), true));
+  assert.equal((await recover(taken)).kind, 'cost_stop');
+  await taken.stageDecision('user:retry', { source, findings: [], iterationDelta: 0, kind: 'retry', to: 'a', rule: { kind: 'provider_reset' } });
+  assert.notEqual(readyAt(await recover(taken), 'a'), lost);
 });
 
 test('a staged decision never dispatches past the budget: a staged retry after an interrupted attempt\'s cost_stop, and a staged move after a completed one\'s, hold as cost_stop with no attempt allocated', async () => {
-  const replaced = await job(flow({ ...OPEN, cost_usd: 10 }));
-  const lost = readyAt(await recover(replaced), 'a');
-  const guarded = await recover(replaced);
+  const { store: replaced, lost, stopped: guarded } = await interruptedAtCap();
   assert.equal(guarded.kind, 'cost_stop');
+  const attempts = Object.keys(checkpointOf(guarded).attempts);
   await replaced.stageDecision('user:retry', { source: positionOf(checkpointOf(guarded)), findings: [], iterationDelta: 0, kind: 'retry', to: 'a', rule: { kind: 'provider_reset' } });
   const { options, calls } = recovery();
   const retried = await recoverWorkflow(replaced, options);
-  assert.deepEqual([retried.kind, (retried as { decision: { reason: unknown } }).decision.reason], ['cost_stop', { code: 'usage_incomplete', usage: 'claude_usd' }]);
+  assert.deepEqual([retried.kind, (retried as { decision: { reason: unknown } }).decision.reason], ['cost_stop', absoluteCost(10, 10)]);
   const checkpoint = checkpointOf(retried);
   assert.deepEqual(checkpoint.decisions.applied, [`budget:${lost}`, 'user:retry', 'budget:after:user:retry']);
-  assert.deepEqual([checkpoint.position, Object.keys(checkpoint.attempts)], [{ stepId: 'a', attempt: null }, [lost]]);
+  assert.deepEqual([checkpoint.position, Object.keys(checkpoint.attempts)], [{ stepId: 'a', attempt: null }, attempts]);
   assert.deepEqual(calls.sessions, []);
   const bytes = await bytesOf(replaced);
   assert.equal((await recover(replaced)).kind, 'cost_stop');
@@ -306,7 +356,7 @@ test('a staged decision never dispatches past the budget: a staged retry after a
   const again = await recover(replaced);
   assert.equal(again.kind, 'cost_stop');
   assert.deepEqual(checkpointOf(again).decisions.applied.slice(-2), ['user:again', 'budget:after:user:again']);
-  assert.deepEqual(Object.keys(checkpointOf(again).attempts), [lost]);
+  assert.deepEqual(Object.keys(checkpointOf(again).attempts), attempts);
 
   const over = await job(flow({ ...OPEN, cost_usd: 1 }));
   const attempt = readyAt(await recover(over), 'a');
@@ -782,7 +832,7 @@ test('budget fuse: Codex usage past 3× its median on a warning-only snapshot ad
   assert.deepEqual(await stream(), shown);
 });
 
-test('budget fuse: an absolute Codex cap stops at its value and on incomplete usage below it; without a cap incomplete Codex usage is recorded and the next step admitted; an older snapshot\'s Codex stop holds', async () => {
+test('budget fuse: an absolute Codex cap stops at its value; incomplete Codex usage below it, or without a cap, is recorded and the next step admitted; an older snapshot\'s Codex stop holds', async () => {
   const settled = async (limits: Limits, stop: number | null, usage: { codex?: number }): Promise<RecoveryOutcome> => {
     const { store } = await fusedJob(codexFlow(limits), codexFuse(stop));
     const c1 = readyAt(await recover(store, CODEX), 'c1');
@@ -792,13 +842,13 @@ test('budget fuse: an absolute Codex cap stops at its value and on incomplete us
   const capped = { ...OPEN, codex_tokens: 1000 };
   readyAt(await settled(capped, null, { codex: 999 }), 'c2');
   assert.deepEqual(stopOf(await settled(capped, null, { codex: 1000 })), codexCost(1000, 1000, 'absolute'));
-  assert.deepEqual(stopOf(await settled(capped, null, {})), { code: 'usage_incomplete', usage: 'codex_tokens' });
-  const open = await settled(OPEN, null, {});
-  readyAt(open, 'c2');
-  assert.deepEqual(checkpointOf(open).usage.codex_tokens, { total: 0, complete: false });
+  for (const [limits, stop] of [[capped, null], [OPEN, null], [OPEN, 300]] as const) {
+    const unknown = await settled(limits, stop, {});
+    readyAt(unknown, 'c2');
+    assert.deepEqual(checkpointOf(unknown).usage.codex_tokens, { total: 0, complete: false });
+  }
   readyAt(await settled(OPEN, 300, { codex: 299 }), 'c2');
   assert.deepEqual(stopOf(await settled(OPEN, 300, { codex: 300 })), codexCost(300, 300, 'calibrated'));
-  assert.deepEqual(stopOf(await settled(OPEN, 300, {})), { code: 'usage_incomplete', usage: 'codex_tokens' });
 });
 
 test('budget fuse: the final admission refuses a new attempt past the cap under the checkpoint\'s ownership, nothing written; an interrupted attempt is settled once, then its retry stops', async () => {
@@ -825,7 +875,7 @@ test('budget fuse: the final admission refuses a new attempt past the cap under 
   assert.equal((await second.store.load())!.usage.claude_usd.total, 3);
 });
 
-test('budget fuse: a join\'s interrupted child is settled before its replacement, which the calibrated cap holds; incomplete usage under an enabled cap stops as usage_incomplete', async () => {
+test('budget fuse: a join\'s interrupted child is settled before its replacement, which the calibrated cap holds; one interrupted without a reading is replaced under the cap; incomplete usage under an enabled cap admits the next step', async () => {
   const { store } = await fusedJob(grouped());
   const a = readyAt(await recover(store), 'a');
   await store.completeAttempt({ stepId: 'a', attempt: a, status: 'pass', findings: [] }, { claude: 1 });
@@ -838,12 +888,25 @@ test('budget fuse: a join\'s interrupted child is settled before its replacement
   assert.deepEqual([checkpoint.attempts[c1]!.disposition, checkpoint.joins![group]!.childAttempts.c1, checkpoint.attempts[c2]!.disposition], ['interrupted', c1, 'active']);
   assert.ok(checkpoint.decisions.applied.includes(`budget:${c1}`));
 
-  // A Claude attempt that reported nothing: the calibrated cap is enabled, so the next dispatch stops.
+  // The same child interrupted without a reading: the total incomplete below the cap, both children replaced.
+  const silent = await fusedJob(grouped());
+  const before = readyAt(await recover(silent.store), 'a');
+  await silent.store.completeAttempt({ stepId: 'a', attempt: before, status: 'pass', findings: [] }, { claude: 1 });
+  const grp = readyAt(await recover(silent.store), 'grp');
+  const children = (await silent.store.beginJoin({ groupId: 'grp', groupAttempt: grp, childIds: ['c1', 'c2'] }, '2026-12-12T12:00:01.000Z', (id) => (id === 'c2' ? ['codex'] : ['claude']))).joins![grp]!.childAttempts;
+  const replaced = await recover(silent.store);
+  assert.equal(replaced.kind, 'children');
+  const current = checkpointOf(replaced);
+  assert.deepEqual([current.usage.claude_usd, current.attempts[children.c1!]!.disposition], [{ total: 1, complete: false }, 'interrupted']);
+  assert.notEqual(current.joins![grp]!.childAttempts.c1, children.c1);
+
+  // A Claude attempt that reported nothing under the enabled calibrated cap: the next step is admitted, the total incomplete.
   const unknown = await fusedJob(flow());
   const first = readyAt(await recover(unknown.store), 'a');
   await unknown.store.completeAttempt({ stepId: 'a', attempt: first, status: 'pass', findings: [] }, {});
   const incomplete = await recover(unknown.store);
-  assert.deepEqual([incomplete.kind, (incomplete as { decision: { reason: unknown } }).decision.reason], ['cost_stop', { code: 'usage_incomplete', usage: 'claude_usd' }]);
+  readyAt(incomplete, 'b');
+  assert.deepEqual(checkpointOf(incomplete).usage.claude_usd, { total: 0, complete: false });
 });
 
 test('budget fuse: the snapshot\'s fuse is digested and verified after the raw digest, against the switch and the job\'s frozen engine; the checkpoint keeps legacy cost stops and refuses incoherent ones', async () => {

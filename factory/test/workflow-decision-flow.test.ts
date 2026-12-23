@@ -55,7 +55,7 @@ import { continuationScope, workflowStop } from '../src/execution/workflow-dispa
 import { pickUpContinuations, unreconciled } from '../src/execution/workflow-dispatch-adapters.js';
 import type { BoundResultRef, WorkflowCheckpointV1 } from '../src/workflow-checkpoint-schema.js';
 import { positionOf, WorkflowCheckpointStore } from '../src/workflow-checkpoint.js';
-import { admittedOrStopped, budgetStopNow, publishRefusedRound, refuseOverBudget, settleDetached, settledBeforeStop, settleParkedRound, stepUsage } from '../src/execution/workflow-budget.js';
+import { admittedOrStopped, budgetStopNow, publishBudgetStop, publishRefusedRound, refuseOverBudget, settleDetached, settledBeforeStop, settleParkedRound, stepUsage } from '../src/execution/workflow-budget.js';
 import { admitStockLaunch, admittedLaunch, launchOrStop } from '../src/execution/workflow-stock-launch.js';
 import { continueCommandChecks } from '../src/execution/workflow-command-adapters.js';
 import { roundReviewers } from '../src/execution/workflow-dispatch-hooks.js';
@@ -3002,7 +3002,7 @@ test('budget fuse: a turn chain\'s continuation is admitted as the Implementer s
   });
 });
 
-test('budget fuse: the first turn\'s attempt is begun admitted: while it runs, no record is no unknown session and Send and a command go on; once it ended (its failure stop) without a result file, the session is unknown and Send is refused as incomplete; with its record, its cost', async () => {
+test('budget fuse: the first turn\'s attempt is begun admitted: while it runs, no record is no unknown session and Send and a command go on; once it ended (its failure stop) without a result file, the session is unknown, the total incomplete, and Send goes on under the cap; with its record, its cost', async () => {
   for (const written of [false, true]) {
     const current = await stockWorld('implement');
     // A claim whose first turn has not begun: working at iteration 0, no checkpoint yet.
@@ -3028,12 +3028,11 @@ test('budget fuse: the first turn\'s attempt is begun admitted: while it runs, n
     assert.equal(await asRunner(current.dir, () => settledBeforeStop(current.ports, job)), false);
     const usage = (await asRunner(current.dir, async () => (await checkpointStore(current.ports, job)).load()))!.usage.claude_usd;
     assert.deepEqual([usd(usage.total), usage.complete], written ? [0.3, true] : [0, false]);
-    const send = asRunner(current.dir, () => side.checkSend(job));
-    await (written ? send : assert.rejects(send, (error: unknown) => error instanceof FactoryError && error.code === 'invalid_state' && /incomplete/.test(error.message)));
+    await asRunner(current.dir, () => side.checkSend(job));
   }
 });
 
-test('budget fuse: the Implementer adapter\'s chain admission, for a continuation and a stall\'s resend alike: under the cap it goes on; a turn whose record is missing is unknown and refused; an admission that fails refuses too; a turn whose chain ends, or a classic run, takes none', async () => {
+test('budget fuse: the Implementer adapter\'s chain admission, for a continuation and a stall\'s resend alike: under the cap it goes on, also after a turn whose record is missing (unknown, the total incomplete); at the cap it is refused; an admission that fails refuses too; a turn whose chain ends, or a classic run, takes none', async () => {
   for (const end of [{ kind: 'turn_limit', continued: true }, { kind: 'stall', resent: true }] as const) {
     const begun = async (current: World): Promise<void> => asRunner(current.dir, async () => {
       await begunAt(current, 0.2);
@@ -3045,13 +3044,21 @@ test('budget fuse: the Implementer adapter\'s chain admission, for a continuatio
     assert.equal(await asRunner(under.dir, () => chainAdmission(under.ports as never, under.job, end)), undefined, end.kind);
     const usage = (await asRunner(under.dir, async () => (await checkpointStore(under.ports, under.job)).load()))!.usage.claude_usd;
     assert.deepEqual([usd(usage.total), usage.complete], [0.5, true], 'the turn settled before the next is admitted');
-    // The turn ran but its record was not written: an unknown session, refused under the enabled cap, the stop published.
+    // The turn ran but its record was not written: an unknown session, the total incomplete, and the next turn admitted under the cap.
     const lost = await stockWorld('implement');
     await begun(lost);
-    assert.equal((await asRunner(lost.dir, () => chainAdmission(lost.ports as never, lost.job, end)))?.code, 'workflow_cost_cap', end.kind);
+    assert.equal(await asRunner(lost.dir, () => chainAdmission(lost.ports as never, lost.job, end)), undefined, end.kind);
     const after = (await asRunner(lost.dir, async () => (await checkpointStore(lost.ports, lost.job)).load()))!;
-    assert.deepEqual([after.usage.claude_usd.complete, Object.values(after.attempts)[0]!.disposition], [false, 'interrupted']);
-    assert.equal((await lost.core.jobs.read('app', 'T-1'))!.state, 'needs_human');
+    assert.deepEqual([after.usage.claude_usd, Object.values(after.attempts)[0]!.disposition], [{ total: 0.2, complete: false }, 'active']);
+    assert.equal((await lost.core.jobs.read('app', 'T-1'))!.state, lost.job.state);
+    // The measured turn takes the total to the cap: refused, the stop published.
+    const spent = await stockWorld('implement');
+    await begun(spent);
+    await sessionRecord(spent, 'implement', later(1000), 0.8);
+    assert.equal((await asRunner(spent.dir, () => chainAdmission(spent.ports as never, spent.job, end)))?.code, 'workflow_cost_cap', end.kind);
+    const refused = (await asRunner(spent.dir, async () => (await checkpointStore(spent.ports, spent.job)).load()))!;
+    assert.deepEqual([usd(refused.usage.claude_usd.total), Object.values(refused.attempts)[0]!.disposition], [1, 'interrupted']);
+    assert.equal((await spent.core.jobs.read('app', 'T-1'))!.state, 'needs_human');
     // The admission itself fails (here: the checkpoint's ownership lost): no next turn either.
     const broken = await stockWorld('implement');
     await begun(broken);
@@ -3248,7 +3255,7 @@ test('budget fuse: session records are verified: another attempt\'s copy, anothe
   });
 });
 
-test('budget fuse: a simplification pass parked on a usage limit before its attempt began is settled before the park: Resume and the automatic reset are denied past the cap; unmeasured, the Claude total is incomplete', async () => {
+test('budget fuse: a simplification pass parked on a usage limit before its attempt began is settled before the park: Resume and the automatic reset are denied past the cap; unmeasured, the Claude total is incomplete and Resume goes on under the cap', async () => {
   for (const wake of ['resume', 'reset', 'unmeasured'] as const) {
     const current = await stockWorld('clean');
     await asRunner(current.dir, async () => {
@@ -3269,8 +3276,10 @@ test('budget fuse: a simplification pass parked on a usage limit before its atte
     if (wake === 'reset') {
       assert.equal(await asRunner(current.dir, () => side.limitReset(parked, { kind: 'limit_reset', parkedAt, resume: true })), 'failed');
       assert.deepEqual((await listDecisions(current.ports, (await current.core.jobs.read('app', 'T-1'))!)).map((item) => item.category), ['cap_reached']);
-    } else {
+    } else if (wake === 'resume') {
       await assert.rejects(asRunner(current.dir, () => side.checkResume(parked)), (error: unknown) => error instanceof FactoryError && error.code === 'invalid_state', wake);
+    } else {
+      await asRunner(current.dir, () => side.checkResume(parked));
     }
   }
 });
@@ -3494,7 +3503,11 @@ test('budget fuse: an ordinary round settles a gate its level skipped as a prove
   const settled = { usage: { claude_usd: { total: 0, complete: true }, codex_tokens: { total: 0, complete: true } } } as WorkflowCheckpointV1;
   settleUsage(settled, { usageKeys: ['codex'] } as never, unmeasured.get('codex_gate')!.usage);
   assert.deepEqual(settled.usage.codex_tokens, { total: 0, complete: false });
-  assert.deepEqual(dispatchBudgetStop({ limits: { iterations: null, cost_usd: null, codex_tokens: 1000, calibrated_budget: false } } as never, settled.usage), { code: 'usage_incomplete', usage: 'codex_tokens' });
+  // The incomplete total stops nothing below the cap; at it, what was measured does.
+  const capped = { limits: { iterations: null, cost_usd: null, codex_tokens: 1000, calibrated_budget: false } } as never;
+  assert.equal(dispatchBudgetStop(capped, settled.usage), undefined);
+  settled.usage.codex_tokens.total = 1000;
+  assert.equal(dispatchBudgetStop(capped, settled.usage)?.code, 'cost_cap');
 });
 
 // ---------- Decision batches (src/execution/workflow-confirmation.ts) ----------
@@ -4354,6 +4367,20 @@ async function nativeStop(made: Awaited<ReturnType<typeof correctable>>): Promis
   return stop.error;
 }
 
+// The stop an older run recorded for incomplete Claude usage: its budget decision staged and applied in
+// the checkpoint, its workflow_usage_incomplete stop in job.json (publishBudgetStop at the held job,
+// under the operation lock in the job's runner); both records read again. The stop as job.json carries it.
+async function recordedIncompleteStop(made: Awaited<ReturnType<typeof correctable>>): Promise<{ code: string; message: string }> {
+  const { current } = made;
+  const reason = { code: 'usage_incomplete', usage: 'claude_usd' } as const;
+  await asRunner(current.dir, () => current.core.locked(async () => publishBudgetStop(current.ports, await jobNow(current), new BudgetRefusal(reason), undefined, { state: 'needs_human' })));
+  const job = await jobNow(current);
+  const { pending, last } = (await (await checkpointStore(current.ports, job)).load())!.decisions;
+  assert.deepEqual([pending, last?.id.startsWith('budget:after:'), last?.decision.kind === 'needs_human' && last.decision.reason], [null, true, reason]);
+  assert.deepEqual([job.state, job.error], ['needs_human', { code: 'workflow_usage_incomplete', message: 'Workflow usage is incomplete for claude_usd.' }]);
+  return job.error!;
+}
+
 // The correction made, the job as it was before it, the request events unchanged and no follow-up
 // staged: the correction shows as a manual follow-up in the detail view and in sf decision list.
 async function correctedManually(made: Awaited<ReturnType<typeof correctable>>, label: string): Promise<void> {
@@ -4368,13 +4395,10 @@ async function correctedManually(made: Awaited<ReturnType<typeof correctable>>, 
   assert.deepEqual(await listedLines(made.current), [`Manual follow-up required: correction ${correction}`], label);
 }
 
-test('A correction keeps a native budget stop: at a reached cost cap (Claude\'s dollars, Codex\'s tokens) and at incomplete usage (settled complete since too), cap_reached unbound, the state, stop code and message stay, nothing is staged, no request event is appended, and the correction shows as a manual follow-up', async () => {
+test('A correction keeps a native budget stop: at a reached cost cap (Claude\'s dollars, Codex\'s tokens) and at an older run\'s recorded incomplete usage (settled complete since too), cap_reached unbound, the state, stop code and message stay, nothing is staged, no request event is appended, and the correction shows as a manual follow-up', async () => {
   const cases = [
     { name: 'Claude cost cap', at: { claude_usd: { total: 1.25, complete: true } }, code: 'workflow_cost_cap' },
     { name: 'Codex token cap', at: { codex_tokens: { total: 1500, complete: true } }, code: 'workflow_cost_cap' },
-    { name: 'incomplete usage', at: { claude_usd: { total: 0.5, complete: false } }, code: 'workflow_usage_incomplete' },
-    // The stop published while the usage was incomplete, its session settled since under the cap: the native stop alone withholds the offer.
-    { name: 'incomplete usage settled since', at: { claude_usd: { total: 0.5, complete: false } }, code: 'workflow_usage_incomplete', since: { claude_usd: { total: 0.5, complete: true } } },
   ];
   for (const each of cases) {
     const made = await correctable({ code: 'escalated', message: 'The reviewers disagree.' });
@@ -4382,8 +4406,15 @@ test('A correction keeps a native budget stop: at a reached cost cap (Claude\'s 
     const stop = await nativeStop(made);
     assert.equal(stop.code, each.code, each.name);
     await made.current.core.jobs.write({ ...(await jobNow(made.current)), error: stop });
-    await (each.since === undefined ? undefined : made.usage(each.since));
     await correctedManually(made, each.name);
+  }
+  // An older run's stop at incomplete usage, below the cap: the recorded stop alone withholds the offer, also once the usage is settled complete.
+  for (const settledSince of [false, true]) {
+    const made = await correctable({ code: 'escalated', message: 'The reviewers disagree.' });
+    await made.usage({ claude_usd: { total: 0.5, complete: false } });
+    await recordedIncompleteStop(made);
+    await (settledSince ? made.usage({ claude_usd: { total: 0.5, complete: true } }) : undefined);
+    await correctedManually(made, settledSince ? 'incomplete usage settled since' : 'incomplete usage');
   }
 });
 
@@ -4478,7 +4509,7 @@ test('Answering a follow-up at a native budget stop keeps the existing budget re
   await assert.rejects(made.answer(rerun, counted()), refusedWith('invalid_state', `${stop.message} Abort ends the job.`));
 });
 
-test('An unpublished follow-up rerun is never finalized: applied and cut before its publication, refused at incomplete usage by the reconcile (the native stop published), then its usage settled complete under the cap; the pickup that carries it on and the runner\'s finalization leave it unfinished', async () => {
+test('An unpublished follow-up rerun is never finalized: applied and cut before its publication, the job then at an older run\'s incomplete-usage stop, which the reconcile keeps, then its usage settled complete under the cap; the pickup that carries it on and the runner\'s finalization leave it unfinished', async () => {
   const made = await correctable({ code: 'escalated', message: 'The reviewers disagree.' }, ROUTED);
   await made.answer();
   const [followUp] = await made.followUps();
@@ -4489,8 +4520,7 @@ test('An unpublished follow-up rerun is never finalized: applied and cut before 
   } }), /the runner ended/);
   const key = `decision:${(await made.store.load())!.decision_requests![followUp.request.id]!.consumed}`;
   await made.usage({ claude_usd: { total: 0.5, complete: false } });
-  const stop = await nativeStop(made);
-  assert.equal(stop.code, 'workflow_usage_incomplete');
+  const stop = await recordedIncompleteStop(made);
   const side = pickupSide(made.current, counted());
   await asRunner(made.current.dir, () => side.reconcile());
   assert.deepEqual((await jobNow(made.current)).error, stop);

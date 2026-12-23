@@ -204,6 +204,7 @@ On 2026-12-12, the user approved the Part 3 and Parts 4–5 splits and their rec
 
 - Opted-in jobs freeze thresholds at claim, warn at 2× and block new dispatch at 3×, or sooner at a lower absolute cap (coordinator default, 2026-12-15).
 - Calibrated Codex usage warns at 2× and never stops a job; Claude keeps the 3× stop; snapshots frozen before keep their thresholds (user, 2026-12-22, SF-485).
+- A cap compares the measured total; an unknown reading stays recorded and never stops a run (user, 2026-12-23, SF-494).
 - Per provider, the absolute cap wins a tie with the calibrated stop (coordinator default, 2026-12-15).
 - Sparse or unusable cohorts and unpointed claims fall back to absolute caps silently (coordinator default, 2026-12-15).
 - Failed or absent calibration permits the claim under absolute caps, with one Stream note (coordinator default, 2026-12-15).

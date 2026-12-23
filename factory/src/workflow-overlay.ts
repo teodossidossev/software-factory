@@ -18,9 +18,11 @@
 // the plan revision's cap checked against the registered entry (loadWorkflow's caps), and
 // answer the declared effective workflow's projection (src/dashboard-workflow.ts
 // projectWorkflowView, with the workspace's registry entry and the service's Config), the one the
-// Workflow page reads. Preview reads no file of the workspace's.
+// Workflow page reads. Preview reads no file of the workspace's; a draft that extends the shared
+// settings file (workflows/_shared.yaml) is checked over that file as it is.
 // A refused draft is overlay_invalid with the first diagnostic's message only (Preview adds its
-// one-based line and column when they point into the overlay itself); never a supplied value.
+// one-based line and column when they point into the overlay itself; a problem in the shared file
+// names that file before the message); never a supplied value.
 //
 // Save makes the workflows folder (0700) when it is missing and, under the folder's lock file
 // <workspace>.yaml.lock, reads the file's bytes again, compares their SHA-256 with the digest the
@@ -29,7 +31,7 @@
 // overlay). Any failure before the rename leaves the previous file as it was.
 import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
-import { type FileHandle, mkdir, open } from 'node:fs/promises';
+import { type FileHandle, lstat, mkdir, open } from 'node:fs/promises';
 import { join } from 'node:path';
 import { writeFileAtomic } from './atomic.js';
 import type { Config } from './config.js';
@@ -39,10 +41,13 @@ import { withLock } from './pid-lock.js';
 import { loadRegistry, resolveWorkspace, WORKSPACE_NAME_PATTERN, type Workspace } from './registry.js';
 import { WorkflowError } from './workflow.js';
 import { validateWorkflowLayers } from './workflow-snapshot.js';
+import { settingsLabel, SHARED_BASE, SHARED_FILE } from './workflow-source.js';
 
 // The largest overlay source the editor reads, checks or writes, in UTF-8 bytes.
 export const MAX_OVERLAY_BYTES = 65_536;
 const WORKFLOWS_DIR = 'workflows';
+// The text a workspace without a file of its own starts from beside a shared settings file.
+const SHARED_STARTER = `schema_version: 1\nextends: ${SHARED_BASE}\n`;
 
 // The service's settings Preview and Save check a draft with, and the settings folder.
 export interface OverlayService {
@@ -51,8 +56,9 @@ export interface OverlayService {
 }
 
 // The overlay as the editor opens it: its text and the lowercase SHA-256 of its bytes, both null
-// when there is none.
-export type OverlaySource = { content: string | null; sha256: string | null };
+// when there is none; then starter, the text to start from, when there is a shared settings file
+// (without it the editor has its own).
+export type OverlaySource = { content: string | null; sha256: string | null; starter?: string };
 // A refused draft: the first problem's message, and where it is in the draft when it is there.
 export type OverlayDiagnostic = { code: 'overlay_invalid'; message: string; line?: number; column?: number };
 export type OverlayPreview = { valid: true; projection: WorkflowViewProjection } | { valid: false; diagnostic: OverlayDiagnostic };
@@ -68,10 +74,24 @@ export const OVERLAY_ERRORS = {
 // overlay_invalid's message for an overlay whose bytes are not UTF-8.
 export const OVERLAY_UNDECODABLE = 'The workflow file is not valid UTF-8.';
 const INVALID = 'The workflow does not pass its checks.';
+const SHARED_PREVIEW = 'Set per workspace: the shared settings file cannot set a step\'s preview.';
 
 const refusal = (code: keyof typeof OVERLAY_ERRORS): FactoryError => new FactoryError(code, OVERLAY_ERRORS[code]);
-// A refused workflow's first problem, by its message only.
-const firstMessage = (error: WorkflowError): string => error.diagnostics[0]?.message ?? INVALID;
+// A refused workflow's first problem, by its message only; one in the shared settings file, which the
+// draft has no place for, after that file's name. The one message that repeats a key of the file, the
+// refusal of a step's preview (src/workflow.ts checkShared: it has the field's path, so the step's
+// name), is SHARED_PREVIEW instead.
+function firstMessage(error: WorkflowError): string {
+  const first = error.diagnostics[0];
+  if (first === undefined) {
+    return INVALID;
+  }
+  if (first.file !== settingsLabel(SHARED_FILE)) {
+    return first.message;
+  }
+  const namesStep = first.path.startsWith('steps.') && first.message.includes(first.path);
+  return `${first.file}: ${namesStep ? SHARED_PREVIEW : first.message}`;
+}
 const errorCode = (error: unknown): string | undefined => (error as NodeJS.ErrnoException).code;
 const digest = (bytes: Buffer): string => createHash('sha256').update(bytes).digest('hex');
 
@@ -170,13 +190,32 @@ async function overlayBytes(dir: string, workspace: string): Promise<Buffer | un
   }
 }
 
+// Whether the opened folder has an entry with the shared settings file's name, whatever it is (a
+// broken file, a dangling link): the entry is neither opened nor followed.
+async function hasShared(dir: string): Promise<boolean> {
+  try {
+    await lstat(join(dir, `${SHARED_FILE}.yaml`));
+    return true;
+  } catch (error) {
+    if (errorCode(error) === 'ENOENT') {
+      return false;
+    }
+    throw error;
+  }
+}
+
 // The workspace's overlay: its text decoded strictly (a byte order mark kept as U+FEFF) and the
-// digest of its bytes; both null without a file. Bytes that are not UTF-8 are overlay_invalid.
+// digest of its bytes; both null without a file, with SHARED_STARTER as its starter when the folder
+// has a shared settings file. Bytes that are not UTF-8 are overlay_invalid.
 export async function readWorkflowOverlay(workspace: string, configRoot: string): Promise<OverlaySource> {
   await checkRegistered(workspace, configRoot);
-  const bytes = await inWorkflows(configRoot, false, (dir) => overlayBytes(dir, workspace));
+  const found = await inWorkflows(configRoot, false, async (dir) => {
+    const own = await overlayBytes(dir, workspace);
+    return { own, shared: own === undefined && await hasShared(dir) };
+  });
+  const bytes = found?.own;
   if (bytes === undefined) {
-    return { content: null, sha256: null };
+    return { content: null, sha256: null, ...(found?.shared === true ? { starter: SHARED_STARTER } : {}) };
   }
   let content: string;
   try {

@@ -1528,7 +1528,8 @@ interface BudgetCalibration {
 type WorkflowViewSource = 'step' | 'setting' | 'default' | 'undeclared';
 
 // A step: src/dashboard-workflow.ts WorkflowViewStep (when and template_when: the effective and the
-// template's condition in words; origin: the template's step or one an overlay inserted;
+// template's condition in words; origin: the template's step or one an overlay inserted; model_in
+// and effort_in: the settings file that set the step's own value, null for the template's or none;
 // overlay_paths: what a workspace overlay may set on it; action_settings: each field of the action
 // with the setting it reads, its value in the selection's settings; absent in an older projection,
 // such as the one a dashboard capture serves from the installed factory).
@@ -1547,8 +1548,10 @@ interface WorkflowViewStep {
   action_settings?: Array<{ field: string; setting: string }>;
   model: string | null;
   model_from: WorkflowViewSource;
+  model_in: 'shared' | 'overlay' | null;
   effort: string | null;
   effort_from: WorkflowViewSource;
+  effort_in: 'shared' | 'overlay' | null;
   when: string | null;
   session: 'fresh' | { resume: string } | null;
   escalate: boolean | null;
@@ -1645,16 +1648,16 @@ interface WorkflowViewPlanningStage {
   // What a workspace overlay may set on the stage (policy paths for the plan check, plan revision or plan approval).
   overlay_paths: string[];
   revision_policy: WorkflowViewRevisionPolicy | null;
-  // The plan approval's mode (advisory or required, from overlay or default, setting null): the
-  // approval stage's, null on every other stage.
+  // The plan approval's mode (advisory or required, from a settings file or default, setting null):
+  // the approval stage's, null on every other stage.
   approval_mode: WorkflowViewPolicyValue | null;
-  // The plan source (planner or jira, from overlay or default, setting null): the request stage's,
-  // null on every other stage.
+  // The plan source (planner or jira, from a settings file or default, setting null): the request
+  // stage's, null on every other stage.
   planning_source: WorkflowViewPolicyValue | null;
 }
 
 // Where a value of the plan revision's policy comes from: src/dashboard-workflow.ts WorkflowViewRevisionSource.
-type WorkflowViewRevisionSource = 'overlay' | 'workspaces.json' | 'SF_CODEX_MODEL' | 'SF_CODEX_EFFORT' | 'default';
+type WorkflowViewRevisionSource = 'overlay' | 'shared' | 'workspaces.json' | 'SF_CODEX_MODEL' | 'SF_CODEX_EFFORT' | 'default';
 
 // The plan revision's policy: src/dashboard-workflow.ts WorkflowViewRevisionPolicy (rounds null: none
 // known; model and effort null: Codex's own config decides).
@@ -1668,11 +1671,11 @@ interface WorkflowViewRevisionPolicy {
 }
 
 // One value of the plan check's policy: src/dashboard-workflow.ts WorkflowViewPolicyValue (from:
-// the workspace overlay, a setting set in the environment, or the default; setting: the setting it
+// a settings file, a setting set in the environment, or the default; setting: the setting it
 // is inherited from; value null: the executor's own default, or not known).
 interface WorkflowViewPolicyValue {
   value: string | null;
-  from: 'overlay' | 'setting' | 'default';
+  from: 'overlay' | 'shared' | 'setting' | 'default';
   setting: string | null;
 }
 
@@ -1694,10 +1697,11 @@ interface WorkflowViewPlanning {
 
 // The selected workspace's workflow: src/dashboard-workflow.ts WorkflowViewSelection (nodes: the
 // flow in depth-first child order, the flow's own group first; planning: null without one;
-// settings: the settings referenced, with their values and sources).
+// settings: the settings referenced, with their values and sources; overlay and shared: whether the
+// workspace's own file and the shared settings file take part).
 type WorkflowViewSelection =
   | {
-    workspace: string; state: 'ok'; template_id: string; schema_version: 1; overlay: boolean;
+    workspace: string; state: 'ok'; template_id: string; schema_version: 1; overlay: boolean; shared: boolean;
     planning: WorkflowViewPlanning | null;
     nodes: WorkflowViewNode[]; transitions: WorkflowViewTransition[]; limits: WorkflowViewLimits;
     settings: WorkflowViewSetting[];
@@ -1717,10 +1721,12 @@ interface WorkflowViewPayload {
 }
 
 // The editor's read of a workspace's overlay, GET api/workspaces/<ws>/workflow-overlay:
-// src/workflow-overlay.ts OverlaySource (both null without a file).
+// src/workflow-overlay.ts OverlaySource (both null without a file; starter: then the text to start
+// from, absent where the editor starts from its own).
 interface WorkflowOverlaySource {
   content: string | null;
   sha256: string | null;
+  starter?: string;
 }
 
 // A draft refused by its checks: src/workflow-overlay.ts OverlayDiagnostic (line and column only

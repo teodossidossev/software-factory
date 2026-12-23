@@ -1,0 +1,142 @@
+// The planning part of the Workflow page's answer (src/dashboard-workflow.ts projectWorkflowView,
+// which has its types): the template's planning stages with, for the workspace, the plan check's
+// policy, the plan revision's, the plan approval's mode and the plan source, each value with where it
+// comes from; and the values the settings files declare, as the page's YAML shows them. A value a
+// settings file states names that file: the shared settings file (shared) when LoadedWorkflow.setIn
+// says it set the stage's field, else the workspace's own (overlay).
+import {
+  modelOrNull, plainOrNull, type WorkflowCheckSettings, type WorkflowViewCheckPolicy, type WorkflowViewFile, type WorkflowViewPlanning, type WorkflowViewPlanningStage, type WorkflowViewPolicyValue,
+  type WorkflowViewRevisionPolicy,
+} from './dashboard-workflow.js';
+import { sourcedRevisionPolicy } from './plan-revision-settings.js';
+import type { WorkspaceEntry } from './registry.js';
+import type { Path } from './workflow-graph.js';
+import {
+  APPROVAL_POLICY_FIELDS, APPROVAL_STAGE, DEFAULT_APPROVAL_MODE, DEFAULT_PLANNING_SOURCE, type EffectivePlanningStage, PLAN_REVISION_POLICY_FIELDS, PLAN_REVISION_STAGE, type PlanRevisionPatch, type Planning,
+  REQUEST_POLICY_FIELDS, REQUEST_STAGE, TASK_CHECK_POLICY_FIELDS, TASK_CHECK_STAGE,
+} from './workflow-schema.js';
+
+type Definition = Record<string, unknown>;
+// The settings file that set a field a stage states, by the field's path in the stage.
+type StatedIn = (...field: string[]) => WorkflowViewFile;
+
+// The plan check's policy of the task_check stage for the workspace: each field a settings file states
+// (from that file; a model through modelOrNull, an effort through plainOrNull), else inherited from its
+// setting when the environment sets it, or its default.
+function policyOf(stage: EffectivePlanningStage, settings: WorkflowCheckSettings, statedIn: StatedIn): WorkflowViewCheckPolicy {
+  const stated = (value: string, ...field: string[]): WorkflowViewPolicyValue => ({ value, from: statedIn(...field), setting: null });
+  const inherited = (setting: string, value: string | null | undefined, set: boolean): WorkflowViewPolicyValue => ({ value: value ?? null, from: set ? 'setting' : 'default', setting });
+  const switchOf = (setting: string, value: { value: string; set: boolean }): WorkflowViewPolicyValue => inherited(setting, value.value, value.set);
+  const model = (provider: 'claude' | 'codex', setting: string, value: string | undefined): WorkflowViewPolicyValue => {
+    const own = stage[provider]?.model;
+    return own !== undefined ? stated(modelOrNull(own)!, provider, 'model') : inherited(setting, modelOrNull(value), value !== undefined);
+  };
+  const effort = (provider: 'claude' | 'codex', setting: string, value: string | undefined, set: boolean): WorkflowViewPolicyValue => {
+    const own = stage[provider]?.effort;
+    return own !== undefined ? stated(plainOrNull(own)!, provider, 'effort') : inherited(setting, plainOrNull(value), set);
+  };
+  return {
+    enabled: stage.enabled !== undefined ? stated(stage.enabled ? 'on' : 'off', 'enabled') : { value: 'on', from: 'default', setting: null },
+    automatic: switchOf('SF_TASK_CHECK_AUTO', { value: settings.automatic.value ? 'on' : 'off', set: settings.automatic.set }),
+    executor: stage.executor !== undefined ? stated(stage.executor, 'executor') : { value: 'default', from: 'default', setting: null },
+    codex_beside: stage.executor !== undefined ? null : switchOf('SF_TASK_CHECK_CODEX', settings.codexBeside),
+    claude: {
+      model: model('claude', 'SF_REVIEW_MODEL', settings.reviewModel),
+      effort: effort('claude', 'SF_REVIEW_EFFORT', settings.reviewEffort.value, settings.reviewEffort.set),
+    },
+    codex: {
+      model: model('codex', 'SF_CODEX_MODEL', settings.codexModel),
+      effort: effort('codex', 'SF_CODEX_EFFORT', settings.codexEffort, settings.codexEffort !== undefined),
+    },
+  };
+}
+
+// The policy fields the task_check stage declares (the settings files merged them), as the Definition
+// pane shows them under planning.task_check: a model through modelOrNull, an effort through
+// plainOrNull; undefined when it declares none.
+export function declaredPolicy(planning: Planning | undefined): Definition | undefined {
+  const stage = planning?.stages.find((item) => item.id === TASK_CHECK_STAGE);
+  if (stage === undefined) {
+    return undefined;
+  }
+  const provider = (fields: { model?: string; effort?: string } | undefined): Definition | undefined => (fields === undefined ? undefined : {
+    ...(fields.model !== undefined ? { model: modelOrNull(fields.model) } : {}), ...(fields.effort !== undefined ? { effort: plainOrNull(fields.effort) } : {}),
+  });
+  const fields: Array<[string, unknown]> = [['enabled', stage.enabled], ['executor', stage.executor], ['claude', provider(stage.claude)], ['codex', provider(stage.codex)]];
+  const declared = fields.filter(([, value]) => value !== undefined);
+  return declared.length === 0 ? undefined : Object.fromEntries(declared);
+}
+
+// The plan check's policy fields a workspace overlay may set (planning.task_check), each provider's
+// model and effort apart.
+const TASK_CHECK_PATHS: readonly string[] = TASK_CHECK_POLICY_FIELDS.flatMap((field) => (field === 'claude' || field === 'codex' ? [`${field}.model`, `${field}.effort`] : [field]))
+  .map((field) => `planning.${TASK_CHECK_STAGE}.${field}`);
+const PLAN_REVISION_PATHS = PLAN_REVISION_POLICY_FIELDS.map((field) => `planning.${PLAN_REVISION_STAGE}.${field}`);
+const APPROVAL_PATHS = APPROVAL_POLICY_FIELDS.map((field) => `planning.${APPROVAL_STAGE}.${field}`);
+const REQUEST_PATHS = REQUEST_POLICY_FIELDS.map((field) => `planning.${REQUEST_STAGE}.${field}`);
+const OVERLAY_PATHS: Readonly<Record<string, readonly string[]>> = {
+  [TASK_CHECK_STAGE]: TASK_CHECK_PATHS, [PLAN_REVISION_STAGE]: PLAN_REVISION_PATHS, [APPROVAL_STAGE]: APPROVAL_PATHS, [REQUEST_STAGE]: REQUEST_PATHS,
+};
+
+// The plan revision's patch the plan_revision stage declares (the settings files merged it), as the
+// Definition pane shows it under planning.plan_revision: a model through modelOrNull, an effort
+// through plainOrNull; undefined when it declares none.
+export function declaredRevision(planning: Planning | undefined): Definition | undefined {
+  const stage = planning?.stages.find((item) => item.id === PLAN_REVISION_STAGE);
+  const fields: Array<[string, unknown]> = [['enabled', stage?.enabled], ['executor', stage?.executor], ['model', modelOrNull(stage?.model)], ['effort', plainOrNull(stage?.effort)], ['rounds', stage?.rounds]];
+  const declared = fields.filter(([, value]) => value !== undefined);
+  return declared.length === 0 ? undefined : Object.fromEntries(declared);
+}
+
+// The plan revision's policy of the plan_revision stage for the workspace (sourcedRevisionPolicy:
+// the settings files' patch over the entry's plan_revision, model and effort over sf serve's settings;
+// without them, the default), a model through modelOrNull and an effort through plainOrNull.
+function revisionPolicyOf(stage: EffectivePlanningStage, entry: WorkspaceEntry, settings: WorkflowCheckSettings, statedIn: StatedIn): WorkflowViewRevisionPolicy {
+  const registered = entry.plan_revision;
+  const stated = PLAN_REVISION_POLICY_FIELDS.filter((field) => stage[field] !== undefined);
+  const patch = Object.fromEntries(stated.map((field) => [field, stage[field]])) as PlanRevisionPatch;
+  const policy = sourcedRevisionPolicy(patch, registered === undefined ? undefined : { rounds: registered.rounds, ...(registered.force_majors !== undefined ? { forceMajors: registered.force_majors } : {}) }, {
+    model: settings.codexModel, effort: settings.codexEffort,
+  }, stated.filter((field) => statedIn(field) === 'shared'));
+  return { ...policy, model: { ...policy.model, value: modelOrNull(policy.model.value) ?? null }, effort: { ...policy.effort, value: plainOrNull(policy.effort.value) ?? null } };
+}
+
+// The template's planning copied field by field, each loop's cap resolved for the workspace:
+// plan_revision.rounds is the only cap known, the plan revision's rounds (a settings file's, else the
+// registry entry's), kept when the revision is off, its loop enabled as the revision is; any other
+// cap, or no value, gives null and a loop that is off. The task_check stage carries the plan check's
+// policy for the workspace (policyOf), the plan_revision stage the revision's (revisionPolicyOf), the
+// approval stage the plan approval's mode and the request stage the plan source (each a settings
+// file's, else the default), each with its overlay paths. fileOf: the settings file that set the value
+// at a path of the effective workflow. The planning is described only: nothing here runs it.
+export function planningOf(planning: Planning, entry: WorkspaceEntry, settings: WorkflowCheckSettings, fileOf: (path: Path) => WorkflowViewFile | null): WorkflowViewPlanning {
+  const statedAt = (index: number): StatedIn => (...field) => (fileOf(['planning', 'stages', index, ...field]) === 'shared' ? 'shared' : 'overlay');
+  const revisionAt = planning.stages.findIndex((stage) => stage.id === PLAN_REVISION_STAGE);
+  const revision = revisionAt < 0 ? undefined : revisionPolicyOf(planning.stages[revisionAt]!, entry, settings, statedAt(revisionAt));
+  const loopOf = (loop: NonNullable<EffectivePlanningStage['loop']>): NonNullable<WorkflowViewPlanningStage['loop']> => {
+    const rounds = loop.cap === 'plan_revision.rounds' ? revision?.rounds.value ?? entry.plan_revision?.rounds ?? null : null;
+    const enabled = loop.cap === 'plan_revision.rounds' && revision !== undefined ? revision.enabled.value && rounds !== null : rounds !== null;
+    return { to: loop.to, cap: loop.cap, rounds, enabled };
+  };
+  // A stage's one policy value: the settings files', else the default.
+  const choice = (index: number, field: 'mode' | 'planning_source', otherwise: string): WorkflowViewPolicyValue => {
+    const value = planning.stages[index]![field];
+    return { value: value ?? otherwise, from: value !== undefined ? statedAt(index)(field) : 'default', setting: null };
+  };
+  return {
+    note: planning.note,
+    stages: planning.stages.map((stage, index) => ({
+      id: stage.id, label: stage.label, executors: stage.executors.map(({ kind, handler }) => ({ kind, handler })),
+      user: stage.executors.some((executor) => executor.kind === 'human'), within: stage.within ?? null, optional: stage.optional ?? false,
+      when: stage.when, does: stage.does, facts: (stage.facts ?? []).map(({ label, value }) => ({ label, value })),
+      settings: (stage.settings ?? []).map(({ name, readers }) => ({ name, readers: [...readers] })),
+      records: (stage.records ?? []).map(({ name, writers }) => ({ name, writers: [...writers] })),
+      loop: stage.loop === undefined ? null : loopOf(stage.loop),
+      policy: stage.id === TASK_CHECK_STAGE ? policyOf(stage, settings, statedAt(index)) : null,
+      overlay_paths: Object.hasOwn(OVERLAY_PATHS, stage.id) ? [...OVERLAY_PATHS[stage.id]!] : [],
+      revision_policy: stage.id === PLAN_REVISION_STAGE ? revision! : null,
+      approval_mode: stage.id === APPROVAL_STAGE ? choice(index, 'mode', DEFAULT_APPROVAL_MODE) : null,
+      planning_source: stage.id === REQUEST_STAGE ? choice(index, 'planning_source', DEFAULT_PLANNING_SOURCE) : null,
+    })),
+  };
+}

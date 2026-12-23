@@ -1,6 +1,7 @@
 // The Workflow page's read (GET api/workflows): a registered workspace's effective workflow as
-// loadWorkflow builds it (the template, with the workspace's overlay merged when there is one, the
-// classic template without), projected to the fields the page shows. The projection is an
+// loadWorkflow builds it (the template, with the shared settings file and the workspace's overlay
+// merged when they take part, the classic template without either), projected to the fields the page
+// shows, its planning by src/dashboard-workflow-planning.ts. The projection is an
 // allowlist: each field is copied by name, so a command's shell body, its credential mapping, a
 // local path and the source text never reach the answer, as JSON or as the YAML the page's YAML
 // pane numbers; the free-text fields shown go as they are only when they cannot be a path: a step's
@@ -22,16 +23,16 @@
 // finite for their check against these.
 import { isMap, isSeq, LineCounter, parseDocument, stringify, type YAMLMap } from 'yaml';
 import { type Config, DEFAULT_E2E_TIMEOUT_MS, DEFAULT_TEST_TIMEOUT_MS, loadConfig, type SourcedSetting } from './config.js';
+import { declaredPolicy, declaredRevision, planningOf } from './dashboard-workflow-planning.js';
 import { DEFAULT_QUEUE_MIN_DISK_GB, DEFAULT_QUEUE_MIN_MEMORY_GB, defaultQueueMaxLoad } from './machine-resources.js';
-import { sourcedRevisionPolicy } from './plan-revision-settings.js';
 import { configDir, loadRegistry, WORKSPACE_NAME_PATTERN, type WorkspaceEntry } from './registry.js';
 import { type LoadedWorkflow, loadWorkflow, WorkflowError } from './workflow.js';
-import { isBackward, isCommandTransition, place } from './workflow-graph.js';
+import { isBackward, isCommandTransition, type Path, place } from './workflow-graph.js';
 import {
-  APPROVAL_POLICY_FIELDS, APPROVAL_STAGE, type Cap, type CapSetting, DEFAULT_APPROVAL_MODE, DEFAULT_PLANNING_SOURCE, type EffectivePlanningStage, type FLOORS, isGroup, type Limits, type Node, PATCH_FIELDS,
-  PLAN_REVISION_POLICY_FIELDS, PLAN_REVISION_STAGE, type PlanRevisionPatch, type Planning, type Predicate, REQUEST_POLICY_FIELDS, REQUEST_STAGE, type Status, type Step, TASK_CHECK_POLICY_FIELDS,
-  TASK_CHECK_STAGE, type Template,
+  APPROVAL_STAGE, type Cap, type CapSetting, type FLOORS, isGroup, type Limits, type Node, PATCH_FIELDS, PLAN_REVISION_STAGE, type Predicate, REQUEST_STAGE, type Status, type Step, TASK_CHECK_STAGE,
+  type Template,
 } from './workflow-schema.js';
+import { settingsLabel, SHARED_FILE } from './workflow-source.js';
 
 // A group: its kind, a parallel group's join rule (null for a sequential one) and the group it is
 // in (null for the flow's own).
@@ -43,8 +44,13 @@ export type WorkflowViewGroup = { type: 'group'; id: string; kind: 'sequential' 
 // (default); neither the step nor the action declares it (undeclared).
 export type WorkflowViewSource = 'step' | 'setting' | 'default' | 'undeclared';
 
+// The settings file a value comes from: the shared settings file (workflows/_shared.yaml) or the
+// workspace's own, its overlay.
+export type WorkflowViewFile = 'shared' | 'overlay';
+
 // A step as the page shows it. model and effort: the step's literal, or null, with where each comes
-// from (WorkflowViewSource); an effort or a lock that is not a plain name (PLAIN_NAME: a path, say)
+// from (WorkflowViewSource); model_in and effort_in: the settings file that set the step's own value,
+// null for the template's and for a step without one; an effort or a lock that is not a plain name (PLAIN_NAME: a path, say)
 // and a model without a model ID's shape (MODEL_ID) are NOT_SHOWN instead; executor_kind: the executor binding's kind; when: the condition in words
 // (conditionText); escalate as the step declares it; optional and enabled with their defaults
 // (false, true). origin: template for a step of the template, inserted for one an overlay's
@@ -68,8 +74,10 @@ export type WorkflowViewStep = {
   action_settings: Array<{ field: string; setting: string }>;
   model: string | null;
   model_from: WorkflowViewSource;
+  model_in: WorkflowViewFile | null;
   effort: string | null;
   effort_from: WorkflowViewSource;
+  effort_in: WorkflowViewFile | null;
   when: string | null;
   session: 'fresh' | { resume: string } | null;
   escalate: boolean | null;
@@ -149,18 +157,18 @@ export type WorkflowViewPlanningStage = {
   overlay_paths: string[];
   // The plan revision's policy for the workspace (the plan_revision stage only, null elsewhere).
   revision_policy: WorkflowViewRevisionPolicy | null;
-  // The plan approval's mode for the workspace, advisory or required, from the overlay or the default
-  // (the approval stage only, null elsewhere; setting always null).
+  // The plan approval's mode for the workspace, advisory or required, from a settings file or the
+  // default (the approval stage only, null elsewhere; setting always null).
   approval_mode: WorkflowViewPolicyValue | null;
-  // The plan source for the workspace, planner or jira, from the overlay or the default (the request
-  // stage only, null elsewhere; setting always null).
+  // The plan source for the workspace, planner or jira, from a settings file or the default (the
+  // request stage only, null elsewhere; setting always null).
   planning_source: WorkflowViewPolicyValue | null;
 };
 
 // One value of the plan revision's policy and where it comes from (src/plan-revision-settings.ts's
-// sources): the workspace overlay, workspaces.json, SF_CODEX_MODEL or SF_CODEX_EFFORT set in the
-// environment, or the default.
-export type WorkflowViewRevisionSource = 'overlay' | 'workspaces.json' | 'SF_CODEX_MODEL' | 'SF_CODEX_EFFORT' | 'default';
+// sources): the workspace overlay, the shared settings file, workspaces.json, SF_CODEX_MODEL or
+// SF_CODEX_EFFORT set in the environment, or the default.
+export type WorkflowViewRevisionSource = WorkflowViewFile | 'workspaces.json' | 'SF_CODEX_MODEL' | 'SF_CODEX_EFFORT' | 'default';
 // The plan revision's policy: whether it runs, who revises, the rounds (null: none known), Codex's
 // model and effort (null: Codex's own config decides; a model through modelOrNull, an effort through
 // plainOrNull) and force_majors.
@@ -175,11 +183,11 @@ export type WorkflowViewRevisionPolicy = {
 export type WorkflowViewPlanning = { note: string; stages: WorkflowViewPlanningStage[] };
 
 // One value of the plan check's policy as it holds for the workspace, and where it comes from:
-// overlay (the workspace's overlay states it), setting (inherited from the setting named, set in the
-// environment) or default (inherited from the factory's default, the setting named when there is one).
-// value: what holds; null when it is left to the executor's own default (Claude Code's model,
-// Codex's config.toml or its profile).
-export type WorkflowViewPolicyValue = { value: string | null; from: 'overlay' | 'setting' | 'default'; setting: string | null };
+// overlay (the workspace's overlay states it), shared (the shared settings file does), setting
+// (inherited from the setting named, set in the environment) or default (inherited from the factory's
+// default, the setting named when there is one). value: what holds; null when it is left to the
+// executor's own default (Claude Code's model, Codex's config.toml or its profile).
+export type WorkflowViewPolicyValue = { value: string | null; from: WorkflowViewFile | 'setting' | 'default'; setting: string | null };
 // The plan check's policy: whether the workspace's automatic checks run (enabled) and the machine's
 // switch (automatic, SF_TASK_CHECK_AUTO); who checks (executor: claude, codex, both, or default for
 // the default rule, with codex_beside, SF_TASK_CHECK_CODEX, which that rule reads); each provider's
@@ -220,18 +228,19 @@ export function workflowCheckSettings(config: Pick<Config, 'taskCheckAuto' | 'ta
   };
 }
 
-// file: the first problem's file, when it is the overlay's label (workflows/<workspace>.yaml) or a
-// template's (<id>.yaml), else null (a failure that is not the loader's included); line and
+// file: the first problem's file, when it is the overlay's label (workflows/<workspace>.yaml), the
+// shared settings file's (workflows/_shared.yaml) or a template's (<id>.yaml), else null (a failure that is not the loader's included); line and
 // column: the first problem's, when known.
 export type WorkflowViewDiagnostic = { message: string; file: string | null; line: number | null; column: number | null; problems: number };
 
+// overlay and shared: whether the workspace's own file and the shared settings file take part;
 // nodes: the flow, flat (above); lines: each step's one-based first and last line in yaml;
 // planning: the template's stages before the job, null when it describes none; settings: each
 // setting the planning, the actions and the caps reference that the allowlist resolves, once, in the
 // order of their first reference.
 export type WorkflowViewSelection =
   | {
-    workspace: string; state: 'ok'; template_id: string; schema_version: 1; overlay: boolean;
+    workspace: string; state: 'ok'; template_id: string; schema_version: 1; overlay: boolean; shared: boolean;
     planning: WorkflowViewPlanning | null;
     nodes: WorkflowViewNode[]; transitions: WorkflowViewTransition[]; limits: WorkflowViewLimits;
     settings: WorkflowViewSetting[];
@@ -350,11 +359,13 @@ function stepsOf(node: Node, into = new Map<string, Step>()): Map<string, Step> 
   return into;
 }
 
-// The workflow projected and the template's own steps (undefined when the loaded workflow has no
-// template layer: every step then counts as the template's, with its own condition).
-type Projected = { workflow: Template; template: ReadonlyMap<string, Step> | undefined };
+// The workflow projected, the template's own steps (undefined when the loaded workflow has no
+// template layer: every step then counts as the template's, with its own condition) and the settings
+// file that set a value of it.
+type Projected = { workflow: Template; template: ReadonlyMap<string, Step> | undefined; fileOf: (path: Path) => WorkflowViewFile | null };
 
-function stepView(value: Step, parent: string, { workflow, template }: Projected): WorkflowViewStep {
+function stepView(value: Step, path: Path, parent: string, { workflow, template, fileOf }: Projected): WorkflowViewStep {
+  const ownIn = (field: 'model' | 'effort'): WorkflowViewFile | null => (typeof value[field] === 'string' ? fileOf([...path, field]) : null);
   const executor = Object.hasOwn(workflow.bindings.executors ?? {}, value.executor) ? workflow.bindings.executors![value.executor] : undefined;
   const action = Object.hasOwn(workflow.bindings.actions ?? {}, value.action) ? workflow.bindings.actions![value.action] : undefined;
   const kind = executor?.kind ?? null;
@@ -365,7 +376,8 @@ function stepView(value: Step, parent: string, { workflow, template }: Projected
     template_when: templateStep?.when === undefined ? null : conditionText(templateStep.when),
     executor: value.executor, executor_kind: kind, executor_handler: executor?.handler ?? null, action: value.action, action_handler: action?.handler ?? null,
     action_settings: Object.entries(action?.settings ?? {}).map(([field, setting]) => ({ field: plainOrNull(field)!, setting: plainOrNull(setting)! })),
-    model: modelOrNull(value.model) ?? null, model_from: sourceOf(value, 'model', workflow), effort: plainOrNull(value.effort) ?? null, effort_from: sourceOf(value, 'effort', workflow), when: value.when === undefined ? null : conditionText(value.when),
+    model: modelOrNull(value.model) ?? null, model_from: sourceOf(value, 'model', workflow), model_in: ownIn('model'),
+    effort: plainOrNull(value.effort) ?? null, effort_from: sourceOf(value, 'effort', workflow), effort_in: ownIn('effort'), when: value.when === undefined ? null : conditionText(value.when),
     session: value.session === undefined ? null : sessionCopy(value.session), escalate: value.escalate ?? null,
     skills: [...(value.skills ?? [])], principles: [...(value.principles ?? [])], timeout_ms: value.timeout_ms ?? null,
     budget: value.budget === undefined ? null : budgetCopy(value.budget),
@@ -374,16 +386,14 @@ function stepView(value: Step, parent: string, { workflow, template }: Projected
   };
 }
 
-// The flow's nodes in depth-first child order, each after its group.
-function nodesOf(node: Node, parent: string | null, projected: Projected, into: WorkflowViewNode[] = []): WorkflowViewNode[] {
+// The flow's nodes in depth-first child order, each after its group; path: the node's in the workflow.
+function nodesOf(node: Node, path: Path, parent: string | null, projected: Projected, into: WorkflowViewNode[] = []): WorkflowViewNode[] {
   if (!isGroup(node)) {
-    into.push(stepView(node, parent ?? '', projected));
+    into.push(stepView(node, path, parent ?? '', projected));
     return into;
   }
   into.push({ type: 'group', id: node.id, kind: node.kind, join: node.kind === 'parallel' ? node.join : null, parent });
-  for (const child of node.children) {
-    nodesOf(child, node.id, projected, into);
-  }
+  node.children.forEach((child, index) => nodesOf(child, [...path, 'children', index], node.id, projected, into));
   return into;
 }
 
@@ -622,140 +632,37 @@ function diagnosticOf(error: unknown, workspace: string): WorkflowViewDiagnostic
     return { message: UNLOADED, file: null, line: null, column: null, problems: 1 };
   }
   const first = error.diagnostics[0];
-  const file = first === undefined ? null : first.file === `workflows/${workspace}.yaml` || TEMPLATE_LABEL.test(first.file) ? first.file : null;
+  const file = first === undefined ? null : [settingsLabel(workspace), settingsLabel(SHARED_FILE)].includes(first.file) || TEMPLATE_LABEL.test(first.file) ? first.file : null;
   return { message: INVALID, file, line: first?.line ?? null, column: first?.column ?? null, problems: Math.max(1, error.diagnostics.length) };
 }
 
 export type WorkflowViewProjection = Extract<WorkflowViewSelection, { state: 'ok' }>;
 
-// The plan check's policy of the task_check stage for the workspace: each field the overlay states
-// (from overlay; a model through modelOrNull, an effort through plainOrNull), else inherited from its
-// setting when the environment sets it, or its default.
-function policyOf(stage: EffectivePlanningStage, settings: WorkflowCheckSettings): WorkflowViewCheckPolicy {
-  const overlay = (value: string): WorkflowViewPolicyValue => ({ value, from: 'overlay', setting: null });
-  const inherited = (setting: string, value: string | null | undefined, set: boolean): WorkflowViewPolicyValue => ({ value: value ?? null, from: set ? 'setting' : 'default', setting });
-  const switchOf = (setting: string, value: { value: string; set: boolean }): WorkflowViewPolicyValue => inherited(setting, value.value, value.set);
-  const model = (stated: string | undefined, setting: string, value: string | undefined): WorkflowViewPolicyValue =>
-    (stated !== undefined ? overlay(modelOrNull(stated)!) : inherited(setting, modelOrNull(value), value !== undefined));
-  const effort = (stated: string | undefined, setting: string, value: string | undefined, set: boolean): WorkflowViewPolicyValue =>
-    (stated !== undefined ? overlay(plainOrNull(stated)!) : inherited(setting, plainOrNull(value), set));
-  return {
-    enabled: stage.enabled !== undefined ? overlay(stage.enabled ? 'on' : 'off') : { value: 'on', from: 'default', setting: null },
-    automatic: switchOf('SF_TASK_CHECK_AUTO', { value: settings.automatic.value ? 'on' : 'off', set: settings.automatic.set }),
-    executor: stage.executor !== undefined ? overlay(stage.executor) : { value: 'default', from: 'default', setting: null },
-    codex_beside: stage.executor !== undefined ? null : switchOf('SF_TASK_CHECK_CODEX', settings.codexBeside),
-    claude: {
-      model: model(stage.claude?.model, 'SF_REVIEW_MODEL', settings.reviewModel),
-      effort: effort(stage.claude?.effort, 'SF_REVIEW_EFFORT', settings.reviewEffort.value, settings.reviewEffort.set),
-    },
-    codex: {
-      model: model(stage.codex?.model, 'SF_CODEX_MODEL', settings.codexModel),
-      effort: effort(stage.codex?.effort, 'SF_CODEX_EFFORT', settings.codexEffort, settings.codexEffort !== undefined),
-    },
-  };
-}
-
-// The policy fields the task_check stage declares (the overlay merged them), as the Definition pane
-// shows them under planning.task_check: a model through modelOrNull, an effort through plainOrNull;
-// undefined when it declares none.
-function declaredPolicy(planning: Planning | undefined): Definition | undefined {
-  const stage = planning?.stages.find((item) => item.id === TASK_CHECK_STAGE);
-  if (stage === undefined) {
-    return undefined;
-  }
-  const provider = (fields: { model?: string; effort?: string } | undefined): Definition | undefined => (fields === undefined ? undefined : {
-    ...(fields.model !== undefined ? { model: modelOrNull(fields.model) } : {}), ...(fields.effort !== undefined ? { effort: plainOrNull(fields.effort) } : {}),
-  });
-  const fields: Array<[string, unknown]> = [['enabled', stage.enabled], ['executor', stage.executor], ['claude', provider(stage.claude)], ['codex', provider(stage.codex)]];
-  const declared = fields.filter(([, value]) => value !== undefined);
-  return declared.length === 0 ? undefined : Object.fromEntries(declared);
-}
-
-// The plan check's policy fields a workspace overlay may set (planning.task_check), each provider's
-// model and effort apart.
-const TASK_CHECK_PATHS: readonly string[] = TASK_CHECK_POLICY_FIELDS.flatMap((field) => (field === 'claude' || field === 'codex' ? [`${field}.model`, `${field}.effort`] : [field]))
-  .map((field) => `planning.${TASK_CHECK_STAGE}.${field}`);
-const PLAN_REVISION_PATHS = PLAN_REVISION_POLICY_FIELDS.map((field) => `planning.${PLAN_REVISION_STAGE}.${field}`);
-const APPROVAL_PATHS = APPROVAL_POLICY_FIELDS.map((field) => `planning.${APPROVAL_STAGE}.${field}`);
-const REQUEST_PATHS = REQUEST_POLICY_FIELDS.map((field) => `planning.${REQUEST_STAGE}.${field}`);
-const OVERLAY_PATHS: Readonly<Record<string, readonly string[]>> = {
-  [TASK_CHECK_STAGE]: TASK_CHECK_PATHS, [PLAN_REVISION_STAGE]: PLAN_REVISION_PATHS, [APPROVAL_STAGE]: APPROVAL_PATHS, [REQUEST_STAGE]: REQUEST_PATHS,
+// The settings file that set the value at a path of the effective workflow; null for a value of the
+// template and where no file sets one.
+const settingsFileOf = (loaded: LoadedWorkflow) => (path: Path): WorkflowViewFile | null => {
+  const label = loaded.setIn?.(path);
+  return label === undefined ? null : label === loaded.shared ? 'shared' : label === loaded.overlay ? 'overlay' : null;
 };
-
-// The plan revision's patch the plan_revision stage declares (the overlay merged it), as the
-// Definition pane shows it under planning.plan_revision: a model through modelOrNull, an effort
-// through plainOrNull; undefined when it declares none.
-function declaredRevision(planning: Planning | undefined): Definition | undefined {
-  const stage = planning?.stages.find((item) => item.id === PLAN_REVISION_STAGE);
-  const fields: Array<[string, unknown]> = [['enabled', stage?.enabled], ['executor', stage?.executor], ['model', modelOrNull(stage?.model)], ['effort', plainOrNull(stage?.effort)], ['rounds', stage?.rounds]];
-  const declared = fields.filter(([, value]) => value !== undefined);
-  return declared.length === 0 ? undefined : Object.fromEntries(declared);
-}
-
-// The plan revision's policy of the plan_revision stage for the workspace (sourcedRevisionPolicy:
-// the overlay's patch over the entry's plan_revision, model and effort over sf serve's settings;
-// without them, the default), a model through modelOrNull and an effort through plainOrNull.
-function revisionPolicyOf(stage: EffectivePlanningStage, entry: WorkspaceEntry, settings: WorkflowCheckSettings): WorkflowViewRevisionPolicy {
-  const registered = entry.plan_revision;
-  const patch = Object.fromEntries(PLAN_REVISION_POLICY_FIELDS.filter((field) => stage[field] !== undefined).map((field) => [field, stage[field]])) as PlanRevisionPatch;
-  const policy = sourcedRevisionPolicy(patch, registered === undefined ? undefined : { rounds: registered.rounds, ...(registered.force_majors !== undefined ? { forceMajors: registered.force_majors } : {}) }, {
-    model: settings.codexModel, effort: settings.codexEffort,
-  });
-  return { ...policy, model: { ...policy.model, value: modelOrNull(policy.model.value) ?? null }, effort: { ...policy.effort, value: plainOrNull(policy.effort.value) ?? null } };
-}
-
-// The template's planning copied field by field, each loop's cap resolved for the workspace:
-// plan_revision.rounds is the only cap known, the plan revision's rounds (the overlay's, else the
-// registry entry's), kept when the revision is off, its loop enabled as the revision is; any other
-// cap, or no value, gives null and a loop that is off. The task_check stage carries the plan check's
-// policy for the workspace (policyOf), the plan_revision stage the revision's (revisionPolicyOf), the
-// approval stage the plan approval's mode and the request stage the plan source (each the overlay's,
-// else the default), each with its overlay paths.
-// The planning is described only: nothing here runs it.
-function planningOf(planning: Planning, entry: WorkspaceEntry, settings: WorkflowCheckSettings): WorkflowViewPlanning {
-  const revisionStage = planning.stages.find((stage) => stage.id === PLAN_REVISION_STAGE);
-  const revision = revisionStage === undefined ? undefined : revisionPolicyOf(revisionStage, entry, settings);
-  const loopOf = (loop: NonNullable<EffectivePlanningStage['loop']>): NonNullable<WorkflowViewPlanningStage['loop']> => {
-    const rounds = loop.cap === 'plan_revision.rounds' ? revision?.rounds.value ?? entry.plan_revision?.rounds ?? null : null;
-    const enabled = loop.cap === 'plan_revision.rounds' && revision !== undefined ? revision.enabled.value && rounds !== null : rounds !== null;
-    return { to: loop.to, cap: loop.cap, rounds, enabled };
-  };
-  return {
-    note: planning.note,
-    stages: planning.stages.map((stage) => ({
-      id: stage.id, label: stage.label, executors: stage.executors.map(({ kind, handler }) => ({ kind, handler })),
-      user: stage.executors.some((executor) => executor.kind === 'human'), within: stage.within ?? null, optional: stage.optional ?? false,
-      when: stage.when, does: stage.does, facts: (stage.facts ?? []).map(({ label, value }) => ({ label, value })),
-      settings: (stage.settings ?? []).map(({ name, readers }) => ({ name, readers: [...readers] })),
-      records: (stage.records ?? []).map(({ name, writers }) => ({ name, writers: [...writers] })),
-      loop: stage.loop === undefined ? null : loopOf(stage.loop),
-      policy: stage.id === TASK_CHECK_STAGE ? policyOf(stage, settings) : null,
-      overlay_paths: Object.hasOwn(OVERLAY_PATHS, stage.id) ? [...OVERLAY_PATHS[stage.id]!] : [],
-      revision_policy: stage.id === PLAN_REVISION_STAGE ? revision! : null,
-      approval_mode: stage.id === APPROVAL_STAGE ? { value: stage.mode ?? DEFAULT_APPROVAL_MODE, from: stage.mode !== undefined ? 'overlay' : 'default', setting: null } : null,
-      planning_source: stage.id === REQUEST_STAGE ? { value: stage.planning_source ?? DEFAULT_PLANNING_SOURCE, from: stage.planning_source !== undefined ? 'overlay' : 'default', setting: null } : null,
-    })),
-  };
-}
 
 // A loaded workflow's projection, as the page shows it: the effective workflow (loaded.workflow)
 // copied by the allowlist above, each step's origin and template condition from the template layer
 // (loaded.layers()), with the template's planning, its caps resolved from the workspace's registry
 // entry and the plan check's policy with the values it inherits from sf serve's Config
 // (workflowCheckSettings), the settings referenced with their values and sources (settingsOf) and
-// each transition's cap resolved. The Workflow page's read and the editor's Preview and Save
-// (src/workflow-overlay.ts) answer the same projection.
+// each transition's cap resolved. A value a settings file set names that file (settingsFileOf). The Workflow
+// page's read and the editor's Preview and Save (src/workflow-overlay.ts) answer the same projection.
 export function projectWorkflowView(workspace: string, loaded: LoadedWorkflow, entry: WorkspaceEntry, config: WorkflowViewConfig): WorkflowViewProjection {
   const { workflow } = loaded;
   const templateLayer = loaded.layers().find((layer) => layer.layer === 'template');
   const edges = transitionsOf(workflow, config);
   const shownLimits = limitsOf(workflow.limits);
   const yaml = stringify(definition(workflow, edges, shownLimits), { indent: 2, lineWidth: 0 });
-  const projected: Projected = { workflow, template: templateLayer === undefined ? undefined : stepsOf(templateLayer.workflow.flow) };
+  const projected: Projected = { workflow, template: templateLayer === undefined ? undefined : stepsOf(templateLayer.workflow.flow), fileOf: settingsFileOf(loaded) };
   return {
-    workspace, state: 'ok', template_id: workflow.id, schema_version: workflow.schema_version, overlay: loaded.overlay !== undefined,
-    planning: workflow.planning === undefined ? null : planningOf(workflow.planning, entry, workflowCheckSettings(config)),
-    nodes: nodesOf(workflow.flow, null, projected), transitions: edges, limits: shownLimits, settings: settingsOf(workflow, entry, config), yaml, lines: stepLines(yaml),
+    workspace, state: 'ok', template_id: workflow.id, schema_version: workflow.schema_version, overlay: loaded.overlay !== undefined, shared: loaded.shared !== undefined,
+    planning: workflow.planning === undefined ? null : planningOf(workflow.planning, entry, workflowCheckSettings(config), projected.fileOf),
+    nodes: nodesOf(workflow.flow, ['flow'], null, projected), transitions: edges, limits: shownLimits, settings: settingsOf(workflow, entry, config), yaml, lines: stepLines(yaml),
   };
 }
 

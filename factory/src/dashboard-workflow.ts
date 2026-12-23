@@ -774,7 +774,7 @@ export const PREFERRED_WORKSPACE = 'software-factory';
 // PREFERRED_WORKSPACE when registered, else the first; none for an empty registry. undefined for a
 // name that is not a workspace's or not registered (the route's empty 404). The registry's own
 // failure is loadRegistry's FactoryError. canEdit: the payload's can_edit_overlay, true only where
-// the editor's routes answer (the configured local listener), whatever the selection. config: sf
+// the editor's routes answer (the editor configured), whatever the selection. config: sf
 // serve's, for the settings' values and sources; without it, loadConfig() of the environment.
 export async function readWorkflowView(workspace?: string, configRoot: string = configDir(), canEdit = false, config?: WorkflowViewConfig): Promise<WorkflowViewPayload | undefined> {
   if (workspace !== undefined && !WORKSPACE_NAME_PATTERN.test(workspace)) {

@@ -972,24 +972,25 @@ async function editorDashboard(name: string) {
   return { env, repo, configRoot, store, dashboard, token, remote: new URL(`http://127.0.0.1:${dashboard.remotePort}/d/${token}/`) };
 }
 
-test('dashboard (SF-404): the editor\'s routes answer only on the local listener with the token or the cookie; remote, unconfigured and queried requests are an empty 404 before any 405; api/workflows says can_edit_overlay only there, with every kind of selection', async () => {
+test('dashboard (SF-404, SF-508): the editor\'s routes answer on both listeners with the token or the listener\'s own cookie; unconfigured and queried requests are an empty 404 before any 405; api/workflows says can_edit_overlay on both, with every kind of selection', async () => {
   const { configRoot, dashboard, token, remote } = await editorDashboard('dash-editor-boundary');
   try {
     const base = dashboard.url;
     const far = { host: 'pc.tail1234.ts.net', headers: LOGIN };
-    // api/workflows: true on the local listener, for a valid and a diagnostic selection; false on
-    // the remote one, with the same projection.
+    // api/workflows: true on both listeners, for a valid and a diagnostic selection, with the same
+    // projection.
     const local = JSON.parse((await fetchRaw(new URL('api/workflows?workspace=app', base))).body);
     const farView = JSON.parse((await fetchRaw(new URL('api/workflows?workspace=app', remote), far)).body);
-    assert.deepEqual([local.can_edit_overlay, farView.can_edit_overlay, local.selection.state], [true, false, 'ok']);
+    assert.deepEqual([local.can_edit_overlay, farView.can_edit_overlay, local.selection.state], [true, true, 'ok']);
     assert.deepEqual(farView.selection, local.selection);
     const bad = JSON.parse((await fetchRaw(new URL('api/workflows?workspace=bad', base))).body);
     assert.deepEqual([bad.selection.state, bad.can_edit_overlay], ['invalid', true]);
+    assert.deepEqual(JSON.parse((await fetchRaw(new URL('api/workflows?workspace=bad', remote), far)).body), bad);
     // The editor's settings folder is the one read: an empty registry there has no selection.
     const registry = await readFile(join(configRoot, 'workspaces.json'));
     await writeFile(join(configRoot, 'workspaces.json'), '{"workspaces": {}}\n');
     assert.deepEqual(JSON.parse((await fetchRaw(new URL('api/workflows', base))).body), { workspaces: [], selection: null, can_edit_overlay: true });
-    assert.deepEqual(JSON.parse((await fetchRaw(new URL('api/workflows', remote), far)).body), { workspaces: [], selection: null, can_edit_overlay: false });
+    assert.deepEqual(JSON.parse((await fetchRaw(new URL('api/workflows', remote), far)).body), { workspaces: [], selection: null, can_edit_overlay: true });
     await writeFile(join(configRoot, 'workspaces.json'), registry);
 
     // The read, with the token and with the local cookie; none without either or with the remote cookie.
@@ -1008,15 +1009,26 @@ test('dashboard (SF-404): the editor\'s routes answer only on the local listener
       assert.deepEqual([reply.status, reply.body], [404, ''], path);
     }
 
-    // The remote listener: an empty 404 for every method, the token's path and the remote cookie alike.
-    const remoteCookie = { ...LOGIN, cookie: `__Host-sf_dashboard=${cookieValue(token, 'remote')}` };
-    for (const path of ['api/workspaces/app/workflow-overlay', 'api/workspaces/app/workflow-overlay/validate']) {
-      for (const method of ['GET', 'POST', 'PUT', 'DELETE']) {
-        const reply = await fetchRaw(new URL(path, remote), { method, host: 'pc.tail1234.ts.net', headers: { ...LOGIN, origin: REMOTE, 'content-type': 'application/json' }, ...(method === 'GET' ? {} : { body: JSON.stringify({ content: STARTER, sha256: null }) }) });
-        assert.deepEqual([reply.status, reply.body, reply.headers.allow, reply.headers['cache-control']], [404, '', undefined, 'no-store'], `${method} ${path}`);
+    // The remote listener's refusals are the local one's below: a query or a longer path, then the method's rule.
+    const farHeaders = { ...LOGIN, origin: REMOTE, 'content-type': 'application/json' };
+    for (const path of ['api/workspaces/app/workflow-overlay?x=1', 'api/workspaces/app/workflow-overlay?x', 'api/workspaces/app/workflow-overlay/validate?workspace=app', 'api/workspaces/app/workflow-overlay/x', 'api/workspaces/app/workflow-overlay/validate/x']) {
+      const reply = await fetchRaw(new URL(path, remote), far);
+      assert.deepEqual([reply.status, reply.body, reply.headers.allow, reply.headers['cache-control']], [404, '', undefined, 'no-store'], path);
+    }
+    for (const path of ['api/workspaces/app/workflow-overlay?x=1', 'api/workspaces/app/workflow-overlay/validate?workspace=app']) {
+      for (const method of ['POST', 'PATCH']) {
+        const reply = await fetchRaw(new URL(path, remote), { method, host: far.host, headers: farHeaders, body: '{"content":""}' });
+        assert.deepEqual([reply.status, reply.body, reply.headers.allow], [404, '', undefined], `${method} ${path}`);
       }
-      const byCookie = await fetchRaw(`http://127.0.0.1:${dashboard.remotePort}/${path}`, { host: 'pc.tail1234.ts.net', headers: remoteCookie });
-      assert.deepEqual([byCookie.status, byCookie.body], [404, ''], path);
+    }
+    for (const [path, methods, allow] of [
+      ['api/workspaces/app/workflow-overlay', ['PUT', 'DELETE', 'PATCH', 'HEAD'], 'GET, POST'],
+      ['api/workspaces/app/workflow-overlay/validate', ['GET', 'PUT', 'HEAD'], 'POST'],
+    ] as const) {
+      for (const method of methods) {
+        const reply = await fetchRaw(new URL(path, remote), { method, host: far.host, headers: farHeaders });
+        assert.deepEqual([reply.status, reply.body, reply.headers.allow, reply.headers['cache-control']], [405, '', allow, 'no-store'], `${method} ${path}`);
+      }
     }
     // A query, of any key or none, is an empty 404 before the method's rule.
     for (const path of ['api/workspaces/app/workflow-overlay?x=1', 'api/workspaces/app/workflow-overlay?x', 'api/workspaces/app/workflow-overlay/validate?workspace=app']) {
@@ -1038,6 +1050,16 @@ test('dashboard (SF-404): the editor\'s routes answer only on the local listener
     for (const path of ['api/workspaces/app/workflow-overlay/x', 'api/workspaces/app/workflow-overlay/validate/x']) {
       assert.deepEqual((await fetchRaw(new URL(path, base))).status, 404, path);
     }
+    // Nor is it one for any other method, on both listeners: an empty 404, not the method's 405.
+    for (const path of ['api/workspaces/app/workflow-overlay/x', 'api/workspaces/app/workflow-overlay/', 'api/workspaces/app/workflow-overlay/validate/x', 'api/workspaces/app/workflow-overlay/validate/']) {
+      for (const method of ['POST', 'PUT', 'DELETE', 'PATCH', 'HEAD']) {
+        for (const [url, options] of [[base, {}], [remote, { host: far.host, headers: { ...LOGIN, origin: REMOTE } }]] as const) {
+          const reply = await act(url, path, { content: STARTER, sha256: null }, { method, ...options });
+          assert.deepEqual([reply.status, reply.body, reply.headers.allow], [404, '', undefined], `${method} ${path} on ${url.port}`);
+        }
+      }
+    }
+    await assert.rejects(readFile(join(configRoot, 'workflows', 'app.yaml')), { code: 'ENOENT' });
   } finally {
     await dashboard.close();
   }
@@ -1050,6 +1072,143 @@ test('dashboard (SF-404): the editor\'s routes answer only on the local listener
       }
     }
   });
+  await withConfigDir('dash-editor-off-config', async () => {
+    const off = await remoteDashboard('dash-editor-off-remote');
+    try {
+      const host = 'pc.tail1234.ts.net';
+      for (const path of ['api/workspaces/app/workflow-overlay', 'api/workspaces/app/workflow-overlay/validate']) {
+        for (const method of ['GET', 'POST', 'PUT']) {
+          const reply = await act(off.remote, path, { content: STARTER, sha256: null }, { method, host, headers: { ...LOGIN, origin: REMOTE } });
+          assert.deepEqual([reply.status, reply.body, reply.headers.allow], [404, '', undefined], `${method} ${path}`);
+        }
+      }
+      for (const [url, options] of [[off.dashboard.url, {}], [off.remote, { host, headers: LOGIN }]] as const) {
+        const view = await fetchRaw(new URL('api/workflows', url), options);
+        assert.deepEqual([view.status, JSON.parse(view.body).can_edit_overlay], [200, false]);
+      }
+    } finally {
+      await off.dashboard.close();
+    }
+  });
+});
+
+test('dashboard (SF-508): a listed login reads, checks and saves the overlay on the remote listener with the token or the remote cookie, without a second confirmation; a refused login, Origin, token, cookie, body or digest writes nothing and returns none of the file\'s text', async () => {
+  const { configRoot, store, dashboard, token, remote } = await editorDashboard('dash-editor-remote');
+  const errors = mock.method(console, 'error', () => undefined);
+  try {
+    const overlayFile = join(configRoot, 'workflows', 'app.yaml');
+    const host = 'pc.tail1234.ts.net';
+    const save = 'api/workspaces/app/workflow-overlay';
+    const validate = `${save}/validate`;
+    const digest = (text: string): string => createHash('sha256').update(text, 'utf8').digest('hex');
+    const cookie = `__Host-sf_dashboard=${cookieValue(token, 'remote')}`;
+    const localCookie = `sf_dashboard_${dashboard.url.port}=${cookieValue(token, 'local')}`;
+    const post = (path: string, body: unknown, headers: Record<string, string> = {}, raw?: string) =>
+      act(remote, path, body, { host, headers: { ...LOGIN, origin: REMOTE, ...headers }, ...(raw === undefined ? {} : { body: raw }) });
+
+    // By the token and by the remote cookie alike: the read, Preview and Save, as the local listener answers them.
+    let current: string | null = null;
+    for (const [prefix, headers, comment] of [['', {}, 'by token'], ['/', { cookie }, 'by cookie']] as const) {
+      const read = await fetchRaw(new URL(`${prefix}${save}`, remote), { host, headers: { ...LOGIN, ...headers } });
+      assert.deepEqual([read.status, JSON.parse(read.body)], [200, { content: current, sha256: current === null ? null : digest(current) }], comment);
+      const draft: string = `${STARTER}steps:\n  simplify: {enabled: false}\n# SENTINEL_TEXT ${comment}\n`;
+      const preview = await post(`${prefix}${validate}`, { content: draft }, headers);
+      const localPreview = await act(dashboard.url, validate, { content: draft });
+      assert.deepEqual([preview.status, JSON.parse(preview.body)], [200, JSON.parse(localPreview.body)], comment);
+      assert.equal(JSON.parse(preview.body).result.valid, true, comment);
+      const refused = await post(`${prefix}${validate}`, { content: `${STARTER}steps:\n  implement:\n    escalate: SENTINEL_VALUE\n` }, headers);
+      assert.deepEqual([refused.status, JSON.parse(refused.body)], [200, { ok: true, result: { valid: false, diagnostic: { code: 'overlay_invalid', message: 'Expected boolean.', line: 5, column: 5 } } }], comment);
+      assert.equal(await readFile(overlayFile, 'utf8').catch(() => null), current, 'Preview writes nothing');
+      const saved = await post(`${prefix}${save}`, { content: draft, sha256: current === null ? null : digest(current) }, headers);
+      assert.deepEqual([saved.status, JSON.parse(saved.body)], [200, { ok: true, result: { sha256: digest(draft), projection: JSON.parse(preview.body).result.projection } }], comment);
+      assert.equal(await readFile(overlayFile, 'utf8'), draft, comment);
+      current = draft;
+    }
+    assert.ok(current !== null);
+    const kept: string = current;
+    const farView = await fetchRaw(new URL('api/workflows?workspace=app', remote), { host, headers: LOGIN });
+    assert.deepEqual(JSON.parse(farView.body), JSON.parse((await fetchRaw(new URL('api/workflows?workspace=app', dashboard.url))).body));
+    const localRead = await fetchRaw(new URL(save, dashboard.url));
+    assert.deepEqual(JSON.parse(localRead.body), { content: kept, sha256: digest(kept) });
+
+    const unchanged = async (body: string, what: string): Promise<void> => {
+      assert.ok(!body.includes('SENTINEL') && !body.includes('schema_version'), what);
+      assert.equal(await readFile(overlayFile, 'utf8'), kept, what);
+    };
+    const body = { content: STARTER, sha256: digest(kept) };
+    const bodyOf = (path: string): unknown => (path.endsWith('/validate') ? { content: STARTER } : body);
+    // The login comes first: an empty 403 with the token, with the remote cookie and with neither.
+    for (const [login, name] of [[{}, 'no login'], [{ 'tailscale-user-login': 'mallory@github' }, 'unlisted login']] as const) {
+      for (const [prefix, headers] of [['', {}], ['/', { cookie }], ['/', {}]] as const) {
+        const read = await fetchRaw(new URL(`${prefix}${save}`, remote), { host, headers: { ...login, ...headers } });
+        assert.deepEqual([read.status, read.body], [403, ''], name);
+        await unchanged(read.body, name);
+        for (const path of [save, validate]) {
+          const reply = await act(remote, `${prefix}${path}`, bodyOf(path), { host, headers: { ...login, origin: REMOTE, ...headers } });
+          assert.deepEqual([reply.status, reply.body], [403, ''], `${name} ${path}`);
+          await unchanged(reply.body, `${name} ${path}`);
+        }
+      }
+    }
+    // A foreign (the local page's too) or missing Origin on a POST: an empty 403, before the token or the cookie.
+    for (const path of [save, validate]) {
+      for (const [prefix, headers] of [['', {}], ['/', { cookie }], ['/', {}]] as const) {
+        for (const origin of ['https://evil.example', 'https://other.tail1234.ts.net', `http://127.0.0.1:${dashboard.url.port}`, `http://127.0.0.1:${dashboard.remotePort}`]) {
+          const reply = await post(`${prefix}${path}`, bodyOf(path), { ...headers, origin });
+          assert.deepEqual([reply.status, reply.body], [403, ''], `${origin} ${path}`);
+          await unchanged(reply.body, `${origin} ${path}`);
+        }
+        const missing = await fetchRaw(new URL(`${prefix}${path}`, remote), { method: 'POST', host, headers: { ...LOGIN, ...headers, 'content-type': 'application/json' }, body: JSON.stringify(bodyOf(path)) });
+        assert.deepEqual([missing.status, missing.body], [403, ''], `no Origin ${path}`);
+        await unchanged(missing.body, `no Origin ${path}`);
+      }
+    }
+    // A listed login without the token or the remote cookie, or with the local cookie, even under the remote one's name.
+    for (const headers of [{}, { cookie: localCookie }, { cookie: `__Host-sf_dashboard=${cookieValue(token, 'local')}` }] as Array<Record<string, string>>) {
+      const what = headers.cookie ?? 'no cookie';
+      const read = await fetchRaw(new URL(`/${save}`, remote), { host, headers: { ...LOGIN, ...headers } });
+      assert.deepEqual([read.status, read.body], [404, ''], what);
+      for (const path of [save, validate]) {
+        const reply = await post(`/${path}`, bodyOf(path), headers);
+        assert.deepEqual([reply.status, reply.body], [404, ''], `${what} ${path}`);
+        await unchanged(reply.body, `${what} ${path}`);
+      }
+    }
+    // Then the checks of every action: the updating marker, JSON, the body's bound, strict fields; and the digest.
+    await writeFile(markerPath(store.state), '{}');
+    for (const path of [save, validate]) {
+      const reply = await post(path, bodyOf(path));
+      assert.deepEqual([reply.status, JSON.parse(reply.body).error.code], [409, 'update_in_progress'], path);
+      await unchanged(reply.body, `updating ${path}`);
+    }
+    await rm(markerPath(store.state));
+    const over = 'a'.repeat(394_240);
+    for (const [path, value, headers, raw, status, code] of [
+      [save, body, { 'content-type': 'text/plain' }, undefined, 415, 'unsupported_media_type'],
+      [validate, { content: STARTER }, { 'content-type': 'text/plain' }, undefined, 415, 'unsupported_media_type'],
+      [save, undefined, {}, '{"content":', 400, 'invalid_json'],
+      [save, { ...body, confirm: 'app' }, {}, undefined, 400, 'invalid_body'],
+      [validate, body, {}, undefined, 400, 'invalid_body'],
+      [save, { ...body, content: over }, {}, undefined, 413, 'body_too_large'],
+      [validate, { content: over }, {}, undefined, 413, 'body_too_large'],
+      [save, { content: STARTER, sha256: digest(STARTER) }, {}, undefined, 409, 'overlay_changed'],
+      [save, { content: STARTER, sha256: null }, {}, undefined, 409, 'overlay_changed'],
+    ] as Array<[string, unknown, Record<string, string>, string | undefined, number, string]>) {
+      const reply = await post(path, value, headers, raw);
+      assert.deepEqual([reply.status, JSON.parse(reply.body).error.code], [status, code], `${code} ${path}`);
+      await unchanged(reply.body, `${code} ${path}`);
+    }
+    // The remote cookie opens nothing on the local listener.
+    for (const reply of [await fetchRaw(new URL(`/${save}`, dashboard.url), { headers: { cookie } }), await act(dashboard.url, `/${save}`, body, { headers: { cookie } })]) {
+      assert.deepEqual([reply.status, reply.body], [404, '']);
+      await unchanged(reply.body, 'the remote cookie on the local listener');
+    }
+    const logged = errors.mock.calls.map((entry) => entry.arguments.map(String).join(' ')).join('\n');
+    assert.ok(logged.includes('from login mallory@github') && !logged.includes('SENTINEL') && !logged.includes(token) && !logged.includes(configRoot), logged);
+  } finally {
+    errors.mock.restore();
+    await dashboard.close();
+  }
 });
 
 test('dashboard (SF-404): the editor\'s Preview and Save: the guards of every action, strict bodies, both byte bounds, the envelopes, the first of two diagnostics with coordinates only in the draft, coordinate-free floor and Save refusals, one projection, no change event, no sentinel in any answer or log', async () => {

@@ -1,11 +1,12 @@
 // The Workflow page's editor routes (src/workflow-overlay.ts does the work): GET
 // api/workspaces/<ws>/workflow-overlay reads the overlay, POST on it saves a draft, and POST
 // .../workflow-overlay/validate checks one (Preview). startDashboard (src/dashboard.ts) answers them
-// only on the local listener, behind the token or the cookie, with the editor configured and
-// without a query; anything else there is an empty 404, before the method's 405. The GET goes
-// through the reads' route table (src/dashboard-reads.ts), the POSTs through handlePost's checks
-// (the exact Origin, the updating marker, JSON, the body's bound) with the Posts built here. Save
-// tells no open page: another page sees the overlay at its next read of the workflow.
+// on both listeners (the remote one only for its listed Tailscale logins), behind the token or that
+// listener's cookie, with the editor configured and without a query; anything else there is an empty
+// 404, before the method's 405. The GET goes through the reads' route table
+// (src/dashboard-reads.ts), the POSTs through handlePost's checks (that listener's exact Origin, the
+// updating marker, JSON, the body's bound) with the Posts built here. Save tells no open page:
+// another page sees the overlay at its next read of the workflow.
 //
 // The bodies are strict, their strings well-formed (no lone surrogate: each must encode to UTF-8 as
 // it is). A refusal is {ok: false, error: {code, message}} with the editor's codes and fixed

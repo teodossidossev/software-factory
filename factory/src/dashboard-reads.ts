@@ -166,11 +166,11 @@ export function readHandlers(ctx: DashboardContext) {
     { pattern: 'api/stats', handler: ({ res, query }) => statsView(res, query) },
     { pattern: 'api/goals', handler: ({ res, query }) => goalsView(res, query) },
     // The Workflow page: the registered workspaces and one's effective workflow (src/dashboard-workflow.ts).
-    { pattern: 'api/workflows', handler: ({ res, query, remote }) => workflowsView(res, query, remote) },
-    // The editor's read of a workspace's overlay (src/dashboard-workflow-editor.ts): the local
-    // listener only, with the editor configured and no query (startDashboard's handle answers the
-    // rest with an empty 404 before it gets here).
-    { pattern: 'api/workspaces/*/workflow-overlay', when: (query) => overlayRead !== undefined && noQuery(query), handler: ({ res, remote, params: [workspace] }) => (remote ? empty(res, 404) : overlayRead!(res, workspace!)) },
+    { pattern: 'api/workflows', handler: ({ res, query }) => workflowsView(res, query) },
+    // The editor's read of a workspace's overlay (src/dashboard-workflow-editor.ts), on both
+    // listeners, with the editor configured and no query (startDashboard's handle answers the rest
+    // with an empty 404 before it gets here).
+    { pattern: 'api/workspaces/*/workflow-overlay', when: (query) => overlayRead !== undefined && noQuery(query), handler: ({ res, params: [workspace] }) => overlayRead!(res, workspace!) },
     // The health checks' last result.
     { pattern: 'api/health', when: (query) => health !== undefined && noQuery(query), handler: ({ res }) => sendJson(res, 200, health!.list()) },
     // The coordinator's state (src/coordinator.ts), which sf coordinator writes; POST api/coordinator/request writes its status_requested_at.
@@ -457,16 +457,16 @@ export function readHandlers(ctx: DashboardContext) {
   // GET api/workflows[?workspace=<name>]: the Workflow page's payload (readWorkflowView), from the
   // editor's settings folder when the editor is configured, with sf serve's Config (the editor's:
   // the values the plan check inherits, as Preview and Save project them); can_edit_overlay true only
-  // then and on the local listener. Any other key, a repeated key, a bad name or a workspace not
+  // then, on both listeners alike. Any other key, a repeated key, a bad name or a workspace not
   // registered is an empty 404.
-  async function workflowsView(res: ServerResponse, query: URLSearchParams, remote: boolean): Promise<void> {
+  async function workflowsView(res: ServerResponse, query: URLSearchParams): Promise<void> {
     const keys = [...query.keys()];
     const workspace = query.get('workspace');
     if (keys.some((key) => key !== 'workspace') || keys.length > 1 || (workspace !== null && !WORKSPACE_NAME_PATTERN.test(workspace))) {
       empty(res, 404);
       return;
     }
-    await hostRead(res, readWorkflowView(workspace ?? undefined, workflowEditor?.configRoot, workflowEditor !== undefined && !remote, workflowEditor?.config));
+    await hostRead(res, readWorkflowView(workspace ?? undefined, workflowEditor?.configRoot, workflowEditor !== undefined, workflowEditor?.config));
   }
 
   // GET api/jobs/<ws>/<ticket>/changes: the base and the published iterations; with

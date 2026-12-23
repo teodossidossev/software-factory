@@ -128,6 +128,7 @@ stateDiagram-v2
     paused --> working: resume
     paused --> awaiting_review: resume
     paused --> needs_human: repair_handover
+    paused --> preparing_mr: resume
     paused --> aborted: abort
 
     waiting_limit --> working: resume
@@ -138,6 +139,7 @@ stateDiagram-v2
     preparing_mr --> working: tests
     preparing_mr --> awaiting_review: mr_turn_end
     preparing_mr --> needs_human: mr_turn_end, tests, ready, move, pause, recover, repair_handover
+    preparing_mr --> paused: pause
     preparing_mr --> ready_for_human_review: ready, repair_handover
     preparing_mr --> handed_over: ready
     preparing_mr --> aborted: abort
@@ -180,7 +182,7 @@ that waits for you do not count.
 | `starting` | The job record exists; the factory fetches the base, creates the worktree and the branch and queues the first turn. | The factory | Abort… (`sf abort`) |
 | `working` | The Implementer runs a turn (the task, a Fix section, your message, the MR text or a conflict resolution). | The Implementer | Send (`sf say`: waits as the next turn), Pause (`sf pause`), Abort… (`sf abort`) |
 | `awaiting_review` | An iteration is published; the Claude review, the Codex gate or the simplification pass runs on it (or nothing runs, with `SF_REVIEW=off`). | The reviewers | Send (`sf say`: a new turn instead of the verdict), Pause (`sf pause`), Abort… |
-| `preparing_mr` | MR preparation: the MR text turn, the commit and the rebase, and a conflict turn when the rebase conflicts. | The Implementer, then the factory | Abort… only (`sf pause` stops it in `needs_human` with `mr_interrupted`) |
+| `preparing_mr` | MR preparation: the MR text turn, the commit and the rebase, and a conflict turn when the rebase conflicts. | The Implementer, then the factory | Abort… (`sf abort`); on the workflow engine also Pause (`sf pause`), refused while the commit is made or the job is handed over. On the classic engine Pause is refused. |
 | `needs_human` | Stopped for you, with a code (a decision or an error). | You | Depends on the code: Send, Accept and prepare MR (`sf accept`), Accept risk / Must fix (`sf settle`), Retry review (`sf review`), Retry (`sf retry`), Simplify (`sf simplify`), Push again (`sf approve`), Restart… (`sf restart`), Abort…. See [When a job stops](when-a-job-stops.md). |
 | `paused` | You paused it; nothing runs; worktree, branch and session stay. | You | Resume (`sf resume [message]`), Restart… (`sf restart`), Abort… |
 | `waiting_limit` | A session hit the plan's usage limit; parked until the reset, holding its queue slot. Board label "Waiting for limits". | The queue at the reset, or you | Resume now (`sf resume`), Restart… (`sf restart`), Abort…; `sf say` and `sf pause` are refused |

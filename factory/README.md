@@ -90,8 +90,8 @@ bin/sf mr merge <workspace> <ticket>           # merge the job's open merge requ
 bin/sf mr status <workspace> <ticket>          # the merge request on the host: open, merged or closed, mergeable or why not, the checks; without a record, finds the open one of the job's branch; needs sf serve
 bin/sf mr list <workspace>                     # the open merge requests of the workspace's origin, anyone's, newest update first (at most 50); reads only; needs sf serve
 bin/sf mr comments <workspace> <N>             # the review threads of merge request N of the workspace's origin, oldest first; reads only; needs sf serve
-bin/sf pause <workspace> <ticket>              # stop a working job or one awaiting review at once (section Pause, Resume and Restart); worktree, branch, session and history stay; needs sf serve
-bin/sf resume <workspace> <ticket> [message...]   # go on with a paused job where it stopped; a Task file changed meanwhile goes with its diff; needs sf serve
+bin/sf pause <workspace> <ticket>              # stop a working job, one awaiting review or, on the workflow engine, one that prepares its MR at once (section Pause, Resume and Restart); worktree, branch, session and history stay; needs sf serve
+bin/sf resume <workspace> <ticket> [message...]   # go on with a paused job where it stopped; a Task file changed meanwhile goes with its diff (a job paused while it prepared its MR keeps the Task file it had, and takes no message); needs sf serve
 bin/sf restart <workspace> <ticket> [--keep-files] # start the ticket again from its current Task file on a fresh worktree and branch (paused, waiting_limit, aborted, failed, needs_human); needs sf serve
 bin/sf handover <workspace> <ticket>           # Hand over to my checkout: the job's branch in the workspace's checkout with its changes as Local Changes (ready_for_human_review); needs sf serve
 bin/sf takeback <workspace> <ticket>           # Take it back: the branch back from your checkout into the job (handed_over); needs sf serve
@@ -1261,12 +1261,14 @@ In this order:
    still start a runner; the drain pauses that job like any other.
 4. **The drain**, with a running `sf serve` (over its socket, one command per job, as `sf pause`):
    it waits until `serve-busy` lists no running Task check and no hand-over; pauses every job in
-   `working` or `awaiting_review`, each recorded in the marker before its pause is sent (a job the
+   `working`, `awaiting_review` or `preparing_mr`, each recorded in the marker before its pause is
+   sent (one whose pause is refused, as in `preparing_mr` on the classic engine or while the commit
+   is made, is taken off again and asked again at the next look; a job the
    pause did not pause is dropped from the list and named with the state it reached, for example
    `needs_human` with `mr_interrupted` when the pause cut off the start of an MR preparation: `sf
    say` goes on with it); waits until every job is idle (`needs_human`, `ready_for_human_review`,
-   `handed_over`, `paused`, `waiting_limit` or ended, no hand-over step running; `starting` and
-   `preparing_mr` are waited for); and waits until no job has a live runner. These share one
+   `handed_over`, `paused`, `waiting_limit` or ended, no hand-over step running; `starting` is waited
+   for, `preparing_mr` only while its pause is refused); and waits until no job has a live runner. These share one
    timeout of 10 minutes; on timeout (`drain_timeout`) it names what did not settle, removes the
    marker, resumes the jobs it paused and stops without pulling.
 5. **Build.** Right before the pull it checks once more that no job runs and no runner lives (else
@@ -3507,6 +3509,7 @@ any other is refused with `illegal_transition`.
 | `paused` | `awaiting_review` | `resume` |
 | `paused` | `needs_human` | `recover` |
 | `paused` | `needs_human` | `repair_handover` |
+| `paused` | `preparing_mr` | `resume` |
 | `paused` | `aborted` | `abort` |
 | `waiting_limit` | `working` | `resume` |
 | `waiting_limit` | `awaiting_review` | `resume` |
@@ -3549,6 +3552,7 @@ any other is refused with `illegal_transition`.
 | `preparing_mr` | `needs_human` | `ready` |
 | `preparing_mr` | `needs_human` | `move` |
 | `preparing_mr` | `needs_human` | `pause` |
+| `preparing_mr` | `paused` | `pause` |
 | `preparing_mr` | `waiting_limit` | `park` |
 | `preparing_mr` | `ready_for_human_review` | `repair_handover` |
 | `preparing_mr` | `ready_for_human_review` | `ready` |
@@ -3638,16 +3642,25 @@ SF-067. To change course without abort, reset and a branch deleted by hand.
   `review.json`, `gate.json` or `simplify.json` and no verdict event (a verdict of the joint round
   that already ended stays), only an
   `interrupted` event (`sf watch`: "review by claude interrupted by the pause"); an interrupted
-  simplification pass does not use up its one run per job. `preparing_mr` is refused
-  (`invalid_state`, with the reason: the MR text, the commit and the rebase); so is any other state.
-  A step that ended on its own while the runner stopped leaves the job as it left it; one that had
-  just begun MR preparation hands the job over as `needs_human` (`mr_interrupted`; `sf retry` prepares the MR again without a new review, `sf say` goes on with one).
+  simplification pass does not use up its one run per job. A job in `preparing_mr` is taken on the
+  workflow engine, except at a delivery step (while its commit is made or it is handed over): the
+  test command, its wait for the test lane, the end-to-end tests, the screenshots or the MR text turn
+  that ran is cut off without a result, no MR attempt and no Fix is counted, and `paused` has `from`
+  `preparing_mr` and `step` null. On the classic engine, for a run pinned to it and at a delivery
+  step it is refused (`invalid_state`, with the reason: the MR text, the commit and the rebase); so is any other state.
+  A step that ended on its own while the runner stopped leaves the job as it left it. The runner is
+  another process, so the job is judged again once it stopped: one that by then had begun MR
+  preparation on the classic engine, or the commit, goes to
+  `needs_human` (`mr_interrupted`; `sf retry` prepares the MR again without a new review, `sf say` goes on with one).
 - **Resume** (`sf resume [message...]`, the paused job's *Resume*, no confirmation) goes on where
   the job stopped. A paused turn: the job is `working` again and the same Implementer session is
   resumed with the message, or "Continue where you stopped." (a job whose first turn never reported
   a session runs `/implement` again). A paused review round: the job is `awaiting_review` again and
   that round runs again on the same iteration (of a joint round only the reviewer without a kept
-  verdict; or the simplification pass); a message is refused then (`invalid_content`: resume, then `sf say`). A paused job
+  verdict; or the simplification pass); a message is refused then (`invalid_content`: resume, then `sf say`). A paused MR preparation: the
+  job is `preparing_mr` again and goes on at the step that was cut off, as after a runner that died:
+  tests that passed do not run again, a cut test run and a cut MR text turn do. A message is refused
+  (`invalid_content`), and the reply is the job as that left it (`needs_human` when it stopped again). A paused job
   needs its worktree (`worktree_missing`); Resume is a start by hand, never held by the run queue's
   limit (SF-071), and a paused job does not count as running.
 - **The Task file while paused.** The factory keeps the Task file as the Implementer was last given
@@ -3667,7 +3680,8 @@ SF-067. To change course without abort, reset and a branch deleted by hand.
   most 64 KiB; a longer one asks the Implementer to read the file again); after a resumed review
   round `task.md` keeps the version the Implementer was last given, and the Implementer gets the
   diff with its next prompt (the Fix section or `sf say`), taken before the factory appends its own
-  Fix section. The
+  Fix section. A paused MR preparation goes on with its previous copy: the change is only reported
+  (`task_changed` in the reply, and the event with `applied: false`). The
   board shows "Task file changed since the job started" on a paused job whose Task file differs
   (`task_changed` in `api/jobs`).
 - **Restart** (`sf restart [--keep-files]`, the job's *Restart…*, confirmed with what is thrown
@@ -3910,7 +3924,7 @@ sandbox (ADR-0005): inside it, `git rebase` could not unlink the sandbox's place
    reviews (`RunningReview.reviewer` `tests`), and returns, as a review does; its end takes the lock
    and applies the outcome. Abort and the runner's `stop()` cancel it (its process group killed),
    and nothing of it is applied; a runner that ended mid-run is `mr_serve_restarted` as before
-   (Retry runs the tests again). Pause stays refused in `preparing_mr`.
+   (Retry runs the tests again). Pause stops the run on the workflow engine, and Resume starts it again.
    - **On the merge (`test_merged`)** (SF-349, `src/execution/test-step.ts`). In a workspace
      whose registry entry has `test_merged: true` (read at the run; a registry that cannot be read
      counts as without it), the run is on the reviewed change merged into its target when the
@@ -5951,7 +5965,8 @@ a header, then the Stream with the composer pinned at the bottom.
 - **Composer**, at the bottom: the sentence in bold, the message box (with a hint per state; Enter
   adds a line, Ctrl+Enter or Send sends) and the actions that apply now, the primary first; one that
   is off says why in its title. `starting`, `working`, `awaiting_review`: Send, Pause, Abort…;
-  `preparing_mr`: Abort… only (no message is taken while the MR text is written); `paused`: Resume
+  `preparing_mr`: Pause on the workflow engine, and Abort… (no message is taken while the MR text is
+  written); `paused`: Resume
   (with the box's text when the Implementer's turn was paused), Restart…, Abort…; `waiting_limit`
   (SF-072): *Resume now* (with the box's text when the job was parked in a turn; no message waits for
   a parked job), Abort…;

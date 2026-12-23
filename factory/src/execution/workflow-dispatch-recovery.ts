@@ -692,9 +692,9 @@ export function implementerStep(workflow: EffectiveWorkflow, stepId: string): bo
 // The pins to classic live in src/execution/workflow-pin.ts.
 export { pinClassic, pinDelivery, pinGuardFix };
 
-// Whether the cursor's step is replayed by replayVisual: the paired screenshots, or the evidence
-// check of a workflow that has them (its MR draft is written before them).
+// Whether the cursor's step is replayed by replayVisual: a step after the MR text, which has passed (the
+// last review, its triage, the paired screenshots, the evidence check). The saved draft is validated
+// again and the walk goes on from the cursor; no MR text turn is sent.
 function visualReplay(workflow: EffectiveWorkflow, stepId: string): boolean {
-  const handler = stepHandler(workflow, stepId);
-  return handler === 'visual' || (handler === 'evidence' && place(workflow.flow).some((placed) => stepHandler(workflow, placed.node.id) === 'visual'));
+  return ['last_review', 'last_review_triage', 'visual', 'evidence'].includes(stepHandler(workflow, stepId) ?? '');
 }

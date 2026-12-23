@@ -40,9 +40,7 @@ import { join } from 'node:path';
 import { FactoryError } from '../errors.js';
 import { type Job, type JobState, now } from '../jobs.js';
 import { ownedImplementerSession } from '../agent-scratch.js';
-import type { DecisionNote } from '../decision-records.js';
-import { handedSays, owedSays, retireSay, type RunnerRequest } from '../runner.js';
-import { recordSay } from '../user-actions.js';
+import { handedSays, type RunnerRequest } from '../runner.js';
 import { checkpointRedactor, positionOf, WorkflowCheckpointStore } from '../workflow-checkpoint.js';
 import type { WorkflowCheckpointV1 } from '../workflow-checkpoint-schema.js';
 import { pinClassic, pinDelivery, pinGuardFix } from './workflow-pin.js';
@@ -60,7 +58,7 @@ import { planParallel } from '../workflow-parallel.js';
 import { isGroup } from '../workflow-schema.js';
 import { type JobStorePort, type LockPort, lockedJob, type SettingsPort } from './ports.js';
 import { type CommandSite, refuseLostSay, routeCommand, settleAnsweredSay } from './workflow-command.js';
-import { type CommandRoute, type EngineSelector, jobEngine, type Phase, phaseMove, phaseOf, runEngine, stopAction, type WorkflowSide, workflowStop } from './workflow-dispatch.js';
+import { type CommandRoute, type EngineSelector, jobEngine, phaseMove, phaseOf, runEngine, stopAction, type WorkflowSide, workflowStop } from './workflow-dispatch.js';
 import { authorizedAccept, isDeliveryStep, pickUpContinuations, type ReplayContinuation, stepHandler, usageKeysOf } from './workflow-dispatch-adapters.js';
 import {
   answerRoute, type ArbiterGrant, classicRouteEnded, type DecisionAnswer, decisionRequestFor, type Resolved, resolveDecision, restoredReplay, restoreDecisionHold, resumeDecisions, withoutRefused,
@@ -178,7 +176,7 @@ async function decide(store: WorkflowCheckpointStore, id: string, decision: Work
 // The workflow's side of the runner of one job (WorkflowSide). runnerJob: runner mode's job.
 export class WorkflowRecovery implements WorkflowSide {
   readonly #ports: WorkflowPorts;
-  // The job store, held apart so every state change is written as this.#store.transition.
+  // The job store, held apart so every state change of this class is written as this.#store.transition.
   readonly #store: JobStorePort;
   readonly #runnerJob: () => { workspace: string; ticket: string };
   readonly #select: EngineSelector;
@@ -237,7 +235,7 @@ export class WorkflowRecovery implements WorkflowSide {
     const checkpoint = await resumeSettlements(this.#ports, this.#continuations(), open, await replayTriage(this.#ports, this.#continuations(), open, stopped.checkpoint));
     const replay = this.#adapters.replay;
     const replaying: ReplayContinuation | undefined = replay === undefined ? undefined : async (job, key, command) => {
-      if (await this.#keptAtHold(job, checkpoint, key, request)) return undefined;
+      if ((await import('./agent-holds.js')).keptAtHold(job, checkpoint, key, this.#recovering, request)) return undefined;
       this.#replayed = true;
       return replay(job, key, command);
     };
@@ -247,20 +245,6 @@ export class WorkflowRecovery implements WorkflowSide {
       .map((route) => heldReviewReplay(this.#ports, guardedReplay(this.#ports, route, this.#adapters.replayClassic, (job) => this.heldStep(job, { kind: 'retry' })), this.#adapters.replayVisual && ((job) => ((this.#replayed = true), this.#adapters.replayVisual!(job))))));
     // A run pinned for its Guard Fix whose journal still owes the Fix's turn: sent now, keyed with it.
     await resumeGuardFix(this.#ports, this.#runnerJob(), this.#adapters.resend);
-  }
-
-  // An open continuation's message kept held (owed) in this reconcile, since its turn ended at the agent's hold the job stands at
-  // (agent-holds.ts's awaitsHeldStep): in the pickup, because a turn that starts there loses its result, and before Go on or a
-  // Retry, whose own pickup (heldStep) sends the message once. False, nothing kept, before any other command and on a pinned run.
-  async #keptAtHold(job: Job, checkpoint: WorkflowCheckpointV1, key: string, request: RunnerRequest | undefined): Promise<boolean> {
-    const holds = await import('./agent-holds.js');
-    const message = checkpoint.continuations?.[key]?.input?.request_id;
-    const pinned = job.workflow_superseded !== undefined || checkpoint.superseded !== undefined;
-    if (pinned || message === undefined || !holds.awaitsHeldStep(job, checkpoint, key) || !(this.#recovering || (request !== undefined && holds.runsHeldStep(request, checkpoint)))) {
-      return false;
-    }
-    owedSays.add(message);
-    return true;
   }
 
   // The pickup (the file's header). Only in the runner, as the lock's owner.
@@ -581,13 +565,13 @@ export class WorkflowRecovery implements WorkflowSide {
   heldReview = (job: Job): Promise<boolean> => atHeldReview(this.#ports, job); // Go on or a Retry at a Design review that never started
 
   // Go on or a Retry at an agent's hold (agent-holds.ts's atHeldStep): the held step runs again on the frozen workflow. The job goes
-  // back to the phase the hold was published from (#leaveHold, its refusals first), then the pickup goes on with the unfinished
+  // back to the phase the hold was published from (agent-holds.ts's leaveHold, its refusals first), then the pickup goes on with the unfinished
   // attempt as after a restart, a message that waited at the hold among it, and a review round starts: only its reviewers without a
   // stored verdict. No command edge, no continuation, no pin, no counter. In the reconcile the pickup itself begins with (a consumed
   // Retry), the state change alone: that pickup goes on. Undefined, nothing changed, at any other stop, on a run of the classic
   // engine, and where the recovery data is invalid. Not under the lock, which it takes; only in the runner, whose turns have ended.
   async heldStep(given: Job, command: HeldCommand): Promise<{ state: JobState } | undefined> {
-    const next = await this.#ports.locks.locked(() => this.#leaveHold(given, command));
+    const next = await this.#ports.locks.locked(async () => (await import('./agent-holds.js')).leaveHold(this.#ports, await this.#workflowJob(), given, command, this.#guard));
     if (next === undefined) {
       return undefined;
     }
@@ -599,49 +583,6 @@ export class WorkflowRecovery implements WorkflowSide {
     await this.recover();
     await this.#startHeldRound();
     return { state: (await this.#store.job(next.workspace, next.ticket)).state };
-  }
-
-  // heldStep's state change, under the lock it is asked in. Its refusals come first and change nothing: a Retry's own checks, the
-  // frozen budget, a phase the log does not name (or an earlier hold's), a turn whose message is lost. Then the change is made, with
-  // who decided it. Go on's request is retired first and its action recorded as the user's Say with the time the change then gets:
-  // a cut after the change never leaves it without its action, and one before it leaves the stop, for the next Go on.
-  async #leaveHold(given: Job, command: HeldCommand): Promise<Job | undefined> {
-    const holds = await import('./agent-holds.js');
-    const job = await this.#workflowJob();
-    if (job === undefined || job.created_at !== given.created_at || !holds.atHeldStep(job)) {
-      return undefined;
-    }
-    const recovery = await validateRecovery(this.#ports, job).catch((error: unknown) => (error instanceof FactoryError && error.code === RECOVERY_INVALID ? undefined : Promise.reject(error)));
-    if (recovery?.checkpoint === undefined || recovery.checkpoint.superseded !== undefined) {
-      return undefined;
-    }
-    const dir = this.#store.jobs.dir(job.workspace, job.ticket);
-    this.#guard(job, { kind: 'retry' });
-    await refuseOverBudget(this.#store.jobs, job, recovery.snapshot, recovery.checkpoint);
-    const phase = await holds.heldPhase(this.#store.jobs, job, phaseOf(recovery.snapshot.payload.workflow, recovery.checkpoint.position.stepId));
-    await (phase === 'working' ? refuseLostSay(dir, recovery.checkpoint) : undefined);
-    if (command.kind === 'retry') {
-      return this.#toPhase(job, phase, { command: 'retry', actor: 'unknown' });
-    }
-    await retireSay(dir, command.requestId);
-    const at = now();
-    await recordSay(this.#store.jobs, job.workspace, job.ticket, job.iteration, at, job);
-    return this.#toPhase(job, phase, { command: 'say', actor: 'user' }, at);
-  }
-
-  // The job from its agent's hold back to the phase of the held step (at: the change's time, when it is recorded already).
-  #toPhase(job: Job, phase: Phase, by: NonNullable<DecisionNote['by']>, at?: string): Promise<Job> {
-    switch (phase) {
-      case 'working':
-        // from: needs_human (atHeldStep)
-        return this.#store.transition(job, 'working', 'say', undefined, undefined, { by }, at);
-      case 'awaiting_review':
-        // from: needs_human (atHeldStep)
-        return this.#store.transition(job, 'awaiting_review', 'review_retry', undefined, undefined, { by }, at);
-      case 'preparing_mr':
-        // from: needs_human (atHeldStep)
-        return this.#store.transition(job, 'preparing_mr', 'prepare_mr', undefined, undefined, { by }, at);
-    }
   }
 
   // The round of a held reviewer, or of the simplification pass both stored verdicts lead to again, started (heldStep), while the

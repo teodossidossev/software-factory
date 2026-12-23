@@ -14,6 +14,7 @@ import { changedLines } from '../src/gate-level.js';
 import { type Job, JobStore } from '../src/jobs.js';
 import { saveRegistry } from '../src/registry.js';
 import { budgetMessage, gateBudget } from '../src/round.js';
+import { lockPath } from '../src/runner.js';
 import { writeTask } from '../src/task-file.js';
 import { type AttemptRecord, CHECKPOINT_FILE, type JoinRecord, type WorkflowCheckpointV1 } from '../src/workflow-checkpoint-schema.js';
 import type { DecisionCause } from '../src/workflow-decision-records.js';
@@ -89,6 +90,15 @@ async function reached(w: World, state: Job['state'], iteration: number): Promis
   }
 }
 
+// Waits (polling) until the job's runner has ended: it writes the last rows of the job's logs after the job's state.
+async function ended(w: World): Promise<void> {
+  const deadline = Date.now() + 60_000;
+  while (await exists(lockPath(w.jobs.dir('app', T)))) {
+    assert.ok(Date.now() < deadline, 'timed out waiting for the runner to end');
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+}
+
 const checkpointOf = async (w: World): Promise<WorkflowCheckpointV1> => JSON.parse(await readFile(join(w.jobs.dir('app', T), CHECKPOINT_FILE), 'utf8')) as WorkflowCheckpointV1;
 const attemptsOf = (checkpoint: WorkflowCheckpointV1, stepId: string): AttemptRecord[] => Object.values(checkpoint.attempts).filter((attempt) => attempt.stepId === stepId);
 const reviewsRun = async (w: World): Promise<number> => (await exists(join(w.env.home, 'fake-review.log')) ? (await reviewLog(w.env)).length : 0);
@@ -109,6 +119,7 @@ async function onWorkflow(w: World): Promise<void> {
 // and the last round's held gate is completed with no result.
 async function heldStop(w: World, iteration: number, tokens = 1500): Promise<WorkflowCheckpointV1> {
   const job = await reached(w, 'needs_human', iteration);
+  await ended(w);
   const lines = changedLines((await w.jobs.readMeta('app', T, iteration)).files!);
   assert.deepEqual(job.error, { code: 'gate_budget', message: budgetMessage(tokens, gateBudget(BUDGET, lines), lines) });
   assert.equal((await codexLog(w.env)).length, 1);

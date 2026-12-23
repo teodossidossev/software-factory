@@ -895,10 +895,12 @@ class SavingRunner extends FakeRunner {
   }
 }
 
-// Yields to the event loop until ready() holds.
+// Yields to the event loop until ready() holds, for 10 seconds at most: file reads take any number of
+// its turns.
 async function until(ready: () => boolean): Promise<void> {
-  for (let turn = 0; !ready(); turn += 1) {
-    assert.ok(turn < 1_000, 'the awaited state did not come');
+  const deadline = Date.now() + 10_000;
+  while (!ready()) {
+    assert.ok(Date.now() < deadline, 'the awaited state did not come');
     await new Promise((resolve) => setImmediate(resolve));
   }
 }

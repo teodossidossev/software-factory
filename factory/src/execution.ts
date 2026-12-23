@@ -84,6 +84,7 @@ import { type ArbiterOptions, WorkflowArbiter } from './execution/workflow-arbit
 import type { VisualStepOptions } from './execution/workflow-visual.js';
 import { WorkflowDispatch } from './execution/workflow-dispatch.js';
 import { checkpointStore, WorkflowRecovery } from './execution/workflow-dispatch-recovery.js';
+import type { RoundFix } from './execution/workflow-dispute-settlement.js';
 import { replayCheckFix } from './execution/e2e-baseline.js';
 import { retriedCheck } from './execution/workflow-command-adapters.js';
 import { pendingFixLaunch } from './execution/continuation-effects.js';
@@ -253,6 +254,12 @@ export class Execution implements RunnerWork {
       resend,
       admit,
       goOn: (job: Job, ledger: LedgerEntry[]) => turns.goOn(job, ledger),
+      // A dispute's settlement on the frozen workflow (src/execution/workflow-dispute-settlement.ts): the user's Fix from its stop,
+      // over the limits, or the review's own (round: its counts and decision row), under them; the iteration's stored round judged again; that round applied (Clean).
+      settleFix: (job: Job, content: string, ledger: LedgerEntry[], round?: RoundFix) => (round === undefined ? turns.fix(job, content, { ledger, fromStop: true, byUser: true }, { by: { command: 'settle', actor: 'user' } })
+        : turns.fix(job, content, { ledger, fromStop: true, counts: round.counts }, round.note)),
+      savedRound: (job: Job) => reviews.savedRound(job),
+      resumeRound: (job: Job) => reviews.startReview(job),
       // An open stock continuation's classic handler run again under it (its effects found by its key).
       replay: (job: Job, key: string, request: Exclude<RunnerRequest, { kind: 'turn' }>) => core.continueOnFirstChange(job, key, () => control.apply(request)),
       // A consumed decision's classic route run again as the dispatch runs it live (replayClassicRoute).

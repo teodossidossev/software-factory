@@ -61,16 +61,17 @@ import {
   verifiedUnavailable, floorRetry, floorRetryAsked,
 } from './workflow-dispatch-adapters.js';
 import {
-  type ArbiterGrant, arbiterRoute, classicRouteEnded, type DecisionAnswer, type DecisionContinuations, decisionRequestFor, type Resolved, resolveDecision, restoreDecisionHold, resumeDecisions,
+  type ArbiterGrant, arbiterRoute, classicRouteEnded, type DecisionAnswer, decisionRequestFor, type Resolved, resolveDecision, restoreDecisionHold, resumeDecisions,
 } from './workflow-decisions.js';
 import { finalizeJournals, sayBindingOf } from './continuation-effects.js';
 import { hookStopOf } from '../workflow-hook-checkpoint.js';
 import { publishHookStop } from './workflow-hook-holds.js';
 import { withJournal } from './continuation-journal.js';
-import { carriedReplay, guardedReplay, repairHeldPin, type ReplayAdapters, resumeGuardFix } from './workflow-dispatch-pickup.js';
+import { carriedReplay, guardedReplay, repairHeldPin, resumeGuardFix } from './workflow-dispatch-pickup.js';
 import { visualOutcome } from './workflow-visual.js';
 import { checkLastReviewSend } from '../last-review-choices.js';
 import { dismissedToCommit, replayTriage } from './workflow-last-review-triage.js';
+import { decisionContinuations, resumeSettlements, settleNative, type SettlementAdapters, type SettlementContinuations } from './workflow-dispute-settlement.js';
 import { conflictPickup } from './workflow-commit-conflict.js';
 import { refuseConflictHold } from '../turn-admission.js';
 
@@ -180,17 +181,18 @@ export class WorkflowRecovery implements WorkflowSide {
   readonly #select: EngineSelector;
   readonly #resume: (job: Job) => Promise<unknown>;
   readonly #guard: (job: Job, request: Exclude<RunnerRequest, { kind: 'turn' }>) => void;
-  readonly #adapters: ReplayAdapters;
-  // A continuation's handler run again by this reconcile (pickUpContinuations' replay): it launched the
-  // job's next step in this process, which the pickup's own replay of the checkpoint leaves alone.
+  readonly #adapters: SettlementAdapters;
+  // A continuation's handler run again by this reconcile (pickUpContinuations' replay): it launched the job's next step here, which the pickup's own replay leaves alone.
   #replayed = false;
   // A confirmed batch's members this pickup replayed: a reconcile right after carries out their last one's journal.
   #batchReplayed = false;
+  // While recover reconciles: the round a settlement goes back to is the runner's resume's to start, never started here too.
+  #recovering = false;
 
   // resume: the classic Resume of a paused or parked job without a message (the reset's); guard: the
   // classic request's state checks (ControlPart.checkRequest), the owner's before a declared command;
   // adapters: the classic entry points the pickup replays an interrupted step with.
-  constructor(ports: WorkflowPorts, runnerJob: () => { workspace: string; ticket: string }, resume: (job: Job) => Promise<unknown>, guard: (job: Job, request: Exclude<RunnerRequest, { kind: 'turn' }>) => void = () => undefined, adapters: ReplayAdapters = {}) {
+  constructor(ports: WorkflowPorts, runnerJob: () => { workspace: string; ticket: string }, resume: (job: Job) => Promise<unknown>, guard: (job: Job, request: Exclude<RunnerRequest, { kind: 'turn' }>) => void = () => undefined, adapters: SettlementAdapters = {}) {
     this.#ports = ports;
     this.#store = ports.store;
     this.#guard = guard;
@@ -225,8 +227,8 @@ export class WorkflowRecovery implements WorkflowSide {
     if (open === undefined || stopped?.checkpoint === undefined) {
       return;
     }
-    // A consumed triage answer a cut left before it was carried out goes first (replayTriage); the others are reconciled against the checkpoint it left.
-    const checkpoint = await replayTriage(this.#ports, this.#continuations(), open, stopped.checkpoint);
+    // A consumed triage answer a cut left before it was carried out goes first (replayTriage), then a dispute's settlement (resumeSettlements); the others are reconciled against the checkpoint they left.
+    const checkpoint = await resumeSettlements(this.#ports, this.#continuations(), open, await replayTriage(this.#ports, this.#continuations(), open, stopped.checkpoint));
     const replay = this.#adapters.replay;
     const replaying: ReplayContinuation | undefined = replay === undefined ? undefined : (job, key, request) => {
       this.#replayed = true;
@@ -250,7 +252,8 @@ export class WorkflowRecovery implements WorkflowSide {
       return job !== undefined && (await conflictPickup(this.#ports, job));
     });
     if (conflicted) return;
-    await this.reconcile();
+    this.#recovering = true;
+    await this.reconcile().finally(() => (this.#recovering = false));
     if (this.#replayed) {
       // A handler run again launched the job's next step here: the checkpoint's replay would launch it twice.
       return;
@@ -508,9 +511,8 @@ export class WorkflowRecovery implements WorkflowSide {
       const { snapshot, store, checkpoint } = await validateRecovery(this.#ports, current);
       const workflow = snapshot.payload.workflow;
       const declared = checkpoint !== undefined && checkpoint.superseded === undefined && (workflow.transitions ?? []).some((transition) => isCommandEdge(transition, kind));
-      // The owner rechecks the classic command's guards (the stop rows' preconditions with them) on the job as it is now, before a
-      // declared command is evaluated and before a missed one pins the run: a refused command changes nothing. The Retry at the
-      // quality floor's stop is routed by floorRetry below, or refused: never the classic Retry, which pins the run.
+      // The owner rechecks the classic command's guards (the stop rows' preconditions with them) on the job as it is now, before a declared command is evaluated and before a missed one
+      // pins the run: a refused command changes nothing. The Retry at the quality floor's stop is routed by floorRetry below, or refused: never the classic Retry, which pins the run.
       this.#guard(current, request);
       // A message at an after hook's hold of a step that cannot run again is refused before any Say transition is
       // evaluated, staged or applied, and before a missed Say pins the run (workflow-guarded-retry.ts's refuseHeldHook).
@@ -525,6 +527,9 @@ export class WorkflowRecovery implements WorkflowSide {
       const optedRetry = await optedRetryAt(this.#ports, current, kind, checkpoint, declared);
       // A classic handler past the frozen budget would launch more work: refused, the cost stop Stop-only (refuseOverBudget).
       const fallback = async (): Promise<{ kind: 'fallback' }> => (await refuseOverBudget(this.#store.jobs, current, snapshot, checkpoint), { kind: 'fallback' } as const);
+      // A settlement at a review_disputed stop stays on the frozen workflow (settleNative: its reply, or undefined for the classic handler below).
+      const settled = !declared && checkpoint !== undefined && request.kind === 'settle' ? await settleNative(this.#ports, this.#continuations(), current, { snapshot, store, checkpoint }, request) : undefined;
+      if (settled !== undefined) return settled;
       if (!declared || checkpoint === undefined) {
         // The classic handler of a command the workflow does not declare: the dispatch runs it with the run's pin (command) recorded at its first change (Core.pinOnFirstChange).
         return fallback();
@@ -601,14 +606,9 @@ export class WorkflowRecovery implements WorkflowSide {
     return this.#ports.locks.locked(() => confirmBatch(this.#ports, this.#continuations(), job, request, this.#adapters.admit));
   }
 
-  // What a decision's continuation goes on with: the classic going on and this side's publication.
-  #continuations(): DecisionContinuations {
-    const goOn = this.#adapters.goOn ?? (() => Promise.reject(new FactoryError('invalid_state', 'The classic going on after a decision is not available here.')));
-    const { triageFix, resumePrecommit } = this.#adapters;
-    return {
-      goOn, publish: (current: Job, workflow: EffectiveWorkflow, id: string, decision: WorkflowDecision) => this.publish(current, workflow, id, decision),
-      ...(triageFix !== undefined ? { triageFix } : {}), ...(resumePrecommit !== undefined ? { resumePrecommit } : {}),
-    };
+  // What a decision's continuation, or a dispute's settlement, goes on with (decisionContinuations): this side's publication among it.
+  #continuations(): SettlementContinuations {
+    return decisionContinuations(this.#adapters, (current, workflow, id, decision) => this.publish(current, workflow, id, decision), this.#recovering, () => (this.#replayed = true));
   }
 
   // RunnerWork.finalize's step (src/execution/continuation-effects.ts's finalizeJournals), under the lock; invalid data finalizes nothing.

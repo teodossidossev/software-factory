@@ -1,8 +1,18 @@
 // The effects a workflow continuation's classic handler leaves for the Implementer, each found again
 // by the continuation's key (src/execution/workflow-dispatch-adapters.ts's repairEffects and
 // pickUpContinuations): the Fix section it appends (its marker line, fix_added with the key) and the
-// Say it hands on (its delivery evidence, runner.ts's sayMarker).
+// Say it hands on (its delivery evidence, runner.ts's sayMarker); and the evidence a dispute's
+// settlement is admitted, carried on and proved by: the stopped round's records (roundProof) and what
+// its Fix's turn left (fixTurn).
 import { createHash } from 'node:crypto';
+import { DECISIONS_FILE, type DecisionRow, iterationPath } from '../decision-records.js';
+import { readOwnFile } from '../decision-settings.js';
+import { FACTORY_PROBLEMS, type LedgerEntry, ruleItems, verdictTarget } from '../ledger.js';
+import { acceptedBefore, eachRecord, type ReviewItem, unacceptedItems } from '../review.js';
+import { itemFinding, type ResultFinding, type Scrub } from '../review-results.js';
+import { REVIEW_ROUND_CHILDREN, type ReviewRoundInputV1, type RoundChildV1 } from '../workflow-review-input.js';
+import type { PreparedRound } from './review-round.js';
+import { attemptProved, latestRound } from './workflow-dispatch-adapters.js';
 import { type FixStage, fixTaskText, fixText, type FixVisibility, headingTitle } from '../fix-history.js';
 import { type Job, type JobStore, now, TERMINAL_STATES } from '../jobs.js';
 import type { Workspace } from '../registry.js';
@@ -12,7 +22,7 @@ import { canonical } from '../workflow-snapshot.js';
 import type { WorkflowCheckpointStore } from '../workflow-checkpoint.js';
 import { CHECKPOINT_FILE, type WorkflowCheckpointV1 } from '../workflow-checkpoint-schema.js';
 import { existsSync } from 'node:fs';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { FactoryError } from '../errors.js';
 import { digestOf, hasKeyedPrompt, journaled, journalOf, reconcileJournal, scrubbed, scrubTexts } from './continuation-journal.js';
 import { TicketHistory } from '../ticket-history.js';
@@ -21,10 +31,15 @@ import { hasEvent } from './review-result-hooks.js';
 import { continuationScope, jobEngine } from './workflow-dispatch.js';
 import { readInput } from '../continuation-inputs.js';
 import { checkpointStore, RECOVERY_INVALID, validateRecovery, type WorkflowPorts } from './workflow-dispatch-recovery.js';
-import { readdir, readFile } from 'node:fs/promises';
-import { ACTIVE_RECEIPT } from '../implementer-results.js';
+import { readdir, readFile, stat } from 'node:fs/promises';
+import { IMPLEMENTER_SCRATCH_KEY, scratchRoot } from '../agent-scratch.js';
+import { ACTIVE_RECEIPT, type ImplementerOutcome, parseImplementerResult, parseReceipt } from '../implementer-results.js';
+import { jobUserMessages } from '../job-stream.js';
+import { filesOfTree } from '../patch.js';
+import { type DeltaReads, dropOutside, judgedChange } from '../review-delta.js';
 import { effectId } from '../workflow-continuation-journal.js';
 import { FOLLOW_UP_CODE } from './workflow-decisions.js';
+import { DISPUTED, unpublishedSettlement } from './workflow-dispute-settlement.js';
 
 // The line a continuation's Fix section carries under its heading: the continuation's key.
 export const fixMarker = (continuation: string): string => `<!-- continuation: ${continuation} -->`;
@@ -187,22 +202,110 @@ export async function repairEffects(ports: WorkflowPorts, job: Job, key: string,
   return repair || missing.length === 0;
 }
 
-// Whether a turn of the iteration was admitted: the Implementer's receipt of a turn running it, or a
-// recorded result of one (src/implementer-results.ts's files in the job's folder).
-async function turnOf(jobDir: string, iteration: number): Promise<boolean> {
-  const names = [ACTIVE_RECEIPT, ...(await readdir(jobDir).catch(() => [] as string[])).filter((name) => /^implementer\.result-.+\.json$/.test(name))];
+// The records of the job's turns as their files hold them (src/implementer-results.ts's, in the job's
+// folder): the Implementer's receipt of the turn running, and each recorded result. Throws when one of
+// them is there and cannot be read: it could be the turn's that is looked for.
+async function turnRecords(jobDir: string): Promise<Array<{ name: string; value: unknown }>> {
+  const names = [ACTIVE_RECEIPT, ...(await readdir(jobDir)).filter((name) => /^implementer\.result-.+\.json$/.test(name))];
+  const records: Array<{ name: string; value: unknown }> = [];
   for (const name of names) {
-    const value = await readFile(join(jobDir, name), 'utf8').then((text) => JSON.parse(text) as { iteration?: unknown }, () => undefined);
-    if (value?.iteration === iteration) {
-      return true;
+    const text = await readFile(join(jobDir, name), 'utf8').catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== 'ENOENT') {
+        throw error;
+      }
+      return undefined;
+    });
+    if (text !== undefined) {
+      records.push({ name, value: JSON.parse(text) });
     }
   }
-  return false;
+  return records;
+}
+const iterationOf = (value: unknown): unknown => (value as { iteration?: unknown } | null)?.iteration;
+
+// How far file times may lag the clock the events are stamped with.
+const FILE_TIME_LAG_MS = 20;
+
+// The outcomes of a turn's result that only a turn whose provider ran comes to. A failure, a usage
+// limit (read from the failure's message) and an interruption may come before the provider started.
+const PROVIDER_RAN: readonly ImplementerOutcome[] = ['done', 'turn_limit', 'stall'];
+
+// Whether an event's message is the provider's on the prompt: any but Claude Code's report that it
+// could not start.
+const providerMessage = (message: unknown): boolean => message !== undefined && (message as { startup_failure_reason?: unknown } | null)?.startup_failure_reason === undefined;
+
+// What the records show of the turn a dispute's settlement (key, its Fix bound to the workflow attempt
+// binding) sent. A session records its turn, then its prompt, and only then starts the provider in the
+// Implementer's scratch, whose lease it takes first (src/agent-scratch.ts): the prompt alone proves no
+// launch.
+// - ran: a provider message of a turn whose prompt carries the key, or that turn's own valid result
+//   with an outcome only a provider that ran comes to (PROVIDER_RAN);
+// - unsent: no turn of the iteration at all, or none but those whose keyed prompt is recorded (a
+//   failure before the provider's start may be recorded for them), with the scratch never leased since
+//   the first of them;
+// - uncertain: anything else (a turn with no keyed prompt, a record of a turn that is not valid, a
+//   lease taken, a log line cut off since).
+// Throws when a record it judges by cannot be read.
+export async function fixTurn(jobs: JobStore, job: Job, checkpoint: WorkflowCheckpointV1, key: string, binding: string): Promise<'ran' | 'unsent' | 'uncertain'> {
+  const dir = jobs.dir(job.workspace, job.ticket);
+  const keyed = new Set<unknown>();
+  let since: number | undefined;
+  let torn = false;
+  for (const line of (await readFile(jobs.eventsPath(job.workspace, job.ticket), 'utf8')).split('\n').filter((each) => each !== '')) {
+    let event: Record<string, unknown>;
+    try {
+      event = JSON.parse(line) as Record<string, unknown>;
+    } catch { // after the prompt, it may be the provider's first message
+      torn ||= since !== undefined;
+      continue;
+    }
+    if (typeof event.prompt === 'string' && event.launch === key) {
+      keyed.add(event.attempt);
+      since ??= Date.parse(String(event.ts));
+    } else if (providerMessage(event.message) && event.attempt !== undefined && keyed.has(event.attempt)) {
+      return 'ran';
+    }
+  }
+  const iteration = job.iteration + 1;
+  const admitted = checkpoint.attempts[binding]?.admitted_turn;
+  const turns: string[] = admitted === undefined ? [] : [admitted];
+  let invalid = false;
+  for (const { name, value } of await turnRecords(dir)) {
+    const receipt = name === ACTIVE_RECEIPT ? parseReceipt(value) : undefined;
+    const result = name === ACTIVE_RECEIPT ? undefined : parseImplementerResult(value);
+    if (receipt === undefined && (result === undefined || name !== `implementer.result-${result.attempt}.json`)) {
+      const other = iterationOf(value); // one that names another iteration, and no turn of this Fix, is not this turn's
+      invalid ||= typeof other !== 'number' || other === iteration || [...keyed].some((attempt) => name.includes(String(attempt)));
+      continue;
+    }
+    if ((receipt ?? result)!.iteration !== iteration || (receipt !== undefined && receipt.created_at !== job.created_at)) {
+      continue;
+    }
+    if (result !== undefined && PROVIDER_RAN.includes(result.implementer.outcome) && keyed.has(result.attempt)) {
+      return 'ran';
+    }
+    turns.push((receipt ?? result)!.attempt);
+  }
+  if (torn || invalid || turns.some((attempt) => !keyed.has(attempt))) {
+    return 'uncertain';
+  }
+  // The scratch's folder changes with each lease taken or given back.
+  const leased = since === undefined ? undefined : await stat(join(scratchRoot(dir), IMPLEMENTER_SCRATCH_KEY)).then((folder) => folder.mtimeMs, (error: NodeJS.ErrnoException) => {
+    if (error.code !== 'ENOENT') {
+      throw error;
+    }
+    return undefined;
+  });
+  return leased !== undefined && !(leased + FILE_TIME_LAG_MS < since!) ? 'uncertain' : 'unsent';
 }
 
+// Whether a continuation is a dispute's settlement, whose Fix is proved by fixTurn.
+const settlesDispute = (record: ContinuationRecord | undefined): boolean => record?.action === 'settle_findings' && record.route === 'workflow' && record.original_stop.code === DISPUTED && record.intent !== undefined;
+
 // A launch's proof (journaledLaunch's binding: the workflow destination's attempt, else the job's
-// counter): a Fix turn by its keyed prompt, a turn of the iteration it opens (its receipt or result),
-// its destination's bound result, or that iteration published; a review by its destination's bound
+// counter): a Fix turn by its keyed prompt (a dispute's settlement: by what its turn left, fixTurn),
+// a turn of the iteration it opens (its receipt or result), its destination's bound result, or that
+// iteration published; a review by its destination's bound
 // results or ended attempt, else by its durable admission: the job at that round or past it (a round
 // without its verdict is resumed by the step's recovery, StartPart.resumable); MR preparation by its
 // durable admission, which the step's recovery picks up: its destination begun with its join, else its
@@ -216,8 +319,11 @@ export async function launchProved(jobs: JobStore, job: Job, checkpoint: Workflo
   const attempts = typeof binding === 'string' ? [binding, ...Object.values(checkpoint.joins?.[binding]?.childAttempts ?? {})] : [];
   const bound = attempts.some((attempt) => checkpoint.attempts[attempt]?.resultRef !== undefined);
   const ended = typeof binding === 'string' && checkpoint.attempts[binding] !== undefined && checkpoint.attempts[binding]!.disposition !== 'active';
+  if (selector === 'fix' && typeof binding === 'string' && settlesDispute(checkpoint.continuations?.[key])) {
+    return bound || ended || (await fixTurn(jobs, job, checkpoint, key, binding).catch((error: unknown) => console.error(error))) === 'ran';
+  }
   if (selector === 'fix') {
-    return bound || ended || (typeof binding === 'number' && job.iteration > binding) || (await hasKeyedPrompt(jobs, job, key)) || (typeof binding === 'number' && (await turnOf(jobs.dir(job.workspace, job.ticket), binding + 1)));
+    return bound || ended || (typeof binding === 'number' && job.iteration > binding) || (await hasKeyedPrompt(jobs, job, key)) || (typeof binding === 'number' && (await turnRecords(jobs.dir(job.workspace, job.ticket))).some(({ value }) => iterationOf(value) === binding + 1));
   }
   if (selector === 'review') {
     const stop = checkpoint.continuations?.[key]?.original_stop.code;
@@ -306,14 +412,19 @@ async function probeGuardFix(ports: WorkflowPorts, job: Job): Promise<PendingGua
 // the dispatch alone has: a Say's delivery by the journal's evidence, sayDelivered's journal; a
 // launch by its proof, launchProved; the written records by their saved input, a Fix's parts made
 // again from it) and, once every effect has its proof, finalized with its consumed request in one
-// write and a Say's request retired; a follow-up's rerun not published yet (unpublishedFollowUp) never
-// is. True when finalized; false leaves it open (its guards hold).
+// write and a Say's request retired; a follow-up's rerun not published yet (unpublishedFollowUp) and a
+// dispute's settlement whose journal holds no publication (unpublishedSettlement) never are. True when
+// finalized; false leaves it open (its guards hold).
 export async function settleJournal(ports: WorkflowPorts, job: Job, store: WorkflowCheckpointStore, checkpoint: WorkflowCheckpointV1, key: string): Promise<boolean> {
   const { jobs } = ports.store;
   const dir = jobs.dir(job.workspace, job.ticket);
   const record = checkpoint.continuations?.[key];
   if (record?.intent === undefined || unpublishedFollowUp(job, checkpoint, key)) {
     return false;
+  }
+  const payload = record.action === 'settle_findings' ? (await store.snapshot())?.payload : undefined;
+  if (payload !== undefined && unpublishedSettlement(record, payload)) {
+    return false; // a dispute's settlement cut before its publication: its recorded effects are not all of it
   }
   const history = new TicketHistory(ports.settings.config.stateDir);
   const workspace = await ports.settings.resolve?.(job.workspace).catch(() => undefined);
@@ -456,4 +567,196 @@ export async function sayBindingOf(ports: WorkflowPorts, job: Job, id: string): 
 export function sayEvidence(quick: boolean): string | undefined {
   const request = quick ? undefined : sayScope.getStore();
   return request === undefined ? undefined : sayMarker(request, continuationScope.getStore());
+}
+
+// The evidence a dispute's settlement stands on (src/execution/workflow-dispute-settlement.ts): the
+// capture of the round that stopped, with its cited reviewer results.
+export type Captured = NonNullable<Awaited<ReturnType<typeof latestRound>>>;
+export type Proof = { captured: Captured } | { reason: string };
+type SavedVerdict = { result_attempt?: { id?: unknown }; dropped?: ReviewItem[]; items?: ReviewItem[]; accepted_sensitive?: string[] };
+
+// A finding as two records of it are compared: who raised it aside.
+const plain = ({ source: _source, ...finding }: ResultFinding): string => canonical(finding);
+
+// A reviewer's record as the job store writes it.
+const written = (record: unknown): string => `${JSON.stringify(record, null, 2)}\n`;
+
+// The files and digests the decision row of the iteration's last review stop recorded (none: a row
+// that was never written); unreadable when the rows cannot be read, or one that does not parse could
+// be that row.
+async function stopRow(jobs: JobStore, job: Job): Promise<ReadonlyMap<string, string> | 'unreadable'> {
+  let text: string | undefined;
+  try {
+    text = await readOwnFile(join(jobs.dir(job.workspace, job.ticket), DECISIONS_FILE));
+  } catch (error) {
+    console.error(error);
+    return 'unreadable';
+  }
+  for (const line of (text ?? '').split('\n').filter((each) => each !== '').reverse()) {
+    let row: DecisionRow;
+    try {
+      row = JSON.parse(line) as DecisionRow;
+    } catch { // the row looked for may be this one
+      return 'unreadable';
+    }
+    if (row.iteration === job.iteration && row.from === 'awaiting_review' && row.to === 'needs_human') {
+      return new Map((row.results ?? []).map(({ path, sha256: digest }) => [path, digest]));
+    }
+  }
+  return new Map();
+}
+
+// Whether a reviewer's record is the one the stop recorded (its digest). The items marked dropped
+// since, when the round was judged again, are taken off first, and only those a settlement explains
+// (they name an accepted risk of the ledger).
+function recordKept(text: string, record: SavedVerdict, digest: string, child: RoundChildV1, ledger: readonly LedgerEntry[], scrub: Scrub): boolean {
+  if (sha256(text) === digest) {
+    return true;
+  }
+  const { dropped, ...rest } = record;
+  if (!Array.isArray(dropped)) {
+    return false;
+  }
+  const known = child.dropped.map(({ finding }) => plain(finding));
+  const before = dropped.filter((item) => known.includes(plain(itemFinding(item, '', scrub))));
+  const explained = dropped.every((item) => before.includes(item) || [false, true].some((factory) => verdictTarget(ledger, item, factory)?.status === 'accepted_risk'));
+  return explained && [rest, { ...record, dropped: before }].some((each) => sha256(written(each)) === digest);
+}
+
+// Two captures of one round: the gate's place and each reviewer's part and result the same.
+const sameRound = (a: ReviewRoundInputV1, b: ReviewRoundInputV1): boolean => {
+  const form = ({ place, children }: ReviewRoundInputV1): string => canonical([place, ...REVIEW_ROUND_CHILDREN.map((step) => [children[step].eligibility, children[step].result_attempt, children[step].status])]);
+  return form(a) === form(b);
+};
+
+// The evidence of a stopped round (attempt), as its stop recorded it: its capture, and the review.json
+// and gate.json of each reviewer result the capture cites, all by the digests in the stop's decision
+// row (none recorded: no proof, since a result keeps neither what an item reopens or was caused by nor
+// the accepted paths); each of those results the one bound to the round's child, read back; the round
+// prepared again reading the findings it holds (inputsKept).
+export async function roundProof(jobs: JobStore, job: Job, checkpoint: WorkflowCheckpointV1, attempt: string, scrub: Scrub): Promise<Proof> {
+  const row = await stopRow(jobs, job);
+  if (row === 'unreadable') {
+    return { reason: 'the record of the stop (decisions.jsonl) cannot be read' };
+  }
+  const named = [...row.keys()].map((path) => basename(path)).find((name) => name.startsWith('review-round-'));
+  if (named === undefined) {
+    return { reason: 'the record of the stop (decisions.jsonl) names no saved review round' };
+  }
+  const latest = await latestRound(jobs, job);
+  const captured = await latestRound(jobs, job, named);
+  if (captured === undefined || latest === undefined || captured.round.classic.code !== DISPUTED || row.get(captured.path) !== captured.sha256 || !sameRound(captured.round, latest.round)) {
+    return { reason: 'the saved review round is missing, changed or not the one that stopped' };
+  }
+  const children = checkpoint.joins?.[attempt]?.childAttempts ?? {};
+  const ledger = await jobs.readLedger(job.workspace, job.ticket);
+  const verdicts: Array<{ child: RoundChildV1; record: SavedVerdict }> = [];
+  for (const [step, name] of [['claude_review', 'review.json'], ['codex_gate', 'gate.json']] as const) {
+    const path = captured.citedPaths[step];
+    const child = captured.round.children[step];
+    const bound = checkpoint.attempts[children[step] ?? '']?.resultRef;
+    if (path === undefined && bound === undefined) {
+      continue; // no part of the round: a record of it is never used (roundRecords)
+    }
+    if (path === undefined || bound?.path !== path) {
+      return { reason: `the ${step} result is not the one bound to the stopped round` };
+    }
+    const digest = row.get(iterationPath(job.iteration, name));
+    if (digest === undefined) {
+      return { reason: `the record of the stop holds no digest of the ${step} verdict (${name})` };
+    }
+    const text = await readOwnFile(join(jobs.iterationDir(job.workspace, job.ticket, job.iteration), name)).catch(() => undefined);
+    let record: SavedVerdict | undefined;
+    try {
+      record = text === undefined ? undefined : JSON.parse(text) as SavedVerdict;
+    } catch { // a record cut off is no proof
+      record = undefined;
+    }
+    if (record?.result_attempt?.id !== child.result_attempt?.id || !recordKept(text!, record!, digest, child, ledger, scrub)) {
+      return { reason: `the ${step} verdict (${name}) is not the one of the stopped round` };
+    }
+    verdicts.push({ child, record: record! });
+  }
+  if (!(await inputsKept(jobs, job, verdicts, ledger, scrub))) {
+    return { reason: 'the iteration\'s meta.json no longer gives the findings of the stopped round' };
+  }
+  return (await attemptProved(jobs.dir(job.workspace, job.ticket), { ...checkpoint, position: { ...checkpoint.position, attempt } })) ? { captured } : { reason: 'a bound reviewer result changed or is missing' };
+}
+
+// Whether a round prepared again reads exactly the reviewers' records its capture proved: every
+// eligible reviewer's, and no other (a record of a reviewer that took no part, left by another run or
+// for a gate turned on since).
+export const roundRecords = ({ round: { children }, citedPaths }: Captured, prepared: PreparedRound): boolean =>
+  ([['claude_review', prepared.stored], ['codex_gate', prepared.storedGate]] as const).every(([step, stored]) => (children[step].eligibility === 'eligible' && citedPaths[step] !== undefined) === (stored !== undefined));
+
+// Whether a round prepared again would read of each proved verdict what its capture holds of it, from
+// the iteration's meta.json as it is now (its judged files, its delta, its rule checks), as
+// ReviewsPart's unaccepted and withinDelta read it: the factory's own findings (marked paths, rule
+// checks), which no reviewer's record keeps, none missing but those of a risk accepted since and none
+// that the round did not have; and the same items of the reviewer left out as outside the delta.
+async function inputsKept(jobs: JobStore, job: Job, verdicts: ReadonlyArray<{ child: RoundChildV1; record: SavedVerdict }>, ledger: readonly LedgerEntry[], scrub: Scrub): Promise<boolean> {
+  const { workspace, ticket, iteration } = job;
+  const meta = (n: number): ReturnType<JobStore['readMeta']> => jobs.readMeta(workspace, ticket, n);
+  const files = (await judgedChange(iteration, meta)) ?? [];
+  const checks = await meta(iteration).then((read) => read.rule_checks, () => undefined);
+  const before = await acceptedBefore(iteration, (n) => eachRecord(() => jobs.readReview(workspace, ticket, n), () => jobs.readGate(workspace, ticket, n)));
+  const byUser = ledger.filter((entry) => entry.status === 'accepted_risk' && FACTORY_PROBLEMS.includes(entry.problem)).map((entry) => entry.path);
+  // What dropOutside reads of these: it compares no trees and records nothing.
+  const reads = { meta, messages: () => jobUserMessages(jobs, workspace, ticket), filesOf: (tree: string, paths: string[]) => filesOfTree(job.worktree ?? '', tree, paths) } as Partial<DeltaReads> as DeltaReads;
+  const texts = (items: ReviewItem[]): string[] => items.map((item) => plain(itemFinding(item, '', scrub)));
+  for (const { child, record: { items = [], accepted_sensitive: accepted = [] } } of verdicts) {
+    const given = (user: string[], risks: readonly LedgerEntry[]): string[] =>
+      texts([...unacceptedItems(files, [...accepted, ...user, ...(job.quick_fix?.accepted ?? [])], before), ...ruleItems(checks, files.map(({ path }) => path), risks)]);
+    const own = child.findings.filter(({ source }) => source === 'factory').map(plain);
+    const known = [...own, ...child.dropped.map(({ finding }) => plain(finding))];
+    const all = given([], []);
+    const outside = child.dropped.filter(({ reason }) => reason === 'delta').map(({ finding }) => plain(finding));
+    if (!own.every((finding) => all.includes(finding)) || !given(byUser, ledger).every((finding) => known.includes(finding))
+      || canonical(texts((await dropOutside(job, items, reads)).dropped)) !== canonical(outside)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// What a settlement's handoff stands on beside the reviewers' records, saved with it: the tree the
+// reviewers read, and a digest of the stopped round's capture and of what the factory's own findings
+// are made from (the iteration's meta.json: its tree, files with their marks, delta and rule checks).
+export interface Admitted { tree: string; evidence_sha256: string }
+
+// The job's ledger against its settlement's saved ones (its ledger effects' inputs), with the settled
+// ledger and what it was admitted on: a file that is missing, or back at what an effect's write came
+// from, is written again from the last effect's saved input. kept: it is that ledger, or a later
+// recorded effect's; false for any other (now: its digest, null when it cannot be read), left as
+// it is. LEDGER_CHANGED: why nothing goes on over one.
+export async function keptLedger(jobs: JobStore, job: Job, record: ContinuationRecord): Promise<{ settled: LedgerEntry[]; admitted: Admitted | undefined; kept: boolean; now: string | null }> {
+  const dir = jobs.dir(job.workspace, job.ticket);
+  const effects = record.intent!.effects.filter((effect) => effect.kind === 'ledger');
+  const saved = await Promise.all(effects.map((effect) => readInput<{ prior_sha256: string; ledger: LedgerEntry[]; unapplied?: Admitted[] }>(dir, 'ledger', effect.input_sha256!)));
+  const { ledger: settled, unapplied, prior_sha256: prior } = saved[0]!;
+  const last = Math.max(0, effects.findLastIndex((effect) => effect.done));
+  const digests = saved.map((each) => digestOf(each.ledger));
+  const missing = !existsSync(join(dir, 'ledger.json'));
+  const current = missing ? null : await jobs.readLedger(job.workspace, job.ticket).then(digestOf, (error: unknown) => (console.error(error), null));
+  const kept = current !== null && digests.slice(last).includes(current);
+  const lost = !kept && (missing || (current !== null && [prior, ...digests.slice(0, last)].includes(current)));
+  await (lost ? jobs.writeLedger(job.workspace, job.ticket, saved[last]!.ledger) : undefined);
+  return { settled, admitted: unapplied?.[0], kept: kept || lost, now: lost ? digests[last]! : current };
+}
+export const LEDGER_CHANGED = 'the ledger is neither the settled one nor one it was written from';
+
+// Whether a gate's record of the iteration is of its last saved round: one another run left, or one
+// written beside a round without the gate, is not.
+export async function judgedByGate(jobs: JobStore, job: Job, gate: { result_attempt?: { path: string } } | undefined): Promise<boolean> {
+  return gate?.result_attempt !== undefined && (await latestRound(jobs, job))?.citedPaths.codex_gate === gate.result_attempt.path;
+}
+
+// Those of the iteration as its records and its capture are now; undefined without a recorded tree.
+export async function admittedNow(jobs: JobStore, job: Job, captured: Captured): Promise<Admitted | undefined> {
+  const meta = await jobs.readMeta(job.workspace, job.ticket, job.iteration).catch(() => undefined);
+  if (meta?.commit_tree === undefined || meta.base_commit !== job.base_commit) {
+    return undefined;
+  }
+  const { commit_tree: tree, base_commit, changed_files, files, delta, rule_checks } = meta;
+  return { tree, evidence_sha256: sha256(canonical(JSON.parse(JSON.stringify([captured.path, captured.sha256, tree, base_commit, changed_files, files ?? null, delta ?? null, rule_checks ?? null])))) };
 }

@@ -1135,6 +1135,7 @@ pre.raw.doc .heading { font-weight: 700; }
 .wp-when { color: var(--muted); font-size: 12.5px; }
 .wp-does { margin: 2px 0 0; max-width: 72ch; }
 .wp-facts { display: flex; flex-wrap: wrap; gap: 2px 16px; margin-top: 4px; color: var(--muted); font-size: 12.5px; }
+.wp-fact { min-width: 0; overflow-wrap: anywhere; }
 .wp-facts b { color: var(--fg); }
 .wp-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 8px; margin-top: 8px; max-width: 760px; }
 .wp-card { background: var(--panel); border: 1px solid var(--border); border-left: 3px solid var(--wp-c); border-radius: var(--radius-sm); padding: 6px 10px; min-width: 0; }

@@ -100,6 +100,11 @@ function webSelection() {
 
 const answer = (selection: unknown, workspaces = ['app', 'web']) => ({ workspaces, selection });
 
+// Codex's own settings as the answer carries them (codex_defaults): each value with its profile.
+const codexOf = (model: string | null, effort: string | null, profile: string | null = null) =>
+  ({ model: { value: model, profile: model === null ? null : profile }, effort: { value: effort, profile: effort === null ? null : profile } });
+type CodexDefaults = ReturnType<typeof codexOf>;
+
 function job(ticketName: string, state: string) {
   return {
     workspace: 'app', ticket: ticketName, branch: `${ticketName}-x`, base: 'main', state, iteration: 1, mr_attempts: 0, updated_at: '2026-11-05T10:00:00.000Z', created_at: '2026-11-05T10:00:00.000Z',
@@ -171,24 +176,30 @@ function pieces(page: Page, routes: string): Array<[string, string, string]> {
 // The text a node shows: its own and its children's, a hidden element's left out.
 const shownText = (node: FakeElement): string => (node.hidden ? '' : node.children.map((child) => ('tagName' in child ? shownText(child as FakeElement) : child.textContent)).join(''));
 
-async function openWorkflow(selection: unknown = appSelection()): Promise<Page> {
+// The page with the selection read; codex: the answer's codex_defaults, absent without it.
+async function openWorkflow(selection: unknown = appSelection(), codex?: CodexDefaults): Promise<Page> {
   const page = await openPage('#workflow');
-  reads(page).at(-1)!.respond(200, answer(selection));
+  reads(page).at(-1)!.respond(200, { ...answer(selection), ...(codex === undefined ? {} : { codex_defaults: codex }) });
   await page.flush();
   return page;
 }
 
-// The classic projection of a registry (app with two revision rounds, web without), with
-// SF_MODEL and SF_MAX_ITERATIONS set in the environment, and env's settings beside them.
 // The classic selection without its stock command edges (the user's commands answered at a stop):
 // the routes the flow takes on its own, whose layout the route tests below pin.
 const withoutCommands = (selection: Awaited<ReturnType<typeof classic>>): Awaited<ReturnType<typeof classic>> =>
   ({ ...selection, transitions: selection.transitions.filter((edge) => edge.when?.includes('command_') !== true) });
 
-async function classic(workspace = 'app', env: NodeJS.ProcessEnv = {}) {
+// The classic projection of a registry (app with two revision rounds, web without), with
+// SF_MODEL and SF_MAX_ITERATIONS set in the environment, and env's settings beside them; overlay:
+// the lines of the workspace's workflow file after its first two, no file without them.
+async function classic(workspace = 'app', env: NodeJS.ProcessEnv = {}, overlay: string[] = []) {
   const config = await mkdtemp(join(tmpdir(), 'sf-workflow-view-'));
   try {
     await saveRegistry({ workspaces: { app: { read_checkout: '/srv/app', plan_revision: { rounds: 2 } }, web: { read_checkout: '/srv/web' } } }, config);
+    if (overlay.length > 0) {
+      await mkdir(join(config, 'workflows'));
+      await writeFile(join(config, 'workflows', `${workspace}.yaml`), ['schema_version: 1', 'extends: classic', ...overlay, ''].join('\n'));
+    }
     const data = await readWorkflowView(workspace, config, false, loadConfig({ HOME: config, SF_STATE_DIR: join(config, 'state'), SF_MODEL: 'claude-opus-5-5', SF_MAX_ITERATIONS: '8', ...env }));
     assert.ok(data?.selection?.state === 'ok');
     return data.selection;
@@ -250,7 +261,7 @@ test('workflow client (SF-435): an older projection without action_settings draw
   assert.ok(older.nodes.every((node) => !Object.hasOwn(node, 'action_settings')));
   const page = await openWorkflow(older);
   assert.equal(root(page).querySelector('.wp-railcard') !== null, true);
-  assert.deepEqual(rowOf(page, 'implement').querySelectorAll('.wp-fact').map((fact) => fact.textContent), ['Model Claude Code default']);
+  assert.deepEqual(own(rowOf(page, 'implement'), 'wp-facts').map((line) => line.textContent), ['Model Claude Code default']);
   stepButton(page, 'implement').click();
   assert.equal(detailsTitle(page), 'Implement');
   assert.equal(settingRows(page).Model, 'Claude Code default');
@@ -360,10 +371,12 @@ test('workflow client (SF-416): the classic workflow on one rail: the title, the
   assert.deepEqual([tags('implement'), tags('review_round'), tags('review_stop'), tags('clean'), tags('mr_prep'), tags('dashboard_screenshots'), tags('mr_text')], [['Implementer'], ['Claude', 'Codex'], ['You'], ['Factory'], ['Factory'], ['Factory'], ['Claude']]);
   const dot = (id: string) => rowOf(page, id).querySelector('.wp-dot')!.className;
   assert.deepEqual([dot('implement'), dot('review_stop'), dot('simplify'), dot('request')], ['wp-dot wp-fill wp-a-impl', 'wp-dot wp-ring wp-a-you', 'wp-dot wp-optional wp-a-claude', 'wp-dot wp-ring wp-a-you']);
-  // One short settings line at most: Implement's model, the plan check's Claude model, the queue's wait.
+  // One short settings line at most: an agent step's model and effort, the plan check's Claude, the revision's Codex, the queue's wait.
   const line = (id: string) => own(rowOf(page, id), 'wp-facts')[0]?.textContent ?? null;
-  assert.deepEqual([line('implement'), line('task_check'), line('queue'), line('clean'), line('plan_revision')], ['Model Opus 5.5', 'Claude Claude Code default', 'Waits for dependencies, plan, approval where required, slot, machine', null, null]);
-  assert.deepEqual(fix.querySelectorAll('.wp-facts'), []);
+  assert.deepEqual([line('implement'), line('task_check'), line('queue'), line('clean'), line('plan_revision')], [
+    'Model Opus 5.5', 'Claude Claude Code default · high effort', 'Waits for dependencies, plan, approval where required, slot, machine', null, 'Codex Codex default',
+  ]);
+  assert.deepEqual(fix.querySelectorAll('.wp-facts').map((node) => node.textContent), ['Model Opus 5.5']);
   // No setting named on the canvas; no IDs shown.
   assert.doesNotMatch(shownText(rail), /SF_|plan_revision\.|workspaces\.json/);
   assert.deepEqual(rail.querySelectorAll('.wp-id').filter((node) => !node.hidden), []);
@@ -1042,7 +1055,7 @@ test('workflow client (SF-412): Plan check actors, loop colour and facts follow 
       ];
       return { appearance, details };
     };
-    const claude = 'Claude Claude Code default';
+    const claude = 'Claude Claude Code default · high effort';
     const codex = 'Codex Codex default';
     const claudeDot = 'wp-dot wp-fill wp-a-claude';
     const claudeLoop = 'wp-br wp-br-in wp-down wp-a-claude';
@@ -1094,7 +1107,7 @@ test('workflow client: the plan revision\'s loop and detail follow the workspace
       Rounds: '2 (workspaces.json: plan_revision.rounds)',
       'Who revises': 'codex (default: Codex, the only one)',
       'Codex model': 'gate-model (inherited from SF_CODEX_MODEL)',
-      'Codex effort': 'Codex\'s config.toml or its profile decides (default: SF_CODEX_EFFORT is not set)',
+      'Codex effort': 'Codex default (SF_CODEX_EFFORT is not set)',
       'Start anyway with majors left at the cap': 'on (workspaces.json: plan_revision.force_majors)',
     });
     // The overlay's rounds and effort win; enablement and the model stay inherited.
@@ -1217,6 +1230,124 @@ test('workflow client: the Request details show the plan source and where it com
   }
 });
 
+// The pairs of a node's own settings line, "<label>|<value>", the value the whole bold part.
+const pairs = (node: FakeElement): string[] => own(node, 'wp-facts').flatMap((line) => line.querySelectorAll('.wp-fact').map((fact) => {
+  const value = fact.querySelector('b')!.textContent;
+  assert.ok(fact.textContent.endsWith(` ${value}`), fact.textContent);
+  return `${fact.textContent.slice(0, -value.length - 1)}|${value}`;
+}));
+const cardOf = (page: Page, name: string): FakeElement => root(page).querySelectorAll('.wp-card').find((node) => node.querySelector('.wp-cardname')!.textContent === name)!;
+
+test('workflow client: the canvas shows the model and effort of every enabled agent step: rows, Fix, cards; the step\'s own value over its setting\'s, a Codex setting over Codex\'s own value; no line on a disabled step or one that is no agent\'s, no setting or source named', async () => {
+  const env = { SF_MODEL: 'claude-opus-5-6[1m]', SF_REVIEW_MODEL: 'claude-sonnet-5-1', SF_REVIEW_EFFORT: 'xhigh', SF_CODEX_EFFORT: 'high' };
+  const page = await openWorkflow(await classic('app', env), codexOf('gpt-6.3-astra', 'low', 'work'));
+  const fix = rowOf(page, 'implement').querySelector('.wp-sub')!;
+  assert.deepEqual([pairs(rowOf(page, 'implement')), pairs(fix), pairs(cardOf(page, 'Claude review')), pairs(cardOf(page, 'Codex gate')), pairs(rowOf(page, 'simplify')), pairs(rowOf(page, 'last_review')), pairs(rowOf(page, 'mr_text'))], [
+    ['Model|Opus 5.6 [1m]'], ['Model|Opus 5.6 [1m]'], ['Model|Sonnet 5.1 · xhigh effort'], ['Model|gpt-6.3-astra · high effort'],
+    ['Model|Sonnet 5.1 · xhigh effort'], ['Model|Sonnet 5.1 · xhigh effort'], ['Model|Opus 5.6 [1m]'],
+  ]);
+  // The disabled Design review, the parallel rows themselves and the steps of no agent: none.
+  for (const id of ['design_review', 'review_round', 'review_stop', 'clean', 'mr_prep', 'dashboard_screenshots', 'commit']) {
+    assert.deepEqual(pairs(rowOf(page, id)), [], id);
+  }
+  assert.deepEqual(cardOf(page, 'Tests').querySelectorAll('.wp-facts'), []);
+  assert.doesNotMatch(shownText(root(page).querySelector('.wp-railcard')!), /SF_|config\.toml|profile|this step/);
+
+  // Nothing set: Codex's own values for the gate alone; without them, each agent's default.
+  const bare = await classic('app', { SF_MODEL: '' });
+  const codexOwn = await openWorkflow(bare, codexOf('gpt-6.3-astra', 'medium'));
+  assert.deepEqual([pairs(rowOf(codexOwn, 'implement')), pairs(cardOf(codexOwn, 'Codex gate')), pairs(cardOf(codexOwn, 'Claude review'))], [['Model|Claude Code default'], ['Model|gpt-6.3-astra · medium effort'], ['Model|Claude Code default · high effort']]);
+  const none = await openWorkflow(bare, codexOf(null, null));
+  assert.deepEqual(pairs(cardOf(none, 'Codex gate')), ['Model|Codex default']);
+
+  // The workflow file's own values win; a card turned off loses its line.
+  const file = await openWorkflow(await classic('app', { ...env, SF_CODEX_MODEL: 'gpt-env' }, [
+    'steps:', '  codex_gate: {model: gpt-file, effort: low}', '  simplify: {model: opus, effort: max}', '  claude_review: {enabled: false}',
+  ]), codexOf('gpt-6.3-astra', 'medium'));
+  assert.deepEqual([pairs(cardOf(file, 'Codex gate')), pairs(rowOf(file, 'simplify')), pairs(cardOf(file, 'Claude review'))], [['Model|gpt-file · low effort'], ['Model|opus · max effort'], []]);
+});
+
+test('workflow client: the plan check\'s line has a pair per vendor with its own model and effort, the default rule\'s words for a second check kept; the plan revision\'s its Codex model and effort; turned off, the check says so and the revision has none', async () => {
+  const codex = codexOf('gpt-6.3-astra', 'medium');
+  const env = { SF_REVIEW_MODEL: 'claude-sonnet-5-1', SF_TASK_CHECK_CODEX: 'auto' };
+  const lines = async (overlay: string[], given: NodeJS.ProcessEnv = env, change = (selection: Awaited<ReturnType<typeof classic>>) => selection) => {
+    const page = await openWorkflow(change(await classic('app', given, overlay.length === 0 ? [] : ['planning:', ...overlay])), codex);
+    assert.ok(own(rowOf(page, 'task_check'), 'wp-facts').length <= 1);
+    return [pairs(rowOf(page, 'task_check')), pairs(rowOf(page, 'plan_revision'))];
+  };
+  const claude = 'Claude|Sonnet 5.1 · high effort';
+  const codexOwn = 'Codex|gpt-6.3-astra · medium effort';
+  assert.deepEqual(await lines([]), [[claude, 'Codex|when enabled and a second vendor is due'], [codexOwn]]);
+  assert.deepEqual(await lines([], { ...env, SF_TASK_CHECK_CODEX: 'off' }), [[claude], [codexOwn]]);
+  assert.deepEqual(await lines(['  task_check: {executor: claude}']), [[claude], [codexOwn]]);
+  assert.deepEqual(await lines(['  task_check: {executor: codex}']), [[codexOwn], [codexOwn]]);
+  assert.deepEqual(await lines(['  task_check: {executor: both, claude: {model: opus, effort: low}, codex: {effort: xhigh}}', '  plan_revision: {model: gpt-file}'], { ...env, SF_CODEX_EFFORT: 'high' }), [
+    ['Claude|opus · low effort', 'Codex|gpt-6.3-astra · xhigh effort'], ['Codex|gpt-file · high effort'],
+  ]);
+  assert.deepEqual(await lines(['  task_check: {enabled: false}', '  plan_revision: {enabled: false}']), [['Automatic checks|off in this workspace'], []]);
+  // A template without the Codex fact: the Codex pair with its values.
+  assert.deepEqual(await lines([], env, (selection) => ({
+    ...selection, planning: { ...selection.planning!, stages: selection.planning!.stages.map((stage) => ({ ...stage, facts: stage.facts.filter((fact) => fact.label !== 'Codex') })) },
+  })), [[claude, codexOwn], [codexOwn]]);
+});
+
+test('workflow client: the details\' Model and Effort say each value and where it comes from: the step, its setting, Codex\'s config.toml at its top level or in a profile, else the agent\'s default, for a step, the plan check and the plan revision', async () => {
+  const pair = (page: Page, key: string, names = ['Model', 'Effort']) => {
+    stepButton(page, key).click();
+    return names.map((name) => settingRows(page)[name]);
+  };
+  const codexNames = ['Codex model', 'Codex effort'];
+  const bare = await classic('app', { SF_MODEL: '' });
+  const model = 'SF_CODEX_MODEL is not set';
+  const effort = 'SF_CODEX_EFFORT is not set';
+  // Codex's three cases, alike in the gate, the plan check and the plan revision.
+  const cases: Array<[CodexDefaults | undefined, string[]]> = [
+    [codexOf('gpt-6.3-astra', 'high'), [`gpt-6.3-astra (Codex's config.toml; ${model})`, `high (Codex's config.toml; ${effort})`]],
+    [codexOf('gpt-6.3-astra', 'high', 'work'), [`gpt-6.3-astra (Codex's config.toml, profile work; ${model})`, `high (Codex's config.toml, profile work; ${effort})`]],
+    [codexOf(null, null), [`Codex default (${model})`, `Codex default (${effort})`]],
+    [undefined, [`Codex default (${model})`, `Codex default (${effort})`]],
+  ];
+  for (const [codex, expected] of cases) {
+    const page = await openWorkflow(bare, codex);
+    assert.deepEqual([pair(page, 'codex_gate'), pair(page, 'plan:task_check', codexNames), pair(page, 'plan:plan_revision', codexNames)], [expected, expected, expected]);
+    // Claude's steps never take Codex's values: with a setting, and without one for the effort.
+    assert.deepEqual(pair(page, 'implement'), ['Claude Code default (SF_MODEL is not set)', 'Claude Code default']);
+    assert.deepEqual(pair(page, 'claude_review'), ['Claude Code default (SF_REVIEW_MODEL is not set)', 'high (SF_REVIEW_EFFORT, default)']);
+    // The plan check's Claude rows keep their words.
+    assert.deepEqual(pair(page, 'plan:task_check', ['Claude model', 'Claude effort']), ['Claude Code\'s default model (inherited from the default: SF_REVIEW_MODEL is not set)', 'high (inherited from the default: SF_REVIEW_EFFORT is not set)']);
+  }
+  // A Claude effort setting without a value, by its name.
+  const unset = { ...bare, settings: bare.settings.map((setting) => (setting.name === 'SF_REVIEW_EFFORT' ? { ...setting, value: null } : setting)) };
+  assert.equal(pair(await openWorkflow(unset), 'simplify')[1], 'Claude Code default (SF_REVIEW_EFFORT is not set)');
+
+  // Steps whose actions bind no setting: Codex's three cases, and Claude's default.
+  const plain = appSelection();
+  plain.nodes.push(stepNode('second', 'job', { executor: 'codex', executor_handler: 'codex' }));
+  for (const [codex, expected] of [
+    [codexOf('gpt-6.3-astra', 'high'), ['gpt-6.3-astra (Codex\'s config.toml)', 'high (Codex\'s config.toml)']],
+    [codexOf('gpt-6.3-astra', 'high', 'work'), ['gpt-6.3-astra (Codex\'s config.toml, profile work)', 'high (Codex\'s config.toml, profile work)']],
+    [codexOf(null, null), ['Codex default', 'Codex default']],
+  ] as const) {
+    const page = await openWorkflow(plain, codex);
+    assert.deepEqual([pair(page, 'second'), pair(page, 'implement')], [expected, ['Claude Code default', 'Claude Code default']]);
+  }
+
+  // The environment's values, then the workflow file's over them.
+  const env = { SF_MODEL: 'claude-opus-5-6[1m]', SF_CODEX_MODEL: 'gpt-env', SF_CODEX_EFFORT: 'low', SF_REVIEW_EFFORT: 'xhigh' };
+  const codexOwn = codexOf('gpt-6.3-astra', 'high');
+  const set = await openWorkflow(await classic('app', env), codexOwn);
+  assert.deepEqual([pair(set, 'implement')[0], pair(set, 'claude_review')[1], pair(set, 'codex_gate')], ['Opus 5.6 [1m] (SF_MODEL, environment)', 'xhigh (SF_REVIEW_EFFORT, environment)', ['gpt-env (SF_CODEX_MODEL, environment)', 'low (SF_CODEX_EFFORT, environment)']]);
+  const inherited = ['gpt-env (inherited from SF_CODEX_MODEL)', 'low (inherited from SF_CODEX_EFFORT)'];
+  assert.deepEqual([pair(set, 'plan:task_check', codexNames), pair(set, 'plan:plan_revision', codexNames)], [inherited, inherited]);
+  const file = await openWorkflow(await classic('app', env, [
+    'planning:', '  task_check: {codex: {model: gpt-file, effort: medium}}', '  plan_revision: {model: gpt-file, effort: medium}', 'steps:', '  codex_gate: {model: gpt-file, effort: medium}',
+  ]), codexOwn);
+  assert.deepEqual([pair(file, 'codex_gate'), pair(file, 'plan:task_check', codexNames), pair(file, 'plan:plan_revision', codexNames)], [
+    ['gpt-file (this step)', 'medium (this step)'], ['gpt-file (Workspace overlay)', 'medium (Workspace overlay)'],
+    ['gpt-file (Workspace overlay: planning.plan_revision.model)', 'medium (Workspace overlay: planning.plan_revision.effort)'],
+  ]);
+});
+
 test('workflow client: a workflow without planning has no Planning band and no Start rule', async () => {
   const page = await openWorkflow();
   assert.deepEqual((root(page).querySelector('.wp-railcard')!.children as FakeElement[]).map((node) => node.getAttribute('aria-label')), ['The job']);
@@ -1301,6 +1432,27 @@ test('workflow editor: Edit shows only with can_edit_overlay, for a valid and a 
   assert.equal(control(page, 'save')!.disabled, false);
   assert.deepEqual(['save', 'reload', 'cancel'].map((name) => control(page, name)!.tagName), ['BUTTON', 'BUTTON', 'BUTTON']);
   assert.equal(page.document.activeElement, source(page), 'the check\'s answer leaves the focus in the source');
+});
+
+test('workflow editor: the draft is drawn with the Codex values of the page\'s last answer, on the rail and in the details; without codex_defaults it says the default', async () => {
+  const draft = await classic('app', { SF_MODEL: '' });
+  for (const [codex, line, row] of [
+    [codexOf('gpt-6.3-astra', 'high', 'work'), 'Model|gpt-6.3-astra · high effort', 'gpt-6.3-astra (Codex\'s config.toml, profile work; SF_CODEX_MODEL is not set)'],
+    [undefined, 'Model|Codex default', 'Codex default (SF_CODEX_MODEL is not set)'],
+  ] as const) {
+    const page = await openPage('#workflow');
+    reads(page).at(-1)!.respond(200, { ...editable(), ...(codex === undefined ? {} : { codex_defaults: codex }) });
+    await page.flush();
+    control(page, 'edit')!.click();
+    await page.flush();
+    overlayReads(page).at(-1)!.respond(200, { content: null, sha256: null });
+    await page.flush();
+    checksOf(page)[0]!.respond(200, valid(draft));
+    await page.flush();
+    assert.deepEqual(pairs(cardOf(page, 'Codex gate')), [line]);
+    stepButton(page, 'codex_gate').click();
+    assert.equal(settingRows(page).Model, row);
+  }
 });
 
 test('workflow editor: the source and the diff are set as text, never as markup', async () => {

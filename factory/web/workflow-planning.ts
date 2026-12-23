@@ -14,8 +14,10 @@
 // ID in WP_COPY; an unknown or inserted step's ID humanized, its condition or "In sequence", "Runs
 // the configured action."), who acts as small tags in the actor tokens (wpStepActor: the effective
 // bindings' kinds and handlers, Implement and Fix the Implementer's), at most one short settings
-// line (wpLine), a dot in its first actor's colour (a ring for the user's own step, a dashed ring for
-// an optional one) and a disabled step marked. A route is a dashed bracket in the left gutter with an
+// line (WpLine: the model and effort of an enabled agent step, on its row, its card or Fix under
+// Implement; each vendor's of the plan check and Codex's of the plan revision), a dot in its first
+// actor's colour (a ring for the user's own step, a dashed ring for an optional one) and a disabled
+// step marked. A route is a dashed bracket in the left gutter with an
 // arrowhead into the row it goes to, on a lane of its own where spans overlap, a compact loop where
 // it starts and ends on one row (on a lane of its own too, beside any other loop or bracket at that
 // row), its words in the row it leaves: a planning stage's loop ("Back to <row>"), and the job's
@@ -99,10 +101,41 @@ const wpHuman = (id: string): string => {
   return words === '' ? id : `${words.charAt(0).toUpperCase()}${words.slice(1)}`;
 };
 
-// A model in words: "claude-opus-5-5" is "Opus 5.5" (Sonnet and Haiku alike); any other as it is.
+// A model in words: "claude-opus-5-5" is "Opus 5.5" (Sonnet and Haiku alike), a suffix in square
+// brackets kept after it ("Opus 5.5 [1m]"); any other as it is.
 function wpModelName(model: string): string {
-  const match = /^claude-(opus|sonnet|haiku)-(\d+)-(\d+)(?:-\d{8})?$/.exec(model);
-  return match === null ? model : `${match[1]!.charAt(0).toUpperCase()}${match[1]!.slice(1)} ${match[2]}.${match[3]}`;
+  const match = /^claude-(opus|sonnet|haiku)-(\d+)-(\d+)(?:-\d{8})?(\[[^\]]+\])?$/.exec(model);
+  return match === null ? model : `${match[1]!.charAt(0).toUpperCase()}${match[1]!.slice(1)} ${match[2]}.${match[3]}${match[4] === undefined ? '' : ` ${match[4]}`}`;
+}
+
+// What Codex's config.toml gives, as the last answer has it (wf.codex); WP_NO_CODEX: nothing known.
+type WpCodexDefaults = NonNullable<WorkflowViewPayload['codex_defaults']>;
+const WP_NO_CODEX: WpCodexDefaults = { model: { value: null, profile: null }, effort: { value: null, profile: null } };
+
+type WpField = 'model' | 'effort';
+const wpFieldWords = (field: WpField, value: string): string => (field === 'model' ? wpModelName(value) : value);
+const wpAgentDefault = (codex: boolean): string => (codex ? 'Codex default' : 'Claude Code default');
+
+// The canvas's words of the model and effort a run takes: "<model> · <effort> effort". model and
+// effort: what the workflow file or a setting gives, null without; then Codex's own value for a
+// Codex run, else the agent's default for the model, and no effort.
+function wpRunText(codex: boolean, model: string | null, effort: string | null): string {
+  const own = codex ? wf.codex : WP_NO_CODEX;
+  const name = model ?? own.model.value;
+  const level = effort ?? own.effort.value;
+  return `${name === null ? wpAgentDefault(codex) : wpModelName(name)}${level === null ? '' : ` · ${level} effort`}`;
+}
+
+// The details' words of a model or an effort that neither the workflow file nor a setting gives:
+// Codex's own value for a Codex run, with its profile, else the agent's default; then the setting
+// that is not set (null: the step has no setting for it).
+function wpUnsetText(codex: boolean, field: WpField, setting: string | null): string {
+  const { value, profile } = codex ? wf.codex[field] : WP_NO_CODEX[field];
+  const from = [
+    ...(value === null ? [] : [`Codex's config.toml${profile === null ? '' : `, profile ${profile}`}`]),
+    ...(setting === null ? [] : [`${setting} is not set`]),
+  ];
+  return `${value === null ? wpAgentDefault(codex) : wpFieldWords(field, value)}${from.length === 0 ? '' : ` (${from.join('; ')})`}`;
 }
 
 // A planning executor as the actor it shows: the user for a human one, the factory for a builtin or
@@ -155,83 +188,12 @@ function wpStageActors(stage: WorkflowViewPlanningStage): WpActor[] {
   return wpDistinct(executors.map(wpActor));
 }
 
-// The words of each executor choice of the plan check.
-const WP_EXECUTORS: Readonly<Record<string, string>> = {
-  claude: 'Claude alone',
-  codex: 'Codex alone',
-  both: 'Claude and Codex, Claude\'s check leading',
-  // The default rule follows codexCheckDue (src/task-check-codex.ts): a Claude Code planner makes
-  // Codex due whoever wrote the text; otherwise only a text ChatGPT wrote last is not due.
-  default: 'Claude; Codex beside it when SF_TASK_CHECK_CODEX is auto and the ticket\'s planner is Claude Code or the Task\'s text was not last written by ChatGPT (the default rule)',
-};
-
-// One policy value with where it comes from: "<value> (Workspace overlay)" for what the overlay
-// states, "<value> (inherited from <setting>)" for a setting set in the environment, "<value>
-// (inherited from the default)" otherwise, naming the setting left unset. unset: the words of a
-// value left to the executor's own default.
-function wpPolicyText(item: WorkflowViewPolicyValue, unset: string, words: (value: string) => string = (value) => value): string {
-  const value = item.value === null ? unset : words(item.value);
-  if (item.from === 'overlay') {
-    return `${value} (Workspace overlay)`;
-  }
-  if (item.from === 'setting') {
-    return item.value === null && item.setting !== null ? `${item.setting} decides; its value is not known here` : `${value} (inherited from ${item.setting ?? 'its setting'})`;
-  }
-  return `${value} (inherited from the default${item.setting === null ? '' : `: ${item.setting} is not set`})`;
-}
-
-// The plan check's settings for the selected workspace, each with its value and where it comes from;
-// "Codex beside Claude" only while the default rule decides who checks.
-function wpPolicyRows(policy: WorkflowViewCheckPolicy): Array<[string, string]> {
-  const codexDefault = 'Codex\'s config.toml or its profile decides';
-  return [
-    ['Automatic checks in this workspace', wpPolicyText(policy.enabled, 'on')],
-    ['Automatic checks on this machine', wpPolicyText(policy.automatic, 'on')],
-    ['Who checks', wpPolicyText(policy.executor, WP_EXECUTORS.default!, (value) => WP_EXECUTORS[value] ?? value)],
-    ...(policy.codex_beside === null ? [] : [['Codex beside Claude', wpPolicyText(policy.codex_beside, 'off')] as [string, string]]),
-    ['Claude model', wpPolicyText(policy.claude.model, 'Claude Code\'s default model', wpModelName)],
-    ['Claude effort', wpPolicyText(policy.claude.effort, 'high')],
-    ['Codex model', wpPolicyText(policy.codex.model, codexDefault, wpModelName)],
-    ['Codex effort', wpPolicyText(policy.codex.effort, codexDefault)],
-  ];
-}
-
 // A row's settings line: label and value pairs.
 type WpLine = Array<[string, string]>;
 
-type WpRevisionValue = WorkflowViewRevisionPolicy[keyof WorkflowViewRevisionPolicy];
-
-// One value of the plan revision's policy with its setting's name and where it comes from: "<value>
-// (Workspace overlay: planning.plan_revision.<field>)" for what the overlay states, "<value>
-// (workspaces.json: <name>)", "<value> (inherited from SF_CODEX_MODEL)" for a setting set in the
-// environment, else "<value> (default: <why>)". unset: the words of a value left null.
-function wpRevisionText(item: WpRevisionValue, field: string, registry: string, unset: string, why: string): string {
-  const value = item.value === null ? unset : typeof item.value === 'boolean' ? (item.value ? 'on' : 'off') : String(item.value);
-  if (item.source === 'overlay') {
-    return `${value} (Workspace overlay: planning.plan_revision.${field})`;
-  }
-  if (item.source === 'workspaces.json') {
-    return `${value} (workspaces.json: ${registry})`;
-  }
-  return item.source === 'default' ? `${value} (default: ${why})` : `${value} (inherited from ${item.source})`;
-}
-
-// The plan revision's settings for the selected workspace, each with its value, its setting's name
-// and where it comes from.
-function wpRevisionRows(policy: WorkflowViewRevisionPolicy): Array<[string, string]> {
-  const codexDefault = 'Codex\'s config.toml or its profile decides';
-  return [
-    ['Revision in this workspace', wpRevisionText(policy.enabled, 'enabled', 'plan_revision', 'off', 'no plan_revision in workspaces.json')],
-    ['Rounds', wpRevisionText(policy.rounds, 'rounds', 'plan_revision.rounds', 'not set', 'set planning.plan_revision.rounds here or plan_revision.rounds in workspaces.json')],
-    ['Who revises', wpRevisionText(policy.executor, 'executor', 'plan_revision', 'codex', 'Codex, the only one')],
-    ['Codex model', wpRevisionText(policy.model, 'model', 'plan_revision', codexDefault, 'SF_CODEX_MODEL is not set')],
-    ['Codex effort', wpRevisionText(policy.effort, 'effort', 'plan_revision', codexDefault, 'SF_CODEX_EFFORT is not set')],
-    ['Start anyway with majors left at the cap', wpRevisionText(policy.force_majors, 'force_majors', 'plan_revision.force_majors', 'off', 'plan_revision.force_majors is not set in workspaces.json')],
-  ];
-}
-
-// The plan check's line: the Claude model when Claude checks and when Codex joins (the template's
-// Codex fact under the default rule, else the overlay's choice); automatic checks off in its place.
+// The plan check's line, a pair per vendor that checks with its own model and effort; under the
+// default rule Codex's pair says when Codex joins (the template's Codex fact) instead; automatic
+// checks off in their place.
 function wpCheckLine(stage: WorkflowViewPlanningStage): WpLine {
   const policy = stage.policy!;
   if (policy.enabled.value === 'off') {
@@ -240,20 +202,25 @@ function wpCheckLine(stage: WorkflowViewPlanningStage): WpLine {
   const agents = wpPolicyAgents(policy);
   const line: WpLine = [];
   if (agents.includes('claude')) {
-    line.push(['Claude', policy.claude.model.value === null ? 'Claude Code default' : wpModelName(policy.claude.model.value)]);
+    line.push(['Claude', wpRunText(false, policy.claude.model.value, policy.claude.effort.value)]);
   }
   if (agents.includes('codex')) {
     const fact = stage.facts.find((item) => item.label === 'Codex');
     line.push(['Codex', policy.executor.value === 'codex' || policy.executor.value === 'both' || fact === undefined
-      ? (policy.codex.model.value === null ? 'Codex default' : wpModelName(policy.codex.model.value)) : fact.value]);
+      ? wpRunText(true, policy.codex.model.value, policy.codex.effort.value) : fact.value]);
   }
   return line;
 }
 
-// A planning stage's settings line: the plan check's, the queue's "Waits for", none elsewhere.
+// A planning stage's settings line: the plan check's, the plan revision's Codex model and effort
+// while it is on, the queue's "Waits for", none elsewhere.
 function wpStageLine(stage: WorkflowViewPlanningStage): WpLine {
   if (stage.policy !== null) {
     return wpCheckLine(stage);
+  }
+  if (stage.revision_policy !== null) {
+    const { enabled, model, effort } = stage.revision_policy;
+    return enabled.value ? [['Codex', wpRunText(true, model.value, effort.value)]] : [];
   }
   const waits = stage.id === 'queue' ? stage.facts.find((fact) => fact.label === 'Waits for') : undefined;
   return waits === undefined ? [] : [['Waits for', waits.value]];
@@ -261,25 +228,24 @@ function wpStageLine(stage: WorkflowViewPlanningStage): WpLine {
 
 const wpSetting = (shown: WfShown, name: string): WorkflowViewSetting | undefined => shown.settings.find((setting) => setting.name === name);
 
-// A step's model in words, the step's literal first, else its action's setting, else its executor's
-// default; null for a step that is no agent's. An older projection without action_settings binds
-// no setting.
-function wpStepModel(shown: WfShown, step: WorkflowViewStep): string | null {
-  if (step.executor_kind !== 'agent') {
-    return null;
-  }
-  if (step.model !== null) {
-    return wpModelName(step.model);
-  }
-  const bound = (step.action_settings ?? []).find((setting) => setting.field === 'model');
-  const value = bound === undefined ? undefined : wpSetting(shown, bound.setting)?.value;
-  return typeof value === 'string' ? wpModelName(value) : (step.executor_handler === 'codex' ? 'Codex default' : 'Claude Code default');
+// The setting a step's action reads for its model or effort; undefined without one the page knows. An
+// older projection without action_settings binds no setting.
+function wpBoundSetting(shown: WfShown, step: WorkflowViewStep, field: WpField): WorkflowViewSetting | undefined {
+  const bound = (step.action_settings ?? []).find((entry) => entry.field === field);
+  return bound === undefined ? undefined : wpSetting(shown, bound.setting);
 }
 
-// A job step's settings line: the Implementer's model on Implement, none elsewhere.
+// A job step's settings line: an enabled agent step's model and effort, each the step's literal
+// first, else its action's setting (wpRunText says the rest); none elsewhere.
 function wpStepLine(shown: WfShown, step: WorkflowViewStep): WpLine {
-  const model = step.id === 'implement' ? wpStepModel(shown, step) : null;
-  return model === null ? [] : [['Model', model]];
+  if (step.executor_kind !== 'agent' || !step.enabled) {
+    return [];
+  }
+  const given = (field: WpField): string | null => {
+    const value = step[field] ?? wpBoundSetting(shown, step, field)?.value;
+    return typeof value === 'string' ? value : null;
+  };
+  return [['Model', wpRunText(step.executor_handler === 'codex', given('model'), given('effort'))]];
 }
 
 // A step's or a card's words: classic by its ID, else its ID humanized and "Runs the configured
@@ -294,7 +260,7 @@ function wpStepWords(step: WorkflowViewStep, always = 'In sequence'): { name: st
 }
 
 // A card of a parallel row: one of its steps, with its words (when by wpStepWords' rules, '' when
-// it runs whenever its group does).
+// it runs whenever its group does) and its settings line.
 interface WpCard {
   key: string;
   step: WorkflowViewStep;
@@ -302,6 +268,7 @@ interface WpCard {
   when: string;
   does: string;
   actor: WpActor;
+  line: WpLine;
 }
 
 // A part of a parallel row, one per child of the group: a step's card, or a branch (a group inside
@@ -309,12 +276,12 @@ interface WpCard {
 // parallel one.
 type WpPart = { card: WpCard } | { branch: WorkflowViewGroup; name: string; parts: WpPart[] };
 
-const wpCardOf = (step: WorkflowViewStep): WpCard => ({ key: step.id, step, ...wpStepWords(step, ''), actor: wpStepActor(step) });
+const wpCardOf = (shown: WfShown, step: WorkflowViewStep): WpCard => ({ key: step.id, step, ...wpStepWords(step, ''), actor: wpStepActor(step), line: wpStepLine(shown, step) });
 // The cards of parts, in their order.
 const wpPartCards = (parts: readonly WpPart[]): WpCard[] => parts.flatMap((part) => ('card' in part ? [part.card] : wpPartCards(part.parts)));
 
-// A sub-step of a row: a planning stage, or the job's Fix under Implement.
-type WpSub = { key: string; stage: WorkflowViewPlanningStage } | { key: string; step: WorkflowViewStep };
+// A sub-step of a row: a planning stage, or the job's Fix under Implement with its settings line.
+type WpSub = { key: string; stage: WorkflowViewPlanningStage } | { key: string; step: WorkflowViewStep; line: WpLine };
 const wpSubActors = (sub: WpSub): WpActor[] => ('stage' in sub ? wpStageActors(sub.stage) : [wpStepActor(sub.step)]);
 
 // A row of the rail. key: the selection's key of what the name selects (a planning stage's
@@ -375,8 +342,8 @@ function wpTree(nodes: readonly WorkflowViewNode[]): WpTree | null {
 
 // A parallel group's parts: a card for each step child, a branch for each group child, its own
 // parts in their order.
-const wpParts = (tree: WpTree): WpPart[] => tree.children.map((child): WpPart => (child.node.type === 'step' ? { card: wpCardOf(child.node) }
-  : { branch: child.node, name: Object.hasOwn(WP_COPY, child.node.id) ? WP_COPY[child.node.id]!.name : wpHuman(child.node.id), parts: wpParts(child) }));
+const wpParts = (shown: WfShown, tree: WpTree): WpPart[] => tree.children.map((child): WpPart => (child.node.type === 'step' ? { card: wpCardOf(shown, child.node) }
+  : { branch: child.node, name: Object.hasOwn(WP_COPY, child.node.id) ? WP_COPY[child.node.id]!.name : wpHuman(child.node.id), parts: wpParts(shown, child) }));
 
 // A parallel group's words: its classic ones when its children are the ones they describe (the
 // template's steps of those IDs, in that order); else what it holds: "These run at once: <its
@@ -448,7 +415,7 @@ function wpJobRows(shown: WfShown): { rows: WpRow[]; anchors: Map<string, WpAnch
       const last = rows.at(-1);
       if (last !== undefined && last.key !== null && pairs.get(node.id) === last.key) {
         anchors.set(node.id, { enter: rows.length - 1, leave: rows.length - 1 });
-        last.subs.push({ key: node.id, step: node });
+        last.subs.push({ key: node.id, step: node, line: wpStepLine(shown, node) });
         return;
       }
       const words = wpStepWords(node);
@@ -461,7 +428,7 @@ function wpJobRows(shown: WfShown): { rows: WpRow[]; anchors: Map<string, WpAnch
       return;
     }
     if (node.kind === 'parallel') {
-      const parts = wpParts(tree);
+      const parts = wpParts(shown, tree);
       const cards = wpPartCards(parts);
       const steps = cards.map((card) => card.step);
       const words = wpGroupWords(node, tree, parts);
@@ -573,15 +540,18 @@ function wpId(id: string): HTMLElement {
 // The tokens of the actors, for the highlight.
 const wpTokens = (actors: readonly WpActor[]): string => actors.map((actor) => actor.token).join(' ');
 
-// The settings line: "<label> <b>value</b>" for each pair.
-function wpLineOf(line: WpLine): HTMLElement {
+// The settings line: "<label> <b>value</b>" for each pair; nothing for an empty line.
+function wpLineNodes(line: WpLine): HTMLElement[] {
+  if (line.length === 0) {
+    return [];
+  }
   const facts = el('div', 'wp-facts');
   for (const [label, value] of line) {
     const item = el('span', 'wp-fact', `${label} `);
     item.append(el('b', '', value));
     facts.append(item);
   }
-  return facts;
+  return [facts];
 }
 
 // The bracket pieces of a row: for each bracket through it, where it leaves (with its line toward the
@@ -622,7 +592,8 @@ const wpInnerLabels = (id: string, inner: WpInnerMap): HTMLElement[] => (inner.g
 });
 
 // A card's head and purpose: its name (selecting its step), its ID, its actor's tag, off when
-// disabled, when it runs; what it does; the words of the routes inside the row that leave it.
+// disabled, when it runs; what it does; its settings line; the words of the routes inside the row
+// that leave it.
 function wpCardBody(card: WpCard, onSelect: (key: string) => void, inner: WpInnerMap): HTMLElement[] {
   const head = el('div', 'wp-cardhead');
   head.append(wpPick(card.key, card.name, 'wp-cardname', onSelect), wpId(card.step.id), el('span', `wp-tag wp-a-${card.actor.token}`, card.actor.name));
@@ -632,7 +603,7 @@ function wpCardBody(card: WpCard, onSelect: (key: string) => void, inner: WpInne
   if (card.when !== '') {
     head.append(el('span', 'wp-when', card.when));
   }
-  return [head, el('p', 'wp-carddoes', card.does), ...wpInnerLabels(card.step.id, inner)];
+  return [head, el('p', 'wp-carddoes', card.does), ...wpLineNodes(card.line), ...wpInnerLabels(card.step.id, inner)];
 }
 
 // A part of a parallel row as a card: a step's card in its actor's colour; a branch's card with its
@@ -698,10 +669,7 @@ function wpRowOf(row: WpRow, index: number, brackets: readonly WpBracket[], inne
   if (row.when !== '') {
     title.append(el('span', 'wp-when', row.when));
   }
-  item.append(title, own(el('p', 'wp-does', row.join === null ? row.does : `${row.does} ${row.join}`)));
-  if (row.line.length > 0) {
-    item.append(own(wpLineOf(row.line)));
-  }
+  item.append(title, own(el('p', 'wp-does', row.join === null ? row.does : `${row.does} ${row.join}`)), ...wpLineNodes(row.line).map(own));
   if (row.parts.length > 0) {
     const cards = el('div', 'wp-cards');
     cards.append(...row.parts.map((part) => wpPartBox(part, onSelect, inner)));
@@ -734,7 +702,7 @@ function wpRowOf(row: WpRow, index: number, brackets: readonly WpBracket[], inne
         head.append(el('span', 'wp-offtag', 'off in this workspace'));
       }
       const shape = 'stage' in entry ? (entry.stage.optional ? 'optional' : entry.stage.user ? 'ring' : 'fill') : 'fill';
-      sub.append(wpDot(actors, shape, true), head, el('p', 'wp-does', words.does), ...(step === null ? [] : wpInnerLabels(step.id, inner)));
+      sub.append(wpDot(actors, shape, true), head, el('p', 'wp-does', words.does), ...('step' in entry ? [...wpLineNodes(entry.line), ...wpInnerLabels(entry.step.id, inner)] : []));
       subs.append(sub);
     }
     item.append(subs);

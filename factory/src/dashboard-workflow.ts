@@ -240,7 +240,12 @@ export type WorkflowViewSelection =
   | { workspace: string; state: 'invalid'; diagnostic: WorkflowViewDiagnostic };
 
 // can_edit_overlay: the editor's routes (src/dashboard-workflow-editor.ts) answer on this listener.
-export type WorkflowViewPayload = { workspaces: string[]; selection: WorkflowViewSelection | null; can_edit_overlay: boolean };
+// codex_defaults: what Codex's config.toml gives, each value with its profile (null: the top level,
+// or no value); src/dashboard-reads.ts adds it to a valid selection.
+export type WorkflowViewPayload = {
+  workspaces: string[]; selection: WorkflowViewSelection | null; can_edit_overlay: boolean;
+  codex_defaults?: { model: { value: string | null; profile: string | null }; effort: { value: string | null; profile: string | null } };
+};
 
 const INVALID = 'The workflow does not pass its checks. Run sf workflow validate with the workspace for the details.';
 const UNLOADED = 'The workflow could not be loaded.';
@@ -252,13 +257,14 @@ export const NOT_SHOWN = '<may be a path: not shown>';
 
 // A model ID as the schema's MODEL_PATTERN allows it, narrowed to what cannot be a path: plain
 // names (letters, digits, ".", "_", "-", ":") with at most one "/" between two of them (a
-// provider's "org/model"), and no drive letter ("C:") in front. A deeper or drive-led one is NOT_SHOWN.
-const MODEL_ID = /^(?![A-Za-z]:)[A-Za-z0-9][A-Za-z0-9._:-]*(?:\/[A-Za-z0-9][A-Za-z0-9._:-]*)?$/;
+// provider's "org/model"), and no drive letter ("C:") in front; beyond that pattern, a setting's
+// model may end in one suffix in square brackets ("[1m]"). A deeper or drive-led one is NOT_SHOWN.
+const MODEL_ID = /^(?![A-Za-z]:)[A-Za-z0-9][A-Za-z0-9._:-]*(?:\/[A-Za-z0-9][A-Za-z0-9._:-]*)?(?:\[[A-Za-z0-9._-]+\])?$/;
 
 const shown = (pattern: RegExp) => (value: string | null | undefined): string | null | undefined =>
   (typeof value === 'string' && !pattern.test(value) ? NOT_SHOWN : value);
-const plainOrNull = shown(PLAIN_NAME);
-const modelOrNull = shown(MODEL_ID);
+export const plainOrNull = shown(PLAIN_NAME);
+export const modelOrNull = shown(MODEL_ID);
 
 // Where the step's model or effort comes from (WorkflowViewSource).
 function sourceOf(step: Step, field: 'model' | 'effort', workflow: Template): WorkflowViewSource {

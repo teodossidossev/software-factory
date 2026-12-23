@@ -14,6 +14,7 @@ import { fileURLToPath } from 'node:url';
 import { sandboxAllowRead, sandboxSettings } from '../src/config.js';
 import { FactoryError } from '../src/errors.js';
 import { findBwrap, gateEnvironment } from '../src/gate.js';
+import { childEnv, smokePaths } from '../src/live-smoke.js';
 import { saveRegistry } from '../src/registry.js';
 import { DENIED_TOOLS } from '../src/rules.js';
 import {
@@ -1770,6 +1771,74 @@ test('SF-336: under the real bwrap, a state directory inside the own worktree st
   } finally {
     await rm(paths.sessionTmp, { recursive: true, force: true });
     await rm(l.root, { recursive: true, force: true });
+  }
+});
+
+test('the default tunnel profile folder stays denied when TUNNEL_CLIENT_PROFILE_DIR names another one, under HOME and under XDG_CONFIG_HOME', async () => {
+  const l = await layout('denials-tunnel-default');
+  await prepareTaskChecksDir(taskChecksDir(l.tmp));
+  const xdg = join(l.root, 'xdg');
+  for (const [folder, extra] of [[join(l.home, '.config', 'tunnel-client'), {}], [join(xdg, 'tunnel-client'), { XDG_CONFIG_HOME: xdg }]] as const) {
+    await mkdir(folder, { recursive: true });
+    for (const session of ['job', 'task_check'] as const) {
+      const denials = await pathDenials({ ...scope(l, session), env: { ...l.env, ...extra } });
+      await assertDenied(l, denials, [l.tunnel, folder], session === 'job' ? l.own : undefined);
+    }
+  }
+});
+
+test('the smoke\'s agents: with the environment childEnv makes, the user\'s real tunnel profiles, one outside HOME and the default one, are denied to the tools and Bash and hidden by the Implementer\'s wrapper and the gate\'s, under the real bwrap too', async (t) => {
+  // Outside /tmp: the wrappers' private /tmp would hide it all.
+  const root = await realpath(await mkdtemp(join(dirname(fileURLToPath(import.meta.url)), '.smoke-tunnel-')));
+  const at = (...parts: string[]): string => join(root, ...parts);
+  const smoke = smokePaths(at('smoke'));
+  const own = join(smoke.worktrees, 'smoke', 'SMOKE-1');
+  const iterationDir = join(smoke.state, 'jobs', 'smoke', 'SMOKE-1', 'iterations', '001');
+  const folders = [at('elsewhere', 'tunnel'), at('home', '.config', 'tunnel-client')];
+  const profiles = folders.map((folder) => join(folder, 'software-factory.yaml'));
+  let sessionTmp: string | undefined;
+  try {
+    for (const dir of [own, iterationDir, smoke.work, smoke.config, at('home', '.claude'), at('codex-home'), ...folders]) {
+      await mkdir(dir, { recursive: true });
+    }
+    await writeFile(join(own, 'a.txt'), 'own\n');
+    for (const profile of profiles) {
+      await writeFile(profile, 'url: http://127.0.0.1:1/mcp/synthetic-token\n');
+    }
+    await saveRegistry({ workspaces: { smoke: { read_checkout: smoke.work } } }, smoke.config);
+    await prepareClaudeState(at('home', '.claude'), at('home', '.claude.json'));
+    const env = childEnv({ HOME: at('home'), SF_TUNNEL: 'auto', TUNNEL_CLIENT_PROFILE_DIR: folders[0] }, smoke);
+    const denials = await pathDenials({
+      session: 'job', workspace: 'smoke', checkout: smoke.work, worktree: own, stateDir: smoke.state, worktreeRoot: smoke.worktrees, env, systemRoot: at('sys'),
+    });
+    const paths = await laterWrapperPaths({ own, home: at('home') });
+    sessionTmp = paths.sessionTmp;
+    const implementer = implementerWrapper(denials.sandbox, paths);
+    const gate = gateWrapper(denials, { worktree: own, codexPath: process.execPath, codexHome: at('codex-home'), iterationDir, images: [], tmp: tmpdir() });
+    for (const folder of folders) {
+      for (const tool of ['Read', 'Edit', 'Write']) {
+        assert.ok(denials.tools.includes(`${tool}(${absoluteRule(folder)}/**)`), `${tool} ${folder}`);
+      }
+      assert.ok(denials.sandbox.denyRead.includes(folder) && denials.sandbox.denyWrite.includes(folder), folder);
+      for (const wrapper of [implementer, gate]) {
+        assert.ok(wrapper.join(' ').includes(`--tmpfs ${folder} `), wrapper.join(' '));
+      }
+    }
+    if (REAL_BWRAP === undefined || !bubblewrapStarts()) {
+      t.diagnostic(`not run under the real bwrap: ${BWRAP_CANNOT_START}`);
+      return;
+    }
+    const checks = probes({ ownRead: `grep -q own '${join(own, 'a.txt')}'`, elsewhere: `grep -q synthetic '${profiles[0]}'`, standard: `grep -q synthetic '${profiles[1]}'` });
+    const expected = ['ownRead:ok', 'elsewhere:refused', 'standard:refused'];
+    const claude = await ran(spawn(REAL_BWRAP, [...implementer, '--chdir', own, '--', '/bin/sh', '-c', checks], { stdio: ['ignore', 'pipe', 'pipe'] }));
+    assert.deepEqual([claude.code, claude.stdout.trim().split('\n')], [0, expected], `the Implementer: ${claude.stderr}`);
+    const codex = await ran(spawnSeccomped(REAL_BWRAP, gate, ['/bin/sh', '-c', checks], { env: gateEnvironment(), stdio: ['ignore', 'pipe', 'pipe'] }));
+    assert.deepEqual([codex.code, codex.stdout.trim().split('\n')], [0, expected], `the gate: ${codex.stderr}`);
+  } finally {
+    if (sessionTmp !== undefined) {
+      await rm(sessionTmp, { recursive: true, force: true });
+    }
+    await rm(root, { recursive: true, force: true });
   }
 });
 

@@ -7,11 +7,12 @@ import assert from 'node:assert/strict';
 import { type ChildProcess, spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { chmod, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { delimiter, join, resolve } from 'node:path';
 import { test } from 'node:test';
 import { readClassicProof } from '../src/classic-proof.js';
 import { childEnv, PASSED_SETTINGS, positiveDecimal, probeCommand, ProcessGroups, runSmoke, smokePaths, smokeProbe, terminate, trackRunnerLock } from '../src/live-smoke.js';
 import { Redactor } from '../src/redact.js';
+import { tunnelProfile } from '../src/tunnel.js';
 import { codexScript, type Env, FAKE, fakeCodex, newEnv, processEnv, reviewScript, script, temp } from './support/harness.js';
 import {
   ALL_PASS, ALL_SKIP, CHECK_READY, CLAUDE_CLEAN, CLEAN_TURNS, cleanScripts, HALT_BUDGET_MIN, onlyChecksDir, parseRun, processesOf, smoke, smokeTmp, statuses, untouched,
@@ -46,17 +47,26 @@ test('a halt waits for the running child sf command\'s whole group, SIGKILL incl
   }
 });
 
-test('SIGTERM during the run: the step running FAILs with "interrupted (SIGTERM)", the job aborted, sf serve stopped, the directory removed, the workflow leg skipped, exit 1', async () => {
+test('SIGTERM during the run: the step running FAILs with "interrupted (SIGTERM)", the job aborted, sf serve stopped, the directory removed, the workflow leg skipped, exit 1; the user\'s tunnel never touched', async () => {
   let sent = false;
+  const profileOf = (env: Env): string => join(env.home, '.config', 'tunnel-client', 'software-factory.yaml');
   const ran = await smoke('smoke-signal', [], async (env) => {
     await script(env, [{ ...CLEAN_TURNS[0], delayMs: 60_000 }]);
     await reviewScript(env, [{ output: CHECK_READY }]);
+    // The user's tunnel: its profile under HOME, and a tunnel client that logs every call.
+    await mkdir(join(env.home, '.config', 'tunnel-client'), { recursive: true });
+    await writeFile(profileOf(env), 'config_version: 1\n');
+    await mkdir(join(env.home, 'tunnel-bin'));
+    await writeFile(join(env.home, 'tunnel-bin', 'tunnel-client'), `#!/bin/sh\necho "$@" >> '${join(env.home, 'tunnel-calls')}'\n`);
+    await chmod(join(env.home, 'tunnel-bin', 'tunnel-client'), 0o755);
   }, {}, (text, child) => {
     if (!sent && /^classic\/Start: PASS/m.test(text)) {
       sent = true;
       child.kill('SIGTERM');
     }
-  });
+  }, (env) => ({ SF_TUNNEL: 'auto', PATH: `${join(env.home, 'tunnel-bin')}${delimiter}${processEnv(env).PATH}` }));
+  assert.equal(existsSync(join(ran.env.home, 'tunnel-calls')), false, 'the smoke ran the tunnel client');
+  assert.equal(await readFile(profileOf(ran.env), 'utf8'), 'config_version: 1\n');
   assert.equal(ran.code, 1, ran.stdout + ran.stderr);
   assert.deepEqual(statuses(ran), ['PASS', 'PASS', 'PASS', 'FAIL', 'SKIP', 'SKIP', 'SKIP', 'SKIP', 'SKIP', 'SKIP', 'SKIP', 'PASS'], ran.stdout);
   assert.deepEqual(statuses(ran, 'workflow'), ALL_SKIP, ran.stdout);
@@ -366,6 +376,7 @@ test('the child environment: the user\'s SF_* settings dropped but the factory\'
     PATH: '/bin', HOME: '/home/u', OPENAI_API_KEY: 'k',
     SF_CLAUDE: '/c', SF_CODEX: '/x', SF_GATE: 'codex', SF_SANDBOX: 'off', SF_SANDBOX_DOMAINS: 'a.org', SF_GATE_TIMEOUT_MS: '5',
     SF_STATE_DIR: '/tmp/sf-smoke-x/state', SF_CONFIG_DIR: '/tmp/sf-smoke-x/config', SF_WORKTREE_ROOT: '/tmp/sf-smoke-x/worktrees',
+    SF_TUNNEL: 'off', TUNNEL_CLIENT_PROFILE_DIR: '/tmp/sf-smoke-x/config/tunnel-client',
     SF_PORT: '0', SF_DASHBOARD_PORT: '0', SF_HANDOFF: 'off', SF_SIMPLIFY: 'off', SF_DESKTOP_NOTIFY: 'off', SF_REVIEW: 'on', SF_CLAUDE_REVIEW: 'always', SF_DASHBOARD: 'on',
     SF_ENV_FILE: '/tmp/sf-smoke-x/empty.env', SF_MODEL: 'haiku', SF_REVIEW_MODEL: 'haiku', SF_CODEX_MODEL: 'gpt-mini',
     SF_MAX_TURNS: '40', SF_REVIEW_MAX_TURNS: '30', SF_TASK_CHECK_MAX_TURNS: '30', SF_MAX_ITERATIONS: '2', SF_GATE_MAX_ROUNDS: '1', SF_GATE_MAX_TOKENS: '400000',
@@ -379,6 +390,21 @@ test('the child environment: the user\'s SF_* settings dropped but the factory\'
   assert.equal('SF_SMOKE_PROBE_ALLOW' in childEnv({ SF_SMOKE_PROBE_ALLOW: 'rm -rf ~' }, paths), false);
   const probe = smokeProbe(paths, 'ab'.repeat(32), undefined);
   assert.deepEqual(childEnv({ SF_SMOKE_PROBE_ALLOW: 'rm -rf ~' }, paths, probe), { ...childEnv({}, paths), SF_SMOKE_PROBE_ALLOW: probeCommand(probe) });
+});
+
+test('the child environment leaves the user\'s tunnel alone: HOME kept, the tunnel off and its profile folder the leg\'s own, with and without the probe', () => {
+  const paths = smokePaths('/tmp/sf-smoke-x');
+  const user = { HOME: '/home/u', SF_TUNNEL: 'auto', TUNNEL_CLIENT_PROFILE_DIR: '/home/u/.config/tunnel-client-work' };
+  for (const probe of [undefined, smokeProbe(paths, 'ab'.repeat(32))]) {
+    const env = childEnv(user, paths, probe);
+    assert.deepEqual([env.HOME, env.SF_TUNNEL, env.TUNNEL_CLIENT_PROFILE_DIR], ['/home/u', 'off', '/tmp/sf-smoke-x/config/tunnel-client']);
+    assert.equal(tunnelProfile(env), '/tmp/sf-smoke-x/config/tunnel-client/software-factory.yaml');
+    // The user's own folder goes along for the agents' denials, absolute.
+    assert.equal(env.SF_SMOKE_TUNNEL_DIR, '/home/u/.config/tunnel-client-work');
+    assert.equal(childEnv({ ...user, TUNNEL_CLIENT_PROFILE_DIR: 'profiles' }, paths, probe).SF_SMOKE_TUNNEL_DIR, resolve('profiles'));
+    // Without one the user's is the default folder, which is denied as such.
+    assert.equal('SF_SMOKE_TUNNEL_DIR' in childEnv({ HOME: '/home/u', SF_SMOKE_TUNNEL_DIR: '/x' }, paths, probe), false);
+  }
 });
 
 test('SF_SMOKE_MODEL and SF_SMOKE_CODEX_MODEL are public settings: their model names are never redacted from prose', () => {

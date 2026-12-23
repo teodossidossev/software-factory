@@ -35,8 +35,12 @@ let configDir: string;
 let repo: string;
 
 function env(extra: Record<string, string> = {}): NodeJS.ProcessEnv {
-  // No automatic Task check unless a test turns it on (SF-086).
-  return { PATH: process.env.PATH, HOME: process.env.HOME, SF_CONFIG_DIR: configDir, SF_STATE_DIR: join(temp, 'state'), SF_SKILLS_DIR: join(temp, 'agents', 'skills'), SF_PORT: '0', SF_DASHBOARD_PORT: '0', SF_TASK_CHECK_AUTO: 'off', ...extra };
+  // No automatic Task check unless a test turns it on (SF-086). HOME is the real one: the tunnel is
+  // off and its profile folder is one that does not exist, so no test touches the user's tunnel.
+  return {
+    PATH: process.env.PATH, HOME: process.env.HOME, SF_CONFIG_DIR: configDir, SF_STATE_DIR: join(temp, 'state'), SF_SKILLS_DIR: join(temp, 'agents', 'skills'), SF_PORT: '0', SF_DASHBOARD_PORT: '0', SF_TASK_CHECK_AUTO: 'off',
+    SF_TUNNEL: 'off', TUNNEL_CLIENT_PROFILE_DIR: join(configDir, 'tunnel-client'), ...extra,
+  };
 }
 
 // Tracked (SF-114); a serve (expected to refuse) that still runs after REFUSAL_MS is stopped and rejects.

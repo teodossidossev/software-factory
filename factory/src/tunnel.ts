@@ -3,8 +3,9 @@
 // <token>. Never two tunnels: before a start, the group a previous sf serve left (tunnel.pid in the
 // state directory) is ended when it still runs the tunnel script, and nothing starts when the
 // tunnel client's admin endpoint already answers (a tunnel started outside sf serve, which sf serve
-// never ends, restarts or takes over). The health check tunnel's recovery (src/recovery.ts) restarts
-// the child; sf serve ends its group when it stops.
+// never ends or restarts: it leaves it alone and remembers that it did). The health check tunnel's
+// recovery (src/recovery.ts) restarts the child, and starts one once a tunnel left alone no longer
+// answers; sf serve ends the child's group when it stops.
 import { type ChildProcess, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { existsSync } from 'node:fs';
@@ -20,7 +21,7 @@ export const TUNNEL_PID_FILE = 'tunnel.pid';
 export const TUNNEL_RUNBOOK = 'docs/runbooks/chatgpt-connection.md';
 // SIGTERM to the group, SIGKILL for what is still alive this long after.
 export const TUNNEL_STOP_GRACE_MS = 5_000;
-// The tunnel's first start may take this long to answer (three health passes): a restart in that
+// A tunnel start() started may take this long to answer (three health passes): a restart in that
 // time leaves a child that still runs to come up, and restarts one that has died.
 export const TUNNEL_START_GRACE_MS = 90_000;
 const POLL_MS = 100;
@@ -144,7 +145,7 @@ export interface TunnelOptions {
   now?: () => number;
 }
 
-// sf serve's tunnel: start() once, restart() for the recovery, stop() at the end.
+// sf serve's tunnel: start() at its start, restart() for the recovery, stop() at the end.
 export class TunnelChild {
   readonly #options: TunnelOptions;
   readonly #log: (line: string) => void;
@@ -153,8 +154,9 @@ export class TunnelChild {
   // The children whose exit sf serve asked for: not reported as a failure.
   readonly #ended = new WeakSet<ChildProcess>();
   #child: ChildProcess | undefined;
-  // Whether sf serve started the tunnel and so may end and restart it.
-  #owned = false;
+  // own: sf serve started the tunnel and so may end and restart it; outside: it found one started
+  // outside sf serve and left it alone; undefined: neither (no start yet, or a failed one).
+  #holds: 'own' | 'outside' | undefined;
   #stopping = false;
   #startedAt: number | undefined;
   #busy: Promise<void> = Promise.resolve();
@@ -167,7 +169,12 @@ export class TunnelChild {
   }
 
   get owned(): boolean {
-    return this.#owned && !this.#stopping;
+    return this.#holds === 'own' && !this.#stopping;
+  }
+
+  // Whether sf serve left a tunnel started outside it alone and has started none of its own since.
+  get leftAlone(): boolean {
+    return this.#holds === 'outside' && !this.#stopping;
   }
 
   // The process group of the running child; undefined without one.
@@ -175,7 +182,7 @@ export class TunnelChild {
     return this.#child?.exitCode === null && this.#child.signalCode === null ? this.#child.pid : undefined;
   }
 
-  // How long ago the first start was, while it may still be coming up; undefined after.
+  // How long ago start() started the tunnel, while it may still be coming up; undefined after.
   #starting(): number | undefined {
     const since = this.#startedAt === undefined ? undefined : this.#now() - this.#startedAt;
     return since !== undefined && since < TUNNEL_START_GRACE_MS ? since : undefined;
@@ -190,6 +197,7 @@ export class TunnelChild {
     }
     if (await this.#answers()) {
       this.#log(`tunnel: not started: a tunnel already runs outside sf serve (http://${this.#options.address}/readyz answers)`);
+      this.#holds = 'outside';
       return 'outside';
     }
     try {
@@ -197,18 +205,19 @@ export class TunnelChild {
     } catch { // start never rejects: a spawn that fails is 'failed', and #spawn logs why
       return 'failed';
     }
-    this.#owned = true;
+    this.#holds = 'own';
     this.#startedAt = this.#now();
     return 'started';
   }
 
   // The recovery: the child's group ended and a new child started, unless a tunnel started outside
-  // sf serve answers by then (sf serve then gives the tunnel up). A child of the first start that
-  // still runs within TUNNEL_START_GRACE_MS is left to come up (one line); a dead one is restarted.
-  // Rejects when the start fails.
+  // sf serve answers by then (sf serve then leaves that one alone). A child of start() that still
+  // runs within TUNNEL_START_GRACE_MS is left to come up (one line); a dead one is restarted. A
+  // tunnel left alone stays so while it answers; then start() starts sf serve's own. Rejects when
+  // the start fails; the next attempt tries again.
   restart(): Promise<void> {
     const work = this.#busy.then(async () => {
-      if (!this.owned) {
+      if (!this.owned && !this.leftAlone) {
         return;
       }
       const starting = this.#starting();
@@ -220,12 +229,14 @@ export class TunnelChild {
         throw new Error('the tunnel\'s process group did not end');
       }
       if (await this.#answers()) {
-        this.#owned = false;
+        this.#holds = 'outside';
         this.#log('tunnel: not restarted: a tunnel already runs outside sf serve; sf serve leaves it alone');
         return;
       }
-      if (!this.#stopping) {
+      if (this.owned) {
         await this.#spawn();
+      } else if (this.leftAlone && (await this.start()) === 'failed') {
+        throw new Error('the tunnel did not start; the log says why');
       }
     });
     this.#busy = work.catch(() => undefined);
@@ -355,7 +366,7 @@ export class TunnelChild {
   }
 
   // The child in its own process group, its group written to tunnel.pid. Rejects (after one line)
-  // when the script is missing or cannot start.
+  // when the script is missing or cannot start, or sf serve is stopping.
   async #spawn(): Promise<void> {
     const { script, stateDir } = this.#options;
     if (!existsSync(script)) {
@@ -363,6 +374,11 @@ export class TunnelChild {
       throw new Error(`${script} is missing`);
     }
     const token = await this.#options.token().catch(() => undefined);
+    // The stop may have begun during any wait since the caller's own check; none is left before the spawn.
+    if (this.#stopping) {
+      this.#log('tunnel: not started: sf serve is stopping');
+      throw new Error('sf serve is stopping');
+    }
     const child = spawn(script, ['run'], { env: withoutHostTokens(), stdio: ['ignore', 'pipe', 'pipe'], detached: true });
     this.#forward(child.stdout!, token);
     this.#forward(child.stderr!, token);

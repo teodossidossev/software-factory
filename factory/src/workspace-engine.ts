@@ -533,12 +533,22 @@ const stepsOf = (node: FlowNode): FlowNode[] => (node.children === undefined ? [
 
 // A workflow claim runs the workspace's routing: a Task whose workflow names another template, or
 // whose overrides change a step's executor or turn an optional step on or off against the
-// workspace's defaults (loadWorkflow without the Task), is refused (workflow_routing_variant). Model,
-// effort and skills overrides are allowed: a step's skills never change the routing.
+// workspace's defaults (loadWorkflow without the Task), is refused (workflow_routing_variant). Another
+// template than the shared settings file's is refused as the claim's snapshot refuses it on either
+// engine (invalid_content, the Task's workflow field named). Model, effort and skills overrides are
+// allowed: a step's skills never change the routing.
 async function checkRouting(workspace: string, content: string, configRoot: string): Promise<void> {
-  const { loadWorkflow, WorkflowError } = await import('./workflow.js');
+  const { loadWorkflow, otherTemplate, WorkflowError } = await import('./workflow.js');
   const { taskWorkflow } = await import('./task-workflow.js');
-  const read = async (): Promise<[ReturnType<typeof taskWorkflow>, Awaited<ReturnType<typeof loadWorkflow>>['workflow']]> => [taskWorkflow(content), (await loadWorkflow(workspace, configRoot)).workflow];
+  const { taskLabel } = await import('./workflow-snapshot.js');
+  const read = async (): Promise<[ReturnType<typeof taskWorkflow>, Awaited<ReturnType<typeof loadWorkflow>>['workflow']]> => {
+    const task = taskWorkflow(content);
+    const { workflow, shared } = await loadWorkflow(workspace, configRoot);
+    if (shared !== undefined && task.workflow !== undefined && task.workflow !== workflow.id) {
+      throw otherTemplate(taskLabel(content), true);
+    }
+    return [task, workflow];
+  };
   const [task, defaults] = await read().catch((error: unknown) => {
     throw error instanceof WorkflowError ? new FactoryError('invalid_content', error.message) : error;
   });

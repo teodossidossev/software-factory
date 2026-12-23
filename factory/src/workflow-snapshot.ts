@@ -1,9 +1,10 @@
 // The workflow a job runs, frozen at its claim (ADR 0006): workflow.snapshot.json in the job's
-// folder. The effective workflow (template, workspace overlay, the Task's overrides) is checked at
-// each layer, the classic reviewers' availability written into it, the e2e steps pruned when the
-// workspace has no e2e command, and the quality floor (src/workflow-quality.ts) validated at each
-// layer. Later edits of the Task, the overlay or the registry never touch the file; a Restart
-// freezes the inputs of its time, and the old file goes to the archive with the old job.
+// folder. The effective workflow (template, shared settings file, workspace overlay, the Task's
+// overrides) is checked at each layer, the classic reviewers' availability written into it, the e2e
+// steps pruned when the workspace has no e2e command, and the quality floor
+// (src/workflow-quality.ts) validated at each layer. Later edits of the Task, the shared file, the
+// overlay or the registry never touch the file; a Restart freezes the inputs of its time, and the
+// old file goes to the archive with the old job.
 //
 // The classic reviewers, by step ID: claude_review is on when the review is on (Config.review), its
 // step is enabled in the layer's merged workflow and claudeReviewDecision says so for the Task's
@@ -50,7 +51,7 @@ import { FactoryError } from './errors.js';
 import { configDir, type Workspace } from './registry.js';
 import { parseFrontMatter, TASK_DIR, type TaskReview } from './task-file.js';
 import { taskWorkflow } from './task-workflow.js';
-import { type CapCheck, type CheckedLayer, type Diagnostic, type Layer, type LayerHook, type LoadedWorkflow, loadWorkflow, type SkillMembers, validateEffectiveWorkflow, WorkflowError } from './workflow.js';
+import { type BuiltWorkflow, type CapCheck, type CheckedLayer, type Diagnostic, type Layer, type LayerHook, loadWorkflow, type SkillMembers, validateEffectiveWorkflow, WorkflowError } from './workflow.js';
 import { type Floor, type FloorReport, validateQualityFloor } from './workflow-quality.js';
 import { declaredLimit, factoryLimit, type Group, isGroup, LIMIT_NAMES, type LimitConfig, type LimitName, type Limits, limitSetting, type LimitValue, type Step, type Template } from './workflow-schema.js';
 import { type SkillPins, skillPinsProblem, skillPinsSchema } from './workflow-skills.js';
@@ -92,20 +93,21 @@ export interface SkillClaim {
   pins(workflow: Template): Promise<SkillPins>;
 }
 
-// Where a resolved limit comes from: the workspace's overlay, a setting the environment sets, the
-// template, or the factory's default.
-export type LimitSource = 'overlay' | 'environment' | 'template' | 'default';
+// Where a resolved limit comes from: the workspace's overlay, the shared settings file, a setting the
+// environment sets, the template, or the factory's default.
+export type LimitSource = 'overlay' | 'shared' | 'environment' | 'template' | 'default';
 export type ResolvedLimit<F extends LimitName = LimitName> = { [N in F]: { field: N; value: LimitValue<N>; source: LimitSource } }[F];
 
 // Each limit of LIMIT_POLICIES resolved on its own, in their order: the overlay's value (overlaid:
-// the fields it sets, LoadedWorkflow.overlayLimits; limits: the merged workflow's), else the
-// setting's when Config.sources says the environment sets it (an explicit 0 too; a source not known
-// counts as not set), else the template's, else the factory's default.
-export function resolveLimits(limits: Limits, overlaid: readonly string[], config: LimitConfig & Pick<Config, 'sources'>): ResolvedLimit[] {
+// the fields it sets, LoadedWorkflow.overlayLimits; limits: the merged workflow's), else the shared
+// settings file's (shared: the fields whose merged value it set), else the setting's when
+// Config.sources says the environment sets it (an explicit 0 too; a source not known counts as not
+// set), else the template's, else the factory's default.
+export function resolveLimits(limits: Limits, overlaid: readonly string[], config: LimitConfig & Pick<Config, 'sources'>, shared: readonly string[] = []): ResolvedLimit[] {
   const resolve = <N extends LimitName>(field: N): ResolvedLimit<N> => {
     const declared = declaredLimit(field, limits);
-    if (declared !== undefined && overlaid.includes(field)) {
-      return { field, value: declared, source: 'overlay' };
+    if (declared !== undefined && (overlaid.includes(field) || shared.includes(field))) {
+      return { field, value: declared, source: overlaid.includes(field) ? 'overlay' : 'shared' };
     }
     if (config.sources?.[limitSetting(field)] === 'environment') {
       return { field, value: factoryLimit(field, config), source: 'environment' };
@@ -465,6 +467,12 @@ function fingerprints(workflow: Template, workspace: Workspace): Record<string, 
   return found;
 }
 
+// The Task file's label in a claim's diagnostics, by the ticket its text names.
+export function taskLabel(content: string): string {
+  const ticket = parseFrontMatter(content)?.get('ticket');
+  return ticket === undefined ? 'Task file' : `${TASK_DIR}/${ticket}.md`;
+}
+
 // The workspace's effective workflow from the Task's text (content) and its review key, checked at
 // every layer, each layer settled and its quality floor validated: the loaded workflow, the settled
 // layers with their floor reports, and the floor gaps allowed. source: the settings folder
@@ -475,9 +483,8 @@ function fingerprints(workflow: Template, workspace: Workspace): Record<string, 
 // a supplied value.
 export async function validateWorkflowLayers(
   workspace: Workspace, config: Config, content: string, review: TaskReview | undefined, source?: { configRoot: string; overlay?: { text: string }; caps?: CapCheck; members?: SkillMembers },
-): Promise<{ loaded: LoadedWorkflow; settled: Settled; floorGaps: WorkflowSnapshotV1['floor_gaps'] }> {
-  const ticket = parseFrontMatter(content)?.get('ticket');
-  const task = taskWorkflow(content, ticket === undefined ? 'Task file' : `${TASK_DIR}/${ticket}.md`);
+): Promise<{ loaded: BuiltWorkflow; settled: Settled; floorGaps: WorkflowSnapshotV1['floor_gaps'] }> {
+  const task = taskWorkflow(content, taskLabel(content));
   const loaded = await loadWorkflow(workspace.name, source?.configRoot ?? configDir(), task, source?.overlay, source?.caps, source?.members);
   const settled = settle(loaded.layers, workspace, config, review);
   const reviewGap = settled.reports.some((report) => report.gaps.some((gap) => gap.floor === 'review'));
@@ -488,7 +495,7 @@ export async function validateWorkflowLayers(
   const allowed = reviewGap && missed < 0;
   const reviewFrom = allowed ? settled.layers.length : settled.reports.slice(missed).some((report) => report.gaps.some((gap) => gap.floor === 'review')) ? missed : 0;
   // Each category missed and not allowed is cited at the first layer that misses it: the
-  // template's at the delivery step reached, an overlay's or the Task's as a whole.
+  // template's at the delivery step reached, the shared file's, an overlay's or the Task's as a whole.
   const cited = new Set<Floor>();
   const diagnostics: Diagnostic[] = [];
   settled.reports.forEach((report, index) => {
@@ -496,7 +503,7 @@ export async function validateWorkflowLayers(
     for (const gap of report.gaps.filter((item) => !cited.has(item.floor) && !(item.floor === 'review' && index < reviewFrom))) {
       cited.add(gap.floor);
       diagnostics.push({
-        file: label, path: layer === 'template' ? gap.path.join('.') : layer === 'overlay' ? '(root)' : 'overrides',
+        file: label, path: layer === 'template' ? gap.path.join('.') : layer === 'task' ? 'overrides' : '(root)',
         message: `Every route to a delivery step must run ${FLOOR_TEXT[gap.floor]}; one does not.`,
       });
     }
@@ -521,7 +528,8 @@ export async function prepareWorkflowSnapshot(workspace: Workspace, config: Conf
   if (skills === undefined) {
     return workflowSnapshotBytes(workflow, report, floorGaps, workspace);
   }
-  return workflowSnapshotBytes(workflow, report, floorGaps, workspace, { pins: await skills.pins(workflow), limits: resolveLimits(workflow.limits, loaded.overlayLimits ?? [], config) });
+  const shared = LIMIT_NAMES.filter((field) => loaded.shared !== undefined && loaded.setIn(['limits', field]) === loaded.shared);
+  return workflowSnapshotBytes(workflow, report, floorGaps, workspace, { pins: await skills.pins(workflow), limits: resolveLimits(workflow.limits, loaded.overlayLimits ?? [], config, shared) });
 }
 
 // The file's bytes from the settled workflow, its floor report and gaps, and a workflow claim's

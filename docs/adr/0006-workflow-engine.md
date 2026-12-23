@@ -287,7 +287,7 @@ On 2026-12-12, the user approved the Part 3 and Parts 4–5 splits and their rec
 > - **Holds of an agent.** After a failed sign-in or an agent's sandbox refusal, Go on and Retry run the held step again on the workflow. Results that are already stored stay. This replaces the classic route of that Retry in "Guards and protected paths" above.
 > - **Delivery.** The delivery exception in "Snapshot and restart" above ends. An interrupted commit, hand-over or push is finished when its result is proved. Otherwise the job waits for the user and says why. A Guard Fix runs on the workflow.
 > - **Quick fix.** It gets a route of its own on the workflow.
-> - **Order.** Each part lands on its own, and until then its path works as it does today: commands (SF-496, SF-497, SF-509, SF-498), answers (SF-505), delivery (SF-499) and quick fix (SF-501). Runs that were pinned to classic earlier stay readable and finish there.
+> - **Order.** Each part lands on its own, and until then its path works as it does today: commands (SF-496, SF-497, SF-509, SF-498), settling a stop and asking for a new review (SF-502), answers (SF-505), delivery (SF-499) and quick fix (SF-501). Runs that were pinned to classic earlier stay readable and finish there.
 
 > Amendment 2026-12-23: One shared settings file for all workspaces.
 >

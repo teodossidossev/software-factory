@@ -41,7 +41,7 @@ import { filesOfTree } from '../patch.js';
 import { type DeltaReads, dropOutside, judgedChange } from '../review-delta.js';
 import { effectId } from '../workflow-continuation-journal.js';
 import { FOLLOW_UP_CODE } from './workflow-decisions.js';
-import { DISPUTED, unpublishedSettlement } from './workflow-dispute-settlement.js';
+import { DISPUTED, SETTLEMENT_STOPS, unpublishedSettlement } from './workflow-dispute-settlement.js';
 
 // The line a continuation's Fix section carries under its heading: the continuation's key.
 export const fixMarker = (continuation: string): string => `<!-- continuation: ${continuation} -->`;
@@ -297,8 +297,8 @@ export async function fixTurn(jobs: JobStore, job: Job, checkpoint: WorkflowChec
   return leased !== undefined && !(leased + FILE_TIME_LAG_MS < since!) ? 'uncertain' : 'unsent';
 }
 
-// Whether a continuation is a dispute's settlement, whose Fix is proved by fixTurn.
-const settlesDispute = (record: ContinuationRecord | undefined): record is Extract<ContinuationRecord, { route: 'workflow' }> => record?.action === 'settle_findings' && record.route === 'workflow' && record.original_stop.code === DISPUTED && record.intent !== undefined;
+// Whether a continuation is a dispute's or an escalation's settlement, whose Fix is proved by fixTurn.
+const settlesDispute = (record: ContinuationRecord | undefined): record is Extract<ContinuationRecord, { route: 'workflow' }> => record?.action === 'settle_findings' && record.route === 'workflow' && SETTLEMENT_STOPS.includes(record.original_stop.code) && record.intent !== undefined;
 
 // Whether the Fix launch of a dispute's settlement (key) ended at a published stop, whatever its turn
 // left: job.json at a stop, the cursor still at the settlement's destination, and after the settlement's

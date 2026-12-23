@@ -280,6 +280,28 @@ On 2026-12-12, the user approved the Part 3 and Parts 4–5 splits and their rec
 > - **Yes and No.** Yes approves every member atomically. No returns them all to manual resolution.
 > - **Late proposals and overrides.** A proposal made after the batch froze stays a manual request. An override is a superseding decision.
 
+> Amendment 2026-12-23: A run on the workflow engine stays on it.
+>
+> - **Decision.** The user decided on 2026-12-23 that a run of the workflow engine no longer moves to the classic engine. The defects of the workflow engine are fixed one by one instead. This is the decision that "Switch and rollback" above waits for, for runs that are already on the workflow engine. A workspace can still send its new claims to classic.
+> - **Commands and answers.** A command of the user, or an answer to a decision request, takes a route on the job's frozen workflow. Without a route it is refused before anything changes, and the refusal says what the user can do instead. It never goes to the classic engine.
+> - **Holds of an agent.** After a failed sign-in or an agent's sandbox refusal, Go on and Retry run the held step again on the workflow. Results that are already stored stay. This replaces the classic route of that Retry in "Guards and protected paths" above.
+> - **Delivery.** The delivery exception in "Snapshot and restart" above ends. An interrupted commit, hand-over or push is finished when its result is proved. Otherwise the job waits for the user and says why. A Guard Fix runs on the workflow.
+> - **Quick fix.** It gets a route of its own on the workflow.
+> - **Order.** Each part lands on its own, and until then its path works as it does today: first the missing routes (SF-496, SF-497, SF-509, and SF-502 for settling a stop and asking for a new review), then the refusal of commands (SF-498) and answers (SF-505) without a route, delivery (SF-499) and quick fix (SF-501). Runs that were pinned to classic earlier stay readable and finish there.
+
+> Amendment 2026-12-23: One shared settings file for all workspaces.
+>
+> - **Files.** `workflows/_shared.yaml` in the settings folder holds the settings that all workspaces share (SF-504). It extends a repository template. A workspace inherits it as written, changes single fields in its own file, or extends a template directly. A complete workflow of a workspace's own follows later.
+> - **Order of the limits.** The workspace file's value comes first, then the shared file's value, the environment setting when it is set explicitly, the template's value and the factory's default. This replaces the order in "Limits" above. The job's snapshot freezes the chosen values, those of the shared file included.
+> - **What each workspace turns on itself.** The shared file cannot set the budget fuse (`limits.calibrated_budget`) or the managed preview (`steps.<id>.preview`), because each of them needs the approval of its own workspace (coordinator default).
+> - **The environment file.** The settings move from `auth.env` into these files. The old variables work for one more month with a warning, and then they go. A secret never goes into a workflow file.
+> - **Who edits.** Everyone may edit the settings of their workspace, in a form or as YAML. On the remote dashboard this holds for the logins in `SF_DASHBOARD_REMOTE_LOGINS` (SF-508).
+
+> Amendment 2026-12-23: Technical failures and Fix rounds.
+>
+> - **One automatic attempt.** When a job stops for a technical failure, the factory tries once to go on before the job waits for the user (SF-506). The number of attempts is in the workflow file, 1 by default. There is none where the user has a choice to make, and none at an interrupted commit, hand-over or push.
+> - **A new session for every Fix.** Each Fix round starts a new Implementer session, in every workspace.
+
 ## Consequences
 
 - Part 2's tickets (workflow files, overrides and snapshot, the evaluator, parallel groups and

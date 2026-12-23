@@ -35,7 +35,8 @@ import { type AgentHold, type AgentLauncherOption, agentLaunchFor } from './work
 import { stockLaunch } from './workflow-stock-launch.js';
 import { publishBudgetStop, publishRefusedRound, settleDetached, settleParkedRound } from './workflow-budget.js';
 import { BudgetRefusal } from '../workflow-checkpoint-budget.js';
-import { fixCounts, type SavedRound } from './workflow-dispute-settlement.js';
+import type { SavedRound } from './workflow-dispute-settlement.js';
+import { fixCounts } from './workflow-settled-round.js';
 import { runSimplifyAttempt } from './simplify-step.js';
 // A reviewer's end in a round, or its guarded launch's hold.
 // refused: its launch the budget's final admission refused (workflow-stock-launch.ts): the round publishes that stop.
@@ -401,7 +402,7 @@ export class ReviewsPart {
   // itself: a Fix section with the fixes the user decided, or else the review that was stopped runs again; after review_churn the settlement is only
   // recorded (sf say goes on). fix of a risk the arbiter accepted, at needs_human or ready_for_human_review, reopens it: user_fix, and its Fix runs at
   // once. A batch (the dashboard's stop card) settles the stop's offered findings at once (src/stop-findings.ts settleBatch). A run on its frozen
-  // workflow settles a review_disputed stop in workflow-dispute-settlement.ts instead.
+  // workflow settles an escalated or a review_disputed stop in workflow-dispute-settlement.ts instead.
   settle(workspaceName: string, ticket: string, id: string, decision: Decision, note?: string): Promise<{ state: JobState; id: string; status: string; waiting: string[] }>;
   settle(workspaceName: string, ticket: string, batch: StopBatch): Promise<{ state: JobState }>;
   settle(workspaceName: string, ticket: string, first: string | StopBatch, decision: Decision = 'accept', note = ''): Promise<unknown> {

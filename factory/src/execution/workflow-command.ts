@@ -83,7 +83,7 @@ export async function routeCommand(site: CommandSite, scope: { workspace: string
   const optedRetry = await optedRetryAt(ports, current, kind, checkpoint, declared);
   // A classic handler past the frozen budget would launch more work: refused, the cost stop Stop-only (refuseOverBudget).
   const fallback = async (): Promise<{ kind: 'fallback' }> => (await refuseOverBudget(jobs, current, snapshot, checkpoint), { kind: 'fallback' } as const);
-  // A settlement at a review_disputed stop stays on the frozen workflow (settleNative: its reply, or undefined for the classic handler below).
+  // A settlement at a review_disputed or an escalated stop stays on the frozen workflow (settleNative: its reply, or undefined for the classic handler below).
   const settled = !declared && checkpoint !== undefined && request.kind === 'settle' ? await settleNative(ports, site.continuations(), current, { snapshot, store, checkpoint }, request) : undefined;
   if (settled !== undefined) return settled;
   if (checkpoint === undefined || checkpoint.superseded !== undefined || (!declared && kind !== 'say')) {

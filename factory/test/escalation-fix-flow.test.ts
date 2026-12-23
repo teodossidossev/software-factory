@@ -3,7 +3,7 @@
 // the spend and the base that iteration published, and no review of it started; the settlement of the
 // last finding goes on from there, with a new Fix that carries the user's decisions (one fix is
 // enough) or with the review of the stopped Report (every finding accepted). On the workflow engine
-// sf settle, which the stock workflow declares no edge for, pins the run to classic. A turn's stop at
+// the settled run stays on its frozen workflow, never pinned to classic. A turn's stop at
 // a route the classic continuation does not run is published at the turn's iteration too.
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
@@ -123,7 +123,7 @@ for (const engine of ENGINES) {
 
       // Fix 2 runs, with no review of iteration 2 before it.
       const running = await jobOf(jobs);
-      assert.deepEqual([running.state, running.iteration, running.last_applied_fix?.n, running.workflow_superseded], ['working', 2, 2, engine === 'workflow' ? 'command' : undefined]);
+      assert.deepEqual([running.state, running.iteration, running.last_applied_fix?.n, running.workflow_superseded], ['working', 2, 2, undefined]);
       assert.equal((await reviewLog(env)).length, 1);
       const section = [
         '## Fix 2', '', 'Review by the user: The user settled the stop (escalated): R1 to fix.', '',
@@ -147,7 +147,7 @@ for (const engine of ENGINES) {
       // One new section, and none after it.
       assert.deepEqual((await taskIn(repo)).match(/^## Fix \d+$/gm), ['## Fix 2']);
       const checkpoint = await checkpointOf(jobs);
-      assert.equal(checkpoint?.superseded, engine === 'workflow' ? 'command' : undefined);
+      assert.equal(checkpoint?.superseded, undefined);
 
       // A job whose iteration already had its Fix applied, as a stop at an older iteration leaves
       // it: another Fix of that iteration is refused, with nothing written.
@@ -171,7 +171,7 @@ for (const engine of ENGINES) {
       await settle(env, 'R1', 'accept', 'English is fine.');
       await settle(env, 'R2', 'accept', 'No owner yet.');
       const reviewing = await jobOf(jobs);
-      assert.deepEqual([reviewing.state, reviewing.iteration, reviewing.fixes, reviewing.workflow_superseded], ['awaiting_review', 2, stopped.fixes, engine === 'workflow' ? 'command' : undefined]);
+      assert.deepEqual([reviewing.state, reviewing.iteration, reviewing.fixes, reviewing.workflow_superseded], ['awaiting_review', 2, stopped.fixes, undefined]);
       // Recorded before the review ends.
       assert.deepEqual((await jobs.readLedger('app', TICKET)).map((entry) => [entry.id, entry.status, entry.settled?.note]), [
         ['R1', 'accepted_risk', 'English is fine.'], ['R2', 'accepted_risk', 'No owner yet.'], ['R3', 'open', undefined],
@@ -186,7 +186,7 @@ for (const engine of ENGINES) {
       // The first turn, the escalating one and the MR text: no Implementer turn for a Fix 2.
       assert.equal((await fakeLog(env)).length, 3);
       assert.deepEqual((await taskIn(repo)).match(/^## Fix \d+$/gm), ['## Fix 1']);
-      assert.equal((await checkpointOf(jobs))?.superseded, engine === 'workflow' ? 'command' : undefined);
+      assert.equal((await checkpointOf(jobs))?.superseded, undefined);
     } finally {
       await stop(served);
     }

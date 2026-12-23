@@ -21,7 +21,7 @@
 // sibling's settlement is applied in place first, then the leading answer is consumed with its journal
 // and every other one consumed and carried out in the same write. A cut before that write is finished
 // by the same answer given again (a settlement already applied by its own resolution is not refused),
-// one after it by the pickup. A user's settlement of a dispute on the frozen workflow
+// one after it by the pickup. A user's settlement of a dispute or an escalation on the frozen workflow
 // (src/execution/workflow-dispute-settlement.ts) leads otherwise: every sibling's settlement is in the
 // ledger its handoff saves, nothing of them written before it, and a cut before the consumption is
 // finished by the pickup too (resumeAnswered), from the answers recorded. A Stop is carried out at
@@ -54,13 +54,13 @@ import { continueTriage, settleTriageAnswer, TRIAGE_HANDLERS, type TriageSettlem
 import { budgetStopNow, refuseWorkPastBudget } from './workflow-budget.js';
 import { settleActive } from './workflow-sessions.js';
 import { workflowRetryRequest } from './e2e-baseline.js';
-import { admitResolution, carrySettlement, DISPUTED, disputeRoutes, isSettlement, resolutionPlan, resumeSettledRound, type SettlementContinuations, takesSettlement } from './workflow-dispute-settlement.js';
+import { admitResolution, carrySettlement, disputeRoutes, isSettlement, resolutionPlan, resumeSettledRound, type SettlementContinuations, takesSettlement } from './workflow-dispute-settlement.js';
 import { carryingDecisions, CLASSIC_ROUTES, causeCode, DECISION_REQUESTED, type DecisionContinuations, decisionMessage, decisionRequestFor, recheck, type Resolved } from './workflow-decisions.js';
 
 const refused = (message: string): FactoryError => new FactoryError('invalid_state', message);
 const handlerOf = (request: WorkflowDecisionRequestV1, action: string): string | undefined => request.offers.find((offer) => offer.action === action)?.handler;
-// Whether a request is of a review_disputed stop.
-const isDispute = ({ cause }: WorkflowDecisionRequestV1): boolean => cause.kind === 'dispute' && cause.code === DISPUTED;
+// Whether a request is of a review_disputed or an escalated stop: the two codes of the cause dispute.
+const isDispute = ({ cause }: WorkflowDecisionRequestV1): boolean => cause.kind === 'dispute';
 // The ledger note of a resolution's settlement.
 const noteOf = (resolutionId: string): string => `Settled by workflow decision ${resolutionId}.`;
 
@@ -145,8 +145,8 @@ export async function appliedHead(ports: WorkflowPorts, job: Job, store: Store, 
 }
 
 // The requests, by their entries as read for the answer being checked, whose answer is the user's own:
-// the user's settlement of a dispute has checks of its own before it is recorded (planSiblings),
-// whatever its request's mode.
+// the user's settlement of a dispute or an escalation has checks of its own before it is recorded
+// (planSiblings), whatever its request's mode.
 const direct = new WeakSet<DecisionRequestEntry>();
 
 // The plan of an answer (entry, handler, payload) at the job's decision stop, every check run before
@@ -161,10 +161,10 @@ export async function planSiblings(ports: WorkflowPorts, job: Job, digest: strin
     return { entry: each, resolution, handler: handlerOf(each.request, resolution.action)! };
   });
   const leads = answered.filter((each) => goingOn(each.handler) === undefined);
-  // The user's settlement of a dispute the frozen workflow carries: its route's own refusals (admitResolution) run here, before the answer is recorded.
+  // The user's settlement of a dispute or an escalation the frozen workflow carries: its route's own refusals (admitResolution) run here, before the answer is recorded.
   const own = leads.length === 0 && handler === 'settle_findings' && isDispute(entry.request) && direct.has(entry);
   if (answered.length < siblings.length) {
-    await (own ? admitResolution(ports, job, await ports.store.jobs.readLedger(job.workspace, job.ticket)) : undefined); // recorded alone: the round's proof
+    await (own ? admitResolution(ports, job, await ports.store.jobs.readLedger(job.workspace, job.ticket)) : undefined); // recorded alone: the stop's proof
     return { hold: true, inPlace: [] };
   }
   const kinds = [...answered.map((each) => goingOn(each.handler)), goingOn(handler)];
@@ -204,7 +204,7 @@ export async function planSiblings(ports: WorkflowPorts, job: Job, digest: strin
 // and the job at its decision stop: the same answer given again finishes it (planSiblings and
 // resolveDecision check only what a settlement has not applied); a cut after it leaves the leading
 // answer's journal, which the pickup resumes (resumeDecisions). Led by a user's settlement of a dispute
-// the frozen workflow carries (resolutionPlan), nothing is applied before that write: its handoff saves
+// or an escalation the frozen workflow carries (resolutionPlan), nothing is applied before that write: its handoff saves
 // the ledger every one of them leaves, and writes it and all their events. Then the leading answer is
 // carried out as an individual answer is, returned with its request (its classic route's native command
 // is the dispatch's to run, by its own resolution's actor). Only under the operation lock.
@@ -226,9 +226,9 @@ export async function carrySiblings(ports: WorkflowPorts, continuations: Settlem
   return { result: { ...result, state: carried.result.state }, ...(carried.classic === undefined ? {} : { classic: { ...carried.classic, requestId: request.id } }) };
 }
 
-// Whether an answer is the user's own settlement of a review_disputed request that the frozen workflow
-// carries (src/execution/workflow-dispute-settlement.ts): the arbiter's and a confirmed batch member's
-// keep their own route.
+// Whether an answer is the user's own settlement of a dispute's or an escalation's request that the
+// frozen workflow carries (src/execution/workflow-dispute-settlement.ts): the arbiter's and a confirmed
+// batch member's keep their own route.
 async function userSettles(ports: WorkflowPorts, continuations: SettlementContinuations, job: Job, answer: Sibling): Promise<boolean> {
   if (answer.handler !== 'settle_findings' || answer.resolution.actor !== 'user' || !isDispute(answer.entry.request)) {
     return false;
@@ -274,7 +274,7 @@ export async function continueWith(ports: WorkflowPorts, continuations: Settleme
   if (payload === undefined || !isSettlement(settlement, payload)) {
     return carried;
   }
-  // The stored round a dispute's settlement went back to, applied outside its journal.
+  // The round a settlement went to (a dispute's stored one, or an escalation's to start), outside its journal.
   await resumeSettledRound(ports, continuations, job, key);
   return { ...carried, result: { ...carried.result, state: (await ports.store.job(job.workspace, job.ticket)).state } };
 }
@@ -626,7 +626,7 @@ async function refusedStaged(ports: WorkflowPorts, job: Job, snapshot: VerifiedS
 
 // The user's settlement answers of a stop recorded for every pending request and consumed by none (a
 // runner that ended between the two writes): the last one, which leads them, when the frozen workflow
-// carries it (a review_disputed request's, the user's own); a confirmed batch's are its own replay's.
+// carries it (a dispute's or an escalation's, the user's own); a confirmed batch's are its own replay's.
 export function answeredSettlement(checkpoint: WorkflowCheckpointV1, payload: Pick<VerifiedSnapshot['payload'], 'template_id' | 'workflow'>): { entry: DecisionRequestEntry; resolution: WorkflowDecisionResolution } | undefined {
   const answers: Array<{ entry: DecisionRequestEntry; resolution: WorkflowDecisionResolution }> = [];
   for (const entry of checkpoint.superseded !== undefined || !disputeRoutes(payload) ? [] : pendingRequests(checkpoint.decision_requests)) {
@@ -641,7 +641,7 @@ export function answeredSettlement(checkpoint: WorkflowCheckpointV1, payload: Pi
 }
 
 // The pickup of a stop whose every request the user answered and whose answers a cut left unconsumed
-// (answeredSettlement: a dispute's settlement on the frozen workflow, its siblings with it): the last
+// (answeredSettlement: a settlement on the frozen workflow, its siblings with it): the last
 // answer checked again as it was before it was recorded, then carried out (carrySiblings), nothing
 // answered again. A refusal is logged and leaves the answers as they are, the user's to give again.
 async function resumeAnswered(ports: WorkflowPorts, continuations: SettlementContinuations, given: Job): Promise<void> {

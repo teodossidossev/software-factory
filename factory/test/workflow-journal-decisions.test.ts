@@ -167,7 +167,7 @@ const ESCALATED = {
 };
 const SETTLE = ['settle_findings', JSON.stringify([{ id: 'R1', choice: 'accept_risk' }, { id: 'R2', choice: 'accept_risk' }]), 'Both are rare.'];
 
-for (const [index, [writer, skip]] of ([['record:ledger', 0], ['ledger', 0], ['event:user_action', 0], ['event:user_action', 1], ['final', 0]] as const).entries()) {
+for (const [index, [writer, skip]] of ([['intent:decision', 0],['ledger', 0], ['event:user_action', 0], ['event:user_action', 1], ['final', 0]] as const).entries()) {
   test(`a settlement decision whose real runner is SIGKILLed right after ${writer}${skip > 0 ? ' (the second settle event)' : ''}: sf serve's restart completes it once: one ledger write, one settle event per entry, the round again; a second pickup adds nothing`, TIMEOUT, async () => {
     const { env, jobs, mark, request, served } = await heldForDecision(`dec-settle-${index}`, writer, skip, ESCALATED.turns, ESCALATED.reviews);
     const key = await resolvedAndPickedUp(env, jobs, served, mark, request, SETTLE, (job) => job.state === 'ready_for_human_review');

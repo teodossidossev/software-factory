@@ -10,8 +10,8 @@ import { test } from 'node:test';
 import { LEGS } from '../src/live-smoke.js';
 import { DEFAULT_ROLES } from '../src/skill-roles.js';
 import { implementerSkillProblem, reviewerSkillProblem } from '../src/smoke-session.js';
-import { codexLog, type Env, FAKE_SKILLS, fakeLog, reviewLog } from './support/harness.js';
-import { ALL_PASS, cleanScripts, onlyChecksDir, smoke, statuses } from './support/live-smoke.js';
+import { codexLog, codexScript, type Env, FAKE_SKILLS, fakeLog, reviewLog, script } from './support/harness.js';
+import { ALL_PASS, CLEAN_TURNS, cleanScripts, onlyChecksDir, smoke, statuses } from './support/live-smoke.js';
 
 const TICKET = 'SMOKE-1';
 const COPIES = { implement: 'implement-1', 'code-review': 'code-review-1' };
@@ -116,6 +116,10 @@ test('a copied code-review the review cannot read: the Claude review step of eac
   const ran = await smoke('smoke-skills-unused', [], async (env) => {
     await installSkills(env, 'code-review');
     await cleanScripts(env);
+    // The gate of each leg never ends, so no job gets past the reviews before its leg's Cleanup: there
+    // it would take the next leg's turn as its MR text.
+    await script(env, [CLEAN_TURNS[0]!, CLEAN_TURNS[0]!]);
+    await codexScript(env, [{ waitFile: 'never' }, { waitFile: 'never' }]);
   });
   assert.equal(ran.code, 1, ran.stdout + ran.stderr);
   for (const leg of LEGS) {
@@ -123,5 +127,6 @@ test('a copied code-review the review cannot read: the Claude review step of eac
     assert.deepEqual([rows.get('Implementer turn')?.status, rows.get('Claude review')?.status, rows.get('Codex gate')?.status, rows.get('Cleanup')?.status], ['PASS', 'FAIL', 'SKIP', 'PASS'], ran.stdout);
     assert.equal(rows.get('Claude review')!.detail, 'the Claude review did not use its skill code-review');
   }
+  assert.equal((await fakeLog(ran.env)).length, LEGS.length, 'one turn per leg: no job got to its MR text');
   await onlyChecksDir(ran.tmp);
 });

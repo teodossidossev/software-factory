@@ -12,7 +12,7 @@ import { FactoryError } from './errors.js';
 
 export const STATE_VERSION_FILE = 'state-version';
 // The format this release reads and writes.
-export const STATE_VERSION = 24;
+export const STATE_VERSION = 25;
 
 // One step of the format: the state written at version from becomes the state of version from + 1.
 export interface Migration {
@@ -129,6 +129,12 @@ export const MIGRATIONS: readonly Migration[] = [
   // into workflow.limits), which an older factory's snapshot check refuses. A snapshot without it
   // resolved none and its job's launches use the factory's settings, so nothing is rewritten.
   { from: 23, run: async () => undefined },
+  // 24 → 25: a checkpoint attempt may hold design_tree (the tree a Design review judges) and
+  // design_proof (what the completed review proves of it), and the checkpoint delivered_commit (the
+  // delivered commit beside its bound result) and branch_tip (a commit the factory left on the branch
+  // undelivered), which an older factory's strict schema refuses. A checkpoint without them reads as
+  // one without proof, so nothing is rewritten.
+  { from: 24, run: async () => undefined },
 ];
 
 export interface StateVersionOptions {

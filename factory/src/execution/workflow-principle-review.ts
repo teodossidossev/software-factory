@@ -5,9 +5,10 @@
 //
 // - Nothing requested (no design policy, or no unwaived review principle): skipped, nothing published.
 // - The inputs are verified first: the iteration's Report, the change (the metadata's iteration and
-//   base are the job's, and the worktree's tree at that base is the recorded one), the completed
-//   Implementer turn that made it, and their size. The session gets the diff, the Report and the Task
-//   in its prompt and no file tools, no project settings.
+//   base are the job's, and the worktree's tree at that base is the recorded one, and the one the
+//   caller recorded for the attempt), the completed Implementer turn that made it (an implementation,
+//   or the resolution of a rebase conflict), and their size. The session gets the diff, the Report and
+//   the Task in its prompt and no file tools, no project settings.
 // - A guarded launch's hold (a sandbox refusal among them) is returned as it is: no result.
 // - Every other end without a judgment publishes needs_human with one finding that says why.
 // - A cancelled review, one whose attempt is not the current one any more, and one whose
@@ -126,8 +127,10 @@ export type PrincipleReviewEnd =
 export interface PrincipleReviewOptions {
   // Cancels the session; a cancelled review publishes nothing.
   signal: AbortSignal;
-  // How the frozen snapshot is read; readVerifiedSnapshot by default, which refuses an unwaived
-  // review principle, as admission does.
+  // The tree recorded for the attempt before this run (DesignReviewStep.start): the only one judged;
+  // null when none could be. Absent: the iteration's own tree, as the metadata holds it.
+  tree?: string | null;
+  // How the frozen snapshot is read; readVerifiedSnapshot by default.
   readSnapshot?: typeof readVerifiedSnapshot;
 }
 
@@ -155,8 +158,16 @@ async function wholeGit(cwd: string, args: string[], maxBytes: number): Promise<
   return stdout;
 }
 
+// The paths a judgment of tree against base may cite (Inputs.citable); undefined when their listing
+// does not fit; throws when Git cannot read them.
+export async function citablePaths(cwd: string, base: string, tree: string): Promise<ReadonlySet<string> | undefined> {
+  const files = await wholeGit(cwd, ['ls-tree', '-r', '-t', '-z', '--name-only', '--full-tree', tree], MAX_LISTING_BYTES);
+  const changed = await wholeGit(cwd, ['diff', '--name-only', '-z', '--no-renames', '--no-ext-diff', base, tree, '--'], MAX_LISTING_BYTES);
+  return files === undefined || changed === undefined ? undefined : new Set([files, changed].flatMap((listing) => listing.toString('utf8').split('\0')).filter((path) => path !== ''));
+}
+
 // The iteration's inputs, verified (the file's header), or why there is no judgment.
-async function verifiedInputs(ports: WorkflowPorts, job: Job): Promise<Inputs | NoJudgment> {
+async function verifiedInputs(ports: WorkflowPorts, job: Job, recorded: string | null | undefined): Promise<Inputs | NoJudgment> {
   const { jobs } = ports.store;
   const { workspace, ticket, iteration } = job;
   const worktree = job.worktree;
@@ -171,11 +182,11 @@ async function verifiedInputs(ports: WorkflowPorts, job: Job): Promise<Inputs | 
     return 'change';
   }
   const tree = await ports.locks.gitLocked(workspace, () => worktreeTree(worktree, base)).catch(() => undefined);
-  if (tree !== meta.commit_tree) {
+  if (tree !== meta.commit_tree || (recorded !== undefined && tree !== recorded)) {
     return 'change';
   }
   const made = meta.implementer_result === undefined ? undefined : await readImplementerResult(jobs.dir(workspace, ticket), meta.implementer_result);
-  if (made?.iteration !== iteration || made.implementer.kind !== 'implementation' || made.implementer.disposition !== 'completed') {
+  if (made?.iteration !== iteration || !['implementation', 'rebase'].includes(made.implementer.kind) || made.implementer.disposition !== 'completed') {
     return 'implementer';
   }
   if (meta.patch_truncated) {
@@ -192,15 +203,8 @@ async function verifiedInputs(ports: WorkflowPorts, job: Job): Promise<Inputs | 
   try {
     // One byte more than there is room for, so a diff of exactly that size is not read as cut.
     const diff = await wholeGit(worktree, ['-c', 'core.quotePath=false', 'diff', '--no-color', '--no-ext-diff', '--no-textconv', '--no-renames', base, tree, '--'], room + 1);
-    const listings = [
-      await wholeGit(worktree, ['ls-tree', '-r', '-t', '-z', '--name-only', '--full-tree', tree], MAX_LISTING_BYTES),
-      await wholeGit(worktree, ['diff', '--name-only', '-z', '--no-renames', '--no-ext-diff', base, tree, '--'], MAX_LISTING_BYTES),
-    ].map((listing) => listing?.toString('utf8'));
-    const [files, changed] = listings;
-    if (diff === undefined || diff.length > room || files === undefined || changed === undefined) {
-      return 'size';
-    }
-    return { citable: new Set([...files.split('\0'), ...changed.split('\0')].filter((path) => path !== '')), diff, report, task };
+    const citable = await citablePaths(worktree, base, tree);
+    return diff === undefined || diff.length > room || citable === undefined ? 'size' : { citable, diff, report, task };
   } catch { // Git cannot read the change between the two trees: nothing to judge
     return 'change';
   }
@@ -222,6 +226,28 @@ const findingsOf = (answer: Record<string, Judgment>, requested: readonly Princi
     text: `[${id}] ${safeText(entry.rationale, scrub)}`, source: 'claude',
   };
 });
+
+// Whether a published result is one this review writes. A judgment (pass or findings): findingsOf's
+// rows, one of this reviewer with a rationale for each requested principle in the requested order and
+// nothing beside them, findings exactly when one of them is major. No judgment (needs_human): its one
+// finding that says why. Any other status is not this review's.
+export function publishedByReview({ status, findings }: Pick<ReviewResult, 'status' | 'findings'>, requested: readonly PrincipleId[]): boolean {
+  if (!findings.every((finding) => finding.source === 'claude' && finding.line === null)) {
+    return false;
+  }
+  if (status === 'needs_human') {
+    const [why] = findings;
+    return findings.length === 1 && why!.severity === 'major' && why!.path === null && (Object.values(NO_JUDGMENT) as string[]).includes(why!.text);
+  }
+  return status === (findings.some(({ severity }) => severity === 'major') ? 'findings' : 'pass') && findings.length === requested.length && requested.every((id, index) => {
+    const { severity, text } = findings[index]!;
+    return (severity === 'advice' || severity === 'major') && text.startsWith(`[${id}] `) && text.slice(id.length + 3).trim() !== '';
+  });
+}
+
+// Whether a published judgment cites only what its reviewer could: each row a path of citable, or
+// none (findingsOf's row of a rationale that cites the Report alone).
+export const citesOnly = (findings: readonly ResultFinding[], citable: ReadonlySet<string>): boolean => findings.every(({ path }) => path === null || citable.has(path));
 
 // Whether a guarded launch is the current attempt's of the verified snapshot, as a review.
 function launchOfAttempt(launch: AgentLauncherOption, job: Job, digest: string, at: CurrentAttempt): boolean {
@@ -316,7 +342,7 @@ export async function runPrincipleReview(ports: WorkflowPorts, job: Job, options
     const scrub = new Redactor({ cwd: job.worktree ?? '', secrets: await factoryTokens(config) });
     const effort = (await ports.settings.steps?.override(job, DESIGN_REVIEW))?.effort ?? config.reviewEffort;
     const startedAt = now();
-    const inputs = await verifiedInputs(ports, job);
+    const inputs = await verifiedInputs(ports, job, options.tree);
     const outcome = typeof inputs === 'string' || signal.aborted ? undefined : await runSession(ports, job, snapshot.digest, at, requested, inputs, effort, signal);
     const hold = outcome === undefined ? undefined : holdOf(outcome);
     if (hold !== undefined) {

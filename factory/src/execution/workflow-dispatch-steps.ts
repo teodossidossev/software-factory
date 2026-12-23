@@ -82,6 +82,7 @@ import { carryProvedChecks, continuedFrom, FLOOR_UNMET, floorRetryTarget, pinOf,
 import { journalPublishes, reconcileAtGate, roundJoin, stepHandler, usageKeysOf } from './workflow-dispatch-adapters.js';
 import { endsHere, nodeOf } from './workflow-dispatch-ends.js';
 import { settlementHandoff } from './workflow-dispute-settlement.js';
+import { designFacts, reviewAtCursor, reviewHold } from './workflow-design-proof.js';
 import { visualOutcome } from './workflow-visual.js';
 import { decisionRequestFor } from './workflow-decisions.js';
 import { dismissedToCommit, lastReviewTriageDue, triageHold, triageStep, type VerifiedReview } from './workflow-last-review-triage.js';
@@ -109,7 +110,7 @@ export interface StepOutcome {
 // A gate's answer: whether the classic continuation runs, the job as the gate left it (carry it into
 // the classic step's state change), and the attempt a delivery effect records.
 export interface GateAnswer {
-  go: boolean; job: Job; attempt?: DeliveryAttempt; wait?: 'last_review' | 'visual'; // wait: dispatch is at a last review (or paired screenshots) not run yet: launch it, then gate again (no stop)
+  go: boolean; job: Job; attempt?: DeliveryAttempt; wait?: Waited; // wait: dispatch is at a last review (or paired screenshots, or a Design review) not run yet: launch it, then gate again (no stop)
   // A Retry continuation's check (#continued): it runs whatever the iteration's record says (an Accept
   // over its unavailable run included) and takes over no earlier pass: only its own new result earns credit.
   fresh?: 'tests' | 'e2e';
@@ -140,7 +141,9 @@ function childOf(workflow: EffectiveWorkflow, checkpoint: WorkflowCheckpointV1, 
 }
 
 const handlerOf = stepHandler;
-
+// The handlers a gate waits at while their step runs outside the lock (GateAnswer.wait); any other's step is a last review.
+type Waited = 'last_review' | 'visual' | 'design_review';
+const waitedAt = (handler: string | undefined): Waited => (handler === 'visual' || handler === 'design_review' ? handler : 'last_review');
 // The providers a step's attempt reports usage for (the adapters' usageKeysOf).
 const usageKeys = usageKeysOf;
 
@@ -179,7 +182,7 @@ export class WorkflowSteps {
       tests_configured: workspace.testCommand !== undefined,
       e2e_configured: workspace.e2eCommand !== undefined,
       last_review_configured: workspace.lastReviewSkill !== undefined,
-      handover_due: stop.handoverDue === true, last_review_triage_due: at !== undefined && lastReviewTriageDue(at.workflow, at.checkpoint),
+      handover_due: stop.handoverDue === true, last_review_triage_due: at !== undefined && lastReviewTriageDue(at.workflow, at.checkpoint), ...(await designFacts(this.#ports.store.jobs, job)),
     };
   }
 
@@ -256,7 +259,7 @@ export class WorkflowSteps {
     }
     const last = checkpoint.decisions.last;
     if (last !== null && endsHere(workflow, last.decision.source.stepId, boundary) && attempt !== null && checkpoint.attempts[attempt]?.disposition === 'active'
-      && !endsHere(workflow, checkpoint.position.stepId, boundary) && handlerOf(workflow, checkpoint.position.stepId) !== 'last_review') { // a last review waited for goes on below (#ran)
+      && !endsHere(workflow, checkpoint.position.stepId, boundary) && !['last_review', 'design_review'].includes(handlerOf(workflow, checkpoint.position.stepId) ?? '')) { // a review waited for goes on below (#ran)
       // This boundary's decision was applied (the cursor moved on to the step it began) but the
       // classic continuation was cut off (the runner ended): the classic step that came again follows
       // it once more, never deciding twice.
@@ -267,23 +270,24 @@ export class WorkflowSteps {
     if (attempt === null && ['tests', 'e2e', 'dashboard_screenshots', 'mr_text'].includes(boundary) && dismissedToCommit(workflow, checkpoint)) return boundary !== 'mr_text' ? go : this.#republish(job, workflow, await store.beginAttempt(positionOf(checkpoint), new Date().toISOString(), usageKeysOf(workflow, checkpoint.position.stepId)), last!.id, last!.decision, boundary, stop);
     const passing = attempt !== null && checkpoint.attempts[attempt]?.disposition === 'active' && (!endsHere(workflow, checkpoint.position.stepId, boundary) || handlerOf(workflow, checkpoint.position.stepId) === 'last_review_triage')
       ? await this.#ran(job, workflow, checkpoint.position.stepId, boundary, checkpoint.attempts[attempt]!.startedAt) : undefined;
-    if (passing?.wait === true) return { go: false, job, wait: 'last_review', attempt: { id: attempt!, startedAt: checkpoint.attempts[attempt!]!.startedAt } }; // the last review at the cursor has not run for its attempt: the boundary launches it
+    if (passing?.wait === true) return { go: false, job, wait: waitedAt(handlerOf(workflow, checkpoint.position.stepId)), attempt: { id: attempt!, startedAt: checkpoint.attempts[attempt!]!.startedAt } }; // the review at the cursor has not run for its attempt: the boundary launches it
     if (passing?.hold !== undefined) return { go: false, job: await triageHold(this.#ports, job, passing.hold, (decision, error, given) => decisionRequestFor(this.#ports, job, decision, error, given)) }; // the triage at the cursor run again: its comments held
     if (passing !== undefined) {
       // A step this boundary passes through, left active by a gate that was cut off (or waiting for its last review): completed where it stands, and the gate goes on from it.
       const facts = await this.#facts(job, outcome, boundary, stop, { workflow, checkpoint });
       const stepId = checkpoint.position.stepId;
       const result: WorkflowResult = { stepId, attempt: attempt!, status: passing.status, findings: passing.findings ?? [] };
-      if (!(await this.#bind(job, store, checkpoint, attempt!, stepId))) {
-        return this.#unbound(job, workflow, checkpoint, stepId, boundary, stop);
-      }
+      if (!(await this.#bind(job, store, checkpoint, attempt!, stepId))) return this.#unbound(job, workflow, checkpoint, stepId, boundary, stop);
       const done = await completeHooked(this.#ports, job, store, attempt!, result, true, async (hooked) => store.completeAttempt(hooked.result, await stepUsage(this.#ports.store.jobs, job, store, workflow, attempt!, boundary), completion(hooked, facts)));
-      if (done.kind !== 'done' || done.failed) {
-        return this.#halted(job, done, boundary, checkpoint);
-      }
+      if (done.kind !== 'done' || done.failed) return this.#halted(job, done, boundary, checkpoint);
       checkpoint = done.checkpoint;
-      const decision = evaluateSequential(workflow, positionOf(checkpoint), done.result, contextOf(checkpoint, Date.now(), budgetOf(snapshot)));
-      return this.#follow(job, workflow, store, checkpoint, `result:${attempt}`, decision, boundary, passing.classic === undefined ? stop : { ...stop, classic: passing.classic }, facts);
+      const { decision, classic } = reviewHold(checkpoint, attempt) ?? { decision: evaluateSequential(workflow, positionOf(checkpoint), done.result, contextOf(checkpoint, Date.now(), budgetOf(snapshot))), classic: passing.classic };
+      return this.#follow(job, workflow, store, checkpoint, `result:${attempt}`, decision, boundary, classic === undefined ? stop : { ...stop, classic }, facts);
+    }
+    const reviewed = boundary === 'mr_text' && attempt !== null && checkpoint.attempts[attempt]?.design_proof !== undefined && !checkpoint.decisions.applied.includes(`result:${attempt}`) ? checkpoint.results[checkpoint.position.stepId] : undefined;
+    if (reviewed !== undefined && reviewed.attempt === attempt) { // a Design review completed before a cut (pickUpReview): its decision, never decided yet, followed now
+      const { decision, classic } = reviewHold(checkpoint, attempt) ?? { decision: evaluateSequential(workflow, positionOf(checkpoint), reviewed, contextOf(checkpoint, Date.now(), budgetOf(snapshot))), classic: undefined };
+      return this.#follow(job, workflow, store, checkpoint, `result:${attempt}`, decision, boundary, classic === undefined ? stop : { ...stop, classic }, await this.#facts(job, outcome, boundary, stop, { workflow, checkpoint }));
     }
     if (attempt === null || checkpoint.attempts[attempt]?.disposition !== 'active' || !endsHere(workflow, checkpoint.position.stepId, boundary)) {
       // The cursor is not at the step that ended: the recovery data no longer matches the job.
@@ -608,19 +612,15 @@ export class WorkflowSteps {
       }
       // A step the classic part already ran within this boundary completes at once.
       const ran = await this.#ran(current, workflow, decision.to, boundary, at);
-      if (ran?.wait === true) return { go: false, job: current, wait: handlerOf(workflow, decision.to) === 'visual' ? 'visual' : 'last_review', attempt: { id: begun, startedAt: at } }; // its attempt begun: the boundary launches the review (or the capture), then gates again
+      if (ran?.wait === true) return { go: false, job: current, wait: waitedAt(handlerOf(workflow, decision.to)), attempt: { id: begun, startedAt: at } }; // its attempt begun: the boundary launches the review (or the capture), then gates again
       if (ran?.hold !== undefined) return { go: false, job: await triageHold(this.#ports, current, ran.hold, (held, error, given) => decisionRequestFor(this.#ports, current, held, error, given)) }; // the triage's comments: its request held, its attempt active
       if (ran === undefined) {
         const routed = this.#route(current, workflow, [decision.to], decision, boundary, stop, checkpoint);
-        if (routed !== undefined) {
-          return routed;
-        }
+        if (routed !== undefined) return routed;
         return { go: true, job: current, ...(['commit', 'handover'].includes(handlerOf(workflow, decision.to) ?? '') ? { attempt: { id: begun, startedAt: at } } : {}) };
       }
       const result: WorkflowResult = { stepId: decision.to, attempt: begun, status: ran.status, findings: ran.findings ?? [] };
-      if (!(await this.#bind(current, store, checkpoint, begun, decision.to))) {
-        return this.#unbound(current, workflow, checkpoint, decision.to, boundary, stop);
-      }
+      if (!(await this.#bind(current, store, checkpoint, begun, decision.to))) return this.#unbound(current, workflow, checkpoint, decision.to, boundary, stop);
       const done = await completeHooked(this.#ports, current, store, begun, result, true, async (hooked) => store.completeAttempt(hooked.result, await stepUsage(this.#ports.store.jobs, current, store, workflow, begun, boundary), completion(hooked, facts)));
       if (done.kind !== 'done' || done.failed) {
         return this.#halted(current, done, boundary, checkpoint);
@@ -650,9 +650,8 @@ export class WorkflowSteps {
       const record = await this.#ports.store.jobs.readLastReview(job.workspace, job.ticket, job.iteration).then((found) => (since === undefined || found === undefined || found.started_at >= since ? found : undefined), () => undefined);
       return record === undefined ? { status: 'needs_human', wait: true } : 'comments' in record ? { status: 'pass' } : { status: 'needs_human', classic: { code: 'last_review_failed', message: `The last review of iteration ${job.iteration} did not pass. The MR was not prepared. Retry runs it again with the MR preparation.` } };
     }
-    if (boundary === 'mr_text' && handler === 'visual') {
-      return { status: 'needs_human', wait: true }; // its capture runs outside the lock, and its end gates at visual
-    }
+    if (boundary === 'mr_text' && handler === 'visual') return { status: 'needs_human', wait: true }; // its capture runs outside the lock, and its end gates at visual
+    if ((boundary === 'mr_text' || boundary === 'visual') && handler === 'design_review') return reviewAtCursor(this.#ports, job); // the review published for exactly this attempt, or wait; it runs outside the lock too
     if ((boundary === 'mr_text' || boundary === 'visual') && handler === 'evidence') {
       return this.#evidence(job, workflow);
     }

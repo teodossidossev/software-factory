@@ -74,6 +74,7 @@ import { dismissedToCommit, replayTriage } from './workflow-last-review-triage.j
 import { decisionContinuations, resumeSettlements, settleNative, type SettlementAdapters, type SettlementContinuations } from './workflow-dispute-settlement.js';
 import { conflictPickup } from './workflow-commit-conflict.js';
 import { refuseConflictHold } from '../turn-admission.js';
+import { atHeldReview, heldReviewReplay, pickUpReview, settledOrRenewed } from './workflow-design-proof.js';
 
 export const RECOVERY_INVALID = 'workflow_recovery_invalid';
 export const RECOVERY_INVALID_MESSAGE = 'Workflow recovery data is missing or invalid.';
@@ -237,7 +238,7 @@ export class WorkflowRecovery implements WorkflowSide {
     await pickUpContinuations(this.#ports, open, withoutRefused(open, checkpoint), replaying && carriedReplay(checkpoint, restoredReplay(this.#ports, this.#continuations(), replaying)), checkpoint.superseded !== undefined || open.workflow_superseded !== undefined);
     await replayAtStop(this.#ports, this.#continuations(), open, { store: stopped.store, checkpoint }, this.#adapters.admit);
     await resumeDecisions(this.#ports, this.#continuations(), open, (await stopped.store.load()) ?? stopped.checkpoint, ...[this.#adapters.replayClassic, ...(replaying === undefined ? [] : [undefined, this.#adapters.replayClassic].map((native) => answerRoute((job, request, kind) => this.command(job, request, kind), replaying, native)))]
-      .map((route) => guardedReplay(this.#ports, route, this.#adapters.replayClassic)));
+      .map((route) => heldReviewReplay(this.#ports, guardedReplay(this.#ports, route, this.#adapters.replayClassic), this.#adapters.replayVisual && ((job) => ((this.#replayed = true), this.#adapters.replayVisual!(job))))));
     // A run pinned for its Guard Fix whose journal still owes the Fix's turn: sent now, keyed with it.
     await resumeGuardFix(this.#ports, this.#runnerJob(), this.#adapters.resend);
   }
@@ -314,6 +315,7 @@ export class WorkflowRecovery implements WorkflowSide {
   // decision of a command a crash left unpublished. manualReset: the user's Resume, which releases a
   // manual reset's hold at the position. Only under the operation lock.
   async #replay(job: Job, recovery: Recovery, manualReset = false): Promise<void> {
+    if (await pickUpReview(this.#ports, job, recovery, this.#adapters.replayVisual)) return; // a completed Design review: its hold published, or its gate gone on from
     const workflow = recovery.snapshot.payload.workflow;
     const now = Date.now();
     // A recorded session is usable while the job's own (sessionUsable) and, on a workflow claim, this run's scratch owns it (ownedImplementerSession).
@@ -383,7 +385,8 @@ export class WorkflowRecovery implements WorkflowSide {
       await this.#adapters.replayPreparation(current, undefined, 'e2e');
     } else if (outcome.kind === 'running' && current.state === 'preparing_mr' && this.#adapters.replayVisual !== undefined && visualReplay(workflow, outcome.stepId)) {
       // The paired screenshots (or the evidence check after them): a published capture is settled at its gate, never captured
-      // again; an interrupted one is replaced (no failure, no counter) and captured again; the MR draft is not written again.
+      // again; an interrupted one is replaced (no failure, no counter) and captured again; the MR draft is not written again. A Design review likewise.
+      if (stepHandler(workflow, outcome.stepId) === 'design_review' && (await settledOrRenewed(this.#ports, current, recovery.store, workflow, outcome.checkpoint))) return;
       if (stepHandler(workflow, outcome.stepId) === 'visual' && (await visualOutcome(this.#store.jobs, current, outcome.attempt)) === undefined) {
         const interrupted = await recovery.store.interruptAttempt(outcome.attempt, {});
         await recovery.store.beginAttempt(positionOf(interrupted), new Date(now).toISOString(), usageKeysOf(workflow, outcome.stepId));
@@ -635,6 +638,7 @@ export class WorkflowRecovery implements WorkflowSide {
   async heldRoundGoOn(job: Job, message: string): Promise<boolean> {
     return (await import('./agent-holds.js')).heldRoundGoOn(this.#ports, job, message);
   }
+  heldReview = (job: Job): Promise<boolean> => atHeldReview(this.#ports, job); // Go on or a Retry at a Design review that never started
 
   // A classic-route continuation whose native command ran: it and its request carried out, under the lock.
   classicContinued(job: Job, requestId: string, key: string): Promise<void> {
@@ -762,16 +766,12 @@ export function stopInvalidRecovery(ports: WorkflowPorts, job: Job): Promise<voi
 // that hold's stop; a job stopped for any other reason is left as it is. Only under the operation lock.
 export async function stopRecovery(ports: WorkflowPorts, job: Job, failure: { code: string; message: string }): Promise<void> {
   const current = await ports.store.jobs.read(job.workspace, job.ticket);
-  if (current === undefined || current.created_at !== job.created_at) {
-    return;
-  }
+  if (current === undefined || current.created_at !== job.created_at) return;
   if (current.state === 'needs_human' && current.error?.code === 'decision_requested') {
     await ports.store.jobs.write({ ...current, error: failure });
     return;
   }
-  if (!RECOVER_FROM.includes(current.state)) {
-    return;
-  }
+  if (!RECOVER_FROM.includes(current.state)) return;
   // Core implements the job store port; the call keeps the form the transitions test finds.
   const core = ports.store;
   // from: working, preparing_mr, awaiting_review, paused, waiting_limit, ready_for_human_review, handed_over (RECOVER_FROM)
@@ -791,9 +791,9 @@ export function implementerStep(workflow: EffectiveWorkflow, stepId: string): bo
 // The pins to classic live in src/execution/workflow-pin.ts.
 export { pinClassic, pinDelivery, pinGuardFix };
 
-// Whether the cursor's step is replayed by replayVisual: the paired screenshots, or the evidence
-// check of a workflow that has them (its MR draft is written before them).
+// Whether the cursor's step is replayed by replayVisual: the paired screenshots, a Design review, or the
+// evidence check of a workflow that has those screenshots (its MR draft is written before them).
 function visualReplay(workflow: EffectiveWorkflow, stepId: string): boolean {
   const handler = stepHandler(workflow, stepId);
-  return handler === 'visual' || (handler === 'evidence' && place(workflow.flow).some((placed) => stepHandler(workflow, placed.node.id) === 'visual'));
+  return handler === 'visual' || handler === 'design_review' || (handler === 'evidence' && place(workflow.flow).some((placed) => stepHandler(workflow, placed.node.id) === 'visual'));
 }

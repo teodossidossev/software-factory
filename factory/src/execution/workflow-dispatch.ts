@@ -34,8 +34,9 @@ import { isGroup } from '../workflow-schema.js';
 import { place } from '../workflow-graph.js';
 import { type ArbiterGrant, carryingDecisions, type DecisionAnswer, type Resolved, stagedHooks } from './workflow-decisions.js';
 import type { WorkflowArbiter } from './workflow-arbiter.js';
-import { skillHeld, skillHeldRefusal } from './agent-holds.js';
+import { GO_ON_MESSAGE, skillHeld, skillHeldRefusal } from './agent-holds.js';
 import { answerRoute } from './workflow-decision-continue.js';
+import { refuseDesignHold } from './workflow-design-proof.js';
 import { atGuardedStop, guardedRetryAt } from './workflow-guarded-retry.js';
 import { refuseAtHookStop } from './workflow-hook-holds.js';
 import { cancelAfterHooks } from './workflow-dispatch-hooks.js';
@@ -172,7 +173,7 @@ const PHASES: Readonly<Record<string, Phase>> = {
   implement: 'working', fix: 'working',
   claude_review: 'awaiting_review', codex_gate: 'awaiting_review', review_stop: 'awaiting_review', clean: 'awaiting_review', simplify: 'awaiting_review',
   tests: 'preparing_mr', e2e: 'preparing_mr', dashboard_screenshots: 'preparing_mr', mr_text: 'preparing_mr', last_review: 'preparing_mr', evidence: 'preparing_mr',
-  last_review_triage: 'preparing_mr', commit: 'preparing_mr', handover: 'preparing_mr', visual: 'preparing_mr',
+  design_review: 'preparing_mr', last_review_triage: 'preparing_mr', commit: 'preparing_mr', handover: 'preparing_mr', visual: 'preparing_mr',
 };
 
 // The phase of a node: a step's by its action's handler; a group's by its first descendant step's.
@@ -257,6 +258,8 @@ export interface WorkflowSide {
   // Whether a Say is Go on at a reviewer's after hook's guarded stop (agent-holds.ts's heldRoundGoOn),
   // which reruns the review round on the workflow; absent: never.
   heldRoundGoOn?(job: Job, message: string): Promise<boolean>;
+  // Whether the job is held before its Design review started (workflow-design-proof.ts's atHeldReview); absent: never.
+  heldReview?(job: Job): Promise<boolean>;
   // A held Say's journal binding (RunnerWork.sayBinding); absent: none.
   sayBinding?(job: Job, id: string): Promise<{ sha256: string; continuation: string } | undefined>;
   // Runs a classic route's native command in its continuation's journal; absent: as it is.
@@ -345,8 +348,8 @@ export class WorkflowDispatch implements RunnerWork {
     let answered: unknown;
     carryingDecisions.add(key);
     try {
-      if (guardedRetryAt(current, { kind })) {
-        // A guarded stop's Retry (workflow-guarded-retry.ts): on the workflow, the user's or the arbiter's, never pinned.
+      if (guardedRetryAt(current, { kind }) || (kind === 'retry' && (await this.#workflow.heldReview?.(current)) === true)) {
+        // A guarded stop's Retry (workflow-guarded-retry.ts), or a held Design review's: on the workflow, the user's or the arbiter's, never pinned.
         answered = await this.#classic.apply({ kind });
       } else {
         // Refused at a miss: the arbiter's answer, and a Retry of an opted-in e2e step's e2e_unavailable request.
@@ -377,6 +380,10 @@ export class WorkflowDispatch implements RunnerWork {
     // A pinned skill missing or corrupt (agent-holds.ts's skillHeld): no command goes on, on either route; Restart and Abort are no runner requests.
     if (job !== undefined && skillHeld(job)) {
       throw skillHeldRefusal();
+    }
+    // Nor at the hold of a delivery without its design proof, on either route.
+    if (job !== undefined) {
+      refuseDesignHold(job);
     }
     if (request.kind === 'limit_reset') {
       if (engine !== 'workflow' || job === undefined) {
@@ -427,7 +434,9 @@ export class WorkflowDispatch implements RunnerWork {
     // A guarded stop's Retry (workflow-guarded-retry.ts), and Go on at a reviewer's after hook's guarded
     // stop (rerunHeldRound: the round runs again), stay on the workflow: no command evaluated, no pin.
     const rerun = request.kind === 'say' && atGuardedStop(job) && (await this.#workflow.heldRoundGoOn?.(job, request.message)) === true;
-    if (kind === undefined || guardedRetryAt(job, request) || rerun) {
+    // Go on or Retry at the hold of a Design review that never started runs that review again there too.
+    const review = (request.kind === 'retry' || (request.kind === 'say' && request.message.trim() === GO_ON_MESSAGE)) && (await this.#workflow.heldReview?.(job)) === true;
+    if (kind === undefined || guardedRetryAt(job, request) || rerun || review) {
       return this.#classic.apply(request);
     }
     const routed = await this.#workflow.command(job, request, kind, id);

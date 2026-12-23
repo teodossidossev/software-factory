@@ -18,7 +18,7 @@ const PUSH_TIMEOUT_MS = 120_000;
 // `git lfs push` of the job's LFS objects before the branch; they may be large.
 const LFS_PUSH_TIMEOUT_MS = 600_000;
 // Each Git call of the commit and the rebase; a signing prompt that never returns ends here.
-const GIT_TIMEOUT_MS = 60_000;
+export const GIT_TIMEOUT_MS = 60_000;
 // Paths per Git call, well below the argv limit.
 const PATH_CHUNK = 200;
 export const MAX_MR_TEXT_BYTES = 64 * 1024;
@@ -268,27 +268,6 @@ export async function commitMessage(cwd: string, commit: string): Promise<{ titl
   return result.code === 0 ? mrMessage(result.stdout.toString('utf8')) : undefined;
 }
 
-// The prepared commit's message rewritten, before any push, in the job's worktree whose
-// HEAD is that commit: `commit --amend --only` without paths changes the message only, never the
-// staged files or the tree; the author and the author date stay, the user's commit.gpgSign
-// applies as at Clean. The message goes through a file in the Git dir, as commitAndRebase writes
-// it. Returns the new HEAD; a failure is mr_commit_failed and leaves the commit as it was.
-export async function rewriteMessage(cwd: string, message: { title: string; body: string }): Promise<string> {
-  const messagePath = resolve(cwd, (await factoryGitOk(cwd, ['rev-parse', '--git-path', 'factory-commit-msg'])).trim());
-  const args = ['commit', '-q', '--amend', '--only', '--cleanup=verbatim', '-F', messagePath];
-  let committed: Awaited<ReturnType<typeof runGit>>;
-  try {
-    await writeFile(messagePath, messageText(message));
-    committed = await factoryGit(cwd, args);
-  } finally {
-    await rm(messagePath, { force: true });
-  }
-  if (committed.code !== 0) {
-    throw new FactoryError('mr_commit_failed', `The commit message could not be changed: ${gitFailure(args, committed)}.`);
-  }
-  return (await factoryGitOk(cwd, ['rev-parse', '--verify', 'HEAD'])).trim();
-}
-
 // The branches of names that exist on origin (refs/heads/<name>), by one `git ls-remote` with a
 // 15 s timeout; an origin that cannot be asked is branch_locked "Could not check origin for
 // <first name>: <Git's message>".
@@ -450,13 +429,35 @@ export function unreviewedAgainMessage(iteration: number, paths: string[] | null
 }
 
 // Aborts a rebase in progress; true when there was one (also one that sf serve left behind when
-// it restarted during a conflict turn).
+// it restarted during a conflict turn). `git rebase --abort` puts the branch back at the commit the
+// rebase began at, whatever it holds by then. One that moves only its own branch (OwnRebase, known by
+// its exec) never writes that branch here, which a rebase moves only at its end: the worktree goes back
+// onto it at the commit it holds, again when that changed meanwhile. One that keeps changing throws, the
+// rebase still in progress; that abort, or one cut off, is done again whole by the next.
 export async function abortRebase(cwd: string): Promise<boolean> {
-  if (!(await rebaseInProgress(cwd))) {
-    return false;
+  if (!(await rebaseInProgress(cwd))) return false;
+  const read = async (name: string): Promise<string> => readFile(join(await gitDir(cwd), 'rebase-merge', name), 'utf8').then((text) => text.trim(), (error: NodeJS.ErrnoException) => (error.code === 'ENOENT' ? '' : Promise.reject(error)));
+  const own = new RegExp(`^(exec|x) .*${REBASE_ACTION} `, 'm').test(`${await read('done')}\n${await read('git-rebase-todo')}`);
+  if (!own) return factoryGitOk(cwd, ['rebase', '--abort']).then(() => true);
+  const branch = await read('head-name');
+  const said = ['-m', 'rebase (abort)']; // not REBASE_ACTION's, which names the commits it made
+  const tip = async (): Promise<string> => (await gitText(cwd, ['rev-parse', '--verify', '--quiet', `${branch}^{commit}`])).text;
+  for (let tries = 0; tries < 5; tries += 1) {
+    if ((await tip()) === '') await factoryGitOk(cwd, ['update-ref', ...said, branch, await read('orig-head'), '']); // deleted meanwhile: made again, only while it is missing
+    const at = await tip();
+    await factoryGitOk(cwd, ['update-ref', '--no-deref', ...said, 'HEAD', at]); // on no branch, so the reset moves none
+    await factoryGitOk(cwd, ['reset', '-q', '--hard']);
+    await factoryGitOk(cwd, ['symbolic-ref', ...said, 'HEAD', branch]);
+    if ((await tip()) === at) return factoryGitOk(cwd, ['rebase', '--quit']).then(() => true);
   }
-  await factoryGitOk(cwd, ['rebase', '--abort']);
-  return true;
+  throw new Error(`${branch} kept changing while its rebase was aborted, so the rebase is still in progress`);
+}
+
+// The branch and the index at commit, the working tree as it is; the failure when own (OwnCommits below)
+// refuses to move its branch.
+async function startAt(cwd: string, commit: string, own: OwnCommits | undefined): Promise<Extract<Prepared, { kind: 'failed' }> | undefined> {
+  const started = own === undefined ? void (await factoryGitOk(cwd, ['reset', '-q', '--mixed', commit])) : await own.start(commit);
+  return started === undefined || started.code === 0 ? undefined : { kind: 'failed', failure: { code: 'mr_commit_failed', message: `${gitFailure(['reset'], started)}.` } };
 }
 
 // The reviewed change as one commit on top of baseCommit, rebased onto targetCommit. Branch and
@@ -471,23 +472,33 @@ export async function abortRebase(cwd: string): Promise<boolean> {
 // onBase hears how the committed change was brought onto targetCommit: current (targetCommit already
 // under it), done (rebased) or failed (a conflict, with its files, or a failed rebase); it is not
 // called when nothing was committed.
+// own: in place of the calls that move whatever branch HEAD is on, those that move only the job's own
+// branch from the commit the factory left it at, each commit recorded before the branch holds it: start
+// puts the branch at a commit and the index with it, commit makes the commit of a tree there, rebase
+// names the branch to rebase, the commit it holds and the --exec after each pick onto a target. One that
+// finds another commit fails and moves nothing.
 export type BaseOutcome = { state: 'current' | 'done' | 'failed'; files: string[] };
+export interface OwnRebase { branch: string; from: string; exec: (target: string) => string }
+export interface OwnCommits { start: (commit: string) => ReturnType<typeof runGit>; commit: (messagePath: string, tree: string) => ReturnType<typeof runGit>; rebase: () => OwnRebase }
 export async function commitAndRebase(
   cwd: string,
-  input: { baseCommit: string; targetCommit: string; mrText: string; onlyOwn?: boolean; reviewedTree?: string; onBase?: (outcome: BaseOutcome) => Promise<void> | void },
+  input: { baseCommit: string; targetCommit: string; mrText: string; onlyOwn?: boolean; reviewedTree?: string; onBase?: (outcome: BaseOutcome) => Promise<void> | void; own?: OwnCommits },
 ): Promise<Prepared> {
   const { baseCommit, targetCommit, mrText, reviewedTree } = input;
-  await factoryGitOk(cwd, ['reset', '-q', '--mixed', baseCommit]);
+  const moved = await startAt(cwd, baseCommit, input.own);
+  if (moved !== undefined) {
+    return moved;
+  }
   for (const chunk of chunks(await commitPaths(cwd, baseCommit))) {
     await factoryGitOk(cwd, ['add', '--all', '--', ...chunk.map(literal)]);
   }
-  if (reviewedTree !== undefined && (await factoryGitOk(cwd, ['write-tree'])).trim() !== reviewedTree) {
+  const tree = (await factoryGitOk(cwd, ['write-tree'])).trim();
+  if (reviewedTree !== undefined && tree !== reviewedTree) {
     const listed = await factoryGit(cwd, ['diff-index', '--cached', '--name-only', '-z', reviewedTree]);
     const differ = listed.code === 0 && !listed.truncated ? nulList(listed.stdout.toString('utf8')) : [];
-    await factoryGitOk(cwd, ['reset', '-q', '--mixed', baseCommit]);
-    return { kind: 'unreviewed', paths: differ.length > 0 ? differ : null };
+    return (await startAt(cwd, baseCommit, input.own)) ?? { kind: 'unreviewed', paths: differ.length > 0 ? differ : null };
   }
-  const staged = await factoryGit(cwd, ['diff', '--cached', '--quiet']);
+  const staged = await factoryGit(cwd, ['diff', '--cached', '--quiet', baseCommit]);
   if (staged.code === 0) {
     return { kind: 'failed', failure: { code: 'mr_empty', message: 'The reviewed change has nothing to commit against the base.' } };
   }
@@ -502,7 +513,7 @@ export async function commitAndRebase(
   let committed: Awaited<ReturnType<typeof runGit>>;
   try {
     await writeFile(messagePath, messageText({ title, body }));
-    committed = await factoryGit(cwd, commitArgs);
+    committed = await (input.own?.commit(messagePath, tree) ?? factoryGit(cwd, commitArgs));
   } finally {
     await rm(messagePath, { force: true });
   }
@@ -513,18 +524,30 @@ export async function commitAndRebase(
     await input.onBase?.({ state: 'current', files: [] });
     return { kind: 'ready' };
   }
-  const rebased = await rebaseOnto(cwd, targetCommit, input.onlyOwn === true ? baseCommit : undefined);
+  const rebased = await rebaseOnto(cwd, targetCommit, input.onlyOwn === true ? baseCommit : undefined, input.own?.rebase());
   await input.onBase?.(rebased.kind === 'ready' ? { state: 'done', files: [] } : { state: 'failed', files: rebased.kind === 'conflict' ? rebased.files : [] });
   return rebased;
 }
+
+// A rebase of the factory's, or its continue: its own entries in HEAD's reflog begin with REBASE_ACTION, so
+// the commits it made are told from one made by hand meanwhile (ownCommits' exec).
+export const REBASE_ACTION = 'software-factory rebase';
+const factoryRebase = (cwd: string, args: string[], config: string[] = []): ReturnType<typeof runGit> =>
+  runGit(cwd, ['-c', 'core.editor=true', '-c', 'core.logAllRefUpdates=true', ...config, 'rebase', ...args], 1024 * 1024, GIT_TIMEOUT_MS, { GIT_REFLOG_ACTION: REBASE_ACTION });
 
 // The branch checked out in cwd rebased onto targetCommit: with baseCommit only its commits after
 // it are replayed (`git rebase -q --onto <targetCommit> <baseCommit>`), without it every commit not
 // on targetCommit (`git rebase -q <targetCommit>`). ready; conflict with the unmerged files, the
 // rebase left in progress for the conflict turn; failed (mr_rebase_failed with Git's text) after
-// the rebase was aborted.
-export async function rebaseOnto(cwd: string, targetCommit: string, baseCommit?: string): Promise<Exclude<Prepared, { kind: 'unreviewed' }>> {
-  const rebased = await factoryGit(cwd, baseCommit !== undefined ? ['rebase', '-q', '--onto', targetCommit, baseCommit] : ['rebase', '-q', targetCommit]);
+// the rebase was aborted. own (OwnCommits): only that branch is rebased and moved (whatever rebase.updateRefs
+// says; off in the config, as Git before 2.38 has no flag for it), nothing when the worktree is not on it at
+// its commit, nor (whatever rebase.autoStash says) over an uncommitted change of a tracked file; its exec
+// runs after each commit, before the branch moves (a rebase continued after a conflict runs it too).
+export async function rebaseOnto(cwd: string, targetCommit: string, baseCommit?: string, own?: OwnRebase): Promise<Exclude<Prepared, { kind: 'unreviewed' }>> {
+  if (own !== undefined && ((await gitText(cwd, ['symbolic-ref', '--quiet', 'HEAD'])).text !== `refs/heads/${own.branch}` || (await gitText(cwd, ['rev-parse', '--verify', '--quiet', 'HEAD^{commit}'])).text !== own.from)) {
+    return { kind: 'failed', failure: { code: 'mr_rebase_failed', message: `The worktree is no longer on ${own.branch} at ${own.from.slice(0, 12)}, so nothing was rebased.` } };
+  }
+  const rebased = await factoryRebase(cwd, ['-q', ...(own !== undefined ? ['--no-autostash', '--exec', own.exec(targetCommit)] : []), ...(baseCommit !== undefined ? ['--onto', targetCommit, baseCommit] : [targetCommit]), ...(own !== undefined ? [own.branch] : [])], own !== undefined ? ['-c', 'rebase.updateRefs=false'] : []);
   if (rebased.code === 0) {
     return { kind: 'ready' };
   }
@@ -575,7 +598,7 @@ export async function continueRebase(
       await factoryGitOk(cwd, ['add', '--all', '--', ...staged]);
     }
   }
-  const continued = await factoryGit(cwd, ['-c', 'core.editor=true', 'rebase', '--continue']);
+  const continued = await factoryRebase(cwd, ['--continue']);
   if (continued.code !== 0) {
     // The saved patch first, so a message cut short still names it.
     let kept: string;
@@ -595,21 +618,24 @@ export async function continueRebase(
 // fix_parent_sha, which HEAD must be), with the whole MR text as its message, never rebased. A
 // staged tree that is not reviewedTree is not committed (unreviewed); without one nothing is
 // (mr_commit_failed). An empty Fix still gets its commit (--allow-empty): the push adds exactly one.
-export async function commitOnPushedBranch(cwd: string, input: { parent: string; mrText: string; reviewedTree: string | undefined }): Promise<Exclude<Prepared, { kind: 'conflict' }>> {
+// own: commitAndRebase's.
+export async function commitOnPushedBranch(cwd: string, input: { parent: string; mrText: string; reviewedTree: string | undefined; own?: OwnCommits }):Promise<Exclude<Prepared, { kind: 'conflict' }>> {
   const { parent, mrText, reviewedTree } = input;
   const head = (await factoryGitOk(cwd, ['rev-parse', 'HEAD'])).trim();
   if (head !== parent || reviewedTree === undefined) {
     return { kind: 'failed', failure: { code: 'mr_commit_failed', message: head !== parent ? `The worktree's HEAD is ${head}, not ${parent}, the commit the recovery's Clean commit must sit on.` : 'The reviewed iteration has no recorded tree to commit.' } };
   }
-  await factoryGitOk(cwd, ['reset', '-q', '--mixed', parent]);
+  const moved = await startAt(cwd, parent, input.own);
+  if (moved !== undefined) {
+    return moved;
+  }
   for (const chunk of chunks(await commitPaths(cwd, parent))) {
     await factoryGitOk(cwd, ['add', '--all', '--', ...chunk.map(literal)]);
   }
   if ((await factoryGitOk(cwd, ['write-tree'])).trim() !== reviewedTree) {
     const listed = await factoryGit(cwd, ['diff-index', '--cached', '--name-only', '-z', reviewedTree]);
     const differ = listed.code === 0 && !listed.truncated ? nulList(listed.stdout.toString('utf8')) : [];
-    await factoryGitOk(cwd, ['reset', '-q', '--mixed', parent]);
-    return { kind: 'unreviewed', paths: differ.length > 0 ? differ : null };
+    return (await startAt(cwd, parent, input.own)) ?? { kind: 'unreviewed', paths: differ.length > 0 ? differ : null };
   }
   const { title, body } = mrMessage(mrText);
   const messagePath = resolve(cwd, (await factoryGitOk(cwd, ['rev-parse', '--git-path', 'factory-commit-msg'])).trim());
@@ -617,7 +643,7 @@ export async function commitOnPushedBranch(cwd: string, input: { parent: string;
   let committed: Awaited<ReturnType<typeof runGit>>;
   try {
     await writeFile(messagePath, messageText({ title, body }));
-    committed = await factoryGit(cwd, commitArgs);
+    committed = await (input.own?.commit(messagePath, reviewedTree) ?? factoryGit(cwd, commitArgs));
   } finally {
     await rm(messagePath, { force: true });
   }

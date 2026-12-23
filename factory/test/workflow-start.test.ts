@@ -2529,9 +2529,9 @@ test('design claims: every malformed key refuses manual, queued and canary Start
     assert.equal(statusOf(NEEDS_WORKFLOW.code), 409);
     // The canary claims on the workflow engine: each unwaived review principle, then an unapproved waiver.
     await putTask(w, 'D-2', 'plan_flags: [redesign]');
-    await assert.rejects(w.execution.start('app', 'D-2', { canary: true }), { code: 'invalid_content', message: 'redesign_from_first_principles requires an approved waiver in this release.' });
+    await assert.rejects(w.execution.start('app', 'D-2', { canary: true }), { code: 'invalid_content', message: 'redesign_from_first_principles needs an enabled design review on every delivery route.' });
     await putTask(w, 'D-2', 'plan_flags: [ui, nontrivial]', proto);
-    await assert.rejects(w.execution.start('app', 'D-2', { canary: true }), { code: 'invalid_content', message: 'build_the_lever requires an approved waiver in this release.' });
+    await assert.rejects(w.execution.start('app', 'D-2', { canary: true }), { code: 'invalid_content', message: 'build_the_lever needs an enabled design review on every delivery route.' });
     await putTask(w, 'D-2', 'plan_flags: [ui, nontrivial]', proto, exceptionsLine({ build_the_lever: 'Small.' }));
     await assert.rejects(w.execution.start('app', 'D-2', { canary: true }), WAIVER_UNAPPROVED);
     await nothingOf(w, 'D-2');
@@ -2611,7 +2611,6 @@ test('design claims: an empty claim starts on both engines as before (no design 
       ...['2026-99-99T99:99:99Z', '2026-02-30T09:00:00.000Z', '2026-12-21T24:00:00Z', '2026-12-21T09:60:00Z', '2026-12-21T09:00:60Z'].map((approvedAt) => ({ ...policy, approval: { ...policy.approval, approved_at: approvedAt } })),
       { ...policy, approval: { ...policy.approval, task_sha256: 'B'.repeat(64) } }, { ...policy, prototype: null }, { ...policy, prototype: { name: 'Flow.html', sha256: 'c'.repeat(64) } },
       { ...policy, prototype: { ...policy.prototype, sha256: 'c' } }, { ...policy, principles: [{ ...first, waived: true, reason: 'Waived.' }, second] },
-      { version: 1, flags: ['nontrivial'], principles: [{ id: 'build_the_lever', waived: false, reason: null }], approval: null, prototype: null },
       { version: 1, flags: ['nontrivial'], principles: [{ id: 'build_the_lever', waived: true, reason: 'Small.' }], approval: null, prototype: null },
       null, [], 'policy',
     ];
@@ -2621,6 +2620,9 @@ test('design claims: an empty claim starts on both engines as before (no design 
     // At the bound (500 code points, 1000 UTF-16 units) and on a leap day: read as written.
     const bounded = { ...policy, approval: { ...policy.approval, approved_at: '2028-02-29T23:59:59Z' }, principles: [first, { ...second, reason: '😀'.repeat(500) }] };
     assert.deepEqual((await readVerifiedSnapshot(await written(bounded), 'workflow'))?.payload.design_principles, bounded);
+    // An unwaived review principle: read as frozen, its delivery held by its own proof.
+    const reviewed = { version: 1, flags: ['nontrivial'], principles: [{ id: 'build_the_lever', waived: false, reason: null }], approval: null, prototype: null };
+    assert.deepEqual((await readVerifiedSnapshot(await written(reviewed), 'workflow'))?.payload.design_principles, reviewed);
   } finally {
     await shutdown(w);
   }

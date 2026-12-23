@@ -468,8 +468,8 @@ test('stopAnswers (SF-131): at iteration_limit Accept whatever the last verdict,
 test('stopAnswers (SF-129): per row, its commands are those of the actions the job page shows, then the settlements, Send a message and Abort; they cannot disagree', () => {
   const ledger = [entry('R1', 'escalated'), entry('R2', 'contested'), entry('R3', 'open')];
   const REVIEWS: Array<ReviewRecord | undefined> = [CLEAN_REVIEW, FIX_REVIEW, undefined];
-  // decision_requested and hook_failed take no message: their own tests below.
-  const cases: Array<[string, string]> = [...STOP_CODES.filter((code) => code !== 'usage_limit' && code !== 'other' && code !== 'decision_requested' && code !== 'hook_failed').map((code): [string, string] => [code, `The stop of ${code}.`]),
+  // decision_requested, hook_failed and design_proof_required take no message: their own tests below.
+  const cases: Array<[string, string]> = [...STOP_CODES.filter((code) => !['usage_limit', 'other', 'decision_requested', 'hook_failed', 'design_proof_required'].includes(code)).map((code): [string, string] => [code, `The stop of ${code}.`]),
     ['session_failed', "You've hit your limit · resets 3am"], ['odd_code', 'Odd.'],
     ...STOP_CODES.flatMap((code) => STOPS[code].aliases.map((alias): [string, string] => [alias, 'Aliased.']))];
   for (const [code, message] of cases) {
@@ -488,10 +488,10 @@ test('stopAnswers (SF-129): per row, its commands are those of the actions the j
   }
 });
 
-test('a failed workflow hook: the answers are exactly Restart and Abort, the actions the job page shows; no Send, no Go on, no Retry, no Accept', () => {
+test('a failed workflow hook and a delivery without its design proof: the answers are exactly Restart and Abort, the actions the job page shows; no Send, no Go on, no Retry, no Accept', () => {
   const ledger = [entry('R1', 'escalated')];
-  for (const review of [CLEAN_REVIEW, FIX_REVIEW, undefined]) {
-    const job = stopped('hook_failed', {}, 'A workflow hook failed.');
+  const jobs = [stopped('hook_failed', {}, 'A workflow hook failed.'), stopped('design_proof_required', {}, 'The design review of iteration 1 has findings. Restart or abort the job.'), stopped('design_proof_required', { prepared_commit: 'a'.repeat(40) }, 'No proof. Restart or abort the job.')];
+  for (const [job, review] of jobs.flatMap((each) => [CLEAN_REVIEW, FIX_REVIEW, undefined].map((read) => [each, read] as const))) {
     const shown = jobActions(job, { ...NO_FACTS, ledger, review }, new Date()).actions.map((action) => actionCommand(job, action.action));
     assert.deepEqual(shown, ['sf restart app T-1', 'sf abort app T-1']);
     assert.deepEqual(stopAnswers(job, { ledger, review }), [

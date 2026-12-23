@@ -47,6 +47,7 @@ import { servePickup, workflowReplay } from './workflow-dispatch-recovery.js';
 import { arbitrationOutstanding, recoverArbitrationNotices } from './workflow-arbiter.js';
 import { checkLandingFence } from './auto-land.js';
 import type { LandingRecovery } from './auto-land-recovery.js';
+import { restartedFrom } from './workflow-design-proof.js';
 import { unreconciled } from './workflow-dispatch-adapters.js';
 import type { BuildsOnStart, Plan } from './start-plan.js';
 
@@ -295,10 +296,10 @@ export class StartPart {
     };
   }
 
-  // The claim's workflow snapshot (src/workflow-snapshot.ts) under the engines' lock: the Task's design claim admitted for the engine first, its waivers' approval and prototype checked (src/workflow-principles.ts, designs holding the verified bytes) and its policy frozen in;
+  // The claim's workflow snapshot (src/workflow-snapshot.ts) under the engines' lock: the Task's design claim admitted for the engine first, its waivers' approval and prototype checked (src/workflow-principles.ts, designs holding the verified bytes), its policy frozen in and every delivery route of the result checked for its Design review;
   // a workflow claim's skills checked against one registry view and pinned (src/workflow-skills.ts's skillClaim), a classic claim's pinless without the registry or a bundle; invalid_content when either does not validate.
   #snapshot = (workspace: Workspace, plan: Plan, engine: ClaimEngine, designs: DesignFreeze): Promise<Buffer> => designs.prepare(plan.content, engine.engine).then((design) => prepareWorkflowSnapshot(workspace, this.#settings.config, plan.content, plan.review, configDir(), engine.engine === 'workflow' ? skillClaim(this.#settings.config.stateDir) : undefined)
-    .then((bytes) => (design === undefined ? bytes : designSnapshotBytes(bytes, design.policy)), (error: unknown) => Promise.reject(error instanceof WorkflowError ? new FactoryError('invalid_content', error.message) : error)));
+    .then((bytes) => (design === undefined ? bytes : designs.routes(designSnapshotBytes(bytes, design.policy))), (error: unknown) => Promise.reject(error instanceof WorkflowError ? new FactoryError('invalid_content', error.message) : error)));
   // One Start's or Restart's design claim checks (#snapshot's designs), with the ticket's History and the configured planning folder.
   #designs = (workspace: string, ticket: string): DesignFreeze => new DesignFreeze({ workspace, ticket, history: new TicketHistory(this.#settings.config.stateDir), planningDir: () => planningDir() });
 
@@ -643,7 +644,7 @@ export class StartPart {
       // Checked before anything changes, and again in the Git lock that sets the branch aside (restart-retirement.ts),
       // once the runner has stopped: nothing can add a commit between that check and the retirement.
       const branchCheck = async (): Promise<boolean> => {
-        const oldExists = await restartableBranch(checkout, old);
+        const oldExists = await restartableBranch(checkout, await restartedFrom(this.#store.jobs, old, checkout)); // a held delivery's own commit is not the user's
         if (plan.branch !== old.branch && (await runGit(checkout, ['rev-parse', '--verify', '--quiet', `refs/heads/${plan.branch}`])).code === 0) {
           throw new FactoryError('branch_exists', `The branch ${plan.branch} of the current Task file already exists in the checkout.`);
         }

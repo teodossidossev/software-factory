@@ -33,13 +33,13 @@ import { firstPrompt, imagesChangedNote, pendingFixBlock, readJobFindings, sessi
 import { exists, type FixOptions, gateSkipped } from './shared.js';
 import { jobEngine, runEngine } from './workflow-dispatch.js';
 import { refuseStagedMeanwhile } from './workflow-decisions.js';
+import { refuseDesignHold } from './workflow-design-proof.js';
 import { checkDecisionRequest, classicDecision, queueRequest } from './workflow-confirmation.js';
 import { recordSay } from '../user-actions.js';
 import { checkLandingFence, type LandingRecovery, landingRecovery } from './auto-land-recovery.js';
 import { abortJob, type Aborted } from './abort-job.js';
 
-// What a park records beside its state change: given the usage limit as resolved (its reset, or
-// the fallback), the note of the park's decision row.
+// What a park records beside its state change: given the resolved usage limit, the note of the park's decision row.
 export type ParkEvidence = (limit: ResolvedLimit) => Promise<DecisionNote | undefined>;
 
 // What ControlPart calls of the other parts, by just those methods.
@@ -595,14 +595,14 @@ export class ControlPart {
     return queueRequest({ locks: this.#locks, store: this.#store, runner: this.#runner, check: (job) => this.#check(job, request) }, { workspace: workspaceName, ticket }, request);
   }
 
-  // The state checks of a request, for the workflow's owner before a declared command (the guards
-  // of its classic command, the stop rows' preconditions among them).
+  // The state checks of a request, for the workflow's owner before a declared command (its classic guards, the stop rows' preconditions among them).
   checkRequest(job: Job, request: Exclude<RunnerRequest, { kind: 'turn' }>): void {
     this.#check(job, request);
   }
 
   // The state checks of a request, the same in sf serve and in the runner.
   #check(job: Job, request: Exclude<RunnerRequest, { kind: 'turn' }>): void {
+    refuseDesignHold(job); // the design proof's hold: only Restart and Abort, no runner requests, go on
     switch (request.kind) {
       case 'say':
         this.#peers.turns.checkSay(job, request.message);

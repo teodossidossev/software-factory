@@ -1073,7 +1073,7 @@ async function cutAt(name: string, how: (typeof CUTS)[number][0], writers: reado
 // The turns sent with the command of the user's Fix, and every turn's session, in order.
 const fixTurns = async (w: World): Promise<{ sent: Array<{ prompt: string; sessionId: string }>; sessions: string[] }> => {
   const runs = await fakeLog(w.env);
-  return { sent: runs.filter((run) => run.prompt.startsWith(`.software-factory/${T}.md Fix 2`)), sessions: runs.map((run) => run.sessionId) };
+  return { sent: runs.filter((run) => run.prompt.startsWith(`/implement .software-factory/${T}.md Fix 2`)), sessions: runs.map((run) => run.sessionId) };
 };
 // The time a pickup that has nothing to do is given.
 const quiet = (): Promise<void> => new Promise((done) => setTimeout(done, 1_500));

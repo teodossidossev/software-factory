@@ -21,10 +21,11 @@
 //
 // The file: {"digest", "payload"} as UTF-8 JSON, two-space indents and one final LF. The payload's
 // keys are schema_version, template_id, workflow, required_check_ids, floor_gaps and
-// command_fingerprints, in that order, and on a workflow claim skill_pins after them (the pins of
-// its skills, src/workflow-skills.ts: by source ID its commit, content_sha256 and registered
-// skills map; {} for none); a classic claim's payload has no skill_pins, so its digest is as it
-// was. A workflow claim also resolves the limits of LIMIT_POLICIES (resolveLimits), writes their
+// command_fingerprints, in that order, and on a workflow claim with a skills list at some step
+// skill_pins after them (the pins of its skills, src/workflow-skills.ts: by source ID its commit,
+// content_sha256 and registered skills map; {} when no list names a skill). A workflow claim without a
+// list at any step and a classic claim have no skill_pins: their jobs use the recorded skills of each
+// role (src/skills.ts). A workflow claim also resolves the limits of LIMIT_POLICIES (resolveLimits), writes their
 // numbers into workflow.limits and names them in resolved_limits: a launch trusts only the fields
 // named there, never another number of workflow.limits, which may be the template's alone. A classic
 // claim resolves none. An opted-in workflow claim (limits.calibrated_budget) adds budget_fuse last
@@ -54,7 +55,7 @@ import { taskWorkflow } from './task-workflow.js';
 import { type BuiltWorkflow, type CapCheck, type CheckedLayer, type Diagnostic, type Layer, type LayerHook, loadWorkflow, type SkillMembers, validateEffectiveWorkflow, WorkflowError } from './workflow.js';
 import { type Floor, type FloorReport, validateQualityFloor } from './workflow-quality.js';
 import { declaredLimit, factoryLimit, type Group, isGroup, LIMIT_NAMES, type LimitConfig, type LimitName, type Limits, limitSetting, type LimitValue, type Step, type Template } from './workflow-schema.js';
-import { type SkillPins, skillPinsProblem, skillPinsSchema } from './workflow-skills.js';
+import { hasSkillList, type SkillPins, skillPinsProblem, skillPinsSchema } from './workflow-skills.js';
 import { budgetFuseSchema, type FrozenBudgetFuse } from './workflow-budget.js';
 import { type DesignPrinciples, parseDesignPrinciples } from './workflow-principles.js';
 
@@ -74,7 +75,8 @@ export type WorkflowSnapshotV1 = {
   // Each registry command a step names, by binding ID: the SHA-256 of its exact UTF-8 bytes, null
   // when the registry has none.
   command_fingerprints: Record<string, string | null>;
-  // A workflow claim's skill pins (the file's header); absent on a pinless snapshot.
+  // The skill pins of a workflow claim with a list at some step (the file's header); absent on a
+  // pinless snapshot, a classic claim's or a workflow one's.
   skill_pins?: SkillPins;
   // The fields of workflow.limits a workflow claim resolved, in LIMIT_NAMES' order; absent on a
   // classic claim and a snapshot that resolved none.
@@ -517,10 +519,11 @@ export async function validateWorkflowLayers(
 // The bytes of workflow.snapshot.json for a job of the workspace from the Task's text (content)
 // and its review key: the effective workflow checked at every layer, settled and validated
 // (validateWorkflowLayers). skills: a workflow claim's (SkillClaim): its layers' skills checked
-// against the registry, the settled selection pinned into skill_pins and the limits resolved and
-// frozen (resolveLimits, resolved_limits); without it (a classic claim) the snapshot is pinless with
-// the limits as merged, and neither the registry nor a bundle is read. A WorkflowError carries the
-// diagnostics.
+// against the registry, the limits resolved and frozen (resolveLimits, resolved_limits) and, when a
+// step of the merged workflow has a list (hasSkillList, read before settling prunes the e2e steps), the
+// settled selection pinned into skill_pins; without a list the snapshot is pinless. Without skills (a
+// classic claim) the snapshot is pinless with the limits as merged, and neither the registry nor a
+// bundle is read. A WorkflowError carries the diagnostics.
 export async function prepareWorkflowSnapshot(workspace: Workspace, config: Config, content: string, review: TaskReview | undefined, configRoot: string = configDir(), skills?: SkillClaim): Promise<Buffer> {
   const { loaded, settled, floorGaps } = await validateWorkflowLayers(workspace, config, content, review, { configRoot, ...(skills !== undefined ? { members: skills.members } : {}) });
   const workflow = settled.layers.at(-1)!.workflow;
@@ -529,19 +532,20 @@ export async function prepareWorkflowSnapshot(workspace: Workspace, config: Conf
     return workflowSnapshotBytes(workflow, report, floorGaps, workspace);
   }
   const shared = LIMIT_NAMES.filter((field) => loaded.shared !== undefined && loaded.setIn(['limits', field]) === loaded.shared);
-  return workflowSnapshotBytes(workflow, report, floorGaps, workspace, { pins: await skills.pins(workflow), limits: resolveLimits(workflow.limits, loaded.overlayLimits ?? [], config, shared) });
+  const pins = hasSkillList(loaded.workflow) ? await skills.pins(workflow) : undefined;
+  return workflowSnapshotBytes(workflow, report, floorGaps, workspace, { pins, limits: resolveLimits(workflow.limits, loaded.overlayLimits ?? [], config, shared) });
 }
 
 // The file's bytes from the settled workflow, its floor report and gaps, and a workflow claim's
-// pins and resolved limits, whose values replace the workflow's. The template's planning (the stages before the job) is left out before the payload is
+// pins (undefined: pinless) and resolved limits, whose values replace the workflow's. The template's planning (the stages before the job) is left out before the payload is
 // serialized and hashed: the job never runs it, and a difference in planning alone gives the same
 // bytes and digest.
-export function workflowSnapshotBytes(settled: Template, report: FloorReport, floorGaps: WorkflowSnapshotV1['floor_gaps'], workspace: Workspace, claim?: { pins: SkillPins; limits: readonly ResolvedLimit[] }): Buffer {
+export function workflowSnapshotBytes(settled: Template, report: FloorReport, floorGaps: WorkflowSnapshotV1['floor_gaps'], workspace: Workspace, claim?: { pins: SkillPins | undefined; limits: readonly ResolvedLimit[] }): Buffer {
   const { planning: _planning, ...merged } = settled;
   const workflow: Template = claim === undefined ? merged : { ...merged, limits: { ...merged.limits, ...Object.fromEntries(claim.limits.map(({ field, value }) => [field, value])) } };
   const payload: WorkflowSnapshotV1 = {
     schema_version: 1, template_id: workflow.id, workflow, required_check_ids: requiredChecks(report), floor_gaps: floorGaps, command_fingerprints: fingerprints(workflow, workspace),
-    ...(claim !== undefined ? { skill_pins: claim.pins, resolved_limits: claim.limits.map(({ field }) => field) } : {}),
+    ...(claim?.pins !== undefined ? { skill_pins: claim.pins } : {}), ...(claim !== undefined ? { resolved_limits: claim.limits.map(({ field }) => field) } : {}),
   };
   return Buffer.from(`${JSON.stringify({ digest: workflowSnapshotDigest(payload), payload }, null, 2)}\n`, 'utf8');
 }

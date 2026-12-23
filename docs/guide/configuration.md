@@ -646,6 +646,11 @@ A role can have no skill at all, `implement` and `code-review` included: it then
 method (the planner with the Quick start alone). The `<skill>` blocks of one prompt take at most
 64 KiB; a skill past that is named in the record (`skills_omitted`), not sent.
 
+On the workflow engine a job uses this choice when no step of its workflow has a `skills` list. One
+list at any step, in the shared settings file, the workspace's file or the Task's `overrides`, turns
+the choice off for the whole job: each step then gets the skills of its own list, and a step without
+one gets none. A single `skills: []` therefore switches every skill of the job off when no other step names one.
+
 ```sh
 sf skills                                  # the installed skills: source, updated, description, on/- per role and the coordinator; then the chosen ones not installed
 sf skills set codex_gate grilling on       # add a skill to a role

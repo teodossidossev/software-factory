@@ -62,6 +62,7 @@ import { pinClassic } from './workflow-dispatch-recovery.js';
 import { builtinRefusalStop } from './workflow-guarded-decisions.js';
 import { completeHooked, completion } from './workflow-dispatch-hooks.js';
 import { publishHalted } from './workflow-hook-holds.js';
+import { SETTLE_KEY, settlementOutstanding } from './workflow-dispute-settlement.js';
 import { triageOutstanding } from './workflow-last-review-triage.js';
 import type { WorkflowSteps } from './workflow-dispatch-steps.js';
 import type { JobStorePort, LivePort, LockPort, SettingsPort } from './ports.js';
@@ -386,10 +387,10 @@ export function continuationAction(kind: CommandKind, edge: Transition): Continu
 // ReviewRoundInputV1) of this run, read through no link, with its job-relative path and SHA-256, and
 // the reviewer results it cites read back verified (readReviewerResult: the step, iteration, attempt
 // and status it names); complete: every eligible reviewer's result among them (else a publication is
-// missing). undefined without one, or when a cited result does not read back.
-export async function latestRound(jobs: JobStore, job: Job): Promise<{ round: ReviewRoundInputV1; path: string; sha256: string; cited: Record<string, ReviewResult>; citedPaths: Record<string, string>; complete: boolean } | undefined> {
+// missing). undefined without one, or when a cited result does not read back. only: that capture file alone.
+export async function latestRound(jobs: JobStore, job: Job, only?: string): Promise<{ round: ReviewRoundInputV1; path: string; sha256: string; cited: Record<string, ReviewResult>; citedPaths: Record<string, string>; complete: boolean } | undefined> {
   const dir = jobs.iterationDir(job.workspace, job.ticket, job.iteration);
-  const names = (await readdir(dir).catch(() => [] as string[])).filter((name) => /^review-round-\d{8}T\d{9}Z-[0-9a-f]{8}\.json$/.test(name)).sort().reverse();
+  const names = (await readdir(dir).catch(() => [] as string[])).filter((name) => /^review-round-\d{8}T\d{9}Z-[0-9a-f]{8}\.json$/.test(name) && (only === undefined || name === only)).sort().reverse();
   for (const name of names) {
     const bytes = await readOwnBytes(join(dir, name)).catch(() => undefined);
     let round: ReviewRoundInputV1 | undefined;
@@ -603,9 +604,10 @@ export async function settleContinuation(ports: WorkflowPorts, job: Job, key: st
   }
 }
 
-// The keys of a checkpoint's stock command continuations not reconciled yet: applied, not carried out.
+// The keys of a checkpoint's stock command continuations not reconciled yet: applied, not carried out;
+// a dispute's settlement (SETTLE_KEY) from its staging on, its projected ledger saved with it.
 const openKeys = (checkpoint: WorkflowCheckpointV1): string[] => Object.entries(checkpoint.continuations ?? {})
-  .filter(([key, record]) => key.startsWith('command:') && record.route === 'workflow' && record.continued_at === null && checkpoint.decisions.applied.includes(key)).map(([key]) => key);
+  .filter(([key, record]) => key.startsWith('command:') && record.route === 'workflow' && record.continued_at === null && (key.startsWith(SETTLE_KEY) || checkpoint.decisions.applied.includes(key))).map(([key]) => key);
 
 // The job's unreconciled stock continuations (openKeys), wherever the cursor went since: the guards
 // of their stop (refusePendingDecision) hold until the runner reconciles them (pickUpContinuations,
@@ -616,7 +618,7 @@ export async function unreconciled(ports: WorkflowPorts, job: Job, records = fal
   if ((ports.settings.engine ?? jobEngine)(job) !== 'workflow' || !existsSync(join(ports.store.jobs.dir(job.workspace, job.ticket), CHECKPOINT_FILE))) {
     return [];
   }
-  const { checkpoint } = await validateRecovery(ports, job);
+  const { checkpoint, snapshot } = await validateRecovery(ports, job);
   const pinned = job.workflow_superseded !== undefined || checkpoint?.superseded !== undefined;
   const decisions = Object.entries(checkpoint?.continuations ?? {}).filter(([key, record]) => records && key.startsWith('decision:') && record.intent !== undefined && record.continued_at === null).map(([key]) => key);
   const keys = [...(checkpoint === undefined || TERMINAL_STATES.includes(job.state) ? [] : openKeys(checkpoint)).filter((key) => !pinned || checkpoint!.continuations![key]!.intent !== undefined), ...decisions];
@@ -626,8 +628,9 @@ export async function unreconciled(ports: WorkflowPorts, job: Job, records = fal
     const { input, intent } = checkpoint!.continuations![key]!;
     return !records && input !== undefined && (intent !== undefined ? handedSays.has(input.request_id) : await sayDelivered(ports.store.jobs.dir(job.workspace, job.ticket), input.request_id, { sha256: input.sha256, continuation: key }));
   }));
-  // records: the triage work its runner's pickup still has (a consumed answer not carried out, an answer-time budget stop not fully published) too.
-  return [...keys.filter((_key, index) => !delivered[index]), ...(records ? await triageOutstanding(ports, job, checkpoint) : [])];
+  // records: the triage work its runner's pickup still has (a consumed answer not carried out, an answer-time budget stop not fully published) too, and a
+  // settlement's (settlementOutstanding: a settle event the log lacks, an answered stop not carried out).
+  return [...keys.filter((_key, index) => !delivered[index]), ...(records ? [...await triageOutstanding(ports, job, checkpoint), ...await settlementOutstanding(ports, job, { snapshot, checkpoint })] : [])];
 }
 
 // The gate barrier's reconciliation, at every boundary: each open continuation (openKeys) but the one
@@ -676,7 +679,7 @@ const commandOfAction = (action: string): string => (action === 'skip' ? 'accept
 export async function openContinuation(ports: WorkflowPorts, job: Job, checkpoint: WorkflowCheckpointV1, kind: string, stop: { code: string } | undefined, requestId: string | undefined): Promise<string | undefined> {
   const store = await checkpointStore(ports, job);
   for (const [key, record] of Object.entries(checkpoint.continuations ?? {})) {
-    if (record.continued_at !== null || record.route !== 'workflow' || (record.intent === undefined && confirmedMemberKey(checkpoint, key))) { // a confirmed batch member's is its replay's
+    if (record.continued_at !== null || record.route !== 'workflow' || key.startsWith(SETTLE_KEY) || (record.intent === undefined && confirmedMemberKey(checkpoint, key))) { // a confirmed batch member's is its replay's, a settlement its pickup's
       continue;
     }
     if (!checkpoint.decisions.applied.includes(key)) {
@@ -731,8 +734,8 @@ export async function pickUpContinuations(ports: WorkflowPorts, job: Job, checkp
   const store = await checkpointStore(ports, job);
   const dir = ports.store.jobs.dir(job.workspace, job.ticket);
   for (const [key, record] of Object.entries(checkpoint.continuations ?? {})) {
-    // A confirmed batch member's applied in place (no journal) is left to the batch's replay (confirmedMemberKey), which applies it once.
-    if (record.continued_at !== null || record.route !== 'workflow' || (record.intent === undefined && (journaledOnly || confirmedMemberKey(checkpoint, key)))) {
+    // A confirmed batch member's applied in place (no journal) is left to the batch's replay (confirmedMemberKey), which applies it once; a dispute's settlement to its own pickup (resumeSettlements).
+    if (record.continued_at !== null || record.route !== 'workflow' || key.startsWith(SETTLE_KEY) || (record.intent === undefined && (journaledOnly || confirmedMemberKey(checkpoint, key)))) {
       continue;
     }
     const request = record.input?.request_id;

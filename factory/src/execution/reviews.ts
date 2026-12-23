@@ -26,7 +26,7 @@ import { factoryTokens } from '../secrets.js';
 import { guardSuggestions, offerMessage, SIMPLIFY_CODE, SIMPLIFY_TITLE, simplifyFix, type SimplifyOutput } from '../simplify.js';
 import { checkAcceptable } from './test-step.js';
 import { continuationScope, jobEngine, runEngine } from './workflow-dispatch.js';
-import { hasContinuationFix } from './continuation-effects.js';
+import { hasContinuationFix, judgedByGate } from './continuation-effects.js';
 import { settleSimplifyOffer } from './workflow-dispatch-adapters.js';
 import { requestHold } from './workflow-decisions.js';
 import type { WorkflowPorts } from './workflow-dispatch-recovery.js';
@@ -35,6 +35,7 @@ import { type AgentHold, type AgentLauncherOption, agentLaunchFor } from './work
 import { stockLaunch } from './workflow-stock-launch.js';
 import { publishBudgetStop, publishRefusedRound, settleDetached, settleParkedRound } from './workflow-budget.js';
 import { BudgetRefusal } from '../workflow-checkpoint-budget.js';
+import { fixCounts, type SavedRound } from './workflow-dispute-settlement.js';
 import { runSimplifyAttempt } from './simplify-step.js';
 // A reviewer's end in a round, or its guarded launch's hold.
 // refused: its launch the budget's final admission refused (workflow-stock-launch.ts): the round publishes that stop.
@@ -149,16 +150,13 @@ export class ReviewsPart {
     return imageRefs(job.ticket, this.#store.jobs.attachmentsDir(job.workspace, job.ticket), job.attachments ?? [], task);
   }
 
-  // Starts the review round of the job's last iteration (src/round.ts); it runs outside the lock. The
-  // gate level is decided and recorded first; then each reviewer of the round without a stored
-  // verdict starts, both together in a joint round, as one RunningReview (one AbortController
-  // cancels both); with every verdict stored the outcome applies at once. A job without the Claude
-  // review gets the gate alone, which is then its review; one whose gate runs used up
-  // the gate budget gets no gate. A review still running for the job is cancelled. Nothing with
-  // SF_REVIEW=off. Every caller (the publish, the go-on after a settlement, the end of a conflict
-  // turn, the retry, the pick-up of a runner) goes through here. Only under the lock. A saved, unapplied Fix of the iteration starts its turn first, before any round or limit (TurnsPart.resumeFix).
-  // A job with quick_fix meets the quick fix's decision first, whatever SF_REVIEW says
-  // (QuickFixStep): quick goes on to MR preparation with no round; full goes on below.
+  // Starts the review round of the job's last iteration (src/round.ts); it runs outside the lock. The gate level is decided and recorded first; then
+  // each reviewer of the round without a stored verdict starts, both together in a joint round, as one RunningReview (one AbortController cancels
+  // both); with every verdict stored the outcome applies at once. A job without the Claude review gets the gate alone, which is then its review; one
+  // whose gate runs used up the gate budget gets no gate. A review still running for the job is cancelled. Nothing with SF_REVIEW=off. Every caller
+  // (the publish, the go-on after a settlement, the end of a conflict turn, the retry, the pick-up of a runner) goes through here. Only under the lock.
+  // A saved, unapplied Fix of the iteration starts its turn first, before any round or limit (TurnsPart.resumeFix). A job with quick_fix meets the
+  // quick fix's decision first, whatever SF_REVIEW says (QuickFixStep): quick goes on to MR preparation with no round; full goes on below.
   async startReview(given: Job): Promise<void> {
     this.#runner.runnerJob();
     const { config } = this.#settings;
@@ -170,21 +168,15 @@ export class ReviewsPart {
       return;
     }
     const { workspace, ticket, iteration } = job;
-    const review = claudeReviews(job) ? await this.#store.jobs.readReview(workspace, ticket, iteration) : undefined;
-    const gate = await this.#store.jobs.readGate(workspace, ticket, iteration);
-    const stored = { claude: review !== undefined && 'verdict' in review, gate: gate !== undefined && 'verdict' in gate };
-    const levelRuns = (!claudeReviews(job) || config.gate.on) && (await this.#gateRuns(job));
-    const limit = await this.#gateBudget(job);
+    const { place, runs, limit } = await this.#placed(job);
     const { budget, lines } = limit;
-    const place = gatePlace({ claudeReview: claudeReviews(job), levelRuns, stored: stored.gate, tokens: countedTokens(job), maxTokens: budget });
-    if (place === 'only' && !stored.gate && countedTokens(job) >= budget) {
+    if (place === 'only' && runs.gate && countedTokens(job) >= budget) {
       // from: awaiting_review (every caller); the held round is captured first (no attempt).
       // The prelaunch hold has no fresh reviewer result, so requestHold publishes its native error.
       const held = await recordBudgetHold(this.#roundDeps, job, limit);
       await this.#store.transition(job, 'needs_human', 'verdict', await requestHold({ store: this.#store, locks: this.#locks, settings: this.#settings }, job, { code: 'gate_budget', message: budgetMessage(countedTokens(job), budget, lines) }), undefined, held);
       return;
     }
-    const runs = roundRuns(place, stored);
     if (!runs.claude && !runs.gate) {
       await this.applying(job, () => this.#applyRound(job, place, {}, limit));
       return;
@@ -196,8 +188,28 @@ export class ReviewsPart {
     await journaledLaunch(job, 'review', iteration, null, () => void this.#round(job, running, runs, place, limit).catch((error: unknown) => console.error(error)));
   }
 
-  // Runs the reviewers of a round at the same time; each end keeps its record; once both ended, the
-  // round's outcome applies under the lock while the job still awaits review of the same iteration.
+  // The gate's place in the round of the job's iteration, the reviewers still without a stored verdict and the gate budget.
+  async #placed(job: Job): Promise<{ place: GatePlace; runs: { claude: boolean; gate: boolean }; limit: GateBudget }> {
+    const review = claudeReviews(job) ? await this.#store.jobs.readReview(job.workspace, job.ticket, job.iteration) : undefined;
+    const gate = await this.#store.jobs.readGate(job.workspace, job.ticket, job.iteration);
+    const stored = { claude: review !== undefined && 'verdict' in review, gate: gate !== undefined && 'verdict' in gate };
+    const kept = stored.gate && job.engine === 'workflow' && job.workflow_superseded === undefined && (await judgedByGate(this.#store.jobs, job, gate)); // the verdict of a gate that judged the saved round on a frozen workflow counts with the gate turned off since
+    const levelRuns = (kept || !claudeReviews(job) || this.#settings.config.gate.on) && (await this.#gateRuns(job));
+    const limit = await this.#gateBudget(job);
+    const place = gatePlace({ claudeReview: claudeReviews(job), levelRuns, stored: stored.gate, tokens: countedTokens(job), maxTokens: limit.budget });
+    return { place, runs: roundRuns(place, stored), limit };
+  }
+
+  // The stored round as startReview would apply it now, and its capture (a settlement's); undefined while a reviewer would still run or the budget holds the gate. Only under the lock.
+  async savedRound(job: Job): Promise<SavedRound | undefined> {
+    const { place, runs, limit } = await this.#placed(job);
+    return !this.#settings.config.review || place === 'budget' || runs.claude || runs.gate ? undefined : {
+      round: await prepareRound(this.#roundDeps, job, place, {}, limit),
+      record: async (round, outcome) => (await writeDropped(this.#store.jobs, job, round, outcome), recordReviewRound(this.#roundDeps, job, round, outcome)),
+    };
+  }
+
+  // Runs the reviewers of a round at the same time; each end keeps its record; once both ended, the round's outcome applies under the lock while the job still awaits review of the same iteration.
   async #round(job: Job, running: RunningReview, runs: { claude: boolean; gate: boolean }, place: GatePlace, limit: GateBudget): Promise<void> {
     const [claude, gate] = await Promise.all([runs.claude ? this.#review(job, running, place) : undefined, runs.gate ? this.#gate(job, running) : undefined]);
     await this.#locks.locked(async () => {
@@ -218,13 +230,11 @@ export class ReviewsPart {
     });
   }
 
-  // The round's outcome (roundOutcome) from the reviewers' records of the iteration and how each
-  // ended in this round: a usage limit parks the job, a failure or a stop hands it to the user, a fix
-  // is the next Fix section, clean goes on to Clean with the paths the verdicts accepted. The items
-  // a verdict dropped (they reopened an accepted risk, or lie outside a delta round's delta without
-  // a reason, dropOutside) are marked in its record. The inputs are captured from the same RoundInput
-  // before the outcome is routed (a park's with its resolved limit: execution/review-round.ts), and
-  // each decision row names the capture and the attempts beside review.json and gate.json. Only under the lock.
+  // The round's outcome (roundOutcome) from the reviewers' records of the iteration and how each ended in this round: a usage limit parks the job, a
+  // failure or a stop hands it to the user, a fix is the next Fix section, clean goes on to Clean with the paths the verdicts accepted. The items a
+  // verdict dropped (they reopened an accepted risk, or lie outside a delta round's delta without a reason, dropOutside) are marked in its record. The
+  // inputs are captured from the same RoundInput before the outcome is routed (a park's with its resolved limit: execution/review-round.ts), and each
+  // decision row names the capture and the attempts beside review.json and gate.json. Only under the lock.
   async #applyRound(job: Job, place: GatePlace, ends: { claude?: SessionEnd; gate?: SessionEnd }, limit: GateBudget): Promise<void> {
     const round = await prepareRound(this.#roundDeps, job, place, ends, limit);
     const outcome = roundOutcome(round.input);
@@ -246,10 +256,7 @@ export class ReviewsPart {
       return;
     }
     if (outcome.kind === 'fix') {
-      // A gate fix counts in gate_fixes and, after the gate's first, in gate_stalled when its round
-      // made no progress; a gate_rounds stop writes no count.
-      const stalled = !outcome.progress.progress && job.gate_fixes > 0 ? { gate_stalled: (job.gate_stalled ?? 0) + 1 } : {};
-      await this.#peers.turns.fix(job, outcome.content, { ledger: outcome.ledger, ...(outcome.gateFix ? { counts: { gate_fixes: job.gate_fixes + 1, ...stalled } } : {}) }, { by: 'rule', ...note });
+      await this.#peers.turns.fix(job, outcome.content, { ledger: outcome.ledger, counts: fixCounts(job, outcome) }, { by: 'rule', ...note });
     } else {
       if (outcome.ledger !== undefined) {
         await this.#store.jobs.writeLedger(job.workspace, job.ticket, outcome.ledger);
@@ -296,16 +303,13 @@ export class ReviewsPart {
     });
   }
 
-  // The user's override of a stopped gate (sf accept, the dashboard's Accept and prepare MR): a job
-  // the gate handed over (needs_human with gate_rounds, gate_budget or gate_failed), or the ledger
-  // or the Fix round limit (iteration_limit) stopped, goes on as after a clean gate, to MR
-  // preparation with the accepted paths. With the Claude review on, its last iteration needs a
-  // clean Claude review, except at the Fix round limit (whatever the last verdict), and the
-  // paths are the review's accepted_sensitive; with it off no clean review is needed, and
-  // the paths are the last gate.json's. Over a ledger stop the findings it covers become accepted risks for the rest of the job,
-  // written before the guard (src/stop-findings.ts overrideUnapplied). The override is recorded when MR preparation starts: gate-override.json with what
-  // goes unapplied (the Codex items, the gate's error, or the ledger's findings) and a
-  // gate_overridden event; the Merge request screen lists it under the MR text (src/mr-notes.ts).
+  // The user's override of a stopped gate (sf accept, the dashboard's Accept and prepare MR): a job the gate handed over (needs_human with gate_rounds,
+  // gate_budget or gate_failed), or the ledger or the Fix round limit (iteration_limit) stopped, goes on as after a clean gate, to MR preparation with
+  // the accepted paths. With the Claude review on, its last iteration needs a clean Claude review, except at the Fix round limit (whatever the last
+  // verdict), and the paths are the review's accepted_sensitive; with it off no clean review is needed, and the paths are the last gate.json's. Over a
+  // ledger stop the findings it covers become accepted risks for the rest of the job, written before the guard (src/stop-findings.ts
+  // overrideUnapplied). The override is recorded when MR preparation starts: gate-override.json with what goes unapplied (the Codex items, the gate's
+  // error, or the ledger's findings) and a gate_overridden event; the Merge request screen lists it under the MR text (src/mr-notes.ts).
   acceptGate(workspaceName: string, ticket: string): Promise<{ state: JobState; iteration: number; branch: string }> {
     return this.#peers.control.request(workspaceName, ticket, { kind: 'accept' }) as Promise<{ state: JobState; iteration: number; branch: string }>;
   }
@@ -392,14 +396,12 @@ export class ReviewsPart {
     return this.#peers.mr.prepareMr(job, [...new Set([...accepted, ...gateAccepted])], { onAccepted: () => writeCheckWaiver(this.#store.jobs, job, kind, record!, from, (at, waived) => ({ ...(kind === 'e2e' ? e2eEvent : testsEvent)(iteration, at, waived), ts: at })) });
   }
 
-  // The user's settlement of an escalated or contested ledger entry (sf settle, the dashboard's Accept
-  // risk and Must fix) at needs_human: accept makes it accepted_risk, fix user_fix. Once an escalated or
-  // review_disputed stop has no escalated entry and no disputed contest left, the job goes on by itself:
-  // a Fix section with the fixes the user decided, or else the review that was stopped runs again; after
-  // review_churn the settlement is only recorded (sf say goes on). fix of a risk the arbiter accepted,
-  // at needs_human or ready_for_human_review, reopens it: user_fix, and its Fix runs at once. A batch
-  // (the dashboard's stop card) settles the stop's offered findings at once (src/stop-findings.ts
-  // settleBatch).
+  // The user's settlement of an escalated or contested ledger entry (sf settle, the dashboard's Accept risk and Must fix) at needs_human: accept makes
+  // it accepted_risk, fix user_fix. Once an escalated or review_disputed stop has no escalated entry and no disputed contest left, the job goes on by
+  // itself: a Fix section with the fixes the user decided, or else the review that was stopped runs again; after review_churn the settlement is only
+  // recorded (sf say goes on). fix of a risk the arbiter accepted, at needs_human or ready_for_human_review, reopens it: user_fix, and its Fix runs at
+  // once. A batch (the dashboard's stop card) settles the stop's offered findings at once (src/stop-findings.ts settleBatch). A run on its frozen
+  // workflow settles a review_disputed stop in workflow-dispute-settlement.ts instead.
   settle(workspaceName: string, ticket: string, id: string, decision: Decision, note?: string): Promise<{ state: JobState; id: string; status: string; waiting: string[] }>;
   settle(workspaceName: string, ticket: string, batch: StopBatch): Promise<{ state: JobState }>;
   settle(workspaceName: string, ticket: string, first: string | StopBatch, decision: Decision = 'accept', note = ''): Promise<unknown> {
@@ -527,9 +529,8 @@ export class ReviewsPart {
     }
     // A usage limit is read from the message as the session wrote it, before redaction.
     const limit = outcome.ok ? undefined : usageLimit(outcome.message, new Date(), 'claude');
-    // The failure message goes to review.json, the event and the job's error: withheld or redacted
-    // like the session's prose (src/redact.ts, failure); a refusal is the factory's own text, which
-    // names the settings file and the key for the user (no session ran).
+    // The failure message goes to review.json, the event and the job's error: withheld or redacted like the session's prose (src/redact.ts, failure);
+    // a refusal is the factory's own text, which names the settings file and the key for the user (no session ran).
     if (!outcome.ok && stop === undefined) {
       outcome = { ...outcome, message: redactor.failure(outcome.message) };
     }
@@ -556,8 +557,7 @@ export class ReviewsPart {
     return ref;
   }
 
-  // The job a reviewer's end belongs to: undefined when its round was cancelled, or the ticket's
-  // job is another one (after a reset).
+  // The job a reviewer's end belongs to: undefined when its round was cancelled, or the ticket's job is another one (after a reset).
   async #ended(started: Job, running: RunningReview): Promise<Job | undefined> {
     if (this.#sessions.reviews.get(`${started.workspace}/${started.ticket}`) !== running || running.controller.signal.aborted) {
       return undefined;
@@ -595,21 +595,18 @@ export class ReviewsPart {
       .map((entry) => entry.path);
   }
 
-  // The reviewer's verdict for the event, with the one the factory acts on (decide, without the
-  // items a delta round drops) when it differs.
+  // The reviewer's verdict for the event, with the one the factory acts on (decide, without the items a delta round drops) when it differs.
   async #verdictOf(job: Job, output: ReviewOutput): Promise<{ verdict: Verdict; effective?: Verdict }> {
     const { kept } = await dropOutside(job, output.items, this.#deltaReads(job));
     const effective = decide({ items: kept }, await this.unaccepted(job, output.accepted_sensitive)).verdict;
     return effective === output.verdict ? { verdict: output.verdict } : { verdict: output.verdict, effective };
   }
 
-  // Whether the gate runs on the job's last iteration, by its gate level
-  // (src/gate-level.ts): decided once per iteration as its round starts, before either review and
-  // before the gate's budget check, so a gate that does not run never stops on gate_budget. A
-  // decision already recorded in gate-level.json (the job picked up again after a pause, a park or
-  // a restart of sf serve) is used as it is; otherwise the level is decided from the job's change at
-  // the iteration (its meta.json files), or in a delta round from its delta (skipped first if it can no longer be rebuilt,
-  // checkedMeta), and the Task's may_touch (roundGateDecision), and recorded with its gate_level event. Only under the lock.
+  // Whether the gate runs on the job's last iteration, by its gate level (src/gate-level.ts): decided once per iteration as its round starts, before
+  // either review and before the gate's budget check, so a gate that does not run never stops on gate_budget. A decision already recorded in
+  // gate-level.json (the job picked up again after a pause, a park or a restart of sf serve) is used as it is; otherwise the level is decided from the
+  // job's change at the iteration (its meta.json files), or in a delta round from its delta (skipped first if it can no longer be rebuilt, checkedMeta),
+  // and the Task's may_touch (roundGateDecision), and recorded with its gate_level event. Only under the lock.
   async #gateRuns(job: Job): Promise<boolean> {
     const { workspace, ticket, iteration } = job;
     const recorded = await this.#store.jobs.readGateLevel(workspace, ticket, iteration);

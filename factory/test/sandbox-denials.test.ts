@@ -1576,9 +1576,11 @@ const laterExpected = (write: boolean): string[] => [
   'otherWorkspace:refused', 'otherTicket:refused', 'ownRead:ok', ...(write ? ['ownWrite:ok'] : []), 'env:refused', 'token:refused',
 ];
 
-// The Implementer's wrapper of the layout (/bin/sh standing for Claude Code), with a session tmp of its own.
+// The Implementer's wrapper of the layout (/bin/sh standing for Claude Code), with a session tmp of its
+// own, named with this process's pid: a session that starts meanwhile removes the folder of an ended
+// one (src/host-tmp.ts's sweepSessionTmps).
 async function laterWrapperPaths(l: Pick<Later, 'own' | 'home'>): Promise<WrapperPaths> {
-  const sessionTmp = await realpath(await mkdtemp(join(tmpdir(), 'sf-claude-336-')));
+  const sessionTmp = await realpath(await mkdtemp(join(tmpdir(), `sf-claude-${process.pid}-`)));
   const claudeDir = join(l.home, '.claude');
   return { worktree: l.own, sessionTmp, home: l.home, claudeDir, globalConfig: join(l.home, '.claude.json'), skills: [], executable: '/bin/sh' };
 }

@@ -162,11 +162,17 @@ export function startupReaders(fixture: StartupFixture): { setup: Setup; checks:
   return { setup, checks, queue };
 }
 
-// The milliseconds of work, measured once.
-export async function timed<T>(work: () => Promise<T>): Promise<{ ms: number; value: T }> {
+// One measured run of work: its milliseconds by the clock (ms), which count the time other processes
+// take on a busy machine too, and the CPU milliseconds this process used meanwhile (cpuMs), which do
+// not; those hold what else the process ran beside it, and no child process.
+export interface Timed<T> { ms: number; cpuMs: number; value: T }
+
+export async function timed<T>(work: () => Promise<T>): Promise<Timed<T>> {
   const start = performance.now();
+  const before = process.cpuUsage();
   const value = await work();
-  return { ms: performance.now() - start, value };
+  const { user, system } = process.cpuUsage(before);
+  return { ms: performance.now() - start, cpuMs: (user + system) / 1000, value };
 }
 
 // How many cold builds a cold timing takes the fastest of.
@@ -174,8 +180,8 @@ export const COLD_TRIES = 3;
 
 // The fastest of COLD_TRIES cold builds, each made by build with readers of its own (no cache of an
 // earlier build), so a burst of load on a shared machine is not taken for the build's own time.
-export async function coldest<T>(build: () => Promise<T>): Promise<{ ms: number; value: T }> {
-  let best: { ms: number; value: T } | undefined;
+export async function coldest<T>(build: () => Promise<T>): Promise<Timed<T>> {
+  let best: Timed<T> | undefined;
   for (let tries = 0; tries < COLD_TRIES; tries += 1) {
     const measured = await timed(build);
     if (best === undefined || measured.ms < best.ms) {

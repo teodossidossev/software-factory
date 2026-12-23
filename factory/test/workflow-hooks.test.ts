@@ -759,7 +759,9 @@ test('fast exits and during failures through an adapter: a builtin that ends fir
   const hooks = new AttemptHooks(site0);
   let handled = 0;
   const pending = asRunner(current.dir, () => runGuardedBuiltin({ clean: async () => (handled += 1, { kind: 'pass' }) as never }, ALL_CAPABILITIES, builtinInvocation(current, hooks)));
-  await new Promise((resolve) => setTimeout(resolve, 30));
+  for (const deadline = Date.now() + 10_000; handled < 1 && Date.now() < deadline;) {
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
   assert.deepEqual([handled, hookDone], [1, false], 'the handler ended first; its end waits');
   release();
   const outcome = await pending;

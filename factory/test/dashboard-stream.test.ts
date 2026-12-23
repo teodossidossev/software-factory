@@ -360,7 +360,8 @@ test('dashboard stream: GET api/jobs does not share a jobs build that a change w
 });
 
 // The startup budget of a payload build over a busy box's state (400 jobs, 25 queued tickets in
-// lands_after chains, 400 checks).
+// lands_after chains, 400 checks), in CPU time of this process: the clock also counts what other
+// processes take of a busy machine.
 const BUILD_BUDGET_MS = 2000;
 test('startup: the real jobs and tickets payloads over 400 jobs, 25 chained queued tickets and 400 checks are built within the budget, alone, side by side and warm', { timeout: 120_000 }, async () => {
   const fixture = await startupFixture('stream-startup');
@@ -385,8 +386,8 @@ test('startup: the real jobs and tickets payloads over 400 jobs, 25 chained queu
   const [jobsBeside, ticketsBeside] = await Promise.all([timed(jobsBuild), timed(ticketsBuild)]);
   const jobsWarm = await timed(jobsBuild);
   const ticketsWarm = await timed(ticketsBuild);
-  console.log(`jobs payload: cold ${jobsCold.ms.toFixed(0)} ms, beside tickets ${jobsBeside.ms.toFixed(0)} ms, warm ${jobsWarm.ms.toFixed(0)} ms`);
-  console.log(`tickets payload: cold ${ticketsCold.ms.toFixed(0)} ms, beside jobs ${ticketsBeside.ms.toFixed(0)} ms, warm ${ticketsWarm.ms.toFixed(0)} ms`);
+  console.log(`jobs payload, CPU time: cold ${jobsCold.cpuMs.toFixed(0)} ms, beside tickets ${jobsBeside.cpuMs.toFixed(0)} ms, warm ${jobsWarm.cpuMs.toFixed(0)} ms`);
+  console.log(`tickets payload, CPU time: cold ${ticketsCold.cpuMs.toFixed(0)} ms, beside jobs ${ticketsBeside.cpuMs.toFixed(0)} ms, warm ${ticketsWarm.cpuMs.toFixed(0)} ms`);
   // Every job, in order, with its exact tool calls; the queued tickets in their places.
   assert.equal(jobsCold.value.jobs.length, 400);
   assert.deepEqual(jobsCold.value.jobs.slice(0, 3).map((row) => row.ticket), ['J-1', 'J-10', 'J-100']);
@@ -399,6 +400,6 @@ test('startup: the real jobs and tickets payloads over 400 jobs, 25 chained queu
   assert.equal(ticketsCold.value.queue!.running, 3);
   assert.deepEqual(ticketsWarm.value, ticketsCold.value);
   for (const [name, measured] of Object.entries({ jobsCold, ticketsCold, jobsBeside, ticketsBeside, jobsWarm, ticketsWarm })) {
-    assert.ok(measured.ms < BUILD_BUDGET_MS, `${name} took ${measured.ms.toFixed(0)} ms`);
+    assert.ok(measured.cpuMs < BUILD_BUDGET_MS, `${name} took ${measured.cpuMs.toFixed(0)} ms of CPU time (${measured.ms.toFixed(0)} ms by the clock)`);
   }
 });

@@ -81,6 +81,7 @@ import { stagedApply, stopLostJoinProof } from './e2e-baseline.js';
 import { carryProvedChecks, continuedFrom, FLOOR_UNMET, floorRetryTarget, pinOf, readFloor, requiredChecks, retriedOf } from './workflow-command-adapters.js'; import { guardedEvidence } from './workflow-builtin-guards.js';
 import { journalPublishes, reconcileAtGate, roundJoin, stepHandler, usageKeysOf } from './workflow-dispatch-adapters.js';
 import { endsHere, nodeOf } from './workflow-dispatch-ends.js';
+import { settlementHandoff } from './workflow-dispute-settlement.js';
 import { visualOutcome } from './workflow-visual.js';
 import { decisionRequestFor } from './workflow-decisions.js';
 import { dismissedToCommit, lastReviewTriageDue, triageHold, triageStep, type VerifiedReview } from './workflow-last-review-triage.js';
@@ -224,7 +225,9 @@ export class WorkflowSteps {
     const unreconciled = await reconcileAtGate(this.#ports, job, checkpoint, this.#ports.locks.inFlight?.(job));
     checkpoint = (await store.load())!;
     const continuations = checkpoint.continuations ?? {};
-    if (unreconciled.length > 0 || pendingRequests(checkpoint.decision_requests).length > 0 || Object.values(checkpoint.decision_requests ?? {}).some((entry) => entry.consumed !== null && !entry.continued && continuations[`decision:${entry.consumed}`]?.route !== 'classic')) {
+    // A dispute's settlement whose own handoff this round is (settlementHandoff) goes past the barrier.
+    const own = boundary === 'review' ? settlementHandoff(job, checkpoint, snapshot.payload) : undefined;
+    if (unreconciled.some((key) => key !== own) || pendingRequests(checkpoint.decision_requests).length > 0 || Object.values(checkpoint.decision_requests ?? {}).some((entry) => entry.consumed !== null && !entry.continued && `decision:${entry.consumed}` !== own && continuations[`decision:${entry.consumed}`]?.route !== 'classic')) {
       // A stock command's continuation still unreconciled, a decision held for the user, or one answered
       // and not yet carried out (its publication pending): nothing routes, nothing new starts. A check, or the MR text, that
       // ended meanwhile keeps its bound result as its child's; the join decides once it is carried out.

@@ -349,7 +349,7 @@ function printableLogin(login: string): string {
 // an empty 404 and a ticket's lists are empty); issues: the issue read of New ticket, none without
 // (POST api/tickets/<ws>/<ticket>/import answers an empty 404); worklog: the daily worklog, none
 // without (the api/worklog routes answer an empty 404); workflowEditor: the Workflow page's editor
-// (src/dashboard-workflow-editor.ts) on the local listener, none without (its routes answer an
+// (src/dashboard-workflow-editor.ts), which both listeners serve, none without (its routes answer an
 // empty 404, and api/workflows reads configDir() with can_edit_overlay false); preview: the managed
 // previews, none without (a job's detail has no preview).
 export async function startDashboard(
@@ -512,9 +512,9 @@ export async function startDashboard(
     };
     const what = targetOf(path);
     if (what.kind === 'workflow-overlay') {
-      // The workflow editor: on the local listener only, configured, without a query; anything else
-      // is an empty 404 whatever the method.
-      if (remote || workflowEditor === undefined || (req.url ?? '').includes('?')) {
+      // The workflow editor, on both listeners when configured, without a query; anything else is an
+      // empty 404 whatever the method.
+      if (workflowEditor === undefined || (req.url ?? '').includes('?')) {
         empty(res, 404);
         return;
       }
@@ -652,6 +652,11 @@ export async function startDashboard(
     }
     if (what.kind === 'both' && req.method === 'POST') {
       posts.handlePost(req, res, posts.setupPost(what)!, remote).catch(failed);
+      return;
+    }
+    // A path longer than the workflow editor's two routes (answered above) is no route at all.
+    if (path[0] === 'api' && path[1] === 'workspaces' && path[3] === 'workflow-overlay') {
+      empty(res, 404);
       return;
     }
     // A job action the dashboard no longer has is no route at all.

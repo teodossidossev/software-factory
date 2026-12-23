@@ -538,16 +538,21 @@ refused), and the factory's test command passed in a sandbox without network on 
     token.
   - The Workflow page's editor writes one settings file, a registered workspace's overlay
     (`workflows/<workspace>.yaml` in the settings folder). Its routes
-    (`api/workspaces/<workspace>/workflow-overlay` and its `/validate` check) answer only on the
-    local listener, with the token or the dashboard's cookie, and Save and the check go through the
-    checks of the dashboard's other actions (the exact Origin, JSON, the body's bound, strict
-    fields). The remote listener refuses them with an empty 404 and keeps only the read-only
-    Workflow page. Save writes only under the file's lock, after it compares the SHA-256 of the
-    file's bytes with the version the page read (a file created, changed or removed since is
-    refused), and replaces the file whole (a temporary file of mode 0600, renamed over it) in a
-    `workflows` folder it creates with mode 0700. The folder and the file are reached without
-    following a link; a link, a file that is not regular or one with more than one link is refused.
-    No refusal, diagnostic or log line holds the file's text, a path or an exception's details.
+    (`api/workspaces/<workspace>/workflow-overlay` and its `/validate` check) answer with the token
+    or the dashboard's cookie, and Save and the check go through the checks of the dashboard's
+    other actions (the exact Origin, no factory update running, JSON, the body's bound, strict
+    fields). Save writes only under the file's lock, after it compares the SHA-256 of the file's
+    bytes with the version the page read (a file created, changed or removed since is refused), and
+    replaces the file whole (a temporary file of mode 0600, renamed over it) in a `workflows` folder
+    it creates with mode 0700. The folder and the file are reached without following a link; a link,
+    a file that is not regular or one with more than one link is refused. No refusal, diagnostic or
+    log line holds the file's text, a path or an exception's details.
+  - The logins in `SF_DASHBOARD_REMOTE_LOGINS` may edit that file from another device too, and the
+    file can name a command that the factory runs on its machine: each of those logins, with the
+    token or the remote cookie, can choose such a command. Save asks for no second confirmation
+    there. The remote listener checks the Tailscale login first and, for Save and the check, the
+    exact remote Origin, then the token or its own cookie (the local one opens nothing there); the
+    other checks above hold the same. List only logins you trust with that.
 - **What is published is checked.**
   - The guard refuses a push or an MR text that holds a secret, in every workspace.
   - In a workspace with `"guard": true`, it also refuses the names on your private list and the

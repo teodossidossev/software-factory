@@ -611,12 +611,14 @@ export async function interruptedChecks(jobs: JobStore, job: Job, checkpoint: Wo
 // record settles nothing, so the check runs (once per preparation, as any unsettled check), not
 // fresh: a pass on the same tree and command may still be taken over, recorded for the new pin.
 // context.rerun (interruptedChecks): checks run again, fresh, whatever their record says, beside
-// context.retried (both a pickup's interrupted tests and a pending e2e Retry run).
+// context.retried (both a pickup's interrupted tests and a pending e2e Retry run). context.recovered:
+// the job's branch is recovered on the workflow engine (recoversOnWorkflow): its unsettled tests run
+// fresh, since a pass from before the failed merge check proves nothing for the recovered iteration.
 export async function continueCommandChecks(
   tests: Pick<TestStep, 'start' | 'settled'>, e2e: Pick<E2eStep, 'start' | 'settled'>,
   job: Job, workspace: Workspace,
   settings: Pick<Workspace, 'testCommand' | 'e2eCommand' | 'e2ePorts'>,
-  context: Omit<TestsContext, 'fresh'> & { retried?: 'tests' | 'e2e'; rerun?: readonly Check[]; admit?: (job: Job, handler: 'tests' | 'e2e') => Promise<boolean>; stale?: (job: Job, check: Check) => Promise<boolean> },
+  context: Omit<TestsContext, 'fresh'> & { retried?: 'tests' | 'e2e'; rerun?: readonly Check[]; admit?: (job: Job, handler: 'tests' | 'e2e') => Promise<boolean>; stale?: (job: Job, check: Check) => Promise<boolean>; recovered?: boolean },
 ): Promise<void> {
   const { testCommand: command, e2eCommand, e2ePorts = [] } = settings;
   const { attempts, passed, retried, onWorktree } = context;
@@ -628,7 +630,7 @@ export async function continueCommandChecks(
     : passed(current, at));
   if (command !== undefined && (forced('tests') || !(await settled(tests, job, 'tests')))) {
     if (await admitted(job, 'tests')) {
-      tests.start(job, workspace, command, { attempts, passed: afterTests, ...(forced('tests') ? { fresh: true } : {}), ...(onWorktree === true ? { onWorktree: true } : {}) });
+      tests.start(job, workspace, command, { attempts, passed: afterTests, ...(forced('tests') || context.recovered === true ? { fresh: true } : {}), ...(onWorktree === true ? { onWorktree: true } : {}) });
     }
     return;
   }

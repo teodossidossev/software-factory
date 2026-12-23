@@ -47,6 +47,7 @@ import { recoveryFix } from './auto-land-recovery.js';
 import { ownHold, releaseStaleHold } from './auto-land-holds.js';
 import { claimStart } from './auto-land-start.js';
 import { landingEligibility, landingEvidence } from './auto-land-eligibility.js';
+import { claimFields, confirmedMerge, cutOffSteps, RECOVER_TRIGGERS, RECOVERED_REVISION, waitsForPin } from './workflow-landing-recovery.js';
 
 export const AUTO_LAND_DIR = 'auto-land'; // the records' folder in the state directory
 export const LANDING_STATUSES = ['pending', 'retry_wait', 'recovering', 'archiving', 'planner_wait', 'updating', 'finished'] as const; // a record's steps, in order
@@ -244,7 +245,7 @@ export interface AutoLandPorts {
 }
 
 // What became of the merge, for the record's next step; a candidate: the job, its workspace, the time it is sorted by and its attempted commit.
-type Landed = { kind: 'archive' } | { kind: 'retry'; observed: MergeCheckObservation } | { kind: 'recover'; observed: MergeCheckObservation } | { kind: 'release'; code: string; reason: string };
+type Landed = { kind: 'archive' } | { kind: 'wait'; reason: string } | { kind: 'retry'; observed: MergeCheckObservation } | { kind: 'recover'; observed: MergeCheckObservation } | { kind: 'release'; code: string; reason: string };
 interface Candidate { job: Job; workspace: Workspace; readyAt: string; sha: string }
 
 // sf serve's automatic landing: its serialized passes (pass), the eligible jobs (candidates) and their evidence (evidence), each record's steps.
@@ -310,7 +311,7 @@ export class AutoLand {
     for (const candidate of await this.candidates()) {
       const claimed = await this.#claim(candidate);
       if (claimed !== undefined) {
-        await this.#advance(claimed.id, claimed.record);
+        await this.#land(claimed.id, claimed.record);
         return;
       }
     }
@@ -409,13 +410,14 @@ export class AutoLand {
         || (await mergedOnTarget(jobs.eventsPath(job.workspace, job.ticket))) || (await this.#waitingCanary(current))) {
         return undefined;
       }
-      if ((await landingOwner(stateDir, job.workspace, job.ticket)) !== undefined) {
+      const listed = await listLandings(stateDir);
+      if (ticketLandingOwner(listed, job.workspace, job.ticket) !== undefined) {
         return undefined;
       }
       const record: LandingRecord = {
         key, status: 'pending', ready_at: new Date(Date.parse(candidate.readyAt)).toISOString(), retries: 0, check_deadline: null, update_deadline: null,
-        update_started_at: null, request_id: null, merge_commit: null, archive_dir: null, mr: current.mr === null ? null : identity(current.mr),
-        updater: null, steps: {}, result: null,
+        update_started_at: null, request_id: null, merge_commit: null, archive_dir: null,
+        updater: null, ...claimFields(current, listed.records), result: null,
       };
       return (await claimLanding(stateDir, id, record)) ? { id, record } : undefined;
     });
@@ -429,8 +431,8 @@ export class AutoLand {
   async #advance(id: string, start: LandingRecord): Promise<void> {
     let record = start;
     switch (record.status) {
-      case 'pending':
-        await this.#land(id, record);
+      case 'pending': // cut off (a pass takes its own claim and retry on at once): said on the record first
+        await this.#land(id, await this.#write(id, { ...record, steps: cutOffSteps(record.steps) }));
         return;
       case 'retry_wait':
         if (this.#retryDue(record)) {
@@ -494,17 +496,17 @@ export class AutoLand {
   }
 
   // The landing of a pending record: the push and the merge request, the remote branch, the check
-  // and the merge; then the archive, a retry, the recovery or the release.
+  // and the merge; then the archive, a retry, the recovery or the release; still pending for the next pass while a runner holds off its pin (waitsForPin).
   async #land(id: string, start: LandingRecord): Promise<void> {
     let record = start;
-    const outcome = await this.#landing(id, record).catch((error: unknown): Landed => ({
-      kind: 'release', code: error instanceof FactoryError ? error.code : 'landing_failed', reason: error instanceof Error ? error.message : String(error),
-    }));
+    const outcome = await this.#landing(id, record).catch(async (error: unknown): Promise<Landed> => {
+      const reason = error instanceof Error ? error.message : String(error);
+      return waitsForPin(await this.#keyJob(start), start.steps, error) ? { kind: 'wait', reason } : { kind: 'release', code: error instanceof FactoryError ? error.code : 'landing_failed', reason };
+    });
     record = (await readLanding(this.#ports.stateDir, id)) ?? record;
     switch (outcome.kind) {
-      case 'archive':
-        await this.#archive(id, await this.#write(id, { ...record, status: 'archiving' }));
-        return;
+      case 'wait': return this.#logOnce(`pin ${id}`, outcome.reason);
+      case 'archive': return this.#archive(id, await this.#write(id, { ...record, status: 'archiving' }));
       case 'retry':
         record = await this.#write(id, { ...record, status: 'retry_wait', check_deadline: this.#iso(CHECK_RETRY_CAP_MS) });
         await this.#event(record, id, 'retry', `The merge check ${outcome.observed.outcome === 'timed_out' ? 'timed out' : 'failed'}; it runs once more on a calm machine, at the latest at ${record.check_deadline}.`);
@@ -521,6 +523,10 @@ export class AutoLand {
     const { stateDir, locks } = this.#ports;
     const { workspace: workspaceName, ticket, sha } = record.key;
     let job = await this.#keyJob(record);
+    // A recovered revision's is taken up under the operation lock before anything else, however far it came (workflow-landing-recovery.ts, takeUpLanding).
+    const recovered = record.steps[RECOVERED_REVISION] === 1;
+    const host = job !== undefined && recovered ? await this.#request(id, record, job) : undefined;
+    if (host !== undefined) job = await this.#keyJob(record);
     if (job === undefined || (job.state !== 'ready_for_human_review' && job.state !== 'pushed')) {
       // A job archived before an interruption goes on to its archive's replay; anything else is released.
       const current = await this.#ports.jobs.read(workspaceName, ticket).catch(() => undefined);
@@ -529,26 +535,14 @@ export class AutoLand {
       }
       return { kind: 'release', code: 'job_changed', reason: `The job is ${current.state}, iteration ${current.iteration}; the landing began on iteration ${record.key.iteration}.` };
     }
-    // Merged before an interruption (the record still pending): marked once (logMerged writes no second mark), then archived.
-    if (job.state === 'pushed' && job.mr?.state === 'merged') {
-      return (await this.#ports.markLanded(job, id, job.mr.merge_commit ?? null)) === undefined ? { kind: 'release', code: 'job_changed', reason: 'The job changed before its landing could be marked.' } : { kind: 'archive' };
-    }
-    if ((await this.#ports.resolve(workspaceName)).autoLand !== true) {
-      return { kind: 'release', code: 'auto_land_off', reason: 'auto_land is off for the workspace.' };
-    }
+    // Merged already (before an interruption, or on the host): marked once (logMerged writes no second mark), then archived; a recovered revision's once confirmed.
+    if (job.state === 'pushed' && (job.mr?.state === 'merged' || host?.state === 'merged')) return recovered ? this.#recoveredMerge(id, record, job) : this.#mark(job, id, job.mr?.merge_commit ?? null);
+    if ((await this.#ports.resolve(workspaceName)).autoLand !== true) return { kind: 'release', code: 'auto_land_off', reason: 'auto_land is off for the workspace.' };
     if (job.state === 'ready_for_human_review' || job.mr === null) {
-      const opened = await this.#ports.createMergeRequest(workspaceName, ticket, { id, job, attempt: openAttempt(), approval: { run: record.key.created_at, oid: sha } }); // approved by the standing delegation (decided by rule)
-      if (opened.error !== undefined) {
-        return { kind: 'release', code: opened.error.code, reason: opened.error.message };
-      }
+      await this.#request(id, record, job);
       job = await this.#keyJob(record);
-      if (job?.state !== 'pushed' || job.mr === null) {
-        return { kind: 'release', code: 'mr_missing', reason: 'The job has no open merge request after the push.' };
-      }
     }
-    if (job.mr === null || job.mr.state !== 'open') {
-      return { kind: 'release', code: 'mr_missing', reason: 'The job has no open merge request.' };
-    }
+    if (job?.state !== 'pushed' || job.mr?.state !== 'open') return { kind: 'release', code: 'mr_missing', reason: 'The job has no open merge request.' };
     await this.#write(id, { ...record, mr: identity(job.mr) });
     const workspace = await this.#ports.resolve(workspaceName);
     const branch = pushedBranch(job);
@@ -561,12 +555,11 @@ export class AutoLand {
     }
     let observed: MergeCheckObservation | undefined;
     try {
-      const merged = await this.#ports.mergeMergeRequest(workspaceName, ticket, { id, sha, onOutcome: (seen) => {
-        observed = seen;
-      } });
-      const marked = await this.#ports.markLanded((await this.#keyJob(record)) ?? job, id, merged.mr.merge_commit ?? null);
+      const merged = await this.#ports.mergeMergeRequest(workspaceName, ticket, { id, sha, onOutcome: (seen) => void (observed = seen) });
+      if (recovered) return await this.#recoveredMerge(id, record, job); // the merge's answer names no base; not confirmed: looked up once more below, then thrown
+      const marked = await this.#mark((await this.#keyJob(record)) ?? job, id, merged.mr.merge_commit ?? null);
       await this.#write(id, { ...((await readLanding(stateDir, id)) ?? record), merge_commit: merged.mr.merge_commit ?? null });
-      return marked === undefined ? { kind: 'release', code: 'job_changed', reason: 'The job changed before its landing could be marked.' } : { kind: 'archive' };
+      return marked;
     } catch (error) {
       const seen = observed as MergeCheckObservation | undefined;
       if (seen?.outcome === 'aborted' || (error instanceof FactoryError && error.code === 'runner_stopping')) {
@@ -578,17 +571,35 @@ export class AutoLand {
       if (seen !== undefined && (seen.outcome === 'failed' || seen.outcome === 'timed_out')) {
         return record.retries === 0 ? { kind: 'retry', observed: seen } : { kind: 'recover', observed: seen };
       }
-      // A forge error on the merge (or before it): a landing only when the base contains the commit.
-      if (await (this.#ports.baseContains ?? ((at: Workspace, base: string, commit: string) => this.#baseContains(at, base, commit)))(workspace, job.base, sha)) {
-        const marked = await this.#ports.markLanded((await this.#keyJob(record)) ?? job, id, null);
-        return marked === undefined ? { kind: 'release', code: 'job_changed', reason: 'The job changed before its landing could be marked.' } : { kind: 'archive' };
-      }
+      // A forge error on the merge (or before it): a landing only when the base contains the commit, and a recovered revision's exact request is merged too.
+      if (recovered) return this.#recoveredMerge(id, record, job, error);
+      if (await this.#baseContains(workspace, job.base, sha)) return this.#mark((await this.#keyJob(record)) ?? job, id, null);
       throw error;
     }
   }
 
-  // `git fetch --no-tags origin <base>` under the Git lock, then whether origin/<base> contains sha.
+  // The push and the merge request, approved by the standing delegation (decided by rule); a failure throws, which releases the landing.
+  async #request(id: string, { key }: LandingRecord, job: Job): Promise<JobMr | undefined> {
+    const { error, mr } = await this.#ports.createMergeRequest(key.workspace, key.ticket, { id, job, attempt: openAttempt(), approval: { run: key.created_at, oid: key.sha } });
+    if (error !== undefined) throw new FactoryError(error.code, error.message);
+    return mr;
+  }
+
+  // A recovered revision's merge, confirmed on the host and on the base now (confirmedMerge), then marked; failure: what its own merge failed with.
+  async #recoveredMerge(id: string, record: LandingRecord, job: Job, failure?: unknown): Promise<Landed> {
+    const { workspace, sha } = record.key;
+    const mr = await confirmedMerge(job, sha, await this.#request(id, record, job), async () => this.#baseContains(await this.#ports.resolve(workspace), job.base, sha), failure);
+    await this.#write(id, { ...record, mr: identity(mr), merge_commit: mr.merge_commit ?? null });
+    return this.#mark({ ...job, mr }, id, mr.merge_commit ?? null);
+  }
+
+  // The landing marked, then to be archived; released when the job changed meanwhile.
+  #mark = async (job: Job, id: string, commit: string | null): Promise<Landed> =>
+    ((await this.#ports.markLanded(job, id, commit)) === undefined ? { kind: 'release', code: 'job_changed', reason: 'The job changed before its landing could be marked.' } : { kind: 'archive' });
+
+  // `git fetch --no-tags origin <base>` under the Git lock, then whether origin/<base> contains sha (the port's own answer, when given).
   async #baseContains(workspace: Workspace, base: string, sha: string): Promise<boolean> {
+    if (this.#ports.baseContains !== undefined) return this.#ports.baseContains(workspace, base, sha);
     return this.#ports.locks.gitLocked(workspace.name, async () => {
       const fetched = await runGit(workspace.workCheckout, ['fetch', '--no-tags', 'origin', base], 1024 * 1024, 60_000);
       return fetched.code === 0 && (await runGit(workspace.workCheckout, ['merge-base', '--is-ancestor', sha, `refs/remotes/origin/${base}`])).code === 0;
@@ -600,7 +611,9 @@ export class AutoLand {
   async #recover(id: string, start: LandingRecord, observed: MergeCheckObservation): Promise<void> {
     const fix = recoveryFix(observed);
     await writeFileAtomic(`${landingPath(this.#ports.stateDir, id)}.fix`, Buffer.from(fix)); // kept for a dispatch after a restart
-    const record = await this.#write(id, { ...start, status: 'recovering' });
+    // The retry's outcome on the record lets the runner keep a workflow run on its engine (workflow-landing-recovery.ts); a conflict sets none.
+    const trigger = observed.outcome === 'failed' || observed.outcome === 'timed_out' ? { [RECOVER_TRIGGERS[observed.outcome]]: 1 } : {};
+    const record = await this.#write(id, { ...start, status: 'recovering', steps: { ...start.steps, ...trigger } });
     await this.#event(record, id, 'recovery', observed.outcome === 'conflict' ? 'The merge check conflicted; the base is merged into the branch.' : `The merge check ${observed.outcome === 'timed_out' ? 'timed out' : 'failed'} again; a Fix is sent.`);
     await this.#dispatch(id, record, fix);
   }
@@ -615,7 +628,7 @@ export class AutoLand {
   }
 
   // A recovering record found by a later pass (sf serve restarted before the dispatch's answer): done when the job left pushed with this
-  // landing's record (dispatched); else dispatched again with the Fix kept beside the record (the runner takes up a cut-off attempt once).
+  // landing's record (dispatched); else dispatched again with the Fix kept beside the record (the runner takes up a cut-off attempt once, or refuses one begun on the workflow engine).
   async #recoverAgain(id: string, record: LandingRecord): Promise<void> {
     const job = await this.#ports.jobs.read(record.key.workspace, record.key.ticket).catch(() => undefined);
     if (job?.landing_recovery?.landing_id === id && job.state !== 'pushed') { // dispatched: the job left pushed; still pushed, it is taken up again
@@ -770,10 +783,12 @@ export class AutoLand {
   }
 
   // Every path that finishes a landing ends here: its own hold released if still its own (idempotent), then the record finished, so a stop in
-  // between replays the release (and a finished record's hold left over goes at the next pass: releaseStaleHold).
+  // between replays the release (and a finished record's hold left over goes at the next pass: releaseStaleHold). The steps the job's runner
+  // wrote on the record meanwhile (its recovery's marker) stay on it.
   async #finish(id: string, record: LandingRecord): Promise<void> {
     await this.#ports.releaseIfOwn(ownHold(record, id));
-    await this.#write(id, { ...record, status: 'finished' });
+    const written = await readLanding(this.#ports.stateDir, id);
+    await this.#write(id, { ...record, steps: { ...written?.steps, ...record.steps }, status: 'finished' });
   }
 }
 
@@ -782,4 +797,4 @@ function archivedName(record: LandingRecord): string | undefined {
   return record.archive_dir === null ? undefined : record.archive_dir.split('/').at(-1);
 }
 
-const identity = (mr: JobMr): LandingMr => ({ host: mr.host, number: mr.number, url: mr.url });
+export const identity = (mr: JobMr): LandingMr => ({ host: mr.host, number: mr.number, url: mr.url });

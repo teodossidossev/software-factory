@@ -114,6 +114,8 @@ async function killedAndPickedUp(env: Env, jobs: JobStore, served: Awaited<Retur
   const restarted = await serve(env);
   try {
     await settled(jobs, done);
+    // The runner writes the last rows after the state that ends the wait above.
+    await eventually('its runner to end', async () => (await stat(lockPath(jobs.dir('app', 'K-1'))).catch(() => undefined)) === undefined);
   } finally {
     await stop(restarted);
   }

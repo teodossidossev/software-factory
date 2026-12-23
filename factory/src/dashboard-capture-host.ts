@@ -296,7 +296,7 @@ export async function captureDashboard(options: CaptureOptions): Promise<Capture
     const shown = await installMount(paths, hidden);
     const withInstall = merged(hidden, shown.inside);
     const staged = await startChild(bwrap, [...captureSandboxArgs({ worktree, scratch, hidden: withInstall, cwd: factory, shown: shown.shown, links: shown.links }),
-      '--', node, realpathSync(fileURLToPath(import.meta.url)), '--stage', factory, scratch, modules, tsc], captureEnvironment(join(scratch, 'stage')), { input: '', timeoutMs: Math.min(COMPILE_TIMEOUT_MS, left()), signal: options.signal, collect: true }).ended;
+      '--', node, realpathSync(fileURLToPath(new URL('./dashboard-capture-host.js', import.meta.url))), '--stage', factory, scratch, modules, tsc], captureEnvironment(join(scratch, 'stage')), { input: '', timeoutMs: Math.min(COMPILE_TIMEOUT_MS, left()), signal: options.signal, collect: true }).ended;
     if (staged.aborted) {
       throw new CaptureAborted();
     }

@@ -8,8 +8,9 @@
 // merges (src/merge-check.ts) in a temporary detached worktree at the target's commit
 // (<worktreeRoot>/<workspace>/.tests-merge-<ticket>-<random>), removed however the run ends and
 // before its end applies. A conflict or any other failure to build the merge runs on the worktree,
-// as does the quality floor's Retry (TestsContext.onWorktree). On the workflow engine the frozen
-// workflow's own limit, lane and merged choice come before these settings (workflow-command-settings.ts).
+// as does the quality floor's Retry (TestsContext.onWorktree). Where jobs land by themselves the run
+// waits for the landing before it and reads the target again (landing-turn.ts). A frozen workflow's own
+// limit, lane and merged choice come before these settings (workflow-command-settings.ts).
 // A run whose tree (the commit_tree, or the merge's) an earlier run of the job passed on with exactly
 // the same command runs nothing: its record and its tests_reused event say which run it took over.
 // The run's unified result carries its command's proof: the tree the command saw (on the worktree
@@ -26,9 +27,9 @@ import { gitFailure } from '../mr.js';
 import type { Workspace } from '../registry.js';
 import { pathDenials } from '../sandbox-denials.js';
 import { durationText, failureText, inlineCommand, type MergedInto, reusableRun, type ReusedRun, runTestCommand, TEST_FIX_ROUNDS, testsFixContent, TESTS_FAILED, type TestsMergeOutcome, type TestsRecord, type TestsResult, TESTS_UNAVAILABLE } from '../test-command.js';
-import { type TestLane, takeTestLane } from '../test-lane.js';
 import { OutputTail } from '../result-evidence.js';
 import { attachCommandResult, type CommandRun, recordCommandRun, worktreeProofTree } from './test-result-hooks.js';
+import { awaitLandings, GIT_LOCK_WAIT_MS, gitLockWithin, landingBefore, landsNext, RunLane, TargetNotSaved, targetNow, worktreeLocks } from './landing-turn.js';
 import { reusedSource } from './workflow-command-adapters.js';
 import { commandGuardFor, type GuardedCommand, launchRefusal } from './workflow-command-launch.js';
 import { type TestLaunchSettings, testLaunchSettings } from './workflow-command-settings.js';
@@ -61,6 +62,7 @@ export interface TestStepPorts {
   runner: RunnerPort;
   settings: SettingsPort;
   stop: StopPort;
+  gitLockWaitMs?: number; // How long the lane waits for the Git lock (default: GIT_LOCK_WAIT_MS).
   // note: the Fix's decision row (the run's result file).
   fix: (current: Job, content: string, options: FixOptions, note?: DecisionNote) => Promise<unknown>;
 }
@@ -94,6 +96,31 @@ type RunPlace =
   | { kind: 'run'; cwd: string; merge?: { options: CheckWorktreeOptions; path: string; into: MergedInto } };
 
 const messageOf = (error: unknown): string => (error instanceof Error ? error.message : String(error));
+
+// One run as it goes (#steps), read by its end (#run). job: with the target the run is on. lands: it
+// waits for the landings before it and reads the target itself (landing-turn.ts's landsNext).
+interface Run {
+  job: Job;
+  readonly workspace: Workspace;
+  readonly command: string;
+  readonly id: string;
+  readonly running: RunningReview;
+  readonly context: TestsContext;
+  readonly shadow: CommandRun;
+  readonly guard: GuardedCommand | undefined;
+  readonly refused: boolean;
+  readonly launch: TestLaunchSettings;
+  readonly lands: boolean;
+  place?: RunPlace | undefined;
+  // The tree the run sees, when known (#tree).
+  tree?: string | undefined;
+  readonly lane: RunLane;
+  waited?: true; // Its tests_waiting event is written (one, for its first wait).
+  // The run got as far as the command (its record is runTestCommand's) or took over an earlier pass.
+  reached?: true;
+  // Set just before runTestCommand is entered: past it, a failure is never a prelaunch refusal.
+  launched?: true;
+}
 
 // The result of a run that could not happen (unavailable): no exit, no output, the reason.
 function unavailableResult(command: string, run: string, reason: string): TestsResult {
@@ -151,10 +178,12 @@ export class TestStep {
   // The job store, held apart so every state change of the step is written as
   // this.#store.transition, the call form factory/test/transitions.test.ts finds.
   readonly #store: JobStorePort;
+  readonly #gitWaitMs: number;
 
   constructor(ports: TestStepPorts) {
     this.#ports = ports;
     this.#store = ports.store;
+    this.#gitWaitMs = ports.gitLockWaitMs ?? GIT_LOCK_WAIT_MS;
   }
 
   // Whether the test step of the job's iteration is done: its record passed, or the user accepted
@@ -180,15 +209,11 @@ export class TestStep {
     this.#run(job, workspace, command, running, context).catch((error: unknown) => console.error(error));
   }
 
-  // The run itself: where it runs (#place: the merge with the target, or the job's worktree; always
-  // the worktree for context.onWorktree), its
-  // tree (#tree) and an earlier pass of the job on it with the same command to take over (then
-  // nothing below runs), the sandbox built from the job's path denials for that folder (session
-  // job, as the Implementer's),
-  // the test lane when it is on, the tests_started event at its grant, the command, the merge's
-  // worktree removed, then its end under the lock, whatever fails.
+  // The run itself: its steps up to the command's end (#steps), the merge's worktree removed, its end
+  // under the lock, whatever fails, which lets the lane go once the record and its event are written (the
+  // next job finds a pass on record); an aborted run lets it go at once when no command of it runs (RunLane).
   async #run(job: Job, workspace: Workspace, command: string, running: RunningReview, context: TestsContext): Promise<void> {
-    const { locks, settings } = this.#ports;
+    const { locks } = this.#ports;
     const { signal } = running.controller;
     const run = now();
     let result: TestsResult;
@@ -198,70 +223,41 @@ export class TestStep {
     let queued: Promise<void> | undefined;
     // Where the command runs and its output, for the run's shadow result (#tested).
     const shadow: CommandRun = { cwd: job.worktree ?? '' };
-    // (guard is read once end settles, after it is set below.)
-    signal.addEventListener('abort', () => (queued = locks.locked(async () => this.#tested(job, running, run, await end, context, shadow, guard))), { once: true });
-    let place: RunPlace | undefined;
-    // The tree the run sees, when known (#tree).
-    let tree: string | undefined;
-    // Whether the run got as far as the command (its record is runTestCommand's) or took over an
-    // earlier pass.
-    let reached = false;
+    // (lane and guard are read once end settles, after they are set below.)
+    signal.addEventListener('abort', () => (queued = locks.locked(async () => {
+      const value = await end;
+      return this.#tested(job, running, run, value, context, shadow, lane, guard);
+    })), { once: true });
     // A workflow claim's guarded launch (src/execution/workflow-command-launch.ts), selected by the
     // frozen claim (a Move's test stays classic); its prelaunch refusal comes before any reuse, lane or spawn.
     const guard = context.classic === true ? undefined : await commandGuardFor(this.#workflowPorts(), job, 'tests');
     const refused = guard !== undefined && launchRefusal(guard.launch) !== undefined;
     // The run's limit, lane and merged-tree choice, selected once for the guard's step (never throws).
     const launch = await testLaunchSettings(this.#workflowPorts(), job, guard);
-    // Set just before runTestCommand is entered: past it, a failure is never a prelaunch refusal.
-    let launched = false;
+    // Without a usable flock the run goes on without the lane (tests_lane_skipped).
+    const lane = new RunLane(job, {
+      stateDir: this.#ports.settings.config.stateDir, signal, onWait: (holder) => this.#waits(steps, holder),
+      onSkip: (reason) => this.#store.jobs.appendEvent(job.workspace, job.ticket, { ts: now(), iteration: job.iteration, type: 'tests_lane_skipped', run, reason }),
+    });
+    const steps: Run = {
+      job, workspace, command, id: run, running, context, shadow, guard, refused, launch, lane,
+      lands: !refused && context.onWorktree !== true && context.classic !== true && (await landsNext(this.#ports, job, launch)),
+    };
     try {
-      // A refused launch builds no merge either: it runs nothing. Nor does a run held on the worktree.
-      place = refused || context.onWorktree === true ? { kind: 'run', cwd: job.worktree! } : await this.#place(job, workspace, run, signal, launch.merged);
-      if (place.kind === 'aborted') {
-        result = { aborted: true };
-      } else if (place.kind === 'left') {
-        // A worktree of the merge that may still be there: no command runs, the job stops.
-        result = unavailableResult(command, run, `${place.reason}; the test command did not run`);
-      } else if (refused) {
-        shadow.cwd = place.cwd;
-        result = await guard!.run({ command, cwd: place.cwd, hidden: [], timeoutMs: 0, signal });
-      } else {
-        shadow.cwd = place.cwd;
-        tree = await this.#tree(job, place, signal);
-        // On the merge the proof's tree is the merge's, known before its worktree goes.
-        if (place.merge !== undefined && tree !== undefined) {
-          shadow.proof = { tree };
-        }
-        // Only a run whose own tree is known looks for an earlier pass to take over, never a fresh one.
-        const selected: { hit?: { iteration: number; record: TestsRecord } } = {};
-        const reused = tree === undefined || signal.aborted || context.fresh === true ? undefined : await reusableRun((n) => this.#store.jobs.readTests(job.workspace, job.ticket, n), job.iteration, tree, command, (iteration, record) => (selected.hit = { iteration, record }));
-        if (signal.aborted) {
-          result = { aborted: true };
-        } else if (reused !== undefined) {
-          // No sandbox, no lane, no run: a pass as the earlier run's, said so, its proof's tree
-          // captured at the lookup on the worktree, its source the original pass when proved.
-          const proofTree = place.merge !== undefined ? tree : await worktreeProofTree(locks, job, tree);
-          const source = selected.hit === undefined ? undefined : await reusedSource(this.#store.jobs, job, 'tests', selected.hit, proofTree, command);
-          shadow.proof = { ...(proofTree !== undefined ? { tree: proofTree } : {}), ...(source !== undefined ? { source } : {}) };
-          result = reusedResult(command, reused);
-          reached = true;
-        } else {
-          const denials = await pathDenials({ session: 'job', workspace: job.workspace, checkout: workspace.workCheckout, worktree: place.cwd, stateDir: settings.config.stateDir, worktreeRoot: settings.config.worktreeRoot });
-          // On the worktree the proof's tree is captured in the lane, before the command's clock.
-          const capture = place.merge === undefined ? () => worktreeProofTree(locks, job, tree) : undefined;
-          result = await this.#inLane(job, launch, command, run, denials.sandbox.denyRead, place.cwd, signal, shadow, capture, guard, () => (launched = true));
-          reached = true;
-        }
-      }
+      result = await this.#steps(steps);
     } catch (error) {
       // The path denials could not be built (or an event written, tests_merge included): no run
       // without them. A guarded run that was not launched yet stops at its sanitized prelaunch refusal
       // (sandbox_unavailable, held as every guarded refusal), never with the failure's diagnostics; one
       // launched already is never turned into a refusal (proof that nothing started).
-      result = guard !== undefined && !launched
-        ? await guard.refuse({ command, cwd: place?.kind === 'run' ? place.cwd : job.worktree!, hidden: [], timeoutMs: 0, signal })
+      result = error instanceof TargetNotSaved ? unavailableResult(command, run, error.message) : guard !== undefined && steps.launched !== true
+        ? await guard.refuse({ command, cwd: steps.place?.kind === 'run' ? steps.place.cwd : job.worktree!, hidden: [], timeoutMs: 0, signal })
         : unavailableResult(command, run, `the sandbox could not be built: ${error instanceof FactoryError ? error.message : (error as Error).message}`.slice(0, 300));
     }
+    // The command has ended. Nothing of an aborted run is applied, now or during the removal: its lane does not wait for it.
+    lane.busy = false;
+    await lane.letGoAborted();
+    const { place, tree, reached } = steps;
     // The merge's worktree goes however the run ended, before its end applies (stop() and Abort
     // wait for it); the record of a run whose command ran there says where it ran (one whose sandbox
     // could not be built does not: its stop is not about the new worktree's dependencies). A
@@ -276,7 +272,7 @@ export class TestStep {
         const { reused, stop_code: guardedStop, ...record } = result.record;
         const ran = `${record.outcome}${reused !== undefined ? ' without a run' : ''}${record.reason !== undefined ? `: ${record.reason}` : ''}`;
         result = { aborted: false, record: { ...record, outcome: 'unavailable', reason: `${left}; the run (${ran}) is not applied` } };
-      } else if (reached && !result.aborted) {
+      } else if (reached === true && !result.aborted) {
         result = { aborted: false, record: { ...result.record, merged_into: place.merge.into } };
       }
     }
@@ -287,7 +283,101 @@ export class TestStep {
       result = { aborted: false, record: { ...result.record, tree } };
     }
     ended(result);
-    await (queued ?? locks.locked(() => this.#tested(job, running, run, result, context, shadow, guard)));
+    try {
+      await (queued ?? locks.locked(() => this.#tested(job, running, run, result, context, shadow, lane, guard)));
+    } finally {
+      // An end that wrote no event.
+      await lane.letGo();
+    }
+  }
+
+  // The steps of a run up to its command's end: where it runs (#place: the merge with the target, or
+  // the job's worktree; always the worktree for a refused launch, which runs nothing, and for
+  // context.onWorktree), its tree (#tree) and an earlier pass of the job on it with the same command to
+  // take over (then nothing below runs), the sandbox built from the job's path denials for that folder
+  // (session job, as the Implementer's), the test lane when it is on, then the command (#inLane).
+  // A run that lands next (r.lands) first waits for the landings before it and reads the target again,
+  // and asks both again once it has the lane: when another job is about to land or the target moved, it
+  // lets the lane go, removes the merge's worktree and begins again.
+  async #steps(r: Run): Promise<TestsResult> {
+    const { settings } = this.#ports;
+    const { workspace, command, context, shadow, guard, launch, running: { controller: { signal } } } = r;
+    const { workspace: name, ticket, iteration } = r.job;
+    for (;;) {
+      if (r.lands) {
+        if (await awaitLandings(this.#store.jobs, r.job, signal, (first) => this.#waits(r, `${first}, which lands first`))) {
+          r.job = await targetNow(this.#ports, r.job, workspace.workCheckout, r.running);
+        }
+        if (signal.aborted) {
+          return { aborted: true };
+        }
+      }
+      const place = (r.place = r.refused || context.onWorktree === true ? { kind: 'run', cwd: r.job.worktree! } : await this.#place(r.job, workspace, r.id, signal, launch));
+      if (place.kind === 'aborted') {
+        return { aborted: true };
+      }
+      if (place.kind === 'left') {
+        // A worktree of the merge that may still be there: no command runs, the job stops.
+        return unavailableResult(command, r.id, `${place.reason}; the test command did not run`);
+      }
+      shadow.cwd = place.cwd;
+      if (r.refused) {
+        return guard!.run({ command, cwd: place.cwd, hidden: [], timeoutMs: 0, signal });
+      }
+      const tree = (r.tree = await this.#tree(r.job, place, signal));
+      // On the merge the proof's tree is the merge's, known before its worktree goes.
+      shadow.proof = place.merge !== undefined && tree !== undefined ? { tree } : undefined;
+      // Only a run whose own tree is known looks for an earlier pass to take over, never a fresh one.
+      const selected: { hit?: { iteration: number; record: TestsRecord } } = {};
+      const reused = tree === undefined || signal.aborted || context.fresh === true ? undefined : await reusableRun((n) => this.#store.jobs.readTests(name, ticket, n), iteration, tree, command, (at, record) => (selected.hit = { iteration: at, record }));
+      if (signal.aborted) {
+        return { aborted: true };
+      }
+      if (reused !== undefined) {
+        // No sandbox, no lane, no run: a pass as the earlier run's, said so, its proof's tree
+        // captured at the lookup on the worktree, its source the original pass when proved.
+        const proofTree = place.merge !== undefined ? tree : await this.#proofTree(r);
+        if (signal.aborted) {
+          return { aborted: true };
+        }
+        const source = selected.hit === undefined ? undefined : await reusedSource(this.#store.jobs, r.job, 'tests', selected.hit, proofTree, command);
+        shadow.proof = { ...(proofTree !== undefined ? { tree: proofTree } : {}), ...(source !== undefined ? { source } : {}) };
+        r.reached = true;
+        return reusedResult(command, reused);
+      }
+      const denials = await pathDenials({ session: 'job', workspace: name, checkout: workspace.workCheckout, worktree: place.cwd, stateDir: settings.config.stateDir, worktreeRoot: settings.config.worktreeRoot });
+      if (launch.lane && !(await r.lane.take())) {
+        return { aborted: true };
+      }
+      if (r.lands) {
+        const next = (await landingBefore(this.#store.jobs, r.job)) === undefined ? await targetNow(this.#ports, r.job, workspace.workCheckout, r.running) : undefined;
+        if (signal.aborted) {
+          return { aborted: true };
+        }
+        if (next !== r.job) {
+          r.job = next ?? r.job;
+          await r.lane.giveUp();
+          r.tree = undefined;
+          const left = place.merge === undefined ? undefined : await removeCheckWorktree(place.merge.options, place.merge.path);
+          r.place = undefined;
+          if (left === undefined) {
+            continue;
+          }
+          return unavailableResult(command, r.id, `${left}; the test command did not run`);
+        }
+      }
+      const result = await this.#inLane(r, place, denials.sandbox.denyRead);
+      r.reached = true;
+      return result;
+    }
+  }
+
+  // The run's tests_waiting event, once, for its first wait: holder is who it waits for.
+  async #waits(r: Run, holder: string): Promise<void> {
+    if (r.waited !== true) {
+      r.waited = true;
+      await this.#store.jobs.appendEvent(r.job.workspace, r.job.ticket, { ts: now(), iteration: r.job.iteration, type: 'tests_waiting', run: r.id, holder });
+    }
   }
 
   // The ports of the workflow's side the guarded launch and its holds read.
@@ -296,7 +386,7 @@ export class TestStep {
     return { store, locks, settings };
   }
 
-  // Where the run goes. On the merge when wanted says so (the workflow's own literal, or false for a
+  // Where the run goes. On the merge when launch.merged says so (the workflow's own literal, or false for a
   // quality floor's Retry replayed after its runner ended, workflow-command-settings.ts; undefined: when
   // the workspace has test_merged, as the registry holds it now; one that cannot be read counts as
   // without), the job builds on no other ticket, its target
@@ -307,14 +397,14 @@ export class TestStep {
   // removed (left, with why, when that removal fails or cannot be verified). An abort during it:
   // aborted, no event, its worktree removed. Otherwise: the job's worktree. Removes its worktree
   // before it throws (only a failed tests_merge append throws; a failed removal joins its message).
-  async #place(job: Job, workspace: Workspace, run: string, signal: AbortSignal, wanted: boolean | undefined): Promise<RunPlace> {
+  async #place(job: Job, workspace: Workspace, run: string, signal: AbortSignal, launch: TestLaunchSettings): Promise<RunPlace> {
     const { settings, locks } = this.#ports;
     const { workspace: name, ticket, iteration, base_commit: base, target_commit: target } = job;
     const onWorktree: RunPlace = { kind: 'run', cwd: job.worktree! };
     if (base === null || target === null || target === base || job.builds_on !== null) {
       return onWorktree;
     }
-    if ((wanted ?? (await settings.resolve(name).catch(() => undefined))?.testMerged) !== true) {
+    if ((launch.merged ??(await settings.resolve(name).catch(() => undefined))?.testMerged) !== true) {
       return onWorktree;
     }
     const tree = (await this.#store.jobs.readMeta(name, ticket, iteration).catch((error: unknown) => (console.error(error), undefined)))?.commit_tree;
@@ -323,7 +413,8 @@ export class TestStep {
     }
     const ref = `origin/${targetBranch(job)}`;
     const options: CheckWorktreeOptions = {
-      checkout: workspace.workCheckout, worktreeRoot: settings.config.worktreeRoot, workspace: name, ticket, signal, gitLocked: (work) => locks.gitLocked(name, work), prefix: TESTS_MERGE_PREFIX,
+      checkout: workspace.workCheckout, worktreeRoot: settings.config.worktreeRoot, workspace: name, ticket, signal, prefix: TESTS_MERGE_PREFIX,
+      ...worktreeLocks(locks, name, signal, launch.lane ? this.#gitWaitMs : undefined),
     };
     let path: string | undefined;
     // Why the merge's worktree may still be there, or undefined once it is known to be gone.
@@ -380,69 +471,33 @@ export class TestStep {
     return meta?.base_commit !== undefined && meta.base_commit === job.base_commit ? meta.commit_tree : undefined;
   }
 
-  // The command in the machine-wide test lane (src/test-lane.ts) when launch.lane is on: a wait
-  // says so (tests_waiting), an abort during it ends the run as aborted, and a lane that cannot be
-  // taken lets the run go on without it (tests_lane_skipped); a failed tests_waiting append rejects.
-  // From the grant on (at once without the lane): the tests_started event, then the command in cwd
-  // (the merge's worktree or the job's), whose record and limit (launch.timeoutMs) start at the grant,
-  // its output also kept in shadow.output, and the lane let go however the run ends. capture (a run
-  // on the worktree): the proof's tree, taken once the lane is held, before the grant's clock.
-  // guard: a workflow claim's guarded launch, which runs the command (runTestCommand's guard).
-  // launched: called just before runTestCommand is entered. Once the command ran, its result stands: a
-  // lane that cannot be released then is logged, never thrown (the run is not a prelaunch failure).
-  async #inLane(job: Job, launch: TestLaunchSettings, command: string, run: string, hidden: readonly string[], cwd: string, signal: AbortSignal, shadow: CommandRun, capture?: () => Promise<string | undefined>, guard?: GuardedCommand, launched?: () => void): Promise<TestsResult> {
-    const { config } = this.#ports.settings;
-    const { workspace: name, ticket, iteration } = job;
-    let lane: TestLane | undefined;
-    if (launch.lane) {
-      let waitFailed = false;
-      try {
-        lane = await takeTestLane({
-          kind: 'tests', stateDir: config.stateDir, holder: `${name}/${ticket} tests of iteration ${iteration}`, signal,
-          onWait: async (holder) => {
-            try {
-              await this.#store.jobs.appendEvent(name, ticket, { ts: now(), iteration, type: 'tests_waiting', run, holder });
-            } catch (error) {
-              waitFailed = true;
-              throw error;
-            }
-          },
-        });
-        if (lane === undefined) {
-          return { aborted: true };
-        }
-      } catch (error) {
-        if (signal.aborted) {
-          return { aborted: true };
-        }
-        if (waitFailed) {
-          throw error;
-        }
-        // The lane is a speed measure: without a usable flock the run goes on as before it.
-        await this.#store.jobs.appendEvent(name, ticket, { ts: now(), iteration, type: 'tests_lane_skipped', run, reason: error instanceof Error ? error.message : String(error) });
+  // The proof's tree of a run on the job's worktree, a command's or a reuse's (worktreeProofTree). A run
+  // of the lane waits for the Git lock a limited time and until an abort, others as long as it takes.
+  #proofTree({ job, tree, launch, running }: Run): Promise<string | undefined> {
+    const { locks } = this.#ports;
+    return worktreeProofTree(launch.lane ? gitLockWithin(locks, { waitMs: this.#gitWaitMs, signal: running.controller.signal }) : locks, job, tree);
+  }
+
+  // The command, in the lane when it is held. On the worktree the proof's tree is captured first,
+  // before the clock. Then the tests_started event and the command in place's folder, guarded by a
+  // workflow claim's launch; its record and limit (launch.timeoutMs) start here, and its output is also
+  // kept in shadow.output.
+  async #inLane(r: Run, place: Extract<RunPlace, { kind: 'run' }>, hidden: readonly string[]): Promise<TestsResult> {
+    const { job, command, shadow, guard, launch, running: { controller: { signal } } } = r;
+    if (place.merge === undefined) {
+      const tree = await this.#proofTree(r);
+      shadow.proof = tree === undefined ? {} : { tree };
+      if (signal.aborted) {
+        return { aborted: true };
       }
     }
-    let ran: TestsResult | undefined;
-    try {
-      if (capture !== undefined) {
-        const tree = await capture();
-        shadow.proof = tree === undefined ? {} : { tree };
-      }
-      const granted = Date.now();
-      await this.#store.jobs.appendEvent(name, ticket, { ts: new Date(granted).toISOString(), iteration, type: 'tests_started', run, command });
-      const output = new OutputTail();
-      shadow.output = output;
-      launched?.();
-      ran = await runTestCommand({ command, cwd, hidden, timeoutMs: launch.timeoutMs, since: granted, signal, onOutput: (chunk) => output.push(chunk), ...(guard !== undefined ? { guard } : {}) });
-      return ran;
-    } finally {
-      await lane?.release().catch((error: unknown) => {
-        if (ran === undefined) {
-          throw error;
-        }
-        console.error(`${name}/${ticket}: the test lane could not be released after the run of iteration ${iteration}; its result stands: ${messageOf(error)}`);
-      });
-    }
+    const granted = Date.now();
+    await this.#store.jobs.appendEvent(job.workspace, job.ticket, { ts: new Date(granted).toISOString(), iteration: job.iteration, type: 'tests_started', run: r.id, command });
+    const output = new OutputTail();
+    shadow.output = output;
+    r.launched = true;
+    r.lane.busy = true;
+    return runTestCommand({ command, cwd: place.cwd, hidden, timeoutMs: launch.timeoutMs, since: granted, signal, onOutput: (chunk) => output.push(chunk), ...(guard !== undefined ? { guard } : {}) });
   }
 
   // The end of a test run. A cancelled one (abort, stop(); its result is aborted only then) leaves no
@@ -456,7 +511,8 @@ export class TestStep {
   // A guarded run's typed stop (record.stop_code) is published through its hold (guardedHold): no
   // gate, no Fix, no failure counted; a guarded run cancelled after a protected path changed stops
   // its attempt as sandbox_integrity_changed.
-  async #tested(job: Job, running: RunningReview, run: string, result: TestsResult, context: TestsContext, shadow: CommandRun, guard?: GuardedCommand): Promise<void> {
+  // The lane goes right after the event: what follows does not hold it.
+  async #tested(job: Job, running: RunningReview, run: string, result: TestsResult, context: TestsContext, shadow: CommandRun, lane: RunLane, guard?: GuardedCommand): Promise<void> {
     const { sessions, settings, fix } = this.#ports;
     const { workspace: name, ticket, iteration } = job;
     const key = `${name}/${ticket}`;
@@ -471,6 +527,7 @@ export class TestStep {
     if (sessions.reviews.get(key) !== running || running.controller.signal.aborted || result.aborted) {
       return;
     }
+    lane.busy = true;
     sessions.reviews.delete(key);
     const current = await this.#store.jobs.read(name, ticket);
     if (current === undefined || current.created_at !== job.created_at || current.state !== 'preparing_mr' || current.iteration !== iteration) {
@@ -489,6 +546,7 @@ export class TestStep {
       await this.#store.jobs.appendEvent(name, ticket, record.outcome === 'passed' && reused !== undefined && tree !== undefined
         ? { ts: now(), iteration, type: 'tests_reused', run, command: record.command, tree, reused }
         : testsEvent(iteration, run, record));
+      await lane.letGo();
       if (record.stop_code !== undefined) {
         // A refusal that proves no request (stale to the checkpoint) still stops the job, at its native stop: the step never hangs.
         const held = (await guardedHold(this.#workflowPorts(), back, record.stop_code, guard?.refusal, record.reason)) ?? { code: record.stop_code, message: guardedStopMessage(record.stop_code, record.reason) };

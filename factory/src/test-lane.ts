@@ -6,12 +6,13 @@
 //   line `<holder> (pid <pid>) since <ISO time>` a waiter is told;
 // - the mark, <state dir>/test-lane-merge-check.lock: each waiting merge check holds it shared,
 //   without a holder line, from before its first attempt on the lane until it holds the lane (or
-//   its wait ends any other way).
+//   its wait ends any other way); a merge holds it so too, from before its check until it has ended or
+//   is cancelled (holdMergeCheckMark).
 // A tests taker probes the mark (one exclusive non-blocking attempt, let go at once) before each
 // attempt on the lane, and does not try the lane while the mark is held: while a merge check
-// waits, no test step takes the lane. flock(2) has no order among waiters, so merge checks have
-// none among themselves, and test steps have none. A failure is a test_lane_failed error that
-// names the file by its place in the state directory, never by its host path; log lines start with
+// waits, or a merge is not done, no test step takes the lane. flock(2) has no order among waiters,
+// so merge checks have none among themselves, and test steps have none. A failure is a
+// test_lane_failed error that names the file by its place in the state directory, never by its host path; log lines start with
 // `test lane:`.
 // This module knows processes and two files; it knows nothing about jobs.
 import { join } from 'node:path';
@@ -162,6 +163,25 @@ async function takeAsMergeCheck(taking: Taking): Promise<TestLane | undefined> {
   } finally {
     await marked?.release();
   }
+}
+
+// Holds the mark shared, without the lane, until its release: no tests taker gets the lane meanwhile,
+// while merge checks still do. A merge holds it from before its check until it has ended, so no test
+// step starts between the two. Undefined when the signal ends the wait (a tests taker's probe holds the
+// mark for a moment) or was aborted at the call; rejects with test_lane_failed as takeTestLane does.
+export async function holdMergeCheckMark(options: Pick<TestLaneOptions, 'stateDir' | 'signal' | 'env' | 'pollMs'>): Promise<TestLane | undefined> {
+  const { stateDir, signal, env = process.env, pollMs = TEST_LANE_POLL_MS } = options;
+  const mark = join(stateDir, TEST_LANE_MERGE_CHECK_FILE);
+  while (!signal.aborted) {
+    const attempt = await attemptLock(mark, { mode: 'shared', env, signal, label: LABEL });
+    if (attempt.kind === 'locked') {
+      return heldLock(mark, attempt, { label: LABEL, line: false });
+    }
+    if (attempt.kind === 'held') {
+      await pause(pollMs, signal);
+    }
+  }
+  return undefined;
 }
 
 // The lane this helper holds, its holder line written. A holder line that cannot be made (now throws

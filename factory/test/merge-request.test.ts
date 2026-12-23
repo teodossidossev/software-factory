@@ -1397,6 +1397,15 @@ async function mrTextWorld(name: string, admit?: MrTextStepPorts['admit']): Prom
   return { env, jobs, step: new MrTextStep(ports), live, sent, job, draft };
 }
 
+test('the MR text turn names the target of the job it is launched with, read again by the test step after the turn was fixed; the turn\'s own only for a job without one', async () => {
+  const { step, live, sent, job } = await mrTextWorld('mr-text-target');
+  const [older, newer] = ['a'.repeat(40), 'c'.repeat(40)];
+  const turn = { targetRef: 'origin/main', targetCommit: older, attempt: 1, previousError: undefined };
+  await step.launch({ ...job, target_commit: newer }, live.workspace, turn);
+  await step.launch({ ...job, target_commit: null }, live.workspace, turn);
+  assert.deepEqual(sent.map((prompt) => [prompt.includes(older.slice(0, 12)), prompt.includes(newer.slice(0, 12))]), [[false, true], [true, false]]);
+});
+
 test('budget fuse: a guard rewrite the workflow budget refuses (its first draft reached the cap) sends no new MR text turn; the draft is settled once and the job keeps the rewrite\'s count', async () => {
   const admitted: Job[] = [];
   const { jobs, step, live, sent, job, draft } = await mrTextWorld('mr-text-budget', async (current) => (admitted.push(current), false));

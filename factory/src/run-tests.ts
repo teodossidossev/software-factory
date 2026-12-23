@@ -1,6 +1,6 @@
 // The test runner behind npm test and npm run test:browser, started by scripts/run-tests.mjs. It
-// runs each test file as its own `node --test <file>` child, at most N at once (half the cores),
-// each at nice 10, which the test processes it starts inherit, so the user's IDE stays responsive
+// runs each test file as its own `node --test <file>` child, the longest files first (LONGEST_FIRST),
+// at most N at once (half the cores), each at nice 10, which the test processes it starts inherit, so the user's IDE stays responsive
 // while the suite runs. It gives way when the machine is busy: while the 1-minute load average is
 // at or above the busy limit (SF_TEST_BUSY_LOAD, 0.75 times the machine's cores by default, under a
 // CPU quota too: the load is the whole machine's), no further file
@@ -18,7 +18,7 @@
 import { spawn } from 'node:child_process';
 import { globSync, readdirSync, readFileSync } from 'node:fs';
 import os from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 export type Mode = 'unit' | 'browser';
@@ -91,6 +91,24 @@ export const MAX_FILE_TIMEOUT_MS = 2 ** 31 - 1;
 // and those processes are killed.
 export const CLOSE_GRACE_MS = 5_000;
 
+// The test files a run starts first, longest first, by name without folder and extension: started
+// last, they would run on alone while the other lanes are idle. To renew it, take the longest times
+// of a whole npm test: the runner prints each file's time on the line that names the file.
+export const LONGEST_FIRST: readonly string[] = [
+  'runner',
+  'workflow-journal-kill',
+  'workflow-principles',
+  'workflow-dispute-settlement',
+  'workflow-landing-recovery',
+  'workflow-cutover',
+  'workflow-decision-flow',
+  'tests-flow',
+  'workflow-start',
+  'workflow-step-model',
+  'workflow-journal-decisions',
+  'workflow-command-settings',
+];
+
 // How often a lane that gives way to the machine's load reads it again; it also does as soon as
 // another file of the run ends.
 export const BUSY_POLL_MS = 5_000;
@@ -162,6 +180,16 @@ export function testArgs(mode: Mode, extra: readonly string[], file: string): st
 // The mode's test files, relative to root and sorted, expanded without a shell.
 export function testFiles(mode: Mode, root: string = PACKAGE_ROOT): string[] {
   return globSync(MODES[mode].files, { cwd: root }).map((file) => file.split('\\').join('/')).sort();
+}
+
+// files in the order a run starts them: those of LONGEST_FIRST in its order, then the others in the
+// order given. A sort of the files themselves, so each stays in exactly once.
+function startOrder(files: readonly string[]): string[] {
+  const rank = (file: string): number => {
+    const index = LONGEST_FIRST.indexOf(basename(file, '.test.js'));
+    return index === -1 ? LONGEST_FIRST.length : index;
+  };
+  return [...files].sort((a, b) => rank(a) - rank(b));
 }
 
 // The pids below pid (its children, theirs, and so on) as proc shows them now; none without proc.
@@ -442,7 +470,7 @@ export async function main(argv: string[], deps: RunTestsDeps = defaultDeps()): 
   });
 
   const ends = new Map<string, FileEnd>();
-  const queue = [...files];
+  const queue = startOrder(files);
   const pollMs = deps.busyPollMs ?? BUSY_POLL_MS;
   // How many lanes are waiting for the load, when the first of them began, the total time at least
   // one lane waited, and whether any lane ever waited.

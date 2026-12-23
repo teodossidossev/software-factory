@@ -11,7 +11,7 @@ import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promis
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
-import { BUSY_POLL_MS, busyLoad, CLOSE_GRACE_MS, COMPILE_CACHE_DIR, concurrency, DEFAULT_FILE_TIMEOUT_MS, fileTimeout, killTree, main, marked, niceValue, RUN_MARK, testArgs, type ChildLike, type RunTestsDeps } from '../src/run-tests.js';
+import { BUSY_POLL_MS, busyLoad, CLOSE_GRACE_MS, COMPILE_CACHE_DIR, concurrency, DEFAULT_FILE_TIMEOUT_MS, fileTimeout, killTree, LONGEST_FIRST, main, marked, niceValue, RUN_MARK, testArgs, type ChildLike, type RunTestsDeps } from '../src/run-tests.js';
 
 type Spawned = { command: string; args: readonly string[]; cwd: string; detached: boolean; env: Record<string, string | undefined> };
 type FakeChild = EventEmitter & { pid: number | undefined; stdout: EventEmitter; stderr: EventEmitter; file: string };
@@ -273,6 +273,60 @@ test('mode browser runs the browser files without the timeout flag', async () =>
   const { deps, spawned } = fakeDeps({ cores: 8, emit: exitWith(0) });
   assert.equal(await main(['browser'], deps), 0);
   assert.deepEqual(spawned.map(({ args }) => args), [['--test', 'dist/test/browser/x.test.js']]);
+});
+
+// A root of its own with the named test files in folder, for the time of use.
+async function withNamed(folder: string, names: readonly string[], use: (dir: string) => Promise<void>): Promise<void> {
+  const dir = await mkdtemp(join(tmpdir(), 'sf-run-tests-named-'));
+  try {
+    await mkdir(join(dir, folder), { recursive: true });
+    for (const name of names) await writeFile(join(dir, folder, `${name}.test.js`), '');
+    await use(dir);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
+test('the files of LONGEST_FIRST start first, in its order, then the others alphabetically; its names without a file change nothing', () =>
+  // Three files of the list, out of its order here, and names around them that only resemble one.
+  withNamed('dist/test', ['zebra', 'workflow-start', 'runner-memory', 'alpha', 'tests-flow', 'workflow-hooks', 'runner'], async (dir) => {
+    const { deps, spawned, logs } = fakeDeps({ root: dir, env: { SF_TEST_CONCURRENCY: '1' }, emit: exitWith(0) });
+    assert.equal(await main(['unit'], deps), 0);
+    const names = ['runner', 'tests-flow', 'workflow-start', 'alpha', 'runner-memory', 'workflow-hooks', 'zebra'];
+    assert.deepEqual(spawned.map(({ args }) => args.at(-1)), names.map((name) => `dist/test/${name}.test.js`));
+    assert.deepEqual(logs, []);
+  }));
+
+test('every name of LONGEST_FIRST is there once and has its test file in the repository', async () => {
+  assert.equal(new Set(LONGEST_FIRST).size, LONGEST_FIRST.length);
+  // This file is dist/test/run-tests.test.js.
+  const sources = await readdir(new URL('../../test/', import.meta.url));
+  assert.deepEqual(LONGEST_FIRST.filter((name) => !sources.includes(`${name}.test.ts`)), []);
+});
+
+test('the retries, the last line and the exit code keep the alphabetical order, whatever started first', () =>
+  withNamed('dist/test', ['runner', 'alpha', 'beta'], async (dir) => {
+    const [alpha, runner] = ['dist/test/alpha.test.js', 'dist/test/runner.test.js'];
+    const { deps, spawned, written, logs } = fakeDeps({
+      root: dir,
+      env: { SF_TEST_CONCURRENCY: '1' },
+      emit: (child) => exitWith(child.file === runner ? 3 : child.file === alpha ? 7 : 0)(child),
+    });
+    assert.equal(await main(['unit'], deps), 7);
+    assert.deepEqual(spawned.map(({ args }) => args.at(-1)), [runner, alpha, 'dist/test/beta.test.js', alpha, runner]);
+    assert.deepEqual(logs, [`run-tests: 2 of 3 test files failed: ${alpha}, ${runner}`]);
+    // The failing files' reports, after the passing file's.
+    assert.deepEqual(written.slice(1).map((text) => text.split(' ')[1]), [alpha, runner]);
+  }));
+
+test("mode browser starts the package's browser files in the alphabetical order", async () => {
+  const names = (await readdir(new URL('../../test/browser/', import.meta.url))).filter((name) => name.endsWith('.test.ts')).map((name) => name.slice(0, -'.test.ts'.length));
+  assert.ok(names.length > 1);
+  await withNamed('dist/test/browser', names, async (dir) => {
+    const { deps, spawned } = fakeDeps({ root: dir, env: { SF_TEST_CONCURRENCY: '1' }, emit: exitWith(0) });
+    assert.equal(await main(['browser'], deps), 0);
+    assert.deepEqual(spawned.map(({ args }) => args.at(-1)), names.map((name) => `dist/test/browser/${name}.test.js`).sort());
+  });
 });
 
 test('an unknown or missing mode exits 2 and runs nothing', async () => {

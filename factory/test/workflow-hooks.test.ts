@@ -1192,7 +1192,8 @@ test('the real bubblewrap: a hook reads its input and answers; its output over t
   assert.deepEqual(echoed.kind === 'exited' && [echoed.exit_code, echoed.stdout.toString('utf8')], [0, '{"schema_version":1}']);
   assert.deepEqual(await runGuardedHook(launch, script(`head -c ${HOOK_IO_LIMIT + 1} /dev/zero\n`)), { kind: 'overflow', stream: 'stdout' });
   assert.deepEqual(await runGuardedHook(launch, script('head -c 20000 /dev/zero >&2\n')), { kind: 'overflow', stream: 'stderr' });
-  const slow = await runGuardedHook(launch, { ...script('sleep 5\n'), timeoutMs: 300 });
+  // The limit counts from before the sandbox is prepared: 5 s leave a busy machine time to start the hook.
+  const slow = await runGuardedHook(launch, { ...script('sleep 60\n'), timeoutMs: 5000 });
   assert.deepEqual(slow.kind === 'exited' && slow.timed_out, true);
 });
 

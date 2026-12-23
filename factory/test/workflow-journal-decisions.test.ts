@@ -1,6 +1,6 @@
 // Consumed workflow decisions whose real runner (sf run, started by sf serve) is SIGKILLed right after
 // one write of their journaled continuation (test/support/fault.ts's kill mode): a Stop (Core's
-// Abort), a classic-route Accept (its native command, pinned) and a settlement of two disputed
+// Abort), a classic-route Skip (the stock command edge's continuation, its native command the adapter) and a settlement of two disputed
 // entries (one ledger write, one settle event per entry, cut at each). The workspace's overlay binds
 // the cap and dispute categories, so the real flow stages the decision request at its stop; the answer
 // goes through sf decision resolve. sf serve's restart carries each on from its saved resolution, with
@@ -145,13 +145,17 @@ const OFFERED = {
 };
 
 for (const [index, writer] of ['record:job_write', 'effect:job_write', 'record:skip', 'record:launch'].entries()) {
-  test(`a classic-route Skip decision whose real runner is SIGKILLed right after ${writer}: sf serve's restart runs its native command once, pinned, through MR preparation; a second pickup adds nothing`, TIMEOUT, async () => {
+  test(`a classic-route Skip decision whose real runner is SIGKILLed right after ${writer}: sf serve's restart takes the stock command edge once, never pinned, through MR preparation; a second pickup adds nothing`, TIMEOUT, async () => {
     const { env, jobs, mark, request, served } = await heldForDecision(`dec-skip-${index}`, writer, 0, OFFERED.turns, OFFERED.reviews, { SF_SIMPLIFY: 'on' });
-    const key = await resolvedAndPickedUp(env, jobs, served, mark, request, ['skip', 'none', 'Not now.'], (job) => job.state === 'ready_for_human_review');
+    const decision = await resolvedAndPickedUp(env, jobs, served, mark, request, ['skip', 'none', 'Not now.'], (job) => job.state === 'ready_for_human_review');
     const events = await eventsOf(jobs);
     assert.equal(moves(events, 'needs_human', 'preparing_mr'), 1);
+    // The answer's stock command, from the attempt its request holds: the one continuation beside the answer's own, carried out.
+    const checkpoint = await checkpointOf(jobs);
+    const key = `command:accept:${checkpoint.decision_requests![request]!.request.origin.attempt}`;
+    assert.deepEqual(Object.entries(checkpoint.continuations!).map(([each, record]) => [each, record.action, typeof record.continued_at]), [[decision, 'skip', 'string'], [key, 'skip', 'string']]);
     assert.deepEqual(events.filter((event) => event.type === 'simplify_chosen').map((event) => [event.choice, event.continuation]), [['skip', key]]);
-    assert.equal((await jobs.read('app', 'K-1'))!.workflow_superseded, 'command');
+    assert.deepEqual([(await jobs.read('app', 'K-1'))!.workflow_superseded, checkpoint.superseded], [undefined, undefined]);
   });
 }
 

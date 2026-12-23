@@ -399,9 +399,9 @@ test('a Guard Fix\'s owed turn sent by the restart\'s runner before sf serve fin
   assert.equal(moves(events, 'working', 'needs_human'), 0);
 });
 
-// A user's decision (Skip at the simplification's offer) whose native command's Guard Fix published
-// working, its turn never queued: the decision's journal owes the turn as a stock command's does.
-test('a Skip decision whose Guard Fix\'s runner is SIGKILLed before the turn is queued: the turn sent once, keyed with the decision, its request and journal finalized, ready; a second pickup adds nothing', TIMEOUT, async () => {
+// A user's decision (Skip at the simplification's offer) whose command's Guard Fix published
+// working, its turn never queued: the stock command the answer issued owes the turn.
+test('a Skip decision whose Guard Fix\'s runner is SIGKILLed before the turn is queued: the turn sent once, keyed with the stock command the answer issued, its request and both journals finalized, ready; a second pickup adds nothing', TIMEOUT, async () => {
   const suggestion = { path: 'guard.txt', what: 'The second guard.', why: 'The first one covers it.', saves_lines: 3, ledger_ids: [] };
   const { env, jobs, repo, mark, served } = await stoppedAt('kill-decision-guard', 'state:needs_human>working', { test_command: 'echo all tests passed', guard: true }, [
     { write: { 'README.md': 'hello world\n' }, text: 'iteration 1' }, { write: { 'README.md': 'hello reader\n', 'guard.txt': 'guard\nguard again\n', 'z.txt': 'zebra\n' }, text: '| R1 | fixed | Checked now. |' },
@@ -414,9 +414,13 @@ test('a Skip decision whose Guard Fix\'s runner is SIGKILLed before the turn is 
   });
   const [request] = Object.keys((await checkpointOf(jobs)).decision_requests!);
   await killedAndPickedUp(env, jobs, served, mark, ['decision', 'resolve', 'app', 'K-1', request!, 'none', 'skip', 'none', 'Not now.'], (job) => job.state === 'ready_for_human_review');
-  const key = await finalized(jobs, 'skip');
-  assert.match(key, /^decision:/);
-  assert.equal((await checkpointOf(jobs)).decision_requests![request!]!.continued, true);
+  assert.match(await finalized(jobs, 'skip'), /^decision:/);
+  const checkpoint = await checkpointOf(jobs);
+  const entry = checkpoint.decision_requests![request!]!;
+  const key = `command:accept:${entry.request.origin.attempt}`;
+  assert.deepEqual([entry.continued, typeof checkpoint.continuations![key]?.continued_at, checkpoint.continuations![key]!.intent!.effects.filter((effect) => !effect.done)], [true, 'string', []]);
+  // The Guard Fix's own pin, never the command's.
+  assert.deepEqual([(await jobs.read('app', 'K-1'))!.workflow_superseded, checkpoint.superseded], ['delivery', 'delivery']);
   const events = await eventsOf(jobs);
   assert.deepEqual(events.filter((event) => typeof event.prompt === 'string' && event.iteration === 3).map((event) => event.launch), [key]);
   assert.equal(moves(events, 'needs_human', 'working'), 1);

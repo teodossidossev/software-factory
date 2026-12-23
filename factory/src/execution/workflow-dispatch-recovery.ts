@@ -61,7 +61,7 @@ import {
   verifiedUnavailable, floorRetry, floorRetryAsked,
 } from './workflow-dispatch-adapters.js';
 import {
-  type ArbiterGrant, arbiterRoute, classicRouteEnded, type DecisionAnswer, decisionRequestFor, type Resolved, resolveDecision, restoreDecisionHold, resumeDecisions,
+  answerRoute, type ArbiterGrant, classicRouteEnded, type DecisionAnswer, decisionRequestFor, type Resolved, resolveDecision, restoredReplay, restoreDecisionHold, resumeDecisions, withoutRefused,
 } from './workflow-decisions.js';
 import { finalizeJournals, sayBindingOf } from './continuation-effects.js';
 import { hookStopOf } from '../workflow-hook-checkpoint.js';
@@ -234,9 +234,9 @@ export class WorkflowRecovery implements WorkflowSide {
       this.#replayed = true;
       return replay(job, key, request);
     };
-    await pickUpContinuations(this.#ports, open, checkpoint, replaying && carriedReplay(checkpoint, replaying), checkpoint.superseded !== undefined || open.workflow_superseded !== undefined);
+    await pickUpContinuations(this.#ports, open, withoutRefused(open, checkpoint), replaying && carriedReplay(checkpoint, restoredReplay(this.#ports, this.#continuations(), replaying)), checkpoint.superseded !== undefined || open.workflow_superseded !== undefined);
     await replayAtStop(this.#ports, this.#continuations(), open, { store: stopped.store, checkpoint }, this.#adapters.admit);
-    await resumeDecisions(this.#ports, this.#continuations(), open, (await stopped.store.load()) ?? stopped.checkpoint, ...[this.#adapters.replayClassic, replaying && arbiterRoute((job, request, kind) => this.command(job, request, kind), replaying)]
+    await resumeDecisions(this.#ports, this.#continuations(), open, (await stopped.store.load()) ?? stopped.checkpoint, ...[this.#adapters.replayClassic, ...(replaying === undefined ? [] : [undefined, this.#adapters.replayClassic].map((native) => answerRoute((job, request, kind) => this.command(job, request, kind), replaying, native)))]
       .map((route) => guardedReplay(this.#ports, route, this.#adapters.replayClassic)));
     // A run pinned for its Guard Fix whose journal still owes the Fix's turn: sent now, keyed with it.
     await resumeGuardFix(this.#ports, this.#runnerJob(), this.#adapters.resend);
@@ -611,13 +611,13 @@ export class WorkflowRecovery implements WorkflowSide {
     return decisionContinuations(this.#adapters, (current, workflow, id, decision) => this.publish(current, workflow, id, decision), this.#recovering, () => (this.#replayed = true));
   }
 
-  // RunnerWork.finalize's step (src/execution/continuation-effects.ts's finalizeJournals), under the lock; invalid data finalizes nothing.
+  // RunnerWork.finalize's step (src/execution/continuation-effects.ts's finalizeJournals), under the lock; invalid data finalizes nothing, nor is an answer the native budget stop refused (withoutRefused).
   async finalize(): Promise<void> {
     const { workspace, ticket } = this.#runnerJob();
     const job = await this.#ports.store.jobs.read(workspace, ticket);
     const recovery = job === undefined || this.#select(job) !== 'workflow' ? undefined : await validateRecovery(this.#ports, job).catch(() => undefined);
     if (job !== undefined && recovery?.checkpoint !== undefined) {
-      await this.#ports.locks.locked(() => finalizeJournals(this.#ports, job, recovery.checkpoint!));
+      await this.#ports.locks.locked(() => finalizeJournals(this.#ports, job, withoutRefused(job, recovery.checkpoint!)));
     }
   }
 

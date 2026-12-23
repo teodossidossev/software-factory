@@ -29,7 +29,10 @@
 // continuation's own checks pass; the answer is recorded, then consumed under its ID, with its
 // continuation kept as decision:<resolution ID> in the same write: stop aborts the job (Core's
 // transition, the worktree kept; the stop route); a classic-route action puts the job back at its
-// saved stop and hands its native command to the dispatch, pinned (the classic route); settle_findings settles every listed entry in one
+// saved stop and hands its command to the dispatch (the classic route), which takes the frozen
+// workflow's own command route whoever answered; the actor decides only what a command it routes by no
+// edge comes to: the user's runs natively, pinned, the arbiter's is refused and left to the user
+// (src/execution/workflow-decision-continue.ts's answerRoute); settle_findings settles every listed entry in one
 // ledger write (with the resolution's ID and time, so a replay finds it applied) and goes on as the
 // user's settle would; rerun_review goes on with the ledger kept. A declared settle's or rerun's
 // decision is staged with the consumption as decision:<resolution ID>, applied and published once.
@@ -489,14 +492,15 @@ export interface DecisionAnswer {
   actor: string;
 }
 
-// What a resolution leaves: the receipt, and for a classic-route continuation its key and the native
-// command the dispatch runs, pinned (the job back at its original stop), before it is marked carried
-// out (WorkflowSide.classicContinued).
+// What a resolution leaves: the receipt, and for a classic-route continuation its key and the
+// command the dispatch carries by its route (the job back at its original stop), before it is marked
+// carried out (WorkflowSide.classicContinued).
 export interface Resolved {
   result: { request_id: string; resolution_id: string; state: Job['state'] };
   // requestId: the sibling request whose answer this is, when not the answered one (carrySiblings);
-  // arbiter: that answer's resolution is the arbiter's (its route the workflow's edge, never pinned).
-  classic?: { key: string; kind: 'accept' | 'simplify' | 'retry'; requestId?: string; arbiter?: boolean };
+  // arbiter: that answer's resolution is the arbiter's: refused, never run natively, where the workflow
+  // routes its command by no edge; native: the native command wrote in its journal before a cut and goes on in it.
+  classic?: { key: string; kind: 'accept' | 'simplify' | 'retry'; requestId?: string; arbiter?: boolean; native?: boolean };
 }
 
 // The stop code a request replaces, by its cause.
@@ -589,8 +593,9 @@ export async function resolveDecision(ports: WorkflowPorts, continuations: Decis
       return { result };
     }
     const carried = await continueWith(ports, continuations, job, store, entry.request, consumed, result);
-    // The user's own repeat runs by the user's route (its native command pinned), whoever's answer was
-    // consumed; the arbiter's route stays the arbiter's own repeat's and the pickup's.
+    // The user's own repeat has the user's policy where the workflow routes the command by no edge (its
+    // native command, pinned), whoever's answer was consumed; the arbiter's refusal there stays the
+    // arbiter's own repeat's and the pickup's.
     if (answer.actor !== 'user' || carried.classic === undefined) {
       return carried;
     }
@@ -655,7 +660,7 @@ export async function recheck(ports: WorkflowPorts, job: Job, digest: string, wo
 
 // The continuation carried out, the classic route's end and the pickup's resumption live in
 // src/execution/workflow-decision-continue.ts.
-export { arbiterRoute, classicRouteEnded, resumeDecisions } from './workflow-decision-continue.js';
+export { answerRoute, arbiterRoute, classicRouteEnded, restoredReplay, resumeDecisions, withoutRefused } from './workflow-decision-continue.js';
 
 // sf serve's pickup of a workflow job at needs_human: a consumed decision left at the stop's own code
 // is held again (restoreDecisionHold, not the owner); invalid recovery data is left to the stop (Send

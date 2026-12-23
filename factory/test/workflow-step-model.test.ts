@@ -263,7 +263,7 @@ test('a rebase conflict\'s turn, taken while the workflow stands on Commit, take
     [undefined, undefined, [['commit', 'rebase']]]);
 });
 
-test('a Guard Fix, which pins the run to the classic engine before it is written, uses the setting', TIMEOUT, async () => {
+test('a Guard Fix, which enters the frozen workflow\'s Fix step, takes that step\'s own model', TIMEOUT, async () => {
   const w = await guardedWorld('step-model-guard');
   await script(w.env, [turn('world'), NAMES_TICKET, NAMES_NONE, MR_TURN]);
   await reviewScript(w.env, [FIX, CLEAN, SIMPLE, LAST]);
@@ -272,8 +272,8 @@ test('a Guard Fix, which pins the run to the classic engine before it is written
     await until('the Guard Fix\'s result', async () => (await turnResults(w)).length >= 3);
   });
   assert.match((await w.jobs.readFix('app', T, { kind: 'iteration', n: 2 }))!, /^## Fix 2: Guard$/m);
-  assert.deepEqual([(await jobOf(w)).workflow_superseded, (await checkpointOf(w)).superseded], ['delivery', 'delivery']);
-  assert.deepEqual([(await turnArgs(w)).slice(0, 3), (await turnResults(w)).slice(0, 3)], [['own-implement', 'own-fix', 'set-implementer'], ['own-implement', 'own-fix', 'set-implementer']]);
+  assert.deepEqual([(await jobOf(w)).workflow_superseded, (await checkpointOf(w)).superseded], [undefined, undefined]);
+  assert.deepEqual([(await turnArgs(w)).slice(0, 3), (await turnResults(w)).slice(0, 3)], [['own-implement', 'own-fix', 'own-fix'], ['own-implement', 'own-fix', 'own-fix']]);
 });
 
 // The run pinned as its command would, with sf serve and the runner gone.

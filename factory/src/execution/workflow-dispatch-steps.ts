@@ -84,6 +84,7 @@ import { endsHere, nodeOf } from './workflow-dispatch-ends.js';
 import { settlementHandoff } from './workflow-dispute-settlement.js';
 import { designFacts, reviewAtCursor, reviewHold } from './workflow-design-proof.js';
 import { visualOutcome } from './workflow-visual.js';
+import { enterGuardFix, guardFixStep, takesGuardFix } from './workflow-guard-fix.js';
 import { decisionRequestFor } from './workflow-decisions.js';
 import { dismissedToCommit, lastReviewTriageDue, triageHold, triageStep, type VerifiedReview } from './workflow-last-review-triage.js';
 import { ownedImplementerSession } from '../agent-scratch.js';
@@ -487,12 +488,24 @@ export class WorkflowSteps {
   }
 
   // Whether the launch of stepId's next attempt, not begun yet (a triage selection's Fix, before its
-  // answer moves the cursor), starts fresh as override will resolve it once that attempt runs, with
-  // nothing written; undefined where override gives none (the launch's own settings decide).
-  async freshAt(job: Job, stepId: string): Promise<boolean | undefined> {
+  // answer moves the cursor; none given: a Guard Fix's before its entry, at the step it enters), starts fresh as override will
+  // resolve it once that attempt runs, with nothing written; undefined where override gives none (the launch's own settings decide).
+  async freshAt(job: Job, stepId?: string): Promise<boolean | undefined> {
     const run = await this.#agentRun(job);
-    const resolved = run === undefined ? undefined : resolveAgent(this.#ports.settings.config, job, run.workflow, run.checkpoint, stepId, run.owned);
+    const at = stepId ?? (run === undefined ? undefined : guardFixStep(run.workflow, run.checkpoint, job));
+    const resolved = run === undefined || at === undefined ? undefined : resolveAgent(this.#ports.settings.config, job, run.workflow, run.checkpoint, at, run.owned);
     return resolved?.unsupported === undefined ? resolved?.fresh : undefined;
+  }
+
+  // Whether the job's Guard Fix goes on its frozen workflow (src/execution/workflow-guard-fix.ts's admission, its refusal thrown).
+  takesGuardFix(job: Job): Promise<boolean> {
+    return takesGuardFix(this.#ports, job, this.#pinPending(job));
+  }
+
+  // The saved Guard Fix's entry into its step (enterGuardFix there), its decision published with the job's change to working; nothing for any other run.
+  async enterGuardFix(job: Job): Promise<void> {
+    const id = await enterGuardFix(this.#ports, job, this.#pinPending(job));
+    if (id !== undefined) this.markDecision(job, id);
   }
 
   // An attempt of the checkpoint bound to the unified result its classic step published for the

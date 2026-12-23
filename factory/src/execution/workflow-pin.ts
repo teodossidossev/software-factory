@@ -68,12 +68,12 @@ const explicitPin = new AsyncLocalStorage<string>();
 // Whether an explicit pin of the job is being written here (Core's pending pin yields to it).
 export const pinningExplicitly = (workspace: string, ticket: string): boolean => explicitPin.getStore() === `${workspace}/${ticket}`;
 
-// The Guard Fix MR preparation's worktree scan selected (MrPart.prepareMr: guarded Clean or its
-// classic fallback, from any entry), on a workflow run: the run pinned to classic (delivery, ADR
-// 0006's delivery exception) before any of the Fix is written or its turn queued, so its turn, its
-// review and the MR preparation after it go the classic way. The pin is pinClassic's on job.json as it
-// is now (the checkpoint's superseded, then the mirror; in a continuation's journal its job_write
-// pin), replayed after a cut without a second record; a pin already recorded for the run, by the
+// The Guard Fix MR preparation's worktree scan selected (MrPart.prepareMr), on a workflow run that does
+// not take it on its frozen workflow (workflow-guard-fix.ts's takesGuardFix): the run of a command no edge
+// takes, a Retry at the guard's own stop, whose handler is about to pin it. It is pinned to classic
+// (delivery) before any of the Fix is written or its turn queued, so its turn, its review and the MR
+// preparation after it go the classic way. The pin is pinClassic's on job.json as it is now (the
+// checkpoint's superseded, then the mirror; in a continuation's journal its job_write pin), replayed after a cut without a second record; a pin already recorded for the run, by the
 // checkpoint or the mirror, is kept; a classic command fallback's pending pin yields to it. A run not
 // pinned yet needs its recovery data read and valid (workflow_recovery_invalid otherwise, nothing
 // written): the Fix is never written over a checkpoint left unpinned. The given job with the pin, for the Guard Fix handler. Only in the runner, under the operation lock.

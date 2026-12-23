@@ -19,22 +19,18 @@
 // (finalizeContinuation), ledger (writeLedger), override (writeGateOverride), simplify
 // (writeSimplify), tests (writeTests, by its kind), fixledger (writeFixLedger), fixbody (writeFix),
 // task (the Task file: killed as its fix_added is about to be appended, the Task written), write
-// (job.json, by its state), supersede (the checkpoint's pin to classic, by its kind), pin (the first
-// write of job.json carrying the pin's mirror, by its kind), launched (a prompt record keyed with a
-// continuation's launch), prompt (a Say's marked prompt record: the cut between prompt and
-// response), event, state and history as above. attempt, join, ledger, fixledger and fixbody match
-// only inside an open journal (the run's own steps, reviews and Fixes write them too). A sequence
-// (SF_TEST_FAULT=<writer>:<match>,<writer>:<match>) kills at each cut once, in that order: a
-// recovery cut again. SF_TEST_FAULT_SKIP=<n>: the first n matching calls of the first cut pass (a
-// later Say's prompt).
-//
-// SF_TEST_FAULT_MODE=handoff: no fault, an order. In sf serve alone, a runner it starts
-// (Runners.ensure) is waited for until the events file SF_TEST_FAULT names holds a prompt keyed with
-// a continuation's launch: the runner sent its turn before sf serve's pickup goes on with the job it
-// read. The marker file gets a line "handoff" each time.
-// SF_TEST_FAULT_MODE=settling: the other order. A runner about to finalize a continuation holds its
-// lock (the marker file gets "settling") until the events file SF_TEST_FAULT names shows
-// serve_restarted, 10 s at most; sf serve goes on with its pickup only once the runner is there.
+// (job.json, by its state), supersede (the checkpoint's pin to classic, by its kind), launched (a
+// prompt record keyed with a continuation's launch), prompt (a Say's marked prompt record: the cut
+// between prompt and response), guard (a Guard Fix's entry into its step, after each part: closed, the
+// first interruption that leaves no attempt active, whoever made it; facts, killed as the entry's decision is about to be
+// staged; staged and applied, that decision; begun, the first attempt after it), session (an
+// Implementer turn's session: prompted, the turn's prompt record, its session not started; logged, the
+// start's record in events.jsonl, which has no type, while a reviewer's has one; saved, the write that
+// gives it to job.json, its scratch's reference not written yet), event, state and history as above. attempt, join, ledger, fixledger and fixbody match only inside an open journal (the
+// run's own steps, reviews and Fixes write them too). A sequence
+// (SF_TEST_FAULT=<writer>:<match>,<writer>:<match>) kills at each cut once, in that order: a recovery
+// cut again. SF_TEST_FAULT_SKIP=<n>: the first n matching calls of the first cut pass (a later Say's
+// prompt).
 //
 // SF_TEST_FAULT_MODE=probe: sf serve's first checkpoint read once it started a runner fails, and every
 // other process (that runner) starts 3 s late.
@@ -93,9 +89,9 @@ function cut(matches: boolean, order?: number): void {
 // The place in the sequence of the cut being installed (undefined: a single cut).
 let installing: number | undefined;
 
-// Patches a method of a prototype: matches decides on its arguments whether the fault fires; before:
-// the kill comes before the call (its previous write done), else after it.
-function patch<T extends object>(proto: T, method: keyof T & string, matches: (args: any[]) => boolean, before = false): void {
+// Patches a method of a prototype: matches decides on its arguments (and, after the call, its result)
+// whether the fault fires; before: the kill comes before the call (its previous write done), else after it.
+function patch<T extends object>(proto: T, method: keyof T & string, matches: (args: any[], result?: any) => boolean, before = false): void {
   const original = proto[method] as unknown as (...args: any[]) => Promise<unknown>;
   const order = installing;
   (proto as Record<string, unknown>)[method] = async function (this: unknown, ...args: any[]) {
@@ -104,7 +100,7 @@ function patch<T extends object>(proto: T, method: keyof T & string, matches: (a
     }
     const result = await original.apply(this, args);
     if (!before) {
-      cut(matches(args), order);
+      cut(matches(args, result), order);
     }
     return result;
   };
@@ -180,12 +176,47 @@ function install(each: string): void {
     case 'supersede':
       patch(store, 'supersede', (args) => args[0] === match);
       break;
-    case 'pin':
-      patch(jobs, 'write', (args) => args[0]?.workflow_superseded === match);
+    case 'guard': {
+      const own = (id: unknown): boolean => String(id).startsWith('guard-fix:');
+      switch (match) {
+        case 'closed':
+          patch(store, 'interruptAttempt', (_args, left) => !Object.values(left.attempts).some((attempt) => (attempt as { disposition: string }).disposition === 'active'));
+          break;
+        case 'facts':
+          patch(store, 'stageDecision', (args) => own(args[0]), true);
+          break;
+        case 'staged':
+          patch(store, 'stageDecision', (args) => own(args[0]));
+          break;
+        case 'applied':
+          patch(store, 'applyDecision', (args) => own(args[0]));
+          break;
+        case 'begun':
+          patch(store, 'beginAttempt', (_args, begun) => own(begun.decisions.last?.id));
+          break;
+      }
       break;
+    }
     case 'launched':
       patch(jobs, 'appendEvent', (args) => typeof args[2]?.prompt === 'string' && typeof args[2]?.launch === 'string');
       break;
+    case 'session': {
+      // The session whose start was logged last, until job.json has it.
+      let begun: string | undefined;
+      patch(jobs, 'appendEvent', ([, , event]) => {
+        if (event.type !== undefined || event.message?.type !== 'system' || event.message.subtype !== 'init') {
+          return match === 'prompted' && event.type === undefined && typeof event.prompt === 'string';
+        }
+        begun = event.message.session_id;
+        return match === 'logged';
+      });
+      patch(jobs, 'write', ([job]) => {
+        const saved = begun !== undefined && job.session_id === begun;
+        begun = saved ? undefined : begun;
+        return saved && match === 'saved';
+      });
+      break;
+    }
     case 'event':
       patch(jobs, 'appendEvent', (args) => args[2]?.type === match);
       break;
@@ -199,41 +230,6 @@ function install(each: string): void {
       patch(TicketHistory.prototype, 'appendLine', (args) => args[2]?.kind === match && args[2]?.continuation !== undefined);
       break;
   }
-}
-
-const handoff = process.env.SF_TEST_FAULT_MODE === 'handoff';
-if (handoff && spec !== undefined && mark !== undefined && process.argv.includes('serve')) {
-  const ensure = Runners.prototype.ensure;
-  Runners.prototype.ensure = async function (this: Runners, ...args: Parameters<Runners['ensure']>) {
-    const started = await ensure.apply(this, args);
-    const sent = (): boolean => existsSync(spec) && readFileSync(spec, 'utf8').split('\n').some((line) => line.includes('"prompt":') && line.includes('"launch":'));
-    for (const deadline = Date.now() + 30_000; started && !sent() && Date.now() < deadline;) {
-      await new Promise((resolve) => setTimeout(resolve, 20));
-    }
-    appendFileSync(mark, started && sent() ? 'handoff\n' : '');
-    return started;
-  };
-}
-
-const settling = process.env.SF_TEST_FAULT_MODE === 'settling';
-if (settling && spec !== undefined && mark !== undefined && process.argv.includes('serve')) {
-  const ensure = Runners.prototype.ensure;
-  Runners.prototype.ensure = async function (this: Runners, ...args: Parameters<Runners['ensure']>) {
-    const started = await ensure.apply(this, args);
-    for (const deadline = Date.now() + 30_000; started && !existsSync(mark) && Date.now() < deadline;) {
-      await new Promise((resolve) => setTimeout(resolve, 20));
-    }
-    return started;
-  };
-} else if (settling && spec !== undefined && mark !== undefined) {
-  const finalizeContinuation = WorkflowCheckpointStore.prototype.finalizeContinuation;
-  WorkflowCheckpointStore.prototype.finalizeContinuation = async function (this: WorkflowCheckpointStore, ...args: Parameters<WorkflowCheckpointStore['finalizeContinuation']>) {
-    appendFileSync(mark, 'settling\n');
-    for (const deadline = Date.now() + 10_000; !readFileSync(spec, 'utf8').includes('serve_restarted') && Date.now() < deadline;) {
-      await new Promise((resolve) => setTimeout(resolve, 20));
-    }
-    return finalizeContinuation.apply(this, args);
-  };
 }
 
 const probe = process.env.SF_TEST_FAULT_MODE === 'probe';
@@ -268,7 +264,7 @@ if (process.env.SF_TEST_FAULT_REFUSE === 'clean' && mark !== undefined) {
   } });
 }
 
-if (!kill && !handoff && !settling && !probe && spec !== undefined && mark !== undefined) {
+if (!kill && !probe && spec !== undefined && mark !== undefined) {
   const [writer, match] = spec.split(':');
   if (writer === 'unread') {
     // The checkpoint's first read after a continuation's prepare branch (the guard's scan) was saved.

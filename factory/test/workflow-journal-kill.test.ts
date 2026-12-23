@@ -3,9 +3,10 @@
 // failed check's Accept (its waiver, tests and e2e, its edge's decision, attempt and join), a gate
 // Accept, a Retry, a Simplify (its Fix's files, section and fix_added, on a Task with duplicate Fix
 // headings too) and Says cut between prompt and
-// response or between two deliveries. sf serve's restart completes each from its journal with
-// nothing given again, every write made once; a second pickup adds nothing. Kept apart so each file
-// stays within the test runner's time per file.
+// response or between two deliveries; and a Guard Fix's entry into its step, inside such a journal and
+// after a clean round, which has none. sf serve's restart completes each from its journal (or the saved
+// Fix) with nothing given again, every write made once; a second pickup adds nothing. Kept apart so
+// each file stays within the test runner's time per file.
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync } from 'node:fs';
 import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
@@ -18,7 +19,7 @@ import { saveRegistry } from '../src/registry.js';
 import { lockPath } from '../src/runner.js';
 import { checkpointRedactor, WorkflowCheckpointStore } from '../src/workflow-checkpoint.js';
 import { CHECKPOINT_FILE, type WorkflowCheckpointV1 } from '../src/workflow-checkpoint-schema.js';
-import { call, codexScript, fakeCodex, newEnv, newRepo, putTask, reviewScript, runCli, script, serve, stop } from './support/harness.js';
+import { call, codexScript, fakeCodex, fakeLog, newEnv, newRepo, putTask, reviewScript, runCli, script, serve, stop } from './support/harness.js';
 
 const TIMEOUT = { timeout: 120_000 };
 // Cases that share nothing (each its own environment, repository and marker), three at a time.
@@ -36,7 +37,15 @@ async function killedAfter(writer: string, skip = 0): Promise<{ extra: Record<st
 // A workflow job of the real flow (sf serve, the fake Claude) stopped at the code: the workspace's
 // settings, the Implementer's turns and the reviews given, the fault preload set.
 async function stoppedAt(name: string, writer: string, workspace: Record<string, unknown>, turns: unknown[], reviews: unknown[], code: string, extraEnv: Record<string, string> = {}, skip = 0, task?: (repo: string, env: Env) => Promise<void>, canary = false):
-  Promise<{ env: Env; jobs: JobStore; repo: string; mark: string; served: Awaited<ReturnType<typeof serve>> }> {
+  Promise<Started> {
+  const started = await startedWith(name, writer, workspace, turns, reviews, extraEnv, skip, task, canary);
+  await settled(started.jobs, (job) => job.state === 'needs_human' && job.error?.code === code);
+  return started;
+}
+
+interface Started { env: Env; jobs: JobStore; repo: string; mark: string; served: Awaited<ReturnType<typeof serve>> }
+// stoppedAt's job, just started.
+async function startedWith(name: string, writer: string, workspace: Record<string, unknown>, turns: unknown[], reviews: unknown[], extraEnv: Record<string, string> = {}, skip = 0, task?: (repo: string, env: Env) => Promise<void>, canary = false): Promise<Started> {
   const { extra, mark } = await killedAfter(writer, skip);
   // canary: a recorded workflow claim (the production selector), which the guarded builtins and stops need.
   const env = await newEnv(name, { ...(canary ? {} : { SF_TEST_ENGINE: 'workflow' }), SF_REVIEW: 'on', ...extraEnv, ...extra });
@@ -49,7 +58,6 @@ async function stoppedAt(name: string, writer: string, workspace: Record<string,
   const jobs = new JobStore(env.state);
   const served = await serve(env);
   await (canary ? runCli(env, ['start', 'app', 'K-1', '--workflow-canary']) : call(served, 'start', { workspace: 'app', ticket: 'K-1' }));
-  await settled(jobs, (job) => job.state === 'needs_human' && job.error?.code === code);
   return { env, jobs, repo, mark, served };
 }
 
@@ -91,13 +99,14 @@ async function finalized(jobs: JobStore, action: string): Promise<string> {
   return found[0];
 }
 
-// The command given once, the runner killed at the fault (cuts: a sequence's, each later one in the
-// pickup restarted after the one before; between: run once the runner is gone, before the pickup);
-// sf serve restarted until the job meets done; then a second start of sf serve changes none of the job's logs.
-async function killedAndPickedUp(env: Env, jobs: JobStore, served: Awaited<ReturnType<typeof serve>>, mark: string, command: string[], done: (job: Job) => boolean, cuts = 1, between?: () => Promise<void>): Promise<void> {
+// The command given once (undefined: none, the start's own run goes on to the fault), the runner killed
+// at the fault (cuts: a sequence's, each later one in the pickup restarted after the one before;
+// between: run once the runner is gone, before the pickup); sf serve restarted until the job meets
+// done; then a second start of sf serve changes none of the job's logs.
+async function killedAndPickedUp(env: Env, jobs: JobStore, served: Awaited<ReturnType<typeof serve>>, mark: string, command: string[] | undefined, done: (job: Job) => boolean, cuts = 1, between?: () => Promise<void>): Promise<void> {
   const fired = async (): Promise<number> => (await readFile(mark, 'utf8').catch(() => '')).split('\n').filter((line) => line !== '' && !line.startsWith('skip')).length;
   try {
-    await runCli(env, command);
+    await (command === undefined ? eventually('the runner killed', async () => (await fired()) >= 1) : runCli(env, command));
     assert.ok((await stat(mark)).isFile(), 'the runner was killed');
   } finally {
     await stop(served);
@@ -316,8 +325,7 @@ test('a gate Accept whose saved guard_fix is replayed after the guard\'s list be
   const key = await finalized(jobs, 'accept');
   const own = (await eventsOf(jobs)).filter((event) => event.continuation === key && event.state !== undefined).map((event) => (event.state as { to?: string }).to);
   assert.deepEqual(own, ['working']);
-  // The Guard Fix pinned the run to classic (delivery) first.
-  assert.deepEqual([(await jobs.read('app', 'K-1'))!.workflow_superseded, (await checkpointOf(jobs)).superseded], ['delivery', 'delivery']);
+  await enteredOnce(jobs, 1);
 });
 
 test('a gate Accept whose saved guard_stop is replayed after the guard\'s error is gone: the original stop, with its code and message', TIMEOUT, async () => {
@@ -337,12 +345,57 @@ test('a gate Accept whose saved guard_stop is replayed after the guard\'s error 
   assert.equal(moves(await eventsOf(jobs), 'needs_human', 'preparing_mr'), 0);
 });
 
+// The run on its frozen workflow, its Guard Fix of the iteration entered once: pinned on neither record,
+// one decision of it applied.
+async function enteredOnce(jobs: JobStore, iteration: number): Promise<void> {
+  const checkpoint = await checkpointOf(jobs);
+  assert.deepEqual([(await jobs.read('app', 'K-1'))!.workflow_superseded, checkpoint.superseded], [undefined, undefined]);
+  assert.deepEqual(checkpoint.decisions.applied.filter((id) => id.startsWith('guard-fix:')), [`guard-fix:${iteration}`]);
+}
+
+// The whole text of a Fix in a prompt, by its number and its heading's end.
+const wholeFix = (n: number, title = ''): RegExp => new RegExp(`<fix_section n="${n}"[^>]*>\\n## Fix ${n}${title}\\n`);
+
+// The job ready after its one Guard Fix, of the iteration before its last: the run on its workflow
+// (enteredOnce), one Guard section in the Task file, one change to working for it, one prompt of its
+// iteration, which names the Fix, one review of it by each reviewer. whole: that prompt holds the whole
+// Fix and opened a session of its own.
+async function guardFixed(env: Env, jobs: JobStore, repo: string, reviewers: string[], from: string, whole: boolean): Promise<void> {
+  const job = (await jobs.read('app', 'K-1'))!;
+  assert.equal(job.state, 'ready_for_human_review');
+  const n = job.iteration - 1;
+  await enteredOnce(jobs, n);
+  assert.equal((await readFile(join(repo, '.software-factory', 'K-1.md'), 'utf8')).match(/^## Fix \d+: Guard$/gm)?.length, 1);
+  const events = await eventsOf(jobs);
+  assert.deepEqual([moves(events, from, 'working'), moves(events, 'working', 'needs_human')], [1, 0]);
+  const prompt = await promptedOnce(env, jobs, job.iteration, whole);
+  assert.match(prompt, whole ? wholeFix(n, ': Guard') : new RegExp(`K-1\\.md Fix ${n}\\n`));
+  assert.ok(!whole || prompt.includes('- G1: z.txt:1:1'), prompt);
+  assert.deepEqual(events.filter((event) => event.type === 'review' && event.iteration === job.iteration).map((event) => event.reviewer).sort(), reviewers);
+}
+
+const resumedBy = ({ argv }: { argv: string[] }): string | undefined => argv.find((arg) => arg.startsWith('--resume='))?.slice('--resume='.length) ?? (argv.includes('--resume') ? argv[argv.indexOf('--resume') + 1] : undefined);
+
+// The one prompt of the iteration, as the log and the one session it reached have it; opens: in a new
+// session, which no earlier turn had.
+async function promptedOnce(env: Env, jobs: JobStore, iteration: number, opens: boolean): Promise<string> {
+  const prompts = (await eventsOf(jobs)).filter((event) => typeof event.prompt === 'string' && event.iteration === iteration).map((event) => event.prompt as string);
+  assert.equal(prompts.length, 1, prompts.join('\n---\n'));
+  const turns = await fakeLog(env);
+  const at = turns.findIndex((turn) => turn.prompt === prompts[0]);
+  assert.ok(at > 0, 'the prompt reached a session');
+  if (opens) {
+    assert.equal(resumedBy(turns[at]!), undefined);
+    assert.ok(!turns.slice(0, at).some((turn) => turn.sessionId === turns[at]!.sessionId));
+  }
+  return prompts[0]!;
+}
+
 // An Accept at review_churn (accept_review_churn to mr_prep) whose worktree scan finds a term of the
-// guard: its Guard Fix pins the run to classic (delivery) before it is written. The runner is
-// SIGKILLed right after the checkpoint's pin, right after the journal recorded the mirror's write
-// (job.json not written yet), right after job.json's mirror (its write not marked), right after the
-// Fix's launch was staged, and right after the Fix published working (its turn not queued). The restart completes the Accept once (one Guard Fix, one
-// turn, one review of its iteration, the journal finalized) and the classic run reaches ready.
+// guard: its Guard Fix enters the frozen workflow's Fix step. The runner is SIGKILLed right after each
+// part of that entry (fault.ts's guard), right after the Fix's launch was staged, and right after the Fix
+// published working (its turn not queued). The restart completes the Accept once (one Guard Fix, one
+// turn, one review of its iteration, the journal finalized) and the run reaches ready.
 const CAUSED = { output: { verdict: 'fix', summary: 'The fix broke b.', items: [{ path: 'b.txt', problem: 'The fix broke b.', expected: 'b works.', severity: 'major', caused_by: 'R1' }], accepted_sensitive: [] } };
 const GUARDED_TURNS = [
   { write: { 'README.md': 'hello world\n', 'z.txt': 'zebra\n' }, text: 'iteration 1' },
@@ -350,60 +403,60 @@ const GUARDED_TURNS = [
   { write: { 'z.txt': 'gone\n' }, text: 'Guard fixed.' },
   PREPARED,
 ];
-describe('a Guard Fix of an Accept at review_churn, killed', PARALLEL, () => ['supersede:delivery', 'record:job_write', 'pin:delivery', 'record:launch', 'state:needs_human>working'].forEach((writer, index) => {
-  test(`an Accept at review_churn whose Guard Fix's runner is SIGKILLed right after ${writer}: the run pinned once (delivery), one Guard Fix, its turn and review once, ready; a second pickup adds nothing`, TIMEOUT, async () => {
-    const { env, jobs, repo, mark, served } = await stoppedAt(`kill-guard-pin-${index}`, writer, { test_command: 'echo all tests passed', guard: true }, GUARDED_TURNS, [CLEAN, CLEAN, CLEAN], 'review_churn', gated(), 0,
+const ENTRY = ['guard:closed', 'guard:facts', 'guard:staged', 'guard:applied', 'guard:begun'];
+describe('a Guard Fix of an Accept at review_churn, killed', PARALLEL, () => [...ENTRY, 'record:launch', 'state:needs_human>working'].forEach((writer, index) => {
+  test(`an Accept at review_churn whose Guard Fix's runner is SIGKILLed right after ${writer}: no pin, one Guard Fix entered once, its turn and review once, ready; a second pickup adds nothing`, TIMEOUT, async () => {
+    const { env, jobs, repo, mark, served } = await stoppedAt(`kill-guard-entry-${index}`, writer, { test_command: 'echo all tests passed', guard: true }, GUARDED_TURNS, [CLEAN, CLEAN, CLEAN], 'review_churn', gated(), 0,
       async (_repo, at) => {
         await codexScript(at, [FIX, CAUSED, CLEAN]);
         await writeFile(join(at.config, 'guard-terms.txt'), 'zebra\n');
       });
-    await killedAndPickedUp(env, jobs, served, mark, ['accept', 'app', 'K-1'], (job) => job.state === 'ready_for_human_review');
+    const guarded = async (): Promise<string[]> => (await checkpointOf(jobs)).decisions.applied.filter((id) => id.startsWith('guard-fix:'));
+    await killedAndPickedUp(env, jobs, served, mark, ['accept', 'app', 'K-1'], (job) => job.state === 'ready_for_human_review', 1, async () => {
+      // The cut came in the entry or after it: the Fix saved, its facts and its decision there from their part on.
+      assert.match((await jobs.readFix('app', 'K-1', { kind: 'iteration', n: 2 }))!, /^## Fix 2: Guard$/m);
+      assert.deepEqual(await guarded(), ['guard:closed', 'guard:facts', 'guard:staged'].includes(writer) ? [] : ['guard-fix:2']);
+      assert.equal((await checkpointOf(jobs)).context.facts.fix_due === true, writer !== 'guard:closed');
+      // The change to working publishes the decision.
+      assert.equal((await jobs.read('app', 'K-1'))!.workflow_decision === 'guard-fix:2', writer.startsWith('state:'));
+    });
     const key = await finalized(jobs, 'accept');
-    const task = await readFile(join(repo, '.software-factory', 'K-1.md'), 'utf8');
-    assert.equal(task.split('\n').filter((line) => /^## Fix \d+: Guard$/.test(line)).length, 1, task);
-    assert.equal(task.split('\n').filter((line) => line === `<!-- continuation: ${key} -->`).length, 1);
-    const job = (await jobs.read('app', 'K-1'))!;
-    const checkpoint = await checkpointOf(jobs);
-    assert.deepEqual([job.workflow_superseded, checkpoint.superseded, job.iteration], ['delivery', 'delivery', 3]);
-    // The pin is the journal's, recorded once, before the Guard Fix.
-    const effects = checkpoint.continuations![key]!.intent!.effects.map((effect) => `${effect.kind}:${effect.selector}`);
-    assert.deepEqual(effects.filter((effect) => effect === 'job_write:pin'), ['job_write:pin']);
-    assert.ok(effects.indexOf('job_write:pin') < effects.findIndex((effect) => effect.startsWith('fix:')), effects.join(' '));
-    const events = await eventsOf(jobs);
-    assert.equal(moves(events, 'needs_human', 'working'), 1);
-    // The Guard Fix's turn once, keyed with the Accept; its iteration reviewed once by each reviewer.
-    const prompts = events.filter((event) => typeof event.prompt === 'string' && event.iteration === 3);
-    assert.deepEqual(prompts.map((event) => event.launch ?? null), [key]);
-    // It names the Fix: by the fix command, or, sent again after the cut, by the saved section itself.
-    assert.match(prompts[0]!.prompt as string, writer.startsWith('state:') ? /<fix_section n="2"[^>]*>\n## Fix 2: Guard\n[\s\S]*G1: z\.txt:1:1/ : /K-1\.md Fix 2/);
-    assert.deepEqual(events.filter((event) => event.type === 'review' && event.iteration === 3).map((event) => event.reviewer).sort(), ['claude', 'codex']);
+    assert.equal((await readFile(join(repo, '.software-factory', 'K-1.md'), 'utf8')).split('\n').filter((line) => line === `<!-- continuation: ${key} -->`).length, 1);
+    assert.equal((await jobs.read('app', 'K-1'))!.iteration, 3);
+    await guardFixed(env, jobs, repo, ['claude', 'codex'], 'needs_human', writer.startsWith('state:'));
   });
 }));
 
-// The Accept's Guard Fix cut after working, the restart's runner sending the owed turn before sf
-// serve's own pickup goes on with the job it read (fault.ts's handoff): the turn is the runner's
-// alone, never stopped as an interrupted one.
-test('a Guard Fix\'s owed turn sent by the restart\'s runner before sf serve finished its pickup: no serve_restarted over it, one turn, ready', TIMEOUT, async () => {
-  const turns = GUARDED_TURNS.map((turn, index) => (index === 2 ? { ...turn, delayMs: 2_000 } : turn));
-  const { env, jobs, mark, served } = await stoppedAt('kill-guard-handoff', 'state:needs_human>working', { test_command: 'echo all tests passed', guard: true }, turns, [CLEAN, CLEAN, CLEAN], 'review_churn', gated(), 0,
-    async (_repo, at) => {
-      await codexScript(at, [FIX, CAUSED, CLEAN]);
-      await writeFile(join(at.config, 'guard-terms.txt'), 'zebra\n');
-    });
-  await killedAndPickedUp(env, jobs, served, mark, ['accept', 'app', 'K-1'], (job) => job.state === 'ready_for_human_review' || job.error?.code === 'serve_restarted', 1, async () => {
-    Object.assign(env.extra!, { SF_TEST_FAULT_MODE: 'handoff', SF_TEST_FAULT: jobs.eventsPath('app', 'K-1') });
+// The same Fix found at Clean after a clean round, with no command and so no journal: cut once its
+// entry's decision was staged, and once it published working.
+describe('a Guard Fix of a clean round, killed', PARALLEL, () => ['guard:staged', 'state:awaiting_review>working'].forEach((writer, index) => {
+  test(`a clean round whose Guard Fix's runner is SIGKILLed right after ${writer}: no pin, one Guard Fix entered once, its turn and review once, ready; a second pickup adds nothing`, TIMEOUT, async () => {
+    const { env, jobs, repo, mark, served } = await startedWith(`kill-guard-clean-${index}`, writer, { test_command: 'echo all tests passed', guard: true },
+      [{ write: { 'z.txt': 'zebra\n' }, text: 'iteration 1' }, { write: { 'z.txt': 'gone\n' }, text: 'Guard fixed.' }, PREPARED], [CLEAN, CLEAN], {}, 0,
+      (_repo, at) => writeFile(join(at.config, 'guard-terms.txt'), 'zebra\n'));
+    await killedAndPickedUp(env, jobs, served, mark, undefined, (job) => job.state === 'ready_for_human_review');
+    assert.equal((await jobs.read('app', 'K-1'))!.iteration, 2);
+    await guardFixed(env, jobs, repo, ['claude'], 'awaiting_review', writer.startsWith('state:'));
   });
-  assert.ok((await readFile(mark, 'utf8')).split('\n').includes('handoff'), 'the runner sent the turn first');
-  await finalized(jobs, 'accept');
-  const events = await eventsOf(jobs);
-  assert.equal((await jobs.read('app', 'K-1'))!.state, 'ready_for_human_review');
-  assert.equal(events.filter((event) => typeof event.prompt === 'string' && event.iteration === 3).length, 1);
-  assert.equal(moves(events, 'working', 'needs_human'), 0);
+}));
+
+// A review's own Fix, in a workspace without the guard, cut once it published working: no session knows
+// it, so the restart tells it whole to a new one, on a recorded claim whose Fix step resumes the
+// Implementer's session too.
+test('a Fix of a review whose runner is SIGKILLed right after its change to working: one prompt of its iteration, in a new session, with the whole Fix, ready; a second pickup adds nothing', TIMEOUT, async () => {
+  const { env, jobs, mark, served } = await startedWith('kill-review-fix', 'state:awaiting_review>working', { test_command: 'echo all tests passed' },
+    [{ write: { 'README.md': 'hello world\n' }, text: 'iteration 1' }, { write: { 'README.md': 'hello reader\n' }, text: '| R1 | fixed | Done. |' }, PREPARED], [FIX, CLEAN], {}, 0, undefined, true);
+  await killedAndPickedUp(env, jobs, served, mark, undefined, (job) => job.state === 'ready_for_human_review');
+  const job = (await jobs.read('app', 'K-1'))!;
+  assert.deepEqual([job.iteration, job.workflow_superseded, (await checkpointOf(jobs)).superseded], [2, undefined, undefined]);
+  const prompt = await promptedOnce(env, jobs, 2, true);
+  assert.match(prompt, wholeFix(1));
+  assert.ok(prompt.includes(FIX_ITEM.expected), prompt);
 });
 
 // A user's decision (Skip at the simplification's offer) whose command's Guard Fix published
-// working, its turn never queued: the stock command the answer issued owes the turn.
-test('a Skip decision whose Guard Fix\'s runner is SIGKILLed before the turn is queued: the turn sent once, keyed with the stock command the answer issued, its request and both journals finalized, ready; a second pickup adds nothing', TIMEOUT, async () => {
+// working, its turn never queued: the restart settles both journals, and the Fix step owes the turn.
+test('a Skip decision whose Guard Fix\'s runner is SIGKILLed before the turn is queued: the turn sent once, to a new session told the whole Fix, the request and both journals finalized, ready; a second pickup adds nothing', TIMEOUT, async () => {
   const suggestion = { path: 'guard.txt', what: 'The second guard.', why: 'The first one covers it.', saves_lines: 3, ledger_ids: [] };
   const { env, jobs, repo, mark, served } = await stoppedAt('kill-decision-guard', 'state:needs_human>working', { test_command: 'echo all tests passed', guard: true }, [
     { write: { 'README.md': 'hello world\n' }, text: 'iteration 1' }, { write: { 'README.md': 'hello reader\n', 'guard.txt': 'guard\nguard again\n', 'z.txt': 'zebra\n' }, text: '| R1 | fixed | Checked now. |' },
@@ -421,31 +474,36 @@ test('a Skip decision whose Guard Fix\'s runner is SIGKILLed before the turn is 
   const entry = checkpoint.decision_requests![request!]!;
   const key = `command:accept:${entry.request.origin.attempt}`;
   assert.deepEqual([entry.continued, typeof checkpoint.continuations![key]?.continued_at, checkpoint.continuations![key]!.intent!.effects.filter((effect) => !effect.done)], [true, 'string', []]);
-  // The Guard Fix's own pin, never the command's.
-  assert.deepEqual([(await jobs.read('app', 'K-1'))!.workflow_superseded, checkpoint.superseded], ['delivery', 'delivery']);
-  const events = await eventsOf(jobs);
-  assert.deepEqual(events.filter((event) => typeof event.prompt === 'string' && event.iteration === 3).map((event) => event.launch), [key]);
-  assert.equal(moves(events, 'needs_human', 'working'), 1);
-  assert.equal((await readFile(join(repo, '.software-factory', 'K-1.md'), 'utf8')).match(/^## Fix \d+: Guard$/gm)?.length, 1);
+  await guardFixed(env, jobs, repo, ['claude'], 'needs_human', true);
 });
 
 // The Accept's Guard Fix cut once its turn's keyed prompt was recorded, its journal not finalized: the
-// restart's runner only settles that journal, and holds its lock while sf serve's pickup judges the
-// job (fault.ts's settling). The turn was cut off: the classic recovery of one is still its.
-test('a Guard Fix\'s turn cut after its keyed prompt, the restart\'s runner only settling the journal: the job stops as interrupted (serve_restarted), the journal finalized; a second pickup adds nothing', TIMEOUT, async () => {
-  const { env, jobs, mark, served } = await stoppedAt('kill-guard-settling', 'launched', { test_command: 'echo all tests passed', guard: true }, GUARDED_TURNS, [CLEAN, CLEAN], 'review_churn', gated(), 0,
+// turn was cut off as any other, and goes on in the session the Fix was sent to (a recorded claim's,
+// whose Fix step resumes the Implementer's one).
+test('a Guard Fix\'s turn cut after its keyed prompt: the turn goes on in its session, the journal finalized, ready; a second pickup adds nothing', TIMEOUT, async () => {
+  const { env, jobs, mark, served } = await stoppedAt('kill-guard-prompted', 'launched', { test_command: 'echo all tests passed', guard: true }, GUARDED_TURNS, [CLEAN, CLEAN, CLEAN], 'review_churn', gated(), 0,
     async (_repo, at) => {
-      await codexScript(at, [FIX, CAUSED]);
+      await codexScript(at, [FIX, CAUSED, CLEAN]);
       await writeFile(join(at.config, 'guard-terms.txt'), 'zebra\n');
-    });
-  const settlingMark = `${mark}.settling`;
-  await killedAndPickedUp(env, jobs, served, mark, ['accept', 'app', 'K-1'], (job) => job.error?.code === 'serve_restarted', 1, async () => {
+    }, true);
+  await killedAndPickedUp(env, jobs, served, mark, ['accept', 'app', 'K-1'], (job) => job.state === 'ready_for_human_review' || job.error?.code === 'serve_restarted', 1, async () => {
     assert.equal((await jobs.read('app', 'K-1'))!.state, 'working');
-    Object.assign(env.extra!, { SF_TEST_FAULT_MODE: 'settling', SF_TEST_FAULT: jobs.eventsPath('app', 'K-1'), SF_TEST_FAULT_MARK: settlingMark });
+    // The turns from here on, whether or not the turn cut off had taken its own.
+    await script(env, GUARDED_TURNS.slice(2));
   });
-  assert.equal(await readFile(settlingMark, 'utf8'), 'settling\n', 'the runner held its lock over its settlement');
   await finalized(jobs, 'accept');
-  assert.equal((await eventsOf(jobs)).filter((event) => typeof event.prompt === 'string' && event.iteration === 3).length, 1);
+  assert.equal((await jobs.read('app', 'K-1'))!.state, 'ready_for_human_review');
+  await enteredOnce(jobs, 2);
+  const events = await eventsOf(jobs);
+  assert.equal(moves(events, 'working', 'needs_human'), 0);
+  const prompts = events.filter((event) => typeof event.prompt === 'string' && event.iteration === 3).map((event) => event.prompt as string);
+  assert.equal(prompts.length, 2);
+  assert.match(prompts[0]!, /K-1\.md Fix 2\n/);
+  assert.match(prompts[1]!, /Continue where you stopped\./);
+  const turns = await fakeLog(env);
+  const again = turns.find((turn) => turn.prompt === prompts[1]);
+  assert.ok(again !== undefined, 'the prompt reached a session');
+  assert.equal(resumedBy(again), turns[0]!.sessionId);
 });
 
 // The Accept's Guard Fix cut after working, sf serve's own look at the owed turn failing once while the
@@ -472,10 +530,10 @@ test('a Guard Fix\'s owed turn whose checkpoint sf serve\'s pickup cannot read o
 // An arbiter's Skip goes through the workflow's own stock edge, so its decision and the stock command
 // each hold a journal. The arbiter's resolution is recorded and consumed here as its runner leaves it
 // (no session runs outside the factory's own workspace); sf serve's runner carries it to the edge and
-// is SIGKILLed right after the Guard Fix pinned the checkpoint; the restart completes both journals.
-test('an arbiter\'s Skip through the stock edge whose Guard Fix\'s runner is SIGKILLed right after it pinned the checkpoint: the stock command replayed under its decision, one Guard Fix turn, both journals finalized, ready; a second pickup adds nothing', TIMEOUT, async () => {
+// is SIGKILLed right after the Guard Fix's decision was staged; the restart completes both journals.
+test('an arbiter\'s Skip through the stock edge whose Guard Fix\'s runner is SIGKILLed right after its decision was staged: the stock command replayed under its decision, one Guard Fix turn, both journals finalized, ready; a second pickup adds nothing', TIMEOUT, async () => {
   const suggestion = { path: 'guard.txt', what: 'The second guard.', why: 'The first one covers it.', saves_lines: 3, ledger_ids: [] };
-  const { env, jobs, repo, mark, served } = await stoppedAt('kill-arbiter-guard', 'supersede:delivery', { test_command: 'echo all tests passed', guard: true }, [
+  const { env, jobs, repo, mark, served } = await stoppedAt('kill-arbiter-guard', 'guard:staged', { test_command: 'echo all tests passed', guard: true }, [
     { write: { 'README.md': 'hello world\n' }, text: 'iteration 1' }, { write: { 'README.md': 'hello reader\n', 'guard.txt': 'guard\nguard again\n', 'z.txt': 'zebra\n' }, text: '| R1 | fixed | Checked now. |' },
     { write: { 'z.txt': 'gone\n' }, text: 'Guard fixed.' }, PREPARED,
   ], [FIX, CLEAN, { output: { summary: 'One guard too many.', suggestions: [suggestion] } }, CLEAN, { output: { summary: 'Nothing.', suggestions: [] } }], 'decision_requested', { SF_SIMPLIFY: 'on' }, 0, async (_repo, at) => {
@@ -500,12 +558,12 @@ test('an arbiter\'s Skip through the stock edge whose Guard Fix\'s runner is SIG
   }
   const cut = await serve(env);
   try {
-    await eventually('the runner killed at the pin', async () => existsSync(mark));
+    await eventually('the runner killed at the entry', async () => existsSync(mark));
   } finally {
     await stop(cut);
   }
   const open = Object.entries((await checkpointOf(jobs)).continuations!).filter(([, record]) => record.continued_at === null).map(([key]) => key.split(':')[0]).sort();
-  assert.deepEqual([open, (await checkpointOf(jobs)).superseded, (await jobs.read('app', 'K-1'))!.state], [['command', 'decision'], 'delivery', 'needs_human']);
+  assert.deepEqual([open, (await checkpointOf(jobs)).decisions.pending?.id, (await jobs.read('app', 'K-1'))!.state], [['command', 'decision'], 'guard-fix:2', 'needs_human']);
   const restarted = await serve(env);
   try {
     await settled(jobs, (job) => job.state === 'ready_for_human_review');
@@ -516,11 +574,9 @@ test('an arbiter\'s Skip through the stock edge whose Guard Fix\'s runner is SIG
   const checkpoint = await checkpointOf(jobs);
   assert.equal(checkpoint.decision_requests![request.id]!.continued, true);
   const command = Object.keys(checkpoint.continuations!).filter((key) => key.startsWith('command:'));
-  const events = await eventsOf(jobs);
   assert.equal(command.length, 1);
-  assert.deepEqual(events.filter((event) => typeof event.prompt === 'string' && event.iteration === 3).map((event) => event.launch), command);
-  assert.equal(moves(events, 'needs_human', 'working'), 1);
-  assert.equal((await readFile(join(repo, '.software-factory', 'K-1.md'), 'utf8')).match(/^## Fix \d+: Guard$/gm)?.length, 1);
+  assert.deepEqual((await eventsOf(jobs)).filter((event) => typeof event.prompt === 'string' && event.iteration === 3).map((event) => event.launch), command);
+  await guardFixed(env, jobs, repo, ['claude'], 'needs_human', false);
   const before = await logs(jobs);
   const again = await serve(env);
   try {
@@ -531,10 +587,10 @@ test('an arbiter\'s Skip through the stock edge whose Guard Fix\'s runner is SIG
   assert.deepEqual(await logs(jobs), before, 'a second pickup adds nothing');
 });
 
-// The checkpoint's read right before the Guard Fix's pin fails once: no pin on either record, no Fix,
-// the job at its stop; the pickup's replay of the Accept then pins both and goes on.
-test('a Guard Fix whose checkpoint cannot be read before its pin: nothing pinned, no Fix written; the Accept replayed at the restart pins both records and reaches ready', TIMEOUT, async () => {
-  const { env, jobs, repo, mark, served } = await stoppedAt('unread-guard-pin', 'unread:prepare', { test_command: 'echo all tests passed', guard: true }, GUARDED_TURNS, [CLEAN, CLEAN, CLEAN], 'review_churn', { ...gated() }, 0,
+// The checkpoint's read of the Guard Fix's admission fails once: no Fix, the job at its stop; the
+// pickup's replay of the Accept then admits the Fix and goes on.
+test('a Guard Fix whose checkpoint cannot be read at its admission: nothing pinned, no Fix written; the Accept replayed at the restart enters the Fix step and reaches ready, never pinned', TIMEOUT, async () => {
+  const { env, jobs, repo, mark, served } = await stoppedAt('unread-guard-entry', 'unread:prepare', { test_command: 'echo all tests passed', guard: true }, GUARDED_TURNS, [CLEAN, CLEAN, CLEAN], 'review_churn', { ...gated() }, 0,
     async (_repo, at) => {
       Object.assign(at.extra!, { SF_TEST_FAULT_MODE: '' });
       await codexScript(at, [FIX, CAUSED, CLEAN]);
@@ -544,16 +600,17 @@ test('a Guard Fix whose checkpoint cannot be read before its pin: nothing pinned
     const job = (await jobs.read('app', 'K-1'))!;
     assert.deepEqual([job.state, job.error?.code, job.workflow_superseded, (await checkpointOf(jobs)).superseded], ['needs_human', 'review_churn', undefined, undefined]);
     assert.doesNotMatch(await readFile(join(repo, '.software-factory', 'K-1.md'), 'utf8'), /: Guard/);
+    assert.equal(await jobs.readFix('app', 'K-1', { kind: 'iteration', n: 2 }), undefined);
   });
   await finalized(jobs, 'accept');
-  assert.deepEqual([(await jobs.read('app', 'K-1'))!.workflow_superseded, (await checkpointOf(jobs)).superseded], ['delivery', 'delivery']);
+  await guardFixed(env, jobs, repo, ['claude', 'codex'], 'needs_human', false);
 });
 
 // A recorded workflow claim whose guarded Clean was refused, its infrastructure decision answered with
-// Retry: the Retry's Guard Fix cut right after the checkpoint's pin. The guarded Retry runs outside the
-// decision's journal, so the pickup writes the mirror before it replays it.
-test('a consumed Retry of a refused Clean builtin whose runner is SIGKILLed right after its Guard Fix pinned the checkpoint: the first pickup completes the decision and the job reaches ready; a second pickup adds nothing', TIMEOUT, async () => {
-  const { env, jobs, repo, mark, served } = await stoppedAt('kill-refused-clean', 'supersede:delivery', { guard: true }, [{ write: { 'z.txt': 'zebra\n' }, text: 'iteration 1' }, { write: { 'z.txt': 'gone\n' }, text: 'Guard fixed.' }, PREPARED], [CLEAN, CLEAN], 'decision_requested', { SF_TEST_FAULT_REFUSE: 'clean' }, 0,
+// Retry: the Retry's Guard Fix cut right after its decision was applied, the cursor off the step the
+// Retry holds. The saved Fix goes on before that step is looked for.
+test('a consumed Retry of a refused Clean builtin whose runner is SIGKILLed right after its Guard Fix\'s decision was applied: the first pickup completes the decision and the job reaches ready, never pinned; a second pickup adds nothing', TIMEOUT, async () => {
+  const { env, jobs, repo, mark, served } = await stoppedAt('kill-refused-clean', 'guard:applied', { test_command: 'echo all tests passed', guard: true }, [{ write: { 'z.txt': 'zebra\n' }, text: 'iteration 1' }, { write: { 'z.txt': 'gone\n' }, text: 'Guard fixed.' }, PREPARED], [CLEAN, CLEAN], 'decision_requested', { SF_TEST_FAULT_REFUSE: 'clean' }, 0,
     async (_repo, at) => {
       await writeFile(join(at.config, 'guard-terms.txt'), 'zebra\n');
       await mkdir(join(at.config, 'workflows'), { recursive: true, mode: 0o700 });
@@ -563,13 +620,14 @@ test('a consumed Retry of a refused Clean builtin whose runner is SIGKILLed righ
   const [request, entry] = Object.entries((await checkpointOf(jobs)).decision_requests!)[0]!;
   assert.equal(entry.request.stop_code, 'builtin_unavailable');
   await killedAndPickedUp(env, jobs, served, mark, ['decision', 'resolve', 'app', 'K-1', request, 'none', 'retry', 'none', 'Again.'], (job) => job.state === 'ready_for_human_review', 1, async () => {
-    assert.deepEqual([(await jobs.read('app', 'K-1'))!.workflow_superseded, (await checkpointOf(jobs)).superseded], [undefined, 'delivery']);
+    const { position, superseded } = await checkpointOf(jobs);
+    assert.deepEqual([(await jobs.read('app', 'K-1'))!.state, position.stepId, superseded], ['needs_human', 'fix', undefined]);
   });
   await finalized(jobs, 'retry');
   assert.equal((await checkpointOf(jobs)).decision_requests![request]!.continued, true);
   const job = (await jobs.read('app', 'K-1'))!;
-  assert.deepEqual([job.engine, job.workflow_superseded, job.iteration], ['workflow', 'delivery', 2]);
-  assert.equal((await readFile(join(repo, '.software-factory', 'K-1.md'), 'utf8')).match(/^## Fix \d+: Guard$/gm)?.length, 1);
+  assert.deepEqual([job.engine, job.workflow_superseded, job.iteration], ['workflow', undefined, 2]);
+  await guardFixed(env, jobs, repo, ['claude'], 'needs_human', false);
 });
 
 // A Retry outside a command journal (no edge at the guard's stop) cut right after the checkpoint's

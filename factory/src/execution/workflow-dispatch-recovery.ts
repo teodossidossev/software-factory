@@ -28,13 +28,14 @@
 // The pin: every classic handler that changes a workflow job, after its guards and before it
 // changes anything, records the checkpoint's superseded and mirrors it on job.json
 // (workflow_superseded): a quick fix, a move, the classic recovery of an interrupted delivery step
-// (the runner's pickup, or sf serve's under the job's runner lock it takes for the change), the
-// Guard Fix MR preparation's worktree scan selects (delivery, pinGuardFix), and a
+// (the runner's pickup, or sf serve's under the job's runner lock it takes for the change), and a
 // command the workflow misses (undeclared, or no edge of it matches; at its classic handler's first
-// change of the job's files, Core.pinOnFirstChange). The run is classic from then on, whatever the
-// selector says; nothing unpins it. A message at a stop that misses is no pin: it enters an
-// Implementer step of the frozen workflow (workflow-command.ts), but for the stops with a rule of
-// their own.
+// change of the job's files, Core.pinOnFirstChange). A Guard Fix that the MR preparation of such a
+// command selects pins the run itself, before it is written (delivery, pinGuardFix); any other Guard
+// Fix enters the frozen workflow's Fix step and pins nothing (workflow-guard-fix.ts). The run is
+// classic from the pin on, whatever the selector says; nothing unpins it. A message at a stop that
+// misses is no pin: it enters an Implementer step of the frozen workflow (workflow-command.ts), but
+// for the stops with a rule of their own.
 import { readdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { FactoryError } from '../errors.js';
@@ -47,6 +48,7 @@ import { pinClassic, pinDelivery, pinGuardFix } from './workflow-pin.js';
 import { BudgetRefusal, budgetOf } from '../workflow-checkpoint-budget.js';
 import { budgetStopNow, publishBudgetNotes, publishBudgetStop, publishBudgetWarning, refuseOverBudget, replayBudgetNotes } from './workflow-budget.js';
 import { settleActive } from './workflow-sessions.js';
+import { neverSent, ranInSession, toldWhole } from './workflow-guard-fix.js';
 import { evaluateSequential, type CommandKind, type WorkflowDecision } from '../workflow-evaluator.js';
 import { contextOf, recoverWorkflow, sessionUsable } from '../workflow-recovery.js';
 import { baselineRecovery, recoveredE2eStop, replaceUnfinished, workflowRetryOf } from './e2e-baseline.js';
@@ -155,9 +157,6 @@ export function edgeCapSettings(ports: WorkflowPorts): { SF_MAX_ITERATIONS: numb
 }
 
 export { contextOf, sessionUsable }; // they live in src/workflow-recovery.ts, re-exported here for their importers
-
-// The steps whose recorded session the Implementer's turns resume.
-const IMPLEMENTER_SESSIONS: readonly string[] = ['implement', 'fix'];
 
 // The steps MR preparation goes on from, by their action's handler: a gate's in passing (the last review's triage among them, run
 // again where it stands), the capture, the MR text outside mr_prep, the paired screenshots (replayed by replayVisual, as the
@@ -372,14 +371,20 @@ export class WorkflowRecovery implements WorkflowSide {
     const join = outcome.kind === 'running' ? outcome.checkpoint.joins?.[outcome.attempt] : undefined;
     if (outcome.kind === 'running' && current.state === 'working' && implementerStep(workflow, outcome.stepId) && this.#adapters.resend !== undefined) {
       // The runner that ran the turn ended (sf serve handed the job here): the interrupted attempt is
-      // replaced without a failure or a counter charged, and the turn sent again on the recorded
-      // Implementer session when it is usable (the newest of implement's and fix's; none recorded yet:
-      // the session the turn ran in, job.session_id), else fresh. A turn its sandbox refused gets the same prompt again (refusedPrompt).
-      const recorded = IMPLEMENTER_SESSIONS.map((id) => outcome.checkpoint.sessions.claude?.[id]).filter((saved) => saved !== undefined).sort((a, b) => a.attempt.localeCompare(b.attempt)).at(-1);
-      const session = usable(current, recorded === undefined ? current.session_id : recorded.reference) ? 'resume' : 'fresh';
-      await this.#adapters.resend(current, async () => { // the cut-off turn's sessions settled first, each once (its lost record: unknown, keyed by its id)
+      // replaced without a failure or a counter charged, and the turn sent again on the Implementer's
+      // session when it is usable, else fresh: the session the turn ran in (job.session_id) once its
+      // init is logged (ranInSession), or while none is recorded; else the newest one an implement or
+      // fix step recorded. A turn its sandbox refused gets the same prompt again (refusedPrompt).
+      const recorded = Object.entries(outcome.checkpoint.sessions.claude ?? {}).filter(([id]) => implementerStep(workflow, id)).map(([, saved]) => saved).sort((a, b) => a.attempt.localeCompare(b.attempt)).at(-1);
+      const reference = recorded === undefined || (await ranInSession(this.#store.jobs, current, outcome.checkpoint)) ? current.session_id : recorded.reference;
+      // A Fix whose turn was never sent (workflow-guard-fix.ts's neverSent) is in no session: none is resumed.
+      const session = !(await neverSent(this.#store.jobs, current, outcome.checkpoint)) && usable(current, reference) ? 'resume' : 'fresh';
+      // A new session that works on the Fix its iteration applied is told it whole (toldWhole), job.json's session cleared before the turn is sent.
+      const whole = session === 'fresh' && current.last_applied_fix?.n === current.iteration;
+      await this.#adapters.resend(whole ? toldWhole(current) : current, async () => { // the cut-off turn's sessions settled first, each once (its lost record: unknown, keyed by its id)
         const interrupted = await settleActive(this.#store.jobs, current, recovery.store, workflow).then(() => recovery.store.interruptAttempt(outcome.attempt, {}));
         await recovery.store.beginAttempt(positionOf(interrupted), new Date(now).toISOString(), usageKeysOf(workflow, outcome.stepId));
+        if (whole && current.session_id !== null) await this.#store.jobs.write({ ...current, session_id: null });
       }, session, await (await import('./agent-holds.js')).refusedPrompt(this.#store.jobs, current));
     } else if (outcome.kind === 'running' && current.state === 'preparing_mr' && join !== undefined && this.#adapters.replayPreparation !== undefined) {
       // MR preparation's runner ended during a check or a frozen join's MR text turn: each child not completed is replaced (no failure,

@@ -280,6 +280,12 @@ export async function landingRoute(ports: WorkflowPorts, job: Job, record: Pick<
   return { store, workflow, checkpoint };
 }
 
+// The checkpoint as an entry into the fix step leaves its facts and results: a Fix due, the delivery's
+// current results gone (enteringResults). The landing's re-entry and a Guard Fix (workflow-guard-fix.ts).
+export function withFixDue(workflow: EffectiveWorkflow, checkpoint: WorkflowCheckpointV1): WorkflowCheckpointV1 {
+  return { ...checkpoint, context: { ...checkpoint.context, facts: { ...checkpoint.context.facts, fix_due: true } }, results: enteringResults(workflow, checkpoint) };
+}
+
 // The checkpoint moved back to the fix step for the landing, the pushed delivery's current results
 // cleared, and the Fix's attempt begun (the file's header). The decision's ID is published with the
 // job's change to working. Throws what the store refuses (the budget's refusal at the begin too).
@@ -290,8 +296,7 @@ export async function enterFix(ports: WorkflowPorts, route: LandingRoute, job: J
   const decision: WorkflowDecision = { source: positionOf(checkpoint), findings: [], iterationDelta: 0, kind: 'back', to: FIX_STEP, rule: { kind: 'entry' } };
   await store.stageDecision(id, decision);
   await store.amend((next) => {
-    next.context.facts = { ...next.context.facts, fix_due: true };
-    next.results = enteringResults(workflow, next);
+    Object.assign(next, withFixDue(workflow, next));
     return true;
   });
   const applied = await store.applyDecision(id);

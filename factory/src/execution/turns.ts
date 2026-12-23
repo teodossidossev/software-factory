@@ -8,7 +8,7 @@ import { type ImageRef, jobAttachment, type ResolvedImage, resolveTaskImages, sa
 import { targetBranch } from '../continues.js';
 import type { DecisionNote } from '../decision-records.js';
 import { FactoryError } from '../errors.js';
-import { checkStagedState, type FixStage, hasStagedFix, sameTaskBase, stagedFix, withoutPointerSuffixes } from '../fix-history.js';
+import { checkStagedState, type FixStage, hasStagedFix, headingTitle, sameTaskBase, stagedFix, withoutPointerSuffixes } from '../fix-history.js';
 import { runGit } from '../git.js';
 import { worktreeTree } from '../guard.js';
 import { attachWorktree, branchFree, checkBranchFree, isAncestor } from '../handoff.js';
@@ -505,10 +505,9 @@ export class TurnsPart {
     // No turn while the user's checkout holds the branch; nothing is written before.
     const free = job;
     await this.#locks.gitLocked(workspaceName, () => checkBranchFree(workspace.workCheckout, free.worktree, free.branch, ticket));
-    // A fresh fix round gives the images the Task file refers to now, read as a Resume reads them:
-    // one that cannot be used refuses the Fix (attachment_invalid) before anything is written. Fresh:
-    // the workflow Fix step's session (workflow-dispatch-steps.ts), else fix_session, or a session whose scratch the run's pin released.
-    const fresh = (await this.#settings.steps?.override(job, 'fix'))?.fresh ?? (job.fix_session === 'fresh' || (await sessionReleased(this.#store.jobs, job)));
+    // Fresh: the workflow Fix step's session setting (freshAt before a Guard Fix's entry), else fix_session or a released scratch; its images are checked before any write.
+    const guard = (staged === undefined ? title : headingTitle(((await this.#store.jobs.readFix(workspaceName, ticket, { kind: 'iteration', n: job.iteration })) ?? '').split('\n')[0]!)) === 'Guard';
+    const fresh = (await this.#settings.steps?.override(job, 'fix'))?.fresh ?? (guard ? await this.#settings.steps?.freshAt?.(job) : undefined) ?? (job.fix_session === 'fresh' || (await sessionReleased(this.#store.jobs, job)));
     const images = fresh ? await resolveTaskImages(workspace.workCheckout, ticket, await readTask(workspace, ticket)) : undefined;
     if (job.state === 'ready_for_human_review') {
       job = await this.#reopen(job, workspace);
@@ -523,6 +522,7 @@ export class TurnsPart {
     // records those (the saved note, never a retry's regenerated one); a batch's Settle is recorded once its ledger is written (src/user-actions.ts recordBatchSettles).
     const stage: FixStage = staged ?? { ledger: ledger ?? null, action: fromTests ? 'tests' : 'fix', by: byUser ? 'you' : 'factory', counts: { ...counts, ...judged }, ...(note === undefined ? {} : { note }) };
     const appended = await appendKeyedFix(workspace, this.#store.jobs, this.#history, job, fix, content, title, stage);
+    if (headingTitle(appended.fullFix.split('\n')[0]!) === 'Guard') await this.#settings.steps?.enterGuardFix?.(job); // saved: a workflow run enters its Fix step
     const applied = (await this.#store.jobs.readFixLedger(workspaceName, ticket, fix)) ?? stage;
     if (applied.ledger !== null) {
       await journaledLedger(this.#store.jobs, job, 'fix', () => ({ ledger: applied.ledger! }));

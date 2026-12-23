@@ -183,8 +183,8 @@ export async function preload(text: string): Promise<{ env: Record<string, strin
   const mark = join(dir, 'died');
   const from = (path: string): string => JSON.stringify(new URL(path, import.meta.url).href);
   await writeFile(join(dir, 'preload.mjs'), `import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { Core } from ${from('../src/execution/core.js')};
-import { WorkflowCheckpointStore } from ${from('../src/workflow-checkpoint.js')};
+import { Core } from ${from('../../src/execution/core.js')};
+import { WorkflowCheckpointStore } from ${from('../../src/workflow-checkpoint.js')};
 const dead = () => existsSync(${JSON.stringify(mark)});
 const die = () => {
   if (!dead()) {

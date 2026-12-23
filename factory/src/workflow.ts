@@ -24,7 +24,7 @@
 // planning.plan_revision the plan revision's patch on its plan_revision stage, field by field,
 // planning.approval the plan approval's mode on its approval stage (required is refused for the
 // factory's own workspace, FACTORY_WORKSPACE, whose approval stays advisory) and planning.request
-// the plan source on its request stage.
+// the plan source on its request stage; limits replaces the template's limits it names.
 //
 // A Task's overrides (src/task-workflow.ts) patch the result as a third layer: each sets one field
 // of a step of the effective flow, an inserted one too, and is cited by its one-based entry. Every
@@ -74,8 +74,8 @@ export function formatDiagnostic(diagnostic: Diagnostic): string {
   return `${diagnostic.file}${at}: ${diagnostic.path}: ${diagnostic.message}`;
 }
 
-// The validated merged template: the template's limits and transitions in their order (an overlay
-// or a Task's overrides change neither), its parallel groups' join filled in. The evaluator's input
+// The validated merged template: its transitions in their order (an overlay or a Task's overrides
+// change none; the limits only an overlay's), its parallel groups' join filled in. The evaluator's input
 // (src/workflow-evaluator.ts).
 export type EffectiveWorkflow = Template;
 
@@ -96,6 +96,8 @@ export type LoadedWorkflow = {
   template: string;
   overlay?: string;
   task?: string;
+  // The limits the overlay sets, by field, whatever their value (the template's own number too), when it sets any.
+  overlayLimits?: readonly string[];
   // Each layer's effective workflow, built afresh from the sources read once, with the hook's
   // change checked; a WorkflowError carries the diagnostics.
   layers: (hook?: LayerHook) => CheckedLayer[];
@@ -373,7 +375,7 @@ export function validateEffectiveWorkflow(value: unknown, legacy = false): Effec
   return checkTemplate(value, (problems) => new WorkflowError(problems.map((problem) => ({ file: 'workflow', path: fieldPath(problem.path), message: problem.message }))), undefined, legacy);
 }
 
-// The overlay merged into root (the template's adopted copy), in place: its budget fuse switch, its
+// The overlay merged into root (the template's adopted copy), in place: its limits, its
 // bindings, its step patches and its inserts. Diagnostics for patches and inserts that name no fitting step.
 function merge(root: Template, overlay: Source, provenance: WeakMap<object, Provenance>): void {
   const value = overlaySchema.parse(overlay.value);
@@ -383,8 +385,8 @@ function merge(root: Template, overlay: Source, provenance: WeakMap<object, Prov
     provenance.get(target)!.fields.set(field, origin);
   };
   const problems: Diagnostic[] = previewTargets(root, value.steps ?? {}).map((id) => diagnostic({ source: overlay, path: ['steps', id, 'preview'] }, PREVIEW_TARGET_ONLY));
-  if (value.limits !== undefined) { // the budget fuse's switch, an explicit false too, cited at its overlay field
-    record(root.limits, 'calibrated_budget', value.limits.calibrated_budget, ['limits', 'calibrated_budget']);
+  for (const [field, limit] of Object.entries(value.limits ?? {})) { // the limits supplied alone, an explicit false or 0 too, each cited at its overlay field
+    record(root.limits, field, limit, ['limits', field]);
   }
   for (const map of ['executors', 'actions', 'commands', 'decisions', 'hooks'] as const) {
     const entries = value.bindings?.[map];
@@ -660,8 +662,9 @@ function build(templateId: string, templateText: string, overlay: Source | undef
   if (overlay !== undefined && checkInput(overlay, overlaySchema, templateOnly).extends !== templateId) {
     throw new WorkflowError([diagnostic({ source: overlay, path: ['extends'] }, 'Unknown template.')]);
   }
+  const { limits, planning } = overlay === undefined ? {} : overlaySchema.parse(overlay.value);
   // The factory's own workspace keeps the plan approval advisory: required is refused, saved or supplied.
-  if (overlay !== undefined && workspace === FACTORY_WORKSPACE && overlaySchema.parse(overlay.value).planning?.approval?.mode === 'required') {
+  if (overlay !== undefined && workspace === FACTORY_WORKSPACE && planning?.approval?.mode === 'required') {
     throw new WorkflowError([diagnostic({ source: overlay, path: ['planning', APPROVAL_STAGE, 'mode'] }, FACTORY_APPROVAL_ADVISORY)]);
   }
   const layers: { layer: Layer; label: string }[] = [
@@ -674,6 +677,7 @@ function build(templateId: string, templateText: string, overlay: Source | undef
   }
   return {
     workflow, template: template.label, ...(overlay !== undefined ? { overlay: overlay.label } : {}), ...(taskSource !== undefined ? { task: taskSource.label } : {}),
+    ...(limits !== undefined ? { overlayLimits: Object.keys(limits) } : {}),
     layers: (hook) => layers.map(({ layer, label }) => ({ layer, label, workflow: compose(sources, layer, hook) })),
   };
 }

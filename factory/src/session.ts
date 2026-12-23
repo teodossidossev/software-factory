@@ -50,12 +50,13 @@ export interface SessionOptions {
   // Claude Code's sandbox for every turn, and the bwrap wrapper of its process (session-wrapper.ts)
   // under the path denials' lists; undefined (SF_SANDBOX=off) runs without either, as the gate does.
   sandbox?: SandboxSettings | undefined;
-  // The model option of query(); undefined leaves the user's Claude Code default. turnModel: each turn's own in its
-  // place, asked once as the turn starts and kept over its sandbox restarts.
+  // The model option of query(); undefined leaves the user's Claude Code default.
   model?: string | undefined;
-  turnModel?: (() => Promise<string | undefined>) | undefined;
-  // Continuations after a turn limit per chain (SF_TURN_LIMIT_CONTINUES); default 0.
+  // Continuations after a turn limit per chain; default 0.
   turnLimitContinues?: number | undefined;
+  // Each turn's own model, maxTurns and turnLimitContinues in place of those above, asked once as the turn starts and
+  // kept over its sandbox restarts and to its turn limit.
+  turnOptions?: (() => Promise<TurnOptions>) | undefined;
   // Builds the session's path denials (src/sandbox-denials.ts) for its temporary folder and the files the turn's guarded launch
   // mounts (launchMounts; none without one): called by the first turn before its query(), and again by a turn whose launch mounts
   // others; its tools go on top of every prompt's deny list, its sandbox lists and claudeTmp into the sandbox settings of every
@@ -86,6 +87,8 @@ export interface SessionOptions {
   // A workflow claim's guarded launch, asked again for each turn (src/execution/workflow-agent-launch.ts); none: the classic wrapper.
   agentLaunch?: (() => Promise<AgentLaunch | undefined>) | undefined;
 }
+
+export type TurnOptions = Pick<SessionOptions, 'model' | 'maxTurns' | 'turnLimitContinues'>;
 
 // After a turn's result, Claude Code ends its stream unless something keeps it alive (a background
 // task, which SESSION_SHELL_ENV turns off): past this grace time the session ends the process,
@@ -312,6 +315,8 @@ export class ImplementerSession {
   #tmp: string | undefined;
   // The turn running (or last run): the model it requests, and the SDK's last result and its init's model.
   #seen: { requested?: string | undefined; result?: SDKResultMessage; model?: string } = {};
+  // The options the turn running (or last run) took (turnOptions, else the session's).
+  #turnOptions: TurnOptions;
   // The session's running USD total after the last turn; null when unknown (a resumed session's
   // first turn in this driver, a turn without one).
   #costTotal: number | null = null;
@@ -319,7 +324,7 @@ export class ImplementerSession {
   #settled: SettledTurn | undefined;
 
   constructor(options: SessionOptions, hooks: SessionHooks) {
-    this.#options = options;
+    this.#options = this.#turnOptions = options;
     this.#hooks = hooks;
     this.#sessionId = options.sessionId;
   }
@@ -484,7 +489,7 @@ export class ImplementerSession {
     if (this.#hooks.turnLimit === undefined) {
       return undefined;
     }
-    const allowed = this.#options.turnLimitContinues ?? 0;
+    const allowed = this.#turnOptions.turnLimitContinues ?? 0;
     const answer = await this.#hooks.turnLimit({ calls: [...this.#calls], continued: turn.continued, allowed });
     if ('stop' in answer) {
       return answer.stop;
@@ -574,11 +579,11 @@ export class ImplementerSession {
     return failure === undefined ? undefined : sandboxFailure(failure, (wrapper as WrappedSpawn).vanished(), undefined, undefined, (wrapper as WrappedSpawn).configBindFailure());
   }
 
-  // The turn's model asked and its prompt told once, then the start, begun again as restartOnVanished says; each restart goes to sandboxRestarted.
+  // The turn's options asked and its prompt told once, then the start, begun again as restartOnVanished says; each restart goes to sandboxRestarted.
   async #turn(next: Queued, attempt: string): Promise<TurnResult> {
-    const { model, turnModel } = this.#options;
     this.#calls = [];
-    this.#seen.requested = turnModel === undefined ? model : await turnModel();
+    this.#turnOptions = (await this.#options.turnOptions?.()) ?? this.#options;
+    this.#seen.requested = this.#turnOptions.model;
     await this.#hooks.prompt(next.prompt, next.continued, next.images, next.by, next.said, next.say, attempt, next.launch);
     return restartOnVanished("The Implementer's sandbox", () => this.#start(next, attempt), () => {
       this.#denials = this.#closed ? this.#denials : undefined;
@@ -657,7 +662,7 @@ export class ImplementerSession {
         ...IMPLEMENTER_SESSION_TOOLS,
         disallowedTools: [...disallowedTools, ...(denials?.tools ?? [])],
         ...(allowed.length > 0 ? { allowedTools: allowed } : {}),
-        maxTurns: this.#options.maxTurns,
+        maxTurns: this.#turnOptions.maxTurns,
         // A known startup failure (such as an unavailable sandbox) then ends with a result message.
         // Claude Code keeps its temporary files and sockets in the session's own folder.
         env: { ...environment, ...SESSION_SHELL_ENV, CLAUDE_CODE_STARTUP_FAILURE_RESULTS: '1', CLAUDE_CODE_TMPDIR: this.#tmp },

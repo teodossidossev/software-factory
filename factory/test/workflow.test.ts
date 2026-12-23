@@ -22,7 +22,7 @@ import { after, before, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
 import { parse as parseYaml } from 'yaml';
-import { type Config, settingSources } from '../src/config.js';
+import { type Config, loadEnvFile, settingSources } from '../src/config.js';
 import { NOT_SHOWN, projectWorkflowView, workflowCheckSettings, type WorkflowViewConfig } from '../src/dashboard-workflow.js';
 import type { Workspace, WorkspaceEntry } from '../src/registry.js';
 import { TASK_POINTS } from '../src/jobs.js';
@@ -32,10 +32,10 @@ import { evaluateSequential } from '../src/workflow-evaluator.js';
 import { taskWorkflow } from '../src/task-workflow.js';
 import { buildWorkflow, formatDiagnostic, loadWorkflow, validateEffectiveWorkflow, WorkflowError, workflowYaml } from '../src/workflow.js';
 import { type FloorReport, validateQualityFloor } from '../src/workflow-quality.js';
-import { approvalMode, type Group, isGroup, PATCH_FIELDS, planningSource, type Step, type Template, workflowJsonSchema } from '../src/workflow-schema.js';
+import { approvalMode, type Group, isGroup, LIMIT_NAMES, PATCH_FIELDS, planningSource, type Step, type Template, workflowJsonSchema } from '../src/workflow-schema.js';
 import { skillRegistryView } from '../src/workflow-skills.js';
 import { readPlanningSource } from '../src/planning-source.js';
-import { prepareWorkflowSnapshot, workflowSnapshotBytes, workflowSnapshotDigest, type WorkflowSnapshotV1 } from '../src/workflow-snapshot.js';
+import { parseSnapshot, prepareWorkflowSnapshot, resolveLimits, type SkillClaim, workflowSnapshotBytes, workflowSnapshotDigest, type WorkflowSnapshotV1 } from '../src/workflow-snapshot.js';
 import { E2E_FIX_ROUNDS } from '../src/e2e-command.js';
 import { TEST_FIX_ROUNDS } from '../src/test-command.js';
 import { STOCK_EDGES } from '../src/execution/workflow-dispatch-adapters.js';
@@ -2248,7 +2248,7 @@ test('the Design review: an approved Task may write the template; the stock step
   assert.deepEqual([after(enabled, {}), after(enabled, { design_review_due: false }), after(enabled, { design_review_due: true })], ['commit', 'commit', 'design_review']);
 });
 
-test('the budget fuse\'s switch: limits.calibrated_budget defaults to false (classic, a template without it); an overlay sets it with limits alone, an explicit false over a template\'s true; every other limit, a missing value or a non-boolean is refused at its overlay field; the JSON Schema has it', async () => {
+test('the budget fuse\'s switch: limits.calibrated_budget defaults to false (classic, a template without it); an overlay sets it with limits alone, an explicit false over a template\'s true; a limit no overlay may set, an empty limits or a non-boolean is refused at its overlay field; the JSON Schema has it', async () => {
   const { workflow: classic } = await loadWorkflow('demo', await settings());
   assert.equal(classic.limits.calibrated_budget, false);
   assert.equal(buildWorkflow('mini', mini([A])).workflow.limits.calibrated_budget, false);
@@ -2270,11 +2270,119 @@ test('the budget fuse\'s switch: limits.calibrated_budget defaults to false (cla
   }
   const empty = 'schema_version: 1\nextends: mini\nlimits: {}\n';
   assert.deepEqual(failureSync(() => buildWorkflow('mini', opted, { workspace: 'demo', text: empty })).map((line) => line.replace(/^workflows\/demo\.yaml:\d+:\d+: /, '')), ['limits.calibrated_budget: Required field is missing.']);
-  // The generated schema: the template's limits take it (optional), the overlay's limits require it alone.
-  const options = workflowJsonSchema().oneOf as Array<{ properties: { limits: { properties: Record<string, { type?: string }>; required?: string[]; additionalProperties?: boolean } } }>;
+  // The same words at a workflow claim and a classic one.
+  for (const skills of [NO_SKILLS, undefined]) {
+    const lines = await failure(async () => prepareWorkflowSnapshot(WORKSPACE, await limitConfig({}), taskText(), undefined, await settings(limitsOverlay('')), skills));
+    assert.deepEqual(lines.map((line) => line.replace(/^workflows\/demo\.yaml:\d+:\d+: /, '')), ['limits.calibrated_budget: Required field is missing.']);
+  }
+  // The generated schema: both files' limits take it (optional), the overlay's beside the resolved limits, at least one field in all.
+  const options = workflowJsonSchema().oneOf as Array<{ properties: { limits: { properties: Record<string, { type?: string }>; required?: string[]; additionalProperties?: boolean; minProperties?: number } } }>;
   assert.equal(options[0]!.properties.limits.properties.calibrated_budget!.type, 'boolean');
   assert.ok(!(options[0]!.properties.limits.required ?? []).includes('calibrated_budget'));
-  assert.deepEqual([Object.keys(options[1]!.properties.limits.properties), options[1]!.properties.limits.required, options[1]!.properties.limits.additionalProperties], [['calibrated_budget'], ['calibrated_budget'], false]);
+  const overlaid = options[1]!.properties.limits;
+  assert.deepEqual([Object.keys(overlaid.properties), overlaid.required, overlaid.additionalProperties, overlaid.minProperties], [['calibrated_budget', ...LIMIT_NAMES], undefined, false, 1]);
+  assert.deepEqual(overlaid.properties.implementer_turn_limit_continues, { type: 'integer', minimum: 0, maximum: 10 });
+});
+
+const limitsOverlay = (limits: string, id = 'classic'): string => `schema_version: 1\nextends: ${id}\nlimits: {${limits}}\n`;
+
+test('an overlay\'s turn limits: each merged alone over the template\'s, the budget switch kept; the template\'s validators and the setting\'s most continuations hold; resolved_limits is no field of a workflow file', async () => {
+  const { workflow: classic } = await loadWorkflow('demo', await settings());
+  const loaded = async (limits: string): Promise<[Template['limits'], readonly string[] | undefined]> => {
+    const { workflow, overlayLimits } = await loadWorkflow('demo', await settings(limitsOverlay(limits)));
+    return [workflow.limits, overlayLimits];
+  };
+  assert.equal((await loadWorkflow('demo', await settings())).overlayLimits, undefined);
+  assert.deepEqual(await loaded('review_max_turns: 12'), [{ ...classic.limits, review_max_turns: 12 }, ['review_max_turns']]);
+  assert.deepEqual(await loaded('implementer_turn_limit_continues: 0'), [{ ...classic.limits, implementer_turn_limit_continues: 0 }, ['implementer_turn_limit_continues']]);
+  // The template's own number is still the overlay's.
+  assert.deepEqual(await loaded('implementer_max_turns: 150'), [classic.limits, ['implementer_max_turns']]);
+  assert.deepEqual((await loaded('calibrated_budget: false, implementer_turn_limit_continues: 10'))[0], { ...classic.limits, calibrated_budget: false, implementer_turn_limit_continues: 10 });
+  const opted = mini([A]).replace('codex_tokens: null}', 'codex_tokens: null, calibrated_budget: true}');
+  assert.deepEqual(buildWorkflow('mini', opted, { workspace: 'demo', text: limitsOverlay('review_max_turns: 5', 'mini') }).workflow.limits, { iterations: 3, cost_usd: 1.5, codex_tokens: null, calibrated_budget: true, review_max_turns: 5 });
+  for (const [field, value, message] of [
+    ['implementer_max_turns', '0', 'Must be greater than 0.'], ['implementer_max_turns', 'null', 'Expected number.'], ['review_max_turns', '1.5', 'Expected int.'], ['review_max_turns', '"9"', 'Expected number.'],
+    ['implementer_turn_limit_continues', '-1', 'Must be at least 0.'], ['implementer_turn_limit_continues', '11', 'Must be at most 10.'], ['stalled_review_rounds', '2', 'Unknown field.'], ['resolved_limits', '[review_max_turns]', 'Unknown field.'],
+  ] as const) {
+    const text = limitsOverlay(`${field}: ${value}`);
+    assert.deepEqual(await failure(async () => loadWorkflow('demo', await settings(text))), [`workflows/demo.yaml:${at(text, field)}: limits.${field}: ${message}`], text);
+  }
+  const top = 'schema_version: 1\nextends: classic\nresolved_limits: [review_max_turns]\n';
+  assert.deepEqual(await failure(async () => loadWorkflow('demo', await settings(top))), [`workflows/demo.yaml:${at(top, 'resolved_limits')}: resolved_limits: Unknown field.`]);
+  for (const [text, path] of [[`resolved_limits: [review_max_turns]\n${mini([A])}`, 'resolved_limits'], [mini([A]).replace('codex_tokens: null}', 'codex_tokens: null, resolved_limits: [review_max_turns]}'), 'limits.resolved_limits']] as const) {
+    assert.deepEqual(await failure(() => buildWorkflow('mini', text)), [`mini.yaml:${at(text, 'resolved_limits')}: ${path}: Unknown field.`]);
+  }
+});
+
+// A workflow claim's skills, none selected.
+const NO_SKILLS: SkillClaim = { members: async () => new Set(), pins: async () => ({}) };
+// The factory's Config with the turn limits as env sets them, the environment file's values merged in as sf serve does.
+async function limitConfig(env: Record<string, string>, file = ''): Promise<Config> {
+  const path = join(await settings(), 'auth.env');
+  await writeFile(path, file);
+  const merged: NodeJS.ProcessEnv = { ...env };
+  loadEnvFile(merged, path);
+  const number = (name: string, fallback: number): number => Number(merged[name] ?? fallback);
+  return { ...BOTH, maxTurns: number('SF_MAX_TURNS', 150), turnLimitContinues: number('SF_TURN_LIMIT_CONTINUES', 1), reviewMaxTurns: number('SF_REVIEW_MAX_TURNS', 60), sources: settingSources(merged) };
+}
+async function claimed(config: Config, overlay?: string): Promise<{ bytes: Buffer; payload: WorkflowSnapshotV1 }> {
+  const bytes = await prepareWorkflowSnapshot(WORKSPACE, config, taskText(), undefined, await settings(overlay), NO_SKILLS);
+  return { bytes, payload: parseSnapshot(bytes, 'workflow').payload };
+}
+const turnLimits = ({ workflow: { limits } }: WorkflowSnapshotV1): unknown[] => LIMIT_NAMES.map((name) => limits[name]);
+
+test('a workflow claim freezes each turn limit on its own: the overlay\'s, else an explicit setting (the environment file\'s and 0 too), else the template\'s; a classic claim resolves none', async () => {
+  const smoke = { SF_MAX_TURNS: '40', SF_REVIEW_MAX_TURNS: '30' };
+  for (const [what, env, file, overlay, expected] of [
+    ['the smoke\'s settings, no overlay', smoke, '', undefined, [40, 1, 30]],
+    ['nothing set', {}, '', undefined, [150, 1, 60]],
+    ['a partial overlay', smoke, '', 'review_max_turns: 12', [40, 1, 12]],
+    ['the template\'s own number in the overlay', smoke, '', 'implementer_max_turns: 150', [150, 1, 30]],
+    ['an overlay\'s 0 over a setting', { SF_TURN_LIMIT_CONTINUES: '3' }, '', 'implementer_turn_limit_continues: 0', [150, 0, 60]],
+    ['an explicit 0', { SF_TURN_LIMIT_CONTINUES: '0' }, '', undefined, [150, 0, 60]],
+    ['the environment file\'s', {}, 'SF_MAX_TURNS=77\nSF_TURN_LIMIT_CONTINUES=0\n', undefined, [77, 0, 60]],
+    ['an empty setting', { SF_MAX_TURNS: '' }, '', 'calibrated_budget: false', [150, 1, 60]],
+  ] as const) {
+    const { payload } = await claimed(await limitConfig(env, file), overlay === undefined ? undefined : limitsOverlay(overlay));
+    assert.deepEqual([turnLimits(payload), payload.resolved_limits], [expected, LIMIT_NAMES], what);
+  }
+  // The other limits stay the template's.
+  const { workflow: classic } = await loadWorkflow('demo', await settings());
+  const { payload } = await claimed(await limitConfig(smoke));
+  assert.deepEqual(payload.workflow.limits, { ...classic.limits, implementer_max_turns: 40, review_max_turns: 30 });
+  // A classic claim: the limits as merged, no key, the digest the settings do not touch.
+  const plain = await prepare({ config: await limitConfig(smoke) });
+  assert.deepEqual([turnLimits(plain.payload), Object.hasOwn(plain.payload, 'resolved_limits'), plain.digest], [[150, 1, 60], false, (await prepare()).digest]);
+});
+
+test('resolveLimits: each limit with its source; a limit the template omits takes the factory\'s default, and a Config without sources sets nothing', async () => {
+  const config = await limitConfig({ SF_MAX_TURNS: '40' });
+  const { implementer_max_turns: _turns, implementer_turn_limit_continues: _continues, review_max_turns: _review, ...omitted } = (await loadWorkflow('demo', await settings())).workflow.limits;
+  assert.deepEqual(resolveLimits({ ...omitted, implementer_turn_limit_continues: 2 }, [], config), [
+    { field: 'implementer_max_turns', value: 40, source: 'environment' }, { field: 'implementer_turn_limit_continues', value: 2, source: 'template' }, { field: 'review_max_turns', value: 60, source: 'default' },
+  ]);
+  const { sources: _sources, ...sourceless } = config;
+  assert.deepEqual(resolveLimits({ ...omitted, implementer_max_turns: 9, review_max_turns: 8 }, ['review_max_turns'], sourceless).map(({ value, source }) => [value, source]), [[9, 'template'], [1, 'default'], [8, 'overlay']]);
+});
+
+test('a snapshot\'s resolved_limits read back: a nonempty list of registered limits in their order, each in workflow.limits; any other shape, or one on a classic job, is malformed; a snapshot without it is read as it is', async () => {
+  const { payload } = await claimed(await limitConfig({}));
+  const read = (resolved: unknown, engine: 'classic' | 'workflow' | undefined = 'workflow', change: (limits: Template['limits']) => void = () => undefined): WorkflowSnapshotV1 => {
+    const { resolved_limits: _own, ...rest } = structuredClone(payload);
+    change(rest.workflow.limits);
+    const next = { ...rest, ...(resolved !== undefined ? { resolved_limits: resolved } : {}) } as WorkflowSnapshotV1;
+    return parseSnapshot(Buffer.from(JSON.stringify({ digest: workflowSnapshotDigest(next), payload: next })), engine).payload;
+  };
+  for (const valid of [LIMIT_NAMES, ['review_max_turns'], ['implementer_max_turns', 'review_max_turns']]) {
+    assert.deepEqual(read(valid).resolved_limits, valid);
+  }
+  assert.equal(Object.hasOwn(read(undefined), 'resolved_limits'), false);
+  assert.equal(Object.hasOwn(read(undefined, 'classic'), 'resolved_limits'), false);
+  for (const invalid of [[], null, 'review_max_turns', { 0: 'review_max_turns' }, [1], ['iterations'], ['review_max_turns', 'review_max_turns'], ['review_max_turns', 'implementer_max_turns'], [...LIMIT_NAMES, 'stalled_gate_rounds']]) {
+    assert.throws(() => read(invalid), { code: 'snapshot_malformed' }, JSON.stringify(invalid));
+  }
+  assert.throws(() => read(['review_max_turns'], 'workflow', (limits) => void delete limits.review_max_turns), { code: 'snapshot_malformed' });
+  assert.throws(() => read(['review_max_turns'], 'classic'), { code: 'snapshot_malformed' });
 });
 
 test('ADR 0006, Snapshot and restart: the delivery exception stays as it was, followed by the dated approval of the rebase conflict at Commit on the workflow engine, its pickup stop and its holds\' Restart and Abort', async () => {

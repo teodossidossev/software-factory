@@ -23,7 +23,10 @@
 // command_fingerprints, in that order, and on a workflow claim skill_pins after them (the pins of
 // its skills, src/workflow-skills.ts: by source ID its commit, content_sha256 and registered
 // skills map; {} for none); a classic claim's payload has no skill_pins, so its digest is as it
-// was. An opted-in workflow claim (limits.calibrated_budget) adds budget_fuse last
+// was. A workflow claim also resolves the limits of LIMIT_POLICIES (resolveLimits), writes their
+// numbers into workflow.limits and names them in resolved_limits: a launch trusts only the fields
+// named there, never another number of workflow.limits, which may be the template's alone. A classic
+// claim resolves none. An opted-in workflow claim (limits.calibrated_budget) adds budget_fuse last
 // (src/workflow-budget.ts's FrozenBudgetFuse); a classic or opted-out claim has none. A workflow
 // claim with a design claim adds design_principles (src/workflow-principles.ts's DesignPrinciples),
 // checked on read for its shape and consistency, and refused on a classic job; any other has none. The digest is the lowercase SHA-256 of the payload as
@@ -34,8 +37,9 @@
 // Read back (readWorkflowSnapshot), the file is verified before anything trusts it: opened as a
 // regular file with one link, never through a symbolic link, its digest recomputed and its
 // payload checked field by field, the workflow by the loader's own checks, skill_pins (when there)
-// by its schema and against the workflow's selection (skillPinsProblem), budget_fuse by its schema
-// and against the budget switch and the job's frozen engine (parseSnapshot).
+// by its schema and against the workflow's selection (skillPinsProblem), resolved_limits against the
+// registered limits, the workflow's own and the job's frozen engine, budget_fuse by its schema and
+// against the budget switch and that engine (parseSnapshot).
 import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
 import { type FileHandle, lstat, mkdir, open } from 'node:fs/promises';
@@ -48,7 +52,7 @@ import { parseFrontMatter, TASK_DIR, type TaskReview } from './task-file.js';
 import { taskWorkflow } from './task-workflow.js';
 import { type CapCheck, type CheckedLayer, type Diagnostic, type Layer, type LayerHook, type LoadedWorkflow, loadWorkflow, type SkillMembers, validateEffectiveWorkflow, WorkflowError } from './workflow.js';
 import { type Floor, type FloorReport, validateQualityFloor } from './workflow-quality.js';
-import { type Group, isGroup, type Step, type Template } from './workflow-schema.js';
+import { declaredLimit, factoryLimit, type Group, isGroup, LIMIT_NAMES, type LimitConfig, type LimitName, type Limits, limitSetting, type LimitValue, type Step, type Template } from './workflow-schema.js';
 import { type SkillPins, skillPinsProblem, skillPinsSchema } from './workflow-skills.js';
 import { budgetFuseSchema, type FrozenBudgetFuse } from './workflow-budget.js';
 import { type DesignPrinciples, parseDesignPrinciples } from './workflow-principles.js';
@@ -71,6 +75,9 @@ export type WorkflowSnapshotV1 = {
   command_fingerprints: Record<string, string | null>;
   // A workflow claim's skill pins (the file's header); absent on a pinless snapshot.
   skill_pins?: SkillPins;
+  // The fields of workflow.limits a workflow claim resolved, in LIMIT_NAMES' order; absent on a
+  // classic claim and a snapshot that resolved none.
+  resolved_limits?: LimitName[];
   // An opted-in workflow claim's budget fuse (src/workflow-budget.ts); absent on a classic claim and
   // an opted-out one.
   budget_fuse?: FrozenBudgetFuse;
@@ -84,6 +91,34 @@ export interface SkillClaim {
   members: SkillMembers;
   pins(workflow: Template): Promise<SkillPins>;
 }
+
+// Where a resolved limit comes from: the workspace's overlay, a setting the environment sets, the
+// template, or the factory's default.
+export type LimitSource = 'overlay' | 'environment' | 'template' | 'default';
+export type ResolvedLimit<F extends LimitName = LimitName> = { [N in F]: { field: N; value: LimitValue<N>; source: LimitSource } }[F];
+
+// Each limit of LIMIT_POLICIES resolved on its own, in their order: the overlay's value (overlaid:
+// the fields it sets, LoadedWorkflow.overlayLimits; limits: the merged workflow's), else the
+// setting's when Config.sources says the environment sets it (an explicit 0 too; a source not known
+// counts as not set), else the template's, else the factory's default.
+export function resolveLimits(limits: Limits, overlaid: readonly string[], config: LimitConfig & Pick<Config, 'sources'>): ResolvedLimit[] {
+  const resolve = <N extends LimitName>(field: N): ResolvedLimit<N> => {
+    const declared = declaredLimit(field, limits);
+    if (declared !== undefined && overlaid.includes(field)) {
+      return { field, value: declared, source: 'overlay' };
+    }
+    if (config.sources?.[limitSetting(field)] === 'environment') {
+      return { field, value: factoryLimit(field, config), source: 'environment' };
+    }
+    return declared !== undefined ? { field, value: declared, source: 'template' } : { field, value: factoryLimit(field, config), source: 'default' };
+  };
+  return LIMIT_NAMES.map((field) => resolve(field));
+}
+
+// Whether a payload's resolved_limits has the claim's shape: at least one registered limit, each once
+// in LIMIT_NAMES' order, each with its value in the workflow's limits.
+const resolvedLimitsValid = (value: unknown, limits: Limits): value is LimitName[] => Array.isArray(value) && value.length > 0
+  && canonical(value) === canonical(LIMIT_NAMES.filter((name) => value.includes(name))) && (value as LimitName[]).every((name) => limits[name] !== undefined);
 
 const CLASSIC = 'classic';
 const FLOOR_TEXT: Record<Floor, string> = { tests: 'the tests', e2e: 'the e2e specs', review: 'a review', evidence: 'the evidence check' };
@@ -204,6 +239,8 @@ export interface VerifiedSnapshot {
 // applied: on a workflow whose limits.calibrated_budget is on, by its schema; a fuse on one that is off,
 // or on a job claimed on the classic engine, is malformed, and so is a missing one where engine (the
 // job's frozen engine) is workflow and the budget on. Without engine, either is accepted.
+// resolved_limits (resolvedLimitsValid): another shape, or one on a job claimed on the classic engine,
+// is malformed; a missing one is accepted on every engine.
 export function parseSnapshot(bytes: Buffer, engine?: SnapshotEngine): VerifiedSnapshot {
   const malformed = (): FactoryError => stateError('snapshot', 'malformed');
   const value = parseStateJson(bytes, 'snapshot');
@@ -220,7 +257,8 @@ export function parseSnapshot(bytes: Buffer, engine?: SnapshotEngine): VerifiedS
   const pinned = Object.hasOwn(payload, 'skill_pins');
   const fused = Object.hasOwn(payload, 'budget_fuse');
   const designed = Object.hasOwn(payload, 'design_principles');
-  if (!hasKeys(payload, [...PAYLOAD_KEYS, ...(pinned ? ['skill_pins'] : []), ...(fused ? ['budget_fuse'] : []), ...(designed ? ['design_principles'] : [])])) {
+  const limited = Object.hasOwn(payload, 'resolved_limits');
+  if (!hasKeys(payload, [...PAYLOAD_KEYS, ...(pinned ? ['skill_pins'] : []), ...(limited ? ['resolved_limits'] : []), ...(fused ? ['budget_fuse'] : []), ...(designed ? ['design_principles'] : [])])) {
     throw malformed();
   }
   const design = designed ? parseDesignPrinciples(payload.design_principles) : undefined;
@@ -252,6 +290,10 @@ export function parseSnapshot(bytes: Buffer, engine?: SnapshotEngine): VerifiedS
   if (pins !== undefined && (!pins.success || skillPinsProblem(workflow, pins.data) !== undefined)) {
     throw malformed();
   }
+  const resolved = payload.resolved_limits;
+  if (limited && (engine === 'classic' || !resolvedLimitsValid(resolved, workflow.limits))) {
+    throw malformed();
+  }
   const fuse = fused ? budgetFuseSchema.safeParse(payload.budget_fuse) : undefined;
   const budgeted = workflow.limits.calibrated_budget;
   if ((fuse !== undefined && (!fuse.success || !budgeted || engine === 'classic')) || (fuse === undefined && budgeted && engine === 'workflow')) {
@@ -261,7 +303,7 @@ export function parseSnapshot(bytes: Buffer, engine?: SnapshotEngine): VerifiedS
     digest: value.digest,
     payload: {
       schema_version: 1, template_id: workflow.id, workflow, required_check_ids: checks as RequiredCheck[], floor_gaps: gaps as 'review'[], command_fingerprints: prints as Record<string, string | null>,
-      ...(pins?.success === true ? { skill_pins: pins.data } : {}), ...(fuse?.success === true ? { budget_fuse: fuse.data as FrozenBudgetFuse } : {}), ...(design !== undefined ? { design_principles: design } : {}),
+      ...(pins?.success === true ? { skill_pins: pins.data } : {}), ...(limited ? { resolved_limits: resolved as LimitName[] } : {}), ...(fuse?.success === true ? { budget_fuse: fuse.data as FrozenBudgetFuse } : {}), ...(design !== undefined ? { design_principles: design } : {}),
     },
   };
 }
@@ -468,24 +510,30 @@ export async function validateWorkflowLayers(
 // The bytes of workflow.snapshot.json for a job of the workspace from the Task's text (content)
 // and its review key: the effective workflow checked at every layer, settled and validated
 // (validateWorkflowLayers). skills: a workflow claim's (SkillClaim): its layers' skills checked
-// against the registry and the settled selection pinned into skill_pins; without it (a classic
-// claim) the snapshot is pinless and neither the registry nor a bundle is read. A WorkflowError
-// carries the diagnostics.
+// against the registry, the settled selection pinned into skill_pins and the limits resolved and
+// frozen (resolveLimits, resolved_limits); without it (a classic claim) the snapshot is pinless with
+// the limits as merged, and neither the registry nor a bundle is read. A WorkflowError carries the
+// diagnostics.
 export async function prepareWorkflowSnapshot(workspace: Workspace, config: Config, content: string, review: TaskReview | undefined, configRoot: string = configDir(), skills?: SkillClaim): Promise<Buffer> {
-  const { settled, floorGaps } = await validateWorkflowLayers(workspace, config, content, review, { configRoot, ...(skills !== undefined ? { members: skills.members } : {}) });
+  const { loaded, settled, floorGaps } = await validateWorkflowLayers(workspace, config, content, review, { configRoot, ...(skills !== undefined ? { members: skills.members } : {}) });
   const workflow = settled.layers.at(-1)!.workflow;
-  return workflowSnapshotBytes(workflow, settled.reports.at(-1)!, floorGaps, workspace, skills === undefined ? undefined : await skills.pins(workflow));
+  const report = settled.reports.at(-1)!;
+  if (skills === undefined) {
+    return workflowSnapshotBytes(workflow, report, floorGaps, workspace);
+  }
+  return workflowSnapshotBytes(workflow, report, floorGaps, workspace, { pins: await skills.pins(workflow), limits: resolveLimits(workflow.limits, loaded.overlayLimits ?? [], config) });
 }
 
 // The file's bytes from the settled workflow, its floor report and gaps, and a workflow claim's
-// pins. The template's planning (the stages before the job) is left out before the payload is
+// pins and resolved limits, whose values replace the workflow's. The template's planning (the stages before the job) is left out before the payload is
 // serialized and hashed: the job never runs it, and a difference in planning alone gives the same
 // bytes and digest.
-export function workflowSnapshotBytes(settled: Template, report: FloorReport, floorGaps: WorkflowSnapshotV1['floor_gaps'], workspace: Workspace, pins?: SkillPins): Buffer {
-  const { planning: _planning, ...workflow } = settled;
+export function workflowSnapshotBytes(settled: Template, report: FloorReport, floorGaps: WorkflowSnapshotV1['floor_gaps'], workspace: Workspace, claim?: { pins: SkillPins; limits: readonly ResolvedLimit[] }): Buffer {
+  const { planning: _planning, ...merged } = settled;
+  const workflow: Template = claim === undefined ? merged : { ...merged, limits: { ...merged.limits, ...Object.fromEntries(claim.limits.map(({ field, value }) => [field, value])) } };
   const payload: WorkflowSnapshotV1 = {
     schema_version: 1, template_id: workflow.id, workflow, required_check_ids: requiredChecks(report), floor_gaps: floorGaps, command_fingerprints: fingerprints(workflow, workspace),
-    ...(pins !== undefined ? { skill_pins: pins } : {}),
+    ...(claim !== undefined ? { skill_pins: claim.pins, resolved_limits: claim.limits.map(({ field }) => field) } : {}),
   };
   return Buffer.from(`${JSON.stringify({ digest: workflowSnapshotDigest(payload), payload }, null, 2)}\n`, 'utf8');
 }

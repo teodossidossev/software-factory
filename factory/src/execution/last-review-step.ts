@@ -256,8 +256,8 @@ export class LastReviewStep {
   }
 
   // One session: the skill's copy, the input (the factory's copy of the Task file, the iteration's
-  // Patch, the copy's method), then the session (its step's model on the workflow engine, else
-  // SF_REVIEW_MODEL: workflow-step-model.ts; the review's settings, the job's path denials; no live
+  // Patch, the copy's method), then the session (its step's model and the job's review turn cap on the
+  // workflow engine, else the settings: workflow-step-model.ts; the review's settings, the job's path denials; no live
   // messages; as images only the iteration's dashboard screenshots, #screenshots).
   // Any error before the session ends is a failed one.
   // The output and a failure message are redacted; then the sandbox's leftovers go.
@@ -268,7 +268,7 @@ export class LastReviewStep {
     const worktree = job.worktree!;
     let skill: SkillCopy | null = null;
     let outcome: LastReviewOutcome;
-    const { model } = await launchModel({ store: this.#store, settings }, job, 'last_review');
+    const { model, maxTurns } = await launchModel({ store: this.#store, settings }, job, 'last_review');
     try {
       // A workflow claim's guarded launch (workflow-agent-launch.ts); none on a classic claim. A pin-bearing one's
       // skills are its step's pinned ones: no legacy copy (a success records skill null) and no review method.
@@ -285,7 +285,7 @@ export class LastReviewStep {
       const effort = (await settings.steps?.override(job, 'last_review'))?.effort ?? config.reviewEffort;
       const images = await this.#screenshots(job);
       outcome = await runLastReview(lastReviewPrompt({ ticket, iteration, task, patch, patchTruncated: meta.patch_truncated, method }), {
-        cwd: worktree, claudePath: config.claudePath, sandbox: config.sandbox, model, effort, maxTurns: config.reviewMaxTurns, signal: run.controller.signal, images,
+        cwd: worktree, claudePath: config.claudePath, sandbox: config.sandbox, model, effort, maxTurns, signal: run.controller.signal, images,
         pathDenials: (sessionTmp) => pathDenials({ session: 'job', workspace, checkout, worktree, stateDir: config.stateDir, worktreeRoot: config.worktreeRoot, sessionTmp }),
         ...launch,
       });

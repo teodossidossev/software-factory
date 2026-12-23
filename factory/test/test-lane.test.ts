@@ -2,8 +2,8 @@
 // held outside the factory (as the coordinator's scripts hold it) that makes a taker wait, a
 // waiting merge check that goes before a waiting test step, a mark held outside that holds test
 // steps back, an abort, a waiting merge check killed with SIGKILL (the mark is freed), two merge
-// checks before one test step, flock missing or failing (no host path in the message) and a
-// rejecting onWait. Each test has its state directory in a fresh temporary folder; they skip where
+// checks before one test step, flock missing or failing (no host path in the message), a
+// rejecting onWait and the mark held on its own (holdMergeCheckMark). Each test has its state directory in a fresh temporary folder; they skip where
 // flock --no-fork is not supported (util-linux before 2.38).
 import assert from 'node:assert/strict';
 import { type ChildProcess, spawn, spawnSync } from 'node:child_process';
@@ -13,7 +13,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { mock, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { TEST_LANE_FAILED, TEST_LANE_FILE, TEST_LANE_MERGE_CHECK_FILE, type TestLane, type TestLaneOptions, takeTestLane } from '../src/test-lane.js';
+import { holdMergeCheckMark, TEST_LANE_FAILED, TEST_LANE_FILE, TEST_LANE_MERGE_CHECK_FILE, type TestLane, type TestLaneOptions, takeTestLane } from '../src/test-lane.js';
 
 const SELF = fileURLToPath(import.meta.url);
 // The child mode of the SIGKILL test: this file takes the lane as a merge check in a process of
@@ -455,6 +455,71 @@ if (process.env[CHILD] !== undefined) {
         await held.release();
       }
     } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  const hold = (stateDir: string, extra: Partial<Parameters<typeof holdMergeCheckMark>[0]> = {}): Promise<TestLane | undefined> =>
+    holdMergeCheckMark({ stateDir, signal: new AbortController().signal, pollMs: POLL_MS, ...extra });
+
+  laneTest('TL-11: while the mark is held on its own a tests taker does not get the free lane, a merge check and a second hold do; after the release the tests taker gets it', async () => {
+    const dir = await folder();
+    const { lane, mark } = files(dir);
+    const marks: Array<TestLane | undefined> = [];
+    let held: TestLane | undefined;
+    try {
+      marks.push(await hold(dir), await hold(dir));
+      assert.ok(marks.every((each) => each !== undefined));
+      const { taking, told } = waiter(dir, 'tests');
+      await until(() => told.length > 0, 'the tests taker to be told');
+      assert.deepEqual(told, [MERGE_CHECK_FIRST]);
+      const check = await take(dir, 'merge_check');
+      assert.ok(check !== undefined);
+      await check.release();
+      // The merge check let its own mark go; the two held here still hold the tests taker back.
+      await marks[0]!.release();
+      assert.equal(await pendingAfter(taking, 6 * POLL_MS), true);
+      assert.equal(isFree(lane), true);
+      await marks[1]!.release();
+      held = await taking;
+      assert.ok(held !== undefined);
+      assert.equal(flockStatus(lane), 1);
+      assert.equal(isFree(mark), true);
+      assert.deepEqual(await helpers(mark), []);
+    } finally {
+      await Promise.all(marks.map((each) => each?.release()));
+      await held?.release();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  laneTest('TL-12: a hold of the mark waits while the mark is held exclusively; an abort ends its wait with undefined and leaves no helper; aborted at the call it starts none; a flock that is missing rejects', async () => {
+    const dir = await folder();
+    const { mark } = files(dir);
+    const outside = await holdOutside(mark, { line: false });
+    let held: TestLane | undefined;
+    try {
+      const controller = new AbortController();
+      const aborted = hold(dir, { signal: controller.signal });
+      const waiting = hold(dir);
+      assert.equal(await pendingAfter(Promise.race([aborted, waiting]), 4 * POLL_MS), true);
+      controller.abort();
+      assert.equal(await aborted, undefined);
+      await outside.release();
+      held = await waiting;
+      assert.ok(held !== undefined);
+      await held.release();
+      assert.deepEqual(await helpers(mark), []);
+      assert.equal(isFree(mark), true);
+      await rm(mark);
+      assert.equal(await hold(dir, { signal: controller.signal }), undefined);
+      assert.equal(existsSync(mark), false);
+      const empty = join(dir, 'empty');
+      await mkdir(empty);
+      await assert.rejects(hold(dir, { env: { PATH: empty } }), { code: TEST_LANE_FAILED, message: 'the test lane could not be taken: flock (util-linux) is not installed' });
+    } finally {
+      await outside.release();
+      await held?.release();
       await rm(dir, { recursive: true, force: true });
     }
   });

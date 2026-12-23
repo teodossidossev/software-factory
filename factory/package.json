@@ -31,6 +31,7 @@
   "devDependencies": {
     "@modelcontextprotocol/client": "2.4.0",
     "@types/node": "24.19.2",
+    "esbuild": "0.28.2",
     "playwright": "1.65.0",
     "typescript": "7.0.2"
   }

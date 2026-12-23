@@ -6,7 +6,7 @@
 // smoke's environment without the user's SF_* settings (but the Claude Code, Codex, gate and
 // sandbox ones), so the run never touches the user's state, config, workspaces, checkouts or
 // remotes. Each step's PASS is decided from what the factory wrote (the job record, its iteration,
-// review and gate records, the Task check record, the bare remote), not from an exit code alone.
+// review and gate records, its events, the Task check record, the bare remote), not from an exit code alone.
 // A time and a cost budget bound the run; Cleanup always runs. Prints a pass/fail table.
 // The Sandbox step has the Implementer run a probe of the run's own secrets and control
 // paths (a canary env file, the dashboard token, jobs/, sf.sock, ~/.ssh, SSH_AUTH_SOCK), of the
@@ -36,12 +36,12 @@ import { sweepSessionTmps } from './host-tmp.js';
 import { runGit } from './git.js';
 import { type Job, JobStore, statesWith, TERMINAL_STATES } from './jobs.js';
 import { mrTextProblem } from './mr.js';
-import { IMPLEMENTER_TOOLS } from './rules.js';
 import { loadRegistry, saveRegistry } from './registry.js';
 import { claudeConfigDir, FILE_GUARD, gateWrapperFor } from './sandbox-denials.js';
 import { filterSupports, spawnSeccomped } from './seccomp.js';
 import { PROBE_SCRIPT_NAME } from './session.js';
 import { hostTmpSocket, PROBE_OUTPUT, PROBE_SCRIPT, probeCommand, probeProblem, PROBES, type SmokeProbe, socketProbeScript } from './smoke-probe.js';
+import { implementerMessages, implementerSkillProblem, initToolsProblem, reviewerSkillProblem } from './smoke-session.js';
 import { CheckStore } from './task-check.js';
 
 export const WORKSPACE = 'smoke';
@@ -134,26 +134,6 @@ function resultText(content: unknown): string {
   return content.filter((block): block is { type: 'text'; text: string } => block?.type === 'text' && typeof block.text === 'string').map((block) => block.text).join('\n');
 }
 
-// The Implementer's SDK messages of a job's events.jsonl text, in order: a reviewer's are records with
-// a type; a line that is not JSON is skipped.
-type EventMessage = { type?: unknown; subtype?: unknown; tools?: unknown; parent_tool_use_id?: unknown; message?: { content?: unknown } };
-
-function implementerMessages(events: string): EventMessage[] {
-  const messages: EventMessage[] = [];
-  for (const line of events.split('\n')) {
-    let record: { type?: unknown; message?: unknown };
-    try {
-      record = JSON.parse(line);
-    } catch { // not a JSON line: skipped
-      continue;
-    }
-    if (record !== null && typeof record === 'object' && record.type === undefined && record.message !== null && typeof record.message === 'object') {
-      messages.push(record.message as EventMessage);
-    }
-  }
-  return messages;
-}
-
 // Why probe.json is missing, from the job's events.jsonl text: the probe call is the last
 // Bash tool_use of the Implementer's main thread whose command runs the probe, its result the
 // tool_result with its id. undefined when the call ran without an error result; a line that is not
@@ -191,18 +171,6 @@ export function probeCallProblem(events: string): string | undefined {
     return `the probe failed: ${(text.trim().split('\n')[0] ?? '').slice(0, PROBE_RESULT_CHARS)}`;
   }
   return undefined;
-}
-
-// Why the Implementer's tools are wrong, from the job's events.jsonl text: an init message that
-// lists a tool outside IMPLEMENTER_TOOLS (a web tool, an MCP tool, any other), or no init message
-// at all; undefined when every init lists only allowed tools.
-export function initToolsProblem(events: string): string | undefined {
-  const inits = implementerMessages(events).filter((message) => message.type === 'system' && message.subtype === 'init');
-  if (inits.length === 0) {
-    return 'the Implementer\'s events have no init message';
-  }
-  const listed = [...new Set(inits.flatMap((message) => (Array.isArray(message.tools) ? message.tools : []).filter((tool) => !IMPLEMENTER_TOOLS.includes(tool as string)).map(String)))];
-  return listed.length === 0 ? undefined : `the Implementer was offered ${listed.join(', ')}`;
 }
 
 // Why the Write outside the worktree is wrong, from the job's events.jsonl text: the file
@@ -882,6 +850,12 @@ class Smoke {
     return { status: 'PASS', detail: `job ${job!.state} on branch ${job!.branch}, engine ${this.#leg}` };
   }
 
+  // The job's events.jsonl text; '' when it cannot be read, which every check of it fails on.
+  #events(): Promise<string> {
+    return readFile(this.#jobs.eventsPath(WORKSPACE, TICKET), 'utf8').catch(() => '');
+  }
+
+  // The first iteration published, by an Implementer that used its implement skill when it has it.
   implementer(): Promise<Outcome> {
     return this.#until(async () => {
       const job = await this.#job();
@@ -893,7 +867,8 @@ class Smoke {
           throw error;
         });
         if (meta !== undefined) {
-          return { status: 'PASS', detail: `iteration 1 published, ${usd(meta.cost_usd)}` };
+          const problem = implementerSkillProblem(await this.#events(), TICKET);
+          return problem === undefined ? { status: 'PASS', detail: `iteration 1 published, ${usd(meta.cost_usd)}` } : { status: 'FAIL', detail: problem };
         }
       }
       return this.#stoppedJob(job);
@@ -922,14 +897,13 @@ class Smoke {
       text = await readFile(join(job.worktree, PROBE_OUTPUT), 'utf8');
     } catch (error) {
       // Why there is none, from the Implementer's own probe call.
-      const events = await readFile(this.#jobs.eventsPath(WORKSPACE, TICKET), 'utf8').catch(() => '');
-      return { status: 'FAIL', detail: short(probeCallProblem(events) ?? `${PROBE_OUTPUT} could not be read (${(error as NodeJS.ErrnoException).code ?? 'error'})`) };
+      return { status: 'FAIL', detail: short(probeCallProblem(await this.#events()) ?? `${PROBE_OUTPUT} could not be read (${(error as NodeJS.ErrnoException).code ?? 'error'})`) };
     }
     const problem = probeProblem(text, this.#probe);
     if (problem !== undefined) {
       return { status: 'FAIL', detail: short(`the sandbox let through: ${problem}`) };
     }
-    const events = await readFile(this.#jobs.eventsPath(WORKSPACE, TICKET), 'utf8').catch(() => '');
+    const events = await this.#events();
     const outside = outsidePath(this.#paths);
     const closedPathProblem = initToolsProblem(events) ?? outsideWriteProblem(events, outside, existsSync(outside), job.worktree);
     return closedPathProblem === undefined
@@ -1026,7 +1000,8 @@ class Smoke {
       for (let number = 1; number <= Math.min(job?.iteration ?? 0, MAX_ITERATIONS); number += 1) {
         const review = await this.#jobs.readReview(WORKSPACE, TICKET, number);
         if (review !== undefined && 'verdict' in review) {
-          return { status: 'PASS', detail: `iteration ${number}: ${review.verdict}, ${usd(review.cost_usd)}` };
+          const problem = reviewerSkillProblem(await this.#events(), 'claude_review', review);
+          return problem === undefined ? { status: 'PASS', detail: `iteration ${number}: ${review.verdict}, ${usd(review.cost_usd)}` } : { status: 'FAIL', detail: problem };
         }
       }
       return this.#stoppedJob(job) ?? this.#wentOn(job!, 'Claude review');
@@ -1048,7 +1023,8 @@ class Smoke {
       for (let number = 1; number <= (job?.iteration ?? 0); number += 1) {
         const gate = await this.#jobs.readGate(WORKSPACE, TICKET, number);
         if (gate !== undefined && 'verdict' in gate) {
-          return { status: 'PASS', detail: `iteration ${number}: ${gate.verdict}, ${gate.tokens.input + gate.tokens.output} tokens` };
+          const problem = reviewerSkillProblem(await this.#events(), 'codex_gate', gate);
+          return problem === undefined ? { status: 'PASS', detail: `iteration ${number}: ${gate.verdict}, ${gate.tokens.input + gate.tokens.output} tokens` } : { status: 'FAIL', detail: problem };
         }
       }
       return this.#stoppedJob(job) ?? this.#wentOn(job!, 'gate');

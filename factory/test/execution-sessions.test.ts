@@ -16,7 +16,7 @@ import { JobStore } from '../src/jobs.js';
 import { factoryPrompt } from '../src/prompts.js';
 import { prepareClaudeState } from '../src/session-wrapper.js';
 import { rolesOf } from '../src/skill-roles.js';
-import { initToolsProblem } from '../src/live-smoke.js';
+import { initToolsProblem } from '../src/smoke-session.js';
 import { DENIED_TOOLS, IMPLEMENTER_TOOLS } from '../src/rules.js';
 import { SESSION_TMP_PREFIX } from '../src/host-tmp.js';
 import { type IdleOutcome, IMPLEMENTER_SESSION_TOOLS, ImplementerSession, SESSION_SHELL_ENV, SMOKE_PROBE_RULE, SMOKE_TOOLS, sessionAllowedTools } from '../src/session.js';

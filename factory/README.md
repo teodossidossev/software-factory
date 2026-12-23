@@ -983,9 +983,11 @@ sf smoke [--keep] [--timeout-min N] [--budget-usd N]
 - **Models.** `SF_SMOKE_MODEL` (default `haiku`) is the Claude model of the Implementer, the
   review and the Task check; `SF_SMOKE_CODEX_MODEL` (default unset: Codex's own default) the gate's.
 - **Steps.** Setup, Task check (PASS when the check ran, ready or not ready: the verdict is in the
-  detail), Start, Implementer turn (iteration 1 published), Sandbox (SF-100, below), Gate sandbox
+  detail), Start, Implementer turn (iteration 1 published, and the Implementer used its `implement`
+  skill when it has it: Skills, below), Sandbox (SF-100, below), Gate sandbox
   (SF-125, below), Claude review (a `review.json` with a
-  verdict), Codex gate (a `gate.json` with a verdict; with the gate off it fails with `sf info`'s
+  verdict, by a review that used its `code-review` skill when it has it), Codex gate (a `gate.json`
+  with a verdict, by a gate that used its `code-review` skill when it has it; with the gate off it fails with `sf info`'s
   reason and the job still goes on), MR text (ready for review with an `mr.md` that passes the MR
   rules), Approve (the job `pushed` and `origin.git` has its branch at the prepared commit),
   Dashboard (the page and six API answers), Cleanup (an active job aborted, then `sf reset`: a reset once asked of `sf serve` runs to its end, so the abort comes first whatever the moment of a signal; `sf serve` stopped, what is left
@@ -996,6 +998,17 @@ sf smoke [--keep] [--timeout-min N] [--budget-usd N]
   `--keep` keeps it). Each PASS is decided from what the factory wrote. A FAIL skips
   every later step up to Dashboard (but the gate off); a job that stops fails the step it was on
   with its error code and message. Cleanup always runs.
+- **Skills** (`src/smoke-session.ts`). What is chosen is what the job's `skills` event in
+  `events.jsonl` says: a skill counts for a role when the role's list names it and the job has a copy
+  of it (`versions`), so a machine without installed skills passes. When `implement` counts for the
+  Implementer, the first prompt of `events.jsonl` must begin with
+  `/implement .software-factory/SMOKE-1.md`; when `code-review` counts for the Claude review or the
+  Codex gate, the `review_method` of its stored result must hold the skill file's `path` and
+  `sha256`. Otherwise the step fails with `the Implementer did not use its skill implement`, `the
+  Claude review did not use its skill code-review` or `the Codex gate did not use its skill
+  code-review`. A job without the event fails the Implementer turn with `the job has no record of its
+  skills`, and an event without the roles' lists, or whose `versions` is no object, with `the job's
+  record of its skills does not parse`.
 - **Gate sandbox** (SF-125). Once the job's worktree and `jobs/` exist, the smoke builds the
   gate's wrapper for the job as the factory does (`gateWrapperFor` with the job's denial scope and
   the smoke's child environment) and spends no Codex tokens: it checks, outside the wrapper, that

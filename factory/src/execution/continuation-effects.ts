@@ -33,7 +33,7 @@ import { readInput } from '../continuation-inputs.js';
 import { checkpointStore, RECOVERY_INVALID, validateRecovery, type WorkflowPorts } from './workflow-dispatch-recovery.js';
 import { readdir, readFile, stat } from 'node:fs/promises';
 import { IMPLEMENTER_SCRATCH_KEY, scratchRoot } from '../agent-scratch.js';
-import { ACTIVE_RECEIPT, type ImplementerOutcome, parseImplementerResult, parseReceipt } from '../implementer-results.js';
+import { ACTIVE_RECEIPT, type ImplementerOutcome, parseImplementerResult, parseReceipt, providerMessage } from '../implementer-results.js';
 import { jobUserMessages } from '../job-stream.js';
 import { filesOfTree } from '../patch.js';
 import { type DeltaReads, dropOutside, judgedChange } from '../review-delta.js';
@@ -229,10 +229,6 @@ const FILE_TIME_LAG_MS = 20;
 // The outcomes of a turn's result that only a turn whose provider ran comes to. A failure, a usage
 // limit (read from the failure's message) and an interruption may come before the provider started.
 const PROVIDER_RAN: readonly ImplementerOutcome[] = ['done', 'turn_limit', 'stall'];
-
-// Whether an event's message is the provider's on the prompt: any but Claude Code's report that it
-// could not start.
-const providerMessage = (message: unknown): boolean => message !== undefined && (message as { startup_failure_reason?: unknown } | null)?.startup_failure_reason === undefined;
 
 // What the records show of the turn a dispute's settlement (key, its Fix bound to the workflow attempt
 // binding) sent. A session records its turn, then its prompt, and only then starts the provider in the

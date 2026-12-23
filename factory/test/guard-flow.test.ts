@@ -358,7 +358,8 @@ test('a workflow sf retry no edge takes (at a guard stop) whose new scan selects
 });
 
 test('a workflow guard stop (an invalid guard list) is no pin: its code and message survive sf serve\'s pickup, and once the list is right sf retry and sf say each reach ready', async () => {
-  const { env, repo } = await guardEnv('guard-wf-stop', true, WORKFLOW);
+  // sf say keeps its run on the workflow, whose tests check is required: the workspace has one that passes.
+  const { env, repo } = await guardEnv('guard-wf-stop', true, WORKFLOW, { test_command: 'true' });
   await putTask(env, repo, 'T-1', 'Change README');
   await putTask(env, repo, 'T-2', 'Change README again');
   await writeFile(join(env.config, 'guard-terms.txt'), 're:(unclosed\n');

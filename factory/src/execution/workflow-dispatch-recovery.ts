@@ -21,6 +21,8 @@
 // recovery (mr_serve_restarted, the hand-over's repair, the push's recorded state): no intent, no
 // receipt, never a new push, never a new attempt. A stock command edge's continuation a cut left
 // behind is picked up first, at any state (src/execution/workflow-decisions.ts's pickUpContinuations).
+// A working job whose applied message is lost stops instead of running its turn again without it
+// (workflow-command.ts's refuseLostSay).
 //
 // The pin: every classic handler that changes a workflow job, after its guards and before it
 // changes anything, records the checkpoint's superseded and mirrors it on job.json
@@ -28,38 +30,35 @@
 // (the runner's pickup, or sf serve's under the job's runner lock it takes for the change), the
 // Guard Fix MR preparation's worktree scan selects (delivery, pinGuardFix), and a
 // command the workflow misses (undeclared, or no edge of it matches; at its classic handler's first
-// change of the job's files,
-// Core.pinOnFirstChange). The run is classic from then on, whatever the selector
-// says; nothing unpins it.
+// change of the job's files, Core.pinOnFirstChange). The run is classic from then on, whatever the
+// selector says; nothing unpins it. A message at a stop that misses is no pin: it enters an
+// Implementer step of the frozen workflow (workflow-command.ts), but for the stops with a rule of
+// their own.
 import { readdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { FactoryError } from '../errors.js';
 import { type Job, type JobState, now } from '../jobs.js';
 import { ownedImplementerSession } from '../agent-scratch.js';
-import { retireSay, type RunnerRequest } from '../runner.js';
-import { checkpointRedactor, positionOf, readBoundResult, WorkflowCheckpointStore } from '../workflow-checkpoint.js';
+import type { RunnerRequest } from '../runner.js';
+import { checkpointRedactor, positionOf, WorkflowCheckpointStore } from '../workflow-checkpoint.js';
 import type { WorkflowCheckpointV1 } from '../workflow-checkpoint-schema.js';
 import { pinClassic, pinDelivery, pinGuardFix } from './workflow-pin.js';
 import { BudgetRefusal, budgetOf } from '../workflow-checkpoint-budget.js';
 import { budgetStopNow, publishBudgetNotes, publishBudgetStop, publishBudgetWarning, refuseOverBudget, replayBudgetNotes } from './workflow-budget.js';
 import { settleActive } from './workflow-sessions.js';
-import { evaluateCommand, evaluateSequential, type CommandKind, isCommandEdge, type WorkflowDecision } from '../workflow-evaluator.js';
+import { evaluateSequential, type CommandKind, type WorkflowDecision } from '../workflow-evaluator.js';
 import { contextOf, recoverWorkflow, sessionUsable } from '../workflow-recovery.js';
-import { baselineRecovery, comparisonAccept, OPTED_RETRY_REFUSAL, optedRetryAt, recoveredE2eStop, replaceUnfinished, STANDALONE_RETRY_REFUSAL, workflowRetryOf } from './e2e-baseline.js';
+import { baselineRecovery, recoveredE2eStop, replaceUnfinished, workflowRetryOf } from './e2e-baseline.js';
 import { type BatchRequest, confirmBatch, type Confirmed, replayAtStop, replayConfirmed } from './workflow-confirmation.js';
 import { readVerifiedSnapshot, type VerifiedSnapshot } from '../workflow-snapshot.js';
 import type { EffectiveWorkflow } from '../workflow.js';
 import { place } from '../workflow-graph.js';
 import { planParallel } from '../workflow-parallel.js';
 import { isGroup } from '../workflow-schema.js';
-import { canonicalStop, UNAVAILABLE_CHECKS } from '../stops.js';
 import { type JobStorePort, type LockPort, lockedJob, type SettingsPort } from './ports.js';
-import { checkAcceptable } from './test-step.js';
+import { type CommandSite, refuseLostSay, routeCommand, settleAnsweredSay } from './workflow-command.js';
 import { type CommandRoute, type EngineSelector, jobEngine, phaseMove, phaseOf, runEngine, stopAction, type WorkflowSide, workflowStop } from './workflow-dispatch.js';
-import {
-  attemptProved, authorizedAccept, commandFacts, comparisonRetryFrom, continuationAction, isDeliveryStep, openContinuation, originalStop, ownedRequest, pickUpContinuations, type ReplayContinuation, stepHandler, stockEdge, usageKeysOf,
-  verifiedUnavailable, floorRetry, floorRetryAsked,
-} from './workflow-dispatch-adapters.js';
+import { authorizedAccept, isDeliveryStep, pickUpContinuations, type ReplayContinuation, stepHandler, usageKeysOf } from './workflow-dispatch-adapters.js';
 import {
   answerRoute, type ArbiterGrant, classicRouteEnded, type DecisionAnswer, decisionRequestFor, type Resolved, resolveDecision, restoredReplay, restoreDecisionHold, resumeDecisions, withoutRefused,
 } from './workflow-decisions.js';
@@ -69,9 +68,8 @@ import { publishHookStop } from './workflow-hook-holds.js';
 import { withJournal } from './continuation-journal.js';
 import { carriedReplay, guardedReplay, repairHeldPin, resumeGuardFix } from './workflow-dispatch-pickup.js';
 import { visualOutcome } from './workflow-visual.js';
-import { checkLastReviewSend } from '../last-review-choices.js';
 import { dismissedToCommit, replayTriage } from './workflow-last-review-triage.js';
-import { decisionContinuations, resumeSettlements, settleNative, type SettlementAdapters, type SettlementContinuations } from './workflow-dispute-settlement.js';
+import { decisionContinuations, resumeSettlements, type SettlementAdapters, type SettlementContinuations } from './workflow-dispute-settlement.js';
 import { conflictPickup } from './workflow-commit-conflict.js';
 import { refuseConflictHold } from '../turn-admission.js';
 
@@ -290,6 +288,8 @@ export class WorkflowRecovery implements WorkflowSide {
         return;
       }
       try {
+        // An interrupted turn whose message is lost is never run without it: the job stops below.
+        await (job.state === 'working' ? refuseLostSay(this.#store.jobs.dir(job.workspace, job.ticket), recovery.checkpoint) : undefined);
         await this.#replay(job, recovery);
       } catch (error) {
         if (error instanceof BudgetRefusal) {
@@ -493,107 +493,14 @@ export class WorkflowRecovery implements WorkflowSide {
     });
   }
 
-  // A user's command (src/workflow-evaluator.ts's evaluateCommand) at the checkpoint's position, its
-  // classic guards rechecked first: every miss (undeclared, no current result, no edge that matches)
-  // is the classic command's (fallback: the dispatch pins the run at the handler's first change). A
-  // classic run's command is evaluated with the facts commandFacts derives from the original stop.
-  // A stock edge's dispatching decision (classic.yaml's command edges) is staged with its
-  // continuation under command:<kind>:<attempt> in one write, after its proof is verified, and handed
-  // back (continue): the dispatch runs the classic handler as its adapter, the decision applied at
-  // the handler's first change (Core.continueOnFirstChange). An unfinished continuation of the same
-  // command at the stop it answered (or owning the same Say request) is carried on, never staged
-  // again. Any other decision is staged and applied once under command:<kind>:<attempt>, and
-  // published (a stop with its row's error, a move between phases with its transition, the
-  // decision's ID on job.json). requestId: the runner request's ID (a Say's owned request).
+  // A user's command, routed on the frozen workflow (workflow-command.ts's routeCommand) under the
+  // job's lock. requestId: the runner request's ID (a Say's owned request).
   command(job: Job, request: Exclude<RunnerRequest, { kind: 'turn' }>, kind: CommandKind, requestId?: string): Promise<CommandRoute> {
-    return lockedJob(this.#ports.locks, { workspace: job.workspace, ticket: job.ticket }, async () => {
-      const current = await this.#ports.store.job(job.workspace, job.ticket);
-      const { snapshot, store, checkpoint } = await validateRecovery(this.#ports, current);
-      const workflow = snapshot.payload.workflow;
-      const declared = checkpoint !== undefined && checkpoint.superseded === undefined && (workflow.transitions ?? []).some((transition) => isCommandEdge(transition, kind));
-      // The owner rechecks the classic command's guards (the stop rows' preconditions with them) on the job as it is now, before a declared command is evaluated and before a missed one
-      // pins the run: a refused command changes nothing. The Retry at the quality floor's stop is routed by floorRetry below, or refused: never the classic Retry, which pins the run.
-      this.#guard(current, request);
-      // A message at an after hook's hold of a step that cannot run again is refused before any Say transition is
-      // evaluated, staged or applied, and before a missed Say pins the run (workflow-guarded-retry.ts's refuseHeldHook).
-      if (kind === 'say') {
-        await (await import('./workflow-guarded-retry.js')).refuseHeldHook(this.#ports, current);
-      }
-      // A Say that is the last review's Send goes only while the job still waits at the Send's iteration (checkLastReviewSend), before anything is evaluated.
-      await (request.kind === 'say' ? checkLastReviewSend(this.#store.jobs, current, request.message) : undefined);
-      await this.#checkUnavailableAccept(current, kind);
-      const floor = floorRetryAsked(current, kind, declared && checkpoint !== undefined);
-      // An opted-in e2e step's Retry at e2e_unavailable runs on a declared Retry route only (optedRetryAt refuses it undeclared, never a fallback).
-      const optedRetry = await optedRetryAt(this.#ports, current, kind, checkpoint, declared);
-      // A classic handler past the frozen budget would launch more work: refused, the cost stop Stop-only (refuseOverBudget).
-      const fallback = async (): Promise<{ kind: 'fallback' }> => (await refuseOverBudget(this.#store.jobs, current, snapshot, checkpoint), { kind: 'fallback' } as const);
-      // A settlement at a review_disputed stop stays on the frozen workflow (settleNative: its reply, or undefined for the classic handler below).
-      const settled = !declared && checkpoint !== undefined && request.kind === 'settle' ? await settleNative(this.#ports, this.#continuations(), current, { snapshot, store, checkpoint }, request) : undefined;
-      if (settled !== undefined) return settled;
-      if (!declared || checkpoint === undefined) {
-        // The classic handler of a command the workflow does not declare: the dispatch runs it with the run's pin (command) recorded at its first change (Core.pinOnFirstChange).
-        return fallback();
-      }
-      const stop = originalStop(current, checkpoint);
-      const open = await openContinuation(this.#ports, current, checkpoint, kind, stop, requestId);
-      if (open !== undefined) {
-        return { kind: 'continue', key: open } as const;
-      }
-      const position = positionOf(checkpoint);
-      // The cursor's bound result is read back and verified before it routes anything.
-      const bound = position.attempt === null ? undefined : checkpoint.attempts[position.attempt]?.resultRef;
-      const dir = this.#store.jobs.dir(current.workspace, current.ticket);
-      const verified = bound === undefined ? undefined : await readBoundResult(dir, bound);
-      if (bound !== undefined && verified === undefined) {
-        await this.stopInvalidRecovery(current);
-        throw invalid();
-      }
-      const context = contextOf(checkpoint, Date.now(), budgetOf(snapshot));
-      const facts = snapshot.payload.template_id === 'classic' ? commandFacts(checkpoint, workflow, stop?.code) : {};
-      // An inconclusive E2E comparison's stop: Retry and Say matched on the failed result projected as needs_human (comparisonRetryFrom, as the arbiter's admission).
-      const projected = floor ? undefined : await comparisonRetryFrom(dir, current, checkpoint, workflow, kind, stop?.code);
-      const evaluated = floor ? await floorRetry(this.#store.jobs, current, snapshot.payload, checkpoint, this.#ports.settings, { ...context, facts: { ...context.facts, ...facts } }, (stepId) => stepHandler(workflow, stepId)) : evaluateCommand(workflow, position, kind, { ...context, facts: { ...context.facts, ...facts } }, projected);
-      if (evaluated.kind !== 'decision' && ((kind === 'retry' && projected !== undefined) || optedRetry)) throw new FactoryError('invalid_state', OPTED_RETRY_REFUSAL);
-      if (evaluated.kind !== 'decision') {
-        return fallback();
-      }
-      const id = `command:${kind}:${position.attempt ?? 'none'}`;
-      const stock = evaluated.decision.kind === 'needs_human' ? undefined : stockEdge(snapshot.payload, evaluated.decision);
-      const stopReason = evaluated.decision.kind === 'needs_human' ? evaluated.decision.reason.code : undefined;
-      // An opted-in e2e step's own declared Retry (no stock edge) is not carried out live: refused before anything is staged.
-      // A budget stop (cost_cap, usage_incomplete) has no stock edge either: it is staged and published below, not refused here.
-      if (optedRetry && stock === undefined && stopReason !== 'cost_cap' && stopReason !== 'usage_incomplete') throw new FactoryError('invalid_state', STANDALONE_RETRY_REFUSAL);
-      if (stock !== undefined && stop !== undefined) {
-        if (!(await attemptProved(dir, checkpoint))) {
-          await this.stopInvalidRecovery(current);
-          throw invalid();
-        }
-        // The proof the edge's command needs, checked before anything is written: a check's Accept
-        // over its proved failure, a Retry over a run that could not happen (the quality floor's: floorRetry's); a Say's owned request.
-        const accept = kind === 'accept' && (stop.code === 'tests_failed' || stop.code === 'e2e_failed') ? await authorizedAccept(this.#ports, current, checkpoint, workflow, stop.code) : undefined;
-        if (kind === 'retry' && !floor) {
-          await verifiedUnavailable(this.#store.jobs, current, checkpoint, workflow, stop.code);
-        }
-        const input = kind === 'say' ? await ownedRequest(dir, requestId) : undefined;
-        if (kind === 'say' && input === undefined) {
-          // A message that is not a held queued request (none to deliver once): the classic Say, pinned.
-          return fallback();
-        }
-        // Its journal (src/execution/continuation-journal.ts) with the inputs known now: a Say's request.
-        const intent = { iteration: current.iteration, effects: input === undefined ? [] : [{ kind: 'say' as const, selector: input.request_id, input_sha256: input.sha256, done: false }] };
-        await store.stageContinuation(id, { action: continuationAction(kind, stock), original_stop: stop, continued_at: null, route: 'workflow', decision: evaluated.decision, destination_attempt: null, ...(input !== undefined ? { input } : {}), intent }, accept);
-        return { kind: 'continue', key: id } as const;
-      }
-      // A declared Accept is recorded with the routing it authorizes, in the same change.
-      await store.stageDecision(id, evaluated.decision, kind === 'accept' ? await authorizedAccept(this.#ports, current, checkpoint, workflow) : undefined);
-      await store.applyDecision(id);
-      const published = await this.publish(current, workflow, id, evaluated.decision);
-      if (kind === 'say' && requestId !== undefined) {
-        // Answered by the workflow without the classic Say: no delivery is owed, the held request retired.
-        await retireSay(dir, requestId);
-      }
-      return { kind: 'decided', result: { state: published.state, decision: id } } as const;
-    });
+    const site: CommandSite = {
+      ports: this.#ports, select: this.#select, guard: this.#guard, continuations: () => this.#continuations(),
+      publish: (current, workflow, id, decision) => this.publish(current, workflow, id, decision),
+    };
+    return lockedJob(this.#ports.locks, { workspace: job.workspace, ticket: job.ticket }, () => routeCommand(site, { workspace: job.workspace, ticket: job.ticket }, request, kind, requestId));
   }
 
   // An answer to a decision request, the user's or the arbiter's with its grant (src/execution/workflow-decisions.ts), under the lock.
@@ -617,7 +524,15 @@ export class WorkflowRecovery implements WorkflowSide {
     const job = await this.#ports.store.jobs.read(workspace, ticket);
     const recovery = job === undefined || this.#select(job) !== 'workflow' ? undefined : await validateRecovery(this.#ports, job).catch(() => undefined);
     if (job !== undefined && recovery?.checkpoint !== undefined) {
-      await this.#ports.locks.locked(() => finalizeJournals(this.#ports, job, withoutRefused(job, recovery.checkpoint!)));
+      const { store, checkpoint } = recovery;
+      await this.#ports.locks.locked(async () => {
+        await finalizeJournals(this.#ports, job, withoutRefused(job, checkpoint));
+        // An answered Say whose turn failed at a stop of the same code (settleAnsweredSay): read again, as those just finalized are done.
+        const left = checkpoint.continuations === undefined ? undefined : await store.load();
+        for (const key of Object.keys(left?.continuations ?? {})) {
+          await settleAnsweredSay(this.#ports, job, store, left!, key);
+        }
+      });
     }
   }
 
@@ -644,20 +559,6 @@ export class WorkflowRecovery implements WorkflowSide {
   // A classic-route continuation whose native command refused, under the lock (classicRouteEnded).
   classicRefused(job: Job, requestId: string): Promise<void> {
     return this.#ports.locks.locked(() => classicRouteEnded(this.#ports, job, requestId));
-  }
-
-  // A workflow job's Accept at a check that could not run is refused (invalid_state, test-step.ts's
-  // checkAcceptable) before anything is written: the pin of a command the workflow misses would otherwise
-  // hand it to the classic Accept, which takes an unavailable run.
-  async #checkUnavailableAccept(job: Job, kind: CommandKind): Promise<void> {
-    const code = canonicalStop(job.error?.code, job.error?.message, new Date());
-    if (kind !== 'accept' || job.state !== 'needs_human' || !UNAVAILABLE_CHECKS.includes(code)) {
-      return;
-    }
-    const check = code === 'e2e_unavailable' ? 'e2e' : 'tests';
-    const record = await this.#store.jobs.readTests(job.workspace, job.ticket, job.iteration, check);
-    checkAcceptable(record, check, job.iteration, true);
-    comparisonAccept(check, record); // an inconclusive E2E comparison's stop: refused
   }
 
   // A decision's publication on job.json, once per decision ID (workflow_decision, written with the

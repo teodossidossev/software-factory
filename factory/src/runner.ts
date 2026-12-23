@@ -19,6 +19,7 @@ import { ADVISORY_FILE, AdvisoryMarker, advisoryOnly, JobFolder, markerStuck, RU
 import type { ImageRef } from './attachments.js';
 import { FactoryError } from './errors.js';
 import { internalError } from './http.js';
+import { providerMessage, readAttemptResult } from './implementer-results.js';
 import type { Job, JobState, JobStore } from './jobs.js';
 import type { Decision } from './ledger.js';
 import { isAlive, liveOwner, staleOwner, tryLock } from './pid-lock.js';
@@ -170,7 +171,9 @@ export const sayMarker = (requestId: string, continuation: string | undefined): 
 // (src/execution/continuation-journal.ts) is proved only by an answer of the same attempt as its
 // marked prompt (both records' attempt, StartedTurn.attempt): an SDK assistant message without error,
 // or a result of subtype success that is no error; an initialization, a tool result, an error, an
-// unrelated attempt's or a follow-up attempt's message proves nothing.
+// unrelated attempt's or a follow-up attempt's message proves nothing. One more proof: that attempt
+// parked, by its own record (readAttemptResult), after any message of the provider on the prompt
+// (providerMessage): the session keeps the message, and Resume goes on in it.
 export async function sayDelivered(jobDir: string, id: string, bound?: { sha256: string; continuation: string; journal?: boolean }): Promise<boolean> {
   const held = (await heldSay(jobDir, id)) ?? (await heldSay(jobDir, id, true));
   if (held === undefined || (bound !== undefined && held.sha256 !== bound.sha256)) {
@@ -192,8 +195,14 @@ export async function sayDelivered(jobDir: string, id: string, bound?: { sha256:
     const sent = events.findIndex(marked);
     return sent >= 0 && events.slice(sent + 1).some((event) => typeof event?.message === 'object' && event.message !== null);
   }
-  return events.some((event, index) => marked(event) && typeof event!.attempt === 'string'
-    && events.slice(index + 1).some((later) => later !== undefined && later.attempt === event!.attempt && answered(later.message)));
+  for (const [index, event] of events.entries()) {
+    const attempt = marked(event) && typeof event!.attempt === 'string' ? event!.attempt : undefined;
+    const messages = attempt === undefined ? [] : events.slice(index + 1).filter((later) => later?.attempt === attempt).map((later) => later!.message);
+    if (messages.some(answered) || (messages.some(providerMessage) && (await readAttemptResult(jobDir, attempt!))?.implementer.disposition === 'parked')) {
+      return true;
+    }
+  }
+  return false;
 }
 
 // An SDK message that answers a turn: an assistant message without error, or a successful result.

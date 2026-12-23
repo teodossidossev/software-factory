@@ -45,15 +45,18 @@ import { join } from 'node:path';
 import { writeFileAtomic } from '../atomic.js';
 import { FactoryError } from '../errors.js';
 import type { DecisionNote } from '../decision-records.js';
-import type { Job, JobState, JobStore } from '../jobs.js';
-import type { RunnerRequest } from '../runner.js';
+import { type Job, type JobState, type JobStore, now } from '../jobs.js';
+import { owedSays, retireSay, type RunnerRequest } from '../runner.js';
+import { recordSay } from '../user-actions.js';
 import type { WorkflowCheckpointV1 } from '../workflow-checkpoint-schema.js';
 import { atOriginalStop } from './continuation-effects.js';
 import { canonical, readVerifiedSnapshot } from '../workflow-snapshot.js';
 import { readOwnEvidence } from '../decision-settings.js';
 import type { WorkflowDecisionRequestV1 } from '../workflow-decision-records.js';
 import type { WorkflowDecision } from '../workflow-evaluator.js';
-import type { ClassicPair, Phase } from './workflow-dispatch.js';
+import { refuseOverBudget } from './workflow-budget.js';
+import { refuseLostSay } from './workflow-command.js';
+import { type ClassicPair, type Phase, phaseOf } from './workflow-dispatch.js';
 import { stepHandler } from './workflow-dispatch-adapters.js';
 import { RECOVERY_INVALID, validateRecovery, type WorkflowPorts } from './workflow-dispatch-recovery.js';
 import { DECISION_REQUESTED, decisionRequestFor } from './workflow-decisions.js';
@@ -315,6 +318,64 @@ export function awaitsHeldStep(job: Job, checkpoint: WorkflowCheckpointV1, key: 
   }
   const left = record.intent?.effects.some((effect) => effect.kind === 'job_write' && effect.selector.startsWith('transition/working/') && effect.done) === true;
   return atHeldStep(job) && (left || !atOriginalStop(job, checkpoint, record, key));
+}
+
+// Whether the message of an open continuation is kept held (owed) in a reconcile, since its turn ended at the agent's hold the job
+// stands at (awaitsHeldStep): in the runner's pickup (recovering), because a turn that starts there loses its result, and before Go
+// on or a Retry (request), whose own pickup (WorkflowRecovery.heldStep) sends the message once. False, nothing kept, before any
+// other command and on a pinned run.
+export function keptAtHold(job: Job, checkpoint: WorkflowCheckpointV1, key: string, recovering: boolean, request: RunnerRequest | undefined): boolean {
+  const message = checkpoint.continuations?.[key]?.input?.request_id;
+  const pinned = job.workflow_superseded !== undefined || checkpoint.superseded !== undefined;
+  if (pinned || message === undefined || !awaitsHeldStep(job, checkpoint, key) || !(recovering || (request !== undefined && runsHeldStep(request, checkpoint)))) {
+    return false;
+  }
+  owedSays.add(message);
+  return true;
+}
+
+// The state change of WorkflowRecovery.heldStep, under the lock it is asked in. job: the runner's job as job.json holds it now;
+// given: the job the command was judged on; guard: the classic request's state checks. Its refusals come first and change nothing:
+// a Retry's own checks, the frozen budget, a phase the log does not name (or an earlier hold's), a turn whose message is lost. Then
+// the change is made, with who decided it. Go on's request is retired first and its action recorded as the user's Say with the time
+// the change then gets: a cut after the change never leaves it without its action, and one before it leaves the stop, for the next
+// Go on.
+export async function leaveHold(ports: WorkflowPorts, job: Job | undefined, given: Job, command: HeldCommand, guard: (job: Job, request: { kind: 'retry' }) => void): Promise<Job | undefined> {
+  if (job === undefined || job.created_at !== given.created_at || !atHeldStep(job)) {
+    return undefined;
+  }
+  const recovery = await validateRecovery(ports, job).catch((error: unknown) => (error instanceof FactoryError && error.code === RECOVERY_INVALID ? undefined : Promise.reject(error)));
+  if (recovery?.checkpoint === undefined || recovery.checkpoint.superseded !== undefined) {
+    return undefined;
+  }
+  const { jobs } = ports.store;
+  const dir = jobs.dir(job.workspace, job.ticket);
+  guard(job, { kind: 'retry' });
+  await refuseOverBudget(jobs, job, recovery.snapshot, recovery.checkpoint);
+  const phase = await heldPhase(jobs, job, phaseOf(recovery.snapshot.payload.workflow, recovery.checkpoint.position.stepId));
+  await (phase === 'working' ? refuseLostSay(dir, recovery.checkpoint) : undefined);
+  if (command.kind === 'retry') {
+    return toPhase(ports, job, phase, { command: 'retry', actor: 'unknown' });
+  }
+  await retireSay(dir, command.requestId);
+  const at = now();
+  await recordSay(jobs, job.workspace, job.ticket, job.iteration, at, job);
+  return toPhase(ports, job, phase, { command: 'say', actor: 'user' }, at);
+}
+
+// The job from its agent's hold back to the phase of the held step (at: the change's time, when it is recorded already).
+function toPhase(ports: WorkflowPorts, job: Job, phase: Phase, by: NonNullable<DecisionNote['by']>, at?: string): Promise<Job> {
+  switch (phase) {
+    case 'working':
+      // from: needs_human (atHeldStep)
+      return ports.store.transition(job, 'working', 'say', undefined, undefined, { by }, at);
+    case 'awaiting_review':
+      // from: needs_human (atHeldStep)
+      return ports.store.transition(job, 'awaiting_review', 'review_retry', undefined, undefined, { by }, at);
+    case 'preparing_mr':
+      // from: needs_human (atHeldStep)
+      return ports.store.transition(job, 'preparing_mr', 'prepare_mr', undefined, undefined, { by }, at);
+  }
 }
 
 // The prompt of a turn its sandbox refused, which no session has seen: the last prompt of the job's

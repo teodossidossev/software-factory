@@ -20,7 +20,8 @@
 // delivery step is marked interrupted and the run pinned (delivery), then left to the classic
 // recovery (mr_serve_restarted, the hand-over's repair, the push's recorded state): no intent, no
 // receipt, never a new push, never a new attempt. A stock command edge's continuation a cut left
-// behind is picked up first, at any state (src/execution/workflow-decisions.ts's pickUpContinuations).
+// behind is picked up first, at any state (src/execution/workflow-dispatch-adapters.ts's
+// pickUpContinuations), but for a message whose turn ended at an agent's hold: it waits there (heldStep).
 // A working job whose applied message is lost stops instead of running its turn again without it
 // (workflow-command.ts's refuseLostSay).
 //
@@ -39,7 +40,9 @@ import { join } from 'node:path';
 import { FactoryError } from '../errors.js';
 import { type Job, type JobState, now } from '../jobs.js';
 import { ownedImplementerSession } from '../agent-scratch.js';
-import type { RunnerRequest } from '../runner.js';
+import type { DecisionNote } from '../decision-records.js';
+import { handedSays, owedSays, retireSay, type RunnerRequest } from '../runner.js';
+import { recordSay } from '../user-actions.js';
 import { checkpointRedactor, positionOf, WorkflowCheckpointStore } from '../workflow-checkpoint.js';
 import type { WorkflowCheckpointV1 } from '../workflow-checkpoint-schema.js';
 import { pinClassic, pinDelivery, pinGuardFix } from './workflow-pin.js';
@@ -57,7 +60,7 @@ import { planParallel } from '../workflow-parallel.js';
 import { isGroup } from '../workflow-schema.js';
 import { type JobStorePort, type LockPort, lockedJob, type SettingsPort } from './ports.js';
 import { type CommandSite, refuseLostSay, routeCommand, settleAnsweredSay } from './workflow-command.js';
-import { type CommandRoute, type EngineSelector, jobEngine, phaseMove, phaseOf, runEngine, stopAction, type WorkflowSide, workflowStop } from './workflow-dispatch.js';
+import { type CommandRoute, type EngineSelector, jobEngine, type Phase, phaseMove, phaseOf, runEngine, stopAction, type WorkflowSide, workflowStop } from './workflow-dispatch.js';
 import { authorizedAccept, isDeliveryStep, pickUpContinuations, type ReplayContinuation, stepHandler, usageKeysOf } from './workflow-dispatch-adapters.js';
 import {
   answerRoute, type ArbiterGrant, classicRouteEnded, type DecisionAnswer, decisionRequestFor, type Resolved, resolveDecision, restoredReplay, restoreDecisionHold, resumeDecisions, withoutRefused,
@@ -73,6 +76,7 @@ import { decisionContinuations, resumeSettlements, type SettlementAdapters, type
 import { conflictPickup } from './workflow-commit-conflict.js';
 import { refuseConflictHold } from '../turn-admission.js';
 import { atHeldReview, heldReviewReplay, pickUpReview, settledOrRenewed } from './workflow-design-proof.js';
+import type { HeldCommand } from './agent-holds.js';
 
 export const RECOVERY_INVALID = 'workflow_recovery_invalid';
 export const RECOVERY_INVALID_MESSAGE = 'Workflow recovery data is missing or invalid.';
@@ -187,6 +191,8 @@ export class WorkflowRecovery implements WorkflowSide {
   #batchReplayed = false;
   // While recover reconciles: the round a settlement goes back to is the runner's resume's to start, never started here too.
   #recovering = false;
+  // A consumed Retry carried out while recover reconciles took the job off its agent's hold (heldStep): the same pickup goes on with the step.
+  #leftHold = false;
 
   // resume: the classic Resume of a paused or parked job without a message (the reset's); guard: the
   // classic request's state checks (ControlPart.checkRequest), the owner's before a declared command;
@@ -217,8 +223,9 @@ export class WorkflowRecovery implements WorkflowSide {
   // request. Invalid recovery data is the pickup's stop to report (Send refuses on it); any other
   // failure is logged. Then a confirmed batch's Yes a cut left at its stop (replayAtStop), and the consumed decisions a cut left
   // in their journal, carried on from their saved resolutions (resumeDecisions): also on a run claimed on the workflow engine and
-  // pinned to classic since (its classic route's pin) or aborted (its Stop), whose other continuations are archival.
-  async reconcile(): Promise<void> {
+  // pinned to classic since (its classic route's pin) or aborted (its Stop), whose other continuations are archival. request: the
+  // one the runner is about to judge.
+  async reconcile(request?: RunnerRequest): Promise<void> {
     const { workspace, ticket } = this.#runnerJob();
     const open = await this.#ports.store.jobs.read(workspace, ticket);
     const stopped = open === undefined || this.#select(open) !== 'workflow' ? undefined
@@ -229,16 +236,31 @@ export class WorkflowRecovery implements WorkflowSide {
     // A consumed triage answer a cut left before it was carried out goes first (replayTriage), then a dispute's settlement (resumeSettlements); the others are reconciled against the checkpoint they left.
     const checkpoint = await resumeSettlements(this.#ports, this.#continuations(), open, await replayTriage(this.#ports, this.#continuations(), open, stopped.checkpoint));
     const replay = this.#adapters.replay;
-    const replaying: ReplayContinuation | undefined = replay === undefined ? undefined : (job, key, request) => {
+    const replaying: ReplayContinuation | undefined = replay === undefined ? undefined : async (job, key, command) => {
+      if (await this.#keptAtHold(job, checkpoint, key, request)) return undefined;
       this.#replayed = true;
-      return replay(job, key, request);
+      return replay(job, key, command);
     };
     await pickUpContinuations(this.#ports, open, withoutRefused(open, checkpoint), replaying && carriedReplay(checkpoint, restoredReplay(this.#ports, this.#continuations(), replaying)), checkpoint.superseded !== undefined || open.workflow_superseded !== undefined);
     await replayAtStop(this.#ports, this.#continuations(), open, { store: stopped.store, checkpoint }, this.#adapters.admit);
     await resumeDecisions(this.#ports, this.#continuations(), open, (await stopped.store.load()) ?? stopped.checkpoint, ...[this.#adapters.replayClassic, ...(replaying === undefined ? [] : [undefined, this.#adapters.replayClassic].map((native) => answerRoute((job, request, kind) => this.command(job, request, kind), replaying, native)))]
-      .map((route) => heldReviewReplay(this.#ports, guardedReplay(this.#ports, route, this.#adapters.replayClassic), this.#adapters.replayVisual && ((job) => ((this.#replayed = true), this.#adapters.replayVisual!(job))))));
+      .map((route) => heldReviewReplay(this.#ports, guardedReplay(this.#ports, route, this.#adapters.replayClassic, (job) => this.heldStep(job, { kind: 'retry' })), this.#adapters.replayVisual && ((job) => ((this.#replayed = true), this.#adapters.replayVisual!(job))))));
     // A run pinned for its Guard Fix whose journal still owes the Fix's turn: sent now, keyed with it.
     await resumeGuardFix(this.#ports, this.#runnerJob(), this.#adapters.resend);
+  }
+
+  // An open continuation's message kept held (owed) in this reconcile, since its turn ended at the agent's hold the job stands at
+  // (agent-holds.ts's awaitsHeldStep): in the pickup, because a turn that starts there loses its result, and before Go on or a
+  // Retry, whose own pickup (heldStep) sends the message once. False, nothing kept, before any other command and on a pinned run.
+  async #keptAtHold(job: Job, checkpoint: WorkflowCheckpointV1, key: string, request: RunnerRequest | undefined): Promise<boolean> {
+    const holds = await import('./agent-holds.js');
+    const message = checkpoint.continuations?.[key]?.input?.request_id;
+    const pinned = job.workflow_superseded !== undefined || checkpoint.superseded !== undefined;
+    if (pinned || message === undefined || !holds.awaitsHeldStep(job, checkpoint, key) || !(this.#recovering || (request !== undefined && holds.runsHeldStep(request, checkpoint)))) {
+      return false;
+    }
+    owedSays.add(message);
+    return true;
   }
 
   // The pickup (the file's header). Only in the runner, as the lock's owner.
@@ -252,7 +274,9 @@ export class WorkflowRecovery implements WorkflowSide {
     });
     if (conflicted) return;
     this.#recovering = true;
-    await this.reconcile().finally(() => (this.#recovering = false));
+    this.#leftHold = false;
+    // Off an agent's hold by a consumed Retry (heldStep), a message that waited there is sent by a second pass.
+    await this.reconcile().then(() => (this.#leftHold ? this.reconcile() : undefined)).finally(() => (this.#recovering = false));
     if (this.#replayed) {
       // A handler run again launched the job's next step here: the checkpoint's replay would launch it twice.
       return;
@@ -304,6 +328,7 @@ export class WorkflowRecovery implements WorkflowSide {
         await stopRecovery(this.#ports, job, failure);
       }
     });
+    await (this.#leftHold ? this.#startHeldRound() : undefined); // the runner's resume finds it running; one that resumed already starts none
     await (this.#batchReplayed ? this.reconcile() : undefined); // a confirmed batch's last member's journal, carried out
   }
 
@@ -365,13 +390,13 @@ export class WorkflowRecovery implements WorkflowSide {
       // The runner that ran the turn ended (sf serve handed the job here): the interrupted attempt is
       // replaced without a failure or a counter charged, and the turn sent again on the recorded
       // Implementer session when it is usable (the newest of implement's and fix's; none recorded yet:
-      // the session the turn ran in, job.session_id), else fresh.
+      // the session the turn ran in, job.session_id), else fresh. A turn its sandbox refused gets the same prompt again (refusedPrompt).
       const recorded = IMPLEMENTER_SESSIONS.map((id) => outcome.checkpoint.sessions.claude?.[id]).filter((saved) => saved !== undefined).sort((a, b) => a.attempt.localeCompare(b.attempt)).at(-1);
       const session = usable(current, recorded === undefined ? current.session_id : recorded.reference) ? 'resume' : 'fresh';
       await this.#adapters.resend(current, async () => { // the cut-off turn's sessions settled first, each once (its lost record: unknown, keyed by its id)
         const interrupted = await settleActive(this.#store.jobs, current, recovery.store, workflow).then(() => recovery.store.interruptAttempt(outcome.attempt, {}));
         await recovery.store.beginAttempt(positionOf(interrupted), new Date(now).toISOString(), usageKeysOf(workflow, outcome.stepId));
-      }, session);
+      }, session, await (await import('./agent-holds.js')).refusedPrompt(this.#store.jobs, current));
     } else if (outcome.kind === 'running' && current.state === 'preparing_mr' && join !== undefined && this.#adapters.replayPreparation !== undefined) {
       // MR preparation's runner ended during a check or a frozen join's MR text turn: each child not completed is replaced (no failure,
       // no counter), and the preparation goes on from its first step not settled; a capture older than the preparation runs afresh,
@@ -554,6 +579,79 @@ export class WorkflowRecovery implements WorkflowSide {
     return (await import('./agent-holds.js')).heldRoundGoOn(this.#ports, job, message);
   }
   heldReview = (job: Job): Promise<boolean> => atHeldReview(this.#ports, job); // Go on or a Retry at a Design review that never started
+
+  // Go on or a Retry at an agent's hold (agent-holds.ts's atHeldStep): the held step runs again on the frozen workflow. The job goes
+  // back to the phase the hold was published from (#leaveHold, its refusals first), then the pickup goes on with the unfinished
+  // attempt as after a restart, a message that waited at the hold among it, and a review round starts: only its reviewers without a
+  // stored verdict. No command edge, no continuation, no pin, no counter. In the reconcile the pickup itself begins with (a consumed
+  // Retry), the state change alone: that pickup goes on. Undefined, nothing changed, at any other stop, on a run of the classic
+  // engine, and where the recovery data is invalid. Not under the lock, which it takes; only in the runner, whose turns have ended.
+  async heldStep(given: Job, command: HeldCommand): Promise<{ state: JobState } | undefined> {
+    const next = await this.#ports.locks.locked(() => this.#leaveHold(given, command));
+    if (next === undefined) {
+      return undefined;
+    }
+    handedSays.clear(); // no turn of this process still runs: a message handed on before the hold is sent again
+    if (this.#recovering) {
+      this.#leftHold = true;
+      return { state: next.state };
+    }
+    await this.recover();
+    await this.#startHeldRound();
+    return { state: (await this.#store.job(next.workspace, next.ticket)).state };
+  }
+
+  // heldStep's state change, under the lock it is asked in. Its refusals come first and change nothing: a Retry's own checks, the
+  // frozen budget, a phase the log does not name (or an earlier hold's), a turn whose message is lost. Then the change is made, with
+  // who decided it. Go on's request is retired first and its action recorded as the user's Say with the time the change then gets:
+  // a cut after the change never leaves it without its action, and one before it leaves the stop, for the next Go on.
+  async #leaveHold(given: Job, command: HeldCommand): Promise<Job | undefined> {
+    const holds = await import('./agent-holds.js');
+    const job = await this.#workflowJob();
+    if (job === undefined || job.created_at !== given.created_at || !holds.atHeldStep(job)) {
+      return undefined;
+    }
+    const recovery = await validateRecovery(this.#ports, job).catch((error: unknown) => (error instanceof FactoryError && error.code === RECOVERY_INVALID ? undefined : Promise.reject(error)));
+    if (recovery?.checkpoint === undefined || recovery.checkpoint.superseded !== undefined) {
+      return undefined;
+    }
+    const dir = this.#store.jobs.dir(job.workspace, job.ticket);
+    this.#guard(job, { kind: 'retry' });
+    await refuseOverBudget(this.#store.jobs, job, recovery.snapshot, recovery.checkpoint);
+    const phase = await holds.heldPhase(this.#store.jobs, job, phaseOf(recovery.snapshot.payload.workflow, recovery.checkpoint.position.stepId));
+    await (phase === 'working' ? refuseLostSay(dir, recovery.checkpoint) : undefined);
+    if (command.kind === 'retry') {
+      return this.#toPhase(job, phase, { command: 'retry', actor: 'unknown' });
+    }
+    await retireSay(dir, command.requestId);
+    const at = now();
+    await recordSay(this.#store.jobs, job.workspace, job.ticket, job.iteration, at, job);
+    return this.#toPhase(job, phase, { command: 'say', actor: 'user' }, at);
+  }
+
+  // The job from its agent's hold back to the phase of the held step (at: the change's time, when it is recorded already).
+  #toPhase(job: Job, phase: Phase, by: NonNullable<DecisionNote['by']>, at?: string): Promise<Job> {
+    switch (phase) {
+      case 'working':
+        // from: needs_human (atHeldStep)
+        return this.#store.transition(job, 'working', 'say', undefined, undefined, { by }, at);
+      case 'awaiting_review':
+        // from: needs_human (atHeldStep)
+        return this.#store.transition(job, 'awaiting_review', 'review_retry', undefined, undefined, { by }, at);
+      case 'preparing_mr':
+        // from: needs_human (atHeldStep)
+        return this.#store.transition(job, 'preparing_mr', 'prepare_mr', undefined, undefined, { by }, at);
+    }
+  }
+
+  // The round of a held reviewer, or of the simplification pass both stored verdicts lead to again, started (heldStep), while the
+  // job still awaits review.
+  #startHeldRound(): Promise<void> {
+    return this.#ports.locks.locked(async () => {
+      const job = await this.#workflowJob();
+      await (job?.state === 'awaiting_review' ? this.#adapters.resumeRound?.(job) : undefined);
+    });
+  }
 
   // A classic-route continuation whose native command ran: it and its request carried out, under the lock.
   classicContinued(job: Job, requestId: string, key: string): Promise<void> {

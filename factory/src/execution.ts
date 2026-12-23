@@ -224,7 +224,9 @@ export class Execution implements RunnerWork {
     // The replay of an interrupted turn, as Resume sends it: "Continue where you stopped." on the job's
     // session; with session fresh (the recorded session is not available), the job's session ended and
     // cleared first, and a new one gets the turn's prompt (ControlPart.resumePrompt) and the images.
-    const resend = async (job: Job, replace: () => Promise<void>, session: 'resume' | 'fresh'): Promise<void> => {
+    // refused: the prompt a sandbox refusal kept from every session (agent-holds.ts's refusedPrompt), sent
+    // again as it was recorded, composed already.
+    const resend = async (job: Job, replace: () => Promise<void>, session: 'resume' | 'fresh', refused?: string): Promise<void> => {
       const key = `${job.workspace}/${job.ticket}`;
       if (core.live.get(key)?.session.busy === true) {
         return;
@@ -238,10 +240,10 @@ export class Execution implements RunnerWork {
         await core.jobs.write(current);
       }
       const blocks = current.session_id === null ? reviews.imageRefs(current, (await core.jobs.readTaskCopy(job.workspace, job.ticket)) ?? '') : [];
-      const text = await control.resumePrompt(current, '');
+      const prompt = refused ?? factoryPrompt(await control.resumePrompt(current, ''), job.ticket, job.iteration + 1, turns.imagesLine(current), job.base_commit, workspace.testCommand !== undefined);
       // A journaled Fix launch cut before its prompt: the resent turn is keyed with it (its launch's proof).
       const launch = await pendingFixLaunch({ store: core, locks: core, settings: core }, job);
-      turns.session(current, workspace).send(factoryPrompt(text, job.ticket, job.iteration + 1, turns.imagesLine(current), job.base_commit, workspace.testCommand !== undefined), DENIED_TOOLS, blocks, 'factory', undefined, undefined, launch);
+      turns.session(current, workspace).send(prompt, DENIED_TOOLS, blocks, 'factory', undefined, undefined, launch);
     };
     // A batched Yes's admission of its last continuation off the workflow (workflow-confirmation.ts's Admit): the native handler's own
     // checks with no effect: the Retry's whole (MrPart.admitRetry: sf serve's and the runner's, its clean verdict included), an Accept's
@@ -317,10 +319,10 @@ export class Execution implements RunnerWork {
     return this.#core.runners === undefined ? this.#dispatch.recover() : this.#parts.start.recover(options);
   }
 
-  // Runner mode: the workflow's unreconciled stock continuations, before a request (RunnerWork's).
-  async reconcile(): Promise<void> {
+  // Runner mode: the workflow's unreconciled stock continuations, before the request given (RunnerWork's).
+  async reconcile(request?: RunnerRequest): Promise<void> {
     if (this.#core.runners === undefined) {
-      await this.#dispatch.reconcile();
+      await this.#dispatch.reconcile(request);
     }
   }
 

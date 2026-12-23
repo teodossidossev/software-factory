@@ -24,9 +24,10 @@ import { guardedRetryAt } from './workflow-guarded-retry.js';
 // The classic turn of a working job sent again, as Resume sends it: session resume, "Continue where
 // you stopped." on the job's session; fresh, a new session with the turn's prompt (the job's rules
 // and findings first; the first prompt at iteration 0). Nothing when a turn of the job runs in this
-// process; else replace (the interrupted attempt replaced in the checkpoint) first. Only under the
-// operation lock.
-export type Resend = (job: Job, replace: () => Promise<void>, session: 'resume' | 'fresh') => Promise<void>;
+// process; else replace (the interrupted attempt replaced in the checkpoint) first. refused: the prompt
+// no session has seen, since its sandbox refused the turn (agent-holds.ts's refusedPrompt): that very
+// text goes again in either session. Only under the operation lock.
+export type Resend = (job: Job, replace: () => Promise<void>, session: 'resume' | 'fresh', refused?: string) => Promise<void>;
 
 // The classic entry points the runner's pickup replays a workflow job's interrupted step with: the
 // turn sent again (resend); MR preparation from its first step not settled (MrPart.replayPreparation);
@@ -74,11 +75,14 @@ export async function repairHeldPin(ports: WorkflowPorts, job: Job): Promise<Job
 // The replay of a consumed decision's native command (resumeDecisions' route) with a guarded stop's
 // Retry (guardedRetryAt) taken as the live dispatch takes it, whoever answered: the classic Retry,
 // outside the journal, which so owns no mirror write: a pin a cut left on the checkpoint alone is
-// mirrored first (repairHeldPin), or the Retry's own checks refuse the run. Any other command goes by
-// its route as it is, its journal replaying its own mirror write.
-export function guardedReplay(ports: WorkflowPorts, route: ReplayAdapters['replayClassic'], classic: ReplayAdapters['replayClassic']): ReplayAdapters['replayClassic'] {
+// mirrored first (repairHeldPin), or the Retry's own checks refuse the run. A Retry at an agent's hold
+// runs the held step again as the live dispatch takes it (heldStep: WorkflowSide.heldStep, undefined at
+// any other stop), outside the journal too. Any other command goes by its route as it is, its journal
+// replaying its own mirror write.
+export function guardedReplay(ports: WorkflowPorts, route: ReplayAdapters['replayClassic'], classic: ReplayAdapters['replayClassic'], heldStep: (job: Job) => Promise<unknown> = async () => undefined): ReplayAdapters['replayClassic'] {
   return route === undefined || classic === undefined ? route
-    : async (job, key, kind) => (guardedRetryAt(job, { kind }) ? classic(await ports.locks.locked(() => repairHeldPin(ports, job)), key, kind) : route(job, key, kind));
+    : async (job, key, kind) => (kind === 'retry' ? await heldStep(job) : undefined)
+      ?? (guardedRetryAt(job, { kind }) ? classic(await ports.locks.locked(() => repairHeldPin(ports, job)), key, kind) : route(job, key, kind));
 }
 
 // The replay of a stock command's open continuation (pickUpContinuations') under the authority of the

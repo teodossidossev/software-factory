@@ -28,8 +28,9 @@ export interface JobStorePort {
   // The job; refused for an invalid ticket (invalid_ticket) and for no job (job_not_found).
   job(workspace: string, ticket: string): Promise<Job>;
   // Every state change after the first: refused (illegal_transition) before anything is written
-  // unless JOB_TRANSITIONS allows it. note: what the site adds to the change's decision row.
-  transition(job: Job, to: JobState, action: JobAction, error?: { code: string; message: string }, lines?: string[], note?: DecisionNote): Promise<Job>;
+  // unless JOB_TRANSITIONS allows it. note: what the site adds to the change's decision row. at: the
+  // change's time, for a site that recorded it with the user's action first; else the time it is made.
+  transition(job: Job, to: JobState, action: JobAction, error?: { code: string; message: string }, lines?: string[], note?: DecisionNote, at?: string): Promise<Job>;
 }
 
 // The job a mutation is of, for the lock's job-scoped entry (Core.lockedJob).

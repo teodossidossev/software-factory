@@ -1,16 +1,17 @@
 // The start of sf (src/cli.ts): Node's compile cache is on in the install's dist/.compile-cache
 // before the command's modules load, no start of a command loads the Claude SDK or the MCP
 // packages, no child inherits a cache setting, and a cache that cannot be written changes nothing
-// the user sees. Each test runs a copy of the built CLI (dist/src, package.json and a link to
+// the user sees. The command starts from the joined program (cli-main.bundle.js), and from the
+// modules without it or with a preload. Each test runs a copy of the built CLI (dist/src, package.json and a link to
 // node_modules) in an environment of its own without cache settings (the test runner's
 // NODE_COMPILE_CACHE stays out). Timing is not asserted. And the Task file's points at a job's
 // start (sf serve, end to end): an omitted key or an allowed value starts, any other value is
 // refused before a job exists, and the value frozen in job.json stays across Task edits and Resume.
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { chmod, cp, mkdir, mkdtemp, readdir, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
+import { chmod, cp, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join, sep } from 'node:path';
+import { basename, join, sep } from 'node:path';
 import { after, before, test } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { JobStore } from '../src/jobs.js';
@@ -120,6 +121,73 @@ test('sf service status: the cache is on in the copy\'s dist/.compile-cache befo
 
   const systemctlEnv = (await readFile(envLog, 'utf8')).split('\n');
   assert.deepEqual(systemctlEnv.filter((line) => CACHE_SETTINGS.some((name) => line.startsWith(`${name}=`))), []);
+});
+
+test('sf service status from the joined program: it loads cli-main.bundle.js and not cli-main.js, nothing from node_modules and no part with code of the MCP packages; no part at all holds code of the Claude SDK', async () => {
+  const root = join(temp, 'joined-status');
+  const cli = await copyCli(root);
+  const env = await isolatedEnv(root, join(root, 'bin'));
+  await writeFile(join(root, 'bin', 'systemctl'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+  const coverage = join(root, 'coverage');
+  const result = await run([cli, 'service', 'status'], { ...env, NODE_V8_COVERAGE: coverage }, root);
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /^not installed \(/);
+
+  const loaded = new Set<string>();
+  for (const file of await filesUnder(coverage)) {
+    const report = JSON.parse(await readFile(file, 'utf8')) as { result: Array<{ url: string }> };
+    for (const { url } of report.result.filter((entry) => entry.url.startsWith('file:'))) {
+      loaded.add(fileURLToPath(url));
+    }
+  }
+  const src = join(root, 'dist', 'src');
+  assert.equal(loaded.has(join(src, 'cli.js')), true);
+  assert.equal(loaded.has(join(src, 'cli-main.bundle.js')), true);
+  assert.equal(loaded.has(join(src, 'cli-main.js')), false);
+  assert.deepEqual([...loaded].filter((path) => path.includes(`${sep}node_modules${sep}`)), []);
+
+  // esbuild opens each source file's code with its path as a comment.
+  const holding = async (paths: string[], scope: string): Promise<string[]> => {
+    const texts = await Promise.all(paths.map((path) => readFile(path, 'utf8')));
+    return paths.filter((_, index) => new RegExp(`^\\s*// \\S*node_modules/${scope}/`, 'm').test(texts[index]!));
+  };
+  const parts = (await filesUnder(src)).filter((path) => /^(?:cli-main\.bundle|bundle-[^.]+)\.js$/.test(basename(path)));
+  assert.ok((await holding(parts, '@modelcontextprotocol')).length > 0, 'no part holds the MCP packages: the comments have another form');
+  assert.deepEqual(await holding([...loaded], '@modelcontextprotocol'), []);
+  assert.deepEqual(await holding(parts, '@anthropic-ai'), []);
+});
+
+test('sf --help starts from the joined program or, without it, from the modules; with a preload, in each form Node takes, always from the modules', async () => {
+  const root = join(temp, 'either');
+  const cli = await copyCli(root);
+  const env = await isolatedEnv(root, join(root, 'bin'));
+  const src = join(root, 'dist', 'src');
+  const preload = join(root, 'preload.mjs');
+  await writeFile(preload, 'export {};\n');
+  const url = pathToFileURL(preload).href;
+  const preloads: Array<{ args: string[]; options?: string }> = [
+    { args: ['--import', url] }, { args: [`--import=${url}`] },
+    { args: [], options: `--import ${url}` }, { args: [], options: `--no-warnings --import=${url}` }, { args: [], options: `"--import=${url}"` },
+  ];
+  const help = (args: string[], options?: string): Promise<Run> => run([...args, cli, '--help'], options === undefined ? env : { ...env, NODE_OPTIONS: options }, root);
+
+  await rename(join(src, 'cli-main.js'), join(root, 'cli-main.js'));
+  for (const options of [undefined, '--no-warnings --max-old-space-size=4096']) {
+    const joined = await help([], options);
+    assert.equal(joined.status, 0, joined.stderr);
+    assert.match(joined.stdout, /^Usage:\n {2}sf serve /);
+  }
+  for (const { args, options } of preloads) {
+    const failed = await help(args, options);
+    assert.notEqual(failed.status, 0, `${args.join(' ')} ${options ?? ''}`);
+    assert.match(failed.stderr, /ERR_MODULE_NOT_FOUND[^]*cli-main\.js|cli-main\.js[^]*ERR_MODULE_NOT_FOUND/);
+  }
+
+  await rename(join(root, 'cli-main.js'), join(src, 'cli-main.js'));
+  await rm(join(src, 'cli-main.bundle.js'));
+  const modules = await help([]);
+  assert.equal(modules.status, 0, modules.stderr);
+  assert.match(modules.stdout, /^Usage:\n {2}sf serve /);
 });
 
 test('sf --help: the same output and status with a writable cache and with an empty read-only one; nothing is written to the read-only cache or TMPDIR', async () => {

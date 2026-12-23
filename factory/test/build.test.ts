@@ -1,17 +1,19 @@
 // npm run build, scripts/build.mjs run on temporary package trees with the checkout's TypeScript:
-// it compiles into dist.next/ and swaps it in for dist/ only when both tsc runs passed, so a failed
-// build keeps the working dist/, and it heals what an interrupted build left behind.
+// it compiles into dist.next/, joins the sf program there when the tree has one, and swaps it in for
+// dist/ only when both tsc runs and the join passed, so a failed build keeps the working dist/, and
+// it heals what an interrupted build left behind.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, relative } from 'node:path';
 import { test } from 'node:test';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 // The tests run from dist/test; the script is that of the checkout.
 const SCRIPT = fileURLToPath(new URL('../../scripts/build.mjs', import.meta.url));
+const TSC = fileURLToPath(new URL('../../node_modules/typescript/bin/tsc', import.meta.url));
 
 const OPTIONS = { target: 'es2023', module: 'nodenext', strict: true, types: [], skipLibCheck: true };
 const PACKAGE: Record<string, string> = {
@@ -22,8 +24,14 @@ const PACKAGE: Record<string, string> = {
 };
 const OLD_DIST: Record<string, string> = { 'dist/src/main.js': 'old main\n', 'dist/src/deleted.js': 'old only\n', 'dist/web/page.js': 'old page\n' };
 const TYPE_ERROR = { 'src/main.ts': 'export const answer: number = "not a number";\n' };
+// A program to join: an entry with one import at its start and one on demand.
+const CLI_MAIN: Record<string, string> = {
+  'package.json': '{ "type": "module" }\n',
+  'src/cli-main.ts': "import { answer } from './main.js';\nexport const doubled: number = answer * 2;\nexport const later = async (): Promise<string> => (await import('./later.js')).word;\n",
+  'src/later.ts': "export const word: string = 'later';\n",
+};
 
-type Run = { code: number | null; output: string };
+type Run ={ code: number | null; output: string };
 
 async function write(root: string, files: Record<string, string>): Promise<void> {
   for (const [file, content] of Object.entries(files)) {
@@ -43,10 +51,12 @@ async function snapshot(dir: string): Promise<Record<string, string>> {
   return files;
 }
 
-function build(root: string, ...args: string[]): Run {
-  const result = spawnSync(process.execPath, [SCRIPT, '--root', root, ...args], { encoding: 'utf8' });
+function buildWith(script: string, root: string, ...args: string[]): Run {
+  const result = spawnSync(process.execPath, [script, '--root', root, ...args], { encoding: 'utf8' });
   return { code: result.status, output: `${result.stdout}${result.stderr}` };
 }
+
+const build = (root: string, ...args: string[]): Run => buildWith(SCRIPT, root, ...args);
 
 async function withPackage(files: Record<string, string>, body: (root: string) => Promise<void>): Promise<void> {
   const root = await mkdtemp(join(tmpdir(), 'sf-build-'));
@@ -127,6 +137,60 @@ test('build: with dist/ missing and a dist.prev/ left, a failing build brings di
     assert.deepEqual(await snapshot(join(root, 'dist')), { 'src/main.js': 'prev main\n', 'web/page.js': 'prev page\n' });
     assertNoLeftovers(root);
   });
+});
+
+test('build: a tree with a src/cli-main.ts gets the joined entry beside the modules, and the joined entry runs without them', async () => {
+  await withPackage({ ...OLD_DIST, ...CLI_MAIN }, async (root) => {
+    const run = build(root);
+    assert.equal(run.code, 0, run.output);
+    const dist = await snapshot(join(root, 'dist'));
+    const parts = Object.keys(dist).filter((path) => /^src\/bundle-[^/]+\.js$/.test(path));
+    assert.ok(parts.length > 0, 'the module imported on demand is in no part of its own');
+    assert.deepEqual(Object.keys(dist).filter((path) => !parts.includes(path)).sort(), ['src/cli-main.bundle.js', 'src/cli-main.js', 'src/later.js', 'src/main.js', 'web/page.js']);
+    assertNoLeftovers(root);
+    for (const module of ['cli-main.js', 'later.js', 'main.js']) {
+      await rm(join(root, 'dist', 'src', module));
+    }
+    const joined = await import(pathToFileURL(join(root, 'dist', 'src', 'cli-main.bundle.js')).href) as { doubled: number; later: () => Promise<string> };
+    assert.equal(joined.doubled, 84);
+    assert.equal(await joined.later(), 'later');
+  });
+});
+
+test('build: a program that cannot be joined (an import of a package that does not exist) fails the build and keeps the old dist/', async () => {
+  const missing = "// @ts-expect-error: no such package\nimport 'sf-no-such-package';\nexport {};\n";
+  await withPackage({ ...OLD_DIST, ...CLI_MAIN, 'src/cli-main.ts': missing }, async (root) => {
+    const before = await snapshot(join(root, 'dist'));
+    const run = build(root);
+    assert.equal(run.code, 1, run.output);
+    assert.match(run.output, /sf-no-such-package/);
+    assert.deepEqual(await snapshot(join(root, 'dist')), before);
+    assertNoLeftovers(root);
+  });
+});
+
+test('build: where esbuild is not installed, a program to join fails the build, naming esbuild and npm ci, and keeps the old dist/; a tree with nothing to join builds', async () => {
+  const elsewhere = await mkdtemp(join(tmpdir(), 'sf-build-script-'));
+  try {
+    const script = join(elsewhere, 'scripts', 'build.mjs');
+    await mkdir(dirname(script));
+    await copyFile(SCRIPT, script);
+    await withPackage({ ...OLD_DIST, ...CLI_MAIN }, async (root) => {
+      const before = await snapshot(join(root, 'dist'));
+      const run = buildWith(script, root, '--tsc', TSC);
+      assert.equal(run.code, 1, run.output);
+      assert.match(run.output, /esbuild.*npm ci/);
+      assert.deepEqual(await snapshot(join(root, 'dist')), before);
+      assertNoLeftovers(root);
+    });
+    await withPackage(OLD_DIST, async (root) => {
+      const run = buildWith(script, root, '--tsc', TSC);
+      assert.equal(run.code, 0, run.output);
+      await assertNewDist(root);
+    });
+  } finally {
+    await rm(elsewhere, { recursive: true, force: true });
+  }
 });
 
 test('build: an unknown argument or a flag without its value exits 2 and touches nothing', async () => {

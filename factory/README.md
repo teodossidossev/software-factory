@@ -171,16 +171,23 @@ run with exit code 2.
 the network as `sf smoke` does; without it that test is skipped. Ctrl-C
 (SIGINT) or SIGTERM kills the running files and starts no more. The files and every `sf` process
 they start share Node's compile cache in `dist/.compile-cache` (`NODE_COMPILE_CACHE`, unless already
-set; it goes with the old `dist/` at each successful build), so an `sf` process does not compile its
-modules again (about a fifth of its start-up CPU); the tests' Git config turns off automatic gc and
+set; it goes with the old `dist/` at each successful build), so an `sf` process does not compile the
+files it loads again; the tests' Git config turns off automatic gc and
 maintenance. All of this applies to `npm run test:browser` too.
 `npm test -- <args>` passes the arguments on to each `node --test`, before its file. `npm run build`
-(`scripts/build.mjs`) removes any `dist.next/`, compiles into it, and only when both `tsc` runs pass swaps it
+(`scripts/build.mjs`) removes any `dist.next/`, compiles into it, joins the `sf` program there, and
+only when both `tsc` runs and the join pass swaps it
 in: `dist/` is renamed to `dist.prev/`, `dist.next/` to `dist/` (when that rename fails, `dist.prev/`
 goes back to `dist/`), and `dist.prev/` is removed. So only
 the current sources are compiled and no compiled test of a deleted source runs, and a failed build
-exits non-zero with `tsc`'s output, removes `dist.next/` and keeps the working `dist/`, so `bin/sf`
-still has a program to run. Before compiling, the build heals an interrupted one: when `dist/` is
+exits non-zero with the output of `tsc` or esbuild, removes `dist.next/` and keeps the working `dist/`, so `bin/sf`
+still has a program to run. The join (esbuild) puts `dist/src/cli-main.js` and everything it imports,
+the packages included, into `dist/src/cli-main.bundle.js` and its parts `bundle-<hash>.js`, and
+every `sf` process starts from those few files; what is imported on demand stays in parts of its own,
+and the Claude SDK stays the installed package. The modules stay beside them for the tests and the
+scripts, and `sf` starts from them when there is no joined program or when Node has a preload
+(`--import`, on the command line or in `NODE_OPTIONS`), so that a preload patches the modules the
+command uses. When esbuild is not installed, the build fails and says to run `npm ci`. Before compiling, the build heals an interrupted one: when `dist/` is
 missing and `dist.prev/` exists, `dist.prev/` becomes `dist/` again, even if the build then fails;
 a `dist.prev/` next to a `dist/` is removed. `npm run build` also builds the dashboard's page code (SF-146): the
 TypeScript of `web/` through `tsconfig.web.json` into `dist/web/`, and `npm run typecheck` checks

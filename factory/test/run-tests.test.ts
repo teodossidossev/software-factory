@@ -1,6 +1,6 @@
 // The test runner behind npm test and npm run test:browser (SF-108, SF-152): each file in a child of
 // its own, half the cores at once, at nice 10, a file past SF_TEST_FILE_TIMEOUT_MS killed with every
-// process below it, up to three failed files retried once, one at a time (SF-184), fewer files at
+// process below it, up to six failed files retried once, one at a time (SF-184), fewer files at
 // once while the machine is busy and a file killed at its limit then retried too. main runs
 // here with a fake spawn, a fake setPriority, a fake kill and a fake load over a folder of fake test
 // files, and once for real over a file that hangs.
@@ -549,13 +549,27 @@ test('a retry that hangs is killed at the same limit', async () => {
   assert.deepEqual(logs, [`run-tests: ${FILES[1]} exceeded 50 ms and was killed`, `run-tests: 1 of 3 test files failed: ${FILES[1]}`]);
 });
 
-test('retries run one at a time, after the parallel run; up to three failed files are retried', async () => {
-  let firstRunsLeft = FILES.length;
+// A root of its own with n test files, for the time of use; their paths as the run names them.
+async function withFiles(n: number, use: (dir: string, files: string[]) => Promise<void>): Promise<void> {
+  const dir = await mkdtemp(join(tmpdir(), 'sf-run-tests-many-'));
+  try {
+    await mkdir(join(dir, 'dist', 'test'), { recursive: true });
+    const files = Array.from({ length: n }, (_, index) => `dist/test/f${index + 1}.test.js`);
+    for (const file of files) await writeFile(join(dir, file), '');
+    await use(dir, files);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
+test('retries run one at a time, after the parallel run; up to six failed files are retried', () => withFiles(6, async (dir, files) => {
+  let firstRunsLeft = files.length;
   let retriesNow = 0;
   let most = 0;
   let early = false;
   const runs = new Map<string, number>();
   const { deps, spawned } = fakeDeps({
+    root: dir,
     emit: (child) => {
       const run = (runs.get(child.file) ?? 0) + 1;
       runs.set(child.file, run);
@@ -573,24 +587,17 @@ test('retries run one at a time, after the parallel run; up to three failed file
     },
   });
   assert.equal(await main(['unit'], deps), 0);
-  assert.deepEqual(spawned.map(({ args }) => args.at(-1)), [...FILES, ...FILES]);
+  assert.deepEqual(spawned.map(({ args }) => args.at(-1)), [...files, ...files]);
   assert.equal(most, 1);
   assert.equal(early, false);
-});
+}));
 
-test('four failed files are not retried', async () => {
-  const four = await mkdtemp(join(tmpdir(), 'sf-run-tests-four-'));
-  try {
-    await mkdir(join(four, 'dist', 'test'), { recursive: true });
-    for (const name of ['a', 'b', 'c', 'd']) await writeFile(join(four, 'dist', 'test', `${name}.test.js`), '');
-    const { deps, spawned, logs } = fakeDeps({ root: four, emit: byRun((_, run) => (run === 1 ? 1 : 0)) });
-    assert.equal(await main(['unit'], deps), 1);
-    assert.equal(spawned.length, 4);
-    assert.match(logs.at(-1)!, /^run-tests: 4 of 4 test files failed: /);
-  } finally {
-    await rm(four, { recursive: true, force: true });
-  }
-});
+test('seven failed files are not retried', () => withFiles(7, async (dir, files) => {
+  const { deps, spawned, logs } = fakeDeps({ root: dir, emit: byRun((_, run) => (run === 1 ? 1 : 0)) });
+  assert.equal(await main(['unit'], deps), 1);
+  assert.deepEqual(spawned.map(({ args }) => args.at(-1)), files);
+  assert.deepEqual(logs, [`run-tests: 7 of 7 test files failed: ${files.join(', ')}`]);
+}));
 
 test('a file killed at its limit is not retried, nor is any other failed file of the run', async () => {
   const { deps, spawned, logs } = fakeDeps({

@@ -907,7 +907,9 @@ test('board client: the run queue in Waiting\'s header: "N of M running" opens t
 });
 
 test('board client: Landed today holds the merged jobs and the landings merged today by the browser\'s clock, newest first with their time; a row opens its job\'s run, else the archived Task, else nothing', async () => {
-  const at = (minutes: number): string => new Date(Date.now() - minutes * 1000).toISOString();
+  // The test's and the page's one moment, 12:00:03 by the browser's clock: at(3) and at(4) fall in different minutes.
+  const clock = { now: Date.parse('2026-12-10T12:00:03+02:00') };
+  const at = (seconds: number): string => new Date(clock.now - seconds * 1000).toISOString();
   const merged = job('M-1', 'pushed', { merged: true, updated_at: at(1), mr: { number: 4, state: 'merged', url: 'https://github.com/acme/app/pull/4', merged_at: at(3) } });
   const landings = [
     landing('app/M-1', at(4), { created_at: merged.created_at }),
@@ -920,7 +922,7 @@ test('board client: Landed today holds the merged jobs and the landings merged t
   // Merged on its target, updated today, but with no merge time anywhere: undated, never today.
   const undated = job('D-1', 'pushed', { merged: true, updated_at: at(1), mr: null });
   const page = await openBoard([merged, undated, job('U-1', 'pushed', { merged: false })], [], {
-    workspaces: [workspace('app'), workspace('web')], landings, archived: [{ workspace: 'app', ticket: 'L-1', title: 'Landed L-1' }],
+    workspaces: [workspace('app'), workspace('web')], landings, archived: [{ workspace: 'app', ticket: 'L-1', title: 'Landed L-1' }], globals: { Date: frozenDate(clock) },
   });
   assert.deepEqual([keys(page, 'landed'), page.$('count-landed').textContent], [['app/L-5', 'web/L-2', 'app/L-1', 'app/M-1'], '4']);
   assert.equal((page.$('zen-slot').children[0] as FakeElement).getAttribute('aria-label'), 'Zen: 4 landed today');

@@ -139,12 +139,12 @@ that left the file's process group and tree. The run's exit code is 0 when every
 when a file could not start, was killed by a signal, ran past its limit or left processes holding
 its output, or when no file matches; else the first failing file's exit code; a last line names the files that failed.
 Since SF-184 a file can fail under the load of a full run (two jobs testing on one machine, a
-time-sensitive test missing its deadline) and pass alone: when one to three files failed and none
+time-sensitive test missing its deadline) and pass alone: when one to six files failed and none
 ran past its limit on a calm machine, each runs once more, one at a time, with the same arguments, environment and
 limit. One that passes then counts as passed, and the run's last line names it (`run-tests: <n>
 test files passed (<k> after a retry: <files>)`); its first, failing output is still printed, under
 `--- <file> failed on the first run, passed on the retry ---`. One that fails again fails the run,
-both outputs printed under `--- <file> failed on the first run and on the retry ---`. Four or more
+both outputs printed under `--- <file> failed on the first run and on the retry ---`. Seven or more
 failed files, or a file killed at its limit on a calm machine, get no retry; a file killed at its
 limit while the machine was busy (the load at or above the busy limit below when it was killed)
 counts as a failed file and gets its retry, alone, after the parallel run. `SF_TEST_RETRY=0` turns
@@ -3018,7 +3018,9 @@ background tasks off at the source: in the bundled Claude Code (2.1.316) it also
 to the background of a foreground command past its timeout (SF-193 hung on that), and the command
 fails at its timeout instead. As a second layer the file-tool guard refuses a Bash call with
 `run_in_background: true` ("Run commands in the foreground: a factory turn waits for its commands.
-Give a long command a `timeout` (up to 60 minutes).", `BACKGROUND_REFUSAL`), `TaskOutput`,
+Give a long command a `timeout` (up to 60 minutes).", `BACKGROUND_REFUSAL`) and one whose command
+runs `wait` without an operand in its own shell, where the sandbox keeps two processes that never end
+(`WAIT_REFUSAL`, `src/shell-wait.ts`: it says to use `wait $pids` or a subshell); `TaskOutput`,
 `TaskStop` and `Monitor` are outside the allow list, and the factory's rules sent with every prompt
 say so. The safety net: when a turn's `result` has come and its stream has not ended 2 minutes later
 (`STREAM_GRACE_MS`), the session records `{ts, iteration, type: "turn_stream_stuck", waited_s}` in

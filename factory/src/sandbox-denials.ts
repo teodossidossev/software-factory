@@ -30,6 +30,7 @@ import { FactoryError } from './errors.js';
 import { gitToplevel, runGit } from './git.js';
 import { type ClaudeTmp, claudeTmpOf, socketLocations, TMP_REFUSAL } from './host-tmp.js';
 import { configDir, loadRegistry } from './registry.js';
+import { waitRefusal } from './shell-wait.js';
 import { AGENT_CONFIG, watchedPaths, within } from './test-command.js';
 
 // The sandbox's filesystem deny lists (the installed SDK's SandboxSettings.filesystem fields), and
@@ -788,12 +789,13 @@ async function searchEscape(guard: FileGuard, dir: string): Promise<string | und
 // target, links resolved, is in the own worktree outside its .git, its agent configuration (.claude,
 // .mcp.json, .codex) and a state directory inside it; a read tool is refused when a target lies in the state directory, the worktree
 // root, a temporary root or the home directory outside the kept paths and the session's own Claude
-// Code project folders (a search also when it holds one of them); a Bash call with run_in_background true is
-// refused (BACKGROUND_REFUSAL). Every other call passes. Never throws: a call it fails to check is
-// refused (Claude Code would take a hook that throws as no decision).
+// Code project folders (a search also when it holds one of them); a Bash call is refused with run_in_background
+// true (BACKGROUND_REFUSAL) or a bare wait in its command (waitRefusal). Every other call passes. Never throws: a
+// call it fails to check is refused (Claude Code would take a hook that throws as no decision).
 export async function fileGuardReason(guard: FileGuard, tool: string, input: unknown, cwd: string | undefined): Promise<string | undefined> {
   if (!WRITE_TOOLS.has(tool) && !READ_TOOLS.has(tool)) {
-    return tool === 'Bash' && (input as { run_in_background?: unknown } | null)?.run_in_background === true ? BACKGROUND_REFUSAL : undefined;
+    const call = tool === 'Bash' ? (input as { command?: unknown; run_in_background?: unknown } | null) : null;
+    return call?.run_in_background === true ? BACKGROUND_REFUSAL : waitRefusal(call?.command);
   }
   try {
     const base = cwd ?? guard.worktree;

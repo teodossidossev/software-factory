@@ -1706,11 +1706,14 @@ type WorkflowViewSelection =
   | { workspace: string; state: 'invalid'; diagnostic: WorkflowViewDiagnostic };
 
 // The payload: src/dashboard-workflow.ts WorkflowViewPayload (can_edit_overlay: the editor's routes
-// answer on this listener).
+// answer on this listener; codex_defaults: what Codex's config.toml gives, each value with the
+// profile it comes from, null for the top level or no value; absent without a valid selection and
+// from an older server).
 interface WorkflowViewPayload {
   workspaces: string[];
   selection: WorkflowViewSelection | null;
   can_edit_overlay: boolean;
+  codex_defaults?: { model: { value: string | null; profile: string | null }; effort: { value: string | null; profile: string | null } };
 }
 
 // The editor's read of a workspace's overlay, GET api/workspaces/<ws>/workflow-overlay:

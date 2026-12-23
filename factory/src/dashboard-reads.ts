@@ -18,9 +18,10 @@ import { type CoordinatorQuestion, type CoordinatorState, readCoordinator } from
 import { type DashboardContext, iterationParam, jobKey, matchPath, noQuery, plannerSessionView } from './dashboard-context.js';
 import { landingsOf } from './dashboard-landings.js';
 import { jobDetail, planOf, ticketEntry, ticketsPayload, withPreview, workspacesPayload } from './dashboard-payloads.js';
-import { readWorkflowView } from './dashboard-workflow.js';
+import { modelOrNull, plainOrNull, readWorkflowView, type WorkflowViewPayload } from './dashboard-workflow.js';
 import { workflowOverlayRead } from './dashboard-workflow-editor.js';
 import { FactoryError } from './errors.js';
+import { type CodexSettingSource, codexRunSettings } from './gate.js';
 import { sendJson, statusOf } from './http.js';
 import { ENGINE_STATUS, inspectWorkspaceEngine } from './workspace-engine.js';
 import { lineEntries, type StreamEntry, streamContext } from './job-stream.js';
@@ -454,11 +455,31 @@ export function readHandlers(ctx: DashboardContext) {
     sendJson(res, 200, await goals.compute({ workspace }));
   }
 
+  // The payload with codex_defaults when its selection is valid: the model and the effort a Codex run
+  // of this server takes from config.toml when nothing else sets them (codexRunSettings), and the
+  // profile each comes from. Each passes the filter of the page's other names; nothing else of that
+  // file goes out.
+  async function withCodexDefaults(read: Promise<WorkflowViewPayload | undefined>): Promise<WorkflowViewPayload | undefined> {
+    const payload = await read;
+    if (payload?.selection?.state !== 'ok') {
+      return payload;
+    }
+    const codex = await codexRunSettings({});
+    const profile = (source: CodexSettingSource): string | null => (source.startsWith('config:') ? plainOrNull(source.slice('config:'.length)) ?? null : null);
+    return {
+      ...payload,
+      codex_defaults: {
+        model: { value: modelOrNull(codex.model) ?? null, profile: profile(codex.model_source) },
+        effort: { value: plainOrNull(codex.reasoning_effort) ?? null, profile: profile(codex.reasoning_effort_source) },
+      },
+    };
+  }
+
   // GET api/workflows[?workspace=<name>]: the Workflow page's payload (readWorkflowView), from the
   // editor's settings folder when the editor is configured, with sf serve's Config (the editor's:
   // the values the plan check inherits, as Preview and Save project them); can_edit_overlay true only
-  // then, on both listeners alike. Any other key, a repeated key, a bad name or a workspace not
-  // registered is an empty 404.
+  // then, on both listeners alike; Codex's own settings beside it (withCodexDefaults). Any other key,
+  // a repeated key, a bad name or a workspace not registered is an empty 404.
   async function workflowsView(res: ServerResponse, query: URLSearchParams): Promise<void> {
     const keys = [...query.keys()];
     const workspace = query.get('workspace');
@@ -466,7 +487,7 @@ export function readHandlers(ctx: DashboardContext) {
       empty(res, 404);
       return;
     }
-    await hostRead(res, readWorkflowView(workspace ?? undefined, workflowEditor?.configRoot, workflowEditor !== undefined, workflowEditor?.config));
+    await hostRead(res, withCodexDefaults(readWorkflowView(workspace ?? undefined, workflowEditor?.configRoot, workflowEditor !== undefined, workflowEditor?.config)));
   }
 
   // GET api/jobs/<ws>/<ticket>/changes: the base and the published iterations; with

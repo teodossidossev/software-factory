@@ -313,48 +313,61 @@ function tomlKey(text: string): { keys: string[]; rest: string } | undefined {
   }
 }
 
-// The delimiter (""" or ''') of a multi-line string still open at the end of line, given the one
-// open at its start; wherever it opens: after `=`, in an array or after another string.
-function openString(line: string, open: string | undefined): string | undefined {
-  const token = /"""|'''|"(?:[^"\\]|\\.)*"?|'[^']*'?|#/g;
+// What a value leaves open at the end of a line: the delimiter (""" or ''') of a multi-line string,
+// and how many arrays and inline tables are around it.
+interface OpenValue { quote: string | undefined; depth: number }
+
+// What is still open at the end of line, given what was open at its start. A closing delimiter takes
+// up to two more quotes before it, which are the string's own text.
+function openValue(line: string, { quote, depth }: OpenValue): OpenValue {
+  const token = /"""|'''|"(?:[^"\\]|\\.)*"?|'[^']*'?|[[\]{}]|#/g;
   for (let at = 0; ;) {
-    if (open !== undefined) {
-      const closing = open === '"""' ? /(?<!\\)(?:\\\\)*"""/g : /'''/g;
+    if (quote !== undefined) {
+      const closing = quote === '"""' ? /(?<!\\)(?:\\\\)*"{3,5}/g : /'{3,5}/g;
       closing.lastIndex = at;
       if (closing.exec(line) === null) {
-        return open;
+        return { quote, depth };
       }
       at = closing.lastIndex;
+      quote = undefined;
     }
     token.lastIndex = at;
-    const next = token.exec(line);
-    if (next === null || next[0] === '#') {
-      return undefined;
+    const next = token.exec(line)?.[0];
+    if (next === undefined || next === '#') {
+      return { quote, depth };
     }
-    open = next[0] === '"""' || next[0] === "'''" ? next[0] : undefined;
+    if (next === '"""' || next === "'''") {
+      quote = next;
+    } else if (next === '[' || next === '{') {
+      depth++;
+    } else if (next === ']' || next === '}') {
+      depth = Math.max(0, depth - 1);
+    }
     at = token.lastIndex;
   }
 }
 
 // config.toml's one-line string values by table (the JSON of its key path; [] is the top level),
 // null for a value that is no one-line string. A line scan for display, not a TOML parser: it reads
-// [table] headers and `key = value` lines, skips [[array]] entries and the lines of a multi-line
-// string, and validates nothing, since Codex itself refuses a config that is not TOML.
+// [table] headers and `key = value` lines, skips [[array]] entries, the lines inside a multi-line
+// value and the table of a header it cannot read (its keys are no other table's), and validates
+// nothing, since Codex itself refuses a config that is not TOML.
 function scanToml(text: string): Map<string, Map<string, string | null>> {
   const tables = new Map<string, Map<string, string | null>>([['[]', new Map()]]);
   let table = tables.get('[]');
-  let open: string | undefined;
+  let open: OpenValue = { quote: undefined, depth: 0 };
   for (const line of text.split(/\r?\n/)) {
-    const inside = open !== undefined;
-    open = openString(line, open);
+    const inside = open.quote !== undefined || open.depth > 0;
+    open = openValue(line, open);
     if (inside) {
       continue;
     }
-    const array = /^\s*\[\[/.test(line);
-    const header = /^\s*\[/.test(line) ? tomlKey(line.replace(/^\s*\[\[?/, '')) : undefined;
-    if (header !== undefined && (array ? /^\]\]\s*(?:#.*)?$/ : /^\]\s*(?:#.*)?$/).test(header.rest)) {
-      const path = JSON.stringify(header.keys);
-      table = array ? undefined : tables.get(path) ?? tables.set(path, new Map()).get(path);
+    if (/^\s*\[/.test(line)) {
+      const array = /^\s*\[\[/.test(line);
+      const header = tomlKey(line.replace(/^\s*\[\[?/, ''));
+      const read = header !== undefined && (array ? /^\]\]\s*(?:#.*)?$/ : /^\]\s*(?:#.*)?$/).test(header.rest);
+      const path = read && !array ? JSON.stringify(header.keys) : undefined;
+      table = path === undefined ? undefined : tables.get(path) ?? tables.set(path, new Map()).get(path);
       continue;
     }
     const key = tomlKey(line);

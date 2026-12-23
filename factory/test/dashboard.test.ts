@@ -10,8 +10,9 @@ import { createHash, createHmac } from 'node:crypto';
 import fs from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { appendFile, chmod, mkdir, readdir, readFile, readlink, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { mock, test } from 'node:test';
+import { after, mock, test } from 'node:test';
 import {
   checkDashboardPorts, DASHBOARD_SCRIPTS, dashboardRemoteLogins, dashboardScriptFiles, dashboardRemoteOrigins, jobDetail, MAX_STREAMS, remoteDashboardUrls, removeToken,
   startDashboard, STREAM_PAGE_LINES, TOKEN_FILE,
@@ -65,6 +66,11 @@ import type { PreviewView } from '../src/managed-preview.js';
 
 // The live log prints the local time of the sf process (SF-049); Sofia is UTC+2 in November.
 process.env.TZ = 'Europe/Sofia';
+
+// An empty Codex home for the whole file: no test reads the Codex settings of its machine.
+const EMPTY_CODEX_HOME = fs.mkdtempSync(join(tmpdir(), 'sf-dashboard-codex-'));
+process.env.CODEX_HOME = EMPTY_CODEX_HOME;
+after(() => rm(EMPTY_CODEX_HOME, { recursive: true, force: true }));
 
 // Listening TCP sockets of a process, from /proc (Linux); undefined where /proc is not available.
 async function listeners(pid: number): Promise<number | undefined> {
@@ -889,6 +895,82 @@ test('dashboard (SF-416): the settings a workflow references, with values and so
       } else {
         process.env.SF_MAX_JOBS = saved;
       }
+    }
+  });
+});
+
+test('dashboard: api/workflows carries codex_defaults with a valid selection: the model and effort of Codex\'s config.toml, each with its profile, null for a missing file or value, a path-like one hidden and nothing else of the file; none for an invalid or no selection', async () => {
+  await withConfigDir('dash-workflows-codex', async (config) => {
+    await withDashboard('dash-workflows-codex-state', fakeActions(), async (dashboard) => {
+      const home = join(temp, 'dash-workflows-codex-home');
+      await mkdir(home);
+      process.env.CODEX_HOME = home;
+      const read = async (workspace = 'app') => {
+        const reply = await fetchRaw(new URL(`api/workflows?workspace=${workspace}`, dashboard.url));
+        assert.equal(reply.status, 200);
+        assert.ok(!reply.body.includes('SENTINEL'), 'nothing else of config.toml');
+        return JSON.parse(reply.body);
+      };
+      // The field for a config.toml of these lines, read from the file as it is at that request.
+      const defaults = async (...lines: string[]) => {
+        await writeFile(join(home, 'config.toml'), `${lines.join('\n')}\n`);
+        return (await read()).codex_defaults;
+      };
+      const field = (model: string | null, modelProfile: string | null, effort: string | null, effortProfile: string | null) => ({ model: { value: model, profile: modelProfile }, effort: { value: effort, profile: effortProfile } });
+      try {
+        // No workspace registered: no selection, no field.
+        assert.deepEqual(JSON.parse((await fetchRaw(new URL('api/workflows', dashboard.url))).body), { workspaces: [], selection: null, can_edit_overlay: false });
+        await saveRegistry({ workspaces: { app: { read_checkout: join(temp, 'app-repo') }, bad: { read_checkout: join(temp, 'bad-repo') } } }, config);
+        await mkdir(join(config, 'workflows'));
+        await writeFile(join(config, 'workflows', 'bad.yaml'), 'schema_version: 1\nextends: classic\nsteps:\n  implement:\n    escalate: 1\n');
+
+        assert.deepEqual((await read()).codex_defaults, field(null, null, null, null), 'no config.toml');
+        const top = ['model = "gpt-6.3-astra"', 'model_reasoning_effort = "high"', 'model_provider = "SENTINEL_PROVIDER"', 'notify = ["/srv/SENTINEL_NOTIFY"]'];
+        const rest = ['[profiles.other]', 'model = "SENTINEL_OTHER"', '[mcp_servers.SENTINEL_SERVER]', 'command = "SENTINEL_COMMAND"', 'model = "SENTINEL_NESTED"'];
+        assert.deepEqual(await defaults(...top, ...rest), field('gpt-6.3-astra', null, 'high', null));
+        // The selected profile's values, and the top level's where the profile has none.
+        assert.deepEqual(await defaults('profile = "work"', ...top, '[profiles.work]', 'model = "gpt-6.3-nova"', 'model_reasoning_effort = "xhigh"', 'approval_policy = "SENTINEL_POLICY"', ...rest), field('gpt-6.3-nova', 'work', 'xhigh', 'work'));
+        assert.deepEqual(await defaults('profile = "work"', ...top, '[profiles.work]', 'model_reasoning_effort = "low"', ...rest), field('gpt-6.3-astra', null, 'low', 'work'));
+        // A missing value, each on its own.
+        assert.deepEqual(await defaults('model = "gpt-6.3-astra"'), field('gpt-6.3-astra', null, null, null));
+        assert.deepEqual(await defaults('model_reasoning_effort = "medium"'), field(null, null, 'medium', null));
+        // A suffix is part of a model's name; a value or a profile's name that may be a path is hidden.
+        assert.deepEqual(await defaults('model = "gpt-6.3-astra[1m]"'), field('gpt-6.3-astra[1m]', null, null, null));
+        assert.deepEqual(await defaults('model = "/srv/SENTINEL_MODEL"', 'model_reasoning_effort = "../SENTINEL_EFFORT"'), field(NOT_SHOWN, null, NOT_SHOWN, null));
+        assert.deepEqual(await defaults('profile = "/srv/SENTINEL_PROFILE"', '[profiles."/srv/SENTINEL_PROFILE"]', 'model = "gpt-6.3-nova"'), field('gpt-6.3-nova', NOT_SHOWN, null, null));
+        // The keys of a table whose header the reader cannot decode (a TOML escape JSON lacks) are no
+        // other table's: not the top level's, with or without values of its own, nor the selected profile's.
+        const escaped = ['[profiles."ot\\U00000068er"]', 'model = "SENTINEL_OTHER"', 'model_reasoning_effort = "SENTINEL_EFFORT"'];
+        assert.deepEqual(await defaults(...escaped), field(null, null, null, null));
+        assert.deepEqual(await defaults(...top, ...escaped), field('gpt-6.3-astra', null, 'high', null));
+        assert.deepEqual(await defaults('profile = "work"', '[profiles.work]', 'model = "gpt-6.3-nova"', ...escaped), field('gpt-6.3-nova', 'work', null, null));
+        assert.deepEqual(await defaults(...escaped, '[profiles.work]', 'model = "SENTINEL_WORK"', '[[profiles."\\e"]]', 'model = "SENTINEL_ARRAY"'), field(null, null, null, null));
+        // Nor are the lines inside a multi-line array or inline table; the keys after it still count.
+        assert.deepEqual(await defaults('extra = {', 'model = "SENTINEL_INLINE"', '}', 'list = [', '["SENTINEL_ITEM"]', ', """a"""", {', 'model_reasoning_effort = "SENTINEL_ITEM"', '}]', 'model = "gpt-6.3-astra"'), field('gpt-6.3-astra', null, null, null));
+        // An invalid selection has no field.
+        const bad = await read('bad');
+        assert.deepEqual([bad.selection.state, Object.hasOwn(bad, 'codex_defaults')], ['invalid', false]);
+      } finally {
+        process.env.CODEX_HOME = EMPTY_CODEX_HOME;
+      }
+    });
+  });
+});
+
+test('dashboard: a model\'s name is shown with one suffix in square brackets at its end; any other bracket, and a path with a suffix, stays hidden, in the JSON and the YAML', async () => {
+  await withConfigDir('dash-workflows-names', async (config) => {
+    await saveRegistry({ workspaces: { app: { read_checkout: join(temp, 'app-repo') } } }, config);
+    const model = async (name: string): Promise<unknown> => {
+      const payload = await readWorkflowView('app', config, false, loadConfig({ HOME: temp, SF_MODEL: name }));
+      assert.ok(payload?.selection?.state === 'ok');
+      assert.ok(name === payload.selection.settings.find((row) => row.name === 'SF_MODEL')?.value || !JSON.stringify(payload).includes(name), name);
+      return payload.selection.settings.find((row) => row.name === 'SF_MODEL')?.value;
+    };
+    for (const name of ['claude-opus-5-6[1m]', 'anthropic/claude-opus-4.5[1m]', 'opus[a.b_c-1]', 'claude-opus-5-6']) {
+      assert.equal(await model(name), name);
+    }
+    for (const name of ['/srv/claude[1m]', 'C:/claude[1m]', 'a/b/c[1m]', 'claude[/srv/x]', 'claude[1m]x', 'claude[1m][2m]', 'claude[]', 'claude[1m', '[1m]', 'claude [1m]']) {
+      assert.equal(await model(name), NOT_SHOWN, name);
     }
   });
 });

@@ -1,6 +1,6 @@
-// One attempt of the simplification pass (src/simplify.ts): its session with its step's model on the
-// workflow engine, else SF_REVIEW_MODEL (execution/workflow-step-model.ts), and the review's settings
-// (SF_REVIEW_MAX_TURNS, the sandbox, the workflow step's effort), its messages in events.jsonl redacted
+// One attempt of the simplification pass (src/simplify.ts): its session with its step's model and the
+// job's review turn cap on the workflow engine, else SF_REVIEW_MODEL and SF_REVIEW_MAX_TURNS
+// (execution/workflow-step-model.ts), and the review's settings (the sandbox, the workflow step's effort), its messages in events.jsonl redacted
 // as the review's, and its end as ReviewsPart applies it under the lock: the outcome (a failure message
 // redacted, the suggestions redacted), the plan's usage limit read before redaction, the code of a pass
 // refused before it started (user_settings_weaken_sandbox), and the settings its result records. A
@@ -48,7 +48,7 @@ export async function runSimplifyAttempt(deps: SimplifyDeps, job: Job, running: 
   let outcome: StructuredOutcome<SimplifyOutput>;
   let stop: string | undefined;
   const redactor = await deps.redactor(job);
-  const { model } = await launchModel(deps, job, 'simplify');
+  const { model, maxTurns } = await launchModel(deps, job, 'simplify');
   try {
     if (job.worktree === null) {
       throw new Error('the job has no worktree');
@@ -61,7 +61,7 @@ export async function runSimplifyAttempt(deps: SimplifyDeps, job: Job, running: 
     outcome = await runSimplify(simplifyPrompt(input), {
       cwd: worktree, claudePath: config.claudePath, sandbox: config.sandbox, model, effort,
       pathDenials: (sessionTmp) => deps.pathDenials(job, worktree, sessionTmp),
-      maxTurns: config.reviewMaxTurns, signal: running.controller.signal, images: deps.imageRefs(job, input.task),
+      maxTurns, signal: running.controller.signal, images: deps.imageRefs(job, input.task),
       onMessage: (message) => deps.sessions.appendLive(job, 'review_message', redactor.reviewMessage(message), SIMPLIFIER),
       ...(deps.launch === undefined ? {} : await deps.launch(job)),
     });

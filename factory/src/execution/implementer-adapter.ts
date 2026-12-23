@@ -40,7 +40,7 @@ import { stepHandler } from './workflow-dispatch-adapters.js';
 import { jobEngine, runEngine } from './workflow-dispatch.js';
 import { checkpointStore } from './workflow-dispatch-recovery.js';
 import { attemptSessions, identityOf, settleSessions } from './workflow-sessions.js';
-import { turnModel } from './workflow-step-model.js';
+import { turnModel, type TurnSelection } from './workflow-step-model.js';
 import { admitConflictTurn } from '../turn-admission.js';
 
 // A workflow job's turn that ended with its chain going on (a continuation after the turn limit, a
@@ -262,6 +262,8 @@ class ImplementerAdapter {
   #iteration: number;
   // The worktree at the start of the turn running, for its turn limit.
   #start: WorktreeState | undefined;
+  // The model and limits the turn running took; undefined before the session's first turn.
+  #selected: TurnSelection | undefined;
   // The turn running, as its dequeue recorded it; undefined when the job could not be read.
   #turn: { attempt: string; iteration: number; kind: TurnKind } | undefined;
 
@@ -281,8 +283,8 @@ class ImplementerAdapter {
       {
         cwd, maxTurns: config.maxTurns, claudePath: config.claudePath, sessionId: job.session_id ?? undefined, sandbox: config.sandbox,
         turnLimitContinues: config.turnLimitContinues,
-        // Each turn's model: its step's while the run is on the workflow engine, else SF_MODEL (workflow-step-model.ts).
-        turnModel: async () => (await turnModel(ports, job)).model,
+        // Each turn's model and limits: those its workflow froze while the run is on the workflow engine, else the settings (workflow-step-model.ts).
+        turnOptions: async () => (this.#selected = await turnModel(ports, job)),
         // The watch of the turns' Bash calls; SF_TOOL_STALL_MIN=0 leaves it out.
         ...(toolStallMin > 0 ? { toolStall: { afterMs: toolStallMin * 60_000 } } : {}),
         // sf smoke's probe only, in mode dontAsk: undefined and false for every real job's state directory.
@@ -445,12 +447,13 @@ class ImplementerAdapter {
 
   // A turn of the job ended at maxTurns: go on with a continuation when the worktree
   // changed since start and the turn was not repeating itself, and the chain has one left (the
-  // session's bound, turn.allowed); else the plain reason it stops. Never waits for the lock.
+  // session's bound, turn.allowed); else the plain reason it stops. The cap is the one the turn ran
+  // with (#selected: a turn at its limit has taken its selection). Never waits for the lock.
   async #turnLimit(turn: LimitedTurn): Promise<LimitAnswer> {
-    const { maxTurns } = this.#ports.settings.config;
+    const { maxTurns, frozenCap: frozen } = this.#selected!;
     const end = await this.#worktreeState(await this.#ports.store.jobs.read(this.#name, this.#ticket));
     const { allowed } = turn;
-    const decision = limitDecision({ maxTurns, changed: worktreeChanged(this.#start, end), calls: turn.calls, continued: turn.continued, allowed });
+    const decision = limitDecision({ maxTurns, frozen, changed: worktreeChanged(this.#start, end), calls: turn.calls, continued: turn.continued, allowed });
     if (!decision.continue) {
       return { stop: decision.message };
     }

@@ -44,6 +44,13 @@ test('limitDecision: progress goes on; no change, a repeating call or the chain 
     { continue: false, message: 'The Implementer used all 150 steps of this turn twice in a row; it may need a smaller task or a higher SF_MAX_TURNS.' });
   assert.deepEqual(limitDecision({ maxTurns: 150, changed: true, calls: varied, continued: 2, allowed: 2 }),
     { continue: false, message: 'The Implementer used all 150 steps of this turn 3 times in a row; it may need a smaller task or a higher SF_MAX_TURNS.' });
+  // A cap the job's workflow froze names its field in the workflow file; the other reasons to stop name none.
+  assert.deepEqual(limitDecision({ maxTurns: 9, frozen: true, changed: true, calls: varied, continued: 1, allowed: 1 }),
+    { continue: false, message: "The Implementer used all 9 steps of this turn twice in a row; it may need a smaller task or a higher implementer_max_turns in the workspace's workflow file." });
+  assert.deepEqual(limitDecision({ maxTurns: 9, frozen: true, changed: true, calls: varied, continued: 0, allowed: 0 }),
+    { continue: false, message: "The Implementer used all 9 steps of this turn; it may need a smaller task or a higher implementer_max_turns in the workspace's workflow file." });
+  assert.deepEqual(limitDecision({ maxTurns: 9, frozen: true, changed: false, calls: varied, continued: 0, allowed: 1 }),
+    { continue: false, message: 'The Implementer used all 9 steps of this turn without changing files.' });
   // The worktree could not be read: no progress, said as it is.
   assert.deepEqual(limitDecision({ maxTurns: 150, changed: undefined, calls: varied, continued: 0, allowed: 1 }),
     { continue: false, message: 'The Implementer used all 150 steps of this turn and its changes to the files could not be read.' });
@@ -163,6 +170,42 @@ test('ImplementerSession: at most turnLimitContinues continuations per chain, wh
     assert.equal(second.ok, true);
     assert.deepEqual(prompts.slice(2), [['second', 0], ['go on', 1]]);
     await session.close();
+  } finally {
+    process.env.HOME = saved;
+  }
+});
+
+// The turn cap each process was started with: --max-turns <n> or --max-turns=<n>.
+const caps = (runs: Array<{ argv: string[] }>): Array<string | undefined> => runs.map(({ argv }) => /--max-turns[= ](\d+)/.exec(argv.join(' '))?.[1]);
+
+test('ImplementerSession: turnOptions gives each turn its own cap and allowance, asked once per turn and kept over a sandbox restart and to its limit', async () => {
+  const home = join(temp, 'session-options');
+  await mkdir(home, { recursive: true });
+  const saved = process.env.HOME;
+  process.env.HOME = home;
+  try {
+    const limit = { maxTurns: true, calls: [bash('make')] };
+    await writeFile(join(home, 'fake-claude.json'), JSON.stringify({ turns: [limit, limit, {}] }));
+    // What each turn is given, in order: the second's allowance ends the chain.
+    const given = [{ maxTurns: 7, turnLimitContinues: 2 }, { maxTurns: 8, turnLimitContinues: 1 }];
+    let taken = 0;
+    let starts = 0;
+    const asked: Array<[number, number]> = [];
+    const outcome = await new Promise<IdleOutcome>((done) => {
+      const session = new ImplementerSession({
+        cwd: home, maxTurns: 99, claudePath: FAKE, turnLimitContinues: 9, turnOptions: async () => given[taken++]!,
+        // The first start fails as one on a denied entry gone since does.
+        agentLaunch: async () => (starts++ === 0 ? Promise.reject(Object.assign(new Error('gone'), { vanished: '/gone' })) : undefined),
+      }, {
+        message: async () => undefined, prompt: async () => undefined, sandboxRestarted: async () => undefined,
+        turnLimit: async (turn) => (asked.push([turn.continued, turn.allowed]), { prompt: 'go on' }),
+        idle: async (ended) => done(ended),
+      });
+      session.send('first', []);
+    });
+    assert.deepEqual([outcome.ok, taken, starts], [false, 2, 3]);
+    assert.deepEqual(caps((await readFile(join(home, 'fake-claude.log'), 'utf8')).trim().split('\n').map((line) => JSON.parse(line) as { argv: string[] })), ['7', '8']);
+    assert.deepEqual(asked, [[0, 2], [1, 1]]);
   } finally {
     process.env.HOME = saved;
   }

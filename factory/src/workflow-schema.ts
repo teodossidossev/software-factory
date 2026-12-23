@@ -5,7 +5,7 @@
 // differs, by step ID). The schema checks the shape alone; references between parts, executor
 // compatibility, the effort ladder and the flow's graph are src/workflow-graph.ts's.
 import { z } from 'zod';
-import type { CodexEffort, ReviewEffort } from './config.js';
+import type { CodexEffort, Config, ReviewEffort, SourcedSetting } from './config.js';
 import { MAX_REVISION_ROUNDS } from './registry.js';
 
 const SCHEMA_ID = 'urn:software-factory:workflow:v1';
@@ -47,8 +47,9 @@ const envName = z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/);
 const distinct = (values: readonly unknown[]): boolean => new Set(values).size === values.length;
 
 // The JSON Schema's metadata, the only registry workflowJsonSchema reads: an id names a shared
-// definition ($defs, the recursive parts); uniqueItems marks a list that refuses repeats.
-const definitions = z.registry<{ id?: string; uniqueItems?: true }>();
+// definition ($defs, the recursive parts); uniqueItems marks a list that refuses repeats and
+// minProperties an object that refuses to be empty.
+const definitions = z.registry<{ id?: string; uniqueItems?: true; minProperties?: 1 }>();
 
 // A result's blocking severities, worst first: a findings result with neither counts as a pass.
 export const BLOCKING_SEVERITIES = ['blocker', 'major'] as const;
@@ -241,10 +242,40 @@ const bindings = z.strictObject({
   hooks: z.record(hookId, hookBinding).optional(),
 });
 
+// The limits a workflow claim resolves and freezes (src/workflow-snapshot.ts's resolveLimits), one
+// entry each: its validator in a template, the one in an overlay where that is narrower, the setting
+// whose explicit value wins over the template's, and the factory's value of it, from the part of
+// Config its parameter names (LimitConfig is all of them). An overlay may set each; the entries' order
+// is the order of the snapshot's resolved_limits.
+const limitPolicy = <S extends z.ZodType, C extends Partial<Config>>(policy: { validator: S; overlay?: S; setting: SourcedSetting; value: (config: C) => z.output<S> }) => policy;
+export const LIMIT_POLICIES = {
+  implementer_max_turns: limitPolicy({ validator: positiveInt, setting: 'SF_MAX_TURNS', value: (config: Pick<Config, 'maxTurns'>) => config.maxTurns }),
+  implementer_turn_limit_continues: limitPolicy({ validator: z.int().min(0), overlay: z.int().min(0).max(10), setting: 'SF_TURN_LIMIT_CONTINUES', value: (config: Pick<Config, 'turnLimitContinues'>) => config.turnLimitContinues }),
+  review_max_turns: limitPolicy({ validator: positiveInt, setting: 'SF_REVIEW_MAX_TURNS', value: (config: Pick<Config, 'reviewMaxTurns'>) => config.reviewMaxTurns }),
+};
+export type LimitName = keyof typeof LIMIT_POLICIES;
+export type LimitValue<N extends LimitName> = z.output<(typeof LIMIT_POLICIES)[N]['validator']>;
+export const LIMIT_NAMES = Object.keys(LIMIT_POLICIES) as readonly LimitName[];
+export type LimitConfig = Pick<Config, { [N in LimitName]: keyof Parameters<(typeof LIMIT_POLICIES)[N]['value']>[0] }[LimitName]>;
+
+// A policy's setting and its factory value, and a workflow's own value of it, each typed by the field:
+// one read for every policy, whatever its value's shape.
+const RESOLUTION: { [N in LimitName]: { setting: SourcedSetting; value: (config: LimitConfig) => LimitValue<N> } } = LIMIT_POLICIES;
+export const limitSetting = (name: LimitName): SourcedSetting => RESOLUTION[name].setting;
+export const factoryLimit = <N extends LimitName>(name: N, config: LimitConfig): LimitValue<N> => RESOLUTION[name].value(config);
+export const declaredLimit = <N extends LimitName>(name: N, declared: { readonly [K in LimitName]?: LimitValue<K> | undefined }): LimitValue<N> | undefined => declared[name];
+
+// The policies' fields, each optional, as a template or an overlay checks them.
+const limitFields = (file: 'template' | 'overlay') => Object.fromEntries(LIMIT_NAMES.map((name) => {
+  const { validator, overlay = validator } = LIMIT_POLICIES[name];
+  return [name, (file === 'overlay' ? overlay : validator).optional()];
+})) as { [N in LimitName]: z.ZodOptional<(typeof LIMIT_POLICIES)[N]['validator']> };
+
 // The job's limits. The three caps the evaluator applies (src/workflow-evaluator.ts), each null
 // when off: iterations, the accepted backward and self traversals across all edges; cost_usd, the
 // Claude USD; codex_tokens, the Codex input plus output tokens. The rest are the classic progress
-// and executor policies the adapters apply; an omitted one sets no policy. Each with the setting
+// and executor policies the adapters apply; an omitted one sets no policy, but one of LIMIT_POLICIES
+// then takes the factory's value at a workflow claim. Each with the setting
 // whose config.ts default classic.yaml carries:
 // stalled_review_rounds (SF_MAX_ITERATIONS) and stalled_gate_rounds (SF_GATE_MAX_ROUNDS), the
 // review and gate rounds without progress; implementer_max_turns (SF_MAX_TURNS);
@@ -262,9 +293,7 @@ const limits = z.strictObject({
   calibrated_budget: z.boolean().default(false),
   stalled_review_rounds: positiveInt.optional(),
   stalled_gate_rounds: positiveInt.optional(),
-  implementer_max_turns: positiveInt.optional(),
-  implementer_turn_limit_continues: z.int().min(0).optional(),
-  review_max_turns: positiveInt.optional(),
+  ...limitFields('template'),
   gate_token_budget: z.strictObject({ tokens_per_block: positiveInt, changed_lines_per_block: positiveInt }).optional(),
 });
 export type Limits = z.output<typeof limits>;
@@ -460,8 +489,12 @@ export const overlaySchema = z.strictObject({
   }).optional(),
   steps: z.record(id, patch).optional(),
   insert_after: z.array(z.strictObject({ after: id, step: stepSchema })).optional(),
-  // The budget fuse's switch alone (the template's limits stay the template's).
-  limits: z.strictObject({ calibrated_budget: z.boolean() }).optional(),
+  // The budget fuse's switch and the limits a claim resolves, at least one of them; every other limit
+  // stays the template's.
+  limits: z.strictObject({ calibrated_budget: z.boolean().optional(), ...limitFields('overlay') })
+    // An empty one is refused in the words of a missing calibrated_budget. Not asked of a value already
+    // refused (an unknown field alone).
+    .refine((value) => Object.keys(value).length > 0, { path: ['calibrated_budget'], error: 'Required field is missing.', when: ({ issues }) => issues.length === 0 }).register(definitions, { minProperties: 1 }).optional(),
 });
 
 // The effective workflow (a template with its overlay and a Task's overrides merged, or a job's

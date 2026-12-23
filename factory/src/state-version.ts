@@ -12,7 +12,7 @@ import { FactoryError } from './errors.js';
 
 export const STATE_VERSION_FILE = 'state-version';
 // The format this release reads and writes.
-export const STATE_VERSION = 23;
+export const STATE_VERSION = 24;
 
 // One step of the format: the state written at version from becomes the state of version from + 1.
 export interface Migration {
@@ -125,6 +125,10 @@ export const MIGRATIONS: readonly Migration[] = [
   // refuse or ignore. A checkpoint without them resolved no conflict at Commit and a job without the
   // record has none under way, so nothing is rewritten.
   { from: 22,run: async () => undefined },
+  // 23 → 24: a workflow snapshot may hold resolved_limits (the names of the limits its claim resolved
+  // into workflow.limits), which an older factory's snapshot check refuses. A snapshot without it
+  // resolved none and its job's launches use the factory's settings, so nothing is rewritten.
+  { from: 23, run: async () => undefined },
 ];
 
 export interface StateVersionOptions {

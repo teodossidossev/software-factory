@@ -1,13 +1,15 @@
-// The model each agent launch of a job requests, while its run is on the workflow engine: its step's in
-// the workflow frozen at the claim (src/workflow-agent.ts's resolveWorkflowModel: the literal, else the
-// setting the action binding names), for the reviewers' launches (launchModel) and each Implementer
-// turn (turnModel). Everywhere else the factory setting of the launch: a classic claim, a run pinned to
-// the classic engine (in job.json or in its checkpoint) and a launch whose step is not found.
+// The model and the turn limits of each agent launch of a job, for the reviewers' launches (launchModel)
+// and each Implementer turn (turnModel), while its run is on the workflow engine. The model: its step's
+// in the workflow frozen at the claim (src/workflow-agent.ts's resolveWorkflowModel: the literal, else
+// the setting the action binding names); the factory setting for a launch whose step is not found. The
+// limits, which are the job's and not a step's: each the number the claim froze when the snapshot's
+// resolved_limits names it, else the factory setting. Everywhere else the factory settings: a classic
+// claim and a run pinned to the classic engine (in job.json or in its checkpoint).
 //
 // The run is read from the job's folder as the launch starts, never from the caller's copy of the job.
-// A launch never stops over its model. A file of the run that cannot be read is logged and leaves the
-// setting. So does a step that holds what the loader refuses (src/workflow-graph.ts's modelProblems),
-// which only a snapshot frozen before that check can.
+// A launch never stops over its model or its limits. A file of the run that cannot be read is logged
+// and leaves the settings. A step that holds what the loader refuses (src/workflow-graph.ts's
+// modelProblems), which only a snapshot frozen before that check can, leaves the model's.
 //
 // The read of the frozen run (frozenRun, stepOf) is shared with the command launches' settings
 // (workflow-command-settings.ts), which log an unreadable run in their own words.
@@ -18,8 +20,8 @@ import { activeAttempts, type WorkflowCheckpointV1 } from '../workflow-checkpoin
 import { WorkflowCheckpointStore } from '../workflow-checkpoint.js';
 import { SKIPPED } from '../workflow-conditions.js';
 import { place } from '../workflow-graph.js';
-import { type Group, isGroup, type Step } from '../workflow-schema.js';
-import { readVerifiedSnapshot } from '../workflow-snapshot.js';
+import { declaredLimit, factoryLimit, type Group, isGroup, type LimitName, type LimitValue, type Step } from '../workflow-schema.js';
+import { readVerifiedSnapshot, stateError } from '../workflow-snapshot.js';
 import type { EffectiveWorkflow } from '../workflow.js';
 import type { JobStorePort, SettingsPort } from './ports.js';
 import { jobEngine, runEngine } from './workflow-dispatch.js';
@@ -37,13 +39,22 @@ export interface StepModel {
   literal: boolean;
 }
 
+// A reviewer's launch: its model and the turn cap of the Claude review, Simplify and the last review
+// (the Codex gate takes none).
+export interface LaunchSelection extends StepModel { maxTurns: number }
+
+// An Implementer turn: its model, its turn cap, whether the claim froze that cap, and the
+// continuations its chain may have after a turn limit.
+export interface TurnSelection extends StepModel { maxTurns: number; frozenCap: boolean; turnLimitContinues: number }
+
 const TURN_HANDLERS: readonly string[] = ['implement', 'fix', 'mr_text'] satisfies ModelLaunch[];
 
 // A step of the frozen flow: its action binding with its handler, and the group it is a child of.
 export interface FrozenStep { step: Step; action: ActionBinding | undefined; handler: string | undefined; parent: Group | undefined }
 
-// The frozen run a selection reads, its steps in flow order; checkpoint: undefined when there is none yet.
-export interface FrozenRun { workflow: EffectiveWorkflow; steps: FrozenStep[]; checkpoint: WorkflowCheckpointV1 | undefined }
+// The frozen run a selection reads, its steps in flow order; resolved: the limits its claim froze;
+// checkpoint: undefined when there is none yet.
+export interface FrozenRun { workflow: EffectiveWorkflow; steps: FrozenStep[]; resolved: readonly LimitName[]; checkpoint: WorkflowCheckpointV1 | undefined }
 
 // The factory setting a launch uses without a frozen step.
 function settingOf(ports: StepModelPorts, handler: ModelLaunch): StepModel {
@@ -52,7 +63,7 @@ function settingOf(ports: StepModelPorts, handler: ModelLaunch): StepModel {
 }
 
 // The job's run while it is on the workflow engine (the file's header); undefined otherwise.
-// unreadable: logs a run that cannot be read in place of the model launches' own line.
+// unreadable: logs a run that cannot be read in place of the agent launches' own line.
 export async function frozenRun(ports: StepModelPorts, given: Job, unreadable?: (error: unknown) => void): Promise<FrozenRun | undefined> {
   const { workspace, ticket } = given;
   try {
@@ -66,6 +77,10 @@ export async function frozenRun(ports: StepModelPorts, given: Job, unreadable?: 
     if (snapshot === undefined || checkpoint?.superseded !== undefined) {
       return undefined;
     }
+    // The store checked the checkpoint against its own read of the snapshot, which may be another file's.
+    if (checkpoint !== undefined && checkpoint.snapshot_digest !== snapshot.digest) {
+      throw stateError('checkpoint', 'mismatch');
+    }
     const { workflow } = snapshot.payload;
     const actions = workflow.bindings.actions ?? {};
     const steps = place(workflow.flow).flatMap(({ node, ancestors }): FrozenStep[] => {
@@ -75,12 +90,12 @@ export async function frozenRun(ports: StepModelPorts, given: Job, unreadable?: 
       const action = Object.hasOwn(actions, node.action) ? actions[node.action] : undefined;
       return [{ step: node, action, handler: action?.handler, parent: ancestors.at(-2) as Group | undefined }];
     });
-    return { workflow, steps, checkpoint };
+    return { workflow, steps, resolved: snapshot.payload.resolved_limits ?? [], checkpoint };
   } catch (error) {
     if (unreadable !== undefined) {
       unreadable(error);
     } else {
-      console.error(`${workspace}/${ticket}: the workflow run cannot be read; the launch uses the factory's model setting:`, error);
+      console.error(`${workspace}/${ticket}: the workflow run cannot be read; the launch uses the factory's model and turn limit settings:`, error);
     }
     return undefined;
   }
@@ -98,6 +113,12 @@ function modelOf(ports: StepModelPorts, run: FrozenRun | undefined, at: FrozenSt
   const untaken = literal && !takesModel(Object.hasOwn(executors, step.executor) ? executors[step.executor] : undefined, action);
   const differs = parent?.kind === 'parallel' && run.steps.some((other) => other.parent === parent && other.handler === handler && (other.step.model ?? null) !== (step.model ?? null));
   return untaken || differs ? settingOf(ports, launch) : { model: resolveWorkflowModel(step, action, ports.settings.config), literal };
+}
+
+// A limit of the job and whether its claim froze it (the file's header).
+function limitOf<N extends LimitName>(ports: StepModelPorts, run: FrozenRun | undefined, name: N): { value: LimitValue<N>; frozen: boolean } {
+  const frozen = run?.resolved.includes(name) === true ? declaredLimit(name, run.workflow.limits) : undefined;
+  return { value: frozen ?? factoryLimit(name, ports.settings.config), frozen: frozen !== undefined };
 }
 
 export const stepOf = (run: FrozenRun, stepId: string): FrozenStep | undefined => run.steps.find((each) => each.step.id === stepId);
@@ -130,17 +151,19 @@ function lastRan(run: FrozenRun): FrozenStep | undefined {
   return last === undefined ? undefined : stepOf(run, last[1].stepId);
 }
 
-// The model of a reviewer's launch, read as it starts: the step's it runs for.
-export async function launchModel(ports: StepModelPorts, job: Job, handler: ModelLaunch): Promise<StepModel> {
+// The model and turn cap of a reviewer's launch, read once as it starts: the model of the step it runs for.
+export async function launchModel(ports: StepModelPorts, job: Job, handler: ModelLaunch): Promise<LaunchSelection> {
   const run = await frozenRun(ports, job);
   const at = run === undefined ? undefined : standing(run, [handler]) ?? (handler === 'simplify' ? afterClean(run) : undefined);
-  return modelOf(ports, run, at, handler);
+  return { ...modelOf(ports, run, at, handler), maxTurns: limitOf(ports, run, 'review_max_turns').value };
 }
 
-// The model of an Implementer turn, read once as the turn is taken from its session's queue: the
-// Implementer step's the workflow stands on, else the one's that ran last, else Implement's.
-export async function turnModel(ports: StepModelPorts, job: Job): Promise<StepModel> {
+// The model and limits of an Implementer turn, read once as the turn is taken from its session's
+// queue: the model of the Implementer step the workflow stands on, else of the one that ran last,
+// else Implement's.
+export async function turnModel(ports: StepModelPorts, job: Job): Promise<TurnSelection> {
   const run = await frozenRun(ports, job);
   const at = run === undefined ? undefined : standing(run, TURN_HANDLERS) ?? lastRan(run) ?? run.steps.find((each) => each.handler === 'implement');
-  return modelOf(ports, run, at, 'implement');
+  const cap = limitOf(ports, run, 'implementer_max_turns');
+  return { ...modelOf(ports, run, at, 'implement'), maxTurns: cap.value, frozenCap: cap.frozen, turnLimitContinues: limitOf(ports, run, 'implementer_turn_limit_continues').value };
 }

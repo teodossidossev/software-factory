@@ -1,6 +1,7 @@
-// The turn limit of an Implementer turn: when a turn ends at maxTurns (SF_MAX_TURNS),
-// the factory goes on by itself, at most SF_TURN_LIMIT_CONTINUES times per chain of turns, while
-// the turn made progress: the worktree changed during it and it was not repeating one tool call.
+// The turn limit of an Implementer turn: when a turn ends at its maxTurns, the factory goes on by
+// itself, at most as often per chain of turns as the turn allows (both limits: SF_MAX_TURNS and
+// SF_TURN_LIMIT_CONTINUES, or those the job's workflow froze: src/execution/workflow-step-model.ts),
+// while the turn made progress: the worktree changed during it and it was not repeating one tool call.
 // Otherwise the job stops with a plain sentence. The session driver (src/session.ts) counts the
 // chain; this module judges a turn and words the outcome. The worktree state is the Patch's view
 // (src/patch.ts, patchDigest): the changed paths and a hash of the whole patch, never the one cut
@@ -56,8 +57,9 @@ export function repeatedCall(calls: readonly ToolCall[]): string | undefined {
 }
 
 export interface LimitInput {
-  // maxTurns of the turn (SF_MAX_TURNS).
+  // maxTurns of the turn, and whether the job's workflow froze it at its claim (else SF_MAX_TURNS).
   maxTurns: number;
+  frozen?: boolean;
   // Whether the worktree changed during the turn; undefined when it could not be read.
   changed: boolean | undefined;
   calls: readonly ToolCall[];
@@ -80,7 +82,8 @@ export function limitDecision(turn: LimitInput): LimitDecision {
   if (turn.continued >= turn.allowed) {
     const times = turn.continued + 1;
     const inARow = times === 1 ? '' : times === 2 ? ' twice in a row' : ` ${times} times in a row`;
-    return { continue: false, message: `${steps}${inARow}; it may need a smaller task or a higher SF_MAX_TURNS.` };
+    const cap = turn.frozen === true ? "implementer_max_turns in the workspace's workflow file" : 'SF_MAX_TURNS';
+    return { continue: false, message: `${steps}${inARow}; it may need a smaller task or a higher ${cap}.` };
   }
   return { continue: true };
 }

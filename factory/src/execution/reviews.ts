@@ -493,7 +493,7 @@ export class ReviewsPart {
 
   // Runs the review session, then keeps its end under the lock; how it ended, for the round (place: the gate's in it).
   async #review(job: Job, running: RunningReview, place: GatePlace): Promise<HeldEnd> {
-    const { model } = await launchModel(this.#holdPorts, job, 'claude_review'); // the launch's, and its result's
+    const { model, maxTurns } = await launchModel(this.#holdPorts, job, 'claude_review'); // the launch's; the model its result's too
     let outcome: ReviewOutcome;
     let method: RecordedSkills = { review_method: 'none' };
     // The code a session refused before it started stops the job with (user_settings_weaken_sandbox).
@@ -510,7 +510,7 @@ export class ReviewsPart {
       outcome = await runReview(reviewPrompt(input), {
         cwd: worktree, claudePath: this.#settings.config.claudePath, sandbox: this.#settings.config.sandbox, model, effort,
         pathDenials: (sessionTmp) => this.#pathDenials(job, worktree, sessionTmp),
-        maxTurns: this.#settings.config.reviewMaxTurns, signal: running.controller.signal, images: this.imageRefs(job, input.task),
+        maxTurns, signal: running.controller.signal, images: this.imageRefs(job, input.task),
         // The session live in events.jsonl.
         onMessage: (message) => this.#sessions.appendLive(job, 'review_message', redactor.reviewMessage(message)), ...(await this.#launch('review')(job)),
       });

@@ -87,9 +87,11 @@ test('a command edge passes no cap and charges no counter, whatever the counters
   // Repeated Says: past the iteration cap and any count, uncharged, on needs_human and on a pass alike.
   assert.deepEqual(command('needs_human'), { kind: 'decision', decision: { source: spent, findings: [], kind: 'back', to: 'a', rule: { kind: 'edge', edgeId: 'told', edgeIndex: 1 }, iterationDelta: 0 } });
   assert.deepEqual(command('pass'), { kind: 'decision', decision: { source: spent, findings: [], kind: 'retry', to: 'b', rule: { kind: 'edge', edgeId: 'told_pass', edgeIndex: 2 }, iterationDelta: 0 } });
-  // The cost caps stay: a command edge stops at an exhausted or unmeasured budget before it dispatches.
-  assert.partialDeepStrictEqual(command('needs_human', used(2)), { kind: 'decision', decision: { kind: 'needs_human', reason: { code: 'cost_cap', usage: 'claude_usd' } } });
-  assert.partialDeepStrictEqual(command('needs_human', used(1, false)), { kind: 'decision', decision: { kind: 'needs_human', reason: { code: 'usage_incomplete', usage: 'claude_usd' } } });
+  // The cost caps stay: a command edge stops at an exhausted budget before it dispatches; incomplete usage below the cap goes on.
+  for (const complete of [true, false]) {
+    assert.partialDeepStrictEqual(command('needs_human', used(2, complete)), { kind: 'decision', decision: { kind: 'needs_human', reason: { code: 'cost_cap', usage: 'claude_usd' } } });
+  }
+  assert.partialDeepStrictEqual(command('needs_human', used(1, false)), { kind: 'decision', decision: { kind: 'back', to: 'a', rule: { kind: 'edge', edgeId: 'told' } } });
   // The ordinary edge beside it is capped and counted as before.
   assert.partialDeepStrictEqual(evaluateSequential(workflow, spent, result('b', 'findings', [blocker]), context()), { kind: 'needs_human', reason: { code: 'edge_cap', edgeId: 'again', cap: 1 } });
   // A miss of a declared command falls back: no edge for the status, no current result.
@@ -182,7 +184,7 @@ test('the iteration cap counts the backward and self traversals of every edge to
   assert.partialDeepStrictEqual(evaluateSequential(workflow, at('a', { iterations: 9 }), result('a', 'pass'), context()), { kind: 'advance', to: 'b', iterationDelta: 0 });
 });
 
-test('cost caps: Claude USD and Codex tokens each stop at their cap before a dispatch, measured totals before incomplete ones; disabled caps read nothing', () => {
+test('cost caps: Claude USD and Codex tokens each stop at their cap before a dispatch, also when the usage is incomplete; incomplete usage below a cap goes on; disabled caps read nothing', () => {
   const children = [step('a'), step('b')];
   const transitions = [edge('back', 'b', 'fail', 'a', { cap: 9 })];
   const capped = mini(children, transitions, { iterations: null, cost_usd: 1.5, codex_tokens: 1000 });
@@ -194,8 +196,12 @@ test('cost caps: Claude USD and Codex tokens each stop at their cap before a dis
   assert.partialDeepStrictEqual(decide(used(0), used(1000)), stop('cost_cap', 'codex_tokens'));
   assert.partialDeepStrictEqual(decide(used(2), used(2000)), stop('cost_cap', 'claude_usd'));
   assert.partialDeepStrictEqual(decide(used(0.1, false), used(1000)), stop('cost_cap', 'codex_tokens'));
-  assert.partialDeepStrictEqual(decide(used(0.1, false), used(10)), stop('usage_incomplete', 'claude_usd'));
-  assert.partialDeepStrictEqual(decide(used(0.1), used(10, false)), stop('usage_incomplete', 'codex_tokens'));
+  assert.partialDeepStrictEqual(decide(used(1.5, false), used(10)), stop('cost_cap', 'claude_usd'));
+  assert.partialDeepStrictEqual(decide(used(0.1), used(1000, false)), stop('cost_cap', 'codex_tokens'));
+  // Below its cap an incomplete total stops nothing.
+  assert.partialDeepStrictEqual(decide(used(1.49, false), used(10)), { kind: 'advance', to: 'b' });
+  assert.partialDeepStrictEqual(decide(used(0.1), used(999, false)), { kind: 'advance', to: 'b' });
+  assert.partialDeepStrictEqual(decide(used(0, false), used(0, false)), { kind: 'advance', to: 'b' });
   assert.partialDeepStrictEqual(decide(used(0), used(0)), { kind: 'advance', to: 'b' });
   // Before an entry dispatch and a backward one, which is then not charged.
   assert.partialDeepStrictEqual(evaluateSequential(capped, at('a', { attempt: null }), undefined, context({ usage: { claude_usd: used(1.5), codex_tokens: used(0) } })), stop('cost_cap', 'claude_usd'));
@@ -225,7 +231,8 @@ test('a provider-limited failure waits before the reset, ahead of any edge; at t
   assert.deepEqual(decide(reset, 'manual'), { source, findings: [blocker], kind: 'needs_human', at: 'a', reason: { code: 'manual_reset' }, iterationDelta: 0 });
   const reason = { code: 'cost_cap', usage: 'claude_usd', provider: 'claude', measured_total: 2, effective_cap: 2, source: 'absolute' } as const;
   assert.deepEqual(decide(reset, 'auto', used(2)), { source, findings: [blocker], kind: 'needs_human', at: 'a', reason, iterationDelta: 0 });
-  assert.deepEqual(decide(reset, 'auto', used(1, false)), { source, findings: [blocker], kind: 'needs_human', at: 'a', reason: { code: 'usage_incomplete', usage: 'claude_usd' }, iterationDelta: 0 });
+  assert.deepEqual(decide(reset, 'auto', used(2, false)), { source, findings: [blocker], kind: 'needs_human', at: 'a', reason, iterationDelta: 0 });
+  assert.deepEqual(decide(reset, 'auto', used(1, false)), { source, findings: [blocker], kind: 'retry', to: 'a', rule: { kind: 'provider_reset' }, iterationDelta: 0 });
   // Only a failure is provider-limited; a pass beside a reported limit advances as usual.
   assert.partialDeepStrictEqual(evaluateSequential(workflow, at('a'), result('a', 'pass'), context({ now: reset - 1, providerLimit: limit('auto') })), { kind: 'advance', to: 'b' });
   assert.throws(() => evaluateSequential(workflow, at('a'), result('a', 'fail'), context({ providerLimit: { provider: 'codex', resets_at: 'soon', policy: 'auto' } })), /resets_at is not a valid time/);
@@ -292,7 +299,7 @@ function fuseOf(claude: number | null, codex: number | null): FrozenBudgetFuse {
   return { window_start: '2026-09-16T12:00:00.000Z', window_end: '2026-12-15T12:00:00.000Z', coverage, providers: { claude: entry(claude), codex: entry(codex) } };
 }
 
-test('budget fuse caps: the calibrated 3× stops inclusively, fractions kept; a lower absolute cap stops sooner, a tie is the absolute one; a sparse cohort keeps the absolute cap; incomplete usage after the totals', () => {
+test('budget fuse caps: the calibrated 3× stops inclusively, fractions kept; a lower absolute cap stops sooner, a tie is the absolute one; a sparse cohort keeps the absolute cap; incomplete usage below a cap goes on', () => {
   const children = [step('a'), step('b')];
   const workflow = (limits: Record<string, unknown>): EffectiveWorkflow => mini(children, [], { ...NO_CAPS, calibrated_budget: true, ...limits });
   const decide = (flow: EffectiveWorkflow, budget: WorkflowContext['budget'], claude: UsageTotal, codex = used(0)): unknown =>
@@ -322,9 +329,10 @@ test('budget fuse caps: the calibrated 3× stops inclusively, fractions kept; a 
   assert.deepEqual([sparseCaps.caps.codex_tokens, sparseCaps.warnings.codex_tokens], [{ cap: 500, source: 'absolute' }, null]);
   assert.partialDeepStrictEqual(decide(sparse, sparseCaps, used(0), used(500)), cost('codex_tokens', 500, 500, 'absolute'));
   assert.deepEqual(effectiveCaps(open.limits, fuseOf(null, null)).caps, { claude_usd: null, codex_tokens: null });
-  // Totals over a cap stop before any incomplete usage; an enabled calibrated cap with incomplete usage stops as usage_incomplete.
+  // A measured total at a calibrated cap stops, incomplete or not; incomplete usage below it goes on.
   assert.partialDeepStrictEqual(decide(open, caps, used(0.1, false), used(3003)), cost('codex_tokens', 3003, 3003, 'calibrated'));
-  assert.partialDeepStrictEqual(decide(open, caps, used(0.1, false)), { kind: 'needs_human', reason: { code: 'usage_incomplete', usage: 'claude_usd' } });
+  assert.partialDeepStrictEqual(decide(open, caps, used(0.35 * 3, false)), cost('claude_usd', 0.35 * 3, 0.35 * 3, 'calibrated'));
+  assert.partialDeepStrictEqual(decide(open, caps, used(0.1, false), used(10, false)), { kind: 'advance', to: 'b' });
   // Without a budget the absolute caps alone apply: an opted-out job, a legacy snapshot.
   assert.partialDeepStrictEqual(decide(open, undefined, used(1e9, false)), { kind: 'advance', to: 'b' });
   assert.equal(dispatchBudgetStop(workflow({ cost_usd: 1 }), { claude_usd: used(1), codex_tokens: used(0) })?.code, 'cost_cap');

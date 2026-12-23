@@ -29,7 +29,7 @@
 // sequential group enters its first eligible descendant, a parallel group is returned whole.
 // Arrival at a human step stops (human_step). Every dispatch first checks the cost caps (the
 // context's budget, a frozen fuse's effective caps, when given): a measured total at or above an
-// enabled cap stops (cost_cap), then an enabled cap whose usage is incomplete (usage_incomplete). Stops, forward moves, skips and waits charge no counter.
+// enabled cap stops (cost_cap); incomplete usage alone never does. Stops, forward moves, skips and waits charge no counter.
 //
 // A command edge is a transition whose when reads a command fact (COMMAND_FACTS, at any depth of
 // all, any and not): it answers the user's command, never a result alone, so every routing above
@@ -187,21 +187,20 @@ export function resolveNode(node: Node, conditions: Conditions): Node | undefine
 
 // The dispatch budget guard every dispatch shares (WorkflowRouter.dispatch, so the evaluator's and
 // the parallel join's, and src/workflow-recovery.ts's before a replacement attempt): a measured
-// total at or above an enabled cap stops (cost_cap), then an enabled cap whose usage is incomplete
-// (usage_incomplete); undefined when dispatch may go on.
+// total at or above an enabled cap stops (cost_cap); undefined when dispatch may go on. A cap compares
+// only what was measured: incomplete usage stops nothing (usage_incomplete is an older run's stop).
 // The caps: budget's (the job's frozen fuse with its absolute caps, src/workflow-budget.ts's
 // EffectiveCaps) when given, else the workflow's absolute caps. A cost_cap stop names the provider,
 // the measured total, the effective cap and its source.
 export function dispatchBudgetStop(workflow: EffectiveWorkflow, usage: WorkflowContext['usage'], budget?: EffectiveCaps): StopReason | undefined {
   const caps = (budget ?? effectiveCaps(workflow.limits, undefined)).caps;
-  const enabled = (['claude_usd', 'codex_tokens'] as const).flatMap((key) => (caps[key] === null ? [] : [[key, caps[key]] as const]));
-  const over = enabled.find(([key, cap]) => usage[key].total >= cap.cap);
-  if (over !== undefined) {
-    const [key, cap] = over;
-    return { code: 'cost_cap', usage: key, provider: key === 'claude_usd' ? 'claude' : 'codex', measured_total: usage[key].total, effective_cap: cap.cap, source: cap.source };
+  for (const key of ['claude_usd', 'codex_tokens'] as const) {
+    const cap = caps[key];
+    if (cap !== null && usage[key].total >= cap.cap) {
+      return { code: 'cost_cap', usage: key, provider: key === 'claude_usd' ? 'claude' : 'codex', measured_total: usage[key].total, effective_cap: cap.cap, source: cap.source };
+    }
   }
-  const incomplete = enabled.find(([key]) => !usage[key].complete);
-  return incomplete === undefined ? undefined : { code: 'usage_incomplete', usage: incomplete[0] };
+  return undefined;
 }
 
 // The routing every decision shares, for one position: the flow's nodes by ID, the conditions,

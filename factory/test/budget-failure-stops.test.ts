@@ -7,6 +7,8 @@
 // leaves them in place. A turn of the Fix, a queued Say, a Resume or a recovery's resend is stamped at
 // its dequeue (src/execution/implementer-adapter.ts's stampImplementerTurn): once it ended with its
 // result's publication failed (test/support/fault.ts's link), it is one unknown session keyed by its id.
+// An unknown session leaves the Claude total incomplete and stops nothing: the continuation, the Say and
+// the Resume after it run, and so do the message and the Accept a new runner takes at review_churn.
 import assert from 'node:assert/strict';
 import { access, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -17,7 +19,8 @@ import { callSocket } from '../src/ipc.js';
 import { type EventRecord, type Job, JobStore } from '../src/jobs.js';
 import { saveRegistry } from '../src/registry.js';
 import { writeTask } from '../src/task-file.js';
-import { call, type Env, fakeLog, newEnv, newRepo, reviewScript, runCli, script, serve, stop, turnsStarted, waitFor } from './support/harness.js';
+import { mrText } from './support/gate.js';
+import { call, codexLog, codexScript, type Env, fakeCodex, fakeLog, newEnv, newRepo, reviewLog, reviewScript, runCli, script, serve, stop, turnsStarted, waitFor } from './support/harness.js';
 
 const DAY = 24 * 3_600_000;
 const ago = (ms: number): string => new Date(Date.now() - ms).toISOString();
@@ -121,19 +124,29 @@ test('budget fuse: a turn at the turn limit that took the run past the 3 USD sto
   }
 });
 
-test('budget fuse: a turn at the turn limit whose result could not be written is an unknown session: the continuation is refused (usage incomplete under the enabled cap), never sent; Abort keeps the total incomplete', async () => {
+// The turn after one whose result was lost: it fails at once, having measured nothing more in its session
+// (costTotal: the preceding turn's running total).
+const nextTurn = (costTotal: number): Record<string, unknown> => ({ subtype: 'error_during_execution', errors: ['The next turn broke.'], costTotal });
+// The job at nextTurn's own stop, its prompt the last of prompts: the turn ran under the cap though the total is incomplete.
+async function assertNextTurnRan(env: Env, served: Awaited<ReturnType<typeof serve>>, ticket: string, prompts: number): Promise<void> {
+  await until(`prompt ${prompts} of ${ticket}`, async () => (await promptTurns(env, ticket)).length === prompts);
+  await until(`${ticket} to stop at its next turn's failure`, async () => {
+    const { state, error } = await call(served, 'check', { workspace: 'app', ticket }) as { state: string; error?: { code: string; message: string } };
+    return state === 'needs_human' && error?.code === 'turn_failed' && error.message.includes('The next turn broke.');
+  });
+  assert.deepEqual([(await promptTurns(env, ticket)).length, (await fakeLog(env)).length], [prompts, prompts]);
+}
+
+test('budget fuse: a turn at the turn limit whose result could not be written is an unknown session: its continuation runs under the enabled cap, the total incomplete; Abort keeps it so', async () => {
   const env = await fusedEnv('budget-continuation-unrecorded', 'B-4');
-  await script(env, [{ ...limited, run: [failResultWrite('B-4')], costTotal: 0.5 }, { text: 'Report: done' }]);
+  await script(env, [{ ...limited, run: [failResultWrite('B-4')], costTotal: 0.5 }, nextTurn(0.5)]);
   const served = await serve(env);
   try {
     await call(served, 'start', { workspace: 'app', ticket: 'B-4' });
-    await waitFor(served, 'B-4', 'needs_human');
-    assert.equal((await fakeLog(env)).length, 1, 'no continuation was sent');
+    await assertNextTurnRan(env, served, 'B-4', 2);
     const at = await checkpointOf(env, 'B-4');
     assert.deepEqual([usd(at.usage.claude_usd.total), at.usage.claude_usd.complete], [0, false]);
-    assert.equal((await runCli(env, ['abort', 'app', 'B-4'])).code, 0);
-    await waitFor(served, 'B-4', 'aborted');
-    assert.deepEqual((await checkpointOf(env, 'B-4')).usage, at.usage);
+    await assertAbortKeeps(env, served, 'B-4', at);
   } finally {
     await stop(served);
   }
@@ -207,27 +220,24 @@ async function assertAbortKeeps(env: Env, served: Awaited<ReturnType<typeof serv
 const MAJOR = { verdict: 'fix', summary: 'Unchecked.', items: [{ path: 'README.md', problem: 'It greets anyone.', expected: 'Check the reader first.', severity: 'major' }], accepted_sensitive: [] };
 const IMPLEMENTED = { write: { 'README.md': 'hello reader\n' }, text: 'Report of iteration 1', costTotal: 0.5 };
 
-test('budget fuse: a Fix turn at the turn limit whose result could not be published is an unknown session keyed by its id: its continuation is refused (usage incomplete under the cap), never sent; Abort keeps the usage', async () => {
+test('budget fuse: a Fix turn at the turn limit whose result could not be published is an unknown session keyed by its id: its continuation runs under the cap, the total incomplete; Abort keeps the usage', async () => {
   const env = await fusedEnv('budget-fix-limit', 'B-7', await linkFault('B-7', 1));
-  await script(env, [IMPLEMENTED, { ...limited, costTotal: 1 }, { text: 'Report: done' }]);
-  await reviewScript(env, [{ output: MAJOR, costTotal: 0 }, { output: CLEAN, costTotal: 0 }]);
+  await script(env, [IMPLEMENTED, { ...limited, costTotal: 1 }, nextTurn(1)]);
+  await reviewScript(env, [{ output: MAJOR, costTotal: 0 }]);
   const served = await serve(env);
   try {
     await call(served, 'start', { workspace: 'app', ticket: 'B-7' });
-    await waitFor(served, 'B-7', 'needs_human');
-    assert.equal((await fakeLog(env)).length, 2, 'the Fix turn ran; no continuation was sent');
-    const turns = await promptTurns(env, 'B-7');
-    assert.equal(turns.length, 2);
-    const at = await assertUnknownTurn(env, 'B-7', turns[1]!, 'fix', 0.5);
+    await assertNextTurnRan(env, served, 'B-7', 3);
+    const at = await assertUnknownTurn(env, 'B-7', (await promptTurns(env, 'B-7'))[1]!, 'fix', 0.5);
     await assertAbortKeeps(env, served, 'B-7', at);
   } finally {
     await stop(served);
   }
 });
 
-test('budget fuse: a failed Fix turn whose result could not be published is settled as an unknown session keyed by its id before its stop: the measured spend kept, the total incomplete; Say is refused as incomplete; Abort keeps the usage', async () => {
+test('budget fuse: a failed Fix turn whose result could not be published is settled as an unknown session keyed by its id before its stop: the measured spend kept, the total incomplete; a Say then runs its turn under the cap; Abort keeps the usage', async () => {
   const env = await fusedEnv('budget-failed-fix', 'B-6', await linkFault('B-6', 1));
-  await script(env, [IMPLEMENTED, { subtype: 'error_during_execution', errors: ['The fix broke.'], costTotal: 1 }]);
+  await script(env, [IMPLEMENTED, { subtype: 'error_during_execution', errors: ['The fix broke.'], costTotal: 1 }, nextTurn(1)]);
   await reviewScript(env, [{ output: MAJOR, costTotal: 0 }]);
   const served = await serve(env);
   try {
@@ -236,8 +246,12 @@ test('budget fuse: a failed Fix turn whose result could not be published is sett
     assert.equal((stopped.error as { code: string }).code, 'turn_failed');
     const turns = await promptTurns(env, 'B-6');
     assert.equal(turns.length, 2);
-    const at = await assertUnknownTurn(env, 'B-6', turns[1]!, 'fix', 0.5);
-    assert.deepEqual(await callSocket(env.state, { command: 'say', args: ['app', 'B-6', 'Go', 'on'] }), { ok: false, error: { code: 'invalid_state', message: 'Workflow usage is incomplete for claude_usd.' } });
+    await assertUnknownTurn(env, 'B-6', turns[1]!, 'fix', 0.5);
+    const said = await callSocket(env.state, { command: 'say', args: ['app', 'B-6', 'Go', 'on'] });
+    assert.equal(said.ok, true, JSON.stringify(said));
+    await assertNextTurnRan(env, served, 'B-6', 3);
+    const at = await checkpointOf(env, 'B-6');
+    assert.deepEqual([usd(at.usage.claude_usd.total), at.usage.claude_usd.complete], [0.5, false]);
     await assertAbortKeeps(env, served, 'B-6', at);
   } finally {
     await stop(served);
@@ -260,13 +274,17 @@ async function until(what: string, condition: () => Promise<boolean>): Promise<v
   }
 }
 
+// The process id of the job's active runner, from its lock.
+const runnerPid = async (env: Env, ticket: string): Promise<number> =>
+  Number((await readFile(join(env.state, 'jobs', 'app', ticket, 'runner.pid'), 'utf8')).trim().split(' ')[0]);
+
 // The job of ticket started and its runner killed mid-turn with sf serve, as in test/runner.test.ts;
 // the sf serve started again, which hands the job to a new runner (its recovery resends the turn).
 async function cutMidTurn(env: Env, ticket: string): Promise<Awaited<ReturnType<typeof serve>>> {
   const served = await serve(env);
   await call(served, 'start', { workspace: 'app', ticket });
   await turnsStarted(env, 1);
-  const pid = Number((await readFile(join(env.state, 'jobs', 'app', ticket, 'runner.pid'), 'utf8')).trim().split(' ')[0]);
+  const pid = await runnerPid(env, ticket);
   await stop(served, 'SIGKILL');
   process.kill(-pid, 'SIGKILL');
   await until('the runner to die', async () => !alive(pid));
@@ -381,24 +399,91 @@ test('budget fuse: a Resume of a turn parked on the usage limit is stamped on th
   }
 });
 
-test('budget fuse: a turn parked on the usage limit whose result could not be published is pending unknown cost: Resume is refused as incomplete under the enabled cap, the job left parked, no next prompt', async () => {
+test('budget fuse: a turn parked on the usage limit whose result could not be published is unknown cost, settled once before the park: Resume runs the next turn under the enabled cap, the total incomplete; Abort keeps the usage', async () => {
   const env = await fusedEnv('budget-parked-unrecorded', 'B-12', await linkFault('B-12', 0));
-  await script(env, [{ subtype: 'error_during_execution', errors: ["You've hit your limit · try again in 2 hours"], costTotal: 1 }, { text: 'never sent' }]);
+  await script(env, [{ subtype: 'error_during_execution', errors: ["You've hit your limit · try again in 2 hours"], costTotal: 1 }, nextTurn(1)]);
   const served = await serve(env);
   try {
     await call(served, 'start', { workspace: 'app', ticket: 'B-12' });
     await waitFor(served, 'B-12', 'waiting_limit');
     const turns = await promptTurns(env, 'B-12');
     assert.equal(turns.length, 1);
-    assert.equal(await absent(resultOf(env, 'B-12', turns[0]!)), true, 'the parked turn\'s result is not there');
-    assert.deepEqual(await callSocket(env.state, { command: 'resume', args: ['app', 'B-12'] }), { ok: false, error: { code: 'invalid_state', message: 'Workflow usage is incomplete for claude_usd.' } });
-    assert.equal((await call(served, 'check', { workspace: 'app', ticket: 'B-12' })).state, 'waiting_limit');
-    assert.deepEqual([(await promptTurns(env, 'B-12')).length, (await fakeLog(env)).length], [1, 1], 'no next prompt');
-    // Settled at the turn's end, before the park: an Abort from waiting_limit keeps it.
-    const at = await assertUnknownTurn(env, 'B-12', turns[0]!, 'implement', 0);
+    // Settled at the turn's end, before the park; its result is not there.
+    await assertUnknownTurn(env, 'B-12', turns[0]!, 'implement', 0);
+    const resumed = await callSocket(env.state, { command: 'resume', args: ['app', 'B-12'] });
+    assert.equal(resumed.ok, true, JSON.stringify(resumed));
+    await assertNextTurnRan(env, served, 'B-12', 2);
+    const at = await checkpointOf(env, 'B-12');
+    assert.deepEqual([usd(at.usage.claude_usd.total), at.usage.claude_usd.complete], [0, false]);
     await assertAbortKeeps(env, served, 'B-12', at);
     const settled = (await attemptsOf(env, 'B-12')).flatMap((each) => each.settled_sessions ?? []);
     assert.deepEqual(settled.filter((id) => id === turns[0]), [turns[0]]);
+  } finally {
+    await stop(served);
+  }
+});
+
+// The job of ticket at review_churn (the gate says the Fix of its finding caused another; Claude's
+// reviews are clean), 1 USD measured of the 3 USD cap, and its runner's process gone (a released lock is no
+// proof: a runner that finds a request then takes it again): whatever the user does next starts a new
+// runner, whose first turn continues the session without a measured cost. next: the turns after the stop.
+async function churned(name: string, ticket: string, next: unknown[]): Promise<{ env: Env; served: Awaited<ReturnType<typeof serve>> }> {
+  const env = await fusedEnv(name, ticket, { SF_GATE: 'codex', SF_GATE_LEVEL: 'full', SF_CODEX: fakeCodex });
+  await script(env, [{ ...IMPLEMENTED, startFile: 'first.start', waitFile: 'first.go' }, { write: { 'README.md': 'hello checked reader\n' }, text: '| R1 | fixed | Done. |', costTotal: 1 }, ...next]);
+  await reviewScript(env, [1, 2, 3].map(() => ({ output: CLEAN, costTotal: 0 })));
+  const caused = { ...MAJOR, items: [{ path: 'b.txt', problem: 'The fix broke b.', expected: 'b works.', severity: 'major', caused_by: 'R1' }] };
+  await codexScript(env, [{ output: MAJOR }, { output: caused }, { output: CLEAN }]);
+  const served = await serve(env);
+  try {
+    await call(served, 'start', { workspace: 'app', ticket });
+    // Read while the first turn waits, so the runner is surely the one of this run.
+    await until('the first turn to start', async () => !(await absent(join(env.home, 'first.start'))));
+    const runner = await runnerPid(env, ticket);
+    await writeFile(join(env.home, 'first.go'), '');
+    const stopped = await waitFor(served, ticket, 'needs_human', 2);
+    assert.equal((stopped.error as { code: string }).code, 'review_churn');
+    await until('the runner to exit', async () => !alive(runner));
+    const at = await checkpointOf(env, ticket);
+    assert.deepEqual([usd(at.usage.claude_usd.total), at.usage.claude_usd.complete], [1, true]);
+    return { env, served };
+  } catch (error) {
+    await stop(served);
+    throw error;
+  }
+}
+const prepared = (ticket: string, costTotal: number): Record<string, unknown> => ({ write: { [`.software-factory/${ticket}.mr.md`]: mrText(`feat(${ticket}): Greet the reader`) }, text: 'prepared', costTotal });
+// The job ready for review in iteration, its Implementer's turns all of one session and its Claude total
+// incomplete: total, what was measured.
+async function assertReadyUnmeasured(env: Env, served: Awaited<ReturnType<typeof serve>>, ticket: string, iteration: number, turns: number, total: number): Promise<void> {
+  await until(`${ticket} to leave its stop`, async () => (await call(served, 'check', { workspace: 'app', ticket })).state !== 'needs_human');
+  await until(`${ticket} to end`, async () => ['ready_for_human_review', 'needs_human'].includes((await call(served, 'check', { workspace: 'app', ticket })).state as string));
+  const ended = await call(served, 'check', { workspace: 'app', ticket });
+  assert.deepEqual([ended.state, ended.error ?? null, ended.iteration], ['ready_for_human_review', null, iteration]);
+  const sessions = (await fakeLog(env)).map((run) => run.sessionId);
+  assert.deepEqual([sessions.length, new Set(sessions).size], [turns, 1]);
+  assert.deepEqual([(await reviewLog(env)).length, (await codexLog(env)).length], [iteration, iteration], 'each iteration reviewed once by each reviewer');
+  const at = await checkpointOf(env, ticket);
+  assert.deepEqual([usd(at.usage.claude_usd.total), at.usage.claude_usd.complete], [total, false]);
+}
+
+test('budget fuse: a message at review_churn under an enabled Claude cap, its runner exited, continues the session in a new runner whose first turn has no measured cost: the job goes on to its next review and to ready for review', async () => {
+  const { env, served } = await churned('budget-churn-say', 'B-14', [{ write: { 'b.txt': 'b works\n' }, text: 'Report of iteration 3', costTotal: 1.5 }, prepared('B-14', 1.6)]);
+  try {
+    const said = await runCli(env, ['say', 'app', 'B-14', 'Make', 'b', 'work.']);
+    assert.equal(said.code, 0, said.stderr);
+    // The Say's turn unmeasured; the MR text turn after it, in the same runner, 0.1 USD.
+    await assertReadyUnmeasured(env, served, 'B-14', 3, 4, 1.1);
+  } finally {
+    await stop(served);
+  }
+});
+
+test('budget fuse: an Accept at review_churn under an enabled Claude cap, its runner exited, prepares the MR in a new runner whose MR text turn has no measured cost: the job reaches ready for review', async () => {
+  const { env, served } = await churned('budget-churn-accept', 'B-15', [prepared('B-15', 1.1)]);
+  try {
+    const accepted = await runCli(env, ['accept', 'app', 'B-15']);
+    assert.equal(accepted.code, 0, accepted.stderr);
+    await assertReadyUnmeasured(env, served, 'B-15', 2, 3, 1);
   } finally {
     await stop(served);
   }

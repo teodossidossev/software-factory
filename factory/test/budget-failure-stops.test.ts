@@ -8,7 +8,9 @@
 // its dequeue (src/execution/implementer-adapter.ts's stampImplementerTurn): once it ended with its
 // result's publication failed (test/support/fault.ts's link), it is one unknown session keyed by its id.
 // An unknown session leaves the Claude total incomplete and stops nothing: the continuation, the Say and
-// the Resume after it run, and so do the message and the Accept a new runner takes at review_churn.
+// the Resume after it run, and so do the message and the Accept a new runner takes at review_churn. A
+// message after a failed turn keeps the run on its workflow: that turn's attempt is interrupted, its
+// usage charged once or left unknown, and a new attempt of its step goes on to the review.
 import assert from 'node:assert/strict';
 import { access, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -253,6 +255,66 @@ test('budget fuse: a failed Fix turn whose result could not be published is sett
     const at = await checkpointOf(env, 'B-6');
     assert.deepEqual([usd(at.usage.claude_usd.total), at.usage.claude_usd.complete], [0.5, false]);
     await assertAbortKeeps(env, served, 'B-6', at);
+  } finally {
+    await stop(served);
+  }
+});
+
+// The run after a message at a failed turn took it to review again: unpinned, its iteration, and the
+// attempts of implement and fix in their order, each its disposition and the turns settled on it.
+async function assertEntered(env: Env, ticket: string, iteration: number, expected: Array<[string, string, string[]]>): Promise<void> {
+  const job = (await new JobStore(env.state).read('app', ticket))!;
+  const checkpoint = JSON.parse(await readFile(join(env.state, 'jobs', 'app', ticket, 'workflow.checkpoint.json'), 'utf8')) as { superseded?: string };
+  assert.deepEqual([job.workflow_superseded, checkpoint.superseded, job.iteration], [undefined, undefined, iteration]);
+  const turns = (await attemptsOf(env, ticket)).filter((each) => each.stepId === 'implement' || each.stepId === 'fix');
+  assert.deepEqual(turns.map((each) => [each.stepId, each.disposition, each.settled_sessions ?? []]), expected);
+}
+
+test('budget fuse: Go on after a failed first turn whose usage could not be read interrupts its attempt and runs implement again in a new one, published as iteration 1 and reviewed; the unread usage stays unknown, never zero', async () => {
+  const env = await fusedEnv('budget-entry-implement', 'B-16');
+  await script(env, [{ subtype: 'error_during_execution', errors: ['The turn broke.'], run: [failResultWrite('B-16')], costTotal: 0.25 }, IMPLEMENTED, prepared('B-16', 0.75)]);
+  await reviewScript(env, [{ output: CLEAN, costTotal: 0 }]);
+  const served = await serve(env);
+  try {
+    await call(served, 'start', { workspace: 'app', ticket: 'B-16' });
+    const stopped = await waitFor(served, 'B-16', 'needs_human');
+    assert.equal((stopped.error as { code: string }).code, 'turn_failed');
+    assert.deepEqual((await attemptsOf(env, 'B-16')).map((each) => [each.stepId, each.disposition]), [['implement', 'active']]);
+    assert.equal((await runCli(env, ['say', 'app', 'B-16', 'Go on.'])).code, 0);
+    await waitFor(served, 'B-16', 'ready_for_human_review', 1);
+    const turns = await promptTurns(env, 'B-16');
+    await assertEntered(env, 'B-16', 1, [['implement', 'interrupted', [turns[0]!]], ['implement', 'completed', [turns[1]!]]]);
+    assert.equal((await reviewLog(env)).length, 1);
+    const { usage } = await checkpointOf(env, 'B-16');
+    // The MR text turn's 0.25 alone: the failed turn's is unknown, and so is the first turn's of the message's new runner.
+    assert.deepEqual([usd(usage.claude_usd.total), usage.claude_usd.complete], [0.25, false]);
+  } finally {
+    await stop(served);
+  }
+});
+
+test('budget fuse: a message after a failed Fix turn that measured its cost interrupts its attempt and starts a new fix attempt, reviewed again; the failed turn is charged once, the total complete as the new attempt starts', async () => {
+  const env = await fusedEnv('budget-entry-fix', 'B-17');
+  await script(env, [IMPLEMENTED, { subtype: 'error_during_execution', errors: ['The fix broke.'], costTotal: 0.75 }, { write: { 'README.md': 'hello checked reader\n' }, text: 'Report of iteration 2', costTotal: 1, startFile: 'entry.start', waitFile: 'entry.go' }, prepared('B-17', 1.25)]);
+  await reviewScript(env, [{ output: MAJOR, costTotal: 0 }, { output: CLEAN, costTotal: 0 }]);
+  const served = await serve(env);
+  try {
+    await call(served, 'start', { workspace: 'app', ticket: 'B-17' });
+    const stopped = await waitFor(served, 'B-17', 'needs_human');
+    assert.equal((stopped.error as { code: string }).code, 'turn_failed');
+    const at = await checkpointOf(env, 'B-17');
+    assert.deepEqual([usd(at.usage.claude_usd.total), at.usage.claude_usd.complete], [0.75, true]);
+    assert.equal((await runCli(env, ['say', 'app', 'B-17', 'Check', 'the', 'name.'])).code, 0);
+    await until('the message\'s turn to start', async () => !(await absent(join(env.home, 'entry.start'))));
+    assert.deepEqual((await checkpointOf(env, 'B-17')).usage, at.usage, 'the interruption charges the failed turn no second time');
+    await writeFile(join(env.home, 'entry.go'), '');
+    await waitFor(served, 'B-17', 'ready_for_human_review', 2);
+    const turns = await promptTurns(env, 'B-17');
+    await assertEntered(env, 'B-17', 2, [['implement', 'completed', [turns[0]!]], ['fix', 'interrupted', [turns[1]!]], ['fix', 'completed', [turns[2]!]]]);
+    assert.equal((await reviewLog(env)).length, 2);
+    const { usage } = await checkpointOf(env, 'B-17');
+    // The MR text turn's 0.25 more; the first turn of the message's new runner has no measured cost.
+    assert.deepEqual([usd(usage.claude_usd.total), usage.claude_usd.complete], [1, false]);
   } finally {
     await stop(served);
   }

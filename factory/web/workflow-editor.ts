@@ -2,8 +2,8 @@
 // src/dashboard.ts), built from web/workflow-editor.ts into dist/web/: the Workflow page's editor of
 // a workspace's overlay (workflows/<ws>.yaml in the settings folder), opened by the page's Edit
 // where api/workflows says can_edit_overlay. The source is a text area of the overlay as saved
-// (GET api/workspaces/<ws>/workflow-overlay; without a file, the starter ED_STARTER, diffed against
-// nothing), with a unified diff against the saved text, and the draft's preview: the same rail,
+// (GET api/workspaces/<ws>/workflow-overlay; without a file, the starter the read gives, else
+// ED_STARTER, diffed against nothing), with a unified diff against the saved text, and the draft's preview: the same rail,
 // details panel and YAML the page draws (workflow-view.js wfPanes), from the one projection its
 // check answered (POST .../workflow-overlay/validate, sent when the editor opens and ED_CHECK_MS
 // after the last edit). While a check is due or under way, and while the draft is refused, the
@@ -20,7 +20,7 @@
 // script, so its top-level names stay the page's globals.
 'use strict';
 
-// The text a workspace without an overlay starts from.
+// The text a workspace without an overlay starts from when its read gives no starter.
 const ED_STARTER = 'schema_version: 1\nextends: classic\n';
 // The quiet time after an edit before the draft is checked.
 const ED_CHECK_MS = 300;
@@ -33,13 +33,14 @@ const ED_ARMED_TITLES: Readonly<Record<EdArmable, string>> = {
 type EdArmable = 'reload' | 'cancel';
 type EdCheck = { valid: true; projection: WfShown } | { valid: false; diagnostic: WorkflowOverlayDiagnostic };
 
-// A workspace's draft: the text as saved (null: no file) and its digest, the draft's text, how many
-// edits it had, its check (null while one is due or under way) or why the check failed, whether a
-// Save is under way, the last Save's outcome, a conflict (the file changed since it was read) and an
-// uncertain Save (no answer: Reload first).
+// A workspace's draft: the text as saved (null: no file) and its digest, the text it started from
+// without a file, the draft's text, how many edits it had, its check (null while one is due or under
+// way) or why the check failed, whether a Save is under way, the last Save's outcome, a conflict (the
+// file changed since it was read) and an uncertain Save (no answer: Reload first).
 interface EdDraft {
   saved: string | null;
   sha256: string | null;
+  starter: string;
   text: string;
   edits: number;
   check: EdCheck | null;
@@ -69,7 +70,7 @@ const ed: {
 
 const overlayPath = (workspace: string): string => `api/workspaces/${encodeURIComponent(workspace)}/workflow-overlay`;
 const edDraft = (): EdDraft | undefined => (ed.workspace === null ? undefined : ed.drafts.get(ed.workspace));
-const edDirty = (draft: EdDraft): boolean => draft.text !== (draft.saved ?? ED_STARTER);
+const edDirty = (draft: EdDraft): boolean => draft.text !== (draft.saved ?? draft.starter);
 const edShownNow = (workspace: string): boolean => ed.open && ed.workspace === workspace && ui.screen === 'workflow';
 
 function workflowEditorOpen(): boolean {
@@ -178,8 +179,9 @@ async function edLoad(): Promise<void> {
   if (instance !== ed.instance || !edShownNow(workspace)) {
     return;
   }
+  const starter = found.starter ?? ED_STARTER;
   ed.drafts.set(workspace, {
-    saved: found.content, sha256: found.sha256, text: found.content ?? ED_STARTER, edits: 0, check: null, checkError: null, saving: false, outcome: null, conflict: false, uncertain: false,
+    saved: found.content, sha256: found.sha256, starter, text: found.content ?? starter, edits: 0, check: null, checkError: null, saving: false, outcome: null, conflict: false, uncertain: false,
   });
   ed.loading = false;
   edDraw(true);

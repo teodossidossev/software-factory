@@ -8,7 +8,8 @@
 // sf reset cancel a check (runner_stopping); without a test command the merge is as before. With the
 // test lane (SF-348): a check waits for it held outside and holds it across both rounds, never waits
 // when it ends before its run, a cancel during the wait takes nothing, a lane that cannot be taken is
-// skipped; sf mr merge with testLane writes its waiting and skipped events to the job. A pass of the
+// skipped; sf mr merge with testLane writes its waiting and skipped events to the job, and holds the
+// lane's mark until the merge has ended or was refused, so no test step starts before it. A pass of the
 // job on the merged tree with the same command is reused (SF-349-2): no run; a moved main or another
 // command runs it.
 import assert from 'node:assert/strict';
@@ -19,10 +20,12 @@ import { test } from 'node:test';
 import type { Config } from '../src/config.js';
 import { FactoryError } from '../src/errors.js';
 import { Execution } from '../src/execution.js';
+import { worktreeLocks } from '../src/execution/landing-turn.js';
 import { GIT_KILL_AFTER_MS } from '../src/git.js';
 import { statusOf } from '../src/http.js';
 import type { Job } from '../src/jobs.js';
 import { checkMerge, type MergeCheck, type MergeCheckLane, MERGE_CHECK_PREFIX, mergeCheckedEvent, type MergeCheckOptions } from '../src/merge-check.js';
+import { type HeldLock, liveOwner, tryLock } from '../src/pid-lock.js';
 import { resolveWorkspace, saveRegistry } from '../src/registry.js';
 import { jobReviewResults } from '../src/review-result-store.js';
 import type { ReviewResult } from '../src/review-results.js';
@@ -974,4 +977,172 @@ test('sf mr merge with testLane whose lane cannot be taken (a flock that exits 1
     process.env.PATH = path;
     await w.fake.close();
   }
+});
+
+// A test step's wait for the lane in w's state directory: whether it got it, and the lane.
+function testsTaker(w: World): { got: () => boolean; taking: Promise<TestLane | undefined> } {
+  let got = false;
+  const taking = takeTestLane({ kind: 'tests', stateDir: w.env.state, holder: 'tests taker', signal: new AbortController().signal, onWait: () => undefined, pollMs: 50 }).then((lane) => {
+    got = true;
+    return lane;
+  });
+  return { got: () => got, taking };
+}
+
+test('the lane\'s mark is held until the merge has ended: a tests taker that waits during the check does not get the free lane while the merge runs, and gets it after it', { skip: LANE_SKIP }, async () => {
+  const w = await mergeWorld('mc-merge-mark', 'sleep 1', { testLane: true });
+  let taker: ReturnType<typeof testsTaker> | undefined;
+  const during: Array<[boolean, boolean]> = [];
+  try {
+    // The host's merge takes a second, many of the taker's looks at the lane.
+    w.fake.hold.push({ match: /^PUT /, run: async () => {
+      await new Promise((resolve) => setTimeout(resolve, 1000));
+      during.push([laneHeld(laneFile(w)), taker!.got()]);
+    } });
+    const merging = w.execution.mergeMergeRequest('app', 'T-1');
+    await until(async () => (await bwrapRuns(w)) > 0, 'the check\'s run');
+    taker = testsTaker(w);
+    assert.equal((await merging).mr.state, 'merged');
+    assert.deepEqual(during, [[false, false]], 'the lane is free during the merge, and the taker has not got it');
+    assert.ok((await taker.taking) !== undefined);
+  } finally {
+    await (await taker?.taking)?.release();
+    await w.fake.close();
+  }
+});
+
+test('the lane\'s mark is let go after a refused check and after a cancelled one: a tests taker gets the lane', { skip: LANE_SKIP }, async () => {
+  const sleep = slowSleep();
+  for (const [name, command] of [['refused', 'sleep 1; exit 1'], ['cancelled', sleep.join(' ')]] as const) {
+    const w = await mergeWorld(`mc-merge-mark-${name}`, command, { testLane: true });
+    let taker: ReturnType<typeof testsTaker> | undefined;
+    try {
+      const merging = refusal(w.execution.mergeMergeRequest('app', 'T-1'));
+      await until(async () => (await bwrapRuns(w)) > 0, 'the check\'s run');
+      assert.equal(laneHeld(join(w.env.state, 'test-lane-merge-check.lock')), true, 'the mark is held while the check has the lane');
+      taker = testsTaker(w);
+      if (name === 'cancelled') {
+        await w.execution.stop();
+      }
+      assert.equal((await merging).code, name === 'cancelled' ? 'runner_stopping' : 'mr_check_failed');
+      assert.ok((await taker.taking) !== undefined, name);
+      assert.deepEqual(puts(w), []);
+    } finally {
+      await (await taker?.taking)?.release();
+      await w.fake.close();
+    }
+  }
+});
+
+for (const at of ['before its first Git call', 'while its command runs'] as const) {
+  test(`a check cancelled while another process holds the workspace's Git lock, ${at}: a tests taker gets the lane with that lock still held, and nothing is fetched or merged later`, { skip: LANE_SKIP }, async () => {
+    const first = at === 'before its first Git call';
+    const w = await mergeWorld(`mc-merge-git-${first ? 'first' : 'command'}`, first ? 'exit 0' : slowSleep().join(' '), { testLane: true });
+    const gitLock = join(w.env.state, 'locks', 'git-app.lock');
+    let taker: ReturnType<typeof testsTaker> | undefined;
+    let held: HeldLock | undefined;
+    const occupy = (): Promise<void> => until(async () => {
+      const taken = await tryLock(gitLock);
+      held = 'held' in taken ? taken.held : undefined;
+      return held !== undefined;
+    }, 'the Git lock');
+    try {
+      if (first) {
+        await occupy();
+      }
+      const merging = refusal(w.execution.mergeMergeRequest('app', 'T-1'));
+      await (first ? until(async () => laneHeld(join(w.env.state, 'test-lane-merge-check.lock')), 'the mark') : until(async () => (await bwrapRuns(w)) > 0, 'the check\'s run'));
+      if (!first) {
+        await occupy();
+      }
+      // Its remote-tracking ref shows a fetch that comes later.
+      const fetched = git(w.repo, 'rev-parse', 'refs/remotes/origin/main');
+      w.moveBase('later.txt', 'later\n');
+      taker = testsTaker(w);
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      assert.equal(taker.got(), false);
+      const stopping = w.execution.stop();
+      await until(async () => taker!.got(), 'the tests taker to have the lane', 5000);
+      assert.equal(await liveOwner(gitLock), process.pid, 'the Git lock is still held');
+      if (first) {
+        // Nothing to clean up: the check ends without the lock.
+        assert.equal((await merging).code, 'runner_stopping');
+      }
+      await held!.release();
+      await stopping;
+      assert.equal((await merging).code, 'runner_stopping');
+      // Longer than the cancelled turns need to come up in the lock's queue.
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      assert.deepEqual([git(w.repo, 'rev-parse', 'refs/remotes/origin/main'), puts(w), await leftovers(w)], [fetched, [], []]);
+      assert.deepEqual([await bwrapRuns(w), (await checkedEvents(w)).map((event) => event.outcome)], [first ? 0 : 1, ['aborted']]);
+    } finally {
+      await held?.release();
+      await (await taker?.taking)?.release();
+      await w.fake.close();
+    }
+  });
+}
+
+test('a check whose wait for the Git lock ends (cancelled, or past its limit) at the look for leftovers or at the fetch: aborted or refused, and its turn comes to nothing', async () => {
+  const w = await world('mc-git-wait');
+  for (const blocked of [1, 2]) {
+    for (const cancel of [true, false]) {
+      const controller = new AbortController();
+      let calls = 0;
+      let free: () => void = () => undefined;
+      let late: Promise<unknown> | undefined;
+      // The blocked call gets the lock only once the test lets it go.
+      const locks = { gitLocked: async <T>(_workspace: string, work: () => Promise<T>): Promise<T> => {
+        calls += 1;
+        if (calls !== blocked) {
+          return work();
+        }
+        const turn = new Promise<void>((resolve) => (free = resolve)).then(work);
+        late = turn;
+        return turn;
+      } };
+      const checking = checkMerge(options(w, 'exit 0', { signal: controller.signal, ...worktreeLocks(locks, 'app', controller.signal, cancel ? undefined : 300) }));
+      await until(async () => calls === blocked, 'the blocked call');
+      const fetched = git(w.repo, 'rev-parse', 'refs/remotes/origin/main');
+      w.moveBase('later.txt', `${blocked} ${cancel}\n`);
+      if (cancel) {
+        controller.abort();
+      }
+      const check = await checking;
+      assert.deepEqual([check.outcome, check.runs], [cancel ? 'aborted' : 'failed', []]);
+      assert.equal(check.refusal!.code, cancel ? 'runner_stopping' : blocked === 1 ? 'mr_check_failed' : 'fetch_failed');
+      if (!cancel) {
+        assert.match(check.refusal!.message, /the workspace's Git lock was not free within /u);
+      }
+      free();
+      await late;
+      assert.equal(git(w.repo, 'rev-parse', 'refs/remotes/origin/main'), fetched, 'nothing is fetched later');
+    }
+  }
+});
+
+test('a mark that cannot be taken is logged and the check goes on: the merge is made, with the events it writes with the mark', { skip: LANE_SKIP }, async () => {
+  const w = await mergeWorld('mc-merge-mark-fails', 'test -f feature.txt', { testLane: true });
+  const flockBin = join(temp, 'mc-merge-mark-fails-bin');
+  await mkdir(flockBin, { recursive: true });
+  // The first call of flock, the hold of the mark, fails; every later one is the real one.
+  const real = execFileSync('sh', ['-c', 'command -v flock'], { encoding: 'utf8' }).trim();
+  await writeFile(join(flockBin, 'flock'), `#!/bin/sh\nif /bin/mkdir '${join(flockBin, 'failed')}' 2>/dev/null; then exit 1; fi\nexec '${real}' "$@"\n`);
+  await chmod(join(flockBin, 'flock'), 0o755);
+  const path = process.env.PATH;
+  const log = console.error;
+  const logged: string[] = [];
+  process.env.PATH = `${flockBin}${delimiter}${path ?? ''}`;
+  console.error = (...args: unknown[]): void => void logged.push(args.map(String).join(' '));
+  try {
+    assert.equal((await w.execution.mergeMergeRequest('app', 'T-1')).mr.state, 'merged');
+  } finally {
+    console.error = log;
+    process.env.PATH = path;
+    await w.fake.close();
+  }
+  assert.deepEqual(logged.filter((line) => line.includes('mark could not be taken')), [
+    'merge check of app/T-1: the test lane\'s mark could not be taken; the check goes on without it: the test lane could not be taken: flock exited with 1 on <state dir>/test-lane-merge-check.lock',
+  ]);
+  assert.deepEqual([await eventsOf(w, 'merge_check_waiting'), await eventsOf(w, 'merge_check_lane_skipped'), (await checkedEvents(w)).map((event) => event.outcome)], [[], [], ['passed']]);
 });

@@ -372,8 +372,8 @@ export interface UpdateOptions {
   onStep?: (name: string, code: number | null) => void | Promise<void>; onRestartAsked?: () => Promise<void>;
 }
 
-// The job states the drain pauses, and those it waits through.
-const PAUSABLE: readonly JobState[] = PAUSABLE_STATES;
+// The job states the drain asks a Pause of; one refused (a delivery step, a classic MR preparation) is asked again at the next look.
+const PAUSABLE: readonly JobState[] = [...PAUSABLE_STATES, 'preparing_mr'];
 // Idle for the drain: nothing of the job runs or is about to.
 const IDLE_STATES = statesWith('idle');
 // The states that must not exist right before the pull.
@@ -769,7 +769,7 @@ class Updater {
       return;
     }
     await drop();
-    // The job moved meanwhile: classified again in the next round.
+    // The job moved meanwhile, or its MR preparation cannot be paused now: classified again in the next round.
     if (!response.ok && response.error.code === 'invalid_state') {
       return;
     }

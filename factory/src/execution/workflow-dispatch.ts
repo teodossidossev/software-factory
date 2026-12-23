@@ -38,6 +38,7 @@ import { GO_ON_MESSAGE, skillHeld, skillHeldRefusal } from './agent-holds.js';
 import { answerRoute } from './workflow-decision-continue.js';
 import { refuseDesignHold } from './workflow-design-proof.js';
 import { atGuardedStop, guardedRetryAt } from './workflow-guarded-retry.js';
+import type { Resumed } from './dto.js';
 import { refuseAtHookStop } from './workflow-hook-holds.js';
 import { cancelAfterHooks } from './workflow-dispatch-hooks.js';
 import { costStopMessage } from '../workflow-budget.js';
@@ -425,7 +426,8 @@ export class WorkflowDispatch implements RunnerWork {
     }
     if (request.kind === 'resume') {
       await this.#workflow.checkResume(job);
-      return this.#classic.apply(request);
+      const resumed = await this.#classic.apply(request);
+      return job.state === 'paused' && job.paused?.from === 'preparing_mr' ? this.#replayPaused(resumed as Resumed) : resumed;
     }
     if (request.kind === 'say') {
       await this.#workflow.checkSend(job);
@@ -449,6 +451,16 @@ export class WorkflowDispatch implements RunnerWork {
     }
     // The classic handler of a command the workflow misses: the run pinned (command) at its first change.
     return this.#pinOnFirstChange(job, 'command', () => this.#classic.apply(request));
+  }
+
+  // The Resume of a paused MR preparation, once the classic handler put the job back in preparing_mr
+  // and let the operation lock go (recover takes it itself; it is not reentrant): the pickup's recovery
+  // replays the preparation from its cursor, as for a runner that died. It starts the step without
+  // waiting for its end, and may stop the job: the reply is the job's state and iteration after it.
+  async #replayPaused(resumed: Resumed): Promise<Resumed> {
+    await this.recover();
+    const job = await this.#job();
+    return job === undefined ? resumed : { ...resumed, state: job.state, iteration: job.iteration };
   }
 
   // The classic pickup (the runner recovered the workflow when it took the lock).

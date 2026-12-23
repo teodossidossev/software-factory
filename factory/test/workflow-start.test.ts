@@ -665,7 +665,7 @@ test('skills: manual and queued workflow claims pin their selection (determinist
   }
 });
 
-test('skills: a workflow claim refuses an unregistered ID or a bundle that does not verify (invalid_content) before anything is created; zero skills pin {}', TIMEOUT, async () => {
+test('skills: a workflow claim refuses an unregistered ID or a bundle that does not verify (invalid_content) before anything is created; lists that name no skill pin {}, no list at any step pins nothing', TIMEOUT, async () => {
   const { w, pstack, ux } = await skillWorld('wf-skill-refused');
   try {
     await workflowWorkspace(w);
@@ -685,11 +685,16 @@ test('skills: a workflow claim refuses an unregistered ID or a bundle that does 
     await putTask(w, 'K-5');
     await assert.rejects(w.execution.start('app', 'K-5'), (error: { code?: string; message?: string }) => error.code === 'invalid_content' && error.message === 'skill-sources.json: sources.2: The pinned bundle is not materialized or does not verify.');
     await nothingOf(w, 'K-5');
-    // No step names a skill: the registry is not read (a broken one passes) and the pins are {}.
-    await writeFile(join(w.env.config, 'workflows', 'app.yaml'), 'schema_version: 1\nextends: classic\n');
+    // No list names a skill: the registry is not read (a broken one passes) and the pins are {}.
+    await writeFile(join(w.env.config, 'workflows', 'app.yaml'), 'schema_version: 1\nextends: classic\nsteps:\n  implement: {skills: []}\n');
     await writeFile(join(w.env.config, 'skill-sources.json'), 'not json', { mode: 0o600 });
     await w.execution.start('app', 'K-5');
     assert.deepEqual((await readSnapshot(w, 'K-5')).payload.skill_pins, {});
+    // No step has a list: the registry is not read either, and the snapshot is pinless.
+    await writeFile(join(w.env.config, 'workflows', 'app.yaml'), 'schema_version: 1\nextends: classic\n');
+    await putTask(w, 'K-11');
+    await w.execution.start('app', 'K-11');
+    assert.equal(Object.hasOwn((await readSnapshot(w, 'K-11')).payload, 'skill_pins'), false);
     void pstack;
     void ux;
   } finally {

@@ -423,7 +423,8 @@ function availabilityOf(id: ActionId, job: Job, facts: JobFacts, now: Date): str
         ? landingFence(facts.landing) : `only for a job ready for review, handed over or pushed; it is ${job.state}.`;
     case 'pause':
       if (job.state === 'preparing_mr') {
-        return 'the MR is being prepared (commit, rebase); it cannot be paused now.';
+        // On the workflow engine but for a delivery step, which sf pause itself refuses.
+        return facts.engine === 'workflow' ? '' : 'the MR is being prepared (commit, rebase); it cannot be paused now.';
       }
       return (PAUSABLE_STATES as readonly string[]).includes(job.state) ? '' : 'only while the Implementer works or the reviewers review.';
     case 'resume':
@@ -518,8 +519,8 @@ function shownActions(job: Job, facts: JobFacts, now: Date): { list: Listed[]; p
     case 'failed':
       return { list: [toListed(RESTART), listed('archive', 'Archive')], primary: false };
     default:
-      // preparing_mr: only Abort stops it.
-      return { list: [toListed(ABORT)], primary: true };
+      // preparing_mr: Pause on the workflow engine, and Abort; no message is taken.
+      return { list: [...(facts.engine === 'workflow' ? [listed('pause', 'Pause')] : []), toListed(ABORT)], primary: true };
   }
 }
 

@@ -59,7 +59,7 @@ function renderComposer(): void {
   // status chip and what it means instead; the primary action says what comes next.
   const cs = [ready ? readyStatus() : el('b', '', `${headSentence({ ...(shownJob() ?? {}), ...job })}.`)];
   if (job.state === 'paused' && job.task_changed === true) {
-    cs.push(el('span', 'muted', TASK_CHANGED));
+    cs.push(el('span', 'muted', TASK_CHANGED(job)));
   }
   // The hand-over: why a job ready for review was not handed over; what a handed-over one takes.
   if (ready && skippedNote(job) !== '') {

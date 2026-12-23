@@ -183,7 +183,7 @@ test('each agent step launches with its own model of the workflow frozen at the 
   });
 });
 
-test('a resumed turn and a continued one keep Implement\'s model; a command at the review pins the run, and every launch after it uses the settings, in a new runner too', TIMEOUT, async () => {
+test('a resumed turn and a continued one keep Implement\'s model; Go on at the failed review takes Fix\'s, and every launch after it its own step\'s, in a new runner too', TIMEOUT, async () => {
   const w = await world('step-model-extra', OWN);
   await script(w.env, [held('paused'), held('resumed', { maxTurns: true }), turn('continued'), turn('go on'), turn('fixed'), turn('go on again'), MR_TURN]);
   await reviewScript(w.env, [FAILED, FIX, FAILED, CLEAN, SIMPLE, LAST]);
@@ -203,20 +203,21 @@ test('a resumed turn and a continued one keep Implement\'s model; a command at t
     assert.deepEqual(await results(w, 'review', 1), ['own-claude_review']);
     await cli(w, 'say', 'app', T, 'Go on.');
     await waitFor(served, T, 'needs_human', 3);
-    assert.equal((await jobOf(w)).workflow_superseded, 'command');
-    assert.deepEqual((await turnArgs(w)).slice(before.length), ['set-implementer', 'set-implementer']);
+    assert.equal((await jobOf(w)).workflow_superseded, undefined);
+    assert.deepEqual((await turnArgs(w)).slice(before.length), ['own-fix', 'own-fix']);
   });
   await serving(w.env, async (served) => {
     await cli(w, 'say', 'app', T, 'Go on.');
     await waitFor(served, T, 'ready_for_human_review', 4);
   });
   const turns = await fakeLog(w.env);
-  assert.deepEqual(modelArgs(turns).filter((model) => model !== 'own-implement'), Array(4).fill('set-implementer'));
-  assert.deepEqual((await turnResults(w)).slice(-4), Array(4).fill('set-implementer'));
-  assert.deepEqual((await reviewArgs(w)).slice(1), Array(5).fill('set-review'));
+  assert.deepEqual([(await jobOf(w)).workflow_superseded, (await checkpointOf(w)).superseded], [undefined, undefined]);
+  assert.deepEqual(modelArgs(turns).filter((model) => model !== 'own-implement'), ['own-fix', 'own-fix', 'own-fix', 'own-mr_text']);
+  assert.deepEqual((await turnResults(w)).slice(-4), ['own-fix', 'own-fix', 'own-fix', 'own-mr_text']);
+  assert.deepEqual((await reviewArgs(w)).slice(1), ['own-claude_review', 'own-claude_review', 'own-claude_review', 'own-simplify', 'own-last_review']);
   assert.deepEqual([await results(w, 'review', 4), await results(w, 'gate', 4), await gateRecord(w, 4), await results(w, 'simplify', 4), await results(w, 'last-review', 4)],
-    [['set-review'], ['set-codex'], ['set-codex', 'env'], ['set-review'], ['set-review']]);
-  // The new runner's turns resume the session of the pinned run.
+    [['own-claude_review'], ['own-codex_gate'], ['own-codex_gate', 'overlay'], ['own-simplify'], ['own-last_review']]);
+  // The new runner's turns resume the session of the run's earlier ones.
   assert.deepEqual(turns.slice(-3).map(resumed), Array(3).fill(turns.at(-4)!.sessionId));
 });
 
@@ -411,19 +412,20 @@ test('Restart freezes the overlay\'s and the settings\' turn limits of its own t
 const progress = (name: string): Record<string, unknown> => ({ write: { [`${name}.txt`]: `${name}\n` }, maxTurns: true });
 const continuations = async (w: World): Promise<unknown[]> => (await eventsOf(w.env, T)).filter((event) => event.type === 'turn_limit_continued').map((event) => [event.continued, event.allowed, event.max_turns]);
 
-test('a progressing chain runs with the frozen cap and allowance to its stop, whose advice names the workflow file; a message pins the run, and the open session\'s next turns take the settings and their advice', TIMEOUT, async () => {
+test('a progressing chain runs with the frozen cap and allowance to its stop, whose advice names the workflow file; Go on starts a new chain with the frozen numbers and the same advice', TIMEOUT, async () => {
   const w = await world('step-limits-chain', limited(LIMITED), { env: CAPS });
   await script(w.env, ['a', 'b', 'c', 'd', 'e'].map(progress));
+  const advice = "The Implementer used all 9 steps of this turn twice in a row; it may need a smaller task or a higher implementer_max_turns in the workspace's workflow file.";
   await serving(w.env, async (served) => {
     await start(served);
     const stopped = await waitFor(served, T, 'needs_human');
-    assert.deepEqual(stopped.error, { code: 'max_turns', message: "The Implementer used all 9 steps of this turn twice in a row; it may need a smaller task or a higher implementer_max_turns in the workspace's workflow file." });
+    assert.deepEqual(stopped.error, { code: 'max_turns', message: advice });
     assert.deepEqual([await turnCaps(w), await continuations(w), (await jobOf(w)).turn_limit], [[9, 9], [[1, 1, 9]], { continued: 1, allowed: 1 }]);
     await cli(w, 'say', 'app', T, 'Go on.');
-    await until('the second chain to stop', async () => (await fakeLog(w.env)).length === 5 && (await jobOf(w)).state === 'needs_human');
+    await until('the second chain to stop', async () => (await fakeLog(w.env)).length === 4 && (await jobOf(w)).state === 'needs_human');
     const job = await jobOf(w);
-    assert.deepEqual([job.workflow_superseded, job.error], ['command', { code: 'max_turns', message: 'The Implementer used all 40 steps of this turn 3 times in a row; it may need a smaller task or a higher SF_MAX_TURNS.' }]);
-    assert.deepEqual([await turnCaps(w), await continuations(w)],[[9, 9, 40, 40, 40], [[1, 1, 9], [1, 2, 40], [2, 2, 40]]]);
+    assert.deepEqual([job.workflow_superseded, (await checkpointOf(w)).superseded, job.error], [undefined, undefined, { code: 'max_turns', message: advice }]);
+    assert.deepEqual([await turnCaps(w), await continuations(w)], [[9, 9, 9, 9], [[1, 1, 9], [1, 1, 9]]]);
   });
 });
 

@@ -132,18 +132,23 @@ The approved pstack pin is `https://github.com/cursor/plugins` at commit
 
 - **Selection.** A Claude or Codex agent step names an ordered list of registered skill IDs, each
   once. The template's list, a workspace overlay's (`steps.<id>.skills`) and a Task's override
-  (`<step>:skills=<id>+<id>`) each replace it whole, and `[]` clears it. An absent or empty selection
-  loads zero skills (coordinator default). A workflow claim and `sf workflow validate` check every
+  (`<step>:skills=<id>+<id>`) each replace it whole, and `[]` clears it. When some step of the
+  merged workflow has a list, an empty one and a disabled step's included, the lists decide for the
+  whole run, and a step with an absent or empty list loads zero skills. When no step has one, the job
+  uses the lists chosen for each role in Settings, as a classic job does (amended 2026-12-23, SF-515;
+  whether the lists or the choice in Settings stays as the one source for skills is still to be
+  decided). A workflow claim and `sf workflow validate` check every
   layer's IDs against one read of the registry, at each layer before the next replaces it; a
   diagnostic names the file and field, or the Task's one-based entry, and the reason, never an ID.
   `sf workflow validate` reads no bundle. Skills overrides are allowed on workflow claims and never
   change the routing. Children of a parallel group bound to one action handler carry one list.
-- **Pins.** A workflow claim pins, in its snapshot's optional `skill_pins`, each source that serves
-  a selected skill: by source ID, its commit, content digest and registered skills map (`{}` for
-  none), after verifying the sealed bundles offline without Git and each selected `SKILL.md`'s front
+- **Pins.** A workflow claim writes its snapshot's optional `skill_pins` only when some step has a
+  list (amended 2026-12-23, SF-515): each source that serves a selected skill, by source ID, with its
+  commit, content digest and registered skills map (`{}` when no list names a skill), after verifying the sealed bundles offline without Git and each selected `SKILL.md`'s front
   matter when it has one. The snapshot is prepared under the engines' lock, before the archive and
   the claim; Restart checks it before the runner stops and again under its final selection. A
-  classic claim keeps a pinless snapshot and reads neither the registry nor a bundle. A bump changes
+  classic claim, and a workflow claim without a list at any step (amended 2026-12-23, SF-515), keeps a
+  pinless snapshot, reads neither the registry nor a bundle and records the chosen lists. A bump changes
   only later claims: a running job keeps its pins across overlay edits, Retry, Resume and takeover.
 - **Invocation.** Each agent launch of a pin-bearing job loads exactly its step's selection: the
   step dispatch began (a parallel child its own), the originating MR text step's for MR rewrites and
@@ -225,7 +230,7 @@ On 2026-12-12, the user approved the Part 3 and Parts 4–5 splits and their rec
 - The schema-checked registry starts with installed skills and pstack from `https://github.com/cursor/plugins`, commit `c6a1d764ee9eb0308ee099e17c04e566c76128b9`, directory `harness/pstack/claude-code/skills`, with no global install.
 - Sources pin full commits and content digests, and bumps require a planned ticket and user approval of the exact old and new commits and their diff.
 - Tasks replace or clear ordered per-step lists of registered IDs, with read-only bundles pinned at claim.
-- An absent selection loads zero skills (coordinator default).
+- An absent selection loads zero skills when another step has a list, an empty one included; when no step has one, the job uses the lists chosen for each role in Settings (amended 2026-12-23, SF-515). One source for skills in place of the two is still to be decided.
 
 ### Principles and proof
 
@@ -310,6 +315,13 @@ On 2026-12-12, the user approved the Part 3 and Parts 4–5 splits and their rec
 >
 > - **One automatic attempt.** When a job stops for a technical failure, the factory tries once to go on before the job waits for the user (SF-506). The number of attempts is in the workflow file, 1 by default. There is none where the user has a choice to make, and none at an interrupted commit, hand-over or push.
 > - **A new session for every Fix.** Each Fix round starts a new Implementer session, in every workspace.
+
+> Amendment 2026-12-23: Pause and Resume in MR preparation (SF-520, coordinator default).
+>
+> - **Pause.** A job of the workflow engine can be paused in MR preparation, except while its commit is made or it is handed over. The step under way ends without a result. A test run is given up, and so is a wait for the test lane.
+> - **Resume.** The preparation goes on from the first step without a result. It takes no message. Checks, screenshots and an MR text that passed are not made again. A rewrite of the MR text that the guard asked for starts anew, with its count at zero.
+> - **A changed Task file.** The preparation goes on with the copy of the Task file that it began with. Resume reports the change.
+> - **What it is for.** `sf update` pauses such a job instead of waiting for it. It still waits for a commit, for a job of the classic engine in MR preparation and for a landing's own check.
 
 ## Consequences
 

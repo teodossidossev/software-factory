@@ -90,8 +90,9 @@ function standingOverride(detail: JobDetail): GateOverride | null {
   return null;
 }
 
-// The notice of a paused job whose Task file changed since the Implementer was last given it.
-const TASK_CHANGED = 'Task file changed since the job started: Resume hands the change to the Implementer and the reviewers.';
+// The notice of a paused job whose Task file changed since the Implementer was last given it; a paused
+// MR preparation keeps the copy it had.
+const TASK_CHANGED = (job: JobRow): string => `Task file changed since the job started: ${job.paused?.from === 'preparing_mr' ? 'MR preparation goes on with the previous copy' : 'Resume hands the change to the Implementer and the reviewers'}.`;
 
 // What moves a paused job on, after "Paused by you during iteration N".
 function pausedNext(job: JobRow): string {

@@ -8,11 +8,12 @@
 // classic and pinned runs), the refusals that write nothing (stale evidence, a spent budget), the stale
 // checks and the withheld approval that keep the change from delivery, and a runner killed at each write
 // of the handoff, picked up by two restarts of sf serve: the Fix (the user's, the round's own) sent as
-// it was saved or stopped at when it may have run, the evidence or the ledger changed meanwhile, two disputes in a row and two requests at one stop. The jobs run six at a time.
+// it was saved or stopped at when it may have run, the evidence or the ledger changed meanwhile, two disputes in a row and two requests at one stop; and a Fix that
+// ended at a published stop before its provider started, its settlement closed and the stop kept. The jobs run eight at a time.
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { appendFile, chmod, mkdir, mkdtemp, readdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
+import { appendFile, chmod, link, mkdir, mkdtemp, readdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, test } from 'node:test';
@@ -27,6 +28,7 @@ import { applyVerdict, type LedgerEntry } from '../src/ledger.js';
 import { saveRegistry } from '../src/registry.js';
 import { type ReviewItem, REVIEWER } from '../src/review.js';
 import { attemptId } from '../src/review-results.js';
+import { lockPath } from '../src/runner.js';
 import { findingFacts, stopFindings, type StopFindings } from '../src/stop-findings.js';
 import { MAX_TASK_BYTES } from '../src/task-file.js';
 import { ARBITER_RULES_VERSION } from '../src/workflow-arbiter.js';
@@ -265,7 +267,7 @@ async function otherDelta(w: World): Promise<void> {
   await changedMeta(w, (saved) => ({ delta: { from: 1, from_tree: saved.commit_tree, files: [] } }));
 }
 
-describe('a dispute settled on the workflow engine', { concurrency: 6 }, () => {
+describe('a dispute settled on the workflow engine', { concurrency: 8 }, () => {
   test('sf settle, all accepted: the first choice keeps the stop with the other due; the last goes on to Clean with no new review, unpinned, its usage carried; nothing is pushed while the user\'s Approve is withheld, and the approved commit is',TIMEOUT, async () => {
     const w = await disputed('accept', { reviews: [FOUND, REOPENED, CLEAN], origin: true });
     await within(w, async () => {
@@ -1073,7 +1075,7 @@ async function cutAt(name: string, how: (typeof CUTS)[number][0], writers: reado
 // The turns sent with the command of the user's Fix, and every turn's session, in order.
 const fixTurns = async (w: World): Promise<{ sent: Array<{ prompt: string; sessionId: string }>; sessions: string[] }> => {
   const runs = await fakeLog(w.env);
-  return { sent: runs.filter((run) => run.prompt.startsWith(`.software-factory/${T}.md Fix 2`)), sessions: runs.map((run) => run.sessionId) };
+  return { sent: runs.filter((run) => run.prompt.startsWith(`/implement .software-factory/${T}.md Fix 2`)), sessions: runs.map((run) => run.sessionId) };
 };
 // The time a pickup that has nothing to do is given.
 const quiet = (): Promise<void> => new Promise((done) => setTimeout(done, 1_500));
@@ -1116,7 +1118,7 @@ async function siblingsCarried(w: World, first: string, second: string): Promise
   assert.deepEqual([/\[R2, major\]/.test(fix), /\[R1,/.test(fix), await fixesOf(w), (await fixTurns(w)).sent.length], [true, false, [1, 2], 1], fix);
 }
 
-describe('a settlement\'s runner killed', { concurrency: 6 }, () => {
+describe('a settlement\'s runner killed, or its Fix ended before the provider\'s start', { concurrency: 8 }, () => {
   for (const [index, [how, writers]] of CUTS.entries()) {
     test(`${how}: right after ${writers.join(', then ')}: sf serve's restart carries it on once: one settlement, one handoff, no pin; another pickup adds nothing`, TIMEOUT, async () => {
       const w = await cutAt(`cut-${index}`, how, writers);
@@ -1281,6 +1283,213 @@ describe('a settlement\'s runner killed', { concurrency: 6 }, () => {
     });
   }
 
+  // The settlement's own change into working in the log, and the state rows after it.
+  const sinceWorking = async (w: World): Promise<{ own: Fields; states: Fields[] }> => {
+    const events = await eventsOf(w);
+    const [key] = Object.keys((await checkpointOf(w)).continuations!);
+    const at = events.findIndex((event) => event.continuation === key && event.effect === 'event:state/working/1');
+    assert.ok(at >= 0, 'the settlement\'s own change into working is in the log');
+    return { own: events[at]!, states: events.slice(at + 1).filter((event) => event.state !== undefined) };
+  };
+  // Two pickups of a job whose Fix ended at a published stop before its provider started: the stop as it
+  // was published, the settlement and the request it consumed closed, the choices kept, no Fix sent, no
+  // pin; the second pickup changes nothing.
+  async function closedAt(w: World, stopped: Job): Promise<void> {
+    let saved: string[] = [];
+    for (const pickup of ['first', 'second']) {
+      await restarted(w, async () => undefined);
+      for (const deadline = Date.now() + 20_000; Object.values((await checkpointOf(w)).continuations!).some((record) => record.continued_at === null);) {
+        assert.ok(Date.now() < deadline, `the settlement is closed by the ${pickup} pickup`);
+        await new Promise((done) => setTimeout(done, 100));
+      }
+      await quiet();
+      const checkpoint = await onWorkflow(w);
+      const job = await jobOf(w);
+      assert.deepEqual([job.state, job.error, job.iteration], ['needs_human', stopped.error, stopped.iteration], pickup);
+      assert.deepEqual(Object.values(checkpoint.decision_requests ?? {}).filter((entry) => entry.consumed !== null).map((entry) => entry.continued), Object.keys(checkpoint.continuations!)[0]!.startsWith('decision:') ? [true] : [], pickup);
+      assert.deepEqual([await statuses(w), (await fakeLog(w.env)).length], [['R1:user_fix', 'R2:user_fix'], 2], pickup);
+      if (pickup === 'second') {
+        assert.deepEqual((await recorded(w)).toSpliced(1, 1), saved.toSpliced(1, 1), 'another pickup changes nothing');
+      }
+      saved = await recorded(w);
+    }
+  }
+  for (const how of ['fix', 'decision'] as const) {
+    test(`${how}: a Fix that failed before the provider's start in a runner that lives on: its stop published and kept, the settlement closed after a pickup; Go on is then accepted and reaches the provider`, TIMEOUT, async () => {
+      // The mark is there already: PRELAUNCH fails the turn and kills nothing.
+      const mark = join(await mkdtemp(join(tmpdir(), 'sf-ended-')), 'fired');
+      await writeFile(mark, '');
+      const w = await disputed(`ended-${how}`, {
+        turns: [...DISPUTE, FIXED, PREPARED], reviews: [FOUND, REOPENED, CLEAN], extra: { ...PRELAUNCH, SF_TEST_FAULT_MARK: mark }, ...(how === 'decision' ? { overlay: BOUND, code: 'decision_requested' } : {}),
+      });
+      await within(w, async () => {
+        if (how === 'decision') {
+          await resolve(w, await requestOf(w), choices('must_fix', 'must_fix'));
+        } else {
+          await settled(w, 'R1', 'fix');
+          await settled(w, 'R2', 'fix');
+        }
+        const stopped = await reached(w.jobs, atStop('session_failed'));
+        assert.equal(stopped.error!.message, 'The provider could not be prepared.');
+        await closedAt(w, stopped);
+        const said = await runCli(w.env, ['say', 'app', T, 'Go on.']);
+        assert.equal(said.code, 0, said.stdout + said.stderr);
+        await reached(w.jobs, isReady);
+        assert.match((await fakeLog(w.env))[2]!.prompt, /Go on\./);
+      });
+    });
+  }
+
+  // Every agent scratch's .claude.json of the job given a second link, so the next guarded launch that
+  // prepares that scratch is refused before its provider starts (src/agent-scratch.ts: scratch_unsafe).
+  async function unsafeScratch(w: World): Promise<number> {
+    const root = scratchRoot(w.jobs.dir('app', T));
+    let linked = 0;
+    for (const key of await readdir(root)) {
+      const global = join(root, key, 'config', '.claude.json');
+      if (existsSync(global)) {
+        await link(global, join(w.env.home, `${key}.claude.json`));
+        linked += 1;
+      }
+    }
+    return linked;
+  }
+  const INFRA = '    infra: { category_handler: infrastructure_error, mode: human, rule_version: v1, actions: { retry: retry, stop: stop } }';
+  for (const [name, overlay, code] of [['native', BOUND, 'sandbox_unavailable'], ['bound', OVERLAY('bindings:', '  decisions:', DISPUTES('human'), INFRA), 'decision_requested']] as const) {
+    test(`a decision's Fix the sandbox refuses to start, its stop published as ${code}: the settlement and its consumed request closed after a pickup, the stop${name === 'bound' ? ' and the request it opened' : ''} kept`, TIMEOUT, async () => {
+      const w = await disputed(`refused-${name}`, { overlay, code: 'decision_requested', turns: [...DISPUTE, FIXED, PREPARED], reviews: [FOUND, REOPENED, CLEAN] });
+      await within(w, async () => {
+        const request = await requestOf(w);
+        assert.ok((await unsafeScratch(w)) > 0, 'a guarded launch made the job\'s agent scratch');
+        await resolve(w, request, choices('must_fix', 'must_fix'));
+        const stopped = await reached(w.jobs, (job) => job.state === 'needs_human' && /^The workflow agent sandbox could not start/.test(job.error?.message ?? ''));
+        assert.equal(stopped.error!.code, code);
+        // The stop's own row follows its write of job.json.
+        for (const deadline = Date.now() + 20_000; (await sinceWorking(w)).states.length === 0;) {
+          assert.ok(Date.now() < deadline, 'the stop is in the log');
+          await new Promise((done) => setTimeout(done, 50));
+        }
+        const { own, states } = await sinceWorking(w);
+        assert.deepEqual(states.map(({ iteration, state }) => [iteration, state]), [[own.iteration, { from: 'working', to: 'needs_human', error: stopped.error }]]);
+        await closedAt(w, stopped);
+        const open = Object.entries((await checkpointOf(w)).decision_requests!).filter(([, entry]) => entry.consumed === null);
+        assert.deepEqual(open.map(([id, entry]) => [id === request, entry.request.category, entry.request.offers.map((offer) => offer.action)]), name === 'bound' ? [[false, 'infrastructure_error', ['retry', 'stop']]] : []);
+      });
+    });
+  }
+
+  test('a Fix\'s stop published and its runner killed before the settlement was closed: a log whose last state row is another change, whose stop has another code or iteration than it should, whose rows name no iteration, or with a line cut off since closes nothing; the log as it was does', TIMEOUT, async () => {
+    // The mark made before the Fix: PRELAUNCH only fails the turn, and the kill comes after the stop's own row.
+    let kept = '';
+    let others: Array<[string, string]> = [];
+    const w = await cutAt('ended-log', 'decision', ['state:working>needs_human'], {
+      options: { extra: PRELAUNCH, meanwhile: (env) => writeFile(env.extra!.SF_TEST_FAULT_MARK!, '') },
+      between: async (cut) => {
+        kept = await readFile(cut.jobs.eventsPath('app', T), 'utf8');
+        const lines = kept.trimEnd().split('\n');
+        const at = lines.findLastIndex((line) => (JSON.parse(line) as Fields).state !== undefined);
+        const row = JSON.parse(lines[at]!) as { iteration: number; state: Fields };
+        assert.deepEqual([row.state.from, row.state.to], ['working', 'needs_human']);
+        const instead = (other: Fields): string => `${lines.with(at, JSON.stringify({ ...row, ...other })).join('\n')}\n`;
+        // The settlement's own row into working and the stop's, both with that iteration (undefined: without one).
+        const working = lines.findLastIndex((line) => (JSON.parse(line) as Fields).effect === 'event:state/working/1');
+        assert.ok(working >= 0 && working < at);
+        const both = (iteration?: null): string => `${lines.map((line, index) => (index === at || index === working ? JSON.stringify({ ...JSON.parse(line) as Fields, iteration }) : line)).join('\n')}\n`;
+        others = [
+          ['another change last', `${kept}${JSON.stringify({ ts: new Date().toISOString(), iteration: row.iteration, state: { from: 'needs_human', to: 'awaiting_review' } })}\n`],
+          ['another code', instead({ state: { ...row.state, error: { code: 'turn_failed', message: 'x' } } })],
+          ['another iteration', instead({ iteration: row.iteration + 1 })],
+          ['no iteration in either row', both()],
+          ['a null iteration in both rows', both(null)],
+          ['a line cut off', `${lines.toSpliced(at, 0, '{"ts":"2026-12-14T10:00:00.000Z","iteration":2,"sta').join('\n')}\n`],
+        ];
+        await writeFile(cut.jobs.eventsPath('app', T), others[0]![1]);
+      },
+    });
+    await within(w, async () => {
+      const stopped = await jobOf(w);
+      assert.equal(stopped.error?.code, 'session_failed');
+      const log = w.jobs.eventsPath('app', T);
+      for (const [what, text] of others) {
+        // A killed runner's stale lock: gone once the runner the pickup starts took it over and ended.
+        await restarted(w, async () => {
+          await writeFile(log, text);
+          await writeFile(lockPath(w.jobs.dir('app', T)), '999999 1\n');
+        });
+        for (const deadline = Date.now() + 20_000; existsSync(lockPath(w.jobs.dir('app', T)));) {
+          assert.ok(Date.now() < deadline, `${what}: the pickup's runner ran and ended`);
+          await new Promise((done) => setTimeout(done, 50));
+        }
+        const checkpoint = await checkpointOf(w);
+        assert.deepEqual([Object.values(checkpoint.continuations!).map((record) => record.continued_at), Object.values(checkpoint.decision_requests!).map((entry) => entry.continued), (await jobOf(w)).error, (await fakeLog(w.env)).length], [[null], [false], stopped.error, 2], what);
+      }
+      await restarted(w, () => writeFile(log, kept));
+      await closedAt(w, stopped);
+    });
+  });
+
+  // The runner killed once, right after the drop the settled round makes is written to review.json, before the round is captured again.
+  const DROPPED = preloaded(`
+    import { appendFileSync, existsSync } from 'node:fs';
+    import { JobStore } from ${built('../src/jobs.js')};
+    const mark = process.env.SF_TEST_FAULT_MARK;
+    const { writeReview } = JobStore.prototype;
+    JobStore.prototype.writeReview = async function (...args) {
+      await writeReview.apply(this, args);
+      if (args[3]?.dropped?.length > 0 && !existsSync(mark)) {
+        appendFileSync(mark, process.pid + '\\n');
+        process.kill(process.pid, 'SIGKILL');
+      }
+    };
+  `);
+  const captures = async (w: World): Promise<string[]> => (await readdir(w.jobs.iterationDir('app', T, 2))).filter((name) => name.startsWith('review-round-'));
+  const byteAt = (text: string, at: number): string => `${text.slice(0, at)}S${text.slice(at + 1)}`;
+  for (const [index, [what, file, change]] of ([
+    ['whole', '', (text) => text],
+    ['a byte of the dropped finding in review.json changed', 'review.json', (text) => (text.lastIndexOf('still greets') === text.indexOf('still greets') ? text : byteAt(text, text.lastIndexOf('still greets')))],
+    ['null beside the dropped finding in review.json', 'review.json', (text) => {
+      const record = JSON.parse(text) as { dropped: unknown[] };
+      return `${JSON.stringify({ ...record, dropped: [...record.dropped, null] }, null, 2)}\n`;
+    }],
+    ['a byte of gate.json changed', 'gate.json', (text) => byteAt(text, text.indexOf('still greets'))],
+  ] as Array<[string, string, (text: string) => string]>).entries()) {
+    test(`a reworded finding of both reviewers, only the gate naming the accepted entry, cut right after its drop was written, the records ${what}: ${file === '' ? 'on to Clean once, with no new review and no Fix' : 'workflow_recovery_invalid naming the record, never Clean'}`, TIMEOUT, async () => {
+      const again = item('README.md', { problem: 'README.md still greets anyone.' });
+      let before: { attempt: string; rounds: string[] } | undefined;
+      const w = await cutAt(`dropped-${index}`, 'accept', ['dropped'], {
+        options: {
+          extra: DROPPED, turns: [DISPUTE[0], { write: { 'a.txt': 'a\n' }, text: '| R1 | contested | The reader is checked at README.md:1 |' }, PREPARED],
+          reviews: [verdict([item('README.md')]), verdict([again])], codex: [CLEAN, verdict([{ ...again, reopens: 'R1' }])],
+        },
+        answer: async (each) => {
+          before = { attempt: (await checkpointOf(each)).position.attempt!, rounds: await captures(each) };
+          await settle(each, 'R1', 'accept');
+        },
+        between: async (cut) => {
+          assert.deepEqual(await captures(cut), before!.rounds, 'cut before a new capture');
+          if (file !== '') {
+            const path = join(cut.jobs.iterationDir('app', T, 2), file);
+            const text = await readFile(path, 'utf8');
+            assert.ok(text.includes('still greets') && change(text) !== text);
+            await writeFile(path, change(text));
+          }
+        },
+      });
+      await within(w, async () => {
+        const job = await reached(w.jobs, file === '' ? isReady : atStop('workflow_recovery_invalid'));
+        if (file === '') {
+          assert.equal(entered(await onWorkflow(w), before!.attempt)[0], 'clean');
+          const saved = await jsonOf<{ items: ReviewItem[]; dropped: ReviewItem[] }>(w, 'iterations/002/review.json');
+          assert.deepEqual([saved.items.map(({ problem, reopens }) => [problem, reopens ?? '']), saved.dropped], [[[again.problem, '']], saved.items]);
+        } else {
+          assert.match(job.error!.message, new RegExp(`The settled review round \\(step review_round\\) changed before its outcome was applied: the \\w+ verdict \\(${file.replace('.', '\\.')}\\)`));
+          assert.notEqual((await checkpointOf(w)).results.clean?.status, 'pass');
+        }
+        assert.deepEqual([await statuses(w), await fixesOf(w), (await reviewLog(w.env)).length, (await codexLog(w.env)).length], [['R1:accepted_risk'], [1], 2, 2]);
+      });
+    });
+  }
+
   // The ledger lost or changed once the round was published, before its outcome was applied. before: the
   // ledger the last settlement was decided on.
   const LEFT_OPEN: Options = {
@@ -1427,11 +1636,13 @@ describe('a settlement\'s runner killed', { concurrency: 6 }, () => {
     const review = join(w.jobs.iterationDir('app', T, 2), 'review.json');
     await writeFile(review, `${JSON.stringify({ ...JSON.parse(await readFile(review, 'utf8')) as Fields, verdict: 'clean', items: [] }, null, 2)}\n`);
   };
+  const NULLED = (w: World): Promise<void> => writeFile(join(w.jobs.iterationDir('app', T, 2), 'review.json'), 'null\n');
   for (const [index, [how, writers, what, change, options]] of ([
     ['accept', ['intent:settle'], 'the worktree and meta.json with it', BOTH], ['accept', ['final'], 'the worktree and meta.json with it', BOTH],
     ['accept', ['intent:settle'], 'the rule checks\' finding in meta.json', withoutRules, RULED], ['accept', ['intent:settle'], 'the judged files in meta.json', withoutFile, RULED],
     ['accept', ['intent:settle'], 'the worktree', TREE], ['accept', ['apply:settle'], 'review.json', RECORD], ['accept', ['intent:settle', 'write:awaiting_review'], 'the worktree', TREE],
     ['accept', ['final'], 'review.json', RECORD], ['decision', ['intent:decision'], 'review.json', RECORD], ['decision', ['final'], 'the worktree', TREE],
+    ['accept', ['intent:settle'], 'review.json, now null,', NULLED],
   ] as Array<['accept' | 'decision', string[], string, (w: World) => Promise<void>, Options?]>).entries()) {
     test(`${how}, all accepted, ${what} changed after ${writers.at(-1)}: the pickup stops with workflow_recovery_invalid naming the round, the choices kept, never Clean; another pickup adds nothing`, TIMEOUT, async () => {
       let before = '';

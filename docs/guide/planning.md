@@ -336,6 +336,38 @@ the saved one, and on a Task without a saved Jira source. With unsaved edits on 
 keeps your text, shows the refreshed file in Preview and turns Save off: copy your edits, then
 Reload.
 
+### Settings all workspaces share
+
+To set the plan check, the plan revision, the approval, the plan source, a step's model or a limit
+once for all workspaces, create `workflows/_shared.yaml` in the settings folder
+(`~/.config/software-factory`) with any editor. It extends a template and takes the fields of a
+workspace's own file, except `limits.calibrated_budget` and a step's `preview`, which each workspace
+sets itself:
+
+```yaml
+schema_version: 1
+extends: classic
+planning:
+  task_check:
+    executor: both
+steps:
+  implement:
+    model: claude-opus-5-5
+```
+
+- A workspace **without a file of its own** inherits the shared file as it is.
+- To **change a field** for one workspace, give it `workflows/<workspace>.yaml` with
+  `extends: shared` and only the fields that differ. **Edit** on the Workflow page starts such a file
+  for you.
+- To **leave the shared file**, write `extends: classic` in the workspace's file: nothing of the
+  shared file then reaches that workspace.
+
+A change takes effect without a restart: the planning settings the next time they are read, the
+steps and the limits with the next job started on the workflow engine. A running job keeps the ones
+it started with. The Workflow page names the file each value comes from, except for the limits, and
+`sf workflow validate <workspace>` checks the result. A mistake in the shared file stops every
+workspace that uses it, so validate one after each change.
+
 ## 4. Writing the Task file by hand
 
 The Task file is a plain Markdown file; write it with any editor, in the checkout:

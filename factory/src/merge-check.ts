@@ -7,16 +7,16 @@
 // session for that worktree). A run whose merge has the tree of an earlier pass of the job with the
 // same command (its tests-<N>.json, up to the job's iteration) passes without the sandbox, the lane
 // or the command; the fetch after it stays. With SF_TEST_LANE on, the first run to get to the test
-// command takes the machine-wide test lane (src/test-lane.ts) as a merge check, ahead of waiting test steps, and
-// the check holds it until it ends; the wait does not count toward the run's time limit. A
-// conflict, a run that fails, times out or cannot run, or a sandbox that cannot be built refuses
-// the merge (mr_check_failed); a base or a branch that moved on origin
-// during a passing run is checked once more, and a second move refuses. The worktree is removed
-// however a run ends; one that cannot be removed, or whose removal cannot be verified, refuses the
-// merge, and so does a leftover of an earlier check that cannot be. Git runs through runGit
-// (no hooks, no fsmonitor), the merge commit unsigned, under a fixed identity and without automatic
-// maintenance, so no program of the repository's or of the user's Git config runs and no Git process
-// outlives the check.
+// command takes the machine-wide test lane (src/test-lane.ts) as a merge check, ahead of waiting test
+// steps, and holds it until the check ends, and the lane's mark until the merge has ended, so the landing
+// comes before the next test step; the wait does not count toward the run's time limit. A conflict, a run
+// that fails, times out or cannot run, or a sandbox that cannot be built refuses the merge
+// (mr_check_failed); a base or a branch that moved on origin during a passing run is checked once more,
+// and a second move refuses. The worktree is removed however a run ends; one that cannot be removed, or
+// whose removal cannot be verified, refuses the merge, and so does a leftover of an earlier check that
+// cannot be. Git runs through runGit (no hooks, no fsmonitor), the merge commit unsigned, under a fixed
+// identity and without automatic maintenance, so no program of the repository's or of the user's Git
+// config runs and no Git process outlives the check.
 //
 // MergeChecks wraps the merge of the job's merge request: the check runs outside the operation lock
 // (it takes minutes), registered as the job's running review, so stop(), sf reset and abort cancel it
@@ -35,8 +35,9 @@ import { type EventRecord, type Job, type JobMr, now } from './jobs.js';
 import { gitFailure } from './mr.js';
 import { pathDenials } from './sandbox-denials.js';
 import { durationText, failureText, inlineCommand, lastLines, type ReusedRun, reusableRun, runTestCommand, type TestsRecord } from './test-command.js';
-import { type TestLane, takeTestLane } from './test-lane.js';
+import { holdMergeCheckMark, type TestLane, takeTestLane } from './test-lane.js';
 import { TESTS_RUNNER } from './execution/events.js';
+import { GIT_LOCK_WAIT_MS, worktreeLocks } from './execution/landing-turn.js';
 import { MergeCheckShadow } from './execution/test-result-hooks.js';
 import type { JobStorePort, LivePort, LockPort, SettingsPort, StopPort } from './execution/ports.js';
 import type { RunningReview } from './execution/shared.js';
@@ -87,7 +88,7 @@ const MERGE_ARGS: readonly string[] = ['-c', 'gc.auto=0', '-c', 'maintenance.aut
 // What the helpers of a temporary worktree use (the merge check's, and the test step's run on the
 // merge, src/execution/test-step.ts): the check's options they read, and prefix, the start of the
 // folder's name (MERGE_CHECK_PREFIX for the merge check), followed by the ticket, "-" and RANDOM_HEX.
-export type CheckWorktreeOptions = Pick<MergeCheckOptions, 'checkout' | 'worktreeRoot' | 'workspace' | 'ticket' | 'signal' | 'gitLocked' | 'gitTimeoutMs'> & { prefix: string };
+export type CheckWorktreeOptions = Pick<MergeCheckOptions, 'checkout' | 'worktreeRoot' | 'workspace' | 'ticket' | 'signal' | 'gitLocked' | 'cleanupLocked' | 'gitTimeoutMs'> & { prefix: string };
 
 // The folder of a new temporary worktree: <worktreeRoot>/<workspace>/<prefix><ticket>-<RANDOM_HEX>.
 export function checkWorktreePath(options: CheckWorktreeOptions): string {
@@ -148,6 +149,8 @@ export interface MergeCheckOptions {
   hidden: (worktree: string) => Promise<readonly string[]>;
   // The workspace's Git lock, around each Git call on the checkout.
   gitLocked: <T>(work: () => Promise<T>) => Promise<T>;
+  // The same around the removal of a worktree, which a cancelled check still does (default: gitLocked).
+  cleanupLocked?: <T>(work: () => Promise<T>) => Promise<T>;
   // The clock of the durations, in ms (default: Date.now).
   now?: () => number;
   // The bound of each fetch and of the merge (default: GIT_TIMEOUT_MS).
@@ -296,10 +299,10 @@ function runEnding(record: TestsRecord): Pick<MergeCheckRun, 'outcome' | 'failur
 // Whether something is at path; anything but "not there" (ENOENT) counts as there.
 const present = (path: string): Promise<boolean> => lstat(path).then(() => true, (error: NodeJS.ErrnoException) => error.code !== 'ENOENT');
 
-// A clean-up Git call on the checkout, under the workspace's Git lock: its failure, or undefined.
-async function cleanupGit(options: CheckWorktreeOptions, args: string[]): Promise<{ failure?: string; stdout: string }> {
+// A clean-up Git call on the checkout, under the workspace's Git lock as locked takes it: its failure, or undefined.
+async function cleanupGit(options: CheckWorktreeOptions, args: string[], locked = options.cleanupLocked ?? options.gitLocked): Promise<{ failure?: string; stdout: string }> {
   try {
-    const result = await options.gitLocked(() => runGit(options.checkout, args, 4 * 1024 * 1024, CLEANUP_TIMEOUT_MS, {}, undefined, CLEANUP_SIGNAL));
+    const result = await locked(() => runGit(options.checkout, args, 4 * 1024 * 1024, CLEANUP_TIMEOUT_MS, {}, undefined, CLEANUP_SIGNAL));
     if (result.code !== 0 || result.truncated) {
       return { failure: result.code === null ? `git ${args[0]} ${args[1]} did not finish within ${durationText(CLEANUP_TIMEOUT_MS)}` : gitFailure(args, result), stdout: '' };
     }
@@ -310,8 +313,8 @@ async function cleanupGit(options: CheckWorktreeOptions, args: string[]): Promis
 }
 
 // The worktrees the checkout has registered, by path; the failure when Git cannot list them.
-async function listedWorktrees(options: CheckWorktreeOptions): Promise<{ failure?: string; paths: string[] }> {
-  const listed = await cleanupGit(options, ['worktree', 'list', '--porcelain', '-z']);
+async function listedWorktrees(options: CheckWorktreeOptions, locked?: MergeCheckOptions['gitLocked']): Promise<{ failure?: string; paths: string[] }> {
+  const listed = await cleanupGit(options, ['worktree', 'list', '--porcelain', '-z'], locked);
   if (listed.failure !== undefined) {
     return { failure: `the checkout's worktrees could not be listed: ${listed.failure}`, paths: [] };
   }
@@ -369,7 +372,7 @@ export async function removeLeftovers(options: CheckWorktreeOptions): Promise<st
     }
     names = [];
   }
-  const listed = await listedWorktrees(options);
+  const listed = await listedWorktrees(options, options.gitLocked);
   if (listed.failure !== undefined) {
     return listed.failure;
   }
@@ -417,7 +420,11 @@ async function checkOnce(options: MergeCheckOptions & CheckWorktreeOptions, tips
   try {
     ending = await runIn(options, tips, path, hold, output);
   } finally {
-    const left = await removeCheckWorktree(options, path);
+    // The command has ended: a cancelled check's lane goes at once, however long the removal waits for the Git lock.
+    const letGo = (): void => void (options.signal.aborted && hold.held?.release());
+    options.signal.addEventListener('abort', letGo, { once: true });
+    letGo();
+    const left = await removeCheckWorktree(options, path).finally(() => options.signal.removeEventListener('abort', letGo));
     if (left !== undefined) {
       ending ??= { outcome: 'failed', ending: 'removal_failed', failure: left };
       if (ending.outcome === 'passed') {
@@ -544,7 +551,7 @@ export async function checkMerge(options: MergeCheckOptions): Promise<MergeCheck
   const own = { ...options, prefix: MERGE_CHECK_PREFIX };
   try {
     const leftover = await removeLeftovers(own);
-    if (leftover !== undefined) {
+    if (leftover !== undefined && !options.signal.aborted) {
       return done('failed', new FactoryError(MERGE_CHECK_FAILED, `An earlier merge check of ${options.ticket} left a worktree that could not be removed (${leftover}); nothing was merged.`));
     }
     let tips = await fetchTips(options);
@@ -686,13 +693,18 @@ export class MergeChecks {
     if (!started.checked) {
       return started.merged;
     }
-    const { job, workspace, command, prepared, running } = started;
+    const { job, workspace, command, prepared, running, running: { controller: { signal } } } = started;
     const { config } = settings;
     const lane: MergeCheckLane | undefined = config.testLane === true ? {
       stateDir: config.stateDir, holder: `${workspaceName}/${ticket} merge check`,
       onWait: (holder) => this.#note(job, { type: 'merge_check_waiting', holder }),
       onSkip: (reason) => this.#note(job, { type: 'merge_check_lane_skipped', reason }),
     } : undefined;
+    // The lane's mark, held until the merge has ended or was refused: no test step takes the lane between the
+    // check and the merge. A cancelled check merges nothing: its mark goes at once, whatever its end waits for.
+    const mark = lane && await holdMergeCheckMark({ stateDir: lane.stateDir, signal }).catch((error: unknown) => (
+      console.error(`merge check of ${key}: the test lane's mark could not be taken; the check goes on without it: ${messageOf(error)}`), undefined));
+    signal.addEventListener('abort', () => void mark?.release(), { once: true });
     const shadow = new MergeCheckShadow();
     // The output of the check's last run, for the observer: each run starts a new tail.
     let tail = new LineTail(OBSERVED_TAIL_LINES);
@@ -715,7 +727,9 @@ export class MergeChecks {
     try {
       const check = await checkMerge({
         checkout: workspace.workCheckout, worktreeRoot: config.worktreeRoot, workspace: workspaceName, ticket, base: job.base, branch: pushedBranch(job), command,
-        timeoutMs: config.testTimeoutMs ?? DEFAULT_TEST_TIMEOUT_MS, signal: running.controller.signal, gitLocked: (work) => locks.gitLocked(workspaceName, work),
+        timeoutMs: config.testTimeoutMs ?? DEFAULT_TEST_TIMEOUT_MS, signal,
+        // A cancellation ends the check's waits for the Git lock; with the lane on they have a limit too.
+        ...worktreeLocks(locks, workspaceName, signal, lane && GIT_LOCK_WAIT_MS),
         hidden: async (worktree) => (await pathDenials({
           session: 'job', workspace: workspaceName, checkout: workspace.workCheckout, worktree, stateDir: config.stateDir, worktreeRoot: config.worktreeRoot,
         })).sandbox.denyRead,
@@ -734,7 +748,7 @@ export class MergeChecks {
         sessions.reviews.delete(key);
       }
       // A cancellation comes first, whatever else the check met.
-      const aborted = !ours || running.controller.signal.aborted;
+      const aborted = !ours || signal.aborted;
       if ('error' in outcome) {
         await observe({ outcome: aborted ? 'aborted' : 'failed', diagnostic: aborted ? undefined : messageOf(outcome.error), outputTail: tail.lines() });
         throw aborted ? cancelled() : outcome.error;
@@ -762,7 +776,7 @@ export class MergeChecks {
       }
       checkMergeable(current, undefined);
       return merge(current, prepared, outcome.check.runs.at(-1)!.head_commit);
-    });
+    }).finally(() => mark?.release());
   }
 
   // A note of a running check about the test lane (it waits, or runs without it), written as its

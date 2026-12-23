@@ -274,6 +274,26 @@ export async function readImplementerResult(jobDir: string, ref: ResultRef, opti
   }
 }
 
+// The record of an attempt, by its ID: the file named after it in the job's directory, a regular file
+// that parses as that attempt's record; undefined for anything else (missing, linked or malformed).
+export async function readAttemptResult(jobDir: string, attempt: string): Promise<ImplementerResult | undefined> {
+  if (!ATTEMPT_ID.test(attempt)) {
+    return undefined;
+  }
+  try {
+    await ownJobDir(jobDir);
+    const bytes = await readOwnBytes(join(jobDir, `implementer.result-${attempt}.json`));
+    const parsed = bytes === undefined ? undefined : parseImplementerResult(JSON.parse(bytes.toString('utf8')));
+    return parsed?.attempt === attempt ? parsed : undefined;
+  } catch { // unreadable, linked, not a regular file or not JSON: no record
+    return undefined;
+  }
+}
+
+// Whether a turn's logged message is the provider's on its prompt: any but Claude Code's report that
+// it could not start.
+export const providerMessage = (message: unknown): boolean => message !== undefined && (message as { startup_failure_reason?: unknown } | null)?.startup_failure_reason === undefined;
+
 // The evaluator's policy at a provider reset, from queue.json's on_limit: wait is manual, both
 // resume rules auto.
 export const evaluatorPolicy = (rule: OnLimitRule): ProviderLimit['policy'] => (rule === 'wait' ? 'manual' : 'auto');
@@ -357,15 +377,7 @@ export async function recoverInterrupted(jobDir: string, site: { workspace: stri
     if (receipt === null || receipt.created_at !== createdAt) {
       return receipt === null ? (log(resultGapLine(site, 'implementer')), 'gap') : 'none';
     }
-    const path = `implementer.result-${receipt.attempt}.json`;
-    const existing = await readOwnBytes(join(jobDir, path)).catch(() => undefined);
-    const valid = existing !== undefined && (() => {
-      try {
-        return parseImplementerResult(JSON.parse(existing.toString('utf8')))?.attempt === receipt.attempt;
-      } catch { // not JSON: not a valid record
-        return false;
-      }
-    })();
+    const valid = (await readAttemptResult(jobDir, receipt.attempt)) !== undefined;
     if (!valid) {
       await recordImplementerResult(jobDir, interruptedResult(receipt));
     }

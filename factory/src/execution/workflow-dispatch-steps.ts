@@ -259,7 +259,7 @@ export class WorkflowSteps {
     }
     const last = checkpoint.decisions.last;
     if (last !== null && endsHere(workflow, last.decision.source.stepId, boundary) && attempt !== null && checkpoint.attempts[attempt]?.disposition === 'active'
-      && !endsHere(workflow, checkpoint.position.stepId, boundary) && !['last_review', 'design_review'].includes(handlerOf(workflow, checkpoint.position.stepId) ?? '')) { // a review waited for goes on below (#ran)
+      && !endsHere(workflow, checkpoint.position.stepId, boundary) && !['last_review', 'design_review', 'evidence'].includes(handlerOf(workflow, checkpoint.position.stepId) ?? '')) { // a review waited for, or an evidence check cut off, goes on below (#ran)
       // This boundary's decision was applied (the cursor moved on to the step it began) but the
       // classic continuation was cut off (the runner ended): the classic step that came again follows
       // it once more, never deciding twice.

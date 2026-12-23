@@ -38,6 +38,7 @@ import { isStockTransition, OWNERSHIP_FACTS, place, STOCK_EDGES } from '../workf
 import { isGroup } from '../workflow-schema.js';
 import type { VerifiedSnapshot } from '../workflow-snapshot.js';
 import type { EffectiveWorkflow } from '../workflow.js';
+import { messageEntry, retireSource, settleAnsweredSay, withdrawStaged } from './workflow-command.js';
 import { type Check, comparisonStop, FLOOR_UNMET, floorRetry, floorRetryAsked } from './workflow-command-adapters.js';
 import { handedSays, heldSay, owedSays, requeueSay, retireSay, type RunnerRequest, sayDelivered, sayScope } from '../runner.js';
 import { atOriginalStop, repairEffects, settleDecisionJournals, settleJournal } from './continuation-effects.js';
@@ -537,7 +538,9 @@ export async function attemptProved(jobDir: string, checkpoint: WorkflowCheckpoi
 // it with its decision in one write; the classic handler is its adapter, Core.continueOnFirstChange):
 // at the handler's first change its decision is applied (charging nothing: a command edge), the
 // destination's attempt begun at the cursor (a parallel group with its frozen plan) and recorded
-// as its destination_attempt; inert once recorded. Only in the runner, as the lock's owner.
+// as its destination_attempt; inert once recorded. A message's entry (workflow-command.ts), while it is
+// the staged decision, proves its request and its source again and closes what its stop left running
+// first (retireSource). Only in the runner, as the lock's owner.
 export async function applyContinuation(ports: WorkflowPorts, job: Job, key: string): Promise<void> {
   const { snapshot, store, checkpoint } = await validateRecovery(ports, job);
   const record = checkpoint?.continuations?.[key];
@@ -545,7 +548,9 @@ export async function applyContinuation(ports: WorkflowPorts, job: Job, key: str
     return;
   }
   const workflow = snapshot.payload.workflow;
-  let current = checkpoint.decisions.applied.includes(key) ? checkpoint : await store.applyDecision(key);
+  const applied = checkpoint.decisions.applied.includes(key);
+  await (checkpoint.decisions.pending?.id === key && messageEntry(record) ? retireSource(ports, job, store, workflow, record) : undefined);
+  let current = applied ? checkpoint : await store.applyDecision(key);
   const decision = record.decision;
   if (decision.kind === 'needs_human' || decision.kind === 'wait' || decision.to === null || current.position.stepId !== decision.to) {
     return;
@@ -561,7 +566,7 @@ export async function applyContinuation(ports: WorkflowPorts, job: Job, key: str
 }
 
 // A continuation once its classic handler ended (ok: it returned): dropped with its staged decision
-// and Accept when no change happened (the handler refused, or changed nothing); left open when the
+// and Accept when no change happened (the handler refused, or changed nothing: withdrawStaged); left open when the
 // handler failed after its first change (pickUpContinuations replays it, making only the effects
 // still missing); carried out (continued_at) when the handler returned, a Say's only once its message
 // reached the Implementer (sayDelivered; until then the pickup leaves it to this process). Only in the runner, as the lock's owner.
@@ -574,7 +579,7 @@ export async function settleContinuation(ports: WorkflowPorts, job: Job, key: st
   }
   const dir = ports.store.jobs.dir(job.workspace, job.ticket);
   if (!checkpoint.decisions.applied.includes(key)) {
-    await store.dropContinuation(key);
+    await withdrawStaged(store, dir, key, record.input);
   } else if (!ok) {
     // Failed after its first change: effects of it may be missing, so it stays open for the pickup's
     // replay; a Say's held request is owed, kept held (runner.ts's owedSays).
@@ -613,7 +618,8 @@ const openKeys = (checkpoint: WorkflowCheckpointV1): string[] => Object.entries(
 // of their stop (refusePendingDecision) hold until the runner reconciles them (pickUpContinuations,
 // reconcileAtGate), a Say's only until its delivery is proved (sayDelivered; records: its record
 // too, what a pickup still carries out). None for a classic run or a job without a checkpoint; a run pinned since keeps its journaled ones,
-// and records counts each consumed decision's journal not finalized too (an aborted job's among them): sf serve's pickup starts its runner.
+// and records counts each consumed decision's journal not finalized too (an aborted job's among them), and a message's entry cut off
+// between its staging and its first change (its job still at its stop): sf serve's pickup starts its runner.
 export async function unreconciled(ports: WorkflowPorts, job: Job, records = false): Promise<string[]> {
   if ((ports.settings.engine ?? jobEngine)(job) !== 'workflow' || !existsSync(join(ports.store.jobs.dir(job.workspace, job.ticket), CHECKPOINT_FILE))) {
     return [];
@@ -621,7 +627,9 @@ export async function unreconciled(ports: WorkflowPorts, job: Job, records = fal
   const { checkpoint, snapshot } = await validateRecovery(ports, job);
   const pinned = job.workflow_superseded !== undefined || checkpoint?.superseded !== undefined;
   const decisions = Object.entries(checkpoint?.continuations ?? {}).filter(([key, record]) => records && key.startsWith('decision:') && record.intent !== undefined && record.continued_at === null).map(([key]) => key);
-  const keys = [...(checkpoint === undefined || TERMINAL_STATES.includes(job.state) ? [] : openKeys(checkpoint)).filter((key) => !pinned || checkpoint!.continuations![key]!.intent !== undefined), ...decisions];
+  const entries = Object.entries(checkpoint?.continuations ?? {}).filter(([key, record]) => records && !pinned && messageEntry(record) && record.intent !== undefined && record.continued_at === null
+    && checkpoint!.decisions.pending?.id === key && atOriginalStop(job, checkpoint!, record, key)).map(([key]) => key);
+  const keys = [...(checkpoint === undefined || TERMINAL_STATES.includes(job.state) ? [] : openKeys(checkpoint)).filter((key) => !pinned || checkpoint!.continuations![key]!.intent !== undefined), ...decisions, ...entries];
   // A legacy Say's record alone waits once delivered (for the turn's gate or a pickup): it guards nothing more. A journaled continuation guards until it is finalized,
   // whatever its recorded effects show (a journal staged a moment ago, or a marked prefix, is unfinished); only a Say handed on in this process is free (its turn can run here; a cut leaves it to the pickup).
   const delivered = await Promise.all(keys.map(async (key) => {
@@ -675,7 +683,8 @@ const commandOfAction = (action: string): string => (action === 'skip' ? 'accept
 // after a runner that ended mid-handler, or the pickup's Say put back on the queue): an applied one
 // not carried out, of the same command at the same original stop; a Say's only for its own held
 // request, whose bytes must still be those bound (else refused, invalid_state). A staged one whose
-// decision was never applied (no change happened) is dropped first. Undefined when there is none.
+// decision was never applied (no change happened) is withdrawn first, on the same condition
+// (withdrawStaged). Undefined when there is none.
 export async function openContinuation(ports: WorkflowPorts, job: Job, checkpoint: WorkflowCheckpointV1, kind: string, stop: { code: string } | undefined, requestId: string | undefined): Promise<string | undefined> {
   const store = await checkpointStore(ports, job);
   for (const [key, record] of Object.entries(checkpoint.continuations ?? {})) {
@@ -683,7 +692,7 @@ export async function openContinuation(ports: WorkflowPorts, job: Job, checkpoin
       continue;
     }
     if (!checkpoint.decisions.applied.includes(key)) {
-      await store.dropContinuation(key);
+      await withdrawStaged(store, ports.store.jobs.dir(job.workspace, job.ticket), key, record.input, requestId);
       continue;
     }
     if (commandOfAction(record.action) !== kind || (record.input === undefined ? record.original_stop.code !== stop?.code : record.input.request_id !== requestId)) {
@@ -727,7 +736,7 @@ function replayRequest(record: ContinuationRecord, held: { message: string } | u
 // - applied, the job moved on (the publication made): carried out once (continued_at); a Say's only
 //   once the message of its own request (held or retired, its ID and SHA-256 those bound) reached the
 //   Implementer (sayDelivered), else replayed with its held message (never one this process handed on:
-//   handedSays, which runJob honours too); a request missing or changed proves nothing: left open.
+//   handedSays, which runJob honours too); a request missing or changed proves nothing: left open (refuseLostSay).
 // A replay that fails leaves the continuation open (logged): the next pickup, or the same command
 // again (openContinuation), carries it on. journaledOnly (a run pinned since): only journaled ones. Only in the runner, as the lock's owner.
 export async function pickUpContinuations(ports: WorkflowPorts, job: Job, checkpoint: WorkflowCheckpointV1, replay?: ReplayContinuation, journaledOnly = false): Promise<void> {
@@ -738,13 +747,18 @@ export async function pickUpContinuations(ports: WorkflowPorts, job: Job, checkp
     if (record.continued_at !== null || record.route !== 'workflow' || key.startsWith(SETTLE_KEY) || (record.intent === undefined && (journaledOnly || confirmedMemberKey(checkpoint, key)))) {
       continue;
     }
+    // A Say its journal proves delivered is carried out, never replayed, at a stop of the same code too (workflow-command.ts's settleAnsweredSay).
+    if (await settleAnsweredSay(ports, (await ports.store.jobs.read(job.workspace, job.ticket)) ?? job, store, checkpoint, key)) continue;
     const request = record.input?.request_id;
     const held = request === undefined ? undefined : await heldSay(dir, request);
     const owned = held !== undefined && held.sha256 === record.input!.sha256 ? held : undefined;
     // A journaled one cut before its first change is no refusal: replayed while the job is at its stop.
     const cutBefore = record.intent !== undefined && atOriginalStop((await ports.store.jobs.read(job.workspace, job.ticket)) ?? job, checkpoint, record, key);
-    if (!checkpoint.decisions.applied.includes(key) && !cutBefore) {
-      await store.dropContinuation(key);
+    const applied = checkpoint.decisions.applied.includes(key);
+    // A request whose bytes are not proved those bound (changed, unreadable, another kind of request) stays held (owed): never queued as a request of its own.
+    if ((applied || cutBefore) && request !== undefined && owned === undefined) owedSays.add(request);
+    if (!applied && !cutBefore) {
+      await withdrawStaged(store, dir, key, record.input);
       if (owned !== undefined) {
         handedSays.delete(request!);
         owedSays.delete(request!);

@@ -10,7 +10,7 @@
 import assert from 'node:assert/strict';
 import { type ChildProcess, execFileSync, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { chmod, cp, link, mkdir, readdir, readFile, rename, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { chmod, copyFile, cp, link, mkdir, readdir, readFile, rename, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { basename, join } from 'node:path';
 import { describe, test } from 'node:test';
 import { pathToFileURL } from 'node:url';
@@ -26,7 +26,7 @@ import { saveDashboardScreenshots } from '../src/result-evidence.js';
 import { commandClassic, writeResult } from '../src/review-result-store.js';
 import { commandResult } from '../src/review-results.js';
 import { FactoryError } from '../src/errors.js';
-import { ACTIVE_RECEIPT, type ImplementerResult, parseImplementerResult } from '../src/implementer-results.js';
+import { ACTIVE_RECEIPT, type ImplementerResult, parseImplementerResult, recordImplementerResult, turnResult } from '../src/implementer-results.js';
 import { type Job, JobStore, now } from '../src/jobs.js';
 import { liveOwner, startTime, tryLock, withLock } from '../src/pid-lock.js';
 import { Redactor } from '../src/redact.js';
@@ -726,7 +726,7 @@ test('a held Say counts as delivered only by its own marker (its request\'s ID, 
   assert.deepEqual([taken.length, await heldSays(dir), await sayDelivered(dir, id, { sha256, continuation: 'command:say:A' })], [1, [], true]);
 });
 
-test('a journal-bound Say is delivered only by an answer of its marked prompt\'s own attempt: an assistant message without error or a successful result; never an initialization, a tool result, an error, another or a follow-up attempt\'s message, changed or missing bytes; legacy evidence stands on logs without attempt', async () => {
+test('a journal-bound Say is delivered only by an answer of its marked prompt\'s own attempt: an assistant message without error or a successful result; never an initialization, a tool result, an error, another or a follow-up attempt\'s message, changed or missing bytes; or by that attempt\'s own record of a park after a message of the provider; legacy evidence stands on logs without attempt', async () => {
   const env = await newEnv('runner-say-journal');
   const dir = join(env.state, 'jobs', 'app', 'J-1');
   await mkdir(dir, { recursive: true });
@@ -757,6 +757,36 @@ test('a journal-bound Say is delivered only by an answer of its marked prompt\'s
   await expect(prompt(A) + message({ type: 'result', subtype: 'success', is_error: false }, A), true, true, 'its own attempt\'s successful result');
   // A redelivery: the same marker on a fresh attempt; the interrupted attempt proved nothing, the new one does.
   await expect(prompt(A) + message({ type: 'system', subtype: 'init' }, A) + prompt(B) + message({ type: 'assistant', message: { content: [] } }, B), true, true, 'the redelivered attempt answered');
+  // A turn that parked before it answered: its own record says so, and a message of the provider came after the prompt.
+  const recorded = async (attempt: string, limited: boolean): Promise<string> => {
+    const turn = { attempt, startedAt: now(), continued: 0, stalls: 0, end: { kind: 'failed', code: 'turn_failed', message: 'It ended.' }, result: undefined, model: undefined, costUsd: null } as const;
+    const { path } = await recordImplementerResult(dir, turnResult(turn, { iteration: 2, kind: 'implementation', endedAt: now(), model: undefined, ...(limited ? { limit: { resets_at: now() } } : {}) }, { freeText: (text) => text }));
+    return join(dir, path);
+  };
+  const init = { type: 'system', subtype: 'init' };
+  const refused = { type: 'result', subtype: 'error_during_execution', is_error: true };
+  const notStarted = { ...refused, startup_failure_reason: 'sandbox_required_unavailable' };
+  const other = await recorded(B, true);
+  await expect(prompt(A) + message(init, A) + message(refused, A), false, true, 'another attempt\'s park is not its own');
+  await expect(prompt(A) + message(init, A) + message(refused, B), false, true, 'nor with that attempt\'s message');
+  const own = join(dir, `implementer.result-${A}.json`);
+  await copyFile(other, own);
+  await expect(prompt(A) + message(refused, A), false, true, 'its own file with another attempt\'s record');
+  await writeFile(own, '{"schema_version":1,"implementer":{"disposition":"parked"');
+  await expect(prompt(A) + message(refused, A), false, true, 'a record cut off');
+  await writeFile(own, JSON.stringify({ attempt: A, implementer: { disposition: 'parked' } }));
+  await expect(prompt(A) + message(refused, A), false, true, 'a record that is none');
+  await rm(own);
+  await recorded(A, false);
+  await expect(prompt(A) + message(init, A) + message(refused, A), false, true, 'its own record of a turn that stopped');
+  await rm(own);
+  await recorded(A, true);
+  await expect(prompt(A) + message(refused, A), true, true, 'its own park after the provider refused the request');
+  await expect(prompt(A) + message(init, A), true, true, 'its own park after the provider\'s first message');
+  await expect(prompt(A) + message(notStarted, A), false, true, 'its own park with only the report that the agent could not start');
+  await expect(prompt(A), false, false, 'its own park with no message');
+  await expect(prompt(A) + message(refused, B) + message(refused), false, true, 'its own park with other turns\' messages alone');
+  await expect(message(refused, A) + prompt(A), false, false, 'its own park with a message before the prompt alone');
   // Bytes no longer those bound, or gone: nothing, even with its answer.
   await writeFile(join(dir, 'events.jsonl'), prompt(A) + message({ type: 'assistant', message: { content: [] } }, A));
   assert.equal(await sayDelivered(dir, id, { ...bound, sha256: '0'.repeat(64) }), false);

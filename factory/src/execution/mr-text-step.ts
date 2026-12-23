@@ -32,6 +32,7 @@ export function editedText(factory: string | undefined, text: string | undefined
 
 // What the MR text turn of a preparation is given (MrPart.prepareMr); guardTurns: the guard's rewrites
 // already spent, for the replay of a turn a usage limit cut (src/execution/mr-limit.ts; absent: 0).
+// targetCommit: named in the prompt only for a job without a target_commit of its own.
 export interface MrTurn {
   targetRef: string;
   targetCommit: string;
@@ -93,14 +94,15 @@ export class MrTextStep {
   }
 
   // The MR text turn's prompt, the same for its launch, a guard rewrite and a replay after a usage
-  // limit: a quick fix's carries the job's MR text (null: it could not be read).
+  // limit: a quick fix's carries the job's MR text (null: it could not be read). The target is the
+  // job's own: the test step may have read a newer one after the caller fixed the turn's.
   async #prompt(job: Job, turn: MrTurn): Promise<string> {
     const mrText = job.quick_fix === undefined ? undefined : await this.#ports.store.jobs.readMrText(job.workspace, job.ticket).catch((error: unknown) => {
       console.error(error);
       return null;
     });
     return mrPrompt({
-      ticket: job.ticket, branch: job.branch, targetRef: turn.targetRef, targetCommit: turn.targetCommit, attempt: turn.attempt,
+      ticket: job.ticket, branch: job.branch, targetRef: turn.targetRef, targetCommit: job.target_commit ?? turn.targetCommit, attempt: turn.attempt,
       previousError: turn.previousError, handbook: this.#ports.settings.handbook, mrText,
     });
   }

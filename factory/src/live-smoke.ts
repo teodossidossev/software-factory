@@ -320,13 +320,12 @@ export function smokePaths(dir: string): SmokePaths {
   };
 }
 
-// The environment of every child sf process: env (the smoke's own, which already holds the user's
-// env file) without its SF_* variables but PASSED_SETTINGS, then the smoke's directories, ports
-// and settings on top. So no notification, Git host token, test hook or other user setting reaches
-// the child, and SF_ENV_FILE (an empty file) adds nothing. With the run's probe,
-// SF_SMOKE_PROBE_ALLOW is its command: sf serve then runs the Implementer in dontAsk with any
-// `node probe.mjs` call allowed (config.ts, smokeProbeAllow, honoured only for the
-// smoke's own state directory).
+// The environment of every child sf process: env (the smoke's own, the user's env file in it) without
+// its SF_* variables but PASSED_SETTINGS, then the smoke's own on top: no notification, Git host token,
+// test hook or other user setting reaches the child, and SF_ENV_FILE (an empty file) adds nothing. HOME
+// stays, so the tunnel is off and its profile folder an absent one of the leg's; SF_SMOKE_TUNNEL_DIR is
+// the user's own, still denied to the agents (tunnelProfileDirs). With the run's probe, SF_SMOKE_PROBE_ALLOW
+// is its command: the Implementer runs in dontAsk with it allowed (config.ts, smokeProbeAllow).
 export function childEnv(env: NodeJS.ProcessEnv, paths: SmokePaths, probe?: SmokeProbe): NodeJS.ProcessEnv {
   const child: NodeJS.ProcessEnv = {};
   for (const [name, value] of Object.entries(env)) {
@@ -339,6 +338,7 @@ export function childEnv(env: NodeJS.ProcessEnv, paths: SmokePaths, probe?: Smok
     ...child,
     SF_STATE_DIR: paths.state, SF_CONFIG_DIR: paths.config, SF_WORKTREE_ROOT: paths.worktrees,
     SF_PORT: '0', SF_DASHBOARD_PORT: '0', SF_HANDOFF: 'off', SF_SIMPLIFY: 'off', SF_DESKTOP_NOTIFY: 'off',
+    SF_TUNNEL: 'off', TUNNEL_CLIENT_PROFILE_DIR: join(paths.config, 'tunnel-client'), ...(env.TUNNEL_CLIENT_PROFILE_DIR ? { SF_SMOKE_TUNNEL_DIR: resolve(env.TUNNEL_CLIENT_PROFILE_DIR) } : {}),
     // The smoke's scenario is the Claude review and the gate in one round: on for every ticket.
     SF_REVIEW: 'on', SF_CLAUDE_REVIEW: 'always', SF_DASHBOARD: 'on', SF_ENV_FILE: paths.envFile,
     SF_MODEL: model, SF_REVIEW_MODEL: model,

@@ -4,10 +4,10 @@
 // failed). At most 3 attempts per check in a rolling hour; at the cap the check shows down with
 // "recovery failed 3 times: <last error>" until the hour frees an attempt. recovering is never
 // notified, so the cap's down is the one notification; every attempt writes one log line (check,
-// action, result). The actions: the tunnel's restart (src/tunnel.ts), only for a tunnel sf serve
-// started. Sandbox leftovers are reaped right before each sandboxes check instead, so a pid two
-// checks find did outlive a reap; with SF_HEALTH=off there is no monitor, nothing is recovered and
-// the reaper runs on its own timer.
+// action, result). The actions: the tunnel's restart (src/tunnel.ts), for a tunnel sf serve started
+// or one started outside it that it left alone. Sandbox leftovers are reaped right before each
+// sandboxes check instead, so a pid two checks find did outlive a reap; with SF_HEALTH=off there is
+// no monitor, nothing is recovered and the reaper runs on its own timer.
 import { type HealthCheck, type HealthDeps, type HealthId, HealthMonitor, type HealthMonitorOptions } from './health.js';
 import { type OrphanWatch, reapOrphanedSandboxes, REAP_EVERY_MS } from './sandbox-reaper.js';
 import type { TunnelChild } from './tunnel.js';
@@ -126,11 +126,12 @@ export class Recovery {
   }
 }
 
-// The tunnel check's recovery: sf serve's own tunnel restarted.
+// The tunnel check's recovery: sf serve's own tunnel restarted, or started once a tunnel it left
+// alone no longer answers.
 export function tunnelRecovery(tunnel: TunnelChild): RecoveryAction {
   return {
     action: 'restart the tunnel',
-    applies: () => tunnel.owned,
+    applies: () => tunnel.owned || tunnel.leftAlone,
     note: 'the tunnel restarted: in ChatGPT, refresh the plugin and start a new chat if it still fails',
     run: () => tunnel.restart(),
   };

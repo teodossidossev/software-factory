@@ -98,6 +98,14 @@ export const HOME_CREDENTIALS = ['.ssh', '.codex', '.aws', '.config/gh', '.git-c
 // Claude Code's configuration directory: CLAUDE_CONFIG_DIR, else ~/.claude.
 export const claudeConfigDir = (env: NodeJS.ProcessEnv, home: string): string => env.CLAUDE_CONFIG_DIR || join(home, '.claude');
 
+// The tunnel client's profile folders, whose profile holds the MCP token: the one
+// TUNNEL_CLIENT_PROFILE_DIR names, the default one, and the user's own folder in sf smoke's
+// processes, where that variable names an absent one (SF_SMOKE_TUNNEL_DIR, set by childEnv alone).
+export function tunnelProfileDirs(env: NodeJS.ProcessEnv, home: string): string[] {
+  const standard = join(env.XDG_CONFIG_HOME || join(home, '.config'), 'tunnel-client');
+  return [...new Set([env.TUNNEL_CLIENT_PROFILE_DIR || standard, standard, ...(env.SF_SMOKE_TUNNEL_DIR ? [env.SF_SMOKE_TUNNEL_DIR] : [])])];
+}
+
 // The name the docs give the factory's own MCP server in Claude Code (`claude mcp add … software-factory
 // …`): every session denies its tools, so none reaches the planning tools with the token
 // Claude Code holds for it, whichever scope it was added in.
@@ -245,7 +253,7 @@ async function candidates(scope: DenialScope): Promise<{ readWrite: string[]; wr
     const spellings = await spellingsOf(folder);
     (own.some((path) => spellings.some((dir) => within(path, dir))) ? holding : readWrite).push(folder);
   }
-  readWrite.push(env.TUNNEL_CLIENT_PROFILE_DIR || join(env.XDG_CONFIG_HOME || join(home, '.config'), 'tunnel-client'));
+  readWrite.push(...tunnelProfileDirs(env, home));
   readWrite.push(...HOME_CREDENTIALS.map((path) => join(home, path)));
   // The provider logins where the environment relocates them (CLAUDE_CONFIG_DIR's .credentials.json,
   // CODEX_HOME), outside the home too; a link's real path is denied with it (pathDenials' spellings).

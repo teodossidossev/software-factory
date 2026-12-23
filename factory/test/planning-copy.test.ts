@@ -540,6 +540,8 @@ test('plannerSettings: reading tools, Write and Edit in the prototypes folder al
       'Read(//home/v/.config/glab-cli/**)',
       'Read(//home/v/.docker/config.json)',
       'Read(//opt/tunnel/software-factory.yaml)',
+      // The default profile too, wherever TUNNEL_CLIENT_PROFILE_DIR points.
+      'Read(//home/v/xdg/tunnel-client/software-factory.yaml)',
     ]),
     sandbox: sandboxWith('//data/sf(2)/state'),
     enableArtifact: false,

@@ -56,7 +56,7 @@ import { acceptTrustDialog, copyTrusted, markWaiting, plannerSessionCommand, rec
 import { plannerWaiting } from './planner-waiting.js';
 import { checkPrototypes, preparePrototypes, PROTOTYPES_DIR, prototypesRoot } from './prototypes.js';
 import { loadRegistry, resolveWorkspace } from './registry.js';
-import { absoluteRule, claudeConfigDir, claudeUserSettings, HOME_CREDENTIALS } from './sandbox-denials.js';
+import { absoluteRule, claudeConfigDir, claudeUserSettings, HOME_CREDENTIALS, tunnelProfileDirs } from './sandbox-denials.js';
 import { DASHBOARD_TOKEN_FILE, MCP_TOKEN_FILE } from './secrets.js';
 import { mcpBaseUrl, redactMcpToken, requireMcpToken, SERVER_NAME } from './server.js';
 import { COPY_SPARSE_PATTERNS, repositoryConfigIn } from './repository-config.js';
@@ -144,7 +144,7 @@ export function plannerSettings(env: NodeJS.ProcessEnv, stateDir: string, copy: 
     [join(configDir, 'backups'), true],
     ...HOME_CREDENTIALS.map((path): [string, boolean] => [join(home, path), HOME_CREDENTIAL_FOLDERS.has(path)]),
     ...MORE_HOME_SECRETS.map(([path, folder]): [string, boolean] => [join(home, path), folder]),
-    [tunnelProfile(env, home), false],
+    ...files(tunnelProfileDirs(env, home).map((dir) => tunnelProfile({ TUNNEL_CLIENT_PROFILE_DIR: dir }))),
   ];
   // A path an earlier step gave keeps its place and is not repeated.
   const seen = new Set<string>();

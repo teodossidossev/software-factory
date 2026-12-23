@@ -1,6 +1,7 @@
 // sf serve's recovery (SF-154), with a fake tunnel script (SF_TUNNEL_SCRIPT) that is its own fake
 // health endpoint: the tunnel child starts with a profile and not without one or with SF_TUNNEL=off;
-// nothing starts when the health address already answers; killing the child's group makes the
+// nothing starts when the health address already answers, and the own tunnel starts once that outside
+// one no longer does; killing the child's group makes the
 // check recovering, then ok with a new child; three failed recoveries in an hour stop the retries
 // and say so, with one notification at the cap and none while recovering; a live group in
 // tunnel.pid is ended before a new start (a pid reused by another program, or with another start
@@ -11,6 +12,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, test } from 'node:test';
@@ -254,7 +256,7 @@ test('Recovery: at most 3 attempts per check in a rolling hour, whatever their o
   assert.deepEqual(recovery.review([{ ...result('down'), id: 'mcp' }]), [{ ...result('down'), id: 'mcp' }]);
 });
 
-test('nothing starts when the health address already answers; that tunnel is never ended or recovered', async () => {
+test('nothing starts when the health address already answers; that tunnel is never ended, and not recovered after the stop', async () => {
   const outside = await fakeServer((path) => (path === '/readyz' ? { status: 503, text: 'not ready' } : { status: 404, text: '' }));
   const r = await rig('outside');
   const child = new TunnelChild({ script: r.tunnel.script, stateDir: r.state, address: `127.0.0.1:${outside.port}`, token: async () => TOKEN, log: (line) => void r.lines.push(line) });
@@ -266,7 +268,7 @@ test('nothing starts when the health address already answers; that tunnel is nev
     await child.stop();
     assert.deepEqual(await r.tunnel.starts(), []);
     assert.equal(await answers(`127.0.0.1:${outside.port}`), true);
-    // Its check is down, not recovering: sf serve does not take it over.
+    // Its check is down, not recovering: sf serve has stopped its side.
     const upkept = upkeep({
       health: true, tunnel: child, roots: () => [], watch: { scan: async () => ({ found: 0, persisting: [] }) }, reap: async () => undefined, log: () => undefined,
       deps: deps(() => new Date(), { tunnelProfile: r.profile, tunnelAddress: `127.0.0.1:${outside.port}` }),
@@ -276,6 +278,223 @@ test('nothing starts when the health address already answers; that tunnel is nev
     assert.deepEqual(await r.tunnel.starts(), []);
   } finally {
     await outside.close();
+  }
+});
+
+// A tunnel outside sf serve on the address: /readyz answers with status (200, or 503 for one that
+// answers but is not ready), /metrics a poll of OpenAI any test clock reads as fresh. Returns its end.
+async function outsideTunnel(address: string, status = 200): Promise<() => Promise<void>> {
+  const server = createServer((req, res) => {
+    res.statusCode = req.url === '/readyz' ? status : 200;
+    res.end(req.url === '/metrics' ? `commands_poll_last_successful_timestamp_seconds ${Math.round(Date.now() / 1000) + 86_400}\n` : 'outside');
+  });
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(Number(address.split(':')[1]), '127.0.0.1', resolve);
+  });
+  return () => new Promise((resolve) => {
+    server.close(() => resolve());
+    server.closeAllConnections();
+  });
+}
+
+const LEFT_ALONE = 'tunnel: not restarted: a tunnel already runs outside sf serve; sf serve leaves it alone';
+const leftAlone = (r: Rig): number => r.lines.filter((line) => line === LEFT_ALONE).length;
+
+test('an outside tunnel at the start is left alone; once it no longer answers, a down check starts sf serve\'s own, ended with sf serve', async () => {
+  const r = await rig('take-back');
+  const end = await outsideTunnel(r.tunnel.address);
+  try {
+    assert.equal(await r.child.start(), 'outside');
+    assert.deepEqual([r.child.owned, r.child.leftAlone], [false, true]);
+    assert.equal((await r.pass()).status, 'ok');
+    assert.deepEqual(await r.tunnel.starts(), [], 'nothing started while it answers');
+    await end();
+    const recovering = await r.pass();
+    assert.equal(recovering.status, 'recovering');
+    assert.match(recovering.detail, /recovering: restart the tunnel \(attempt 1 of 3 this hour\)/);
+    await until(() => answers(r.tunnel.address), 'sf serve\'s own tunnel');
+    assert.equal((await r.pass()).status, 'ok');
+    assert.deepEqual([r.child.owned, r.child.leftAlone], [true, false]);
+    const starts = await r.tunnel.starts();
+    assert.equal(starts.length, 1);
+    assert.equal(r.child.group, starts[0]);
+    assert.equal(await pidIn(join(r.state, TUNNEL_PID_FILE)), starts[0]);
+    // It is owned like one of the start: a crash is recovered.
+    r.clock.now += TUNNEL_START_GRACE_MS;
+    await crash(r);
+    assert.match((await r.pass()).detail, /attempt 2 of 3 this hour/);
+    await until(async () => (await r.tunnel.starts()).length === 2 && (await answers(r.tunnel.address)), 'the restarted child');
+  } finally {
+    r.upkept.close();
+    await r.child.stop();
+    await end();
+  }
+  assert.deepEqual(await r.tunnel.terms(), (await r.tunnel.starts()).slice(1));
+  assert.equal(await answers(r.tunnel.address), false);
+  await assert.rejects(readFile(join(r.state, TUNNEL_PID_FILE), 'utf8'));
+});
+
+test('an outside tunnel a recovery attempt found in place of the owned one is left alone; once it no longer answers, the next attempt starts sf serve\'s own', async () => {
+  const r = await rig('take-back-owned');
+  let end = async (): Promise<void> => undefined;
+  try {
+    assert.equal(await r.child.start(), 'started');
+    await until(() => answers(r.tunnel.address), 'the first child');
+    await crash(r);
+    end = await outsideTunnel(r.tunnel.address, 503);
+    assert.match((await r.pass()).detail, /attempt 1 of 3 this hour/);
+    await until(() => leftAlone(r) === 1, 'the left-alone line');
+    assert.deepEqual([r.child.owned, r.child.leftAlone], [false, true]);
+    await end();
+    // The first attempt runs out its passes; the second finds nothing answering.
+    assert.equal((await r.pass()).status, 'recovering');
+    assert.equal((await r.pass()).status, 'recovering');
+    assert.equal((await r.tunnel.starts()).length, 1, 'nothing started beside the outside tunnel');
+    assert.match((await r.pass()).detail, /attempt 2 of 3 this hour/);
+    await until(async () => (await r.tunnel.starts()).length === 2 && (await answers(r.tunnel.address)), 'sf serve\'s own tunnel');
+    assert.equal((await r.pass()).status, 'ok');
+    assert.equal(r.child.owned, true);
+  } finally {
+    r.upkept.close();
+    await r.child.stop();
+    await end();
+  }
+  assert.equal(await answers(r.tunnel.address), false);
+  await assert.rejects(readFile(join(r.state, TUNNEL_PID_FILE), 'utf8'));
+});
+
+test('while an outside tunnel answers, an attempt starts nothing and counts; at the limit none is made until one is older than an hour', async () => {
+  const r = await rig('take-back-cap');
+  const end = await outsideTunnel(r.tunnel.address, 503);
+  try {
+    assert.equal(await r.child.start(), 'outside');
+    let first = 0;
+    for (let attempt = 1; attempt <= 3; attempt += 1) {
+      assert.match((await r.pass()).detail, new RegExp(`attempt ${attempt} of 3 this hour`));
+      first ||= r.clock.now;
+      await until(() => leftAlone(r) === attempt, `left-alone line ${attempt}`);
+      assert.deepEqual([(await r.pass()).status, (await r.pass()).status], ['recovering', 'recovering']);
+    }
+    assert.match((await r.pass()).detail, /^recovery failed 3 times: \/readyz answers 503/);
+    // It ends at the limit: nothing is tried until the first attempt is an hour old.
+    await end();
+    r.clock.now = first + RECOVERY_WINDOW_MS - 2 * PASS_MS;
+    assert.equal((await r.pass()).status, 'down');
+    assert.equal(leftAlone(r), 3, 'no fourth attempt');
+    assert.deepEqual(await r.tunnel.starts(), []);
+    assert.match((await r.pass()).detail, /attempt 3 of 3 this hour/);
+    await until(() => answers(r.tunnel.address), 'sf serve\'s own tunnel');
+    assert.equal((await r.pass()).status, 'ok');
+    assert.equal((await r.tunnel.starts()).length, 1);
+  } finally {
+    r.upkept.close();
+    await r.child.stop();
+    await end();
+  }
+});
+
+test('a tunnel left alone whose replacement does not start rejects the attempt and is tried again; after the stop nothing starts', async () => {
+  const r = await rig('take-back-fail');
+  const end = await outsideTunnel(r.tunnel.address);
+  const child = new TunnelChild({ script: join(r.state, 'missing.sh'), stateDir: r.state, address: r.tunnel.address, token: async () => TOKEN, log: (line) => void r.lines.push(line) });
+  try {
+    assert.equal(await child.start(), 'outside');
+    await end();
+    await assert.rejects(child.restart(), /^Error: the tunnel did not start; the log says why$/);
+    assert.ok(r.lines.some((line) => /^tunnel \| not started: .*missing\.sh is missing/.test(line)), r.lines.join('\n'));
+    assert.deepEqual([child.owned, child.leftAlone], [false, true]);
+    await assert.rejects(child.restart(), /the tunnel did not start/);
+    await child.stop();
+    assert.equal(child.leftAlone, false);
+    await child.restart();
+  } finally {
+    await child.stop();
+    await end();
+  }
+});
+
+test('a start after an outside tunnel that spawned its child but could not write tunnel.pid: the next attempt ends that child before it starts another', async () => {
+  const r = await rig('take-back-half');
+  const end = await outsideTunnel(r.tunnel.address);
+  const state = join(r.state, 'later');
+  // The child is asked for where nothing answers, as one that has not come up yet.
+  const quiet = await fakeServer(() => ({ status: 404, text: '' }));
+  const child = new TunnelChild({ script: r.tunnel.script, stateDir: state, address: `127.0.0.1:${quiet.port}`, token: async () => TOKEN, log: (line) => void r.lines.push(line), graceMs: 1000 });
+  try {
+    assert.equal(await child.start(), 'outside');
+    await quiet.close();
+    await end();
+    // The state directory is missing: the write of tunnel.pid fails after the spawn.
+    await assert.rejects(child.restart(), /the tunnel did not start/);
+    await until(() => answers(r.tunnel.address), 'the half-started child');
+    const [first] = await r.tunnel.starts();
+    await mkdir(state);
+    await child.restart();
+    assert.equal(await processAlive(first!), false, 'the first child is ended');
+    await until(async () => (await r.tunnel.starts()).length === 2 && (await answers(r.tunnel.address)), 'the second child');
+    assert.equal(child.owned, true);
+    assert.equal(await pidIn(join(state, TUNNEL_PID_FILE)), (await r.tunnel.starts())[1]);
+  } finally {
+    await child.stop();
+    await end();
+  }
+  assert.equal(await answers(r.tunnel.address), false);
+});
+
+test('a stop that begins while a replacement still waits (its last request to the endpoint, its token) keeps it from starting', async () => {
+  for (const held of ['endpoint', 'token'] as const) {
+    const r = await rig(`stop-while-${held}`);
+    let waiting = false;
+    let release = (): void => undefined;
+    const hold = (): Promise<void> => new Promise((resolve) => {
+      release = resolve;
+      waiting = true;
+    });
+    // The outside tunnel's endpoint: it answers sf serve's start, then drops the attempt's first
+    // request and, when the endpoint is held, keeps the start's own open until the release.
+    let requests = 0;
+    const outside = createServer((req, res) => {
+      requests += 1;
+      if (requests === 1) {
+        res.setHeader('connection', 'close');
+        res.end('ok');
+      } else if (requests === 3 && held === 'endpoint') {
+        void hold().then(() => req.socket.destroy());
+      } else {
+        req.socket.destroy();
+      }
+    });
+    await new Promise<void>((resolve) => outside.listen(Number(r.tunnel.address.split(':')[1]), '127.0.0.1', resolve));
+    const child = new TunnelChild({
+      script: r.tunnel.script, stateDir: r.state, address: r.tunnel.address, log: (line) => void r.lines.push(line), graceMs: 1000,
+      token: async () => {
+        if (held === 'token') {
+          await hold();
+        }
+        return TOKEN;
+      },
+    });
+    try {
+      assert.equal(await child.start(), 'outside', held);
+      const attempt = assert.rejects(child.restart(), /^Error: the tunnel did not start; the log says why$/, held);
+      await until(() => waiting, `the held ${held}`);
+      const stopped = child.stop();
+      release();
+      await Promise.all([attempt, stopped]);
+      assert.equal(requests, 3, held);
+      assert.ok(r.lines.includes('tunnel: not started: sf serve is stopping'), r.lines.join('\n'));
+      assert.equal(child.group, undefined);
+      assert.deepEqual(await r.tunnel.starts(), [], held);
+      await assert.rejects(readFile(join(r.state, TUNNEL_PID_FILE), 'utf8'));
+    } finally {
+      release();
+      await child.stop();
+      await new Promise((resolve) => {
+        outside.close(resolve);
+        outside.closeAllConnections();
+      });
+    }
   }
 });
 
@@ -496,12 +715,12 @@ interface Serving {
 }
 
 // sf serve with a fake tunnel, every byte of its output kept; the env's own HOME holds the profile
-// when withProfile.
-async function serveWithTunnel(name: string, tunnelSetting: string, withProfile: boolean): Promise<Serving> {
+// when withProfile. before: runs ahead of sf serve's start and returns settings to add.
+async function serveWithTunnel(name: string, tunnelSetting: string, withProfile: boolean, before?: (tunnel: FakeTunnel) => Promise<Record<string, string>>): Promise<Serving> {
   const base = await newEnv(name);
   const tunnel = await fakeTunnel(join(base.state, MCP_TOKEN_FILE));
   tunnels.push(tunnel);
-  const env = { ...base, extra: { SF_TUNNEL: tunnelSetting, SF_TUNNEL_SCRIPT: tunnel.script, SF_TUNNEL_HEALTH: tunnel.address } };
+  const env = { ...base, extra: { SF_TUNNEL: tunnelSetting, SF_TUNNEL_SCRIPT: tunnel.script, SF_TUNNEL_HEALTH: tunnel.address, ...(await before?.(tunnel)) } };
   if (withProfile) {
     await mkdir(join(env.home, '.config', 'tunnel-client'), { recursive: true });
     await writeFile(join(env.home, '.config', 'tunnel-client', 'software-factory.yaml'), 'config_version: 1\n');
@@ -544,6 +763,30 @@ test('sf serve starts the tunnel child with a profile, its lines with <token> an
   assert.deepEqual(await tunnel.terms(), await tunnel.starts());
   assert.equal(await answers(tunnel.address), false);
   await assert.rejects(readFile(join(env.state, TUNNEL_PID_FILE), 'utf8'));
+});
+
+test('sf serve leaves an outside tunnel alone at its start, starts its own once that one has ended (its health checks, every 30 s), and ends it when it stops', async (t) => {
+  let end = async (): Promise<void> => undefined;
+  // Also when sf serve does not come up, so the outside server never keeps this file running.
+  t.after(() => end());
+  const { tunnel, env, text, stop } = await serveWithTunnel('recovery-take-back', 'auto', true, async ({ address }) => {
+    end = await outsideTunnel(address);
+    return { SF_HEALTH: 'on' };
+  });
+  try {
+    await until(() => text().includes('tunnel: not started: a tunnel already runs outside sf serve'), 'the left-alone line');
+    assert.deepEqual(await tunnel.starts(), []);
+    await end();
+    await until(() => answers(tunnel.address), 'sf serve\'s own tunnel', 60_000);
+    const starts = await tunnel.starts();
+    assert.equal(starts.length, 1);
+    assert.equal(await pidIn(join(env.state, TUNNEL_PID_FILE)), starts[0]);
+  } finally {
+    await end();
+    assert.equal(await stop(), 0);
+  }
+  assert.deepEqual(await tunnel.terms(), await tunnel.starts());
+  assert.equal(await answers(tunnel.address), false);
 });
 
 test('sf serve starts no tunnel without a profile or with SF_TUNNEL=off; an invalid SF_TUNNEL refuses the start', async () => {

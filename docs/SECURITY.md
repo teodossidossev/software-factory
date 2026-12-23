@@ -6,8 +6,9 @@ found the gaps are in [audits/](audits/README.md). Update this file whenever a c
 between "protected" and "open", and after every audit.
 
 Last checked: 2026-12-23, the design proof of a delivery ("A design claim delivers only the tree its
-design review passed" below), by `workflow-principles.test.ts` with stand-in agents, through a job's
-runner: routes that could skip the review, or that place it where no run starts it, refused at the
+design review passed" below), by `workflow-principles.test.ts`, `workflow-design-commit.test.ts` and
+`workflow-design-pickup.test.ts` with stand-in agents, through a job's runner:
+routes that could skip the review, or that place it where no run starts it, refused at the
 claim, findings and missing proof held, a review cut off by a crash or replaced by another attempt's
 result, findings replaced by a pass before they were bound (also across a crash), a published pass
 without a judgment of every principle, of another reviewer or citing a file that is not there,

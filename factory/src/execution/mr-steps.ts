@@ -46,7 +46,8 @@ import { capturedSince, DASHBOARD_SCREENSHOTS_MISSING, missingMessage, screensho
 import { continueCommandChecks, FLOOR_UNMET, interruptedChecks, staleCheck } from './workflow-command-adapters.js';
 import { commitEffect, type DeliveryAttempt, openAttempt, type PushApproval, type PushDelivery, pushOutcome, type PushRequest, recordedContinue, recoveryCommitEffect, settleDelivery } from './delivery-effects.js';
 import { checkLandingFence, landingStore } from './auto-land.js';
-import { checkLandingHead, checkRecoveryPush } from './auto-land-hooks.js';
+import { landsRecovered, pinCutOff, pinCutOffPush, recoversOnWorkflow, takeUpLanding } from './workflow-landing-recovery.js';
+import { checkLandingHead, checkRecoveryPush, recoveryRequest } from './auto-land-hooks.js';
 import { editedText, HUMAN_STOP, MrTextStep, type MrTurn } from './mr-text-step.js';
 import { MrLimit } from './mr-limit.js';
 import { atHeldStep, GO_ON_MESSAGE, heldError, heldPreparation, heldRoundGoOn } from './agent-holds.js';
@@ -210,20 +211,18 @@ export class MrPart {
         await (gated.wait !== 'last_review' ? this.#mrText.settle(job, HUMAN_STOP) : (await this.#peers.reviews.holdsMr?.(gated.job, (held) => this.mrIdle(held, live, outcome), true, gated.attempt?.startedAt ?? '')) ? undefined : needsHuman('mr_failed', `The last review of iteration ${job.iteration} could not start (a job without pinned skills needs last_review_skill in workspaces.json). Retry prepares the MR again.`));
         return;
       }
-      // The first push's commit and rebase; a recovered pushed branch's one Clean commit on top of its merge.
-      // A workflow claim's commit runs as its guarded builtin (runLiveBuiltin): a refusal stops the job at its own stop, a stale attempt publishes nothing.
       const commitInput = { baseCommit: job.base_commit!, targetCommit, mrText: mrText.text, onlyOwn: job.builds_on !== null, ...(reviewedTree !== undefined ? { reviewedTree } : {}) };
-      const guarded = job.landing_recovery !== undefined ? { kind: 'classic' as const } : await runLiveBuiltin(this.#workflowPorts(), job, 'commit', {
-        commit: (current, { cwd: at, ...input }, given) => commitEffect(this.#store.jobs, this.#locks, current, at, input, given),
-      }, { input: { cwd, ...commitInput }, ...(gated?.attempt !== undefined ? { attempt: gated.attempt } : {}) });
+      // The first push's commit and rebase; a recovered pushed branch's one Clean commit on top of its merge.
+      const commit = (current: Job, at: string, input: typeof commitInput, given?: DeliveryAttempt): ReturnType<typeof commitEffect> => (current.landing_recovery === undefined
+        ? commitEffect(this.#store.jobs, this.#locks, current, at, input, given)
+        : recoveryCommitEffect(this.#store.jobs, this.#locks, current, at, { parent: current.landing_recovery.fix_parent_sha ?? '', mrText: input.mrText, reviewedTree: input.reviewedTree }, given));
+      // A workflow claim's commit runs as its guarded builtin (runLiveBuiltin): a refusal stops the job at its own stop, a stale attempt publishes nothing.
+      const guarded = await runLiveBuiltin(this.#workflowPorts(), job, 'commit', { commit: (current, { cwd: at, ...input }, given) => commit(current, at, input, given) }, { input: { cwd, ...commitInput }, ...(gated?.attempt !== undefined ? { attempt: gated.attempt } : {}) });
       if (guarded.kind === 'refused' || guarded.kind === 'stale' || guarded.kind === 'cancelled') {
         await (guarded.kind === 'refused' ? builtinStop(this.#workflowPorts(), job, guarded).then((stop) => needsHuman(stop.code, stop.message)) : this.#mrText.settle(job, HUMAN_STOP));
         return;
       }
-      const prepared = guarded.kind === 'done' ? (guarded.value as Awaited<ReturnType<typeof commitEffect>>)
-        : job.landing_recovery !== undefined
-          ? await recoveryCommitEffect(this.#store.jobs, this.#locks, job, cwd, { parent: job.landing_recovery.fix_parent_sha ?? '', mrText: mrText.text, reviewedTree }, gated?.attempt)
-          : await commitEffect(this.#store.jobs, this.#locks, job, cwd, commitInput, gated?.attempt);
+      const prepared = guarded.kind === 'done' ? (guarded.value as Awaited<ReturnType<typeof commitEffect>>) : await commit(job, cwd, commitInput, gated?.attempt);
       // A proved conflict of a workflow run with the stock conflict Say routes stays at Commit (workflow-commit-conflict.ts); any other commit that did not succeed goes the classic way (the gate pins the run).
       const atCommit = prepared.kind === 'conflict' ? await enterCommitConflict(this.#workflowPorts(), job, cwd, { attempt: gated?.attempt, files: prepared.files, targetRef: live.mr?.targetRef ?? job.base, targetCommit }) : 'classic';
       if (atCommit === 'stopped') return;
@@ -603,7 +602,7 @@ export class MrPart {
     // A workflow Retry's check runs again, fresh (the gate's fresh: its record not taken as settled, no earlier pass taken over).
     // In a continuation's journal the launch mr_prep, bound to its destination or this attempt and a Retry's check.
     await journaledLaunch(next, 'mr_prep', attempt, gated?.fresh ?? null, () => continueCommandChecks(this.#tests, this.#e2e, next, workspace, commands, {
-      attempts, passed: (job, at) => this.#screens.continue(job, at, false, (shown, from) => launchOrStop({ store: this.#store, locks: this.#locks, settings: this.#settings }, shown, 'mr_text', () => this.#mrText.launch(shown, from, turn))), ...(gated?.fresh !== undefined ? { retried: gated.fresh } : {}), admit: (shown, handler) => admittedLaunch({ store: this.#store, locks: this.#locks, settings: this.#settings }, shown, handler), stale: staleCheck(this.#store.jobs, this.#settings.engine), // admit: each command launch's budget admission; stale: a pass on an older merge runs again
+      attempts, passed: (job, at) => this.#screens.continue(job, at, false, (shown, from) => launchOrStop({ store: this.#store, locks: this.#locks, settings: this.#settings }, shown, 'mr_text', () => this.#mrText.launch(shown, from, turn))), ...(gated?.fresh !== undefined ? { retried: gated.fresh } : {}), admit: (shown, handler) => admittedLaunch({ store: this.#store, locks: this.#locks, settings: this.#settings }, shown, handler), stale: staleCheck(this.#store.jobs, this.#settings.engine), recovered: recoversOnWorkflow(this.#workflowPorts(), next), // admit: each command launch's budget admission; stale: a pass on an older merge runs again; recovered: the tests run fresh
       // The quality floor's Retry runs its tests on the job's worktree, never on the merge with the target.
       ...(gated?.onWorktree === true ? { onWorktree: true } : {}),
     }));
@@ -634,7 +633,7 @@ export class MrPart {
     if (await this.#stagedChecksFix(job)) return;
     const reuse = captureSince === undefined || (await capturedSince(this.#store.jobs, job, workspace, captureSince));
     await continueCommandChecks(this.#tests, this.#e2e, job, workspace, workspace, {
-      attempts: job.mr_attempts, passed: (current, at) => this.#screens.continue(current, at, reuse, (shown, from) => launchOrStop({ store: this.#store, locks: this.#locks, settings: this.#settings }, shown, 'mr_text', () => this.#mrText.launch(shown, from, turn))), ...(retried !== undefined ? { retried } : {}), rerun, admit: (shown, handler) => admittedLaunch({ store: this.#store, locks: this.#locks, settings: this.#settings }, shown, handler), stale: staleCheck(this.#store.jobs, this.#settings.engine), // on the saved target
+      attempts: job.mr_attempts, passed: (current, at) => this.#screens.continue(current, at, reuse, (shown, from) => launchOrStop({ store: this.#store, locks: this.#locks, settings: this.#settings }, shown, 'mr_text', () => this.#mrText.launch(shown, from, turn))), ...(retried !== undefined ? { retried } : {}), rerun, admit: (shown, handler) => admittedLaunch({ store: this.#store, locks: this.#locks, settings: this.#settings }, shown, handler), stale: staleCheck(this.#store.jobs, this.#settings.engine), recovered: recoversOnWorkflow(this.#workflowPorts(), job), // on the saved target
     });
   }
 
@@ -707,7 +706,7 @@ export class MrPart {
       this.#checkApprovable(await this.#store.job(workspaceName, ticket), 'approve');
       await checkLandingFence(this.#settings.config.stateDir, workspaceName, ticket);
       await this.settled(workspaceName, ticket);
-      const job = await this.#store.job(workspaceName, ticket);
+      const job = await pinCutOffPush(this.#workflowPorts(), await this.#store.job(workspaceName, ticket)); // a recovered push cut off before: classic
       this.#checkOrigin(job, delivery);
       this.#checkApprovable(job, 'approve');
       const workspace = await this.#settings.resolve(workspaceName);
@@ -820,8 +819,9 @@ export class MrPart {
     // The guard on every push the factory makes, --as-is included.
     await this.#checkGuard(job, workspace, plan.commit);
     await checkContinuesOpen(job, async () => open?.forge ?? this.#forge(job, workspace));
-    // A recovered pushed branch: its one Clean commit, the same open merge request and origin's branch checked before the plain push.
-    await checkRecoveryPush({ forge: async () => open?.forge ?? this.#forge(job, workspace), gitLocked: (work) => this.#locks.gitLocked(workspaceName, work) }, job, checkout, plan.commit);
+    // A recovered pushed branch: its one Clean commit, the same open merge request (on the workflow engine still of this branch and base) and origin's branch checked before the plain push.
+    const recovered = await landsRecovered(this.#workflowPorts(), job, landingId);
+    await checkRecoveryPush({ forge: async () => open?.forge ?? this.#forge(job, workspace), gitLocked: (work) => this.#locks.gitLocked(workspaceName, work), interrupted: () => pinCutOff(this.#workflowPorts(), job, 'push') }, job, checkout, plan.commit, recovered);
     // The commit the guard checked is what is pushed, so a branch that moved on since is not
     // published unchecked; a handed-over job's saved commit is pushed through its saved ref. Every
     // refusal above records nothing: the push attempt (one opened just before the send, unless the
@@ -882,7 +882,8 @@ export class MrPart {
     let failure: { code: string; message: string } | undefined;
     if (open !== undefined) {
       try {
-        opened = await this.#openMr(job, open.forge, open.content);
+        // A branch recovered on the workflow engine: the push updated its request, looked up again; none is opened in its place.
+        opened = recovered ? await recoveryRequest(open.forge, job) : await this.#openMr(job, open.forge, open.content);
       } catch (error) {
         failure = mrFailure(error);
       }
@@ -961,7 +962,9 @@ export class MrPart {
       if (this.#approvable(await this.#store.job(workspaceName, ticket))) {
         await this.settled(workspaceName, ticket);
       }
-      const job = await this.#store.job(workspaceName, ticket);
+      // A recovered revision's push or landing: pinned first when it was cut off; a landing's pushed already, its request looked up again, none opened.
+      const { job, outcome } = await takeUpLanding(this.#workflowPorts(), await this.#store.job(workspaceName, ticket), landingId, (at) => this.#forge(at));
+      if (outcome !== undefined) return outcome;
       this.#checkOrigin(job, delivery);
       const combined = this.#approvable(job);
       if (combined) {
@@ -970,7 +973,7 @@ export class MrPart {
       if (!(job.state === 'pushed' || combined)) {
         throw new FactoryError('invalid_state', `sf mr create needs pushed, or ready_for_human_review (approve, then the merge request); the job is ${job.state}.`);
       }
-      if (job.mr?.state === 'merged') {
+      if (job.mr?.state === 'merged' && !(combined && recoversOnWorkflow(this.#workflowPorts(), job))) { // a recovered push's is refused by checkRecoveryPush, once a cut-off one is pinned
         throw new FactoryError('invalid_state', `The merge request #${job.mr.number} of ${workspaceName}/${ticket} is already merged.`);
       }
       const workspace = await this.#settings.resolve(workspaceName);
@@ -1342,8 +1345,10 @@ export class MrPart {
       await checkLandingFence(this.#settings.config.stateDir, workspaceName, ticket, landing?.id);
       checkLandingHead(landing, job.prepared_commit, `The prepared commit of ${workspaceName}/${ticket}`);
       return this.#forge(job);
-    }, (job, forge, head) => {
+    }, async (job, forge, head) => {
       checkLandingHead(landing, head ?? landing?.sha ?? null, `The head the merge check tested (${head})`); // none without a check
+      // A recovered revision's request, retargeted while the check ran: its merge into that base was never checked.
+      if (landing !== undefined && (await landsRecovered(this.#workflowPorts(), job, landing.id))) await recoveryRequest(forge, job);
       return landMergeRequest({ store: landing === undefined ? this.#store : landingStore(this.#store, landing.id), notice: this.#notice }, job, forge, landing?.sha ?? head);
     }, landing?.onOutcome !== undefined ? { onOutcome: landing.onOutcome } : {});
   }

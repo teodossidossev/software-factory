@@ -4,7 +4,7 @@ import { FactoryError } from '../errors.js';
 import { type Job, now, type SimplifyRecord } from '../jobs.js';
 import type { JobStorePort, SettingsPort } from './ports.js';
 
-export { checkRecoveryPush } from './auto-land-recovery.js';
+export { checkRecoveryPush, recoveryRequest } from './auto-land-recovery.js';
 
 // Where jobs land by themselves (autoLand, the registry now) a simplification offer with suggestions is skipped by rule as the user's
 // Skip is (the record's skipped_by and the simplify_chosen event's by: rule); MR preparation follows. Whether it skipped.

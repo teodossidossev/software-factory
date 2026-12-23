@@ -92,7 +92,15 @@ on success. Pickup in SF-472-1 stops at `workflow_recovery_invalid` when it find
 sign-in hold of that conflict turn offers Restart and Abort without a Retry decision request. A Guard
 Fix that MR preparation's worktree scan starts falls under the delivery exception: the run is pinned
 to classic (delivery) before the Fix is written, so its turn, review and MR preparation go the
-classic way.
+classic way. The user decided on 2026-12-22 that a workflow job whose automatic landing's merge check
+fails or times out on its scheduled retry stays on the workflow engine: the take-back of the branch,
+the Fix, its reviews and tests, and the uninterrupted Commit and push of the recovered revision to
+the same open merge request. A budget refusal before the take-back leaves the job pushed. A recovery
+cut off between the take-back and the Fix's start is refused with `workflow_recovery_invalid`, never
+taken up again. The delivery exception stays: a merge conflict during the take-back is resolved in
+the classic conflict turn, a job that cannot return to its frozen Fix step recovers on classic, and
+an interrupted Commit, push or landing of the recovered revision goes the classic way, each pinned to
+classic (delivery).
 
 **Switch and rollback** (amended 2026-12-12). The user chose to be guided by the end result rather
 than by consistency between the two engines: there is no shadow comparison and no count of

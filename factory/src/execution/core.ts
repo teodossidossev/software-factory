@@ -32,6 +32,7 @@ import { pinningExplicitly } from './workflow-pin.js';
 import { refusePendingDecision } from './workflow-decisions.js';
 import { applyContinuation, settleContinuation, unreconciled } from './workflow-dispatch-adapters.js';
 import { WorkflowSteps } from './workflow-dispatch-steps.js';
+import { keepsSession } from './workflow-landing-recovery.js';
 import { effectId } from '../workflow-continuation-journal.js';
 import { applyJobWrite, jobDiff, journaledEvent, type JobWriteInput, type JournalScope, journalOf, nextOrdinal, planEvent, recordEffect, savedEffect, withJournal } from './continuation-journal.js';
 import type { EventRecord } from '../job-events.js';
@@ -335,7 +336,9 @@ export class Core implements JobStorePort, LockPort, LivePort, RunnerPort, Notic
     }
     // A finished workflow run (completed, aborted, failed) releases its agents' scratch for good
     // (src/agent-scratch.ts); a release that fails is reported and leaves the folder in the job's.
-    if (TERMINAL_STATES.includes(to) && next.engine === 'workflow') {
+    // One pushed that may land by itself keeps it: the landing's recovery may resume its Implementer
+    // session (workflow-landing-recovery.ts keepsSession); its pin, Restart, Reset or archive releases it.
+    if (TERMINAL_STATES.includes(to) && next.engine === 'workflow' && !(await keepsSession(this.resolve, next, from, action))) {
       await releaseAllAgentScratch(this.jobs.dir(next.workspace, next.ticket))
         .catch((scratchError: unknown) => console.error(`${next.workspace}/${next.ticket}: the agents' scratch could not be released: ${scratchError instanceof Error ? scratchError.message : String(scratchError)}`));
     }

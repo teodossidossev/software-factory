@@ -172,10 +172,15 @@ export class ReviewsPart {
     const { place, runs, limit } = await this.#placed(job);
     const { budget, lines } = limit;
     if (place === 'only' && runs.gate && countedTokens(job) >= budget) {
-      // from: awaiting_review (every caller); the held round is captured first (no attempt).
-      // The prelaunch hold has no fresh reviewer result, so requestHold publishes its native error.
+      // The held round is captured first (no attempt). A workflow job's gate then completes the round and publishes the stop (go false).
       const held = await recordBudgetHold(this.#roundDeps, job, limit);
-      await this.#store.transition(job, 'needs_human', 'verdict', await requestHold({ store: this.#store, locks: this.#locks, settings: this.#settings }, job, { code: 'gate_budget', message: budgetMessage(countedTokens(job), budget, lines) }), undefined, held);
+      const error = { code: 'gate_budget', message: budgetMessage(countedTokens(job), budget, lines) };
+      if ((await this.#settings.steps?.gate(job, 'review', { status: 'needs_human', gateHeld: true }, { classic: error, note: held }))?.go === false) {
+        return;
+      }
+      // from: awaiting_review (every caller)
+      // The prelaunch hold has no fresh reviewer result, so requestHold publishes its native error.
+      await this.#store.transition(job, 'needs_human', 'verdict', await requestHold({ store: this.#store, locks: this.#locks, settings: this.#settings }, job, error), undefined, held);
       return;
     }
     if (!runs.claude && !runs.gate) {
@@ -247,8 +252,8 @@ export class ReviewsPart {
       return;
     }
     const note = { results: await recordReviewRound(this.#roundDeps, job, round, outcome), iterationResults };
-    // A workflow job's gate (workflow-dispatch-steps.ts): the round's join decides; false: it stopped the job.
-    const gate = async (status: 'pass' | 'findings' | 'needs_human', classic?: { code: string; message: string }): Promise<boolean> => (await this.#settings.steps?.gate(job, 'review', { status }, {
+    // A workflow job's gate (workflow-dispatch-steps.ts): the round's join decides; false: it stopped the job. gateHeld: the budget held the Codex gate, which never ran.
+    const gate = async (status: 'pass' | 'findings' | 'needs_human', classic?: { code: string; message: string }): Promise<boolean> => (await this.#settings.steps?.gate(job, 'review', { status, ...(place === 'budget' ? { gateHeld: true as const } : {}) }, {
       ...(classic !== undefined ? { classic } : {}), note, expect: status === 'findings' ? ['fix'] : ['clean'],
       // A workflow stop of a Fix round keeps the round's ledger, as a classic stop does.
       ...(outcome.kind === 'fix' ? { beforeStop: () => this.#store.jobs.writeLedger(job.workspace, job.ticket, outcome.ledger) } : {}),

@@ -30,7 +30,7 @@ import { withoutDropped } from '../stops.js';
 import type { CommandSource } from '../test-command.js';
 import type { CompletionMetadata, WorkflowCheckpointStore } from '../workflow-checkpoint.js';
 import { admitBudget, BudgetRefusal } from '../workflow-checkpoint-budget.js';
-import { activeJoin, type BoundResultRef, type DesignProofV1, freshAttempt, type JoinRecord, type Usage, type WorkflowCheckpointV1 } from '../workflow-checkpoint-schema.js';
+import { activeJoin, type AttemptRecord, type BoundResultRef, type DesignProofV1, freshAttempt, type JoinRecord, type Usage, type WorkflowCheckpointV1 } from '../workflow-checkpoint-schema.js';
 import { isBlocking, SKIPPED } from '../workflow-conditions.js';
 import type { WorkflowDecisionRequestV1 } from '../workflow-decision-records.js';
 import type { WorkflowResult } from '../workflow-evaluator.js';
@@ -43,6 +43,7 @@ import type { StepOutcome } from './workflow-dispatch-steps.js';
 import { RESULT_STEP, stepHandler, usageKeysOf } from './workflow-dispatch-adapters.js';
 import { checkpointStore, RECOVERY_INVALID, stopInvalidRecovery, validateRecovery, type WorkflowPorts } from './workflow-dispatch-recovery.js';
 import { type HookHeld, type HookRun, type HookSite, hookSiteFor, runHooks, withRequest } from './workflow-hooks.js';
+import { attemptSessions, unsettled } from './workflow-sessions.js';
 
 // The result steps a gate completes in passing: their classic step ran before their attempt began.
 const PASSING: readonly string[] = ['simplify', 'last_review'];
@@ -123,14 +124,24 @@ function reviewerOutcome(record: ReviewRecord | GateRecord | undefined, source: 
   return { outcome: acted === 'clean' ? { status: 'pass' } : { status: 'findings', findings: items.map((item) => itemFinding(item, source)) }, usage };
 }
 
+// A gate that never ran in the round: its gate level skipped it, or its token budget held it. It
+// published no result to bind, and its usage is a proven zero.
+const GATE_NEVER_RAN: Settled = { outcome: { status: 'pass', unpublished: true }, usage: { codex: 0 } };
+
+// The gate its token budget held. gate.json is not read: a failed one of the iteration does not count.
+// A run this very attempt already made is still charged (a gate that failed over the budget before its
+// runner ended, the attempt kept by the pickup), one without a reading as unknown.
+async function heldGate(jobs: JobStore, job: Job, attempt: AttemptRecord): Promise<Settled> {
+  const tokens = unsettled(attempt, (await attemptSessions(jobs, job, 'codex_gate', attempt, true)) ?? []).map((session) => session.readings.codex ?? null);
+  return { ...GATE_NEVER_RAN, usage: tokens.includes(null) ? {} : { codex: tokens.reduce<number>((sum, used) => sum + (used ?? 0), 0) } };
+}
+
 // A planned reviewer's outcome from its own record of the iteration.
 async function reviewer(jobs: JobStore, job: Job, childId: string): Promise<Settled> {
   const gate = childId === 'codex_gate';
   const record = gate ? await jobs.readGate(job.workspace, job.ticket, job.iteration).catch(() => undefined) : await jobs.readReview(job.workspace, job.ticket, job.iteration).catch(() => undefined);
   if (gate && record === undefined && (await gateSkipped(jobs, job))) {
-    // The iteration's gate level skipped the gate: absent, as the classic round counts it. It never
-    // ran, so it published no result; its gate-level record says why. Never launched: a proven zero.
-    return { outcome: { status: 'pass', unpublished: true }, usage: { codex: 0 } };
+    return GATE_NEVER_RAN; // the iteration's gate-level record says why
   }
   return reviewerOutcome(record, gate ? 'codex' : 'claude');
 }
@@ -140,13 +151,15 @@ async function reviewer(jobs: JobStore, job: Job, childId: string): Promise<Sett
 // passes): a stop makes each needs_human; a clean round leaves none blocking (each a pass, its
 // findings kept); a Fix round with no blocking reviewer (the factory's own items, the ledger's
 // pending fixes) gives the first planned reviewer the round's Fix item, so the join takes review_fix.
+// The gate of a round its token budget held (outcome.gateHeld): heldGate.
 export async function roundReviewers(jobs: JobStore, job: Job, checkpoint: WorkflowCheckpointV1, join: JoinRecord, outcome: StepOutcome): Promise<Map<string, Settled>> {
   const reviewers = new Map<string, Settled>();
   for (const childId of join.plan.childIds) {
-    if (checkpoint.attempts[join.childAttempts[childId]!]?.disposition !== 'active') {
+    const attempt = checkpoint.attempts[join.childAttempts[childId]!];
+    if (attempt?.disposition !== 'active') {
       continue;
     }
-    const own = await ranReviewer(jobs, job, childId, undefined); // a failed record's measured usage kept, a skipped gate a proven zero
+    const own = childId === 'codex_gate' && outcome.gateHeld === true ? await heldGate(jobs, job, attempt) : await ranReviewer(jobs, job, childId, undefined); // a failed record's measured usage kept, a skipped gate a proven zero
     const status = outcome.status === 'needs_human' ? 'needs_human' : outcome.status === 'pass' ? 'pass' : own.outcome.status;
     reviewers.set(childId, { ...own, outcome: { ...own.outcome, status } });
   }

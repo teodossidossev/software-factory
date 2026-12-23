@@ -299,7 +299,11 @@ test('Pause while the evidence check runs, in a workspace without a last review 
     },
   });
   try {
-    await until('the evidence check', async () => (await checkpointOf(w))?.position.stepId === 'evidence', 60_000);
+    // Its attempt begins with a write of its own, after the one that moves the cursor to the step.
+    await until('the evidence check', async () => {
+      const position = (await checkpointOf(w))?.position;
+      return position?.stepId === 'evidence' && position.attempt !== null;
+    }, 60_000);
     const cut = (await checkpointOf(w))!;
     const attempt = cut.position.attempt!;
     assert.deepEqual([cut.attempts[attempt]?.disposition, cut.decisions.last?.decision.source.stepId], ['active', 'mr_text']);

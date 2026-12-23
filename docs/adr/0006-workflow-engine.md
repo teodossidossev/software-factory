@@ -315,6 +315,13 @@ On 2026-12-12, the user approved the Part 3 and Parts 4–5 splits and their rec
 > - **One automatic attempt.** When a job stops for a technical failure, the factory tries once to go on before the job waits for the user (SF-506). The number of attempts is in the workflow file, 1 by default. There is none where the user has a choice to make, and none at an interrupted commit, hand-over or push.
 > - **A new session for every Fix.** Each Fix round starts a new Implementer session, in every workspace.
 
+> Amendment 2026-12-23: Pause and Resume in MR preparation (SF-520, coordinator default).
+>
+> - **Pause.** A job of the workflow engine can be paused in MR preparation, except while its commit is made or it is handed over. The step under way ends without a result. A test run is given up, and so is a wait for the test lane.
+> - **Resume.** The preparation goes on from the first step without a result. It takes no message. Checks, screenshots and an MR text that passed are not made again. A rewrite of the MR text that the guard asked for starts anew, with its count at zero.
+> - **A changed Task file.** The preparation goes on with the copy of the Task file that it began with. Resume reports the change.
+> - **What it is for.** `sf update` pauses such a job instead of waiting for it. It still waits for a commit, for a job of the classic engine in MR preparation and for a landing's own check.
+
 ## Consequences
 
 - Part 2's tickets (workflow files, overrides and snapshot, the evaluator, parallel groups and

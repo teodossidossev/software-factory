@@ -529,10 +529,12 @@ async function refreeze(w: World, change: (workflow: WorkflowSnapshotV1['workflo
   await writeFile(snapshotFile, `${JSON.stringify({ digest, payload }, null, 2)}\n`);
   await writeFile(checkpointFile, `${JSON.stringify({ ...JSON.parse(await readFile(checkpointFile, 'utf8')) as object, snapshot_digest: digest }, null, 2)}\n`);
 }
-// A copy of the job's folder as it is now, in a state directory of its own.
+// A copy of the job's folder as it is now, in a state directory of its own, without the runner's lock:
+// a runner that ends removes it during the copy.
 async function copied(w: World, name: string): Promise<World> {
   const jobs = new JobStore(join(temp, name));
-  await cp(w.jobs.dir('app', T), jobs.dir('app', T), { recursive: true });
+  const dir = w.jobs.dir('app', T);
+  await cp(dir, jobs.dir('app', T), { recursive: true, filter: (path) => path !== lockPath(dir) });
   return { ...w, jobs };
 }
 

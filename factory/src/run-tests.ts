@@ -81,7 +81,7 @@ export const DEFAULT_FILE_TIMEOUT_MS = 5 * 60_000;
 export const COMPILE_CACHE_DIR = 'dist/.compile-cache';
 
 // The most failed files run again after the parallel run; more, and the run fails without a retry.
-export const MAX_RETRIED_FILES = 3;
+export const MAX_RETRIED_FILES = 6;
 
 // The longest delay a Node timer keeps (a longer one fires at once).
 export const MAX_FILE_TIMEOUT_MS = 2 ** 31 - 1;

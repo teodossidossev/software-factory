@@ -29,7 +29,7 @@ import { type Job, JobStore, TERMINAL_STATES } from '../src/jobs.js';
 import { approvePlan } from '../src/plan-approval.js';
 import { resolveWorkspace, saveRegistry } from '../src/registry.js';
 import { TicketHistory } from '../src/ticket-history.js';
-import { runnerLauncher } from '../src/runner.js';
+import { lockPath, runnerLauncher } from '../src/runner.js';
 import { writeTask } from '../src/task-file.js';
 import { prepareWorkflowSnapshot, readVerifiedSnapshot, readWorkflowSnapshot, workflowSnapshotDigest, type WorkflowSnapshotV1, writeWorkflowSnapshot } from '../src/workflow-snapshot.js';
 import { skillClaim } from '../src/workflow-skills.js';
@@ -819,9 +819,11 @@ test('skills: a claimed job\'s pins stay frozen across overlay edits and source 
     await w.execution.resumePaused('app', 'K-9', '');
     assert.deepEqual((await readSnapshot(w, 'K-9')).payload, claimed);
     assert.deepEqual((await launched(w.jobs))?.pins, expected);
-    // A takeover: another machine receives the job folder; its launch reads the same pins.
+    // A takeover: another machine receives the job folder, without the runner's lock, which a runner
+    // that ends removes during the copy; its launch reads the same pins.
     const other = join(w.env.state, '..', 'takeover-state');
-    await cp(w.jobs.dir('app', 'K-9'), new JobStore(other).dir('app', 'K-9'), { recursive: true });
+    const folder = w.jobs.dir('app', 'K-9');
+    await cp(folder, new JobStore(other).dir('app', 'K-9'), { recursive: true, filter: (path) => path !== lockPath(folder) });
     assert.deepEqual((await launched(new JobStore(other)))?.pins, expected);
     assert.deepEqual(await reviewSelection(new JobStore(other)), ['frontend-design']);
     // A classic claim keeps /implement.

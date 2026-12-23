@@ -1220,6 +1220,24 @@ test('the guard refuses a Bash call in the background (SF-196): a factory turn w
   }
 });
 
+test('the guard refuses a Bash call with a bare wait in the command\'s own shell; the same commands in a subshell pass, and so does a call without a command', async () => {
+  const l = await homeLayout('denials-wait');
+  const denials = await pathDenials(homeScope(l));
+  const ask = (input: unknown, tool = 'Bash'): Promise<string | undefined> => guard(denials, l.own, tool, input);
+  const refusal = 'A `wait` without a process ID never returns here: the sandbox keeps two processes of its own in the same shell. Collect the IDs of yours (`pids="$pids $!"`) and use `wait $pids`, or put your commands and the `wait` in a subshell: `( a & b & wait )`.';
+  for (const command of ['a & b & wait', 'for i in 1 2; do a & done; wait; cat log']) {
+    assert.equal(await ask({ command }), refusal, command);
+    assert.equal(await ask({ command, timeout: 3_600_000, run_in_background: false }), refusal, command);
+    assert.equal(await ask({ command, run_in_background: true }), BACKGROUND_REFUSAL, command);
+    assert.equal(await ask({ command: `( ${command} )` }), undefined, command);
+    // The rule is Bash's alone.
+    assert.equal(await ask({ command }, 'Task'), undefined, command);
+  }
+  for (const input of [{ command: 'a & wait $!' }, {}, { command: 5 }, null, undefined, 'wait']) {
+    assert.equal(await ask(input), undefined, JSON.stringify(input));
+  }
+});
+
 test('the worktree\'s .git and agent configuration (SF-159): denied to Bash for writing when present, never for reading, no tool rule; the file-tool guard refuses every write tool there, by real path', async () => {
   const l = await layout('denials-agent-config');
   await writeFile(join(l.own, '.git'), 'gitdir: /elsewhere\n');

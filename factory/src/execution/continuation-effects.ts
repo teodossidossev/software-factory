@@ -10,6 +10,8 @@ import { readOwnFile } from '../decision-settings.js';
 import { FACTORY_PROBLEMS, type LedgerEntry, ruleItems, verdictTarget } from '../ledger.js';
 import { acceptedBefore, eachRecord, type ReviewItem, unacceptedItems } from '../review.js';
 import { itemFinding, type ResultFinding, type Scrub } from '../review-results.js';
+import type { ReviewerStep } from '../review-result-store.js';
+import { shareItems } from '../round.js';
 import { REVIEW_ROUND_CHILDREN, type ReviewRoundInputV1, type RoundChildV1 } from '../workflow-review-input.js';
 import type { PreparedRound } from './review-round.js';
 import { attemptProved, latestRound } from './workflow-dispatch-adapters.js';
@@ -300,7 +302,28 @@ export async function fixTurn(jobs: JobStore, job: Job, checkpoint: WorkflowChec
 }
 
 // Whether a continuation is a dispute's settlement, whose Fix is proved by fixTurn.
-const settlesDispute = (record: ContinuationRecord | undefined): boolean => record?.action === 'settle_findings' && record.route === 'workflow' && record.original_stop.code === DISPUTED && record.intent !== undefined;
+const settlesDispute = (record: ContinuationRecord | undefined): record is Extract<ContinuationRecord, { route: 'workflow' }> => record?.action === 'settle_findings' && record.route === 'workflow' && record.original_stop.code === DISPUTED && record.intent !== undefined;
+
+// Whether the Fix launch of a dispute's settlement (key) ended at a published stop, whatever its turn
+// left: job.json at a stop, the cursor still at the settlement's destination, and after the settlement's
+// own state row into working (its tags) one state row more: from working to that stop, of the same
+// iteration, with job.json's code. Throws, no proof, when job.json, the log or a line of it since that
+// row (it could be another state row) cannot be read.
+async function launchEnded(jobs: JobStore, { workspace, ticket }: Job, checkpoint: WorkflowCheckpointV1, key: string): Promise<boolean> {
+  const record = checkpoint.continuations?.[key];
+  const working = record?.intent?.effects.findLast((effect) => effect.kind === 'event' && effect.selector.startsWith('state/working/'));
+  const job = await jobs.read(workspace, ticket);
+  if (!settlesDispute(record) || working === undefined || job?.state !== 'needs_human' || job.error === undefined || record.destination_attempt === null || checkpoint.position.attempt !== record.destination_attempt) {
+    return false;
+  }
+  const effect = effectId('event', working.selector);
+  const lines = (await readFile(jobs.eventsPath(workspace, ticket), 'utf8')).split('\n').filter((line) => line !== '');
+  const at = lines.findLastIndex((line) => line.includes(`"continuation":"${key}"`) && line.includes(`"effect":"${effect}"`));
+  const [own, ...since] = (at < 0 ? [] : lines.slice(at)).map((line) => JSON.parse(line) as { iteration?: unknown; continuation?: unknown; effect?: unknown; state?: { from?: unknown; to?: unknown; error?: { code?: unknown } } });
+  const [stop, ...more] = since.filter((row) => row.state !== undefined);
+  return own?.continuation === key && own.effect === effect && own.state?.to === 'working' && more.length === 0
+    && stop?.state?.from === 'working' && stop.state.to === 'needs_human' && Number.isInteger(own.iteration) && stop.iteration === own.iteration && stop.state.error?.code === job.error.code;
+}
 
 // A launch's proof (journaledLaunch's binding: the workflow destination's attempt, else the job's
 // counter): a Fix turn by its keyed prompt (a dispute's settlement: by what its turn left, fixTurn),
@@ -410,11 +433,12 @@ async function probeGuardFix(ports: WorkflowPorts, job: Job): Promise<PendingGua
 
 // A journaled continuation reconciled (continuation-journal.ts's reconcileJournal, with the probes
 // the dispatch alone has: a Say's delivery by the journal's evidence, sayDelivered's journal; a
-// launch by its proof, launchProved; the written records by their saved input, a Fix's parts made
-// again from it) and, once every effect has its proof, finalized with its consumed request in one
-// write and a Say's request retired; a follow-up's rerun not published yet (unpublishedFollowUp) and a
-// dispute's settlement whose journal holds no publication (unpublishedSettlement) never are. True when
-// finalized; false leaves it open (its guards hold).
+// launch by its proof, launchProved, or a dispute's settlement's Fix ended at a published stop,
+// launchEnded; the written records by their saved input, a Fix's parts made again from it) and, once
+// every effect has its proof, finalized with its consumed request in one write and a Say's request
+// retired; a follow-up's rerun not published yet (unpublishedFollowUp) and a dispute's settlement whose
+// journal holds no publication (unpublishedSettlement) never are. True when finalized; false leaves it
+// open (its guards hold).
 export async function settleJournal(ports: WorkflowPorts, job: Job, store: WorkflowCheckpointStore, checkpoint: WorkflowCheckpointV1, key: string): Promise<boolean> {
   const { jobs } = ports.store;
   const dir = jobs.dir(job.workspace, job.ticket);
@@ -430,7 +454,8 @@ export async function settleJournal(ports: WorkflowPorts, job: Job, store: Workf
   const workspace = await ports.settings.resolve?.(job.workspace).catch(() => undefined);
   const done = await reconcileJournal(jobs, job, store, checkpoint, key, {
     say: (entry) => sayDelivered(dir, entry.selector, { sha256: entry.input_sha256!, continuation: key, journal: true }),
-    launch: (entry, input) => launchProved(jobs, job, checkpoint, key, entry.selector, input as { binding: string | number }),
+    launch: async (entry, input) => (await launchProved(jobs, job, checkpoint, key, entry.selector, input as { binding: string | number }))
+      || (entry.selector === 'fix' && (await launchEnded(jobs, job, checkpoint, key).catch((error: unknown) => (console.error(error), false)))),
     // The written records probed by their saved input; fix_added (a best-effort write) made again from it.
     ledger: async (_entry, input) => digestOf(await jobs.readLedger(job.workspace, job.ticket).catch(() => undefined)) === digestOf((input as { ledger: unknown }).ledger),
     gate_override: async (_entry, input) => (await jobs.readGateOverride(job.workspace, job.ticket, (input as { source_iteration: number }).source_iteration).catch(() => undefined))?.continuation === key,
@@ -580,6 +605,7 @@ const plain = ({ source: _source, ...finding }: ResultFinding): string => canoni
 
 // A reviewer's record as the job store writes it.
 const written = (record: unknown): string => `${JSON.stringify(record, null, 2)}\n`;
+const isItem = (item: ReviewItem | null): boolean => [item?.path, item?.problem, item?.expected, item?.reopens ?? ''].every((text) => typeof text === 'string'); // one it can read back
 
 // The files and digests the decision row of the iteration's last review stop recorded (none: a row
 // that was never written); unreadable when the rows cannot be read, or one that does not parse could
@@ -606,22 +632,32 @@ async function stopRow(jobs: JobStore, job: Job): Promise<ReadonlyMap<string, st
   return new Map();
 }
 
-// Whether a reviewer's record is the one the stop recorded (its digest). The items marked dropped
-// since, when the round was judged again, are taken off first, and only those a settlement explains
-// (they name an accepted risk of the ledger).
-function recordKept(text: string, record: SavedVerdict, digest: string, child: RoundChildV1, ledger: readonly LedgerEntry[], scrub: Scrub): boolean {
-  if (sha256(text) === digest) {
-    return true;
-  }
+// The items a reviewer's record marks dropped since the stop recorded it, when the round was judged
+// again; undefined unless each is an item and the record without them is the stop's (its digest).
+function droppedSince(text: string, record: SavedVerdict, digest: string, child: RoundChildV1, scrub: Scrub): ReviewItem[] | undefined {
   const { dropped, ...rest } = record;
-  if (!Array.isArray(dropped)) {
-    return false;
+  if (sha256(text) === digest || !Array.isArray(dropped) || !dropped.every(isItem)) {
+    return sha256(text) === digest ? [] : undefined;
   }
   const known = child.dropped.map(({ finding }) => plain(finding));
   const before = dropped.filter((item) => known.includes(plain(itemFinding(item, '', scrub))));
-  const explained = dropped.every((item) => before.includes(item) || [false, true].some((factory) => verdictTarget(ledger, item, factory)?.status === 'accepted_risk'));
-  return explained && [rest, { ...record, dropped: before }].some((each) => sha256(written(each)) === digest);
+  return [rest, { ...record, dropped: before }].some((each) => sha256(written(each)) === digest) ? dropped.filter((item) => !before.includes(item)) : undefined;
 }
+
+// A reviewer's record (name) proved by the stop's digest, and its droppedSince.
+interface ProvedVerdict { step: ReviewerStep; name: string; child: RoundChildV1; record: SavedVerdict; since: ReviewItem[] }
+
+// The first record with an item dropped since the stop that no settlement explains: one that names an
+// accepted risk of the ledger, itself or, one of the Claude review's, by its copy merged with the gate's
+// items (shareItems, on what the delta left of both): the gate's twin may name the entry for it.
+function unexplained(verdicts: readonly ProvedVerdict[], ledger: LedgerEntry[], scrub: Scrub): ProvedVerdict | undefined {
+  const judged = (step: ReviewerStep): ReviewItem[] => verdicts.filter((each) => each.step === step).flatMap(({ child, record }) =>
+    (record.items ?? []).filter((item) => !child.dropped.some(({ finding, reason }) => reason === 'delta' && plain(finding) === plain(itemFinding(item, '', scrub)))));
+  const accepted = (item: ReviewItem, factory = false): boolean => verdictTarget(ledger, item, factory)?.status === 'accepted_risk';
+  const merged = [...shareItems(judged('claude_review'), judged('codex_gate'), ledger).original].filter(([copy]) => accepted(copy)).map(([, item]) => canonical(item));
+  return verdicts.find(({ step, since }) => !since.every((item) => accepted(item) || accepted(item, true) || (step === 'claude_review' && merged.includes(canonical(item)))));
+}
+const notStopped = ({ step, name }: Pick<ProvedVerdict, 'step' | 'name'>): Proof => ({ reason: `the ${step} verdict (${name}) is not the one of the stopped round` });
 
 // Two captures of one round: the gate's place and each reviewer's part and result the same.
 const sameRound = (a: ReviewRoundInputV1, b: ReviewRoundInputV1): boolean => {
@@ -650,7 +686,7 @@ export async function roundProof(jobs: JobStore, job: Job, checkpoint: WorkflowC
   }
   const children = checkpoint.joins?.[attempt]?.childAttempts ?? {};
   const ledger = await jobs.readLedger(job.workspace, job.ticket);
-  const verdicts: Array<{ child: RoundChildV1; record: SavedVerdict }> = [];
+  const verdicts: ProvedVerdict[] = [];
   for (const [step, name] of [['claude_review', 'review.json'], ['codex_gate', 'gate.json']] as const) {
     const path = captured.citedPaths[step];
     const child = captured.round.children[step];
@@ -666,19 +702,21 @@ export async function roundProof(jobs: JobStore, job: Job, checkpoint: WorkflowC
       return { reason: `the record of the stop holds no digest of the ${step} verdict (${name})` };
     }
     const text = await readOwnFile(join(jobs.iterationDir(job.workspace, job.ticket, job.iteration), name)).catch(() => undefined);
-    let record: SavedVerdict | undefined;
+    let record: SavedVerdict | null | undefined;
     try {
-      record = text === undefined ? undefined : JSON.parse(text) as SavedVerdict;
-    } catch { // a record cut off is no proof
+      record = text === undefined ? undefined : JSON.parse(text) as SavedVerdict | null;
+    } catch { // a record cut off is no proof, nor is null below
       record = undefined;
     }
-    if (record?.result_attempt?.id !== child.result_attempt?.id || !recordKept(text!, record!, digest, child, ledger, scrub)) {
-      return { reason: `the ${step} verdict (${name}) is not the one of the stopped round` };
+    const since = !record || record.result_attempt?.id !== child.result_attempt?.id ? undefined : droppedSince(text!, record, digest, child, scrub);
+    if (since === undefined) {
+      return notStopped({ step, name });
     }
-    verdicts.push({ child, record: record! });
+    verdicts.push({ step, name, child, record: record!, since });
   }
-  if (!(await inputsKept(jobs, job, verdicts, ledger, scrub))) {
-    return { reason: 'the iteration\'s meta.json no longer gives the findings of the stopped round' };
+  const changed = unexplained(verdicts, ledger, scrub);
+  if (changed !== undefined || !(await inputsKept(jobs, job, verdicts, ledger, scrub))) {
+    return changed !== undefined ? notStopped(changed) : { reason: 'the iteration\'s meta.json no longer gives the findings of the stopped round' };
   }
   return (await attemptProved(jobs.dir(job.workspace, job.ticket), { ...checkpoint, position: { ...checkpoint.position, attempt } })) ? { captured } : { reason: 'a bound reviewer result changed or is missing' };
 }

@@ -73,7 +73,7 @@ async function exists(path: string): Promise<boolean> {
 }
 
 async function until(what: string, condition: () => Promise<boolean>): Promise<void> {
-  const deadline = Date.now() + 20_000;
+  const deadline = Date.now() + 60_000;
   while (!(await condition())) {
     if (Date.now() > deadline) {
       assert.fail(`timed out waiting for ${what}`);

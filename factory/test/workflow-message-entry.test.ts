@@ -158,13 +158,20 @@ async function assertEntry(w: World, at: Stop, to: string, atEntry = true): Prom
 // request retired, one user_action and one prompt of its own (sent: how many each had, a message sent
 // again because no turn had answered it).
 async function assertToldOnce(w: World, messages: number, sent: number[] = Array(messages).fill(1)): Promise<void> {
+  assert.equal(sent.length, messages);
+  await assertDelivered(w, sent);
+  assert.equal((await eventsOf(w.env, T)).filter((event) => event.type === 'user_action' && event.action === 'say').length, messages);
+}
+
+// assertToldOnce but for the user_actions: the continuations, the retired requests (goOns: those of a
+// held step's Go on beside them, which have no continuation) and the prompts.
+async function assertDelivered(w: World, sent: number[], goOns: string[] = []): Promise<void> {
   const says = Object.values((await checkpointOf(w)).continuations ?? {}).filter((record) => record.action === 'say');
-  assert.deepEqual(says.map((record) => [typeof record.continued_at, record.intent?.effects.filter((effect) => !effect.done)]), Array(messages).fill(['string', []]), JSON.stringify(says));
+  assert.deepEqual(says.map((record) => [typeof record.continued_at, record.intent?.effects.filter((effect) => !effect.done)]), sent.map(() => ['string', []]), JSON.stringify(says));
   const queue = (await readdir(join(w.dir, 'queue'))).sort();
-  assert.deepEqual(queue, says.map((record) => `.said-${record.input!.request_id}.json`).sort());
+  assert.deepEqual(queue, [...says.map((record) => record.input!.request_id), ...goOns].map((id) => `.said-${id}.json`).sort());
   const events = await eventsOf(w.env, T);
   assert.deepEqual(says.map(({ input }) => events.filter((event) => typeof event.prompt === 'string' && String(event.say).startsWith(`say: ${input!.request_id} `)).length), sent, 'the prompts of each message');
-  assert.equal(events.filter((event) => event.type === 'user_action' && event.action === 'say').length, messages);
 }
 
 // The one message told so far not proved delivered: its continuation open with its say effect alone
@@ -240,9 +247,16 @@ describe('a message at a stop without a Say edge', PARALLEL, () => {
       assert.ok(edge.route === 'workflow' && edge.decision.kind === 'back' && edge.decision.rule.kind === 'edge');
       assert.deepEqual([edge.decision.rule.edgeId, edge.decision.to, first.job.workflow_superseded], ['say_gate_failed_implement', 'implement', undefined]);
       assert.deepEqual([first.job.iteration, first.checkpoint.position.stepId, first.checkpoint.attempts[first.checkpoint.position.attempt!]!.disposition], [1, 'implement', 'active']);
+      const saysOf = async (): Promise<string[]> => (await eventsOf(w.env, T)).filter((event) => event.type === 'user_action' && event.action === 'say').map((event) => String(event.request));
+      const recorded = await saysOf();
       await say(w, 'Go on.');
+      // The held turn again: no continuation, its attempt replaced, no counter charged; the request retired, recorded as the user's, and no turn has its words.
       const second = await hold(3);
-      await assertEntry(w, first, 'implement');
+      assert.deepEqual([second.checkpoint.continuations, second.checkpoint.counters, second.checkpoint.position.stepId, second.job.iteration], [first.checkpoint.continuations, first.checkpoint.counters, 'implement', 1]);
+      assert.deepEqual([second.checkpoint.attempts[first.checkpoint.position.attempt!]!.disposition, second.job.workflow_superseded, second.checkpoint.superseded, second.snapshot], ['interrupted', undefined, undefined, first.snapshot]);
+      const [goOn, ...more] = (await saysOf()).slice(recorded.length);
+      assert.deepEqual([more, (await readdir(join(w.dir, 'queue'))).includes(`.said-${goOn}.json`)], [[], true]);
+      assert.match((await fakeLog(w.env)).at(-1)!.prompt, /^Continue where you stopped\./);
       await say(w, 'Check the reader first.');
       await started(w, 'fix');
       await assertEntry(w, second, 'fix');
@@ -250,8 +264,10 @@ describe('a message at a stop without a Say edge', PARALLEL, () => {
       await waitFor(w.served, T, 'ready_for_human_review', 2);
       await runnerGone(w);
       assert.deepEqual(begunSince(declared.checkpoint, await checkpointOf(w), FLOW), ['implement', 'implement', 'fix', 'review_round', 'mr_prep', 'mr_text']);
-      // The edge's message and the entry's, each answered before its turn's sign-in failed, are not sent again.
-      await assertToldOnce(w, 3);
+      // The edge's message, answered before its turn's sign-in failed, and the entry's: each sent once; the held Go on's request is retired beside theirs.
+      const says = await saysOf();
+      assert.deepEqual([says.length, says.filter((request) => request === goOn).length], [3, 1]);
+      await assertDelivered(w, [1, 1], [goOn!]);
     } finally {
       await stop(w.served);
     }

@@ -30,7 +30,7 @@ import { type CommandRoute, type EngineSelector, runEngine } from './workflow-di
 import {
   attemptProved, authorizedAccept, commandFacts, comparisonRetryFrom, continuationAction, floorRetry, floorRetryAsked, openContinuation, originalStop, ownedRequest, stepHandler, stockEdge, verifiedUnavailable,
 } from './workflow-dispatch-adapters.js';
-import { contextOf, implementerStep, RECOVERY_INVALID, RECOVERY_INVALID_MESSAGE, type Recovery, stopInvalidRecovery, validateRecovery, type WorkflowPorts } from './workflow-dispatch-recovery.js';
+import { contextOf, RECOVERY_INVALID, RECOVERY_INVALID_MESSAGE, type Recovery, stopInvalidRecovery, validateRecovery, type WorkflowPorts } from './workflow-dispatch-recovery.js';
 import { settleNative, type SettlementContinuations } from './workflow-dispute-settlement.js';
 import { settleActive } from './workflow-sessions.js';
 
@@ -186,9 +186,9 @@ async function checkUnavailableAccept(ports: WorkflowPorts, job: Job, kind: Comm
 
 // The entry of a message at a stop that no Say edge takes, staged; undefined where the message keeps
 // the classic route: off needs_human, on a run the selector gives to the classic engine, at a position
-// that names no attempt, at a guarded stop (its own Retry is the workflow's), for Go on at a held review
-// round or MR preparation (which run the held step again), and with no Implementer step to enter. The
-// stop keeps the job's own error code, which its pickup compares (atOriginalStop). Refused before
+// that names no attempt, at a guarded stop (its own Retry is the workflow's), and with no Implementer
+// step to enter. Go on at an agent's hold never comes here: it runs the held step again (WorkflowSide.heldStep).
+// The stop keeps the job's own error code, which its pickup compares (atOriginalStop). Refused before
 // anything is staged: past the frozen budget; a message that is not the held request's, or whose request
 // is gone (invalid_state: nothing could prove its one delivery); a bound result of the source that does
 // not read back.
@@ -199,14 +199,12 @@ async function enter(site: CommandSite, job: Job, message: string, { snapshot, s
   if (job.state !== 'needs_human' || job.error === undefined || attempt === null || runEngine(site.select, job) !== 'workflow') {
     return undefined;
   }
-  // Loaded when asked: both modules read workflow-dispatch-recovery.ts as they load.
-  const [holds, { atGuardedStop }] = await Promise.all([import('./agent-holds.js'), import('./workflow-guarded-retry.js')]);
-  if (atGuardedStop(job) || (await holds.heldRoundGoOn(ports, job, message)) || (await holds.heldPreparation(jobs, job, message))) {
+  // Loaded when asked: the module reads workflow-dispatch-recovery.ts as it loads.
+  if ((await import('./workflow-guarded-retry.js')).atGuardedStop(job)) {
     return undefined;
   }
   const workflow = snapshot.payload.workflow;
-  const heldTurn = message.trim() === holds.GO_ON_MESSAGE && holds.atHeldStep(job) && (await holds.heldFrom(jobs, job)) === 'working' && implementerStep(workflow, checkpoint.position.stepId);
-  const to = heldTurn ? checkpoint.position.stepId : entryStep(workflow, checkpoint, job.iteration >= 1);
+  const to = entryStep(workflow, checkpoint, job.iteration >= 1);
   if (to === undefined) {
     return undefined;
   }

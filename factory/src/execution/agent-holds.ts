@@ -29,11 +29,16 @@
 //   (src/execution/workflow-skill-launch.ts), before its provider started. The native stop, with no
 //   decision request; it is no held step (atHeldStep): Restart with the current selection or Abort.
 //
-// Go on at the login hold, and the Retry of a sandbox refusal (its request's classic route, or the
-// native stop's Go on), run the held step again: the phase the stop was published from (the state
-// change's from in events.jsonl, heldFrom) tells which. A review round (awaiting_review) runs its
-// reviewers again (rerunHeldRound); any other phase (an Implementer turn, MR preparation) takes the
-// message as the Implementer's turn, after which the iteration is reviewed and prepared again.
+// Go on and Retry (sf retry at the native stop, the user's answer to a sandbox refusal's request) run
+// the held step again: the phase the stop was published from (the state change's from in events.jsonl,
+// heldFrom) tells which. On a run of the workflow engine the job goes back to that phase (heldPhase) and
+// the runner's own pickup goes on with the step, the run on its frozen workflow
+// (src/execution/workflow-dispatch-recovery.ts's heldStep): no command edge, no continuation, no pin. A
+// turn its sandbox refused never reached the agent: the same prompt goes again (refusedPrompt). A user's
+// message whose turn a hold ended waits there for one of these commands (awaitsHeldStep). A held Design
+// review keeps its own route (src/execution/workflow-design-proof.ts). On the classic engine a review
+// round runs its reviewers again (rerunHeldRound), MR preparation is prepared again (heldPreparation),
+// and an Implementer turn takes the words Go on as its message.
 import { createHash } from 'node:crypto';
 import { lstat, mkdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -41,11 +46,14 @@ import { writeFileAtomic } from '../atomic.js';
 import { FactoryError } from '../errors.js';
 import type { DecisionNote } from '../decision-records.js';
 import type { Job, JobState, JobStore } from '../jobs.js';
+import type { RunnerRequest } from '../runner.js';
+import type { WorkflowCheckpointV1 } from '../workflow-checkpoint-schema.js';
+import { atOriginalStop } from './continuation-effects.js';
 import { canonical, readVerifiedSnapshot } from '../workflow-snapshot.js';
 import { readOwnEvidence } from '../decision-settings.js';
 import type { WorkflowDecisionRequestV1 } from '../workflow-decision-records.js';
 import type { WorkflowDecision } from '../workflow-evaluator.js';
-import type { ClassicPair } from './workflow-dispatch.js';
+import type { ClassicPair, Phase } from './workflow-dispatch.js';
 import { stepHandler } from './workflow-dispatch-adapters.js';
 import { RECOVERY_INVALID, validateRecovery, type WorkflowPorts } from './workflow-dispatch-recovery.js';
 import { DECISION_REQUESTED, decisionRequestFor } from './workflow-decisions.js';
@@ -257,6 +265,83 @@ export const atHeldStep = (job: Pick<Job, 'state' | 'error'>): boolean => job.st
 
 // The message Tell it to go on sends (the dashboard's goon, sf say "Go on.").
 export const GO_ON_MESSAGE = 'Go on.';
+
+// The two commands that run the step of a workflow run's hold again (atHeldStep). requestId: Go on's own
+// queued request, retired as the command is taken: no turn is owed its words.
+export type HeldCommand = { kind: 'retry' } | { kind: 'go_on'; requestId: string };
+
+// The hold's command a runner request is, its queue ID given (a Go on that never was on the queue has none
+// to retire); undefined for any other request.
+export function heldCommand(request: RunnerRequest, id = ''): HeldCommand | undefined {
+  if (request.kind === 'say' && request.message.trim() === GO_ON_MESSAGE) {
+    return { kind: 'go_on', requestId: id };
+  }
+  return request.kind === 'retry' ? { kind: 'retry' } : undefined;
+}
+
+// Whether a request runs a hold's step again: Go on, sf retry, or the user's answer whose offer is a Retry.
+export function runsHeldStep(request: RunnerRequest, checkpoint: WorkflowCheckpointV1): boolean {
+  if (request.kind === 'resolve_decision') {
+    return checkpoint.decision_requests?.[request.request]?.request.offers.find((offer) => offer.action === request.action)?.handler === 'retry';
+  }
+  return heldCommand(request) !== undefined;
+}
+
+export const HELD_PHASE_UNKNOWN = 'The stopped step cannot be read from the job\'s log. Restart or Abort the job.';
+
+// The phase the step of the job's hold runs again in (heldFrom); refused (invalid_state) when the log
+// names none. cursor: the phase of the step the run stands at on its frozen workflow (phaseOf), which a
+// hold never leaves. A logged phase that is another is an earlier hold's of the same code, this one's
+// own change lost to a cut.
+export async function heldPhase(jobs: Pick<JobStore, 'eventsPath'>, job: Job, cursor: Phase | undefined): Promise<Phase> {
+  if (cursor === undefined || (await heldFrom(jobs, job)) !== cursor) {
+    throw new FactoryError('invalid_state', HELD_PHASE_UNKNOWN);
+  }
+  return cursor;
+}
+
+// Whether the message of an open continuation waits at an agent's hold for Go on or a Retry: the job
+// stands at the hold (its native stop, or its request's) and that is the end of the message's turn, not
+// the stop the message answered. A request's stop takes no message, so it is never the one answered;
+// at a native one, a journal that proves the message's change to working proves it left the stop it
+// answered, though the hold may have the same code (atOriginalStop compares the codes alone).
+export function awaitsHeldStep(job: Job, checkpoint: WorkflowCheckpointV1, key: string): boolean {
+  const record = checkpoint.continuations?.[key];
+  if (record?.action !== 'say') {
+    return false;
+  }
+  if (job.state === 'needs_human' && job.error?.code === DECISION_REQUESTED && job.error.message.startsWith(WORKFLOW_SANDBOX_STOP)) {
+    return true;
+  }
+  const left = record.intent?.effects.some((effect) => effect.kind === 'job_write' && effect.selector.startsWith('transition/working/') && effect.done) === true;
+  return atHeldStep(job) && (left || !atOriginalStop(job, checkpoint, record, key));
+}
+
+// The prompt of a turn its sandbox refused, which no session has seen: the last prompt of the job's
+// log, when it is of the iteration that turn makes and the turn's hold (the change from working into
+// needs_human with the sandbox's words) comes after it. Undefined in every other case: a session has
+// seen the prompt, or another turn's prompt came since. A log that cannot be read throws.
+export async function refusedPrompt(jobs: Pick<JobStore, 'eventsPath'>, job: Pick<Job, 'workspace' | 'ticket' | 'iteration'>): Promise<string | undefined> {
+  const text = await readFile(jobs.eventsPath(job.workspace, job.ticket), 'utf8').catch((error: NodeJS.ErrnoException) => {
+    if (error.code !== 'ENOENT') {
+      throw error;
+    }
+    return '';
+  });
+  let refused = false;
+  for (const line of text.split('\n').reverse()) {
+    try {
+      const { prompt, iteration, state } = JSON.parse(line) as { prompt?: unknown; iteration?: unknown; state?: { from?: unknown; to?: unknown; error?: { message?: unknown } } };
+      refused ||= state?.from === 'working' && state.to === 'needs_human' && typeof state.error?.message === 'string' && state.error.message.startsWith(WORKFLOW_SANDBOX_STOP);
+      if (typeof prompt === 'string') {
+        return refused && iteration === job.iteration + 1 ? prompt : undefined;
+      }
+    } catch { // a torn line is neither a prompt nor a state change: the search goes on
+      continue;
+    }
+  }
+  return undefined;
+}
 
 // Whether a message is Go on at a hold whose held step was a review round (heldFrom: awaiting_review):
 // a reviewer's own hold (atHeldStep), or a reviewer's after hook's guarded stop (atGuardedStop: its

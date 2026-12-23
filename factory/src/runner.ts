@@ -260,8 +260,8 @@ export async function heldSay(jobDir: string, id: string, retired = false): Prom
 // The held Says of this process, shared by runJob and the workflow's continuations
 // (src/execution/workflow-dispatch-adapters.ts): handed, those handed to the classic Say whose
 // message has not been seen delivered (their turn may still start here: never put back on the queue);
-// owed, those an open continuation still owes after its handler failed (kept held, not retired with
-// the refusal: the pickup delivers them by replaying the continuation).
+// owed, those an open continuation still owes after its handler failed or its turn ended at an agent's
+// hold (kept held, not retired with a refusal: a pickup off the hold replays the continuation).
 export const handedSays = new Set<string>();
 export const owedSays = new Set<string>();
 
@@ -476,8 +476,8 @@ export interface RunnerWork {
   // runner takes and before it takes a request; nothing for a classic job.
   recover(): Promise<void>;
   // The workflow's stock command continuations a cut left unreconciled, reconciled (the pickup's
-  // first step) before each request is applied; absent or nothing for a classic job.
-  reconcile?(): Promise<void>;
+  // first step) before each request is applied (request: that one); absent or nothing for a classic job.
+  reconcile?(request?: RunnerRequest): Promise<void>;
   // The journaled continuations that left their stop and whose effects all have their proof now,
   // finalized (no handler run again), before the runner lets go; absent or nothing for a classic job.
   finalize?(): Promise<void>;
@@ -585,7 +585,7 @@ export async function runJob(jobDir: string, work: RunnerWork, options: RunOptio
           let reply: RunnerReply;
           try {
             // A continuation a cut left (in this runner too) is reconciled before the request is judged.
-            await work.reconcile?.().catch((error: unknown) => console.error(error));
+            await work.reconcile?.(next.request).catch((error: unknown) => console.error(error));
             reply = { ok: true, result: (await sayScope.run(next.id, () => work.apply(next.request, next.id))) ?? {} };
           } catch (error) {
             if (!(error instanceof FactoryError)) {

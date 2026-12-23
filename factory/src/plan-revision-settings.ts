@@ -17,9 +17,9 @@ import type { CheckGate } from './task-check-settings.js';
 import type { CodexCheckSettings } from './task-check-codex.js';
 import type { PlanRevisionPatch } from './workflow-schema.js';
 
-// Where a value of the revision's policy comes from: the workspace overlay, workspaces.json, the
-// environment setting named, or the default.
-export type RevisionSource = 'overlay' | 'workspaces.json' | 'SF_CODEX_MODEL' | 'SF_CODEX_EFFORT' | 'default';
+// Where a value of the revision's policy comes from: the workspace overlay, the shared settings file,
+// workspaces.json, the environment setting named, or the default.
+export type RevisionSource = 'overlay' | 'shared' | 'workspaces.json' | 'SF_CODEX_MODEL' | 'SF_CODEX_EFFORT' | 'default';
 export type Sourced<T> = { value: T; source: RevisionSource };
 
 // The revision's policy with each value's source. rounds null: no cap known (the revision cannot
@@ -36,17 +36,20 @@ export interface SourcedRevisionPolicy {
 // The entry's plan_revision as the policy reads it; forceMajors undefined: the entry leaves it out.
 export type RegistryRevision = { rounds: number; forceMajors?: boolean };
 
-// The policy with its sources from the overlay's patch, the entry's plan_revision and the Codex
-// settings inherited (each undefined when its setting is not set).
-export function sourcedRevisionPolicy(patch: PlanRevisionPatch, registry: RegistryRevision | undefined, codex: { model: string | undefined; effort: string | undefined }): SourcedRevisionPolicy {
-  const overlay = <T>(value: T): Sourced<T> => ({ value, source: 'overlay' });
+// The policy with its sources from the merged patch, the entry's plan_revision and the Codex settings
+// inherited (each undefined when its setting is not set). shared: the fields of the patch that the
+// shared settings file set; the workspace overlay set the others.
+export function sourcedRevisionPolicy(
+  patch: PlanRevisionPatch, registry: RegistryRevision | undefined, codex: { model: string | undefined; effort: string | undefined }, shared: ReadonlyArray<keyof PlanRevisionPatch> = [],
+): SourcedRevisionPolicy {
+  const stated = <T>(field: keyof PlanRevisionPatch, value: T): Sourced<T> => ({ value, source: shared.includes(field) ? 'shared' : 'overlay' });
   const inherited = <T>(value: T | undefined, source: RevisionSource, otherwise: T): Sourced<T> => (value !== undefined ? { value, source } : { value: otherwise, source: 'default' });
   return {
-    enabled: patch.enabled !== undefined ? overlay(patch.enabled) : inherited(registry === undefined ? undefined : true, 'workspaces.json', false),
-    executor: patch.executor !== undefined ? overlay(patch.executor) : { value: 'codex', source: 'default' },
-    rounds: patch.rounds !== undefined ? overlay(patch.rounds) : inherited<number | null>(registry?.rounds, 'workspaces.json', null),
-    model: patch.model !== undefined ? overlay(patch.model) : inherited<string | null>(codex.model, 'SF_CODEX_MODEL', null),
-    effort: patch.effort !== undefined ? overlay(patch.effort) : inherited<string | null>(codex.effort, 'SF_CODEX_EFFORT', null),
+    enabled: patch.enabled !== undefined ? stated('enabled', patch.enabled) : inherited(registry === undefined ? undefined : true, 'workspaces.json', false),
+    executor: patch.executor !== undefined ? stated('executor', patch.executor) : { value: 'codex', source: 'default' },
+    rounds: patch.rounds !== undefined ? stated('rounds', patch.rounds) : inherited<number | null>(registry?.rounds, 'workspaces.json', null),
+    model: patch.model !== undefined ? stated('model', patch.model) : inherited<string | null>(codex.model, 'SF_CODEX_MODEL', null),
+    effort: patch.effort !== undefined ? stated('effort', patch.effort) : inherited<string | null>(codex.effort, 'SF_CODEX_EFFORT', null),
     force_majors: inherited(registry?.forceMajors, 'workspaces.json', false),
   };
 }

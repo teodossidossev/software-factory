@@ -1343,7 +1343,7 @@ test('workflow client: the details\' Model and Effort say each value and where i
     'planning:', '  task_check: {codex: {model: gpt-file, effort: medium}}', '  plan_revision: {model: gpt-file, effort: medium}', 'steps:', '  codex_gate: {model: gpt-file, effort: medium}',
   ]), codexOwn);
   assert.deepEqual([pair(file, 'codex_gate'), pair(file, 'plan:task_check', codexNames), pair(file, 'plan:plan_revision', codexNames)], [
-    ['gpt-file (this step)', 'medium (this step)'], ['gpt-file (Workspace overlay)', 'medium (Workspace overlay)'],
+    ['gpt-file (this step, Workspace overlay)', 'medium (this step, Workspace overlay)'], ['gpt-file (Workspace overlay)', 'medium (Workspace overlay)'],
     ['gpt-file (Workspace overlay: planning.plan_revision.model)', 'medium (Workspace overlay: planning.plan_revision.effort)'],
   ]);
 });

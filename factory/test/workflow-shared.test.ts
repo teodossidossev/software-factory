@@ -338,7 +338,7 @@ test('every reader of a workspace without a file goes by the shared one: the pla
   const broken = await runCli(env, ['workflow', 'validate', 'app']);
   assert.deepEqual([broken.code, broken.stdout, broken.stderr], [1, '', `${at(SHARED, `${shared}limits: {calibrated_budget: true}\n`, 'calibrated_budget')}: limits.calibrated_budget: Set per workspace: the shared settings file cannot set limits.calibrated_budget.\n`]);
   // Preview has a place only for a problem in the draft.
-  assert.deepEqual(await previewWorkflowOverlay('app', file('shared'), service), { valid: false, diagnostic: { code: 'overlay_invalid', message: 'Set per workspace: the shared settings file cannot set limits.calibrated_budget.' } });
+  assert.deepEqual(await previewWorkflowOverlay('app', file('shared'), service), { valid: false, diagnostic: { code: 'overlay_invalid', message: `${SHARED}: Set per workspace: the shared settings file cannot set limits.calibrated_budget.` } });
   assert.ok((await runCli(env, ['help'])).stdout.includes('workflows/_shared.yaml'));
 });
 

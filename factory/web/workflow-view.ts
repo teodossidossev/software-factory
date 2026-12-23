@@ -1,7 +1,7 @@
 // workflow-view.js, the dashboard's script right after workflow-planning.js (DASHBOARD_SCRIPTS in
 // src/dashboard.ts), built from web/workflow-view.ts into dist/web/: the Workflow page (#workflow),
 // beside Goals. "How a ticket reaches main": a registered workspace's effective workflow (its
-// template with the workspace's overlay, api/workflows) on one rail from the request to the
+// template with the shared settings and the workspace's overlay, api/workflows) on one rail from the request to the
 // hand-over, drawn by workflow-planning.js: the planning, the Start rule and the job. Above it "Who
 // does what", whose chips highlight an actor's rows, and Show step IDs; at the top right the
 // workspace, Edit and Show YAML. Beside the rail a sticky panel: "Where you act", links to the
@@ -213,12 +213,17 @@ const WF_FIELDS: Readonly<Record<string, string>> = {
 };
 const WF_FLOORS: Readonly<Record<string, string>> = { tests: 'the tests must pass', e2e: 'the end-to-end specs must pass', review: 'a review must pass', evidence: 'the evidence must be there' };
 
-// An agent step's model or effort with where it comes from: the step's own literal ("this step"),
-// else its action's setting, else what decides without them (wpUnsetText).
+// A settings file in words, by the source a value names.
+const WF_FILES = { shared: 'Shared settings', overlay: 'Workspace overlay' } as const;
+
+// An agent step's model or effort with where it comes from: the step's own literal ("this step", with
+// the settings file that set it unless it is the template's), else its action's setting, else what
+// decides without them (wpUnsetText).
 function wfAgentText(shown: WfShown, step: WorkflowViewStep, field: WpField): string {
   const literal = step[field];
   if (literal !== null) {
-    return `${wpFieldWords(field, literal)} (this step)`;
+    const file = step[`${field}_in`];
+    return `${wpFieldWords(field, literal)} (this step${file ? `, ${WF_FILES[file]}` : ''})`;
   }
   const setting = wpBoundSetting(shown, step, field);
   return setting !== undefined && setting.value !== null ? wfSettingText(setting, '', (value) => wpFieldWords(field, String(value)))
@@ -273,7 +278,7 @@ function wfCheckRules(stage: WorkflowViewPlanningStage, shown: WfShown): Array<[
   const majors = wpSetting(shown, 'plan_revision.force_majors');
   const revision = shown.planning?.stages.find((item) => item.revision_policy !== null)?.revision_policy;
   if (rounds !== undefined || revision != null) {
-    const cap = revision?.rounds.source === 'overlay' ? `${revision.rounds.value} (planning.plan_revision.rounds, Workspace overlay)`
+    const cap = revision?.rounds.source === 'overlay' || revision?.rounds.source === 'shared' ? `${revision.rounds.value} (planning.plan_revision.rounds, ${WF_FILES[revision.rounds.source]})`
       : rounds === undefined || rounds.value === null ? null : wfSettingText(rounds, '');
     const force = majors !== undefined && majors.value !== null ? wfSettingText(majors, 'no')
       : revision == null ? null : 'no (plan_revision.force_majors, default)';
@@ -293,14 +298,14 @@ const WP_EXECUTORS: Readonly<Record<string, string>> = {
   default: 'Claude; Codex beside it when SF_TASK_CHECK_CODEX is auto and the ticket\'s planner is Claude Code or the Task\'s text was not last written by ChatGPT (the default rule)',
 };
 
-// One policy value with where it comes from: "<value> (Workspace overlay)" for what the overlay
-// states, "<value> (inherited from <setting>)" for a setting set in the environment, "<value>
-// (inherited from the default)" otherwise, naming the setting left unset. unset: the words of a
-// value left to the executor's own default.
+// One policy value with where it comes from: "<value> (Workspace overlay)" or "<value> (Shared
+// settings)" for what a settings file states, "<value> (inherited from <setting>)" for a setting set
+// in the environment, "<value> (inherited from the default)" otherwise, naming the setting left
+// unset. unset: the words of a value left to the executor's own default.
 function wpPolicyText(item: WorkflowViewPolicyValue, unset: string, words: (value: string) => string = (value) => value): string {
   const value = item.value === null ? unset : words(item.value);
-  if (item.from === 'overlay') {
-    return `${value} (Workspace overlay)`;
+  if (item.from === 'overlay' || item.from === 'shared') {
+    return `${value} (${WF_FILES[item.from]})`;
   }
   if (item.from === 'setting') {
     return item.value === null && item.setting !== null ? `${item.setting} decides; its value is not known here` : `${value} (inherited from ${item.setting ?? 'its setting'})`;
@@ -331,13 +336,13 @@ function wpPolicyRows(policy: WorkflowViewCheckPolicy): Array<[string, string]> 
 type WpRevisionValue = WorkflowViewRevisionPolicy[keyof WorkflowViewRevisionPolicy];
 
 // One value of the plan revision's policy with its setting's name and where it comes from: "<value>
-// (Workspace overlay: planning.plan_revision.<field>)" for what the overlay states, "<value>
-// (workspaces.json: <name>)", "<value> (inherited from SF_CODEX_MODEL)" for a setting set in the
+// (Workspace overlay: planning.plan_revision.<field>)" for what the overlay states ("Shared settings"
+// for the shared file), "<value> (workspaces.json: <name>)", "<value> (inherited from SF_CODEX_MODEL)" for a setting set in the
 // environment, else "<value> (default: <why>)". unset: the words of a value left null.
 function wpRevisionText(item: WpRevisionValue, field: string, registry: string, unset: string, why: string): string {
   const value = item.value === null ? unset : typeof item.value === 'boolean' ? (item.value ? 'on' : 'off') : String(item.value);
-  if (item.source === 'overlay') {
-    return `${value} (Workspace overlay: planning.plan_revision.${field})`;
+  if (item.source === 'overlay' || item.source === 'shared') {
+    return `${value} (${WF_FILES[item.source]}: planning.plan_revision.${field})`;
   }
   if (item.source === 'workspaces.json') {
     return `${value} (workspaces.json: ${registry})`;
@@ -611,7 +616,8 @@ function wfYaml(shown: WfShown): HTMLElement {
   const pane = el('section', 'wf-def');
   pane.setAttribute('aria-label', 'Show YAML');
   pane.hidden = !wf.yaml;
-  pane.append(el('h3', '', 'Show YAML'), el('p', 'muted fs12', `Read-only: template ${shown.template_id}, schema version ${shown.schema_version}, ${shown.overlay ? 'with the workspace overlay' : 'no workspace overlay'}; without command bodies, credentials or settings' values.`));
+  const files = [...(shown.shared ? ['the shared settings'] : []), ...(shown.overlay ? ['the workspace overlay'] : [])];
+  pane.append(el('h3', '', 'Show YAML'), el('p', 'muted fs12', `Read-only: template ${shown.template_id}, schema version ${shown.schema_version}, ${files.length === 0 ? 'no workspace overlay' : `with ${files.join(' and ')}`}; without command bodies, credentials or settings' values.`));
   const list = el('ol', 'wf-yaml');
   shown.yaml.replace(/\n$/, '').split('\n').forEach((text, index) => {
     const line = el('li');

@@ -206,7 +206,7 @@ export async function sayDelivered(jobDir: string, id: string, bound?: { sha256:
 }
 
 // An SDK message that answers a turn: an assistant message without error, or a successful result.
-function answered(message: unknown): boolean {
+export function answered(message: unknown): boolean {
   const sdk = typeof message === 'object' && message !== null ? message as { type?: unknown; error?: unknown; subtype?: unknown; is_error?: unknown } : undefined;
   return (sdk?.type === 'assistant' && sdk.error === undefined) || (sdk?.type === 'result' && sdk.subtype === 'success' && sdk.is_error === false);
 }

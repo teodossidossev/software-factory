@@ -637,14 +637,18 @@ test('a Simplify on a Task with duplicate Fix headings whose runner is SIGKILLed
 });
 
 // Says at a failed test run, the runner killed right after a marked prompt was recorded (before its
-// answer): one Say cut between its prompt and its response; two identical Says queued together, cut
-// between their deliveries (the second's prompt: the first answered, the second not). The second is
-// admitted while the first's turn can still run in this runner (a Say handed on here guards nothing).
-// The restart delivers each held request once by its own marker (a redelivery on a fresh attempt),
-// each retired on its own.
+// answer): one Say cut between its prompt and its response, which the restart delivers again; two
+// identical Says queued together, cut between their deliveries (the second's prompt: the first
+// answered, the second not). The second is admitted while the first's turn still works after its
+// answer, which closed the first's continuation: the second is a message to any working job, so the
+// restart does not go on by itself. The job stops with serve_restarted, the first retired, the second
+// held; one more Say sends the held one first (a redelivery on a fresh attempt), then its own words.
+// Each request is delivered by its own marker and retired on its own.
 for (const [index, says] of [1, 2].entries()) {
-  test(`${says === 1 ? 'a Say' : 'two identical Says queued together'} whose runner is SIGKILLed right after ${says === 1 ? 'its' : 'the second\'s'} marked prompt: each delivered by its own marker on an attempt of its own, retired on its own; a second pickup adds nothing`, TIMEOUT, async () => {
-    const turns = [{ write: { 'a.txt': '1\n' } }, { write: { 'a.txt': '2\n' }, text: 'fix 1' }, { write: { 'a.txt': '3\n' }, text: 'fix 2' }, ...Array.from({ length: 6 }, (_, n) => ({ write: { 'a.txt': `${4 + n}\n` }, text: 'told' }))];
+  test(`${says === 1 ? 'a Say' : 'two identical Says queued together'} whose runner is SIGKILLed right after ${says === 1 ? 'its' : 'the second\'s'} marked prompt: ${says === 1 ? '' : 'the job stops with serve_restarted, the second held until one more Say; '}each delivered by its own marker on an attempt of its own, retired on its own; a second pickup adds nothing`, TIMEOUT, async () => {
+    // Of two, the first's turn works on after its answer: its continuation is closed, and the second admitted, meanwhile.
+    const turns = [{ write: { 'a.txt': '1\n' } }, { write: { 'a.txt': '2\n' }, text: 'fix 1' }, { write: { 'a.txt': '3\n' }, text: 'fix 2' }, ...Array.from({ length: 6 }, (_, n) => ({ write: { 'a.txt': `${4 + n}\n` }, text: 'told', ...(says === 2 && n === 0 ? { hangTool: { endAfterMs: 3_000 } } : {}) }))];
+    const sent = says === 1 ? 1 : 3; // with the one more Say after the stop
     const { env, jobs, mark, served } = await stoppedAt(`kill-say-${index}`, 'prompt', { test_command: 'echo two tests failed; exit 1' }, turns, Array.from({ length: 6 }, () => CLEAN), 'tests_failed', {}, says - 1);
     const queue = join(jobs.dir('app', 'K-1'), 'queue');
     try {
@@ -654,24 +658,45 @@ for (const [index, says] of [1, 2].entries()) {
     } finally {
       await stop(served);
     }
+    const idsOf = (names: string[], prefix: string): string[] => names.filter((name) => name.startsWith(prefix)).map((name) => name.slice(prefix.length, -'.json'.length));
+    let order: string[] | undefined; // of two: the requests as their marked prompts must follow each other, the last Say's added below
     const restarted = await serve(env);
     try {
+      if (says === 2) {
+        const stopped = await settled(jobs, (job) => job.state === 'needs_human');
+        assert.deepEqual([stopped.error?.code, stopped.iteration], ['serve_restarted', 3]);
+        await finalized(jobs, 'say');
+        const names = await readdir(queue);
+        const [first, second] = [idsOf(names, '.said-'), idsOf(names, '.say-')];
+        assert.deepEqual([first.length, second.length], [1, 1], names.join(' '));
+        order = [first[0]!, second[0]!, second[0]!];
+        const more = await runCli(env, ['say', 'app', 'K-1', 'Go on.']);
+        assert.equal(more.code, 0, more.stdout + more.stderr);
+      }
       await settled(jobs, (job) => job.state === 'needs_human' && job.iteration > 3);
-      await eventually('every request retired', async () => (await readdir(queue)).filter((name) => name.startsWith('.said-')).length === says);
+      await eventually('every request retired', async () => idsOf(await readdir(queue), '.said-').length === sent);
     } finally {
       await stop(restarted);
     }
     const names = await readdir(queue);
-    const retired = names.filter((name) => name.startsWith('.said-')).map((name) => name.slice('.said-'.length, -'.json'.length));
-    assert.deepEqual([retired.length, names.filter((name) => name.startsWith('.say-') || (name.endsWith('.json') && !name.startsWith('.'))).length], [says, 0], names.join(' '));
+    const retired = idsOf(names, '.said-');
+    assert.deepEqual([retired.length, names.filter((name) => name.startsWith('.say-') || (name.endsWith('.json') && !name.startsWith('.'))).length], [sent, 0], names.join(' '));
     const events = await eventsOf(jobs);
+    if (order !== undefined) {
+      // The first once, the second cut and sent again before the last one's own words, no attempt shared.
+      const marked = events.filter((event) => typeof event.say === 'string');
+      order.push(retired.find((id) => !order!.includes(id))!);
+      assert.deepEqual(marked.map((event) => (event.say as string).split(' ')[1]), order);
+      assert.equal(new Set(marked.map((event) => event.attempt)).size, marked.length);
+      assert.deepEqual(marked.map((event) => (event.prompt as string).includes('Go on.')), [false, false, false, true]);
+    }
     for (const id of retired) {
       // Its marked prompts (a redelivery's among them), and an answer of one of their own attempts.
       const prompts = events.filter((event) => typeof event.say === 'string' && (event.say as string).startsWith(`say: ${id}`));
       const attempts = new Set(prompts.map((prompt) => prompt.attempt));
       assert.ok(prompts.length >= 1 && events.some((event) => typeof event.message === 'object' && (event.message as { type?: string }).type === 'assistant' && attempts.has(event.attempt as string)), `${id}: ${JSON.stringify(prompts)}`);
     }
-    assert.equal(events.filter((event) => event.type === 'user_action' && event.action === 'say').length, says);
+    assert.equal(events.filter((event) => event.type === 'user_action' && event.action === 'say').length, sent);
     const before = await logs(jobs);
     const again = await serve(env);
     try {

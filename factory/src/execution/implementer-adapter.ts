@@ -8,7 +8,8 @@
 // working turn's failure reports, or the usage limit of a classic MR preparation's MR text or conflict
 // turn (its absolute reset, shared with the park), and the receipt removed (a fused run's stamped turn
 // whose record could not be written settled as unknown: settleUnrecordedTurn);
-// the SDK messages go to events.jsonl scrubbed of the login's secrets. A record or a
+// the SDK messages go to events.jsonl scrubbed of the login's secrets; the first one that answers a
+// workflow continuation's prompt closes that continuation (#closeContinuation). A record or a
 // receipt that cannot be written is logged as one line and changes nothing of the classic routing.
 import type { SDKMessage } from '@anthropic-ai/claude-agent-sdk';
 import { readFile, stat } from 'node:fs/promises';
@@ -19,6 +20,7 @@ import { type Job, now } from '../jobs.js';
 import { rebaseInProgress } from '../mr.js';
 import { Redactor, scrubCredentials } from '../redact.js';
 import type { Workspace } from '../registry.js';
+import { answered } from '../runner.js';
 import { resultGapLine } from '../review-result-store.js';
 import { pathDenials } from '../sandbox-denials.js';
 import { factoryTokens } from '../secrets.js';
@@ -36,9 +38,11 @@ import { admittedLaunch, TURN_HANDLERS } from './workflow-stock-launch.js';
 import { FactoryError } from '../errors.js';
 import { activeAttempts, type WorkflowCheckpointV1 } from '../workflow-checkpoint-schema.js';
 import { readVerifiedSnapshot } from '../workflow-snapshot.js';
+import { finalizeJournals } from './continuation-effects.js';
+import { withoutRefused } from './workflow-decision-continue.js';
 import { stepHandler } from './workflow-dispatch-adapters.js';
 import { jobEngine, runEngine } from './workflow-dispatch.js';
-import { checkpointStore } from './workflow-dispatch-recovery.js';
+import { checkpointStore, validateRecovery } from './workflow-dispatch-recovery.js';
 import { attemptSessions, identityOf, settleSessions } from './workflow-sessions.js';
 import { turnModel, type TurnSelection } from './workflow-step-model.js';
 import { admitConflictTurn } from '../turn-admission.js';
@@ -266,6 +270,9 @@ class ImplementerAdapter {
   #selected: TurnSelection | undefined;
   // The turn running, as its dequeue recorded it; undefined when the job could not be read.
   #turn: { attempt: string; iteration: number; kind: TurnKind } | undefined;
+  // The attempt of the turn running while its prompt carries a workflow continuation (its launch, or
+  // a Say's continuation) the provider has not answered yet; undefined otherwise.
+  #carrying: string | undefined;
 
   constructor(ports: AdapterPorts, job: Job, workspace: Workspace, idle: (outcome: IdleOutcome) => Promise<void>) {
     this.#ports = ports;
@@ -408,6 +415,7 @@ class ImplementerAdapter {
     // mr_conflict: MR preparation's conflict turn, which counts toward the iteration's time (src/iteration-time.ts).
     const conflict = current?.state === 'preparing_mr' && current.mr_conflict_turn;
     await jobs.appendEvent(this.#name, this.#ticket, { ts: now(), iteration: this.#iteration, prompt, by, ...(said !== undefined ? { said } : {}), ...(say !== undefined ? { say } : {}), ...(sent !== undefined ? { images: sent } : {}), ...(conflict ? { mr_conflict: true as const } : {}), ...(attempt !== undefined ? { attempt } : {}), ...(launch !== undefined ? { launch } : {}) });
+    this.#carrying = launch !== undefined || / continuation: /.test(say ?? '') ? attempt : undefined;
     this.#start = await this.#worktreeState(current);
     // A prompt sent starts a new chain: the continuations of the last one no longer show.
     if (continued === 0 && current?.turn_limit !== undefined) {
@@ -421,6 +429,11 @@ class ImplementerAdapter {
     const { stateDir } = this.#ports.settings.config;
     // No image bytes in events.jsonl: a Read of an image returns them; no secret of the login either.
     await jobs.appendEvent(this.#name, this.#ticket, { ts: now(), iteration: this.#iteration, message: scrubbed(withoutImageData(message)) as SDKMessage, ...(attempt !== undefined ? { attempt } : {}) });
+    if (attempt !== undefined && attempt === this.#carrying && answered(message)) {
+      // Once for each prompt, its answer's record written (the proof reads it there). Queued, not awaited, as #recordSession.
+      this.#carrying = undefined;
+      void this.#closeContinuation().catch((error: unknown) => console.error(error));
+    }
     if (message.type === 'system' && message.subtype === 'init' && message.permissionMode === this.session.permissionMode) {
       // Queued, not awaited: the session must never wait for the lock (abort holds it while
       // it closes the session).
@@ -430,6 +443,22 @@ class ImplementerAdapter {
     if (message.type === 'system' && message.subtype === 'init' && !message.slash_commands.includes(IMPLEMENT_SKILL) && !(await pinBearing(this.#dir)) && (await jobSkills(stateDir, jobs.eventsPath(this.#name, this.#ticket))).roles.implementer.includes(IMPLEMENT_SKILL)) {
       await this.#recordSkillMissing();
     }
+  }
+
+  // The provider answered a continuation's prompt: the job's journaled continuations whose effects all
+  // have their proof now are closed as the runner closes them before it ends (finalizeJournals; no
+  // handler runs), so the job takes commands while the turn goes on. One left open, or a failure (a
+  // job.json that cannot be read among them: rejected, never taken for a job that is gone), is the
+  // gate's at the turn's end.
+  #closeContinuation(): Promise<void> {
+    return this.#ports.locks.locked(async () => {
+      const job = await this.#ports.store.jobs.read(this.#name, this.#ticket);
+      if (job?.created_at !== this.#createdAt || (this.#ports.settings.engine ?? jobEngine)(job) !== 'workflow') {
+        return;
+      }
+      const { checkpoint } = await validateRecovery(this.#ports, job);
+      await (checkpoint === undefined ? undefined : finalizeJournals(this.#ports, job, withoutRefused(job, checkpoint)));
+    });
   }
 
   // The worktree's state for the turn limit; undefined (no change seen) when Git fails.

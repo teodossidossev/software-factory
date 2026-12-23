@@ -65,14 +65,14 @@ rule changes, change it here, through a pull request like any other change.
      file with the findings and your decisions on them.
   In a trial of four writers on one brief, `gpt-6.2-sol` had 1 major at the first check in 5 minutes
   of writing, a Claude subagent 3 in 29 minutes, and the Terra model 1 blocker and 5 majors.
-- **Reviewers (experiment from the merge of SF-131, two weeks).** The Codex gate is the main
-  reviewer; the Claude review runs only on tickets with `review: claude` in the front matter
-  (`SF_CLAUDE_REVIEW=ticket`), and review rounds without progress are capped at 3
-  (`SF_MAX_ITERATIONS`). Give `review: claude` to risky tickets: authentication, the sandbox, the state format, and the product
-  tickets the user names. At the cap, Accept takes the iteration with its open findings listed on
-  the job's Merge request screen. After the two weeks, open Stats over the experiment's days, read the "Claude review
-  on/off" table and report to the user, per arm, the cost per delivered ticket, the Codex findings
-  per job and the aborts; then decide with the user whether it stays.
+- **Reviewers.** The Codex gate reviews every ticket. The Claude review runs only on tickets with
+  `review: claude` in the front matter (`SF_CLAUDE_REVIEW=ticket`): give it to every change of the
+  workflow engine, authentication, the sandbox or the state format, and to the product tickets the
+  user names. At the cap of rounds, Accept takes the iteration with its open findings listed on the
+  job's Merge request screen; it needs the user's yes.
+- **A Review brief names what is out of scope.** The reviewers take it literally. "Check that no wait
+  can last forever" brought a finding for every lock that another process might never let go, and
+  each fix made the next one (SF-519). Say which failures of other processes the Task leaves aside.
 - **Placeholders.** No company or person names in this repository's Task files, MR texts and
   commits. Use placeholders: `product-frontend` for a repository, `ABC-n` for a ticket, "the user"
   for a person.
@@ -138,11 +138,14 @@ rule changes, change it here, through a pull request like any other change.
     what waits for the user, what stopped and why), then start it again. When it exits 1 (sf serve
     stopped, is updating or did not answer), start it again once `sf info` answers. A "status?" in
     the chat still gets its answer in the chat.
-- At most three jobs run at once (the user's plan allows it since 2026-11-05).
+- How many jobs run at once is the user's decision (`sf queue limit N`): three, and five while the
+  holiday offer runs (until 2027-01-04).
 - The run queue starts tickets by itself (`sf queue add <ws> <ticket>`, `sf queue list`,
   `sf queue limit N`); it starts a ticket only when its plan check says ready or is not needed
   (`sf queue force` to override) and its `lands_after` tickets are merged.
-- When a job of `software-factory` is ready for review (`ready_for_human_review`):
+- A ready job of `software-factory` lands by itself (`auto_land`): its checks on the merge with main,
+  the merge, the branch's deletion and the archive of its job and Task file. While a landing's check
+  runs, merge nothing else: the check would have to run again. By hand, when a landing stopped:
   1. Do not edit its `mr.md`: the push must carry exactly the prepared commit's message (SF-080).
   2. `sf mr create software-factory <ticket>`, then `sf mr merge software-factory <ticket>`.
   3. Only after the merge succeeded: reset the job, move its Task file to
@@ -155,9 +158,12 @@ rule changes, change it here, through a pull request like any other change.
 - Add a new key to `workspaces.json` or `auth.env` only when no job that started before the install
   update is still running: a runner keeps the code it started with, and an unknown key stops it.
   Check it before the edit: every `cli.js run` process in `ps -eo pid,lstart,args` started after
-  the update. `sf update` drains by pausing and resuming the jobs, but a job in MR preparation
-  cannot be paused, so its runner keeps the old code until that step ends (SF-338 stopped with
-  `mr_failed` on 2026-12-04).
+  the update. `sf update` drains by pausing and resuming the jobs, those of the workflow engine in
+  MR preparation included (since SF-520). A landing's own check still holds it back.
+- **A landed fix is not in force until `sf update`** (`auto_land_update` is off). Before you answer a
+  decision, send a message or press Go on, read what the installed version does
+  (`git -C ~/.local/lib/software-factory log -1`): on 2026-12-23 an answer moved a job to the classic
+  engine although the repair was already on main. Install a fix for lost time at once.
 - A merge check that fails on main (a conflict, or the test command on the merge) leaves the job
   `pushed`, where `sf say` does not reach it. Fix it on the merge request's branch: one
   fast-forward commit by a fresh subagent (typecheck, check-code and the tests of the files it
@@ -172,6 +178,12 @@ rule changes, change it here, through a pull request like any other change.
 - When a job stops (`needs_human`), read the reason first. A gate that keeps finding ever narrower
   items is churn: send the one item worth fixing as a message, then Accept; do not pay for more
   rounds. A turn that hits the turn limit while making progress is resumed with a message.
+- **To tell a working job something,** pause it, wait for `paused`, then
+  `sf resume <ws> <ticket> "<message>"`. A Task file that you change while the job is paused goes to
+  the Implementer as a diff and to the reviewers as the new file. After every command at a stop, read
+  `workflow_superseded` in the job's `job.json`: it says when a job moved to the classic engine.
+- **When the same kind of finding comes back, look at the Task first.** A rule that is too strict or
+  that contradicts itself makes the rounds; change the rule and say so in the message.
 - **Follow through, above all with a deadline.** Every job sent off (`sf say`, `sf queue add`, a
   handover) gets a follower in the background at once:
   `~/.local/share/sf-coordinator/follow-job.sh -w <ws> <ticket> -- '<verification>'`. It waits for

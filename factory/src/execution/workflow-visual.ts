@@ -364,7 +364,7 @@ export interface VisualStepPorts {
   stop: StopPort;
 }
 
-// What comes after the visual gate let the job go on: the commit's delivery with its attempt.
+// What comes after the visual gate let the job go on: the commit's delivery with its attempt, or the Design review it waits for.
 export type AfterVisual = (job: Job, gated: GateAnswer) => Promise<void>;
 
 // The result file of an attempt, for a decision row's note.
@@ -502,7 +502,8 @@ export class VisualStep {
         this.#judge(current, attempt.id, published.judged);
       }
       const gated = await this.#ports.settings.steps?.gate(current, 'visual', outcome, { expect: ['last_review_triage', 'commit'], ...(published !== undefined ? { note: { results: [resultFile(iteration, attempt.id)] } } : {}) });
-      if (gated?.go === true) {
+      // A Design review after the capture waits to run: MR preparation starts it (the gate's answer handed on).
+      if (gated?.go === true || gated?.wait === 'design_review') {
         await next(gated.job, gated);
       }
     } catch (error) {

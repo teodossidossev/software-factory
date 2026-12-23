@@ -23,6 +23,7 @@ import { type JobStorePort, type LockPort, lockedJob, type SettingsPort } from '
 import type { MrContent } from './dto.js';
 import { cutOffError, mrFailure } from './errors.js';
 import { type DeliveryAttempt, handoverOutcome, openAttempt, settleDelivery } from './delivery-effects.js';
+import { checkBranchCommit, DESIGN_PROOF_REQUIRED } from './workflow-design-proof.js';
 import { HANDOVER_UNDONE } from '../review-results.js';
 
 // The states in which a job's sessions may run under Claude Code's sandbox, which binds the
@@ -224,9 +225,11 @@ export class HandoverPart {
     };
     try {
       const done = await this.#locks.gitLocked(job.workspace, async () => {
+        // Nothing of the checkout, the saved ref or the evidence changes for a branch that does not hold the very commit its design proof passed.
+        const tip = await checkBranchCommit(this.#store.jobs, job, workspace.workCheckout);
         await this.#freeConfig(job, workspace.workCheckout, 'handover');
         const input = {
-          checkout: workspace.workCheckout, worktree: job.worktree, ticket: job.ticket, branch: job.branch,
+          checkout: workspace.workCheckout, worktree: job.worktree, ticket: job.ticket, branch: job.branch, tip,
           saved: job.prepared_commit!, base: job.base_commit!, message: `${content.title}\n\n${content.body}`, at: now(), record,
         };
         // The delivery evidence of this transfer, for exactly its commit and time (src/ready-to-test.ts); never refuses it.
@@ -410,7 +413,7 @@ export class HandoverPart {
       const content = await this.#peers.mr.mrContent(job);
       const outcome = await this.handOver(job, workspace, content);
       if (!outcome.ok) {
-        if (outcome.error.code === 'handover_interrupted') {
+        if (outcome.error.code === 'handover_interrupted' || outcome.error.code === DESIGN_PROOF_REQUIRED) {
           // from: ready_for_human_review (check above; handOver keeps the state)
           await this.#store.transition(outcome.job, 'needs_human', 'hand_over', outcome.error, undefined, { by: handoverBy(retry) });
         } else if (retry || outcome.error.code === CONFIG_LOCKED_CODE) {

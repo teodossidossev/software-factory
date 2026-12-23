@@ -99,6 +99,38 @@ export interface AttemptRecord {
   // (src/execution/workflow-commit-conflict.ts): the refusal record's job-relative path and SHA-256, and
   // what it was bound to: the stamped turn, the Commit attempt, the snapshot and the workflow iteration.
   turn_refusal?: TurnRefusal;
+  // The tree a Design review judges, recorded before its reviewer runs: the only one its proof may pass.
+  design_tree?: string;
+  // A completed Design review's proof, written with its completion (only where the run's frozen
+  // policy has a principle to judge).
+  design_proof?: DesignProofV1;
+}
+
+// What a completed Design review proves: its run, snapshot, iteration, step and checkpoint attempt,
+// the tree recorded for it to judge (null: none), the attempt's own publication bound to it (null: none, an unavailable proof) and the
+// outcome of the effective result (after the step's hooks). Only pass lets a delivery go on
+// (src/execution/workflow-design-proof.ts).
+export interface DesignProofV1 {
+  version: 1;
+  workspace: string;
+  ticket: string;
+  created_at: string;
+  snapshot_digest: string;
+  iteration: number;
+  step: string;
+  attempt: string;
+  tree: string | null;
+  result: BoundResultRef | null;
+  outcome: 'pass' | 'findings' | 'unavailable';
+}
+
+// The delivered commit of a run whose delivery needs a design proof: its full OID beside the exact
+// passing commit result it was made by, an attempt of the run. classic: made by the classic fallback
+// of a run pinned to it, whose attempt the checkpoint does not hold.
+export interface DeliveredCommit {
+  result: BoundResultRef;
+  oid: string;
+  classic?: true;
 }
 
 // The sandbox refusal bound to a Commit's conflict turn (AttemptRecord.turn_refusal).
@@ -220,6 +252,11 @@ export interface WorkflowCheckpointV1 {
   // The run's budget warning, committed with the first settlement that reached a frozen warning
   // (src/workflow-checkpoint-budget.ts); absent: none reached.
   budget_warning?: BudgetWarning;
+  // The latest passing commit of a delivery that needs a design proof; absent reads as none.
+  delivered_commit?: DeliveredCommit;
+  // The commit the factory last left on the branch of such a run without delivering it (a rebase that
+  // stopped, a resolved conflict, a move that changed the tree): its own, not the user's, at a Restart.
+  branch_tip?: string;
 }
 
 // The actions a continuation carries out, and where it goes: the workflow's decision (its classic
@@ -300,6 +337,10 @@ const iteration = z.int().min(1);
 const sha256 = z.string().regex(SHA256);
 const commandSource = z.strictObject({ iteration, attempt: attemptId });
 const resultRefSchema = z.strictObject({ attempt: attemptId, path: z.string().min(1), step: z.enum([...RESULT_STEPS, ...DELIVERY_STEPS]), iteration, sha256 });
+const designProofSchema = z.strictObject({
+  version: z.literal(1), workspace: id, ticket: id, created_at: time, snapshot_digest: sha256, iteration, step: id, attempt: attemptId, tree: z.string().regex(COMMIT).nullable(),
+  result: resultRefSchema.nullable(), outcome: z.enum(['pass', 'findings', 'unavailable']),
+});
 const attemptRecord = z.strictObject({
   stepId: id, startedAt: time, usageKeys: z.array(provider), disposition: z.enum(['active', 'interrupted', 'completed']), artifacts: z.array(z.string()),
   adapterAttempt: attemptId.optional(), resultRef: resultRefSchema.optional(), sourceRef: commandSource.optional(),
@@ -309,6 +350,7 @@ const attemptRecord = z.strictObject({
   conflict_record: z.strictObject({ sha256 }).optional(),
   turn_stamp: z.strictObject({ role: z.literal('rebase'), turn: attemptId, at: time, iteration, iterations: count }).optional(),
   turn_refusal: z.strictObject({ path: z.string().regex(/^agent-refusals\/[0-9a-f]{32}\.json$/), sha256, turn: attemptId, attempt: attemptId, snapshot_digest: sha256, iterations: count }).optional(),
+  design_tree: z.string().regex(COMMIT).optional(), design_proof: designProofSchema.optional(),
 });
 const joinRecord = z.strictObject({
   plan: z.strictObject({ groupId: id, groupAttempt: attemptId, childIds: z.array(id) }),
@@ -350,6 +392,8 @@ const checkpointSchema = z.strictObject({
   hook_receipts: z.array(hookReceiptSchema).optional(),
   hook_results: z.record(attemptId, z.strictObject({ original: result, ref: resultRefSchema.nullable() })).optional(),
   budget_warning: budgetWarningSchema.optional(),
+  delivered_commit: z.strictObject({ result: resultRefSchema, oid: z.string().regex(COMMIT), classic: z.literal(true).optional() }).optional(),
+  branch_tip: z.string().regex(COMMIT).optional(),
 });
 
 // The key of an effect: the canonical SHA-256 of its intent's fields but key and attempt.
@@ -394,7 +438,40 @@ function coherent(checkpoint: WorkflowCheckpointV1): boolean {
   return Object.entries(checkpoint.decision_requests ?? {}).every(([key, entry]) => entryCoherent(key, entry, checkpoint)) && coherentRun(checkpoint)
     && Object.entries(checkpoint.decision_batches ?? {}).every(([key, batch]) => batchCoherent(key, batch, checkpoint))
     && Object.entries(checkpoint.continuations ?? {}).every(([key, record]) => continuationCoherent(checkpoint, key, record)) && arbitrationCoherent(checkpoint) && hooksCoherent(checkpoint)
-    && (checkpoint.budget_warning === undefined || checkpoint.budget_warning.event_id === budgetEventId(checkpoint.workspace, checkpoint.ticket, checkpoint.created_at, 'budget_warning'));
+    && (checkpoint.budget_warning === undefined || checkpoint.budget_warning.event_id === budgetEventId(checkpoint.workspace, checkpoint.ticket, checkpoint.created_at, 'budget_warning'))
+    && Object.entries(checkpoint.attempts).every(([attempt, record]) => record.design_proof === undefined || designProofCoherent(checkpoint, attempt, record, record.design_proof))
+    && deliveredCoherent(checkpoint);
+}
+
+// The publication an attempt is bound to, when it is the attempt's own Design review of the iteration;
+// undefined for none, for another step's, attempt's or iteration's, and for one the attempt says it
+// reused (sourceRef: no hook reads it), which no proof may rest on.
+export const ownReview = ({ resultRef: ref, sourceRef }: AttemptRecord, attempt: string, of: number): BoundResultRef | undefined =>
+  (sourceRef === undefined && ref?.step === 'design_review' && ref.attempt === attempt && ref.iteration === of ? ref : undefined);
+
+// A design proof holds together: on its own completed attempt of this run and snapshot, naming the
+// attempt's step and exactly its own bound publication (ownReview; null: none, or a foreign one) and
+// the tree recorded before its reviewer ran (null: none was). A pass or findings needs both; an
+// unavailable one may lack either.
+function designProofCoherent(checkpoint: WorkflowCheckpointV1, attempt: string, record: AttemptRecord, proof: DesignProofV1): boolean {
+  const { result: ref } = proof;
+  return record.disposition === 'completed' && proof.attempt === attempt && proof.step === record.stepId
+    && proof.workspace === checkpoint.workspace && proof.ticket === checkpoint.ticket && proof.created_at === checkpoint.created_at && proof.snapshot_digest === checkpoint.snapshot_digest
+    && canonical(ref) === canonical(ownReview(record, attempt, proof.iteration) ?? null)
+    && proof.tree === (record.design_tree ?? null) && (proof.outcome === 'unavailable' || (proof.tree !== null && ref !== null));
+}
+
+// The delivered commit names a commit's result of an attempt of the run, bound to exactly it once it
+// is bound; one of no attempt of the run is the classic fallback's, on a run pinned to it. Whether
+// that attempt completed and passed is the delivery's own check (src/execution/workflow-design-proof.ts):
+// the commit is recorded before its attempt completes, and an attempt cut off there is interrupted.
+function deliveredCoherent({ delivered_commit: delivered, attempts, superseded }: WorkflowCheckpointV1): boolean {
+  if (delivered === undefined) {
+    return true;
+  }
+  const own = Object.hasOwn(attempts, delivered.result.attempt) ? attempts[delivered.result.attempt]! : undefined;
+  return delivered.result.step === 'commit' && (delivered.classic === true ? own === undefined && superseded !== undefined
+    : own !== undefined && (own.resultRef === undefined || canonical(own.resultRef) === canonical(delivered.result)));
 }
 
 // The arbiter's records hold together: each arbitration is of a request of the run, under its ID,
@@ -664,10 +741,10 @@ export function activeAttempt(checkpoint: WorkflowCheckpointV1, attempt: string)
 }
 
 // A completed attempt's record on the checkpoint's copy: completed, the artifacts it kept added once,
-// and a completion's E2E comparison kept (a copy) only on an e2e child's or a standalone e2e step's
+// a Design review's proof kept with it, and a completion's E2E comparison kept (a copy) only on an e2e child's or a standalone e2e step's
 // attempt, never a parallel group's, which keeps its joined result alone (checkpoint malformed, before
 // anything changes).
-export function markCompleted(checkpoint: WorkflowCheckpointV1, record: AttemptRecord, attempt: string, artifacts: readonly string[], baseline: E2eBaselineRecord | undefined): void {
+export function markCompleted(checkpoint: WorkflowCheckpointV1, record: AttemptRecord, attempt: string, artifacts: readonly string[], baseline: E2eBaselineRecord | undefined, proof?: DesignProofV1): void {
   if (baseline !== undefined && checkpoint.joins?.[attempt] !== undefined) {
     throw stateError('checkpoint', 'malformed');
   }
@@ -675,6 +752,9 @@ export function markCompleted(checkpoint: WorkflowCheckpointV1, record: AttemptR
   record.artifacts = [...new Set([...record.artifacts, ...artifacts])];
   if (baseline !== undefined) {
     record.e2eBaseline = { ...baseline };
+  }
+  if (proof !== undefined) {
+    record.design_proof = { ...proof };
   }
 }
 

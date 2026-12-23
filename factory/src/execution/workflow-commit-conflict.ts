@@ -74,6 +74,7 @@ import { recordSandboxRefusal, sandboxStopMessage } from './agent-holds.js';
 import type { Live } from './shared.js';
 import { type AgentHold, SANDBOX_UNAVAILABLE, VENDOR_OF, WORKFLOW_AUTH_REFRESH_REQUIRED } from './workflow-agent-launch.js';
 import { publishBudgetStop } from './workflow-budget.js';
+import { ownContinue } from './workflow-design-proof.js';
 import { discoverResult } from './workflow-dispatch-hooks.js';
 import { stepHandler } from './workflow-dispatch-adapters.js';
 import { jobEngine, runEngine } from './workflow-dispatch.js';
@@ -356,7 +357,7 @@ export async function commitConflictIdle(deps: ConflictIdleDeps, job: Job, live:
   }
   // A continue that fails keeps the resolution next to the iteration being rebased.
   const save = (write: Parameters<typeof ports.store.jobs.writeConflictResolution>[3]): Promise<string> => ports.store.jobs.writeConflictResolution(job.workspace, job.ticket, job.iteration, write);
-  const failure = await recordedContinue(ports.store.jobs, job, record.files, await ports.locks.gitLocked(job.workspace, () => continueRebase(cwd, { files: record.files, targetCommit: record.target_oid, save })));
+  const failure = await recordedContinue(ports.store.jobs, job, record.files, await ports.locks.gitLocked(job.workspace, () => ownContinue(ports.store.jobs, job, cwd, () => continueRebase(cwd, { files: record.files, targetCommit: record.target_oid, save }))));
   if (failure !== undefined) return stop(failure);
   await reviewHandoff(deps, job, live, outcome, at, record);
   return true;

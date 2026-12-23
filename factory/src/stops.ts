@@ -125,6 +125,10 @@ export const STOPS = {
   // ticket again on a new run (after the hook configuration is checked), Abort ends it; no message,
   // Go on, Retry or Accept (src/execution/workflow-hook-holds.ts refuses them).
   hook_failed: row('error', [RESTART, ABORT]),
+  // The delivery has no passing design proof of its exact tree: the review has findings or gave no
+  // usable proof, or the commit is not the proved one (src/execution/workflow-design-proof.ts, which
+  // refuses every other command). A proof belongs to one run's iteration, so only a new run goes on.
+  design_proof_required: row('error', [RESTART, ABORT]),
   publish_failed: row('error', [GO_ON, ABORT]),
   mr_conflict: row('error', [action('say', 'Tell it how'), ABORT]),
   // A Bash call of the Implementer hung again after the factory sent the turn's instruction once more (src/tool-stall.ts).
@@ -185,6 +189,11 @@ const CONFLICT_HOLD_CODES: readonly string[] = ['sandbox_unavailable', 'workflow
 export const conflictHoldMessage = (words: string): string => `${words} ${CONFLICT_HOLD_TAIL}`;
 export const conflictHold = (job: Pick<Job, 'state' | 'error'>): boolean =>
   job.state === 'needs_human' && CONFLICT_HOLD_CODES.includes(job.error?.code ?? '') && (job.error?.message ?? '').endsWith(` ${CONFLICT_HOLD_TAIL}`);
+
+// The hold of a delivery without its design proof: only Restart and Abort go on, a prepared commit or not.
+export const DESIGN_HOLD_REFUSAL = 'Delivery needs a passing design proof. Restart or Abort the job.';
+export const designHold = (job: Pick<Job, 'state' | 'error'>): boolean => job.state === 'needs_human' && job.error?.code === 'design_proof_required';
+const DESIGN_HOLD_OFF: readonly ActionId[] = ['say', 'goon', 'retry', 'accept', 'approve', 'mr-create'];
 
 // The stop of a job a workflow decision request holds (src/execution/workflow-decisions.ts publishes it).
 export const DECISION_REQUESTED = 'decision_requested';
@@ -379,6 +388,9 @@ function availabilityOf(id: ActionId, job: Job, facts: JobFacts, now: Date): str
   const terminal = (TERMINAL_STATES as readonly string[]).includes(job.state);
   if ((id === 'say' || id === 'goon' || id === 'retry') && conflictHold(job)) {
     return CONFLICT_HOLD_REFUSAL;
+  }
+  if (DESIGN_HOLD_OFF.includes(id) && designHold(job)) {
+    return DESIGN_HOLD_REFUSAL;
   }
   switch (id) {
     case 'review-mr':

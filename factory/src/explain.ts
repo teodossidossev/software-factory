@@ -19,7 +19,7 @@ import { DECISIONS, type LedgerEntry, unsettled } from './ledger.js';
 import { explainPrompt } from './prompts.js';
 import { configDir as defaultConfigDir, explainSettings, type ExplainSettings, loadRegistry } from './registry.js';
 import { runStructuredSession, type StructuredOutcome } from './review.js';
-import { type ActionId, canonicalStop, type JobFacts, jobActions, SETTLE_LABELS, settleEntries } from './stops.js';
+import { type ActionId, canonicalStop, designHold, type JobFacts, jobActions, SETTLE_LABELS, settleEntries } from './stops.js';
 import { jobEngine, runEngine } from './execution/workflow-dispatch.js';
 import { parseFrontMatter } from './task-file.js';
 
@@ -161,14 +161,15 @@ export function actionCommand(job: Pick<Job, 'workspace' | 'ticket'>, action: Ac
 // to settle (settleEntries), labelled with the entry's id as the page shows them side by side
 // ("Must fix (R5)"), and always Send a message and Abort. A waiting workflow decision
 // (decision_requested) is answered from its list (sf decision list, then sf decision resolve) or
-// the job aborted: nothing else; a failed workflow hook (hook_failed) takes Restart or Abort alone.
+// the job aborted: nothing else; a failed workflow hook (hook_failed) and a delivery without its
+// design proof (design_proof_required) take Restart or Abort alone.
 export function stopAnswers(job: Job, facts: StopFacts, now = new Date()): StopAnswer[] {
   const answer = (label: string, command: string): StopAnswer => ({ label, command });
   if (job.state === 'needs_human' && job.error?.code === 'decision_requested') {
     return [answer('List the decisions', `sf decision list ${job.workspace} ${job.ticket}`), answer('Abort', actionCommand(job, 'abort'))];
   }
-  // A failed workflow hook takes no message: Restart or Abort, as its row offers them.
-  if (job.state === 'needs_human' && job.error?.code === 'hook_failed') {
+  // A failed workflow hook and a delivery without its design proof take no message: Restart or Abort, as their rows offer them.
+  if (designHold(job) || (job.state === 'needs_human' && job.error?.code === 'hook_failed')) {
     return [answer('Restart', actionCommand(job, 'restart')), answer('Abort', actionCommand(job, 'abort'))];
   }
   // The engine of the job's run as its claim froze it: a workflow job's unavailable check offers no Accept.

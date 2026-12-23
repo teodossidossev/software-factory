@@ -7,6 +7,7 @@ import type { FileHandle } from 'node:fs/promises';
 import { createInterface } from 'node:readline';
 import { hhmm, samePath } from './mr-step-helpers.js';
 import { VisualStep, type VisualStepOptions } from './workflow-visual.js';
+import { checkBranchCommit, checkDelivered, DESIGN_PROOF_REQUIRED, DesignReviewStep, ownContinue, provedMove, refuseDesignHold, resumeHeldReview, reviewedTreeOf } from './workflow-design-proof.js';
 import type { GateAnswer } from './workflow-dispatch-steps.js';
 import { MOVE_STATES, notMerged, notMoved, sitsOnPart } from '../builds-on.js';
 import { FactoryError } from '../errors.js';
@@ -16,7 +17,7 @@ import { type GuardTerm, maskedMrTextProblem, maskTerms } from '../guard.js';
 import { checkBranchFree, isAncestor, savedRef, settleAfterPush, subjectOf } from '../handoff.js';
 import { type Job, type JobMr, type JobState, now } from '../jobs.js';
 import { checkContinuesOpen, pushedBranch, targetBranch } from '../continues.js';
-import { abortRebase, branchesOnOrigin, commitMessage, continueRebase, gitFailure, MAX_UNREVIEWED_PATHS, mergeRequestLink, messageText, mrMessage, mrProblems, mrTextProblem, originUrl, parseOrigin, PROTECTED_BRANCHES, pushBranch, rebaseOnto, rebaseInProgress, resolveTarget, rewriteMessage, sameMessage, unmergedPaths, unreviewedAgainMessage, unreviewedNote, validBranchName, worktreesOn } from '../mr.js';
+import { abortRebase, branchesOnOrigin, commitMessage, continueRebase, gitFailure, MAX_UNREVIEWED_PATHS, mergeRequestLink, messageText, mrMessage, mrProblems, mrTextProblem, originUrl, parseOrigin, PROTECTED_BRANCHES, pushBranch, rebaseOnto, rebaseInProgress, resolveTarget, sameMessage, unmergedPaths, unreviewedAgainMessage, unreviewedNote, validBranchName, worktreesOn } from '../mr.js';
 import { type MergeCheckObservation, MergeChecks } from '../merge-check.js';
 import { mrNotes } from '../mr-notes.js';
 import { buildPatch, notificationLine } from '../patch.js';
@@ -44,7 +45,7 @@ import { E2eStep } from './e2e-step.js';
 import { DashboardScreenshotsStep } from './dashboard-screenshots-step.js';
 import { capturedSince, DASHBOARD_SCREENSHOTS_MISSING, missingMessage, screenshotsReady } from '../dashboard-screenshots.js';
 import { continueCommandChecks, FLOOR_UNMET, interruptedChecks, staleCheck } from './workflow-command-adapters.js';
-import { commitEffect, type DeliveryAttempt, openAttempt, type PushApproval, type PushDelivery, pushOutcome, type PushRequest, recordedContinue, recoveryCommitEffect, settleDelivery } from './delivery-effects.js';
+import { branchTip, changedMr, checkSavedCommit, commitEffect, type DeliveryAttempt, mrChangeDone, openAttempt, type PushApproval, type PushDelivery, pushOutcome, type PushRequest, recordedContinue, recoveryCommitEffect, settleDelivery, settleMrChange } from './delivery-effects.js';
 import { checkLandingFence, landingStore } from './auto-land.js';
 import { landsRecovered, pinCutOff, pinCutOffPush, recoversOnWorkflow, takeUpLanding } from './workflow-landing-recovery.js';
 import { checkLandingHead, checkRecoveryPush, recoveryRequest } from './auto-land-hooks.js';
@@ -108,8 +109,8 @@ export class MrPart {
   readonly #screens: DashboardScreenshotsStep;
   // MR preparation's MR text step (src/execution/mr-text-step.ts): its turn, its draft, its attempts.
   readonly #mrText: MrTextStep;
-  // The paired screenshots after the last review (src/execution/workflow-visual.ts).
-  readonly #visual: VisualStep; readonly #limit: MrLimit; // the usage limit's park and replay of a classic MR preparation (src/execution/mr-limit.ts)
+  // The paired screenshots after the last review (src/execution/workflow-visual.ts), and the Design review (workflow-design-proof.ts).
+  readonly #visual: VisualStep; readonly #design: DesignReviewStep; readonly #limit: MrLimit; // the usage limit's park and replay of a classic MR preparation (src/execution/mr-limit.ts)
 
   constructor(store: JobStorePort, locks: LockPort, sessions: LivePort, runner: RunnerPort, notice: NoticePort, settings: SettingsPort, stop: StopPort, peers: MrPeers) {
     this.#store = store;
@@ -126,6 +127,7 @@ export class MrPart {
     this.#mrText = new MrTextStep({ store, sessions, settings, session: (job, workspace) => this.#peers.turns.session(job, workspace), admit: (job) => admittedLaunch({ store, locks, settings }, job, 'mr_text') });
     this.#screens = new DashboardScreenshotsStep({ store, locks, sessions, runner, settings, stop });
     this.#visual = new VisualStep({ store, locks, sessions, runner, settings, stop }, peers.visual);
+    this.#design = new DesignReviewStep({ store, locks, sessions, runner, settings, stop });
     this.#limit = new MrLimit({ store, locks, sessions, settings, stop, mrText: this.#mrText, control: () => this.#peers.control, session: (job, at) => this.#peers.turns.session(job, at), ready: (job, cwd, at, text) => this.#ready(job, cwd, at, text), moved: (job, at, cwd) => this.#moved(job, at, cwd) });
   }
 
@@ -201,12 +203,14 @@ export class MrPart {
       const { factoryText, userText, saved, usersOwn } = draft;
       const mrText = { text: draft.text };
       const targetCommit = job.target_commit!;
-      const reviewedTree = (await this.#store.jobs.readMeta(job.workspace, job.ticket, job.iteration)).commit_tree;
+      const reviewedTree = await reviewedTreeOf(this.#store.jobs, job);
       // A workflow job's gate: the MR text settled, the last review, the quality floor and the last review's triage (a hold while its comments wait for a decision) checked, the commit's attempt begun: the commit runs only at that guarded destination. At an eligible last review not run yet (wait) the review starts and MR preparation waits for its end (mrIdle again); one that cannot start is a stop.
       const gated = visual ?? (await this.#settings.steps?.gate(job, 'mr_text', { status: 'pass' }, { expect: ['last_review_triage', 'commit'] }));
       if (gated?.go === false && gated.wait === 'visual') { // the paired screenshots' attempt begun: captured outside the lock, then the visual gate and this delivery
         return this.#visual.start(gated.job, live.workspace, gated.attempt!, (held, answer) => this.mrIdle(held, live, outcome, answer));
       }
+      // The Design review's attempt begun (at either gate): run outside the lock, then the MR text's gate settles it and goes on.
+      if (gated?.go === false && gated.wait === 'design_review') return await this.#design.start(gated.job, gated.attempt!, (held) => this.mrIdle(held, live, outcome), () => this.#mrText.settle(job, HUMAN_STOP));
       if (gated?.go === false) {
         await (gated.wait !== 'last_review' ? this.#mrText.settle(job, HUMAN_STOP) : (await this.#peers.reviews.holdsMr?.(gated.job, (held) => this.mrIdle(held, live, outcome), true, gated.attempt?.startedAt ?? '')) ? undefined : needsHuman('mr_failed', `The last review of iteration ${job.iteration} could not start (a job without pinned skills needs last_review_skill in workspaces.json). Retry prepares the MR again.`));
         return;
@@ -296,7 +300,7 @@ export class MrPart {
     }
     // A continue that fails keeps the resolution next to the iteration being rebased.
     const save = (write: (handle: FileHandle) => Promise<void>): Promise<string> => this.#store.jobs.writeConflictResolution(job.workspace, job.ticket, job.iteration, write);
-    const failure = await recordedContinue(this.#store.jobs, job, files, await this.#locks.gitLocked(job.workspace, () => continueRebase(cwd, { files, targetCommit, save })));
+    const failure = await recordedContinue(this.#store.jobs, job, files, await this.#locks.gitLocked(job.workspace, () => ownContinue(this.#store.jobs, job, cwd, () => continueRebase(cwd, { files, targetCommit, save }))));
     if (failure !== undefined) {
       // from: preparing_mr (mrIdle, from #idle), working (#idle)
       await this.#store.transition(job, 'needs_human', 'mr_turn_end', failure);
@@ -408,6 +412,8 @@ export class MrPart {
       // At a guarded workflow stop, the guarded Retry (workflow-guarded-retry.ts) with its own checks, before any classic one:
       // the held check again, fresh, in a new attempt; MR preparation again for a builtin's, its accepted paths read then.
       if (atGuardedStop(job)) return guardedRetry({ ...this.#workflowPorts(), replay: (next, check) => this.replayPreparation(next, undefined, check), visual: (next) => this.replayVisual(next), handover: (held) => this.#handOverAgain(held) }, job, async () => this.prepareMr(job, await retryAccepted(this.#store.jobs, job), { retry: true }));
+      const reviewed = await resumeHeldReview(this.#workflowPorts(), job, (next) => this.replayVisual(next)); // held before its Design review started: that review again, on the draft it has
+      if (reviewed !== undefined) return reviewed;
       this.checkRetryMr(job);
       const accepted = await retryReady(this.#store.jobs, job);
       if (job.error!.code === 'last_review_failed') await removeLastReview(this.#store.jobs, job);
@@ -482,6 +488,7 @@ export class MrPart {
           // No move while the user's checkout holds the branch.
           await checkBranchFree(workspace.workCheckout, stored.worktree!, stored.branch, ticket);
         }
+        await checkBranchCommit(this.#store.jobs, stored, workspace.workCheckout); // nor of a branch edited since its design proof
         return resolveTarget(workspace.workCheckout, targetBranch(stored));
       });
       // The move's runner guards are behind it: its run is the classic engine's from here, before its
@@ -492,7 +499,7 @@ export class MrPart {
       // from: ready_for_human_review, handed_over (checkMove)
       let current = await this.#store.transition({ ...job, prepared_commit: null, target_commit: target.commit, builds_on_commit: null, mr_conflict_turn: false }, 'preparing_mr', 'move');
       try {
-        const moved = await this.#locks.gitLocked(workspaceName, () => rebaseOnto(cwd, target.commit, job.base_commit!));
+        const moved = await this.#locks.gitLocked(workspaceName, () => provedMove(this.#store.jobs, job, cwd, target.commit, (own) => rebaseOnto(cwd, target.commit, job.base_commit!, own))); // the proof follows only this rebase of the proved commit
         if (moved.kind === 'failed') {
           // from: preparing_mr (the move)
           current = await this.#store.transition(current, 'needs_human', 'move', moved.failure);
@@ -669,7 +676,7 @@ export class MrPart {
     const next = outcome.ok
       // from: ready_for_human_review (repair_handover above; handOver keeps the state)
       ? await this.#store.transition(outcome.job, 'handed_over', 'hand_over', undefined, [content.title])
-      : outcome.error.code === 'handover_interrupted' || builtinRefusalStop(outcome.error)
+      : ['handover_interrupted', DESIGN_PROOF_REQUIRED].includes(outcome.error.code) || builtinRefusalStop(outcome.error)
         // from: ready_for_human_review (repair_handover above; handOver keeps the state)
         ? await this.#store.transition(outcome.job, 'needs_human', 'hand_over', outcome.error)
         : await this.#store.jobs.write({ ...outcome.job, handoff_skipped: outcome.error }).then(() => outcome.job);
@@ -770,13 +777,10 @@ export class MrPart {
   }
 
   #checkApprovable(job: Job, command: string): void {
-    // A cut-off step of the hand-over is repaired first.
-    if (job.handover !== undefined && job.handover.step !== null) {
-      throw cutOffError(job, job.handover.step);
-    }
-    if (!this.#approvable(job)) {
-      throw new FactoryError('invalid_state', `${command} needs ready_for_human_review (the branch prepared at Clean); the job is ${job.state}.`);
-    }
+    // A cut-off step of the hand-over is repaired first; a delivery without its design proof takes only Restart and Abort.
+    if (job.handover !== undefined && job.handover.step !== null) throw cutOffError(job, job.handover.step);
+    refuseDesignHold(job);
+    if (!this.#approvable(job)) throw new FactoryError('invalid_state', `${command} needs ready_for_human_review (the branch prepared at Clean); the job is ${job.state}.`);
   }
 
   // Refuses the push of a job that builds on a ticket not merged yet (builds_on_not_merged), or whose change still
@@ -801,9 +805,7 @@ export class MrPart {
     await this.#checkBuildsOnMerged(job, checkout);
     const tipResult = await runGit(checkout, ['rev-parse', '--verify', '--quiet', `refs/heads/${job.branch}`]);
     const tip = tipResult.stdout.toString('utf8').trim();
-    if (tipResult.code !== 0 || tip === '') {
-      throw new FactoryError('branch_missing', `The branch ${job.branch} no longer exists in the checkout.`);
-    }
+    if (tipResult.code !== 0 || tip === '') throw new FactoryError('branch_missing', `The branch ${job.branch} no longer exists in the checkout.`);
     const plan = job.state === 'handed_over' ? await this.#handedOverPush(job, checkout, tip) : { commit: tip, source: undefined, message: undefined };
     // Full object IDs only, on every explicit Approve and Create MR, before anything is sent.
     checkPushOids(job, plan.commit);
@@ -811,6 +813,8 @@ export class MrPart {
       throw new FactoryError('branch_changed', `The tip of ${job.branch} is ${tip.slice(0, 12)}, not the prepared ${(job.prepared_commit ?? '').slice(0, 12)}: it was edited by hand. Approve with --as-is to push it as it is.`);
     }
     this.#prepareApprovedPush(job, plan.commit, approval);
+    // The very commit to push, as it is or not, is the one its design proof passed (the push sends this OID); a refusal leaves the job as it is.
+    await checkDelivered(this.#store.jobs, job, plan.commit, checkout);
     // The MR text the push and the merge request carry; a handed-over branch the user
     // pushes with their own commits carries theirs.
     if (!(job.state === 'handed_over' && plan.source === undefined)) {
@@ -822,19 +826,19 @@ export class MrPart {
     // A recovered pushed branch: its one Clean commit, the same open merge request (on the workflow engine still of this branch and base) and origin's branch checked before the plain push.
     const recovered = await landsRecovered(this.#workflowPorts(), job, landingId);
     await checkRecoveryPush({ forge: async () => open?.forge ?? this.#forge(job, workspace), gitLocked: (work) => this.#locks.gitLocked(workspaceName, work), interrupted: () => pinCutOff(this.#workflowPorts(), job, 'push') }, job, checkout, plan.commit, recovered);
-    // The commit the guard checked is what is pushed, so a branch that moved on since is not
-    // published unchecked; a handed-over job's saved commit is pushed through its saved ref. Every
-    // refusal above records nothing: the push attempt (one opened just before the send, unless the
-    // caller supplied its own) is recorded only once the send began, its observed outcome before
-    // anything else (the merge request on the host included).
+    // The commit the checks above read is what is pushed, by its OID, so neither a branch nor a saved ref that moved on since is
+    // published unchecked; a handed-over job's saved ref must still hold it. Every refusal up to the send records nothing: the push
+    // attempt (one opened just before the send, unless the caller supplied its own) is recorded only once the send
+    // began, its observed outcome before anything else (the merge request on the host included).
     let attempt = supplied;
     let sending = false;
     let pushFailure: Awaited<ReturnType<typeof pushBranch>>;
     try {
-      pushFailure = await this.#locks.gitLocked(workspaceName, () => {
+      pushFailure = await this.#locks.gitLocked(workspaceName, async () => {
+        if (plan.source !== undefined) await checkSavedCommit(checkout, plan.source, plan.commit);
         attempt ??= openAttempt();
         sending = true;
-        return pushBranch(checkout, pushedBranch(job), job.base, plan.source ?? plan.commit);
+        return pushBranch(checkout, pushedBranch(job), job.base, plan.commit);
       });
     } catch (error) {
       if (sending && attempt !== undefined) {
@@ -1126,12 +1130,8 @@ export class MrPart {
   // Refuses (invalid_state) a Save or Reset in a state that does not take it, or while a step of the
   // hand-over is cut off.
   #checkMrEditable(job: Job, command: string): void {
-    if (job.handover !== undefined && job.handover.step !== null) {
-      throw cutOffError(job, job.handover.step);
-    }
-    if (!this.#mrEditable(job)) {
-      throw new FactoryError('invalid_state', `${command} needs ready_for_human_review, or needs_human after a failed push; the job is ${job.state}.`);
-    }
+    if (job.handover !== undefined && job.handover.step !== null) throw cutOffError(job, job.handover.step);
+    if (!this.#mrEditable(job)) throw new FactoryError('invalid_state', `${command} needs ready_for_human_review, or needs_human after a failed push; the job is ${job.state}.`);
   }
 
   // Save of the Merge request screen, as approve runs: refused at once in a state it
@@ -1194,6 +1194,7 @@ export class MrPart {
   // The job record and the mr_edited event after a save or a reset.
   async #mrApplied(job: Job, action: 'saved' | 'reset', before: Job): Promise<MrSaved> {
     await this.#store.jobs.write(job);
+    await mrChangeDone(this.#store.jobs, job);
     await this.#store.jobs.appendEvent(job.workspace, job.ticket, {
       ts: now(), iteration: job.iteration, type: 'mr_edited', action,
       ...(job.branch !== before.branch ? { branch: job.branch } : {}), ...(job.base !== before.base ? { base: job.base } : {}),
@@ -1202,22 +1203,25 @@ export class MrPart {
     return { state: job.state, branch: job.branch, base: job.base, edited, prepared_commit: job.prepared_commit };
   }
 
-  // Under the workspace's Git lock: the rename and the base change checked, the prepared commit
+  // Under the workspace's Git lock: a change a crash cut off taken back, the rename and the base change
+  // checked, the branch's commit against its design proof (a run that needs one), the prepared commit
   // checked when its message must change (the worktree there, the branch's tip and the worktree's
   // HEAD the prepared commit); then the message rewritten and the branch renamed. A rename that
-  // fails puts the prepared commit back (branch_locked): a refusal changes nothing. Returns the job
-  // as it is to be written (not written here).
+  // fails (branch_locked) puts the prepared commit back unless another commit is on the branch by
+  // then: a refusal changes nothing. Returns the job as it is to be written (not written here).
   async #applyMr(job: Job, message: MrContent, branch: string, base: string): Promise<Job> {
     const checkout = (await this.#settings.resolve(job.workspace)).workCheckout;
     return this.#locks.gitLocked(job.workspace, async () => {
-      const renaming = branch !== job.branch;
-      if (renaming) {
+      await settleMrChange(this.#store.jobs, job, checkout); // one a crash cut off taken back first, its new branch name too
+      if (branch !== job.branch) {
         await this.#checkRename(job, checkout, branch, base);
       }
       if (base !== job.base) {
         await this.#checkBase(job, checkout, branch, base);
       }
       const prepared = job.prepared_commit;
+      if (prepared !== null) await checkBranchCommit(this.#store.jobs, job, checkout); // nothing is changed on a commit its design proof does not cover
+      const tip = await branchTip(checkout, job);
       const commit = prepared === null ? undefined : await commitMessage(checkout, prepared);
       const rewrite = prepared !== null && (commit === undefined || !sameMessage(commit, message));
       const worktree = job.worktree;
@@ -1225,25 +1229,13 @@ export class MrPart {
         if (worktree === null || !(await exists(worktree))) {
           throw new FactoryError('invalid_state', "The job's worktree is gone; the commit message cannot be changed.");
         }
-        const tip = (await runGit(checkout, ['rev-parse', '--verify', '--quiet', `refs/heads/${job.branch}`])).stdout.toString('utf8').trim();
         const head = (await runGit(worktree, ['symbolic-ref', '-q', 'HEAD'])).stdout.toString('utf8').trim();
         if (tip !== prepared || head !== `refs/heads/${job.branch}`) {
-          throw new FactoryError('branch_changed', `The tip of ${job.branch} is ${tip === '' ? 'missing' : tip.slice(0, 12)}, not the prepared ${prepared.slice(0, 12)}${head !== `refs/heads/${job.branch}` ? ", or the job's worktree is not on it" : ''}: it was edited by hand. The commit message cannot be changed; push it as it is or restart the job.`);
+          throw new FactoryError('branch_changed', `The tip of ${job.branch} is ${tip === undefined ? 'missing' : tip.slice(0, 12)}, not the prepared ${prepared.slice(0, 12)}${head !== `refs/heads/${job.branch}` ? ", or the job's worktree is not on it" : ''}: it was edited by hand. The commit message cannot be changed; push it as it is or restart the job.`);
         }
       }
-      // Applied: the message, then the rename.
-      const next: Job = { ...job, prepared_commit: rewrite ? await rewriteMessage(worktree!, message) : prepared, base };
-      if (!renaming) return next;
-      const args = ['branch', '-m', job.branch, branch];
-      const renamed = await runGit(checkout, args);
-      if (renamed.code !== 0) {
-        if (rewrite) {
-          // The branch is still the worktree's HEAD: --soft moves it back, the index and files stay.
-          await runGit(worktree!, ['reset', '-q', '--soft', prepared]);
-        }
-        throw new FactoryError('branch_locked', `The branch cannot be renamed to ${branch}: ${gitFailure(args, renamed)}.`);
-      }
-      return { ...next, branch };
+      // Applied: the message (its new commit then the one the design proof is bound to), then the rename.
+      return { ...(await changedMr(this.#store.jobs, job, checkout, rewrite ? message : undefined, branch)), base };
     });
   }
 

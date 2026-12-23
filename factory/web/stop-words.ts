@@ -191,6 +191,12 @@ const STOPS = {
     reason: 'Workflow hook failed', button: () => 'Restart or abort',
     sentence: () => 'Check the hook configuration, then restart or abort.',
   },
+  // No passing design proof of the tree to deliver: the server's message says why (findings, no
+  // usable proof, another commit) and ends with what to do.
+  design_proof_required: {
+    reason: 'Design proof required', button: () => 'Restart or abort',
+    sentence: (job: JobRow) => firstLine(job.error?.message) || 'The delivery needs a passing design review of its exact change. Restart or abort the job.',
+  },
   publish_failed: {
     reason: 'Iteration not published', button: () => 'Tell it to go on',
     sentence: (job: JobRow) => `The factory could not publish the Report and Patch of iteration ${shownIteration(job)}. Tell it to go on to try again.`,

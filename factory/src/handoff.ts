@@ -11,7 +11,7 @@ import { dirname, join, resolve } from 'node:path';
 import { FactoryError } from './errors.js';
 import { type GitResult, runGit } from './git.js';
 import type { Handover } from './jobs.js';
-import { rebaseInProgress } from './mr.js';
+import { rebaseInProgress, worktreesOn } from './mr.js';
 import { reviewBase } from './review-base.js';
 import { TASK_DIR } from './task-file.js';
 import { addWorktree, registeredWorktrees, removeWorktree } from './worktree.js';
@@ -271,6 +271,8 @@ export interface HandOverInput {
   // S: the job's commit (prepared_commit); B: the target commit the job used (base_commit).
   saved: string;
   base: string;
+  // The commit the branch was found at right before: S for a run that needs a design proof.
+  tip: string;
   // The commit message prefilled in the checkout: the MR text's title and body.
   message: string;
   at: string;
@@ -286,11 +288,12 @@ export interface HandedOver {
 
 // The hand-over (steps 1 to 11 below): refused before anything changes when the checkout has
 // tracked changes (checkout_dirty), an operation in progress (checkout_busy) or a file where the job
-// adds one (handover_refused); undone when Git refuses the switch (handover_refused) or the working
-// tree is not the job's commit afterwards (handover_mismatch). An undo that fails is
+// adds one (handover_refused); undone when Git refuses the switch or the branch does not hold tip any
+// more (handover_refused), or the working tree is not the job's commit or the branch not at the base
+// afterwards (handover_mismatch). A commit made on the branch meanwhile stays there. An undo that fails is
 // handover_interrupted, with where things are.
 export async function handOver(input: HandOverInput): Promise<HandedOver> {
-  const { checkout, ticket, branch, saved, base } = input;
+  const { checkout, ticket, branch, saved, base, tip } = input;
   // 1. No tracked change, no operation in progress.
   if ((await gitOut(checkout, ['status', '--porcelain', '--untracked-files=no'])) !== '') {
     throw new FactoryError('checkout_dirty', `${ticket}: ready, but your checkout has changes; hand it over when you are ready`);
@@ -330,23 +333,39 @@ export async function handOver(input: HandOverInput): Promise<HandedOver> {
       await gitOut(worktree, ['switch', '-q', branch]);
     }
   };
-  // 6. The branch in the checkout.
-  const switched = await git(checkout, ['switch', '-q', branch]);
-  if (switched.code !== 0) {
+  // 6. The commit in the checkout, by its id, on no branch yet: whatever the branch holds by now.
+  const holder = (await worktreesOn(checkout, branch))[0];
+  const switched = holder === undefined ? await git(checkout, ['switch', '-q', '--detach', tip]) : undefined;
+  if (switched?.code !== 0) {
     await undo(ticket, branch, reattach, async () => undefined);
-    throw new FactoryError('handover_refused', switched.stderr.trim().slice(0, 1000) || `git switch ${branch} failed.`);
+    throw new FactoryError('handover_refused', switched === undefined ? `${branch} is checked out in ${holder}.` : switched.stderr.trim().slice(0, 1000) || `git switch ${branch} failed.`);
   }
+  // The branch moves only from the commit it was verified at, and back only from the base: one it holds instead stays.
+  const own = `refs/heads/${branch}`;
+  let moved = false;
   const back = async (): Promise<void> => {
-    await gitOut(checkout, ['reset', '-q', '--mixed', saved]);
+    if (moved) {
+      await gitOut(checkout, ['update-ref', '-m', 'hand-over undone', own, tip, base]);
+      await gitOut(checkout, ['reset', '-q', tip, '--', '.']);
+    }
     await gitOut(checkout, switchArgs(previous));
   };
   try {
-    // 7. The branch at the base; the job's files stay and show as Local Changes.
-    await gitOut(checkout, ['reset', '-q', '--mixed', base]);
+    // 7. The branch at the base and the checkout on it; the job's files stay and show as Local Changes.
+    const based = await git(checkout, ['update-ref', '-m', 'hand-over', own, base, tip]);
+    if (based.code !== 0) {
+      throw new FactoryError('handover_refused', `${ticket}: ${branch} does not hold ${short(tip)}, the commit to hand over, any more (${based.stderr.trim().slice(0, 300)}); its commit was left there.`);
+    }
+    moved = true;
+    await gitOut(checkout, ['symbolic-ref', '-m', `checkout: moving from ${'branch' in previous ? previous.branch : previous.commit} to ${branch}`, 'HEAD', own]);
+    await gitOut(checkout, ['reset', '-q', base, '--', '.']);
     // 8. The files the job added are staged in full, so the IDE lists them as added and git stash
     // works (an intent-to-add entry makes git stash fail); changed and deleted files stay unstaged.
     await forPaths(checkout, ['add'], await addedPaths(checkout, base, saved));
-    // 9. The working tree is the job's commit.
+    // 9. The working tree is the job's commit, the branch still at the base.
+    if ((await revParse(checkout, 'HEAD')) !== base) {
+      throw new FactoryError('handover_mismatch', `${ticket}: ${branch} changed during the hand-over.`);
+    }
     const same = await git(checkout, ['diff', '--quiet', saved]);
     if (same.code !== 0) {
       const files = (await nulOut(checkout, ['diff', '--name-only', '-z', '--no-renames', saved])).slice(0, 20);
@@ -386,17 +405,23 @@ async function undo(ticket: string, branch: string, reattach: () => Promise<void
 }
 
 // The repair of a hand-over that sf serve's restart cut off (recover(), step handing_over): undone
-// when it is safe, that is the checkout on the branch holding exactly S, its added files staged or
-// not (reset to S, switched back), or still on what it was on; then the config restored and the worktree on the branch. Returns
-// false, with the checkout untouched, when it is not safe.
+// when it is safe, that is the checkout on the branch or at S on no branch, holding exactly S, its added
+// files staged or not, and the branch at B or S (the branch moved back to S only from B, the checkout
+// switched back), or still on what it was on; then the config restored and the worktree on the branch. Returns
+// false, with the checkout untouched, when it is not safe: a branch that holds any other commit keeps it.
 export async function undoHandover(checkout: string, worktree: string, ticket: string, handover: Handover): Promise<boolean> {
   const ref = await currentRef(checkout);
-  if (ref === `refs/heads/${handover.branch}`) {
+  const { saved, base } = handover;
+  if (ref === `refs/heads/${handover.branch}` || (ref === undefined && (await revParse(checkout, 'HEAD')) === saved)) {
     const tree = await snapshotTree(checkout, ticket, handover.untracked);
-    if (tree !== (await gitOut(checkout, ['rev-parse', `${handover.saved}^{tree}`])) || (await blockedSwitchBack(checkout, handover.saved, handover)).length > 0) {
+    const tip = await revParse(checkout, `refs/heads/${handover.branch}`);
+    if (tip === undefined || ![saved, base].includes(tip) || tree !== (await gitOut(checkout, ['rev-parse', `${saved}^{tree}`])) || (await blockedSwitchBack(checkout, saved, handover)).length > 0) {
       return false;
     }
-    await gitOut(checkout, ['reset', '-q', '--mixed', handover.saved]);
+    if ((await git(checkout, ['update-ref', '-m', 'hand-over undone', `refs/heads/${handover.branch}`, saved, tip])).code !== 0) {
+      return false;
+    }
+    await gitOut(checkout, ['reset', '-q', saved, '--', '.']);
     if ((await git(checkout, switchArgs(handover.previous))).code !== 0) {
       return false;
     }

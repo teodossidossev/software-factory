@@ -47,7 +47,7 @@ import {
 } from './workflow-decision-records.js';
 import type { ParallelPlan } from './workflow-parallel.js';
 import {
-  type AcceptRecord, activeAttempt, activeAttempts, activeJoin, applyAccept, type BoundResultRef, CHECKPOINT_FILE, type ContinuationRecord, type E2eBaselineRecord, type EffectIntent, effectKey, type EffectProof, type EffectReceipt, effectRecordOf,
+  type AcceptRecord, activeAttempt, activeAttempts, activeJoin, applyAccept, type BoundResultRef, CHECKPOINT_FILE, type ContinuationRecord, type DesignProofV1, type E2eBaselineRecord, type EffectIntent, effectKey, type EffectProof, type EffectReceipt, effectRecordOf,
   existing, freshAttempt, joinFits, markCompleted, nodeIds, parseCheckpoint, parseDecision, planFits, receiptMatches, requireSettled, safeArtifactPath, type SessionReference, type Superseded, type Usage, type UsageKey, withdrawContinuation, type WorkflowCheckpointV1,
 } from './workflow-checkpoint-schema.js';
 import { appendEffect, type JournalEffect, type JournalKind, markEffect, stagedForm } from './workflow-continuation-journal.js';
@@ -59,14 +59,14 @@ export { canonicalResultPath, readBoundResult } from './review-result-store.js';
 
 // What a completion adds beside its result: facts (merged over the context's), the provider limit the attempt hit (null clears the
 // context's), the artifacts it kept, its after hooks' receipts with the hook_failed request a failed one stages (src/workflow-hook-checkpoint.ts),
-// and an e2e attempt's comparison with the frozen target (markCompleted), in the same replacement.
+// an e2e attempt's comparison with the frozen target and a Design review's proof (markCompleted), in the same replacement.
 export interface CompletionMetadata {
   facts?: Readonly<Record<string, boolean>>;
   providerLimit?: ProviderLimit | null;
   artifacts?: readonly string[];
   receipts?: readonly HookReceiptV1[];
   request?: WorkflowDecisionRequestV1;
-  e2eBaseline?: E2eBaselineRecord;
+  e2eBaseline?: E2eBaselineRecord; designProof?: DesignProofV1;
 }
 
 // The redaction a store scrubs with: the worktree the job's attempts run in (on a takeover, the
@@ -221,7 +221,7 @@ export class WorkflowCheckpointStore {
       if (!artifacts.every(safeArtifactPath)) {
         throw malformed();
       }
-      markCompleted(next, record, result.attempt, artifacts, metadata.e2eBaseline);
+      markCompleted(next, record, result.attempt, artifacts, metadata.e2eBaseline, metadata.designProof);
       next.results[result.stepId] = scrubResult(result, this.#scrub);
       settleUsage(next, record, usage);
       if (metadata.facts !== undefined) {

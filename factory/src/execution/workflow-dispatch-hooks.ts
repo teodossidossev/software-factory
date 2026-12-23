@@ -11,7 +11,7 @@
 // launched for); an absent sidecar offers no evidence, nor does one of another attempt than the one
 // bound; one there that does not read back verified stops the job (invalid recovery data) before any
 // after hook runs. A reuse (a reused pass, reused_from; a reused proof, command_proof.source; a carried check,
-// sourceRef) and a step that never ran (skipped, unpublished) run no hook at all. The hooks run in
+// sourceRef; a Design review's is no proof: ownReview) and a step that never ran (skipped, unpublished) run no hook at all. The hooks run in
 // order with the operation lock given up; their receipts, the effective result
 // (src/workflow-hook-checkpoint.ts's effectiveResult over the attempt's ok receipts, before, during
 // and after) and a failure's request are persisted by the completion itself (completeAttempt,
@@ -20,6 +20,7 @@ import { createHash } from 'node:crypto';
 import { readdir } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import { readOwnBytes } from '../decision-settings.js';
+import { FactoryError } from '../errors.js';
 import type { GateRecord, Job, JobStore, ReviewRecord } from '../jobs.js';
 import { actedVerdict } from '../review.js';
 import { canonicalResultPath, readBoundResult, readLastReviewResult, readReviewerResult } from '../review-result-store.js';
@@ -29,7 +30,7 @@ import { withoutDropped } from '../stops.js';
 import type { CommandSource } from '../test-command.js';
 import type { CompletionMetadata, WorkflowCheckpointStore } from '../workflow-checkpoint.js';
 import { admitBudget, BudgetRefusal } from '../workflow-checkpoint-budget.js';
-import { activeJoin, type BoundResultRef, freshAttempt, type JoinRecord, type Usage, type WorkflowCheckpointV1 } from '../workflow-checkpoint-schema.js';
+import { activeJoin, type BoundResultRef, type DesignProofV1, freshAttempt, type JoinRecord, type Usage, type WorkflowCheckpointV1 } from '../workflow-checkpoint-schema.js';
 import { isBlocking, SKIPPED } from '../workflow-conditions.js';
 import type { WorkflowDecisionRequestV1 } from '../workflow-decision-records.js';
 import type { WorkflowResult } from '../workflow-evaluator.js';
@@ -37,9 +38,10 @@ import { attemptReceipts, effectiveResult, type HookReceiptV1, hookStopOf, stage
 import { canonical } from '../workflow-snapshot.js';
 import type { EffectiveWorkflow } from '../workflow.js';
 import { gateSkipped, lstatOrMissing } from './shared.js';
+import { designProofOf, foreignReview, freshJudgment } from './workflow-design-proof.js';
 import type { StepOutcome } from './workflow-dispatch-steps.js';
 import { RESULT_STEP, stepHandler, usageKeysOf } from './workflow-dispatch-adapters.js';
-import { checkpointStore, stopInvalidRecovery, type WorkflowPorts } from './workflow-dispatch-recovery.js';
+import { checkpointStore, RECOVERY_INVALID, stopInvalidRecovery, validateRecovery, type WorkflowPorts } from './workflow-dispatch-recovery.js';
 import { type HookHeld, type HookRun, type HookSite, hookSiteFor, runHooks, withRequest } from './workflow-hooks.js';
 
 // The result steps a gate completes in passing: their classic step ran before their attempt began.
@@ -66,8 +68,8 @@ export async function discoverResult(jobs: Pick<JobStore, 'readTests' | 'readLas
   const attached = record?.workflow_result as { attempt?: unknown; source?: unknown } | undefined;
   const review = step === 'last_review' ? await jobs.readLastReview(job.workspace, job.ticket, iteration).catch(() => undefined) : undefined;
   const saved = review !== undefined && 'comments' in review ? review.result_attempt?.id : undefined;
-  // The paired screenshots publish under the checkpoint's own attempt: only that exact attempt binds.
-  const known = step === 'commit' || step === 'handover' || step === 'visual' ? attempt : step === 'dashboard_screenshots' ? published : saved !== undefined ? saved
+  // The paired screenshots and the Design review publish under the checkpoint's own attempt: only that exact attempt binds.
+  const known = step === 'commit' || step === 'handover' || step === 'visual' || step === 'design_review' ? attempt : step === 'dashboard_screenshots' ? published : saved !== undefined ? saved
     : typeof attached?.attempt === 'string' && ATTEMPT_ID.test(attached.attempt) ? attached.attempt : undefined;
   const sample = canonicalResultPath(step, iteration, 'X')!;
   const dir = join(jobDir, dirname(sample));
@@ -91,7 +93,8 @@ export async function discoverResult(jobs: Pick<JobStore, 'readTests' | 'readLas
       continue;
     }
     const resultRef = { attempt: id, path: path!, step, iteration, sha256: proof?.sha256 ?? createHash('sha256').update(bytes).digest('hex') };
-    if ((await readBoundResult(jobDir, resultRef)) === undefined) {
+    const result = await readBoundResult(jobDir, resultRef);
+    if (result === undefined || (step === 'design_review' && !freshJudgment(result))) { // a reused judgment proves nothing of this tree
       continue;
     }
     const source = attached?.source === undefined ? undefined : readSource(attached.source);
@@ -308,11 +311,12 @@ export async function settleRanReviewers(ports: WorkflowPorts, job: Job, ends: P
 }
 
 // What an ending attempt completes with once its after hooks ran: the effective result, the receipts
-// and the request a failure stages (both persisted by the completion), and whether a hook failed
-// (the run's durable stop: nothing routes on it).
+// and the request a failure stages (both persisted by the completion), a Design review's proof of that
+// result (persisted with them), and whether a hook failed (the run's durable stop: nothing routes on it).
 export interface Hooked {
   result: WorkflowResult;
   receipts: HookReceiptV1[];
+  designProof?: DesignProofV1;
   request?: WorkflowDecisionRequestV1;
   failed: boolean;
 }
@@ -353,13 +357,21 @@ export function cancelAfterHooks(jobDir: string): void {
 // while the lock was given up, or the hooks were cancelled: nothing completed, nothing routes).
 export type Completion = { kind: 'done'; checkpoint: WorkflowCheckpointV1; result: WorkflowResult; failed: boolean } | { kind: 'held'; held: HookHeld } | { kind: 'stale' };
 
-// A completion's metadata of a hooked result: the facts, the receipts and a failure's request.
+// A completion's metadata of a hooked result: the facts, the receipts, a failure's request and a Design review's proof.
 export const completion = (hooked: Hooked, facts?: Readonly<Record<string, boolean>>): CompletionMetadata => ({
-  ...(facts !== undefined ? { facts } : {}), receipts: hooked.receipts, ...(hooked.request !== undefined ? { request: hooked.request } : {}),
+  ...(facts !== undefined ? { facts } : {}), receipts: hooked.receipts, ...(hooked.request !== undefined ? { request: hooked.request } : {}), ...(hooked.designProof !== undefined ? { designProof: hooked.designProof } : {}),
 });
 
 // A test's seams: the settings root, the guarded run and the path denials of the hooks' site.
 export type HookSeams = Partial<Pick<HookSite, 'root' | 'run' | 'hidden'>>;
+
+// Whether the run's recovery data is missing or does not read back (validateRecovery's refusal).
+const recoveryLost = (ports: WorkflowPorts, job: Job): Promise<boolean> => validateRecovery(ports, job).then(() => false, (error: unknown) => {
+  if (error instanceof FactoryError && error.code === RECOVERY_INVALID) {
+    return true;
+  }
+  throw error;
+});
 
 // An ending attempt completed after its after hooks (the file's header): complete persists the
 // effective result, the receipts and a failure's request in one write (completeAttempt or
@@ -367,10 +379,15 @@ export type HookSeams = Partial<Pick<HookSite, 'root' | 'run' | 'hidden'>>;
 // hook and complete as they are. The original and its bound reference are staged under the
 // operation lock; the hooks run with it given up (locks.unlocked), cancellable; once it is taken
 // again the run, the attempt (still running) and the staged original are checked before the
-// completion. A step without hooks completes with its before and during additions.
+// completion; recovery data lost meanwhile in the job's same MR preparation stops the job
+// (workflow_recovery_invalid). A step without hooks completes with its before and during additions.
 export async function completeHooked(ports: WorkflowPorts, job: Job, store: WorkflowCheckpointStore, attempt: string, plain: WorkflowResult, ran: boolean, complete: (hooked: Hooked) => Promise<WorkflowCheckpointV1>, seams: HookSeams = {}): Promise<Completion> {
-  // A failure's request is staged in the completion's own write under the job's decision lock (withRequest).
-  const finish = async (hooked: Hooked): Promise<Completion> => ({ kind: 'done', checkpoint: await withRequest(ports, job, hooked.request, () => complete(hooked)), result: hooked.result, failed: hooked.failed });
+  // A failure's request is staged in the completion's own write under the job's decision lock (withRequest); a Design review's proof is of the effective result it completes with.
+  const finish = async (ended: Hooked): Promise<Completion> => {
+    const designProof = await designProofOf(ports, job, store, attempt, ended.result);
+    const hooked: Hooked = designProof === undefined ? ended : { ...ended, designProof };
+    return { kind: 'done', checkpoint: await withRequest(ports, job, hooked.request, () => complete(hooked)), result: hooked.result, failed: hooked.failed };
+  };
   const checkpoint = await store.load();
   if (!ran || checkpoint === undefined || plain.status === SKIPPED) {
     return finish({ result: plain, receipts: [], failed: false });
@@ -384,8 +401,12 @@ export async function completeHooked(ports: WorkflowPorts, job: Job, store: Work
     return finish({ result: effectiveResult(plain, bound.reused ? [] : earlier), receipts: [], failed: false });
   }
   // A bound sidecar there but not verified: the job stops as invalid recovery data before any after
-  // hook runs; nothing completes, nothing routes.
-  if (bound.unverified) {
+  // hook runs; nothing completes, nothing routes. A Design review's is a lost proof instead, as is one
+  // that is not the attempt's own: it completes without a judgment, as unavailable, and holds the delivery.
+  if (bound.unverified || (await foreignReview(store, job, checkpoint, attempt))) {
+    if ((await designProofOf(ports, job, store, attempt, plain)) !== undefined) {
+      return finish({ result: { ...plain, status: 'needs_human' }, receipts: [], failed: false });
+    }
     await stopInvalidRecovery(ports, job);
     return { kind: 'stale' };
   }
@@ -409,6 +430,11 @@ export async function completeHooked(ports: WorkflowPorts, job: Job, store: Work
   }
   const now = await ports.store.jobs.read(job.workspace, job.ticket).catch(() => undefined);
   const again = await store.load().catch(() => undefined);
+  // The same MR preparation, its recovery data lost while the hooks ran: no other step would stop the job, so it stops here.
+  if (!controller.signal.aborted && now?.created_at === job.created_at && now.state === 'preparing_mr' && now.iteration === job.iteration && now.mr_attempts === job.mr_attempts && (await recoveryLost(ports, now))) {
+    await stopInvalidRecovery(ports, now);
+    return { kind: 'stale' };
+  }
   if (controller.signal.aborted || now?.created_at !== job.created_at || again?.attempts[attempt]?.disposition !== 'active' || canonical(again.hook_results?.[attempt]) !== canonical(staged)) {
     return { kind: 'stale' };
   }

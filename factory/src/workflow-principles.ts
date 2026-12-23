@@ -14,11 +14,13 @@
 // either other key; anything else claims nothing and the job runs as it always did.
 //
 // Admission, in order: a malformed key (invalid_content naming it), a valid claim on the classic
-// engine (design_needs_workflow), an unwaived review principle (invalid_content). Then each waiver
+// engine (design_needs_workflow). Then each waiver
 // needs a plan_approved entry of the ticket's History for the exact Task text's SHA-256, in every
 // workspace (plan_approval_required). The prototype is read from the planning folder and checked
 // against its declared SHA-256 (src/prototypes.ts's readClaimPrototype), and the verified bytes
-// published in the job's folder before its snapshot and record (DesignFreeze).
+// published in the job's folder before its snapshot and record (DesignFreeze). An unwaived review
+// principle is admitted only on a built snapshot whose every delivery route holds a Design review of
+// it (DesignFreeze's routes, invalid_content naming the principle).
 import { FactoryError } from './errors.js';
 import { checkPlanApproval, PLAN_APPROVAL_REQUIRED } from './plan-approval.js';
 import { PROTOTYPE_FILE, publishJobPrototype, readClaimPrototype } from './prototypes.js';
@@ -29,6 +31,8 @@ import type { Workspace } from './registry.js';
 import { parseFrontMatter, taskSha256 } from './task-file.js';
 import { DESIGN_KEYS, type DesignKey, rawHeaderKeys } from './task-workflow.js';
 import type { TicketHistory } from './ticket-history.js';
+import { designReviewHolds } from './workflow-quality.js';
+import type { Template } from './workflow-schema.js';
 
 // Each flag and the principle it selects, in mapping order.
 export const PRINCIPLE_OF = { ui: 'experience_first', redesign: 'redesign_from_first_principles', nontrivial: 'build_the_lever' } as const;
@@ -36,7 +40,7 @@ export type PlanFlag = keyof typeof PRINCIPLE_OF;
 export type PrincipleId = (typeof PRINCIPLE_OF)[PlanFlag];
 const FLAGS = Object.keys(PRINCIPLE_OF) as PlanFlag[];
 const PRINCIPLES = Object.values(PRINCIPLE_OF) as PrincipleId[];
-// The principles a fresh review judges; this release admits them waived only.
+// The principles a fresh Design review judges.
 export const REVIEW_PRINCIPLES: readonly PrincipleId[] = ['redesign_from_first_principles', 'build_the_lever'];
 export const DESIGN_NEEDS_WORKFLOW = 'design_needs_workflow';
 export const MAX_REASON_CHARS = 500;
@@ -199,12 +203,12 @@ export function admitDesign(content: string, engine: 'classic' | 'workflow'): De
   if (engine === 'classic') {
     throw new FactoryError(DESIGN_NEEDS_WORKFLOW, 'The design principles need the workflow engine.');
   }
-  const unwaived = claim.flags.map((flag) => PRINCIPLE_OF[flag]).find((id) => REVIEW_PRINCIPLES.includes(id) && !claim.exceptions.has(id));
-  if (unwaived !== undefined) {
-    throw new FactoryError('invalid_content', `${unwaived} requires an approved waiver in this release.`);
-  }
   return claim;
 }
+
+// The principles of a frozen policy a fresh review must judge: the unwaived review principles, in
+// the policy's order; none without a policy.
+export const reviewedPrinciples = (policy: DesignPrinciples | undefined): PrincipleId[] => (policy?.principles ?? []).filter((item) => !item.waived && REVIEW_PRINCIPLES.includes(item.id)).map((item) => item.id);
 
 // The Task's claim, undefined for none or one that does not parse (admission refuses it).
 function claimOf(content: string): DesignClaim | undefined {
@@ -296,6 +300,19 @@ export class DesignFreeze {
     return prepared;
   }
 
+  // The claim's built snapshot, given back once every delivery route of its frozen workflow holds a
+  // Design review of each unwaived review principle; invalid_content naming the first one that none covers.
+  routes(snapshot: Buffer): Buffer {
+    const { workflow, design_principles: policy } = (JSON.parse(snapshot.toString('utf8')) as { payload: { workflow: Template; design_principles?: DesignPrinciples } }).payload;
+    const judged = reviewedPrinciples(policy);
+    if (judged.length === 0 || designReviewHolds(workflow, judged)) {
+      return snapshot;
+    }
+    // Each may be held by a review of its own while none judges them together: the first is named then.
+    const missing = judged.find((id) => !designReviewHolds(workflow, [id])) ?? judged[0]!;
+    throw new FactoryError('invalid_content', `${missing} needs an enabled design review on every delivery route.`);
+  }
+
   // Publishes the prototype the claim's prepared snapshot bytes pin into the job's folder; nothing
   // without one. start_failed when it cannot be written.
   async publish(jobDir: string, snapshot: Buffer): Promise<void> {
@@ -324,7 +341,7 @@ export function parseDesignPrinciples(value: unknown): DesignPrinciples | undefi
   }
   const ids = (flags as PlanFlag[]).map((flag) => PRINCIPLE_OF[flag]);
   const principleValid = (item: unknown, index: number): boolean => record(item) && keys(item, ['id', 'waived', 'reason']) && item.id === ids[index] && typeof item.waived === 'boolean'
-    && (item.waived ? typeof item.reason === 'string' && reasonFits(item.reason) : item.reason === null) && (item.waived || !REVIEW_PRINCIPLES.includes(item.id as PrincipleId));
+    && (item.waived ? typeof item.reason === 'string' && reasonFits(item.reason) : item.reason === null);
   if (!Array.isArray(principles) || principles.length !== ids.length || !principles.every(principleValid)) {
     return undefined;
   }

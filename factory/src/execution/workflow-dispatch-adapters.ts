@@ -58,6 +58,7 @@ import { endSession } from '../session.js';
 import { changedBetween, type FixFiles, fixNumbers, type SimplifyInput } from '../simplify.js';
 import { TASK_DIR } from '../task-file.js';
 import { type DeliveryAttempt, handoverOutcome } from './delivery-effects.js';
+import { deliveryRefusal, DESIGN_PROOF_REQUIRED } from './workflow-design-proof.js';
 import type { MrContent } from './dto.js';
 import { pinClassic } from './workflow-dispatch-recovery.js';
 import { builtinRefusalStop } from './workflow-guarded-decisions.js';
@@ -142,6 +143,13 @@ export async function readyStep(ports: ReadyPorts, job: Job, cwd: string, worksp
   const tip = (await runGit(cwd, ['rev-parse', '--verify', `refs/heads/${job.branch}`])).stdout.toString('utf8').trim();
   const content = mrMessage(mrText);
   await endSession(ports.sessions.live, `${job.workspace}/${job.ticket}`);
+  const unproved = await deliveryRefusal(core.jobs, { ...job, prepared_commit: tip }, tip, cwd, true); // the commit's attempt completes at its gate, below
+  if (unproved !== undefined) {
+    const { job: left } = (await ports.steps?.gate(job, 'commit', { status: 'fail' })) ?? { job }; // the delivery's stop: the run pinned, nothing prepared
+    // from: preparing_mr (mrIdle, the move)
+    await core.transition(left, 'needs_human', 'ready', { code: unproved.code, message: unproved.message });
+    return;
+  }
   const lines = [content.title, notificationLine((await ports.lastFiles(job)) ?? [])];
   let ready: Job = { ...withoutQuickFix(job), base_commit: job.target_commit, prepared_commit: tip };
   // The registry as it is now (its handoff may have changed while the job ran); when it cannot be
@@ -155,9 +163,7 @@ export async function readyStep(ports: ReadyPorts, job: Job, cwd: string, worksp
       : await handoffSensitive(cwd, job.target_commit!, tip, settings.config.sensitivePaths));
   // A workflow job's gate: the commit settled, the hand-over begun when due (its attempt recorded by it).
   const committed = await ports.steps?.gate(job, 'commit', { status: 'pass' }, { handoverDue: skip === undefined, expect: ['handover'] });
-  if (committed?.go === false) {
-    return;
-  }
+  if (committed?.go === false) return;
   if (skip !== undefined) {
     ready = { ...ready, handoff_skipped: skip };
   } else {
@@ -178,7 +184,7 @@ export async function readyStep(ports: ReadyPorts, job: Job, cwd: string, worksp
       console.log(`${job.workspace}/${job.ticket}: branch ${job.branch} ready (${content.title}), in the checkout`);
       return;
     }
-    if (outcome.error.code === 'handover_interrupted' || builtinRefusalStop(outcome.error)) {
+    if (outcome.error.code === 'handover_interrupted' || outcome.error.code === DESIGN_PROOF_REQUIRED || builtinRefusalStop(outcome.error)) {
       // from: preparing_mr (mrIdle; handOver writes the job in the same state)
       await core.transition(outcome.job, 'needs_human', 'ready', outcome.error);
       return;
@@ -193,7 +199,7 @@ export async function readyStep(ports: ReadyPorts, job: Job, cwd: string, worksp
 // The unified result step each action handler's classic step publishes.
 export const RESULT_STEP: Readonly<Record<string, BoundResultRef['step']>> = {
   implement: 'implementer', fix: 'implementer', claude_review: 'claude_review', codex_gate: 'codex_gate', simplify: 'simplify',
-  tests: 'tests', e2e: 'e2e', dashboard_screenshots: 'dashboard_screenshots', mr_text: 'mr_text', last_review: 'last_review', commit: 'commit', handover: 'handover', visual: 'visual',
+  tests: 'tests', e2e: 'e2e', dashboard_screenshots: 'dashboard_screenshots', mr_text: 'mr_text', last_review: 'last_review', design_review: 'design_review', commit: 'commit', handover: 'handover', visual: 'visual',
 };
 
 // The delivery builtins that go the classic way on both engines (ADR 0006): commit, hand-over, push.
@@ -206,9 +212,7 @@ export const isDeliveryStep = (workflow: EffectiveWorkflow, stepId: string): boo
 export function usageKeysOf(workflow: EffectiveWorkflow, stepId: string): ('claude' | 'codex')[] {
   const node = place(workflow.flow).find((placed) => placed.node.id === stepId)?.node;
   const executors = workflow.bindings.executors ?? {};
-  if (node === undefined || isGroup(node) || !Object.hasOwn(executors, node.executor)) {
-    return [];
-  }
+  if (node === undefined || isGroup(node) || !Object.hasOwn(executors, node.executor)) return [];
   const executor = executors[node.executor]!;
   return executor.kind === 'agent' && (executor.handler === 'claude' || executor.handler === 'codex') ? [executor.handler] : [];
 }
@@ -251,9 +255,7 @@ async function checkChild(jobDir: string, checkpoint: WorkflowCheckpointV1, work
 export async function authorizedAccept(ports: { store: Pick<JobStorePort, 'jobs'>; locks: Pick<LockPort, 'gitLocked'> }, job: Job, checkpoint: WorkflowCheckpointV1, workflow: EffectiveWorkflow, code = job.error?.code): Promise<AcceptRecord> {
   const refused = new FactoryError('invalid_state', 'An Accept counts only over a proved failure of the current step; run it again with sf retry.');
   const check = code === undefined || !Object.hasOwn(ACCEPT_CHECKS, code) ? undefined : ACCEPT_CHECKS[code];
-  if (check === undefined) {
-    throw refused;
-  }
+  if (check === undefined) throw refused;
   const { jobs } = ports.store;
   const found = await checkChild(jobs.dir(job.workspace, job.ticket), checkpoint, workflow, check);
   const verified = found?.result;
@@ -266,9 +268,7 @@ export async function authorizedAccept(ports: { store: Pick<JobStorePort, 'jobs'
     throw refused;
   }
   const delivered = await worktreeProofTree(ports.locks, job, undefined);
-  if (delivered === undefined) {
-    throw refused;
-  }
+  if (delivered === undefined) throw refused;
   if (proof.tree !== delivered) {
     // A run on the merge saw the merge's tree: built from the iteration's commit_tree on the job's base.
     const [tests, meta] = await Promise.all([checkRecord(jobs, job, check), jobs.readMeta(job.workspace, job.ticket, job.iteration).catch(() => undefined)]);

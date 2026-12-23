@@ -21,6 +21,10 @@ import { saveRegistry } from '../src/registry.js';
 import type { DeliveryResult } from '../src/review-results.js';
 import { writeTask } from '../src/task-file.js';
 import { CHECKPOINT_FILE } from '../src/workflow-checkpoint-schema.js';
+import { checkpointStore } from '../src/execution/workflow-dispatch-recovery.js';
+import { workflowSnapshotDigest, type WorkflowSnapshotV1, writeWorkflowSnapshot } from '../src/workflow-snapshot.js';
+import { buildWorkflow } from '../src/workflow.js';
+import { asRunner } from './support/triage-world.js';
 
 // The delivery results of a job (SF-378), oldest attempt first.
 async function delivery(jobs: JobStore, ticket: string): Promise<DeliveryResult[]> {
@@ -524,6 +528,22 @@ const previewConfig = (state: string): Config => ({
   forge: { githubToken: undefined, githubApi: 'https://api.github.com', gitlabToken: undefined, gitlabUrl: undefined }, handoff: 'checkout', smokeProbeAllow: undefined,
 });
 
+// The records every workflow claim writes before its job.json, here of a Task without a design claim:
+// a snapshot of a one-step workflow and the run's first checkpoint. Without them no hand-over can tell
+// that the run needs no design proof.
+const ONE_STEP = JSON.stringify({
+  schema_version: 1, id: 'mini', limits: { iterations: null, cost_usd: null, codex_tokens: null }, facts: [],
+  bindings: { executors: { builtin: { kind: 'builtin', handler: 'builtin' } }, actions: { commit: { executor: 'builtin', handler: 'commit' } } },
+  flow: { id: 'job', kind: 'sequential', children: [{ id: 'commit', executor: 'builtin', action: 'commit' }] },
+});
+async function claimRecords(core: Core, job: Job): Promise<void> {
+  const dir = core.jobs.dir(job.workspace, job.ticket);
+  const payload: WorkflowSnapshotV1 = { schema_version: 1, template_id: 'mini', workflow: buildWorkflow('mini', ONE_STEP).workflow, required_check_ids: [], floor_gaps: [], command_fingerprints: {} };
+  await writeWorkflowSnapshot(dir, Buffer.from(`${JSON.stringify({ digest: workflowSnapshotDigest(payload), payload }, null, 2)}\n`));
+  const usage = { claude_usd: { total: 0, complete: true }, codex_tokens: { total: 0, complete: true } };
+  await asRunner(dir, async () => (await checkpointStore({ store: core, locks: core, settings: core }, job)).initialize({ stepId: 'commit',attempt: null, iterations: 1, edgeUses: {} }, { facts: {}, results: {}, usage, now: 0, edgeCapSettings: {} }));
+}
+
 // A prepared job of ticket on its own worktree (one commit), with HandoverPart on a Core of its own.
 async function receiptWorld(name: string, engine: 'workflow' | 'legacy' = 'workflow') {
   const env = await newEnv(name);
@@ -544,6 +564,7 @@ async function receiptWorld(name: string, engine: 'workflow' | 'legacy' = 'workf
       iteration: 1, session_id: null, mr: null, created_at: RECEIPT_CREATED, updated_at: RECEIPT_CREATED, ...(engine === 'workflow' ? { engine } : {}),
     };
     await core.jobs.write(job);
+    if (engine === 'workflow') await claimRecords(core, job);
     return job;
   };
   const workspace = await resolveWorkspace('app', env.config);

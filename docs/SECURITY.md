@@ -5,7 +5,25 @@ was last checked. The mechanics are in the [trust model](guide/trust-model.md); 
 found the gaps are in [audits/](audits/README.md). Update this file whenever a change moves a line
 between "protected" and "open", and after every audit.
 
-Last checked: 2026-12-21, the prototype mount of a design claim ("A workflow job's agents run
+Last checked: 2026-12-23, the design proof of a delivery ("A design claim delivers only the tree its
+design review passed" below), by `workflow-principles.test.ts` with stand-in agents, through a job's
+runner: routes that could skip the review, or that place it where no run starts it, refused at the
+claim, findings and missing proof held, a review cut off by a crash or replaced by another attempt's
+result, findings replaced by a pass before they were bound (also across a crash), a published pass
+without a judgment of every principle, of another reviewer or citing a file that is not there,
+iteration metadata lost during the review or its after hook, another branch or a commit by hand
+while the reviewer runs or while the factory signs and makes its commit, rebases or moves it, a
+crash right after the commit or the move, with and without the commit amended by hand after it, a
+Save and a Reset of the MR text with the commit amended by hand meanwhile, right before the rename
+too, a failed rename and a crash in between, before and after the rename, a prepared commit that only
+the job's record names, a rebase, a move onto the base and a conflict that change the tree, a rebased
+commit amended by hand before it is recorded, a commit put on the branch by hand during a rebase or a
+continue that then fails, or during its abort, an uncommitted change under `rebase.autoStash` before a
+rebase, another branch at the prepared commit under `rebase.updateRefs`, a worktree changed while a refused commit is taken back, a branch edited by
+hand before a move or a hand-over and during a hand-over, a hand-over cut off by a crash, the fallback to classic, an approval (`--as-is`
+included) and a combined merge request of a commit, checkpoint or review result changed after the
+pass, a run whose frozen claim was lost or replaced, and a handed-over branch whose saved ref moved.
+Before it: 2026-12-21, the prototype mount of a design claim ("A workflow job's agents run
 guarded" below), by `workflow-start.test.ts` with a stand-in bubblewrap, through a job's runner for
 Implement, Fix and a resumed turn: the claim's source read without following links and checked
 against its SHA-256, the job's copy read again at each Implement and Fix launch, the private
@@ -262,6 +280,21 @@ refused), and the factory's test command passed in a sandbox without network on 
   committed: the worktree as it is goes back to review as a new iteration, whose Report names the
   changed paths. The comparison is of the commit before its rebase; a rebase conflict's
   resolution goes back to review as before.
+- **A design claim delivers only the tree its design review passed.** A Task that claims a redesign
+  or nontrivial work without a waiver starts only on a workflow whose every delivery route holds an
+  enabled design review with a fresh session, where the run can start it. The review's pass is kept
+  in the job's checkpoint with the exact tree it judged. The factory commits only from that tree, on
+  the job's own branch where the factory left it. It names that branch and moves it only from the
+  commit it verified there, and records each commit's id in the job's folder before the branch holds
+  it, so another branch, a commit by hand and the factory's own commit amended by hand are left
+  untouched, also when they come while it commits, rebases or hands over. It checks after the rebase that the commit still
+  holds the tree; the commit's id is then kept, and the hand-over and every push read the proof
+  again and deliver only that commit, by its id, `--as-is` included. A move onto the base, and a Save
+  or Reset of the MR text, take the proof along only from that commit to the one they make of it,
+  while the tree stays the same. Findings, no judgment, or records that are missing, another run's or
+  unreadable stop the delivery; a job stopped so takes only Restart or Abort. The Task file as it is
+  now never says that no proof is needed. The proof lies in the factory's state folder, which the agents' sandbox hides;
+  it guards against a skipped or outdated review, not against someone who can write that folder.
 - **A quick fix is committed unreviewed only when it is small and away from sensitive paths.**
   `sf quickfix` on a job ready for review or handed over runs one turn, then MR preparation with no
   review round, only while the change since the tree you had (your checkout's edits included) has

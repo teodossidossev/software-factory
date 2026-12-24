@@ -9,9 +9,10 @@ import { spawn, spawnSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { after, before, test } from 'node:test';
-import { BUSY_POLL_MS, busyLoad, CLOSE_GRACE_MS, COMPILE_CACHE_DIR, concurrency, DEFAULT_FILE_TIMEOUT_MS, fileTimeout, killTree, LONGEST_FIRST, main, marked, niceValue, RUN_MARK, testArgs, type ChildLike, type RunTestsDeps } from '../src/run-tests.js';
+import { parse } from 'yaml';
+import { BUSY_POLL_MS, busyLoad, CLOSE_GRACE_MS, COMPILE_CACHE_DIR, concurrency, DEFAULT_FILE_TIMEOUT_MS, fileTimeout, killTree, main, marked, niceValue, RUN_MARK, testArgs, TIMES_FILE, type ChildLike, type RunTestsDeps } from '../src/run-tests.js';
 
 type Spawned = { command: string; args: readonly string[]; cwd: string; detached: boolean; env: Record<string, string | undefined> };
 type FakeChild = EventEmitter & { pid: number | undefined; stdout: EventEmitter; stderr: EventEmitter; file: string };
@@ -287,36 +288,122 @@ async function withNamed(folder: string, names: readonly string[], use: (dir: st
   }
 }
 
-test('the files of LONGEST_FIRST start first, in its order, then the others alphabetically; its names without a file change nothing', () =>
-  // Three files of the list, out of its order here, and names around them that only resemble one.
+const withTimes = async (dir: string, times: unknown): Promise<void> => {
+  await mkdir(join(dir, 'test'), { recursive: true });
+  await writeFile(join(dir, TIMES_FILE), typeof times === 'string' ? times : JSON.stringify(times));
+};
+
+// A run of dir's files, one at a time, that all pass: its exit code, the files' names in the order
+// they started, its lines.
+async function runOf(dir: string, part?: string, mode = 'unit'): Promise<{ code: number; names: string[]; logs: string[] }> {
+  const { deps, spawned, logs } = fakeDeps({ root: dir, env: { SF_TEST_CONCURRENCY: '1', SF_TEST_PART: part }, emit: exitWith(0) });
+  const code = await main([mode], deps);
+  return { code, names: spawned.map(({ args }) => basename(args.at(-1)!, '.test.js')), logs };
+}
+
+test('the files start longest first by TIMES_FILE, then the others alphabetically; an entry without a file changes nothing', () =>
   withNamed('dist/test', ['zebra', 'workflow-start', 'runner-memory', 'alpha', 'tests-flow', 'workflow-hooks', 'runner'], async (dir) => {
-    const { deps, spawned, logs } = fakeDeps({ root: dir, env: { SF_TEST_CONCURRENCY: '1' }, emit: exitWith(0) });
-    assert.equal(await main(['unit'], deps), 0);
+    await withTimes(dir, { runner: 200, 'tests-flow': 100, 'workflow-start': 90, gone: 500 });
     const names = ['runner', 'tests-flow', 'workflow-start', 'alpha', 'runner-memory', 'workflow-hooks', 'zebra'];
-    assert.deepEqual(spawned.map(({ args }) => args.at(-1)), names.map((name) => `dist/test/${name}.test.js`));
-    assert.deepEqual(logs, []);
+    assert.deepEqual(await runOf(dir), { code: 0, names, logs: [] });
   }));
 
-test('every name of LONGEST_FIRST is there once and has its test file in the repository', async () => {
-  assert.equal(new Set(LONGEST_FIRST).size, LONGEST_FIRST.length);
+test('without a TIMES_FILE, or with one that is no JSON object, the files start by name', () =>
+  withNamed('dist/test', ['zebra', 'runner', 'alpha'], async (dir) => {
+    const byName = { code: 0, names: ['alpha', 'runner', 'zebra'], logs: [] };
+    assert.deepEqual(await runOf(dir), byName);
+    for (const text of ['', '{ "runner": 200', 'null', '[200]', '"runner"']) {
+      await withTimes(dir, text);
+      assert.deepEqual(await runOf(dir), byName, text);
+    }
+  }));
+
+test('an entry of TIMES_FILE that is not a whole number above zero counts as none: its file still runs, in exactly one part', () =>
+  withNamed('dist/test', ['a', 'b', 'c', 'd'], async (dir) => {
+    for (const bad of ['long', '90', 0, -5, 1.5, null, {}]) {
+      await withTimes(dir, { a: bad, c: bad, d: 13 });
+      assert.deepEqual((await runOf(dir)).names, ['d', 'a', 'b', 'c'], JSON.stringify(bad));
+      assert.deepEqual([(await runOf(dir, '1/2')).names, (await runOf(dir, '2/2')).names], [['d', 'c'], ['a', 'b']], JSON.stringify(bad));
+    }
+  }));
+
+test('SF_TEST_PART: the parts hold each file exactly once, shared out by their times, and each says its files; a part without files passes; empty is every file', () =>
+  withNamed('dist/test', ['a', 'b', 'c', 'd', 'e'], async (dir) => {
+    await withTimes(dir, { c: 100, a: 60, e: 50 });
+    assert.deepEqual(await runOf(dir, '1/2'), { code: 0, names: ['c', 'b'], logs: ['run-tests: part 1 of 2: 2 of 5 test files'] });
+    assert.deepEqual(await runOf(dir, '2/2'), { code: 0, names: ['a', 'e', 'd'], logs: ['run-tests: part 2 of 2: 3 of 5 test files'] });
+    const seven = await Promise.all([1, 2, 3, 4, 5, 6, 7].map((part) => runOf(dir, `${part}/7`)));
+    assert.deepEqual(seven.flatMap(({ names }) => names).sort(), ['a', 'b', 'c', 'd', 'e']);
+    assert.deepEqual(seven.at(-1), { code: 0, names: [], logs: ['run-tests: part 7 of 7: 0 of 5 test files'] });
+    assert.deepEqual(await runOf(dir, '99/99'), { code: 0, names: [], logs: ['run-tests: part 99 of 99: 0 of 5 test files'] });
+    for (const whole of [undefined, '']) assert.deepEqual(await runOf(dir, whole), { code: 0, names: ['c', 'a', 'e', 'b', 'd'], logs: [] });
+  }));
+
+test('SF_TEST_PART: any other value runs nothing and ends with exit code 2 and its line, in both modes', async () => {
+  for (const bad of ['0/2', '3/2', '1', '1/', '1/2/3', 'x/y', '1/200', '01/2', '1/02', '1/100', ' 1/2', '1/2\n', '-1/2', '1.5/2']) {
+    for (const mode of ['unit', 'browser']) {
+      assert.deepEqual(await runOf(root, bad, mode), { code: 2, names: [], logs: [`run-tests: SF_TEST_PART must be <part>/<parts>, as 1/12, not ${JSON.stringify(bad)}`] });
+    }
+  }
+});
+
+test('SF_TEST_PART shares out the browser files too, each counting the same whatever TIMES_FILE says', () =>
+  withNamed('dist/test/browser', ['a', 'b', 'c'], async (dir) => {
+    await withTimes(dir, { c: 500 });
+    assert.deepEqual(await runOf(dir, '1/2', 'browser'), { code: 0, names: ['a', 'c'], logs: ['run-tests: part 1 of 2: 2 of 3 test files'] });
+    assert.deepEqual(await runOf(dir, '2/2', 'browser'), { code: 0, names: ['b'], logs: ['run-tests: part 2 of 2: 1 of 3 test files'] });
+  }));
+
+test('SF_TEST_PART in a folder without a test file fails as a run without it', () =>
+  withNamed('dist/test', [], async (dir) => {
+    assert.deepEqual(await runOf(dir, '1/2'), { code: 1, names: [], logs: ['run-tests: no test files match dist/test/*.test.js (run npm run build first)'] });
+  }));
+
+// The parts of a whole test's workflow file are 1 to n, one machine each, and its last step, the
+// tests, shares the files out among n.
+function checkMachines(workflow: string): void {
+  const { jobs } = parse(workflow) as { jobs: { test: { strategy: { matrix: { part: number[] } }; steps: { env?: Record<string, string> }[] } } };
+  const { matrix } = jobs.test.strategy;
+  // The whole matrix: an exclude would take a machine out as well.
+  assert.deepEqual(matrix, { part: matrix.part.map((_, at) => at + 1) });
+  assert.equal(jobs.test.steps.at(-1)!.env?.SF_TEST_PART, `\${{ matrix.part }}/${matrix.part.length}`);
+}
+
+test("GitHub's machines take every part: the workflow file's list and its number of parts agree, and one machine less fails", async () => {
   // This file is dist/test/run-tests.test.js.
-  const sources = await readdir(new URL('../../test/', import.meta.url));
-  assert.deepEqual(LONGEST_FIRST.filter((name) => !sources.includes(`${name}.test.ts`)), []);
+  const workflow = await readFile(new URL('../../../.github/workflows/whole-test.yml', import.meta.url), 'utf8');
+  checkMachines(workflow);
+  const list = /part: \[(.*)\]/.exec(workflow)![1]!;
+  const machines = list.split(', ');
+  for (const gone of machines) {
+    const fewer = workflow.replace(list, machines.filter((machine) => machine !== gone).join(', '));
+    assert.throws(() => checkMachines(fewer), assert.AssertionError, `without machine ${gone}`);
+  }
+});
+
+test("every entry of the repository's own TIMES_FILE is a whole number of seconds above zero", async () => {
+  const times = Object.entries(JSON.parse(await readFile(new URL(`../../${TIMES_FILE}`, import.meta.url), 'utf8')) as Record<string, unknown>);
+  assert.ok(times.length > 0);
+  assert.deepEqual(times.filter(([, seconds]) => !Number.isSafeInteger(seconds) || Number(seconds) < 1), []);
 });
 
 test('the retries, the last line and the exit code keep the alphabetical order, whatever started first', () =>
   withNamed('dist/test', ['runner', 'alpha', 'beta'], async (dir) => {
+    await withTimes(dir, { runner: 200 });
     const [alpha, runner] = ['dist/test/alpha.test.js', 'dist/test/runner.test.js'];
-    const { deps, spawned, written, logs } = fakeDeps({
-      root: dir,
-      env: { SF_TEST_CONCURRENCY: '1' },
-      emit: (child) => exitWith(child.file === runner ? 3 : child.file === alpha ? 7 : 0)(child),
-    });
-    assert.equal(await main(['unit'], deps), 7);
-    assert.deepEqual(spawned.map(({ args }) => args.at(-1)), [runner, alpha, 'dist/test/beta.test.js', alpha, runner]);
-    assert.deepEqual(logs, [`run-tests: 2 of 3 test files failed: ${alpha}, ${runner}`]);
-    // The failing files' reports, after the passing file's.
-    assert.deepEqual(written.slice(1).map((text) => text.split(' ')[1]), [alpha, runner]);
+    // With a part too: 1/1 is every file, shared out.
+    for (const [part, lines] of [['', []], ['1/1', ['run-tests: part 1 of 1: 3 of 3 test files']]] as const) {
+      const { deps, spawned, written, logs } = fakeDeps({
+        root: dir,
+        env: { SF_TEST_CONCURRENCY: '1', SF_TEST_PART: part },
+        emit: (child) => exitWith(child.file === runner ? 3 : child.file === alpha ? 7 : 0)(child),
+      });
+      assert.equal(await main(['unit'], deps), 7);
+      assert.deepEqual(spawned.map(({ args }) => args.at(-1)), [runner, alpha, 'dist/test/beta.test.js', alpha, runner]);
+      assert.deepEqual(logs, [...lines, `run-tests: 2 of 3 test files failed: ${alpha}, ${runner}`]);
+      // The failing files' reports, after the passing file's.
+      assert.deepEqual(written.slice(1).map((text) => text.split(' ')[1]), [alpha, runner]);
+    }
   }));
 
 test("mode browser starts the package's browser files in the alphabetical order", async () => {

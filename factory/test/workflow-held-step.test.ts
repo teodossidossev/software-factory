@@ -216,12 +216,12 @@ async function send(w: World, how: Command): Promise<void> {
 }
 
 // Every file of the job's directory but the queue, the replies, the agents' scratch, the stop's
-// explanation (sf serve's) and what a runner keeps of itself.
+// explanation (sf serve's, its temporary file too) and what a runner keeps of itself.
 async function filesOf(w: World): Promise<Record<string, string>> {
   const files: Record<string, string> = {};
   for (const entry of await readdir(w.dir, { recursive: true, withFileTypes: true })) {
     const path = join(entry.parentPath, entry.name).slice(w.dir.length + 1);
-    if (entry.isFile() && !/^(queue|replies|agent-scratch)\/|^runner\.|^explanation\.json$/.test(path)) {
+    if (entry.isFile() && !/^(queue|replies|agent-scratch)\/|^runner\.|^explanation\.json$|^\.explanation\.json\.[0-9a-f-]{36}\.tmp$/.test(path)) {
       files[path] = (await readFile(join(w.dir, path))).toString('base64');
     }
   }

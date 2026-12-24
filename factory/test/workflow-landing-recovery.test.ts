@@ -1,236 +1,31 @@
 // A pushed workflow job whose automatic landing's merge check failed or timed out on its retry
 // (src/execution/auto-land-recovery.ts, src/execution/workflow-landing-recovery.ts), through the real
-// job runners with the fake Claude and Codex, a bare origin and the fake GitHub: the job goes back to
-// its frozen Fix step on the workflow engine, to a fast-forward push of the same pull request and its
-// landing; a recovery cut off, failing or refused before the job works; its request retargeted; its
-// push and landing cut off; the session a push keeps for it; and the ones that stay classic.
+// job runners with the fake Claude and Codex, a bare origin and the fake GitHub (support/landing.ts): the
+// job goes back to its frozen Fix step on the workflow engine, to a fast-forward push of the same pull
+// request and its landing; a recovery cut off, failing or refused before the job works; its request
+// retargeted; its push and landing cut off, never pinned to classic; the session a push keeps for it; and
+// the recoveries of a classic run. A merge conflict: workflow-landing-conflict.test.ts.
 // The runner's or sf serve's own process is killed at each cut.
 import assert from 'node:assert/strict';
-import { execFile, execFileSync, spawn } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { chmod, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { appendFile, chmod, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { before, describe, test as nodeTest } from 'node:test';
-import { promisify } from 'node:util';
 import { ownedImplementerSession } from '../src/agent-scratch.js';
-import { loadConfig } from '../src/config.js';
-import { Execution } from '../src/execution.js';
-import { type AutoLand, landingId, type LandingRecord, readLanding, writeLanding } from '../src/execution/auto-land.js';
+import { landingId, type LandingRecord, writeLanding } from '../src/execution/auto-land.js';
 import { keepsSession } from '../src/execution/workflow-landing-recovery.js';
-import type { Job, JobAction, JobStore } from '../src/jobs.js';
-import { landingUpdatesOff, loadRegistry, resolveWorkspace, saveRegistry } from '../src/registry.js';
-import { runnerLauncher } from '../src/runner.js';
-import { writeTask } from '../src/task-file.js';
-import type { TestsRecord } from '../src/test-command.js';
+import type { Job, JobAction } from '../src/jobs.js';
 import { CHECKPOINT_FILE, type WorkflowCheckpointV1 } from '../src/workflow-checkpoint-schema.js';
-import { SNAPSHOT_FILE, workflowSnapshotDigest, type WorkflowSnapshotV1 } from '../src/workflow-snapshot.js';
-import { type FakeForge, startFakeForge } from './support/fake-forge.js';
-import { alive, exists, gateEnv, mrText, until } from './support/gate.js';
-import { codexLog, type Env, fakeLog, git, newEnv, processEnv, reviewLog, reviewScript, runnerPids, script, task, temp, useFakeBwrap } from './support/harness.js';
+import { exists, until } from './support/gate.js';
+import { fakeLog, git, newEnv, processEnv, reviewScript, runnerPids, useFakeBwrap } from './support/harness.js';
+import { AGAIN, archivedJob, assertRecovered, capped, changes, checkpointOf, checkpointText, claimApart, dirOf, failOnce, held, inBare, inRepo, jobOf, kill, landingOf, mergedInBare, mergesIntoMain, moveMain, MR_TURN, NEEDS_FIX, open, parentsOf, PASSES, pins, quiet, reach, recordOf, register, release, restarted, resumed, started, STARTED, T, testsOf, turn, withWorld, world, type World, WS } from './support/landing.js';
 
 const TIMEOUT = { timeout: 300_000 };
 // The cases, run at the end of the file four at a time: each has its own environment, repository and
 // host, and one after the other they would pass the test runner's time per file.
 const cases: Array<[name: string, options: typeof TIMEOUT, run: () => Promise<void>]> = [];
 const test = (...entry: (typeof cases)[number]): void => void cases.push(entry);
-const WS = 'software-factory';
-const T = 'L-1';
-const TITLE = 'Greet the reader';
-const PASSES = 'echo all tests passed';
-// Passes until main's other file is merged in; then only with the Fix.
-const NEEDS_FIX = 'test ! -e other.txt || grep -q fixed README.md';
-const TRIGGER = { failed: 'recover_trigger:failed', timed_out: 'recover_trigger:timed_out' };
-const STARTED = 'recover_workflow_started';
-const MR_TURN = { write: { [`.software-factory/${T}.mr.md`]: mrText(`feat(${T}): ${TITLE}`) }, text: 'prepared' };
-const turn = (text: string, extra: Record<string, unknown> = {}): Record<string, unknown> => ({ write: { 'README.md': `hello ${text}\n` }, text: `Report of ${text}`, ...extra });
-// A turn that tells it started (<name>.started) and waits for the test (<name>.go).
-const held = (name: string, extra: Record<string, unknown> = {}): Record<string, unknown> => turn(name, { startFile: `${name}.started`, waitFile: `${name}.go`, ...extra });
-const SWITCHED = {
-  schema_version: 1, workspace: WS, mode: 'workflow', revision: 1,
-  history: [{ mode: 'workflow', revision: 1, at: '2026-12-14T10:00:00.000Z', actor: 'user', via: 'cli', canaries: ['C-1@2026-12-12T10:00:00.000Z', 'C-2@2026-12-12T10:00:00.000Z'] }],
-};
-
-interface World { env: Env; seed: string; repo: string; bare: string; fake: FakeForge; execution: Execution; jobs: JobStore; land: AutoLand; notes: string[] }
-type Site = Pick<World, 'env' | 'seed' | 'repo' | 'bare' | 'fake'>;
-
-// The workspace's registry entry, with its test command and its landing (default: lands by itself) as they are from now on.
-// skill: its last review's skill folder (none: no last review).
-const register = (site: Pick<Site, 'env' | 'repo'>, command: string, landing: { auto_land?: boolean; auto_land_update?: boolean; product?: boolean } = { auto_land: true, auto_land_update: false }, skill?: string): Promise<void> =>
-  saveRegistry({ workspaces: { [WS]: { read_checkout: site.repo, work_checkout: site.repo, ...landing, handoff: 'off', test_command: command, ...(skill === undefined ? {} : { last_review_skill: skill }) } } }, site.env.config);
-
-// An sf serve's parts in this process (a second call: a serve started later): its runners are the real
-// processes, with extra in their environment; its landing passes are the test's, the machine calm.
-function open(site: Site, extra: Record<string, string> = {}): World {
-  const own = processEnv({ ...site.env, extra: { ...site.env.extra, SF_GITHUB_TOKEN: 'github_pat_TEST', SF_GITHUB_API: site.fake.url } });
-  const execution = new Execution(loadConfig(own), (name) => resolveWorkspace(name, site.env.config), () => undefined, '', { launch: runnerLauncher({ ...own, ...extra }) });
-  const notes: string[] = [];
-  const land = execution.autoLand({
-    dependencyStates: async (refs) => refs.map((ref) => ({ ...ref, state: 'merged' as const })), updating: () => false, queueHeld: async () => false, holdIfFree: async () => 'taken', releaseIfOwn: async () => false,
-    replaceHoldIfOwn: async () => 'taken', holdReason: async () => null, plannerActivity: async () => undefined, spawnUpdater: () => undefined, updaterAlive: () => true,
-    notify: (_workspace, _ticket, action, detail) => void notes.push(`${action}: ${detail}`), archiveTask: async () => undefined, log: (line: string) => void notes.push(line),
-    load: () => 0, parallelism: () => 1, updatesOff: async () => landingUpdatesOff(await loadRegistry(site.env.config)),
-  });
-  return { ...site, execution, jobs: execution.jobs, land, notes };
-}
-
-const jobOf = async (w: World): Promise<Job> => (await w.jobs.read(WS, T))!;
-const dirOf = (w: World): string => w.jobs.dir(WS, T);
-const checkpointText = (w: World): Promise<string> => readFile(join(dirOf(w), CHECKPOINT_FILE), 'utf8');
-const checkpointOf = async (w: World): Promise<WorkflowCheckpointV1> => JSON.parse(await checkpointText(w)) as WorkflowCheckpointV1;
-const testsOf = async (w: World, iteration: number): Promise<TestsRecord> => (await w.jobs.readTests(WS, T, iteration))!;
-const inBare = (w: World, ...args: string[]): string => execFileSync('git', ['--git-dir', w.bare, ...args], { encoding: 'utf8' }).trim();
-const inRepo = (w: World, ...args: string[]): string => git(w.repo, ...args).trim();
-const parentsOf = (w: World, commit: string): string[] => inRepo(w, 'rev-list', '--parents', '-n', '1', commit).split(' ').slice(1);
-const resumed = ({ argv }: { argv: string[] }): string | undefined => argv.find((arg) => arg.startsWith('--resume='))?.slice('--resume='.length) ?? (argv.includes('--resume') ? argv[argv.indexOf('--resume') + 1] : undefined);
-const started = (w: World, name: string): Promise<void> => until(`${name} to start`, () => exists(join(w.env.home, `${name}.started`)));
-const release = (w: World, name: string): Promise<void> => writeFile(join(w.env.home, `${name}.go`), '');
-const quiet = (w: World): Promise<void> => until('the runner to end', async () => ((await exists(dirOf(w))) ? await runnerPids(dirOf(w)) : []).every((pid) => !alive(pid)));
-
-// The job once in the state at the iteration; a stop on the way fails with its error.
-async function reach(w: World, state: string, iteration: number): Promise<Job> {
-  const deadline = Date.now() + 60_000;
-  for (;;) {
-    const job = await jobOf(w);
-    if (job.state === state && job.iteration === iteration) {
-      return job;
-    }
-    if (Date.now() > deadline || (job.state === 'needs_human' && state !== 'needs_human')) {
-      assert.fail(`waiting for ${state} at ${iteration}: ${job.state} at ${job.iteration}, ${JSON.stringify(job.error)}`);
-    }
-    await new Promise((resolve) => setTimeout(resolve, 100));
-  }
-}
-
-// A commit on origin's main made elsewhere.
-function moveMain(site: Site, file: string, text: string): string {
-  execFileSync('sh', ['-c', 'printf "%s" "$1" > "$2"', 'sh', text, file], { cwd: site.seed });
-  git(site.seed, 'add', '.');
-  git(site.seed, 'commit', '-q', '-m', `main: ${file}`);
-  git(site.seed, 'push', '-q', site.bare, 'main');
-  return git(site.seed, 'rev-parse', 'HEAD').trim();
-}
-
-// The workspace on the workflow engine (or classic) over a bare origin GitHub's address leads to, and the
-// job of its Task claimed there; the Implementer's turns are given. claim: claims it instead (claimApart).
-async function world(name: string, turns: unknown[], options: { command?: string; env?: Record<string, string>; classic?: boolean; front?: string; claim?: (w: World) => Promise<void> } = {}): Promise<World> {
-  const env = await newEnv(name, gateEnv(options.env ?? {}));
-  if (options.classic !== true) {
-    await mkdir(join(env.state, 'workspace-engines'), { recursive: true, mode: 0o700 });
-    await writeFile(join(env.state, 'workspace-engines', `${WS}.json`), JSON.stringify(SWITCHED), { mode: 0o600 });
-  }
-  const [seed, bare, repo, ssh] = ['seed', 'origin.git', 'repo', 'ssh'].map((part) => join(temp, name, part)) as [string, string, string, string];
-  await mkdir(seed);
-  git(seed, 'init', '-q', '-b', 'main');
-  await writeFile(join(seed, 'README.md'), 'hello\n');
-  git(seed, 'add', '.');
-  git(seed, 'commit', '-q', '-m', 'initial');
-  execFileSync('git', ['clone', '-q', '--bare', seed, bare]);
-  execFileSync('git', ['clone', '-q', bare, repo]);
-  await writeFile(ssh, `#!/bin/sh\ncase "$*" in *git-receive-pack*) exec git-receive-pack '${bare}';; *) exec git-upload-pack '${bare}';; esac\n`);
-  await chmod(ssh, 0o755);
-  git(repo, 'remote', 'set-url', 'origin', 'git@github.com:acme/factory.git');
-  git(repo, 'config', 'core.sshCommand', ssh);
-  git(repo, 'config', 'ssh.variant', 'simple');
-  const fake = await startFakeForge('github', 'acme/factory');
-  const w = open({ env, seed, repo, bare, fake });
-  await register(w, options.command ?? NEEDS_FIX);
-  await writeTask({ name: WS, readCheckout: repo, workCheckout: repo }, T, task(T, TITLE).replace('---\n', `---\n${options.front ?? ''}`), w.jobs);
-  await script(env, turns);
-  await (options.claim === undefined ? w.execution.start(WS, T) : options.claim(w));
-  return w;
-}
-
-// The job claimed under the workspace's own workflow overlay, in a process of its own: this one's settings
-// folder is the same for every case.
-async function claimApart(w: World, overlay: string): Promise<void> {
-  await mkdir(join(w.env.config, 'workflows'), { recursive: true });
-  await writeFile(join(w.env.config, 'workflows', `${WS}.yaml`), overlay);
-  const from = (path: string): string => JSON.stringify(new URL(`../src/${path}`, import.meta.url).href);
-  const file = join(w.env.home, 'claim.mjs');
-  await writeFile(file, `import { loadConfig } from ${from('config.js')};
-import { Execution } from ${from('execution.js')};
-import { resolveWorkspace } from ${from('registry.js')};
-import { runnerLauncher } from ${from('runner.js')};
-const execution = new Execution(loadConfig(process.env), (name) => resolveWorkspace(name, process.env.SF_CONFIG_DIR), () => undefined, '', { launch: runnerLauncher(process.env) });
-await execution.start('${WS}', '${T}');
-process.exit(0);
-`);
-  await promisify(execFile)(process.execPath, [file], { env: processEnv(w.env) });
-}
-
-// The landing's first pass: the push, the pull request (change is made as it opens, before the first
-// merge check) and the check that fails; the retry waits. first: done with the ready job before the pass.
-// The landing's ID.
-async function failOnce(w: World, change: () => Promise<unknown> | unknown, iteration = 1, first?: (ready: Job) => Promise<unknown> | unknown): Promise<string> {
-  const ready = await reach(w, 'ready_for_human_review', iteration);
-  await quiet(w);
-  await first?.(ready);
-  w.fake.hold.push({ match: /^POST .*\/pulls$/, run: async () => void await change() });
-  await w.land.pass();
-  const id = landingId({ workspace: WS, ticket: T, created_at: ready.created_at, iteration, sha: ready.prepared_commit! });
-  assert.deepEqual([(await jobOf(w)).state, (await readLanding(w.env.state, id))?.status], ['pushed', 'retry_wait'], w.notes.join('\n'));
-  return id;
-}
-const recordOf = async (w: World, id: string): Promise<LandingRecord> => (await readLanding(w.env.state, id))!;
-const kill = async (w: World): Promise<void> => ((await exists(dirOf(w))) ? await runnerPids(dirOf(w)) : []).filter(alive).forEach((pid) => process.kill(pid, 'SIGKILL'));
-const withWorld = async (w: World, work: () => Promise<void>): Promise<void> => {
-  try {
-    await work();
-    await quiet(w);
-  } finally {
-    await kill(w).finally(() => w.fake.close());
-  }
-};
-
-// origin's main as the host's merge of the recovered commit leaves it; and so once the merge is sent.
-const mergedInBare = (w: World, commit: string): string => {
-  const merge = inBare(w, '-c', 'user.name=Host', '-c', 'user.email=host@example.invalid', 'commit-tree', `${commit}^{tree}`, '-p', 'main', '-p', commit, '-m', 'merge');
-  inBare(w, 'update-ref', 'refs/heads/main', merge);
-  return merge;
-};
-const mergesIntoMain = (w: World, commit: string): void => void w.fake.hold.push({ match: /^PUT /, run: async () => void mergedInBare(w, commit) });
-
-// The recovered revision as it stands ready on the workflow engine, one commit on parent, and its landing:
-// the fast-forward push of the same pull request, and its merge with the exact new commit. reviews: the
-// Claude reviews and last reviews of both iterations.
-async function assertRecovered(w: World, id: string, before: { job: Job; checkpoint: WorkflowCheckpointV1; branch: string }, parent: string, base: string, reviews = 2): Promise<void> {
-  const job = await reach(w, 'ready_for_human_review', 2);
-  const checkpoint = await checkpointOf(w);
-  const recovery = { landing_id: id, pushed_sha: before.job.prepared_commit, base_sha: base, fix_parent_sha: parent, mr: { host: 'github', number: 1, url: before.job.mr!.url } };
-  assert.deepEqual([job.workflow_superseded, checkpoint.superseded, job.landing_recovery, job.base_commit, job.fixes, job.handoff_skipped?.code], [undefined, undefined, recovery, base, 1, 'landing_recovery']);
-  // One decision back to Fix, no counter or edge charged; one Fix attempt, then the round, the checks and the commit again.
-  assert.equal(checkpoint.decisions.applied.filter((each) => each === `landing-fix:${id}`).length, 1);
-  assert.deepEqual(checkpoint.counters, before.checkpoint.counters);
-  const fresh = Object.entries(checkpoint.attempts).filter(([attempt]) => before.checkpoint.attempts[attempt] === undefined).map(([, record]) => [record.stepId, record.disposition]);
-  assert.deepEqual(fresh.filter(([step]) => ['fix', 'claude_review', 'codex_gate', 'tests', 'mr_text', 'evidence', 'commit'].includes(step!)), ['fix', 'claude_review', 'codex_gate', 'tests', 'mr_text', 'evidence', 'commit'].map((step) => [step, 'completed']));
-  // The Fix went to the original session, with the merge check's failure in the Task.
-  const turns = await fakeLog(w.env);
-  assert.deepEqual([turns.length, resumed(turns[2]!)], [4, turns[0]!.sessionId]);
-  assert.match(await readFile(join(w.repo, '.software-factory', `${T}.md`), 'utf8'), /## Fix 1\n[\s\S]*The merge check of the pushed branch (failed|timed out) twice/);
-  // The iteration's own reviews and checks.
-  assert.deepEqual([(await reviewLog(w.env)).length, new Set((await codexLog(w.env)).map((run) => run.pid)).size >= 2], [reviews, true]);
-  const tests = await testsOf(w, 2);
-  assert.deepEqual([tests.outcome, tests.reused], ['passed', undefined]);
-  // One commit on the recovery's parent, of the reviewed tree, recorded by the workflow's commit attempt.
-  const commit = job.prepared_commit!;
-  assert.deepEqual(parentsOf(w, commit), [parent]);
-  assert.equal(inRepo(w, 'rev-parse', `${commit}^{tree}`), (await w.jobs.readMeta(WS, T, 2)).commit_tree);
-  assert.equal(inBare(w, 'rev-parse', before.job.branch), before.branch, 'nothing pushed yet');
-  // The landing: finished for the recovered revision, its marker kept; the next one pushes and merges it.
-  assert.deepEqual([(await recordOf(w, id)).status, (await recordOf(w, id)).result?.code, (await recordOf(w, id)).steps[STARTED]], ['finished', 'recovery', 1]);
-  await quiet(w);
-  w.fake.requests.length = 0;
-  mergesIntoMain(w, commit);
-  await w.land.pass();
-  const next =await recordOf(w, landingId({ workspace: WS, ticket: T, created_at: job.created_at, iteration: 2, sha: commit }));
-  assert.deepEqual([next.status, next.mr?.number, next.steps[STARTED]], ['finished', 1, undefined], w.notes.join('\n'));
-  assert.equal(inBare(w, 'rev-parse', job.branch), commit);
-  assert.equal(inBare(w, 'merge-base', '--is-ancestor', before.branch, commit), '');
-  // No pull request is opened; the one there is merged at the exact commit (the branch then deleted on the host).
-  assert.deepEqual(w.fake.requests.filter((request) => !['GET', 'DELETE'].includes(request.method)).map((request) => [request.method, request.body]), [['PUT', { merge_method: 'merge', sha: commit }]]);
-  assert.deepEqual(w.fake.mrs.map((mr) => [mr.number, mr.state]), [[1, 'merged']]);
-}
-
 test('a merge check failed on its retry over a current target: the Fix resumes the original session on the workflow engine, its tests run fresh on a tree that passed before, and the same pull request is updated and lands', TIMEOUT, async () => {
   // The Fix changes nothing: the recovered tree is the first iteration's, whose pass of the same command is not taken over.
   const w = await world('landing-current', [turn('world'), MR_TURN, held('world'), MR_TURN], { command: PASSES });
@@ -240,7 +35,7 @@ test('a merge check failed on its retry over a current target: the Fix resumes t
     await w.land.pass();
     await started(w, 'world');
     const record = await recordOf(w, id);
-    assert.deepEqual([record.status, record.retries, record.steps[TRIGGER.failed], record.steps[TRIGGER.timed_out], record.steps[STARTED]], ['finished', 1, 1, undefined, 1], w.notes.join('\n'));
+    assert.deepEqual([record.status, record.retries, record.steps[STARTED]], ['finished', 1, 1], w.notes.join('\n'));
     // The change to working was published as the landing's decision.
     assert.equal((await jobOf(w)).workflow_decision, `landing-fix:${id}`);
     await register(w, PASSES);
@@ -259,7 +54,7 @@ test('a merge check timed out on its retry over a moved target: main is merged i
     const before = { job: await jobOf(w), checkpoint: await checkpointOf(w), branch: inBare(w, 'rev-parse', 'L-1-greet-the-reader') };
     await w.land.pass();
     const record = await recordOf(w, id);
-    assert.deepEqual([record.steps[TRIGGER.failed], record.steps[TRIGGER.timed_out], record.steps[STARTED]], [undefined, 1, 1], w.notes.join('\n'));
+    assert.deepEqual([record.retries, record.steps[STARTED]], [1, 1], w.notes.join('\n'));
     const merge = (await reach(w, 'ready_for_human_review', 2)).landing_recovery!.fix_parent_sha!;
     assert.deepEqual(parentsOf(w, merge), [before.job.prepared_commit, main]);
     await assertRecovered(w, id, before, merge, main);
@@ -296,7 +91,7 @@ for (const kept of [false, true]) test(`the last review's triage bound, last_rev
     assert.deepEqual(['last_review', 'last_review_triage'].map((step) => of(checkpoint, step).length), kept ? [2, 2] : [1, 1]);
     const current = checkpoint.results.last_review;
     assert.equal(current === undefined ? undefined : checkpoint.attempts[current.attempt]!.resultRef!.iteration, kept ? 2 : undefined);
-    await assertRecovered(w, id, before, merge, main, kept ? 4 : 3);
+    await assertRecovered(w, id, before, merge, main, { reviews: kept ? 4 : 3 });
   });
 });
 
@@ -364,7 +159,7 @@ for (const state of ['open', 'closed', 'merged'] as const) test(`a runner killed
     if (state !== 'open') await refreshed(w, state);
     const before = await standing(w);
     const refused = await redispatch(open(w), id);
-    assert.deepEqual([refused.status, refused.result?.code, refused.steps[STARTED], refused.steps[TRIGGER.failed]], ['finished', 'workflow_recovery_invalid', 1, 1]);
+    assert.deepEqual([refused.status, refused.result?.code, refused.steps[STARTED]], ['finished', 'workflow_recovery_invalid', 1]);
     assert.deepEqual(await standing(w), before);
     assert.equal((await fakeLog(w.env)).length, 2);
   });
@@ -383,51 +178,82 @@ for (const pinned of [false, true]) test(`a recovery not begun yet, its request 
   });
 });
 
-test('a failure between the applied decision and the working job puts the branch and the job back, leaves the checkpoint at the Fix and releases the landing with its code; a later dispatch is refused', TIMEOUT, async () => {
-  const w = await world('landing-throw', [turn('world'), MR_TURN]);
-  await withWorld(w, async () => {
-    const id = await failOnce(w, () => moveMain(w, 'other.txt', 'other\n'));
-    const before = await jobOf(w);
-    // The Fix has no Task file to go in.
+// A failure after the take-back began: once its worktree is checked out (Git refuses the submodules' update),
+// before the merge (the base is gone from origin), or after the step was entered (the Fix has no Task file to go
+// in). breaks causes it and returns what mends it.
+for (const [name, title, code, breaks] of [
+  ['attach', 'of the take-back itself, its worktree checked out already,', 'start_failed', async (w: World) => {
+    git(w.repo, 'config', 'submodule.fetchJobs', '-1');
+    return () => void git(w.repo, 'config', '--unset', 'submodule.fetchJobs');
+  }],
+  ['base', 'of the base\'s fetch, right after the take-back,', 'base_not_found', async (w: World) => {
+    const main = inBare(w, 'rev-parse', 'main');
+    // The runner's own look at the pull request comes before the take-back.
+    w.fake.hold.push({ match: /^GET .*\/pulls\/1$/, run: async () => void inBare(w, 'update-ref', '-d', 'refs/heads/main') });
+    return () => void inBare(w, 'update-ref', 'refs/heads/main', main);
+  }],
+  ['throw', 'between the applied decision and the working job', 'task_not_found', async (w: World) => {
     const path = join(w.repo, '.software-factory', `${T}.md`);
     const text = await readFile(path);
     await rm(path);
-    await w.land.pass();
-    await quiet(w);
-    const record = await recordOf(w, id);
-    assert.deepEqual([record.status, record.result?.code, record.steps[STARTED]], ['finished', 'task_not_found', 1], w.notes.join('\n'));
-    const { worktree, updated_at: _after, ...after } = await jobOf(w);
-    const { worktree: _none, updated_at: _before, ...was } = before;
-    assert.deepEqual(after, was);
-    assert.deepEqual([inRepo(w, 'rev-parse', before.branch), git(worktree!, 'rev-parse', 'HEAD').trim()], [before.prepared_commit, before.prepared_commit]);
-    const checkpoint = await checkpointOf(w);
-    assert.deepEqual([checkpoint.superseded, checkpoint.position.stepId, checkpoint.decisions.last?.id], [undefined, 'fix', `landing-fix:${id}`]);
-    await writeFile(path, text);
-    const now = await standing(w);
-    assert.equal((await redispatch(w, id)).result?.code, 'workflow_recovery_invalid');
-    assert.deepEqual(await standing(w), now);
+    return () => writeFile(path, text);
+  }],
+] as Array<[string, string, string, (w: World) => Promise<() => unknown>]>) {
+  test(`a failure ${title} puts the branch, the job, its checkpoint and its removed worktree back and releases the landing with its code; a later dispatch is refused`, TIMEOUT, async () => {
+    // A worktree with a .gitmodules has its submodules updated once it is checked out.
+    const w = await world(`landing-${name}`, [turn('world'), MR_TURN], name !== 'attach' ? {} : {
+      claim: async (at) => {
+        moveMain(at, '.gitmodules', '# none\n');
+        await at.execution.start(WS, T);
+      },
+    });
+    await withWorld(w, async () => {
+      const id = await failOnce(w, () => moveMain(w, 'other.txt', 'other\n'));
+      const before = await jobOf(w);
+      const checkpoint = await checkpointText(w);
+      const mend = await breaks(w);
+      await w.land.pass();
+      await quiet(w);
+      const record = await recordOf(w, id);
+      assert.deepEqual([record.status, record.result?.code, record.steps[STARTED]], ['finished', code, 1], w.notes.join('\n'));
+      const { updated_at: _after, ...after } = await jobOf(w);
+      const { updated_at: _before, ...was } = before;
+      assert.deepEqual([after, after.worktree], [was, null]);
+      assert.deepEqual([inRepo(w, 'rev-parse', before.branch), await exists(worktreeOf(w)), inRepo(w, 'worktree', 'list', '--porcelain').includes(worktreeOf(w))], [before.prepared_commit, false, false]);
+      assert.equal(await checkpointText(w), checkpoint);
+      await mend();
+      const now = await standing(w);
+      assert.equal((await redispatch(w, id)).result?.code, 'workflow_recovery_invalid');
+      assert.deepEqual(await standing(w), now);
+    });
   });
-});
+}
 
 // The job's worktree still there after the push: locked, so its removal fails (the job keeps its path).
 const worktreeOf = (w: World): string => join(w.env.state, 'worktrees', WS, T);
 const keepWorktree = (w: World): void => void git(w.repo, 'worktree', 'lock', worktreeOf(w));
 
-test('a worktree left from the push with edits of a tracked file refuses the take-back before anything of it: the edits, the job, its checkpoint and the branch stay as they were', TIMEOUT, async () => {
-  const w = await world('landing-edited', [turn('world'), MR_TURN]);
-  await withWorld(w, async () => {
-    const id = await failOnce(w, () => moveMain(w, 'other.txt', 'other\n'), 1, () => keepWorktree(w));
-    assert.equal((await jobOf(w)).worktree, worktreeOf(w));
-    await writeFile(join(worktreeOf(w), 'README.md'), 'edited by hand\n');
-    const before = await standing(w);
-    await w.land.pass();
-    await quiet(w);
-    const record = await recordOf(w, id);
-    assert.deepEqual([record.status, record.result?.code, record.steps[TRIGGER.failed], record.steps[STARTED]], ['finished', 'landing_worktree_changed', 1, undefined], w.notes.join('\n'));
-    assert.deepEqual(await standing(w), before);
-    assert.equal(await readFile(join(worktreeOf(w), 'README.md'), 'utf8'), 'edited by hand\n');
+for (const [name, title, text, change] of [
+  ['edited', 'with edits of a tracked file', 'edited by hand\n', (worktree: string) => writeFile(join(worktree, 'README.md'), 'edited by hand\n')],
+  ['switched', 'switched to another branch', 'hello world\n', (worktree: string) => git(worktree, 'switch', '-q', '-c', 'elsewhere')],
+] as Array<[string, string, string, (worktree: string) => unknown]>) {
+  test(`a worktree left from the push ${title} refuses the take-back before anything of it: that worktree, the job, its checkpoint and the branch stay as they were`, TIMEOUT, async () => {
+    const w = await world(`landing-${name}`, [turn('world'), MR_TURN]);
+    await withWorld(w, async () => {
+      const id = await failOnce(w, () => moveMain(w, 'other.txt', 'other\n'), 1, () => keepWorktree(w));
+      assert.equal((await jobOf(w)).worktree, worktreeOf(w));
+      await change(worktreeOf(w));
+      const on = git(worktreeOf(w), 'symbolic-ref', 'HEAD');
+      const before = await standing(w);
+      await w.land.pass();
+      await quiet(w);
+      const record = await recordOf(w, id);
+      assert.deepEqual([record.status, record.result?.code, record.steps[STARTED]], ['finished', 'landing_worktree_changed', undefined], w.notes.join('\n'));
+      assert.deepEqual(await standing(w), before);
+      assert.deepEqual([git(worktreeOf(w), 'symbolic-ref', 'HEAD'), await readFile(join(worktreeOf(w), 'README.md'), 'utf8')], [on, text]);
+    });
   });
-});
+}
 
 // Loaded in the runner before its program: done as the take-back's merge is recorded, in the worktree.
 const AT_MERGE = (worktree: string, then: string): string => `import { execFileSync } from 'node:child_process';
@@ -446,11 +272,13 @@ async function openAtMerge(w: World, then: string): Promise<World> {
   return open(w, { NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ''} --import ${file}`.trim() });
 }
 
-test('a merge Git refuses over files of the worktree, and an edit made meanwhile: both stay, the job is pushed as before and the landing ends with the merge\'s code', TIMEOUT, async () => {
+test('a merge Git refuses over files of a worktree left from the push, and an edit made meanwhile: both stay, that worktree detached as it was, the job is pushed as before and the landing ends with the merge\'s code', TIMEOUT, async () => {
   const w = await world('landing-refused', [turn('world'), MR_TURN]);
   await withWorld(w, async () => {
     const id = await failOnce(w, () => moveMain(w, 'other.txt', 'other\n'), 1, () => keepWorktree(w));
+    git(worktreeOf(w), 'switch', '-q', '--detach');
     const was = await jobOf(w);
+    const checkpoint = await checkpointText(w);
     await writeFile(join(worktreeOf(w), 'other.txt'), 'mine, not committed\n');
     const at = await openAtMerge(w, 'writeFileSync(`${worktree}/README.md`, "edited meanwhile\\n");');
     await at.land.pass();
@@ -461,7 +289,30 @@ test('a merge Git refuses over files of the worktree, and an edit made meanwhile
     const { updated_at: _after, ...after } = await jobOf(w);
     const { updated_at: _before, ...before } = was;
     assert.deepEqual(after, before);
-    assert.equal(inRepo(w, 'rev-parse', was.branch), was.prepared_commit);
+    assert.deepEqual([inRepo(w, 'rev-parse', was.branch), await checkpointText(w)], [was.prepared_commit, checkpoint]);
+    assert.deepEqual([git(worktreeOf(w), 'rev-parse', '--symbolic-full-name', 'HEAD').trim(), git(worktreeOf(w), 'rev-parse', 'HEAD').trim()], ['HEAD', was.prepared_commit]);
+  });
+});
+
+test('an ignored file of a worktree left from the push, its path tracked on the base by now: the merge is refused, the file, that worktree, the job, its checkpoint and the branch stay as they were', TIMEOUT, async () => {
+  const w = await world('landing-ignored', [turn('world'), MR_TURN]);
+  await withWorld(w, async () => {
+    const id = await failOnce(w, () => {
+      moveMain(w, 'other.txt', 'other\n');
+      moveMain(w, 'settings.local', 'the base\'s\n');
+    }, 1, () => keepWorktree(w));
+    await appendFile(join(w.repo, '.git', 'info', 'exclude'), '*.local\n');
+    await writeFile(join(worktreeOf(w), 'settings.local'), 'mine, ignored\n');
+    // Were the merge not refused, the Fix would fail after it: it has no Task file to go in.
+    await rm(join(w.repo, '.software-factory', `${T}.md`));
+    const before = await standing(w);
+    await w.land.pass();
+    await quiet(w);
+    const record = await recordOf(w, id);
+    assert.equal(await readFile(join(worktreeOf(w), 'settings.local'), 'utf8').catch(() => 'gone'), 'mine, ignored\n');
+    assert.deepEqual([record.status, record.result?.code, record.steps[STARTED]], ['finished', 'mr_merge_failed', 1], w.notes.join('\n'));
+    assert.deepEqual(await standing(w), before);
+    assert.equal(git(worktreeOf(w), 'symbolic-ref', '--short', 'HEAD').trim(), (await jobOf(w)).branch);
   });
 });
 
@@ -470,6 +321,7 @@ test('a rollback that fails is not taken for one: the landing ends with landing_
   await withWorld(w, async () => {
     const id = await failOnce(w, () => moveMain(w, 'other.txt', 'other\n'));
     const was = await jobOf(w);
+    const checkpoint = await checkpointText(w);
     await rm(join(w.repo, '.software-factory', `${T}.md`)); // the Fix fails: it has no Task file to go in
     // Another Git holds the worktree's index by then: the reset is refused.
     const at = await openAtMerge(w, 'writeFileSync(`${execFileSync("git", ["rev-parse", "--absolute-git-dir"], { cwd: worktree, encoding: "utf8" }).trim()}/index.lock`, "");');
@@ -481,12 +333,46 @@ test('a rollback that fails is not taken for one: the landing ends with landing_
     assert.deepEqual([job.state, job.workflow_superseded, job.worktree, job.error?.code], ['pushed', undefined, worktreeOf(w), 'landing_rollback_failed']);
     assert.match(job.error!.message, new RegExp(`${was.branch} could not be put back on the pushed ${was.prepared_commit}: .*index\\.lock`, 's'));
     assert.notEqual(inRepo(w, 'rev-parse', was.branch), was.prepared_commit);
-    assert.equal(inBare(w, 'rev-parse', was.branch), was.prepared_commit);
+    assert.deepEqual([inBare(w, 'rev-parse', was.branch), await checkpointText(w)], [was.prepared_commit, checkpoint]);
   });
 });
 
+// Work of someone else in the worktree the take-back made, before the Fix fails for want of its Task file.
+for (const [name, title, then, why] of [
+  ['kept', 'an edit, a new file and an ignored one', 'writeFileSync(`${worktree}/README.md`, "edited meanwhile\\n"); writeFileSync(`${worktree}/notes.txt`, "mine\\n"); writeFileSync(`${worktree}/mine.local`, "mine\\n");',
+    /was not all undone: the worktree \S+ could not be put back: it has changes made meanwhile \(README\.md, notes\.txt, mine\.local\), so it was not removed\. Its worktree is \S+\.$/],
+  ['committed', 'a commit', 'execFileSync("git", ["-c", "user.name=Me", "-c", "user.email=me@example.invalid", "commit", "-q", "--allow-empty", "-m", "mine"], { cwd: worktree });',
+    /was not all undone: the branch \S+ could not be put back on the pushed [0-9a-f]+: the branch has a commit made meanwhile, [0-9a-f]+\. Its worktree is \S+\.$/],
+] as const) {
+  test(`${title} made meanwhile in the worktree the take-back made: a failure after it keeps that worktree and what is in it, and the job and the landing say so`, TIMEOUT, async () => {
+    const w = await world(`landing-meanwhile-${name}`, [turn('world'), MR_TURN]);
+    await withWorld(w, async () => {
+      const id = await failOnce(w, () => moveMain(w, 'other.txt', 'other\n'));
+      const was = await jobOf(w);
+      const checkpoint = await checkpointText(w);
+      assert.deepEqual([was.worktree, await exists(worktreeOf(w))], [null, false]);
+      await appendFile(join(w.repo, '.git', 'info', 'exclude'), '*.local\n');
+      await rm(join(w.repo, '.software-factory', `${T}.md`));
+      const at = await openAtMerge(w, then);
+      await at.land.pass();
+      await quiet(w);
+      const record = await recordOf(w, id);
+      assert.deepEqual([record.status, record.result?.code, record.steps[STARTED]], ['finished', 'landing_rollback_failed', 1], at.notes.join('\n'));
+      const job = await jobOf(w);
+      assert.deepEqual([job.state, job.error?.code, job.worktree, job.prepared_commit, await checkpointText(w)], ['pushed', 'landing_rollback_failed', worktreeOf(w), was.prepared_commit, checkpoint]);
+      assert.match(job.error!.message, why);
+      if (name === 'kept') {
+        assert.deepEqual(await Promise.all(['README.md', 'notes.txt', 'mine.local'].map((file) => readFile(join(worktreeOf(w), file), 'utf8'))), ['edited meanwhile\n', 'mine\n', 'mine\n']);
+        assert.equal(inRepo(w, 'rev-parse', was.branch), was.prepared_commit);
+      } else {
+        assert.equal(inRepo(w, 'log', '-1', '--format=%s', was.branch), 'mine');
+      }
+    });
+  });
+}
+
 for (const [name, title, late] of [
-  ['retargeted', 'before the recovered push: nothing is pushed', false],
+  ['retargeted','before the recovered push: nothing is pushed', false],
   ['retargeted-late', 'as the recovered branch is pushed: the push stands, nothing is merged', true],
 ] as const) {
   test(`a pull request retargeted ${title}, and none is opened in its place`, TIMEOUT, async () => {
@@ -514,10 +400,10 @@ for (const [name, title, late] of [
   });
 }
 
-// An sf serve of its own process, killed at the cut (sends: no cut of its own, the test kills it): its landing's
+// An sf serve of its own process, killed at the cut (sends, check: no cut of its own, the test kills it): its landing's
 // pass, or the user's approve. accepted: as the job is written pushed, origin holding the commit; saved: once it is.
-// merged: as the job is written merged, the host having merged; merged-saved: once it is.
-type Cut = 'sends' | 'accepted' | 'saved' | 'merged' | 'merged-saved';
+// check: while the merge check runs. merged: as the job is written merged, the host having merged; merged-saved: once it is.
+type Cut = 'sends' | 'accepted' | 'saved' | 'check' | 'merged' | 'merged-saved';
 const SERVE = (cut: Cut, approve?: string): string => {
   const from = (path: string): string => JSON.stringify(new URL(`../src/${path}`, import.meta.url).href);
   return `import { loadConfig } from ${from('config.js')};
@@ -548,9 +434,24 @@ async function killedServe(w: World, cut: Cut, approve?: string): Promise<void> 
   for (const stream of [child.stdout, child.stderr]) stream.on('data', (chunk: Buffer) => (output += chunk.toString('utf8')));
   // The first lookup of the request comes before the push.
   if (cut === 'sends') w.fake.hold.push({ match: /^GET .*\/pulls$/, run: async () => void child.kill('SIGKILL') });
-  const [, signal] = (await once(child, 'close')) as [number | null, NodeJS.Signals | null];
-  assert.equal(signal, 'SIGKILL', output);
+  const closed = once(child, 'close') as Promise<[number | null, NodeJS.Signals | null]>;
+  if (cut === 'check') {
+    holdCheck(w);
+    await started(w, 'check');
+    child.kill('SIGKILL');
+    // The command as it was, for the next serve; the cut one ends.
+    await register(w, NEEDS_FIX);
+    await release(w, 'check');
+  }
+  assert.equal((await closed)[1], 'SIGKILL', output);
 }
+
+// The next merge check's test command waits for the test: it tells it started (check.started), then waits for
+// check.go. The command changes at the lookup after the push, the last before the check.
+const holdCheck = (w: World): void => void w.fake.hold.push({ match: /^GET .*\/pulls$/, run: async () => undefined }, {
+  match: /^GET .*\/pulls$/,
+  run: () => register(w, `touch '${join(w.env.home, 'check.started')}'; while [ ! -e '${join(w.env.home, 'check.go')}' ]; do sleep 0.1; done`),
+});
 
 // The job recovered on the workflow engine and ready again, main moved meanwhile; what it was pushed as.
 async function recovered(w: World): Promise<{ ready: Job; pushed: string }> {
@@ -563,18 +464,14 @@ async function recovered(w: World): Promise<{ ready: Job; pushed: string }> {
   w.fake.requests.length = 0;
   return { ready, pushed };
 }
-const landingOf = (ready: Job): string => landingId({ workspace: WS, ticket: T, created_at: ready.created_at, iteration: ready.iteration, sha: ready.prepared_commit! });
-const pins = async (w: World): Promise<unknown[]> => [(await jobOf(w)).workflow_superseded, (await checkpointOf(w)).superseded];
-const changes = (w: World): string[] => w.fake.requests.filter((request) => !['GET', 'DELETE'].includes(request.method)).map((request) => request.method);
-const AGAIN = [turn('world'), MR_TURN, turn('fixed reader'), MR_TURN];
-
 for (const [name, title, cut, retargeted] of [
   ['before', 'before the recovered push', 'sends', false],
   ['saved', 'once the recovered push is saved', 'saved', false],
+  ['check', 'during the merge check of the recovered push', 'check', false],
   ['before-moved', 'before the recovered push, its request retargeted meanwhile', 'sends', true],
   ['saved-moved', 'once the recovered push is saved, its request retargeted as it was pushed', 'saved', true],
 ] as const) {
-  test(`sf serve killed ${title}: the next one pins the run (delivery), then ${retargeted ? 'neither merges nor opens another' : 'lands the same request'}`, TIMEOUT, async () => {
+  test(`sf serve killed ${title}: the next one ${retargeted ? 'neither merges nor opens another' : 'lands the same request'}, the run on the workflow engine still`, TIMEOUT, async () => {
     const w = await world(`landing-cut-${name}`, AGAIN);
     await withWorld(w, async () => {
       const { ready, pushed } = await recovered(w);
@@ -584,8 +481,8 @@ for (const [name, title, cut, retargeted] of [
       await killedServe(w, cut);
       if (retargeted && cut === 'sends') await retarget();
       const left = await jobOf(w);
-      assert.deepEqual([left.state, left.mr?.state, (await recordOf(w, landingOf(ready))).status, await pins(w)], [cut === 'saved' ? 'pushed' : 'ready_for_human_review', 'open', 'pending', [undefined, undefined]]);
-      assert.equal(inBare(w, 'rev-parse', ready.branch), cut === 'saved' ? ready.prepared_commit : pushed);
+      assert.deepEqual([left.state, left.mr?.state, (await recordOf(w, landingOf(ready))).status, await pins(w)], [cut === 'sends' ? 'ready_for_human_review' : 'pushed', 'open', 'pending', [undefined, undefined]]);
+      assert.equal(inBare(w, 'rev-parse', ready.branch), cut === 'sends' ? pushed : ready.prepared_commit);
       mergesIntoMain(w, ready.prepared_commit!);
       const later = await restarted(w);
       const record = await recordOf(w, landingOf(ready));
@@ -593,11 +490,10 @@ for (const [name, title, cut, retargeted] of [
       assert.deepEqual(changes(w), retargeted ? [] : ['PUT']);
       assert.deepEqual(w.fake.mrs.map((mr) => [mr.number, mr.state]), [[1, retargeted ? 'open' : 'merged']]);
       if (retargeted) {
-        assert.deepEqual(await pins(w), ['delivery', 'delivery']);
-        assert.equal(inBare(w, 'rev-parse', ready.branch), cut === 'saved' ? ready.prepared_commit : pushed);
+        assert.deepEqual([await pins(w), inBare(w, 'rev-parse', ready.branch)], [[undefined, undefined], cut === 'saved' ? ready.prepared_commit : pushed]);
       } else {
-        const archived = JSON.parse(await readFile(join(w.env.state, record.archive_dir!, 'job.json'), 'utf8')) as Job;
-        assert.equal(archived.workflow_superseded, 'delivery');
+        const { job, checkpoint } = await archivedJob(w, record);
+        assert.deepEqual([job.workflow_superseded, checkpoint.superseded], [undefined, undefined]);
       }
     });
   });
@@ -611,17 +507,18 @@ const pushResults = async (w: World): Promise<string[]> => {
 };
 
 // unrecorded: cut off before the push's result was written, so only origin's branch tells of it.
-for (const [name, title, byHand, state, again, unrecorded, code] of [
-  ['landing', 'the landing\'s push', false, 'open', 'land', false, 'landing_recovery_mismatch'],
-  ['approve', 'the user\'s approve', true, 'open', 'approve', false, 'landing_recovery_mismatch'],
-  ['approve-closed', 'the user\'s approve, its request then closed and refreshed on the job', true, 'closed', 'approve', false, 'landing_recovery_mismatch'],
-  ['create-merged', 'the user\'s approve, its request then merged and refreshed on the job (sf mr create)', true, 'merged', 'create', false, 'invalid_state'],
-  ['approve-unrecorded', 'the user\'s approve, not recorded', true, 'open', 'approve', true, 'landing_recovery_mismatch'],
-  ['approve-closed-unrecorded', 'the user\'s approve, not recorded, its request then closed and refreshed on the job', true, 'closed', 'approve', true, 'landing_recovery_mismatch'],
-  ['approve-merged-unrecorded', 'the user\'s approve, not recorded, its request then merged and refreshed on the job', true, 'merged', 'approve', true, 'landing_recovery_mismatch'],
-  ['create-merged-unrecorded', 'the user\'s approve, not recorded, its request then merged and refreshed on the job (sf mr create)', true, 'merged', 'create', true, 'landing_recovery_mismatch'],
+for (const [name, title, byHand, state, again, unrecorded] of [
+  ['landing', 'the landing\'s push', false, 'open', 'land', false],
+  ['approve', 'the user\'s approve', true, 'open', 'approve', false],
+  ['approve-landed', 'the user\'s approve, not recorded', true, 'open', 'land', true],
+  ['approve-unrecorded', 'the user\'s approve, not recorded', true, 'open', 'approve', true],
+  ['create-unrecorded', 'the user\'s approve, not recorded', true, 'open', 'create', true],
+  ['approve-closed', 'the user\'s approve, its request then closed and refreshed on the job', true, 'closed', 'approve', false],
+  ['create-merged', 'the user\'s approve, its request then merged and refreshed on the job', true, 'merged', 'create', false],
+  ['approve-merged-unrecorded', 'the user\'s approve, not recorded, its request then merged and refreshed on the job', true, 'merged', 'approve', true],
 ] as const) {
-  test(`sf serve killed after origin took the recovered commit in ${title}, the job not pushed yet: the next push pins the run (delivery) and is refused as classic refuses it, nothing merged`, TIMEOUT, async () => {
+  const next = { land: 'the next landing', approve: 'the next approve', create: 'the next sf mr create' }[again];
+  test(`sf serve killed after origin took the recovered commit in ${title}, the job not pushed yet: ${next} ${state === 'open' ? `finds the commit there and ${again === 'land' ? 'lands it' : 'records the push'}` : 'is refused, nothing merged'}, the run on the workflow engine still`, TIMEOUT, async () => {
     const w = await world(`landing-taken-${name}`, AGAIN);
     await withWorld(w, async () => {
       const { ready } = await recovered(w);
@@ -632,20 +529,21 @@ for (const [name, title, byHand, state, again, unrecorded, code] of [
       if (unrecorded) await rm(sent[0]!);
       const later = open(w);
       await later.execution.recover();
-      if (state !== 'open') {
-        await refreshed(later, state);
-        assert.deepEqual(await pins(w), [undefined, undefined]);
-      }
-      if (again !== 'land') {
-        await assert.rejects(again === 'approve' ? approve(later, ready) : later.execution.createMergeRequest(WS, T, { commit: ready.prepared_commit! }), { code });
-        assert.equal(inBare(w, 'rev-parse', ready.branch), ready.prepared_commit);
-      } else {
+      if (state !== 'open') await refreshed(later, state);
+      const call = (): Promise<unknown> => (again === 'approve' ? approve(later, ready) : later.execution.createMergeRequest(WS, T, { commit: ready.prepared_commit! }));
+      if (again === 'land') {
+        mergesIntoMain(w, ready.prepared_commit!);
         await later.land.pass();
         const record = await recordOf(w, landingOf(ready));
-        assert.deepEqual([record.status, record.result?.code], ['finished', code], later.notes.join('\n'));
+        assert.deepEqual([record.status, record.result?.code], ['finished', 'auto_land_update_off'], later.notes.join('\n'));
+        const { job, checkpoint } = await archivedJob(w, record);
+        assert.deepEqual([job.workflow_superseded, checkpoint.superseded], [undefined, undefined]);
+      } else {
+        await (state === 'open' ? call() : assert.rejects(call(), { code: 'landing_recovery_mismatch' }));
+        const job = await jobOf(w);
+        assert.deepEqual([job.state, job.landing_recovery !== undefined, inBare(w, 'rev-parse', ready.branch), await pins(w)], [state === 'open' ? 'pushed' : 'ready_for_human_review', state !== 'open', ready.prepared_commit, [undefined, undefined]]);
       }
-      assert.deepEqual([(await jobOf(w)).state, (await jobOf(w)).landing_recovery?.landing_id !== undefined, await pins(w)], ['ready_for_human_review', true, ['delivery', 'delivery']]);
-      assert.deepEqual([changes(w), w.fake.mrs.map((mr) => [mr.number, mr.state])], [[], [[1, state]]]);
+      assert.deepEqual([changes(w), w.fake.mrs.map((mr) => [mr.number, mr.state])], [again === 'land' ? ['PUT'] : [], [[1, again === 'land' ? 'merged' : state]]]);
     });
   });
 }
@@ -663,59 +561,66 @@ async function jobAtPush(w: World): Promise<() => Promise<unknown[] | undefined>
   };
 }
 
-for (const [name, title, again, unreadable] of [
-  ['land','the next landing', 'land', false],
-  ['approve', 'the next approve', 'approve', false],
-  ['create', 'the next sf mr create', 'create', false],
-  ['unreadable', 'the next approve, the push\'s result unreadable by then,', 'approve', true],
+for (const [name, title, again] of [
+  ['land', 'the next landing', 'land'],
+  ['approve', 'the next approve', 'approve'],
+  ['create', 'the next sf mr create', 'create'],
 ] as const) {
-  test(`sf serve killed after origin took the recovered commit in the user's approve, origin's branch then reset to the commit before it: ${title} pins the run (delivery) before it pushes the classic way`, TIMEOUT, async () => {
+  test(`sf serve killed after origin took the recovered commit in the user's approve, origin's branch then reset to the commit before it: ${title} pushes it again, the run on the workflow engine still`, TIMEOUT, async () => {
     const w = await world(`landing-rewound-${name}`, AGAIN);
     await withWorld(w, async () => {
       const { ready, pushed } = await recovered(w);
       await killedServe(w, 'accepted', ready.prepared_commit!);
-      const sent = await pushResults(w);
-      assert.equal(sent.length, 1);
-      if (unreadable) await writeFile(sent[0]!, '{');
       inBare(w, 'update-ref', `refs/heads/${ready.branch}`, pushed);
       const atPush = await jobAtPush(w);
       const later = open(w);
       await later.execution.recover();
-      assert.deepEqual([(await jobOf(w)).state, await pins(w)], ['ready_for_human_review', [undefined, undefined]]);
       if (again === 'land') {
         mergesIntoMain(w, ready.prepared_commit!);
         await later.land.pass();
         const record = await recordOf(w, landingOf(ready));
         assert.deepEqual([record.status, record.result?.code], ['finished', 'auto_land_update_off'], later.notes.join('\n'));
         const { job, checkpoint } = await archivedJob(w, record);
-        assert.deepEqual([job.workflow_superseded, checkpoint.superseded, changes(w)], ['delivery', 'delivery', ['PUT']]);
+        assert.deepEqual([job.workflow_superseded, checkpoint.superseded, changes(w)], [undefined, undefined, ['PUT']]);
       } else {
         await (again === 'approve' ? approve(later, ready) : later.execution.createMergeRequest(WS, T, { commit: ready.prepared_commit! }));
-        assert.deepEqual([(await jobOf(w)).state, inBare(w, 'rev-parse', ready.branch), await pins(w), changes(w)], ['pushed', ready.prepared_commit, ['delivery', 'delivery'], []]);
+        assert.deepEqual([(await jobOf(w)).state, inBare(w, 'rev-parse', ready.branch), await pins(w), changes(w)], ['pushed', ready.prepared_commit, [undefined, undefined], []]);
       }
-      assert.deepEqual(await atPush(), ['ready_for_human_review', 'delivery']);
+      assert.deepEqual(await atPush(), ['ready_for_human_review', undefined]);
       assert.equal(w.fake.mrs.length, 1);
     });
   });
 }
 
+test('sf serve killed after the recovered push reached another commit on origin\'s branch: the next landing and the next approve are refused, nothing pushed', TIMEOUT, async () => {
+  const w = await world('landing-foreign', AGAIN);
+  await withWorld(w, async () => {
+    const { ready, pushed } = await recovered(w);
+    await killedServe(w, 'accepted', ready.prepared_commit!);
+    // Someone else's commit on the branch, over the one that was pushed first.
+    const foreign = inBare(w, '-c', 'user.name=Other', '-c', 'user.email=other@example.invalid', 'commit-tree', `${pushed}^{tree}`, '-p', pushed, '-m', 'other');
+    inBare(w, 'update-ref', `refs/heads/${ready.branch}`, foreign);
+    const later = open(w);
+    await later.execution.recover();
+    await assert.rejects(approve(later, ready), { code: 'landing_recovery_mismatch' });
+    await later.land.pass();
+    const record = await recordOf(w, landingOf(ready));
+    assert.deepEqual([record.status, record.result?.code, (await jobOf(w)).state, inBare(w, 'rev-parse', ready.branch), await pins(w), changes(w)], ['finished', 'landing_recovery_mismatch', 'ready_for_human_review', foreign, [undefined, undefined], []], later.notes.join('\n'));
+  });
+});
+
 // A real runner loop of the job in a process of its own that runs nothing but advice (a screenshot judgement
-// pending): it holds the job's lock, and a push counts it as settled, until it is ended.
+// pending): it holds the job's lock, and a push counts it as settled, until the job is archived.
 const ADVISORY = `const [runner, dir] = process.argv.slice(1);
 const { runJob } = await import(runner);
-let done = false;
-process.on('SIGUSR2', () => (done = true));
-await runJob(dir, { apply: async () => undefined, resume: async () => undefined, recover: async () => undefined, stop: async () => undefined, get idle() { return done; }, get advisory() { return !done; } }, { pollMs: 10 });
+await runJob(dir, { apply: async () => undefined, resume: async () => undefined, recover: async () => undefined, stop: async () => undefined, idle: false, advisory: true }, { pollMs: 10 });
 `;
-async function adviceRuns(w: World): Promise<{ holds: () => Promise<boolean>; end: () => Promise<void> }> {
+async function adviceRuns(w: World): Promise<{ holds: () => Promise<boolean>; ended: Promise<unknown[]> }> {
   const child = spawn(process.execPath, ['--input-type=module', '-e', ADVISORY, new URL('../src/runner.js', import.meta.url).href, dirOf(w)], { stdio: 'ignore' });
+  const ended = once(child, 'close');
   const holds = async (): Promise<boolean> => (await runnerPids(dirOf(w))).includes(child.pid!) && (await readFile(join(dirOf(w), 'runner-advisory'), 'utf8').catch(() => '')).startsWith(`${child.pid} `);
   await until('the advisory runner', holds);
-  return { holds, end: async () => {
-    const closed = once(child, 'close');
-    child.kill('SIGUSR2');
-    assert.deepEqual(await closed, [0, null]);
-  } };
+  return { holds, ended };
 }
 
 for (const [name, title, cut, byHand] of [
@@ -723,71 +628,25 @@ for (const [name, title, cut, byHand] of [
   ['saved', 'once the recovered push is saved', 'saved', false],
   ['hand', 'after origin took the user\'s approve, origin\'s branch then reset', 'accepted', true],
 ] as const) {
-  test(`sf serve killed ${title}, a runner's screenshot judgement pending across the restart: the landing waits and nothing else pushes until the runner ends, then the run is pinned (delivery) and it lands`, TIMEOUT, async () => {
+  test(`sf serve killed ${title}, a runner's screenshot judgement pending across the restart: the next one lands the same request beside it`, TIMEOUT, async () => {
     const w = await world(`landing-advice-${name}`, AGAIN);
     await withWorld(w, async () => {
       const { ready, pushed } = await recovered(w);
       const advice = await adviceRuns(w);
       await killedServe(w, cut, byHand ? ready.prepared_commit! : undefined);
       if (byHand) inBare(w, 'update-ref', `refs/heads/${ready.branch}`, pushed);
-      const atPush = await jobAtPush(w);
-      const left = [cut === 'saved' ? 'pushed' : 'ready_for_human_review', cut === 'saved' ? ready.prepared_commit : pushed];
-      const later = open(w);
-      await later.execution.recover();
-      // The second pass finds the landing the first one left pending.
-      for (let pass = 0; pass < 2; pass += 1) {
-        await later.land.pass();
-        const record = await recordOf(w, landingOf(ready));
-        assert.deepEqual([record.status, record.result, await advice.holds(), await pins(w)], ['pending', null, true, [undefined, undefined]], later.notes.join('\n'));
-        await assert.rejects(approve(later, ready), { code: cut === 'saved' ? 'invalid_state' : 'landing_in_progress' });
-        await assert.rejects(later.execution.createMergeRequest(WS, T, { commit: ready.prepared_commit! }), { code: 'landing_in_progress' });
-        assert.deepEqual([[(await jobOf(w)).state, inBare(w, 'rev-parse', ready.branch)], await atPush(), changes(w)], [left, undefined, []]);
-      }
-      assert.equal(later.notes.filter((note) => note.includes('waits: a runner still holds the job')).length, 1);
-      await advice.end();
       mergesIntoMain(w, ready.prepared_commit!);
-      await later.land.pass();
+      assert.equal(await advice.holds(), true);
+      const later = await restarted(w);
+      // The archive of the landed job ended the runner.
+      await advice.ended;
       const record = await recordOf(w, landingOf(ready));
       assert.deepEqual([record.status, record.result?.code], ['finished', 'auto_land_update_off'], later.notes.join('\n'));
       const { job, checkpoint } = await archivedJob(w, record);
-      assert.deepEqual([job.workflow_superseded, checkpoint.superseded, changes(w), w.fake.mrs.map((mr) => [mr.number, mr.state])], ['delivery', 'delivery', ['PUT'], [[1, 'merged']]]);
-      assert.deepEqual(await atPush(), cut === 'saved' ? undefined : ['ready_for_human_review', 'delivery']);
+      assert.deepEqual([job.workflow_superseded, checkpoint.superseded, changes(w), w.fake.mrs.map((mr) => [mr.number, mr.state])], [undefined, undefined, ['PUT'], [[1, 'merged']]]);
     });
   });
 }
-
-test('sf serve killed after origin took the user\'s approve, not recorded, a runner\'s screenshot judgement pending across the restart: approve and the landing wait, unpinned, until the runner ends, then the run is pinned (delivery) and the landing is refused as classic refuses it', TIMEOUT, async () => {
-  const w = await world('landing-advice-unrecorded', AGAIN);
-  await withWorld(w, async () => {
-    const { ready } = await recovered(w);
-    const advice = await adviceRuns(w);
-    await killedServe(w, 'accepted', ready.prepared_commit!);
-    // Only origin's branch tells of the push.
-    const sent = await pushResults(w);
-    assert.equal(sent.length, 1);
-    await rm(sent[0]!);
-    const later = open(w);
-    await later.execution.recover();
-    await assert.rejects(approve(later, ready), { code: 'runner_active' });
-    assert.deepEqual(await pins(w), [undefined, undefined]);
-    // The second pass finds the landing the first one left pending.
-    for (let pass = 0; pass < 2; pass += 1) {
-      await later.land.pass();
-      const record = await recordOf(w, landingOf(ready));
-      assert.deepEqual([record.status, record.result, await advice.holds(), await pins(w)], ['pending', null, true, [undefined, undefined]], later.notes.join('\n'));
-      await assert.rejects(approve(later, ready), { code: 'landing_in_progress' });
-      await assert.rejects(later.execution.createMergeRequest(WS, T, { commit: ready.prepared_commit! }), { code: 'landing_in_progress' });
-    }
-    assert.equal(later.notes.filter((note) => note.includes('waits: a runner still holds the job')).length, 1);
-    await advice.end();
-    await later.land.pass();
-    const record = await recordOf(w, landingOf(ready));
-    assert.deepEqual([record.status, record.result?.code, await pins(w)], ['finished', 'landing_recovery_mismatch', ['delivery', 'delivery']], later.notes.join('\n'));
-    // Nothing was sent again, by the landing or by any call meanwhile.
-    assert.deepEqual([(await jobOf(w)).state, inBare(w, 'rev-parse', ready.branch), await pushResults(w)], ['ready_for_human_review', ready.prepared_commit, []]);
-    assert.deepEqual([changes(w), w.fake.mrs.map((mr) => [mr.number, mr.state])], [[], [[1, 'open']]]);
-  });
-});
 
 for (const state of ['closed', 'merged'] as const) test(`a recovered push not begun yet, its request ${state} and refreshed on the job: approve and sf mr create are refused, nothing pushed and the run not pinned`, TIMEOUT, async () => {
   const w = await world(`landing-unpushed-${state}`, AGAIN);
@@ -828,15 +687,11 @@ test('a recovered branch the user pushed, its request retargeted and another ope
   });
 });
 
-// The merge check's test command waits for the test: it tells it started (check.started), then waits for check.go.
-const HELD_CHECK = (w: World): string => `touch '${join(w.env.home, 'check.started')}'; while [ ! -e '${join(w.env.home, 'check.go')}' ]; do sleep 0.1; done`;
-
 test('a recovered revision\'s request retargeted while its merge check runs: the check passes, and no merge is sent', TIMEOUT, async () => {
   const w = await world('landing-check-moved', AGAIN);
   await withWorld(w, async () => {
     const { ready } = await recovered(w);
-    // The command changes at the lookup after the push, the last before the check.
-    w.fake.hold.push({ match: /^GET .*\/pulls$/, run: async () => undefined }, { match: /^GET .*\/pulls$/, run: () => register(w, HELD_CHECK(w)) });
+    holdCheck(w);
     const passing = w.land.pass();
     await started(w, 'check');
     assert.equal((await jobOf(w)).state, 'pushed');
@@ -851,13 +706,6 @@ test('a recovered revision\'s request retargeted while its merge check runs: the
   });
 });
 
-const archivedJob = async (w: World, record: LandingRecord): Promise<{ job: Job; checkpoint: WorkflowCheckpointV1; events: Array<Record<string, unknown>> }> => {
-  const read = (file: string): Promise<string> => readFile(join(w.env.state, record.archive_dir!, file), 'utf8');
-  return {
-    job: JSON.parse(await read('job.json')) as Job, checkpoint: JSON.parse(await read(CHECKPOINT_FILE)) as WorkflowCheckpointV1,
-    events: (await read('events.jsonl')).trim().split('\n').map((line) => JSON.parse(line) as Record<string, unknown>),
-  };
-};
 // The request merged on the host by someone else, into base.
 const mergedOnHost = (w: World, base: string): void => void Object.assign(w.fake.mrs[0]!, { base, state: 'merged', merge_commit: 'a'.repeat(40), merged_at: new Date().toISOString() });
 // The recovered landing as it ended: landed, its request the host's merged one; or refused, the job still pushed.
@@ -898,7 +746,7 @@ for (const [name, title, base, held, landed] of [
   });
 }
 
-test('sf serve killed once the recovered push is saved, its request then merged into another base and refreshed on the job: the next one pins the run (delivery) and does not take it as landed', TIMEOUT, async () => {
+test('sf serve killed once the recovered push is saved, its request then merged into another base and refreshed on the job: the next one does not take it as landed, the run on the workflow engine still', TIMEOUT, async () => {
   const w = await world('landing-refreshed-cut', AGAIN);
   await withWorld(w, async () => {
     const { ready } = await recovered(w);
@@ -909,7 +757,7 @@ test('sf serve killed once the recovered push is saved, its request then merged 
     assert.equal((await jobOf(w)).mr?.state, 'merged');
     await restarted(w);
     await assertEnd(w, ready, false, []);
-    assert.deepEqual(await pins(w), ['delivery', 'delivery']);
+    assert.deepEqual(await pins(w), [undefined, undefined]);
   });
 });
 
@@ -960,19 +808,11 @@ test('a recovered request merged by its own landing, the base not holding the co
   });
 });
 
-// A restarted sf serve: its recovery, then its landing's pass.
-async function restarted(w: World): Promise<World> {
-  const later = open(w);
-  await later.execution.recover();
-  await later.land.pass();
-  return later;
-}
-
 for (const [name, title, cut] of [
   ['merged', 'after the host merged the recovered request, the job still open', 'merged'],
   ['merged-saved', 'once the merged job is saved, its landing still pending', 'merged-saved'],
 ] as const) {
-  test(`sf serve killed ${title}: the next one pins the run (delivery), marks the landing once and archives it, no second merge sent`, TIMEOUT, async () => {
+  test(`sf serve killed ${title}: the next one marks the landing once and archives it, no second merge sent, the run on the workflow engine still`, TIMEOUT, async () => {
     const w = await world(`landing-cut-${name}`, AGAIN);
     await withWorld(w, async () => {
       const { ready } = await recovered(w);
@@ -984,7 +824,7 @@ for (const [name, title, cut] of [
       const record = await recordOf(w, landingOf(ready));
       assert.deepEqual([record.status, record.result?.code], ['finished', 'auto_land_update_off'], later.notes.join('\n'));
       const { job, checkpoint, events } = await archivedJob(w, record);
-      assert.deepEqual([job.workflow_superseded, checkpoint.superseded, job.mr?.state, job.mr?.merge_commit], ['delivery', 'delivery', 'merged', w.fake.mrs[0]!.merge_commit]);
+      assert.deepEqual([job.workflow_superseded, checkpoint.superseded, job.mr?.state, job.mr?.merge_commit], [undefined, undefined, 'merged', w.fake.mrs[0]!.merge_commit]);
       assert.equal(events.filter((event) => event.type === 'merged_on_target').length, 1);
       assert.deepEqual([changes(w), w.fake.mrs.length], [['PUT'], 1]);
     });
@@ -996,7 +836,7 @@ for (const [name, title, change] of [
   ['elsewhere', 'merged into another base', (w: World) => (w.fake.mrs[0]!.base = 'release')],
   ['closed', 'closed instead', (w: World) => (w.fake.mrs[0]!.state = 'closed')],
 ] as const) {
-  test(`a recovered request ${title} after sf serve was killed in its merge is not taken as landed: the job stays pushed, pinned (delivery)`, TIMEOUT, async () => {
+  test(`a recovered request ${title} after sf serve was killed in its merge is not taken as landed: the job stays pushed, on the workflow engine`, TIMEOUT, async () => {
     const w = await world(`landing-merged-${name}`, AGAIN);
     await withWorld(w, async () => {
       const { ready } = await recovered(w);
@@ -1005,14 +845,14 @@ for (const [name, title, change] of [
       const later = await restarted(w);
       const record = await recordOf(w, landingOf(ready));
       assert.deepEqual([record.status, record.result?.code, record.archive_dir], ['finished', 'landing_recovery_mismatch', null], later.notes.join('\n'));
-      assert.deepEqual([(await jobOf(w)).state, (await jobOf(w)).mr?.state, await pins(w)], ['pushed', 'open', ['delivery', 'delivery']]);
+      assert.deepEqual([(await jobOf(w)).state, (await jobOf(w)).mr?.state, await pins(w)], ['pushed', 'open', [undefined, undefined]]);
       assert.deepEqual([changes(w), w.fake.mrs.length], [['PUT'], 1]);
     });
   });
 }
 
 for (const cut of ['sends', 'saved'] as const) {
-  test(`auto_land turned off after sf serve was killed ${cut === 'sends' ? 'before the recovered push' : 'once the recovered push is saved'}: the next one still pins the run (delivery), then leaves the job to the user`, TIMEOUT, async () => {
+  test(`auto_land turned off after sf serve was killed ${cut === 'sends' ? 'before the recovered push' : 'once the recovered push is saved'}: the next one leaves the job to the user, on the workflow engine`, TIMEOUT, async () => {
     const w = await world(`landing-off-${cut}`, AGAIN);
     await withWorld(w, async () => {
       const { ready } = await recovered(w);
@@ -1022,7 +862,7 @@ for (const cut of ['sends', 'saved'] as const) {
       const later = await restarted(w);
       const record = await recordOf(w, landingOf(ready));
       assert.deepEqual([record.status, record.result?.code], ['finished', 'auto_land_off'], later.notes.join('\n'));
-      assert.deepEqual([(await jobOf(w)).state, await pins(w), changes(w)], [left.state, ['delivery', 'delivery'], []]);
+      assert.deepEqual([(await jobOf(w)).state, await pins(w), changes(w)], [left.state, [undefined, undefined], []]);
     });
   });
 }
@@ -1078,12 +918,13 @@ test('the scratch stays only with a push the automatic landing may take', TIMEOU
   ], Array(8).fill(false));
 });
 
-test('a runner killed during the Fix: the next serve\'s runner runs it again as a new attempt on the workflow engine, in the same session, with no pin', TIMEOUT, async () => {
-  const w = await world('landing-working', [turn('world'), MR_TURN, held('cut'), turn('fixed reader'), MR_TURN]);
+// answers: the provider's first words on the Fix are in the log by then, so the session is known to have it.
+for (const answers of [true, false]) test(`a runner killed during the Fix, ${answers ? 'which Claude works on' : 'before Claude answered'}: the next serve's runner runs it again as a new attempt on the workflow engine, ${answers ? 'in the same session' : 'told whole in a new one'}, with no pin`, TIMEOUT, async () => {
+  const w = await world(`landing-working-${answers ? 'answered' : 'silent'}`, [turn('world'), MR_TURN, answers ? turn('cut', { hangTool: {} }) : held('cut'), turn('fixed reader'), MR_TURN]);
   await withWorld(w, async () => {
     const id = await failOnce(w, () => moveMain(w, 'other.txt', 'other\n'));
     await w.land.pass();
-    await started(w, 'cut');
+    await (answers ? until('the Fix\'s first answer', async () => (await readFile(w.jobs.eventsPath(WS, T), 'utf8')).includes('"tool_progress"')) : started(w, 'cut'));
     assert.equal((await jobOf(w)).state, 'working');
     await kill(w);
     await quiet(w);
@@ -1094,9 +935,10 @@ test('a runner killed during the Fix: the next serve\'s runner runs it again as 
     assert.deepEqual([job.workflow_superseded, checkpoint.superseded, job.fixes, job.landing_recovery?.landing_id], [undefined, undefined, 1, id]);
     assert.deepEqual(Object.values(checkpoint.attempts).filter((attempt) => attempt.stepId === 'fix').map((attempt) => attempt.disposition), ['interrupted', 'completed']);
     assert.equal(checkpoint.decisions.applied.filter((each) => each === `landing-fix:${id}`).length, 1);
-    // The killed turn left no log of its own: the third is the Fix run again.
+    // A turn killed as it waits leaves no log of its own.
     const turns = await fakeLog(w.env);
-    assert.deepEqual([turns.length, resumed(turns[2]!)], [4, turns[0]!.sessionId]);
+    const again = turns.at(-2)!;
+    assert.deepEqual([turns.length, resumed(again), /^<fix_section n="1"/.test(again.prompt)], answers ? [5, turns[0]!.sessionId, false] : [4, undefined, true]);
   });
 });
 
@@ -1121,57 +963,35 @@ test('a budget reached before the take-back releases the landing with its code: 
   const w = await world('landing-budget', [turn('world'), MR_TURN]);
   await withWorld(w, async () => {
     const id = await failOnce(w, () => moveMain(w, 'other.txt', 'other\n'));
-    // The claim's frozen cap, below what the run has spent.
-    const { payload } = JSON.parse(await readFile(join(dirOf(w), SNAPSHOT_FILE), 'utf8')) as { payload: WorkflowSnapshotV1 };
-    payload.workflow.limits.cost_usd = 0.001;
-    const digest = workflowSnapshotDigest(payload);
-    await writeFile(join(dirOf(w), SNAPSHOT_FILE), `${JSON.stringify({ digest, payload }, null, 2)}\n`);
-    await writeFile(join(dirOf(w), CHECKPOINT_FILE), `${JSON.stringify({ ...(await checkpointOf(w)), snapshot_digest: digest }, null, 2)}\n`);
+    await capped(w);
     const before = await standing(w);
     await w.land.pass();
     await quiet(w);
     const record = await recordOf(w, id);
-    assert.deepEqual([record.status, record.result?.code, record.steps[TRIGGER.failed], record.steps[STARTED]], ['finished', 'workflow_cost_cap', 1, undefined], w.notes.join('\n'));
+    assert.deepEqual([record.status, record.result?.code, record.steps[STARTED]], ['finished', 'workflow_cost_cap', undefined], w.notes.join('\n'));
     assert.deepEqual(await standing(w), before);
     assert.deepEqual([(await jobOf(w)).state, (await jobOf(w)).workflow_superseded, await exists(join(w.env.state, 'worktrees', WS, T))], ['pushed', undefined, false]);
   });
 });
 
-// The recoveries that stay classic: how the landing's retry finds the job, and the pin it ends with.
-const CLASSIC: Array<{ name: string; title: string; options?: Parameters<typeof world>[2]; prepare?: (w: World, id: string) => Promise<void>; pin: Job['workflow_superseded']; trigger: number | undefined }> = [
-  {
-    name: 'unmarked', title: 'a recovering record without the retry\'s outcome', pin: 'delivery', trigger: undefined,
-    prepare: async (w, id) => writeLanding(w.env.state, id, { ...(await recordOf(w, id)), status: 'recovering', retries: 1 }),
-  },
-  { name: 'fresh', title: 'a frozen Fix that starts a fresh session', options: { env: { SF_FIX_SESSION: 'fresh' } }, pin: 'delivery', trigger: 1 },
-  {
-    name: 'unfinished', title: 'a checkpoint whose cursor is not a completed attempt', pin: 'delivery', trigger: 1,
-    prepare: async (w) => {
-      const checkpoint = await checkpointOf(w);
-      const { attempt } = checkpoint.position;
-      checkpoint.attempts[attempt!]!.disposition = 'interrupted';
-      await writeFile(join(dirOf(w), CHECKPOINT_FILE), `${JSON.stringify(checkpoint, null, 2)}\n`);
-    },
-  },
-  { name: 'pinned', title: 'a run pinned by an earlier quick fix', prepare: async (w) => w.jobs.write({ ...(await jobOf(w)), workflow_superseded: 'quick_fix' }), pin: 'quick_fix', trigger: 1 },
-  { name: 'classic', title: 'a classic job', options: { classic: true }, pin: undefined, trigger: 1 },
-];
-for (const { name, title, options, prepare, pin, trigger } of CLASSIC) {
-  test(`${title} takes the classic recovery, with its pin: the merge, the Fix and the recovered commit`, TIMEOUT, async () => {
-    const w = await world(`landing-${name}`, [turn('world'), MR_TURN, turn('fixed reader'), MR_TURN], options);
+// The recoveries of a classic run: how it became one.
+for (const [name, title, options, pin] of [
+  ['pinned', 'a run pinned by an earlier quick fix', {}, 'quick_fix'],
+  ['classic', 'a classic job', { classic: true }, undefined],
+] as const) {
+  test(`${title} takes the classic recovery: the merge, the Fix and the recovered commit`, TIMEOUT, async () => {
+    const w = await world(`landing-${name}`, AGAIN, options);
     await withWorld(w, async () => {
       let main = '';
       const id = await failOnce(w, () => (main = moveMain(w, 'other.txt', 'other\n')));
-      await prepare?.(w, id);
+      if (pin !== undefined) await w.jobs.write({ ...(await jobOf(w)), workflow_superseded: pin });
       await w.land.pass();
       const record = await recordOf(w, id);
-      assert.deepEqual([record.result?.code, record.steps[TRIGGER.failed], record.steps[STARTED]], ['recovery', trigger, undefined], w.notes.join('\n'));
+      assert.deepEqual([record.result?.code, record.steps[STARTED]], ['recovery', undefined], w.notes.join('\n'));
       const job = await reach(w, 'ready_for_human_review', 2);
       assert.deepEqual([job.workflow_superseded, job.fixes, job.landing_recovery?.base_sha], [pin, 1, main]);
       assert.deepEqual(parentsOf(w, job.prepared_commit!), [job.landing_recovery!.fix_parent_sha]);
-      if (options?.classic !== true) {
-        assert.ok(!(await checkpointOf(w)).decisions.applied.some((each) => each.startsWith('landing-fix:')));
-      }
+      if (pin !== undefined) assert.ok(!(await checkpointOf(w)).decisions.applied.some((each) => each.startsWith('landing-fix:')));
       // Its push finds the request as every classic push does: one retargeted meanwhile is no longer the branch's, and another is opened.
       await quiet(w);
       w.fake.mrs[0]!.base = 'release';
@@ -1181,39 +1001,59 @@ for (const { name, title, options, prepare, pin, trigger } of CLASSIC) {
   });
 }
 
-for (const [name, title, late] of [
-  ['conflict', 'a merge check that conflicts', false],
-  ['takeback', 'a merge conflict during the take-back of a retry that failed', true],
+// The cursor's attempt of the pushed job as another cut or stop would leave it.
+const cursorIs = async (w: World, disposition: 'interrupted' | 'active'): Promise<void> => {
+  const checkpoint = await checkpointOf(w);
+  checkpoint.attempts[checkpoint.position.attempt!]!.disposition = disposition;
+  await writeFile(join(dirOf(w), CHECKPOINT_FILE), `${JSON.stringify(checkpoint, null, 2)}\n`);
+};
+
+for (const [name, title, env, interrupted] of [
+  ['fresh', 'a frozen Fix that starts a fresh session', { SF_FIX_SESSION: 'fresh' }, false],
+  ['interrupted', 'a cursor whose attempt was interrupted (a hand-over cut off and undone)', {}, true],
 ] as const) {
-  test(`${title} is resolved in the classic conflict turn, the run pinned (delivery) before it`, TIMEOUT, async () => {
-    const w = await world(`landing-${name}`, [turn('world'), MR_TURN, held('fixed everyone'), turn('fixed reader'), MR_TURN]);
+  test(`${title} recovers on the workflow engine`, TIMEOUT, async () => {
+    const w = await world(`landing-${name}`, AGAIN, { env });
     await withWorld(w, async () => {
-      const conflicting = (): unknown => moveMain(w, 'README.md', 'hello from main\n');
-      if (late) {
-        await failOnce(w, () => moveMain(w, 'other.txt', 'other\n'));
-        // The runner's own look at the pull request comes after the failed retry and before the take-back.
-        w.fake.hold.push({ match: /^GET .*\/pulls\/1$/, run: async () => void conflicting() });
-      } else {
-        await reach(w, 'ready_for_human_review', 1);
-        await quiet(w);
-        w.fake.hold.push({ match: /^POST .*\/pulls$/, run: async () => void conflicting() });
-      }
+      let main = '';
+      const id = await failOnce(w, () => (main = moveMain(w, 'other.txt', 'other\n')));
+      if (interrupted) await cursorIs(w, 'interrupted');
+      const before = { job: await jobOf(w), checkpoint: await checkpointOf(w), branch: inBare(w, 'rev-parse', 'L-1-greet-the-reader') };
       await w.land.pass();
-      await started(w, 'fixed everyone');
-      // While the conflict turn runs: pinned already, its base not merged yet.
-      const job = await jobOf(w);
-      const checkpoint = await checkpointOf(w);
-      assert.deepEqual([job.state, job.workflow_superseded, checkpoint.superseded, job.landing_recovery?.fix_parent_sha], ['working', 'delivery', 'delivery', null], w.notes.join('\n'));
-      assert.ok(!checkpoint.decisions.applied.some((each) => each.startsWith('landing-fix:')));
-      const record = await recordOf(w, job.landing_recovery!.landing_id);
-      assert.deepEqual([record.steps[TRIGGER.failed], record.steps[STARTED]], late ? [1, 1] : [undefined, undefined]);
-      await release(w, 'fixed everyone');
-      const ready = await reach(w, 'ready_for_human_review', 2);
-      assert.deepEqual(parentsOf(w, ready.prepared_commit!), [ready.landing_recovery!.fix_parent_sha]);
-      assert.match((await fakeLog(w.env))[2]!.prompt, /stopped with conflicts in these files:\n- README\.md/);
+      const merge = (await reach(w, 'ready_for_human_review', 2)).landing_recovery!.fix_parent_sha!;
+      await assertRecovered(w, id, before, merge, main, { fresh: !interrupted });
     });
   });
 }
+
+test('a frozen workflow with an Implementer step of its own before the stock Fix: the recovery goes back to that one', TIMEOUT, async () => {
+  const w = await world('landing-own-fix', AGAIN, { claim: (site) => claimApart(site, ['schema_version: 1', 'extends: classic', 'insert_after:', '  - after: implement',
+    '    step: {id: own_fix, executor: claude, action: fix, when: {fact: fix_due, equals: true}, session: {resume: implement}}', ''].join('\n')) });
+  await withWorld(w, async () => {
+    const id = await failOnce(w, () => moveMain(w, 'other.txt', 'other\n'));
+    await w.land.pass();
+    const ready = await reach(w, 'ready_for_human_review', 2);
+    await quiet(w);
+    const { attempts, decisions } = await checkpointOf(w);
+    assert.deepEqual(Object.values(attempts).filter(({ stepId }) => ['own_fix', 'fix'].includes(stepId)).map(({ stepId, disposition }) => [stepId, disposition]), [['own_fix', 'completed']], w.notes.join('\n'));
+    assert.ok(decisions.applied.includes(`landing-fix:${id}`));
+    assert.deepEqual([ready.fixes, await pins(w)], [1, [undefined, undefined]]);
+  });
+});
+
+test('a run with something outstanding at its cursor is not recovered (workflow_recovery_invalid): the job stays pushed, Git and the checkpoint as they were, and nothing is pinned', TIMEOUT, async () => {
+  const w = await world('landing-outstanding', [turn('world'), MR_TURN]);
+  await withWorld(w, async () => {
+    const id = await failOnce(w, () => moveMain(w, 'other.txt', 'other\n'));
+    await cursorIs(w, 'active');
+    const before = await standing(w);
+    await w.land.pass();
+    await quiet(w);
+    const record = await recordOf(w, id);
+    assert.deepEqual([record.status, record.result?.code, record.steps[STARTED]], ['finished', 'workflow_recovery_invalid', undefined], w.notes.join('\n'));
+    assert.deepEqual([await standing(w), (await jobOf(w)).state], [before, 'pushed']);
+  });
+});
 
 describe('the workflow recovery of a failed landing', { concurrency: 4 }, () => {
   // This process's own home (a Git identity) and settings folder (empty), the same for every case.

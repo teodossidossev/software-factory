@@ -234,6 +234,9 @@ export class Execution implements RunnerWork {
       }
       const workspace = await core.resolve(job.workspace);
       await replace();
+      if (await control.recovery.finishMerge(job)) { // a landing's merge conflict turn that had ended: its Fix goes on instead
+        return;
+      }
       let current = job;
       if (session === 'fresh' && job.session_id !== null) {
         await endSession(core.live, key);

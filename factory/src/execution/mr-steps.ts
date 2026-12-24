@@ -43,7 +43,7 @@ import { capturedSince, DASHBOARD_SCREENSHOTS_MISSING, missingMessage, screensho
 import { continueCommandChecks, FLOOR_UNMET, interruptedChecks, staleCheck } from './workflow-command-adapters.js';
 import { checkSavedCommit, commitEffect, type DeliveryAttempt, openAttempt, type PushApproval, type PushDelivery, pushOutcome, type PushRequest, recordedContinue, recoveryCommitEffect, settleDelivery } from './delivery-effects.js';
 import { checkLandingFence, landingStore } from './auto-land.js';
-import { landsRecovered, pinCutOff, pinCutOffPush, recoversOnWorkflow, takeUpLanding } from './workflow-landing-recovery.js';
+import { landsRecovered, recoversOnWorkflow, takeUpLanding } from './workflow-landing-recovery.js';
 import { checkLandingHead, checkRecoveryPush, recoveryRequest } from './auto-land-hooks.js';
 import { HUMAN_STOP, MrTextStep, type MrTurn } from './mr-text-step.js';
 import { MrLimit } from './mr-limit.js';
@@ -705,7 +705,7 @@ export class MrPart {
       this.#checkApprovable(await this.#store.job(workspaceName, ticket), 'approve');
       await checkLandingFence(this.#settings.config.stateDir, workspaceName, ticket);
       await this.settled(workspaceName, ticket);
-      const job = await pinCutOffPush(this.#workflowPorts(), await this.#store.job(workspaceName, ticket)); // a recovered push cut off before: classic
+      const job = await this.#store.job(workspaceName, ticket);
       this.#checkOrigin(job, delivery);
       this.#checkApprovable(job, 'approve');
       const workspace = await this.#settings.resolve(workspaceName);
@@ -817,7 +817,7 @@ export class MrPart {
     await checkContinuesOpen(job, async () => open?.forge ?? this.#forge(job, workspace));
     // A recovered pushed branch: its one Clean commit, the same open merge request (on the workflow engine still of this branch and base) and origin's branch checked before the plain push.
     const recovered = await landsRecovered(this.#workflowPorts(), job, landingId);
-    await checkRecoveryPush({ forge: async () => open?.forge ?? this.#forge(job, workspace), gitLocked: (work) => this.#locks.gitLocked(workspaceName, work), interrupted: () => pinCutOff(this.#workflowPorts(), job, 'push') }, job, checkout, plan.commit, recovered);
+    await checkRecoveryPush({ forge: async () => open?.forge ?? this.#forge(job, workspace), gitLocked: (work) => this.#locks.gitLocked(workspaceName, work) }, job, checkout, plan.commit, recovered);
     // The commit the checks above read is what is pushed, by its OID, so neither a branch nor a saved ref that moved on since is
     // published unchecked; a handed-over job's saved ref must still hold it. Every refusal up to the send records nothing: the push
     // attempt (one opened just before the send, unless the caller supplied its own) is recorded only once the send
@@ -958,9 +958,10 @@ export class MrPart {
       if (this.#approvable(await this.#store.job(workspaceName, ticket))) {
         await this.settled(workspaceName, ticket);
       }
-      // A recovered revision's push or landing: pinned first when it was cut off; a landing's pushed already, its request looked up again, none opened.
-      const { job, outcome } = await takeUpLanding(this.#workflowPorts(), await this.#store.job(workspaceName, ticket), landingId, (at) => this.#forge(at));
-      if (outcome !== undefined) return outcome;
+      const job = await this.#store.job(workspaceName, ticket);
+      // A recovered revision's landing that is pushed already: its request looked up again, none opened.
+      const landed = await takeUpLanding(this.#settings, job, landingId, (at) => this.#forge(at));
+      if (landed !== undefined) return landed;
       this.#checkOrigin(job, delivery);
       const combined = this.#approvable(job);
       if (combined) {
@@ -969,7 +970,7 @@ export class MrPart {
       if (!(job.state === 'pushed' || combined)) {
         throw new FactoryError('invalid_state', `sf mr create needs pushed, or ready_for_human_review (approve, then the merge request); the job is ${job.state}.`);
       }
-      if (job.mr?.state === 'merged' && !(combined && recoversOnWorkflow(this.#workflowPorts(), job))) { // a recovered push's is refused by checkRecoveryPush, once a cut-off one is pinned
+      if (job.mr?.state === 'merged' && !(combined && recoversOnWorkflow(this.#workflowPorts(), job))) { // a recovered push's is refused by checkRecoveryPush
         throw new FactoryError('invalid_state', `The merge request #${job.mr.number} of ${workspaceName}/${ticket} is already merged.`);
       }
       const workspace = await this.#settings.resolve(workspaceName);

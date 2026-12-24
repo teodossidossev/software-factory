@@ -8,21 +8,22 @@
 //
 // Under the operation lock and the workspace's Git lock the run (created_at), the iteration, the open
 // merge request's identity (the record's, the host's status) and both branch tips (the local branch,
-// origin's) are checked to be the attempted commit before the worktree is attached again, and the
-// engine of the recovery is chosen (workflow-landing-recovery.ts): after a retry that failed or timed
-// out, a workflow run that can go back from its completed flow to its Fix stays on the workflow
-// engine; any other is pinned to the classic engine (delivery) before the merge, and one that stayed
-// is pinned before a conflict turn. The prepared commit is cleared. The base is fetched
+// origin's) are checked to be the attempted commit before the worktree is attached again. The route is
+// chosen before Git changes (workflow-landing-recovery.ts): a run on the workflow engine goes back to its
+// Implementer step, for a merge conflict turn too, or the recovery is refused; a classic one recovers the
+// classic way. The prepared commit is cleared. The base is fetched
 // (resolveTarget) and, when it moved, merged into the branch in the worktree (`git merge --no-ff
 // origin/<base>`). A clean merge, or a base already in the branch, goes straight to the Fix; a
 // conflict is the merge conflict turn first (the merge left in progress, MERGE_HEAD), whose end
 // (mergeConflictIdle) refuses remaining markers, stages and commits the merge (`git commit
-// --no-edit`), or aborts it (`git merge --abort`) and stops the job (needs_human, mr_conflict). The
+// --no-edit`), or aborts it, the turn's edits with it (giveUp), and stops the job (needs_human, mr_conflict). The
 // job's base_commit becomes the merged base, so the Fix is reviewed against it; landing_recovery
-// records the landing, the pushed commit, the base, the commit the Clean commit sits on (fix_parent_sha)
-// and the merge request. The Fix is sent once per landing (a second request of the same id is
-// refused); a failure before the job works puts the branch and the job back, local changes kept
-// (putBack; landing_rollback_failed when it cannot). MR preparation then
+// records the landing, the pushed commit, the base, the commit the Clean commit sits on (fix_parent_sha:
+// after a conflict only the write that applies the Fix sets it) and the merge request. The Fix is sent
+// once per landing (a second request of the same id is refused); a failure before the job works puts the
+// branch and the job back, local changes kept (putBack), and for a workflow run its checkpoint and the
+// worktree, removed when the take-back made it and nothing in it would be lost (landing_rollback_failed
+// when a part of it fails or is left out for that, the others done all the same). MR preparation then
 // prepares against that base (MrPart's #target), commits one Clean
 // commit on fix_parent_sha (recoveryCommitEffect), is ready without a hand-over (readyStep), and the
 // push (checkRecoveryPush, before the plain push) checks the chain again. The merge and the end of its
@@ -31,6 +32,7 @@
 import { existsSync } from 'node:fs';
 import { readFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
+import { ownedImplementerSession } from '../agent-scratch.js';
 import { writeFileAtomic } from '../atomic.js';
 import { pushedBranch, targetBranch } from '../continues.js';
 import { FactoryError } from '../errors.js';
@@ -40,18 +42,22 @@ import { attachWorktree } from '../handoff.js';
 import { type Job, type JobMr, type JobState, sameMr } from '../jobs.js';
 import type { MergeCheckObservation } from '../merge-check.js';
 import { type BaseOutcome, filesWithMarkers, gitFailure, type MrFailure, originUrl, resolveTarget, unmergedPaths } from '../mr.js';
-import { mergeConflictPrompt } from '../prompts.js';
 import { DENIED_TOOLS } from '../rules.js';
+import { readJobRules } from '../rules-docs.js';
 import type { Workspace } from '../registry.js';
 import type { IdleOutcome, ImplementerSession } from '../session.js';
+import { TASK_DIR } from '../task-file.js';
+import { removeOwnWorktree } from '../worktree.js';
 import type { DecisionNote } from '../decision-records.js';
 import { readLanding, scrubText, writeLanding } from './auto-land.js';
 import { recordBasePreparation } from './base-preparation.js';
 import { sameRequest } from './mr-landing.js';
 import type { JobStorePort, LockPort, SettingsPort } from './ports.js';
+import { mergeConflictTurn, readJobFindings, sessionBlocks } from './prompts.js';
 import type { FixOptions, Live } from './shared.js';
-import { pinClassic, type WorkflowPorts } from './workflow-dispatch-recovery.js';
-import { checkNotStarted, enterFix, forgetFix, landingRoute, onWorkflow, RECOVER_STARTED } from './workflow-landing-recovery.js';
+import { budgetStopNow, settledBeforeStop } from './workflow-budget.js';
+import { checkpointStore, type WorkflowPorts } from './workflow-dispatch-recovery.js';
+import { checkNotStarted, enterFix, landingRoute, leaveFix, onWorkflow, RECOVER_STARTED } from './workflow-landing-recovery.js';
 
 // The Fix's text kept in the job's directory while the merge conflict turn runs.
 export const LANDING_FIX_FILE = 'landing-fix.md';
@@ -67,6 +73,8 @@ async function remoteTip(checkout: string, branch: string): Promise<string> {
   const listed = await runGit(checkout, ['ls-remote', '--heads', 'origin', `refs/heads/${branch}`], 1024 * 1024, 60_000);
   return listed.code === 0 ? listed.stdout.toString('utf8').split('\t')[0]!.trim() : '';
 }
+
+const said = (error: unknown): string => (error instanceof Error ? error.message : String(error));
 
 const isAncestor = async (cwd: string, ancestor: string, commit: string): Promise<boolean> => (await runGit(cwd, ['merge-base', '--is-ancestor', ancestor, commit])).code === 0;
 
@@ -85,8 +93,33 @@ async function gitOk(cwd: string, args: string[]): Promise<string> {
 // failed (after the merge was aborted).
 export type BaseMerge = { kind: 'unchanged' } | { kind: 'merged'; commit: string } | { kind: 'conflict'; files: string[] } | { kind: 'failed'; failure: MrFailure };
 
+// Why merging baseCommit into cwd would lose an ignored file: it stands at a path the base brings (added or
+// changed since the merge base), in a folder where the base has a file, or as a file where it has a folder.
+// Asked before the merge: Git refuses over a new file, but overwrites an ignored one without a word, with
+// --no-overwrite-ignore too (its merge strategy does not heed it). Lists that cannot be read are a reason too. Undefined: none is lost.
+async function ignoredInTheWay(cwd: string, baseCommit: string): Promise<string | undefined> {
+  const list = async (args: string[]): Promise<string[] | undefined> => {
+    const listed = await runGit(cwd, args, 64 * 1024 * 1024, 60_000);
+    return listed.code === 0 ? listed.stdout.toString('utf8').split('\0').filter((path) => path !== '') : undefined;
+  };
+  const ignored = await list(['ls-files', '--others', '--ignored', '--exclude-standard', '-z']);
+  const incoming = await list(['diff', '--name-only', '-z', '--no-renames', '--diff-filter=d', `HEAD...${baseCommit}`]);
+  if (ignored === undefined || incoming === undefined) {
+    return 'the worktree\'s ignored files could not be compared with it';
+  }
+  // Each path with the folders it is in.
+  const within = (path: string): string[] => path.split('/').map((_part, index, parts) => parts.slice(0, index + 1).join('/'));
+  const files = new Set(incoming);
+  const folders = new Set(incoming.flatMap((path) => within(path).slice(0, -1)));
+  const lost = ignored.filter((path) => folders.has(path) || within(path).some((part) => files.has(part)));
+  return lost.length === 0 ? undefined : `it would overwrite ignored files of the worktree (${someOf(lost)})`;
+}
+
+// The first paths of a list as a message names them.
+const someOf = (paths: string[]): string => `${paths.slice(0, 5).map(scrubText).join(', ')}${paths.length > 5 ? `, and ${paths.length - 5} more` : ''}`;
+
 // `git merge --no-ff --no-edit origin/<base>` in cwd, origin/<base> being baseCommit (resolveTarget
-// fetched it), without automatic maintenance.
+// fetched it), without automatic maintenance; failed, nothing merged, when an ignored file is in its way.
 export async function mergeBase(cwd: string, base: string, baseCommit: string): Promise<BaseMerge> {
   const ref = `origin/${base}`;
   const named = await git(cwd, ['rev-parse', '--verify', '--quiet', `${ref}^{commit}`]);
@@ -97,6 +130,10 @@ export async function mergeBase(cwd: string, base: string, baseCommit: string): 
     return { kind: 'unchanged' };
   }
   const args = ['-c', 'gc.auto=0', '-c', 'maintenance.auto=false', 'merge', '--no-ff', '--no-edit', ref];
+  const refused = await ignoredInTheWay(cwd, baseCommit);
+  if (refused !== undefined) {
+    return { kind: 'failed', failure: { code: 'mr_merge_failed', message: `${ref} was not merged: ${refused}.` } };
+  }
   const merged = await git(cwd, args);
   if (merged.code === 0) {
     return { kind: 'merged', commit: await gitOk(cwd, ['rev-parse', 'HEAD']) };
@@ -135,23 +172,61 @@ export async function abortMerge(cwd: string): Promise<void> {
 }
 
 // Refuses (landing_worktree_changed) a take-back on the workflow engine into a worktree still there (its
-// removal failed at the push) that holds changes of tracked files or a merge in progress, or cannot be
-// read: the merge, the Fix or a rollback would take them. Untracked files stay through all three.
-async function checkUnchanged(job: Job, worktree: string): Promise<void> {
+// removal failed at the push) that holds changes of tracked files or a merge in progress, is on a branch
+// other than the job's, or cannot be read: the merge, the Fix or a rollback would take the changes, or
+// leave it off that branch. Untracked files are no reason: a merge that would take one is refused (mergeBase). Else the commit it is detached at,
+// undefined when it is on the job's branch or not there.
+async function checkUnchanged(job: Job, worktree: string): Promise<string | undefined> {
   if (!existsSync(worktree)) {
-    return;
+    return undefined;
   }
+  const refuse = (why: string): FactoryError =>
+    new FactoryError('landing_worktree_changed', `The automatic landing's recovery of ${job.workspace}/${job.ticket} refused: its worktree ${why}. Nothing was changed.`);
   const status = await git(worktree, ['status', '--porcelain', '--untracked-files=no']);
-  if (status.code !== 0 || status.stdout.length > 0 || (await mergeInProgress(worktree))) {
-    throw new FactoryError('landing_worktree_changed', `The automatic landing's recovery of ${job.workspace}/${job.ticket} refused: its worktree ${status.code !== 0 ? 'cannot be read' : 'has changes that are not committed'}. Nothing was changed.`);
+  const on = await git(worktree, ['symbolic-ref', '-q', 'HEAD']); // 1: detached
+  if (status.code !== 0 || (on.code !== 0 && on.code !== 1)) {
+    throw refuse('cannot be read');
   }
+  if (status.stdout.length > 0 || (await mergeInProgress(worktree))) {
+    throw refuse('has changes that are not committed');
+  }
+  const ref = on.stdout.toString('utf8').trim();
+  if (on.code === 0 && ref !== `refs/heads/${job.branch}`) {
+    throw refuse(`is on ${ref.replace(/^refs\/heads\//u, '')}, not on ${job.branch}`);
+  }
+  return on.code === 0 ? undefined : gitOk(worktree, ['rev-parse', 'HEAD']);
+}
+
+// Why the forced removal of a worktree the take-back made would lose something: a change of a tracked
+// file, or a file Git does not track, ignored or not, made there meanwhile; the Task's copy, which the Fix
+// puts there, is none. Undefined: nothing would be lost.
+async function madeMeanwhile(worktree: string, ticket: string): Promise<string | undefined> {
+  if (!existsSync(worktree)) {
+    return undefined;
+  }
+  const status = await git(worktree, ['status', '--porcelain', '-z', '--no-renames', '--untracked-files=all', '--ignored=traditional', '--ignore-submodules=none']);
+  if (status.code !== 0) {
+    return 'it cannot be read, so it was not removed';
+  }
+  const paths = status.stdout.toString('utf8').split('\0').map((entry) => entry.slice(3)).filter((path) => path !== '' && path !== `${TASK_DIR}/${ticket}.md`);
+  return paths.length === 0 ? undefined
+    : `it has changes made meanwhile (${someOf(paths)}), so it was not removed`;
 }
 
 // The take-back undone: a merge in progress aborted and the branch checked out in cwd back on sha, with
-// `git reset --keep`, which leaves local changes and fails rather than lose one. Why it is not back, or
-// undefined.
-async function putBack(cwd: string, sha: string): Promise<string | undefined> {
+// `git reset --keep`, which leaves local changes and fails rather than lose one. Only while the worktree is
+// on that branch, and the branch on sha or a merge into it: a commit made there meanwhile stays. Why it is
+// not back, or undefined.
+async function putBack(cwd: string, branch: string, sha: string): Promise<string | undefined> {
   try {
+    const on = await gitOk(cwd, ['rev-parse', '--symbolic-full-name', 'HEAD']);
+    if (on !== `refs/heads/${branch}`) {
+      return `the worktree is on ${on}`;
+    }
+    const [tip, first, second] = (await gitOk(cwd, ['rev-list', '--parents', '-n', '1', 'HEAD'])).split(' ');
+    if (tip !== sha && (first !== sha || second === undefined)) {
+      return `the branch has a commit made meanwhile, ${tip}`;
+    }
     await abortMerge(cwd);
     const args = ['reset', '-q', '--keep', sha];
     const reset = await git(cwd, args);
@@ -161,15 +236,48 @@ async function putBack(cwd: string, sha: string): Promise<string | undefined> {
     const head = await gitOk(cwd, ['rev-parse', 'HEAD']);
     return head !== sha || (await mergeInProgress(cwd)) ? `the branch is on ${head}` : undefined;
   } catch (error) {
-    return error instanceof Error ? error.message : String(error);
+    return said(error);
   }
+}
+
+// A merge conflict turn given up: its merge aborted, and the branch checked out in cwd and its tracked
+// files as sha has them (`git reset --hard`), the turn's edits of them gone, those of a file the merge
+// never touched too. Untracked files stay. Why they are not, or undefined.
+async function giveUp(cwd: string, branch: string, sha: string): Promise<string | undefined> {
+  try {
+    await abortMerge(cwd);
+    const on = await gitOk(cwd, ['rev-parse', '--symbolic-full-name', 'HEAD']);
+    if (on !== `refs/heads/${branch}`) {
+      return `the worktree is on ${on}`; // another branch is never reset
+    }
+    await gitOk(cwd, ['reset', '-q', '--hard', sha]);
+    const head = await gitOk(cwd, ['rev-parse', 'HEAD']);
+    if (head !== sha || (await mergeInProgress(cwd))) {
+      return `the branch is on ${head}`;
+    }
+    return (await gitOk(cwd, ['status', '--porcelain', '--untracked-files=no'])) === '' ? undefined : 'the worktree still has changes';
+  } catch (error) {
+    return said(error);
+  }
+}
+
+// Each part of a rollback run, whatever became of the ones before it: what failed, and why.
+async function eachPart(parts: Array<[failed: string, part: () => Promise<string | undefined | void>]>): Promise<string[]> {
+  const failures: string[] = [];
+  for (const [failed, part] of parts) {
+    const why = await part().catch(said);
+    if (typeof why === 'string') {
+      failures.push(`${failed}: ${why}`);
+    }
+  }
+  return failures;
 }
 
 // After the merge conflict turn: a file still holding a marker aborts the merge (mr_conflict); else
 // the conflicted files and every tracked change are staged and the merge committed (`git commit
 // --no-edit`), whose failure aborts it too. The merge commit, or the failure.
 export async function commitMerge(cwd: string, files: string[]): Promise<{ commit: string } | { failure: MrFailure }> {
-  const conflict = (detail: string): { failure: MrFailure } => ({ failure: { code: 'mr_conflict', message: `Merging main had conflicts in ${files.join(', ')}; ${detail} The merge was aborted.` } });
+  const conflict = (detail: string): { failure: MrFailure } => ({ failure: { code: 'mr_conflict', message: `Merging main had conflicts in ${files.join(', ')}; ${detail}` } });
   const marked = await filesWithMarkers(cwd, files);
   if (marked.length > 0) {
     await abortMerge(cwd);
@@ -226,12 +334,10 @@ export async function recoveryRequest(forge: Forge, job: Job, merged = false): P
 // The checks of a recovered branch's push (MrPart's #approve, before the plain push): commit's sole
 // parent is fix_parent_sha; the pushed commit and the base are in it; the job's merge request is the
 // landing's and open on the host, with exact (a recovery on the workflow engine) from the pushed branch
-// into the base too (recoveryRequest); origin's branch is still the pushed commit.
-// landing_recovery_mismatch otherwise. interrupted: called first when origin's branch is the commit
-// already, an earlier push of it cut off before the job was pushed (the run's pin, ADR 0006; its failure,
-// a runner holding the pin off, is thrown in place of the mismatch), and so before the request's state
-// recorded on the job is asked: a status refresh may have closed it since.
-export async function checkRecoveryPush(ports: { forge(): Promise<Forge>; gitLocked<T>(work: () => Promise<T>): Promise<T>; interrupted?(): Promise<unknown> }, job: Job, checkout: string, commit: string, exact = false): Promise<void> {
+// into the base too (recoveryRequest); origin's branch is still the pushed commit, or commit already: an
+// earlier push of it that origin took and that was cut off before the job was saved as pushed, which the
+// plain push then finds up to date. landing_recovery_mismatch otherwise.
+export async function checkRecoveryPush(ports: { forge(): Promise<Forge>; gitLocked<T>(work: () => Promise<T>): Promise<T> }, job: Job, checkout: string, commit: string, exact = false): Promise<void> {
   const recovery = job.landing_recovery;
   if (recovery === undefined) {
     return;
@@ -250,8 +356,7 @@ export async function checkRecoveryPush(ports: { forge(): Promise<Forge>; gitLoc
       throw mismatch(job, 'the commit to push does not contain the pushed commit and the base');
     }
     const tip = await remoteTip(checkout, pushedBranch(job));
-    if (tip !== recovery.pushed_sha) {
-      if (tip === commit) await ports.interrupted?.();
+    if (tip !== recovery.pushed_sha && tip !== commit) {
       throw mismatch(job, `origin's branch is ${tip === '' ? 'not readable' : tip}, not the pushed ${recovery.pushed_sha}`);
     }
   });
@@ -277,11 +382,13 @@ export function checkRecoveryFix(job: Job): void {
 }
 
 // The recovery Fix applied (TurnsPart.fix, the job with its counts): after the merge conflict turn the job works on with no state
-// change; from pushed it goes to working.
+// change, the merge that turn's end committed (the worktree's HEAD) recorded as fix_parent_sha in the same write: until then the
+// job stands in that turn (finishMerge); from pushed it goes to working.
 export async function applyRecoveryFix(store: JobStorePort, job: Job, note: DecisionNote | undefined): Promise<Job> {
   if (job.state === 'working') {
-    await store.jobs.write(job);
-    return job;
+    const next: Job = { ...job, landing_recovery: { ...job.landing_recovery!, fix_parent_sha: await gitOk(job.worktree!, ['rev-parse', 'HEAD']) } };
+    await store.jobs.write(next);
+    return next;
   }
   // from: pushed (TurnsPart.fix, fromLanding)
   return store.transition(job, 'working', 'recover_landing', undefined, undefined, note);
@@ -341,6 +448,11 @@ export class LandingRecovery {
     }
   }
 
+  // The ports of the workflow's side: both locks are held where they are used.
+  #ports(): WorkflowPorts {
+    return { store: this.#store, settings: this.#settings, locks: { locked: (work) => work(), gitLocked: (_workspace, work) => work() } };
+  }
+
   #fixPath(job: Pick<Job, 'workspace' | 'ticket'>): string {
     return join(this.#store.jobs.dir(job.workspace, job.ticket), LANDING_FIX_FILE);
   }
@@ -360,7 +472,7 @@ export class LandingRecovery {
       if (record.mr === null || job.mr === null || !sameMr(job.mr, record.mr)) {
         throw mismatch(job, 'its merge request is not the landing\'s');
       }
-      const ports: WorkflowPorts = { store: this.#store, settings: this.#settings, locks: { locked: (work) => work(), gitLocked: (_workspace, work) => work() } }; // both locks are held where they are used
+      const ports = this.#ports();
       checkNotStarted(ports, job, record);
       this.#checkOpen(job);
       const sha = record.key.sha;
@@ -372,91 +484,113 @@ export class LandingRecovery {
       if (status.state !== 'open' || !sameRequest(record.mr, forge.kind, status)) {
         throw mismatch(job, `merge request #${record.mr.number} is not open on the host`);
       }
-      const worktree = job.worktree ?? this.#peers().worktreePath(workspaceName, ticket);
+      const worktree = job.worktree ?? peers.worktreePath(workspaceName, ticket);
       const branch = job.branch;
-      const { target, route } = await this.#locks.gitLocked(workspaceName, async () => {
-        if (interrupted !== undefined) {
-          // The interrupted attempt's merge (never pushed) undone: the branch back on the pushed commit, then the attempt again.
-          if (job.worktree !== null && (await runGit(job.worktree, ['rev-parse', '--git-dir']).catch(() => undefined))?.code === 0) {
-            await abortMerge(job.worktree);
-            await runGit(job.worktree, ['reset', '-q', '--hard', sha]);
-          } else {
-            await runGit(checkout, ['branch', '-f', branch, sha]);
-          }
-          const { landing_recovery: _interrupted, ...rest } = job;
-          job = { ...rest, prepared_commit: sha };
-        }
-        const local = (await runGit(checkout, ['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`])).stdout.toString('utf8').trim();
-        const remote = await remoteTip(checkout, pushedBranch(job));
-        if (local !== sha || remote !== sha) {
-          throw mismatch(job, `the branch tips (local ${local === '' ? 'missing' : local}, origin ${remote === '' ? 'not readable' : remote}) are not the attempted ${sha}`);
-        }
-        // The route, before anything of the take-back; a budget's refusal ends the recovery here. An interrupted attempt goes the classic way again.
-        const chosen = interrupted === undefined ? await landingRoute(ports, job, record) : undefined;
-        if (chosen !== undefined) {
-          await checkUnchanged(job, worktree);
-          await this.#markStarted(job, request.landing_id);
-        }
-        await attachWorktree(checkout, worktree, branch);
-        return { target: await resolveTarget(worktree, targetBranch(job)), route: chosen };
-      });
-      if (route === undefined) {
-        // The run leaves the workflow for the classic engine (delivery), under the lock held here.
-        job = await pinClassic(ports, job, 'delivery');
-      }
+      // The route, before Git changes at all; its refusal (a budget's too) ends the recovery here.
+      const route = await landingRoute(ports, job);
       let before = job;
-      let undo = route !== undefined; // whether a failure has something to roll back
-      let conflicted: { working: Job; files: string[] };
+      let undo = false; // whether a failure has something to roll back
+      let attached = false;
+      // The worktree before the take-back, on the workflow route: made by it (nothing stood at its path), or there on a
+      // detached commit.
+      let made = false;
+      let detached: string | undefined;
+      let working: Job;
       try {
-        const merged = await this.#locks.gitLocked(workspaceName, () => mergeBase(worktree, targetBranch(job), target.commit));
+        await this.#locks.gitLocked(workspaceName, async () => {
+          if (interrupted !== undefined) {
+            // The interrupted attempt's merge (never pushed) undone: the branch back on the pushed commit, then the attempt again.
+            if (job.worktree !== null && (await runGit(job.worktree, ['rev-parse', '--git-dir']).catch(() => undefined))?.code === 0) {
+              await abortMerge(job.worktree);
+              await runGit(job.worktree, ['reset', '-q', '--hard', sha]);
+            } else {
+              await runGit(checkout, ['branch', '-f', branch, sha]);
+            }
+            const { landing_recovery: _interrupted, ...rest } = job;
+            job = { ...rest, prepared_commit: sha };
+          }
+          const local = (await runGit(checkout, ['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`])).stdout.toString('utf8').trim();
+          const remote = await remoteTip(checkout, pushedBranch(job));
+          if (local !== sha || remote !== sha) {
+            throw mismatch(job, `the branch tips (local ${local === '' ? 'missing' : local}, origin ${remote === '' ? 'not readable' : remote}) are not the attempted ${sha}`);
+          }
+          before = job;
+          if (route !== undefined) {
+            detached = await checkUnchanged(job, worktree);
+            made = !existsSync(worktree);
+            await this.#markStarted(job, request.landing_id);
+            undo = true;
+          }
+          await attachWorktree(checkout, worktree, branch);
+          attached = true;
+        });
+        const { target, merged } = await this.#locks.gitLocked(workspaceName, async () => {
+          const found = await resolveTarget(worktree, targetBranch(job));
+          return { target: found, merged: await mergeBase(worktree, targetBranch(job), found.commit) };
+        });
         await recordBasePreparation(this.#store.jobs, job, 'merge', baseMergeOutcome(merged), request.landing_id);
         if (merged.kind === 'failed') {
           throw new FactoryError(merged.failure.code, merged.failure.message);
         }
         undo = true;
-        const recovery = { landing_id: request.landing_id, pushed_sha: sha, base_sha: target.commit, fix_parent_sha: null, mr: record.mr };
+        // Written with the state change to working (the dispatch), not before: a job still pushed never counts as recovered.
+        const parent = merged.kind === 'conflict' ? null : merged.kind === 'merged' ? merged.commit : sha;
+        job = { ...job, worktree, prepared_commit: null, base_commit: target.commit, landing_recovery: { landing_id: request.landing_id, pushed_sha: sha, base_sha: target.commit, fix_parent_sha: parent, mr: record.mr } };
+        if (route !== undefined) {
+          await enterFix(ports, route, job, request.landing_id);
+        }
         if (merged.kind !== 'conflict') {
-          const parent = merged.kind === 'merged' ? merged.commit : sha;
-          // Written with the Fix's state change to working (the dispatch), not before: a job still pushed never counts as recovered.
-          job = { ...job, worktree, prepared_commit: null, base_commit: target.commit, landing_recovery: { ...recovery, fix_parent_sha: parent } };
-          if (route !== undefined) {
-            await enterFix(ports, route, job, request.landing_id);
-          }
           // from: pushed (check): recover_landing
           const sent = await this.#peers().fix(job, request.fix, { fromLanding: true }, RECOVERY_NOTE);
           return { state: 'working' as const, iteration: sent.iteration - 1 };
         }
-        // The conflict turn is the classic engine's: a run still on the workflow is pinned before it.
-        job = await pinClassic(ports, job, 'delivery');
-        before = job;
         await writeFileAtomic(this.#fixPath(job), Buffer.from(request.fix));
+        if (route !== undefined && (await ownedImplementerSession(this.#store.jobs.dir(workspaceName, ticket), job).catch(() => undefined)) !== job.session_id) {
+          job = { ...job, session_id: null }; // its scratch was released: the turn starts a new session
+        }
         // from: pushed (check)
-        const working = await this.#store.transition({ ...job, worktree, prepared_commit: null, base_commit: target.commit, landing_recovery: recovery }, 'working', 'recover_landing', undefined, undefined, RECOVERY_NOTE);
-        conflicted = { working, files: merged.files };
+        working = await this.#store.transition(job, 'working', 'recover_landing', undefined, undefined, RECOVERY_NOTE);
       } catch (error) {
-        if (route !== undefined) {
-          forgetFix(ports, job);
-          // The Fix is dispatched once the job works: its attempt is the pickup's to run again.
-          if ((await this.#store.jobs.read(workspaceName, ticket))?.state === 'working') {
-            throw error;
-          }
+        // Dispatched once the job works: its attempt is the pickup's to run again.
+        if (route !== undefined && (await this.#store.jobs.read(workspaceName, ticket))?.state === 'working') {
+          throw error;
         }
         if (undo) {
-          // Nothing of the recovery stays: the merge aborted, the branch back on the pushed commit, the job as it was (its pin kept).
-          const stuck = await this.#locks.gitLocked(workspaceName, () => putBack(worktree, sha));
-          await rm(this.#fixPath(job), { force: true });
-          if (stuck !== undefined) {
-            // Not back: said on the job and as the landing's end, never passed off as restored.
-            const failure = { code: 'landing_rollback_failed', message: `The automatic landing's recovery failed (${error instanceof Error ? error.message : String(error)}) and the branch ${branch} could not be put back on the pushed ${sha}: ${stuck}. Its worktree is ${worktree}.`.slice(0, 1000) };
-            await this.#store.jobs.write({ ...before, worktree, error: failure });
-            throw new FactoryError(failure.code, failure.message);
+          // Nothing of the recovery stays: the branch back on the pushed commit, a worktree it made removed unless that would lose
+          // something (one that was there stays, detached again where it was), the Fix's text, the checkpoint and the job as they were.
+          let back = !attached; // whether the branch is; a worktree is kept while it is not, with what is left in it
+          const failures = await eachPart([
+            [`the branch ${branch} could not be put back on the pushed ${sha}`, () => this.#locks.gitLocked(workspaceName, async () => {
+              const stuck = attached ? await putBack(worktree, branch, sha) : undefined;
+              back = stuck === undefined;
+              return stuck;
+            })],
+            [`the worktree ${worktree} could not be put back`, () => this.#locks.gitLocked(workspaceName, async () => {
+              if (back && made) {
+                return (await madeMeanwhile(worktree, ticket)) ?? removeOwnWorktree(checkout, worktree);
+              }
+              await (back && attached && detached !== undefined ? gitOk(worktree, ['switch', '-q', '--detach', detached]) : undefined);
+              return undefined;
+            })],
+            [`the file ${LANDING_FIX_FILE} could not be removed`, () => rm(this.#fixPath(job), { force: true })],
+            ['the workflow\'s checkpoint could not be put back', async () => (route === undefined ? undefined : leaveFix(ports, route, job))],
+          ]);
+          // Not all back: said on the job and as the landing's end, never passed off as restored.
+          const kept = route === undefined || (made && existsSync(worktree));
+          const failure = (): { code: string; message: string } => ({
+            code: 'landing_rollback_failed',
+            message: `The automatic landing's recovery failed (${said(error).slice(0, 300)}) and was not all undone: ${failures.join('; ')}.${kept ? ` Its worktree is ${worktree}.` : ''}`.slice(0, 1000),
+          });
+          failures.push(...await eachPart([['the job could not be written', () => this.#store.jobs.write({ ...before, ...(kept ? { worktree } : {}), ...(failures.length === 0 ? {} : { error: failure() }) })]]));
+          if (failures.length > 0) {
+            throw new FactoryError(failure().code, failure().message);
           }
-          await this.#store.jobs.write({ ...before, worktree });
         }
         throw error;
       }
-      const { working, files } = conflicted;
-      this.#peers().session(working, workspace).send(mergeConflictPrompt({ ticket, targetRef: target.ref, targetCommit: target.commit, files }), DENIED_TOOLS);
+      const dir = this.#store.jobs.dir(workspaceName, ticket);
+      const blocks = working.session_id === null ? sessionBlocks(await readJobRules(dir), await readJobFindings(dir)) : [];
+      peers.session(working, workspace).send([...blocks, (await mergeConflictTurn(working))!].join('\n\n'), DENIED_TOOLS);
       return { state: working.state, iteration: working.iteration };
     });
   }
@@ -473,25 +607,42 @@ export class LandingRecovery {
 
   // The end of the merge conflict turn (TurnsPart's #idle, a merge in progress in a recovering job's
   // worktree): a failed turn, a file still holding a marker or a failing commit aborts the merge and
-  // stops the job (needs_human, mr_conflict; the recovery's record goes, the pushed commit is the
-  // prepared one again); else the merge is committed, fix_parent_sha recorded, and the Fix sent.
+  // stops the job (needs_human, mr_conflict), its branch back on the pushed commit (#aborted; the stop
+  // says so when it is not); else the merge is committed and the Fix sent, which records fix_parent_sha.
   // Only under the lock.
   async mergeConflictIdle(job: Job, live: Live, outcome: IdleOutcome): Promise<void> {
     const cwd = live.cwd;
     const recovery = job.landing_recovery!;
+    const merging = await mergeInProgress(cwd);
     const stop = async (message: string, files: string[] = []): Promise<void> => {
       await recordBasePreparation(this.#store.jobs, job, 'merge', { state: 'failed', files }, recovery.landing_id);
+      const { job: left, stuck } = await this.#aborted(job, cwd);
+      // A workflow run's finished sessions settled first: past the cap its budget stop is the stop. It is published on the
+      // stored job, so the aborted merge's fields are written before it: a cut in between keeps them.
+      if (await this.#overBudget(left)) {
+        await this.#store.jobs.write(left);
+      }
+      if (await settledBeforeStop(this.#ports(), left)) {
+        const stopped = await this.#store.job(job.workspace, job.ticket);
+        await (stuck === undefined || stopped.error === undefined ? undefined
+          : this.#store.jobs.write({ ...stopped, error: { ...stopped.error, message: `${stopped.error.message} ${stuck}`.slice(0, 1000) } }));
+        return;
+      }
       // from: working (TurnsPart's #idle)
-      await this.#store.transition(await this.#aborted(job, cwd), 'needs_human', 'mr_turn_end', { code: 'mr_conflict', message: message.slice(0, 1000) }, undefined, RECOVERY_NOTE);
+      await this.#store.transition(left, 'needs_human', 'mr_turn_end', { code: 'mr_conflict', message: (stuck !== undefined ? `${stuck} ${message}` : merging ? `${message} The merge was aborted.` : message).slice(0, 1000) }, undefined, RECOVERY_NOTE);
     };
-    // The merge undone in the turn: nothing to commit, the change stays off the reviewers.
-    if (!(await mergeInProgress(cwd))) {
+    if (!merging) {
+      // The turn of a message at a stop after the merge was committed (its Fix could not be sent then): the Fix is still due.
+      if (outcome.ok && (await this.finishMerge(job))) {
+        return;
+      }
+      // The merge undone in the turn: nothing to commit, the change stays off the reviewers.
       await stop('Merging main had conflicts; the merge is no longer in progress after the conflict turn, so nothing was committed.');
       return;
     }
     const files = await unmergedPaths(cwd);
     if (!outcome.ok) {
-      await stop(`Merging main had conflicts in ${files.join(', ')}; the conflict turn failed (${outcome.code}: ${outcome.message}). The merge was aborted.`, files);
+      await stop(`Merging main had conflicts in ${files.join(', ')}; the conflict turn failed (${outcome.code}: ${outcome.message}).`, files);
       return;
     }
     const committed = await this.#locks.gitLocked(job.workspace, () => commitMerge(cwd, files));
@@ -499,12 +650,48 @@ export class LandingRecovery {
       await stop(committed.failure.message, files);
       return;
     }
-    await recordBasePreparation(this.#store.jobs, job, 'merge', { state: 'done', files }, recovery.landing_id);
+    await this.#sendFix(job, files);
+  }
+
+  // The Fix over the merge just committed (applyRecoveryFix records it), its text kept until the Fix is sent.
+  async #sendFix(job: Job, files: string[]): Promise<void> {
+    await recordBasePreparation(this.#store.jobs, job, 'merge', { state: 'done', files }, job.landing_recovery!.landing_id);
     const fix = await readFile(this.#fixPath(job), 'utf8').catch(() => recoveryFix({ outcome: 'conflict', diagnostic: undefined, outputTail: [] }));
-    const next: Job = { ...job, landing_recovery: { ...recovery, fix_parent_sha: committed.commit } };
-    await this.#store.jobs.write(next);
-    await rm(this.#fixPath(job), { force: true });
-    await this.#peers().fix(next, fix, { fromLanding: true }, RECOVERY_NOTE);
+    await this.#peers().fix(job, fix, { fromLanding: true }, RECOVERY_NOTE);
+    await this.#dropFix(job);
+  }
+
+  // The Fix's kept text gone once the conflict turn is over; one that cannot be removed is logged and does no harm: only a
+  // conflict turn reads it, and the next one writes it anew.
+  async #dropFix(job: Job): Promise<void> {
+    await rm(this.#fixPath(job), { force: true }).catch((error: unknown) => console.error(error));
+  }
+
+  // Whether the run's frozen budget stops it now, its finished sessions counted (what settledBeforeStop will find).
+  async #overBudget(job: Job): Promise<boolean> {
+    const ports = this.#ports();
+    if (!onWorkflow(ports, job)) {
+      return false;
+    }
+    const store = await checkpointStore(ports, job);
+    const snapshot = await store.snapshot().catch(() => undefined); // data the recovery has to judge, as settledBeforeStop
+    const checkpoint = snapshot === undefined ? undefined : await store.load().catch(() => undefined);
+    return snapshot !== undefined && (await budgetStopNow(this.#store.jobs, job, snapshot, checkpoint))?.code === 'cost_cap';
+  }
+
+  // A merge conflict turn cut off after its end committed the merge (the pushed commit and the base are its HEAD's
+  // parents) and before its Fix was applied: the Fix goes on, a saved one as saved. False: the turn itself goes on. Only under the lock.
+  async finishMerge(job: Job): Promise<boolean> {
+    if (job.worktree === null || !(await this.inMergeConflict(job, job.worktree))) {
+      return false;
+    }
+    const { pushed_sha, base_sha } = job.landing_recovery!;
+    const head = await gitOk(job.worktree, ['rev-list', '--parents', '-n', '1', 'HEAD']);
+    if (head.split(' ').slice(1).join(' ') !== `${pushed_sha} ${base_sha}`) {
+      return false;
+    }
+    await this.#sendFix(job, []);
+    return true;
   }
 
   // Whether the idle of a working job is its merge conflict turn's: a recovering job whose merge is not committed yet.
@@ -524,24 +711,33 @@ export class LandingRecovery {
   // A merge conflict turn whose runner ended (sf serve's start): the merge aborted, the job stopped
   // (needs_human, mr_conflict), still on the pushed branch's path (#aborted). Only under the lock.
   async orphaned(job: Job): Promise<void> {
+    const { job: left, stuck } = await this.#aborted(job, job.worktree);
     // from: working (StartPart's recovery)
-    await this.#store.transition(await this.#aborted(job, job.worktree), 'needs_human', 'recover', {
-      code: 'mr_conflict', message: 'sf serve restarted during the merge conflict turn of the automatic landing\'s recovery; the merge was aborted.',
+    await this.#store.transition(left, 'needs_human', 'recover', {
+      code: 'mr_conflict', message: `sf serve restarted during the merge conflict turn of the automatic landing's recovery; ${stuck ?? 'the merge was aborted.'}`.slice(0, 1000),
     }, undefined, RECOVERY_NOTE);
   }
 
-  // The job after an aborted merge: the merge aborted in cwd, the Fix's text gone, and the branch kept on the pushed branch's
-  // path, never the first push's commit and rebase: landing_recovery stays with the Clean commit to sit on the pushed commit and
-  // the base the pushed commit already holds (its merge base with the merged base), which is also base_commit again; nothing prepared.
-  async #aborted(job: Job, cwd: string | null): Promise<Job> {
+  // The job after an aborted merge: the merge aborted in cwd with the turn's edits (giveUp), the Fix's text gone, and the branch
+  // kept on the pushed branch's path, never the first push's commit and rebase: landing_recovery stays with the Clean commit to sit
+  // on the pushed commit and the base the pushed commit already holds (its merge base with the merged base), which is also
+  // base_commit again; nothing prepared. stuck: Git could not put the branch back, and why. The job is then as it was, in its
+  // conflict turn with the Fix's text kept: the end of the next turn tries again.
+  async #aborted(job: Job, cwd: string | null): Promise<{ job: Job; stuck?: string }> {
     const recovery = job.landing_recovery!;
-    const base = cwd === null ? undefined : await this.#locks.gitLocked(job.workspace, async () => {
-      await abortMerge(cwd);
+    const { base, stuck } = cwd === null ? {} : await this.#locks.gitLocked(job.workspace, async (): Promise<{ base?: string; stuck?: string }> => {
+      const why = await giveUp(cwd, job.branch, recovery.pushed_sha);
+      if (why !== undefined) {
+        return { stuck: why };
+      }
       const found = await git(cwd, ['merge-base', recovery.pushed_sha, recovery.base_sha]);
-      return found.code === 0 ? found.stdout.toString('utf8').trim() : undefined;
+      return found.code === 0 ? { base: found.stdout.toString('utf8').trim() } : {};
     });
-    await rm(this.#fixPath(job), { force: true });
+    if (stuck !== undefined) {
+      return { job, stuck: `The branch ${job.branch} could not be put back on the pushed ${recovery.pushed_sha}: ${stuck}.` };
+    }
+    await this.#dropFix(job);
     const held = base !== undefined && /^[0-9a-f]{40}([0-9a-f]{24})?$/u.test(base) ? base : recovery.pushed_sha;
-    return { ...job, prepared_commit: null, base_commit: held, landing_recovery: { ...recovery, base_sha: held, fix_parent_sha: recovery.pushed_sha } };
+    return { job: { ...job, prepared_commit: null, base_commit: held, landing_recovery: { ...recovery, base_sha: held, fix_parent_sha: recovery.pushed_sha } } };
   }
 }

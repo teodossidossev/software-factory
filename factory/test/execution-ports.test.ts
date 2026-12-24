@@ -22,7 +22,7 @@ import { StatusPart } from '../src/execution/status.js';
 import {
   type EngineSelector, jobEngine, phaseMove, phaseOf, runEngine, stopAction, WorkflowDispatch, type WorkflowSide, type WorkflowStop, workflowStop,
 } from '../src/execution/workflow-dispatch.js';
-import { checkpointStore, pinClassic, pinDelivery, servePickup, workflowReplay, validateRecovery, WorkflowRecovery, type WorkflowPorts } from '../src/execution/workflow-dispatch-recovery.js';
+import { checkpointStore, pinClassic, servePickup, workflowReplay, validateRecovery, WorkflowRecovery, type WorkflowPorts } from '../src/execution/workflow-dispatch-recovery.js';
 import { tryLock } from '../src/pid-lock.js';
 import { enqueue, lockPath, type RunnerWork } from '../src/runner.js';
 import { checkPushOids, readyStep } from '../src/execution/workflow-dispatch-adapters.js';
@@ -1459,25 +1459,6 @@ test('an undeclared command its classic handler refuses before any change (Retry
   } finally {
     await held.held.release();
   }
-});
-
-test('the pin of a cut-off landing: left to a runner that holds the job\'s lock, nothing pinned; pinned (delivery) under the lock it takes otherwise; a classic job left', async () => {
-  const { jobs, ports } = await workflowPorts(workflowAll);
-  const ready = job('A-9', { state: 'ready_for_human_review', iteration: 1, worktree: '/work/app' });
-  await jobs.write(ready);
-  await frozen(jobs, 'A-9');
-  const held = await tryLock(lockPath(jobs.dir('app', 'A-9')));
-  assert.ok('held' in held);
-  const store = await checkpointStore(ports, ready);
-  const usage = { claude_usd: { total: 0, complete: true }, codex_tokens: { total: 0, complete: true } };
-  await store.initialize({ stepId: 'job', attempt: null, iterations: 0, edgeUses: {} }, { facts: {}, results: {}, usage, now: 0, edgeCapSettings: {} });
-  assert.equal(await pinDelivery(ports, ready), ready);
-  assert.equal((await jobs.read('app', 'A-9'))!.workflow_superseded, undefined);
-  await held.held.release();
-  assert.equal((await pinDelivery(ports, ready)).workflow_superseded, 'delivery');
-  assert.equal((await store.load())!.superseded, 'delivery');
-  const classicJob = job('A-8');
-  assert.equal(await pinDelivery({ ...ports, settings: { config: ports.settings.config } }, classicJob), classicJob);
 });
 
 test('a replay that fails stops the running job with its own reason (here the runner lock not held), and returns', async () => {

@@ -98,13 +98,14 @@ Guard Fix that MR preparation's worktree scan starts falls under the delivery ex
 pinned to classic (delivery) before the Fix is written, so its turn, review and MR preparation go
 the classic way. The user decided on 2026-12-22 that a workflow job whose automatic landing's merge
 check fails or times out on its scheduled retry stays on the workflow engine: the take-back of the
-branch, the Fix, its reviews and tests, and the uninterrupted Commit and push of the recovered
-revision to the same open merge request. A budget refusal before the take-back leaves the job pushed.
-A recovery cut off between the take-back and the Fix's start is refused with
-`workflow_recovery_invalid`, never taken up again. The delivery exception stays: a merge conflict
-during the take-back is resolved in the classic conflict turn, a job that cannot return to its
-frozen Fix step recovers on classic, and an interrupted Commit, push or landing of the recovered
-revision goes the classic way, each pinned to classic (delivery).
+branch, the Fix, its reviews and tests, and the Commit, push and landing of the recovered revision on
+the same open merge request. The recovery stays there after a merge conflict too, which is resolved in
+a turn of the same Fix step, when the Fix starts a session of its own, and after a restart: a turn
+that was cut off runs again, and a push or landing that was cut off goes on from where it stood
+(SF-499-3). A run that cannot go back to its Fix step is refused with `workflow_recovery_invalid` and
+stays pushed, its branch as it was. A budget refusal before the take-back leaves the job pushed. A
+recovery cut off between the take-back and the Fix step's start is refused with
+`workflow_recovery_invalid`, never taken up again.
 
 **Switch and rollback** (amended 2026-12-12). The user chose to be guided by the end result rather
 than by consistency between the two engines: there is no shadow comparison and no count of
@@ -305,7 +306,7 @@ On 2026-12-12, the user approved the Part 3 and Parts 4–5 splits and their rec
 > - **Decision.** The user decided on 2026-12-23 that a run of the workflow engine no longer moves to the classic engine. The defects of the workflow engine are fixed one by one instead. This is the decision that "Switch and rollback" above waits for, for runs that are already on the workflow engine. A workspace can still send its new claims to classic.
 > - **Commands and answers.** A command of the user, or an answer to a decision request, takes a route on the job's frozen workflow. Without a route it is refused before anything changes, and the refusal says what the user can do instead. It never goes to the classic engine.
 > - **Holds of an agent.** After a failed sign-in or an agent's sandbox refusal, Go on and Retry run the held step again on the workflow. Results that are already stored stay. This replaces the classic route of that Retry in "Guards and protected paths" above.
-> - **Delivery.** The delivery exception in "Snapshot and restart" above ends. A commit that failed or was interrupted waits for the user, whose Retry commits again. After a hand-over that was refused, failed or was interrupted, the job is ready or waits for the user, and a change the user asks for goes on from there (SF-499-2). The parts of a landing, its push included, follow with SF-499-3. A Guard Fix runs on the workflow.
+> - **Delivery.** The delivery exception in "Snapshot and restart" above ends. A commit that failed or was interrupted waits for the user, whose Retry commits again. After a hand-over that was refused, failed or was interrupted, the job is ready or waits for the user, and a change the user asks for goes on from there (SF-499-2). A landing's recovery, with its merge conflict, its push and its own landing, stays on the workflow (SF-499-3). A Guard Fix runs on the workflow.
 > - **Quick fix.** It gets a route of its own on the workflow.
 > - **Order.** Each part lands on its own, and until then its path works as it does today: first the missing routes (SF-496, SF-497, SF-509, and SF-502 for settling a stop and asking for a new review), then the refusal of commands (SF-498) and answers (SF-505) without a route, delivery (SF-499) and quick fix (SF-501). Runs that were pinned to classic earlier stay readable and finish there.
 

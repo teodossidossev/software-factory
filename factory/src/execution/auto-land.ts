@@ -47,7 +47,7 @@ import { recoveryFix } from './auto-land-recovery.js';
 import { ownHold, releaseStaleHold } from './auto-land-holds.js';
 import { claimStart } from './auto-land-start.js';
 import { landingEligibility, landingEvidence } from './auto-land-eligibility.js';
-import { claimFields, confirmedMerge, cutOffSteps, RECOVER_TRIGGERS, RECOVERED_REVISION, waitsForPin } from './workflow-landing-recovery.js';
+import { claimFields, confirmedMerge, RECOVERED_REVISION } from './workflow-landing-recovery.js';
 
 export const AUTO_LAND_DIR = 'auto-land'; // the records' folder in the state directory
 export const LANDING_STATUSES = ['pending', 'retry_wait', 'recovering', 'archiving', 'planner_wait', 'updating', 'finished'] as const; // a record's steps, in order
@@ -245,7 +245,7 @@ export interface AutoLandPorts {
 }
 
 // What became of the merge, for the record's next step; a candidate: the job, its workspace, the time it is sorted by and its attempted commit.
-type Landed = { kind: 'archive' } | { kind: 'wait'; reason: string } | { kind: 'retry'; observed: MergeCheckObservation } | { kind: 'recover'; observed: MergeCheckObservation } | { kind: 'release'; code: string; reason: string };
+type Landed = { kind: 'archive' } | { kind: 'retry'; observed: MergeCheckObservation } | { kind: 'recover'; observed: MergeCheckObservation } | { kind: 'release'; code: string; reason: string };
 interface Candidate { job: Job; workspace: Workspace; readyAt: string; sha: string }
 
 // sf serve's automatic landing: its serialized passes (pass), the eligible jobs (candidates) and their evidence (evidence), each record's steps.
@@ -431,8 +431,8 @@ export class AutoLand {
   async #advance(id: string, start: LandingRecord): Promise<void> {
     let record = start;
     switch (record.status) {
-      case 'pending': // cut off (a pass takes its own claim and retry on at once): said on the record first
-        await this.#land(id, await this.#write(id, { ...record, steps: cutOffSteps(record.steps) }));
+      case 'pending': // cut off (a pass takes its own claim and retry on at once): it goes on from where it stood
+        await this.#land(id, record);
         return;
       case 'retry_wait':
         if (this.#retryDue(record)) {
@@ -496,16 +496,15 @@ export class AutoLand {
   }
 
   // The landing of a pending record: the push and the merge request, the remote branch, the check
-  // and the merge; then the archive, a retry, the recovery or the release; still pending for the next pass while a runner holds off its pin (waitsForPin).
+  // and the merge; then the archive, a retry, the recovery or the release.
   async #land(id: string, start: LandingRecord): Promise<void> {
     let record = start;
     const outcome = await this.#landing(id, record).catch(async (error: unknown): Promise<Landed> => {
       const reason = error instanceof Error ? error.message : String(error);
-      return waitsForPin(await this.#keyJob(start), start.steps, error) ? { kind: 'wait', reason } : { kind: 'release', code: error instanceof FactoryError ? error.code : 'landing_failed', reason };
+      return { kind: 'release', code: error instanceof FactoryError ? error.code : 'landing_failed', reason };
     });
     record = (await readLanding(this.#ports.stateDir, id)) ?? record;
     switch (outcome.kind) {
-      case 'wait': return this.#logOnce(`pin ${id}`, outcome.reason);
       case 'archive': return this.#archive(id, await this.#write(id, { ...record, status: 'archiving' }));
       case 'retry':
         record = await this.#write(id, { ...record, status: 'retry_wait', check_deadline: this.#iso(CHECK_RETRY_CAP_MS) });
@@ -611,9 +610,7 @@ export class AutoLand {
   async #recover(id: string, start: LandingRecord, observed: MergeCheckObservation): Promise<void> {
     const fix = recoveryFix(observed);
     await writeFileAtomic(`${landingPath(this.#ports.stateDir, id)}.fix`, Buffer.from(fix)); // kept for a dispatch after a restart
-    // The retry's outcome on the record lets the runner keep a workflow run on its engine (workflow-landing-recovery.ts); a conflict sets none.
-    const trigger = observed.outcome === 'failed' || observed.outcome === 'timed_out' ? { [RECOVER_TRIGGERS[observed.outcome]]: 1 } : {};
-    const record = await this.#write(id, { ...start, status: 'recovering', steps: { ...start.steps, ...trigger } });
+    const record = await this.#write(id, { ...start, status: 'recovering' });
     await this.#event(record, id, 'recovery', observed.outcome === 'conflict' ? 'The merge check conflicted; the base is merged into the branch.' : `The merge check ${observed.outcome === 'timed_out' ? 'timed out' : 'failed'} again; a Fix is sent.`);
     await this.#dispatch(id, record, fix);
   }

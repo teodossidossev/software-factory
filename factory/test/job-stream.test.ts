@@ -103,6 +103,9 @@ test('lineEntries: prompt kinds by the first line; the rules block never in text
       assert.deepEqual([entry.t, entry.who, entry.kind, entry.first], ['prompt', 'factory', 'conflict', prompt.split('\n')[0]], `${prompt.slice(0, 30)} ${JSON.stringify(by)}`);
     }
   }
+  // A conflict told to a new session comes after the job's rules and findings: the turn stays a conflict's.
+  const opened = await one({ prompt: [...sessionBlocks('<rules>\nR\n</rules>', findingsBlock('- Check one (3)\n')), mergeConflictPrompt(input)].join('\n\n') });
+  assert.deepEqual([opened.t, opened.who, opened.kind, opened.first], ['prompt', 'factory', 'conflict', mergeConflictPrompt(input).split('\n')[0]]);
   // A user's message that only quotes the merge turn's words stays the user's.
   assert.equal((await one({ prompt: mergeConflictPrompt(input), by: 'user' })).t, 'user');
   assert.equal((await one({ prompt: "Look at the factory's merge of main into the pushed branch of T-1" })).t, 'user');

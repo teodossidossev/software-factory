@@ -34,7 +34,7 @@ import { ownHold, serveStartHolds } from '../src/execution/auto-land-holds.js';
 import { claimStart } from '../src/execution/auto-land-start.js';
 import { EXCLUSIONS, landingEligibility, proofExclusion } from '../src/execution/auto-land-eligibility.js';
 import { commandProved } from '../src/execution/auto-land-evidence.js';
-import { checkRecoveryPush, commitMerge, LANDING_FIX_FILE, LandingRecovery, mergeBase, recoveryFix } from '../src/execution/auto-land-recovery.js';
+import { applyRecoveryFix, checkRecoveryPush, commitMerge, LANDING_FIX_FILE, LandingRecovery, mergeBase, recoveryFix } from '../src/execution/auto-land-recovery.js';
 import type { JobStorePort, LockPort, SettingsPort } from '../src/execution/ports.js';
 import type { Live } from '../src/execution/shared.js';
 import { appendFile, chmod, lstat, readdir, rename } from 'node:fs/promises';
@@ -1154,11 +1154,7 @@ async function recoveryRig(readme?: string): Promise<RecoveryRig> {
       assert.equal(options.fromLanding, true);
       fixes.push({ content, state: current.state });
       // As TurnsPart's fix: from pushed by recover_landing, from working without a change of state.
-      if (current.state === 'pushed') {
-        await store.transition({ ...current, fixes: current.fixes + 1 }, 'working', 'recover_landing', undefined, undefined, note);
-      } else {
-        await jobs.write({ ...current, fixes: current.fixes + 1 });
-      }
+      await applyRecoveryFix(store, { ...current, fixes: current.fixes + 1 }, note);
       return { iteration: current.iteration + 1, check_after_minutes: 5 };
     },
     session: () => ({ send: (prompt: string) => sent.push(prompt) }) as unknown as ImplementerSession,
@@ -1219,7 +1215,10 @@ test('recovery with a moved base merges main in with a merge commit (no rebase);
   assert.equal(execFileSync('git', ['--git-dir', x.w.bare, 'rev-parse', 'SF-1-x'], { encoding: 'utf8' }).trim(), clean);
   assert.equal(execFileSync('git', ['--git-dir', x.w.bare, 'rev-parse', 'main'], { encoding: 'utf8' }).trim(), main);
   assert.equal(execFileSync('git', ['--git-dir', x.w.bare, 'merge-base', '--is-ancestor', x.w.sha, 'SF-1-x']).toString(), '');
+  // That push again, cut off before the job was saved as pushed: origin's branch is the commit already.
+  await checkRecoveryPush(ports, { ...job, mr: MR }, x.w.repo, clean);
   // Origin moved meanwhile: refused.
+  execFileSync('git', ['--git-dir', x.w.bare, 'update-ref', 'refs/heads/SF-1-x', main]);
   await assert.rejects(checkRecoveryPush(ports, { ...job, mr: MR }, x.w.repo, clean), (error: unknown) => error instanceof FactoryError && /origin's branch/.test(error.message));
 });
 
@@ -1284,6 +1283,73 @@ test('a merge conflict turn whose runner ended (sf serve restarted), or that und
   assertKeptOnPushedPath(y, (await y.jobs.read(WS, 'SF-1'))!);
 });
 
+for (const { file, title } of [
+  { file: 'other.txt', title: 'main brought in, over which git merge --abort fails' },
+  { file: 'feature.txt', title: 'main never touched, whose edit git merge --abort keeps' },
+]) {
+  test(`a merge conflict turn that left markers and edited a file ${title}: the branch and the worktree back on the pushed commit all the same`, async () => {
+    const x = await recoveryRig('hello from the branch\n');
+    x.w.moveMain('other.txt', 'other\n');
+    x.w.moveMain('README.md', 'hello from main\n');
+    await x.recovery.recoverInRunner(WS, 'SF-1', { landing_id: x.id, fix: 'Fix.' });
+    await writeFile(join(x.worktree, file), 'edited in the turn\n');
+    await x.recovery.mergeConflictIdle((await x.jobs.read(WS, 'SF-1'))!, { cwd: x.worktree } as Live, { ok: true } as IdleOutcome);
+    assertKeptOnPushedPath(x, (await x.jobs.read(WS, 'SF-1'))!);
+    assert.equal(git(x.worktree, 'status', '--porcelain'), '');
+  });
+}
+
+test('a merge conflict turn given up while Git cannot reset its worktree: the stop says so, the job still in that turn with its Fix kept; the end of the next turn puts the branch back', async () => {
+  const x = await recoveryRig('hello from the branch\n');
+  x.w.moveMain('README.md', 'hello from main\n');
+  await x.recovery.recoverInRunner(WS, 'SF-1', { landing_id: x.id, fix: 'Fix.' });
+  const working = (await x.jobs.read(WS, 'SF-1'))!;
+  // Another Git holds the worktree's index.
+  const lock = join(git(x.worktree, 'rev-parse', '--absolute-git-dir').trim(), 'index.lock');
+  await writeFile(lock, '');
+  await x.recovery.mergeConflictIdle(working, { cwd: x.worktree } as Live, { ok: true } as IdleOutcome);
+  const stuck = (await x.jobs.read(WS, 'SF-1'))!;
+  assert.deepEqual([stuck.state, stuck.error?.code, stuck.landing_recovery, stuck.base_commit], ['needs_human', 'mr_conflict', working.landing_recovery, working.base_commit]);
+  assert.match(stuck.error!.message, new RegExp(`^The branch SF-1-x could not be put back on the pushed ${x.w.sha}: [^]*index\\.lock[^]*conflict markers are left in README\\.md\\.$`));
+  assert.equal(await readFile(join(x.jobs.dir(WS, 'SF-1'), LANDING_FIX_FILE), 'utf8'), 'Fix.');
+  // The user's message once the lock is gone, whose turn leaves the markers too.
+  await rm(lock);
+  await x.jobs.write({ ...stuck, state: 'working' });
+  await x.recovery.mergeConflictIdle((await x.jobs.read(WS, 'SF-1'))!, { cwd: x.worktree } as Live, { ok: true } as IdleOutcome);
+  assertKeptOnPushedPath(x, (await x.jobs.read(WS, 'SF-1'))!);
+});
+
+test('a turn that ends over a merge committed already, its Fix not sent then: the Fix is sent, the merge kept', async () => {
+  const x = await recoveryRig('hello from the branch\n');
+  x.w.moveMain('README.md', 'hello from main\n');
+  await x.recovery.recoverInRunner(WS, 'SF-1', { landing_id: x.id, fix: 'The Fix after the merge.' });
+  await writeFile(join(x.worktree, 'README.md'), 'hello from both\n');
+  assert.ok('commit' in (await commitMerge(x.worktree, ['README.md'])));
+  const head = git(x.worktree, 'rev-parse', 'HEAD').trim();
+  await x.recovery.mergeConflictIdle((await x.jobs.read(WS, 'SF-1'))!, { cwd: x.worktree } as Live, { ok: true } as IdleOutcome);
+  const job = (await x.jobs.read(WS, 'SF-1'))!;
+  assert.deepEqual([job.state, job.landing_recovery?.fix_parent_sha, x.fixes], ['working', head, [{ content: 'The Fix after the merge.', state: 'working' }]]);
+});
+
+test('finishMerge: the Fix goes on over a merge the conflict turn\'s end committed, once; false while the conflict is not resolved and out of that turn', async () => {
+  const x = await recoveryRig('hello from the branch\n');
+  const main = x.w.moveMain('README.md', 'hello from main\n');
+  assert.equal(await x.recovery.finishMerge((await x.jobs.read(WS, 'SF-1'))!), false);
+  await x.recovery.recoverInRunner(WS, 'SF-1', { landing_id: x.id, fix: 'The Fix after the merge.' });
+  const job = (await x.jobs.read(WS, 'SF-1'))!;
+  assert.equal(await x.recovery.finishMerge(job), false);
+  await writeFile(join(x.worktree, 'README.md'), 'hello from both\n');
+  assert.equal(await x.recovery.finishMerge(job), false);
+  assert.ok('commit' in (await commitMerge(x.worktree, ['README.md'])));
+  assert.equal(await x.recovery.finishMerge(job), true);
+  const head = git(x.worktree, 'rev-parse', 'HEAD').trim();
+  assert.deepEqual(git(x.worktree, 'rev-list', '--parents', '-n', '1', 'HEAD').trim().split(' ').slice(1), [x.w.sha, main]);
+  const done = (await x.jobs.read(WS, 'SF-1'))!;
+  assert.deepEqual([done.state, done.landing_recovery?.fix_parent_sha, x.fixes], ['working', head, [{ content: 'The Fix after the merge.', state: 'working' }]]);
+  await assert.rejects(readFile(join(x.jobs.dir(WS, 'SF-1'), LANDING_FIX_FILE)), { code: 'ENOENT' });
+  assert.equal(await x.recovery.finishMerge(done), false);
+});
+
 test('a recovery cut off between its metadata and the Fix\'s dispatch: the job still pushed is taken up again once (its unpushed merge undone), and sf serve dispatches again instead of counting it recovered', async () => {
   const x = await recoveryRig();
   const main = x.w.moveMain('other.txt', 'other\n');
@@ -1342,6 +1408,18 @@ test('mergeBase and commitMerge: unchanged, merged and conflict; a commit of a r
   const main = git(w.repo, 'rev-parse', 'origin/main').trim();
   assert.deepEqual(await mergeBase(w.repo, 'main', main), { kind: 'unchanged' });
   assert.equal((await mergeBase(w.repo, 'main', 'f'.repeat(40))).kind, 'failed');
+  // The base has a file where the worktree has an ignored folder, and a folder where it has an ignored file.
+  await appendFile(join(w.repo, '.git', 'info', 'exclude'), '*.local\n');
+  w.moveMain('out.local', 'a file\n');
+  await mkdir(join(w.pusher, 'in.local'));
+  const shaped = w.moveMain('in.local/a.txt', 'in a folder\n');
+  git(w.repo, 'fetch', '-q', 'origin');
+  await mkdir(join(w.repo, 'out.local'));
+  for (const file of ['out.local/mine', 'in.local', 'free.local']) await writeFile(join(w.repo, file), 'mine\n');
+  const head = git(w.repo, 'rev-parse', 'HEAD');
+  assert.deepEqual(await mergeBase(w.repo, 'main', shaped), { kind: 'failed', failure: { code: 'mr_merge_failed', message: 'origin/main was not merged: it would overwrite ignored files of the worktree (in.local, out.local/mine).' } });
+  assert.deepEqual([git(w.repo, 'rev-parse', 'HEAD'), await readFile(join(w.repo, 'out.local/mine'), 'utf8'), await readFile(join(w.repo, 'in.local'), 'utf8')], [head, 'mine\n', 'mine\n']);
+  for (const file of ['out.local', 'in.local']) await rm(join(w.repo, file), { recursive: true });
   const moved = w.moveMain('README.md', 'main readme\n');
   git(w.repo, 'fetch', '-q', 'origin');
   const conflict = await mergeBase(w.repo, 'main', moved);

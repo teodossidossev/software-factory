@@ -3748,8 +3748,11 @@ SF-067. To change course without abort, reset and a branch deleted by hand.
   answering); push or delete the branch
   by hand first. With `--keep-files` the old worktree's changed and new files (the Patch's paths
   against its base: ignored and credential-like files left out; deleted files not repeated) are
-  saved under `<state dir>/tmp/` and carried into the new worktree before the first turn. A file the
-  base did not change since the old job's base commit is copied. A text file both changed is merged
+  saved under `<state dir>/tmp/` and carried into the new worktree before the first turn. A file that
+  cannot be saved (a full disk, a file that cannot be read, a changed submodule, another repository
+  in the worktree) refuses the restart before anything changes (`restart_refused`, naming at most 20
+  files with their reasons): repair that and restart again, or restart without `--keep-files`. A file
+  the base did not change since the old job's base commit is copied. A text file both changed is merged
   (`git merge-file`); where both changed the same lines, Git's conflict markers stay in it, and the
   first prompt asks the turn to resolve them. A file the base removed, and a link, a binary file or
   a file both added that differs from the base's, is not carried over, nor is one whose versions Git

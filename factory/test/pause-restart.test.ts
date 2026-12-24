@@ -7,11 +7,12 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
-import { chmod, mkdir, open, readdir, readFile, readlink, rm, symlink, writeFile } from 'node:fs/promises';
+import fsPromises, { chmod, mkdir, open, readdir, readFile, readlink, rename, rm, symlink, utimes, writeFile } from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
 import { delimiter, join, relative } from 'node:path';
 import { mock, test } from 'node:test';
 import type { Config } from '../src/config.js';
+import { FactoryError } from '../src/errors.js';
 import { JobStore, TERMINAL_STATES } from '../src/jobs.js';
 import { Execution, firstPrompt } from '../src/execution.js';
 import { carryKept, copyEntry, copyKept, saveKept } from '../src/execution/kept-files.js';
@@ -140,7 +141,7 @@ test('Restart --keep-files: a kept file under a folder the new start commit trac
   }
 });
 
-test('Restart --keep-files: a file the save skips (its folder made a link in the old worktree) is not saved and keeps the kept directory after the copy, named in the log', async () => {
+test('Restart --keep-files: a file whose folder was made a link in the old worktree is gone from it: the link and the other files are kept, nothing is read or written through the link', async () => {
   const env = await newEnv('restart-save-skip');
   const repo = await newRepo(env, 'restart-save-skip-repo', false);
   await mkdir(join(repo, 'conf'));
@@ -162,25 +163,63 @@ test('Restart --keep-files: a file the save skips (its folder made a link in the
   console.error = (line: unknown): void => void lines.push(String(line));
   try {
     const kept = await saveKept(repo, base, dir, 'app/S-1');
-    assert.deepEqual({ ...kept, paths: [...kept.paths].sort() }, { dir, paths: ['conf', 'keep.txt'], skipped: true });
-    assert.ok(lines.some((line) => line.includes('the kept file conf/x.txt was not saved: conf is a link or not a folder')), lines.join('\n'));
-    // Every saved file is copied, yet the save's skip keeps the directory, and the last line names it.
+    assert.deepEqual({ ...kept, paths: [...kept.paths].sort() }, { dir, paths: ['conf', 'keep.txt'] });
+    assert.deepEqual((await readdir(dir)).sort(), ['conf', 'keep.txt']);
+    assert.equal(await readlink(join(dir, 'conf')), outside);
+    assert.deepEqual(await copyEntry(repo, dir, 'conf/x.txt'), { kind: 'gone' });
     const worktree = join(env.home, 'new-worktree');
     await mkdir(worktree);
     const copied = await copyKept(kept, worktree, 'app/S-1');
-    assert.deepEqual({ ...copied, copied: [...copied.copied].sort() }, { copied: ['conf', 'keep.txt'], skipped: true });
-    assert.equal(lines.at(-1), `warning: app/S-1: the files kept from the previous job stay in ${dir}.`);
-    assert.deepEqual(await readdir(outside), ['x.txt']);
-    // Control: a save that skipped nothing, copied whole, does not keep it.
+    assert.deepEqual({ ...copied, copied: [...copied.copied].sort() }, { copied: ['conf', 'keep.txt'], skipped: false });
+    assert.deepEqual(lines, []);
+    // A file of the caller's that did not reach the worktree keeps the directory, named, though every file here is copied.
     const again = join(env.home, 'new-worktree-2');
     await mkdir(again);
-    assert.equal((await copyKept({ ...kept, skipped: false }, again, 'app/S-1')).skipped, false);
+    assert.equal((await copyKept(kept, again, 'app/S-1', true)).skipped, true);
+    assert.deepEqual(lines, [`warning: app/S-1: the files kept from the previous job stay in ${dir}.`]);
+    assert.deepEqual(await readdir(outside), ['x.txt']);
+    assert.equal(await readFile(join(outside, 'x.txt'), 'utf8'), 'outside\n');
   } finally {
     console.error = logError;
   }
 });
 
-test('Restart --keep-files: when the save skipped every file and the start then fails, the error and the log name the kept directory, which stays', async () => {
+test('Restart --keep-files: a folder the job replaced by a file, and a file it replaced by a folder, are kept as they are now; another repository in a file\'s place refuses the save', async () => {
+  const env = await newEnv('restart-save-replaced');
+  const repo = await newRepo(env, 'restart-save-replaced-repo', false);
+  await mkdir(join(repo, 'folder'));
+  await writeFile(join(repo, 'folder', 'x.txt'), 'x\n');
+  await writeFile(join(repo, 'file'), 'old\n');
+  await writeFile(join(repo, 'module'), 'old\n');
+  git(repo, 'add', 'folder', 'file', 'module');
+  git(repo, 'commit', '-q', '-m', 'files');
+  const base = git(repo, 'rev-parse', 'HEAD').trim();
+  await rm(join(repo, 'folder'), { recursive: true });
+  await writeFile(join(repo, 'folder'), 'a file now\n');
+  await rm(join(repo, 'file'));
+  await mkdir(join(repo, 'file'));
+  await writeFile(join(repo, 'file', 'y.txt'), 'y\n');
+  const dir = join(env.home, 'kept');
+  await mkdir(dir);
+  const logged = mock.method(console, 'error', () => undefined);
+  try {
+    const kept = await saveKept(repo, base, dir, 'app/S-3');
+    assert.deepEqual([...kept.paths].sort(), ['file/y.txt', 'folder']);
+    assert.deepEqual([await readFile(join(dir, 'folder'), 'utf8'), await readFile(join(dir, 'file', 'y.txt'), 'utf8')], ['a file now\n', 'y\n']);
+    assert.equal(logged.mock.callCount(), 0);
+    // Git lists a repository's own files nowhere: what is in it would be lost without a word.
+    await rm(join(repo, 'module'));
+    git(repo, 'init', '-q', 'module');
+    await writeFile(join(repo, 'module', 'z.txt'), 'z\n');
+    git(join(repo, 'module'), 'add', 'z.txt');
+    git(join(repo, 'module'), '-c', 'user.name=t', '-c', 'user.email=t@example.invalid', 'commit', '-q', '-m', 'z');
+    await assert.rejects(saveKept(repo, base, dir, 'app/S-3'), (error: unknown) => error instanceof FactoryError && error.code === 'restart_refused' && error.message.includes(': module (not a regular file or a link). '));
+  } finally {
+    logged.mock.restore();
+  }
+});
+
+test('Restart --keep-files: when the start fails after the save, the error names the kept directory, which stays with the file', async () => {
   const env = await newEnv('restart-skip-fail', { SF_RULES_MAX_BYTES: '100' });
   const repo = await newRepo(env, 'restart-skip-fail-repo', false);
   // conf/x.txt is tracked, conf itself ignored: a link put in its place is no changed path of its own.
@@ -189,7 +228,7 @@ test('Restart --keep-files: when the save skipped every file and the start then 
   await writeFile(join(repo, '.gitignore'), '/conf\n');
   git(repo, 'add', '-f', '.gitignore', 'conf');
   git(repo, 'commit', '-q', '-m', 'conf');
-  await putTask(env, repo, 'K-2', 'Keep none');
+  await putTask(env, repo, 'K-2', 'Keep one');
   await script(env, [{ write: { 'scratch.txt': 's\n' } }]);
   const outside = join(env.home, 'skip-fail-outside');
   await mkdir(outside);
@@ -201,9 +240,8 @@ test('Restart --keep-files: when the save skipped every file and the start then 
     await call(served, 'start', { workspace: 'app', ticket: 'K-2' });
     await waitFor(served, 'K-2', 'awaiting_review', 1);
     assert.equal((await runCli(env, ['abort', 'app', 'K-2'])).code, 0);
-    // The old worktree: conf made a link out of it, so the save skips conf/x.txt; nothing else changed.
+    // The old worktree: conf made a link out of it, so conf/x.txt is gone; scratch.txt is all there is to keep.
     const old = worktreeOf(env, 'K-2');
-    await rm(join(old, 'scratch.txt'));
     await rm(join(old, 'conf'), { recursive: true });
     await symlink(outside, join(old, 'conf'));
     // The new start commit's rule files do not fit SF_RULES_MAX_BYTES: the start fails once the old worktree is gone.
@@ -213,21 +251,638 @@ test('Restart --keep-files: when the save skipped every file and the start then 
     const left = await readdir(join(env.state, 'tmp'));
     assert.equal(left.length, 1);
     const dir = join(env.state, 'tmp', left[0]!);
-    assert.deepEqual(await readdir(dir), []);
+    assert.deepEqual(await readdir(dir), ['scratch.txt']);
+    assert.equal(await readFile(join(dir, 'scratch.txt'), 'utf8'), 's\n');
     assert.ok(restarted.stderr.includes('SF_RULES_MAX_BYTES') && restarted.stderr.includes(`The files kept from the previous job are in ${dir}.`), restarted.stderr);
-    const named = `app/K-2: the files kept from the previous job stay in ${dir}.`;
-    for (const deadline = Date.now() + 5_000; !log.includes(named) && Date.now() < deadline;) {
-      await new Promise((resolve) => setTimeout(resolve, 50));
-    }
-    assert.match(log, /the kept file conf\/x\.txt was not saved: conf is a link or not a folder/);
-    assert.ok(log.includes(named), log);
+    assert.ok(!log.includes('was not saved'), log);
     assert.deepEqual(await readdir(outside), ['x.txt']);
   } finally {
     await stop(served);
   }
 });
 
-test('Restart --keep-files: a changed file the save cannot look up (its folder not searchable) is skipped, not taken for a deletion: logged, not kept, and the Kept is skipped', async () => {
+test('Restart --keep-files of a job with a file that cannot be read: restart_refused with the file and its reason, nothing changed and nothing staged; readable again, the same command keeps every file; without --keep-files it restarts at once', async () => {
+  const env = await newEnv('restart-unsaved');
+  const repo = await newRepo(env, 'restart-unsaved-repo', false);
+  await putTask(env, repo, 'K-3', 'Unsaved');
+  await script(env, [{ write: { 'README.md': 'changed\n', 'a.txt': 'a\n', 'dir/locked.txt': 'l\n', 'z.txt': 'z\n' } }, { write: {} }, { write: {} }]);
+  const served = await serve(env);
+  const old = worktreeOf(env, 'K-3');
+  const locked = join(old, 'dir', 'locked.txt');
+  const jobs = join(env.state, 'jobs', 'app');
+  try {
+    await call(served, 'start', { workspace: 'app', ticket: 'K-3' });
+    await waitFor(served, 'K-3', 'awaiting_review', 1);
+    assert.equal((await runCli(env, ['abort', 'app', 'K-3'])).code, 0);
+    await chmod(locked, 0o000);
+    // Where the sandbox's placeholders are looked for too: listed by Git, but not to be looked up.
+    const claude = join(old, '.claude');
+    await mkdir(claude, { recursive: true });
+    await writeFile(join(claude, 'note.txt'), 'n\n');
+    await chmod(claude, 0o600);
+    // An edit that Git is told not to look at.
+    git(old, 'update-index', '--assume-unchanged', 'README.md');
+    // The job's record and log, the archive, the worktree with every file, and the branch.
+    const now = async (): Promise<unknown> => ({
+      job: await readFile(join(jobs, 'K-3', 'job.json'), 'utf8'), events: await readFile(join(jobs, 'K-3', 'events.jsonl'), 'utf8'), dirs: (await readdir(jobs)).sort(),
+      files: (await readdir(old, { recursive: true })).sort(), texts: await Promise.all(['README.md', 'a.txt', 'z.txt'].map((path) => readFile(join(old, path), 'utf8'))),
+      status: git(old, 'status', '--porcelain', '-uall'), head: git(old, 'symbolic-ref', 'HEAD'), worktrees: git(repo, 'worktree', 'list', '--porcelain'), branches: git(repo, 'branch', '--list', '-v'),
+    });
+    const before = await now();
+    const answer = await callSocket(env.state, { command: 'restart', args: ['app', 'K-3', '--keep-files'] });
+    assert.deepEqual((answer as { error?: unknown }).error, {
+      code: 'restart_refused',
+      message: 'The old worktree\'s files could not all be kept, so nothing was restarted: .claude/note.txt (it could not be looked up: EACCES: permission denied), dir/locked.txt (EACCES: permission denied). Repair that and restart again, or restart without keeping the files.',
+    });
+    const refused = await runCli(env, ['restart', 'app', 'K-3', '--keep-files']);
+    assert.equal(refused.code, 1, refused.stdout);
+    assert.match(refused.stderr, /^sf: The old worktree's files could not all be kept, so nothing was restarted: \.claude\/note\.txt .*, dir\/locked\.txt /);
+    assert.deepEqual(await now(), before);
+    assert.deepEqual(await readdir(join(env.state, 'tmp')), []);
+
+    // Repaired: the same command restarts the job with all files.
+    await chmod(locked, 0o600);
+    await chmod(claude, 0o700);
+    const restarted = await runCli(env, ['restart', 'app', 'K-3', '--keep-files']);
+    assert.equal(restarted.code, 0, restarted.stderr);
+    assert.match(restarted.stdout, /^kept: \["\.claude\/note\.txt","a\.txt","dir\/locked\.txt","z\.txt","README\.md"\]$/m);
+    await waitFor(served, 'K-3', 'awaiting_review', 1);
+    assert.equal(await readFile(locked, 'utf8'), 'l\n');
+    assert.equal(await readFile(join(old, 'README.md'), 'utf8'), 'changed\n');
+    assert.equal(await readFile(join(claude, 'note.txt'), 'utf8'), 'n\n');
+    assert.deepEqual(await readdir(join(env.state, 'tmp')), []);
+
+    // Without --keep-files the file is no hindrance.
+    assert.equal((await runCli(env, ['abort', 'app', 'K-3'])).code, 0);
+    await chmod(locked, 0o000);
+    const plain = await runCli(env, ['restart', 'app', 'K-3']);
+    assert.equal(plain.code, 0, plain.stderr);
+    assert.match(plain.stdout, /^kept: \[\]$/m);
+    await waitFor(served, 'K-3', 'awaiting_review', 1);
+    assert.equal(await exists(locked), false);
+  } finally {
+    await stop(served);
+  }
+});
+
+test('Restart --keep-files: a refused save names at most 20 files and counts the others; a deleted file is none of them', async () => {
+  const env = await newEnv('restart-save-many');
+  const repo = await newRepo(env, 'restart-save-many-repo', false);
+  const base = git(repo, 'rev-parse', 'HEAD').trim();
+  await rm(join(repo, 'README.md'));
+  const names = Array.from({ length: 27 }, (_, index) => `f${String(index + 1).padStart(2, '0')}.txt`);
+  for (const name of names) {
+    await writeFile(join(repo, name), 'x\n', { mode: 0o000 });
+  }
+  const dir = join(env.home, 'kept');
+  await mkdir(dir);
+  const logged = mock.method(console, 'error', () => undefined);
+  const refusal = async (): Promise<string> => {
+    const error: unknown = await saveKept(repo, base, dir, 'app/S-4').then(() => undefined, (failure: unknown) => failure);
+    assert.ok(error instanceof FactoryError && error.code === 'restart_refused', String(error));
+    return error.message;
+  };
+  const twenty = names.slice(0, 20).map((name) => `${name} (EACCES: permission denied)`).join(', ');
+  const around = (files: string): string => `The old worktree's files could not all be kept, so nothing was restarted: ${files}. Repair that and restart again, or restart without keeping the files.`;
+  try {
+    assert.equal(await refusal(), around(`${twenty}, and 7 other files`));
+    assert.equal(logged.mock.callCount(), 27);
+    for (const name of names.slice(21)) {
+      await chmod(join(repo, name), 0o600);
+    }
+    assert.equal(await refusal(), around(`${twenty}, and 1 other file`));
+    await chmod(join(repo, names[20]!), 0o600);
+    assert.equal(await refusal(), around(twenty));
+  } finally {
+    logged.mock.restore();
+  }
+});
+
+test('Restart --keep-files: what Git does not list refuses the save too: an untracked repository and a folder that cannot be listed, not one that is ignored; a link keeps the bytes of its target', async () => {
+  const env = await newEnv('restart-save-unlisted');
+  const repo = await newRepo(env, 'restart-save-unlisted-repo', false);
+  await writeFile(join(repo, '.gitignore'), 'ignored/\n');
+  git(repo, 'add', '.gitignore');
+  git(repo, 'commit', '-q', '-m', 'ignore');
+  const base = git(repo, 'rev-parse', 'HEAD').trim();
+  const target = Buffer.from([0x63, 0xe9]);
+  await symlink(target, join(repo, 'link'));
+  for (const folder of ['ignored', 'closed']) {
+    await mkdir(join(repo, folder));
+    await writeFile(join(repo, folder, 'x.txt'), 'x\n');
+    await chmod(join(repo, folder), 0o000);
+  }
+  git(repo, 'init', '-q', 'tool');
+  await writeFile(join(repo, 'tool', 'y.txt'), 'y\n');
+  const dir = join(env.home, 'kept');
+  await mkdir(dir);
+  const logged = mock.method(console, 'error', () => undefined);
+  try {
+    await assert.rejects(saveKept(repo, base, dir, 'app/S-6'), (error: unknown) => error instanceof FactoryError && error.code === 'restart_refused'
+      && error.message.includes(': tool/ (a Git repository of its own), closed/ (it could not be listed: Permission denied). '));
+    // Both repaired: everything else is kept.
+    await chmod(join(repo, 'closed'), 0o700);
+    await rm(join(repo, 'tool', '.git'), { recursive: true });
+    assert.deepEqual((await saveKept(repo, base, dir, 'app/S-6')).paths.sort(), ['closed/x.txt', 'link', 'tool/y.txt']);
+    assert.deepEqual(await readlink(join(dir, 'link'), { encoding: 'buffer' }), target);
+  } finally {
+    logged.mock.restore();
+    await chmod(join(repo, 'closed'), 0o700);
+    await chmod(join(repo, 'ignored'), 0o700);
+  }
+});
+
+test('Restart --keep-files: a list of files longer than is read refuses the save', async () => {
+  const env = await newEnv('restart-save-long');
+  const repo = await newRepo(env, 'restart-save-long-repo', false);
+  const base = git(repo, 'rev-parse', 'HEAD').trim();
+  // 1000 names of 2450 bytes: more than the 2 MiB of a list.
+  const folder = join(...Array.from({ length: 10 }, () => 'd'.repeat(240)));
+  await mkdir(join(repo, folder), { recursive: true });
+  await Promise.all(Array.from({ length: 1000 }, (_, index) => writeFile(join(repo, folder, `${index}`.padStart(40, 'f')), '')));
+  const dir = join(env.home, 'kept');
+  await mkdir(dir);
+  const logged = mock.method(console, 'error', () => undefined);
+  try {
+    await assert.rejects(saveKept(repo, base, dir, 'app/S-7'), (error: unknown) => error instanceof FactoryError && error.code === 'restart_refused' && error.message.includes('the list of the changed files (it is too long to be read whole). '));
+  } finally {
+    logged.mock.restore();
+  }
+});
+
+test('Restart --keep-files: a folder Git cannot open refuses the save whatever its name, and so do more warnings than are read; the Task\'s own folder and other warnings do not', async () => {
+  const env = await newEnv('restart-save-unopened');
+  const repo = await newRepo(env, 'restart-save-unopened-repo', false);
+  const base = git(repo, 'rev-parse', 'HEAD').trim();
+  const dir = join(env.home, 'kept');
+  await mkdir(dir);
+  const logged = mock.method(console, 'error', () => undefined);
+  const refusal = async (): Promise<string> => {
+    const error: unknown = await saveKept(repo, base, dir, 'app/S-8').then(() => undefined, (failure: unknown) => failure);
+    assert.ok(error instanceof FactoryError && error.code === 'restart_refused', String(error));
+    return error.message;
+  };
+  const closed: string[] = [];
+  const close = async (name: string): Promise<void> => {
+    closed.push(name);
+    await mkdir(join(repo, name));
+    await writeFile(join(repo, name, 'x.txt'), 'x\n');
+    await chmod(join(repo, name), 0o000);
+  };
+  const reopen = async (): Promise<void> => {
+    for (const name of closed.splice(0)) {
+      await chmod(join(repo, name), 0o700);
+      await rm(join(repo, name), { recursive: true });
+    }
+  };
+  try {
+    // A line break, the text of a warning, and the name of a credential file (its folder may hold any file).
+    for (const name of ['odd\nname', '.env\': x', 'a\nwarning: could not open directory \'.software-factory', 'b\': x\nwarning: c', 'store.key']) {
+      await close(name);
+      assert.match(await refusal(), /could not be listed/, name);
+      await reopen();
+    }
+    await close('odd\nname');
+    assert.ok((await refusal()).includes(': odd\nname/ (it could not be listed: Permission denied). '));
+    await reopen();
+    // One warning after another, until Git's text is longer than what is read of it.
+    for (let index = 0; index < 30; index += 1) {
+      await close(`${index}`.padStart(200, 'f'));
+    }
+    await refusal();
+    assert.ok(logged.mock.calls.some((call) => String(call.arguments[0]).includes('the list of the new files was not saved: Git gave more warnings than are read')));
+    await reopen();
+    // The Task's own folder is not kept, and a warning about anything else hides no file.
+    await close('.software-factory');
+    await mkdir(join(repo, 'sub'));
+    await writeFile(join(repo, 'sub', '.gitignore'), 'x\n', { mode: 0o000 });
+    await writeFile(join(repo, 'sub', 'y.txt'), 'y\n');
+    assert.match(await refusal(), /nothing was restarted: sub\/\.gitignore \(EACCES: permission denied\)\. /);
+    await rm(join(repo, 'sub', '.gitignore'));
+    assert.deepEqual((await saveKept(repo, base, dir, 'app/S-8')).paths, ['sub/y.txt']);
+  } finally {
+    logged.mock.restore();
+    await reopen();
+  }
+});
+
+test('Restart --keep-files: a tracked file that cannot be read, and a submodule with a new file in it, refuse the save', async () => {
+  const env = await newEnv('restart-save-tracked');
+  const repo = await newRepo(env, 'restart-save-tracked-repo', false);
+  const module = join(repo, 'module');
+  git(repo, 'init', '-q', 'module');
+  await writeFile(join(module, 'm.txt'), 'm\n');
+  git(module, 'add', 'm.txt');
+  git(module, 'commit', '-q', '-m', 'm');
+  await writeFile(join(repo, 'same.txt'), 'one\n');
+  git(repo, 'add', 'module', 'same.txt');
+  git(repo, 'commit', '-q', '-m', 'module');
+  const base = git(repo, 'rev-parse', 'HEAD').trim();
+  const dir = join(env.home, 'kept');
+  await mkdir(dir);
+  const logged = mock.method(console, 'error', () => undefined);
+  const refusedWith = (files: string) => (error: unknown): boolean => {
+    assert.ok(error instanceof FactoryError && error.code === 'restart_refused', String(error));
+    assert.ok(error.message.includes(`nothing was restarted: ${files}. Repair`), error.message);
+    return true;
+  };
+  try {
+    // Nothing changed in the submodule: no hindrance.
+    assert.deepEqual((await saveKept(repo, base, dir, 'app/S-9')).paths, []);
+    // Of the same size, so that Git would compare the content.
+    await writeFile(join(repo, 'same.txt'), 'two\n');
+    await chmod(join(repo, 'same.txt'), 0o000);
+    await assert.rejects(saveKept(repo, base, dir, 'app/S-9'), refusedWith('same.txt (EACCES: permission denied)'));
+    await chmod(join(repo, 'same.txt'), 0o600);
+    // Whatever the Git settings say of new files.
+    git(module, 'config', 'status.showUntrackedFiles', 'no');
+    git(repo, 'config', 'diff.ignoreSubmodules', 'all');
+    await writeFile(join(module, 'new.txt'), 'n\n');
+    await assert.rejects(saveKept(repo, base, dir, 'app/S-9'), refusedWith('module (not a regular file or a link)'));
+    await rm(join(module, 'new.txt'));
+    // A folder in the submodule that Git cannot open.
+    await mkdir(join(module, 'shut'), { mode: 0o000 });
+    await assert.rejects(saveKept(repo, base, dir, 'app/S-9'), refusedWith('module/shut/ (it could not be listed: Permission denied)'));
+    await rm(join(module, 'shut'), { recursive: true });
+    // Not set up, as in a new worktree: an empty folder is no hindrance, a file in it is.
+    await rm(module, { recursive: true });
+    await mkdir(module);
+    assert.deepEqual((await saveKept(repo, base, dir, 'app/S-9')).paths, ['same.txt']);
+    await writeFile(join(module, 'work.txt'), 'w\n');
+    await assert.rejects(saveKept(repo, base, dir, 'app/S-9'), refusedWith('module/ (files in the folder of a submodule that is not set up)'));
+  } finally {
+    logged.mock.restore();
+  }
+});
+
+test('Restart --keep-files: an edit in a file that Git is told not to look at (--assume-unchanged, --skip-worktree) is kept; such a file without a change, or gone, is not; the old index stays as it is', async () => {
+  const env = await newEnv('restart-save-hidden');
+  const repo = await newRepo(env, 'restart-save-hidden-repo', false);
+  const inRepo = (name: Buffer | string): Buffer => Buffer.concat([Buffer.from(`${repo}/`), Buffer.from(name)]);
+  const odd = Buffer.from([0x63, 0xe9]);
+  const names = ['assumed.txt', 'skipped.txt', 'both "of"\nthem.txt', 'same.txt', 'gone.txt', 'folder', 'dir/shut.txt', odd];
+  await mkdir(join(repo, 'dir'));
+  for (const name of names) {
+    await writeFile(inRepo(name), 'one\n');
+  }
+  await symlink('one', join(repo, 'link'));
+  git(repo, 'add', '-A');
+  git(repo, 'commit', '-q', '-m', 'files');
+  const base = git(repo, 'rev-parse', 'HEAD').trim();
+  const mark = (flag: string, ...paths: string[]): string => git(repo, 'update-index', flag, '--', ...paths);
+  mark('--assume-unchanged', ...names.slice(0, 1).map(String), ...names.slice(2, 7).map(String), 'link');
+  mark('--skip-worktree', ...names.slice(1, 3).map(String));
+  const flagged = spawnSync('git', ['-C', repo, 'update-index', '--assume-unchanged', '-z', '--stdin'], { input: Buffer.concat([odd, Buffer.from([0])]), encoding: 'utf8' });
+  assert.equal(flagged.status, 0, flagged.stderr);
+  // The entries with their marks (Git's diff may note a file's new times in it).
+  const index = (): string => git(repo, 'ls-files', '-v', '--stage');
+  const before = index();
+  assert.match(before, /^h .*\tassumed\.txt$/m);
+  assert.match(before, /^S .*\tskipped\.txt$/m);
+  const dir = join(env.home, 'kept');
+  await mkdir(dir);
+  const logged = mock.method(console, 'error', () => undefined);
+  const kept = async (): Promise<string[]> => (await saveKept(repo, base, dir, 'app/S-13')).paths.sort();
+  const refusedWith = (files: string) => (error: unknown): boolean => {
+    assert.ok(error instanceof FactoryError && error.code === 'restart_refused', String(error));
+    assert.ok(error.message.includes(`nothing was restarted: ${files}. Repair`), error.message);
+    return true;
+  };
+  try {
+    // Marked, and nothing changed: nothing to keep. Nor when only the times of a file did, marked or not.
+    assert.deepEqual(await kept(), []);
+    for (const name of ['same.txt', 'README.md']) {
+      await utimes(join(repo, name), 1, 1);
+    }
+    assert.deepEqual(await kept(), []);
+    // The comparison leaves no part of an index in the repository's own folder.
+    git(repo, 'config', 'core.splitIndex', 'true');
+    git(repo, 'update-index', '--split-index');
+    const parts = async (): Promise<string[]> => (await readdir(join(repo, '.git'))).filter((name) => name.startsWith('sharedindex.')).sort();
+    const shared = await parts();
+    assert.equal(shared.length, 1);
+    assert.deepEqual(await kept(), []);
+    assert.deepEqual(await parts(), shared);
+    // Of the same size: only the content tells. The job's own index setting changes nothing.
+    git(repo, 'config', 'core.ignoreStat', 'true');
+    for (const name of names.slice(0, 3)) {
+      await writeFile(inRepo(name), 'two\n');
+    }
+    await rm(join(repo, 'link'));
+    await symlink('two', join(repo, 'link'));
+    await rm(join(repo, 'gone.txt'));
+    await rm(join(repo, 'folder'));
+    await mkdir(join(repo, 'folder'));
+    await writeFile(join(repo, 'folder', 'new.txt'), 'new\n');
+    assert.deepEqual(await kept(), ['assumed.txt', 'both "of"\nthem.txt', 'folder/new.txt', 'link', 'skipped.txt']);
+    assert.equal(await readFile(join(dir, 'skipped.txt'), 'utf8'), 'two\n');
+    assert.equal(await readlink(join(dir, 'link')), 'two');
+    // Nothing of the comparison stays beside the kept files.
+    assert.deepEqual((await readdir(dir)).sort(), ['assumed.txt', 'both "of"\nthem.txt', 'folder', 'link', 'skipped.txt']);
+    // One that cannot be looked up, one that is a repository now, and one whose name cannot be kept.
+    await chmod(join(repo, 'dir'), 0o600);
+    await assert.rejects(kept(), refusedWith('dir/shut.txt (it could not be looked up: EACCES: permission denied)'));
+    await chmod(join(repo, 'dir'), 0o700);
+    git(repo, 'init', '-q', 'folder');
+    await assert.rejects(kept(), refusedWith('folder (not a regular file or a link)'));
+    await rm(join(repo, 'folder', '.git'), { recursive: true });
+    // One that cannot be read may hold an edit.
+    await chmod(join(repo, 'same.txt'), 0o000);
+    await assert.rejects(kept(), refusedWith('same.txt (EACCES: permission denied)'));
+    await chmod(join(repo, 'same.txt'), 0o600);
+    await writeFile(inRepo(odd), 'two\n');
+    await assert.rejects(kept(), refusedWith('c� (its name is not valid UTF-8)'));
+    // Nowhere to compare them (a folder that takes no file): each is tried, and named.
+    const closed = join(env.home, 'closed');
+    await mkdir(closed, { mode: 0o500 });
+    await assert.rejects(saveKept(repo, base, closed, 'app/S-13'), (error: unknown) => error instanceof FactoryError && error.code === 'restart_refused'
+      && ['assumed.txt', 'skipped.txt', 'same.txt'].every((name) => error.message.includes(`${name} (EACCES: permission denied)`)));
+    assert.equal(index(), before);
+  } finally {
+    await chmod(join(repo, 'dir'), 0o700);
+    logged.mock.restore();
+  }
+});
+
+test('Restart --keep-files: a submodule whose files Git does not account for refuses the save: an unusable .git, a marked file with an edit, and a submodule in it', async () => {
+  const env = await newEnv('restart-save-submodule');
+  const repo = await newRepo(env, 'restart-save-submodule-repo', false);
+  const module = join(repo, 'module');
+  const inner = join(module, 'inner');
+  await writeFile(join(repo, 'shut.txt'), 'one\n');
+  for (const [root, name] of [[inner, 'i.txt'], [module, 'm.txt'], [join(repo, 'id_tools'), 't.txt'], [repo, 'r.txt']] as const) {
+    git(repo, 'init', '-q', root);
+    await writeFile(join(root, name), 'one\n');
+    // The inner repositories are there already: added as submodules.
+    git(root, 'add', '-A');
+    git(root, 'commit', '-q', '-m', name);
+  }
+  const base = git(repo, 'rev-parse', 'HEAD').trim();
+  assert.match(git(repo, 'ls-files', '--stage', 'module'), /^160000 /);
+  assert.match(git(module, 'ls-files', '--stage', 'inner'), /^160000 /);
+  const dir = join(env.home, 'kept');
+  await mkdir(dir);
+  const logged = mock.method(console, 'error', () => undefined);
+  const kept = async (): Promise<string[]> => (await saveKept(repo, base, dir, 'app/S-14')).paths.sort();
+  const refusedWith = (files: string) => (error: unknown): boolean => {
+    assert.ok(error instanceof FactoryError && error.code === 'restart_refused', String(error));
+    assert.ok(error.message.includes(`nothing was restarted: ${files}. Repair`), error.message);
+    return true;
+  };
+  const unusable = 'files in the folder of a submodule that Git cannot read';
+  try {
+    assert.deepEqual(await kept(), []);
+    // Every other file is tried too; one with only its times changed is none.
+    await writeFile(join(repo, 'shut.txt'), 'two\n');
+    await chmod(join(repo, 'shut.txt'), 0o000);
+    await utimes(join(repo, 'r.txt'), 1, 1);
+    for (const [root, name] of [[module, 'module/'], [inner, 'module/inner/']] as const) {
+      const away = join(env.home, 'git-away');
+      await rename(join(root, '.git'), away);
+      await writeFile(join(root, 'new.txt'), 'n\n');
+      const refused = refusedWith(`shut.txt (EACCES: permission denied), ${name} (${unusable})`);
+      // A link to nothing, a file that names no repository, and an empty folder.
+      await symlink(join(env.home, 'nowhere'), join(root, '.git'));
+      await assert.rejects(kept(), refused);
+      await rm(join(root, '.git'));
+      await writeFile(join(root, '.git'), `gitdir: ${join(env.home, 'nowhere')}\n`);
+      await assert.rejects(kept(), refused);
+      await rm(join(root, '.git'));
+      await mkdir(join(root, '.git'));
+      await assert.rejects(kept(), refused);
+      await rm(join(root, '.git'), { recursive: true });
+      await rm(join(root, 'new.txt'));
+      await rename(away, join(root, '.git'));
+    }
+    await rm(join(repo, 'shut.txt'));
+    assert.deepEqual(await kept(), []);
+    // The name of a credential file leaves no submodule out.
+    await writeFile(join(repo, 'id_tools', 'new.txt'), 'n\n');
+    await assert.rejects(kept(), refusedWith('id_tools (not a regular file or a link)'));
+    await rm(join(repo, 'id_tools', 'new.txt'));
+    // A repository that looks for its files in another folder.
+    await writeFile(join(module, 'new.txt'), 'n\n');
+    git(module, 'config', 'core.worktree', env.home);
+    await assert.rejects(kept(), refusedWith(`module/ (${unusable})`));
+    git(repo, 'config', '--file', join(module, '.git', 'config'), '--unset', 'core.worktree');
+    await rm(join(module, 'new.txt'));
+    // An edit that the submodule's own index hides, in it and one deeper; put back, it is no hindrance.
+    for (const [root, path] of [[module, 'm.txt'], [inner, 'i.txt']] as const) {
+      git(root, 'update-index', '--assume-unchanged', path);
+      assert.deepEqual(await kept(), []);
+      await writeFile(join(root, path), 'two\n');
+      await assert.rejects(kept(), refusedWith(`${relative(repo, join(root, path))} (a changed file in a submodule)`));
+      await writeFile(join(root, path), 'one\n');
+    }
+    assert.deepEqual(await kept(), []);
+    // Marked itself: another commit in it is a change all the same.
+    git(repo, 'update-index', '--assume-unchanged', 'module');
+    assert.deepEqual(await kept(), []);
+    git(module, 'commit', '-q', '--allow-empty', '-m', 'moved');
+    await assert.rejects(kept(), refusedWith('module (not a regular file or a link)'));
+  } finally {
+    logged.mock.restore();
+  }
+});
+
+test('Restart --keep-files: a new file whose name differs from a tracked one only in case is kept, and refuses the save in a submodule, also with core.ignoreCase on in the repository', async () => {
+  const env = await newEnv('restart-save-case');
+  const repo = await newRepo(env, 'restart-save-case-repo', false);
+  const module = join(repo, 'module');
+  git(repo, 'init', '-q', module);
+  for (const root of [module, repo]) {
+    await writeFile(join(root, 's.txt'), 'small\n');
+    git(root, 'add', '-A');
+    git(root, 'commit', '-q', '-m', 's');
+    git(root, 'config', 'core.ignoreCase', 'true');
+  }
+  const base = git(repo, 'rev-parse', 'HEAD').trim();
+  const dir = join(env.home, 'kept');
+  await mkdir(dir);
+  const logged = mock.method(console, 'error', () => undefined);
+  try {
+    await writeFile(join(repo, 'S.TXT'), 'large\n');
+    assert.deepEqual((await saveKept(repo, base, dir, 'app/S-15')).paths, ['S.TXT']);
+    assert.equal(await readFile(join(dir, 'S.TXT'), 'utf8'), 'large\n');
+    await writeFile(join(module, 'S.TXT'), 'large\n');
+    await assert.rejects(saveKept(repo, base, dir, 'app/S-15'), (error: unknown) => error instanceof FactoryError && error.code === 'restart_refused'
+      && error.message.includes('nothing was restarted: module (not a regular file or a link). '));
+  } finally {
+    logged.mock.restore();
+  }
+});
+
+test('Restart --keep-files: a refused submodule hides no other file from the save: one whose name differs in a single character is tried and named too', async () => {
+  const env = await newEnv('restart-save-sibling');
+  const repo = await newRepo(env, 'restart-save-sibling-repo', false);
+  const module = join(repo, 'lib.x');
+  git(repo, 'init', '-q', module);
+  await writeFile(join(module, 'm.txt'), 'm\n');
+  await writeFile(join(repo, 'lib-x'), 'one\n');
+  for (const root of [module, repo]) {
+    git(root, 'add', '-A');
+    git(root, 'commit', '-q', '-m', 'files');
+  }
+  const base = git(repo, 'rev-parse', 'HEAD').trim();
+  await rm(join(module, '.git'), { recursive: true });
+  await symlink(join(env.home, 'nowhere'), join(module, '.git'));
+  await writeFile(join(repo, 'lib-x'), 'two\n');
+  await chmod(join(repo, 'lib-x'), 0o000);
+  const dir = join(env.home, 'kept');
+  await mkdir(dir);
+  const logged = mock.method(console, 'error', () => undefined);
+  try {
+    await assert.rejects(saveKept(repo, base, dir, 'app/S-16'), (error: unknown) => error instanceof FactoryError && error.code === 'restart_refused'
+      && error.message.includes('nothing was restarted: lib-x (EACCES: permission denied), lib.x/ (files in the folder of a submodule that Git cannot read). '));
+  } finally {
+    logged.mock.restore();
+  }
+});
+
+test('Restart --keep-files: a staged new file that cannot be looked up refuses the save, and so does one that is a repository now; one deleted since, and one that is a folder now, do not', async () => {
+  const env = await newEnv('restart-save-staged');
+  const repo = await newRepo(env, 'restart-save-staged-repo', false);
+  const base = git(repo, 'rev-parse', 'HEAD').trim();
+  await mkdir(join(repo, 'dir'));
+  for (const path of ['dir/new.txt', 'deleted.txt', 'folder']) {
+    await writeFile(join(repo, path), 'x\n');
+  }
+  git(repo, 'add', 'dir', 'deleted.txt', 'folder');
+  await rm(join(repo, 'deleted.txt'));
+  await rm(join(repo, 'folder'));
+  await mkdir(join(repo, 'folder'));
+  await writeFile(join(repo, 'folder', 'y.txt'), 'y\n');
+  const dir = join(env.home, 'kept');
+  await mkdir(dir);
+  const logged = mock.method(console, 'error', () => undefined);
+  await chmod(join(repo, 'dir'), 0o600);
+  try {
+    await assert.rejects(saveKept(repo, base, dir, 'app/S-10'), (error: unknown) => error instanceof FactoryError && error.code === 'restart_refused'
+      && error.message.includes('nothing was restarted: dir/new.txt (it could not be looked up: EACCES: permission denied). '));
+    await chmod(join(repo, 'dir'), 0o700);
+    assert.deepEqual((await saveKept(repo, base, dir, 'app/S-10')).paths.sort(), ['dir/new.txt', 'folder/y.txt']);
+    // Only announced to Git (git add -N), and in a merge conflict that added it on both sides.
+    const blob = git(repo, 'rev-parse', ':dir/new.txt').trim();
+    git(repo, 'rm', '-q', '--cached', 'dir/new.txt');
+    git(repo, 'add', '-N', 'dir/new.txt');
+    await chmod(join(repo, 'dir'), 0o600);
+    await assert.rejects(saveKept(repo, base, dir, 'app/S-10'), /: dir\/new\.txt \(it could not be looked up: EACCES: permission denied\)\. /);
+    await chmod(join(repo, 'dir'), 0o700);
+    git(repo, 'rm', '-q', '--cached', 'dir/new.txt');
+    const conflict = spawnSync('git', ['-C', repo, 'update-index', '--index-info'], { input: `100644 ${blob} 2\tdir/new.txt\n100644 ${blob} 3\tdir/new.txt\n`, encoding: 'utf8' });
+    assert.equal(conflict.status, 0, conflict.stderr);
+    await chmod(join(repo, 'dir'), 0o600);
+    await assert.rejects(saveKept(repo, base, dir, 'app/S-10'), /: dir\/new\.txt \(it could not be looked up: EACCES: permission denied\)\. /);
+    await chmod(join(repo, 'dir'), 0o700);
+    assert.deepEqual((await saveKept(repo, base, dir, 'app/S-10')).paths.sort(), ['dir/new.txt', 'folder/y.txt']);
+    // A repository without a commit in its place: Git reports neither the file nor the folder.
+    git(repo, 'init', '-q', 'folder');
+    await assert.rejects(saveKept(repo, base, dir, 'app/S-10'), (error: unknown) => error instanceof FactoryError && error.code === 'restart_refused'
+      && error.message.includes('nothing was restarted: folder (not a regular file or a link). '));
+  } finally {
+    await chmod(join(repo, 'dir'), 0o700);
+    logged.mock.restore();
+  }
+});
+
+test('Restart --keep-files: staged new files whose folder is a link or a file now are gone: the link is kept, and nothing is looked up through it, whatever their names', async () => {
+  const env = await newEnv('restart-save-staged-link');
+  const repo = await newRepo(env, 'restart-save-staged-link-repo', false);
+  const base = git(repo, 'rev-parse', 'HEAD').trim();
+  const outside = join(env.home, 'staged-outside');
+  await mkdir(outside);
+  await mkdir(join(repo, 'dir', 'sub'), { recursive: true });
+  await mkdir(join(repo, 'flat'));
+  // The same names beneath the link's target; one is not UTF-8.
+  const names = ['new.txt', 'sub/new.txt', Buffer.from([0x63, 0xe9])];
+  await mkdir(join(outside, 'sub'));
+  for (const root of [join(repo, 'dir'), outside]) {
+    for (const name of names) {
+      await writeFile(Buffer.concat([Buffer.from(`${root}/`), Buffer.from(name)]), 'x\n');
+    }
+  }
+  await writeFile(join(repo, 'flat', 'new.txt'), 'x\n');
+  git(repo, 'add', 'dir', 'flat');
+  await rm(join(repo, 'dir'), { recursive: true });
+  await symlink(outside, join(repo, 'dir'));
+  await rm(join(repo, 'flat'), { recursive: true });
+  await writeFile(join(repo, 'flat'), 'a file now\n');
+  const dir = join(env.home, 'kept');
+  await mkdir(dir);
+  const logged = mock.method(console, 'error', () => undefined);
+  const looked = mock.method(fsPromises, 'lstat');
+  syncBuiltinESMExports();
+  try {
+    assert.deepEqual((await saveKept(repo, base, dir, 'app/S-11')).paths.sort(), ['dir', 'flat']);
+    const paths = looked.mock.calls.map((call) => String(call.arguments[0]));
+    assert.ok(paths.includes(join(repo, 'dir')), paths.join('\n'));
+    assert.deepEqual(paths.filter((path) => path.startsWith(`${join(repo, 'dir')}/`) || path.startsWith(outside)), []);
+    assert.equal(await readlink(join(dir, 'dir')), outside);
+    assert.equal(logged.mock.callCount(), 0);
+  } finally {
+    looked.mock.restore();
+    syncBuiltinESMExports();
+    logged.mock.restore();
+  }
+});
+
+test('Restart --keep-files: a file whose name is not UTF-8 refuses the save beside a placeholder of the sandbox with the name it would be read as; the placeholder alone does not', async () => {
+  const env = await newEnv('restart-save-name-placeholder');
+  const repo = await newRepo(env, 'restart-save-name-placeholder-repo', false);
+  const base = git(repo, 'rev-parse', 'HEAD').trim();
+  await mkdir(join(repo, '.claude'));
+  const dir = join(env.home, 'kept');
+  await mkdir(dir);
+  const logged = mock.method(console, 'error', () => undefined);
+  try {
+    for (const start of ['.caf', '.claude/caf']) {
+      const name = Buffer.concat([Buffer.from(join(repo, start)), Buffer.from([0xe9])]);
+      await writeFile(join(repo, `${start}�`), '', { mode: 0o444 });
+      assert.deepEqual((await saveKept(repo, base, dir, 'app/S-12')).paths, []);
+      await writeFile(name, 'x\n');
+      await assert.rejects(saveKept(repo, base, dir, 'app/S-12'), (error: unknown) => error instanceof FactoryError && error.code === 'restart_refused'
+        && error.message.includes(`nothing was restarted: ${start}� (its name is not valid UTF-8). `));
+      await rm(name);
+    }
+  } finally {
+    logged.mock.restore();
+  }
+});
+
+test('Restart --keep-files: a file whose name is not UTF-8 refuses the save, also beside a file with the name it would be read as; a deleted one does not, nor does a deleted file with a replacement character in its name', async () => {
+  const env = await newEnv('restart-save-name');
+  const repo = await newRepo(env, 'restart-save-name-repo', false);
+  const inRepo = (...name: Array<string | number>): Buffer => Buffer.concat([Buffer.from(`${repo}/`), ...name.map((part) => (typeof part === 'string' ? Buffer.from(part) : Buffer.from([part])))]);
+  // Two tracked files the job deletes, one a valid name, one not; and one not in a folder that becomes a file.
+  await writeFile(inRepo('gone�'), 'x\n');
+  await writeFile(inRepo('gone', 0xe8), 'x\n');
+  await mkdir(join(repo, 'folder'));
+  await writeFile(inRepo('folder/', 0xe8), 'x\n');
+  git(repo, 'add', '-A');
+  git(repo, 'commit', '-q', '-m', 'names');
+  const base = git(repo, 'rev-parse', 'HEAD').trim();
+  await rm(inRepo('gone�'));
+  await rm(inRepo('gone', 0xe8));
+  await rm(join(repo, 'folder'), { recursive: true });
+  await writeFile(join(repo, 'folder'), 'a file now\n');
+  await writeFile(inRepo('caf�'), 'valid\n');
+  const dir = join(env.home, 'kept');
+  await mkdir(dir);
+  const logged = mock.method(console, 'error', () => undefined);
+  try {
+    assert.deepEqual((await saveKept(repo, base, dir, 'app/S-5')).paths.sort(), ['caf�', 'folder']);
+    assert.equal(await readFile(join(dir, 'caf�'), 'utf8'), 'valid\n');
+    const refused = (error: unknown): boolean => error instanceof FactoryError && error.code === 'restart_refused' && error.message.includes(': caf� (its name is not valid UTF-8). ');
+    await writeFile(inRepo('caf', 0xe9), 'x\n');
+    await assert.rejects(saveKept(repo, base, dir, 'app/S-5'), refused);
+    await rm(inRepo('caf�'));
+    await assert.rejects(saveKept(repo, base, dir, 'app/S-5'), refused);
+  } finally {
+    logged.mock.restore();
+  }
+});
+
+test('Restart --keep-files: a changed file the save cannot look up (its folder not searchable) refuses the restart, not taken for a deletion: both files named with their reasons once every other file was tried', async () => {
   const env = await newEnv('restart-save-eacces');
   const repo = await newRepo(env, 'restart-save-eacces-repo', false);
   await mkdir(join(repo, 'locked', 'sub'), { recursive: true });
@@ -247,8 +902,10 @@ test('Restart --keep-files: a changed file the save cannot look up (its folder n
   // Readable but not searchable: git still lists both changed files, neither can be looked up.
   await chmod(join(repo, 'locked'), 0o600);
   try {
-    const kept = await saveKept(repo, base, dir, 'app/S-2');
-    assert.deepEqual(kept, { dir, paths: ['keep.txt'], skipped: true });
+    // Codes and descriptions, no path of the host.
+    await assert.rejects(saveKept(repo, base, dir, 'app/S-2'), (error: unknown) => error instanceof FactoryError && error.code === 'restart_refused' && error.message
+      === 'The old worktree\'s files could not all be kept, so nothing was restarted: locked/sub/y.txt (EACCES: permission denied), locked/x.txt (it could not be looked up: EACCES: permission denied). Repair that and restart again, or restart without keeping the files.');
+    assert.deepEqual((await readdir(dir)).filter((name) => name !== 'locked'), ['keep.txt']);
     assert.ok(lines.some((line) => line.includes('the kept file locked/x.txt was not saved: it could not be looked up: EACCES')), lines.join('\n'));
     assert.ok(lines.some((line) => line.includes('the kept file locked/sub/y.txt was not saved:') && line.includes('EACCES')), lines.join('\n'));
     // copyEntry itself: a leaf it cannot look up is skipped, a missing one is gone.
@@ -294,7 +951,7 @@ test('Restart --keep-files: a write that takes part of a chunk is repeated until
   console.error = (line: unknown): void => void lines.push(String(line));
   const full = mock.method(handles, 'write', () => Promise.reject(Object.assign(new Error('ENOSPC: no space left on device, write'), { code: 'ENOSPC' })));
   try {
-    assert.deepEqual(await copyKept({ dir: from, paths: ['big.bin'], skipped: false }, worktree, 'app/W-1'), { copied: [], skipped: true });
+    assert.deepEqual(await copyKept({ dir: from, paths: ['big.bin'] }, worktree, 'app/W-1'), { copied: [], skipped: true });
   } finally {
     full.mock.restore();
     console.error = logError;
@@ -450,7 +1107,7 @@ test('Restart --keep-files: a merged file that cannot be written leaves the base
   await mkdir(dir);
   await writeFile(join(dir, 'README.md'), 'hello\njob\n');
   const tmpRoot = join(env.home, 'tmp');
-  const kept = { dir, paths: ['README.md'], skipped: false };
+  const kept = { dir, paths: ['README.md'] };
   const none = { merged: [], conflicted: [], notCarried: ['README.md'], copied: [], written: [], skipped: true };
   const logged = mock.method(console, 'error', () => undefined);
   const probe = await open(join(dir, 'README.md'));
@@ -484,7 +1141,7 @@ test('Restart --keep-files: a file is merged when the state directory, and so th
   const dir = join(state, 'tmp', 'kept');
   await mkdir(dir, { recursive: true });
   await writeFile(join(dir, 'README.md'), tenLines({ 2: 'job' }));
-  assert.deepEqual(await carryKept({ dir, paths: ['README.md'], skipped: false }, repo, { from, to, tmpRoot: join(state, 'tmp') }, 'app/S-1'), {
+  assert.deepEqual(await carryKept({ dir, paths: ['README.md'] }, repo, { from, to, tmpRoot: join(state, 'tmp') }, 'app/S-1'), {
     merged: ['README.md'], conflicted: [], notCarried: [], copied: [], written: ['README.md'], skipped: false,
   });
   assert.equal(await readFile(readme, 'utf8'), tenLines({ 2: 'job', 9: 'base' }));
@@ -506,7 +1163,7 @@ test('Restart --keep-files: a merged file is never written, nor cleaned up, thro
   await mkdir(join(dir, 'src'), { recursive: true });
   await writeFile(join(dir, 'src', 'a.txt'), tenLines({ 2: 'job' }));
   const tmpRoot = join(env.home, 'tmp');
-  const kept = { dir, paths: ['src/a.txt'], skipped: false };
+  const kept = { dir, paths: ['src/a.txt'] };
   const none = { merged: [], conflicted: [], notCarried: ['src/a.txt'], copied: [], written: [], skipped: true };
   // The folder outside holds files at both names the merge uses.
   const uuid = '00000000-0000-4000-8000-000000000000';
@@ -572,7 +1229,7 @@ test('Restart --keep-files: a filter that hangs on the earlier base\'s versions 
   const logged = mock.method(console, 'error', () => undefined);
   try {
     const startedAt = Date.now();
-    const carried = await carryKept({ dir, paths: [...slow, 'mine.txt'], skipped: false }, repo, { from, to, tmpRoot, gitTimeoutMs: 1000 }, 'app/H-1');
+    const carried = await carryKept({ dir, paths: [...slow, 'mine.txt'] }, repo, { from, to, tmpRoot, gitTimeoutMs: 1000 }, 'app/H-1');
     assert.ok(Date.now() - startedAt < 20_000, 'the filter was waited for');
     assert.deepEqual(carried, { merged: [], conflicted: [], notCarried: slow, copied: ['mine.txt'], written: ['mine.txt'], skipped: true });
     // Any commit: once the time for reads is spent, the last file's first read is refused already.
@@ -625,7 +1282,7 @@ test('Restart --keep-files with a Git before 2.41, which cannot read a version w
   const logged = mock.method(console, 'error', () => undefined);
   process.env.PATH = `${bin}${delimiter}${path}`;
   try {
-    assert.deepEqual(await carryKept({ dir, paths: ['a.txt', 'link', 'mine.txt'], skipped: false }, repo, { from, to, tmpRoot }, 'app/O-1'), {
+    assert.deepEqual(await carryKept({ dir, paths: ['a.txt', 'link', 'mine.txt'] }, repo, { from, to, tmpRoot }, 'app/O-1'), {
       merged: [], conflicted: [], notCarried: ['a.txt'], copied: ['mine.txt'], written: ['mine.txt'], skipped: true,
     });
     assert.deepEqual(logged.mock.calls.map((call) => call.arguments.join(' ')), [

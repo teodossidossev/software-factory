@@ -16,7 +16,7 @@ import { buildsOnPoint, buildsOnTarget, notReadyAtStart } from '../builds-on.js'
 import { startBranch, taskContinues } from '../continues.js';
 import { checkTransition, claudeReviews, type Handover, type Job, type JobState, now, RESTARTABLE_STATES, runningJobs, TERMINAL_STATES } from '../jobs.js';
 import { resolveTarget } from '../mr.js';
-import { type Carried, carryKept, type Kept, logKeptStays } from './kept-files.js';
+import { type Carried, carryKept, type Kept } from './kept-files.js';
 import { removeSandboxPlaceholders } from '../placeholders.js';
 import { checkPlanApproval } from '../plan-approval.js';
 import { factoryPrompt } from '../prompts.js';
@@ -386,16 +386,14 @@ export class StartPart {
   // aside, carried into the worktree before the first turn from earlierBase, the previous job's base commit: copied, or
   // merged when the base changed them since; the prompt names those written (kept in the result) and those the base had changed;
   // the directory goes once they are carried over, and stays when the job could not start (named in the error) or a file was
-  // not saved or carried over (named in the log, src/execution/kept-files.ts). queued (the run queue's own start): a fetch of
+  // not carried over (named in the log, src/execution/kept-files.ts). queued (the run queue's own start): a fetch of
   // the start branch that fails (fetch_failed, before any branch or worktree exists) removes the record claimed, so no
   // job is left and the queue tries again (src/queue.ts).
   // blocked: a failure that stops the launch before its Git lock (Restart's lock left held), handled as Git's.
   async #launch(claimed: Claimed, { kept, earlierBase = null, queued = false, blocked }: { kept?: Kept; earlierBase?: string | null; queued?: boolean; blocked?: FactoryError } = {}): Promise<{ branch: string; state: JobState; check_after_minutes: number; worktree: string; kept?: string[] }> {
     const { workspace, ticket, base, continues, buildsOn, branch, worktree } = claimed;
-    const keptNote = kept !== undefined && (kept.paths.length > 0 || kept.skipped) ? ` The files kept from the previous job are in ${kept.dir}.` : '';
+    const keptNote = kept !== undefined && kept.paths.length > 0 ? ` The files kept from the previous job are in ${kept.dir}.` : '';
     let carried: Carried | undefined;
-    // A start that fails before carryKept (which logs it itself) still names a kept directory that a skip keeps.
-    const keptStays = (): void => (kept?.skipped === true && carried === undefined ? logKeptStays(kept.dir, `${workspace.name}/${ticket}`) : undefined);
     let baseCommit: string;
     try {
       if (blocked !== undefined) {
@@ -416,7 +414,6 @@ export class StartPart {
           await this.#store.transition({ ...job, worktree: null }, 'failed', 'launch', { code: failure.code, message: `${failure.message}${keptNote}` });
         }
       });
-      keptStays();
       throw new FactoryError(failure.code, `${failure.message}${keptNote}`);
     }
     const result = await this.#locks.locked(async () => {
@@ -462,9 +459,6 @@ export class StartPart {
       const images = this.#peers.reviews.imageRefs(job, (await this.#store.jobs.readTaskCopy(workspace.name, ticket)) ?? '');
       await this.#runner.serveRunners().queue(workspace.name, ticket, { kind: 'turn', prompt, ...(images.length > 0 ? { images } : {}) });
       return { branch, state: job.state, check_after_minutes: this.#settings.config.checkAfterStartMin, worktree };
-    }).catch((error: unknown) => {
-      keptStays();
-      throw error;
     });
     if (kept !== undefined && carried?.skipped !== true) {
       await rm(kept.dir, { recursive: true, force: true });

@@ -1274,15 +1274,17 @@ function refusalOf(outcome: Outcome): { code: string; message: string } {
 }
 
 // Every kind of change in the old worktree: staged, unstaged, untracked, ignored, and an
-// initialized submodule with a change of its own.
-async function dirty(world: World, worktree: string): Promise<void> {
-  const sub = join(world.env.home, `sub-${basename(worktree)}`);
-  git(world.env.home, 'init', '-q', '-b', 'main', sub);
-  await writeFile(join(sub, 's.txt'), 's\n');
-  git(sub, 'add', '.');
-  git(sub, 'commit', '-q', '-m', 'sub');
-  git(worktree, '-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', sub, 'sub');
-  await writeFile(join(worktree, 'sub', 's.txt'), 'changed in the submodule\n');
+// initialized submodule with a change of its own (submodule; a Restart --keep-files refuses one).
+async function dirty(world: World, worktree: string, { submodule = true }: { submodule?: boolean } = {}): Promise<void> {
+  if (submodule) {
+    const sub = join(world.env.home, `sub-${basename(worktree)}`);
+    git(world.env.home, 'init', '-q', '-b', 'main', sub);
+    await writeFile(join(sub, 's.txt'), 's\n');
+    git(sub, 'add', '.');
+    git(sub, 'commit', '-q', '-m', 'sub');
+    git(worktree, '-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', sub, 'sub');
+    await writeFile(join(worktree, 'sub', 's.txt'), 'changed in the submodule\n');
+  }
   await writeFile(join(worktree, 'staged.txt'), 'staged\n');
   git(worktree, 'add', 'staged.txt');
   await writeFile(join(worktree, 'README.md'), 'unstaged\n');
@@ -1325,12 +1327,12 @@ async function breakEngineSettings(world: World): Promise<void> {
   await writeFile(join(world.env.state, 'workspace-engines', 'app.json'), 'not json');
 }
 
-test('retirement: a Restart refused at its last check (the overlay broken while Git sets the branch aside: invalid_content) puts the old run back whole with --keep-files: job, snapshot, registration, HEAD, tip, staged, unstaged, untracked, ignored and submodule changes, no archive, no staging', TIMEOUT, async () => {
+test('retirement: a Restart refused at its last check (the overlay broken while Git sets the branch aside: invalid_content) puts the old run back whole with --keep-files: job, snapshot, registration, HEAD, tip, staged, unstaged, untracked and ignored changes, no archive, no staging', TIMEOUT, async () => {
   const w = await world('wf-retire-routing');
   try {
     await workflowWorkspace(w);
     const old = await abortedJob(w, 'V-1');
-    await dirty(w, old.worktree!);
+    await dirty(w, old.worktree!, { submodule: false });
     const before = await oldRun(w, 'V-1', old.worktree!);
     const outcome = await pausedRestart(w, 'V-1', true, 'move', async () => {
       await mkdir(join(w.env.config, 'workflows'), { recursive: true });
@@ -1450,7 +1452,7 @@ test('retirement: a branch move that fails after the worktree was moved aside is
   const w = await world('wf-retire-compensate');
   try {
     const old = await abortedJob(w, 'V-6');
-    await dirty(w, old.worktree!);
+    await dirty(w, old.worktree!, { submodule: false });
     const before = await oldRun(w, 'V-6', old.worktree!);
     const trap = await gitTrap(w, { fail: 'move' });
     let refusal: { code: string; message: string };
@@ -2114,7 +2116,7 @@ test('retirement: a final refusal (engine settings broken) whose engine lock the
   let lock: ReturnType<typeof lockReleaseFails> | undefined;
   try {
     const old = await abortedJob(w, 'V-27');
-    await dirty(w, old.worktree!);
+    await dirty(w, old.worktree!, { submodule: false });
     const before = await oldRun(w, 'V-27', old.worktree!);
     const refusal = refusalOf(await pausedRestart(w, 'V-27', true, 'move', async () => {
       await breakEngineSettings(w);

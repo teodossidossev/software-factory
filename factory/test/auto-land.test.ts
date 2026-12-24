@@ -12,7 +12,7 @@ import { readFileSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, rm, symlink, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
-import { after, test } from 'node:test';
+import { after, mock, test } from 'node:test';
 import { FactoryError } from '../src/errors.js';
 import { type Forge } from '../src/forge.js';
 import { GoalsRecords } from '../src/goals-records.js';
@@ -37,7 +37,7 @@ import { commandProved } from '../src/execution/auto-land-evidence.js';
 import { applyRecoveryFix, checkRecoveryPush, commitMerge, LANDING_FIX_FILE, LandingRecovery, mergeBase, recoveryFix } from '../src/execution/auto-land-recovery.js';
 import type { JobStorePort, LockPort, SettingsPort } from '../src/execution/ports.js';
 import type { Live } from '../src/execution/shared.js';
-import { appendFile, chmod, lstat, readdir, rename } from 'node:fs/promises';
+import { appendFile, chmod, lstat, open, readdir, rename } from 'node:fs/promises';
 import type { Config } from '../src/config.js';
 import { Execution } from '../src/execution.js';
 import { attachCommandResult, type CommandRun, recordCommandRun } from '../src/execution/test-result-hooks.js';
@@ -305,6 +305,18 @@ test('a landing id is the SHA-256 of [workspace, ticket, created_at, iteration, 
   // The exclusive create never writes through the link.
   assert.equal(await claimLanding(state, other, record), false);
   assert.equal((await readLanding(state, expected))!.status, 'finished');
+  // Where no temporary file can be written, a taken name (a record, a link, a link to nothing) is still answered with false.
+  const dangling = 'c'.repeat(64);
+  await symlink(join(state, 'missing.json'), join(state, 'auto-land', `${dangling}.json`));
+  await chmod(join(state, 'auto-land'), 0o500);
+  try {
+    for (const taken of [expected, other, dangling]) {
+      assert.equal(await claimLanding(state, taken, record), false);
+    }
+    await assert.rejects(claimLanding(state, 'd'.repeat(64), record), /EACCES/);
+  } finally {
+    await chmod(join(state, 'auto-land'), 0o700);
+  }
   const linked = await fresh('claim-link');
   await symlink(state, join(linked, 'auto-land'));
   assert.deepEqual((await listLandings(linked)).unreadable, ['auto-land']);
@@ -2463,6 +2475,51 @@ test('production wiring: Start refuses a ticket the landing owns (job_exists), b
     assert.equal((await x.execution.jobs.read(WS, 'SF-3'))!.created_at, T0);
     assert.deepEqual(await readdir(join(x.w.repo, '.software-factory')), ['SF-3.md']);
   } finally {
+    await x.fake.close();
+  }
+});
+
+test('a claim whose write fails halfway leaves no record: nothing is unreadable, not even while it is written, another ticket starts, and the next claim of the landing succeeds', async () => {
+  const x = await wired();
+  try {
+    await putTask(x.w.repo, 'SF-3');
+    const key = { workspace: WS, ticket: 'SF-1', created_at: T0, iteration: 1, sha: SHA };
+    const id = landingId(key);
+    const record: LandingRecord = {
+      key, status: 'pending', ready_at: T0, retries: 0, check_deadline: null, update_deadline: null, update_started_at: null, request_id: null,
+      merge_commit: null, archive_dir: null, mr: null, updater: null, steps: {}, result: null,
+    };
+    const dir = join(x.state, 'auto-land');
+    const probe = await open(join(x.w.repo, 'README.md'));
+    const handles = Object.getPrototypeOf(probe) as { writeFile: (this: unknown, data: string) => Promise<void> };
+    await probe.close();
+    const writeWhole = handles.writeFile;
+    // What a kill at this point would leave: the half-written file, whatever its name.
+    let cut: { listed: Awaited<ReturnType<typeof listLandings>>; names: string[] } | undefined;
+    const failing = mock.method(handles, 'writeFile', async function (this: unknown, data: string) {
+      await writeWhole.call(this, data.slice(0, data.length / 2));
+      cut = { listed: await listLandings(x.state), names: await readdir(dir) };
+      throw Object.assign(new Error('ENOSPC: no space left on device, write'), { code: 'ENOSPC' });
+    });
+    try {
+      await assert.rejects(claimLanding(x.state, id, record), /ENOSPC/);
+    } finally {
+      failing.mock.restore();
+    }
+    assert.deepEqual(cut?.listed, { records: [], unreadable: [] });
+    assert.equal(cut.names.length, 1);
+    assert.deepEqual(await readdir(dir), []);
+    assert.equal(await readLanding(x.state, id), undefined);
+    // The leftover of a killed write blocks nothing either.
+    await writeFile(join(dir, cut.names[0]!), '{ "key": {');
+    assert.deepEqual(await listLandings(x.state), { records: [], unreadable: [] });
+    await x.execution.start(WS, 'SF-3');
+    assert.notEqual(await x.execution.jobs.read(WS, 'SF-3'), undefined);
+    assert.equal(await claimLanding(x.state, id, record), true);
+    assert.deepEqual(await readLanding(x.state, id), record);
+    assert.equal(await claimLanding(x.state, id, record), false);
+  } finally {
+    await x.execution.abort(WS, 'SF-3', false).catch(() => undefined);
     await x.fake.close();
   }
 });

@@ -15,7 +15,7 @@ import { pathToFileURL } from 'node:url';
 import type { Config } from '../src/config.js';
 import { Core } from '../src/execution/core.js';
 import { entryStep } from '../src/execution/workflow-command.js';
-import { applyContinuation } from '../src/execution/workflow-dispatch-adapters.js';
+import { applyContinuation } from '../src/execution/workflow-continuations.js';
 import { WorkflowRecovery } from '../src/execution/workflow-dispatch-recovery.js';
 import { type Job, JobStore } from '../src/jobs.js';
 import { type HeldLock, tryLock } from '../src/pid-lock.js';

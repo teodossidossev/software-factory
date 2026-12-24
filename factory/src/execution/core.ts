@@ -30,7 +30,7 @@ import { continuationScope, type EngineSelector, jobEngine } from './workflow-di
 import { pinClassic } from './workflow-dispatch-recovery.js';
 import { pinningExplicitly } from './workflow-pin.js';
 import { refusePendingDecision } from './workflow-decisions.js';
-import { applyContinuation, settleContinuation, unreconciled } from './workflow-dispatch-adapters.js';
+import { applyContinuation, settleContinuation, unreconciled } from './workflow-continuations.js';
 import { WorkflowSteps } from './workflow-dispatch-steps.js';
 import { keepsSession } from './workflow-landing-recovery.js';
 import { effectId } from '../workflow-continuation-journal.js';

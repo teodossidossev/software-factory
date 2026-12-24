@@ -645,7 +645,7 @@ export class FakeActions {
     return { state: job.state, queued: job.state !== 'needs_human' };
   }
 
-  // As the Execution's mergeRequestView (src/execution/mr-steps.ts) for a job without a Git host
+  // As the Execution's mergeRequestView (src/execution/mr-screen.ts) for a job without a Git host
   // and without a prepared commit's message to compare.
   async #mrView(workspace: string, ticket: string) {
     const job = await this.#job(workspace, ticket);

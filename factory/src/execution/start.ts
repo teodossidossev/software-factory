@@ -48,7 +48,7 @@ import { arbitrationOutstanding, recoverArbitrationNotices } from './workflow-ar
 import { checkLandingFence } from './auto-land.js';
 import type { LandingRecovery } from './auto-land-recovery.js';
 import { restartedFrom } from './workflow-design-proof.js';
-import { unreconciled } from './workflow-dispatch-adapters.js';
+import { unreconciled } from './workflow-continuations.js';
 import type { BuildsOnStart, Plan } from './start-plan.js';
 
 // A job record claimed by start or restart, before its worktree exists.

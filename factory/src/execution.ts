@@ -9,11 +9,12 @@
 // - execution/start.ts: start, the worktree and the Task file's copy, restart, recover (the rule
 //   for a restart of sf serve).
 // - execution/turns.ts: the Implementer session, the end of a turn and the published iteration,
-//   say, requestFix and the Fix section.
+//   requestFix and the Fix section; execution/user-turns.ts the turns the user asks for (say, the
+//   quick fix, the last review's comments).
 // - execution/reviews.ts: the Claude review, the Codex gate, the ledger (settle), retryReview,
 //   acceptGate, the simplification pass.
 // - execution/mr-steps.ts: MR preparation at Clean (markClean), retryMr, approve (the push), the
-//   merge request on the Git host, the Merge request screen.
+//   merge request on the Git host; execution/mr-screen.ts the Merge request screen.
 // - execution/handover-steps.ts: the hand-over to the user's checkout and its checks, the
 //   sandbox's config lock.
 // - execution/control.ts: pause and Resume, the usage-limit park, abort, reset,

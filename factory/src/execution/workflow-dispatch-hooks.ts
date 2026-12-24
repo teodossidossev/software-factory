@@ -48,7 +48,7 @@ import { attemptSessions, unsettled } from './workflow-sessions.js';
 // The result steps a gate completes in passing: their classic step ran before their attempt began.
 const PASSING: readonly string[] = ['simplify', 'last_review'];
 
-// What WorkflowSteps' bind records for an attempt: the unified result its classic step published for
+// What bindStep (src/execution/workflow-gate-reads.ts) records for an attempt: the unified result its classic step published for
 // the job's iteration, found as the newest sidecar of the step at its canonical path whose result
 // names the step and the iteration, with its lowercase SHA-256 and a reuse's source (a check's
 // attachment). null when there is nothing to bind (a step that publishes none: Clean, the evidence

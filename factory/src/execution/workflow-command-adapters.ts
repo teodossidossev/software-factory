@@ -330,7 +330,7 @@ export async function checkCommandEvidence(jobs: JobStore, job: Job, checks: rea
   return missing.length > 0 || first === undefined ? { status: 'needs_human', reason: 'no_readable_evidence', missing } : { status: 'pass', ...first };
 }
 
-// The stop of the quality floor before the commit (the evidence step, src/execution/workflow-dispatch-steps.ts).
+// The stop of the quality floor before the commit (the evidence step, src/execution/workflow-gate-reads.ts).
 export const FLOOR_UNMET = 'workflow_floor_unmet';
 
 // The pin a run on the merge is current for: the target commit a preparation selected and the job's base.

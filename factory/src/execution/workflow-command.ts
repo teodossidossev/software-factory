@@ -32,9 +32,8 @@ import { comparisonAccept, OPTED_RETRY_REFUSAL, optedRetryAt, STANDALONE_RETRY_R
 import { checkAcceptable } from './test-step.js';
 import { refuseOverBudget } from './workflow-budget.js';
 import { type CommandRoute, type EngineSelector, runEngine } from './workflow-dispatch.js';
-import {
-  attemptProved, authorizedAccept, commandFacts, comparisonRetryFrom, continuationAction, floorRetry, floorRetryAsked, isDeliveryStep, openContinuation, originalStop, ownedRequest, stepHandler, stockEdge, verifiedUnavailable,
-} from './workflow-dispatch-adapters.js';
+import { authorizedAccept, commandFacts, comparisonRetryFrom, continuationAction, floorRetry, floorRetryAsked, isDeliveryStep, originalStop, stepHandler, stockEdge, verifiedUnavailable } from './workflow-dispatch-adapters.js';
+import { attemptProved, openContinuation, ownedRequest } from './workflow-continuations.js';
 import { contextOf, RECOVERY_INVALID, RECOVERY_INVALID_MESSAGE, type Recovery, stopInvalidRecovery, validateRecovery, type WorkflowPorts } from './workflow-dispatch-recovery.js';
 import { settleNative, type SettlementContinuations } from './workflow-dispute-settlement.js';
 import { settleActive } from './workflow-sessions.js';

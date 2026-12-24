@@ -20,7 +20,7 @@ import { acceptNote } from '../src/accepted-findings.js';
 import { arbitrationOutstanding, finishNotices, type NoticeSender, recoverArbitrationNotices, type ArbiterResolve, type ArbiterSession, WorkflowArbiter } from '../src/execution/workflow-arbiter.js';
 import type { SessionOutcome } from '../src/execution/workflow-agent-launch.js';
 import { freezeDecisionBatches } from '../src/execution/workflow-confirmation.js';
-import { continueWith } from '../src/execution/workflow-decision-continue.js';
+import { consumeAnswer, continueWith } from '../src/execution/workflow-decision-continue.js';
 import { classicRouteEnded, DECISION_REQUESTED, resolveDecision, stagedHooks } from '../src/execution/workflow-decisions.js';
 import { WorkflowDispatch, type WorkflowSide } from '../src/execution/workflow-dispatch.js';
 import { checkpointStore, WorkflowRecovery, type WorkflowPorts } from '../src/execution/workflow-dispatch-recovery.js';
@@ -307,11 +307,18 @@ async function asRunner<T>(dir: string, work: () => Promise<T>): Promise<T> {
   }
 }
 
-// A workflow job of the workspace at decision_requested: its snapshot of template(mode, fixVendor),
-// the Implementer's verified result bound to the implement step's attempt, the ledger given, and a
-// staged contest of R1 and R2 (review_disputed) offering Settle and Rerun.
+// The workflow's edges for commands at the Implementer's stop, each to the Fix: the route of the command's answer.
+const edges = (commands: readonly string[]): Record<string, unknown> => ({
+  facts: commands.map((command) => `command_${command}`),
+  transitions: commands.map((command) => ({ id: command, from: { node: 'implement', status: 'needs_human' }, to: 'fix', when: { fact: `command_${command}`, equals: true }, cap: 2 })),
+});
+
+// A workflow job of the workspace at decision_requested: its snapshot of template(mode, fixVendor)
+// with the edges of the commands routed (a settlement's, a new review's and Simplify's by default),
+// the Implementer's verified result bound to the implement step's attempt, completed at its stop, the
+// ledger given, and a staged contest of R1 and R2 (review_disputed) offering Settle and Rerun.
 async function world(workspace = FACTORY, options: {
-  mode?: string; fixVendor?: string; limits?: Record<string, number | null>; ledger?: LedgerEntry[];
+  mode?: string; fixVendor?: string; limits?: Record<string, number | null>; ledger?: LedgerEntry[]; routed?: string[];
   // Another request to stage, made from the snapshot's digest, the attempt and its evidence.
   request?: (digest: string, attempt: string, evidence: WorkflowDecisionRequestV1['evidence']) => WorkflowDecisionRequestV1;
   // A frozen budget fuse: the snapshot opted in with it (src/workflow-budget.ts).
@@ -333,7 +340,7 @@ async function world(workspace = FACTORY, options: {
   } as unknown as Job;
   await core.jobs.write(created);
   const dir = core.jobs.dir(workspace, 'T-1');
-  const built = buildWorkflow('arb', JSON.stringify(template(options.mode, options.fixVendor, options.limits))).workflow;
+  const built = buildWorkflow('arb', JSON.stringify({ ...template(options.mode, options.fixVendor, options.limits), ...edges(options.routed ?? ['settle', 'review', 'simplify']) })).workflow;
   const payload: WorkflowSnapshotV1 = {
     schema_version: 1, template_id: 'arb', workflow: options.fuse === undefined ? built : { ...built, limits: { ...built.limits, calibrated_budget: true } }, required_check_ids: [], floor_gaps: [], command_fingerprints: {},
     ...(options.fuse === undefined ? {} : { budget_fuse: options.fuse }),
@@ -350,6 +357,7 @@ async function world(workspace = FACTORY, options: {
     const written = await recordImplementerResult(dir, questionResult(id, 1, STARTED, null));
     const ref = { attempt: id, path: written.path, step: 'implementer' as const, iteration: 1, sha256: written.sha256 };
     await store.bindResult(begun, { adapterAttempt: id, resultRef: ref });
+    await store.completeAttempt({ stepId: 'implement', attempt: begun, status: 'needs_human', findings: [] }, {});
     const evidence = [{ path: ref.path, sha256: ref.sha256 }];
     const made = options.request?.(digest, begun, evidence)
       ?? requestOf(workspace, 'reviewer_dispute', 'disputes', { kind: 'dispute', code: 'review_disputed', ledger_ids: ['R1', 'R2'] }, ['settle_findings', 'rerun_review'], ['R1', 'R2'], digest, begun, evidence);
@@ -363,10 +371,18 @@ async function world(workspace = FACTORY, options: {
 const MUST_FIX: ArbiterReply = { decision: 'resolve', action: 'settle_findings', payload: [{ id: 'R1', choice: 'must_fix' }, { id: 'R2', choice: 'must_fix' }], reason: 'Both are real defects.', assessments: [] };
 const answered = (reply: ArbiterReply, usage: SessionOutcome['usage'] = { codex_tokens: 1200 }): SessionOutcome => ({ ok: true, reply, usage, model: 'gpt-x', startedAt: STARTED, endedAt: STARTED });
 const failed = (code: Extract<SessionOutcome, { ok: false }>['code'], usage: SessionOutcome['usage'] = null): SessionOutcome => ({ ok: false, code, message: code, usage, model: null, startedAt: STARTED, endedAt: STARTED });
-const continuations = { goOn: async () => undefined, publish: async (job: Job) => job };
+// The user's continuations: an edge's decision published on the job under its ID, as the runner's side marks it; never the classic going on.
+const continuationsOf = (current: World) => ({
+  goOn: async (): Promise<never> => assert.fail('the run is not pinned to classic'),
+  publish: async (job: Job, _workflow: unknown, id: string): Promise<Job> => {
+    const next: Job = { ...job, workflow_decision: id };
+    await current.core.jobs.write(next);
+    return next;
+  },
+});
 
 // The resolution as the dispatch makes it (under the operation lock), with the user's continuations.
-const resolveWith = (current: World): ArbiterResolve => (answer, grant) => current.ports.locks.locked(() => resolveDecision(current.ports, continuations, current.job, answer, grant));
+const resolveWith = (current: World): ArbiterResolve => (answer, grant) => current.ports.locks.locked(() => resolveDecision(current.ports, continuationsOf(current), current.job, answer, grant));
 
 // A fixture session: the outcomes in turn (each call takes the next), the calls counted.
 function sessions(...outcomes: Array<SessionOutcome | ((input: Parameters<ArbiterSession>[1]) => Promise<SessionOutcome>)>): ArbiterSession & { calls: Array<Parameters<ArbiterSession>[1]> } {
@@ -403,6 +419,8 @@ test('in software-factory the arbiter resolves as the arbiter: a version 2 recor
   const entry = checkpoint.decision_requests![current.request.id]!;
   const resolution = entry.resolutions[0]!;
   assert.deepEqual([resolution.actor, 'schema_version' in resolution ? resolution.schema_version : 1, entry.consumed, entry.continued], ['arbiter', 2, resolution.id, true]);
+  // Carried out by the workflow's settle edge, the run not pinned to classic.
+  assert.deepEqual([checkpoint.position.stepId, checkpoint.superseded, (await current.core.jobs.read(FACTORY, 'T-1'))!.workflow_superseded], ['fix', undefined, undefined]);
   const attempt = checkpoint.arbitrations![current.request.id]!.attempts[0]!;
   assert.deepEqual([attempt.n, attempt.outcome, attempt.resolution, attempt.usage, attempt.receipt.vendor, attempt.receipt.head], [1, 'resolved', resolution.id, { codex_tokens: 1200 }, 'codex', null]);
   assert.deepEqual(checkpoint.usage.codex_tokens, { total: 1200, complete: true });
@@ -422,7 +440,7 @@ test('in software-factory the arbiter resolves as the arbiter: a version 2 recor
 const arbitrationEvents = async (current: World): Promise<string[]> => (await readFile(current.core.jobs.eventsPath(FACTORY, 'T-1'), 'utf8').catch(() => '')).split('\n').filter((line) => line.includes('"type":"workflow_arbitration"'));
 const fixtureClassic = { apply: async () => ({}), resume: async () => undefined, recover: async () => undefined, stop: async () => undefined, idle: true };
 // The workflow's side of a dispatch for the fixtures: resolveDecision with the user's continuations, the rest given.
-const sideOf = (current: World, rest: Partial<WorkflowSide> = {}): WorkflowSide => ({ resolveDecision: (job: Job, answer: Parameters<WorkflowSide['resolveDecision']>[1], grant?: Parameters<WorkflowSide['resolveDecision']>[2]) => current.ports.locks.locked(() => resolveDecision(current.ports, continuations, job, answer, grant)), ...rest }) as unknown as WorkflowSide;
+const sideOf = (current: World, rest: Partial<WorkflowSide> = {}): WorkflowSide => ({ resolveDecision: (job: Job, answer: Parameters<WorkflowSide['resolveDecision']>[1], grant?: Parameters<WorkflowSide['resolveDecision']>[2]) => current.ports.locks.locked(() => resolveDecision(current.ports, continuationsOf(current), job, answer, grant)), ...rest }) as unknown as WorkflowSide;
 
 // Two compatible disputes at one stop in software-factory (R1 and R2; R3): the arbiter's real
 // settlement of the first in request-ID order, held for the other by its kick, settled; the dispatch
@@ -455,6 +473,7 @@ test('in software-factory the arbiter\'s settlement held for a sibling is carrie
   const checkpoint = await loaded(current);
   const entry = checkpoint.decision_requests![first.id]!;
   assert.deepEqual([entry.consumed, entry.continued, checkpoint.arbitration_notices![resolution]!.event, checkpoint.arbitration_notices![resolution]!.channels], [resolution, true, 'appended', { desktop: 'sent', ntfy: 'off' }]);
+  assert.deepEqual([checkpoint.position.stepId, checkpoint.superseded, (await current.core.jobs.read(FACTORY, 'T-1'))!.workflow_superseded], ['fix', undefined, undefined]);
   assert.deepEqual([(await arbitrationEvents(current)).length, sent.length], [1, 1]);
   assert.equal(JSON.parse((await arbitrationEvents(current))[0]!).resolution_id, resolution);
   await asRunner(current.dir, () => arbiter.finishNotices(current.job));
@@ -474,13 +493,7 @@ test('a notice pass that fails after the user\'s answer is logged and keeps the 
   };
   const { current, arbiter, dispatch, jobOf, second, resolution, answer } = await heldArbiterAnswer(flaky);
   const refusal = new FactoryError('invalid_state', 'Refused before any carry-out.');
-  // The refused answer comes to the job on the workflow (the fixture template's going on pinned it to classic once carried out).
-  const onWorkflow = async (): Promise<Job> => {
-    const job = { ...(await jobOf())! };
-    delete job.workflow_superseded;
-    return job;
-  };
-  const refusing = new WorkflowDispatch(fixtureClassic, sideOf(current, { resolveDecision: async () => Promise.reject(refusal) }), () => 'workflow', onWorkflow, undefined, undefined, arbiter);
+  const refusing = new WorkflowDispatch(fixtureClassic, sideOf(current, { resolveDecision: async () => Promise.reject(refusal) }), () => 'workflow', jobOf, undefined, undefined, arbiter);
   const errors: unknown[] = [];
   const logged = console.error;
   console.error = (...args: unknown[]) => void errors.push(args[0]);
@@ -524,7 +537,7 @@ async function heldBeside(current: World): Promise<{ held: WorkflowDecisionReque
     return request;
   });
   const [held, sibling] = [current.request, second].sort((a, b) => (a.id < b.id ? -1 : 1));
-  await asRunner(current.dir, () => current.ports.locks.locked(() => resolveDecision(current.ports, continuations, current.job, { request: held!.id, head: null, action: 'rerun_review', payload: null, reason: 'Mine.', actor: 'user' })));
+  await asRunner(current.dir, () => current.ports.locks.locked(() => resolveDecision(current.ports, continuationsOf(current), current.job, { request: held!.id, head: null, action: 'rerun_review', payload: null, reason: 'Mine.', actor: 'user' })));
   const entry = (await loaded(current)).decision_requests![held!.id]!;
   assert.deepEqual([entry.head === null, entry.consumed], [false, null]);
   return { held: held!, head: entry.head!, sibling: sibling! };
@@ -566,12 +579,12 @@ test('outside software-factory, and in propose mode, the arbiter only proposes; 
 test('a forged arbiter answer without the runner\'s grant is refused before anything is written; the user\'s answer during the session wins and the reply is stale', async () => {
   const current = await world();
   const before = await readFile(join(current.dir, 'workflow.checkpoint.json'));
-  await assert.rejects(asRunner(current.dir, () => current.ports.locks.locked(() => resolveDecision(current.ports, continuations, current.job, { request: current.request.id, head: null, action: 'rerun_review', payload: null, reason: 'x', actor: 'arbiter' }))),
+  await assert.rejects(asRunner(current.dir, () => current.ports.locks.locked(() => resolveDecision(current.ports, continuationsOf(current), current.job, { request: current.request.id, head: null, action: 'rerun_review', payload: null, reason: 'x', actor: 'arbiter' }))),
     (error: unknown) => error instanceof FactoryError && error.code === 'decision_authority_required');
   assert.deepEqual(await readFile(join(current.dir, 'workflow.checkpoint.json')), before);
   // The user answers while the arbiter's session runs (the lock is released meanwhile).
   const racing = sessions(async () => {
-    await current.ports.locks.locked(() => resolveDecision(current.ports, continuations, current.job, { request: current.request.id, head: null, action: 'rerun_review', payload: null, reason: 'Mine.', actor: 'user' }));
+    await current.ports.locks.locked(() => resolveDecision(current.ports, continuationsOf(current), current.job, { request: current.request.id, head: null, action: 'rerun_review', payload: null, reason: 'Mine.', actor: 'user' }));
     return answered(MUST_FIX);
   });
   const arbiter = new WorkflowArbiter(current.ports, { session: racing, send: sender, bwrapPath: '/usr/bin/bwrap', checkouts: noCheckouts });
@@ -617,7 +630,7 @@ test('the arbiter never supersedes an answer the user gave and the job holds for
   const workflow = workflowOf();
   const [first] = arbitrationQueue(await loaded(current), workflow, FACTORY);
   // The user answers the request first in turn: held for its unanswered sibling.
-  await asRunner(current.dir, () => current.ports.locks.locked(() => resolveDecision(current.ports, continuations, current.job, { request: first!.request.id, head: null, action: 'rerun_review', payload: null, reason: 'Mine.', actor: 'user' })));
+  await asRunner(current.dir, () => current.ports.locks.locked(() => resolveDecision(current.ports, continuationsOf(current), current.job, { request: first!.request.id, head: null, action: 'rerun_review', payload: null, reason: 'Mine.', actor: 'user' })));
   const answeredEntry = (await loaded(current)).decision_requests![first!.request.id]!;
   assert.deepEqual([answeredEntry.head !== null, answeredEntry.consumed], [true, null]);
   assert.deepEqual(arbitrationQueue(await loaded(current), workflow, FACTORY).map((entry) => entry.request.id), []);
@@ -843,7 +856,7 @@ async function cleanRound(current: World): Promise<void> {
 const skipRequest = (digest: string, attempt: string, evidence: WorkflowDecisionRequestV1['evidence']): WorkflowDecisionRequestV1 =>
   requestOf(FACTORY, 'simplify_offered', 'simplify', { kind: 'simplify', attempt: 'a1', suggestions: 0, suggestions_sha256: canonicalSha256([]), waived_ids: [] }, ['skip', 'simplify'], [], digest, attempt, evidence);
 
-test('an arbiter\'s classic-route answer the workflow routes by no edge is held before its resolution is recorded, never pinned: the request still pending at its decision stop, the user free to choose any offered action; the arbiter never launches again', async () => {
+test('an arbiter\'s native answer the workflow routes by no edge is held before its resolution is recorded, never pinned: the request still pending at its decision stop, the arbiter never launched again; the user\'s same answer is refused with nothing changed, another offered one goes through by its edge', async () => {
   const current = await world(FACTORY, { request: skipRequest });
   await cleanRound(current);
   const session = sessions(answered({ decision: 'resolve', action: 'skip', payload: null, reason: 'Only nits; skip.', assessments: [] }));
@@ -861,7 +874,7 @@ test('an arbiter\'s classic-route answer the workflow routes by no edge is held 
     await dispatch.recover();
     await arbiter.settled();
   });
-  // The test template declares no command edge: the native handler never ran, nothing was pinned.
+  // The fixture workflow declares no Accept edge (a Skip's): the native handler never ran, nothing was pinned.
   assert.deepEqual([applied, pinned], [[], []]);
   const job = (await current.core.jobs.read(FACTORY, 'T-1'))!;
   assert.deepEqual([job.state, job.error?.code, job.workflow_superseded], ['needs_human', DECISION_REQUESTED, undefined]);
@@ -879,9 +892,17 @@ test('an arbiter\'s classic-route answer the workflow routes by no edge is held 
   });
   assert.deepEqual([applied.length, pinned.length, session.calls.length], [0, 0, 1]);
   assert.equal(await asRunner(current.dir, () => new WorkflowArbiter(current.ports, { session: sessions(), send: sender, bwrapPath: '/usr/bin/bwrap', checkouts: noCheckouts }).arbitrate(current.job, resolveWith(current))), 'held');
-  // The user still chooses any offered action: Simplify, which the arbiter may never answer, is recorded as theirs.
-  await asRunner(current.dir, () => current.ports.locks.locked(() => resolveDecision(current.ports, continuations, current.job, { request: current.request.id, head: null, action: 'simplify', payload: null, reason: 'Mine.', actor: 'user' })));
-  assert.deepEqual((await loaded(current)).decision_requests![current.request.id]!.resolutions.map((each) => [each.actor, each.action]), [['user', 'simplify']]);
+  // The user's Skip has no route either: refused, no file of the job changed.
+  const answer = (action: string) => asRunner(current.dir, () => dispatch.apply({ kind: 'resolve_decision', request: current.request.id, head: null, action, payload: null, reason: 'Mine.', actor: 'user' }));
+  const files = () => Promise.all(['workflow.checkpoint.json', 'ledger.json', 'job.json', 'events.jsonl'].map((name) => readFile(join(current.dir, name), 'utf8')));
+  const before = await files();
+  await assert.rejects(answer('skip'), (error: unknown) => error instanceof FactoryError && error.code === 'invalid_state' && error.message.startsWith('The workflow engine has no route for Skip here. Nothing was changed.'));
+  assert.deepEqual(await files(), before);
+  // Simplify, which the arbiter may never answer, is recorded as theirs and takes its edge, no native command run and no pin.
+  await answer('simplify');
+  const simplified = await loaded(current);
+  assert.deepEqual(simplified.decision_requests![current.request.id]!.resolutions.map((each) => [each.actor, each.action]), [['user', 'simplify']]);
+  assert.deepEqual([simplified.position.stepId, simplified.superseded, applied, pinned], ['fix', undefined, [], []]);
 });
 
 test('sf serve\'s start gives a runner to the arbiter\'s answer consumed and not carried out, at the hold or its own stop; the runner repeats it without a launch; a user\'s such answer is not the arbiter\'s', async () => {
@@ -900,7 +921,7 @@ test('sf serve\'s start gives a runner to the arbiter\'s answer consumed and not
       Object.assign(next.arbitrations![current.request.id]!.attempts[0]!, { outcome: 'resolved', resolution: recorded.id });
       next.arbitration_notices = { [recorded.id]: arbitrationNotice(current.request, recorded, MUST_FIX.reason, 1) };
     });
-    await store.consumeDecisionResolution(current.request.id, resolution.id);
+    await consumeAnswer(current.job, store, (await store.load())!, (await store.snapshot())!.payload.workflow, current.request, 'settle_findings', resolution.id, true);
   });
   assert.equal(pendingRequests((await loaded(current)).decision_requests).length, 0);
   assert.equal(await arbitrationOutstanding(current.ports, current.job), true);
@@ -1110,7 +1131,7 @@ test('an arbiter\'s Accept whose runner was cut after its stop was restored, bef
     const original_stop = { code: current.request.stop_code, message: current.request.stop_message ?? 'The Fix round limit.' };
     await store.consumeDecisionResolution(current.request.id, resolution.id, undefined, { action: 'accept', original_stop, continued_at: null, intent: { iteration: 1, effects: [] }, route: 'classic' });
     const job = (await core.jobs.read(FACTORY, 'T-1'))!;
-    const resolved = await current.ports.locks.locked(() => continueWith(current.ports, continuations, job, store, current.request, resolution, { request_id: current.request.id, resolution_id: resolution.id, state: job.state }));
+    const resolved = await current.ports.locks.locked(() => continueWith(current.ports, continuationsOf(current), job, store, current.request, resolution, { request_id: current.request.id, resolution_id: resolution.id, state: job.state }));
     assert.equal(resolved.classic?.kind, 'accept');
   });
   const cut = await loaded(current);
@@ -1243,7 +1264,8 @@ test('an Accept\'s written risks are the arbiter\'s as soon as its resolution is
 test('an arbiter\'s Accept held for a sibling, carried out by the user\'s answer, whose native Accept fails after writing a risk: the dispatch propagates the failure and attributes only that risk; the event and the notification wait', async () => {
   const capOf = (digest: string, attempt: string, evidence: WorkflowDecisionRequestV1['evidence']): WorkflowDecisionRequestV1 =>
     requestOf(FACTORY, 'cap_reached', 'caps', { kind: 'cap', code: 'iteration_limit', limit: 3, used: 3, waived_ids: ['R1', 'R2'] }, ['stop', 'accept'], [], digest, attempt, evidence);
-  const current = await world(FACTORY, { request: capOf, ledger: [ledgerEntry('R1', 'open', 'nit'), ledgerEntry('R2', 'open', 'nit'), ledgerEntry('R3', 'contested')] });
+  // The Accept, which leads, has its edge; the settlement beside it is applied in place and needs none.
+  const current = await world(FACTORY, { request: capOf, routed: ['accept'], ledger: [ledgerEntry('R1', 'open', 'nit'), ledgerEntry('R2', 'open', 'nit'), ledgerEntry('R3', 'contested')] });
   const cap = current.request;
   const dispute = requestOf(FACTORY, 'reviewer_dispute', 'disputes', { kind: 'dispute', code: 'review_disputed', ledger_ids: ['R3'] }, ['settle_findings', 'rerun_review'], ['R3'], cap.snapshot_digest, cap.origin.attempt, cap.evidence);
   const candidate: ArbiterReply = { decision: 'resolve', action: 'accept', payload: null, reason: 'Two nits.', assessments: [narrowing('R1', { narrowing: false, reason: 'A nit.' }), narrowing('R2', { narrowing: false, reason: 'Another nit.' })] };

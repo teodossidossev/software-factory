@@ -22,10 +22,11 @@ import type { WorkflowCheckpointV1 } from '../workflow-checkpoint-schema.js';
 import type { SettleItem } from '../workflow-decision-policy.js';
 import { batchStale, type DecisionBatchMember, pendingRequests, settleItems, type WorkflowDecisionRequestV1 } from '../workflow-decision-records.js';
 import { evaluateCommand, type WorkflowDecision, type WorkflowPosition } from '../workflow-evaluator.js';
+import type { VerifiedSnapshot } from '../workflow-snapshot.js';
 import type { EffectiveWorkflow } from '../workflow.js';
 import { workflowRetryRequest } from './e2e-baseline.js';
 import { checkAnswer, checkContinuation } from './workflow-confirmation.js';
-import { goingOn } from './workflow-decision-continue.js';
+import { checkAnswerRoute, goingOn } from './workflow-decision-continue.js';
 import { CLASSIC_ROUTES, decisionMessage, recheck } from './workflow-decisions.js';
 import { verifiedUnavailable } from './workflow-dispatch-adapters.js';
 import { attemptProved } from './workflow-continuations.js';
@@ -78,7 +79,7 @@ const itemsOf = (payload: unknown): SettleItem[] => (Array.isArray(payload) ? pa
 
 // The workflow decision a member's continuation takes at position (evaluateCommand), if any, under
 // budget: the caps of the job's frozen fuse (budgetOf), when there are.
-function decisionAt(workflow: EffectiveWorkflow, checkpoint: WorkflowCheckpointV1, position: WorkflowPosition, handler: string, budget: EffectiveCaps | undefined): WorkflowDecision | undefined {
+export function decisionAt(workflow: EffectiveWorkflow, checkpoint: WorkflowCheckpointV1, position: WorkflowPosition, handler: string, budget: EffectiveCaps | undefined): WorkflowDecision | undefined {
   const going = goingOn(handler);
   const evaluated = going === undefined ? undefined : evaluateCommand(workflow, position, going, contextOf(checkpoint, Date.now(), budget));
   return evaluated?.kind === 'decision' ? evaluated.decision : undefined;
@@ -100,17 +101,19 @@ async function workflowRetryProof(ports: WorkflowPorts, job: Job, checkpoint: Wo
   await verifiedUnavailable(ports.store.jobs, job, checkpoint, workflow, request.stop_code);
 }
 
-// The last continuation off the workflow admitted now (admit, on the ledger it goes on with):
-// undefined; else the native refusal, or decision_batch_stale when no admission is proved (no admit).
+// The last continuation admitted now, its route on the frozen workflow (checkAnswerRoute) and its native
+// checks (admit, on the ledger it goes on with): undefined; else the refusal, or decision_batch_stale
+// when no admission is proved (no admit).
 // A triage selection's continuation is its Fix from the stop at fixStep (none: unproved). A Retry
 // the workflow's own route carries checked by that route's proof first (workflowRetryProof).
-async function admission(ports: WorkflowPorts, job: Job, checkpoint: WorkflowCheckpointV1, workflow: EffectiveWorkflow, request: WorkflowDecisionRequestV1, handler: string, ledger: LedgerEntry[], admit: Admit | undefined, fixStep?: string): Promise<FactoryError | undefined> {
+async function admission(ports: WorkflowPorts, job: Job, checkpoint: WorkflowCheckpointV1, payload: VerifiedSnapshot['payload'], request: WorkflowDecisionRequestV1, handler: string, ledger: LedgerEntry[], admit: Admit | undefined, fixStep?: string): Promise<FactoryError | undefined> {
   const route = Object.hasOwn(CLASSIC_ROUTES, handler) ? CLASSIC_ROUTES[handler] : undefined;
   try {
     if (handler === 'select_comments' && fixStep === undefined) {
       throw batchStale();
     }
-    await (handler === 'retry' ? workflowRetryProof(ports, job, checkpoint, workflow, request) : undefined);
+    await checkAnswerRoute(ports, job, payload, checkpoint, request, handler);
+    await (handler === 'retry' ? workflowRetryProof(ports, job, checkpoint, payload.workflow, request) : undefined);
     await (admit ?? (() => Promise.reject(batchStale())))({ ...job, error: { code: request.stop_code, message: request.stop_message ?? decisionMessage(job) } }, handler === 'select_comments' ? { kind: 'triage_fix', step: fixStep! } : route === undefined ? { kind: 'go_on', ledger } : { kind: route.kind });
     return undefined;
   } catch (error) {
@@ -168,7 +171,9 @@ export async function preflight(ports: WorkflowPorts, job: Job, recovery: Recove
       }
       // The last one's continuation off the workflow (a native command, the classic going on on the projected ledger, a selection's Fix) admitted now by its own checks.
       const off = (decision === undefined && offer.handler !== 'stop' && !triage) || offer.handler === 'select_comments';
-      const refusal = last && off ? await admission(ports, job, checkpoint, workflow, entry.request, offer.handler, ledger, admit, triageFixStep(settlement)) : undefined;
+      // Its route is asked at the position and the counters that the members before it leave.
+      const at = { ...checkpoint, position: { stepId: position.stepId, attempt: position.attempt }, counters: { ...checkpoint.counters, iterations: position.iterations, edgeUses: position.edgeUses } };
+      const refusal = last && off ? await admission(ports, job, at, snapshot.payload, entry.request, offer.handler, ledger, admit, triageFixStep(settlement)) : undefined;
       if (refusal !== undefined) {
         return refusal;
       }
@@ -190,12 +195,13 @@ export async function preflight(ports: WorkflowPorts, job: Job, recovery: Recove
 // selection's Fix at the step its settlement (triage) routes to. undefined when admitted; else the
 // refusal (decision_batch_stale with no admit).
 export async function admitReplayed(ports: WorkflowPorts, job: Job, checkpoint: WorkflowCheckpointV1, workflow: EffectiveWorkflow, request: WorkflowDecisionRequestV1, handler: string, unapplied: unknown, admit: Admit | undefined, triage?: TriageSettlement): Promise<FactoryError | undefined> {
-  const budget = await budgetIn(await checkpointStore(ports, job)); // the frozen fuse's caps, read from the verified snapshot
+  const store = await checkpointStore(ports, job);
+  const budget = await budgetIn(store); // the frozen fuse's caps, read from the verified snapshot
   if (handler === 'stop' || handler === 'dismiss_comments' || (handler !== 'select_comments' && decisionAt(workflow, checkpoint, positionOf(checkpoint), handler, budget) !== undefined)) {
     return undefined;
   }
   const ledger = await ports.store.jobs.readLedger(job.workspace, job.ticket).catch(() => []);
   const items = itemsOf(unapplied);
   const outcome = items.length > 0 ? settleItems(ledger, items, 'preflight', now()) : undefined;
-  return admission(ports, job, checkpoint, workflow, request, handler, outcome === undefined || typeof outcome === 'string' ? ledger : outcome.ledger, admit, triageFixStep(triage));
+  return admission(ports, job, checkpoint, (await store.snapshot())!.payload, request, handler, outcome === undefined || typeof outcome === 'string' ? ledger : outcome.ledger, admit, triageFixStep(triage));
 }

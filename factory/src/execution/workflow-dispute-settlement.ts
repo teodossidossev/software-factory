@@ -3,9 +3,10 @@
 // workflow. At a review_disputed or an escalated stop, and for the stop card's batch at a limit
 // (LIMIT_STOPS), the settlement goes on with the job, as below. One entry settled at any other stop, a
 // limit included, starts nothing: its choice is recorded alone (settleNative). Classic runs, pinned
-// runs, a snapshot without the stock review routes (disputeRoutes), one that declares its own
-// command_settle edge, a confirmed batch's member and the arbiter's resolution keep their own paths, the
-// pin included, and so does the user's Fix of a risk the arbiter accepted.
+// runs, a snapshot without the stock review routes (disputeRoutes) and one that declares its own
+// command_settle edge keep their own paths, and so does the user's Fix of a risk the arbiter accepted.
+// A confirmed batch's member and the arbiter's resolution have a declared settle edge's route alone
+// (workflow-decision-continue.ts's checkAnswerRoute).
 //
 // Admission (provedStop), before anything is written, a decision's answer included. At a dispute
 // (disputeProof): the cursor at a completed review_round that ended needs_human, and that round's
@@ -21,12 +22,12 @@
 // - a fix the user decided: the frozen fix step by the entry rule with fix_due, one Fix with the
 //   user's items (userFixItems with a batch's ticked ones), over the round limits, charging no edge;
 // - every question of an escalation accepted: the iteration's review round, where the workflow goes
-//   from a turn that passed (roundDecision; one that goes elsewhere keeps today's path). The job goes to
+//   from a turn that passed (roundDecision; one that goes elsewhere has no route here). The job goes to
 //   awaiting_review and the round is an ordinary one, started by the review's own entry point;
 // - every finding of a dispute accepted: the verified saved round judged again by its own rules (roundOutcome) on
 //   the settled ledger, with the blocking findings its reviewers' hooks returned (judgedAgain), only
 //   while its tree is the worktree's and its verdicts are exactly those of the reviewers the capture
-//   proved (else undefined: today's path). Clear, with no blocker or major entry left open: Clean by
+//   proved (else undefined: no route here). Clear, with no blocker or major entry left open: Clean by
 //   sequential routing: the job goes back to awaiting_review and the review's own entry point
 //   (ReviewsPart.startReview) applies the stored round: Clean, the simplification and MR preparation,
 //   each through its gate. One left: the round's own Fix by review_fix, sent from the stop within the
@@ -111,7 +112,7 @@ export interface SavedRound {
 export interface RoundFix { counts: Partial<Pick<Job, 'gate_fixes' | 'gate_stalled'>>; note: DecisionNote }
 
 // The classic entry points a settlement goes on with (src/execution.ts); without the first two (a
-// recovery built by hand) every settlement keeps today's path. settleFix: a Fix from the settled stop,
+// recovery built by hand) no settlement has a route here. settleFix: a Fix from the settled stop,
 // the user's (over the limits), or with round the review's own (under them). resumeRound: the stored
 // round applied; absent while the runner recovers, whose own resume starts it. sent: a pickup sent the
 // settlement's Fix itself, so the generic replay leaves the job alone.
@@ -227,15 +228,18 @@ async function provedStop(jobs: JobStore, job: Job, { snapshot, checkpoint }: Si
 }
 
 // Every refusal of a user's settle_findings answer at a dispute's or an escalation's request, before the
-// answer is recorded: the stop's proof, and for a Fix the user decided its route (fixRoute). ledger: the
-// one the answer and its siblings leave. Nothing on a run that keeps today's path.
-export async function admitResolution(ports: WorkflowPorts, job: Job, ledger: LedgerEntry[]): Promise<void> {
+// answer is recorded: the stop's proof, and planSettlement's own. ledger: the one the answer and its
+// siblings leave. Whether the workflow carries it: one with a route (planSettlement), and any on a run
+// pinned to classic before. One that leaves findings to settle has none (resolutionPlan), but held
+// beside an unanswered sibling it is taken: that sibling's answer may settle them. Nothing is written.
+export async function admitResolution(ports: WorkflowPorts, handlers: SettlementHandlers, job: Job, ledger: LedgerEntry[], held: boolean): Promise<boolean> {
   const { snapshot, checkpoint, store } = await validateRecovery(ports, job);
   if (checkpoint === undefined || checkpoint.superseded !== undefined || !disputeRoutes(snapshot.payload)) {
-    return;
+    return true;
   }
-  const captured = await provedStop(ports.store.jobs, job, { snapshot, checkpoint }, store.scrub);
-  await (unsettled(ledger).length > 0 ? undefined : fixRoute(ports, job, { snapshot, checkpoint }, captured, ledger));
+  const site = { snapshot, checkpoint };
+  const captured = await provedStop(ports.store.jobs, job, site, store.scrub);
+  return unsettled(ledger).length > 0 ? held : (await planSettlement(ports, handlers, job, site, captured, ledger, store.scrub)) !== undefined;
 }
 
 // The user's Fix a settled ledger asks for, in the ledger's order: a batch's ticked findings (asked in
@@ -255,7 +259,7 @@ export function userFix(job: Job, code: string, ledger: LedgerEntry[]): { conten
 export type SettlementPlan = { decision: WorkflowDecision; again?: true; admitted?: Admitted };
 
 // The route of the Fix a settled ledger asks for by the user's decision: undefined when it asks for
-// none; no decision when the workflow enters its fix step otherwise (today's path). Refused with a
+// none; no decision when the workflow enters its fix step otherwise (no route here). Refused with a
 // reviewer result of the stopped round (a dispute's) missing, and where the frozen workflow stops at its fix step.
 async function fixRoute(ports: WorkflowPorts, job: Job, site: Site, captured: Captured | undefined, ledger: LedgerEntry[]): Promise<{ decision?: WorkflowDecision } | undefined> {
   if (userFix(job, stopCode(job, site.checkpoint), ledger) === undefined && !(await hasStagedFix(ports.store.jobs, job))) {
@@ -274,8 +278,8 @@ async function fixRoute(ports: WorkflowPorts, job: Job, site: Site, captured: Ca
   return entered.kind === 'advance' && entered.to === FIX_STEP ? { decision: { source, findings: [], iterationDelta: 0, kind: 'back', to: FIX_STEP, rule: { kind: 'entry' } } } : {};
 }
 
-// The route of a settled ledger (the file's header); undefined for today's path. captured: a dispute's
-// stopped round; none at an escalation or a limit. Nothing is written but the gate level the review's own preparation records.
+// The route of a settled ledger (the file's header); undefined without one. captured: a dispute's
+// stopped round; none at an escalation or a limit. Nothing is written.
 export async function planSettlement(ports: WorkflowPorts, handlers: SettlementHandlers, job: Job, site: Site, captured: Captured | undefined, ledger: LedgerEntry[], scrub: Scrub): Promise<SettlementPlan | undefined> {
   const { workflow } = site.snapshot.payload;
   const source = positionOf(site.checkpoint);
@@ -430,7 +434,7 @@ const provedRecords = (jobs: JobStore, captured: Captured | undefined, keep: (le
 });
 
 // The user's native settlement (sf settle, the dashboard's Settle; the file's header): its reply, or
-// undefined when it keeps today's path. Only in the runner, under the operation lock.
+// undefined without a route here. Only in the runner, under the operation lock.
 export async function settleNative(ports: WorkflowPorts, handlers: SettlementHandlers, job: Job, site: Site & { store: WorkflowCheckpointStore }, request: SettleRequest): Promise<{ kind: 'decided'; result: unknown } | undefined> {
   const { jobs } = ports.store;
   const { checkpoint, store, snapshot } = site;
@@ -481,7 +485,7 @@ export async function settleNative(ports: WorkflowPorts, handlers: SettlementHan
 }
 
 // A user's settle_findings resolution at a dispute's or an escalation's request (the lead of its
-// siblings) as a handoff: what consumes it, or undefined for today's path. ledger: the settled one.
+// siblings) as a handoff: what consumes it, or undefined without a route here. ledger: the settled one.
 export async function resolutionPlan(ports: WorkflowPorts, handlers: SettlementHandlers, job: Job, store: WorkflowCheckpointStore, message: string, ledger: LedgerEntry[]): Promise<WorkflowRecord | undefined> {
   const { snapshot, checkpoint } = await validateRecovery(ports, job);
   if (checkpoint === undefined || !takesSettlement(handlers, snapshot.payload) || unsettled(ledger).length > 0) {

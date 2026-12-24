@@ -4,12 +4,13 @@
 // that starts with the MR preparation after it (execution/last-review-step.ts).
 // The gate runs inside the wrapper of the sessions' read denials, and every reviewer's
 // output is redacted (Redactor.output) right after its session ends, before it is stored or used.
+import { readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { writeFileAtomic } from '../atomic.js';
 import { type ImageRef, imageRefs } from '../attachments.js';
 import { FactoryError } from '../errors.js';
-import { changedLines } from '../gate-level.js';
+import { changedLines, type GateDecision } from '../gate-level.js';
 import { codexHome, type CodexRunSettings, codexRunSettings, findBwrap, GATE_REVIEWER, type GateOutcome, gatePrompt, noTokens, redactedGateOutcome, runGate } from '../gate.js';
 import { jobUserMessages } from '../job-stream.js';
 import { claudeReviews, type FileChange, type GateOverride, type GateRecord, type IterationMeta, type Job, type JobState, now, type PauseStep, type SimplifyRecord } from '../jobs.js';
@@ -195,24 +196,25 @@ export class ReviewsPart {
     await journaledLaunch(job, 'review', iteration, null, () => void this.#round(job, running, runs, place, limit).catch((error: unknown) => console.error(error)));
   }
 
-  // The gate's place in the round of the job's iteration, the reviewers still without a stored verdict and the gate budget.
-  async #placed(job: Job): Promise<{ place: GatePlace; runs: { claude: boolean; gate: boolean }; limit: GateBudget }> {
+  // The gate's place in the round of the job's iteration, the reviewers still without a stored verdict, the gate budget and the gate's level (none with the gate off). record: as #gateRuns takes it.
+  async #placed(job: Job, record = true): Promise<{ place: GatePlace; runs: { claude: boolean; gate: boolean }; limit: GateBudget; level: GateDecision | undefined }> {
     const review = claudeReviews(job) ? await this.#store.jobs.readReview(job.workspace, job.ticket, job.iteration) : undefined;
     const gate = await this.#store.jobs.readGate(job.workspace, job.ticket, job.iteration);
     const stored = { claude: review !== undefined && 'verdict' in review, gate: gate !== undefined && 'verdict' in gate };
     const kept = stored.gate && job.engine === 'workflow' && job.workflow_superseded === undefined && (await judgedByGate(this.#store.jobs, job, gate)); // the verdict of a gate that judged the saved round on a frozen workflow counts with the gate turned off since
-    const levelRuns = (kept || !claudeReviews(job) || this.#settings.config.gate.on) && (await this.#gateRuns(job));
+    const level = kept || !claudeReviews(job) || this.#settings.config.gate.on ? await this.#gateRuns(job, record) : undefined;
     const limit = await this.#gateBudget(job);
-    const place = gatePlace({ claudeReview: claudeReviews(job), levelRuns, stored: stored.gate, tokens: countedTokens(job), maxTokens: limit.budget });
-    return { place, runs: roundRuns(place, stored), limit };
+    const place = gatePlace({ claudeReview: claudeReviews(job), levelRuns: level?.ran === true, stored: stored.gate, tokens: countedTokens(job), maxTokens: limit.budget });
+    return { place, runs: roundRuns(place, stored), limit, level };
   }
 
-  // The stored round as startReview would apply it now, and its capture (a settlement's); undefined while a reviewer would still run or the budget holds the gate. Only under the lock.
+  // The stored round as startReview would apply it now, and its capture (a settlement's); undefined while a reviewer would still run or the budget holds the gate. Nothing is written here, so a
+  // settlement refused on this leaves the job as it was: a gate level not decided yet is recorded where the round is applied, by startReview or, before its capture, by record (meta.json left as it is: standsOn compares it). Only under the lock.
   async savedRound(job: Job): Promise<SavedRound | undefined> {
-    const { place, runs, limit } = await this.#placed(job);
+    const { place, runs, limit, level } = await this.#placed(job, false);
     return !this.#settings.config.review || place === 'budget' || runs.claude || runs.gate ? undefined : {
       round: await prepareRound(this.#roundDeps, job, place, {}, limit),
-      record: async (round, outcome) => (await writeDropped(this.#store.jobs, job, round, outcome), recordReviewRound(this.#roundDeps, job, round, outcome)),
+      record: async (round, outcome) => (await (level === undefined ? undefined : this.#recordLevel(job, level)), await writeDropped(this.#store.jobs, job, round, outcome), recordReviewRound(this.#roundDeps, job, round, outcome)),
     };
   }
 
@@ -611,20 +613,22 @@ export class ReviewsPart {
     return effective === output.verdict ? { verdict: output.verdict } : { verdict: output.verdict, effective };
   }
 
-  // Whether the gate runs on the job's last iteration, by its gate level (src/gate-level.ts): decided once per iteration as its round starts, before
+  // The gate's level on the job's last iteration and whether the gate runs by it (src/gate-level.ts): decided once per iteration as its round starts, before
   // either review and before the gate's budget check, so a gate that does not run never stops on gate_budget. A decision already recorded in
-  // gate-level.json (the job picked up again after a pause, a park or a restart of sf serve) is used as it is; otherwise the level is decided from the
-  // job's change at the iteration (its meta.json files), or in a delta round from its delta (skipped first if it can no longer be rebuilt, checkedMeta),
-  // and the Task's may_touch (roundGateDecision), and recorded with its gate_level event. Only under the lock.
-  async #gateRuns(job: Job): Promise<boolean> {
+  // gate-level.json (the job picked up again after a pause, a park or a restart of sf serve) is used as it is, and its event appended when a runner killed
+  // between the two left it out of the log (#recordLevel); otherwise the level is decided from the job's change at the iteration (its meta.json files), or
+  // in a delta round from its delta (skipped first if it can no longer be rebuilt, checkedMeta), and the Task's may_touch (roundGateDecision), and
+  // recorded with its gate_level event. record false: decided so, and nothing written (a skipped delta neither). Only under the lock.
+  async #gateRuns(job: Job, record: boolean): Promise<GateDecision> {
     const { workspace, ticket, iteration } = job;
     const recorded = await this.#store.jobs.readGateLevel(workspace, ticket, iteration);
     if (recorded !== undefined) {
-      return recorded.ran;
+      await (record ? this.#recordLevel(job, recorded) : undefined);
+      return recorded;
     }
     let meta: IterationMeta | undefined;
     try {
-      meta = await checkedMeta(iteration, this.#deltaReads(job, true));
+      meta = await checkedMeta(iteration, { ...this.#deltaReads(job, true), ...(record ? {} : { record: async () => undefined }) });
     } catch (error) {
       // No file list: the level cannot be known, so it is full.
       console.error(error);
@@ -635,10 +639,19 @@ export class ReviewsPart {
       files: meta?.files, patchTruncated: meta?.patch_truncated === true, mayTouch: claudeReviews(job) ? await this.#mayTouch(job) : [], setting: config.gateLevel,
       fullPaths: config.gateFullPaths, sensitivePaths: config.sensitivePaths,
     }, { claudeReview: claudeReviews(job), gateFixes: job.gate_fixes, clean: job.clean }, meta?.delta);
-    const at = now();
-    await this.#store.jobs.writeGateLevel(workspace, ticket, iteration, { ...decision, at });
-    await this.#store.jobs.appendEvent(workspace, ticket, { ts: at, iteration, type: 'gate_level', level: decision.level, ran: decision.ran, reasons: decision.reasons });
-    return decision.ran;
+    await (record ? this.#recordLevel(job, decision) : undefined);
+    return decision;
+  }
+
+  // The gate's level recorded for the job's last iteration, once, with its event: one recorded before stays, and its event is appended only when a cut left it out of the log.
+  async #recordLevel({ workspace, ticket, iteration }: Job, decision: GateDecision): Promise<void> {
+    const { jobs } = this.#store;
+    const recorded = await jobs.readGateLevel(workspace, ticket, iteration);
+    const { at, level, ran, reasons } = recorded ?? { ...decision, at: now() };
+    await (recorded === undefined ? jobs.writeGateLevel(workspace, ticket, iteration, { ...decision, at }) : undefined);
+    const event: EventRecord = { ts: at, iteration, type: 'gate_level', level, ran, reasons };
+    const logged = recorded !== undefined && (await readFile(jobs.eventsPath(workspace, ticket), 'utf8')).split('\n').includes(JSON.stringify(event));
+    await (logged ? undefined : jobs.appendEvent(workspace, ticket, event));
   }
 
   // The job's gate budget (gateBudget) from the changed lines of its change at the reviewed

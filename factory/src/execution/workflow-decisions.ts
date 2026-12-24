@@ -25,14 +25,14 @@
 // does not offer, or a classic-route one (accept, skip, simplify, retry) whose native handler does
 // not admit the saved stop (CLASSIC_ROUTES), is refused before anything is written
 // (decision_action_unknown), as is a payload that does not fit (decision_payload_invalid).
-// The request must still hold for this run and snapshot (binding, action, evidence) and the
-// continuation's own checks pass; the answer is recorded, then consumed under its ID, with its
+// The request must still hold for this run and snapshot (binding, action, evidence), the
+// continuation's own checks pass and the frozen workflow have a route for it, whoever answers
+// (src/execution/workflow-decision-continue.ts's checkAnswerRoute, else refused); the answer is
+// recorded, then consumed under its ID, with its
 // continuation kept as decision:<resolution ID> in the same write: stop aborts the job (Core's
 // transition, the worktree kept; the stop route); a classic-route action puts the job back at its
 // saved stop and hands its command to the dispatch (the classic route), which takes the frozen
-// workflow's own command route whoever answered; the actor decides only what a command it routes by no
-// edge comes to: the user's runs natively, pinned, the arbiter's is refused and left to the user
-// (src/execution/workflow-decision-continue.ts's answerRoute); settle_findings settles every listed entry in one
+// workflow's own command route (answerRoute); settle_findings settles every listed entry in one
 // ledger write (with the resolution's ID and time, so a replay finds it applied) and goes on as the
 // user's settle would; rerun_review goes on with the ledger kept. A declared settle's or rerun's
 // decision is staged with the consumption as decision:<resolution ID>, applied and published once.
@@ -499,9 +499,8 @@ export interface DecisionAnswer {
 export interface Resolved {
   result: { request_id: string; resolution_id: string; state: Job['state'] };
   // requestId: the sibling request whose answer this is, when not the answered one (carrySiblings);
-  // arbiter: that answer's resolution is the arbiter's: refused, never run natively, where the workflow
-  // routes its command by no edge; native: the native command wrote in its journal before a cut and goes on in it.
-  classic?: { key: string; kind: 'accept' | 'simplify' | 'retry'; requestId?: string; arbiter?: boolean; native?: boolean };
+  // native: the native command runs it, on a run pinned to classic before (its journal may hold what that wrote before a cut).
+  classic?: { key: string; kind: 'accept' | 'simplify' | 'retry'; requestId?: string; native?: boolean };
 }
 
 // The stop code a request replaces, by its cause.
@@ -593,15 +592,7 @@ export async function resolveDecision(ports: WorkflowPorts, continuations: Decis
     if (!again) {
       return { result };
     }
-    const carried = await continueWith(ports, continuations, job, store, entry.request, consumed, result);
-    // The user's own repeat has the user's policy where the workflow routes the command by no edge (its
-    // native command, pinned), whoever's answer was consumed; the arbiter's refusal there stays the
-    // arbiter's own repeat's and the pickup's.
-    if (answer.actor !== 'user' || carried.classic === undefined) {
-      return carried;
-    }
-    const { arbiter: _arbiter, ...classic } = carried.classic;
-    return { ...carried, classic };
+    return continueWith(ports, continuations, job, store, entry.request, consumed, result);
   }
   // Every check of the continuation runs before anything is recorded: a refused answer leaves the
   // request open and the job at its decision stop.
@@ -611,10 +602,9 @@ export async function resolveDecision(ports: WorkflowPorts, continuations: Decis
   await checkContinuation(ports, job, offer.handler, left);
   // The last review's triage: the budget guard first (past it, the budget's stop published, nothing recorded), then its settlement checked (the route, the Fix's size, a dismissal the user's).
   const triage = TRIAGE_HANDLERS.includes(offer.handler) ? await settleTriageAtStop(ports, job, snapshot, checkpoint, entry.request, offer.handler, payload, answer.actor) : undefined;
-  // Its sibling requests' answers (src/execution/workflow-decision-continue.ts's header), checked too.
-  const plan = await planSiblings(ports, job, snapshot.digest, workflow, checkpoint, entry, offer.handler, left);
-  // Past the frozen budget, nothing of the answer recorded: the budget stop is published instead.
-  await refuseWorkPastBudget(ports, job, snapshot, checkpoint, offer.handler);
+  // Its sibling requests' answers (src/execution/workflow-decision-continue.ts's header), checked too; past the frozen budget nothing
+  // of the answer is recorded and the budget stop is published instead, and then the route it goes by is asked.
+  const plan = await planSiblings(ports, continuations, job, snapshot, checkpoint, entry, offer.handler, left);
   const { resolution } = applied !== undefined ? { resolution: applied } : await store.resolveDecisionRequest(answerInput, arbiter?.alongside);
   const result = { request_id: answer.request, resolution_id: resolution.id, state: job.state };
   const current = (await store.load())!.decision_requests![answer.request]!;
@@ -661,7 +651,7 @@ export async function recheck(ports: WorkflowPorts, job: Job, digest: string, wo
 
 // The continuation carried out, the classic route's end and the pickup's resumption live in
 // src/execution/workflow-decision-continue.ts.
-export { answerRoute, arbiterRoute, classicRouteEnded, restoredReplay, resumeDecisions, withoutRefused } from './workflow-decision-continue.js';
+export { answerRoute, classicRouteEnded, restoredReplay, resumeDecisions, withoutRefused } from './workflow-decision-continue.js';
 
 // sf serve's pickup of a workflow job at needs_human: a consumed decision left at the stop's own code
 // is held again (restoreDecisionHold, not the owner); invalid recovery data is left to the stop (Send

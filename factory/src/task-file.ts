@@ -29,8 +29,13 @@ const EXCLUDE_EQUIVALENTS = new Set([TASK_DIR, `/${TASK_DIR}`, EXCLUDE_ENTRY, `/
 // status unchanged: a refreshed Jira plan equal to the saved file, not written (WriteTaskOptions.refreshJira).
 export interface WriteTaskResult { path: string; status: 'created' | 'replaced' | 'unchanged'; bytes: number; sha256: string }
 
+const withoutComment = (text: string): string => text.replace(/\s+#.*$/, '').trim();
+const withoutQuotes = (text: string): string => text.replace(/^(["'])(.*)\1$/, '$2');
+
 // Reads the leading `---` block as `key: value` lines; a trailing ` # comment` and one pair
-// of surrounding quotes are dropped from values.
+// of surrounding quotes are dropped from values. Under a key with no value on its line, the lines
+// `- item` that follow are its value, written as `[a, b]`: an item is read as a value is, an empty
+// one adds nothing, blank and comment lines are passed over, and any other line ends the list.
 export function parseFrontMatter(content: string): Map<string, string> | undefined {
   const lines = content.split(/\r?\n/);
   if (lines[0] !== '---') {
@@ -41,11 +46,29 @@ export function parseFrontMatter(content: string): Map<string, string> | undefin
     return undefined;
   }
   const fields = new Map<string, string>();
+  // The key whose list may follow, with the items read so far, joined by commas.
+  let list: { key: string; items: string } | undefined;
   for (const line of lines.slice(1, end)) {
     const match = /^([A-Za-z_][A-Za-z0-9_-]*):(.*)$/.exec(line);
     if (match) {
-      const value = match[2]!.replace(/\s+#.*$/, '').trim().replace(/^(["'])(.*)\1$/, '$2');
-      fields.set(match[1]!, value);
+      const value = withoutComment(match[2]!);
+      fields.set(match[1]!, withoutQuotes(value));
+      list = value === '' ? { key: match[1]!, items: '' } : undefined;
+      continue;
+    }
+    if (list === undefined || /^\s*(#|$)/.test(line)) {
+      continue;
+    }
+    // An item whatever characters it holds (U+2028 or U+2029 included: s), so that none ends the list unseen.
+    const item = /^\s*-(\s.*)?$/s.exec(line);
+    if (item === null) {
+      list = undefined;
+      continue;
+    }
+    const entry = withoutQuotes(withoutComment(item[1] ?? ''));
+    if (entry !== '') {
+      list.items += list.items === '' ? entry : `, ${entry}`;
+      fields.set(list.key, `[${list.items}]`);
     }
   }
   return fields;

@@ -2032,6 +2032,137 @@ test('auto_land: a submodule pointer counts in both changes, whatever the checko
   assert.equal(await same.land.evidence(same.job, same.r.workspace, prepared), undefined);
 });
 
+const DIFFERS = 'the prepared change differs from the reviewed change';
+
+// The numbered lines of a file, those given replaced.
+const numbered = (changes: Record<number, string> = {}): string => Array.from({ length: 12 }, (_, index) => `${changes[index + 1] ?? `line ${index + 1}`}\n`).join('');
+
+// A commit on parent with the files, the checkout left on it.
+async function commitOn(repo: string, parent: string, files: Record<string, string>): Promise<string> {
+  git(repo, 'checkout', '-q', '--detach', parent);
+  for (const [file, text] of Object.entries(files)) {
+    await writeFile(join(repo, file), text);
+    git(repo, 'add', file);
+  }
+  git(repo, 'commit', '-q', '-m', 'commit');
+  return git(repo, 'rev-parse', 'HEAD').trim();
+}
+
+// movedMain's repository with a base, a reviewed and a target commit of its own (each the files it
+// writes): the world movedJob takes, and the reviewed commit.
+async function movedFiles(files: { base: Record<string, string>; reviewed: Record<string, string>; target: Record<string, string> }): Promise<{ m: Awaited<ReturnType<typeof movedMain>>; repo: string; reviewed: string }> {
+  const m = await movedMain();
+  const repo = m.w.repo;
+  const base = await commitOn(repo, m.base, files.base);
+  const reviewed = await commitOn(repo, base, files.reviewed);
+  const target = await commitOn(repo, base, files.target);
+  return { m: { ...m, base, target, tree: git(repo, 'rev-parse', `${reviewed}^{tree}`).trim() }, repo, reviewed };
+}
+
+// Git's cherry-pick of the commit onto the target.
+function pickOnto(repo: string, target: string, commit: string): string {
+  git(repo, 'checkout', '-q', '--detach', target);
+  git(repo, 'cherry-pick', commit);
+  return git(repo, 'rev-parse', 'HEAD').trim();
+}
+
+// Main changed line 3, the reviewed change line 5 of the same file.
+const besideLine = (): ReturnType<typeof movedFiles> => movedFiles({
+  base: { 'list.txt': numbered() }, reviewed: { 'list.txt': numbered({ 5: 'reviewed' }) }, target: { 'list.txt': numbered({ 3: 'main' }) },
+});
+
+// Every object of the checkout, its refs, its index and its status, read without writing any.
+const checkoutState = (repo: string): Record<string, string> => ({
+  objects: git(repo, 'cat-file', '--batch-all-objects', '--batch-check'),
+  refs: `${git(repo, 'rev-parse', 'HEAD')}${git(repo, 'for-each-ref')}`,
+  index: readFileSync(join(repo, '.git', 'index')).toString('hex'),
+  status: git(repo, '--no-optional-locks', 'status', '--porcelain'),
+});
+
+test('auto_land: a change that Git alone moved onto the new main lands, though main changed a line beside it or already holds one of its files; one more changed line is refused', async () => {
+  const situations: Array<[string, () => ReturnType<typeof movedFiles>, Record<string, string>]> = [
+    ['main changed a line beside the change', besideLine, { 'list.txt': numbered({ 3: 'main', 5: 'reviewed', 11: 'nobody saw this' }) }],
+    ['main holds one of the two files as reviewed', () => movedFiles({
+      base: { 'list.txt': numbered(), 'same.txt': numbered() },
+      reviewed: { 'list.txt': numbered({ 5: 'reviewed' }), 'same.txt': numbered({ 5: 'reviewed' }) },
+      target: { 'same.txt': numbered({ 5: 'reviewed' }), 'other.txt': 'main moved\n' }, // other.txt keeps the prepared tree off the reviewed one
+    }), { 'list.txt': numbered({ 5: 'reviewed' }), 'same.txt': numbered({ 5: 'reviewed', 11: 'nobody saw this' }) }],
+  ];
+  for (const [what, make, more] of situations) {
+    const { m, repo, reviewed } = await make();
+    const prepared = pickOnto(repo, m.target, reviewed);
+    const extra = await commitOn(repo, m.target, more);
+    git(repo, 'checkout', '-q', 'main');
+    assert.notEqual(git(repo, 'rev-parse', `${prepared}^{tree}`).trim(), m.tree, what); // else it lands as the reviewed tree itself
+    const picked = await movedJob(m, prepared, classicPasses(m.tree));
+    assert.equal(await picked.land.evidence(picked.job, picked.r.workspace, prepared), undefined, what);
+    await picked.land.pass();
+    const id = landingId({ workspace: WS, ticket: 'SF-1', created_at: T0, iteration: 1, sha: prepared });
+    assert.deepEqual([picked.r.calls, picked.logged], [[`create ${id.slice(0, 8)}`, `merge ${prepared.slice(0, 8)}`, 'mark', 'archive'], []], what);
+    const changed = await movedJob(m, extra, classicPasses(m.tree));
+    assert.equal(await changed.land.evidence(changed.job, changed.r.workspace, extra), DIFFERS, what);
+    await changed.land.pass();
+    assert.deepEqual([changed.r.calls, (await listLandings(changed.r.state)).records], [[], []], what);
+  }
+});
+
+test('auto_land: a prepared commit that holds the resolution of a conflict between main and the reviewed change waits for the user', async () => {
+  // Main's other.txt keeps a resolution to the reviewed line off the reviewed tree itself.
+  const { m, repo } = await movedFiles({
+    base: { 'list.txt': numbered() }, reviewed: { 'list.txt': numbered({ 5: 'reviewed' }) }, target: { 'list.txt': numbered({ 5: 'main' }), 'other.txt': 'main moved\n' },
+  });
+  // Resolved to both lines, and to the reviewed line alone (main's line is gone).
+  for (const line of ['main\nreviewed', 'reviewed']) {
+    const resolved = await commitOn(repo, m.target, { 'list.txt': numbered({ 5: line }) });
+    git(repo, 'checkout', '-q', 'main');
+    const { r, job, logged, land } = await movedJob(m, resolved, classicPasses(m.tree));
+    assert.equal(await land.evidence(job, r.workspace, resolved), DIFFERS);
+    await land.pass();
+    assert.deepEqual([r.calls, logged, (await listLandings(r.state)).records], [[], [`${WS}/SF-1: not landed by itself: ${DIFFERS}.`], []]);
+  }
+});
+
+test('auto_land: asked twice about a moved change, the checkout keeps the objects of the first time, and its refs, index and status never change', async () => {
+  const { m, repo, reviewed } = await besideLine();
+  const prepared = pickOnto(repo, m.target, reviewed);
+  git(repo, 'checkout', '-q', 'main');
+  const { r, job, land } = await movedJob(m, prepared, classicPasses(m.tree));
+  const { objects: _before, ...before } = checkoutState(repo);
+  assert.equal(await land.evidence(job, r.workspace, prepared), undefined);
+  const first = checkoutState(repo);
+  const { objects: _first, ...rest } = first;
+  assert.deepEqual(rest, before);
+  await new Promise((resolve) => setTimeout(resolve, 1100)); // another second: a commit dated now would be another object
+  assert.equal(await land.evidence(job, r.workspace, prepared), undefined);
+  assert.deepEqual(checkoutState(repo), first);
+});
+
+test('auto_land: a Git that does not know the merge, is stopped in it, cannot write the reviewed tree\'s commit or cannot start for either leaves the moved change to the user', async () => {
+  const { m, repo, reviewed } = await besideLine();
+  const prepared = pickOnto(repo, m.target, reviewed);
+  git(repo, 'checkout', '-q', 'main');
+  const { r, job, land } = await movedJob(m, prepared, classicPasses(m.tree));
+  const real = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim();
+  const path = process.env.PATH;
+  // The last call before the one that cannot start takes the execute permission off the only git on
+  // PATH: the second of the two diffs (started after the first) before commit-tree, commit-tree before merge-tree.
+  const noStart = '/bin/chmod 600 "$0"';
+  const failures = [
+    ['merge-tree', 'exit 129'], ['merge-tree', 'kill -TERM $$'], ['commit-tree', 'exit 128'], [`${m.target} ${prepared}`, noStart], ['commit-tree', noStart],
+  ] as const;
+  for (const [args, action] of failures) {
+    const bin = await fresh('git-bin');
+    await writeFile(join(bin, 'git'), `#!/bin/sh\ncase " $* " in *" ${args} "*) ${action} ;; esac\nexec '${real}' "$@"\n`, { mode: 0o755 });
+    process.env.PATH = bin;
+    try {
+      assert.equal(await land.evidence(job, r.workspace, prepared), DIFFERS, `${args}: ${action}`);
+    } finally {
+      process.env.PATH = path;
+    }
+  }
+  assert.equal(await land.evidence(job, r.workspace, prepared), undefined);
+});
+
 test('auto_land: a changed prepared diff, a missing object or base, a failed, missing or outputless run, a wrong tree and a stale command each leave the classic job ready with no claim, their reason logged once', async () => {
   const m = await movedMain();
   const missingTarget = 'f'.repeat(40);

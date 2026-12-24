@@ -1,12 +1,15 @@
 // What the automatic landing (auto-land.ts) proves of a job's iteration beyond its review: that
 // the prepared commit lands the change that was reviewed (changeProof), and that each configured
 // command passed on the reviewed tree, or on the prepared commit's tree (commandProof: a classic
-// record, or a workflow pass with its evidence). Both read only; both answer why the proof is
-// missing (changeProof: or, when it holds, the prepared tree). Anything not proved stays with the
-// user.
+// record, or a workflow pass with its evidence). commandProof reads only; changeProof changes no
+// ref, index or worktree, but its merge of the reviewed tree with a moved target adds Git objects
+// that nothing points to (the reviewed tree's commit and what the merge writes), the same ones each
+// time. Both answer why the proof is missing (changeProof: or, when it holds, the prepared tree).
+// Anything not proved stays with the user.
 import { createHash, type Hash } from 'node:crypto';
 import { runGit, runGitToHash } from '../git.js';
 import type { IterationMeta, Job, JobStore } from '../jobs.js';
+import { GIT_TIMEOUT_MS, MERGE_IDENTITY } from '../merge-check.js';
 import { readCommandAttempt } from '../review-result-store.js';
 import { GIT_OBJECT } from '../review-results.js';
 import type { TestsRecord } from '../test-command.js';
@@ -75,13 +78,45 @@ async function objectOf(cwd: string, object: string, type: 'commit' | 'tree'): P
   return found.code === 0 ? found.stdout.toString('utf8').trim() : undefined;
 }
 
+// Never aborted: given so that runGit kills Git's whole process group (a merge driver of the user's
+// configuration too) at the timeout.
+const GROUP_SIGNAL = new AbortController().signal;
+
+// The object id that a Git command adding objects prints as its whole output, or undefined when Git
+// could not start, failed, was stopped at GIT_TIMEOUT_MS or printed anything else. No Git lock: Git
+// names objects by their content and writes each one whole. No automatic gc or maintenance.
+async function writtenObject(cwd: string, args: string[], env?: Record<string, string>): Promise<string | undefined> {
+  try {
+    const run = await runGit(cwd, ['-c', 'gc.auto=0', '-c', 'maintenance.auto=false', ...args], undefined, GIT_TIMEOUT_MS, env, undefined, GROUP_SIGNAL);
+    const id = run.stdout.toString('utf8').trim();
+    return run.code === 0 && GIT_OBJECT.test(id) ? id : undefined;
+  } catch { // Git could not start: not proved, as for a Git that failed
+    return undefined;
+  }
+}
+
+// The tree of Git's own three-way merge of the reviewed tree with the target over the reviewed
+// base, or undefined when it conflicts or Git did not complete it (a Git that cannot start or does
+// not know the command among them). git merge-tree before 2.45 takes only commits, so the reviewed
+// tree gets one of its own: no parent, unsigned, its identity, date and message fixed, so that
+// asking again finds the same objects. No ref, index or worktree changes.
+async function mergedTree(cwd: string, base: string, tree: string, target: string): Promise<string | undefined> {
+  const commit = await writtenObject(cwd, ['commit-tree', '--no-gpg-sign', tree, '-m', 'the reviewed tree'], {
+    ...MERGE_IDENTITY, GIT_AUTHOR_DATE: '@0 +0000', GIT_COMMITTER_DATE: '@0 +0000',
+  });
+  return commit === undefined ? undefined : writtenObject(cwd, ['merge-tree', '--write-tree', `--merge-base=${base}`, target, commit]);
+}
+
 // Whether the prepared commit lands the reviewed change: its tree is the reviewed tree
-// (meta.commit_tree), or, once main moved between the review and the preparation, the change from
-// the target it was prepared on to it (job.target_commit → prepared) is exactly the reviewed change
-// (meta.base_commit → meta.commit_tree), as DiffDigest compares them. A base or target not
-// recorded, a missing Git object, a comparison Git did not complete, an empty change and a change
-// that differs (another conflict resolution among them) stay with the user. Answers why not
-// (missing), or, when it does, the prepared commit's tree as it resolved it (preparedTree).
+// (meta.commit_tree), or, once main moved between the review and the preparation, one of two holds:
+// the change from the target it was prepared on to it (job.target_commit → prepared) is exactly the
+// reviewed change (meta.base_commit → meta.commit_tree), as DiffDigest compares them; or, where the
+// two differ (main changed a line beside the change, or already holds a part of it), Git's own
+// clean merge of the reviewed tree with that target gives exactly the prepared tree (mergedTree,
+// which adds its objects to the checkout). A base or target not recorded, a missing Git object, a
+// comparison Git did not complete, an empty change and a change that is neither (the resolution of
+// a conflict among them) stay with the user. Answers why not (missing), or, when it does, the
+// prepared commit's tree as it resolved it (preparedTree).
 export type ChangeProof = { missing: string } | { missing: undefined; preparedTree: string };
 
 export async function changeProof(cwd: string, job: Job, meta: Pick<IterationMeta, 'base_commit' | 'commit_tree'>, prepared: string): Promise<ChangeProof> {
@@ -93,19 +128,19 @@ export async function changeProof(cwd: string, job: Job, meta: Pick<IterationMet
   if (preparedTree === undefined) {
     return { missing: 'the prepared commit is missing from the checkout' };
   }
-  const missing = preparedTree === tree ? undefined : await movedChangeGap(cwd, job, meta.base_commit, tree, prepared);
+  const missing = preparedTree === tree ? undefined : await movedChangeGap(cwd, job, meta.base_commit, tree, prepared, preparedTree);
   return missing === undefined ? { missing, preparedTree } : { missing };
 }
 
 // Why the prepared commit, on another tree than the reviewed one, does not land the reviewed change
 // (changeProof), or undefined when it does.
-async function movedChangeGap(cwd: string, job: Job, base: string | undefined, tree: string, prepared: string): Promise<string | undefined> {
+async function movedChangeGap(cwd: string, job: Job, base: string | undefined, tree: string, prepared: string, preparedTree: string): Promise<string | undefined> {
   const target = job.target_commit;
   if (base === undefined || target === null) {
     return 'the prepared commit is not the reviewed tree, and the reviewed base or the target it was prepared on is not recorded';
   }
-  const objects = await Promise.all([objectOf(cwd, base, 'commit'), objectOf(cwd, tree, 'tree'), objectOf(cwd, target, 'commit')]);
-  if (objects.includes(undefined)) {
+  const [baseCommit, reviewedTree, targetCommit] = await Promise.all([objectOf(cwd, base, 'commit'), objectOf(cwd, tree, 'tree'), objectOf(cwd, target, 'commit')]);
+  if (baseCommit === undefined || reviewedTree === undefined || targetCommit === undefined) {
     return 'a commit or tree of the reviewed or the prepared change is missing from the checkout';
   }
   const [reviewed, landing] = await Promise.all([changeDigest(cwd, base, tree), changeDigest(cwd, target, prepared)]);
@@ -115,7 +150,10 @@ async function movedChangeGap(cwd: string, job: Job, base: string | undefined, t
   if (reviewed.lines === 0 || landing.lines === 0) {
     return 'the reviewed or the prepared change is empty';
   }
-  return reviewed.digest === landing.digest ? undefined : 'the prepared change differs from the reviewed change';
+  if (reviewed.digest === landing.digest || (await mergedTree(cwd, baseCommit, reviewedTree, targetCommit)) === preparedTree) {
+    return undefined;
+  }
+  return 'the prepared change differs from the reviewed change';
 }
 
 // What a check is called in a reason.

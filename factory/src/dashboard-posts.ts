@@ -5,9 +5,11 @@
 // ticket's planner session (plannerPost), a request for the coordinator's status, New
 // ticket's issue read and the daily worklog's actions (through setupPost) and an agent role's skills (skillRolesPost, the one
 // PUT); handlePost runs the transport checks, the call, and tells the open pages through the
-// change feed. Nothing here changes a job by itself.
+// change feed. Nothing here changes a job by itself; a job action and the Start of a ticket, once
+// carried out, leave the user's request in the job's log (src/acted.ts).
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import * as z from 'zod/v4';
+import { recordActed } from './acted.js';
 import { MAX_ATTACHMENT_BYTES } from './attachments.js';
 import { TICKET_OWNERS } from './conversation.js';
 import { requestStatus } from './coordinator.js';
@@ -189,7 +191,11 @@ export function postHandlers(ctx: DashboardContext, feed: Pick<DashboardFeed, 'c
       if (key === undefined) {
         return undefined;
       }
-      run = (body) => route.call(actions, queue, key, body, decide ? batchAuthority : undefined);
+      const [workspace, ticket] = key;
+      const call = (body: unknown): Promise<unknown> => route.call(actions, queue, key, body, decide ? batchAuthority : undefined);
+      // Merged — archive leaves no event: its job is archived, and the ticket's next one may already stand there.
+      run = name === 'merged-archive' ? call
+        : (body) => recordActed(jobs, { workspace, ticket, command: route.command ?? name, by: 'user' }, () => call(body));
     } else {
       const runQueue = queue;
       if (runQueue === undefined) {
@@ -431,7 +437,7 @@ export function postHandlers(ctx: DashboardContext, feed: Pick<DashboardFeed, 'c
       if (target.action === 'start') {
         // sf start: the Execution refuses a skeleton (task_draft), a live job and every other
         // reason a job cannot start; the new job and the shorter ticket list reach every page.
-        const run = (): Promise<unknown> => actions.start(workspace, ticket);
+        const run = (): Promise<unknown> => recordActed(jobs, { workspace, ticket, command: 'start', by: 'user' }, () => actions.start(workspace, ticket));
         // On the workspace's engine (no canary from the dashboard); the engine's refusals by ENGINE_STATUS.
         return { ...setupBody('ticket-start'), call: (data) => (BODIES['ticket-start'].schema.safeParse(data).success ? run : undefined), refreshJobs: true, statuses: ENGINE_STATUS };
       }

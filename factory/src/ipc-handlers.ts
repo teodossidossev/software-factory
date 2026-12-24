@@ -1,11 +1,15 @@
 // sf serve's socket handler: each request is a command of the table in src/commands.ts,
 // its arguments checked with the CLI's own checkArgs, refused while sf update drains or builds
-// unless the command stays open, then run. The planning copy's planner-changed is no command of
+// unless the command stays open, then run; one carried out on a job leaves who sent it in the job's
+// log (src/acted.ts). The planning copy's planner-changed is no command of
 // the table: it only tells the open pages, so it is answered while an update runs too.
+import { recordActed } from './acted.js';
 import { COMMANDS, checkArgs, checkJob, type Serve, socketCommand } from './commands.js';
+import { parseSelector } from './decision-commands.js';
 import { FactoryError } from './errors.js';
 import { issueDecisionAuthority } from './execution/workflow-decisions.js';
 import { type IpcHandler, PLANNER_CHANGED } from './ipc.js';
+import { JobStore } from './jobs.js';
 import type { TestHooks } from './test-hooks.js';
 import { refuseWhileUpdating } from './update.js';
 import { ensureVisionRoot } from './vision.js';
@@ -31,7 +35,8 @@ export function socketHandler(options: SocketHandlerOptions): IpcHandler {
   // The local CLI's authority for sf decision resolve (Execution.resolveDecision): this handler's
   // commands alone carry it; the dashboard's and MCP's calls do not.
   const serve: Serve = { ...options, decisionAuthority: issueDecisionAuthority() };
-  return async ({ command: name, args }) => {
+  const jobs = new JobStore(options.stateDir);
+  return async ({ command: name, args, by }) => {
     if (name === PLANNER_CHANGED) {
       if (args.length !== 2) {
         throw new FactoryError('bad_request', `${PLANNER_CHANGED} needs <workspace> <ticket>.`);
@@ -49,7 +54,14 @@ export function socketHandler(options: SocketHandlerOptions): IpcHandler {
       throw new FactoryError('bad_request', `Unknown command "${name}".`);
     }
     const checked = checkArgs(command, args);
-    const result = await command.run(serve, checked.args, checked.flags);
+    // The job a command names: its first two arguments, or decide's selector (checked by checkArgs).
+    // Other commands' arguments are no job; recordActed looks at none of them.
+    const [workspace = '', ticket = ''] = checked.args;
+    const key = command === COMMANDS.decide ? parseSelector(workspace)! : { workspace, ticket };
+    const run = (): Promise<unknown> => command.run(serve, checked.args, checked.flags);
+    // Merged — archive leaves no event: its job is archived, and the ticket's next one may already stand there.
+    const mergedArchive = command === COMMANDS.handedDone && checked.flags.merged === true;
+    const result = await (mergedArchive ? run() : recordActed(jobs, { workspace: key.workspace, ticket: key.ticket, command: name, by }, run));
     const refreshed = command === COMMANDS.planRefresh && (result as { changed?: unknown }).changed === true;
     if ((command.name.startsWith('queue ') && command !== COMMANDS.queueList) || command === COMMANDS.planApprove || refreshed) {
       options.onQueueChange();

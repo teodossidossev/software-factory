@@ -115,7 +115,7 @@ Workflow page shows it under **Show YAML**.
 
 | Code | Card says | What it means | What to do |
 | --- | --- | --- | --- |
-| `review_failed` | Claude review could not run · Retry review | The Claude review errored, ran out of its steps, or gave no valid verdict. | Retry review (`sf review`). Refused with `review_off` when `SF_REVIEW=off`. If it keeps failing, raise `SF_REVIEW_MAX_TURNS` and restart `sf serve`. |
+| `review_failed` | Claude review could not run · Retry review | The Claude review errored, ran out of its steps, or gave no valid verdict, and there was no Fix of the Codex gate to go on with: when the gate asked for one, the job goes on with it, and both review again in the next round. The job also stops here when the gate's Fix came over its token budget or at its round limit, or would itself have stopped the job (`review_churn`, `review_disputed`). | Retry review (`sf review`). Refused with `review_off` when `SF_REVIEW=off`. If it keeps failing, raise `SF_REVIEW_MAX_TURNS` and restart `sf serve`. |
 | `gate_failed` | Codex gate gave no verdict · Decide | The Codex CLI exited with an error, timed out (`SF_GATE_TIMEOUT_MS`), or wrote no valid verdict. | Check `codex login` and the message; then *Tell it to go on* (the iteration is reviewed again), or Accept and prepare MR when Claude is clean. |
 | `gate_sandbox_unavailable` | Stopped | The Codex gate did not start: with the sandbox on it runs only inside bubblewrap (`bwrap` on `PATH`), on Linux, on x64 or arm64; the message names what is missing. | Install bubblewrap (or, where the message says so, run with `SF_SANDBOX=off`), then Send "Go on." (`sf say my-app APP-12 "Go on."`): a new turn, and its iteration is reviewed as usual. Or Abort. |
 

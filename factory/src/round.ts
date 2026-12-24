@@ -7,7 +7,7 @@
 // (src/execution/reviews.ts) runs the sessions, keeps their records and acts on the outcome.
 import { GATE_REVIEWER } from './gate.js';
 import type { GateRecord, ReviewRecord } from './jobs.js';
-import { applyVerdict, type Applied, factoryKey, type FixItem, isFactoryProblem, type LedgerEntry, roundProgress, type RoundProgress, ruleKept, SEVERITY_RANK as RANK } from './ledger.js';
+import { applyVerdict, type Applied, factoryKey, type FixItem, isFactoryProblem, type LedgerEntry, roundProgress, type RoundProgress, ruleKept, SEVERITY_RANK as RANK, verdictTarget } from './ledger.js';
 import { decide, fixContent, jointFixContent, oneLine, REVIEWER, type ReviewItem, type Severity } from './review.js';
 import type { ResultAttemptRef } from './review-result-store.js';
 import type { RuleChecks } from './rule-checks.js';
@@ -146,7 +146,9 @@ const NAMES: Record<string, string> = { [REVIEWER]: CLAUDE, [GATE_REVIEWER]: COD
 // gate_sandbox_unavailable) or tokens over the gate budget (gate_budget); a ledger stop; Clean;
 // the gate's fix rounds without progress after its first fix (gate_rounds); else one Fix section.
 // A Claude verdict that is a fix as decide reads it wins over a gate that failed or would stop the
-// job: its Fix section is made as Claude's alone.
+// job: its Fix section is made as Claude's alone. A gate verdict that is a fix as decide reads it wins
+// over a Claude review that failed or was refused (never over its usage limit), unless the gate would
+// stop the job itself (gate_budget, a ledger stop, gate_rounds): the review's failure then stops it.
 export function roundOutcome(input: RoundInput): RoundOutcome {
   const { claude, gate } = input;
   const none = { dropped: {} };
@@ -155,7 +157,7 @@ export function roundOutcome(input: RoundInput): RoundOutcome {
       return { kind: 'park', step: 'review', limit: claude.limit, ...none };
     }
     if (!verdictIn(claude.record)) {
-      return { kind: 'stop', code: claude.code ?? 'review_failed', message: claude.record?.error ?? 'The Claude review left no verdict.', ...none };
+      return besideFailedReview(input) ?? { kind: 'stop', code: claude.code ?? 'review_failed', message: claude.record?.error ?? 'The Claude review left no verdict.', ...none };
     }
   }
   let gateStop: Stop | undefined;
@@ -179,10 +181,28 @@ export function roundOutcome(input: RoundInput): RoundOutcome {
   return joint(input, review, claude.extra, gate.record as Verdicted<GateRecord>, gate.extra);
 }
 
+// What the verdict of one reviewer of a joint round asks to be fixed on its own: its items and the
+// factory's for it, without those that reopen an accepted risk; both lists are empty when only an
+// earlier finding still open is left to fix. A verdict that ends in a ledger stop gives its items too.
+// Undefined without a verdict, for one that is no fix as decide reads it, and for one whose items are all
+// accepted risks with no earlier finding open. For a verdict kept while the round waits for the other
+// reviewer's usage limit.
+export function standingFix(input: RoundInput, side: 'claude' | 'gate'): { items: ReviewItem[]; extra: ReviewItem[] } | undefined {
+  const end: ReviewerEnd<ReviewRecord | GateRecord> | undefined = input[side];
+  if (end === undefined || !verdictIn(end.record) || decide(end.record, end.extra).verdict !== 'fix') {
+    return undefined;
+  }
+  const { ledger, iteration } = input;
+  const applied = applyVerdict({ ledger, items: end.record.items, extra: end.extra, reviewer: side === 'gate' ? GATE_REVIEWER : REVIEWER, iteration, decides: false, keep: ruleKept(input.ruleChecks, ledger) });
+  const stands = (factory: boolean) => (item: ReviewItem): boolean => verdictTarget(ledger, item, factory)?.status !== 'accepted_risk';
+  return applied.kind === 'clean' ? undefined : { items: end.record.items.filter(stands(false)), extra: end.extra.filter(stands(true)) };
+}
+
 // The gate as the job's only reviewer: its verdict decides; a fix counts for gate_fixes, and after
 // the gate's first fix for gate_stalled when the round made no progress, but never stops the job.
-function gateAlone(input: RoundInput, gate: Verdicted<GateRecord>, extra: ReviewItem[]): RoundOutcome {
-  const applied = applyVerdict({ ledger: input.ledger, items: gate.items, extra, reviewer: GATE_REVIEWER, iteration: input.iteration, decides: true, keep: ruleKept(input.ruleChecks, input.ledger) });
+// decides false: beside a failed Claude review (besideFailedReview).
+function gateAlone(input: RoundInput, gate: Verdicted<GateRecord>, extra: ReviewItem[], decides = true): RoundOutcome {
+  const applied = applyVerdict({ ledger: input.ledger, items: gate.items, extra, reviewer: GATE_REVIEWER, iteration: input.iteration, decides, keep: ruleKept(input.ruleChecks, input.ledger) });
   const dropped = { gate: applied.dropped };
   return applied.kind === 'stop'
     ? { kind: 'stop', code: applied.code, message: applied.message, ledger: applied.ledger, dropped }
@@ -190,6 +210,23 @@ function gateAlone(input: RoundInput, gate: Verdicted<GateRecord>, extra: Review
       ? { kind: 'fix', content: fixContent(gate.summary, applied.items, CODEX), ledger: applied.ledger, gateFix: true, progress: roundProgress(input.ledger, applied.ledger, input.least), dropped }
       : { kind: 'clean', ledger: applied.ledger, accepted: gate.accepted_sensitive, dropped };
 }
+
+// The gate's Fix beside a Claude review that failed, made as the gate alone makes it but settling no
+// reviewer's finding of an earlier round; undefined when the round stops with the review's failure: the gate brings
+// no verdict that counts, no fix of its own (decide; open entries alone are none), a ledger stop, or
+// the fix that reaches its limit.
+function besideFailedReview(input: RoundInput): RoundOutcome | undefined {
+  const { gate } = input;
+  if (gate === undefined || gate.limit !== undefined || !verdictIn(gate.record) || input.gateTokens > input.maxTokens || decide(gate.record, gate.extra).verdict !== 'fix') {
+    return undefined;
+  }
+  const outcome = gateAlone(input, gate.record, gate.extra, false);
+  return outcome.kind === 'fix' && !atGateLimit(input, outcome.progress) ? outcome : undefined;
+}
+
+// Whether a gate fix is the one that reaches SF_GATE_MAX_ROUNDS and is not applied: its round made no
+// progress. The gate's first fix never counts.
+const atGateLimit = (input: RoundInput, { progress }: RoundProgress): boolean => !progress && input.gateFixes > 0 && input.gateStalled + 1 >= input.maxRounds;
 
 // The Claude review without the gate's verdict: the gate off or skipped (Claude decides), held by
 // the gate budget (a clean verdict ends in gate_budget), or failed (gateStop: a clean verdict
@@ -324,7 +361,7 @@ function joint(input: RoundInput, review: Verdicted<ReviewRecord>, claudeExtra: 
   // gate's fix rounds without progress are a part of the job's. The gate's first fix never counts;
   // the gate fix of the round that reaches SF_GATE_MAX_ROUNDS is not applied.
   const progress = roundProgress(ledger, merged.ledger, input.least);
-  if (gateFix && !progress.progress && input.gateFixes > 0 && input.gateStalled + 1 >= input.maxRounds) {
+  if (gateFix && atGateLimit(input, progress)) {
     const message = gateRoundsMessage(input.gateStalled + 1, input.maxRounds, progress, review.summary, gate.summary);
     return alone() ?? { kind: 'stop', code: 'gate_rounds', message, dropped };
   }

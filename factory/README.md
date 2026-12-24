@@ -2531,7 +2531,12 @@ ended. A restart of `sf serve` therefore leaves a working job working.
   (`gate_rounds`, a ledger stop from its items): Claude's Fix section is made exactly as Claude
   alone makes it, the gate's failure is recorded as before, and the Stream says "The gate failed
   (<code>); it runs again in the next round, with the Claude review." The stop applies only with a
-  clean Claude verdict, so `sf accept` keeps its condition.
+  clean Claude verdict, so `sf accept` keeps its condition. A gate verdict that gives a fix wins over
+  a Claude review that failed or was refused, never over its usage limit: the Fix section is made as
+  the gate alone makes it, it counts in `gate_fixes` and settles no reviewer's finding of an earlier
+  round. When the gate's side would stop the job itself (`gate_budget`, `gate_rounds`, a ledger
+  stop), the job stops with the review's failure. On the workflow engine a reviewer that failed in a
+  round with a Fix completes as `skipped`, so the round's result is the other one's findings.
   Clean (a `fix` with nits only too) runs the clean path with the union of both reviewers'
   `accepted_sensitive`; an undeclared sensitive path or a path outside the Task's scope a reviewer
   does not accept is a major fix item.

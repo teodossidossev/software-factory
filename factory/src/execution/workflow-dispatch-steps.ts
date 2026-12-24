@@ -67,7 +67,7 @@ import { type BaselineGiven, completionBaseline, routedDecision } from '../workf
 import { beginAdmitted, budgetIn, budgetOf, stepUsage } from './workflow-budget.js';
 import { pendingRequests } from '../workflow-decision-records.js';
 import { hookStopOf } from '../workflow-hook-checkpoint.js';
-import { type Completion, completeHooked, completion, rerunRound, roundReviewers, type Settled } from './workflow-dispatch-hooks.js';
+import { type Completion, completeHooked, completion, failedAsSkipped, rerunRound, roundReviewers, type Settled } from './workflow-dispatch-hooks.js';
 import { guardedHold } from './workflow-guarded-decisions.js';
 import { publishHookStop } from './workflow-hook-holds.js';
 import { evaluateSequential, type WorkflowDecision, type WorkflowResult } from '../workflow-evaluator.js';
@@ -333,9 +333,9 @@ export class WorkflowSteps {
     }
     const reviewers = boundary === 'review' ? await roundReviewers(this.#ports.store.jobs, job, checkpoint, join, outcome) : new Map<string, Settled>();
     // A round that did not stop: the join takes the captured round's results, bound to its attempts,
-    // when they agree with the round's own decision (a Fix asked: a reviewer blocking; clean: none).
+    // when they agree with the round's own decision (a Fix: a reviewer has findings, a failed one does not count; clean: every one passed).
     const read = boundary === 'review' && outcome.status !== 'needs_human' ? await roundJoin(this.#ports.store.jobs, job) : undefined;
-    const captured = read !== undefined && (outcome.status === 'findings') === [...read.results.values()].some((each) => each.result.status !== 'pass') ? read : undefined;
+    const captured = read !== undefined && (outcome.status === 'findings') === [...read.results.values()].some(({ result: { status } }) => (outcome.status === 'findings' ? status === 'findings' : status !== 'pass')) ? read : undefined;
     let halt: Exclude<Completion, { kind: 'done' }> | { kind: 'stop' } | undefined = drain ? { kind: 'stop' } : undefined;
     const ownId = childOf(workflow, checkpoint, join, boundary, outcome); // the child this boundary's run belongs to, found before any child completes
     for (const childId of join.plan.childIds) {
@@ -343,10 +343,10 @@ export class WorkflowSteps {
       if (checkpoint.attempts[child]?.disposition !== 'active') {
         continue;
       }
-      const round = captured?.results.get(childId);
+      const round = (captured ?? (outcome.status === 'findings' && read?.results.get(childId)?.result.status === 'fail' ? read : undefined))?.results.get(childId); // beside a Fix a failed one is bound either way
       if (round !== undefined && reviewers.has(childId)) {
         await store.bindResult(child, round.bind);
-        reviewers.set(childId, { outcome: { status: round.result.status, findings: round.result.findings }, usage: reviewers.get(childId)!.usage });
+        reviewers.set(childId, { outcome: { status: failedAsSkipped(round.result.status), findings: round.result.findings }, usage: reviewers.get(childId)!.usage });
       }
       const reviewer = reviewers.get(childId);
       const own = reviewer ?? (childId === ownId ? { outcome, usage: {} } : undefined);

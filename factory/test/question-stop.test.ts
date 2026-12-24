@@ -34,6 +34,16 @@ async function records(dir: string): Promise<Array<ImplementerResult & { ref: { 
   }));
 }
 const questionsOf = async (dir: string): Promise<ImplementerResult[]> => (await records(dir)).filter((made) => made.implementer.kind === 'question');
+// The question's record once it is there: the factory writes it after the stop. After 20 s, undefined.
+async function questionOf(dir: string): Promise<ImplementerResult | undefined> {
+  for (const deadline = Date.now() + 20_000; ;) {
+    const [made] = await questionsOf(dir);
+    if (made !== undefined || Date.now() >= deadline) {
+      return made;
+    }
+    await new Promise((done) => setTimeout(done, 50));
+  }
+}
 
 const report = (ticket: string, done: string, questions: string): string =>
   `# Report: ${ticket}, iteration 1\n\n## Done\n\n${done}\n\n## Checks\n\nNot run.\n\n## Open questions\n\n${questions}\n`;
@@ -98,7 +108,7 @@ test('MR step: no change and an open question stop with implementer_question bef
   assert.equal((await call(served, 'mark_clean', { workspace: 'app', ticket: 'Q-1' })).state, 'preparing_mr');
   const stopped = await waitFor(served, 'Q-1', 'needs_human');
   assert.equal(stopped.error.code, 'implementer_question');
-  const [legacyQuestion] = await questionsOf(jobs.dir('app', 'Q-1'));
+  const legacyQuestion = await questionOf(jobs.dir('app', 'Q-1'));
   assert.deepEqual([legacyQuestion?.iteration, legacyQuestion?.implementer.source_result], [1, null]);
   const questions = long.replace(/\s+/g, ' ').trim();
   assert.equal(stopped.error.message, `The Implementer changed nothing and asks: ${questions.slice(0, 399)}…`);

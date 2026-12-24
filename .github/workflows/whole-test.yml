@@ -47,4 +47,8 @@ jobs:
           SF_TEST_BUSY_LOAD: 100
           SF_TEST_NICE: 0
           SF_TEST_FILE_TIMEOUT_MS: 900000
-        run: npm run typecheck && npm test
+        # Without GitHub's own variables: the factory hides the value of every variable that it does
+        # not know, and the number of the run stands in the tests' texts too.
+        run: |
+          env -i HOME="$HOME" USER="$USER" SHELL="$SHELL" PATH="$PATH" LANG=C.UTF-8 \
+            $(env | grep '^SF_TEST_') bash -c 'npm run typecheck && npm test'

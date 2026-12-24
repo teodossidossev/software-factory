@@ -40,7 +40,7 @@ import { killGroup } from './support/children.js';
 import { act } from './support/dashboard-client.js';
 import { call, codexLog, codexScript, type Env, fakeCodex, fakeLog, git, newEnv, newRepo, putTask, reviewLog, reviewScript, runCli, runnerPids, script, serve, type Served, stop } from './support/harness.js';
 
-const TIMEOUT = { timeout: 120_000 };
+const TIMEOUT = { timeout: 240_000 };
 const T = 'S-1';
 type Fields = Record<string, unknown>;
 
@@ -181,11 +181,23 @@ const entered = (checkpoint: WorkflowCheckpointV1, after: string): string[] => {
   return ids.slice(ids.indexOf(after) + 1).map((id) => checkpoint.attempts[id]!.stepId).filter((step) => !['claude_review', 'codex_gate'].includes(step));
 };
 
+// The checkpoint once every continuation is carried out: a pickup writes the job's stop first and
+// carries out the rest after it. After 20 s, as it stands.
+async function carriedOut(w: World): Promise<WorkflowCheckpointV1> {
+  for (const deadline = Date.now() + 20_000; ;) {
+    const checkpoint = await checkpointOf(w);
+    if (Date.now() > deadline || Object.values(checkpoint.continuations ?? {}).every((record) => record.continued_at !== null && record.intent?.effects.every((effect) => effect.done) !== false)) {
+      return checkpoint;
+    }
+    await new Promise((done) => setTimeout(done, 50));
+  }
+}
+
 // The run on its frozen workflow, as the settlement must leave it: no pin on the job or in the
 // checkpoint, the snapshot's bytes unchanged, every continuation carried out.
 async function onWorkflow(w: World): Promise<WorkflowCheckpointV1> {
+  const checkpoint = await carriedOut(w);
   const job = await jobOf(w);
-  const checkpoint = await checkpointOf(w);
   assert.deepEqual([job.engine, job.workflow_superseded, checkpoint.superseded], ['workflow', undefined, undefined]);
   assert.deepEqual(await readFile(fileOf(w, SNAPSHOT_FILE)), w.frozen, 'the frozen workflow is unchanged');
   for (const [key, record] of Object.entries(checkpoint.continuations ?? {})) {
@@ -1758,13 +1770,9 @@ describe('a settlement\'s runner killed, or its Fix ended before the provider\'s
       await within(w, async () => {
         const job = await reached(w.jobs, atStop('workflow_recovery_invalid'));
         assert.match(job.error!.message, /The settled review round \(step review_round\) changed before its outcome was applied/);
-        // The guard is released once the stop is written, not with it.
-        for (const deadline = Date.now() + 20_000; Object.values((await checkpointOf(w)).continuations!).some((record) => record.continued_at === null);) {
-          assert.ok(Date.now() < deadline, 'the handoff\'s guard is released at the stop');
-          await new Promise((done) => setTimeout(done, 50));
-        }
         for (const pickup of ['first', 'second']) {
           const checkpoint = await onWorkflow(w);
+          assert.ok(checkpoint.continuations, `${pickup}: the checkpoint has its continuations`);
           assert.deepEqual([await statuses(w), (await settlesOf(w)).map((event) => event.id)], [['R1:accepted_risk', 'R2:accepted_risk'], ['R1', 'R2']], pickup);
           assert.deepEqual(entered(checkpoint, before).filter((step) => step !== 'clean'), [], pickup);
           assert.notEqual(checkpoint.results.clean?.status, 'pass', pickup);

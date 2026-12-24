@@ -258,7 +258,7 @@ export async function heldSay(jobDir: string, id: string, retired = false): Prom
 }
 
 // The held Says of this process, shared by runJob and the workflow's continuations
-// (src/execution/workflow-dispatch-adapters.ts): handed, those handed to the classic Say whose
+// (src/execution/workflow-continuations.ts): handed, those handed to the classic Say whose
 // message has not been seen delivered (their turn may still start here: never put back on the queue);
 // owed, those an open continuation still owes after its handler failed or its turn ended at an agent's
 // hold (kept held, not retired with a refusal: a pickup off the hold replays the continuation).

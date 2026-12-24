@@ -47,14 +47,15 @@ import { effectId } from '../workflow-continuation-journal.js';
 import { atOriginalStop, BUDGET_STOPS, settleJournal } from './continuation-effects.js';
 import type { ReplayAdapters } from './workflow-dispatch-pickup.js';
 import { contextOf, pinClassic, validateRecovery, type WorkflowPorts } from './workflow-dispatch-recovery.js';
-import type { ReplayContinuation } from './workflow-dispatch-adapters.js';
+import type { ReplayContinuation } from './workflow-continuations.js';
 import { type CommandRoute, workflowStop } from './workflow-dispatch.js';
 import type { CommandKind } from '../workflow-graph.js';
 import { continueTriage, settleTriageAnswer, TRIAGE_HANDLERS, type TriageSettlement } from './workflow-last-review-triage.js';
 import { budgetStopNow, refuseWorkPastBudget } from './workflow-budget.js';
 import { settleActive } from './workflow-sessions.js';
 import { workflowRetryRequest } from './e2e-baseline.js';
-import { admitResolution, carrySettlement, disputeRoutes, isSettlement, resolutionPlan, resumeSettledRound, type SettlementContinuations, takesSettlement } from './workflow-dispute-settlement.js';
+import { admitResolution, disputeRoutes, isSettlement, resolutionPlan, type SettlementContinuations, takesSettlement } from './workflow-dispute-settlement.js';
+import { carrySettlement, resumeSettledRound } from './workflow-settlement-handoff.js';
 import { carryingDecisions, CLASSIC_ROUTES, causeCode, DECISION_REQUESTED, type DecisionContinuations, decisionMessage, decisionRequestFor, recheck, type Resolved } from './workflow-decisions.js';
 
 const refused = (message: string): FactoryError => new FactoryError('invalid_state', message);

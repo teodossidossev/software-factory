@@ -14,7 +14,7 @@ const SETS: readonly [string, readonly JobState[], readonly JobState[]][] = [
   ['PAUSABLE_STATES', statesWith('pausable'), ['working', 'awaiting_review']],
   ['RESTARTABLE_STATES', RESTARTABLE_STATES, ['paused', 'waiting_limit', 'aborted', 'failed', 'needs_human']],
   ['RESUMABLE_STATES', RESUMABLE_STATES, ['paused', 'waiting_limit']],
-  ['stops.ts SAY_STATES, turns.ts checkSay', statesWith('sayable'), ['working', 'awaiting_review', 'needs_human', 'ready_for_human_review', 'handed_over']],
+  ['stops.ts SAY_STATES, user-turns.ts checkSay', statesWith('sayable'), ['working', 'awaiting_review', 'needs_human', 'ready_for_human_review', 'handed_over']],
   ['stops.ts RESUME_STATES', statesWith('resumable'), ['paused', 'waiting_limit']],
   ['NOTIFIED_STATES', NOTIFIED_STATES, ['ready_for_human_review', 'handed_over', 'needs_human', 'paused', 'waiting_limit', 'pushed', 'failed']],
   ['update.ts IDLE_STATES', statesWith('idle'), ['needs_human', 'ready_for_human_review', 'handed_over', 'paused', 'waiting_limit', 'failed', 'aborted', 'pushed']],

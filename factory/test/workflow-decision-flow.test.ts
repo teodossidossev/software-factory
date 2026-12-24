@@ -51,7 +51,7 @@ import { attemptId, commandResult, deliveryResult, lastReviewResult, metricsOf, 
 import { enqueue, heldSay, lockPath, sayDelivered, sayMarker, sayScope, takeRequest } from '../src/runner.js';
 import { continuationScope, workflowStop } from '../src/execution/workflow-dispatch.js';
 import { guardedReplay } from '../src/execution/workflow-dispatch-pickup.js';
-import { pickUpContinuations, unreconciled } from '../src/execution/workflow-dispatch-adapters.js';
+import { pickUpContinuations, unreconciled } from '../src/execution/workflow-continuations.js';
 import type { BoundResultRef, WorkflowCheckpointV1 } from '../src/workflow-checkpoint-schema.js';
 import { positionOf, WorkflowCheckpointStore } from '../src/workflow-checkpoint.js';
 import { admittedOrStopped, budgetStopNow, publishBudgetStop, publishRefusedRound, refuseOverBudget, settleDetached, settledBeforeStop, settleParkedRound, stepUsage } from '../src/execution/workflow-budget.js';

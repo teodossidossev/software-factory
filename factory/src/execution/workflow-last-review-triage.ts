@@ -157,7 +157,7 @@ export function budgetStopOver(checkpoint: WorkflowCheckpointV1, entry: Decision
 export const budgetTookOver = (checkpoint: WorkflowCheckpointV1, entry: DecisionRequestEntry): boolean => budgetStopOver(checkpoint, entry) !== undefined;
 
 // The triage work the runner's pickup still has (replayTriage's), so sf serve starts the runner of a
-// job no runner owns (src/execution/workflow-dispatch-adapters.ts's unreconciled, its records): a
+// job no runner owns (src/execution/workflow-continuations.ts's unreconciled, its records): a
 // consumed answer not carried out, the job at its stop; and an answer-time budget stop that took over
 // a request, its publication unfinished (heldStopPublished). Their keys (decision:<resolution ID>, the
 // stop's budget:<key>); none on a run pinned to classic.

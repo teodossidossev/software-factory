@@ -1975,9 +1975,11 @@ abort or reset. None of them is an MCP tool.
 
 Each part takes only what it uses (SF-143): the narrow ports of `src/execution/ports.ts`, which one
 `Core` (`src/execution/core.ts`) implements, and the other parts it calls as interfaces of just
-those methods, declared next to it. `src/execution.ts` builds `Core` and wires the parts; where two
-parts call each other, the one built first reaches the other late, and a call before the wiring
-completes throws. The ports, and the parts that use each:
+those methods, declared next to it. Two parts keep a piece in a file of its own: `turns.ts` the turns
+the user asks for (`user-turns.ts`), and `mr-steps.ts` the Merge request screen (`mr-screen.ts`).
+`src/execution.ts` builds `Core` and wires the parts; where two parts call each other, the one built
+first reaches the other late, and a call before the wiring completes throws. The ports, and the parts
+that use each:
 
 - `JobStorePort` (`jobs`, `job`, `transition`): every part.
 - `LockPort` (`locked`, `gitLocked`, `lockProc`): every part but `status`.

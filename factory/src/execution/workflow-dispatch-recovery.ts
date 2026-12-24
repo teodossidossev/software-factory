@@ -20,7 +20,7 @@
 // delivery step is marked interrupted and the run pinned (delivery), then left to the classic
 // recovery (mr_serve_restarted, the hand-over's repair, the push's recorded state): no intent, no
 // receipt, never a new push, never a new attempt. A stock command edge's continuation a cut left
-// behind is picked up first, at any state (src/execution/workflow-dispatch-adapters.ts's
+// behind is picked up first, at any state (src/execution/workflow-continuations.ts's
 // pickUpContinuations), but for a message whose turn ended at an agent's hold: it waits there (heldStep).
 // A working job whose applied message is lost stops instead of running its turn again without it
 // (workflow-command.ts's refuseLostSay).
@@ -61,7 +61,8 @@ import { isGroup } from '../workflow-schema.js';
 import { type JobStorePort, type LockPort, lockedJob, type SettingsPort } from './ports.js';
 import { type CommandSite, refuseLostSay, routeCommand, settleAnsweredSay } from './workflow-command.js';
 import { type CommandRoute, type EngineSelector, jobEngine, phaseMove, phaseOf, runEngine, stopAction, type WorkflowSide, workflowStop } from './workflow-dispatch.js';
-import { authorizedAccept, isDeliveryStep, pickUpContinuations, type ReplayContinuation, stepHandler, usageKeysOf } from './workflow-dispatch-adapters.js';
+import { authorizedAccept, isDeliveryStep, stepHandler, usageKeysOf } from './workflow-dispatch-adapters.js';
+import { pickUpContinuations, type ReplayContinuation } from './workflow-continuations.js';
 import {
   answerRoute, type ArbiterGrant, classicRouteEnded, type DecisionAnswer, decisionRequestFor, type Resolved, resolveDecision, restoredReplay, restoreDecisionHold, resumeDecisions, withoutRefused,
 } from './workflow-decisions.js';
@@ -72,7 +73,8 @@ import { withJournal } from './continuation-journal.js';
 import { carriedReplay, guardedReplay, repairHeldPin, resumeGuardFix } from './workflow-dispatch-pickup.js';
 import { visualOutcome } from './workflow-visual.js';
 import { dismissedToCommit, replayTriage } from './workflow-last-review-triage.js';
-import { decisionContinuations, resumeSettlements, type SettlementAdapters, type SettlementContinuations } from './workflow-dispute-settlement.js';
+import { decisionContinuations, type SettlementAdapters, type SettlementContinuations } from './workflow-dispute-settlement.js';
+import { resumeSettlements } from './workflow-settlement-handoff.js';
 import { conflictPickup } from './workflow-commit-conflict.js';
 import { refuseConflictHold } from '../turn-admission.js';
 import { atHeldReview, heldReviewReplay, pickUpReview, settledOrRenewed } from './workflow-design-proof.js';

@@ -44,7 +44,7 @@
 // shows its verified comments.
 //
 // A stock command edge's continuation (classic.yaml's command edges) is
-// src/execution/workflow-dispatch-adapters.ts's (applyContinuation, settleContinuation,
+// src/execution/workflow-continuations.ts's (applyContinuation, settleContinuation,
 // openContinuation, pickUpContinuations).
 import { existsSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
@@ -72,7 +72,8 @@ import { readOwnEvidence } from '../decision-settings.js';
 import { type ClassicPair, jobEngine, runEngine, stopAction } from './workflow-dispatch.js';
 import { costCapCause, refuseWorkPastBudget } from './workflow-budget.js';
 import { comparisonStop } from './workflow-command-adapters.js';
-import { latestRound, postReviewBudget, unreconciled } from './workflow-dispatch-adapters.js';
+import { latestRound, postReviewBudget } from './workflow-dispatch-adapters.js';
+import { unreconciled } from './workflow-continuations.js';
 import { createHash } from 'node:crypto';
 import { evidenceBytes } from '../result-evidence.js';
 import type { ReviewResult } from '../review-results.js';

@@ -990,7 +990,7 @@ async function floorJob(prefix: string) {
   current.request = await asRunner(dir, async () => {
     const store = await checkpointStore(ports, created);
     const start = { stepId: 'implement', attempt: null, iterations: 0, edgeUses: {} };
-    // The facts the earlier gates recorded for this workspace (WorkflowSteps' #facts): no test command, no e2e.
+    // The facts the earlier gates recorded for this workspace (gateFacts): no test command, no e2e.
     const facts = { tests_configured: false, e2e_configured: false, review_enabled: true, claude_review_eligible: true, gate_eligible: true, simplify_due: false };
     await store.initialize(start, { facts, results: {}, usage: { claude_usd: { total: 0, complete: true }, codex_tokens: { total: 0, complete: true } }, now: 0, edgeCapSettings: {} });
     const implement = (await store.beginAttempt(start, STARTED, ['claude'])).position.attempt!;

@@ -12,8 +12,9 @@ import { positionOf } from '../workflow-checkpoint.js';
 import { evaluateSequential, type WorkflowDecision } from '../workflow-evaluator.js';
 import { REVIEW_ROUND_GROUP } from '../workflow-review-input.js';
 import type { EffectiveWorkflow } from '../workflow.js';
-import { keptLedger, LEDGER_CHANGED } from './continuation-effects.js';
-import { attemptProved, latestRound } from './workflow-dispatch-adapters.js';
+import { keptLedger, LEDGER_CHANGED } from './settled-round-evidence.js';
+import { latestRound } from './workflow-dispatch-adapters.js';
+import { attemptProved } from './workflow-continuations.js';
 import { contextOf, implementerStep } from './workflow-dispatch-recovery.js';
 
 // Why a settlement at an escalation has no proof; undefined when it has: the cursor at a completed

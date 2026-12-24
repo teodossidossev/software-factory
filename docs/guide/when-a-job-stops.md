@@ -113,7 +113,7 @@ in the turn table above.
 
 | Code | Card says | What it means | What to do |
 | --- | --- | --- | --- |
-| `mr_push_failed` | Push failed · Push again | `git push origin <branch>` failed or took over 120 s (credentials, network, a rejected push). The MR text stays editable. | Fix the cause in Git's message, then Push again (`sf approve`, or `sf retry`). |
+| `mr_push_failed` | Push failed · Push again | `git push origin <branch>` failed or took over 120 s (credentials, network, a rejected push). Or nothing was sent, because `origin` pushes to another project than the one it fetches from ("origin's push address is …"). The MR text stays editable. | Fix the cause in the message, then Push again (`sf approve`, or `sf retry`). For the push address: `git remote get-url --push --all origin` in the checkout shows it; make it the same project as `git remote get-url origin`. |
 | `mr_push_protected` | Push refused · Open the job | The branch is named `main`, `master` or like the job's base: the factory never pushes there. | On the Merge request screen rename the branch (or change the base), then Approve. |
 
 A failed push of a **handed-over** job does not stop it: the job stays `handed_over` with the error
@@ -191,7 +191,7 @@ job stays `pushed` (or where it was) and the answer says why.
 | `mr_auth_failed` | The host refused the token (401). | Renew the token and its permissions. |
 | `mr_host_error` | The host refused the request (its status and words), or redirected. | Read the host's words. |
 | `mr_host_unreachable` | The host did not answer within 30 s. | Try again later. |
-| `mr_not_mergeable` | The host cannot merge it: a draft, conflicts, failing required checks, missing approvals. | Fix it on the host, then Merge again. |
+| `mr_not_mergeable` | The host cannot merge it: a draft, conflicts, failing required checks, missing approvals. Or its target was changed on the host: it goes into another branch than the job's base, for which it was checked. | Fix it on the host (for a changed target: set it back to the job's base), then Merge again. |
 | `mr_not_open` | The merge request is already merged or closed. | Refresh MR status. |
 | `mr_host_changed` | `origin` now points at another host than the job's merge request. | Restore `origin`, or work on the host directly. |
 | `mr_text_invalid` | The saved MR text breaks the rules, or is not the prepared commit's message. | Fix it on the Merge request screen, or Reset to factory text. |

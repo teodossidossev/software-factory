@@ -142,7 +142,7 @@ test('GitHub: create opens a pull request with the title and body, then reuses i
       pipeline: { state: 'running', text: '2 passed, 1 running', url: 'https://github.com/acme/app/pull/1/checks' },
     });
 
-    assert.deepEqual(await forge.merge(1), { merge_commit: FAKE_MERGE_SHA });
+    assert.deepEqual(await forge.merge(1, 'main'), { merge_commit: FAKE_MERGE_SHA });
     const merge = fake.requests.find((r) => r.method === 'PUT')!;
     assert.equal(merge.path, '/repos/acme/app/pulls/1/merge');
     // Merge method merge; the commit title is left to GitHub.
@@ -150,7 +150,7 @@ test('GitHub: create opens a pull request with the title and body, then reuses i
     assert.deepEqual(await forge.status(1), {
       number: 1, url: 'https://github.com/acme/app/pull/1', state: 'merged', draft: false, mergeable: false, reason: 'it is merged', merge_commit: FAKE_MERGE_SHA, merged_at: fake.mrs[0]!.merged_at,
     });
-    assert.deepEqual(await refusal(forge.merge(1)), { code: 'mr_not_open', message: 'Pull request #1 is merged on GitHub; nothing was merged.' });
+    assert.deepEqual(await refusal(forge.merge(1, 'main')), { code: 'mr_not_open', message: 'Pull request #1 is merged on GitHub; nothing was merged.' });
 
     for (const request of fake.requests) {
       assert.equal(request.headers.authorization, `Bearer ${GH_TOKEN}`);
@@ -206,14 +206,14 @@ test('GitHub: not mergeable (conflicts, a draft, failing required checks) is ref
     const mr = fake.mrs[0]!;
     mr.mergeable = false;
     mr.mergeableState = 'dirty';
-    assert.deepEqual(await refusal(forge.merge(1)), { code: 'mr_not_mergeable', message: 'GitHub cannot merge pull request #1: it has conflicts with main.' });
+    assert.deepEqual(await refusal(forge.merge(1, 'main')), { code: 'mr_not_mergeable', message: 'GitHub cannot merge pull request #1: it has conflicts with main.' });
     mr.mergeable = true;
     mr.mergeableState = 'draft';
     mr.draft = true;
-    assert.deepEqual(await refusal(forge.merge(1)), { code: 'mr_not_mergeable', message: 'GitHub cannot merge pull request #1: it is a draft.' });
+    assert.deepEqual(await refusal(forge.merge(1, 'main')), { code: 'mr_not_mergeable', message: 'GitHub cannot merge pull request #1: it is a draft.' });
     mr.draft = false;
     mr.mergeableState = 'blocked';
-    assert.deepEqual(await refusal(forge.merge(1)), {
+    assert.deepEqual(await refusal(forge.merge(1, 'main')), {
       code: 'mr_not_mergeable',
       message: 'GitHub refused to merge pull request #1: Required status check "test" is failing. (it is blocked: required checks or reviews have not passed).',
     });
@@ -260,15 +260,15 @@ test('GitLab: create (new and reused) with the description, status with the pipe
     });
 
     fake.mrs[0]!.detailed = 'conflict';
-    assert.deepEqual(await refusal(forge.merge(1)), { code: 'mr_not_mergeable', message: 'GitLab cannot merge merge request !1: it has conflicts with the target branch.' });
+    assert.deepEqual(await refusal(forge.merge(1, 'develop')), { code: 'mr_not_mergeable', message: 'GitLab cannot merge merge request !1: it has conflicts with the target branch.' });
     fake.mrs[0]!.detailed = 'ci_must_pass';
     assert.deepEqual((await forge.status(1)).reason, 'its pipeline must succeed first');
     fake.mrs[0]!.detailed = 'checking';
     assert.equal((await forge.status(1)).mergeable, null);
     // GitLab still checking: the merge is tried and the host's refusal shown.
-    assert.deepEqual(await refusal(forge.merge(1)), { code: 'mr_not_mergeable', message: 'GitLab refused to merge merge request !1: Branch cannot be merged.' });
+    assert.deepEqual(await refusal(forge.merge(1, 'develop')), { code: 'mr_not_mergeable', message: 'GitLab refused to merge merge request !1: Branch cannot be merged.' });
     fake.mrs[0]!.detailed = 'mergeable';
-    assert.deepEqual(await forge.merge(1), { merge_commit: FAKE_MERGE_SHA, merged_at: fake.mrs[0]!.merged_at });
+    assert.deepEqual(await forge.merge(1, 'develop'), { merge_commit: FAKE_MERGE_SHA, merged_at: fake.mrs[0]!.merged_at });
     assert.ok(fake.requests.some((r) => r.method === 'PUT' && r.path === '/api/v4/projects/group%2Fsub%2Fapp/merge_requests/1/merge'));
     assert.deepEqual((await forge.status(1)).merge_commit, FAKE_MERGE_SHA);
 
@@ -323,6 +323,66 @@ test('GitLab: deleteBranch deletes the branch with the whole name encoded; gone 
 function opened(number: number, branch: string, base: string, state: FakeMr['state'] = 'open'): FakeMr {
   return { number, branch, base, title: `MR ${number}`, body: '', state, draft: false, mergeable: true, mergeableState: 'clean', detailed: 'mergeable', merge_commit: null };
 }
+
+test('merge: a request that goes into another branch than the one it was checked for, or whose branch the host does not say, is refused without a merge call; back on it, it merges, with the status reads and one merge call', async () => {
+  const head = 'd'.repeat(40);
+  const hosts = {
+    github: {
+      request: 'Pull request #12', name: 'GitHub', put: '/repos/acme/app/pulls/12/merge',
+      reads: ['GET /repos/acme/app/pulls/12', `GET /repos/acme/app/commits/${head}/check-runs?per_page=100`, `GET /repos/acme/app/compare/main...${head}`],
+      merge: { merge_method: 'merge', sha: head },
+      untargeted: { number: 12, html_url: 'https://github.com/acme/app/pull/12', state: 'open', mergeable: true, mergeable_state: 'clean' },
+      draft: 'GitHub cannot merge pull request #12: it is a draft.',
+    },
+    gitlab: {
+      request: 'Merge request !12', name: 'GitLab', put: '/api/v4/projects/acme%2Fapp/merge_requests/12/merge',
+      reads: ['GET /api/v4/projects/acme%2Fapp/merge_requests/12?include_diverged_commits_count=true'],
+      merge: { sha: head },
+      untargeted: { iid: 12, web_url: 'https://gitlab.example/acme/app/-/merge_requests/12', state: 'opened', detailed_merge_status: 'mergeable' },
+      draft: 'GitLab cannot merge merge request !12: it is a draft.',
+    },
+  };
+  for (const kind of ['github', 'gitlab'] as const) {
+    const fake = await startFakeForge(kind, 'acme/app');
+    const { request, name, put, reads, merge, untargeted, draft } = hosts[kind];
+    try {
+      const forge = kind === 'github'
+        ? forgeFor('git@github.com:acme/app.git', forgeSettings({ SF_GITHUB_TOKEN: GH_TOKEN, SF_GITHUB_API: fake.url }))
+        : forgeFor(`${fake.url}/acme/app.git`, forgeSettings({ SF_GITLAB_TOKEN: GL_TOKEN, SF_GITLAB_URL: `${fake.url}/api/v4` }));
+      const mr = opened(12, 'T-1-demo', 'release');
+      fake.mrs.push(mr);
+      const elsewhere = (into: string): { code: string; message: string } => ({
+        code: 'mr_not_mergeable', message: `${request} goes into ${into} on ${name} now, but it was checked for main; nothing was merged. Set its target back to main, or merge it on ${name} yourself.`,
+      });
+      assert.deepEqual(await refusal(forge.merge(12, 'main', head)), elsewhere('release'), kind);
+      // Another target is said before a draft; a branch name is matched whole, with its letter case.
+      mr.draft = true;
+      mr.detailed = 'draft_status';
+      mr.base = 'Main';
+      assert.deepEqual(await refusal(forge.merge(12, 'main')), elsewhere('Main'), kind);
+      // A request that is not open is said before its target.
+      mr.state = 'closed';
+      assert.equal((await refusal(forge.merge(12, 'main'))).code, 'mr_not_open', kind);
+      mr.state = 'open';
+      fake.fail.push({ match: /^GET /, status: 200, body: untargeted });
+      assert.deepEqual(await refusal(forge.merge(12, 'main')), elsewhere('a branch the host does not name'), kind);
+      assert.deepEqual([...new Set(fake.requests.map((r) => r.method))], ['GET'], kind);
+      // The target set back: a draft is refused as such, then the merge goes through.
+      mr.base = 'main';
+      assert.deepEqual(await refusal(forge.merge(12, 'main')), { code: 'mr_not_mergeable', message: draft }, kind);
+      mr.draft = false;
+      mr.detailed = 'mergeable';
+      const before = fake.requests.length;
+      assert.equal((await forge.merge(12, 'main', head)).merge_commit, FAKE_MERGE_SHA, kind);
+      assert.deepEqual(fake.requests.slice(before).map((r) => `${r.method} ${r.path}`), [...reads, `PUT ${put}`], kind);
+      assert.deepEqual(fake.requests.at(-1)!.body, merge, kind);
+      // The target is no field of the status.
+      assert.deepEqual(Object.keys(await forge.status(12)).filter((key) => /target|base/.test(key)), [], kind);
+    } finally {
+      await fake.close();
+    }
+  }
+});
 
 test('findOpen (SF-200): the open merge requests of the branch into the base, newest created first, with GET only; none is []; another branch\'s or base\'s entry is dropped', async () => {
   for (const kind of ['github', 'gitlab'] as const) {
@@ -435,16 +495,16 @@ test('merge time: a valid time is kept verbatim; a missing or malformed one is a
 
       if (kind === 'github') {
         // GitHub's PUT answers sha, merged and message only.
-        const merged = await forge.merge(2);
+        const merged = await forge.merge(2, 'main');
         assert.deepEqual(merged, { merge_commit: FAKE_MERGE_SHA });
         assert.equal(Object.hasOwn(merged, 'merged_at'), false);
       } else {
         fake.mergeReplyTime = { merged_at: '2026-11-03T12:30:00.5+02:00' };
-        assert.deepEqual(await forge.merge(2), { merge_commit: FAKE_MERGE_SHA, merged_at: '2026-11-03T12:30:00.5+02:00' });
+        assert.deepEqual(await forge.merge(2, 'main'), { merge_commit: FAKE_MERGE_SHA, merged_at: '2026-11-03T12:30:00.5+02:00' });
         for (const time of [{}, { merged_at: null }, { merged_at: '2026-02-30T10:00:00Z' }, { merged_at: '2026-11-03T10:00:00' }]) {
           fake.mrs.push(opened(fake.mrs.length + 1, 'T-1-demo', 'main'));
           fake.mergeReplyTime = time;
-          assert.deepEqual(await forge.merge(fake.mrs.length), { merge_commit: FAKE_MERGE_SHA }, JSON.stringify(time));
+          assert.deepEqual(await forge.merge(fake.mrs.length, 'main'), { merge_commit: FAKE_MERGE_SHA }, JSON.stringify(time));
         }
       }
 

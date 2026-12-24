@@ -1580,6 +1580,57 @@ test('SF-378 MR preparation e2e: a change with nothing to commit fails its commi
   }
 });
 
+test('an origin that pushes to another project: Approve stops with mr_push_failed, names host and path only and sends nothing; once the address is repaired, Push again pushes', async () => {
+  const world = await mrWorld('mr-foreign-push');
+  git(world.repo, 'remote', 'set-url', 'origin', 'https://github.com/acme/app.git');
+  git(world.repo, 'remote', 'set-url', '--push', 'origin', 'https://user:hunter2@gitlab.invalid/acme/app.git');
+  const error = {
+    code: 'mr_push_failed',
+    message: `refusing to push ${BRANCH}: origin's push address is gitlab.invalid/acme/app, but its fetch address is github.com/acme/app. Make both the same project in your checkout, then push again; or push it yourself.`,
+  };
+  assert.deepEqual(await world.execution.approve('app', 'T-1'), { state: 'needs_human', branch: BRANCH, error });
+  const stopped = (await world.jobs.read('app', 'T-1'))!;
+  assert.deepEqual([stopped.state, stopped.error, stopped.prepared_commit, stopped.worktree], ['needs_human', error, world.prepared, world.worktree]);
+  assert.equal(git(world.origin, 'branch', '--list', BRANCH), '');
+  assert.doesNotMatch(await allText(world.env.state), /hunter2/);
+
+  git(world.repo, 'remote', 'set-url', '--push', 'origin', world.origin);
+  assert.equal((await world.execution.retryMr('app', 'T-1')).state, 'pushed');
+  assert.equal(git(world.origin, 'rev-parse', BRANCH).trim(), world.prepared);
+  assert.deepEqual(await deliveryRows(world.jobs), [['push', 1, 'fail', 'push failed'], ['push', 1, 'pass', null]]);
+});
+
+test('sf mr merge of a request whose target was changed on the host after it was opened: refused with mr_not_mergeable, no merge sent; the job stays pushed with its open request and its branch on the host; back on its base, it merges', async () => {
+  const fake = await startFakeForge('github', 'acme/app');
+  const { env, repo, origin, jobs, execution, prepared } = await mrWorld('mr-retargeted', {}, { githubToken: TOKEN, githubApi: fake.url });
+  await envFile(env, [`SF_GITHUB_TOKEN=${TOKEN}`, `SF_GITHUB_API=${fake.url}`]);
+  git(repo, 'remote', 'set-url', 'origin', 'https://github.com/acme/app.git');
+  git(repo, 'remote', 'set-url', '--push', 'origin', origin);
+  const { served } = await serveLogged(env);
+  try {
+    const created = await runCli(env, ['mr', 'create', 'app', 'T-1']);
+    assert.equal(created.code, 0, created.stderr);
+    const before = await jobs.read('app', 'T-1');
+    fake.mrs[0]!.base = 'release';
+    const refused = await runCli(env, ['mr', 'merge', 'app', 'T-1']);
+    assert.equal(refused.code, 1);
+    assert.match(refused.stderr, /^sf: Pull request #1 goes into release on GitHub now, but it was checked for main; nothing was merged\. Set its target back to main, or merge it on GitHub yourself\.$/m);
+    // The CLI shows the message; the code beside it.
+    assert.equal((await refusal(execution.mergeMergeRequest('app', 'T-1'))).code, 'mr_not_mergeable');
+    assert.deepEqual(await jobs.read('app', 'T-1'), before);
+    assert.deepEqual([before!.state, before!.mr?.state, fake.mrs[0]!.state], ['pushed', 'open', 'open']);
+    assert.equal(git(origin, 'rev-parse', BRANCH).trim(), prepared);
+    assert.deepEqual(fake.requests.filter((r) => r.method === 'PUT' || r.method === 'DELETE'), []);
+
+    fake.mrs[0]!.base = 'main';
+    assert.equal((await runCli(env, ['mr', 'merge', 'app', 'T-1'])).code, 0);
+    assert.deepEqual([(await jobs.read('app', 'T-1'))!.mr?.state, fake.deleted], ['merged', ['T-1-change-readme']]);
+  } finally {
+    await stop(served);
+    await fake.close();
+  }
+});
+
 test('SF-378 the push: the host failing after the send leaves the job pushed with a passing push result; a send the origin rejects records a failure', async () => {
   const fake = await startFakeForge('github', 'acme/app');
   try {

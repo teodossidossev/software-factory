@@ -35,13 +35,14 @@ export interface MrLandingPorts {
   notice: NoticePort;
 }
 
-// The merge, under the lock: the host merges (head: the commit the merge check tested), the record
+// The merge, under the lock, only into the job's base, which the request was opened for: the host
+// merges (head: the commit the merge check tested), the record
 // becomes merged with its merge commit and the host's merge time when known (a time the record
 // already holds stays: the first one recorded), the merged event goes
 // out at the time the merge returned, and the pushed branch is deleted on the host.
 export async function landMergeRequest(ports: MrLandingPorts, job: Job & { mr: JobMr }, forge: Forge, head: string | undefined): Promise<{ state: JobState; branch: string; mr: JobMr; remote_branch: RemoteBranch }> {
   const { store, notice } = ports;
-  const merged = await forge.merge(job.mr.number, head);
+  const merged = await forge.merge(job.mr.number, job.base, head);
   const observed = now();
   const mergedAt = job.mr.merged_at ?? merged.merged_at ?? await statusTime(job, forge);
   const next: Job = { ...job, mr: { ...job.mr, state: 'merged', merge_commit: merged.merge_commit, ...(mergedAt !== undefined ? { merged_at: mergedAt } : {}) } };

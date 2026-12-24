@@ -4451,7 +4451,7 @@ sandbox (ADR-0005): inside it, `git rebase` could not unlink the sandbox's place
    | Code | Meaning |
    |---|---|
    | `mr_push_protected` | the branch is `main`, `master` or the job's base: nothing is pushed there directly, every change goes through a merge request |
-   | `mr_push_failed` | `git push origin <branch>:<branch>` failed (120 s; stderr in the message), or the job's Git LFS objects could not be pushed: git-lfs missing, `.lfsconfig` changed by the job or not the base's in the checkout, `git lfs push` failed |
+   | `mr_push_failed` | `git push origin <branch>:<branch>` failed (120 s; stderr in the message), or the job's Git LFS objects could not be pushed: git-lfs missing, `.lfsconfig` changed by the job or not the base's in the checkout, `git lfs push` failed; or a push address of `origin` is neither of its fetch address's project nor a folder on this machine, or cannot be read: nothing is sent, and the message names host and path of both where they can be read |
 
 8. `sf mr create` (or the dashboard's Create merge request, SF-048): for a `pushed` job, opens a
    pull request (GitHub) or merge request (GitLab) from the branch (`<continues>` for a job with
@@ -4564,7 +4564,7 @@ sandbox (ADR-0005): inside it, `git rebase` could not unlink the sandbox's place
    | `mr_auth_failed` | the host refused the token (401); the message names the variable, never the token |
    | `mr_host_error` | the host refused the request (its status and words), or answered with a redirect, which is never followed |
    | `mr_host_unreachable` | the host did not answer (30 s) |
-   | `mr_not_mergeable` | the host cannot merge it: a draft, conflicts, failing required checks, ...; the host's reason in the message |
+   | `mr_not_mergeable` | the host cannot merge it: a draft, conflicts, failing required checks, ...; the host's reason in the message. Or it goes into another branch than the job's base now (its target was changed on the host), or the host does not say into which: no merge is sent |
    | `mr_check_failed` | the merge check refused it: the change conflicts, or its tests fail, on the base as it is now, or the base keeps moving; nothing merged |
    | `mr_not_open` | the merge request is merged or closed on the host |
    | `mr_host_changed` | the job's merge request is on another host than the checkout's origin now is |

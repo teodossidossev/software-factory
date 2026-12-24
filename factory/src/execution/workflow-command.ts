@@ -36,6 +36,7 @@ import { authorizedAccept, commandFacts, comparisonRetryFrom, continuationAction
 import { attemptProved, openContinuation, ownedRequest } from './workflow-continuations.js';
 import { contextOf, RECOVERY_INVALID, RECOVERY_INVALID_MESSAGE, type Recovery, stopInvalidRecovery, validateRecovery, type WorkflowPorts } from './workflow-dispatch-recovery.js';
 import { settleNative, type SettlementContinuations } from './workflow-dispute-settlement.js';
+import { againDecision } from './workflow-escalation-settlement.js';
 import { settleActive } from './workflow-sessions.js';
 
 type Command = Exclude<RunnerRequest, { kind: 'turn' }>;
@@ -60,8 +61,9 @@ export interface CommandSite {
 // on, never staged again. Any other decision is staged and applied once under command:<kind>:<attempt>,
 // and published (a stop with its row's error, a move between phases with its transition, the
 // decision's ID on job.json). A miss (undeclared, no current result, no edge that matches) is, for a
-// message at a stop or to a finished job, the entry (enter); every other miss is the classic command's (fallback: the
-// dispatch pins the run at the handler's first change). requestId: the runner request's ID (a Say's
+// message at a stop or to a finished job, the entry (enter), and for Retry review the round once more
+// (again); every other miss is the classic command's (fallback: the dispatch pins the run at the
+// handler's first change). requestId: the runner request's ID (a Say's
 // owned request). Only under the job's lock.
 export async function routeCommand(site: CommandSite, scope: { workspace: string; ticket: string }, request: Command, kind: CommandKind, requestId?: string): Promise<CommandRoute> {
   const { ports } = site;
@@ -87,14 +89,15 @@ export async function routeCommand(site: CommandSite, scope: { workspace: string
   const optedRetry = await optedRetryAt(ports, current, kind, checkpoint, declared);
   // A classic handler past the frozen budget would launch more work: refused, the cost stop Stop-only (refuseOverBudget).
   const fallback = async (): Promise<{ kind: 'fallback' }> => (await refuseOverBudget(jobs, current, snapshot, checkpoint), { kind: 'fallback' } as const);
-  // A settlement at a review_disputed or an escalated stop stays on the frozen workflow (settleNative: its reply, or undefined for the classic handler below).
+  // A settlement stays on the frozen workflow (settleNative: its reply, or undefined for the classic handler below).
   const settled = !declared && checkpoint !== undefined && request.kind === 'settle' ? await settleNative(ports, site.continuations(), current, { snapshot, store, checkpoint }, request) : undefined;
   if (settled !== undefined) return settled;
-  if (checkpoint === undefined || checkpoint.superseded !== undefined || (!declared && kind !== 'say')) {
+  if (checkpoint === undefined || checkpoint.superseded !== undefined || (!declared && kind !== 'say' && kind !== 'review')) {
     // The classic handler of a command the workflow does not declare: the dispatch runs it with the run's pin (command) recorded at its first change (Core.pinOnFirstChange).
     return fallback();
   }
-  const missed = async (): Promise<CommandRoute> => (request.kind === 'say' ? await enter(site, current, request.message, { ...recovery, checkpoint }, requestId) : undefined) ?? fallback();
+  const missed = async (): Promise<CommandRoute> => (request.kind === 'say' ? await enter(site, current, request.message, { ...recovery, checkpoint }, requestId)
+    : request.kind === 'review' ? await again(site, current, { ...recovery, checkpoint }) : undefined) ?? fallback();
   const stop = originalStop(current, checkpoint);
   const open = await openContinuation(ports, current, checkpoint, kind, stop, requestId);
   if (open !== undefined) {
@@ -268,6 +271,28 @@ async function enter(site: CommandSite, job: Job, message: string, { snapshot, s
   return { kind: 'continue', key };
 }
 
+// Retry review that no declared review edge takes (its guard proved the review_failed stop): the
+// iteration's round once more in a new attempt (againDecision), staged; the classic handler is its
+// adapter and removes both stored verdicts. Undefined where the command keeps the classic route: on a run
+// the selector gives to the classic engine, and where againDecision has none. Refused before anything is
+// staged: past the frozen budget, and with a bound result of the source that does not read back.
+async function again(site: CommandSite, job: Job, { snapshot, store, checkpoint }: Recovery & { checkpoint: WorkflowCheckpointV1 }): Promise<CommandRoute | undefined> {
+  const { ports } = site;
+  const { jobs } = ports.store;
+  const { error: stop } = job;
+  const decision = stop === undefined || runEngine(site.select, job) !== 'workflow' ? undefined : againDecision({ snapshot, checkpoint });
+  if (stop === undefined || decision === undefined) {
+    return undefined;
+  }
+  await refuseOverBudget(jobs, job, snapshot, checkpoint);
+  if (!(await attemptProved(jobs.dir(job.workspace, job.ticket), checkpoint))) {
+    return refuseUnproved(ports, job);
+  }
+  const key = commandKey('review', checkpoint.position.attempt);
+  await stage(store, key, job, { action: 'rerun_review', stop: { code: stop.code, message: stop.message }, decision });
+  return { kind: 'continue', key };
+}
+
 // The Implementer step a message enters, by its action's handler: fix once the run published an
 // iteration, implement before, the other handler when that one has no eligible step. Of a handler's
 // eligible steps (fix_due true for fix: the message is what the Fix is due for): the cursor's, else the
@@ -386,7 +411,7 @@ export async function retireSource(ports: WorkflowPorts, job: Job, store: Workfl
 }
 
 // What the cursor still has active interrupted, its group after its children, before a decision moves it
-// (an entry's source, a Guard Fix's: workflow-guard-fix.ts), once the caller has charged the ended
+// (an entry's source, a new round's or a settlement's: applyContinuation, a Guard Fix's: workflow-guard-fix.ts), once the caller has charged the ended
 // sessions (settleActive). A completed attempt keeps its record and evidence. An attempt whose sessions
 // were charged adds nothing more; one without any leaves its providers' totals incomplete (unknown). An
 // effect that may have run refuses the interruption (the store's checkpoint_conflict). Inert for what an

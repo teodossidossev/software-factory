@@ -4,7 +4,8 @@
 // A continuation kept with an intent runs in its journal (src/execution/continuation-journal.ts):
 // the Abort's state change, the classic route's restored stop (job_write restore_stop) and, where the
 // workflow routes its command by no edge, the native command run pinned (job_write pin), a settlement's ledger (ledger settle) and its events
-// (event user_action/settle/<id>), the going on's restored stop and its publication. It is finalized
+// (event user_action/settle/<id>), a new round's removed verdicts (review_reset review and gate), the
+// going on's restored stop and its publication. It is finalized
 // (continued_at and the request's continued, in one write) once its saved branch reached
 // publication and every effect has its proof. The pickup resumes it from the saved resolution
 // (resumeDecisions), with no answer given again; a second pickup finds it finalized and adds nothing.
@@ -56,6 +57,7 @@ import { settleActive } from './workflow-sessions.js';
 import { workflowRetryRequest } from './e2e-baseline.js';
 import { admitResolution, disputeRoutes, isSettlement, resolutionPlan, type SettlementContinuations, takesSettlement } from './workflow-dispute-settlement.js';
 import { carrySettlement, resumeSettledRound } from './workflow-settlement-handoff.js';
+import { againDecision, enterAgain, runsAgain, startAgain } from './workflow-escalation-settlement.js';
 import { carryingDecisions, CLASSIC_ROUTES, causeCode, DECISION_REQUESTED, type DecisionContinuations, decisionMessage, decisionRequestFor, recheck, type Resolved } from './workflow-decisions.js';
 
 const refused = (message: string): FactoryError => new FactoryError('invalid_state', message);
@@ -74,8 +76,8 @@ type Store = Awaited<ReturnType<typeof validateRecovery>>['store'];
 // declared settle's or rerun's decision staged as decision:<resolution ID>, or a classic-route or stop
 // continuation kept under that key. Every consumed answer keeps its continuation, with the stop it
 // answers as natively published: stop (Core's Abort), a classic-route action (its command, by
-// answerRoute), a settlement or rerun the workflow takes (its decision staged under the same key) or goes
-// on classic (pinned). journaled: its journal (src/execution/continuation-journal.ts) persisted with
+// answerRoute), a settlement or rerun the workflow takes (its decision staged under the same key: a
+// declared edge's, or a rerun's new round, againDecision) or goes on classic (pinned). journaled: its journal (src/execution/continuation-journal.ts) persisted with
 // the consumption, before it is applied; else (a confirmed batch's member applied in place) none.
 // inPlace: sibling answers consumed and carried out in the same write (carrySiblings). The workflow
 // decision it staged, if any.
@@ -84,7 +86,10 @@ export async function consumeAnswer(job: Job, store: Store, checkpoint: Workflow
   const going = goingOn(handler);
   // Under the frozen fuse's caps (budgetIn: the store's verified snapshot), as the evaluator applies them everywhere.
   const evaluated = going === undefined ? undefined : evaluateCommand(workflow, positionOf(checkpoint), going, contextOf(checkpoint, Date.now(), await budgetIn(store)));
-  const decided = evaluated?.kind === 'decision' ? evaluated.decision : undefined;
+  // A dispute's or an escalation's rerun that no declared edge takes: the round once more on the frozen workflow (againDecision). Never a
+  // follow-up's, which answers another stop, nor a batch member's applied in place, which has no journal to run in.
+  const again = going === 'review' && evaluated?.kind !== 'decision' && journaled && isDispute(request) && checkpoint.superseded === undefined;
+  const decided = evaluated?.kind === 'decision' ? evaluated.decision : again ? againDecision({ snapshot: (await store.snapshot())!, checkpoint }) : undefined;
   const original_stop = { code: request.stop_code, message: request.stop_message ?? decisionMessage(job) };
   const kept = { action: handler as ContinuationAction, original_stop, continued_at: null, ...(journaled ? { intent: { iteration: job.iteration, effects: [] } } : {}) };
   const record: ContinuationRecord = handler === 'stop' ? { ...kept, route: 'stop' }
@@ -270,13 +275,14 @@ async function finish(ports: WorkflowPorts, job: Job, store: Store, key: string,
 export async function continueWith(ports: WorkflowPorts, continuations: SettlementContinuations, job: Job, store: Store, request: WorkflowDecisionRequestV1, resolution: WorkflowDecisionResolution, result: Resolved['result']): Promise<Resolved> {
   const key = `decision:${resolution.id}`;
   const carried = await withJournal(ports.store.jobs, ports.settings.config.stateDir, job, key, () => carryOut(ports, continuations, job, store, request, resolution, result));
-  const settlement = (await store.load())?.continuations?.[key];
-  const payload = settlement?.action === 'settle_findings' ? (await store.snapshot())?.payload : undefined;
-  if (payload === undefined || !isSettlement(settlement, payload)) {
+  const record = (await store.load())?.continuations?.[key];
+  const payload = record?.action === 'settle_findings' || record?.action === 'rerun_review' ? (await store.snapshot())?.payload : undefined;
+  const again = payload !== undefined && runsAgain(record, payload.workflow);
+  if (payload === undefined || (!again && !isSettlement(record, payload))) {
     return carried;
   }
-  // The round a settlement went to (a dispute's stored one, or an escalation's to start), outside its journal.
-  await resumeSettledRound(ports, continuations, job, key);
+  // The round a rerun entered, or the one a settlement went to (a dispute's stored one, or an escalation's to start), outside its journal.
+  await (again ? startAgain(ports, continuations.resumeRound, job, key) : resumeSettledRound(ports, continuations, job, key));
   return { ...carried, result: { ...carried.result, state: (await ports.store.job(job.workspace, job.ticket)).state } };
 }
 
@@ -429,8 +435,9 @@ export async function classicRouteEnded(ports: WorkflowPorts, given: Job, reques
 }
 
 // The job going on after a settlement or for the round again: a declared command's decision
-// (staged with the consumption under decision:<resolution ID>, applied and published once), else
-// the classic going on (TurnsPart.goOn) with the run's pin. Only once: a job no longer at its
+// (staged with the consumption under decision:<resolution ID>, applied and published once); a rerun's
+// new round on the frozen workflow (staged so too: enterAgain; continueWith starts it); else the
+// classic going on (TurnsPart.goOn) with the run's pin. Only once: a job no longer at its
 // decision stop (nor at the stop's own code, restored by a going on that was cut off) went on
 // already.
 async function goOn(ports: WorkflowPorts, continuations: DecisionContinuations, job: Job, store: Store, ledger: LedgerEntry[], kind: 'settle' | 'review', code: string, resolutionId: string): Promise<void> {
@@ -449,7 +456,9 @@ async function goOn(ports: WorkflowPorts, continuations: DecisionContinuations, 
     decision = evaluated.decision;
     await store.stageDecision(id, decision);
   }
-  if (decision !== undefined) {
+  if (runsAgain(checkpoint!.continuations?.[id], snapshot.payload.workflow)) {
+    await enterAgain(ports, restored, id);
+  } else if (decision !== undefined) {
     await store.applyDecision(id);
     await continuations.publish(restored, snapshot.payload.workflow, id, decision);
   } else {

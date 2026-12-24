@@ -13,7 +13,7 @@ import { existsSync } from 'node:fs';
 import { jobEngine } from './workflow-dispatch.js';
 import { place } from '../workflow-graph.js';
 import { isGroup } from '../workflow-schema.js';
-import { messageEntry, retireSource, settleAnsweredSay, withdrawStaged } from './workflow-command.js';
+import { closeCursor, messageEntry, retireSource, settleAnsweredSay, withdrawStaged } from './workflow-command.js';
 import { handedSays, heldSay, owedSays, requeueSay, retireSay, type RunnerRequest, sayDelivered, sayScope } from '../runner.js';
 import { atOriginalStop, repairEffects, settleDecisionJournals, settleJournal } from './continuation-effects.js';
 import { journalDone } from './continuation-journal.js';
@@ -22,6 +22,7 @@ import { budgetOf } from '../workflow-checkpoint-budget.js';
 import { planParallel } from '../workflow-parallel.js';
 import { checkpointStore, contextOf, validateRecovery, type WorkflowPorts } from './workflow-dispatch-recovery.js';
 import { SETTLE_KEY, settlementOutstanding } from './workflow-dispute-settlement.js';
+import { settleActive } from './workflow-sessions.js';
 import { triageOutstanding } from './workflow-last-review-triage.js';
 import { usageKeysOf } from './workflow-dispatch-adapters.js';
 
@@ -43,9 +44,11 @@ export async function attemptProved(jobDir: string, checkpoint: WorkflowCheckpoi
 // it with its decision in one write; the classic handler is its adapter, Core.continueOnFirstChange):
 // at the handler's first change its decision is applied (charging nothing: a command edge), the
 // destination's attempt begun at the cursor (a parallel group with its frozen plan) and recorded
-// as its destination_attempt; inert once recorded. A message's entry (workflow-command.ts), while it is
-// the staged decision, proves its request and its source again and closes what its stop left running
-// first (retireSource). Only in the runner, as the lock's owner.
+// as its destination_attempt; inert once recorded. While its decision is staged, what its stop left
+// running is closed first: a message's entry (workflow-command.ts) proves its request and its source
+// again (retireSource); a new round (Retry review, a rerun_review answer) and a settlement leave a round
+// that may still be open (settleActive, then closeCursor; inert at a completed attempt). Only in the
+// runner, as the lock's owner.
 export async function applyContinuation(ports: WorkflowPorts, job: Job, key: string): Promise<void> {
   const { snapshot, store, checkpoint } = await validateRecovery(ports, job);
   const record = checkpoint?.continuations?.[key];
@@ -54,7 +57,13 @@ export async function applyContinuation(ports: WorkflowPorts, job: Job, key: str
   }
   const workflow = snapshot.payload.workflow;
   const applied = checkpoint.decisions.applied.includes(key);
-  await (checkpoint.decisions.pending?.id === key && messageEntry(record) ? retireSource(ports, job, store, workflow, record) : undefined);
+  const staged = checkpoint.decisions.pending?.id === key;
+  if (staged && messageEntry(record)) {
+    await retireSource(ports, job, store, workflow, record);
+  } else if (staged && (record.action === 'rerun_review' || record.action === 'settle_findings')) {
+    await settleActive(ports.store.jobs, job, store, workflow);
+    await closeCursor(store);
+  }
   let current = applied ? checkpoint : await store.applyDecision(key);
   const decision = record.decision;
   if (decision.kind === 'needs_human' || decision.kind === 'wait' || decision.to === null || current.position.stepId !== decision.to) {
@@ -119,12 +128,15 @@ export async function settleContinuation(ports: WorkflowPorts, job: Job, key: st
 const openKeys = (checkpoint: WorkflowCheckpointV1): string[] => Object.entries(checkpoint.continuations ?? {})
   .filter(([key, record]) => key.startsWith('command:') && record.route === 'workflow' && record.continued_at === null && (key.startsWith(SETTLE_KEY) || checkpoint.decisions.applied.includes(key))).map(([key]) => key);
 
+// Whether a continuation is Retry review's: told by its key, since a rerun_review answer's has the same action.
+const reviewsAgain = (key: string): boolean => key.startsWith('command:review:');
+
 // The job's unreconciled stock continuations (openKeys), wherever the cursor went since: the guards
 // of their stop (refusePendingDecision) hold until the runner reconciles them (pickUpContinuations,
 // reconcileAtGate), a Say's only until its delivery is proved (sayDelivered; records: its record
 // too, what a pickup still carries out). None for a classic run or a job without a checkpoint; a run pinned since keeps its journaled ones,
-// and records counts each consumed decision's journal not finalized too (an aborted job's among them), and a message's entry cut off
-// between its staging and its first change (its job still at its stop): sf serve's pickup starts its runner.
+// and records counts each consumed decision's journal not finalized too (an aborted job's among them), and a message's entry or a
+// Retry review (reviewsAgain) cut off between its staging and its first change (its job still at its stop): sf serve's pickup starts its runner.
 export async function unreconciled(ports: WorkflowPorts, job: Job, records = false): Promise<string[]> {
   if ((ports.settings.engine ?? jobEngine)(job) !== 'workflow' || !existsSync(join(ports.store.jobs.dir(job.workspace, job.ticket), CHECKPOINT_FILE))) {
     return [];
@@ -132,7 +144,7 @@ export async function unreconciled(ports: WorkflowPorts, job: Job, records = fal
   const { checkpoint, snapshot } = await validateRecovery(ports, job);
   const pinned = job.workflow_superseded !== undefined || checkpoint?.superseded !== undefined;
   const decisions = Object.entries(checkpoint?.continuations ?? {}).filter(([key, record]) => records && key.startsWith('decision:') && record.intent !== undefined && record.continued_at === null).map(([key]) => key);
-  const entries = Object.entries(checkpoint?.continuations ?? {}).filter(([key, record]) => records && !pinned && messageEntry(record) && record.intent !== undefined && record.continued_at === null
+  const entries = Object.entries(checkpoint?.continuations ?? {}).filter(([key, record]) => records && !pinned && (messageEntry(record) || reviewsAgain(key)) && record.intent !== undefined && record.continued_at === null
     && checkpoint!.decisions.pending?.id === key && atOriginalStop(job, checkpoint!, record, key)).map(([key]) => key);
   const keys = [...(checkpoint === undefined || TERMINAL_STATES.includes(job.state) ? [] : openKeys(checkpoint)).filter((key) => !pinned || checkpoint!.continuations![key]!.intent !== undefined), ...decisions, ...entries];
   // A legacy Say's record alone waits once delivered (for the turn's gate or a pickup): it guards nothing more. A journaled continuation guards until it is finalized,
@@ -181,8 +193,9 @@ export async function reconcileAtGate(ports: WorkflowPorts, job: Job, checkpoint
   return open;
 }
 
-// The command a continuation's action answers (a Skip is the simplification's Accept).
-const commandOfAction = (action: string): string => (action === 'skip' ? 'accept' : action);
+// The command a continuation's action answers (a Skip is the simplification's Accept, a new round Retry review's).
+const COMMANDS: Readonly<Record<string, string>> = { skip: 'accept', rerun_review: 'review' };
+const commandOfAction = (action: string): string => COMMANDS[action] ?? action;
 
 // A command's unfinished stock continuation, carried on instead of staging another (the command again
 // after a runner that ended mid-handler, or the pickup's Say put back on the queue): an applied one
@@ -222,8 +235,12 @@ export async function ownedRequest(jobDir: string, requestId: string | undefined
 // classic command: the runner's), outside the operation lock, which the handler takes itself.
 export type ReplayContinuation = (job: Job, key: string, request: Exclude<RunnerRequest, { kind: 'turn' }>) => Promise<unknown>;
 
-// The native command a continuation's action re-issues (a Say with its own held message).
-function replayRequest(record: ContinuationRecord, held: { message: string } | undefined): Exclude<RunnerRequest, { kind: 'turn' }> | undefined {
+// The native command a continuation re-issues (Retry review by its key, a Say with its own held message);
+// none for an answer's own, which resumeDecisions carries on.
+function replayRequest(key: string, record: ContinuationRecord, held: { message: string } | undefined): Exclude<RunnerRequest, { kind: 'turn' }> | undefined {
+  if (reviewsAgain(key)) {
+    return { kind: 'review' };
+  }
   if (record.action === 'say') {
     return held === undefined ? undefined : { kind: 'say', message: held.message };
   }
@@ -289,7 +306,7 @@ export async function pickUpContinuations(ports: WorkflowPorts, job: Job, checkp
       }
       continue;
     }
-    const again = replayRequest(record, owned);
+    const again = replayRequest(key, record, owned);
     if (again === undefined || (request !== undefined && handedSays.has(request))) {
       continue;
     }

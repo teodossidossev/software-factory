@@ -138,6 +138,14 @@ bindings:
         effort: SF_REVIEW_EFFORT
         max_turns: SF_REVIEW_MAX_TURNS
         skill: last_review_skill
+    # A workspace's own step after implement (insert_after); no step here uses it.
+    skill:
+      executor: claude
+      handler: skill
+      settings:
+        model: SF_REVIEW_MODEL
+        effort: SF_REVIEW_EFFORT
+        max_turns: SF_REVIEW_MAX_TURNS
     evidence:
       executor: builtin
       handler: evidence

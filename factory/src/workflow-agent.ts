@@ -53,7 +53,7 @@ export const EFFORT_LADDERS: Readonly<Record<string, readonly string[]>> = { cla
 
 // The launches that take a model: the action handler of each, and the agent executor's handler it runs on.
 export const MODEL_LAUNCHES = {
-  implement: 'claude', fix: 'claude', mr_text: 'claude', claude_review: 'claude', codex_gate: 'codex', simplify: 'claude', last_review: 'claude',
+  implement: 'claude', fix: 'claude', mr_text: 'claude', claude_review: 'claude', codex_gate: 'codex', simplify: 'claude', last_review: 'claude', skill: 'claude',
 } as const;
 export type ModelLaunch = keyof typeof MODEL_LAUNCHES;
 

@@ -880,9 +880,24 @@ the switch decides the engine of jobs claimed after it, and a job keeps the engi
   whose `workflow:` names another template or whose `overrides:` change a step's `executor` or
   `enabled` is refused (`workflow_routing_variant`); `model`, `effort` and `skills` overrides are
   allowed (a step's skills never change the routing).
+- **A step of a workspace's own** (ADR 0006, amendment 2026-12-24; `src/execution/own-step.ts`). A
+  settings file inserts it with `insert_after` right after `implement`, with `executor: claude`,
+  `action: skill` and at least one skill: a read-only Claude session, the last review's in its tools,
+  sandbox and answer, reads the version Implement ended with. `findings` says where its comments of the
+  kind `change` lead: `fix` (also when the field is absent) to one Fix before the reviews, by the
+  transition `<id>-fix` that the loader adds after the template's; `comments` nowhere, they stay on the
+  job's page. Only such a step takes `findings`, and a workspace's file may change it on a step the
+  shared file inserts. `model`, `effort` and `timeout_ms` default to `SF_REVIEW_MODEL`,
+  `SF_REVIEW_EFFORT` and 10 minutes. The step has no `session`, `hooks`, `principles`, `escalate`,
+  `budget` or `floor`, and there is at most one. It runs only on the workflow engine, not with
+  `SF_REVIEW=off`. What it says is redacted, recorded per session (`skill.result-<attempt>.json`, an
+  `own_step` event) and, for a session that was cut, not used. Without a valid answer the job stops at
+  `review_failed`: Retry review runs the step again, a message begins a Fix instead. A Fix of its
+  comments that cannot start stops the job there too, and both then send that Fix; so does a failed
+  write of the checkpoint once the answer is recorded, and both then go on from that answer.
 - **Skill selection.** The steps whose launch uses skills (`implement`, `fix`, `mr_text`,
-  `claude_review`, `codex_gate`) may name an ordered list of installed skills (`skills:`, the names
-  `sf skills` lists; ADR 0006 Part 4B): the template's list, the shared settings file's, an overlay's
+  `claude_review`, `codex_gate`, and a workspace's own step, which needs one) may name an ordered list
+  of installed skills (`skills:`, the names `sf skills` lists; ADR 0006 Part 4B): the template's list, the shared settings file's, an overlay's
   `steps.<id>.skills` and a Task's `overrides: <step>:skills=<name>+<name>` each replace it whole,
   and `[]` gives the step none. A step without a list uses its role's (section The agents' skills),
   whatever the others have. It is the same on both engines. Every claim (Start, the run queue,
@@ -1403,6 +1418,11 @@ Version 27: an iteration's folder may hold results of the kind `skill`
 may bind one, and the event log may hold `own_step` events; an older factory leaves such a result
 out and refuses a checkpoint bound to one. Its migration from 26 changes nothing, since a job
 without them ran no such step.
+
+Version 28: a job's `workflow.snapshot.json` may hold a workspace's own step (an action with the
+handler `skill`, a step's `findings` and its transition `<id>-fix`); an older factory's check
+refuses such a snapshot. Its migration from 27 changes nothing, since a snapshot without one has no
+such step to run.
 
 A new file or event that no older factory reads, and that changes the meaning of nothing it does
 read, is not a change of the format. So SF-128 kept `STATE_VERSION` at 1: its `tests-<N>.json`
@@ -2522,7 +2542,9 @@ ended. A restart of `sf serve` therefore leaves a working job working.
   schema. The JSONL on stdout gives the usage of `turn.completed` (`input_tokens`,
   `cached_input_tokens`, `output_tokens`) and the `error` events; stderr is kept, bounded, for the
   failure message.
-- The round (`startReview`): the gate level is decided and recorded first; then each reviewer of
+- The round (`startReview`): a workspace's own step after Implement that has not ended yet runs first,
+  in place of the round, which begins only when that step leads to it (`src/execution/own-step.ts`).
+  Else the gate level is decided and recorded first; then each reviewer of
   the round without a kept verdict of the iteration starts (a kept failure counts as none), both
   together, as one running review whose one abort cancels both; with both verdicts kept the
   outcome applies at once. The sessions run outside the lock. Each end writes its record and event

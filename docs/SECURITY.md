@@ -449,7 +449,10 @@ refused), and the factory's test command passed in a sandbox without network on 
   its commit: none is committed, and so none is handed over or pushed, unless that review ran and
   succeeded; a run that fails runs once more, and a second failure stops the job before the commit
   (`last_review_failed`). A quick fix after it is bounded (`SF_QUICK_FIX_MAX_LINES`,
-  `SF_QUICK_FIX_MAX_FILES`, no sensitive path) and not reviewed again.
+  `SF_QUICK_FIX_MAX_FILES`, no sensitive path) and not reviewed again. A workspace's own step after
+  Implement (`action: skill` in its workflow file) runs with the same rights: it reads with the same
+  tools and denials and changes nothing, its answer is redacted, and only its comments that ask for a
+  change go to the Implementer, as a Fix.
 - **The factory writes into the worktree through no link.** The Task file it copies into the
   worktree's `.software-factory/`, and the ticket's images there, are written by a rename into a
   folder of its own: a link the Implementer put at `.software-factory/`, at the Task file or at

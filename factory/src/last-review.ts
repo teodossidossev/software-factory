@@ -3,7 +3,9 @@
 // workspace's last_review_skill), with the Task file, the Patch and the worktree as its input, and
 // answers with a summary and comments that only advise. The skill's folder is copied (copySkill)
 // and hashed, so every run of a job can read one fixed copy; the prompt takes the copy's text
-// (skillMethod). Knows nothing about job states; the caller records and applies the outcome.
+// (skillMethod). A workspace's own step after Implement (src/execution/own-step.ts) runs the same
+// session with a prompt of its own (ownStepPrompt), the method of several skills (skillsMethod) and its
+// own time limit. Knows nothing about job states; the caller records and applies the outcome.
 import { createHash, randomBytes } from 'node:crypto';
 import { constants, type Dirent } from 'node:fs';
 import { lstat, mkdir, open, readdir, rename, rm, writeFile } from 'node:fs/promises';
@@ -230,9 +232,9 @@ function textOf(content: Buffer): string | undefined {
 
 // The method the prompt takes from a skill folder (the job's copy): SKILL.md's body without its
 // front matter, then each other file in path order in a <skill_file> block. A file that is not
-// text, or that would bring the text past MAX_SKILL_BLOCKS_BYTES, is left out and named in omitted;
-// later files are still tried.
-export async function skillMethod(dir: string): Promise<{ text: string; omitted: string[] }> {
+// text, or that would bring the text past maxBytes, is left out and named in omitted; later files are
+// still tried.
+export async function skillMethod(dir: string, maxBytes = MAX_SKILL_BLOCKS_BYTES): Promise<{ text: string; omitted: string[] }> {
   const files = (await regularFiles(dir)).files;
   const ordered = [...files.filter((path) => path === 'SKILL.md'), ...files.filter((path) => path !== 'SKILL.md')];
   const parts: string[] = [];
@@ -247,7 +249,7 @@ export async function skillMethod(dir: string): Promise<{ text: string; omitted:
       continue;
     }
     const size = part === undefined ? 0 : Buffer.byteLength(part) + (parts.length > 0 ? 2 : 0);
-    if (part === undefined || bytes + size > MAX_SKILL_BLOCKS_BYTES) {
+    if (part === undefined || bytes + size > maxBytes) {
       omitted.push(path);
       continue;
     }
@@ -255,6 +257,30 @@ export async function skillMethod(dir: string): Promise<{ text: string; omitted:
     bytes += size;
   }
   return { text: parts.join('\n\n'), omitted };
+}
+
+// The method of several skills: each one's folder in folder (a job's copy) as skillMethod gives it, in
+// a <skill> block under its name, in order, together at most MAX_SKILL_BLOCKS_BYTES. omitted names a
+// file left out as <skill>/<path>. Refused when folder holds no copy of one of them.
+export async function skillsMethod(folder: string, names: readonly string[]): Promise<{ text: string; omitted: string[] }> {
+  const blocks: string[] = [];
+  const omitted: string[] = [];
+  let bytes = 0;
+  for (const name of names) {
+    const dir = join(folder, name);
+    if (!(await lstat(join(dir, 'SKILL.md')).then((stats) => stats.isFile(), () => false))) {
+      throw new Error(`the job has no copy of the skill ${name}`);
+    }
+    const [open, close] = [`<skill name="${name}">\n`, '\n</skill>'];
+    const wrapper = open.length + close.length + (blocks.length > 0 ? 2 : 0);
+    const method = await skillMethod(dir, MAX_SKILL_BLOCKS_BYTES - bytes - wrapper);
+    omitted.push(...method.omitted.map((path) => `${name}/${path}`));
+    if (method.text !== '') {
+      blocks.push(`${open}${method.text}${close}`);
+      bytes += wrapper + Buffer.byteLength(method.text);
+    }
+  }
+  return { text: blocks.join('\n\n'), omitted };
 }
 
 export interface LastReviewInput {
@@ -278,6 +304,38 @@ export const NO_SKILL_REVIEW_LINE = 'Review the Patch and changed files against 
 // The prompt of the last review: what it reads and answers, then the review method (none for a
 // pin-bearing launch), the Task file and the Patch.
 export function lastReviewPrompt(input: LastReviewInput): string {
+  const { method } = input;
+  return readingPrompt(input, {
+    opening: `Last review of ticket ${input.ticket}, iteration ${input.iteration}: its reviewers found the change clean. You read; you change nothing.`,
+    moving: 'The factory may commit and rebase it while you read: take',
+    advice: !('pinned' in method) ? ["Review the change the way the review method below says. Your comments are advice for the user, who chooses which go to the change's author; none of them blocks the change."]
+      : [method.pinned > 0 ? PINNED_REVIEW_LINE : NO_SKILL_REVIEW_LINE],
+  });
+}
+
+// The input of a workspace's own step (src/execution/own-step.ts): step, its ID; fix, whether its
+// comments of the kind change go to a Fix.
+export type OwnStepInput = LastReviewInput & { step: string; fix: boolean; method: { text: string; omitted: string[] } };
+
+// The prompt of a workspace's own step: the last review's, but for who read the change before and what
+// becomes of a comment of each kind.
+export function ownStepPrompt(input: OwnStepInput): string {
+  return readingPrompt(input, {
+    opening: `Step ${input.step} of ticket ${input.ticket}, iteration ${input.iteration}: the Implementer has just ended this version and no reviewer has read it yet. You read; you change nothing.`,
+    moving: 'Take',
+    advice: [
+      'Review the change the way the review method below says: each <skill> block is one skill of this step.',
+      input.fix
+        ? "Every comment of the kind change goes to the change's author, who fixes it before the reviewers read the change: write each so that it can be done without asking you. A question or a follow_up stays on the job's page for the user."
+        : "Every comment, of each kind, stays on the job's page for the user; none goes to the change's author and none holds the change back.",
+      `At most ${MAX_COMMENTS} comments are kept: write the most important first.`,
+    ],
+  });
+}
+
+// The body both prompts share. moving: how the sentence on the line numbers starts; advice: how to
+// review and what becomes of the comments, a line each.
+function readingPrompt(input: LastReviewInput, { opening, moving, advice }: { opening: string; moving: string; advice: string[] }): string {
   const { ticket } = input;
   const cut = input.patch.length > MAX_REVIEW_PATCH_BYTES;
   const notes: string[] = [];
@@ -290,10 +348,9 @@ export function lastReviewPrompt(input: LastReviewInput): string {
   const { method } = input;
   const omitted = 'omitted' in method ? method.omitted : [];
   return [
-    `Last review of ticket ${ticket}, iteration ${input.iteration}: its reviewers found the change clean. You read; you change nothing.`,
-    "The current directory is the job's worktree: it holds the change, not committed. The factory may commit and rebase it while you read: take each line number from the Patch below (its + side), not from the files. Your tools are Read, Grep and Glob; nothing else is available.",
-    !('pinned' in method) ? "Review the change the way the review method below says. Your comments are advice for the user, who chooses which go to the change's author; none of them blocks the change."
-      : method.pinned > 0 ? PINNED_REVIEW_LINE : NO_SKILL_REVIEW_LINE,
+    opening,
+    `The current directory is the job's worktree: it holds the change, not committed. ${moving} each line number from the Patch below (its + side), not from the files. Your tools are Read, Grep and Glob; nothing else is available.`,
+    ...advice,
     `- Do not spawn sub-agents and ask nothing.${!('pinned' in method) ? ' Where the method says to run a command or to read a diff, read the Patch and the files instead.'
       : method.pinned > 0 ? ' Where a skill says to run a command or to read a diff, read the Patch and the files instead.' : ''}`,
     '- Each comment: the path, the line of the file as the change leaves it (1 for the whole file), the text, and its kind: change (ask for a change), question (ask why), follow_up (worth a later ticket, not this change).',
@@ -318,13 +375,16 @@ export function lastReviewPrompt(input: LastReviewInput): string {
   ].join('\n');
 }
 
-// Runs the last review, aborted through its signal by options.signal or at LAST_REVIEW_TIMEOUT_MS
-// (timedOut: a failed outcome the time limit, not options.signal, aborted). Never throws but its
-// path denials' error (runStructuredSession).
-export async function runLastReview(prompt: string, options: ReviewOptions): Promise<StructuredOutcome<LastReviewOutput> & { timedOut: boolean }> {
-  const timeout = AbortSignal.timeout(LAST_REVIEW_TIMEOUT_MS);
+// The longest a timer can wait: Node ends one set for longer at once.
+const MAX_TIMEOUT_MS = 2 ** 31 - 1;
+
+// Runs the last review, or a workspace's own step (noun: what its errors call it), aborted through its
+// signal by options.signal or at timeoutMs (timedOut: a failed outcome the time limit, not
+// options.signal, aborted). Never throws but its path denials' error (runStructuredSession).
+export async function runLastReview(prompt: string, options: ReviewOptions, { timeoutMs = LAST_REVIEW_TIMEOUT_MS, noun = 'last review' }: { timeoutMs?: number; noun?: string } = {}): Promise<StructuredOutcome<LastReviewOutput> & { timedOut: boolean }> {
+  const timeout = AbortSignal.timeout(Math.min(timeoutMs, MAX_TIMEOUT_MS));
   const outcome = await runStructuredSession(prompt, { ...options, signal: AbortSignal.any([options.signal, timeout]) }, {
-    schema: LAST_REVIEW_SCHEMA, output: lastReviewOutput, noun: 'last review', outputNoun: 'answer',
+    schema: LAST_REVIEW_SCHEMA, output: lastReviewOutput, noun, outputNoun: 'answer',
   });
   return { ...outcome, timedOut: !outcome.ok && timeout.aborted && !options.signal.aborted };
 }

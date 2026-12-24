@@ -368,6 +368,59 @@ it started with. The Workflow page names the file each value comes from, except 
 `sf workflow validate <workspace>` checks the result. A mistake in the shared file stops every
 workspace that uses it, so validate one after each change.
 
+### A step of your own
+
+Claude can read every change by a skill of your choice right after Implement, before the reviews. Add
+the step to a workspace's file, or to the shared file for all workspaces:
+
+```yaml
+schema_version: 1
+extends: classic
+insert_after:
+  - after: implement
+    step:
+      id: human_review
+      executor: claude
+      action: skill
+      skills: [human-review]
+      model: claude-opus-5-5
+      effort: high
+      findings: fix
+```
+
+`id` is a name of your choice. `skills` lists one or more installed skills (`sf skills` shows them).
+Without `model` and `effort` the step uses the settings `SF_REVIEW_MODEL` and `SF_REVIEW_EFFORT`. It
+has 10 minutes; set `timeout_ms` for another limit.
+
+The step reads the version Implement ended with, in a session of its own, and changes nothing. It
+does not run again after a Fix. What happens with its comments, of which at most 30 are kept:
+
+- With `findings: fix`, also when you leave the line out, everything it asks to change goes to the
+  Implementer as one Fix, and the reviews then read the fixed change. This Fix does not count toward the
+  limit of the review rounds. Questions and ideas for later stay on the job's page.
+- With `findings: comments` every comment stays on the job's page, and the reviews begin at once.
+
+With either, a workflow file that gives the step `fix` a condition of its own is refused when that
+condition could skip a Fix that is due, or could start one although the step asks for no change. The
+first matters with `findings: comments` too: your message after a failure of the step begins a Fix.
+
+A workspace that uses the shared file can change the step for itself:
+
+```yaml
+schema_version: 1
+extends: shared
+steps:
+  human_review:
+    findings: comments
+```
+
+The step runs only on the workflow engine, and not while the reviews are off (`SF_REVIEW=off`). It
+comes in addition to the reviews and replaces none of them. If it fails, the job stops at
+`review_failed` ([When a job stops](when-a-job-stops.md#errors-of-the-reviewers)).
+
+Not possible yet: a step at another place or a second one (name both skills in one step instead), a step
+that changes the code, Codex as the reader, and a step that asks you what to do with its comments.
+
 ## 4. Writing the Task file by hand
 
 The Task file is a plain Markdown file; write it with any editor, in the checkout:

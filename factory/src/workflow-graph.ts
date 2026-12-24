@@ -16,7 +16,8 @@
 // entry; it must also have no `when`, not be disabled, use the same agent binding and not sit in
 // a sibling branch of a parallel group.
 import { takesModel } from './workflow-agent.js';
-import { CLAUDE_EFFORTS, CODEX_EFFORTS, type Group, isGroup, type Node, type Predicate, SKILL_STEPS, type Status, type Step, type Template } from './workflow-schema.js';
+import { evaluatePredicate } from './workflow-conditions.js';
+import { CLAUDE_EFFORTS, CODEX_EFFORTS, goesToFix, type Group, isGroup, type Node, OWN_STEP_HANDLER, type Predicate, SKILL_STEPS, type Status, type Step, type Template } from './workflow-schema.js';
 
 export type Path = readonly (string | number)[];
 // A problem at path; alternatives: other paths at fault for the same problem (a duplicate ID's
@@ -487,6 +488,111 @@ export function modelProblems(workflow: Template): Problem[] {
       const [cited, ...alternatives] = [...written.filter(differs), ...written.filter((step) => !differs(step))].map((step) => step.path);
       problems.push({ path: cited!, message: 'Parallel steps of one handler take the same model.', alternatives });
     }
+  }
+  return problems;
+}
+
+// The action handler of a flow's node by the workflow's bindings; none for a group.
+const handlerOf = ({ bindings: { actions = {} } }: Pick<Template, 'bindings'>, node: Node | undefined): string | undefined => (
+  node === undefined || isGroup(node) || !Object.hasOwn(actions, node.action) ? undefined : actions[node.action]!.handler
+);
+
+// The node before a placed one in the job's own sequence (the flow's top group, when it is a sequential
+// one); undefined elsewhere and for its first node.
+function before(flow: Group, { ancestors, path }: Placed): { node: Node; path: Path } | undefined {
+  const index = Number(path.at(-1));
+  return ancestors.length === 2 && flow.kind === 'sequential' && index > 0 ? { node: flow.children[index - 1]!, path: ['flow', 'children', index - 1] } : undefined;
+}
+
+// The workspace's own step (action handler OWN_STEP_HANDLER): the first that stands where one may, in the
+// job's own sequence right after a step whose handler is implement. Any other is refused (ownStepProblems).
+export function ownStep(workflow: Pick<Template, 'flow' | 'bindings'>): { step: Step; path: Path } | undefined {
+  const found = place(workflow.flow).find((placed) => handlerOf(workflow, placed.node) === OWN_STEP_HANDLER && handlerOf(workflow, before(workflow.flow, placed)?.node) === 'implement');
+  return found === undefined ? undefined : { step: found.node as Step, path: found.path };
+}
+
+// The fields an own step does not take, each with what to do instead.
+const NOT_ON_OWN_STEP = {
+  session: 'it always runs in a session of its own',
+  hooks: 'put them on the implement step',
+  principles: 'write them into a skill the step names',
+  escalate: 'set the effort it needs in effort',
+  budget: 'set the run\'s limits instead',
+  floor: 'it does not count as a review of the quality floor',
+} as const satisfies Partial<Record<keyof Step, string>>;
+
+// The problems of a workspace's own steps, each at the field at fault: an own step names a skill, runs
+// on Claude, is the one that ownStep finds, takes none of NOT_ON_OWN_STEP and leads to a Fix that runs
+// (fixProblems); findings belongs to an own step alone, and no other step resumes its session.
+export function ownStepProblems(workflow: Template): Problem[] {
+  const { executors = {} } = workflow.bindings;
+  const standing = ownStep(workflow)?.step;
+  return place(workflow.flow).flatMap((placed): Problem[] => {
+    const step = placed.node;
+    if (isGroup(step)) {
+      return [];
+    }
+    const at = (field: string): Path => [...placed.path, field];
+    if (handlerOf(workflow, step) !== OWN_STEP_HANDLER) {
+      const resumes = standing !== undefined && typeof step.session === 'object' && step.session.resume === standing.id;
+      return [
+        ...(step.findings === undefined ? [] : [{ path: at('findings'), message: 'Only a step with the action skill takes findings: remove it here.', alternatives: [at('action'), ['bindings', 'actions', step.action, 'handler']] }]),
+        ...(resumes ? [{ path: [...at('session'), 'resume'], message: `No step goes on in the session of ${standing.id}, which ends with that step: resume implement instead.` }] : []),
+      ];
+    }
+    const problems: Problem[] = [];
+    if ((step.skills ?? []).length === 0) {
+      problems.push({ path: at('skills'), message: 'A step with the action skill needs at least one skill: name it in skills, for example skills: [human-review].', alternatives: [at('action')] });
+    }
+    if (step !== standing) {
+      const previous = before(workflow.flow, placed);
+      const after = handlerOf(workflow, previous?.node);
+      problems.push(after === OWN_STEP_HANDLER || after === 'implement'
+        ? { path: at('action'), message: 'Only one step with the action skill can stand after implement: name the skills of both in the skills of one step.' }
+        : { path: at('action'), message: 'A step with the action skill stands right after implement in the job\'s own sequence: insert it with after: implement.', ...(previous === undefined ? {} : { alternatives: [[...previous.path, 'action']] }) });
+    }
+    const executor = Object.hasOwn(executors, step.executor) ? executors[step.executor]! : undefined;
+    if (executor !== undefined && (executor.kind !== 'agent' || executor.handler !== 'claude')) {
+      problems.push({ path: at('executor'), message: 'Only Claude runs a step with the action skill: write executor: claude and action: skill.', alternatives: [['bindings', 'executors', step.executor, 'handler'], ['bindings', 'executors', step.executor, 'kind'], at('action')] });
+    }
+    for (const [field, instead] of Object.entries(NOT_ON_OWN_STEP)) {
+      if (Object.hasOwn(step, field)) {
+        problems.push({ path: at(field), message: `A step with the action skill takes no ${field}: ${instead}.`, alternatives: [at('action')] });
+      }
+    }
+    return step === standing ? [...problems, ...fixProblems(workflow, step, at)] : problems;
+  });
+}
+
+// The problems of the step fix beside an own step, which leads there in two ways: by its findings (the
+// transition <id>-fix, for findings: fix), and, for both values of findings, by the user's message once
+// the step failed (entryStep, src/execution/workflow-command.ts). Either enters it only when its when is
+// true with a Fix due, and one that asks for more than the fact fix_due could be false or unknown there:
+// the findings would be sent nowhere, and the message would start Implement again and this step after it;
+// and only a step whose handler is fix takes them. After a pass the evaluator meets it on the way to the
+// review round: a when that can be true then (or none at all) would start a Fix of nothing, which stops
+// the job. No Fix is due then and no simplification has run; what else such a when reads can be true.
+// None for a step that is off, and for a workflow without a step fix (the template has one, which no
+// settings file takes away).
+function fixProblems(workflow: Template, step: Step, at: (field: string) => Path): Problem[] {
+  const nodes = place(workflow.flow);
+  const fix = nodes.find(({ node }) => node.id === 'fix');
+  if (step.enabled === false || fix === undefined || isGroup(fix.node)) {
+    return [];
+  }
+  const { when } = fix.node;
+  const needs = `The step ${step.id} needs the step fix for ${goesToFix(step) ? 'its findings and for ' : ''}a message when it failed`;
+  const problems: Problem[] = [];
+  if (handlerOf(workflow, fix.node) !== 'fix') {
+    problems.push({ path: [...fix.path, 'action'], message: `${needs}, so that step must have the action fix: write action: fix.`, alternatives: [['bindings', 'actions', fix.node.action, 'handler'], at('action'), at('enabled')] });
+  }
+  const passed = { status: 'pass', findings: [] } as const;
+  const implement = before(workflow.flow, nodes.find(({ node }) => node === step)!)!.node.id;
+  const onPass = when === undefined || evaluatePredicate(when, { facts: { fix_due: false, simplify_due: false }, results: { [implement]: passed, [step.id]: passed } });
+  if (when !== undefined && evaluatePredicate(when, { facts: { fix_due: true }, results: {} }) !== true) {
+    problems.push({ path: [...fix.path, 'when'], message: `${needs}, but this condition can skip it: write when: {fact: fix_due, equals: true}.`, alternatives: [at('action'), at('enabled')] });
+  } else if (onPass !== false) {
+    problems.push({ path: [...fix.path, 'when'], message: `When the step ${step.id} asks for no change, the reviews follow, but the step fix could start instead: write when: {fact: fix_due, equals: true}.`, alternatives: [at('action'), at('enabled')] });
   }
   return problems;
 }

@@ -1298,6 +1298,13 @@
                 },
                 "additionalProperties": false
               },
+              "findings": {
+                "type": "string",
+                "enum": [
+                  "fix",
+                  "comments"
+                ]
+              },
               "preview": {
                 "type": "object",
                 "properties": {
@@ -1520,6 +1527,13 @@
                       }
                     },
                     "additionalProperties": false
+                  },
+                  "findings": {
+                    "type": "string",
+                    "enum": [
+                      "fix",
+                      "comments"
+                    ]
                   }
                 },
                 "required": [
@@ -1789,6 +1803,13 @@
                 }
               },
               "additionalProperties": false
+            },
+            "findings": {
+              "type": "string",
+              "enum": [
+                "fix",
+                "comments"
+              ]
             }
           },
           "required": [

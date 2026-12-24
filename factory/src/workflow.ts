@@ -29,7 +29,8 @@
 // planning.plan_revision the plan revision's patch on its plan_revision stage, field by field,
 // planning.approval the plan approval's mode on its approval stage (required is refused for the
 // factory's own workspace, FACTORY_WORKSPACE, whose approval stays advisory) and planning.request
-// the plan source on its request stage; limits replaces the template's limits it names.
+// the plan source on its request stage; limits replaces the template's limits it names. After every
+// layer's changes each workspace's own step whose findings lead to a Fix gets its transition (connect).
 //
 // A Task's overrides (src/task-workflow.ts) patch the result as the last layer: each sets one field
 // of a step of the effective flow, an inserted one too, and is cited by its one-based entry. Every
@@ -42,9 +43,9 @@ import { FactoryError } from './errors.js';
 import { configDir, loadRegistry, WORKSPACE_NAME_PATTERN } from './registry.js';
 import type { TaskOverride, TaskWorkflow } from './task-workflow.js';
 import { checkDecisionBindings } from './workflow-decision-policy.js';
-import { checkWorkflow, hookProblems, modelProblems, type Path, type Problem, skillProblems } from './workflow-graph.js';
+import { checkWorkflow, hookProblems, modelProblems, ownStep, ownStepProblems, type Path, type Problem, skillProblems } from './workflow-graph.js';
 import {
-  APPROVAL_POLICY_FIELDS, APPROVAL_STAGE, approvalMode, effectiveWorkflowSchema, type Group, isGroup, legacyEffectiveWorkflowSchema, type Node, overlaySchema, PATCH_FIELDS, PLAN_REVISION_POLICY_FIELDS,
+  APPROVAL_POLICY_FIELDS, APPROVAL_STAGE, approvalMode, effectiveWorkflowSchema, goesToFix, type Group, isGroup, legacyEffectiveWorkflowSchema, type Node, overlaySchema, PATCH_FIELDS, PLAN_REVISION_POLICY_FIELDS,
   PLAN_REVISION_STAGE, planningSource, PREVIEW_TARGET_ONLY, previewTargets, REQUEST_POLICY_FIELDS, REQUEST_STAGE, type Step, TASK_CHECK_STAGE, type Template, TEMPLATE_ONLY_FIELDS,
   templateSchema,
 } from './workflow-schema.js';
@@ -58,8 +59,9 @@ export { type Diagnostic, formatDiagnostic, WorkflowError } from './workflow-sou
 const CLASSIC = 'classic';
 const SHARED_LABEL = settingsLabel(SHARED_FILE);
 
-// The validated merged template: its transitions in their order (an overlay or a Task's overrides
-// change none; the limits only an overlay's), its parallel groups' join filled in. The evaluator's input
+// The validated merged template: its transitions in their order, then those of a workspace's own steps
+// (connect; an overlay or a Task's overrides change none of the template's; the limits only an
+// overlay's), its parallel groups' join filled in. The evaluator's input
 // (src/workflow-evaluator.ts).
 export type EffectiveWorkflow = Template;
 
@@ -248,7 +250,7 @@ function checkEffective(root: Json, provenance: WeakMap<object, Provenance>, pat
 // policy allowed on the task_check planning stage), then the references and the graph (a literal
 // model only on an agent step, skills only on a Claude or Codex one, each installed when registered
 // is given), the steps' hooks (hookProblems: registered, on no human step and no builtin commit,
-// handover or push) and the decision bindings against the registry (src/workflow-decision-policy.ts);
+// handover or push), a workspace's own step (ownStepProblems) and the decision bindings against the registry (src/workflow-decision-policy.ts);
 // cite turns the problems into the error thrown. The one validator of checkEffective and validateEffectiveWorkflow.
 // legacy: a pinless snapshot's workflow, its skills under the rules it was written with (legacyEffectiveWorkflowSchema).
 // launches: the models and the skills no launch can apply (modelProblems, skillProblems), of a loaded layer only: a snapshot's launch uses its setting.
@@ -257,7 +259,7 @@ function checkTemplate(value: unknown, cite: (problems: Problem[]) => WorkflowEr
   if (!parsed.success) {
     throw cite(issueProblems(parsed.error.issues, value, []));
   }
-  const problems = [...checkWorkflow(parsed.data, registered, !legacy), ...hookProblems(parsed.data), ...checkDecisionBindings(parsed.data), ...launches(parsed.data)];
+  const problems = [...checkWorkflow(parsed.data, registered, !legacy), ...hookProblems(parsed.data), ...ownStepProblems(parsed.data), ...checkDecisionBindings(parsed.data), ...launches(parsed.data)];
   if (problems.length > 0) {
     throw cite(problems);
   }
@@ -458,6 +460,23 @@ function applyTask(root: Template, task: TaskSource, provenance: WeakMap<object,
   }
 }
 
+// The transition of a workspace's own step whose findings go to a Fix in the end, added to root after the
+// template's, in place: <id>-fix from the step's findings to the step fix. Each field counts as set where
+// the step is defined; an ID the template has already is the graph's to refuse.
+function connect(root: Template, provenance: WeakMap<object, Provenance>): void {
+  const own = ownStep(root);
+  if (own === undefined || !goesToFix(own.step)) {
+    return;
+  }
+  const origin = originOf(root as unknown as Json, own.path, provenance);
+  if (root.transitions === undefined) {
+    root.transitions = [];
+    provenance.set(root.transitions, { origin, fields: new Map() });
+  }
+  const transition = adopt({ id: `${own.step.id}-fix`, from: { node: own.step.id, status: 'findings' }, to: 'fix' }, origin, provenance) as object;
+  root.transitions.push(transition as NonNullable<Template['transitions']>[number]);
+}
+
 // An overlay's problem at a template-only field (TEMPLATE_ONLY_FIELDS, by path), worded as such
 // rather than as an unknown field; who: the overlay.
 const templateOnly = (who: string) => (problem: Problem): Problem => {
@@ -511,8 +530,8 @@ type Sources = Overlays & { template: Source; task: TaskSource | undefined; regi
 const LAYERS: readonly Layer[] = ['template', 'shared', 'overlay', 'task'];
 
 // One layer's effective document and where its values come from, built afresh: the template, then up
-// to the layer the shared file and the workspace's merged and the Task's overrides applied, checked;
-// with a hook, the hook's change to that document checked again.
+// to the layer the shared file and the workspace's merged and the Task's overrides applied, the own
+// steps' transitions added, checked; with a hook, the hook's change to that document checked again.
 function compose(sources: Sources, layer: Layer, hook?: LayerHook): Pick<BuiltWorkflow, 'workflow' | 'setIn'> {
   const provenance = new WeakMap<object, Provenance>();
   const root = adopt(sources.template.value, { source: sources.template, path: [] }, provenance);
@@ -526,6 +545,7 @@ function compose(sources: Sources, layer: Layer, hook?: LayerHook): Pick<BuiltWo
   if (task !== undefined) {
     applyTask(root as unknown as Template, task, provenance);
   }
+  connect(root as unknown as Template, provenance);
   const patches = [task, overlay, shared].filter((source): source is Source => source !== undefined);
   // A file's value is checked against the file as written: a default its schema fills in (a preview's
   // readiness_path) is in the merged document alone. The Task's source holds no value to look in.

@@ -346,8 +346,9 @@ function overlayPaths(step: Step, kind: WorkflowViewStep['executor_kind'], origi
   if (origin === 'inserted') {
     return ['insert_after[].step'];
   }
-  // A step's hooks are not listed here: the page does not draw them yet.
-  return PATCH_FIELDS.filter((field) => field !== 'hooks' && (field === 'enabled' ? step.optional === true : field === 'command' || field === 'lock' || field === 'ports' ? kind === 'command' : true))
+  // A step's hooks are not listed here: the page does not draw them yet. Nor is findings, which only a
+  // workspace's own step takes.
+  return PATCH_FIELDS.filter((field) => field !== 'hooks' && field !== 'findings' && (field === 'enabled' ? step.optional === true : field === 'command' || field === 'lock' || field === 'ports' ? kind === 'command' : true))
     .map((field) => {
       const only = kind === 'agent' || kind === null ? undefined : NOT_AGENT_ONLY[field];
       return `steps.${step.id}.${field}${only === undefined ? '' : ` (${only} only)`}`;
@@ -570,7 +571,7 @@ function stepDefinition(value: Step): Definition {
     ['timeout_ms', value.timeout_ms],
     ['budget', value.budget === undefined ? undefined : Object.fromEntries(Object.entries(budgetCopy(value.budget)).filter(([, amount]) => amount !== null))],
     ['optional', value.optional], ['enabled', value.enabled], ['floor', value.floor], ['command', value.command], ['lock', plainOrNull(value.lock)],
-    ['ports', value.ports === undefined ? undefined : [...value.ports]],
+    ['ports', value.ports === undefined ? undefined : [...value.ports]], ['findings', value.findings],
   ];
   return Object.fromEntries(fields.filter(([, field]) => field !== undefined));
 }

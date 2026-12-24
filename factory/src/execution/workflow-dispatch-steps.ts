@@ -12,7 +12,7 @@
 // dispatch begins the next step's attempt (a parallel
 // group with its frozen plan of children) and the classic entry point runs it as the adapter:
 // - turn: an Implementer turn ended (implement or fix, published; its usage from the iteration's
-//   meta.json): the review round (ReviewsPart.startReview);
+//   meta.json): the review round (ReviewsPart.startReview), or a workspace's own step before it (skill: src/execution/own-step.ts);
 // - review: a review round ended (each planned reviewer completed from its own record: its verdict,
 //   items and usage; the join decides): the Fix (TurnsPart.fix) back to the fix step under
 //   review_fix's cap, or Clean;
@@ -95,7 +95,7 @@ import { ownedImplementerSession } from '../agent-scratch.js';
 import { gateFacts, bindStep, stepRan } from './workflow-gate-reads.js';
 
 // The classic boundaries a gate stands at; visual: the paired screenshots' capture ended (src/execution/workflow-visual.ts).
-export type Boundary = 'turn' | 'review' | 'prepare' | 'tests' | 'e2e' | 'dashboard_screenshots' | 'mr_text' | 'commit' | 'handover' | 'visual';
+export type Boundary = 'turn' | 'skill' | 'review' | 'prepare' | 'tests' | 'e2e' | 'dashboard_screenshots' | 'mr_text' | 'commit' | 'handover' | 'visual';
 
 // What the classic step ended with: the unified status, and for a review round asking for a Fix its
 // blocking findings.

@@ -307,7 +307,9 @@ export class WorkflowRecovery implements WorkflowSide {
           return;
         }
         // A replay that fails stops the job with its own reason; the runner goes on answering.
-        const failure = error instanceof FactoryError ? { code: error.code, message: error.message } : { code: 'workflow_recovery_failed', message: `Workflow recovery failed: ${(error as Error).message}`.slice(0, 1000) };
+        // One at the answer of a workspace's own step keeps that answer (loaded when asked: own-step.ts reads this module).
+        const kept = await (await import('./own-step.js')).leftAnswerStop(this.#ports, job, error).catch((unread: unknown) => (console.error(unread), undefined));
+        const failure = kept ?? (error instanceof FactoryError ? { code: error.code, message: error.message } : { code: 'workflow_recovery_failed', message: `Workflow recovery failed: ${(error as Error).message}`.slice(0, 1000) });
         console.error(error);
         await stopRecovery(this.#ports, job, failure);
       }
@@ -522,7 +524,15 @@ export class WorkflowRecovery implements WorkflowSide {
       ports: this.#ports, select: this.#select, guard: this.#guard, continuations: () => this.#continuations(),
       publish: (current, workflow, id, decision) => this.publish(current, workflow, id, decision),
     };
-    return lockedJob(this.#ports.locks, { workspace: job.workspace, ticket: job.ticket }, () => routeCommand(site, { workspace: job.workspace, ticket: job.ticket }, request, kind, requestId));
+    return lockedJob(this.#ports.locks, { workspace: job.workspace, ticket: job.ticket }, async () => {
+      if (kind === 'review' || kind === 'say') {
+        // An own step's answer that a failed write kept from its Fix or its round goes on first, unless the
+        // command is refused, which changes nothing (own-step.ts reads this module).
+        const current = await this.#store.job(job.workspace, job.ticket);
+        await (await import('./own-step.js')).followLeftAnswer(this.#ports, current, () => this.#guard(current, request));
+      }
+      return routeCommand(site, { workspace: job.workspace, ticket: job.ticket }, request, kind, requestId);
+    });
   }
 
   // An answer to a decision request, the user's or the arbiter's with its grant (src/execution/workflow-decisions.ts), under the lock.
@@ -625,7 +635,9 @@ export class WorkflowRecovery implements WorkflowSide {
     }
     const marked: Job = { ...job, workflow_decision: id };
     if (decision.kind === 'needs_human') {
-      const stop = workflowStop(decision.reason, decision.at, await recoveredE2eStop(this.#ports, job, decision)); // an e2e run that could not run keeps e2e_unavailable
+      // An e2e run that could not run keeps e2e_unavailable, a workspace's own step that failed review_failed (loaded when asked: own-step.ts reads this module).
+      const classic = (await recoveredE2eStop(this.#ports, job, decision)) ?? (await (await import('./own-step.js')).recoveredOwnStepStop(this.#ports, job, decision));
+      const stop = workflowStop(decision.reason, decision.at, classic);
       // A bound, proved stop is staged as a decision request (src/execution/workflow-decisions.ts).
       const error = stop.kind === 'stop' ? (await decisionRequestFor(this.#ports, job, decision, stop.error)) ?? stop.error : undefined;
       switch (error === undefined ? undefined : stopAction(job.state)) {

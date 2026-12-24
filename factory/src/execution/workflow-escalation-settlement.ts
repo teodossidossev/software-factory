@@ -6,8 +6,8 @@
 // ledger alone (roundUnsettled).
 //
 // Beside it, what else goes on from a stop without a stored round: the proof of the user's Fix at a
-// limit (limitUnproved), and the iteration's review round once more with the ledger as it is
-// (againDecision), for Retry review (workflow-command.ts) and for a rerun_review answer (enterAgain, startAgain).
+// limit (limitUnproved), and the iteration's review round, or the own step that failed before it, once
+// more with the ledger as it is (againDecision), for Retry review (workflow-command.ts) and for a rerun_review answer (enterAgain, startAgain).
 import { existsSync } from 'node:fs';
 import { FactoryError } from '../errors.js';
 import type { Job, JobStore } from '../jobs.js';
@@ -16,11 +16,13 @@ import type { ContinuationRecord, WorkflowCheckpointV1 } from '../workflow-check
 import { budgetOf } from '../workflow-checkpoint-budget.js';
 import { positionOf } from '../workflow-checkpoint.js';
 import { evaluateSequential, isCommandEdge, type WorkflowDecision } from '../workflow-evaluator.js';
+import { ownStep } from '../workflow-graph.js';
 import { REVIEW_ROUND_GROUP } from '../workflow-review-input.js';
+import { OWN_STEP_HANDLER } from '../workflow-schema.js';
 import type { EffectiveWorkflow } from '../workflow.js';
 import { keptLedger, LEDGER_CHANGED } from './settled-round-evidence.js';
 import { journaledReset } from './continuation-journal.js';
-import { latestRound } from './workflow-dispatch-adapters.js';
+import { latestRound, stepHandler } from './workflow-dispatch-adapters.js';
 import { applyContinuation, attemptProved } from './workflow-continuations.js';
 import { contextOf, implementerStep, type WorkflowPorts } from './workflow-dispatch-recovery.js';
 import { disputeRoutes } from './workflow-dispute-settlement.js';
@@ -63,13 +65,38 @@ export async function limitUnproved(jobDir: string, checkpoint: WorkflowCheckpoi
   return (await attemptProved(jobDir, checkpoint)) ? undefined : 'a result of the review round changed or is missing';
 }
 
+// The own step whose findings led to the Fix the cursor stands at, before that Fix's turn began: by its own
+// decision, or by one that entered the Fix again (again: true), a Retry review's or a message's that a cut
+// kept from sending it; then no Fix may have ended since the step ran, or the findings were sent long ago.
+// Undefined anywhere else.
+export function ownStepFixOf(workflow: EffectiveWorkflow, { position, decisions, results, attempts }: WorkflowCheckpointV1): { stepId: string; again: boolean } | undefined {
+  const decision = decisions.last?.decision;
+  if (decision === undefined || !('to' in decision) || decision.to !== position.stepId || stepHandler(workflow, position.stepId) !== 'fix') {
+    return undefined;
+  }
+  const again = (decision.kind === 'retry' || decision.kind === 'back') && decision.rule.kind === 'entry' && decision.source.stepId === position.stepId;
+  const stepId = again ? ownStep(workflow)?.step.id : decision.source.stepId;
+  const result = stepId === undefined || stepHandler(workflow, stepId) !== OWN_STEP_HANDLER ? undefined : results[stepId];
+  const ran = result === undefined ? undefined : attempts[result.attempt];
+  if (result?.status !== 'findings' || ran === undefined) {
+    return undefined;
+  }
+  const unsent = again ? !Object.values(attempts).some((each) => each.stepId === position.stepId && each.disposition === 'completed' && each.startedAt >= ran.startedAt) : result.attempt === decision.source.attempt;
+  return unsent ? { stepId: stepId!, again } : undefined;
+}
+
 // The decision that runs the iteration's review round once more, in a new attempt and charging no edge:
 // from the round that stopped that step again by the entry rule, from an escalation the round its turn
-// leads to (roundDecision). Undefined where the frozen workflow does not enter the round now, and on one
-// without the stock review routes (disputeRoutes).
+// leads to (roundDecision). From a workspace's own step (OWN_STEP_HANDLER) that failed, that step
+// itself, which the round follows; from the Fix that its findings led to and that could not start, that
+// Fix (OwnStep.start sends it), or its change comments would never reach the Implementer. Undefined where
+// the frozen workflow does not enter the round now, and on one without the stock review routes (disputeRoutes).
 export function againDecision(site: { snapshot: Pick<VerifiedSnapshot, 'payload'>; checkpoint: WorkflowCheckpointV1 }): WorkflowDecision | undefined {
   const { payload } = site.snapshot;
   const source = positionOf(site.checkpoint);
+  if (source.attempt !== null && (stepHandler(payload.workflow, source.stepId) === OWN_STEP_HANDLER || ownStepFixOf(payload.workflow, site.checkpoint) !== undefined)) {
+    return { source, findings: [], iterationDelta: 0, kind: 'retry', to: source.stepId, rule: { kind: 'entry' } };
+  }
   if (source.attempt === null || !disputeRoutes(payload)) {
     return undefined;
   }

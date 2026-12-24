@@ -140,7 +140,8 @@ The approved pstack pin is `https://github.com/cursor/plugins` at commit
   default lists move into the template, and Settings then only shows them. Each is a Task of its own;
   until the defaults have moved, a step without a list uses the skills chosen for its role in Settings.
 - **Selection.** The steps whose launch uses skills (`implement`, `fix`, `mr_text`, `claude_review`,
-  `codex_gate`) name an ordered list of installed skills, each once. The template's list, the shared
+  `codex_gate`, and a workspace's own step, whose action has the handler `skill`) name an ordered list
+  of installed skills, each once. The template's list, the shared
   settings file's, a workspace overlay's (`steps.<id>.skills`) and a Task's override
   (`<step>:skills=<name>+<name>`) each replace it whole, and `[]` gives the step none. A list decides for
   its own step alone, on both engines: a step without one uses its role's (amended 2026-12-24, SF-523;
@@ -329,6 +330,14 @@ On 2026-12-12, the user approved the Part 3 and Parts 4–5 splits and their rec
 > - **Resume.** The preparation goes on from the first step without a result. It takes no message. Checks, screenshots and an MR text that passed are not made again. A rewrite of the MR text that the guard asked for starts anew, with its count at zero.
 > - **A changed Task file.** The preparation goes on with the copy of the Task file that it began with. Resume reports the change.
 > - **What it is for.** `sf update` pauses such a job instead of waiting for it. It still waits for a commit, for a job of the classic engine in MR preparation and for a landing's own check.
+
+> Amendment 2026-12-24: A workspace's own step after Implement (SF-529).
+>
+> - **What it is.** A settings file may insert a step with the action `skill`: Claude reads the version that Implement ended with, by the skills the step names, and changes nothing. It runs only on the workflow engine.
+> - **Where it may stand.** In the job's own sequence, right after a step whose action has the handler `implement`, and only one of them: one step may name several skills. It names at least one. Another place, a parallel group, a second such step, and `session`, `hooks`, `principles`, `escalate`, `budget` or `floor` on it are refused at their field, in words that say what to write instead. `when` holds for it, and an optional one can be switched off.
+> - **Where its findings lead.** Its field `findings` is `fix`, which an absent field means too, or `comments`; no other step takes it. For `fix` the loader adds one transition after the template's: `<id>-fix`, from the step's status `findings` to the step `fix`, forward and without a cap. The snapshot freezes it with the workflow. No other step may resume the step's session. For `comments` it adds none, because such a step never ends with findings, and its comments stay on the job's page.
+> - **What the step `fix` must allow.** For both values the step `fix` must be able to take a Fix there: the findings go to it, and so does a message when the step failed. So a `when` on it that asks for more than the fact `fix_due`, or an action whose handler is not `fix`, is refused at that field. A `when` on it that could hold after the step passed is refused there too: the reviews follow a pass, not a Fix without a change to make.
+> - **No review for the quality floor.** The step counts as no review: a workflow without the reviews the floor asks for is refused as before.
 
 ## Consequences
 

@@ -11,7 +11,9 @@
 // (src/workflow-snapshot.ts: reviewer flags, required checks, gaps, fingerprints, canonical bytes).
 // And the template's planning: classic's ten stages, their checks, the printed order (right before
 // flow), the overlay's refusal, its absence from the snapshot and its projection for the page. And
-// the Design review's step: when the evaluator skips it and when it reaches it.
+// the Design review's step: when the evaluator skips it and when it reaches it. And a workspace's own
+// step after Implement (the action skill): its transition, its refusals, its place on the Workflow page
+// and in the snapshot, its skills' way to the job.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { mkdirSync } from 'node:fs';
@@ -40,6 +42,7 @@ import { TEST_FIX_ROUNDS } from '../src/test-command.js';
 import { STOCK_EDGES } from '../src/execution/workflow-dispatch-adapters.js';
 import { WITHHELD_LINE } from '../src/redact.js';
 import { saveRegistry } from '../src/registry.js';
+import { jobSkills, stepLists, turnSkills } from '../src/skills.js';
 import { call, newEnv, newRepo, putTask, reviewScript, script, serve, stop, waitFor } from './support/harness.js';
 
 // The loader's message for a model ID of another form.
@@ -224,6 +227,7 @@ test('classic: executors, actions with their settings by source name, commands, 
     dashboard_screenshots: { executor: 'builtin', handler: 'dashboard_screenshots', settings: { chrome: 'SF_DASHBOARD_CHROME' } },
     mr_text: { executor: 'claude', handler: 'mr_text', settings: implementer },
     last_review: { executor: 'claude', handler: 'last_review', settings: { ...reviewer, skill: 'last_review_skill' } },
+    skill: { executor: 'claude', handler: 'skill', settings: reviewer },
     evidence: { executor: 'builtin', handler: 'evidence' },
     design_review: { executor: 'claude', handler: 'design_review', settings: reviewer },
     last_review_triage: { executor: 'builtin', handler: 'last_review_triage' },
@@ -2433,6 +2437,211 @@ test('a snapshot\'s resolved_limits read back: a nonempty list of registered lim
   }
   assert.throws(() => read(['review_max_turns'], 'workflow', (limits) => void delete limits.review_max_turns), { code: 'snapshot_malformed' });
   assert.throws(() => read(['review_max_turns'], 'classic'), { code: 'snapshot_malformed' });
+});
+
+// ---------- A workspace's own step after Implement (the action skill) ----------
+
+// A settings file that inserts one step: the guide's example (docs/guide/planning.md), or its step's
+// lines with some replaced (an undefined one leaves the line out), and more lines of the file.
+const EXAMPLE = { id: 'human_review', executor: 'claude', action: 'skill', skills: '[human-review]', model: 'claude-opus-5-5', effort: 'high', findings: 'fix' };
+const ownStep = (changes: Record<string, string | undefined> = {}, more: string[] = [], after = 'implement'): string => [
+  'schema_version: 1', 'extends: classic', 'insert_after:', `  - after: ${after}`, '    step:',
+  ...Object.entries({ ...EXAMPLE, ...changes }).flatMap(([field, value]) => (value === undefined ? [] : [`      ${field}: ${value}`])), ...more, '',
+].join('\n');
+// A settings folder with the shared settings file and the workspace's own, when given.
+async function sharing(shared: string, own?: string): Promise<string> {
+  const root = await settings(own);
+  await writeFile(join(root, 'workflows', '_shared.yaml'), shared);
+  return root;
+}
+const OWN_FIX = { id: 'human_review-fix', from: { node: 'human_review', status: 'findings' }, to: 'fix' };
+const effective = async (root: string): Promise<Template> => (await loadWorkflow('demo', root)).workflow;
+
+test('an own step: the example loads in the workspace\'s file and in the shared one, right after implement, with the one transition human_review-fix after the template\'s; the rest is the template\'s', async () => {
+  const classic = await effective(await settings());
+  const step = { ...EXAMPLE, skills: ['human-review'] };
+  for (const root of [await settings(ownStep()), await sharing(ownStep())]) {
+    const workflow = await effective(root);
+    assert.deepEqual(workflow.flow.children.slice(0, 2), [classic.flow.children[0], step]);
+    // No cap field at all, not one that is null.
+    assert.deepEqual(workflow.transitions, [...classic.transitions!, OWN_FIX]);
+    assert.deepEqual({ ...workflow, transitions: classic.transitions, flow: { ...workflow.flow, children: workflow.flow.children.filter(({ id }) => id !== 'human_review') } }, classic);
+  }
+  // An absent findings leads to a Fix too, also on an optional step that is off; comments to none.
+  assert.deepEqual((await effective(await settings(ownStep({ findings: undefined })))).transitions!.at(-1), OWN_FIX);
+  assert.deepEqual((await effective(await settings(ownStep({ optional: 'true', enabled: 'false' })))).transitions!.at(-1), OWN_FIX);
+  assert.deepEqual((await effective(await settings(ownStep({ findings: 'comments' })))).transitions, classic.transitions);
+  // Several skills in one step, a condition and a time limit.
+  const several = stepOf(await effective(await settings(ownStep({ skills: '[human-review, tdd]', when: '{fact: simplify_due, equals: true}', timeout_ms: '60000' }))), 'human_review');
+  assert.deepEqual([several.skills, several.when, several.timeout_ms], [['human-review', 'tdd'], { fact: 'simplify_due', equals: true }, 60_000]);
+});
+
+test('an own step: a workspace turns the shared step\'s findings, model and skills into its own, and switches an optional one off; the transition follows the value in the end', async () => {
+  const patch = (fields: string): string => `schema_version: 1\nextends: shared\nsteps:\n  human_review: ${fields}\n`;
+  const own = await effective(await sharing(ownStep(), patch('{findings: comments, model: claude-sonnet-5, skills: [tdd]}')));
+  const { findings, model, skills, effort } = stepOf(own, 'human_review');
+  assert.deepEqual([findings, model, skills, effort], ['comments', 'claude-sonnet-5', ['tdd'], 'high']);
+  assert.ok(own.transitions!.every(({ id }) => id !== OWN_FIX.id));
+  const back = await effective(await sharing(ownStep({ findings: 'comments' }), patch('{findings: fix}')));
+  assert.deepEqual([stepOf(back, 'human_review').findings, back.transitions!.at(-1)], ['fix', OWN_FIX]);
+  assert.equal(stepOf(await effective(await sharing(ownStep({ optional: 'true' }), patch('{enabled: false}'))), 'human_review').enabled, false);
+  // A refusal of the workspace's change is cited in the workspace's file, one of the insert in the shared one.
+  const none = patch('{skills: []}');
+  assert.deepEqual(await failure(async () => effective(await sharing(ownStep(), none))), [`workflows/demo.yaml:${at(none, 'skills')}: steps.human_review.skills: ${NO_SKILL}`]);
+  const session = ownStep({ session: 'fresh' });
+  assert.deepEqual(await failure(async () => effective(await sharing(session))), [`workflows/_shared.yaml:${at(session, 'session')}: insert_after.0.step.session: A step with the action skill takes no session: it always runs in a session of its own.`]);
+});
+
+const NO_SKILL = 'A step with the action skill needs at least one skill: name it in skills, for example skills: [human-review].';
+const PLACE = 'A step with the action skill stands right after implement in the job\'s own sequence: insert it with after: implement.';
+
+test('an own step refused, each at its line in words that say what to write: no skill, another place, a second one, a field it does not take, another executor, and findings on any other step', async () => {
+  // Each refusal is the only one of its file: [the file, the text it is cited at, the field, the message].
+  const second = '  - {after: human_review, step: {id: second_look, executor: claude, action: skill, skills: [tdd]}}';
+  const refusals: Array<[string, string, string, string]> = [
+    [ownStep({ skills: '[]' }), 'skills', 'insert_after.0.step.skills', NO_SKILL],
+    [ownStep({ skills: undefined }), 'step:', 'insert_after.0.step.skills', NO_SKILL],
+    [ownStep({}, [], 'clean'), 'action', 'insert_after.0.step.action', PLACE],
+    [ownStep({}, [], 'mr_text'), 'action', 'insert_after.0.step.action', PLACE],
+    [ownStep({}, [second]), 'action: skill, ', 'insert_after.1.step.action', 'Only one step with the action skill can stand after implement: name the skills of both in the skills of one step.'],
+    [ownStep({ session: 'fresh' }), 'session', 'insert_after.0.step.session', 'A step with the action skill takes no session: it always runs in a session of its own.'],
+    [ownStep({ hooks: '{before: []}' }), 'hooks', 'insert_after.0.step.hooks', 'A step with the action skill takes no hooks: put them on the implement step.'],
+    [ownStep({ principles: '[tdd]' }), 'principles', 'insert_after.0.step.principles', 'A step with the action skill takes no principles: write them into a skill the step names.'],
+    [ownStep({ escalate: 'true' }), 'escalate', 'insert_after.0.step.escalate', 'A step with the action skill takes no escalate: set the effort it needs in effort.'],
+    [ownStep({ budget: '{cost_usd: 1}' }), 'budget', 'insert_after.0.step.budget', 'A step with the action skill takes no budget: set the run\'s limits instead.'],
+    [ownStep({ floor: 'review' }), 'floor', 'insert_after.0.step.floor', 'A step with the action skill takes no floor: it does not count as a review of the quality floor.'],
+    [ownStep({}, ['steps:', '  mr_text: {session: {resume: human_review}}']), 'resume', 'steps.mr_text.session.resume', 'No step goes on in the session of human_review, which ends with that step: resume implement instead.'],
+    [ownStep({}, ['steps:', '  fix: {findings: comments}']), 'findings: comments', 'steps.fix.findings', 'Only a step with the action skill takes findings: remove it here.'],
+    [ownStep({ action: 'claude_review', effort: undefined }, [], 'clean'), 'findings', 'insert_after.0.step.findings', 'Only a step with the action skill takes findings: remove it here.'],
+  ];
+  for (const [text, needle, field, message] of refusals) {
+    assert.deepEqual(await failure(async () => effective(await settings(text))), [`workflows/demo.yaml:${at(text, needle)}: ${field}: ${message}`]);
+  }
+  // Codex as the runner, also with an action bound to it.
+  const codex = ownStep({ executor: 'codex', model: undefined }, ['bindings:', '  actions:', '    skill: {executor: codex, handler: skill}']);
+  const claudeOnly = 'Only Claude runs a step with the action skill: write executor: claude and action: skill.';
+  assert.deepEqual(await failure(async () => effective(await settings(codex))), [`workflows/demo.yaml:${at(codex, 'executor')}: insert_after.0.step.executor: ${claudeOnly}`]);
+  assert.ok((await failure(async () => effective(await settings(ownStep({ executor: 'codex' }))))).some((message) => message.endsWith(claudeOnly)));
+  // Another value of findings, as the schema refuses it.
+  const ask = ownStep({ findings: 'ask' });
+  const [line, ...rest] = await failure(async () => effective(await settings(ask)));
+  assert.deepEqual([rest, line!.startsWith(`workflows/demo.yaml:${at(ask, 'findings')}: insert_after.0.step.findings: `)], [[], true]);
+});
+
+test('an own step whose findings, or the user\'s message at its failure, the step fix could not take is refused at that step\'s field, with findings: fix and with comments: a condition that is not true by a due Fix alone, or another action; every other form of both loads', async () => {
+  const fix = (fields: string): string[] => ['steps:', `  fix: ${fields}`];
+  const forFindings = 'The step human_review needs the step fix for its findings and for a message when it failed';
+  const forMessage = 'The step human_review needs the step fix for a message when it failed';
+  const SKIPS = ', but this condition can skip it: write when: {fact: fix_due, equals: true}.';
+  // False there, false there by its second part, unknown there (a fact the job may lack, a review without
+  // a result yet), no condition the round's own Fix would meet, never true with a Fix due.
+  const skipping = [
+    '{fact: simplify_due, equals: true}', '{all: [{fact: fix_due, equals: true}, {fact: simplify_due, equals: true}]}', '{all: [{fact: fix_due, equals: true}, {fact: tests_configured, equals: true}]}',
+    '{result: claude_review, status: findings}', '{result: human_review, status: findings}', '{not: {fact: fix_due, equals: true}}',
+  ];
+  for (const when of skipping) {
+    for (const [changes, needs] of [[{}, forFindings], [{ findings: undefined }, forFindings], [{ findings: 'comments' }, forMessage]] as const) {
+      const text = ownStep(changes, fix(`{when: ${when}}`));
+      assert.deepEqual(await failure(async () => effective(await settings(text))), [`workflows/demo.yaml:${at(text, 'when')}: steps.fix.when: ${needs}${SKIPS}`]);
+    }
+    // Without a step that runs, the condition is the workspace's own matter.
+    assert.ok(stepOf(await effective(await settings(ownStep({ optional: 'true', enabled: 'false' }, fix(`{when: ${when}}`)))), 'fix').when !== undefined);
+  }
+  // The shared file's step and the workspace's condition: cited where the condition stands.
+  const own = `schema_version: 1\nextends: shared\nsteps:\n  fix: {when: ${skipping[0]}}\n`;
+  assert.deepEqual(await failure(async () => effective(await sharing(ownStep(), own))), [`workflows/demo.yaml:${at(own, 'when')}: steps.fix.when: ${forFindings}${SKIPS}`]);
+  // The shared file's condition beside its step that is off, which the workspace switches on: cited there.
+  const on = 'schema_version: 1\nextends: shared\nsteps:\n  human_review: {enabled: true}\n';
+  const off = ownStep({ optional: 'true', enabled: 'false' }, fix(`{when: ${skipping[0]}}`));
+  assert.deepEqual(await failure(async () => effective(await sharing(off, on))), [`workflows/demo.yaml:${at(on, 'enabled')}: steps.human_review.enabled: ${forFindings}${SKIPS}`]);
+  for (const when of ['{any: [{fact: simplify_due, equals: true}, {fact: fix_due, equals: true}]}', '{not: {fact: fix_due, equals: false}}']) {
+    assert.equal((await effective(await settings(ownStep({}, fix(`{when: ${when}}`))))).transitions!.at(-1)!.id, OWN_FIX.id);
+    assert.ok(stepOf(await effective(await settings(ownStep({ findings: 'comments' }, fix(`{when: ${when}}`)))), 'fix').when !== undefined);
+  }
+  for (const [findings, needs] of [['fix', forFindings], ['comments', forMessage]] as const) {
+    const other = ownStep({ findings }, fix('{action: simplify}'));
+    assert.ok((await failure(async () => effective(await settings(other)))).includes(`workflows/demo.yaml:${at(other, 'action: simplify')}: steps.fix.action: ${needs}, so that step must have the action fix: write action: fix.`));
+  }
+});
+
+test('a condition of the step fix that can start it after an own step that asks for no change is refused at that field, with findings: fix and with comments; one that a pass always skips loads', async () => {
+  const fix = (when: string): string[] => ['steps:', `  fix: {when: ${when}}`];
+  const STARTS = 'When the step human_review asks for no change, the reviews follow, but the step fix could start instead: write when: {fact: fix_due, equals: true}.';
+  const or = (other: string): string => `{any: [{fact: fix_due, equals: true}, ${other}]}`;
+  const refused = async (findings: string, when: string): Promise<void> => {
+    const text = ownStep({ findings }, fix(when));
+    assert.deepEqual(await failure(async () => effective(await settings(text))), [`workflows/demo.yaml:${at(text, 'when')}: steps.fix.when: ${STARTS}`], `${findings} ${when}`);
+  };
+  // True after the pass itself, after the Implement before it, by another round's result and by a fact the job may have.
+  for (const other of ['{result: human_review, status: pass}', '{result: implement, status: pass}', '{not: {result: human_review, status: findings}}', '{result: claude_review, status: findings}', '{fact: tests_configured, equals: true}']) {
+    await refused('fix', or(other));
+    await refused('comments', or(other));
+  }
+  for (const other of ['{result: human_review, status: findings}', '{result: human_review, status: fail}', '{fact: simplify_due, equals: true}']) {
+    assert.equal((await effective(await settings(ownStep({}, fix(or(other)))))).transitions!.at(-1)!.id, OWN_FIX.id);
+    assert.ok(stepOf(await effective(await settings(ownStep({ findings: 'comments' }, fix(or(other))))), 'fix').when !== undefined);
+  }
+  // The step switched off runs into nothing.
+  assert.ok(stepOf(await effective(await settings(ownStep({ optional: 'true', enabled: 'false' }, fix(or('{result: implement, status: pass}'))))), 'fix').when !== undefined);
+});
+
+test('an own step in a template: refused in a parallel group and after another step than one of the handler implement; a transition of its Fix\'s id is refused as any double one', () => {
+  const template = (children: unknown[], transitions: unknown[] = []): string => JSON.stringify({
+    schema_version: 1, id: 'own', limits: { iterations: null, cost_usd: null, codex_tokens: null }, facts: ['fix_due'],
+    bindings: { executors: { claude: { kind: 'agent', handler: 'claude' } }, actions: { write:{ executor: 'claude', handler: 'implement' }, fix: { executor: 'claude', handler: 'fix' }, skill: { executor: 'claude', handler: 'skill' } } },
+    flow: { id: 'root', kind: 'sequential', children }, transitions,
+  });
+  const write = { id: 'write', executor: 'claude', action: 'write' };
+  const look = { id: 'look', executor: 'claude', action: 'skill', skills: ['tdd'] };
+  const fix = { id: 'fix', executor: 'claude', action: 'fix', when: { fact: 'fix_due', equals: true } };
+  // A Fix without a condition would start after a pass too.
+  const { when: _when, ...always } = fix;
+  assert.match(failureSync(() => buildWorkflow('own', template([write, look, always]))).join('\n'), /^own\.yaml:\d+:\d+: flow\.children\.2\.when: When the step look asks for no change, [^\n]+$/);
+  // The place goes by the handler, not by the step's name.
+  assert.deepEqual(buildWorkflow('own', template([write, look, fix])).workflow.transitions, [{ id: 'look-fix', from: { node: 'look', status: 'findings' }, to: 'fix' }]);
+  // Only one in a whole workflow, also when a second step of the handler implement stands in it.
+  const again = [{ ...write, id: 'rewrite' }, { ...look, id: 'relook' }];
+  assert.deepEqual(failureSync(() => buildWorkflow('own', template([write, look, ...again, fix]))).map((line) => line.replace(/^own\.yaml:\d+:\d+: /, '')),
+    ['flow.children.3.action: Only one step with the action skill can stand after implement: name the skills of both in the skills of one step.']);
+  const messages = (children: unknown[], transitions?: unknown[]): string[] => failureSync(() => buildWorkflow('own', template(children, transitions))).map((line) => line.replace(/^own\.yaml:\d+:\d+: /, ''));
+  assert.deepEqual(messages([look, fix]), [`flow.children.0.action: ${PLACE}`]);
+  assert.deepEqual(messages([write, fix, look]), [`flow.children.2.action: ${PLACE}`]);
+  assert.deepEqual(messages([write, { id: 'both', kind: 'parallel', children: [look] }, fix]), [`flow.children.1.children.0.action: ${PLACE}`]);
+  assert.deepEqual(messages([{ id: 'inner', kind: 'sequential', children: [write, look] }, fix]), [`flow.children.0.children.1.action: ${PLACE}`]);
+  assert.deepEqual(messages([write, look, fix], [{ id: 'look-fix', from: { node: 'look', status: 'fail' }, to: 'fix' }]).map((line) => line.replace(/^\S+: /, '')), ['Duplicate transition ID.']);
+});
+
+test('an own step on the Workflow page: its YAML holds findings and the page shows the transition; no step of the template offers findings', async () => {
+  const view = projectWorkflowView('demo', await loadWorkflow('demo', await sharing(ownStep(), 'schema_version: 1\nextends: shared\nsteps:\n  human_review: {findings: comments}\n')), ENTRY, VIEW_CONFIG);
+  const { start, end } = view.lines.human_review!;
+  assert.match(view.yaml.split('\n').slice(start - 1, end).join('\n'), /^\s*findings: comments$/m);
+  assert.ok(view.transitions.every(({ id }) => id !== OWN_FIX.id));
+  assert.ok(view.nodes.every((node) => node.type === 'group' || node.overlay_paths.every((path) => !path.includes('findings'))));
+  const fixing = projectWorkflowView('demo', await loadWorkflow('demo', await settings(ownStep())), ENTRY, VIEW_CONFIG);
+  assert.deepEqual(fixing.transitions.filter(({ id }) => id === OWN_FIX.id).map(({ from, status, to, cap }) => [from, status, to, cap]), [['human_review', 'findings', 'fix', null]]);
+  assert.ok(parseYaml(fixing.yaml).transitions.some((edge: Record<string, unknown>) => edge.id === OWN_FIX.id && !Object.hasOwn(edge, 'cap')));
+});
+
+test('an own step\'s skills reach the job under the step\'s id, also when that id is a role\'s, whose own list stays', async () => {
+  const steps = stepLists(await effective(await settings(ownStep({ id: 'implementer' }, ['steps:', '  fix: {skills: [tdd]}']))));
+  assert.deepEqual(steps, { implementer: ['human-review'], fix: ['tdd'] });
+  const events = join(await settings(), 'events.jsonl');
+  const roles = { implementer: ['implement'], claude_review: ['code-review'], codex_gate: [], task_check: [], planner: [] };
+  await writeFile(events, `${JSON.stringify({ ts: '2026-12-24T10:00:00.000Z', iteration: 0, type: 'skills', versions: {}, roles, steps })}\n`);
+  const job = await jobSkills(temp, events);
+  assert.deepEqual([job.steps, job.roles.implementer, turnSkills(job, 'implement'), turnSkills(job, 'fix')], [steps, ['implement'], ['implement'], ['tdd']]);
+});
+
+test('an own step is no review of the quality floor, and a snapshot freezes it with its transition', async () => {
+  const { payload } = await prepare({ overlay: ownStep() });
+  assert.deepEqual([payload.floor_gaps, payload.required_check_ids], [[], [{ any_of: ['claude_review', 'codex_gate'] }, 'evidence', 'tests']]);
+  assert.deepEqual([stepOf(payload.workflow, 'human_review').findings, payload.workflow.transitions!.at(-1)], ['fix', OWN_FIX]);
+  // Without the reviews the floor asks for, the workflow is refused as it is without the step.
+  const skippable = ['steps:', '  claude_review: {when: {fact: simplify_due, equals: true}}', '  codex_gate: {when: {fact: simplify_due, equals: true}}'];
+  const refused = async (overlay: string): Promise<string[]> => (await failure(async () => prepare({ overlay }))).map((line) => line.replace(/^workflows\/demo\.yaml:(\d+:\d+:)? /, ''));
+  const alone = await refused(['schema_version: 1', 'extends: classic', ...skippable, ''].join('\n'));
+  assert.ok(alone.some((line) => /every route to a delivery step/i.test(line)), alone.join('\n'));
+  assert.deepEqual(await refused(ownStep({}, skippable)), alone);
 });
 
 test('ADR 0006, Snapshot and restart: an interrupted commit or hand-over gets no new attempt and the run stays on the workflow, followed by the dated approval of the rebase conflict at Commit on the workflow engine, now whatever Say routes the workflow has, its pickup stop and its holds\' Restart and Abort', async () => {

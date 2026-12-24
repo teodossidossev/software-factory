@@ -17,13 +17,11 @@ import { claudeReviews, type FileChange, type GateOverride, type GateRecord, typ
 import { acceptUnapplied, checkBatch, overrideUnapplied, settleBatch, type StopBatch } from '../stop-findings.js';
 import { isSimplification, SIMPLIFIER, type Decision, DECISIONS, LEDGER_ID, type LedgerEntry, FACTORY_PROBLEMS, ruleItems, settle, unsettled } from '../ledger.js';
 import { fileSections, filesOfTree, treeDiff } from '../patch.js';
-import { Redactor } from '../redact.js';
 import { checkedMeta, type DeltaReads, dropOutside, judgedChange, roundGateDecision, withClean, withinDelta } from '../review-delta.js';
 import { budgetMessage, type GateBudget, gateBudget, type GatePlace, gatePlace, roundOutcome, roundRuns, type SessionEnd } from '../round.js';
 import { acceptedBefore, actedVerdict, decide, eachRecord, type Verdict, REVIEWER, type ReviewInput, type ReviewItem, type RecordedSkills, type ReviewOutcome, type ReviewOutput, reviewPrompt, runReview, type StructuredOutcome, unacceptedItems } from '../review.js';
-import { type DenialScope, type PathDenials, pathDenials, USER_SETTINGS_WEAKEN_SANDBOX } from '../sandbox-denials.js';
+import { USER_SETTINGS_WEAKEN_SANDBOX } from '../sandbox-denials.js';
 import { gateSandboxFor, type GateSandbox } from '../sandbox-restart.js';
-import { factoryTokens } from '../secrets.js';
 import { guardSuggestions, offerMessage, SIMPLIFY_CODE, SIMPLIFY_TITLE, simplifyFix, type SimplifyOutput } from '../simplify.js';
 import { checkAcceptable } from './test-step.js';
 import { continuationScope, jobEngine, runEngine } from './workflow-dispatch.js';
@@ -55,10 +53,12 @@ import { skipSimplifyByRule } from './auto-land-hooks.js';
 import { LEDGER_ACCEPT_CODES } from './errors.js';
 import { e2eEvent, testsEvent } from './events.js';
 import { LastReviewStep } from './last-review-step.js';
+import { OwnStep } from './own-step.js';
 import { markedGroups } from './prompts.js';
 import { QuickFixStep } from './quick-fix-step.js';
 import { exists, type FixOptions, type RunningReview } from './shared.js';
 import { reviewAttemptInput } from './review-attempt-input.js';
+import { denialScope, reviewRedactor, sessionDenials } from './review-denials.js';
 import { launchModel } from './workflow-step-model.js';
 import {
   type ClaudeSettings, hasEvent, publishGateEnd, publishReviewEnd, recordClaudeReview, recordGate, recordSimplify, recordSimplifyInterrupted, savedWaiver, writeCheckWaiver, writeGateOverride, writeSkip,
@@ -123,6 +123,8 @@ export class ReviewsPart {
   readonly #peers: ReviewsPeers;
   // The last review after a clean round, beside MR preparation.
   readonly #lastReview: LastReviewStep;
+  // A workspace's own step after Implement, before the round.
+  readonly #ownStep: OwnStep;
   // The decision of a quick fix, before any round; on a workflow run the turn that publishes it asks (TurnsPart).
   readonly quickFix: QuickFixStep;
   // What a round's preparation and capture read of the job (execution/review-round.ts).
@@ -137,6 +139,9 @@ export class ReviewsPart {
     this.#stop = stop;
     this.#peers = peers;
     this.#lastReview = new LastReviewStep({ store, locks, sessions, runner, settings, stop });
+    this.#ownStep = new OwnStep({ store, locks, sessions, settings }, {
+      control: () => peers.control, turns: () => peers.turns, startReview: (job) => this.startReview(job), applying: (job, work) => this.applying(job, work),
+    });
     this.#roundDeps = {
       jobs: store.jobs, config: settings.config, withinDelta: (job, record) => withinDelta(job, record, this.#deltaReads(job)),
       deltaReads: (job) => this.#deltaReads(job), unaccepted: (job, accepted) => this.unaccepted(job, accepted),
@@ -159,7 +164,8 @@ export class ReviewsPart {
   // whose gate runs used up the gate budget gets no gate. A review still running for the job is cancelled. Nothing with SF_REVIEW=off. Every caller
   // (the publish, the go-on after a settlement, the end of a conflict turn, the retry, the pick-up of a runner) goes through here. Only under the lock.
   // A saved, unapplied Fix of the iteration starts its turn first, before any round or limit (TurnsPart.resumeFix). A job with quick_fix meets the
-  // quick fix's decision first, whatever SF_REVIEW says (QuickFixStep): quick goes on to MR preparation with no round; full goes on below.
+  // quick fix's decision first, whatever SF_REVIEW says (QuickFixStep): quick goes on to MR preparation with no round; full goes on below. Then a job
+  // whose workflow stands on a workspace's own step runs that step (OwnStep.start), whose end starts the round, or the Fix it asks for.
   async startReview(given: Job): Promise<void> {
     this.#runner.runnerJob();
     const { config } = this.#settings;
@@ -167,7 +173,7 @@ export class ReviewsPart {
       return;
     }
     const job = given.quick_fix === undefined ? given : await this.quickFix.decide(given);
-    if (job === undefined || !config.review) {
+    if (job === undefined || !config.review || (await this.#ownStep.start(job))) {
       return;
     }
     const { workspace, ticket, iteration } = job;
@@ -473,25 +479,6 @@ export class ReviewsPart {
     });
   }
 
-  // The denial scope of a review, simplification or gate session in the job's worktree.
-  async #denialScope(job: Job, worktree: string): Promise<DenialScope> {
-    const { config } = this.#settings;
-    const workspace = await this.#settings.resolve(job.workspace);
-    return { session: 'job', workspace: job.workspace, checkout: workspace.workCheckout, worktree, stateDir: config.stateDir, worktreeRoot: config.worktreeRoot };
-  }
-
-  // The path denials of a review or simplification session in the job's worktree, built
-  // as each session starts, for its own temporary folder.
-  async #pathDenials(job: Job, worktree: string, sessionTmp: string): Promise<PathDenials> {
-    return pathDenials({ ...(await this.#denialScope(job, worktree)), sessionTmp });
-  }
-
-  // The Redactor of a reviewer's run in the job's worktree, with the dashboard and MCP tokens as
-  // literal secrets; a token file that is missing or unreadable adds none.
-  async #redactor(job: Job): Promise<Redactor> {
-    return new Redactor({ cwd: job.worktree ?? '', secrets: await factoryTokens(this.#settings.config) });
-  }
-
   // The ports a hold is published with, and the guarded launch of a workflow job's reviewer
   // (workflow-agent-launch.ts's agentLaunchFor: none on a classic claim).
   get #holdPorts(): WorkflowPorts {
@@ -511,7 +498,7 @@ export class ReviewsPart {
     let method: RecordedSkills = { review_method: 'none' };
     // The code a session refused before it started stops the job with (user_settings_weaken_sandbox).
     let stop: string | undefined;
-    const redactor = await this.#redactor(job);
+    const redactor = await reviewRedactor(this.#settings, job);
     try {
       if (job.worktree === null) {
         throw new Error('the job has no worktree');
@@ -522,7 +509,7 @@ export class ReviewsPart {
       const effort = (await this.#settings.steps?.override(job, 'claude_review'))?.effort ?? this.#settings.config.reviewEffort;
       outcome = await runReview(reviewPrompt(input), {
         cwd: worktree, claudePath: this.#settings.config.claudePath, sandbox: this.#settings.config.sandbox, model, effort,
-        pathDenials: (sessionTmp) => this.#pathDenials(job, worktree, sessionTmp),
+        pathDenials: (sessionTmp) => sessionDenials(this.#settings, job, worktree, sessionTmp),
         maxTurns, signal: running.controller.signal, images: this.imageRefs(job, input.task),
         // The session live in events.jsonl.
         onMessage: (message) => this.#sessions.appendLive(job, 'review_message', redactor.reviewMessage(message)), ...(await this.#launch('review')(job)),
@@ -713,7 +700,7 @@ export class ReviewsPart {
     let outcome: GateOutcome;
     let method: RecordedSkills = { review_method: 'none' };
     let ledger: ReviewInput['ledger'];
-    const redactor = await this.#redactor(job);
+    const redactor = await reviewRedactor(this.#settings, job);
     try {
       if (!gate.on) {
         throw new Error(`the gate is off (${gate.reason})`);
@@ -727,7 +714,7 @@ export class ReviewsPart {
       const images = this.imageRefs(job, input.task).map((image) => image.path);
       // Codex inside bubblewrap under the sessions' read denials, built anew for a start that failed on a denied entry gone since (rewrap); unwrapped with SF_SANDBOX=off.
       const worktree = job.worktree;
-      const build = async (): Promise<GateSandbox> => gateSandboxFor(await this.#denialScope(job, worktree), { worktree, codexPath: gate.codexPath, codexHome: codexHome(), iterationDir: dir, images, tmp: tmpdir() });
+      const build = async (): Promise<GateSandbox> => gateSandboxFor(await denialScope(this.#settings, job, worktree), { worktree, codexPath: gate.codexPath, codexHome: codexHome(), iterationDir: dir, images, tmp: tmpdir() });
       const sandbox = this.#settings.config.sandbox === undefined ? undefined : await build();
       outcome = await runGate(gatePrompt({ ...input, baseCommit: job.base_commit, onlyReviewer: !claudeReviews(job) }), {
         codexPath: gate.codexPath, cwd: job.worktree, dir, model, effort: codexEffort, images, wrapper: sandbox?.wrapper, ...(sandbox === undefined ? {} : { listed: sandbox.listed, configBind: sandbox.configBind, rewrap: build }), bwrapPath: findBwrap(),
@@ -817,14 +804,14 @@ export class ReviewsPart {
     return this.#lastReview.holds(job, resume, startRun, reached);
   }
 
-  // Whether a last review is under way.
+  // Whether a last review, or an own step's session, is under way.
   lastReviewRuns(): boolean {
-    return this.#lastReview.running();
+    return this.#lastReview.running() || this.#ownStep.running();
   }
 
-  // Cancels every last review under way (stop()); resolves once their sessions' results are written.
-  stopLastReviews(): Promise<void> {
-    return this.#lastReview.stopAll();
+  // Cancels every last review and own step under way (stop()); resolves once their sessions' results are written.
+  async stopLastReviews(): Promise<void> {
+    await Promise.all([this.#lastReview.stopAll(), this.#ownStep.stopAll()]);
   }
 
   // Whether the simplification pass runs on the job: SF_SIMPLIFY on, at least one Fix
@@ -856,8 +843,8 @@ export class ReviewsPart {
   // sandbox), then applies its outcome under the lock. Its messages go to events.jsonl redacted, as
   // the review's; a failure message is redacted before it is recorded.
   async #runSimplifyPass(job: Job, running: RunningReview, sensitive: string[]): Promise<void> {
-    const deps = { settings: this.#settings, store: this.#store, sessions: this.#sessions, redactor: (of: Job) => this.#redactor(of), imageRefs: (of: Job, task: string) => this.imageRefs(of, task),
-      pathDenials: (of: Job, worktree: string, tmp: string) => this.#pathDenials(of, worktree, tmp), launch: (of: Job) => this.#launch('simplify')(of).catch((error: unknown) => Promise.reject(error instanceof BudgetRefusal ? (refused = error) : error)) };
+    const deps = { settings: this.#settings, store: this.#store, sessions: this.#sessions, redactor: (of: Job) => reviewRedactor(this.#settings, of), imageRefs: (of: Job, task: string) => this.imageRefs(of, task),
+      pathDenials: (of: Job, worktree: string, tmp: string) => sessionDenials(this.#settings, of, worktree, tmp), launch: (of: Job) => this.#launch('simplify')(of).catch((error: unknown) => Promise.reject(error instanceof BudgetRefusal ? (refused = error) : error)) };
     let refused: BudgetRefusal | undefined; // the budget's final admission refused the pass: its stop instead of the pass's end
     const { outcome, limit, stop, settings } = await runSimplifyAttempt(deps, job, running);
     await this.#locks.locked(async () => {

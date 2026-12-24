@@ -46,7 +46,7 @@ import { requestHold } from './workflow-decisions.js';
 import { guardedChange, refuseAtHookStop } from './workflow-hook-holds.js';
 import { refuseConflictHold } from '../turn-admission.js';
 import { appendKeyedFix, sayEvidence } from './continuation-effects.js';
-import { goOnChoice, journaledChoice, journaledJobWrite, journaledLaunch, journaledLedger, journaledReset, launchKey, planLaunch } from './continuation-journal.js';
+import { goOnChoice, journaledChoice, journaledJobWrite, journaledLaunch, journaledLedger, journaledReset, journalOf, launchKey, planLaunch } from './continuation-journal.js';
 import { planSay, recordBatchSettles, recordSay } from '../user-actions.js';
 import { applyRecoveryFix, checkRecoveryFix, type LandingRecovery } from './auto-land-recovery.js';
 import { atHeldStep, heldPreparation, holdOf, publishHold, rerunHeldRound } from './agent-holds.js';
@@ -57,6 +57,9 @@ type Success = Extract<IdleOutcome, { ok: true }>;
 
 // The stops of the limits: the user's message at one starts their counts again.
 const LIMIT_STOPS: readonly string[] = ['iteration_limit', 'gate_rounds', 'gate_budget'];
+
+// Whether a message's replay (in its continuation's journal) meets the Ask for changes it began: cut off, or finished (handed over, the record gone).
+const askBegun = (job: Job): boolean => journalOf(job) !== undefined && (job.handover?.step === 'asking' || (job.state === 'handed_over' && job.handover === undefined));
 
 // The stop at the Fix round limit: stalled the job's review rounds without progress, max
 // SF_MAX_ITERATIONS, round the judgement of the refused round (its open blocker and major findings,
@@ -649,10 +652,9 @@ export class TurnsPart {
 
   // sf say needs a job with a session to go on with and a non-empty text message.
   checkSay(job: Job, message: string): void {
-    // A step of the hand-over that was cut off is repaired by recover() first.
-    if (job.handover !== undefined && job.handover.step !== null) {
-      throw cutOffError(job, job.handover.step);
-    }
+    // A cut-off step of the hand-over is recover()'s to repair first, but an Ask for changes that the message's own replay finishes.
+    const asked = askBegun(job);
+    if (!asked && job.handover !== undefined && job.handover.step !== null) throw cutOffError(job, job.handover.step);
     // A parked job has no session to queue a message in: Resume carries it.
     if (job.state === 'waiting_limit') {
       throw new FactoryError('invalid_state', `The job waits for the usage limit to reset. Resume the job with sf resume ${job.workspace} ${job.ticket}.`);
@@ -662,7 +664,7 @@ export class TurnsPart {
     }
     refuseAtHookStop(job); // a failed hook takes no message: Restart or Abort
     refuseConflictHold(job); // nor a hold of Commit's conflict turn (turn-admission.ts)
-    if (job.state === 'handed_over') {
+    if (job.state === 'handed_over' && !asked) {
       this.#peers.handover.checkHandedOverJob(job, 'sf say');
     }
     if (message.trim() === '' || message.includes('\0')) {
@@ -715,17 +717,17 @@ export class TurnsPart {
         this.checkQuickFix(job, message);
       } else {
         this.checkSay(job, message);
-        // The last review's comments a Send is sending go only while the job still waits for the
-        // User at the iteration the Send checked: a message that came first may have moved it on.
-        await checkLastReviewSend(this.#store.jobs, job, message);
+        // The last review's comments a Send is sending go only while the job still waits for the User at the iteration the
+        // Send checked: a message that came first may have moved it on (working in a continuation's journal: this message did).
+        await (job.state === 'working' && journalOf(job) !== undefined ? undefined : checkLastReviewSend(this.#store.jobs, job, message));
         // Go on at a guarded launch's hold of a review round, or at its reviewer's after hook's guarded stop, runs that round again (agent-holds.ts).
         const rerun = atHeldStep(job) || atGuardedStop(job) ? await rerunHeldRound(this.#holdPorts(), (next) => this.#peers.reviews.startReview(next), job, message) : undefined;
         if (rerun !== undefined) return rerun;
       }
-      // Read on the job as it stopped, before anything below changes it; an unreadable ledger
-      // refuses the message with nothing written.
-      // A message at a limit stop, or a new request to a job ready for review or handed over.
-      const restarts = (job.state === 'needs_human' && LIMIT_STOPS.includes(job.error?.code ?? '')) || job.state === 'ready_for_human_review' || job.state === 'handed_over';
+      // Read on the job as it stopped, before anything below changes it; an unreadable ledger refuses the message with nothing written.
+      // A message at a limit stop, or a new request to a job ready for review or handed over (its Ask for changes stopped and finished here by its replay too).
+      const code = job.state === 'needs_human' ? job.error?.code ?? '' : '';
+      const restarts = LIMIT_STOPS.includes(code) || job.state === 'ready_for_human_review' || job.state === 'handed_over' || (code === 'ask_interrupted' && journalOf(job) !== undefined);
       const note = job.state === 'needs_human' && job.error?.code === 'iteration_limit' ? heldBackNote(await this.#store.jobs.readLedger(workspaceName, ticket), job.iteration) : '';
       const restart: Pick<Job, 'stalled_fixes' | 'gate_stalled' | 'gate_budget_from'> = restarts ? { stalled_fixes: 0, gate_stalled: 0, gate_budget_from: job.gate_tokens } : {};
       const workspace = this.#sessions.live.get(`${workspaceName}/${ticket}`)?.workspace ?? (await this.#settings.resolve(workspaceName));
@@ -733,9 +735,8 @@ export class TurnsPart {
       // A quick fix's run is the classic engine's from its first change on: pinned after the runner
       // guards before it, just before Ask for changes or the worktree attached again.
       const pin = (current: Job): Promise<Job> => (quick ? pinClassic({ store: this.#store, locks: this.#locks, settings: this.#settings }, current, 'quick_fix') : Promise.resolve(current));
-      if (job.state === 'handed_over') {
-        // Ask for changes: the checkout's state back into the job; by hand, so the run queue's
-        // limit does not apply.
+      if (job.handover !== undefined && (job.state === 'handed_over' || job.handover.step === 'asking')) {
+        // Ask for changes, or the rest of one cut off: the checkout's state back into the job; by hand, so the run queue's limit does not apply.
         job = await this.#peers.handover.askForChanges(await pin(job), workspace);
       }
       // No turn while the user's checkout holds the branch, before anything else is written.

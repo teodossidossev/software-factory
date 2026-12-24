@@ -7,10 +7,15 @@
 // request, its journal and its pickup are the same, and its decision's rule is entry (messageEntry). It
 // charges no counter. A stop with a rule of its own keeps its route (enter).
 //
+// A finished job (ready for the user's review, or handed over) whose user asks for a change is entered
+// the same way while its run has nothing outstanding at a completed delivery step. The finished delivery
+// gives way with the entry (reopening): its results are not the next one's, and the review rounds start
+// their count again, as the job's own limits do.
+//
 // The source: as an entry is applied, what the stop left running is closed first (retireSource), since
 // only the cursor's attempts may be active.
 import { FactoryError } from '../errors.js';
-import type { Job } from '../jobs.js';
+import type { Job, JobState } from '../jobs.js';
 import { heldSay, owedSays, retireSay, type RunnerRequest, sayDelivered } from '../runner.js';
 import { canonicalStop, UNAVAILABLE_CHECKS } from '../stops.js';
 import { positionOf, readBoundResult, type WorkflowCheckpointStore } from '../workflow-checkpoint.js';
@@ -28,7 +33,7 @@ import { checkAcceptable } from './test-step.js';
 import { refuseOverBudget } from './workflow-budget.js';
 import { type CommandRoute, type EngineSelector, runEngine } from './workflow-dispatch.js';
 import {
-  attemptProved, authorizedAccept, commandFacts, comparisonRetryFrom, continuationAction, floorRetry, floorRetryAsked, openContinuation, originalStop, ownedRequest, stepHandler, stockEdge, verifiedUnavailable,
+  attemptProved, authorizedAccept, commandFacts, comparisonRetryFrom, continuationAction, floorRetry, floorRetryAsked, isDeliveryStep, openContinuation, originalStop, ownedRequest, stepHandler, stockEdge, verifiedUnavailable,
 } from './workflow-dispatch-adapters.js';
 import { contextOf, RECOVERY_INVALID, RECOVERY_INVALID_MESSAGE, type Recovery, stopInvalidRecovery, validateRecovery, type WorkflowPorts } from './workflow-dispatch-recovery.js';
 import { settleNative, type SettlementContinuations } from './workflow-dispute-settlement.js';
@@ -56,7 +61,7 @@ export interface CommandSite {
 // on, never staged again. Any other decision is staged and applied once under command:<kind>:<attempt>,
 // and published (a stop with its row's error, a move between phases with its transition, the
 // decision's ID on job.json). A miss (undeclared, no current result, no edge that matches) is, for a
-// message at a stop, the entry (enter); every other miss is the classic command's (fallback: the
+// message at a stop or to a finished job, the entry (enter); every other miss is the classic command's (fallback: the
 // dispatch pins the run at the handler's first change). requestId: the runner request's ID (a Say's
 // owned request). Only under the job's lock.
 export async function routeCommand(site: CommandSite, scope: { workspace: string; ticket: string }, request: Command, kind: CommandKind, requestId?: string): Promise<CommandRoute> {
@@ -184,27 +189,68 @@ async function checkUnavailableAccept(ports: WorkflowPorts, job: Job, kind: Comm
   comparisonAccept(check, record); // an inconclusive E2E comparison's stop: refused
 }
 
-// The entry of a message at a stop that no Say edge takes, staged; undefined where the message keeps
-// the classic route: off needs_human, on a run the selector gives to the classic engine, at a position
-// that names no attempt, at a guarded stop (its own Retry is the workflow's), and with no Implementer
-// step to enter. Go on at an agent's hold never comes here: it runs the held step again (WorkflowSide.heldStep).
-// The stop keeps the job's own error code, which its pickup compares (atOriginalStop). Refused before
-// anything is staged: past the frozen budget; a message that is not the held request's, or whose request
-// is gone (invalid_state: nothing could prove its one delivery); a bound result of the source that does
-// not read back.
-async function enter(site: CommandSite, job: Job, message: string, { snapshot, store, checkpoint }: Recovery & { checkpoint: WorkflowCheckpointV1 }, requestId: string | undefined): Promise<CommandRoute | undefined> {
+// The states of a finished job a message enters from, each with its continuation's stop: its code is the
+// state, which the pickup compares with the staged iteration (atOriginalStop).
+const FINISHED: Readonly<Partial<Record<JobState, { code: string; message: string }>>> = {
+  ready_for_human_review: { code: 'ready_for_human_review', message: 'The job was ready for the user\'s review.' },
+  handed_over: { code: 'handed_over', message: 'The job was handed over to the user\'s checkout.' },
+};
+
+// What a finished job's checkpoint becomes as the entry of a change is applied: fix_due set, the current
+// results of the finished delivery gone (enteringResults), and no use of an edge that a setting caps
+// (the review rounds, whose own limits the message starts again). An edge capped by a number keeps its
+// uses; every attempt keeps its bound result and evidence.
+async function reopening(workflow: EffectiveWorkflow): Promise<(checkpoint: WorkflowCheckpointV1) => WorkflowCheckpointV1> {
+  const { enteringResults } = await import('./workflow-landing-recovery.js');
+  const bySetting = (index: string): boolean => {
+    const cap = workflow.transitions?.[Number(index)]?.cap ?? null;
+    return cap !== null && typeof cap !== 'number';
+  };
+  return (checkpoint) => {
+    const { context, counters } = checkpoint;
+    const edgeUses = Object.fromEntries(Object.entries(counters.edgeUses).map(([index, uses]) => [index, bySetting(index) ? 0 : uses]));
+    return { ...checkpoint, context: { ...context, facts: { ...context.facts, fix_due: true } }, results: enteringResults(workflow, checkpoint), counters: { ...counters, edgeUses } };
+  };
+}
+
+// A finished job's checkpoint as its entry finds it, when its run may be entered: nothing outstanding,
+// the cursor at a delivery step's completed attempt, whatever its result. Else undefined. Read again: a
+// staged entry withdrawn just before (openContinuation) no longer counts.
+async function finishedSource(store: WorkflowCheckpointStore, workflow: EffectiveWorkflow): Promise<WorkflowCheckpointV1 | undefined> {
+  const checkpoint = await store.load();
+  const { nothingOutstanding } = await import('./workflow-landing-recovery.js');
+  return checkpoint !== undefined && nothingOutstanding(checkpoint) && isDeliveryStep(workflow, checkpoint.position.stepId) ? checkpoint : undefined;
+}
+
+// The entry of a message at a stop that no Say edge takes, or to a finished job (FINISHED), staged;
+// undefined where the message keeps the classic route: in any other state, on a run the selector gives to
+// the classic engine, at a position that names no attempt, at a guarded stop (its own Retry is the
+// workflow's), on a finished job's run that may not be entered (finishedSource), and with no Implementer
+// step to enter. Go on at an agent's hold never comes here: it runs the held step again
+// (WorkflowSide.heldStep). The stop keeps the job's own error code (a finished job's: its state), which its
+// pickup compares (atOriginalStop). Refused before anything is staged: past the frozen budget; a message
+// that is not the held request's, or whose request is gone (invalid_state: nothing could prove its one
+// delivery); a bound result of the source that does not read back.
+async function enter(site: CommandSite, job: Job, message: string, { snapshot, store, checkpoint: given }: Recovery & { checkpoint: WorkflowCheckpointV1 }, requestId: string | undefined): Promise<CommandRoute | undefined> {
   const { ports } = site;
   const { jobs } = ports.store;
-  const { attempt } = checkpoint.position;
-  if (job.state !== 'needs_human' || job.error === undefined || attempt === null || runEngine(site.select, job) !== 'workflow') {
+  const finished = FINISHED[job.state];
+  const stop = finished ?? (job.state === 'needs_human' ? job.error : undefined);
+  if (stop === undefined || runEngine(site.select, job) !== 'workflow') {
+    return undefined;
+  }
+  const workflow = snapshot.payload.workflow;
+  const checkpoint = finished === undefined ? given : await finishedSource(store, workflow);
+  const attempt = checkpoint?.position.attempt ?? null;
+  if (checkpoint === undefined || attempt === null) {
     return undefined;
   }
   // Loaded when asked: the module reads workflow-dispatch-recovery.ts as it loads.
   if ((await import('./workflow-guarded-retry.js')).atGuardedStop(job)) {
     return undefined;
   }
-  const workflow = snapshot.payload.workflow;
-  const to = entryStep(workflow, checkpoint, job.iteration >= 1);
+  const entered = finished === undefined ? checkpoint : (await reopening(workflow))(checkpoint);
+  const to = entryStep(workflow, entered, job.iteration >= 1);
   if (to === undefined) {
     return undefined;
   }
@@ -219,7 +265,7 @@ async function enter(site: CommandSite, job: Job, message: string, { snapshot, s
   }
   const key = commandKey('say', attempt);
   const decision: WorkflowDecision = { source: positionOf(checkpoint), findings: [], iterationDelta: 0, kind: 'back', to, rule: { kind: 'entry' } };
-  await stage(store, key, job, { action: 'say', stop: { code: job.error.code, message: job.error.message }, decision, input: { request_id: held.request_id, sha256: held.sha256 } });
+  await stage(store, key, job, { action: 'say', stop: { code: stop.code, message: stop.message }, decision, input: { request_id: held.request_id, sha256: held.sha256 } });
   return { kind: 'continue', key };
 }
 
@@ -306,9 +352,11 @@ export async function withdrawStaged(store: WorkflowCheckpointStore, jobDir: str
 // call closed. Refused before anything is closed (each may have changed since the staging): a held
 // request that is gone or no longer has the bytes the entry bound (invalid_state: nothing could prove its
 // delivery; settleContinuation then withdraws the staging); and, as invalid recovery data, a cursor no
-// longer at the source, or a bound result of it that does not read back. Only in the runner, as the
-// lock's owner.
-export async function retireSource(ports: WorkflowPorts, job: Job, store: WorkflowCheckpointStore, workflow: EffectiveWorkflow, { decision, input }: Pick<Extract<ContinuationRecord, { route: 'workflow' }>, 'decision' | 'input'>): Promise<void> {
+// longer at the source, or a bound result of it that does not read back. A finished job's source has
+// nothing to close: its delivery gives way (reopening) in the very write that applies the decision, so a
+// cut leaves either the finished delivery's checkpoint, which a replay refused then keeps, or the
+// entered one. Only in the runner, as the lock's owner.
+export async function retireSource(ports: WorkflowPorts, job: Job, store: WorkflowCheckpointStore, workflow: EffectiveWorkflow, { decision, input, original_stop: stop }: Pick<Extract<ContinuationRecord, { route: 'workflow' }>, 'decision' | 'input' | 'original_stop'>): Promise<void> {
   const dir = ports.store.jobs.dir(job.workspace, job.ticket);
   if (input === undefined || (await heldSay(dir, input.request_id))?.sha256 !== input.sha256) {
     throw requestLost();
@@ -317,6 +365,22 @@ export async function retireSource(ports: WorkflowPorts, job: Job, store: Workfl
   const source = decision.source;
   if (staged === undefined || staged.position.stepId !== source.stepId || staged.position.attempt !== source.attempt || !(await attemptProved(dir, staged))) {
     return refuseUnproved(ports, job);
+  }
+  if (Object.hasOwn(FINISHED, stop.code)) {
+    const reopen = await reopening(workflow);
+    await store.amend((next) => {
+      const entry = next.decisions.pending;
+      if (entry?.decision.kind !== 'back' || entry.decision.rule.kind !== 'entry') {
+        return false; // no entry is staged: the caller's applyDecision refuses
+      }
+      // applyDecision's change for an entry, which charges nothing: inert when the caller asks for it.
+      Object.assign(next, reopen(next));
+      next.position = { stepId: entry.decision.to, attempt: null };
+      delete next.context.providerLimit;
+      next.decisions = { pending: null, last: entry, applied: [...next.decisions.applied, entry.id] };
+      return true;
+    });
+    return;
   }
   await settleActive(ports.store.jobs, job, store, workflow);
   await closeCursor(store);

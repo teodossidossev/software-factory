@@ -1,8 +1,8 @@
 // The worktree of a job: created from the workspace's checkout at start, recreated from the branch
 // after Clean when a reviewer asks for another fix, and removed at Clean, at the end of the job and
-// by reset, and set aside reversibly by Restart until its new claim is recorded. The Task check
-// reads a detached one at the base. Every Git call runs through runGit; nothing here knows about
-// jobs or sessions.
+// by reset, set aside reversibly by Restart until its new claim is recorded, and moved aside for good
+// when Ask for changes makes it again. The Task check reads a detached one at the base. Every Git call
+// runs through runGit; nothing here knows about jobs or sessions.
 import { randomBytes } from 'node:crypto';
 import type { Stats } from 'node:fs';
 import { lstat, mkdir, readdir, readFile, realpath, rename, rm, rmdir, stat } from 'node:fs/promises';
@@ -73,6 +73,22 @@ export async function removeWorktree(checkout: string, path: string): Promise<st
   }
   await runGit(checkout, ['worktree', 'prune']);
   return undefined;
+}
+
+// Moves what stands at the worktree's path aside whole, ignored files and those of submodules too, to
+// <path>.left-<time> beside it, then prunes stale registrations: its own is one then, unless it is
+// locked. None of its files is deleted; what Git keeps for the registration (its index, its submodules'
+// repositories) goes with it. Returns the new path, or undefined when nothing stood there; a failure
+// throws, naming the new path once it is moved.
+export async function setAside(checkout: string, path: string): Promise<string | undefined> {
+  const aside = (await lstatOrNull(path)) === null ? undefined : `${path}.left-${new Date().toISOString().replace(/[:.]/g, '-')}`;
+  if (aside !== undefined) {
+    await rename(path, aside);
+  }
+  await git(checkout, ['worktree', 'prune']).catch((error: unknown) => {
+    throw new Error(`${message(error)}${aside === undefined ? '' : ` (its files are in ${aside})`}`);
+  });
+  return aside;
 }
 
 // Removes the worktree at path and its registration only, never another's (no checkout-wide prune):

@@ -4934,7 +4934,17 @@ or still on what it was on); the job goes to `ready_for_human_review` with `hand
 `handover_interrupted` and its worktree on the branch; otherwise nothing in the checkout changes
 and the job is `needs_human` with `handover_interrupted`. `asking` is finished from the snapshot
 without the turn: `needs_human` with `ask_interrupted` ("sf serve restarted during Ask for changes;
-your edits are in the job's worktree; use sf say to go on."). Take it back, I opened the MR myself,
+your edits are in the job's worktree; use sf say to go on."). On the workflow engine the message that
+began the Ask for changes finishes it instead, from the snapshot, and is then sent; the user does
+nothing. When it cannot be finished, the job stops at `ask_interrupted` with its hand-over record, and
+no message is sent: Git's `index.lock` is left in the checkout, for example, or a change that is saved
+nowhere would be removed (a file or a commit made on the job's branch in the checkout after the last
+snapshot, or a file edited in the job's worktree), which stays where it is. A worktree that is made
+again here is first moved aside whole, to `<ticket>.left-<time>` beside it (`runner.log` names the
+path), and the factory does not delete that folder. The job's message names the cause of the first
+stop; a later try that fails for another cause leaves that message. Once the cause is gone, the next start of `sf serve`, or the user's next message or Go on, finishes it and sends the
+first message (the user's next message after it); until then the next message is refused ("A command of
+this job is not carried out yet"). Take it back, I opened the MR myself,
 Merged — archive, the push check and abort of a handed-over job wait for the job's runner like approve
 (`runner_active`).
 
@@ -4965,7 +4975,7 @@ exists.
 | `not_pushed` | origin does not have the branch with the user's changes |
 | `handed_over` | the job is in the user's checkout; take it back first |
 | `handover_interrupted` | a hand-over was cut off or could not be undone |
-| `ask_interrupted` | an Ask for changes was cut off; the edits are in the worktree |
+| `ask_interrupted` | an Ask for changes was cut off or could not be finished; the edits are in the worktree or in the saved ref `refs/factory/<ticket>-ask` |
 | `branch_in_checkout` | a turn was refused: the job's branch is checked out in the user's checkout, or its worktree cannot be put back on the branch |
 
 ## Health checks

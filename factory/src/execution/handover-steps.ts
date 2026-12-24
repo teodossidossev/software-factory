@@ -22,6 +22,7 @@ import { removeWorktree } from '../worktree.js';
 import { type JobStorePort, type LockPort, lockedJob, type SettingsPort } from './ports.js';
 import type { MrContent } from './dto.js';
 import { cutOffError, mrFailure } from './errors.js';
+import { journalScope } from './continuation-journal.js';
 import { type DeliveryAttempt, handoverOutcome, openAttempt, settleDelivery } from './delivery-effects.js';
 import { checkBranchCommit, DESIGN_PROOF_REQUIRED } from './workflow-design-proof.js';
 import { HANDOVER_UNDONE } from '../review-results.js';
@@ -617,40 +618,52 @@ export class HandoverPart {
 
   // Ask for changes on a handed-over job, in the runner before the turn, under the
   // workspace's Git lock: the checkout's state goes into refs/factory/<ticket>-ask and the job's
-  // worktree, and the checkout gives the branch back. A refusal before the switch (checkout_moved,
-  // checkout_busy, checkout_changing, handover_refused) leaves everything as it was; a failure after
-  // it is finished from the snapshot once more, else the job needs the user (ask_interrupted) and
-  // recover() finishes it. Returns the job without the record, with its worktree and, as its
-  // base_commit, the base the worktree was reset to (src/handoff.ts). Only under the lock.
+  // worktree, and the checkout gives the branch back. A refusal (checkout_moved, checkout_busy,
+  // checkout_changing, handover_refused) comes before the job's first write and leaves everything as
+  // it was; after a failure past it (finishAsk's refusal to remove what is saved nowhere, too) it is
+  // finished from the snapshot once more, else the job needs the user (ask_interrupted) with its record
+  // kept. A job whose step is asking already (the replay of the message that began it, handed over or at
+  // ask_interrupted) is finished from its snapshot in one try, and goes to, or stays at, ask_interrupted
+  // when that fails: the next start or message is the next try. Returns the job without the record, with
+  // its worktree and, as its base_commit, the base the worktree was reset to (src/handoff.ts). Only
+  // under the lock.
   async askForChanges(job: Job, workspace: Workspace): Promise<Job> {
-    const handover = this.checkHandedOverJob(job, 'sf say');
+    const begun = job.handover?.step === 'asking' ? job.handover : undefined;
+    const handover = begun ?? this.checkHandedOverJob(job, 'sf say');
     const checkout = workspace.workCheckout;
     const worktree = job.worktree ?? this.worktreePath(job.workspace, job.ticket);
     let current = job;
+    // Known as asking only once written: a write that is refused (the message's entry) changed nothing.
     const record = async (next: Handover): Promise<void> => {
-      current = { ...current, handover: next };
-      await this.#store.jobs.write(current);
+      const asking = { ...current, handover: next };
+      await this.#store.jobs.write(asking);
+      current = asking;
     };
     const target = targetBranch(job);
     let kept: string[];
     let base: string;
+    const finish = (from: Handover): ReturnType<typeof finishAsk> => this.#locks.gitLocked(job.workspace, () => finishAsk(checkout, worktree, job.ticket, from, target));
     try {
-      ({ kept, base } = await this.#locks.gitLocked(job.workspace, () => askForChanges({ checkout, worktree, ticket: job.ticket, handover, target, record })));
+      ({ kept, base } = begun !== undefined ? await finish(begun) : await this.#locks.gitLocked(job.workspace, () => askForChanges({ checkout, worktree, ticket: job.ticket, handover, target, record })));
     } catch (error) {
       const recorded = current.handover;
-      if (recorded?.step !== 'asking' || (error instanceof FactoryError && error.code === 'checkout_changing')) {
-        if (recorded?.step === 'asking') {
-          await this.#store.jobs.write({ ...current, handover });
-        }
+      if (recorded?.step !== 'asking') {
         throw error;
       }
       try {
-        ({ kept, base } = await this.#locks.gitLocked(job.workspace, () => finishAsk(checkout, worktree, job.ticket, recorded, target)));
+        if (begun !== undefined) { // a replay had its one try: to the stop below
+          throw error;
+        }
+        ({ kept, base } = await finish(recorded));
       } catch (again) {
         console.error(again);
+        if (job.state === 'needs_human') {
+          throw new FactoryError('ask_interrupted', job.error?.message ?? (again as Error).message);
+        }
         const message = `Ask for changes failed after your checkout was saved as refs/factory/${job.ticket}-ask (${(error as Error).message.slice(0, 300)}); sf serve finishes it when it starts again.`;
-        // from: handed_over (checkHandedOverJob)
-        await this.#store.transition({ ...current, prepared_commit: null }, 'needs_human', 'ask_for_changes', { code: 'ask_interrupted', message });
+        // from: handed_over (checkHandedOverJob, or asking there). Outside the message's journal: the
+        // replay that finishes the Ask never makes this change again, so it is no effect to prove.
+        await journalScope.exit(() => this.#store.transition({ ...current, prepared_commit: null }, 'needs_human', 'ask_for_changes', { code: 'ask_interrupted', message }));
         throw new FactoryError('ask_interrupted', message);
       }
     }

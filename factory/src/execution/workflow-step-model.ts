@@ -1,10 +1,12 @@
 // The model and the turn limits of each agent launch of a job, for the reviewers' launches (launchModel)
 // and each Implementer turn (turnModel), while its run is on the workflow engine. The model: its step's
 // in the workflow frozen at the claim (src/workflow-agent.ts's resolveWorkflowModel: the literal, else
-// the setting the action binding names); the factory setting for a launch whose step is not found. The
-// limits, which are the job's and not a step's: each the number the claim froze when the snapshot's
-// resolved_limits names it, else the factory setting. Everywhere else the factory settings: a classic
-// claim and a run pinned to the classic engine (in job.json or in its checkpoint).
+// the setting the action binding names); the factory setting for a launch whose step is not found. An
+// Implementer turn also takes the effort of the step it takes its model from, raised by escalate as a
+// review step's is; none when that step sets none (no setting stands in for it). The limits, which are
+// the job's and not a step's: each the number the claim froze when the snapshot's resolved_limits names
+// it, else the factory setting. Everywhere else the factory settings, and no effort: a classic claim
+// and a run pinned to the classic engine (in job.json or in its checkpoint).
 //
 // The run is read from the job's folder as the launch starts, never from the caller's copy of the job.
 // A launch never stops over its model or its limits. A file of the run that cannot be read is logged
@@ -13,7 +15,8 @@
 //
 // The read of the frozen run (frozenRun, stepOf) is shared with the command launches' settings
 // (workflow-command-settings.ts), which log an unreadable run in their own words.
-import { type ActionBinding, type ModelLaunch, resolveWorkflowModel, takesModel } from '../workflow-agent.js';
+import type { ReviewEffort } from '../config.js';
+import { type ActionBinding, type ExecutorBinding, type ModelLaunch, resolveWorkflowEffort, resolveWorkflowModel, takesModel } from '../workflow-agent.js';
 import type { Job } from '../jobs.js';
 import { READ_ONLY_SCRUB } from '../workflow-checkpoint-budget.js';
 import { activeAttempts, type WorkflowCheckpointV1 } from '../workflow-checkpoint-schema.js';
@@ -24,6 +27,7 @@ import { declaredLimit, factoryLimit, type Group, isGroup, type LimitName, type 
 import { readVerifiedSnapshot, stateError } from '../workflow-snapshot.js';
 import type { EffectiveWorkflow } from '../workflow.js';
 import type { JobStorePort, SettingsPort } from './ports.js';
+import { failedAttempts } from './workflow-agent-session.js';
 import { jobEngine, runEngine } from './workflow-dispatch.js';
 
 // What the selection reads: the job's files, the engine selector and the factory's model settings.
@@ -43,9 +47,9 @@ export interface StepModel {
 // (the Codex gate takes none).
 export interface LaunchSelection extends StepModel { maxTurns: number }
 
-// An Implementer turn: its model, its turn cap, whether the claim froze that cap, and the
-// continuations its chain may have after a turn limit.
-export interface TurnSelection extends StepModel { maxTurns: number; frozenCap: boolean; turnLimitContinues: number }
+// An Implementer turn: its model, its effort (absent: none is passed), its turn cap, whether the claim
+// froze that cap, and the continuations its chain may have after a turn limit.
+export interface TurnSelection extends StepModel { effort?: ReviewEffort; maxTurns: number; frozenCap: boolean; turnLimitContinues: number }
 
 const TURN_HANDLERS: readonly string[] = ['implement', 'fix', 'mr_text'] satisfies ModelLaunch[];
 
@@ -101,18 +105,42 @@ export async function frozenRun(ports: StepModelPorts, given: Job, unreadable?: 
   }
 }
 
-// The model of the frozen step a launch runs for; the setting without one, and for a step the loader
-// would refuse now: a literal its launch does not take, or parallel steps of one handler that differ.
-function modelOf(ports: StepModelPorts, run: FrozenRun | undefined, at: FrozenStep | undefined, launch: ModelLaunch): StepModel {
-  if (run === undefined || at === undefined) {
-    return settingOf(ports, launch);
-  }
-  const { step, action, handler, parent } = at;
+function executorOf(run: FrozenRun, { executor }: Step): ExecutorBinding | undefined {
   const { executors = {} } = run.workflow.bindings;
-  const literal = typeof step.model === 'string';
-  const untaken = literal && !takesModel(Object.hasOwn(executors, step.executor) ? executors[step.executor] : undefined, action);
-  const differs = parent?.kind === 'parallel' && run.steps.some((other) => other.parent === parent && other.handler === handler && (other.step.model ?? null) !== (step.model ?? null));
-  return untaken || differs ? settingOf(ports, launch) : { model: resolveWorkflowModel(step, action, ports.settings.config), literal };
+  return Object.hasOwn(executors, executor) ? executors[executor] : undefined;
+}
+
+// Whether parallel steps of the step's handler name different values of the field (absent and null
+// alike): their launches cannot tell them apart.
+const differs = (run: FrozenRun, { step, handler, parent }: FrozenStep, field: 'model' | 'effort'): boolean => (
+  parent?.kind === 'parallel' && run.steps.some((other) => other.parent === parent && other.handler === handler && (other.step[field] ?? null) !== (step[field] ?? null))
+);
+
+// Whether the launch takes the frozen step's model; not for a step the loader would refuse now: a
+// literal its launch does not take, or parallel steps of one handler that differ.
+const modelTaken = (run: FrozenRun, at: FrozenStep): boolean => (
+  (typeof at.step.model !== 'string' || takesModel(executorOf(run, at.step), at.action)) && !differs(run, at, 'model')
+);
+
+// The model of the frozen step a launch runs for; the setting without one, and for one not taken.
+function modelOf(ports: StepModelPorts, run: FrozenRun | undefined, at: FrozenStep | undefined, launch: ModelLaunch): StepModel {
+  return run === undefined || at === undefined || !modelTaken(run, at) ? settingOf(ports, launch)
+    : { model: resolveWorkflowModel(at.step, at.action, ports.settings.config), literal: typeof at.step.model === 'string' };
+}
+
+// The effort of the frozen step a turn runs for, raised by escalate after its failed attempts; none
+// where modelOf falls back to settingOf, and for parallel steps of one handler whose efforts differ.
+function effortOf(run: FrozenRun | undefined, at: FrozenStep | undefined): ReviewEffort | undefined {
+  if (run === undefined || at === undefined || !modelTaken(run, at) || differs(run, at, 'effort')) {
+    return undefined;
+  }
+  const executor = executorOf(run, at.step);
+  if (executor === undefined) {
+    return undefined;
+  }
+  const failed = run.checkpoint === undefined ? 0 : failedAttempts(run.checkpoint, at.step.id);
+  // The loader checked the effort against the list of the step's agent.
+  return resolveWorkflowEffort(at.step, executor, undefined, failed) as ReviewEffort | undefined;
 }
 
 // A limit of the job and whether its claim froze it (the file's header).
@@ -158,12 +186,13 @@ export async function launchModel(ports: StepModelPorts, job: Job, handler: Mode
   return { ...modelOf(ports, run, at, handler), maxTurns: limitOf(ports, run, 'review_max_turns').value };
 }
 
-// The model and limits of an Implementer turn, read once as the turn is taken from its session's
-// queue: the model of the Implementer step the workflow stands on, else of the one that ran last,
-// else Implement's.
+// The model, the effort and the limits of an Implementer turn, read once as the turn is taken from its
+// session's queue: the model and the effort of the Implementer step the workflow stands on, else of
+// the one that ran last, else Implement's.
 export async function turnModel(ports: StepModelPorts, job: Job): Promise<TurnSelection> {
   const run = await frozenRun(ports, job);
   const at = run === undefined ? undefined : standing(run, TURN_HANDLERS) ?? lastRan(run) ?? run.steps.find((each) => each.handler === 'implement');
   const cap = limitOf(ports, run, 'implementer_max_turns');
-  return { ...modelOf(ports, run, at, 'implement'), maxTurns: cap.value, frozenCap: cap.frozen, turnLimitContinues: limitOf(ports, run, 'implementer_turn_limit_continues').value };
+  const effort = effortOf(run, at);
+  return { ...modelOf(ports, run, at, 'implement'), ...(effort !== undefined ? { effort } : {}), maxTurns: cap.value, frozenCap: cap.frozen, turnLimitContinues: limitOf(ports, run, 'implementer_turn_limit_continues').value };
 }

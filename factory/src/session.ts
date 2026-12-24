@@ -21,7 +21,7 @@ import type { SandboxSettings, SDKMessage, SDKResultMessage, SpawnedProcess, Spa
 import type { ChildProcess } from 'node:child_process';
 import { type ImageRef, promptInput } from './attachments.js';
 import { forgetSessionTmp, makeSessionTmp, missing, removeSessionTmp } from './host-tmp.js';
-import { stateDir } from './config.js';
+import { type ReviewEffort, stateDir } from './config.js';
 import type { ResultRef } from './decision-records.js';
 import type { GuardedClaudeSpawn } from './execution/agent-runs.js';
 import type { AgentLaunch } from './execution/workflow-agent-launch.js';
@@ -52,9 +52,11 @@ export interface SessionOptions {
   sandbox?: SandboxSettings | undefined;
   // The model option of query(); undefined leaves the user's Claude Code default.
   model?: string | undefined;
+  // The effort option of query(); undefined leaves the user's effortLevel.
+  effort?: ReviewEffort | undefined;
   // Continuations after a turn limit per chain; default 0.
   turnLimitContinues?: number | undefined;
-  // Each turn's own model, maxTurns and turnLimitContinues in place of those above, asked once as the turn starts and
+  // Each turn's own model, effort, maxTurns and turnLimitContinues in place of those above, asked once as the turn starts and
   // kept over its sandbox restarts and to its turn limit.
   turnOptions?: (() => Promise<TurnOptions>) | undefined;
   // Builds the session's path denials (src/sandbox-denials.ts) for its temporary folder and the files the turn's guarded launch
@@ -88,7 +90,7 @@ export interface SessionOptions {
   agentLaunch?: (() => Promise<AgentLaunch | undefined>) | undefined;
 }
 
-export type TurnOptions = Pick<SessionOptions, 'model' | 'maxTurns' | 'turnLimitContinues'>;
+export type TurnOptions = Pick<SessionOptions, 'model' | 'effort' | 'maxTurns' | 'turnLimitContinues'>;
 
 // After a turn's result, Claude Code ends its stream unless something keeps it alive (a background
 // task, which SESSION_SHELL_ENV turns off): past this grace time the session ends the process,
@@ -671,6 +673,7 @@ export class ImplementerSession {
         // The file-tool guard, in every permission mode.
         ...(denials?.hooks !== undefined ? { hooks: denials.hooks } : {}),
         ...(this.#seen.requested !== undefined ? { model: this.#seen.requested } : {}),
+        ...(this.#turnOptions.effort !== undefined ? { effort: this.#turnOptions.effort } : {}),
         ...(this.#options.claudePath !== undefined ? { pathToClaudeCodeExecutable: this.#options.claudePath } : {}),
         ...(spawnTracked !== undefined ? { spawnClaudeCodeProcess: spawnTracked } : {}),
       },

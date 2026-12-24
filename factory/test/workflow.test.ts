@@ -43,6 +43,9 @@ import { WITHHELD_LINE } from '../src/redact.js';
 import { saveRegistry } from '../src/registry.js';
 import { call, newEnv, newRepo, putTask, reviewScript, script, serve, stop, waitFor } from './support/harness.js';
 
+// The loader's message for a model ID of another form.
+const MODEL_FORM = String.raw`Must match ^[A-Za-z0-9][A-Za-z0-9._:/-]*(?:\[[A-Za-z0-9._-]+\])?$.`;
+
 // The tests run from dist/test: the package is two levels up, the built CLI in dist/src.
 const PACKAGE = fileURLToPath(new URL('../../', import.meta.url));
 const CLI = fileURLToPath(new URL('../src/cli.js', import.meta.url));
@@ -938,7 +941,7 @@ test('the plan check\'s policy: wrong types, unknown fields, a model\'s form and
     `workflows/demo.yaml:${at(text, 'enabled')}: planning.task_check.enabled: Expected boolean.`,
     `workflows/demo.yaml:${at(text, 'executor')}: planning.task_check.executor: Expected "claude" or "codex" or "both".`,
     `workflows/demo.yaml:${at(text, 'colour')}: planning.task_check.colour: Unknown field.`,
-    `workflows/demo.yaml:${at(text, 'model')}: planning.task_check.claude.model: Must match ^[A-Za-z0-9][A-Za-z0-9._:/-]*$.`,
+    `workflows/demo.yaml:${at(text, 'model')}: planning.task_check.claude.model: ${MODEL_FORM}`,
     `workflows/demo.yaml:${at(text, 'temperature')}: planning.task_check.claude.temperature: Unknown field.`,
     `workflows/demo.yaml:${at(text, 'effort', 2)}: planning.task_check.codex.effort: Expected "low" or "medium" or "high" or "xhigh".`,
   ]);
@@ -1167,7 +1170,7 @@ test('the plan revision\'s patch: wrong types, unknown fields, an executor other
   assert.deepEqual(refused, [
     `workflows/demo.yaml:${at(text, 'enabled')}: planning.plan_revision.enabled: Expected boolean.`,
     `workflows/demo.yaml:${at(text, 'executor')}: planning.plan_revision.executor: Expected "codex".`,
-    `workflows/demo.yaml:${at(text, 'model')}: planning.plan_revision.model: Must match ^[A-Za-z0-9][A-Za-z0-9._:/-]*$.`,
+    `workflows/demo.yaml:${at(text, 'model')}: planning.plan_revision.model: ${MODEL_FORM}`,
     `workflows/demo.yaml:${at(text, 'effort')}: planning.plan_revision.effort: Expected "low" or "medium" or "high" or "xhigh".`,
     `workflows/demo.yaml:${at(text, 'rounds')}: planning.plan_revision.rounds: Must be at least 1.`,
     `workflows/demo.yaml:${at(text, 'force_majors')}: planning.plan_revision.force_majors: Unknown field.`,
@@ -1616,6 +1619,30 @@ test('precedence: the template, the overlay, then the Task; each layer checked a
   assert.equal(stepOf((await loadWorkflow('demo', root)).workflow, 'implement').model, 'opus');
 });
 
+test('a model\'s one suffix in square brackets: taken as written on a step, by the plan check, by the plan revision and in a Task\'s overrides; an empty, open, inner or second one, one with a space and one without a name refused in each', async () => {
+  const quoted = (model: string): string => JSON.stringify(model);
+  const step = (model: string): string => `schema_version: 1\nextends: classic\nsteps:\n  fix:\n    model: ${quoted(model)}\n`;
+  const task = (model: string) => taskWorkflow(taskText(`overrides: implement:model=${model}`), TASK);
+  for (const model of ['claude-opus-5-6[1m]', 'us.anthropic.claude-sonnet-4:1/v2[a-B_1.2]']) {
+    assert.equal(stepOf((await loadWorkflow('demo', await settings(step(model)))).workflow, 'fix').model, model);
+    const check = checkStage((await loadWorkflow('demo', await settings(policyOverlay([`claude: {model: ${quoted(model)}}`, `codex: {model: ${quoted(model)}}`])))).workflow);
+    assert.deepEqual([check.claude, check.codex], [{ model }, { model }]);
+    assert.equal(revisionStage((await loadWorkflow('demo', await settings(revisionOverlay([`model: ${quoted(model)}`])))).workflow).model, model);
+    assert.equal(stepOf((await loadWorkflow('demo', await settings(), task(model))).workflow, 'implement').model, model);
+  }
+  // A plain YAML scalar in block style holds the brackets as they are.
+  assert.equal(stepOf((await loadWorkflow('demo', await settings('schema_version: 1\nextends: classic\nsteps:\n  fix:\n    model: claude-opus-5-6[1m]\n'))).workflow, 'fix').model, 'claude-opus-5-6[1m]');
+  for (const model of ['[1m]', 'name[]', 'name[1m', 'name[1m]x', 'name[1m][2m]', 'name[a b]']) {
+    const refused = [
+      await failure(async () => loadWorkflow('demo', await settings(step(model)))),
+      await failure(async () => loadWorkflow('demo', await settings(policyOverlay([`claude: {model: ${quoted(model)}}`])))),
+      await failure(async () => loadWorkflow('demo', await settings(revisionOverlay([`model: ${quoted(model)}`])))),
+      await failure(async () => loadWorkflow('demo', await settings(), task(model))),
+    ];
+    assert.deepEqual(refused.map((lines) => [lines.length, lines[0]!.endsWith(`: ${MODEL_FORM}`)]), Array(4).fill([1, true]), model);
+  }
+});
+
 test('Task overrides: models and efforts for agents only, the model\'s form, the resolved executor\'s ladder, declared executors, steps not groups, enabled only on optional steps; no value quoted', async () => {
   const root = await settings();
   const fails = (overrides: string): Promise<string[]> => failure(async () => loadWorkflow('demo', root, taskWorkflow(taskText(`overrides: ${overrides}`), TASK)));
@@ -1626,7 +1653,7 @@ test('Task overrides: models and efforts for agents only, the model\'s form, the
   ]);
   assert.deepEqual(await fails('mr_text:effort=high, commit:model=x'), [`${TASK}: overrides entry 2: Only an agent step takes a model.`]);
   const secret = await fails('implement:model=-secret-model');
-  assert.deepEqual(secret, [`${TASK}: overrides entry 1: Must match ^[A-Za-z0-9][A-Za-z0-9._:/-]*$.`]);
+  assert.deepEqual(secret, [`${TASK}: overrides entry 1: ${MODEL_FORM}`]);
   assert.deepEqual(await fails('codex_gate:effort=max'), [`${TASK}: overrides entry 1: Effort must be one of low, medium, high, xhigh.`]);
   assert.deepEqual(await fails('commit:effort=high'), [`${TASK}: overrides entry 1: Only an agent step takes an effort.`]);
   assert.deepEqual(await fails('simplify:escalate=true'), [`${TASK}: overrides entry 1: The field must be one of model, effort, executor, enabled, skills.`]);

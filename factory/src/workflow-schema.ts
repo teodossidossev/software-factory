@@ -10,10 +10,11 @@ import { MAX_REVISION_ROUNDS } from './registry.js';
 
 const SCHEMA_ID = 'urn:software-factory:workflow:v1';
 export const ID_PATTERN = /^[a-z][a-z0-9_-]*$/;
-// A literal model ID, passed to its executor as is. A step's literal model wins over its action's
+// A literal model ID, passed to its executor as is; it may end in one suffix in square brackets
+// (claude-opus-5-6[1m]). A step's literal model wins over its action's
 // bound setting (model: SF_MODEL, a setting's name); a step's null leaves the model to that setting,
 // and the setting unset to the executor's own default.
-export const MODEL_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:/-]*$/;
+export const MODEL_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:/-]*(?:\[[A-Za-z0-9._-]+\])?$/;
 
 // The effort ladder of the Codex and Claude handlers, ascending (config.ts's SF_CODEX_EFFORT and
 // SF_REVIEW_EFFORT values): Claude has max above xhigh.

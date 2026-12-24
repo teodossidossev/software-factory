@@ -1,9 +1,13 @@
 # Software Factory
 
-Software Factory is a local tool for one developer working in their own Git repositories.
-You put the plan for a ticket in a Markdown Task file. The factory runs a coding agent, reviews
-its changes, and sends review findings back for fixes. It prepares the merge request text
-and hands the reviewed change over to your own checkout so you can inspect it before pushing.
+Software Factory is a local tool that helps one developer carry several tickets at the same time
+in their own Git repositories. You put the plan for a ticket in a Markdown Task file, and at the
+end you look at the result. In between, the factory runs a coding agent, reviews its changes,
+sends review findings back for fixes and tests the change. It prepares the merge request text and
+hands the reviewed change over to your own checkout so you can inspect it before pushing.
+
+This page describes what works today. Where the factory is going is in the
+[vision](docs/VISION.md).
 
 ## Why it works this way
 
@@ -34,6 +38,8 @@ and hands the reviewed change over to your own checkout so you can inspect it be
    one commit and rebases it onto the target branch.
 8. **Hand-over.** By default, the factory checks out the job's branch in your checkout with
    uncommitted changes and a prefilled commit message. You review the result there.
+   Only the factory's own workspace can be set to merge a ready change by itself (`auto_land` in
+   [Configuration](docs/guide/configuration.md)).
 
 ## Quick start
 
@@ -70,6 +76,7 @@ The install guide lists the sign-in steps and agent skills, including `implement
 
 ## Where to read next
 
+- [Vision](docs/VISION.md)
 - [User guide](docs/guide/README.md)
 - [Concepts](docs/guide/concepts.md)
 - [Install](docs/guide/install.md)

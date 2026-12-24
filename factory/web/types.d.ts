@@ -687,8 +687,10 @@ type StreamEntry = { k: string; ts: string | null; it: number; who: StreamWho } 
   | { t: 'simplify'; suggestions: Suggestion[]; saves_lines: number }
   | { t: 'last_review'; comments: number; error: string | null }
   | { t: 'own_step'; step: string; summary: string; comments: number; to_fix: number; error: string | null; findings: NonNullable<JobDetail['review_results']>[number]['findings'] }
-  | { t: 'tests'; run: string; command: string }
-  | { t: 'tests_result'; run: string; command: string; outcome: string; exit_code: number | null; timed_out: boolean; ms: number | null; reason: string | null; tail: string; tail_truncated: boolean }
+  // check: 'e2e' for a run of the e2e command, absent for the test command's; failing: how many failing
+  // specs an e2e run named, null when not known.
+  | { t: 'tests'; run: string; command: string; check?: 'e2e' }
+  | { t: 'tests_result'; run: string; command: string; outcome: string; exit_code: number | null; timed_out: boolean; ms: number | null; reason: string | null; tail: string; tail_truncated: boolean; check?: 'e2e'; failing?: number | null }
   | { t: 'note'; text: string }
 );
 

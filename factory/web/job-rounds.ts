@@ -10,9 +10,10 @@
 // ---------- The Stream as rounds ----------
 
 // Show everything (off by default, kept in localStorage): every entry of the server, the tool calls
-// with their input and output, the turns' results, the raw prompts, the state changes, the gate level
-// notes and the test runs' last lines. Off, a round shows what the user reads. Read once, then kept
-// in the page too, so the switch works where the browser refuses the storage.
+// with their input and output, the turns' results, the raw prompts, the state changes, the
+// housekeeping notes (isHousekeeping) and the test and e2e runs' last lines. Off, a round shows what
+// the user reads. Read once, then kept in the page too, so the switch works where the browser refuses
+// the storage.
 const SHOW_EVERYTHING_KEY = 'sf-stream-show-everything';
 let everything: boolean | null = null;
 const everythingShown = (): boolean => (everything ??= store.get(SHOW_EVERYTHING_KEY) === 'on');
@@ -86,42 +87,104 @@ const isSerious = (item: { severity?: unknown }): boolean => item.severity === u
 const verdictItems = (entry: Extract<ShownEntry, { t: 'verdict' }>): StreamItem[] => (Array.isArray(entry.items) ? entry.items : []);
 // A note of the gate level (watch.ts describes it "Codex gate: <level>, runs|skipped (<reasons>)").
 const isGateLevelNote = (entry: ShownEntry): boolean => entry.t === 'note' && /^Codex gate: [a-z]+, (?:runs|skipped) /.test(String(entry.text ?? ''));
+// The factory's housekeeping, which a round leaves out: the gate level, and the sandbox's placeholders
+// it removed (watch.ts: "placeholders removed: <paths>").
+const isHousekeeping = (entry: ShownEntry): boolean => isGateLevelNote(entry) || (entry.t === 'note' && /^placeholders removed: /.test(String(entry.text ?? '')));
 
-// The first paragraph of a Report's ## Done section, as one line; null without one.
-function doneParagraph(text: string | undefined): string | null {
+// A line of Markdown as words only: without a heading's or a list item's mark, its ** and its
+// backticks. An underscore stays (names of files and settings hold it), and so does what a code span
+// holds (the ** of a glob).
+const LIST_MARK = /^(\s*)(?:[-*+]|\d+\.)\s/;
+const HEADING = /^#{1,6}(?:\s|$)/;
+const plainText = (line: string): string => line.trim().replace(LIST_MARK, '').trim().replace(HEADING, '')
+  .split(/(`[^`]+`)/).map((part) => (/^`[^`]+`$/.test(part) ? part.slice(1, -1) : part.replace(/\*\*|`/g, ''))).join('').trim();
+
+// A text of a Report's Done section: a list item (sub: its marker was indented), or lead, the lines
+// before the first item (the whole paragraph when it has no item).
+interface DoneItem {
+  kind: 'lead' | 'item' | 'sub';
+  text: string;
+}
+
+// The first paragraph of a Report's ## Done section as its items; a line without a list marker goes
+// on the one before it. Empty without one.
+function doneItems(text: string | undefined): DoneItem[] {
   const lines = (text ?? '').split('\n');
   const at = lines.findIndex((line) => /^##\s+Done\b/.test(line));
-  if (at < 0) {
-    return null;
-  }
-  const kept: string[] = [];
-  for (const line of lines.slice(at + 1)) {
-    if (/^#{1,6}\s/.test(line) || (line.trim() === '' && kept.length > 0)) {
+  const items: DoneItem[] = [];
+  for (const line of at < 0 ? [] : lines.slice(at + 1)) {
+    if (HEADING.test(line) || (line.trim() === '' && items.length > 0)) {
       break;
     }
-    if (line.trim() !== '') {
-      kept.push(line.trim());
+    if (line.trim() === '') {
+      continue;
+    }
+    const mark = LIST_MARK.exec(line);
+    const last = items.at(-1);
+    if (mark !== null) {
+      items.push({ kind: mark[1] === '' ? 'item' : 'sub', text: line.slice(mark[0].length).trim() });
+    } else if (last !== undefined) {
+      last.text = `${last.text} ${line.trim()}`.trim();
+    } else {
+      items.push({ kind: 'lead', text: line.trim() });
     }
   }
-  return kept.length > 0 ? kept.join(' ') : null;
+  return items.filter((item) => item.text !== '');
 }
-// Its first sentence.
-const firstSentence = (text: string): string => text.split(/(?<=[.!?])\s+/)[0] ?? text;
 
-// The round's row text: the first sentence of its Report's Done section once read, else its latest
-// message (the Implementer's, the MR writer's), else what its first prompt says.
+// How many items of the Done section stand under a round's end; the rest is in the Report.
+const DONE_SHOWN = 6;
+// The Done section under a round's end: the lead, then the items one under the other.
+function doneNode(done: readonly DoneItem[]): HTMLElement {
+  const block = el('div', 'summary rdone prose');
+  const add = (line: HTMLElement, text: string): void => {
+    line.append(...prose(text));
+    block.append(line);
+  };
+  // A lead is only ever the first.
+  const lead = done[0]?.kind === 'lead' ? done[0] : undefined;
+  if (lead !== undefined) {
+    add(el('div'), lead.text);
+  }
+  const items = lead === undefined ? done : done.slice(1);
+  for (const { kind, text } of items.slice(0, DONE_SHOWN)) {
+    add(el('div', kind === 'sub' ? 'ritem sub' : 'ritem', '• '), text);
+  }
+  if (items.length > DONE_SHOWN) {
+    block.append(el('div', 'muted', `and ${items.length - DONE_SHOWN} more in the Report`));
+  }
+  return block;
+}
+
+// The Done section in one line: its first text's first sentence, plain; a text that ends with a
+// colon goes on with the next one's.
+function doneLine(done: readonly DoneItem[]): string {
+  const [first = '', next = ''] = done.map((item) => plainText(item.text));
+  const line = first.endsWith(':') ? `${first} ${next}`.trim() : first;
+  return line.split(/(?<=[.!?])\s+/)[0] ?? line;
+}
+
+// A message in one line: its first line that is neither empty nor a heading; its first heading when
+// it has headings only.
+function messageLine(text: unknown): string {
+  const lines = String(text ?? '').split('\n').map((line) => line.trim()).filter((line) => plainText(line) !== '');
+  return plainText(lines.find((line) => !HEADING.test(line)) ?? lines[0] ?? '');
+}
+
+// The round's row text: the first sentence of its Report's Done section once read, else a line of its
+// latest message (the Implementer's, the MR writer's), else what its first prompt says (nothing
+// for the MR preparation's own prompt, which is written for the Implementer).
 function roundSummary(round: Round): string {
-  const done = round.it === null ? null : doneParagraph(state.cache.get(`${round.it}/report`));
-  if (done !== null) {
-    return firstSentence(done);
+  const done = round.it === null ? [] : doneItems(state.cache.get(`${round.it}/report`));
+  if (done.length > 0) {
+    return doneLine(done);
   }
   const text = [...round.entries].reverse().find((entry) => entry.t === 'text' && (entry.who === 'implementer' || entry.who === 'mr'));
   if (text?.t === 'text') {
-    // The row is plain text: the Markdown's code and bold marks go.
-    return firstLine(text.text).replace(/[`*]/g, '');
+    return messageLine(text.text);
   }
   const prompt = round.entries.find((entry) => entry.t === 'prompt');
-  return prompt?.t === 'prompt' ? firstLine(prompt.first) : '';
+  return prompt?.t === 'prompt' && prompt.kind !== 'mr' ? firstLine(prompt.first) : '';
 }
 
 // The round's chips: each reviewer's latest verdict in it (✓, or how many findings to fix), stopped
@@ -179,19 +242,19 @@ function readBody(entry: ShownEntry): Array<Node | string> | 'same' | null {
     case 'verdict':
       return [readVerdict(entry)];
     case 'changes': {
-      const done = doneParagraph(state.cache.get(`${entry.it}/report`));
-      return [changesEntry(entry), ...(done === null ? [] : [el('div', 'summary rdone', done)])];
+      const done = doneItems(state.cache.get(`${entry.it}/report`));
+      return [changesEntry(entry), ...(done.length === 0 ? [] : [doneNode(done)])];
     }
     case 'tests':
     case 'tests_result': {
       const res = entry.t === 'tests_result' ? entry : entry.res;
-      return [el('div', 'line', testsLine(res)), el('div', 'mono fs12', String(entry.command ?? ''))];
+      return [el('div', 'line', testsLine(res, entry.check)), el('div', 'mono fs12', String(entry.command ?? ''))];
     }
     case 'tool':
     case 'result':
       return null;
     default:
-      return isGateLevelNote(entry) ? null : 'same';
+      return isHousekeeping(entry) ? null : 'same';
   }
 }
 

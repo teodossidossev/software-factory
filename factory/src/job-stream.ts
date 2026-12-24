@@ -103,11 +103,11 @@ type Body =
   // (they show in the job page's panel).
   | { t: 'last_review'; comments: number; error: string | null }
   | ({ t: 'own_step' } & OwnStepShown)
-  // A run of the workspace's test command: tests when it starts, tests_result when it ends
-  // or the user accepts it, joined by the client by run (the run's start); a tests_result without
-  // its tests shows on its own.
-  | { t: 'tests'; run: string; command: string }
-  | { t: 'tests_result'; run: string; command: string; outcome: string; exit_code: number | null; timed_out: boolean; ms: number | null; reason: string | null; tail: string; tail_truncated: boolean }
+  // A run of the workspace's test command, or of its e2e command (check: 'e2e'): tests when it starts,
+  // tests_result when it ends or the user accepts it, joined by the client by run (the run's start)
+  // and check; a tests_result without its tests shows on its own. failing: how many failing specs an e2e run named.
+  | { t: 'tests'; run: string; command: string; check?: 'e2e' }
+  | { t: 'tests_result'; run: string; command: string; outcome: string; exit_code: number | null; timed_out: boolean; ms: number | null; reason: string | null; tail: string; tail_truncated: boolean; check?: 'e2e'; failing?: number | null }
   | { t: 'note'; text: string };
 type Draft = { who: Who } & Body;
 // k: "<line>", or "<line>.<n>" when the line gives several entries; it: the iteration, from 1.
@@ -673,14 +673,15 @@ async function drafts(raw: string, record: Record<string, unknown>, it: number, 
   if (record.type === 'gate_event') {
     return codexEntries(asRecord(record.event)) ?? noteEntry(raw, 'codex');
   }
-  if (record.type === 'tests_started') {
-    return [{ t: 'tests', who: 'factory', run: String(record.run ?? ''), command: String(record.command ?? '') }];
+  if (record.type === 'tests_started' || record.type === 'e2e_started') {
+    return [{ t: 'tests', who: 'factory', run: String(record.run ?? ''), command: String(record.command ?? ''), ...(record.type === 'e2e_started' ? { check: 'e2e' as const } : {}) }];
   }
-  if (record.type === 'tests') {
+  if (record.type === 'tests' || record.type === 'e2e') {
     return [{
       t: 'tests_result', who: 'factory', run: String(record.run ?? ''), command: String(record.command ?? ''), outcome: String(record.outcome ?? ''),
       exit_code: numberOrNull(record.exit_code), timed_out: record.timed_out === true, ms: numberOrNull(record.duration_ms),
       reason: typeof record.reason === 'string' ? record.reason : null, tail: cut(typeof record.tail === 'string' ? record.tail : ''), tail_truncated: record.tail_truncated === true,
+      ...(record.type === 'e2e' ? { check: 'e2e' as const, failing: numberOrNull(record.failed_tests) } : {}),
     }];
   }
   if (record.type === 'skills') {

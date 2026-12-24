@@ -1510,37 +1510,59 @@ function fixItems(text: unknown): FindingLike[] {
 // A toggle of an entry (data-toggle: the entry's key, or "<key>/task", "<key>/report").
 const toggleButton = (key: string, text: string): HTMLButtonElement => button('linkish', text, { toggle: key });
 
-// A test run's duration: "12 s" under a minute, else as dur.
-const testsDur = (ms: unknown): string | null => (typeof ms !== 'number' ? null : ms < 60000 ? `${Math.max(0, Math.round(ms / 1000))} s` : dur(ms));
+// A run's duration: "12 s" under a minute, else as dur, or in minutes only (minutes: "75 min", as an
+// e2e run's limit is given).
+const testsDur = (ms: unknown, minutes: boolean): string | null => (typeof ms !== 'number' ? null
+  : ms < 60000 ? `${Math.max(0, Math.round(ms / 1000))} s` : minutes ? `${Math.round(ms / 60000)} min` : dur(ms));
 
-// The line of a run of the workspace's test command: running, or how it ended (res: its
-// tests_result), or the user's Accept of it.
-function testsLine(res: TestsResultEntry | null | undefined): string {
+// Whether an accepted e2e run is one that could not run: the last result of its iteration's e2e runs
+// before the Accept says so. The Accept's own entry has the run's reason, but not its outcome, and a
+// failed run can have a reason too. False when the page has no such result.
+function acceptedUnrun(accept: TestsResultEntry): boolean {
+  const lineOf = (res: TestsResultEntry): number => Number.parseInt(res.k, 10);
+  const before = shownEntries().map((entry) => (entry.t === 'tests' ? entry.res : entry.t === 'tests_result' ? entry : null))
+    .filter((res): res is TestsResultEntry => res !== null && res !== undefined && res.check === accept.check && res.it === accept.it
+      && res.outcome !== 'accepted_failing' && lineOf(res) < lineOf(accept));
+  // In the order they ended: a run stands in the Stream where it started.
+  return before.sort((a, b) => lineOf(a) - lineOf(b)).at(-1)?.outcome === 'unavailable';
+}
+
+// The line of a run of the workspace's test command, or of its e2e command (check: 'e2e'): running,
+// or how it ended (res: its tests_result; a failed e2e run with its reason, when it has one, in place
+// of its exit or timeout, and with how many failing specs it named), or the user's Accept of it.
+function testsLine(res: TestsResultEntry | null | undefined, check: TestsEntry['check']): string {
+  const e2e = check === 'e2e';
+  const what = e2e ? 'E2E specs' : 'Tests';
   if (res === undefined || res === null) {
-    return 'Tests running';
+    return `${what} running`;
   }
-  const after = testsDur(res.ms) === null ? '' : ` after ${testsDur(res.ms)}`;
-  const ending = res.timed_out === true ? 'timed out' : `exit ${res.exit_code ?? '?'}`;
+  const reason = typeof res.reason === 'string' ? res.reason : null;
+  const failure = e2e ? reason : null;
+  const time = testsDur(res.ms, e2e && res.timed_out === true);
+  const after = time === null ? '' : ` after ${time}`;
+  const ending = failure ?? (res.timed_out === true ? 'timed out' : `exit ${res.exit_code ?? '?'}`);
+  const failing = typeof res.failing === 'number' && res.failing > 0 ? `, ${counted(res.failing, 'failing spec')} listed` : '';
   switch (res.outcome) {
     case 'passed':
-      return `Tests passed${after}`;
+      return `${what} passed${after}`;
     case 'failed':
-      return res.timed_out === true ? `Tests timed out${after}` : `Tests failed (exit ${res.exit_code ?? '?'})${after}`;
+      return `${what} ${res.timed_out === true && failure === null ? 'timed out' : `failed (${ending})`}${after}${failing}`;
     case 'unavailable':
-      return `Tests could not run (${res.reason ?? 'unknown reason'})`;
+      return `${what} could not run (${reason ?? 'unknown reason'})`;
     case 'accepted_failing':
-      return typeof res.reason === 'string' ? `Tests accepted by you without running (${res.reason})` : `Tests accepted by you without passing (${ending})`;
+      return reason !== null && (!e2e || acceptedUnrun(res)) ? `${what} accepted by you without running (${reason})` : `${what} accepted by you without passing (${ending})`;
     default:
-      return `Tests ended (${String(res.outcome ?? '')})`;
+      return `${what} ended (${String(res.outcome ?? '')})`;
   }
 }
 
-// The body of a test run entry: its line, the command, and the output's last lines behind
+// The body of a test or e2e run's entry: its line, the command, and the output's last lines behind
 // the toggle (collapsed).
 function testsBody(entry: TestsEntry | TestsResultEntry, open: boolean): HTMLElement[] {
   const res = entry.t === 'tests_result' ? entry : entry.res;
   const tail = typeof res?.tail === 'string' ? res.tail : '';
-  const line = tail === '' ? el('div', 'line', testsLine(res)) : button('line', testsLine(res), { toggle: entry.k });
+  const words = testsLine(res, entry.check);
+  const line = tail === '' ? el('div', 'line', words) : button('line', words, { toggle: entry.k });
   const nodes = [line, el('div', 'mono fs12', String(entry.command ?? ''))];
   if (open && tail !== '') {
     const more = el('div', 'more');
@@ -1551,12 +1573,13 @@ function testsBody(entry: TestsEntry | TestsResultEntry, open: boolean): HTMLEle
   return nodes;
 }
 
-// The command of the open job's last test run, as inline code, for the Accept confirmation.
+// The command of the open job's last run of the test command (no e2e run's), as inline code, for the
+// Accept confirmation.
 function testsCommand(key: string): string {
   if (key === state.key) {
     for (let index = state.entries.length - 1; index >= 0; index -= 1) {
       const entry = shownEntries()[index];
-      if ((entry?.t === 'tests' || entry?.t === 'tests_result') && typeof entry.command === 'string' && entry.command !== '') {
+      if ((entry?.t === 'tests' || entry?.t === 'tests_result') && entry.check === undefined && typeof entry.command === 'string' && entry.command !== '') {
         return `\`${entry.command}\``;
       }
     }
@@ -1663,7 +1686,11 @@ function promptNodes(entry: PromptEntry, open: boolean, raw = true): HTMLElement
   }
   const what = { implement: 'The Implementer got the Task file', mr: 'MR preparation started', conflict: 'The Implementer is asked to resolve the merge conflict' }[entry.kind] ?? 'Prompt';
   const line = el('div');
-  line.append(el('b', '', what), ' ', el('span', 'mono muted fs12', entry.first ?? ''));
+  line.append(el('b', '', what));
+  // The preparation's first line is written for the Implementer: its name says it all.
+  if (entry.kind !== 'mr') {
+    line.append(' ', el('span', 'mono muted fs12', entry.first ?? ''));
+  }
   if (raw) {
     line.append(' ', toggleButton(entry.k, open ? 'hide prompt' : 'prompt'));
   }
@@ -2154,12 +2181,12 @@ function toolOf(id: string): ToolEntry | null {
   return null;
 }
 
-// The test run a tests_result belongs to: the last tests entry of its run; null when the page
-// has not seen it.
-function testsOf(run: string): TestsEntry | null {
+// The run a tests_result belongs to: the last tests entry of its run and check (a test run and an e2e
+// run can start at once, with the same run); null when the page has not seen it.
+function testsOf(run: string, check: TestsEntry['check']): TestsEntry | null {
   for (let index = state.entries.length - 1; index >= 0; index -= 1) {
     const entry = shownEntries()[index];
-    if (entry?.t === 'tests' && entry.run === run) {
+    if (entry?.t === 'tests' && entry.run === run && entry.check === check) {
       return entry;
     }
   }
@@ -2167,8 +2194,8 @@ function testsOf(run: string): TestsEntry | null {
 }
 
 // Takes the entries of a page or of a live event, alike: an entry whose k is shown is ignored; a
-// tool_result joins its tool by id (dropped without it), a tests_result its test run by run (shown
-// on its own without it). Returns the entries added and the tools and runs that got their result.
+// tool_result joins its tool by id (dropped without it), a tests_result its run by run and check
+// (shown on its own without it). Returns the entries added and the tools and runs that got their result.
 function takeEntries(list: unknown): { added: ShownEntry[]; joined: ShownEntry[] } {
   const added: ShownEntry[] = [];
   const joined: ShownEntry[] = [];
@@ -2191,7 +2218,7 @@ function takeEntries(list: unknown): { added: ShownEntry[]; joined: ShownEntry[]
       continue;
     }
     if (entry.t === 'tests_result') {
-      const run = typeof entry.run === 'string' && entry.run !== '' ? testsOf(entry.run) : null;
+      const run = typeof entry.run === 'string' && entry.run !== '' ? testsOf(entry.run, entry.check) : null;
       if (run !== null) {
         run.res = entry;
         if (!joined.includes(run) && !added.includes(run)) {

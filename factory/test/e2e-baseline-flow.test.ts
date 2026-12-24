@@ -1258,13 +1258,13 @@ test('pickup: a compared e2e child completed when the runner ended (its join not
 });
 
 test('arbiter Retry: at an inconclusive comparison stop the arbiter\'s Retry goes on through the stock edge\'s continuation (the classic Retry its adapter), never a fallback', async () => {
-  const { arbiterRoute } = await import('../src/execution/workflow-decision-continue.js');
+  const { answerRoute } = await import('../src/execution/workflow-decision-continue.js');
   const { WorkflowRecovery } = await import('../src/execution/workflow-dispatch-recovery.js');
   const gated = await gateAt({ disposition: 'inconclusive', target_commit: TARGET }, inconclusiveComparison);
   assert.equal(gated.job.error?.code, 'e2e_unavailable');
   const side = new WorkflowRecovery(gated.ports, () => ({ workspace: 'app', ticket: 'G-1' }), async () => undefined);
   const replayed: string[] = [];
-  const route = arbiterRoute((job, request, kind) => side.command(job, request, kind), async (_job, key, request) => (replayed.push(`${key} ${request.kind}`), { state: 'preparing_mr' }));
+  const route = answerRoute((job, request, kind) => side.command(job, request, kind), async (_job, key, request) => (replayed.push(`${key} ${request.kind}`), { state: 'preparing_mr' }));
   assert.deepEqual(await route(gated.job, 'decision:x', 'retry'), { state: 'preparing_mr' });
   assert.deepEqual(replayed, [`command:retry:${gated.group} retry`]);
   const staged = (await gated.store.load())!.continuations![`command:retry:${gated.group}`]!;

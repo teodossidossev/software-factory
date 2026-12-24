@@ -18,6 +18,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, test } from 'node:test';
 import { IMPLEMENTER_SCRATCH_KEY, scratchRoot } from '../src/agent-scratch.js';
+import { noAnswerRoute } from '../src/execution/workflow-decision-continue.js';
 import { disputeRoutes } from '../src/execution/workflow-dispute-settlement.js';
 import { userActionsOf } from '../src/goals.js';
 import { GoalsRecords } from '../src/goals-records.js';
@@ -265,6 +266,32 @@ async function otherDelta(w: World): Promise<void> {
   const { files } = await jsonOf<Meta>(w, 'iterations/002/meta.json');
   await writeFile(fileOf(w, 'iterations/001/meta.json'), JSON.stringify({ ...(await jsonOf<Meta>(w, 'iterations/001/meta.json')), files }));
   await changedMeta(w, (saved) => ({ delta: { from: 1, from_tree: saved.commit_tree, files: [] } }));
+}
+
+// The gate turned on since the stop, whose round ran without it: no level of it is decided yet for the iteration.
+const gateSince = (w: World, level: string): Promise<void> => restarted(w, async () => {
+  await codexScript(w.env, [CLEAN]);
+  Object.assign(w.env.extra!, { SF_GATE: 'codex', SF_GATE_LEVEL: level, SF_CODEX: fakeCodex });
+});
+const levelsOf = async (w: World): Promise<unknown[]> => (await eventsOf(w)).filter((event) => event.type === 'gate_level').map((event) => [event.iteration, event.level, event.ran]);
+// A dispute whose changes are documentation alone, which the gate's level then skips, with another blocker of the
+// stopped round: both contests accepted, that blocker is the round's own Fix.
+const DOCS_BLOCKED: Options = {
+  turns: [
+    { write: { 'README.md': 'hello world\n', 'guide.md': 'guard\n' }, text: 'Report of iteration 1' },
+    { write: { 'notes.md': 'a\n' }, text: '| R1 | contested | The reader is checked at README.md:1 |\n| R2 | contested | The guard is at guide.md:1 |' },
+    { write: { 'notes.md': 'b\n' }, text: '| R3 | fixed | Checked now. |' }, PREPARED,
+  ],
+  reviews: [verdict([item('README.md'), item('guide.md')]), verdict([reopened('README.md', 'R1'), reopened('guide.md', 'R2'), item('notes.md', { severity: 'blocker' })]), CLEAN],
+};
+// That Fix sent once, and the skipped gate's level recorded once for the stopped round's iteration, with its event, as for the Fix's own.
+async function levelBesideFix(w: World): Promise<void> {
+  await reached(w.jobs, isReady);
+  await onWorkflow(w);
+  assert.deepEqual([await statuses(w), await fixesOf(w)], [['R1:accepted_risk', 'R2:accepted_risk', 'R3:fixed'], [1, 2]]);
+  assert.deepEqual(await levelsOf(w), [[2, 'none', false], [3, 'none', false]]);
+  const { at, level, ran } = await jsonOf<Fields>(w, 'iterations/002/gate-level.json');
+  assert.deepEqual([(await eventsOf(w)).find((event) => event.type === 'gate_level')!.ts, level, ran], [at, 'none', false]);
 }
 
 describe('a dispute settled on the workflow engine', { concurrency: 8 }, () => {
@@ -732,6 +759,78 @@ describe('a dispute settled on the workflow engine', { concurrency: 8 }, () => {
     });
   });
 
+  // An answer without a route: refused with its text, and the job's records as they were, no gate level decided for the iteration.
+  async function unrouted(w: World, request: string, payload: string, iteration: number): Promise<void> {
+    const files = async (): Promise<unknown[]> => [await recorded(w), (await readdir(w.jobs.iterationDir('app', T, iteration))).toSorted(), await readFile(join(w.jobs.iterationDir('app', T, iteration), 'meta.json'), 'utf8')];
+    const saved = await files();
+    const refusal = await resolve(w, request, payload);
+    assert.equal(refusal.code, 1, refusal.stdout);
+    assert.ok(refusal.stderr.includes(noAnswerRoute({ workspace: 'app', ticket: T }, 'settle_findings').message), refusal.stderr);
+    assert.deepEqual(await files(), saved);
+    assert.equal(await requestOf(w), request, 'still to answer');
+  }
+  const again = (w: World, request: string): ReturnType<typeof runCli> => runCli(w.env, ['decision', 'resolve', 'app', T, request, 'none', 'rerun_review', 'null', 'Look again.']);
+
+  test('a decision\'s answer that accepts all, the gate turned on since the stop: refused with no gate level recorded while the gate would have to run; a new review then runs both', TIMEOUT, async () => {
+    const w = await disputed('gate-since', { overlay: BOUND, code: 'decision_requested', reviews: [FOUND, REOPENED, CLEAN] });
+    await within(w, async () => {
+      await gateSince(w, 'full');
+      const request = await requestOf(w);
+      await unrouted(w, request, choices('accept_risk', 'accept_risk'), 2);
+      const other = await again(w, request);
+      assert.equal(other.code, 0, other.stdout + other.stderr);
+      await reached(w.jobs, isReady);
+      await onWorkflow(w);
+      assert.deepEqual([await levelsOf(w), (await reviewLog(w.env)).length, (await codexLog(w.env)).length], [[[2, 'full', true]], 3, 1]);
+    });
+  });
+
+  test('a decision\'s answer that accepts all, the gate turned on since the stop at a level that skips it: on to Clean on the review alone, the level recorded once by the round', TIMEOUT, async () => {
+    const turns = [
+      { write: { 'README.md': 'hello world\n', 'guide.md': 'guard\n' }, text: 'Report of iteration 1' },
+      { write: { 'notes.md': 'a\n' }, text: '| R1 | contested | The reader is checked at README.md:1 |\n| R2 | contested | The guard is at guide.md:1 |' }, PREPARED,
+    ];
+    const w = await disputed('gate-skipped', { overlay: BOUND, code: 'decision_requested', turns, reviews: [verdict([item('README.md'), item('guide.md')]), verdict([reopened('README.md', 'R1'), reopened('guide.md', 'R2')])] });
+    await within(w, async () => {
+      await gateSince(w, 'auto');
+      const answered = await resolve(w, await requestOf(w), choices('accept_risk', 'accept_risk'));
+      assert.equal(answered.code, 0, answered.stdout + answered.stderr);
+      await reached(w.jobs, isReady);
+      await onWorkflow(w);
+      assert.deepEqual([await statuses(w), await levelsOf(w), (await reviewLog(w.env)).length, await codexLog(w.env).catch(() => 'never ran')], [['R1:accepted_risk', 'R2:accepted_risk'], [[2, 'none', false]], 2, 'never ran']);
+    });
+  });
+
+  test('a dispute settled all accepted beside another blocker, the gate turned on since the stop at a level that skips it: the stored round is its own Fix, and the level of its iteration is recorded once, with its event', TIMEOUT, async () => {
+    const w = await disputed('gate-skipped-fix', DOCS_BLOCKED);
+    await within(w, async () => {
+      await gateSince(w, 'auto');
+      await settled(w, 'R1', 'accept');
+      await settled(w, 'R2', 'accept');
+      await levelBesideFix(w);
+    });
+  });
+
+  test('a decision\'s answer to an escalation that leaves the contests of an earlier dispute unsettled: refused with nothing recorded, whatever its choice; a new review then goes on', TIMEOUT, async () => {
+    // The dispute answered by a new review, which raises another finding; its Fix turn asks the user about that one.
+    const w = await disputed('left-over', { overlay: BOUND, code: 'decision_requested', turns: [...DISPUTE, { text: '| R3 | escalated | Which reader? |' }, PREPARED], reviews: [FOUND, REOPENED, verdict([item('a.txt')]), CLEAN] });
+    await within(w, async () => {
+      const first = await again(w, await requestOf(w));
+      assert.equal(first.code, 0, first.stdout + first.stderr);
+      await reached(w.jobs, (job) => job.iteration === 3 && atStop('decision_requested')(job));
+      const request = await requestOf(w);
+      const entry = (await checkpointOf(w)).decision_requests![request]!;
+      assert.deepEqual([entry.request.cause, await statuses(w)], [{ kind: 'dispute', code: 'escalated', ledger_ids: ['R3'] }, ['R1:contested', 'R2:contested', 'R3:escalated']]);
+      for (const choice of ['accept_risk', 'must_fix']) {
+        await unrouted(w, request, one('R3', choice), 3);
+      }
+      const other = await again(w, request);
+      assert.equal(other.code, 0, other.stdout + other.stderr);
+      await reached(w.jobs, isReady);
+      await onWorkflow(w);
+    });
+  });
+
   test('all accepted without a verdict of the gate the round needs, or on a worktree changed since the reviews, keeps today\'s path: pinned, the missing gate or the whole round run', TIMEOUT, async () => {
     const gate = await disputed('no-gate', { reviews: [FOUND, REOPENED, CLEAN] });
     await within(gate, async () => {
@@ -987,7 +1086,7 @@ describe('a dispute settled on the workflow engine', { concurrency: 8 }, () => {
     });
   });
 
-  test('a batch\'s Yes to a proposed settlement keeps today\'s path, the pin included, with none of the frozen route\'s checks of the round', TIMEOUT, async () => {
+  test('a proposed settlement, which no edge takes, is frozen as a manual batch: a Yes to it is refused with nothing changed, and the user\'s own answer goes by the settlement\'s route', TIMEOUT, async () => {
     const w = await disputed('batch-yes', { overlay: OVERLAY('bindings:', '  decisions:', DISPUTES('propose')), code: 'decision_requested', turns: [...DISPUTE, FIXED, PREPARED], reviews: [CLEAN, CLEAN, CLEAN], codex: [FOUND, REOPENED, CLEAN] });
     await within(w, async () => {
       const request = await requestOf(w);
@@ -1006,16 +1105,18 @@ describe('a dispute settled on the workflow engine', { concurrency: 8 }, () => {
       let selector: string | undefined;
       for (const deadline = Date.now() + 30_000; selector === undefined;) {
         const listed = await runCli(w.env, ['decision', 'list', 'app', T]);
-        selector = /batch (\S+) ordinary pending/.exec(listed.stdout)?.[1];
+        selector = /batch (\S+) ordinary manual/.exec(listed.stdout)?.[1];
         assert.ok(Date.now() < deadline, listed.stdout + listed.stderr);
       }
-      // A record the frozen route would refuse (its proof), which today's path does not ask for.
-      const review = join(w.jobs.iterationDir('app', T, 2), 'review.json');
-      await writeFile(review, (await readFile(review, 'utf8')).replace(/("result_attempt":\s*\{[^}]*"id":\s*")[^"]*/, '$1another'));
+      const before = await recorded(w);
       const yes = await runCli(w.env, ['decide', selector, 'yes']);
-      assert.equal(yes.code, 0, yes.stdout + yes.stderr);
+      assert.equal(yes.code, 1, yes.stdout + yes.stderr);
+      assert.match(yes.stderr, /show them again and answer anew/);
+      assert.deepEqual(await recorded(w), before);
+      const own = await resolve(w, request, choices('must_fix', 'must_fix'));
+      assert.equal(own.code, 0, own.stdout + own.stderr);
       await reached(w.jobs, isReady);
-      await onClassic(w);
+      await onWorkflow(w);
       assert.deepEqual(await statuses(w), ['R1:fixed', 'R2:fixed']);
     });
   });
@@ -1692,6 +1793,56 @@ describe('a settlement\'s runner killed, or its Fix ended before the provider\'s
     });
   }
 
+  for (const logged of [true, false]) {
+    test(`the stored round's own Fix, its runner killed ${logged ? 'right after the event of the gate\'s level' : 'between the gate\'s level and its event'}: the pickup leaves the level recorded once, with its event, and sends the one Fix`, TIMEOUT, async () => {
+      const w = await cutAt(`level-cut-${logged}`, 'accept', ['event:gate_level'], {
+        options: DOCS_BLOCKED,
+        answer: async (each) => {
+          await gateSince(each, 'auto');
+          await settled(each, 'R1', 'accept');
+          await settle(each, 'R2', 'accept');
+        },
+        between: async (each) => {
+          const log = await readFile(each.jobs.eventsPath('app', T), 'utf8');
+          assert.ok(log.split('\n').at(-2)!.includes('"type":"gate_level"'), 'the last event before the cut');
+          assert.deepEqual([(await jobOf(each)).state, await fixesOf(each), existsSync(fileOf(each, 'iterations/002/gate-level.json'))], ['needs_human', [1], true]);
+          await (logged ? undefined : writeFile(each.jobs.eventsPath('app', T), log.split('\n').toSpliced(-2, 1).join('\n')));
+        },
+      });
+      await within(w, () => levelBesideFix(w));
+    });
+
+    test(`the stored round applied on its way to Clean, its runner killed ${logged ? 'right after the event of the gate\'s level' : 'between the gate\'s level and its event'}: the pickup leaves the level recorded once, with its event, and goes on with no new review; another pickup adds nothing`, TIMEOUT, async () => {
+      let written = '';
+      const levelFile = (each: World): Promise<string> => readFile(fileOf(each, 'iterations/002/gate-level.json'), 'utf8');
+      const w = await cutAt(`level-clean-cut-${logged}`, 'accept', ['event:gate_level'], {
+        // The same documentation alone, with no other blocker; the third review would be a new one.
+        options: { turns: [...DOCS_BLOCKED.turns!.slice(0, 2), PREPARED], reviews: [DOCS_BLOCKED.reviews![0], verdict([reopened('README.md', 'R1'), reopened('guide.md', 'R2')]), CLEAN] },
+        answer: async (each) => {
+          await gateSince(each, 'auto');
+          await settled(each, 'R1', 'accept');
+          await settle(each, 'R2', 'accept');
+        },
+        between: async (each) => {
+          const log = await readFile(each.jobs.eventsPath('app', T), 'utf8');
+          assert.ok(log.split('\n').at(-2)!.includes('"type":"gate_level"'), 'the last event before the cut');
+          assert.equal((await jobOf(each)).state, 'awaiting_review');
+          written = await levelFile(each);
+          await (logged ? undefined : writeFile(each.jobs.eventsPath('app', T), log.split('\n').toSpliced(-2, 1).join('\n')));
+        },
+      });
+      await within(w, async () => {
+        for (const pickup of ['first', 'second']) {
+          await reached(w.jobs, isReady);
+          await onWorkflow(w);
+          assert.deepEqual([await levelsOf(w), await levelFile(w), (await reviewLog(w.env)).length], [[[2, 'none', false]], written, 2], pickup);
+          assert.deepEqual([(await eventsOf(w)).find((event) => event.type === 'gate_level')!.ts, await statuses(w), await fixesOf(w)], [(JSON.parse(written) as Fields).at, ['R1:accepted_risk', 'R2:accepted_risk'], [1]], pickup);
+          await (pickup === 'first' ? restarted(w, async () => undefined).then(quiet) : undefined);
+        }
+      });
+    });
+  }
+
   test('a decision\'s answer recorded and nothing more: sf serve\'s restart carries it out once, no other answer needed', TIMEOUT, async () => {
     const w = await disputed('head-only', { overlay: BOUND, code: 'decision_requested', turns: [...DISPUTE, FIXED, PREPARED], reviews: [FOUND, REOPENED, CLEAN] });
     await within(w, async () => {
@@ -1723,6 +1874,27 @@ describe('a settlement\'s runner killed, or its Fix ended before the provider\'s
       const last = await resolve(w, second, one('R2', 'must_fix'));
       assert.equal(last.code, 0, last.stdout + last.stderr);
       await siblingsCarried(w, first, second);
+    });
+  });
+
+  test('a settlement by the user is held beside an answered Retry, which would lead, while another request is unanswered: it has the settlement\'s own route', TIMEOUT, async () => {
+    const w = await disputed('siblings-retry', SIBLINGS);
+    await within(w, async () => {
+      const [first, second] = await siblings(w);
+      await restarted(w, async () => {
+        const checkpoint = await checkpointOf(w);
+        const requests = checkpoint.decision_requests!;
+        const offers = ['retry', 'stop'].map((handler) => ({ action: handler, handler, payload: { type: 'null' as const } }));
+        const made = { ...requests[first]!.request, category: 'infrastructure_error', binding: 'infra', cause: { kind: 'infrastructure', code: 'tests_unavailable' }, offers, stop_code: 'tests_unavailable' } as WorkflowDecisionRequestV1;
+        const infra = { ...made, id: requestId(made) };
+        requests[infra.id] = { ...requests[first]!, request: infra, resolutions: [] };
+        resolveRequest(requests, { requestId: infra.id, priorHead: null, action: 'retry', payload: null, actor: 'user', at: new Date().toISOString(), reason: 'Again.' });
+        await writeFile(fileOf(w, CHECKPOINT_FILE), JSON.stringify(checkpoint));
+      });
+      const held = await resolve(w, first, one('R1', 'accept_risk'));
+      assert.equal(held.code, 0, held.stdout + held.stderr);
+      const requests = (await checkpointOf(w)).decision_requests!;
+      assert.deepEqual([(await jobOf(w)).error?.code, [first, second].map((id) => [requests[id]!.head !== null, requests[id]!.consumed]), await statuses(w)], ['decision_requested', [[true, null], [false, null]], ['R1:contested', 'R2:contested']]);
     });
   });
 

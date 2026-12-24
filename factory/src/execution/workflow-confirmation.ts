@@ -23,17 +23,18 @@
 // which spends the run's ordinary opportunity.
 //
 // Preflight (src/execution/workflow-batch-admission.ts), in request-ID order: checkAnswer, recheck, checkContinuation on the projected ledger,
-// the route (stop, the classic route's native command, a settlement's or rerun's workflow decision by
-// evaluateCommand at the projected cursor, else the classic going on; a triage's settlement by
+// the route (stop, the classic route's native command by its edge, a settlement's or rerun's workflow decision by
+// evaluateCommand at the projected cursor, else a rerun's new round of the stock template; none
+// (checkAnswerRoute) is incompatible; a triage's settlement by
 // settleTriageAnswer), dispatchBudgetStop; the cursor, the counters and the settled ledger IDs
 // projected without effects. Incompatible: an unproved admission (any check refused), Stop or a
 // triage beside another member, two members' settlements on one ledger ID, a member before the last
 // that does not take a workflow decision that moves the cursor (only the last continuation may hold
 // the stop's slot), a last one other than Stop while a request outside the set is pending (a workflow
-// decision's publication, a triage's, the classic going on and a native command each leave that request
+// decision's publication, a triage's, a new round and a native command each leave that request
 // unanswerable or are refused while it is pending), a last continuation off the workflow not admitted
 // now (admission: the native handler's own checks with no effect, given by the runner as admit: a
-// Retry's whole, a guarded stop's guarded Retry included; another command's state checks; the classic
+// Retry's whole, a guarded stop's guarded Retry included; another command's state checks; the
 // going on's on the projected ledger; none given, unproved).
 //
 // Settlement (confirmBatch, the runner's, under the operation lock): the run, the selector, each
@@ -55,7 +56,7 @@ import { type Job, now, TERMINAL_STATES } from '../jobs.js';
 import type { LedgerEntry } from '../ledger.js';
 import type { RunnerRequest } from '../runner.js';
 import { ARBITER_HANDLERS, ARBITER_RULES_VERSION, arbiterAuthority, checkCandidate, currentProposal } from '../workflow-arbiter.js';
-import type { WorkflowCheckpointStore } from '../workflow-checkpoint.js';
+import { positionOf, type WorkflowCheckpointStore } from '../workflow-checkpoint.js';
 import type { WorkflowCheckpointV1 } from '../workflow-checkpoint-schema.js';
 import { batchOpen, batchReceipt, memberCurrent, type WorkflowDecisionBatchReceipt } from '../workflow-confirmation.js';
 import { checkPayload, type DecisionPayload, decisionBinding, type Offer, offersFor, type SettleItem } from '../workflow-decision-policy.js';
@@ -66,7 +67,7 @@ import {
 import { canonical, canonicalSha256 } from '../workflow-snapshot.js';
 import { type JobScope, type JobStorePort, type LockPort, lockedJob, type RunnerPort } from './ports.js';
 import { gatherFacts } from './workflow-arbiter.js';
-import { type Admit, admitReplayed, preflight, type Recovered, separateDecision } from './workflow-batch-admission.js';
+import { type Admit, admitReplayed, decisionAt, preflight, type Recovered, separateDecision } from './workflow-batch-admission.js';
 import { settleMember } from './workflow-decision-continue.js';
 import { hookStopOf } from '../workflow-hook-checkpoint.js';
 import {
@@ -442,7 +443,8 @@ export const protectedStop = (job: Job, checkpoint: WorkflowCheckpointV1): boole
 // An applied reviewer dispute's correction offered its follow-up (the header): while the job waits at
 // a stop that is not protected (protectedStop: there the correction shows as a manual follow-up) nor
 // a native budget stop (BUDGET_STOPS, the job's own or a retired follow-up's saved one), with budget
-// room (budgetStopNow: the frozen budget with the active attempts' pending charges) and with
+// room (budgetStopNow: the frozen budget with the active attempts' pending charges), with a declared
+// review edge of the frozen workflow that takes the rerun there (decisionAt) and with
 // no other request pending (the dispute's earlier follow-up this correction retired aside:
 // followUpHolds), a request of the dispute's category, mode human, offering the workflow's rerun
 // alone, staged and its hold published at the stop the job waited at before (a retired follow-up's
@@ -477,7 +479,9 @@ export async function offerFollowUp(ports: WorkflowPorts, given: Job, entry: Dec
   const back = retired !== undefined && job.error?.code === DECISION_REQUESTED;
   const stop = back ? { code: retired.request.stop_code, message: retired.request.stop_message } : { code: job.error?.code ?? DECISION_REQUESTED, message: job.error?.message };
   const bound = decisionBinding(snapshot.payload.workflow, entry.request.category);
-  const offers = bound === undefined ? [] : offersFor({ ...bound.binding, mode: 'human' }, ['rerun_review']);
+  // Offered only where a declared review edge of the frozen workflow takes its rerun.
+  const routed = decisionAt(snapshot.payload.workflow, checkpoint, positionOf(checkpoint), 'rerun_review', budgetOf(snapshot)) !== undefined;
+  const offers = bound === undefined || !routed ? [] : offersFor({ ...bound.binding, mode: 'human' }, ['rerun_review']);
   const held = pendingRequests(requests).length > 0;
   if (correction.actor !== 'user' || held || offers.length !== 1 || bound === undefined || protectedStop(job, checkpoint) || BUDGET_STOPS.includes(stop.code)
     || (await budgetStopNow(ports.store.jobs, job, snapshot, checkpoint)) !== undefined) {

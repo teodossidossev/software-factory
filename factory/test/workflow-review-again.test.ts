@@ -3,7 +3,7 @@
 // serve, runner and CLI and the fake Claude and Codex: a settlement that resumes nothing (sf settle at
 // review_churn and at a limit), the stop card's Fix at each limit of the gate and of the Fix rounds, and a
 // new review of the same iteration, asked for by sf review and by the answer rerun_review. Then the
-// refusals that write nothing, the follow-up's rerun, which keeps its path to the classic engine, and a
+// refusals that write nothing, the corrected answer that brings no follow-up here, and a
 // runner killed at each step of a new round and picked up again. Eight jobs at a time.
 import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, readFile, rename, writeFile } from 'node:fs/promises';
@@ -499,19 +499,21 @@ describe('a new review by the answer rerun_review', { concurrency: 8 }, () => {
     });
   });
 
-  test('the follow-up of a corrected answer keeps its path: the run is pinned to the classic engine, and the job is ready', TIMEOUT, async () => {
+  test('a corrected answer brings no follow-up where no review edge is declared: the job keeps its stop, the correction is listed for the user, and Retry review goes on', TIMEOUT, async () => {
     const w = await stopped('follow-up', { ...ESCALATED, turns: [...ESCALATED.turns.slice(0, 2), turn('hallo', 'R1 | fixed | Done.', 'R2 | fixed | Done.'), PREPARED], reviews: [ESCALATED.reviews![0]!, FAILED, CLEAN] });
     await within(w, async () => {
       const request = await requestOf(w);
       const answer = async (choice: string): Promise<string> => done(runCli(w.env, ['decision', 'resolve', 'app', T, request, (await checkpointOf(w)).decision_requests![request]!.head ?? 'none', 'settle_findings', JSON.stringify(['R1', 'R2'].map((id) => ({ id, choice }))), 'As agreed.']));
       await answer('must_fix');
       await reached(w.jobs, atStop('review_failed'));
+      const { continuations } = await checkpointOf(w);
       await answer('accept_risk');
-      const followUp = Object.values((await checkpointOf(w)).decision_requests!).find((entry) => entry.request.cause.kind === 'follow_up')!;
-      assert.deepEqual([followUp.request.stop_code, followUp.request.offers.map((offer) => offer.handler)], ['review_failed', ['rerun_review']]);
-      await done(rerun(w, followUp.request.id));
+      const { decision_requests: requests, ...checkpoint } = await checkpointOf(w);
+      assert.deepEqual([(await jobOf(w)).error?.code, Object.keys(requests!), checkpoint.continuations], ['review_failed', [request], continuations]);
+      assert.match(await done(runCli(w.env, ['decision', 'list', 'app', T])), new RegExp(`^Manual follow-up required: correction ${requests![request]!.resolutions.at(-1)!.id}$`, 'm'));
+      await done(again(w));
       await reached(w.jobs, isReady);
-      assert.deepEqual([(await jobOf(w)).workflow_superseded, (await checkpointOf(w)).superseded], ['command', 'command']);
+      await onWorkflow(w);
     });
   });
 });

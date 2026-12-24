@@ -242,7 +242,7 @@ export class WorkflowRecovery implements WorkflowSide {
     };
     await pickUpContinuations(this.#ports, open, withoutRefused(open, checkpoint), replaying && carriedReplay(checkpoint, restoredReplay(this.#ports, this.#continuations(), replaying)), checkpoint.superseded !== undefined || open.workflow_superseded !== undefined);
     await replayAtStop(this.#ports, this.#continuations(), open, { store: stopped.store, checkpoint }, this.#adapters.admit);
-    await resumeDecisions(this.#ports, this.#continuations(), open, (await stopped.store.load()) ?? stopped.checkpoint, ...[this.#adapters.replayClassic, ...(replaying === undefined ? [] : [undefined, this.#adapters.replayClassic].map((native) => answerRoute((job, request, kind) => this.command(job, request, kind), replaying, native)))]
+    await resumeDecisions(this.#ports, this.#continuations(), open, (await stopped.store.load()) ?? stopped.checkpoint, ...[this.#adapters.replayClassic, ...(replaying === undefined ? [] : [answerRoute((job, request, kind) => this.command(job, request, kind), replaying)])]
       .map((route) => heldReviewReplay(this.#ports, guardedReplay(this.#ports, route, this.#adapters.replayClassic, (job) => this.heldStep(job, { kind: 'retry' })), this.#adapters.replayVisual && ((job) => ((this.#replayed = true), this.#adapters.replayVisual!(job))))));
     // A run pinned for its Guard Fix whose journal still owes the Fix's turn: sent now, keyed with it.
     await resumeGuardFix(this.#ports, this.#runnerJob(), this.#adapters.resend);

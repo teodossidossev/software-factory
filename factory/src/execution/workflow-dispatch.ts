@@ -328,24 +328,20 @@ export class WorkflowDispatch implements RunnerWork {
   }
 
   // A resolution carried out: its reply, or for a classic-route continuation (Accept, Skip, Simplify,
-  // Retry the native handler admits) its command, then carried out. Whoever answered, the frozen
-  // workflow's own route comes first (workflow-decision-continue.ts's answerRoute): the command's stock
+  // Retry the native handler admits) its command, then carried out. Whoever answered, it takes the
+  // frozen workflow's own route (workflow-decision-continue.ts's answerRoute): the command's stock
   // edge (WorkflowRecovery.command) carries it, its native handler the edge's adapter
   // (continueOnFirstChange), or its declared decision is the outcome, so the workflow's gates and
-  // quality floor hold delivery. The actor decides only a command the workflow does not route there:
-  // the user's runs natively, pinned (command) at its first change; the arbiter's is refused, left to
-  // the user. Refused (before any change: the run unpinned), the job goes back to its decision stop and
-  // the refusal is the reply. The actor is the carried resolution's (Resolved.classic.arbiter), not the
-  // caller's: a sibling's held answer goes as its own actor's when another answer completes the set, as
-  // the pickup carries it.
+  // quality floor hold delivery. Refused (before any change), the job goes back to its decision stop
+  // and the refusal is the reply. Only on a run pinned to classic before does the native command run.
   async #carryOut(job: Job, answeredId: string, resolved: Resolved): Promise<unknown> {
     if (resolved.classic === undefined) {
       return resolved.result;
     }
     // The request whose command runs: a leading sibling's (carrySiblings), else the answered one.
-    const { key, kind, requestId = answeredId, arbiter = false, native = false } = resolved.classic;
+    const { key, kind, requestId = answeredId, native = false } = resolved.classic;
     const current = (await this.#job()) ?? job;
-    // The native command pinned at its first change, in its continuation's journal (its pin and its every write) when it has one.
+    // The native command of a run pinned to classic before, in its continuation's journal when it has one.
     const pinned = (): Promise<unknown> => {
       const run = (): Promise<unknown> => this.#pinOnFirstChange(current, 'command', () => this.#classic.apply({ kind }));
       return this.#workflow.journal === undefined ? run() : this.#workflow.journal(current, key, run);
@@ -362,11 +358,10 @@ export class WorkflowDispatch implements RunnerWork {
         // A guarded stop's Retry (workflow-guarded-retry.ts), or a held Design review's: on the workflow, the user's or the arbiter's, never pinned.
         answered = await this.#classic.apply({ kind });
       } else {
-        // Refused at a miss: the arbiter's answer, and a Retry of an opted-in e2e step's e2e_unavailable request.
-        const opted = kind === 'retry' && (await this.#workflow.workflowRetry?.(current, requestId)) === true;
         const route = answerRoute((at, request, command) => this.#workflow.command(at, request, command),
-          (at, routed, request) => this.#continueOnFirstChange(at, routed, () => this.#classic.apply(request)), arbiter || opted ? undefined : pinned);
-        // A native command that wrote in the answer's journal before a cut goes on in it.
+          (at, routed, request) => this.#continueOnFirstChange(at, routed, () => this.#classic.apply(request)));
+        // A Retry of an opted-in e2e step's e2e_unavailable request never goes natively.
+        const opted = native && kind === 'retry' && (await this.#workflow.workflowRetry?.(current, requestId)) === true;
         answered = await (native && !opted ? pinned() : route(current, key, kind));
       }
     } catch (error) {

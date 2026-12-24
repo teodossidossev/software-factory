@@ -1,8 +1,11 @@
-// The user's settlement of a review_disputed or an escalated stop (SETTLEMENT_STOPS) on the workflow
-// engine (ADR 0006, an interrupted step): sf settle, the dashboard's Settle and a user's
-// settle_findings resolution keep an unpinned run on its frozen workflow. Classic runs, pinned runs, a
-// snapshot without the stock review routes (disputeRoutes), one that declares its own command_settle
-// edge, a confirmed batch's member and the arbiter's resolution keep their own paths, the pin included.
+// The user's settlement on the workflow engine (ADR 0006, an interrupted step): sf settle, the
+// dashboard's Settle and a user's settle_findings resolution keep an unpinned run on its frozen
+// workflow. At a review_disputed or an escalated stop, and for the stop card's batch at a limit
+// (LIMIT_STOPS), the settlement goes on with the job, as below. One entry settled at any other stop, a
+// limit included, starts nothing: its choice is recorded alone (settleNative). Classic runs, pinned
+// runs, a snapshot without the stock review routes (disputeRoutes), one that declares its own
+// command_settle edge, a confirmed batch's member and the arbiter's resolution keep their own paths, the
+// pin included, and so does the user's Fix of a risk the arbiter accepted.
 //
 // Admission (provedStop), before anything is written, a decision's answer included. At a dispute
 // (disputeProof): the cursor at a completed review_round that ended needs_human, and that round's
@@ -10,7 +13,8 @@
 // SHA-256 the stop's decision row recorded, every reviewer result the capture cites read back and bound
 // to the round's joined child, meta.json still giving the round what it judged. At an escalation, which
 // no review of the iteration stands behind: the Implementer turn that asked, with its bound result
-// (workflow-escalation-settlement.ts's escalationUnproved). A supported route without that proof is
+// (workflow-escalation-settlement.ts's escalationUnproved). At a limit, whose Fix reuses no review: the
+// round that stopped, with its bound results (limitUnproved). A supported route without that proof is
 // refused (invalid_state, the reason named).
 //
 // The route (planSettlement), decided on the ledger the settlement projects:
@@ -29,7 +33,7 @@
 //   handoff, under the round limits. Another stop, another dispute among them: that stop.
 //
 // The handoff (src/execution/workflow-settlement-handoff.ts): a continuation (command:settle:<the stopped attempt>, another attempt's ID for one
-// that ends in another dispute of the same round, or decision:<the resolution>) staged with its
+// that ends in another dispute of the same round or answers a limit a settlement of it ended at, or decision:<the resolution>) staged with its
 // decision and its journal (src/execution/continuation-journal.ts), whose first effect is the
 // projected ledger, saved before the ledger or anything else is written, with the reviewed tree and a
 // digest of the evidence an outcome of the round was decided on (Admitted). It is carried out
@@ -40,9 +44,9 @@
 // since, the job stops (workflow_recovery_invalid, the step named). A ledger that lost the
 // settlement's write is written again from the saved one first; any other ledger is such a stop too
 // (keptLedger), at an escalation until the round it started is captured (roundUnsettled): no round's
-// own outcome can have changed it before. A settlement that leaves findings to settle writes the ledger
-// and its event only; a missing event is appended again from the ledger (repairSettles), and sf serve starts the runner for
-// it (settlementOutstanding).
+// own outcome can have changed it before. A settlement that leaves findings to settle, or that starts
+// nothing, writes the ledger and its event only; an event missing at any needs_human stop is appended
+// again from the ledger (repairSettles), and sf serve starts the runner for it (settlementOutstanding).
 //
 // The pickup (resumeSettlements; a decision's: resumeDecisions) carries an unfinished handoff on from
 // its saved input before any generic replay. A Fix published and provably never sent (fixTurn: its
@@ -82,14 +86,14 @@ import { originalStop, stepHandler } from './workflow-dispatch-adapters.js';
 import type { ReplayAdapters } from './workflow-dispatch-pickup.js';
 import { contextOf, validateRecovery, type WorkflowPorts } from './workflow-dispatch-recovery.js';
 import { workflowStop } from './workflow-dispatch.js';
-import { escalationUnproved, roundDecision } from './workflow-escalation-settlement.js';
-import { judgedAgain, openFindings } from './workflow-settled-round.js';
+import { escalationUnproved, limitUnproved, roundDecision } from './workflow-escalation-settlement.js';
+import { judgedAgain, LIMIT_STOPS, openFindings } from './workflow-settled-round.js';
 import { againKey, carryNative, resumeSettledRound } from './workflow-settlement-handoff.js';
 
 export const DISPUTED = 'review_disputed';
 export const ESCALATED = 'escalated';
-// The stops whose settlement stays on the frozen workflow.
-export const SETTLEMENT_STOPS: readonly string[] = [DISPUTED, ESCALATED];
+// The stops whose settlement goes on with the job on the frozen workflow (the limits': a batch's alone).
+export const SETTLEMENT_STOPS: readonly string[] = [DISPUTED, ESCALATED, ...LIMIT_STOPS];
 // The keys of the native settlements' continuations.
 export const SETTLE_KEY = 'command:settle:';
 export const FIX_STEP = 'fix';
@@ -203,10 +207,13 @@ async function disputeProof(jobs: JobStore, job: Job, checkpoint: WorkflowCheckp
 const stopCode = (job: Job, checkpoint: WorkflowCheckpointV1): string => originalStop(job, checkpoint)?.code ?? DISPUTED;
 
 // The stop's proof, or the refusal (invalid_state) that names what is missing: a dispute's stopped
-// round; undefined for a proved escalation (escalationUnproved), which no round stands behind.
+// round; undefined for a proved escalation (escalationUnproved), which no round stands behind, and for a
+// proved limit (limitUnproved), whose Fix takes nothing of the round.
 async function provedStop(jobs: JobStore, job: Job, { snapshot, checkpoint }: Site, scrub: Scrub): Promise<Captured | undefined> {
-  if (stopCode(job, checkpoint) === ESCALATED) {
-    const reason = await escalationUnproved(jobs.dir(job.workspace, job.ticket), snapshot.payload.workflow, checkpoint);
+  const code = stopCode(job, checkpoint);
+  if (code !== DISPUTED) {
+    const dir = jobs.dir(job.workspace, job.ticket);
+    const reason = code === ESCALATED ? await escalationUnproved(dir, snapshot.payload.workflow, checkpoint) : await limitUnproved(dir, checkpoint);
     if (reason !== undefined) {
       throw refused(reason);
     }
@@ -268,7 +275,7 @@ async function fixRoute(ports: WorkflowPorts, job: Job, site: Site, captured: Ca
 }
 
 // The route of a settled ledger (the file's header); undefined for today's path. captured: a dispute's
-// stopped round; none at an escalation. Nothing is written but the gate level the review's own preparation records.
+// stopped round; none at an escalation or a limit. Nothing is written but the gate level the review's own preparation records.
 export async function planSettlement(ports: WorkflowPorts, handlers: SettlementHandlers, job: Job, site: Site, captured: Captured | undefined, ledger: LedgerEntry[], scrub: Scrub): Promise<SettlementPlan | undefined> {
   const { workflow } = site.snapshot.payload;
   const source = positionOf(site.checkpoint);
@@ -336,10 +343,11 @@ async function settlementRecord(jobs: JobStore, job: Job, original_stop: Workflo
   };
 }
 
-// The entries settled one by one since the stopped round (attempt) began whose settle event the job's
-// log lacks at their settlement's time. The arbiter's are its own to record.
+// The entries settled one by one since the stopped attempt began (the run's latest one where the step it
+// stopped at has none yet) whose settle event the job's log lacks at their settlement's time. The
+// arbiter's are its own to record.
 async function missingSettles(ports: WorkflowPorts, job: Job, checkpoint: WorkflowCheckpointV1, attempt: string | null, ledger: LedgerEntry[]): Promise<string[]> {
-  const since = checkpoint.attempts[attempt ?? '']?.startedAt;
+  const since = attempt === null ? Object.values(checkpoint.attempts).map(({ startedAt }) => startedAt).sort().at(-1) : checkpoint.attempts[attempt]?.startedAt;
   const missing: string[] = [];
   for (const { id, settled } of since === undefined ? [] : ledger) {
     if (settled !== null && settled.batch === undefined && settled.by !== 'arbiter' && Date.parse(settled.at) >= Date.parse(since!) && !(await settlesLoggedAt(ports, job, settled.at)).has(id)) {
@@ -359,15 +367,16 @@ export async function repairSettles(ports: WorkflowPorts, job: Job, checkpoint: 
 }
 
 // What a settlement at the job's stop left for its runner without an open continuation (sf serve's
-// reason to start one): a settle event the log lacks (or a log that cannot be read, which may lack
-// one), or a stop answered and not carried out.
+// reason to start one): a settle event the log lacks (or a ledger or a log that cannot be read, which
+// may lack one), at every stop, since one entry can be settled at each; or a stop answered and not carried out.
 export async function settlementOutstanding(ports: WorkflowPorts, job: Job, site: { snapshot: Pick<VerifiedSnapshot, 'payload'>; checkpoint: WorkflowCheckpointV1 | undefined }): Promise<string[]> {
   const { checkpoint, snapshot } = site;
-  if (checkpoint === undefined || checkpoint.superseded !== undefined || job.workflow_superseded !== undefined || !atDispute(job)) {
+  if (checkpoint === undefined || checkpoint.superseded !== undefined || job.workflow_superseded !== undefined || job.state !== 'needs_human') {
     return [];
   }
   const answered = job.error?.code === DECISION_REQUESTED ? answeredSettlement(checkpoint, snapshot.payload) : undefined;
-  const missing = await missingSettles(ports, job, checkpoint, checkpoint.position.attempt, await ports.store.jobs.readLedger(job.workspace, job.ticket)).catch((error: unknown) => (console.error(error), ['events.jsonl']));
+  const missing = await ports.store.jobs.readLedger(job.workspace, job.ticket).then((ledger) => missingSettles(ports, job, checkpoint, checkpoint.position.attempt, ledger))
+    .catch((error: unknown) => (console.error(error), ['events.jsonl']));
   return [...missing, ...(answered === undefined ? [] : [answered.entry.request.id])];
 }
 
@@ -377,9 +386,9 @@ export const atDispute = (job: Job): boolean => job.state === 'needs_human' && [
 type SettleRequest = Extract<RunnerRequest, { kind: 'settle' }>;
 
 // The projected ledger of a native request, as today's settlement computes it, with nothing written:
-// one entry's (settle), or a batch's (settleBatch on the proved reviewers' records alone,
-// provedRecords, its offer checked; a Fix saved before goes on as saved). Refused as today's, and at a
-// dispute for an offer that shows a verdict of another reviewer.
+// one entry's (settle), or a batch's (settleBatch on the proved reviewers' records alone, at a limit on
+// the stored ones, which its card was built from: provedRecords, its offer checked; a Fix saved before
+// goes on as saved). Refused as today's, and at a dispute for an offer that shows a verdict of another reviewer.
 async function projected(jobs: JobStore, job: Job, request: SettleRequest, before: LedgerEntry[], captured: Captured | undefined): Promise<LedgerEntry[]> {
   if (!('offer_id' in request)) {
     const ledger = settle(before, request.id, request.decision, request.note, now());
@@ -389,7 +398,7 @@ async function projected(jobs: JobStore, job: Job, request: SettleRequest, befor
     return ledger;
   }
   let ledger = before;
-  const proved = provedRecords(jobs, captured, (settled) => void (ledger = settled));
+  const proved = provedRecords(jobs, captured, (settled) => void (ledger = settled), LIMIT_STOPS.includes(job.error!.code));
   const at = new Date();
   const offers = async (records: BatchDeps['jobs']): Promise<boolean> => stopFindings(job, await findingFacts(records, job, 'workflow', at), at)?.offer_id === request.offer_id;
   if (captured !== undefined && (await offers(jobs)) && !(await offers(proved))) {
@@ -410,32 +419,46 @@ async function projected(jobs: JobStore, job: Job, request: SettleRequest, befor
 }
 
 // The job store as a batch is projected on: no verdict of a reviewer whose result the stopped round's
-// proved capture does not cite, so none at an escalation; the ledger it would write goes to keep; and at
-// an escalation no event is appended (repairSettles records an earlier batch's missing one later).
-const provedRecords = (jobs: JobStore, captured: Captured | undefined, keep: (ledger: LedgerEntry[]) => void): BatchDeps['jobs'] => ({
+// proved capture does not cite, so none at an escalation; at a limit (stored) every stored verdict; the
+// ledger it would write goes to keep; and without a capture no event is appended (repairSettles records
+// an earlier batch's missing one later).
+const provedRecords = (jobs: JobStore, captured: Captured | undefined, keep: (ledger: LedgerEntry[]) => void, stored: boolean): BatchDeps['jobs'] => ({
   readLedger: (...of) => jobs.readLedger(...of), writeLedger: async (_workspace, _ticket, ledger) => keep(ledger), readLegacyFixIndex: (...of) => jobs.readLegacyFixIndex(...of), readFix: (...of) => jobs.readFix(...of),
   appendEvent: async (...of) => (captured === undefined ? undefined : jobs.appendEvent(...of)), dir: (...of) => jobs.dir(...of), eventsPath: (...of) => jobs.eventsPath(...of),
-  readReview: async (...of) => (captured?.citedPaths.claude_review === undefined ? undefined : jobs.readReview(...of)),
-  readGate: async (...of) => (captured?.citedPaths.codex_gate === undefined ? undefined : jobs.readGate(...of)),
+  readReview: async (...of) => (stored || captured?.citedPaths.claude_review !== undefined ? jobs.readReview(...of) : undefined),
+  readGate: async (...of) => (stored || captured?.citedPaths.codex_gate !== undefined ? jobs.readGate(...of) : undefined),
 });
 
-// The user's native settlement (sf settle, the dashboard's Settle) at one of the two stops: its
-// reply, or undefined when it keeps today's path. Only in the runner, under the operation lock.
+// The user's native settlement (sf settle, the dashboard's Settle; the file's header): its reply, or
+// undefined when it keeps today's path. Only in the runner, under the operation lock.
 export async function settleNative(ports: WorkflowPorts, handlers: SettlementHandlers, job: Job, site: Site & { store: WorkflowCheckpointStore }, request: SettleRequest): Promise<{ kind: 'decided'; result: unknown } | undefined> {
   const { jobs } = ports.store;
   const { checkpoint, store, snapshot } = site;
-  if (checkpoint.superseded !== undefined || job.state !== 'needs_human' || job.error === undefined || !SETTLEMENT_STOPS.includes(job.error.code) || !takesSettlement(handlers, snapshot.payload)) {
+  const batch = 'offer_id' in request;
+  if (checkpoint.superseded !== undefined || job.state !== 'needs_human' || job.error === undefined || !takesSettlement(handlers, snapshot.payload)) {
+    return undefined;
+  }
+  const { code } = job.error;
+  if (batch && !SETTLEMENT_STOPS.includes(code)) {
     return undefined;
   }
   const before = await jobs.readLedger(job.workspace, job.ticket);
-  if (!('offer_id' in request) && reopensArbiterRisk(before, request.id, job.state)) {
+  if (!batch && reopensArbiterRisk(before, request.id, job.state)) {
     return undefined; // the user's Fix of a risk the arbiter accepted is its own path
   }
-  const captured = await provedStop(jobs, job, site, store.scrub);
+  // One entry settled where that starts nothing (review_churn, a limit, a failed check).
+  const alone = !batch && code !== DISPUTED && code !== ESCALATED;
+  const captured = alone ? undefined : await provedStop(jobs, job, site, store.scrub);
   const ledger = await projected(jobs, job, request, before, captured);
   const reply = (state: Job['state'], left: LedgerEntry[]): { kind: 'decided'; result: unknown } => ({
-    kind: 'decided', result: 'offer_id' in request ? { state } : { state, id: request.id, status: ledger.find((entry) => entry.id === request.id)!.status, waiting: unsettled(left).map((entry) => entry.id) },
+    kind: 'decided', result: batch ? { state } : { state, id: request.id, status: ledger.find((entry) => entry.id === request.id)!.status, waiting: unsettled(left).map((entry) => entry.id) },
   });
+  if (alone) {
+    // As settleInRunner records it: no proof, no continuation, no pin. An event a cut left out is the pickup's to repair (resumeSettlements).
+    await jobs.writeLedger(job.workspace, job.ticket, ledger);
+    await recordSettle(jobs, job.workspace, job.ticket, job.iteration, ledger, request.id);
+    return reply(job.state, ledger);
+  }
   if (unsettled(ledger).length > 0 && !(await hasStagedFix(jobs, job))) {
     await jobs.writeLedger(job.workspace, job.ticket, ledger);
     // The choice stands in the ledger: an event that cannot be recorded now is the pickup's to repair.
@@ -444,12 +467,14 @@ export async function settleNative(ports: WorkflowPorts, handlers: SettlementHan
   }
   await refuseOverBudget(jobs, job, snapshot, checkpoint);
   const last = `${SETTLE_KEY}${checkpoint.position.attempt}`;
-  const plan = checkpoint.continuations?.[last] !== undefined ? undefined : await planSettlement(ports, handlers, job, site, captured, ledger, store.scrub);
-  const key = plan?.again === true ? againKey(checkpoint) : last;
+  // A dispute's settlement that ended at a limit took the round's own key: the Fix from that limit takes another.
+  const taken = checkpoint.continuations?.[last] !== undefined;
+  const plan = taken && !LIMIT_STOPS.includes(code) ? undefined : await planSettlement(ports, handlers, job, site, captured, ledger, store.scrub);
+  const key = taken || plan?.again === true ? againKey(checkpoint) : last;
   if (plan === undefined || key === undefined) {
     return undefined;
   }
-  await store.stageContinuation(key, await settlementRecord(jobs, job, { code: job.error.code, message: job.error.message }, plan, ledger, store.scrub));
+  await store.stageContinuation(key, await settlementRecord(jobs, job, { code, message: job.error.message }, plan, ledger, store.scrub));
   await carryNative(ports, handlers, job, key);
   await resumeSettledRound(ports, handlers, job, key);
   return reply((await ports.store.job(job.workspace, job.ticket)).state, await jobs.readLedger(job.workspace, job.ticket));

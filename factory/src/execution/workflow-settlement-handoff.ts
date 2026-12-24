@@ -319,21 +319,21 @@ export async function resumeSettledRound(ports: WorkflowPorts, handlers: Settlem
 }
 const roundKey = (job: Job, key: string): string => `${judgedKey(job, key)}/round`;
 
-// The pickup of the native settlements, before the generic continuations: at a stop they answer
-// the settle events a cut left out (an open continuation's are its journal's own effects), then each
+// The pickup of the native settlements, before the generic continuations: at every needs_human stop
+// (one entry can be settled at each) the settle events a cut left out (an open continuation's are its journal's own effects), then each
 // open handoff carried on (a failure logged, left open for the next pickup), then the round a finished
 // one, a decision's too, went back to before the cut (resumeSettledRound). In the runner; takes the
 // operation lock. The checkpoint as it is then.
 export async function resumeSettlements(ports: WorkflowPorts, handlers: SettlementHandlers, given: Job, checkpoint: WorkflowCheckpointV1): Promise<WorkflowCheckpointV1> {
   const open = Object.entries(checkpoint.continuations ?? {}).filter(([key, record]) => key.startsWith(SETTLE_KEY) && record.action === 'settle_findings' && record.continued_at === null).map(([key]) => key);
   const back = given.state === 'awaiting_review' && checkpoint.continuations?.[given.workflow_decision ?? '']?.action === 'settle_findings' && !judged.has(roundKey(given, given.workflow_decision!)) ? given.workflow_decision : undefined;
-  if (open.length === 0 && back === undefined && (!atDispute(given) || given.workflow_superseded !== undefined || checkpoint.superseded !== undefined)) {
+  if (open.length === 0 && back === undefined && (given.state !== 'needs_human' || given.workflow_superseded !== undefined || checkpoint.superseded !== undefined)) {
     return checkpoint;
   }
   return ports.locks.locked(async () => {
     const job = await ports.store.job(given.workspace, given.ticket);
     const current = (await validateRecovery(ports, job)).checkpoint;
-    if (current !== undefined && atDispute(job) && Object.values(current.continuations ?? {}).every((record) => record.continued_at !== null)) {
+    if (current !== undefined && job.state === 'needs_human' && Object.values(current.continuations ?? {}).every((record) => record.continued_at !== null)) {
       await ports.store.jobs.readLedger(job.workspace, job.ticket).then((ledger) => repairSettles(ports, job, current, current.position.attempt, ledger)).catch((error: unknown) => console.error(error));
     }
     for (const key of open) {

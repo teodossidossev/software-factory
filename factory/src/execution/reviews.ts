@@ -276,8 +276,8 @@ export class ReviewsPart {
     }
   }
 
-  // The user's retry of a failed review (sf review, the dashboard's Retry review): the job goes back to awaiting_review
-  // without a new iteration, the failed review.json goes, and the review of the last iteration runs again.
+  // The user's retry of a failed review (sf review, the dashboard's Retry review): the job goes back to awaiting_review without a
+  // new iteration, the failed review.json goes (on a frozen workflow gate.json too), and the review of the last iteration runs again.
   retryReview(workspaceName: string, ticket: string): Promise<{ state: JobState; iteration: number }> {
     return this.#peers.control.request(workspaceName, ticket, { kind: 'review' }) as Promise<{ state: JobState; iteration: number }>;
   }
@@ -301,6 +301,8 @@ export class ReviewsPart {
         throw new FactoryError('worktree_missing', `The worktree of ${workspaceName}/${ticket} is missing; sf reset the ticket and start again.`);
       }
       await this.#store.jobs.removeReview(workspaceName, ticket, job.iteration);
+      // A continuation's adapter (workflow-command.ts's again): the round is a new attempt, which no stored verdict binds to, so the gate judges again too.
+      await (journalOf(job) === undefined ? undefined : this.#store.jobs.removeGate(workspaceName, ticket, job.iteration));
       // from: needs_human (checkRetryReview)
       const next = await this.#store.transition(job, 'awaiting_review', 'review_retry');
       await this.startReview(next);
@@ -408,7 +410,7 @@ export class ReviewsPart {
   // itself: a Fix section with the fixes the user decided, or else the review that was stopped runs again; after review_churn the settlement is only
   // recorded (sf say goes on). fix of a risk the arbiter accepted, at needs_human or ready_for_human_review, reopens it: user_fix, and its Fix runs at
   // once. A batch (the dashboard's stop card) settles the stop's offered findings at once (src/stop-findings.ts settleBatch). A run on its frozen
-  // workflow settles an escalated or a review_disputed stop in workflow-dispute-settlement.ts instead.
+  // workflow settles in workflow-dispute-settlement.ts instead, but for a reopened arbiter's risk.
   settle(workspaceName: string, ticket: string, id: string, decision: Decision, note?: string): Promise<{ state: JobState; id: string; status: string; waiting: string[] }>;
   settle(workspaceName: string, ticket: string, batch: StopBatch): Promise<{ state: JobState }>;
   settle(workspaceName: string, ticket: string, first: string | StopBatch, decision: Decision = 'accept', note = ''): Promise<unknown> {

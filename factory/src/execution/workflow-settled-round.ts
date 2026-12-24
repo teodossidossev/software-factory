@@ -12,6 +12,10 @@ import { attemptReceipts } from '../workflow-hook-checkpoint.js';
 import type { PreparedRound } from './review-round.js';
 import type { RoundFix } from './workflow-dispute-settlement.js';
 
+// The limits of the gate and of the Fix rounds. The stop card's batch there is always the user's Fix,
+// which reuses no review. Held here because SETTLEMENT_STOPS reads it as workflow-dispute-settlement.ts loads.
+export const LIMIT_STOPS: readonly string[] = ['gate_rounds', 'gate_budget', 'iteration_limit'];
+
 // A saved round as the settled ledger finds it: the factory's own items of a finding accepted since
 // left out of what each reviewer brings, as a round prepared after the settlement would.
 function settledRound(round: PreparedRound, ledger: LedgerEntry[]): PreparedRound {

@@ -4,8 +4,8 @@
 // its state (with its pipeline and how far it is behind its base) and merges it through the host's API; finds the open and the merged ones of a branch (GET only); lists
 // the open ones and reads one's review threads (src/forge-comments.ts); nothing is pushed or forced here. The tokens
 // come from the environment file (SF_GITHUB_TOKEN, SF_GITLAB_TOKEN); each goes only in the
-// Authorization header of a request to its own host's API, redirects are refused, and no message
-// carries it.
+// Authorization header of a request to its own host's API, redirects are never followed (where one is
+// the answer, HostClient.redirect names its address: src/github-runs.ts), and no message carries it.
 import { FactoryError } from './errors.js';
 import { allPages, githubReads, gitlabReads, type OpenRequest, type ReviewThread } from './forge-comments.js';
 import { checkSummary, countOf, gitlabPipeline, type PipelineSummary } from './mr-overview.js';
@@ -35,6 +35,9 @@ export interface ForgeSettings {
 
 const LOOPBACK = new Set(['127.0.0.1', 'localhost', '[::1]']);
 
+// Whether a URL is https, or http on a loopback host (the tests' fake hosts).
+export const isSecure = ({ protocol, hostname }: URL): boolean => protocol === 'https:' || (protocol === 'http:' && LOOPBACK.has(hostname));
+
 // A configured URL as a message may show it: its credentials, query and fragment (which may hold a
 // token) replaced by [redacted]; a value that is not a URL is not shown at all.
 export function shownUrl(raw: string): string {
@@ -61,7 +64,7 @@ function apiBase(name: string, raw: string): URL {
 // never travels in cleartext.
 function gitlabBase(raw: string): string {
   const url = apiBase('SF_GITLAB_URL', raw);
-  if (url.protocol !== 'https:' && !LOOPBACK.has(url.hostname)) {
+  if (!isSecure(url)) {
     throw new FactoryError('invalid_config', `SF_GITLAB_URL must use https; http is allowed on loopback only (127.0.0.1, localhost or [::1]), got ${shownUrl(raw)}.`);
   }
   return url.href.replace(/\/$/, '');
@@ -121,8 +124,8 @@ export interface MergeRequestStatus extends MergeRequest {
   author_id?: string;
 }
 
-// A read's options: one signal that ends every request of the read (src/mr-findings.ts gives one
-// of 60 seconds), the bodies' reads included.
+// A read's options (and a deletion's): one signal that ends every request of the read (src/mr-findings.ts
+// gives one of 60 seconds), the bodies' reads included.
 export interface ReadOptions {
   signal?: AbortSignal;
 }
@@ -161,7 +164,8 @@ export interface Forge {
   merge(number: number, into: string, head?: string): Promise<{ merge_commit: string | null; merged_at?: string }>;
   // Deletes the branch on the host, after its merge request was merged: 'deleted', or 'gone' when
   // the host has no such branch (already deleted). Any other answer throws, as merge does.
-  deleteBranch(branch: string): Promise<'deleted' | 'gone'>;
+  // The test step deletes its temporary branches with it too (src/execution/github-tests.ts).
+  deleteBranch(branch: string, options?: ReadOptions): Promise<'deleted' | 'gone'>;
   // Read only (src/forge-comments.ts): the open merge requests of the project, newest update
   // first, at most 50; the review threads of one, oldest first; with snapshot, its published root
   // comments instead (SnapshotRoot), every page read, or a failure.
@@ -328,9 +332,33 @@ export class HostClient {
     return this.clean(parts.join('; '));
   }
 
-  // signal: the read's own (ReadOptions), beside the request's REQUEST_TIMEOUT_MS; either ends the
-  // request and the read of its body.
+  // The host's answer to a request, whatever its status but a refused token (401) and a redirect, which throw.
   async request(method: 'GET' | 'POST' | 'PUT' | 'DELETE', path: string, body?: unknown, signal?: AbortSignal): Promise<Reply> {
+    const { reply, location } = await this.#send(method, path, body, signal);
+    if (location !== undefined) {
+      throw new FactoryError('mr_host_error', `${this.name} answered ${method} with a redirect (${reply.status}); it is not followed.`);
+    }
+    return reply;
+  }
+
+  // The address that a GET answered with a redirect points to, for a download that needs no token:
+  // https, or http on loopback (the tests' fake host). No message carries it: it may hold a signature.
+  async redirect(path: string, signal?: AbortSignal): Promise<string> {
+    const { reply, location } = await this.#send('GET', path, undefined, signal);
+    if (location === undefined) {
+      this.expect(reply, 'name the address of a download');
+    }
+    const url = URL.parse(location ?? '');
+    if (url === null || !isSecure(url)) {
+      throw new FactoryError('mr_host_error', `${this.name} named no usable address of a download.`);
+    }
+    return url.href;
+  }
+
+  // One request and the read of its body; location: the Location of a redirect ('' without one),
+  // undefined for any other answer. signal: the read's own (ReadOptions), beside the request's
+  // REQUEST_TIMEOUT_MS; either ends the request and the read of its body.
+  async #send(method: 'GET' | 'POST' | 'PUT' | 'DELETE', path: string, body: unknown, signal: AbortSignal | undefined): Promise<{ reply: Reply; location: string | undefined }> {
     const timeout = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
     const ended = signal === undefined ? timeout : AbortSignal.any([signal, timeout]);
     const unreachable = (error: unknown): FactoryError => {
@@ -369,14 +397,12 @@ export class HostClient {
       data = text === '' ? null : JSON.parse(text);
     } catch { // not JSON: the text itself is the message
     }
-    if (response.status >= 300 && response.status < 400) {
-      throw new FactoryError('mr_host_error', `${this.name} answered ${method} with a redirect (${response.status}); it is not followed.`);
-    }
     if (response.status === 401) {
       const said = this.hostMessage(data);
       throw new FactoryError('mr_auth_failed', `${this.name} refused the token in ${this.#tokenName} (401${said !== '' ? `: ${said}` : ''}). Check the token and its permissions.`);
     }
-    return { status: response.status, data };
+    const redirected = response.status >= 300 && response.status < 400;
+    return { reply: { status: response.status, data }, location: redirected ? response.headers.get('location') ?? '' : undefined };
   }
 
   // A reply that must be one of the expected statuses; anything else is mr_host_error.
@@ -554,10 +580,10 @@ function githubForge(client: HostClient, path: string): Forge {
       }
       return { merge_commit: commitOf(data.sha) ?? null };
     },
-    async deleteBranch(branch) {
+    async deleteBranch(branch, options) {
       // The ref path keeps the branch's slashes; each part is encoded.
       const ref = branch.split('/').map(encodeURIComponent).join('/');
-      const reply = await client.request('DELETE', `${base}/git/refs/heads/${ref}`);
+      const reply = await client.request('DELETE', `${base}/git/refs/heads/${ref}`, undefined, options?.signal);
       if (reply.status === 422 && /reference does not exist/i.test(client.hostMessage(reply.data))) {
         return 'gone';
       }
@@ -680,9 +706,9 @@ function gitlabForge(client: HostClient, path: string): Forge {
       const mergedAt = mergeTime(data.merged_at);
       return { merge_commit: commitOf(data.merge_commit_sha) ?? commitOf(data.squash_commit_sha) ?? null, ...(mergedAt !== undefined ? { merged_at: mergedAt } : {}) };
     },
-    async deleteBranch(branch) {
+    async deleteBranch(branch, options) {
       // The whole name is one path segment: its slashes are encoded too.
-      const reply = await client.request('DELETE', `${project}/repository/branches/${encodeURIComponent(branch)}`);
+      const reply = await client.request('DELETE', `${project}/repository/branches/${encodeURIComponent(branch)}`, undefined, options?.signal);
       // A missing project answers 404 too, with other words.
       if (reply.status === 404 && /branch not found/i.test(client.hostMessage(reply.data))) {
         return 'gone';

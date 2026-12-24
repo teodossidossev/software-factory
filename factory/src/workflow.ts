@@ -43,7 +43,7 @@ import { FactoryError } from './errors.js';
 import { configDir, loadRegistry, WORKSPACE_NAME_PATTERN } from './registry.js';
 import type { TaskOverride, TaskWorkflow } from './task-workflow.js';
 import { checkDecisionBindings } from './workflow-decision-policy.js';
-import { checkWorkflow, hookProblems, modelProblems, ownStep, ownStepProblems, type Path, type Problem, skillProblems } from './workflow-graph.js';
+import { checkWorkflow, hookProblems, modelProblems, ownStep, ownStepProblems, type Path, type Problem, runOnProblem, runOnProblems, skillProblems } from './workflow-graph.js';
 import {
   APPROVAL_POLICY_FIELDS, APPROVAL_STAGE, approvalMode, effectiveWorkflowSchema, goesToFix, type Group, isGroup, legacyEffectiveWorkflowSchema, type Node, overlaySchema, PATCH_FIELDS, PLAN_REVISION_POLICY_FIELDS,
   PLAN_REVISION_STAGE, planningSource, PREVIEW_TARGET_ONLY, previewTargets, REQUEST_POLICY_FIELDS, REQUEST_STAGE, type Step, TASK_CHECK_STAGE, type Template, TEMPLATE_ONLY_FIELDS,
@@ -243,7 +243,7 @@ function checkEffective(root: Json, provenance: WeakMap<object, Provenance>, pat
     }
     return diagnostic(from(paths.flatMap((path) => bindingsOn(root, path)), latest) ?? { source: latest, path: latest.doc === undefined ? ['overrides'] : [] }, problem.message);
   }));
-  return checkTemplate(root, cite, registered, false, (workflow) => [...modelProblems(workflow), ...skillProblems(workflow)]);
+  return checkTemplate(root, cite, registered, false, (workflow) => [...modelProblems(workflow), ...skillProblems(workflow), ...runOnProblems(workflow)]);
 }
 
 // A value checked as an effective workflow: the effective schema (the template's, the plan check's
@@ -253,7 +253,7 @@ function checkEffective(root: Json, provenance: WeakMap<object, Provenance>, pat
 // handover or push), a workspace's own step (ownStepProblems) and the decision bindings against the registry (src/workflow-decision-policy.ts);
 // cite turns the problems into the error thrown. The one validator of checkEffective and validateEffectiveWorkflow.
 // legacy: a pinless snapshot's workflow, its skills under the rules it was written with (legacyEffectiveWorkflowSchema).
-// launches: the models and the skills no launch can apply (modelProblems, skillProblems), of a loaded layer only: a snapshot's launch uses its setting.
+// launches: the models, the skills and the run_on no launch can apply (modelProblems, skillProblems, runOnProblems), of a loaded layer only: a snapshot's launch uses its setting.
 function checkTemplate(value: unknown, cite: (problems: Problem[]) => WorkflowError, registered?: ReadonlySet<string>, legacy = false, launches: (workflow: Template) => Problem[] = () => []): Template {
   const parsed = (legacy ? legacyEffectiveWorkflowSchema : effectiveWorkflowSchema).safeParse(value);
   if (!parsed.success) {
@@ -484,14 +484,23 @@ const templateOnly = (who: string) => (problem: Problem): Problem => {
   return TEMPLATE_ONLY_FIELDS.includes(field) ? { path: problem.path, message: `Template-only: ${who} cannot set ${field}.` } : problem;
 };
 
+// The schema's problem with an action's run_on (no text, or an empty one) in the setting's own words
+// (runOnProblem); any other problem as it is. root: the value checked.
+function runOnWorded(problem: Problem, root: unknown): Problem {
+  const [bindings, actions, name, settings, field] = problem.path;
+  return problem.path.length === 5 && bindings === 'bindings' && actions === 'actions' && settings === 'settings' && field === 'run_on'
+    ? runOnProblem(name!, valueAt(root, ['bindings', 'actions', name!, 'handler']), valueAt(root, problem.path)) ?? problem : problem;
+}
+
 // A source's value checked by a schema; the parsed value or the diagnostics in that file, in the
-// file's order, each problem worded by word first (an overlay's: templateOnly). refused: fields the
-// file may not set, whatever their value, each reported once in its own words.
+// file's order, each problem worded by word first (an overlay's: templateOnly), an action's run_on in
+// its own words. refused: fields the file may not set, whatever their value, each reported once in its
+// own words.
 function checkInput<T>(source: Source, schema: z.ZodType<T>, word: (problem: Problem) => Problem = (problem) => problem, refused: readonly Problem[] = []): T {
   const parsed = schema.safeParse(source.value);
   if (!parsed.success || refused.length > 0) {
     const inRefused = ({ path }: Problem): boolean => refused.some((field) => field.path.every((key, index) => path[index] === key));
-    const problems = [...refused, ...issueProblems(parsed.error?.issues ?? [], source.value, []).filter((problem) => !inRefused(problem)).map(word)];
+    const problems = [...refused, ...issueProblems(parsed.error?.issues ?? [], source.value, []).filter((problem) => !inRefused(problem)).map((problem) => runOnWorded(word(problem), source.value))];
     const diagnostics = problems.map((problem) => diagnostic({ source, path: problem.path }, problem.message));
     throw new WorkflowError(diagnostics.sort((a, b) => (a.line ?? 0) - (b.line ?? 0) || (a.column ?? 0) - (b.column ?? 0)));
   }
@@ -504,16 +513,21 @@ type Overlay = z.output<typeof overlaySchema>;
 const checkOverlay = (source: Source): Overlay => checkInput(source, overlaySchema, templateOnly('a workspace overlay'));
 
 // The shared settings file checked: an overlay's shape without the fields each workspace turns on
-// itself (the budget fuse's switch and a step's preview), extending a template.
+// itself (the budget fuse's switch, a step's preview and an action's run_on), extending a template.
+// The message on run_on names no action: the page shows it, and never repeats a key of this file.
 function checkShared(source: Source): Overlay {
-  const steps = valueAt(source.value, ['steps']);
+  const keysOf = (path: Path): string[] => {
+    const value = valueAt(source.value, path);
+    return isMapping(value) ? Object.keys(value) : [];
+  };
   const own: Path[] = [
-    ...(isMapping(steps) ? Object.keys(steps).map((id) => ['steps', id, 'preview']) : []), ['limits', 'calibrated_budget'],
+    ...keysOf(['steps']).map((id) => ['steps', id, 'preview']), ['limits', 'calibrated_budget'],
+    ...keysOf(['bindings', 'actions']).map((name) => ['bindings', 'actions', name, 'settings', 'run_on']),
   ].filter((path) => {
     const parent = valueAt(source.value, path.slice(0, -1));
     return isMapping(parent) && Object.hasOwn(parent, path.at(-1)!);
   });
-  const value = checkInput(source, overlaySchema, templateOnly('the shared settings file'), own.map((path) => ({ path, message: `Set per workspace: the shared settings file cannot set ${path.join('.')}.` })));
+  const value = checkInput(source, overlaySchema, templateOnly('the shared settings file'), own.map((path) => ({ path, message: `Set per workspace: the shared settings file cannot set ${path.at(-1) === 'run_on' ? 'run_on' : path.join('.')}.` })));
   if (value.extends === SHARED_BASE) {
     throw new WorkflowError([diagnostic({ source, path: ['extends'] }, 'The shared settings file must extend a template.')]);
   }

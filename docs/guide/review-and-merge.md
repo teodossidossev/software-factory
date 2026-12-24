@@ -4,8 +4,9 @@ This page covers the ways to take a finished job: the hand-over to your own chec
 opening the merge request from the factory, editing the MR text, and what happens after.
 
 When the reviews are clean, MR preparation has left the job's branch with **one commit**, rebased
-onto the base, with the MR text as its message. Nothing is pushed yet. You get a notification, and
-the job is either **handed over** to your checkout (`handed_over`, the default) or waits in
+onto the base, with the MR text as its message. That branch is not pushed yet; a change that was
+[tested on GitHub's machines](tests-on-github.md) was already on a temporary branch of origin. You get
+a notification, and the job is either **handed over** to your checkout (`handed_over`, the default) or waits in
 **`ready_for_human_review`** (hand-over off, or refused).
 
 ## The last review's comments

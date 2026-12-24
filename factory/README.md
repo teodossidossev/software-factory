@@ -835,7 +835,7 @@ relative one is one warning at start, and the dashboard then shows none.
 | `SF_NOTIFY_ITERATIONS` | off | `on` also notifies `awaiting_review` (each published iteration). |
 | `SF_NTFY_URL` | unset | Full ntfy topic URL, e.g. `https://ntfy.sh/<topic>`; unset disables ntfy. |
 | `SF_NTFY_TOKEN` | unset | Sent as `Authorization: Bearer <token>` to a server that needs it. |
-| `SF_GITHUB_TOKEN` | unset | The GitHub token of the merge request actions (SF-048): a fine-grained token on the repository with Pull requests read and write, Contents read and write (write for `sf mr merge` and the deletion of the merged branch), Checks read for `sf mr status`. Sent only as `Authorization: Bearer <token>` to `https://api.github.com`. Unset turns the actions off for workspaces on `github.com`, saying so. |
+| `SF_GITHUB_TOKEN` | unset | The GitHub token of the merge request actions (SF-048): a fine-grained token on the repository with Pull requests read and write, Contents read and write (write for `sf mr merge` and the deletion of the merged branch), Checks read for `sf mr status`; with `run_on: github` in the workspace's workflow file, Actions read too for a private repository. Sent only as `Authorization: Bearer <token>` to `https://api.github.com`. Unset turns the actions off for workspaces on `github.com`, saying so. |
 | `SF_GITLAB_TOKEN` | unset | The GitLab token (scope `api`) of the merge request actions, sent only as `Authorization: Bearer <token>` to the GitLab API of `gitlab.com` or of the host of `SF_GITLAB_URL`, never to another host. A read-only token (`read_api`) is enough for `sf mr status` (Refresh MR status, which also finds a merge request you opened yourself), `sf mr list` and `sf mr comments`; Create merge request and Merge need `api`. Unset turns the actions off for GitLab workspaces. |
 | `SF_GITLAB_URL` | unset (`https://gitlab.com/api/v4` for `gitlab.com`) | Required for a self-hosted GitLab: its API base, such as `https://git.example.com/api/v4` (`http` only on loopback, so the token never travels in cleartext: any other `http` URL is refused at start). Without it, a host other than `github.com` and `gitlab.com` is refused (`mr_host_unsupported`, naming the URL to set). Set, the GitLab token goes to this URL only, and only for workspaces whose origin is on its host name; other hosts, `gitlab.com` included, are refused (`mr_host_unsupported`). |
 | `SF_GITHUB_API` | `https://api.github.com` | Tests only: the fake GitHub on loopback (`127.0.0.1`, `localhost` or `[::1]`); any other host is refused at start. |
@@ -4066,6 +4066,35 @@ sandbox (ADR-0005): inside it, `git rebase` could not unlink the sandbox's place
      `tests_unavailable` stop adds that it ran in a new worktree, so the command must install or
      link what it needs there. The e2e step, the commit, the rebase and the conflict turn are as
      without the key.
+   - **On GitHub's machines (`run_on: github`)** (`src/execution/github-tests.ts`; for the user
+     [tests-on-github.md](../docs/guide/tests-on-github.md)). `run_on: github` in the settings of the
+     action with the handler `tests`, in the workspace's own workflow file, sends the run to GitHub: the
+     job's frozen workflow decides, and a run on the classic engine, a Move's test, the merge check and
+     the e2e command stay here. It comes after the look for an earlier pass and before the path denials
+     and the test lane, which it does not take; the wait for a job about to land stays. The try asks for
+     a usable GitHub, a known tree, a job without `builds_on` and a step without `before` and `during`
+     hooks. Then it takes the commit: the merge's `HEAD`, or the iteration's tree on `base_commit`, with
+     the merge check's identity and a fixed date, so the same change on the same target is the same
+     commit. Below it there must be no commit that origin lacks, its `.github` must be that of the commit
+     it stands on, and it must have `.github/workflows/whole-test.yml`. The guard reads the commits made
+     here and the branch's name, in a guarded workspace LFS files too. Nothing leaves the machine before
+     that. The push (`pushBranch`, under the workspace's Git lock) goes to
+     `sf-tests/<ticket>-<first 12 digits of the commit>`. Every 15 s the step then asks for the runs of
+     `whole-test.yml` that a push of this commit started, those from before the push left out; the newest
+     counts. A run passes when it and every job of it ended with `success`. It fails when a job failed at
+     a step of the workflow's own (not `Set up ...`, `Post ...` or `Complete job`). Anything else is no
+     result: no run within 3 min, no usable answer for 5 min, no machine within 20 min, not over within
+     `SF_TEST_TIMEOUT_MS` from the moment the run was seen (GitHub's queue counts), a cancelled job. The
+     tests then run on this machine, with the lane and the full time limit, and nothing stops because of
+     GitHub. A failure's output is the end of the failed step's log, one block for jobs with the same
+     text, and its Tests Fix says that it ran on GitHub's machines, which jobs failed, and the run's
+     address. The branch is deleted however the try ends, an abort and a stopping runner included, before
+     the record is written: on GitHub within 8 s, then its tracking reference within 3 s, a failure only
+     logged. A runner that was killed leaves it: the next one finds the branch of the same commit, pushes
+     nothing and takes that run over; the ticket's other temporary branches are deleted before a push.
+     After a pass, a job that lands next looks once more for a job about to land and for a moved target,
+     as a run in the lane does before its command; when there is one, it begins again, and the pass
+     stands only for the same tree.
    - **Never outside a sandbox.** The command is Implementer-written code, so it runs as `sh -c
      <test_command>` in the worktree inside a bubblewrap sandbox the factory builds: `bwrap
      --die-with-parent --unshare-pid --unshare-net --ro-bind / / --dev /dev --proc /proc`, a fresh
@@ -4131,12 +4160,20 @@ sandbox (ADR-0005): inside it, `git rebase` could not unlink the sandbox's place
      job's `base_commit` is still the meta's, the merge's `HEAD^{tree}` on the merge; absent when
      it was not known), `reused` for a pass taken over from
      an earlier run (below: `iteration`, `started_at` and `duration_ms` of the run that ran),
+     `github` for a run on GitHub's machines (`url`, `commit` and, for a failure, `failed`, the jobs
+     that failed, as `Part 3 and Part 7`; `exit_code` is then 0 or 1),
      and stdout and stderr together (`output`, `output_truncated`): all of it, or past the bounds
      its first 8 KiB and its last 64 KiB in whole lines, with a line `[<n> bytes of the output
      left out]` between them, so what the command prints first (`check-code`'s warnings and
      summary) stays in the record. The events
      `tests_started` and `tests` (with the last 40 lines of the output) are one Stream entry per
-     run ("Tests failed (exit 1) after 2 min", the output behind its toggle).
+     run ("Tests failed (exit 1) after 2 min", the output behind its toggle). With `run_on: github`
+     the run writes `tests_waiting` with the holder `GitHub` right before the push, unless it has told a
+     wait already; both events carry the record's `github`. When nothing had started on GitHub, `tests_github_skipped` (`run`,
+     `reason`) comes instead, and the run goes on here under the same id. A run on GitHub without a
+     result, a run there that a newer one of the same commit replaces, and a pass there that no longer
+     counts because the target moved, end with a `tests` event whose `outcome` is `unavailable` and whose `reason` says why. That event has no record and stops
+     nothing, and the step goes on under a new `run`. `sf watch` prints a line for each of them.
    - **A pass is reused** (SF-349-2). A run that passed counts again for the same job, the same
      tree and exactly the same command. Once the run's tree is known (at the step's start on the
      worktree, right after the merge on the merge), and before the path denials, the test lane and

@@ -177,15 +177,18 @@ refused), and the factory's test command passed in a sandbox without network on 
   back to fix it. The test run cannot change the worktree's `.git`, and a run that changes
   `.claude`, `.mcp.json` or `.codex` fails; so does one where any of them is a link, before it
   starts. The merge runs them again, in the same sandbox, on the change merged into the base as
-  it is now; a conflict or a failure refuses the merge, and nothing is merged.
+  it is now; a conflict or a failure refuses the merge, and nothing is merged. A workspace whose
+  own workflow file says `run_on: github` runs the first of the two on GitHub's machines instead:
+  with the network, without a secret, with a token that may only read the repository. A change that
+  touches `.github` stays here ([The whole test on GitHub's machines](guide/tests-on-github.md)).
 - **E2e specs reach only the listed ports.** A workspace's e2e command runs after its tests (when
   it has any) in the same sandbox, with the same limits. Its network stays its own: it reaches
   only the ports the workspace lists in `e2e_ports`, on `127.0.0.1` of this machine, through the
   factory's own forwarder and bridge, and no other service, socket or host. One e2e
   run at a time runs on the machine (a host-wide lock, which a script takes too with `flock`), so
   two of the factory's runs never use a backend at the same time.
-- **A workflow job's commands run guarded.** On a workflow claim, the test and e2e commands run in
-  the same sandbox with the workflow guard on top, built for the folder the command actually runs
+- **A workflow job's commands run guarded.** On a workflow claim, the test and e2e commands that run
+  on this machine (all but a test run on GitHub's machines) run in the same sandbox with the workflow guard on top, built for the folder the command actually runs
   in (the worktree, or the detached worktree of a run on the merge): the run keeps its private `/tmp`
   and gets a private scratch folder at its own path, the settings, the state and the provider homes are hidden wherever a writable folder
   would show them, and the worktree's workflow files, selected skills, `.git` and agent
@@ -596,7 +599,9 @@ refused), and the factory's test command passed in a sandbox without network on 
     exact remote Origin, then the token or its own cookie (the local one opens nothing there); the
     other checks above hold the same. List only logins you trust with that.
 - **What is published is checked.**
-  - The guard refuses a push or an MR text that holds a secret, in every workspace.
+  - The guard refuses a push or an MR text that holds a secret, in every workspace. The push of a
+    temporary branch for a test on GitHub's machines is checked the same way, its name included; a
+    refused one is not made, and the tests run on this machine.
   - In a workspace with `"guard": true`, it also refuses the names on your private list and the
     names of your other workspaces. It is on for the factory's own public repository. In the
     company repositories it checks secrets only, so issue keys and links stay allowed there.
@@ -640,7 +645,9 @@ refused), and the factory's test command passed in a sandbox without network on 
 - **The factory itself runs as you,** outside any sandbox: fetch, commit, push, the merge request,
   and, after a merge it made, the deletion of that job's pushed branch on the host.
   That is why every change goes through a pull or merge request, and product repositories are
-  never pushed without your go.
+  never pushed without your go. For the temporary branches `sf-tests/...` of a test on GitHub's
+  machines, the line `run_on: github` in the workspace's own settings file is that go. The factory
+  deletes them too, but what was pushed to a public repository stays readable by its commit id.
 - **The test command runs only where it is set.** The company workspaces have none yet, so their
   jobs reach the merge request without a test run.
 - **A runaway run can still reach swap and `sf serve`.** The service's `MemoryMax=` sets no swap

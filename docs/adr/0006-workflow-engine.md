@@ -340,6 +340,16 @@ On 2026-12-12, the user approved the Part 3 and Parts 4–5 splits and their rec
 > - **What the step `fix` must allow.** For both values the step `fix` must be able to take a Fix there: the findings go to it, and so does a message when the step failed. So a `when` on it that asks for more than the fact `fix_due`, or an action whose handler is not `fix`, is refused at that field. A `when` on it that could hold after the step passed is refused there too: the reviews follow a pass, not a Fix without a change to make.
 > - **No review for the quality floor.** The step counts as no review: a workflow without the reviews the floor asks for is refused as before.
 
+> Amendment 2026-12-24: The whole test on GitHub's machines (SF-541).
+>
+> - **What the line does.** `run_on: github` in the settings of the action with the handler `tests` sends the test run of MR preparation to GitHub: the factory pushes the change to a temporary branch `sf-tests/<ticket>-<12 digits of the commit>`, waits for the run of `.github/workflows/whole-test.yml`, takes its result and deletes the branch. `here`, or no line, keeps the run on this machine, in the command sandbox. A job's snapshot freezes the line with the workflow.
+> - **What it approves.** The line is the standing approval for the temporary branches of this workspace and for nothing else. The job's own push keeps its approval. The change is published before that approval, so the guard reads it first.
+> - **Who gives it.** Whoever may edit the workspace's settings gives it, as for the budget fuse and the preview. The shared file therefore cannot hold it.
+> - **Which run counts.** The newest run of that workflow file that this try's push of the commit started, or, for a branch that a killed runner left, the newest run of its commit. A pass needs `success` from the run and from every job. A failure needs a job that failed at a step of the workflow's own. Everything else is no result.
+> - **A change of `.github`.** It is tested on this machine, because it could change what the run on GitHub does and may do.
+> - **GitHub never stops a job.** Without a result, the tests run on this machine as they do without the line, and an event says why.
+> - **What stays on this machine.** The merge check, the e2e command, a Move's test, a run on the classic engine, and a test step with hooks.
+
 ## Consequences
 
 - Part 2's tickets (workflow files, overrides and snapshot, the evaluator, parallel groups and

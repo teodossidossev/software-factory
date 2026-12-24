@@ -362,6 +362,8 @@ interface Launch {
   // The step the cursor stands on: its timeout_ms and its action's settings.
   own?: number | null;
   settings?: Record<string, string>;
+  // Its run_on in the frozen snapshot, whatever the file's check says of it.
+  runOn?: string | undefined;
   classic?: 'claim' | 'move';
   pinned?: 'job and checkpoint' | 'checkpoint alone';
   // The snapshot's bytes replaced before the launch.
@@ -370,7 +372,8 @@ interface Launch {
   command?: string;
   ports?: number[];
 }
-interface Launched { record: TestsRecord; limit: number | undefined; lane: boolean; registryReads: number; stop: string | undefined; fixed: boolean; logged: string[] }
+// skipped: why the run did not go to GitHub, for each tests_github_skipped event.
+interface Launched { record: TestsRecord; limit: number | undefined; skipped: unknown[]; lane: boolean; registryReads: number; stop: string | undefined; fixed: boolean; logged: string[] }
 
 // One launch of a command, by the real step on Core's job store: a job of a workflow with
 // two steps of the handler, the first with a limit no case expects, the cursor on the second.
@@ -415,6 +418,11 @@ async function launch(given: Launch): Promise<Launched> {
       flow: { id: 'root', kind: 'sequential', children: [{ ...step, id: 'one', action: 'first', timeout_ms: 25_000 }, { ...step, id: 'two', action: 'second', ...(given.own !== undefined ? { timeout_ms: given.own } : {}) }] },
     };
     const payload: WorkflowSnapshotV1 = { schema_version: 1, template_id: 'mini', workflow: buildWorkflow('mini', JSON.stringify(template)).workflow, required_check_ids: [], floor_gaps: [], command_fingerprints: { [kind]: null } };
+    if (given.runOn !== undefined) {
+      // Into the snapshot only: a file with an unusable value is refused when it is read.
+      const second = payload.workflow.bindings.actions!.second!;
+      second.settings = { ...second.settings, run_on: given.runOn };
+    }
     await writeWorkflowSnapshot(dir, Buffer.from(`${JSON.stringify({ digest: workflowSnapshotDigest(payload), payload }, null, 2)}\n`));
     if (given.classic !== 'claim') {
       const taken = await tryLock(lockPath(dir));
@@ -475,7 +483,7 @@ async function launch(given: Launch): Promise<Launched> {
     const events = (await readFile(core.jobs.eventsPath('app', T), 'utf8')).trim().split('\n').map((line) => JSON.parse(line) as Record<string, unknown>);
     return {
       record: (await core.jobs.readTests('app', T, 1, kind))!, limit: events.find((event) => event.type === 'e2e_started')?.timeout_ms as number | undefined,
-      lane: await exists(join(stateDir, TEST_LANE_FILE)), registryReads, stop: code, fixed: fixed === true, logged: logged.filter((line) => line.includes('settings in the workflow')),
+      skipped: events.filter((event) => event.type === 'tests_github_skipped').map((event) => event.reason), lane: await exists(join(stateDir, TEST_LANE_FILE)), registryReads, stop: code, fixed: fixed === true, logged: logged.filter((line) => line.includes('settings in the workflow')),
     };
   } finally {
     console.error = log;
@@ -506,9 +514,17 @@ test('a classic claim, a Move\'s classic test and a run pinned to classic, in th
   const literals = { own: LONG, lane: false, settings: { lane: 'on', merged: 'true' } };
   for (const kind of ['tests', 'e2e'] as const) {
     for (const each of [{ classic: 'claim' }, ...(kind === 'tests' ? [{ classic: 'move' } as const] : []), { pinned: 'job and checkpoint' }, { pinned: 'checkpoint alone' }] as const) {
-      const ran = await stopsShort(`${kind} ${JSON.stringify(each)}`, { kind, setting: SHORT, ...literals, ...each });
-      assert.deepEqual([ran.lane, ran.registryReads], [false, kind === 'tests' ? 1 : 0], JSON.stringify(each));
+      const ran = await stopsShort(`${kind} ${JSON.stringify(each)}`, { kind, setting: SHORT, ...literals, ...(kind === 'tests' ? { runOn: 'github' } : {}), ...each });
+      assert.deepEqual([ran.lane, ran.registryReads, ran.skipped], [false, kind === 'tests' ? 1 : 0, []], JSON.stringify(each));
     }
+  }
+});
+
+test('run_on: github goes to GitHub, and without an origin the tests run here and an event says why; here, no line and an unusable value, which is logged, never ask', TIMEOUT, async () => {
+  const github = await stopsShort('github', { kind: 'tests', setting: LONG, own: SHORT, runOn: 'github' });
+  assert.deepEqual(github.skipped, ['the origin URL of the checkout names no GitHub or GitLab repository']);
+  for (const [runOn, logged] of [['here', []], [undefined, []], ['GitHub', [unusable('tests', 'settings.run_on')]]] as const) {
+    assert.deepEqual((await stopsShort(String(runOn), { kind: 'tests', setting: LONG, own: SHORT, runOn }, [...logged])).skipped, [], String(runOn));
   }
 });
 

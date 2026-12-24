@@ -10,6 +10,8 @@
 // settings.merged. Any other string is a binding's name: SF_TEST_LANE, the factory setting, and
 // test_merged, which the test step reads from the registry when it chooses the tree. The quality
 // floor's Retry comes before both: its preparation runs the tests on the job's worktree.
+// GitHub's machines, of a test run: settings.run_on, github or here (without it, here). No setting of
+// the factory stands behind it, so any other value is only logged and means here.
 // The e2e ports are never taken from here: they are the registry's e2e_ports, and the guard compares
 // them with what the step declares. A settings.ports that names anything else is only logged.
 //
@@ -23,11 +25,13 @@ import { FLOOR_UNMET } from './workflow-command-adapters.js';
 import type { CommandHandler, GuardedCommand } from './workflow-command-launch.js';
 import { frozenRun, type StepModelPorts, stepOf } from './workflow-step-model.js';
 
-// A test run's settings; merged: undefined leaves it to the registry's test_merged.
+// A test run's settings; merged: undefined leaves it to the registry's test_merged; github: the run
+// goes to GitHub's machines first (src/execution/github-tests.ts).
 export interface TestLaunchSettings {
   timeoutMs: number;
   lane: boolean;
   merged: boolean | undefined;
+  github: boolean;
 }
 
 // An e2e run's settings; boundedProbes: the limit is the step's own, so the port probes after a
@@ -93,8 +97,9 @@ function ownTimeout(command: FrozenCommand | undefined, name: string, max: numbe
   return undefined;
 }
 
-// A two-valued setting: its literal, or undefined for its binding (name), an absent or an unknown one.
-function literalOf(command: FrozenCommand | undefined, field: string, name: string, yes: string, no: string): boolean | undefined {
+// A two-valued setting: its literal, or undefined for its binding (name; undefined when no setting of
+// the factory stands behind it), an absent or an unknown one.
+function literalOf(command: FrozenCommand | undefined, field: string, name: string | undefined, yes: string, no: string): boolean | undefined {
   const value = command?.settings[field];
   if (value === yes || value === no) {
     return value === yes;
@@ -125,6 +130,7 @@ export async function testLaunchSettings(ports: StepModelPorts, job: Job, guard:
     timeoutMs: own ?? config.testTimeoutMs ?? DEFAULT_TEST_TIMEOUT_MS,
     lane: lane ?? config.testLane === true,
     merged: floorRetried(command?.checkpoint) ? false : merged,
+    github: literalOf(command, 'run_on', undefined, 'github', 'here') === true,
   };
 }
 

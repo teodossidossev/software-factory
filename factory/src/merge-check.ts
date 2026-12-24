@@ -74,9 +74,10 @@ const CLEANUP_TIMEOUT_MS = 60_000;
 // so that runGit kills each one's whole process group at its timeout.
 const CLEANUP_SIGNAL = new AbortController().signal;
 
-// The merge commit's author and committer (and those of the test step's commit of the change, which
-// no ref points to): neither leaves the factory, and a checkout without a Git identity still merges.
+// The merge's author, committer and fixed date, and those of the test step's commit of the change (the same
+// merge is the same commit): only a temporary branch may take them out (execution/github-tests.ts).
 export const MERGE_IDENTITY: Record<string, string> = {
+  GIT_AUTHOR_DATE: '@0 +0000', GIT_COMMITTER_DATE: '@0 +0000',
   GIT_AUTHOR_NAME: 'Software Factory', GIT_AUTHOR_EMAIL: 'merge-check@software-factory.invalid',
   GIT_COMMITTER_NAME: 'Software Factory', GIT_COMMITTER_EMAIL: 'merge-check@software-factory.invalid',
 };

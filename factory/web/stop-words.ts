@@ -300,13 +300,28 @@ function conflictHoldWords(code: unknown, message: unknown): StopWords | undefin
 }
 // Whether a job waits at a conflict hold: its board card says its saved instructions (web/board-cards.ts's nextStep).
 const conflictHeld = (job: JobRow): boolean => job.state === 'needs_human' && conflictHoldWords(job.stop_code, job.error?.message) !== undefined;
+// The first words of the stop of a workspace's own step that failed (src/own-step-result.ts's
+// ownStepFailed), with the step's id; its code is a failed Claude review's.
+const OWN_STEP_STOP = /^The step ([a-z][a-z0-9_-]*) failed: /;
+// The words of such a stop, or undefined for any other.
+function ownStepWords(code: unknown, message: unknown): StopWords | undefined {
+  const id = code === 'review_failed' && typeof message === 'string' ? OWN_STEP_STOP.exec(message)?.[1] : undefined;
+  if (id === undefined) {
+    return undefined;
+  }
+  const name = wpHuman(id);
+  return {
+    reason: `${name} could not run`, button: () => 'Retry step',
+    sentence: (job: JobRow) => `The step ${name} could not run on iteration ${shownIteration(job)}. Retry it, or send a message to go on without it.`,
+  };
+}
 // The entry of STOPS for a stop's canonical code (the server's stop_code); message: the stop's
-// message, which tells a workflow agent's sandbox refusal from the Implementer's classic one, and a
-// conflict hold at Commit by its last words.
+// message, which tells a workflow agent's sandbox refusal from the Implementer's classic one, a
+// workspace's own step from the Claude review, and a conflict hold at Commit by its last words.
 function stopEntry(code: unknown, message?: unknown): StopWords {
-  const held = conflictHoldWords(code, message);
-  if (held !== undefined) {
-    return held;
+  const told = conflictHoldWords(code, message) ?? ownStepWords(code, message);
+  if (told !== undefined) {
+    return told;
   }
   if (typeof message === 'string' && message.startsWith(WORKFLOW_SANDBOX_STOP) && (code === 'sandbox_unavailable' || code === 'decision_requested')) {
     return code === 'sandbox_unavailable' ? WORKFLOW_SANDBOX.native : WORKFLOW_SANDBOX.request;

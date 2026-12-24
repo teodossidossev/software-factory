@@ -11,9 +11,12 @@ import { AUTO_LAND_TITLES, type AutoLandAction } from './job-events.js';
 import { scrubText } from './execution/auto-land.js';
 import type { GateRecord, IterationMeta, JobStore, ReviewRecord, SimplifyRecord } from './jobs.js';
 import { FACTORY_PROBLEMS, type LedgerEntry } from './ledger.js';
+import { type OwnStepShown, ownStepShown } from './own-step-result.js';
 import { QUICK_FIX_END, QUICK_FIX_LEAD } from './prompts.js';
 import { decide, unacceptedItems } from './review.js';
 import { judgedChange } from './review-delta.js';
+import { iterationResults } from './review-result-store.js';
+import type { ReviewResult } from './review-results.js';
 import { rolesOf } from './skill-roles.js';
 import { skillsText, stepsOf } from './skills.js';
 import { canonicalStop, type StopCode, type StopKind, STOPS, withoutDropped } from './stops.js';
@@ -97,6 +100,7 @@ type Body =
   // The last review's one line: its count of comments, or its error; never the comments' text
   // (they show in the job page's panel).
   | { t: 'last_review'; comments: number; error: string | null }
+  | ({ t: 'own_step' } & OwnStepShown)
   // A run of the workspace's test command: tests when it starts, tests_result when it ends
   // or the user accepts it, joined by the client by run (the run's start); a tests_result without
   // its tests shows on its own.
@@ -120,6 +124,8 @@ export interface StreamContext {
   gate(iteration: number): Promise<GateRecord | undefined>;
   simplify(iteration: number): Promise<SimplifyRecord | undefined>;
   ledger(): Promise<LedgerEntry[]>;
+  // The iteration's unified results (iterationResults); absent: none.
+  results?(iteration: number): Promise<ReviewResult[]>;
   // Whether the key was shown already in this context (and marks it shown): the automatic landing's
   // actions show once each. Absent: every line shows.
   seen?(key: string): boolean;
@@ -150,6 +156,7 @@ export function streamContext(jobs: JobStore, workspace: string, ticket: string)
     gate: (iteration) => once(`gate ${iteration}`, () => jobs.readGate(workspace, ticket, iteration)),
     simplify: (iteration) => once(`simplify ${iteration}`, () => jobs.readSimplify(workspace, ticket, iteration)),
     ledger: () => once('ledger', () => jobs.readLedger(workspace, ticket)),
+    results: (iteration) => once(`results ${iteration}`, async () => (await iterationResults(jobs, workspace, ticket, iteration)).results.map((entry) => entry.result)),
     seen: (key) => {
       if (shown.has(key)) {
         return true;
@@ -652,6 +659,9 @@ async function drafts(raw: string, record: Record<string, unknown>, it: number, 
     return [{
       t: 'last_review', who: 'claude', comments: typeof record.comments === 'number' ? record.comments : 0, error: typeof record.error === 'string' ? record.error : null,
     }];
+  }
+  if (record.type === 'own_step') {
+    return record.ignored === true ? noteEntry(raw, 'factory') : [{ t: 'own_step', who: 'claude', ...(await ownStepShown(record, it, async () => (await ctx.results?.(it)) ?? [])) }];
   }
   if (record.type === 'review_message') {
     // The Claude review's and the simplification pass's session alike.

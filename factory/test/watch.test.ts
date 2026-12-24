@@ -165,6 +165,23 @@ test('a Task file changed while the job was paused: in use; while an MR preparat
   assert.deepEqual(formatEvent(changed({ applied: false })), ['10:11:12 [1] The Task file changed while the job was parked. MR preparation uses the previous copy.']);
 });
 
+test('a workspace\'s own step (SF-528): its comments and how many go to a fix, its error or its time limit, each with the note of an ignored run', () => {
+  const own = (extra: Record<string, unknown>): string[] => formatEvent(JSON.stringify({ ts: TS, iteration: 2, type: 'own_step', step: 'human_review', attempt: null, summary: 'Not here.', comments: 0, to_fix: 0, ...extra }));
+  const lines: Array<[Record<string, unknown>, string]> = [
+    [{ comments: 3, to_fix: 2 }, 'own step human_review: 3 comments, 2 go to a fix'],
+    [{ comments: 3, to_fix: 1 }, 'own step human_review: 3 comments, 1 goes to a fix'],
+    [{ comments: 3 }, 'own step human_review: 3 comments'],
+    [{ comments: 1, to_fix: 1 }, 'own step human_review: 1 comment, it goes to a fix'],
+    [{}, 'own step human_review: no comments'],
+    [{ error: 'The session ended:\nno answer.' }, 'own step human_review failed: The session ended: no answer.'],
+    [{ error: 'Stopped after 30 min.', timed_out: true }, 'own step human_review timed out'],
+  ];
+  for (const [extra, line] of lines) {
+    assert.deepEqual(own(extra), [`10:11:12 [2] ${line}`]);
+    assert.deepEqual(own({ ...extra, ignored: true }), [`10:11:12 [2] ${line} (ignored: the job had moved on)`]);
+  }
+});
+
 test('the job\'s images (SF-065): one attachments line with each name, type and size; none when the set became empty', () => {
   const images = [{ name: '1.png', type: 'image/png', bytes: 12345, sha256: 'a'.repeat(64) }, { name: 'form.gif', type: 'image/gif', bytes: 99, sha256: 'b'.repeat(64) }];
   assert.deepEqual(describeEvent(JSON.stringify({ ts: TS, iteration: 0, type: 'attachments', images })), {

@@ -335,8 +335,9 @@ interface LastReviewView {
 }
 
 // The step of a unified result: src/review-results.ts RESULT_STEPS (dashboard_screenshots: the
-// dashboard capture's screenshots of a dashboard change; visual: the paired screenshots).
-type ReviewResultStep = 'claude_review' | 'codex_gate' | 'last_review' | 'design_review' | 'simplify' | 'task_check' | 'tests' | 'merge_check' | 'e2e' | 'implementer' | 'dashboard_screenshots' | 'visual';
+// dashboard capture's screenshots of a dashboard change; visual: the paired screenshots; skill: a
+// workspace's own step).
+type ReviewResultStep = 'claude_review' | 'codex_gate' | 'last_review' | 'design_review' | 'simplify' | 'task_check' | 'tests' | 'merge_check' | 'e2e' | 'implementer' | 'dashboard_screenshots' | 'visual' | 'skill';
 
 // The paired screenshots of a visual result (src/visual-result.ts VisualFacts): the target commit and
 // the change's tree compared (null: not resolved), the capture profile's digest and each case (null:
@@ -417,6 +418,8 @@ interface JobDetail {
     exclusions?: string[];
     // A visual attempt's paired screenshots; absent on every other step.
     visual?: VisualFactsRow;
+    // The workflow step's id of a workspace's own step (step skill); absent on every other step.
+    step_id?: string;
     findings: Array<{ severity: 'blocker' | 'major' | 'nit' | 'advice'; path: string | null; line: number | null; text: string; source: string }>;
     // The measurements; executor: who made a Task check's primary check (absent: Claude); codex: the
     // Task check's supplemental Codex part's, when it ran.
@@ -683,6 +686,7 @@ type StreamEntry = { k: string; ts: string | null; it: number; who: StreamWho } 
   | { t: 'changes'; files: number; paths: string[] }
   | { t: 'simplify'; suggestions: Suggestion[]; saves_lines: number }
   | { t: 'last_review'; comments: number; error: string | null }
+  | { t: 'own_step'; step: string; summary: string; comments: number; to_fix: number; error: string | null; findings: NonNullable<JobDetail['review_results']>[number]['findings'] }
   | { t: 'tests'; run: string; command: string }
   | { t: 'tests_result'; run: string; command: string; outcome: string; exit_code: number | null; timed_out: boolean; ms: number | null; reason: string | null; tail: string; tail_truncated: boolean }
   | { t: 'note'; text: string }

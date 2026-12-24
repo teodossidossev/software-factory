@@ -12,7 +12,7 @@ import { FactoryError } from './errors.js';
 
 export const STATE_VERSION_FILE = 'state-version';
 // The format this release reads and writes.
-export const STATE_VERSION = 26;
+export const STATE_VERSION = 27;
 
 // One step of the format: the state written at version from becomes the state of version from + 1.
 export interface Migration {
@@ -139,6 +139,11 @@ export const MIGRATIONS: readonly Migration[] = [
   // older factory would pass over and launch those steps with their roles' skills. An event without it
   // gave no step a list of its own, so nothing is rewritten.
   { from: 25, run: async () => undefined },
+  // 26 → 27: an iteration's folder may hold results of the kind skill (skill.result-<attempt>.json, a
+  // workspace's own step), a checkpoint a binding to one and the event log own_step events, which an
+  // older factory leaves out, refuses or passes over. A job without them ran no such step, so nothing
+  // is rewritten.
+  { from: 26, run: async () => undefined },
 ];
 
 export interface StateVersionOptions {

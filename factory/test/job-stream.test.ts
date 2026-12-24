@@ -9,10 +9,14 @@ import { test } from 'node:test';
 import { changeNote, firstPrompt, imagesChangedNote } from '../src/execution.js';
 import { findingsBlock, fixSectionBlock, freshFixPrompt, implementCommand, resumedFixPrompt, sessionBlocks } from '../src/execution/prompts.js';
 import { DETAIL_CHARS, jobUserMessages, lineEntries, type StreamContext, streamContext, type StreamEntry } from '../src/job-stream.js';
-import { type GateRecord, type IterationMeta, JobStore, type ReviewRecord, type SimplifyRecord } from '../src/jobs.js';
+import { type GateRecord, type IterationMeta, type Job, JobStore, type ReviewRecord, type SimplifyRecord } from '../src/jobs.js';
 import type { LedgerEntry } from '../src/ledger.js';
+import { recordOwnStep } from '../src/execution/review-result-hooks.js';
+import { ownStepEvent, ownStepResult } from '../src/own-step-result.js';
 import { conflictPrompt, FACTORY_PROMPT_RULES, factoryPrompt, mergeConflictPrompt } from '../src/prompts.js';
+import { Redactor } from '../src/redact.js';
 import type { ReviewItem } from '../src/review.js';
+import { lastReviewResult, metricsOf, type ReviewResult } from '../src/review-results.js';
 import { STALL_LEAD } from '../src/tool-stall.js';
 import { CONTINUE_PROMPT } from '../src/turn-limit.js';
 import { temp } from './support/harness.js';
@@ -28,6 +32,8 @@ interface Files {
   ledger?: LedgerEntry[];
   // The saved Fixes (StreamContext.fix); absent: the context has no fix accessor.
   fixes?: Record<number, string>;
+  // The iterations' unified results (StreamContext.results); absent: the context has no reader.
+  results?: Record<number, ReviewResult[]>;
 }
 
 function fakeContext(files: Files = {}): StreamContext {
@@ -39,6 +45,7 @@ function fakeContext(files: Files = {}): StreamContext {
     gate: async (n) => files.gate?.[n],
     simplify: async (n) => files.simplify?.[n],
     ledger: async () => files.ledger ?? [],
+    ...(files.results === undefined ? {} : { results: async (n: number) => files.results![n] ?? [] }),
   };
 }
 
@@ -418,6 +425,52 @@ test('lineEntries (LR5-2): a last review is one entry with its count of comments
   assert.deepEqual(await one({ type: 'last_review', comments: '3', error: 5 }), { t: 'last_review', who: 'claude', comments: 0, error: null, k: '7', ts: TS, it: 2 });
   assert.deepEqual(await one({ type: 'last_review', comments: 2, ignored: true }), {
     t: 'note', who: 'factory', text: 'last review: 2 comments (ignored: the job had moved on)', k: '7', ts: TS, it: 2,
+  });
+});
+
+test('lineEntries (SF-528): a workspace\'s own step is one entry with its summary, its counts and the comments of the result it names; without that result its summary and counts alone; an ignored one is a factory note', async () => {
+  const scrub = new Redactor({ cwd: '/wt' });
+  const metrics = metricsOf({ startedAt: TS, endedAt: TS, role: 'advisory' }, scrub);
+  const [mine, other] = ['20261105T101100000Z-0000000a', '20261105T101100000Z-0000000b'];
+  const output = { summary: 'Two things.', comments: [{ path: 'src/a.ts', line: 3, text: 'Say why.', kind: 'change' as const }, { path: 'README.md', line: 1, text: 'Why here?', kind: 'question' as const }] };
+  const stored = ownStepResult(2, 'human_review', output, true, metrics, scrub, mine);
+  const record = { type: 'own_step', step: 'human_review', attempt: mine, summary: 'Two things.', comments: 2, to_fix: 1 };
+  const entry = { t: 'own_step', who: 'claude', step: 'human_review', summary: 'Two things.', comments: 2, to_fix: 1, error: null, findings: stored.findings, k: '7', ts: TS, it: 2 };
+  assert.equal(stored.findings.length, 2);
+  assert.deepEqual(await one(record, { results: { 2: [ownStepResult(2, 'copy_check', output, true, metrics, scrub, other), stored] } }), entry);
+  // The result is gone, a gap, another attempt, step, iteration or kind, or the context has no reader: no comments.
+  const alone = { ...entry, findings: [] };
+  const elsewhere: Array<[string, Record<string, unknown>, Files]> = [
+    ['gone', record, { results: {} }],
+    ['a gap', { ...record, attempt: null }, { results: { 2: [stored] } }],
+    ['another attempt', { ...record, attempt: other }, { results: { 2: [stored] } }],
+    ['another step', record, { results: { 2: [ownStepResult(2, 'copy_check', output, true, metrics, scrub, mine)] } }],
+    ['another iteration', record, { results: { 2: [ownStepResult(1, 'human_review', output, true, metrics, scrub, mine)] } }],
+    ['another kind', record, { results: { 2: [lastReviewResult(2, output, 'last_review', metrics, scrub, mine)] } }],
+    ['no reader', record, {}],
+  ];
+  for (const [name, event, files] of elsewhere) {
+    assert.deepEqual(await one(event, files), alone, name);
+  }
+  // A failure keeps its error; a repeated or late run that no longer counts is a note, as the last review's.
+  assert.deepEqual(await one({ ...record, attempt: mine, summary: '', comments: 0, to_fix: 0, error: 'No answer.\nMore.' }, { results: { 2: [stored] } }), { ...alone, summary: '', comments: 0, to_fix: 0, error: 'No answer.\nMore.' });
+  assert.deepEqual(await one({ ...record, ignored: true }, { results: { 2: [stored] } }), {
+    t: 'note', who: 'factory', text: 'own step human_review: 2 comments, 1 goes to a fix (ignored: the job had moved on)', k: '7', ts: TS, it: 2,
+  });
+});
+
+test('streamContext (SF-528): the own step\'s comments come from the result recordOwnStep wrote in the iteration\'s folder', async () => {
+  const jobs = new JobStore(join(temp, 'job-stream-own-step'));
+  const job = { workspace: 'app', ticket: 'T-1', iteration: 2 } as Job;
+  await mkdir(jobs.iterationDir('app', 'T-1', 2), { recursive: true });
+  const outcome = { ok: true as const, output: { summary: 'One.', comments: [{ path: 'src/a.ts', line: 3, text: 'Say why.', kind: 'change' as const }] }, usage: null, model: null, startedAt: TS, endedAt: TS };
+  const ref = await recordOwnStep(jobs, job, 2, 'human_review', outcome as never, true, { reviewModel: undefined, reviewEffort: undefined } as never);
+  assert.ok(ref !== undefined);
+  const event = ownStepEvent('human_review', outcome as never, true, ref, new Redactor({ cwd: '/wt' }));
+  const [entry] = await lineEntries(JSON.stringify({ ts: TS, iteration: 2, ...event }), 7, streamContext(jobs, 'app', 'T-1'));
+  assert.deepEqual(entry, {
+    t: 'own_step', who: 'claude', step: 'human_review', summary: 'One.', comments: 1, to_fix: 1, error: null, k: '7', ts: TS, it: 2,
+    findings: [{ severity: 'major', path: 'src/a.ts', line: 3, text: '[change] Say why.', source: 'human_review' }],
   });
 });
 

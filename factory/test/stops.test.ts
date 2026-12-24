@@ -218,7 +218,7 @@ test('jobActions per row: each stop shows its row\'s actions in order, each prec
     assert.deepEqual(shown(stopped(code)), ['*retry:Retry', goOn, abort], code);
     assert.deepEqual(shown(stopped(code, { mr_conflict_turn: true })), [`*${goOn}`, abort], code);
   }
-  assert.deepEqual(shown(stopped('review_failed')), ['*review:Retry review', abort]);
+  assert.deepEqual(shown(stopped('review_failed')), ['*review:Retry review', send, abort]);
   for (const code of ['serve_restarted', 'session_failed', 'turn_failed', 'permission_mode_mismatch']) {
     assert.deepEqual(shown(stopped(code)), [`*${goOn}`, 'restart:Restart…', abort], code);
   }

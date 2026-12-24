@@ -10,7 +10,8 @@
 // excluded known failures; the paired screenshots under "Paired screenshots": each case's Base,
 // Change and Diff, the failed cases, and the current result's Confirm screenshots or when it was
 // confirmed. Hidden while the job has none; drawn again
-// only when what it shows changed. Also the Merge request screen's ready-to-test card, which
+// only when what it shows changed. A workspace's own steps have a group each, before the Claude
+// review, and their block in the Stream (ownStepBlock). Also the Merge request screen's ready-to-test card, which
 // renderMrChecks puts first in its side panel (readyToTestCards). Also the words of who made a Task
 // check's primary check and what it spent, for the ticket page's Plan check card and the job's Task
 // toggle (checkPrimaryText, checkSpentText). A classic script, loaded in order with defer, sharing the page's
@@ -106,8 +107,9 @@ function rrCounts(findings: readonly ReviewResultFindingRow[]): string {
 
 // One finding: its severity, its location (a file of the job's change opens in Changes, shown as
 // stored but opened without a leading "./", as Changes lists it; a Task check's, of the
-// repository, is text only), its text and who gave it.
-function rrFinding(finding: ReviewResultFindingRow, iteration: number | null): HTMLElement {
+// repository, is text only), its text and, with showSource, who gave it (not for a workspace's own
+// step: the heading above names it in words, and the finding's source is the step's id).
+function rrFinding(finding: ReviewResultFindingRow, iteration: number | null, showSource = true): HTMLElement {
   const node = el('li', 'finding');
   node.append(el('span', `sev sev-${finding.severity === 'advice' ? 'note' : finding.severity}`, finding.severity));
   if (finding.path === null) {
@@ -120,7 +122,7 @@ function rrFinding(finding: ReviewResultFindingRow, iteration: number | null): H
     node.append(link);
   }
   const text = el('div', 'problem');
-  text.append(...prose(finding.text), el('span', 'muted', ` (${finding.source})`));
+  text.append(...prose(finding.text), ...(showSource ? [el('span', 'muted', ` (${finding.source})`)] : []));
   node.append(text);
   return node;
 }
@@ -372,7 +374,7 @@ function rrAttempt(result: ReviewResultRow): HTMLElement {
   if (result.findings.length > 0) {
     const list = el('ul', 'findings');
     const ordered = RR_SEVERITIES.flatMap((severity) => result.findings.filter((finding) => finding.severity === severity));
-    list.append(...ordered.map((finding) => rrFinding(finding, result.iteration)));
+    list.append(...ordered.map((finding) => rrFinding(finding, result.iteration, result.step !== 'skill')));
     const box = el('div', 'problem');
     box.append(list);
     node.append(box);
@@ -380,23 +382,66 @@ function rrAttempt(result: ReviewResultRow): HTMLElement {
   return node;
 }
 
-// The blocks of the steps that have attempts, in the pipeline's order; the attempts of a step in
-// the order they started.
+// The block of one step's attempts, in the order they started; none without any.
+function rrStepBlock(step: ReviewResultRow['step'], label: string, attempts: readonly ReviewResultRow[]): HTMLElement[] {
+  if (attempts.length === 0) {
+    return [];
+  }
+  const block = el('div', 'block');
+  block.dataset.step = step;
+  const head = el('div', 'bh');
+  head.append(el('span', '', label), el('span', 'muted', counted(attempts.length, 'attempt')));
+  const list = el('ul', 'findings');
+  list.append(...attempts.map(rrAttempt));
+  block.append(head, list);
+  return [block];
+}
+
+// The blocks of the steps that have attempts, in the pipeline's order: the workspace's own steps,
+// which run before the reviews, right before the Claude review, one block per step's id, by the id in
+// words (workflow-planning.js wpHuman).
 function reviewResultBlocks(results: readonly ReviewResultRow[]): HTMLElement[] {
-  return RR_STEPS.flatMap(([step, label]) => {
-    const attempts = results.filter((result) => result.step === step);
-    if (attempts.length === 0) {
-      return [];
-    }
-    const block = el('div', 'block');
-    block.dataset.step = step;
-    const head = el('div', 'bh');
-    head.append(el('span', '', label), el('span', 'muted', counted(attempts.length, 'attempt')));
+  const own = results.filter((result) => result.step === 'skill');
+  const ids = [...new Set(own.map((result) => result.step_id ?? ''))];
+  return RR_STEPS.flatMap(([step, label]) => [
+    ...(step === 'claude_review' ? ids.flatMap((id) => rrStepBlock('skill', wpHuman(id), own.filter((result) => (result.step_id ?? '') === id))) : []),
+    ...rrStepBlock(step, label, results.filter((result) => result.step === step)),
+  ]);
+}
+
+// ---------- A workspace's own step in the Stream ----------
+
+// What came of the step's comments, in the words of sf watch (src/watch.ts's ownStepCounts):
+// "3 comments, 2 go to a fix", "3 comments", "1 comment, it goes to a fix", "no comments".
+function ownStepCounts(comments: number, toFix: number): string {
+  const lead = comments === 0 ? 'no comments' : counted(comments, 'comment');
+  return toFix === 0 ? lead : `${lead}, ${comments === 1 ? 'it goes' : toFix === 1 ? '1 goes' : `${toFix} go`} to a fix`;
+}
+
+// The Stream's block of an own step's session (job-screens.js entryBody): the step in words, the
+// iteration it read and its counts, its summary, then its comments as Review results draws a finding;
+// a failed session's is one line with its error.
+function ownStepBlock(entry: Extract<ShownEntry, { t: 'own_step' }>): HTMLElement {
+  const name = wpHuman(entry.step);
+  if (typeof entry.error === 'string') {
+    return el('div', 'line', `${name} failed: ${firstLine(entry.error)}`);
+  }
+  const block = el('div', 'block');
+  block.dataset.ownStep = entry.step;
+  const head = el('div', 'bh', `${name} · iteration ${entry.it} `);
+  head.append(el('span', 'muted light', ownStepCounts(entry.comments, entry.to_fix)));
+  block.append(head);
+  if (entry.summary !== '') {
+    const summary = el('div', 'summary');
+    summary.append(...prose(entry.summary));
+    block.append(summary);
+  }
+  if (entry.findings.length > 0) {
     const list = el('ul', 'findings');
-    list.append(...attempts.map(rrAttempt));
-    block.append(head, list);
-    return [block];
-  });
+    list.append(...entry.findings.map((finding) => rrFinding(finding, entry.it, false)));
+    block.append(list);
+  }
+  return block;
 }
 
 // The section of the shown job's results: hidden without any; drawn again only when the job, its

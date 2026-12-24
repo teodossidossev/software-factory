@@ -1,6 +1,6 @@
 // The execution's side of the unified review results (src/review-results.ts): one call at the end
-// of each attempt of the Claude review, the gate, the last review's sessions and the simplification
-// pass, with what the attempt ended with and the settings it ran under, after the classic code's own
+// of each attempt of the Claude review, the gate, the last review's sessions, a workspace's own step
+// and the simplification pass, with what the attempt ended with and the settings it ran under, after the classic code's own
 // checks that the attempt still counts (not cancelled, the same job). Each call writes the attempt's
 // result beside its classic file (src/review-result-store.ts) and never throws: a failure is logged
 // as a gap, and the classic verdicts, records, transitions and counters go on as they would. And the
@@ -17,6 +17,7 @@ import { type GateOverride, type GateRecord, type Job, type JobStore, now, type 
 import { withoutEmptyReasons } from '../review-delta.js';
 import { LAST_REVIEWER, type LastReviewOutput } from '../last-review.js';
 import { type LedgerEntry, SIMPLIFIER } from '../ledger.js';
+import { ownStepResult } from '../own-step-result.js';
 import { type RecordedSkills, REVIEWER, type ReviewOutcome, type ReviewOutput, type StructuredOutcome, type Verdict } from '../review.js';
 import { readReviewerResult, recordPublishedResult, recordResult, type ResultAttemptRef, type ResultSite } from '../review-result-store.js';
 import { lastReviewResult, metricsOf, type ResultRole, simplifyResult, verdictResult } from '../review-results.js';
@@ -251,6 +252,15 @@ export async function recordSimplifyInterrupted(jobs: JobStore, job: Job, iterat
 // publication that won its name (recordPublishedResult), undefined after a gap (logged).
 export async function recordLastReview(jobs: JobStore, job: Job, iteration: number, outcome: StructuredOutcome<LastReviewOutput>, settings: ClaudeSettings, cancelled = false): Promise<ResultAttemptRef | undefined> {
   return recordPublishedResult(jobs, job, 'last_review', iteration, outcome.startedAt, (scrub, attempt) => lastReviewResult(iteration, outcome.ok ? outcome.output : undefined, LAST_REVIEWER, metricsOf({
+    startedAt: outcome.startedAt, endedAt: outcome.endedAt, costUsd: outcome.usage?.costUsd ?? null, tokens: outcome.usage?.tokens ?? null,
+    model: settings.reviewModel, reported: outcome.model, effort: settings.reviewEffort, role: 'advisory',
+  }, scrub), scrub, attempt, cancelled ? 'cancelled' : undefined));
+}
+
+// One session of the workspace's own step stepId that read the iteration, as recordLastReview; fix:
+// the step's changes go to a Fix (ownStepResult); settings: what the session ran with.
+export async function recordOwnStep(jobs: JobStore, job: Job, iteration: number, stepId: string, outcome: StructuredOutcome<LastReviewOutput>, fix: boolean, settings: ClaudeSettings, cancelled = false): Promise<ResultAttemptRef | undefined> {
+  return recordPublishedResult(jobs, job, 'skill', iteration, outcome.startedAt, (scrub, attempt) => ownStepResult(iteration, stepId, outcome.ok ? outcome.output : undefined, fix, metricsOf({
     startedAt: outcome.startedAt, endedAt: outcome.endedAt, costUsd: outcome.usage?.costUsd ?? null, tokens: outcome.usage?.tokens ?? null,
     model: settings.reviewModel, reported: outcome.model, effort: settings.reviewEffort, role: 'advisory',
   }, scrub), scrub, attempt, cancelled ? 'cancelled' : undefined));

@@ -1398,6 +1398,12 @@ classic MR preparation parked on a usage limit, section Usage limit), and the ev
 `task_changed` with `applied: false` and an `interrupted` event of those steps. Its migration from
 19 changes nothing, since a job without them parked no MR preparation.
 
+Version 27: an iteration's folder may hold results of the kind `skill`
+(`skill.result-<attempt>.json`, a workspace's own step, with its `step_id`), a workflow checkpoint
+may bind one, and the event log may hold `own_step` events; an older factory leaves such a result
+out and refuses a checkpoint bound to one. Its migration from 26 changes nothing, since a job
+without them ran no such step.
+
 A new file or event that no older factory reads, and that changes the meaning of nothing it does
 read, is not a change of the format. So SF-128 kept `STATE_VERSION` at 1: its `tests-<N>.json`
 records are read only by the factory that writes them, `job.json` gained no field (the Tests Fix
@@ -5717,7 +5723,7 @@ confirmation where it has one; *Tell it to go on* is a message, "Go on." when th
 | `e2e_unavailable` | the whole message | Retry (the e2e step again; no Retry after a conflict turn), Accept and prepare MR (with a clean Claude review), Send, Abort… |
 | `max_turns` | nothing | Tell it to go on, Abort… |
 | `gate_failed` | the gate's error | Accept and prepare MR (with a clean Claude review), Tell it to go on, Abort… |
-| `review_failed` | the review's error | Retry review, Abort… |
+| `review_failed` | the review's error | Retry review, Send, Abort… |
 | `serve_restarted` | nothing | Tell it to go on, Restart…, Abort… |
 | `mr_serve_restarted`, `mr_interrupted` | nothing | Retry (MR preparation again without a new review, SF-087), Tell it to go on (the iteration is reviewed again), Abort…; after a conflict turn (`mr_conflict_turn`) no Retry |
 | `publish_failed` | nothing | Tell it to go on, Abort… |

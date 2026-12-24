@@ -25,14 +25,13 @@ import { TicketHistory } from '../ticket-history.js';
 import { configDir, type Workspace } from '../registry.js';
 import { collectStartRules, writeJobRules } from '../rules-docs.js';
 import { Runners } from '../runner.js';
-import { jobSkills, recordSkills } from '../skills.js';
+import { jobSkills, recordSkills, skillMembers, stepLists, turnSkills } from '../skills.js';
 import { pickUpAgentScratch, releaseAllAgentScratch } from '../agent-scratch.js';
 import { claimWriteGrant } from '../protected-paths.js';
 import { isDraft, parseFrontMatter, readTask, TASK_DIR, taskBuildsOn, taskFixSession, taskImportant, taskPoints, taskReview, taskSha256, TICKET_DESCRIPTION, TICKET_PATTERN } from '../task-file.js';
 import { WorkflowError } from '../workflow.js';
 import { claimsDesign, DesignFreeze, touchesDesign } from '../workflow-principles.js';
 import { designSnapshotBytes, parseSnapshot, prepareWorkflowSnapshot, writeWorkflowSnapshot } from '../workflow-snapshot.js';
-import { pinBearing, skillClaim } from '../workflow-skills.js';
 import { addWorktree, removeOwnWorktree } from '../worktree.js';
 import { type ClaimEngine, withClaimEngine } from '../workspace-engine.js';
 import { ClaimBudgets, publishClaimNote } from './workflow-budget.js';
@@ -297,8 +296,8 @@ export class StartPart {
   }
 
   // The claim's workflow snapshot (src/workflow-snapshot.ts) under the engines' lock: the Task's design claim admitted for the engine first, its waivers' approval and prototype checked (src/workflow-principles.ts, designs holding the verified bytes), its policy frozen in and every delivery route of the result checked for its Design review;
-  // a workflow claim's skills checked against one registry view and, when a step has a list, pinned (src/workflow-skills.ts's skillClaim); without a list it is pinless, as a classic claim's is, which reads neither the registry nor a bundle; invalid_content when either does not validate.
-  #snapshot = (workspace: Workspace, plan: Plan, engine: ClaimEngine, designs: DesignFreeze): Promise<Buffer> => designs.prepare(plan.content, engine.engine).then((design) => prepareWorkflowSnapshot(workspace, this.#settings.config, plan.content, plan.review, configDir(), engine.engine === 'workflow' ? skillClaim(this.#settings.config.stateDir) : undefined)
+  // every layer's skills checked against the installed ones, on both engines; invalid_content when either does not validate.
+  #snapshot = (workspace: Workspace, plan: Plan, engine: ClaimEngine, designs: DesignFreeze): Promise<Buffer> => designs.prepare(plan.content, engine.engine).then((design) => prepareWorkflowSnapshot(workspace, this.#settings.config, plan.content, plan.review, configDir(), { members: () => skillMembers(), workflow: engine.engine === 'workflow' })
     .then((bytes) => (design === undefined ? bytes : designs.routes(designSnapshotBytes(bytes, design.policy))), (error: unknown) => Promise.reject(error instanceof WorkflowError ? new FactoryError('invalid_content', error.message) : error)));
   // One Start's or Restart's design claim checks (#snapshot's designs), with the ticket's History and the configured planning folder.
   #designs = (workspace: string, ticket: string): DesignFreeze => new DesignFreeze({ workspace, ticket, history: new TicketHistory(this.#settings.config.stateDir), planningDir: () => planningDir() });
@@ -341,7 +340,7 @@ export class StartPart {
   }
 
   // Writes the record of a new job in starting (the ticket's directory must be free); under the lock. Decided here, once: the job's Claude review (claude_review, its review_setup event), the session of its fix rounds (fix_session, its fix_session_setup event), its skills (synced, its skills event), whether it is important (important), its points (points, frozen) and a workflow claim's write grant of the approved text (workflow_write_grant: taskWriteFiles; Restart claims again, so it recomputes); its Say and Settle are recorded as user_action events (user_actions). The plan's workflow snapshot is published in the job's directory before anything else, and archived with it.
-  // by: who started it (the run queue, sf start, sf restart); engine: the claim's, frozen in job.json; snapshot: its bytes (#snapshot), whose pinned prototype designs publishes first. Its skill pins replace the recorded skills: a claim of either engine without pins records each role's chosen list, one with pins ({} too) records none.
+  // by: who started it (the run queue, sf start, sf restart); engine: the claim's, frozen in job.json; snapshot: its bytes (#snapshot), whose pinned prototype designs publishes first. A claim of either engine records each role's chosen skills and the lists the snapshot gives its steps.
   async #claim(workspace: Workspace, ticket: string, plan: Plan, images: ResolvedImage[], by: Decider, engine: ClaimEngine, snapshot: Buffer, created: string, designs: DesignFreeze): Promise<Claimed> {
     const { base, continues, buildsOn, branch } = plan;
     const worktree = this.#peers.handover.worktreePath(workspace.name, ticket);
@@ -376,8 +375,10 @@ export class StartPart {
     await this.#store.jobs.appendEvent(workspace.name, ticket, { ts: created, iteration: 0, type: 'review_setup', ...setup });
     await this.#store.jobs.appendEvent(workspace.name, ticket, { ts: created, iteration: 0, type: 'fix_session_setup', ...fixSession });
     await publishClaimNote(this.#store.jobs, job, snapshot); // a failed calibration's one Stream note (src/execution/workflow-budget.ts)
-    // The snapshot's own bytes decide: a job has either pins or the recorded lists.
-    await (parseSnapshot(snapshot).payload.skill_pins !== undefined ? undefined : recordSkills(this.#settings.config.stateDir, (record) => this.#store.jobs.appendEvent(workspace.name, ticket, { ts: created, iteration: 0, ...record }), { job: `${workspace.name}/${ticket}`, log: join(this.#store.jobs.dir(workspace.name, ticket), 'runner.log') }));
+    // The steps' own lists are the snapshot's.
+    await recordSkills(this.#settings.config.stateDir, (record) => this.#store.jobs.appendEvent(workspace.name, ticket, { ts: created, iteration: 0, ...record }), {
+      job: `${workspace.name}/${ticket}`, log: join(this.#store.jobs.dir(workspace.name, ticket), 'runner.log'), steps: stepLists(parseSnapshot(snapshot).payload.workflow),
+    });
     return { workspace, ticket, base, continues, buildsOn, branch, worktree, images };
   }
 
@@ -457,7 +458,7 @@ export class StartPart {
       const text = claimed.approved ?? (await readFile(join(workspace.workCheckout, TASK_DIR, `${ticket}.md`), 'utf8').then((now) => (touchesDesign(now) ? claimed.admitted : now)));
       job = await this.#store.transition(await this.syncTask(workspace, job, text), 'working', 'launch');
       // The first turn runs in the job's runner, with the images' blocks.
-      const prompt = factoryPrompt(firstPrompt(ticket, carried?.written ?? [], rules, (await pinBearing(this.#store.jobs.dir(workspace.name, ticket))) ? [] : (await jobSkills(this.#settings.config.stateDir, this.#store.jobs.eventsPath(workspace.name, ticket))).roles.implementer, findings, carried), ticket, job.iteration + 1, this.#peers.turns.imagesLine(job), job.base_commit, workspace.testCommand !== undefined);
+      const prompt = factoryPrompt(firstPrompt(ticket, carried?.written ?? [], rules, turnSkills(await jobSkills(this.#settings.config.stateDir, this.#store.jobs.eventsPath(workspace.name, ticket)), 'implement'), findings, carried), ticket, job.iteration + 1, this.#peers.turns.imagesLine(job), job.base_commit, workspace.testCommand !== undefined);
       const images = this.#peers.reviews.imageRefs(job, (await this.#store.jobs.readTaskCopy(workspace.name, ticket)) ?? '');
       await this.#runner.serveRunners().queue(workspace.name, ticket, { kind: 'turn', prompt, ...(images.length > 0 ? { images } : {}) });
       return { branch, state: job.state, check_after_minutes: this.#settings.config.checkAfterStartMin, worktree };

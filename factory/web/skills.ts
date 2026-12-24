@@ -358,6 +358,11 @@ function renderSkills(): void {
       body.append(message);
     }
     body.append(data.skills.length > 0 ? skillsTable(data) : el('p', 'muted fs13', 'No skills installed: npx skills add <source> installs one.'));
+    const steps = el('p', 'muted fs13 sk-steps', 'A step with a skills list of its own in the workflow file uses that list, not its role\'s: each step\'s skills are on the ');
+    const workflow = el('a', 'linkish', 'Workflow');
+    workflow.href = '#workflow';
+    steps.append(workflow, ' page.');
+    body.append(steps);
     const coordinator = data.coordinator;
     body.append(el('p', 'muted fs13 sk-coordinator', 'error' in coordinator
       ? `Coordinator (Claude Code): ${coordinator.error.message}`

@@ -31,7 +31,7 @@ import { mayTouch, parseFrontMatter, readTask, TASK_DIR, taskScope } from '../ta
 import { TicketHistory } from '../ticket-history.js';
 import { usageLimit, type UsageLimit } from '../usage-limit.js';
 import type { RunnerRequest } from '../runner.js';
-import { jobSkills } from '../skills.js';
+import { jobSkills, turnSkills } from '../skills.js';
 import type { JobStorePort, LivePort, LockPort, RunnerPort, SettingsPort, StopPort } from './ports.js';
 import { checkNotInCheckout } from './errors.js';
 import { evidenceLines } from './evidence-lines.js';
@@ -537,7 +537,7 @@ export class TurnsPart {
         ? await this.#store.transition(counted, 'working', 'tests', undefined, undefined, applied.note)
         // from: awaiting_review, ready_for_human_review (checkFix, or a saved Fix), needs_human (fromStop, or a saved Fix)
         : await this.#store.transition(counted, 'working', 'fix', undefined, undefined, applied.note);
-    const command = implementCommand(ticket, (await (await import('../workflow-skills.js')).pinBearing(this.#store.jobs.dir(workspaceName, ticket))) ? [] : (await jobSkills(this.#settings.config.stateDir, this.#store.jobs.eventsPath(workspaceName, ticket))).roles.implementer, fix); // a pin-bearing job's Fix: no recorded skill
+    const command = implementCommand(ticket, (await (await import('../workflow-skills.js')).pinBearing(this.#store.jobs.dir(workspaceName, ticket))) ? [] : turnSkills(await jobSkills(this.#settings.config.stateDir, this.#store.jobs.eventsPath(workspaceName, ticket)), 'fix'), fix); // a pin-bearing job's Fix: no recorded skill
     // A Fix the Task file shows cut or not at all goes whole in the prompt, right after the command.
     const fixBlock = appended.visibility === 'full' ? '' : fixSectionBlock(fix, appended.fullFix);
     let first = this.withChange(resumedFixPrompt(command, fixBlock), ticket, change);

@@ -42,7 +42,7 @@ import { FactoryError } from './errors.js';
 import { configDir, loadRegistry, WORKSPACE_NAME_PATTERN } from './registry.js';
 import type { TaskOverride, TaskWorkflow } from './task-workflow.js';
 import { checkDecisionBindings } from './workflow-decision-policy.js';
-import { checkWorkflow, hookProblems, modelProblems, type Path, type Problem } from './workflow-graph.js';
+import { checkWorkflow, hookProblems, modelProblems, type Path, type Problem, skillProblems } from './workflow-graph.js';
 import {
   APPROVAL_POLICY_FIELDS, APPROVAL_STAGE, approvalMode, effectiveWorkflowSchema, type Group, isGroup, legacyEffectiveWorkflowSchema, type Node, overlaySchema, PATCH_FIELDS, PLAN_REVISION_POLICY_FIELDS,
   PLAN_REVISION_STAGE, planningSource, PREVIEW_TARGET_ONLY, previewTargets, REQUEST_POLICY_FIELDS, REQUEST_STAGE, type Step, TASK_CHECK_STAGE, type Template, TEMPLATE_ONLY_FIELDS,
@@ -229,7 +229,7 @@ function bindingsOn(root: Json, path: Path): Path[] {
 // file, if any). The shared file's own layer has passed when a later one is checked, so a problem
 // found then at a field of the shared file was brought by the later patch: it is cited there, at the
 // binding of the step it changed, else at the patch as a whole.
-// registered: the registered skill IDs every step's skills must be among (checkWorkflow's).
+// registered: the installed skills' names every step's skills must be among (checkWorkflow's).
 function checkEffective(root: Json, provenance: WeakMap<object, Provenance>, patches: readonly Source[], registered?: ReadonlySet<string>): Template {
   const cite = (problems: Problem[]): WorkflowError => new WorkflowError(problems.map((problem) => {
     const paths = [problem.path, ...(problem.alternatives ?? [])];
@@ -241,17 +241,17 @@ function checkEffective(root: Json, provenance: WeakMap<object, Provenance>, pat
     }
     return diagnostic(from(paths.flatMap((path) => bindingsOn(root, path)), latest) ?? { source: latest, path: latest.doc === undefined ? ['overrides'] : [] }, problem.message);
   }));
-  return checkTemplate(root, cite, registered, false, modelProblems);
+  return checkTemplate(root, cite, registered, false, (workflow) => [...modelProblems(workflow), ...skillProblems(workflow)]);
 }
 
 // A value checked as an effective workflow: the effective schema (the template's, the plan check's
 // policy allowed on the task_check planning stage), then the references and the graph (a literal
-// model only on an agent step, skills only on a Claude or Codex one, each registered when registered
+// model only on an agent step, skills only on a Claude or Codex one, each installed when registered
 // is given), the steps' hooks (hookProblems: registered, on no human step and no builtin commit,
 // handover or push) and the decision bindings against the registry (src/workflow-decision-policy.ts);
 // cite turns the problems into the error thrown. The one validator of checkEffective and validateEffectiveWorkflow.
 // legacy: a pinless snapshot's workflow, its skills under the rules it was written with (legacyEffectiveWorkflowSchema).
-// launches: the models no launch can apply (modelProblems), of a loaded layer only: a snapshot's launch uses its setting.
+// launches: the models and the skills no launch can apply (modelProblems, skillProblems), of a loaded layer only: a snapshot's launch uses its setting.
 function checkTemplate(value: unknown, cite: (problems: Problem[]) => WorkflowError, registered?: ReadonlySet<string>, legacy = false, launches: (workflow: Template) => Problem[] = () => []): Template {
   const parsed = (legacy ? legacyEffectiveWorkflowSchema : effectiveWorkflowSchema).safeParse(value);
   if (!parsed.success) {
@@ -506,7 +506,7 @@ function checkShared(source: Source): Overlay {
 type TaskSource = Source & { overrides: readonly TaskOverride[] };
 // The settings folder's files that take part: the shared one, the workspace's own over it.
 type Overlays = { shared?: Source | undefined; overlay?: Source | undefined };
-// registered: the registered skill IDs each layer's skills must be among (loadWorkflow's members).
+// registered: the installed skills' names each layer's skills must be among (loadWorkflow's members).
 type Sources = Overlays & { template: Source; task: TaskSource | undefined; registered?: ReadonlySet<string> | undefined };
 const LAYERS: readonly Layer[] = ['template', 'shared', 'overlay', 'task'];
 
@@ -581,8 +581,7 @@ export function buildWorkflow(templateId: string, templateText: string, overlay?
   return build(templateId, templateText, { overlay: overlay === undefined ? undefined : parseSource(settingsLabel(overlay.workspace), overlay.text) }, task, overlay?.workspace);
 }
 
-// The registered skill IDs a membership check reads (src/workflow-skills.ts's skillRegistryView); a
-// registry that cannot be read is a WorkflowError of its own.
+// The installed skills' names a membership check reads (src/skills.ts's skillMembers).
 export type SkillMembers = () => Promise<ReadonlySet<string>>;
 
 // Whether a file's value names a skill: a nonempty skills list at any depth.
@@ -652,7 +651,7 @@ async function readShared(configRoot: string): Promise<Source | undefined> {
 // classic. supplied: the overlay's text to check instead of the file's (the dashboard's editor), read
 // as the file would be, whatever the settings folder holds at the overlay's path. caps: the plan
 // revision's cap checked too (checkRevisionCap); without it the checks are structural only (a job's
-// snapshot, the engine's routing). members: the registered skill IDs (a workflow claim's and sf
+// snapshot, the engine's routing). members: the installed skills' names (a claim's, Save's and sf
 // workflow validate's opt-in), read once and only when a layer names a skill, each layer's skills
 // checked against them before the next layer replaces them. A WorkflowError carries the diagnostics.
 export async function loadWorkflow(workspace: string, configRoot: string = configDir(), task?: TaskWorkflow, supplied?: { text: string }, caps?: CapCheck, members?: SkillMembers): Promise<BuiltWorkflow> {

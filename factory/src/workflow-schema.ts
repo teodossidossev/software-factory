@@ -75,8 +75,12 @@ const predicateSchema:z.ZodType<Predicate> = z.xor([
 const session = z.xor([z.literal('fresh'), z.strictObject({ resume: id })]);
 const budget = z.strictObject({ cost_usd: z.number().optional(), codex_tokens: z.int().optional() });
 const ports = z.array(z.int().min(1).max(65_535)).refine(distinct, 'Ports must be distinct.').register(definitions, { uniqueItems: true });
-// A step's skills: registered skill IDs in the order the agent is told to follow them, each once;
-// absent or empty, none (src/workflow-skills.ts).
+// The steps whose launches use skills, by their IDs in the classic template (and their action
+// handlers): the Implementer's turns, then the two reviewers, whose steps have their roles' names.
+export const SKILL_STEPS = ['implement', 'fix', 'mr_text', 'claude_review', 'codex_gate'] as const;
+
+// A step's skills: the names of installed skills, each once. Absent, the step uses its role's
+// (src/skill-roles.ts); empty, none (src/skills.ts).
 const skills = ids.refine(distinct, 'Skills must be distinct.').register(definitions, { uniqueItems: true });
 
 // The managed preview of the handed-over checkout (src/managed-preview.ts), set only by a workspace

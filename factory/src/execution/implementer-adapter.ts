@@ -25,7 +25,7 @@ import { resultGapLine } from '../review-result-store.js';
 import { pathDenials } from '../sandbox-denials.js';
 import { factoryTokens } from '../secrets.js';
 import { type FinishedTurn, type IdleOutcome, ImplementerSession, type LimitAnswer, type LimitedTurn, type PromptSender, type SettledTurn, type StartedTurn, type TurnEnd } from '../session.js';
-import { implementerSkills, jobSkills } from '../skills.js';
+import { implementerSkills, jobSkills, turnSkills, type TurnStep, turnStep } from '../skills.js';
 import { pinBearing } from '../workflow-skills.js';
 import { CONTINUE_PROMPT, limitDecision, worktreeChanged, type WorktreeState, worktreeState } from '../turn-limit.js';
 import { loginExpired, resolveParkLimit, type UsageLimit, usageLimit } from '../usage-limit.js';
@@ -270,6 +270,8 @@ class ImplementerAdapter {
   #selected: TurnSelection | undefined;
   // The turn running, as its dequeue recorded it; undefined when the job could not be read.
   #turn: { attempt: string; iteration: number; kind: TurnKind } | undefined;
+  // The Implementer's step the turn under way belongs to (turnStep), as #turnStarted read the job.
+  #step: TurnStep = 'implement';
   // The attempt of the turn running while its prompt carries a workflow continuation (its launch, or
   // a Say's continuation) the provider has not answered yet; undefined otherwise.
   #carrying: string | undefined;
@@ -297,10 +299,10 @@ class ImplementerAdapter {
         // sf smoke's probe only, in mode dontAsk: undefined and false for every real job's state directory.
         allowCommands: probe !== undefined ? [probe] : undefined,
         smokeMode: probe !== undefined,
-        // The Implementer's skills the job's start recorded, in the folder it recorded (else the snapshot
-        // link), bound read-only under the wrapper of each turn: a later sync or choice does not change them.
+        // The Implementer's skills the job's start recorded for the turn's step, in the folder it recorded (else the
+        // snapshot link), bound read-only under the wrapper of each turn: a later sync or choice does not change them.
         // A pin-bearing job has none recorded (its pinned skills are its guarded launch's).
-        skills: async () => ((await pinBearing(jobs.dir(name, ticket))) ? [] : implementerSkills(config.stateDir, jobs.eventsPath(name, ticket))),
+        skills: async () => ((await pinBearing(jobs.dir(name, ticket))) ? [] : implementerSkills(config.stateDir, jobs.eventsPath(name, ticket), this.#step)),
         // Built by the session's first turn, again for every session the factory creates, with
         // the session's own temporary folder kept; under the wrapper (the sandbox on) its skills readable.
         // A workflow run's Implement and Fix turns read the prototype their guarded launch mounts (mounted: agent-runs.ts's
@@ -360,6 +362,7 @@ class ImplementerAdapter {
       }
       const turn = { attempt: started.attempt, iteration: job.iteration + 1, kind: await turnKind(job, this.#cwd) };
       this.#turn = turn;
+      this.#step = turnStep(job, turn.kind === 'mr_text');
       // The stamp before the receipt and any result; best effort: a gap is logged and the turn runs unstamped.
       await stampImplementerTurn(this.#ports, job, turn.kind, started).catch(() => this.#gap());
       await writeReceipt(this.#dir, { created_at: this.#createdAt, started_at: started.startedAt, ...turn });
@@ -440,7 +443,7 @@ class ImplementerAdapter {
       void this.#recordSession(message.session_id);
     }
     // A pin-bearing job asks for no implement skill by its command (its pinned skills are read, never invoked).
-    if (message.type === 'system' && message.subtype === 'init' && !message.slash_commands.includes(IMPLEMENT_SKILL) && !(await pinBearing(this.#dir)) && (await jobSkills(stateDir, jobs.eventsPath(this.#name, this.#ticket))).roles.implementer.includes(IMPLEMENT_SKILL)) {
+    if (message.type === 'system' && message.subtype === 'init' && !message.slash_commands.includes(IMPLEMENT_SKILL) && !(await pinBearing(this.#dir)) && turnSkills(await jobSkills(stateDir, jobs.eventsPath(this.#name, this.#ticket)), this.#step).includes(IMPLEMENT_SKILL)) {
       await this.#recordSkillMissing();
     }
   }

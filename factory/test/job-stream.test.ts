@@ -458,6 +458,7 @@ test('lineEntries: simplify with its suggestions and saves; notes with their who
     [{ type: 'skill_missing', skill: 'implement' }, 'factory', 'The implement skill is missing: /implement was read as plain text.'],
     // The skills a job used, recorded at its start.
     [{ type: 'skills', versions: { implement: '4804b466ab26', tdd: '667dbdd00c09' }, missing: ['tdd', 'grilling'] }, 'factory', 'Skills: implement 4804b46, tdd 667dbdd; missing in the source: tdd (kept the copy), grilling (not available).'],
+    [{ type: 'skills', versions: { tdd: '667dbdd00c09' }, steps: { fix: ['tdd'], claude_review: [], polish: ['tdd'] } }, 'factory', 'Skills: tdd 667dbdd; the workflow\'s own, by step: fix tdd; claude_review none.'],
     [{ type: 'skills', versions: {}, error: 'EACCES: permission denied' }, 'factory', 'Skills: none; the sync failed (EACCES: permission denied), the snapshot as it was.'],
     [{ message: { type: 'system', subtype: 'init', session_id: 's1', permissionMode: 'default', model: 'opus' } }, 'factory', 'session s1 (permission mode default, model opus)'],
     [{ type: 'gate_event', reviewer: 'codex', event: { type: 'item.completed', item: { id: 'r', type: 'reasoning', text: 'Thinking\nmore' } } }, 'codex', 'reasoning: Thinking'],

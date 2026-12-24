@@ -630,9 +630,10 @@ change. It exits 0 without hits and 1 with hits. Only `sf guard` and the hook sh
 
 The factory's agents use your installed skills, the ones the `skills` tool keeps in
 `~/.agents/skills` (`SF_SKILLS_DIR`) with its `.skill-lock.json`. You choose which of them each
-agent role uses; the choice is one, shared by all workspaces (no workspace has its own). The factory installs nothing for you: run `npx skills add
-<source>` in a terminal, then switch the skill on for a role. It copies skills in one place:
-`sf planner setup` puts the `planner` role's skills into the workspace's planning copy (below).
+agent role uses, one choice shared by all workspaces, and you can give a single step of the workflow
+a list of its own (below). The factory installs nothing for you: run `npx skills add <source>` in a
+terminal, then switch the skill on for a role or name it in a step's list. It copies skills in one
+place: `sf planner setup` puts the `planner` role's skills into the workspace's planning copy (below).
 
 | Role | What it is | Its skills by default | How it gets them |
 | --- | --- | --- | --- |
@@ -646,10 +647,29 @@ A role can have no skill at all, `implement` and `code-review` included: it then
 method (the planner with the Quick start alone). The `<skill>` blocks of one prompt take at most
 64 KiB; a skill past that is named in the record (`skills_omitted`), not sent.
 
-On the workflow engine a job uses this choice when no step of its workflow has a `skills` list. One
-list at any step, in the shared settings file, the workspace's file or the Task's `overrides`, turns
-the choice off for the whole job: each step then gets the skills of its own list, and a step without
-one gets none. A single `skills: []` therefore switches every skill of the job off when no other step names one.
+**A step's own list.** A step of the workflow can have its own skills, which it then uses in place of
+its role's; every other step keeps its role's. Name them in the settings file all workspaces share, or
+in one workspace's file ([planning.md](planning.md) shows both):
+
+```yaml
+steps:
+  fix:
+    skills: [tdd]          # Fix turns use tdd alone
+  claude_review:
+    skills: []             # the Claude review works without a method
+```
+
+- The steps that take a list are `implement`, `fix` and `mr_text` (the Implementer's turns),
+  `claude_review` and `codex_gate`. On another agent step a skill is refused: "This step's launch takes
+  no skills." A message you send goes on with the step that wrote last: `implement` until the first Fix,
+  then `fix`.
+- The names are the ones `sf skills` shows; one that starts with a digit or holds a dot cannot be
+  listed. A name that is not installed is refused when you save the file on the Workflow page, by
+  `sf workflow validate`, and when a job starts.
+- It works on both engines, and a Task can do it for itself alone: `overrides: fix:skills=tdd` in its
+  front matter.
+- A change applies to the jobs started after it. The Workflow page shows each step's skills and where
+  they come from: the step (and which file) or Settings → Skills.
 
 ```sh
 sf skills                                  # the installed skills: source, updated, description, on/- per role and the coordinator; then the chosen ones not installed

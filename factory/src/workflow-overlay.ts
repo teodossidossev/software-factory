@@ -15,10 +15,10 @@
 // Preview and Save check the draft as a job's claim would (src/workflow-snapshot.ts
 // validateWorkflowLayers: every layer settled under the service's Config, an empty Task without a
 // review key, the quality floor at each layer, the registry's commands for the floor's facts), with
-// the plan revision's cap checked against the registered entry (loadWorkflow's caps), and
-// answer the declared effective workflow's projection (src/dashboard-workflow.ts
-// projectWorkflowView, with the workspace's registry entry and the service's Config), the one the
-// Workflow page reads. Preview reads no file of the workspace's; a draft that extends the shared
+// the plan revision's cap checked against the registered entry (loadWorkflow's caps) and each
+// layer's skills against the installed ones (its members), and answer the declared effective
+// workflow's projection (src/dashboard-workflow.ts projectWorkflowView, with the workspace's registry
+// entry, the service's Config and each role's skills), the one the Workflow page reads. Preview reads no file of the workspace's; a draft that extends the shared
 // settings file (workflows/_shared.yaml) is checked over that file as it is.
 // A refused draft is overlay_invalid with the first diagnostic's message only (Preview adds its
 // one-based line and column when they point into the overlay itself; a problem in the shared file
@@ -39,6 +39,8 @@ import { projectWorkflowView, type WorkflowViewProjection } from './dashboard-wo
 import { FactoryError } from './errors.js';
 import { withLock } from './pid-lock.js';
 import { loadRegistry, resolveWorkspace, WORKSPACE_NAME_PATTERN, type Workspace } from './registry.js';
+import { readRoles } from './skill-roles.js';
+import { skillMembers } from './skills.js';
 import { WorkflowError } from './workflow.js';
 import { validateWorkflowLayers } from './workflow-snapshot.js';
 import { settingsLabel, SHARED_BASE, SHARED_FILE } from './workflow-source.js';
@@ -236,8 +238,8 @@ async function checkDraft(workspace: string, content: string, { config, configRo
     throw refusal('workspace_invalid');
   }
   const entry = workspaces[workspace]!;
-  const { loaded } = await validateWorkflowLayers(resolved, config, '', undefined, { configRoot, overlay: { text: content }, caps: { rounds: entry.plan_revision?.rounds } });
-  return projectWorkflowView(workspace, loaded, entry, config);
+  const { loaded } = await validateWorkflowLayers(resolved, config, '', undefined, { configRoot, overlay: { text: content }, caps: { rounds: entry.plan_revision?.rounds }, members: () => skillMembers() });
+  return projectWorkflowView(workspace, loaded, entry, config, await readRoles(config.stateDir));
 }
 
 // The draft checked without reading or writing the workspace's overlay: its projection, or the

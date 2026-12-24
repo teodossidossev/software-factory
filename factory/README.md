@@ -880,24 +880,26 @@ the switch decides the engine of jobs claimed after it, and a job keeps the engi
   whose `workflow:` names another template or whose `overrides:` change a step's `executor` or
   `enabled` is refused (`workflow_routing_variant`); `model`, `effort` and `skills` overrides are
   allowed (a step's skills never change the routing).
-- **Skill selection.** A Claude or Codex agent step may name an ordered list of registered skill IDs
-  (`skills:`, `skill-sources.json`, ADR 0006 Part 4B): the template's list, an overlay's
-  `steps.<id>.skills` and a Task's `overrides: <step>:skills=<id>+<id>` each replace it whole, and
-  `[]` clears it. When no step of the merged workflow has a list, the job uses the lists chosen for
-  each role (section The agents' skills) and the claim writes no `skill_pins`. When some step has one,
-  an empty one or a disabled step's included, the lists decide for the whole job: a step with an
-  absent or empty list loads no skill. A Task's overrides hold at most 32 entries
-  and 4,096 UTF-8 bytes after `overrides:` (spaces, quotes and a comment included, the line ending
-  not). A workflow claim (Start, the run queue, Restart) and `sf workflow validate` check every
-  layer's IDs against one read of the registry, cited by file and field or the Task's one-based
-  entry, never by the ID; the claim of a workflow with a list also pins each selected skill's source
-  (its commit, content digest and skills map, `skill_pins` in `workflow.snapshot.json`, `{}` when no
-  list names a skill) after checking its sealed bundle offline, and `sf workflow validate` reads no
-  bundle. A classic claim reads neither. Each agent launch of a pin-bearing job (one whose snapshot
-  has `skill_pins`) copies its step's pinned skills into a private, read-only mount, tells the
-  agent to read and follow them first, in order, and hides every other skill; a pinned skill that is
-  missing or corrupt stops the job at `skill_unavailable` (Restart or Abort). A pin-bearing job gets
-  none of the roles' skills below, no `/implement` command and no `SF_REVIEW_SKILL`.
+- **Skill selection.** The steps whose launch uses skills (`implement`, `fix`, `mr_text`,
+  `claude_review`, `codex_gate`) may name an ordered list of installed skills (`skills:`, the names
+  `sf skills` lists; ADR 0006 Part 4B): the template's list, the shared settings file's, an overlay's
+  `steps.<id>.skills` and a Task's `overrides: <step>:skills=<name>+<name>` each replace it whole,
+  and `[]` gives the step none. A step without a list uses its role's (section The agents' skills),
+  whatever the others have. It is the same on both engines. Every claim (Start, the run queue,
+  Restart), `sf workflow validate` and the Workflow page (its read, Preview and Save) check each layer's
+  names against the installed skills, cited by file and field or the Task's one-based entry, never by the
+  name: `Skill 2 is not installed (sf skills lists the installed ones).`; a list with a skill at
+  another agent step is refused too: `This step's launch takes no skills.` The claim freezes the
+  lists with the workflow and the job's `skills` event records them, so an edit of a settings file
+  changes only later claims. A Task's overrides hold at most 32 entries and 4,096 UTF-8 bytes after
+  `overrides:` (spaces, quotes and a comment included, the line ending not).
+- **Pinned skills of earlier claims.** No claim pins a skill any more. A job an earlier factory
+  claimed with pins (`skill_pins` in `workflow.snapshot.json`: each source's commit, content digest
+  and skills map) keeps them until it ends: each agent launch copies its step's pinned skills into a
+  private, read-only mount, tells the agent to read and follow them first, in order, and hides every
+  other skill; a pinned skill that is missing or corrupt stops the job at `skill_unavailable` (Restart
+  or Abort). Such a job gets no other skill, no `/implement` command and no `SF_REVIEW_SKILL`; its
+  Restart claims without pins.
 - **Inspection.** `sf workflow engine <ws>` prints `workspace:`, `mode:`, `revision:` and the first
   activation; each `--canary <ticket>` adds the ticket's run: its exact reference
   `<ticket>@<created_at>`, its state, whether it can be a canary (and why not), whether it shows a
@@ -3338,11 +3340,12 @@ does not match the rule, so it is a change of the Implementer's or the user's.
 ### The agents' skills
 
 The agents use the user's installed skills, exactly as installed, and the user chooses which ones
-each agent role uses. The factory ships no copy, never edits one and installs none for the user
-(`npx skills add` in a terminal does); its one copy of them outside its state directory is a
-planning copy's, which `sf planner setup` gives the `planner` role's skills (section MCP endpoint,
-The planning copy). Where a skill's step conflicts with the factory (commit, push, ask the user),
-the factory's prompt rule wins and the sandbox refuses mutating Git.
+each agent role uses, or a single workflow step in place of its role's. The factory ships no copy,
+never edits one and installs none for the user (`npx skills add` in a terminal does); its one copy of
+them outside its state directory is a planning copy's, which `sf planner setup` gives the `planner`
+role's skills (section MCP endpoint, The planning copy). Where a skill's step conflicts with the
+factory (commit, push, ask the user), the factory's prompt rule wins and the sandbox refuses mutating
+Git.
 
 Apart from those, the factory ships one skill of its own, `factory/skills/planning-tasks`: the
 planning method for a Claude Code session that plans a ticket (the planning guide, "The planning
@@ -3364,6 +3367,15 @@ skill"). It is no role's skill, and the snapshot does not hold it.
   A name not installed stays in the file and is reported missing; only names of a skill folder's
   form (`^[a-z0-9][a-z0-9._-]*$`) are read. A file that is not JSON counts as missing, with a
   warning line.
+- **A step's own list**: `steps.<step>.skills` in the workflow's settings files (one for every
+  workspace, one for each) or a Task's `overrides:` replaces the role's list for that step alone, and
+  `[]` leaves the step without a skill (section Workflow engine switch, Skill selection).
+  `implement`, `fix` and `mr_text` are the Implementer's turns, `claude_review` and `codex_gate` the
+  reviewers. A message's and a merge conflict's turns go on with the step that wrote last:
+  `implement` until the first Fix is applied, then `fix`. What a step does with its skills is what
+  its role does, below: without `implement` in its list a turn carries no `/implement` command, and
+  without `code-review` a reviewer has no method. The Task check, the planner, Simplify and the last
+  review have no such list.
 - **What each role gets**: the Implementer's wrapper (section Sandbox) shows exactly its skills
   at `<config dir>/skills`, each skill folder bound read-only from the job's snapshot folder over an
   empty, read-only tmpfs: no other skill is seen and none can be added. Without `implement` the
@@ -3387,8 +3399,7 @@ skill"). It is no role's skill, and the snapshot does not hold it.
 - **When a change applies**: `sf skills set` and `PUT api/skills/roles/<role>` write the file and
   sync the snapshot at once. A job uses the lists its `skills` event recorded at its start (each
   role's default for a job started before they were recorded): a change applies to jobs started
-  after it. The one exception is a job on the workflow engine whose workflow has a `skills` list at
-  some step: it uses its pinned skills, not the recorded lists. A Task check reads the choice and the snapshot's link at its own start. `sf serve`
+  after it, as an edit of a step's own list does. A Task check reads the choice and the snapshot's link at its own start. `sf serve`
   reads the planning method at its start and again, before an MCP request, once
   `skill-roles.json`'s mtime changed since the last read. A planning copy gets the `planner` role's
   skills, and the switches of the others, at each `sf planner setup`.
@@ -3436,25 +3447,29 @@ skill"). It is no role's skill, and the snapshot does not hold it.
   `{ ok: true, result: <the GET api/skills data> }`.
   The dashboard's Skills page (section Dashboard, Skills) uses these three routes and no other.
 - **The source**: `~/.agents/skills/<name>` (where the `skills` tool installs them; links
-  followed) and its lock file `~/.agents/.skill-lock.json` (`skills.<name>.skillFolderHash`).
+  followed) and its lock file `~/.agents/.skill-lock.json` (`skills.<name>.skillFolderHash`; a skill
+  installed from a local folder has none there, and the sha256 of its files' paths and contents stands
+  in for it; files that cannot be read, or a folder that links to one it is in, give none, and the skill
+  is missing).
   `SF_SKILLS_DIR` names another folder; the lock file is then `.skill-lock.json` next to it. The
   factory only reads it, and never writes into `~/.agents`, `~/.claude` or a workspace's checkout,
   with one exception: the `skillOverrides` key of the coordinator checkout's
   `.claude/settings.local.json` (above).
 - **The snapshot**: `<state dir>/skills` is a link to one folder of `<state dir>/skills.d/`, each a
-  full set: the folder of every skill some role chose (a skill no role chose is left out of a new
-  folder), copied verbatim, and `versions.json` (`{ <name>:
+  full set: the folder of every skill some role chose or a step of the starting job lists (any other
+  skill is left out of a new folder), copied verbatim, and `versions.json` (`{ <name>:
   <skillFolderHash> }`). It is synced once at each job's start (before its first Implementer
   session, not on later turns or reviews) and once at `sf serve`'s start (before the planning
   method is read). The sync compares the lock file's hashes with `versions.json`: equal, nothing
-  is copied (two small JSON files read and each skill's source folder looked up, no folder walk);
+  is copied (two small JSON files read and each skill's source folder looked up, a folder walked only
+  for a skill without a hash of its own);
   else a new folder is built (the changed skills copied whole from the source, the others from the
   current snapshot) and the link swapped to it by a rename, so a session never reads a half copy.
   Two syncs at once each build their own folder and the last swap wins.
 - **A job keeps its folder**: its `skills` event records the folder the link named once its
   start's sync was done (`"folder": "skills.d/<id>"`), and every wrapper of the job, on every turn
-  and after a runner restart, binds that folder's skills of its recorded `implementer` list, not
-  the link: a later job's sync that swaps the link changes nothing for its Implementer. The Claude
+  and after a runner restart, binds that folder's skills of the recorded list of the turn's step (its
+  own, else `implementer`'s), not the link: a later job's sync that swaps the link changes nothing for its Implementer. The Claude
   review and the Codex gate read their skills from that folder too, at each review, by their
   recorded lists: `code-review` as `<state dir>/skills.d/<id>/code-review/SKILL.md` (the path
   `review_method` records; `SF_REVIEW_SKILL`, set, is read where it points), the others as `<skill>`
@@ -3474,12 +3489,14 @@ skill"). It is no role's skill, and the snapshot does not hold it.
   An agent without its skill runs without it (the Implementer's job shows `skill_missing`; the
   reviewers and planning go without the method).
 - **The record**: each job's `events.jsonl` gets one `{ "type": "skills", "versions": { <name>:
-  <hash> }, "missing": [<names>], "folder": "skills.d/<id>", "roles": { <role>: [<names>] } }`
-  line at its start (`folder` the folder the job binds, absent with no snapshot; `missing` only
+  <hash> }, "missing": [<names>], "folder": "skills.d/<id>", "roles": { <role>: [<names>] },
+  "steps": { <step>: [<names>] } }` line at its start (`folder` the folder the job binds, absent with no snapshot; `missing` only
   when there are any: the chosen skills absent from the source or the lock file, all of them when
-  either is missing; `roles` each role's list then), and the job's Stream shows it as one line,
+  either is missing; `roles` each role's list then; `steps` the lists the workflow gives its steps,
+  absent when it gives none), and the job's Stream shows it as one line,
   "Skills: implement 4804b46, tdd 667dbdd, …", followed by "missing in the source: <name> (kept the
-  copy)" or "(not available)" and "by role: implementer implement, tdd; claude_review code-review; …". A sync that fails (the
+  copy)" or "(not available)", "by role: implementer implement, tdd; claude_review code-review; …" and
+  "the workflow's own, by step: fix tdd; …". A sync that fails (the
   state directory not writable, say) does not stop the job: its event holds the versions the
   snapshot had and `"error": "<why>"`, never `missing` (a skill is
   missing only when the source or the lock file was seen without it); the Stream adds "the sync

@@ -9,27 +9,32 @@
 // The snapshot, <state dir>/skills, is a link to one folder of <state dir>/skills.d/, each folder a
 // full set: every chosen skill's folder and versions.json ({ <name>: <skillFolderHash> }). A sync
 // (once at each job's start, at sf serve's start and after each change of the choice) compares the
-// lock file's hashes with versions.json (each skill's source folder looked up, never walked): equal,
-// nothing is copied; else a new folder is built (the changed skills from the source, the others from
-// the current snapshot) and the link swapped to it by a rename, so a session
-// never sees a half copy. Two syncs at once each build their own folder; the last swap wins.
+// lock file's hashes with versions.json (each skill's source folder looked up, and walked only for a
+// skill the lock file gives no hash, whose files' hash stands in: filesHash): equal, nothing is copied;
+// else a new folder is built (the changed skills from the source, the others from the current snapshot)
+// and the link swapped to it by a rename, so a session never sees a half copy. Two syncs at once each
+// build their own folder; the last swap wins.
 // A skill absent from the source or the lock file keeps its copy (none when it never had one).
 // A job is pinned to its snapshot and its choice: its skills event records the folder the link
-// named at its start and each role's list, every wrapper of the job binds that folder's skills of
-// the job's Implementer (jobSkills), and the cleanup keeps the folders the jobs not yet archived recorded.
+// named at its start, each role's list and the list of each step that has one of its own in the
+// job's workflow (steps.<id>.skills, stepLists), which its launches use in place of the role's
+// (jobSkills); each turn's wrapper binds that folder's skills of the turn's step (turnStep), and the
+// cleanup keeps the folders the jobs not yet archived recorded.
 // Nothing here writes into the skills' source, ~/.claude or a workspace's checkout, with one
 // exception: the coordinator's column (src/coordinator-skills.ts) changes the skillOverrides key of
 // the coordinator checkout's .claude/settings.local.json, Claude Code's own per-project switch.
-import { randomBytes } from 'node:crypto';
-import { appendFile, cp, mkdir, open, readdir, readFile, readlink, rename, rm, stat, symlink, unlink, utimes, writeFile } from 'node:fs/promises';
+import { createHash, randomBytes } from 'node:crypto';
+import { constants } from 'node:fs';
+import { appendFile, cp, mkdir, open, readdir, readFile, readlink, realpath, rename, rm, stat, symlink, unlink, utimes, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join, relative, resolve } from 'node:path';
 import {
   COORDINATOR, type CoordinatorColumn, coordinatorForClients, coordinatorSkills, type CoordinatorSkills, setCoordinatorSkills, switchCoordinatorSkill,
 } from './coordinator-skills.js';
 import { FactoryError } from './errors.js';
-import { JobStore } from './jobs.js';
-import { chosenSkills, isRole, readRoles, type Role, ROLES, type RoleSkills, rolesOf, SKILL_NAME, withRole, writeRoles } from './skill-roles.js';
+import { type Job, JobStore } from './jobs.js';
+import { chosenSkills, isRole, listOf, readRoles, type Role, ROLES, type RoleSkills, rolesOf, SKILL_NAME, withRole, writeRoles } from './skill-roles.js';
+import { type Group, isGroup, SKILL_STEPS, type Step, type Template } from './workflow-schema.js';
 
 const VERSIONS = 'versions.json';
 const FOLDERS = 'skills.d';
@@ -38,12 +43,31 @@ const FOLDERS = 'skills.d';
 const KEEP_OLD_MS = 7 * 24 * 3600 * 1000;
 // A folder as a job's skills event records it, relative to the state directory: skills.d/<id>.
 const RECORDED = /^skills\.d\/[\w-]+$/;
-// The bytes of a job's events.jsonl read for its skills event, which its start writes among its first lines.
+// A job's skills event starts within this many bytes of its events.jsonl: its start writes it among the first lines (eventsHead).
 const EVENTS_HEAD = 64 * 1024;
 // The most of the <skill> blocks one prompt takes, all together (skillBlocks).
 export const MAX_SKILL_BLOCKS_BYTES = 64 * 1024;
 // The most of a skill's SKILL.md GET api/skills/<name> answers (skillText).
 export const MAX_SKILL_TEXT_BYTES = 256 * 1024;
+
+// The lists a workflow gives the steps whose launches use skills, by step ID.
+type SkillStep = (typeof SKILL_STEPS)[number];
+export type StepSkills = Partial<Record<SkillStep, string[]>>;
+
+// Those lists from a parsed value (anything): each step's own, as a role's is read.
+export function stepsOf(value: unknown): StepSkills {
+  const lists = typeof value === 'object' && value !== null ? value as Record<string, unknown> : {};
+  return Object.fromEntries(SKILL_STEPS.flatMap((step) => {
+    const list = Object.hasOwn(lists, step) ? listOf(lists[step]) : undefined;
+    return list === undefined ? [] : [[step, list]];
+  }));
+}
+
+// The lists of its own a workflow gives the steps, an empty one included.
+export function stepLists(workflow: Pick<Template, 'flow'>): StepSkills {
+  const steps = (group: Group): Step[] => group.children.flatMap((child) => (isGroup(child) ? steps(child) : [child]));
+  return stepsOf(Object.fromEntries(steps(workflow.flow).map((step) => [step.id, step.skills])));
+}
 
 export interface SkillsSync {
   // The hash of each skill the snapshot holds.
@@ -86,15 +110,49 @@ async function lockEntries(env: NodeJS.ProcessEnv): Promise<Record<string, Recor
   }
 }
 
-// The lock file's hash of each of names that has one; undefined when the file or the source
-// folder is missing or the file is not a lock file.
+// The hash of a skill's files, their paths and contents, links followed as its copy follows them;
+// undefined when they cannot be read (a pipe, whose read would wait, among them) or a folder links to
+// one it is in.
+async function filesHash(dir: string): Promise<string | undefined> {
+  const hash = createHash('sha256');
+  const visit = async (path: string, above: readonly string[]): Promise<void> => {
+    const found = await stat(path);
+    if (found.isDirectory()) {
+      const folder = await realpath(path);
+      if (above.includes(folder)) {
+        throw new Error('A folder links to one it is in.');
+      }
+      for (const name of (await readdir(path)).sort()) {
+        await visit(join(path, name), [...above, folder]);
+      }
+      return;
+    }
+    if (!found.isFile()) {
+      throw new Error('Not a file.');
+    }
+    const bytes = await readFile(path);
+    hash.update(`${relative(dir, path)}\0${bytes.length}\0`).update(bytes);
+  };
+  return visit(dir, []).then(() => hash.digest('hex'), () => undefined);
+}
+
+// The hash of each of names the lock file lists: its own, else (a skill installed from a local folder
+// has none there) its files' (filesHash); undefined when the file or the source folder is missing or
+// the file is not a lock file.
 async function sourceHashes(env: NodeJS.ProcessEnv, names: readonly string[]): Promise<Record<string, string> | undefined> {
   const skills = await lockEntries(env);
   if (skills === undefined || !(await isFolder(skillsSource(env).dir))) {
     return undefined;
   }
-  const hash = (name: string): unknown => (Object.hasOwn(skills, name) ? skills[name]?.skillFolderHash : undefined);
-  return Object.fromEntries(names.flatMap((name) => (typeof hash(name) === 'string' && hash(name) !== '' ? [[name, hash(name) as string]] : [])));
+  const hashes: Record<string, string> = {};
+  for (const name of names.filter((listed) => Object.hasOwn(skills, listed))) {
+    const own = skills[name]?.skillFolderHash;
+    const hash = typeof own === 'string' && own !== '' ? own : await filesHash(join(skillsSource(env).dir, name));
+    if (hash !== undefined) {
+      hashes[name] = hash;
+    }
+  }
+  return hashes;
 }
 
 // The current snapshot: the folder its link names, read once so the copies taken from it match its
@@ -129,13 +187,13 @@ const cause = (error: unknown): string => (error instanceof Error ? error.messag
 const isFolder = async (path: string): Promise<boolean> => (await stat(path).catch(() => undefined))?.isDirectory() === true;
 
 // Brings the snapshot up to the source for every skill some role chose (the choice read from
-// skill-roles.json once, here), as the header says; what it then holds and what is missing, with the
-// choice and the folder that holds those skills (SkillsSync). A skill no role chose is left out: a
-// snapshot that holds one is replaced by a new folder without it. A failure past the reads is a
-// SyncFailed carrying the current snapshot's pair.
-export async function syncSkills(stateDir: string, env: NodeJS.ProcessEnv = process.env): Promise<SkillsSync> {
+// skill-roles.json once, here) or a list of steps holds, as the header says; what it then holds and
+// what is missing, with the choice and the folder that holds those skills (SkillsSync). Any other
+// skill is left out: a snapshot that holds one is replaced by a new folder without it. A failure past
+// the reads is a SyncFailed carrying the current snapshot's pair.
+export async function syncSkills(stateDir: string, env: NodeJS.ProcessEnv = process.env, steps: StepSkills = {}): Promise<SkillsSync> {
   const roles = await readRoles(stateDir);
-  const names = chosenSkills(roles);
+  const names = [...new Set([...chosenSkills(roles), ...Object.values(steps).flat()])];
   const hashes = (await sourceHashes(env, names)) ?? {};
   const current = await currentSnapshot(stateDir);
   try {
@@ -164,7 +222,7 @@ async function rebuild(
     }
   }
   const result = (folder: string | undefined): SkillsSync => ({ versions, missing: names.filter((name) => missing.has(name)), roles, folder });
-  // A skill the snapshot holds that no role chose now: a new folder without it, though nothing else changed.
+  // A skill the snapshot holds that nothing chose now: a new folder without it, though nothing else changed.
   const dropped = Object.keys(current.versions).filter((name) => !names.includes(name));
   if (changed.length === 0 && dropped.length === 0) {
     return result(current.folder);
@@ -226,32 +284,48 @@ async function pinnedFolders(stateDir: string): Promise<Set<string>> {
   return pinned;
 }
 
+// The first EVENTS_HEAD bytes of an events.jsonl and the rest of the line they end in, however long:
+// a skills event has no limit (the steps' lists and their skills' versions).
+async function eventsHead(events: string): Promise<string> {
+  const handle = await open(events, 'r');
+  try {
+    const chunks: Buffer[] = [];
+    for (let at = 0; ;) {
+      const { buffer, bytesRead } = await handle.read(Buffer.alloc(EVENTS_HEAD), 0, EVENTS_HEAD, at);
+      const chunk = buffer.subarray(0, bytesRead);
+      const end = at < EVENTS_HEAD ? -1 : chunk.indexOf('\n');
+      chunks.push(end < 0 ? chunk : chunk.subarray(0, end));
+      at += bytesRead;
+      if (bytesRead === 0 || end >= 0) {
+        return Buffer.concat(chunks).toString('utf8');
+      }
+    }
+  } finally {
+    await handle.close();
+  }
+}
+
 // What a job's skills event recorded: the folder (skills.d/<id>; none for a job started before the
-// event recorded it, or with no snapshot then) and the roles' lists (none for a job started before
-// the event recorded them); nothing without the event or without events.jsonl.
-async function recorded(events: string): Promise<{ folder?: string; roles?: RoleSkills }> {
+// event recorded it, or with no snapshot then), the roles' lists (none for a job started before the
+// event recorded them) and the steps' own; nothing without the event or without events.jsonl.
+async function recorded(events: string): Promise<{ folder?: string; roles?: RoleSkills; steps?: StepSkills }> {
   let head: string;
   try {
-    const handle = await open(events, 'r');
-    try {
-      const { buffer, bytesRead } = await handle.read(Buffer.alloc(EVENTS_HEAD), 0, EVENTS_HEAD, 0);
-      head = buffer.subarray(0, bytesRead).toString('utf8');
-    } finally {
-      await handle.close();
-    }
+    head = await eventsHead(events);
   } catch { // no events.jsonl, or one that cannot be read: nothing recorded
     return {};
   }
   for (const line of head.split('\n')) {
     try {
-      const record = JSON.parse(line) as { type?: unknown; folder?: unknown; roles?: unknown };
+      const record = JSON.parse(line) as { type?: unknown; folder?: unknown; roles?: unknown; steps?: unknown };
       if (record.type === 'skills') {
         return {
           ...(typeof record.folder === 'string' && RECORDED.test(record.folder) ? { folder: record.folder } : {}),
           ...(typeof record.roles === 'object' && record.roles !== null ? { roles: rolesOf({ roles: record.roles }) } : {}),
+          steps: stepsOf(record.steps),
         };
       }
-    } catch { // an empty line, or one cut at the end of the head: not the skills event
+    } catch { // an empty line, or a last one not written whole: not the skills event
     }
   }
   return {};
@@ -259,24 +333,41 @@ async function recorded(events: string): Promise<{ folder?: string; roles?: Role
 
 // A job's skills (events: its events.jsonl): the folder its skills event recorded at its start, so a
 // later sync never changes the skills of a job under way (the link when the event recorded none or
-// that folder is gone), and the roles' lists it recorded (each role's default for a job started
-// before they were recorded: the skills it ran with then).
-export async function jobSkills(stateDir: string, events: string): Promise<{ folder: string; roles: RoleSkills }> {
-  const { folder, roles } = await recorded(events);
-  return { folder: folder !== undefined && (await isFolder(join(stateDir, folder))) ? join(stateDir, folder) : skillsSnapshot(stateDir), roles: roles ?? rolesOf(undefined) };
+// that folder is gone), and the lists it recorded: each role's (its default for a job started before
+// they were recorded: the skills it ran with then) and, under its own ID, each step's own. A
+// reviewer's role and step have one name: its step's list, when it has one, is the one here.
+export interface JobSkills {
+  folder: string;
+  roles: RoleSkills & StepSkills;
 }
 
-// The folders of the Implementer's skills its wrapper binds: of the job's pinned folder and its
-// recorded list (jobSkills); without a job, of the snapshot's link and the choice now.
-export async function implementerSkills(stateDir: string, events?: string): Promise<string[]> {
-  const { folder, roles } = events !== undefined ? await jobSkills(stateDir, events) : { folder: skillsSnapshot(stateDir), roles: await readRoles(stateDir) };
-  return roles.implementer.map((name) => join(folder, name));
+export async function jobSkills(stateDir: string, events: string): Promise<JobSkills> {
+  const { folder, roles, steps } = await recorded(events);
+  return { folder: folder !== undefined && (await isFolder(join(stateDir, folder))) ? join(stateDir, folder) : skillsSnapshot(stateDir), roles: { ...(roles ?? rolesOf(undefined)), ...steps } };
+}
+
+// The Implementer's step a turn of a job belongs to: MR text for the turn that writes it, Implement
+// until the first Fix is applied, then Fix. A message's and a merge conflict's turns go on with the
+// step that wrote last, as the workflow's routes for a message do (owns_implement, owns_fix).
+export type TurnStep = Extract<SkillStep, 'implement' | 'fix' | 'mr_text'>;
+export const turnStep = (job: Pick<Job, 'last_applied_fix'>, mrText = false): TurnStep => (mrText ? 'mr_text' : job.last_applied_fix === undefined ? 'implement' : 'fix');
+
+// The Implementer's skills in one of its steps: the step's own list, else its role's.
+export const turnSkills = ({ roles }: Pick<JobSkills, 'roles'>, step: TurnStep): string[] => roles[step] ?? roles.implementer;
+
+// The folders of the Implementer's skills its wrapper binds: a job's (events), of its pinned folder
+// and the recorded list of the turn's step (jobSkills); without a job, of the snapshot's link and the
+// choice now.
+export async function implementerSkills(stateDir: string, events?: string, step: TurnStep = 'implement'): Promise<string[]> {
+  const skills = events !== undefined ? await jobSkills(stateDir, events) : { folder: skillsSnapshot(stateDir), roles: await readRoles(stateDir) };
+  return turnSkills(skills, step).map((name) => join(skills.folder, name));
 }
 
 // Where a sync's warning goes: env (the source), job (its workspace/ticket, at the start of the
-// line) and log (the job's runner.log, appended to); stderr always.
+// line) and log (the job's runner.log, appended to); stderr always. steps: the job's steps' own lists.
 export interface SyncLog {
   env?: NodeJS.ProcessEnv;
+  steps?: StepSkills;
   job?: string;
   log?: string;
 }
@@ -296,7 +387,7 @@ async function warn(text: string, { job, log }: SyncLog): Promise<void> {
 async function syncAndWarn(stateDir: string, options: SyncLog): Promise<SkillsSync> {
   const env = options.env ?? process.env;
   try {
-    const result = await syncSkills(stateDir, env);
+    const result = await syncSkills(stateDir, env, options.steps);
     if (result.missing.length > 0) {
       await warn(`skills missing in ${skillsSource(env).dir} or its lock file: ${result.missing.join(', ')}; the snapshot keeps the copies it has`, options);
     }
@@ -315,10 +406,11 @@ export async function serveSkills(stateDir: string, env: NodeJS.ProcessEnv = pro
 
 // The skills event of a job: the versions it used, the missing skills when there are any, the
 // folder its Implementer's wrappers bind (skills.d/<id>, the link's target then; none without a
-// snapshot) and each role's list then (roles). The reviewers read their skills from that folder, at each review.
+// snapshot), each role's list then (roles) and the lists the job's workflow gives its steps (steps,
+// when it gives any). The reviewers read their skills from that folder, at each review.
 // error: why the sync failed (its cause); versions are then the snapshot's as it was, and missing is never given
 // (a skill is missing only when the source or the lock file was seen without it).
-export type SkillsEvent = { type: 'skills'; versions: Record<string, string>; missing?: string[]; folder?: string; error?: string; roles?: RoleSkills };
+export type SkillsEvent = { type: 'skills'; versions: Record<string, string>; missing?: string[]; folder?: string; error?: string; roles?: RoleSkills; steps?: StepSkills };
 
 // A job's start: syncs the snapshot and records what the job uses, its one skills event: exactly the
 // pair the sync returned (SkillsSync: the choice it read, the folder that holds those skills and its
@@ -343,17 +435,21 @@ export async function recordSkills(stateDir: string, append: (record: SkillsEven
   await append({
     type: 'skills', versions: used.versions, ...(missing.length > 0 ? { missing } : {}),
     ...(folder !== undefined && RECORDED.test(folder) ? { folder } : {}), ...(error !== undefined ? { error } : {}), roles: used.roles,
+    ...(Object.keys(options.steps ?? {}).length > 0 ? { steps: options.steps } : {}),
   });
 }
 
 // The job page's line of a skills event: the versions, the missing skills, a failed sync, then each
-// role's list when the event recorded them.
+// role's list when the event recorded them and each step's own.
 export function skillsText(record: Omit<SkillsEvent, 'type'>): string {
   const used = Object.entries(record.versions).map(([name, hash]) => `${name} ${hash.slice(0, 7)}`);
   const missing = (record.missing ?? []).map((name) => `${name} (${Object.hasOwn(record.versions, name) ? 'kept the copy' : 'not available'})`);
   const failed = record.error === undefined ? '' : `; the sync failed (${record.error}), the snapshot as it was`;
-  const roles = record.roles === undefined ? '' : `; by role: ${ROLES.map((role) => `${role} ${record.roles![role].join(', ') || 'none'}`).join('; ')}`;
-  return `Skills: ${used.length > 0 ? used.join(', ') : 'none'}${missing.length > 0 ? `; missing in the source: ${missing.join(', ')}` : ''}${failed}${roles}.`;
+  const lists = (names: readonly string[], of: Partial<Record<string, string[]>>): string => names.map((name) => `${name} ${of[name]!.join(', ') || 'none'}`).join('; ');
+  const roles = record.roles === undefined ? '' : `; by role: ${lists(ROLES, record.roles)}`;
+  const own = SKILL_STEPS.filter((step) => record.steps?.[step] !== undefined);
+  const steps = own.length === 0 ? '' : `; the workflow's own, by step: ${lists(own, record.steps!)}`;
+  return `Skills: ${used.length > 0 ? used.join(', ') : 'none'}${missing.length > 0 ? `; missing in the source: ${missing.join(', ')}` : ''}${failed}${roles}${steps}.`;
 }
 
 // The front matter's description of a SKILL.md (one line, quotes taken off); null without one.
@@ -372,19 +468,35 @@ export interface InstalledSkill {
   description: string | null;
 }
 
+// The text of a file, a link followed; undefined for one that cannot be read and for anything but a
+// file. Opened without waiting: a pipe's open would wait for a writer.
+async function fileText(path: string): Promise<string | undefined> {
+  const handle = await open(path, constants.O_RDONLY | constants.O_NONBLOCK).catch(() => undefined);
+  try {
+    return (await handle?.stat())?.isFile() === true ? await handle!.readFile('utf8') : undefined;
+  } catch { // a read that failed: no text
+    return undefined;
+  } finally {
+    await handle?.close();
+  }
+}
+
 // The installed skills by name, read from the source and its lock file only; none without either.
 export async function installedSkills(env: NodeJS.ProcessEnv = process.env): Promise<InstalledSkill[]> {
   const entries = (await lockEntries(env)) ?? {};
   const text = (value: unknown): string | null => (typeof value === 'string' && value !== '' ? value : null);
   const skills: InstalledSkill[] = [];
   for (const name of Object.keys(entries).filter((entry) => SKILL_NAME.test(entry)).sort()) {
-    const file = await readFile(join(skillsSource(env).dir, name, 'SKILL.md'), 'utf8').catch(() => undefined);
+    const file = await fileText(join(skillsSource(env).dir, name, 'SKILL.md'));
     if (file !== undefined) {
       skills.push({ name, source: text(entries[name]?.source), updated: text(entries[name]?.updatedAt), description: descriptionOf(file) });
     }
   }
   return skills;
 }
+
+// The names a workflow's skills lists may hold (src/workflow.ts's SkillMembers): the installed skills'.
+export const skillMembers = async (env: NodeJS.ProcessEnv = process.env): Promise<ReadonlySet<string>> => new Set((await installedSkills(env)).map((skill) => skill.name));
 
 // sf skills and GET api/skills: the installed skills, each role's list, the chosen skills that
 // are not installed, and the coordinator's column (src/coordinator-skills.ts, read from its file

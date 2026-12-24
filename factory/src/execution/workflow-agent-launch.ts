@@ -55,7 +55,7 @@ import { bindableFile, GuardRefusal, type ProtectedPathPolicy, protectedMounts, 
 import { configDir, loadRegistry } from '../registry.js';
 import { claudeConfigDir, hiding, mountPoint, pathDenials, USER_SETTINGS_WEAKEN_SANDBOX } from '../sandbox-denials.js';
 import { listedEntries } from '../sandbox-restart.js';
-import { jobSkills } from '../skills.js';
+import { jobSkills, turnSkills, turnStep } from '../skills.js';
 import { within } from '../test-command.js';
 import { filterSupports } from '../seccomp.js';
 import { stepHandler } from './workflow-dispatch-adapters.js';
@@ -638,8 +638,8 @@ export async function agentLaunchFor(ports: WorkflowPorts, job: Job, role: Agent
   return {
     agentLaunch: {
       context, jobDir, worktree: job.worktree, stateDir: config.stateDir, configDir: configDir(), env: process.env,
-      // The Implementer's chosen skills that exist, as the classic wrapper binds them (a missing one is the job's skill_missing, never a refusal).
-      bwrapPath: findBwrap(), sandboxOn: config.sandbox !== undefined, skills: WRITE_ROLES.includes(role) ? named(recorded?.roles.implementer ?? []).filter(existsSync) : [],
+      // The skills of the Implementer's step that exist, as the classic wrapper binds them (a missing one is the job's skill_missing, never a refusal).
+      bwrapPath: findBwrap(), sandboxOn: config.sandbox !== undefined, skills: recorded !== undefined && WRITE_ROLES.includes(role) ? named(turnSkills(recorded, turnStep(job, role === 'mr_text'))).filter(existsSync) : [],
       skillSources: [...new Set([...named(Object.values(recorded?.roles ?? {}).flat()), ...(config.reviewSkill === undefined ? [] : [config.reviewSkill]), ports.store.jobs.lastReviewSkillDir(job.workspace, job.ticket)])],
       // The grant as the claim froze it for the approved text (the approval is checked at the claim: the Fix sections the run appends later change the Task's sha256, never the grant).
       grant: job.workflow_write_grant, denials, denialsAgain: buildDenials, ...(pinned !== undefined ? { pinned } : {}),
@@ -710,9 +710,10 @@ export async function prepareGuardedLaunch(launch: AgentLaunch, hidden: readonly
   let policy: ProtectedPathPolicy;
   let files: string[], skills: StepSkills | undefined;
   const out = join(scratch.tmp, 'out');
+  const skillsFolder = join(scratch.config, 'skills');
   try {
     skills = await prepareWorkflowStepSkills(launch, scratch);
-    const restore = [...(launch.pinned !== undefined ? [] : launch.skills).map((skill) => ({ source: skill, target: join(scratch.config, 'skills', basename(skill)) })), ...inputs.map((path) => ({ source: path, target: path }))];
+    const restore = [...(launch.pinned !== undefined ? [] : launch.skills).map((skill) => ({ source: skill, target: join(skillsFolder, basename(skill)) })), ...inputs.map((path) => ({ source: path, target: path }))];
     policy = await protectedPaths({ ...launch, workspace: context.workspace, home, role: context.role, restore, scratch: scratch.dir, denyWrite: launch.denials!.denyWrite, skillPolicy: skills?.policy });
     files = HOST_FILES[vendor].map((name) => join(hostConfig, name)).filter(bindableFile);
     await mkdir(out, { mode: 0o700 });
@@ -740,7 +741,7 @@ export async function prepareGuardedLaunch(launch: AgentLaunch, hidden: readonly
       return [
         '--die-with-parent', '--unshare-pid', '--new-session', ...(vendor === 'codex' ? ['--seccomp', '3'] : []),
         '--ro-bind', '/', '/', '--dev', '/dev', '--proc', '/proc', '--tmpfs', '/tmp',
-        ...protectedMounts(policy), ...[scratch.tmp, ...binds].flatMap((path) => ['--bind', path, path]),
+        ...(launch.pinned === undefined && WRITE_ROLES.includes(context.role) ? ownSkillsMounts(policy, skillsFolder) : protectedMounts(policy)), ...[scratch.tmp, ...binds].flatMap((path) => ['--bind', path, path]),
         ...runtime.flatMap((path) => ['--ro-bind', path, path]), ...denied.flatMap((path) => hiding(path)),
         ...files.flatMap((path) => ['--ro-bind', path, join(scratch.config, basename(path))]),
         // The prototype's private copy, read-only, after every writable bind.
@@ -751,6 +752,13 @@ export async function prepareGuardedLaunch(launch: AgentLaunch, hidden: readonly
     command: (executable, args) => guardedCommand(nonce, executable, args, copy?.name),
     dispose: () => scratch.end().finally(() => skills?.dispose()).finally(() => copy?.dispose()),
   };
+}
+
+// The policy's mounts of a pinless launch in one of WRITE_ROLES, which share one scratch: folder (the scratch configuration's skills) is an
+// empty tmpfs with this step's skills alone, then read-only, as the classic wrapper's: no skill an earlier turn left there is seen.
+function ownSkillsMounts(policy: ProtectedPathPolicy, folder: string): string[] {
+  const skills = policy.restore.filter((entry) => within(entry.target, folder));
+  return [...protectedMounts({ ...policy, restore: policy.restore.filter((entry) => !skills.includes(entry)) }), '--tmpfs', folder, ...skills.flatMap((entry) => ['--ro-bind', entry.source, entry.target]), '--remount-ro', folder];
 }
 
 // The launch copy's source for its read-only bind, checked against the wrapper's writable binds (writable: their sources): the

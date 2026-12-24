@@ -22,16 +22,18 @@
 // with its parent's ID, and a condition as words, so the page's types (web/types.d.ts) stay
 // finite for their check against these.
 import { isMap, isSeq, LineCounter, parseDocument, stringify, type YAMLMap } from 'yaml';
-import { type Config, DEFAULT_E2E_TIMEOUT_MS, DEFAULT_TEST_TIMEOUT_MS, loadConfig, type SourcedSetting } from './config.js';
+import { type Config, DEFAULT_E2E_TIMEOUT_MS, DEFAULT_TEST_TIMEOUT_MS, loadConfig, type SourcedSetting, stateDir } from './config.js';
 import { declaredPolicy, declaredRevision, planningOf } from './dashboard-workflow-planning.js';
 import { DEFAULT_QUEUE_MIN_DISK_GB, DEFAULT_QUEUE_MIN_MEMORY_GB, defaultQueueMaxLoad } from './machine-resources.js';
 import { configDir, loadRegistry, WORKSPACE_NAME_PATTERN, type WorkspaceEntry } from './registry.js';
 import { type LoadedWorkflow, loadWorkflow, WorkflowError } from './workflow.js';
 import { isBackward, isCommandTransition, type Path, place } from './workflow-graph.js';
 import {
-  APPROVAL_STAGE, type Cap, type CapSetting, type FLOORS, isGroup, type Limits, type Node, PATCH_FIELDS, PLAN_REVISION_STAGE, type Predicate, REQUEST_STAGE, type Status, type Step, TASK_CHECK_STAGE,
+  APPROVAL_STAGE, type Cap, type CapSetting, type FLOORS, isGroup, type Limits, type Node, PATCH_FIELDS, PLAN_REVISION_STAGE, type Predicate, REQUEST_STAGE, SKILL_STEPS, type Status, type Step, TASK_CHECK_STAGE,
   type Template,
 } from './workflow-schema.js';
+import { readRoles, type RoleSkills, rolesOf } from './skill-roles.js';
+import { skillMembers } from './skills.js';
 import { settingsLabel, SHARED_FILE } from './workflow-source.js';
 
 // A group: its kind, a parallel group's join rule (null for a sequential one) and the group it is
@@ -50,7 +52,10 @@ export type WorkflowViewFile = 'shared' | 'overlay';
 
 // A step as the page shows it. model and effort: the step's literal, or null, with where each comes
 // from (WorkflowViewSource); model_in and effort_in: the settings file that set the step's own value,
-// null for the template's and for a step without one; an effort or a lock that is not a plain name (PLAIN_NAME: a path, say)
+// null for the template's and for a step without one; skills: what the step's launch uses, its own list (skills_from
+// step, skills_in the settings file that set it, null for the template's) or its role's from Settings >
+// Skills (role), null and no skill for a step whose launch uses none (SKILL_STEPS); an effort or a lock
+// that is not a plain name (PLAIN_NAME: a path, say)
 // and a model without a model ID's shape (MODEL_ID) are NOT_SHOWN instead; executor_kind: the executor binding's kind; when: the condition in words
 // (conditionText); escalate as the step declares it; optional and enabled with their defaults
 // (false, true). origin: template for a step of the template, inserted for one an overlay's
@@ -82,6 +87,8 @@ export type WorkflowViewStep = {
   session: 'fresh' | { resume: string } | null;
   escalate: boolean | null;
   skills: string[];
+  skills_from: 'step' | 'role' | null;
+  skills_in: WorkflowViewFile | null;
   principles: string[];
   timeout_ms: number | null;
   budget: { cost_usd: number | null; codex_tokens: number | null } | null;
@@ -216,7 +223,7 @@ export type WorkflowCheckSettings = {
 export type WorkflowViewConfig = Pick<Config,
   | 'model' | 'maxTurns' | 'turnLimitContinues' | 'fixSession' | 'maxIterations' | 'reviewModel' | 'reviewEffort' | 'reviewMaxTurns' | 'codexModel' | 'codexEffort'
   | 'gateTimeoutMs' | 'gateMaxTokens' | 'gateMaxRounds' | 'testTimeoutMs' | 'testLane' | 'e2eTimeoutMs' | 'handoff' | 'taskCheckAuto' | 'taskCheckMaxTurns'
-  | 'taskCheckCodex' | 'maxJobs' | 'queueMaxLoad' | 'queueMinMemoryGb' | 'queueMinDiskGb' | 'sources'>;
+  | 'taskCheckCodex' | 'maxJobs' | 'queueMaxLoad' | 'queueMinMemoryGb' | 'queueMinDiskGb' | 'sources'> & Partial<Pick<Config, 'stateDir'>>;
 
 // The plan check's inherited settings of sf serve's Config, with Config.sources telling a value the
 // environment sets from a default one (without sources, each counts as a default).
@@ -360,11 +367,21 @@ function stepsOf(node: Node, into = new Map<string, Step>()): Map<string, Step> 
 }
 
 // The workflow projected, the template's own steps (undefined when the loaded workflow has no
-// template layer: every step then counts as the template's, with its own condition) and the settings
-// file that set a value of it.
-type Projected = { workflow: Template; template: ReadonlyMap<string, Step> | undefined; fileOf: (path: Path) => WorkflowViewFile | null };
+// template layer: every step then counts as the template's, with its own condition), the settings
+// file that set a value of it and each role's skills.
+type Projected = { workflow: Template; template: ReadonlyMap<string, Step> | undefined; fileOf: (path: Path) => WorkflowViewFile | null; roles: RoleSkills };
 
-function stepView(value: Step, path: Path, parent: string, { workflow, template, fileOf }: Projected): WorkflowViewStep {
+// A step's skills (WorkflowViewStep): the reviewers' steps have their roles' names, the others are the Implementer's.
+function skillsOf(value: Step, handler: string | undefined, path: Path, { fileOf, roles }: Projected): Pick<WorkflowViewStep, 'skills' | 'skills_from' | 'skills_in'> {
+  if (!(SKILL_STEPS as readonly unknown[]).includes(handler)) {
+    return { skills: [], skills_from: null, skills_in: null };
+  }
+  return value.skills !== undefined ? { skills: [...value.skills], skills_from: 'step', skills_in: fileOf([...path, 'skills']) }
+    : { skills: [...roles[handler === 'claude_review' || handler === 'codex_gate' ? handler : 'implementer']], skills_from: 'role', skills_in: null };
+}
+
+function stepView(value: Step, path: Path, parent: string, projected: Projected): WorkflowViewStep {
+  const { workflow, template, fileOf } = projected;
   const ownIn = (field: 'model' | 'effort'): WorkflowViewFile | null => (typeof value[field] === 'string' ? fileOf([...path, field]) : null);
   const executor = Object.hasOwn(workflow.bindings.executors ?? {}, value.executor) ? workflow.bindings.executors![value.executor] : undefined;
   const action = Object.hasOwn(workflow.bindings.actions ?? {}, value.action) ? workflow.bindings.actions![value.action] : undefined;
@@ -379,7 +396,7 @@ function stepView(value: Step, path: Path, parent: string, { workflow, template,
     model: modelOrNull(value.model) ?? null, model_from: sourceOf(value, 'model', workflow), model_in: ownIn('model'),
     effort: plainOrNull(value.effort) ?? null, effort_from: sourceOf(value, 'effort', workflow), effort_in: ownIn('effort'), when: value.when === undefined ? null : conditionText(value.when),
     session: value.session === undefined ? null : sessionCopy(value.session), escalate: value.escalate ?? null,
-    skills: [...(value.skills ?? [])], principles: [...(value.principles ?? [])], timeout_ms: value.timeout_ms ?? null,
+    ...skillsOf(value, action?.handler, path, projected), principles: [...(value.principles ?? [])], timeout_ms: value.timeout_ms ?? null,
     budget: value.budget === undefined ? null : budgetCopy(value.budget),
     optional: value.optional ?? false, enabled: value.enabled ?? true, floor: value.floor ?? null, command: value.command ?? null, lock: plainOrNull(value.lock) ?? null,
     ports: [...(value.ports ?? [])],
@@ -650,15 +667,16 @@ const settingsFileOf = (loaded: LoadedWorkflow) => (path: Path): WorkflowViewFil
 // (loaded.layers()), with the template's planning, its caps resolved from the workspace's registry
 // entry and the plan check's policy with the values it inherits from sf serve's Config
 // (workflowCheckSettings), the settings referenced with their values and sources (settingsOf) and
-// each transition's cap resolved. A value a settings file set names that file (settingsFileOf). The Workflow
+// each transition's cap resolved. A value a settings file set names that file (settingsFileOf). roles:
+// each role's skills, which a step without a list of its own uses. The Workflow
 // page's read and the editor's Preview and Save (src/workflow-overlay.ts) answer the same projection.
-export function projectWorkflowView(workspace: string, loaded: LoadedWorkflow, entry: WorkspaceEntry, config: WorkflowViewConfig): WorkflowViewProjection {
+export function projectWorkflowView(workspace: string, loaded: LoadedWorkflow, entry: WorkspaceEntry, config: WorkflowViewConfig, roles: RoleSkills = rolesOf(undefined)): WorkflowViewProjection {
   const { workflow } = loaded;
   const templateLayer = loaded.layers().find((layer) => layer.layer === 'template');
   const edges = transitionsOf(workflow, config);
   const shownLimits = limitsOf(workflow.limits);
   const yaml = stringify(definition(workflow, edges, shownLimits), { indent: 2, lineWidth: 0 });
-  const projected: Projected = { workflow, template: templateLayer === undefined ? undefined : stepsOf(templateLayer.workflow.flow), fileOf: settingsFileOf(loaded) };
+  const projected: Projected = { workflow, template: templateLayer === undefined ? undefined : stepsOf(templateLayer.workflow.flow), fileOf: settingsFileOf(loaded), roles };
   return {
     workspace, state: 'ok', template_id: workflow.id, schema_version: workflow.schema_version, overlay: loaded.overlay !== undefined, shared: loaded.shared !== undefined,
     planning: workflow.planning === undefined ? null : planningOf(workflow.planning, entry, workflowCheckSettings(config), projected.fileOf),
@@ -669,7 +687,7 @@ export function projectWorkflowView(workspace: string, loaded: LoadedWorkflow, e
 async function selection(workspace: string, configRoot: string, entry: WorkspaceEntry, config: WorkflowViewConfig): Promise<WorkflowViewSelection> {
   let loaded: LoadedWorkflow;
   try {
-    loaded = await loadWorkflow(workspace, configRoot, undefined, undefined, { rounds: entry.plan_revision?.rounds });
+    loaded = await loadWorkflow(workspace, configRoot, undefined, undefined, { rounds: entry.plan_revision?.rounds }, () => skillMembers());
   } catch (error) {
     if (!(error instanceof WorkflowError)) {
       // The answer names no cause; the log only the error's kind, never its message.
@@ -677,7 +695,7 @@ async function selection(workspace: string, configRoot: string, entry: Workspace
     }
     return { workspace, state: 'invalid', diagnostic: diagnosticOf(error, workspace) };
   }
-  return projectWorkflowView(workspace, loaded, entry, config);
+  return projectWorkflowView(workspace, loaded, entry, config, await readRoles(config.stateDir ?? stateDir()));
 }
 
 // The workspace the page shows when none is named: this one when it is registered, else the first.

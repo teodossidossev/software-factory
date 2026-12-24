@@ -6,6 +6,10 @@ opens and merges the pull requests, and updates the installed factory between ti
 jobs (the Implementer, the Claude review, the Codex gate, the Task check) do not follow this
 runbook: they follow `factory/HANDBOOK.md`.
 
+What the factory is for, and the chat's part in it, stands in [docs/VISION.md](../VISION.md): you are
+one more user of the factory. The decisions stay with the user, and what you do by hand again and
+again belongs in the factory.
+
 These rules come from the user. They are kept here so they survive a lost session memory. When a
 rule changes, change it here, through a pull request like any other change.
 
@@ -147,14 +151,19 @@ rule changes, change it here, through a pull request like any other change.
   the merge, the branch's deletion and the archive of its job and Task file. While a landing's check
   runs, merge nothing else: the check would have to run again. By hand, when a landing stopped:
   1. Do not edit its `mr.md`: the push must carry exactly the prepared commit's message (SF-080).
-  2. `sf mr create software-factory <ticket>`, then `sf mr merge software-factory <ticket>`.
-  3. Only after the merge succeeded: reset the job, move its Task file to
-     `.software-factory/archive/` (the merge already deleted the remote branch), then `sf update`,
-     which drains the running jobs, pulls, builds, typechecks, restarts the service and runs
-     `sf smoke` (it must say `smoke: PASS`); a failed build rolls back by itself and says
-     `update_failed`. Then run the full test suite (`npm test` in `factory/` of the coordinator's
-     checkout of `main`) in the background; if it fails, hold the queue (`sf queue hold`) and tell
-     the user.
+  2. `sf mr create software-factory <ticket> --commit <prepared commit, the full OID>` (a job of the
+     workflow engine pushes only with it), then `sf mr merge software-factory <ticket>`. When the job
+     stopped because the prepared change differs from the reviewed one, read that difference first.
+     The merge runs the whole tests on the merge, unless the job already passed them on the same
+     tree.
+  3. Only after the merge succeeded: `sf handed-done software-factory <ticket> --merged`. It closes
+     the job and moves its Task file to `.software-factory/archive/`; the merge already deleted the
+     remote branch.
+- `sf update` puts what landed into force: it drains the running jobs, pulls, builds, typechecks,
+  restarts the service and runs `sf smoke` (it must say `smoke: PASS`); a failed build rolls back by
+  itself and says `update_failed`. It throws away a whole test run that is under way, so start it
+  between two runs, and not while a plan check runs. Rebuild your checkout afterwards
+  (`node scripts/build.mjs` in `factory/`).
 - Add a new key to `workspaces.json` or `auth.env` only when no job that started before the install
   update is still running: a runner keeps the code it started with, and an unknown key stops it.
   Check it before the edit: every `cli.js run` process in `ps -eo pid,lstart,args` started after
@@ -164,11 +173,15 @@ rule changes, change it here, through a pull request like any other change.
   decision, send a message or press Go on, read what the installed version does
   (`git -C ~/.local/lib/software-factory log -1`): on 2026-12-23 an answer moved a job to the classic
   engine although the repair was already on main. Install a fix for lost time at once.
-- A merge check that fails on main (a conflict, or the test command on the merge) leaves the job
-  `pushed`, where `sf say` does not reach it. Fix it on the merge request's branch: one
-  fast-forward commit by a fresh subagent (typecheck, check-code and the tests of the files it
-  touches, then check-code on a scratch merge with `origin/main`), read by you before the next
-  `sf mr merge` (SF-337 on 2026-12-04: `turns.ts` over the 800-line limit once merged).
+- A merge check that fails on main (a conflict, or the test command on the merge, twice) goes back to
+  the job's own Implementer by itself: a conflict turn or a Fix, the reviews, the tests, and the
+  same merge request (SF-499-3). Leave it alone. Only when that recovery is refused
+  (`workflow_recovery_invalid`, `landing_rollback_failed`) the job stays `pushed`, where `sf say`
+  does not reach it. Then fix it on the merge request's branch: one fast-forward commit by a fresh
+  subagent (typecheck, check-code and the tests of the files it touches, then check-code on a
+  scratch merge with `origin/main`), read by you before the next `sf mr merge`.
+- A change that Git alone moved onto a newer main lands by itself (SF-531). One that holds the
+  resolution of a conflict no reviewer saw waits for the user.
 - Landings no longer pause the running jobs (since the machine-wide test lane, SF-348): a job's
   test run waits for a merge check by itself, and a pause would throw away the turn or round in
   progress.

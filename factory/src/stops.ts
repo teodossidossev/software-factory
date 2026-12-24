@@ -386,9 +386,9 @@ const SETTLE_REASON = `only while a stop waits for you to settle findings (${STO
 // Why a job at work on the workflow engine takes no message, by state: a message there has no route
 // on the workflow, and the page offers none that would move the run to the classic engine (ADR 0006).
 const WORKFLOW_SAY_OFF: Readonly<Partial<Record<JobState, string>>> = {
-  working: 'pause the job first; Resume then sends the message.',
   awaiting_review: 'the reviewers are at work; send the message when the reviews end.',
 };
+const WORKING_GOON_REASON = 'the agent is already working.';
 const workflowSayOff = (job: Job, facts: JobFacts): string => (facts.engine === 'workflow' ? WORKFLOW_SAY_OFF[job.state] ?? '' : '');
 
 // Why an action is unavailable for the job, or ''. The factory's own guards decide again.
@@ -397,6 +397,10 @@ function availabilityOf(id: ActionId, job: Job, facts: JobFacts, now: Date): str
   const sayOff = id === 'say' || id === 'goon' ? workflowSayOff(job, facts) : '';
   if (sayOff !== '') {
     return sayOff;
+  }
+  // In working a message goes into the turn that runs, but "Go on." (goon) is refused.
+  if (id === 'goon' && job.state === 'working' && facts.engine === 'workflow') {
+    return WORKING_GOON_REASON;
   }
   if ((id === 'say' || id === 'goon' || id === 'retry') && conflictHold(job)) {
     return CONFLICT_HOLD_REFUSAL;

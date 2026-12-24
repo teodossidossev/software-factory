@@ -192,21 +192,22 @@ test('the dispatch refuses a command its workflow\'s side has no route for, what
     [{ kind: 'accept' }, 'Accept'], [{ kind: 'settle', id: 'R1', decision: 'accept', note: '' }, 'Settle'], [{ kind: 'simplify' }, 'Simplify'], [{ kind: 'retry' }, 'Retry'],
   ];
   const files = 'start again with the files: sf restart app R-1 --keep-files.';
-  const resume = 'Pause the job, then resume it with the message: sf resume app R-1 <message>.';
+  const tell = 'Send a message instead: sf say app R-1 <message>. The agent reads it while it works.';
   const wait ='Wait until the reviews end, then send a message.';
   const change = 'Send a message that says what to change.';
   const byHand = 'Make the change by hand in the job\'s files, or start a new ticket for it.';
   // By state: the advice for a message, then for every other command.
   const advice: Array<[Job['state'], string, string]> = [
     ['needs_human', `Use Retry if the stop offers it, or ${files}`, `Send a message that says what to do next, or ${files}`],
-    ['working', resume, resume], ['awaiting_review', wait, wait], ['ready_for_human_review', byHand, change], ['handed_over', byHand, change], ['preparing_mr', byHand, byHand],
+    // A message to a working job is refused only where nothing takes it (no tellWorking, as here).
+    ['working', '', tell], ['awaiting_review', wait, wait], ['ready_for_human_review', byHand, change], ['handed_over', byHand, change], ['preparing_mr', byHand, byHand],
   ];
   for (const [state, message, other] of advice) {
     for (const [request, name] of requests) {
       const { classic, side, calls } = routed();
       const dispatch = (select: typeof workflowAll, extra: Partial<Job> = {}): WorkflowDispatch =>
         new WorkflowDispatch(classic, side, select, async () => job('R-1', { state, ...extra }), async () => assert.fail('the run is not pinned'));
-      await assert.rejects(dispatch(workflowAll).apply(request), { code: 'invalid_state', message: `The workflow engine has no route for ${name} here. Nothing was changed. ${request.kind === 'say' ? message : other}` });
+      await assert.rejects(dispatch(workflowAll).apply(request), { code: 'invalid_state', message: `The workflow engine has no route for ${name} here. Nothing was changed. ${request.kind === 'say' ? message : other}`.trimEnd() });
       assert.deepEqual(calls.splice(0).filter((call) => !call.startsWith('workflow:')), []);
       for (const before of [dispatch(jobEngine), dispatch(workflowAll, { workflow_superseded: 'move' })]) {
         assert.deepEqual([await before.apply(request), calls.splice(0)], [{ classic: request.kind }, [`classic:${request.kind}`]]);
@@ -216,7 +217,7 @@ test('the dispatch refuses a command its workflow\'s side has no route for, what
   // The turn or the landing that ended while the command waited for the lock: the advice is for the state it left; a run it pinned takes the command.
   const { classic, side, calls } = routed();
   const meanwhile = (left: Partial<Job>): WorkflowDispatch => {
-    let current = job('R-1');
+    let current = job('R-1', { state: 'needs_human' });
     return new WorkflowDispatch(classic, { ...side, command: async () => ((current = job('R-1', left)), { kind: 'fallback' }) }, workflowAll, async () => current, async () => assert.fail('the run is not pinned'));
   };
   await assert.rejects(meanwhile({ state: 'awaiting_review' }).apply({ kind: 'say', message: 'x' }), { code: 'invalid_state', message: `The workflow engine has no route for a message here. Nothing was changed. ${wait}` });
@@ -243,13 +244,13 @@ test('the dispatch routes by the run\'s engine: classic jobs and pinned runs to 
   await flow.apply({ kind: 'turn', prompt: 'p', images: [] });
   await flow.apply({ kind: 'resume', message: '' });
   // A command its workflow side has no route for is refused, never handed to the classic engine.
-  await assert.rejects(flow.apply({ kind: 'say', message: 'x' }), { code: 'invalid_state', message: 'The workflow engine has no route for a message here. Nothing was changed. Pause the job, then resume it with the message: sf resume app R-1 <message>.' });
-  await assert.rejects(flow.apply({ kind: 'quick_fix', message: 'x' }), { code: 'invalid_state', message: 'The workflow engine has no route for a quick fix here. Nothing was changed. Pause the job, then resume it with the message: sf resume app R-1 <message>.' });
+  await assert.rejects(flow.apply({ kind: 'say', message: 'x' }), { code: 'invalid_state', message: 'The workflow engine has no route for a message here. Nothing was changed.' });
+  await assert.rejects(flow.apply({ kind: 'quick_fix', message: 'x' }), { code: 'invalid_state', message: 'The workflow engine has no route for a quick fix here. Nothing was changed. Send a message instead: sf say app R-1 <message>. The agent reads it while it works.' });
   await flow.apply({ kind: 'move' });
   assert.equal(await flow.apply({ kind: 'limit_reset', parkedAt: '2026-11-08T10:00:00.000Z', resume: false }), 'waiting');
   await flow.recover();
   assert.deepEqual(calls.splice(0), [
-    'workflow:firstTurn', 'classic:turn', 'workflow:checkResume', 'classic:resume', 'workflow:checkSend', 'workflow:command:say', 'workflow:checkSend', 'workflow:command:say', 'classic:move',
+    'workflow:firstTurn', 'classic:turn', 'workflow:checkResume', 'classic:resume', 'workflow:checkSend', 'workflow:checkSend', 'workflow:command:say', 'classic:move',
     'workflow:limitReset', 'workflow:recover',
   ]);
   // A declared command's decision is the reply: the classic command never runs. A stock edge's
@@ -266,6 +267,49 @@ test('the dispatch routes by the run\'s engine: classic jobs and pinned runs to 
   const gone = routed();
   await new WorkflowDispatch(gone.classic, gone.side, workflowAll, async () => undefined).apply({ kind: 'review' });
   assert.deepEqual(gone.calls, ['classic:review']);
+});
+
+test('the dispatch hands a message to a working job on the workflow engine to tellWorking with its request\'s ID, after checkSend, no command evaluated: its answer is the reply; undefined, the state the job is in by then decides; "Go on." is refused before it; a classic and a pinned run never ask it', async () => {
+  const say = { kind: 'say' as const, message: 'Name the reader.' };
+  // The job's states in turn (the last one stays), and what tellWorking answers in turn.
+  const telling = (states: Array<Partial<Job>>, answers: Array<{ state: 'working'; queued: false } | undefined>, command: Parameters<typeof routed>[0] = 'fallback', select = workflowAll): { dispatch: WorkflowDispatch; calls: string[] } => {
+    const { classic, side, calls } = routed(command);
+    const jobs = [...states];
+    const move = (): void => void (jobs.length > 1 && jobs.shift());
+    const evaluated = side.command;
+    side.command = async (...args) => (move(), evaluated(...args));
+    side.reconcile = async (request) => (calls.push(`workflow:reconcile:${request?.kind}`), Promise.reject(new Error('The checkpoint cannot be read.')));
+    const tellWorking = async ({ id, message }: { id: string; message: string }) => (calls.push(`classic:tellWorking:${id}:${message}`), move(), answers.shift());
+    return { calls, dispatch: new WorkflowDispatch({ ...classic, tellWorking }, side, select, async () => job('R-1', jobs[0]), async () => assert.fail('the run is not pinned'), async (_job, _key, work) => work()) };
+  };
+  const told = { state: 'working', queued: false } as const;
+  const asked = 'classic:tellWorking:q-1:Name the reader.';
+  const taken = telling([{}], [told]);
+  assert.deepEqual([await taken.dispatch.apply(say, 'q-1'), taken.calls], [told, ['workflow:checkSend', asked]]);
+
+  // The job left working before the message was taken: applied from the start (a failed reconciliation is logged).
+  const wait = 'Wait until the reviews end, then send a message.';
+  const reviewed = telling([{}, { state: 'awaiting_review' }], [undefined]);
+  await assert.rejects(reviewed.dispatch.apply(say, 'q-1'), { code: 'invalid_state', message: `The workflow engine has no route for a message here. Nothing was changed. ${wait}` });
+  assert.deepEqual(reviewed.calls, ['workflow:checkSend', asked, 'workflow:reconcile:say', 'workflow:checkSend', 'workflow:command:say:q-1']);
+  const stopped = telling([{}, { state: 'needs_human' }], [undefined], 'continue');
+  assert.deepEqual([await stopped.dispatch.apply(say, 'q-1'), stopped.calls], [{ classic: 'say' }, ['workflow:checkSend', asked, 'workflow:reconcile:say', 'workflow:checkSend', 'workflow:command:say:q-1', 'classic:say']]);
+
+  // No route, since the job went to working meanwhile.
+  const moved = telling([{ state: 'awaiting_review' }, {}], [told]);
+  assert.deepEqual([await moved.dispatch.apply(say, 'q-1'), moved.calls], [told, ['workflow:checkSend', 'workflow:command:say:q-1', asked]]);
+
+  const goOn = telling([{}], []);
+  await assert.rejects(goOn.dispatch.apply({ kind: 'say', message: ' Go on.\n' }, 'q-1'), { code: 'invalid_state', message: 'The agent is already working. Nothing was changed.' });
+  assert.deepEqual(goOn.calls, ['workflow:checkSend']);
+  // Nobody can tell a message without its request's ID.
+  const nameless = telling([{}], []);
+  await assert.rejects(nameless.dispatch.apply(say), { code: 'invalid_state', message: 'The workflow engine has no route for a message here. Nothing was changed.' });
+  assert.deepEqual(nameless.calls, ['workflow:checkSend']);
+  for (const [select, extra] of [[jobEngine, {}], [workflowAll, { workflow_superseded: 'move' }]] as const) {
+    const classic = telling([extra], [], 'fallback', select);
+    assert.deepEqual([await classic.dispatch.apply(say, 'q-1'), classic.calls], [{ classic: 'say' }, ['classic:say']]);
+  }
 });
 
 test('the dispatch hands a decision answer to the workflow\'s side alone: a classic run refuses it; a classic-route continuation takes the workflow\'s own command route, never pinned, and is then carried out; one it misses is refused, the job back at its decision stop', async () => {

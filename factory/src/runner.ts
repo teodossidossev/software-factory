@@ -161,9 +161,11 @@ export const sayScope = new AsyncLocalStorage<string>();
 
 // A Say's delivery evidence, recorded by the session with the prompt that carries its message (the
 // prompt record's say, written as the turn starts): its request's ID and, sent by a workflow
-// continuation (its classic handler, continueOnFirstChange), that continuation's ID.
+// continuation (its classic handler, continueOnFirstChange), that continuation's ID. sayRequestOf reads both back; undefined: no such marker.
 export const sayMarker = (requestId: string, continuation: string | undefined): string =>
   `say: ${requestId}${continuation === undefined ? '' : ` continuation: ${continuation}`}`;
+export const sayRequestOf = (marker: unknown): { request: string; continuation?: string } | undefined =>
+  (typeof marker === 'string' ? /^say: (?<request>\S+)(?: continuation: (?<continuation>\S+))?$/.exec(marker)?.groups as { request: string; continuation?: string } | undefined : undefined);
 
 // Whether a Say reached the Implementer, by its own evidence alone, never its text: a prompt of the
 // user's (events.jsonl's prompt record with by user) recorded with its marker (sayMarker: its request's
@@ -188,11 +190,8 @@ export async function sayDelivered(jobDir: string, id: string, bound?: { sha256:
       return undefined;
     }
   });
-  const own = (say: unknown): boolean => {
-    const marker = typeof say === 'string' ? /^say: (\S+)(?: continuation: (\S+))?$/.exec(say) : null;
-    return marker !== null && marker[1] === id && (bound === undefined || marker[2] === bound.continuation);
-  };
-  const marked = (event: (typeof events)[number]): boolean => event?.by === 'user' && typeof event.prompt === 'string' && own(event.say);
+  const own = (marker: ReturnType<typeof sayRequestOf>): boolean => marker?.request === id && (bound === undefined || marker.continuation === bound.continuation);
+  const marked = (event: (typeof events)[number]): boolean => event?.by === 'user' && typeof event.prompt === 'string' && own(sayRequestOf(event.say));
   if (bound?.journal !== true) {
     const sent = events.findIndex(marked);
     return sent >= 0 && events.slice(sent + 1).some((event) => typeof event?.message === 'object' && event.message !== null);

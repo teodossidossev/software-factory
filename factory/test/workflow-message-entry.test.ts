@@ -1,17 +1,20 @@
 // A message at a stop that no Say edge of the workflow takes (src/execution/workflow-command.ts),
 // through the real sf serve, runner and CLI with the fake Claude and Codex: the run stays on its frozen
 // workflow and enters an Implementer step in a new attempt, what the stop left running is interrupted,
-// what was completed stays, and the change goes through review and preparation again. The stops with a
+// what was completed stays, and the change goes through review and preparation again. A message to a
+// working job (src/execution/working-messages.ts): told in the turn that runs, also after a killed runner
+// or a Pause, or as a turn of its own, also after its sandbox refused it. The stops with a
 // route of their own beside it, the refusals before anything is staged, a message whose turn fails or
 // parks before it answers (a declared edge's park too), and the runner killed
 // (test/support/fault.ts's kill mode) at each cut of the message's delivery, which sf serve's start
 // picks up alone. A failed first turn and a failed Fix turn are in budget-failure-stops.test.ts.
 import assert from 'node:assert/strict';
-import { appendFile, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { appendFile, link, mkdir, mkdtemp, readdir, readFile, rm, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, test } from 'node:test';
 import { pathToFileURL } from 'node:url';
+import { scratchKey, scratchRoot } from '../src/agent-scratch.js';
 import type { Config } from '../src/config.js';
 import { Core } from '../src/execution/core.js';
 import { entryStep } from '../src/execution/workflow-command.js';
@@ -28,7 +31,7 @@ import { place } from '../src/workflow-graph.js';
 import { isGroup, type Step } from '../src/workflow-schema.js';
 import { SNAPSHOT_FILE, workflowSnapshotDigest, type WorkflowSnapshotV1 } from '../src/workflow-snapshot.js';
 import { eventsOf, exists, gateEnv, iterationDir, mrText, until } from './support/gate.js';
-import { call, codexLog, codexScript, type Env, FAKE, fakeLog, newEnv, newRepo, putTask, reviewLog, reviewScript, runCli, script, serve, type Served, stop, temp, waitFor } from './support/harness.js';
+import { call, codexLog, codexScript, type Env, FAKE, fakeLog, newEnv, newRepo, putTask, reviewLog, reviewScript, runCli, runnerPids, script, serve, type Served, stop, temp, waitFor } from './support/harness.js';
 
 const TIMEOUT = { timeout: 180_000 };
 // Cases that share nothing (each its own environment and repository), some at a time.
@@ -54,10 +57,45 @@ const held = (name: string): Record<string, unknown> => ({ write: { 'README.md':
 interface World { env: Env; jobs: JobStore; dir: string; served: Served }
 interface Options { turns: unknown[]; reviews?: unknown[]; gates?: unknown[]; extra?: Record<string, string>; testEngine?: boolean }
 
-// A job of workspace app started and stopped at the code. Its claim is on the workflow engine
+// A job of workspace app started and stopped at the code.
+async function stoppedAt(name: string, code: string, options: Options): Promise<World> {
+  return startedJob(name, options, async (world) => {
+    const stopped = await waitFor(world.served, T, 'needs_human');
+    assert.equal((stopped.error as { code: string }).code, code, JSON.stringify(stopped.error));
+    await runnerGone(world);
+  });
+}
+
+// A job of workspace app at work, a command of its first turn (startFile first.started) running.
+async function workingOn(name: string, turns: unknown[]): Promise<World> {
+  return startedJob(name, { turns, reviews: [CLEAN] }, async (world) => {
+    await started(world, 'first');
+    await until('the command to run', async () => (await readFile(world.jobs.eventsPath('app', T), 'utf8')).includes('"type":"tool_use"'));
+  });
+}
+
+// A job of workspace app at work on the Fix of one finding: its turn (fix added to its script) said the
+// Report, FIX_ANSWERS, and its result waits for one message; then resumed runs, and MR preparation.
+const FIX_ANSWERS = '| R1 | fixed | The reader is checked now. |';
+async function fixReported(name: string, fix: Record<string, unknown>, resumed: Record<string, unknown>): Promise<World> {
+  const finding = { output: { verdict: 'fix', summary: 'One finding.', items: [{ path: 'README.md', problem: 'It greets anyone.', expected: 'Check the reader first.', severity: 'major' }], accepted_sensitive: [] } };
+  const turns = [FIRST, { write: { 'README.md': 'hello checked reader\n' }, text: FIX_ANSWERS, messagesBeforeResult: 1, ...fix }, resumed, PREPARED];
+  return startedJob(name, { turns, reviews: [finding, CLEAN] }, async (world) => {
+    await until('the Report of the Fix', async () => (await readFile(world.jobs.eventsPath('app', T), 'utf8')).includes('"text":"| R1 | fixed'));
+  });
+}
+
+// The iteration published after fixReported's job was resumed has the Fix turn's answers after the newer text, and they settled the finding.
+async function assertFixPublished(w: World): Promise<void> {
+  const report = await readFile(join(iterationDir(w.env, T, 2), 'report.md'), 'utf8');
+  assert.ok(report.startsWith(`The reader is named.\n\n${FIX_ANSWERS}\n\n`), report);
+  assert.deepEqual((await w.jobs.readLedger('app', T)).map((entry) => [entry.id, entry.status]), [['R1', 'fixed']]);
+}
+
+// A job of workspace app started, up to what reached waits for. Its claim is on the workflow engine
 // (job.engine, whose agent turns are guarded launches), or, with testEngine, SF_TEST_ENGINE selects the
 // engine of a job claimed on classic. gates: the Codex gate on, with its runs.
-async function stoppedAt(name: string, code: string, options: Options): Promise<World> {
+async function startedJob(name: string, options: Options, reached: (world: World) => Promise<void>): Promise<World> {
   const env = await newEnv(name, {
     SF_REVIEW: 'on', ...(options.gates === undefined ? {} : gateEnv()), SF_CLAUDE: await signInClaude(name), ...(options.testEngine === true ? { SF_TEST_ENGINE: 'workflow' } : {}), ...options.extra,
   });
@@ -77,10 +115,8 @@ async function stoppedAt(name: string, code: string, options: Options): Promise<
   const world: World = { env, jobs, dir: jobs.dir('app', T), served: await serve(env) };
   try {
     await call(world.served, 'start', { workspace: 'app', ticket: T });
-    const stopped = await waitFor(world.served, T, 'needs_human');
-    assert.equal((stopped.error as { code: string }).code, code, JSON.stringify(stopped.error));
+    await reached(world);
     assert.equal((await jobOf(world)).engine, options.testEngine === true ? 'classic' : 'workflow');
-    await runnerGone(world);
   } catch (error) {
     await stop(world.served);
     throw error;
@@ -117,6 +153,13 @@ const release = (w: World, name: string): Promise<void> => writeFile(join(w.env.
 async function say(w: World, message: string): Promise<void> {
   const said = await runCli(w.env, ['say', 'app', T, message]);
   assert.equal(said.code, 0, said.stdout + said.stderr);
+}
+// The prompts that carry a message, in their order.
+const saysTold = async (w: World): Promise<Array<Record<string, unknown>>> => (await eventsOf(w.env, T)).filter((event) => typeof event.prompt === 'string' && event.say !== undefined);
+// No message waits and no request is held, and the user_actions are as many as the messages.
+async function assertNoneLeft(w: World, messages: number): Promise<void> {
+  assert.deepEqual([await readdir(join(w.dir, 'messages')), (await readdir(join(w.dir, 'queue'))).filter((name) => !name.startsWith('.said-'))], [[], []]);
+  assert.equal((await eventsOf(w.env, T)).filter((event) => event.type === 'user_action' && event.action === 'say').length, messages);
 }
 // The attempts in the order they began, each its step and disposition.
 const attemptsOf = (checkpoint: WorkflowCheckpointV1): Array<[string, string]> => Object.keys(checkpoint.attempts).sort().map((id) => [checkpoint.attempts[id]!.stepId, checkpoint.attempts[id]!.disposition]);
@@ -214,40 +257,194 @@ describe('a message at a stop without a Say edge', PARALLEL, () => {
     }
   });
 
-  test('a message to a working job is refused with the run and the turn as they were, also the second of two queued together at the stop; a Pause and a Resume with the message deliver it', TIMEOUT, async () => {
-    const w = await stoppedAt('entry-working', 'mr_text_missing', { turns: [FIRST, { text: 'no draft' }, { startFile: 'fix.started', hangTool: {} }, held('told'), PREPARED], reviews: [CLEAN, CLEAN] });
-    const NO_ROUTE = `The workflow engine has no route for a message here. Nothing was changed. Pause the job, then resume it with the message: sf resume app ${T} <message>.`;
+  test('two messages sent together at the stop: one starts the Fix, the other is told in its turn; one continuation, one user_action each, no pin', TIMEOUT, async () => {
+    const w = await stoppedAt('entry-together', 'mr_text_missing', { turns: [FIRST, { text: 'no draft' }, { ...held('fix'), messagesBeforeResult: 1 }, PREPARED], reviews: [CLEAN, CLEAN] });
     try {
       const at = await stopOf(w);
-      // One of the two starts the Fix; the other is judged while its turn works.
       const messages = ['Write the draft.', 'And greet the reader.'];
       const both = await Promise.all(messages.map((message) => runCli(w.env, ['say', 'app', T, message])));
       await started(w, 'fix');
-      assert.deepEqual(both.map((said) => said.code).sort(), [0, 1], JSON.stringify(both));
-      const index = both.findIndex((said) => said.code === 1);
-      const [refused, message] = [both[index]!, messages[index]!];
-      assert.ok((refused.stdout + refused.stderr).includes(NO_ROUTE), refused.stdout + refused.stderr);
+      assert.deepEqual(both.map((said) => said.code), [0, 0], JSON.stringify(both));
       await assertEntry(w, at, 'fix');
-      await until('the first message to be proved delivered', async () => typeof Object.values((await checkpointOf(w)).continuations ?? {})[0]?.continued_at === 'string');
-      const working = [await jobOf(w), await checkpointOf(w)];
-      const later = await runCli(w.env, ['say', 'app', T, 'One more.']);
-      assert.equal(later.code, 1);
-      assert.ok((later.stdout + later.stderr).includes(NO_ROUTE), later.stdout + later.stderr);
-      assert.deepEqual([await jobOf(w), await checkpointOf(w)], working);
-      assert.deepEqual((await readdir(join(w.dir, 'queue'))).map((name) => name.split('-')[0]).sort(), ['.said', '.said', '.said'], 'the delivered one and the two refused ones are retired');
-      // The way the refusal names.
+      await release(w, 'fix');
+      await waitFor(w.served, T, 'ready_for_human_review', 2);
+      await runnerGone(w);
+      await assertEntry(w, at, 'fix', false);
+      assert.equal(Object.keys((await checkpointOf(w)).continuations ?? {}).length, 1);
+      const [first, second, ...others] = await saysTold(w);
+      assert.deepEqual([others, second!.attempt, /^say: \S+$/.test(String(second!.say))], [[], first!.attempt, true]);
+      assert.deepEqual(messages.filter((message) => String(first!.prompt).includes(message) || second!.prompt === message), messages, 'each in one of them');
+      await assertNoneLeft(w, 2);
+    } finally {
+      await stop(w.served);
+    }
+  });
+
+  test('one sf say while a command runs: told in the same session and turn after the command, never paused, one prompt and one user_action, no replay in the job\'s log, and the job gets ready', TIMEOUT, async () => {
+    // The command ends by itself after a time long enough to send the message meanwhile.
+    const w = await workingOn('working-say', [{ ...FIRST, startFile: 'first.started', hangTool: { endAfterMs: 15_000 } }, PREPARED]);
+    try {
+      const before = await stopOf(w);
+      const said = await runCli(w.env, ['say', 'app', T, 'Name the reader.']);
+      assert.equal(said.code, 0, said.stdout + said.stderr);
+      assert.match(said.stdout, /state: working[\s\S]*queued: false/);
+      const { continuations, position, attempts } = await checkpointOf(w);
+      assert.deepEqual([continuations ?? {}, position, attempts], [before.checkpoint.continuations ?? {}, before.checkpoint.position, before.checkpoint.attempts]);
+      await waitFor(w.served, T, 'ready_for_human_review', 1);
+      await runnerGone(w);
+      const events = await eventsOf(w.env, T);
+      const [told, ...others] = await saysTold(w);
+      const prompts = events.filter((event) => typeof event.prompt === 'string');
+      assert.deepEqual([told!.prompt, told!.by, told!.attempt, others], ['Name the reader.', 'user', prompts[0]!.attempt, []]);
+      assert.ok(!events.some((event) => (event.state as { to?: string } | undefined)?.to === 'paused'), 'never paused');
+      assert.ok(!events.some((event) => (event.message as { isReplay?: boolean } | undefined)?.isReplay === true), 'no replay');
+      // Its record stands between the command's result and the agent's answer.
+      const at = events.findIndex((event) => event.say === told!.say);
+      assert.deepEqual([events[at - 1]!, events[at + 1]!].map((event) => (event.message as { type: string }).type), ['user', 'assistant']);
+      const runs = (await fakeLog(w.env)) as Array<{ argv?: string[]; told?: string }>;
+      assert.deepEqual(runs.map((line) => line.told ?? (line.argv === undefined ? undefined : 'a turn')), ['a turn', 'Name the reader.', 'a turn']);
+      assert.deepEqual([(await jobOf(w)).workflow_superseded, (await checkpointOf(w)).superseded], [undefined, undefined]);
+      await assertNoneLeft(w, 1);
+    } finally {
+      await stop(w.served);
+    }
+  });
+
+  test('the runner and sf serve killed after the answer to sf say, before the message was told: a start of sf serve alone tells it and leads to ready, with one user_action', TIMEOUT, async () => {
+    const w = await workingOn('working-killed', [{ startFile: 'first.started', hangTool: {} }, { ...FIRST, messagesBeforeResult: 1 }, PREPARED]);
+    let served = w.served;
+    try {
+      await say(w, 'Name the reader.');
+      assert.equal((await readdir(join(w.dir, 'messages'))).length, 1);
+      for (const pid of await runnerPids(w.dir)) {
+        process.kill(pid, 'SIGKILL');
+      }
+      await stop(served, 'SIGKILL');
+      served = await serve(w.env);
+      await waitFor(served, T, 'ready_for_human_review', 1);
+      await runnerGone(w);
+      assert.deepEqual((await saysTold(w)).map((event) => event.prompt), ['Name the reader.']);
+      await assertNoneLeft(w, 1);
+    } finally {
+      await stop(served);
+    }
+  });
+
+  test('a Pause in a message\'s own part, after the Report of a Fix: the part\'s turn is not measured by the Report\'s result, and the iteration a Resume publishes still has that Report, whose answers settle the findings', TIMEOUT, async () => {
+    const w = await fixReported('working-report', { messageHang: {} }, { text: 'The reader is named.' });
+    try {
+      await say(w, 'Name the reader.');
+      await until('the message\'s command to run', async () => (await readFile(w.jobs.eventsPath('app', T), 'utf8')).includes('"type":"tool_use"'));
       const paused = await runCli(w.env, ['pause', 'app', T]);
       assert.equal(paused.code, 0, paused.stdout + paused.stderr);
       await waitFor(w.served, T, 'paused');
-      const resumed = await runCli(w.env, ['resume', 'app', T, message]);
+      const [told, ...others] = await saysTold(w);
+      const record = JSON.parse(await readFile(join(w.dir, `implementer.result-${String(told!.attempt)}.json`), 'utf8')) as { metrics: { cost_usd: unknown; tokens: unknown }; implementer: { outcome: string } };
+      assert.deepEqual([others, record.implementer.outcome, record.metrics.cost_usd, record.metrics.tokens], [[], 'interrupted', null, null]);
+      const resumed = await runCli(w.env, ['resume', 'app', T]);
       assert.equal(resumed.code, 0, resumed.stdout + resumed.stderr);
-      await started(w, 'told');
-      const prompt = String((await eventsOf(w.env, T)).filter((event) => typeof event.prompt === 'string').at(-1)!.prompt);
-      assert.ok(prompt.includes(message), prompt);
-      await release(w, 'told');
       await waitFor(w.served, T, 'ready_for_human_review', 2);
       await runnerGone(w);
-      assert.deepEqual([(await jobOf(w)).workflow_superseded, (await checkpointOf(w)).superseded], [undefined, undefined]);
+      await assertFixPublished(w);
+      await assertNoneLeft(w, 1);
+    } finally {
+      await stop(w.served);
+    }
+  });
+
+  test('a Pause after the Report\'s result of a Fix, while an accepted message still waits to be told: the message waits on, a Resume tells it, and the iteration it publishes still has that Report, whose answers settle the findings', TIMEOUT, async () => {
+    // The Fix turn takes no message, so its stream stays open after its result.
+    const w = await fixReported('working-report-waiting', { deaf: true }, { text: 'The reader is named.', messagesBeforeResult: 1, hangTool: { endAfterMs: 1_000 } });
+    try {
+      await say(w, 'Name the reader.');
+      await until('the result of the Fix', async () => {
+        const last = (await eventsOf(w.env, T)).findLast((event) => event.message !== undefined);
+        return (last!.message as { type: string }).type === 'result' && last!.iteration === 2;
+      });
+      const paused = await runCli(w.env, ['pause', 'app', T]);
+      assert.equal(paused.code, 0, paused.stdout + paused.stderr);
+      await waitFor(w.served, T, 'paused');
+      assert.deepEqual([(await readdir(join(w.dir, 'messages'))).length, await saysTold(w)], [1, []]);
+      const resumed = await runCli(w.env, ['resume', 'app', T]);
+      assert.equal(resumed.code, 0, resumed.stdout + resumed.stderr);
+      await waitFor(w.served, T, 'ready_for_human_review', 2);
+      await runnerGone(w);
+      assert.deepEqual((await saysTold(w)).map((event) => event.prompt), ['Name the reader.']);
+      await assertFixPublished(w);
+      await assertNoneLeft(w, 1);
+    } finally {
+      await stop(w.served);
+    }
+  });
+
+  test('two messages joined after the Report, the process ended before its result proves the older one: only the newer one is recorded and done with; Go on tells the older one, and the Report is published too', TIMEOUT, async () => {
+    const turns = [{ ...FIRST, messagesBeforeResult: 2, joins: true, resultLists: true, messageLeaves: true }, { text: 'Both are done.', messagesBeforeResult: 1 }, PREPARED];
+    const w = await startedJob('working-joined', { turns, reviews: [CLEAN] }, async (world) => {
+      await until('the Report', async () => (await readFile(world.jobs.eventsPath('app', T), 'utf8')).includes(`"text":"${FIRST.text}"`));
+    });
+    try {
+      await say(w, 'Name the reader.');
+      await say(w, 'Greet twice.');
+      await waitFor(w.served, T, 'needs_human');
+      await runnerGone(w);
+      assert.deepEqual((await saysTold(w)).map((event) => event.prompt), ['Greet twice.']);
+      const [left, ...others] = await readdir(join(w.dir, 'messages'));
+      assert.deepEqual([JSON.parse(await readFile(join(w.dir, 'messages', left!), 'utf8')), others], [{ message: 'Name the reader.' }, []]);
+      await say(w, 'Go on.');
+      await waitFor(w.served, T, 'ready_for_human_review', 1);
+      await runnerGone(w);
+      assert.ok((await saysTold(w)).map((event) => event.prompt).includes('Name the reader.'));
+      const report = await readFile(join(iterationDir(w.env, T, 1), 'report.md'), 'utf8');
+      assert.ok(report.includes(`Both are done.\n\n${FIRST.text}\n\n`), report);
+      await assertNoneLeft(w, 3);
+    } finally {
+      await stop(w.served);
+    }
+  });
+
+  test('a message that is a turn of its own, which the sandbox refuses: Retry sends it again as the user\'s message, told once to the agent, and the Report before it is published too', TIMEOUT, async () => {
+    // The first turn takes no message and ends by itself, so the message is the next turn; that one's command ends after a while, when a message still waiting would be told.
+    const w = await workingOn('working-refused', [{ ...FIRST, startFile: 'first.started', hangTool: { endAfterMs: 15_000 }, deaf: true, messagesBeforeResult: 1, leaves: true }, { text: 'The reader is named.', hangTool: { endAfterMs: 1_000 } }, PREPARED]);
+    try {
+      // A second name of a file the scratch mounts: the next launch refuses it.
+      const second = join(w.env.home, 'second.claude.json');
+      await link(join(scratchRoot(w.dir), scratchKey('implementer', 'implementer'), 'config', '.claude.json'), second);
+      await say(w, 'Name the reader.');
+      const stopped = await waitFor(w.served, T, 'needs_human');
+      assert.equal((stopped.error as { code: string }).code, 'sandbox_unavailable', JSON.stringify(stopped.error));
+      await runnerGone(w);
+      assert.equal((await readdir(join(w.dir, 'messages'))).length, 1, 'the message waits');
+      await unlink(second);
+      const retried = await runCli(w.env, ['retry', 'app', T]);
+      assert.equal(retried.code, 0, retried.stdout + retried.stderr);
+      await waitFor(w.served, T, 'ready_for_human_review', 1);
+      await runnerGone(w);
+      const [refused, again, ...others] = await saysTold(w);
+      assert.deepEqual([again!.prompt, again!.by, again!.say, others], ['Name the reader.', 'user', refused!.say, []]);
+      const runs = (await fakeLog(w.env)) as Array<{ argv?: string[]; prompt?: string; told?: string }>;
+      assert.deepEqual([runs.length, runs[1]!.prompt, runs.filter((line) => line.told !== undefined)], [3, 'Name the reader.', []]);
+      const report = await readFile(join(iterationDir(w.env, T, 1), 'report.md'), 'utf8');
+      assert.ok(report.startsWith(`The reader is named.\n\n${FIRST.text}\n\n`), report);
+      await assertNoneLeft(w, 1);
+    } finally {
+      await stop(w.served);
+    }
+  });
+
+  test('a Pause before the message was told: the job is paused with the message still waiting; a Resume without a message tells it', TIMEOUT, async () => {
+    const w = await workingOn('working-paused', [{ startFile: 'first.started', hangTool: {} }, { ...FIRST, messagesBeforeResult: 1 }, PREPARED]);
+    try {
+      await say(w, 'Name the reader.');
+      const paused = await runCli(w.env, ['pause', 'app', T]);
+      assert.equal(paused.code, 0, paused.stdout + paused.stderr);
+      await waitFor(w.served, T, 'paused');
+      assert.deepEqual([(await readdir(join(w.dir, 'messages'))).length, await saysTold(w)], [1, []]);
+      const resumed = await runCli(w.env, ['resume', 'app', T]);
+      assert.equal(resumed.code, 0, resumed.stdout + resumed.stderr);
+      await waitFor(w.served, T, 'ready_for_human_review', 1);
+      await runnerGone(w);
+      assert.deepEqual((await saysTold(w)).map((event) => event.prompt), ['Name the reader.']);
+      await assertNoneLeft(w, 1);
     } finally {
       await stop(w.served);
     }

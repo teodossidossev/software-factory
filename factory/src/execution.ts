@@ -24,7 +24,8 @@
 // - execution/status.ts: check and status.
 // - execution/workflow-dispatch.ts: the engine each job runs on (ExecutionOptions.engine, else
 //   the engine its claim froze) and the runner's apply, resume, recover, idle and stop by engine;
-//   execution/workflow-dispatch-recovery.ts the workflow's side (validation, pickup, pins, reset).
+//   execution/workflow-dispatch-recovery.ts the workflow's side (validation, pickup, pins, reset);
+//   execution/working-messages.ts a message to a working job of the workflow engine.
 // - execution/dto.ts: the data shapes Execution's calls return or take.
 // - execution/errors.ts: the codes sf accept and sf retry take on, and the shared refusals.
 // - execution/prompts.ts: the first prompt and the notes the Implementer is given.
@@ -83,7 +84,8 @@ import { StatusPart } from './execution/status.js';
 import { TurnsPart } from './execution/turns.js';
 import { type ArbiterOptions, WorkflowArbiter } from './execution/workflow-arbiter.js';
 import type { VisualStepOptions } from './execution/workflow-visual.js';
-import { WorkflowDispatch } from './execution/workflow-dispatch.js';
+import { type ClassicWork, WorkflowDispatch } from './execution/workflow-dispatch.js';
+import { tellWorking, waitingMessages } from './execution/working-messages.js';
 import { checkpointStore, WorkflowRecovery } from './execution/workflow-dispatch-recovery.js';
 import type { RoundFix } from './execution/workflow-dispute-settlement.js';
 import { replayCheckFix } from './execution/e2e-baseline.js';
@@ -207,8 +209,9 @@ export class Execution implements RunnerWork {
     // workflow's side for a job whose run is on the workflow engine.
     // Nothing runs but, perhaps, a screenshot judgement (mr.judgements): no state change, review, last review or turn.
     const settledButAdvice = (): boolean => core.pending === 0 && core.reviews.size === 0 && !reviews.lastReviewRuns() && ![...core.live.values()].some((live) => live.session.busy);
-    const classic: RunnerWork = {
+    const classic: ClassicWork = {
       apply: (request) => control.apply(request),
+      tellWorking: (say) => tellWorking({ store, locks, sessions }, runner.runnerJob(), say),
       resume: () => control.resume(),
       recover: async () => undefined,
       stop: () => control.stop(),
@@ -226,7 +229,8 @@ export class Execution implements RunnerWork {
     // session; with session fresh (the recorded session is not available), the job's session ended and
     // cleared first, and a new one gets the turn's prompt (ControlPart.resumePrompt) and the images.
     // refused: the prompt a sandbox refusal kept from every session (agent-holds.ts's refusedPrompt), sent
-    // again as it was recorded, composed already.
+    // again as it was recorded, composed already; a message of the user that was its turn's prompt goes
+    // again as that message while it waits (working-messages.ts), so that turn is not told it once more.
     const resend = async (job: Job, replace: () => Promise<void>, session: 'resume' | 'fresh', refused?: string): Promise<void> => {
       const key = `${job.workspace}/${job.ticket}`;
       if (core.live.get(key)?.session.busy === true) {
@@ -247,7 +251,10 @@ export class Execution implements RunnerWork {
       const prompt = refused ?? factoryPrompt(await control.resumePrompt(current, ''), job.ticket, job.iteration + 1, turns.imagesLine(current), job.base_commit, workspace.testCommand !== undefined);
       // A journaled Fix launch cut before its prompt: the resent turn is keyed with it (its launch's proof).
       const launch = await pendingFixLaunch({ store: core, locks: core, settings: core }, job);
-      turns.session(current, workspace).send(prompt, DENIED_TOOLS, blocks, 'factory', undefined, undefined, launch);
+      // Known by its words: a message's turn has them alone as its prompt, and of two alike the older one goes first, as it did.
+      const waiting = refused === undefined ? [] : await waitingMessages(core.jobs.dir(job.workspace, job.ticket)).catch((error: unknown) => (console.error(error), []));
+      const message = waiting.find(({ text }) => text === refused);
+      turns.session(current, workspace).send(prompt, DENIED_TOOLS, blocks, message === undefined ? 'factory' : 'user', undefined, message?.say, launch);
     };
     // A batched Yes's admission of its last continuation off the workflow (workflow-confirmation.ts's Admit): the native handler's own
     // checks with no effect: the Retry's whole (MrPart.admitRetry: sf serve's and the runner's, its clean verdict included), an Accept's

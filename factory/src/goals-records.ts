@@ -91,7 +91,8 @@ export interface JobFacts {
   // Each SDK result event of a session: its tokens (input, cache reads and writes, output), with the
   // iteration and time of its line.
   results: Array<{ role: TokenRole; iteration: number; ts: string; tokens: number }>;
-  // The times of the prompts sent to the Implementer: each starts a turn that ends with one result.
+  // The times of the prompts sent to the Implementer that owe a result of their own: each but a message
+  // told inside a turn (the attempt of a prompt before it, and no result between the two).
   prompts: string[];
   // job.json says its Say and Settle are recorded as user_action events (absent in a legacy job).
   user_actions: boolean;
@@ -273,6 +274,8 @@ type EventFacts = Pick<JobFacts, 'landings' | 'landing_undated' | 'ready' | 'res
   // technical_retry row started, unless a row failed lies between. retrying: such a change is awaited.
   own_changes: string[];
   retrying: boolean;
+  // The attempt of the last prompt counted while its result is awaited.
+  open_attempt?: string | undefined;
 };
 const noEventFacts = (): EventFacts => ({ landings: [], landing_undated: false, ready: [], results: [], prompts: [], says: [], question_stops: [], linked_says: [], settles: [], quick_fixes: [], accept_events: [], malformed: 0, own_changes: [], retrying: false });
 
@@ -346,7 +349,12 @@ function addLine(facts: EventFacts, line: string): void {
     return;
   }
   if (record.type === undefined && typeof record.prompt === 'string') {
-    facts.prompts.push(ts);
+    // A message told inside a turn (its attempt, before the turn's result) owes no result of its own.
+    const attempt = typeof record.attempt === 'string' ? record.attempt : undefined;
+    if (attempt === undefined || attempt !== facts.open_attempt) {
+      facts.prompts.push(ts);
+    }
+    facts.open_attempt = attempt;
     return;
   }
   const tokens = record.type === undefined && 'message' in record ? resultTokens(record.message) : record.type === 'review_message' ? resultTokens(record.message) : undefined;
@@ -354,6 +362,9 @@ function addLine(facts: EventFacts, line: string): void {
     const role: TokenRole | undefined = record.type === undefined ? 'implementer' : record.reviewer === REVIEWER ? 'claude_review' : record.reviewer === SIMPLIFIER ? 'simplify' : undefined;
     if (role !== undefined) {
       facts.results.push({ role, iteration, ts, tokens });
+    }
+    if (role === 'implementer') {
+      facts.open_attempt = undefined;
     }
     return;
   }
@@ -558,7 +569,7 @@ export class GoalsRecords {
     }
     const findings = (await readFindings(jobs.dir(workspace, name))) ?? null;
     // A Go on the factory sent by itself is recorded as the user's, at the time of its state change: it counts as no Say.
-    const { own_changes: ownChanges, retrying: _retrying, ...eventFacts } = events.facts;
+    const { own_changes: ownChanges, retrying: _retrying, open_attempt: _open, ...eventFacts } = events.facts;
     const byUser = (ts: string): boolean => !ownChanges.some((change) => sameTime(change, ts));
     return {
       findings,

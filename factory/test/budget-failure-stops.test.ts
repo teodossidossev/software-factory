@@ -399,17 +399,16 @@ test('budget fuse: a recovery\'s resent turn (its runner died mid-turn) is stamp
   }
 });
 
-test('budget fuse: a Say queued during the first turn is refused (no route takes one while the job works): no pin, one turn, its stamp as it was, nothing settled or warned; the run goes on with that turn\'s spend alone', async () => {
+test('budget fuse: a Say during the first turn is taken and told in it: no pin, one step attempt, its stamp as it was, nothing settled or warned; the turn\'s spend is its last result\'s', async () => {
   const env = await fusedEnv('budget-queued-say', 'B-10');
-  await script(env, [{ ...IMPLEMENTED, startFile: 'first.start', waitFile: 'first.go', costTotal: 1 }, prepared('B-10', 1.25)]);
+  await script(env, [{ ...IMPLEMENTED, startFile: 'first.start', waitFile: 'first.go', costTotal: 1, messagesBeforeResult: 1, messageCost: 0.5 }, prepared('B-10', 1.75)]);
   await reviewScript(env, [{ output: CLEAN, costTotal: 0 }]);
   const served = await serve(env);
   try {
     await call(served, 'start', { workspace: 'app', ticket: 'B-10' });
     await until('the first turn to start', async () => !(await absent(join(env.home, 'first.start'))));
     const said = await runCli(env, ['say', 'app', 'B-10', 'One', 'more']);
-    assert.equal(said.code, 1);
-    assert.match(said.stdout + said.stderr, /The workflow engine has no route for a message here\. Nothing was changed\. Pause the job/);
+    assert.equal(said.code, 0, said.stdout + said.stderr);
     const turns = await promptTurns(env, 'B-10');
     const attempts = await attemptsOf(env, 'B-10');
     const at = JSON.parse(await readFile(join(env.state, 'jobs', 'app', 'B-10', 'workflow.checkpoint.json'), 'utf8')) as Checkpoint & { superseded?: string };
@@ -419,7 +418,14 @@ test('budget fuse: a Say queued during the first turn is refused (no route takes
     await writeFile(join(env.home, 'first.go'), '');
     await waitFor(served, 'B-10', 'ready_for_human_review', 1);
     const { usage } = await checkpointOf(env, 'B-10');
-    assert.deepEqual([usd(usage.claude_usd.total), usage.claude_usd.complete, (await promptTurns(env, 'B-10')).length], [1.25, true, 2]);
+    assert.deepEqual([usd(usage.claude_usd.total), usage.claude_usd.complete], [1.75, true]);
+    const prompts = await promptTurns(env, 'B-10');
+    assert.deepEqual([prompts.length, prompts[1], prompts[2] === turns[0]], [3, turns[0], false], 'the message told in the first turn, then the MR text turn');
+    const spent = JSON.parse(await readFile(resultOf(env, 'B-10', turns[0]!), 'utf8')) as { metrics: { cost_usd: number } };
+    assert.equal(spent.metrics.cost_usd, 1.5);
+    const after = (await attemptsOf(env, 'B-10')).filter((each) => each.stepId === attempts[0]!.stepId);
+    assert.deepEqual(after.map((each) => [each.disposition, each.admitted_turn, each.admitted_at]), [['completed', turns[0], attempts[0]!.admitted_at]]);
+    assert.equal(((await checkpointOf(env, 'B-10')) as { superseded?: string }).superseded, undefined);
   } finally {
     await stop(served);
   }

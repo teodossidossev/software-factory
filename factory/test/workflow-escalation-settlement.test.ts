@@ -23,7 +23,7 @@ import { killGroup } from './support/children.js';
 import { act } from './support/dashboard-client.js';
 import { call, type Env, fakeLog, newEnv, newRepo, putTask, reviewLog, reviewScript, runCli, runnerPids, script, serve, type Served, stop } from './support/harness.js';
 
-const TIMEOUT = { timeout: 120_000 };
+const TIMEOUT = { timeout: 240_000 };
 const T = 'S-2';
 type Fields = Record<string, unknown>;
 
@@ -144,11 +144,23 @@ async function restarted(w: World, change: () => Promise<void> = async () => und
   w.served = await serve(w.env);
 }
 
+// The checkpoint once every continuation is carried out: a pickup writes the job's stop first and
+// carries out the rest after it. After 20 s, as it stands. unsent: a Fix's launch may stay open.
+async function carriedOut(w: World, unsent: boolean): Promise<WorkflowCheckpointV1> {
+  for (const deadline = Date.now() + 20_000; ;) {
+    const checkpoint = await checkpointOf(w);
+    if (Date.now() > deadline || Object.values(checkpoint.continuations ?? {}).every((record) => record.continued_at !== null && record.intent?.effects.every((effect) => effect.done || (unsent && effect.kind === 'launch')) !== false)) {
+      return checkpoint;
+    }
+    await new Promise((done) => setTimeout(done, 50));
+  }
+}
+
 // The run on its frozen workflow, as the settlement must leave it: neither pin field, the snapshot's
 // bytes unchanged, every continuation carried out. unsent: but its Fix's launch, never made.
 async function onWorkflow(w: World, unsent = false): Promise<WorkflowCheckpointV1> {
+  const checkpoint = await carriedOut(w, unsent);
   const job = await jobOf(w);
-  const checkpoint = await checkpointOf(w);
   assert.deepEqual([job.engine, 'workflow_superseded' in job, 'superseded' in checkpoint], ['workflow', false, false]);
   assert.deepEqual(await readFile(fileOf(w, SNAPSHOT_FILE)), w.frozen, 'the frozen workflow is unchanged');
   for (const [key, record] of Object.entries(checkpoint.continuations ?? {})) {

@@ -7,13 +7,14 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { chmod, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { delimiter, join } from 'node:path';
 import { test } from 'node:test';
 import { handoffOffNotice } from '../src/config.js';
-import { commentCharFor } from '../src/handoff.js';
+import type { FactoryError } from '../src/errors.js';
+import { checkBranchFree, commentCharFor, undoHandover } from '../src/handoff.js';
 import { mrMessage } from '../src/mr.js';
 import { saveRegistry } from '../src/registry.js';
-import { call, codexScript, fakeLog, git, putTask, readyCheck, refused, reviewScript, runCli, script, serve, stop, temp, turnsStarted, waitFor } from './support/harness.js';
+import { call, codexScript, fakeLog, git, newEnv, newRepo, putTask, readyCheck, refused, reviewScript, runCli, script, serve, stop, temp, turnsStarted, waitFor } from './support/harness.js';
 import { CLAUDE_CLEAN, GATE_CLEAN, GATE_FIX, gateEnv, until } from './support/gate.js';
 import { config, exists, gitCode, head, job, mrText, mrTurn, refusedSocket, remoteTip, rev, type Setup, setup, status, toClean, worktreeOf } from './support/handoff.js';
 
@@ -37,6 +38,140 @@ test('commentCharFor: the first of ; % | @ that starts no line of the message, t
   assert.equal(commentCharFor('t\n\n;a\n%b\n|c\n@d'), undefined);
   // Only the first character of a line counts.
   assert.equal(commentCharFor('t\n\n a;\n x %'), ';');
+});
+
+// A checkout on main with the job's commit saved as refs/factory/C-1, its branch at the base (as a cut-off
+// hand-over leaves them) and the job's worktree detached at the commit.
+async function cutOff(name: string) {
+  const env = await newEnv(name);
+  const repo = await newRepo(env, `${name}-repo`, false);
+  const branch = 'C-1-cut-off';
+  const worktree = join(temp, `${name}-worktree`);
+  const base = rev(repo, 'main');
+  git(repo, 'worktree', 'add', '-q', '--detach', worktree, 'main');
+  await writeFile(join(worktree, 'job.txt'), 'job\n');
+  git(worktree, 'add', '.');
+  git(worktree, 'commit', '-q', '-m', 'the job');
+  const saved = rev(worktree, 'HEAD');
+  git(repo, 'update-ref', 'refs/factory/C-1', saved);
+  git(repo, 'branch', branch, base);
+  const free = (): Promise<void> => checkBranchFree(repo, worktree, branch, 'C-1');
+  const undo = (commit = saved): Promise<boolean> => undoHandover(repo, worktree, 'C-1', {
+    branch, saved: commit, base, previous: { branch: 'main' }, untracked: [], template: null, cleanup: null, at: '2026-12-24T10:00:00.000Z', checked_at: null, step: 'handing_over',
+  });
+  // The branch, the worktree's commit and the branch it is on (null: detached).
+  const at = (): [string, string, string | null] => [rev(repo, branch), rev(worktree, 'HEAD'), gitCode(worktree, 'symbolic-ref', '-q', 'HEAD') === 0 ? head(worktree) : null];
+  return { repo, worktree, branch, own: `refs/heads/${branch}`, base, saved, free, undo, at };
+}
+
+// Runs work with a git first on PATH that moves the branch to commit just before the command that would move it runs.
+async function movedMeanwhile<T>(name: string, repo: string, branch: string, commit: string, work: () => Promise<T>): Promise<T> {
+  const bin = join(temp, `${name}-bin`);
+  await mkdir(bin);
+  const real = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim();
+  await writeFile(join(bin, 'git'), `#!/bin/sh\nfor arg; do case "$arg" in fetch|branch) '${real}' -C '${repo}' update-ref 'refs/heads/${branch}' ${commit} ;; esac; done\nexec '${real}' "$@"\n`);
+  await chmod(join(bin, 'git'), 0o755);
+  const path = process.env.PATH;
+  process.env.PATH = `${bin}${delimiter}${path ?? ''}`;
+  return work().finally(() => (process.env.PATH = path));
+}
+
+test('checkBranchFree, the worktree detached at the saved commit and the branch at the base: the branch goes forward to the commit, and an uncommitted change in the worktree stays', async () => {
+  const c = await cutOff('free-forward');
+  await writeFile(join(c.worktree, 'job.txt'), 'job, edited\n');
+  await c.free();
+  assert.deepEqual(c.at(), [c.saved, c.saved, c.own]);
+  assert.equal(git(c.worktree, 'status', '--porcelain'), ' M job.txt\n');
+  assert.equal(await readFile(join(c.worktree, 'job.txt'), 'utf8'), 'job, edited\n');
+});
+
+test('checkBranchFree, the branch at the saved commit already: the worktree is switched to it, and the branch does not move', async () => {
+  const c = await cutOff('free-there');
+  git(c.repo, 'branch', '-f', c.branch, c.saved);
+  const moves = git(c.repo, 'reflog', 'show', c.own);
+  await c.free();
+  assert.deepEqual(c.at(), [c.saved, c.saved, c.own]);
+  assert.equal(git(c.repo, 'reflog', 'show', c.own), moves);
+});
+
+test('checkBranchFree, a commit of the user\'s on the branch, made on the base: the worktree goes to it, and refs/factory/<ticket> keeps the job\'s', async () => {
+  const c = await cutOff('free-user');
+  git(c.repo, 'switch', '-q', c.branch);
+  await writeFile(join(c.repo, 'user.txt'), 'user\n');
+  git(c.repo, 'add', 'user.txt');
+  git(c.repo, 'commit', '-q', '-m', 'the user');
+  const user = rev(c.repo, 'HEAD');
+  git(c.repo, 'switch', '-q', 'main');
+  await c.free();
+  assert.deepEqual(c.at(), [user, user, c.own]);
+  assert.deepEqual([await exists(join(c.worktree, 'user.txt')), await exists(join(c.worktree, 'job.txt'))], [true, false]);
+  assert.equal(rev(c.repo, 'refs/factory/C-1'), c.saved);
+});
+
+test('checkBranchFree, the branch in the middle of a rebase in another worktree: branch_in_checkout with Git\'s words, and neither the branch nor the job\'s worktree moves', async () => {
+  const c = await cutOff('free-rebase');
+  const other = join(temp, 'free-rebase-other');
+  git(c.repo, 'worktree', 'add', '-q', other, c.branch);
+  // The rebase stops at the command that fails: it has the branch, which is checked out nowhere meanwhile.
+  assert.equal(gitCode(other, 'rebase', '-q', '--exec', 'false', '--root'), 1);
+  assert.equal(gitCode(other, 'symbolic-ref', '-q', 'HEAD'), 1);
+  await assert.rejects(c.free(), (error: FactoryError) => {
+    assert.equal(error.code, 'branch_in_checkout');
+    assert.match(error.message, /^C-1: the job's worktree could not be put back on C-1-cut-off \(fatal: .*free-rebase-other.*\); /);
+    return true;
+  });
+  assert.deepEqual(c.at(), [c.base, c.saved, null]);
+});
+
+test('undoHandover, the checkout back on main and the branch in the middle of a rebase in another worktree: not safe, and nothing moves', async () => {
+  const c = await cutOff('undo-rebase');
+  const other = join(temp, 'undo-rebase-other');
+  git(c.repo, 'worktree', 'add', '-q', other, c.branch);
+  assert.equal(gitCode(other, 'rebase', '-q', '--exec', 'false', '--root'), 1);
+  assert.equal(await c.undo(), false);
+  assert.deepEqual(c.at(), [c.base, c.saved, null]);
+  assert.equal(head(c.repo), 'refs/heads/main');
+});
+
+test('checkBranchFree and undoHandover, the user\'s commit on the branch while it is about to go forward: refused, the commit stays on the branch and the job\'s worktree does not move', async () => {
+  const c = await cutOff('free-race');
+  // A user's setting with which a fetch takes every update for a fast-forward.
+  git(c.repo, 'config', 'fetch.showForcedUpdates', 'false');
+  const user = git(c.repo, 'commit-tree', '-p', c.base, '-m', 'the user', `${c.base}^{tree}`).trim();
+  await assert.rejects(movedMeanwhile('free-race', c.repo, c.branch, user, c.free), (error: FactoryError) => {
+    assert.equal(error.code, 'branch_in_checkout');
+    assert.match(error.message, /could not be put back on C-1-cut-off \([^)]*rejected.*non-fast-forward/s);
+    return true;
+  });
+  assert.deepEqual(c.at(), [user, c.saved, null]);
+  git(c.repo, 'branch', '-f', c.branch, c.base);
+  assert.equal(await movedMeanwhile('undo-race', c.repo, c.branch, user, c.undo), false);
+  assert.deepEqual(c.at(), [user, c.saved, null]);
+});
+
+test('checkBranchFree and undoHandover, Git unable to compare the branch with the job\'s commit (a commit between them cannot be read): refused with Git\'s words, and neither the branch nor the job\'s worktree moves', async () => {
+  const c = await cutOff('free-unreadable');
+  git(c.worktree, 'commit', '-q', '--allow-empty', '-m', 'the job, going on');
+  const saved = rev(c.worktree, 'HEAD');
+  git(c.repo, 'update-ref', 'refs/factory/C-1', saved);
+  await rm(join(c.repo, '.git', 'objects', c.saved.slice(0, 2), c.saved.slice(2)));
+  await assert.rejects(c.free(), (error: FactoryError) => {
+    assert.equal(error.code, 'branch_in_checkout');
+    assert.match(error.message, /could not be put back on C-1-cut-off \(git merge-base .* failed: /);
+    assert.ok(error.message.includes(`Could not read ${c.saved}`), error.message);
+    return true;
+  });
+  assert.deepEqual(c.at(), [c.base, saved, null]);
+  assert.equal(await c.undo(saved), false);
+  assert.deepEqual(c.at(), [c.base, saved, null]);
+  assert.equal(await readFile(join(c.worktree, 'job.txt'), 'utf8'), 'job\n');
+});
+
+test('checkBranchFree, the worktree detached at a commit that is not the saved one: the branch does not go there', async () => {
+  const c = await cutOff('free-other');
+  git(c.worktree, 'commit', '-q', '--allow-empty', '-m', 'not the saved one');
+  await c.free();
+  assert.deepEqual(c.at(), [c.base, c.base, c.own]);
 });
 
 test('automatic hand-over at ready: the checkout on the branch at B with the job\'s changes as Local Changes, added files staged so git stash works, the message prefilled, the worktree gone, no slot held; Approve without a user commit pushes the saved commit', async () => {

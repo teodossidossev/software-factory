@@ -7,7 +7,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { chmod, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { getPriority, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, test } from 'node:test';
 import { authHold, claudeAuthFailed, codexAuthFailed, GuardedClaudeSpawn, runGuardedCodex, runGuardedStructured } from '../src/execution/agent-runs.js';
@@ -164,6 +164,43 @@ test('no acknowledgement within its deadline: the wrapper is stopped, the provid
   // that would start the provider: refused, never approved, stopped; no hold.
   const cancelled = await spawnThrough(PASS_THROUGH, { current: () => false, cancelled: true });
   assert.deepEqual([cancelled.ack, cancelled.started, cancelled.hold, cancelled.disposed], ['refused', false, undefined, 1]);
+});
+
+// Starts a Node provider that prints one line of JSON through GuardedClaudeSpawn, which approves it:
+// what it said, the process the launch knows, the attempt's abort and that process's exit code and signal.
+async function startedProvider(source: string): Promise<{ said: unknown; child: import('node:child_process').ChildProcess; guarded: GuardedClaudeSpawn; abort: () => void; ended: Promise<[number | null, NodeJS.Signals | null]> }> {
+  const { bwrap, provider } = await fakes(PASS_THROUGH);
+  await writeFile(provider, `#!/usr/bin/env node\n${source}\n`);
+  const launch = await launchOf({ bwrapPath: bwrap });
+  const guarded = new GuardedClaudeSpawn(launch, preparedWith('a'.repeat(32)), () => true);
+  const attempt = new AbortController();
+  const child = guarded.spawn({ command: provider, args: [], cwd: launch.worktree, env: { PATH: process.env.PATH }, signal: attempt.signal }) as unknown as import('node:child_process').ChildProcess;
+  const ended = new Promise<[number | null, NodeJS.Signals | null]>((settle) => child.once('close', (code, signal) => settle([code, signal])));
+  let out = '';
+  child.stdout!.on('data', (chunk: Buffer) => (out += chunk.toString('utf8')));
+  await Promise.race([new Promise<void>((settle) => child.stdout!.on('data', () => out.includes('\n') && settle())), ended]);
+  return { said: JSON.parse(out), child, guarded, abort: () => attempt.abort(), ended };
+}
+
+test('a provider and a command it starts run at nice 19, the provider in the process the launch knows', { skip: getPriority() < 19 ? false : 'this test runs at nice 19 already, so it cannot see the launch lower a priority' }, async () => {
+  const { said, child, guarded, ended } = await startedProvider(`
+    const own = require('node:os').getPriority();
+    const command = Number(require('node:child_process').execFileSync('nice', { encoding: 'utf8' }));
+    console.log(JSON.stringify({ own, command, pid: process.pid }));`);
+  await ended;
+  await guarded.dispose();
+  assert.deepEqual(said, { own: 19, command: 19, pid: child.pid });
+});
+
+test('an approved provider that is still running is stopped by the attempt\'s abort and is gone afterwards', async () => {
+  const { said: pid, guarded, abort, ended } = await startedProvider('console.log(process.pid); setTimeout(() => undefined, 60_000);');
+  assert.equal(guarded.ack.state, 'ok');
+  assert.equal(process.kill(pid as number, 0), true, 'the provider is running');
+  abort();
+  assert.deepEqual(await ended, [null, 'SIGTERM'], 'the abort ended it, not its own exit');
+  assert.throws(() => process.kill(pid as number, 0), { code: 'ESRCH' });
+  assert.equal(await guarded.hold(true), undefined);
+  await guarded.dispose();
 });
 
 // A fake Codex that answers its output file as asked (kind), and runCodex reading it as a guarded run does.

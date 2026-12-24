@@ -5,9 +5,11 @@
 // sessions the checkpoint recorded oldest first; for a Fix or an MR text turn that resumes implement,
 // the latest one of any implement or fix step, whatever its ID); the effort from the classic base,
 // SF_REVIEW_EFFORT or SF_CODEX_EFFORT, raised by escalate after a failed attempt of its own. A review
-// session's effort; a Fix round fresh or resuming the job's session. unsupported: why a launch cannot
-// take it (an Implementer turn's effort, a resume of another session than the job's, a fresh MR text
-// turn, a review session that resumes); undefined for a step that is no agent's.
+// session's effort; a Fix round fresh or resuming the job's session. An Implementer step's effort is
+// always undefined here: turnModel (src/execution/workflow-step-model.ts) alone carries it to the
+// step's turns. unsupported: why a launch cannot take it (a resume of another session than the job's,
+// a fresh MR text turn, a review session that resumes or whose effort its agent does not know);
+// undefined for a step that is no agent's.
 import type { Config } from '../config.js';
 import type { Job } from '../jobs.js';
 import { resolveWorkflowEffort, resolveWorkflowSession } from '../workflow-agent.js';
@@ -17,8 +19,15 @@ import { CLAUDE_EFFORTS, CODEX_EFFORTS, isGroup } from '../workflow-schema.js';
 import type { EffectiveWorkflow } from '../workflow.js';
 import { stepHandler } from './workflow-dispatch-adapters.js';
 
-// The action handlers of the Implementer's turns (its session, no effort).
+// The action handlers of the Implementer's turns (its session).
 const IMPLEMENTER_HANDLERS: readonly string[] = ['implement', 'fix', 'mr_text'];
+
+// The failed attempts of the step that escalate counts: its completed ones while its last result is a
+// failure or findings, else 0. An active attempt does not count, nor an interrupted one.
+export function failedAttempts(checkpoint: Pick<WorkflowCheckpointV1, 'attempts' | 'results'>, stepId: string): number {
+  return ['fail', 'findings'].includes(checkpoint.results[stepId]?.status ?? '')
+    ? Object.values(checkpoint.attempts).filter((attempt) => attempt.stepId === stepId && attempt.disposition === 'completed').length : 0;
+}
 
 // The step's session and effort (the header). owned: the Implementer session this run's scratch owns
 // (null: none), whose reference alone is available; undefined: not asked.
@@ -45,15 +54,9 @@ export function resolveAgent(config: Pick<Config, 'reviewEffort' | 'codexEffort'
   if (session === undefined) {
     return undefined;
   }
-  const prior = Object.values(checkpoint.attempts).filter((attempt) => attempt.stepId === stepId && attempt.disposition === 'completed').length;
-  const failed = ['fail', 'findings'].includes(checkpoint.results[stepId]?.status ?? '') ? prior : 0;
   const resolvedSession = session.kind === 'resume' ? session.reference : undefined;
   if (IMPLEMENTER_HANDLERS.includes(action.handler)) {
-    // An Implementer turn takes no effort; it resumes the job's own session, or (a Fix) starts fresh.
-    const effort = resolveWorkflowEffort(node, executor, undefined, failed);
-    if (effort !== undefined) {
-      return { effort: undefined, fresh: false, unsupported: `the step ${stepId} sets the effort ${effort}, which an Implementer turn does not take` };
-    }
+    // An Implementer turn resumes the job's own session, or (a Fix) starts fresh; its effort is turnModel's (the header).
     if (resolvedSession !== undefined && resolvedSession !== job.session_id) {
       return { effort: undefined, fresh: false, unsupported: `the step ${stepId} resumes another session than the job's own` };
     }
@@ -68,7 +71,7 @@ export function resolveAgent(config: Pick<Config, 'reviewEffort' | 'codexEffort'
     return { effort: undefined, fresh: true, unsupported: `the step ${stepId} resumes a session, which a review session does not take` };
   }
   const codex = action.handler === 'codex_gate';
-  const effort = resolveWorkflowEffort(node, executor, codex ? config.codexEffort : config.reviewEffort, failed);
+  const effort = resolveWorkflowEffort(node, executor, codex ? config.codexEffort : config.reviewEffort, failedAttempts(checkpoint, stepId));
   if (effort !== undefined && !(codex ? CODEX_EFFORTS : CLAUDE_EFFORTS).some((known) => known === effort)) {
     return { effort: undefined, fresh: true, unsupported: `the step ${stepId} sets the effort ${effort}, which its review session does not take` };
   }

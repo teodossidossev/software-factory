@@ -1,7 +1,8 @@
 // The model and turn limits of each agent launch (src/execution/workflow-step-model.ts), through the real sf serve,
 // runner and CLI with the fake Claude and Codex: every step's own literal of the workflow frozen at
 // the claim reaches its process's --model and its published result, and an Implementer turn takes the
-// step the workflow stands on, or the one that ran last. Without literals each launch keeps the setting
+// step the workflow stands on, or the one that ran last, with that step's effort as its --effort (none
+// without one in the file). Without literals each launch keeps the setting
 // its action binding names; a classic claim, a run pinned to the classic engine and a literal the loader
 // refuses now, in an older snapshot, use the settings. Some cases read the selection alone from the
 // files a job left or holds while it runs.
@@ -46,9 +47,13 @@ const held = (name: string, extra: Record<string, unknown> = {}): Record<string,
 
 // The overlay's own model for each of the seven agent steps, by step.
 const STEPS: readonly ModelLaunch[] = ['implement', 'fix', 'mr_text', 'claude_review', 'codex_gate', 'simplify', 'last_review'];
-const overlay = (models: Record<string, string>, extra: string[] = []): string => ['schema_version: 1', 'extends: classic', ...extra, 'steps:', ...Object.entries(models).flatMap(([id, model]) => [`  ${id}:`, `    model: ${model}`]), ''].join('\n');
+const overlay = (models: Record<string, string>, extra: string[] = [], efforts: Record<string, string> = {}): string => ['schema_version: 1', 'extends: classic', ...extra, 'steps:',
+  ...Object.entries(models).flatMap(([id, model]) => [`  ${id}:`, `    model: ${model}`, ...(efforts[id] !== undefined ? [`    effort: ${efforts[id]}`] : [])]), ''].join('\n');
 const literals = (prefix: string): Record<string, string> => Object.fromEntries(STEPS.map((id) => [id, `${prefix}-${id}`]));
 const OWN = overlay(literals('own'));
+// OWN with an effort of its own on each of the Implementer's three steps.
+const EFFORTS = { implement: 'low', fix: 'xhigh', mr_text: 'medium' };
+const TUNED = overlay(literals('own'), [], EFFORTS);
 // An overlay's turn limits, each different from the template's and from CAPS, the settings beside them.
 const limitsLine = (turns: number, continues: number, review: number): string => `limits: {implementer_max_turns: ${turns}, implementer_turn_limit_continues: ${continues}, review_max_turns: ${review}}`;
 const LIMITED = limitsLine(9, 1, 7);
@@ -121,6 +126,9 @@ const turnCaps = async (w: World): Promise<number[]> => flagArgs('--max-turns', 
 const caps = async (w: World): Promise<{ turns: number[]; reviews: number[] }> => ({ turns: await turnCaps(w), reviews: flagArgs('--max-turns', await reviewLog(w.env)).map(Number) });
 const resumed = ({ argv }: { argv: string[] }): string | undefined => argv.find((arg) => arg.startsWith('--resume='))?.slice('--resume='.length) ?? (argv.includes('--resume') ? argv[argv.indexOf('--resume') + 1] : undefined);
 const turnArgs = async (w: World): Promise<Array<string | undefined>> => modelArgs(await fakeLog(w.env));
+// The effort each Implementer turn's process was started with, and the Claude reviewers'.
+const turnEfforts = async (w: World): Promise<Array<string | undefined>> => flagArgs('--effort', await fakeLog(w.env));
+const reviewEfforts = async (w: World): Promise<Array<string | undefined>> => [...new Set(flagArgs('--effort', await reviewLog(w.env)))];
 const reviewArgs = async (w: World): Promise<Array<string | undefined>> => modelArgs(await reviewLog(w.env));
 const gateArgs = async (w: World): Promise<Array<string | undefined>> => [...new Set(modelArgs(await codexLog(w.env)))];
 
@@ -152,21 +160,29 @@ async function nextLimits(w: World): Promise<unknown[]> {
 }
 const FACTORY_LIMITS = [40, false, 2, 30];
 const nextTurn = async (w: World): Promise<string | undefined> => (await turnModel(ports(w), await jobOf(w))).model;
+// The model and the effort of the job's next turn.
+async function nextRun(w: World): Promise<Array<string | undefined>> {
+  const { model, effort } = await turnModel(ports(w), await jobOf(w));
+  return [model, effort];
+}
 const nextLaunch = async (w: World, handler: ModelLaunch): Promise<string | undefined> => (await launchModel(ports(w), await jobOf(w), handler)).model;
 
-test('each agent step launches with its own model of the workflow frozen at the claim, the Task\'s override over the overlay\'s; its result and gate.json name it; Fix keeps the session; a quick fix pins the run to the settings', TIMEOUT, async () => {
-  const w = await world('step-model-all', OWN, { front: 'overrides: simplify:model=task-simplify\n' });
+test('each agent step launches with its own model of the workflow frozen at the claim, and each Implementer turn with its step\'s effort, the Task\'s override over the overlay\'s; its result and gate.json name the model; Fix keeps the session; a quick fix pins the run to the settings, without an effort', TIMEOUT, async () => {
+  const w = await world('step-model-all', TUNED, { front: 'overrides: simplify:model=task-simplify, fix:effort=max\n' });
   await script(w.env, [held('world'), turn('reader'), MR_TURN, turn('quick reader'), MR_TURN]);
   await reviewScript(w.env, [FIX, CLEAN, SIMPLE, LAST, CLEAN, LAST]);
   await serving(w.env, async (served) => {
     await start(served);
     await started(w, 'world');
     // An edit after the claim reaches none of the job's launches.
-    await saveOverlay(w.env, overlay(literals('late')));
+    await saveOverlay(w.env, overlay(literals('late'), [], { implement: 'high', fix: 'high', mr_text: 'high' }));
     await release(w, 'world');
     await waitFor(served, T, 'ready_for_human_review', 2);
     const turns = await fakeLog(w.env);
     assert.deepEqual(modelArgs(turns), ['own-implement', 'own-fix', 'own-mr_text']);
+    // The turns' efforts reach their processes alone, not their records; the reviewers keep SF_REVIEW_EFFORT's.
+    assert.deepEqual([await turnEfforts(w), await reviewEfforts(w)], [['low', 'max', 'medium'], ['high']]);
+    assert.deepEqual((await resultsIn(w.jobs.dir('app', T), 'implementer', parseImplementerResult)).map((result) => result.metrics.effort), [null, null, null]);
     assert.equal(resumed(turns[1]!), turns[0]!.sessionId);
     assert.deepEqual(await reviewArgs(w), ['own-claude_review', 'own-claude_review', 'task-simplify', 'own-last_review']);
     assert.deepEqual(await gateArgs(w), ['own-codex_gate']);
@@ -178,7 +194,7 @@ test('each agent step launches with its own model of the workflow frozen at the 
     await cli(w, 'quickfix', 'app', T, 'Say it quickly.');
     await waitFor(served, T, 'ready_for_human_review', 3);
     assert.equal((await jobOf(w)).workflow_superseded, 'quick_fix');
-    assert.deepEqual((await turnArgs(w)).slice(3), ['set-implementer', 'set-implementer']);
+    assert.deepEqual([(await turnArgs(w)).slice(3), (await turnEfforts(w)).slice(3)], [['set-implementer', 'set-implementer'], [undefined, undefined]]);
     assert.deepEqual(await turnResults(w), await turnArgs(w));
   });
 });
@@ -221,6 +237,47 @@ test('a resumed turn and a continued one keep Implement\'s model; Go on at the f
   assert.deepEqual(turns.slice(-3).map(resumed), Array(3).fill(turns.at(-4)!.sessionId));
 });
 
+test('an effort without a model runs on SF_MODEL; a turn resumed after its runner died and one continued after the turn limit keep Implement\'s effort, and the MR text takes its own, with a suffix in its model\'s name', TIMEOUT, async () => {
+  const w = await world('step-effort-resumed', ['schema_version: 1', 'extends: classic', 'steps:', '  implement:', '    effort: low', '  mr_text:', '    model: claude-opus-5-6[1m]', '    effort: high', ''].join('\n'));
+  await script(w.env, [held('cut'), turn('resumed', { maxTurns: true }), turn('continued'), MR_TURN]);
+  await reviewScript(w.env, [CLEAN, LAST]);
+  const served = await serve(w.env);
+  await start(served);
+  await started(w, 'cut');
+  const [runner] = await runnerPids(w.jobs.dir('app', T));
+  await stop(served, 'SIGKILL');
+  process.kill(-runner!, 'SIGKILL');
+  await until('the runner to die', async () => !alive(runner!));
+  await serving(w.env, async (again) => void (await waitFor(again, T, 'ready_for_human_review', 1)));
+  assert.equal((await jobOf(w)).workflow_superseded, undefined);
+  // The turn cut off left no line in the log.
+  const turns = await fakeLog(w.env);
+  assert.deepEqual(turns.slice(0, 2).map((each) => /^You reached the turn limit/.test(String(each.prompt))), [false, true]);
+  assert.deepEqual([modelArgs(turns), await turnEfforts(w)], [['set-implementer', 'set-implementer', 'claude-opus-5-6[1m]'], ['low', 'low', 'high']]);
+});
+
+test('a Fix step with escalate starts one rung higher after an attempt of its own that ended with fail, its continued turn too; after a pass it runs at its own effort', TIMEOUT, async () => {
+  const w = await world('step-effort-escalate', ['schema_version: 1', 'extends: classic', 'steps:', '  fix:', '    effort: medium', '    escalate: true', ''].join('\n'));
+  await script(w.env, [turn('world'), turn('first'), turn('second', { maxTurns: true }), turn('continued'), turn('third'), MR_TURN]);
+  await reviewScript(w.env, [FIX, { ...FIX, startFile: 'judged.started', waitFile: 'judged.go' }, FIX, CLEAN, SIMPLE, LAST]);
+  await serving(w.env, async (served) => {
+    await start(served);
+    await started(w, 'judged');
+    await until('the gate beside the review', () => exists(join(iterationDir(w.env, T, 2), 'gate.json')));
+    // The first Fix's attempt, which passed, recorded as failed while the review of it runs.
+    const file = join(w.jobs.dir('app', T), CHECKPOINT_FILE);
+    const checkpoint = await checkpointOf(w);
+    assert.equal(checkpoint.results.fix!.status, 'pass');
+    checkpoint.results.fix!.status = 'fail';
+    await writeFile(file, `${JSON.stringify(checkpoint, null, 2)}\n`);
+    assert.deepEqual(await nextRun(w), ['set-implementer', 'high']);
+    await release(w, 'judged');
+    await waitFor(served, T, 'ready_for_human_review', 4);
+  });
+  assert.equal((await jobOf(w)).workflow_superseded, undefined);
+  assert.deepEqual(await turnEfforts(w), [undefined, 'medium', 'high', 'high', 'medium', undefined]);
+});
+
 // A guarded workspace beside a private one, whose tickets (ABC-1) no published text may name.
 async function guardedWorld(name: string): Promise<World> {
   const w = await world(name, OWN, { guard: true });
@@ -239,8 +296,8 @@ async function guardedWorld(name: string): Promise<World> {
 const NAMES_TICKET = { write: { 'a.txt': 'see ABC-123 here\n' }, text: 'one' };
 const NAMES_NONE = { write: { 'a.txt': 'see the other ticket\n' }, text: 'two' };
 
-test('a rebase conflict\'s turn, taken while the workflow stands on Commit, takes the model of the step that ran last, the MR text', TIMEOUT, async () => {
-  const w = await world('step-model-conflict', OWN);
+test('a rebase conflict\'s turn, taken while the workflow stands on Commit, takes the model and the effort of the step that ran last, the MR text', TIMEOUT, async () => {
+  const w = await world('step-model-conflict', TUNED);
   await script(w.env, [held('world'), MR_TURN, turn('world and upstream')]);
   await reviewScript(w.env, [CLEAN, LAST, FAILED]);
   await serving(w.env, async (served) => {
@@ -257,6 +314,7 @@ test('a rebase conflict\'s turn, taken while the workflow stands on Commit, take
   assert.match(String(turns[2]!.prompt), /conflict/);
   assert.equal(resumed(turns[2]!), turns[1]!.sessionId);
   assert.deepEqual([modelArgs(turns), await turnResults(w)], [['own-implement', 'own-mr_text', 'own-mr_text'], ['own-implement', 'own-mr_text', 'own-mr_text']]);
+  assert.deepEqual(await turnEfforts(w), ['low', 'medium', 'medium']);
   // The turn is Commit's own on the workflow engine, not a classic one.
   const { superseded, attempts } = await checkpointOf(w);
   assert.deepEqual([(await jobOf(w)).workflow_superseded, superseded, Object.values(attempts).filter((record) => record.turn_stamp !== undefined).map((record) => [record.stepId, record.turn_stamp!.role])],
@@ -294,7 +352,7 @@ async function pin(w: World, kind: Superseded): Promise<void> {
 }
 
 test('each kind of pin, on the job or in the checkpoint alone, leaves the launches their settings, whatever copy of the job the caller holds', TIMEOUT, async () => {
-  const w = await world('step-model-pin', overlay(literals('own'), [LIMITED]));
+  const w = await world('step-model-pin', overlay(literals('own'), [LIMITED], EFFORTS));
   await script(w.env, [turn('world')]);
   await reviewScript(w.env, [FAILED]);
   await serving(w.env, async (served) => {
@@ -302,7 +360,7 @@ test('each kind of pin, on the job or in the checkpoint alone, leaves the launch
     await waitFor(served, T, 'needs_human', 1);
   });
   // The workflow stands on the review round, and Implement's attempt ran last.
-  assert.equal(await nextTurn(w), 'own-implement');
+  assert.deepEqual(await nextRun(w), ['own-implement', 'low']);
   assert.deepEqual(await nextLimits(w), [9, true, 1, 7]);
   const files = ['job.json', CHECKPOINT_FILE].map((name) => join(w.jobs.dir('app', T), name));
   const [job, checkpoint] = await Promise.all(files.map((file) => readFile(file))) as [Buffer, Buffer];
@@ -325,7 +383,7 @@ test('each kind of pin, on the job or in the checkpoint alone, leaves the launch
   }
 });
 
-// One job through all seven agent steps, and what they were launched with.
+// One job through all seven agent steps, and what they were launched with; none of its turns gets an effort.
 async function sevenSteps(name: string, text: string | undefined, env: Record<string, string>, classic = false): Promise<{ w: World; turns: unknown[]; reviews: unknown[]; gates: unknown[] }> {
   const w = await world(name, text, { env, classic });
   await script(w.env, [turn('world'), turn('reader'), MR_TURN]);
@@ -335,6 +393,7 @@ async function sevenSteps(name: string, text: string | undefined, env: Record<st
     await waitFor(served, T, 'ready_for_human_review', 2);
   });
   assert.deepEqual(await turnResults(w), (await turnArgs(w)).map((model) => model ?? null));
+  assert.deepEqual(await turnEfforts(w), [undefined, undefined, undefined]);
   return { w, turns: await turnArgs(w), reviews: await reviewArgs(w), gates: await gateArgs(w) };
 }
 
@@ -342,7 +401,7 @@ const FROM_SETTINGS = { turns: Array(3).fill('set-implementer'), reviews: Array(
 const NO_MODEL = { turns: Array(3).fill(undefined), reviews: Array(4).fill(undefined), gates: [undefined] };
 
 test('a job claimed on classic uses the settings, whatever the overlay says', TIMEOUT, async () => {
-  const { w, ...launched } = await sevenSteps('step-model-classic', overlay(literals('own'), [LIMITED]), CAPS, true);
+  const { w, ...launched } = await sevenSteps('step-model-classic', overlay(literals('own'), [LIMITED], EFFORTS), CAPS, true);
   assert.equal((await jobOf(w)).engine, 'classic');
   assert.deepEqual(launched, FROM_SETTINGS);
   assert.deepEqual(await caps(w), { turns: [40, 40, 40], reviews: [30, 30, 30, 30] });
@@ -577,6 +636,21 @@ test('while the review round runs, a reviewer takes its own child\'s model and a
     assert.equal(await nextLaunch(round, 'claude_review'), 'set-review');
     await refreeze(round, twins('one-model'));
     assert.equal(await nextLaunch(round, 'claude_review'), 'one-model');
+    // Two running children of the Fix's handler: the turn takes the model and the effort they share, and no effort when theirs differ.
+    const fixes = (review: Pick<Step, 'model' | 'effort'>, gate: Pick<Step, 'model' | 'effort'>) => (workflow: WorkflowSnapshotV1['workflow']): void => {
+      for (const { node } of place(workflow.flow)) {
+        if (node.id === 'claude_review' || node.id === 'codex_gate') {
+          Object.assign(node, { executor: 'claude', action: 'fix', effort: null }, node.id === 'claude_review' ? review : gate);
+        }
+      }
+    };
+    const shared = { model: 'one-model', effort: 'low' };
+    const parallel: Array<[Pick<Step, 'model' | 'effort'>, Array<string | undefined>]> = [[shared, ['one-model', 'low']], [{ ...shared, effort: 'high' }, ['one-model', undefined]], [{ ...shared, effort: null }, ['one-model', undefined]], [{ ...shared, model: 'two-model' }, ['set-implementer', undefined]]];
+    const twin = await copied(round, 'step-model-round-fixes');
+    for (const [gate, expected] of parallel) {
+      await refreeze(twin, fixes(shared, gate));
+      assert.deepEqual(await nextRun(twin), expected);
+    }
     await refreeze(round, (workflow) => void (workflow.bindings.actions!.implement!.handler = 'arbiter'));
     assert.equal(await nextTurn(round), 'set-implementer');
     // A snapshot that cannot be read stops no launch either.

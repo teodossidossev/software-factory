@@ -153,11 +153,12 @@ export interface Forge {
   // project, or without a valid merged_at (src/merge-time.ts), is dropped. merge_commit: the host's merge (GitLab: or squash) commit.
   findMerged(branch: string, base: string): Promise<MergedRequest[]>;
   status(number: number, options?: ReadOptions): Promise<MergeRequestStatus>;
-  // Merges an open, mergeable merge request; mr_not_open or mr_not_mergeable (the host's reason)
-  // otherwise. GitHub: merge method merge with the host's commit title; GitLab: PUT .../merge.
+  // Merges an open, mergeable merge request that goes into the branch into; mr_not_open or
+  // mr_not_mergeable (another target, or the host's reason) otherwise. GitHub: merge method merge with
+  // the host's commit title; GitLab: PUT .../merge.
   // With head (the commit the merge check tested), the host merges only while the branch is there.
   // merged_at: GitLab's reply's valid merge time; GitHub's merge reply never carries one.
-  merge(number: number, head?: string): Promise<{ merge_commit: string | null; merged_at?: string }>;
+  merge(number: number, into: string, head?: string): Promise<{ merge_commit: string | null; merged_at?: string }>;
   // Deletes the branch on the host, after its merge request was merged: 'deleted', or 'gone' when
   // the host has no such branch (already deleted). Any other answer throws, as merge does.
   deleteBranch(branch: string): Promise<'deleted' | 'gone'>;
@@ -426,6 +427,20 @@ function mergedEntry(client: HostClient, data: Json, key: 'number' | 'iid', urlK
 const latestMerged = (list: Array<MergedRequest | undefined>): MergedRequest[] =>
   list.filter((entry): entry is MergedRequest => entry !== undefined).sort((a, b) => Date.parse(b.merged_at) - Date.parse(a.merged_at));
 
+// A merge request's status and the branch it goes into, of the same read; undefined when the host does
+// not name the branch.
+interface TargetedStatus {
+  status: MergeRequestStatus;
+  target: string | undefined;
+}
+
+// Refuses (mr_not_mergeable) the merge of a request that does not go into the branch it was checked for.
+function checkTarget(request: string, host: string, target: string | undefined, into: string): void {
+  if (target !== into) {
+    throw new FactoryError('mr_not_mergeable', `${request} goes into ${target ?? 'a branch the host does not name'} on ${host} now, but it was checked for ${into}; nothing was merged. Set its target back to ${into}, or merge it on ${host} yourself.`);
+  }
+}
+
 function githubForge(client: HostClient, path: string): Forge {
   const [owner, repo] = path.split('/') as [string, string];
   const base = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`;
@@ -440,7 +455,60 @@ function githubForge(client: HostClient, path: string): Forge {
     return latestMerged(list.filter((pr) => asRecord(pr.head).ref === branch && asRecord(pr.base).ref === target)
       .map((pr) => mergedEntry(client, pr, 'number', 'html_url', commitOf(pr.merge_commit_sha))));
   };
-  const forge: Forge = {
+  const read = async (number: number, { signal }: ReadOptions = {}): Promise<TargetedStatus> => {
+    const data = asRecord(client.expect(await client.request('GET', `${base}/pulls/${number}`, undefined, signal), `read pull request #${number}`, 200));
+    const state: MergeRequestState = data.merged === true || str(data.merged_at) !== undefined ? 'merged' : data.state === 'open' ? 'open' : 'closed';
+    const draft = data.draft === true;
+    const mergeableState = str(data.mergeable_state);
+    const target = str(asRecord(data.base).ref);
+    const targetBranch = target ?? 'the base';
+    let mergeable: boolean | null = typeof data.mergeable === 'boolean' ? data.mergeable : null;
+    let reason: string | undefined;
+    if (state !== 'open') {
+      mergeable = false;
+      reason = `it is ${state}`;
+    } else if (draft) {
+      mergeable = false;
+      reason = 'it is a draft';
+    } else if (data.mergeable === false || mergeableState === 'dirty') {
+      mergeable = false;
+      reason = `it has conflicts with ${targetBranch}`;
+    } else if (mergeableState === 'blocked') {
+      mergeable = false;
+      reason = 'it is blocked: required checks or reviews have not passed';
+    } else if (mergeableState === 'behind') {
+      mergeable = false;
+      reason = `the branch is behind ${targetBranch}, which must be up to date before merging`;
+    } else if (mergeable === null) {
+      reason = 'GitHub has not computed yet whether it can be merged';
+    }
+    const numberedPull = numbered(client, data, 'number', 'html_url', state);
+    const sha = str(asRecord(data.head).sha);
+    let summary: ReturnType<typeof checkSummary>;
+    let behind: number | undefined;
+    if (sha !== undefined && state === 'open') {
+      // Best effort: a token without Checks read sees none.
+      const runs = await client.request('GET', `${base}/commits/${encodeURIComponent(sha)}/check-runs?per_page=100`, undefined, signal).catch(() => undefined);
+      summary = runs?.status === 200 ? checkSummary(asArray(asRecord(runs.data).check_runs), numberedPull.url) : undefined;
+      // Best effort too: how many commits of the base the head lacks; any failure leaves it out.
+      if (target !== undefined) {
+        const ref = target.split('/').map(encodeURIComponent).join('/');
+        const compare = await client.request('GET', `${base}/compare/${ref}...${encodeURIComponent(sha)}`, undefined, signal).catch(() => undefined);
+        behind = compare?.status === 200 ? countOf(asRecord(compare.data).behind_by) : undefined;
+      }
+    }
+    const conflicts = data.mergeable === false || mergeableState === 'dirty';
+    const mergeCommit = state === 'merged' ? commitOf(data.merge_commit_sha) : undefined;
+    const mergedAt = state === 'merged' ? mergeTime(data.merged_at) : undefined;
+    const status: MergeRequestStatus = {
+      ...numberedPull, draft, mergeable, ...authorOf(data.user),
+      ...(reason !== undefined ? { reason } : {}), ...(summary !== undefined ? { checks: summary.checks } : {}), ...(mergeCommit !== undefined ? { merge_commit: mergeCommit } : {}),
+      ...(mergedAt !== undefined ? { merged_at: mergedAt } : {}),
+      ...(conflicts ? { conflicts } : {}), ...(behind !== undefined ? { behind } : {}), ...(summary !== undefined ? { pipeline: summary.pipeline } : {}),
+    };
+    return { status, target };
+  };
+  return {
     kind: 'github',
     name: 'GitHub',
     ...githubReads(client, base),
@@ -462,63 +530,15 @@ function githubForge(client: HostClient, path: string): Forge {
       const created = asRecord(client.expect(reply, 'open the pull request', 201));
       return { ...numbered(client, created, 'number', 'html_url', 'open'), reused: false };
     },
-    async status(number, { signal } = {}) {
-      const data = asRecord(client.expect(await client.request('GET', `${base}/pulls/${number}`, undefined, signal), `read pull request #${number}`, 200));
-      const state: MergeRequestState = data.merged === true || str(data.merged_at) !== undefined ? 'merged' : data.state === 'open' ? 'open' : 'closed';
-      const draft = data.draft === true;
-      const mergeableState = str(data.mergeable_state);
-      const targetBranch = str(asRecord(data.base).ref) ?? 'the base';
-      let mergeable: boolean | null = typeof data.mergeable === 'boolean' ? data.mergeable : null;
-      let reason: string | undefined;
-      if (state !== 'open') {
-        mergeable = false;
-        reason = `it is ${state}`;
-      } else if (draft) {
-        mergeable = false;
-        reason = 'it is a draft';
-      } else if (data.mergeable === false || mergeableState === 'dirty') {
-        mergeable = false;
-        reason = `it has conflicts with ${targetBranch}`;
-      } else if (mergeableState === 'blocked') {
-        mergeable = false;
-        reason = 'it is blocked: required checks or reviews have not passed';
-      } else if (mergeableState === 'behind') {
-        mergeable = false;
-        reason = `the branch is behind ${targetBranch}, which must be up to date before merging`;
-      } else if (mergeable === null) {
-        reason = 'GitHub has not computed yet whether it can be merged';
-      }
-      const numberedPull = numbered(client, data, 'number', 'html_url', state);
-      const sha = str(asRecord(data.head).sha);
-      let summary: ReturnType<typeof checkSummary>;
-      let behind: number | undefined;
-      if (sha !== undefined && state === 'open') {
-        // Best effort: a token without Checks read sees none.
-        const runs = await client.request('GET', `${base}/commits/${encodeURIComponent(sha)}/check-runs?per_page=100`, undefined, signal).catch(() => undefined);
-        summary = runs?.status === 200 ? checkSummary(asArray(asRecord(runs.data).check_runs), numberedPull.url) : undefined;
-        // Best effort too: how many commits of the base the head lacks; any failure leaves it out.
-        const targetRef = str(asRecord(data.base).ref);
-        if (targetRef !== undefined) {
-          const ref = targetRef.split('/').map(encodeURIComponent).join('/');
-          const compare = await client.request('GET', `${base}/compare/${ref}...${encodeURIComponent(sha)}`, undefined, signal).catch(() => undefined);
-          behind = compare?.status === 200 ? countOf(asRecord(compare.data).behind_by) : undefined;
-        }
-      }
-      const conflicts = data.mergeable === false || mergeableState === 'dirty';
-      const mergeCommit = state === 'merged' ? commitOf(data.merge_commit_sha) : undefined;
-      const mergedAt = state === 'merged' ? mergeTime(data.merged_at) : undefined;
-      return {
-        ...numberedPull, draft, mergeable, ...authorOf(data.user),
-        ...(reason !== undefined ? { reason } : {}), ...(summary !== undefined ? { checks: summary.checks } : {}), ...(mergeCommit !== undefined ? { merge_commit: mergeCommit } : {}),
-        ...(mergedAt !== undefined ? { merged_at: mergedAt } : {}),
-        ...(conflicts ? { conflicts } : {}), ...(behind !== undefined ? { behind } : {}), ...(summary !== undefined ? { pipeline: summary.pipeline } : {}),
-      };
+    async status(number, options) {
+      return (await read(number, options)).status;
     },
-    async merge(number, head) {
-      const status = await forge.status(number);
+    async merge(number, into, head) {
+      const { status, target } = await read(number);
       if (status.state !== 'open') {
         throw new FactoryError('mr_not_open', `Pull request #${number} is ${status.state} on GitHub; nothing was merged.`);
       }
+      checkTarget(`Pull request #${number}`, 'GitHub', target, into);
       // A draft or a conflict is refused here; GitHub decides the rest (checks, reviews) and says why.
       if (status.mergeable === false && (status.draft || /conflicts/.test(status.reason ?? ''))) {
         throw new FactoryError('mr_not_mergeable', `GitHub cannot merge pull request #${number}: ${status.reason}.`);
@@ -545,7 +565,6 @@ function githubForge(client: HostClient, path: string): Forge {
       return 'deleted';
     },
   };
-  return forge;
 }
 
 // GitLab's detailed_merge_status in words, for the ones that block a merge.
@@ -585,7 +604,41 @@ function gitlabForge(client: HostClient, path: string): Forge {
     return latestMerged(list.filter((mr) => mr.source_branch === branch && mr.target_branch === target && sameProject(mr))
       .map((mr) => mergedEntry(client, mr, 'iid', 'web_url', commitOf(mr.merge_commit_sha) ?? commitOf(mr.squash_commit_sha))));
   };
-  const forge: Forge = {
+  const read = async (number: number, { signal }: ReadOptions = {}): Promise<TargetedStatus> => {
+    const data = asRecord(client.expect(await client.request('GET', `${project}/merge_requests/${number}?include_diverged_commits_count=true`, undefined, signal), `read merge request !${number}`, 200));
+    const state = stateOf(data.state);
+    const draft = data.draft === true || data.work_in_progress === true;
+    const detailed = str(data.detailed_merge_status);
+    let mergeable: boolean | null;
+    let reason: string | undefined;
+    if (state !== 'open') {
+      mergeable = false;
+      reason = `it is ${state}`;
+    } else if (detailed !== undefined) {
+      mergeable = detailed === 'mergeable' ? true : GITLAB_PENDING.has(detailed) ? null : false;
+      reason = mergeable === true ? undefined : mergeable === null ? 'GitLab is still checking whether it can be merged' : (GITLAB_REASONS[detailed] ?? `GitLab says ${detailed}`);
+    } else if (data.has_conflicts === true || data.merge_status === 'cannot_be_merged') {
+      mergeable = false;
+      reason = draft ? 'it is a draft' : 'it has conflicts with the target branch';
+    } else {
+      mergeable = data.merge_status === 'can_be_merged' ? !draft : null;
+      reason = draft ? 'it is a draft' : mergeable === null ? 'GitLab is still checking whether it can be merged' : undefined;
+    }
+    const pipelineData = asRecord(data.head_pipeline ?? data.pipeline);
+    const pipeline = str(pipelineData.status);
+    const mergeCommit = state === 'merged' ? commitOf(data.merge_commit_sha) ?? commitOf(data.squash_commit_sha) : undefined;
+    const mergedAt = state === 'merged' ? mergeTime(data.merged_at) : undefined;
+    const behind = countOf(data.diverged_commits_count);
+    const status: MergeRequestStatus = {
+      ...numbered(client, data, 'iid', 'web_url', state), draft, mergeable, ...authorOf(data.author),
+      ...(reason !== undefined ? { reason } : {}), ...(pipeline !== undefined ? { checks: `pipeline ${pipeline}` } : {}),
+      ...(mergeCommit !== undefined ? { merge_commit: mergeCommit } : {}), ...(mergedAt !== undefined ? { merged_at: mergedAt } : {}),
+      ...(data.has_conflicts === true ? { conflicts: true } : {}), ...(behind !== undefined ? { behind } : {}),
+      ...(pipeline !== undefined ? { pipeline: gitlabPipeline(pipeline, pipelineData.web_url) } : {}),
+    };
+    return { status, target: str(data.target_branch) };
+  };
+  return {
     kind: 'gitlab',
     name: client.name,
     ...gitlabReads(client, project),
@@ -606,44 +659,15 @@ function gitlabForge(client: HostClient, path: string): Forge {
       const created = asRecord(client.expect(reply, 'open the merge request', 201));
       return { ...numbered(client, created, 'iid', 'web_url', 'open'), reused: false };
     },
-    async status(number, { signal } = {}) {
-      const data = asRecord(client.expect(await client.request('GET', `${project}/merge_requests/${number}?include_diverged_commits_count=true`, undefined, signal), `read merge request !${number}`, 200));
-      const state = stateOf(data.state);
-      const draft = data.draft === true || data.work_in_progress === true;
-      const detailed = str(data.detailed_merge_status);
-      let mergeable: boolean | null;
-      let reason: string | undefined;
-      if (state !== 'open') {
-        mergeable = false;
-        reason = `it is ${state}`;
-      } else if (detailed !== undefined) {
-        mergeable = detailed === 'mergeable' ? true : GITLAB_PENDING.has(detailed) ? null : false;
-        reason = mergeable === true ? undefined : mergeable === null ? 'GitLab is still checking whether it can be merged' : (GITLAB_REASONS[detailed] ?? `GitLab says ${detailed}`);
-      } else if (data.has_conflicts === true || data.merge_status === 'cannot_be_merged') {
-        mergeable = false;
-        reason = draft ? 'it is a draft' : 'it has conflicts with the target branch';
-      } else {
-        mergeable = data.merge_status === 'can_be_merged' ? !draft : null;
-        reason = draft ? 'it is a draft' : mergeable === null ? 'GitLab is still checking whether it can be merged' : undefined;
-      }
-      const pipelineData = asRecord(data.head_pipeline ?? data.pipeline);
-      const pipeline = str(pipelineData.status);
-      const mergeCommit = state === 'merged' ? commitOf(data.merge_commit_sha) ?? commitOf(data.squash_commit_sha) : undefined;
-      const mergedAt = state === 'merged' ? mergeTime(data.merged_at) : undefined;
-      const behind = countOf(data.diverged_commits_count);
-      return {
-        ...numbered(client, data, 'iid', 'web_url', state), draft, mergeable, ...authorOf(data.author),
-        ...(reason !== undefined ? { reason } : {}), ...(pipeline !== undefined ? { checks: `pipeline ${pipeline}` } : {}),
-        ...(mergeCommit !== undefined ? { merge_commit: mergeCommit } : {}), ...(mergedAt !== undefined ? { merged_at: mergedAt } : {}),
-        ...(data.has_conflicts === true ? { conflicts: true } : {}), ...(behind !== undefined ? { behind } : {}),
-        ...(pipeline !== undefined ? { pipeline: gitlabPipeline(pipeline, pipelineData.web_url) } : {}),
-      };
+    async status(number, options) {
+      return (await read(number, options)).status;
     },
-    async merge(number, head) {
-      const status = await forge.status(number);
+    async merge(number, into, head) {
+      const { status, target } = await read(number);
       if (status.state !== 'open') {
         throw new FactoryError('mr_not_open', `Merge request !${number} is ${status.state} on GitLab; nothing was merged.`);
       }
+      checkTarget(`Merge request !${number}`, 'GitLab', target, into);
       if (status.mergeable === false) {
         throw new FactoryError('mr_not_mergeable', `GitLab cannot merge merge request !${number}: ${status.reason}.`);
       }
@@ -667,5 +691,4 @@ function gitlabForge(client: HostClient, path: string): Forge {
       return 'deleted';
     },
   };
-  return forge;
 }

@@ -8,6 +8,7 @@ import { join, resolve } from 'node:path';
 import { FactoryError } from './errors.js';
 import { runGit } from './git.js';
 import { changedPaths, writeResolutionPatch } from './patch.js';
+import { foreignPushTarget } from './push-target.js';
 import { COMMIT_TYPES, headerProblem, manualClaim, MAX_HEADER_CHARS, MR_REQUIRED_HEADINGS, processProblem, testingProblem } from './rules.js';
 import { TASK_DIR } from './task-file.js';
 
@@ -779,13 +780,13 @@ async function pushLfsObjects(cwd: string, branch: string, base: string, source:
 }
 
 // source: the ref pushed to the branch (e.g. the saved commit of a handed-over job,
-// refs/factory/<ticket>); the branch itself by default. The protections are the same. Git LFS
-// objects of the job go first (pushLfsObjects).
+// refs/factory/<ticket>); the branch itself by default. The protections are the same. Refused when
+// origin pushes to another project (foreignPushTarget). Git LFS objects of the job go first (pushLfsObjects).
 export async function pushBranch(cwd: string, branch: string, base: string, source?: string): Promise<MrFailure | undefined> {
   const protectedFailure = pushProtection(branch, base);
-  if (protectedFailure !== undefined) {
-    return protectedFailure;
-  }
+  if (protectedFailure !== undefined) return protectedFailure;
+  const foreign = await foreignPushTarget(cwd);
+  if (foreign !== undefined) return { code: 'mr_push_failed', message: `refusing to push ${branch}: ${foreign}` };
   const lfsFailure = await pushLfsObjects(cwd, branch, base, source ?? `refs/heads/${branch}`)
     .catch((error: Error): MrFailure => ({ code: 'mr_push_failed', message: `git push origin ${branch} failed: the Git LFS check failed: ${error.message}` }));
   if (lfsFailure !== undefined) {

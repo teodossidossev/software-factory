@@ -266,7 +266,7 @@ The queue never stops a job, but a queued ticket may wait. Its card says why:
 | `takeback_changed` | Take it back: your checkout changed since the hand-over; use Ask for changes, or undo your edits. |
 | `not_pushed` | I opened the MR myself: `origin` does not have the branch with your changes; push first. If you merged it another way, use Merged — archive (`sf handed-done --merged`). |
 | `push_check_failed` | I opened the MR myself: `origin` did not answer. |
-| `restart_refused` | Restart: the old branch has commits or was pushed; push or delete it by hand first. |
+| `restart_refused` | Restart: the old branch has commits or was pushed; push or delete it by hand first. With *Keep the files*: a file of the old worktree could not be saved; repair what the message names, or restart without keeping the files. |
 | `runner_timeout`, `runner_failed` | `sf serve` did not get an answer from the job's runner; see [Troubleshooting](operations.md#troubleshooting). |
 
 Any other code shows as "Stopped" with *Open the job*; its message says what happened, and Send or

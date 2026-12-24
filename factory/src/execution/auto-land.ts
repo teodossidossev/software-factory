@@ -22,7 +22,7 @@
 // (src/update.ts); a failure holds the run queue on a free queue only, and the landing's own hold (ownHold) is released by the landing alone. With
 // auto_land_update false (read live after the archive and at every pass of the wait, until the updater is launched) the landing finishes at once instead.
 import { createHash } from 'node:crypto';
-import { appendFile, lstat, mkdir, open, readdir, readFile } from 'node:fs/promises';
+import { appendFile, lstat, mkdir, readdir, readFile } from 'node:fs/promises';
 import { availableParallelism, loadavg } from 'node:os';
 import { join } from 'node:path';
 import * as z from 'zod/v4';
@@ -37,6 +37,7 @@ import { Redactor, scrubCredentials } from '../redact.js';
 import { landingUpdatesOff, loadRegistry, type Workspace } from '../registry.js';
 import type { MergeCheckObservation } from '../merge-check.js';
 import type { DependencyRow } from '../setup.js';
+import { publishOnce } from '../review-result-store.js';
 import type { TicketRef } from '../task-file.js';
 import { readWorkspaceEngine } from '../workspace-engine.js';
 import { openAttempt, type DeliveryAttempt } from './delivery-effects.js';
@@ -140,24 +141,22 @@ export async function writeLanding(stateDir: string, id: string, record: Landing
   await writeFileAtomic(landingPath(stateDir, id), Buffer.from(`${JSON.stringify(recordSchema.parse(record), null, 2)}\n`));
 }
 
-// The claim: the record created exclusively (O_EXCL: an existing file or link refuses); false when
-// the id has a record already (a revision is attempted once).
+// The claim: the record published whole or not at all, exclusively (publishOnce: a complete file linked to its name, which
+// an existing file or link refuses); false when the id has a record already (a revision is attempted once), looked up
+// first, so that it is the answer on a full disk too.
 export async function claimLanding(stateDir: string, id: string, record: LandingRecord): Promise<boolean> {
   await ensureDir(stateDir);
-  let handle;
+  const path = landingPath(stateDir, id);
+  if (await lstat(path).then(() => true, (error: NodeJS.ErrnoException) => (error.code === 'ENOENT' ? false : Promise.reject(error)))) {
+    return false;
+  }
   try {
-    handle = await open(landingPath(stateDir, id), 'wx', 0o600);
+    await publishOnce(path, recordSchema.parse(record));
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'EEXIST') {
       return false;
     }
     throw error;
-  }
-  try {
-    await handle.writeFile(`${JSON.stringify(recordSchema.parse(record), null, 2)}\n`);
-    await handle.sync();
-  } finally {
-    await handle.close();
   }
   return true;
 }

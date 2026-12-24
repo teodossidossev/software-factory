@@ -16,7 +16,7 @@ import type { Job } from '../jobs.js';
 import { type ClaimEngine, type ClaimRequest, withClaimEngine, type WorkspaceEngine } from '../workspace-engine.js';
 import { checkRetirable, discardRetiredWorktree, holdLocations, restoreRetiredWorktree, RetirementError, type RetiredWorktree, retireWorktree } from '../worktree.js';
 import { archiveWithFindings } from './archive.js';
-import { type Kept, logKeptStays, saveKept } from './kept-files.js';
+import { type Kept, saveKept } from './kept-files.js';
 import type { LockPort } from './ports.js';
 import { exists } from './shared.js';
 import { prepareRestartClaim, restartClaimBytes } from './workflow-budget.js';
@@ -97,10 +97,11 @@ async function gitLockedOwn<T>(locks: Pick<LockPort, 'gitLocked'>, workspace: st
 
 // Retires the old run and claims the new one (the file's header). Throws the refusal as it came, its
 // code and message kept: with nothing changed, or the old worktree and branch fully put back, the
-// kept files' staging is removed; otherwise the staging stays (named per the kept-files rule) and the
+// kept files' staging is removed; otherwise the staging stays (named when it holds a file) and the
 // message names the recovery locations left. A failed removal of the staging or release of the
 // decision lock is logged and named, and the outcome is then not reported complete (cleanupFailed). With --keep-files the old
-// worktree's directory and registration are checked (checkRetirable) before anything is staged.
+// worktree's directory and registration are checked (checkRetirable) before anything is staged, and a
+// file that cannot be saved refuses the restart (saveKept) before anything is retired.
 export async function retireAndClaim<T>(input: RetireAndClaimInput<T>): Promise<RetiredAndClaimed<T>> {
   const { ports, old, worktree } = input;
   const { workspace, ticket } = old;
@@ -185,10 +186,7 @@ export async function retireAndClaim<T>(input: RetireAndClaimInput<T>): Promise<
     if (removing) {
       throw outcome;
     }
-    if (saved?.skipped === true) {
-      logKeptStays(saved.dir, label);
-    }
-    throw noted(outcome, saved !== undefined && (saved.paths.length > 0 || saved.skipped) ? ` The files kept from the old worktree are in ${saved.dir}.` : '', label);
+    throw noted(outcome, saved !== undefined && saved.paths.length > 0 ? ` The files kept from the old worktree are in ${saved.dir}.` : '', label);
   } finally {
     // After a success: a failed release of the decision lock is logged; it never replaces the outcome.
     await release?.().catch((failure: unknown) => console.error(`${label}: the restart's decision lock could not be released: ${message(failure)}`));

@@ -46,6 +46,7 @@ import { goOnChoice, journaledChoice, journaledLaunch, journaledLedger, journale
 import { recordBatchSettles } from '../user-actions.js';
 import { applyRecoveryFix, checkRecoveryFix, type LandingRecovery } from './auto-land-recovery.js';
 import { holdOf, publishHold } from './agent-holds.js';
+import { unsentFix } from './own-step.js';
 import { settledBeforeStop } from './workflow-budget.js';
 import { UserTurns } from './user-turns.js';
 
@@ -118,7 +119,7 @@ export class TurnsPart {
     this.#stop = stop;
     this.#peers = peers;
     this.#history = new TicketHistory(settings.config.stateDir);
-    this.#user = new UserTurns(store, locks, sessions, settings, peers, { session: (job, workspace) => this.session(job, workspace), resumeFix: (job) => this.resumeFix(job), reopen: (job, workspace) => this.#reopen(job, workspace), withChange: (prompt, ticket, change) => this.withChange(prompt, ticket, change), imagesLine: (job) => this.imagesLine(job) });
+    this.#user = new UserTurns(store, locks, sessions, settings, peers, { session: (job, workspace) => this.session(job, workspace), resumeFix: async (job) => (await this.resumeFix(job)) || this.#sendUnsent(job), reopen: (job, workspace) => this.#reopen(job, workspace), withChange: (prompt, ticket, change) => this.withChange(prompt, ticket, change), imagesLine: (job) => this.imagesLine(job) });
   }
 
   // The prompt of an Implementer turn, with the change of the Task file since the Implementer was
@@ -245,7 +246,7 @@ export class TurnsPart {
         // A workflow job's gate (execution/workflow-dispatch-steps.ts): the turn's step settled and the
         // next decided; false when the workflow stopped the job (its stop, or the escalation's).
         const escalation = escalated.length > 0 ? { code: 'escalated', message: escalationMessage(escalated) } : undefined;
-        const stop = { ...(escalation !== undefined ? { classic: escalation } : {}), lines: [notificationLine(changes)], note, expect: ['claude_review', 'codex_gate'] };
+        const stop = { ...(escalation !== undefined ? { classic: escalation } : {}), lines: [notificationLine(changes)], note, expect: ['claude_review', 'codex_gate', 'skill'] };
         if ((await this.#settings.steps?.gate(published, 'turn', { status: escalation === undefined ? 'pass' : 'needs_human' }, stop))?.go === false) {
           return;
         }
@@ -468,7 +469,7 @@ export class TurnsPart {
   // ledger: the findings ledger with the section's items, written once the section is.
   // fromStop: the Fix of the user's settlement or Simplify, from needs_human.
   // title: the section's title after its number (## Fix N: Simplify).
-  // overLimit: never judged, so never refused (Simplify, once per job).
+  // overLimit: never judged, so never refused (Simplify, once per job, and a workspace's own step, once each time Implement ran).
   // fromTests: the Tests Fix of a failed test run, from preparing_mr.
   // byUser: the Fix of the user's Must fix on a resuming settle, never judged, so never refused.
   // note: the Fix's decision row: who decided (undefined: unknown) and the result files it came from; its refusal is the limit's rule.
@@ -580,6 +581,17 @@ export class TurnsPart {
       return false;
     }
     await this.fix(job, '');
+    return true;
+  }
+
+  // The Fix of a workspace's own step that could not start (unsentFix), before a user's message at its
+  // stop: its changes are in no ledger, so the message alone would lose them. False without one.
+  async #sendUnsent(job: Job): Promise<boolean> {
+    const content = await unsentFix(this.#holdPorts(), job);
+    if (content === undefined) {
+      return false;
+    }
+    await this.fix(job, content, { overLimit: true, fromStop: true }, { by: 'rule' });
     return true;
   }
 

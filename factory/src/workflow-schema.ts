@@ -27,7 +27,7 @@ export const FLOORS = ['tests', 'e2e', 'review', 'evidence'] as const;
 const COMMAND_SETTINGS = ['test_command', 'e2e_command'] as const;
 // The fields an overlay may set on a template step, each replaced whole (skills too: an empty list
 // clears the template's; hooks too: the step's whole hook lists).
-export const PATCH_FIELDS = ['executor', 'action', 'model', 'effort', 'timeout_ms', 'skills', 'principles', 'budget', 'when', 'session', 'escalate', 'enabled', 'command', 'lock', 'ports', 'hooks'] as const;
+export const PATCH_FIELDS = ['executor', 'action', 'model', 'effort', 'timeout_ms', 'skills', 'principles', 'budget', 'when', 'session', 'escalate', 'enabled', 'command', 'lock', 'ports', 'hooks', 'findings'] as const;
 
 // A hook's ID, a reference to one and its script's name: lowercase ASCII letters, digits and
 // hyphens, a letter or digit first, at most 64 characters (src/execution/workflow-hooks.ts opens
@@ -75,9 +75,14 @@ const predicateSchema:z.ZodType<Predicate> = z.xor([
 const session = z.xor([z.literal('fresh'), z.strictObject({ resume: id })]);
 const budget = z.strictObject({ cost_usd: z.number().optional(), codex_tokens: z.int().optional() });
 const ports = z.array(z.int().min(1).max(65_535)).refine(distinct, 'Ports must be distinct.').register(definitions, { uniqueItems: true });
-// The steps whose launches use skills, by their IDs in the classic template (and their action
-// handlers): the Implementer's turns, then the two reviewers, whose steps have their roles' names.
-export const SKILL_STEPS = ['implement', 'fix', 'mr_text', 'claude_review', 'codex_gate'] as const;
+// The action handler of a workspace's own step after Implement (src/execution/own-step.ts).
+export const OWN_STEP_HANDLER = 'skill';
+// The steps whose launches use skills, by their action handlers: the Implementer's turns and the two
+// reviewers, whose steps have these IDs in the classic template too, then a workspace's own step.
+export const SKILL_STEPS = ['implement', 'fix', 'mr_text', 'claude_review', 'codex_gate', OWN_STEP_HANDLER] as const;
+// Where the change comments of a workspace's own step lead: a Fix before the reviews (what an absent
+// field means too), or nowhere, as comments on the job's page.
+export const OWN_STEP_FINDINGS = ['fix', 'comments'] as const;
 
 // A step's skills: the names of installed skills, each once. Absent, the step uses its role's
 // (src/skill-roles.ts); empty, none (src/skills.ts).
@@ -135,6 +140,7 @@ const stepFields = {
   lock: text.nullable(),
   ports,
   hooks: stepHooks,
+  findings: z.enum(OWN_STEP_FINDINGS),
 };
 
 const stepSchema =z.strictObject({
@@ -157,6 +163,7 @@ const stepSchema =z.strictObject({
   lock: stepFields.lock.optional(),
   ports: stepFields.ports.optional(),
   hooks: stepFields.hooks.optional(),
+  findings: stepFields.findings.optional(),
 });
 
 // An effective step: a template's, with the preview an overlay may merge onto the builtin handover.
@@ -166,6 +173,9 @@ export type Step = z.output<typeof effectiveStepSchema>;
 export type Status =(typeof STATUSES)[number];
 export type Group = { id: string; kind: 'sequential'; children: Node[] } | { id: string; kind: 'parallel'; join: 'all_pass'; children: Node[] };
 export type Node = Group | Step;
+
+// Whether the change comments of a workspace's own step go to a Fix (OWN_STEP_FINDINGS).
+export const goesToFix = (step: Pick<Step, 'findings'>): boolean => step.findings !== 'comments';
 
 // A group has a kind; a step has none.
 export const isGroup = (node: Node): node is Group => 'kind' in node;

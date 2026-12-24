@@ -9,7 +9,7 @@ import type { Boundary } from './workflow-dispatch-steps.js';
 // The action handlers each boundary ends (a step of them, or a parallel group of such steps).
 // visual: the paired screenshots' capture ended (src/execution/workflow-visual.ts).
 export const ENDS: Readonly<Record<Boundary, readonly string[]>> = {
-  turn: ['implement', 'fix'], review: ['claude_review', 'codex_gate'], prepare: ['clean', 'simplify'],
+  turn: ['implement', 'fix'], skill: ['skill'], review: ['claude_review', 'codex_gate'], prepare: ['clean', 'simplify'],
   // mr_text: the triage too, whose separate attempt a decision ends (its decision's commit republished at the MR text's gate).
   tests: ['tests', 'e2e', 'mr_text'], e2e: ['tests', 'e2e', 'mr_text'], dashboard_screenshots: ['dashboard_screenshots'], mr_text: ['tests', 'e2e', 'mr_text', 'last_review_triage'], commit: ['commit'], handover: ['handover'],
   visual: ['visual'],

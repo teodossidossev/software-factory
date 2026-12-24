@@ -34,7 +34,7 @@ import {
 import { FactoryError } from './errors.js';
 import { type Job, JobStore } from './jobs.js';
 import { chosenSkills, isRole, listOf, readRoles, type Role, ROLES, type RoleSkills, rolesOf, SKILL_NAME, withRole, writeRoles } from './skill-roles.js';
-import { type Group, isGroup, SKILL_STEPS, type Step, type Template } from './workflow-schema.js';
+import { type Group, isGroup, OWN_STEP_HANDLER, SKILL_STEPS, type Step, type Template } from './workflow-schema.js';
 
 const VERSIONS = 'versions.json';
 const FOLDERS = 'skills.d';
@@ -50,23 +50,26 @@ export const MAX_SKILL_BLOCKS_BYTES = 64 * 1024;
 // The most of a skill's SKILL.md GET api/skills/<name> answers (skillText).
 export const MAX_SKILL_TEXT_BYTES = 256 * 1024;
 
-// The lists a workflow gives the steps whose launches use skills, by step ID.
+// The lists a workflow gives the steps whose launches use skills, by step ID: those of SKILL_STEPS and
+// a workspace's own step, whose ID is any.
 type SkillStep = (typeof SKILL_STEPS)[number];
-export type StepSkills = Partial<Record<SkillStep, string[]>>;
+const isSkillStep = (id: string): id is SkillStep => (SKILL_STEPS as readonly string[]).includes(id);
+export type StepSkills = Record<string, string[]>;
 
 // Those lists from a parsed value (anything): each step's own, as a role's is read.
 export function stepsOf(value: unknown): StepSkills {
-  const lists = typeof value === 'object' && value !== null ? value as Record<string, unknown> : {};
-  return Object.fromEntries(SKILL_STEPS.flatMap((step) => {
-    const list = Object.hasOwn(lists, step) ? listOf(lists[step]) : undefined;
+  const lists = typeof value === 'object' && value !== null ? value : {};
+  return Object.fromEntries(Object.entries(lists).flatMap(([step, given]) => {
+    const list = listOf(given);
     return list === undefined ? [] : [[step, list]];
   }));
 }
 
 // The lists of its own a workflow gives the steps, an empty one included.
-export function stepLists(workflow: Pick<Template, 'flow'>): StepSkills {
+export function stepLists({ flow, bindings: { actions = {} } }: Pick<Template, 'flow' | 'bindings'>): StepSkills {
   const steps = (group: Group): Step[] => group.children.flatMap((child) => (isGroup(child) ? steps(child) : [child]));
-  return stepsOf(Object.fromEntries(steps(workflow.flow).map((step) => [step.id, step.skills])));
+  const own = (step: Step): boolean => Object.hasOwn(actions, step.action) && actions[step.action]!.handler === OWN_STEP_HANDLER;
+  return stepsOf(Object.fromEntries(steps(flow).filter((step) => isSkillStep(step.id) || own(step)).map((step) => [step.id, step.skills])));
 }
 
 export interface SkillsSync {
@@ -334,16 +337,21 @@ async function recorded(events: string): Promise<{ folder?: string; roles?: Role
 // A job's skills (events: its events.jsonl): the folder its skills event recorded at its start, so a
 // later sync never changes the skills of a job under way (the link when the event recorded none or
 // that folder is gone), and the lists it recorded: each role's (its default for a job started before
-// they were recorded: the skills it ran with then) and, under its own ID, each step's own. A
-// reviewer's role and step have one name: its step's list, when it has one, is the one here.
+// they were recorded: the skills it ran with then) and, under its own ID, the own list of each step
+// of SKILL_STEPS. A reviewer's role and step have one name: its step's list, when it has one, is the
+// one here. steps: every step's own list alone, a workspace's own step's too, whose ID may be a role's.
 export interface JobSkills {
   folder: string;
-  roles: RoleSkills & StepSkills;
+  roles: RoleSkills & Partial<Record<SkillStep, string[]>>;
+  steps: StepSkills;
 }
 
 export async function jobSkills(stateDir: string, events: string): Promise<JobSkills> {
-  const { folder, roles, steps } = await recorded(events);
-  return { folder: folder !== undefined && (await isFolder(join(stateDir, folder))) ? join(stateDir, folder) : skillsSnapshot(stateDir), roles: { ...(roles ?? rolesOf(undefined)), ...steps } };
+  const { folder, roles, steps = {} } = await recorded(events);
+  return {
+    folder: folder !== undefined && (await isFolder(join(stateDir, folder))) ? join(stateDir, folder) : skillsSnapshot(stateDir),
+    roles: { ...(roles ?? rolesOf(undefined)), ...Object.fromEntries(Object.entries(steps).filter(([step]) => isSkillStep(step))) }, steps,
+  };
 }
 
 // The Implementer's step a turn of a job belongs to: MR text for the turn that writes it, Implement
@@ -440,7 +448,8 @@ export async function recordSkills(stateDir: string, append: (record: SkillsEven
 }
 
 // The job page's line of a skills event: the versions, the missing skills, a failed sync, then each
-// role's list when the event recorded them and each step's own.
+// role's list when the event recorded them and the own list of each step of SKILL_STEPS; a list
+// recorded under any other ID, as a workspace's own step's is, is not in the line.
 export function skillsText(record: Omit<SkillsEvent, 'type'>): string {
   const used = Object.entries(record.versions).map(([name, hash]) => `${name} ${hash.slice(0, 7)}`);
   const missing = (record.missing ?? []).map((name) => `${name} (${Object.hasOwn(record.versions, name) ? 'kept the copy' : 'not available'})`);

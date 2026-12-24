@@ -28,8 +28,8 @@ export function ownStepResult(iteration: number, stepId: string, output: LastRev
 
 type OwnStepEvent = Extract<EventRecord, { type: 'own_step' }>;
 
-// The own_step event's fields of a session that ended (the caller adds its time and iteration, and
-// ignored when the job had moved on): ref, the result recordOwnStep published (undefined: a gap); the
+// The own_step event's fields of a session that ended (the caller adds its time and iteration,
+// left_out when comments were left out, and ignored when the job had moved on): ref, the result recordOwnStep published (undefined: a gap); the
 // comments kept and, with fix, how many of them ask for a change; the summary, redacted and cut as
 // lastReviewComments cuts it, or the redacted error.
 export function ownStepEvent(stepId: string, outcome: OwnStepOutcome, fix: boolean, ref: ResultAttemptRef | undefined, scrub: Scrub): Pick<OwnStepEvent, 'type' | 'step' | 'attempt' | 'summary' | 'comments' | 'to_fix' | 'error' | 'timed_out'> {

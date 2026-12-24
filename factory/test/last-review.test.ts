@@ -1,6 +1,7 @@
 // The last review's parts that run without a session: the comments the factory keeps of an answer,
 // the copy, hash and text of the skill folder, the prompt, the output schema, the redaction of the
-// answer, the records in the job directory and the sf watch lines of its event.
+// answer, the records in the job directory and the sf watch lines of its event. And what a workspace's own
+// step adds: the method of several skills, its prompt and its time limit.
 import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, readdir, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -10,7 +11,7 @@ import { FactoryError } from '../src/errors.js';
 import { JobStore } from '../src/jobs.js';
 import {
   copySkill, LAST_REVIEW_SCHEMA, LAST_REVIEWER, type LastReviewOutput, type LastReviewRecord, lastReviewComments, lastReviewOutput, lastReviewPrompt, MAX_COMMENT_CHARS,
-  MAX_COMMENTS, MAX_SUMMARY_CHARS, skillMethod, skillSha256,
+  MAX_COMMENTS, MAX_SUMMARY_CHARS, ownStepPrompt, runLastReview, skillMethod, skillSha256, skillsMethod,
 } from '../src/last-review.js';
 import { Redactor } from '../src/redact.js';
 import { MAX_REVIEW_PATCH_BYTES } from '../src/review.js';
@@ -177,6 +178,66 @@ test('LR1-5 lastReviewPrompt: a Patch over the inline limit is cut with the note
   assert.ok(prompt.includes(`Note: The Patch has ${patch.length} bytes; only the first ${MAX_REVIEW_PATCH_BYTES} are below. Read the changed files in the worktree for the rest.\n`
     + 'Note: The published Patch was cut at its size limit. Read the changed files in the worktree for the rest.\n<patch>\n'));
   assert.ok(!prompt.includes('TAIL'));
+});
+
+// ---------- A workspace's own step (src/execution/own-step.ts) ----------
+
+test('skillsMethod: the whole folder of every skill named, each under its name and in the order named; what is not text is named with its skill', async () => {
+  const skills = await folder({
+    'human-review/SKILL.md': SKILL, 'human-review/CHECKLIST.md': CHECKLIST, 'human-review/bin.dat': Buffer.from([0x61, 0x00]), 'tdd/SKILL.md': '---\nname: tdd\n---\nTest first.\n', 'other/SKILL.md': 'Not named.',
+  });
+  const method = await skillsMethod(skills, ['tdd', 'human-review']);
+  assert.equal(method.text, `<skill name="tdd">\nTest first.\n</skill>\n\n<skill name="human-review">\nAsk why first.\n\n<skill_file path="CHECKLIST.md">\n${CHECKLIST.trimEnd()}\n</skill_file>\n</skill>`);
+  assert.deepEqual(method.omitted, ['human-review/bin.dat']);
+});
+
+test('skillsMethod: the skills together stay within the 64 KiB of the last review\'s method, their names included; a file that does not fit is named, a later one that does is taken', async () => {
+  const limit = 64 * 1024;
+  const skills = await folder({ 'one/SKILL.md': 'x'.repeat(40 * 1024), 'two/SKILL.md': 'Second.', 'two/big.md': 'y'.repeat(30 * 1024), 'two/small.md': 'Small.', 'three/SKILL.md': 'z'.repeat(25 * 1024), 'four/SKILL.md': 'Last.' });
+  const method = await skillsMethod(skills, ['one', 'two', 'three', 'four']);
+  assert.deepEqual(method.omitted, ['two/big.md', 'three/SKILL.md']);
+  assert.deepEqual([...method.text.matchAll(/<skill name="(\w+)">/g)].map(([, name]) => name), ['one', 'two', 'four']);
+  assert.ok(method.text.includes('Small.') && Buffer.byteLength(method.text) <= limit);
+  // To the byte: a file that fills the limit is taken, one byte more is not.
+  const room = limit - '<skill name="full">\n\n</skill>'.length;
+  const full = await folder({ 'full/SKILL.md': 'é'.repeat(Math.floor(room / 2)) + 'x'.repeat(room % 2) });
+  assert.equal(Buffer.byteLength((await skillsMethod(full, ['full'])).text), limit);
+  await writeFile(join(full, 'full', 'SKILL.md'), 'x'.repeat(room + 1));
+  assert.deepEqual(await skillsMethod(full, ['full']), { text: '', omitted: ['full/SKILL.md'] });
+});
+
+test('skillsMethod: a skill the job has no copy of is refused by its name', async () => {
+  const skills = await folder({ 'tdd/SKILL.md': 'Test first.', 'empty/README.md': 'No skill.' });
+  for (const name of ['gone', 'empty']) {
+    await assert.rejects(skillsMethod(skills, ['tdd', name]), { message: `the job has no copy of the skill ${name}` });
+  }
+});
+
+test('ownStepPrompt: names the step, says that no reviewer has read the version and what becomes of a comment of each kind; the rest is the last review\'s', () => {
+  const input = { ticket: 'T-1', iteration: 1, task: '# T-1: Greet\n', patch: Buffer.from('diff --git a/a b/a\n+x\n'), patchTruncated: false, method: { text: '<skill name="tdd">\nTest first.\n</skill>', omitted: ['tdd/bin.dat'] }, step: 'human_review' };
+  const fix = ownStepPrompt({ ...input, fix: true }).split('\n');
+  const comments = ownStepPrompt({ ...input, fix: false }).split('\n');
+  const last = lastReviewPrompt(input).split('\n');
+  assert.equal(fix[0], 'Step human_review of ticket T-1, iteration 1: the Implementer has just ended this version and no reviewer has read it yet. You read; you change nothing.');
+  assert.ok(fix.some((line) => line.startsWith("Every comment of the kind change goes to the change's author, who fixes it before the reviewers read the change") && line.includes("A question or a follow_up stays on the job's page")));
+  assert.ok(comments.includes("Every comment, of each kind, stays on the job's page for the user; none goes to the change's author and none holds the change back."));
+  // From the rules on, both are the last review's: the same tools, answer, method, Task file and Patch.
+  const from = (lines: string[]): string[] => lines.slice(lines.findIndex((line) => line.startsWith('- Do not spawn sub-agents')));
+  assert.deepEqual([from(fix), from(comments)], [from(last), from(last)]);
+  assert.ok(fix[1]!.includes('Your tools are Read, Grep and Glob; nothing else is available.') && !fix.join('\n').includes('reviewers found the change clean'));
+});
+
+test('runLastReview: the time limit its caller gives ends the session as timed out; a cancelled one is not', async () => {
+  const run = (signal: AbortSignal, timeoutMs: number): ReturnType<typeof runLastReview> => runLastReview('Read.', { cwd: temp, claudePath: join(temp, 'claude-waits'), sandbox: undefined, model: undefined, effort: 'high', maxTurns: 1, signal }, { timeoutMs, noun: 'own step' });
+  await writeFile(join(temp, 'claude-waits'), '#!/bin/sh\nexec sleep 60\n', { mode: 0o755 });
+  const started = Date.now();
+  const timed = await run(new AbortController().signal, 300);
+  assert.deepEqual([timed.ok, timed.timedOut, Date.now() - started < 30_000], [false, true, true]);
+  // A limit longer than a timer can wait is no limit of zero.
+  const controller = new AbortController();
+  setTimeout(() => controller.abort(), 300);
+  const cancelled = await run(controller.signal, 2 ** 40);
+  assert.deepEqual([cancelled.ok, cancelled.timedOut], [false, false]);
 });
 
 test('LR1-6 LAST_REVIEW_SCHEMA has no $schema and requires summary and comments; the output refuses another kind and a line of 0', () => {

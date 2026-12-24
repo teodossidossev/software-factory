@@ -143,7 +143,7 @@ export async function budgetStopNow(jobs: Pick<JobStore, 'dir' | 'iterationDir'>
 
 // What an ending step's attempt measured, for its settlement (src/execution/workflow-dispatch-steps.ts).
 // An attempt of sessions (the Implementer's turns, by kind, so an MR text turn in the same session is
-// the MR text step's alone; the MR text's turns; the last review's sessions) settles each session not
+// the MR text step's alone; the MR text's turns; the last review's and an own step's sessions) settles each session not
 // settled yet here, once (workflow-sessions.ts's settleSessions, under the checkpoint's ownership), and
 // completes with nothing more (zero), or unknown when it ran none (a resumed session's first turn in a
 // new runner reports no cost, src/session.ts: unknown too). A turn step of another handler: its
@@ -156,7 +156,7 @@ export async function stepUsage(jobs: Pick<JobStore, 'readMeta' | 'dir' | 'itera
   }
   const jobDir = jobs.dir(job.workspace, job.ticket);
   const handler = stepHandler(workflow, record.stepId);
-  if ((boundary === 'turn' || handler === 'mr_text' || handler === 'last_review') && hasSessions(handler)) {
+  if ((boundary === 'turn' || handler === 'mr_text' || handler === 'last_review' || handler === 'skill') && hasSessions(handler)) {
     const sessions = (await attemptSessions(jobs, job, handler, record, true))!; // the step ending: its sessions ended
     const settled = await store.amend((next) => next.attempts[attempt]?.disposition === 'active' && settleSessions(next, next.attempts[attempt], sessions));
     const ran = sessions.length > 0 || (settled.attempts[attempt]?.settled_sessions?.length ?? 0) > 0;

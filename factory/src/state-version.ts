@@ -12,7 +12,7 @@ import { FactoryError } from './errors.js';
 
 export const STATE_VERSION_FILE = 'state-version';
 // The format this release reads and writes.
-export const STATE_VERSION = 27;
+export const STATE_VERSION = 28;
 
 // One step of the format: the state written at version from becomes the state of version from + 1.
 export interface Migration {
@@ -144,6 +144,10 @@ export const MIGRATIONS: readonly Migration[] = [
   // older factory leaves out, refuses or passes over. A job without them ran no such step, so nothing
   // is rewritten.
   { from: 26, run: async () => undefined },
+  // 27 → 28: a workflow snapshot may hold a workspace's own step (an action with the handler skill, a
+  // step's findings), which an older factory's snapshot check refuses. A snapshot without one has no
+  // such step to run, so nothing is rewritten.
+  { from: 27, run: async () => undefined },
 ];
 
 export interface StateVersionOptions {

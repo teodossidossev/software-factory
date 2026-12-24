@@ -197,12 +197,12 @@ export const E2E_BASELINE_REPRODUCED = 'All failed E2E specs also failed on the 
 export const E2E_BASELINE_NO_FIX = 'The workflow offers no further E2E Fix.';
 export const E2E_BASELINE_INCONCLUSIVE = 'The comparison of the failed E2E specs with the pinned target proved nothing, so no E2E Fix is due; run sf retry to run the e2e specs again on the same target.';
 
-// The phase a step runs in, by its action's handler: the Implementer's turns are working, the
-// review round, its stop, Clean and Simplify awaiting_review, and MR preparation's steps
+// The phase a step runs in, by its action's handler: the Implementer's turns are working, an own step
+// (skill), the review round, its stop, Clean and Simplify awaiting_review, and MR preparation's steps
 // preparing_mr; undefined for a group or a handler none of those (it stays in the phase it is in).
 export type Phase = 'working' | 'awaiting_review' | 'preparing_mr';
 const PHASES: Readonly<Record<string, Phase>> = {
-  implement: 'working', fix: 'working',
+  implement: 'working', fix: 'working', skill: 'awaiting_review',
   claude_review: 'awaiting_review', codex_gate: 'awaiting_review', review_stop: 'awaiting_review', clean: 'awaiting_review', simplify: 'awaiting_review',
   tests: 'preparing_mr', e2e: 'preparing_mr', dashboard_screenshots: 'preparing_mr', mr_text: 'preparing_mr', last_review: 'preparing_mr', evidence: 'preparing_mr',
   design_review: 'preparing_mr', last_review_triage: 'preparing_mr', commit: 'preparing_mr', handover: 'preparing_mr', visual: 'preparing_mr',

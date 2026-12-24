@@ -3,7 +3,7 @@
 // a stall's resend), the MR text's guard rewrites, a last review's retry. Each session leaves its own
 // record: an Implementer turn implementer.result-<id>.json in the job's folder (by kind: an MR text
 // turn is the MR text step's, a fix's or rebase's the Implementer step's, a question none), a
-// reviewer's, the simplification's or the last review's attempt result in the iteration's folder.
+// reviewer's, the simplification's, the last review's or an own step's attempt result in the iteration's folder.
 //
 // A record is the attempt's session when its id (its file name) started at or after the attempt began.
 // It is read without following a link and verified: a valid record of its kind (parseImplementerResult,
@@ -45,6 +45,7 @@ type Where = { stem: string; kinds: readonly ImplementerKind[]; step?: undefined
 const SESSIONS: Readonly<Record<string, Where>> = {
   implement: { stem: 'implementer', kinds: ['implementation', 'rebase'] }, fix: { stem: 'implementer', kinds: ['implementation', 'rebase'] }, mr_text: { stem: 'implementer', kinds: ['mr_text'] },
   claude_review: { stem: 'review', step: 'claude_review' }, codex_gate: { stem: 'gate', step: 'codex_gate' }, simplify: { stem: 'simplify', step: 'simplify' }, last_review: { stem: 'last-review', step: 'last_review' },
+  skill: { stem: 'skill', step: 'skill' },
 };
 
 // Whether the handler's attempts run sessions this file reads.
@@ -63,8 +64,9 @@ export function readingsOf(metrics: unknown, keys: readonly string[]): Readings 
 }
 
 // The record named id, verified (the file's header): its readings; unknown ones when it does not
-// verify; undefined when it is another step's (an Implementer record of another kind).
-async function verified(dir: string, name: string, id: string, where: Where, job: Pick<Job, 'iteration'>, keys: readonly string[]): Promise<Readings | undefined> {
+// verify; undefined when it is another step's (an Implementer record of another kind, a skill result
+// that names another step than stepId).
+async function verified(dir: string, name: string, id: string, where: Where, job: Pick<Job, 'iteration'>, keys: readonly string[], stepId: string | undefined): Promise<Readings | undefined> {
   const value = await readOwnBytes(join(dir, name)).then((bytes) => (bytes === undefined ? undefined : JSON.parse(bytes.toString('utf8')) as unknown)).catch(() => undefined);
   if (where.kinds !== undefined) {
     const result = parseImplementerResult(value);
@@ -75,6 +77,9 @@ async function verified(dir: string, name: string, id: string, where: Where, job
     return readingsOf(own ? result.metrics : undefined, keys);
   }
   const result = parseResult(value);
+  if (result?.step === 'skill' && stepId !== undefined && result.step_id !== stepId) {
+    return undefined;
+  }
   const own = result !== undefined && result.step === where.step && result.attempt === id && result.iteration === job.iteration;
   return readingsOf(own ? result.metrics : undefined, keys);
 }
@@ -116,7 +121,7 @@ export async function attemptSessions(jobs: Pick<JobStore, 'dir' | 'iterationDir
     if (started === null || Date.parse(started) < since) {
       continue;
     }
-    const readings = await verified(dir, name, id!, where, job, record.usageKeys);
+    const readings = await verified(dir, name, id!, where, job, record.usageKeys, record.stepId);
     if (readings !== undefined) {
       sessions.push({ id: id!, readings });
     }

@@ -309,6 +309,7 @@ On 2026-12-12, the user approved the Part 3 and Parts 4–5 splits and their rec
 > - **Holds of an agent.** After a failed sign-in or an agent's sandbox refusal, Go on and Retry run the held step again on the workflow. Results that are already stored stay. This replaces the classic route of that Retry in "Guards and protected paths" above.
 > - **Delivery.** The delivery exception in "Snapshot and restart" above ends. A commit that failed or was interrupted waits for the user, whose Retry commits again. After a hand-over that was refused, failed or was interrupted, the job is ready or waits for the user, and a change the user asks for goes on from there (SF-499-2). A landing's recovery, with its merge conflict, its push and its own landing, stays on the workflow (SF-499-3). A Guard Fix runs on the workflow.
 > - **Quick fix.** It gets a route of its own on the workflow.
+> - **A message to a working job** (2026-12-24, SF-535). It needs no route. It goes into the turn that runs, and the job stays in `working`: no transition, no workflow edge, no continuation and no step attempt of its own.
 > - **Order.** Each part lands on its own, and until then its path works as it does today: first the missing routes (SF-496, SF-497, SF-509, and SF-502 for settling a stop and asking for a new review), then the refusal of commands (SF-498) and answers (SF-505) without a route, delivery (SF-499) and quick fix (SF-501). Runs that were pinned to classic earlier stay readable and finish there.
 
 > Amendment 2026-12-23: One shared settings file for all workspaces.

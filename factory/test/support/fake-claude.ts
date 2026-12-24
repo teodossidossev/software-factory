@@ -39,6 +39,12 @@
 // It can also keep its stream open after the result (holdOpen, SF-196), as the real CLI does while a
 // background task runs. The log keeps the values of the Bash tool's settings (shell, SF-196).
 // A turn can hang a Bash call (hangTool, SF-315): only tool_progress heartbeats until it ends, if ever.
+// With --replay-user-messages an Implementer run takes further user messages, as the real CLI does (SF-535):
+// it sends its prompt and each message it takes back as a replay (isReplay, the message's own uuid). Those that
+// came during a hung call are told right after its tool_result, in the same turn; those left at the result
+// become turns of their own in the same process, one by one, each with its replay, an assistant message (the
+// message's words, then the text of the same script entry) and a result; the CLI's exit code 1 at the turn
+// limit comes once the input closed. Each message told is one more line of the log ({ told }).
 // A review entry can give its result measured counters (usage, modelUsage), and can follow its
 // result by exiting with an error code (exitAfterResult) or by staying until killed (holdAfterResult).
 // A user message with a block that is not text (the images of SF-065) is logged with its blocks too:
@@ -110,6 +116,23 @@ interface Turn {
   // tool_progress heartbeat every 100 ms, as the real CLI sends while a command hangs; its tool_result
   // and the turn's end come after endAfterMs, never without it.
   hangTool?: { endAfterMs?: number; command?: string };
+  // Runs with --replay-user-messages only (SF-535). joins: the messages left at the result are one turn,
+  // which replays the last of them alone and lists them all (user_message_uuids); deaf: no message is
+  // taken; messageCost: added to the cost with each of the messages' own results; messageHang: a hung
+  // call in each message's own turn; messagesBeforeResult: the turn's result waits until that many
+  // messages came, so the test does not race it; resultLists: only the result lists the messages its turn
+  // took, not the assistant message before it; messageLeaves: the run ends after that assistant message,
+  // without its result; leftAfterMs: the messages left at the result are taken only that much later;
+  // leaves (any Implementer run): it ends right after its result, though its input is open.
+  joins?: boolean;
+  deaf?: boolean;
+  resultLists?: boolean;
+  messageLeaves?: boolean;
+  leftAfterMs?: number;
+  leaves?: boolean;
+  messageCost?: number;
+  messageHang?: { endAfterMs?: number; command?: string };
+  messagesBeforeResult?: number;
   // Implementer runs only (SF-342): the duration_ms of the turn's result, at the turn limit too; default 1234.
   durationMs?: number;
   // Implementer runs only (SF-407): the turn ends as SDK 0.3.316 reports an expired Claude login, a
@@ -388,6 +411,66 @@ function memory(): { nodeOptions: string | null; oomScoreAdj: string | null } {
 // What the log keeps of a user message's blocks.
 type LoggedBlock = { type: 'text'; text: string } | { type: 'image'; media_type: string; bytes: number; sha256: string } | { type: string };
 
+// A further user message, as it came.
+interface Further { uuid: string; text: string; message: unknown }
+const REPLAYS = argv.includes('--replay-user-messages');
+// The messages not taken yet, how many came, whether the turn's result is out with nothing running,
+// and the session's cost so far.
+const left: Further[] = [];
+let came = 0;
+let over = false;
+let cost = turn.costTotal ?? 0.0123;
+let exitCode = 0;
+
+const replay = (message: unknown, uuid: string): void => out({ type: 'user', parent_tool_use_id: null, message, uuid, isReplay: true });
+
+// Takes the messages that came during a command: each replayed, in their order.
+function takeDuring(): Further[] {
+  const taken = turn.deaf === true ? [] : left.splice(0);
+  for (const one of taken) {
+    replay(one.message, one.uuid);
+    logTold(one);
+  }
+  return taken;
+}
+
+const logTold = (one: Further): void => appendFileSync(join(home, `${name}.log`), `${JSON.stringify({ told: one.text, sessionId })}\n`);
+
+// The turn's result is out: the messages left are turns of their own, until none is left.
+async function takeLeft(): Promise<void> {
+  over = false;
+  await new Promise((resolve) => setTimeout(resolve, turn.leftAfterMs ?? 0));
+  while (left.length > 0 && turn.deaf !== true) {
+    const taken = left.splice(0, turn.joins === true ? left.length : 1);
+    replay(taken.at(-1)!.message, taken.at(-1)!.uuid);
+    taken.forEach(logTold);
+    const uuids = taken.map((one) => one.uuid);
+    if (turn.messageHang !== undefined) {
+      uuids.push(...(await hang(turn.messageHang, turn.resultLists === true ? undefined : [...uuids])).map((one) => one.uuid));
+    }
+    const text = `${taken.map((one) => one.text).join('\n')}\n${turn.text ?? 'Done.'}`;
+    out({ type: 'assistant', parent_tool_use_id: null, message: { role: 'assistant', content: [{ type: 'text', text }] }, ...(turn.resultLists === true ? {} : { user_message_uuids: uuids }) });
+    if (turn.messageLeaves === true) {
+      process.stdout.write('', () => process.exit(0));
+      return;
+    }
+    cost += turn.messageCost ?? 0;
+    out({
+      type: 'result', subtype: 'success', is_error: false, result: text, num_turns: 1, duration_ms: turn.durationMs ?? 1234, duration_api_ms: 1000,
+      total_cost_usd: cost, usage: {}, modelUsage: {}, stop_reason: null, permission_denials: [], user_message_uuids: uuids,
+    });
+    exitCode = 0;
+  }
+  over = true;
+}
+
+// Resolves once the messages the turn's result waits for came (messagesBeforeResult).
+async function messagesCame(): Promise<void> {
+  while (REPLAYS && came < (turn.messagesBeforeResult ?? 0)) {
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+}
+
 async function run(prompt: string, blocks?: LoggedBlock[]): Promise<void> {
   // The session's own temporary folder (CLAUDE_CODE_TMPDIR) and its mode while the run lasts.
   const tmp = process.env.CLAUDE_CODE_TMPDIR;
@@ -438,12 +521,18 @@ async function run(prompt: string, blocks?: LoggedBlock[]): Promise<void> {
     await hang(turn.hangTool);
   }
   if (turn.maxTurns === true) {
+    await messagesCame();
     const limit = option('max-turns') ?? '?';
     out({
       type: 'result', subtype: 'error_max_turns', is_error: true, num_turns: Number(limit), duration_ms: turn.durationMs ?? 1234, duration_api_ms: 1000,
       total_cost_usd: turn.costTotal ?? 0.0123, usage: {}, modelUsage: {}, stop_reason: null, permission_denials: [],
       errors: [`Reached maximum number of turns (${limit})`],
     });
+    if (REPLAYS) {
+      exitCode = 1;
+      await takeLeft();
+      return;
+    }
     setTimeout(() => process.exit(1), 20);
     return;
   }
@@ -456,6 +545,7 @@ async function run(prompt: string, blocks?: LoggedBlock[]): Promise<void> {
   }
   const text = turn.text ?? `Report for: ${prompt}`;
   out({ type: 'assistant', parent_tool_use_id: null, message: { role: 'assistant', content: [{ type: 'text', text }] } });
+  await messagesCame();
   const subtype = turn.subtype ?? 'success';
   out({
     type: 'result', subtype, is_error: subtype !== 'success', result: text, num_turns: 2, duration_ms: turn.durationMs ?? 1234,
@@ -463,14 +553,20 @@ async function run(prompt: string, blocks?: LoggedBlock[]): Promise<void> {
     errors: subtype === 'success' ? undefined : (turn.errors ?? ['fake failure']),
     permission_denials: (turn.denials ?? []).map((name, index) => ({ tool_name: name, tool_use_id: `d${index}`, tool_input: { command: 'git commit -m secret-input' } })),
   });
+  if (turn.leaves === true) {
+    process.stdout.write('', () => process.exit(0));
+    return;
+  }
+  await (REPLAYS ? takeLeft() : undefined);
 }
 
-// A hung Bash call: its tool_use, a heartbeat every 100 ms, and its tool_result after endAfterMs;
-// without endAfterMs it never resolves (only a kill ends the run).
-async function hang(spec: { endAfterMs?: number; command?: string }): Promise<void> {
+// A hung Bash call: its tool_use, a heartbeat every 100 ms, and its tool_result after endAfterMs, then the
+// messages that came meanwhile (returned); without endAfterMs it never resolves (only a kill ends the run).
+// taken: the messages its turn has taken, listed on the tool_use, the turn's first answer.
+async function hang(spec: { endAfterMs?: number; command?: string }, taken?: string[]): Promise<Further[]> {
   const id = 'h1';
   const command = spec.command ?? 'find / -name "*.ts" | grep factory';
-  out({ type: 'assistant', parent_tool_use_id: null, message: { role: 'assistant', content: [{ type: 'tool_use', id, name: 'Bash', input: { command, description: 'Find the files' } }] } });
+  out({ type: 'assistant', parent_tool_use_id: null, message: { role: 'assistant', content: [{ type: 'tool_use', id, name: 'Bash', input: { command, description: 'Find the files' } }] }, ...(taken === undefined ? {} : { user_message_uuids: taken }) });
   const started = Date.now();
   const heartbeat = setInterval(() => out({ type: 'tool_progress', tool_use_id: id, tool_name: 'Bash', parent_tool_use_id: null, elapsed_time_seconds: (Date.now() - started) / 1000 }), 100);
   if (spec.endAfterMs === undefined) {
@@ -479,6 +575,7 @@ async function hang(spec: { endAfterMs?: number; command?: string }): Promise<vo
   await new Promise((resolve) => setTimeout(resolve, spec.endAfterMs));
   clearInterval(heartbeat);
   out({ type: 'user', parent_tool_use_id: null, message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, is_error: false, content: 'found' }] } });
+  return takeDuring();
 }
 
 // An issue read's init servers: every server of the --mcp-config JSON with the turn's mcpStatus
@@ -561,10 +658,11 @@ function holdAfterResult(): void {
   }, 100);
 }
 
+let prompted = false;
 const lines = createInterface({ input: process.stdin });
 lines.on('line', (line) => {
   const message = JSON.parse(line) as {
-    type: string; request_id?: string; message?: { content: Array<{ type?: string; text?: string; source?: { media_type?: string; data?: string } }> };
+    type: string; request_id?: string; uuid?: string; message?: { content: Array<{ type?: string; text?: string; source?: { media_type?: string; data?: string } }> };
     request?: { subtype?: string; hooks?: { PreToolUse?: Array<{ hookCallbackIds?: string[] }> } };
     response?: { request_id?: string; response?: Record<string, unknown> };
   };
@@ -580,6 +678,16 @@ lines.on('line', (line) => {
   } else if (message.type === 'user') {
     const content = message.message?.content ?? [];
     const prompt = content.map((part) => part.text ?? '').join('');
+    if (REPLAYS && !review) {
+      if (prompted) {
+        came += 1;
+        left.push({ uuid: message.uuid ?? randomUUID(), text: prompt, message: message.message });
+        void (over ? takeLeft() : undefined);
+        return;
+      }
+      prompted = true;
+      replay(message.message, message.uuid ?? randomUUID());
+    }
     const blocks = content.some((part) => part.type !== 'text')
       ? content.map((part): LoggedBlock => {
         if (part.type === 'text') {
@@ -621,5 +729,5 @@ lines.on('close', () => {
     setInterval(() => undefined, 1_000);
     return;
   }
-  setTimeout(() => void released().then(() => setTimeout(() => process.exit(0), 50)), turn.delayMs ?? 0);
+  setTimeout(() => void released().then(() => setTimeout(() => process.exit(exitCode), 50)), turn.delayMs ?? 0);
 });

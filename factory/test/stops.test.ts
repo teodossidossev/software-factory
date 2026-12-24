@@ -121,14 +121,15 @@ test('jobActions per state: the shown list in order, the first non-dangerous one
   assert.deepEqual(shown(job('pushed', { mr: mr('closed') })), ['mr-create:Create merge request', 'mr-status:Refresh MR status', ...tail]);
 });
 
-test('a job at work on the workflow engine takes no message (SF-522): working and awaiting_review show Pause first and no Send, say and goon say what to do; every other state, a classic run and a run without the fact stay as they were', () => {
+test('a job at work on the workflow engine: working offers Send first and primary (SF-535), its goon off since the agent works; awaiting_review takes no message (SF-522), shows Pause first and no Send, and says what to do; every other state, a classic run and a run without the fact stay as they were', () => {
   const workflow = { engine: 'workflow' } as const;
-  for (const [state, words] of [
-    ['working', 'pause the job first; Resume then sends the message.'],
-    ['awaiting_review', 'the reviewers are at work; send the message when the reviews end.'],
+  const reviews = 'the reviewers are at work; send the message when the reviews end.';
+  for (const [state, actions, say, goon] of [
+    ['working', ['*say:Send', 'pause:Pause', '!abort:Abort…'], '', 'the agent is already working.'],
+    ['awaiting_review', ['*pause:Pause', '!abort:Abort…'], reviews, reviews],
   ] as const) {
-    assert.deepEqual(shown(job(state), workflow), ['*pause:Pause', '!abort:Abort…'], state);
-    assert.deepEqual([reason(job(state), 'say', workflow), reason(job(state), 'goon', workflow)], [words, words], state);
+    assert.deepEqual(shown(job(state), workflow), actions, state);
+    assert.deepEqual([reason(job(state), 'say', workflow), reason(job(state), 'goon', workflow)], [say, goon], state);
     assert.deepEqual([reason(job(state), 'pause', workflow), reason(job(state), 'abort', workflow)], ['', ''], state);
     // The Merge request screen's saves share the message's states, not its new reasons.
     assert.deepEqual([reason(job(state), 'mr-save', workflow), reason(job(state), 'mr-reset', workflow)], ['', ''], state);

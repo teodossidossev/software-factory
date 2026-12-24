@@ -13,7 +13,8 @@
 // (classic.yaml's) stages a continuation and the classic handler runs as its adapter, the decision
 // applied just before the handler's first change (continueOnFirstChange: a handler that refuses
 // before any change drops it); any other declared decision is staged, applied and published; every
-// miss, once its classic guards pass, is refused and nothing changes (noRoute). An answer to a
+// miss, once its classic guards pass, is refused and nothing changes (noRoute). A message to a job in
+// working is no command: it goes into the turn that runs (#tellWorking). An answer to a
 // decision request has its own rule (#carryOut). Send refuses while the recovery data is invalid. The
 // limit_reset request is the workflow's own reset of a parked job (classic keeps its resume).
 //
@@ -33,7 +34,7 @@ import { isGroup } from '../workflow-schema.js';
 import { place } from '../workflow-graph.js';
 import { type ArbiterGrant, carryingDecisions, type DecisionAnswer, type Resolved, stagedHooks } from './workflow-decisions.js';
 import type { WorkflowArbiter } from './workflow-arbiter.js';
-import { type HeldCommand, heldCommand, skillHeld, skillHeldRefusal } from './agent-holds.js';
+import { GO_ON_MESSAGE, type HeldCommand, heldCommand, skillHeld, skillHeldRefusal } from './agent-holds.js';
 import { answerRoute } from './workflow-decision-continue.js';
 import { refuseDesignHold } from './workflow-design-proof.js';
 import { atGuardedStop, guardedRetryAt } from './workflow-guarded-retry.js';
@@ -59,14 +60,14 @@ const COMMAND_NAMES: Readonly<Record<CommandKind | 'quick_fix', string>> = {
 
 const BY_HAND = 'Make the change by hand in the job\'s files, or start a new ticket for it.';
 
-// What the user of a refused command can do instead, in the job's state.
-function adviceFor({ workspace, ticket, state }: Pick<Job, 'workspace' | 'ticket' | 'state'>, kind: CommandKind | 'quick_fix'): string {
+// What the user of a refused command can do instead, in the job's state; undefined: nothing to advise.
+function adviceFor({ workspace, ticket, state }: Pick<Job, 'workspace' | 'ticket' | 'state'>, kind: CommandKind | 'quick_fix'): string | undefined {
   const message = kind === 'say' || kind === 'quick_fix'; // a quick fix takes a message's route
   switch (state) {
     case 'needs_human':
       return `${message ? 'Use Retry if the stop offers it' : 'Send a message that says what to do next'}, or start again with the files: sf restart ${workspace} ${ticket} --keep-files.`;
-    case 'working':
-      return `Pause the job, then resume it with the message: sf resume ${workspace} ${ticket} <message>.`;
+    case 'working': // a message goes into the turn that runs (tellWorking): refused there only where nothing takes it
+      return kind === 'say' ? undefined : `Send a message instead: sf say ${workspace} ${ticket} <message>. The agent reads it while it works.`;
     case 'awaiting_review':
       return 'Wait until the reviews end, then send a message.';
     case 'ready_for_human_review':
@@ -78,8 +79,10 @@ function adviceFor({ workspace, ticket, state }: Pick<Job, 'workspace' | 'ticket
 }
 
 // The refusal of a command that the run's frozen workflow has no route for.
-export const noRoute = (job: Pick<Job, 'workspace' | 'ticket' | 'state'>, kind: CommandKind | 'quick_fix'): FactoryError =>
-  new FactoryError('invalid_state', `The workflow engine has no route for ${COMMAND_NAMES[kind]} here. Nothing was changed. ${adviceFor(job, kind)}`);
+export function noRoute(job: Pick<Job, 'workspace' | 'ticket' | 'state'>, kind: CommandKind | 'quick_fix'): FactoryError {
+  const advice = adviceFor(job, kind);
+  return new FactoryError('invalid_state', `The workflow engine has no route for ${COMMAND_NAMES[kind]} here. Nothing was changed.${advice === undefined ? '' : ` ${advice}`}`);
+}
 
 export type EngineSelector = (job: Job) => Engine;
 
@@ -303,10 +306,16 @@ export interface WorkflowSide {
   journal?<T>(job: Job, key: string, work: () => Promise<T>): Promise<T>;
 }
 
+// The classic part's work, and what it does with a message to a job in working on the workflow engine
+// (working-messages.ts's tellWorking); undefined: the job is not in working. Absent: no such message is taken.
+export interface ClassicWork extends RunnerWork {
+  tellWorking?(say: { id: string; message: string }): Promise<{ state: JobState; queued: boolean } | undefined>;
+}
+
 // The runner's work by engine: the classic part's (ControlPart's apply, resume and stop; Execution's
 // idle) and the workflow's side for a job whose run is on the workflow engine.
 export class WorkflowDispatch implements RunnerWork {
-  readonly #classic: RunnerWork;
+  readonly #classic: ClassicWork;
   readonly #workflow: WorkflowSide;
   readonly #select: EngineSelector;
   readonly #job: () => Promise<Job | undefined>;
@@ -319,7 +328,7 @@ export class WorkflowDispatch implements RunnerWork {
   // continueOnFirstChange: Core's, which applies a staged continuation's decision there; arbiter: the
   // runner's (src/execution/workflow-arbiter.ts), kicked once a decision request is staged in this
   // process and after each recovery of a workflow job; none outside a runner.
-  constructor(classic: RunnerWork, workflow: WorkflowSide, select: EngineSelector, job: () => Promise<Job | undefined>, pinOnFirstChange: PinOnFirstChange = (_job, _kind, work) => work(),
+  constructor(classic: ClassicWork, workflow: WorkflowSide, select: EngineSelector, job: () => Promise<Job | undefined>, pinOnFirstChange: PinOnFirstChange = (_job, _kind, work) => work(),
     continueOnFirstChange: ContinueOnFirstChange = (_job, _key, work) => work(), arbiter?: WorkflowArbiter) {
     this.#classic = classic;
     this.#workflow = workflow;
@@ -476,6 +485,9 @@ export class WorkflowDispatch implements RunnerWork {
     if (request.kind === 'say' || request.kind === 'quick_fix') {
       await this.#workflow.checkSend(job);
     }
+    if (request.kind === 'say' && job.state === 'working') {
+      return this.#tellWorking(job, request, id);
+    }
     // A quick fix takes a message's route: its change is judged at the end of its turn (quick-fix-step.ts).
     const kind = request.kind === 'quick_fix' ? 'say' : commandOf(request);
     // A guarded stop's Retry (workflow-guarded-retry.ts), one that runs Clean again (heldStep's native), and Go on at a
@@ -498,7 +510,29 @@ export class WorkflowDispatch implements RunnerWork {
     if (runEngine(this.#select, now) !== 'workflow') {
       return this.#classic.apply(request);
     }
+    // A message whose job went to working meanwhile goes into its turn.
+    if (request.kind === 'say' && now.state === 'working') {
+      return this.#tellWorking(now, request, id);
+    }
     throw noRoute(now, request.kind === 'quick_fix' ? request.kind : kind);
+  }
+
+  // A message to a job in working: no command, but the user's words into the turn that runs. A job that left
+  // working before the message was taken gets the request applied from the start, by the state it is in then.
+  // "Go on." is refused: the agent goes on anyway, and the factory's own retry sends it too.
+  async #tellWorking(job: Job, request: Extract<RunnerRequest, { kind: 'say' }>, id: string | undefined): Promise<unknown> {
+    if (request.message.trim() === GO_ON_MESSAGE) {
+      throw new FactoryError('invalid_state', 'The agent is already working. Nothing was changed.');
+    }
+    if (this.#classic.tellWorking === undefined || id === undefined) {
+      throw noRoute(job, request.kind);
+    }
+    const told = await this.#classic.tellWorking({ id, message: request.message });
+    if (told !== undefined) {
+      return told;
+    }
+    await this.reconcile(request).catch((error: unknown) => console.error(error));
+    return this.apply(request, id);
   }
 
   // The Resume of a paused MR preparation, once the classic handler put the job back in preparing_mr

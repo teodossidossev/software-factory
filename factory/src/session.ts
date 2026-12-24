@@ -10,16 +10,19 @@
 // With the sandbox on, every query's Claude Code runs inside the bwrap wrapper (session-wrapper.ts); a
 // missing bwrap, or a wrapper that fails before Claude Code answers, fails the turn with
 // sandbox_unavailable (but one on a denied entry gone since starts again, restartOnVanished), and Claude Code is never started without it.
-// With toolStall, a Bash call the watch finds hung (tool-stall.ts) ends the turn; the turn's instruction
+// With toolStall, a Bash call the watch finds hung (tool-stall.ts) ends the turn; its instruction (#resend)
 // is sent once more with the stall note, and a second stall in the chain fails it with tool_stalled.
 // Each turn taken from the queue (a prompt sent, a continuation, a resend) is an attempt with its own id
 // (attemptId of the time it was taken): turnStarted is told then, and turnFinished once it ended,
 // however it ended, before the next one is taken or idle is told; a dropped prompt has none.
 // A turn sent with sendAdmitted passes the admit hook once taken, before its prompt is told or its
 // query starts (a rejection fails it), and runs once: no continuation, no resend.
+// With the hooks waiting and told, the user's waiting messages go into the turn that runs (turn-input.ts),
+// and after a turn that succeeded the oldest one left is the next turn; wake() makes the session look for them.
 import type { SandboxSettings, SDKMessage, SDKResultMessage, SpawnedProcess, SpawnOptions } from '@anthropic-ai/claude-agent-sdk';
 import type { ChildProcess } from 'node:child_process';
-import { type ImageRef, promptInput } from './attachments.js';
+import type { ImageRef } from './attachments.js';
+import { assistantText, EarlierParts, isReplay, type MessageHooks, type Queued, takesMessages, toolCalls, type TurnInput, turnInput, type TurnResult, waitingTurn } from './turn-input.js';
 import { forgetSessionTmp, makeSessionTmp, missing, removeSessionTmp } from './host-tmp.js';
 import { type ReviewEffort, stateDir } from './config.js';
 import type { ResultRef } from './decision-records.js';
@@ -153,29 +156,6 @@ export function sessionAllowedTools(options: Pick<SessionOptions, 'allowCommands
 // the factory (every prompt it builds on its own, and every continuation and stall resend).
 export type PromptSender = 'user' | 'factory';
 
-interface Queued {
-  prompt: string;
-  disallowedTools: string[];
-  // Who sent it: the sender given to send(); 'factory' for a continuation or a resend, whoever sent the turn.
-  by: PromptSender;
-  // The user's own words in a 'user' prompt the factory wrapped in text of its own before them (a
-  // Resume's message after the job's rule blocks); absent otherwise, and on a continuation or resend.
-  said?: string | undefined;
-  // A held Say's delivery evidence (runner.ts's sayMarker: its request's ID, and the continuation's that
-  // sent it), recorded with the prompt as its turn starts; absent otherwise.
-  say?: string | undefined;
-  // A journaled continuation's launch of this turn (its key), recorded with the prompt: the launch's proof.
-  launch?: string | undefined;
-  // The image blocks sent after the prompt text; a continuation has none.
-  images?: ImageRef[] | undefined;
-  // A turn its dequeue admits (sendAdmitted): it runs once, with no continuation and no resend.
-  admitted?: true;
-  // Continuations sent before this prompt in its chain: 0 for a prompt sent, n for the nth continuation.
-  continued: number;
-  // Stalls before this prompt in its chain: 0 for a prompt sent, 1 once its instruction was resent.
-  stalls: number;
-}
-
 // One tool call of the main thread of a turn, as the model made it.
 export interface ToolCall { name: string; input: unknown }
 
@@ -196,7 +176,7 @@ export interface StartedTurn { attempt: string; startedAt: string; continued: nu
 export type TurnEnd = { kind: 'done' } | { kind: 'turn_limit'; continued: boolean } | { kind: 'stall'; resent: boolean } | ({ kind: 'failed'; code: string; message: string } & Diagnostics) | { kind: 'interrupted' };
 
 // A finished turn, the model it requested, and what the SDK reported of it: its last result (also one an
-// error or the close followed), the model its init named, and its USD as the session's running total
+// error or the close followed; none once a user's message came back after it), the model its init named, and its USD as the session's running total
 // minus the total before it (0 for a new session; null when either is unknown).
 export interface FinishedTurn extends StartedTurn { end: TurnEnd; requested?: string | undefined; result: SDKResultMessage | undefined; model: string | undefined; costUsd: number | null }
 
@@ -211,7 +191,7 @@ export type IdleOutcome = (
   | {
       ok: true;
       sessionId: string;
-      // Text of the last assistant message of the last turn (or the result text).
+      // Text of the last assistant message of the last turn (or the result text); then, after an empty line, the texts before it that a user's message followed, the newest first.
       text: string;
       // Tool names of every denial since the driver was last idle.
       denials: string[];
@@ -221,8 +201,8 @@ export type IdleOutcome = (
   | ({ ok: false; code: string; message: string; startedAt: string } & Diagnostics)
 ) & { settled?: SettledTurn | undefined };
 
-export interface SessionHooks {
-  // Every SDK message, in order; awaited before the next one is handled. attempt: its turn's (StartedTurn.attempt).
+export interface SessionHooks extends MessageHooks {
+  // Every SDK message but a replay, in order; awaited before the next one is handled, but for those held for a user message's proof (TurnInput.message). attempt: its turn's (StartedTurn.attempt).
   message(message: SDKMessage, attempt?: string): Promise<void>;
   // A prompt is about to be sent as a turn; continued: as in Queued (0 starts a chain); images: the image blocks
   // that go with it, if any; by, said and launch: as in Queued; attempt: the turn's, as on its messages.
@@ -252,39 +232,8 @@ export interface SessionHooks {
   idle(outcome: IdleOutcome): Promise<void>;
 }
 
-interface TurnResult { text: string; denials: string[]; result: SDKResultMessage }
-
-// The tool calls of an assistant message of the main thread (a subagent's are its own).
-function toolCalls(message: SDKMessage): ToolCall[] {
-  if (message.type !== 'assistant' || message.parent_tool_use_id !== null) {
-    return [];
-  }
-  const content = message.message.content as unknown;
-  if (!Array.isArray(content)) {
-    return [];
-  }
-  return content
-    .filter((block): block is { type: 'tool_use'; name: string; input: unknown } => block?.type === 'tool_use' && typeof block.name === 'string')
-    .map((block) => ({ name: block.name, input: block.input }));
-}
-
 // The SDK's max-turns error: a result with error_max_turns, or the error it throws after it.
 const MAX_TURNS_TEXT = /maximum number of turns/i;
-
-function assistantText(message: SDKMessage): string {
-  if (message.type !== 'assistant') {
-    return '';
-  }
-  const content = message.message.content as unknown;
-  if (!Array.isArray(content)) {
-    return '';
-  }
-  return content
-    .filter((block): block is { type: 'text'; text: string } => block?.type === 'text' && typeof block.text === 'string')
-    .map((block) => block.text)
-    .join('\n')
-    .trim();
-}
 
 // Ends the live session under key: taken out of the map, then closed, its temporary folder removed
 // (a job handed over or pushed; a later message resumes it in a new session). Safe from the
@@ -307,7 +256,7 @@ export class ImplementerSession {
   #running = false;
   #closed = false;
   #abort: AbortController | undefined;
-  // The tool calls of the turn running (or last run).
+  // The tool calls of the turn running (or last run), since the last message that came after a result.
   #calls: ToolCall[] = [];
   #drained: Promise<void> = Promise.resolve();
   // The path denials, once the first turn has built them (again for a new folder).
@@ -316,7 +265,7 @@ export class ImplementerSession {
   // again by one that finds it gone; removed on close(), once collected (droppedSessions) or at exit.
   #tmp: string | undefined;
   // The turn running (or last run): the model it requests, and the SDK's last result and its init's model.
-  #seen: { requested?: string | undefined; result?: SDKResultMessage; model?: string } = {};
+  #seen: { requested?: string | undefined; result?: SDKResultMessage | undefined; model?: string } = {};
   // The options the turn running (or last run) took (turnOptions, else the session's).
   #turnOptions: TurnOptions;
   // The session's running USD total after the last turn; null when unknown (a resumed session's
@@ -324,6 +273,12 @@ export class ImplementerSession {
   #costTotal: number | null = null;
   // What turnFinished settled for the last turn.
   #settled: SettledTurn | undefined;
+  // The input of the turn running, when it takes messages.
+  #input: TurnInput | undefined;
+  // wake() was called since the session last looked for waiting messages.
+  #woken = false;
+  // What the turn running (or last run) had before its last part.
+  #earlier = new EarlierParts();
 
   constructor(options: SessionOptions, hooks: SessionHooks) {
     this.#options = this.#turnOptions = options;
@@ -345,8 +300,24 @@ export class ImplementerSession {
     return this.#running;
   }
 
+  // A message waits: the session looks for it. False, and nothing done, once it takes none any more: nothing
+  // runs, the turns that ran are being published, or it is closed. Never starts a run.
+  wake(): boolean {
+    if (!this.#running || this.#closed || !takesMessages(this.#hooks)) {
+      return false;
+    }
+    this.#woken = true;
+    this.#input?.wake();
+    return true;
+  }
+
+  // Resolves once the turns under way and their idle hook have ended.
+  get ended(): Promise<void> {
+    return this.#drained;
+  }
+
   // images: sent after the prompt text in the same user message; without any, the prompt
-  // goes to query() as the string. by: who the prompt is from; 'user' only for the user's own words
+  // goes to query() as the string (as TurnInput in a session that takes messages). by: who the prompt is from; 'user' only for the user's own words
   // or a note or comments they chose to send, so anything else is never read as theirs. said: with
   // 'user', the user's own words when the prompt puts text of the factory's before them. say: a held
   // Say's delivery evidence, recorded with the prompt (Queued's); launch: a continuation's launch key (Queued's).
@@ -403,8 +374,8 @@ export class ImplementerSession {
     const denials: string[] = [];
     let outcome: IdleOutcome | undefined;
     try {
-      while (this.#queue.length > 0 && !this.#closed) {
-        const next = this.#queue.shift()!;
+      let next = this.#queue.shift();
+      while (next !== undefined && !this.#closed) {
         const started = await this.#started(next);
         let turn: TurnResult;
         try {
@@ -421,20 +392,23 @@ export class ImplementerSession {
           }
           await this.#settle(started, again.stalls > next.stalls ? { kind: 'stall', resent: true } : { kind: 'turn_limit', continued: true });
           if (this.#settled?.refused !== undefined) throw new TurnError(this.#settled.refused.code, this.#settled.refused.message);
-          this.#queue.unshift(again);
+          denials.push(...this.#earlier.denied);
+          next = again;
           continue;
         }
         await this.#settle(started, { kind: 'done' });
         denials.push(...turn.denials);
         outcome = { ok: true, sessionId: this.#sessionId!, text: turn.text, denials, startedAt, result: turn.result, settled: this.#settled };
+        next = await this.#next(next, turn.text);
       }
     } catch (error) {
-      // A failed turn drops the prompts still queued: the job needs a person now.
+      // A failed turn drops the prompts still queued: the job needs a person now. The waiting messages wait on.
       this.#queue.length = 0;
+      this.#running = false;
       outcome = { ok: false, ...failureOf(error), startedAt, settled: this.#settled };
     }
-    this.#running = false;
     if (this.#closed) {
+      this.#running = false;
       // No idle once closed, however the last turn ended (close() waits for this).
       await this.#hooks.closed?.(outcome).catch((error: unknown) => console.error(error));
       return;
@@ -444,6 +418,21 @@ export class ImplementerSession {
     } catch (error) {
       console.error(error);
     }
+  }
+
+  // What runs after a turn that succeeded with text: the next prompt queued, else the oldest waiting message.
+  // With neither the run ends here, in one step with that last look; a wake() during it makes it look again.
+  async #next(turn: Queued, text: string): Promise<Queued | undefined> {
+    do {
+      this.#woken = false;
+      const waiting = this.#queue.length > 0 ? undefined : await waitingTurn(this.#hooks, turn, text);
+      const next = this.#queue.shift() ?? waiting;
+      if (next !== undefined || this.#closed) {
+        return next;
+      }
+    } while (this.#woken);
+    this.#running = false;
+    return undefined;
   }
 
   // The attempt of a turn just taken from the queue, told to turnStarted.
@@ -496,7 +485,7 @@ export class ImplementerSession {
     if ('stop' in answer) {
       return answer.stop;
     }
-    return turn.continued < allowed ? { prompt: answer.prompt, disallowedTools: turn.disallowedTools, by: 'factory', continued: turn.continued + 1, stalls: turn.stalls } : undefined;
+    return turn.continued < allowed ? { prompt: answer.prompt, disallowedTools: turn.disallowedTools, by: 'factory', report: this.#earlier.text, continued: turn.continued + 1, stalls: turn.stalls } : undefined;
   }
 
   // The turn that runs next after a failed one: its continuation after the turn limit, or its
@@ -518,9 +507,9 @@ export class ImplementerSession {
     return continuation;
   }
 
-  // After a stall: the first of its chain sends the stalled prompt again verbatim (a leading slash
-  // command still runs), its deny list and continued kept, no images, the stall note after a blank
-  // line; a later one fails the turn. The toolStalled hook is told first, either way.
+  // After a stall: the first of its chain sends the stalled part's instruction again verbatim (the turn's prompt, whose
+  // leading slash command still runs, or the messages that began the part), its deny list and continued kept, no images,
+  // the stall note after a blank line; a later one fails the turn. The toolStalled hook is told first, either way.
   async #resend(turn: Queued, error: StallError): Promise<Queued> {
     // Closed meanwhile: the turn ends as closed, and no stall is recorded.
     if (this.#closed) {
@@ -531,7 +520,7 @@ export class ImplementerSession {
     if (action === 'stopped' || this.#closed) {
       throw error;
     }
-    return { prompt: `${turn.prompt}\n\n${stallNote(error.stall)}`, disallowedTools: turn.disallowedTools, by: 'factory', continued: turn.continued, stalls: turn.stalls + 1 };
+    return { prompt: `${this.#earlier.instruction(turn.prompt)}\n\n${stallNote(error.stall)}`, disallowedTools: turn.disallowedTools, by: 'factory', report: this.#earlier.text, continued: turn.continued, stalls: turn.stalls + 1 };
   }
 
   // The Bash sandboxes the query's Claude Code left behind end once it has exited: looked
@@ -584,6 +573,7 @@ export class ImplementerSession {
   // The turn's options asked and its prompt told once, then the start, begun again as restartOnVanished says; each restart goes to sandboxRestarted.
   async #turn(next: Queued, attempt: string): Promise<TurnResult> {
     this.#calls = [];
+    this.#earlier = new EarlierParts(next.report);
     this.#turnOptions = (await this.#options.turnOptions?.()) ?? this.#options;
     this.#seen.requested = this.#turnOptions.model;
     await this.#hooks.prompt(next.prompt, next.continued, next.images, next.by, next.said, next.say, attempt, next.launch);
@@ -634,12 +624,13 @@ export class ImplementerSession {
     const abortController = new AbortController();
     this.#abort = abortController;
     const wrapper = await this.#wrapper(launch, denials, this.#tmp, abortController.signal); // A guarded wrapper holds its scratch's lease until the turn's end: a failed prompt read gives it back. Its pinned skills' instructions go first.
-    const input = await promptInput(wrapper !== undefined && 'observe' in wrapper ? wrapper.prompt(prompt) : prompt, images).catch(async (error: unknown) => { await (wrapper !== undefined && 'observe' in wrapper ? wrapper.dispose() : undefined); throw error; });
+    const input = await turnInput(wrapper !== undefined && 'observe' in wrapper ? wrapper.prompt(prompt) : prompt, images, this.#hooks, next.waited).catch(async (error: unknown) => { await (wrapper !== undefined && 'observe' in wrapper ? wrapper.dispose() : undefined); throw error; });
     // Closed meanwhile (an abort): no turn starts; close() waits for this drain, then removes the folder made here.
     if (this.#closed) {
       await (wrapper !== undefined && 'observe' in wrapper ? wrapper.dispose() : undefined);
       throw new TurnError('closed', 'The session was closed before the turn started.');
     }
+    const own = (this.#input = input.own);
     const environment = sessionEnvironment();
     const sandbox = withSandboxEnvDenials(withSandboxDenials(this.#options.sandbox, denials?.sandbox, denials?.claudeTmp), environment);
     const mode = this.permissionMode;
@@ -656,6 +647,7 @@ export class ImplementerSession {
     const turn = query({
       prompt: input.prompt,
       options: {
+        ...input.options,
         abortController,
         cwd: this.#options.cwd,
         permissionMode: mode,
@@ -681,17 +673,18 @@ export class ImplementerSession {
     let text = '';
     let result: SDKResultMessage | undefined;
     // A hung Bash call ends the turn as close() does; a turn already ending (closed, aborted or past
-    // its result) is never a stall.
+    // its result) is never a stall. A message's own part of the turn, after a result, gets a new watch.
     let stalled: Stall | undefined;
-    const watch = this.#options.toolStall === undefined ? undefined : new ToolStallWatch(this.#options.toolStall, () => root, (stall) => {
+    const watching = (): ToolStallWatch | undefined => this.#options.toolStall === undefined ? undefined : new ToolStallWatch(this.#options.toolStall, () => root, (stall) => {
       if (!this.#closed && !abortController.signal.aborted && result === undefined) {
         stalled = stall;
         abortController.abort();
       }
     });
+    let watch = watching();
     const stallError = (): StallError | undefined => (stalled !== undefined && result === undefined && !this.#closed ? new StallError(stalled) : undefined);
-    // The safety net, started by the first result: a stream still open after the grace time is
-    // stuck; the hook is told, then the process ended, and the turn finishes with its result.
+    // The safety net, started by the first result (anew after a message's replay): a stream still open after the grace
+    // time is stuck; the hook is told, then the process ended, and the turn finishes with its result.
     const graceMs = this.#options.streamGraceMs ?? STREAM_GRACE_MS;
     let grace: NodeJS.Timeout | undefined;
     let stuck = false;
@@ -706,6 +699,15 @@ export class ImplementerSession {
     };
     try {
       for await (const message of turn) {
+        if (stuck && own !== undefined) break; // the hook was told that the stream ends here: a message of the user that comes back only now waits for the next turn
+        // A message of the user came back after a result: at once that result no longer ends the turn nor measures it (its cost is in the next one's), and its text is kept for the outcome.
+        if (own?.cameBack(message) === true && result !== undefined) {
+          this.#earlier.add(text, result, own.beginPart());
+          clearTimeout(grace);
+          watch?.stop();
+          [text, result, this.#seen.result, grace, watch, this.#calls] = ['', undefined, undefined, undefined, watching(), []];
+        }
+        if (own !== undefined && isReplay(message)) { await own.message(message, attempt); continue; } // it only shows what the session has: no message hook, no watch and no guarded launch gets it
         // Before the hook: a tool_result closes its call while the hook still writes the message; a guarded launch sees a failed login.
         watch?.see(message);
         if (wrapper !== undefined && 'observe' in wrapper) wrapper.observe(message);
@@ -716,7 +718,7 @@ export class ImplementerSession {
         if (message.type === 'result') {
           this.#seen.result = message;
         }
-        await this.#hooks.message(message, attempt);
+        await (own ?? this.#hooks).message(message, attempt);
         if (message.type === 'system' && message.subtype === 'init') {
           if (message.permissionMode !== mode) {
             throw new TurnError('permission_mode_mismatch', `The Implementer reported permission mode "${message.permissionMode}" instead of "${mode}".`);
@@ -727,7 +729,7 @@ export class ImplementerSession {
         this.#calls.push(...toolCalls(message));
         if (message.type === 'result') {
           result = message;
-          input.done();
+          if (own?.owed !== true) input.done(); // else a message put in is not back yet: its replay takes the turn on to the next result
           grace ??= setTimeout(() => void endStuckStream(), graceMs);
         }
       }
@@ -756,7 +758,9 @@ export class ImplementerSession {
     } finally {
       watch?.stop();
       clearTimeout(grace);
+      this.#input = undefined;
       input.done();
+      await own?.release(attempt).catch((error: unknown) => console.error(error)); // the messages a turn cut off held for an older one's proof
       // A turn that got its result, neither closed nor stalled: its during hooks settle first (within their own
       // limits), so the abort below never cancels a failure still on its way (thrown again by #resulted).
       if (result !== undefined && !this.#closed && !abortController.signal.aborted && wrapper !== undefined && 'observe' in wrapper) await wrapper.launch.hooks?.settled().catch(() => undefined);
@@ -787,6 +791,6 @@ export class ImplementerSession {
     if (result.subtype !== 'success' || result.is_error) {
       throw resultFailure(result);
     }
-    return { text: text || result.result, denials: result.permission_denials.map((denial) => denial.tool_name), result };
+    return this.#earlier.outcome(text || result.result, result);
   }
 }

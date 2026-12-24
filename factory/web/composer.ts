@@ -12,17 +12,16 @@
 // The placeholder of the message box, per state.
 const PLACEHOLDER: Readonly<Partial<Record<JobState, string>>> = {
   starting: 'Message the Implementer; it reads it at its next step (Ctrl+Enter sends)',
-  working: 'Message the Implementer; it reads it at its next step (Ctrl+Enter sends)',
+  working: 'Message the Implementer; it reads it after the command it runs now, and nothing is stopped (Ctrl+Enter sends)',
   awaiting_review: 'Message the job; the Implementer reads it when the reviews end',
   needs_human: 'Or tell the Implementer what to do instead',
   ready_for_human_review: 'Ask the Implementer for a last change before you push',
   handed_over: 'What should the Implementer change? Your edits in the checkout go with the message.',
   preparing_mr: 'The factory takes no message while it writes the MR text',
 };
-// The placeholder while the server says no message is taken in a state that else takes one (a job at
-// work on the workflow engine): when to write instead.
+// The placeholder while the server says no message is taken in a state that else takes one (the reviews
+// of a job on the workflow engine): when to write instead.
 const PLACEHOLDER_OFF: Readonly<Partial<Record<JobState, string>>> = {
-  working: 'Pause the job, then write here: Resume sends it to the Implementer',
   awaiting_review: 'Write here when the reviews end',
 };
 

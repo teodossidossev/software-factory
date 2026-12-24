@@ -2052,7 +2052,7 @@ ended. A restart of `sf serve` therefore leaves a working job working.
   and never takes the request: `runner_failed`). `start` does not
   wait: it answers once the job is `working` and its first turn queued. A request queued while a
   turn runs is taken by the runner and, for `sf say` on the classic engine, waits in the session as
-  the next turn; the workflow engine refuses that message and names what to do (`sf say`, below).
+  the next turn; on the workflow engine it goes into the turn that runs (`sf say`, below).
 - `sf abort` and `sf reset` stop the runner with SIGTERM (SIGKILL after 15 s): its turn, review,
   gate and run of the workspace's test command (SF-128) end without their outcome being applied, and what the runner started that is still left
   (its process group) ends too; then `sf serve` changes the state. `approve` and the merge request
@@ -2873,8 +2873,15 @@ ended. A restart of `sf serve` therefore leaves a working job working.
   `awaiting_review`); outside `working`
   the job goes back to `working` and publishes a new iteration at the end. At a limit stop, and
   from `ready_for_human_review` or `handed_over`, it also starts the limits' counts again (above).
-  The workflow engine refuses a message in `working` and `awaiting_review` (`invalid_state`) and
-  names what to do: pause the job and resume it with the message, or wait until the reviews end.
+  On the workflow engine a message in `working` goes into the turn that runs
+  (`src/execution/working-messages.ts`, `src/turn-input.ts`): the agent reads it after the command it
+  runs now, no turn is ended and no command is stopped, and the job stays `working`. A message that
+  comes after the agent's last text is answered before the iteration is published, and the Report then has the
+  newer text first. Until the agent answered after it, the message waits in `messages/` of the job
+  directory, so a Pause, a usage limit, a failed turn or a runner that dies does not lose it: the
+  job's next turn in `working` takes it (after such a cut it can be told twice). "Go on." is refused
+  in `working` (`invalid_state`: the agent is already working). In `awaiting_review` the workflow
+  engine refuses a message (`invalid_state`): wait until the reviews end.
 - **Quick fix** (SF-313, `sf quickfix <workspace> <ticket> <message...>`, `src/quick-fix.ts`,
   `src/execution/quick-fix-step.ts`). A small fix to a change waiting for the user is one
   Implementer turn, then MR preparation as after a clean round, without a review round.
@@ -3110,7 +3117,8 @@ say so. The safety net: when a turn's `result` has come and its stream has not e
 (`STREAM_GRACE_MS`), the session records `{ts, iteration, type: "turn_stream_stuck", waited_s}` in
 the job's `events.jsonl` (`sf watch`: "the turn's result came but Claude Code did not end within
 120 s …"), ends Claude Code as an aborted turn does, and the turn finishes with that result. The net
-starts at the result, never before; a `close()` meanwhile (abort, hand-over) still ends the turn
+starts at the result, never before (a message of the user that the session takes after it goes on with
+the turn: the net then starts anew at the next result); a `close()` meanwhile (abort, hand-over) still ends the turn
 as closed.
 
 **The stalled command** (SF-315, `src/tool-stall.ts`). A Bash call can hang with no process of its
@@ -3130,7 +3138,8 @@ process below Claude Code that is not a zombie and is named neither `bwrap` (its
 `SF_SANDBOX=off`, the wrapper or Claude Code gone) counts as alive, so only the 65 minutes apply. A
 stalled call ends the turn as `close()` does (the orphaned sandbox is reaped after it), the Claude
 session id kept. The first stall of a chain (a prompt sent and its turn-limit continuations) sends
-the stalled turn's prompt again verbatim, so a leading `/implement …` still runs the skill, with its
+the stalled turn's prompt again verbatim, so a leading `/implement …` still runs the skill (in a
+part of the turn that messages of the user began after a result, those messages instead), with its
 deny list, without its images, and then, after a blank line, a one-paragraph note: "The factory
 ended your last command because it hung:" (`STALL_LEAD`), the command on one line (whitespace runs
 one space, at most 200 characters), how long it was open and why it counts as hung, and that the
@@ -5242,6 +5251,7 @@ jobs/<workspace>/<ticket>/mr.md              # the MR text, once the branch is r
 jobs/<workspace>/<ticket>/mr-factory.md      # the factory's MR text, once the user saved their own (SF-080)
 jobs/<workspace>/<ticket>/runner.pid     # the pid of the job's runner (sf run) while it runs (SF-042)
 jobs/<workspace>/<ticket>/queue/, replies/   # sf serve's requests to the runner, one JSON file each, and the runner's answers
+jobs/<workspace>/<ticket>/messages/      # the messages to a working job on the workflow engine that the agent has not answered yet, one JSON file each
 jobs/<workspace>/<ticket>/runner.log     # the output of the job's runners
 locks/git-<workspace>.lock               # held during a Git operation on the workspace's checkout, by sf serve or a runner
 jobs/<workspace>/<ticket>.<timestamp>/   # an archived earlier job
@@ -6071,9 +6081,9 @@ a header, then the Stream with the composer pinned at the bottom.
 - **Composer**, at the bottom: the sentence in bold, the message box (with a hint per state; Enter
   adds a line, Ctrl+Enter or Send sends) and the actions that apply now, the primary first; one that
   is off says why in its title. `starting`, `working`, `awaiting_review`: Send, Pause, Abort…; on the
-  workflow engine `working` and `awaiting_review` have no Send, and the message box is off with the
-  hint what to do first (`working`: pause the job, and Resume sends the message; `awaiting_review`:
-  write when the reviews end);
+  workflow engine `awaiting_review` has no Send, and the message box is off with the hint to write
+  when the reviews end; in `working` the hint says that the agent reads the message after the command
+  it runs now, and that nothing is stopped;
   `preparing_mr`: Pause on the workflow engine, and Abort… (no message is taken while the MR text is
   written); `paused`: Resume
   (with the box's text when the Implementer's turn was paused), Restart…, Abort…; `waiting_limit`
@@ -6163,7 +6173,7 @@ is removed and it leaves the board. The branch and its commits stay.") and sends
 cancelled; Send, Tell it to go on, Pause, Resume, Retry review, Retry, settle and Refresh MR status
 go at once. The page enables
 a control from the state it shows (approve in `ready_for_human_review` and in `needs_human`
-after a failed push; abort in every non-terminal state; say in `working` and `awaiting_review` on
+after a failed push; abort in every non-terminal state; say in `working`, in `awaiting_review` on
 the classic engine, and in `needs_human` and `ready_for_human_review`; accept after a gate code
 with a clean Claude review) and says why one is off, but the factory decides: a refusal such as
 `invalid_state` or `turn_running` from a concurrent `sf` command or reviewer verdict is

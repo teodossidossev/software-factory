@@ -181,9 +181,10 @@ Type in the composer and press **Send** (Ctrl+Enter), or:
 sf say my-app APP-12 "Use the date helper in src/util/date.ts instead of a new one."
 ```
 
-- In `working` on the workflow engine, the page has no Send: pause the job (`sf pause my-app APP-12`),
-  then give the message with Resume (`sf resume my-app APP-12 "<message>"`). On the classic engine
-  you send it, and it waits in the session and becomes the next turn.
+- In `working` on the workflow engine, it goes into the turn that runs: the Implementer reads it after
+  the command it runs now, and nothing is stopped. To stop the Implementer at once, pause the job
+  (`sf pause my-app APP-12`). On the classic engine the message waits in the session and becomes the
+  next turn.
 - In `awaiting_review` on the workflow engine, the page has no Send: send the message when the
   reviews end. On the classic engine it starts a new turn right away, instead of the verdict; that
   turn's iteration is reviewed and counted as in the next bullet.

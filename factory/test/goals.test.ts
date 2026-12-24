@@ -856,6 +856,28 @@ test('claudeTokensOf: one measurement per Implementer turn and per review or sim
   }), [100, null, 50, 60, 70, null, null, null]);
 });
 
+test('a message told inside a turn owes no measurement of its own: one known for the turn; one told after its result, with the same attempt, a second with its own result; a turn without a result one unknown, prompts without an attempt one each', async () => {
+  const env = await newEnv('goals-told');
+  const jobs = new JobStore(env.state);
+  const [first, second] = ['20261102T080000000Z-0000000a', '20261102T090000000Z-0000000b'];
+  const prompt = (attempt?: string): Record<string, unknown> => ({ prompt: 'x', by: 'user', ...(attempt === undefined ? {} : { attempt }) });
+  const cases: Array<[string, Array<Record<string, unknown>>, { value: number | null; known: number; unknown: number }]> = [
+    ['W-1', [prompt(first), prompt(first), prompt(first), { ...result(100, 1), attempt: first }], { value: 116, known: 1, unknown: 0 }],
+    ['W-2', [prompt(first), prompt(first), { ...result(100, 1), attempt: first }, prompt(first), { ...result(200, 2), attempt: first }], { value: 116 + 217, known: 2, unknown: 0 }],
+    ['W-3', [prompt(first), prompt(first), prompt(second), prompt(second), { ...result(100, 1), attempt: second }], { value: 116, known: 1, unknown: 1 }],
+    ['W-4', [prompt(), prompt(), result(100, 1)], { value: 116, known: 1, unknown: 1 }],
+  ];
+  for (const [name, records] of cases) {
+    await makeJob(jobs, 'app', name, job('app', name));
+    for (const record of records) {
+      await event(jobs, 'app', name, on('2026-11-03'), record);
+    }
+    await event(jobs, 'app', name, on('2026-11-04'), merged);
+  }
+  const payload = await new Goals(env.state, jobs, { now: () => NOW }).compute({ workspace: null });
+  assert.deepEqual(cases.map(([name]) => [name, ticketOf(payload, `app/${name}`).claude_tokens]), cases.map(([name, , expected]) => [name, expected]));
+});
+
 test('user_action: a Say now or at its state change\'s time and a Settle at its ledger time, without text; a failed append is one fixed line, marks the job\'s gap and never throws', async () => {
   const env = await newEnv('goals-user-action');
   const dirs = { ok: join(env.state, 'ok'), failing: join(env.state, 'failing'), linked: join(env.state, 'linked') };

@@ -9,7 +9,11 @@
 // turn (its absolute reset, shared with the park), and the receipt removed (a fused run's stamped turn
 // whose record could not be written settled as unknown: settleUnrecordedTurn);
 // the SDK messages go to events.jsonl scrubbed of the login's secrets; the first one that answers a
-// workflow continuation's prompt closes that continuation (#closeContinuation). A record or a
+// workflow continuation's prompt closes that continuation (#closeContinuation). A run on the workflow
+// engine gives the session the messages that wait for the working job (working-messages.ts): each is
+// recorded as a prompt of the user once the session has it, and its file goes at the first answer after
+// it (#told, #message); an outcome gets the earlier texts of its iteration that a cut kept from
+// publication (#withUnpublished). A record or a
 // receipt that cannot be written is logged as one line and changes nothing of the classic routing.
 import type { SDKMessage } from '@anthropic-ai/claude-agent-sdk';
 import { readFile, stat } from 'node:fs/promises';
@@ -20,7 +24,7 @@ import { type Job, now } from '../jobs.js';
 import { rebaseInProgress } from '../mr.js';
 import { Redactor, scrubCredentials } from '../redact.js';
 import type { Workspace } from '../registry.js';
-import { answered } from '../runner.js';
+import { answered, sayRequestOf } from '../runner.js';
 import { resultGapLine } from '../review-result-store.js';
 import { pathDenials } from '../sandbox-denials.js';
 import { factoryTokens } from '../secrets.js';
@@ -45,6 +49,8 @@ import { jobEngine, runEngine } from './workflow-dispatch.js';
 import { checkpointStore, validateRecovery } from './workflow-dispatch-recovery.js';
 import { attemptSessions, identityOf, settleSessions } from './workflow-sessions.js';
 import { turnModel, type TurnSelection } from './workflow-step-model.js';
+import { messageAnswered, unpublishedTexts, waitingMessages } from './working-messages.js';
+import { joinedTexts, type WaitingMessage } from '../turn-input.js';
 import { admitConflictTurn } from '../turn-admission.js';
 
 // A workflow job's turn that ended with its chain going on (a continuation after the turn limit, a
@@ -275,6 +281,10 @@ class ImplementerAdapter {
   // The attempt of the turn running while its prompt carries a workflow continuation (its launch, or
   // a Say's continuation) the provider has not answered yet; undefined otherwise.
   #carrying: string | undefined;
+  // The messages the turn running was given (their requests' IDs) that the agent has not answered after yet.
+  readonly #unanswered = new Set<string>();
+  // The iteration's texts from before the session's run under way (#withUnpublished), read by its first turn.
+  #unpublished: { texts: string | undefined } | undefined;
 
   constructor(ports: AdapterPorts, job: Job, workspace: Workspace, idle: (outcome: IdleOutcome) => Promise<void>) {
     this.#ports = ports;
@@ -286,6 +296,7 @@ class ImplementerAdapter {
     const { config } = ports.settings;
     const { jobs } = ports.store;
     const [name, ticket, cwd] = [this.#name, this.#ticket, this.#cwd];
+    const workflow = runEngine(ports.settings.engine ?? jobEngine, job) === 'workflow';
     const probe = config.smokeProbeAllow;
     const toolStallMin = config.toolStallMin ?? DEFAULT_TOOL_STALL_MIN;
     this.session = new ImplementerSession(
@@ -316,7 +327,10 @@ class ImplementerAdapter {
         ...(job.engine === 'workflow' ? { agentLaunch: () => this.#agentLaunch(job) } : {}),
       },
       {
-        turnStarted: (turn) => this.#turnStarted(turn),
+        turnStarted: async (turn) => {
+          this.#unpublished ??= workflow ? { texts: await this.#readUnpublished() } : undefined;
+          await this.#turnStarted(turn);
+        },
         // Commit's rebase conflict turn (sent with sendAdmitted) stamped before its prompt or launch, or refused (src/turn-admission.ts).
         admit: async (turn) => admitConflictTurn(this.#ports, (await this.#ownJob()) ?? job, turn),
         turnFinished: (turn) => this.#turnFinished(turn),
@@ -333,7 +347,10 @@ class ImplementerAdapter {
         // A turn's sandbox failed to start on a denied entry gone since and starts again: one event each.
         sandboxRestarted: (restart) => jobs.appendEvent(name, ticket, { ts: now(), iteration: this.#iteration, type: 'sandbox_restarted', ...restart }),
         message: (message, attempt) => this.#message(message, attempt),
-        idle,
+        // The user's messages to the working job: a run on the workflow engine only (a classic or pinned one queues them as turns).
+        ...(workflow
+          ? { waiting: () => this.#waiting(), told: (message: WaitingMessage, attempt: string) => this.#told(message, attempt), idle: (outcome: IdleOutcome) => idle(this.#withUnpublished(outcome)) }
+          : { idle }),
       },
     );
   }
@@ -418,11 +435,61 @@ class ImplementerAdapter {
     // mr_conflict: MR preparation's conflict turn, which counts toward the iteration's time (src/iteration-time.ts).
     const conflict = current?.state === 'preparing_mr' && current.mr_conflict_turn;
     await jobs.appendEvent(this.#name, this.#ticket, { ts: now(), iteration: this.#iteration, prompt, by, ...(said !== undefined ? { said } : {}), ...(say !== undefined ? { say } : {}), ...(sent !== undefined ? { images: sent } : {}), ...(conflict ? { mr_conflict: true as const } : {}), ...(attempt !== undefined ? { attempt } : {}), ...(launch !== undefined ? { launch } : {}) });
-    this.#carrying = launch !== undefined || / continuation: /.test(say ?? '') ? attempt : undefined;
+    // A message that is the turn's own prompt is answered as one told in it; those of a turn that ended wait on.
+    this.#unanswered.clear();
+    const own = sayRequestOf(say);
+    if (own !== undefined) {
+      this.#unanswered.add(own.request);
+    }
+    this.#carrying = launch !== undefined || own?.continuation !== undefined ? attempt : undefined;
     this.#start = await this.#worktreeState(current);
     // A prompt sent starts a new chain: the continuations of the last one no longer show.
     if (continued === 0 && current?.turn_limit !== undefined) {
       void this.#recordTurnLimit(undefined).catch(console.error);
+    }
+  }
+
+  // The messages that wait for the job, while it is the session's own and in working (MR preparation's turns take none),
+  // but those the turn running was given already, its own prompt among them (a request applied again after a crash).
+  async #waiting(): Promise<WaitingMessage[]> {
+    const given = new Set(this.#unanswered); // a copy: #message removes IDs from the set while the folder is read here
+    const job = await this.#ports.store.jobs.read(this.#name, this.#ticket);
+    return job?.created_at === this.#createdAt && job.state === 'working' ? (await waitingMessages(this.#dir)).filter(({ id }) => !given.has(id)) : [];
+  }
+
+  // The turn's session has a message: its prompt's record alone. The turn it came into goes on as it was.
+  async #told({ id, text, say }: WaitingMessage, attempt: string): Promise<void> {
+    await this.#ports.store.jobs.appendEvent(this.#name, this.#ticket, { ts: now(), iteration: this.#iteration, prompt: text, by: 'user', say, attempt });
+    this.#unanswered.add(id);
+  }
+
+  // The outcome of a working job's turns, its text followed by the iteration's earlier ones that no publication had
+  // (unpublishedTexts: a message followed them or waited, then a failure, a limit, a Pause or a dead runner): the answers to a Fix
+  // may stand there alone. A log that cannot be read stops the job as a failed publication does, so none goes missing unseen.
+  // It awaits nothing: the session is not busy any more, and a runner that finds nothing under way ends.
+  #withUnpublished(outcome: IdleOutcome): IdleOutcome {
+    const earlier = this.#unpublished?.texts;
+    this.#unpublished = undefined;
+    if (!outcome.ok) {
+      return outcome;
+    }
+    return earlier !== undefined ? { ...outcome, text: joinedTexts(outcome.text, earlier) }
+      : { ok: false, code: 'publish_failed', message: 'The Report and Patch could not be published.', startedAt: outcome.startedAt, settled: outcome.settled };
+  }
+
+  // Those texts, read as the session's run begins; undefined when the job or its log cannot be read (logged).
+  async #readUnpublished(): Promise<string | undefined> {
+    const { jobs } = this.#ports.store;
+    try {
+      const job = await jobs.read(this.#name, this.#ticket);
+      if (job?.state !== 'working') {
+        return '';
+      }
+      const left = await waitingMessages(this.#dir).then((messages) => messages.map(({ id }) => id), (error: unknown) => (console.error(error), undefined));
+      return await unpublishedTexts(jobs.eventsPath(this.#name, this.#ticket), job.iteration + 1, left);
+    } catch (error) {
+      console.error(error);
+      return undefined;
     }
   }
 
@@ -432,6 +499,14 @@ class ImplementerAdapter {
     const { stateDir } = this.#ports.settings.config;
     // No image bytes in events.jsonl: a Read of an image returns them; no secret of the login either.
     await jobs.appendEvent(this.#name, this.#ticket, { ts: now(), iteration: this.#iteration, message: scrubbed(withoutImageData(message)) as SDKMessage, ...(attempt !== undefined ? { attempt } : {}) });
+    if (answered(message)) {
+      // The answer's record first: a message whose file is gone was answered. A file that cannot be removed fails the
+      // turn, or the message would start turn after turn.
+      for (const id of [...this.#unanswered]) {
+        await messageAnswered(this.#dir, id);
+        this.#unanswered.delete(id);
+      }
+    }
     if (attempt !== undefined && attempt === this.#carrying && answered(message)) {
       // Once for each prompt, its answer's record written (the proof reads it there). Queued, not awaited, as #recordSession.
       this.#carrying = undefined;

@@ -80,9 +80,10 @@ export async function readJobFindings(jobDir: string): Promise<string> {
 }
 
 // The job's blocks of a prompt that opens a session, each without its trailing newline: its <rules>
-// block, then its <recurring_findings> block; either one '' is left out.
-export function sessionBlocks(rules: string, findings: string): string[] {
-  return [rules, findings].filter((block) => block !== '').map((block) => block.trimEnd());
+// block, then its <recurring_findings> block, then, before the first iteration only, its
+// <task_check_notes> block (notes, src/execution/check-notes.ts); each one '' is left out.
+export function sessionBlocks(rules: string, findings: string, notes = ''): string[] {
+  return [rules, findings, notes].filter((block) => block !== '').map((block) => block.trimEnd());
 }
 
 // The line of a changed file in a fresh fix round's <changed_files>: added A, modified M, deleted D,
@@ -174,11 +175,12 @@ export function freshFixPrompt(command: string, rules: string, pack: FixPack, ba
   ].join('\n');
 }
 
-// The first prompt of a job: its command (implementCommand), then the job's <rules> and
-// <recurring_findings> blocks when it has them; after sf restart --keep-files, with the files kept
-// from the previous job (kept: every one the restart wrote) and those the base had changed too (groups).
-export function firstPrompt(ticket: string, kept: string[], rules = '', skills: readonly string[] = ['implement'], findings = '', groups: KeptGroups = { merged: [], conflicted: [], notCarried: [] }): string {
-  const command = [implementCommand(ticket, skills), ...sessionBlocks(rules, findings).flatMap((block) => ['', block])].join('\n');
+// The first prompt of a job: its command (implementCommand), then the job's <rules>,
+// <recurring_findings> and <task_check_notes> (notes) blocks when it has them; after sf restart
+// --keep-files, with the files kept from the previous job (kept: every one the restart wrote) and
+// those the base had changed too (groups).
+export function firstPrompt(ticket: string, kept: string[], rules = '', skills: readonly string[] = ['implement'], findings = '', groups: KeptGroups = { merged: [], conflicted: [], notCarried: [] }, notes = ''): string {
+  const command = [implementCommand(ticket, skills), ...sessionBlocks(rules, findings, notes).flatMap((block) => ['', block])].join('\n');
   const { merged, conflicted, notCarried } = groups;
   const sentences = [
     ...(kept.length > 0 ? [`The files that job had changed or added were copied into this worktree before this turn, uncommitted: ${namedPaths(kept)}. They may predate the current Task file: keep what fits it, change or remove the rest.`] : []),

@@ -1661,6 +1661,12 @@ runs it by itself after each change of a Task file (below); the user can always 
   it is not retried by itself (Check runs both again). `sf check-task` prints the Codex lines
   (`Codex check (<reason>), model <model or unknown>, <tokens> tokens`, its findings by severity
   and `Codex verdict:`) before the `Verdict:` line, and exits 1 only when the Claude check failed.
+- **The open notes in the job** (`src/execution/check-notes.ts`): a job that starts on exactly the
+  text a finished check read gets that check's findings, both checkers' and of every severity, as a
+  `<task_check_notes>` block in the Implementer's first prompt, and both reviewers get the same block
+  in every round. It is made once at the launch, redacted, at most 12,000 characters of notes, and
+  stored as the job's `check-notes.md`; an error on the way never stops a Start (one `warning:` line
+  on stderr, no notes), and a record with broken JSON counts as no check.
 - **Storage**: `<state>/checks/<ws>/<ticket>/<first 16 hex of the Task file's sha256>.json`: the
   output, the model, the estimated cost and the times, and the Codex check's part (`codex`: its
   reason, status, output or error, `model`, `model_source`, `reasoning_effort`,
@@ -2191,7 +2197,8 @@ ended. A restart of `sf serve` therefore leaves a working job working.
   `<user_message iteration="N" at="<ts>">`, cut to 4,000 characters, the newest kept while their
   texts fit in 16,000 with a line counting the earlier ones left out, `None.` without any; the
   same section reaches the gate, and both reviewers take a message over the Task file where they
-  disagree), the Report, the
+  disagree), right before them the Task check's open notes when the job has any
+  (`<task_check_notes>`, section Task check), the Report, the
   marked paths of the iteration (`<marked_paths>`: sensitive, outside the Task's scope, deleted;
   below), the ledger's settled findings
   (`<settled_findings>`, SF-052), the Patch inline up to 256 KiB (beyond that, the

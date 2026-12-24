@@ -9,6 +9,7 @@ import { readJobRules } from '../rules-docs.js';
 import { jobSkills } from '../skills.js';
 import { TASK_DIR } from '../task-file.js';
 import { pinBearing } from '../workflow-skills.js';
+import { readCheckNotes } from './check-notes.js';
 import type { SettingsPort } from './ports.js';
 
 // What the input is read with: the job store, the settings, and the review part's may_touch of the
@@ -51,6 +52,8 @@ export async function reviewAttemptInput(deps: ReviewInputDeps, job: Job, worktr
     decision_docs: await workspaceDecisionDocs(name, worktree),
     // Every message sent up to and including the reviewed iteration.
     userMessages: (await jobUserMessages(jobs, name, ticket)).filter((message) => message.iteration <= iteration),
+    // The Task check's open notes as the Implementer got them at the job's launch.
+    checkNotes: await readCheckNotes(jobs.dir(name, ticket)),
     ...(await deltaOf()),
     // A pin-bearing job's reviewers: no recorded skill, role block or SF_REVIEW_SKILL.
     ...((await pinBearing(jobs.dir(name, ticket)))

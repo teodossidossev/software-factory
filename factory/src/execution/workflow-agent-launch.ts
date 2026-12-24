@@ -433,7 +433,9 @@ export const ackLine = (nonce: string, prototype?: string): string => `${ACK_PRE
 // it accepted for a current attempt. Anything else (a refused or malformed acknowledgement, a
 // cancelled attempt, the pipe closed, the wrapper killed) ends the shell before the provider is
 // started: the exec comes only after that approval, the approval's descriptor closed first. The
-// provider by the real path the wrapper binds (a node script through node's bound executable).
+// provider by the real path the wrapper binds (a node script through node's bound executable), at
+// nice 19 with everything it starts (an increment of 19 gives 19 from any value of 0 or more), so it
+// gives way to the whole test run, given the service's own cpu cgroup; nice execs it: same pid.
 // prototype: the name of the prototype the launch mounts (a PROTOTYPE_FILE name, nothing to quote):
 // the shell first checks that PROTOTYPE_MOUNT/<name> is a readable regular file and no symbolic link,
 // and its line names it (ackLine); a check that fails writes nothing and ends the shell.
@@ -441,7 +443,7 @@ export function guardedCommand(nonce: string, executable: string, args: readonly
   const real = mountPoint(executable);
   const mounted = `${PROTOTYPE_MOUNT}/${prototype}`;
   const check = prototype === undefined ? '' : `[ -f '${mounted}' ] && [ ! -L '${mounted}' ] && [ -r '${mounted}' ] && `;
-  const script = `${check}printf '${ackLine('%s', prototype)}\\n' "$0" >&2 && IFS= read -r approved <&${APPROVAL_FD} && [ "$approved" = "$0" ] && exec ${APPROVAL_FD}<&- && exec "$@"`;
+  const script = `${check}printf '${ackLine('%s', prototype)}\\n' "$0" >&2 && IFS= read -r approved <&${APPROVAL_FD} && [ "$approved" = "$0" ] && exec ${APPROVAL_FD}<&- && exec nice -n 19 "$@"`;
   return ['/bin/sh', '-c', script, nonce, ...(nodeScript(real) ? [mountPoint(process.execPath), real] : [real]), ...args];
 }
 

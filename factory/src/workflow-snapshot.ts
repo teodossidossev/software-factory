@@ -40,7 +40,8 @@
 // payload checked field by field, the workflow by the loader's own checks, skill_pins (when there)
 // by its schema and against the workflow's selection (skillPinsProblem), resolved_limits against the
 // registered limits, the workflow's own and the job's frozen engine, budget_fuse by its schema and
-// against the budget switch and that engine (parseSnapshot).
+// against the budget switch and that engine (parseSnapshot). A process keeps what it verified and
+// checks the same bytes again only once they are no longer kept (readVerifiedSnapshot).
 import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
 import { type FileHandle, lstat, mkdir, open } from 'node:fs/promises';
@@ -314,11 +315,40 @@ export function parseSnapshot(bytes: Buffer, engine?: SnapshotEngine): VerifiedS
 // undefined where the reader does not know it.
 export type SnapshotEngine = 'classic' | 'workflow' | undefined;
 
+// The snapshots this process has verified, by the engine asked for (one valid for one engine can be
+// malformed for another) and the SHA-256 of the file's bytes; the oldest entry goes first.
+const VERIFIED_KEPT = 32;
+const verified = new Map<string, VerifiedSnapshot>();
+
+// A JSON value frozen with every object and array in it.
+function deepFreeze<T>(value: T): T {
+  if (value !== null && typeof value === 'object') {
+    Object.values(value).forEach(deepFreeze);
+    Object.freeze(value);
+  }
+  return value;
+}
+
 // The job's snapshot verified (parseSnapshot, with the job's frozen engine when known); undefined
-// when there is none. A FactoryError coded snapshot_<problem> otherwise.
+// when there is none. A FactoryError coded snapshot_<problem> otherwise. The file is read each time;
+// bytes still kept for the engine are not verified again, and their readers share one frozen value.
+// A refusal is not kept.
 export async function readVerifiedSnapshot(jobDir: string, engine?: SnapshotEngine): Promise<VerifiedSnapshot | undefined> {
   const bytes = await readStateBytes(join(jobDir, SNAPSHOT_FILE), 'snapshot');
-  return bytes === undefined ? undefined : parseSnapshot(bytes, engine);
+  if (bytes === undefined) {
+    return undefined;
+  }
+  const key = `${engine ?? ''} ${createHash('sha256').update(bytes).digest('hex')}`;
+  const known = verified.get(key);
+  if (known !== undefined) {
+    return known;
+  }
+  const snapshot = deepFreeze(parseSnapshot(bytes, engine));
+  if (verified.size >= VERIFIED_KEPT) {
+    verified.delete(verified.keys().next().value!);
+  }
+  verified.set(key, snapshot);
+  return snapshot;
 }
 
 // The job's frozen workflow, verified; undefined when the job has no snapshot.

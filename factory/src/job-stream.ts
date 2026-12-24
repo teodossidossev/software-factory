@@ -15,7 +15,7 @@ import { QUICK_FIX_END, QUICK_FIX_LEAD } from './prompts.js';
 import { decide, unacceptedItems } from './review.js';
 import { judgedChange } from './review-delta.js';
 import { rolesOf } from './skill-roles.js';
-import { skillsText } from './skills.js';
+import { skillsText, stepsOf } from './skills.js';
 import { canonicalStop, type StopCode, type StopKind, STOPS, withoutDropped } from './stops.js';
 import { STALL_LEAD } from './tool-stall.js';
 import { CONTINUE_PROMPT } from './turn-limit.js';
@@ -671,7 +671,7 @@ async function drafts(raw: string, record: Record<string, unknown>, it: number, 
     }];
   }
   if (record.type === 'skills') {
-    return [{ t: 'note', who: 'factory', text: skillsText({ versions: Object.fromEntries(Object.entries(asRecord(record.versions)).map(([name, hash]) => [name, String(hash)])), missing: Array.isArray(record.missing) ? record.missing.map(String) : [], ...(typeof record.error === 'string' ? { error: record.error } : {}), ...(typeof record.roles === 'object' && record.roles !== null ? { roles: rolesOf({ roles: record.roles }) } : {}) }) }];
+    return [{ t: 'note', who: 'factory', text: skillsText({ versions: Object.fromEntries(Object.entries(asRecord(record.versions)).map(([name, hash]) => [name, String(hash)])), missing: Array.isArray(record.missing) ? record.missing.map(String) : [], ...(typeof record.error === 'string' ? { error: record.error } : {}), ...(typeof record.roles === 'object' && record.roles !== null ? { roles: rolesOf({ roles: record.roles }) } : {}), steps: stepsOf(record.steps) }) }];
   }
   if (record.type === 'skill_missing') {
     const skill = String(record.skill);

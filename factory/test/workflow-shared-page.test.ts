@@ -248,6 +248,50 @@ test('a step\'s own model and effort: model_in and effort_in name the shared fil
   });
 });
 
+test('a step\'s skills: its own list with the settings file that set it, an empty one too, else its role\'s as Settings > Skills has it now, none where the launch uses none; Preview and Save refuse a skill that is not installed and a list at such a step', async () => {
+  await withSite(async (site) => {
+    const skills = (selection: Ok, id: string): unknown[] => { const step = stepIn(selection, id); return [step.skills, step.skills_from, step.skills_in]; };
+    const shared = file('classic', { steps: { fix: { skills: ['tdd'] }, claude_review: { skills: ['code-review', 'grilling'] } } });
+    await site.put(shared, file('shared', { steps: { claude_review: { skills: [] } } }));
+    await writeFile(join(site.config.stateDir, 'skill-roles.json'), JSON.stringify({ version: 1, roles: { codex_gate: ['prototype'] } }));
+    const selection = await readOk(site);
+    const implementer = ['implement', 'tdd', 'code-review', 'grilling'];
+    assert.deepEqual(['implement', 'fix', 'mr_text', 'claude_review', 'codex_gate'].map((id) => skills(selection, id)), [
+      [implementer, 'role', null], [['tdd'], 'step', 'shared'], [implementer, 'role', null], [[], 'step', 'overlay'], [['prototype'], 'role', null],
+    ]);
+    assert.deepEqual(['simplify', 'last_review', 'tests', 'commit'].map((id) => skills(selection, id)), Array(4).fill([[], null, null]));
+    const page = await shownPage(site);
+    assert.deepEqual(['implement', 'fix', 'claude_review', 'codex_gate', 'simplify'].map((id) => details(page, id).Skills), [
+      'implement, tdd, code-review, grilling (Settings → Skills)', 'tdd (this step, Shared settings)', 'none (this step, Workspace overlay)', 'prototype (Settings → Skills)', undefined,
+    ]);
+
+    // The template's own list is the step's, with no settings file's name.
+    const template = (await readFile(CLASSIC, 'utf8')).replace(/( +- id: implement\n( +)executor: claude\n)/, '$1$2skills: [tdd]\n');
+    const byTemplate = projectWorkflowView('app', buildWorkflow('classic', template), { read_checkout: '/srv/app' }, site.config);
+    assert.deepEqual(skills(byTemplate, 'implement'), [['tdd'], 'step', null]);
+    const templated = await openPage();
+    templated.requests.find((request) => request.path === 'api/workflows')!.respond(200, { workspaces: ['app'], selection: byTemplate, can_edit_overlay: false });
+    await templated.flush();
+    assert.equal(details(templated, 'implement').Skills, 'tdd (this step)');
+
+    const saved = await readFile(site.path('app'), 'utf8');
+    const { sha256 } = JSON.parse((await fetchRaw(new URL(OVERLAY_API, site.dashboard.url))).body) as { sha256: string };
+    for (const [steps, message] of [
+      [{ fix: { skills: ['tdd', 'absent'] } }, 'Skill 2 is not installed (sf skills lists the installed ones).'],
+      [{ simplify: { skills: ['tdd'] } }, "This step's launch takes no skills."],
+    ] as const) {
+      const content = file('shared', { steps });
+      const preview = await post(site, `${OVERLAY_API}/validate`, { content });
+      assert.deepEqual([preview.answer.result.valid, preview.answer.result.diagnostic.code, preview.answer.result.diagnostic.message], [false, 'overlay_invalid', message]);
+      assert.equal(typeof preview.answer.result.diagnostic.line, 'number', message);
+      const save = await post(site, OVERLAY_API, { content, sha256 });
+      assert.notEqual(save.status, 200, save.text);
+      assert.ok(save.text.includes(message.replaceAll('"', '\\"')), save.text);
+      assert.equal(await readFile(site.path('app'), 'utf8'), saved);
+    }
+  });
+});
+
 test('the line above the YAML names the settings files that take part, and the answer says so: neither, the workspace\'s alone (the shared file there but not extended), the shared one, both', async () => {
   await withSite(async (site) => {
     const shared = file('classic', { limits: { review_max_turns: 8 } });

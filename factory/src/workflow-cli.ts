@@ -1,7 +1,7 @@
 // sf workflow validate <workspace>: the registered workspace's effective workflow (src/workflow.ts)
 // checked, its plan revision's cap against its workspaces.json entry too, every layer's skills
-// against skill-sources.json (membership only: no bundle is read), and printed as YAML on
-// stdout, exit 0; each diagnostic on its own stderr line, exit 1.
+// against the installed ones, and printed as YAML on stdout, exit 0; each diagnostic on its own
+// stderr line, exit 1.
 // A wrong argument or a name that cannot be a workspace's is a usage error (exit 2, with the help).
 // The registry's own failures name workspaces.json only: unreadable or invalid, or the workspace
 // is not in it. sf workflow skill-sources ... is src/skill-source-cli.ts's, given the same io.
@@ -20,10 +20,10 @@ import { FactoryError } from './errors.js';
 import { callSocket } from './ipc.js';
 import { configDir, loadRegistry, type Registry, WORKSPACE_NAME_DESCRIPTION, WORKSPACE_NAME_PATTERN } from './registry.js';
 import { skillSourcesCommand } from './skill-source-cli.js';
+import { skillMembers } from './skills.js';
 import { checkStateVersion } from './state-version.js';
 import { TICKET_PATTERN } from './task-file.js';
 import { formatDiagnostic, loadWorkflow, WorkflowError, workflowYaml } from './workflow.js';
-import { skillRegistryView } from './workflow-skills.js';
 import { type EngineInspection, type EngineWrite, INSPECTION_SHA256, inspectWorkspaceEngine, parseCanaryReference, setWorkspaceEngine } from './workspace-engine.js';
 
 export type WorkflowIo = { stdout: (text: string) => void; stderr: (line: string) => void; configRoot?: string; stateRoot?: string };
@@ -63,9 +63,9 @@ export async function workflowCommand(args: readonly string[], io: WorkflowIo = 
     return 1;
   }
   try {
-    // The plan revision's cap from the entry read above; each layer's skills registered in skill-sources.json (no bundle is read).
+    // The plan revision's cap from the entry read above; each layer's skills are installed ones.
     const caps = { rounds: registry.workspaces[workspace]!.plan_revision?.rounds };
-    io.stdout(workflowYaml((await loadWorkflow(workspace, configRoot, undefined, undefined, caps, skillRegistryView(configRoot).members)).workflow));
+    io.stdout(workflowYaml((await loadWorkflow(workspace, configRoot, undefined, undefined, caps, () => skillMembers())).workflow));
     return 0;
   } catch (error) {
     if (!(error instanceof WorkflowError)) {

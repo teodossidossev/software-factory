@@ -16,6 +16,7 @@ import { DENIED_TOOLS } from '../rules.js';
 import { factoryRoots, reapOrphanedSandboxes } from '../sandbox-reaper.js';
 import type { Workspace } from '../registry.js';
 import { readJobRules } from '../rules-docs.js';
+import { jobSkills, turnSkills } from '../skills.js';
 import { actedVerdict, REVIEWER } from '../review.js';
 import type { RunnerRequest } from '../runner.js';
 import { withoutDropped } from '../stops.js';
@@ -475,7 +476,8 @@ export class ControlPart {
     const dir = this.#store.jobs.dir(job.workspace, job.ticket);
     const [rules, findings] = await Promise.all([readJobRules(dir), readJobFindings(dir)]);
     if (message.trim() === '' && job.iteration === 0) {
-      return firstPrompt(job.ticket, [], rules, (await (await import('../workflow-skills.js')).pinBearing(dir)) ? [] : undefined, findings); // a pin-bearing job's: no recorded skill, no /implement
+      const skills = (await (await import('../workflow-skills.js')).pinBearing(dir)) ? [] : turnSkills(await jobSkills(this.#settings.config.stateDir, this.#store.jobs.eventsPath(job.workspace, job.ticket)), 'implement');
+      return firstPrompt(job.ticket, [], rules, skills, findings); // a pin-bearing job's: no recorded skill, no /implement
     }
     const block = job.state === 'working' ? await pendingFixBlock(this.#store.jobs, job) : undefined;
     return [...sessionBlocks(rules, findings), ...(block === undefined ? [] : [block]), text].join('\n\n');

@@ -1,8 +1,8 @@
 // The checks of a whole workflow that its schema cannot express (src/workflow-schema.ts), on a
 // document the schema accepted: unique IDs, every reference bound (executors, actions, commands,
 // facts, nodes, resumed steps), each step's fields fit for its executor's kind and handler (a literal
-// model only on an agent step, skills only on a Claude or Codex agent step, each registered when the
-// caller gives the registered IDs), and the flow's graph. Each problem names the document path of
+// model only on an agent step, skills only on a Claude or Codex agent step, each installed when the
+// caller gives the installed names), and the flow's graph. Each problem names the document path of
 // the field at fault.
 //
 // The graph: nodes are numbered in depth-first child order, each with an entry and an exit (after
@@ -16,7 +16,7 @@
 // entry; it must also have no `when`, not be disabled, use the same agent binding and not sit in
 // a sibling branch of a parallel group.
 import { takesModel } from './workflow-agent.js';
-import { CLAUDE_EFFORTS, CODEX_EFFORTS, type Group, isGroup, type Node, type Predicate, type Status, type Step, type Template } from './workflow-schema.js';
+import { CLAUDE_EFFORTS, CODEX_EFFORTS, type Group, isGroup, type Node, type Predicate, SKILL_STEPS, type Status, type Step, type Template } from './workflow-schema.js';
 
 export type Path = readonly (string | number)[];
 // A problem at path; alternatives: other paths at fault for the same problem (a duplicate ID's
@@ -264,10 +264,10 @@ class Checker {
     if (step.enabled === false && step.optional !== true) {
       this.#problem(at('enabled'), 'Only an optional step can be disabled.');
     }
-    // Each skill registered (a claim's or sf workflow validate's check): its one-based place, never its ID.
+    // Each skill installed (a claim's, Save's or sf workflow validate's check): its one-based place, never its name.
     (step.skills ?? []).forEach((skill, index) => {
       if (this.#registered !== undefined && !this.#registered.has(skill)) {
-        this.#problem(at('skills'), `Skill ${index + 1} is not registered.`);
+        this.#problem(at('skills'), `Skill ${index + 1} is not installed (sf skills lists the installed ones).`);
       }
     });
     if (executor === undefined) {
@@ -433,12 +433,23 @@ class Checker {
 }
 
 // The problems of a workflow the schema accepted, in document order of the checks; none when it
-// is valid. registered: the registered skill IDs every step's skills must be among (a workflow
-// claim's and sf workflow validate's membership check); without it, none is checked. skillRules
+// is valid. registered: the installed skills' names every step's skills must be among (a claim's,
+// Save's and sf workflow validate's check); without it, none is checked. skillRules
 // false (a pinless snapshot's workflow, written before skill selection): no skills-only-on-agents
 // or parallel-skills rule.
 export function checkWorkflow(workflow: Template, registered?: ReadonlySet<string>, skillRules = true): Problem[] {
   return new Checker(workflow, registered, skillRules).check();
+}
+
+// The problems of the steps' skills that no launch would use, in a loaded layer: a list that names one
+// on a Claude or Codex agent step (any other step is Checker's to refuse) whose action's resolved handler
+// is none of SKILL_STEPS.
+export function skillProblems(workflow: Template): Problem[] {
+  const { executors = {}, actions = {} } = workflow.bindings;
+  const handlerIn = (bindings: Readonly<Record<string, { handler: string }>>, name: string): string | undefined => (Object.hasOwn(bindings, name) ? bindings[name]!.handler : undefined);
+  return place(workflow.flow).flatMap(({ node, path }) => (isGroup(node) || (node.skills ?? []).length === 0
+    || !SKILL_HANDLERS.includes(handlerIn(executors, node.executor) ?? '') || (SKILL_STEPS as readonly unknown[]).includes(handlerIn(actions, node.action))
+    ? [] : [{ path: [...path, 'skills'], message: 'This step\'s launch takes no skills.' }]));
 }
 
 // The problems of the steps' literal models that no launch can apply, for a workflow checkWorkflow

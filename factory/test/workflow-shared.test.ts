@@ -23,7 +23,7 @@ import { taskWorkflow } from '../src/task-workflow.js';
 import { previewWorkflowOverlay } from '../src/workflow-overlay.js';
 import { place } from '../src/workflow-graph.js';
 import { LIMIT_NAMES, type Step, type Template } from '../src/workflow-schema.js';
-import { parseSnapshot, prepareWorkflowSnapshot, resolveLimits, SNAPSHOT_FILE, type SkillClaim, type WorkflowSnapshotV1 } from '../src/workflow-snapshot.js';
+import { parseSnapshot, prepareWorkflowSnapshot, resolveLimits, SNAPSHOT_FILE, type SnapshotClaim, type WorkflowSnapshotV1 } from '../src/workflow-snapshot.js';
 import { type CapCheck, formatDiagnostic, loadWorkflow, WorkflowError } from '../src/workflow.js';
 import { exists, until } from './support/gate.js';
 import { call, type Env, fakeLog, newEnv, newRepo, refused, runCli, script, serve, stop, task, temp, waitFor } from './support/harness.js';
@@ -98,14 +98,14 @@ test('selection: a workspace without a file inherits the shared one, a file that
 
 test('the merge: the workspace replaces a text, a limit and a list of the shared file, an empty list too, sets policies field by field and changes, or inserts after, a step the shared file inserted', async () => {
   const shared = file('classic', 'limits: {implementer_max_turns: 9, review_max_turns: 8}', 'planning:', '  task_check: {executor: both, claude: {model: common}}', 'steps:',
-    '  implement: {model: common, effort: high}', '  claude_review: {skills: [tdd, implement]}', '  simplify: {skills: [tdd]}',
-    'insert_after:', '  - {after: clean, step: {id: polish, executor: claude, action: simplify, model: common, skills: [tdd]}}');
-  const own = file('shared', 'limits: {review_max_turns: 5}', 'planning:', '  task_check: {claude: {effort: low}}', 'steps:', '  implement: {model: own}', '  claude_review: {skills: [frontend-design]}', '  simplify: {skills: []}',
-    '  polish: {model: null, skills: [implement]}', 'insert_after:', '  - {after: polish, step: {id: shine, executor: claude, action: simplify}}', '  - {after: clean, step: {id: first, executor: claude, action: simplify}}');
+    '  implement: {model: common, effort: high}', '  claude_review: {skills: [tdd, implement]}', '  fix: {skills: [tdd]}',
+    'insert_after:', '  - {after: clean, step: {id: polish, executor: claude, action: simplify, model: common, principles: [tdd]}}');
+  const own = file('shared', 'limits: {review_max_turns: 5}', 'planning:', '  task_check: {claude: {effort: low}}', 'steps:', '  implement: {model: own}', '  claude_review: {skills: [frontend-design]}', '  fix: {skills: []}',
+    '  polish: {model: null, principles: [implement]}', 'insert_after:', '  - {after: polish, step: {id: shine, executor: claude, action: simplify}}', '  - {after: clean, step: {id: first, executor: claude, action: simplify}}');
   const { workflow } = await loadWorkflow('app', await settings(shared, own));
   assert.deepEqual([stepOf(workflow, 'implement').model, stepOf(workflow, 'implement').effort], ['own', 'high']);
-  assert.deepEqual(['claude_review', 'simplify'].map((id) => stepOf(workflow, id).skills), [['frontend-design'], []]);
-  assert.deepEqual([stepOf(workflow, 'polish').model, stepOf(workflow, 'polish').skills], [null, ['implement']]);
+  assert.deepEqual(['claude_review', 'fix'].map((id) => stepOf(workflow, id).skills), [['frontend-design'], []]);
+  assert.deepEqual([stepOf(workflow, 'polish').model, stepOf(workflow, 'polish').principles], [null, ['implement']]);
   assert.deepEqual([workflow.limits.implementer_max_turns, workflow.limits.review_max_turns], [9, 5]);
   const check = workflow.planning!.stages.find(({ id }) => id === 'task_check')!;
   assert.deepEqual([check.executor, check.claude], ['both', { model: 'common', effort: 'low' }]);
@@ -235,8 +235,8 @@ test('a shape, reference or graph fault is refused in the file that holds it, th
 
 const WORKSPACE = { name: 'app', readCheckout: '/repo', workCheckout: '/repo', testCommand: 'npm test' };
 const CONFIG = { review: true, gate: { on: true, codexPath: '/usr/bin/codex' }, maxTurns: 40, turnLimitContinues: 3, reviewMaxTurns: 30, sources: {} } as unknown as Config;
-const NO_SKILLS: SkillClaim = { members: async () => new Set(), pins: async () => ({}) };
-const prepare = (root: string, lines: string[] = [], config = CONFIG, skills?: SkillClaim): Promise<Buffer> => prepareWorkflowSnapshot(WORKSPACE, config, taskText(...lines), undefined, root, skills);
+const CLAIM: SnapshotClaim = { members: async () => new Set(), workflow: true };
+const prepare = (root: string, lines: string[] = [], config = CONFIG, claim?: SnapshotClaim): Promise<Buffer> => prepareWorkflowSnapshot(WORKSPACE, config, taskText(...lines), undefined, root, claim);
 
 test('the quality floor and the skills are checked with the shared file alone too: its gap and its unknown skill are cited there, also when the workspace\'s file or the Task mends them', async () => {
   const gap = 'Every route to a delivery step must run a review; one does not.';
@@ -246,12 +246,14 @@ test('the quality floor and the skills are checked with the shared file alone to
     assert.deepEqual(await failure(async () => prepare(await settings(off, own), lines)), [`${SHARED}: (root): ${gap}`]);
   }
   assert.deepEqual(await failure(async () => prepare(await settings(file('classic'), off.replace('classic', 'shared')))), [`${OWN}: (root): ${gap}`]);
-  // Skills, registered: tdd alone.
-  const skills: SkillClaim = { members: async () => new Set(['tdd']), pins: async () => ({}) };
+  // Skills, installed: tdd alone; at a claim of either engine.
+  const members = async (): Promise<ReadonlySet<string>> => new Set(['tdd']);
   const unknown = file('classic', 'steps:', '  implement: {skills: [tdd, nobody]}');
-  const cited = [`${at(SHARED, unknown, 'skills')}: steps.implement.skills: Skill 2 is not registered.`];
+  const cited = [`${at(SHARED, unknown, 'skills')}: steps.implement.skills: Skill 2 is not installed (sf skills lists the installed ones).`];
   for (const own of [undefined, file('shared', 'steps:', '  implement: {skills: []}')]) {
-    assert.deepEqual(await failure(async () => prepare(await settings(unknown, own), [], CONFIG, skills)), cited);
+    for (const workflow of [true, false]) {
+      assert.deepEqual(await failure(async () => prepare(await settings(unknown, own), [], CONFIG, { members, workflow })), cited);
+    }
   }
 });
 
@@ -295,7 +297,7 @@ test('the plan revision\'s cap is met by the rounds of the shared file, the work
 test('the order of a claim\'s limits: the workspace\'s file, the shared file, an explicit setting, the template, the factory\'s default', async () => {
   const explicit = { ...CONFIG, sources: { SF_MAX_TURNS: 'environment', SF_TURN_LIMIT_CONTINUES: 'environment', SF_REVIEW_MAX_TURNS: 'environment' } } as unknown as Config;
   const limitsOf = async (shared: string, own?: string, config = explicit): Promise<unknown[]> => {
-    const { workflow, resolved_limits: resolved } = parseSnapshot(await prepare(await settings(shared, own), [], config, NO_SKILLS), 'workflow').payload;
+    const { workflow, resolved_limits: resolved } = parseSnapshot(await prepare(await settings(shared, own), [], config, CLAIM), 'workflow').payload;
     return [LIMIT_NAMES.map((name) => workflow.limits[name]), resolved];
   };
   const shared = file('classic', 'limits: {implementer_max_turns: 9, implementer_turn_limit_continues: 0}');

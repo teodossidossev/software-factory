@@ -230,6 +230,17 @@ function wfAgentText(shown: WfShown, step: WorkflowViewStep, field: WpField): st
     : wpUnsetText(step.executor_handler === 'codex', field, setting?.name ?? null);
 }
 
+// A step's skills with where they come from: its own list (the settings file that set it named, as a
+// model's), else its role's in Settings; none for a step whose launch uses none. An older projection
+// without skills_from names a list alone.
+function wfSkillsText(step: WorkflowViewStep): string | null {
+  if (step.skills_from == null) {
+    return step.skills.length === 0 ? null : step.skills.join(', ');
+  }
+  const own = `this step${step.skills_in ? `, ${WF_FILES[step.skills_in]}` : ''}`;
+  return `${step.skills.join(', ') || 'none'} (${step.skills_from === 'step' ? own : 'Settings → Skills'})`;
+}
+
 // A job step's settings, each with its current value and where it comes from: an agent step's model
 // and effort first (wfAgentText), then its action's other settings and the rest of what the step
 // declares. An older projection without action_settings binds no setting.
@@ -250,7 +261,7 @@ function wfStepSettings(shown: WfShown, step: WorkflowViewStep): Array<[string, 
     ['Time limit', step.timeout_ms === null ? null : `${wfDuration(step.timeout_ms)} (this step)`],
     ['Session', step.session === null ? null : step.session === 'fresh' ? 'a fresh session' : `resumes ${named(step.session.resume)}'s session`],
     ['Escalation', step.escalate === null ? null : step.escalate ? 'raises its effort when it stalls' : 'does not escalate'],
-    ['Skills', step.skills.length === 0 ? null : step.skills.join(', ')],
+    ['Skills', wfSkillsText(step)],
     ['Principles', step.principles.length === 0 ? null : step.principles.join(', ')],
     ['Budget', step.budget === null ? null : [step.budget.cost_usd === null ? '' : `$${step.budget.cost_usd}`, step.budget.codex_tokens === null ? '' : `${step.budget.codex_tokens} Codex tokens`].filter((part) => part !== '').join(' · ') || 'none'],
     ['Quality floor', step.floor === null ? null : WF_FLOORS[step.floor] ?? step.floor],

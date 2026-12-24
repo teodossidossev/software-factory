@@ -1530,9 +1530,11 @@ type WorkflowViewSource = 'step' | 'setting' | 'default' | 'undeclared';
 // A step: src/dashboard-workflow.ts WorkflowViewStep (when and template_when: the effective and the
 // template's condition in words; origin: the template's step or one an overlay inserted; model_in
 // and effort_in: the settings file that set the step's own value, null for the template's or none;
-// overlay_paths: what a workspace overlay may set on it; action_settings: each field of the action
-// with the setting it reads, its value in the selection's settings; absent in an older projection,
-// such as the one a dashboard capture serves from the installed factory).
+// skills_from: whether its skills are its own list or its role's, null when its launch uses none;
+// skills_in: as model_in, for its own list; overlay_paths: what a workspace overlay may set on it;
+// action_settings: each field of the action with the setting it reads, its value in the selection's
+// settings. skills_from, skills_in and action_settings are absent in an older projection, such as the
+// one a dashboard capture serves from the installed factory).
 interface WorkflowViewStep {
   type: 'step';
   id: string;
@@ -1556,6 +1558,8 @@ interface WorkflowViewStep {
   session: 'fresh' | { resume: string } | null;
   escalate: boolean | null;
   skills: string[];
+  skills_from?: 'step' | 'role' | null;
+  skills_in?: 'shared' | 'overlay' | null;
   principles: string[];
   timeout_ms: number | null;
   budget: { cost_usd: number | null; codex_tokens: number | null } | null;

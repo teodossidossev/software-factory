@@ -33,7 +33,7 @@ export const isRole = (role: string): role is Role => (ROLES as readonly string[
 
 // A role's list as the file gives it: the names of SKILL_NAME's form, once each, in order;
 // undefined when the entry is not a list (the role then has its default).
-function listOf(value: unknown): string[] | undefined {
+export function listOf(value: unknown): string[] | undefined {
   return Array.isArray(value) ? [...new Set(value.filter((name): name is string => typeof name === 'string' && SKILL_NAME.test(name)))] : undefined;
 }
 

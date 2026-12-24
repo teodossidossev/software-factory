@@ -2,15 +2,15 @@
 // under the state directory when the lock file's hashes change, never edited, swapped whole.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, readlink, realpath, rm, stat, utimes, writeFile } from 'node:fs/promises';
+import { appendFile, chmod, lstat, mkdir, mkdtemp, readdir, readFile, readlink, realpath, rename, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { mock, test } from 'node:test';
 import { saveRegistry } from '../src/registry.js';
 import { chosenSkills, rolesOf, writeRoles } from '../src/skill-roles.js';
 import {
-  implementerSkills, jobSkills, MAX_SKILL_BLOCKS_BYTES, MAX_SKILL_TEXT_BYTES, recordSkills, setRoleSkills, skillBlocks, type SkillsEvent, skillsForClients, skillsLines, skillsSnapshot, skillsSource,
-  skillsText, skillsView, skillText, switchSkill, syncSkills,
+  implementerSkills, jobSkills, MAX_SKILL_BLOCKS_BYTES, MAX_SKILL_TEXT_BYTES, recordSkills, setRoleSkills, skillBlocks, skillMembers, type SkillsEvent, skillsForClients, skillsLines, skillsSnapshot,
+  skillsSource, skillsText, skillsView, skillText, switchSkill, syncSkills, turnSkills, turnStep,
 } from '../src/skills.js';
 
 // Every role's default list, and the skills they choose together: what the snapshot holds without a choice.
@@ -182,7 +182,7 @@ test('recordSkills syncs and appends one skills event: the versions, the missing
   const { state, env, lock } = await fixture('record');
   const records: unknown[] = [];
   await recordSkills(state, async (record) => void records.push(record), { env });
-  await lock({ ...allAt(1), grilling: '' });
+  await lock(Object.fromEntries(Object.entries(allAt(1)).filter(([skill]) => skill !== 'grilling')));
   await recordSkills(join(state, 'other'), async (record) => void records.push(record), { env });
   assert.deepEqual(records, [
     { type: 'skills', versions: allAt(1), folder: await readlink(skillsSnapshot(state)), roles: DEFAULT_ROLES },
@@ -317,6 +317,8 @@ test('skillsText: each skill with its short hash, then the missing ones, kept or
   assert.equal(skillsText({ versions: {}, missing: ['implement'] }), 'Skills: none; missing in the source: implement (not available).');
   // A failed sync: the snapshot's versions as they were, and why it failed.
   assert.equal(skillsText({ versions, error: 'EACCES: permission denied' }), 'Skills: implement 4804b46, tdd 667dbdd; the sync failed (EACCES: permission denied), the snapshot as it was.');
+  // The steps' own lists after the roles', in the steps' order; an empty one has none.
+  assert.equal(skillsText({ versions, steps: { codex_gate: [], fix: ['tdd', 'implement'] } }), 'Skills: implement 4804b46, tdd 667dbdd; the workflow\'s own, by step: fix tdd, implement; codex_gate none.');
 });
 
 // Two more installed skills, extra and unused, each with a SKILL.md and its lock entry (source, updatedAt).
@@ -412,6 +414,108 @@ test('a running job keeps the lists its start recorded after a change; a job sta
   // A job started before the lists were recorded: every role's default.
   const older = await jobEvents(state, 'app', 'O-1', { type: 'skills', versions: allAt(1) });
   assert.deepEqual((await jobSkills(state, older)).roles, DEFAULT_ROLES);
+});
+
+test('the steps\' own lists: the snapshot holds their skills beside the roles\', the job\'s record has them, and each step gets its own, an empty one too, else its role\'s', async () => {
+  const fixed = await fixture('own-lists');
+  await withMore(fixed);
+  const { state, env } = fixed;
+  const records: SkillsEvent[] = [];
+  const steps = { implement: ['extra', 'tdd'], mr_text: [], claude_review: ['extra'] };
+  await recordSkills(state, async (record) => void records.push(record), { env, steps });
+  assert.deepEqual(records, [{ type: 'skills', versions: { ...allAt(1), extra: 'extra-1' }, folder: await readlink(skillsSnapshot(state)), roles: DEFAULT_ROLES, steps }]);
+  const events = await jobEvents(state, 'app', 'S-1', records[0]);
+  const job = await jobSkills(state, events);
+  assert.deepEqual((['implement', 'fix', 'mr_text'] as const).map((step) => turnSkills(job, step)), [['extra', 'tdd'], DEFAULT_ROLES.implementer, []]);
+  assert.deepEqual([job.roles.claude_review, job.roles.codex_gate], [['extra'], DEFAULT_ROLES.codex_gate]);
+  assert.deepEqual((await implementerSkills(state, events, 'implement')).map((path) => path.split('/').at(-1)), ['extra', 'tdd']);
+  assert.deepEqual(await implementerSkills(state, events, 'mr_text'), []);
+  // A turn belongs to Implement until the first Fix is applied, then to Fix; the MR text has a step of its own.
+  const fixed1 = { last_applied_fix: { n: 1, visibility: 'full' } } as const;
+  assert.deepEqual([turnStep({}), turnStep(fixed1), turnStep({}, true), turnStep(fixed1, true)], ['implement', 'fix', 'mr_text', 'mr_text']);
+  // A list that no job's record can hold is read as no list: the role's goes on.
+  const odd = await jobSkills(state, await jobEvents(state, 'app', 'S-2', { ...records[0]!, steps: { fix: 'tdd', simplify: ['tdd'], implement: ['../x', 'tdd', 'tdd'] } } as never));
+  assert.deepEqual([turnSkills(odd, 'fix'), turnSkills(odd, 'implement'), Object.hasOwn(odd.roles, 'simplify')], [DEFAULT_ROLES.implementer, ['tdd'], false]);
+  // A list with a skill that is gone: the record names it missing, the others are there.
+  await recordSkills(state, async (record) => void records.push(record), { env, steps: { fix: ['gone', 'unused'] } });
+  assert.deepEqual([records[1]!.missing, records[1]!.versions.unused], [['gone'], 'unused-1']);
+  assert.deepEqual([...(await skillMembers(env))].sort(), [...AGENT_SKILLS, 'extra', 'unused'].sort());
+});
+
+test('a skills event of any length is read whole: the lists and the folder of one far past the first 64 KiB stay the job\'s through a later sync and its cleanup', async () => {
+  const fixed = await fixture('long-event');
+  await withMore(fixed);
+  const { state, env, lock } = fixed;
+  // Names that are not installed make the event long: each is in its step's list and among the missing ones.
+  const long = Array.from({ length: 4000 }, (_, index) => `skill-that-is-not-installed-anywhere-${index}`);
+  const steps = { implement: ['extra'], fix: [...long, 'tdd'], codex_gate: [] };
+  const records: SkillsEvent[] = [];
+  await recordSkills(state, async (record) => void records.push(record), { env, steps });
+  const events = await jobEvents(state, 'app', 'B-1', records[0]);
+  assert.ok((await stat(events)).size > 256 * 1024);
+  // The job goes on: later events follow, one that names other lists among them.
+  await appendFile(events, `${JSON.stringify({ iteration: 1, text: 'later' })}\n${JSON.stringify({ type: 'skills', versions: {}, steps: { implement: ['tdd'] } })}\n`);
+  const folder = join(state, records[0]!.folder!);
+  // Later syncs replace the snapshot, the job's folder long past the age the cleanup removes.
+  for (const n of [2, 3]) {
+    await lock(allAt(n));
+    await syncSkills(state, env);
+    await utimes(folder, new Date(0), new Date(0));
+  }
+  await lock(allAt(4));
+  await syncSkills(state, env);
+  assert.notEqual(await realpath(skillsSnapshot(state)), await realpath(folder));
+  const job = await jobSkills(state, events);
+  assert.equal(job.folder, folder);
+  assert.deepEqual([turnSkills(job, 'implement'), turnSkills(job, 'fix'), turnSkills(job, 'mr_text'), job.roles.codex_gate], [['extra'], steps.fix, DEFAULT_ROLES.implementer, []]);
+  // An event cut before its end (a crash while it was written) records nothing: the link and the defaults, as without one.
+  await writeFile(events, (await readFile(events, 'utf8')).slice(0, 200 * 1024));
+  const cut = await jobSkills(state, events);
+  assert.deepEqual([cut.folder, cut.roles], [skillsSnapshot(state), DEFAULT_ROLES]);
+});
+
+test('an installed skill\'s SKILL.md is a file: a pipe there is passed over without waiting for a writer, a link to a file is read', { timeout: 30_000 }, async () => {
+  const fixed = await fixture('pipe');
+  await withMore(fixed);
+  const { root, source, env } = fixed;
+  await rm(join(source, 'extra', 'SKILL.md'));
+  execFileSync('mkfifo', [join(source, 'extra', 'SKILL.md')]);
+  await rename(join(source, 'unused', 'SKILL.md'), join(root, 'elsewhere.md'));
+  await symlink(join(root, 'elsewhere.md'), join(source, 'unused', 'SKILL.md'));
+  await rm(join(source, 'grilling', 'SKILL.md'));
+  await mkdir(join(source, 'grilling', 'SKILL.md'));
+  assert.deepEqual([...(await skillMembers(env))], [...AGENT_SKILLS.filter((skill) => skill !== 'grilling'), 'unused'].sort());
+});
+
+test('a skill installed without a version (a local folder: no hash in the lock file) is copied by its files\' hash: the same files copy nothing again, a changed one copies it anew', async () => {
+  const fixed = await fixture('local');
+  const { root, source, state, env } = fixed;
+  await mkdir(join(source, 'local', 'docs'), { recursive: true });
+  await writeFile(join(source, 'local', 'SKILL.md'), '---\nname: local\n---\nOurs.\n');
+  await writeFile(join(source, 'local', 'docs', 'more.md'), 'More.\n');
+  const lock = JSON.parse(await readFile(join(root, 'agents', '.skill-lock.json'), 'utf8')) as { skills: Record<string, unknown> };
+  lock.skills.local = { source: '/home/me/local', sourceType: 'local' };
+  await writeFile(join(root, 'agents', '.skill-lock.json'), JSON.stringify(lock));
+  const steps = { claude_review: ['local'] };
+  const first = await syncSkills(state, env, steps);
+  assert.match(first.versions.local!, /^[0-9a-f]{64}$/);
+  assert.deepEqual(first.missing, []);
+  assert.equal(await snapshotFile(state, 'local', 'docs', 'more.md'), 'More.\n');
+  const folder = await readlink(skillsSnapshot(state));
+  assert.deepEqual((await syncSkills(state, env, steps)).versions, first.versions);
+  assert.equal(await readlink(skillsSnapshot(state)), folder);
+  await writeFile(join(source, 'local', 'docs', 'more.md'), 'More of it.\n');
+  const second = await syncSkills(state, env, steps);
+  assert.notEqual(second.versions.local, first.versions.local);
+  assert.equal(await snapshotFile(state, 'local', 'docs', 'more.md'), 'More of it.\n');
+  // A folder that links to one it is in has no hash: the skill is missing, and its copy stays.
+  await symlink('..', join(source, 'local', 'docs', 'up'));
+  assert.deepEqual((await syncSkills(state, env, steps)).missing, ['local']);
+  // So has one with a pipe in it, which is never read: the sync would wait for a writer.
+  await rm(join(source, 'local', 'docs', 'up'));
+  execFileSync('mkfifo', [join(source, 'local', 'docs', 'pipe')]);
+  assert.deepEqual((await syncSkills(state, env, steps)).missing, ['local']);
+  assert.equal(await snapshotFile(state, 'local', 'docs', 'more.md'), 'More of it.\n');
 });
 
 test('sf skills: the installed skills with source, updated and description, each role\'s list, the missing ones; set refuses an unknown role and a skill not installed', async () => {

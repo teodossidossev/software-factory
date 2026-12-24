@@ -40,8 +40,10 @@ import { lastReviewPrompt, NO_SKILL_REVIEW_LINE, PINNED_REVIEW_LINE, runLastRevi
 import { runReview } from '../src/review.js';
 import { type IdleOutcome, ImplementerSession } from '../src/session.js';
 import { runSimplify } from '../src/simplify.js';
+import type { Group, Step } from '../src/workflow-schema.js';
 import { workflowSnapshotDigest, type WorkflowSnapshotV1, writeWorkflowSnapshot } from '../src/workflow-snapshot.js';
 import { buildWorkflow } from '../src/workflow.js';
+import { BWRAP_CANNOT_START, bubblewrapStarts } from './support/fake-bwrap.js';
 import { codexLog, codexScript, FAKE, fakeCodex, fakeLog, newEnv, reviewLog, reviewScript, script } from './support/harness.js';
 
 const roots: string[] = [];
@@ -517,12 +519,88 @@ async function pstackSource(root: string, sealed = true): Promise<{ id: string; 
   return pin;
 }
 
+// A prepared launch, or the test fails on its refusal.
+async function preparedLaunch(launch: AgentLaunch): Promise<GuardedLaunch> {
+  const guarded = await prepareGuardedLaunch(launch);
+  assert.ok('wrapper' in guarded, JSON.stringify(guarded));
+  return guarded;
+}
+
+// An Implementer launch whose scratch an earlier turn of the session used: its skills folder there
+// holds that turn's empty mount points and a skill the session wrote itself (own).
+async function usedScratch(bwrapPath: string): Promise<{ launch: AgentLaunch; folder: string; chosen: (...names: string[]) => AgentLaunch }> {
+  const env = await newEnv('guarded-step-skills');
+  const launch = await e2eLaunch(env.home, 'implementer', bwrapPath);
+  for (const name of ['tdd', 'implement', 'grilling']) {
+    await mkdir(join(launch.stateDir, 'chosen', name), { recursive: true });
+    await writeFile(join(launch.stateDir, 'chosen', name, 'SKILL.md'), `The ${name} method.\n`);
+  }
+  const chosen = (...names: string[]): AgentLaunch => ({ ...launch, skills: names.map((name) => join(launch.stateDir, 'chosen', name)) });
+  const earlier = await preparedLaunch(chosen('tdd', 'implement'));
+  const folder = join(earlier.scratch.config, 'skills');
+  await Promise.all(['tdd', 'implement', 'own'].map((name) => mkdir(join(folder, name))));
+  await writeFile(join(folder, 'own', 'SKILL.md'), 'Left by an earlier turn.\n');
+  await earlier.dispose();
+  return { launch, folder, chosen };
+}
+
+test('the Implementer\'s steps share one scratch: each launch sees its skills folder as an empty read-only one with its own step\'s skills alone, whatever an earlier turn left there', async () => {
+  const { launch, folder, chosen } = await usedScratch(await passThroughBwrap());
+  for (const role of ['implementer', 'mr_text', 'rebase'] as const) {
+    for (const names of [['grilling', 'tdd'], []]) {
+      const prepared = await preparedLaunch({ ...chosen(...names), context: { ...launch.context, role } });
+      assert.equal(join(prepared.scratch.config, 'skills'), folder);
+      const args = prepared.wrapper('/bin/sh');
+      const own = ['--tmpfs', folder, ...names.flatMap((name) => ['--ro-bind', join(launch.stateDir, 'chosen', name), join(folder, name)]), '--remount-ro', folder];
+      const at = args.indexOf(folder) - 1;
+      assert.deepEqual(args.slice(at, at + own.length), own, `${role}: ${names.join(', ')}`);
+      // The empty folder comes after the scratch's bind, which would show the leftovers, and no later bind opens it again.
+      assert.ok(at > args.lastIndexOf(prepared.scratch.dir));
+      assert.equal(args.slice(at + own.length).some((arg) => arg.startsWith(folder) || prepared.scratch.config === arg), false);
+      await prepared.dispose();
+    }
+  }
+  // The host's own files stay as they were: nothing is deleted there.
+  assert.deepEqual((await readdir(folder)).sort(), ['implement', 'own', 'tdd']);
+  assert.deepEqual(await readdir(join(folder, 'own')), ['SKILL.md']);
+});
+
+test('real bwrap: a skill an earlier turn left in the shared scratch is not seen by the next step, which can add none', { skip: bubblewrapStarts() ? false : BWRAP_CANNOT_START }, async () => {
+  const { folder, chosen } = await usedScratch('bwrap');
+  const seen = async (launch: AgentLaunch): Promise<string[]> => {
+    const prepared = await preparedLaunch(launch);
+    const run = spawnSync('bwrap', [...prepared.wrapper('/bin/sh'), '/bin/sh', '-c', `cat '${folder}'/*/SKILL.md 2>/dev/null; mkdir '${folder}/new' 2>/dev/null && echo open; echo end`], { encoding: 'utf8', timeout: 30_000 });
+    await prepared.dispose();
+    return `${run.stdout}${run.stderr}`.trim().split('\n');
+  };
+  assert.deepEqual(await seen(chosen('grilling')), ['The grilling method.', 'end']);
+  assert.deepEqual(await seen(chosen()), ['end']);
+});
+
+test('a launch changes nothing behind a skills folder of its scratch that is a link: Codex\'s starts, Claude\'s refuses, and the empty folders it leads to stay', async () => {
+  const bwrap = await passThroughBwrap();
+  const env = await newEnv('guarded-linked-skills');
+  for (const role of ['gate', 'implementer'] as const) {
+    const launch = await e2eLaunch(env.home, role, bwrap);
+    const first = await preparedLaunch(launch);
+    await first.dispose();
+    const outside = await tempDir();
+    await mkdir(join(outside, 'empty'));
+    await rm(join(first.scratch.config, 'skills'), { recursive: true, force: true });
+    await symlink(outside, join(first.scratch.config, 'skills'));
+    const again = await prepareGuardedLaunch(launch);
+    assert.deepEqual('wrapper' in again ? 'prepared' : again, role === 'gate' ? 'prepared' : { refusal: 'scratch_unsafe' });
+    await ('wrapper' in again ? again.dispose() : undefined);
+    assert.deepEqual(await readdir(outside), ['empty'], role);
+  }
+});
+
 // e2eLaunch's job made pin-bearing: its snapshot selects tdd then implement on its step, pinned.
 async function pinnedE2eLaunch(home: string, role: AgentLaunch['context']['role'], bwrapPath: string | undefined, sealed = true): Promise<AgentLaunch & { root: string; bundle: string }> {
   const launch = await e2eLaunch(home, role, bwrapPath);
   const root = join(launch.stateDir, '..');
   const pin = await pstackSource(root, sealed);
-  const template = { schema_version: 1, id: 'mini', limits: { iterations: null, cost_usd: null, codex_tokens: null }, bindings: { executors: { claude: { kind: 'agent', handler: 'claude' } }, actions: { think: { executor: 'claude', handler: 'think' } } }, flow: { id: 'root', kind: 'sequential', children: [{ id: 'a', executor: 'claude', action: 'think', skills: ['tdd', 'implement'] }] } };
+  const template = { schema_version: 1, id: 'mini', limits: { iterations: null, cost_usd: null, codex_tokens: null }, bindings: { executors: { claude: { kind: 'agent', handler: 'claude' } }, actions: { think: { executor: 'claude', handler: 'implement' } } }, flow: { id: 'root', kind: 'sequential', children: [{ id: 'a', executor: 'claude', action: 'think', skills: ['tdd', 'implement'] }] } };
   const pins = { pstack: { commit: pin.commit, content_sha256: pin.content_sha256, skills: pin.skills } };
   const payload: WorkflowSnapshotV1 = { schema_version: 1, template_id: 'mini', workflow: buildWorkflow('mini', JSON.stringify(template)).workflow, required_check_ids: [], floor_gaps: [], command_fingerprints: {}, skill_pins: pins };
   const digest = workflowSnapshotDigest(payload);
@@ -675,12 +753,15 @@ test('trusted launch: dispatch\'s one running attempt of the role\'s handler win
     flow: {
       id: 'root', kind: 'sequential', children: [
         { id: 'text_a', executor: 'claude', action: 'text', skills: ['a'] },
-        { id: 'delivery', kind: 'sequential', children: [{ id: 'text_b', executor: 'claude', action: 'text', skills: ['b'] }, { id: 'last', executor: 'claude', action: 'last', skills: ['l'] }] },
+        { id: 'delivery', kind: 'sequential', children: [{ id: 'text_b', executor: 'claude', action: 'text', skills: ['b'] }, { id: 'last', executor: 'claude', action: 'last' }] },
         { id: 'round', kind: 'parallel', children: [{ id: 'r1', executor: 'claude', action: 'review', skills: ['r'] }, { id: 'r2', executor: 'claude', action: 'review', skills: ['r'] }] },
       ],
     },
   };
   const workflow = buildWorkflow('late', JSON.stringify(template)).workflow;
+  // A list at the last review, which a pinned snapshot of an earlier factory may hold and no layer takes now.
+  const last = ((workflow.flow.children[1] as Group).children as Step[]).find(({ id }) => id === 'last')!;
+  last.skills = ['l'];
   const snapshot = { digest: 'f'.repeat(64), payload: { workflow, skill_pins: { s: { commit: 'a'.repeat(40), content_sha256: 'b'.repeat(64), skills: { a: 'a', b: 'b', l: 'l', r: 'r' } } } } } as never;
   const attempt = (stepId: string, startedAt: string, disposition = 'completed') => ({ stepId, startedAt, disposition });
   // The cursor at the delivery group, text_b begun after text_a: a rewrite and a conflict turn take text_b; the last review, not begun, its own next step.

@@ -30,8 +30,8 @@ Everything specific to a company lives only there. There is no generic YAML deep
 typed `when`, `session: fresh` or `resume: <step>`, and `escalate` (a repeat may raise the effort
 by one level). Command steps carry a lock and ports. Steps run in order or in parallel groups; a
 group joins with the union of the findings and the worst status, and by default every child must
-pass. A step's skills are an ordered list of registered skill IDs, given only to a Claude or Codex
-agent step (Part 4B).
+pass. A step's skills are an ordered list of installed skills, given only to a Claude or Codex agent
+step whose launch uses them (Part 4B).
 
 **Results.** Every step returns the unified result of SF-359: the status `pass`, `findings`,
 `fail` or `needs_human`, findings with the severities blocker > major > nit > advice, evidence with
@@ -128,28 +128,30 @@ links each bump's private plan package from its planned Task, and applies the us
 The approved pstack pin is `https://github.com/cursor/plugins` at commit
 `c6a1d764ee9eb0308ee099e17c04e566c76128b9`, skills under `harness/pstack/claude-code/skills`.
 
-**Part 4B: skill selection** (amended 2026-12-14, SF-393).
+**Part 4B: skill selection** (amended 2026-12-14, SF-393; 2026-12-24, SF-523).
 
-- **Selection.** A Claude or Codex agent step names an ordered list of registered skill IDs, each
-  once. The template's list, a workspace overlay's (`steps.<id>.skills`) and a Task's override
-  (`<step>:skills=<id>+<id>`) each replace it whole, and `[]` clears it. When some step of the
-  merged workflow has a list, an empty one and a disabled step's included, the lists decide for the
-  whole run, and a step with an absent or empty list loads zero skills. When no step has one, the job
-  uses the lists chosen for each role in Settings, as a classic job does (amended 2026-12-23, SF-515;
-  whether the lists or the choice in Settings stays as the one source for skills is still to be
-  decided). A workflow claim and `sf workflow validate` check every
-  layer's IDs against one read of the registry, at each layer before the next replaces it; a
-  diagnostic names the file and field, or the Task's one-based entry, and the reason, never an ID.
-  `sf workflow validate` reads no bundle. Skills overrides are allowed on workflow claims and never
-  change the routing. Children of a parallel group bound to one action handler carry one list.
-- **Pins.** A workflow claim writes its snapshot's optional `skill_pins` only when some step has a
-  list (amended 2026-12-23, SF-515): each source that serves a selected skill, by source ID, with its
-  commit, content digest and registered skills map (`{}` when no list names a skill), after verifying the sealed bundles offline without Git and each selected `SKILL.md`'s front
-  matter when it has one. The snapshot is prepared under the engines' lock, before the archive and
-  the claim; Restart checks it before the runner stops and again under its final selection. A
-  classic claim, and a workflow claim without a list at any step (amended 2026-12-23, SF-515), keeps a
-  pinless snapshot, reads neither the registry nor a bundle and records the chosen lists. A bump changes
-  only later claims: a running job keeps its pins across overlay edits, Retry, Resume and takeover.
+- **One source** (user decision, 2026-12-24). Skills are chosen in the workflow's YAML, by step, by the
+  names of the installed skills. The pinned registry of Part 4A, which no workspace used, goes. The
+  default lists move into the template, and Settings then only shows them. Each is a Task of its own;
+  until the defaults have moved, a step without a list uses the skills chosen for its role in Settings.
+- **Selection.** The steps whose launch uses skills (`implement`, `fix`, `mr_text`, `claude_review`,
+  `codex_gate`) name an ordered list of installed skills, each once. The template's list, the shared
+  settings file's, a workspace overlay's (`steps.<id>.skills`) and a Task's override
+  (`<step>:skills=<name>+<name>`) each replace it whole, and `[]` gives the step none. A list decides for
+  its own step alone, on both engines: a step without one uses its role's (amended 2026-12-24, SF-523;
+  before it, one list anywhere left every step without a list with no skill). A message's and a merge
+  conflict's turn go on with the step that wrote last, as the routes for a message do: `implement` until
+  the first Fix is applied, then `fix`. A claim, `sf workflow validate` and the Workflow page (its read,
+  Preview and Save) check every layer's names against the installed skills, at each layer before the next
+  replaces it; a diagnostic names the file and field, or the Task's one-based entry, and the reason, never
+  a name. A skill at an agent step whose launch uses none (Simplify, the last review, the Design review)
+  is refused at the same places. Skills overrides are allowed on workflow claims and never change the routing. Children of a parallel group bound to one action handler
+  carry one list. The job's `skills` event records the lists beside its roles', and the job keeps them
+  across settings edits, Retry, Resume and takeover; Restart claims with the ones of then.
+- **Pins.** No claim writes `skill_pins` any more (amended 2026-12-24, SF-523). A workflow job an earlier
+  factory claimed with them keeps them until it ends; its Restart claims without them. The pins hold each
+  source that serves a selected skill, by source ID, with its commit, content digest and registered skills
+  map; its sealed bundles are verified offline without Git. What follows is about such a job.
 - **Invocation.** Each agent launch of a pin-bearing job loads exactly its step's selection: the
   step dispatch began (a parallel child its own), the originating MR text step's for MR rewrites and
   conflict turns, the last review's own step (eligible as dispatch decides it). The skills are copied per launch into a private folder, each `SKILL.md` set to
@@ -162,7 +164,7 @@ The approved pstack pin is `https://github.com/cursor/plugins` at commit
 - **Recovery.** An absent bundle is rebuilt from the mirror's exact local Git objects. A pinned skill
   that is missing or corrupt stops the job before its provider starts, with no credit and no Fix,
   at the native `skill_unavailable` stop ("Pinned skill unavailable"): an ungrouped error that offers
-  only Restart, with the current selection, and Abort (coordinator default). Replay after a restart
+  only Restart, with the lists as they are then, and Abort (coordinator default). Replay after a restart
   or a rollback launches through the same path.
 
 ## Decisions for Parts 3 and 4 (amended 2026-12-12)
@@ -229,8 +231,8 @@ On 2026-12-12, the user approved the Part 3 and Parts 4–5 splits and their rec
 
 - The schema-checked registry starts with installed skills and pstack from `https://github.com/cursor/plugins`, commit `c6a1d764ee9eb0308ee099e17c04e566c76128b9`, directory `harness/pstack/claude-code/skills`, with no global install.
 - Sources pin full commits and content digests, and bumps require a planned ticket and user approval of the exact old and new commits and their diff.
-- Tasks replace or clear ordered per-step lists of registered IDs, with read-only bundles pinned at claim.
-- An absent selection loads zero skills when another step has a list, an empty one included; when no step has one, the job uses the lists chosen for each role in Settings (amended 2026-12-23, SF-515). One source for skills in place of the two is still to be decided.
+- Tasks replace or clear ordered per-step lists of installed skills; no claim pins a bundle (amended 2026-12-24, SF-523).
+- A step without a list uses the skills chosen for its role in Settings, whatever the other steps have (amended 2026-12-24, SF-523). The workflow's YAML becomes the one source for skills (Part 4B, One source), and the registry above goes with it.
 
 ### Principles and proof
 

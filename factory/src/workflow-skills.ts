@@ -1,23 +1,19 @@
-// The skills a workflow's steps select (ADR 0006, Part 4B): each agent step's ordered list of
-// registered skill IDs (src/workflow-schema.ts's skills; a template, an overlay and a Task each
-// replace or clear a step's list), pinned at a workflow claim and given to the step's agent at
-// each launch (src/execution/workflow-skill-launch.ts). When a step of the workflow has a list of its
-// own (hasSkillList), an empty one included, a step whose selection is absent or empty gets none. When
-// no step has one, the claim is pinless and the job uses the skills the user chose for each role
-// (src/skills.ts), as its skills event recorded them.
+// The pinned skills of a job an earlier factory claimed (ADR 0006, Part 4B): its snapshot holds the
+// exact version of each registered skill its steps select (skill_pins), which its launches get
+// (src/execution/workflow-skill-launch.ts); a step whose selection is absent or empty gets none. A
+// claim writes no pins: a step's list names installed skills, which the job's skills event records
+// (src/skills.ts).
 //
-// Registry view (skillRegistryView): skill-sources.json read once per claim through
+// Registry view (skillRegistryView): skill-sources.json read once through
 // src/skill-source-registry.ts's loadSkillSourceRegistry (its own validation: an owned regular file
-// of mode 0600, the schema, IDs unique), only when a layer names a skill, and used for both the
-// membership check (loadWorkflow's members) and the pins, so a bump that lands meanwhile changes
-// neither. A registry that cannot be read refuses with a diagnostic of its own, never its bytes.
+// of mode 0600, the schema, IDs unique). A registry that cannot be read refuses with a diagnostic of
+// its own, never its bytes.
 //
 // Pins (resolveWorkflowSkillPins): the snapshot's optional skill_pins, by source ID, each the
 // registry's commit, content_sha256 and whole skills map, for the sources that serve at least one
-// selected skill ({} for none, and then nothing is read). A claim checks each pinned bundle offline
+// selected skill ({} for none, and then nothing is read), each pinned bundle checked offline
 // (src/skill-source-store.ts's verifyBundle, no Git) and the front matter of each selected SKILL.md
-// when it has one (a YAML mapping, no duplicate key). A claim without pins (a classic one, or a
-// workflow one without a list at any step) reads neither the registry nor a bundle.
+// when it has one (a YAML mapping, no duplicate key).
 //
 // Launch (materializeWorkflowStepSkills): a step's selected skills copied, in their order, from
 // their verified bundles (an absent bundle rebuilt from the mirror's exact local Git objects by
@@ -34,7 +30,7 @@ import { loadSkillSourceRegistry, pinSchema, type SkillSourceRegistry, type Skil
 import { materializeSkillSource, verifyBundle } from './skill-source-store.js';
 import { type Diagnostic, type SkillMembers, WorkflowError } from './workflow.js';
 import { type Group, ID_PATTERN, isGroup, type Template } from './workflow-schema.js';
-import { readVerifiedSnapshot, type SkillClaim } from './workflow-snapshot.js';
+import { readVerifiedSnapshot } from './workflow-snapshot.js';
 
 // The registry's file in diagnostics.
 export const REGISTRY_LABEL = 'skill-sources.json';
@@ -70,12 +66,6 @@ export function selectedSkills(workflow: Pick<Template, 'flow'>): Map<string, st
   return found;
 }
 
-// Whether a step of the workflow has a skills list of its own: an empty one and a disabled step's count.
-export function hasSkillList(workflow: Pick<Template, 'flow'>): boolean {
-  const listed = (group: Group): boolean => group.children.some((child) => (isGroup(child) ? listed(child) : child.skills !== undefined));
-  return listed(workflow.flow);
-}
-
 // The registry read once (the file's header): registry() its value (undefined without a file),
 // members() its skill IDs; both from the same read.
 export interface SkillRegistryView {
@@ -94,13 +84,6 @@ export function skillRegistryView(configRoot: string = configDir()): SkillRegist
     registry,
     members: async () => new Set((await registry())?.sources.flatMap((source) => Object.keys(source.skills)) ?? []),
   };
-}
-
-// A workflow claim's skills (workflow-snapshot.ts's SkillClaim): one registry view for the
-// membership check and the pins (asked for only when a step has a list), the bundles under stateRoot.
-export function skillClaim(stateRoot: string, configRoot: string = configDir()): SkillClaim {
-  const view = skillRegistryView(configRoot);
-  return { members: view.members, pins: (workflow) => resolveWorkflowSkillPins(workflow, view, stateRoot) };
 }
 
 // Where a pin's sealed bundle is (src/skill-source-store.ts's layout).
@@ -161,9 +144,8 @@ export function skillPinsProblem(workflow: Pick<Template, 'flow'>, pins: SkillPi
   return Object.values(pins).every((pin) => Object.keys(pin.skills).some((skill) => selected.has(skill))) ? undefined : 'A pin serves no selected skill.';
 }
 
-// The job's pins: its verified snapshot's skill_pins; undefined for a pinless job (a classic claim, a
-// workflow claim without a list at any step, one claimed before pins) and for a snapshot that does not
-// verify.
+// The job's pins: its verified snapshot's skill_pins; undefined for a pinless job and for a
+// snapshot that does not verify.
 export async function jobSkillPins(jobDir: string): Promise<SkillPins | undefined> {
   return (await readVerifiedSnapshot(jobDir).catch(() => undefined))?.payload.skill_pins;
 }

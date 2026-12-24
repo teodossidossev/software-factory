@@ -214,6 +214,13 @@ test('skills client: a refused PUT and a network error put the box back, show th
   assert.deepEqual([box(page, 'grilling for Codex gate').checked, box(page, 'grilling for Task check').checked, message(page)], [true, false, undefined]);
 });
 
+test('skills client: under the table, that a step\'s own list in the workflow file is used instead of its role\'s, with a link to the Workflow page', async () => {
+  const page = await openSkills();
+  const steps = root(page).querySelector('.sk-steps')!;
+  assert.equal(steps.textContent, 'A step with a skills list of its own in the workflow file uses that list, not its role\'s: each step\'s skills are on the Workflow page.');
+  assert.deepEqual(steps.querySelectorAll('a').map((link) => [link.textContent, (link as unknown as { href: string }).href]), [['Workflow', '#workflow']]);
+});
+
 test('skills client: the coordinator\'s column, last: a click PUTs its list of skills on; a name-only box is indeterminate and a click sets it on; a refusal puts the box back; a column not read has no boxes', async () => {
   const page = await openSkills();
   const grilling = box(page, 'grilling for Coordinator');

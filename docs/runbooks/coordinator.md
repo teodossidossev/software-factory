@@ -191,9 +191,11 @@ rule changes, change it here, through a pull request like any other change.
 - When a job stops (`needs_human`), read the reason first. A gate that keeps finding ever narrower
   items is churn: send the one item worth fixing as a message, then Accept; do not pay for more
   rounds. A turn that hits the turn limit while making progress is resumed with a message.
-- **To tell a working job something,** pause it, wait for `paused`, then
-  `sf resume <ws> <ticket> "<message>"`. A Task file that you change while the job is paused goes to
-  the Implementer as a diff and to the reviewers as the new file. After every command at a stop, read
+- **To tell a working job something,** send it: `sf say <ws> <ticket> "<message>"`. On the workflow
+  engine the message goes into the turn that runs, and nothing is stopped; during a review round wait
+  for its end. When the Task file changes too, pause the job, wait for `paused`, change the file, then
+  `sf resume <ws> <ticket> "<message>"`: the change goes to the Implementer as a diff and to the
+  reviewers as the new file. After every command at a stop, read
   `workflow_superseded` in the job's `job.json`: it says when a job moved to the classic engine.
 - **When the same kind of finding comes back, look at the Task first.** A rule that is too strict or
   that contradicts itself makes the rounds; change the rule and say so in the message.

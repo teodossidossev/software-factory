@@ -1100,19 +1100,20 @@ test('Usage limit in a conflict turn raced by Abort: the park waits on the Git l
 });
 
 test('Usage limit in the MR text turn of a workflow canary: its MR preparation is the workflow\'s and stops in needs_human, never parked', async () => {
-  const env = await newEnv('limit-mr-canary');
+  const env = await newEnv('limit-mr-canary', { SF_REVIEW: 'on' });
   const repo = await newRepo(env, 'limit-mr-canary-repo', false);
+  await saveRegistry({ workspaces: { app: { read_checkout: repo, work_checkout: repo, test_command: 'true' } } }, env.config);
   await putTask(env, repo, 'L-9', 'Canary');
   await script(env, [{ write: { 'README.md': 'hello canary\n' }, text: 'iteration 1' }, LIMIT_ERROR]);
+  await reviewScript(env, [{ output: CLEAN }]);
   const jobs = new JobStore(env.state);
   const served = await serve(env);
   try {
     const started = await runCli(env, ['start', 'app', 'L-9', '--workflow-canary']);
     assert.equal(started.code, 0, started.stderr);
-    await waitFor(served, 'L-9', 'awaiting_review', 1);
-    assert.equal((await jobs.read('app', 'L-9'))!.engine, 'workflow');
-    await call(served, 'mark_clean', { workspace: 'app', ticket: 'L-9' });
     const stopped = await waitFor(served, 'L-9', 'needs_human', 1);
+    const { engine, workflow_superseded: pinned } = (await jobs.read('app', 'L-9'))!;
+    assert.deepEqual([engine, pinned], ['workflow', undefined]);
     assert.match(stopped.error.message, /hit your 5-hour limit/);
     const events = await eventsOf(env, 'L-9');
     assert.deepEqual([events.filter((event) => event.state?.to === 'waiting_limit').length, events.filter((event) => event.type === 'interrupted').length], [0, 0]);

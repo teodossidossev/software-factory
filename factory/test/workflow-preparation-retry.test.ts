@@ -5,7 +5,7 @@
 // they are by then; a preparation that had begun goes on at the evidence
 // check or at the last review, with no test run and no text turn again; a Retry cut after a write before
 // its state change leaves the stop, and the next one goes on; a refused one changes no file; a pinned run
-// and a run at the commit keep the classic Retry. The dashboard's screenshots and the last review alone
+// keeps the classic Retry. The dashboard's screenshots and the last review alone
 // are test/last-review-flow.test.ts's, the guard's stops test/guard-flow.test.ts's.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
@@ -865,27 +865,19 @@ describe('Retry refused, or the classic one', PARALLEL, () => {
     });
   }
 
-  // The runs the new route leaves alone: the classic Retry writes the MR text again, on a run pinned to classic.
-  for (const pinned of [true, false]) {
-    test(`${pinned ? 'a run pinned to classic before' : 'a run whose position is at the commit'} keeps the classic Retry: the whole preparation again, pinned`, TIMEOUT, async () => {
-      const w = await started(`prep-retry-classic-${pinned ? 'pinned' : 'commit'}`, { lastReview: true, turns: [change(1), mrTurn(T), mrTurn(T)], reviews: [CLEAN, BROKE, BROKE, lastReview('Fine.')] });
-      try {
-        const stopped = await waits(w, 'last_review_failed');
-        await restarted(w, async () => {
-          if (pinned) {
-            await writeCheckpoint(w, { ...(await checkpointOf(w)), superseded: 'command' });
-            await w.jobs.write({ ...stopped, workflow_superseded: 'command' });
-          } else {
-            await putBack(w, 'commit');
-            await rm(join(w.jobs.iterationDir('app', T, 1), 'last-review.json')); // no failed last review at this stop
-            await w.jobs.write({ ...stopped, error: { code: 'mr_commit_failed', message: 'The commit failed.' } });
-          }
-        });
-        await after(w, 'retry');
-        assert.deepEqual([(await jobOf(w)).workflow_superseded, (await checkpointOf(w)).superseded, await mrTexts(w)], ['command', 'command', 2]);
-      } finally {
-        await stop(w.served);
-      }
-    });
-  }
+  // The run the new route leaves alone: the classic Retry writes the MR text again.
+  test('a run pinned to classic before keeps the classic Retry: the whole preparation again, pinned', TIMEOUT, async () => {
+    const w = await started('prep-retry-classic-pinned', { lastReview: true, turns: [change(1), mrTurn(T), mrTurn(T)], reviews: [CLEAN, BROKE, BROKE, lastReview('Fine.')] });
+    try {
+      const stopped = await waits(w, 'last_review_failed');
+      await restarted(w, async () => {
+        await writeCheckpoint(w, { ...(await checkpointOf(w)), superseded: 'command' });
+        await w.jobs.write({ ...stopped, workflow_superseded: 'command' });
+      });
+      await after(w, 'retry');
+      assert.deepEqual([(await jobOf(w)).workflow_superseded, (await checkpointOf(w)).superseded, await mrTexts(w)], ['command', 'command', 2]);
+    } finally {
+      await stop(w.served);
+    }
+  });
 });

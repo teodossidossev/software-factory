@@ -214,6 +214,45 @@ describe('a message at a stop without a Say edge', PARALLEL, () => {
     }
   });
 
+  test('a message to a working job is refused with the run and the turn as they were, also the second of two queued together at the stop; a Pause and a Resume with the message deliver it', TIMEOUT, async () => {
+    const w = await stoppedAt('entry-working', 'mr_text_missing', { turns: [FIRST, { text: 'no draft' }, { startFile: 'fix.started', hangTool: {} }, held('told'), PREPARED], reviews: [CLEAN, CLEAN] });
+    const NO_ROUTE = `The workflow engine has no route for a message here. Nothing was changed. Pause the job, then resume it with the message: sf resume app ${T} <message>.`;
+    try {
+      const at = await stopOf(w);
+      // One of the two starts the Fix; the other is judged while its turn works.
+      const messages = ['Write the draft.', 'And greet the reader.'];
+      const both = await Promise.all(messages.map((message) => runCli(w.env, ['say', 'app', T, message])));
+      await started(w, 'fix');
+      assert.deepEqual(both.map((said) => said.code).sort(), [0, 1], JSON.stringify(both));
+      const index = both.findIndex((said) => said.code === 1);
+      const [refused, message] = [both[index]!, messages[index]!];
+      assert.ok((refused.stdout + refused.stderr).includes(NO_ROUTE), refused.stdout + refused.stderr);
+      await assertEntry(w, at, 'fix');
+      await until('the first message to be proved delivered', async () => typeof Object.values((await checkpointOf(w)).continuations ?? {})[0]?.continued_at === 'string');
+      const working = [await jobOf(w), await checkpointOf(w)];
+      const later = await runCli(w.env, ['say', 'app', T, 'One more.']);
+      assert.equal(later.code, 1);
+      assert.ok((later.stdout + later.stderr).includes(NO_ROUTE), later.stdout + later.stderr);
+      assert.deepEqual([await jobOf(w), await checkpointOf(w)], working);
+      assert.deepEqual((await readdir(join(w.dir, 'queue'))).map((name) => name.split('-')[0]).sort(), ['.said', '.said', '.said'], 'the delivered one and the two refused ones are retired');
+      // The way the refusal names.
+      const paused = await runCli(w.env, ['pause', 'app', T]);
+      assert.equal(paused.code, 0, paused.stdout + paused.stderr);
+      await waitFor(w.served, T, 'paused');
+      const resumed = await runCli(w.env, ['resume', 'app', T, message]);
+      assert.equal(resumed.code, 0, resumed.stdout + resumed.stderr);
+      await started(w, 'told');
+      const prompt = String((await eventsOf(w.env, T)).filter((event) => typeof event.prompt === 'string').at(-1)!.prompt);
+      assert.ok(prompt.includes(message), prompt);
+      await release(w, 'told');
+      await waitFor(w.served, T, 'ready_for_human_review', 2);
+      await runnerGone(w);
+      assert.deepEqual([(await jobOf(w)).workflow_superseded, (await checkpointOf(w)).superseded], [undefined, undefined]);
+    } finally {
+      await stop(w.served);
+    }
+  });
+
   test('review_failed: sf say starts a Fix, then a fresh review; before it, a message whose held request is gone or changed, and one whose stop\'s bound result does not read back, are refused with nothing staged', TIMEOUT, async () => {
     const w = await stoppedAt('entry-review-failed', 'review_failed', { turns: [FIRST, held('fix'), PREPARED], reviews: [FAILED, CLEAN], gates: [CLEAN, CLEAN] });
     try {
@@ -232,10 +271,20 @@ describe('a message at a stop without a Say edge', PARALLEL, () => {
     }
   });
 
-  test('a stop with a Say edge takes the edge; at the sign-in hold of the Implement turn it began after the first iteration, Go on runs Implement again in a new attempt and another message starts a Fix', TIMEOUT, async () => {
+  test('a stop with a Say edge takes the edge, but refuses a message without its held request; at the sign-in hold of the Implement turn it began after the first iteration, Go on runs Implement again in a new attempt and another message starts a Fix', TIMEOUT, async () => {
     const w = await stoppedAt('entry-held-implement', 'gate_failed', { turns: [FIRST, LATE_SIGN_IN_TURN, LATE_SIGN_IN_TURN, held('fix'), PREPARED], reviews: [CLEAN, CLEAN], gates: [{ exitCode: 1 }, CLEAN] });
     try {
       const declared = await stopOf(w);
+      const lock = await runnerLock(w);
+      try {
+        for (const id of [undefined, '000000000000000-000000001-00000000']) {
+          await assert.rejects(side(w).recovery.command(declared.job, { kind: 'say', message: 'Go on.' }, 'say', id),
+            { code: 'invalid_state', message: 'The queued message is missing or changed, so it cannot be delivered. Send it again.' });
+        }
+      } finally {
+        await lock.release();
+      }
+      assert.deepEqual(await stopOf(w), declared, 'nothing staged');
       await say(w, 'Go on.');
       const hold = async (attempts: number): Promise<Stop> => {
         await until(`sign-in hold ${attempts}`, async () => (await jobOf(w)).error?.code === SIGN_IN && attemptsOf(await checkpointOf(w)).filter(([step]) => step === 'implement').length === attempts);

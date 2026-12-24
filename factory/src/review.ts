@@ -144,6 +144,8 @@ export interface ReviewInput {
   // The user's own messages to the job up to the reviewed iteration, oldest first; absent
   // or [] when there are none.
   userMessages?: UserMessage[];
+  // The job's <task_check_notes> block (src/execution/check-notes.ts); absent or '': no block, no rule line.
+  checkNotes?: string;
   // The review method's text (readReviewMethod); absent or '' without one: no method lines, no block.
   method?: string;
   // The review method's record for review.json and gate.json; absent counts as 'none'.
@@ -162,6 +164,9 @@ export interface ReviewInput {
 
 // The reviewers' line, right after the claims line, when the workspace has a test command.
 export const TEST_COMMAND_REVIEW_LINE = "- The factory runs the workspace's test command itself once the reviews are clean, and a failure comes back to the Implementer as a Tests Fix: a Report without a run of the whole suite is expected, and is not a finding.";
+
+// The reviewers' line, right after the line of the user's messages, when the job has the Task check's open notes.
+export const CHECK_NOTES_REVIEW_LINE = "- The notes in <task_check_notes> (below) are the findings the check of the Task file left open, as the Implementer got them with its first message: advice, not the user's decisions. A change that follows a note does not depart from the Task for that, unless it goes against a decision of the Task file or a message of the user. A path outside the Task's scope that a note asks for has a reason tied to the Task: name it in accepted_sensitive and cite the note in summary. A note the change does not follow is not an item by itself: judge that place by the Task file.";
 
 // The buffer's first maxBytes bytes as text, never splitting a UTF-8 character.
 export function cutBuffer(buffer: Buffer, maxBytes: number): string {
@@ -220,7 +225,7 @@ export function reviewPrompt(input: ReviewInput): string {
 // The rules of every reviewer (the Claude review and the gate, src/gate.ts), the review method when
 // there is one (the user's code-review skill, before the review rules, which win where they differ),
 // the Handbook's review rules and the material of the iteration: the job's coding rules when it has them, the
-// Task file, the user's messages to the job, the Report, the marked paths (sensitive,
+// Task file, the Task check's open notes when there are any, the user's messages to the job, the Report, the marked paths (sensitive,
 // outside the Task's scope, deleted), the Patch, inline up to MAX_REVIEW_PATCH_BYTES, and last the
 // list of the workspace's decision documents when it has any. With a test command (input.testCommand),
 // the line after the claims line leaves the whole suite to the factory's own run. A delta round (input.delta) opens with
@@ -232,6 +237,7 @@ export function reviewBody(input: ReviewInput): string[] {
   const { ticket, delta } = input;
   const rules = input.rules ?? '';
   const method = input.method ?? '';
+  const checkNotes = (input.checkNotes ?? '').trimEnd();
   const cut = input.patch.length > MAX_REVIEW_PATCH_BYTES;
   const notes: string[] = [];
   if (cut) {
@@ -248,6 +254,7 @@ export function reviewBody(input: ReviewInput): string[] {
     `- Review the change against the Task file (${TASK_DIR}/${ticket}.md, below), its \`## Review brief\` section when it has one, and the repository standards: AGENTS.md, CLAUDE.md and the docs you find.`,
     ...(rules !== '' ? ['- A review item that is a rule violation names the rule\'s file (and heading) in `problem`.'] : []),
     '- The user\'s messages to the job (<user_decisions>, below) are the user\'s decisions: where one and the Task file disagree, the message wins, and a later message wins over an earlier one. A change that does what a message asked is not an item, nor is a Task requirement the message replaced; a message the change does not follow is one, citing the message in problem.',
+    ...(checkNotes !== '' ? [CHECK_NOTES_REVIEW_LINE] : []),
     '- Follow the review rules below (the Handbook\'s).',
     '- Give every item a severity:',
     ...SEVERITIES.map((severity) => `  - \`${severity}\`: ${SEVERITY_DEFINITIONS[severity]}.`),
@@ -266,6 +273,7 @@ export function reviewBody(input: ReviewInput): string[] {
     input.task.trimEnd(),
     '</task_file>',
     '',
+    ...(checkNotes !== '' ? [checkNotes, ''] : []),
     '<user_decisions>',
     ...userDecisionLines(input.userMessages ?? []),
     '</user_decisions>',

@@ -39,6 +39,8 @@ const RULES_MARK = '\n\nRules from the Software Factory:';
 const NOTE_LEAD = 'The Task file ';
 const NOTE_REST = ' changed since you were last given it';
 const KEPT_FILES = '\n\nThis job restarts an earlier job of ';
+// The Task check's open notes in the first prompt (src/execution/check-notes.ts), shown in its text.
+const CHECK_NOTES = '\n\n<task_check_notes>\n';
 // The images line of factoryPrompt (src/prompts.ts) and the Resume's note of changed images
 // (src/execution/control.ts): each the last paragraph, one line, the images line last before the rules.
 const IMAGES_LEAD = "The Task's images are in ";
@@ -445,9 +447,10 @@ async function promptEntry(prompt: string, ctx: StreamContext, sent: unknown, by
     return yours;
   }
   const first = text.split('\n')[0]!;
-  const implement = /^\/implement \S+$/u.test(first);
-  // A fix command in either form of implementCommand (src/execution/prompts.ts): with /implement, or
-  // the Task file's path alone when the job's Implementer has no implement skill.
+  // The first prompt's command and a fix command, each in both forms of implementCommand
+  // (src/execution/prompts.ts): with /implement, or the Task file's path alone when the job's
+  // Implementer has no implement skill (a first prompt's only from the factory: a user may send a path).
+  const implement = /^\/implement \S+$/u.test(first) || (by === 'factory' && /^\.software-factory\/\S+\.md$/u.test(first));
   const fix = /^(?:\/implement \S+|\.software-factory\/\S+\.md) Fix (\d+)$/u.exec(first);
   const rest = text.slice(first.length);
   const base = { t: 'prompt' as const, text, first, task_changed: taskChanged, ...images };
@@ -455,7 +458,7 @@ async function promptEntry(prompt: string, ctx: StreamContext, sent: unknown, by
     // The first prompt of a job with rules or a findings checklist: the blocks are cut, the rest
     // decides as without them.
     const left = withoutFirstBlocks(rest);
-    if (left === '' || left.startsWith(KEPT_FILES)) {
+    if (left === '' || left.startsWith(KEPT_FILES) || left.startsWith(CHECK_NOTES)) {
       return { ...base, text: `${first}${left}`, who: 'factory', kind: 'implement' };
     }
   }

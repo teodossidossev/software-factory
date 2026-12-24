@@ -55,7 +55,9 @@ when the branch exists already (`branch_exists`), a worktree of the ticket is le
    running.
 2. **The first turn** (`working`): the Implementer runs `/implement .software-factory/APP-12.md` in
    the worktree, inside Claude Code's sandbox, with the factory's rules (no Git commands, no edits to
-   the Task file, the Report template) and the coding rules. A turn may use up to `SF_MAX_TURNS`
+   the Task file, the Report template) and the coding rules. When the Task check of exactly this
+   text left findings open, the first message holds them too, so you need not copy them into a
+   message. A turn may use up to `SF_MAX_TURNS`
    steps; a turn that hits the limit while still changing files goes on by itself
    (`SF_TURN_LIMIT_CONTINUES`).
 3. **Publish**: when the session is idle, the factory publishes the iteration: the Report (with the
@@ -76,6 +78,8 @@ when the branch exists already (`branch_exists`), a worktree of the ticket is le
    (`SF_GATE=off`, or no Codex found) the Claude review reviews alone. Each reviewer reads the
    Task file, the Review brief, the rules and the ledger and returns `fix` or `clean` with items,
    each `blocker`, `major` or `nit`; in a joint round the iteration is clean only when both are.
+   The Task check's open findings that the Implementer got with its first message are in each
+   reviewer's prompt too, as advice.
    Once a round was clean, a later round (after your message, a Tests or E2E Fix, a fix round) is a
    delta round: the reviewers judge the delta since that clean round, the rest of the change counts
    as accepted, and an item on a file the delta leaves alone is dropped unless the delta breaks that

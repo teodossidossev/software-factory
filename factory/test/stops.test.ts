@@ -121,6 +121,41 @@ test('jobActions per state: the shown list in order, the first non-dangerous one
   assert.deepEqual(shown(job('pushed', { mr: mr('closed') })), ['mr-create:Create merge request', 'mr-status:Refresh MR status', ...tail]);
 });
 
+test('a job at work on the workflow engine takes no message (SF-522): working and awaiting_review show Pause first and no Send, say and goon say what to do; every other state, a classic run and a run without the fact stay as they were', () => {
+  const workflow = { engine: 'workflow' } as const;
+  for (const [state, words] of [
+    ['working', 'pause the job first; Resume then sends the message.'],
+    ['awaiting_review', 'the reviewers are at work; send the message when the reviews end.'],
+  ] as const) {
+    assert.deepEqual(shown(job(state), workflow), ['*pause:Pause', '!abort:Abort…'], state);
+    assert.deepEqual([reason(job(state), 'say', workflow), reason(job(state), 'goon', workflow)], [words, words], state);
+    assert.deepEqual([reason(job(state), 'pause', workflow), reason(job(state), 'abort', workflow)], ['', ''], state);
+    // The Merge request screen's saves share the message's states, not its new reasons.
+    assert.deepEqual([reason(job(state), 'mr-save', workflow), reason(job(state), 'mr-reset', workflow)], ['', ''], state);
+    for (const facts of [{}, { engine: 'classic' as const }]) {
+      assert.deepEqual(shown(job(state), facts), ['*say:Send', 'pause:Pause', '!abort:Abort…'], `${state} ${JSON.stringify(facts)}`);
+      assert.deepEqual([reason(job(state), 'say', facts), reason(job(state), 'goon', facts)], ['', ''], `${state} ${JSON.stringify(facts)}`);
+    }
+  }
+  // Where the job waits for the user, a message has a route on either engine.
+  for (const subject of [stopped('escalated'), job('ready_for_human_review'), job('handed_over')]) {
+    assert.deepEqual([reason(subject, 'say', workflow), reason(subject, 'goon', workflow)], ['', ''], subject.state);
+  }
+  // starting keeps its actions and its reason; a paused turn's Resume takes the message.
+  assert.deepEqual(shown(job('starting'), workflow), ['*say:Send', 'pause:Pause', '!abort:Abort…']);
+  assert.equal(reason(job('starting'), 'say', workflow), 'messages need working, awaiting_review, needs_human, ready_for_human_review or handed_over; the job is starting.');
+  const paused = job('paused', { paused: { from: 'working', step: 'turn', at: T0 } });
+  assert.deepEqual([shown(paused, workflow)[0], reason(paused, 'resume', workflow), reason(paused, 'say', workflow)], ['*resume:Resume', '', 'the job is paused: Resume sends the message.']);
+  // The engine changes these two states, preparing_mr's Pause and an unavailable check's Accept only.
+  const at = (subject: Job, facts: Partial<JobFacts>) => jobActions(subject, { ...NO_FACTS, mrHost: GITHUB, ...facts }, NOW);
+  for (const state of ['starting', 'needs_human', 'paused', 'waiting_limit', 'ready_for_human_review', 'handed_over', 'pushed', 'aborted', 'failed'] as const) {
+    assert.deepEqual(at(job(state), workflow), at(job(state), {}), state);
+  }
+  for (const state of ['starting', 'working', 'awaiting_review', 'preparing_mr', 'needs_human', 'paused', 'waiting_limit', 'ready_for_human_review', 'handed_over', 'pushed', 'aborted', 'failed'] as const) {
+    assert.deepEqual(at(job(state), { engine: 'classic' }), at(job(state), {}), state);
+  }
+});
+
 test('hook_failed: an ungrouped error row of exactly Restart (primary) then Abort, on either engine; say, goon, retry and accept unavailable', () => {
   assert.equal(canonicalStop('hook_failed', 'A workflow hook failed.', NOW), 'hook_failed');
   assert.deepEqual([STOPS.hook_failed.kind, STOPS.hook_failed.group, STOPS.hook_failed.settle, STOPS.hook_failed.fix], ['error', null, null, false]);

@@ -1100,6 +1100,37 @@ test('stream client: the composer per state: its sentence, its message box and i
     // A paused job's Resume beside Job ▾ too.
     assert.equal(page.document.getElementById('resume-button')?.textContent, row.state === 'paused' ? 'Resume' : undefined, name);
   }
+  // A job at work on the workflow engine takes no message: no button in the row, Pause in
+  // Job ▾, the box off with what to do first; Ctrl+Enter sends nothing. Paused, its box is on again.
+  const onWorkflow = async (state: string, extra: Record<string, unknown> = {}): Promise<void> => {
+    const shown = asServed(job(state, extra), { engine: 'workflow' });
+    await update(page, shown, { ...detail(shown), job: shown });
+  };
+  const msgBox = page.$('msg') as FakeElement & { placeholder: string };
+  for (const [state, hint] of [
+    ['working', 'Pause the job, then write here: Resume sends it to the Implementer'],
+    ['awaiting_review', 'Write here when the reviews end'],
+  ] as const) {
+    await onWorkflow(state);
+    assert.deepEqual([labels(page), jobItems(page)], [[], ['Pause', 'Stop…']], `workflow ${state}`);
+    assert.deepEqual([msgBox.hidden, msgBox.disabled, msgBox.placeholder], [false, true, hint], `workflow ${state}`);
+    msgBox.value = 'Hi';
+    msgBox.focus();
+    page.key('Enter', { ctrlKey: true });
+    await page.flush();
+    assert.deepEqual([sent(page), msgBox.value], [[], 'Hi'], `workflow ${state}`);
+    msgBox.value = '';
+  }
+  await onWorkflow('paused', { paused: { from: 'working', step: 'turn', at: at(5) } });
+  assert.deepEqual([msgBox.disabled, msgBox.placeholder, page.$('resume-button').disabled], [false, 'Resume sends this to the Implementer, if you write one', false]);
+  // The classic run's hints, and starting's on both engines, stay.
+  const reads = 'Message the Implementer; it reads it at its next step (Ctrl+Enter sends)';
+  for (const [state, hint] of [['working', reads], ['awaiting_review', 'Message the job; the Implementer reads it when the reviews end']] as const) {
+    await update(page, job(state));
+    assert.deepEqual([msgBox.disabled, msgBox.placeholder], [false, hint], `classic ${state}`);
+  }
+  await onWorkflow('starting', { iteration: 0 });
+  assert.deepEqual([labels(page), msgBox.disabled, msgBox.placeholder], [['Send'], true, reads]);
   // MR preparation: the label of what runs now; a detail alone (no jobs event) moves the sentence on.
   await update(page, job('preparing_mr', { preparation_label: 'Running the tests' }));
   assert.equal(page.$('composer-sentence').children[0]!.textContent, 'Running the tests.');

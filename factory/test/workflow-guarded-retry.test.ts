@@ -545,11 +545,12 @@ test('an after hook held at a step that cannot run again (Clean, the Implementer
   }
 });
 
-test('a Say through the dispatcher at an after hook\'s hold of a step that cannot run again is refused by the workflow\'s side before its declared Say transition is evaluated: nothing staged, applied or pinned, the classic Say never reached; at the MR text\'s hold the Say keeps its route', async () => {
-  const refused = (error: unknown): boolean => error instanceof FactoryError && error.code === 'invalid_state' && error.message === HELD_HOOK_REFUSAL;
+test('a Say through the dispatcher at an after hook\'s hold of a step that cannot run again is refused by the workflow\'s side before its declared Say transition is evaluated: nothing staged, applied or pinned, the classic Say never reached; at the MR text\'s hold, whose Retry runs it again, no route takes it either', async () => {
+  const NO_ROUTE = 'The workflow engine has no route for a message here. Nothing was changed. Use Retry if the stop offers it, or start again with the files: sf restart app T-1 --keep-files.';
   for (const stop of HOOK_STOPS) {
     for (const step of ['clean', 'implement', 'mr_text'] as const) {
       const name = `${stop.code} ${step}`;
+      const refused = (error: unknown): boolean => error instanceof FactoryError && error.code === 'invalid_state' && error.message === (step === 'mr_text' ? NO_ROUTE : HELD_HOOK_REFUSAL);
       // A Say transition from the held step, declared: the workflow's side would evaluate it.
       const say = { id: `say_${step}`, from: { node: step, status: 'needs_human' }, to: 'implement', when: { fact: 'command_say', equals: true }, cap: null };
       const current = await hookHeld(stop, step, [say]);
@@ -560,16 +561,10 @@ test('a Say through the dispatcher at an after hook\'s hold of a step that canno
       const classic = { idle: true, apply: async () => (reached.push('classic'), 'classic'), resume: async () => undefined, stop: async () => undefined, recover: async () => undefined };
       const dispatch = new WorkflowDispatch(classic as never, side, () => 'workflow', async () => current.core.job('app', 'T-1'), async (_job, kind, work) => (reached.push(`pin ${kind}`), work()));
       const routed = asRunner(current.dir, () => dispatch.apply({ kind: 'say', message: 'Tell me more.' } as never));
-      if (step !== 'mr_text') {
-        await assert.rejects(routed, refused, name);
-        assert.deepEqual(reached, [], `${name}: no classic Say, no pin`);
-        assert.ok(bytes.equals(await readFile(join(current.dir, 'workflow.checkpoint.json'))), `${name}: the checkpoint unchanged`);
-        assert.deepEqual(await current.core.job('app', 'T-1'), job, `${name}: the job unchanged`);
-      } else {
-        // The control: a hold the Retry runs again keeps today's route, the classic Say (pinned at its first change).
-        await routed;
-        assert.deepEqual(reached, ['pin command', 'classic'], `${name}: today's route`);
-      }
+      await assert.rejects(routed, refused, name);
+      assert.deepEqual(reached, [], `${name}: no classic Say, no pin`);
+      assert.ok(bytes.equals(await readFile(join(current.dir, 'workflow.checkpoint.json'))), `${name}: the checkpoint unchanged`);
+      assert.deepEqual(await current.core.job('app', 'T-1'), job, `${name}: the job unchanged`);
     }
   }
 });

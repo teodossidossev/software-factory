@@ -2,7 +2,7 @@
 // Execution's apply, resume, recover, idle and stop come here. jobEngine is production's selector
 // and answers the engine frozen in the job's claim; ExecutionOptions.engine injects another (a test). A
 // run pinned to classic (job.workflow_superseded: a quick fix, a move, the classic recovery of an
-// interrupted delivery step or the classic handler of a command the workflow misses, mirrored from the
+// interrupted delivery step or, by an earlier version, a command the workflow misses, mirrored from the
 // checkpoint's superseded) is classic whatever the selector says; nothing unpins it.
 //
 // On the workflow engine (src/execution/workflow-dispatch-recovery.ts holds the checkpoint's
@@ -13,9 +13,8 @@
 // (classic.yaml's) stages a continuation and the classic handler runs as its adapter, the decision
 // applied just before the handler's first change (continueOnFirstChange: a handler that refuses
 // before any change drops it); any other declared decision is staged, applied and published; every
-// miss, once its classic guards pass, is the classic command, the run's pin to classic (command)
-// recorded just before its first change (pinOnFirstChange: a handler that refuses before any change
-// leaves the run on the workflow). Send refuses while the recovery data is invalid. The
+// miss, once its classic guards pass, is refused and nothing changes (noRoute). An answer to a
+// decision request has its own rule (#carryOut). Send refuses while the recovery data is invalid. The
 // limit_reset request is the workflow's own reset of a parked job (classic keeps its resume).
 //
 // The stop table (workflowStop) and the phase moves (phaseMove, stopAction) are what a workflow
@@ -50,8 +49,38 @@ export type PinOnFirstChange = <T>(job: Job, kind: Superseded, work: () => Promi
 // Runs work (the classic handler) as a staged continuation's adapter: its decision applied just
 // before work's first change, the continuation carried out once work ends (Core's).
 export type ContinueOnFirstChange = <T>(job: Job, key: string, work: () => Promise<T>) => Promise<T>;
-// What a user's command comes to on the workflow's side (WorkflowSide.command).
+// What a user's command comes to on the workflow's side (WorkflowSide.command); fallback: it has no route there.
 export type CommandRoute = { kind: 'decided'; result: unknown } | { kind: 'continue'; key: string } | { kind: 'fallback' };
+
+// How a refusal names a command, by its kind.
+const COMMAND_NAMES: Readonly<Record<CommandKind, string>> = {
+  say: 'a message', fix: 'a requested Fix', clean: 'the clean verdict', review: 'Retry review', accept: 'Accept', settle: 'Settle', simplify: 'Simplify', retry: 'Retry',
+};
+
+const BY_HAND = 'Make the change by hand in the job\'s files, or start a new ticket for it.';
+
+// What the user of a refused command can do instead, in the job's state.
+function adviceFor({ workspace, ticket, state }: Pick<Job, 'workspace' | 'ticket' | 'state'>, kind: CommandKind): string {
+  const message = kind === 'say';
+  switch (state) {
+    case 'needs_human':
+      return `${message ? 'Use Retry if the stop offers it' : 'Send a message that says what to do next'}, or start again with the files: sf restart ${workspace} ${ticket} --keep-files.`;
+    case 'working':
+      return `Pause the job, then resume it with the message: sf resume ${workspace} ${ticket} <message>.`;
+    case 'awaiting_review':
+      return 'Wait until the reviews end, then send a message.';
+    case 'ready_for_human_review':
+    case 'handed_over':
+      return message ? BY_HAND : 'Send a message that says what to change.';
+    default:
+      return BY_HAND;
+  }
+}
+
+// The refusal of a command that the run's frozen workflow has no route for.
+export const noRoute = (job: Pick<Job, 'workspace' | 'ticket' | 'state'>, kind: CommandKind): FactoryError =>
+  new FactoryError('invalid_state', `The workflow engine has no route for ${COMMAND_NAMES[kind]} here. Nothing was changed. ${adviceFor(job, kind)}`);
+
 export type EngineSelector = (job: Job) => Engine;
 
 // Production's selector: the engine frozen in the job's claim (job.engine, written at Start or
@@ -236,7 +265,7 @@ export interface WorkflowSide {
   // The first turn of a workflow job: the checkpoint initialized, its first attempt begun.
   firstTurn(job: Job): Promise<void>;
   // A user's command: decided by the workflow (its reply), a staged continuation the classic handler
-  // carries out as its adapter, or the classic command's. requestId: the request's queue ID.
+  // carries out as its adapter, or no route. requestId: the request's queue ID.
   command(job: Job, request: Exclude<RunnerRequest, { kind: 'turn' }>, kind: CommandKind, requestId?: string): Promise<CommandRoute>;
   // Whether a decision request's Retry goes only through the workflow's own edge (command), refused without one, never the pinned classic Retry:
   // an opted-in e2e step's e2e_unavailable request (src/execution/e2e-baseline.ts's workflowRetryRequest). Absent: none does.
@@ -462,8 +491,13 @@ export class WorkflowDispatch implements RunnerWork {
       // A stock command edge: the classic handler is the continuation's adapter, never pinned.
       return this.#continueOnFirstChange(job, routed.key, () => this.#classic.apply(request, id));
     }
-    // The classic handler of a command the workflow misses: the run pinned (command) at its first change.
-    return this.#pinOnFirstChange(job, 'command', () => this.#classic.apply(request));
+    // No route: refused by the job as it is now, since a turn or a landing may have ended while the command waited for the
+    // lock. One that pinned the run meanwhile leaves the command to the classic handler.
+    const now = (await this.#job()) ?? job;
+    if (runEngine(this.#select, now) !== 'workflow') {
+      return this.#classic.apply(request);
+    }
+    throw noRoute(now, kind);
   }
 
   // The Resume of a paused MR preparation, once the classic handler put the job back in preparing_mr

@@ -194,9 +194,15 @@ async function onWorkflow(w: World): Promise<WorkflowCheckpointV1> {
   return checkpoint;
 }
 
-// The settlement on today's path: the run pinned to the classic engine by the command.
-async function onClassic(w: World): Promise<void> {
-  assert.deepEqual([(await jobOf(w)).workflow_superseded, (await checkpointOf(w)).superseded], ['command', 'command']);
+// The settlement with nothing to go on from: refused, the finding open and the run untouched; the message its refusal names goes on.
+async function refusedThenTold(w: World, id: string, decision: 'accept' | 'fix' = 'accept'): Promise<void> {
+  const before = await recorded(w);
+  const refused = await settle(w, id, decision);
+  assert.equal(refused.code, 1, refused.stdout);
+  assert.ok((refused.stdout + refused.stderr).includes(`The workflow engine has no route for Settle here. Nothing was changed. Send a message that says what to do next, or start again with the files: sf restart app ${T} --keep-files.`), refused.stdout + refused.stderr);
+  assert.deepEqual([await recorded(w), (await statuses(w)).find((each) => each.startsWith(`${id}:`))], [before, `${id}:contested`]);
+  const told = await runCli(w.env, ['say', 'app', T, 'Keep it as it is.']);
+  assert.equal(told.code, 0, told.stdout + told.stderr);
 }
 
 async function within(w: World, work: () => Promise<void>): Promise<void> {
@@ -831,8 +837,8 @@ describe('a dispute settled on the workflow engine', { concurrency: 8 }, () => {
     });
   });
 
-  test('all accepted without a verdict of the gate the round needs, or on a worktree changed since the reviews, keeps today\'s path: pinned, the missing gate or the whole round run', TIMEOUT, async () => {
-    const gate = await disputed('no-gate', { reviews: [FOUND, REOPENED, CLEAN] });
+  test('all accepted without a verdict of the gate the round needs, or on a worktree changed since the reviews, is refused, the finding open: a message goes on, and the whole round runs', TIMEOUT, async () => {
+    const gate = await disputed('no-gate', { turns: [...DISPUTE, FIXED, PREPARED], reviews: [FOUND, REOPENED, CLEAN] });
     await within(gate, async () => {
       // The gate turned on since the stop: the round has no verdict of it.
       await restarted(gate, async () => {
@@ -840,17 +846,17 @@ describe('a dispute settled on the workflow engine', { concurrency: 8 }, () => {
         Object.assign(gate.env.extra!, { SF_GATE: 'codex', SF_GATE_LEVEL: 'full', SF_CODEX: fakeCodex });
       });
       await settled(gate, 'R1', 'accept');
-      await settled(gate, 'R2', 'accept');
+      await refusedThenTold(gate, 'R2');
       await reached(gate.jobs, isReady);
-      await onClassic(gate);
-      assert.deepEqual([await statuses(gate), (await codexLog(gate.env)).length], [['R1:accepted_risk', 'R2:accepted_risk'], 1]);
+      await onWorkflow(gate);
+      assert.equal((await codexLog(gate.env)).length, 1);
     });
     // A gate.json of the iteration no round of this run cites: never the gate's verdict of this tree, nor its accepted paths.
     const foreign = (w: World): Promise<void> => writeFile(join(w.jobs.iterationDir('app', T, 2), 'gate.json'), `${JSON.stringify({
       reviewer: 'codex', verdict: 'clean', summary: 'Read.', items: [], accepted_sensitive: ['package.json'], tokens: { input: 1, cached_input: 0, output: 1 }, started_at: '2026-12-14T10:00:00.000Z', ended_at: '2026-12-14T10:01:00.000Z',
       result_attempt: { id: '20261214T100000000Z-00000000', path: 'iterations/002/gate.result-20261214T100000000Z-00000000.json' },
     }, null, 2)}\n`);
-    const stray = await disputed('stray-gate', { reviews: [FOUND, REOPENED, CLEAN] });
+    const stray = await disputed('stray-gate', { turns: [...DISPUTE, FIXED, PREPARED], reviews: [FOUND, REOPENED, CLEAN] });
     await within(stray, async () => {
       await restarted(stray, async () => {
         await foreign(stray);
@@ -858,9 +864,9 @@ describe('a dispute settled on the workflow engine', { concurrency: 8 }, () => {
         Object.assign(stray.env.extra!, { SF_GATE: 'codex', SF_GATE_LEVEL: 'full', SF_CODEX: fakeCodex });
       });
       await settled(stray, 'R1', 'accept');
-      await settled(stray, 'R2', 'accept');
+      await refusedThenTold(stray, 'R2');
       await reached(stray.jobs, isReady);
-      await onClassic(stray);
+      await onWorkflow(stray);
       assert.equal((await codexLog(stray.env)).length, 1, 'the gate runs on this tree');
     });
     const off = await disputed('stray-off', {});
@@ -873,13 +879,13 @@ describe('a dispute settled on the workflow engine', { concurrency: 8 }, () => {
       const capture = JSON.parse(await readFile(join(off.jobs.iterationDir('app', T, 2), (await readdir(off.jobs.iterationDir('app', T, 2))).filter((name) => name.startsWith('review-round-')).toSorted().at(-1)!), 'utf8')) as { place: string };
       assert.deepEqual([capture.place, (await reviewLog(off.env)).length], ['off', 2], 'Clean on the review alone, the stray record left out');
     });
-    const tree = await disputed('other-tree', { reviews: [FOUND, REOPENED, CLEAN] });
+    const tree = await disputed('other-tree', { turns: [...DISPUTE, FIXED, PREPARED], reviews: [FOUND, REOPENED, CLEAN] });
     await within(tree, async () => {
       await writeFile(join((await jobOf(tree)).worktree!, 'mine.txt'), 'mine\n');
       await settled(tree, 'R1', 'accept');
-      await settled(tree, 'R2', 'accept');
+      await refusedThenTold(tree, 'R2');
       await reached(tree.jobs, isReady);
-      await onClassic(tree);
+      await onWorkflow(tree);
       assert.ok((await reviewLog(tree.env)).length > 2, 'reviewed again');
     });
   });
@@ -1004,7 +1010,7 @@ describe('a dispute settled on the workflow engine', { concurrency: 8 }, () => {
     });
   });
 
-  test('a frozen workflow without the stock review_fix route falls back to today\'s path; one with its own command_settle edge keeps it', TIMEOUT, async () => {
+  test('a frozen workflow without the stock review_fix route refuses a settlement; one with its own command_settle edge keeps it', TIMEOUT, async () => {
     const without = await disputed('no-route', { turns: [...DISPUTE, FIXED, PREPARED], reviews: [FOUND, REOPENED, CLEAN] });
     await within(without, async () => {
       const { payload } = await jsonOf<{ payload: WorkflowSnapshotV1 }>(without, SNAPSHOT_FILE);
@@ -1029,11 +1035,9 @@ describe('a dispute settled on the workflow engine', { concurrency: 8 }, () => {
       await refrozen(without, (frozen) => {
         edge(frozen).from.status = 'fail';
       });
-      await settled(without, 'R1', 'fix');
-      await settled(without, 'R2', 'fix');
+      await refusedThenTold(without, 'R1', 'fix');
       await reached(without.jobs, isReady);
-      await onClassic(without);
-      assert.deepEqual(await statuses(without), ['R1:fixed', 'R2:fixed']);
+      await onWorkflow(without);
     });
     const own = await disputed('own-edge', { turns: [...DISPUTE, FIXED, PREPARED], reviews: [FOUND, REOPENED, CLEAN] });
     await within(own, async () => {

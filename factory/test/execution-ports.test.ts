@@ -186,6 +186,44 @@ function routed(command: 'decided' | 'continue' | 'fallback' = 'fallback'): { cl
   return { classic, side, calls };
 }
 
+test('the dispatch refuses a command its workflow\'s side has no route for, whatever its kind, and says what works in the job\'s state; a classic claim and a pinned run run its classic command', async () => {
+  const requests: Array<[Parameters<WorkflowDispatch['apply']>[0], string]> = [
+    [{ kind: 'say', message: 'x' }, 'a message'], [{ kind: 'fix', content: 'x' }, 'a requested Fix'], [{ kind: 'clean', sensitive: [] }, 'the clean verdict'], [{ kind: 'review' }, 'Retry review'],
+    [{ kind: 'accept' }, 'Accept'], [{ kind: 'settle', id: 'R1', decision: 'accept', note: '' }, 'Settle'], [{ kind: 'simplify' }, 'Simplify'], [{ kind: 'retry' }, 'Retry'],
+  ];
+  const files = 'start again with the files: sf restart app R-1 --keep-files.';
+  const resume = 'Pause the job, then resume it with the message: sf resume app R-1 <message>.';
+  const wait ='Wait until the reviews end, then send a message.';
+  const change = 'Send a message that says what to change.';
+  const byHand = 'Make the change by hand in the job\'s files, or start a new ticket for it.';
+  // By state: the advice for a message, then for every other command.
+  const advice: Array<[Job['state'], string, string]> = [
+    ['needs_human', `Use Retry if the stop offers it, or ${files}`, `Send a message that says what to do next, or ${files}`],
+    ['working', resume, resume], ['awaiting_review', wait, wait], ['ready_for_human_review', byHand, change], ['handed_over', byHand, change], ['preparing_mr', byHand, byHand],
+  ];
+  for (const [state, message, other] of advice) {
+    for (const [request, name] of requests) {
+      const { classic, side, calls } = routed();
+      const dispatch = (select: typeof workflowAll, extra: Partial<Job> = {}): WorkflowDispatch =>
+        new WorkflowDispatch(classic, side, select, async () => job('R-1', { state, ...extra }), async () => assert.fail('the run is not pinned'));
+      await assert.rejects(dispatch(workflowAll).apply(request), { code: 'invalid_state', message: `The workflow engine has no route for ${name} here. Nothing was changed. ${request.kind === 'say' ? message : other}` });
+      assert.deepEqual(calls.splice(0).filter((call) => !call.startsWith('workflow:')), []);
+      for (const before of [dispatch(jobEngine), dispatch(workflowAll, { workflow_superseded: 'move' })]) {
+        assert.deepEqual([await before.apply(request), calls.splice(0)], [{ classic: request.kind }, [`classic:${request.kind}`]]);
+      }
+    }
+  }
+  // The turn or the landing that ended while the command waited for the lock: the advice is for the state it left; a run it pinned takes the command.
+  const { classic, side, calls } = routed();
+  const meanwhile = (left: Partial<Job>): WorkflowDispatch => {
+    let current = job('R-1');
+    return new WorkflowDispatch(classic, { ...side, command: async () => ((current = job('R-1', left)), { kind: 'fallback' }) }, workflowAll, async () => current, async () => assert.fail('the run is not pinned'));
+  };
+  await assert.rejects(meanwhile({ state: 'awaiting_review' }).apply({ kind: 'say', message: 'x' }), { code: 'invalid_state', message: `The workflow engine has no route for a message here. Nothing was changed. ${wait}` });
+  assert.deepEqual(await meanwhile({ state: 'needs_human', workflow_superseded: 'delivery' }).apply({ kind: 'retry' }), { classic: 'retry' });
+  assert.deepEqual(calls, ['workflow:checkSend', 'classic:retry']);
+});
+
 test('the dispatch routes by the run\'s engine: classic jobs and pinned runs to the classic part, workflow jobs through the workflow\'s side first', async () => {
   const classicJob = job('R-1');
   const { classic, side, calls } = routed();
@@ -204,13 +242,14 @@ test('the dispatch routes by the run\'s engine: classic jobs and pinned runs to 
   const flow = new WorkflowDispatch(classic, side, workflowAll, async () => job('R-1'));
   await flow.apply({ kind: 'turn', prompt: 'p', images: [] });
   await flow.apply({ kind: 'resume', message: '' });
-  await flow.apply({ kind: 'say', message: 'x' });
+  // A command its workflow side has no route for is refused, never handed to the classic engine.
+  await assert.rejects(flow.apply({ kind: 'say', message: 'x' }), { code: 'invalid_state', message: 'The workflow engine has no route for a message here. Nothing was changed. Pause the job, then resume it with the message: sf resume app R-1 <message>.' });
   await flow.apply({ kind: 'quick_fix', message: 'x' });
   await flow.apply({ kind: 'move' });
   assert.equal(await flow.apply({ kind: 'limit_reset', parkedAt: '2026-11-08T10:00:00.000Z', resume: false }), 'waiting');
   await flow.recover();
   assert.deepEqual(calls.splice(0), [
-    'workflow:firstTurn', 'classic:turn', 'workflow:checkResume', 'classic:resume', 'workflow:checkSend', 'workflow:command:say', 'classic:say', 'classic:quick_fix', 'classic:move',
+    'workflow:firstTurn', 'classic:turn', 'workflow:checkResume', 'classic:resume', 'workflow:checkSend', 'workflow:command:say', 'classic:quick_fix', 'classic:move',
     'workflow:limitReset', 'workflow:recover',
   ]);
   // A declared command's decision is the reply: the classic command never runs. A stock edge's

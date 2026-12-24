@@ -62,9 +62,8 @@ export interface CommandSite {
 // and published (a stop with its row's error, a move between phases with its transition, the
 // decision's ID on job.json). A miss (undeclared, no current result, no edge that matches) is, for a
 // message at a stop or to a finished job, the entry (enter), and for Retry review the round once more
-// (again); every other miss is the classic command's (fallback: the dispatch pins the run at the
-// handler's first change). requestId: the runner request's ID (a Say's
-// owned request). Only under the job's lock.
+// (again); every other miss has no route (fallback: its caller refuses it). requestId: the runner
+// request's ID (a Say's owned request). Only under the job's lock.
 export async function routeCommand(site: CommandSite, scope: { workspace: string; ticket: string }, request: Command, kind: CommandKind, requestId?: string): Promise<CommandRoute> {
   const { ports } = site;
   const { jobs } = ports.store;
@@ -74,10 +73,10 @@ export async function routeCommand(site: CommandSite, scope: { workspace: string
   const workflow = snapshot.payload.workflow;
   const declared = checkpoint !== undefined && checkpoint.superseded === undefined && (workflow.transitions ?? []).some((transition) => isCommandEdge(transition, kind));
   // The owner rechecks the classic command's guards (the stop rows' preconditions with them) on the job as it is now, before a declared command is evaluated and before a missed one
-  // enters or pins the run: a refused command changes nothing. The Retry at the quality floor's stop is routed by floorRetry below, or refused: never the classic Retry, which pins the run.
+  // enters or has no route: a refused command changes nothing. The Retry at the quality floor's stop is routed by floorRetry below, or refused.
   site.guard(current, request);
   // A message at an after hook's hold of a step that cannot run again is refused before any Say transition is
-  // evaluated, staged or applied, and before a missed Say enters or pins the run (workflow-guarded-retry.ts's refuseHeldHook).
+  // evaluated, staged or applied, and before a missed Say enters or has no route (workflow-guarded-retry.ts's refuseHeldHook).
   if (kind === 'say') {
     await (await import('./workflow-guarded-retry.js')).refuseHeldHook(ports, current);
   }
@@ -87,14 +86,13 @@ export async function routeCommand(site: CommandSite, scope: { workspace: string
   const floor = floorRetryAsked(current, kind, declared && checkpoint !== undefined);
   // An opted-in e2e step's Retry at e2e_unavailable runs on a declared Retry route only (optedRetryAt refuses it undeclared, never a fallback).
   const optedRetry = await optedRetryAt(ports, current, kind, checkpoint, declared);
-  // A classic handler past the frozen budget would launch more work: refused, the cost stop Stop-only (refuseOverBudget).
+  // No route; past the frozen budget, that refusal comes first, the cost stop Stop-only (refuseOverBudget).
   const fallback = async (): Promise<{ kind: 'fallback' }> => (await refuseOverBudget(jobs, current, snapshot, checkpoint), { kind: 'fallback' } as const);
-  // A settlement stays on the frozen workflow (settleNative: its reply, or undefined for the classic handler below).
+  // A settlement stays on the frozen workflow (settleNative: its reply, or undefined where it has no route).
   const settled = !declared && checkpoint !== undefined && request.kind === 'settle' ? await settleNative(ports, site.continuations(), current, { snapshot, store, checkpoint }, request) : undefined;
   if (settled !== undefined) return settled;
   if (checkpoint === undefined || checkpoint.superseded !== undefined || (!declared && kind !== 'say' && kind !== 'review')) {
-    // The classic handler of a command the workflow does not declare: the dispatch runs it with the run's pin (command) recorded at its first change (Core.pinOnFirstChange).
-    return fallback();
+    return fallback(); // the workflow does not declare the command
   }
   const missed = async (): Promise<CommandRoute> => (request.kind === 'say' ? await enter(site, current, request.message, { ...recovery, checkpoint }, requestId)
     : request.kind === 'review' ? await again(site, current, { ...recovery, checkpoint }) : undefined) ?? fallback();
@@ -140,8 +138,7 @@ export async function routeCommand(site: CommandSite, scope: { workspace: string
     }
     const input = kind === 'say' ? await ownedRequest(dir, requestId) : undefined;
     if (kind === 'say' && input === undefined) {
-      // A message that is not a held queued request (none to deliver once): the classic Say, pinned.
-      return fallback();
+      throw requestLost(); // not a held queued request: nothing could prove its one delivery
     }
     await stage(store, id, current, { action: continuationAction(kind, stock), stop, decision: evaluated.decision, input, accept });
     return { kind: 'continue', key: id };
@@ -178,8 +175,7 @@ async function stage(store: WorkflowCheckpointStore, key: string, job: Job, of: 
 }
 
 // A workflow job's Accept at a check that could not run is refused (invalid_state, test-step.ts's
-// checkAcceptable) before anything is written: the pin of a command the workflow misses would otherwise
-// hand it to the classic Accept, which takes an unavailable run.
+// checkAcceptable) before anything is written, with what the check needs instead of noRoute's advice.
 async function checkUnavailableAccept(ports: WorkflowPorts, job: Job, kind: CommandKind): Promise<void> {
   const code = canonicalStop(job.error?.code, job.error?.message, new Date());
   if (kind !== 'accept' || job.state !== 'needs_human' || !UNAVAILABLE_CHECKS.includes(code)) {
@@ -225,7 +221,7 @@ async function finishedSource(store: WorkflowCheckpointStore, workflow: Effectiv
 }
 
 // The entry of a message at a stop that no Say edge takes, or to a finished job (FINISHED), staged;
-// undefined where the message keeps the classic route: in any other state, on a run the selector gives to
+// undefined where the message has no route: in any other state, on a run the selector gives to
 // the classic engine, at a position that names no attempt, at a guarded stop (its own Retry is the
 // workflow's), on a finished job's run that may not be entered (finishedSource), and with no Implementer
 // step to enter. Go on at an agent's hold never comes here: it runs the held step again
@@ -273,8 +269,8 @@ async function enter(site: CommandSite, job: Job, message: string, { snapshot, s
 
 // Retry review that no declared review edge takes (its guard proved the review_failed stop): the
 // iteration's round once more in a new attempt (againDecision), staged; the classic handler is its
-// adapter and removes both stored verdicts. Undefined where the command keeps the classic route: on a run
-// the selector gives to the classic engine, and where againDecision has none. Refused before anything is
+// adapter and removes both stored verdicts. Undefined on a run the selector gives to the classic engine,
+// and where againDecision has none. Refused before anything is
 // staged: past the frozen budget, and with a bound result of the source that does not read back.
 async function again(site: CommandSite, job: Job, { snapshot, store, checkpoint }: Recovery & { checkpoint: WorkflowCheckpointV1 }): Promise<CommandRoute | undefined> {
   const { ports } = site;

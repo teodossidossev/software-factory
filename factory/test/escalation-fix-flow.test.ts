@@ -155,7 +155,8 @@ for (const engine of ENGINES) {
       await jobs.write({ ...done, last_applied_fix: { ...done.last_applied_fix!, n: done.iteration } });
       const text = await taskIn(repo);
       const again = await refused(served, 'request_fix', { workspace: 'app', ticket: TICKET, content: '1. README.md: again.' });
-      assert.deepEqual([again.code, again.message], ['invalid_state', 'The Fix of iteration 3 was applied already; another needs the next iteration.']);
+      assert.deepEqual([again.code, again.message], ['invalid_state', engine === 'workflow'
+        ? 'The workflow engine has no route for a requested Fix here. Nothing was changed. Send a message that says what to change.' : 'The Fix of iteration 3 was applied already; another needs the next iteration.']);
       assert.deepEqual([await taskIn(repo), (await jobOf(jobs)).state], [text, 'ready_for_human_review']);
     } finally {
       await stop(served);

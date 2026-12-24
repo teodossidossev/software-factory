@@ -399,34 +399,27 @@ test('budget fuse: a recovery\'s resent turn (its runner died mid-turn) is stamp
   }
 });
 
-test('budget fuse: a Say queued during the first turn pins the stock run to classic (no workflow edge takes a Say while working): its turn is left unstamped at its dequeue, the first turn\'s stamp as it was, nothing settled or warned by the hook; it fails to turn_failed', async () => {
-  const env = await fusedEnv('budget-queued-say', 'B-10', await linkFault('B-10', 1));
-  await script(env, [
-    { ...IMPLEMENTED, startFile: 'first.start', waitFile: 'first.go', costTotal: 2.5 },
-    { subtype: 'error_during_execution', errors: ['The Say broke.'], startFile: 'say.start', waitFile: 'say.go', costTotal: 3 },
-  ]);
+test('budget fuse: a Say queued during the first turn is refused (no route takes one while the job works): no pin, one turn, its stamp as it was, nothing settled or warned; the run goes on with that turn\'s spend alone', async () => {
+  const env = await fusedEnv('budget-queued-say', 'B-10');
+  await script(env, [{ ...IMPLEMENTED, startFile: 'first.start', waitFile: 'first.go', costTotal: 1 }, prepared('B-10', 1.25)]);
+  await reviewScript(env, [{ output: CLEAN, costTotal: 0 }]);
   const served = await serve(env);
   try {
     await call(served, 'start', { workspace: 'app', ticket: 'B-10' });
     await until('the first turn to start', async () => !(await absent(join(env.home, 'first.start'))));
-    assert.equal((await runCli(env, ['say', 'app', 'B-10', 'One', 'more'])).code, 0);
-    await writeFile(join(env.home, 'first.go'), '');
-    await until('the Say\'s turn to start', async () => !(await absent(join(env.home, 'say.start'))));
+    const said = await runCli(env, ['say', 'app', 'B-10', 'One', 'more']);
+    assert.equal(said.code, 1);
+    assert.match(said.stdout + said.stderr, /The workflow engine has no route for a message here\. Nothing was changed\. Pause the job/);
     const turns = await promptTurns(env, 'B-10');
-    assert.equal(turns.length, 2);
-    // At the Say's start: the run pinned, the attempt still holding the first turn's stamp.
-    const atSay = JSON.parse(await readFile(join(env.state, 'jobs', 'app', 'B-10', 'workflow.checkpoint.json'), 'utf8')) as Checkpoint & { superseded?: string };
-    assert.equal(atSay.superseded, 'command');
     const attempts = await attemptsOf(env, 'B-10');
-    assert.equal(attempts.length, 1);
+    const at = JSON.parse(await readFile(join(env.state, 'jobs', 'app', 'B-10', 'workflow.checkpoint.json'), 'utf8')) as Checkpoint & { superseded?: string };
+    assert.deepEqual([turns.length, attempts.length, at.superseded], [1, 1, undefined]);
     assert.deepEqual([attempts[0]!.admitted_turn, attempts[0]!.admitted_at, attempts[0]!.settled_sessions], [turns[0], attemptStart(turns[0]!), undefined]);
-    assert.deepEqual([atSay.usage.claude_usd, atSay.budget_warning], [{ total: 0, complete: true }, undefined]);
-    assert.equal((await warningEvents(env, 'B-10')).length, 0);
-    await writeFile(join(env.home, 'say.go'), '');
-    const stopped = await waitFor(served, 'B-10', 'needs_human');
-    assert.equal((stopped.error as { code: string }).code, 'turn_failed');
-    assert.deepEqual((await attemptsOf(env, 'B-10'))[0]!.admitted_turn, turns[0]);
-    assert.equal(await absent(resultOf(env, 'B-10', turns[1]!)), true, 'the Say\'s result is not there');
+    assert.deepEqual([at.usage.claude_usd, at.budget_warning, (await warningEvents(env, 'B-10')).length], [{ total: 0, complete: true }, undefined, 0]);
+    await writeFile(join(env.home, 'first.go'), '');
+    await waitFor(served, 'B-10', 'ready_for_human_review', 1);
+    const { usage } = await checkpointOf(env, 'B-10');
+    assert.deepEqual([usd(usage.claude_usd.total), usage.claude_usd.complete, (await promptTurns(env, 'B-10')).length], [1.25, true, 2]);
   } finally {
     await stop(served);
   }

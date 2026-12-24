@@ -2013,7 +2013,8 @@ ended. A restart of `sf serve` therefore leaves a working job working.
   120 s: `runner_timeout`; a runner that ends without answering, or that is started three times
   and never takes the request: `runner_failed`). `start` does not
   wait: it answers once the job is `working` and its first turn queued. A request queued while a
-  turn runs is taken by the runner and, for `sf say`, waits in the session as the next turn.
+  turn runs is taken by the runner and, for `sf say` on the classic engine, waits in the session as
+  the next turn; the workflow engine refuses that message and names what to do (`sf say`, below).
 - `sf abort` and `sf reset` stop the runner with SIGTERM (SIGKILL after 15 s): its turn, review,
   gate and run of the workspace's test command (SF-128) end without their outcome being applied, and what the runner started that is still left
   (its process group) ends too; then `sf serve` changes the state. `approve` and the merge request
@@ -2821,10 +2822,13 @@ ended. A restart of `sf serve` therefore leaves a working job working.
     iteration's, or of a failed run) is refused. The choices are
     `iterations/NNN/last-review-choices.json` (`{sent: [{id, at}], dismissed: [{id, at}]}`,
     written atomically) beside `last-review.json`, which stays as the session wrote it.
-- `sf say` queues a message as the next turn (in `working`, `awaiting_review`, `needs_human` or
-  `ready_for_human_review`, where it reopens the worktree like the fix path); outside `working`
+- `sf say` queues a message as the next turn (in `needs_human` or `ready_for_human_review`, where
+  it reopens the worktree like the fix path, and on the classic engine also in `working` and
+  `awaiting_review`); outside `working`
   the job goes back to `working` and publishes a new iteration at the end. At a limit stop, and
   from `ready_for_human_review` or `handed_over`, it also starts the limits' counts again (above).
+  The workflow engine refuses a message in `working` and `awaiting_review` (`invalid_state`) and
+  names what to do: pause the job and resume it with the message, or wait until the reviews end.
 - **Quick fix** (SF-313, `sf quickfix <workspace> <ticket> <message...>`, `src/quick-fix.ts`,
   `src/execution/quick-fix-step.ts`). A small fix to a change waiting for the user is one
   Implementer turn, then MR preparation as after a clean round, without a review round.

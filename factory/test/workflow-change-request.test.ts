@@ -1306,8 +1306,8 @@ syncBuiltinESMExports();
     }
   });
 
-  test('another message at that stop is refused while it cannot be finished, the job as it was; once it can be, both are sent, the first one first', TIMEOUT, async () => {
-    const { w, at, lock } = await locked('change-locked-again', [turn('fix'), turn('both'), PREPARED]);
+  test('another message at that stop is refused, the job as it was; once the change can be finished, the first message is sent, and one more is refused while its turn works', TIMEOUT, async () => {
+    const { w, at, lock } = await locked('change-locked-again', [held('fix'), PREPARED]);
     try {
       const stopped = await assertInterrupted(w, at);
       const refused = await say(w, 'Name the reader.');
@@ -1316,15 +1316,15 @@ syncBuiltinESMExports();
       await runnerGone(w);
       assert.equal(await assertInterrupted(w, at), stopped);
       await rm(lock);
-      await told(w, 'Name the reader too.');
-      const prompts = async (): Promise<string[]> => (await eventsOf(w.env, T)).filter((event) => event.say !== undefined).map((event) => String(event.prompt));
-      await until('both messages to be sent', async () => (await prompts()).length === 2);
-      const [first, second] = await prompts();
-      assert.match(first!, /Keep my notes\./);
-      assert.match(second!, /Name the reader too\./);
+      const second = await say(w, 'Name the reader too.');
+      assert.equal(second.code, 1, second.stdout + second.stderr);
+      assert.ok(second.stderr.includes(`The workflow engine has no route for a message here. Nothing was changed. Pause the job, then resume it with the message: sf resume app ${T} <message>.`), second.stderr);
+      await started(w, 'fix');
+      await release(w, 'fix');
       await waitFor(w.served, T, 'handed_over');
       await runnerGone(w);
-      assert.equal((await prompts()).length, 2);
+      assert.deepEqual((await eventsOf(w.env, T)).filter((event) => event.say !== undefined).map((event) => /Keep my notes\./.test(String(event.prompt))), [true]);
+      assert.equal((await jobOf(w)).workflow_superseded, undefined);
       assert.equal(git(w.repo, 'show', `${(await jobOf(w)).prepared_commit}:notes.txt`), 'mine\n');
     } finally {
       await stop(w.served);

@@ -464,15 +464,17 @@ async function pickupProof(ports: WorkflowPorts, job: Job, read: Recorded): Prom
 
 // The run's active Commit attempt that entered a conflict and stamped its turn, proved by the checkpoint alone (whatever the
 // record holds): the cursor at it, the Commit handler, a record bound at the entry, the stamp of the next iteration's turn
-// and the bound detection of the job's iteration. Else undefined.
+// and the bound detection of the iteration before it, the job at that one or, a quick fix judged on the resolution
+// (quick-fix-step.ts), at the turn's own. Else undefined.
 async function stampedCommit(ports: WorkflowPorts, job: Job): Promise<string | undefined> {
   const recovery = await validateRecovery(ports, job).catch(() => undefined);
   const checkpoint = recovery?.checkpoint;
   const id = checkpoint?.position.attempt ?? undefined;
   const attempt = id === undefined ? undefined : checkpoint!.attempts[id];
-  if (id === undefined || attempt?.disposition !== 'active' || attempt.conflict_record === undefined || attempt.turn_stamp?.iteration !== job.iteration + 1
+  const stamped = attempt?.turn_stamp?.iteration;
+  if (id === undefined || attempt?.disposition !== 'active' || attempt.conflict_record === undefined || stamped === undefined || (stamped !== job.iteration + 1 && stamped !== job.iteration)
     || stepHandler(recovery!.snapshot.payload.workflow, attempt.stepId) !== 'commit') return undefined;
-  return (await detected(ports.store.jobs.dir(job.workspace, job.ticket), id, attempt.resultRef, job.iteration)) ? id : undefined;
+  return (await detected(ports.store.jobs.dir(job.workspace, job.ticket), id, attempt.resultRef, stamped - 1)) ? id : undefined;
 }
 
 // The recovery stop of a conflict whose record is left or lost (the file's header), the record and the worktree kept: the
@@ -524,7 +526,7 @@ export async function conflictFailure(ports: WorkflowPorts, job: Job): Promise<b
     if (await conflictPickup(ports, job)) return true;
     if (job.mr_conflict_turn === true) {
       const current = await ports.store.jobs.read(job.workspace, job.ticket);
-      if (current?.created_at === job.created_at && (current.state !== 'preparing_mr' || current.iteration !== job.iteration)) return true;
+      if (current?.created_at === job.created_at && current.state !== 'preparing_mr') return true;
       await conflictStop(ports, job, { kind: 'missing' });
       return true;
     }

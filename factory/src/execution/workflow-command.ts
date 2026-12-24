@@ -94,7 +94,7 @@ export async function routeCommand(site: CommandSite, scope: { workspace: string
   if (checkpoint === undefined || checkpoint.superseded !== undefined || (!declared && kind !== 'say' && kind !== 'review')) {
     return fallback(); // the workflow does not declare the command
   }
-  const missed = async (): Promise<CommandRoute> => (request.kind === 'say' ? await enter(site, current, request.message, { ...recovery, checkpoint }, requestId)
+  const missed = async (): Promise<CommandRoute> => (request.kind === 'say' || request.kind === 'quick_fix' ? await enter(site, current, request.message, { ...recovery, checkpoint }, requestId)
     : request.kind === 'review' ? await again(site, current, { ...recovery, checkpoint }) : undefined) ?? fallback();
   const stop = originalStop(current, checkpoint);
   const open = await openContinuation(ports, current, checkpoint, kind, stop, requestId);

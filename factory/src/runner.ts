@@ -135,6 +135,8 @@ async function queued(jobDir: string): Promise<string[]> {
     throw error;
   }
 }
+// Whether a request is a message of the user's to the Implementer: a Say or a quick fix, held alike.
+const carriesMessage = (request: RunnerRequest | undefined): request is Extract<RunnerRequest, { kind: 'say' | 'quick_fix' }> => request?.kind === 'say' || request?.kind === 'quick_fix';
 
 // Whether a request waits in the job's queue.
 export async function hasRequests(jobDir: string): Promise<boolean> {
@@ -144,8 +146,8 @@ export async function hasRequests(jobDir: string): Promise<boolean> {
 // The paths the advisory marker's protocol reads (src/runner-advisory.ts).
 export const advisoryPaths = (jobDir: string): { marker: string; queue: string; replies: string } => ({ marker: join(jobDir, ADVISORY_FILE), queue: queueDir(jobDir), replies: repliesDir(jobDir) });
 
-// A Say taken off the queue is held, its file kept as enqueue wrote it (mode 0600) under a name the
-// queue skips (.say-<id>.json), so it is taken once and a workflow continuation can bind its bytes
+// A Say (here and below: a quick fix too) taken off the queue is held, its file kept as enqueue wrote
+// it (mode 0600) under a name the queue skips (.say-<id>.json), so it is taken once and a workflow continuation can bind its bytes
 // (heldSay). It is retired (retireSay) once refused, or once its message reached the Implementer
 // (sayDelivered), its bytes kept under a name nothing takes (.said-<id>.json): the durable proof of
 // the message a continuation bound. A held Say an earlier runner left undelivered is put back on the
@@ -211,7 +213,7 @@ export function answered(message: unknown): boolean {
   return (sdk?.type === 'assistant' && sdk.error === undefined) || (sdk?.type === 'result' && sdk.subtype === 'success' && sdk.is_error === false);
 }
 
-// Takes the oldest request off the queue (a Say held, any other removed); an unreadable one is
+// Takes the oldest request off the queue (carriesMessage: held; any other: removed); an unreadable one is
 // answered with an error and skipped.
 export async function takeRequest(jobDir: string): Promise<{ id: string; request: RunnerRequest } | undefined> {
   for (const id of await queued(jobDir)) {
@@ -233,7 +235,7 @@ export async function takeRequest(jobDir: string): Promise<{ id: string; request
       await writeReply(jobDir, id, { ok: false, error: { code: 'bad_request', message: 'The request file is not valid JSON.' } });
       continue;
     }
-    if (request?.kind === 'say') {
+    if (carriesMessage(request)) {
       await rename(path, heldPath(jobDir, id));
     } else {
       await rm(path, { force: true });
@@ -243,9 +245,9 @@ export async function takeRequest(jobDir: string): Promise<{ id: string; request
   return undefined;
 }
 
-// A held Say's ID and the SHA-256 of its bytes, with its message (retired: a retired Say's);
-// undefined when it is not held (retired).
-export async function heldSay(jobDir: string, id: string, retired = false): Promise<{ request_id: string; sha256: string; message: string } | undefined> {
+// A held Say's (a quick fix's too: kind) ID, the SHA-256 of its bytes and its message (retired: a
+// retired one's); undefined when it is not held (retired).
+export async function heldSay(jobDir: string, id: string, retired = false): Promise<{ request_id: string; sha256: string; message: string; kind: 'say' | 'quick_fix' } | undefined> {
   const bytes = await readFile(retired ? retiredPath(jobDir, id) : heldPath(jobDir, id)).catch(() => undefined);
   const request = bytes === undefined ? undefined : (() => {
     try {
@@ -254,7 +256,7 @@ export async function heldSay(jobDir: string, id: string, retired = false): Prom
       return undefined;
     }
   })();
-  return request?.kind !== 'say' ? undefined : { request_id: id, sha256: createHash('sha256').update(bytes!).digest('hex'), message: request.message };
+  return !carriesMessage(request) ? undefined : { request_id: id, sha256: createHash('sha256').update(bytes!).digest('hex'), message: request.message, kind: request.kind };
 }
 
 // The held Says of this process, shared by runJob and the workflow's continuations
@@ -600,11 +602,11 @@ export async function runJob(jobDir: string, work: RunnerWork, options: RunOptio
           // A refused Say delivered nothing: retired, unless an open continuation still owes it or a
           // journal binds it (or that check fails: held); an accepted one stays held until its message
           // reached the Implementer (sayDelivered).
-          const say = next.request.kind === 'say';
+          const say = carriesMessage(next.request);
           const free = say && !reply.ok && !owedSays.has(next.id) && (await bindingOf(next.id)) === undefined;
           if (say && (free || (await delivered(next.id)) === true)) {
             await retireSay(jobDir, next.id);
-          } else if (next.request.kind === 'say' && reply.ok) {
+          } else if (say && reply.ok) {
             handed.add(next.id);
           }
           continue;

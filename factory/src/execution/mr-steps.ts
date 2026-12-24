@@ -314,9 +314,34 @@ export class MrPart {
     const more = paths === null ? 0 : Math.max(0, paths.length - MAX_UNREVIEWED_PATHS);
     await this.#store.jobs.appendEvent(job.workspace, job.ticket, { ts: now(), iteration: job.iteration, type: 'unreviewed_change', paths: named, more });
     const { job: published, changes } = await this.#peers.turns.publish(job, live, outcome, await buildPatch(live.cwd, job.base_commit!), [unreviewedNote(job.iteration, paths)]);
-    // from: preparing_mr (mrIdle)
-    const moved = await this.#store.transition(published, 'awaiting_review', 'mr_turn_end', undefined, [notificationLine(changes)]);
-    await ((await enterReview(this.#workflowPorts(), moved)) ? this.#peers.reviews.startReview(moved) : undefined);
+    try {
+      // from: preparing_mr (mrIdle)
+      const moved = await this.#store.transition(published, 'awaiting_review', 'mr_turn_end', undefined, [notificationLine(changes)]);
+      await ((await enterReview(this.#workflowPorts(), moved)) ? this.#peers.reviews.startReview(moved) : undefined);
+    } catch (error) {
+      console.error(error);
+      // A stop that fails too is reported only: mrIdle's own would write the job from before the publication.
+      await this.#reviewNotReached(published, error as Error).catch((stopError: unknown) => console.error(stopError));
+    }
+  }
+
+  // MR preparation's own failure stop (mr_failed) of an unreviewed change once it is published, never made on the job from
+  // before: its iteration stays, and with it a quick fix's judgement (quick-fix-step.ts). From the job as job.json holds
+  // it, or as published when its state change was not written; one stopped or moved on since keeps its state. No Retry, as
+  // after a conflict turn (mr_conflict_turn): no reviewer saw the change, so Go on has it reviewed.
+  async #reviewNotReached(published: Job, error: Error): Promise<void> {
+    const read = await this.#store.jobs.read(published.workspace, published.ticket);
+    if (read?.created_at !== published.created_at || (read.state !== 'preparing_mr' && read.state !== 'awaiting_review')) return;
+    const current = read.iteration === published.iteration ? read : published;
+    const failure = { code: 'mr_failed', message: `MR preparation failed inside the factory: ${error.message}`.slice(0, 1000) };
+    const stopped: Job = { ...current, mr_conflict_turn: true };
+    if (current.state === 'preparing_mr') {
+      // from: preparing_mr
+      await this.#store.transition(stopped, 'needs_human', 'mr_turn_end', failure);
+    } else {
+      // from: awaiting_review (the guard above)
+      await this.#store.transition(stopped, 'needs_human', 'verdict', failure);
+    }
   }
 
   // The branch ready for the user's review (execution/workflow-dispatch-adapters.ts's readyStep).

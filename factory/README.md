@@ -2852,8 +2852,10 @@ ended. A restart of `sf serve` therefore leaves a working job working.
     baseline's tree, and the paths of the last iteration's `meta.json` files with a mark (sensitive,
     or outside the scope), which passed MR preparation's `sensitive_unacknowledged` check then;
     all read from the job before Ask for changes, and written with the turn's state change (action
-    `quick_fix`, to `working`) before the turn. It is removed at the fallback, at the ready step
-    (either outcome) and by any `sf say`.
+    `quick_fix`, to `working`) before the turn. On a workflow run it is written with the first change
+    of the job that takes the baseline away (`prepared_commit` cleared, or Ask for changes begun), so
+    a replay finds it. It is removed at the fallback, at the ready step (either outcome) and by any
+    `sf say`.
   - *The turn* gets the message, then a note (`quickFixNote`, `src/prompts.ts`): only this change;
     the bound and the paths that send it to the full loop; the lint, type check and unit tests of
     the touched files, not the whole suite. The Stream and the user's messages show your words
@@ -2862,15 +2864,19 @@ ended. A restart of `sf serve` therefore leaves a working job working.
   - *The decision* runs first in the review round's start for a job with `quick_fix` (the quick
     fix's turn, a Tests Fix in the lane, an unreviewed change at the MR text turn and the runner's
     pick-up all pass it), before `SF_REVIEW` (with `SF_REVIEW=off` a quick one goes on to MR
-    preparation, a full one waits in `awaiting_review`), not while the runner stops. The change is
+    preparation, a full one waits in `awaiting_review`), not while the runner stops. A workflow run
+    plans its round before that start, so there each iteration is judged once, as it is published,
+    and a turn's judged iteration is in `job.json` before the round is planned, for a stop or a cut:
+    a small one's round is planned without a reviewer and passes at its gate. The change is
     `git diff --numstat --no-renames` from the baseline to the new iteration's `commit_tree`. It is
     quick with at most `SF_QUICK_FIX_MAX_LINES` added plus deleted lines (default 30) and at most
     `SF_QUICK_FIX_MAX_FILES` files (default 2), and none of: a binary or submodule entry; a path
     the gate level's path rules name (`pathRiskReasons`: sensitive, `may_touch`, security words,
     `SF_GATE_FULL_PATHS`, agents' files), applied to the change's paths only; a path the new
-    iteration marks outside the Task's scope; a change or a Task file that cannot be read. Reasons:
-    `size: 31 lines`, `size: 3 files`, `binary: <path>`, `submodule: <path>`, the gate level's
-    (`sensitive: package.json`), `scope: <path>`, `unknown: <message>`.
+    iteration marks outside the Task's scope; a change, a Task file or a frozen workflow that cannot
+    be read. Reasons: `size: 31 lines`, `size: 3 files`, `binary: <path>`, `submodule: <path>`, the gate level's
+    (`sensitive: package.json`), `scope: <path>`, `unknown: <message>`, and `review: the workflow has
+    review steps of its own` on a workflow run whose frozen workflow changes the stock review routes.
   - *Quick:* the event, then MR preparation with `quick_fix.accepted` (also accepted by the
     `sensitive_unacknowledged` check while the quick fix runs): the guard's scan, the test step,
     the MR text turn, the commit-tree check, the rebase and the ready step. No Claude review, gate,

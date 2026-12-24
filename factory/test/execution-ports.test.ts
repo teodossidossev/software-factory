@@ -244,12 +244,12 @@ test('the dispatch routes by the run\'s engine: classic jobs and pinned runs to 
   await flow.apply({ kind: 'resume', message: '' });
   // A command its workflow side has no route for is refused, never handed to the classic engine.
   await assert.rejects(flow.apply({ kind: 'say', message: 'x' }), { code: 'invalid_state', message: 'The workflow engine has no route for a message here. Nothing was changed. Pause the job, then resume it with the message: sf resume app R-1 <message>.' });
-  await flow.apply({ kind: 'quick_fix', message: 'x' });
+  await assert.rejects(flow.apply({ kind: 'quick_fix', message: 'x' }), { code: 'invalid_state', message: 'The workflow engine has no route for a quick fix here. Nothing was changed. Pause the job, then resume it with the message: sf resume app R-1 <message>.' });
   await flow.apply({ kind: 'move' });
   assert.equal(await flow.apply({ kind: 'limit_reset', parkedAt: '2026-11-08T10:00:00.000Z', resume: false }), 'waiting');
   await flow.recover();
   assert.deepEqual(calls.splice(0), [
-    'workflow:firstTurn', 'classic:turn', 'workflow:checkResume', 'classic:resume', 'workflow:checkSend', 'workflow:command:say', 'classic:quick_fix', 'classic:move',
+    'workflow:firstTurn', 'classic:turn', 'workflow:checkResume', 'classic:resume', 'workflow:checkSend', 'workflow:command:say', 'workflow:checkSend', 'workflow:command:say', 'classic:move',
     'workflow:limitReset', 'workflow:recover',
   ]);
   // A declared command's decision is the reply: the classic command never runs. A stock edge's
@@ -1480,37 +1480,6 @@ test('a replay that fails stops the running job with its own reason (here the ru
   assert.equal((await jobs.read('app', 'F-1'))!.error?.message, 'The runner lock is required.');
 });
 
-test('a quick fix its runner guards refuse (the branch in the user\'s checkout) leaves the run unpinned: no superseded, no mirror', async () => {
-  const { root, jobs, ports } = await workflowPorts(workflowAll);
-  const repo = join(root, 'repo');
-  const git = (...args: string[]): string => execFileSync('git', ['-C', repo, ...args], { encoding: 'utf8' }).trim();
-  execFileSync('git', ['init', '-q', '-b', 'main', repo]);
-  await writeFile(join(repo, 'a.txt'), 'a\n');
-  git('add', 'a.txt');
-  git('-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-m', 'one');
-  git('checkout', '-q', '-b', 'Q-3-x');
-  const tip = git('rev-parse', 'HEAD');
-  const ready = job('Q-3', { state: 'ready_for_human_review', iteration: 1, branch: 'Q-3-x', prepared_commit: tip, base_commit: tip });
-  await jobs.write(ready);
-  await publish(jobs, 'Q-3', '# Report: Q-3, iteration 1');
-  await frozen(jobs, 'Q-3');
-  const held = await tryLock(lockPath(jobs.dir('app', 'Q-3')));
-  assert.ok('held' in held);
-  try {
-    const store = await checkpointStore(ports, ready);
-    const usage = { claude_usd: { total: 0, complete: true }, codex_tokens: { total: 0, complete: true } };
-    await store.initialize({ stepId: 'job', attempt: null, iterations: 0, edgeUses: {} }, { facts: {}, results: {}, usage, now: 0, edgeCapSettings: {} });
-    const execution = new Execution({ stateDir: root, worktreeRoot: join(root, 'worktrees'), review: true, gate: { on: true } } as Config, async () => ({ name: 'app', workCheckout: repo }) as Workspace, () => undefined, '', {
-      runner: { workspace: 'app', ticket: 'Q-3' }, engine: workflowAll,
-    });
-    await assert.rejects(execution.apply({ kind: 'quick_fix', message: 'rename it' }), { code: 'branch_in_checkout' });
-    assert.equal((await jobs.read('app', 'Q-3'))!.workflow_superseded, undefined);
-    assert.equal((await store.load())!.superseded, undefined);
-  } finally {
-    await held.held.release();
-  }
-});
-
 test('StatusPart is built from its ports alone: status lists the store\'s jobs and reads one through the job store port', async () => {
   const { jobs, store, sessions, settings } = await ports();
   await jobs.write(job('A-1'));
@@ -1617,6 +1586,7 @@ const CONFLICT_STARTED = '2026-11-08T11:00:00.000Z';
 // (detection, unless null) that attempt's delivery result recorded; the runner's lock held by this process.
 async function atCommit(ticket: string, options: { routes?: readonly string[]; detection?: { status: 'needs_human' | 'fail'; reason: 'rebase conflict' | 'unreviewed change' } | null; limits?: Partial<WorkflowSnapshotV1['workflow']['limits']>; repo?: Parameters<typeof conflictedWorktree>[0]; infrastructureBinding?: boolean } = {}) {
   const { jobs, ports, changes } = await workflowPorts(workflowAll);
+  Object.assign(ports.settings.config, { review: true, gate: { on: true } }); // the facts of the round it goes back to
   const repo = await conflictedWorktree(options.repo);
   const preparing = job(ticket, { state: 'preparing_mr', iteration: 1, worktree: repo.cwd, base_commit: repo.base, target_commit: repo.target });
   await jobs.write(preparing);
@@ -2130,6 +2100,11 @@ test('MR preparation\'s failure after a workflow conflict\'s entry: a record lef
     assert.equal(await conflictFailure(left.ports, left.preparing), false);
     assert.equal(await conflictFailure(left.ports, { ...left.preparing, mr_conflict_turn: true }), true);
     assert.match((await left.jobs.read('app', 'CC-32'))!.error!.message, /is missing/);
+    // Nor has a job moved on that is still there at its new iteration (a quick fix judged on the resolution): the same stop, at that iteration.
+    await left.jobs.write({ ...left.preparing, iteration: 2 });
+    assert.equal(await conflictFailure(left.ports, { ...left.preparing, mr_conflict_turn: true }), true);
+    const judged = (await left.jobs.read('app', 'CC-32'))!;
+    assert.deepEqual([judged.state, judged.error?.code, judged.iteration], ['needs_human', 'workflow_recovery_invalid', 2]);
   } finally {
     await left.release();
   }
@@ -2350,12 +2325,14 @@ test('pickup across the conflict\'s life: a stamped turn without its record sett
   } finally {
     await unrecorded.release();
   }
-  for (const [ticket, change] of [['CC-34', { commit_attempt: turnId('2026-11-08T10:59:00.000Z') }], ['CC-35', { created_at: '2026-11-07T10:00:00.000Z' }]] as const) {
+  // The last one's job is at the turn's own iteration already (a quick fix judged on the resolution, quick-fix-step.ts).
+  for (const [ticket, change, iteration] of [['CC-34', { commit_attempt: turnId('2026-11-08T10:59:00.000Z') }, 1], ['CC-35', { created_at: '2026-11-07T10:00:00.000Z' }, 1], ['CC-35d', { created_at: '2026-11-07T10:00:00.000Z' }, 2]] as const) {
     const stale = await atCommit(ticket);
     try {
       const turn = await enteredAndStamped(stale);
       await conflictTurnRecord(stale.dir, turn, 'rebase', 2, 0.4);
       await rewriteRecord(stale, change);
+      await stale.jobs.write({ ...stale.preparing, iteration });
       const stopped = await stop(stale);
       assert.deepEqual([stopped.error?.code, stopped.error?.message.includes('does not verify'), stopped.error?.message.includes(stale.repo.head)], ['workflow_recovery_invalid', true, false], ticket);
       // The interrupted turn the checkpoint proves (its Commit, detection and stamp) is still charged, once.

@@ -235,14 +235,14 @@ export async function ownedRequest(jobDir: string, requestId: string | undefined
 // classic command: the runner's), outside the operation lock, which the handler takes itself.
 export type ReplayContinuation = (job: Job, key: string, request: Exclude<RunnerRequest, { kind: 'turn' }>) => Promise<unknown>;
 
-// The native command a continuation re-issues (Retry review by its key, a Say with its own held message);
-// none for an answer's own, which resumeDecisions carries on.
-function replayRequest(key: string, record: ContinuationRecord, held: { message: string } | undefined): Exclude<RunnerRequest, { kind: 'turn' }> | undefined {
+// The native command a continuation re-issues (Retry review by its key, a Say, or the quick fix it is,
+// with its own held message); none for an answer's own, which resumeDecisions carries on.
+function replayRequest(key: string, record: ContinuationRecord, held: { message: string; kind: 'say' | 'quick_fix' } | undefined): Exclude<RunnerRequest, { kind: 'turn' }> | undefined {
   if (reviewsAgain(key)) {
     return { kind: 'review' };
   }
   if (record.action === 'say') {
-    return held === undefined ? undefined : { kind: 'say', message: held.message };
+    return held === undefined ? undefined : { kind: held.kind, message: held.message };
   }
   return record.action === 'accept' || record.action === 'skip' ? { kind: 'accept' } : record.action === 'simplify' || record.action === 'retry' ? { kind: record.action } : undefined;
 }

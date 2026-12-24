@@ -49,7 +49,7 @@ import { stopAction, workflowStop } from './workflow-dispatch.js';
 import { prepareRound, recordRefusedRound, type RoundDeps } from './review-round.js';
 import { type HookSeams, settleRanReviewers } from './workflow-dispatch-hooks.js';
 import { publishHookStop } from './workflow-hook-holds.js';
-import type { GateBudget, GatePlace, SessionEnd } from '../round.js';
+import type { GateBudget, GatePlace, RoundInput, SessionEnd } from '../round.js';
 import type { DecisionNote } from '../decision-records.js';
 import type { Usage, WorkflowCheckpointV1 } from '../workflow-checkpoint-schema.js';
 import { positionOf } from '../workflow-checkpoint.js';
@@ -384,12 +384,12 @@ export async function refuseAtHeldStop(ports: WorkflowPorts, job: Job, id: strin
 // queue's reset check the frozen budget against it and the rerun passes a fresh admission. Data the
 // recovery has to judge settles nothing here (its validation stops the job). True when an after hook of
 // a settled reviewer failed for good: its hook stop is published (publishHookStop) and the round must
-// not park.
-export async function settleParkedRound(ports: WorkflowPorts, job: Job, ends: { claude?: SessionEnd; gate?: SessionEnd }, seams: HookSeams = {}): Promise<boolean> {
+// not park. round: what the round read, for the Fix a finished reviewer's verdict asks for.
+export async function settleParkedRound(ports: WorkflowPorts, job: Job, ends: { claude?: SessionEnd; gate?: SessionEnd }, seams: HookSeams = {}, round?: RoundInput): Promise<boolean> {
   if (job.engine !== 'workflow') {
     return false;
   }
-  const settled = await settleRanReviewers(ports, job, { claude_review: ends.claude, codex_gate: ends.gate }, seams, true).catch((error: unknown) => {
+  const settled = await settleRanReviewers(ports, job, { claude_review: ends.claude, codex_gate: ends.gate }, seams, { round }).catch((error: unknown) => {
     if (!(error instanceof FactoryError)) {
       throw error;
     }

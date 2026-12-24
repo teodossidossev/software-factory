@@ -250,7 +250,7 @@ export class ReviewsPart {
     await writeDropped(this.#store.jobs, job, round, outcome);
     const iterationResults = [round.stored && 'review.json', round.storedGate && 'gate.json'].filter((name): name is string => typeof name === 'string');
     if (outcome.kind === 'park') {
-      if (await settleParkedRound(this.#holdPorts, job, ends)) return; // admitted reviewers settled first; a failed after hook stops instead
+      if (await settleParkedRound(this.#holdPorts, job, ends, {}, round.input)) return; // admitted reviewers settled first; a failed after hook stops instead
       await this.#peers.control.park(job, outcome.step, outcome.limit, { evidence: async (resolved) => ({ results: await recordReviewRound(this.#roundDeps, job, round, outcome, resolved), iterationResults }) });
       return;
     }

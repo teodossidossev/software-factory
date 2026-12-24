@@ -837,7 +837,7 @@ describe('a dispute settled on the workflow engine', { concurrency: 8 }, () => {
     });
   });
 
-  test('all accepted without a verdict of the gate the round needs, or on a worktree changed since the reviews, is refused, the finding open: a message goes on, and the whole round runs', TIMEOUT, async () => {
+  test('all accepted without a verdict of the gate the round needs, or on a worktree changed since the reviews, is refused, the finding open: a message goes on, and the whole round runs', { timeout: 300_000 }, async () => {
     const gate = await disputed('no-gate', { turns: [...DISPUTE, FIXED, PREPARED], reviews: [FOUND, REOPENED, CLEAN] });
     await within(gate, async () => {
       // The gate turned on since the stop: the round has no verdict of it.

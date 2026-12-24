@@ -1,14 +1,14 @@
 // Unit tests of the review round (src/round.ts): where the gate stands and who still runs, the
 // order in which the reviewers' ends apply, the merge of two verdicts into one Fix section (one
 // item and one ledger entry per shared finding, each item tagged with who raised it), the
-// ledger's rules over both verdicts, and Claude's fix winning over a gate that failed or would
-// stop the job.
+// ledger's rules over both verdicts, Claude's fix winning over a gate that failed or would stop the
+// job, and the gate's fix winning over a Claude review that failed.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { GateRecord, ReviewRecord } from '../src/jobs.js';
 import type { LedgerEntry } from '../src/ledger.js';
 import { type ReviewItem, scopeItem, sensitiveItem } from '../src/review.js';
-import { budgetMessage, gateBudget, gatePlace, gateRoundsMessage, overBudgetMessage, type RoundInput, roundOutcome, roundRuns } from '../src/round.js';
+import { budgetMessage, gateBudget, gatePlace, gateRoundsMessage, overBudgetMessage, type RoundInput, roundOutcome, roundRuns, standingFix } from '../src/round.js';
 
 const item = (path: string, problem: string, severity: ReviewItem['severity'] = 'major', extra: Partial<ReviewItem> = {}): ReviewItem => ({ path, problem, expected: 'Better.', severity, ...extra });
 
@@ -284,6 +284,88 @@ test('a gate that failed: Claude\'s fix is its Fix section as Claude alone makes
   assert.deepEqual(stopped, { kind: 'stop', code: 'gate_failed', message: 'Codex broke.', dropped: { claude: [] } });
   const over = roundOutcome({ ...joint([item('a.ts', 'Broken.')], []), gateTokens: 2000 });
   assert.ok(over.kind === 'fix' && !over.gateFix);
+});
+
+const REVIEW_BROKE: ReviewRecord = { reviewer: 'claude', error: 'It broke.' };
+// A round whose Claude review was refused (its own code), the gate's verdict beside it.
+const besideRefused = (codex: ReviewItem[], extra: Partial<RoundInput> = {}): RoundInput => joint([], codex, { claude: { record: REVIEW_BROKE, extra: [], code: 'user_settings_weaken_sandbox' }, ...extra });
+
+test('a Claude review that failed, was refused or left no record: the gate\'s fix is its Fix section as the gate alone makes it, a gate fix that settles no earlier entry', () => {
+  const ledger = [entry('R1', 'open', { asked: 1 })];
+  const outcomes = [{ record: REVIEW_BROKE, extra: [] }, { record: REVIEW_BROKE, extra: [], code: 'user_settings_weaken_sandbox' }, { record: undefined, extra: [] }]
+    .map((claude) => roundOutcome(joint([], [item('b.ts', 'Unsafe.')], { ledger, claude })));
+  for (const outcome of outcomes) {
+    assert.ok(outcome.kind === 'fix' && outcome.gateFix, JSON.stringify(outcome));
+    assert.equal(outcome.content, 'Review by Codex: Codex says so.\n\n1. [R2, major] `b.ts`: Unsafe. Expected: Better.\n2. [R1, major] `a.ts`: Problem of R1. Expected: Better.');
+    assert.deepEqual(outcome.ledger.map((one) => [one.id, one.reviewer, one.status, one.asked]), [['R1', 'claude', 'open', 2], ['R2', 'codex', 'open', 2]]);
+  }
+  // A marked path the gate does not accept is a fix as decide reads it, though the gate says clean.
+  const marked = roundOutcome(besideRefused([], { gate: { record: gate([]), extra: [sensitiveItem('package.json')] } }));
+  assert.ok(marked.kind === 'fix' && marked.gateFix && marked.content.includes('`package.json`'), JSON.stringify(marked));
+});
+
+test('a gate fix whose one item is an accepted risk settles no earlier entry beside a failed Claude review: the open one is asked again', () => {
+  const ledger = [entry('R1', 'open', { asked: 1 }), entry('R2', 'accepted_risk', { path: 'c.ts' })];
+  const outcome = roundOutcome(besideRefused([item('c.ts', 'Again.', 'major', { reopens: 'R2' })], { ledger }));
+  assert.ok(outcome.kind === 'fix', JSON.stringify(outcome));
+  assert.deepEqual([outcome.ledger.map((one) => [one.id, one.status]), outcome.dropped.gate?.length], [[['R1', 'open'], ['R2', 'accepted_risk']], 1]);
+});
+
+test('a failed Claude review stops the round with its own code and message, no ledger written: a gate without a fix, failed, at its usage limit, over its budget, with a ledger stop or at SF_GATE_MAX_ROUNDS', () => {
+  const unsafe = [item('b.ts', 'Unsafe.')];
+  const failed: GateRecord = { reviewer: 'codex', error: 'Codex broke.', tokens: { input: 0, cached_input: 0, output: 0 }, started_at: 'x', ended_at: 'x' };
+  const cases: Array<[string, RoundInput]> = [
+    ['clean', besideRefused([])],
+    ['clean, an earlier entry open', besideRefused([], { ledger: [entry('R1', 'open')] })],
+    ['nits only', besideRefused([item('n.ts', 'Wording.', 'nit')])],
+    ['failed', besideRefused([], { gate: { record: failed, extra: [] } })],
+    ['no record', besideRefused([], { gate: { record: undefined, extra: [] } })],
+    ['usage limit', besideRefused([], { gate: { record: undefined, extra: [], limit: { provider: 'codex', resets_at: null } } })],
+    ['no gate in the round', besideRefused([], { gate: undefined, place: 'off' })],
+    ['over the budget', besideRefused(unsafe, { gateTokens: 1001 })],
+    ['review_disputed', besideRefused([item('a.ts', 'Still.', 'major', { reopens: 'R1' })], { ledger: [entry('R1', 'contested', { evidence: 'a.ts:3' })] })],
+    ['review_churn', besideRefused([item('b.ts', 'New.', 'major', { caused_by: 'R1' })], { ledger: [entry('R1', 'fixed')] })],
+    ['SF_GATE_MAX_ROUNDS', besideRefused(unsafe, { gateFixes: 2, gateStalled: 1, least: 1 })],
+  ];
+  for (const [name, input] of cases) {
+    assert.deepEqual(roundOutcome(input), { kind: 'stop', code: 'user_settings_weaken_sandbox', message: 'It broke.', dropped: {} }, name);
+  }
+  // Under each limit the same fix goes on: the last tokens of the budget, a round with progress, the round before the limit, the gate's first fix.
+  for (const under of [{ gateTokens: 1000 }, { gateFixes: 2, gateStalled: 1, least: 2 }, { gateFixes: 2, gateStalled: 0, least: 1 }, { gateFixes: 0, least: 1, maxRounds: 1 }]) {
+    assert.equal(roundOutcome(besideRefused(unsafe, under)).kind, 'fix', JSON.stringify(under));
+  }
+  const limit = { provider: 'claude' as const, resets_at: null };
+  assert.deepEqual(roundOutcome(besideRefused(unsafe, { claude: { record: undefined, extra: [], limit } })), { kind: 'park', step: 'review', limit, dropped: {} });
+});
+
+test('the Fix a verdict stands for while the round waits for the other reviewer: its own items and the factory\'s, without accepted risks; it is the round\'s Fix when the other one then fails, and none when the round can end clean', () => {
+  const pack = sensitiveItem('package.json');
+  const unsafe = item('b.ts', 'Unsafe.');
+  const again = item('c.ts', 'Again.', 'major', { reopens: 'R2' });
+  const risk = entry('R2', 'accepted_risk', { path: 'c.ts' });
+  const packRisk = entry('R3', 'accepted_risk', { path: pack.path, problem: pack.problem });
+  const cases: Array<[string, ReviewItem[], ReviewItem[], LedgerEntry[], ReturnType<typeof standingFix>]> = [
+    ['clean', [], [], [], undefined],
+    ['nits only', [item('n.ts', 'Wording.', 'nit')], [], [], undefined],
+    ['clean, an earlier finding open', [], [], [entry('R1', 'open')], undefined],
+    ['an item', [unsafe], [], [], { items: [unsafe], extra: [] }],
+    ['an unaccepted marked path', [], [pack], [], { items: [], extra: [pack] }],
+    ['accepted risks only', [again], [pack], [risk, packRisk], undefined],
+    ['accepted risks only, an earlier finding open', [again], [pack], [entry('R1', 'open'), risk, packRisk], { items: [], extra: [] }],
+    ['an accepted risk and an item', [again, unsafe], [], [risk], { items: [unsafe], extra: [] }],
+  ];
+  for (const [name, items, extra, ledger, expected] of cases) {
+    const byGate = joint([], [], { ledger, gate: { record: gate(items), extra } });
+    const byClaude = joint([], [], { ledger, claude: { record: review(items), extra } });
+    assert.deepEqual([standingFix(byGate, 'gate'), standingFix(byClaude, 'claude')], [expected, expected], name);
+    // The other one failed: a Fix, or the failure's stop.
+    const kind = expected === undefined ? 'stop' : 'fix';
+    const gateBroke: GateRecord = { reviewer: 'codex', error: 'Codex broke.', tokens: { input: 0, cached_input: 0, output: 0 }, started_at: 'x', ended_at: 'x' };
+    assert.deepEqual([roundOutcome({ ...byGate, claude: { record: REVIEW_BROKE, extra: [] } }).kind, roundOutcome({ ...byClaude, gate: { record: gateBroke, extra: [] } }).kind], [kind, kind], name);
+    // The other one clean: a Fix, or Clean.
+    assert.deepEqual([roundOutcome(byGate).kind, roundOutcome(byClaude).kind], Array(2).fill(expected === undefined ? 'clean' : 'fix'), name);
+  }
+  assert.deepEqual([standingFix(besideRefused([]), 'claude'), standingFix(joint([], [], { gate: undefined }), 'gate')], [undefined, undefined]);
 });
 
 test('the Claude review alone: off decides and goes to Clean; at the budget a clean verdict ends in gate_budget; a fix is Claude\'s Fix section', () => {

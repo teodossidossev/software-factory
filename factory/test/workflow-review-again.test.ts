@@ -60,8 +60,8 @@ interface World { env: Env; jobs: JobStore; served: Served; frozen: Buffer }
 // an escalation. alone: the gate is the Task's only reviewer. tests: the workspace's test command.
 interface Setup { code: string; turns: Fields[]; reviews?: Fields[]; gates?: Fields[]; extra?: Record<string, string>; bound?: boolean; alone?: boolean; tests?: string }
 
-// The Claude review of iteration 1 fails; the gate beside it has found something.
-const REVIEW_FAILED: Setup = { code: 'review_failed', turns: [FIRST, PREPARED], reviews: [FAILED, CLEAN], gates: [verdict(item('README.md')), CLEAN] };
+// The Claude review of iteration 1 fails; the gate beside it is clean, so there is no Fix to go on with.
+const REVIEW_FAILED: Setup = { code: 'review_failed', turns: [FIRST, PREPARED], reviews: [FAILED, CLEAN], gates: [CLEAN, CLEAN] };
 // Both findings are contested and opened again by the review of iteration 2.
 const DISPUTED: Setup = {
   code: 'decision_requested', bound: true, turns: [FIRST, turn('hello', ...CONTESTED), PREPARED],
@@ -417,7 +417,7 @@ describe('a new review by sf review', { concurrency: 8 }, () => {
     const w = await stopped('both', REVIEW_FAILED);
     await within(w, async () => {
       const before = await checkpointOf(w);
-      assert.equal(await gateOf(w), 'fix');
+      assert.equal(await gateOf(w), 'clean');
       await done(again(w));
       const { usage } = await newRounds(w, 'review', [before], [2, 2], 1);
       // One gate run and one Claude review more than at the stop; the Implementer's session reports one cost.
@@ -446,7 +446,7 @@ describe('a new review by sf review', { concurrency: 8 }, () => {
       assert.equal(refusal.code, 1, refusal.stdout);
       assert.match(refusal.stderr, /cost/);
       await quiet();
-      assert.deepEqual([await recorded(w), await judged(w), await gateOf(w)], [saved, [1, 1], 'fix']);
+      assert.deepEqual([await recorded(w), await judged(w), await gateOf(w)], [saved, [1, 1], 'clean']);
     });
   });
 });

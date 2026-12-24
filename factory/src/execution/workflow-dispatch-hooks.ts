@@ -11,7 +11,7 @@
 // launched for); an absent sidecar offers no evidence, nor does one of another attempt than the one
 // bound; one there that does not read back verified stops the job (invalid recovery data) before any
 // after hook runs. A reuse (a reused pass, reused_from; a reused proof, command_proof.source; a carried check,
-// sourceRef; a Design review's is no proof: ownReview) and a step that never ran (skipped, unpublished) run no hook at all. The hooks run in
+// sourceRef; a Design review's is no proof: ownReview) and a step that never ran or counts as not run (skipped: a reviewer that failed beside a Fix too; unpublished) run no hook at all. The hooks run in
 // order with the operation lock given up; their receipts, the effective result
 // (src/workflow-hook-checkpoint.ts's effectiveResult over the attempt's ok receipts, before, during
 // and after) and a failure's request are persisted by the completion itself (completeAttempt,
@@ -24,7 +24,7 @@ import { FactoryError } from '../errors.js';
 import type { GateRecord, Job, JobStore, ReviewRecord } from '../jobs.js';
 import { actedVerdict } from '../review.js';
 import { canonicalResultPath, readBoundResult, readLastReviewResult, readReviewerResult } from '../review-result-store.js';
-import type { SessionEnd } from '../round.js';
+import { type RoundInput, type SessionEnd, standingFix } from '../round.js';
 import { ATTEMPT_ID, readSource, type ResultFinding, type ReviewResult } from '../review-results.js';
 import { withoutDropped } from '../stops.js';
 import type { CommandSource } from '../test-command.js';
@@ -146,11 +146,37 @@ async function reviewer(jobs: JobStore, job: Job, childId: string): Promise<Sett
   return reviewerOutcome(record, gate ? 'codex' : 'claude');
 }
 
+// A reviewer's status in a round that asks for a Fix: one that failed counts as not run (skipped, no
+// after hook), so the joined result is the other's findings.
+export const failedAsSkipped = (status: StepOutcome['status']): StepOutcome['status'] => (status === 'fail' ? SKIPPED : status);
+
+// The round's own Fix item, for a reviewer that carries the round's Fix without a blocking finding of its own.
+const ROUND_FIX: ResultFinding = { severity: 'major', path: null, line: null, text: 'The review round asked for a Fix (the factory\'s own items or the ledger\'s open entries).', source: 'factory' };
+
+// The outcome a finished reviewer completes with while its round waits for the other one's usage limit,
+// as the round reads its verdict (standingFix). A completed child is not settled again after the reset,
+// so the Fix the verdict asks for (an unaccepted marked path included) goes into its findings now. own
+// (the outcome from its record alone) stands when the round holds no verdict of this reviewer.
+function parkedOutcome(round: RoundInput | undefined, childId: string, own: StepOutcome): StepOutcome {
+  const side = childId === 'codex_gate' ? 'gate' : 'claude';
+  const record = round?.[side]?.record;
+  if (round === undefined || record === undefined || !('verdict' in record)) {
+    return own;
+  }
+  const fix = standingFix(round, side);
+  if (fix === undefined) {
+    return { status: 'pass' };
+  }
+  const findings = [...fix.items.map((item) => itemFinding(item, side === 'gate' ? 'codex' : 'claude')), ...fix.extra.map((item) => itemFinding(item, 'factory'))];
+  return { status: 'findings', findings: isBlocking({ status: 'findings', findings }) ? findings : [...findings, ROUND_FIX] };
+}
+
 // The round's planned reviewers still active, each from its own record (its verdict, items and
 // usage, ranReviewer: a failed record's measured usage, else its published result's), aligned with the round's decision as the classic round made it (the status reviews.ts
 // passes): a stop makes each needs_human; a clean round leaves none blocking (each a pass, its
 // findings kept); a Fix round with no blocking reviewer (the factory's own items, the ledger's
-// pending fixes) gives the first planned reviewer the round's Fix item, so the join takes review_fix.
+// pending fixes) gives the first planned reviewer that did not fail the round's Fix item, so the join
+// takes review_fix.
 // The gate of a round its token budget held (outcome.gateHeld): heldGate.
 export async function roundReviewers(jobs: JobStore, job: Job, checkpoint: WorkflowCheckpointV1, join: JoinRecord, outcome: StepOutcome): Promise<Map<string, Settled>> {
   const reviewers = new Map<string, Settled>();
@@ -160,15 +186,14 @@ export async function roundReviewers(jobs: JobStore, job: Job, checkpoint: Workf
       continue;
     }
     const own = childId === 'codex_gate' && outcome.gateHeld === true ? await heldGate(jobs, job, attempt) : await ranReviewer(jobs, job, childId, undefined); // a failed record's measured usage kept, a skipped gate a proven zero
-    const status = outcome.status === 'needs_human' ? 'needs_human' : outcome.status === 'pass' ? 'pass' : own.outcome.status;
+    const status = outcome.status === 'needs_human' ? 'needs_human' : outcome.status === 'pass' ? 'pass' : failedAsSkipped(own.outcome.status);
     reviewers.set(childId, { ...own, outcome: { ...own.outcome, status } });
   }
   const blocking = [...reviewers.values()].some((each) => isBlocking({ status: each.outcome.status, findings: each.outcome.findings ?? [] }));
-  const first = [...reviewers.keys()][0];
+  const first = [...reviewers].find(([, each]) => each.outcome.status !== SKIPPED)?.[0];
   if (outcome.status === 'findings' && !blocking && first !== undefined) {
     const own = reviewers.get(first)!;
-    const fix: ResultFinding = { severity: 'major', path: null, line: null, text: 'The review round asked for a Fix (the factory\'s own items or the ledger\'s open entries).', source: 'factory' };
-    reviewers.set(first, { ...own, outcome: { ...own.outcome, status: 'findings', findings: [...(own.outcome.findings ?? []), fix] } });
+    reviewers.set(first, { ...own, outcome: { ...own.outcome, status: 'findings', findings: [...(own.outcome.findings ?? []), ROUND_FIX] } });
   }
   return reviewers;
 }
@@ -270,10 +295,11 @@ async function ranReviewer(jobs: JobStore, job: Job, childId: string, end: Sessi
 // parking: the round parks on a usage limit (reviews.ts's #applyRound) instead: a reviewer that failed
 // (the limited one, or a failed one) is replaced, its attempt interrupted with what it measured and
 // a new one, admitted afresh, left for the round's rerun after the reset; one that finished completes
-// as above, its result kept for the join. A run pinned to classic, and one without a checkpoint, are
+// as above, its result kept for the join, with the Fix its verdict asks for in the round (parking.round:
+// what the round read; parkedOutcome). A run pinned to classic, and one without a checkpoint, are
 // left as they are. hookFailed: an after hook failed for good (its receipt, the run's durable stop):
 // every child still settled with its usage, the caller publishes the hook stop, never a park.
-export async function settleRanReviewers(ports: WorkflowPorts, job: Job, ends: Partial<Record<string, SessionEnd>> = {}, seams: HookSeams = {}, parking = false): Promise<{ hookFailed: boolean }> {
+export async function settleRanReviewers(ports: WorkflowPorts, job: Job, ends: Partial<Record<string, SessionEnd>> = {}, seams: HookSeams = {}, parking?: { round: RoundInput | undefined }): Promise<{ hookFailed: boolean }> {
   const store = await checkpointStore(ports, job);
   const snapshot = await store.snapshot();
   let checkpoint = await store.load();
@@ -290,7 +316,7 @@ export async function settleRanReviewers(ports: WorkflowPorts, job: Job, ends: P
     }
     const own = await ranReviewer(ports.store.jobs, job, childId, ends[childId]);
     const usage = own.usage;
-    if (parking && own.outcome.status === 'fail') {
+    if (parking !== undefined && own.outcome.status === 'fail') {
       // Its usage settled, and a new attempt for the rerun after the reset, admitted afresh; refused
       // past the cap, the child stays interrupted and Resume or the reset publishes the budget stop.
       checkpoint = await store.replaceChild(group, childId, new Date().toISOString(), usage, usageKeysOf(snapshot.payload.workflow, childId))
@@ -306,7 +332,8 @@ export async function settleRanReviewers(ports: WorkflowPorts, job: Job, ends: P
     if (found !== null && found !== undefined) {
       checkpoint = await store.bindResult(child, found);
     }
-    const plain: WorkflowResult = { stepId: childId, attempt: child, status: own.outcome.status, findings: own.outcome.findings ?? [] };
+    const outcome = parkedOutcome(parking?.round, childId, own.outcome);
+    const plain: WorkflowResult = { stepId: childId, attempt: child, status: outcome.status, findings: outcome.findings ?? [] };
     const done = await completeHooked(ports, job, store, child, plain, own.outcome.unpublished !== true, (hooked) => store.completeChild(group, hooked.result, [], usage, completion(hooked)), seams);
     if (done.kind === 'done') {
       checkpoint = done.checkpoint;

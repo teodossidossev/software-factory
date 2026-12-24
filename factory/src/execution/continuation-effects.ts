@@ -572,9 +572,8 @@ export async function sayBindingOf(ports: WorkflowPorts, job: Job, id: string): 
 }
 
 // The delivery evidence a held Say's prompt is recorded with (runner.ts's sayMarker: the ID of the
-// request the runner applies, and the continuation's that sends it); none for a quick fix or outside a
-// held Say.
-export function sayEvidence(quick: boolean): string | undefined {
-  const request = quick ? undefined : sayScope.getStore();
+// request the runner applies, and the continuation's that sends it); none outside a held Say.
+export function sayEvidence(): string | undefined {
+  const request = sayScope.getStore();
   return request === undefined ? undefined : sayMarker(request, continuationScope.getStore());
 }

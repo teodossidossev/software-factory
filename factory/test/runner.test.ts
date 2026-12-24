@@ -679,7 +679,7 @@ test('a Say taken off the queue is held (mode 0600, never taken twice) with its 
   const other = await enqueue(dir, { kind: 'review' });
   assert.deepEqual(await takeRequest(dir), { id, request: { kind: 'say', message: 'Tell it.' } });
   const held = await heldSay(dir, id);
-  assert.deepEqual(held, { request_id: id, sha256: createHash('sha256').update(JSON.stringify({ kind: 'say', message: 'Tell it.' })).digest('hex'), message: 'Tell it.' });
+  assert.deepEqual(held, { request_id: id, sha256: createHash('sha256').update(JSON.stringify({ kind: 'say', message: 'Tell it.' })).digest('hex'), message: 'Tell it.', kind: 'say' });
   assert.equal((await stat(join(dir, 'queue', `.say-${id}.json`))).mode & 0o777, 0o600);
   // Held, it is not taken again: the next request is the review, removed as it is taken.
   assert.deepEqual(await takeRequest(dir), { id: other, request: { kind: 'review' } });
@@ -689,6 +689,13 @@ test('a Say taken off the queue is held (mode 0600, never taken twice) with its 
   assert.deepEqual([await heldSays(dir), (await takeRequest(dir))?.id], [[], id]);
   await retireSay(dir, id);
   assert.deepEqual([await heldSays(dir), await heldSay(dir, id), await hasRequests(dir)], [[], undefined, false]);
+  // A quick fix is held alike, and goes back on the queue as the quick fix it is.
+  const quick = await enqueue(dir, { kind: 'quick_fix', message: 'Fix it.' });
+  await takeRequest(dir);
+  const { message, kind } = (await heldSay(dir, quick))!;
+  assert.deepEqual([await heldSays(dir), message, kind], [[quick], 'Fix it.', 'quick_fix']);
+  await requeueSay(dir, quick);
+  assert.deepEqual(await takeRequest(dir), { id: quick, request: { kind: 'quick_fix', message: 'Fix it.' } });
 });
 
 test('a held Say counts as delivered only by its own marker (its request\'s ID, a continuation\'s ID too when bound) in a user prompt the session ran, never by its text; an earlier runner\'s undelivered Say goes back on the queue and is applied once under its own ID, a delivered one is retired', async () => {
@@ -1538,7 +1545,7 @@ test('a workflow job whose runner died during MR preparation\'s tests: sf serve 
   assert.equal(checkpoint.superseded, undefined);
 });
 
-test('the workflow engine over IPC: a Quick fix on a ready workflow job pins the run (quick_fix) before its turn, and the classic quick fix goes on', async () => {
+test('the workflow engine over IPC: a Quick fix on a ready workflow job enters its turn on the workflow, never pinned', async () => {
   const env = await newEnv('runner-workflow-quickfix', { ...WORKFLOW, SF_REVIEW: 'on', SF_GATE: 'codex', SF_GATE_LEVEL: 'auto', SF_CODEX: fakeCodex, SF_CLAUDE_REVIEW: 'ticket' });
   const repo = await newRepo(env, 'runner-workflow-quickfix-repo', false);
   await saveRegistry({ workspaces: { app: { read_checkout: repo, work_checkout: repo, test_command: 'echo all tests passed' } } }, env.config);
@@ -1560,8 +1567,8 @@ test('the workflow engine over IPC: a Quick fix on a ready workflow job pins the
     const asked = await runCli(env, ['quickfix', 'app', 'Q-1', 'Rename', 'it']);
     assert.equal(asked.code, 0, asked.stdout + asked.stderr);
     const job = (await jobs.read('app', 'Q-1'))!;
-    assert.deepEqual([job.state, job.workflow_superseded], ['working', 'quick_fix']);
-    assert.equal((await checkpointIn(dir)).superseded, 'quick_fix');
+    const checkpoint = await checkpointIn(dir);
+    assert.deepEqual([job.state, job.workflow_superseded, checkpoint.superseded, checkpoint.position.stepId], ['working', undefined, undefined, 'fix']);
   } finally {
     await stop(served);
   }

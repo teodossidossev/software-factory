@@ -17,11 +17,11 @@ import { cutOffError } from './errors.js';
 import { LOGIN_EXHAUSTED_CODE, LOGIN_EXHAUSTED_MESSAGE } from './implementer-adapter.js';
 import { pendingFixBlock } from './prompts.js';
 import { exists } from './shared.js';
-import { pinClassic, type WorkflowPorts } from './workflow-dispatch-recovery.js';
+import type { WorkflowPorts } from './workflow-dispatch-recovery.js';
 import { guardedChange, refuseAtHookStop } from './workflow-hook-holds.js';
 import { refuseConflictHold } from '../turn-admission.js';
 import { sayEvidence } from './continuation-effects.js';
-import { journaledJobWrite, journalOf } from './continuation-journal.js';
+import { journaledEvent, journaledJobWrite, journalOf } from './continuation-journal.js';
 import { planSay, recordSay } from '../user-actions.js';
 import { atHeldStep, heldPreparation, rerunHeldRound } from './agent-holds.js';
 import { atGuardedStop } from './workflow-guarded-decisions.js';
@@ -32,6 +32,13 @@ const LIMIT_STOPS: readonly string[] = ['iteration_limit', 'gate_rounds', 'gate_
 
 // Whether a message's replay (in its continuation's journal) meets the Ask for changes it began: cut off, or finished (handed over, the record gone).
 const askBegun = (job: Job): boolean => journalOf(job) !== undefined && (job.handover?.step === 'asking' || (job.state === 'handed_over' && job.handover === undefined));
+
+// Whether a quick fix's replay (in its continuation's journal) meets the record its first change put on the job.
+const quickFixBegun = (job: Job): boolean => journalOf(job) !== undefined && job.quick_fix !== undefined;
+
+// Whether a quick fix's replay (in its continuation's journal) goes on as an ordinary message, with a full review: at a stop (its
+// Ask for changes failed, or its turn did), or working without the record, which such a replay took off before it was cut off itself.
+const asMessage = (job: Job): boolean => journalOf(job) !== undefined && (job.state === 'needs_human' || (job.state === 'working' && job.quick_fix === undefined));
 
 // What the user's turns call of the Implementer's turns.
 export interface UserTurnsHost {
@@ -122,13 +129,15 @@ export class UserTurns {
   }
 
   // sf quickfix needs ready_for_human_review or handed_over, the commit the user had (the hand-over's
-  // saved commit, or the prepared commit) to measure the fix against, and what sf say needs.
+  // saved commit, or the prepared commit) to measure the fix against, and what sf say needs. Its own
+  // replay that finds the record on the job needs only the last.
   checkQuickFix(job: Job, message: string): void {
-    if (job.state !== 'ready_for_human_review' && job.state !== 'handed_over') {
+    const begun = quickFixBegun(job);
+    if (!begun && job.state !== 'ready_for_human_review' && job.state !== 'handed_over') {
       throw new FactoryError('invalid_state', `sf quickfix needs ready_for_human_review or handed_over; the job is ${job.state}. Use sf say.`);
     }
     this.checkSay(job, message);
-    quickFixBaseline(job);
+    if (!begun) quickFixBaseline(job);
   }
 
   // The quick fix in the runner: sayInRunner's steps with the quick fix's record and note.
@@ -150,12 +159,14 @@ export class UserTurns {
     return retry === undefined ? this.#userTurn(workspaceName, ticket, message, false) : { ...(await retry.call(this.#peers.mr, workspaceName, ticket)), queued: false };
   }
 
-  // The user's turn of sf say or, with quick, of sf quickfix. The quick fix's record is read on the
+  // The user's turn of sf say or, with asked, of sf quickfix. The quick fix's record is read on the
   // job as the user had it, before Ask for changes and #reopen change it, and written with the turn's
-  // transition, before the turn is sent.
-  #userTurn(workspaceName: string, ticket: string, message: string, quick: boolean): Promise<{ state: JobState; queued: boolean }> {
+  // transition, before the turn is sent; in a continuation's journal with the first of those changes,
+  // which takes its baseline away, so a replay goes on with it.
+  #userTurn(workspaceName: string, ticket: string, message: string, asked: boolean): Promise<{ state: JobState; queued: boolean }> {
     return lockedJob(this.#locks, { workspace: workspaceName, ticket }, async () => {
       let job = await this.#store.job(workspaceName, ticket);
+      const quick = asked && !asMessage(job);
       if (quick) {
         this.checkQuickFix(job, message);
       } else {
@@ -174,20 +185,19 @@ export class UserTurns {
       const note = job.state === 'needs_human' && job.error?.code === 'iteration_limit' ? heldBackNote(await this.#store.jobs.readLedger(workspaceName, ticket), job.iteration) : '';
       const restart: Pick<Job, 'stalled_fixes' | 'gate_stalled' | 'gate_budget_from'> = restarts ? { stalled_fixes: 0, gate_stalled: 0, gate_budget_from: job.gate_tokens } : {};
       const workspace = this.#sessions.live.get(`${workspaceName}/${ticket}`)?.workspace ?? (await this.#settings.resolve(workspaceName));
-      const record = quick ? await quickFixRecord(job, workspace.workCheckout, await this.#store.jobs.readMeta(workspaceName, ticket, job.iteration)) : undefined;
-      // A quick fix's run is the classic engine's from its first change on: pinned after the runner
-      // guards before it, just before Ask for changes or the worktree attached again.
-      const pin = (current: Job): Promise<Job> => (quick ? pinClassic({ store: this.#store, locks: this.#locks, settings: this.#settings }, current, 'quick_fix') : Promise.resolve(current));
+      const record = !quick ? undefined : quickFixBegun(job) ? job.quick_fix : await quickFixRecord(job, workspace.workCheckout, await this.#store.jobs.readMeta(workspaceName, ticket, job.iteration));
+      if (record !== undefined && journalOf(job) !== undefined) job = { ...job, quick_fix: record };
       if (job.handover !== undefined && (job.state === 'handed_over' || job.handover.step === 'asking')) {
         // Ask for changes, or the rest of one cut off: the checkout's state back into the job; by hand, so the run queue's limit does not apply.
-        job = await this.#peers.handover.askForChanges(await pin(job), workspace);
+        job = await this.#peers.handover.askForChanges(job, workspace);
       }
       // No turn while the user's checkout holds the branch, before anything else is written.
       const free = job;
       await this.#locks.gitLocked(workspaceName, () => checkBranchFree(workspace.workCheckout, free.worktree, free.branch, ticket));
       // A Fix saved and not applied (a stop came between its file and its turn) goes first, as saved
-      // (fix): its turn gets the Fix, and the message is queued after it with the limits' restart.
-      if (!quick && (await this.#host.resumeFix(job))) {
+      // (fix): its turn gets the Fix, and the message is queued after it with the limits' restart. The
+      // message ends a quick fix with the Fix's own state change: a replay after it finds no record.
+      if (!quick && (await this.#host.resumeFix(withoutQuickFix(job)))) {
         job = await this.#store.job(workspaceName, ticket);
         if (restarts) {
           job = { ...job, ...restart };
@@ -195,7 +205,7 @@ export class UserTurns {
         }
       }
       if (job.state === 'ready_for_human_review') {
-        job = await this.#host.reopen(await pin(job), workspace);
+        job = await this.#host.reopen(job, workspace);
       }
       // A commit prepared before this turn is never pushed.
       if (job.prepared_commit !== null) {
@@ -213,9 +223,14 @@ export class UserTurns {
       let text = note === '' ? message : `${message}\n\n${note}`;
       let said: string | undefined;
       if (record !== undefined) {
-        await this.#store.jobs.appendEvent(workspaceName, ticket, { ts: now(), iteration: job.iteration, type: 'quick_fix', action: 'asked', from: record.from });
-        // from: ready_for_human_review, handed_over (checkQuickFix)
-        job = await this.#store.transition({ ...job, ...restart, quick_fix: record }, 'working', 'quick_fix');
+        const { iteration } = job;
+        // A replay that finds the job working has only its message left to send.
+        if (job.state !== 'working') {
+          // Its journal keeps it as what the user did with this request, as a message's own event.
+          await journaledEvent(this.#store.jobs, job, 'user_action/say', () => ({ ts: now(), iteration, type: 'quick_fix', action: 'asked', from: record.from }));
+          // from: ready_for_human_review, handed_over (checkQuickFix)
+          job = await this.#store.transition({ ...job, ...restart, quick_fix: record }, 'working', 'quick_fix');
+        }
         text = `${message}\n\n${quickFixNote(this.#settings.config.quickFixMaxLines, this.#settings.config.quickFixMaxFiles)}`;
       } else if (job.state !== 'working') {
         // A message after the expired login's budget was spent (Go on, Send): the login's retries count again.
@@ -235,7 +250,7 @@ export class UserTurns {
       // The user's own message (a planner note or last review comments they sent too); the held-back note goes in it on their behalf.
       // With the Fix before it, the user's text is recorded as said: the Stream shows it whole and nothing of the frame.
       if (!quick) await planSay(workspaceName, ticket, job.iteration, said, free); // in a continuation's journal, staged before the message goes
-      session.send(factoryPrompt(this.#host.withChange(withFix, ticket, change), ticket, job.iteration + 1, this.#host.imagesLine(job), job.base_commit, workspace.testCommand !== undefined), DENIED_TOOLS, undefined, 'user', fixBlock === undefined ? undefined : text, sayEvidence(quick));
+      session.send(factoryPrompt(this.#host.withChange(withFix, ticket, change), ticket, job.iteration + 1, this.#host.imagesLine(job), job.base_commit, workspace.testCommand !== undefined), DENIED_TOOLS, undefined, 'user', fixBlock === undefined ? undefined : text, sayEvidence());
       if (!quick) await recordSay(this.#store.jobs, workspaceName, ticket, job.iteration, said, free);
       return { state: job.state, queued };
     });

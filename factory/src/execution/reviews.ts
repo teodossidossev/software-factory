@@ -123,8 +123,8 @@ export class ReviewsPart {
   readonly #peers: ReviewsPeers;
   // The last review after a clean round, beside MR preparation.
   readonly #lastReview: LastReviewStep;
-  // The decision of a quick fix, before any round.
-  readonly #quickFix: QuickFixStep;
+  // The decision of a quick fix, before any round; on a workflow run the turn that publishes it asks (TurnsPart).
+  readonly quickFix: QuickFixStep;
   // What a round's preparation and capture read of the job (execution/review-round.ts).
   readonly #roundDeps: RoundDeps;
 
@@ -141,7 +141,7 @@ export class ReviewsPart {
       jobs: store.jobs, config: settings.config, withinDelta: (job, record) => withinDelta(job, record, this.#deltaReads(job)),
       deltaReads: (job) => this.#deltaReads(job), unaccepted: (job, accepted) => this.unaccepted(job, accepted),
     };
-    this.#quickFix = new QuickFixStep({
+    this.quickFix = new QuickFixStep({
       store, settings, mayTouch: (job) => this.#mayTouch(job),
       prepare: (job, accepted) => this.applying(job, async () => void (await peers.mr.prepareMr(job, accepted))),
     });
@@ -166,7 +166,7 @@ export class ReviewsPart {
     if (this.#stop.isStopping() || (await this.#peers.turns.resumeFix?.(given)) === true) {
       return;
     }
-    const job = given.quick_fix === undefined ? given : await this.#quickFix.decide(given);
+    const job = given.quick_fix === undefined ? given : await this.quickFix.decide(given);
     if (job === undefined || !config.review) {
       return;
     }

@@ -85,6 +85,7 @@ export interface TurnsMr { conflictIdle(job: Job, live: Live, outcome: IdleOutco
 
 export interface TurnsReviews {
   startReview(job: Job): Promise<void>;
+  readonly quickFix: { published(job: Job): Promise<Job> };
   holdsMr(job: Job, resume: (job: Job) => Promise<void>, startRun: boolean, reached?: string): Promise<boolean>;
   imageRefs(job: Job, task: string): ImageRef[];
 }
@@ -257,10 +258,27 @@ export class TurnsPart {
         await this.#peers.reviews.startReview(await this.#store.transition(published, 'awaiting_review', 'publish', undefined, [notificationLine(changes)], note));
       } catch (error) {
         console.error(error);
-        // from: working (#idle: preparing_mr went to mrIdle)
-        await this.#store.transition(job, 'needs_human', 'publish', { code: 'publish_failed', message: 'The Report and Patch could not be published.' }, undefined, note);
+        await this.#publishFailed(job, note);
       }
     });
+  }
+
+  // The stop of a turn's end that failed inside the factory, made on the job as job.json holds it now,
+  // never as the turn's end found it: by then a quick fix may be judged at its new iteration
+  // (quick-fix-step.ts), or the job may be at its review. A job stopped or moved on since keeps its state. Only under the lock.
+  async #publishFailed({ workspace, ticket, created_at: run }: Job, note: DecisionNote | undefined): Promise<void> {
+    const current = await this.#store.jobs.read(workspace, ticket);
+    if (current?.created_at !== run || (current.state !== 'working' && current.state !== 'awaiting_review')) {
+      return;
+    }
+    const failure = { code: 'publish_failed', message: 'The Report and Patch could not be published.' };
+    if (current.state === 'working') {
+      // from: working
+      await this.#store.transition(current, 'needs_human', 'publish', failure, undefined, note);
+    } else {
+      // from: awaiting_review (the guard above)
+      await this.#store.transition(current, 'needs_human', 'verdict', failure, undefined, note);
+    }
   }
 
   // The ledger after the Report of the job's last iteration: the entries the Fix section it
@@ -359,8 +377,8 @@ export class TurnsPart {
         ...(outcome.settled?.ref === undefined ? {} : { implementer_result: outcome.settled.ref }),
       },
     });
-    // The carried spend is in this iteration's cost now.
-    return { job: { ...job, iteration: number, ...(job.unpublished_cost_usd !== undefined ? { unpublished_cost_usd: 0 } : {}) }, changes };
+    // The carried spend is in this iteration's cost now. A workflow run's quick fix is judged on it (quick-fix-step.ts).
+    return { job: await this.#peers.reviews.quickFix.published({ ...job, iteration: number, ...(job.unpublished_cost_usd !== undefined ? { unpublished_cost_usd: 0 } : {}) }), changes };
   }
 
   // The job a ledger stop held goes on: a Fix section when the user decided a fix (with the

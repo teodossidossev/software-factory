@@ -167,7 +167,7 @@ async function nextRun(w: World): Promise<Array<string | undefined>> {
 }
 const nextLaunch = async (w: World, handler: ModelLaunch): Promise<string | undefined> => (await launchModel(ports(w), await jobOf(w), handler)).model;
 
-test('each agent step launches with its own model of the workflow frozen at the claim, and each Implementer turn with its step\'s effort, the Task\'s override over the overlay\'s; its result and gate.json name the model; Fix keeps the session; a quick fix pins the run to the settings, without an effort', TIMEOUT, async () => {
+test('each agent step launches with its own model of the workflow frozen at the claim, and each Implementer turn with its step\'s effort, the Task\'s override over the overlay\'s; its result and gate.json name the model; Fix keeps the session; so does each step a quick fix runs again', TIMEOUT, async () => {
   const w = await world('step-model-all', TUNED, { front: 'overrides: simplify:model=task-simplify, fix:effort=max\n' });
   await script(w.env, [held('world'), turn('reader'), MR_TURN, turn('quick reader'), MR_TURN]);
   await reviewScript(w.env, [FIX, CLEAN, SIMPLE, LAST, CLEAN, LAST]);
@@ -193,8 +193,8 @@ test('each agent step launches with its own model of the workflow frozen at the 
     assert.deepEqual([await results(w, 'simplify', 2), await results(w, 'last-review', 2)], [['task-simplify'], ['own-last_review']]);
     await cli(w, 'quickfix', 'app', T, 'Say it quickly.');
     await waitFor(served, T, 'ready_for_human_review', 3);
-    assert.equal((await jobOf(w)).workflow_superseded, 'quick_fix');
-    assert.deepEqual([(await turnArgs(w)).slice(3), (await turnEfforts(w)).slice(3)], [['set-implementer', 'set-implementer'], [undefined, undefined]]);
+    assert.equal((await jobOf(w)).workflow_superseded, undefined);
+    assert.deepEqual([(await turnArgs(w)).slice(3), (await turnEfforts(w)).slice(3)], [['own-fix', 'own-mr_text'], ['max', 'medium']]);
     assert.deepEqual(await turnResults(w), await turnArgs(w));
   });
 });

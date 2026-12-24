@@ -7,7 +7,8 @@
 // type), state (appendEvent of a state change, by <from>><to>, after job.json was written), history
 // (TicketHistory's appendLine, by its kind, a continuation's record only), write (JobStore's write of
 // job.json, by the job's state), mark (WorkflowCheckpointStore's markContinuation and
-// finalizeContinuation, by the key's command kind), link (node:fs's promises.link publishing an
+// finalizeContinuation, by the key's command kind), complete (WorkflowCheckpointStore's
+// completeAttempt, by the attempt's step), link (node:fs's promises.link publishing an
 // Implementer turn's result, implementer.result-<id>.json, in the job folder of the ticket given).
 //
 // SF_TEST_FAULT_MODE=kill: the process kills itself with SIGKILL right after the matching write
@@ -316,6 +317,12 @@ if (!kill && !probe && spec !== undefined && mark !== undefined) {
     JobStore.prototype.write = async function (this: JobStore, ...args: Parameters<JobStore['write']>) {
       fault(args[0].state === match);
       return write.apply(this, args);
+    };
+  } else if (writer === 'complete') {
+    const completeAttempt = WorkflowCheckpointStore.prototype.completeAttempt;
+    WorkflowCheckpointStore.prototype.completeAttempt = async function (this: WorkflowCheckpointStore, ...args: Parameters<WorkflowCheckpointStore['completeAttempt']>) {
+      fault(args[0].stepId === match);
+      return completeAttempt.apply(this, args);
     };
   } else if (writer === 'link') {
     // An Implementer turn's result published in the ticket's job folder (jobs/<workspace>/<match>/):

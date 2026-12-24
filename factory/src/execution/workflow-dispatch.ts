@@ -1,9 +1,9 @@
 // The engine a job runs on and the routing of the runner's work between the two engines (ADR 0006):
 // Execution's apply, resume, recover, idle and stop come here. jobEngine is production's selector
 // and answers the engine frozen in the job's claim; ExecutionOptions.engine injects another (a test). A
-// run pinned to classic (job.workflow_superseded: a quick fix, a move, the classic recovery of an
-// interrupted delivery step or, by an earlier version, a command the workflow misses, mirrored from the
-// checkpoint's superseded) is classic whatever the selector says; nothing unpins it.
+// run pinned to classic (job.workflow_superseded: a move, the classic recovery of an interrupted
+// delivery step or, by an earlier version, a quick fix or a command the workflow misses, mirrored from
+// the checkpoint's superseded) is classic whatever the selector says; nothing unpins it.
 //
 // On the workflow engine (src/execution/workflow-dispatch-recovery.ts holds the checkpoint's
 // side): the runner's pickup recovers the workflow after each lock it takes (recover), before it
@@ -53,15 +53,15 @@ export type ContinueOnFirstChange = <T>(job: Job, key: string, work: () => Promi
 export type CommandRoute = { kind: 'decided'; result: unknown } | { kind: 'continue'; key: string } | { kind: 'fallback' };
 
 // How a refusal names a command, by its kind.
-const COMMAND_NAMES: Readonly<Record<CommandKind, string>> = {
-  say: 'a message', fix: 'a requested Fix', clean: 'the clean verdict', review: 'Retry review', accept: 'Accept', settle: 'Settle', simplify: 'Simplify', retry: 'Retry',
+const COMMAND_NAMES: Readonly<Record<CommandKind | 'quick_fix', string>> = {
+  say: 'a message', quick_fix: 'a quick fix', fix: 'a requested Fix', clean: 'the clean verdict', review: 'Retry review', accept: 'Accept', settle: 'Settle', simplify: 'Simplify', retry: 'Retry',
 };
 
 const BY_HAND = 'Make the change by hand in the job\'s files, or start a new ticket for it.';
 
 // What the user of a refused command can do instead, in the job's state.
-function adviceFor({ workspace, ticket, state }: Pick<Job, 'workspace' | 'ticket' | 'state'>, kind: CommandKind): string {
-  const message = kind === 'say';
+function adviceFor({ workspace, ticket, state }: Pick<Job, 'workspace' | 'ticket' | 'state'>, kind: CommandKind | 'quick_fix'): string {
+  const message = kind === 'say' || kind === 'quick_fix'; // a quick fix takes a message's route
   switch (state) {
     case 'needs_human':
       return `${message ? 'Use Retry if the stop offers it' : 'Send a message that says what to do next'}, or start again with the files: sf restart ${workspace} ${ticket} --keep-files.`;
@@ -78,7 +78,7 @@ function adviceFor({ workspace, ticket, state }: Pick<Job, 'workspace' | 'ticket
 }
 
 // The refusal of a command that the run's frozen workflow has no route for.
-export const noRoute = (job: Pick<Job, 'workspace' | 'ticket' | 'state'>, kind: CommandKind): FactoryError =>
+export const noRoute = (job: Pick<Job, 'workspace' | 'ticket' | 'state'>, kind: CommandKind | 'quick_fix'): FactoryError =>
   new FactoryError('invalid_state', `The workflow engine has no route for ${COMMAND_NAMES[kind]} here. Nothing was changed. ${adviceFor(job, kind)}`);
 
 export type EngineSelector = (job: Job) => Engine;
@@ -473,10 +473,11 @@ export class WorkflowDispatch implements RunnerWork {
       const resumed = await this.#classic.apply(request);
       return job.state === 'paused' && job.paused?.from === 'preparing_mr' ? this.#replayPaused(resumed as Resumed) : resumed;
     }
-    if (request.kind === 'say') {
+    if (request.kind === 'say' || request.kind === 'quick_fix') {
       await this.#workflow.checkSend(job);
     }
-    const kind = commandOf(request);
+    // A quick fix takes a message's route: its change is judged at the end of its turn (quick-fix-step.ts).
+    const kind = request.kind === 'quick_fix' ? 'say' : commandOf(request);
     // A guarded stop's Retry (workflow-guarded-retry.ts), one that runs Clean again (heldStep's native), and Go on at a
     // reviewer's after hook's guarded stop (rerunHeldRound: the round runs again), stay on the workflow: no command evaluated, no pin.
     const rerun = request.kind === 'say' && atGuardedStop(job) && (await this.#workflow.heldRoundGoOn?.(job, request.message)) === true;
@@ -497,7 +498,7 @@ export class WorkflowDispatch implements RunnerWork {
     if (runEngine(this.#select, now) !== 'workflow') {
       return this.#classic.apply(request);
     }
-    throw noRoute(now, kind);
+    throw noRoute(now, request.kind === 'quick_fix' ? request.kind : kind);
   }
 
   // The Resume of a paused MR preparation, once the classic handler put the job back in preparing_mr

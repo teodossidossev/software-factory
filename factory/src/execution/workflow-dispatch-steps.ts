@@ -709,12 +709,16 @@ export class WorkflowSteps {
       return { go: false, job: (await this.#ports.store.jobs.read(job.workspace, job.ticket)) ?? job };
     }
     const { store, snapshot, checkpoint } = recovery;
+    const { workflow } = snapshot.payload;
     let applied = checkpoint;
+    // The round's facts by the iteration it reviews, not by the last gate's: a quick fix judged full since then has its reviewers.
+    const facts = await gateFacts(this.#ports, job, { status: 'pass' }, 'turn', {}, { workflow, checkpoint });
     if (!checkpoint.decisions.applied.includes(id)) {
+      await store.amend((next) => { next.context.facts = { ...next.context.facts, ...facts }; return true; });
       await (checkpoint.decisions.pending?.id === id ? undefined : store.stageDecision(id, decision));
       applied = await store.applyDecision(id);
     }
-    return this.#follow(job, snapshot.payload.workflow, store, applied, id, decision, 'turn', { expect: ['claude_review', 'codex_gate'] }, {});
+    return this.#follow(job, workflow, store, applied, id, decision, 'turn', { expect: ['claude_review', 'codex_gate'] }, facts);
   }
 
   // The decision's ID kept for the state change that publishes it (once); the job as job.json holds it.

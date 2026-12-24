@@ -1425,15 +1425,15 @@ describe('the runs that keep the classic way', PARALLEL, () => {
     }
   });
 
-  test('a run a quick fix pinned: a later message leaves the pin and the checkpoint\'s position, and no continuation', TIMEOUT, async () => {
-    const w = await finished('change-pinned', 'ready_for_human_review', { turns: [turn('quick reader'), PREPARED, turn('fix'), PREPARED] });
+  test('a run an earlier version pinned at a quick fix: a later message leaves the pin and the checkpoint\'s position, and no continuation', TIMEOUT, async () => {
+    const w = await finished('change-pinned', 'ready_for_human_review', { turns: [turn('fix'), PREPARED] });
     try {
-      const quick = await runCli(w.env, ['quickfix', 'app', T, 'Shorter.']);
-      assert.equal(quick.code, 0, quick.stdout + quick.stderr);
-      await reach(w, 'ready_for_human_review', 2);
-      const { position } = await checkpointOf(w);
+      const before = await checkpointOf(w);
+      const { position } = before;
+      await writeFile(join(w.dir, CHECKPOINT_FILE), `${JSON.stringify({ ...before, superseded: 'quick_fix' }, null, 2)}\n`);
+      await w.jobs.write({ ...(await jobOf(w)), workflow_superseded: 'quick_fix' });
       await told(w, 'Name the reader.');
-      await reach(w, 'ready_for_human_review', 3);
+      await reach(w, 'ready_for_human_review', 2);
       const after = await checkpointOf(w);
       assert.deepEqual([(await jobOf(w)).workflow_superseded, after.superseded, after.position, after.continuations ?? {}], ['quick_fix', 'quick_fix', position, {}]);
     } finally {

@@ -474,6 +474,26 @@ test('streamContext (SF-528): the own step\'s comments come from the result reco
   });
 });
 
+test('lineEntries (SF-550): an e2e run gives the entries of a test run with check e2e and its failing specs; its waiting line stays, its progress shows nothing; a test run\'s entries have no check', async () => {
+  // As JSON text: the fields of a test run's entries and their order stay as they were.
+  const text = async (record: Record<string, unknown>): Promise<string> => JSON.stringify(await one(record));
+  assert.equal(await text({ type: 'tests_started', run: TS, command: 'npm test' }), `{"t":"tests","who":"factory","run":"${TS}","command":"npm test","k":"7","ts":"${TS}","it":2}`);
+  const ended = { run: TS, outcome: 'failed', exit_code: 1, timed_out: false, duration_ms: 720000, tail: 'not ok 2', tail_truncated: true };
+  assert.equal(await text({ type: 'tests', command: 'npm test', ...ended }),
+    `{"t":"tests_result","who":"factory","run":"${TS}","command":"npm test","outcome":"failed","exit_code":1,"timed_out":false,"ms":720000,"reason":null,"tail":"not ok 2","tail_truncated":true,"k":"7","ts":"${TS}","it":2}`);
+
+  const shared = { who: 'factory', run: TS, command: 'bash e2e.sh', check: 'e2e', k: '7', ts: TS, it: 2 };
+  assert.deepEqual(await one({ type: 'e2e_started', run: TS, command: 'bash e2e.sh', ports: [8080], timeout_ms: 1 }), { t: 'tests', ...shared });
+  const result = { t: 'tests_result', ...shared, outcome: 'failed', exit_code: 1, timed_out: false, ms: 720000, reason: null, tail: 'not ok 2', tail_truncated: true, failing: 3 };
+  assert.deepEqual(await one({ type: 'e2e', command: 'bash e2e.sh', failed_tests: 3, ...ended }), result);
+  // An event without the count: not known, not zero.
+  assert.deepEqual(await one({ type: 'e2e', command: 'bash e2e.sh', ...ended }), { ...result, failing: null });
+  assert.deepEqual(await one({ type: 'e2e', command: 'bash e2e.sh', failed_tests: 0, ...ended, outcome: 'unavailable', exit_code: null, reason: 'no answer on port 8080', tail: '', tail_truncated: undefined }),
+    { ...result, outcome: 'unavailable', exit_code: null, reason: 'no answer on port 8080', tail: '', tail_truncated: false, failing: 0 });
+  assert.deepEqual(await one({ type: 'e2e_waiting', run: TS, holder: 'app/T-2' }), { t: 'note', who: 'factory', text: 'e2e: waits for the e2e lock, held by app/T-2', k: '7', ts: TS, it: 2 });
+  assert.deepEqual(await build({ type: 'e2e_progress', run: TS, n: 1, m: 4, spec: 'a.cy.ts' }), []);
+});
+
 test('lineEntries: simplify with its suggestions and saves; notes with their who; it from the record, at least 1; a line not JSON gives nothing', async () => {
   const simplify: SimplifyRecord = {
     reviewer: 'simplify', summary: 'S.', dropped: [], cost_usd: null, model: null, started_at: TS, ended_at: TS,

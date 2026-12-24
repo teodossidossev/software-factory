@@ -185,7 +185,7 @@ test('stream client: the entries in rounds, oldest first: each round one row (it
   const row = (name: string): string[] => ['.rsum', '.rchips', '.rtime'].map((part) => headOf(page, name).querySelector(part)!.textContent);
   assert.deepEqual(row('Round 1'), ['Working on it, now.', 'Claude: 1 to fix', '12:00–12:08 · 8 min']);
   assert.deepEqual(row('Round 2'), ['/implement .software-factory/T-1.md Fix 1', '', '12:09–12:12 · 3 min']);
-  assert.deepEqual(row('MR preparation'), ['MR preparation for T-1 on main.', 'working', 'since 12:13']);
+  assert.deepEqual(row('MR preparation'), ['', 'working', 'since 12:13']);
   // A closed round shows no entry; its row opens it.
   assert.deepEqual(nodes(page).map((node) => node.dataset.k), ['14']);
   headOf(page, 'Round 1').click();
@@ -226,7 +226,7 @@ test('stream client: the entries in rounds, oldest first: each round one row (it
   assert.equal(byClass(fix, 'finding')[0]!.querySelector('.pathlink')!.dataset.cit, '1');
   assert.deepEqual([byClass(entryOf(page, '11'), 'block')[0]!.className, parts('11')[2]], ['block you', 'Mind this.']);
   assert.match(parts('12')[2]!, /^Simplification pass · iteration 2 1 suggestion, saves about 3 lines#1src\/guard\.tsThe second guard\.Why: The first one covers it\.saves about 3 lines$/);
-  assert.equal(parts('14')[2], 'MR preparation started MR preparation for T-1 on main.');
+  assert.equal(parts('14')[2], 'MR preparation started');
   // Close all and Open all.
   const all = (): FakeElement => page.$('rounds-bar').querySelector('[data-rounds]')!;
   assert.equal(all().textContent, 'Close all rounds');
@@ -273,7 +273,10 @@ test('stream client: Show everything (off by default, kept in localStorage) show
   assert.equal(parts('8')[2], '(message withheld by the factory)');
   assert.ok(buttonIn(byClass(entryOf(page, '10'), 'fixsec')[0]!, 'Show the full prompt') !== undefined);
   assert.equal(parts('13')[2], 'Continue where you stopped.');
-  assert.equal(parts('14')[2], 'MR preparation started MR preparation for T-1 on main. prompt');
+  assert.equal(parts('14')[2], 'MR preparation started prompt');
+  // The prompt itself is whole behind its toggle.
+  buttonIn(entryOf(page, '14'), 'prompt').click();
+  assert.equal(entryOf(page, '14').querySelector('pre.raw')!.textContent, 'MR preparation for T-1 on main.');
   // A page opened later keeps the switch; off again, it shows what the user reads.
   const again = await openJob(job('working', { iteration: 1 }), shown, { 0: { entries: STREAM, next: STREAM.length, end: true } }, () => undefined, { held: false }, { localStorage });
   assert.deepEqual(nodes(again).map((node) => node.dataset.k), ['14']);
@@ -365,6 +368,78 @@ test('stream client: a stop in a round marks its row (waiting for you while it i
   await update(page, job('working', { iteration: 1 }));
   assert.equal(headOf(page, 'Round 2').querySelector('.rchips')!.textContent, 'stoppedworking');
   assert.equal((entryOf(page, '6').children[2] as FakeElement).textContent, 'After the stop: The Implementer starts');
+});
+
+// The page of a published round 1 whose Report's Done section is the text `done`, with Round 1 open:
+// its row's line, and the texts under "Round 1 ended", each with its classes.
+async function doneOf(done: string): Promise<{ page: Page; line: string; block: FakeElement; shown: Array<[string, string]> }> {
+  const row = job('awaiting_review', { iteration: 1 });
+  const entries: Entry[] = [IMPLEMENT, { k: '3', ts: at(5), it: 1, who: 'factory', t: 'changes', files: 1, paths: ['README.md'] }];
+  const page = await withEntries(row, detail(row), entries, (path) => (path === 'api/jobs/app/T-1/iterations/1/report' ? `# Report: T-1, iteration 1\n\n## Done\n\n${done}\n\n## Checks\n\nnpm test: pass` : undefined));
+  await page.flush();
+  const block = byClass(entryOf(page, '3'), 'rdone')[0]!;
+  return { page, line: headOf(page, 'Round 1').querySelector('.rsum')!.textContent, block, shown: (block.children as FakeElement[]).map((child) => [child.className, child.textContent]) };
+}
+
+test('stream client (SF-550): a Report\'s Done list: the row is its first sentence without a mark, each item stands on its own line with code and bold, a sub-item further in, at most six and how many more', async () => {
+  const list = await doneOf([
+    '- **Team page:** `team(team)` in `src/**/*.ts` reads', '  SF_TEAM_NAME once. It <b>caches</b> it.', '* The second.', '  - A sub-item,', '    wrapped.', '+ The third.', '1. The fourth.', '12. The sixth.', '- The seventh.', '  - The eighth.',
+  ].join('\n'));
+  assert.equal(list.line, 'Team page: team(team) in src/**/*.ts reads SF_TEAM_NAME once.');
+  assert.deepEqual(list.shown, [
+    ['ritem', '• Team page: team(team) in src/**/*.ts reads SF_TEAM_NAME once. It <b>caches</b> it.'], ['ritem', '• The second.'], ['ritem sub', '• A sub-item, wrapped.'],
+    ['ritem', '• The third.'], ['ritem', '• The fourth.'], ['ritem', '• The sixth.'], ['muted', 'and 2 more in the Report'],
+  ]);
+  // Code and bold as elements; HTML in the Report is text.
+  assert.deepEqual((list.block.children[0] as FakeElement).all().map((node) => `${node.tagName}:${node.textContent}`), ['B:Team page:', 'CODE:team(team)', 'CODE:src/**/*.ts']);
+  // Six items: nothing more to tell.
+  const six = await doneOf('- a\n- b\n- c\n- d\n- e\n- f');
+  assert.deepEqual([six.shown.length, six.shown.at(-1)], [6, ['ritem', '• f']]);
+});
+
+test('stream client (SF-550): the Done section\'s first text that ends with a colon goes on with the next in the row; a text before the items stands above them; a paragraph is one text, also one wrapped over two lines', async () => {
+  assert.equal((await doneOf('- **Changes:** \n  - `a.ts` is new. It greets.\n- More.')).line, 'Changes: a.ts is new.');
+  assert.equal((await doneOf('- Only this:')).line, 'Only this:');
+  const lead = await doneOf('**Changed:**\n- The greeting. It is new.\n- The page.');
+  assert.deepEqual([lead.line, lead.shown], ['Changed: The greeting.', [['', 'Changed:'], ['ritem', '• The greeting. It is new.'], ['ritem', '• The page.']]]);
+  const plain = await doneOf('The greeting names\nthe reader. It also says hello.\n\n- Not in the first paragraph.');
+  assert.deepEqual([plain.line, plain.shown], ['The greeting names the reader.', [['', 'The greeting names the reader. It also says hello.']]]);
+});
+
+test('stream client (SF-550): without a Report the row is the first line of the latest message that is neither empty nor a heading, plain; a message of headings alone gives its first', async () => {
+  const lineOf = async (text: string): Promise<string> => {
+    const row = job('working');
+    return headOf(await withEntries(row, detail(row), [IMPLEMENT, { k: '3', ts: at(5), it: 1, who: 'implementer', t: 'text', text }]), 'Round 1').querySelector('.rsum')!.textContent;
+  };
+  assert.equal(await lineOf('# Report: T-1\n\n- **Done:** `sf_go` runs.\nMore.'), 'Done: sf_go runs.');
+  assert.equal(await lineOf('\n\n## The `plan`\n\n### Steps'), 'The plan');
+  assert.equal(await lineOf('Plain words.\n# Later'), 'Plain words.');
+});
+
+test('stream client (SF-550): a round that a merge conflict opened keeps the conflict prompt\'s sentence, in its row and its entry; only the preparation\'s own prompt is left out', async () => {
+  const first = "The factory's rebase of T-1 onto origin/main (abc) stopped with conflicts in these files:";
+  const prompt = (k: string, kind: string, line: string): Entry => ({ k, ts: at(5), it: 1, who: kind === 'mr' ? 'mr' : 'factory', t: 'prompt', kind, text: `${line}\n\n- README.md`, first: line, task_changed: false });
+  const row = job('preparing_mr');
+  const shown = async (...prompts: Entry[]): Promise<[string, string[]]> => {
+    const page = await withEntries(row, detail(row), [IMPLEMENT, ...prompts]);
+    return [headOf(page, 'MR preparation').querySelector('.rsum')!.textContent, nodes(page).map((node) => byClass(node, 'body')[0]!.textContent)];
+  };
+  const conflict = `The Implementer is asked to resolve the merge conflict ${first}`;
+  const mr = prompt('3', 'mr', 'MR preparation for T-1 on main.');
+  assert.deepEqual(await shown(prompt('3', 'conflict', first)), [first, [conflict]]);
+  // The row says what the first prompt says; the preparation's says nothing there.
+  assert.deepEqual(await shown(mr, prompt('4', 'conflict', first)), ['', ['MR preparation started', conflict]]);
+  assert.deepEqual(await shown(mr, prompt('4', 'continue', 'Continue where you stopped.')), ['', ['MR preparation started']]);
+});
+
+test('stream client (SF-550): "placeholders removed" shows only with Show everything, as the gate level\'s note does; another note stays', async () => {
+  const note = (k: string, text: string): Entry => ({ k, ts: at(5), it: 1, who: 'factory', t: 'note', text });
+  const row = job('working');
+  const page = await withEntries(row, detail(row), [IMPLEMENT, note('3', 'placeholders removed: .claude'), note('4', 'Codex gate: none, skipped (docs only)'), note('5', 'e2e: waits for the e2e lock, held by app/T-2')]);
+  assert.deepEqual(keysIn(page, 'Round 1'), ['2', '5']);
+  showEverything(page);
+  assert.deepEqual(keysIn(page, 'Round 1'), ['2', '3', '4', '5']);
+  assert.equal(byClass(entryOf(page, '3'), 'body')[0]!.textContent, 'placeholders removed: .claude');
 });
 
 test('stream client: a job shown again reads its rounds\' Reports again: the page\'s cache is new, the Done summaries come back', async () => {
@@ -964,6 +1039,74 @@ test('stream client (SF-128): a test run is one entry, running and then its resu
   act(page, 'Accept and prepare MR').click();
   assert.equal(page.$('confirm-text').textContent, 'Accepts iteration 1 without passing tests (`npm test`); the MR text records it under ### Checks.');
   assert.equal(page.$('confirm-ok').textContent, 'Accept and prepare the MR');
+});
+
+test('stream client (SF-550): an e2e run shows as a test run does, in its own words; its result joins its own start, not the test run\'s with the same run, whichever comes first; the Accept confirmation names the test command', async () => {
+  const run = at(20);
+  const start = (k: string, extra: Record<string, unknown>): Entry => ({ k, ts: at(20), it: 1, who: 'factory', t: 'tests', run, command: 'npm test', ...extra });
+  const end = (k: string, extra: Record<string, unknown>): Entry => ({ k, ts: at(32), it: 1, who: 'factory', t: 'tests_result', run, command: 'npm test', outcome: 'passed', exit_code: 0, timed_out: false, ms: 720_000, reason: null, tail: '', tail_truncated: false, ...extra });
+  const e2e = { command: 'bash e2e.sh', check: 'e2e' };
+  const row = stopped('tests_failed', { message: TESTS_FAILED_MESSAGE });
+  const text = (page: Page, k: string): string[] => ['.line', '.mono'].map((part) => entryOf(page, k).querySelector(part)!.textContent);
+  const testsEnd = end('2', { outcome: 'failed', exit_code: 1, ms: 120_000 });
+  const e2eEnd = end('3', { ...e2e, failing: 0, tail: 'ok <b>1</b>' });
+  for (const [starts, ends] of [[['0', '1'], [testsEnd, e2eEnd]], [['1', '0'], [e2eEnd, testsEnd]]] as const) {
+    const begun = { 0: start('0', {}), 1: start('1', e2e) };
+    const page = await withEntries(row, detail(row, { iterations: [iteration(1, { review: CLEAN })] }), starts.map((k) => begun[k]));
+    assert.deepEqual([text(page, '0'), text(page, '1')], [['Tests running', 'npm test'], ['E2E specs running', 'bash e2e.sh']]);
+    ends.forEach((entry, index) => page.streams.at(-1)!.emit('entries', { line: 2 + index, entries: [entry] }));
+    assert.deepEqual([nodes(page).length, text(page, '0'), text(page, '1')], [2, ['Tests failed (exit 1) after 2 min', 'npm test'], ['E2E specs passed after 12 min', 'bash e2e.sh']]);
+    act(page, 'Accept and prepare MR').click();
+    assert.equal(page.$('confirm-text').textContent, 'Accepts iteration 1 without passing tests (`npm test`); the MR text records it under ### Checks.');
+    // With Show everything the line opens the output's last lines, as text.
+    assert.equal(entryOf(page, '1').querySelector('button.line'), null);
+    showEverything(page);
+    entryOf(page, '1').querySelector('button.line')!.click();
+    const more = byClass(entryOf(page, '1'), 'more')[0]!;
+    assert.deepEqual([more.children.map((child) => child.textContent), more.querySelector('b')], [['Output', 'ok <b>1</b>'], null]);
+  }
+  // Results without their start show on their own, a test run of the same run notwithstanding.
+  const failed = { ...e2e, outcome: 'failed', exit_code: 1 };
+  const alone = await withEntries(row, detail(row), [
+    start('0', {}), end('1', { ...failed, failing: 3 }), end('2', { ...failed, failing: 1 }), end('3', { ...failed, failing: 0 }), end('4', { ...failed, failing: null }),
+    end('5', { ...failed, exit_code: null, timed_out: true, ms: 4_500_000, failing: 2 }), end('6', { ...e2e, outcome: 'unavailable', exit_code: null, reason: 'no answer on port 8080', failing: 0 }),
+    end('7', { ...e2e, outcome: 'accepted_failing', exit_code: 1, failing: 3 }), end('8', { ...e2e, outcome: 'accepted_failing', exit_code: null, reason: 'no answer on port 8080', failing: 0 }),
+  ]);
+  assert.deepEqual(['0', '1', '2', '3', '4', '5', '6', '7', '8'].map((k) => text(alone, k)[0]), [
+    'Tests running', 'E2E specs failed (exit 1) after 12 min, 3 failing specs listed', 'E2E specs failed (exit 1) after 12 min, 1 failing spec listed', 'E2E specs failed (exit 1) after 12 min', 'E2E specs failed (exit 1) after 12 min',
+    'E2E specs timed out after 75 min, 2 failing specs listed', 'E2E specs could not run (no answer on port 8080)', 'E2E specs accepted by you without passing (exit 1)', 'E2E specs accepted by you without running (no answer on port 8080)',
+  ]);
+});
+
+test('stream client (SF-550): a failed e2e run with a reason says it, and its Accept is one of a failure; the Accept of a run that could not run says without running, by the last e2e result of its iteration; a test run keeps its words', async () => {
+  const heap = 'Node heap limit reached';
+  const port = '127.0.0.1:8080 stopped answering during the run';
+  const start = (k: string, extra: Record<string, unknown> = {}): Entry => ({ k, ts: at(20), it: 1, who: 'factory', t: 'tests', run: at(20), command: 'bash e2e.sh', check: 'e2e', ...extra });
+  const end = (k: string, outcome: string, reason: string | null, extra: Record<string, unknown> = {}): Entry => ({
+    k, ts: at(32), it: 1, who: 'factory', t: 'tests_result', run: at(20), command: 'bash e2e.sh', outcome, exit_code: 134, timed_out: false, ms: 720_000, reason, tail: '', tail_truncated: false, check: 'e2e', failing: 0, ...extra,
+  });
+  const tests = { command: 'npm test', check: undefined, failing: undefined };
+  // The Accept's run is its own time, so it never joins a start.
+  const accept = (k: string, reason: string | null, extra: Record<string, unknown> = {}): Entry => end(k, 'accepted_failing', reason, { run: at(40), ...extra });
+  const row = job('preparing_mr');
+  const linesOf = async (entries: Entry[]): Promise<string[]> => nodes(await withEntries(row, detail(row), entries)).map((node) => node.querySelector('.line')!.textContent);
+  assert.deepEqual(await linesOf([start('0'), end('1', 'failed', heap, { failing: 3 }), accept('2', heap)]), [
+    `E2E specs failed (${heap}) after 12 min, 3 failing specs listed`, `E2E specs accepted by you without passing (${heap})`,
+  ]);
+  // A reason wins over the exit and the timeout, as in the factory's other texts; HTML in it is text.
+  assert.deepEqual(await linesOf([start('0'), end('1', 'failed', 'the test run changed <b>.claude</b>', { exit_code: null, timed_out: true, ms: 4_500_000 })]), ['E2E specs failed (the test run changed <b>.claude</b>) after 75 min']);
+  // A run that ended without a reason, timed out or not.
+  assert.deepEqual(await linesOf([end('1', 'failed', null, { exit_code: null, timed_out: true }), accept('2', null, { exit_code: null, timed_out: true })]), ['E2E specs timed out after 12 min', 'E2E specs accepted by you without passing (timed out)']);
+  // One that could not run, though its command had exited: neither the test run's failure nor another iteration's e2e result decides.
+  assert.deepEqual(await linesOf([start('0', { run: at(21) }), start('1', { run: at(21), ...tests }), end('2', 'unavailable', port, { run: at(21) }), end('3', 'failed', null, { run: at(21), ...tests }), end('4', 'failed', heap, { it: 2, run: at(22) }), accept('5', port)]), [
+    `E2E specs could not run (${port})`, 'Tests failed (exit 134) after 12 min', `E2E specs failed (${heap}) after 12 min`, `E2E specs accepted by you without running (${port})`,
+  ]);
+  // The latest result by its end decides: a run that started first can end last.
+  assert.deepEqual((await linesOf([start('8', { run: at(21) }), start('9', { run: at(22) }), end('10', 'unavailable', port, { run: at(22) }), end('11', 'failed', heap, { run: at(21) }), accept('12', heap)])).at(-1), `E2E specs accepted by you without passing (${heap})`);
+  // Without the run's result the page cannot tell: it claims only what is true of both.
+  assert.deepEqual(await linesOf([accept('1', heap)]), [`E2E specs accepted by you without passing (${heap})`]);
+  // The test command's sentences stay.
+  assert.deepEqual(await linesOf([end('1', 'failed', heap, { ...tests, ms: 4_500_000 }), accept('2', heap, tests)]), ['Tests failed (exit 134) after 1 h 15 min', `Tests accepted by you without running (${heap})`]);
 });
 
 test('stream client (SF-326): an e2e stop\'s Accept confirmation says without passing e2e specs', async () => {

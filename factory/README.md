@@ -4252,8 +4252,8 @@ sandbox (ADR-0005): inside it, `git rebase` could not unlink the sandbox's place
    - **The record and the Stream.** Each run writes `e2e-<N>.json` (the test record's fields,
      `ports` and `failed_tests`) and the event `e2e`, and a run that got the e2e lock writes the
      event `e2e_started` at the grant first (one that could not run before it, as when the lock or
-     the sandbox failed, writes only `e2e`); the Stream shows each e2e event as one line, without
-     the output.
+     the sandbox failed, writes only `e2e`); the Stream shows a run as one entry, as it shows
+     the test command's; `e2e_waiting` stays a line of its own.
    - **A failure is a bounded Fix.** Up to `E2E_FIX_ROUNDS` (2) failed records, the factory writes
      `## Fix N: E2E` (the command, where its network reached, how it ended, the failing tests it
      listed and the output's last lines) and the job goes to `working`, as for a Tests Fix; one

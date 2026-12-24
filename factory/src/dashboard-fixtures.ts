@@ -453,7 +453,23 @@ const STREAM: StreamEntry[] = [
   { k: '1', ts: at('09:20'), it: 0, who: 'implementer', t: 'text', text: 'Fixture stream message: the greeting now names the whole world.' },
   { k: '2', ts: at('09:30'), it: 1, who: 'factory', t: 'changes', files: 1, paths: ['src/greeting.ts'] },
   { k: '3', ts: at('09:45'), it: 1, who: 'codex', t: 'verdict', verdict: 'clean', effective: null, summary: 'No findings.', items: [] },
-  { k: '4', ts: at('10:20'), it: 1, who: 'factory', t: 'state', from: 'preparing_mr', to: 'ready_for_human_review', code: null, msg: null },
+  { k: '4', ts: at('09:46'), it: 1, who: 'factory', t: 'note', text: 'placeholders removed: .claude' },
+  // The two checks start at once: the same run, told apart by check.
+  { k: '5', ts: at('09:50'), it: 1, who: 'factory', t: 'tests', run: at('09:50'), command: 'npm test' },
+  { k: '6', ts: at('09:50'), it: 1, who: 'factory', t: 'tests', run: at('09:50'), command: 'npm run e2e', check: 'e2e' },
+  { k: '7', ts: at('10:02'), it: 1, who: 'factory', t: 'tests_result', run: at('09:50'), command: 'npm test', outcome: 'passed', exit_code: 0, timed_out: false, ms: 720_000, reason: null, tail: '# pass 214\n# fail 0', tail_truncated: true },
+  { k: '8', ts: at('10:10'), it: 1, who: 'factory', t: 'tests_result', run: at('09:50'), command: 'npm run e2e', outcome: 'passed', exit_code: 0, timed_out: false, ms: 1_200_000, reason: null, tail: '12 specs, 12 passed', tail_truncated: true, check: 'e2e', failing: 0 },
+  { k: '9', ts: at('10:12'), it: 1, who: 'mr', t: 'prompt', kind: 'mr', text: 'MR preparation for SF-1.', first: 'MR preparation for SF-1.', task_changed: false },
+  { k: '10', ts: at('10:20'), it: 1, who: 'factory', t: 'state', from: 'preparing_mr', to: 'ready_for_human_review', code: null, msg: null },
+];
+// The Stream of the job that runs the end-to-end tests: without a prompt for the MR text yet, its Round 1
+// is the current one and stands open, with its Report's Done list, the ended test run and the e2e run.
+const E2E_STREAM: StreamEntry[] = [
+  { k: '0', ts: at('09:01'), it: 0, who: 'factory', t: 'prompt', kind: 'implement', text: 'Implement SF-6.', first: 'Implement SF-6.', task_changed: false },
+  { k: '1', ts: at('09:58'), it: 1, who: 'factory', t: 'changes', files: 1, paths: ['src/greeting.ts'] },
+  { k: '2', ts: at('10:14'), it: 1, who: 'factory', t: 'tests', run: at('10:14'), command: 'npm test' },
+  { k: '3', ts: at('10:14'), it: 1, who: 'factory', t: 'tests', run: at('10:14'), command: 'npm run e2e', check: 'e2e' },
+  { k: '4', ts: at('10:26'), it: 1, who: 'factory', t: 'tests_result', run: at('10:14'), command: 'npm test', outcome: 'passed', exit_code: 0, timed_out: false, ms: 720_000, reason: null, tail: '# pass 214\n# fail 0', tail_truncated: true },
 ];
 // The stopped job's Stream: its last round ends at the live gate_rounds stop.
 const STOP_STREAM: StreamEntry[] = [
@@ -717,9 +733,12 @@ export function streamEvents(job: string | null): FixtureEvent[] {
   return row === undefined ? events : [...events, { event: 'job', data: detail(row) }];
 }
 
-// The ready job's Report of its iteration: the Stream's round reads its Done section for its row.
-const REPORT = '# Report: SF-1, iteration 1\n\n## Done\n\nThe greeting names the whole world.\n\n## Checks\n\nnpm test: pass\n';
-const STOPPED_REPORT = '# Report: SF-5, iteration 3\n\n## Done\n\nThe landing holds the run queue while it updates.\n\n## Checks\n\nnpm test: pass\n';
+// The jobs' Reports by their reads' paths: a Stream's round reads its Done section for its row and its end.
+const REPORTS: Readonly<Record<string, string>> = {
+  [`/api/jobs/${WS}/${READY.ticket}/iterations/1/report`]: '# Report: SF-1, iteration 1\n\n## Done\n\n- **Greeting:** `greeting()` names the whole world.\n- The page shows it in two places:\n  - the header of each screen\n- The old text is gone.\n\n## Checks\n\nnpm test: pass\n',
+  [`/api/jobs/${WS}/${E2E_RUNNING.ticket}/iterations/1/report`]: '# Report: SF-6, iteration 1\n\n## Done\n\n- **Progress:** the card counts the specs with `specsDone()`.\n- The note shows in two places:\n  - the card on the board\n- The old text is gone.\n\n## Checks\n\nnpm test: pass\n',
+  [`/api/jobs/${WS}/${STOPPED.ticket}/iterations/3/report`]: '# Report: SF-5, iteration 3\n\n## Done\n\nThe landing holds the run queue while it updates.\n\n## Checks\n\nnpm test: pass\n',
+};
 
 // A reply of the fixture, of an explicit kind: JSON (body: the value, sent as
 // application/json; charset=utf-8), or text (body: the text, sent as contentType).
@@ -731,14 +750,8 @@ export const text = (body: string, contentType: string): FixtureReply => ({ kind
 // path it does not read: a 404. The Report as Markdown text, as the real route sends it; every
 // other reply JSON.
 export function fixtureReply(path: string, query: URLSearchParams): FixtureReply | undefined {
-  if (path === `/api/jobs/${WS}/${READY.ticket}/iterations/1/report`) {
-    return text(REPORT, 'text/markdown; charset=utf-8');
-  }
-  if (path === `/api/jobs/${WS}/${STOPPED.ticket}/iterations/3/report`) {
-    return text(STOPPED_REPORT, 'text/markdown; charset=utf-8');
-  }
   const found = jsonReply(path, query);
-  return found === undefined ? undefined : json(found);
+  return Object.hasOwn(REPORTS, path) ? text(REPORTS[path]!, 'text/markdown; charset=utf-8') : found === undefined ? undefined : json(found);
 }
 
 // The JSON value of a reply (fixtureReply), or undefined for a path the page does not read.
@@ -753,7 +766,7 @@ function jsonReply(path: string, query: URLSearchParams): unknown {
       return undefined;
     }
     const ready = row.ticket === READY.ticket;
-    const stream = ready ? STREAM : row.ticket === STOPPED.ticket ? STOP_STREAM : HELD_STREAMS[row.ticket] ?? [];
+    const stream = ready ? STREAM : row.ticket === STOPPED.ticket ? STOP_STREAM : row === E2E_RUNNING ? E2E_STREAM : HELD_STREAMS[row.ticket] ?? [];
     switch (job[3]) {
       case undefined: return detail(row);
       case 'stream': return { entries: query.get('from') === '0' ? stream : [], next: stream.length, end: true } satisfies StreamPage;

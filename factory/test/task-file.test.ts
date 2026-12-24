@@ -250,6 +250,66 @@ test('landsAfter (SF-084) reads lands_after: in the list forms of may_touch; a t
   assert.deepEqual(landsAfter(fields('lands_after: [A-1, app/A-1, A-1, ../x, Web/W-1, a/b/c, /A-2, web/, .hidden]'), 'app'), [{ workspace: 'app', ticket: 'A-1' }]);
 });
 
+// The front matter of a Task with text in it, its lines ended by eol.
+const frontOf = (text: string, eol = '\n') => parseFrontMatter(`---\nticket: T-1\n${text}\n---\n- after\n`.replaceAll('\n', eol))!;
+
+test('a list on separate lines (SF-537) gives the entries of the one-line form in scope, may_touch and lands_after', () => {
+  const readers: [string, (fields: Map<string, string>) => unknown][] = [
+    ['scope', taskScope], ['may_touch', mayTouch], ['lands_after', (fields) => landsAfter(fields, 'app')],
+  ];
+  const lists: [string, string][] = [
+    ['indented', '\n  - web/a-1\n  - b-2'],
+    ['not indented', '\n- web/a-1\n- b-2'],
+    ['indented with tabs, more space after the dash and at the end', '\n\t-\tweb/a-1  \n\t-   b-2\t'],
+    ['white space after the key', '   \n  - web/a-1\n  - b-2'],
+    ['quotes', '\n  - "web/a-1"\n  - \'b-2\''],
+    ['a comment after an item', '\n  - web/a-1 # first\n  - "b-2"  # second'],
+    ['a comment after the key', '  # the entries\n  - web/a-1\n  - b-2'],
+    ['blank and comment lines', '\n\n  # first\n  - web/a-1\n\n  \n# second\n    # third\n  - b-2\n'],
+    ['items with nothing in them', '\n  -\n  - web/a-1\n  - \n  - # none\n  - ""\n  - b-2'],
+  ];
+  for (const [key, read] of readers) {
+    const oneLine = read(frontOf(`${key}: [web/a-1, b-2]`));
+    assert.equal((oneLine as unknown[]).length, 2);
+    for (const [name, list] of lists) {
+      for (const eol of ['\n', '\r\n']) {
+        const fields = frontOf(`${key}:${list}`, eol);
+        assert.deepEqual(read(fields), oneLine, `${key}, ${name}, ${JSON.stringify(eol)}`);
+        assert.equal(fields.get(key), '[web/a-1, b-2]', name);
+      }
+    }
+  }
+  // An entry with a space or a comma in it is split, as on one line.
+  assert.deepEqual(taskScope(frontOf('scope:\n  - a b\n  - c, d')), ['a', 'b', 'c', 'd']);
+  // The brackets of a path stay its own.
+  assert.deepEqual(taskScope(frontOf('scope:\n  - [id].ts\n  - pages/[slug]')), ['[id].ts', 'pages/[slug]']);
+});
+
+test('a list on separate lines (SF-537) ends at the next key, at any other line and at the closing ---', () => {
+  const next = frontOf('scope:\n  - a\n  - b\nmay_touch:\n- c\nlands_after: [A-1]\nsize: small');
+  assert.deepEqual([taskScope(next), mayTouch(next), landsAfter(next, 'app'), taskSize(next)], [['a', 'b'], ['c'], [{ workspace: 'app', ticket: 'A-1' }], 'small']);
+  assert.deepEqual(frontOf('scope:\n  - a'), new Map([['ticket', 'T-1'], ['scope', '[a]']]));
+  for (const other of ['words', '-b', '--- ', '  nested: x', '* b']) {
+    assert.deepEqual(frontOf(`scope:\n  - a\n${other}\n  - c\nsize: small`), new Map([['ticket', 'T-1'], ['scope', '[a]'], ['size', 'small']]), other);
+  }
+});
+
+test('a key without a list on separate lines (SF-537) reads as before: a value on its line stays, no item leaves it empty', () => {
+  for (const none of ['scope:', 'scope:  # none yet', 'scope:\n  -\n  - # none\n- ""', 'scope:\nsize: small\n- a']) {
+    const fields = frontOf(none);
+    assert.equal(fields.get('scope'), '', none);
+    assert.equal(taskScope(fields), undefined, none);
+  }
+  assert.deepEqual(taskScope(frontOf('scope: [a]\n- b')), ['a']);
+  assert.deepEqual(taskScope(frontOf('scope: a  # one\n  - b')), ['a']);
+  for (const empty of ['[]', '""']) {
+    assert.equal(taskScope(frontOf(`scope: ${empty}\n  - b`)), undefined, empty);
+  }
+  // A key of one value gets the list's text, judged as that text on its line.
+  assert.equal(frontOf('base:\n  - main').get('base'), frontOf('base: [main]').get('base'));
+  assert.equal(taskReview(frontOf('review:\n  - codex')), undefined);
+});
+
 const isCode = (code: string) => (error: unknown): boolean => error instanceof FactoryError && error.code === code;
 
 test('writeTask with expectedSha256 (SF-081): the version read is replaced; a stale one is refused with task_changed and nothing is written', async () => {
@@ -378,6 +438,13 @@ test('checkNeed (SF-130): each condition with its reason, the first match giving
   assert.deepEqual(checkNeed(taskWith(`${SCOPE}lands_after: [PROJ-0, api/API-7]\n`), 'web'), { needed: true, reason: 'lands after api/API-7' });
   // The first match: more than 10 entries before a glob.
   assert.equal(checkNeed(taskWith(`scope: [${ten}, src/**]\n`), 'web').reason, 'scope has 11 entries');
+});
+
+test('checkNeed (SF-537) counts the entries of a scope written on separate lines', () => {
+  const list = (count: number, last = '') => `scope:\n${Array.from({ length: count }, (_, index) => `  - src/f${index}.ts\n`).join('')}${last}`;
+  assert.match(checkNeed(taskWith(list(10)), 'web').reason, /^small: 10 scope entries, /);
+  assert.deepEqual(checkNeed(taskWith(list(11)), 'web'), { needed: true, reason: 'scope has 11 entries' });
+  assert.deepEqual(checkNeed(taskWith(list(1, '  - src/**\n')), 'web'), { needed: true, reason: 'scope has a glob' });
 });
 
 test('checkNeed (SF-130): words are the whitespace-separated tokens of the whole file, front matter included', () => {

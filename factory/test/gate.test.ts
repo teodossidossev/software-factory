@@ -709,7 +709,7 @@ test('severity: a gate fix with nits only is still a fix when it leaves an undec
 test("scope (SF-053): a gate that does not accept a path outside the Task's scope makes it a major fix item; accepted by both, Clean passes it on; the gate's prompt marks it", async () => {
   const env = await newEnv('gate-scope', gateEnv());
   const repo = await newRepo(env, 'gate-scope-repo', false);
-  const content = '---\nticket: G-12\ntitle: Greet the reader\nbase: main\nscope: README.md\n---\n\n# G-12: Greet the reader\n\nChange the README.\n';
+  const content = '---\nticket: G-12\ntitle: Greet the reader\nbase: main\nscope:\n  - README.md\n---\n\n# G-12: Greet the reader\n\nChange the README.\n';
   await writeTask({ name: 'app', readCheckout: repo, workCheckout: repo }, 'G-12', content, new JobStore(env.state));
   await script(env, [
     { write: { 'README.md': 'hello reader\n', 'notes.txt': 'n\n' }, text: 'iteration 1' },

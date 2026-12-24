@@ -46,13 +46,16 @@ A caller of the evaluator takes its provider limit policy from the run queue's r
 (`RunQueue.#resets` in `queue.ts`): `queue.json`'s `on_limit` value `wait` is `manual`, and both
 `resume-only` and `resume-then-queue` are `auto`. The queue's own holds stay as they are: after
 `resume-only` and `wait` it holds itself by hand, after `resume-then-queue` it does not.
-A workspace file may set three of the template's limits: `implementer_max_turns`,
-`implementer_turn_limit_continues` (at most 10) and `review_max_turns`. A workflow claim chooses each
-one on its own, in this order: the workspace file's value, the environment setting when it is set
-explicitly (`SF_MAX_TURNS`, `SF_TURN_LIMIT_CONTINUES`, `SF_REVIEW_MAX_TURNS`), the template's value,
-the factory's default. The job's snapshot freezes the chosen numbers and names them in
-`resolved_limits`; a limit it does not name, a classic claim and a run pinned to classic use the
-factory's settings.
+A workspace file may set these limits and no other: `calibrated_budget` (the budget fuse's switch),
+`implementer_max_turns`, `implementer_turn_limit_continues` (at most 10), `review_max_turns` and
+`technical_failure_retries` (0 to 3: how often the factory itself goes on after a technical failure,
+per phase of the job). A workflow claim chooses each of the three turn limits on its own, in this
+order: the workspace file's value, the environment setting when it is set explicitly
+(`SF_MAX_TURNS`, `SF_TURN_LIMIT_CONTINUES`, `SF_REVIEW_MAX_TURNS`), the template's value, the
+factory's default. The job's snapshot freezes the chosen numbers and names them in `resolved_limits`;
+a limit it does not name, a classic claim and a run pinned to classic use the factory's settings.
+`technical_failure_retries` has no environment setting and is not in `resolved_limits`: the snapshot
+holds the workspace file's number, else the template's, and one without it means 1.
 
 **Tasks.** A Task keeps today's form and may add `points:` (1, 2, 3, 5, 8 or 13, frozen at Start;
 taken from Jira when present, an off-scale value rounded up to the next one, above 13 the ticket is

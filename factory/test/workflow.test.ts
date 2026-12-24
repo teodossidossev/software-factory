@@ -32,7 +32,7 @@ import { evaluateSequential } from '../src/workflow-evaluator.js';
 import { taskWorkflow } from '../src/task-workflow.js';
 import { buildWorkflow, formatDiagnostic, loadWorkflow, validateEffectiveWorkflow, WorkflowError, workflowYaml } from '../src/workflow.js';
 import { type FloorReport, validateQualityFloor } from '../src/workflow-quality.js';
-import { approvalMode, type Group, isGroup, LIMIT_NAMES, PATCH_FIELDS, planningSource, type Step, type Template, workflowJsonSchema } from '../src/workflow-schema.js';
+import { approvalMode, type Group, isGroup, LIMIT_NAMES, PATCH_FIELDS, planningSource, type Step, technicalRetries, type Template, workflowJsonSchema } from '../src/workflow-schema.js';
 import { readPlanningSource } from '../src/planning-source.js';
 import { parseSnapshot, prepareWorkflowSnapshot, resolveLimits, type SnapshotClaim, workflowSnapshotBytes, workflowSnapshotDigest, type WorkflowSnapshotV1 } from '../src/workflow-snapshot.js';
 import { E2E_FIX_ROUNDS } from '../src/e2e-command.js';
@@ -2306,7 +2306,7 @@ test('the budget fuse\'s switch: limits.calibrated_budget defaults to false (cla
   assert.equal(options[0]!.properties.limits.properties.calibrated_budget!.type, 'boolean');
   assert.ok(!(options[0]!.properties.limits.required ?? []).includes('calibrated_budget'));
   const overlaid = options[1]!.properties.limits;
-  assert.deepEqual([Object.keys(overlaid.properties), overlaid.required, overlaid.additionalProperties, overlaid.minProperties], [['calibrated_budget', ...LIMIT_NAMES], undefined, false, 1]);
+  assert.deepEqual([Object.keys(overlaid.properties), overlaid.required, overlaid.additionalProperties, overlaid.minProperties], [['calibrated_budget', ...LIMIT_NAMES, 'technical_failure_retries'], undefined, false, 1]);
   assert.deepEqual(overlaid.properties.implementer_turn_limit_continues, { type: 'integer', minimum: 0, maximum: 10 });
 });
 
@@ -2379,6 +2379,30 @@ test('a workflow claim freezes each turn limit on its own: the overlay\'s, else 
   // A classic claim: the limits as merged, no key, the digest the settings do not touch.
   const plain = await prepare({ config: await limitConfig(smoke) });
   assert.deepEqual([turnLimits(plain.payload), Object.hasOwn(plain.payload, 'resolved_limits'), plain.digest], [[150, 1, 60], false, (await prepare()).digest]);
+});
+
+test('limits.technical_failure_retries: 0 to 3 in a template and in a settings file, any other value refused at its line; a claim freezes it beside resolved_limits, and none without it; 1 is the default', async () => {
+  const field = 'technical_failure_retries';
+  const template = (value: string): string => mini([A]).replace('codex_tokens: null}', `codex_tokens: null, ${field}: ${value}}`);
+  for (const value of [0, 3]) {
+    assert.equal(buildWorkflow('mini', template(String(value))).workflow.limits.technical_failure_retries, value);
+    const { workflow, overlayLimits } = await loadWorkflow('demo', await settings(limitsOverlay(`${field}: ${value}`)));
+    assert.deepEqual([workflow.limits.technical_failure_retries, overlayLimits], [value, [field]]);
+  }
+  // The settings file's number replaces the template's.
+  assert.equal(buildWorkflow('mini', template('3'), { workspace: 'demo', text: limitsOverlay(`${field}: 0`, 'mini') }).workflow.limits.technical_failure_retries, 0);
+  for (const [value, message] of [['-1', 'Must be at least 0.'], ['4', 'Must be at most 3.'], ['1.5', 'Expected int.'], ['null', 'Expected number.'], ['"2"', 'Expected number.']] as const) {
+    const text = limitsOverlay(`${field}: ${value}`);
+    assert.deepEqual(await failure(async () => loadWorkflow('demo', await settings(text))), [`workflows/demo.yaml:${at(text, field)}: limits.${field}: ${message}`], text);
+    assert.deepEqual(await failure(() => buildWorkflow('mini', template(value))), [`mini.yaml:${at(template(value), field)}: limits.${field}: ${message}`], value);
+  }
+  // The claim: the number stands in the frozen limits alone, no resolved limit and no setting of the environment.
+  const frozen = await claimed(await limitConfig({}), limitsOverlay(`${field}: 2`));
+  assert.deepEqual([frozen.payload.workflow.limits.technical_failure_retries, frozen.payload.resolved_limits, technicalRetries(frozen.payload.workflow.limits)], [2, LIMIT_NAMES, 2]);
+  const { payload } = await claimed(await limitConfig({}));
+  assert.deepEqual([Object.hasOwn(payload.workflow.limits, field), technicalRetries(payload.workflow.limits), technicalRetries({ technical_failure_retries: 0 })], [false, 1, 0]);
+  const options = workflowJsonSchema().oneOf as Array<{ properties: { limits: { properties: Record<string, unknown> } } }>;
+  assert.deepEqual(options.map((option) => option.properties.limits.properties[field]), Array(2).fill({ type: 'integer', minimum: 0, maximum: 3, default: 1 }));
 });
 
 test('resolveLimits: each limit with its source; a limit the template omits takes the factory\'s default, and a Config without sources sets nothing', async () => {

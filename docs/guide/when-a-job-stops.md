@@ -47,6 +47,40 @@ the sentence, the full finding texts and the factory's raw message.
 | Abort | Abort… | `sf abort my-app APP-12 [--discard]` | Ends the job; the branch and the worktree stay (`--discard` removes both). |
 | Raise a limit | | edit `~/.config/software-factory/auth.env`, restart `sf serve`, then act | Rarely needed: at `iteration_limit`, `gate_rounds` and `gate_budget`, *Tell it to go on* (or any message) starts the count again without a setting. To change a limit for every job: a stopped job's next runner starts with `sf serve`'s settings, so restart `sf serve` before you answer the job. |
 
+## Technical failures: the factory tries once by itself
+
+A job on the workflow engine that stops on a technical failure waits five minutes, then the factory
+gives the stop's own command once by itself. You are notified only when that did not help. Until
+then the card and the Stream say when it comes ("The factory tries again by itself at 14:05."), and
+every button works as usual: act first, and the factory's attempt is dropped.
+
+| What the factory does | At these stops |
+| --- | --- |
+| Sends "Go on." | `session_failed`, `turn_failed`, `workflow_auth_refresh_required` (a sign-in failed) |
+| Retry | `tests_unavailable`, `e2e_unavailable`, `fetch_failed`, `last_review_failed`, `dashboard_screenshots_missing` (the dashboard's screenshots are not complete), and `workflow_floor_unmet` (a required check is missing) when its message offers `sf retry` |
+| Retry review | `review_failed` |
+
+Every other stop waits for you at once, and so does one of these when the message is a usage limit,
+when the Claude login could not be renewed, or when a rebase conflict is held.
+
+The Implementer's turn, the review round and the MR preparation each have their own attempt. A phase
+gets a new one after it ended well, or after you moved the job on from a stop yourself.
+
+To change the number, set `technical_failure_retries` in the workspace's workflow file
+(`~/.config/software-factory/workflows/<workspace>.yaml`), or for all workspaces at once in the
+shared file ([Settings all workspaces share](planning.md#settings-all-workspaces-share)): a whole
+number from 0 to 3. `0` turns the attempts off; without the setting it is 1.
+
+```yaml
+schema_version: 1
+extends: classic
+limits:
+  technical_failure_retries: 0
+```
+
+The number counts for jobs started afterwards; a running job keeps the one it started with. The
+Workflow page shows it under **Show YAML**.
+
 ## Decisions: the factory needs your choice
 
 | Code | Card says | What it means | What to do |

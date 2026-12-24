@@ -92,6 +92,7 @@ import { runGit } from './git.js';
 import { originUrl, resolveTarget } from './mr.js';
 import { taskStartBranch } from './continues.js';
 import { collectRules, overBudgetLines, readJobRulesList, rulesLines } from './rules-docs.js';
+import { RETRY_LOOK_EVERY_MS, retriedNotifier, technicalRetryLook } from './technical-retry.js';
 import { turnLimitLine } from './turn-limit.js';
 import { watchEvents } from './watch.js';
 import { DEFAULT_BUDGET_USD, DEFAULT_TIMEOUT_MIN, positiveDecimal, runSmoke } from './live-smoke.js';
@@ -144,8 +145,8 @@ async function serve(options: { tunnel?: 'off' } = {}): Promise<{ dashboard: URL
   const queueStore = new QueueStore(config.stateDir, config.maxJobs);
   await queueStore.read();
   const jobs = new JobStore(config.stateDir);
-  // Each notification reads the workspace's notify setting from the registry.
-  const notify = stateNotifier(notifyConfig(), jobs, workspaceNotifyMode);
+  // Each notification reads the workspace's notify setting from the registry; the factory's own attempt at a technical failure comes before it.
+  const { notify, settled: notified } = retriedNotifier(stateNotifier(notifyConfig(), jobs, workspaceNotifyMode), jobs, config);
   // The dashboard starts after recovery; until then its listener is a no-op. So does the run queue's scheduler.
   let dashboard: RunningDashboard | undefined;
   let scheduling = false, landingHolds = false;
@@ -408,7 +409,6 @@ async function serve(options: { tunnel?: 'off' } = {}): Promise<{ dashboard: URL
   explainer.start().catch((error: unknown) => console.error(error));
   // The pass of merged jobs: a minute after the start, then every 10 minutes; the archived jobs leave every page.
   const archiveMerged = (): void => void execution.archiveMergedJobs().then((done) => done.forEach((job) => dashboard?.onStateChange(job, job.state)), (error: unknown) => console.error(error));
-  const mergedTimers = [setTimeout(archiveMerged, MERGED_FIRST_MS).unref(), setInterval(archiveMerged, MERGED_EVERY_MS).unref()];
   const findingsRefresh = startFindingsRefresh(config); // each workspace's findings checklist, once a day (SF_FINDINGS_CHECKLIST)
   // The laptop stays awake while a job runs (src/keep-awake.ts), unless SF_KEEP_AWAKE=off.
   const keepAwake = keepAwakeOn ? new KeepAwake({ intervalMs: KEEP_AWAKE_EVERY_MS, jobs: () => jobs.list(), command: KEEP_AWAKE_COMMAND }) : undefined;
@@ -422,6 +422,8 @@ async function serve(options: { tunnel?: 'off' } = {}): Promise<{ dashboard: URL
   }
   // The sessions' Bash sandboxes left over: before each sandboxes check, or every REAP_EVERY_MS with SF_HEALTH=off.
   upkept.start();
+  const retries = technicalRetryLook({ jobs, config, execution, notify: stateNotifier(notifyConfig(), jobs, workspaceNotifyMode), refresh: () => dashboard?.refreshJobs() }); // the factory's own attempts that are due: now, then every 30 s; nothing is awaited from here to the signals' handlers, which wait for a look
+  const passTimers = [setTimeout(archiveMerged, MERGED_FIRST_MS).unref(), setInterval(archiveMerged, MERGED_EVERY_MS).unref(), setTimeout(retries.look, 0).unref(), setInterval(retries.look, RETRY_LOOK_EVERY_MS).unref()];
 
   let stopping = false;
   const stop = (signal: NodeJS.Signals): void => {
@@ -439,12 +441,12 @@ async function serve(options: { tunnel?: 'off' } = {}): Promise<{ dashboard: URL
     explainer.close();
     upkept.close();
     keepAwake?.stop();
-    mergedTimers.forEach((timer) => clearTimeout(timer));
+    passTimers.forEach((timer) => clearTimeout(timer));
     landing.stop();
     findingsRefresh?.close();
-    // The waits of sf coordinator wait-request end first: their open connections would hold the socket's close.
+    // The waits of sf coordinator wait-request end first: their open connections would hold the socket's close. The factory's own attempts and their notifications are waited for even when another close fails.
     endRequestWaits();
-    Promise.all([server.close(), socket.close(), dashboard?.close(), tunnel?.stop(), drainCheckAttempts(), preview.close(), savedChecks]).then(
+    Promise.all([server.close(), socket.close(), dashboard?.close(), tunnel?.stop(), drainCheckAttempts(), preview.close(), savedChecks, retries.close()]).finally(() => Promise.all([retries.close(), notified()])).then(
       () => process.exit(0),
       (error: unknown) => {
         console.error(error);
@@ -673,7 +675,7 @@ async function runJobOf(workspace: string, ticket: string): Promise<void> {
   if ((await jobs.read(workspace, ticket)) === undefined) {
     throw new FactoryError('job_not_found', `There is no job for ${workspace}/${ticket}.`);
   }
-  const notify = stateNotifier(notifyConfig(), jobs, workspaceNotifyMode);
+  const { notify } = retriedNotifier(stateNotifier(notifyConfig(), jobs, workspaceNotifyMode), jobs, config);
   const sending = new Set<Promise<void>>();
   const onStateChange: StateListener = (job, from, lines) => {
     const sent = notify(job, from, lines);

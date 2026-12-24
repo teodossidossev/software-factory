@@ -409,6 +409,12 @@
                 "changed_lines_per_block"
               ],
               "additionalProperties": false
+            },
+            "technical_failure_retries": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 3,
+              "default": 1
             }
           },
           "required": [
@@ -1551,6 +1557,12 @@
               "type": "integer",
               "exclusiveMinimum": 0,
               "maximum": 9007199254740991
+            },
+            "technical_failure_retries": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 3,
+              "default": 1
             }
           },
           "additionalProperties": false,

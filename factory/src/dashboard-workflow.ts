@@ -30,7 +30,7 @@ import { type LoadedWorkflow, loadWorkflow, WorkflowError } from './workflow.js'
 import { isBackward, isCommandTransition, type Path, place } from './workflow-graph.js';
 import {
   APPROVAL_STAGE, type Cap, type CapSetting, type FLOORS, isGroup, type Limits, type Node, PATCH_FIELDS, PLAN_REVISION_STAGE, type Predicate, REQUEST_STAGE, SKILL_STEPS, type Status, type Step, TASK_CHECK_STAGE,
-  type Template,
+  technicalRetries, type Template,
 } from './workflow-schema.js';
 import { readRoles, type RoleSkills, rolesOf } from './skill-roles.js';
 import { skillMembers } from './skills.js';
@@ -137,6 +137,8 @@ export type WorkflowViewLimits = {
   implementer_turn_limit_continues: number | null;
   review_max_turns: number | null;
   gate_token_budget: { tokens_per_block: number; changed_lines_per_block: number } | null;
+  // The effective number, the default where no file names one (technicalRetries).
+  technical_failure_retries: number;
 };
 
 // A planning stage as the Planning band shows it (the template's planning, src/workflow-schema.ts):
@@ -553,6 +555,7 @@ function limitsOf(value: Limits): WorkflowViewLimits {
     implementer_max_turns: value.implementer_max_turns ?? null, implementer_turn_limit_continues: value.implementer_turn_limit_continues ?? null,
     review_max_turns: value.review_max_turns ?? null,
     gate_token_budget: value.gate_token_budget === undefined ? null : { tokens_per_block: value.gate_token_budget.tokens_per_block, changed_lines_per_block: value.gate_token_budget.changed_lines_per_block },
+    technical_failure_retries: technicalRetries(value),
   };
 }
 

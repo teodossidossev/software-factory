@@ -98,7 +98,7 @@ export interface JobFacts {
   // The job's USER_ACTION_GAP_FILE exists: an action of it could not be recorded.
   actions_gap: boolean;
   // user_action events: the times of the Says (a Say that changed the state: that change's, the
-  // time of its decision row) and the Settles.
+  // time of its decision row), without those of the factory's own attempts, and the Settles.
   says: string[];
   // The Implementer's question stops (state changes to needs_human with implementer_question), at
   // their time and iteration, and the Says that name the stop they answered (question_stop: a time
@@ -116,7 +116,8 @@ export interface JobFacts {
   // The ledger's settlements made by the user's Settle (not an Accept's, not the Simplify's); a
   // batch's entries once, under their offer (batchSettlements).
   ledger_settlements: Array<{ id: string; at: string }>;
-  // The times of the decision rows of a Say the user sent (action say, actor user).
+  // The times of the decision rows of a Say the user sent (action say, actor user), as says without
+  // those of the factory's own attempts.
   say_decisions: string[];
   // The malformed lines of the event log (see addLine): whatever they held is unknown.
   malformed: number;
@@ -128,7 +129,7 @@ export type ReadableDir = JobDir & { job: Job };
 // The marks of the event lines read for facts; any other line is only checked to be one record.
 // A prompt sent to the Implementer, as appendEvent writes it (ts, iteration, then the prompt).
 const PROMPT_LINE = /^\{"ts":"[^"]*","iteration":\d+,"prompt":/;
-const EVENT_MARKS = ['"type":"result"','"state":{', '"type":"merge_request"', '"type":"merged_on_target"', '"type":"user_action"', '"type":"gate_overridden"', '"type":"quick_fix"', '"type":"tests"', '"type":"e2e"', '"type":"simplify_chosen"'];
+const EVENT_MARKS = ['"type":"result"','"state":{', '"type":"merge_request"', '"type":"merged_on_target"', '"type":"user_action"', '"type":"gate_overridden"', '"type":"quick_fix"', '"type":"tests"', '"type":"e2e"', '"type":"simplify_chosen"', '"type":"technical_retry"'];
 const READY_STATES: readonly string[] = ['ready_for_human_review', 'handed_over'];
 // The note an Accept over a ledger stop gives the entries it settles (acceptNote of src/accepted-findings.ts).
 const ACCEPT_NOTE = /^Accepted over \S+ in iteration \d+\.$/;
@@ -267,8 +268,13 @@ function resultTokens(message: unknown): number | undefined {
   return count(usage.input_tokens) + count(usage.cache_read_input_tokens) + count(usage.cache_creation_input_tokens) + count(usage.output_tokens);
 }
 
-type EventFacts = Pick<JobFacts, 'landings' | 'landing_undated' | 'ready' | 'results' | 'prompts' | 'says' | 'question_stops' | 'linked_says' | 'settles' | 'quick_fixes' | 'accept_events' | 'malformed'>;
-const noEventFacts = (): EventFacts => ({ landings: [], landing_undated: false, ready: [], results: [], prompts: [], says: [], question_stops: [], linked_says: [], settles: [], quick_fixes: [], accept_events: [], malformed: 0 });
+type EventFacts = Pick<JobFacts, 'landings' | 'landing_undated' | 'ready' | 'results' | 'prompts' | 'says' | 'question_stops' | 'linked_says' | 'settles' | 'quick_fixes' | 'accept_events' | 'malformed'> & {
+  // The state changes the factory's own attempts made (src/technical-retry.ts): the first after each
+  // technical_retry row started, unless a row failed lies between. retrying: such a change is awaited.
+  own_changes: string[];
+  retrying: boolean;
+};
+const noEventFacts = (): EventFacts => ({ landings: [], landing_undated: false, ready: [], results: [], prompts: [], says: [], question_stops: [], linked_says: [], settles: [], quick_fixes: [], accept_events: [], malformed: 0, own_changes: [], retrying: false });
 
 // The stop a Say names (its question_stop), when it is a time and a whole iteration; else none.
 function stopOf(value: unknown): { ts: string; iteration: number } | undefined {
@@ -322,7 +328,15 @@ function addLine(facts: EventFacts, line: string): void {
   if (ts === null) {
     return;
   }
+  if (record.type === 'technical_retry') {
+    facts.retrying = record.outcome === 'started';
+    return;
+  }
   if (record.type === undefined && isObject(record.state) && typeof record.state.to === 'string') {
+    if (facts.retrying) {
+      facts.own_changes.push(ts);
+      facts.retrying = false;
+    }
     if (READY_STATES.includes(record.state.to)) {
       facts.ready.push(ts);
     }
@@ -543,12 +557,15 @@ export class GoalsRecords {
       }
     }
     const findings = (await readFindings(jobs.dir(workspace, name))) ?? null;
+    // A Go on the factory sent by itself is recorded as the user's, at the time of its state change: it counts as no Say.
+    const { own_changes: ownChanges, retrying: _retrying, ...eventFacts } = events.facts;
+    const byUser = (ts: string): boolean => !ownChanges.some((change) => sameTime(change, ts));
     return {
       findings,
       workspace, dir: name, archived: dir.archived, ticket: job.ticket, created_at: job.created_at, points: job.points ?? null,
       engine: job.engine ?? 'classic', mr_merged: job.mr?.state === 'merged',
       mr: job.mr?.state === 'merged' ? { host: job.mr.host, number: job.mr.number, url: job.mr.url, merged_at: mergeTime(job.mr.merged_at) ?? null } : null, user_actions: job.user_actions === true, actions_gap: gap,
-      events: events.status, ...events.facts, accept_files: acceptFiles, attempts, ledger_settlements: settlements, say_decisions: sayDecisions, unreadable,
+      events: events.status, ...eventFacts, says: eventFacts.says.filter(byUser), accept_files: acceptFiles, attempts, ledger_settlements: settlements, say_decisions: sayDecisions.filter(byUser), unreadable,
     };
   }
 

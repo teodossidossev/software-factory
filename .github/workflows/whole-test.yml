@@ -1,0 +1,50 @@
+# The whole test of a change, shared out over several machines, for a push to a branch sf-tests/**
+# (docs/guide/tests-on-github.md). Every machine runs the workspace's whole test command on its part
+# of the test files. A step that only prepares the machine is named "Set up ...": its failure says
+# nothing about the change. No secret belongs here: the code it runs is one nobody has approved yet.
+name: Whole test
+
+on:
+  push:
+    branches: ['sf-tests/**']
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Part ${{ matrix.part }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+    defaults:
+      run:
+        working-directory: factory
+    steps:
+      - name: Set up the change
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with: { persist-credentials: false, fetch-depth: 0 }
+      - name: Set up Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with: { node-version: 24, cache: npm, cache-dependency-path: factory/package-lock.json }
+      - name: Set up the sandbox and Git
+        run: |
+          sudo apt-get install -y -qq bubblewrap socat > /dev/null
+          sudo sysctl -q -w kernel.apparmor_restrict_unprivileged_userns=0
+          bwrap --ro-bind / / --dev /dev --proc /proc --unshare-all true
+          git config --global user.name tests
+          git config --global user.email tests@localhost
+          sudo git lfs uninstall --system
+      - name: Set up the packages
+        run: npm ci --no-audit --no-fund
+      - name: Tests
+        env:
+          SF_TEST_PART: ${{ matrix.part }}/10
+          SF_TEST_CONCURRENCY: 4
+          SF_TEST_BUSY_LOAD: 100
+          SF_TEST_NICE: 0
+          SF_TEST_FILE_TIMEOUT_MS: 900000
+        run: npm run typecheck && npm test

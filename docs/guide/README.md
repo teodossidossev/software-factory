@@ -74,6 +74,7 @@ Read the first four pages once, in order; the rest when you need them.
 | set the factory up for colleagues | [Ways of working: a team](ways-of-working.md#5-a-team) |
 | know what an agent can read on my machine | [The trust model](trust-model.md) |
 | have my Jira worklog proposed each day | [The worklog](worklog.md) |
+| run the factory's whole test on GitHub's machines | [The whole test on GitHub's machines](tests-on-github.md) |
 
 ## The other documents
 

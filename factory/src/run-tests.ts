@@ -1,5 +1,5 @@
 // The test runner behind npm test and npm run test:browser, started by scripts/run-tests.mjs. It
-// runs each test file as its own `node --test <file>` child, the longest files first (LONGEST_FIRST),
+// runs each test file as its own `node --test <file>` child, the longest files first (TIMES_FILE),
 // at most N at once (half the cores), each at nice 10, which the test processes it starts inherit, so the user's IDE stays responsive
 // while the suite runs. It gives way when the machine is busy: while the 1-minute load average is
 // at or above the busy limit (SF_TEST_BUSY_LOAD, 0.75 times the machine's cores by default, under a
@@ -91,25 +91,27 @@ export const MAX_FILE_TIMEOUT_MS = 2 ** 31 - 1;
 // and those processes are killed.
 export const CLOSE_GRACE_MS = 5_000;
 
-// The test files a run starts first, longest first, by name without folder and extension: started
-// last, they would run on alone while the other lanes are idle. To renew it, take the longest times
-// of a whole npm test: the runner prints each file's time on the line that names the file.
-export const LONGEST_FIRST: readonly string[] = [
-  'runner',
-  'workflow-journal-kill',
-  'workflow-dispute-settlement',
-  'workflow-landing-recovery',
-  'workflow-cutover',
-  'workflow-design-commit',
-  'workflow-decision-flow',
-  'workflow-design-pickup',
-  'workflow-principles',
-  'tests-flow',
-  'workflow-start',
-  'workflow-step-model',
-  'workflow-journal-decisions',
-  'workflow-command-settings',
-];
+// The seconds the long unit test files take, by name without folder and extension; a file without an
+// entry counts as OTHER_SECONDS. They order a run (the longest first: started last, they would run on
+// alone while the other lanes are idle) and share its files out among machines (SF_TEST_PART). To
+// renew the file, take the files of a minute and more from a whole run: the runner prints their times.
+export const TIMES_FILE = 'test/file-times.json';
+const OTHER_SECONDS = 12;
+
+type FileTimes = ReadonlyMap<string, number>;
+
+// The entries of root's TIMES_FILE that are whole seconds above zero. Any other is left out: with a
+// value that is no number in a part's sum, the files after it would get no part.
+function fileTimes(root: string): FileTimes {
+  let entries: unknown;
+  try {
+    entries = JSON.parse(readFileSync(join(root, TIMES_FILE), 'utf8'));
+  } catch { // no times: the files count the same and start by name
+  }
+  return new Map(Object.entries(entries ?? {}).filter(([, value]) => Number.isSafeInteger(value) && value > 0));
+}
+
+const seconds = (file: string, times: FileTimes): number => times.get(basename(file, '.test.js')) ?? OTHER_SECONDS;
 
 // How often a lane that gives way to the machine's load reads it again; it also does as soon as
 // another file of the run ends.
@@ -184,14 +186,36 @@ export function testFiles(mode: Mode, root: string = PACKAGE_ROOT): string[] {
   return globSync(MODES[mode].files, { cwd: root }).map((file) => file.split('\\').join('/')).sort();
 }
 
-// files in the order a run starts them: those of LONGEST_FIRST in its order, then the others in the
-// order given. A sort of the files themselves, so each stays in exactly once.
-function startOrder(files: readonly string[]): string[] {
-  const rank = (file: string): number => {
-    const index = LONGEST_FIRST.indexOf(basename(file, '.test.js'));
-    return index === -1 ? LONGEST_FIRST.length : index;
-  };
-  return [...files].sort((a, b) => rank(a) - rank(b));
+// files in the order a run starts them: the longest first, equal ones in the order given.
+function startOrder(files: readonly string[], times: FileTimes): string[] {
+  return [...files].sort((a, b) => seconds(b, times) - seconds(a, times));
+}
+
+type Part = { part: number; parts: number };
+
+// SF_TEST_PART: the part k of n of the files this run takes, as "k/n", each from 1 to 99 and k at
+// most n; unset or empty: all of them.
+function testPart(env: Env): Result<Part | undefined> {
+  const raw = env.SF_TEST_PART;
+  if (raw === undefined || raw === '') return { ok: true, value: undefined };
+  const [part, parts] = /^[1-9][0-9]?\/[1-9][0-9]?$/.test(raw) ? raw.split('/').map(Number) : [];
+  if (part === undefined || parts === undefined || part > parts) {
+    return { ok: false, error: `SF_TEST_PART must be <part>/<parts>, as 1/12, not ${JSON.stringify(raw)}` };
+  }
+  return { ok: true, value: { part, parts } };
+}
+
+// The files of one part, by name, of files sorted by name: each file, the longest first, goes to the
+// part with the least time so far (the first of equals). So every file is in exactly one part, on
+// every machine alike.
+function filesOfPart(files: readonly string[], times: FileTimes, { part, parts }: Part): string[] {
+  const load = Array.from({ length: parts }, () => 0);
+  const mine = startOrder(files, times).filter((file) => {
+    const least = load.indexOf(Math.min(...load));
+    load[least]! += seconds(file, times);
+    return least === part - 1;
+  });
+  return mine.sort();
 }
 
 // The pids below pid (its children, theirs, and so on) as proc shows them now; none without proc.
@@ -330,11 +354,11 @@ function retryReport(file: string, first: FileEnd, retry: FileEnd): string {
   return `--- ${file} ${how} ---\n${fileReport(file, first)}${fileReport(file, retry)}`;
 }
 
-// Runs the tests of mode argv[0], each file as `node --test <argv[1..]> <file>`. A passing file's
-// output is printed when it ends; a failing file's at the end of the run, with the line that says
-// why, so the last lines of the run show the failures. While the machine is busy, a lane waits to
-// take its next file as long as another file runs (the busy line once; the summary says how long
-// the run gave way). Failed files of the parallel run get one retry each, one at a time, as
+// Runs the tests of mode argv[0] (with SF_TEST_PART, the files of that part), each file as
+// `node --test <argv[1..]> <file>`. A passing file's output is printed when it ends; a failing
+// file's at the end of the run, with the line that says why, so the last lines show the failures.
+// While the machine is busy, a lane waits to take its next file as long as another file runs (the
+// busy line once; the summary says how long the run gave way). Failed files of the parallel run get one retry each, one at a time, as
 // retryAllowed says; a file is judged by its last run, and a retried file's outputs are printed
 // together (retryReport). Resolves to the exit code: 2 for a usage error (nothing runs); 1 when no
 // file matches, or a failing file could not start, was killed by a signal or ran past its limit;
@@ -365,13 +389,24 @@ export async function main(argv: string[], deps: RunTestsDeps = defaultDeps()): 
     deps.log(`run-tests: ${busyLimit.error}`);
     return 2;
   }
-  const files = testFiles(mode, deps.root);
-  if (files.length === 0) {
+  const part = testPart(deps.env);
+  if (!part.ok) {
+    deps.log(`run-tests: ${part.error}`);
+    return 2;
+  }
+  const root = deps.root ?? PACKAGE_ROOT;
+  const all = testFiles(mode, root);
+  if (all.length === 0) {
     deps.log(`run-tests: no test files match ${MODES[mode].files} (run npm run build first)`);
     return 1;
   }
+  // The times are the unit files'; every browser file counts the same.
+  const times: FileTimes = mode === 'unit' ? fileTimes(root) : new Map();
+  const files = part.value === undefined ? all : filesOfPart(all, times, part.value);
+  if (part.value !== undefined) {
+    deps.log(`run-tests: part ${part.value.part} of ${part.value.parts}: ${files.length} of ${all.length} test files`);
+  }
 
-  const root = deps.root ?? PACKAGE_ROOT;
   // NODE_COMPILE_CACHE as the caller set it, else the run's own; the test processes pass it on.
   const childEnv: Env = { ...deps.env, NODE_COMPILE_CACHE: deps.env.NODE_COMPILE_CACHE || join(root, COMPILE_CACHE_DIR) };
   const running = new Set<number>();
@@ -472,7 +507,7 @@ export async function main(argv: string[], deps: RunTestsDeps = defaultDeps()): 
   });
 
   const ends = new Map<string, FileEnd>();
-  const queue = startOrder(files);
+  const queue = startOrder(files, times);
   const pollMs = deps.busyPollMs ?? BUSY_POLL_MS;
   // How many lanes are waiting for the load, when the first of them began, the total time at least
   // one lane waited, and whether any lane ever waited.

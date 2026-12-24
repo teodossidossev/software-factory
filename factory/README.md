@@ -121,6 +121,8 @@ of its own). Since SF-108 `scripts/run-tests.mjs` (`src/run-tests.ts`) runs them
 the cores rounded down (at least 1; the cores Node counts, `os.availableParallelism()`, which under
 `sf service`'s CPUQuota are the quota's: a job's test run on a 20-core machine gets 8, so N is 4),
 at nice 10, which the test processes inherit, so the machine stays usable while the suite runs.
+A run of the unit tests starts the longest files first, by the seconds in `test/file-times.json` (a
+file that is not in it counts as 12), and files that count the same by name, as the browser tests do.
 Since SF-410 `npm test` starts it with `NODE_OPTIONS="--max-old-space-size=4096 $NODE_OPTIONS"`; the
 runner hands its environment to each file's child, so no unit test's Node heap grows past 4096 MB,
 and a `--max-old-space-size` in the caller's `NODE_OPTIONS`, coming later, wins. Since SF-152 each file is a `node --test <file>` child of its
@@ -164,7 +166,8 @@ never waited prints what it printed before.
 `SF_TEST_CONCURRENCY=<positive integer>` sets N, `SF_TEST_FILE_TIMEOUT_MS=<positive integer>` the
 limit of a file in ms (at most 2147483647, the longest timer Node keeps),
 `SF_TEST_BUSY_LOAD=<positive number>` the busy limit (digits with an optional fraction, `12` or
-`12.5`), and `SF_TEST_NICE=0` leaves the priority alone; any other value of any of them stops the
+`12.5`), `SF_TEST_PART=<k>/<n>` runs only the part `k` of `n` of the files (each from 1 to 99 without
+a leading zero, `k` at most `n`), and `SF_TEST_NICE=0` leaves the priority alone; any other value of any of them stops the
 run with exit code 2.
 `SF_TEST_LIVE_CLAUDE=1` runs the one test that starts the real Claude Code (SF-159,
 `test/session-settings.test.ts`: the file-tool guard with `disableAllHooks`), which needs a login and

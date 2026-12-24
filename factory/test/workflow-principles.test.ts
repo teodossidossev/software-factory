@@ -620,7 +620,7 @@ test('a rebase that brings in the target\'s changes holds the delivery: the comm
     await at.settled();
     const held = await assertHeld(at, /^The rebase onto the target changed the tree the design review of iteration 1 passed\. /);
     const checkpoint = await checkpointIn(at.dir);
-    assert.deepEqual([proofs(checkpoint).map((proof) => proof.outcome), checkpoint.delivered_commit, held.workflow_superseded], [['pass'], undefined, 'delivery']);
+    assert.deepEqual([proofs(checkpoint).map((proof) => proof.outcome), checkpoint.delivered_commit, held.workflow_superseded], [['pass'], undefined, undefined]);
     // The rebased commit stays on the branch, on the target, and the worktree is as the rebase left it.
     const worktree = held.worktree!;
     assert.deepEqual([git(worktree, 'rev-parse', 'HEAD^').trim(), git(worktree, 'status', '--porcelain'), await readFile(join(worktree, 'other.txt'), 'utf8')], [git(at.origin, 'rev-parse', 'main').trim(), '', 'more\n']);

@@ -45,8 +45,8 @@
 //   hand-over effect records, or the end of the flow; handover: its outcome.
 // A proved rebase conflict at Commit stays there while it is resolved (src/execution/workflow-commit-conflict.ts, never
 // through this gate); its resolution's plain decision back to the review round begins the fresh round here (conflictReview).
-// A commit or a hand-over that did not succeed goes the classic way (a conflict turn, a review again,
-// the hand-over's refusal): the run is pinned (delivery), ADR 0006's delivery exception. A job not on the workflow engine, a pinned
+// A commit or a hand-over that did not succeed ends its attempt, and nothing is decided on it (ADR 0006's delivery
+// exception): its classic outcome stands, and the run goes on from there (gate). A job not on the workflow engine, a pinned
 // run and one a missed command's classic handler is about to pin (Core.pinOnFirstChange) let the
 // classic continuation run unchanged. A boundary whose decision was applied but whose continuation
 // was cut off follows that decision again (never deciding twice), and a step the boundary passes
@@ -78,7 +78,7 @@ import { type ResultStatus, SKIPPED } from '../workflow-conditions.js';
 import type { EffectiveWorkflow } from '../workflow.js';
 import { type DeliveryAttempt } from './delivery-effects.js';
 import { type ClassicStop, jobEngine, runEngine, workflowStop } from './workflow-dispatch.js';
-import { contextOf, pinClassic, RECOVERY_INVALID, stopInvalidRecovery, validateRecovery, type WorkflowPorts } from './workflow-dispatch-recovery.js';
+import { contextOf, RECOVERY_INVALID, stopInvalidRecovery, validateRecovery, type WorkflowPorts } from './workflow-dispatch-recovery.js';
 import { stagedApply, stopLostJoinProof } from './e2e-baseline.js';
 import { carryProvedChecks, continuedFrom, FLOOR_UNMET, interruptedChecks, pinOf, retriedOf, staleCheck } from './workflow-command-adapters.js';
 import { journalPublishes, roundJoin, stepHandler, usageKeysOf } from './workflow-dispatch-adapters.js';
@@ -90,7 +90,7 @@ import { reviewHold } from './workflow-design-proof.js';
 import { visualOutcome } from './workflow-visual.js';
 import { enterGuardFix, guardFixStep, takesGuardFix } from './workflow-guard-fix.js';
 import { decisionRequestFor } from './workflow-decisions.js';
-import { dismissedToCommit, lastReviewTriageDue, triageHold } from './workflow-last-review-triage.js';
+import { commitDue, lastReviewTriageDue, triageHold } from './workflow-last-review-triage.js';
 import { ownedImplementerSession } from '../agent-scratch.js';
 import { gateFacts, bindStep, stepRan } from './workflow-gate-reads.js';
 
@@ -125,7 +125,7 @@ export interface GateAnswer {
   onWorktree?: true;
 }
 
-// The action handlers of the delivery steps whose classic outcome is authoritative (#unbound).
+// The action handlers of the delivery steps whose classic outcome is authoritative (#complete).
 const DELIVERY_HANDLERS: readonly string[] = ['commit', 'handover'];
 
 // The handler of the child a boundary completes in a parallel group.
@@ -247,8 +247,8 @@ export class WorkflowSteps {
       return this.#republish(job, workflow, checkpoint, last.id, last.decision, boundary, stop);
     }
     if (last !== null && (await journalPublishes(job, last.id))) return go; // a journaled replay: its saved state change publishes this decision
-    // A dismissal's MR preparation replayed (the cursor at the commit the triage's decision routes to): its checks and capture go on; the MR text's gate begins the commit's attempt, the guarded destination.
-    if (attempt === null && ['tests', 'e2e', 'dashboard_screenshots', 'mr_text'].includes(boundary) && dismissedToCommit(workflow, checkpoint)) return boundary !== 'mr_text' ? go : this.#republish(job, workflow, await store.beginAttempt(positionOf(checkpoint), new Date().toISOString(), usageKeysOf(workflow, checkpoint.position.stepId)), last!.id, last!.decision, boundary, stop);
+    // MR preparation replayed with the commit due (commitDue: a dismissal's, a Retry's): its checks and capture go on; the MR text's gate begins the commit's attempt, the guarded destination.
+    if (['tests', 'e2e', 'dashboard_screenshots', 'mr_text'].includes(boundary) && commitDue(workflow, checkpoint)) return boundary !== 'mr_text' ? go : this.#republish(job, workflow, await store.beginAttempt(positionOf(checkpoint), new Date().toISOString(), usageKeysOf(workflow, checkpoint.position.stepId)), last!.id, last!.decision, boundary, stop);
     const passing = attempt !== null && checkpoint.attempts[attempt]?.disposition === 'active' && (!endsHere(workflow, checkpoint.position.stepId, boundary) || handlerOf(workflow, checkpoint.position.stepId) === 'last_review_triage')
       ? await stepRan(this.#ports, job, workflow, checkpoint.position.stepId, boundary, checkpoint.attempts[attempt]!.startedAt) : undefined;
     if (passing?.wait === true) return { go: false, job, wait: waitedAt(handlerOf(workflow, checkpoint.position.stepId)), attempt: { id: attempt!, startedAt: checkpoint.attempts[attempt!]!.startedAt } }; // the review at the cursor has not run for its attempt: the boundary launches it
@@ -258,7 +258,7 @@ export class WorkflowSteps {
       const facts = await gateFacts(this.#ports, job, outcome, boundary, stop, { workflow, checkpoint });
       const stepId = checkpoint.position.stepId;
       const result: WorkflowResult = { stepId, attempt: attempt!, status: passing.status, findings: passing.findings ?? [] };
-      if (!(await bindStep(this.#ports, job, store, checkpoint, attempt!, stepId))) return this.#unbound(job, workflow, checkpoint, stepId, boundary, stop);
+      if (!(await bindStep(this.#ports, job, store, checkpoint, attempt!, stepId))) return this.#unbound(job, checkpoint, stepId, boundary, stop);
       const done = await completeHooked(this.#ports, job, store, attempt!, result, true, async (hooked) => store.completeAttempt(hooked.result, await stepUsage(this.#ports.store.jobs, job, store, workflow, attempt!, boundary), completion(hooked, facts)));
       if (done.kind !== 'done' || done.failed) return this.#halted(job, done, boundary, checkpoint);
       checkpoint = done.checkpoint;
@@ -277,12 +277,12 @@ export class WorkflowSteps {
       return { go: false, job: (await this.#ports.store.jobs.read(job.workspace, job.ticket)) ?? job };
     }
     if ((boundary === 'commit' || boundary === 'handover') && outcome.status !== 'pass') {
-      // A commit or a hand-over that did not succeed goes the classic way, pinned: ADR 0006's
-      // delivery exception (classic delivery and its recovery on both engines). Its result is bound when
-      // found; the pinned run routes nothing on it either way.
+      // A commit or a hand-over that did not succeed: its attempt ends with that status, its result bound when
+      // found, and nothing is decided on it. The classic outcome stands (the job's stop, or ready without the
+      // hand-over); a Retry (putPreparationBack), a message or a change asked for goes on from this position.
       await bindStep(this.#ports, job, store, checkpoint, attempt, checkpoint.position.stepId);
-      checkpoint = await store.completeAttempt({ stepId: checkpoint.position.stepId, attempt, status: outcome.status, findings: [] }, {});
-      return { go: true, job: await pinClassic(this.#ports, job, 'delivery') };
+      await store.completeAttempt({ stepId: checkpoint.position.stepId, attempt, status: outcome.status, findings: [] }, {});
+      return go;
     }
     const facts = await gateFacts(this.#ports, job, outcome, boundary, stop, { workflow, checkpoint });
     const settled = await this.#complete(job, store, workflow, checkpoint, attempt, boundary, outcome, facts);
@@ -291,7 +291,7 @@ export class WorkflowSteps {
       return this.#halted(job, settled.halt, boundary, checkpoint);
     }
     if (settled.unbound !== undefined) {
-      return this.#unbound(job, workflow, checkpoint, settled.unbound, boundary, stop);
+      return this.#unbound(job, checkpoint, settled.unbound, boundary, stop);
     }
     if (settled.decision === undefined) {
       return go;
@@ -310,7 +310,8 @@ export class WorkflowSteps {
     const join = checkpoint.joins?.[attempt];
     if (join === undefined) {
       const usage = () => this.#usage(job, store, workflow, attempt, boundary); // read once its result is bound
-      if (outcome.unpublished !== true && !(await bindStep(this.#ports, job, store, checkpoint, attempt, stepId, outcome.attempt))) {
+      // A delivery step's classic outcome stands without its result too (ADR 0006's delivery exception): routed on unbound.
+      if (outcome.unpublished !== true && !(await bindStep(this.#ports, job, store, checkpoint, attempt, stepId, outcome.attempt)) && !DELIVERY_HANDLERS.includes(handlerOf(workflow, stepId) ?? '')) {
         return { checkpoint, id: '', unbound: stepId };
       }
       // The step's after hooks on its bound result (none for one that never ran): the effective result, its receipts and a failure's request completed in one write (a standalone e2e step's comparison too).
@@ -596,12 +597,8 @@ export class WorkflowSteps {
 
   // A completed attempt or child whose result bindStep could not bind is not routed on: the job stops
   // (result_mismatch: workflow_result_mismatch, the other row): a non-delivery step (the Implementer's
-  // turns, the reviews, the simplification pass, the checks, the MR text, the last review). For a
-  // delivery step (the commit, the hand-over) the classic outcome is authoritative (ADR 0006's
-  // delivery exception): the run is pinned (delivery) and the classic continuation goes on, routed on
-  // by nothing of the workflow's.
-  async #unbound(job: Job, workflow: EffectiveWorkflow, checkpoint: WorkflowCheckpointV1, stepId: string, boundary: Boundary, stop: ClassicStop): Promise<GateAnswer> {
-    if (DELIVERY_HANDLERS.includes(handlerOf(workflow, stepId) ?? '')) return { go: true, job: await pinClassic(this.#ports, job, 'delivery') };
+  // turns, the reviews, the simplification pass, the checks, the MR text, the last review).
+  async #unbound(job: Job, checkpoint: WorkflowCheckpointV1, stepId: string, boundary: Boundary, stop: ClassicStop): Promise<GateAnswer> {
     const stopped: Extract<WorkflowDecision, { kind: 'needs_human' }> = { source: positionOf(checkpoint), findings: [], iterationDelta: 0, kind: 'needs_human', at: stepId, reason: { code: 'result_mismatch' } };
     return { go: false, job: await this.#stop(job, stopped, boundary, stop) };
   }
@@ -672,7 +669,7 @@ export class WorkflowSteps {
         return { go: true, job: current, ...(['commit', 'handover'].includes(handlerOf(workflow, decision.to) ?? '') ? { attempt: { id: begun, startedAt: at } } : {}) };
       }
       const result: WorkflowResult = { stepId: decision.to, attempt: begun, status: ran.status, findings: ran.findings ?? [] };
-      if (!(await bindStep(this.#ports, current, store, checkpoint, begun, decision.to))) return this.#unbound(current, workflow, checkpoint, decision.to, boundary, stop);
+      if (!(await bindStep(this.#ports, current, store, checkpoint, begun, decision.to))) return this.#unbound(current, checkpoint, decision.to, boundary, stop);
       const done = await completeHooked(this.#ports, current, store, begun, result, true, async (hooked) => store.completeAttempt(hooked.result, await this.#usage(current, store, workflow, begun, boundary), completion(hooked, facts)));
       if (done.kind !== 'done' || done.failed) {
         return this.#halted(current, done, boundary, checkpoint);

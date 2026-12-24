@@ -41,9 +41,9 @@
 //    when a group attempt completed before its decision was kept. A join that cannot finish on its
 //    proof (the caller's lostJoinProof) ends the recovery (proof_lost) before any child is replaced
 //    or left running, and where its evaluation stays pending. A delivery step (isDelivery) that
-//    did not complete, alone or a group's child, is never replaced or retried: an active one is
-//    marked interrupted, the run is pinned to classic (superseded: delivery) and the step goes the
-//    classic way (delivery_interrupted), whatever ownedElsewhere says.
+//    did not complete, alone or a group's child, is never replaced or retried here: an active one is
+//    marked interrupted and the step left to the caller's recovery (delivery_interrupted), whatever
+//    ownedElsewhere says.
 // 4b. With ownedElsewhere (another engine runs the steps): an active attempt, a group's included
 //    while a child is unsettled, is left as it is (running), and step 5 and an interrupted attempt
 //    allocate nothing (dispatch); stops, releases, staged decisions and settled joins replay as above.
@@ -90,8 +90,8 @@ export interface RecoveryOptions {
   manualReset?: WorkflowPosition;
   // The user's resolution of an effect that stopped the job.
   effectResolution?: { key: string; attempt: string; proof: { kind: 'present'; receipt: EffectReceipt } | { kind: 'absent' } };
-  // Whether a step is a delivery step (commit, hand-over, push): one that did not complete pins the
-  // run and goes the classic way (delivery_interrupted), never a new attempt. Absent: none is.
+  // Whether a step is a delivery step (commit, hand-over, push): one that did not complete is marked
+  // interrupted (delivery_interrupted), never given a new attempt here. Absent: none is.
   isDelivery?(stepId: string): boolean;
   // The steps run by another engine than the caller's (the classic parts): an active attempt, or a
   // join with an unsettled child, is left as it is (running), and a position without an attempt (or
@@ -228,7 +228,7 @@ export async function recoverWorkflow(store: WorkflowCheckpointStore, options: R
     const open = (candidate: string): boolean => attempts[candidate] !== undefined && attempts[candidate].disposition !== 'completed' && options.isDelivery?.(attempts[candidate].stepId) === true;
     const delivery = join === undefined ? (open(attempt) ? attempt : undefined) : Object.values(join.childAttempts).find(open);
     if (delivery !== undefined) {
-      return pinDelivery(store, checkpoint, delivery, options);
+      return interruptDelivery(store, checkpoint, delivery, options);
     }
     if (join !== undefined && (await lostProof(checkpoint, attempt, options))) {
       return { kind: 'proof_lost', checkpoint };
@@ -298,7 +298,7 @@ async function replayJoin(store: WorkflowCheckpointStore, start: WorkflowCheckpo
       continue;
     }
     if (options.isDelivery?.(childId) === true) {
-      return pinDelivery(store, checkpoint, current, options);
+      return interruptDelivery(store, checkpoint, current, options);
     }
     // An active child interrupted first, its usage settled once; its replacement passes the budget
     // guard, whose stop holds the group (budget:<child attempt>).
@@ -326,15 +326,14 @@ async function replayJoin(store: WorkflowCheckpointStore, start: WorkflowCheckpo
 }
 
 // A delivery step that did not complete (ADR 0006's delivery exception): an active attempt marked
-// interrupted (its usage settled once, with interruptedUsage when it names it), then the run pinned
-// to classic (superseded: delivery), and the step left to the classic recovery; never a new attempt.
-async function pinDelivery(store: WorkflowCheckpointStore, start: WorkflowCheckpointV1, attempt: string, options: RecoveryOptions): Promise<RecoveryOutcome> {
+// interrupted (its usage settled once, with interruptedUsage when it names it), and the step left to
+// the classic recovery; never a new attempt.
+async function interruptDelivery(store: WorkflowCheckpointStore, start: WorkflowCheckpointV1, attempt: string, options: RecoveryOptions): Promise<RecoveryOutcome> {
   let checkpoint = start;
   if (checkpoint.attempts[attempt]!.disposition === 'active') {
     const usage = options.interruptedUsage?.attempt === attempt ? options.interruptedUsage.usage : {};
     checkpoint = await store.interruptAttempt(attempt, usage);
   }
-  checkpoint = await store.supersede('delivery');
   return { kind: 'delivery_interrupted', checkpoint, stepId: checkpoint.attempts[attempt]!.stepId, attempt };
 }
 

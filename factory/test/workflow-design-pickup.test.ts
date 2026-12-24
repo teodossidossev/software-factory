@@ -289,11 +289,6 @@ for (const crash of ['published', 'bound', 'completed', 'staged', 'applied'] as 
       await cutBack(at, crash);
       at.served = await serve(at.env);
       const job = await at.settled();
-      if (crash === 'applied') {
-        // Between the decision and the commit's attempt, as at any delivery step: the interrupted delivery's own stop, nothing committed.
-        assert.deepEqual([job.state, job.error?.code, job.prepared_commit, job.workflow_superseded], ['needs_human', 'mr_serve_restarted', null, 'delivery']);
-        return;
-      }
       assert.deepEqual([job.state, job.error, job.workflow_superseded], ['ready_for_human_review', undefined, undefined]);
       const checkpoint = await checkpointIn(at.dir);
       assert.deepEqual([stepAttempts(checkpoint, 'design_review'), proofs(checkpoint).map((proof) => proof.outcome), checkpoint.delivered_commit?.oid], [crash === 'published' ? ['interrupted', 'completed'] : ['completed'], ['pass'], job.prepared_commit]);

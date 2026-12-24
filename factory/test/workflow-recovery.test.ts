@@ -715,14 +715,14 @@ test('steps owned elsewhere: an active attempt, a join with an unsettled child, 
   assert.deepEqual(checkpointOf(joined).decisions.applied.filter((id) => id.startsWith('join:')), [`join:${group}`]);
 });
 
-test('a delivery step that did not complete, alone or as a group\'s child, owned elsewhere or not, is never retried: marked interrupted once, the run pinned (delivery)', async () => {
+test('a delivery step that did not complete, alone or as a group\'s child, owned elsewhere or not, is never retried: marked interrupted once, the run left where it is', async () => {
   for (const ownedElsewhere of [false, true]) {
     const store = await job(grouped());
     const a = readyAt(await recover(store), 'a');
     const outcome = await recover(store, { isDelivery: (stepId) => stepId === 'a', ownedElsewhere, interruptedUsage: { attempt: a, usage: { claude: 0.5 } } });
     assert.deepEqual([outcome.kind, (outcome as { stepId: string }).stepId, (outcome as { attempt: string }).attempt], ['delivery_interrupted', 'a', a]);
-    const pinned = checkpointOf(outcome);
-    assert.deepEqual([pinned.attempts[a]!.disposition, pinned.superseded, pinned.usage.claude_usd.total, Object.keys(pinned.attempts).length], ['interrupted', 'delivery', 0.5, 1]);
+    const marked = checkpointOf(outcome);
+    assert.deepEqual([marked.attempts[a]!.disposition, marked.superseded, marked.usage.claude_usd.total, Object.keys(marked.attempts).length], ['interrupted', undefined, 0.5, 1]);
     // Again: the same outcome, no new attempt, usage counted once.
     const bytes = await bytesOf(store);
     const again = await recover(store, { isDelivery: (stepId) => stepId === 'a', ownedElsewhere, interruptedUsage: { attempt: a, usage: { claude: 0.5 } } });
@@ -738,7 +738,7 @@ test('a delivery step that did not complete, alone or as a group\'s child, owned
   const child = await recover(store, { isDelivery: (stepId) => stepId === 'c2', ownedElsewhere: true });
   assert.deepEqual([child.kind, (child as { stepId: string }).stepId, (child as { attempt: string }).attempt], ['delivery_interrupted', 'c2', c2]);
   const after = checkpointOf(child);
-  assert.deepEqual([after.attempts[c2]!.disposition, after.attempts[group]!.disposition, after.joins![group]!.childAttempts.c2, after.superseded], ['interrupted', 'active', c2, 'delivery']);
+  assert.deepEqual([after.attempts[c2]!.disposition, after.attempts[group]!.disposition, after.joins![group]!.childAttempts.c2, after.superseded], ['interrupted', 'active', c2, undefined]);
 });
 
 // The budget fuse (src/workflow-budget.ts, src/workflow-checkpoint-budget.ts): a fuse whose Claude

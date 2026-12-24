@@ -353,7 +353,7 @@ export async function leaveHold(ports: WorkflowPorts, job: Job | undefined, give
     return undefined;
   }
   if (!held) {
-    return atPreparationStop(job, recovery.snapshot.payload.workflow, recovery.checkpoint) ? retryPreparation(ports, job, recovery, recovery.checkpoint, guard) : undefined;
+    return atPreparationStop(job) ? retryPreparation(ports, job, recovery, recovery.checkpoint, guard) : undefined;
   }
   const { jobs } = ports.store;
   const dir = jobs.dir(job.workspace, job.ticket);

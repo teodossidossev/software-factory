@@ -622,7 +622,7 @@ async function frozen(jobs: JobStore, ticket: string): Promise<void> {
   await writeWorkflowSnapshot(jobs.dir('app', ticket), Buffer.from(JSON.stringify({ digest: workflowSnapshotDigest(payload), payload })));
 }
 
-test('readyStep: a hand-over whose gate does not go (its recovery data no longer matches) keeps the classic outcome through the real Core.transition: handed_over, the run pinned (delivery)', async () => {
+test('readyStep: a hand-over whose gate does not go (its recovery data no longer matches) keeps the classic outcome through the real Core.transition: handed_over, nothing pinned', async () => {
   const root = await tempDir('handover');
   const repo = join(root, 'repo');
   const git = (...args: string[]): string => execFileSync('git', ['-C', repo, '-c', 'user.name=t', '-c', 'user.email=t@example.com', ...args], { encoding: 'utf8' }).trim();
@@ -668,7 +668,7 @@ test('readyStep: a hand-over whose gate does not go (its recovery data no longer
       },
     }, preparing, repo, workspace, 'feat(H-1): Hand it over\n\nThe change.\n');
     const done = (await core.jobs.read('app', 'H-1'))!;
-    assert.deepEqual([done.state, done.workflow_superseded, done.engine, done.handover], ['handed_over', 'delivery', 'workflow', handover]);
+    assert.deepEqual([done.state, done.workflow_superseded, done.engine, done.handover], ['handed_over', undefined, 'workflow', handover]);
     assert.equal(changes.at(-1), 'preparing_mr>handed_over');
   } finally {
     await held.held.release();

@@ -2411,12 +2411,13 @@ test('a snapshot\'s resolved_limits read back: a nonempty list of registered lim
   assert.throws(() => read(['review_max_turns'], 'classic'), { code: 'snapshot_malformed' });
 });
 
-test('ADR 0006, Snapshot and restart: the delivery exception stays as it was, followed by the dated approval of the rebase conflict at Commit on the workflow engine, its pickup stop and its holds\' Restart and Abort', async () => {
+test('ADR 0006, Snapshot and restart: an interrupted commit or hand-over gets no new attempt and the run stays on the workflow, followed by the dated approval of the rebase conflict at Commit on the workflow engine, now whatever Say routes the workflow has, its pickup stop and its holds\' Restart and Abort', async () => {
   const adr = (await readFile(join(PACKAGE, '..', 'docs', 'adr', '0006-workflow-engine.md'), 'utf8')).replace(/\s+/g, ' ');
   const paragraph = adr.slice(adr.indexOf('**Snapshot and restart.**'), adr.indexOf('**Switch and rollback**'));
-  const kept = 'Delivery steps (commit, hand-over, push) are the exception for now (amended 2026-12-12, coordinator default): on both engines they use classic\'s delivery and its recovery, so an interrupted delivery step goes the classic way (a stop for the user or the hand-over repair) instead of a new attempt; exact resume for delivery waits for a later ticket if a canary shows the need.';
+  const kept = 'Delivery steps (commit, hand-over, push) are the exception for now (amended 2026-12-12, coordinator default): on both engines they use classic\'s delivery and its recovery, so a restart never gives an interrupted delivery step a new attempt. An interrupted commit stops the job, and an interrupted hand-over is undone or stops the job, as on classic, and the run stays on the workflow (SF-499-2).';
   const added = [
     'The user approved on 2026-12-21, in the split of SF-472 into SF-472-1 and SF-472-2, that a proved rebase conflict at Commit on a workflow run with the stock conflict Say routes resolves on the workflow engine and returns to review on success.',
+    'Since the decision of 2026-12-23 it resolves there whatever Say routes the workflow has (SF-499-2).',
     'Pickup in SF-472-1 stops at `workflow_recovery_invalid` when it finds `commit-conflict.json` and leaves the worktree and record in place.',
     'In this part, a sandbox or sign-in hold of that conflict turn offers Restart and Abort without a Retry decision request.',
   ];

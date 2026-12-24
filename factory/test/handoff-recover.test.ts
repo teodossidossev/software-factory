@@ -51,6 +51,12 @@ async function packageMatches(jobs: JobStore, ticket: string): Promise<boolean> 
     && found.run === current.created_at && found.iteration === current.iteration;
 }
 
+// The files the patch of an iteration changes.
+async function patchFiles(jobs: JobStore, ticket: string, iteration: number): Promise<string[]> {
+  const patch = (await jobs.readIteration('app', ticket, iteration)).patch.toString('utf8');
+  return [...patch.matchAll(/^diff --git a\/(\S+) /gm)].map((match) => match[1]!).sort();
+}
+
 test('recover(): a hand-over cut off after the checkout switch goes back to ready_for_human_review with the checkout on main and the worktree on the branch; a cut-off Ask for changes leaves the edits in the worktree, needs_human ask_interrupted', async () => {
   const env = await newEnv('handrecover', { SF_HANDOFF: 'checkout' });
   const repo = await newRepo(env, 'handrecover-repo', true);
@@ -177,7 +183,7 @@ test('a needs_human after a failed push is approvable with the worktree kept and
   await stop(s.served);
 });
 
-test('recover() of a hand-over it cannot undo safely: needs_human handover_interrupted with the checkout untouched; no turn runs while the checkout holds the branch (branch_in_checkout), and once it lets go the detached worktree is put back on the branch and the turn runs', async () => {
+test('recover() of a hand-over it cannot undo safely: needs_human handover_interrupted with the checkout untouched; no turn runs while the checkout holds the branch (branch_in_checkout), and once it lets go the branch goes forward to the job\'s commit, the detached worktree is put back on it and the turn goes on from the first change', async () => {
   const env = await newEnv('handunsafe', { SF_HANDOFF: 'checkout' });
   const repo = await newRepo(env, 'handunsafe-repo', true);
   const jobs = new JobStore(env.state);
@@ -223,15 +229,64 @@ test('recover() of a hand-over it cannot undo safely: needs_human handover_inter
   assert.equal((await fakeLog(env)).length, 2);
 
   // The user switches the checkout away (main is at B, the edit comes along): the turn runs in the
-  // worktree, which is on the branch again.
+  // worktree, which is on the branch again, at the job's commit.
   git(repo, 'switch', '-q', 'main');
+  assert.equal(rev(repo, branch), cut.handover!.base);
   const said = await runCli(env, ['say', 'app', 'X-1', 'go', 'on']);
   assert.equal(said.code, 0, said.stdout + said.stderr);
   assert.equal(git(worktree, 'symbolic-ref', '-q', 'HEAD').trim(), `refs/heads/${branch}`);
   await waitFor(served, 'X-1', 'awaiting_review', 2);
   assert.equal((await fakeLog(env)).at(-1)!.cwd, worktree);
+  assert.equal(rev(repo, branch), cut.prepared_commit);
+  assert.equal(await readFile(join(worktree, 'README.md'), 'utf8'), 'unsafe\n');
+  assert.deepEqual(await patchFiles(jobs, 'X-1', 2), ['README.md', 'after.txt']);
+  // The user's edit is still theirs, in the checkout.
+  assert.equal(await readFile(join(repo, 'README.md'), 'utf8'), 'unsafe, and edited by the user\n');
   await stop(served);
 });
+
+for (const kept of [true, false]) {
+  test(`recover() of a hand-over cut off with the branch at the base, after the user switched the checkout back, the worktree ${kept ? 'still there, detached' : 'gone'}: ready with handover_interrupted, the branch and the worktree at the job's commit, and a message keeps both changes`, async () => {
+    const name = kept ? 'handback-kept' : 'handback-gone';
+    const env = await newEnv(name, { SF_HANDOFF: 'checkout' });
+    const repo = await newRepo(env, `${name}-repo`, true);
+    const jobs = new JobStore(env.state);
+    let served = await serve(env);
+    let s: Setup = { env, repo, origin: '', served, jobs };
+    await script(env, [
+      { write: { 'README.md': 'first\n' }, text: 'iteration 1' }, mrTurn('B-1'),
+      { write: { 'after.txt': 'after\n' }, text: 'iteration 2' },
+    ]);
+    await toClean(s, 'B-1');
+    await waitFor(served, 'B-1', 'handed_over');
+    await stop(served);
+    const branch = 'B-1-hand-it-over';
+    const worktree = worktreeOf(env, 'B-1');
+    const cut = (await jobs.read('app', 'B-1'))!;
+    if (kept) {
+      git(repo, 'worktree', 'add', '-q', '--detach', worktree, cut.prepared_commit!);
+    }
+    assert.equal(await exists(worktree), kept);
+    await jobs.write({ ...cut, state: 'preparing_mr', worktree, handover: { ...cut.handover!, step: 'handing_over' } });
+    // main is at the base, so the job's change comes along and stays in the checkout.
+    git(repo, 'switch', '-q', 'main');
+    assert.equal(rev(repo, branch), cut.handover!.base);
+    served = await serve(env);
+    s = { ...s, served };
+    await waitState(s, 'B-1', 'ready_for_human_review');
+    const ready = await job(s, 'B-1');
+    assert.deepEqual([ready.handoff_skipped?.code, ready.handover, ready.worktree], ['handover_interrupted', undefined, worktree]);
+    assert.deepEqual([rev(repo, branch), rev(worktree, 'HEAD'), head(worktree)], [cut.prepared_commit, cut.prepared_commit, `refs/heads/${branch}`]);
+    assert.equal(git(worktree, 'status', '--porcelain'), '');
+    assert.deepEqual([head(repo), status(repo)], ['refs/heads/main', ' M README.md\n']);
+
+    const said = await runCli(env, ['say', 'app', 'B-1', 'go', 'on']);
+    assert.equal(said.code, 0, said.stdout + said.stderr);
+    await waitFor(served, 'B-1', 'awaiting_review', 2);
+    assert.deepEqual(await patchFiles(jobs, 'B-1', 2), ['README.md', 'after.txt']);
+    await stop(served);
+  });
+}
 
 // The config lock Claude Code's sandbox leaves in the checkout's Git directory (SF-085): empty and
 // read-only, as the sandbox makes it; a held lock is not empty.

@@ -14,7 +14,8 @@ import type { Handover } from './jobs.js';
 import { rebaseInProgress, worktreesOn } from './mr.js';
 import { reviewBase } from './review-base.js';
 import { TASK_DIR } from './task-file.js';
-import { addWorktree, registeredWorktrees, removeWorktree, setAside } from './worktree.js';
+import { addWorktree, forwardBranch, isAncestor, registeredWorktrees, removeWorktree, setAside } from './worktree.js';
+export { isAncestor };
 
 // The saved refs of a ticket: the job's commit, and the checkout at Ask for changes.
 export const savedRef = (ticket: string): string => `refs/factory/${ticket}`;
@@ -100,7 +101,7 @@ export function commitMessagePath(checkout: string, ticket: string): Promise<str
   return gitPath(checkout, `factory/${ticket}.commit-msg`);
 }
 
-// The line of a quiet Git read, or undefined without one. strict (finishAsk and its steps): only Git's own
+// The line of a quiet Git read, or undefined without one. strict (finishAsk and its steps, switchBack): only Git's own
 // "none" is undefined, exit code 1 without output; any other failure is no answer (handover_failed).
 async function lineOrNone(cwd: string, args: string[], strict: boolean): Promise<string | undefined> {
   const result = await git(cwd, args);
@@ -218,10 +219,10 @@ async function liveWorktree(checkout: string, path: string | null): Promise<bool
   return path !== null && (await pathExists(path)) && (await registeredWorktrees(checkout)).includes(path);
 }
 
-// Before an Implementer turn: no job runs while the user's checkout holds its branch. The branch must not be checked out
-// in the checkout, and the job's worktree must be on it: a detached one (a hand-over cut off, a worktree that could not be
-// removed) is switched back to it, which Git refuses while another checkout has the branch. branch_in_checkout otherwise.
-// A missing worktree, or one with a rebase in progress (MR preparation aborts it), is left to the caller.
+// Before an Implementer turn: the branch must not be checked out in the user's checkout, and the job's worktree must be on
+// it: a detached one (a hand-over cut off, a worktree that could not be removed) is switched back to it, which Git refuses
+// while another checkout has the branch. branch_in_checkout otherwise, handover_failed when Git cannot read the detached
+// one's commit or the saved one. A missing worktree, or one in a rebase (MR preparation aborts it), is left to the caller.
 export async function checkBranchFree(checkout: string, worktree: string | null, branch: string, ticket: string): Promise<void> {
   if (!(await branchFree(checkout, worktree, branch, ticket))) {
     await switchBack(worktree!, branch, ticket);
@@ -245,11 +246,15 @@ export async function branchFree(checkout: string, worktree: string | null, bran
   return ref !== undefined || (await rebaseInProgress(worktree));
 }
 
-// A detached worktree switched back to the job's branch (checkBranchFree).
+// A detached worktree switched back to the job's branch (checkBranchFree). One at the saved commit (a hand-over cut off)
+// first takes the branch forward to it, so the switch does not put the base's files over the job's (forwardBranch).
 async function switchBack(worktree: string, branch: string, ticket: string): Promise<void> {
-  const switched = await git(worktree, ['switch', '-q', branch]);
-  if (switched.code !== 0) {
-    throw new FactoryError('branch_in_checkout', `${ticket}: the job's worktree could not be put back on ${branch} (${switched.stderr.trim().slice(0, 300)}); the Implementer does not work on the job until it is. Fix it in the worktree (sf status shows its path), then try again.`);
+  const at = await revParse(worktree, 'HEAD', true);
+  const cutOff = at !== undefined && at === (await revParse(worktree, savedRef(ticket), true));
+  const refused = (cutOff ? await forwardBranch(worktree, branch, at) : undefined)
+    ?? await git(worktree, ['switch', '-q', branch]).then(({ code, stderr }) => (code === 0 ? undefined : stderr.trim()));
+  if (refused !== undefined) {
+    throw new FactoryError('branch_in_checkout', `${ticket}: the job's worktree could not be put back on ${branch} (${refused.slice(0, 300)}); the Implementer does not work on the job until it is. Fix it in the worktree (sf status shows its path), then try again.`);
   }
 }
 
@@ -409,8 +414,8 @@ async function undo(ticket: string, branch: string, reattach: () => Promise<void
 // The repair of a hand-over that sf serve's restart cut off (recover(), step handing_over): undone
 // when it is safe, that is the checkout on the branch or at S on no branch, holding exactly S, its added
 // files staged or not, and the branch at B or S (the branch moved back to S only from B, the checkout
-// switched back), or still on what it was on; then the config restored and the worktree on the branch. Returns
-// false, with the checkout untouched, when it is not safe: a branch that holds any other commit keeps it.
+// switched back), or on what it was on before (a branch behind S goes forward to it, not safe when Git cannot do that);
+// then the config restored and the worktree on the branch. False when not safe; a branch with another commit keeps it.
 export async function undoHandover(checkout: string, worktree: string, ticket: string, handover: Handover): Promise<boolean> {
   const ref = await currentRef(checkout);
   const { saved, base } = handover;
@@ -431,7 +436,7 @@ export async function undoHandover(checkout: string, worktree: string, ticket: s
     const onPrevious = 'branch' in handover.previous
       ? ref === `refs/heads/${handover.previous.branch}`
       : ref === undefined && (await revParse(checkout, 'HEAD')) === handover.previous.commit;
-    if (!onPrevious) {
+    if (!onPrevious || (await forwardBranch(checkout, handover.branch, saved)) !== undefined) {
       return false;
     }
   }
@@ -717,11 +722,6 @@ export async function takeBack(checkout: string, worktree: string, ticket: strin
   }
   await restoreConfig(checkout, ticket, handover);
   await attachWorktree(checkout, worktree, branch);
-}
-
-// Whether ancestor is an ancestor of commit (or the same commit).
-export async function isAncestor(cwd: string, ancestor: string, commit: string): Promise<boolean> {
-  return (await git(cwd, ['merge-base', '--is-ancestor', ancestor, commit])).code === 0;
 }
 
 // After the factory pushed the saved commit of a branch the user did not commit on: the branch on S (the working tree

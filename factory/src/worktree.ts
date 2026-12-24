@@ -120,6 +120,46 @@ export async function deleteBranch(checkout: string, branch: string): Promise<st
   return result.code === 0 ? undefined : `git branch -D ${branch} failed: ${result.stderr.trim().slice(0, 500)}`;
 }
 
+const ancestryArgs = (ancestor: string, commit: string): string[] => ['merge-base', '--is-ancestor', ancestor, commit];
+
+// Whether ancestor is an ancestor of commit (or the same commit); false when Git cannot say, too.
+export async function isAncestor(cwd: string, ancestor: string, commit: string): Promise<boolean> {
+  return (await runGit(cwd, ancestryArgs(ancestor, commit))).code === 0;
+}
+
+// Without these options, a fetch can do more than move the branch (FETCH_HEAD, tags, pruning, submodules, maintenance, the
+// commit-graph).
+const ONLY_THE_BRANCH = ['--no-write-fetch-head', '--no-tags', '--no-prune', '--no-recurse-submodules', '--no-auto-maintenance', '--no-write-commit-graph'];
+
+// Moves the branch forward to commit, when the commit contains the branch's tip and is not that tip. A branch
+// that is missing, stands there already, or has a commit that commit does not contain, stays as it is: undefined, as
+// after the move. Git's words when Git cannot read the tip or compare the two, or refuses the move. The move is a
+// fetch from the repository itself, which is fast-forward only and replaces only the tip it checked, so a commit made
+// on the branch meanwhile stays; and Git refuses it while any worktree uses the branch (checked out, in a rebase or a
+// bisect). --show-forced-updates: with fetch.showForcedUpdates off, Git would skip the fast-forward check.
+export async function forwardBranch(cwd: string, branch: string, commit: string): Promise<string | undefined> {
+  let tip: string | null;
+  try {
+    tip = await tipOf(cwd, branch);
+  } catch (error) {
+    return message(error);
+  }
+  if (tip === null || tip === commit) {
+    return undefined;
+  }
+  const args = ancestryArgs(tip, commit);
+  const compared = await runGit(cwd, args);
+  // Git's own "no" is exit code 1 without a word; with a commit it could not read, it can be 1 too.
+  if (compared.code === 1 && compared.stderr.trim() === '') {
+    return undefined;
+  }
+  if (compared.code !== 0) {
+    return gitError(args, compared).message;
+  }
+  const moved = await runGit(cwd, ['fetch', '--show-forced-updates', ...ONLY_THE_BRANCH, '.', `${commit}:refs/heads/${branch}`]);
+  return moved.code === 0 ? undefined : moved.stderr.trim() || `git fetch could not move ${branch}`;
+}
+
 // ------------------------------------------------------------------ Restart's reversible retirement
 
 // A Restart's old worktree and branch set aside under reserved names, so the new run can take the

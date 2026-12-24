@@ -2041,6 +2041,8 @@ function entryBody(entry: ShownEntry, open: boolean): Array<Node | string> {
       const error = typeof entry.error === 'string' ? entry.error.split('\n')[0] : null;
       return [button('line', error !== null ? `Last review failed: ${error}` : `Last review: ${counted(entry.comments ?? 0, 'comment')}`, { lr: `panel:${entry.it}` })];
     }
+    case 'own_step':
+      return [ownStepBlock(entry)];
     case 'user': {
       const block = el('div', 'block you');
       const text = el('div', 'prose');

@@ -100,7 +100,7 @@ export const STOPS = {
   // sf retry once that ticket is ready again.
   builds_on_not_ready: row('error', [RETRY, GO_ON, ABORT]),
   max_turns: row('decision', [GO_ON, ABORT]),
-  review_failed: row('error', [action('review', 'Retry review'), ABORT]),
+  review_failed: row('error', [action('review', 'Retry review'), SEND, ABORT]),
   serve_restarted: row('error', [GO_ON, RESTART, ABORT]),
   // session_failed with the usage-limit message (canonicalStop).
   usage_limit: row('error', [GO_ON, ABORT]),

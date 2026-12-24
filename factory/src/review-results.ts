@@ -1,5 +1,5 @@
 // The unified result of one completed attempt of a review step: the Claude review, the Codex gate,
-// the last review, the simplification pass and the Task check, each mapped from what the attempt
+// the last review, a workspace's own step, the simplification pass and the Task check, each mapped from what the attempt
 // itself ended with (its own items, before any round or ledger filtering) to one shape: a status, its
 // findings by severity and location, and its measurements. Results are written beside the classic
 // files (src/review-result-store.ts) and read only by the dashboard; nothing here decides anything
@@ -16,17 +16,23 @@
 // An Implementer turn's or question's result has the same shape with an extension of its own
 // (src/implementer-results.ts).
 import { createHash, randomBytes } from 'node:crypto';
-import { lastReviewComments, type LastReviewOutput } from './last-review.js';
+import { type CommentKind, lastReviewComments, type LastReviewOutput } from './last-review.js';
+import { location, outside, PATH_LINE, safeLine, safePath, safeReason, safeText, type Scrub } from './result-text.js';
 import type { ReviewItem } from './review.js';
 import type { Suggestion } from './simplify.js';
 import type { CheckFinding, CheckRecord, CheckVerdict } from './task-check.js';
 import type { CommandSource } from './test-command.js';
 import { readVisual, VISUAL_STEP, visualEvidenceNamed, type VisualFacts } from './visual-result.js';
+import { ID_PATTERN } from './workflow-schema.js';
+
+// The rules of a kept text and location (src/result-text.ts), under this module's name too.
+export { location, safeLine, safePath, safeReason, safeText, type Scrub };
 
 export const RESULT_SCHEMA_VERSION = 1;
 // implementer: an Implementer turn or its question stop (src/implementer-results.ts), in the job's directory.
+// skill: any step of a workspace's own that reads the change by a skill (src/own-step-result.ts); step_id says which.
 // design_review: a design principle's judgment (src/execution/workflow-principle-review.ts). dashboard_screenshots: the dashboard captured for a dashboard change (src/dashboard-screenshots.ts). visual: the paired screenshots (src/visual-result.ts).
-export const RESULT_STEPS = ['claude_review', 'codex_gate', 'last_review', 'design_review', 'simplify', 'task_check', 'tests', 'merge_check', 'e2e', 'implementer', 'dashboard_screenshots', 'visual'] as const;
+export const RESULT_STEPS = ['claude_review', 'codex_gate', 'last_review', 'design_review', 'simplify', 'task_check', 'tests', 'merge_check', 'e2e', 'implementer', 'dashboard_screenshots', 'visual', 'skill'] as const;
 export type ResultStep = (typeof RESULT_STEPS)[number];
 // The delivery steps (src/execution/delivery-effects.ts), apart from the review and command steps:
 // the MR text, the commit and rebase at Clean, the hand-over to the user's checkout and the push.
@@ -54,11 +60,12 @@ export const RESULT_SEVERITIES = ['blocker', 'major', 'nit', 'advice'] as const;
 export type ResultSeverity = (typeof RESULT_SEVERITIES)[number];
 // The reviewer's role in its step: the only reviewer of the round or one of a joint round's two
 // (the Claude review, the gate), the Task check's primary (Claude) and supplemental (Codex) checker,
-// or advisory (the last review, the Design review and the simplification pass, outside the round).
+// or advisory (the last review, the Design review, the simplification pass and a workspace's own
+// step, outside the round).
 export const RESULT_ROLES = ['only', 'joint', 'primary', 'supplemental', 'advisory'] as const;
 export type ResultRole = (typeof RESULT_ROLES)[number];
-// Why a Task check or a last review failed as an attempt, whatever its output: cancelled after its
-// session was launched, its classic record could not be committed (a Task check), or its checkout
+// Why a Task check, a last review or an own step failed as an attempt, whatever its output: cancelled
+// after its session was launched, its classic record could not be committed (a Task check), or its checkout
 // could not be removed (a Task check).
 export const REVIEW_FAILURE_REASONS = ['cancelled', 'commit failed', 'cleanup failed'] as const;
 export type ReviewFailureReason = (typeof REVIEW_FAILURE_REASONS)[number];
@@ -69,7 +76,7 @@ export interface ResultFinding {
   path: string | null;
   line: number | null;
   text: string;
-  // The reviewer that gave it: claude, codex, last_review or simplify. ledger_id: the entry a gate's item reopens, of the ledger its run was given; absent without one.
+  // The reviewer that gave it: claude, codex, last_review, simplify or an own step's id. ledger_id: the entry a gate's item reopens, of the ledger its run was given; absent without one.
   source: string; ledger_id?: string;
 }
 
@@ -130,6 +137,8 @@ export interface ResultOmission {
 export interface ReviewResult {
   schema_version: typeof RESULT_SCHEMA_VERSION;
   step: ResultStep;
+  // The workflow step's id (ID_PATTERN): on a skill result only, always.
+  step_id?: string;
   // The attempt's id: its start time (UTC, to the millisecond) and a random suffix, so the ids of a
   // step sort by start time and two attempts never share one.
   attempt: string;
@@ -137,8 +146,8 @@ export interface ReviewResult {
   iteration: number | null;
   status: ResultStatus;
   // A command step's: why it did not pass (a timeout, a failure, why it could not run), and the
-  // classic record's own reason, kept as context; each scrubbed (safeReason). A Task check's or a
-  // last review's failure of the attempt itself (REVIEW_FAILURE_REASONS: cancelled once launched,
+  // classic record's own reason, kept as context; each scrubbed (safeReason). A Task check's, a last
+  // review's or an own step's failure of the attempt itself (REVIEW_FAILURE_REASONS: cancelled once launched,
   // its record not committed, its checkout not cleaned up), a fixed text; classic_reason stays null.
   // null for a pass and for every other review outcome.
   reason: string | null;
@@ -187,7 +196,7 @@ export const HANDOVER_UNDONE = 'handover undone';
 // The result of one delivery attempt: a review result's shape for a delivery step, with no
 // findings, omissions or evidence and no measurement but its seconds; details only on the
 // successful repair of a cut-off hand-over (a pass with no reason).
-export interface DeliveryResult extends Omit<ReviewResult, 'step' | 'iteration' | 'exclusions' | 'command_proof'> {
+export interface DeliveryResult extends Omit<ReviewResult, 'step' | 'step_id' | 'iteration' | 'exclusions' | 'command_proof'> {
   step: DeliveryStep;
   // The job's iteration the attempt began on.
   iteration: number;
@@ -300,75 +309,6 @@ export function attemptId(startedAt: string, suffix: string = randomBytes(4).toS
   return `${iso.replace(/[-:.]/g, '')}-${suffix}`;
 }
 
-// What a mapping needs of the redaction: the reviewers' output redaction of one free text
-// (Redactor.freeText).
-export interface Scrub {
-  freeText(text: string): string;
-}
-
-// A finding's text as kept: the reviewer's own words exactly as the classic file keeps them (quoted
-// code, paths and every character included), with only the output redaction applied (keys, secrets,
-// environment values as [redacted]).
-export function safeText(text: string, scrub: Scrub): string {
-  return scrub.freeText(text);
-}
-
-// A reported location as kept: a path relative to the repository, as given; null when it is empty,
-// absolute, under the home (~), climbs out (a .. part), holds a control character or a line break,
-// or loses anything to the redaction.
-export function safePath(path: string, scrub: Scrub): string | null {
-  if (path.trim() === '' || outside(path) || /[\u0000-\u001f\u007f]/.test(path) || scrub.freeText(path) !== path) {
-    return null;
-  }
-  return path;
-}
-
-// A path that leads out of the repository: absolute (a drive too), under the home (~), or with a ..
-// part.
-function outside(path: string): boolean {
-  const trimmed = path.trim();
-  return trimmed.startsWith('/') || trimmed.startsWith('~') || /^[A-Za-z]:[\\/]/.test(trimmed) || trimmed.split(/[\\/]/).includes('..');
-}
-
-// The characters a path in a reason is made of: letters, digits and / ~ . \ _ + @ % -. Any other
-// character (quotes, brackets, punctuation, = : ; , | # > & and the like) ends one, so the parts of a
-// token between them are each checked as a path; and what leads a token before its first letter,
-// digit or path sign is not part of a drive path either.
-const PATH_BREAK = /[^\p{L}\p{N}/~.\\_+@%-]+/u;
-const LEAD = /^[^\p{L}\p{N}/~.\\]+/u;
-
-// A command step's reason as kept: each whitespace-separated token that leads out of the repository
-// (absolute, under ~, a drive or a .. part: as it stands, without what leads it, or any part of it
-// between the characters no path holds) as [path withheld], then the output redaction (keys,
-// secrets, environment values as [redacted]). The paths go first: a redacted value at a path's start
-// ([redacted]/rest) would hide the rest from it.
-export function safeReason(text: string, scrub: Scrub): string {
-  return scrub.freeText(text.split(/(\s+)/u).map((token) => {
-    const withheld = token.trim() !== '' && (outside(token) || outside(token.replace(LEAD, '')) || token.split(PATH_BREAK).some((part) => part !== '' && outside(part)));
-    return withheld ? '[path withheld]' : token;
-  }).join(''));
-}
-
-// A line as kept: a whole number from 1 up to the largest safe integer; null otherwise.
-export const safeLine = (line: unknown): number | null =>
-  typeof line === 'number' && Number.isSafeInteger(line) && line >= 1 ? line : null;
-
-// A path:line, unambiguous: one colon, a path before it without a colon, a whole number after it.
-const PATH_LINE = /^([^:\n]+):([1-9][0-9]*)$/;
-
-// A reported location read as a path and a line: an unambiguous path:line is split; anything else
-// is the path as given, with no line. Both pass safePath and safeLine; a withheld path takes its
-// line with it.
-export function location(raw: string, scrub: Scrub): { path: string | null; line: number | null } {
-  const split = PATH_LINE.exec(raw);
-  const line = split === null ? null : safeLine(Number(split[2]));
-  if (split !== null && line !== null) {
-    const path = safePath(split[1]!, scrub);
-    return { path, line: path === null ? null : line };
-  }
-  return { path: safePath(raw, scrub), line: null };
-}
-
 // A reviewer's severity as kept: blocker, major or nit; a missing or unknown one (an item of a
 // record written before severities) is major.
 const reviewSeverity = (severity: unknown): ResultSeverity => (severity === 'blocker' || severity === 'major' || severity === 'nit' ? severity : 'major');
@@ -416,9 +356,9 @@ export function metricsOf(measured: Measured, scrub: Scrub): ResultMetrics {
 }
 
 // What a result holds beyond its findings: a command step's outcome reasons, reuse, omissions and
-// evidence, an e2e attempt's exclusions and a tests or e2e attempt's command proof; none for a
-// review step.
-type Beyond = Pick<ReviewResult, 'reason' | 'classic_reason' | 'reused_from' | 'omissions' | 'evidence' | 'exclusions' | 'command_proof' | 'failed_tests' | 'dashboard_expected_labels' | 'visual'>;
+// evidence, an e2e attempt's exclusions, a tests or e2e attempt's command proof and a skill result's
+// step id; none for any other review step.
+type Beyond = Pick<ReviewResult, 'step_id' | 'reason' | 'classic_reason' | 'reused_from' | 'omissions' | 'evidence' | 'exclusions' | 'command_proof' | 'failed_tests' | 'dashboard_expected_labels' | 'visual'>;
 const NONE_BEYOND: Beyond = { reason: null, classic_reason: null, reused_from: null, omissions: [], evidence: [] };
 
 // Whether a step's result may carry failed spec names: an e2e attempt whose command proof failed.
@@ -426,11 +366,11 @@ const namesFailures = (step: ResultStep | DeliveryStep, proof: CommandProof | un
 
 // A result; exclusions only on an e2e attempt, a command proof only on a tests or e2e attempt,
 // failed spec names only on an e2e attempt whose proof failed, the expected labels only on a
-// dashboard capture, each only when given.
+// dashboard capture, the step id only on a skill result, each only when given.
 function result(step: ResultStep, iteration: number | null, status: ResultStatus, findings: ResultFinding[], metrics: ResultMetrics, attempt: string, beyond: Beyond = NONE_BEYOND): ReviewResult {
-  const { reason, classic_reason, reused_from, omissions, evidence, exclusions, command_proof: proof, failed_tests: failed, dashboard_expected_labels: labels, visual } = beyond;
+  const { step_id: stepId, reason, classic_reason, reused_from, omissions, evidence, exclusions, command_proof: proof, failed_tests: failed, dashboard_expected_labels: labels, visual } = beyond;
   return {
-    schema_version: RESULT_SCHEMA_VERSION, step, attempt, iteration, status, reason, classic_reason, reused_from, findings, omissions: [...omissions], evidence: [...evidence],
+    schema_version: RESULT_SCHEMA_VERSION, step, ...(step === 'skill' && stepId !== undefined ? { step_id: stepId } : {}), attempt, iteration, status, reason, classic_reason, reused_from, findings, omissions: [...omissions], evidence: [...evidence],
     ...(step === 'e2e' && exclusions !== undefined ? { exclusions: [...exclusions] } : {}),
     ...(provesCommand(step) && proof !== undefined ? { command_proof: { ...proof, ...(proof.source !== undefined ? { source: { ...proof.source } } : {}) } } : {}),
     ...(namesFailures(step, proof) && failed !== undefined ? { failed_tests: [...failed] } : {}),
@@ -441,6 +381,11 @@ function result(step: ResultStep, iteration: number | null, status: ResultStatus
 // A visual attempt (src/visual-result.ts): no findings, its reason as given (a fixed one), its PNGs as evidence, its seconds only.
 export function visualResult(iteration: number, status: 'pass' | 'needs_human', reason: string | null, visual: VisualFacts, files: Pick<ReviewResult, 'evidence' | 'omissions'>, times: { startedAt: string; endedAt: string }, attempt: string): ReviewResult {
   return result(VISUAL_STEP, iteration, status, [], metricsOf({ ...times, role: 'only' }, { freeText: (text) => text }), attempt, { ...NONE_BEYOND, reason, omissions: files.omissions, evidence: files.evidence, visual });
+}
+
+// An attempt of the own step stepId, as src/own-step-result.ts maps it: its status, reason and findings.
+export function skillResult(iteration: number, stepId: string, outcome: Pick<ReviewResult, 'status' | 'reason' | 'findings'>, metrics: ResultMetrics, attempt: string): ReviewResult {
+  return result('skill', iteration, outcome.status, outcome.findings, metrics, attempt, { ...NONE_BEYOND, reason: outcome.reason, step_id: stepId });
 }
 
 // How a command step's attempt ended, as its mapping decides: its status, the outcome's reason, the
@@ -511,20 +456,27 @@ export function verdictResult(step: 'claude_review' | 'codex_gate', iteration: n
   return result(step, iteration, findings.some((item) => item.severity === 'blocker' || item.severity === 'major') ? 'findings' : 'pass', findings, metrics, attempt);
 }
 
-// A last review's session: pass with every comment as advice, whatever its kind; fail without an
-// output (an error, a timeout). The comments are those the classic last-review.json keeps
-// (lastReviewComments: the first MAX_COMMENTS, each text cut at MAX_COMMENT_CHARS). Each path is
-// the reviewer's as given ("./src/b.ts" stays so), or null when safePath withholds it. With reason
-// (a session cancelled once launched), fail with no findings and that reason, whatever its output.
+// The findings of a last review's answer (an own step's too): the comments the classic
+// last-review.json keeps (lastReviewComments: the first MAX_COMMENTS, each text cut at
+// MAX_COMMENT_CHARS), each text redacted whole before that cut (a secret the cut would shorten is no
+// longer recognised) and led by its kind, each severity as severityOf gives it by kind. Each path is
+// the reviewer's as given ("./src/b.ts" stays so), or null when safePath withholds it.
+export function commentFindings(output: LastReviewOutput, source: string, scrub: Scrub, severityOf: (kind: CommentKind) => ResultSeverity): ResultFinding[] {
+  const redacted = { ...output, comments: output.comments.map((comment) => ({ ...comment, text: safeText(comment.text, scrub) })) };
+  return lastReviewComments(redacted).comments.map((comment, index) => {
+    const path = safePath(String(output.comments[index]!.path ?? ''), scrub);
+    return { severity: severityOf(comment.kind), path, line: path === null ? null : safeLine(comment.line), text: `[${comment.kind}] ${comment.text}`, source };
+  });
+}
+
+// A last review's session: pass with every comment as advice (commentFindings), whatever its kind;
+// fail without an output (an error, a timeout). With reason (a session cancelled once launched),
+// fail with no findings and that reason, whatever its output.
 export function lastReviewResult(iteration: number, output: LastReviewOutput | undefined, source: string, metrics: ResultMetrics, scrub: Scrub, attempt: string, reason?: Extract<ReviewFailureReason, 'cancelled'>): ReviewResult {
   if (output === undefined || reason !== undefined) {
     return result('last_review', iteration, 'fail', [], metrics, attempt, { ...NONE_BEYOND, reason: reason ?? null });
   }
-  const findings = lastReviewComments(output).comments.map((comment, index): ResultFinding => {
-    const path = safePath(String(output.comments[index]!.path ?? ''), scrub);
-    return { severity: 'advice', path, line: path === null ? null : safeLine(comment.line), text: safeText(`[${comment.kind}] ${comment.text}`, scrub), source };
-  });
-  return result('last_review', iteration, 'pass', findings, metrics, attempt);
+  return result('last_review', iteration, 'pass', commentFindings(output, source, scrub, () => 'advice'), metrics, attempt);
 }
 
 // A simplification pass: needs_human when the ledger guard left suggestions to offer (each one
@@ -672,8 +624,13 @@ function readOmission(value: unknown): ResultOmission | undefined {
 // proof reads back whole (readProof) or the result does not; absent stays absent, and on any other
 // step it is left out. An e2e attempt's failed spec names, on a failed command proof, are an array
 // of strings when present (else the result does not read back); on any other step or proof outcome
-// they are left out.
+// they are left out. A skill result has the id of its workflow step, and no other step's result
+// holds one (else it does not read back).
 function readBeyond(value: Record<string, unknown>, step: ResultStep | DeliveryStep, attempt: string): Beyond | undefined {
+  const stepId = value.step_id;
+  if (step === 'skill' ? typeof stepId !== 'string' || !ID_PATTERN.test(stepId) : stepId !== undefined) {
+    return undefined;
+  }
   const { reason = null, classic_reason: classic = null, reused_from: reused = null, omissions = [], evidence, exclusions, command_proof: rawProof, failed_tests: rawFailed, dashboard_expected_labels: rawLabels } = value;
   // A dashboard capture's labels: absent (an older capture), or paired labels; on any other step left out.
   const labels = step === DASHBOARD_STEP ? rawLabels : undefined;
@@ -710,7 +667,7 @@ function readBeyond(value: Record<string, unknown>, step: ResultStep | DeliveryS
     return undefined;
   }
   return {
-    reason, classic_reason: classic, reused_from: reused as number | null, omissions: kept as ResultOmission[], evidence: files as ResultEvidence[],
+    ...(stepId !== undefined ? { step_id: stepId as string } : {}), reason, classic_reason: classic, reused_from: reused as number | null, omissions: kept as ResultOmission[], evidence: files as ResultEvidence[],
     ...(own !== undefined ? { exclusions: own as string[] } : {}), ...(proof !== undefined ? { command_proof: proof } : {}),
     ...(failed !== undefined ? { failed_tests: failed as string[] } : {}), ...(labels !== undefined ? { dashboard_expected_labels: labels } : {}),
   };
@@ -722,7 +679,8 @@ function readBeyond(value: Record<string, unknown>, step: ResultStep | DeliveryS
 // command proof, and a dashboard capture's expected labels, which when present are paired labels:
 // pairedDashboardLabels); undefined for anything else (another version, a missing or mistyped
 // field, an evidence file outside the attempt's own folder or not named as its kind is, evidence of
-// a review step, a malformed command proof or labels), which the reader leaves out.
+// a review step, a malformed command proof or labels, a skill result without its step's id or any
+// other with one), which the reader leaves out.
 // With delivery (the delivery steps allowed), a delivery attempt's result instead: one of those
 // steps, an iteration, no findings, omissions or evidence, and details only as a successful
 // repair's (a hand-over pass with no reason).

@@ -18,6 +18,8 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { test } from 'node:test';
+import { runInNewContext } from 'node:vm';
+import { ownStepFailed } from '../src/own-step-result.js';
 import { type WorkspaceColor, workspaceColor } from '../src/registry.js';
 import { served, servedDetail } from './support/dashboard-client.js';
 import { type FakeClipboard, type FakeElement, type FetchRequest, loadPage, type Page, readScripts } from './support/fake-dom.js';
@@ -542,6 +544,25 @@ test('board client: a stop for every stop code: on the board its reason, red onl
     const key = `app/N-${index}`;
     assert.equal(homeCard(home, key).closest('#home-decide-list'), home.$('home-decide-list'), code);
     assert.deepEqual(shown(homeCard(home, key)), shown(card(page, key)), code);
+  });
+});
+
+test('board client: a stop of a workspace\'s own step (the message ownStepFailed makes) says the step in words, with Retry step; every other review_failed keeps the Claude review\'s words', async () => {
+  const messages: Array<[string, string, string, string]> = [
+    ['review_failed', ownStepFailed('human_review', 'The session ended: no answer.'), 'Human review could not run', 'Retry step'],
+    ['review_failed', ownStepFailed('ui-check', 'x'), 'Ui check could not run', 'Retry step'],
+    ['review_failed', 'Overloaded.', 'Claude review could not run', 'Retry review'],
+    ['review_failed', 'It says: The step human_review failed: x', 'Claude review could not run', 'Retry review'],
+    ['gate_failed', ownStepFailed('human_review', 'x'), 'Codex gate gave no verdict', 'Decide'],
+  ];
+  const page = await openBoard(messages.map(([code, message], index) => job(`O-${index}`, 'needs_human', { error: { code, message } })), []);
+  // The card shows the reason; the words of the button come from the script itself, which the board draws for a held conflict only.
+  const words = (await readScripts()).filter(({ file }) => file === 'workflow-planning.js' || file === 'stop-words.js').map(({ source }) => source);
+  assert.equal(words.length, 2);
+  const buttonOf = runInNewContext(`${words.map((source) => source.replace(/^\s*(['"])use strict\1;/mu, '')).join('\n')}\n(code, message) => stopEntry(code, message).button({})`, {}) as (code: string, message: string) => string;
+  messages.forEach(([code, message, reason, label], index) => {
+    assert.equal(part(card(page, `app/O-${index}`), 'say')!.textContent, reason, message);
+    assert.equal(buttonOf(code, message), label, message);
   });
 });
 
@@ -1652,6 +1673,7 @@ test('board client: the job page says the sentence of the stop with the numbers 
     [{ error: { code: 'iteration_limit', message: 'x' }, fixes: 5 }, 'The last Fix rounds did not bring the open findings down. Tell it to go on (it gets the held-back findings and a new count), accept the change with its open findings listed on the Merge request screen, or give a direction'],
     [{ error: { code: 'max_turns', message: 'x' }, iteration: 2 }, 'The Implementer used all its turns on iteration 3. Tell it to go on'],
     [{ error: { code: 'review_failed', message: 'x' }, iteration: 2 }, 'The Claude review of iteration 2 could not run. Retry it'],
+    [{ error: { code: 'review_failed', message: ownStepFailed('human_review', 'It timed out.') }, iteration: 2 }, 'The step Human review could not run on iteration 2. Retry it, or send a message to go on without it'],
     [{ error: { code: 'session_failed', message: "You've hit your limit · resets 3am (Europe/Sofia)" } }, 'The Claude usage limit was reached; it resets at 3am (Europe/Sofia). Tell the Implementer to go on after that'],
     [{ error: { code: 'turn_failed', message: 'The turn ended with error_during_execution.\nstack' } }, "The Implementer's session failed: The turn ended with error_during_execution. Tell it to go on, or restart"],
     [{ error: { code: 'mr_conflict', message: 'x' }, base: 'develop' }, 'The rebase onto develop conflicts and the Implementer could not resolve it. Tell it how, or abort'],

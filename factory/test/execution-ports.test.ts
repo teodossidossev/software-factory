@@ -405,7 +405,7 @@ test('the stop table: each reason\'s job.error and stop row with its actions, or
   assert.deepEqual(row(workflowStop({ code: 'result_needs_human' }, 'tests', classicPair)), ['tests_unavailable', 'The tests could not run.', 'tests_unavailable', ['retry', 'say', 'abort']]);
   assert.deepEqual(row(workflowStop({ code: 'result_needs_human' }, 'e2e', { code: 'e2e_unavailable', message: 'm' })), ['e2e_unavailable', 'm', 'e2e_unavailable', ['retry', 'say', 'abort']]);
   assert.deepEqual(row(workflowStop({ code: 'unhandled_result' }, 'a')), ['workflow_unhandled_result', 'No workflow transition handles this result.', 'other', ['say', 'abort']]);
-  assert.deepEqual(row(workflowStop({ code: 'unhandled_result' }, 'a', { code: 'review_failed', message: 'm' })), ['review_failed', 'm', 'review_failed', ['review', 'abort']]);
+  assert.deepEqual(row(workflowStop({ code: 'unhandled_result' }, 'a', { code: 'review_failed', message: 'm' })), ['review_failed', 'm', 'review_failed', ['review', 'say', 'abort']]);
   assert.deepEqual(row(workflowStop({ code: 'manual_reset' }, 'a')), ['waiting_limit', ['resume', 'abort']]);
   assert.deepEqual(row(workflowStop({ code: 'human_step' }, 'review_stop')), ['awaiting_review', ['clean']]);
   assert.deepEqual(row(workflowStop({ code: 'human_step', ...edge }, 'ask')), ['workflow_human_step', 'The workflow is waiting for your decision.', 'other', ['say', 'abort']]);

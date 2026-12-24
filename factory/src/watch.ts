@@ -216,6 +216,15 @@ export function technicalRetryText(record: { outcome?: unknown; at?: unknown; co
   return `The factory tried again by itself at ${at}, but ${why}.`;
 }
 
+// The counts of an own_step event, in the words of the job page's block (web/review-results.ts's
+// ownStepCounts): "3 comments, 2 go to a fix".
+function ownStepCounts(record: Record<string, unknown>): string {
+  const comments = typeof record.comments === 'number' ? record.comments : 0;
+  const toFix = typeof record.to_fix === 'number' ? record.to_fix : 0;
+  const lead = comments === 0 ? 'no comments' : `${comments} ${comments === 1 ? 'comment' : 'comments'}`;
+  return toFix === 0 ? lead : `${lead}, ${comments === 1 ? 'it goes' : toFix === 1 ? '1 goes' : `${toFix} go`} to a fix`;
+}
+
 function recordLines(record: Record<string, unknown>): string[] {
   const time = localTime(record.ts)?.slice(11) ?? '--:--:--';
   const prefix = `${time} [${String(record.iteration)}]`;
@@ -299,6 +308,18 @@ function recordLines(record: Record<string, unknown>): string[] {
     }
     const count = typeof record.comments === 'number' ? record.comments : 0;
     return [`${prefix} last review: ${count} ${count === 1 ? 'comment' : 'comments'}${ignored}`];
+  }
+  // A workspace's own step, by its id in the workflow file: its comments, its error or its time limit.
+  if (record.type === 'own_step') {
+    const ignored = record.ignored === true ? ' (ignored: the job had moved on)' : '';
+    const step = `${prefix} own step ${oneLine(String(record.step))}`;
+    if (record.timed_out === true) {
+      return [`${step} timed out${ignored}`];
+    }
+    if (typeof record.error === 'string') {
+      return [`${step} failed: ${oneLine(record.error)}${ignored}`];
+    }
+    return [`${step}: ${ownStepCounts(record)}${ignored}`];
   }
   // The paired screenshots (src/execution/workflow-visual.ts): a capture published, its evidence not
   // saved (the notice, once per attempt), the user's confirmation of their differences.

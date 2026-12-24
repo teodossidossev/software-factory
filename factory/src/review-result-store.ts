@@ -1,7 +1,7 @@
 // The sidecar files of the unified review results (src/review-results.ts): one file per attempt,
 // <classic stem>.result-<attempt>.json beside the classic file of its step (review.json, gate.json,
 // last-review.json and simplify.json in the iteration's directory, and there design-review.json, the
-// Design review's, which has no classic file of its own; a Task check's <sha256, first 16
+// Design review's, and skill.json, a workspace's own steps', which have no classic file of their own; a Task check's <sha256, first 16
 // hex>.json in the ticket's checks directory; a command step's tests-<N>.json, e2e-<N>.json,
 // merge-check-<N>.json and dashboard-screenshots-<N>.json in the job's directory, N the iteration,
 // the last two with no classic file of their own; their evidence: src/result-evidence.ts). A file is written once, complete (a temp file linked
@@ -25,7 +25,7 @@ import { factoryTokens } from './secrets.js';
 import type { CheckRecord, CheckVerdict } from './task-check.js';
 
 // The classic stems of the steps of a job's iteration.
-const ITERATION_STEMS: Readonly<Record<string, ResultStep>> = { review: 'claude_review', gate: 'codex_gate', 'last-review': 'last_review', 'design-review': 'design_review', simplify: 'simplify' };
+const ITERATION_STEMS: Readonly<Record<string, ResultStep>> = { review: 'claude_review', gate: 'codex_gate', 'last-review': 'last_review', 'design-review': 'design_review', simplify: 'simplify', skill: 'skill' };
 // A Task check's stem: the first 16 hex of its sha256 (checkId of src/task-check.ts).
 const CHECK_STEM = /^[0-9a-f]{16}$/;
 // The stems of the command steps in the job's directory: <stem>-<N>, N the iteration (the classic
@@ -166,12 +166,13 @@ const REVIEWER_CLASSIC: Readonly<Record<ReviewerStep, string>> = { claude_review
 export const reviewerResultPath = (step: ReviewerStep, iteration: number, id: string): string =>
   iterationPath(iteration, basename(resultPath(REVIEWER_CLASSIC[step], id)));
 
-// Records a reviewer's, the simplification pass's or the last review's attempt of the iteration as
-// recordResult does, at the job's site, beside the step's classic file. Returns the id that won and
-// its canonical path; undefined after a failure, logged as resultGapLine. Never throws.
-export async function recordPublishedResult(jobs: JobStore, job: Job, step: ReviewerStep | 'simplify' | 'last_review', iteration: number, startedAt: string, make: (scrub: Scrub, attempt: string) => ReviewResult, log: (line: string) => void = (line) => console.error(line)): Promise<ResultAttemptRef | undefined> {
+// Records a reviewer's, the simplification pass's, the last review's or an own step's attempt of the
+// iteration as recordResult does, at the job's site, beside the step's classic file (an own step has
+// none: by the name skill.json). Returns the id that won and its canonical path; undefined after a
+// failure, logged as resultGapLine. Never throws.
+export async function recordPublishedResult(jobs: JobStore, job: Job, step: ReviewerStep | 'simplify' | 'last_review' | 'skill', iteration: number, startedAt: string, make: (scrub: Scrub, attempt: string) => ReviewResult, log: (line: string) => void = (line) => console.error(line)): Promise<ResultAttemptRef | undefined> {
   const site: ResultSite = { workspace: job.workspace, ticket: job.ticket, stateDir: dirname(jobs.root), cwd: job.worktree ?? '' };
-  const classic = join(jobs.iterationDir(job.workspace, job.ticket, iteration), step === 'simplify' ? 'simplify.json' : step === 'last_review' ? 'last-review.json' : REVIEWER_CLASSIC[step]);
+  const classic = join(jobs.iterationDir(job.workspace, job.ticket, iteration), step === 'simplify' || step === 'skill' ? `${step}.json` : step === 'last_review' ? 'last-review.json' : REVIEWER_CLASSIC[step]);
   const id = await recordAttempt(site, step, classic, startedAt, make, log);
   const path = id === undefined ? undefined : canonicalResultPath(step, iteration, id);
   return id === undefined || path === undefined ? undefined : { id, path };
@@ -393,7 +394,7 @@ export async function jobReviewResults(jobs: JobStore, job: Pick<Job, 'workspace
 }
 
 // The results of one iteration of a job directory, current or archived (name: its directory's name,
-// as JobStore.listAll gives it), each with its stem (review, gate, last-review, design-review, simplify),
+// as JobStore.listAll gives it), each with its stem (review, gate, last-review, design-review, simplify, skill),
 // as jobReviewResults reads them, and the files left out. Never throws.
 export function iterationResults(jobs: JobStore, workspace: string, name: string, iteration: number): Promise<StemmedResults> {
   return readStemmed(jobs.iterationDir(workspace, name, iteration), iteration, iteration);
@@ -457,7 +458,8 @@ export function canonicalResultPath(step: BoundRef['step'], iteration: number, a
     case 'design_review':
       return iterationPath(iteration, basename(resultPath('design-review.json', attempt)));
     case 'simplify':
-      return iterationPath(iteration, basename(resultPath('simplify.json', attempt)));
+    case 'skill':
+      return iterationPath(iteration, basename(resultPath(`${step}.json`, attempt)));
     case 'tests':
     case 'e2e':
     case 'merge_check':

@@ -341,6 +341,29 @@ test('the Review results section: folded by default, the steps in the pipeline\'
   assert.equal(section(page).hidden, true);
 });
 
+test('a workspace\'s own steps (SF-528): a group per step before the Claude review, headed by the step in words, with every attempt of a step that ran twice', async () => {
+  const own = (stepId: string, attempt: string, iteration: number, findings: unknown[]) =>
+    ({ ...result('skill', attempt, iteration, findings.length > 0 ? 'findings' : 'pass', findings, { role: 'advisory' }), step_id: stepId });
+  const page = await openJob(detail([
+    ...RESULTS.slice(1, 3),
+    own('human_review', '20261211T101600000Z-00000021', 1, [finding('major', 'src/a.ts', 3, '[change] Say why.', 'human_review'), finding('advice', null, null, '[question] Why?', 'human_review')]),
+    own('copy_check', '20261211T101700000Z-00000022', 1, []),
+    own('human_review', '20261211T102100000Z-00000023', 2, []),
+  ]));
+  const blocks = page.$('review-results-body').children as FakeElement[];
+  assert.deepEqual(blocks.map((block) => [block.dataset.step, block.querySelector('.bh')!.textContent]), [
+    ['skill', 'Human review2 attempts'], ['skill', 'Copy check1 attempt'], ['claude_review', 'Claude review1 attempt'], ['codex_gate', 'Codex gate1 attempt'],
+  ]);
+  const attempts = blocks[0]!.querySelector('ul.findings')!.children as FakeElement[];
+  assert.deepEqual(attempts.map((item) => [item.dataset.attempt, item.querySelector('.verdict')!.textContent, item.querySelector('.fid')!.textContent]), [
+    ['20261211T101600000Z-00000021', 'findings', 'iteration 1'], ['20261211T102100000Z-00000023', 'pass', 'iteration 2'],
+  ]);
+  assert.deepEqual(attempts[0]!.querySelectorAll('.problem li.finding').map((item) => item.querySelector('.problem')!.textContent), ['[change] Say why.', '[question] Why?']);
+  // The heading names the step in words; its id is not written anywhere in the group.
+  assert.ok(!blocks[0]!.textContent.includes('human_review'));
+  assert.equal(page.$('review-results-title').textContent, 'Review results (5 attempts)');
+});
+
 test('a last-review finding at "./src/b.ts" is shown as stored, and its link opens Changes at "src/b.ts" and its line', async () => {
   const page = await openJob(detail([result('last_review', '20261211T103000000Z-00000005', 2, 'pass', [finding('advice', './src/b.ts', 7, '[change] Rename.', 'last_review')], { role: 'advisory' })]));
   const link = section(page).querySelector('.pathlink')!;

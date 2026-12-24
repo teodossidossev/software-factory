@@ -87,6 +87,10 @@ export type EventRecord = { ts: string; iteration: number; continuation?: string
   // The last review of the iteration: its comments, or its error (timed_out: it reached its time
   // limit); ignored when the job had moved on before it ended.
   | { type: 'last_review'; comments: number; error?: string; timed_out?: true; ignored?: true }
+  // A session of a workspace's own step ended (src/own-step-result.ts's ownStepEvent): the workflow step's id, the attempt of
+  // its result (null: it could not be recorded), its summary, how many comments it has and how many of them go to a Fix; or
+  // its error; timed_out and ignored as in last_review.
+  | { type: 'own_step'; step: string; attempt: string | null; summary: string; comments: number; to_fix: number; error?: string; timed_out?: true; ignored?: true }
   // A step the user's Pause interrupted: the turn, or a round of a reviewer, thrown away
   // and run again on Resume; never a verdict.
   // A usage limit interrupts the same way: the job parks in waiting_limit.

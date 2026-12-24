@@ -10,6 +10,7 @@
 // manual steps are in factory/README.md.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { ownStepFailed } from '../src/own-step-result.js';
 import { ACTION_IDS, canonicalStop, STOPS as STOP_ROWS } from '../src/stops.js';
 import { served as asServed, servedDetail } from './support/dashboard-client.js';
 import { type FakeElement, type FetchRequest, loadPage, type Page } from './support/fake-dom.js';
@@ -310,6 +311,41 @@ test('stream client: a Fix opens the next round once the round is published, whi
   assert.equal(byClass(entryOf(page, 'n'), 'body')[0]!.textContent, 'The Implementer is asked to resolve the merge conflict conflict n');
 });
 
+test('stream client (SF-528): a workspace\'s own step is a block in the round it read, in the short view of an earlier round too: the step in words, its counts, its summary and each comment as Review results draws a finding; a failure is one line', async () => {
+  const prompt = (k: string, minute: number, extra: Record<string, unknown>): Entry => ({ k, ts: at(minute), it: 1, who: 'factory', t: 'prompt', text: k, first: k, task_changed: false, ...extra } as Entry);
+  const own = (k: string, minute: number, extra: Record<string, unknown>): Entry => ({ k, ts: at(minute), it: 1, who: 'claude', t: 'own_step', step: 'human_review', summary: '', comments: 0, to_fix: 0, error: null, findings: [], ...extra } as Entry);
+  const comment = (severity: string, path: string | null, line: number | null, text: string) => ({ severity, path, line, text, source: 'human_review' });
+  const entries: Entry[] = [
+    prompt('a', 1, { kind: 'implement' }), { k: 'b', ts: at(2), it: 1, who: 'factory', t: 'changes', files: 1, paths: ['src/a.ts'] },
+    // The next round is open before the step's session of round 1 ended.
+    prompt('c', 3, { kind: 'fix', fix_n: 1, fix: '## Fix 1' }),
+    own('d', 4, { summary: 'Two **things**.', comments: 3, to_fix: 2, findings: [comment('major', './src/a.ts', 3, '[change] Say why.'), comment('major', null, null, '[change] Shorter.'), comment('advice', 'README.md', 1, '[question] Why `here`?')] }),
+    own('e', 5, { comments: 3 }), own('f', 6, { step: 'ui-check', comments: 1, to_fix: 1 }), own('g', 7, { comments: 3, to_fix: 1 }), own('h', 8, {}),
+    own('i', 9, { error: 'The session ended: no answer.\nMore.' }),
+  ];
+  const page = await withEntries(job('working', { iteration: 1 }), detail(job('working', { iteration: 1 })), entries);
+  headOf(page, 'Round 1').click();
+  assert.deepEqual([keysIn(page, 'Round 1'), keysIn(page, 'Round 2')], [['a', 'b', 'd', 'e', 'f', 'g', 'h', 'i'], ['c']]);
+  const check = (): void => {
+    const block = byClass(entryOf(page, 'd'), 'block')[0]!;
+    assert.deepEqual([block.children[0]!.textContent, byClass(block, 'light')[0]!.className, byClass(block, 'summary')[0]!.textContent], ['Human review · iteration 1 3 comments, 2 go to a fix', 'muted light', 'Two things.']);
+    assert.deepEqual(block.querySelectorAll('li.finding').map((item) => [item.querySelector('.sev')!.textContent, item.querySelector('.pathlink')?.dataset.cfile ?? null, item.querySelector('.pathlink')?.dataset.cline ?? null, item.querySelector('.problem')!.textContent]), [
+      ['major', 'src/a.ts', '3', '[change] Say why.'], ['major', null, null, '[change] Shorter.'], ['advice', 'README.md', '1', '[question] Why here?'],
+    ]);
+    // The head names the step in words; its id is not written anywhere in the block.
+    assert.ok(!block.textContent.includes('human_review'));
+    // A result that is gone leaves the head (and the summary) alone.
+    assert.deepEqual(['e', 'f', 'g', 'h'].map((k) => byClass(entryOf(page, k), 'body')[0]!.textContent), [
+      'Human review · iteration 1 3 comments', 'Ui check · iteration 1 1 comment, it goes to a fix', 'Human review · iteration 1 3 comments, 1 goes to a fix', 'Human review · iteration 1 no comments',
+    ]);
+    assert.equal(byClass(entryOf(page, 'e'), 'finding').length + byClass(entryOf(page, 'e'), 'summary').length, 0);
+    assert.equal(byClass(entryOf(page, 'i'), 'body')[0]!.textContent, 'Human review failed: The session ended: no answer.');
+  };
+  check();
+  showEverything(page);
+  check();
+});
+
 test('stream client: a stop in a round marks its row (waiting for you while it is the live one) and counts in the line above; a Report\'s Done section gives a published round its summary', async () => {
   const report = '# Report: T-1, iteration 1\n\n## Done\n\nThe greeting names the reader. It also says hello.\n\n## Checks\n\nnpm test: pass';
   const entries: Entry[] = [IMPLEMENT, { k: '3', ts: at(5), it: 1, who: 'factory', t: 'changes', files: 1, paths: ['README.md'] },
@@ -561,7 +597,11 @@ const STOPS: Array<[string, Record<string, unknown>, Record<string, unknown>, 'Y
   ['gate_failed', {}, { iterations: [iteration(1, { review: CLEAN, gate: GATE_FAILED })] }, 'Stopped',
     "The Codex gate stopped without a verdict. Accept with Claude's clean review, or tell the Implementer to go on.", /^Codex wrote no output\.$/, ['Accept and prepare MR', 'Tell it to go on', 'Abort…']],
   ['review_failed', {}, { iterations: [iteration(1, { review: { reviewer: 'claude', error: 'Overloaded.', ...times } })] }, 'Stopped',
-    'The Claude review of iteration 1 could not run. Retry it.', /^Overloaded\.$/, ['Try again', 'Abort…']],
+    'The Claude review of iteration 1 could not run. Retry it.', /^Overloaded\.$/, ['Try again', 'Send', 'Abort…']],
+  // A workspace's own step that failed: its whole message, and the same buttons.
+  ['review_failed', { message: ownStepFailed('human_review', 'The session ended: no answer.') }, {}, 'Stopped',
+    'The step Human review could not run on iteration 1. Retry it, or send a message to go on without it.',
+    /^The step human_review failed: The session ended: no answer\.\nRetry review runs it again\. A message goes to the Implementer, and the reviews follow without the step\.$/, ['Try again', 'Send', 'Abort…']],
   ['serve_restarted', {}, {}, 'Stopped', 'sf serve restarted while iteration 2 ran. Tell the Implementer to go on.', /^$/, ['Tell it to go on', 'Restart…', 'Abort…']],
   ['mr_serve_restarted', {}, {}, 'Stopped', 'The MR preparation was interrupted. Retry prepares the MR again without a new review; Tell it to go on reviews the iteration again.', /^$/, ['Try again', 'Tell it to go on', 'Abort…']],
   ['mr_interrupted', {}, {}, 'Stopped', 'The MR preparation was interrupted. Retry prepares the MR again without a new review; Tell it to go on reviews the iteration again.', /^$/, ['Try again', 'Tell it to go on', 'Abort…']],

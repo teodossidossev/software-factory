@@ -64,9 +64,9 @@ function groupRounds(list: readonly ShownEntry[]): Round[] {
       prefix.push(entry);
       continue;
     }
-    // A verdict, a simplification pass or a last review of an earlier round (a message opened the
-    // next one before the reviews ended) joins the round it read.
-    const target = entry.t === 'verdict' || entry.t === 'simplify' || entry.t === 'last_review' ? rounds.find((round) => round.it === entry.it) : undefined;
+    // A verdict, a simplification pass, a last review or a workspace's own step of an earlier round (a
+    // message opened the next one before the reviews ended) joins the round it read.
+    const target = entry.t === 'verdict' || entry.t === 'simplify' || entry.t === 'last_review' || entry.t === 'own_step' ? rounds.find((round) => round.it === entry.it) : undefined;
     (target ?? current).entries.push(entry);
     if (entry.t === 'changes' && target === undefined) {
       published = true;
@@ -167,6 +167,7 @@ function readBody(entry: ShownEntry): Array<Node | string> | 'same' | null {
     case 'user':
     case 'simplify':
     case 'last_review':
+    case 'own_step':
       return 'same';
     case 'text':
       return entry.who === 'implementer' || entry.who === 'mr' ? 'same' : null;

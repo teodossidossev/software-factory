@@ -12,7 +12,7 @@ import { FactoryError } from './errors.js';
 
 export const STATE_VERSION_FILE = 'state-version';
 // The format this release reads and writes.
-export const STATE_VERSION = 28;
+export const STATE_VERSION = 29;
 
 // One step of the format: the state written at version from becomes the state of version from + 1.
 export interface Migration {
@@ -148,6 +148,11 @@ export const MIGRATIONS: readonly Migration[] = [
   // step's findings), which an older factory's snapshot check refuses. A snapshot without one has no
   // such step to run, so nothing is rewritten.
   { from: 27, run: async () => undefined },
+  // 28 → 29: a workflow file and a job's skills event may give the steps simplify and last_review a
+  // list, which an older factory would pass over: its last review would follow last_review_skill or not
+  // run, its simplification pass would go without the skills. A job without the lists runs as before, so
+  // nothing is rewritten.
+  { from: 28, run: async () => undefined },
 ];
 
 export interface StateVersionOptions {

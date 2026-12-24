@@ -5,10 +5,12 @@
 // ends (holds); so does one of a dashboard change, whose run waits for the iteration's published
 // screenshots and reads them as its images. A failed session (an error, no output, the time limit) runs once more with the same
 // input; the end of the last one, under the lock, writes iterations/NNN/last-review.json and the
-// last_review event, and lets an MR preparation that waited for it go on (holds). A commit waits for
-// a successful run: where the workspace has a last_review_skill, an MR preparation whose iteration
-// has none stops the job (lastReviewStop, last_review_failed) and its Retry runs it again. A quick
-// fix and the move of a part (its conflict turn too) run none. A cancelled run (abort, reset,
+// last_review event, and lets an MR preparation that waited for it go on (holds). Whether the job has
+// a last review, and what it follows, is lastReviewSkills' answer (src/skills.ts): the list its claim
+// recorded for the step, else the workspace's last_review_skill. A commit waits for a successful run:
+// where the job has a last review, an MR preparation whose iteration has none stops the job
+// (lastReviewStop, last_review_failed) and its Retry runs it again. A quick fix and the move of a part
+// (its conflict turn too) run none. A cancelled run (abort, reset,
 // stop(), a newer iteration's run) is not run again and leaves no classic trace. Each session
 // that ran, cancelled or not, has its unified result written once (#recordSession, or #ended for the
 // last session of a run that still counts), and the runs and those results still under way keep the
@@ -20,11 +22,12 @@ import { screenshotsReady } from '../dashboard-screenshots.js';
 import { FactoryError } from '../errors.js';
 import { dashboardEvidence } from '../review-results.js';
 import { type Job, type JobStore, now } from '../jobs.js';
-import { copySkill, LAST_REVIEW_TIMEOUT_MS, LAST_REVIEWER, lastReviewComments, type LastReviewOutput, lastReviewPrompt, type LastReviewRecord, runLastReview, skillMethod, type SkillCopy } from '../last-review.js';
+import { copySkill, LAST_REVIEW_TIMEOUT_MS, LAST_REVIEWER, lastReviewComments, type LastReviewOutput, lastReviewPrompt, type LastReviewRecord, runLastReview, skillMethod, type SkillCopy, skillsMethod } from '../last-review.js';
 import { Redactor } from '../redact.js';
 import type { StructuredOutcome } from '../review.js';
 import { pathDenials } from '../sandbox-denials.js';
 import { factoryTokens } from '../secrets.js';
+import { lastReviewHasSkill, type LastReviewSkills, lastReviewSkills } from '../skills.js';
 import { TASK_DIR } from '../task-file.js';
 import type { JobStorePort, LivePort, LockPort, RunnerPort, SettingsPort, StopPort } from './ports.js';
 import { type ClaudeSettings, recordLastReview } from './review-result-hooks.js';
@@ -33,7 +36,6 @@ import { publishHold } from './agent-holds.js';
 import { agentLaunchFor } from './workflow-agent-launch.js';
 import { admittedLaunch } from './workflow-stock-launch.js';
 import { type EngineSelector, jobEngine, runEngine } from './workflow-dispatch.js';
-import { pinBearing } from '../workflow-skills.js';
 import { exists } from './shared.js';
 
 // What LastReviewStep uses: ReviewsPart's ports.
@@ -62,7 +64,7 @@ interface LastReviewRun {
 
 // The record of a run: its comments (lastReviewComments) with the skill's copy, or its error (the
 // time limit's own sentence when it timed out). A success comes with the copy (the session runs only
-// after it), or with null for a pin-bearing job, which makes none.
+// after it), or with null for a run by the step's list or by pinned skills, which makes none.
 export function lastReviewRecord(outcome: LastReviewOutcome, skill: SkillCopy | null): LastReviewRecord {
   const times = { started_at: outcome.startedAt, ended_at: outcome.endedAt };
   if (outcome.ok) {
@@ -80,24 +82,34 @@ const keyOf = (job: Job): string => `${job.workspace}/${job.ticket}`;
 const workflowRun = (job: Job, select: EngineSelector = jobEngine): boolean => runEngine(select, job) === 'workflow';
 
 // The stop of a classic run's MR preparation before its commit (mrIdle): the message of
-// last_review_failed when the workspace has a last_review_skill (skill, as the registry holds it now),
-// the job is no quick fix, no conflict turn ended (mr_conflict_turn: the move of a part, which runs
-// no last review, or a preparation whose commit passed this check) and its iteration has no successful
-// last review (a failed record, none, or one that cannot be read); undefined when the commit may go
-// on. A workflow run: undefined, dispatch's last_review step passes only on a review that ran and passed.
-export async function lastReviewStop(jobs: JobStore, job: Job, skill: string | undefined, select?: EngineSelector): Promise<string | undefined> {
-  if (skill === undefined || job.quick_fix !== undefined || job.mr_conflict_turn || workflowRun(job, select)) {
+// last_review_failed when the job has a last review (follows: lastReviewSkills' answer), the job is
+// no quick fix, no conflict turn ended (mr_conflict_turn: the move of a part, which runs no last
+// review, or a preparation whose commit passed this check) and its iteration has no successful last
+// review (a failed record, none, or one that cannot be read); undefined when the commit may go on. The way out of a failed one is where the job's skill comes from: the step's list in the workflow
+// file, which a job keeps until a Restart, or last_review_skill. A workflow run: undefined, dispatch's
+// last_review step passes only on a review that ran and passed.
+export async function lastReviewStop(jobs: JobStore, job: Job, follows: LastReviewSkills | undefined, select?: EngineSelector): Promise<string | undefined> {
+  if (follows === undefined || job.quick_fix !== undefined || job.mr_conflict_turn || workflowRun(job, select)) {
     return undefined;
   }
   const record = await jobs.readLastReview(job.workspace, job.ticket, job.iteration).catch((error: unknown) => (console.error(error), undefined));
   if (record !== undefined && 'comments' in record) {
     return undefined;
   }
-  const message = record === undefined
-    ? `The last review of iteration ${job.iteration} did not run. The MR was not prepared. Retry runs it with the MR preparation.`
-    : `The last review of iteration ${job.iteration} failed after one retry: ${record.error} The MR was not prepared. Retry runs it again with the MR preparation; to go on without it, remove last_review_skill from the workspace in workspaces.json, then Retry.`;
-  return message.slice(0, 1000);
+  if (record === undefined) {
+    return `The last review of iteration ${job.iteration} did not run. The MR was not prepared. Retry runs it with the MR preparation.`;
+  }
+  const listed = 'skills' in follows;
+  const error = listed && !record.error.endsWith('.') ? `${record.error}.` : record.error;
+  const without = listed ? 'turn the step last_review off in the workflow file, then restart the job and keep its files' : 'remove last_review_skill from the workspace in workspaces.json, then Retry';
+  return `The last review of iteration ${job.iteration} failed after one retry: ${error} The MR was not prepared. Retry runs it again with the MR preparation; to go on without it, ${without}.`.slice(0, 1000);
 }
+
+// The message of mr_failed when dispatch reached the last review and no run started. skill: whether the
+// job has one to follow (src/skills.ts's lastReviewHasSkill); without one a Retry alone cannot
+// help, and the message says where to name it.
+export const lastReviewNotStarted = (iteration: number, skill: boolean): string => `The last review of iteration ${iteration} could not start${skill
+  ? '. Retry prepares the MR again.' : ': the job has no skill for it. Name one in steps.last_review.skills of the workflow file, then restart the job and keep its files.'}`;
 
 // Removes the iteration's last-review.json (the Retry of last_review_failed), so its MR preparation
 // runs the last review again.
@@ -120,14 +132,15 @@ export class LastReviewStep {
 
   // Starts the last review of the job's iteration, once per iteration: nothing when the runner
   // stops, the job has no worktree, a run of this iteration is under way or ended (its
-  // last-review.json), or the workspace (as the registry holds it now) names no last_review_skill.
+  // last-review.json), or the job has no last review (lastReviewSkills, with the registry as it is now).
   // A run of an earlier iteration is replaced. It runs outside the lock; its end applies under it
   // (#ended). afterText: called once the MR text turn ended (holds). reached: the start of the
   // last_review attempt dispatch began once its own evaluation found the step eligible (the mr_text
   // boundary's wait): a workflow run starts only then, and only when no record of a review that
-  // started since is there (an earlier attempt's record is replaced); a pin-bearing one whatever the
-  // setting, a pinless one only with it (without, nothing starts and MR preparation stops, naming
-  // it). A classic run starts early, with the setting, as before. Only under the lock, in the runner.
+  // started since is there (an earlier attempt's record is replaced); a pin-bearing one whatever
+  // lastReviewSkills says, a pinless one only with its answer (without, nothing starts and MR
+  // preparation stops: lastReviewNotStarted). A classic run starts early, with that answer. Only under
+  // the lock, in the runner.
   async start(job: Job, afterText = false, reached?: string): Promise<void> {
     const { runner, stop, settings } = this.#ports;
     runner.runnerJob();
@@ -147,7 +160,11 @@ export class LastReviewStep {
     }
     // A workspace that cannot be resolved counts as one without a last review.
     const workspace = await settings.resolve(job.workspace).catch(() => undefined);
-    if (workspace === undefined || (workflow ? reached === undefined || (workspace.lastReviewSkill === undefined && !(await pinBearing(this.#store.jobs.dir(job.workspace, job.ticket)))) : workspace.lastReviewSkill === undefined)) {
+    if (workspace === undefined || (workflow && reached === undefined)) {
+      return;
+    }
+    const follows = await lastReviewSkills(settings.config.stateDir, this.#store.jobs.eventsPath(job.workspace, job.ticket), workspace.lastReviewSkill);
+    if (workflow ? !(await lastReviewHasSkill(follows, this.#store.jobs.dir(job.workspace, job.ticket))) : follows === undefined) {
       return;
     }
     // A dashboard change waits for this preparation's screenshots (an older capture of the iteration may be
@@ -161,8 +178,7 @@ export class LastReviewStep {
     earlier?.controller.abort();
     const run: LastReviewRun = { iteration: job.iteration, controller: new AbortController() };
     this.#runs.set(key, run);
-    // A pin-bearing run copies no skill: without the setting its source is never read (a pinless run starts only with it).
-    const pending: Promise<void> = this.#run(job, run, workspace.lastReviewSkill ?? '', workspace.workCheckout)
+    const pending: Promise<void> = this.#run(job, run, follows, workspace.workCheckout)
       .catch((error: unknown) => console.error(error))
       .finally(() => this.#pending.delete(pending));
     this.#pending.add(pending);
@@ -203,8 +219,8 @@ export class LastReviewStep {
     await Promise.all([...this.#pending]);
   }
 
-  // The job's copy of the skill: the one it has, else a new copy of source (a folder its runner
-  // left without last-review-skill.json is removed first).
+  // The job's copy of the workspace's last_review_skill (source): the one it has, else a new one (a
+  // folder its runner left without last-review-skill.json is removed first).
   async #skill(job: Job, source: string): Promise<SkillCopy> {
     const { workspace, ticket } = job;
     const dir = this.#store.jobs.lastReviewSkillDir(workspace, ticket);
@@ -221,13 +237,14 @@ export class LastReviewStep {
   // The run: a session (#session); a failed one runs once more with the same input, once its
   // sandbox's leftovers are gone, unless the run was cancelled. The first failure goes to the runner
   // log and its session's unified result (#recordSession) only; the last session's outcome applies
-  // under the lock (#ended).
-  async #run(job: Job, run: LastReviewRun, source: string, checkout: string): Promise<void> {
+  // under the lock (#ended). follows: what the job's last review follows (undefined only for a
+  // pin-bearing run).
+  async #run(job: Job, run: LastReviewRun, follows: LastReviewSkills | undefined, checkout: string): Promise<void> {
     const redactor = new Redactor({ cwd: job.worktree!, secrets: await factoryTokens(this.#ports.settings.config) });
     if (!(await this.#admitted(job, run))) {
       return;
     }
-    let ended = await this.#session(job, run, source, checkout, redactor);
+    let ended = await this.#session(job, run, follows, checkout, redactor);
     // A guarded launch's hold is never retried: it waits for the user.
     if (!ended.outcome.ok && !run.controller.signal.aborted && ended.outcome.hold === undefined) {
       const first = ended;
@@ -236,7 +253,7 @@ export class LastReviewStep {
       if (!(await this.#admitted(job, run))) {
         return;
       }
-      ended = await this.#session(job, run, source, checkout, redactor);
+      ended = await this.#session(job, run, follows, checkout, redactor);
     }
     const last = ended;
     await this.#ports.locks.locked(() => this.#ended(job, run, last));
@@ -255,13 +272,14 @@ export class LastReviewStep {
     return false;
   }
 
-  // One session: the skill's copy, the input (the factory's copy of the Task file, the iteration's
-  // Patch, the copy's method), then the session (its step's model and the job's review turn cap on the
+  // One session: the input (the factory's copy of the Task file, the iteration's Patch, the method:
+  // of the listed skills in the job's snapshot, else of last_review_skill's copy, made first), then the
+  // session (its step's model and the job's review turn cap on the
   // workflow engine, else the settings: workflow-step-model.ts; the review's settings, the job's path denials; no live
   // messages; as images only the iteration's dashboard screenshots, #screenshots).
   // Any error before the session ends is a failed one.
   // The output and a failure message are redacted; then the sandbox's leftovers go.
-  async #session(job: Job, run: LastReviewRun, source: string, checkout: string, redactor: Redactor): Promise<LastReviewSession> {
+  async #session(job: Job, run: LastReviewRun, follows: LastReviewSkills | undefined, checkout: string, redactor: Redactor): Promise<LastReviewSession> {
     const { settings, sessions } = this.#ports;
     const { config } = settings;
     const { workspace, ticket, iteration } = job;
@@ -271,16 +289,21 @@ export class LastReviewStep {
     const { model, maxTurns } = await launchModel({ store: this.#store, settings }, job, 'last_review');
     try {
       // A workflow claim's guarded launch (workflow-agent-launch.ts); none on a classic claim. A pin-bearing one's
-      // skills are its step's pinned ones: no legacy copy (a success records skill null) and no review method.
+      // skills are its step's pinned ones: no review method. Only a run by last_review_skill makes a copy
+      // (a success of any other records skill null).
       const launch = await agentLaunchFor({ store: this.#store, locks: this.#ports.locks, settings }, job, 'last_review');
       const pinned = launch.agentLaunch?.pinned;
-      skill = pinned !== undefined ? null : await this.#skill(job, source);
+      if (pinned === undefined && follows === undefined) {
+        throw new Error('the job has no skill for it');
+      }
+      skill = pinned === undefined && follows !== undefined && 'key' in follows ? await this.#skill(job, follows.key) : null;
       const task = await this.#store.jobs.readReviewTask(workspace, ticket);
       if (task === undefined) {
         throw new Error(`the job has no copy of ${TASK_DIR}/${ticket}.md`);
       }
       const [{ patch }, meta] = await Promise.all([this.#store.jobs.readIteration(workspace, ticket, iteration), this.#store.jobs.readMeta(workspace, ticket, iteration)]);
-      const method = pinned !== undefined ? { pinned: pinned.skills.length } : await skillMethod(this.#store.jobs.lastReviewSkillDir(workspace, ticket));
+      const method = pinned !== undefined ? { pinned: pinned.skills.length }
+        : follows !== undefined && 'skills' in follows ? await skillsMethod(follows.folder, follows.skills) : await skillMethod(this.#store.jobs.lastReviewSkillDir(workspace, ticket));
       // A workflow step's own effort (workflow-dispatch-steps.ts), else SF_REVIEW_EFFORT.
       const effort = (await settings.steps?.override(job, 'last_review'))?.effort ?? config.reviewEffort;
       const images = await this.#screenshots(job);

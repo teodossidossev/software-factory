@@ -78,7 +78,7 @@ const WP_COPY: Readonly<Record<string, WpCopy>> = {
   e2e: { name: 'End-to-end', when: '', does: 'Specs of the changed area, where the workspace has them.' },
   dashboard_screenshots: { name: 'Dashboard screenshots', when: 'for changes to the factory\'s dashboard', does: 'Captures the affected dashboard pages in light and dark for the Stream and last review.' },
   mr_text: { name: 'Merge request text', when: '', does: 'Written from the Task and the change.' },
-  last_review: { name: 'Last review', when: 'when the workspace has a last review skill', does: 'Claude reviews the finished change once more with the workspace\'s last review skill.' },
+  last_review: { name: 'Last review', when: 'when it has a skill', does: 'Claude reviews the finished change once more by the skills set for it.' },
   evidence: {
     name: 'Evidence check', when: '', does: 'Before the commit, each required check needs readable proof of a pass on this change or of a failure you explicitly accepted.',
     stops: 'Stops for you when a required check is unmet or has no readable proof.', answers: ['retry', 'say'],

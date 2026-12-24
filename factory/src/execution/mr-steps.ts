@@ -22,6 +22,7 @@ import { DENIED_TOOLS } from '../rules.js';
 import type { Workspace } from '../registry.js';
 import { ticketMerged } from '../setup.js';
 import { endSession, type IdleOutcome } from '../session.js';
+import { lastReviewHasSkill, lastReviewSkills } from '../skills.js';
 import { implementerQuestion, recordQuestion } from '../question-stop.js';
 import { TEST_CODES } from '../test-command.js';
 import { E2E_CODES } from '../e2e-command.js';
@@ -32,7 +33,7 @@ import { MrHostReads } from './mr-host.js';
 import type { MrControl, MrHandover, MrReviews, MrStart, MrStatus, MrTurns } from './mr-peers.js';
 import { landMergeRequest, type MrAction, type RemoteBranch, writeMrEvent } from './mr-landing.js';
 import { cutOffError, MR_RETRY_CODES, mrFailure } from './errors.js';
-import { lastReviewStop, removeLastReview } from './last-review-step.js';
+import { lastReviewNotStarted, lastReviewStop, removeLastReview } from './last-review-step.js';
 import { exists, type Live } from './shared.js';
 import { journaledChoice, journaledLaunch, planLaunch, savedChoice } from './continuation-journal.js';
 import { hasStagedFix } from '../fix-history.js';
@@ -157,8 +158,10 @@ export class MrPart {
         await needsHuman(DASHBOARD_SCREENSHOTS_MISSING, missingMessage(job.iteration, 'no complete, readable set of them is published.'));
         return;
       }
-      // No commit without a successful last review where the workspace (as #ready reads it) has one, but after a move's conflict turn.
-      const unreviewed = await lastReviewStop(this.#store.jobs, job, (used.lastReviewSkill = (await this.#settings.resolve(job.workspace).catch(() => live.workspace)).lastReviewSkill), this.#settings.engine);
+      // No commit without a successful last review where the job has one (lastReviewSkills: its recorded list, else the key as #ready reads the workspace), but after a move's conflict turn.
+      used.lastReviewSkill = (await this.#settings.resolve(job.workspace).catch(() => live.workspace)).lastReviewSkill;
+      const follows = await lastReviewSkills(this.#settings.config.stateDir, this.#store.jobs.eventsPath(job.workspace, job.ticket), used.lastReviewSkill);
+      const unreviewed = await lastReviewStop(this.#store.jobs, job, follows, this.#settings.engine);
       if (unreviewed !== undefined) {
         await this.#mrText.settle(job, HUMAN_STOP);
         await needsHuman('last_review_failed', unreviewed);
@@ -196,7 +199,8 @@ export class MrPart {
       // The Design review's attempt begun (at either gate): run outside the lock, then the MR text's gate settles it and goes on.
       if (gated?.go === false && gated.wait === 'design_review') return await this.#design.start(gated.job, gated.attempt!, (held) => this.mrIdle(held, live, outcome), () => this.#mrText.settle(job, HUMAN_STOP));
       if (gated?.go === false) {
-        await (gated.wait !== 'last_review' ? this.#mrText.settle(job, HUMAN_STOP) : (await this.#peers.reviews.holdsMr?.(gated.job, (held) => this.mrIdle(held, live, outcome), true, gated.attempt?.startedAt ?? '')) ? undefined : needsHuman('mr_failed', `The last review of iteration ${job.iteration} could not start (a job without pinned skills needs last_review_skill in workspaces.json). Retry prepares the MR again.`));
+        const notStarted = lastReviewNotStarted(job.iteration, await lastReviewHasSkill(follows, this.#store.jobs.dir(job.workspace, job.ticket)));
+        await (gated.wait !== 'last_review' ? this.#mrText.settle(job, HUMAN_STOP) : (await this.#peers.reviews.holdsMr?.(gated.job, (held) => this.mrIdle(held, live, outcome), true, gated.attempt?.startedAt ?? '')) ? undefined : needsHuman('mr_failed', notStarted));
         return;
       }
       const commitInput = { baseCommit: job.base_commit!, targetCommit, mrText: mrText.text, onlyOwn: job.builds_on !== null, ...(reviewedTree !== undefined ? { reviewedTree } : {}) };

@@ -56,7 +56,7 @@ import { runnerLog, startRunnerMemory } from './runner-memory.js';
 import { applyNetDefaults } from './net-defaults.js';
 import { notifyConfig, notifyTaskCheck, sendNotification, stateNotifier, testNotification } from './notify.js';
 import {
-  checkLabel, configDir, HANDOFF_MODES, ignoredWorkCheckouts, isHandoffMode, isNotifyMode, isWorkspaceColor, loadRegistry, resolveWorkspace, saveRegistry, setRegistryReadMode, setWorkspaceAutoPlanner, setWorkspaceNotify, verifyCheckout,
+  checkLabel, configDir, HANDOFF_MODES, isHandoffMode, isNotifyMode, isWorkspaceColor, loadRegistry, registryWarnings, resolveWorkspace, saveRegistry, setRegistryReadMode, setWorkspaceAutoPlanner, setWorkspaceNotify, verifyCheckout,
   WORKSPACE_COLORS, workspaceColor, type WorkspaceEntry, workspaceNotify, workspaceNotifyMode,
 } from './registry.js';
 import {
@@ -135,10 +135,7 @@ async function serve(options: { tunnel?: 'off' } = {}): Promise<{ dashboard: URL
   }
   // Fail at startup on an invalid registry rather than on the first tool call.
   const registry = await loadRegistry();
-  const ignored = ignoredWorkCheckouts(registry);
-  if (ignored.length > 0) {
-    console.error(`warning: the work_checkout of workspace(s) ${ignored.join(', ')} is ignored: every job works in a worktree of the checkout.`);
-  }
+  registryWarnings(registry).forEach((line) => console.error(line));
   // The Task checks' parent directory, which every other session denies: made here; an unsafe one (a link, another owner) is one warning, and every Task check then fails with task_check_dir_unsafe.
   await prepareTaskChecksDir().catch((error: unknown) => console.error(`warning: ${error instanceof Error ? error.message : String(error)}`));
   // The run queue: an invalid queue.json fails here, as an invalid registry does.

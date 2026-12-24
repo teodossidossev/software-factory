@@ -12,7 +12,8 @@
 // flags are written into a classic workflow as explicit enabled booleans. The floor's facts follow: review_enabled from Config.review, claude_review_eligible from Claude's
 // flag, gate_eligible false with the gate's step off, true when the gate reviews alone and left
 // open in a joint round (where the gate's level and the round decide, ReviewsPart.startReview and
-// roundGateDecision); last_review_configured and e2e_configured from the registry.
+// roundGateDecision); last_review_configured from the layer's skills list at last_review, else from
+// the registry (floorFacts); e2e_configured from the registry.
 //
 // With SF_REVIEW=off a classic workflow has no review on any route. That gap is allowed, and
 // recorded in floor_gaps, only when every other category holds with the review off and the same
@@ -50,14 +51,16 @@ import { writeFileAtomic } from './atomic.js';
 import { claudeReviewDecision, type Config } from './config.js';
 import { FactoryError } from './errors.js';
 import { configDir, type Workspace } from './registry.js';
+import { stepLists } from './skills.js';
 import { parseFrontMatter, TASK_DIR, type TaskReview } from './task-file.js';
-import { taskWorkflow } from './task-workflow.js';
+import { type TaskWorkflow, taskWorkflow } from './task-workflow.js';
 import { type BuiltWorkflow, type CapCheck, type CheckedLayer, type Diagnostic, type Layer, type LayerHook, loadWorkflow, type SkillMembers, validateEffectiveWorkflow, WorkflowError } from './workflow.js';
 import { type Floor, type FloorReport, validateQualityFloor } from './workflow-quality.js';
 import { declaredLimit, factoryLimit, type Group, isGroup, LIMIT_NAMES, type LimitConfig, type LimitName, type Limits, limitSetting, type LimitValue, type Step, type Template } from './workflow-schema.js';
 import { type SkillPins, skillPinsProblem, skillPinsSchema } from './workflow-skills.js';
 import { budgetFuseSchema, type FrozenBudgetFuse } from './workflow-budget.js';
 import { type DesignPrinciples, parseDesignPrinciples } from './workflow-principles.js';
+import { checkTaskOverrides, decidesLastReview } from './workspace-engine.js';
 
 export const SNAPSHOT_FILE = 'workflow.snapshot.json';
 
@@ -411,11 +414,14 @@ function pruneE2e(workflow: Template): void {
 // The classic reviewers' availability in one layer's merged workflow.
 type Reviewers = { claude: boolean; codex: boolean };
 
-// The floor's facts for a layer, from its reviewers' flags, the config and the registry.
-function floorFacts({ claude, codex }: Reviewers, config: Config, workspace: Workspace): Map<string, boolean> {
+// The floor's facts for a layer, from its merged workflow, its reviewers' flags, the config and the
+// registry. The last review: as the job's will be (lastReviewSkills), by the layer's list at
+// last_review where it has one, else by the workspace's last_review_skill.
+function floorFacts(workflow: Template, { claude, codex }: Reviewers, config: Config, workspace: Workspace): Map<string, boolean> {
+  const listed = stepLists(workflow).last_review;
   const facts = new Map<string, boolean>([
     ['review_enabled', config.review], ['claude_review_eligible', claude],
-    ['last_review_configured', workspace.lastReviewSkill !== undefined], ['e2e_configured', workspace.e2eCommand !== undefined],
+    ['last_review_configured', listed === undefined ? workspace.lastReviewSkill !== undefined : listed.length > 0], ['e2e_configured', workspace.e2eCommand !== undefined],
   ]);
   if (!codex || !claude) {
     facts.set('gate_eligible', codex);
@@ -450,7 +456,7 @@ function settle(layers: Layers, workspace: Workspace, config: Config, review: Ta
       pruneE2e(workflow);
     }
   });
-  const reports = settledLayers.map(({ workflow, layer }) => validateQualityFloor(workflow, floorFacts(flags.get(layer)!, config, workspace), workspace.e2eCommand !== undefined));
+  const reports = settledLayers.map(({ workflow, layer }) => validateQualityFloor(workflow, floorFacts(workflow, flags.get(layer)!, config, workspace), workspace.e2eCommand !== undefined));
   return { layers: settledLayers, reports };
 }
 
@@ -508,13 +514,14 @@ export function taskLabel(content: string): string {
 // layers with their floor reports, and the floor gaps allowed. source: the settings folder
 // (configDir() by default), the overlay's text to check instead of its file's (loadWorkflow's
 // supplied), the plan revision's cap check (loadWorkflow's caps: the editor's; a job's snapshot
-// passes none) and the installed skills' names (loadWorkflow's members: a claim's, the editor's). A
+// passes none), the installed skills' names (loadWorkflow's members: a claim's, the editor's) and what
+// the Task asks, to take instead of its text's (a claim's, validateClaim). A
 // WorkflowError carries the diagnostics (the file, the field or the Task's entry, the reason), never
 // a supplied value.
 export async function validateWorkflowLayers(
-  workspace: Workspace, config: Config, content: string, review: TaskReview | undefined, source?: { configRoot: string; overlay?: { text: string }; caps?: CapCheck; members?: SkillMembers },
+  workspace: Workspace, config: Config, content: string, review: TaskReview | undefined, source?: { configRoot: string; overlay?: { text: string }; caps?: CapCheck; members?: SkillMembers; task?: TaskWorkflow },
 ): Promise<{ loaded: BuiltWorkflow; settled: Settled; floorGaps: WorkflowSnapshotV1['floor_gaps'] }> {
-  const task = taskWorkflow(content, taskLabel(content));
+  const task = source?.task ?? taskWorkflow(content, taskLabel(content));
   const loaded = await loadWorkflow(workspace.name, source?.configRoot ?? configDir(), task, source?.overlay, source?.caps, source?.members);
   const settled = settle(loaded.layers, workspace, config, review);
   const reviewGap = settled.reports.some((report) => report.gaps.some((gap) => gap.floor === 'review'));
@@ -544,13 +551,40 @@ export async function validateWorkflowLayers(
   return { loaded, settled, floorGaps: allowed ? ['review'] : [] };
 }
 
+// A claim's layers validated (validateWorkflowLayers, each layer's skills checked against the installed
+// ones), then the Task's overrides judged (checkTaskOverrides) on the files of that same load, the one
+// the snapshot freezes: a file changed since the claim selected its engine lets nothing through. A Task
+// refused with overrides of the last review is read once more without them, never to be frozen: a fault
+// found then is the refusal, since theirs comes after every other fault; else they are refused, though
+// they alone brought a fault (a skill not installed, the files' only review turned off). Where that read
+// refuses nothing, the first refusal stands.
+async function validateClaim(workspace: Workspace, config: Config, content: string, review: TaskReview | undefined, configRoot: string, claim: SnapshotClaim): ReturnType<typeof validateWorkflowLayers> {
+  const task = taskWorkflow(content, taskLabel(content));
+  const judged = async (overrides: TaskWorkflow['overrides']): ReturnType<typeof validateWorkflowLayers> => {
+    const found = await validateWorkflowLayers(workspace, config, content, review, { configRoot, members: claim.members, task: { ...task, overrides } });
+    const files = found.loaded.layers().findLast(({ layer }) => layer !== 'task')!.workflow;
+    checkTaskOverrides(claim.workflow ? 'workflow' : 'classic', task, files);
+    return found;
+  };
+  return judged(task.overrides).catch(async (error: unknown) => {
+    const others = task.overrides.filter((override) => !decidesLastReview(override));
+    if (others.length < task.overrides.length) {
+      await judged(others);
+    }
+    throw error;
+  });
+}
+
 // The bytes of workflow.snapshot.json for a job of the workspace from the Task's text (content)
 // and its review key: the effective workflow checked at every layer, settled and validated
-// (validateWorkflowLayers). claim: each layer's skills checked against the installed ones (members)
-// and, for a workflow claim, the limits resolved and frozen (resolveLimits, resolved_limits); a
-// classic claim's are as merged. A WorkflowError carries the diagnostics.
+// (validateWorkflowLayers). claim: also each layer's skills and the Task's overrides (validateClaim)
+// and, for a workflow claim, the limits resolved and frozen (resolveLimits, resolved_limits); a classic
+// claim's are as merged. A WorkflowError carries the diagnostics; an override the claim may not have is
+// a FactoryError (workflow_routing_variant).
 export async function prepareWorkflowSnapshot(workspace: Workspace, config: Config, content: string, review: TaskReview | undefined, configRoot: string = configDir(), claim?: SnapshotClaim): Promise<Buffer> {
-  const { loaded, settled, floorGaps } = await validateWorkflowLayers(workspace, config, content, review, { configRoot, ...(claim !== undefined ? { members: claim.members } : {}) });
+  const { loaded, settled, floorGaps } = claim === undefined
+    ? await validateWorkflowLayers(workspace, config, content, review, { configRoot })
+    : await validateClaim(workspace, config, content, review, configRoot, claim);
   const workflow = settled.layers.at(-1)!.workflow;
   const report = settled.reports.at(-1)!;
   if (claim?.workflow !== true) {

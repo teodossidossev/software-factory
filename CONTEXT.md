@@ -297,8 +297,9 @@ _Avoid_: cleanup review, zoom-out, third reviewer
 
 **Last review**:
 One read-only Claude session per Iteration of the review loop that MR preparation commits, before
-the commit, in a Workspace whose `last_review_skill` names a review skill: it reads the change the
-way that skill says and leaves comments, each on a file and line, and one note. It is advisory: it
+the commit, where the workflow's settings files give the step `last_review` one or more skills or,
+without a list there, the Workspace's `last_review_skill` names one: it reads the change the
+way those skills say and leaves comments, each on a file and line, and one note. It is advisory: it
 starts no Fix section. MR preparation commits only after it succeeded; a second failed run stops
 the Job (`last_review_failed`). While the Job waits for the User at
 that Iteration, the User sends the comments they choose to the Implementer as their own message, or

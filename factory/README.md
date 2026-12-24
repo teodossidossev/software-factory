@@ -883,7 +883,13 @@ the switch decides the engine of jobs claimed after it, and a job keeps the engi
   `sf restart`) takes the workspace's mode. A workflow claim runs the workspace's routing: a Task
   whose `workflow:` names another template or whose `overrides:` change a step's `executor` or
   `enabled` is refused (`workflow_routing_variant`); `model`, `effort` and `skills` overrides are
-  allowed (a step's skills never change the routing).
+  allowed (a step's skills never change the routing, but the last review's).
+- **The last review is the files' to decide.** Its list of skills decides whether it runs, so no Task
+  sets it, on either engine: a Task with `last_review:skills`, whatever its value, is refused at the
+  claim with the same code: `Only the workflow files decide whether the last review runs; remove
+  last_review:skills from the Task's overrides.` So is `last_review:enabled` on a classic claim when the
+  files give the step a list and another `enabled` (absent means `true`); without a list the classic
+  engine reads no `enabled`, and a workflow claim's is refused as any step's is.
 - **A step of a workspace's own** (ADR 0006, amendment 2026-12-24; `src/execution/own-step.ts`). A
   settings file inserts it with `insert_after` right after `implement`, with `executor: claude`,
   `action: skill` and at least one skill: a read-only Claude session, the last review's in its tools,
@@ -900,11 +906,14 @@ the switch decides the engine of jobs claimed after it, and a job keeps the engi
   comments that cannot start stops the job there too, and both then send that Fix; so does a failed
   write of the checkpoint once the answer is recorded, and both then go on from that answer.
 - **Skill selection.** The steps whose launch uses skills (`implement`, `fix`, `mr_text`,
-  `claude_review`, `codex_gate`, and a workspace's own step, which needs one) may name an ordered list
+  `claude_review`, `codex_gate`, `simplify`, `last_review`, and a workspace's own step, which needs one) may name an ordered list
   of installed skills (`skills:`, the names `sf skills` lists; ADR 0006 Part 4B): the template's list, the shared settings file's, an overlay's
-  `steps.<id>.skills` and a Task's `overrides: <step>:skills=<name>+<name>` each replace it whole,
+  `steps.<id>.skills` and a Task's `overrides: <step>:skills=<name>+<name>` (not for `last_review`, above) each replace it whole,
   and `[]` gives the step none. A step without a list uses its role's (section The agents' skills),
-  whatever the others have. It is the same on both engines. Every claim (Start, the run queue,
+  whatever the others have; `simplify` and `last_review` have no role: without a list the simplification
+  pass follows no skill, and `last_review_skill` decides whether there is a last review. A list at
+  `last_review` decides that alone: `[]`, or `enabled: false` beside a list, is no last review (section
+  Jobs, The last review). It is the same on both engines. Every claim (Start, the run queue,
   Restart), `sf workflow validate` and the Workflow page (its read, Preview and Save) check each layer's
   names against the installed skills, cited by file and field or the Task's one-based entry, never by the
   name: `Skill 2 is not installed (sf skills lists the installed ones).`; a list with a skill at
@@ -1427,6 +1436,11 @@ Version 28: a job's `workflow.snapshot.json` may hold a workspace's own step (an
 handler `skill`, a step's `findings` and its transition `<id>-fix`); an older factory's check
 refuses such a snapshot. Its migration from 27 changes nothing, since a snapshot without one has no
 such step to run.
+
+Version 29: a job's `skills` event may hold a list of the steps `last_review` and `simplify`; an
+older factory would pass over both, so its last review would follow `last_review_skill` or not run
+at all, and Simplify would go without its skills. Its migration from 28 changes nothing, since a job
+without the lists goes on as before.
 
 A new file or event that no older factory reads, and that changes the meaning of nothing it does
 read, is not a change of the format. So SF-128 kept `STATE_VERSION` at 1: its `tests-<N>.json`
@@ -2766,7 +2780,10 @@ ended. A restart of `sf serve` therefore leaves a working job working.
   `{summary, suggestions: [{path, what, why, saves_lines, ledger_ids}]}`; the factory drops every
   suggestion whose `ledger_ids` name a `fixed` blocker entry or whose path is the path of one (the
   prompt names those paths too), whatever the pass says: the path check does not trust the pass's
-  `ledger_ids`. It stores
+  `ledger_ids`. With a list of its own (`steps.simplify.skills`, section Workflow engine switch, Skill
+  selection) its prompt also holds those skills before the Task file, each in a `<skill>` block, in
+  order, from the job's copies (64 KiB in all; a file left out is named). The list never decides whether
+  the pass runs, and a skill the job has no copy of is a failed run. It stores
   `iterations/NNN/simplify.json` (`{reviewer: "simplify", summary, suggestions, dropped, cost_usd,
   model, started_at, ended_at}`, or `{reviewer, error, started_at, ended_at}` for a failed run, its
   message redacted) and a `simplify` event (`{reviewer, suggestions, dropped, error?, ignored?}`; a
@@ -2797,9 +2814,13 @@ ended. A restart of `sf serve` therefore leaves a working job working.
     that run ended, failed, was cancelled, or the job moved on (`sf say`) while it ran. A runner that
     ended before the outcome applied is resumed: the stored `simplify.json` applies; one that ended
     while the pass ran records it as failed ("interrupted") and goes on to MR preparation.
-- **The last review** (SF-309, `src/last-review.ts`, `src/execution/last-review-step.ts`): Where
-  the workspace has a last-review skill (`last_review_skill`), every iteration of the review loop
-  passes the last review before its commit: none is committed, and so none is handed over or
+- **The last review** (SF-309, `src/last-review.ts`, `src/execution/last-review-step.ts`): Whether
+  a job has one is one answer (`lastReviewSkills` in `src/skills.ts`), on both engines: the list of
+  the step `last_review` its claim recorded (`steps.last_review.skills` in the workflow's settings
+  files) decides, and a list that is empty, or whose step has `enabled: false`, is none; without a
+  list the workspace's `last_review_skill` decides, and the workflow engine also skips a step that a
+  file turns off, which the classic engine does not read. Where there is one, every iteration of the review
+  loop passes the last review before its commit: none is committed, and so none is handed over or
   pushed, unless that review ran and succeeded; a run that fails runs once more, and a second
   failure stops the job before the commit (`last_review_failed`). A quick fix after it is bounded
   (`SF_QUICK_FIX_MAX_LINES`, `SF_QUICK_FIX_MAX_FILES`, no sensitive path) and not reviewed again.
@@ -2815,18 +2836,23 @@ ended. A restart of `sf serve` therefore leaves a working job working.
   run or a run of it is under way; the Retry of `last_review_failed` removes the failed record, so
   its MR preparation runs it again; the move of a part runs none (its iteration had its own), nor
   does a quick fix; and a run of an earlier iteration is cancelled when a newer iteration's run
-  starts. The workspace's entry is read at each start.
+  starts. A job keeps the list its claim recorded until a Restart; the workspace's entry, for the key,
+  is read at each start.
   - The session: a fresh read-only Agent SDK `query()` in the job's worktree, as the Claude
     review's (its tools, path denials and sandbox, no user settings, memory or MCP server), on
     `SF_REVIEW_MODEL` with `SF_REVIEW_MAX_TURNS`, aborted after 10 minutes. Its prompt holds the
-    skill's method (`SKILL.md` without its front matter, then each other text file of the folder
-    in a `<skill_file>` block, up to 64 KiB; a file left out is named), the factory's copy of the
+    method: a skill's `SKILL.md` without its front matter, then each other text file of the folder
+    in a `<skill_file>` block, up to 64 KiB (a file left out is named); of a list, each skill in
+    order, in a `<skill>` block, up to 64 KiB in all. It holds too the factory's copy of the
     Task file and the clean iteration's Patch (the job's whole change, cut at 256 KiB). It answers
     with a summary and comments (`path`, `line` on the change's side, `text`, `kind`: `change`,
     `question` or `follow_up`); the factory keeps the first 30, numbers them `C1`, `C2`, …, cuts a
     text at 1,000 characters and the summary at 2,000, and redacts them (`Redactor.output`). Its
     messages are not written to `events.jsonl`.
-  - The skill folder is copied once per job, at its first run, to the job directory's
+  - The skills of a list are read from the copies the job recorded at its claim (its `skills` event);
+    one the job has no copy of is a failed run ("The last review could not start: the job has no copy
+    of the skill <name>"). Without a list the folder of `last_review_skill` is copied once per job, at
+    its first run, to the job directory's
     `last-review-skill/`, with `last-review-skill.json` (`path`, `sha256` of the copy, `files`);
     every later run reads that copy. A folder without a regular `SKILL.md` at its top, with more
     than 50 files or 512 KiB, or that cannot be read is a failed run with its message.
@@ -2838,14 +2864,18 @@ ended. A restart of `sf serve` therefore leaves a working job working.
     a run is under way.
   - `iterations/NNN/last-review.json`: `{reviewer: "last_review", summary, comments, dropped,
     skill, cost_usd, model, started_at, ended_at}`, or for a failed run `{reviewer, error,
-    timed_out, skill, started_at, ended_at}` (`skill` `null` when no copy was made; a timeout's
+    timed_out, skill, started_at, ended_at}` (`skill` is the copy of `last_review_skill`, `null` when
+    none was made, as in every run by a list, whose names the job's `skills` event has; a timeout's
     error is "The last review timed out after 10 minutes."). One `last_review` event at its end
     (`comments`, and `error`, `timed_out` or `ignored` when the job had moved past its iteration).
   - A run that fails (the skill folder, the session, a usage limit, user settings that weaken the
     sandbox, the time limit) runs once more at once; when that run fails too, the job stops with
     `last_review_failed` before the commit, its error in the message. Retry runs it again with the
-    MR preparation; removing `last_review_skill` from the workspace, then Retry, goes on without
-    it. It never parks or fixes the job. A cancelled run (abort, reset, the runner's stop, a newer
+    MR preparation. To go on without it: for a job that follows `last_review_skill`, remove the key
+    from the workspace, then Retry; for one that follows a list, turn the step `last_review` off in the
+    workflow file, then `sf restart --keep-files`. When the workflow engine reaches the step and no run
+    starts, the job stops with `mr_failed`, whose message says to name a skill in
+    `steps.last_review.skills` when the job has none. It never parks or fixes the job. A cancelled run (abort, reset, the runner's stop, a newer
     iteration's run) leaves no record. A runner that ends while it runs leaves the job to recovery
     (`mr_serve_restarted`) and the run to nothing: its comments are lost, and the Retry of that
     stop runs it, if the iteration has no record of a last review run.
@@ -3433,8 +3463,9 @@ skill"). It is no role's skill, and the snapshot does not hold it.
   reviewers. A message's and a merge conflict's turns go on with the step that wrote last:
   `implement` until the first Fix is applied, then `fix`. What a step does with its skills is what
   its role does, below: without `implement` in its list a turn carries no `/implement` command, and
-  without `code-review` a reviewer has no method. The Task check, the planner, Simplify and the last
-  review have no such list.
+  without `code-review` a reviewer has no method. `simplify` and `last_review` take a list too, but have
+  no role: their skills stand whole in their prompts (section Jobs, the simplification pass and The last
+  review). The Task check, the planner and the Design review have no such list.
 - **What each role gets**: the Implementer's wrapper (section Sandbox) shows exactly its skills
   at `<config dir>/skills`, each skill folder bound read-only from the job's snapshot folder over an
   empty, read-only tmpfs: no other skill is seen and none can be added. Without `implement` the
@@ -5281,7 +5312,7 @@ jobs/<workspace>/<ticket>/job.json       # workspace, ticket, branch, base, base
 jobs/<workspace>/<ticket>/events.jsonl   # {ts, iteration, message | prompt | state | type: "notify_failed" | "review" | "review_failed" | "review_message" | "gate_event" | "gate_overridden" | "gate_level" | "simplify" | "simplify_chosen" | "merge_request" | "mr_edited" | "quick_fix" | ...}; what sf watch reads
 jobs/<workspace>/<ticket>/iterations/NNN/{report.md,patch.diff,meta.json,review.json,gate.json,gate-level.json,gate-override.json,simplify.json,last-review.json,last-review-choices.json,gate-schema.json,gate-output.json,conflict-resolution.diff}
 jobs/<workspace>/<ticket>/ledger.json    # the findings ledger (SF-052): one entry per review item of a Fix section, from the first one on
-jobs/<workspace>/<ticket>/last-review-skill/, last-review-skill.json   # the job's copy of the last review's skill folder and what it is ({path, sha256, files}), from its first last review (SF-309)
+jobs/<workspace>/<ticket>/last-review-skill/, last-review-skill.json   # the job's copy of the workspace's last_review_skill folder and what it is ({path, sha256, files}), from its first last review (SF-309); none for a job whose workflow gives the last review a list
 jobs/<workspace>/<ticket>/last-review-send.json   # {sha256, iteration} of the last review's comments a Send is sending, while its say runs (SF-309-3); the choices are iterations/NNN/last-review-choices.json
 worktrees/<workspace>/<ticket>/          # the job's worktree (SF_WORKTREE_ROOT), from start to Clean, abort or reset
 jobs/<workspace>/<ticket>/mr.md              # the MR text, once the branch is ready or after a conflict iteration
@@ -7607,7 +7638,9 @@ queue by itself (section Run queue, Queued by itself); edit the file to set it (
 it is read each time a check ends. The optional `last_review_skill` (SF-309: an absolute path; a
 value that is not one makes the file invalid, and the registry checks only that) names the folder
 of the review skill the last review follows before every commit of an MR preparation of the review
-loop (section Jobs, The last review); without it no last review runs. A folder without a regular
+loop (section Jobs, The last review), where the workflow gives the step `last_review` no list; a list
+there wins over it, and without either no last review runs. The key will go: `sf serve` warns at its
+start of each workspace that has it, and `steps.last_review.skills` in the workflow file replaces it. A folder without a regular
 `SKILL.md`, or one too large or unreadable, gives a failed last review, which runs once more and
 then stops the job with `last_review_failed`, never an invalid file. Edit the
 file to set it (`sf workspace add` and the dashboard's form do not show it; the Edit keeps it);

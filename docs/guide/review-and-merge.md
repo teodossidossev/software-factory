@@ -11,7 +11,8 @@ a notification, and the job is either **handed over** to your checkout (`handed_
 
 ## The last review's comments
 
-In a workspace with a [`last_review_skill`](configuration.md#the-workspace-registry-workspacesjson),
+Where the workflow file [names a skill for the last review](configuration.md#the-agents-skills) or, without
+a list there, the workspace has a [`last_review_skill`](configuration.md#the-workspace-registry-workspacesjson),
 a last, advisory review reads the clean change the way your skill says and leaves comments, each on
 a file and line, and one note.
 

@@ -133,25 +133,32 @@ links each bump's private plan package from its planned Task, and applies the us
 The approved pstack pin is `https://github.com/cursor/plugins` at commit
 `c6a1d764ee9eb0308ee099e17c04e566c76128b9`, skills under `harness/pstack/claude-code/skills`.
 
-**Part 4B: skill selection** (amended 2026-12-14, SF-393; 2026-12-24, SF-523).
+**Part 4B: skill selection** (amended 2026-12-14, SF-393; 2026-12-24, SF-523, SF-547).
 
 - **One source** (user decision, 2026-12-24). Skills are chosen in the workflow's YAML, by step, by the
   names of the installed skills. The pinned registry of Part 4A, which no workspace used, goes. The
   default lists move into the template, and Settings then only shows them. Each is a Task of its own;
   until the defaults have moved, a step without a list uses the skills chosen for its role in Settings.
 - **Selection.** The steps whose launch uses skills (`implement`, `fix`, `mr_text`, `claude_review`,
-  `codex_gate`, and a workspace's own step, whose action has the handler `skill`) name an ordered list
+  `codex_gate`, `simplify`, `last_review`, and a workspace's own step, whose action has the handler `skill`) name an ordered list
   of installed skills, each once. The template's list, the shared
   settings file's, a workspace overlay's (`steps.<id>.skills`) and a Task's override
   (`<step>:skills=<name>+<name>`) each replace it whole, and `[]` gives the step none. A list decides for
   its own step alone, on both engines: a step without one uses its role's (amended 2026-12-24, SF-523;
-  before it, one list anywhere left every step without a list with no skill). A message's and a merge
+  before it, one list anywhere left every step without a list with no skill). `simplify` and `last_review`
+  have no role (amended 2026-12-24, SF-547): without a list the simplification pass follows no skill, and
+  the workspace's `last_review_skill` decides whether there is a last review and what it follows, until that
+  key goes. A list at `last_review` decides both, whatever the key: an empty one, and one whose step has
+  `enabled: false`, is no last review. A message's and a merge
   conflict's turn go on with the step that wrote last, as the routes for a message do: `implement` until
   the first Fix is applied, then `fix`. A claim, `sf workflow validate` and the Workflow page (its read,
   Preview and Save) check every layer's names against the installed skills, at each layer before the next
   replaces it; a diagnostic names the file and field, or the Task's one-based entry, and the reason, never
-  a name. A skill at an agent step whose launch uses none (Simplify, the last review, the Design review)
-  is refused at the same places. Skills overrides are allowed on workflow claims and never change the routing. Children of a parallel group bound to one action handler
+  a name. A skill at an agent step whose launch uses none (the Design review)
+  is refused at the same places. Skills overrides are allowed on workflow claims and never change the routing,
+  with one exception, `last_review`: only the workflow files decide whether the last review runs. A Task
+  that overrides its skills is refused on both engines, and on a classic claim so is one whose `enabled`
+  for it differs from the files' beside a list (coordinator default). Children of a parallel group bound to one action handler
   carry one list. The job's `skills` event records the lists beside its roles', and the job keeps them
   across settings edits, Retry, Resume and takeover; Restart claims with the ones of then.
 - **Pins.** No claim writes `skill_pins` any more (amended 2026-12-24, SF-523). A workflow job an earlier

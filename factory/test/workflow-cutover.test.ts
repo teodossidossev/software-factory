@@ -30,12 +30,13 @@ import { resolveWorkspace, saveRegistry, type Workspace } from '../src/registry.
 import { recordDeliveryResult, writeResult } from '../src/review-result-store.js';
 import { commandResult, deliveryResult, metricsOf, verdictResult } from '../src/review-results.js';
 import { lockPath, runnerLauncher, sayMarker } from '../src/runner.js';
+import { skillMembers, stepLists } from '../src/skills.js';
 import { STATE_VERSION, STATE_VERSION_FILE } from '../src/state-version.js';
 import { writeTask } from '../src/task-file.js';
 import { markerPath } from '../src/update.js';
 import { loadWorkflow } from '../src/workflow.js';
 import { CHECKPOINT_FILE } from '../src/workflow-checkpoint-schema.js';
-import { SNAPSHOT_FILE, workflowSnapshotDigest, type WorkflowSnapshotV1, writeWorkflowSnapshot } from '../src/workflow-snapshot.js';
+import { parseSnapshot, prepareWorkflowSnapshot, SNAPSHOT_FILE, workflowSnapshotDigest, type WorkflowSnapshotV1, writeWorkflowSnapshot } from '../src/workflow-snapshot.js';
 import {
   canaryReference, type EngineSettings, inspectWorkspaceEngine, readEngineSettings, readWorkspaceEngine, setWorkspaceEngine, withClaimEngine, WORKSPACE_ENGINES_DIR,
 } from '../src/workspace-engine.js';
@@ -566,6 +567,232 @@ test('competing claims: a claim holding the engines\' lock delays a switch until
   // Refused settings refuse the claim.
   await writeFile(join(root, WORKSPACE_ENGINES_DIR, `${ws}.json`), '{"mode":"workflow"}');
   await assert.rejects(withClaimEngine({ root, workspace: ws, canary: false, content, configRoot }, async () => assert.fail('no claim')), codeOf('engine_settings_invalid'));
+});
+
+test('a Task decides nothing about the last review: its last_review:skills is refused on a workflow claim, a canary and a classic claim; its last_review:enabled on a classic claim only against the files\' list; simplify:skills goes on, and a fault is left to the claim\'s own refusal', async () => {
+  const { root, configRoot, jobs } = await site('last-review-claims', ['software-factory']);
+  const ws = 'software-factory';
+  const plain = task('K-1', 'Claim me');
+  const workspace: Workspace = { name: ws, readCheckout: root, workCheckout: root };
+  // A claim as Start makes it: the engine selected, then the snapshot prepared.
+  const claim = async (header: string, canaryClaim = false) => {
+    const content = plain.replace('---\n', `---\n${header}\n`);
+    return withClaimEngine({ root, workspace: ws, canary: canaryClaim, content, configRoot }, async (engine) => {
+      await prepareWorkflowSnapshot(workspace, BASE, content, undefined, configRoot, { members: () => skillMembers(), workflow: engine.engine === 'workflow' });
+      return engine;
+    });
+  };
+  // Refused for the fault itself, on a classic claim and a canary.
+  const faulted = async (header: string, message: RegExp): Promise<void> => {
+    for (const canaryClaim of [false, true]) {
+      await assert.rejects(claim(header, canaryClaim), (error: unknown) => {
+        assert.match((error as Error).message, message, header);
+        assert.doesNotMatch((error as Error).message, /Only the workflow files decide/);
+        return true;
+      }, header);
+    }
+  };
+  const refused = async (header: string, keys: string, canaryClaim = false): Promise<void> => assert.rejects(claim(header, canaryClaim), (error: unknown) => {
+    codeOf('workflow_routing_variant')(error);
+    assert.equal((error as FactoryError).message, `Only the workflow files decide whether the last review runs; remove ${keys} from the Task's overrides.`, header);
+    return true;
+  }, header);
+  const file = async (lastReview?: string): Promise<void> => {
+    await mkdir(join(configRoot, 'workflows'), { recursive: true });
+    await writeFile(join(configRoot, 'workflows', `${ws}.yaml`), `schema_version: 1\nextends: classic\n${lastReview === undefined ? '' : `steps:\n  last_review: ${lastReview}\n`}`);
+  };
+  const SKILLS = 'last_review:skills';
+  const ENABLED = 'last_review:enabled';
+  const lists = ['overrides: last_review:skills=tdd', 'overrides: last_review:skills=[]', 'overrides: implement:model=opus, last_review:skills=tdd'];
+
+  // A classic claim and a canary, with no file and beside a file's list, the same one too.
+  for (const lastReview of [undefined, '{skills: [tdd]}']) {
+    if (lastReview !== undefined) {
+      await file(lastReview);
+    }
+    for (const line of lists) {
+      await refused(line, SKILLS);
+      await refused(line, SKILLS, true);
+    }
+    assert.deepEqual(await claim('overrides: simplify:skills=tdd'), { engine: 'classic' });
+    assert.deepEqual(await claim('overrides: simplify:skills=tdd', true), { engine: 'workflow', canary_revision: 0 });
+  }
+
+  // enabled on a classic claim: judged only where the files give the step a list.
+  assert.deepEqual(await claim('overrides: last_review:enabled=true'), { engine: 'classic' }, 'the files say so too');
+  await refused('overrides: last_review:enabled=false', ENABLED);
+  await refused('overrides: last_review:enabled=false, last_review:skills=[]', `${SKILLS}, ${ENABLED}`);
+  await file('{skills: [tdd], enabled: false}');
+  await refused('overrides: last_review:enabled=true', ENABLED);
+  assert.deepEqual(await claim('overrides: last_review:enabled=false'), { engine: 'classic' });
+  await file('{skills: []}');
+  await refused('overrides: last_review:enabled=false', ENABLED);
+  for (const lastReview of [undefined, '{enabled: false}']) {
+    await file(lastReview);
+    for (const enabled of [true, false]) {
+      assert.deepEqual(await claim(`overrides: last_review:enabled=${enabled}`), { engine: 'classic' }, `${lastReview}: ${enabled}`);
+    }
+    await refused('overrides: last_review:enabled=false, last_review:skills=tdd', SKILLS);
+  }
+
+  // A fault in the Task's front matter or in a file comes first, in its own words; the engine's
+  // selection lets a classic claim's pass.
+  const upper = plain.replace('---\n', '---\noverrides: last_review:skills=Upper\n');
+  assert.deepEqual(await withClaimEngine({ root, workspace: ws, canary: false, content: upper, configRoot }, async (engine) => engine), { engine: 'classic' });
+  await faulted('overrides: last_review:skills=Upper', /overrides entry 1: Skill IDs must match/);
+  await faulted('overrides: last_review:skills=tdd, last_review:skills=[]', /overrides entry 2: The step's field is already assigned\./);
+  await file('{skills: [tdd], colour: red}');
+  await faulted('overrides: last_review:skills=tdd', /software-factory\.yaml:\d+:\d+: steps\.last_review\.colour: /);
+  // A skill of a file that is not installed too, at any step, and the shared file's where the workspace's own replaces it.
+  await file('{skills: [tdd]}\n  implement: {skills: [ghost]}');
+  for (const line of lists) {
+    await faulted(line, /software-factory\.yaml:\d+:\d+: steps\.implement\.skills\S*: Skill 1 is not installed/);
+  }
+  await writeFile(join(configRoot, 'workflows', '_shared.yaml'), 'schema_version: 1\nextends: classic\nsteps:\n  fix: {skills: [ghost]}\n');
+  await writeFile(join(configRoot, 'workflows', `${ws}.yaml`), 'schema_version: 1\nextends: shared\nsteps:\n  fix: {skills: [tdd]}\n  last_review: {skills: [tdd]}\n');
+  await faulted('overrides: last_review:skills=[]', /_shared\.yaml:\d+:\d+: steps\.fix\.skills\S*: Skill 1 is not installed/);
+  await rm(join(configRoot, 'workflows', '_shared.yaml'));
+  // And files that leave a delivery route without a review.
+  await file('{model: opus}\n  claude_review: {enabled: false}\n  codex_gate: {enabled: false}');
+  for (const line of lists) {
+    await faulted(line, /software-factory\.yaml: \(root\): Every route to a delivery step must run a review; one does not\./);
+  }
+  // And the Task's other faults: its template, or another of its overrides, cited at its entry.
+  await file('{skills: [tdd]}');
+  await faulted('workflow: other\noverrides: last_review:skills=[]', /K-1\.md: workflow: The workflow must be the template the workspace file extends\./);
+  await faulted('overrides: last_review:skills=[], nowhere:model=opus', /K-1\.md: overrides entry 2: Unknown step\./);
+  await faulted('overrides: nowhere:model=opus, last_review:skills=ghost', /^\S*K-1\.md: overrides entry 1: Unknown step\.$/);
+  await faulted('overrides: implement:skills=ghost, last_review:skills=[]', /K-1\.md: overrides entry 1: Skill 1 is not installed/);
+  await faulted('overrides: last_review:skills=[], design_review:skills=tdd', /K-1\.md: overrides entry 2: This step's launch takes no skills\./);
+  await assert.rejects(claim('overrides: design_review:skills=tdd, last_review:enabled=false'), /K-1\.md: overrides entry 1: This step's launch takes no skills\./);
+  // One that only the refused override made up for: the Task turns both reviewers off and gives the last review a skill, or turns it on.
+  await file();
+  await faulted('overrides: claude_review:enabled=false, codex_gate:enabled=false, last_review:skills=tdd', /K-1\.md: overrides: Every route to a delivery step must run a review; one does not\./);
+  await file('{skills: [tdd], enabled: false}');
+  await assert.rejects(claim('overrides: claude_review:enabled=false, codex_gate:enabled=false, last_review:enabled=true'), /K-1\.md: overrides: Every route to a delivery step must run a review; one does not\./);
+  // What only the refused override brings is not another fault: a skill not installed, or the files' one review taken away.
+  await refused('overrides: last_review:skills=ghost', SKILLS);
+  await refused('overrides: last_review:skills=ghost', SKILLS, true);
+  await file('{skills: [tdd]}\n  claude_review: {enabled: false}\n  codex_gate: {enabled: false}');
+  await refused('overrides: last_review:skills=[]', SKILLS);
+  await refused('overrides: last_review:skills=[]', SKILLS, true);
+  await refused('overrides: last_review:enabled=false', ENABLED);
+  // Before the routing's refusal, which a workflow claim's other changes get once it is gone.
+  await refused('overrides: simplify:enabled=false, last_review:skills=[]', SKILLS, true);
+
+  // A workflow claim: the skills by this check; enabled alone by the routing.
+  await file('{skills: [tdd]}');
+  const refs = [];
+  for (const ticket of ['K-2', 'K-3']) {
+    const job = { ...canary(ticket, 0), workspace: ws };
+    await jobs.write(job);
+    refs.push(canaryReference(job));
+  }
+  await activate(ws, refs, 'cli', { root, configRoot });
+  for (const line of [...lists, 'overrides: last_review:enabled=false, last_review:skills=tdd']) {
+    await refused(line, SKILLS);
+  }
+  await assert.rejects(claim('overrides: nowhere:model=opus, last_review:skills=[]'), /K-1\.md: overrides entry 1: Unknown step\./);
+  assert.deepEqual(await claim('overrides: simplify:skills=tdd'), { engine: 'workflow' });
+  await assert.rejects(claim('overrides: last_review:enabled=false'), (error: unknown) => {
+    codeOf('workflow_routing_variant')(error);
+    assert.match((error as FactoryError).message, /^A workflow claim runs the workspace's routing; the Task changes last_review:enabled /);
+    return true;
+  });
+});
+
+test('the snapshot judges a Task\'s last_review overrides, and on a workflow claim its routing, on the files it freezes: a file changed after the claim\'s check never lets the Task decide', async () => {
+  const { root, configRoot } = await site('last-review-frozen');
+  const workspace: Workspace = { name: 'app', readCheckout: root, workCheckout: root };
+  const plain = task('K-1', 'Claim me');
+  const file = async (steps?: string): Promise<void> => {
+    await mkdir(join(configRoot, 'workflows'), { recursive: true });
+    await writeFile(join(configRoot, 'workflows', 'app.yaml'), `schema_version: 1\nextends: classic\n${steps === undefined ? '' : `steps:\n  ${steps}\n`}`);
+  };
+  // A claim as Start makes it, the file written anew between the check and the snapshot.
+  const claim = async (overrides: string, before: string | undefined, after: string | undefined, canaryClaim = false): Promise<WorkflowSnapshotV1['workflow']> => {
+    const content = plain.replace('---\n', `---\noverrides: ${overrides}\n`);
+    await file(before);
+    return withClaimEngine({ root, workspace: 'app', canary: canaryClaim, content, configRoot }, async ({ engine }) => {
+      await file(after);
+      const bytes = await prepareWorkflowSnapshot(workspace, BASE, content, undefined, configRoot, { members: () => skillMembers(), workflow: engine === 'workflow' });
+      return parseSnapshot(bytes, engine).payload.workflow;
+    });
+  };
+  const LIST = 'last_review: {skills: [tdd]}';
+  const OFF = 'last_review: {enabled: false}';
+  const OFF_LIST = 'last_review: {skills: [tdd], enabled: false}';
+  const refusals: Array<[overrides: string, before: string | undefined, after: string | undefined, keys: string, canary?: boolean]> = [
+    ['last_review:enabled=false', undefined, LIST, 'last_review:enabled'],
+    ['last_review:enabled=true', undefined, OFF_LIST, 'last_review:enabled'],
+    ['last_review:enabled=true', LIST, OFF_LIST, 'last_review:enabled'],
+    // A file with a fault, mended before the snapshot reads it.
+    ['last_review:skills=[]', 'last_review: {skills: [ghost]}', LIST, 'last_review:skills'],
+    ['last_review:skills=[], last_review:enabled=false', 'last_review: {colour: red}', LIST, 'last_review:skills, last_review:enabled'],
+    ['last_review:skills=tdd', 'implement: {skills: [ghost]}', undefined, 'last_review:skills', true],
+    ['last_review:skills=[], simplify:enabled=true', LIST, 'simplify: {enabled: false}', 'last_review:skills', true],
+  ];
+  for (const [overrides, before, after, keys, canaryClaim] of refusals) {
+    const name = `${overrides}: ${before} -> ${after}`;
+    await assert.rejects(claim(overrides, before, after, canaryClaim), (error: unknown) => {
+      codeOf('workflow_routing_variant')(error);
+      assert.equal((error as FactoryError).message, `Only the workflow files decide whether the last review runs; remove ${keys} from the Task's overrides.`, name);
+      return true;
+    }, name);
+  }
+  // A workflow claim's routing, each override the files' own value at the check.
+  const variants: Array<[overrides: string, before: string | undefined, after: string | undefined, keys: string]> = [
+    ['last_review:enabled=false', OFF, LIST, 'last_review:enabled'],
+    ['last_review:enabled=false', OFF, undefined, 'last_review:enabled'],
+    ['simplify:enabled=true', undefined, 'simplify: {enabled: false}', 'simplify:enabled'],
+    ['implement:model=opus, simplify:enabled=false', 'simplify: {enabled: false}', undefined, 'simplify:enabled'],
+  ];
+  for (const [overrides, before, after, keys] of variants) {
+    const name = `${overrides}: ${before} -> ${after}`;
+    await assert.rejects(claim(overrides, before, after, true), (error: unknown) => {
+      codeOf('workflow_routing_variant')(error);
+      assert.equal((error as FactoryError).message, `A workflow claim runs the workspace's routing; the Task changes ${keys} (only model, effort and skills overrides are allowed).`, name);
+      return true;
+    }, name);
+    // The files unchanged: the claim's.
+    await claim(overrides, before, before, true);
+  }
+  // A classic claim takes no routing check.
+  await claim('simplify:enabled=true', undefined, 'simplify: {enabled: false}');
+  // The files alone decide where the Task's value is theirs, and what the classic engine never reads stays allowed.
+  assert.deepEqual(stepLists(await claim('last_review:enabled=true', undefined, LIST)), { last_review: ['tdd'] });
+  assert.deepEqual(stepLists(await claim('last_review:enabled=false', OFF, OFF_LIST)), { last_review: [] });
+  assert.deepEqual(stepLists(await claim('last_review:enabled=false', undefined, undefined)), {});
+  assert.deepEqual(stepLists(await claim('simplify:skills=tdd, last_review:effort=high', undefined, LIST, true)), { simplify: ['tdd'], last_review: ['tdd'] });
+});
+
+test('a Start with a forbidden last-review override and another fault (a skill nobody installed, a route without a review, an unknown step): that fault\'s own refusal first, then, once it is mended, the override\'s; nothing is created', TIMEOUT, async () => {
+  const current = await world('last-review-fault');
+  try {
+    const put = (ticket: string, overrides: string) => writeTask({ name: 'app', readCheckout: current.repo, workCheckout: current.repo }, ticket, task(ticket, 'Two faults').replace('---\n', `---\noverrides: ${overrides}\n`), current.jobs);
+    await put('F-1', 'last_review:skills=[]');
+    await put('F-2', 'nowhere:model=opus, last_review:skills=[]');
+    const path = join(current.env.config, 'workflows', 'app.yaml');
+    await mkdir(join(current.env.config, 'workflows'), { recursive: true });
+    const file = (steps: string): Promise<void> => writeFile(path, `schema_version: 1\nextends: classic\nsteps: {${steps}}\n`);
+    for (const canaryClaim of [false, true]) {
+      const invalid = (ticket: string, message: RegExp): Promise<void> => assert.rejects(current.execution.start('app', ticket, { canary: canaryClaim }), (error: unknown) => {
+        codeOf('invalid_content')(error);
+        assert.match((error as FactoryError).message, message);
+        return true;
+      });
+      await file('implement: {skills: [ghost]}');
+      await invalid('F-1', /^workflows\/app\.yaml:\d+:\d+: steps\.implement\.skills\S*: Skill 1 is not installed/);
+      await file('claude_review: {enabled: false}, codex_gate: {enabled: false}');
+      await invalid('F-1', /^workflows\/app\.yaml: \(root\): Every route to a delivery step must run a review; one does not\.$/);
+      await file('implement: {skills: [tdd]}');
+      await invalid('F-2', /^\.software-factory\/F-2\.md: overrides entry 1: Unknown step\.$/);
+      await assert.rejects(current.execution.start('app', 'F-1', { canary: canaryClaim }), codeOf('workflow_routing_variant'));
+    }
+    assert.deepEqual([await current.jobs.read('app', 'F-1'), await current.jobs.read('app', 'F-2')], [undefined, undefined]);
+  } finally {
+    await shutdown(current);
+  }
 });
 
 test('the workflow-engine socket command: only classic or workflow; classic without canaries, --yes or a digest; workflow with a well-formed --inspection-sha256; a wrong command line is a UsageError (bad_request)', () => {

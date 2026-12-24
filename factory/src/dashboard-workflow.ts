@@ -54,7 +54,8 @@ export type WorkflowViewFile = 'shared' | 'overlay';
 // from (WorkflowViewSource); model_in and effort_in: the settings file that set the step's own value,
 // null for the template's and for a step without one; skills: what the step's launch uses, its own list (skills_from
 // step, skills_in the settings file that set it, null for the template's) or its role's from Settings >
-// Skills (role), null and no skill for a step whose launch uses none (SKILL_STEPS); an effort or a lock
+// Skills (role), null and no skill for a step whose launch uses none (SKILL_STEPS) and for simplify and
+// last_review without a list, which have no role; an effort or a lock
 // that is not a plain name (PLAIN_NAME: a path, say)
 // and a model without a model ID's shape (MODEL_ID) are NOT_SHOWN instead; executor_kind: the executor binding's kind; when: the condition in words
 // (conditionText); escalate as the step declares it; optional and enabled with their defaults
@@ -63,7 +64,8 @@ export type WorkflowViewFile = 'shared' | 'overlay';
 // inserted step or one the template runs always), so a changed condition shows; overlay_paths: what
 // a workspace overlay may set on the step (overlayPaths); executor_handler and action_handler: the
 // effective bindings' handlers (null when not bound); action_settings: the action's settings, each
-// field with the setting it reads by name (through plainOrNull), its value in the selection's settings.
+// field with the setting it reads by name (through plainOrNull), its value in the selection's settings;
+// a last review with a list leaves out the field skill (last_review_skill), which the list wins over.
 export type WorkflowViewStep = {
   type: 'step';
   id: string;
@@ -374,9 +376,12 @@ function stepsOf(node: Node, into = new Map<string, Step>()): Map<string, Step> 
 // file that set a value of it and each role's skills.
 type Projected = { workflow: Template; template: ReadonlyMap<string, Step> | undefined; fileOf: (path: Path) => WorkflowViewFile | null; roles: RoleSkills };
 
-// A step's skills (WorkflowViewStep): the reviewers' steps have their roles' names, the others are the Implementer's.
+// The steps of SKILL_STEPS that may be without a list and have no role in Settings > Skills to show then.
+const NO_ROLE: readonly unknown[] = ['simplify', 'last_review'];
+
+// A step's skills (WorkflowViewStep): the reviewers' steps have their roles' names, the others with a role are the Implementer's.
 function skillsOf(value: Step, handler: string | undefined, path: Path, { fileOf, roles }: Projected): Pick<WorkflowViewStep, 'skills' | 'skills_from' | 'skills_in'> {
-  if (!(SKILL_STEPS as readonly unknown[]).includes(handler)) {
+  if (!(SKILL_STEPS as readonly unknown[]).includes(handler) || (value.skills === undefined && NO_ROLE.includes(handler))) {
     return { skills: [], skills_from: null, skills_in: null };
   }
   return value.skills !== undefined ? { skills: [...value.skills], skills_from: 'step', skills_in: fileOf([...path, 'skills']) }
@@ -391,11 +396,13 @@ function stepView(value: Step, path: Path, parent: string, projected: Projected)
   const kind = executor?.kind ?? null;
   const origin = template === undefined || template.has(value.id) ? 'template' : 'inserted';
   const templateStep = template === undefined ? value : template.get(value.id);
+  // A last review with a list never reads the workspace's last_review_skill.
+  const listedReview = action?.handler === 'last_review' && value.skills !== undefined;
   return {
     type: 'step', id: value.id, parent, origin, overlay_paths: overlayPaths(value, kind, origin),
     template_when: templateStep?.when === undefined ? null : conditionText(templateStep.when),
     executor: value.executor, executor_kind: kind, executor_handler: executor?.handler ?? null, action: value.action, action_handler: action?.handler ?? null,
-    action_settings: Object.entries(action?.settings ?? {}).map(([field, setting]) => ({ field: plainOrNull(field)!, setting: plainOrNull(setting)! })),
+    action_settings: Object.entries(action?.settings ?? {}).filter(([field]) => !(listedReview && field === 'skill')).map(([field, setting]) => ({ field: plainOrNull(field)!, setting: plainOrNull(setting)! })),
     model: modelOrNull(value.model) ?? null, model_from: sourceOf(value, 'model', workflow), model_in: ownIn('model'),
     effort: plainOrNull(value.effort) ?? null, effort_from: sourceOf(value, 'effort', workflow), effort_in: ownIn('effort'), when: value.when === undefined ? null : conditionText(value.when),
     session: value.session === undefined ? null : sessionCopy(value.session), escalate: value.escalate ?? null,

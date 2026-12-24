@@ -345,7 +345,7 @@ The top level is `{"workspaces": {<name>: <entry>}}` and, optionally, the mornin
 | `e2e_command` | no | a shell command, 1 to 2,000 characters, no NUL | The workspace's end-to-end specs, run by the factory after `test_command` (when there is one) passed or was accepted, and before the MR text, in the same sandbox, but with the ports of `e2e_ports` reachable, and one run at a time on the machine (the e2e lock, `e2e.lock` in the factory's state directory, by default `~/.local/state/software-factory/e2e.lock`; a script of yours takes it with `flock ~/.local/state/software-factory/e2e.lock <command>`). The command gets `E2E_CHANGED_FILES`, the path of a file with the job's changed paths, one per line, and `E2E_BASE_COMMIT`, the commit the change starts from, so it can pick the specs to run. A line of its output that begins with `E2E-FAILED: ` names a failing test (at most 50 are kept). Exit 0 passes; another exit or `SF_E2E_TIMEOUT_MS` sends an `E2E` Fix with the failing tests and the end of the output (twice at most, then `e2e_failed`); exit 126 or 127 says it cannot run (`e2e_unavailable`, never a Fix). The tools it needs from your home directory must be readable in the sandbox: the kept paths, or add them to `SF_SANDBOX_ALLOW_READ`, for example `.cache/Cypress`. The result goes into the MR text under `### Checks`, after the test command's. Absent: no run. Only by editing the file; the Edit keeps it. |
 | `e2e_ports` | no | 1 to 8 distinct ports from 1024 to 65535; only with `e2e_command` | The ports of this machine's `127.0.0.1` the e2e run may reach, for example `[8080, 4200]` for a backend and a dev server; nothing else is reachable. Each must answer before the run, else the run is `e2e_unavailable`, as is a failed run after which one stopped answering: start the backend, then Retry. Absent: no port. Only by editing the file; the Edit keeps it. |
 | `job_node_heap_mb` | no | a whole number of MB, 1 or more | Caps Node's old-space heap in the processes the workspace's job agents start: every Claude Code session of the job's runner (the Implementer's turns, the Claude review and the runner's other read-only sessions such as the last review and the simplification pass; through its settings' `env`, which it passes on to every command it runs; Claude Code itself is not capped) and every Codex run of the runner (the gate) get `NODE_OPTIONS=--max-old-space-size=<MB>`, so a runaway Node test in a job fails at the cap instead of filling the machine's memory. A package script that sets its own `NODE_OPTIONS` decides for the processes it starts; when it appends its own `--max-old-space-size` after the inherited options, as `NODE_OPTIONS="$NODE_OPTIONS --max-old-space-size=8192"`, Node uses that later flag. The job's runner reads it once, when it starts: a change applies to runners started after it. It does not change the heap of `test_command` and `e2e_command`, which follows `SF_TEST_HEAP_MB`. Absent: no `NODE_OPTIONS` for the agents, not even yours. Only by editing the file; the Edit keeps it. |
-| `last_review_skill` | no | an absolute path to a folder that holds a `SKILL.md` | A last review before every commit of an MR preparation of the review loop, advisory in its comments, follows this skill (your team's way of reading a change): a read-only Claude session on `SF_REVIEW_MODEL` reads the Task file, the job's whole change and the repository and leaves comments; MR preparation commits only once it ended (at most 10 minutes, twice that when a failed run runs once more). A second failed run stops the job before the commit (`last_review_failed`): Retry runs it again; removing this key, then Retry, goes on without it. The folder is copied at the job's first last review, and the job keeps that copy. Absent: no last review. Only by editing the file; the Edit keeps it. |
+| `last_review_skill` | no | an absolute path to a folder that holds a `SKILL.md` | A last review before every commit of an MR preparation of the review loop, advisory in its comments, follows this skill (your team's way of reading a change): a read-only Claude session on `SF_REVIEW_MODEL` reads the Task file, the job's whole change and the repository and leaves comments; MR preparation commits only once it ended (at most 10 minutes, twice that when a failed run runs once more). A second failed run stops the job before the commit (`last_review_failed`): Retry runs it again; removing this key, then Retry, goes on without it. The folder is copied at the job's first last review, and the job keeps that copy. A list at the workflow's step `last_review` wins over this key, an empty one too ([A step's own list](#the-agents-skills)). Absent, and without such a list: no last review. This key will go, and `sf serve` warns at its start while a workspace has it: name the installed skill in the workflow file instead. Only by editing the file; the Edit keeps it. |
 
 The top-level `digest` sets the morning digest; every key is optional:
 
@@ -660,17 +660,32 @@ steps:
     skills: [tdd]          # Fix turns use tdd alone
   claude_review:
     skills: []             # the Claude review works without a method
+  last_review:
+    skills: [human-review] # there is a last review, and it follows this skill
+  simplify:
+    skills: [tone]         # the simplification pass follows this one
 ```
 
 - The steps that take a list are `implement`, `fix` and `mr_text` (the Implementer's turns),
-  `claude_review` and `codex_gate`. On another agent step a skill is refused: "This step's launch takes
-  no skills." A message you send goes on with the step that wrote last: `implement` until the first Fix,
-  then `fix`.
+  `claude_review`, `codex_gate`, `simplify` and `last_review`. On another agent step a skill is refused:
+  "This step's launch takes no skills." A message you send goes on with the step that wrote last:
+  `implement` until the first Fix, then `fix`.
+- `simplify` and `last_review` have no role. Without a list the simplification pass follows no skill;
+  its list never decides whether it runs. A list at `last_review` also decides whether there is a
+  last review: with a skill there is one, and with `skills: []`, or `enabled: false` beside the list,
+  there is none. Without a list the workspace's `last_review_skill` decides (the workflow engine also
+  skips a step that the file turns off, the classic engine does not).
+- To move from `last_review_skill`, give the workspace a file `workflows/<workspace>.yaml` with
+  `extends: shared` (`extends: classic` without a shared file) and the list. Take the key out of
+  `workspaces.json` only when no job started before is still running, because such a job reads it to its
+  end.
 - The names are the ones `sf skills` shows; one that starts with a digit or holds a dot cannot be
   listed. A name that is not installed is refused when you save the file on the Workflow page, by
   `sf workflow validate`, and when a job starts.
 - It works on both engines, and a Task can do it for itself alone: `overrides: fix:skills=tdd` in its
-  front matter.
+  front matter. A Task may not set the last review's list, because only the files decide whether that
+  review runs: a Start with `last_review:skills` is refused (`workflow_routing_variant`), and on the
+  classic engine so is `last_review:enabled` when it differs from a file that has a list.
 - A change applies to the jobs started after it. The Workflow page shows each step's skills and where
   they come from: the step (and which file) or Settings → Skills.
 

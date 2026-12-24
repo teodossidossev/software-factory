@@ -1,11 +1,12 @@
 // The last review: a fresh read-only Agent SDK query() (the review's tools, isolation and sandbox,
-// src/review.ts) that reads a change its reviewers found clean the way a review skill says (the
-// workspace's last_review_skill), with the Task file, the Patch and the worktree as its input, and
-// answers with a summary and comments that only advise. The skill's folder is copied (copySkill)
-// and hashed, so every run of a job can read one fixed copy; the prompt takes the copy's text
-// (skillMethod). A workspace's own step after Implement (src/execution/own-step.ts) runs the same
-// session with a prompt of its own (ownStepPrompt), the method of several skills (skillsMethod) and its
-// own time limit. Knows nothing about job states; the caller records and applies the outcome.
+// src/review.ts) that reads a change its reviewers found clean the way its skills say, with the Task
+// file, the Patch and the worktree as its input, and answers with a summary and comments that only
+// advise. Its method is the text of the skills the workflow names at its step (skillsMethod, read from
+// the job's copies), else of the workspace's last_review_skill: that folder is copied (copySkill) and
+// hashed, so every run of a job can read one fixed copy, whose text the prompt takes (skillMethod).
+// A workspace's own step after Implement (src/execution/own-step.ts) runs the same session with a
+// prompt of its own (ownStepPrompt), the method of its skills (skillsMethod) and its own time limit.
+// Knows nothing about job states; the caller records and applies the outcome.
 import { createHash, randomBytes } from 'node:crypto';
 import { constants, type Dirent } from 'node:fs';
 import { lstat, mkdir, open, readdir, rename, rm, writeFile } from 'node:fs/promises';
@@ -14,7 +15,7 @@ import * as z from 'zod/v4';
 import { FactoryError } from './errors.js';
 import { cutBuffer, MAX_REVIEW_PATCH_BYTES, type ReviewOptions, runStructuredSession, type StructuredOutcome } from './review.js';
 import type { ResultAttemptRef } from './review-result-store.js';
-import { MAX_SKILL_BLOCKS_BYTES } from './skills.js';
+import { MAX_SKILL_BLOCKS_BYTES, omittedLines } from './skills.js';
 import { TASK_DIR } from './task-file.js';
 
 // The reviewer name of the last review's records.
@@ -65,7 +66,8 @@ export interface SkillCopy {
 // iterations/NNN/last-review.json: the comments kept (dropped: those past MAX_COMMENTS), or the
 // error (timed_out: the session reached LAST_REVIEW_TIMEOUT_MS; skill null when no copy was made).
 export type LastReviewRecord =
-  // skill: null for a pin-bearing job's run, whose skills are its pinned ones (no legacy copy).
+  // skill: null for a run by the skills of the step's list, which the job's skills event names, and
+  // for a pin-bearing job's, whose skills are its pinned ones: neither copies last_review_skill.
   // result_attempt: the unified result this run's last session published (the publication that won
   // its name, recordLastReview's), which the workflow binds for the triage; absent when none was.
   | { reviewer: string; summary: string; comments: LastReviewComment[]; dropped: number; skill: SkillCopy | null; cost_usd: number | null; model: string | null; started_at: string; ended_at: string; result_attempt?: ResultAttemptRef }
@@ -292,7 +294,7 @@ export interface LastReviewInput {
   patch: Buffer;
   // The published Patch was cut at its size limit.
   patchTruncated: boolean;
-  // The skill's text (skillMethod); for a pin-bearing launch, the number of its step's pinned skills
+  // The text of the step's skills (skillsMethod) or of last_review_skill (skillMethod); for a pin-bearing launch, the number of its step's pinned skills
   // instead (their instructions come first in the prompt, workflow-skill-launch.ts's withSkills).
   method: { text: string; omitted: string[] } | { pinned: number };
 }
@@ -360,7 +362,7 @@ function readingPrompt(input: LastReviewInput, { opening, moving, advice }: { op
     ...('text' in method ? [
       '<review_method>',
       method.text.trimEnd(),
-      ...(omitted.length > 0 ? [`(Left out of the method, over ${MAX_SKILL_BLOCKS_BYTES / 1024} KiB or not text: ${omitted.join(', ')}.)`] : []),
+      ...omittedLines(omitted),
       '</review_method>',
       '',
     ] : []),

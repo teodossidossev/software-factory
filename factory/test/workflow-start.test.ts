@@ -60,7 +60,7 @@ import { QueueStore, RunQueue } from '../src/queue.js';
 import { Setup } from '../src/setup.js';
 import type { TurnError } from '../src/turn-failure.js';
 import { CHECKPOINT_FILE } from '../src/workflow-checkpoint-schema.js';
-import { designClaim, queuePlanApproval } from '../src/workflow-principles.js';
+import { designClaim, DesignFreeze, queuePlanApproval } from '../src/workflow-principles.js';
 import { DEFAULT_ROLES } from '../src/skill-roles.js';
 import { jobSkills, turnSkills } from '../src/skills.js';
 import { taskWorkflow } from '../src/task-workflow.js';
@@ -693,7 +693,7 @@ test('skills: a claim by hand, a queued one and a classic one record the steps\'
   }
 });
 
-test('skills: a claim refuses a skill that is not installed, and one at Simplify (invalid_content), before anything is created, by its place; no list at any step records none', TIMEOUT, async () => {
+test('skills: a claim refuses a skill that is not installed, and one at the Design review (invalid_content), before anything is created, by its place; no list at any step records none', TIMEOUT, async () => {
   const w = await listedWorld('wf-skill-refused');
   try {
     for (const mode of ['workflow', 'classic'] as const) {
@@ -702,7 +702,7 @@ test('skills: a claim refuses a skill that is not installed, and one at Simplify
       await assert.rejects(w.execution.start('app', 'K-4'), notInstalled('.software-factory/K-4.md: overrides entry 1', 2));
       await nothingOf(w, 'K-4');
       // An installed skill at a step whose launch uses none.
-      await putTask(w, 'K-5', 'overrides: simplify:skills=tdd');
+      await putTask(w, 'K-5', 'overrides: design_review:skills=tdd');
       await assert.rejects(w.execution.start('app', 'K-5'), { code: 'invalid_content', message: '.software-factory/K-5.md: overrides entry 1: This step\'s launch takes no skills.' });
       await nothingOf(w, 'K-5');
     }
@@ -1343,6 +1343,46 @@ test('retirement: a Restart refused at its last check (the overlay broken while 
     assert.doesNotMatch(refusal.message, /Recovery|files kept/);
     assert.deepEqual(await oldRun(w, 'V-1', old.worktree!), before);
   } finally {
+    await shutdown(w);
+  }
+});
+
+test('a workflow file changed between the routing check and the snapshot, against another of the Task\'s overrides, refuses Start and either preparation of a Restart (workflow_routing_variant) before anything is created or retired; a snapshot never holds the Task\'s choice against its files', TIMEOUT, async () => {
+  const w = await world('wf-routing-frozen');
+  const original = DesignFreeze.prototype.prepare;
+  const file = (simplify: string): Promise<void> => writeFile(join(w.env.config, 'workflows', 'app.yaml'), `schema_version: 1\nextends: classic\nsteps:\n  simplify: {${simplify}}\n`);
+  // The file turned off as the nth snapshot of the next claim is prepared: after its routing check, before its read.
+  const turnedOffAt = async (nth: number): Promise<void> => {
+    await file('model: opus');
+    let asked = 0;
+    DesignFreeze.prototype.prepare = async function (this: DesignFreeze, ...args: Parameters<DesignFreeze['prepare']>) {
+      asked += 1;
+      await (asked === nth ? file('enabled: false') : undefined);
+      return original.apply(this, args);
+    };
+  };
+  const refusal = { code: 'workflow_routing_variant', message: 'A workflow claim runs the workspace\'s routing; the Task changes simplify:enabled (only model, effort and skills overrides are allowed).' };
+  try {
+    await workflowWorkspace(w);
+    await mkdir(join(w.env.config, 'workflows'), { recursive: true });
+    await putTask(w, 'V-30', 'overrides: simplify:enabled=true');
+    await turnedOffAt(1);
+    await assert.rejects(w.execution.start('app', 'V-30'), refusal);
+    assert.equal(await w.jobs.read('app', 'V-30'), undefined);
+    // The files the Task agrees with: the claim goes on.
+    await turnedOffAt(0);
+    await w.execution.start('app', 'V-30');
+    await w.execution.abort('app', 'V-30', false);
+    const old = (await w.jobs.read('app', 'V-30'))!;
+    const before = await oldRun(w, 'V-30', old.worktree!);
+    // The probe's snapshot, then the final claim's.
+    for (const nth of [1, 2]) {
+      await turnedOffAt(nth);
+      assert.deepEqual(refusalOf(await settle(w.execution.restart('app', 'V-30'))), refusal, `snapshot ${nth}`);
+      assert.deepEqual(await oldRun(w, 'V-30', old.worktree!), before, `snapshot ${nth}`);
+    }
+  } finally {
+    DesignFreeze.prototype.prepare = original;
     await shutdown(w);
   }
 });

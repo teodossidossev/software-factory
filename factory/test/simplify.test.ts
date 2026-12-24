@@ -1,13 +1,15 @@
 // The simplification pass's pure parts (SF-055): the Task file without its Fix sections, the files
-// each Fix section's iteration changed, the prompt, the guard that drops a suggestion naming a fixed
+// each Fix section's iteration changed, the prompt with and without the step's own skills, the guard that drops a suggestion naming a fixed
 // blocker, the Fix section and ledger entries of Simplify, the offer message, how the ledger shows the
 // simplifications to the reviewers and leaves them out of the MR's findings.
 import assert from 'node:assert/strict';
-import { writeFile } from 'node:fs/promises';
+import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { skillsMethod } from '../src/last-review.js';
 import { answerFix, applyVerdict, type LedgerEntry, notFixed, settledLines } from '../src/ledger.js';
 import { changedBetween, fixNumbers, guardSuggestions, offerMessage, runSimplify, SIMPLIFY_SCHEMA, simplifyFix, simplifyOutput, simplifyPrompt, type Suggestion, withoutFixSections } from '../src/simplify.js';
+import { MAX_SKILL_BLOCKS_BYTES, SKILL_BLOCKS_LINE } from '../src/skills.js';
 import { FAKE, newEnv, reviewLog, reviewScript } from './support/harness.js';
 
 const TASK = ['---', 'ticket: S-1', '---', '', '# S-1: Greet', '', '## Acceptance', '', 'It greets.', '', '```', '## Fix 9 in a fence', '```', ''].join('\n');
@@ -73,6 +75,25 @@ test('the prompt: the question, the fixed blockers named as untouchable, the Tas
   assert.match(prompt, /- R3 · contested · blocker/);
   assert.match(prompt, /- Fix 1, answered by iteration 2: src\/a\.ts\n- Fix 2, answered by iteration 3: not known/);
   assert.match(prompt, /<patch>\ndiff --git a\/src\/a\.ts/);
+});
+
+test('the step\'s own skills: the line, both texts in order and a file left out stand right before the Task file, and nothing else of the prompt changes; without a list there is none of it', async () => {
+  const input = { ticket: 'S-1', iteration: 2, task: WITH_FIXES, patch: Buffer.from(diff('src/a.ts', 'x')), patchTruncated: false, ledger: [entry('R1')], fixes: [{ fix: 1, files: ['src/a.ts'] }] };
+  const plain = simplifyPrompt(input);
+  assert.ok(!plain.includes(SKILL_BLOCKS_LINE) && !plain.includes('<skill'), plain);
+  assert.equal(simplifyPrompt({ ...input, method: undefined }), plain);
+  const folder = join((await newEnv('simplify-method')).home, 'skills');
+  for (const name of ['tone', 'tdd']) {
+    await mkdir(join(folder, name), { recursive: true });
+    await writeFile(join(folder, name, 'SKILL.md'), `---\nname: ${name}\n---\nText of ${name}.\n`);
+  }
+  const TASK_START = '<task_file path=".software-factory/S-1.md" fix_sections="cut">';
+  const both = '<skill name="tone">\nText of tone.\n</skill>\n\n<skill name="tdd">\nText of tdd.\n</skill>';
+  assert.equal(simplifyPrompt({ ...input, method: await skillsMethod(folder, ['tone', 'tdd']) }), plain.replace(TASK_START, `${SKILL_BLOCKS_LINE}\n${both}\n\n${TASK_START}`));
+  // A file over the limit is named after the texts.
+  await writeFile(join(folder, 'tone', 'long.md'), 'x'.repeat(MAX_SKILL_BLOCKS_BYTES));
+  const cut = simplifyPrompt({ ...input, method: await skillsMethod(folder, ['tone', 'tdd']) });
+  assert.equal(cut, plain.replace(TASK_START, `${SKILL_BLOCKS_LINE}\n${both}\n(Left out of the method, over 64 KiB or not text: tone/long.md.)\n\n${TASK_START}`));
 });
 
 test('the output schema: draft-07 without $schema; ledger_ids must be ledger ids', () => {

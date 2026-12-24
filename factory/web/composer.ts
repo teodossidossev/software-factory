@@ -19,6 +19,12 @@ const PLACEHOLDER: Readonly<Partial<Record<JobState, string>>> = {
   handed_over: 'What should the Implementer change? Your edits in the checkout go with the message.',
   preparing_mr: 'The factory takes no message while it writes the MR text',
 };
+// The placeholder while the server says no message is taken in a state that else takes one (a job at
+// work on the workflow engine): when to write instead.
+const PLACEHOLDER_OFF: Readonly<Partial<Record<JobState, string>>> = {
+  working: 'Pause the job, then write here: Resume sends it to the Implementer',
+  awaiting_review: 'Write here when the reviews end',
+};
 
 // The keys of the ready jobs whose Ask for a change (readyAsk) and whose planning chat link field
 // (readyChat) are open, while the page is open; a job shown in another state leaves both.
@@ -90,7 +96,7 @@ function renderComposer(): void {
   msg.disabled = !(job.availability?.say === '' || pausedTurn(job));
   const resumeWord = job.state === 'waiting_limit' ? 'Resume now' : 'Resume';
   msg.placeholder = job.availability?.resume === '' ? (pausedTurn(job) ? `${resumeWord} sends this to the Implementer, if you write one` : `${resumeWord}, then message the Implementer`)
-    : PLACEHOLDER[job.state] ?? 'Message';
+    : (msg.disabled ? PLACEHOLDER_OFF[job.state] : undefined) ?? PLACEHOLDER[job.state] ?? 'Message';
   // The actions the server lists for the job, in its order, but the job's own ones (the header's
   // Job ▾) and the stop card's; a ready job's are in its panel, Send and Quick fix aside. Retry review
   // and Retry are Try again, shown while the server says it applies.

@@ -383,9 +383,21 @@ const pausedTurn = (job: Job): boolean => RESUME_STATES.includes(job.state) && j
 
 const SETTLE_REASON = `only while a stop waits for you to settle findings (${STOP_CODES.filter((code) => rowOf(code).settle !== null || rowOf(code).fix).join(', ')}).`;
 
+// Why a job at work on the workflow engine takes no message, by state: a message there has no route
+// on the workflow, and the page offers none that would move the run to the classic engine (ADR 0006).
+const WORKFLOW_SAY_OFF: Readonly<Partial<Record<JobState, string>>> = {
+  working: 'pause the job first; Resume then sends the message.',
+  awaiting_review: 'the reviewers are at work; send the message when the reviews end.',
+};
+const workflowSayOff = (job: Job, facts: JobFacts): string => (facts.engine === 'workflow' ? WORKFLOW_SAY_OFF[job.state] ?? '' : '');
+
 // Why an action is unavailable for the job, or ''. The factory's own guards decide again.
 function availabilityOf(id: ActionId, job: Job, facts: JobFacts, now: Date): string {
   const terminal = (TERMINAL_STATES as readonly string[]).includes(job.state);
+  const sayOff = id === 'say' || id === 'goon' ? workflowSayOff(job, facts) : '';
+  if (sayOff !== '') {
+    return sayOff;
+  }
   if ((id === 'say' || id === 'goon' || id === 'retry') && conflictHold(job)) {
     return CONFLICT_HOLD_REFUSAL;
   }
@@ -484,7 +496,7 @@ function shownActions(job: Job, facts: JobFacts, now: Date): { list: Listed[]; p
     case 'starting':
     case 'working':
     case 'awaiting_review':
-      return { list: [SEND, listed('pause', 'Pause'), ABORT].map(toListed), primary: true };
+      return { list: [...(workflowSayOff(job, facts) === '' ? [SEND] : []), listed('pause', 'Pause'), ABORT].map(toListed), primary: true };
     case 'paused':
       return { list: [listed('resume', 'Resume'), toListed(RESTART), toListed(ABORT)], primary: true };
     case 'waiting_limit':

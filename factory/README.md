@@ -5996,7 +5996,10 @@ a header, then the Stream with the composer pinned at the bottom.
   plain block with its message.
 - **Composer**, at the bottom: the sentence in bold, the message box (with a hint per state; Enter
   adds a line, Ctrl+Enter or Send sends) and the actions that apply now, the primary first; one that
-  is off says why in its title. `starting`, `working`, `awaiting_review`: Send, Pause, Abort…;
+  is off says why in its title. `starting`, `working`, `awaiting_review`: Send, Pause, Abort…; on the
+  workflow engine `working` and `awaiting_review` have no Send, and the message box is off with the
+  hint what to do first (`working`: pause the job, and Resume sends the message; `awaiting_review`:
+  write when the reviews end);
   `preparing_mr`: Pause on the workflow engine, and Abort… (no message is taken while the MR text is
   written); `paused`: Resume
   (with the box's text when the Implementer's turn was paused), Restart…, Abort…; `waiting_limit`
@@ -6086,10 +6089,9 @@ is removed and it leaves the board. The branch and its commits stay.") and sends
 cancelled; Send, Tell it to go on, Pause, Resume, Retry review, Retry, settle and Refresh MR status
 go at once. The page enables
 a control from the state it shows (approve in `ready_for_human_review` and in `needs_human`
-after a failed push; abort in every non-terminal state; say in `working`, `awaiting_review`,
-`needs_human` and `ready_for_human_review`; accept after a gate code with a clean Claude review)
-and says why one is off, but the factory decides: a
-refusal such as
+after a failed push; abort in every non-terminal state; say in `working` and `awaiting_review` on
+the classic engine, and in `needs_human` and `ready_for_human_review`; accept after a gate code
+with a clean Claude review) and says why one is off, but the factory decides: a refusal such as
 `invalid_state` or `turn_running` from a concurrent `sf` command or reviewer verdict is
 shown as it comes. Nothing is retried or replayed: a reload, a reconnect or a network error never
 repeats an action. An answer that does not settle the outcome (no answer, a body cut after the

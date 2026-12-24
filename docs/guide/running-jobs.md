@@ -177,8 +177,13 @@ Type in the composer and press **Send** (Ctrl+Enter), or:
 sf say my-app APP-12 "Use the date helper in src/util/date.ts instead of a new one."
 ```
 
-- In `working`, the message waits in the session and becomes the next turn.
-- In `awaiting_review`, `needs_human` or `ready_for_human_review`, it starts a new turn right away
+- In `working` on the workflow engine, the page has no Send: pause the job (`sf pause my-app APP-12`),
+  then give the message with Resume (`sf resume my-app APP-12 "<message>"`). On the classic engine
+  you send it, and it waits in the session and becomes the next turn.
+- In `awaiting_review` on the workflow engine, the page has no Send: send the message when the
+  reviews end. On the classic engine it starts a new turn right away, instead of the verdict; that
+  turn's iteration is reviewed and counted as in the next bullet.
+- In `needs_human` or `ready_for_human_review`, it starts a new turn right away
   (from `ready_for_human_review` the worktree is opened again from the branch, and the prepared
   commit is dropped: the change goes through review and Clean again). Its iteration is reviewed like
   any other, but it is not a Fix section and does not count toward `SF_MAX_ITERATIONS`; at a limit

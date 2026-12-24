@@ -124,7 +124,7 @@ shown; Approve again, push from your IDE, or Take it back.
 | Code | Card says | What it means | What to do |
 | --- | --- | --- | --- |
 | `handover_interrupted` | Stopped | A hand-over was cut off (a crash, a restart) and could not be undone safely; the message says where the branch, the saved ref `refs/factory/<ticket>` and the worktree are. | Look at your checkout as the message says; restarting `sf serve` repairs what it safely can. Then Send or Abort. |
-| `ask_interrupted` | Stopped | `sf serve` restarted during Ask for changes. Your edits are in the job's worktree (the snapshot is `refs/factory/<ticket>-ask`). | Send (`sf say`) to go on. |
+| `ask_interrupted` | Stopped | Ask for changes was cut off (`sf serve` restarted) or could not be finished; the message says which. Your edits are in the job's worktree, or saved as `refs/factory/<ticket>-ask`. On the workflow engine the job stops here only when it cannot be finished, for example because Git's `index.lock` is left in your checkout, or because it would remove a change that is saved nowhere; your message is kept and not sent yet. | Send (`sf say`) to go on. If the message names a problem in your checkout or in the job's worktree, solve it first. On the workflow engine your next message, or the next start of `sf serve`, then finishes Ask for changes and sends the kept message first; on the classic engine restart `sf serve`, then Send. |
 
 ## After a usage limit
 

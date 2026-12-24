@@ -4,17 +4,17 @@
 // checkout gives the branch back), Take it back (only while the checkout is as the factory left it),
 // the push check for the user's own push, and the repair of a step cut off. Only Git and the
 // checkout's files; the Execution keeps the job record and calls these under the workspace's Git
-// lock. Nothing here deletes or overwrites a file of the checkout that is not either unchanged since
-// the factory wrote it or saved in a ref first; every refusal comes before the first change.
-import { lstat, mkdir, readlink, rm, writeFile } from 'node:fs/promises';
-import { dirname, join, resolve } from 'node:path';
+// lock. Nothing here deletes or overwrites a file of the checkout that is not either unchanged since the factory
+// wrote it or saved in a ref first; a refusal leaves it as it is. Ask for changes moves a worktree it makes again aside.
+import { lstat, mkdir, readdir, realpath, rm, writeFile } from 'node:fs/promises';
+import { dirname, join, relative, resolve } from 'node:path';
 import { FactoryError } from './errors.js';
 import { type GitResult, runGit } from './git.js';
 import type { Handover } from './jobs.js';
 import { rebaseInProgress, worktreesOn } from './mr.js';
 import { reviewBase } from './review-base.js';
 import { TASK_DIR } from './task-file.js';
-import { addWorktree, registeredWorktrees, removeWorktree } from './worktree.js';
+import { addWorktree, registeredWorktrees, removeWorktree, setAside } from './worktree.js';
 
 // The saved refs of a ticket: the job's commit, and the checkout at Ask for changes.
 export const savedRef = (ticket: string): string => `refs/factory/${ticket}`;
@@ -77,9 +77,9 @@ async function forPaths(cwd: string, args: string[], paths: string[], env: Recor
   }
 }
 
-// The paths that to has and from does not (added), by tree, without rename detection.
-function addedPaths(cwd: string, from: string, to: string): Promise<string[]> {
-  return nulOut(cwd, ['diff', '--name-only', '-z', '--no-renames', '--diff-filter=A', from, to]);
+// The paths that differ between two trees, without rename detection. filter: Git's --diff-filter (A: those only to has).
+function changedBetween(cwd: string, from: string, to: string, filter?: string): Promise<string[]> {
+  return nulOut(cwd, ['diff', '--name-only', '-z', '--no-renames', ...(filter === undefined ? [] : [`--diff-filter=${filter}`]), from, to]);
 }
 
 // The checkout's untracked files that are not ignored.
@@ -100,19 +100,23 @@ export function commitMessagePath(checkout: string, ticket: string): Promise<str
   return gitPath(checkout, `factory/${ticket}.commit-msg`);
 }
 
-// The checkout's current branch (refs/heads/<name>), or undefined when HEAD is detached.
-async function currentRef(checkout: string): Promise<string | undefined> {
-  const result = await git(checkout, ['symbolic-ref', '-q', 'HEAD']);
-  const ref = result.stdout.toString('utf8').trim();
-  return result.code === 0 && ref !== '' ? ref : undefined;
+// The line of a quiet Git read, or undefined without one. strict (finishAsk and its steps): only Git's own
+// "none" is undefined, exit code 1 without output; any other failure is no answer (handover_failed).
+async function lineOrNone(cwd: string, args: string[], strict: boolean): Promise<string | undefined> {
+  const result = await git(cwd, args);
+  const line = result.stdout.toString('utf8').trim();
+  const none = result.code === 1 && line === '' && result.stderr.trim() === '';
+  if (strict && !none && (result.code !== 0 || line === '')) {
+    throw gitFailure('handover_failed', `git ${args[0]}`, result);
+  }
+  return result.code === 0 && line !== '' ? line : undefined;
 }
 
+// The checkout's current branch (refs/heads/<name>), or undefined when HEAD is detached.
+const currentRef = (checkout: string, strict = false): Promise<string | undefined> => lineOrNone(checkout, ['symbolic-ref', '-q', 'HEAD'], strict);
+
 // The commit a revision names, or undefined.
-async function revParse(cwd: string, rev: string): Promise<string | undefined> {
-  const result = await git(cwd, ['rev-parse', '--verify', '--quiet', rev]);
-  const commit = result.stdout.toString('utf8').trim();
-  return result.code === 0 && commit !== '' ? commit : undefined;
-}
+const revParse = (cwd: string, rev: string, strict = false): Promise<string | undefined> => lineOrNone(cwd, ['rev-parse', '--verify', '--quiet', rev], strict);
 
 // Whether anything (a symbolic link too) exists at path.
 async function pathExists(path: string): Promise<boolean> {
@@ -165,11 +169,11 @@ async function inTheWay(checkout: string, paths: string[]): Promise<string[]> {
   return [...new Set(found)];
 }
 
-// The handover_refused message naming the paths in the way (the first 20).
-function wayMessage(paths: string[]): string {
-  const named = paths.slice(0, 20).join(', ');
-  return `These files in your checkout are in the way: ${named}${paths.length > 20 ? `, and ${paths.length - 20} more` : ''}.`;
-}
+// The paths as a message names them (the first 20).
+const someOf = (paths: string[]): string => paths.slice(0, 20).join(', ') + (paths.length > 20 ? `, and ${paths.length - 20} more` : '');
+
+// The handover_refused message naming the paths in the way.
+const wayMessage = (paths: string[]): string => `These files in your checkout are in the way: ${someOf(paths)}.`;
 
 // The checkout's local value of a setting, or null when it is unset.
 async function localConfig(checkout: string, key: string): Promise<string | null> {
@@ -203,9 +207,9 @@ export async function restoreConfig(checkout: string, ticket: string, handover: 
 }
 
 // The git switch arguments back to what the checkout was on before the hand-over; discard throws
-// away the working tree's changes (only once they are saved in the snapshot).
+// away the working tree's changes (only once they are saved in the snapshot), never those inside a submodule.
 function switchArgs(previous: Handover['previous'], discard = false): string[] {
-  const force = discard ? ['--discard-changes'] : [];
+  const force = discard ? ['--discard-changes', '--no-recurse-submodules'] : [];
   return 'branch' in previous ? ['switch', '-q', ...force, previous.branch] : ['switch', '-q', ...force, '--detach', previous.commit];
 }
 
@@ -214,11 +218,10 @@ async function liveWorktree(checkout: string, path: string | null): Promise<bool
   return path !== null && (await pathExists(path)) && (await registeredWorktrees(checkout)).includes(path);
 }
 
-// Before an Implementer turn: no job runs while the user's checkout holds its branch. The
-// branch must not be checked out in the checkout, and the job's worktree must be on it: a detached
-// one (a hand-over cut off, a worktree that could not be removed) is switched back to it, which Git
-// refuses while another checkout has the branch. branch_in_checkout otherwise. A missing worktree,
-// or one with a rebase in progress (MR preparation aborts it), is left to the caller.
+// Before an Implementer turn: no job runs while the user's checkout holds its branch. The branch must not be checked out
+// in the checkout, and the job's worktree must be on it: a detached one (a hand-over cut off, a worktree that could not be
+// removed) is switched back to it, which Git refuses while another checkout has the branch. branch_in_checkout otherwise.
+// A missing worktree, or one with a rebase in progress (MR preparation aborts it), is left to the caller.
 export async function checkBranchFree(checkout: string, worktree: string | null, branch: string, ticket: string): Promise<void> {
   if (!(await branchFree(checkout, worktree, branch, ticket))) {
     await switchBack(worktree!, branch, ticket);
@@ -286,12 +289,11 @@ export interface HandedOver {
   removeFailure?: string;
 }
 
-// The hand-over (steps 1 to 11 below): refused before anything changes when the checkout has
-// tracked changes (checkout_dirty), an operation in progress (checkout_busy) or a file where the job
-// adds one (handover_refused); undone when Git refuses the switch or the branch does not hold tip any
-// more (handover_refused), or the working tree is not the job's commit or the branch not at the base
-// afterwards (handover_mismatch). A commit made on the branch meanwhile stays there. An undo that fails is
-// handover_interrupted, with where things are.
+// The hand-over (steps 1 to 11 below): refused before anything changes when the checkout has tracked changes
+// (checkout_dirty), an operation in progress (checkout_busy) or a file where the job adds one (handover_refused); undone
+// when Git refuses the switch or the branch does not hold tip any more (handover_refused), or the working tree is not the
+// job's commit or the branch not at the base afterwards (handover_mismatch). A commit made on the branch meanwhile stays
+// there. An undo that fails is handover_interrupted, with where things are.
 export async function handOver(input: HandOverInput): Promise<HandedOver> {
   const { checkout, ticket, branch, saved, base, tip } = input;
   // 1. No tracked change, no operation in progress.
@@ -303,7 +305,7 @@ export async function handOver(input: HandOverInput): Promise<HandedOver> {
     throw new FactoryError('handover_refused', `Your checkout is on ${branch} already; switch to another branch, then hand it over.`);
   }
   // 2. Nothing, ignored or not, where the job adds a file: git switch would overwrite an ignored one.
-  const blocked = await inTheWay(checkout, await addedPaths(checkout, 'HEAD', saved));
+  const blocked = await inTheWay(checkout, await changedBetween(checkout, 'HEAD', saved, 'A'));
   if (blocked.length > 0) {
     throw new FactoryError('handover_refused', wayMessage(blocked));
   }
@@ -361,7 +363,7 @@ export async function handOver(input: HandOverInput): Promise<HandedOver> {
     await gitOut(checkout, ['reset', '-q', base, '--', '.']);
     // 8. The files the job added are staged in full, so the IDE lists them as added and git stash
     // works (an intent-to-add entry makes git stash fail); changed and deleted files stay unstaged.
-    await forPaths(checkout, ['add'], await addedPaths(checkout, base, saved));
+    await forPaths(checkout, ['add'], await changedBetween(checkout, base, saved, 'A'));
     // 9. The working tree is the job's commit, the branch still at the base.
     if ((await revParse(checkout, 'HEAD')) !== base) {
       throw new FactoryError('handover_mismatch', `${ticket}: ${branch} changed during the hand-over.`);
@@ -415,7 +417,7 @@ export async function undoHandover(checkout: string, worktree: string, ticket: s
   if (ref === `refs/heads/${handover.branch}` || (ref === undefined && (await revParse(checkout, 'HEAD')) === saved)) {
     const tree = await snapshotTree(checkout, ticket, handover.untracked);
     const tip = await revParse(checkout, `refs/heads/${handover.branch}`);
-    if (tip === undefined || ![saved, base].includes(tip) || tree !== (await gitOut(checkout, ['rev-parse', `${saved}^{tree}`])) || (await blockedSwitchBack(checkout, saved, handover)).length > 0) {
+    if (tip === undefined || ![saved, base].includes(tip) || tree !== (await gitOut(checkout, ['rev-parse', `${saved}^{tree}`])) || (await blockedSwitchBack(checkout, tree, handover)).length > 0) {
       return false;
     }
     if ((await git(checkout, ['update-ref', '-m', 'hand-over undone', `refs/heads/${handover.branch}`, saved, tip])).code !== 0) {
@@ -438,18 +440,22 @@ export async function undoHandover(checkout: string, worktree: string, ticket: s
   return true;
 }
 
-// A snapshot of the checkout as a tree, with a temporary index: HEAD, every change and every
-// untracked file that is not ignored, and every file of the checkout's index (staged new files and
-// intent-to-add ones of an older hand-over too) even when ignored, each as the working tree holds
-// it; without exclude and without untracked files under the Task directory (another ticket's Task
-// file written meanwhile never goes into the job).
-async function snapshotTree(checkout: string, ticket: string, exclude: string[]): Promise<string> {
+// Runs work with a temporary index of the ticket, empty at first and removed afterwards (env names it to Git).
+async function withIndex<T>(checkout: string, ticket: string, work: (env: { GIT_INDEX_FILE: string }) => Promise<T>): Promise<T> {
   const index = await gitPath(checkout, `factory/${ticket}.snapshot-index`);
   await mkdir(dirname(index), { recursive: true });
   await rm(index, { force: true });
-  const env = { GIT_INDEX_FILE: index };
-  try {
-    const own = await nulOut(checkout, ['ls-files', '-z']);
+  return work({ GIT_INDEX_FILE: index }).finally(() => rm(index, { force: true }));
+}
+
+// A snapshot of the checkout as a tree, with a temporary index: HEAD, every change and every untracked file that is
+// not ignored, and every file of the checkout's index (staged new files and intent-to-add ones of an older hand-over
+// too) even when ignored, each as the working tree holds it; without exclude and without untracked files under the
+// Task directory (another ticket's Task file written meanwhile never goes into the job). ask (Ask for changes, whose
+// switch back deletes what Git tracks): a path of exclude that the user staged or committed since goes in too.
+function snapshotTree(checkout: string, ticket: string, exclude: string[], ask = false): Promise<string> {
+  return withIndex(checkout, ticket, async (env) => {
+    const own = new Set(await nulOut(checkout, ['ls-files', '-z']));
     await gitOut(checkout, ['read-tree', 'HEAD'], 'handover_failed', env);
     await gitOut(checkout, ['add', '-A'], 'handover_failed', env);
     const staged = new Set(await nulOut(checkout, ['ls-files', '-z'], env));
@@ -460,54 +466,41 @@ async function snapshotTree(checkout: string, ticket: string, exclude: string[])
       }
     }
     await forPaths(checkout, ['add', '-f'], missing, env);
-    const untracked = await untrackedFiles(checkout);
-    const left = [...new Set([...exclude, ...untracked.filter(inTaskDir)])];
+    const left = [...new Set([...exclude.filter((path) => !ask || !own.has(path)), ...(await untrackedFiles(checkout)).filter(inTaskDir)])];
     await forPaths(checkout, ['rm', '--cached', '-q', '--ignore-unmatch'], left, env);
-    return await gitOut(checkout, ['write-tree'], 'handover_failed', env);
-  } finally {
-    await rm(index, { force: true });
-  }
+    return gitOut(checkout, ['write-tree'], 'handover_failed', env);
+  });
 }
 
-// The paths whose blobs differ between two trees.
-function changedBetween(cwd: string, from: string, to: string): Promise<string[]> {
-  return nulOut(cwd, ['diff', '--name-only', '-z', '--no-renames', from, to]);
+// The files a switch replaces at a path: itself, or every file inside a folder (itself when that cannot be read);
+// none in a folder where the switch puts a submodule, which it leaves alone.
+async function filesAt(checkout: string, path: string, submodule: boolean): Promise<string[]> {
+  const inside = !(await lstat(join(checkout, path))).isDirectory() ? undefined
+    : submodule ? [] : await readdir(join(checkout, path), { withFileTypes: true, recursive: true }).catch(() => undefined);
+  return inside?.filter((entry) => !entry.isDirectory()).map((entry) => relative(checkout, join(entry.parentPath, entry.name))) ?? [path];
 }
 
-// The branch is the checkout's HEAD; checkout_moved otherwise.
-async function checkOnBranch(checkout: string, branch: string): Promise<void> {
-  if ((await currentRef(checkout)) !== `refs/heads/${branch}`) {
-    throw new FactoryError('checkout_moved', `Your checkout is not on ${branch}; switch back to it, or use Take it back.`);
-  }
-}
-
-// The files the switch back to previous would overwrite without a copy: anything at a path
-// previous has and from does not that is ignored and untracked (Git treats those as expendable), or
-// one of the user's own untracked files from before the hand-over or a file of the Task directory
-// (neither goes into the snapshot). Any other untracked file is in the snapshot.
-async function blockedSwitchBack(checkout: string, from: string, handover: Handover): Promise<string[]> {
-  const { previous } = handover;
-  const own = new Set(handover.untracked);
+// The files the switch back to previous would overwrite without a copy: those at, in or above a path it writes
+// that are not in tree, the snapshot of the checkout as it is now (snapshotTree leaves out ignored files, the
+// user's own untracked ones from before the hand-over and the Task directory's).
+async function blockedSwitchBack(checkout: string, tree: string, { previous }: Handover, strict = false): Promise<string[]> {
   const target = 'branch' in previous ? `refs/heads/${previous.branch}` : previous.commit;
-  if ((await revParse(checkout, `${target}^{commit}`)) === undefined) {
+  if ((await revParse(checkout, `${target}^{commit}`, strict)) === undefined) {
     return [];
   }
-  const present = await inTheWay(checkout, await addedPaths(checkout, from, target));
-  const ignored: string[] = [];
-  for (const path of present) {
-    if (own.has(path) || inTaskDir(path)) {
-      ignored.push(path);
-      continue;
-    }
-    // check-ignore answers only for untracked paths (an index entry is never ignored): 0 ignored, 1 not.
-    const result = await git(checkout, ['check-ignore', '-q', '--', path]);
-    if (result.code === 0) {
-      ignored.push(path);
-    } else if (result.code !== 1) {
-      throw gitFailure('handover_failed', 'git check-ignore', result);
-    }
+  const written = await nulOut(checkout, ['diff', '--name-only', '-z', '--no-renames', '--ignore-submodules=dirty', '--diff-filter=a', target]);
+  const submodules = new Set((await nulOut(checkout, ['ls-tree', '-r', '-z', target])).filter((entry) => entry.startsWith('160000 ')).map((entry) => entry.slice(entry.indexOf('\t') + 1)));
+  const saved = new Set(await nulOut(checkout, ['ls-tree', '-r', '--name-only', '-z', tree]));
+  const files = await Promise.all((await inTheWay(checkout, written)).map((path) => filesAt(checkout, path, submodules.has(path))));
+  return files.flat().filter((file) => !saved.has(file));
+}
+
+// Refuses (handover_refused) a switch back that would overwrite files without a copy (blockedSwitchBack), and names them.
+async function checkSwitchBack(checkout: string, tree: string, handover: Handover, strict = false): Promise<void> {
+  const blocked = await blockedSwitchBack(checkout, tree, handover, strict);
+  if (blocked.length > 0) {
+    throw new FactoryError('handover_refused', `${wayMessage(blocked)} The switch back would overwrite them; move them first.`);
   }
-  return ignored;
 }
 
 export interface AskInput {
@@ -517,7 +510,7 @@ export interface AskInput {
   handover: Handover;
   // The branch the job's change goes onto (targetBranch of src/continues.ts).
   target: string;
-  // Writes the record on the job before the checkout changes (step asking, with the snapshot).
+  // Writes the record on the job (step asking, with the snapshot), after askForChanges' own checks and before the checkout changes.
   record: (handover: Handover) => Promise<void>;
 }
 
@@ -529,99 +522,131 @@ export interface Asked {
   base: string;
 }
 
-// Ask for changes, the Git steps (1 to 4): the checkout must be on the branch
-// (checkout_moved) and quiet (checkout_busy); its state goes into refs/factory/<ticket>-ask, the
-// checkout gives the branch back (checkout_changing when a file changed meanwhile, nothing
-// changed then), and the job's worktree holds the snapshot as uncommitted changes on the review
-// base of the user's tip (src/review-base.ts): B, or the newer merge-base with the target on origin
-// after the user rebased the branch.
+// Ask for changes, the Git steps (1 to 4): the checkout must be on the branch (checkout_moved), quiet (checkout_busy)
+// and free to switch back (handover_refused); its state goes into refs/factory/<ticket>-ask (checkout_changing when a file
+// changed meanwhile). Refused so, neither the job nor the checkout changed. Then the record, and the rest from the snapshot
+// (finishAsk): the checkout gives the branch back (giveBack), and the job's worktree holds the snapshot (worktreeAtSnapshot).
 export async function askForChanges(input: AskInput): Promise<Asked> {
   const { checkout, ticket, handover, target } = input;
-  await checkOnBranch(checkout, handover.branch);
-  await checkNotBusy(checkout, ticket);
-  const blocked = await blockedSwitchBack(checkout, 'HEAD', handover);
-  if (blocked.length > 0) {
-    throw new FactoryError('handover_refused', `${wayMessage(blocked)} The switch back would overwrite them; move them first.`);
+  if ((await currentRef(checkout)) !== `refs/heads/${handover.branch}`) {
+    throw new FactoryError('checkout_moved', `Your checkout is not on ${handover.branch}; switch back to it, or use Take it back.`);
   }
+  await checkNotBusy(checkout, ticket);
   const tip = await gitOut(checkout, ['rev-parse', 'HEAD']);
-  const tree = await snapshotTree(checkout, ticket, handover.untracked);
-  const snapshot = await gitOut(checkout, ['commit-tree', tree, '-p', tip, '-m', `${ticket}: your checkout at Ask for changes`]);
-  await gitOut(checkout, ['update-ref', askRef(ticket), snapshot]);
-  await input.record({ ...handover, step: 'asking', snapshot });
-  if ((await snapshotTree(checkout, ticket, handover.untracked)) !== tree) {
+  const tree = await snapshotTree(checkout, ticket, handover.untracked, true);
+  await checkSwitchBack(checkout, tree, handover);
+  const snapshot = await saveAsk(checkout, ticket, tree, tip, false);
+  if ((await snapshotTree(checkout, ticket, handover.untracked, true)) !== tree) {
     throw new FactoryError('checkout_changing', 'A file in your checkout changed during Ask for changes; try again.');
   }
-  const kept = await giveBack(checkout, ticket, handover, snapshot);
-  const base = await worktreeAtSnapshot(checkout, input.worktree, handover, snapshot, tip, target);
-  await restoreConfig(checkout, ticket, handover);
-  return { snapshot, kept, base };
+  const asking: Handover = { ...handover, step: 'asking', snapshot };
+  await input.record(asking);
+  return finishAsk(checkout, input.worktree, ticket, asking, target);
 }
 
-// Step 3 of Ask for changes once the snapshot is saved: the checkout back on previous, discarding
-// what the snapshot holds, and the untracked files the switch left that are the snapshot's deleted
-// (each only while its content is the snapshot's; the others are returned). The user's own
-// untracked files from before the hand-over and the Task directory are never touched.
-async function giveBack(checkout: string, ticket: string, handover: Handover, snapshot: string): Promise<string[]> {
+// The end of the subject of a saved checkout that is about to give the branch back, or did.
+const GIVEN_BACK = ', given back';
+
+// A tree of the checkout saved on tip under the ticket's ask ref; the commit. given: marked GIVEN_BACK.
+async function saveAsk(checkout: string, ticket: string, tree: string, tip: string, given: boolean): Promise<string> {
+  const snapshot = await gitOut(checkout, ['commit-tree', tree, '-p', tip, '-m', `${ticket}: your checkout at Ask for changes${given ? GIVEN_BACK : ''}`]);
+  await gitOut(checkout, ['update-ref', askRef(ticket), snapshot]);
+  return snapshot;
+}
+
+// The files of a tree whose content neither of the two commits has at their path. One missing from the tree does not count.
+async function unsavedIn(cwd: string, tree: string, [a, b]: [string, string]): Promise<string[]> {
+  const beyond = (commit: string): Promise<string[]> => changedBetween(cwd, `${commit}^{tree}`, tree, 'd');
+  const other = new Set(await beyond(b));
+  return (await beyond(a)).filter((path) => other.has(path));
+}
+
+// Refuses (handover_refused) what was made after the snapshot and is not in it: a commit on the branch that is neither
+// the base nor the snapshot nor under it; and, onBranch (the checkout is on it), a file that is neither its HEAD's nor
+// the snapshot's, or one the switch back would overwrite. checkout_busy during a merge or the like.
+async function checkNothingLater(checkout: string, ticket: string, handover: Handover, snapshot: string, onBranch: boolean): Promise<void> {
+  const { branch, base } = handover;
+  const head = await revParse(checkout, `refs/heads/${branch}`, true);
+  if (head !== undefined && head !== base && !(await isAncestor(checkout, head, snapshot))) {
+    const tip = await gitOut(checkout, ['rev-parse', `${snapshot}^`]);
+    throw new FactoryError('handover_refused', `${branch} has the commit ${short(head)}, made after your checkout was saved. ${onBranch ? `Keep it on a branch of your own (git branch <name>), then git reset --keep ${short(tip)}` : `Switch your checkout to ${branch} to go on`}.`);
+  }
+  if (!onBranch) {
+    return;
+  }
+  await checkNotBusy(checkout, ticket);
+  const tree = await snapshotTree(checkout, ticket, handover.untracked, true);
+  const later = await unsavedIn(checkout, tree, [snapshot, 'HEAD']);
+  if (later.length > 0) {
+    throw new FactoryError('handover_refused', `Your checkout is on ${branch} and has changes made after it was saved. Stash them (git stash -u) or commit them on a branch of your own: ${someOf(later)}.`);
+  }
+  await checkSwitchBack(checkout, tree, handover, true);
+}
+
+// Step 3 of Ask for changes once the snapshot is marked: the checkout, on the branch (onBranch) and checked against the
+// snapshot right before, back on previous; then the files untracked before and after the switch removed, each compared with
+// the snapshot right before its own removal (one that is not as there stays and is returned). The user's own from before
+// the hand-over, still untracked, and the Task directory's stay. A checkout on the branch only since finishAsk looked is not switched.
+async function giveBack(checkout: string, ticket: string, handover: Handover, snapshot: string, onBranch: boolean): Promise<string[]> {
   const own = new Set(handover.untracked);
-  const candidate = (path: string): boolean => !own.has(path) && !inTaskDir(path);
-  const before = new Set((await untrackedFiles(checkout)).filter(candidate));
-  if ((await currentRef(checkout)) === `refs/heads/${handover.branch}`) {
+  const before = new Set((await untrackedFiles(checkout)).filter((path) => !own.has(path) && !inTaskDir(path)));
+  if (onBranch) {
+    await checkNothingLater(checkout, ticket, handover, snapshot, true);
+  }
+  if ((await currentRef(checkout, true)) === `refs/heads/${handover.branch}`) {
+    if (!onBranch) {
+      throw new FactoryError('handover_failed', `${ticket}: your checkout was switched to ${handover.branch} during Ask for changes.`);
+    }
     const switched = await git(checkout, switchArgs(handover.previous, true));
     if (switched.code !== 0) {
       throw new FactoryError('handover_failed', `${ticket}: the switch back failed (${switched.stderr.trim().slice(0, 500)}); your checkout is saved as ${askRef(ticket)}.`);
     }
   }
-  const kept: string[] = [];
-  for (const path of await untrackedFiles(checkout)) {
-    if (!candidate(path) || !before.has(path)) {
-      continue;
+  return withIndex(checkout, ticket, async (env) => {
+    await gitOut(checkout, ['read-tree', snapshot], 'handover_failed', env);
+    const saved = new Set(await nulOut(checkout, ['ls-files', '-z'], env));
+    const kept: string[] = [];
+    for (const path of (await untrackedFiles(checkout)).filter((each) => before.has(each))) {
+      // git diff names nothing for a path the snapshot does not have, too; one behind a link counts as changed (ls-files -m follows it).
+      if (saved.has(path) && (await nulOut(checkout, ['diff', '--name-only', '-z', '--no-renames', '--', path], { ...env, GIT_LITERAL_PATHSPECS: '1' })).length === 0) {
+        await rm(join(checkout, path), { force: true });
+      } else {
+        kept.push(path);
+      }
     }
-    if (await sameAsSnapshot(checkout, snapshot, path)) {
-      await rm(join(checkout, path), { force: true });
-    } else {
-      kept.push(path);
-    }
-  }
-  return kept;
+    return kept;
+  });
 }
 
-// Whether the checkout's file at path has the content of its blob in the snapshot.
-async function sameAsSnapshot(checkout: string, snapshot: string, path: string): Promise<boolean> {
-  const entry = nulList(await git(checkout, ['ls-tree', '-z', snapshot, '--', path]))[0];
-  const match = entry === undefined ? null : /^(\d+) blob ([0-9a-f]+)\t/.exec(entry);
-  if (match === null) {
-    return false;
-  }
-  const [, mode, blob] = match;
-  const info = await lstat(join(checkout, path));
-  if (mode === '120000') {
-    if (!info.isSymbolicLink()) {
-      return false;
-    }
-    const target = await git(checkout, ['cat-file', 'blob', blob!]);
-    return target.code === 0 && target.stdout.toString('utf8') === (await readlink(join(checkout, path)));
-  }
-  if (!info.isFile()) {
-    return false;
-  }
-  const hashed = await git(checkout, ['--literal-pathspecs', 'hash-object', '--', path]);
-  return hashed.code === 0 && hashed.stdout.toString('utf8').trim() === blob;
-}
-
-// Step 4: the branch moved to the snapshot (from the tip it had), the job's worktree on it, and the
-// worktree reset to the review base of tip (src/review-base.ts: B, or the newer merge-base of tip
-// with the target on origin after the user rebased the branch), so the job's change and the user's
-// edits and commits are uncommitted changes there, the upstream commits of a rebase not. Returns
-// that base.
-async function worktreeAtSnapshot(checkout: string, worktree: string, handover: Handover, snapshot: string, tip: string, target: string): Promise<string> {
+// Step 4: the branch moved to the snapshot, the job's worktree on it, and the worktree reset to the review base of tip
+// (src/review-base.ts: B, or the newer merge-base of tip with the target on origin after the user rebased the branch), so
+// the job's change and the user's edits and commits are uncommitted changes there, the upstream commits of a rebase not.
+// The reset moves the branch to that base, so after a cut the branch may stand there: it moves from tip, B or any commit
+// tip descends from (nothing on it is lost), never from another. A worktree there already stays when it is on the branch
+// with the snapshot's files. Left as it is (handover_failed): one with a file that is neither the snapshot's nor the job's
+// commit's, or that cannot be read. Any other is moved aside whole, the new path logged (by a failure after the move too),
+// and made again. Whether Git lists it (its path or its real path) is asked first: no answer stops too. Returns that base.
+async function worktreeAtSnapshot(checkout: string, worktree: string, ticket: string, handover: Handover, snapshot: string, tip: string, target: string): Promise<string> {
+  const listed = await nulOut(checkout, ['worktree', 'list', '--porcelain', '-z']);
+  const unread = (error: Error): never => { throw new FactoryError('handover_failed', `${ticket}: the job's worktree ${worktree} cannot be read: ${error.message}`); };
+  const live = (await pathExists(worktree)) && (listed.includes(`worktree ${worktree}`) || listed.includes(`worktree ${await realpath(worktree).catch(unread)}`));
   const base = await reviewBase(checkout, { recorded: handover.base, tip, target });
   const ref = `refs/heads/${handover.branch}`;
-  if ((await revParse(checkout, ref)) !== snapshot) {
-    await removeWorktree(checkout, worktree);
-    await gitOut(checkout, ['update-ref', ref, snapshot, tip]);
-  }
-  if (!(await liveWorktree(checkout, worktree))) {
-    await removeWorktree(checkout, worktree);
+  const tree = live ? await snapshotTree(worktree, ticket, []) : undefined;
+  if (tree === undefined || tree !== (await revParse(checkout, `${snapshot}^{tree}`, true)) || (await currentRef(worktree, true)) !== ref) {
+    const unsaved = tree === undefined ? [] : await unsavedIn(checkout, tree, [snapshot, handover.saved]);
+    if (unsaved.length > 0) {
+      throw new FactoryError('handover_failed', `${ticket}: the job's worktree ${worktree} has changes that are saved nowhere. Move these files out of it: ${someOf(unsaved)}.`);
+    }
+    const aside = await setAside(checkout, worktree).catch((error: Error): never => { console.error(error.message); throw new FactoryError('handover_failed', `${ticket}: the job's worktree ${worktree} could not be moved aside: ${error.message}`); });
+    if (aside !== undefined) {
+      console.error(`${ticket}: the job's worktree is made again; what stood there was moved to ${aside}, which the factory does not delete.`);
+    }
+    const at = await revParse(checkout, ref, true);
+    if (at !== snapshot) {
+      const known = at !== undefined && (at === handover.base || (await isAncestor(checkout, at, tip)));
+      await gitOut(checkout, ['update-ref', ref, snapshot, known ? at : tip]);
+    }
     await mkdir(dirname(worktree), { recursive: true, mode: 0o700 });
     await addWorktree(checkout, worktree, handover.branch, { create: false });
   }
@@ -629,34 +654,43 @@ async function worktreeAtSnapshot(checkout: string, worktree: string, handover: 
   return base;
 }
 
-// The rest of an Ask for changes that sf serve's restart cut off (recover(), step asking): from the
-// saved snapshot, or, when the checkout is still on the branch and changed since, from a new one
-// that holds the change too. target: the branch the job's change goes onto (AskInput).
+// The rest of an Ask for changes once its record is written (step asking), in one go or after a cut: from the newest
+// snapshot, which the ref names (an earlier try cut off here may have saved one the record does not know). Until it is
+// marked, a checkout on the branch is the source: a change of its files or its tip goes into a new snapshot; one off the
+// branch, which has a newer commit, is refused until it is back. Right before the switch back the snapshot is saved once
+// more, marked GIVEN_BACK, and is the source from then on. What the user made since is refused, the ref unchanged (checkNothingLater).
 export async function finishAsk(checkout: string, worktree: string, ticket: string, handover: Handover, target: string): Promise<Asked> {
-  let snapshot = handover.snapshot ?? (await revParse(checkout, askRef(ticket)));
+  let snapshot = (await revParse(checkout, askRef(ticket), true)) ?? handover.snapshot;
   if (snapshot === undefined) {
     throw new FactoryError('handover_failed', `${ticket}: the snapshot of Ask for changes is missing.`);
   }
-  // The branch's tip when the snapshot was taken: the snapshot's parent.
-  let tip = await gitOut(checkout, ['rev-parse', `${snapshot}^`]);
-  if ((await currentRef(checkout)) === `refs/heads/${handover.branch}`) {
-    const tree = await snapshotTree(checkout, ticket, handover.untracked);
-    if (tree !== (await gitOut(checkout, ['rev-parse', `${snapshot}^{tree}`]))) {
-      tip = await gitOut(checkout, ['rev-parse', 'HEAD']);
-      snapshot = await gitOut(checkout, ['commit-tree', tree, '-p', tip, '-m', `${ticket}: your checkout at Ask for changes`]);
-      await gitOut(checkout, ['update-ref', askRef(ticket), snapshot]);
+  let tip = await gitOut(checkout, ['rev-parse', `${snapshot}^`]); // the branch's, when the snapshot was taken
+  const given = (await subjectOf(checkout, snapshot)).endsWith(GIVEN_BACK);
+  const onBranch = (await currentRef(checkout, true)) === `refs/heads/${handover.branch}`;
+  if (!onBranch) {
+    await checkNothingLater(checkout, ticket, handover, snapshot, false);
+  } else if (!given) {
+    await checkNotBusy(checkout, ticket);
+    const head = await gitOut(checkout, ['rev-parse', 'HEAD']);
+    const tree = await snapshotTree(checkout, ticket, handover.untracked, true);
+    if (head !== tip || tree !== (await gitOut(checkout, ['rev-parse', `${snapshot}^{tree}`]))) {
+      tip = head;
+      snapshot = await saveAsk(checkout, ticket, tree, tip, false);
     }
+    await checkSwitchBack(checkout, tree, handover, true);
   }
-  const kept = await giveBack(checkout, ticket, handover, snapshot);
-  const base = await worktreeAtSnapshot(checkout, worktree, handover, snapshot, tip, target);
+  if (!given) {
+    snapshot = await saveAsk(checkout, ticket, `${snapshot}^{tree}`, tip, true);
+  }
+  const kept = await giveBack(checkout, ticket, handover, snapshot, onBranch);
+  const base = await worktreeAtSnapshot(checkout, worktree, ticket, handover, snapshot, tip, target);
   await restoreConfig(checkout, ticket, handover);
   return { snapshot, kept, base };
 }
 
-// Take it back: only while HEAD is the branch at B and the checkout's snapshot is the
-// job's commit (takeback_changed otherwise, naming the files); the branch back on S, the checkout on
-// previous, the config restored and the worktree on the branch. A switch back that fails is undone
-// (takeback_switch_failed): the checkout and the branch are as before.
+// Take it back: only while HEAD is the branch at B and the checkout's snapshot is the job's commit (takeback_changed
+// otherwise, naming the files); the branch back on S, the checkout on previous, the config restored and the worktree on
+// the branch. A switch back that fails is undone (takeback_switch_failed): the checkout and the branch are as before.
 export async function takeBack(checkout: string, worktree: string, ticket: string, handover: Handover): Promise<void> {
   const { branch, base, saved } = handover;
   const changed = (what: string): FactoryError => new FactoryError('takeback_changed', `Your checkout changed since the hand-over: ${what}. Use Ask for changes to send your edits to the job, or undo them.`);
@@ -668,20 +702,17 @@ export async function takeBack(checkout: string, worktree: string, ticket: strin
     throw changed(`${branch} is at ${short(tip ?? '')}, not at the base ${short(base)}`);
   }
   await checkNotBusy(checkout, ticket);
-  const blocked = await blockedSwitchBack(checkout, saved, handover);
-  if (blocked.length > 0) {
-    throw new FactoryError('handover_refused', `${wayMessage(blocked)} The switch back would overwrite them; move them first.`);
-  }
   const tree = await snapshotTree(checkout, ticket, handover.untracked);
+  await checkSwitchBack(checkout, tree, handover);
   const files = await changedBetween(checkout, `${saved}^{tree}`, tree);
   if (files.length > 0) {
-    throw changed(files.slice(0, 20).join(', ') + (files.length > 20 ? `, and ${files.length - 20} more` : ''));
+    throw changed(someOf(files));
   }
   await gitOut(checkout, ['reset', '-q', '--mixed', saved]);
   const switched = await git(checkout, switchArgs(handover.previous));
   if (switched.code !== 0) {
     await gitOut(checkout, ['reset', '-q', '--mixed', base]);
-    await forPaths(checkout, ['add'], await addedPaths(checkout, base, saved));
+    await forPaths(checkout, ['add'], await changedBetween(checkout, base, saved, 'A'));
     throw new FactoryError('takeback_switch_failed', `Your checkout could not switch back (${switched.stderr.trim().slice(0, 500)}); it is on ${branch} as before.`);
   }
   await restoreConfig(checkout, ticket, handover);
@@ -693,10 +724,9 @@ export async function isAncestor(cwd: string, ancestor: string, commit: string):
   return (await git(cwd, ['merge-base', '--is-ancestor', ancestor, commit])).code === 0;
 }
 
-// After the factory pushed the saved commit of a branch the user did not commit on: the branch on S
-// (the working tree untouched), only while the checkout is on the branch at B, so the IDE shows only
-// the user's own edits. Returns the number of files the user changed beyond S (tracked changes and
-// new untracked files), or undefined when the checkout was not touched.
+// After the factory pushed the saved commit of a branch the user did not commit on: the branch on S (the working tree
+// untouched), only while the checkout is on the branch at B, so the IDE shows only the user's own edits. Returns the number
+// of files the user changed beyond S (tracked changes and new untracked files), or undefined when the checkout was not touched.
 export async function settleAfterPush(checkout: string, handover: Handover): Promise<number | undefined> {
   const { branch, base, saved } = handover;
   if ((await currentRef(checkout)) !== `refs/heads/${branch}` || (await revParse(checkout, `refs/heads/${branch}`)) !== base) {

@@ -216,14 +216,12 @@ export function checkNotStarted(ports: Pick<WorkflowPorts, 'settings'>, job: Job
   }
 }
 
-// Whether the checkpoint stands at the completed end of its flow with nothing outstanding: the last
-// decision applied is the completion of the cursor's own completed attempt, no attempt is active, no
-// decision is pending, no request waits or has its answer not carried out, and no hook failed.
-function completed(checkpoint: WorkflowCheckpointV1): boolean {
+// Whether the run, not pinned, has nothing outstanding: the cursor's attempt is completed, no attempt is
+// active, no decision is staged, no request waits or has its answer not carried out, no continuation is
+// open, and no hook failed.
+export function nothingOutstanding(checkpoint: WorkflowCheckpointV1): boolean {
   const { decisions, position, attempts, decision_requests: requests, continuations } = checkpoint;
-  const last = decisions.last?.decision;
   return checkpoint.superseded === undefined && decisions.pending === null
-    && last !== undefined && last.kind === 'advance' && last.to === null && last.rule.kind === 'complete' && samePosition(last.source, positionOf(checkpoint))
     && position.attempt !== null && attempts[position.attempt]?.disposition === 'completed'
     && !Object.values(attempts).some((attempt) => attempt.disposition === 'active')
     && !Object.values(requests ?? {}).some((entry) => isPending(entry, requests) || (entry.consumed !== null && !entry.continued))
@@ -231,10 +229,18 @@ function completed(checkpoint: WorkflowCheckpointV1): boolean {
     && hookStopOf(checkpoint) === undefined;
 }
 
-// The checkpoint's current results as the re-entry leaves them: without those of delivery (the last
-// review's top group, or the last review alone) and its descendants, as a triage's Fix clears them
-// (triageSettlement).
-function enteringResults(workflow: EffectiveWorkflow, checkpoint: WorkflowCheckpointV1): WorkflowCheckpointV1['results'] {
+// Whether the checkpoint stands at the completed end of its flow with nothing outstanding: the last
+// decision applied is the completion of the cursor's own completed attempt.
+function completed(checkpoint: WorkflowCheckpointV1): boolean {
+  const last = checkpoint.decisions.last?.decision;
+  return last !== undefined && last.kind === 'advance' && last.to === null && last.rule.kind === 'complete' && samePosition(last.source, positionOf(checkpoint))
+    && nothingOutstanding(checkpoint);
+}
+
+// The checkpoint's current results as a re-entry leaves them (the landing's Fix, or a change the user
+// asks for in a finished job): without those of delivery (the last review's top group, or the last
+// review alone) and its descendants, as a triage's Fix clears them (triageSettlement).
+export function enteringResults(workflow: EffectiveWorkflow, checkpoint: WorkflowCheckpointV1): WorkflowCheckpointV1['results'] {
   const placed = place(workflow.flow);
   const review = stepWithHandler(workflow, 'last_review');
   const delivery = placed.find(({ node }) => node.id === review)?.ancestors[1];

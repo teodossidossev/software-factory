@@ -22,8 +22,9 @@
 // way (handover.step asking, the same hand-over) shows none but keeps the preview while each pass
 // still verifies the checkout as that hand-over's (once the branch or any other proof no longer
 // matches, checkout_unverified stops it), and a readiness reached meanwhile waits for its outcome
-// before ownership is checked again: its refusal restores the hand-over, and with it the preview. The
-// command's output and the probe's answers are never kept.
+// before ownership is checked again. One refused with the job left as it was never comes to that step:
+// such a refusal comes before its record is written, so none restores the hand-over. The command's output
+// and the probe's answers are never kept.
 import { homedir } from 'node:os';
 import { findBwrap } from './gate.js';
 import { previewEligible, verifyPreviewCheckout } from './preview-checkout.js';

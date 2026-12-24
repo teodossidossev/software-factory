@@ -494,7 +494,9 @@ export async function settleJournal(ports: WorkflowPorts, job: Job, store: Workf
 // begun). A job that went on and came back to the same stop code moved on.
 // A journaled continuation is judged by the job alone: its publication is a job.json write of its journal, whatever the cursor did at a gate before it.
 // A follow-up's going on restores decision_follow_up, not its saved stop: that stop counts as the original one for its own continuation alone (atRestoredFollowUp).
+// A message to a finished job (its state is the stop's code: workflow-command.ts) is at its stop in that state at the iteration it was staged at, not at the next one's.
 export function atOriginalStop(job: Job, checkpoint: WorkflowCheckpointV1, record: ContinuationRecord, key: string): boolean {
+  if (job.state === 'ready_for_human_review' || job.state === 'handed_over') return job.state === record.original_stop.code && job.iteration === record.intent?.iteration;
   const destination = record.route === 'workflow' ? record.destination_attempt : null;
   const stayed = record.intent !== undefined || destination === null || (checkpoint.position.attempt === destination && checkpoint.attempts[destination]?.disposition === 'active');
   return stayed && ((job.state === 'needs_human' && (job.error?.code === record.original_stop.code || job.error?.code === 'decision_requested')) || atRestoredFollowUp(job, checkpoint, key));

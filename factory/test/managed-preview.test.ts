@@ -580,14 +580,15 @@ test('while it runs: edits and commits on the branch keep it; a refused action t
   }
 });
 
-test('an Ask for changes under way shows no preview but keeps it; its refusal (checkout_changing) across a pass restores the same preview, not a second attempt; a readiness reached meanwhile waits for the outcome', { timeout: 90_000 }, async () => {
+test('an Ask for changes under way shows no preview but keeps it; the hand-over record put back a pass later restores the same preview, not a second attempt; a readiness reached meanwhile waits for the outcome', { timeout: 90_000 }, async () => {
   const w = await world('preview-ask-refused');
   const owner = w.owner();
   try {
     await owner.reconcile();
     assert.equal(statusOf(await until(owner, w, settled)), 'ready');
     const handover = (await w.job()).handover!;
-    // HandoverPart.askForChanges records step asking with its snapshot, then restores the record on checkout_changing.
+    // HandoverPart.askForChanges records step asking with its snapshot once the message passed every check;
+    // the record is put back here by the test, whatever the reason.
     const askingJob = await w.write({ handover: { ...handover, step: 'asking', snapshot: handover.saved } });
     await owner.reconcile();
     assert.equal(owner.statusFor(askingJob), undefined);
@@ -600,7 +601,7 @@ test('an Ask for changes under way shows no preview but keeps it; its refusal (c
     await owner.close();
   }
   assert.equal(await childGone(w), true);
-  // Readiness while asking: published only once the refusal gave the hand-over back.
+  // Readiness while asking: published only once the hand-over record is back.
   const slow = await world('preview-ask-starting', { mode: 'delayed' });
   const slowOwner = slow.owner();
   try {

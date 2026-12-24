@@ -526,10 +526,11 @@ export function continuedFrom(checkpoint: WorkflowCheckpointV1, record: Extract<
 // user's Accept over the named failure) completes at once with the result the earlier attempt
 // (before: the source attempt's join) bound, as the classic step skips it; a Retry's own check
 // (retried) never does, nor a pass on another merge (stale: MR preparation runs it again). handler:
-// a child's action handler. Returns the checkpoint as it is after.
+// a child's action handler. evidenced: nor a check without a readable evidence file of its own, which
+// the quality floor would not take (checkCommandEvidence). Returns the checkpoint as it is after.
 export async function carryProvedChecks(
   jobs: JobStore, job: Job, workspace: Partial<Pick<Workspace, 'testCommand' | 'e2eCommand'>> | undefined, store: WorkflowCheckpointStore, checkpoint: WorkflowCheckpointV1,
-  attempt: string, before: JoinRecord | undefined, handler: (childId: string) => string | undefined, retried: 'tests' | 'e2e' | undefined, pin: Pin = pinOf(job),
+  attempt: string, before: JoinRecord | undefined, handler: (childId: string) => string | undefined, retried: 'tests' | 'e2e' | undefined, pin: Pin = pinOf(job), evidenced = false,
 ): Promise<WorkflowCheckpointV1> {
   const join = checkpoint.joins![attempt]!;
   const tree = (await jobs.readMeta(job.workspace, job.ticket, job.iteration).catch(() => undefined))?.commit_tree;
@@ -541,7 +542,7 @@ export async function carryProvedChecks(
       continue;
     }
     const proved = await pinnedCheck(jobs, job, check, tree, check === 'e2e' ? workspace?.e2eCommand : workspace?.testCommand, pin);
-    if (proved.result?.status !== 'pass' || proved.attempt?.attempt !== earlier.adapterAttempt) {
+    if (proved.result?.status !== 'pass' || proved.attempt?.attempt !== earlier.adapterAttempt || (evidenced && (await checkCommandEvidence(jobs, job, [proved])).status !== 'pass')) {
       continue;
     }
     const child = join.childAttempts[childId]!;

@@ -202,6 +202,20 @@ function mergeCheckedText(record: Record<string, unknown>): string | undefined {
   }
 }
 
+// The sentence of the factory's own attempt at a stop (a technical_retry record,
+// src/technical-retry.ts), its times local (HH:MM): in the Stream, in sf watch and on the card.
+export function technicalRetryText(record: { outcome?: unknown; at?: unknown; code?: unknown }): string {
+  const at = localTime(record.at)?.slice(11, 16) ?? '--:--';
+  if (record.outcome === 'planned') {
+    return `The factory tries again by itself at ${at}.`;
+  }
+  if (record.outcome === 'started') {
+    return 'The factory tries again by itself now.';
+  }
+  const why = typeof record.code === 'string' ? `the command was refused (\`${oneLine(record.code)}\`)` : 'that did not help';
+  return `The factory tried again by itself at ${at}, but ${why}.`;
+}
+
 function recordLines(record: Record<string, unknown>): string[] {
   const time = localTime(record.ts)?.slice(11) ?? '--:--:--';
   const prefix = `${time} [${String(record.iteration)}]`;
@@ -341,6 +355,10 @@ function recordLines(record: Record<string, unknown>): string[] {
   if (record.type === 'sandbox_restarted') {
     const reason = record.reason === 'config_bind' ? { reason: 'config_bind' as const } : {};
     return [`${prefix} ${sandboxRestartLine({ what: String(record.what), entry: String(record.entry), restart: Number(record.restart), of: Number(record.of), ...reason })}`];
+  }
+  // The factory's own attempt at a stop of a technical failure.
+  if (record.type === 'technical_retry') {
+    return [`${prefix} ${technicalRetryText(record)}`];
   }
   // The MR text: the user's save or reset, or a new Clean that kept the user's text.
   if (record.type === 'mr_edited') {

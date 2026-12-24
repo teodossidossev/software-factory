@@ -57,6 +57,7 @@ interface JobSummary {
   paused: { from: JobState; step: PauseStep | null; at: string } | null;
   limit: { provider: 'claude' | 'codex'; resets_at: string; kind?: 'login'; reset_seen?: true } | null;
   task_changed: boolean | null;
+  // What the factory did by itself: its own attempt at the stop, else the turn limit's continuation.
   turn_limit: string | null;
   // The job in the user's checkout (src/jobs.ts Handover): only what the page reads.
   handover: { at: string } | null;
@@ -1619,6 +1620,7 @@ interface WorkflowViewLimits {
   implementer_turn_limit_continues: number | null;
   review_max_turns: number | null;
   gate_token_budget: { tokens_per_block: number; changed_lines_per_block: number } | null;
+  technical_failure_retries: number;
 }
 
 // A workflow the loader refused: src/dashboard-workflow.ts WorkflowViewDiagnostic.

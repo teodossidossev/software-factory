@@ -1,6 +1,8 @@
 // The lines of a job's events.jsonl (JobStore.appendEvent of src/jobs.ts, which re-exports
 // EventRecord, cutEvent and MAX_LIVE_EVENT_BYTES): every record a job's log may hold, by its shape,
-// the cut of a reviewer event to its bound, and the titles of the automatic landing's actions.
+// the cut of a reviewer event to its bound, the last lines of a log, and the titles of the automatic
+// landing's actions.
+import { open } from 'node:fs/promises';
 import type { GateLevel } from './gate-level.js';
 import type { Handover, JobMr, JobState, PauseStep } from './jobs.js';
 import type { Decision } from './ledger.js';
@@ -126,6 +128,11 @@ export type EventRecord = { ts: string; iteration: number; continuation?: string
   // denials were built, and starts again with them built anew (src/sandbox-restart.ts): whose sandbox,
   // the entry (the home spelled ~), which restart and of how many. Once per restart.
   | ({ type: 'sandbox_restarted' } & import('./sandbox-restart.js').SandboxRestart)
+  // The factory's own attempt at a stop of a technical failure (src/technical-retry.ts): the stop (its
+  // state change's ts), the stop's own command, and what became of it: planned (at: when it comes), started,
+  // written right before the command (at: then), or failed (at: the last attempt's start; code: the refusal's, or
+  // attempt_not_allowed when the factory gave no command, as the attempt was no longer allowed).
+  | { type: 'technical_retry'; stop: string; command: 'go_on' | 'retry' | 'review'; outcome: 'planned' | 'started' | 'failed'; at: string; code?: string }
   // The MR text: the user saved their own or reset it to the factory's (with the branch
   // and base the save set, when it changed them), or a new Clean wrote a new factory text and kept
   // the user's.
@@ -164,6 +171,29 @@ export type EventRecord = { ts: string; iteration: number; continuation?: string
   // request, only on a held Say: its queue request's ID, which its user action is recorded once for.
   | { type: 'user_action'; action: 'say' | 'settle'; id?: string; decision?: Decision; question_stop?: { ts: string; iteration: number }; offer_id?: string; request?: string }
 );
+
+// The complete lines of the last bytes of a file (the first, cut one dropped); none when it is missing.
+export async function tailLines(path: string, bytes: number): Promise<string[]> {
+  let handle;
+  try {
+    handle = await open(path, 'r');
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+      return [];
+    }
+    throw error;
+  }
+  try {
+    const { size } = await handle.stat();
+    const start = Math.max(0, size - bytes);
+    const buffer = Buffer.alloc(size - start);
+    const { bytesRead } = await handle.read(buffer, 0, buffer.length, start);
+    const lines = buffer.subarray(0, bytesRead).toString('utf8').split('\n');
+    return start > 0 ? lines.slice(1) : lines;
+  } finally {
+    await handle.close();
+  }
+}
 
 // The bound of one reviewer event or message in events.jsonl, in bytes of its JSON.
 export const MAX_LIVE_EVENT_BYTES = 16 * 1024;

@@ -12,6 +12,7 @@ import { type Landings, landingsOf } from './dashboard-landings.js';
 import { CONFIRM_ACTIONS } from './dashboard-routes.js';
 import { FactoryError } from './errors.js';
 import { currentExplanation, ledgerStopEntries } from './explain.js';
+import { tailLines } from './job-events.js';
 import { claudeReviews, type Job, type JobStore } from './jobs.js';
 import { mergedOnTarget } from './digest-jobs.js';
 import { lastReviewCount, pendingReviewComments, shownLastReview } from './last-review-choices.js';
@@ -26,6 +27,7 @@ import type { TicketRow, WorkspaceRow } from './setup.js';
 import { QueueReads } from './queue-reads.js';
 import { buildStore, SetupReads, shared } from './setup-reads.js';
 import type { CheckSummary } from './task-check.js';
+import { technicalRetryNote } from './technical-retry.js';
 import { turnLimitLine } from './turn-limit.js';
 import { mayTouch, parseFrontMatter, taskPoints, taskScope, taskSha256, taskSize, taskSlice } from './task-file.js';
 import { type JobActions, type JobFacts, jobActions, NO_FACTS, settleEntries, type StopCode, stopFields } from './stops.js';
@@ -141,8 +143,9 @@ async function taskChangedOf(setup: DashboardSetup, job: Job): Promise<boolean |
 // null without one; mr: the merge request on the Git host, null before one is opened; mr_host:
 // whether the merge request actions are on for the job's workspace; paused: what a pause interrupted,
 // null unless paused (or parked on a usage limit); limit: the usage limit of a parked job
-// (provider, resets_at, reset_seen), null otherwise; task_changed: taskChangedOf; turn_limit: the line of a chain that went on by
-// itself after a turn limit, null without one; handover: the job in the user's checkout,
+// (provider, resets_at, reset_seen), null otherwise; task_changed: taskChangedOf; turn_limit: what the factory did by
+// itself, the line of its own attempt at the job's stop (ownAttempt: technicalRetryNote), else that of a
+// chain that went on after a turn limit, null without one; handover: the job in the user's checkout,
 // null otherwise; handoff_skipped: why the automatic hand-over did not happen, null
 // otherwise; mr_conflict_turn: the MR preparation ran a conflict turn, so no Retry;
 // claude_review: whether the Claude review runs on the job (absent in job.json: true); progress: progressFor.
@@ -151,7 +154,7 @@ async function taskChangedOf(setup: DashboardSetup, job: Job): Promise<boolean |
 // availability, every action's '' or why it is off, without Simplify (sf simplify only: Skip
 // becomes the primary action at the simplification's offer). The page renders them and decides no rule.
 // home_user_only: homeUserOnly.
-function jobSummary(job: Job, counts: { files: number; undeclared: number; deleted: number }, mrHost: MrHost, taskChanged: boolean | null, facts: JobFacts, progress: Progress | null) {
+function jobSummary(job: Job, counts: { files: number; undeclared: number; deleted: number }, mrHost: MrHost, taskChanged: boolean | null, facts: JobFacts, progress: Progress | null, ownAttempt: string | undefined) {
   const now = new Date();
   const stop = stopFields(job, now);
   return {
@@ -159,7 +162,7 @@ function jobSummary(job: Job, counts: { files: number; undeclared: number; delet
     iteration: job.iteration, mr_attempts: job.mr_attempts, mr_conflict_turn: job.mr_conflict_turn, updated_at: job.updated_at, created_at: job.created_at,
     error: job.error ?? null, worktree: job.worktree, prepared_commit: job.prepared_commit,
     fixes: job.fixes, gate_fixes: job.gate_fixes, gate_tokens: job.gate_tokens, ...counts,
-    mr: job.mr, mr_host: mrHost, paused: job.paused ?? null, limit: job.limit ?? null, task_changed: taskChanged, turn_limit: turnLimitLine(job) ?? null,
+    mr: job.mr, mr_host: mrHost, paused: job.paused ?? null, limit: job.limit ?? null, task_changed: taskChanged, turn_limit: ownAttempt ?? turnLimitLine(job) ?? null,
     handover: job.handover ?? null, handoff_skipped: job.handoff_skipped ?? null, claude_review: claudeReviews(job), progress,
     ...stop, ...withoutSimplify(jobActions(job, facts, now)), home_user_only: homeUserOnly(job, stop.stop_code, facts, now),
   };
@@ -261,29 +264,6 @@ function implementerBlocks(raw: string): { ts: string | null; blocks: Array<Reco
   const message = record.message as { type?: unknown; message?: { content?: unknown } } | undefined;
   const content = message?.type === 'assistant' ? message.message?.content : undefined;
   return Array.isArray(content) ? { ts: typeof record.ts === 'string' ? record.ts : null, blocks: content as Array<Record<string, unknown>> } : undefined;
-}
-
-// The complete lines of the last bytes of a file (the first, cut one dropped); none when it is missing.
-async function tailLines(path: string, bytes: number): Promise<string[]> {
-  let handle;
-  try {
-    handle = await open(path, 'r');
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
-      return [];
-    }
-    throw error;
-  }
-  try {
-    const { size } = await handle.stat();
-    const start = Math.max(0, size - bytes);
-    const buffer = Buffer.alloc(size - start);
-    const { bytesRead } = await handle.read(buffer, 0, buffer.length, start);
-    const lines = buffer.subarray(0, bytesRead).toString('utf8').split('\n');
-    return start > 0 ? lines.slice(1) : lines;
-  } finally {
-    await handle.close();
-  }
 }
 
 // The last thing the Implementer did, from the tail of the log: its last tool call (the verb and
@@ -482,7 +462,7 @@ export async function jobsPayload(jobs: JobStore, setup: DashboardSetup, actions
     const facts = await boardFacts(store, job);
     const preparation = job.state === 'preparing_mr' ? await readPreparation(jobs.eventsPath(job.workspace, job.ticket), job, Date.now()) : undefined;
     return {
-      ...jobSummary(job, await fileCounts(store, job), host, await taskChangedOf(setup, job), await ruleFacts(store, job, host, handsOver, listed), await progressFor(jobs, job, { store, current })),
+      ...jobSummary(job, await fileCounts(store, job), host, await taskChangedOf(setup, job), await ruleFacts(store, job, host, handsOver, listed), await progressFor(jobs, job, { store, current }), await technicalRetryNote(jobs, job)),
       ...preparationFields(preparation, 'board'), title: await setup.taskTitle(job.workspace, job.ticket, reads), ...facts,
       now: await nowOf(jobs, job, facts, preparation), tool_calls: await toolCalls.count(jobs.eventsPath(job.workspace, job.ticket)), stop: await stopOf(store, job),
       planner: await plannerOf(jobs, setup, job, reads),
@@ -748,7 +728,7 @@ async function jobFields(jobs: JobStore, job: Job, gate: boolean, actions: Dashb
   const progress = await progressFor(jobs, job);
   const preparation = job.state === 'preparing_mr' ? preparationOf(job, events, Date.now()) : undefined;
   return {
-    job: { ...jobSummary(job, await fileCounts(jobs, job), mrHost, await taskChangedOf(setup, job), facts, progress), ...preparationFields(preparation, 'detail'), planner: await plannerOf(jobs, setup, job) },
+    job: { ...jobSummary(job, await fileCounts(jobs, job), mrHost, await taskChangedOf(setup, job), facts, progress, await technicalRetryNote(jobs, job)), ...preparationFields(preparation, 'detail'), planner: await plannerOf(jobs, setup, job) },
     iterations,
     mr: mrText !== undefined,
     // The merge request's title on the Git host: the MR text's first line.

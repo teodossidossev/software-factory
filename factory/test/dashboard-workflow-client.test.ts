@@ -54,7 +54,7 @@ function yamlOf(steps: string[]): { yaml: string; lines: Record<string, { start:
 
 const LIMITS = {
   iterations: null, cost_usd: null, codex_tokens: null, stalled_review_rounds: 3, stalled_gate_rounds: 5, implementer_max_turns: 150,
-  implementer_turn_limit_continues: 1, review_max_turns: 60, gate_token_budget: { tokens_per_block: 5_000_000, changed_lines_per_block: 2000 },
+  implementer_turn_limit_continues: 1, review_max_turns: 60, gate_token_budget: { tokens_per_block: 5_000_000, changed_lines_per_block: 2000 }, technical_failure_retries: 1,
 };
 
 // app: a parallel group with a nested sequence (its steps the group's cards), a disabled optional
@@ -850,6 +850,13 @@ test('workflow client (SF-416): Show YAML opens the YAML pane, its keys marked a
   const classicPage = await openWorkflow(await classic());
   stepButton(classicPage, 'plan:request').click();
   assert.deepEqual(marked(classicPage), []);
+  // The factory's own attempts at a technical failure: the number in force, whether a file names it or not.
+  for (const [overlay, number] of [[[], 1], [['limits: {technical_failure_retries: 0}'], 0], [['limits: {technical_failure_retries: 3}'], 3]] as const) {
+    const selection = await classic('app', {}, [...overlay]);
+    assert.equal(selection.limits.technical_failure_retries, number);
+    const lines = root(await openWorkflow(selection)).querySelectorAll('.wf-yaml li').map((node) => node.querySelector('code')!.textContent);
+    assert.deepEqual(lines.filter((text) => text.includes('technical_failure_retries')), [`  technical_failure_retries: ${number}`]);
+  }
 });
 
 test('workflow client (SF-416): the workspace: the default read without a query, an explicit choice remembered and read by name on the next page, a remembered one the server no longer knows removed and the default read silently', async () => {

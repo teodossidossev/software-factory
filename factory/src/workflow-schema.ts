@@ -49,8 +49,8 @@ const distinct = (values: readonly unknown[]): boolean => new Set(values).size =
 
 // The JSON Schema's metadata, the only registry workflowJsonSchema reads: an id names a shared
 // definition ($defs, the recursive parts); uniqueItems marks a list that refuses repeats and
-// minProperties an object that refuses to be empty.
-const definitions = z.registry<{ id?: string; uniqueItems?: true; minProperties?: 1 }>();
+// minProperties an object that refuses to be empty; default names what an absent value means.
+const definitions = z.registry<{ id?: string; uniqueItems?: true; minProperties?: 1; default?: number }>();
 
 // A result's blocking severities, worst first: a findings result with neither counts as a pass.
 export const BLOCKING_SEVERITIES = ['blocker', 'major'] as const;
@@ -276,6 +276,14 @@ const limitFields = (file: 'template' | 'overlay') => Object.fromEntries(LIMIT_N
   return [name, (file === 'overlay' ? overlay : validator).optional()];
 })) as { [N in LimitName]: z.ZodOptional<(typeof LIMIT_POLICIES)[N]['validator']> };
 
+// How often the factory itself goes on at a stop of a technical failure (src/technical-retry.ts), per
+// phase of the job; 0 turns it off. Outside LIMIT_POLICIES: no environment variable sets it. A file
+// without it freezes none, and technicalRetries gives the default.
+const MAX_TECHNICAL_RETRIES = 3;
+const DEFAULT_TECHNICAL_RETRIES = 1;
+const technicalFailureRetries = z.int().min(0).max(MAX_TECHNICAL_RETRIES).register(definitions, { default: DEFAULT_TECHNICAL_RETRIES }).optional();
+export const technicalRetries = (declared: { readonly technical_failure_retries?: number | undefined }): number => declared.technical_failure_retries ?? DEFAULT_TECHNICAL_RETRIES;
+
 // The job's limits. The three caps the evaluator applies (src/workflow-evaluator.ts), each null
 // when off: iterations, the accepted backward and self traversals across all edges; cost_usd, the
 // Claude USD; codex_tokens, the Codex input plus output tokens. The rest are the classic progress
@@ -300,6 +308,7 @@ const limits = z.strictObject({
   stalled_gate_rounds: positiveInt.optional(),
   ...limitFields('template'),
   gate_token_budget: z.strictObject({ tokens_per_block: positiveInt, changed_lines_per_block: positiveInt }).optional(),
+  technical_failure_retries: technicalFailureRetries,
 });
 export type Limits = z.output<typeof limits>;
 
@@ -494,9 +503,9 @@ export const overlaySchema = z.strictObject({
   }).optional(),
   steps: z.record(id, patch).optional(),
   insert_after: z.array(z.strictObject({ after: id, step: stepSchema })).optional(),
-  // The budget fuse's switch and the limits a claim resolves, at least one of them; every other limit
-  // stays the template's.
-  limits: z.strictObject({ calibrated_budget: z.boolean().optional(), ...limitFields('overlay') })
+  // The budget fuse's switch, the limits a claim resolves and the factory's own attempts, at least one
+  // of them; every other limit stays the template's.
+  limits: z.strictObject({ calibrated_budget: z.boolean().optional(), ...limitFields('overlay'), technical_failure_retries: technicalFailureRetries })
     // An empty one is refused in the words of a missing calibrated_budget. Not asked of a value already
     // refused (an unknown field alone).
     .refine((value) => Object.keys(value).length > 0, { path: ['calibrated_budget'], error: 'Required field is missing.', when: ({ issues }) => issues.length === 0 }).register(definitions, { minProperties: 1 }).optional(),

@@ -1869,7 +1869,7 @@ test('production\'s selector (no test engine hook): a canary claim frozen in job
   }
 });
 
-test('the workflow engine over IPC, the hand-over: a refused one (the checkout has changes) pins the run (delivery) and leaves it ready, and the Hand-over action retries it; one cut off midway is pinned by the restarted sf serve before its repair', async () => {
+test('the workflow engine over IPC, the hand-over: a refused one (the checkout has changes) leaves the job ready and the run on the workflow, and the Hand-over action retries it; one cut off midway is repaired by the restarted sf serve, its attempt marked interrupted', async () => {
   const env = await newEnv('runner-workflow-handover', { ...WORKFLOW, SF_HANDOFF: 'checkout', SF_REVIEW: 'on', SF_GATE: 'codex', SF_GATE_LEVEL: 'auto', SF_CODEX: fakeCodex, SF_CLAUDE_REVIEW: 'ticket' });
   const repo = await newRepo(env, 'runner-workflow-handover-repo', true);
   await saveRegistry({ workspaces: { app: { read_checkout: repo, work_checkout: repo, test_command: 'echo all tests passed', handoff: 'checkout' } } }, env.config);
@@ -1885,18 +1885,18 @@ test('the workflow engine over IPC, the hand-over: a refused one (the checkout h
     await call(served, 'start', { workspace: 'app', ticket: 'K-1' });
     await until('K-1 to wait for the user', async () => ['ready_for_human_review', 'needs_human', 'handed_over'].includes((await jobs.read('app', 'K-1'))?.state ?? ''));
     const refused = (await jobs.read('app', 'K-1'))!;
-    assert.deepEqual([refused.state, refused.handoff_skipped?.code, refused.workflow_superseded], ['ready_for_human_review', 'checkout_dirty', 'delivery']);
-    const pinned = await checkpointIn(jobs.dir('app', 'K-1'));
-    assert.deepEqual([pinned.superseded, stepsOf(pinned).slice(-2)], ['delivery', ['commit/completed', 'handover/completed']]);
-    assert.equal(pinned.results.handover?.status, 'needs_human');
-    // The edit goes; the Hand-over action hands it over (classic, still pinned).
+    assert.deepEqual([refused.state, refused.handoff_skipped?.code, refused.workflow_superseded], ['ready_for_human_review', 'checkout_dirty', undefined]);
+    const ended = await checkpointIn(jobs.dir('app', 'K-1'));
+    assert.deepEqual([ended.superseded, stepsOf(ended).slice(-2)], [undefined, ['commit/completed', 'handover/completed']]);
+    assert.equal(ended.results.handover?.status, 'needs_human');
+    // The edit goes; the Hand-over action hands it over.
     git(repo, 'checkout', '--', 'README.md');
     const handed = await runCli(env, ['handover', 'app', 'K-1']);
     assert.equal(handed.code, 0, handed.stdout + handed.stderr);
     await until('K-1 in the checkout', async () => (await jobs.read('app', 'K-1'))?.state === 'handed_over');
-    assert.equal((await jobs.read('app', 'K-1'))!.workflow_superseded, 'delivery');
+    assert.equal((await jobs.read('app', 'K-1'))!.workflow_superseded, undefined);
     assert.equal((await runCli(env, ['takeback', 'app', 'K-1'])).code, 0);
-    // K-2: handed over by the workflow, never pinned.
+    // K-2: handed over by the workflow.
     await putTask(env, repo, 'K-2', 'Cut off');
     await call(served, 'start', { workspace: 'app', ticket: 'K-2' });
     await until('K-2 in the checkout', async () => ['handed_over', 'needs_human', 'ready_for_human_review'].includes((await jobs.read('app', 'K-2'))?.state ?? ''));
@@ -1916,8 +1916,8 @@ test('the workflow engine over IPC, the hand-over: a refused one (the checkout h
     await stop(served);
   }
   const repaired = (await jobs.read('app', 'K-2'))!;
-  assert.deepEqual([repaired.state, repaired.handoff_skipped?.code, repaired.handover, repaired.workflow_superseded], ['ready_for_human_review', 'handover_interrupted', undefined, 'delivery']);
-  assert.equal((await checkpointIn(jobs.dir('app', 'K-2'))).superseded, 'delivery');
+  assert.deepEqual([repaired.state, repaired.handoff_skipped?.code, repaired.handover, repaired.workflow_superseded], ['ready_for_human_review', 'handover_interrupted', undefined, undefined]);
+  assert.equal((await checkpointIn(jobs.dir('app', 'K-2'))).superseded, undefined);
 });
 
 test('the workflow engine over IPC, the push: the full-OID and as-is guards refuse before anything is sent; a failed push stops (mr_push_failed) and Retry pushes; the combined create publishes in order (the push result, pushed with the MR, then its event); never pinned', async () => {
@@ -2003,12 +2003,12 @@ test('the workflow engine over IPC, the push: the full-OID and as-is guards refu
   }
 });
 
-test('a workflow job whose runner died during the commit: the restarted sf serve pins it (delivery, the attempt interrupted) before the classic recovery (mr_serve_restarted); Retry prepares it again on the classic engine', async () => {
+test('a workflow job whose runner died during the commit: the restarted sf serve marks its attempt interrupted and stops it (mr_serve_restarted); Retry commits again on the workflow, with the MR text there is', async () => {
   const env = await newEnv('runner-workflow-commit-cut', { ...WORKFLOW, SF_REVIEW: 'on', SF_GATE: 'codex', SF_GATE_LEVEL: 'auto', SF_CODEX: fakeCodex, SF_CLAUDE_REVIEW: 'ticket' });
   const repo = await newRepo(env, 'runner-workflow-commit-cut-repo', false);
   await saveRegistry({ workspaces: { app: { read_checkout: repo, work_checkout: repo, test_command: 'echo all tests passed' } } }, env.config);
   await putTask(env, repo, 'C-1', 'Commit cut');
-  await script(env, [{ write: { 'a.txt': '1\n' } }, mrTurn('C-1'), mrTurn('C-1')]);
+  await script(env, [{ write: { 'a.txt': '1\n' } }, mrTurn('C-1')]);
   await codexScript(env, [{ output: { verdict: 'clean', summary: 'Looks right.', items: [], accepted_sensitive: [] } }]);
   const jobs = new JobStore(env.state);
   const dir = jobs.dir('app', 'C-1');
@@ -2033,19 +2033,21 @@ test('a workflow job whose runner died during the commit: the restarted sf serve
   try {
     await until('the classic recovery', async () => (await jobs.read('app', 'C-1'))?.state === 'needs_human');
     const stopped = (await jobs.read('app', 'C-1'))!;
-    assert.deepEqual([stopped.error?.code, stopped.workflow_superseded], ['mr_serve_restarted', 'delivery']);
-    const pinned = await checkpointIn(dir);
-    assert.deepEqual([pinned.superseded, pinned.attempts[commit]!.disposition], ['delivery', 'interrupted']);
-    // An ordinary interrupted commit: no conflict record, so the delivery pin and not the conflict's recovery stop.
+    assert.deepEqual([stopped.error?.code, stopped.workflow_superseded], ['mr_serve_restarted', undefined]);
+    const marked = await checkpointIn(dir);
+    assert.deepEqual([marked.superseded, marked.attempts[commit]!.disposition], [undefined, 'interrupted']);
+    // An ordinary interrupted commit: no conflict record, so not the conflict's recovery stop.
     assert.equal(await exists(join(dir, 'commit-conflict.json')), false);
     const retried = await runCli(env, ['retry', 'app', 'C-1']);
     assert.equal(retried.code, 0, retried.stdout + retried.stderr);
-    await until('the classic preparation', async () => ['ready_for_human_review', 'needs_human'].includes((await jobs.read('app', 'C-1'))?.state ?? ''));
+    await until('the commit again', async () => ['ready_for_human_review', 'needs_human'].includes((await jobs.read('app', 'C-1'))?.state ?? ''));
   } finally {
     await stop(served);
   }
   const again = (await jobs.read('app', 'C-1'))!;
-  assert.deepEqual([again.state, again.error, again.workflow_superseded], ['ready_for_human_review', undefined, 'delivery']);
+  assert.deepEqual([again.state, again.error, again.workflow_superseded], ['ready_for_human_review', undefined, undefined]);
+  const done = await checkpointIn(dir);
+  assert.deepEqual([done.superseded, done.position.stepId, done.results.commit?.status, stepsOf(done).filter((step) => step.startsWith('commit/'))], [undefined, 'commit', 'pass', ['commit/interrupted', 'commit/completed']]);
 });
 
 test('the workflow engine over IPC, usage-limit resets: under the wait rule the reset reaches the job\'s runner, which marks it seen and holds (manual); a duplicate and a stale reset are skipped by the runner; Resume goes on through the gate', async () => {

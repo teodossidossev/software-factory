@@ -23,7 +23,7 @@ const AMENDS: [string, string[] | undefined][] = [['', undefined], ['with anothe
 for (const rebased of [false, true]) for (const [index, [how, amend]] of AMENDS.entries()) test(`a runner killed right after its commit${rebased ? ' was rebased onto the target' : ''}, before it was bound: a Retry ${amend === undefined ? `knows it as the factory's and ${rebased ? 'holds its other tree, and a Restart delivers' : 'delivers'}` : `refuses the commit amended by hand ${how}, and leaves it`}`, async () => {
   const mark = join(await mkdtemp(join(temp, 'cut-')), 'fired');
   const at = await claim(`proof-cut-commit-${rebased}-${index}`, 'P-30', [PASSED, PASSED], {
-    hold: true, turns: [mrTurn('P-30'), mrTurn('P-30'), ...AGAIN('P-30')], gates: 2,
+    hold: true, turns: [mrTurn('P-30'), ...AGAIN('P-30')], gates: 2,
     extra: { NODE_OPTIONS: `--import=${new URL('./support/fault.js', import.meta.url).href}`, SF_TEST_FAULT: 'event:base_preparation', SF_TEST_FAULT_MARK: mark, SF_TEST_FAULT_MODE: 'kill' },
   });
   try {

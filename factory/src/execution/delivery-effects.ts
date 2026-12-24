@@ -15,7 +15,7 @@ import { runGit } from '../git.js';
 import { worktreeTree } from '../guard.js';
 import type { Job, JobStore } from '../jobs.js';
 import { now } from '../jobs.js';
-import { commitAndRebase, commitOnPushedBranch, gitFailure, GIT_TIMEOUT_MS, isUnreviewedReport, messageText, type MrFailure, type OwnCommits, type Prepared, REBASE_ACTION } from '../mr.js';
+import { commitAndRebase, commitOnPushedBranch, gitFailure, GIT_TIMEOUT_MS, isUnreviewedReport, messageText, type MrFailure, type OwnCommits, type Prepared, REBASE_ACTION, worktreesOn } from '../mr.js';
 import type { Workspace } from '../registry.js';
 import { type DeliveryResultRef, recordDeliveryResult, resultGapLine } from '../review-result-store.js';
 import { attemptId, type DeliveryOutcome, deliveryResult, type DeliveryStep } from '../review-results.js';
@@ -349,8 +349,20 @@ export function commitEffect(jobs: JobStore, locks: Pick<LockPort, 'gitLocked'>,
   return commitAttempt(jobs, locks, job, cwd, attempt ?? openAttempt(), (own) => commitAndRebase(cwd, { ...input, onBase: input.onBase ?? cleanRecorder(jobs, job), ...(own !== undefined ? { own } : {}) }), input.targetCommit);
 }
 
+// Why nothing may be committed in the worktree now, as the commit's failure (its Retry commits once the branch is
+// back); undefined when it may. A commit resets and moves the branch HEAD is on: on another branch it would move the
+// user's, on none it would leave the job's branch behind, and with the job's branch checked out elsewhere too it would
+// move that checkout's branch under its files. Changes nothing. Only under the Git lock the commit is made under.
+async function misplaced(cwd: string, job: Job): Promise<Extract<Prepared, { kind: 'failed' }> | undefined> {
+  const on = (await runGit(cwd, ['symbolic-ref', '--quiet', '--short', 'HEAD'])).stdout.toString('utf8').trim();
+  const holders = await worktreesOn(cwd, job.branch);
+  const why = on !== job.branch ? `the job's worktree is on ${on === '' ? 'no branch' : on}, not on ${job.branch}` : holders.length > 1 ? `the branch ${job.branch} is checked out in your checkout` : undefined;
+  return why === undefined ? undefined : { kind: 'failed', failure: { code: 'mr_commit_failed', message: `Nothing was committed: ${why}. Switch it back, then retry.` } };
+}
+
 // One commit attempt (commitEffect's and recoveryCommitEffect's); target: the commit it is rebased
-// onto. A run that needs a design proof
+// onto. Nothing is committed while the worktree is misplaced, asked right before the commit and after the
+// design proof, whose own hold comes first. A run that needs a design proof
 // commits only the tree that proof passed, from where the factory left its branch, each commit
 // recorded before the branch holds it (provedCommit), and its commit is settled with it
 // (settleProved): the check, the commit, its settlement and its taking back are one hold of the Git lock.
@@ -358,7 +370,7 @@ async function commitAttempt(jobs: JobStore, locks: Pick<LockPort, 'gitLocked'>,
   let result: CommitEffectResult;
   try {
     const { prepared, settled } = await locks.gitLocked(job.workspace, async () => {
-      const made = await provedCommit(jobs, job, cwd, commit, target);
+      const made = await provedCommit(jobs, job, cwd, async (proved) => (await misplaced(cwd, job)) ?? commit(proved), target);
       return { prepared: made.prepared, settled: made.proved === undefined ? undefined : await settleProved(jobs, job, own, made.proved) };
     });
     if (settled !== undefined) {

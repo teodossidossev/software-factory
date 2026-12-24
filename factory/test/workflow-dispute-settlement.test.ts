@@ -389,8 +389,8 @@ describe('a dispute settled on the workflow engine', { concurrency: 8 }, () => {
       });
       await reached(w.jobs, isReady);
       assert.deepEqual(await counted(), [3, 2, 2]);
-      // The delivery's own rebuild of a tree changed after its checks pins the run, whatever settled it.
-      assert.deepEqual([(await jobOf(w)).workflow_superseded, Object.values((await checkpointOf(w)).continuations!).every((record) => record.continued_at !== null)], ['delivery', true]);
+      // The delivery's own rebuild of a tree changed after its checks stays on the workflow.
+      assert.deepEqual([(await jobOf(w)).workflow_superseded, Object.values((await checkpointOf(w)).continuations!).every((record) => record.continued_at !== null)], [undefined, true]);
     });
   });
 

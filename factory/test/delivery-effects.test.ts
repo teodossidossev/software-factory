@@ -276,6 +276,26 @@ test('commitEffect: ready with an id opened at entry or the supplied one; an emp
   assert.equal((await delivered(w.jobs)).length, count);
 });
 
+test('commitEffect with the worktree on another branch, on none, or the job\'s branch in the user\'s checkout too: failed with the reason, no branch, index or file changed; back in place it commits', async () => {
+  const w = await world('delivery-misplaced');
+  const input = { baseCommit: w.target, targetCommit: w.target, mrText: mrText() };
+  const locks = { gitLocked: <T>(_ws: string, work: () => Promise<T>) => work() };
+  const state = (): string[] => [git(w.repo, 'for-each-ref', '--format=%(refname) %(objectname)', 'refs/heads'), ...[w.repo, w.worktree].map((cwd) => git(cwd, 'status', '--porcelain', '--branch'))];
+  const misplaced = [
+    { away: () => git(w.worktree, 'switch', '-q', '-c', 'mine'), back: () => git(w.worktree, 'switch', '-q', BRANCH), why: `the job's worktree is on mine, not on ${BRANCH}` },
+    { away: () => git(w.worktree, 'switch', '-q', '--detach'), back: () => git(w.worktree, 'switch', '-q', BRANCH), why: `the job's worktree is on no branch, not on ${BRANCH}` },
+    { away: () => git(w.repo, 'checkout', '-q', '--ignore-other-worktrees', BRANCH), back: () => git(w.repo, 'switch', '-q', 'main'), why: `the branch ${BRANCH} is checked out in your checkout` },
+  ];
+  for (const { away, back, why } of misplaced) {
+    away();
+    const before = state();
+    assert.deepEqual(await commitEffect(w.jobs, locks, w.job, w.worktree, input), { kind: 'failed', failure: { code: 'mr_commit_failed', message: `Nothing was committed: ${why}. Switch it back, then retry.` } });
+    assert.deepEqual(state(), before);
+    back();
+    assert.deepEqual(await commitEffect(w.jobs, locks, w.job, w.worktree, input), { kind: 'ready' });
+  }
+});
+
 test('commitEffect records how Clean brought the change onto the target (base_preparation, a rebase without a landing): current, done, failed with the conflict\'s files; nothing when nothing was committed', async () => {
   const w = await world('delivery-base');
   const locks = { gitLocked: <T>(_ws: string, work: () => Promise<T>) => work() };

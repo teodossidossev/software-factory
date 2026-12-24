@@ -216,13 +216,13 @@ export function checkNotStarted(ports: Pick<WorkflowPorts, 'settings'>, job: Job
   }
 }
 
-// Whether the run, not pinned, has nothing outstanding: the cursor's attempt is completed, no attempt is
-// active, no decision is staged, no request waits or has its answer not carried out, no continuation is
-// open, and no hook failed.
+// Whether the run, not pinned, has nothing outstanding: the cursor's attempt has ended (completed, or
+// interrupted: a hand-over that was cut off and undone), no attempt is active, no decision is staged, no
+// request waits or has its answer not carried out, no continuation is open, and no hook failed.
 export function nothingOutstanding(checkpoint: WorkflowCheckpointV1): boolean {
   const { decisions, position, attempts, decision_requests: requests, continuations } = checkpoint;
   return checkpoint.superseded === undefined && decisions.pending === null
-    && position.attempt !== null && attempts[position.attempt]?.disposition === 'completed'
+    && position.attempt !== null && attempts[position.attempt] !== undefined
     && !Object.values(attempts).some((attempt) => attempt.disposition === 'active')
     && !Object.values(requests ?? {}).some((entry) => isPending(entry, requests) || (entry.consumed !== null && !entry.continued))
     && !Object.values(continuations ?? {}).some((continuation) => continuation.continued_at === null)
@@ -234,7 +234,7 @@ export function nothingOutstanding(checkpoint: WorkflowCheckpointV1): boolean {
 function completed(checkpoint: WorkflowCheckpointV1): boolean {
   const last = checkpoint.decisions.last?.decision;
   return last !== undefined && last.kind === 'advance' && last.to === null && last.rule.kind === 'complete' && samePosition(last.source, positionOf(checkpoint))
-    && nothingOutstanding(checkpoint);
+    && checkpoint.attempts[checkpoint.position.attempt ?? '']?.disposition === 'completed' && nothingOutstanding(checkpoint);
 }
 
 // The checkpoint's current results as a re-entry leaves them (the landing's Fix, or a change the user

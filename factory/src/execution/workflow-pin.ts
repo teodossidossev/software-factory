@@ -93,13 +93,12 @@ export async function pinGuardFix(ports: WorkflowPorts, job: Job): Promise<Job> 
   return pinned.workflow_superseded === undefined ? job : { ...job, workflow_superseded: pinned.workflow_superseded };
 }
 
-// sf serve's pin of a workflow job whose interrupted delivery step (a commit, a hand-over, a push)
-// the classic recovery takes (mr_serve_restarted, the hand-over's repair), with no runner running
-// it: under the job's runner lock, taken for the change (a runner that holds it owns the job, and its
-// pickup pins it), the checkpoint's active delivery attempt marked interrupted, then superseded
-// (delivery) and job.json's mirror; the job as written. A classic or pinned run is returned as it
-// is. Only under the operation lock.
-export async function pinDelivery(ports: WorkflowPorts, job: Job): Promise<Job> {
+// A workflow job's delivery step (a commit, a hand-over, a push) that was cut off with no runner running it:
+// under the job's runner lock, taken for the change (a runner that holds it owns the job), the checkpoint's
+// active delivery attempt marked interrupted, then what follows (the pin of a landing's); the job as that
+// leaves it. sf serve's pickup marks it before the classic recovery (mr_serve_restarted, the hand-over's
+// repair), and the run goes on from there. A classic or pinned run is returned as it is. Only under the operation lock.
+export async function interruptDelivery(ports: WorkflowPorts, job: Job, then: () => Promise<Job> = () => Promise.resolve(job)): Promise<Job> {
   if (job.workflow_superseded !== undefined || runEngine(ports.settings.engine ?? jobEngine, job) !== 'workflow') {
     return job;
   }
@@ -116,8 +115,11 @@ export async function pinDelivery(ports: WorkflowPorts, job: Job): Promise<Job> 
     if (checkpoint !== undefined && checkpoint.superseded === undefined && record?.disposition === 'active' && snapshot !== undefined && isDeliveryStep(snapshot.payload.workflow, record.stepId)) {
       await store.interruptAttempt(attempt!, {});
     }
-    return await pinClassic(ports, job, 'delivery');
+    return await then();
   } finally {
     await taken.held.release();
   }
 }
+
+// The run of a landing's push that was cut off pinned to classic (delivery), its interrupted attempt marked first.
+export const pinDelivery = (ports: WorkflowPorts, job: Job): Promise<Job> => interruptDelivery(ports, job, () => pinClassic(ports, job, 'delivery'));

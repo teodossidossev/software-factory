@@ -47,7 +47,7 @@ import { continueCommandChecks, retriedCheck } from '../src/execution/workflow-c
 import type { WorkflowCheckpointV1 } from '../src/workflow-checkpoint-schema.js';
 import { workflowSnapshotDigest, type WorkflowSnapshotV1, writeWorkflowSnapshot } from '../src/workflow-snapshot.js';
 import type { SDKResultMessage } from '@anthropic-ai/claude-agent-sdk';
-import { commitConflictIdle, CONFLICT_ROUTES, conflictFailure, enterCommitConflict, readConflictRecord } from '../src/execution/workflow-commit-conflict.js';
+import { commitConflictIdle, conflictFailure, enterCommitConflict, readConflictRecord } from '../src/execution/workflow-commit-conflict.js';
 import { commandFacts } from '../src/execution/workflow-dispatch-adapters.js';
 import { attemptSessions, pendingOf, refusalProvesZero, settleSessions } from '../src/execution/workflow-sessions.js';
 import { admitConflictTurn, refuseConflictHold } from '../src/turn-admission.js';
@@ -681,7 +681,7 @@ test('Accept over an unavailable check: hidden on a workflow job\'s row (shown o
   }
 });
 
-test('sf serve pins a workflow job only before the classic recovery of an interrupted delivery step (the commit), under the runner lock it takes, the attempt marked interrupted; MR preparation\'s checks are replayed instead; a live owner\'s job is left', async () => {
+test('sf serve marks a workflow job\'s interrupted delivery step (the commit) under the runner lock it takes, before the classic recovery stops the job, and pins nothing; MR preparation\'s checks are replayed instead; a live owner\'s job is left', async () => {
   const { jobs, ports } = await workflowPorts(workflowAll);
   const usage = { claude_usd: { total: 0, complete: true }, codex_tokens: { total: 0, complete: true } };
   // A job whose cursor is at the step given, its attempt begun.
@@ -705,14 +705,13 @@ test('sf serve pins a workflow job only before the classic recovery of an interr
   // A live owner's job is left to that runner.
   assert.equal(await servePickup(ports, committing, true), committing);
   const picked = await servePickup(ports, committing, false);
-  assert.equal(picked?.workflow_superseded, 'delivery');
+  assert.equal(picked?.workflow_superseded, undefined);
   const store = await checkpointStore(ports, committing);
-  const pinned = (await store.load())!;
-  assert.deepEqual([pinned.superseded, pinned.attempts[pinned.position.attempt!]!.disposition], ['delivery', 'interrupted']);
+  const marked = (await store.load())!;
+  assert.deepEqual([marked.superseded, marked.attempts[marked.position.attempt!]!.disposition], [undefined, 'interrupted']);
   assert.equal(await exists(lockPath(jobs.dir('app', 'M-1'))), false);
-  // Pinned: nothing moves it back, the selector notwithstanding.
-  assert.equal(runEngine(workflowAll, picked!), 'classic');
-  // MR preparation's checks: not pinned, its runner replays them.
+  assert.equal(runEngine(workflowAll, picked!), 'workflow');
+  // MR preparation's checks: its runner replays them.
   const checking = await at('M-2', 'mr_prep');
   assert.equal(await servePickup(ports, checking, false), checking);
   assert.equal((await (await checkpointStore(ports, checking)).load())!.superseded, undefined);
@@ -720,7 +719,7 @@ test('sf serve pins a workflow job only before the classic recovery of an interr
   assert.equal(await workflowReplay(ports, committing), false);
 });
 
-test('a commit that does not succeed (a conflict turn, a review again) goes the classic way: the gate completes its attempt with that status and pins the run (delivery), ADR 0006\'s delivery exception', async () => {
+test('a commit that does not succeed: the gate completes its attempt with that status, decides nothing and pins nothing; its classic outcome stands (ADR 0006\'s delivery exception)', async () => {
   const { jobs, ports } = await workflowPorts(workflowAll);
   const preparing = job('K-9', { state: 'preparing_mr', iteration: 1, worktree: '/work/app' });
   await jobs.write(preparing);
@@ -734,17 +733,17 @@ test('a commit that does not succeed (a conflict turn, a review again) goes the 
     await store.initialize(position, { facts: {}, results: {}, usage, now: 0, edgeCapSettings: {} });
     const attempt = (await store.beginAttempt(position, '2026-11-08T11:00:00.000Z', [])).position.attempt!;
     const answer = await new WorkflowSteps(ports).gate(preparing, 'commit', { status: 'needs_human' });
-    // The classic continuation runs (go), on a pinned run.
-    assert.deepEqual([answer.go, answer.job.workflow_superseded], [true, 'delivery']);
-    assert.equal((await jobs.read('app', 'K-9'))!.workflow_superseded, 'delivery');
-    const pinned = (await store.load())!;
-    assert.deepEqual([pinned.superseded, pinned.attempts[attempt]!.disposition, pinned.results.commit?.status], ['delivery', 'completed', 'needs_human']);
+    // The classic continuation runs (go), the run still the workflow's.
+    assert.deepEqual([answer.go, answer.job.workflow_superseded], [true, undefined]);
+    assert.equal((await jobs.read('app', 'K-9'))!.workflow_superseded, undefined);
+    const ended = (await store.load())!;
+    assert.deepEqual([ended.superseded, ended.attempts[attempt]!.disposition, ended.results.commit?.status, ended.position.attempt, ended.decisions], [undefined, 'completed', 'needs_human', attempt, { pending: null, last: null, applied: [] }]);
   } finally {
     await held.held.release();
   }
 });
 
-test('a successful hand-over whose result cannot be bound: the classic outcome stands (ADR 0006\'s delivery exception) through the real Core.transition: handed_over, pinned (delivery), its record kept', async () => {
+test('a successful hand-over whose result cannot be bound: the classic outcome stands (ADR 0006\'s delivery exception) through the real Core.transition: handed_over, its record kept, the run at its completed end', async () => {
   const root = await mkdtemp(join(tmpdir(), 'sf-execution-handover-'));
   roots.push(root);
   // The job's checkout: main, and the job's branch with its one prepared commit.
@@ -792,10 +791,10 @@ test('a successful hand-over whose result cannot be bound: the classic outcome s
       },
     }, preparing, repo, workspace, 'feat(K-8): Hand it over\n\nThe change.\n');
     const done = (await core.jobs.read('app', 'K-8'))!;
-    assert.deepEqual([done.state, done.error, done.workflow_superseded, done.handover, handedOver], ['handed_over', undefined, 'delivery', record, 1]);
-    const pinned = (await store.load())!;
-    assert.equal(pinned.superseded, 'delivery');
-    assert.equal(pinned.attempts[commit]!.resultRef?.step, 'commit');
+    assert.deepEqual([done.state, done.error, done.workflow_superseded, done.handover, handedOver], ['handed_over', undefined, undefined, record, 1]);
+    const ended = (await store.load())!;
+    assert.deepEqual([ended.superseded, ended.position.stepId, ended.results.handover?.status, (ended.decisions.last?.decision as { rule?: unknown } | undefined)?.rule], [undefined, 'handover', 'pass', { kind: 'complete' }]);
+    assert.equal(ended.attempts[commit]!.resultRef?.step, 'commit');
   } finally {
     await held.held.release();
   }
@@ -1462,7 +1461,7 @@ test('an undeclared command its classic handler refuses before any change (Retry
   }
 });
 
-test('sf serve\'s delivery pin: left to a runner that holds the job\'s lock, nothing pinned; pinned (delivery) under the lock it takes otherwise; a classic job left', async () => {
+test('the pin of a cut-off landing: left to a runner that holds the job\'s lock, nothing pinned; pinned (delivery) under the lock it takes otherwise; a classic job left', async () => {
   const { jobs, ports } = await workflowPorts(workflowAll);
   const ready = job('A-9', { state: 'ready_for_human_review', iteration: 1, worktree: '/work/app' });
   await jobs.write(ready);
@@ -1612,6 +1611,9 @@ async function conflictedWorktree(options: { twice?: boolean; linked?: boolean; 
   return { cwd, base, head, tree, target };
 }
 
+// The stock Say routes of a conflict, which its resolution does not need.
+const CONFLICT_ROUTES = ['say_mr_conflict_implement', 'say_mr_conflict_fix'] as const;
+
 // The classic template frozen with the stock conflict Say routes given (both by default), its limits as given.
 // infrastructureBinding: an infrastructure decision binding frozen too (the user's hold for an infrastructure stop).
 async function frozenConflict(jobs: JobStore, ticket: string, routes: readonly string[] = CONFLICT_ROUTES, limits: Partial<WorkflowSnapshotV1['workflow']['limits']> = {}, infrastructureBinding = false): Promise<void> {
@@ -1704,7 +1706,7 @@ function conflictDeps(ports: WorkflowPorts) {
   };
 }
 
-test('Commit\'s conflict entry: proved (verified classic snapshot with both stock routes, an in-progress rebase with unmerged files, the active commit attempt\'s needs_human rebase conflict result), the record written and the result bound, the attempt left active with Claude expected; without both routes the classic path; missing or mismatched proof stops at workflow_recovery_invalid', async () => {
+test('Commit\'s conflict entry: proved (a verified snapshot, an in-progress rebase with unmerged files, the active commit attempt\'s needs_human rebase conflict result), the record written and the result bound, the attempt left active with Claude expected, with the stock Say routes of a conflict and without them; missing or mismatched proof stops at workflow_recovery_invalid', async () => {
   const at = await atCommit('CC-1');
   try {
     assert.equal(await at.enter(), 'entered');
@@ -1724,15 +1726,24 @@ test('Commit\'s conflict entry: proved (verified classic snapshot with both stoc
   } finally {
     await at.release();
   }
-  // A snapshot missing either route, or both: the classic path, nothing written.
+  // A snapshot missing either route, or both: entered as well (a message at the conflict's stop enters an Implementer step).
   for (const [ticket, routes] of [['CC-2a', ['say_mr_conflict_fix']], ['CC-2b', ['say_mr_conflict_implement']], ['CC-2c', []]] as const) {
-    const classic = await atCommit(ticket, { routes });
+    const without = await atCommit(ticket, { routes });
     try {
-      assert.equal(await classic.enter(), 'classic', ticket);
-      assert.deepEqual([(await readConflictRecord(classic.dir)).kind, (await classic.store.load())!.attempts[classic.attempt]!.adapterAttempt, inProgress(classic.repo.cwd)], ['none', undefined, true], ticket);
+      assert.equal(await without.enter(), 'entered', ticket);
+      assert.deepEqual([(await readConflictRecord(without.dir)).kind, (await without.store.load())!.attempts[without.attempt]!.adapterAttempt, inProgress(without.repo.cwd)], ['valid', without.attempt, true], ticket);
     } finally {
-      await classic.release();
+      await without.release();
     }
+  }
+  // No rebase in progress: the conflict is not proved.
+  const over = await atCommit('CC-2h');
+  try {
+    execFileSync('git', ['rebase', '--abort'], { cwd: over.repo.cwd });
+    assert.equal(await over.enter(), 'stopped');
+    assert.deepEqual([(await over.jobs.read('app', 'CC-2h'))!.error?.code, (await readConflictRecord(over.dir)).kind], ['workflow_recovery_invalid', 'none']);
+  } finally {
+    await over.release();
   }
   // A workflow run whose snapshot does not verify: never the classic turn; the recovery stop.
   const unverified = await atCommit('CC-2d');

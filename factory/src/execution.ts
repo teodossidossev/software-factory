@@ -262,7 +262,8 @@ export class Execution implements RunnerWork {
       settleFix: (job: Job, content: string, ledger: LedgerEntry[], round?: RoundFix) => (round === undefined ? turns.fix(job, content, { ledger, fromStop: true, byUser: true }, { by: { command: 'settle', actor: 'user' } })
         : turns.fix(job, content, { ledger, fromStop: true, counts: round.counts }, round.note)),
       savedRound: (job: Job) => reviews.savedRound(job),
-      resumeRound: (job: Job) => reviews.startReview(job),
+      // Unless the pickup's own replay started it already (a change published at the commit for a review).
+      resumeRound: async (job: Job) => (sessions.reviews.has(`${job.workspace}/${job.ticket}`) ? undefined : reviews.startReview(job)),
       // An open stock continuation's classic handler run again under it (its effects found by its key).
       replay: (job: Job, key: string, request: Exclude<RunnerRequest, { kind: 'turn' }>) => core.continueOnFirstChange(job, key, () => control.apply(request)),
       // A consumed decision's classic route run again as the dispatch runs it live (replayClassicRoute).

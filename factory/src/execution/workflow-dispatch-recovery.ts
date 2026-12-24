@@ -17,9 +17,9 @@
 // superseded is repaired on job.json first; then src/workflow-recovery.ts's recoverWorkflow replays
 // the checkpoint (an interrupted attempt replaced without a failure, a join's settled children
 // kept, usage settled once per attempt, a decision staged and applied once per ID). An interrupted
-// delivery step is marked interrupted and the run pinned (delivery), then left to the classic
-// recovery (mr_serve_restarted, the hand-over's repair, the push's recorded state): no intent, no
-// receipt, never a new push, never a new attempt. A stock command edge's continuation a cut left
+// delivery step is marked interrupted, then left to the classic recovery (mr_serve_restarted, the
+// hand-over's repair, the push's recorded state), after which the run goes on: no intent, no
+// receipt, never a new push, never a new attempt here. A stock command edge's continuation a cut left
 // behind is picked up first, at any state (src/execution/workflow-continuations.ts's
 // pickUpContinuations), but for a message whose turn ended at an agent's hold: it waits there (heldStep).
 // A working job whose applied message is lost stops instead of running its turn again without it
@@ -27,8 +27,8 @@
 //
 // The pin: every classic handler that changes a workflow job, after its guards and before it
 // changes anything, records the checkpoint's superseded and mirrors it on job.json
-// (workflow_superseded): a quick fix, a move, the classic recovery of an interrupted delivery step
-// (the runner's pickup, or sf serve's under the job's runner lock it takes for the change), and a
+// (workflow_superseded): a quick fix, a move, the recovery of a landing or its push that was cut off
+// (workflow-landing-recovery.ts, under the job's runner lock it takes for the change), and a
 // command the workflow misses (undeclared, or no edge of it matches; at its classic handler's first
 // change of the job's files, Core.pinOnFirstChange). A Guard Fix that the MR preparation of such a
 // command selects pins the run itself, before it is written (delivery, pinGuardFix); any other Guard
@@ -72,10 +72,10 @@ import { publishHookStop } from './workflow-hook-holds.js';
 import { withJournal } from './continuation-journal.js';
 import { carriedReplay, guardedReplay, repairHeldPin, resumeGuardFix } from './workflow-dispatch-pickup.js';
 import { visualOutcome } from './workflow-visual.js';
-import { dismissedToCommit, replayTriage } from './workflow-last-review-triage.js';
+import { commitDue, dismissedToCommit, replayTriage } from './workflow-last-review-triage.js';
 import { decisionContinuations, type SettlementAdapters, type SettlementContinuations } from './workflow-dispute-settlement.js';
 import { resumeSettlements } from './workflow-settlement-handoff.js';
-import { conflictPickup } from './workflow-commit-conflict.js';
+import { conflictPickup, enterReview } from './workflow-commit-conflict.js';
 import { refuseConflictHold } from '../turn-admission.js';
 import { atHeldReview, heldReviewReplay, pickUpReview, settledOrRenewed } from './workflow-design-proof.js';
 import type { HeldCommand } from './agent-holds.js';
@@ -319,14 +319,18 @@ export class WorkflowRecovery implements WorkflowSide {
 
   // The checkpoint replayed as the lock's owner (src/workflow-recovery.ts's recoverWorkflow), with the
   // steps run by the classic parts (ownedElsewhere: an attempt they run is never replaced, none is
-  // allocated; a delivery step that did not complete is marked interrupted and the run pinned, its
-  // mirror written, and the classic recovery has it: serve's recover stops it as mr_serve_restarted
-  // or repairs the hand-over); then what it decided is published once: a stop it holds, or the last
+  // allocated; a delivery step that did not complete is marked interrupted, and the classic recovery
+  // has it: serve's recover stops it as mr_serve_restarted or repairs the hand-over; a commit that is
+  // due begins); then what it decided is published once: a stop it holds, or the last
   // decision of a command a crash left unpublished. manualReset: the user's Resume, which releases a
   // manual reset's hold at the position. Only under the operation lock.
   async #replay(job: Job, recovery: Recovery, manualReset = false): Promise<void> {
     if (await pickUpReview(this.#ports, job, recovery, this.#adapters.replayVisual)) return; // a completed Design review: its hold published, or its gate gone on from
     const workflow = recovery.snapshot.payload.workflow;
+    if (job.state === 'awaiting_review' && isDeliveryStep(workflow, recovery.checkpoint!.position.stepId)) {
+      await enterReview(this.#ports, job); // a change published at Commit for a review, cut before the round was entered: the runner's resume starts it
+      return;
+    }
     const now = Date.now();
     // A recorded session is usable while the job's own (sessionUsable) and, on a workflow claim, this run's scratch owns it (ownedImplementerSession).
     const owned = job.engine === 'workflow' ? await ownedImplementerSession(this.#store.jobs.dir(job.workspace, job.ticket), job) : undefined;
@@ -350,10 +354,11 @@ export class WorkflowRecovery implements WorkflowSide {
     }
     const current = (await this.#store.jobs.read(job.workspace, job.ticket)) ?? job;
     const last = outcome.checkpoint.decisions.last;
-    if (outcome.kind === 'dispatch' && current.state === 'preparing_mr' && dismissedToCommit(workflow, outcome.checkpoint) && this.#adapters.replayPreparation !== undefined) {
-      // A dismissal's MR preparation cut off before its MR text's gate began the commit: it goes on (settled checks skipped), and
-      // that gate begins the commit's attempt; never begun here, where the classic recovery would take it for an interrupted delivery.
-      await this.#adapters.replayPreparation(current);
+    const commits = dismissedToCommit(workflow, outcome.checkpoint) ? this.#adapters.replayPreparation : this.#adapters.replayVisual;
+    if (outcome.kind === 'dispatch' && current.state === 'preparing_mr' && commitDue(workflow, outcome.checkpoint) && commits !== undefined) {
+      // A dismissal's MR preparation cut off before its MR text's gate began the commit goes on (settled checks skipped); a Retry's commit
+      // likewise, with the MR text there is. That gate begins the commit's attempt: begun here, a later cut would be an interrupted delivery's.
+      await commits(current);
       return;
     }
     if (outcome.kind === 'dispatch' && ['working', 'awaiting_review', 'preparing_mr'].includes(current.state)) {
@@ -419,8 +424,7 @@ export class WorkflowRecovery implements WorkflowSide {
       // The turn's decision (the review round) was applied but its publication cut off: published now.
       await this.#adapters.republishTurn(current);
     } else if (outcome.kind === 'delivery_interrupted') {
-      // Recovery pinned the run (delivery): job.json mirrors it, and the classic recovery has the step.
-      await this.#repairMirror(current, outcome.checkpoint);
+      return; // its attempt is marked interrupted: sf serve's recovery has the job (mr_serve_restarted, the hand-over's repair)
     } else if (outcome.kind === 'needs_human' || outcome.kind === 'proof_lost') {
       await stopInvalidRecovery(this.#ports, current);
     } else if ((outcome.kind === 'human_stop' || outcome.kind === 'cost_stop') && last !== null) {

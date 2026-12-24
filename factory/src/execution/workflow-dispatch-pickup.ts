@@ -4,8 +4,10 @@
 // (src/execution/workflow-dispatch-recovery.ts); where it goes on after a Retry at a failed step of MR
 // preparation is put back here (putPreparationBack).
 import { FactoryError } from '../errors.js';
+import { checkBranchFree } from '../handoff.js';
 import { type Job, now } from '../jobs.js';
 import type { LedgerEntry } from '../ledger.js';
+import { abortRebase } from '../mr.js';
 import { positionOf } from '../workflow-checkpoint.js';
 import type { WorkflowCheckpointV1 } from '../workflow-checkpoint-schema.js';
 import { place } from '../workflow-graph.js';
@@ -22,12 +24,13 @@ import { implementerStep, PICKUP_STATES, RECOVERY_INVALID, type Recovery, stopIn
 import { settleActive } from './workflow-sessions.js';
 import { carryingDecisions, pickUpHeld, restoreDecisionHold } from './workflow-decisions.js';
 import { publishHookStop } from './workflow-hook-holds.js';
-import { pinDelivery } from './workflow-pin.js';
+import { interruptDelivery } from './workflow-pin.js';
 import type { Admit } from './workflow-batch-admission.js';
 import { conflictPickup, conflictRecorded } from './workflow-commit-conflict.js';
 import { tryLock } from '../pid-lock.js';
 import { lockPath } from '../runner.js';
 import { pendingGuardFix } from './continuation-effects.js';
+import { commitDue } from './workflow-last-review-triage.js';
 import { guardedRetryAt } from './workflow-guarded-retry.js';
 
 // The classic turn of a working job sent again, as Resume sends it: session resume, "Continue where
@@ -154,9 +157,9 @@ async function runnersGuardFix(ports: WorkflowPorts, job: Job): Promise<boolean>
 // running one whose recovery data is invalid stops (undefined: handled). Otherwise the job the
 // classic handling goes on with, since the classic parts run the steps: a valid job's mirror of its
 // checkpoint's superseded that a crash lost is repaired; a failed hook's durable stop is published
-// (a hold staged with it, or the native hook_failed) before anything else is replayed; an
-// interrupted MR preparation (mr_serve_restarted) and a cut-off hand-over (its repair, whatever the
-// recovery data says) are pinned first (delivery); a working job whose turn died needs the user
+// (a hold staged with it, or the native hook_failed) before anything else is replayed; a commit's or a
+// hand-over's attempt that was cut off is marked interrupted before its classic recovery
+// (mr_serve_restarted, the hand-over's repair); a working job whose turn died needs the user
 // (serve_restarted); a job awaiting review gets a runner, which recovers the workflow when it takes
 // the lock, under startRunners false at the catch-up. First, a Guard Fix's turn its journal owes is
 // the runner's alone (runnersGuardFix: handled), and a held job's lost pin mirror is written
@@ -174,7 +177,7 @@ export async function servePickup(ports: WorkflowPorts, job: Job, owned: boolean
     return conflict === 'stopped' ? undefined : job;
   }
   if (job.handover !== undefined && job.handover.step !== null) {
-    return pinDelivery(ports, job);
+    return interruptDelivery(ports, job);
   }
   if (job.state === 'needs_human') {
     return pickUpHeld(ports, await repairHeldPin(ports, job));
@@ -205,11 +208,11 @@ export async function servePickup(ports: WorkflowPorts, job: Job, owned: boolean
   if (checkpoint !== undefined && (await restoreDecisionHold(ports, job, checkpoint, false))) { // a staged request holds before any classic stop or pin
     return (await ports.store.jobs.read(job.workspace, job.ticket)) ?? job;
   }
-  // Only an interrupted delivery step (commit, hand-over, push) goes the classic way, pinned; an
-  // interrupted check or MR text turn is its runner's to replay (workflowReplay).
+  // An interrupted delivery step (commit, hand-over, push) is never replayed: its attempt is marked, and the
+  // classic stop follows; an interrupted check or MR text turn is its runner's to replay (workflowReplay).
   const cursor = checkpoint?.position.stepId;
   const workflow = (await readVerifiedSnapshot(ports.store.jobs.dir(job.workspace, job.ticket)))?.payload.workflow;
-  return job.state === 'preparing_mr' && cursor !== undefined && workflow !== undefined && isDeliveryStep(workflow, cursor) ? pinDelivery(ports, job) : job;
+  return job.state === 'preparing_mr' && cursor !== undefined && workflow !== undefined && isDeliveryStep(workflow, cursor) ? interruptDelivery(ports, job) : job;
 }
 
 // sf serve's side of conflictPickup: a job whose folder holds a conflict record is stopped as the owner of its runner lock
@@ -238,7 +241,7 @@ async function servedConflict(ports: WorkflowPorts, job: Job): Promise<'none' | 
 // or fix), the review round a turn's applied decision began (its publication cut off), MR
 // preparation's group (a check or the MR text turn); or the initial run whose first turn still waits
 // at the queue's head (no checkpoint yet: the runner takes the turn). An interrupted delivery step is
-// never replayed (servePickup pins it), nor a run a failed hook stopped (servePickup publishes its stop).
+// never replayed (servePickup marks it), nor a run a failed hook stopped (servePickup publishes its stop).
 // Only under the operation lock.
 export async function workflowReplay(ports: WorkflowPorts, job: Job): Promise<boolean> {
   if ((job.state !== 'working' && job.state !== 'preparing_mr') || job.workflow_superseded !== undefined || runEngine(ports.settings.engine ?? jobEngine, job) !== 'workflow') {
@@ -258,8 +261,8 @@ export async function workflowReplay(ports: WorkflowPorts, job: Job): Promise<bo
   const attempt = checkpoint.position.attempt;
   if (attempt === null || checkpoint.attempts[attempt]?.disposition === 'completed') {
     // A decision still to apply or whose next attempt was never begun (the gate or the runner cut
-    // off): the runner's recovery applies it and begins that attempt; never at a delivery step.
-    return !isDeliveryStep(workflow, cursor);
+    // off): the runner's recovery applies it and begins that attempt; at a delivery step the commit alone (commitDue).
+    return !isDeliveryStep(workflow, cursor) || (job.state === 'preparing_mr' && commitDue(workflow, checkpoint));
   }
   if (job.state === 'preparing_mr') {
     // A check or the MR text turn of MR preparation, the last review or the evidence check a gate was
@@ -297,12 +300,10 @@ export function resumeGuardFix(ports: WorkflowPorts, scope: { workspace: string;
 // Whether the job stands at a stop of MR preparation that a repeat may cure and whose Retry neither a
 // command edge nor another route takes: a code of MR_RETRY_CODES (no guarded stop and no agent's hold is
 // among them), but not a check that could not run (its command edge: e2e_unavailable, and
-// tests_unavailable unless the workspace had no test command, where no run exists: NO_TEST_COMMAND), and
-// not at a delivery step (the commit, the hand-over).
-export function atPreparationStop(job: Job, workflow: EffectiveWorkflow, checkpoint: WorkflowCheckpointV1): boolean {
+// tests_unavailable unless the workspace had no test command, where no run exists: NO_TEST_COMMAND).
+export function atPreparationStop(job: Job): boolean {
   const code = job.state === 'needs_human' ? job.error?.code : undefined;
-  return code !== undefined && MR_RETRY_CODES.includes(code) && code !== 'e2e_unavailable' && (code !== 'tests_unavailable' || job.error!.message === NO_TEST_COMMAND)
-    && !isDeliveryStep(workflow, checkpoint.position.stepId);
+  return code !== undefined && MR_RETRY_CODES.includes(code) && code !== 'e2e_unavailable' && (code !== 'tests_unavailable' || job.error!.message === NO_TEST_COMMAND);
 }
 
 // The stop of a workflow job whose workspace has no test command (ADR 0006: the required tests check
@@ -311,7 +312,8 @@ export function atPreparationStop(job: Job, workflow: EffectiveWorkflow, checkpo
 export const NO_TEST_COMMAND = 'The workspace has no test command, so the required tests check cannot be met on the workflow engine. Add a test_command to the workspace and run sf retry, or roll the workspace back to classic.';
 
 // The handler of the step such a stop's Retry runs again once the preparation had begun, whatever step
-// the position stands at; any other stop's runs the step at the position.
+// the position stands at; any other stop's runs the step at the position, and at a delivery step the
+// commit, also for a hand-over that did not succeed: a commit begins from the job's base every time.
 const RETRIED_STEP: Readonly<Record<string, string>> = { dashboard_screenshots_missing: 'dashboard_screenshots', last_review_failed: 'last_review' };
 
 // Whether Clean's gate goes on from the position as it stands: Clean or the simplification pass active,
@@ -330,6 +332,20 @@ function cleanGoesOn(job: Job, workflow: EffectiveWorkflow, { position: { stepId
   return endsHere(workflow, stepId, 'prepare') || Object.values(continuations ?? {}).some((record) => record.route === 'workflow' && record.destination_attempt === attempt);
 }
 
+// The worktree of a Retry that commits again, before it leaves its stop. It passes no Clean, so what Clean does first is
+// done here: the Retry is refused while the user's checkout holds the branch or the worktree is on another one
+// (branch_in_checkout, before anything changes), and a rebase that a cut left in progress is aborted (the commit starts
+// from the base), the branch checked again on what it leaves. A branch switched after this is the commit's own to find
+// (delivery-effects.ts's commitAttempt). Under the workspace's Git lock.
+async function readyToCommit(ports: WorkflowPorts, job: Job): Promise<void> {
+  const workspace = await ports.settings.resolve?.(job.workspace);
+  await ports.locks.gitLocked(job.workspace, async () => {
+    const free = async (): Promise<void> => (workspace === undefined ? undefined : checkBranchFree(workspace.workCheckout, job.worktree, job.branch, job.ticket));
+    await free();
+    await ((await abortRebase(job.worktree!)) ? free() : undefined);
+  });
+}
+
 // The position of a job at such a stop put back at the step its Retry runs again (agent-holds.ts's
 // leaveHold; clean: Clean itself), its old attempt closed (one still active, a group's children first:
 // the sessions charged once, then interrupted), a decision a cut left staged and the results from that
@@ -342,12 +358,13 @@ function cleanGoesOn(job: Job, workflow: EffectiveWorkflow, { position: { stepId
 // Retry puts the position back again. Only under the operation lock.
 export async function putPreparationBack(ports: WorkflowPorts, job: Job, workflow: EffectiveWorkflow, store: Recovery['store'], checkpoint: WorkflowCheckpointV1, clean: boolean): Promise<void> {
   const placed = place(workflow.flow);
-  const handler = clean ? 'clean' : RETRIED_STEP[job.error!.code];
-  const named = handler === undefined ? undefined : placed.find(({ node }) => stepHandler(workflow, node.id) === handler);
   const { stepId, attempt } = checkpoint.position;
+  const handler = clean ? 'clean' : RETRIED_STEP[job.error!.code] ?? (isDeliveryStep(workflow, stepId) ? 'commit' : undefined);
+  const named = handler === undefined ? undefined : placed.find(({ node }) => stepHandler(workflow, node.id) === handler);
   const active = attempt !== null && checkpoint.attempts[attempt]?.disposition === 'active';
   const staged = checkpoint.decisions.pending?.id;
   const message = staged === undefined ? undefined : checkpoint.continuations?.[staged]?.input;
+  await (handler === 'commit' ? readyToCommit(ports, job) : undefined);
   if (message !== undefined) {
     await withdrawStaged(store, ports.store.jobs.dir(job.workspace, job.ticket), staged!, message);
   }

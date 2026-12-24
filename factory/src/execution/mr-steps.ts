@@ -58,7 +58,7 @@ import { checkpointStore, pinClassic, pinGuardFix } from './workflow-dispatch-re
 import { admittedLaunch, launchOrStop } from './workflow-stock-launch.js'; // the budget admission of the command checks and the MR text turn
 import { settledBeforeStop } from './workflow-budget.js';
 import { checkPushOids, readyStep } from './workflow-dispatch-adapters.js';
-import { commitConflictIdle, conflictFailure, enterCommitConflict, workflowConflictOwned } from './workflow-commit-conflict.js';
+import { commitConflictIdle, conflictFailure, enterCommitConflict, enterReview, workflowConflictOwned } from './workflow-commit-conflict.js';
 import { refuseConflictHold } from '../turn-admission.js';
 import { MrScreen } from './mr-screen.js';
 
@@ -211,7 +211,7 @@ export class MrPart {
         return;
       }
       const prepared = guarded.kind === 'done' ? (guarded.value as Awaited<ReturnType<typeof commitEffect>>) : await commit(job, cwd, commitInput, gated?.attempt);
-      // A proved conflict of a workflow run with the stock conflict Say routes stays at Commit (workflow-commit-conflict.ts); any other commit that did not succeed goes the classic way (the gate pins the run).
+      // A workflow run's proved conflict stays at Commit (workflow-commit-conflict.ts); any other commit that did not succeed ends its step, and its classic outcome below stands.
       const atCommit = prepared.kind === 'conflict' ? await enterCommitConflict(this.#workflowPorts(), job, cwd, { attempt: gated?.attempt, files: prepared.files, targetRef: live.mr?.targetRef ?? job.base, targetCommit }) : 'classic';
       if (atCommit === 'stopped') return;
       if ((prepared.kind !== 'ready' && atCommit === 'classic' ? await this.#settings.steps?.gate(job, 'commit', { status: prepared.kind === 'failed' ? 'fail' : 'needs_human' }) : undefined)?.go === false) return; // its stop published: no turn
@@ -315,7 +315,8 @@ export class MrPart {
     await this.#store.jobs.appendEvent(job.workspace, job.ticket, { ts: now(), iteration: job.iteration, type: 'unreviewed_change', paths: named, more });
     const { job: published, changes } = await this.#peers.turns.publish(job, live, outcome, await buildPatch(live.cwd, job.base_commit!), [unreviewedNote(job.iteration, paths)]);
     // from: preparing_mr (mrIdle)
-    await this.#peers.reviews.startReview(await this.#store.transition(published, 'awaiting_review', 'mr_turn_end', undefined, [notificationLine(changes)]));
+    const moved = await this.#store.transition(published, 'awaiting_review', 'mr_turn_end', undefined, [notificationLine(changes)]);
+    await ((await enterReview(this.#workflowPorts(), moved)) ? this.#peers.reviews.startReview(moved) : undefined);
   }
 
   // The branch ready for the user's review (execution/workflow-dispatch-adapters.ts's readyStep).

@@ -1,11 +1,12 @@
 // A proved rebase conflict at a workflow run's Commit, resolved on the workflow engine (ADR 0006,
-// "Snapshot and restart": the delivery exception's conflict part). Classic runs, a pinned run, a
-// verified snapshot without both stock Say routes of a conflict (say_mr_conflict_implement and _fix,
-// exactly as src/workflow-graph.ts's STOCK_EDGES has them) and every other delivery outcome keep their
-// existing paths (the classic conflict turn, pinned).
+// "Snapshot and restart": the delivery exception's conflict part). Classic runs and a pinned run keep
+// the classic conflict turn, and every other delivery outcome its own path. A workflow without the stock
+// Say routes of a conflict is resolved here too: a message at its stop enters an Implementer step
+// (workflow-command.ts's enter). A change that no reviewer has seen, published at Commit as the next
+// iteration, goes back to the review round the same way (enterReview).
 //
-// Entry (enterCommitConflict, from MrPart.mrIdle before the delivery gate would pin the run): a
-// workflow run whose snapshot does not verify stops at workflow_recovery_invalid; otherwise an
+// Entry (enterCommitConflict, from MrPart.mrIdle before the delivery gate): a workflow run whose
+// snapshot does not verify stops at workflow_recovery_invalid; otherwise the proof is an
 // in-progress rebase with unmerged files, the cursor at Commit with its attempt active and that
 // attempt's verified delivery result needs_human with reason rebase conflict. The result is bound to
 // the attempt, which stays active at the cursor with its workflow result pending. Under the operation
@@ -41,7 +42,7 @@
 // Each terminal outcome removes the record only once its review handoff or stop is durable.
 //
 // Pickup (conflictPickup: sf serve's under the job's runner lock, the runner's, and MR preparation's
-// own failure after entry: conflictFailure, before any replay or delivery pin): a record left behind
+// own failure after entry: conflictFailure, before any replay): a record left behind
 // stops the job at workflow_recovery_invalid, naming the pre-rebase commit only when the record
 // verifies against the run's current Commit (its attempt, bound detection, source iteration and
 // target, or the review handoff it applied); the record and the worktree stay as found, the verified
@@ -64,7 +65,6 @@ import { BudgetRefusal, budgetOf } from '../workflow-checkpoint-budget.js';
 import { positionOf, type WorkflowCheckpointStore } from '../workflow-checkpoint.js';
 import type { AttemptRecord, WorkflowCheckpointV1 } from '../workflow-checkpoint-schema.js';
 import { dispatchBudgetStop, evaluateSequential, type WorkflowDecision } from '../workflow-evaluator.js';
-import { isStockTransition } from '../workflow-graph.js';
 import { contextOf } from '../workflow-recovery.js';
 import { REVIEW_ROUND_GROUP } from '../workflow-review-input.js';
 import { readVerifiedSnapshot, type VerifiedSnapshot } from '../workflow-snapshot.js';
@@ -76,16 +76,14 @@ import { type AgentHold, SANDBOX_UNAVAILABLE, VENDOR_OF, WORKFLOW_AUTH_REFRESH_R
 import { publishBudgetStop } from './workflow-budget.js';
 import { ownContinue } from './workflow-design-proof.js';
 import { discoverResult } from './workflow-dispatch-hooks.js';
-import { stepHandler } from './workflow-dispatch-adapters.js';
+import { isDeliveryStep, stepHandler } from './workflow-dispatch-adapters.js';
 import { jobEngine, runEngine } from './workflow-dispatch.js';
-import { checkpointStore, RECOVERY_INVALID, RECOVERY_INVALID_MESSAGE, stopRecovery, validateRecovery, type WorkflowPorts } from './workflow-dispatch-recovery.js';
+import { checkpointStore, RECOVERY_INVALID, RECOVERY_INVALID_MESSAGE, stopInvalidRecovery, stopRecovery, validateRecovery, type WorkflowPorts } from './workflow-dispatch-recovery.js';
 import { WorkflowSteps } from './workflow-dispatch-steps.js';
 import { attemptSessions, identityOf, pendingOf, settleSessions, unsettled, withPending } from './workflow-sessions.js';
 
 // The rollback record, in the job's folder.
 export const CONFLICT_RECORD = 'commit-conflict.json';
-// The stock Say routes a conflict needs (src/workflow-graph.ts's STOCK_EDGES).
-export const CONFLICT_ROUTES = ['say_mr_conflict_implement', 'say_mr_conflict_fix'] as const;
 // The sign-in hold's words at Commit.
 export const CONFLICT_SIGN_IN = 'Sign in to the agent on this machine before restarting.';
 
@@ -130,12 +128,6 @@ export async function readConflictRecord(jobDir: string): Promise<ReadRecord> {
 export const conflictRecorded = async (jobDir: string): Promise<boolean> => (await readConflictRecord(jobDir)).kind !== 'none';
 
 const removeRecord = (jobDir: string): Promise<void> => rm(join(jobDir, CONFLICT_RECORD), { force: true });
-
-// Whether a frozen workflow routes a conflict's Say: the classic template's, with both stock routes exactly.
-export function conflictRoutes(payload: Pick<VerifiedSnapshot['payload'], 'template_id' | 'workflow'>): boolean {
-  const transitions = payload.workflow.transitions ?? [];
-  return payload.template_id === 'classic' && CONFLICT_ROUTES.every((id) => transitions.some((edge) => edge.id === id && isStockTransition('classic', edge)));
-}
 
 // Whether a job's run is on the workflow engine and not pinned.
 const onWorkflow = (ports: WorkflowPorts, job: Job): boolean => job.workflow_superseded === undefined && runEngine(ports.settings.engine ?? jobEngine, job) === 'workflow';
@@ -200,10 +192,10 @@ export async function enterCommitConflict(ports: WorkflowPorts, job: Job, cwd: s
     await stopRecovery(ports, job, { code: RECOVERY_INVALID, message: RECOVERY_INVALID_MESSAGE });
     return 'stopped';
   }
-  if (!conflictRoutes(snapshot.payload) || !(await rebaseInProgress(cwd)) || (await unmergedPaths(cwd)).length === 0) return 'classic';
   let at: At;
   let record: CommitConflictV1;
   try {
+    if (!(await rebaseInProgress(cwd)) || (await unmergedPaths(cwd)).length === 0) throw invalid();
     at = await commitAt(ports, job, input.attempt?.id);
     await bindDetection(ports, job, at);
     const reviewed = (await ports.store.jobs.readMeta(job.workspace, job.ticket, job.iteration).catch(() => undefined))?.commit_tree;
@@ -363,6 +355,8 @@ export async function commitConflictIdle(deps: ConflictIdleDeps, job: Job, live:
   return true;
 }
 
+const stepsOf = (ports: WorkflowPorts): WorkflowSteps => (ports.settings.steps instanceof WorkflowSteps ? ports.settings.steps : new WorkflowSteps(ports));
+
 // The resolution back to review (the file's header).
 async function reviewHandoff(deps: ConflictIdleDeps, job: Job, live: Live, outcome: Extract<IdleOutcome, { ok: true }>, at: At, record: CommitConflictV1): Promise<void> {
   const { ports } = deps;
@@ -376,8 +370,7 @@ async function reviewHandoff(deps: ConflictIdleDeps, job: Job, live: Live, outco
   const id = `commit-conflict-review:${at.attempt}`;
   // From the completed Commit position, back to the review round: no counter charged, no continuation.
   const decision: WorkflowDecision = { source: positionOf(checkpoint), findings: [], iterationDelta: 0, kind: 'back', to: REVIEW_ROUND_GROUP, rule: { kind: 'commit_conflict_review' } };
-  const steps = ports.settings.steps instanceof WorkflowSteps ? ports.settings.steps : new WorkflowSteps(ports);
-  const answer = await steps.conflictReview(published, id, decision);
+  const answer = await stepsOf(ports).conflictReview(published, id, decision);
   if (!answer.go) {
     // A stop the gate published (the budget's, an unsupported route): terminal, so the record goes; a recovery stop keeps it.
     await ((await ports.store.jobs.read(job.workspace, job.ticket))?.error?.code === RECOVERY_INVALID ? undefined : removeRecord(jobDir));
@@ -392,6 +385,25 @@ async function reviewHandoff(deps: ConflictIdleDeps, job: Job, live: Live, outco
     console.error(error);
     await reviewNotStarted(ports, moved, error as Error);
   }
+}
+
+// A change that no reviewer has seen, published at Commit as the next iteration (MrPart's unreviewed change; the job is
+// at awaiting_review already): the run goes from Commit's ended attempt back to the review round, as a conflict's
+// resolution does (no counter charged, no continuation). True: the round may start, also where nothing is to be entered (a
+// classic or pinned run, or one that left the delivery already). False: a stop was published. A cut between the job's
+// change and this entry leaves it to the runner's pickup (WorkflowRecovery.#replay). Only under the operation lock.
+export async function enterReview(ports: WorkflowPorts, job: Job): Promise<boolean> {
+  if (!onWorkflow(ports, job)) return true;
+  const recovery = await validateRecovery(ports, job).catch((error: unknown) => (error instanceof FactoryError && error.code === RECOVERY_INVALID ? undefined : Promise.reject(error)));
+  const checkpoint = recovery?.checkpoint;
+  if (recovery === undefined || checkpoint === undefined) {
+    await stopInvalidRecovery(ports, job);
+    return false;
+  }
+  const { stepId, attempt } = checkpoint.position;
+  if (attempt === null || !isDeliveryStep(recovery.snapshot.payload.workflow, stepId)) return true;
+  const decision: WorkflowDecision = { source: positionOf(checkpoint), findings: [], iterationDelta: 0, kind: 'back', to: REVIEW_ROUND_GROUP, rule: { kind: 'entry' } };
+  return (await stepsOf(ports).conflictReview(job, `unreviewed-review:${attempt}`, decision)).go;
 }
 
 // The fresh review that could not start once the handoff was durable: MR preparation's ordinary failure stop (mr_failed),

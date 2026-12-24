@@ -78,12 +78,24 @@ export type TriageRead = VerifiedReview | { missing: string };
 export const stepWithHandler = (workflow: EffectiveWorkflow, handler: string): string | undefined =>
   place(workflow.flow).map((placed) => placed.node).find((node) => !isGroup(node) && stepHandler(workflow, node.id) === handler)?.id;
 
-// A dismissal's decision applied: the last decision the triage's, the cursor at the commit it routes to
-// (whose attempt the MR text's gate begins once the replayed MR preparation reaches it).
+// A dismissal's decision applied and its commit not begun yet: the last decision an answer's at the triage (an empty
+// review passes there by its gate's own decision), the cursor at the commit it routes to (whose attempt the MR text's
+// gate begins once the replayed MR preparation reaches it), and no commit attempt since the triage's. After one, the
+// commit is a Retry's, which repeats the commit alone. The attempts stand in the order they began.
 export function dismissedToCommit(workflow: EffectiveWorkflow, checkpoint: WorkflowCheckpointV1): boolean {
   const last = checkpoint.decisions.last;
-  return last !== null && stepHandler(workflow, last.decision.source.stepId) === 'last_review_triage' && stepHandler(workflow, checkpoint.position.stepId) === 'commit';
+  const { stepId } = checkpoint.position;
+  if (last === null || !last.id.startsWith('decision:') || stepHandler(workflow, last.decision.source.stepId) !== 'last_review_triage' || stepHandler(workflow, stepId) !== 'commit') {
+    return false;
+  }
+  const attempts = Object.entries(checkpoint.attempts);
+  return !attempts.slice(attempts.findIndex(([id]) => id === last.decision.source.attempt) + 1).some(([, attempt]) => attempt.stepId === stepId);
 }
+
+// The cursor at the commit, its attempt never begun: a dismissal's, a failed commit's or hand-over's put back by a Retry
+// (putPreparationBack), or a cut right before it. The replayed MR text's gate begins it.
+export const commitDue = (workflow: EffectiveWorkflow, checkpoint: WorkflowCheckpointV1): boolean =>
+  checkpoint.position.attempt === null && stepHandler(workflow, checkpoint.position.stepId) === 'commit';
 
 // The current last review's result with its completed attempt and bound reference, when it passed
 // and its bound result is the last review's own (its adapter attempt that result's).

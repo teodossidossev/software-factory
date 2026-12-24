@@ -52,7 +52,6 @@ import { TASK_DIR } from '../task-file.js';
 import { type DeliveryAttempt, handoverOutcome } from './delivery-effects.js';
 import { deliveryRefusal, DESIGN_PROOF_REQUIRED } from './workflow-design-proof.js';
 import type { MrContent } from './dto.js';
-import { pinClassic } from './workflow-dispatch-recovery.js';
 import { builtinRefusalStop } from './workflow-guarded-decisions.js';
 import { completeHooked, completion } from './workflow-dispatch-hooks.js';
 import { publishHalted } from './workflow-hook-holds.js';
@@ -135,7 +134,7 @@ export async function readyStep(ports: ReadyPorts, job: Job, cwd: string, worksp
   await endSession(ports.sessions.live, `${job.workspace}/${job.ticket}`);
   const unproved = await deliveryRefusal(core.jobs, { ...job, prepared_commit: tip }, tip, cwd, true); // the commit's attempt completes at its gate, below
   if (unproved !== undefined) {
-    const { job: left } = (await ports.steps?.gate(job, 'commit', { status: 'fail' })) ?? { job }; // the delivery's stop: the run pinned, nothing prepared
+    const { job: left } = (await ports.steps?.gate(job, 'commit', { status: 'fail' })) ?? { job }; // the delivery's stop: nothing prepared
     // from: preparing_mr (mrIdle, the move)
     await core.transition(left, 'needs_human', 'ready', { code: unproved.code, message: unproved.message });
     return;
@@ -159,15 +158,10 @@ export async function readyStep(ports: ReadyPorts, job: Job, cwd: string, worksp
   } else {
     const outcome = await ports.handOver(ready, workspace, content, committed?.attempt);
     // The hand-over's outcome: a pass ends the flow; a refusal or a failure goes the classic way. The
-    // classic outcome stands whatever the gate answers (ADR 0006's delivery exception): a pass whose
-    // result cannot be bound pins the run (delivery) on the job as the hand-over left it, its record kept,
-    // and so does any answer other than go (a stop, recovery data that no longer matches), so nothing
-    // of the workflow goes on from the checkpoint; the classic state change below publishes the outcome. A guarded builtin's refusal (builtinRefusalStop) settles no gate and pins nothing: it stops the job at its own stop, below.
-    const settled = !outcome.ok && builtinRefusalStop(outcome.error) ? undefined : await ports.steps?.gate(outcome.ok ? outcome.job : job, 'handover', { status: handoverOutcome(outcome.ok ? undefined : outcome.error.code).status });
-    if (settled?.go === false) {
-      // readyStep runs under the operation lock; the pin takes no other.
-      await pinClassic({ store: core, settings, locks: { locked: (work) => work(), gitLocked: (_workspace, work) => work() } }, settled.job, 'delivery');
-    }
+    // classic outcome stands whatever the gate answers (ADR 0006's delivery exception): the classic state
+    // change below publishes it on the job as the hand-over left it. A guarded builtin's refusal
+    // (builtinRefusalStop) settles no gate: it stops the job at its own stop, below.
+    await (!outcome.ok && builtinRefusalStop(outcome.error) ? undefined : ports.steps?.gate(outcome.ok ? outcome.job : job, 'handover', { status: handoverOutcome(outcome.ok ? undefined : outcome.error.code).status }));
     if (outcome.ok) {
       // from: preparing_mr (mrIdle; handOver writes the job in the same state)
       await core.transition(outcome.job, 'handed_over', 'ready', undefined, lines);

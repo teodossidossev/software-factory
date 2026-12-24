@@ -4,7 +4,8 @@
 // preparation, commit and hand-over follow again (src/execution/workflow-command.ts). Its refusals, each
 // before the job's first write; the review rounds' caps; the last review and its triage; the runner
 // killed at each cut of the message's delivery, during Ask for changes too, which sf serve's start picks
-// up alone; an Ask for changes that cannot be finished; and the runs that keep the classic way.
+// up alone; an Ask for changes that cannot be finished; a hand-over before it that was refused or cut
+// off; and the runs that keep the classic way.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { chmod, mkdir, mkdtemp, readdir, readFile, readlink, rename, rm, symlink, writeFile } from 'node:fs/promises';
@@ -138,7 +139,7 @@ async function assertEntry(w: World, at: At, atEntry: boolean): Promise<void> {
   assert.deepEqual([job.workflow_superseded, checkpoint.superseded], [undefined, undefined], 'no pin');
   assert.deepEqual(snapshot, at.snapshot, 'the frozen snapshot unchanged');
   const { stepId, attempt } = at.checkpoint.position;
-  assert.equal(stepId, at.job.state === 'handed_over' ? 'handover' : 'commit');
+  assert.equal(stepId, Object.values(at.checkpoint.attempts).some((each) => each.stepId === 'handover') ? 'handover' : 'commit', 'the end of the delivery');
   const record = checkpoint.continuations![`command:say:${attempt}`]!;
   assert.ok(record.route === 'workflow');
   assert.deepEqual([record.action, record.original_stop.code, record.intent?.iteration], ['say', at.job.state, at.job.iteration]);
@@ -1326,6 +1327,82 @@ syncBuiltinESMExports();
       assert.deepEqual((await eventsOf(w.env, T)).filter((event) => event.say !== undefined).map((event) => /Keep my notes\./.test(String(event.prompt))), [true]);
       assert.equal((await jobOf(w)).workflow_superseded, undefined);
       assert.equal(git(w.repo, 'show', `${(await jobOf(w)).prepared_commit}:notes.txt`), 'mine\n');
+    } finally {
+      await stop(w.served);
+    }
+  });
+});
+
+describe('a change asked for after a hand-over that did not succeed', PARALLEL, () => {
+  test('refused, since the checkout has changes: the message takes the same way from the ready job, and the new iteration is handed over', TIMEOUT, async () => {
+    const w = await finished('change-after-refused', 'ready_for_human_review', { extra: { SF_HANDOFF: 'checkout' }, prepare: (_env, repo) => writeFile(join(repo, 'README.md'), 'hello mine\n') });
+    try {
+      const at = await atOf(w);
+      assert.equal(at.job.handoff_skipped?.code, 'checkout_dirty');
+      git(w.repo, 'checkout', '--', 'README.md');
+      await told(w, 'Name the reader.');
+      await started(w, 'fix');
+      await assertEntry(w, at, true);
+      await release(w, 'fix');
+      await reach(w, 'handed_over', 2);
+      await assertEntry(w, at, false);
+      await assertToldOnce(w, 1);
+    } finally {
+      await stop(w.served);
+    }
+  });
+
+  // A job handed over once, its runner killed in the hand-over of its second iteration, right before the
+  // checkout moves onto the branch; sf serve stopped then.
+  async function handoverCut(name: string): Promise<World> {
+    const w = await finished(name, 'handed_over', { turns: [turn('fix'), PREPARED, held('again'), PREPARED], reviews: [CLEAN, CLEAN] });
+    try {
+      const cut = join(w.env.home, 'cut');
+      await restart(w, await ownGit(w, `case "$*" in *"symbolic-ref -m checkout: moving"*) if [ ! -e '${cut}' ]; then touch '${cut}'; kill -9 $PPID; exit 1; fi;; esac`));
+      await told(w, 'Name the reader.');
+      await until('the hand-over to be cut off', () => exists(cut));
+      await stop(w.served);
+      assert.deepEqual([(await jobOf(w)).iteration, (await jobOf(w)).handover?.step], [2, 'handing_over']);
+      return w;
+    } catch (error) {
+      await stop(w.served);
+      throw error;
+    }
+  }
+
+  test('cut off, and undone at sf serve\'s start: the job is ready, the message takes the same way, and the new iteration is handed over', TIMEOUT, async () => {
+    const w = await handoverCut('change-after-undone');
+    try {
+      w.served = await serve(w.env);
+      await reach(w, 'ready_for_human_review', 2);
+      const at = await atOf(w);
+      assert.deepEqual([at.job.handoff_skipped?.code, at.checkpoint.attempts[at.checkpoint.position.attempt!]!.disposition], ['handover_interrupted', 'interrupted']);
+      await told(w, 'Name the reader again.');
+      await started(w, 'again');
+      await assertEntry(w, at, true);
+      await release(w, 'again');
+      await reach(w, 'handed_over', 3);
+      await assertEntry(w, at, false);
+      await assertToldOnce(w, 2);
+    } finally {
+      await stop(w.served);
+    }
+  });
+
+  test('cut off, and not undone, since the user edited the checkout meanwhile: the job stops, a message there goes on, and the edit stays', TIMEOUT, async () => {
+    const w = await handoverCut('change-after-edited');
+    try {
+      await writeFile(join(w.repo, 'notes.txt'), 'mine\n');
+      w.served = await serve(w.env);
+      await waitFor(w.served, T, 'needs_human', 2);
+      await runnerGone(w);
+      const { job, checkpoint } = await atOf(w);
+      assert.deepEqual([job.error?.code, job.workflow_superseded, checkpoint.superseded, checkpoint.position.stepId, checkpoint.attempts[checkpoint.position.attempt!]!.disposition], ['handover_interrupted', undefined, undefined, 'handover', 'interrupted']);
+      await told(w, 'Name the reader again.');
+      await release(w, 'again');
+      await reach(w, 'handed_over', 3);
+      assert.deepEqual([(await jobOf(w)).workflow_superseded, (await checkpointOf(w)).superseded, await readFile(join(w.repo, 'notes.txt'), 'utf8')], [undefined, undefined, 'mine\n']);
+      await assertToldOnce(w, 2);
     } finally {
       await stop(w.served);
     }

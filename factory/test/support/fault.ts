@@ -23,7 +23,9 @@
 // prompt record keyed with a continuation's launch), prompt (a Say's marked prompt record: the cut
 // between prompt and response), guard (a Guard Fix's entry into its step, after each part: closed, the
 // first interruption that leaves no attempt active, whoever made it; facts, killed as the entry's decision is about to be
-// staged; staged and applied, that decision; begun, the first attempt after it), session (an
+// staged; staged and applied, that decision; begun, the first attempt after it), review (the way back from the commit
+// to the review of a change no reviewer has seen: staged, applied and begun as guard's), begun (beginAttempt of the step
+// given), session (an
 // Implementer turn's session: prompted, the turn's prompt record, its session not started; logged, the
 // start's record in events.jsonl, which has no type, while a reviewer's has one; saved, the write that
 // gives it to job.json, its scratch's reference not written yet), event, state and history as above. attempt, join, ledger, fixledger and fixbody match only inside an open journal (the
@@ -176,8 +178,9 @@ function install(each: string): void {
     case 'supersede':
       patch(store, 'supersede', (args) => args[0] === match);
       break;
-    case 'guard': {
-      const own = (id: unknown): boolean => String(id).startsWith('guard-fix:');
+    case 'guard':
+    case 'review': {
+      const own = (id: unknown): boolean => String(id).startsWith(writer === 'guard' ? 'guard-fix:' : 'unreviewed-review:');
       switch (match) {
         case 'closed':
           patch(store, 'interruptAttempt', (_args, left) => !Object.values(left.attempts).some((attempt) => (attempt as { disposition: string }).disposition === 'active'));
@@ -197,6 +200,9 @@ function install(each: string): void {
       }
       break;
     }
+    case 'begun':
+      patch(store, 'beginAttempt', (_args, begun) => begun.position.stepId === match);
+      break;
     case 'launched':
       patch(jobs, 'appendEvent', (args) => typeof args[2]?.prompt === 'string' && typeof args[2]?.launch === 'string');
       break;

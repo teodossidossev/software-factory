@@ -138,6 +138,41 @@ function e2eText(record: Record<string, unknown>): string | undefined {
   return `ended (${oneLine(String(record.outcome))})`;
 }
 
+// The line of a test step's event about a run on GitHub's machines (src/execution/github-tests.ts), or
+// about a wait that is not for the test lane: it waits for GitHub or for a job that lands first, runs
+// on this machine after all (why), runs there, or ended there. Undefined for any other record, the
+// tests_started and tests of a run on this machine among them. No line is cut: each ends with an
+// address or a reason the user may need whole.
+function githubTestsText(record: Record<string, unknown>): string | undefined {
+  const whole = (value: unknown): string => oneLine(String(value), Infinity);
+  if (record.type === 'tests_waiting') {
+    const holder = whole(record.holder);
+    return holder === 'GitHub' ? 'tests: waits for GitHub to start them' : holder.endsWith(', which lands first') ? `tests: waits for ${holder}` : undefined;
+  }
+  if (record.type === 'tests_github_skipped') {
+    return `tests: run on this machine, not on GitHub: ${whole(record.reason)}`;
+  }
+  if ((record.type !== 'tests_started' && record.type !== 'tests') || typeof record.github !== 'object' || record.github === null) {
+    return undefined;
+  }
+  const github = asRecord(record.github);
+  if (record.type === 'tests_started') {
+    return `tests: run on GitHub: ${whole(github.url)}`;
+  }
+  const ms = typeof record.duration_ms === 'number' ? record.duration_ms : 0;
+  const ended = whole(failureText({
+    exit_code: typeof record.exit_code === 'number' ? record.exit_code : null, timed_out: record.timed_out === true, duration_ms: ms,
+    ...(typeof record.reason === 'string' ? { reason: record.reason } : {}), ...(typeof github.failed === 'string' ? { github: { failed: github.failed } } : {}),
+  }));
+  switch (record.outcome) {
+    case 'passed': return `tests: passed on GitHub in ${durationText(ms)}: ${whole(github.url)}`;
+    case 'failed': return `tests: failed after ${durationText(ms)} (${ended}): ${whole(github.url)}`;
+    case 'unavailable': return `tests: ${whole(record.reason ?? 'could not run')}`;
+    case 'accepted_failing': return `tests: accepted by the user without passing (${ended})`;
+    default: return `tests: ended (${whole(record.outcome)})`;
+  }
+}
+
 // The line of a test step's or a merge check's event about the test lane (src/test-lane.ts): it
 // waits for the lane (its holder), or runs without it (why); undefined for any other record.
 function laneText(record: Record<string, unknown>): string | undefined {
@@ -421,7 +456,7 @@ function recordLines(record: Record<string, unknown>): string[] {
   if (e2e !== undefined) {
     return [`${prefix} e2e: ${e2e}`];
   }
-  const testRun = laneText(record) ?? testsMergeText(record) ?? testsReusedText(record) ?? mergeCheckedText(record);
+  const testRun = githubTestsText(record) ?? laneText(record) ?? testsMergeText(record) ?? testsReusedText(record) ?? mergeCheckedText(record);
   if (testRun !== undefined) {
     return [`${prefix} ${testRun}`];
   }

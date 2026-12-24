@@ -246,6 +246,30 @@ test('the test lane\'s events (SF-348): a test step\'s and a merge check\'s wait
   assert.match(skips!, /^10:11:12 \[3\] merge check: runs without the test lane: flock failed:.+no such file$/u);
 });
 
+test('the events of a run on GitHub (SF-541), each on one line that is never cut; tests_started and tests of a run on this machine print nothing', () => {
+  const run = '2026-12-24T09:00:00.000Z';
+  const url = `https://github.com/acme/${'long-'.repeat(50)}name/actions/runs/1001`;
+  const line = (type: string, fields: Record<string, unknown>): string[] => formatEvent(JSON.stringify({ ts: TS, iteration: 2, type, run, ...fields }));
+  const says = (type: string, fields: Record<string, unknown>, text: string): void => assert.deepEqual(line(type, fields), [`10:11:12 [2] ${text}`]);
+  const github = { url, commit: 'a'.repeat(40) };
+  const failed = { ...github, failed: 'Part 3 and Part 7' };
+  says('tests_waiting', { holder: 'GitHub' }, 'tests: waits for GitHub to start them');
+  says('tests_waiting', { holder: 'app/T-2, which lands first' }, 'tests: waits for app/T-2, which lands first');
+  const reason = `the guard refuses the push: ${'x'.repeat(260)}`;
+  says('tests_github_skipped', { reason }, `tests: run on this machine, not on GitHub: ${reason}`);
+  says('tests_started', { command: 'npm test', github }, `tests: run on GitHub: ${url}`);
+  const ended = { command: 'npm test', exit_code: 1, timed_out: false, tail: '' };
+  says('tests', { ...ended, outcome: 'passed', exit_code: 0, duration_ms: 612_000, github }, `tests: passed on GitHub in 10 min 12 s: ${url}`);
+  says('tests', { ...ended, outcome: 'failed', duration_ms: 543_000, github: failed }, `tests: failed after 9 min 3 s (Part 3 and Part 7 failed on GitHub): ${url}`);
+  const lost = `GitHub gave no result: no usable answer from GitHub for 5 min (${'y'.repeat(200)}); they run on this machine now`;
+  says('tests', { ...ended, outcome: 'unavailable', exit_code: null, duration_ms: 300_000, reason: lost, github }, `tests: ${lost}`);
+  says('tests', { ...ended, outcome: 'accepted_failing', duration_ms: 543_000, github: failed }, 'tests: accepted by the user without passing (Part 3 and Part 7 failed on GitHub)');
+  for (const outcome of ['passed', 'failed', 'unavailable', 'accepted_failing']) {
+    assert.deepEqual(line('tests', { ...ended, outcome, duration_ms: 1000 }), [], outcome);
+  }
+  assert.deepEqual(line('tests_started', { command: 'npm test' }), []);
+});
+
 test('a reused pass (SF-349-2): the tests_reused line with the earlier run\'s iteration and duration', () => {
   const reused = { iteration: 1, started_at: '2026-12-04T08:00:00.000Z', duration_ms: 898_000 };
   assert.deepEqual(describeEvent(JSON.stringify({ ts: TS, iteration: 2, type: 'tests_reused', run: '2026-12-04T09:00:00.000Z', command: 'npm test', tree: 'a'.repeat(40), reused })), {

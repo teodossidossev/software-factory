@@ -169,7 +169,7 @@ test('the refusals of the selection: a missing shared file, one that extends the
   assert.deepEqual(await failure(async () => loadWorkflow('app', await settings(), taskOf('workflow: shared'))), [`${TASK}: workflow: Unknown template.`]);
 });
 
-test('what the shared file cannot set: the template-only fields, the budget fuse\'s switch and a preview, each refused once at its field whatever its value; the workspace sets the last two over it', async () => {
+test('what the shared file cannot set: the template-only fields, the budget fuse\'s switch, a preview and run_on, each refused once at its field whatever its value; the workspace sets the last three over it', async () => {
   const stages = file('classic', 'planning:', '  note: mine', '  stages: []');
   assert.deepEqual(await failure(async () => loadWorkflow('app', await settings(stages))), ['note', 'stages'].map((field) => `${at(SHARED, stages, field)}: planning.${field}: Template-only: the shared settings file cannot set planning.${field}.`));
   const each = (field: string): string => `${field}: Set per workspace: the shared settings file cannot set ${field}.`;
@@ -181,6 +181,16 @@ test('what the shared file cannot set: the template-only fields, the budget fuse
       ]);
     }
   }
+  const runs = (value: string, action = 'tests'): string[] => ['bindings:', '  actions:', `    ${action}: {executor: command, handler: tests, settings: {run_on: ${value}}}`];
+  const github = file('shared', ...runs('github'));
+  for (const value of ['github', 'here', 'elsewhere', 'null', '[1]']) {
+    // The message names no action: the page shows it, and never repeats a key of the file.
+    const setting = file('classic', ...runs(value, 'mine'));
+    for (const own of [undefined, github]) {
+      assert.deepEqual(await failure(async () => loadWorkflow('app', await settings(setting, own))), [`${at(SHARED, setting, 'run_on')}: bindings.actions.mine.settings.run_on: Set per workspace: the shared settings file cannot set run_on.`], value);
+    }
+  }
+  assert.equal((await loadWorkflow('app', await settings(file('classic'), github))).workflow.bindings.actions!.tests!.settings!.run_on, 'github');
   const shared = file('classic', 'bindings: {commands: {dev: {shell: npm start}}}', 'insert_after:', '  - {after: handover, step: {id: second, executor: builtin, action: handover}}');
   const { workflow } = await loadWorkflow('app', await settings(shared, file('shared', 'limits: {calibrated_budget: true}', 'steps:', '  handover: {preview: {command: dev, port: 4000}}')));
   assert.deepEqual([workflow.limits.calibrated_budget, stepOf(workflow, 'handover').preview?.port], [true, 4000]);

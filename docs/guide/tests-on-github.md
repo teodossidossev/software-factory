@@ -2,19 +2,101 @@
 
 A push to a branch `sf-tests/<a name>` of this repository runs the factory's whole test on ten of
 GitHub's machines at once, each with its own part of the test files. The workflow file is
-[.github/workflows/whole-test.yml](../../.github/workflows/whole-test.yml). The factory does not push
-such branches itself: you push one by hand.
+[.github/workflows/whole-test.yml](../../.github/workflows/whole-test.yml). The factory pushes such
+branches itself for a workspace that turns it on; you can also push one by hand.
 
-## What the workflow keeps to
+## Turn it on for a workspace
 
-- It starts only on a push to a branch `sf-tests/**`.
+In `workflows/<workspace>.yaml` in the settings folder (`~/.config/software-factory`), set `run_on` on
+the action of the tests:
+
+```yaml
+schema_version: 1
+extends: classic
+bindings:
+  actions:
+    tests: {executor: command, handler: tests, settings: {run_on: github}}
+```
+
+- This line is your go for the temporary branches of this workspace: the factory then publishes a
+  change before you approve its push. So it belongs in the workspace's own file only, and the shared
+  file `_shared.yaml` cannot set it.
+- `here`, or no line, runs the tests on this machine.
+- A job that has started keeps the setting it started with.
+- It needs the workflow engine: a job on the classic engine tests on this machine.
+- The origin must be on `github.com`, and the repository must have the workflow file.
+
+## What happens then
+
+At MR preparation the factory makes the change a commit, on the merge with the target where the
+workspace has [`test_merged`](configuration.md#the-workspace-registry-workspacesjson). It pushes the
+commit to a branch `sf-tests/<ticket>-<12 digits>`, waits for the run `Whole test`, takes its result
+and deletes the branch. Meanwhile the test lane of this machine stays free. A failure goes back to the
+Implementer as any test failure does, with the end of the failed step's log and the run's address.
+`sf watch` shows the address too.
+
+GitHub never stops a job. The tests run on this machine all the same, and the Stream says why:
+
+- before anything is pushed: when the step has hooks of its own, the job builds on another ticket, the
+  change touches `.github` (it could change what the run does), the commit it stands on is not on
+  origin, there is no token, the guard refuses the push, or GitHub does not answer the questions
+  before it;
+- when the push fails, GitHub starts no run within 3 minutes, or it gives no usable answer for
+  5 minutes;
+- when the run ends without a verdict on the change: a machine that could not be set up, a cancelled
+  run, or one that took too long (below).
+
+The merge check before `sf mr merge` and the e2e command always run on this machine.
+
+## The token
+
+The factory uses the token of the merge requests,
+[`SF_GITHUB_TOKEN`](configuration.md#push-and-merge-request-providers). For a private repository it also
+needs **Actions: read**. The push itself uses your own Git credentials, as every push does.
+
+## What is published, and when
+
+**In a public repository everybody can read the change before you approve its push.** A commit also stays
+readable by its id after the branch is deleted, so nothing that was pushed can be taken back.
+
+The guard reads the commits and the branch's name before the push, as at every push: for secrets in
+every workspace, for the names on your private list in a [guarded](configuration.md#the-guard) one. LFS
+files go along as at every push; a guarded workspace refuses them, and the tests then run here.
+
+## What the workflow file must keep to
+
+- It starts on a push to a branch `sf-tests/**`. Another workflow that starts on every push starts for
+  these branches too: keep them out of it when it should not run for them.
 - It may only read the repository, and it uses no secret: the code it runs is code nobody has
-  approved yet. Never add a secret or a write permission to it.
-- Every machine runs the whole test command, `npm run typecheck && npm test`, on its part of the test
-  files ([`SF_TEST_PART`](configuration.md#for-running-the-tests)). The change passes when every
-  machine passes.
+  approved yet, and the machines have the network. Never add a secret or a write permission to it.
+- It runs the workspace's own `test_command`. The factory cannot compare the two: when you change one,
+  change the other. Here every machine runs the whole test command, `npm run typecheck && npm test`, on
+  its part of the test files ([`SF_TEST_PART`](configuration.md#for-running-the-tests)). The change
+  passes when every machine passes.
 - A step that only prepares the machine is named `Set up ...`. Its failure says nothing about the
-  change; a failure of the step `Tests` does.
+  change; a failure of any other step, here `Tests`, does. Begin no other step's name with `Set up` or
+  the word `Post`, and call none `Complete job`: GitHub names its own steps so, and the factory passes
+  over them.
+- It has at most 100 jobs.
+
+## How long it takes
+
+With ten machines per run, GitHub's free machines take two runs at a time; a third one waits for them.
+The wait counts toward [`SF_TEST_TIMEOUT_MS`](configuration.md#limits), which begins when the run
+appears on GitHub. A run that has no machine at all 20 minutes after the push is given up, and the tests
+run on this machine, with their full time limit. The factory cancels no run on GitHub: one that it gave
+up ends by itself.
+
+## A branch that stayed behind
+
+The factory deletes its branch at the end of every try. One stays only when the job's runner was killed
+or GitHub refused the deletion. The ticket's next try deletes it. For a ticket without one, look
+yourself, and delete it when no job of that ticket is testing:
+
+```bash
+git ls-remote origin 'refs/heads/sf-tests/*'
+git push origin --delete sf-tests/<ticket>-<12 digits>
+```
 
 ## Try it by hand
 

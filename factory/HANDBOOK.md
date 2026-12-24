@@ -116,7 +116,9 @@ worktree (in a workspace with `test_merged`, on the reviewed change merged into 
 as it is then, so a failure may come from what the target brought; the Fix says so), in a sandbox
 without network: a failure becomes the next `## Fix N: Tests` (with the
 command and the end of its output) and a new iteration, at most twice per job, and then the job
-stops for the user; a Tests Fix does not count toward `SF_MAX_ITERATIONS`. When the workspace
+stops for the user; a Tests Fix does not count toward `SF_MAX_ITERATIONS`. Where the workspace's
+workflow file says `run_on: github`, that run goes to GitHub's machines over a temporary branch, and
+stays here when GitHub gives no result; the Fix says where it ran. When the workspace
 has an e2e command, the factory runs it after the test command (when there is one), in the same
 sandbox, but with only the host ports the workspace lists reachable, one run at a time on the
 machine: a failure becomes the next `## Fix N: E2E` (with the failing tests it names and the end

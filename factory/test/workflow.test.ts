@@ -1708,6 +1708,31 @@ test('a literal model no launch takes is refused, from an overlay and from a Tas
   await load(overlay(twins), 'claude_review:model=opus, codex_gate:model=opus');
 });
 
+test('run_on is taken by the action with the handler tests only, and only here or github, each refused at its line; a frozen snapshot with another value still loads', async () => {
+  const overlay = (action: string): string => `schema_version: 1\nextends: classic\nbindings:\n  actions:\n    ${action}\n`;
+  const load = async (text: string) => loadWorkflow('demo', await settings(text));
+  for (const value of ['here', 'github']) {
+    const { workflow } = await load(overlay(`tests: {executor: command, handler: tests, settings: {run_on: ${value}}}`));
+    assert.equal(workflow.bindings.actions!.tests!.settings!.run_on, value);
+  }
+  assert.equal((await load('schema_version: 1\nextends: classic\n')).workflow.bindings.actions!.tests!.settings?.run_on, undefined, 'the template has no line');
+  for (const value of ['GitHub', '"on"', 'SF_TEST_RUN_ON', 'true', 'null', '""', '1', '[github]']) {
+    const text = overlay(`tests: {executor: command, handler: tests, settings: {run_on: ${value}}}`);
+    assert.deepEqual(await failure(() => load(text)), [`workflows/demo.yaml:${at(text, 'run_on')}: bindings.actions.tests.settings.run_on: Expected "here" or "github".`], value);
+  }
+  for (const value of ['github', 'elsewhere', 'true', '""']) {
+    const text = overlay(`e2e: {executor: command, handler: e2e, settings: {run_on: ${value}}}`);
+    assert.deepEqual(await failure(() => load(text)), [`workflows/demo.yaml:${at(text, 'run_on')}: bindings.actions.e2e.settings.run_on: Only the action with the handler tests takes run_on.`], value);
+  }
+  // A template's line is judged in the same words.
+  const template = mini(['- {id: one, executor: sh, action: run}']).replace('handler: run}', 'handler: tests, settings: {run_on: true}}');
+  assert.deepEqual(failureSync(() => buildWorkflow('mini', template)), [`mini.yaml:${at(template, 'run_on')}: bindings.actions.run.settings.run_on: Expected "here" or "github".`]);
+  const frozen = structuredClone((await load(overlay('tests: {executor: command, handler: tests, settings: {run_on: github}}'))).workflow);
+  frozen.bindings.actions!.tests!.settings!.run_on = 'elsewhere';
+  frozen.bindings.actions!.e2e!.settings = { run_on: 'github' };
+  assert.equal(validateEffectiveWorkflow(frozen).bindings.actions!.tests!.settings!.run_on, 'elsewhere');
+});
+
 test('parallel children of one handler with different models: the model field that exists is cited, the one a patch set first', async () => {
   const TWINS = 'Parallel steps of one handler take the same model.';
   const group = (...models: string[]): string => mini([`- {id: p, kind: parallel, children: [${models.map((model, index) => `{id: s${index}, executor: claude, action: think${model}}`).join(', ')}]}`]).replace('handler: think', 'handler: simplify');

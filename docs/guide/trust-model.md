@@ -351,6 +351,14 @@ Without `bwrap` the command does not run at all (`tests_unavailable`); there is 
 the sandbox. It runs with the runner's control group and nice value, so the service's CPU limits
 apply.
 
+**On GitHub's machines** (`run_on: github` in the workspace's own workflow file, see
+[The whole test on GitHub's machines](tests-on-github.md)) none of this sandbox applies: the command
+runs as the repository's workflow file says, on a machine of GitHub's that has the network and nothing
+of yours. The workflow file gives it no secret and a token that may only read the repository, and a
+change that touches `.github` is tested on this machine instead, so it cannot change that. The factory
+pushes the change to a temporary branch for it, before you approve the job's push, and the guard reads
+the commits and the branch's name first. On this machine the command still runs only in the sandbox.
+
 A run may also write the worktree's other files: a build output, a generated source. Nothing
 refuses that here, but a file of the change a run wrote never reaches the commit unreviewed: MR
 preparation finds that the worktree no longer matches the reviewed iteration (What runs outside

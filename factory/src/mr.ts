@@ -782,7 +782,8 @@ async function pushLfsObjects(cwd: string, branch: string, base: string, source:
 // source: the ref pushed to the branch (e.g. the saved commit of a handed-over job,
 // refs/factory/<ticket>); the branch itself by default. The protections are the same. Refused when
 // origin pushes to another project (foreignPushTarget). Git LFS objects of the job go first (pushLfsObjects).
-export async function pushBranch(cwd: string, branch: string, base: string, source?: string): Promise<MrFailure | undefined> {
+// alone: no tag and no submodule goes with the branch, whatever the user's Git settings say.
+export async function pushBranch(cwd: string, branch: string, base: string, source?: string, { alone = false }: { alone?: boolean } = {}): Promise<MrFailure | undefined> {
   const protectedFailure = pushProtection(branch, base);
   if (protectedFailure !== undefined) return protectedFailure;
   const foreign = await foreignPushTarget(cwd);
@@ -793,7 +794,7 @@ export async function pushBranch(cwd: string, branch: string, base: string, sour
     return lfsFailure;
   }
   const refspec = source === undefined ? `${branch}:${branch}` : `${source}:refs/heads/${branch}`;
-  const result = await runGit(cwd, ['push', 'origin', refspec], 1024 * 1024, PUSH_TIMEOUT_MS);
+  const result = await runGit(cwd, ['push', ...(alone ? ['--no-follow-tags', '--recurse-submodules=no'] : []), 'origin', refspec], 1024 * 1024, PUSH_TIMEOUT_MS);
   if (result.code === 0) {
     return undefined;
   }

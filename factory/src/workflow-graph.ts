@@ -453,6 +453,25 @@ export function skillProblems(workflow: Template): Problem[] {
     ? [] : [{ path: [...path, 'skills'], message: 'This step\'s launch takes no skills.' }]));
 }
 
+// The problems of the actions' run_on (where the test command runs, src/execution/workflow-command-settings.ts),
+// for a workflow checkWorkflow accepted (a loaded layer's; in a frozen snapshot any other value means
+// here): only the action with the handler tests takes it, and only here or github.
+export function runOnProblems(workflow: Template): Problem[] {
+  return Object.entries(workflow.bindings.actions ?? {}).flatMap(([name, { handler, settings }]) => (
+    settings === undefined || !Object.hasOwn(settings, 'run_on') ? [] : runOnProblem(name, handler, settings.run_on) ?? []));
+}
+
+// The problem of the run_on of the action name with this handler, or undefined; both as a file has them,
+// whatever the schema says of them (a handler that is missing is the schema's to refuse).
+export function runOnProblem(name: string | number, handler: unknown, runOn: unknown): Problem | undefined {
+  const action: Path = ['bindings', 'actions', name];
+  const path: Path = [...action, 'settings', 'run_on'];
+  if (handler !== undefined && handler !== 'tests') {
+    return { path, message: 'Only the action with the handler tests takes run_on.', alternatives: [[...action, 'handler']] };
+  }
+  return runOn === 'here' || runOn === 'github' ? undefined : { path, message: 'Expected "here" or "github".' };
+}
+
 // The problems of the steps' literal models that no launch can apply, for a workflow checkWorkflow
 // accepted (a loaded layer's; in a frozen snapshot the launch uses its setting): a literal on an agent step
 // whose resolved handler and executor are none of the launches that take one (src/workflow-agent.ts),

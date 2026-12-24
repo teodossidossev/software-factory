@@ -74,7 +74,8 @@ export interface TestsRecord {
   started_at: string;
   ended_at: string;
   duration_ms: number;
-  // null after a timeout or when the sandbox never ran the command.
+  // null after a timeout or when the sandbox never ran the command. A run on GitHub has no exit of
+  // its own: 0 when it passed, 1 when it failed.
   exit_code: number | null;
   timed_out: boolean;
   outcome: TestsOutcome;
@@ -106,6 +107,16 @@ export interface TestsRecord {
   // A guarded workflow run's typed stop (GUARDED_COMMAND_STOPS), on an unavailable record only: the
   // job stops with this code, no Fix and no Accept; absent on every classic record.
   stop_code?: GuardedCommandStop;
+  // A run on GitHub's machines (src/execution/github-tests.ts); absent: it ran on this machine.
+  github?: GithubRun;
+}
+
+// The run on GitHub a record or an event is about: its address, the commit it tested and, of a
+// failure, the jobs that failed ("Part 3 and Part 7").
+export interface GithubRun {
+  url: string;
+  commit: string;
+  failed?: string;
 }
 
 // The typed stops of a guarded workflow command run (src/execution/workflow-command-launch.ts): its
@@ -144,20 +155,25 @@ export type TestsMergeOutcome = (typeof TESTS_MERGE_OUTCOMES)[number];
 // changed, the first watched path it changed, if any).
 export type TestsResult = { aborted: false; record: TestsRecord } | { aborted: true; changed?: string };
 
-// The test step's events of a job (run: the step's start, which all the run's events share): the
+// The test step's events of a job (run: the step's start, which all the run's events share, or the
+// moment a try on GitHub ended without a record, for the events after it): the
 // merge a run on the merge tried (test_merged: ref and commit of the target, how it ended, and the
 // first line of a failure's reason; the run then goes on the worktree unless merged), waiting for
-// the test lane (holder: its holder), running without it (reason: why it could not be
-// taken), the run started (at the lane's grant), and how it ended or the user's Accept of it
-// (accepted_failing), with the last lines of its output (tail); or a pass reused without a run
-// (tests_reused: the tree and the run it took over, reusableRun).
+// the test lane (holder: its holder), for a job that lands first or for GitHub (holder: GitHub),
+// running without the lane (reason: why it could not be taken), running on this machine although the
+// workspace's tests go to GitHub (reason: why), the run started (at the lane's grant, or as GitHub's
+// run is seen: github), and how it ended or the user's Accept of it (accepted_failing), with the last
+// lines of its output (tail); or a pass reused without a run (tests_reused: the tree and the run it
+// took over, reusableRun). A try on GitHub that gave no result, and a pass there that no longer
+// counts, end unavailable with github, and the step goes on.
 export type TestsEvent =
   | { type: 'tests_merge'; run: string; ref: string; commit: string; outcome: TestsMergeOutcome; reason?: string }
   | { type: 'tests_reused'; run: string; command: string; tree: string; reused: ReusedRun }
   | { type: 'tests_waiting'; run: string; holder: string }
   | { type: 'tests_lane_skipped'; run: string; reason: string }
-  | { type: 'tests_started'; run: string; command: string }
-  | { type: 'tests'; run: string; command: string; outcome: TestsOutcome; exit_code: number | null; timed_out: boolean; duration_ms: number; reason?: string; tail: string; tail_truncated?: true };
+  | { type: 'tests_github_skipped'; run: string; reason: string }
+  | { type: 'tests_started'; run: string; command: string; github?: GithubRun }
+  | { type: 'tests'; run: string; command: string; outcome: TestsOutcome; exit_code: number | null; timed_out: boolean; duration_ms: number; reason?: string; github?: GithubRun; tail: string; tail_truncated?: true };
 
 // The fields of a record a run decides; the command and the times are runTestCommand's.
 export type Ending = Pick<TestsRecord, 'exit_code' | 'timed_out' | 'outcome' | 'stop_code'> & { reason?: string; output?: string; output_truncated?: boolean };
@@ -598,11 +614,14 @@ export function durationText(ms: number): string {
 }
 
 // How a failed run ended: "exit 1", "timed out after 30 min", "killed after 7 h" (a signal from
-// outside the factory, or the kernel, ended the sandbox: no exit code, no timeout), or the reason
-// it failed whatever its exit (it changed the agent configuration).
-export function failureText(record: Pick<TestsRecord, 'exit_code' | 'timed_out' | 'duration_ms' | 'reason'>): string {
+// outside the factory, or the kernel, ended the sandbox: no exit code, no timeout), the reason
+// it failed whatever its exit (it changed the agent configuration), or the jobs that failed on GitHub.
+export function failureText(record: Pick<TestsRecord, 'exit_code' | 'timed_out' | 'duration_ms' | 'reason'> & { github?: Pick<GithubRun, 'failed'> }): string {
   if (record.reason !== undefined) {
     return record.reason;
+  }
+  if (record.github?.failed !== undefined) {
+    return `${record.github.failed} failed on GitHub`;
   }
   if (record.timed_out) {
     return `timed out after ${durationText(record.duration_ms)}`;
@@ -648,13 +667,16 @@ export function inlineCommand(command: string): string {
 }
 
 // The Fix section of a failed run (titled Tests): the command, how it ended and the output's last
-// lines in a fence. A run on the merge names the target it merged into and the worktree's base.
+// lines in a fence. A run on the merge names the target it merged into and the worktree's base; a run
+// on GitHub the jobs that failed and its address.
 export function testsFixContent(record: TestsRecord): string {
-  const merged = record.merged_into;
-  const where = merged === undefined ? 'on your worktree' : `on your change merged into ${merged.ref} as it was at MR preparation (${merged.commit.slice(0, 12)})`;
+  const { merged_into: merged, github } = record;
+  const where = merged !== undefined ? `on your change merged into ${merged.ref} as it was at MR preparation (${merged.commit.slice(0, 12)})` : github !== undefined ? 'on your change' : 'on your worktree';
+  const machine = github === undefined ? 'in a sandbox without network' : 'on GitHub\'s machines';
+  const ending = github === undefined ? fixEnding(record) : `${failureText(record)} (${github.url}).`;
   const since = merged === undefined ? '' : ` Your worktree is still on ${merged.base.slice(0, 12)}: \`git diff ${merged.base.slice(0, 12)} ${merged.commit.slice(0, 12)}\` shows what ${merged.ref} brought since.`;
   return [
-    `The factory ran the workspace's test command ${where}, in a sandbox without network, and it failed: ${inlineCommand(record.command)}. ${fixEnding(record)}${since} Make the tests pass; do not weaken or skip a test to get there.`,
+    `The factory ran the workspace's test command ${where}, ${machine}, and it failed: ${inlineCommand(record.command)}. ${ending}${since} Make the tests pass; do not weaken or skip a test to get there.`,
     '',
     ...fixOutput(record),
   ].join('\n');

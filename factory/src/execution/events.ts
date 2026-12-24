@@ -16,12 +16,12 @@ function eventTail(record: TestsRecord): { tail: string; tail_truncated?: true }
   return { tail, ...(truncated ? { tail_truncated: true as const } : {}) };
 }
 
-// The tests event of a record (run: the tests_started event's): its outcome and the last lines of
-// its output for the Stream.
+// The tests event of a record (run: the tests_started event's): its outcome, its run on GitHub, if
+// any, and the last lines of its output for the Stream.
 export function testsEvent(iteration: number, run: string, record: TestsRecord): EventRecord {
   return {
     ts: now(), iteration, type: 'tests', run, command: record.command, outcome: record.outcome, exit_code: record.exit_code, timed_out: record.timed_out,
-    duration_ms: record.duration_ms, ...(record.reason !== undefined ? { reason: record.reason } : {}), ...eventTail(record),
+    duration_ms: record.duration_ms, ...(record.reason !== undefined ? { reason: record.reason } : {}), ...(record.github !== undefined ? { github: record.github } : {}), ...eventTail(record),
   };
 }
 

@@ -8,6 +8,10 @@
 // behind (behind) answers GitHub's compare and GitLab's diverged_commits_count, as the hosts document them.
 // A merge request's author_id answers GitHub's user.id and GitLab's author.id; stall holds a
 // request until the test releases it.
+// GitHub's Actions (actions, for the tests on GitHub's machines, SF-541): the runs of a commit, a run's
+// jobs, a job's log behind a redirect, and in the test's bare origin the branches of a prefix and the
+// deletion of a temporary one.
+import { execFileSync } from 'node:child_process';
 import { createServer, type IncomingHttpHeaders, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 
@@ -42,8 +46,46 @@ export interface FakeMr {
   author_id?: number | string;
 }
 
+export interface FakeRunJob {
+  name: string;
+  conclusion: string | null;
+  // How each step ended; its name is the key.
+  steps?: Record<string, string>;
+  // Default: 8 min 2 s.
+  ms?: number;
+  log?: string;
+  // Default: one of its own, and completed once it has a conclusion.
+  id?: number;
+  status?: string;
+}
+
+export interface FakeRun {
+  id: number;
+  commit: string;
+  status: string;
+  conclusion: string | null;
+  jobs: FakeRunJob[];
+  // The number of jobs the host says it has (default: those of jobs).
+  total?: number;
+  // Its page (default: the one on github.com).
+  url?: string;
+}
+
+export interface FakeActions {
+  // The test's bare origin, whose branches the host has.
+  bare: string;
+  // The run that a push of a temporary branch starts; undefined: none.
+  start: (commit: string) => Omit<FakeRun, 'id' | 'commit'> | undefined;
+  runs: FakeRun[];
+  // The temporary branches the host saw pushed, in order, and the ones it deleted.
+  pushed: Array<{ branch: string; commit: string }>;
+  deleted: string[];
+}
+
 export interface FakeForge {
   url: string;
+  // GitHub's Actions over the test's bare origin; undefined: none.
+  actions?: FakeActions;
   requests: Recorded[];
   mrs: FakeMr[];
   // A status and body that the next request whose "METHOD path" matches answers instead; with
@@ -81,6 +123,77 @@ function withTime(data: Record<string, unknown>, time: { merged_at?: unknown } |
   }
   const { merged_at: _own, ...rest } = data;
   return Object.hasOwn(time, 'merged_at') ? { ...rest, merged_at: time.merged_at } : rest;
+}
+
+export const newActions = (bare: string, start: FakeActions['start']): FakeActions => ({ bare, start, runs: [], pushed: [], deleted: [] });
+
+type Answer = { status: number; data?: unknown; location?: string; text?: string };
+
+// GitHub's answer to a request about Actions, or about a branch of the test's bare origin; undefined
+// for any other request.
+function actionsAnswer(fake: FakeForge, base: string, method: string, url: URL): Answer | undefined {
+  const { actions } = fake;
+  if (actions === undefined) {
+    return undefined;
+  }
+  const inBare = (...args: string[]): string => execFileSync('git', ['--git-dir', actions.bare, ...args], { encoding: 'utf8' }).trim();
+  const refs = (prefix: string): Array<{ branch: string; commit: string }> => inBare('for-each-ref', '--format=%(refname) %(objectname)').split('\n').filter((line) => line.startsWith(`refs/heads/${prefix}`))
+    .map((line) => ({ branch: line.split(' ')[0]!.slice('refs/heads/'.length), commit: line.split(' ')[1]! }));
+  // A branch the host has not seen yet is a push, which starts a run, also of a commit that has one.
+  for (const { branch, commit } of refs('sf-tests/')) {
+    const seen = actions.pushed.filter((each) => each.branch === branch).length > actions.deleted.filter((each) => each === branch).length;
+    if (!seen) {
+      actions.pushed.push({ branch, commit });
+      const run = actions.start(commit);
+      if (run !== undefined) {
+        actions.runs.push({ id: Math.max(1000, ...actions.runs.map(({ id }) => id)) + 1, commit, ...run });
+      }
+    }
+  }
+  const { pathname: path } = url;
+  const log = /^\/logs\/(\d+)$/u.exec(path);
+  if (method === 'GET' && log !== null) {
+    const found = actions.runs.flatMap(({ id, jobs }) => jobs.map((job, index) => ({ job, id: id * 1000 + index }))).find(({ id }) => id === Number(log[1]));
+    return found?.job.log === undefined ? { status: 404, text: 'no such log' } : { status: 200, text: found.job.log };
+  }
+  if (!path.startsWith(`${base}/`)) {
+    return undefined;
+  }
+  const rest = path.slice(base.length);
+  if (method === 'GET' && rest === '/actions/workflows/whole-test.yml/runs') {
+    const runs = url.searchParams.get('event') === 'push' ? actions.runs.filter(({ commit }) => commit === url.searchParams.get('head_sha')).reverse() : [];
+    return { status: 200, data: {
+      total_count: runs.length,
+      workflow_runs: runs.map(({ id, commit, status, conclusion, url: page }) => ({ id, name: 'Whole test', head_sha: commit, event: 'push', status, conclusion, html_url: page ?? `https://github.com${base.slice('/repos'.length)}/actions/runs/${id}` })),
+    } };
+  }
+  const jobs = /^\/actions\/runs\/(\d+)\/jobs$/u.exec(rest);
+  const run = jobs === null ? undefined : actions.runs.find(({ id }) => id === Number(jobs[1]));
+  if (method === 'GET' && run !== undefined) {
+    const from = Date.parse('2026-12-24T10:00:00Z');
+    return { status: 200, data: { total_count: run.total ?? run.jobs.length, jobs: run.jobs.map((job, index) => ({
+      id: job.id ?? run.id * 1000 + index, name: job.name, status: job.status ?? (job.conclusion === null ? 'in_progress' : 'completed'), conclusion: job.conclusion,
+      started_at: '2026-12-24T10:00:00Z', completed_at: job.conclusion === null ? null : new Date(from + (job.ms ?? 482_000)).toISOString(),
+      steps: Object.entries(job.steps ?? {}).map(([name, conclusion], number) => ({ name, number: number + 1, status: 'completed', conclusion })),
+    })) } };
+  }
+  const logs = /^\/actions\/jobs\/(\d+)\/logs$/u.exec(rest);
+  if (method === 'GET' && logs !== null) {
+    return { status: 302, location: `${fake.url}/logs/${logs[1]}?sig=signature` };
+  }
+  if (method === 'GET' && rest.startsWith('/git/matching-refs/heads/')) {
+    return { status: 200, data: refs(decodeURIComponent(rest.slice('/git/matching-refs/heads/'.length))).map(({ branch, commit }) => ({ ref: `refs/heads/${branch}`, object: { sha: commit, type: 'commit' } })) };
+  }
+  const branch = method === 'DELETE' && rest.startsWith('/git/refs/heads/sf-tests/') ? decodeURIComponent(rest.slice('/git/refs/heads/'.length)) : undefined;
+  if (branch !== undefined) {
+    if (!refs(branch).some((each) => each.branch === branch)) {
+      return { status: 422, data: { message: 'Reference does not exist' } };
+    }
+    inBare('update-ref', '-d', `refs/heads/${branch}`);
+    actions.deleted.push(branch);
+    return { status: 204 };
+  }
+  return undefined;
 }
 
 const MERGE_SHA = 'c'.repeat(40);
@@ -136,6 +249,12 @@ export async function startFakeForge(kind: 'github' | 'gitlab', repoPath: string
         const size = Number(url.searchParams.get('per_page') ?? 30);
         const page = Number(url.searchParams.get('page') ?? 1);
         send(200, fake.lists[path]!.slice((page - 1) * size, page * size));
+        return;
+      }
+      const answer = kind === 'github' ? actionsAnswer(fake, github, req.method ?? '', url) : undefined;
+      if (answer !== undefined) {
+        const { status, data, location, text } = answer;
+        res.writeHead(status, { ...(data !== undefined ? { 'content-type': 'application/json' } : {}), ...(location !== undefined ? { location } : {}) }).end(text ?? (data === undefined ? undefined : JSON.stringify(data)));
         return;
       }
       // Deletes the branch of a merge request once: true when it did, with a 204 and no body.

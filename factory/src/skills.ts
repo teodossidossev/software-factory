@@ -4,7 +4,8 @@
 // skill some role chose. The Implementer's wrapper binds its own skills' folders read-only at
 // <config dir>/skills; the reviewers and the Task check get theirs in their prompts (code-review as
 // the reviewers' method, the others as <skill> blocks, skillBlocks); the planning method is the
-// planner's skills.
+// planner's skills. The simplification pass and the last review have no role: a list of their own
+// step in the job's workflow gives them theirs, in their prompts too (src/last-review.ts's skillsMethod).
 //
 // The snapshot, <state dir>/skills, is a link to one folder of <state dir>/skills.d/, each folder a
 // full set: every chosen skill's folder and versions.json ({ <name>: <skillFolderHash> }). A sync
@@ -65,11 +66,14 @@ export function stepsOf(value: unknown): StepSkills {
   }));
 }
 
-// The lists of its own a workflow gives the steps, an empty one included.
+// The lists of its own a workflow gives the steps, an empty one included. The last review's list also
+// decides whether there is one, on the classic engine too, which never reads a step's enabled: a list
+// at last_review with enabled: false is an empty one here.
 export function stepLists({ flow, bindings: { actions = {} } }: Pick<Template, 'flow' | 'bindings'>): StepSkills {
   const steps = (group: Group): Step[] => group.children.flatMap((child) => (isGroup(child) ? steps(child) : [child]));
   const own = (step: Step): boolean => Object.hasOwn(actions, step.action) && actions[step.action]!.handler === OWN_STEP_HANDLER;
-  return stepsOf(Object.fromEntries(steps(flow).filter((step) => isSkillStep(step.id) || own(step)).map((step) => [step.id, step.skills])));
+  const listed = (step: Step): string[] | undefined => (step.id === 'last_review' && step.enabled === false && step.skills !== undefined ? [] : step.skills);
+  return stepsOf(Object.fromEntries(steps(flow).filter((step) => isSkillStep(step.id) || own(step)).map((step) => [step.id, listed(step)])));
 }
 
 export interface SkillsSync {
@@ -354,6 +358,23 @@ export async function jobSkills(stateDir: string, events: string): Promise<JobSk
   };
 }
 
+// What a job's last review follows: the list its skills event recorded (events: its events.jsonl), else
+// the workspace's last_review_skill as the registry holds it now (key). Undefined: the job has no last
+// review, which an empty list says too, whatever the key.
+export type LastReviewSkills = { folder: string; skills: string[] } | { key: string };
+export async function lastReviewSkills(stateDir: string, events: string, key: string | undefined): Promise<LastReviewSkills | undefined> {
+  const { folder, steps: { last_review: skills } } = await jobSkills(stateDir, events);
+  if (skills === undefined) {
+    return key === undefined ? undefined : { key };
+  }
+  return skills.length === 0 ? undefined : { folder, skills };
+}
+
+// Whether a workflow run's last review has a skill to follow: lastReviewSkills' answer (follows), or
+// the pinned skills of a job an earlier factory claimed (jobDir: the job's folder).
+export const lastReviewHasSkill = async (follows: LastReviewSkills | undefined, jobDir: string): Promise<boolean> =>
+  follows !== undefined || (await import('./workflow-skills.js')).pinBearing(jobDir);
+
 // The Implementer's step a turn of a job belongs to: MR text for the turn that writes it, Implement
 // until the first Fix is applied, then Fix. A message's and a merge conflict's turns go on with the
 // step that wrote last, as the workflow's routes for a message do (owns_implement, owns_fix).
@@ -626,6 +647,10 @@ export function planWarning({ planSkill, planMissing = [] }: { planSkill: string
 
 // The line in front of a prompt's <skill> blocks.
 export const SKILL_BLOCKS_LINE = 'The user chose the skills below (<skill> blocks) for this work: follow each where it fits what you are asked to do here; where one and the rules above differ, the rules win.';
+
+// The line after a prompt's method that names the skill files left out of it; none when none was.
+export const omittedLines = (omitted: readonly string[]): string[] =>
+  (omitted.length > 0 ? [`(Left out of the method, over ${MAX_SKILL_BLOCKS_BYTES / 1024} KiB or not text: ${omitted.join(', ')}.)`] : []);
 
 // The <skill name="..."> blocks of a prompt: each of names' SKILL.md in folder (a snapshot), whole,
 // in order, at most maxBytes in all; a skill that would pass the limit, or has no SKILL.md there, is

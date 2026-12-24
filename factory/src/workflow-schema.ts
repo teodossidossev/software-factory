@@ -77,15 +77,17 @@ const budget = z.strictObject({ cost_usd: z.number().optional(), codex_tokens: z
 const ports = z.array(z.int().min(1).max(65_535)).refine(distinct, 'Ports must be distinct.').register(definitions, { uniqueItems: true });
 // The action handler of a workspace's own step after Implement (src/execution/own-step.ts).
 export const OWN_STEP_HANDLER = 'skill';
-// The steps whose launches use skills, by their action handlers: the Implementer's turns and the two
-// reviewers, whose steps have these IDs in the classic template too, then a workspace's own step.
-export const SKILL_STEPS = ['implement', 'fix', 'mr_text', 'claude_review', 'codex_gate', OWN_STEP_HANDLER] as const;
+// The steps whose launches use skills, by their action handlers: the Implementer's turns, the two
+// reviewers, the simplification pass and the last review, whose steps have these IDs in the classic
+// template too, then a workspace's own step.
+export const SKILL_STEPS = ['implement', 'fix', 'mr_text', 'claude_review', 'codex_gate', 'simplify', 'last_review', OWN_STEP_HANDLER] as const;
 // Where the change comments of a workspace's own step lead: a Fix before the reviews (what an absent
 // field means too), or nowhere, as comments on the job's page.
 export const OWN_STEP_FINDINGS = ['fix', 'comments'] as const;
 
 // A step's skills: the names of installed skills, each once. Absent, the step uses its role's
-// (src/skill-roles.ts); empty, none (src/skills.ts).
+// (src/skill-roles.ts), simplify none and last_review the workspace's last_review_skill; empty, none
+// (src/skills.ts), and no last review.
 const skills = ids.refine(distinct, 'Skills must be distinct.').register(definitions, { uniqueItems: true });
 
 // The managed preview of the handed-over checkout (src/managed-preview.ts), set only by a workspace

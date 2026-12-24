@@ -876,10 +876,11 @@ test('lastReviewStop: a classic run requires the last review where the workspace
   const jobs = new JobStore(await tempDir());
   const job = { workspace: 'app', ticket: 'T-1', iteration: 2, created_at: '2026-12-14T10:00:00.000Z', mr_conflict_turn: false } as Job;
   await mkdir(jobs.iterationDir('app', 'T-1', 2), { recursive: true });
+  const key = { key: '/skills/last' };
   assert.equal(await lastReviewStop(jobs, job, undefined), undefined);
-  assert.equal(await lastReviewStop(jobs, job, '/skills/last'), 'The last review of iteration 2 did not run. The MR was not prepared. Retry runs it with the MR preparation.');
-  assert.equal(await lastReviewStop(jobs, { ...job, engine: 'workflow' }, '/skills/last'), undefined);
-  assert.notEqual(await lastReviewStop(jobs, { ...job, engine: 'workflow', workflow_superseded: 'delivery' } as Job, '/skills/last'), undefined, 'a run pinned to classic: as classic');
+  assert.equal(await lastReviewStop(jobs, job, key), 'The last review of iteration 2 did not run. The MR was not prepared. Retry runs it with the MR preparation.');
+  assert.equal(await lastReviewStop(jobs, { ...job, engine: 'workflow' }, key), undefined);
+  assert.notEqual(await lastReviewStop(jobs, { ...job, engine: 'workflow', workflow_superseded: 'delivery' } as Job, key), undefined, 'a run pinned to classic: as classic');
 });
 
 // A workflow job in MR preparation, its flow text (MR text), last (last review, its when given), commit;

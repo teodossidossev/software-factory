@@ -1892,6 +1892,21 @@ test('the floor at either patch layer: removal, an unresolved guard, a jump over
   assert.deepEqual(['simplify', 'handover', 'last_review'].map((id) => stepOf(toggled, id).enabled), [false, false, true]);
 });
 
+test('the floor by a last review: with both reviewers off in the workspace\'s file a list at last_review holds it, beside last_review_skill or not; a list switched off, and an empty one, beside the key too, are refused as no review; without a list the key decides', async () => {
+  const keyed = { ...WORKSPACE, lastReviewSkill: '/skills/last' };
+  const overlay = (lastReview?: string): string => ['schema_version: 1', 'extends: classic', 'steps:', '  claude_review: {enabled: false}', '  codex_gate: {enabled: false}', ...(lastReview === undefined ? [] : [`  last_review: ${lastReview}`]), ''].join('\n');
+  const refused = ['workflows/demo.yaml: (root): Every route to a delivery step must run a review; one does not.'];
+  const held = ['evidence', { any_of: ['last_review'] }, 'tests'];
+  for (const workspace of [WORKSPACE, keyed]) {
+    assert.deepEqual((await prepare({ workspace, overlay: overlay('{skills: [tdd]}') })).payload.required_check_ids, held);
+    for (const off of ['{skills: [tdd], enabled: false}', '{skills: []}']) {
+      assert.deepEqual(await failure(async () => prepare({ workspace, overlay: overlay(off) })), refused, off);
+    }
+  }
+  assert.deepEqual((await prepare({ workspace: keyed, overlay: overlay() })).payload.required_check_ids, held);
+  assert.deepEqual(await failure(async () => prepare({ overlay: overlay() })), refused);
+});
+
 test('the snapshot\'s reviewers: flags frozen from SF_REVIEW, the gate, SF_CLAUDE_REVIEW and the Task\'s review, as the classic engine decides them; the group and the allowed gap', async () => {
   const settled = async (config: Config, review?: TaskReview, workspace = WORKSPACE): Promise<unknown[]> => {
     const { payload } = await prepare({ config, ...(review !== undefined ? { review } : {}), workspace });
@@ -2188,16 +2203,24 @@ test('skills: a skill that is not installed is refused at the layer that names i
   assert.deepEqual(await failure(async () => loadSkills(await settings(inserted), undefined, async () => new Set())), [`workflows/demo.yaml:${at(inserted, 'skills')}: insert_after.0.step.skills: Skill 1 is not installed (sf skills lists the installed ones).`]);
 });
 
-test('skills: a step whose launch uses none takes no nonempty list, at every layer; an empty one goes anywhere', async () => {
+test('skills: a step whose launch uses none takes no nonempty list, at every layer; an empty one goes anywhere; every other Claude or Codex step takes one at each', async () => {
   const refusal = 'This step\'s launch takes no skills.';
-  for (const step of ['simplify', 'last_review', 'design_review']) {
-    const overlay = `schema_version: 1\nextends: classic\nsteps:\n  ${step}: {skills: [tdd]}\n`;
-    assert.deepEqual(await failure(async () => loadSkills(await settings(overlay))), [`workflows/demo.yaml:${at(overlay, 'skills')}: steps.${step}.skills: ${refusal}`], step);
-    assert.deepEqual(await failure(async () => loadSkills(await settings(), `overrides: ${step}:skills=tdd`)), [`${TASK}: overrides entry 1: ${refusal}`], step);
-    assert.deepEqual(stepOf(await loadSkills(await settings(overlay.replace('[tdd]', '[]'))), step).skills, [], step);
-  }
-  for (const step of ['implement', 'fix', 'mr_text', 'claude_review', 'codex_gate']) {
-    assert.deepEqual(stepOf(await loadSkills(await settings(), `overrides: ${step}:skills=tdd`), step).skills, ['tdd'], step);
+  const listed = (step: string, list = '[tdd]'): string => `schema_version: 1\nextends: classic\nsteps:\n  ${step}: {skills: ${list}}\n`;
+  const overlay = listed('design_review');
+  assert.deepEqual(await failure(async () => loadSkills(await settings(overlay))), [`workflows/demo.yaml:${at(overlay, 'skills')}: steps.design_review.skills: ${refusal}`]);
+  assert.deepEqual(await failure(async () => loadSkills(await sharing(overlay))), [`workflows/_shared.yaml:${at(overlay, 'skills')}: steps.design_review.skills: ${refusal}`]);
+  assert.deepEqual(await failure(async () => loadSkills(await settings(), 'overrides: design_review:skills=tdd')), [`${TASK}: overrides entry 1: ${refusal}`]);
+  assert.deepEqual(stepOf(await loadSkills(await settings(listed('design_review', '[]'))), 'design_review').skills, []);
+  for (const step of ['implement', 'fix', 'mr_text', 'claude_review', 'codex_gate', 'simplify', 'last_review']) {
+    assert.deepEqual(stepOf(await loadSkills(await settings(listed(step))), step).skills, ['tdd'], step);
+    assert.deepEqual(stepOf(await loadSkills(await sharing(listed(step))), step).skills, ['tdd'], step);
+    assert.deepEqual(stepOf(await loadSkills(await sharing(listed(step), listed(step, '[implement, tdd]').replace('classic', 'shared'))), step).skills, ['implement', 'tdd'], step);
+    assert.deepEqual(stepOf(await loadSkills(await settings(listed(step, '[]')), `overrides: ${step}:skills=tdd`), step).skills, ['tdd'], step);
+    // The template's own list.
+    const text = await readFile(new URL('../../workflows/classic.yaml', import.meta.url), 'utf8');
+    const template = text.replace(new RegExp(`( +- id: ${step}\\n( +)executor: [a-z]+\\n)`, 'u'), '$1$2skills: [tdd]\n');
+    assert.notEqual(template, text, step);
+    assert.deepEqual(stepOf(buildWorkflow('classic', template).workflow, step).skills, ['tdd'], step);
   }
 });
 
@@ -2257,10 +2280,10 @@ test('sf workflow validate: each layer\'s skills checked against the installed o
   assert.equal(refused.status, 1);
   assert.equal(refused.stderr, `workflows/demo.yaml:${at(overlay, 'skills')}: steps.implement.skills: Skill 2 is not installed (sf skills lists the installed ones).\n`);
   assert.ok(!refused.stderr.includes('private-skill'));
-  const elsewhere = 'schema_version: 1\nextends: classic\nsteps:\n  simplify: {skills: [tdd]}\n';
+  const elsewhere = 'schema_version: 1\nextends: classic\nsteps:\n  design_review: {skills: [tdd]}\n';
   await writeFile(join(config, 'workflows', 'demo.yaml'), elsewhere);
   const misplaced = sf(['workflow', 'validate', 'demo'], config, skills);
-  assert.deepEqual([misplaced.status, misplaced.stderr], [1, `workflows/demo.yaml:${at(elsewhere, 'skills')}: steps.simplify.skills: This step's launch takes no skills.\n`]);
+  assert.deepEqual([misplaced.status, misplaced.stderr], [1, `workflows/demo.yaml:${at(elsewhere, 'skills')}: steps.design_review.skills: This step's launch takes no skills.\n`]);
   await writeFile(join(config, 'workflows', 'demo.yaml'), overlay.replace('private-skill', 'frontend-design'));
   const valid = sf(['workflow', 'validate', 'demo'], config, skills);
   assert.equal(valid.stderr, '');

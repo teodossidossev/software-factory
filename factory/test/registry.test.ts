@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 import { FactoryError } from '../src/errors.js';
 import {
-  configDir, digestSettings, editedEntry, MAX_DIGEST_TIMES, MAX_LABEL_CHARS, explainSettings, isNotifyMode, loadRegistry, NOTIFY_MODES, parseRegistry, type RegistryReadMode, resolveWorkspace, saveRegistry, setRegistryReadMode, setWorkspaceAutoPlanner, WORKSPACE_COLORS, workspaceApp, workspaceColor,
+  configDir, digestSettings, editedEntry, MAX_DIGEST_TIMES, MAX_LABEL_CHARS, explainSettings, isNotifyMode, loadRegistry, NOTIFY_MODES, parseRegistry, type RegistryReadMode, registryWarnings, resolveWorkspace, saveRegistry, setRegistryReadMode, setWorkspaceAutoPlanner, WORKSPACE_COLORS, workspaceApp, workspaceColor,
   workspaceDigest, workspaceIssueImport, workspaceNotify, workspaceNotifyMode,
 } from '../src/registry.js';
 
@@ -27,6 +27,18 @@ after(async () => {
 });
 
 const entry = { read_checkout: '/srv/app', work_checkout: '/srv/app-work' };
+
+test('registryWarnings: sf serve\'s lines on the workspaces whose work_checkout is ignored and on those with a last_review_skill; none without either', () => {
+  const plain = { read_checkout: '/srv/app', work_checkout: '/srv/app' };
+  const skilled = { ...plain, last_review_skill: '/srv/skills/review' };
+  const ignored = 'warning: the work_checkout of workspace(s) a, b is ignored: every job works in a worktree of the checkout.';
+  const key = 'warning: the last_review_skill of workspace(s) c, d will go: name the installed skill in the workflow file instead (steps.last_review.skills); a list there wins over it.';
+  assert.deepEqual(registryWarnings({ workspaces: {} }), []);
+  assert.deepEqual(registryWarnings({ workspaces: { plain, bare: { read_checkout: '/srv/app' } } }), []);
+  assert.deepEqual(registryWarnings({ workspaces: { a: entry, plain, b: entry } }), [ignored]);
+  assert.deepEqual(registryWarnings({ workspaces: { c: skilled, plain, d: skilled } }), [key]);
+  assert.deepEqual(registryWarnings({ workspaces: { c: skilled, a: entry, d: skilled, b: entry } }), [ignored, key]);
+});
 
 function invalid(text: string): void {
   assert.throws(() => parseRegistry(text), (error: unknown) => error instanceof FactoryError && error.code === 'registry_invalid', text);

@@ -4,17 +4,20 @@
 // stop the job (simplify_offered); Simplify writes the Fix section and the ledger entries, a reviewer
 // cannot ask for them back, and the pass never runs twice; Skip (sf accept, gate on) prepares the
 // MR with the suggestions listed on the Merge request screen; a failed run goes on to MR
-// preparation. SF-125: the suggestions are stored redacted.
+// preparation; the step's own list in a workflow file is in the pass's prompt, and a skill the job has
+// no copy of only fails the pass. SF-125: the suggestions are stored redacted.
 import assert from 'node:assert/strict';
-import { readFile, stat } from 'node:fs/promises';
+import { mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { JobStore } from '../src/jobs.js';
 import { mrNotes } from '../src/mr-notes.js';
+import { saveRegistry } from '../src/registry.js';
 import { REVIEW_DENIED_TOOLS } from '../src/review.js';
 import { SIMPLIFY_HEADING } from '../src/rules.js';
+import { SKILL_BLOCKS_LINE } from '../src/skills.js';
 import { MAX_TASK_BYTES, writeTask } from '../src/task-file.js';
-import { assertPathDenials, call, codexLog, codexScript, fakeCodex, newEnv, newRepo, putTask, reviewLog, reviewScript, runCli, script, serve, stop, task, waitFor } from './support/harness.js';
+import { assertPathDenials, call, codexLog, codexScript, FAKE_SKILLS, fakeCodex, newEnv, newRepo, putTask, reviewLog, reviewScript, runCli, script, serve, stop, task, waitFor } from './support/harness.js';
 
 const ITEM = { path: 'README.md', problem: 'It greets anyone.', expected: 'Check the reader first.', severity: 'blocker' };
 const FIX = { verdict: 'fix', summary: 'Unchecked.', items: [ITEM], accepted_sensitive: [] };
@@ -126,6 +129,53 @@ test('gate off, no suggestions: the pass runs after the clean Claude review on t
     await stop(served);
   }
 });
+
+for (const [engine, settings] of [['classic', {}], ['workflow', { SF_TEST_ENGINE: 'workflow' }]] as const) {
+  test(`a list at simplify, ${engine} engine: the workflow file's skills stand in the pass's prompt; without the job's copy of one the pass fails, and the job goes on to ready`, async () => {
+    const env = await newEnv(`simplify-skills-${engine}`, { SF_REVIEW: 'on', SF_GATE: 'off', SF_SIMPLIFY: 'on', ...settings });
+    const repo = await newRepo(env, `simplify-skills-${engine}-repo`, false);
+    await saveRegistry({ workspaces: { app: { read_checkout: repo, work_checkout: repo, test_command: 'true' } } }, env.config);
+    await mkdir(join(env.config, 'workflows'), { recursive: true });
+    await writeFile(join(env.config, 'workflows', 'app.yaml'), 'schema_version: 1\nextends: classic\nsteps:\n  simplify: {skills: [prototype, tdd]}\n');
+    await putTask(env, repo, 'S-10', 'Greet the reader');
+    await putTask(env, repo, 'S-11', 'Greet the reader');
+    await script(env, [...turns('S-10'), ...turns('S-11')]);
+    await reviewScript(env, [
+      { output: FIX }, { output: CLEAN }, { output: NONE },
+      { output: FIX }, { output: CLEAN, startFile: 'review-started', waitFile: 'review' }, { output: NONE },
+    ]);
+    const served = await serve(env);
+    try {
+      const jobs = new JobStore(env.state);
+      await call(served, 'start', { workspace: 'app', ticket: 'S-10' });
+      await waitFor(served, 'S-10', 'ready_for_human_review', 2);
+      const log = await reviewLog(env);
+      assert.equal(log.length, 3);
+      const block = (name: string): string => `<skill name="${name}">\n${FAKE_SKILLS[name]}\n</skill>`;
+      assert.match(log[2]!.prompt, /^Simplification pass of ticket S-10/);
+      assert.ok(log[2]!.prompt.includes(`${SKILL_BLOCKS_LINE}\n${block('prototype')}\n\n${block('tdd')}\n\n<task_file path=".software-factory/S-10.md"`), log[2]!.prompt);
+      // Only the pass follows them.
+      assert.ok(!log[1]!.prompt.includes(FAKE_SKILLS.prototype!));
+
+      await call(served, 'start', { workspace: 'app', ticket: 'S-11' });
+      const deadline = Date.now() + 40_000;
+      while (!(await exists(join(env.home, 'review-started')))) {
+        assert.ok(Date.now() < deadline, 'the second review did not start');
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+      const { folder } = (await events(jobs, 'S-11')).find((event) => event.type === 'skills')!;
+      await rm(join(env.state, String(folder), 'tdd'), { recursive: true });
+      await writeFile(join(env.home, 'review'), '');
+      await waitFor(served, 'S-11', 'ready_for_human_review', 2);
+      const failed = await jobs.readSimplify('app', 'S-11', 2);
+      assert.ok(failed !== undefined && 'error' in failed, JSON.stringify(failed));
+      assert.equal(failed.error, 'The simplification pass could not start: the job has no copy of the skill tdd');
+      assert.equal((await reviewLog(env)).length, 5, 'the pass had no session');
+    } finally {
+      await stop(served);
+    }
+  });
+}
 
 test('Fix sections of an earlier job: the pass reads the Task base alone and lists every Fix, a legacy one whose pointer the Task dropped too', async () => {
   const env = await newEnv('simplify-legacy', { SF_REVIEW: 'on', SF_SIMPLIFY: 'on' });

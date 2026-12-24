@@ -25,7 +25,8 @@
 // and an optional `auto_planner` (New ticket on the dashboard with the owner Claude Code starts the
 // ticket's planner session once its images are stored; absent: false) and an optional
 // `last_review_skill` (src/last-review.ts: the absolute path of the folder of the last review's
-// skill; absent: no last review) and an optional `issue_import` (src/issue-import.ts: on, the issue
+// skill, read where the workflow gives the step last_review no skills list, which wins over it; with
+// neither: no last review) and an optional `issue_import` (src/issue-import.ts: on, the issue
 // key prefixes, the Jira site, the allowlist hook of the issue read and an optional points_field;
 // absent or off: no import) and an optional `plan_revision` (src/plan-revision.ts: `rounds`, a whole
 // number from 1 to 5, and `force_majors`, absent false: the factory revises a queued Task from its
@@ -490,7 +491,8 @@ export interface Workspace {
   autoQueue?: boolean;
   // "auto_planner": true in workspaces.json; absent otherwise.
   autoPlanner?: boolean;
-  // The workspace's last_review_skill: the folder of the last review's skill; absent: no last review.
+  // The workspace's last_review_skill: the folder of the last review's skill where the workflow gives
+  // its step no list (src/skills.ts's lastReviewSkills); absent and without a list: no last review.
   lastReviewSkill?: string;
   // The workspace's plan_revision: the rounds and force_majors (false when absent); absent: no revision.
   planRevision?: PlanRevisionSettings;
@@ -505,9 +507,16 @@ export interface PlanRevisionSettings {
   forceMajors: boolean;
 }
 
-// The entries whose ignored work_checkout differs from the checkout, for one warning at start.
-export function ignoredWorkCheckouts(registry: Registry): string[] {
-  return Object.entries(registry.workspaces).filter(([, entry]) => entry.work_checkout !== undefined && entry.work_checkout !== entry.read_checkout).map(([name]) => name);
+// sf serve's warning lines on the registry at its start: the workspaces whose ignored work_checkout
+// differs from the checkout, then those that still name the last review's skill here.
+export function registryWarnings(registry: Registry): string[] {
+  const named = (which: (entry: WorkspaceEntry) => boolean): string => Object.entries(registry.workspaces).filter(([, entry]) => which(entry)).map(([name]) => name).join(', ');
+  const ignored = named((entry) => entry.work_checkout !== undefined && entry.work_checkout !== entry.read_checkout);
+  const skilled = named((entry) => entry.last_review_skill !== undefined);
+  return [
+    ...(ignored === '' ? [] : [`warning: the work_checkout of workspace(s) ${ignored} is ignored: every job works in a worktree of the checkout.`]),
+    ...(skilled === '' ? [] : [`warning: the last_review_skill of workspace(s) ${skilled} will go: name the installed skill in the workflow file instead (steps.last_review.skills); a list there wins over it.`]),
+  ];
 }
 
 export function configDir(env: NodeJS.ProcessEnv = process.env): string {

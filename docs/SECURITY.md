@@ -447,8 +447,10 @@ refused), and the factory's test command passed in a sandbox without network on 
   `.software-factory/<ticket>.md`, which the Implementer can write, is not what they read.
 - **The last review is read-only and advisory.** It runs as the Claude review does (read tools
   only, the path denials, no user settings, memory or MCP server), its comments are redacted, it
-  changes nothing, and nothing it writes reaches the MR text. Where the workspace has a last-review
-  skill (`last_review_skill`), every iteration of the review loop passes the last review before
+  changes nothing, and nothing it writes reaches the MR text. Where the job has a last review (the
+  workflow's settings files give the step `last_review` a skill and leave it on; without a list there, the
+  workspace has a `last_review_skill`, and on the workflow engine the files leave the step on), which no
+  Task can switch on or off, every iteration of the review loop passes the last review before
   its commit: none is committed, and so none is handed over or pushed, unless that review ran and
   succeeded; a run that fails runs once more, and a second failure stops the job before the commit
   (`last_review_failed`). A quick fix after it is bounded (`SF_QUICK_FIX_MAX_LINES`,

@@ -278,7 +278,7 @@ test('a step\'s skills: its own list with the settings file that set it, an empt
     const { sha256 } = JSON.parse((await fetchRaw(new URL(OVERLAY_API, site.dashboard.url))).body) as { sha256: string };
     for (const [steps, message] of [
       [{ fix: { skills: ['tdd', 'absent'] } }, 'Skill 2 is not installed (sf skills lists the installed ones).'],
-      [{ simplify: { skills: ['tdd'] } }, "This step's launch takes no skills."],
+      [{ design_review: { skills: ['tdd'] } }, "This step's launch takes no skills."],
     ] as const) {
       const content = file('shared', { steps });
       const preview = await post(site, `${OVERLAY_API}/validate`, { content });
@@ -289,6 +289,38 @@ test('a step\'s skills: its own list with the settings file that set it, an empt
       assert.ok(save.text.includes(message.replaceAll('"', '\\"')), save.text);
       assert.equal(await readFile(site.path('app'), 'utf8'), saved);
     }
+  });
+});
+
+test('Simplify and the last review: a list of the shared file, of the workspace\'s own and an empty one, each with its file in the answer and in the row Skills; a last review with a list has no row "Last review skill"; without a list neither step has a row Skills, and that row is there', async () => {
+  await withSite(async (site) => {
+    const STEPS = ['simplify', 'last_review'] as const;
+    const list = (base: string, skills: string[]): string => file(base, { steps: Object.fromEntries(STEPS.map((id) => [id, { skills: [...skills] }])) });
+    // The step's list, its place and its file in the answer, and whether its settings have last_review_skill's field.
+    const answer = (selection: Ok, id: string): unknown[] => { const step = stepIn(selection, id); return [step.skills, step.skills_from, step.skills_in, step.action_settings.some(({ field }) => field === 'skill')]; };
+    const check = async (expected: unknown[], row: string | undefined, key: boolean): Promise<void> => {
+      const selection = await readOk(site);
+      assert.deepEqual(STEPS.map((id) => answer(selection, id)), [[...expected, false], [...expected, key]]);
+      const page = await shownPage(site);
+      const rows = STEPS.map((id) => details(page, id));
+      assert.deepEqual(rows.map((step) => step.Skills), [row, row]);
+      assert.deepEqual(rows.map((step) => Object.hasOwn(step, 'Last review skill')), [false, key]);
+    };
+    await site.put(undefined);
+    await check([[], null, null], undefined, true);
+    await site.put(list('classic', ['tdd']));
+    await check([['tdd'], 'step', 'shared'], 'tdd (this step, Shared settings)', false);
+    await site.put(list('classic', ['tdd']), list('shared', ['grilling', 'tdd']));
+    await check([['grilling', 'tdd'], 'step', 'overlay'], 'grilling, tdd (this step, Workspace overlay)', false);
+    await site.put(list('classic', ['tdd']), list('shared', []));
+    await check([[], 'step', 'overlay'], 'none (this step, Workspace overlay)', false);
+    await site.put(list('classic', []));
+    await check([[], 'step', 'shared'], 'none (this step, Shared settings)', false);
+    // The words of the last review's step.
+    const page = await shownPage(site);
+    root(page).querySelectorAll('.wp-railcard button[data-wfstep]').find((node) => node.dataset.wfstep === 'last_review')!.click();
+    assert.match(root(page).querySelector('.wf-inspector')!.textContent, /Claude reviews the finished change once more by the skills set for it\./);
+    assert.match(root(page).textContent, /when it has a skill/);
   });
 });
 

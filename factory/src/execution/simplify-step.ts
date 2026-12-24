@@ -1,6 +1,7 @@
 // One attempt of the simplification pass (src/simplify.ts): its session with its step's model and the
 // job's review turn cap on the workflow engine, else SF_REVIEW_MODEL and SF_REVIEW_MAX_TURNS
-// (execution/workflow-step-model.ts), and the review's settings (the sandbox, the workflow step's effort), its messages in events.jsonl redacted
+// (execution/workflow-step-model.ts), the skills of the step's own list in the job's workflow (none
+// without one: the pass has no role), and the review's settings (the sandbox, the workflow step's effort), its messages in events.jsonl redacted
 // as the review's, and its end as ReviewsPart applies it under the lock: the outcome (a failure message
 // redacted, the suggestions redacted), the plan's usage limit read before redaction, the code of a pass
 // refused before it started (user_settings_weaken_sandbox), and the settings its result records. A
@@ -9,11 +10,13 @@
 import type { ImageRef } from '../attachments.js';
 import { FactoryError } from '../errors.js';
 import { type Job, now } from '../jobs.js';
+import { skillsMethod } from '../last-review.js';
 import { SIMPLIFIER } from '../ledger.js';
 import type { Redactor } from '../redact.js';
 import type { StructuredOutcome } from '../review.js';
 import { type PathDenials, USER_SETTINGS_WEAKEN_SANDBOX } from '../sandbox-denials.js';
 import { runSimplify, type SimplifyOutput, simplifyPrompt } from '../simplify.js';
+import { jobSkills } from '../skills.js';
 import { type UsageLimit, usageLimit } from '../usage-limit.js';
 import type { JobStorePort, LivePort, SettingsPort } from './ports.js';
 import type { RunningReview } from './shared.js';
@@ -57,8 +60,11 @@ export async function runSimplifyAttempt(deps: SimplifyDeps, job: Job, running: 
     // The pass's material (execution/workflow-dispatch-adapters.ts).
     const input = await simplifyInput(deps.store.jobs, job);
     const { config } = deps.settings;
+    // The skills of the list the job recorded for the step, from its copies; one it has no copy of fails the pass.
+    const { folder, steps: { simplify: skills = [] } } = await jobSkills(config.stateDir, deps.store.jobs.eventsPath(job.workspace, job.ticket));
+    const method = skills.length > 0 ? { method: await skillsMethod(folder, skills) } : {};
     const effort = (await deps.settings.steps?.override(job, 'simplify'))?.effort ?? config.reviewEffort;
-    outcome = await runSimplify(simplifyPrompt(input), {
+    outcome = await runSimplify(simplifyPrompt({ ...input, ...method }), {
       cwd: worktree, claudePath: config.claudePath, sandbox: config.sandbox, model, effort,
       pathDenials: (sessionTmp) => deps.pathDenials(job, worktree, sessionTmp),
       maxTurns, signal: running.controller.signal, images: deps.imageRefs(job, input.task),

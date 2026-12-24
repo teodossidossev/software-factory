@@ -9,6 +9,7 @@ import { readResultBytes } from '../decision-settings.js';
 import { claudeReviews, type Job } from '../jobs.js';
 import type { Workspace } from '../registry.js';
 import { canonicalResultPath, readBoundResult } from '../review-result-store.js';
+import { lastReviewSkills } from '../skills.js';
 import type { WorkflowCheckpointStore } from '../workflow-checkpoint.js';
 import type { AttemptRecord, BoundResultRef, WorkflowCheckpointV1 } from '../workflow-checkpoint-schema.js';
 import { OWN_STEP_HANDLER } from '../workflow-schema.js';
@@ -26,7 +27,8 @@ import type { StepOutcome, Boundary } from './workflow-dispatch-steps.js';
 // The facts of the classic template at a boundary, from the job, the config and the workspace (as
 // the registry holds it now, else none of its commands): a Fix due after a round, a workspace's own
 // step or a check that asked for one; the reviewers by the job's frozen choice and the config; the simplification pass
-// when the classic one ran on the iteration; the commands and the last review the workspace has;
+// when the classic one ran on the iteration; the commands the workspace has; whether the job has a last review
+// (lastReviewSkills: by the list it recorded, else by the workspace's last_review_skill);
 // the hand-over as readyStep decided it; the dashboard screenshots when the iteration's files show
 // files of the factory's own dashboard (dashboardEligiblePaths; required when its files cannot be read); the
 // last review's triage when the run's checkpoint (at) shows it due (lastReviewTriageDue), else not. A job
@@ -46,7 +48,7 @@ export async function gateFacts(ports: WorkflowPorts, job: Job, outcome: StepOut
     simplify_due: job.simplify_iteration === job.iteration,
     tests_configured: workspace.testCommand !== undefined,
     e2e_configured: workspace.e2eCommand !== undefined,
-    last_review_configured: !small && workspace.lastReviewSkill !== undefined,
+    last_review_configured: !small && (await lastReviewSkills(config.stateDir, ports.store.jobs.eventsPath(job.workspace, job.ticket), workspace.lastReviewSkill)) !== undefined,
     handover_due: stop.handoverDue === true, last_review_triage_due: at !== undefined && lastReviewTriageDue(at.workflow, at.checkpoint), ...(await designFacts(ports.store.jobs, job)),
   };
 }

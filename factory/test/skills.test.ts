@@ -9,8 +9,8 @@ import { mock, test } from 'node:test';
 import { saveRegistry } from '../src/registry.js';
 import { chosenSkills, rolesOf, writeRoles } from '../src/skill-roles.js';
 import {
-  implementerSkills, jobSkills, MAX_SKILL_BLOCKS_BYTES, MAX_SKILL_TEXT_BYTES, recordSkills, setRoleSkills, skillBlocks, skillMembers, type SkillsEvent, skillsForClients, skillsLines, skillsSnapshot,
-  skillsSource, skillsText, skillsView, skillText, switchSkill, syncSkills, turnSkills, turnStep,
+  implementerSkills, jobSkills, lastReviewSkills, MAX_SKILL_BLOCKS_BYTES, MAX_SKILL_TEXT_BYTES, recordSkills, setRoleSkills, skillBlocks, skillMembers, type SkillsEvent, skillsForClients, skillsLines, skillsSnapshot,
+  skillsSource, skillsText, skillsView, skillText, stepLists, switchSkill, syncSkills, turnSkills, turnStep,
 } from '../src/skills.js';
 
 // Every role's default list, and the skills they choose together: what the snapshot holds without a choice.
@@ -319,6 +319,41 @@ test('skillsText: each skill with its short hash, then the missing ones, kept or
   assert.equal(skillsText({ versions, error: 'EACCES: permission denied' }), 'Skills: implement 4804b46, tdd 667dbdd; the sync failed (EACCES: permission denied), the snapshot as it was.');
   // The steps' own lists after the roles', in the steps' order; an empty one has none.
   assert.equal(skillsText({ versions, steps: { codex_gate: [], fix: ['tdd', 'implement'] } }), 'Skills: implement 4804b46, tdd 667dbdd; the workflow\'s own, by step: fix tdd, implement; codex_gate none.');
+  assert.equal(skillsText({ versions, steps: { last_review: ['tdd'], simplify: ['implement'] } }), 'Skills: implement 4804b46, tdd 667dbdd; the workflow\'s own, by step: simplify implement; last_review tdd.');
+});
+
+test('stepLists: the lists of Simplify and the last review as the workflow gives them; a last review with a list that is off has an empty one, and none without a list, on or off', () => {
+  const lists = (simplify: object, lastReview: object) => stepLists({
+    bindings: {},
+    flow: { id: 'root', kind: 'sequential', children: [{ id: 'simplify', executor: 'claude', action: 'simplify', ...simplify }, { id: 'inner', kind: 'sequential', children: [{ id: 'last_review', executor: 'claude', action: 'last_review', ...lastReview }] }] },
+  });
+  assert.deepEqual(lists({ skills: ['tdd'] }, { skills: ['grilling', 'tdd'] }), { simplify: ['tdd'], last_review: ['grilling', 'tdd'] });
+  assert.deepEqual(lists({ skills: [], enabled: false }, { skills: ['tdd'], enabled: true }), { simplify: [], last_review: ['tdd'] });
+  // Only the last review's list decides whether its step runs.
+  assert.deepEqual(lists({ skills: ['tdd'], enabled: false }, { skills: ['tdd'], enabled: false }), { simplify: ['tdd'], last_review: [] });
+  assert.deepEqual(lists({}, { skills: [] }), { last_review: [] });
+  assert.deepEqual([lists({}, {}), lists({}, { enabled: false })], [{}, {}]);
+});
+
+test('lastReviewSkills: the recorded list from the job\'s copies, whatever the key; an empty one is no last review; without a list the key as given', async () => {
+  const { state, env } = await fixture('last-review');
+  const records: SkillsEvent[] = [];
+  const answers = async (name: string, steps?: Record<string, string[]>): Promise<unknown[]> => {
+    await recordSkills(state, async (record) => void records.push(record), { env, ...(steps === undefined ? {} : { steps }) });
+    const events = await jobEvents(state, 'app', name, records.at(-1));
+    return [await lastReviewSkills(state, events, undefined), await lastReviewSkills(state, events, '/skills/last')];
+  };
+  const listed = await answers('V-1', { last_review: ['grilling', 'tdd'] });
+  const expected = { folder: join(state, records[0]!.folder!), skills: ['grilling', 'tdd'] };
+  assert.deepEqual(listed, [expected, expected]);
+  assert.deepEqual(await answers('V-2', { last_review: [] }), [undefined, undefined]);
+  const byKey = [undefined, { key: '/skills/last' }];
+  assert.deepEqual(await answers('V-3', { fix: ['tdd'] }), byKey);
+  assert.deepEqual(await answers('V-4'), byKey);
+  // An event from before any step's list was recorded, and a job without one.
+  const older = await jobEvents(state, 'app', 'V-5', { type: 'skills', versions: allAt(1) });
+  assert.deepEqual([await lastReviewSkills(state, older, undefined), await lastReviewSkills(state, older, '/skills/last')], byKey);
+  assert.deepEqual(await lastReviewSkills(state, join(state, 'jobs', 'app', 'none', 'events.jsonl'), '/skills/last'), byKey[1]);
 });
 
 // Two more installed skills, extra and unused, each with a SKILL.md and its lock entry (source, updatedAt).
@@ -434,8 +469,8 @@ test('the steps\' own lists: the snapshot holds their skills beside the roles\',
   const fixed1 = { last_applied_fix: { n: 1, visibility: 'full' } } as const;
   assert.deepEqual([turnStep({}), turnStep(fixed1), turnStep({}, true), turnStep(fixed1, true)], ['implement', 'fix', 'mr_text', 'mr_text']);
   // A list that no job's record can hold is read as no list: the role's goes on.
-  const odd = await jobSkills(state, await jobEvents(state, 'app', 'S-2', { ...records[0]!, steps: { fix: 'tdd', simplify: ['tdd'], implement: ['../x', 'tdd', 'tdd'] } } as never));
-  assert.deepEqual([turnSkills(odd, 'fix'), turnSkills(odd, 'implement'), Object.hasOwn(odd.roles, 'simplify')], [DEFAULT_ROLES.implementer, ['tdd'], false]);
+  const odd = await jobSkills(state, await jobEvents(state, 'app', 'S-2', { ...records[0]!, steps: { fix: 'tdd', design_review: ['tdd'], implement: ['../x', 'tdd', 'tdd'] } } as never));
+  assert.deepEqual([turnSkills(odd, 'fix'), turnSkills(odd, 'implement'), Object.hasOwn(odd.roles, 'design_review')], [DEFAULT_ROLES.implementer, ['tdd'], false]);
   // A list with a skill that is gone: the record names it missing, the others are there.
   await recordSkills(state, async (record) => void records.push(record), { env, steps: { fix: ['gone', 'unused'] } });
   assert.deepEqual([records[1]!.missing, records[1]!.versions.unused], [['gone'], 'unused-1']);

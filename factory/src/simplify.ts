@@ -10,6 +10,7 @@ import { fixHeadings } from './fix-history.js';
 import { LEDGER_ID, type LedgerEntry, nextNumber, SIMPLIFIER, stopMessage } from './ledger.js';
 import { fileSections } from './patch.js';
 import { cutBuffer, MAX_REVIEW_PATCH_BYTES, oneLine, type ReviewOptions, runStructuredSession, type StructuredOutcome } from './review.js';
+import { omittedLines, SKILL_BLOCKS_LINE } from './skills.js';
 import { TASK_DIR } from './task-file.js';
 
 // The stop that offers the suggestions to the user.
@@ -54,6 +55,9 @@ export interface SimplifyInput {
   patchTruncated: boolean;
   ledger: LedgerEntry[];
   fixes: FixFiles[];
+  // The text of the skills the job's workflow names at the step (src/last-review.ts's skillsMethod), and
+  // the skill files left out of it; absent: the pass follows none.
+  method?: { text: string; omitted: string[] };
 }
 
 // The Task file up to its first `## Fix N` heading outside a backtick or tilde fence, a pointer
@@ -103,8 +107,8 @@ function entryLine(entry: LedgerEntry): string {
   return parts.join(' ');
 }
 
-// The prompt of the pass: the question, the rules (above all: never undo a fixed blocker), then the
-// Task file without its Fix sections, the ledger, the files of each Fix section and the final Patch.
+// The prompt of the pass: the question, the rules (above all: never undo a fixed blocker), the step's
+// skills when it has any, then the Task file without its Fix sections, the ledger, the files of each Fix section and the final Patch.
 export function simplifyPrompt(input: SimplifyInput): string {
   const { ticket } = input;
   const protectedIds = input.ledger.filter(isFixedBlocker).map((entry) => entry.id);
@@ -131,6 +135,7 @@ export function simplifyPrompt(input: SimplifyInput): string {
     '- Each suggestion: the path, what to remove or simplify, why it is not needed, about how many lines it saves, and the ledger ids of the items whose fixes added it.',
     '- Return no suggestion when everything the fixes added is needed; that is a good answer.',
     '',
+    ...(input.method === undefined ? [] : [SKILL_BLOCKS_LINE, input.method.text, ...omittedLines(input.method.omitted), '']),
     `<task_file path="${TASK_DIR}/${ticket}.md" fix_sections="cut">`,
     withoutFixSections(input.task).trimEnd(),
     '</task_file>',

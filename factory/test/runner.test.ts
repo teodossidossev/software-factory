@@ -1567,7 +1567,7 @@ test('the workflow engine over IPC: a Quick fix on a ready workflow job pins the
   }
 });
 
-test('the workflow engine over IPC: Retry at tests_unavailable, once a test command is added, runs MR preparation again on the classic engine, pinned (command) at its first change', async () => {
+test('the workflow engine over IPC: Retry at tests_unavailable without a test command runs Clean again on the workflow, never pinned: the same stop again, and once a command is added the tests run and the job is ready; a bound infrastructure_error asks no decision', async () => {
   const env = await newEnv('runner-workflow-retry', { ...WORKFLOW, SF_REVIEW: 'on', SF_GATE: 'codex', SF_GATE_LEVEL: 'auto', SF_CODEX: fakeCodex, SF_CLAUDE_REVIEW: 'ticket' });
   const repo = await newRepo(env, 'runner-workflow-retry-repo', false);
   await putTask(env, repo, 'B-1', 'Retry');
@@ -1580,21 +1580,38 @@ test('the workflow engine over IPC: Retry at tests_unavailable, once a test comm
   await codexScript(env, [{ output: { verdict: 'clean', summary: 'Looks right.', items: [], accepted_sensitive: [] } }]);
   const jobs = new JobStore(env.state);
   const dir = jobs.dir('app', 'B-1');
+  await mkdir(join(env.config, 'workflows'), { recursive: true });
+  await writeFile(join(env.config, 'workflows', 'app.yaml'), ['schema_version: 1', 'extends: classic', 'bindings:', '  decisions:',
+    '    infra: { category_handler: infrastructure_error, mode: human, rule_version: v1, actions: { retry: retry, stop: stop } }', ''].join('\n'));
+  const cleanAttempts = async (): Promise<number> => Object.values((await checkpointIn(dir)).attempts).filter((attempt) => attempt.stepId === 'clean').length;
   const served = await serve(env);
+  let counters: WorkflowCheckpointV1['counters'];
+  let snapshot: string;
   try {
     await call(served, 'start', { workspace: 'app', ticket: 'B-1' });
     await until('the stop at MR preparation', async () => (await jobs.read('app', 'B-1'))?.state === 'needs_human');
     assert.equal((await jobs.read('app', 'B-1'))!.error?.code, 'tests_unavailable');
+    assert.equal(await cleanAttempts(), 1);
+    ({ counters } = await checkpointIn(dir));
+    snapshot = await readFile(join(dir, SNAPSHOT_FILE), 'utf8');
+    const early = await runCli(env, ['retry', 'app', 'B-1']);
+    assert.equal(early.code, 0, early.stdout + early.stderr);
+    await until('the same stop again', async () => (await cleanAttempts()) === 2 && (await jobs.read('app', 'B-1'))!.state === 'needs_human');
+    const again = (await jobs.read('app', 'B-1'))!;
+    assert.deepEqual([again.error?.code, again.workflow_superseded], ['tests_unavailable', undefined]);
     await saveRegistry({ workspaces: { app: { read_checkout: repo, work_checkout: repo, test_command: 'echo all tests passed' } } }, env.config);
     const retried = await runCli(env, ['retry', 'app', 'B-1']);
     assert.equal(retried.code, 0, retried.stdout + retried.stderr);
-    await until('the classic preparation to be ready', async () => ['ready_for_human_review', 'needs_human'].includes((await jobs.read('app', 'B-1'))?.state ?? '') && (await jobs.read('app', 'B-1'))!.error?.code !== 'tests_unavailable');
+    await until('the preparation to be ready', async () => ['ready_for_human_review', 'needs_human'].includes((await jobs.read('app', 'B-1'))?.state ?? '') && (await jobs.read('app', 'B-1'))!.error?.code !== 'tests_unavailable');
   } finally {
     await stop(served);
   }
   const job = (await jobs.read('app', 'B-1'))!;
-  assert.deepEqual([job.state, job.error, job.workflow_superseded], ['ready_for_human_review', undefined, 'command']);
-  assert.equal((await checkpointIn(dir)).superseded, 'command');
+  const checkpoint = await checkpointIn(dir);
+  assert.deepEqual([job.state, job.error, job.workflow_superseded, checkpoint.superseded], ['ready_for_human_review', undefined, undefined, undefined]);
+  assert.deepEqual([checkpoint.counters, await readFile(join(dir, SNAPSHOT_FILE), 'utf8')], [counters, snapshot]);
+  assert.deepEqual([checkpoint.decision_requests ?? {}, Object.keys(checkpoint.continuations ?? {}).filter((key) => key.startsWith('command:'))], [{}, []]);
+  assert.equal((await jobs.readTests('app', 'B-1', 1))?.outcome, 'passed');
 });
 
 test('the workflow engine over IPC: Accept at tests_failed takes the stock edge accept_tests_failed (never pinned, nothing charged): the tests child rebound to the accepted failure, the MR text runs, the floor met, ready', async () => {

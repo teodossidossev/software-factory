@@ -53,12 +53,16 @@
 // through (Clean, the simplification pass, the last review, the evidence check) left active by a
 // cut-off gate is completed where it stands. Any other cursor that is not at the step that ended
 // stops the job (workflow_recovery_invalid).
+import { rm } from 'node:fs/promises';
+import { join } from 'node:path';
 import { resolveAgent } from './workflow-agent-session.js';
 import { FactoryError } from '../errors.js';
 import type { Job } from '../jobs.js';
+import { journalOf } from './continuation-journal.js';
 import type { ResultFinding } from '../review-results.js';
 import { positionOf, type WorkflowCheckpointStore } from '../workflow-checkpoint.js';
-import type { JoinRecord, WorkflowCheckpointV1 } from '../workflow-checkpoint-schema.js';
+import { admitBudget } from '../workflow-checkpoint-budget.js';
+import { activeJoin, freshAttempt, type JoinRecord, type WorkflowCheckpointV1 } from '../workflow-checkpoint-schema.js';
 import { type BaselineGiven, completionBaseline, routedDecision } from '../workflow-e2e-baseline.js';
 import { beginAdmitted, budgetIn, budgetOf, stepUsage } from './workflow-budget.js';
 import { pendingRequests } from '../workflow-decision-records.js';
@@ -67,7 +71,7 @@ import { type Completion, completeHooked, completion, rerunRound, roundReviewers
 import { guardedHold } from './workflow-guarded-decisions.js';
 import { publishHookStop } from './workflow-hook-holds.js';
 import { evaluateSequential, type WorkflowDecision, type WorkflowResult } from '../workflow-evaluator.js';
-import { evaluateParallel, planParallel } from '../workflow-parallel.js';
+import { evaluateParallel, type ParallelJoined, planParallel } from '../workflow-parallel.js';
 import { place } from '../workflow-graph.js';
 import type { CodexEffort, ReviewEffort } from '../config.js';
 import { type ResultStatus, SKIPPED } from '../workflow-conditions.js';
@@ -76,9 +80,10 @@ import { type DeliveryAttempt } from './delivery-effects.js';
 import { type ClassicStop, jobEngine, runEngine, workflowStop } from './workflow-dispatch.js';
 import { contextOf, pinClassic, RECOVERY_INVALID, stopInvalidRecovery, validateRecovery, type WorkflowPorts } from './workflow-dispatch-recovery.js';
 import { stagedApply, stopLostJoinProof } from './e2e-baseline.js';
-import { carryProvedChecks, continuedFrom, FLOOR_UNMET, pinOf, retriedOf } from './workflow-command-adapters.js';
+import { carryProvedChecks, continuedFrom, FLOOR_UNMET, interruptedChecks, pinOf, retriedOf, staleCheck } from './workflow-command-adapters.js';
 import { journalPublishes, roundJoin, stepHandler, usageKeysOf } from './workflow-dispatch-adapters.js';
 import { reconcileAtGate } from './workflow-continuations.js';
+import { NO_TEST_COMMAND } from './workflow-dispatch-pickup.js';
 import { endsHere, nodeOf } from './workflow-dispatch-ends.js';
 import { settlementHandoff } from './workflow-dispute-settlement.js';
 import { reviewHold } from './workflow-design-proof.js';
@@ -120,10 +125,6 @@ export interface GateAnswer {
   onWorktree?: true;
 }
 
-// The stop of a workflow job whose workspace has no test command (ADR 0006: the required tests check
-// is unavailable, never met).
-const NO_TEST_COMMAND = 'The workspace has no test command, so the required tests check cannot be met on the workflow engine. Add a test_command to the workspace and run sf retry, or roll the workspace back to classic.';
-
 // The action handlers of the delivery steps whose classic outcome is authoritative (#unbound).
 const DELIVERY_HANDLERS: readonly string[] = ['commit', 'handover'];
 
@@ -140,6 +141,9 @@ function childOf(workflow: EffectiveWorkflow, checkpoint: WorkflowCheckpointV1, 
   if (outcome.stepId !== undefined && join.plan.childIds.includes(outcome.stepId) && ofHandler(outcome.stepId)) return outcome.stepId;
   return join.plan.childIds.find((id) => ofHandler(id) && checkpoint.attempts[join.childAttempts[id] ?? '']?.disposition !== 'completed');
 }
+
+// The handlers the classic continuation runs once MR preparation's checks are all proved already.
+const AFTER_CHECKS: readonly string[] = ['dashboard_screenshots', 'mr_text'];
 
 const handlerOf = stepHandler;
 // The handlers a gate waits at while their step runs outside the lock (GateAnswer.wait); any other's step is a last review.
@@ -224,6 +228,7 @@ export class WorkflowSteps {
       return { go: false, job };
     }
     // A stock continuation's MR preparation first (a Skip's decision leaves simplify, which also ends here).
+    stop = outcome.target === undefined ? stop : { ...stop, target: outcome.target };
     const continued = boundary === 'prepare' ? await this.#continued(job, workflow, store, checkpoint, outcome, stop) : undefined;
     if (continued !== undefined) {
       return continued;
@@ -304,7 +309,7 @@ export class WorkflowSteps {
     const stepId = checkpoint.position.stepId;
     const join = checkpoint.joins?.[attempt];
     if (join === undefined) {
-      const usage = () => stepUsage(this.#ports.store.jobs, job, store, workflow, attempt, boundary); // read once its result is bound
+      const usage = () => this.#usage(job, store, workflow, attempt, boundary); // read once its result is bound
       if (outcome.unpublished !== true && !(await bindStep(this.#ports, job, store, checkpoint, attempt, stepId, outcome.attempt))) {
         return { checkpoint, id: '', unbound: stepId };
       }
@@ -380,6 +385,15 @@ export class WorkflowSteps {
       ? { source: evaluated.decision.source, findings: evaluated.decision.findings, iterationDelta: 0, kind: 'needs_human', at: checkpoint.position.stepId, reason: { code: 'iteration_cap', cap: captured.cap, edgeId: back.edgeId, edgeIndex: back.edgeIndex } }
       : evaluated.decision;
     return { checkpoint, decision: await routedDecision(this.#ports.store.jobs.dir(job.workspace, job.ticket), job, workflow, checkpoint, attempt, decision), id: `join:${attempt}` };
+  }
+
+  // What a completing step measured (stepUsage); nothing more when an earlier attempt of the step completed on the very result
+  // bound to this one: that charged it (the simplification pass, passed again after a Retry's Clean without a second run).
+  async #usage(job: Job, store: WorkflowCheckpointStore, workflow: EffectiveWorkflow, attempt: string, boundary: Boundary): ReturnType<typeof stepUsage> {
+    const attempts = (await store.load())!.attempts;
+    const { stepId, adapterAttempt, usageKeys: keys } = attempts[attempt]!;
+    const charged = adapterAttempt !== undefined && Object.entries(attempts).some(([id, each]) => id !== attempt && each.stepId === stepId && each.disposition === 'completed' && each.adapterAttempt === adapterAttempt);
+    return charged ? Object.fromEntries(keys.map((key) => [key, 0])) : stepUsage(this.#ports.store.jobs, job, store, workflow, attempt, boundary);
   }
 
   // The attempt a boundary ends on a run its hook stopped (the cursor's, or this boundary's child), completed with its published original and usage: no hook, no routing, no floor credit of its own.
@@ -486,34 +500,98 @@ export class WorkflowSteps {
   // MR preparation entered by a stock command edge's continuation (its classic handler, prepareMr,
   // reached this gate with the cursor at the destination it began, applyContinuation): the classic
   // continuation runs, a check's continuation re-entering the preparation it left (carryProvedChecks);
-  // a Retry's own check runs fresh (GateAnswer.fresh), so only its new run earns credit, and the
+  // the own check of a Retry not carried out yet runs fresh (GateAnswer.fresh), so only its new run earns credit, and the
   // quality floor's Retry runs its tests on the job's worktree (GateAnswer.onWorktree), where the
   // proved tree is the iteration's commit_tree. Undefined when the cursor is no continuation's destination.
   // Every check proved already: the join decides at once, the capture or the MR text after it begun for the classic continuation.
+  // The record counts carried out too (continued_at): Clean refused after the command began the preparation (its fetch
+  // failed), and a Retry of that stop runs Clean again and goes on in it, as that command's, with the workspace's commands
+  // as they are now (#reopened).
   async #continued(job: Job, workflow: EffectiveWorkflow, store: WorkflowCheckpointStore, checkpoint: WorkflowCheckpointV1, outcome: StepOutcome, stop: ClassicStop): Promise<GateAnswer | undefined> {
     const attempt = checkpoint.position.attempt;
-    const record = attempt === null ? undefined : Object.values(checkpoint.continuations ?? {}).find((each) => each.route === 'workflow' && each.continued_at === null && each.destination_attempt === attempt);
-    const join = attempt === null ? undefined : checkpoint.joins?.[attempt];
-    if (record?.route !== 'workflow' || join === undefined || checkpoint.attempts[attempt!]?.disposition !== 'active') {
+    const record = attempt === null ? undefined : Object.values(checkpoint.continuations ?? {}).find((each) => each.route === 'workflow' && each.destination_attempt === attempt);
+    if (record?.route !== 'workflow' || checkpoint.joins?.[attempt!] === undefined || checkpoint.attempts[attempt!]?.disposition !== 'active') {
       return undefined;
     }
-    if (checkpoint.context.facts.tests_configured === false && join.plan.childIds.includes('tests') && checkpoint.attempts[join.childAttempts.tests!]?.disposition === 'active') {
+    const workspace = await this.#ports.settings.resolve?.(job.workspace).catch(() => undefined);
+    const resumed = record.continued_at !== null;
+    const configured: Record<string, boolean> = resumed && workspace !== undefined ? { tests_configured: workspace.testCommand !== undefined, e2e_configured: workspace.e2eCommand !== undefined } : {};
+    // A command not carried out yet whose gate was cut off here keeps the children that ended, but for passes on another merge.
+    const renewed = resumed || (await staleCheck(this.#ports.store.jobs, this.#ports.settings.engine)({ ...job, target_commit: stop.target ?? job.target_commit }, 'tests'));
+    const start = renewed ? await this.#reopened(store, workflow, checkpoint, attempt!, configured) : checkpoint;
+    if (start.context.facts.tests_configured === false && start.attempts[start.joins![attempt!]!.childAttempts.tests ?? '']?.disposition === 'active') {
       // No test command: the required tests check is unavailable, never met (as #follow settles it).
       return this.gate(job, 'tests', { status: 'needs_human', unpublished: true }, { classic: { code: 'tests_unavailable', message: NO_TEST_COMMAND } });
     }
-    const before = continuedFrom(checkpoint, record, attempt!);
-    const retried = retriedOf(record);
-    const workspace = await this.#ports.settings.resolve?.(job.workspace).catch(() => undefined);
-    const pin = { ...pinOf(job), target: outcome.target ?? job.target_commit }; // the target this preparation selected: a pass on an older merge is not carried
-    const current = await carryProvedChecks(this.#ports.store.jobs, job, workspace, store, checkpoint, attempt!, before, (childId) => handlerOf(workflow, childId), retried, pin);
-    const now = current.joins![attempt!]!;
-    const evaluated = now.plan.childIds.some((id) => current.attempts[now.childAttempts[id]!]?.disposition === 'active') ? undefined : evaluateParallel(workflow, { ...positionOf(current), attempt: attempt! }, now.plan, now.childAttempts, now.completions, contextOf(current, Date.now(), await budgetIn(store)));
-    if (evaluated !== undefined && evaluated.kind !== 'pending') {
+    const retried = resumed ? undefined : retriedOf(record); // once carried out, the rule of #provedChecks alone tells what runs again
+    const { checkpoint: current, joined } = await this.#provedChecks(job, workflow, store, start, continuedFrom(start, record, attempt!), retried, stop, resumed);
+    if (joined !== undefined) {
       const facts = await gateFacts(this.#ports, job, outcome, 'prepare', stop, { workflow, checkpoint: current });
-      return this.#follow(job, workflow, store, await store.completeAttempt(evaluated.result, {}, { facts }), `join:${attempt}`, evaluated.decision, 'prepare', { ...stop, expect: ['dashboard_screenshots', 'mr_text'] }, facts);
+      return this.#follow(job, workflow, store, await store.completeAttempt(joined.result, {}, { facts }), `join:${attempt}`, joined.decision, 'prepare', { ...stop, expect: AFTER_CHECKS }, facts);
     }
     return { go: true, job: current === checkpoint ? job : (await this.#ports.store.jobs.read(job.workspace, job.ticket)) ?? job, ...(retried !== undefined ? { fresh: retried } : {}),
       ...(record.action === 'retry' && record.original_stop.code === FLOOR_UNMET ? { onWorktree: true as const } : {}) };
+  }
+
+  // A begun preparation's checks before any of them runs: those the iteration's record proves for the target Clean selected
+  // carried over from before's attempts (carryProvedChecks); joined: the join, when that completed every child. again: only a
+  // check that the quality floor would take now is, whatever an earlier Retry asked for, and the record of any other open check
+  // that the classic step would take as settled is removed, so that step runs it; not a pass on another merge (staleCheck), which
+  // runs anyway. retried: the check of a Retry not carried out yet, never carried (GateAnswer.fresh).
+  async #provedChecks(job: Job, workflow: EffectiveWorkflow, store: WorkflowCheckpointStore, start: WorkflowCheckpointV1, before: JoinRecord | undefined, retried: 'tests' | 'e2e' | undefined, stop: ClassicStop, again: boolean): Promise<{ checkpoint: WorkflowCheckpointV1; joined?: ParallelJoined }> {
+    const { store: { jobs }, settings } = this.#ports;
+    const attempt = start.position.attempt!;
+    const at = { ...job, target_commit: stop.target ?? job.target_commit };
+    const workspace = await settings.resolve?.(job.workspace).catch(() => undefined);
+    const active = (childId: string): boolean => start.attempts[start.joins![attempt]!.childAttempts[childId]!]?.disposition === 'active'; // one that ended is not carried again
+    const checkpoint = await carryProvedChecks(jobs, job, workspace, store, start, attempt, before, (childId) => (active(childId) ? handlerOf(workflow, childId) : undefined), retried, pinOf(at), again);
+    for (const check of again ? await interruptedChecks(jobs, job, checkpoint) : []) {
+      if (!(await staleCheck(jobs, settings.engine)(at, check))) await rm(join(jobs.dir(job.workspace, job.ticket), `${check}-${job.iteration}.json`), { force: true });
+    }
+    const { plan, childAttempts, completions } = checkpoint.joins![attempt]!;
+    if (plan.childIds.some((id) => checkpoint.attempts[childAttempts[id]!]?.disposition === 'active')) return { checkpoint };
+    const evaluated = evaluateParallel(workflow, { ...positionOf(checkpoint), attempt }, plan, childAttempts, completions, contextOf(checkpoint, Date.now(), await budgetIn(store)));
+    return evaluated.kind === 'pending' ? { checkpoint } : { checkpoint, joined: evaluated };
+  }
+
+  // The join of a preparation that goes on after a cut or a refusal of Clean (#continued), in one write: each child that a
+  // result was bound to or that ended there already (a check carried over, or settled as never run) in a new active attempt,
+  // its completion and result dropped, so that it is proved against the target that this Clean selected, or runs and binds
+  // its own outcome; and, where the workspace's commands are no longer what the facts say (configured), the facts and the
+  // children planned from them. Nothing has run in the preparation yet: a check runs only after its state change, and no
+  // Retry comes back to Clean then.
+  async #reopened(store: WorkflowCheckpointStore, workflow: EffectiveWorkflow, checkpoint: WorkflowCheckpointV1, attempt: string, configured: Record<string, boolean>): Promise<WorkflowCheckpointV1> {
+    const { plan, childAttempts } = checkpoint.joins![attempt]!;
+    const untouched = ({ disposition, adapterAttempt }: WorkflowCheckpointV1['attempts'][string]): boolean => disposition === 'active' && adapterAttempt === undefined;
+    const changed = Object.entries(configured).some(([fact, value]) => checkpoint.context.facts[fact] !== value);
+    if (!changed && plan.childIds.every((childId) => untouched(checkpoint.attempts[childAttempts[childId]!]!))) {
+      return checkpoint;
+    }
+    const context = contextOf(checkpoint, Date.now(), await budgetIn(store));
+    const planned = changed ? planParallel(workflow, { ...positionOf(checkpoint), attempt }, { ...context, facts: { ...context.facts, ...configured } }) : plan;
+    const snapshot = await store.snapshot();
+    const startedAt = new Date().toISOString();
+    return store.amend((next) => {
+      admitBudget(next, snapshot);
+      const group = activeJoin(next, attempt);
+      const old = group.childAttempts;
+      const kept = planned.childIds.filter((childId) => old[childId] !== undefined && untouched(next.attempts[old[childId]]!));
+      for (const [childId, child] of Object.entries(old)) {
+        const record = next.attempts[child]!;
+        if (record.disposition === 'active' && !kept.includes(childId)) record.disposition = 'interrupted'; // nothing ran on it
+      }
+      group.childAttempts = Object.fromEntries(planned.childIds.map((childId) => {
+        const child = kept.includes(childId) ? old[childId]! : freshAttempt(next, startedAt);
+        next.attempts[child] ??= { stepId: childId, startedAt, usageKeys: [...usageKeys(workflow, childId)], disposition: 'active', artifacts: [] };
+        return [childId, child];
+      }));
+      const ended = new Set(group.completions.map(({ result }) => result.attempt));
+      next.results = Object.fromEntries(Object.entries(next.results).filter(([, result]) => !ended.has(result.attempt)));
+      group.completions = [];
+      group.plan = { ...planned, childIds: [...planned.childIds] };
+      next.context.facts = { ...next.context.facts, ...configured };
+      return true;
+    });
   }
 
   // A completed attempt or child whose result bindStep could not bind is not routed on: the job stops
@@ -570,13 +648,19 @@ export class WorkflowSteps {
         if (routed !== undefined) {
           return routed;
         }
-        await store.beginJoin(plan, at, (childId) => usageKeys(workflow, childId));
+        const begunJoin = await store.beginJoin(plan, at, (childId) => usageKeys(workflow, childId));
         if (boundary === 'prepare' && facts.tests_configured === false && plan.childIds.includes('tests')) {
           // No test command: the required tests check is unavailable, never met (the classic step would
           // skip it). It settles at once, and the join decides.
           return this.gate(current, 'tests', { status: 'needs_human', unpublished: true }, { classic: { code: 'tests_unavailable', message: NO_TEST_COMMAND } });
         }
-        return { go: true, job: current };
+        // Checks that passed already on this iteration (a Retry at tests_unavailable once the test command, removed after they passed, is back) are carried from their latest attempts.
+        const ended = Object.entries(begunJoin.attempts).filter(([, each]) => plan.childIds.includes(each.stepId) && each.disposition === 'completed' && each.resultRef !== undefined);
+        const proved = boundary === 'prepare' ? await this.#provedChecks(current, workflow, store, begunJoin, { plan, childAttempts: Object.fromEntries(ended.map(([child, each]) => [each.stepId, child])), completions: [] }, undefined, stop, true) : undefined;
+        if (proved?.joined === undefined) return { go: true, job: current };
+        checkpoint = await store.completeAttempt(proved.joined.result, {}, { facts });
+        ({ id, decision, stop } = { id: `join:${begun}`, decision: proved.joined.decision, stop: { ...stop, expect: AFTER_CHECKS } });
+        continue;
       }
       // A step the classic part already ran within this boundary completes at once.
       const ran = await stepRan(this.#ports, current, workflow, decision.to, boundary, at);
@@ -589,7 +673,7 @@ export class WorkflowSteps {
       }
       const result: WorkflowResult = { stepId: decision.to, attempt: begun, status: ran.status, findings: ran.findings ?? [] };
       if (!(await bindStep(this.#ports, current, store, checkpoint, begun, decision.to))) return this.#unbound(current, workflow, checkpoint, decision.to, boundary, stop);
-      const done = await completeHooked(this.#ports, current, store, begun, result, true, async (hooked) => store.completeAttempt(hooked.result, await stepUsage(this.#ports.store.jobs, current, store, workflow, begun, boundary), completion(hooked, facts)));
+      const done = await completeHooked(this.#ports, current, store, begun, result, true, async (hooked) => store.completeAttempt(hooked.result, await this.#usage(current, store, workflow, begun, boundary), completion(hooked, facts)));
       if (done.kind !== 'done' || done.failed) {
         return this.#halted(current, done, boundary, checkpoint);
       }
@@ -668,7 +752,8 @@ export class WorkflowSteps {
 
   // A stop published from the job's phase, with the classic step's code and message, lines and note
   // when it has them: publish from working, verdict from awaiting_review, tests for a check's stop
-  // and mr_turn_end otherwise from preparing_mr. A hold keeps the state.
+  // and mr_turn_end otherwise from preparing_mr, mr_retry for a Retry's missing test command from
+  // needs_human. A hold keeps the state.
   async #stop(job: Job, decision: Extract<WorkflowDecision, { kind: 'needs_human' }>, boundary: Boundary, stop: ClassicStop): Promise<Job> {
     const published = workflowStop(decision.reason, decision.at, stop.classic, stop.failedMessage);
     if (published.kind === 'hold') {
@@ -699,6 +784,10 @@ export class WorkflowSteps {
     if (job.state === 'preparing_mr') {
       // from: preparing_mr (the MR text's gate)
       return core.transition(job, 'needs_human', 'mr_turn_end', error, stop.lines, stop.note);
+    }
+    if (job.state === 'needs_human' && boundary === 'tests' && journalOf(job) === undefined) {
+      // from: needs_human (a Retry whose Clean passed without a test command: the tests settled before the preparation's state change)
+      return core.transition(job, 'needs_human', 'mr_retry', error, stop.lines, stop.note);
     }
     return job;
   }

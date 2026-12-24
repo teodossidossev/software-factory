@@ -1,17 +1,25 @@
 // sf serve's side of a workflow job's pickup (StartPart's recover and ensureResumable): servePickup,
 // before the classic handling, and workflowReplay, whether a running job with no runner goes to a
 // runner that replays its checkpoint. The runner's own pickup is WorkflowRecovery.recover
-// (src/execution/workflow-dispatch-recovery.ts).
+// (src/execution/workflow-dispatch-recovery.ts); where it goes on after a Retry at a failed step of MR
+// preparation is put back here (putPreparationBack).
 import { FactoryError } from '../errors.js';
 import { type Job, now } from '../jobs.js';
 import type { LedgerEntry } from '../ledger.js';
+import { positionOf } from '../workflow-checkpoint.js';
 import type { WorkflowCheckpointV1 } from '../workflow-checkpoint-schema.js';
+import { place } from '../workflow-graph.js';
 import { hookStopOf } from '../workflow-hook-checkpoint.js';
 import { readVerifiedSnapshot } from '../workflow-snapshot.js';
+import type { EffectiveWorkflow } from '../workflow.js';
+import { MR_RETRY_CODES } from './errors.js';
 import { jobEngine, phaseOf, runEngine } from './workflow-dispatch.js';
-import { isDeliveryStep } from './workflow-dispatch-adapters.js';
+import { isDeliveryStep, stepHandler, usageKeysOf } from './workflow-dispatch-adapters.js';
+import { endsHere } from './workflow-dispatch-ends.js';
+import { closeCursor, withdrawStaged } from './workflow-command.js';
 import type { ReplayContinuation } from './workflow-continuations.js';
-import { implementerStep, PICKUP_STATES, RECOVERY_INVALID, stopInvalidRecovery, validateRecovery, type WorkflowPorts } from './workflow-dispatch-recovery.js';
+import { implementerStep, PICKUP_STATES, RECOVERY_INVALID, type Recovery, stopInvalidRecovery, validateRecovery, type WorkflowPorts } from './workflow-dispatch-recovery.js';
+import { settleActive } from './workflow-sessions.js';
 import { carryingDecisions, pickUpHeld, restoreDecisionHold } from './workflow-decisions.js';
 import { publishHookStop } from './workflow-hook-holds.js';
 import { pinDelivery } from './workflow-pin.js';
@@ -77,13 +85,17 @@ export async function repairHeldPin(ports: WorkflowPorts, job: Job): Promise<Job
 // Retry (guardedRetryAt) taken as the live dispatch takes it, whoever answered: the classic Retry,
 // outside the journal, which so owns no mirror write: a pin a cut left on the checkpoint alone is
 // mirrored first (repairHeldPin), or the Retry's own checks refuse the run. A Retry at an agent's hold
-// runs the held step again as the live dispatch takes it (heldStep: WorkflowSide.heldStep, undefined at
-// any other stop), outside the journal too. Any other command goes by its route as it is, its journal
-// replaying its own mirror write.
+// or at a failed step of MR preparation runs that step again as the live dispatch takes it (heldStep:
+// WorkflowSide.heldStep, native: the classic Retry too, undefined at any other stop), outside the
+// journal too. Any other command goes by its route as it is, its journal replaying its own mirror write.
 export function guardedReplay(ports: WorkflowPorts, route: ReplayAdapters['replayClassic'], classic: ReplayAdapters['replayClassic'], heldStep: (job: Job) => Promise<unknown> = async () => undefined): ReplayAdapters['replayClassic'] {
-  return route === undefined || classic === undefined ? route
-    : async (job, key, kind) => (kind === 'retry' ? await heldStep(job) : undefined)
-      ?? (guardedRetryAt(job, { kind }) ? classic(await ports.locks.locked(() => repairHeldPin(ports, job)), key, kind) : route(job, key, kind));
+  return route === undefined || classic === undefined ? route : async (job, key, kind) => {
+    const held = kind === 'retry' ? await heldStep(job) : undefined;
+    if (held !== undefined && held !== 'native') {
+      return held;
+    }
+    return held === 'native' || guardedRetryAt(job, { kind }) ? classic(await ports.locks.locked(() => repairHeldPin(ports, job)), key, kind) : route(job, key, kind);
+  };
 }
 
 // The replay of a stock command's open continuation (pickUpContinuations') under the authority of the
@@ -280,4 +292,82 @@ export function resumeGuardFix(ports: WorkflowPorts, scope: { workspace: string;
     await resend!(told, () => ports.store.jobs.write(pinned), 'fresh');
     return true;
   });
+}
+
+// Whether the job stands at a stop of MR preparation that a repeat may cure and whose Retry neither a
+// command edge nor another route takes: a code of MR_RETRY_CODES (no guarded stop and no agent's hold is
+// among them), but not a check that could not run (its command edge: e2e_unavailable, and
+// tests_unavailable unless the workspace had no test command, where no run exists: NO_TEST_COMMAND), and
+// not at a delivery step (the commit, the hand-over).
+export function atPreparationStop(job: Job, workflow: EffectiveWorkflow, checkpoint: WorkflowCheckpointV1): boolean {
+  const code = job.state === 'needs_human' ? job.error?.code : undefined;
+  return code !== undefined && MR_RETRY_CODES.includes(code) && code !== 'e2e_unavailable' && (code !== 'tests_unavailable' || job.error!.message === NO_TEST_COMMAND)
+    && !isDeliveryStep(workflow, checkpoint.position.stepId);
+}
+
+// The stop of a workflow job whose workspace has no test command (ADR 0006: the required tests check
+// is unavailable, never met). Its message tells it from a run that could not happen, whatever a Retry
+// cut before its state change has written since: the job keeps the stop until then.
+export const NO_TEST_COMMAND = 'The workspace has no test command, so the required tests check cannot be met on the workflow engine. Add a test_command to the workspace and run sf retry, or roll the workspace back to classic.';
+
+// The handler of the step such a stop's Retry runs again once the preparation had begun, whatever step
+// the position stands at; any other stop's runs the step at the position.
+const RETRIED_STEP: Readonly<Record<string, string>> = { dashboard_screenshots_missing: 'dashboard_screenshots', last_review_failed: 'last_review' };
+
+// Whether Clean's gate goes on from the position as it stands: Clean or the simplification pass active,
+// the preparation an earlier command began (its destination) active, or a Guard Fix's entry (its decision
+// staged or applied, workflow-guard-fix.ts), which the saved Fix finishes. The gate itself renews the
+// children of that preparation that a cut left ended, or that the workspace's commands no longer ask for
+// (WorkflowSteps' #reopened).
+function cleanGoesOn(job: Job, workflow: EffectiveWorkflow, { position: { stepId, attempt }, attempts, decisions, continuations }: WorkflowCheckpointV1): boolean {
+  const entry = `guard-fix:${job.iteration}`;
+  if (decisions.pending?.id === entry || decisions.applied.includes(entry)) {
+    return true;
+  }
+  if (attempt === null || attempts[attempt]?.disposition !== 'active') {
+    return false;
+  }
+  return endsHere(workflow, stepId, 'prepare') || Object.values(continuations ?? {}).some((record) => record.route === 'workflow' && record.destination_attempt === attempt);
+}
+
+// The position of a job at such a stop put back at the step its Retry runs again (agent-holds.ts's
+// leaveHold; clean: Clean itself), its old attempt closed (one still active, a group's children first:
+// the sessions charged once, then interrupted), a decision a cut left staged and the results from that
+// step on dropped, in the flow's order. The pickup begins the new attempt; no pickup runs for Clean, so
+// its attempt begins here, dated as the Clean before it: the simplification pass that ran under that one
+// does not run again, and its result binds only when it started since Clean's attempt did (discoverResult).
+// The position stays as it is where Clean's gate goes on from it (cleanGoesOn), and an active attempt when
+// the stop names no step, or one the frozen workflow lacks. A message a cut left staged, never applied, is
+// withdrawn first, as before any command (openContinuation). A cut in between leaves the stop, and the next
+// Retry puts the position back again. Only under the operation lock.
+export async function putPreparationBack(ports: WorkflowPorts, job: Job, workflow: EffectiveWorkflow, store: Recovery['store'], checkpoint: WorkflowCheckpointV1, clean: boolean): Promise<void> {
+  const placed = place(workflow.flow);
+  const handler = clean ? 'clean' : RETRIED_STEP[job.error!.code];
+  const named = handler === undefined ? undefined : placed.find(({ node }) => stepHandler(workflow, node.id) === handler);
+  const { stepId, attempt } = checkpoint.position;
+  const active = attempt !== null && checkpoint.attempts[attempt]?.disposition === 'active';
+  const staged = checkpoint.decisions.pending?.id;
+  const message = staged === undefined ? undefined : checkpoint.continuations?.[staged]?.input;
+  if (message !== undefined) {
+    await withdrawStaged(store, ports.store.jobs.dir(job.workspace, job.ticket), staged!, message);
+  }
+  if (clean ? cleanGoesOn(job, workflow, checkpoint) : active && named === undefined) {
+    return;
+  }
+  if (active) {
+    await settleActive(ports.store.jobs, job, store, workflow);
+    await closeCursor(store);
+  }
+  const again = named ?? placed.find(({ node }) => node.id === stepId)!;
+  const dropped = new Set(placed.filter(({ entry }) => entry >= again.entry).map(({ node }) => node.id));
+  const back = await store.amend((next) => {
+    next.position = { stepId: again.node.id, attempt: null };
+    next.decisions.pending = null;
+    next.results = Object.fromEntries(Object.entries(next.results).filter(([id]) => !dropped.has(id)));
+    return true;
+  });
+  if (clean) {
+    const before = Object.values(back.attempts).findLast((record) => record.stepId === again.node.id);
+    await store.beginAttempt(positionOf(back), before?.startedAt ?? now(), usageKeysOf(workflow, again.node.id));
+  }
 }

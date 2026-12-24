@@ -38,7 +38,8 @@
 // message whose turn a hold ended waits there for one of these commands (awaitsHeldStep). A held Design
 // review keeps its own route (src/execution/workflow-design-proof.ts). On the classic engine a review
 // round runs its reviewers again (rerunHeldRound), MR preparation is prepared again (heldPreparation),
-// and an Implementer turn takes the words Go on as its message.
+// and an Implementer turn takes the words Go on as its message. A Retry at a failed step of MR
+// preparation, no hold, takes the same way on the workflow engine (leaveHold, retryPreparation).
 import { createHash } from 'node:crypto';
 import { lstat, mkdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -50,6 +51,7 @@ import { owedSays, retireSay, type RunnerRequest } from '../runner.js';
 import { recordSay } from '../user-actions.js';
 import type { WorkflowCheckpointV1 } from '../workflow-checkpoint-schema.js';
 import { atOriginalStop } from './continuation-effects.js';
+import { retryReady } from './mr-guards.js';
 import { canonical, readVerifiedSnapshot } from '../workflow-snapshot.js';
 import { readOwnEvidence } from '../decision-settings.js';
 import type { WorkflowDecisionRequestV1 } from '../workflow-decision-records.js';
@@ -58,7 +60,8 @@ import { refuseOverBudget } from './workflow-budget.js';
 import { refuseLostSay } from './workflow-command.js';
 import { type ClassicPair, type Phase, phaseOf } from './workflow-dispatch.js';
 import { stepHandler } from './workflow-dispatch-adapters.js';
-import { RECOVERY_INVALID, validateRecovery, type WorkflowPorts } from './workflow-dispatch-recovery.js';
+import { atPreparationStop, putPreparationBack } from './workflow-dispatch-pickup.js';
+import { RECOVERY_INVALID, type Recovery, validateRecovery, type WorkflowPorts } from './workflow-dispatch-recovery.js';
 import { DECISION_REQUESTED, decisionRequestFor } from './workflow-decisions.js';
 import { SKILL_HELD_REFUSAL, SKILL_UNAVAILABLE, SKILL_UNAVAILABLE_MESSAGE } from './workflow-skill-launch.js';
 import {
@@ -339,14 +342,18 @@ export function keptAtHold(job: Job, checkpoint: WorkflowCheckpointV1, key: stri
 // a Retry's own checks, the frozen budget, a phase the log does not name (or an earlier hold's), a turn whose message is lost. Then
 // the change is made, with who decided it. Go on's request is retired first and its action recorded as the user's Say with the time
 // the change then gets: a cut after the change never leaves it without its action, and one before it leaves the stop, for the next
-// Go on.
-export async function leaveHold(ports: WorkflowPorts, job: Job | undefined, given: Job, command: HeldCommand, guard: (job: Job, request: { kind: 'retry' }) => void): Promise<Job | undefined> {
-  if (job === undefined || job.created_at !== given.created_at || !atHeldStep(job)) {
+// Go on. A Retry at a failed step of MR preparation (atPreparationStop) is retryPreparation's.
+export async function leaveHold(ports: WorkflowPorts, job: Job | undefined, given: Job, command: HeldCommand, guard: (job: Job, request: { kind: 'retry' }) => void): Promise<Job | 'native' | undefined> {
+  const held = job !== undefined && atHeldStep(job);
+  if (job === undefined || job.created_at !== given.created_at || !(held || command.kind === 'retry')) {
     return undefined;
   }
   const recovery = await validateRecovery(ports, job).catch((error: unknown) => (error instanceof FactoryError && error.code === RECOVERY_INVALID ? undefined : Promise.reject(error)));
   if (recovery?.checkpoint === undefined || recovery.checkpoint.superseded !== undefined) {
     return undefined;
+  }
+  if (!held) {
+    return atPreparationStop(job, recovery.snapshot.payload.workflow, recovery.checkpoint) ? retryPreparation(ports, job, recovery, recovery.checkpoint, guard) : undefined;
   }
   const { jobs } = ports.store;
   const dir = jobs.dir(job.workspace, job.ticket);
@@ -363,7 +370,28 @@ export async function leaveHold(ports: WorkflowPorts, job: Job | undefined, give
   return toPhase(ports, job, phase, { command: 'say', actor: 'user' }, at);
 }
 
-// The job from its agent's hold back to the phase of the held step (at: the change's time, when it is recorded already).
+// leaveHold's Retry at a failed step of MR preparation, its refusals first and with nothing changed: the
+// Retry's own checks, the frozen budget, a phase the log does not name. A stop published once the
+// preparation had begun (from preparing_mr) goes on at the step that failed: the position put back, then
+// the state change, and the pickup begins the step. Any other is Clean's refusal, and the classic handler
+// runs Clean again (native) from the position as it stands. So it does at tests_unavailable without a test
+// command, whatever the phase, but Clean has passed there: the position is put back at it first, as after
+// a Retry cut once Clean had passed.
+async function retryPreparation(ports: WorkflowPorts, job: Job, { snapshot, store }: Recovery, checkpoint: WorkflowCheckpointV1, guard: (job: Job, request: { kind: 'retry' }) => void): Promise<Job | 'native'> {
+  const { jobs } = ports.store;
+  guard(job, { kind: 'retry' });
+  await retryReady(jobs, job);
+  await refuseOverBudget(jobs, job, snapshot, checkpoint);
+  const from = await heldFrom(jobs, job);
+  if (from !== 'awaiting_review' && from !== 'needs_human' && from !== 'preparing_mr') {
+    throw new FactoryError('invalid_state', HELD_PHASE_UNKNOWN);
+  }
+  const clean = from !== 'preparing_mr' || job.error!.code === 'tests_unavailable'; // atPreparationStop takes the latter only without a test command
+  await putPreparationBack(ports, job, snapshot.payload.workflow, store, checkpoint, clean);
+  return clean ? 'native' : toPhase(ports, job, 'preparing_mr', { command: 'retry', actor: 'unknown' });
+}
+
+// The job from its hold back to the phase of the step that runs again (at: the change's time, when it is recorded already).
 function toPhase(ports: WorkflowPorts, job: Job, phase: Phase, by: NonNullable<DecisionNote['by']>, at?: string): Promise<Job> {
   switch (phase) {
     case 'working':
@@ -373,7 +401,7 @@ function toPhase(ports: WorkflowPorts, job: Job, phase: Phase, by: NonNullable<D
       // from: needs_human (atHeldStep)
       return ports.store.transition(job, 'awaiting_review', 'review_retry', undefined, undefined, { by }, at);
     case 'preparing_mr':
-      // from: needs_human (atHeldStep)
+      // from: needs_human (atHeldStep, atPreparationStop)
       return ports.store.transition(job, 'preparing_mr', 'prepare_mr', undefined, undefined, { by }, at);
   }
 }

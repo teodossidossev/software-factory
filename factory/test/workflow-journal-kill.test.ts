@@ -2,11 +2,12 @@
 // (test/support/fault.ts's kill mode), beside the Skip's and the Say's in workflow-cutover.test.ts: a
 // failed check's Accept (its waiver, tests and e2e, its edge's decision, attempt and join), a gate
 // Accept, a Retry, a Simplify (its Fix's files, section and fix_added, on a Task with duplicate Fix
-// headings too) and Says cut between prompt and
-// response or between two deliveries; and a Guard Fix's entry into its step, inside such a journal and
-// after a clean round, which has none. sf serve's restart completes each from its journal (or the saved
-// Fix) with nothing given again, every write made once; a second pickup adds nothing. Kept apart so
-// each file stays within the test runner's time per file.
+// headings too) and Says cut between prompt and response or between two deliveries; and a Guard Fix's
+// entry into its step, inside such a journal and after a clean round, which has none. sf serve's
+// restart completes each from its journal (or the saved Fix) with nothing given again, every write made
+// once; a second pickup adds nothing. A Retry at a guard stop has no journal either: cut before its
+// Guard Fix published working, it is given again. Kept apart so each file stays within the test
+// runner's time per file.
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync } from 'node:fs';
 import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
@@ -630,35 +631,49 @@ test('a consumed Retry of a refused Clean builtin whose runner is SIGKILLed righ
   await guardFixed(env, jobs, repo, ['claude'], 'needs_human', false);
 });
 
-// A Retry outside a command journal (no edge at the guard's stop) cut right after the checkpoint's
-// pin: the job stays at its stop, and its pickup (sf serve's at a restart, or the next runner's in the
-// same sf serve) writes the mirror, the stop kept; the Retry given again goes on to ready.
+// A Retry outside a command journal (no edge at the guard's stop) cut right after each part of its Guard
+// Fix's entry: the job stays at its stop, over a restart of sf serve too, and the Retry given again (to
+// the next runner) goes on to ready with that one Fix. Cut right after the change to working, the job goes
+// on by itself at the restart.
+const PUBLISHED = 'state:needs_human>working';
 for (const restart of [true, false]) {
-  test(`a Retry at a guard stop whose runner is SIGKILLed right after its Guard Fix pinned the checkpoint: ${restart ? 'sf serve\'s restart' : 'the next runner'} writes the mirror and keeps the stop; the Retry again reaches ready`, TIMEOUT, async () => {
-    const { env, jobs, mark, served } = await stoppedAt(`kill-held-pin-${restart}`, 'supersede:delivery', { guard: true }, [{ write: { 'z.txt': 'zebra\n' }, text: 'iteration 1' }, { write: { 'z.txt': 'gone\n' }, text: 'Guard fixed.' }, PREPARED], [CLEAN, CLEAN], 'guard_terms_invalid', {}, 0,
-      (_repo, at) => writeFile(join(at.config, 'guard-terms.txt'), 're:(unclosed\n'));
-    let now = served;
-    try {
-      const stopped = (await jobs.read('app', 'K-1'))!;
-      await writeFile(join(env.config, 'guard-terms.txt'), 'zebra\n');
-      await runCli(env, ['retry', 'app', 'K-1']);
-      assert.ok((await stat(mark)).isFile(), 'the runner was killed');
-      const cut = (await jobs.read('app', 'K-1'))!;
-      assert.deepEqual([cut.state, cut.error, cut.workflow_superseded, (await checkpointOf(jobs)).superseded], ['needs_human', stopped.error, undefined, 'delivery']);
-      if (restart) {
+  const writers = restart ? [...ENTRY, PUBLISHED] : ENTRY;
+  describe(`a Retry at a guard stop, killed in its Guard Fix's entry, ${restart ? 'sf serve restarted' : 'the same sf serve'}`, PARALLEL, () => writers.forEach((writer, index) => {
+    test(`a Retry at a guard stop whose runner is SIGKILLed right after ${writer}, ${restart ? 'sf serve restarted' : 'the same sf serve'}: ${writer === PUBLISHED ? 'the job goes on by itself' : 'the stop is kept, and the Retry again goes on'}, never pinned, one Guard Fix and one prompt that names it, ready`, TIMEOUT, async () => {
+      const { env, jobs, repo, mark, served } = await stoppedAt(`kill-held-entry-${restart}-${index}`, writer, { test_command: 'echo all tests passed', guard: true }, [{ write: { 'z.txt': 'zebra\n' }, text: 'iteration 1' }, { write: { 'z.txt': 'gone\n' }, text: 'Guard fixed.' }, PREPARED], [CLEAN, CLEAN], 'guard_terms_invalid', {}, 0,
+        (_repo, at) => writeFile(join(at.config, 'guard-terms.txt'), 're:(unclosed\n'));
+      let now = served;
+      try {
+        const stopped = (await jobs.read('app', 'K-1'))!;
+        const atStop = async (): Promise<void> => {
+          const job = (await jobs.read('app', 'K-1'))!;
+          assert.deepEqual([job.state, job.error, job.workflow_superseded, (await checkpointOf(jobs)).superseded], ['needs_human', stopped.error, undefined, undefined]);
+        };
+        await writeFile(join(env.config, 'guard-terms.txt'), 'zebra\n');
+        await runCli(env, ['retry', 'app', 'K-1']);
+        assert.ok((await stat(mark)).isFile(), 'the runner was killed');
+        if (writer !== PUBLISHED) {
+          await atStop();
+        }
+        if (restart) {
+          await stop(now);
+          now = await serve(env);
+        }
+        if (writer !== PUBLISHED) {
+          if (restart) {
+            await new Promise((resolve) => setTimeout(resolve, 1_500));
+            await atStop();
+          }
+          const again = await runCli(env, ['retry', 'app', 'K-1']);
+          assert.equal(again.code, 0, again.stdout + again.stderr);
+        }
+        assert.equal((await settled(jobs, (job) => job.state === 'ready_for_human_review')).iteration, 2);
+        await guardFixed(env, jobs, repo, ['claude'], 'needs_human', writer === PUBLISHED);
+      } finally {
         await stop(now);
-        now = await serve(env);
-        const held = await settled(jobs, (job) => job.workflow_superseded !== undefined);
-        assert.deepEqual([held.state, held.error, held.workflow_superseded], ['needs_human', stopped.error, 'delivery']);
       }
-      const again = await runCli(env, ['retry', 'app', 'K-1']);
-      assert.equal(again.code, 0, again.stdout + again.stderr);
-      const ready = await settled(jobs, (job) => job.state === 'ready_for_human_review');
-      assert.deepEqual([ready.iteration, ready.workflow_superseded], [2, 'delivery']);
-    } finally {
-      await stop(now);
-    }
-  });
+    });
+  }));
 }
 
 // A Retry of a check that could not run: its publication's job.json write and its launch (the

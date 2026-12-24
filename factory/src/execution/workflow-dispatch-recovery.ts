@@ -577,10 +577,12 @@ export class WorkflowRecovery implements WorkflowSide {
   // stored verdict. No command edge, no continuation, no pin, no counter. In the reconcile the pickup itself begins with (a consumed
   // Retry), the state change alone: that pickup goes on. Undefined, nothing changed, at any other stop, on a run of the classic
   // engine, and where the recovery data is invalid. Not under the lock, which it takes; only in the runner, whose turns have ended.
-  async heldStep(given: Job, command: HeldCommand): Promise<{ state: JobState } | undefined> {
+  // A Retry at a failed step of MR preparation (atPreparationStop) likewise: that step runs again; native: Clean does, by the
+  // classic handler, which the dispatch calls.
+  async heldStep(given: Job, command: HeldCommand): Promise<{ state: JobState } | 'native' | undefined> {
     const next = await this.#ports.locks.locked(async () => (await import('./agent-holds.js')).leaveHold(this.#ports, await this.#workflowJob(), given, command, this.#guard));
-    if (next === undefined) {
-      return undefined;
+    if (next === undefined || next === 'native') {
+      return next;
     }
     handedSays.clear(); // no turn of this process still runs: a message handed on before the hold is sent again
     if (this.#recovering) {

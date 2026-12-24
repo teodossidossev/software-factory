@@ -9,7 +9,8 @@
 // move's conflict turn is not stopped for one; Abort leaves no record; a Tests Fix's new iteration replaces the earlier iteration's run with its own.
 // Each session leaves one unified result in its run's iteration with what it measured: a failed one
 // and its retry, one whose stream failed after its result, and one cancelled by Abort, by a newer
-// iteration's run or by a reset (in the archived job, not the ticket's next one) as cancelled.
+// iteration's run or by a reset (in the archived job, not the ticket's next one) as cancelled. On the
+// workflow engine, Retry at a failed capture or last review runs that step again and stays on it.
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { mkdir, readdir, readFile, stat, writeFile } from 'node:fs/promises';
@@ -23,6 +24,8 @@ import { saveRegistry, type Workspace } from '../src/registry.js';
 import { REVIEW_DENIED_TOOLS } from '../src/review.js';
 import { parseResult, type ReviewResult } from '../src/review-results.js';
 import { writeTask } from '../src/task-file.js';
+import { CHECKPOINT_FILE, type WorkflowCheckpointV1 } from '../src/workflow-checkpoint-schema.js';
+import { SNAPSHOT_FILE } from '../src/workflow-snapshot.js';
 import { type FakeChromeMode, ONE_PIXEL_PNG, seedFixturePackage, writeFakeChrome } from './support/fake-chrome.js';
 import { gateEnv } from './support/gate.js';
 import { assertPathDenials, call, codexScript, type Env, fakeLog, git, newEnv, newRepo, putTask, reviewLog, reviewScript, runCli, script, serve, stop, task, temp, waitFor } from './support/harness.js';
@@ -367,6 +370,33 @@ const WORKFLOW_ENV = { ...ENV, SF_TEST_ENGINE: 'workflow' };
 const checkpointOf = async (env: Env, ticket: string): Promise<{ position: { stepId: string }; results: Record<string, { status: string }> }> =>
   JSON.parse(await readFile(join(env.state, 'jobs', 'app', ticket, 'workflow.checkpoint.json'), 'utf8')) as never;
 
+// A test command that passes and counts its runs.
+const COUNTED = 'echo run >> "$HOME/test-runs"';
+const testRuns = async (env: Env): Promise<number> => (await readFile(join(env.home, 'test-runs'), 'utf8').catch(() => '')).split('\n').length - 1;
+
+// What a Retry of a failed step leaves as it is on the workflow: no pin on either record, the counters, the commands recorded and the snapshot.
+async function stateOf(env: Env, ws: string, ticket: string): Promise<unknown> {
+  const jobs = new JobStore(env.state);
+  const dir = jobs.dir(ws, ticket);
+  const checkpoint = JSON.parse(await readFile(join(dir, CHECKPOINT_FILE), 'utf8')) as WorkflowCheckpointV1;
+  return {
+    pins: [(await jobs.read(ws, ticket))!.workflow_superseded, checkpoint.superseded], counters: checkpoint.counters,
+    commands: [...Object.keys(checkpoint.continuations ?? {}), ...checkpoint.decisions.applied].filter((id) => id.startsWith('command:')), snapshot: await readFile(join(dir, SNAPSHOT_FILE), 'utf8'),
+  };
+}
+
+// sf retry of the stopped job, whose state was before: ready, on the workflow still.
+async function retriedToReady(env: Env, ws: string, ticket: string, before: unknown): Promise<void> {
+  assert.deepEqual((before as { pins: unknown[] }).pins, [undefined, undefined]);
+  const retried = await runCli(env, ['retry', ws, ticket]);
+  assert.equal(retried.code, 0, retried.stdout + retried.stderr);
+  const jobs = new JobStore(env.state);
+  await until(async () => ['ready_for_human_review', 'needs_human'].includes((await jobs.read(ws, ticket))!.state), `${ticket} to wait for the user`, 60_000);
+  const job = (await jobs.read(ws, ticket))!;
+  assert.equal(job.state, 'ready_for_human_review', JSON.stringify(job.error));
+  assert.deepEqual(await stateOf(env, ws, ticket), before);
+}
+
 test('the workflow engine: the last review launches once, when dispatch reaches its eligible step after the MR text; MR preparation waits for it, and its pass lets dispatch go on to the commit', async () => {
   const { env, repo } = await lastReviewEnv('last-review-workflow', { command: 'true', settings: WORKFLOW_ENV });
   await putTask(env, repo, 'L-20', 'Greet the reader');
@@ -419,7 +449,7 @@ test('the workflow engine and the budget: a simplification pass that offers noth
   }
 });
 
-test('the workflow engine: a last review dispatch reaches on a job without pinned skills and without last_review_skill cannot start: MR preparation stops (mr_failed) naming the setting, never last_review_failed', async () => {
+test('the workflow engine: a last review dispatch reaches on a job without pinned skills and without last_review_skill cannot start: MR preparation stops (mr_failed) naming the setting, never last_review_failed; once it is set, Retry starts it on the workflow', async () => {
   const env = await newEnv('last-review-workflow-unset', WORKFLOW_ENV);
   const repo = await newRepo(env, 'last-review-workflow-unset-repo', false);
   await saveRegistry({ workspaces: { app: { read_checkout: repo, work_checkout: repo, test_command: 'true' } } }, env.config);
@@ -428,7 +458,7 @@ test('the workflow engine: a last review dispatch reaches on a job without pinne
   await writeFile(join(env.config, 'workflows', 'app.yaml'), 'schema_version: 1\nextends: classic\nsteps:\n  last_review: {when: {fact: review_enabled, equals: true}}\n');
   await putTask(env, repo, 'L-21', 'Greet the reader');
   await script(env, cleanTurns('L-21'));
-  await reviewScript(env, [{ output: CLEAN }]);
+  await reviewScript(env, [{ output: CLEAN }, { output: ANSWER }]);
   const served = await serve(env);
   try {
     await call(served, 'start', { workspace: 'app', ticket: 'L-21' });
@@ -436,6 +466,30 @@ test('the workflow engine: a last review dispatch reaches on a job without pinne
     assert.equal(stopped.error.code, 'mr_failed', JSON.stringify(stopped.error));
     assert.match(stopped.error.message, /could not start .*last_review_skill in workspaces\.json/);
     assert.equal((await reviewLog(env)).length, 1, 'no last review ran');
+    // With the setting, Retry starts it: no text turn again.
+    const before = await stateOf(env, 'app', 'L-21');
+    await saveRegistry({ workspaces: { app: { read_checkout: repo, work_checkout: repo, test_command: 'true', last_review_skill: await skillFolder(env, 'team-review') } } }, env.config);
+    await retriedToReady(env, 'app', 'L-21', before);
+    assert.deepEqual([(await reviewLog(env)).length, (await fakeLog(env)).length], [2, 2]);
+  } finally {
+    await stop(served);
+  }
+});
+
+test('the workflow engine: Retry after last_review_failed runs the last review alone again, on the workflow: no Implementer turn and no test run', async () => {
+  const { env, repo } = await lastReviewEnv('last-review-workflow-retry', { command: COUNTED, settings: WORKFLOW_ENV });
+  await putTask(env, repo, 'L-22', 'Greet the reader');
+  await script(env, cleanTurns('L-22'));
+  await reviewScript(env, [{ output: CLEAN }, BROKE, BROKE_AGAIN, { output: ANSWER }]);
+  const served = await serve(env);
+  try {
+    await call(served, 'start', { workspace: 'app', ticket: 'L-22' });
+    await stoppedBeforeCommit(env, served, repo, 'L-22');
+    await retriedToReady(env, 'app', 'L-22', await stateOf(env, 'app', 'L-22'));
+    assert.deepEqual([(await reviewLog(env)).length, (await fakeLog(env)).length, await testRuns(env)], [4, 2, 1]);
+    const record = await new JobStore(env.state).readLastReview('app', 'L-22', 1);
+    assert.ok(record !== undefined && 'comments' in record, JSON.stringify(record));
+    assert.deepEqual(record.comments.map((comment) => comment.text), [COMMENT_TEXT]);
   } finally {
     await stop(served);
   }
@@ -616,18 +670,18 @@ const dashboardTurns = (ticket: string): unknown[] => [
 ];
 const BOARD_LABELS = ['#board [light]', '#board [dark]'];
 
-// Workspace software-factory (no origin, no test or e2e command) with a fake Chrome of mode, and a
-// last review when skill; its repository holds the capture's fixture package on main, before any
-// job checks it out.
-async function dashboardEnv(name: string, options: { skill?: boolean; mode?: FakeChromeMode } = {}): Promise<{ env: Env; repo: string; chrome: Awaited<ReturnType<typeof writeFakeChrome>> }> {
+// Workspace software-factory (no origin, no e2e command; its test_command when given) with a fake Chrome
+// of mode, and a last review when skill; its repository holds the capture's fixture package on main,
+// before any job checks it out. The factory's settings are ENV unless given.
+async function dashboardEnv(name: string, options: { skill?: boolean; mode?: FakeChromeMode; command?: string; settings?: Record<string, string> } = {}): Promise<{ env: Env; repo: string; chrome: Awaited<ReturnType<typeof writeFakeChrome>> }> {
   const chrome = await writeFakeChrome(join(temp, name), options.mode ?? 'ok');
-  const env = await newEnv(name, { ...ENV, SF_DASHBOARD_CHROME: chrome.path });
+  const env = await newEnv(name, { ...(options.settings ?? ENV), SF_DASHBOARD_CHROME: chrome.path });
   const repo = await newRepo(env, `${name}-repo`, false);
   await seedFixturePackage(repo);
   git(repo, 'add', 'factory');
   git(repo, 'commit', '-q', '-m', 'the fixture package');
   const skill = options.skill === true ? await skillFolder(env, 'team-review') : undefined;
-  await saveRegistry({ workspaces: { [FACTORY_WS]: { read_checkout: repo, work_checkout: repo, ...(skill !== undefined ? { last_review_skill: skill } : {}) } } }, env.config);
+  await saveRegistry({ workspaces: { [FACTORY_WS]: { read_checkout: repo, work_checkout: repo, ...(skill !== undefined ? { last_review_skill: skill } : {}), ...(options.command !== undefined ? { test_command: options.command } : {}) } } }, env.config);
   return { env, repo, chrome };
 }
 
@@ -725,6 +779,43 @@ test('a capture that fails stops the job before its MR text (dashboard_screensho
     const prompts = (await fakeLog(env)).map((run) => run.prompt);
     assert.equal(prompts.length, 2);
     assert.ok(!prompts[1]!.includes('dashboard screenshots'), prompts[1]);
+  } finally {
+    await stop(served);
+  }
+});
+
+test('the workflow engine: a capture that fails after passing tests; Retry captures once more on the workflow, with no test run and no review again, and the MR text is written once', async () => {
+  const { env, repo, chrome } = await dashboardEnv('shots-workflow', { mode: 'error', command: COUNTED, settings: WORKFLOW_ENV });
+  await script(env, dashboardTurns('D-4'));
+  await reviewScript(env, [{ output: CLEAN }]);
+  const served = await startDashboardJob(env, repo, 'D-4');
+  try {
+    assert.equal((await waitingJob(env, 'D-4')).error?.code, 'dashboard_screenshots_missing');
+    const calls = await screenshotCalls(chrome.log);
+    await chrome.setMode('ok');
+    await retriedToReady(env, FACTORY_WS, 'D-4', await stateOf(env, FACTORY_WS, 'D-4'));
+    assert.deepEqual([await screenshotCalls(chrome.log), await testRuns(env), (await reviewLog(env)).length, (await fakeLog(env)).length], [calls + 2, 1, 1, 2]);
+  } finally {
+    await stop(served);
+  }
+});
+
+test('the workflow engine: the screenshots become unreadable during the MR text turn; Retry captures again on the workflow, and the MR text is written again', async () => {
+  const { env, repo, chrome } = await dashboardEnv('shots-workflow-lost', { command: COUNTED, settings: WORKFLOW_ENV });
+  const [first, text] = dashboardTurns('D-5') as [unknown, Record<string, unknown>];
+  await script(env, [first, { ...text, startFile: 'text-started', waitFile: 'text' }, text]);
+  await reviewScript(env, [{ output: CLEAN }]);
+  const served = await startDashboardJob(env, repo, 'D-5');
+  try {
+    await until(() => exists(join(env.home, 'text-started')), 'the MR text turn', 60_000);
+    const calls = await screenshotCalls(chrome.log);
+    const dir = new JobStore(env.state).dir(FACTORY_WS, 'D-5');
+    const image = (await readdir(dir, { recursive: true })).find((name) => name.startsWith('evidence/') && name.endsWith('.png'));
+    await writeFile(join(dir, image!), 'broken');
+    await writeFile(join(env.home, 'text'), '');
+    assert.equal((await waitingJob(env, 'D-5')).error?.code, 'dashboard_screenshots_missing');
+    await retriedToReady(env, FACTORY_WS, 'D-5', await stateOf(env, FACTORY_WS, 'D-5'));
+    assert.deepEqual([await screenshotCalls(chrome.log), await testRuns(env), (await reviewLog(env)).length, (await fakeLog(env)).length], [calls + 2, 1, 1, 3]);
   } finally {
     await stop(served);
   }

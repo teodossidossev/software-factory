@@ -1,15 +1,16 @@
 # Software Factory
 
-A local mediator that lets ChatGPT plan, Claude Code implement, Claude and Codex review, and the user accept,
-without the user having to notice when Claude has finished. It exists to remove the Idle gap.
+A local orchestrator for one developer. The User plans a Ticket and looks at the result; in between, agents
+implement it, review it, test it and fix it, for several Tickets at the same time. Where it is going is in the
+[vision](docs/VISION.md).
 
 ## Language
 
 ### Goal
 
 **Idle gap**:
-The time between Claude finishing a piece of work and someone acting on it. The factory exists to
-make it zero. Every feature is judged by how much of it it removes.
+The time between an agent finishing a piece of work and someone acting on it. The factory keeps it at zero
+between the plan and the result, so that nobody has to watch a running Job.
 
 ### People and agents
 

@@ -4,6 +4,7 @@ The index of `docs/`. Start with the [user guide](guide/README.md).
 
 | Location | Contents |
 | --- | --- |
+| [VISION.md](VISION.md) | Where the factory is going: for whom, who does what, how it works and what it will not do |
 | [guide/](guide/README.md) | The user guide: concepts, install, configuration, planning, running jobs, review and merge, stops, operations, ways of working |
 | [adr/](adr/) | Architecture decision records since SF-011; each one's `status` says whether it still holds |
 | [design/SF-011-factory.md](design/SF-011-factory.md) | The SF-011 design of the factory (historical) |

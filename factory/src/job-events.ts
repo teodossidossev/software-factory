@@ -19,6 +19,9 @@ export const AUTO_LAND_TITLES = {
 } as const;
 export type AutoLandAction = keyof typeof AUTO_LAND_TITLES;
 
+// Who sent a request on a job: the user, or the chat session that coordinates for them.
+export type RequestSender = 'user' | 'chat';
+
 // One line of events.jsonl: an SDK message, a prompt sent, a state change, a failed notification,
 // removed placeholders, or a review's outcome, Codex event or Claude message. continuation and effect:
 // a record a journaled workflow continuation wrote (src/execution/continuation-journal.ts), its key
@@ -174,6 +177,10 @@ export type EventRecord = { ts: string; iteration: number; continuation?: string
   // offer_id, only on a batch's one Settle (src/stop-findings.ts): the offer it settled, without id or decision.
   // request, only on a held Say: its queue request's ID, which its user action is recorded once for.
   | { type: 'user_action'; action: 'say' | 'settle'; id?: string; decision?: Decision; question_stop?: { ts: string; iteration: number }; offer_id?: string; request?: string }
+  // An accepted request on the job (src/acted.ts), written once it was carried out: its command (a socket
+  // name, or the name of a dashboard route that mirrors none) and who sent it. Its ts is the time the
+  // request came in, so lines above it may be later. What the factory does by itself has none.
+  | { type: 'acted'; command: string; by: RequestSender }
 );
 
 // The complete lines of the last bytes of a file (the first, cut one dropped); none when it is missing.

@@ -5,6 +5,7 @@ import { connect, createServer, type Server } from 'node:net';
 import { join } from 'node:path';
 import { FactoryError } from './errors.js';
 import { internalError } from './http.js';
+import type { RequestSender } from './job-events.js';
 
 const MAX_REQUEST_BYTES = 128 * 1024;
 // sun_path holds 108 bytes on Linux (104 on macOS), including the terminating NUL.
@@ -13,6 +14,22 @@ const MAX_SOCKET_PATH_BYTES = process.platform === 'linux' ? 107 : 103;
 export interface IpcRequest {
   command: string;
   args: string[];
+  // Who sent it, as the caller says (requestSender); only recorded in the job's log (src/acted.ts),
+  // never a right. Absent on the factory's own requests (sf update's pause and resume).
+  by?: RequestSender;
+}
+
+// Who sends what this shell's sf commands ask: SF_ACTOR, chat or user; unset or empty, the chat in a
+// shell Claude Code started (it sets CLAUDECODE), else the user. Any other value is refused.
+export function requestSender(env: NodeJS.ProcessEnv): RequestSender {
+  const actor = env.SF_ACTOR ?? '';
+  if (actor === '') {
+    return (env.CLAUDECODE ?? '') === '' ? 'user' : 'chat';
+  }
+  if (actor !== 'chat' && actor !== 'user') {
+    throw new FactoryError('invalid_config', `SF_ACTOR must be chat or user, got "${actor}".`);
+  }
+  return actor;
 }
 
 export type IpcResponse = { ok: true; result: unknown } | { ok: false; error: { code: string; message: string } };

@@ -46,7 +46,7 @@ import { writeFileAtomic } from './atomic.js';
 import type { AutoLand } from './execution/auto-land.js';
 import { settleLandingHolds, startAutoLand } from './auto-land-serve.js';
 import { updateCommand } from './update-command.js';
-import { callSocket, listenSocket, socketPath } from './ipc.js';
+import { callSocket, listenSocket, requestSender, socketPath } from './ipc.js';
 import { type Job, type JobState, JobStore } from './jobs.js';
 import { localTime } from './local-time.js';
 import { budgetCommand, metrics } from './metrics-cli.js';
@@ -615,7 +615,7 @@ async function workspace(args: string[]): Promise<void> {
 
 // The result of a socket command of sf serve; a refusal throws its code and message.
 async function request(command: string, args: string[]): Promise<Record<string, unknown>> {
-  const response = await callSocket(stateDir(), { command, args });
+  const response = await callSocket(stateDir(), { command, args, by: requestSender(process.env) });
   if (!response.ok) {
     throw new FactoryError(response.error.code, response.error.message);
   }

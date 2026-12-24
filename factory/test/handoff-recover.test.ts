@@ -603,7 +603,7 @@ async function claimRecords(core: Core, job: Job): Promise<void> {
 async function receiptWorld(name: string, engine: 'workflow' | 'legacy' = 'workflow') {
   const env = await newEnv(name);
   const repo = await newRepo(env, `${name}-repo`, false);
-  const core = new Core(previewConfig(env.state), (workspace) => resolveWorkspace(workspace, env.config), () => {}, '', {});
+  const core = new Core(previewConfig(env.state), (workspace) => resolveWorkspace(workspace, env.config), () => {}, '', { lockProc: env.proc });
   const handover = new HandoverPart(core, core, core, { mr: { mrContent: async () => ({ title: 'feat(P-1): Preview', body: 'Body' }), settled: async () => undefined }, status: { lastFiles: async () => [] } });
   const prepare = async (ticket: string): Promise<Job> => {
     const worktree = join(env.state, 'worktrees', 'app', ticket);

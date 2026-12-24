@@ -4,8 +4,11 @@
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { writeFileAtomic } from '../atomic.js';
+import { targetBranch } from '../continues.js';
 import type { FileChange, Job, JobStore } from '../jobs.js';
 import { SCOPE_PROBLEM, SENSITIVE_PROBLEM } from '../ledger.js';
+import { unmergedPaths } from '../mr.js';
+import { mergeConflictPrompt } from '../prompts.js';
 import type { ReviewItem } from '../review.js';
 import { TASK_DIR } from '../task-file.js';
 import type { KeptGroups } from './kept-files.js';
@@ -112,10 +115,26 @@ export function fixSectionBlock(n: number, text: string): string {
   return `<fix_section n="${n}" chars="${text.length}">\n${text}\n</fix_section>`;
 }
 
-// The <fix_section> block a prompt that opens a new Implementer session gives (a Resume, sf say):
-// the saved Fix of the job's current iteration, applied with the Task file showing it cut or not at
-// all (last_applied_fix); undefined when the job has a session to resume or no such Fix.
+// The prompt of the merge conflict turn the job is in (src/execution/auto-land-recovery.ts), with the
+// files its worktree still has unmerged; undefined in any other turn, and once nothing is unmerged.
+export async function mergeConflictTurn(job: Job): Promise<string | undefined> {
+  const recovery = job.landing_recovery;
+  if (recovery === undefined || recovery.fix_parent_sha !== null || job.worktree === null) {
+    return undefined;
+  }
+  const files = await unmergedPaths(job.worktree);
+  return files.length === 0 ? undefined : mergeConflictPrompt({ ticket: job.ticket, targetRef: `origin/${targetBranch(job)}`, targetCommit: recovery.base_sha, files });
+}
+
+// What a prompt that opens a new Implementer session gives of the work under way (a Resume, sf say): the
+// merge conflict turn's prompt (mergeConflictTurn), else the <fix_section> block of the saved Fix of the
+// job's current iteration, applied with the Task file showing it cut or not at all (last_applied_fix);
+// undefined when the job has a session to resume, or neither.
 export async function pendingFixBlock(jobs: JobStore, job: Job): Promise<string | undefined> {
+  const conflict = job.session_id === null ? await mergeConflictTurn(job) : undefined;
+  if (conflict !== undefined) {
+    return conflict;
+  }
   const applied = job.last_applied_fix;
   if (job.session_id !== null || applied === undefined || applied.n !== job.iteration || applied.visibility === 'full') {
     return undefined;

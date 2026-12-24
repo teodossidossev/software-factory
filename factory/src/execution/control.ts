@@ -30,7 +30,7 @@ import { archiveWithFindings, archiveWithTask, MergedPass } from './archive.js';
 import { MrFindings } from '../mr-findings.js';
 import type { ExclusiveScope, Resumed, Retired } from './dto.js';
 import { checkNotInCheckout } from './errors.js';
-import { firstPrompt, imagesChangedNote, pendingFixBlock, readJobFindings, sessionBlocks } from './prompts.js';
+import { firstPrompt, imagesChangedNote, mergeConflictTurn, pendingFixBlock, readJobFindings, sessionBlocks } from './prompts.js';
 import { exists, type FixOptions, gateSkipped } from './shared.js';
 import { jobEngine, runEngine } from './workflow-dispatch.js';
 import { workflowReplay } from './workflow-dispatch-recovery.js';
@@ -464,12 +464,13 @@ export class ControlPart {
     });
   }
 
-  // The first prompt of a Resume from working: the message, else "Continue where you stopped.". A
+  // The first prompt of a Resume from working: the message, else "Continue where you stopped.", or the
+  // merge conflict turn's prompt whole while that turn is the one cut off (mergeConflictTurn). A
   // Resume that opens a new Implementer session (no session_id yet) gives the job's <rules> and
   // <recurring_findings> blocks first: with iteration 0 and no message, the job's first prompt. Also
   // the workflow replay's turn sent again (execution.ts's resend). A new session working on a cut or omitted Fix gets its <fix_section> block next (pendingFixBlock).
   async resumePrompt(job: Job, message: string): Promise<string> {
-    const text = message.trim() !== '' ? message : 'Continue where you stopped.';
+    const text = message.trim() !== '' ? message : (await mergeConflictTurn(job)) ?? 'Continue where you stopped.';
     if (job.session_id !== null) {
       return text;
     }
@@ -480,7 +481,7 @@ export class ControlPart {
       return firstPrompt(job.ticket, [], rules, skills, findings); // a pin-bearing job's: no recorded skill, no /implement
     }
     const block = job.state === 'working' ? await pendingFixBlock(this.#store.jobs, job) : undefined;
-    return [...sessionBlocks(rules, findings), ...(block === undefined ? [] : [block]), text].join('\n\n');
+    return [...sessionBlocks(rules, findings), ...(block === undefined || block === text ? [] : [block]), text].join('\n\n');
   }
 
   // Whether the ticket's Task file changed since the Implementer was last given it (the job's copy, else the worktree's), and its diff; undefined when it did not, or when nothing tells.

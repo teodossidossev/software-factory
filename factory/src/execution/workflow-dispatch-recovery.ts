@@ -27,11 +27,10 @@
 //
 // The pin: every classic handler that changes a workflow job, after its guards and before it
 // changes anything, records the checkpoint's superseded and mirrors it on job.json
-// (workflow_superseded): a quick fix, a move, the recovery of a landing or its push that was cut off
-// (workflow-landing-recovery.ts, under the job's runner lock it takes for the change), and a
-// command the workflow misses (undeclared, or no edge of it matches; at its classic handler's first
-// change of the job's files, Core.pinOnFirstChange). A Guard Fix that the MR preparation of such a
-// command selects pins the run itself, before it is written (delivery, pinGuardFix); any other Guard
+// (workflow_superseded): a quick fix, a move, and a command the workflow misses (undeclared, or no edge
+// of it matches; at its classic handler's first change of the job's files, Core.pinOnFirstChange). An
+// automatic landing's recovery, its push and its landing pin nothing (workflow-landing-recovery.ts). A
+// Guard Fix that the MR preparation of such a command selects pins the run itself, before it is written (delivery, pinGuardFix); any other Guard
 // Fix enters the frozen workflow's Fix step and pins nothing (workflow-guard-fix.ts). The run is
 // classic from the pin on, whatever the selector says; nothing unpins it. A message at a stop that
 // misses is no pin: it enters an Implementer step of the frozen workflow (workflow-command.ts), but
@@ -44,7 +43,7 @@ import { ownedImplementerSession } from '../agent-scratch.js';
 import { handedSays, type RunnerRequest } from '../runner.js';
 import { checkpointRedactor, positionOf, WorkflowCheckpointStore } from '../workflow-checkpoint.js';
 import type { WorkflowCheckpointV1 } from '../workflow-checkpoint-schema.js';
-import { pinClassic, pinDelivery, pinGuardFix } from './workflow-pin.js';
+import { pinClassic, pinGuardFix } from './workflow-pin.js';
 import { BudgetRefusal, budgetOf } from '../workflow-checkpoint-budget.js';
 import { budgetStopNow, publishBudgetNotes, publishBudgetStop, publishBudgetWarning, refuseOverBudget, replayBudgetNotes } from './workflow-budget.js';
 import { settleActive } from './workflow-sessions.js';
@@ -742,7 +741,7 @@ export function implementerStep(workflow: EffectiveWorkflow, stepId: string): bo
 }
 
 // The pins to classic live in src/execution/workflow-pin.ts.
-export { pinClassic, pinDelivery, pinGuardFix };
+export { pinClassic, pinGuardFix };
 
 // Whether the cursor's step is replayed by replayVisual: a step after the MR text, which has passed (the
 // last review, its triage, the paired screenshots, a Design review, the evidence check). The saved draft

@@ -36,6 +36,7 @@ import { type CheckMode, type CheckRecord, type CheckVerdict, recordMode, record
 import { jiraSourceOf } from './jira-plan.js';
 import { readVisionPage, VISION_PAGE_CSP } from './vision.js';
 import { followLines } from './watch.js';
+import { SHARED_FILE } from './workflow-source.js';
 
 // The events.jsonl lines of one page of the job's Stream.
 export const STREAM_PAGE_LINES = 2000;
@@ -479,11 +480,12 @@ export function readHandlers(ctx: DashboardContext) {
   // editor's settings folder when the editor is configured, with sf serve's Config (the editor's:
   // the values the plan check inherits, as Preview and Save project them); can_edit_overlay true only
   // then, on both listeners alike; Codex's own settings beside it (withCodexDefaults). Any other key,
-  // a repeated key, a bad name or a workspace not registered is an empty 404.
+  // a repeated key, a bad name or a workspace not registered is an empty 404. The name SHARED_FILE
+  // asks for the settings all workspaces share.
   async function workflowsView(res: ServerResponse, query: URLSearchParams): Promise<void> {
     const keys = [...query.keys()];
     const workspace = query.get('workspace');
-    if (keys.some((key) => key !== 'workspace') || keys.length > 1 || (workspace !== null && !WORKSPACE_NAME_PATTERN.test(workspace))) {
+    if (keys.some((key) => key !== 'workspace') || keys.length > 1 || (workspace !== null && workspace !== SHARED_FILE && !WORKSPACE_NAME_PATTERN.test(workspace))) {
       empty(res, 404);
       return;
     }

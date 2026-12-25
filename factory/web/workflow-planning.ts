@@ -435,7 +435,7 @@ function wpLanes(brackets: WpBracket[]): number {
 }
 
 // The planning's brackets: each stage's loop back to the stage it names, up to the workspace's
-// rounds ("off in this workspace" without them).
+// rounds, without them the words of wpNoRounds.
 function wpPlanningBrackets(planning: WorkflowViewPlanning, rows: readonly WpRow[]): WpBracket[] {
   const at = (id: string): number => rows.findIndex((row) => row.id === id || row.subs.some((sub) => 'stage' in sub && sub.stage.id === id));
   return planning.stages.flatMap((stage): WpBracket[] => {
@@ -444,7 +444,8 @@ function wpPlanningBrackets(planning: WorkflowViewPlanning, rows: readonly WpRow
     if (stage.loop === null || from < 0 || to < 0) {
       return [];
     }
-    const label = !stage.loop.enabled || stage.loop.rounds === null ? `Back to ${rows[to]!.name}; off in this workspace` : wpRouteText(to < from ? 'back' : 'go', rows[to]!.name, stage.loop.rounds, false);
+    const unbound = wpNoRounds(stage.loop);
+    const label = unbound !== null || stage.loop.rounds === null ? `Back to ${rows[to]!.name}; ${unbound}` : wpRouteText(to < from ? 'back' : 'go', rows[to]!.name, stage.loop.rounds, false);
     return [{ from, to, label, token: rows[to]!.actors[0]?.token ?? 'other', ids: [stage.id], lane: 0 }];
   });
 }
@@ -585,7 +586,7 @@ function wpRowOf(row: WpRow, index: number, brackets: readonly WpBracket[], inne
     title.append(el('span', `wp-tag wp-a-${actor.token}`, actor.name));
   }
   if (row.disabled) {
-    title.append(el('span', 'wp-offtag', 'off in this workspace'));
+    title.append(el('span', 'wp-offtag', wpHere('off')));
   }
   if (row.when !== '') {
     title.append(el('span', 'wp-when', row.when));
@@ -620,7 +621,7 @@ function wpRowOf(row: WpRow, index: number, brackets: readonly WpBracket[], inne
       if ('stage' in entry) {
         head.append(...actors.map((actor) => el('span', `wp-tag wp-a-${actor.token}`, actor.name)), el('span', 'wp-when', entry.stage.when));
       } else if (!entry.step.enabled) {
-        head.append(el('span', 'wp-offtag', 'off in this workspace'));
+        head.append(el('span', 'wp-offtag', wpHere('off')));
       }
       const shape = 'stage' in entry ? (entry.stage.optional ? 'optional' : entry.stage.user ? 'ring' : 'fill') : 'fill';
       sub.append(wpDot(actors, shape, true), head, el('p', 'wp-does', words.does), ...('step' in entry ? [...wpLineNodes(entry.line, entry.key, words.name, onSelect), ...wpInnerLabels(entry.step.id, inner)] : []));

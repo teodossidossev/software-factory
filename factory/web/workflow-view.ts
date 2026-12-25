@@ -1,9 +1,11 @@
 // workflow-view.js, the dashboard's script right after workflow-settings.js (DASHBOARD_SCRIPTS in
 // src/dashboard.ts), built from web/workflow-view.ts into dist/web/: the Workflow page (#workflow),
 // beside Goals. "How a ticket reaches main": a registered workspace's effective workflow (its
-// template with the shared settings and the workspace's overlay, api/workflows) on one rail from the request to the
-// hand-over, drawn by workflow-planning.js: the planning, the Start rule and the job. Above it "Who
-// does what", whose chips highlight an actor's rows, and Show step IDs; at the top right the
+// template with the shared settings and the workspace's overlay, api/workflows) on one rail from the
+// request to the hand-over, drawn by workflow-planning.js: the planning, the Start rule and the job; or,
+// as the first entry of the workspaces' list, what all of them share (WP_ALL: the template with the
+// shared settings alone, whose file then takes the overlay's place below). Above it "Who does what",
+// whose chips highlight an actor's rows, and Show step IDs; at the top right the
 // workspace, Edit and Show YAML. Beside the rail a sticky panel: "Where you act", links to the
 // user's own steps, until a step is selected, then that step's details in order: what it does with
 // its actor, when it runs, its settings with their current values and sources, a planning stage's
@@ -24,7 +26,8 @@
 // these same functions (wfShown is then the draft's projection), and the rows of a model and an
 // effort have the form's controls (workflow-form.js), whose unsaved draft the steps show the same
 // way, with a bar under them. A click on a value of the rail leads to its row in the details. The
-// address of one step (#workflow/<step>, routing.js) opens the page with its details. Every string
+// address of one step (#workflow/<step>, routing.js) opens the page with its details, and
+// #workflow/_shared[:<step>] on the shared settings, which is not remembered as a choice. Every string
 // of the answer is set as text. A classic script, loaded in order with defer, sharing the page's
 // globals with the others. This file has no import or export on purpose: the compiler keeps it a
 // script, so its top-level names stay the page's globals.
@@ -33,18 +36,23 @@
 const WF_WORKSPACE_KEY = 'sf-workflow-workspace';
 
 // The page's state: the workspace shown (null until an answer names one), the one chosen (asked for
-// by name; null: the server's default; undefined until read from the store), the registered
-// workspaces as last read, the selection read (null while a read runs), a read's error, the read
+// by name; null: the server's default; undefined until read from the store), the one an address named,
+// shown in its place until another is chosen or the page is opened again (null: none), the workspace
+// shown last while all are (null: none yet), the registered workspaces as last read, the selection read (null while a read runs), a read's error, the read
 // under way, the step selected (its key: a job step's ID, "plan:<id>" for a planning stage),
 // whether its details and the YAML pane are open, Codex's own model and effort of the last answer
 // (nulls without them), what its form offers (null without one) and its engine (null without a
 // workspace and from an older server), with which a draft is drawn too where that answer was about
 // the draft's workspace (known: the one it was about, null before the first), and the step whose
 // details are to open (its key: an address's, or the open one when the page is read with an unsaved
-// draft) until the projection that decides came (wfArrive).
+// draft) until the projection that decides came (wfArrive), whether a Save of another entry changed a
+// file that the one shown goes by since its read began (due: to be read again; reading: that is under
+// way; null: no), and the number of the last read made for that (edFollow).
 const wf: {
   workspace: string | null;
   chosen: string | null | undefined;
+  visiting: string | null;
+  before: string | null;
   workspaces: string[];
   selection: WorkflowViewSelection | null;
   loading: boolean;
@@ -59,15 +67,21 @@ const wf: {
   engine: NonNullable<WorkflowViewPayload['engine']> | null;
   known: string | null;
   wanted: string | null;
+  stale: 'due' | 'reading' | null;
+  follow: number;
 } = {
-  workspace: null, chosen: undefined, workspaces: [], selection: null, loading: false, error: null, load: 0, step: null, inspector: false, yaml: false, canEdit: false, codex: WP_NO_CODEX,
-  form: null, engine: null, known: null, wanted: null,
+  workspace: null, chosen: undefined, visiting: null, before: null, workspaces: [], selection: null, loading: false, error: null, load: 0, step: null, inspector: false, yaml: false, canEdit: false, codex: WP_NO_CODEX,
+  form: null, engine: null, known: null, wanted: null, stale: null, follow: 0,
 };
 
 type WfShown = Extract<WorkflowViewSelection, { state: 'ok' }>;
 
-// The page opened, with a step of an address (its key) that step's details once it is read.
-function openWorkflow(step: string | null = null): void {
+// The entry the page asks for: an address's, else the one chosen (null: the server's default).
+const wfAsked = (): string | null => wf.visiting ?? wf.chosen ?? null;
+
+// The page opened, with a step of an address (its key) that step's details once it is read; visiting:
+// the entry an address names. Where that changes the entry shown, nothing of the one before stays.
+function openWorkflow(step: string | null = null, visiting: string | null = null): void {
   if (ui.job !== null) {
     leaveJob();
   }
@@ -85,21 +99,46 @@ function openWorkflow(step: string | null = null): void {
   byId('workflow').hidden = false;
   setHash();
   wf.chosen ??= store.get(WF_WORKSPACE_KEY);
+  const before = wfAsked();
+  wf.visiting = visiting;
+  if (wfAsked() !== before) {
+    wf.workspace = wfAsked();
+    wf.step = null;
+    wf.inspector = false;
+  }
   wf.wanted = step;
   void loadWorkflowView();
   byId('workflow').querySelector<HTMLElement>('[data-back]')?.focus();
 }
 
 // #workflow/<step>, a job step's ID (ID_PATTERN in src/workflow-schema.ts) or plan:<id>: the page
-// with that step's details, #workflow in the same history entry. Whether the hash is such an address.
+// with that step's details; #workflow/_shared:<step> with them in what all workspaces share, and
+// #workflow/_shared with nothing selected there. #workflow in the same history entry. Whether the hash
+// is such an address.
 function routeWorkflowStep(hash: string): boolean {
-  const step = /^workflow\/((?:plan:)?[a-z][a-z0-9_-]*)$/.exec(hash)?.[1];
-  if (step === undefined) {
+  const found = /^workflow\/(?:(_shared)(?::|$))?((?:plan:)?[a-z][a-z0-9_-]*)?$/.exec(hash);
+  if (found === null || (found[2] === undefined && hash !== `workflow/${WP_ALL}`)) {
     return false;
   }
   history.replaceState(history.state, '', '#workflow');
-  openWorkflow(step);
+  openWorkflow(found[2] ?? null, found[1] ?? null);
   return true;
+}
+
+// Another entry of the list chosen, in the list or by the details' pair, and remembered; step: the key
+// of the step to open there. A choice of the form under way is dropped. An open editor follows: the
+// draft of the entry left stays in memory.
+function wfChoose(workspace: string, step: string | null = null): void {
+  wf.chosen = workspace;
+  wf.visiting = null;
+  wf.workspace = workspace;
+  store.set(WF_WORKSPACE_KEY, workspace);
+  wf.step = null;
+  wf.inspector = false;
+  wf.wanted = step;
+  fmDrop();
+  switchWorkflowEditor(workspace);
+  void loadWorkflowView();
 }
 
 // The page left: an answer still under way is dropped.
@@ -109,13 +148,33 @@ function leaveWorkflow(): void {
   leaveWorkflowEditor();
 }
 
+const wfPath = (workspace: string | null): string => `api/workflows${workspace === null ? '' : `?workspace=${encodeURIComponent(workspace)}`}`;
+
+// The page's answer taken over, also as what the drafts there were when its read began compare with.
+function wfTake(data: WorkflowViewPayload, drafts: ReadonlySet<EdDraft>): void {
+  wf.workspaces = data.workspaces;
+  wf.selection = data.selection;
+  wf.canEdit = data.can_edit_overlay;
+  wf.codex = data.codex_defaults ?? WP_NO_CODEX;
+  wf.form = data.form ?? null;
+  wf.engine = data.form?.engine ?? data.engine ?? null;
+  wf.workspace = data.selection?.workspace ?? null;
+  wf.known = wf.workspace;
+  if (!wpAll()) {
+    wf.before = wf.workspace;
+  }
+  edPageRead(wf.selection, drafts);
+}
+
 // One read of the chosen workspace (the server's default without a choice); its answer is applied
 // only when it is the last read and the page is shown. A read without an answer within ED_WAIT_MS
 // failed as any other: the page says so with Retry, and nothing reads again by itself. A chosen workspace the server does not know
-// is forgotten and the default read instead. A choice of the form under way is dropped (fmStop); while
+// is forgotten and the default read instead; an address's that it does not know, and the chosen one
+// read. A choice of the form under way is dropped (fmStop); while
 // the editor is closed the steps then take over the workspace's draft, whose check decides which
 // steps there are (edCheck). quiet: for the choice under way itself, which goes on until the answer;
-// until then the page stays as it is drawn.
+// until then the page stays as it is drawn. After it what a Save of another entry changed meanwhile is
+// read (edFollow).
 async function loadWorkflowView(quiet = false): Promise<void> {
   wf.load += 1;
   const load = wf.load;
@@ -123,35 +182,32 @@ async function loadWorkflowView(quiet = false): Promise<void> {
   const drafts = new Set(ed.drafts.values());
   const { wanted } = wf;
   wf.loading = true;
+  if (!ed.open) {
+    // With the editor open this read is not all: its draft is checked again too (edFollow).
+    wf.stale = null;
+  }
   wf.error = null;
   if (!quiet) {
     fmStop();
     wf.selection = null;
     renderWorkflow();
   }
-  const asked = wf.chosen ?? null;
-  const path = `api/workflows${asked === null ? '' : `?workspace=${encodeURIComponent(asked)}`}`;
+  const asked = wfAsked();
   try {
-    const data = payload<WorkflowViewPayload>(await edAnswer(getText(path)));
+    const data = payload<WorkflowViewPayload>(await edAnswer(getText(wfPath(asked))));
     if (load !== wf.load || ui.screen !== 'workflow') {
       return;
     }
-    wf.workspaces = data.workspaces;
-    wf.selection = data.selection;
-    wf.canEdit = data.can_edit_overlay;
-    wf.codex = data.codex_defaults ?? WP_NO_CODEX;
-    wf.form = data.form ?? null;
-    wf.engine = data.form?.engine ?? data.engine ?? null;
-    wf.workspace = data.selection?.workspace ?? null;
-    wf.known = wf.workspace;
-    edPageRead(wf.selection, drafts);
+    wfTake(data, drafts);
     if (!ed.open) {
       pending = edShowSteps(wf.workspace);
     }
-    if (pending && wf.inspector) {
+    // The open editor's draft may be under check too: the step that is open waits for that as well.
+    const checking = pending || (ed.open && edDraft()?.check === null);
+    if (checking && wf.inspector) {
       wf.wanted ??= wf.step;
     }
-    wfArrive(pending);
+    wfArrive(checking);
     const shown = wfShown();
     if (shown === null || wf.step === null || wfFind(shown, wf.step) === undefined) {
       wf.step = null;
@@ -163,8 +219,11 @@ async function loadWorkflowView(quiet = false): Promise<void> {
     }
     const message = errorMessage(error);
     if (message.endsWith(': HTTP 404') && asked !== null) {
-      store.remove(WF_WORKSPACE_KEY);
-      wf.chosen = null;
+      if (wf.visiting === null) {
+        store.remove(WF_WORKSPACE_KEY);
+        wf.chosen = null;
+      }
+      wf.visiting = null;
       wf.workspace = null;
       wf.step = null;
       wf.inspector = false;
@@ -189,6 +248,7 @@ async function loadWorkflowView(quiet = false): Promise<void> {
   if (pending) {
     void edCheck();
   }
+  void edFollow();
 }
 
 // The step that is wanted selected with its details open, or nothing selected where the workflow
@@ -315,11 +375,9 @@ function wfStageRoutes(shown: WfShown, stage: WorkflowViewPlanningStage): string
   const label = (id: string): string => stages.find((item) => item.id === id)?.label ?? wpHuman(id);
   return stages.filter((item) => item.loop !== null && (item.id === stage.id || item.loop.to === stage.id)).map((item) => {
     const loop = item.loop!;
-    return `${item.label}: back to ${label(loop.to)}, ${!loop.enabled || loop.rounds === null ? 'off in this workspace' : `up to ${loop.rounds} round${loop.rounds === 1 ? '' : 's'}`}.`;
+    return `${item.label}: back to ${label(loop.to)}, ${wpNoRounds(loop) ?? `up to ${loop.rounds} round${loop.rounds === 1 ? '' : 's'}`}.`;
   });
 }
-
-const WF_OVERLAY_RULE = 'A workspace overlay may change "a step\'s fields, an optional step on or off, a step added after a named one."';
 
 // A titled part of the details.
 function wfPart(title: string, ...content: HTMLElement[]): HTMLElement {
@@ -358,7 +416,7 @@ function wfDetails(shown: WfShown, found: WfFound): HTMLElement[] {
   const parts: HTMLElement[] = [purpose, el('p', 'wf-when', `Runs ${wfLower(when)}.`)];
   const settings = step === null ? wfStageSettings(shown, stage!) : wfStepSettings(shown, step);
   parts.push(wfPart(
-    'Settings', ...fmNoteApart(shown, wf.step), ...(step === null ? [] : wpEngineNote()),
+    'Settings', ...wpPair(shown, found, settings), ...fmNoteApart(shown, wf.step), ...(step === null ? [] : wpEngineNote()),
     settings.length === 0 ? el('p', 'muted fs12', 'It has no settings of its own.') : fmRows(shown, found, settings),
   ));
   const routes = step === null ? wfStageRoutes(shown, stage!) : [];
@@ -369,7 +427,7 @@ function wfDetails(shown: WfShown, found: WfFound): HTMLElement[] {
     parts.push(...wfStepStops(shown, step, groups));
   }
   const paths = step === null ? stage!.overlay_paths : step.overlay_paths;
-  const overlay = paths.length === 0 ? [el('p', 'muted fs12', 'Nothing: the planning is the template\'s.')] : [el('p', 'fs12', WF_OVERLAY_RULE), (() => {
+  const overlay = paths.length === 0 ? [el('p', 'muted fs12', 'Nothing: the planning is the template\'s.')] : [el('p', 'fs12', `${wpAll() ? 'The shared settings' : 'A workspace overlay'} may change "a step's fields, an optional step on or off, a step added after a named one."`), (() => {
     const list = el('ul', 'wf-paths');
     list.append(...paths.map((path) => {
       const item = el('li');
@@ -382,7 +440,7 @@ function wfDetails(shown: WfShown, found: WfFound): HTMLElement[] {
     }));
     return list;
   })()];
-  parts.push(wfPart('What the workspace overlay may change', ...overlay));
+  parts.push(wfPart(`What the ${wpAll() ? 'shared settings' : 'workspace overlay'} may change`, ...overlay));
   parts.push(el('p', 'wf-origin', step !== null && step.origin === 'inserted' ? 'Inserted step' : 'Template step'));
   if (wp.ids) {
     const id = el('p', 'wf-stepid muted fs12', 'Step ID ');
@@ -508,7 +566,7 @@ function wfYaml(shown: WfShown): HTMLElement {
   pane.setAttribute('aria-label', 'Show YAML');
   pane.hidden = !wf.yaml;
   const files = [...(shown.shared ? ['the shared settings'] : []), ...(shown.overlay ? ['the workspace overlay'] : [])];
-  pane.append(el('h3', '', 'Show YAML'), el('p', 'muted fs12', `Read-only: template ${shown.template_id}, schema version ${shown.schema_version}, ${files.length === 0 ? 'no workspace overlay' : `with ${files.join(' and ')}`}; without command bodies, credentials or settings' values.`));
+  pane.append(el('h3', '', 'Show YAML'), el('p', 'muted fs12', `Read-only: template ${shown.template_id}, schema version ${shown.schema_version}, ${files.length === 0 ? `no ${wpAll() ? 'shared settings' : 'workspace overlay'}` : `with ${files.join(' and ')}`}; without command bodies, credentials or settings' values.`));
   const list = el('ol', 'wf-yaml');
   shown.yaml.replace(/\n$/, '').split('\n').forEach((text, index) => {
     const line = el('li');
@@ -600,6 +658,9 @@ function wfBody(): HTMLElement {
 
 // The one-line lede under the title.
 function wfLede(): string {
+  if (wpAll()) {
+    return 'The shared settings: these values hold for every workspace that does not set its own.';
+  }
   const where = wf.workspace === null ? '' : ` in ${wf.workspace}`;
   return `From your request to a merge${where}. You act at the request, the grilling and the plan approval; after Start only when the factory asks.`;
 }
@@ -639,26 +700,15 @@ function renderWorkflow(): void {
   const pick = el('select', 'dg-pick');
   pick.setAttribute('aria-label', 'Workspace');
   pick.dataset.wf = 'workspace';
-  const names = [...new Set([...wf.workspaces, ...(wf.workspace === null ? [] : [wf.workspace])])];
+  const names = [...new Set([...(wf.workspaces.length === 0 ? [] : [WP_ALL]), ...wf.workspaces, ...(wf.workspace === null ? [] : [wf.workspace])])];
   for (const name of names) {
-    const option = el('option', '', name);
+    const option = el('option', '', wpEntryName(name));
     option.value = name;
     pick.append(option);
   }
   pick.value = wf.workspace ?? '';
   pick.disabled = names.length === 0;
-  pick.addEventListener('change', () => {
-    wf.chosen = pick.value;
-    wf.workspace = pick.value;
-    store.set(WF_WORKSPACE_KEY, pick.value);
-    wf.step = null;
-    wf.inspector = false;
-    wf.wanted = null;
-    fmDrop();
-    // An open editor follows the choice: the draft of the workspace left stays in memory.
-    switchWorkflowEditor(pick.value);
-    void loadWorkflowView();
-  });
+  pick.addEventListener('change', () => wfChoose(pick.value));
   const tools = el('div', 'tools');
   tools.append(pick);
   const shown = wfShown();
@@ -667,7 +717,7 @@ function renderWorkflow(): void {
   // or not.
   if (!editing && wf.canEdit && !wf.loading && wf.error === null && wf.selection !== null) {
     const edit = button('btn', 'Edit', { wf: 'edit' });
-    edit.setAttribute('title', `Edit ${ED_TARGET.file(wf.selection.workspace)}, the workspace's overlay`);
+    edit.setAttribute('title', `Edit ${ED_TARGET.file(wf.selection.workspace)}, ${wpAll() ? 'the settings of all workspaces' : 'the workspace\'s overlay'}`);
     const name = wf.selection.workspace;
     edit.addEventListener('click', () => openWorkflowEditor(name));
     tools.append(edit);

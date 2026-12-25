@@ -1,6 +1,7 @@
 // workflow-editor.js, the dashboard's script right after workflow-view.js (DASHBOARD_SCRIPTS in
 // src/dashboard.ts), built from web/workflow-editor.ts into dist/web/: the Workflow page's editor of
-// a workspace's overlay (workflows/<ws>.yaml in the settings folder), opened by the page's Edit
+// a workspace's overlay (workflows/<ws>.yaml in the settings folder), or, as if it were one more
+// workspace's, of the settings all of them share (workflows/_shared.yaml), opened by the page's Edit
 // where api/workflows says can_edit_overlay. The source is a text area of the overlay as saved
 // (GET api/workspaces/<ws>/workflow-overlay; without a file, the starter the read gives, else
 // ED_STARTER, diffed against nothing), with a unified diff against the saved text, and the draft's preview: the same rail,
@@ -10,13 +11,16 @@
 // preview says it appears once the draft passes its checks and Save is off; until the page has read
 // the workspace, the preview waits for that too; an answer to a draft edited since, to another
 // workspace or to an editor closed or opened again since is dropped, but that the saved text's own
-// still says what a draft is compared with. Each workspace's draft stays in memory while the dashboard is open.
+// still says what a draft is compared with. Each workspace's draft stays in memory while the dashboard is open,
+// but one that is only the text to start from is read again (edIsStarter).
 // Save (POST .../workflow-overlay with the digest of the version read) adopts the text sent, the
 // digest and the projection it answers, and says "Saved" while the draft is that text; a file changed since it was read keeps the draft and offers
 // Reload, Save off until then; an answer that did not arrive leaves Save off until Reload too. Reload and Cancel of a draft
 // with changes confirm in place, as the dashboard's other destructive buttons do (ARM_MS in core.js,
 // no browser confirm()): the first click arms, a second within ARM_MS discards the draft. Save tells
-// no other page; each sees the overlay at its next read. The source, the diff and every string of
+// no other page; each sees the overlay at its next read. In this one, an entry shown meanwhile that goes
+// by the file saved is read again where it stands (edFollow); until that is drawn Save waits there (edHeld),
+// and a workspace's text to start from takes no edit (edStarterHeld). The source, the diff and every string of
 // the answers are set as text.
 //
 // The steps show the same draft (workflow-form.js): ed.workspace is then the workspace they show and
@@ -33,8 +37,9 @@ const ED_STARTER = 'schema_version: 1\nextends: classic\n';
 const ED_CHECK_MS = 300;
 // How long each answer of the Workflow page may take; then it counts as not arrived.
 const ED_WAIT_MS = 60_000;
-// The file the editor and the form change: its name, and how a value names it as its source.
-const ED_TARGET = { source: 'overlay' as const, file: (workspace: string): string => `workflows/${workspace}.yaml` };
+// The file the editor and the form change: its name, and how a value names it as its source, a
+// workspace's own or the one that all share.
+const ED_TARGET = { get source(): 'overlay' | 'shared' { return wpAll() ? 'shared' : 'overlay'; }, file: (workspace: string): string => `workflows/${workspace}.yaml` };
 // The buttons that discard a draft with changes, each with its title while it can arm.
 const ED_ARMED_TITLES: Readonly<Record<EdArmable, string>> = {
   reload: 'Discards your changes and reads the saved file again. Click twice.',
@@ -50,7 +55,8 @@ type EdCheck = { valid: true; projection: WfShown } | { valid: false; diagnostic
 // file changed since it was read) and an uncertain Save (no answer: Reload first). base: the saved
 // file's projection, by the last check of its text, Save or read of the page; null before one.
 // reread: that was a read of the page, which may have found another text in the file than saved, so
-// no check of the draft replaces it.
+// no check of the draft replaces it. outdated: the shared settings were saved since the starter was
+// read, so a draft that is that text again after an edit is read anew.
 interface EdDraft {
   saved: string | null;
   sha256: string | null;
@@ -65,6 +71,7 @@ interface EdDraft {
   uncertain: boolean;
   base: WfShown | null;
   reread: boolean;
+  outdated: boolean;
 }
 
 // The editor: open or not, the workspace edited (while it is closed, the one the steps show), the
@@ -93,7 +100,7 @@ const edShownNow = (workspace: string): boolean => ed.workspace === workspace &&
 // A draft of the overlay as it was read, without a change yet.
 function edNewDraft(found: WorkflowOverlaySource): EdDraft {
   const starter = found.starter ?? ED_STARTER;
-  return { saved: found.content, sha256: found.sha256, starter, text: found.content ?? starter, edits: 0, check: null, checkError: null, saving: false, outcome: null, conflict: false, uncertain: false, base: null, reread: false };
+  return { saved: found.content, sha256: found.sha256, starter, text: found.content ?? starter, edits: 0, check: null, checkError: null, saving: false, outcome: null, conflict: false, uncertain: false, base: null, reread: false, outdated: false };
 }
 
 // An answer, or after ED_WAIT_MS the error that none came.
@@ -122,14 +129,14 @@ function edNoPreview(draft: EdDraft): HTMLElement {
   if (draft.check?.valid !== true) {
     return el('p', 'muted fs13', 'The workflow preview appears once the draft passes its checks.');
   }
-  return wf.error === null ? el('p', 'muted fs13', 'The workflow preview appears once the workspace\'s settings are read.')
-    : wfRetryCard(el('p', 'err-text fs13', `The workspace's settings could not be read (${wf.error}). The preview needs them.`));
+  return wf.error === null ? el('p', 'muted fs13', `The workflow preview appears once the ${wpAll() ? '' : 'workspace\'s '}settings are read.`)
+    : wfRetryCard(el('p', 'err-text fs13', `The ${wpAll() ? '' : 'workspace\'s '}settings could not be read (${wf.error}). The preview needs them.`));
 }
 
 function workflowEditorTitle(): string {
   const draft = edDraft();
   const name = ed.workspace ?? '';
-  return `${name} · editing ${ED_TARGET.file(name)}${draft === undefined ? '' : draft.saved === null ? ' · no saved file yet' : ''}${draft !== undefined && edDirty(draft) ? ' · unsaved changes' : ''}`;
+  return `${name === WP_ALL ? 'All workspaces' : name} · editing ${ED_TARGET.file(name)}${draft === undefined ? '' : draft.saved === null ? ' · no saved file yet' : ''}${draft !== undefined && edDirty(draft) ? ' · unsaved changes' : ''}`;
 }
 
 function edStopTimer(): void {
@@ -161,6 +168,7 @@ function openWorkflowEditor(workspace: string): void {
   edRenew();
   fmDrop();
   edBegin();
+  void edFollow();
 }
 
 // The editor shows the workspace now chosen (the page's picker), its own draft kept.
@@ -170,6 +178,8 @@ function switchWorkflowEditor(workspace: string): void {
   }
   ed.workspace = workspace;
   edRenew();
+  // The entry's draft is read or checked now, and the page's part read (wfChoose).
+  wf.stale = null;
   edBegin();
 }
 
@@ -244,8 +254,15 @@ function edShowSteps(workspace: string | null): boolean {
   return true;
 }
 
+// A draft that is still the text a workspace without a file starts from: nothing of the person's is in
+// it, and which text that is changes with the first shared settings file.
+const edIsStarter = (draft: EdDraft | undefined): boolean => draft !== undefined && draft.saved === null && !edDirty(draft) && !draft.saving && !draft.conflict && !draft.uncertain;
+
 function edBegin(): void {
   ed.loadError = null;
+  if (edIsStarter(edDraft())) {
+    edForget();
+  }
   if (ed.workspace !== null && ed.drafts.has(ed.workspace)) {
     ed.loading = false;
     edDraw(true);
@@ -325,16 +342,28 @@ async function edCheck(): Promise<void> {
     // Else a Save of this text answered meanwhile, with its projection.
     draft.checkError = failure;
   }
-  const opened = wfArrive();
+  edArrive();
+}
+
+// The page drawn with what the draft's check answered: the step that is wanted opens (pending: once a
+// later check is there), and the focus that waits goes to it.
+function edArrive(pending = false): void {
+  const opened = wfArrive(pending);
   edRefresh();
   if (opened !== null) {
     wfStepButton(opened)?.scrollIntoView({ block: 'nearest' });
   }
+  fmReturn();
 }
 
 function edInput(): void {
   const draft = edDraft();
   if (draft === undefined || ed.source === null) {
+    return;
+  }
+  if (edStarterHeld(draft)) {
+    // An input that was under way as the field became read-only.
+    ed.source.value = draft.text;
     return;
   }
   draft.text = ed.source.value;
@@ -348,16 +377,38 @@ function edInput(): void {
   edStopTimer();
   ed.timer = setTimeout(() => {
     ed.timer = null;
-    void edCheck();
+    if (draft.outdated && edIsStarter(draft)) {
+      edAgain();
+    } else {
+      void edCheck();
+    }
   }, ED_CHECK_MS);
   edRefresh();
 }
 
 // A draft that passes its checks, with no Save under way.
 const edChecked = (draft: EdDraft): boolean => draft.check !== null && draft.check.valid && !draft.saving;
-// Save is on for such a draft with something to save and neither a conflict nor an uncertain Save
-// (each waits for Reload).
-const edCanSave = (draft: EdDraft): boolean => edChecked(draft) && !draft.uncertain && !draft.conflict && (draft.saved === null || edDirty(draft));
+// Such a draft with something to save and neither a conflict nor an uncertain Save (each waits for
+// Reload).
+const edSavable = (draft: EdDraft): boolean => edChecked(draft) && !draft.uncertain && !draft.conflict && (draft.saved === null || edDirty(draft));
+// Save is on for such a draft while nothing makes it wait (edHeld).
+const edCanSave = (draft: EdDraft): boolean => edSavable(draft) && edHeld() === null;
+
+// Whether an entry goes by what a Save of that other one writes: one of the two is what all workspaces
+// share. An entry that the page does not know yet (null) may.
+const edGoesBy = (shown: string | null, saved: string): boolean => shown !== saved && (shown === null || shown === WP_ALL || saved === WP_ALL);
+
+// Why Save waits at the entry shown, and with it any edit of a workspace's starter (edStarterHeld): the Save of
+// another entry that it goes by is under way, or is done and what shows is from before it (wf.stale).
+// null: it does not wait.
+function edHeld(): string | null {
+  const saving = [...ed.drafts].find(([workspace, draft]) => draft.saving && edGoesBy(wf.workspace, workspace));
+  return saving !== undefined ? `Waiting for the Save of ${ED_TARGET.file(saving[0])}.` : wf.stale !== null ? 'Reading the settings files again after another Save.' : null;
+}
+
+// The text to start from takes no edit in a workspace while the shared settings file, by which it goes,
+// may be another one: it is read anew then (edFollow), and an edit would keep the one from before.
+const edStarterHeld = (draft: EdDraft | undefined): boolean => !wpAll() && edIsStarter(draft) && edHeld() !== null;
 
 // Save: the text sent, over the digest read. The outcome is the draft's, whichever workspace is shown.
 async function edSave(): Promise<void> {
@@ -386,6 +437,7 @@ async function edSave(): Promise<void> {
     // A draft edited meanwhile to another text is not saved: its check says so.
     draft.outcome = edDirty(draft) ? null : { level: 'ok', text: `Saved ${ED_TARGET.file(workspace)}.` };
     fmSaved(workspace, draft, saved.projection);
+    edWrote(workspace);
   } catch (error) {
     if (error instanceof ActionError && error.code === 'overlay_changed') {
       draft.conflict = true;
@@ -394,12 +446,117 @@ async function edSave(): Promise<void> {
       draft.outcome = { level: 'error', text: `Not saved: ${error.message}` };
     } else {
       draft.uncertain = true;
+      edWrote(workspace);
       draft.outcome = { level: 'warn', text: `The answer did not arrive (${errorMessage(error)}): the file may or may not be saved. Reload to read it before saving again.` };
     }
   }
   draft.saving = false;
-  if (edShownNow(workspace)) {
+  if (!edShownNow(workspace)) {
+    wpUnsaved();
+  }
+  if (edShownNow(workspace) || edGoesBy(wf.workspace, workspace)) {
+    // Of another entry too: what waited for this Save goes on, or says what it waits for now.
     edRefresh();
+  }
+  void edFollow();
+}
+
+// A Save wrote that entry's file, or may have: the entry shown is read again where it goes by it, and
+// after one of the shared settings the drafts without a file began from a text of before.
+function edWrote(workspace: string): void {
+  if (workspace === WP_ALL) {
+    for (const [name, draft] of ed.drafts) {
+      draft.outdated ||= name !== WP_ALL && draft.saved === null;
+    }
+  }
+  if (edGoesBy(wf.workspace, workspace)) {
+    wf.stale = 'due';
+  }
+}
+
+// The entry shown read again where a Save of another one changed a file that it goes by (edWrote): the
+// shared settings under a workspace, or a workspace's own values beside the shared ones. The draft that
+// shows is checked again and stays as it is, but a starter in the open editor is read anew before that.
+// Until all answers are there the page stays as it is drawn, and then the focus, the scroll and what is
+// open stay too; an editor still reading its file starts that again. Save waits until they are drawn
+// (edHeld), and a workspace's starter takes no edit (edStarterHeld). While a read of the page, a choice
+// or a Save is under way it waits: each asks here again at its end. Answers from before a later read,
+// choice or Save are dropped, and where one did not come the page is read as after Retry and then the
+// editor's draft (edAgain), each of which says so when it fails too.
+async function edFollow(): Promise<void> {
+  if (wf.stale !== 'due' || ui.screen !== 'workflow' || wf.loading || fmWaits()) {
+    return;
+  }
+  const { workspace, selection, load } = wf;
+  if (workspace === null || selection === null) {
+    // The page's read failed: Retry makes the next one, but checks no draft of the open editor.
+    wf.stale = null;
+    edAgain();
+    return;
+  }
+  wf.stale = 'reading';
+  if (ed.loading) {
+    edAgain();
+  }
+  wf.follow += 1;
+  const { follow } = wf;
+  // Whether this is still the read that what is drawn waits for.
+  const current = (): boolean => wf.stale === 'reading' && follow === wf.follow && ui.screen === 'workflow';
+  const drafts = new Set(ed.drafts.values());
+  const draft = ed.open ? edDraft() : fmDraft();
+  const edits = draft?.edits;
+  // The draft to check: the one that shows, or the starter as it is now in its place.
+  const checked = async (): Promise<{ to: EdDraft; check: WorkflowOverlayPreview } | null> => {
+    const to = edIsStarter(draft) ? edNewDraft(payload<WorkflowOverlaySource>(await edAnswer(getText(overlayPath(workspace))))) : draft;
+    return to === undefined ? null : { to, check: (await edAnswer(post(`${overlayPath(workspace)}/validate`, { content: to.text }))) as WorkflowOverlayPreview };
+  };
+  let answers: [WorkflowViewPayload, Awaited<ReturnType<typeof checked>>] | null = null;
+  try {
+    answers = await Promise.all([edAnswer(getText(wfPath(workspace))).then(payload<WorkflowViewPayload>), checked()]);
+  } catch { // a request refused, cut or too late: all are made again below, where a failure is said
+  }
+  if (!current()) {
+    return;
+  }
+  if (load !== wf.load || fmWaits() || wf.selection !== selection) {
+    wf.stale = 'due';
+    void edFollow();
+    return;
+  }
+  if (answers === null) {
+    // The read first: the step that is open stays open while the draft's check from before is there.
+    await loadWorkflowView();
+    if (current()) {
+      wf.stale = null;
+      edAgain();
+    }
+    return;
+  }
+  wf.stale = null;
+  const [data, found] = answers;
+  if (found !== null && edDraft() === draft && (found.to === draft ? draft.edits === edits : edIsStarter(draft))) {
+    // An older check still under way says nothing any more.
+    ed.instance += 1;
+    found.to.check = found.check;
+    found.to.checkError = null;
+    ed.drafts.set(workspace, found.to);
+    drafts.add(found.to);
+  }
+  wfTake(data, drafts);
+  edArrive((ed.open ? edDraft() : fmDraft())?.check === null);
+}
+
+// The open editor's draft checked again; read again where that is still under way or it is a starter.
+function edAgain(): void {
+  if (!ed.open || ui.screen !== 'workflow') {
+    return;
+  }
+  if (ed.loading || edIsStarter(edDraft())) {
+    edForget();
+    edRenew();
+    void edLoad();
+  } else {
+    void edCheck();
   }
 }
 
@@ -469,9 +626,6 @@ function workflowEditorBody(): HTMLElement {
     return wrap;
   }
   const source = edSource();
-  if (source.value !== draft.text) {
-    source.value = draft.text;
-  }
   const label = el('label', 'we-label', ED_TARGET.file(ed.workspace ?? ''));
   label.setAttribute('for', 'we-source');
   const top = el('div', 'we-top');
@@ -526,10 +680,15 @@ function edButtons(draft: EdDraft | undefined): HTMLElement {
   return actions;
 }
 
-// The status line: the Save under way or its outcome, else the check's state.
+// The status line: the Save under way, else what the draft waits for (edHeld), else the last Save's
+// outcome or the check's state.
 function edStatus(draft: EdDraft): { level: string; text: string } {
   if (draft.saving) {
     return { level: 'muted', text: 'Saving…' };
+  }
+  const held = edSavable(draft) || edStarterHeld(draft) ? edHeld() : null;
+  if (held !== null) {
+    return { level: 'muted', text: held };
   }
   if (draft.outcome !== null && draft.outcome.level !== 'ok') {
     return { level: draft.outcome.level === 'warn' ? 'we-warn' : 'err-text', text: draft.outcome.text };
@@ -551,8 +710,14 @@ function edStatus(draft: EdDraft): { level: string; text: string } {
   return { level: 'muted', text: edDirty(draft) ? 'The draft passes its checks; it is not saved yet.' : 'The draft passes its checks.' };
 }
 
-// The parts that follow the draft: the diff, the status, the buttons and the panes.
+// The parts that follow the draft: the source where it has another text, the diff, the status, the
+// buttons and the panes.
 function edFill(wrap: HTMLElement, draft: EdDraft): void {
+  const source = edSource();
+  if (source.value !== draft.text) {
+    source.value = draft.text;
+  }
+  source.readOnly = edStarterHeld(draft);
   wrap.querySelector('.we-diff')?.replaceChildren(textDiffHtml(draft.saved ?? '', draft.text));
   const status = wrap.querySelector<HTMLElement>('.we-status');
   if (status !== null) {

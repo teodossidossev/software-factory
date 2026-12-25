@@ -1617,7 +1617,7 @@ interface WorkflowViewTransition {
 }
 
 // A setting the workflow references: src/dashboard-workflow.ts WorkflowViewSetting (value null:
-// unset, its reader decides; source null: not known).
+// unset, its reader decides, or from workspaces.json each workspace's own; source null: not known).
 interface WorkflowViewSetting {
   name: string;
   value: string | number | boolean | null;
@@ -1684,14 +1684,15 @@ interface WorkflowViewPlanningStage {
 type WorkflowViewRevisionSource = 'overlay' | 'shared' | 'workspaces.json' | 'SF_CODEX_MODEL' | 'SF_CODEX_EFFORT' | 'default';
 
 // The plan revision's policy: src/dashboard-workflow.ts WorkflowViewRevisionPolicy (rounds null: none
-// known; model and effort null: Codex's own config decides).
+// known; model and effort null: Codex's own config decides; a null from workspaces.json: with the shared
+// settings alone, each workspace's own).
 interface WorkflowViewRevisionPolicy {
-  enabled: { value: boolean; source: WorkflowViewRevisionSource };
+  enabled: { value: boolean | null; source: WorkflowViewRevisionSource };
   executor: { value: 'codex'; source: WorkflowViewRevisionSource };
   rounds: { value: number | null; source: WorkflowViewRevisionSource };
   model: { value: string | null; source: WorkflowViewRevisionSource };
   effort: { value: string | null; source: WorkflowViewRevisionSource };
-  force_majors: { value: boolean; source: WorkflowViewRevisionSource };
+  force_majors: { value: boolean | null; source: WorkflowViewRevisionSource };
 }
 
 // One value of the plan check's policy: src/dashboard-workflow.ts WorkflowViewPolicyValue (from:
@@ -1721,7 +1722,8 @@ interface WorkflowViewPlanning {
   stages: WorkflowViewPlanningStage[];
 }
 
-// The selected workspace's workflow: src/dashboard-workflow.ts WorkflowViewSelection (nodes: the
+// The selected workspace's workflow, or with _shared as its workspace the one of the shared settings
+// alone: src/dashboard-workflow.ts WorkflowViewSelection (nodes: the
 // flow in depth-first child order, the flow's own group first; planning: null without one;
 // settings: the settings referenced, with their values and sources; overlay and shared: whether the
 // workspace's own file and the shared settings file take part; choices: each value the form can set,
@@ -1729,7 +1731,9 @@ interface WorkflowViewPlanning {
 // with its allowed values in the order of the buttons, each with whether that file states it (a null
 // too) and what holds without that file (below, its value of the kind the file holds, null where
 // nothing gives one); mark and below_mark: what tells a model's name that is not shown, the one that
-// holds and below's, from another such name; choices is absent from an older server).
+// holds and below's, from another such name; choices is absent from an older server; reach: in the
+// check's and the Save's answer about the shared settings alone, who gets the choices of that text, each
+// workspace as in WorkflowViewPayload's form).
 type WorkflowViewSelection =
   | {
     workspace: string; state: 'ok'; template_id: string; schema_version: 1; overlay: boolean; shared: boolean;
@@ -1742,6 +1746,7 @@ type WorkflowViewSelection =
       below: { value: string | number | boolean | null; from: 'overlay' | 'shared' | 'setting' | 'default' | 'workspaces.json'; setting: string | null };
       mark?: string; below_mark?: string;
     }>;
+    reach?: Array<{ workspace: string; reads: boolean | null; engine: 'classic' | 'workflow'; own: string[] }>;
   }
   | { workspace: string; state: 'invalid'; diagnostic: WorkflowViewDiagnostic };
 
@@ -1749,13 +1754,19 @@ type WorkflowViewSelection =
 // answer on this listener; codex_defaults: what Codex's config.toml gives, each value with the
 // profile it comes from, null for the top level or no value; absent without a valid selection and
 // from an older server; form: the workspace's engine, the model names in use and the effort levels,
-// each under its agent, absent as codex_defaults; engine: the engine alone, with an invalid selection
+// each under its agent, absent as codex_defaults, and with the shared settings alone (_shared) reach:
+// every registered workspace in the list's order, whether its own file lets the shared settings take
+// part (null: that file cannot be read or names nothing it extends), its engine and the places of
+// choices that its own file states; engine: the engine alone, with an invalid selection
 // only, for a draft that repairs the file).
 interface WorkflowViewPayload {
   workspaces: string[];
   selection: WorkflowViewSelection | null;
   can_edit_overlay: boolean;
-  form?: { engine: 'classic' | 'workflow'; models: { claude: string[]; codex: string[] }; efforts: { claude: string[]; codex: string[] } };
+  form?: {
+    engine: 'classic' | 'workflow'; models: { claude: string[]; codex: string[] }; efforts: { claude: string[]; codex: string[] };
+    reach?: Array<{ workspace: string; reads: boolean | null; engine: 'classic' | 'workflow'; own: string[] }>;
+  };
   engine?: 'classic' | 'workflow';
   codex_defaults?: { model: { value: string | null; profile: string | null }; effort: { value: string | null; profile: string | null } };
 }

@@ -597,12 +597,20 @@ export function testHeapMb(env: NodeJS.ProcessEnv = process.env): number | 'off'
   return env.SF_TEST_HEAP_MB === 'off' ? 'off' : positiveInteger(env, 'SF_TEST_HEAP_MB', DEFAULT_TEST_HEAP_MB, 100000);
 }
 
+const MEMORY_SUFFIXES: Record<string, bigint> = { '': 1n, K: 1n << 10n, M: 1n << 20n, G: 1n << 30n, T: 1n << 40n };
+// The bytes of a size: digits with an optional binary suffix K, M, G or T; undefined for other text
+// and for a size past Number.MAX_SAFE_INTEGER bytes.
+function sizeInBytes(raw: string): number | undefined {
+  const size = /^(\d+)([KMGT]?)$/.exec(raw);
+  const bytes = size === null ? undefined : BigInt(size[1]!) * MEMORY_SUFFIXES[size[2]!]!;
+  return bytes === undefined || bytes > BigInt(Number.MAX_SAFE_INTEGER) ? undefined : Number(bytes);
+}
+
 // SF_SERVICE_MEMORY_MAX: MemoryMax= of the systemd service (its memory.conf drop-in, src/service.ts):
 // 75% when unset or empty; off (no MemoryMax line); a whole percentage from 1% to 100%; or a
 // positive number of bytes with an optional binary suffix K, M, G or T, at most
 // Number.MAX_SAFE_INTEGER bytes. The valid text itself is returned, as systemd reads it.
 export const DEFAULT_SERVICE_MEMORY_MAX = '75%';
-const MEMORY_SUFFIXES: Record<string, bigint> = { '': 1n, K: 1n << 10n, M: 1n << 20n, G: 1n << 30n, T: 1n << 40n };
 export function serviceMemoryMax(env: NodeJS.ProcessEnv = process.env): string {
   const raw = env.SF_SERVICE_MEMORY_MAX;
   if (raw === undefined || raw === '') {
@@ -615,14 +623,27 @@ export function serviceMemoryMax(env: NodeJS.ProcessEnv = process.env): string {
   if (percent !== null && Number(percent[1]) >= 1 && Number(percent[1]) <= 100) {
     return raw;
   }
-  const bytes = /^(\d+)([KMGT]?)$/.exec(raw);
-  if (bytes !== null) {
-    const value = BigInt(bytes[1]!) * MEMORY_SUFFIXES[bytes[2]!]!;
-    if (value >= 1n && value <= BigInt(Number.MAX_SAFE_INTEGER)) {
-      return raw;
-    }
+  if ((sizeInBytes(raw) ?? 0) >= 1) {
+    return raw;
   }
   throw new FactoryError('invalid_config', `SF_SERVICE_MEMORY_MAX must be off, a whole percentage from 1% to 100%, or a positive number of bytes with an optional suffix K, M, G or T (at most ${Number.MAX_SAFE_INTEGER} bytes), got "${raw}".`);
+}
+
+// SF_PROCESS_MEMORY_MAX: the memory each single process that sf serve starts, and sf serve itself, may
+// ask for (src/process-limit.ts), in bytes, or off: 15G when unset or empty. At least 1G: Node alone
+// asks for about 0.6 GB when it starts, so a forgotten suffix would end every sf serve at once.
+export const DEFAULT_PROCESS_MEMORY_MAX = '15G';
+const MIN_PROCESS_MEMORY_BYTES = 2 ** 30;
+export function processMemoryMax(env: NodeJS.ProcessEnv = process.env): number | 'off' {
+  const raw = env.SF_PROCESS_MEMORY_MAX || DEFAULT_PROCESS_MEMORY_MAX;
+  if (raw === 'off') {
+    return raw;
+  }
+  const bytes = sizeInBytes(raw);
+  if (bytes === undefined || bytes < MIN_PROCESS_MEMORY_BYTES) {
+    throw new FactoryError('invalid_config', `SF_PROCESS_MEMORY_MAX must be off, or a number of bytes from 1G up, with an optional suffix K, M, G or T (at most ${Number.MAX_SAFE_INTEGER} bytes), got "${raw}".`);
+  }
+  return bytes;
 }
 
 // SF_TEST_TIMEOUT_MS: 30 minutes by default, at most 4 hours.

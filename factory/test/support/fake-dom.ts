@@ -68,45 +68,61 @@ function fire(listeners: Map<string, Listener[]>, event: FakeEvent & { stoppedNo
   }
 }
 
+// How many elements the process made so far.
+let elementsMade = 0;
+
+// assert prints and compares an object's own enumerable properties, and an element is linked to the
+// whole page: a failing assertion on one would print the page and take gigabytes to compare it. So
+// an element has four of them, tagName, id, className and serial. Every other field, a new one too,
+// is declared with accessor (or is a getter), which keeps its value out of assert's sight.
+// - serial: without it, two different elements with the same tag, id and class would pass deepEqual.
+// - No [inspect.custom] instead: assert prints with customInspect: false and never calls it.
+//   (Object.defineProperty in the constructor would work, but makes loading the page more than
+//   three times as slow.)
 export class FakeElement {
-  readonly nodeType = 1;
   readonly tagName: string;
-  // An HTML element's; createElementNS (SF-117's SVG charts) sets another.
-  namespaceURI: string | null = 'http://www.w3.org/1999/xhtml';
   id = '';
   className = '';
-  hidden = false;
-  open = false;
-  disabled = false;
-  checked = false;
-  indeterminate = false;
-  value = '';
-  type = '';
-  href = '';
-  rel = '';
-  target = '';
-  name = '';
+  // The element's number, in the order they were made: 1, 2, 3 ...
+  readonly serial = ++elementsMade;
+  // An HTML element's; createElementNS (SF-117's SVG charts) sets another.
+  accessor namespaceURI: string | null = 'http://www.w3.org/1999/xhtml';
+  accessor hidden = false;
+  accessor open = false;
+  accessor disabled = false;
+  accessor checked = false;
+  accessor indeterminate = false;
+  accessor value = '';
+  accessor type = '';
+  accessor href = '';
+  accessor rel = '';
+  accessor target = '';
+  accessor name = '';
   // Set by select(), as a text field's whole text is selected.
-  selected = false;
-  scrollTop = 0;
-  scrollHeight = 0;
-  clientHeight = 0;
+  accessor selected = false;
+  accessor scrollTop = 0;
+  accessor scrollHeight = 0;
+  accessor clientHeight = 0;
   // How often scrollIntoView was called.
-  scrolledIntoView = 0;
+  accessor scrolledIntoView = 0;
   // An image's source, and a canvas's size and what was drawn on it (SF-064).
-  src = '';
-  alt = '';
-  width = 0;
-  height = 0;
-  readonly drawn: unknown[] = [];
-  children: FakeNode[] = [];
-  parentNode: FakeElement | null = null;
-  dataset: Record<string, string> = {};
-  readonly attributes = new Map<string, string>();
-  readonly listeners = new Map<string, Listener[]>();
-  readonly document: FakeDocument;
+  accessor src = '';
+  accessor alt = '';
+  accessor width = 0;
+  accessor height = 0;
+  accessor drawn: unknown[] = [];
+  accessor children: FakeNode[] = [];
+  accessor parentNode: FakeElement | null = null;
+  accessor dataset: Record<string, string> = {};
+  accessor attributes = new Map<string, string>();
+  accessor listeners = new Map<string, Listener[]>();
+  accessor document: FakeDocument;
   // The custom properties set through style.setProperty; nothing else of style exists.
-  readonly style: { properties: Map<string, string>; setProperty(name: string, value: string): void; getPropertyValue(name: string): string };
+  accessor style: { properties: Map<string, string>; setProperty(name: string, value: string): void; getPropertyValue(name: string): string };
+
+  get nodeType(): 1 {
+    return 1;
+  }
 
   constructor(document: FakeDocument, tagName: string) {
     this.document = document;
@@ -275,7 +291,7 @@ export class FakeElement {
   }
 
   // The element's box in the viewport, as the test sets rect (no layout here): zero by default.
-  rect = { x: 0, y: 0, width: 0, height: 0 };
+  accessor rect = { x: 0, y: 0, width: 0, height: 0 };
 
   getBoundingClientRect(): { x: number; y: number; left: number; top: number; width: number; height: number; right: number; bottom: number } {
     const { x, y, width, height } = this.rect;

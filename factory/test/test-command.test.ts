@@ -771,9 +771,12 @@ if (process.env[CHILD] !== undefined) {
     assert.deepEqual(await run('touch ran.txt', { env, cwd: own, signal: controller.signal }), { aborted: true });
   });
 
-  test('a test run past a 16 MB heap fails with "Node heap limit reached", in its record, Fix section and ### Checks line', async () => {
+  // The cases whose process ends at a memory limit run under prlimit --core=1: no crash dump is left.
+  const prlimitSkip = spawnSync('prlimit', ['--version']).status === 0 ? false : 'prlimit (util-linux) is not installed';
+
+  test('a test run past a 16 MB heap fails with "Node heap limit reached", in its record, Fix section and ### Checks line', { skip: prlimitSkip }, async () => {
     // Bounded: 32 arrays of a million small integers (256 MB at most) were the cap not applied; no core file.
-    const command = 'ulimit -c 0; node -e "const kept = []; for (let i = 0; i < 32; i++) kept.push(new Array(1e6).fill(i)); console.log(\'survived\', kept.length)"';
+    const command = 'prlimit --core=1 node -e "const kept = []; for (let i = 0; i < 32; i++) kept.push(new Array(1e6).fill(i)); console.log(\'survived\', kept.length)"';
     const record = await recordOf(command, { env: { ...anyBwrap(), SF_TEST_HEAP_MB: '16' } });
     assert.deepEqual([record.outcome, record.timed_out, record.reason], ['failed', false, NODE_HEAP_REASON], record.output);
     assert.equal(NODE_HEAP_REASON, 'Node heap limit reached');
@@ -781,6 +784,15 @@ if (process.env[CHILD] !== undefined) {
     assert.doesNotMatch(record.output, /survived/);
     assert.ok(testsFixContent(record).includes('It failed because Node heap limit reached.'), testsFixContent(record));
     assert.equal(checksLine(record), `- \`${command}\`: failed (Node heap limit reached).`);
+  });
+
+  test('a test run whose process asks for more memory than its limit, outside Node\'s heap, fails with "Node heap limit reached" too', { skip: prlimitSkip }, async () => {
+    // As under SF_PROCESS_MEMORY_MAX (src/process-limit.ts), with 1 GB. Bounded: 800 MB of arrays were the limit not applied.
+    const command = 'prlimit --data=1073741824 --core=1 node -e "const kept = []; for (let i = 0; i < 800; i++) kept.push(new Int32Array(262144).fill(i)); console.log(\'survived\', kept.length)"';
+    const record = await recordOf(command, { env: anyBwrap() });
+    assert.deepEqual([record.outcome, record.timed_out, record.reason], ['failed', false, NODE_HEAP_REASON], record.output);
+    assert.ok(testsFixContent(record).includes('It failed because Node heap limit reached.'), testsFixContent(record));
+    assert.doesNotMatch(record.output, /survived/);
   });
 
   test("Node's heap error in a failed run's output: both forms, on stdout or stderr, split across chunks, CR line ends, cut from the kept output", async () => {

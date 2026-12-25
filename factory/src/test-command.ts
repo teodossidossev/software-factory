@@ -316,7 +316,8 @@ export function firstChange(before: Fingerprint, after: Fingerprint): string | u
 }
 
 // Why a failed run failed when Node said so: a line of its output, stdout or stderr, that begins
-// with V8's fatal error for a heap out of memory (the old-space cap of SF_TEST_HEAP_MB reached).
+// with V8's fatal error for a heap out of memory: the old-space cap of SF_TEST_HEAP_MB is reached, or
+// the process asked for more memory than SF_PROCESS_MEMORY_MAX allows (src/process-limit.ts).
 export const NODE_HEAP_REASON = 'Node heap limit reached';
 const HEAP_PREFIX = 'FATAL ERROR: ';
 const HEAP_NEEDLE = 'JavaScript heap out of memory';

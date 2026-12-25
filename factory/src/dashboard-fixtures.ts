@@ -83,7 +83,8 @@ export const PAGES: ReadonlyMap<string, PageReadiness> = new Map<string, PageRea
   // The Worklog's Approve in Waits on you; a page from before it, its Brief's first section.
   ['#digest', [{ selector: '#digest .dg-waits .dg-wait-worklog [data-wl="digest-link"]', text: 'Approve' }, { selector: '.dg-brief .dg-sec' }]],
   ['#stats', { selector: '#stats .st-tiles .st-tile-value' }],
-  ['#settings', { selector: `#settings [data-workspace="${WS}"] [data-engine-mode]`, text: 'Classic' }],
+  // The workspace's engine read; a page without engines, the workspace's row with its Edit.
+  ['#settings', [{ selector: `#settings [data-workspace="${WS}"] [data-engine-mode]`, text: 'Classic' }, { selector: `#settings:not(:has([data-engine-mode])) [data-workspace="${WS}"] [data-ws-edit]` }]],
   ['#worklog', { selector: '.wl-dayitem' }],
   [`#${WS}/SF-4/ticket`, { selector: '#ticket', text: 'Fixture task body' }],
   ['#new-ticket', { selector: '#new-ticket form #new-ticket-checker', text: 'Claude' }],

@@ -120,8 +120,12 @@ test('each file of factory/web/ shows its pages; every other file there and ever
   assert.deepEqual(dashboardHashesOf(['factory/web/job-page.ts', 'factory/web/goals.ts', 'factory/web/board.ts', 'factory/web/home.ts', 'factory/web/board.ts']), ['#board', '#home', '#goals', J, S5, S6, `${J}/mr`, `${J}/changes`, ...LANDING_MR]);
   assert.deepEqual(dashboardHashesOf(['factory/web/skills.ts', 'factory/static/app.css']), [...shared.slice(0, 4), '#settings', ...shared.slice(4)].filter((hash, index, all) => all.indexOf(hash) === index).sort((a, b) => ALL.indexOf(a) - ALL.indexOf(b)));
   assert.deepEqual(dashboardLabels(['#board', J]), ['#board [light]', '#board [dark]', `${J} [light]`, `${J} [dark]`]);
-  // #settings takes the old #skills' place in PAGES, ready once the fixture workspace's engine reads Classic.
-  assert.deepEqual([ALL.includes('#skills'), ALL.indexOf('#settings') === ALL.indexOf('#stats') + 1, PAGES.get('#settings')], [false, true, { selector: '#settings [data-workspace="fixture"] [data-engine-mode]', text: 'Classic' }]);
+  // #settings takes the old #skills' place in PAGES, ready once the fixture workspace's engine reads
+  // Classic, or on a page without engines once its row has its Edit.
+  assert.deepEqual([ALL.includes('#skills'), ALL.indexOf('#settings') === ALL.indexOf('#stats') + 1, PAGES.get('#settings')], [false, true, [
+    { selector: '#settings [data-workspace="fixture"] [data-engine-mode]', text: 'Classic' },
+    { selector: '#settings:not(:has([data-engine-mode])) [data-workspace="fixture"] [data-ws-edit]' },
+  ]]);
 });
 
 test('the mapping from before Settings (a legacy fixture module, a capture without labels) keeps the old pages and their order: skills.ts shows #skills where #settings is now, setup.ts and worklog.ts their own page only, settings.ts and engine.ts the shared pages', () => {

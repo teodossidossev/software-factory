@@ -73,6 +73,7 @@ import { factoryRoots, OrphanWatch, reapOrphanedSandboxes } from './sandbox-reap
 import { reapThenScan, upkeep } from './recovery.js';
 import { KEEP_AWAKE_COMMAND, KEEP_AWAKE_EVERY_MS, KeepAwake } from './keep-awake.js';
 import { servePreview } from './managed-preview.js';
+import { limitProcesses } from './process-limit.js';
 import { TunnelChild, tunnelHealthAddress, tunnelProfile, tunnelScript } from './tunnel.js';
 import {
   fetchText, forgeTargets, type HealthDeps, healthExitCode, healthLines, httpAnswers, type QueueFacts, runChecks, runCheckCommand,
@@ -125,10 +126,11 @@ async function serve(options: { tunnel?: 'off' } = {}): Promise<{ dashboard: URL
     checkDashboardPorts(dashboardPort, remotePort);
   }
   const config = loadConfig();
-  // SF_HEALTH, SF_TUNNEL and SF_KEEP_AWAKE: an invalid value stops the start here.
+  // SF_HEALTH, SF_TUNNEL, SF_KEEP_AWAKE and SF_PROCESS_MEMORY_MAX: an invalid value stops the start here.
   const healthOn = healthSetting();
   const keepAwakeOn = keepAwakeSetting();
   const tunnelOn = tunnelSetting() === 'auto' && options.tunnel !== 'off';
+  await limitProcesses(); // before any other program starts: each one inherits the limit
   const handbook = await prepareStateDir(config.stateDir).then(() => serveSkills(config.stateDir)).then(() => loadHandbook());
   if (planWarning(handbook) !== undefined) {
     console.error(planWarning(handbook));

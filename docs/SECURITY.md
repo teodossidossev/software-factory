@@ -271,14 +271,18 @@ refused), and the factory's test command passed in a sandbox without network on 
 - **Memory is limited, not contained.** Node's heap in every test and e2e run is capped
   (`--max-old-space-size`, 4096 MB by default, `SF_TEST_HEAP_MB`), and a Node run that reaches the
   cap fails as `Node heap limit reached`. The cap covers Node's old-space heap only: buffers,
-  native memory and programs other than Node are not capped by it. The systemd service sets
+  native memory and programs other than Node are not capped by it. The limit of each process covers
+  them (`SF_PROCESS_MEMORY_MAX`, 15 GB by default): `sf serve` sets it on itself at its start, all it
+  starts inherits it, and a process that asks for more fails alone. It counts a process's private
+  memory, not memory it shares, and holds for each single process, not for a job or for several
+  processes together. The systemd service sets
   `MemoryMax=` (75% of the machine by default, `SF_SERVICE_MEMORY_MAX`) on the control group of
   `sf serve`, the runners and everything they run: past it the kernel reclaims the group's memory
   and kills a process of the group. It is not a swap limit: no `MemorySwapMax=` is set, so the
   group can still push memory into swap. `OOMPolicy=continue` only keeps systemd from stopping the
   whole service after such a kill. The kernel chooses the process, and it may choose `sf serve`
   itself, which then dies and is restarted (`Restart=on-failure`). An `sf serve` started by hand
-  gets neither service setting; the heap cap applies either way.
+  gets neither service setting; the heap cap and the limit of each process apply either way.
 - **What is committed is what the reviewers saw.** Every published iteration records the tree the
   factory's commit would have: the worktree's change built in a temporary index, without
   `.software-factory/` (the MR text, the steps checklist). MR preparation stages the worktree's
@@ -653,8 +657,11 @@ refused), and the factory's test command passed in a sandbox without network on 
 - **The test command runs only where it is set.** The company workspaces have none yet, so their
   jobs reach the merge request without a test run.
 - **A runaway run can still reach swap and `sf serve`.** The service's `MemoryMax=` sets no swap
-  limit, and the kernel may pick `sf serve` for an OOM kill as well as a test run; a run outside
-  Node's heap (native memory, another program) is not capped by `SF_TEST_HEAP_MB`.
+  limit, and the kernel may pick `sf serve` for an OOM kill as well as a test run. The limit of each
+  process stops a single one that grows past it, unless the service's limit is reached first.
+  Several processes that grow together, and files in the sandbox's in-memory `/tmp`, are held by the
+  service's limit only. With `SF_PROCESS_MEMORY_MAX=off` or without `prlimit`, the same is true of a
+  single process that grows outside Node's heap. An `sf serve` started by hand has no service limit.
 - **An e2e run reaches the backend's data.** Through the listed ports it can read and change
   whatever the backend behind them holds, so list the backend's ports only, of a backend whose
   data a test may change.

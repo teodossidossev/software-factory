@@ -129,6 +129,10 @@ export function processEnv(env: Env): NodeJS.ProcessEnv {
     // No sleep inhibitor in the tests' sf serve (SF-158): it would run the machine's systemd-inhibit;
     // test/keep-awake.test.ts turns it on with a fake one.
     SF_KEEP_AWAKE: 'off',
+    // No memory limit of its own in the tests' sf serve: a test run that is itself under a lower limit
+    // cannot set a higher one, and each sf serve would print a warning; test/process-limit.test.ts
+    // sets one.
+    SF_PROCESS_MEMORY_MAX: 'off',
     // No machine-wide test lane (SF-348): the test files' runs would take turns with each other and
     // with the user's factory. The cases of the lane turn it on and skip where flock --no-fork is not
     // supported (test/tests-flow.test.ts, test/merge-check.test.ts).

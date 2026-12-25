@@ -1,16 +1,17 @@
 // The landing turn (src/execution/landing-turn.ts): which job is about to land, and the test step
 // (src/execution/test-step.ts) that waits for it, reads the target again and tests on it. The step is
-// built by hand on Core's real job store and locks (one Core per job, as each job has its runner), with
-// a real checkout and its bare origin, a test lane in the test's own state directory, and a fake
-// bubblewrap that runs the command in its folder. The other job is written into the store; its landing
-// is a push to origin's main and its folder gone, or its landing record past the merge. The runs that take the lane skip where flock
-// --no-fork is not supported (util-linux before 2.38).
+// built by hand on Core's real job store, locks and gate (one Core per job, as each job has its runner),
+// for a job of the workflow engine at its tests step, its runner's lock held for the whole test, with a
+// real checkout and its bare origin, a test lane in the test's own state directory, and a fake bubblewrap
+// that runs the command in its folder. The other job is written into the store; its landing is a push to
+// origin's main and its folder gone, or its landing record past the merge. The runs that take the lane
+// skip where flock --no-fork is not supported (util-linux before 2.38).
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { appendFile, chmod, mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { after, before, mock, test } from 'node:test';
+import { after, afterEach, before, mock, test } from 'node:test';
 import type { Config } from '../src/config.js';
 import { Core } from '../src/execution/core.js';
 import { AUTO_LAND_DIR, landingId, type LandingKey, landingPath, type LandingRecord, writeLanding } from '../src/execution/auto-land.js';
@@ -23,6 +24,7 @@ import { type HeldLock, liveOwner, tryLock } from '../src/pid-lock.js';
 import type { Workspace } from '../src/registry.js';
 import type { TestsRecord } from '../src/test-command.js';
 import { TEST_LANE_FILE, takeTestLane } from '../src/test-lane.js';
+import { RUN_TESTS, seedWorkflow, type SeededWorkflow, TESTS_WORKFLOW } from './support/workflow-job.js';
 
 const LANE_SKIP = spawnSync('flock', ['--no-fork', '--nonblock', '/dev/null', 'true']).status === 0 ? false : 'flock --no-fork is not supported (util-linux before 2.38)';
 const MINUTE = 60_000;
@@ -39,6 +41,15 @@ before(async () => {
   await chmod(join(temp, 'bin', 'bwrap'), 0o755);
   process.env.HOME = join(temp, 'home');
   process.env.PATH = `${join(temp, 'bin')}:${PATH ?? ''}`;
+});
+
+// The runner's lock of each job of the running test (prepared), held until the test, which waits for its runs, has ended.
+const runners: SeededWorkflow[] = [];
+
+afterEach(async () => {
+  for (const runner of runners.splice(0)) {
+    await runner.release();
+  }
 });
 
 after(async () => {
@@ -63,7 +74,7 @@ async function until(check: () => boolean | Promise<boolean>, what: string, ms =
 const jobOf = (ticket: string, extra: Partial<Job> = {}): Job => ({
   workspace: 'app', ticket, branch: `${ticket}-x`, base: 'main', continues: null, builds_on: null, builds_on_commit: null, base_commit: null, target_commit: null, worktree: null,
   prepared_commit: null, mr_attempts: 1, mr_conflict_turn: false, fixes: 0, gate_fixes: 0, gate_tokens: 0, state: 'preparing_mr', iteration: 1, session_id: null, mr: null,
-  created_at: '2026-12-20T09:00:00.000Z', updated_at: '2026-12-20T09:00:00.000Z', ...extra,
+  created_at: '2026-12-20T09:00:00.000Z', updated_at: '2026-12-20T09:00:00.000Z', engine: 'workflow', ...extra,
 });
 
 // A record of a run of the tests that ended at ended (ms).
@@ -207,12 +218,16 @@ async function world(name: string, registry: Partial<Workspace> = {}): Promise<W
   };
   const base = moveMain('README.md');
   execFileSync('git', ['clone', '-q', bare, repo]);
-  const config = { stateDir, worktreeRoot: join(stateDir, 'worktrees'), testLane: true, testTimeoutMs: 60_000 } as Config;
+  const config = {
+    stateDir, worktreeRoot: join(stateDir, 'worktrees'), testLane: true, testTimeoutMs: 60_000,
+    // What the gate of Core reads.
+    review: true, gate: { on: true }, maxIterations: 3, gateMaxRounds: 5, checkAfterStartMin: 15, checkAfterFixMin: 5,
+  } as Config;
   return { stateDir, repo, bare, base, jobs: new JobStore(stateDir), config, moveMain, workspace: { name: 'app', workCheckout: repo, autoLand: true, testMerged: true, ...registry } as Workspace };
 }
 
-// A job in MR preparation in w's store: its worktree on w's base with <ticket>.txt as its change, and
-// its iteration with that change's commit_tree.
+// A job in MR preparation in w's store: its worktree on w's base with <ticket>.txt as its change, its
+// iteration with that change's commit_tree, and its workflow with the attempt of its tests step begun.
 async function prepared(w: World, ticket: string, extra: Partial<Job> = {}, tree = true): Promise<Job> {
   const worktree = join(w.config.worktreeRoot, 'app', ticket);
   git(w.repo, 'worktree', 'add', '-q', '-b', `${ticket}-x`, worktree, w.base);
@@ -223,6 +238,9 @@ async function prepared(w: World, ticket: string, extra: Partial<Job> = {}, tree
   const job = jobOf(ticket, { worktree, base_commit: w.base, target_commit: w.base, ...extra });
   await w.jobs.write(job);
   await w.jobs.writeIteration('app', ticket, { report: '', patch: Buffer.alloc(0), meta: { iteration: 1, base_commit: w.base, ...(tree ? { commit_tree: commitTree } : {}) } as IterationMeta });
+  const seeded = await seedWorkflow(w.jobs, w.config, job, TESTS_WORKFLOW, RUN_TESTS);
+  runners.push(seeded);
+  await seeded.begin();
   return job;
 }
 
@@ -424,9 +442,19 @@ test('an ignored file stands under the name that Git gives a file in conflict, w
   const taken = join(job.worktree!, `spot~${target}`);
   await writeFile(taken, 'unseen\n');
   const fixes: AskedFix[] = [];
-  const run = start(w, job, 'true', {}, undefined, conflictPorts(w, fixes));
-  await until(async () => fixes.length > 0 || (await events(w, 'tests')).length > 0, 'the end of the run');
-  await run.core.locked(async () => undefined);
+  const logged = mock.method(console, 'error', () => undefined);
+  let run: Started;
+  try {
+    // The Fix's spy with the real gate: the pass of the command settles.
+    run = start(w, job, 'true', {}, undefined, { fix: conflictPorts(w, fixes).fix! });
+    await until(async () => fixes.length > 0 || (await events(w, 'tests')).length > 0, 'the end of the run');
+    await run.core.locked(async () => undefined);
+    // It is this file that rules the conflict's Fix out, not a workflow that takes none.
+    assert.equal(logged.mock.calls.filter((call) => String(call.arguments[0]).includes(`the merge would overwrite spot~${target}`)).length, 1);
+  } finally {
+    logged.mock.restore();
+  }
+  assert.equal(run.ended(), 'passed');
   assert.deepEqual([fixes.length, (await events(w, 'tests_merge')).map((event) => [event.outcome, 'files' in event])], [0, [['conflict', false]]]);
   assert.deepEqual([(await events(w, 'tests')).length, (await w.jobs.readTests('app', 'T-1', 1))?.merged_into, await readFile(taken, 'utf8')], [1, undefined, 'unseen\n']);
 });
@@ -825,7 +853,7 @@ test('a run outside the rule neither waits nor reads the target again: without a
 
 test('the lane is held until the run\'s event is written, and free after a pass, a failure, a run that could not happen and an Abort, also for a run outside the rule', { skip: LANE_SKIP }, async () => {
   for (const autoLand of [true, undefined]) {
-    for (const [name, command, end] of [['pass', 'true', 'passed'], ['failure', 'exit 1', 'fix'], ['unavailable', 'exit 127', 'tests_unavailable'], ['abort', 'sleep 60', undefined]] as const) {
+    for (const [name, command, end] of [['pass', 'true', 'passed'], ['failure', 'exit 1', 'fix'], ['unavailable', 'exit 127', 'command_unavailable'], ['abort', 'sleep 60', undefined]] as const) {
       const w = await world(`held-${name}-${autoLand === true}`, { autoLand });
       const job = await prepared(w, 'T-1');
       const run = start(w, job, command);

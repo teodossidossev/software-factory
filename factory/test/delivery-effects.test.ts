@@ -1,8 +1,8 @@
-// The delivery adapters (SF-378, src/execution/delivery-effects.ts) in-process: each commit,
-// hand-over and push is one attempt with one unified result in the job's directory, under a supplied
-// id or one opened at entry; a refusal before the send records no push; a settlement on a job that is
-// no longer the one the attempt began on writes nothing and logs nothing; a failed write logs the gap
-// once; the delivery results stay out of the job's result scan; recover() runs no probe and writes
+// The delivery adapters (SF-378, src/execution/delivery-effects.ts) in-process, for a job of the workflow
+// engine: each commit, hand-over and push is one attempt with one unified result in the job's directory,
+// under a supplied id or one opened at entry; a refusal before the send records no push; a settlement on a
+// job that is no longer the one the attempt began on writes nothing and logs nothing; a failed write logs
+// the gap once; the delivery results stay out of the job's result scan; recover() runs no probe and writes
 // no checkpoint.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
@@ -13,7 +13,7 @@ import type { Config } from '../src/config.js';
 import { FactoryError } from '../src/errors.js';
 import { Execution } from '../src/execution.js';
 import { Core } from '../src/execution/core.js';
-import { commitEffect, type DeliveryAttempt, handoverEffect, openAttempt, pushEffect, settleDelivery } from '../src/execution/delivery-effects.js';
+import { commitEffect, type DeliveryAttempt, handoverEffect, openAttempt, type PushApproval, pushEffect, settleDelivery } from '../src/execution/delivery-effects.js';
 import { HandoverPart } from '../src/execution/handover-steps.js';
 import { MrPart } from '../src/execution/mr-steps.js';
 import { type IterationMeta, type Job, JobStore } from '../src/jobs.js';
@@ -26,12 +26,12 @@ import { deliveryResultRef, jobReviewResults, readDeliveryResult, recordDelivery
 import { ATTEMPT_ID, attemptId, DELIVERY_STEPS, type DeliveryResult, deliveryResult, parseResult } from '../src/review-results.js';
 import { enqueue, lockPath, runnerLauncher } from '../src/runner.js';
 import { CHECKPOINT_FILE } from '../src/workflow-checkpoint-schema.js';
-import { workflowSnapshotDigest, type WorkflowSnapshotV1, writeWorkflowSnapshot } from '../src/workflow-snapshot.js';
-import { buildWorkflow } from '../src/workflow.js';
-import { checkpointStore, type WorkflowPorts } from '../src/execution/workflow-dispatch-recovery.js';
+import type { WorkflowSnapshotV1 } from '../src/workflow-snapshot.js';
+import type { WorkflowPorts } from '../src/execution/workflow-dispatch-recovery.js';
 import { runLiveBuiltin } from '../src/execution/workflow-builtin-guards.js';
 import { startFakeForge } from './support/fake-forge.js';
 import { type Env, FAKE, git, newEnv, newRepo, processEnv, temp } from './support/harness.js';
+import { seedWorkflow, snapshotOf } from './support/workflow-job.js';
 
 const TITLE = 'feat(T-1): Change the README';
 const BRANCH = 'T-1-change-readme';
@@ -51,7 +51,21 @@ function mrText(): string {
 const baseJob = (extra: Partial<Job> = {}): Job => ({
   workspace: 'app', ticket: 'T-1', branch: BRANCH, base: 'main', continues: null, builds_on: null, builds_on_commit: null, base_commit: null, target_commit: null, worktree: null,
   prepared_commit: null, mr_attempts: 1, mr_conflict_turn: false, fixes: 0, gate_fixes: 0, gate_tokens: 0, state: 'ready_for_human_review', iteration: 1, session_id: null, mr: null,
-  created_at: CREATED, updated_at: CREATED, ...extra,
+  created_at: CREATED, updated_at: CREATED, engine: 'workflow', ...extra,
+});
+
+// The frozen workflow of a job (world): no step of its own for the push, whose approval is checked all the
+// same, and no design principles, so its commit, hand-over and push need no design proof.
+const MINI = snapshotOf({
+  schema_version: 1, id: 'mini', limits: { iterations: null, cost_usd: null, codex_tokens: null },
+  bindings: { executors: { claude: { kind: 'agent', handler: 'claude' } }, actions: { think: { executor: 'claude', handler: 'think' } } },
+  flow: { id: 'root', kind: 'sequential', children: [{ id: 'a', executor: 'claude', action: 'think' }] },
+});
+// One with a push step run by the builtin push handler.
+const PUSHER = snapshotOf({
+  schema_version: 1, id: 'pusher', limits: { iterations: null, cost_usd: null, codex_tokens: null },
+  bindings: { executors: { claude: { kind: 'agent', handler: 'claude' }, builtin: { kind: 'builtin', handler: 'builtin' } }, actions: { think: { executor: 'claude', handler: 'think' }, push: { executor: 'builtin', handler: 'push' } } },
+  flow: { id: 'root', kind: 'sequential', children: [{ id: 'a', executor: 'claude', action: 'think' }, { id: 'p', executor: 'builtin', action: 'push' }] },
 });
 
 const configOf = (env: Env, forge: Partial<Config['forge']> = {}): Config => ({
@@ -96,9 +110,13 @@ interface World {
   job: Job;
 }
 
+// The user's approval of the push of w's job: its run and its prepared commit.
+const approvalOf = (w: World): PushApproval => ({ run: w.job.created_at, oid: w.prepared });
+
 // A job ready for review as Clean leaves it (its worktree on the branch, one commit on origin/main
 // whose message is the MR text, mr.md), with MrPart and HandoverPart on a Core of their own.
-async function world(name: string, extra: Partial<Job> = {}, forge: Partial<Config['forge']> = {}): Promise<World> {
+// workflow: its frozen workflow and the step its checkpoint is at (position; none: no checkpoint).
+async function world(name: string, extra: Partial<Job> = {}, forge: Partial<Config['forge']> = {}, workflow: { payload: WorkflowSnapshotV1; position?: string } = { payload: MINI, position: 'a' }): Promise<World> {
   const env = await newEnv(name);
   process.env.HOME = env.home;
   const repo = await newRepo(env, `${name}-repo`, true);
@@ -125,6 +143,7 @@ async function world(name: string, extra: Partial<Job> = {}, forge: Partial<Conf
   const job = baseJob({ base_commit: target, target_commit: target, worktree, prepared_commit: prepared, ...extra });
   await core.jobs.write(job);
   await core.jobs.writeMrText('app', 'T-1', mrText());
+  await (await seedWorkflow(core.jobs, config, job, workflow.payload, workflow.position))?.release();
   return { env, repo, origin, worktree, prepared, target, config, jobs: core.jobs, mr, handover, job };
 }
 
@@ -270,9 +289,18 @@ test('commitEffect: ready with an id opened at entry or the supplied one; an emp
   git(w.worktree, 'rebase', '--abort');
   const outcomes = (await delivered(w.jobs, 'mr')).sort((a, b) => (a.attempt < b.attempt ? -1 : 1)).map((result) => [result.status, result.reason]);
   assert.deepEqual(outcomes, [['pass', null], ['pass', null], ['fail', 'unreviewed change'], ['needs_human', 'unreviewed change'], ['fail', 'commit empty'], ['needs_human', 'rebase conflict']]);
-  // Stale: the job was recreated meanwhile; the classic outcome stands, nothing is written.
+  // Stale: the job is recreated once the commit's Git work is done, before its settlement; the commit's
+  // own outcome stands, nothing is written.
   const count = (await delivered(w.jobs)).length;
-  assert.deepEqual(await commitEffect(w.jobs, locks, { ...w.job, created_at: '2026-11-05T10:00:00.000Z' }, w.worktree, input), { kind: 'ready' });
+  const recreatingLocks = {
+    gitLocked: async <T>(_ws: string, work: () => Promise<T>): Promise<T> => {
+      const done = await work();
+      await w.jobs.write({ ...w.job, created_at: '2026-11-05T10:00:00.000Z' });
+      return done;
+    },
+  };
+  assert.deepEqual(await commitEffect(w.jobs, recreatingLocks, w.job, w.worktree, input), { kind: 'ready' });
+  assert.equal((await w.jobs.read('app', 'T-1'))?.created_at, '2026-11-05T10:00:00.000Z');
   assert.equal((await delivered(w.jobs)).length, count);
 });
 
@@ -348,8 +376,8 @@ test('handOver: one result per attempt, under the supplied id or one opened at e
 test('push: approve and combined create record nothing for each refusal before the send (origin, state, runner, branch, MR text, host, token, text missing) nor for a host-only create; a protected push is refused for the user; a supplied attempt is the one recorded', async () => {
   const w = await world('delivery-push');
   const attempt = openAttempt();
-  const approve = (job: Job = w.job): Promise<unknown> => pushEffect(w.mr, job, { kind: 'approve', asIs: false }, attempt);
-  const create = (job: Job = w.job): Promise<unknown> => pushEffect(w.mr, job, { kind: 'create_mr' }, attempt);
+  const approve = (job: Job = w.job): Promise<unknown> => pushEffect(w.mr, job, { kind: 'approve', asIs: false }, attempt, approvalOf(w));
+  const create = (job: Job = w.job): Promise<unknown> => pushEffect(w.mr, job, { kind: 'create_mr' }, attempt, approvalOf(w));
   // Another job of the same ticket, or another iteration: invalid_state.
   assert.equal(await refusal(approve({ ...w.job, created_at: '2026-11-05T10:00:00.000Z' })), 'invalid_state');
   assert.equal(await refusal(create({ ...w.job, iteration: 2 })), 'invalid_state');
@@ -379,7 +407,8 @@ test('push: approve and combined create record nothing for each refusal before t
   assert.deepEqual(await pushes(w.jobs), []);
   assert.equal(git(w.origin, 'branch', '--list', BRANCH), '');
 
-  // With the host: no MR text, then a host-only create of a pushed job, records no push.
+  // With the host: no MR text, then a host-only create of a pushed job, records no push. Neither carries an
+  // approval: the first is refused before one is asked for, the second pushes nothing.
   const fake = await startFakeForge('github', 'acme/app');
   try {
     const hosted = await world('delivery-push-host', {}, { githubToken: TOKEN, githubApi: fake.url });
@@ -398,7 +427,7 @@ test('push: approve and combined create record nothing for each refusal before t
 
   // A protected branch: the push is refused for the user, one needs_human result.
   const guarded = await world('delivery-push-protected', { base: BRANCH });
-  const protectedOutcome = await pushEffect(guarded.mr, guarded.job, { kind: 'approve', asIs: false }, attempt);
+  const protectedOutcome = await pushEffect(guarded.mr, guarded.job, { kind: 'approve', asIs: false }, attempt, approvalOf(guarded));
   assert.deepEqual([protectedOutcome.state, protectedOutcome.error?.code], ['needs_human', 'mr_push_protected']);
   assert.deepEqual((await pushes(guarded.jobs)).map((result) => [result.attempt, result.status, result.reason]), [[attempt.id, 'needs_human', 'push refused']]);
 
@@ -412,22 +441,9 @@ test('push of a workflow claim: approve and combined create without the request\
   // On a host the factory opens merge requests on, so the combined create gets as far as its push.
   const fake = await startFakeForge('github', 'acme/app');
   after(() => fake.close());
-  const w = await world('delivery-push-approval', { engine: 'workflow' } as Partial<Job>, { githubToken: TOKEN, githubApi: fake.url });
+  const w = await world('delivery-push-approval', {}, { githubToken: TOKEN, githubApi: fake.url });
   git(w.repo, 'remote', 'set-url', 'origin', 'https://github.com/acme/app.git');
   git(w.repo, 'remote', 'set-url', '--push', 'origin', w.origin);
-  // The job's frozen workflow (no push step of its own: the push goes the classic way, its approval checked).
-  const template = { schema_version: 1, id: 'mini', limits: { iterations: null, cost_usd: null, codex_tokens: null }, bindings: { executors: { claude: { kind: 'agent', handler: 'claude' } }, actions: { think: { executor: 'claude', handler: 'think' } } }, flow: { id: 'root', kind: 'sequential', children: [{ id: 'a', executor: 'claude', action: 'think' }] } };
-  const payload: WorkflowSnapshotV1 = { schema_version: 1, template_id: 'mini', workflow: buildWorkflow('mini', JSON.stringify(template)).workflow, required_check_ids: [], floor_gaps: [], command_fingerprints: {} };
-  await writeWorkflowSnapshot(w.jobs.dir('app', 'T-1'), Buffer.from(`${JSON.stringify({ digest: workflowSnapshotDigest(payload), payload }, null, 2)}\n`));
-  // Its checkpoint (the run's recovery data), written as its runner writes it.
-  const taken = await tryLock(lockPath(w.jobs.dir('app', 'T-1')));
-  assert.ok('held' in taken);
-  try {
-    const store = await checkpointStore({ store: { jobs: w.jobs }, settings: { config: w.config } } as unknown as WorkflowPorts, w.job);
-    await store.initialize({ stepId: 'a', attempt: null, iterations: 1, edgeUses: {} }, { facts: {}, results: {}, usage: { claude_usd: { total: 0, complete: true }, codex_tokens: { total: 0, complete: true } }, now: 0, edgeCapSettings: {} });
-  } finally {
-    await taken.held.release();
-  }
   const attempt = openAttempt();
   const run = w.job.created_at;
   const cases: Array<[string, { run: string; oid: string } | undefined]> = [
@@ -455,28 +471,13 @@ test('push of a workflow claim: approve and combined create without the request\
 test('push of a workflow claim whose workflow binds a push builtin, held at that step: no approval, a stale run or a stale commit is push_approval_required under the lock before any send, never builtin_unavailable; the exact run and commit push it', async () => {
   const fake = await startFakeForge('github', 'acme/app');
   after(() => fake.close());
-  const w = await world('delivery-push-builtin-approval', { engine: 'workflow' } as Partial<Job>, { githubToken: TOKEN, githubApi: fake.url });
+  // The job's frozen workflow has a push step, and the cursor is on it.
+  const w = await world('delivery-push-builtin-approval', {}, { githubToken: TOKEN, githubApi: fake.url }, { payload: PUSHER, position: 'p' });
   git(w.repo, 'remote', 'set-url', 'origin', 'https://github.com/acme/app.git');
   git(w.repo, 'remote', 'set-url', '--push', 'origin', w.origin);
-  // The job's frozen workflow: a push step run by the builtin push handler, the cursor on it.
-  const template = {
-    schema_version: 1, id: 'pusher', limits: { iterations: null, cost_usd: null, codex_tokens: null },
-    bindings: { executors: { claude: { kind: 'agent', handler: 'claude' }, builtin: { kind: 'builtin', handler: 'builtin' } }, actions: { think: { executor: 'claude', handler: 'think' }, push: { executor: 'builtin', handler: 'push' } } },
-    flow: { id: 'root', kind: 'sequential', children: [{ id: 'a', executor: 'claude', action: 'think' }, { id: 'p', executor: 'builtin', action: 'push' }] },
-  };
-  const payload: WorkflowSnapshotV1 = { schema_version: 1, template_id: 'pusher', workflow: buildWorkflow('pusher', JSON.stringify(template)).workflow, required_check_ids: [], floor_gaps: [], command_fingerprints: {} };
-  await writeWorkflowSnapshot(w.jobs.dir('app', 'T-1'), Buffer.from(`${JSON.stringify({ digest: workflowSnapshotDigest(payload), payload }, null, 2)}\n`));
-  const taken = await tryLock(lockPath(w.jobs.dir('app', 'T-1')));
-  assert.ok('held' in taken);
-  try {
-    const store = await checkpointStore({ store: { jobs: w.jobs }, settings: { config: w.config } } as unknown as WorkflowPorts, w.job);
-    await store.initialize({ stepId: 'p', attempt: null, iterations: 1, edgeUses: {} }, { facts: {}, results: {}, usage: { claude_usd: { total: 0, complete: true }, codex_tokens: { total: 0, complete: true } }, now: 0, edgeCapSettings: {} });
-  } finally {
-    await taken.held.release();
-  }
   const attempt = openAttempt();
   const run = w.job.created_at;
-  // The push is the workflow's guarded builtin here, not the classic way: unbound, it is refused.
+  // The push is the workflow's guarded builtin here: unbound, it is refused.
   const ports = { store: { jobs: w.jobs }, settings: { config: w.config } } as unknown as WorkflowPorts;
   const unbound = await runLiveBuiltin(ports, w.job, 'push', {}, { request: { kind: 'approve', asIs: false }, attempt, approval: { run, oid: w.prepared } });
   assert.deepEqual(unbound.kind === 'refused' ? unbound.refusal.reason : unbound.kind, 'capability_missing');
@@ -525,8 +526,8 @@ test('push of a workflow claim whose workflow binds a push builtin, held at that
 test('push: on approve and on combined create alike, the builds-on, origin, state, branch, MR text, guard, continuation and host-changed refusals record nothing', async () => {
   const attempt = openAttempt();
   const both = async (w: World, job: Job): Promise<[string, string]> => [
-    await refusal(pushEffect(w.mr, job, { kind: 'approve', asIs: false }, attempt)),
-    await refusal(pushEffect(w.mr, job, { kind: 'create_mr' }, attempt)),
+    await refusal(pushEffect(w.mr, job, { kind: 'approve', asIs: false }, attempt, approvalOf(w))),
+    await refusal(pushEffect(w.mr, job, { kind: 'create_mr' }, attempt, approvalOf(w))),
   ];
   // Builds on a ticket not merged yet; then merged, but the change still sits on its prepared commit.
   const parts = await world('delivery-refuse-buildson', { builds_on: 'T-0' });
@@ -624,13 +625,13 @@ test('stop(): a pending MR text draft is settled as a human stop under the opera
   assert.equal(core.live.size, 0);
 });
 
-test('a live runner owning the job: approve is refused with runner_active and records nothing; recover() leaves its job alone, and without an owner stops the MR preparation (mr_serve_restarted) with no probe, no delivery result and no checkpoint', async () => {
-  const w = await world('delivery-owner');
+test('a live runner owning the job: approve is refused with runner_active and records nothing; recover() leaves its job alone, and without an owner stops the MR preparation, which has no checkpoint to recover (workflow_recovery_invalid), with no probe, no delivery result and no checkpoint', async () => {
+  const w = await world('delivery-owner', {}, {}, { payload: MINI });
   const jobDir = w.jobs.dir('app', 'T-1');
   const lock = await tryLock(lockPath(jobDir));
   assert.ok('held' in lock);
   try {
-    assert.equal(await refusal(w.mr.approve('app', 'T-1')), 'runner_active');
+    assert.equal(await refusal(w.mr.approve('app', 'T-1', false, undefined, approvalOf(w))), 'runner_active');
     await w.jobs.write({ ...w.job, state: 'preparing_mr', prepared_commit: null });
     const execution = new Execution(w.config, (workspace) => resolveWorkspace(workspace, w.env.config), () => {}, '', { launch: runnerLauncher(processEnv(w.env)) });
     await execution.recover({ startRunners: false });
@@ -638,7 +639,7 @@ test('a live runner owning the job: approve is refused with runner_active and re
     await lock.held.release();
     await execution.recover({ startRunners: false });
     const stopped = (await w.jobs.read('app', 'T-1'))!;
-    assert.deepEqual([stopped.state, stopped.error?.code], ['needs_human', 'mr_serve_restarted']);
+    assert.deepEqual([stopped.state, stopped.error?.code], ['needs_human', 'workflow_recovery_invalid']);
   } finally {
     if ('held' in lock) {
       await lock.held.release();

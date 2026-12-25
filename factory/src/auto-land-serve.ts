@@ -12,7 +12,6 @@ import { plannerActivity } from './planner-session.js';
 import { parkedJobs, type QueueStore, type RunQueue } from './queue.js';
 import { loadRegistry, workspaceNotifyMode } from './registry.js';
 import type { Setup } from './setup.js';
-import { updateMarked } from './update.js';
 
 export interface ServeLanding {
   stateDir: string; queueStore: QueueStore; runQueue: RunQueue; setup: Setup;
@@ -50,7 +49,7 @@ export function startAutoLand(execution: Execution, serve: ServeLanding): { auto
   };
   const updates = new AutoUpdate(ports);
   const autoLand = execution.autoLand({
-    dependencyStates: (refs, how) => setup.dependencyStates(refs, how), updating: () => updateMarked(stateDir) || updates.starting(), queueHeld,
+    dependencyStates: (refs, how) => setup.dependencyStates(refs, how), updating: updates.moving, queueHeld,
     notify: (workspace, ticket, action, detail) => void notify(workspace, ticket, action, detail),
     archiveTask: async (workspace, ticket, id) => void await setup.archiveTicket(workspace, ticket, id).catch((error: unknown) => (error instanceof FactoryError && error.code === 'task_not_found' ? undefined : Promise.reject(error))),
   });

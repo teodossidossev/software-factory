@@ -222,8 +222,8 @@ export interface AutoLandPorts {
   // job's Task file moved (Setup.archiveTicket); the runner's recover_landing request (ControlPart.request).
   markLanded(job: Job, id: string, commit: string | null): Promise<Job | undefined>; archive(workspace: string, ticket: string, id: string): Promise<Retired>;
   archiveTask(workspace: string, ticket: string, id: string): Promise<void>; recover(workspace: string, ticket: string, request: { landing_id: string; fix: string }): Promise<unknown>;
-  // updating: whether an update runs (its marker) or an updater that this sf serve started lives (AutoUpdate.starting); an action's notification (landingNotifier).
-  dependencyStates(refs: TicketRef[], options: { fresh: boolean }): Promise<DependencyRow[]>; updating(): boolean; queueHeld(): Promise<boolean>;
+  // updating: whether an update has not ended yet, its smoke test included (AutoUpdate.moving); an action's notification (landingNotifier).
+  dependencyStates(refs: TicketRef[], options: { fresh: boolean }): Promise<DependencyRow[]>; updating(): boolean | Promise<boolean>; queueHeld(): Promise<boolean>;
   notify(workspace: string, ticket: string, action: AutoLandAction, detail: string): void;
   // origin's tip of the branch ('' when unreadable) and whether origin's fetched base contains the commit; default: Git in the checkout under its Git lock.
   remoteTip?: (workspace: Workspace, branch: string) => Promise<string>; baseContains?: (workspace: Workspace, base: string, sha: string) => Promise<boolean>;
@@ -293,7 +293,7 @@ export class AutoLand {
       return this.#logOnce(`unreadable ${listed.unreadable.join(',')}`, `The automatic landing claims nothing: ${listed.unreadable.length} landing record(s) cannot be read (${listed.unreadable.join(', ')}).`);
     }
     const after = await listLandings(stateDir); // a slot owned or unresolved, an update or a held queue: no claim
-    if (after.unreadable.length > 0 || after.records.some(({ record }) => OWNING_STATUSES.includes(record.status)) || this.#ports.updating() || (await this.#ports.queueHeld())) return;
+    if (after.unreadable.length > 0 || after.records.some(({ record }) => OWNING_STATUSES.includes(record.status)) || (await this.#ports.updating()) || (await this.#ports.queueHeld())) return;
     for (const candidate of await this.candidates()) {
       const claimed = await this.#claim(candidate);
       if (claimed !== undefined) {
@@ -398,7 +398,7 @@ export class AutoLand {
         return undefined;
       }
       const listed = await listLandings(stateDir);
-      if (ticketLandingOwner(listed, job.workspace, job.ticket) !== undefined || this.#ports.updating()) {
+      if (ticketLandingOwner(listed, job.workspace, job.ticket) !== undefined || (await this.#ports.updating())) {
         return undefined;
       }
       const record: LandingRecord = {

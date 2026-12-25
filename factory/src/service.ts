@@ -71,6 +71,22 @@ export const runCommand: RunCommand = (file, args) => new Promise((resolve) => {
   child.once('close', (code) => resolve({ code, stdout, stderr }));
 });
 
+// The answer of serve-busy: what runs inside sf serve now. An sf serve of an earlier version leaves out what it does not know.
+export interface ServeBusy {
+  checks?: Array<{ workspace: string; ticket: string }>;
+  handovers?: Array<{ workspace: string; ticket: string; step: string }>;
+  revisions?: Array<{ workspace: string; ticket: string }>;
+}
+
+// That answer as sf update's drain and sf service install show it, one line each; empty: nothing runs.
+export function serveBusyLines({ checks = [], handovers = [], revisions = [] }: ServeBusy): string[] {
+  return [
+    ...checks.map(({ workspace, ticket }) => `the Task check of ${workspace}/${ticket}`),
+    ...handovers.map(({ workspace, ticket, step }) => `the ${step} of ${workspace}/${ticket}`),
+    ...revisions.map(({ workspace, ticket }) => `the plan revision of ${workspace}/${ticket}`),
+  ];
+}
+
 export interface ServiceOptions {
   // The environment of the shell that runs sf service, without what auth.env added.
   env: NodeJS.ProcessEnv;
@@ -89,8 +105,7 @@ export interface ServiceOptions {
   serveAnswers: () => Promise<boolean>;
   // The pid the answering sf serve reports; by default none.
   servePid?: () => Promise<number | undefined>;
-  // What runs inside that sf serve and a restart would cut off, one line each, empty when idle;
-  // by default nothing.
+  // What runs inside that sf serve and a restart would cut off (serveBusyLines); by default nothing.
   serveBusy?: () => Promise<string[]>;
   print?: (line: string) => void;
   home?: string;

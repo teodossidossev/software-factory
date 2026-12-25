@@ -18,9 +18,11 @@ import { type Decision, DECISIONS } from './ledger.js';
 import { localTime } from './local-time.js';
 import { NORMS_ANSWERS, NORMS_COMMANDS } from './norms.js';
 import { SHA256 } from './plan-approval.js';
+import type { PlanRevisions } from './plan-revision.js';
 import { MAX_RUNNING, MIN_RUNNING, ON_LIMIT_RULES, type QueueView, type RunQueue } from './queue.js';
 import { landingUpdates, loadRegistry, WORKSPACE_NAME_DESCRIPTION, WORKSPACE_NAME_PATTERN } from './registry.js';
 import { CHECKS_ANSWERS, CHECKS_COMMANDS } from './rule-checks.js';
+import type { ServeBusy } from './service.js';
 import type { Setup } from './setup.js';
 import { type SkillsView, skillsLines, skillsView, switchSkill } from './skills.js';
 import { stateDir } from './config.js';
@@ -44,6 +46,7 @@ export interface Serve {
   execution: Execution;
   queue: RunQueue;
   checks: TaskChecks;
+  revisions: Pick<PlanRevisions, 'atWork'>;
   digests: Digests;
   worklog: Worklog;
   // The start screen's Setup: sf plan approve.
@@ -324,10 +327,10 @@ export const COMMANDS = {
   // The requests of sf's own steps, no command of their own.
   // sf info: whether sf serve answers; sf service install: which process does.
   ping: { name: 'ping', args: [], openWhileUpdating: true, run: async () => ({ pid: process.pid }) },
-  // sf update's drain: the Task checks and the hand-over operations running here now.
+  // sf update's drain and sf service install: the Task checks, the hand-over operations and the plan revision running here now.
   serveBusy: {
     name: 'serve-busy', args: [], openWhileUpdating: true,
-    run: async (s) => ({ checks: s.checks.running(), handovers: s.execution.handoversRunning() }),
+    run: async (s): Promise<ServeBusy> => ({ checks: s.checks.running(), handovers: s.execution.handoversRunning(), revisions: s.revisions.atWork }),
   },
   // sf update --auto after a failure (src/auto-update.ts): a free queue held with the reason; a held one stays as it is, in the same
   // step. Answers with the reason in force. A name of the queue group, so the pages hear of it as of every queue command.

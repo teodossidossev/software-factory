@@ -16,13 +16,13 @@ import type { Notification } from '../src/notify.js';
 import { QueueStore } from '../src/queue.js';
 import type { IpcResponse } from '../src/ipc.js';
 import { type Job, type JobState, JobStore, now } from '../src/jobs.js';
-import { liveOwner } from '../src/pid-lock.js';
+import { liveOwner, tryLock } from '../src/pid-lock.js';
 import { lockPath } from '../src/runner.js';
 import {
-  type JobRef, markerAtServeStart, markerLines, readMarker, runUpdate, testAhead, UPDATE_LOG_FILE, type UpdateMarker, type UpdateOptions, updateOwner, type UpdateServer, type UpdateService, writeMarker,
+  type JobRef, markerAtServeStart, markerLines, MarkerWatch, readMarker, runUpdate, testAhead, UPDATE_LOG_FILE, type UpdateMarker, type UpdateOptions, updateOwner, type UpdateServer, type UpdateService, writeMarker,
 } from '../src/update.js';
 import type { TestsRecord } from '../src/test-command.js';
-import { type RunCommand, unitDir, updateService } from '../src/service.js';
+import { type RunCommand, type ServeBusy, unitDir, updateService } from '../src/service.js';
 import { callSocket } from '../src/ipc.js';
 import { fileURLToPath } from 'node:url';
 import { git, newEnv, newRepo, processEnv, putTask, runCli, script, serve, type Served, stop, temp, turnsStarted } from './support/harness.js';
@@ -128,7 +128,7 @@ class FakeServer implements UpdateServer {
   readonly jobs: JobStore;
   readonly state: string;
   // What serve-busy answers, read at each call.
-  busy: () => { checks: JobRef[]; handovers: Array<JobRef & { step: string }> } = () => ({ checks: [], handovers: [] });
+  busy: () => ServeBusy = () => ({ checks: [], handovers: [], revisions: [] });
   // A job's own pause behaviour, by "<workspace>/<ticket>"; undefined: the default.
   readonly onPause = new Map<string, Handler>();
   // The marker as it was when each pause was sent.
@@ -183,8 +183,18 @@ class FakeServer implements UpdateServer {
   }
 }
 
-// The fake service: installed and active by default; restart stands for the new sf serve, which
-// finishes the update as sf serve does at its start (markerAtServeStart, then the resumes).
+// A new sf serve on the fake one's state: it answers, then finishes the update as sf serve does (markerAtServeStart, MarkerWatch.finish).
+async function newServe(server: FakeServer): Promise<void> {
+  const { finish } = await markerAtServeStart(server.state, () => undefined);
+  server.up = true;
+  if (finish !== undefined) {
+    await new MarkerWatch(server.state, false, {
+      resume: ({ workspace, ticket }) => server.request('resume', [workspace, ticket]), catchUp: async () => undefined, log: () => undefined,
+    }).finish(finish);
+  }
+}
+
+// The fake service: installed and active by default; restart stands for the new sf serve.
 class FakeService implements UpdateService {
   isInstalled = true;
   isActive = true;
@@ -216,11 +226,7 @@ class FakeService implements UpdateService {
     if (!this.comesUp) {
       return;
     }
-    const { resume } = await markerAtServeStart(this.server.state, () => undefined);
-    this.server.up = true;
-    for (const ref of resume ?? []) {
-      await this.server.request('resume', [ref.workspace, ref.ticket]);
-    }
+    await newServe(this.server);
   }
 
   async restart(): Promise<void> {
@@ -573,6 +579,30 @@ test('sf update waits for a running Task check and a hand-over in sf serve; a ha
   assert.equal(head(r), target);
 });
 
+test('sf update waits for a plan revision at work in sf serve and names one that does not end; an answer of serve-busy without revisions, from an earlier sf serve, has none', async () => {
+  const r = await repos('revision');
+  const start = head(r);
+  const target = await push(r, 'second', { 'factory/code.txt': 'v2\n' });
+  const held = setup(r, { drainTimeoutMs: 300 });
+  held.server.busy = () => ({ checks: [], handovers: [], revisions: [{ workspace: 'app', ticket: 'T-9' }] });
+  const failure = await rejectsWith(runUpdate(held.options), 'drain_timeout');
+  assert.match(failure.message, /did not settle within 0 s: the plan revision of app\/T-9\. Nothing was pulled/);
+  assert.deepEqual([head(r), held.npm, await readMarker(r.state)], [start, [], undefined]);
+
+  const run = setup(r);
+  let looks = 0;
+  run.server.busy = () => ((looks += 1) < 5 ? { checks: [], handovers: [], revisions: [{ workspace: 'app', ticket: 'T-9' }] } : { checks: [], handovers: [] });
+  const npm = run.options.npm;
+  let looksAtBuild = 0;
+  run.options.npm = async (args, cwd) => {
+    looksAtBuild ||= looks;
+    return npm(args, cwd);
+  };
+  assert.equal(await runUpdate(run.options), 0, run.lines.join('\n'));
+  assert.ok(looksAtBuild >= 5, `built after ${looksAtBuild} looks`);
+  assert.equal(head(r), target);
+});
+
 test('sf update gives up when a runner outlives the timeout: the marker removed, the paused jobs resumed, nothing pulled', async () => {
   const r = await repos('timeout');
   const start = head(r);
@@ -619,6 +649,47 @@ test('an existing marker is never overwritten: a live update refuses with update
   assert.deepEqual(await readMarker(r.state), draining);
 });
 
+test('while sf serve resumes the jobs of the last update, sf update refuses with update_in_progress and leaves the marker; sf status shows the phase and the jobs that are left', async () => {
+  const r = await repos('resuming');
+  await push(r, 'second', { 'factory/code.txt': 'v2\n' });
+  for (const [pid, pidStart, runs] of [[await deadPid(), '1', 'ended'], [process.pid, null, 'running']] as const) {
+    const resuming: UpdateMarker = { phase: 'resuming', pid, pid_start: pidStart, start_commit: COMMIT, paused: [A, B], at: now() };
+    await writeMarker(r.state, resuming);
+    const run = setup(r);
+    const refused = await rejectsWith(runUpdate(run.options), 'update_in_progress');
+    assert.equal(refused.message, 'update_in_progress: sf serve is resuming the jobs that the last update paused; run sf update again in a moment.');
+    assert.deepEqual([await readMarker(r.state), run.server.sent()], [resuming, []]);
+    assert.deepEqual(await markerLines(r.state), [
+      `update: resuming (sf update pid ${pid}, ${runs}; from ${COMMIT.slice(0, 12)}; paused by it: app/A-1, app/B-1)`,
+      'while it runs, sf serve refuses the commands that change something (update_in_progress)',
+    ]);
+  }
+});
+
+test('beside a live sf update that holds update.lock, sf update refuses with the text of the resumes while the marker is in resuming, and with the pid of the other one in any other phase', async () => {
+  const r = await repos('resuming-locked');
+  await push(r, 'second', { 'factory/code.txt': 'v2\n' });
+  const lock = await tryLock(join(r.state, 'update.lock'));
+  assert.ok('held' in lock);
+  try {
+    const other = `update_in_progress: another sf update (pid ${process.pid}) runs; wait for it to end.`;
+    for (const [phase, message] of [
+      ['resuming', 'update_in_progress: sf serve is resuming the jobs that the last update paused; run sf update again in a moment.'],
+      ['draining', other], ['building', other], ['restart_pending', other],
+    ] as const) {
+      const written: UpdateMarker = { phase, pid: process.pid, pid_start: null, start_commit: COMMIT, paused: [A, B], at: now() };
+      await writeMarker(r.state, written);
+      const run = setup(r);
+      assert.equal((await rejectsWith(runUpdate(run.options), 'update_in_progress')).message, message, phase);
+      assert.deepEqual([await readMarker(r.state), run.server.calls], [written, []], phase);
+    }
+    await writeFile(join(r.state, 'updating'), 'no marker\n');
+    assert.equal((await rejectsWith(runUpdate(setup(r).options), 'update_in_progress')).message, other);
+  } finally {
+    await lock.held.release();
+  }
+});
+
 test('--abandon removes the marker, then resumes the recorded jobs', async () => {
   const r = await repos('abandon');
   const run = setup(r, { mode: 'abandon' });
@@ -653,6 +724,39 @@ test('the new sf serve does not answer within its time: serve_not_started, no sm
   assert.deepEqual(marker.paused, [A]);
 });
 
+test('the smoke waits for the whole start: an sf serve that answers while the marker is in restart_pending has not started yet, and one that stays so is serve_not_started', async () => {
+  const r = await repos('whole-start');
+  await push(r, 'second', { 'factory/code.txt': 'v2\n' });
+  const run = setup(r);
+  await run.server.jobs.write(job('app', 'A-1', 'working'));
+  const phases: Array<string | undefined> = [];
+  const smoke = run.options.runSmoke;
+  run.options.runSmoke = async () => {
+    phases.push((await readMarker(r.state))?.phase);
+    return smoke();
+  };
+  let started: Promise<void> = Promise.resolve();
+  run.service.restart = async () => {
+    // The socket answers at once; the rest of the start takes a while.
+    started = new Promise((resolve) => setTimeout(resolve, 400)).then(async () => {
+      phases.push(`smokes before: ${run.smokes}`);
+      await newServe(run.server);
+    });
+  };
+  assert.equal(await runUpdate(run.options), 0, run.lines.join('\n'));
+  await started;
+  assert.equal(phases[0], 'smokes before: 0');
+  assert.equal(phases.length, 2);
+  assert.notEqual(phases[1], 'restart_pending');
+  assert.equal(run.smokes, 1);
+
+  await push(r, 'third', { 'factory/code.txt': 'v3\n' });
+  const stuck = setup(r, { serveStartMs: 300 });
+  stuck.service.restart = async () => undefined;
+  await rejectsWith(runUpdate(stuck.options), 'serve_not_started');
+  assert.deepEqual([stuck.smokes, (await readMarker(r.state))!.phase], [0, 'restart_pending']);
+});
+
 test('without the service, sf update leaves the marker for a restart by hand; an inactive service with a hand-started sf serve is not touched; an inactive one alone is started', async () => {
   const r = await repos('no-service');
   await push(r, 'second', { 'factory/code.txt': 'v2\n' });
@@ -665,8 +769,8 @@ test('without the service, sf update leaves the marker for a restart by hand; an
   assert.deepEqual(run.service.calls, []);
   assert.equal(run.smokes, 0);
   // The hand restart: the new sf serve takes the marker and resumes.
-  const { resume } = await markerAtServeStart(r.state, () => undefined);
-  assert.deepEqual(resume, [A]);
+  await newServe(run.server);
+  assert.deepEqual(run.server.sent(), ['pause app A-1', 'resume app A-1']);
   assert.equal(await readMarker(r.state), undefined);
 
   await push(r, 'third', { 'factory/code.txt': 'v3\n' });
@@ -675,7 +779,7 @@ test('without the service, sf update leaves the marker for a restart by hand; an
   assert.equal(await runUpdate(handStarted.options), 0);
   assert.deepEqual(handStarted.service.calls, []);
   assert.equal((await readMarker(r.state))!.phase, 'restart_pending');
-  await markerAtServeStart(r.state, () => undefined);
+  await newServe(handStarted.server);
 
   // No sf serve answers and the service is inactive: updated directly, then started (3h).
   await push(r, 'fourth', { 'factory/code.txt': 'v4\n' });
@@ -917,11 +1021,7 @@ async function realService(r: Repos, run: Run, opts: { installed?: boolean; acti
     }
     if (line === 'systemctl --user restart software-factory' || line === 'systemctl --user start software-factory') {
       server.up = false;
-      const { resume } = await markerAtServeStart(server.state, () => undefined);
-      server.up = true;
-      for (const ref of resume ?? []) {
-        await server.request('resume', [ref.workspace, ref.ticket]);
-      }
+      await newServe(server);
     }
     return { code: 0, stdout: '', stderr: '' };
   };
@@ -986,7 +1086,7 @@ test('sf update with the real service leaves memory.conf alone after a failed bu
   assert.match(handStarted.lines.join('\n'), /Restart sf serve now/);
   assert.deepEqual(second.events, [...BUILD, 'systemctl --user is-active software-factory <- stale']);
   assert.equal(await readFile(second.dropin, 'utf8'), STALE);
-  await markerAtServeStart(r.state, () => undefined);
+  await newServe(handStarted.server);
 
   for (const up of [true, false]) {
     await push(r, `no unit ${up}`, { 'factory/code.txt': `v-${up}\n` });
@@ -997,7 +1097,7 @@ test('sf update with the real service leaves memory.conf alone after a failed bu
     assert.equal(await runUpdate(noUnit.options), 0, noUnit.lines.join('\n'));
     assert.deepEqual(third.events, BUILD);
     assert.equal(await readFile(third.dropin, 'utf8'), STALE);
-    await markerAtServeStart(r.state, () => undefined);
+    await newServe(noUnit.server);
   }
 });
 
@@ -1573,7 +1673,8 @@ test('--auto whose sf serve no longer answers once the install is built, the ser
       const marker = (await readMarker(r.state))!;
       assert.deepEqual([asked(), run.smokes, marker.phase, marker.paused, head(r), await readFile(dropin, 'utf8')], [[], 0, 'restart_pending', [A], target, STALE], name);
       // The user starts it again: the paused job goes on.
-      assert.deepEqual((await markerAtServeStart(r.state, () => undefined)).resume, [A], name);
+      await newServe(run.server);
+      assert.deepEqual([await readMarker(r.state), (await run.server.jobs.read('app', 'A-1'))!.state], [undefined, 'working'], name);
     }
   }
 });

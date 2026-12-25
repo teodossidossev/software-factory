@@ -22,7 +22,6 @@ import { MAX_RUNNING, MIN_RUNNING, ON_LIMIT_RULES, type QueueView, type RunQueue
 import { landingUpdates, loadRegistry, WORKSPACE_NAME_DESCRIPTION, WORKSPACE_NAME_PATTERN } from './registry.js';
 import { CHECKS_ANSWERS, CHECKS_COMMANDS } from './rule-checks.js';
 import type { Setup } from './setup.js';
-import { ROLES } from './skill-roles.js';
 import { type SkillsView, skillsLines, skillsView, switchSkill } from './skills.js';
 import { stateDir } from './config.js';
 import type { TaskChecks } from './task-check.js';
@@ -302,15 +301,16 @@ export const COMMANDS = {
     description: 'Confirm the differences of the job\'s current paired screenshots, named by the SHA-256 of their result (the refusal names the current one); automatic landing waits for it',
     run: (s, [w = '', t = '', sha256 = '']) => s.execution.confirmScreenshots(w, t, sha256, 'cli'),
   },
-  // sf skills: the installed skills and each agent role's choice (src/skills.ts, src/skill-roles.ts).
+  // sf skills: the installed skills and the coordinator's switch of each (src/skills.ts). The agents'
+  // skills are chosen in the workflow files; another role than coordinator gets that answer.
   skills: {
     name: 'skills', args: [], openWhileUpdating: true,
-    description: `The installed skills (~/.agents/skills): source, updated, description and, per agent role (${ROLES.join(', ')}), on or -; then the chosen ones that are not installed`,
+    description: 'The installed skills (~/.agents/skills): source, updated, on or - for the coordinator, and description',
     run: async () => skillsView(stateDir()),
   },
   skillsSet: {
     name: 'skills set', args: ['<role>', '<skill>', 'on|off'],
-    description: 'Switch an installed skill on or off for an agent role, one choice shared by all workspaces; jobs started afterwards use it, a running job keeps its own',
+    description: 'Switch an installed skill on or off for coordinator, your own Claude Code session in its checkout, the only role there is; an agent\'s skills are chosen in the workflow files',
     run: (_s, [role = '', skill = '', on = '']) => switchSkill(stateDir(), role, skill, on === 'on'),
   },
   // sf coordinator: the dashboard's Coordinator card (src/coordinator.ts); each write tells the pages.

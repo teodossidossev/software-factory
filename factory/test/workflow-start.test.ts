@@ -62,7 +62,7 @@ import type { TurnError } from '../src/turn-failure.js';
 import { CHECKPOINT_FILE } from '../src/workflow-checkpoint-schema.js';
 import { designClaim, DesignFreeze, queuePlanApproval } from '../src/workflow-principles.js';
 import { DEFAULT_ROLES } from '../src/skill-roles.js';
-import { jobSkills, turnSkills } from '../src/skills.js';
+import { jobSkills, stepLists, turnSkills } from '../src/skills.js';
 import { taskWorkflow } from '../src/task-workflow.js';
 import { WorkflowError } from '../src/workflow.js';
 
@@ -685,6 +685,9 @@ async function workflowWorkspace(world: World, mode: 'workflow' | 'classic' = 'w
 
 const OVERLAY = 'schema_version: 1\nextends: classic\nsteps:\n  implement: {skills: [tdd, implement]}\n  claude_review: {skills: [grilling]}\n';
 
+// The template's lists by step.
+const TEMPLATE_LISTS = { implement: [...DEFAULT_ROLES.implementer], fix: [...DEFAULT_ROLES.implementer], mr_text: [...DEFAULT_ROLES.implementer], claude_review: ['code-review'], codex_gate: ['code-review'] };
+
 // A workspace whose own file gives two steps a list of installed skills (harness.ts's FAKE_SKILLS).
 // runnerEnv, settings: as world's.
 async function listedWorld(name: string, runnerEnv: NodeJS.ProcessEnv = {}, settings: Partial<Config> = {}): Promise<World> {
@@ -704,9 +707,19 @@ async function skillWorld(name: string, runnerEnv: NodeJS.ProcessEnv = {}, setti
   return { w, pstack, ux };
 }
 
-// The snapshot as an earlier factory's claim wrote it: with the pins of the skills its lists name.
+// The snapshot as an earlier factory's claim wrote it: with the lists of OVERLAY alone, as its template
+// had none, and the pins of the skills they name.
 async function withPins(w: World, payload: WorkflowSnapshotV1): Promise<WorkflowSnapshotV1> {
-  return { ...payload, skill_pins: await resolveWorkflowSkillPins(payload.workflow, skillRegistryView(w.env.config), w.env.state) };
+  const workflow = structuredClone(payload.workflow);
+  const visit = (node: Node): void => {
+    if (isGroup(node)) {
+      node.children.forEach(visit);
+    } else if (node.skills !== undefined && !['implement', 'claude_review'].includes(node.id)) {
+      delete node.skills;
+    }
+  };
+  visit(workflow.flow);
+  return { ...payload, workflow, skill_pins: await resolveWorkflowSkillPins(workflow, skillRegistryView(w.env.config), w.env.state) };
 }
 const snapshotBytes = (payload: WorkflowSnapshotV1): Buffer => Buffer.from(JSON.stringify({ digest: workflowSnapshotDigest(payload), payload }));
 // The ticket's job made one an earlier factory claimed with pins: its snapshot, and its checkpoint bound to it.
@@ -723,20 +736,21 @@ type EventLine = { type?: unknown; steps?: unknown; versions?: Record<string, st
 const eventLines = async (world: World, ticket: string): Promise<EventLine[]> => (await readFile(world.jobs.eventsPath('app', ticket), 'utf8')).trim().split('\n').map((line) => JSON.parse(line) as EventLine);
 const eventTypes = async (world: World, ticket: string): Promise<string[]> => (await eventLines(world, ticket)).map(({ type }) => String(type));
 
-// What the job's skills event, written once at its start, recorded: the steps' own lists, and the skills its snapshot holds.
+// What the job's skills event, written once at its start and without a role's list, recorded: the steps' lists, and the skills its snapshot holds.
 async function recordedSkills(world: World, ticket: string): Promise<{ steps: unknown; versions: string[] }> {
   const events = (await eventLines(world, ticket)).filter((line) => line.type === 'skills');
   assert.equal(events.length, 1, `${ticket} records its skills once`);
+  assert.equal(Object.hasOwn(events[0]!, 'roles'), false, ticket);
   return { steps: events[0]!.steps, versions: Object.keys(events[0]!.versions ?? {}).sort() };
 }
 const notInstalled = (place: string, skill: number): { code: string; message: string } => ({ code: 'invalid_content', message: `${place}: Skill ${skill} is not installed (sf skills lists the installed ones).` });
 
-test('skills: a claim by hand, a queued one and a classic one record the steps\' own lists, an empty one included; the snapshot has them and no pins, and no registry is read', TIMEOUT, async () => {
+test('skills: a claim by hand, a queued one and a classic one record the steps\' lists, an empty one included, and the template\'s where no file sets one; the snapshot has them and no pins, and no registry is read', TIMEOUT, async () => {
   const w = await listedWorld('wf-skill-claims');
   try {
     await writeFile(join(w.env.config, 'skill-sources.json'), 'not json', { mode: 0o600 });
     const workspace = await resolveWorkspace('app', w.env.config);
-    const steps = { implement: ['tdd', 'implement'], claude_review: ['grilling'] };
+    const steps = { ...TEMPLATE_LISTS, implement: ['tdd', 'implement'], claude_review: ['grilling'] };
     for (const [ticket, mode, queued, line, expected] of [
       ['K-1', 'workflow', false, 'overrides: fix:skills=implement, codex_gate:skills=[]', { ...steps, fix: ['implement'], codex_gate: [] }],
       ['K-2', 'workflow', true, undefined, steps],
@@ -757,7 +771,7 @@ test('skills: a claim by hand, a queued one and a classic one record the steps\'
   }
 });
 
-test('skills: a claim refuses a skill that is not installed, and one at the Design review (invalid_content), before anything is created, by its place; no list at any step records none', TIMEOUT, async () => {
+test('skills: a claim refuses a skill that is not installed, and one at the Design review (invalid_content), before anything is created, by its place; the template\'s list at a step whose launch takes no skills is in neither the snapshot nor the event', TIMEOUT, async () => {
   const w = await listedWorld('wf-skill-refused');
   try {
     for (const mode of ['workflow', 'classic'] as const) {
@@ -770,11 +784,14 @@ test('skills: a claim refuses a skill that is not installed, and one at the Desi
       await assert.rejects(w.execution.start('app', 'K-5'), { code: 'invalid_content', message: '.software-factory/K-5.md: overrides entry 1: This step\'s launch takes no skills.' });
       await nothingOf(w, 'K-5');
     }
-    await workflowWorkspace(w);
-    await writeFile(join(w.env.config, 'workflows', 'app.yaml'), 'schema_version: 1\nextends: classic\n');
+    // The gate given to an agent that takes no skills: its list from the template goes, the others stay.
+    const bound = 'schema_version: 1\nextends: classic\nbindings:\n  executors:\n    gemini: {kind: agent, handler: gemini}\n  actions:\n    codex_gate: {executor: gemini, handler: codex_gate}\nsteps:\n  codex_gate: {executor: gemini}\n';
+    await writeFile(join(w.env.config, 'workflows', 'app.yaml'), bound);
     await putTask(w, 'K-11');
     await w.execution.start('app', 'K-11');
-    assert.equal((await recordedSkills(w, 'K-11')).steps, undefined);
+    const { codex_gate: _dropped, ...others } = TEMPLATE_LISTS;
+    assert.deepEqual((await recordedSkills(w, 'K-11')).steps, others);
+    assert.deepEqual(stepLists((await readSnapshot(w, 'K-11')).payload.workflow), others);
   } finally {
     await shutdown(w);
   }
@@ -809,7 +826,7 @@ test('skills: Restart validates early before the runner stops (an invalid one ke
     // Fresh: the lists of the workspace's file as it is now.
     await writeFile(file, OVERLAY.replace('[tdd, implement]', '[implement]'));
     await w.execution.restart('app', 'K-7');
-    assert.deepEqual((await recordedSkills(w, 'K-7')).steps, { implement: ['implement'], claude_review: ['grilling'] });
+    assert.deepEqual((await recordedSkills(w, 'K-7')).steps, { ...TEMPLATE_LISTS, implement: ['implement'], claude_review: ['grilling'] });
     await w.execution.abort('app', 'K-7', false);
     // Final: the selection broken while the runner stops refuses the claim; the old record stays.
     ControlPart.prototype.endSession = async function (this: ControlPart, ...args: Parameters<ControlPart['endSession']>) {
@@ -892,11 +909,11 @@ test('skills: a job an earlier factory claimed with pins goes on with them, acro
     assert.deepEqual((await agentLaunchFor(ports, job, 'implementer')).agentLaunch?.pinned?.pins, { pstack: pinOf(pstack), ux: pinOf(ux) });
     // The selection a review round's launch takes, from the job folder's frozen snapshot.
     assert.deepEqual(pinnedLaunch({ snapshot: (await readVerifiedSnapshot(dir))! }, 'review', { stepId: 'claude_review' })?.skills, ['grilling']);
-    // Its Restart claims without pins, with the lists of the file as it is now: none.
+    // Its Restart claims without pins, with the lists of its time: the file sets none now, so the template's.
     await w.execution.abort('app', 'K-12', false);
     await w.execution.restart('app', 'K-12');
     assert.equal(Object.hasOwn((await readSnapshot(w, 'K-12')).payload, 'skill_pins'), false);
-    assert.equal((await recordedSkills(w, 'K-12')).steps, undefined);
+    assert.deepEqual((await recordedSkills(w, 'K-12')).steps, TEMPLATE_LISTS);
   } finally {
     await shutdown(w);
   }

@@ -477,13 +477,13 @@ test('dashboard (SF-103): the digest list and one digest, a manual run and diges
   });
 });
 
-test('dashboard: GET api/skills, the installed skills and the roles\' lists; GET api/skills/<name>, a skill\'s SKILL.md, refused for a path or a name not installed; PUT api/skills/roles/<role> as sf skills set', async () => {
+test('dashboard: GET api/skills, the installed skills and the coordinator\'s column alone; GET api/skills/<name>, a skill\'s SKILL.md, refused for a path or a name not installed; PUT api/skills/roles/<role> for coordinator alone, as sf skills set', async () => {
   // A temp registry without the coordinator workspace: never the machine's.
   await withCoordinatorEnv('dash-skills-config', () => withDashboard('dash-skills', fakeActions(), async (dashboard, store) => {
     const base = dashboard.url;
-    const view = JSON.parse((await fetchRaw(new URL('api/skills', base))).body) as { skills: Array<{ name: string; description: string | null }>; roles: Record<string, string[]>; missing: string[] };
+    const view = JSON.parse((await fetchRaw(new URL('api/skills', base))).body) as { skills: Array<{ name: string; description: string | null }> };
+    assert.deepEqual([Object.keys(view).sort(), Object.keys(view.skills[0]!).sort()], [['coordinator', 'skills'], ['description', 'name', 'source', 'updated']]);
     assert.deepEqual(view.skills.map((skill) => [skill.name, skill.description]), [['code-review', 'The fake code-review skill'], ['grilling', 'The fake grilling skill'], ['implement', 'The fake implement skill'], ['prototype', 'The fake prototype skill'], ['tdd', 'The fake tdd skill']]);
-    assert.deepEqual([view.roles.codex_gate, view.roles.task_check, view.missing], [['code-review'], [], []]);
     const text = JSON.parse((await fetchRaw(new URL('api/skills/tdd', base))).body) as { text: string; truncated: boolean };
     assert.deepEqual(text, { name: 'tdd', text: '---\nname: tdd\ndescription: The fake tdd skill\n---\n\nTest-driven development: red, then green.\n', truncated: false });
     // A path (an encoded slash, ..), a name of another form or one not installed: refused, nothing read.
@@ -495,20 +495,21 @@ test('dashboard: GET api/skills, the installed skills and the roles\' lists; GET
     for (const path of ['api/skills/tdd/SKILL.md', 'api/skills/tdd?x=1']) {
       assert.equal((await fetchRaw(new URL(path, base))).status, 404, path);
     }
-    // PUT a role's list: written, checked as sf skills set; GET or POST there is 405.
-    const put = await act(base, 'api/skills/roles/task_check', { skills: ['tdd', 'grilling'] }, { method: 'PUT' });
-    assert.equal(put.status, 200, put.body);
-    assert.deepEqual(JSON.parse(put.body).result.roles.task_check, ['tdd', 'grilling']);
-    assert.deepEqual(JSON.parse(await readFile(join(store.state, 'skill-roles.json'), 'utf8')).roles.task_check, ['tdd', 'grilling']);
-    for (const [path, body, code] of [
-      ['api/skills/roles/reviewer', { skills: [] }, 'unknown_role'], ['api/skills/roles/planner', { skills: ['../tdd'] }, 'skill_not_installed'],
-      ['api/skills/roles/planner', { skills: 'tdd' }, 'invalid_body'], ['api/skills/roles/planner', { skills: [], more: 1 }, 'invalid_body'],
-    ] as const) {
-      const refused = await act(base, path, body, { method: 'PUT' });
-      assert.deepEqual([refused.status, JSON.parse(refused.body).error.code], [400, code], path);
+    // PUT for an agent's role: refused with where its skills are chosen, nothing written; GET or POST there is 405.
+    for (const role of ['implementer', 'claude_review', 'codex_gate', 'task_check', 'planner', 'reviewer']) {
+      const refused = await act(base, `api/skills/roles/${role}`, { skills: ['tdd'] }, { method: 'PUT' });
+      assert.deepEqual([refused.status, JSON.parse(refused.body).error], [400, {
+        code: 'unknown_role',
+        message: 'Only coordinator is switched here: an agent\'s skills are chosen in the workflow files (workflows/<workspace>.yaml, or workflows/_shared.yaml for all workspaces).',
+      }], role);
     }
-    assert.equal((await act(base, 'api/skills/roles/planner', { skills: [] })).status, 405);
-    assert.equal((await act(base, 'api/skills/roles/planner', { skills: [] }, { headers: { origin: 'http://evil.example' }, method: 'PUT' })).status, 403);
+    await assert.rejects(stat(join(store.state, 'skill-roles.json')), { code: 'ENOENT' });
+    for (const [body, code] of [[{ skills: ['../tdd'] }, 'skill_not_installed'], [{ skills: 'tdd' }, 'invalid_body'], [{ skills: [], more: 1 }, 'invalid_body']] as const) {
+      const refused = await act(base, 'api/skills/roles/coordinator', body, { method: 'PUT' });
+      assert.deepEqual([refused.status, JSON.parse(refused.body).error.code], [400, code], JSON.stringify(body));
+    }
+    assert.equal((await act(base, 'api/skills/roles/coordinator', { skills: [] })).status, 405);
+    assert.equal((await act(base, 'api/skills/roles/coordinator', { skills: [] }, { headers: { origin: 'http://evil.example' }, method: 'PUT' })).status, 403);
   }));
 });
 
@@ -555,7 +556,7 @@ test('dashboard: GET api/skills has the coordinator\'s column (or why not), neve
       assert.deepEqual(JSON.parse(put.body).result.coordinator, { workspace: 'sf', skills: { 'code-review': 'on', grilling: 'name-only', implement: 'off', prototype: 'on', tdd: 'on' } });
       assert.ok(!put.body.includes(repo));
       assert.deepEqual(JSON.parse(await readFile(settings, 'utf8')), { permissions: { allow: [] }, skillOverrides: { grilling: 'name-only', 'plugin:x': 'off', implement: 'off' } });
-      // The job roles' storage is not touched.
+      // An earlier factory's file of the roles is not written.
       await assert.rejects(stat(join(store.state, 'skill-roles.json')), { code: 'ENOENT' });
       // An unreadable file: refused with its code, the file unchanged.
       await writeFile(settings, '{ nope');

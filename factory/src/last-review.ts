@@ -304,14 +304,19 @@ export interface LastReviewInput {
   userMessages?: UserMessage[];
 }
 
-// How a pin-bearing last review reviews: by its pinned skills, or without any by the Task and the rules.
+// How a pin-bearing last review reviews: by its pinned skills, or without any, as every review without a
+// skill (givenMethod), by the Task and the rules.
 export const PINNED_REVIEW_LINE = 'Review the change the way the skills listed above say. Your comments are advice for the user, who chooses which go to the change\'s author; none of them blocks the change.';
 export const NO_SKILL_REVIEW_LINE = 'Review the Patch and changed files against the Task and repository rules. Give concrete advice anchored to lines on the Patch\'s added side.';
 
+// The input's method; one that holds nothing (no skill of the step's list was installed: src/skills.ts's
+// jobSkills) is as a launch without any skill.
+const givenMethod = ({ method }: LastReviewInput): LastReviewInput['method'] => ('text' in method && method.text === '' && method.omitted.length === 0 ? { pinned: 0 } : method);
+
 // The prompt of the last review: what it reads and answers, then the review method (none for a
-// pin-bearing launch), the Task file, the user's messages when there are any and the Patch.
+// pin-bearing launch and without a skill), the Task file, the user's messages when there are any and the Patch.
 export function lastReviewPrompt(input: LastReviewInput): string {
-  const { method } = input;
+  const method = givenMethod(input);
   return readingPrompt(input, {
     opening: `Last review of ticket ${input.ticket}, iteration ${input.iteration}: its reviewers found the change clean. You read; you change nothing.`,
     moving: 'The factory may commit and rebase it while you read: take',
@@ -331,7 +336,7 @@ export function ownStepPrompt(input: OwnStepInput): string {
     opening: `Step ${input.step} of ticket ${input.ticket}, iteration ${input.iteration}: the Implementer has just ended this version and no reviewer has read it yet. You read; you change nothing.`,
     moving: 'Take',
     advice: [
-      'Review the change the way the review method below says: each <skill> block is one skill of this step.',
+      'pinned' in givenMethod(input) ? NO_SKILL_REVIEW_LINE : 'Review the change the way the review method below says: each <skill> block is one skill of this step.',
       input.fix
         ? "Every comment of the kind change goes to the change's author, who fixes it before the reviewers read the change: write each so that it can be done without asking you. A question or a follow_up stays on the job's page for the user."
         : "Every comment, of each kind, stays on the job's page for the user; none goes to the change's author and none holds the change back.",
@@ -352,7 +357,8 @@ function readingPrompt(input: LastReviewInput, { opening, moving, advice }: { op
   if (input.patchTruncated) {
     notes.push('The published Patch was cut at its size limit. Read the changed files in the worktree for the rest.');
   }
-  const { method, userMessages = [] } = input;
+  const { userMessages = [] } = input;
+  const method = givenMethod(input);
   const omitted = 'omitted' in method ? method.omitted : [];
   return [
     opening,

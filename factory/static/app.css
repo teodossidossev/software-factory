@@ -1402,13 +1402,8 @@ a.st-tkey:hover, .st-tkey-task:hover { color: var(--accent); text-decoration: un
 #settings .set-follow-box input, #settings .set-follow-row input[type="checkbox"] { width: 18px; height: 18px; accent-color: var(--accent); }
 #settings .set-follow-switch { display: inline-flex; align-items: center; gap: 6px; }
 #settings .set-follow-word { display: none; }
-/* The skills' toolbar: the filter and All / In use / Not in use. */
-#settings .sk-tools { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center; }
+/* The skills' filter, and the count in the head of the coordinator's column. */
 #settings .sk-filter { max-width: 340px; }
-#settings .sk-usage { display: inline-flex; border: 1px solid var(--border-strong); border-radius: var(--radius-sm); overflow: hidden; }
-#settings .sk-usage button { all: unset; cursor: pointer; padding: 0 12px; line-height: 30px; font-size: 13px; color: var(--muted); white-space: nowrap; }
-#settings .sk-usage button.on { background: var(--selected); color: var(--fg); font-weight: 600; }
-#settings .sk-usage button:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 #settings .sk-count { font-weight: 400; color: var(--muted); }
 @media (max-width: 759px) {
   #settings .set-wrap { grid-template-columns: minmax(0, 1fr); }
@@ -1441,7 +1436,7 @@ a.st-tkey:hover, .st-tkey-task:hover { color: var(--accent); text-decoration: un
 .sk-table th, .sk-table td { text-align: left; vertical-align: top; padding: 6px 10px; border-bottom: 1px solid var(--border); }
 .sk-table tbody tr:last-child td { border-bottom: 0; }
 .sk-table th { font-size: 12px; color: var(--muted); font-weight: 600; white-space: nowrap; font-variant-numeric: tabular-nums; }
-.sk-table .sk-role { text-align: center; }
+.sk-table .sk-role { width: 170px; text-align: center; }
 .sk-skill { min-width: 220px; max-width: 420px; }
 .sk-name { font-size: 13px; font-weight: 600; }
 .sk-desc { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -1449,10 +1444,6 @@ a.st-tkey:hover, .st-tkey-task:hover { color: var(--accent); text-decoration: un
 .sk-note { display: block; font-weight: 400; white-space: normal; max-width: 150px; margin: 2px auto 0; }
 .sk-box { width: 18px; height: 18px; margin: 0; accent-color: var(--accent); cursor: pointer; }
 .sk-box:disabled { cursor: progress; }
-.sk-missing { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; font-size: 13px; }
-.sk-missing li { display: flex; flex-wrap: wrap; gap: 4px 12px; align-items: center; background: var(--warn-bg); border-left: 3px solid var(--warn); border-radius: var(--radius-sm); padding: 6px 10px; }
-.sk-missing-text { overflow-wrap: anywhere; min-width: 0; }
-.sk-off { display: inline-flex; gap: 4px; align-items: center; }
 .sk-panel { position: fixed; top: 0; right: 0; bottom: 0; width: min(720px, 100vw); box-sizing: border-box; z-index: 7; display: flex; flex-direction: column; gap: 10px; padding: calc(12px + env(safe-area-inset-top, 0px)) 16px 16px; background: var(--bg); border-left: 1px solid var(--border); box-shadow: -4px 0 24px rgba(16, 24, 40, 0.15); }
 .sk-panel-head { display: flex; gap: 10px; align-items: center; justify-content: space-between; }
 .sk-panel-head .title { font-weight: 600; overflow-wrap: anywhere; min-width: 0; }

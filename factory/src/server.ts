@@ -25,7 +25,7 @@ import { replaceSecret } from './redact.js';
 import type { Execution } from './execution.js';
 import type { RunQueue } from './queue.js';
 import { DEPENDENCY_STATES } from './setup.js';
-import { stateDir, worktreeRoot } from './config.js';
+import { worktreeRoot } from './config.js';
 import { JOB_STATES } from './jobs.js';
 import { MAX_REPORT_BYTES, readJob } from './planner.js';
 import { SEVERITIES } from './review.js';
@@ -376,14 +376,14 @@ export async function packageVersion(): Promise<string> {
   return data.version;
 }
 
-// The Handbook and the planning method (planSkills: skillPath's files, none with [], else SF_PLAN_SKILL, else the planner role's skills).
+// The Handbook and the planning method (planSkills: skillPath's files, none with [], else SF_PLAN_SKILL's; none without it).
 export async function loadHandbook(path = process.env.SF_HANDBOOK || fileURLToPath(new URL('HANDBOOK.md', PACKAGE_ROOT)), skillPath?: string | readonly string[]): Promise<Handbook> {
   const text = await readFile(path, 'utf8');
-  return { text, quickStart: handbookSection(text, '## Quick start'), ...(await planSkills(stateDir(), skillPath)) };
+  return { text, quickStart: handbookSection(text, '## Quick start'), ...(await planSkills(skillPath)) };
 }
 
 const PLANNING_LINES = [
-  'Plan every ticket by the method below (the skills the user chose for the planner). You have no sub-agents: look facts up yourself with read_file, search and read_attachment, and ask only the questions only the user can decide.',
+  'Plan every ticket by the method below (the skills listed for the planner). You have no sub-agents: look facts up yourself with read_file, search and read_attachment, and ask only the questions only the user can decide.',
   'The plan is done when the user confirms you agree; then write the Task file.',
 ];
 
@@ -815,13 +815,12 @@ function unauthorized(res: ServerResponse): void {
 
 // stateDir: where the MCP token is read, on every request (no cache: a rotated token counts at once); a file that cannot be
 // used refuses every request (fail closed). The planning method (servedMethod): with configRoot, the settings folder, read at the
-// start and again before a request when skill-roles.json or the shared settings file changed; without it the handbook's, read again
-// when skill-roles.json did.
+// start and again before a request when the shared settings file changed; without it the handbook's.
 export async function startServer(
   port: number, stateDir: string, handbook: Handbook, version: string, execution: ServerExecution, checks?: ServerChecks, history?: TicketHistory, queue?: ServerQueue, auto?: ServerAutoChecks, configRoot?: string,
 ): Promise<RunningServer> {
   const [{ localhostHostValidation, localhostOriginValidation, toNodeHandler }, { createMcpHandler, McpServer }] = await Promise.all([import('@modelcontextprotocol/node'), import('@modelcontextprotocol/server')]);
-  const method = await servedMethod(stateDir, handbook, configRoot);
+  const method = await servedMethod(handbook, configRoot);
   let served = handbook; // before each request: with the method now
   const mcpHandler = createMcpHandler(() => createMcpServer(McpServer, served, version, execution, checks, history, queue, auto));
   const nodeHandler = toNodeHandler(mcpHandler);

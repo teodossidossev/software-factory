@@ -141,43 +141,52 @@ links each bump's private plan package from its planned Task, and applies the us
 The approved pstack pin is `https://github.com/cursor/plugins` at commit
 `c6a1d764ee9eb0308ee099e17c04e566c76128b9`, skills under `harness/pstack/claude-code/skills`.
 
-**Part 4B: skill selection** (amended 2026-12-14, SF-393; 2026-12-24, SF-523, SF-547, SF-546).
+**Part 4B: skill selection** (amended 2026-12-14, SF-393; 2026-12-24, SF-523, SF-547, SF-546; 2026-12-25, SF-566).
 
 - **One source** (user decision, 2026-12-24). Skills are chosen in the workflow's YAML, by step, by the
   names of the installed skills. The pinned registry of Part 4A, which no workspace used, goes. The
-  default lists move into the template, and Settings then only shows them. Each is a Task of its own;
-  until the defaults have moved, a step without a list uses the skills chosen for its role in Settings.
+  factory's own lists stand in the template, and there is no choice by role (amended 2026-12-25, SF-566): in
+  every template a place without a list has no skill, and no code fills one in. An earlier factory's choice
+  by role (`skill-roles.json`) is not carried over; `sf serve` warns where it differs from the factory's own.
+- **Who wrote a list decides** (amended 2026-12-25, SF-566). Not every installation has every skill of the
+  template, so a skill of the template's list that is not installed is passed over and stays in the list, and
+  the template's list at a step whose launch takes no skills is passed over whole: the claim leaves it out of
+  the frozen workflow. The same faults in a list of a settings file or a Task are refused, also when the list
+  repeats the template's. The file a value comes from tells who wrote it; no field of its own does.
 - **Selection.** The steps whose launch uses skills (`implement`, `fix`, `mr_text`, `claude_review`,
   `codex_gate`, `simplify`, `last_review`, and a workspace's own step, whose action has the handler `skill`) name an ordered list
   of installed skills, each once. The template's list, the shared
   settings file's, a workspace overlay's (`steps.<id>.skills`) and a Task's override
   (`<step>:skills=<name>+<name>`) each replace it whole, and `[]` gives the step none. A list decides for
-  its own step alone, on both engines: a step without one uses its role's (amended 2026-12-24, SF-523;
-  before it, one list anywhere left every step without a list with no skill). `simplify` and `last_review`
-  have no role (amended 2026-12-24, SF-547): without a list the simplification pass follows no skill, and
+  its own step alone, on both engines: a step without one has no skill (amended 2026-12-25, SF-566). The
+  template has no list at `simplify` and `last_review`: the simplification pass then follows no skill, and
   the workspace's `last_review_skill` decides whether there is a last review and what it follows, until that
   key goes. A list at `last_review` decides both, whatever the key: an empty one, and one whose step has
   `enabled: false`, is no last review. A message's and a merge
   conflict's turn go on with the step that wrote last, as the routes for a message do: `implement` until
   the first Fix is applied, then `fix`. A claim, `sf workflow validate` and the Workflow page (its read,
-  Preview and Save) check every layer's names against the installed skills, at each layer before the next
+  Preview and Save) check the names of the settings files and the Task against the installed skills, at each layer before the next
   replaces it; a diagnostic names the file and field, or the Task's one-based entry, and the reason, never
   a name. A skill at an agent step whose launch uses none (the Design review)
   is refused at the same places. Skills overrides are allowed on workflow claims and never change the routing,
   with one exception, `last_review`: only the workflow files decide whether the last review runs. A Task
   that overrides its skills is refused on both engines, and on a classic claim so is one whose `enabled`
   for it differs from the files' beside a list (coordinator default). Children of a parallel group bound to one action handler
-  carry one list. The job's `skills` event records the lists beside its roles', and the job keeps them
+  carry one list. The job's `skills` event records the lists of its steps and no role's (amended 2026-12-25,
+  SF-566; an event of an earlier factory that has the roles' is read as before), and the job keeps them
   across settings edits, Retry, Resume and takeover; Restart claims with the ones of then.
   The work before a job takes lists too, at four places of `planning` in a settings file: each checker of the
   plan check (`task_check.claude`, `task_check.codex`), `plan_revision` and `planner_session` (amended 2026-12-24,
-  SF-546). They merge and are checked as a step's; the template's stages take none. Without a list the
-  checkers and the planner use their roles' skills and the revision has none. A list's skills are read from
-  the installed ones at each run, not from the snapshot, which holds only the skills of the roles and of
+  SF-546). They merge and are checked as a step's. A template's planning stages take a list at the same places
+  and at no other (amended 2026-12-25, SF-566); `classic` has one for the planner, and without a list an
+  agent has no skill. A list's skills are read from
+  the installed ones at each run, not from the snapshot, which holds only the skills of
   the jobs. ChatGPT's endpoint knows no workspace, so ChatGPT takes the planner's list of the shared settings
-  file alone, before `SF_PLAN_SKILL` and the role; a fault there is a warning and never stops it. A listed
-  skill that is no longer installed when a check or a revision starts is a failed check or revision, before
-  any session; its message names the skill, because the user has to install it or take it out.
+  file, then `SF_PLAN_SKILL`, then the template's list; a fault in the file is a warning and never stops it. A
+  skill of a settings file's list that is no longer installed when a check or a revision starts is a failed
+  check or revision, before
+  any session; its message names the skill, because the user has to install it or take it out. One of the
+  template's list is passed over, and the run's record names it.
 - **Pins.** No claim writes `skill_pins` any more (amended 2026-12-24, SF-523). A workflow job an earlier
   factory claimed with them keeps them until it ends; its Restart claims without them. The pins hold each
   source that serves a selected skill, by source ID, with its commit, content digest and registered skills
@@ -262,7 +271,7 @@ On 2026-12-12, the user approved the Part 3 and Parts 4–5 splits and their rec
 - The schema-checked registry starts with installed skills and pstack from `https://github.com/cursor/plugins`, commit `c6a1d764ee9eb0308ee099e17c04e566c76128b9`, directory `harness/pstack/claude-code/skills`, with no global install.
 - Sources pin full commits and content digests, and bumps require a planned ticket and user approval of the exact old and new commits and their diff.
 - Tasks replace or clear ordered per-step lists of installed skills; no claim pins a bundle (amended 2026-12-24, SF-523).
-- A step without a list uses the skills chosen for its role in Settings, whatever the other steps have (amended 2026-12-24, SF-523). The workflow's YAML becomes the one source for skills (Part 4B, One source), and the registry above goes with it.
+- A step without a list has no skill; the factory's own lists stand in the template (amended 2026-12-25, SF-566). The workflow's YAML is the one source for skills (Part 4B, One source), and the registry above goes with it.
 
 ### Principles and proof
 

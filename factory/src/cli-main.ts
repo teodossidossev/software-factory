@@ -68,7 +68,7 @@ import { fileSummaryLines } from './patch.js';
 import { prepareTaskChecksDir } from './sandbox-denials.js';
 import { prepareStateDir } from './secrets.js';
 import { plannerMethod } from './planning-skills.js';
-import { serveSkills } from './skills.js';
+import { rolesWarning } from './skill-roles.js';
 import { factoryRoots, OrphanWatch, reapOrphanedSandboxes } from './sandbox-reaper.js';
 import { reapThenScan, upkeep } from './recovery.js';
 import { KEEP_AWAKE_COMMAND, KEEP_AWAKE_EVERY_MS, KeepAwake } from './keep-awake.js';
@@ -132,8 +132,8 @@ async function serve(options: { tunnel?: 'off'; fromEnvFile?: readonly string[] 
   const keepAwakeOn = keepAwakeSetting();
   const tunnelOn = tunnelSetting() === 'auto' && options.tunnel !== 'off';
   await limitProcesses(); // before any other program starts: each one inherits the limit
-  const handbook = await prepareStateDir(config.stateDir).then(() => serveSkills(config.stateDir)).then(() => loadHandbook(undefined, []));
-  await plannerMethod(config.stateDir, configDir()); // startServer's own reading serves and logs it; one that cannot be read stops the start here, before any job runs
+  const handbook = await prepareStateDir(config.stateDir).then(() => rolesWarning(config.stateDir)).then((line) => void (line === undefined || console.error(line))).then(() => loadHandbook(undefined, []));
+  await plannerMethod(configDir()); // startServer's own reading serves and logs it; one that cannot be read stops the start here, before any job runs
   // Fail at startup on an invalid registry rather than on the first tool call.
   const registry = await loadRegistry();
   registryWarnings(registry).forEach((line) => console.error(line));

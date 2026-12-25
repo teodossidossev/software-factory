@@ -11,7 +11,7 @@
 //   switch and the author, Claude leading both.
 // - claude and codex: each provider's model and effort; each omitted field inherits its setting on its
 //   own (SF_REVIEW_MODEL, SF_REVIEW_EFFORT, SF_CODEX_MODEL, SF_CODEX_EFFORT); and its skills, the list
-//   with the file that set it (without one: the role task_check's skills). Whether the listed skills are
+//   with the file that set it or the template's (without one: no skill). Whether the listed skills are
 //   installed is asked at each run, not here: a wrong name must not turn the automatic checks off.
 //   Claude's turns too (max_turns, else SF_TASK_CHECK_MAX_TURNS).
 // - rulesMaxBytes: the budget of rule files, planning.rules_max_bytes, else SF_RULES_MAX_BYTES. A Start
@@ -55,7 +55,7 @@ export function codexSettings(config: Pick<Config, 'gate' | 'codexModel' | 'code
 // (enabled: true).
 // revisionPatch: the plan revision's patch the same workflow declares on its plan_revision stage
 // (src/plan-revision-settings.ts reads it); absent when it declares none; revisionSkills: that stage's
-// list of skills. Each list is absent where no file sets one.
+// list of skills. Each list is absent where neither a settings file nor the template sets one.
 export interface TaskCheckPolicy {
   enabled: boolean;
   executor: TaskCheckExecutor | undefined;
@@ -78,8 +78,9 @@ function revisionPatchOf(workflow: EffectiveWorkflow): PlanRevisionPatch | undef
 }
 
 // The policy the task_check planning stage of a loaded workflow carries, with the planning's budget of
-// rule files, its revision's patch and the lists of skills, each with the file that set it.
-export function policyOf(loaded: Pick<BuiltWorkflow, 'workflow' | 'setIn'>): TaskCheckPolicy {
+// rule files, its revision's patch and the lists of skills, each with the settings file that set it
+// (skillListOf, which knows the template's own by the workflow's template).
+export function policyOf(loaded: Pick<BuiltWorkflow, 'workflow' | 'setIn' | 'template'>): TaskCheckPolicy {
   const { workflow } = loaded;
   const stage = workflow.planning?.stages.find((item) => item.id === TASK_CHECK_STAGE);
   const rulesMaxBytes = workflow.planning?.rules_max_bytes;

@@ -19,7 +19,7 @@
 // the plan revision's cap checked against the registered entry (loadWorkflow's caps) and each
 // layer's skills against the installed ones (its members), and answer the declared effective
 // workflow's projection (src/dashboard-workflow.ts projectWorkflowView, with the workspace's registry
-// entry, the service's Config, each role's skills and the shared settings file's list for ChatGPT), the one the Workflow page reads. Preview reads no file of the workspace's; a draft that extends the shared
+// entry, the service's Config and the shared settings file's list for ChatGPT), the one the Workflow page reads. Preview reads no file of the workspace's; a draft that extends the shared
 // settings file (workflows/_shared.yaml) is checked over that file as it is.
 // A refused draft is overlay_invalid with the first diagnostic's message only (Preview adds its
 // one-based line and column when they point into the overlay itself; a problem in the shared file
@@ -53,9 +53,8 @@ import { projectWorkflowView, type WorkflowViewProjection } from './dashboard-wo
 import { reachOf, readsShared, workspaceNames } from './dashboard-workflow-choices.js';
 import { FactoryError } from './errors.js';
 import { withLock } from './pid-lock.js';
-import { shownSharedSkills } from './planning-skills.js';
+import { shownChatGptList } from './planning-skills.js';
 import { loadRegistry, resolveWorkspace, WORKSPACE_NAME_PATTERN, type Workspace, type WorkspaceEntry } from './registry.js';
-import { readRoles } from './skill-roles.js';
 import { skillMembers } from './skills.js';
 import { type BuiltWorkflow, loadWorkflow, WorkflowError } from './workflow.js';
 import { changeWorkflowText, type WorkflowValue } from './workflow-edit.js';
@@ -329,7 +328,7 @@ async function checkDraft(workspace: string, content: string, service: OverlaySe
   if (workspace === SHARED_FILE) {
     const loaded = await loadShared(content, configRoot);
     await checkReaders(content, loaded.workflow.id, service);
-    const projection = projectWorkflowView(workspace, loaded, undefined, config, await readRoles(config.stateDir));
+    const projection = projectWorkflowView(workspace, loaded, undefined, config);
     // Of the draft's own values, which may be of a step that no saved file has.
     return { ...projection, reach: await reachOf(projection, workspaceNames((await loadRegistry(configRoot)).workspaces), configRoot, config.stateDir) };
   }
@@ -339,7 +338,7 @@ async function checkDraft(workspace: string, content: string, service: OverlaySe
     throw refusal('workspace_invalid');
   }
   const entry = workspaces[workspace]!;
-  return projectWorkflowView(workspace, await checkLayers(resolved, entry, { text: content }, service), entry, config, await readRoles(config.stateDir), await shownSharedSkills(configRoot));
+  return projectWorkflowView(workspace, await checkLayers(resolved, entry, { text: content }, service), entry, config, await shownChatGptList(configRoot));
 }
 
 // The draft checked without reading or writing the workspace's overlay: its projection, or the

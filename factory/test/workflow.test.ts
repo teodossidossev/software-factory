@@ -25,8 +25,8 @@ import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
 import { parse as parseYaml } from 'yaml';
 import { type Config, loadEnvFile, settingSources } from '../src/config.js';
-import { rolesOf } from '../src/skill-roles.js';
 import { NOT_SHOWN, projectWorkflowView, workflowCheckSettings, type WorkflowViewConfig } from '../src/dashboard-workflow.js';
+import type { SkillList } from '../src/planning-skills.js';
 import type { Workspace, WorkspaceEntry } from '../src/registry.js';
 import { TASK_POINTS } from '../src/jobs.js';
 import { revisionCodexSettings, revisionPolicy, sourcedRevisionPolicy } from '../src/plan-revision-settings.js';
@@ -44,6 +44,7 @@ import { TEST_FIX_ROUNDS } from '../src/test-command.js';
 import { STOCK_EDGES } from '../src/execution/workflow-dispatch-adapters.js';
 import { WITHHELD_LINE } from '../src/redact.js';
 import { saveRegistry } from '../src/registry.js';
+import { DEFAULT_ROLES } from '../src/skill-roles.js';
 import { jobSkills, stepLists, turnSkills } from '../src/skills.js';
 import { call, newEnv, newRepo, putTask, reviewScript, script, serve, stop, waitFor } from './support/harness.js';
 
@@ -142,14 +143,16 @@ test('classic: the tree in order, every step\'s fields, the parallel joins fille
   assert.equal(workflow.schema_version, 1);
   assert.equal(workflow.id, 'classic');
   const when = (fact: string, equals = true): { fact: string; equals: boolean } => ({ fact, equals });
+  // The factory's own lists of skills, the same for the Implementer's three steps.
+  const [skills, method] = [['implement', 'tdd', 'code-review', 'grilling'], ['code-review']];
   assert.deepEqual(workflow.flow, {
     id: 'job', kind: 'sequential', children: [
-      { id: 'implement', executor: 'claude', action: 'implement', model: null, session: 'fresh' },
-      { id: 'fix', executor: 'claude', action: 'fix', model: null, when: when('fix_due'), session: { resume: 'implement' } },
+      { id: 'implement', executor: 'claude', action: 'implement', model: null, skills, session: 'fresh' },
+      { id: 'fix', executor: 'claude', action: 'fix', model: null, skills, when: when('fix_due'), session: { resume: 'implement' } },
       {
         id: 'review_round', kind: 'parallel', join: 'all_pass', children: [
-          { id: 'claude_review', executor: 'claude', action: 'claude_review', model: null, effort: null, when: when('claude_review_eligible'), session: 'fresh', optional: true, floor: 'review' },
-          { id: 'codex_gate', executor: 'codex', action: 'codex_gate', model: null, effort: null, timeout_ms: null, when: when('gate_eligible'), optional: true, floor: 'review' },
+          { id: 'claude_review', executor: 'claude', action: 'claude_review', model: null, effort: null, skills: method, when: when('claude_review_eligible'), session: 'fresh', optional: true, floor: 'review' },
+          { id: 'codex_gate', executor: 'codex', action: 'codex_gate', model: null, effort: null, timeout_ms: null, skills: method, when: when('gate_eligible'), optional: true, floor: 'review' },
         ],
       },
       { id: 'review_stop', executor: 'human', action: 'review_stop', when: when('review_enabled', false) },
@@ -165,7 +168,7 @@ test('classic: the tree in order, every step\'s fields, the parallel joins fille
           },
           // After the checks, before the MR text: the dashboard screenshots, only where the iteration changes the dashboard.
           { id: 'dashboard_screenshots', executor: 'builtin', action: 'dashboard_screenshots', when: when('dashboard_screenshots_required') },
-          { id: 'mr_text', executor: 'claude', action: 'mr_text', model: null, session: { resume: 'implement' } },
+          { id: 'mr_text', executor: 'claude', action: 'mr_text', model: null, skills, session: { resume: 'implement' } },
           { id: 'last_review', executor: 'claude', action: 'last_review', model: null, effort: null, timeout_ms: 600_000, when: when('last_review_configured'), session: 'fresh', optional: true, floor: 'review' },
           { id: 'evidence', executor: 'builtin', action: 'evidence', floor: 'evidence' },
           // Off, and without a floor: a fresh judgment of the Task's design principles, after the evidence.
@@ -855,7 +858,7 @@ test('planning: classic describes the ten stages before the job, in order, with 
   const names = (id: string): string[] => (stage(id).settings ?? []).map((setting) => setting.name);
   assert.deepEqual(names('task_check'), ['SF_TASK_CHECK_AUTO', 'SF_REVIEW_MODEL', 'SF_REVIEW_EFFORT', 'SF_TASK_CHECK_MAX_TURNS', 'SF_TASK_CHECK_CODEX', 'check: skip | required (the Task\'s front matter)']);
   assert.deepEqual(names('plan_revision'), ['plan_revision.rounds', 'plan_revision.force_majors']);
-  assert.deepEqual(names('planner_session'), ['auto_planner', 'SF_PLANNING_DIR', 'planner skills (skill-roles.json)']);
+  assert.deepEqual(names('planner_session'), ['auto_planner', 'SF_PLANNING_DIR']);
   assert.deepEqual(names('queue'), ['auto_queue', 'SF_MAX_JOBS', 'SF_QUEUE_MAX_LOAD', 'SF_QUEUE_MIN_MEMORY_GB', 'SF_QUEUE_MIN_DISK_GB']);
   // The plan check's rule as checkNeed applies it: skip and required first, then the small-plan limits.
   const fact = (id: string, label: string): string => stage(id).facts!.find((entry) => entry.label === label)!.value;
@@ -1007,7 +1010,7 @@ test('the plan check\'s policy: wrong types, unknown fields, a model\'s form and
   ]);
 });
 
-test('the planning\'s skills: an unknown field on a template\'s stage and at every place of an overlay\'s planning but the four; a template without the planner_session stage refuses the overlay\'s', async () => {
+test('the planning\'s skills: a template\'s stage and an overlay\'s planning take a list at the four places and at no other; a template without the planner_session stage refuses the overlay\'s', async () => {
   const overlay = [
     'schema_version: 1', 'extends: classic', 'planning:', '  skills: [a]', '  task_check: {skills: [b]}', '  approval: {skills: [c]}', '  request: {skills: [d]}', '  grill: {skills: [e]}', '  planner_session: {skills: [f], model: g}', '',
   ].join('\n');
@@ -1020,11 +1023,31 @@ test('the planning\'s skills: an unknown field on a template\'s stage and at eve
   assert.deepEqual((await failure(async () => loadWorkflow('demo', await settings(form)))).map((line) => line.replace(/^\S+ /, '')), [
     'planning.planner_session.skills.1: Must match ^[a-z][a-z0-9_-]*$.', 'planning.plan_revision.skills: Expected array.',
   ]);
-  const classic = await readFile(join(PACKAGE, 'workflows', 'classic.yaml'), 'utf8');
+  // classic without the planner's list, so that every stage can be given one.
+  const plain = (await readFile(join(PACKAGE, 'workflows', 'classic.yaml'), 'utf8')).replace('      skills: [grilling, prototype]\n', '');
   for (const [index, id] of PLANNING_STAGES.entries()) {
-    const text = classic.replace(`    - id: ${id}\n`, `    - id: ${id}\n      skills: [tdd]\n`);
-    assert.notEqual(text, classic);
-    assert.deepEqual(failureSync(() => buildWorkflow('classic', text)), [`classic.yaml:${at(text, 'skills: [tdd]')}: planning.stages.${index}.skills: Unknown field.`]);
+    const given = (line: string): string => {
+      const text = plain.replace(`    - id: ${id}\n`, `    - id: ${id}\n      ${line}\n`);
+      assert.notEqual(text, plain);
+      return text;
+    };
+    // A template's stage takes a list where a settings file does, and only there.
+    for (const [line, takes] of [['skills: [tdd]', ['planner_session', 'plan_revision']], ['claude: {skills: [tdd]}', ['task_check']], ['codex: {skills: []}', ['task_check']]] as const) {
+      const field = line.slice(0, line.indexOf(':'));
+      if ((takes as readonly string[]).includes(id)) {
+        const stage = buildWorkflow('classic', given(line)).workflow.planning!.stages[index]!;
+        assert.deepEqual(stage[field as 'skills' | 'claude' | 'codex'], (parseYaml(line) as Record<string, unknown>)[field], `${id} ${line}`);
+      } else {
+        assert.deepEqual(failureSync(() => buildWorkflow('classic', given(line))), [`classic.yaml:${at(given(line), line)}: planning.stages.${index}.${field}: Unknown field.`]);
+      }
+    }
+  }
+  // A checker of a template holds its skills alone, and the names keep a step's form.
+  for (const [line, field, message] of [
+    ['claude: {skills: [tdd], model: opus}', 'claude.model', 'Unknown field.'], ['codex: {effort: low}', 'codex.effort', 'Unknown field.'],
+    ['claude: {skills: ["Two words"]}', 'claude.skills.0', 'Must match ^[a-z][a-z0-9_-]*$.'], ['codex: {skills: [tdd, tdd]}', 'codex.skills', 'Skills must be distinct.'],
+  ] as const) {
+    assert.deepEqual(failureSync(() => buildWorkflow('classic', plain.replace('    - id: task_check\n', `    - id: task_check\n      ${line}\n`))).map((text) => text.replace(/^\S+ /, '')), [`planning.stages.5.${field}: ${message}`]);
   }
   // In an effective workflow: on the plan revision's and the planner's stages only.
   const value = JSON.parse(JSON.stringify((await loadWorkflow('demo', await settings())).workflow)) as Template;
@@ -1131,7 +1154,6 @@ test('planning on the Workflow page: the stages copied in order, the user\'s mar
   ]], ['plan_revision', [
     'planning.plan_revision.enabled', 'planning.plan_revision.executor', 'planning.plan_revision.model', 'planning.plan_revision.effort', 'planning.plan_revision.rounds', 'planning.plan_revision.skills',
   ]], ['approval', ['planning.approval.mode']]]);
-  // The planner's own row says its skills: the setting that named them is left out of the answer.
   assert.deepEqual(view.stages.find((stage) => stage.id === 'planner_session')!.settings.map(({ name }) => name), ['auto_planner', 'SF_PLANNING_DIR']);
   // Without plan_revision in the registry the cap is null.
   const rounds = (entry: WorkspaceEntry): number | null | undefined => projectWorkflowView('demo', loaded, entry, VIEW_CONFIG).planning!.stages.find((stage) => stage.id === 'plan_revision')!.loop?.rounds;
@@ -1145,27 +1167,31 @@ test('planning on the Workflow page: the stages copied in order, the user\'s mar
   assert.deepEqual(job, bareJob);
 });
 
-test('planning on the Workflow page: each stage\'s agents with their skills, a list with its file, the role\'s, none; ChatGPT\'s only where they differ from the planning copy\'s; the lists in the YAML', async () => {
-  const roles = { ...rolesOf(undefined), task_check: ['check-role'], planner: ['tdd', 'grilling'] };
-  const view = async (overlay?: string, sharedSkills?: string[]) => projectWorkflowView('demo', await loadWorkflow('demo', await settings(overlay)), ENTRY, VIEW_CONFIG, roles, sharedSkills);
+test('planning on the Workflow page: each stage\'s agents with their skills, a list with its file, the template\'s, none; ChatGPT\'s only where they differ from the planning copy\'s; the lists in the YAML', async () => {
+  // ChatGPT's list: the template's (file null) or the shared settings file's.
+  const list = (file: string | null, ...names: string[]): SkillList => ({ names, file, field: 'planning.planner_session.skills' });
+  const template = list(null, 'grilling', 'prototype');
+  const view = async (overlay?: string, chatGpt: SkillList | undefined = template) => projectWorkflowView('demo', await loadWorkflow('demo', await settings(overlay)), ENTRY, VIEW_CONFIG, chatGpt);
   const skillsIn = (shown: Awaited<ReturnType<typeof view>>, id: string) => shown.planning!.stages.find((stage) => stage.id === id)!.skills;
-  const role = (agent: string, ...skills: string[]) => ({ agent, skills, skills_from: 'role', skills_in: null });
+  const factory = (agent: string, ...skills: string[]) => ({ agent, skills, skills_from: 'step', skills_in: null });
+  const none = (agent: string) => ({ agent, skills: [], skills_from: null, skills_in: null });
   const plain = await view();
   assert.deepEqual(plain.planning!.stages.filter((stage) => stage.skills.length > 0).map((stage) => [stage.id, stage.skills]), [
-    ['planner_session', [role('claude', 'tdd', 'grilling')]], ['task_check', [role('claude', 'check-role'), role('codex', 'check-role')]], ['plan_revision', [{ agent: 'codex', skills: [], skills_from: null, skills_in: null }]],
+    ['planner_session', [factory('claude', 'grilling', 'prototype')]], ['task_check', [none('claude'), none('codex')]], ['plan_revision', [none('codex')]],
   ]);
-  assert.ok(!plain.yaml.includes('planner_session'));
-  const listed = await view('schema_version: 1\nextends: classic\nplanning:\n  task_check: {codex: {skills: []}}\n  plan_revision: {skills: [tdd]}\n  planner_session: {skills: [grilling, tdd]}\n', ['tdd']);
+  assert.deepEqual((parseYaml(plain.yaml) as { planning: unknown }).planning, { planner_session: { skills: ['grilling', 'prototype'] } });
+  const listed = await view('schema_version: 1\nextends: classic\nplanning:\n  task_check: {codex: {skills: []}}\n  plan_revision: {skills: [tdd]}\n  planner_session: {skills: [grilling, tdd]}\n', list('workflows/_shared.yaml', 'tdd'));
   const own = (agent: string, ...skills: string[]) => ({ agent, skills, skills_from: 'step', skills_in: 'overlay' });
-  assert.deepEqual(skillsIn(listed, 'task_check'), [role('claude', 'check-role'), own('codex')]);
+  assert.deepEqual(skillsIn(listed, 'task_check'), [none('claude'), own('codex')]);
   assert.deepEqual(skillsIn(listed, 'plan_revision'), [own('codex', 'tdd')]);
   assert.deepEqual(skillsIn(listed, 'planner_session'), [own('claude', 'grilling', 'tdd'), { agent: 'chatgpt', skills: ['tdd'], skills_from: 'step', skills_in: 'shared' }]);
   assert.deepEqual((parseYaml(listed.yaml) as { planning: unknown }).planning, { task_check: { codex: { skills: [] } }, plan_revision: { skills: ['tdd'] }, planner_session: { skills: ['grilling', 'tdd'] } });
   // The same names in another order differ; the same list does not, whatever each comes from.
-  const reordered = 'schema_version: 1\nextends: classic\nplanning: {planner_session: {skills: [grilling, tdd]}}\n';
-  assert.deepEqual(skillsIn(await view(reordered), 'planner_session'), [own('claude', 'grilling', 'tdd'), role('chatgpt', 'tdd', 'grilling')]);
-  assert.deepEqual(skillsIn(await view(reordered, ['grilling', 'tdd']), 'planner_session'), [own('claude', 'grilling', 'tdd')]);
-  assert.deepEqual(skillsIn(await view(undefined, []), 'planner_session'), [role('claude', 'tdd', 'grilling'), { agent: 'chatgpt', skills: [], skills_from: 'step', skills_in: 'shared' }]);
+  const reordered = 'schema_version: 1\nextends: classic\nplanning: {planner_session: {skills: [prototype, grilling]}}\n';
+  assert.deepEqual(skillsIn(await view(reordered), 'planner_session'), [own('claude', 'prototype', 'grilling'), factory('chatgpt', 'grilling', 'prototype')]);
+  assert.deepEqual(skillsIn(await view(reordered, list('workflows/_shared.yaml', 'prototype', 'grilling')), 'planner_session'), [own('claude', 'prototype', 'grilling')]);
+  assert.deepEqual(skillsIn(await view(undefined, list('workflows/_shared.yaml')), 'planner_session'), [factory('claude', 'grilling', 'prototype'), { agent: 'chatgpt', skills: [], skills_from: 'step', skills_in: 'shared' }]);
+  assert.deepEqual((await view('schema_version: 1\nextends: classic\nplanning: {task_check: {claude: {skills: []}}}\n')).planning!.stages.find(({ id }) => id === 'task_check')!.skills, [own('claude'), none('codex')]);
 });
 
 test('the Workflow page\'s steps (SF-416): what an overlay may set by the executor\'s kind and the step\'s optionality, the origin and the template\'s condition, the effective handlers and the action\'s settings', async () => {
@@ -1240,7 +1266,7 @@ test('the plan check\'s policy on the Workflow page (SF-412): each value the ove
   const yaml = projectWorkflowView('demo', { workflow: stated, template: 'classic.yaml', layers: () => [] }, ENTRY, config).yaml;
   assert.match(yaml, /\nplanning:\n {2}task_check:\n {4}enabled: false\n {4}executor: codex\n {4}claude:\n {6}effort: low\n {4}codex:\n {6}model: "<may be a path: not shown>"\n {6}effort: xhigh\n/);
   assert.ok(!yaml.includes('org/team'));
-  assert.ok(!projectWorkflowView('demo', { workflow: inherited, template: 'classic.yaml', layers: () => [] }, ENTRY, config).yaml.includes('planning'));
+  assert.ok(!projectWorkflowView('demo', { workflow: inherited, template: 'classic.yaml', layers: () => [] }, ENTRY, config).yaml.includes('task_check'));
 });
 
 // The two numbers of the planning a settings file may state: the budget of rule files and the turns of
@@ -1255,9 +1281,9 @@ test('the budget of rule files and the turns of the plan check: from the workspa
   const both = numbersFile('classic', 409_600, 100);
   const config: WorkflowViewConfig = { ...VIEW_CONFIG, taskCheckMaxTurns: 45, rulesMaxBytes: 60_000, sources: { ...settingSources({}), SF_TASK_CHECK_MAX_TURNS: 'environment', SF_RULES_MAX_BYTES: 'environment' } };
   const set = { turns: value('45', 'setting', 'SF_TASK_CHECK_MAX_TURNS'), bytes: value('60000', 'setting', 'SF_RULES_MAX_BYTES') };
-  // The settings folder, then the number of each with the file that states it (undefined: neither does), the page's two values and the planning in its YAML.
+  // The settings folder, then the number of each with the file that states it (undefined: neither does), the page's two values and the planning in its YAML beside the template's list for the planner.
   const cases: Array<[string, { turns?: number; bytes?: [number, string]; page: { turns: unknown; bytes: unknown }; yaml: unknown }]> = [
-    [await settings(), { page: set, yaml: undefined }],
+    [await settings(), { page: set, yaml: {} }],
     [await settings(both), { turns: 100, bytes: [409_600, OWN], page: { turns: value('100', 'overlay'), bytes: value('409600', 'overlay') }, yaml: { rules_max_bytes: 409_600, task_check: { claude: { max_turns: 100 } } } }],
     [await sharing(both), { turns: 100, bytes: [409_600, SHARED], page: { turns: value('100', 'shared'), bytes: value('409600', 'shared') }, yaml: { rules_max_bytes: 409_600, task_check: { claude: { max_turns: 100 } } } }],
     [await sharing(both, numbersFile('shared', 1)), { turns: 100, bytes: [1, OWN], page: { turns: value('100', 'shared'), bytes: value('1', 'overlay') }, yaml: { rules_max_bytes: 1, task_check: { claude: { max_turns: 100 } } } }],
@@ -1266,7 +1292,7 @@ test('the budget of rule files and the turns of the plan check: from the workspa
     [await settings(numbersFile('classic', 16_777_216, 100_000)), { turns: 100_000, bytes: [16_777_216, OWN], page: { turns: value('100000', 'overlay'), bytes: value('16777216', 'overlay') }, yaml: { rules_max_bytes: 16_777_216, task_check: { claude: { max_turns: 100_000 } } } }],
     [await settings(numbersFile('classic', 5)), { bytes: [5, OWN], page: { ...set, bytes: value('5', 'overlay') }, yaml: { rules_max_bytes: 5 } }],
     // A file that extends the template takes nothing of the shared one.
-    [await sharing(both, 'schema_version: 1\nextends: classic\n'), { page: set, yaml: undefined }],
+    [await sharing(both, 'schema_version: 1\nextends: classic\n'), { page: set, yaml: {} }],
   ];
   for (const [root, expected] of cases) {
     const loaded = await loadWorkflow('demo', root);
@@ -1279,7 +1305,8 @@ test('the budget of rule files and the turns of the plan check: from the workspa
     const view = projectWorkflowView('demo', loaded, ENTRY, config);
     const shown = view.planning!.stages.find((stage) => stage.id === 'task_check')!.policy!;
     assert.deepEqual({ turns: shown.claude.max_turns, bytes: shown.rules_max_bytes }, expected.page);
-    assert.deepEqual((parseYaml(view.yaml) as { planning?: unknown }).planning, expected.yaml);
+    const { planner_session: planner, ...own } = (parseYaml(view.yaml) as { planning: Record<string, unknown> }).planning;
+    assert.deepEqual([own, planner], [expected.yaml, { skills: DEFAULT_ROLES.planner }]);
     // The merged document passes the effective checks read back as a value.
     assert.deepEqual(validateEffectiveWorkflow(JSON.parse(JSON.stringify(loaded.workflow))), loaded.workflow);
   }
@@ -1312,7 +1339,7 @@ test('the budget of rule files and the turns of the plan check refused at their 
   const budgeted = classic.replace('planning:\n', 'planning:\n  rules_max_bytes: 5\n');
   assert.deepEqual(failureSync(() => buildWorkflow('classic', budgeted)), [`classic.yaml:${at(budgeted, 'rules_max_bytes')}: planning.rules_max_bytes: Unknown field.`]);
   const turned = classic.replace('    - id: task_check\n', '    - id: task_check\n      claude: {max_turns: 5}\n');
-  assert.deepEqual(failureSync(() => buildWorkflow('classic', turned)), [`classic.yaml:${at(turned, 'claude: {max_turns')}: planning.stages.5.claude: Unknown field.`]);
+  assert.deepEqual(failureSync(() => buildWorkflow('classic', turned)), [`classic.yaml:${at(turned, 'max_turns: 5')}: planning.stages.5.claude.max_turns: Unknown field.`]);
   // The budget needs a planning, and no stage of it.
   const mine = numbersFile('mini', 5);
   assert.deepEqual(failureSync(() => buildWorkflow('mini', mini([A]), { workspace: 'demo', text: mine })), [`workflows/demo.yaml:${at(mine, 'rules_max_bytes')}: planning.rules_max_bytes: The template has no planning section.`]);
@@ -2362,7 +2389,7 @@ const loadSkills = async (root: string, task?: string, members = installed): Pro
 test('skills: the schema shares one ordered, unique ID list between steps and overlay patches, and the JSON Schema says so', () => {
   const schema = JSON.stringify(workflowJsonSchema());
   const lists = schema.match(/"skills":\{"type":"array","items":\{"type":"string","pattern":"\^\[a-z\]\[a-z0-9_-\]\*\$"\},"uniqueItems":true\}/g) ?? [];
-  assert.equal(lists.length, 7, 'a template step\'s skills, an overlay patch\'s, an inserted step\'s and the overlay\'s four lists of the planning');
+  assert.equal(lists.length, 10, 'a template step\'s skills and the three of a template\'s planning stage, an overlay patch\'s, an inserted step\'s and the overlay\'s four lists of the planning');
   assert.ok(PATCH_FIELDS.includes('skills'));
 });
 
@@ -2401,6 +2428,27 @@ test('skills: a skill that is not installed is refused at the layer that names i
   assert.deepEqual(await failure(async () => loadSkills(await settings(inserted), undefined, async () => new Set())), [`workflows/demo.yaml:${at(inserted, 'skills')}: insert_after.0.step.skills: Skill 1 is not installed (sf skills lists the installed ones).`]);
 });
 
+test('skills: with none of the skills installed the template\'s own lists stand and nothing is read for them; the same names in the shared file, the workspace\'s own and a Task are refused at their file and field', async () => {
+  let reads = 0;
+  const nothing = async (): Promise<ReadonlySet<string>> => { reads += 1; return new Set(); };
+  const factory = await loadSkills(await settings(), undefined, nothing);
+  assert.deepEqual(stepLists(factory), {
+    implement: DEFAULT_ROLES.implementer, fix: DEFAULT_ROLES.implementer, mr_text: DEFAULT_ROLES.implementer, claude_review: DEFAULT_ROLES.claude_review, codex_gate: DEFAULT_ROLES.codex_gate,
+  });
+  assert.deepEqual(factory.planning!.stages.flatMap((stage) => (stage.skills ?? stage.claude ?? stage.codex) === undefined ? [] : [[stage.id, stage.skills]]), [['planner_session', DEFAULT_ROLES.planner]]);
+  assert.equal(reads, 0);
+  // The template's names again, each from a person: at a step and at the planner's stage.
+  const refused = (place: string, names: readonly string[]): string[] => names.map((_name, index) => `${place}: Skill ${index + 1} is not installed (sf skills lists the installed ones).`);
+  const step =(from: string): string => `schema_version: 1\nextends: ${from}\nsteps:\n  implement: {skills: [implement, tdd, code-review, grilling]}\n`;
+  const planner = (from: string): string => `schema_version: 1\nextends: ${from}\nplanning: {planner_session: {skills: [grilling, prototype]}}\n`;
+  for (const [text, field, names] of [[step, 'steps.implement.skills', DEFAULT_ROLES.implementer], [planner, 'planning.planner_session.skills', DEFAULT_ROLES.planner]] as const) {
+    const [shared, own] = [text('classic'), text('shared')];
+    assert.deepEqual(await failure(async () => loadSkills(await sharing(shared), undefined, nothing)), refused(`workflows/_shared.yaml:${at(shared, 'skills')}: ${field}`, names));
+    assert.deepEqual(await failure(async () => loadSkills(await sharing('schema_version: 1\nextends: classic\n', own), undefined, nothing)), refused(`workflows/demo.yaml:${at(own, 'skills')}: ${field}`, names));
+  }
+  assert.deepEqual(await failure(async () => loadSkills(await settings(), 'overrides: claude_review:skills=code-review', nothing)), refused(`${TASK}: overrides entry 1`, DEFAULT_ROLES.claude_review));
+});
+
 test('skills: a step whose launch uses none takes no nonempty list, at every layer; an empty one goes anywhere; every other Claude or Codex step takes one at each', async () => {
   const refusal = 'This step\'s launch takes no skills.';
   const listed = (step: string, list = '[tdd]'): string => `schema_version: 1\nextends: classic\nsteps:\n  ${step}: {skills: ${list}}\n`;
@@ -2416,8 +2464,9 @@ test('skills: a step whose launch uses none takes no nonempty list, at every lay
     assert.deepEqual(stepOf(await loadSkills(await settings(listed(step, '[]')), `overrides: ${step}:skills=tdd`), step).skills, ['tdd'], step);
     // The template's own list.
     const text = await readFile(new URL('../../workflows/classic.yaml', import.meta.url), 'utf8');
-    const template = text.replace(new RegExp(`( +- id: ${step}\\n( +)executor: [a-z]+\\n)`, 'u'), '$1$2skills: [tdd]\n');
-    assert.notEqual(template, text, step);
+    const bare = text.replace(new RegExp(`( +- id: ${step}\\n(?: +[a-z_]+: [a-z_]+\\n)+) +skills: .*\\n`, 'u'), '$1');
+    const template = bare.replace(new RegExp(`( +- id: ${step}\\n( +)executor: [a-z]+\\n)`, 'u'), '$1$2skills: [tdd]\n');
+    assert.notEqual(template, bare, step);
     assert.deepEqual(stepOf(buildWorkflow('classic', template).workflow, step).skills, ['tdd'], step);
   }
 });
@@ -3002,12 +3051,15 @@ test('an own step on the Workflow page: its YAML holds findings and the page sho
 
 test('an own step\'s skills reach the job under the step\'s id, also when that id is a role\'s, whose own list stays', async () => {
   const steps = stepLists(await effective(await settings(ownStep({ id: 'implementer' }, ['steps:', '  fix: {skills: [tdd]}']))));
-  assert.deepEqual(steps, { implementer: ['human-review'], fix: ['tdd'] });
+  const { claude_review, codex_gate, implementer } = DEFAULT_ROLES;
+  assert.deepEqual(steps, { implementer: ['human-review'], implement: implementer, fix: ['tdd'], mr_text: implementer, claude_review, codex_gate });
+  // In an event with the roles' lists too, as an earlier factory wrote it, a step without a list has its role's.
+  const earlier = { implementer: steps.implementer!, fix: steps.fix! };
   const events = join(await settings(), 'events.jsonl');
   const roles = { implementer: ['implement'], claude_review: ['code-review'], codex_gate: [], task_check: [], planner: [] };
-  await writeFile(events, `${JSON.stringify({ ts: '2026-12-24T10:00:00.000Z', iteration: 0, type: 'skills', versions: {}, roles, steps })}\n`);
+  await writeFile(events, `${JSON.stringify({ ts: '2026-12-24T10:00:00.000Z', iteration: 0, type: 'skills', versions: {}, roles, steps: earlier })}\n`);
   const job = await jobSkills(temp, events);
-  assert.deepEqual([job.steps, job.roles.implementer, turnSkills(job, 'implement'), turnSkills(job, 'fix')], [steps, ['implement'], ['implement'], ['tdd']]);
+  assert.deepEqual([job.steps, job.roles.implementer, turnSkills(job, 'implement'), turnSkills(job, 'fix')], [earlier, ['implement'], ['implement'], ['tdd']]);
 });
 
 test('an own step is no review of the quality floor, and a snapshot freezes it with its transition', async () => {

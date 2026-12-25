@@ -30,6 +30,7 @@ import { resolveWorkspace, saveRegistry, type Workspace } from '../src/registry.
 import { recordDeliveryResult, writeResult } from '../src/review-result-store.js';
 import { commandResult, deliveryResult, metricsOf, verdictResult } from '../src/review-results.js';
 import { lockPath, runnerLauncher, sayMarker } from '../src/runner.js';
+import { DEFAULT_ROLES } from '../src/skill-roles.js';
 import { skillMembers, stepLists } from '../src/skills.js';
 import { STATE_VERSION, STATE_VERSION_FILE } from '../src/state-version.js';
 import { writeTask } from '../src/task-file.js';
@@ -760,10 +761,12 @@ test('the snapshot judges a Task\'s last_review overrides, and on a workflow cla
   // A classic claim takes no routing check.
   await claim('simplify:enabled=true', undefined, 'simplify: {enabled: false}');
   // The files alone decide where the Task's value is theirs, and what the classic engine never reads stays allowed.
-  assert.deepEqual(stepLists(await claim('last_review:enabled=true', undefined, LIST)), { last_review: ['tdd'] });
-  assert.deepEqual(stepLists(await claim('last_review:enabled=false', OFF, OFF_LIST)), { last_review: [] });
-  assert.deepEqual(stepLists(await claim('last_review:enabled=false', undefined, undefined)), {});
-  assert.deepEqual(stepLists(await claim('simplify:skills=tdd, last_review:effort=high', undefined, LIST, true)), { simplify: ['tdd'], last_review: ['tdd'] });
+  const { implementer, claude_review, codex_gate } = DEFAULT_ROLES;
+  const factory = { implement: implementer, fix: implementer, mr_text: implementer, claude_review, codex_gate };
+  assert.deepEqual(stepLists(await claim('last_review:enabled=true', undefined, LIST)), { ...factory, last_review: ['tdd'] });
+  assert.deepEqual(stepLists(await claim('last_review:enabled=false', OFF, OFF_LIST)), { ...factory, last_review: [] });
+  assert.deepEqual(stepLists(await claim('last_review:enabled=false', undefined, undefined)), factory);
+  assert.deepEqual(stepLists(await claim('simplify:skills=tdd, last_review:effort=high', undefined, LIST, true)), { ...factory, simplify: ['tdd'], last_review: ['tdd'] });
 });
 
 test('a Start with a forbidden last-review override and another fault (a skill nobody installed, a route without a review, an unknown step): that fault\'s own refusal first, then, once it is mended, the override\'s; nothing is created', TIMEOUT, async () => {

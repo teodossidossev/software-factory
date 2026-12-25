@@ -1410,7 +1410,7 @@ test('workflow client: the plan check\'s details have Claude\'s turns after its 
     const rows = await opened(await classic('app', given, [...overlay]));
     assert.deepEqual([rows[TURNS], rows[BUDGET]], [turns, budget]);
     const names = Object.keys(rows);
-    assert.deepEqual(names.slice(names.indexOf('Claude model'), names.indexOf('Check needed')), ['Claude model', 'Claude effort', TURNS, 'Codex model', 'Codex effort', BUDGET, 'Claude skills', 'Codex skills']);
+    assert.deepEqual(names.slice(names.indexOf('Claude model'), names.indexOf('Check needed')), ['Claude model', 'Claude effort', TURNS, 'Codex model', 'Codex effort', BUDGET]);
     assert.ok(names.every((name) => name !== 'SF_TASK_CHECK_MAX_TURNS' && name !== 'SF_RULES_MAX_BYTES'));
   }
   const shared = await classic('app', {}, numbers);

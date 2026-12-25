@@ -16,7 +16,7 @@ import { within } from '../src/test-command.js';
 import type { PathDenials, SandboxDenials } from '../src/sandbox-denials.js';
 import { SANDBOX_RESTARTS, type SandboxRestart, startedCommand } from '../src/sandbox-restart.js';
 import { type FinishedTurn, type IdleOutcome, ImplementerSession, type SessionOptions } from '../src/session.js';
-import { implementerSkills, skillsSnapshot, syncSkills } from '../src/skills.js';
+import { skillsSnapshot, syncSkills } from '../src/skills.js';
 import { BWRAP_MISSING, CLAUDE_WRITTEN, claudeExecutable, implementerWrapper, prepareClaudeState, type WrapperPaths } from '../src/session-wrapper.js';
 import { bwrapLog, FAKE, fakeBwrapBin, fakeLog, newEnv, script, temp, useFakeBwrap } from './support/harness.js';
 
@@ -222,19 +222,24 @@ test('claudeExecutable: the script after node, else the command', () => {
   assert.equal(claudeExecutable({ command: '/home/u/.local/bin/claude', args: ['--verbose'] }), '/home/u/.local/bin/claude');
 });
 
+// The skills of the turns here, and their folders in the snapshot of a state directory, as a job's session gets them.
+const CHOSEN = ['implement', 'tdd', 'code-review', 'grilling'];
+const chosenIn = (state: string) => async (): Promise<string[]> => CHOSEN.map((name) => join(skillsSnapshot(state), name));
+
 // Runs one Implementer turn with the sandbox on, HOME the test's and the skills snapshot of its
 // state directory (synced from the harness's fake source); resolves with its outcome.
-// restarts: the session's sandboxRestarted hook collects into it (else it has none).
-async function oneTurn(env: Awaited<ReturnType<typeof newEnv>>, path: string, seen: string[] = [], configDir?: string, pathDenials?: SessionOptions['pathDenials'], restarts?: SandboxRestart[]): Promise<IdleOutcome> {
+// restarts: the session's sandboxRestarted hook collects into it (else it has none). bound: whether the
+// session is given the skills.
+async function oneTurn(env: Awaited<ReturnType<typeof newEnv>>, path: string, seen: string[] = [], configDir?: string, pathDenials?: SessionOptions['pathDenials'], restarts?: SandboxRestart[], bound = true): Promise<IdleOutcome> {
   const saved = { HOME: process.env.HOME, PATH: process.env.PATH, CLAUDE_CONFIG_DIR: process.env.CLAUDE_CONFIG_DIR };
   Object.assign(process.env, { HOME: env.home, PATH: path });
   if (configDir !== undefined) {
     process.env.CLAUDE_CONFIG_DIR = configDir;
   }
   try {
-    await syncSkills(env.state);
+    await syncSkills(env.state, process.env, { implement: CHOSEN });
     return await new Promise<IdleOutcome>((resolve) => {
-      new ImplementerSession({ cwd: join(env.home, 'work'), maxTurns: 3, claudePath: FAKE, sandbox: sandboxSettings({}), skills: () => implementerSkills(env.state), pathDenials }, {
+      new ImplementerSession({ cwd: join(env.home, 'work'), maxTurns: 3, claudePath: FAKE, sandbox: sandboxSettings({}), ...(bound ? { skills: chosenIn(env.state) } : {}), pathDenials }, {
         message: async (message) => void seen.push('subtype' in message ? `${message.type}/${message.subtype}` : message.type),
         prompt: async () => undefined, idle: async (outcome) => resolve(outcome),
         ...(restarts === undefined ? {} : { sandboxRestarted: async (restart: SandboxRestart) => void restarts.push(restart) }),
@@ -272,11 +277,11 @@ test('spawnClaudeCodeProcess: the command, its argv, cwd and environment reach C
   for (const path of [...CLAUDE_WRITTEN.map((name) => join(env.home, '.claude', name)), join(env.home, '.claude', '.credentials.json'), join(env.home, '.claude.json')]) {
     assert.ok(existsSync(path), path);
   }
-  // The Implementer's skills (every default) in the snapshot's current folder (the link resolved), read-only in
+  // The skills the session was given in the snapshot's current folder (the link resolved), read-only in
   // ~/.claude/skills, the last mounts before the chdir.
   const snapshot = realpathSync(skillsSnapshot(env.state));
   assert.ok(within(snapshot, join(env.state, 'skills.d')) && existsSync(join(snapshot, 'implement', 'SKILL.md')), snapshot);
-  const chosen = ['implement', 'tdd', 'code-review', 'grilling'].map((name) => join(snapshot, name));
+  const chosen = CHOSEN.map((name) => join(snapshot, name));
   assert.deepEqual(run!.argv.slice(cut - 18, cut - 2), skillsMounts(join(env.home, '.claude', 'skills'), chosen));
 });
 
@@ -290,9 +295,24 @@ test('with CLAUDE_CONFIG_DIR set, the skills snapshot is bound read-only on <CLA
   assert.equal(outcome.ok, true, JSON.stringify(outcome));
   const [run] = await bwrapLog(env, { implementer: true });
   const cut = run!.argv.indexOf('--');
-  const chosen = ['implement', 'tdd', 'code-review', 'grilling'].map((name) => join(realpathSync(skillsSnapshot(env.state)), name));
+  const chosen = CHOSEN.map((name) => join(realpathSync(skillsSnapshot(env.state)), name));
   assert.deepEqual(run!.argv.slice(cut - 18, cut - 2), skillsMounts(join(configDir, 'skills'), chosen));
   assert.ok(existsSync(join(configDir, 'skills')));
+});
+
+test('a session that is given no skills binds none, whatever the snapshot holds', async () => {
+  const env = await newEnv('wrapper-no-skills');
+  await mkdir(join(env.home, 'work'), { recursive: true });
+  await script(env, [{}]);
+  useFakeBwrap();
+  const configDir = join(env.home, 'claude-config');
+  const outcome = await oneTurn(env, process.env.PATH!, [], configDir, undefined, undefined, false);
+  assert.equal(outcome.ok, true, JSON.stringify(outcome));
+  assert.ok(existsSync(join(skillsSnapshot(env.state), 'implement', 'SKILL.md')));
+  const [run] = await bwrapLog(env, { implementer: true });
+  const none = skillsMounts(join(configDir, 'skills'), []);
+  const cut = run!.argv.indexOf('--') - 2;
+  assert.deepEqual(run!.argv.slice(cut - none.length, cut), none);
 });
 
 test('no bwrap on PATH: the turn ends with sandbox_unavailable and its message, and Claude Code never starts', async () => {
@@ -663,10 +683,10 @@ test('SF-471: a session closed while a failed config bind waits to start again s
   Object.assign(process.env, { HOME: env.home, PATH: `${bin}:${process.env.PATH ?? ''}` });
   delete process.env.CLAUDE_CONFIG_DIR;
   try {
-    await syncSkills(env.state);
+    await syncSkills(env.state, process.env, { implement: CHOSEN });
     const finished: FinishedTurn[] = [];
     const restarts: SandboxRestart[] = [];
-    const session = new ImplementerSession({ cwd: join(env.home, 'work'), maxTurns: 3, claudePath: FAKE, sandbox: sandboxSettings({}), skills: () => implementerSkills(env.state), pathDenials }, {
+    const session = new ImplementerSession({ cwd: join(env.home, 'work'), maxTurns: 3, claudePath: FAKE, sandbox: sandboxSettings({}), skills: chosenIn(env.state), pathDenials }, {
       message: async () => undefined, prompt: async () => undefined, idle: async () => undefined,
       turnFinished: async (turn) => {
         finished.push(turn);

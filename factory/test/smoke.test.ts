@@ -2,7 +2,7 @@
 // as workspace, serves on a free loopback port and drives the tools through the official MCP client.
 import assert from 'node:assert/strict';
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
-import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { request } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -17,7 +17,7 @@ import { checkChildren, isServe, REFUSAL_MS, removeOnExit, stopChild, trackChild
 const CLI = fileURLToPath(new URL('../src/cli.js', import.meta.url));
 const HANDBOOK = fileURLToPath(new URL('../../HANDBOOK.md', import.meta.url));
 // The two lines of the Planning method before the skills' bodies.
-const PLANNING = 'Plan every ticket by the method below (the skills the user chose for the planner). You have no sub-agents: look facts up yourself with read_file, search and read_attachment, and ask only the questions only the user can decide.\n\n' +
+const PLANNING = 'Plan every ticket by the method below (the skills listed for the planner). You have no sub-agents: look facts up yourself with read_file, search and read_attachment, and ask only the questions only the user can decide.\n\n' +
   'The plan is done when the user confirms you agree; then write the Task file.';
 const READY = /listening on (http:\/\/127\.0\.0\.1:(\d+)\/mcp)\/<token>$/m;
 const TASK = '---\nticket: DEMO-1\ntitle: Demo task\nbase: main\n---\n\n# DEMO-1: Demo task\n\nПроверка ✓\n';
@@ -152,7 +152,7 @@ before(async () => {
   temp = await realpath(await mkdtemp(join(tmpdir(), 'sf-smoke-')));
   removeOnExit(temp);
   configDir = join(temp, 'config');
-  // The installed skills sf serve syncs at its start: grilling and prototype, each at one hash.
+  // The installed skills, the planner's of the template's list: grilling and prototype, each at one hash.
   await mkdir(join(temp, 'agents', 'skills', 'grilling'), { recursive: true });
   await writeFile(join(temp, 'agents', 'skills', 'grilling', 'SKILL.md'), '---\nname: grilling\ndescription: Grill the user\n---\n\nInterview the user relentlessly about every aspect of the plan.\n');
   await mkdir(join(temp, 'agents', 'skills', 'prototype'), { recursive: true });
@@ -331,21 +331,21 @@ test('sf workspace add --label sets, changes and removes a workspace\'s label; l
   assert.equal((await runCli(['workspace', 'remove', 'app-frontend-second'])).code, 0);
 });
 
-test('sf serve on a fresh state directory syncs the skills and gives the Quick start and the Planning method as instructions and the planning and execution tools', async () => {
+test('sf serve on a fresh state directory copies no skill, warns of no earlier choice and gives the Quick start and the Planning method as instructions and the planning and execution tools', async () => {
   const state = join(temp, 'fresh-state');
   const served = await serve({ SF_STATE_DIR: state });
   const client = await connect(served);
   const handbook = await readFile(HANDBOOK, 'utf8');
   const instructions = client.getInstructions() ?? '';
   // SF-191: the Quick start, then the Planning method: its two lines, the grilling skill's body, then
-  // the prototype skill's, each without its front matter, as the file has it, read from the skills
-  // snapshot sf serve made at its start.
-  const skill = await readFile(join(state, 'skills', 'grilling', 'SKILL.md'), 'utf8');
-  assert.equal(skill, await readFile(join(temp, 'agents', 'skills', 'grilling', 'SKILL.md'), 'utf8'));
+  // the prototype skill's, each without its front matter, as the file has it, read from the
+  // installed skills: only a job's start makes the skills snapshot.
+  await assert.rejects(lstat(join(state, 'skills')), { code: 'ENOENT' });
+  assert.doesNotMatch(served.output(), /skill-roles\.json/);
+  const skill = await readFile(join(temp, 'agents', 'skills', 'grilling', 'SKILL.md'), 'utf8');
   assert.match(skill, /^---\nname: grilling\n/);
   const body = skill.slice(skill.indexOf('\n---\n', 3) + 5).trim();
-  const prototype = await readFile(join(state, 'skills', 'prototype', 'SKILL.md'), 'utf8');
-  assert.equal(prototype, await readFile(join(temp, 'agents', 'skills', 'prototype', 'SKILL.md'), 'utf8'));
+  const prototype = await readFile(join(temp, 'agents', 'skills', 'prototype', 'SKILL.md'), 'utf8');
   assert.match(prototype, /^---\nname: prototype\n/);
   const prototypeBody = prototype.slice(prototype.indexOf('\n---\n', 3) + 5).trim();
   const method = `## Planning method\n\n${PLANNING}\n\n${body}\n\n${prototypeBody}`;
@@ -396,7 +396,7 @@ test('sf serve without a planning skill gives the Quick start alone; a missing f
   }
 });
 
-test('sf serve takes ChatGPT\'s planning skills from the shared settings\' list, reads a change of the file without a restart and logs it; with a broken file it warns and gives the role\'s skills', async () => {
+test('sf serve takes ChatGPT\'s planning skills from the shared settings\' list, reads a change of the file without a restart and logs it; with a broken file it warns and gives the template\'s; an earlier skill-roles.json with another choice is one warning at the start and nothing else', async () => {
   const handbook = await readFile(HANDBOOK, 'utf8');
   const quickStart = handbookSection(handbook, '## Quick start');
   const body = { grilling: 'Interview the user relentlessly about every aspect of the plan.', prototype: 'Build a throwaway prototype that answers one question.' };
@@ -406,7 +406,10 @@ test('sf serve takes ChatGPT\'s planning skills from the shared settings\' list,
   const list = (skills: string): Promise<void> => writeFile(shared, `schema_version: 1\nextends: classic\nplanning:\n  planner_session:\n    skills: ${skills}\n`);
   await mkdir(join(config, 'workflows'), { recursive: true });
   await list('[prototype]');
-  const served = await serve({ SF_CONFIG_DIR: config, SF_STATE_DIR: join(temp, 'shared-list-state') });
+  const state = join(temp, 'shared-list-state');
+  await mkdir(state, { recursive: true, mode: 0o700 });
+  await writeFile(join(state, 'skill-roles.json'), JSON.stringify({ version: 1, roles: { planner: ['prototype'] } }), { mode: 0o600 });
+  const served = await serve({ SF_CONFIG_DIR: config, SF_STATE_DIR: state });
   const instructions = async (): Promise<string | undefined> => {
     const client = await connect(served);
     try {
@@ -428,7 +431,7 @@ test('sf serve takes ChatGPT\'s planning skills from the shared settings\' list,
   assert.equal(await instructions(), quickStart);
   assert.deepEqual(logged(), [again, again]);
 
-  // Broken: the role's skills (the default grilling and prototype), and the warning once.
+  // Broken: the template's skills (grilling and prototype), and the warning once.
   const warning = 'warning: workflows/_shared.yaml:5:5: planning.planner_session.skills: Expected array.; ChatGPT plans as without a list in the shared settings';
   await list('7');
   assert.equal(await instructions(), withSkills(body.grilling, body.prototype));
@@ -447,16 +450,19 @@ test('sf serve takes ChatGPT\'s planning skills from the shared settings\' list,
   await rm(shared);
   assert.equal(await instructions(), withSkills(body.grilling, body.prototype));
   assert.deepEqual([logged().length, logged().at(-1)], [6, again]);
-  // Both files, and the roles' alone as before.
-  const roles = join(temp, 'shared-list-state', 'skill-roles.json');
-  await writeFile(roles, JSON.stringify({ version: 1, roles: { planner: ['prototype'] } }));
-  await list('[grilling]');
-  assert.equal(await instructions(), withSkills(body.grilling));
-  assert.equal(logged().at(-1), 'mcp: the planning method was read again (skill-roles.json and workflows/_shared.yaml changed)');
-  await rm(roles);
-  assert.equal(await instructions(), withSkills(body.grilling));
-  assert.equal(logged().at(-1), 'mcp: the planning method was read again (skill-roles.json changed)');
+  // The earlier choice by role is read by nothing: not when it changes, not when it goes.
+  await rm(join(state, 'skill-roles.json'));
+  assert.equal(await instructions(), withSkills(body.grilling, body.prototype));
+  assert.equal(logged().length, 6);
   assert.equal(await stop(served), 0);
+  // One line at the start said that it holds another choice, and none does without the file.
+  const earlier = (output: string): string[] => output.split('\n').filter((line) => line.includes('skill-roles.json'));
+  assert.deepEqual(earlier(served.output()), ['warning: skill-roles.json in the state folder is no longer used, and it holds another choice of skills than the factory\'s own. Skills are chosen in the workflow files; '
+    + '"The agents\' skills" in docs/guide/configuration.md says where each role\'s list goes now. Delete the file to end this warning.']);
+  const next = await serve({ SF_CONFIG_DIR: config, SF_STATE_DIR: state });
+  await (await connect(next)).close();
+  assert.equal(await stop(next), 0);
+  assert.deepEqual(earlier(next.output()), []);
 });
 
 test('sf serve starts with the shared settings\' list, an empty one too, when SF_PLAN_SKILL cannot be read, and keeps its method when the list goes; without a list it refuses to start', async () => {

@@ -31,15 +31,14 @@ import { choicesOf, engineOf, formOf, launchOf, launchSettingsOf, type WorkflowV
 import { jobLimitsOf, limitsOf, resolvedCap, type WorkflowViewJobLimits, type WorkflowViewLimits } from './dashboard-workflow-limits.js';
 import { declaredPlanner, declaredPolicy, declaredRevision, planningOf } from './dashboard-workflow-planning.js';
 import { DEFAULT_QUEUE_MIN_DISK_GB, DEFAULT_QUEUE_MIN_MEMORY_GB, defaultQueueMaxLoad } from './machine-resources.js';
-import { shownSharedSkills } from './planning-skills.js';
+import { shownChatGptList, type SkillList } from './planning-skills.js';
 import { configDir, loadRegistry, WORKSPACE_NAME_PATTERN, type WorkspaceEntry } from './registry.js';
 import { type Layer, type LoadedWorkflow, loadWorkflow, WorkflowError } from './workflow.js';
-import { isBackward, isCommandTransition, type Path, place } from './workflow-graph.js';
+import { isBackward, isCommandTransition, type Path, place, takesSkills } from './workflow-graph.js';
 import {
-  APPROVAL_STAGE, type Cap, type CapSetting, type FLOORS, isGroup, type Node, PATCH_FIELDS, PLAN_REVISION_STAGE, PLANNER_SESSION_STAGE, type Predicate, REQUEST_STAGE, SKILL_STEPS, type Status, type Step, TASK_CHECK_STAGE,
+  APPROVAL_STAGE, type Cap, type CapSetting, type FLOORS, isGroup, type Node, PATCH_FIELDS, PLAN_REVISION_STAGE, PLANNER_SESSION_STAGE, type Predicate, REQUEST_STAGE, type Status, type Step, TASK_CHECK_STAGE,
   type Template,
 } from './workflow-schema.js';
-import { readRoles, type RoleSkills, rolesOf } from './skill-roles.js';
 import { skillMembers } from './skills.js';
 import { settingsLabel, SHARED_FILE } from './workflow-source.js';
 import { screenshotsApply, type WorkspaceEngine } from './workspace-engine.js';
@@ -60,10 +59,9 @@ export type WorkflowViewFile = 'shared' | 'overlay';
 
 // A step as the page shows it. model and effort: the step's literal, or null, with where each comes
 // from (WorkflowViewSource); model_in and effort_in: the settings file that set the step's own value,
-// null for the template's and for a step without one; skills: what the step's launch uses, its own list (skills_from
-// step, skills_in the settings file that set it, null for the template's) or its role's from Settings >
-// Skills (role), null and no skill for a step whose launch uses none (SKILL_STEPS) and for simplify and
-// last_review without a list, which have no role; an effort or a lock
+// null for the template's and for a step without one; skills: what the step's launch uses, its list (skills_from
+// step, skills_in the settings file that set it, null for the template's); null and no skill for a step
+// without a list and for one whose launch uses none (takesSkills); an effort or a lock
 // that is not a plain name (PLAIN_NAME: a path, say)
 // and a model without a model ID's shape (MODEL_ID) are NOT_SHOWN instead; executor_kind: the executor binding's kind; when: the condition in words
 // (conditionText); escalate as the step declares it; optional and enabled with their defaults
@@ -103,7 +101,7 @@ export type WorkflowViewStep = {
   session: 'fresh' | { resume: string } | null;
   escalate: boolean | null;
   skills: string[];
-  skills_from: 'step' | 'role' | null;
+  skills_from: 'step' | null;
   skills_in: WorkflowViewFile | null;
   principles: string[];
   timeout_ms: number | null;
@@ -392,21 +390,13 @@ function stepsOf(node: Node, into = new Map<string, Step>()): Map<string, Step> 
 }
 
 // The workflow projected, the template's own steps (undefined when the loaded workflow has no
-// template layer: every step then counts as the template's, with its own condition), the settings
-// file that set a value of it and each role's skills.
-type Projected = { workflow: Template; template: ReadonlyMap<string, Step> | undefined; fileOf: (path: Path) => WorkflowViewFile | null; roles: RoleSkills };
+// template layer: every step then counts as the template's, with its own condition) and the settings
+// file that set a value of it.
+type Projected = { workflow: Template; template: ReadonlyMap<string, Step> | undefined; fileOf: (path: Path) => WorkflowViewFile | null };
 
-// The steps of SKILL_STEPS that may be without a list and have no role in Settings > Skills to show then.
-const NO_ROLE: readonly unknown[] = ['simplify', 'last_review'];
-
-// A step's skills (WorkflowViewStep): the reviewers' steps have their roles' names, the others with a role are the Implementer's.
-function skillsOf(value: Step, handler: string | undefined, path: Path, { fileOf, roles }: Projected): Pick<WorkflowViewStep, 'skills' | 'skills_from' | 'skills_in'> {
-  if (!(SKILL_STEPS as readonly unknown[]).includes(handler) || (value.skills === undefined && NO_ROLE.includes(handler))) {
-    return { skills: [], skills_from: null, skills_in: null };
-  }
-  return value.skills !== undefined ? { skills: [...value.skills], skills_from: 'step', skills_in: fileOf([...path, 'skills']) }
-    : { skills: [...roles[handler === 'claude_review' || handler === 'codex_gate' ? handler : 'implementer']], skills_from: 'role', skills_in: null };
-}
+// A step's skills (WorkflowViewStep): its list, where its launch takes skills.
+const skillsOf = (value: Step, path: Path, { workflow, fileOf }: Projected): Pick<WorkflowViewStep, 'skills' | 'skills_from' | 'skills_in'> => (
+  value.skills === undefined || !takesSkills(workflow, value) ? { skills: [], skills_from: null, skills_in: null } : { skills: [...value.skills], skills_from: 'step', skills_in: fileOf([...path, 'skills']) });
 
 function stepView(value: Step, path: Path, parent: string, projected: Projected): WorkflowViewStep {
   const { workflow, template, fileOf } = projected;
@@ -426,7 +416,7 @@ function stepView(value: Step, path: Path, parent: string, projected: Projected)
     model: modelOrNull(value.model) ?? null, model_from: sourceOf(value, 'model', workflow), model_in: ownIn('model'),
     effort: plainOrNull(value.effort) ?? null, effort_from: sourceOf(value, 'effort', workflow), effort_in: ownIn('effort'), when: value.when === undefined ? null : conditionText(value.when),
     session: value.session === undefined ? null : sessionCopy(value.session), escalate: value.escalate ?? null,
-    ...skillsOf(value, action?.handler, path, projected), principles: [...(value.principles ?? [])], timeout_ms: value.timeout_ms ?? null,
+    ...skillsOf(value, path, projected), principles: [...(value.principles ?? [])], timeout_ms: value.timeout_ms ?? null,
     budget: value.budget === undefined ? null : budgetCopy(value.budget),
     optional: value.optional ?? false, enabled: value.enabled ?? true, enabled_in: fileOf([...path, 'enabled']), floor: value.floor ?? null, command: value.command ?? null, lock: plainOrNull(value.lock) ?? null,
     ports: [...(value.ports ?? [])],
@@ -592,7 +582,7 @@ function nodeDefinition(value: Node): Definition {
 
 // The Definition pane's document: the limits, the declared budget of rule files (planning.rules_max_bytes), the plan check's declared policy, the plan
 // revision's declared patch, the plan approval's declared mode, the plan source and the planner's declared skills (declaredPolicy, declaredRevision, declaredPlanner,
-// as planning.task_check, planning.plan_revision, planning.approval, planning.request and planning.planner_session, when a settings file sets them), the flow (stepDefinition), the transitions, and
+// as planning.task_check, planning.plan_revision, planning.approval, planning.request and planning.planner_session, when a settings file or, for skills, the template sets them), the flow (stepDefinition), the transitions, and
 // the bindings as their names, kinds and handlers (no action settings, no command bodies or credentials).
 function definition(workflow: Template, edges: WorkflowViewTransition[], shownLimits: WorkflowViewLimits): Definition {
   const { executors = {}, actions = {}, commands = {} } = workflow.bindings;
@@ -695,17 +685,18 @@ const changedIn = (workspace: string): { changed: WorkflowViewFile; below: reado
 // (loaded.layers()), with the template's planning, its caps resolved from the workspace's registry
 // entry and the plan check's policy with the values it inherits from sf serve's Config
 // (workflowCheckSettings), the settings referenced with their values and sources (settingsOf), the
-// limits the next job gets (jobLimitsOf) and each transition's cap resolved by them. A value a settings file set names that file (settingsFileOf). roles:
-// each role's skills, which a step without a list of its own uses. choices (choicesOf) come from the
+// limits the next job gets (jobLimitsOf) and each transition's cap resolved by them. A value a settings
+// file set names that file (settingsFileOf). choices (choicesOf) come from the
 // layer under the file the page changes (changedIn), by the same functions; without layers there
 // are none. The Workflow page's read and the editor's Preview and Save (src/workflow-overlay.ts)
-// answer the same projection. entry: undefined with SHARED_FILE as the workspace. sharedSkills: the
-// shared settings file's list for the planner, which is ChatGPT's whether or not that file takes part in
-// the workspace; undefined without one, and with SHARED_FILE, whose loaded workflow has it (planningOf).
+// answer the same projection. entry: undefined with SHARED_FILE as the workspace. chatGpt: the
+// planner's list of the shared settings file, else of the template (shownChatGptList), which is ChatGPT's
+// whether or not that file takes part in the workspace; undefined without one, and with SHARED_FILE,
+// whose loaded workflow has it (planningOf).
 // Where the capture of the factory's dashboard cannot run, SHARED_FILE included, the nodes, the YAML,
 // its lines and the settings have nothing of its step (withoutCapture).
 export function projectWorkflowView(
-  workspace: string, loaded: LoadedWorkflow, entry: WorkspaceEntry | undefined, config: WorkflowViewConfig, roles: RoleSkills = rolesOf(undefined), sharedSkills?: readonly string[],
+  workspace: string, loaded: LoadedWorkflow, entry: WorkspaceEntry | undefined, config: WorkflowViewConfig, chatGpt?: SkillList,
 ): WorkflowViewProjection {
   const { workflow } = loaded;
   const captures = screenshotsApply({ name: workspace, ...(entry?.product === undefined ? {} : { product: entry.product }) });
@@ -717,9 +708,9 @@ export function projectWorkflowView(
   const edges = transitionsOf(workflow, jobLimits);
   const shownLimits = limitsOf(workflow.limits);
   const yaml = stringify(definition(drawn, edges, shownLimits), { indent: 2, lineWidth: 0 });
-  const projected: Projected = { workflow, template: templateLayer === undefined ? undefined : stepsOf(templateLayer.workflow.flow), fileOf: settingsFileOf(loaded), roles };
+  const projected: Projected = { workflow, template: templateLayer === undefined ? undefined : stepsOf(templateLayer.workflow.flow), fileOf: settingsFileOf(loaded) };
   const valuesOf = (of: Projected): Pick<WorkflowViewProjection, 'nodes' | 'planning'> => ({
-    planning: of.workflow.planning === undefined ? null : planningOf(of.workflow.planning, entry, workflowCheckSettings(config), of.fileOf, roles, sharedSkills),
+    planning: of.workflow.planning === undefined ? null : planningOf(of.workflow.planning, entry, workflowCheckSettings(config), of.fileOf, chatGpt),
     nodes: nodesOf(of.workflow.flow, ['flow'], null, of).filter((node) => captures || !isCapture(node)),
   });
   const values = valuesOf(projected);
@@ -745,7 +736,7 @@ async function selection(workspace: string, configRoot: string, entry: Workspace
     }
     return { workspace, state: 'invalid', diagnostic: diagnosticOf(error, workspace) };
   }
-  return projectWorkflowView(workspace, loaded, entry, config, await readRoles(config.stateDir ?? stateDir()), entry && await shownSharedSkills(configRoot));
+  return projectWorkflowView(workspace, loaded, entry, config, entry && await shownChatGptList(configRoot));
 }
 
 // The workspace the page shows when none is named: this one when it is registered, else the first.

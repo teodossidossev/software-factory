@@ -174,8 +174,9 @@ test('setIn names the file that set a value: the template, the shared file, the 
     [pathOf(workflow, 'commit', 'action'), CLASSIC], [pathOf(workflow, 'implement', 'effort'), SHARED], [pathOf(workflow, 'implement', 'model'), OWN], [pathOf(workflow, 'fix', 'model'), TASK],
     [pathOf(workflow, 'polish', 'action'), SHARED], [pathOf(workflow, 'polish', 'model'), OWN],
     [planned('approval', 'mode'), SHARED], [planned('approval', 'label'), CLASSIC], [planned('task_check', 'claude', 'model'), SHARED], [planned('task_check', 'claude', 'effort'), OWN],
+    [pathOf(workflow, 'implement', 'skills'), CLASSIC], [planned('planner_session', 'skills'), CLASSIC],
     // Omitted, a default filled in, no field at all.
-    [pathOf(workflow, 'implement', 'skills'), undefined], [['limits', 'calibrated_budget'], undefined], [['constructor'], undefined],
+    [pathOf(workflow, 'simplify', 'skills'), undefined], [['limits', 'calibrated_budget'], undefined], [['constructor'], undefined],
   ] as const) {
     assert.equal(setIn(path), label, path.join('.'));
   }
@@ -331,9 +332,29 @@ test('the planning\'s four skill lists: from the shared file, each replaced whol
   assert.deepEqual(files(merged), [OWN, SHARED, OWN, OWN]);
   const check = planning(merged.workflow, 'task_check');
   assert.deepEqual([check.executor, check.claude?.model, check.codex?.effort, planning(merged.workflow, 'plan_revision').rounds], ['both', 'common', 'low', 2]);
-  // No list anywhere: no field, no file.
+  // No list of a settings file: the template's for the planner, and no field and no file elsewhere.
   const plain = await loadWorkflow('app', await settings());
-  assert.deepEqual([lists(plain.workflow), files(plain)], [PLANNED.map(() => undefined), PLANNED.map(() => undefined)]);
+  assert.deepEqual([lists(plain.workflow), files(plain)], [[undefined, undefined, undefined, ['grilling', 'prototype']], [undefined, undefined, undefined, CLASSIC]]);
+});
+
+test('a step given to an executor that takes no skills: the template\'s list there is passed over, a list of the shared file, the workspace\'s or the Task is refused, also when it repeats the template\'s', async () => {
+  const gemini = ['bindings:', '  executors:', '    gemini: {kind: agent, handler: gemini}', '  actions:', '    codex_gate: {executor: gemini, handler: codex_gate}'];
+  const bound = (base: string, list = ''): string => file(base, ...gemini, 'steps:', `  codex_gate: {executor: gemini${list}}`);
+  const listed = file('classic', 'steps:', '  codex_gate: {skills: [code-review]}');
+  const refusal = 'steps.codex_gate.skills: Only a Claude or Codex agent step takes skills.';
+  for (const [shared, own] of [[bound('classic'), undefined], [undefined, bound('classic')], [file('classic'), bound('shared')]] as Array<[string | undefined, string | undefined]>) {
+    const { workflow } = await loadWorkflow('app', await settings(shared, own));
+    assert.deepEqual([stepOf(workflow, 'codex_gate').skills, stepOf(workflow, 'claude_review').skills], [undefined, ['code-review']]);
+  }
+  // A workspace that gives the step back to Codex has the template's list again.
+  const back = file('shared', 'bindings:', '  actions:', '    codex_gate: {executor: codex, handler: codex_gate}', 'steps:', '  codex_gate: {executor: codex}');
+  assert.deepEqual(stepOf((await loadWorkflow('app', await settings(bound('classic'), back))).workflow, 'codex_gate').skills, ['code-review']);
+  const [shared, own] = [bound('classic', ', skills: [code-review]'), bound('shared', ', skills: [code-review]')];
+  assert.deepEqual(await failure(async () => loadWorkflow('app', await settings(shared))), [`${at(SHARED, shared, 'skills')}: ${refusal}`]);
+  assert.deepEqual(await failure(async () => loadWorkflow('app', await settings(file('classic'), own))), [`${at(OWN, own, 'skills')}: ${refusal}`]);
+  assert.deepEqual(await failure(async () => loadWorkflow('app', await settings(bound('classic')), taskOf('overrides: codex_gate:skills=code-review'))), [`${TASK}: overrides entry 1: Only a Claude or Codex agent step takes skills.`]);
+  // The shared file's list was fine until the workspace gave the step away: cited where it did.
+  assert.deepEqual(await failure(async () => loadWorkflow('app', await settings(listed, bound('shared')))), [`${at(OWN, bound('shared'), 'executor: gemini}')}: steps.codex_gate.executor: Only a Claude or Codex agent step takes skills.`]);
 });
 
 test('the planning\'s skills are among the installed ones: a wrong name is refused by its place at its file and field, in the shared file also where the workspace\'s list replaces it; the plan check\'s policy is read whatever is installed', async () => {

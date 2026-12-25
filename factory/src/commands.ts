@@ -6,6 +6,7 @@
 // (src/ipc-handlers.ts) looks the command up in it, checks the arguments with the same checkArgs,
 // applies the update gate and calls run. The CLI shows the answer with answerLines, at the end.
 import { parseArgs } from 'node:util';
+import type { ToInstall } from './auto-update.js';
 import type { Digests } from './digest-run.js';
 import { COORDINATOR_ANSWERS, COORDINATOR_COMMANDS } from './coordinator.js';
 import { FactoryError } from './errors.js';
@@ -18,7 +19,7 @@ import { localTime } from './local-time.js';
 import { NORMS_ANSWERS, NORMS_COMMANDS } from './norms.js';
 import { SHA256 } from './plan-approval.js';
 import { MAX_RUNNING, MIN_RUNNING, ON_LIMIT_RULES, type QueueView, type RunQueue } from './queue.js';
-import { landingUpdatesOff, loadRegistry, WORKSPACE_NAME_DESCRIPTION, WORKSPACE_NAME_PATTERN } from './registry.js';
+import { landingUpdates, loadRegistry, WORKSPACE_NAME_DESCRIPTION, WORKSPACE_NAME_PATTERN } from './registry.js';
 import { CHECKS_ANSWERS, CHECKS_COMMANDS } from './rule-checks.js';
 import type { Setup } from './setup.js';
 import { ROLES } from './skill-roles.js';
@@ -50,6 +51,8 @@ export interface Serve {
   setup: Setup;
   // The port the MCP endpoint bound; undefined until it listens.
   mcpPort(): number | undefined;
+  // What sf serve has landed and not installed yet (AutoUpdate.waiting); undefined: nothing, or no automatic update.
+  toInstall?: () => Promise<ToInstall | undefined>;
   // The local CLI socket handler's authority for sf decision resolve and sf decide (src/ipc-handlers.ts);
   // absent for every other caller.
   decisionAuthority?: DecisionAuthority;
@@ -105,15 +108,16 @@ export const COMMANDS = {
   // sf queue: the run queue of sf serve.
   queueList: {
     name: 'queue list', args: [], openWhileUpdating: true,
-    description: 'The run queue: the limit of jobs at once, the running count, held or not (by hand, or by a job parked on a usage limit), the rule at a limit\'s reset, and the queued tickets in order with what each waits for, and the starts that failed',
-    // landing_updates_off only while it applies, by the registry as it is now; one that cannot be read
-    // (logged) leaves the line out and the queue still shown.
+    description: 'The run queue: the limit of jobs at once, the running count, held or not (by hand, or by a job parked on a usage limit), what the factory has landed and not installed yet and what that waits for, the rule at a limit\'s reset, and the queued tickets in order with what each waits for, and the starts that failed',
+    // landing_updates_off and to_install only while they apply, by the registry as it is now; a registry or a look
+    // of the automatic update that fails (logged) leaves its line out and the queue still shown.
     run: async (s) => {
-      const off = await loadRegistry().then(landingUpdatesOff, (error: unknown) => {
-        console.error(`sf queue list: whether the landing updates are off is not known: ${error instanceof Error ? error.message : String(error)}`);
-        return false;
-      });
-      return { ...(await s.queue.view()), ...(off ? { landing_updates_off: true } : {}) };
+      const logUnknown = (what: string) => (error: unknown): undefined => {
+        console.error(`sf queue list: ${what} is not known: ${error instanceof Error ? error.message : String(error)}`);
+      };
+      const updates = await loadRegistry().then(landingUpdates, logUnknown('whether the landing updates are off'));
+      const toInstall = updates === 'on' ? await s.toInstall?.().catch(logUnknown('what is not installed yet')) : undefined;
+      return { ...(await s.queue.view()), ...(updates === 'off' ? { landing_updates_off: true } : {}), ...(toInstall !== undefined ? { to_install: toInstall } : {}) };
     },
   },
   queueAdd: {
@@ -324,6 +328,17 @@ export const COMMANDS = {
   serveBusy: {
     name: 'serve-busy', args: [], openWhileUpdating: true,
     run: async (s) => ({ checks: s.checks.running(), handovers: s.execution.handoversRunning() }),
+  },
+  // sf update --auto after a failure (src/auto-update.ts): a free queue held with the reason; a held one stays as it is, in the same
+  // step. Answers with the reason in force. A name of the queue group, so the pages hear of it as of every queue command.
+  queueHoldFree: {
+    name: 'queue hold-free', args: ['<reason>'],
+    run: (s, [reason = '']) => s.queue.changeHold((hold) => {
+      if (!hold.held) {
+        [hold.held, hold.hold_reason] = [true, reason];
+      }
+      return { held: true, hold_reason: hold.hold_reason };
+    }),
   },
   // sf digest --now and sf digest.
   digestRun: {
@@ -553,15 +568,17 @@ function resultLines(result: Result): string[] {
   return Object.entries(result).map(([key, value]) => `${key}: ${show(value)}`);
 }
 
-// sf queue list: the limit, the running count, held or not, the landing updates when they are off, the
-// entries in order with what each waits for, the next one to start and the starts that failed.
-function queueLines(view: QueueView & { landing_updates_off?: true }): string[] {
+// sf queue list: the limit, the running count, held or not, the landing updates when they are off, else what is
+// not installed yet, the entries in order with what each waits for, the next one to start and the starts that failed.
+function queueLines(view: QueueView & { landing_updates_off?: true; to_install?: ToInstall }): string[] {
+  const due = view.to_install;
   const ref = (row: { workspace: string; ticket: string }): string => `${row.workspace}/${row.ticket}`;
   const lines = [
     `limit: ${view.max_running} job${view.max_running === 1 ? '' : 's'} at once`,
     `running: ${view.running}`,
     `held: ${view.held ? `yes${view.hold_reason !== null ? ` (${view.hold_reason})` : ''}` : 'no'}`,
     ...(view.landing_updates_off === true ? ['Landing updates are off.'] : []),
+    ...(due !== undefined ? [`Not installed yet: ${due.tickets.join(', ')}, landed since ${localTime(due.since)?.slice(0, 16) ?? due.since}; ${due.waits_for ?? 'the update starts now'}.`] : []),
     // The limit hold: parked jobs hold the queue, whatever the hold by hand.
     ...(view.limit_hold !== null ? [`usage limit: ${view.limit_hold.parked} parked job${view.limit_hold.parked === 1 ? ' holds' : 's hold'} the queue${view.limit_hold.resets_at !== null ? `, resets at ${localTime(view.limit_hold.resets_at)}` : ''}`] : []),
     `on limit reset: ${view.on_limit}`,

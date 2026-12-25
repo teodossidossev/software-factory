@@ -18,17 +18,17 @@ const SRC = fileURLToPath(new URL('../../src/', import.meta.url));
 // The commands of src/ that are not literals, as `file: argument text` (file relative to src/).
 // Every one of them is checked not to be Git by review: adding to this list is a reviewed change.
 const COMPUTED: readonly string[] = [
-  'update.ts: file',
+  // sf update's npm.
+  'update-command.ts: file',
   'service.ts: file',
   'notify.ts: executable',
   'runner-process.ts: process.execPath',
-  // The automatic landing's updater (SF-405, spawnLandingUpdater): this Node on the factory's own CLI, sf update --landing <id>, never git.
-  'update.ts: process.execPath',
+  // The factory's own update (startUpdater): this Node on the factory's own CLI, sf update --auto, never git.
+  'auto-update.ts: process.execPath',
   // The tunnel script (scripts/sf-tunnel.sh or SF_TUNNEL_SCRIPT), sf serve's child.
   'tunnel.ts: script',
-  // sf update's smoke of the new code (this install's bin/sf), and the automatic landing's installed smoke after a restart by hand.
+  // sf update's smoke of the new code (this install's bin/sf).
   'update-command.ts: sf',
-  'auto-land-serve.ts: serve.sf',
   // The gate's Codex unwrapped (SF_CODEX or codex on PATH; the wrapped one goes through spawnSeccomped).
   'gate.ts: options.codexPath',
   'gate.ts: codexPath',

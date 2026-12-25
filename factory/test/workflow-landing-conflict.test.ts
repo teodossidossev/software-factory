@@ -151,7 +151,7 @@ test('a conflict turn that leaves markers stops the job (mr_conflict) with its b
     mergesIntoMain(w, ready.prepared_commit!);
     await w.land.pass();
     const record = await recordOf(w, landingOf(ready));
-    assert.deepEqual([record.status, record.result?.code, w.fake.mrs.map((mr) => [mr.number, mr.state])], ['finished', 'auto_land_update_off', [[1, 'merged']]], w.notes.join('\n'));
+    assert.deepEqual([record.status, record.result?.code, w.fake.mrs.map((mr) => [mr.number, mr.state])], ['finished', 'landed', [[1, 'merged']]], w.notes.join('\n'));
   });
 });
 
@@ -267,7 +267,7 @@ for (const [name, title, cut, stop, resume] of [
       assert.deepEqual([turns.length, resumed(turns[3]!), CONFLICT.test(turns[3]!.prompt)], [6, turns[0]!.sessionId, true]);
       mergesIntoMain(w, ready.prepared_commit!);
       await w.land.pass();
-      assert.deepEqual([(await recordOf(w, landingOf(ready))).result?.code, w.fake.mrs.map((mr) => [mr.number, mr.state])], ['auto_land_update_off', [[1, 'merged']]], w.notes.join('\n'));
+      assert.deepEqual([(await recordOf(w, landingOf(ready))).result?.code, w.fake.mrs.map((mr) => [mr.number, mr.state])], ['landed', [[1, 'merged']]], w.notes.join('\n'));
     });
   });
 }

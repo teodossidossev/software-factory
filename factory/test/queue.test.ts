@@ -14,8 +14,6 @@ import { createQueueResourceCheck, GB, RESOURCE_RECHECK_MS, type ResourceSample 
 import type { Config } from '../src/config.js';
 import { FactoryError } from '../src/errors.js';
 import { type ExclusiveScope, Execution } from '../src/execution.js';
-import { landingId, listLandings, writeLanding } from '../src/execution/auto-land.js';
-import { type LandingHolds, landingHolds, ownHold, serveStartHolds } from '../src/execution/auto-land-holds.js';
 import { type Job, type JobState, JobStore, LIMIT_RETRY_MS, now } from '../src/jobs.js';
 import { localTime } from '../src/local-time.js';
 import type { Notification } from '../src/notify.js';
@@ -173,8 +171,6 @@ const queued = async (w: World): Promise<string[]> => (await w.store.read()).ent
 const setState = async (w: World, workspace: string, ticket: string, state: JobState): Promise<void> => {
   await w.jobs.write({ ...(await w.jobs.read(workspace, ticket))!, state });
 };
-// The automatic landing's hold operations on the world's queue (RunQueue.changeHold).
-const holds = (w: World): LandingHolds => landingHolds(w.queue);
 const settle = async (queue: RunQueue): Promise<void> => {
   await queue.schedule();
   await queue.idle();
@@ -974,124 +970,6 @@ test('hold and release; a deleted or archived Task file and a start by hand drop
   assert.deepEqual(w.execution.starts, []);
   assert.deepEqual((await w.store.read()).errors, []);
   assert.deepEqual([(await w.queue.view()).held, (await w.queue.view()).hold_reason], [false, null]);
-});
-
-test('SF-405: the landing\'s own hold is taken on a free queue only and released only while still its own, in one step of the chain; a user\'s hold is never changed or released, one placed meanwhile included', TIMEOUT, async () => {
-  const w = await world('queue-own-hold');
-  const own = 'auto_land:app/L-1 0123456789ab holds the run queue until its update\'s outcome is applied';
-  const state = async (): Promise<[boolean, string | null]> => [(await w.queue.view()).held, (await w.queue.view()).hold_reason];
-  // A user's hold before the landing: the landing takes none and releases nothing.
-  await w.queue.hold('mine');
-  assert.equal(await holds(w).holdIfFree(own), 'other');
-  assert.equal(await holds(w).releaseIfOwn(own), false);
-  assert.deepEqual(await state(), [true, 'mine']);
-  await w.queue.release();
-  // Taken on the free queue; asked again it is its own; released once (idempotent).
-  assert.deepEqual([await holds(w).holdIfFree(own), await holds(w).holdIfFree(own)], ['taken', 'own']);
-  assert.deepEqual([await holds(w).releaseIfOwn(own), await holds(w).releaseIfOwn(own)], [true, false]);
-  assert.deepEqual(await state(), [false, null]);
-  // A user's hold placed between the landing's read and its release, in either order on the chain, survives.
-  for (const userFirst of [true, false]) {
-    assert.equal(await holds(w).holdIfFree(own), 'taken');
-    // Both asked at once: the chain runs them in the order asked.
-    const first = userFirst ? w.queue.hold('mine') : holds(w).releaseIfOwn(own);
-    const second = userFirst ? holds(w).releaseIfOwn(own) : w.queue.hold('mine');
-    assert.deepEqual([await first, await second], userFirst ? [{ held: true, hold_reason: 'mine' }, false] : [true, { held: true, hold_reason: 'mine' }]);
-    assert.deepEqual(await state(), [true, 'mine']);
-    assert.equal(await holds(w).releaseIfOwn(own), false);
-    await w.queue.release();
-  }
-});
-
-test('SF-405: sf serve\'s start with a landing still updating, whatever its result (none yet, restart_pending, or a failure not applied yet: serve_not_started, smoke_failed), schedules nothing before the landing\'s own hold exists', TIMEOUT, async () => {
-  for (const result of [{ code: 'restart_pending', reason: 'Restart it.' }, null, { code: 'serve_not_started', reason: 'No answer.' }, { code: 'smoke_failed', reason: 'Failed.' }]) {
-    let landingHolds = false; // as in sf serve (src/cli-main.ts): the queue starts nothing until serveStartHolds ran
-    const w = await world(`queue-restart-pending-${result?.code ?? 'running'}`, { updating: () => !landingHolds });
-    const key = { workspace: 'software-factory', ticket: 'SF-1', created_at: '2026-12-13T10:00:00.000Z', iteration: 1, sha: 'a'.repeat(40) };
-    const id = landingId(key);
-    await writeLanding(w.env.state, id, {
-      key, status: 'updating', ready_at: key.created_at, retries: 0, check_deadline: null, update_deadline: null, update_started_at: key.created_at, request_id: null,
-      merge_commit: null, archive_dir: null, mr: null, updater: { pid: 1, start: 'x' }, steps: { 'npm run build': 0 }, result,
-    });
-    await plan(w, 'R-1');
-    await w.queue.add('app', 'R-1');
-    await settle(w.queue);
-    assert.deepEqual([w.execution.starts, (await w.queue.view()).held], [[], false]);
-    landingHolds = (await serveStartHolds(await listLandings(w.env.state), (await w.store.read()).hold_reason, holds(w)), true);
-    await settle(w.queue);
-    assert.deepEqual([w.execution.starts, (await w.queue.view()).held, (await w.queue.view()).hold_reason], [[], true, ownHold({ key }, id)]);
-    assert.deepEqual(await queued(w), ['app/R-1']);
-  }
-});
-
-test('SF-405: a rolled-back update (the updating marker gone, update_failed not applied yet) starts no queued job: the landing\'s own hold, taken before the spawn, stays until the swap to the failure hold', TIMEOUT, async () => {
-  let marked = true; // the updating marker of the landing's sf update
-  const w = await world('queue-rollback-hold', { updating: () => marked });
-  const own = 'auto_land:app/L-1 0123456789ab holds the run queue until its update\'s outcome is applied', failure = 'auto_land:app/L-1 The automatic landing\'s update update_failed: x';
-  assert.equal(await holds(w).holdIfFree(own), 'taken'); // the automatic landing, before it spawns the updater
-  await plan(w, 'B-1');
-  await w.queue.add('app', 'B-1');
-  marked = false; // the rollback's hand-back removes the marker before the outcome is recorded and applied
-  await settle(w.queue);
-  assert.deepEqual([w.execution.starts, (await w.store.read()).hold_reason], [[], own]);
-  assert.equal(await holds(w).replaceHoldIfOwn(own, failure), 'replaced'); // the pass applies update_failed
-  await settle(w.queue);
-  assert.deepEqual([w.execution.starts, (await w.store.read()).hold_reason, await queued(w)], [[], failure, ['app/B-1']]);
-});
-
-test('SF-405: a failed smoke swaps the landing\'s own hold for the failure hold in one step with no queue pass: no queued job starts in between; a user\'s hold stays; a free queue takes it', TIMEOUT, async () => {
-  const w = await world('queue-swap-hold');
-  const own = 'auto_land:app/L-1 0123456789ab holds the run queue until its update\'s outcome is applied', failure = 'auto_land:app/L-1 The automatic landing\'s update smoke_failed: x';
-  await plan(w, 'S-1');
-  assert.equal(await holds(w).holdIfFree(own), 'taken');
-  await w.queue.add('app', 'S-1');
-  await settle(w.queue);
-  assert.deepEqual(w.execution.starts, []);
-  // Every state written and every pass asked during the swap: held throughout, no pass.
-  const written: Array<[boolean, string | null]> = [];
-  const write = w.store.write.bind(w.store);
-  w.store.write = async (queue) => {
-    written.push([queue.held, queue.hold_reason]);
-    return write(queue);
-  };
-  let passes = 0;
-  const schedule = w.queue.schedule.bind(w.queue);
-  w.queue.schedule = () => ((passes += 1), schedule());
-  assert.equal(await holds(w).replaceHoldIfOwn(own, failure), 'replaced');
-  assert.equal(await holds(w).replaceHoldIfOwn(own, failure), 'replaced'); // a replay: the failure's already
-  await new Promise((resolve) => setImmediate(resolve));
-  assert.deepEqual([written, passes, w.execution.starts], [[[true, failure], [true, failure]], 0, []]);
-  w.queue.schedule = schedule;
-  w.store.write = write;
-  // A user's hold stays as it is; on a free queue the failure hold is taken.
-  await w.queue.hold('mine');
-  assert.deepEqual([await holds(w).replaceHoldIfOwn(own, failure), (await w.store.read()).hold_reason], ['other', 'mine']);
-  await w.queue.release();
-  await w.queue.idle();
-  w.execution.starts.length = 0;
-  assert.deepEqual([await holds(w).replaceHoldIfOwn(own, failure), (await w.store.read()).hold_reason], ['taken', failure]);
-});
-
-test('SF-405: sf serve\'s start releases a hold left by an interrupted finish (the record finished or gone) while it is still the landing\'s own; a user\'s hold stays', TIMEOUT, async () => {
-  const w = await world('queue-stale-hold');
-  const key = { workspace: 'software-factory', ticket: 'SF-1', created_at: '2026-12-13T10:00:00.000Z', iteration: 1, sha: 'a'.repeat(40) };
-  const id = landingId(key);
-  await writeLanding(w.env.state, id, {
-    key, status: 'finished', ready_at: key.created_at, retries: 0, check_deadline: null, update_deadline: null, update_started_at: key.created_at, request_id: null,
-    merge_commit: null, archive_dir: null, mr: null, updater: { pid: 1, start: 'x' }, steps: { 'npm run build': 0, smoke: 0 }, result: { code: 'updated', reason: 'Updated.' },
-  });
-  for (const [before, after] of [[ownHold({ key }, id), null], ['mine', 'mine']] as const) {
-    await w.queue.hold(before);
-    await serveStartHolds(await listLandings(w.env.state), (await w.store.read()).hold_reason, holds(w));
-    assert.equal((await w.store.read()).hold_reason, after);
-    await w.queue.release();
-  }
-  // The landing's own hold read, then the user's hold placed before the release: the user's stays.
-  await w.queue.hold(ownHold({ key }, id));
-  const read = (await w.store.read()).hold_reason;
-  const userMeanwhile = { holdIfFree: (reason: string) => holds(w).holdIfFree(reason), releaseIfOwn: async (reason: string) => (await w.queue.hold('mine'), holds(w).releaseIfOwn(reason)) };
-  await serveStartHolds(await listLandings(w.env.state), read, userMeanwhile);
-  assert.deepEqual([read, (await w.store.read()).hold_reason], [ownHold({ key }, id), 'mine']);
 });
 
 test('the queue survives a restart (entries, limit, held); a ticket out of the queue whose start was cut off is never started again; concurrent passes start a ticket once', TIMEOUT, async () => {

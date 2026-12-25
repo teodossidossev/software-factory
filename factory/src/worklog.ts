@@ -152,6 +152,11 @@ export class Worklog {
     return this.#running !== null;
   }
 
+  // Whether the worklogs of a day are being written to Jira.
+  get writing(): boolean {
+    return this.#writing.size > 0;
+  }
+
   // The running run's end (tests and sf serve's stop), at once when none runs.
   async settled(): Promise<void> {
     await this.#running?.done;

@@ -15,7 +15,7 @@ import { readdir } from 'node:fs/promises';
 import { basename, dirname } from 'node:path';
 import { landingEligibility } from './execution/auto-land-eligibility.js';
 import { changeProof, commandProved } from './execution/auto-land-evidence.js';
-import { type LandingRecord, landingId, type listLandings, OWNING_STATUSES, UPDATE_OFF_CODE } from './execution/auto-land.js';
+import { type LandingRecord, landingId, LANDED_CODE, type listLandings, OWNING_STATUSES } from './execution/auto-land.js';
 import type { DashboardSetup } from './dashboard.js';
 import type { Job, JobState, JobStore } from './jobs.js';
 import { deliveryEvidence } from './ready-to-test.js';
@@ -58,12 +58,12 @@ const ARCHIVED_STAMP = /^\d{8}T\d{6}Z$/u;
 export const archivedRunDir = (name: string, ticket: string): boolean => name.startsWith(`${ticket}.`) && ARCHIVED_STAMP.test(name.slice(ticket.length + 1));
 
 const FULL_OID = /^[0-9a-f]{40}([0-9a-f]{24})?$/u;
-// The update's outcomes that end a landing with the install updated (src/update.ts runLandingUpdate).
+// Only landings of an earlier version went on with an update of the install after the archive: a record of one has the update's
+// start (update_started_at) and did not end with landed. Its rail shows the update's step.
+const withUpdate = (record: LandingRecord | undefined): boolean => record !== undefined && record.update_started_at !== null && record.result?.code !== LANDED_CODE;
+// The outcomes of such an update: the install updated, or a failure (it held the run queue).
 const UPDATED_CODES: readonly string[] = ['updated', 'up_to_date'];
-// The update's outcomes that hold the run queue (auto-land.ts HOLD_CODES).
 const UPDATE_FAILED_CODES: readonly string[] = ['update_failed', 'rollback_failed', 'smoke_failed', 'serve_not_started', 'update_interrupted'];
-// Whether the landing ends at its archive, without an update (auto_land_update false).
-const updateSkipped = (record: LandingRecord | undefined): boolean => record?.result?.code === UPDATE_OFF_CODE;
 // The states of a job whose dispatched recovery the factory still runs.
 const RECOVERING_STATES: readonly JobState[] = ['starting', 'working', 'awaiting_review', 'preparing_mr', 'waiting_limit'];
 const log = (job: Pick<Job, 'workspace' | 'ticket'>, what: string, error: unknown): void => console.error(`${job.workspace}/${job.ticket}: the Merge request screen cannot read ${what}: ${error instanceof Error ? error.message : String(error)}`);
@@ -308,7 +308,7 @@ const TEST_STEPS: Readonly<Record<CheckProof, { label: string; detail: string | 
 };
 
 // The rail of a run the factory lands: the proof, the MR text, the base, the push and the merge
-// request, the merge, the archive and the update (no such step when the landing skipped it), from the
+// request, the merge and the archive, then the update of a landing that had one (withUpdate), from the
 // job, its log and its landing record.
 function steps(job: Job, input: { tests: CheckProof; mrText: boolean; facts: LogFacts; record: LandingRecord | undefined; recovering: boolean }): LandingStep[] {
   const { facts, record } = input;
@@ -338,14 +338,14 @@ function steps(job: Job, input: { tests: CheckProof; mrText: boolean; facts: Log
       detail: released && pushed ? result.reason : record?.status === 'retry_wait' ? `The merge check ${facts.mergeCheck === 'timed_out' ? 'timed out' : 'failed'}; it runs once more on a calm machine.` : null,
     },
     { label: 'Archive the job and its Task', done: archived },
-    ...(updateSkipped(record) ? [] : [{
+    ...(withUpdate(record) ? [{
       label: updated ? 'Factory updated' : 'Update the factory', done: updated, failed: updateFailed,
       detail: updateProgress(record, updated, updateFailed ? result.reason : null),
-    }]),
+    }] : []),
   ]);
 }
 
-// The update's phases and the steps of the record (src/update.ts runLandingUpdate's onStep names) each
+// The phases of such an update and the steps of the record (each a command, restart or smoke) each
 // ends with: the pull, the build (npm ci when the lockfile changed, the build, the typecheck: the
 // typecheck ends it), the restart and the installed smoke.
 const UPDATE_PHASES: ReadonlyArray<{ word: string; steps: (name: string) => boolean; last: (name: string) => boolean }> = [
@@ -409,7 +409,7 @@ export async function deliveryView(jobs: JobStore, job: Job, setup: DeliverySetu
   }
   return {
     auto_land: autoLand,
-    update_pending: record !== undefined && record.archive_dir !== null && record.status !== 'finished' && !updateSkipped(record),
+    update_pending: record !== undefined && record.archive_dir !== null && record.status !== 'finished' && withUpdate(record),
     mode, reason, test_passed_at: proof.test_passed_at, conflict_files: facts.conflicted,
     steps: mode === 'automatic' ? steps(job, { tests: proof.evidence.tests, mrText: read.mrText, facts, record: owning || recovering ? record : undefined, recovering }) : [],
     evidence: proof.evidence,
@@ -419,7 +419,7 @@ export async function deliveryView(jobs: JobStore, job: Job, setup: DeliverySetu
 // The delivery of an archived run: job is its record with ticket the archived directory's name (the
 // job store reads that directory by it), record the landing record whose archive_dir is that
 // directory and whose key is the run's (undefined: landed by hand). Automatic with that record, its
-// rail through the update (or its archive, when the update was skipped); manual without one. Only the
+// rail through its archive (or the update, when it had one); manual without one. Only the
 // archive's own files and the record are read: no registry, no newer run of the ticket.
 export async function archivedDelivery(jobs: JobStore, job: Job, read: { events: string; record: LandingRecord | undefined; mrText: boolean }): Promise<DeliveryView> {
   const record = read.record;
@@ -427,7 +427,7 @@ export async function archivedDelivery(jobs: JobStore, job: Job, read: { events:
   const proof = await proofs(jobs, job, null);
   return {
     auto_land: record !== undefined,
-    update_pending: record !== undefined && record.status !== 'finished' && !updateSkipped(record),
+    update_pending: record !== undefined && record.status !== 'finished' && withUpdate(record),
     mode: record === undefined ? 'manual' : 'automatic',
     reason: null, test_passed_at: proof.test_passed_at, conflict_files: facts.conflicted,
     steps: record === undefined ? [] : steps(job, { tests: proof.evidence.tests, mrText: read.mrText, facts, record, recovering: false }),

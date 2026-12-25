@@ -4,18 +4,24 @@
 // records on disk as the real one does (pause, resume, serve-busy), each job's behaviour scripted.
 import assert from 'node:assert/strict';
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { chmod, cp, mkdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { join } from 'node:path';
-import { test } from 'node:test';
+import { mock, test } from 'node:test';
+import { runAutoUpdate } from '../src/auto-update.js';
 import { FactoryError } from '../src/errors.js';
+import type { Notification } from '../src/notify.js';
+import { QueueStore } from '../src/queue.js';
 import type { IpcResponse } from '../src/ipc.js';
 import { type Job, type JobState, JobStore, now } from '../src/jobs.js';
 import { liveOwner } from '../src/pid-lock.js';
 import { lockPath } from '../src/runner.js';
 import {
-  type JobRef, markerAtServeStart, markerLines, readMarker, runUpdate, UPDATE_LOG_FILE, type UpdateMarker, type UpdateOptions, type UpdateServer, type UpdateService, writeMarker,
+  type JobRef, markerAtServeStart, markerLines, readMarker, runUpdate, testAhead, UPDATE_LOG_FILE, type UpdateMarker, type UpdateOptions, updateOwner, type UpdateServer, type UpdateService, writeMarker,
 } from '../src/update.js';
+import type { TestsRecord } from '../src/test-command.js';
 import { type RunCommand, unitDir, updateService } from '../src/service.js';
 import { callSocket } from '../src/ipc.js';
 import { fileURLToPath } from 'node:url';
@@ -182,6 +188,8 @@ class FakeServer implements UpdateServer {
 class FakeService implements UpdateService {
   isInstalled = true;
   isActive = true;
+  // Whether the sf serve that answers is the service's own (false: one started by hand).
+  isOwn = true;
   readonly calls: string[] = [];
   readonly server: FakeServer;
   // The new sf serve answers after the restart (false: it never comes up).
@@ -197,6 +205,10 @@ class FakeService implements UpdateService {
 
   async active(): Promise<boolean> {
     return this.isActive;
+  }
+
+  async ownsServe(): Promise<boolean> {
+    return this.isInstalled && this.isActive && this.isOwn && this.server.up;
   }
 
   async #newServe(): Promise<void> {
@@ -731,6 +743,7 @@ test('end to end with a real sf serve: the working job is paused and its runner 
     const service: UpdateService = {
       installed: async () => true,
       active: async () => true,
+      ownsServe: async () => assert.fail('asked with --auto only'),
       restart: async () => {
         restarts.push('restart');
         await stop(served);
@@ -875,8 +888,9 @@ const STALE = '[Service]\nstale\n';
 // The real service of sf update (updateService, SF_SERVICE_MEMORY_MAX=48G) over a fake systemctl,
 // in a unit directory of its own: the unit file there unless not installed, memory.conf holding
 // STALE. Every systemctl call and npm step is logged in order with what memory.conf held then. The
-// fake restart and start stand for the new sf serve, as FakeService's do.
-async function realService(r: Repos, run: Run, opts: { installed?: boolean; active?: boolean } = {}): Promise<{ events: string[]; dropin: string }> {
+// fake restart and start stand for the new sf serve, as FakeService's do. pid: what the ping of the
+// sf serve that answers reports; mainPid: what systemctl show prints ('': it fails).
+async function realService(r: Repos, run: Run, opts: { installed?: boolean; active?: boolean; pid?: number | undefined; mainPid?: string } = {}): Promise<{ events: string[]; dropin: string }> {
   const home = join(r.state, '..', 'home');
   const env = { XDG_CONFIG_HOME: join(home, 'cfg') };
   const dir = unitDir(env, home);
@@ -898,6 +912,9 @@ async function realService(r: Repos, run: Run, opts: { installed?: boolean; acti
     if (line === 'systemctl --user is-active software-factory') {
       return { code: 0, stdout: opts.active === false ? 'inactive\n' : 'active\n', stderr: '' };
     }
+    if (line === 'systemctl --user show software-factory --property=MainPID --value') {
+      return { code: opts.mainPid ? 0 : 1, stdout: opts.mainPid ?? '', stderr: '' };
+    }
     if (line === 'systemctl --user restart software-factory' || line === 'systemctl --user start software-factory') {
       server.up = false;
       const { resume } = await markerAtServeStart(server.state, () => undefined);
@@ -913,7 +930,7 @@ async function realService(r: Repos, run: Run, opts: { installed?: boolean; acti
     events.push(`npm ${args.join(' ')} <- ${await held()}`);
     return npm(args, cwd);
   };
-  run.options.service = updateService({ env, home, memoryMax: '48G', run: systemctl, serveAnswers: () => server.answers() });
+  run.options.service = updateService({ env, home, memoryMax: '48G', run: systemctl, serveAnswers: () => server.answers(), servePid: async () => (server.up ? opts.pid : undefined) });
   return { events, dropin };
 }
 
@@ -1035,4 +1052,517 @@ test('the CLI: an invalid SF_SERVICE_MEMORY_MAX refuses a normal sf update befor
   const abandoned = await runSf(fixture.cli, sfEnv, ['update', '--abandon']);
   assert.equal(abandoned.code, 0, abandoned.stderr);
   assert.match(abandoned.stdout, /There is no updating marker; nothing to abandon\./);
+});
+
+test('the CLI: sf update --auto that fails before the update begins holds the run queue and tells the user, for an invalid SF_SERVICE_MEMORY_MAX and a broken auth.env, whose line it does not show; without sf serve it still tells', { timeout: 120_000 }, async () => {
+  const r = await repos('auto-preflight');
+  const fixture = await isolatedInstall(r);
+  const received: Array<{ title: unknown; priority: unknown; body: string }> = [];
+  const ntfy = createServer((req, res) => {
+    let body = '';
+    req.on('data', (chunk: Buffer) => (body += chunk.toString('utf8')));
+    req.on('end', () => {
+      received.push({ title: req.headers.title, priority: req.headers.priority, body });
+      res.writeHead(200).end('{}');
+    });
+  });
+  await new Promise<void>((resolve) => ntfy.listen(0, '127.0.0.1', resolve));
+  const env = await newEnv('auto-preflight-cli');
+  const sfEnv = { ...processEnv(env), PATH: `${fixture.gitBin}:${process.env.PATH}`, SF_NTFY_URL: `http://127.0.0.1:${(ntfy.address() as AddressInfo).port}/sf` };
+  const invalid = { ...sfEnv, SF_SERVICE_MEMORY_MAX: '48g' };
+  const store = new QueueStore(env.state, 3);
+  const second = '\nThe run queue is held; release it to go on.';
+  let served: Served | undefined;
+  try {
+    served = await serve(env);
+    // By hand the refusal does neither.
+    assert.equal((await runSf(fixture.cli, invalid, ['update'])).code, 1);
+    assert.deepEqual([(await store.read()).held, received], [false, []]);
+
+    const refused = await runSf(fixture.cli, invalid, ['update', '--auto']);
+    assert.equal(refused.code, 1, refused.stdout);
+    const line = /^sf: (SF_SERVICE_MEMORY_MAX must be off, .*got "48g"\.)$/m.exec(refused.stderr)![1]!;
+    const held = await store.read();
+    assert.deepEqual([held.held, held.hold_reason], [true, `auto_land: the update failed: ${line}`]);
+    assert.deepEqual(received, [{ title: 'Factory update failed', priority: 'high', body: `${line}${second}` }]);
+    assert.equal(existsSync(fixture.gitLog), false);
+    assert.equal(await readMarker(env.state), undefined);
+
+    assert.equal((await runCli(env, ['queue', 'release'])).code, 0);
+    await mkdir(env.config, { recursive: true });
+    await writeFile(join(env.config, 'auth.env'), 'SF_NTFY_TOKEN a-secret-value\n');
+    const broken = await runSf(fixture.cli, sfEnv, ['update', '--auto']);
+    const words = 'invalid_env_file: auth.env has a line that is not KEY=VALUE; correct it.';
+    assert.deepEqual([broken.code, broken.stderr], [1, `sf: ${words}\n`]);
+    assert.equal((await store.read()).hold_reason, `auto_land: the update failed: ${words}`);
+    assert.deepEqual(received.slice(1).map(({ body }) => body), [`${words}${second}`]);
+    assert.doesNotMatch(broken.stdout, /a-secret-value/);
+    await rm(join(env.config, 'auth.env'));
+
+    // A Git that does not start is told as that, not as an install in no clone; the hold in force stays.
+    assert.equal((await runSf(fixture.cli, { ...sfEnv, PATH: env.config }, ['update', '--auto'])).code, 1);
+    assert.deepEqual(received.slice(2).map(({ body }) => body), [`spawn git ENOENT${second}`]);
+    assert.equal((await store.read()).hold_reason, `auto_land: the update failed: ${words}`);
+
+    await stop(served);
+    served = undefined;
+    assert.equal((await runSf(fixture.cli, invalid, ['update', '--auto'])).code, 1);
+    assert.deepEqual(received.slice(3).map(({ body }) => body), [line]);
+  } finally {
+    if (served !== undefined) {
+      await stop(served);
+    }
+    await new Promise((resolve) => ntfy.close(resolve));
+  }
+});
+
+// ---------------------------------------------------------------- one update at a time, the limits, --auto
+
+test('one sf update at a time, its smoke included: a second one is refused before it fetches; the next runs once the first has ended; a dead process\'s lock is taken over', async () => {
+  const r = await repos('lock');
+  await push(r, 'second', { 'factory/code.txt': 'v2\n' });
+  let smokeBegun: () => void = () => undefined;
+  let endSmoke: () => void = () => undefined;
+  const begun = new Promise<void>((resolve) => (smokeBegun = resolve));
+  const ends = new Promise<void>((resolve) => (endSmoke = resolve));
+  const first = runUpdate(setup(r, { runSmoke: async () => (smokeBegun(), await ends, true) }).options);
+  await begun;
+  assert.equal(await readMarker(r.state), undefined); // the marker is gone already: the lock alone refuses
+  assert.equal(await updateOwner(r.state), process.pid);
+  const target = await push(r, 'third', { 'factory/code.txt': 'v3\n' });
+  const before = git(r.install, 'rev-parse', 'origin/main').trim();
+  for (const auto of [undefined, true] as const) {
+    const second = setup(r, auto === true ? { auto } : {});
+    const refused = await rejectsWith(runUpdate(second.options), 'update_in_progress');
+    assert.equal(refused.message, `update_in_progress: another sf update (pid ${process.pid}) runs; wait for it to end.`);
+    assert.deepEqual([second.server.calls, git(r.install, 'rev-parse', 'origin/main').trim()], [[], before]);
+  }
+  // --check and --abandon take no lock.
+  assert.equal(await runUpdate(setup(r, { mode: 'abandon' }).options), 0);
+  assert.equal(await runUpdate(setup(r, { mode: 'check' }).options), 0);
+  endSmoke();
+  assert.equal(await first, 0);
+  assert.equal(await updateOwner(r.state), undefined);
+
+  await writeFile(join(r.state, 'update.lock'), `${await deadPid()}\n`);
+  assert.equal(await updateOwner(r.state), undefined);
+  assert.equal(await runUpdate(setup(r).options), 0);
+  assert.equal(head(r), target);
+  assert.equal(existsSync(join(r.state, 'update.lock')), false);
+});
+
+test('the fetch and the pull have a limit, by hand and with --auto: what Git started ends with it; a fetch that reaches it is fetch_failed, a pull rolls back', async () => {
+  for (const auto of [undefined, true] as const) {
+    for (const hanging of ['fetch', 'pull'] as const) {
+      const name = `${hanging} ${auto === true ? '--auto' : 'by hand'}`;
+      const r = await repos(`limit-${hanging}`);
+      await push(r, 'second', { 'factory/code.txt': 'v2\n' });
+      const start = head(r);
+      const dir = join(r.state, '..');
+      const ssh = join(dir, 'ssh');
+      const pidFile = join(dir, 'ssh.pid');
+      // The connections: the hanging one keeps Git's pipes open until it is ended itself.
+      await writeFile(ssh, `#!/bin/sh\nif [ '${hanging}' = pull ] && [ ! -e '${dir}/fetched' ]; then touch '${dir}/fetched'; exec git-upload-pack '${r.origin}'; fi\necho $$ $(cut -d' ' -f6 /proc/$$/stat) > '${pidFile}'\nexec sleep 120\n`);
+      await chmod(ssh, 0o755);
+      git(r.install, 'remote', 'set-url', 'origin', 'git@example.invalid:o/r.git');
+      git(r.install, 'config', 'core.sshCommand', ssh);
+      git(r.install, 'config', 'ssh.variant', 'simple');
+      const run = setup(r, { gitTimeoutMs: 1_500, ...(auto === true ? { auto } : {}) });
+      const failure = await rejectsWith(runUpdate(run.options), hanging === 'fetch' ? 'fetch_failed' : 'update_failed');
+      assert.match(failure.message, /it did not end within 2 s and was stopped/, name);
+      const [pid, session] = readFileSync(pidFile, 'utf8').trim().split(' ');
+      assert.throws(() => process.kill(Number(pid), 0), { code: 'ESRCH' }, name);
+      // In this process's session, so ssh can ask in the terminal of an update by hand.
+      assert.equal(session, readFileSync('/proc/self/stat', 'utf8').split(' ')[5], name);
+      assert.deepEqual([head(r), await readMarker(r.state)], [start, undefined], name);
+      if (hanging === 'pull') {
+        // A whole sentence on the first line, the log on lines of its own.
+        assert.deepEqual(failure.message.split('\n').slice(0, 2), [`update_failed: a step of the update failed; the install is back at ${start.slice(0, 12)}. See update.log in the state directory.`, 'Its last lines:']);
+      }
+    }
+  }
+});
+
+test('the limit holds where the processes cannot be looked up: what Git started and holds its pipes open delays the end by two short waits only', async () => {
+  const r = await repos('limit-no-proc');
+  await push(r, 'second', { 'factory/code.txt': 'v2\n' });
+  const start = head(r);
+  const dir = join(r.state, '..');
+  const pidFile = join(dir, 'ssh.pid');
+  await writeFile(join(dir, 'ssh'), `#!/bin/sh\necho $$ $PPID > '${pidFile}'\nexec sleep 120\n`);
+  await chmod(join(dir, 'ssh'), 0o755);
+  git(r.install, 'remote', 'set-url', 'origin', 'git@example.invalid:o/r.git');
+  git(r.install, 'config', 'core.sshCommand', join(dir, 'ssh'));
+  git(r.install, 'config', 'ssh.variant', 'simple');
+  const failure = await rejectsWith(runUpdate(setup(r, { gitTimeoutMs: 1_000, descendants: () => [] }).options), 'fetch_failed');
+  assert.match(failure.message, /it did not end within 1 s and was stopped/);
+  const [ssh, gitPid] = readFileSync(pidFile, 'utf8').trim().split(' ').map(Number) as [number, number];
+  process.kill(ssh, 'SIGKILL'); // it lived on, with Git's pipes: the update did not wait for it
+  assert.throws(() => process.kill(gitPid, 0), { code: 'ESRCH' }); // Git itself was ended by its own limit
+  assert.deepEqual([head(r), await readMarker(r.state), await updateOwner(r.state)], [start, undefined, undefined]);
+});
+
+test('a Git that reaches its limit has failed, also when it ends with exit code 0 then', async () => {
+  const r = await repos('limit-exit-0');
+  const bin = join(r.state, '..', 'slow-git');
+  await mkdir(bin);
+  const realGit = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim();
+  await writeFile(join(bin, 'git'), `#!/bin/sh\ncase " $* " in *' fetch '*) trap 'exit 0' TERM; sleep 60 & wait $!;; *) exec '${realGit}' "$@";; esac\n`);
+  await chmod(join(bin, 'git'), 0o755);
+  const path = process.env.PATH;
+  process.env.PATH = `${bin}:${path}`;
+  try {
+    const failure = await rejectsWith(runUpdate(setup(r, { gitTimeoutMs: 1_000 }).options), 'fetch_failed');
+    assert.match(failure.message, /it did not end within 1 s and was stopped/);
+  } finally {
+    process.env.PATH = path;
+  }
+});
+
+const SF = 'software-factory';
+
+function testsRecord(outcome: TestsRecord['outcome']): TestsRecord {
+  return { command: 'npm test', started_at: now(), ended_at: now(), duration_ms: 1, exit_code: outcome === 'passed' ? 0 : 1, timed_out: false, outcome, output: '', output_truncated: false };
+}
+
+// The registry in a folder of its own, which testAhead reads as sf does, for the length of work.
+async function withRegistry(r: Repos, workspaces: Record<string, Record<string, unknown>>, work: (file: string) => Promise<void>): Promise<void> {
+  const config = join(r.state, '..', 'config');
+  await mkdir(config, { recursive: true });
+  const file = join(config, 'workspaces.json');
+  await writeFile(file, JSON.stringify({ workspaces: Object.fromEntries(Object.entries(workspaces).map(([name, entry]) => [name, { read_checkout: r.dev, ...entry }])) }));
+  const before = process.env.SF_CONFIG_DIR;
+  process.env.SF_CONFIG_DIR = config;
+  try {
+    await work(file);
+  } finally {
+    if (before === undefined) {
+      delete process.env.SF_CONFIG_DIR;
+    } else {
+      process.env.SF_CONFIG_DIR = before;
+    }
+  }
+}
+
+// A pause that every job grants, one in MR preparation too.
+const pauses: Handler = async (ref, jobs) => {
+  const { state } = (await jobs.read(ref.workspace, ref.ticket))!;
+  await setState(jobs, ref, 'paused', { paused: { from: state as 'working', step: null, at: now() } });
+  return { ok: true, result: { state: 'paused' } };
+};
+
+test('testAhead: only a workflow job of the factory\'s own workspace with a test_command and no test on record, or a failed one; what cannot be read is no', async () => {
+  const r = await repos('test-ahead');
+  const jobs = new JobStore(r.state);
+  await withRegistry(r, { [SF]: { test_command: 'npm test' }, app: { test_command: 'npm test' } }, async (file) => {
+    const one = job(SF, 'P-1', 'preparing_mr', { engine: 'workflow', iteration: 2 });
+    await jobs.write(one);
+    assert.equal(await testAhead(jobs, one), true);
+    await jobs.writeTests(SF, 'P-1', 1, testsRecord('passed')); // an earlier iteration's
+    assert.equal(await testAhead(jobs, one), true);
+    for (const [outcome, ahead] of [['failed', true], ['unavailable', true], ['passed', false], ['accepted_failing', false]] as const) {
+      await jobs.writeTests(SF, 'P-1', 2, testsRecord(outcome));
+      assert.equal(await testAhead(jobs, one), ahead, outcome);
+    }
+    await writeFile(join(jobs.dir(SF, 'P-1'), 'tests-2.json'), '{ "outcome"');
+    assert.equal(await testAhead(jobs, one), false);
+    await writeFile(join(jobs.dir(SF, 'P-1'), 'tests-2.json'), '{}');
+    assert.equal(await testAhead(jobs, one), false);
+    await rm(join(jobs.dir(SF, 'P-1'), 'tests-2.json'));
+    for (const other of [{ workspace: 'app' }, { engine: undefined }, { engine: 'classic' }, { workflow_superseded: 'move' }]) {
+      assert.equal(await testAhead(jobs, { ...one, ...other } as Job), false, JSON.stringify(other));
+    }
+    assert.equal(await testAhead(jobs, one), true);
+    await writeFile(file, '{ not json');
+    assert.equal(await testAhead(jobs, one), false);
+    await writeFile(file, JSON.stringify({ workspaces: { [SF]: { read_checkout: r.dev } } }));
+    assert.equal(await testAhead(jobs, one), false);
+  });
+});
+
+test('the drain of --auto pauses no job in MR preparation whose whole test is not ahead: it waits for them until drain_timeout; sf update by hand asks them all', async () => {
+  for (const auto of [undefined, true] as const) {
+    const r = await repos('auto-drain');
+    await push(r, 'second', { 'factory/code.txt': 'v2\n' });
+    await withRegistry(r, { [SF]: { test_command: 'npm test' }, app: { test_command: 'npm test' } }, async () => {
+      const run = setup(r, auto === true ? { auto, drainTimeoutMs: 400 } : {});
+      const jobs = run.server.jobs;
+      const workflow = { engine: 'workflow' as const };
+      await jobs.write(job('app', 'A-1', 'working'));
+      await jobs.write(job('app', 'B-1', 'awaiting_review'));
+      await jobs.write(job('app', 'M-1', 'preparing_mr', workflow));
+      await jobs.write(job(SF, 'P-1', 'preparing_mr', workflow));
+      await jobs.write(job(SF, 'P-2', 'preparing_mr', workflow));
+      await jobs.writeTests(SF, 'P-2', 1, testsRecord('passed'));
+      await jobs.write(job(SF, 'P-3', 'preparing_mr', workflow));
+      await jobs.writeTests(SF, 'P-3', 1, testsRecord('accepted_failing'));
+      await jobs.write(job(SF, 'P-4', 'preparing_mr'));
+      for (const one of await jobs.list()) {
+        run.server.onPause.set(`${one.workspace}/${one.ticket}`, pauses);
+      }
+      const paused = (): string[] => run.server.sent().filter((call) => call.startsWith('pause')).map((call) => call.slice('pause '.length));
+      if (auto === undefined) {
+        assert.equal(await runUpdate(run.options), 0, run.lines.join('\n'));
+        assert.deepEqual(paused(), ['app A-1', 'app B-1', 'app M-1', `${SF} P-1`, `${SF} P-2`, `${SF} P-3`, `${SF} P-4`]);
+        return;
+      }
+      const start = head(r);
+      const failure = await rejectsWith(runUpdate(run.options), 'drain_timeout');
+      assert.deepEqual(paused(), ['app A-1', 'app B-1', `${SF} P-1`]);
+      for (const waited of ['app/M-1', `${SF}/P-2`, `${SF}/P-3`, `${SF}/P-4`]) {
+        assert.ok(failure.message.includes(`${waited} (preparing_mr)`), failure.message);
+      }
+      // What it paused goes on as it was.
+      assert.deepEqual([(await jobs.read(SF, 'P-1'))!.state, (await jobs.read('app', 'B-1'))!.state, head(r), await readMarker(r.state)], ['preparing_mr', 'awaiting_review', start, undefined]);
+    });
+  }
+});
+
+test('the drain of --auto reads each job again right before its pause: one in review when the drain begins and in MR preparation with a passed test when its turn comes gets none', async () => {
+  const r = await repos('auto-turn');
+  const target = await push(r, 'second', { 'factory/code.txt': 'v2\n' });
+  await withRegistry(r, { [SF]: { test_command: 'npm test' } }, async () => {
+    const run = setup(r, { auto: true });
+    const jobs = run.server.jobs;
+    await jobs.write(job('app', 'A-1', 'working'));
+    await jobs.write(job(SF, 'P-1', 'awaiting_review', { engine: 'workflow' }));
+    run.server.onPause.set(`${SF}/P-1`, pauses);
+    run.server.onPause.set('app/A-1', async (ref) => {
+      await jobs.writeTests(SF, 'P-1', 1, testsRecord('passed'));
+      await setState(jobs, { workspace: SF, ticket: 'P-1' }, 'preparing_mr');
+      setTimeout(() => void setState(jobs, { workspace: SF, ticket: 'P-1' }, 'ready_for_human_review'), 200); // its commit is made
+      return pauses(ref, jobs);
+    });
+    assert.equal(await runUpdate(run.options), 0, run.lines.join('\n'));
+    assert.deepEqual(run.server.sent(), ['pause app A-1', 'resume app A-1']);
+    assert.equal(head(r), target);
+  });
+});
+
+test('the drain of --auto asks once more when the pause is on record in the marker: a test that passes, or a review that turns clean, during that write gets no pause and leaves the marker', async () => {
+  const r = await repos('auto-marker-write');
+  const target = await push(r, 'second', { 'factory/code.txt': 'v2\n' });
+  await withRegistry(r, { [SF]: { test_command: 'npm test' } }, async () => {
+    const run = setup(r, { auto: true });
+    const jobs = run.server.jobs;
+    const P1 = { workspace: SF, ticket: 'P-1' };
+    const P2 = { workspace: SF, ticket: 'P-2' };
+    await jobs.write(job(SF, 'P-1', 'preparing_mr', { engine: 'workflow' }));
+    await jobs.write(job(SF, 'P-2', 'awaiting_review', { engine: 'workflow' }));
+    for (const ref of [P1, P2]) {
+      run.server.onPause.set(`${SF}/${ref.ticket}`, pauses);
+    }
+    // Each job's first question is answered as it was; then its test passes, and its commit is made a little later.
+    const [read, readTests] = [JobStore.prototype.read, JobStore.prototype.readTests];
+    const moved = new Set<string>();
+    const recorded = new Set<string>(); // asked again while the marker names it
+    const move = async (ref: JobRef): Promise<void> => {
+      if (moved.has(ref.ticket)) {
+        if ((await readMarker(r.state))?.paused.some((one) => one.ticket === ref.ticket) === true) {
+          recorded.add(ref.ticket);
+        }
+        return;
+      }
+      moved.add(ref.ticket);
+      await jobs.writeTests(SF, ref.ticket, 1, testsRecord('passed'));
+      await setState(jobs, ref, 'preparing_mr');
+      setTimeout(() => void setState(jobs, ref, 'ready_for_human_review'), 300);
+    };
+    const mocks = [
+      mock.method(JobStore.prototype, 'readTests', async function (this: JobStore, ...args: Parameters<typeof readTests>) {
+        const found = await readTests.apply(this, args);
+        await move({ workspace: args[0], ticket: args[1] });
+        return found;
+      }),
+      mock.method(JobStore.prototype, 'read', async function (this: JobStore, ...args: Parameters<typeof read>) {
+        const found = await read.apply(this, args);
+        if (args[1] === 'P-2' && !moved.has('P-2')) {
+          await move(P2);
+        }
+        return found;
+      }),
+    ];
+    try {
+      assert.equal(await runUpdate(run.options), 0, run.lines.join('\n'));
+    } finally {
+      mocks.forEach((one) => one.mock.restore());
+    }
+    assert.deepEqual([...recorded].sort(), ['P-1', 'P-2']);
+    assert.deepEqual(run.server.sent(), []); // no pause, and no resume of a job that the update did not pause
+    assert.equal(head(r), target);
+  });
+});
+
+test('--auto without an sf serve that answers as the installed, active service: service_not_active, nothing fetched, no marker', async () => {
+  const cases: Array<[string, (run: Run) => void]> = [
+    ['no answer', (run) => void (run.server.up = false)], ['not installed', (run) => void (run.service.isInstalled = false)], ['not active', (run) => void (run.service.isActive = false)],
+    ['another sf serve than the service\'s own', (run) => void (run.service.isOwn = false)],
+  ];
+  const r = await repos('auto-service');
+  const before = git(r.install, 'rev-parse', 'origin/main').trim();
+  const target = await push(r, 'second', { 'factory/code.txt': 'v2\n' });
+  for (const [name, change] of cases) {
+    const run = setup(r, { auto: true });
+    change(run);
+    const refused = await rejectsWith(runUpdate(run.options), 'service_not_active');
+    assert.equal(refused.message, 'service_not_active: sf serve does not run as the active service, so the factory does not update itself. Nothing was changed.');
+    assert.deepEqual([git(r.install, 'rev-parse', 'origin/main').trim(), head(r), await readMarker(r.state), run.server.sent(), run.npm], [before, before, undefined, [], []], name);
+  }
+  // It stops while the update looks, or another sf serve takes its place: no job is touched, and never the way without a running sf serve.
+  for (const answering of [false, true]) {
+    const run = setup(r, { auto: true });
+    let looks = 0;
+    run.service.ownsServe = async () => {
+      run.server.up = (looks += 1) === 1 || answering;
+      return looks === 1;
+    };
+    await rejectsWith(runUpdate(run.options), 'service_not_active');
+    assert.deepEqual([looks, head(r), await readMarker(r.state), run.server.sent(), run.npm, run.service.calls], [2, before, undefined, [], [], []]);
+  }
+  // By hand nothing of this holds: without a running sf serve the install is updated directly.
+  const direct = setup(r);
+  direct.server.up = false;
+  assert.equal(await runUpdate(direct.options), 0);
+  assert.equal(head(r), target);
+});
+
+test('--auto with the real service and an sf serve started by hand that answers beside the active one: its pid is not the MainPID, or one of the two is not known: service_not_active, nothing fetched, no marker; by hand the update goes on', async () => {
+  const r = await repos('auto-foreign');
+  const before = head(r);
+  await push(r, 'second', { 'factory/code.txt': 'v2\n' });
+  const cases: Array<[string, { pid: number | undefined; mainPid: string }]> = [
+    ['another pid', { pid: 4242, mainPid: '4243\n' }], ['no main pid', { pid: 4242, mainPid: '0\n' }], ['no answer of systemctl show', { pid: 4242, mainPid: '' }], ['no pid in the ping', { pid: undefined, mainPid: '4243\n' }],
+  ];
+  for (const [name, pids] of cases) {
+    const run = setup(r, { auto: true });
+    await run.server.jobs.write(job('app', 'A-1', 'working'));
+    const { events } = await realService(r, run, pids);
+    await rejectsWith(runUpdate(run.options), 'service_not_active');
+    assert.deepEqual([git(r.install, 'rev-parse', 'origin/main').trim(), head(r), await readMarker(r.state), run.server.sent(), run.npm], [before, before, undefined, [], []], name);
+    assert.ok(!events.some((event) => /daemon-reload|restart|start software/.test(event)), `${name}: ${events.join(', ')}`);
+  }
+  // The service's own sf serve: the update goes through to the restart.
+  const own = setup(r, { auto: true });
+  const { events } = await realService(r, own, { pid: 4243, mainPid: '4243\n' });
+  assert.equal(await runUpdate(own.options), 0, own.lines.join('\n'));
+  assert.ok(events.some((event) => event.startsWith('systemctl --user restart software-factory')), events.join(', '));
+  // By hand nobody asks whose sf serve answers.
+  await push(r, 'third', { 'factory/code.txt': 'v3\n' });
+  const byHand = setup(r);
+  const second = await realService(r, byHand, { pid: 4242, mainPid: '4243\n' });
+  assert.equal(await runUpdate(byHand.options), 0, byHand.lines.join('\n'));
+  assert.ok(!second.events.some((event) => event.includes('MainPID')) && second.events.some((event) => event.startsWith('systemctl --user restart')), second.events.join(', '));
+});
+
+test('the CLI: sf update --auto beside a real sf serve started by hand, with another service active: service_not_active before Git is asked to fetch; it goes on when that sf serve is the service\'s own', { timeout: 120_000 }, async () => {
+  const r = await repos('auto-foreign-cli');
+  const fixture = await isolatedInstall(r);
+  const env = await newEnv('auto-foreign-cli');
+  const units = unitDir({ XDG_CONFIG_HOME: join(env.home, '.config') });
+  await mkdir(units, { recursive: true });
+  await writeFile(join(units, 'software-factory.service'), '[Service]\n');
+  const mainPid = join(env.home, 'main-pid');
+  await writeFile(join(fixture.gitBin, 'systemctl'), `#!/bin/sh\ncase "$*" in *is-active*) echo active;; *MainPID*) cat "${mainPid}";; esac\n`);
+  await chmod(join(fixture.gitBin, 'systemctl'), 0o755);
+  const sfEnv = { ...processEnv(env), PATH: `${fixture.gitBin}:${process.env.PATH}`, XDG_CONFIG_HOME: join(env.home, '.config') };
+  const served = await serve(env);
+  try {
+    await writeFile(mainPid, `${process.pid}\n`);
+    const refused = await runSf(fixture.cli, sfEnv, ['update', '--auto']);
+    assert.equal(refused.code, 1, refused.stdout);
+    assert.match(refused.stderr, /service_not_active: sf serve does not run as the active service/);
+    assert.doesNotMatch(await readFile(fixture.gitLog, 'utf8'), /fetch/);
+    assert.equal(await readMarker(env.state), undefined);
+
+    const ping = await callSocket(env.state, { command: 'ping', args: [] });
+    assert.ok(ping.ok);
+    await writeFile(mainPid, `${(ping.result as { pid: number }).pid}\n`);
+    const own = await runSf(fixture.cli, sfEnv, ['update', '--auto']);
+    assert.equal(own.code, 0, own.stderr);
+    assert.match(own.stdout, /The install is up to date with origin\/main/);
+  } finally {
+    await stop(served);
+  }
+});
+
+test('--auto whose service is gone or inactive once the install is built, or no longer the one that answers, with an sf serve that still answers: serve_not_started, told as a failed update, the marker kept; by hand the restart stays with the user', async () => {
+  const cases: Array<[string, (run: Run) => void]> = [
+    ['not active', (run) => void (run.service.isActive = false)], ['not installed', (run) => void (run.service.isInstalled = false)], ['another sf serve', (run) => void (run.service.isOwn = false)],
+  ];
+  for (const [name, change] of cases) {
+    for (const byHand of name === 'another sf serve' ? [false] : [false, true]) { // by hand nobody asks whose sf serve answers
+      const r = await repos('auto-restart');
+      const target = await push(r, 'second', { 'factory/code.txt': 'v2\n' });
+      const run = setup(r);
+      const npm = run.options.npm;
+      run.options.npm = (args, cwd) => {
+        change(run); // active at the look before the update, gone during the build
+        return npm(args, cwd);
+      };
+      await run.server.jobs.write(job('app', 'A-1', 'working'));
+      const told: Notification[] = [];
+      if (byHand) {
+        assert.equal(await runUpdate(run.options), 0, name);
+        assert.match(run.lines.join('\n'), /Restart sf serve now/);
+      } else {
+        const failure = await rejectsWith(runAutoUpdate(run.options, { notify: async (notification) => void told.push(notification) }), 'serve_not_started');
+        assert.deepEqual(told.map(({ title, body }) => [title, body]), [['Factory update failed', failure.message]], name);
+        assert.match(failure.message, /^serve_not_started: sf serve does not run as the active service any more, so it was not restarted\. The smoke was skipped and the marker stays \(restart_pending\)/);
+        assert.doesNotMatch(run.lines.join('\n'), /Restart sf serve now/);
+      }
+      const marker = (await readMarker(r.state))!;
+      assert.deepEqual([head(r), marker.phase, marker.paused, run.service.calls, run.smokes], [target, 'restart_pending', [A], [], 0], name);
+    }
+  }
+});
+
+test('--auto whose sf serve no longer answers once the install is built, the service stopped with it or still active: neither started nor restarted, serve_not_started, told, the marker kept for the next sf serve; by hand the service is started or restarted', async () => {
+  for (const [stopped, step] of [[true, 'start'], [false, 'restart']] as const) {
+    for (const byHand of [false, true]) {
+      const name = `${step}, ${byHand ? 'by hand' : '--auto'}`;
+      const r = await repos('auto-stopped');
+      const target = await push(r, 'second', { 'factory/code.txt': 'v2\n' });
+      const run = setup(r);
+      await run.server.jobs.write(job('app', 'A-1', 'working'));
+      const systemd = { active: true, pid: 4243, mainPid: '4243\n' };
+      const { events, dropin } = await realService(r, run, systemd);
+      const npm = run.options.npm;
+      run.options.npm = (args, cwd) => {
+        run.server.up = false; // answered at the look before the update, gone during the build
+        Object.assign(systemd, stopped ? { active: false, mainPid: '0\n' } : {});
+        return npm(args, cwd);
+      };
+      const asked = (): string[] => events.filter((event) => /daemon-reload|--user (re)?start /.test(event)).map((event) => event.split(' ')[2]!);
+      if (byHand) {
+        assert.equal(await runUpdate(run.options), 0, name);
+        assert.deepEqual([asked(), run.smokes, await readMarker(r.state), head(r)], [['daemon-reload', step], 1, undefined, target], name);
+        continue;
+      }
+      const told: Notification[] = [];
+      const failure = await rejectsWith(runAutoUpdate(run.options, { notify: async (notification) => void told.push(notification) }), 'serve_not_started');
+      assert.match(failure.message, /^serve_not_started: sf serve does not run as the active service any more, so it was not restarted\./);
+      assert.deepEqual(told.map(({ title, body }) => [title, body]), [['Factory update failed', failure.message]], name);
+      const marker = (await readMarker(r.state))!;
+      assert.deepEqual([asked(), run.smokes, marker.phase, marker.paused, head(r), await readFile(dropin, 'utf8')], [[], 0, 'restart_pending', [A], target, STALE], name);
+      // The user starts it again: the paused job goes on.
+      assert.deepEqual((await markerAtServeStart(r.state, () => undefined)).resume, [A], name);
+    }
+  }
+});
+
+test('a smoke that fails runs once more with --auto only: passed then, 0; failed twice, smoke_failed; by hand one run and exit code 1', async () => {
+  const cases = [[true, [true], 0], [true, [false, true], 0], [true, [false, false], 'smoke_failed'], [undefined, [false], 1]] as const;
+  for (const [auto, results, end] of cases) {
+    const r = await repos('auto-smoke');
+    const target = await push(r, 'second', { 'factory/code.txt': 'v2\n' });
+    let smokes = 0;
+    const run = setup(r, { ...(auto === true ? { auto } : {}), runSmoke: async () => results[(smokes += 1) - 1]! });
+    if (end === 'smoke_failed') {
+      const failure = await rejectsWith(runUpdate(run.options), end);
+      assert.equal(failure.message, 'smoke_failed: the smoke test of the updated install failed twice; nothing was rolled back.');
+    } else {
+      assert.equal(await runUpdate(run.options), end);
+    }
+    assert.deepEqual([smokes, head(r), await readMarker(r.state)], [results.length, target, undefined]);
+  }
 });

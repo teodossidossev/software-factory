@@ -581,6 +581,11 @@ export class Execution implements RunnerWork {
     return this.#parts.handover.running();
   }
 
+  // The merge checks running in this process now: all that sf serve's own process keeps in Core.reviews.
+  mergeChecksRunning(): number {
+    return this.#core.reviews.size;
+  }
+
   handover(workspaceName: string, ticket: string): Promise<{ state: JobState; branch: string }> {
     return this.#parts.handover.handover(workspaceName, ticket);
   }

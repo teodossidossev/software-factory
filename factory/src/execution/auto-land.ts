@@ -18,11 +18,10 @@
 // merge (MrPart); a forge error is a landing only when the fetched base contains the commit; marked once (merged_on_target), then archived with its Task file.
 // A conflict goes to recovery at once; a failed or timed-out check retries once on a calm machine (the 5-minute load below availableParallelism, sampled every
 // 30 s) or after 30 minutes, then goes to recovery with its diagnostic and output tail (auto-land-recovery.ts); a cancelled check leaves the job pushed; any
-// other refusal leaves the revision to the user. After the archive: ten quiet planner minutes (at most two hours), then a detached `sf update --landing <id>`
-// (src/update.ts); a failure holds the run queue on a free queue only, and the landing's own hold (ownHold) is released by the landing alone. With
-// auto_land_update false (read live after the archive and at every pass of the wait, until the updater is launched) the landing finishes at once instead.
+// other refusal leaves the revision to the user. A landing ends with its archive; src/auto-update.ts installs what landed, apart from it. A record that
+// an earlier version left waiting for its update (planner_wait) or in it (updating) is finished at the next pass.
 import { createHash } from 'node:crypto';
-import { appendFile, lstat, mkdir, readdir, readFile } from 'node:fs/promises';
+import { lstat, mkdir, readdir, readFile } from 'node:fs/promises';
 import { availableParallelism, loadavg } from 'node:os';
 import { join } from 'node:path';
 import * as z from 'zod/v4';
@@ -34,7 +33,7 @@ import { runGit } from '../git.js';
 import type { AutoLandAction } from '../job-events.js';
 import { type Job, type JobMr, type JobStore, now } from '../jobs.js';
 import { Redactor, scrubCredentials } from '../redact.js';
-import { landingUpdatesOff, loadRegistry, type Workspace } from '../registry.js';
+import type { Workspace } from '../registry.js';
 import type { MergeCheckObservation } from '../merge-check.js';
 import type { DependencyRow } from '../setup.js';
 import { publishOnce } from '../review-result-store.js';
@@ -45,8 +44,6 @@ import type { MrOutcome, Retired } from './dto.js';
 import type { JobStorePort, LockPort } from './ports.js';
 import type { EventRecord } from '../job-events.js';
 import { recoveryFix } from './auto-land-recovery.js';
-import { ownHold, releaseStaleHold } from './auto-land-holds.js';
-import { claimStart } from './auto-land-start.js';
 import { landingEligibility, landingEvidence } from './auto-land-eligibility.js';
 import { claimFields, confirmedMerge, RECOVERED_REVISION } from './workflow-landing-recovery.js';
 
@@ -55,21 +52,20 @@ export const LANDING_STATUSES = ['pending', 'retry_wait', 'recovering', 'archivi
 export type LandingStatus = (typeof LANDING_STATUSES)[number];
 export const OWNING_STATUSES: readonly LandingStatus[] = LANDING_STATUSES.filter((status) => status !== 'finished'); // they own the slot and the ticket
 
-// The pass's timer, the retry's waits, the update's waits; a spawned updater that has not taken its record after UPDATER_START_MS is interrupted.
-export const PASS_EVERY_MS = 5_000, CHECK_RETRY_CAP_MS = 30 * 60_000, LOAD_SAMPLE_MS = 30_000, PLANNER_QUIET_MS = 10 * 60_000, UPDATE_CAP_MS = 2 * 60 * 60_000, UPDATER_START_MS = 60_000;
+// The pass's timer, the retry's waits.
+export const PASS_EVERY_MS = 5_000, CHECK_RETRY_CAP_MS = 30 * 60_000, LOAD_SAMPLE_MS = 30_000;
 // What the reports (once per revision) of a job that continues another ticket's merge request and of a workflow canary of a classic workspace say.
 export const CONTINUES_REFUSAL = "continues another ticket's MR: lands by hand", CANARY_REFUSAL = 'a workflow canary of a classic workspace: waits for the switch to the workflow engine, or lands by hand';
-// The updater's outcomes that hold the queue and finish the landing: a failed build, rollback or smoke, a restart not come back, an interruption.
-const HOLD_CODES: readonly string[] = ['update_failed', 'rollback_failed', 'smoke_failed', 'serve_not_started', 'update_interrupted'];
-// The result of a landing finished without an update (auto_land_update false).
-export const UPDATE_OFF_CODE = 'auto_land_update_off', UPDATE_OFF_REASON = 'Automatic landing updates are off.';
+// The result of a landing that merged and archived its job.
+export const LANDED_CODE = 'landed';
+const LANDED = { code: LANDED_CODE, reason: 'Merged and archived.' };
 
 const iso = z.iso.datetime();
 export const FULL_OID = /^[0-9a-f]{40}([0-9a-f]{24})?$/u, oid = z.string().regex(FULL_OID);
 const mrSchema = z.strictObject({ host: z.enum(['github', 'gitlab']), number: z.number().int().min(1), url: z.string().min(1) });
-// A landing record: its key; status; ready_at, the readiness it was sorted by; retries of the merge check (0 or 1); the retry's and the update's deadlines and the
-// update's start (and when it asked for a restart by hand: update.ts smokeAfterRestart); request_id (unused: null); merge_commit and archive_dir once known; the merge
-// request; the updater's pid and start; each update step's exit code; the result.
+// A landing record: its key; status; ready_at, the readiness it was sorted by; retries of the merge check (0 or 1); the retry's deadline; request_id (unused: null);
+// merge_commit and archive_dir once known; the merge request; steps, what the job's runner marks of a recovery; the result. Only records of an earlier version, whose
+// landing went on with an update, hold the update's deadline and start, when it asked for a restart by hand, its updater, each of its steps' exit codes and its outcome.
 const recordSchema = z.strictObject({
   key: z.strictObject({ workspace: z.string().min(1), ticket: z.string().min(1), created_at: iso, iteration: z.number().int().min(0), sha: oid }),
   status: z.enum(LANDING_STATUSES), ready_at: iso, retries: z.union([z.literal(0), z.literal(1)]),
@@ -226,19 +222,11 @@ export interface AutoLandPorts {
   // job's Task file moved (Setup.archiveTicket); the runner's recover_landing request (ControlPart.request).
   markLanded(job: Job, id: string, commit: string | null): Promise<Job | undefined>; archive(workspace: string, ticket: string, id: string): Promise<Retired>;
   archiveTask(workspace: string, ticket: string, id: string): Promise<void>; recover(workspace: string, ticket: string, request: { landing_id: string; fix: string }): Promise<unknown>;
+  // updating: whether an update runs (its marker) or an updater that this sf serve started lives (AutoUpdate.starting); an action's notification (landingNotifier).
   dependencyStates(refs: TicketRef[], options: { fresh: boolean }): Promise<DependencyRow[]>; updating(): boolean; queueHeld(): Promise<boolean>;
-  // RunQueue.holdIfFree, releaseIfOwn and replaceHoldIfOwn (auto-land-holds.ts: a user's hold never changed), and the queue's hold reason now.
-  holdIfFree(reason: string): Promise<'taken' | 'own' | 'other'>; releaseIfOwn(reason: string): Promise<boolean>; holdReason(): Promise<string | null>;
-  replaceHoldIfOwn(own: string, failure: string): Promise<'replaced' | 'taken' | 'other'>;
-  // A restart_pending update verified (update.ts smokeAfterRestart): waiting while the build's sf serve runs, else the installed smoke's outcome.
-  verifyRestart?: (id: string) => Promise<'waiting' | 'updated' | 'smoke_failed'>;
-  // The newest planner activity (plannerActivity, ms); the detached sf update --landing <id> and whether it lives; an action's notification (landingNotifier).
-  plannerActivity(): Promise<number | undefined>; spawnUpdater(id: string): void; updaterAlive(updater: { pid: number; start: string }): boolean;
   notify(workspace: string, ticket: string, action: AutoLandAction, detail: string): void;
   // origin's tip of the branch ('' when unreadable) and whether origin's fetched base contains the commit; default: Git in the checkout under its Git lock.
   remoteTip?: (workspace: Workspace, branch: string) => Promise<string>; baseContains?: (workspace: Workspace, base: string, sha: string) => Promise<boolean>;
-  // Whether the landing updates are off now (landingUpdatesOff); default: the registry file, read without its checkouts.
-  updatesOff?: () => Promise<boolean>;
   // The clock (ms), the 5-minute load average and the parallelism it is compared with, the log.
   clock?: () => number; load?: () => number; parallelism?: () => number; log?: (line: string) => void;
 }
@@ -253,7 +241,7 @@ export class AutoLand {
   #running: Promise<void> | undefined;
   #lastSample = Number.NEGATIVE_INFINITY;
   #again = false; #calm = false; #closed = false;
-  readonly #logged = new Set<string>(); readonly #heldFor = new Set<string>(); // the problems logged; the restart_pending landings held
+  readonly #logged = new Set<string>(); // the problems logged
 
   constructor(ports: AutoLandPorts) {
     this.#ports = ports;
@@ -304,8 +292,7 @@ export class AutoLand {
     if (listed.unreadable.length > 0) { // ownership unresolved: no claim
       return this.#logOnce(`unreadable ${listed.unreadable.join(',')}`, `The automatic landing claims nothing: ${listed.unreadable.length} landing record(s) cannot be read (${listed.unreadable.join(', ')}).`);
     }
-    const after = await listLandings(stateDir); // an interrupted finish's own hold released; a slot owned or unresolved, sf update or a held queue: no claim
-    await releaseStaleHold(after, await this.#ports.holdReason(), (reason) => this.#ports.releaseIfOwn(reason));
+    const after = await listLandings(stateDir); // a slot owned or unresolved, an update or a held queue: no claim
     if (after.unreadable.length > 0 || after.records.some(({ record }) => OWNING_STATUSES.includes(record.status)) || this.#ports.updating() || (await this.#ports.queueHeld())) return;
     for (const candidate of await this.candidates()) {
       const claimed = await this.#claim(candidate);
@@ -398,6 +385,7 @@ export class AutoLand {
   // The claim: under the operation lock, with the job read again and still the candidate (state,
   // created_at, iteration, prepared commit), not marked merged (merged_on_target: the pass of merged jobs or Merged — archive,
   // before its Archive), not a canary whose workspace went back to classic, and no record owning the ticket, the record created exclusively. undefined when it was not claimed.
+  // An update that began since the pass looked refuses it too, asked last: the updater is started under the same lock (src/auto-update.ts), so the two never cross.
   async #claim(candidate: Candidate): Promise<{ id: string; record: LandingRecord } | undefined> {
     const { jobs, locks, stateDir } = this.#ports;
     const { job, sha } = candidate;
@@ -410,7 +398,7 @@ export class AutoLand {
         return undefined;
       }
       const listed = await listLandings(stateDir);
-      if (ticketLandingOwner(listed, job.workspace, job.ticket) !== undefined) {
+      if (ticketLandingOwner(listed, job.workspace, job.ticket) !== undefined || this.#ports.updating()) {
         return undefined;
       }
       const record: LandingRecord = {
@@ -444,11 +432,9 @@ export class AutoLand {
       case 'archiving':
         await this.#archive(id, record);
         return;
-      case 'planner_wait':
-        await this.#plannerWait(id, record);
-        return;
+      case 'planner_wait': // of an earlier version, both: merged and archived
       case 'updating':
-        await this.#updating(id, record);
+        await this.#finish(id, { ...record, result: record.result ?? LANDED });
         return;
       case 'finished':
         return;
@@ -474,14 +460,13 @@ export class AutoLand {
     return job !== undefined && job.created_at === record.key.created_at && job.iteration === record.key.iteration && job.prepared_commit === record.key.sha ? job : undefined;
   }
 
-  // An auto_land event of the record's job (current, else its archived directory), and its notification.
-  async #event(record: LandingRecord, id: string, action: AutoLandAction, detail: string, archivedName?: string): Promise<void> {
+  // An auto_land event of the record's current job, and its notification.
+  async #event(record: LandingRecord, id: string, action: AutoLandAction, detail: string): Promise<void> {
     const { jobs, stateDir } = this.#ports;
     const { workspace, ticket } = record.key;
     const text = scrubDetail(detail, stateDir);
-    const name = archivedName ?? ticket;
     try {
-      await jobs.appendEvent(workspace, name, { ts: now(), iteration: record.key.iteration, type: 'auto_land', action, landing_id: id, detail: text });
+      await jobs.appendEvent(workspace, ticket, { ts: now(), iteration: record.key.iteration, type: 'auto_land', action, landing_id: id, detail: text });
     } catch (error) {
       this.#log(`${workspace}/${ticket}: the auto_land ${action} event could not be written: ${error instanceof Error ? error.message : String(error)}`);
     }
@@ -636,11 +621,10 @@ export class AutoLand {
   }
 
   // The archive: the job (still of the key) archived with its Task file; one archived before an
-  // interruption is found by its created_at and its Task file's move resumed. Then the planner wait, or the finish when updates are off.
-  async #archive(id: string, start: LandingRecord): Promise<void> {
+  // interruption is found by its created_at and its Task file's move resumed. Then the landing is finished, in one write with archive_dir and result.
+  async #archive(id: string, record: LandingRecord): Promise<void> {
     const { jobs } = this.#ports;
-    const { workspace, ticket, created_at } = start.key;
-    let record = start;
+    const { workspace, ticket, created_at } = record.key;
     try {
       const current = await jobs.read(workspace, ticket).catch(() => undefined);
       let archived: string | undefined;
@@ -659,138 +643,18 @@ export class AutoLand {
         archived = `jobs/${workspace}/${archived}`;
         await this.#ports.archiveTask(workspace, ticket, id);
       }
-      record = await this.#write(id, { ...record, status: 'planner_wait', archive_dir: archived, update_deadline: record.update_deadline ?? this.#iso(UPDATE_CAP_MS) });
+      await this.#finish(id, { ...record, archive_dir: archived, result: LANDED });
       this.#ports.notify(workspace, ticket, 'archived', scrubDetail(`Merged and archived (${archived}).`, this.#ports.stateDir));
     } catch (error) {
       this.#logOnce(`archive ${id}`, `${workspace}/${ticket}: the landed job could not be archived yet: ${error instanceof Error ? error.message : String(error)}`);
-      return;
-    }
-    await this.#withoutUpdate(id, record);
-  }
-
-  // An archived landing whose updater is not launched, by the workspace's auto_land_update now: off, its result recorded first (a later pass completes
-  // it whatever the setting says then), its update_skipped event once, then finished. Whether the update must not start in this pass: finished, or tried
-  // again at the next pass, as the registry (the setting is not known) or the job's log (the event is not known to be there) cannot be read or written.
-  // The registry alone is read, never the checkout. A workspace no longer registered has no setting: updates on.
-  async #withoutUpdate(id: string, start: LandingRecord): Promise<boolean> {
-    const { workspace, ticket } = start.key;
-    let record = start;
-    if (record.result?.code !== UPDATE_OFF_CODE) {
-      try {
-        if (!(await (this.#ports.updatesOff ?? (async () => landingUpdatesOff(await loadRegistry())))())) return false;
-      } catch (error) {
-        this.#logOnce(`update setting ${id}`, `${workspace}/${ticket}: the update waits, auto_land_update cannot be read: ${error instanceof Error ? error.message : String(error)}`);
-        return true;
-      }
-      record = await this.#write(id, { ...record, result: { code: UPDATE_OFF_CODE, reason: UPDATE_OFF_REASON } });
-    }
-    try {
-      await this.#tellSkipped(id, record);
-    } catch (error) {
-      this.#logOnce(`update skipped ${id}`, `${workspace}/${ticket}: the landing waits, its update_skipped event could not be confirmed or written: ${error instanceof Error ? error.message : String(error)}`);
-      return true;
-    }
-    await this.#finish(id, record);
-    return true;
-  }
-
-  // The archived job's update_skipped event, unless its log has it already; a last line without its newline is closed first, the event itself too, as the
-  // Stream shows closed lines only (followLines). Throws while the log cannot be read or written; an archived job whose directory is gone has no Stream.
-  async #tellSkipped(id: string, record: LandingRecord): Promise<void> {
-    const { jobs } = this.#ports;
-    const { workspace, ticket, iteration } = record.key;
-    const name = archivedName(record) ?? ticket;
-    const missing = (error: unknown): boolean => (error as NodeJS.ErrnoException).code === 'ENOENT';
-    const text = await readFile(jobs.eventsPath(workspace, name), 'utf8').catch((error: unknown) => (missing(error) ? '' : Promise.reject(error)));
-    const told = text.split('\n').some((line) => {
-      try {
-        const event = JSON.parse(line) as { type?: unknown; action?: unknown; landing_id?: unknown } | null;
-        return event?.type === 'auto_land' && event.action === 'update_skipped' && event.landing_id === id;
-      } catch { // an empty or cut-off line is no event
-        return false;
-      }
-    });
-    try {
-      if (text !== '' && !text.endsWith('\n')) await appendFile(jobs.eventsPath(workspace, name), '\n');
-      if (told) return;
-      await jobs.appendEvent(workspace, name, { ts: now(), iteration, type: 'auto_land', action: 'update_skipped', landing_id: id, detail: UPDATE_OFF_REASON });
-    } catch (error) {
-      if (!missing(error)) throw error;
-      this.#log(`${workspace}/${ticket}: the archived job is gone, so its update_skipped event is written nowhere.`);
     }
   }
 
-  // Ten quiet planner minutes (or the cap), then the updater, spawned once (update_started_at); one that never took its record to updating counts as
-  // interrupted once the start is claimed as such (claimStart, exclusive of the updater's claim): an updater's claim is followed while it lives.
-  async #plannerWait(id: string, record: LandingRecord): Promise<void> {
-    if (record.update_started_at !== null) {
-      const now = await readLanding(this.#ports.stateDir, id); // read again: an updater that took the record meanwhile is followed
-      if (now?.status === 'planner_wait' && this.#now() - Date.parse(record.update_started_at) >= UPDATER_START_MS) {
-        const found = await claimStart(landingPath(this.#ports.stateDir, id), 'interrupted'); // undefined: ours; 'interrupted': a replay
-        const dead = typeof found === 'object' && found !== null && !this.#ports.updaterAlive(found) && (await readLanding(this.#ports.stateDir, id))?.status === 'planner_wait';
-        await (found === undefined || found === 'interrupted' || dead ? this.#held(id, now, 'update_interrupted', 'The updater did not start.') : undefined);
-      }
-      return;
-    }
-    if (await this.#withoutUpdate(id, record)) return;
-    // Quiet since the archive (the deadline less the cap) and since the planners' last activity, whichever is later.
-    const deadline = record.update_deadline === null ? this.#now() : Date.parse(record.update_deadline);
-    const quietSince = Math.max(deadline - UPDATE_CAP_MS, (await this.#ports.plannerActivity()) ?? Number.NEGATIVE_INFINITY);
-    if (this.#now() < deadline && this.#now() - quietSince < PLANNER_QUIET_MS) {
-      return;
-    }
-    await this.#ports.holdIfFree(ownHold(record, id)); // kept through the whole update, a rollback's marker removal included (auto-land-holds.ts)
-    await this.#write(id, { ...record, update_started_at: this.#iso() });
-    this.#ports.spawnUpdater(id);
-  }
-
-  // The updater's outcome: one of HOLD_CODES, or an updater that ended without one, finishes the landing with a failure hold (#held); restart_pending
-  // keeps the record (the slot) and its own hold (ownHold: taken at the spawn, again once per sf serve) until a restarted sf serve's smoke passed or failed.
-  async #updating(id: string, record: LandingRecord): Promise<void> {
-    if (record.result?.code === 'restart_pending') {
-      if (!this.#heldFor.has(id) && this.#heldFor.add(id)) { // once per sf serve (sf serve's start took it already: serveStartHolds, own)
-        const taken = await this.#ports.holdIfFree(ownHold(record, id));
-        const text = `The automatic landing's update restart_pending: ${record.result.reason} ${taken === 'other' ? 'The run queue was held by someone else already: that hold stays as it is, and the landing took none.' : 'The run queue is held until then.'}`;
-        await ((await hasLandingEvent(this.#ports.jobs, record.key.workspace, archivedName(record) ?? record.key.ticket, id, 'held')) ? undefined : this.#event(record, id, 'held', text, archivedName(record)));
-      }
-      return ((await this.#ports.verifyRestart?.(id)) ?? 'waiting') === 'waiting' ? undefined : this.#updating(id, (await readLanding(this.#ports.stateDir, id)) ?? record);
-    }
-    if (record.result !== null) {
-      if (!HOLD_CODES.includes(record.result.code)) { // installed, up to date, or refused before anything was pulled (a replay too): finished, its own hold released
-        await this.#finish(id, record);
-        await this.#event(record, id, record.result.code === 'updated' || record.result.code === 'up_to_date' ? 'updated' : 'refused', record.result.reason, archivedName(record));
-        return;
-      }
-      return this.#held(id, record, record.result.code, record.result.reason);
-    }
-    if (record.updater !== null && !this.#ports.updaterAlive(record.updater)) {
-      await this.#held(id, record, 'update_interrupted', 'The updater ended without an outcome.');
-    }
-  }
-
-  // A failed update: the landing's own hold swapped for a failure hold (the user releases it) in one step with no queue pass (replaceHoldIfOwn;
-  // a free queue takes it); a user's hold stays as it is, which the landing's record and event say. Then the landing finished.
-  async #held(id: string, record: LandingRecord, code: string, reason: string): Promise<void> {
-    const text = `The automatic landing's update ${code}: ${reason}`;
-    const swap = await this.#ports.replaceHoldIfOwn(ownHold(record, id), `auto_land:${record.key.workspace}/${record.key.ticket} ${scrubDetail(text, this.#ports.stateDir)}`);
-    const kept = swap === 'other' ? ' The run queue was held by someone else already: that hold stays as it is.' : '';
-    await this.#finish(id, { ...record, result: { code, reason: `${scrubDetail(reason, this.#ports.stateDir)}${kept}` } });
-    await this.#event(record, id, 'held', `${text}${kept}`, archivedName(record));
-  }
-
-  // Every path that finishes a landing ends here: its own hold released if still its own (idempotent), then the record finished, so a stop in
-  // between replays the release (and a finished record's hold left over goes at the next pass: releaseStaleHold). The steps the job's runner
-  // wrote on the record meanwhile (its recovery's marker) stay on it.
+  // Every path that finishes a landing ends here. The steps the job's runner wrote on the record meanwhile (its recovery's marker) stay on it.
   async #finish(id: string, record: LandingRecord): Promise<void> {
-    await this.#ports.releaseIfOwn(ownHold(record, id));
     const written = await readLanding(this.#ports.stateDir, id);
     await this.#write(id, { ...record, steps: { ...written?.steps, ...record.steps }, status: 'finished' });
   }
-}
-
-// The archived directory's name of a record (jobs/<workspace>/<name>), for its events.
-function archivedName(record: LandingRecord): string | undefined {
-  return record.archive_dir === null ? undefined : record.archive_dir.split('/').at(-1);
 }
 
 export const identity = (mr: JobMr): LandingMr => ({ host: mr.host, number: mr.number, url: mr.url });

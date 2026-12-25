@@ -1574,6 +1574,12 @@
                   "comments"
                 ]
               },
+              "title": {
+                "type": "string"
+              },
+              "template": {
+                "type": "string"
+              },
               "preview": {
                 "type": "object",
                 "properties": {
@@ -1803,6 +1809,12 @@
                       "fix",
                       "comments"
                     ]
+                  },
+                  "title": {
+                    "type": "string"
+                  },
+                  "template": {
+                    "type": "string"
                   },
                   "to": {
                     "type": "string"
@@ -2164,6 +2176,12 @@
                 "fix",
                 "comments"
               ]
+            },
+            "title": {
+              "type": "string"
+            },
+            "template": {
+              "type": "string"
             },
             "to": {
               "type": "string"

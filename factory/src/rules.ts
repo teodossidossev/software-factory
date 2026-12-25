@@ -1,11 +1,13 @@
 // The verifiable part of the Git rules and of the MR text's reader rule, the Implementer's tools
 // and the deny lists the factory hands to its session per turn, and the sensitive paths. The
-// Handbook (## Git rules, ## MR template) is the prose source.
+// Handbook (## Git rules, ## MR template) is the prose source. The form of the title and of the
+// headings, the factory's or a workspace's own, is src/mr-form.ts's.
 
 // Conventional Commits types allowed in the commit header.
 export const COMMIT_TYPES = ['feat', 'fix', 'chore', 'refactor', 'docs', 'test', 'perf', 'build', 'ci', 'style', 'revert'];
 export const MAX_HEADER_CHARS = 72;
-// Headings the MR text must contain (all of the MR template's but Screenshots).
+// Headings the MR text must contain (all of the MR template's but Screenshots), where the workspace
+// has no template of its own.
 export const MR_REQUIRED_HEADINGS = [
   '## What',
   '## Why',
@@ -163,31 +165,6 @@ function inSetextHeading(body: string[], prose: boolean[], index: number): boole
     next += 1;
   }
   return next > index && next < body.length && prose[next] === true && SETEXT_UNDERLINE.test(body[next]!);
-}
-
-function escapeRegExp(text: string): string {
-  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-}
-
-// The commit header and MR title rule: `<type>(<ticket>): <summary>`, at most 72 characters,
-// no trailing period.
-export function commitHeader(ticket: string): RegExp {
-  return new RegExp(`^(?=.{1,${MAX_HEADER_CHARS}}$)(${COMMIT_TYPES.join('|')})\\(${escapeRegExp(ticket)}\\): \\S.*(?<!\\.)$`, 'u');
-}
-
-// Why a header breaks the rule, or undefined when it follows it.
-export function headerProblem(ticket: string, header: string): string | undefined {
-  if (commitHeader(ticket).test(header)) {
-    return undefined;
-  }
-  const length = [...header].length;
-  if (length > MAX_HEADER_CHARS) {
-    return `it has ${length} characters, more than ${MAX_HEADER_CHARS}`;
-  }
-  if (header.endsWith('.')) {
-    return 'it ends with a period';
-  }
-  return `it must match "<type>(${ticket}): <imperative summary>" with <type> one of ${COMMIT_TYPES.join(', ')}`;
 }
 
 const ALL_GIT_COMMANDS = [

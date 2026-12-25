@@ -11,6 +11,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { preparationOf } from '../src/dashboard-preparation.js';
+import { DEFAULT_MR_FORM, shownTitle, titleRule } from '../src/mr-form.js';
 import { COMMIT_TYPES, MANUAL_CLAIM, MAX_HEADER_CHARS, MR_REQUIRED_HEADINGS } from '../src/rules.js';
 import { served, servedDetail } from './support/dashboard-client.js';
 import { type FakeElement, type FetchRequest, loadPage, type Page } from './support/fake-dom.js';
@@ -633,7 +634,10 @@ const MR_VIEW = {
   title: MR_TITLE, body: MR_BODY, factory: { title: MR_TITLE, body: MR_BODY }, edited: false, factory_new_at: null, branch: 'T-1-demo', base: 'main',
   branch_editable: false, branch_reason: 'The branch is in your checkout.', base_editable: false, base_reason: null, problems: [], pushed: false, pushed_at: null,
   editable: false, readonly_reason: 'The branch is in your checkout.', target: { host: 'github', repository: 'acme/app' },
-  rules: { commit_types: COMMIT_TYPES, max_header_chars: MAX_HEADER_CHARS, required_headings: MR_REQUIRED_HEADINGS, manual_claim: { source: MANUAL_CLAIM.source, flags: MANUAL_CLAIM.flags } },
+  rules: {
+    title: { source: titleRule(DEFAULT_MR_FORM.title, 'T-1').source, flags: 'u', shown: shownTitle(DEFAULT_MR_FORM.title, 'T-1') }, commit_types: COMMIT_TYPES, max_header_chars: MAX_HEADER_CHARS,
+    required_headings: MR_REQUIRED_HEADINGS, exact_headings: false, manual_claim: { source: MANUAL_CLAIM.source, flags: MANUAL_CLAIM.flags },
+  },
   commit: { title: MR_TITLE, body: MR_BODY }, commit_differs: false, notes: '',
 };
 

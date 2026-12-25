@@ -928,6 +928,11 @@ the switch decides the engine of jobs claimed after it, and a job keeps the engi
   `review_failed`: Retry review runs the step again, a message begins a Fix instead. A Fix of its
   comments that cannot start stops the job there too, and both then send that Fix; so does a failed
   write of the checkpoint once the answer is recorded, and both then go on from that answer.
+- **The form of the merge request** (`src/mr-form.ts`). `title` and `template` of the step with the
+  handler `mr_text`, and of no other. `title` is one line with the words `{summary}` (once), `{type}`
+  and `{ticket}`; `template` is Markdown whose `## ` headings, all of them, in their order and no
+  other, are the ones a text must have. The workspace's file wins over the shared one, each field for
+  itself; a field that nobody states has the factory's form. A job keeps the form it started with.
 - **The order of the steps** (`src/workflow-order.ts`). The engine goes on from a step only to the
   steps it knows there. A workflow whose steps that surely run stand in another order is refused, with
   the place in the settings file and what to write instead, by every claim (Start, the run queue,
@@ -1518,6 +1523,10 @@ section states none of them goes on with the settings.
 Version 33: a job's `workflow.snapshot.json` may name `quick_fix_max_lines`, `quick_fix_max_files`
 and `tool_stall_minutes` in `resolved_limits`; an older factory's check refuses such a snapshot. Its
 migration from 32 changes nothing, since a job without them goes on with the settings.
+
+Version 34: a step in a job's `workflow.snapshot.json` may hold `title` and `template`, the form of the
+merge request; an older factory's check refuses such a snapshot. Its migration from 33 changes nothing,
+since a job without them has the factory's form.
 
 A new file or event that no older factory reads, and that changes the meaning of nothing it does
 read, is not a change of the format. So SF-128 kept `STATE_VERSION` at 1: its `tests-<N>.json`
@@ -4182,13 +4191,15 @@ sandbox (ADR-0005): inside it, `git rebase` could not unlink the sandbox's place
    for `.software-factory/<ticket>.mr.md` only: the first line is the title, which is also the
    commit header; a blank line; the body by the MR template. It says that the factory commits,
    rebases and pushes, and that the commit message is the whole MR text: the title as the header,
-   then the body. It states `MR_TESTING_RULE` (`src/rules.ts`): `## Testing` lists only what was
+   then the body. Unless the workspace's template has no `## Testing`, it states `MR_TESTING_RULE` (`src/rules.ts`): `## Testing` lists only what was
    run in this job, with its result, and anything not run goes on a line starting with
-   `Not checked:`, saying who can run it. Before it, on its own line, it states `MR_READER_RULE`
+   `Not checked:`, saying who can run it. Before that, on its own line, it always states `MR_READER_RULE`
    (`src/rules.ts`): the text speaks to the colleagues who review the merge request, with no ids
    of decisions or findings, no word of who decided what or how the change was made, and none of
    the factory's notes. It asks for a short report (`# Report: <ticket>, MR
    preparation <attempt>`, `## Done`, `## Open questions`) and ends with the Handbook's `## Git rules` and `## MR template` verbatim.
+   A `template` of the workspace's own (section Workflow engine switch) stands in the place of the second,
+   whole, and a `title` of its own in one more paragraph at the end.
 
    **The test step** (SF-128, `src/test-command.ts`). The factory runs the workspace's
    `test_command` itself on the reviewed worktree, before the MR text turn, the commit and the
@@ -4717,7 +4728,7 @@ sandbox (ADR-0005): inside it, `git rebase` could not unlink the sandbox's place
    |---|---|
    | `implementer_question` | the reviewed change has nothing to commit against `base_commit` and the Report of the iteration has open questions (not empty, not "None."): checked before the MR text is read (`src/question-stop.ts`); the message is `The Implementer changed nothing and asks: <the questions>`, whitespace collapsed and cut at 400 characters with "…". A decision: `sf say` answers it |
    | `mr_text_missing` | `.software-factory/<ticket>.mr.md` absent or empty |
-   | `mr_text_invalid` | over 64 KiB, a first line that breaks `commitHeader(ticket)` in `src/rules.ts` (`<type>(<ticket>): <summary>`, type one of `feat fix chore refactor docs test perf build ci style revert`, at most 72 characters, no trailing period), or a missing `## What`, `## Why`, `## How`, `## Why the change`, `## Special things to note`, `## Change outline`, `## Testing` or `## Checklist` heading, or a `## Testing` line that starts with `By hand` or `Manual` (after any list marker, checkbox or emphasis) and does not contain `not` (`testingProblem` in `src/rules.ts`), or one of the factory's note headings, or an id of a decision or a finding (`processProblem` in `src/rules.ts`: the lines to delete, numbered as the description holds them) |
+   | `mr_text_invalid` | over 64 KiB, a first line that breaks `titleRule` in `src/mr-form.ts` (the workspace's `title`, else `<type>(<ticket>): <summary>`; type one of `feat fix chore refactor docs test perf build ci style revert`; for every form at most 72 characters, no trailing period), or `## ` headings that are not exactly those of the workspace's `template`, in their order, or without one a missing `## What`, `## Why`, `## How`, `## Why the change`, `## Special things to note`, `## Change outline`, `## Testing` or `## Checklist` heading, or a `## Testing` line that starts with `By hand` or `Manual` (after any list marker, checkbox or emphasis) and does not contain `not` (`testingProblem` in `src/rules.ts`), or one of the factory's note headings, or an id of a decision or a finding (`processProblem` in `src/rules.ts`: the lines to delete, numbered as the description holds them) |
    | `mr_empty` | the reviewed change has nothing to commit against `base_commit` |
    | `unreviewed_change` | the worktree changed again after the review of an iteration that itself brought an unreviewed change back to review (nothing is committed or published) |
    | `mr_commit_failed` | `git commit` failed, for example without a Git identity (stderr in the message) |
@@ -6608,7 +6619,7 @@ POST (anything else `405` with `Allow: GET, POST`):
 | `api/jobs/<ws>/<ticket>/iterations/<n>/report` | the Report, `text/markdown` |
 | `api/jobs/<ws>/<ticket>/iterations/<n>/patch` | the Patch, `text/x-diff` |
 | `api/jobs/<ws>/<ticket>/mr` | the MR text, `text/markdown`; 404 until there is one |
-| `api/jobs/<ws>/<ticket>/mr-view` | the Merge request screen (SF-080), `Execution.mergeRequestView`: `{title, body, factory: {title, body}, edited, edited_at, factory_new_at, branch, base, branch_editable, branch_reason, base_editable, base_reason, problems: [{field, message}], pushed, pushed_at, editable, readonly_reason, target: {host, repository}, rules: {commit_types, max_header_chars, required_headings, manual_claim: {source, flags}}, commit: {title, body} \| null, commit_differs, notes}`; `notes` is the factory's notes for the user (`src/mr-notes.ts`: Markdown, `''` without any; never part of the MR text); `branch_editable` and `base_editable` come from the job only (not pushed, not handed over, no merge request), `editable` is the screen's state, and the page disables the fields while either says no; an empty 404 without MR text or with a query. No network call (section Merge request screen) |
+| `api/jobs/<ws>/<ticket>/mr-view` | the Merge request screen (SF-080), `Execution.mergeRequestView`: `{title, body, factory: {title, body}, edited, edited_at, factory_new_at, branch, base, branch_editable, branch_reason, base_editable, base_reason, problems: [{field, message}], pushed, pushed_at, editable, readonly_reason, target: {host, repository}, rules: {title: {source, flags, shown}, commit_types, max_header_chars, required_headings, exact_headings, manual_claim: {source, flags}}, commit: {title, body} \| null, commit_differs, notes}`; `rules` are those of the job's own form of the merge request (`mrForm`): `title.shown` is the form as a person reads it, `commit_types` is empty for a form without `{type}`, and `exact_headings` says that the required headings are a template's, the only ones of their level and in their order; `notes` is the factory's notes for the user (`src/mr-notes.ts`: Markdown, `''` without any; never part of the MR text); `branch_editable` and `base_editable` come from the job only (not pushed, not handed over, no merge request), `editable` is the screen's state, and the page disables the fields while either says no; an empty 404 without MR text or with a query. No network call (section Merge request screen) |
 | `api/jobs/<ws>/<ticket>/changes` | the Changes screen's iterations (SF-079): `{base: {ref, commit}, iterations: [{n, ended_at, truncated, base_commit}]}`; `base.ref` is the job's base branch, `base.commit` the last published iteration's base; an iteration's `base_commit` is `null` when it is not known (section Changes) |
 | `api/jobs/<ws>/<ticket>/changes?from=base\|<N>&to=<N>` | the files of a view: `{files: [{path, status, additions, deletions, binary, unavailable}], more}`, `status` `added`, `modified` or `deleted`, sorted by path, at most 3000 files (`more: true` beyond). Only two pairs: `from=base` with a published `to` (the base of iteration `to` against `to`) and `from=<to − 1>` with `to` ≥ 2; any other pair, a half pair or another parameter is an empty 404 |
 | `api/jobs/<ws>/<ticket>/file?at=base\|<N>&path=<path>` | one side of one file (SF-079): `{kind: "text", text}`, `{kind: "absent"}`, `{kind: "binary", bytes}` (the blob's size, `null` at an iteration whose Patch holds no content), `{kind: "too_large", bytes}` above 1 MiB, or `{kind: "unavailable", reason}`; `at=base` takes `&of=<N>`, the iteration whose base is meant (the last one when left out). Only a path of a `changes` list of a view that shows that side is served (for `at=base&of=N` the list of `from=base&to=N`; for `at=N` those of `from=base&to=N`, `from=N−1&to=N` and `from=N&to=N+1`); any other path, `..`, `.software-factory/`, an iteration not published or another parameter is an empty 404 |
@@ -6798,11 +6809,12 @@ The job page's Merge request screen (SF-080, the prototype's `renderMr`, `render
 `api/jobs/<ws>/<ticket>/mr-view`.
 
 - **Form.** *Branch* ("Editable until the first push." or why it is fixed), *Base branch*, *MR
-  title* (the commit header too: `<type>(<ticket>): <summary>`, at most 72 characters) and
+  title* (the commit header too, in the job's form: `<type>(<ticket>): <summary>` unless the workspace has its own, at most 72 characters) and
   *Description* with Edit | Preview. Preview renders the Markdown as nodes (headings, paragraphs,
   lists, task lists with disabled boxes, code fences, tables, inline code, bold, italics, and
   links only to `http:` and `https:`, opened in a new tab); raw HTML shows as text. A "Not
-  checked:" line is marked, so is a manual check claimed as run (SF-058). "edited by you" when the
+  checked:" line is marked, so is a manual check claimed as run (SF-058), unless the workspace's
+  template has no `## Testing`. "edited by you" when the
   saved text is not the factory's, with *Show changes against the factory's text* (a line diff).
   After a new Clean that kept the user's text: "The factory wrote a new text (time). Compare ·
   Reset to factory text".
@@ -6821,8 +6833,8 @@ The job page's Merge request screen (SF-080, the prototype's `renderMr`, `render
   *Checks* (✓/✕: the title rule, branch and base set, the required headings, no manual check
   claimed as run) and, after an override of the gate, *Codex items not applied*.
 - **Checks.** The page checks the draft as it is typed with the values of the rules `mr-view`
-  sends from `src/rules.ts` (the commit types, the header length, the required headings and the
-  manual-claim pattern; the page builds the header pattern from them), each problem on its field; without unsaved changes the
+  sends from `src/rules.ts` and the job's form (the pattern of a title and its words, the commit types, the
+  header length, the required headings and whether they are the only ones, and the manual-claim pattern), each problem on its field; without unsaved changes the
   server's list of the saved text is shown. The factory checks again at Save, and its answer wins:
   a refusal shows in the bar and the view is read again.
 - **Bar.** "Unsaved changes", "Saved, edited by you" or "The factory's text", the problem count,
@@ -6845,7 +6857,7 @@ runs), the state checked before and after. Every check comes first; a refusal ch
 
 - The text is composed as the commit message is written (the title, a blank line, the body and a
   final newline) and must pass the factory's own rules (`mrTextProblem`: the title rule, the
-  required headings, SF-058, at most 64 KiB, no factory notes and no decision or finding ids),
+  headings, both by the job's form, SF-058, at most 64 KiB, no factory notes and no decision or finding ids),
   else `400 mr_text_invalid`. The first save keeps the factory's text as `mr-factory.md` next to
   `mr.md`; `edited` means the two differ.
 - **Commit message.** When the saved text differs from the prepared commit's message, the factory

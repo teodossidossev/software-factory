@@ -13,7 +13,10 @@
 // flow), the overlay's refusal, its absence from the snapshot and its projection for the page. And
 // the Design review's step: when the evaluator skips it and when it reaches it. And a workspace's own
 // step after Implement (the action skill): its transition, its refusals, its place on the Workflow page
-// and in the snapshot, its skills' way to the job. Last, the template's landing, the stages after the job,
+// and in the snapshot, its skills' way to the job.
+// And the form of the merge request (title and template of the step with the handler mr_text): whose
+// value counts, its bounds, its refusal on any other step, its place in the snapshot and on the page.
+// Last, the template's landing, the stages after the job,
 // and a workspace's messages after the merge in it (the action message): where they load, each refusal at
 // its line, their absence from the snapshot and the warning of a name without an address.
 import assert from 'node:assert/strict';
@@ -3077,6 +3080,140 @@ test('the page\'s limits of the next job: for every source the numbers a claim f
   assert.ok(claimLimits({ shared: 'workflows/_shared.yaml' }, loaded.workflow.limits, config).every(({ source }) => source === 'template' || source === 'default'));
 });
 
+// ---------- The form of the merge request: title and template of the step with the handler mr_text ----------
+
+const TITLE_REFUSED = 'The form of a title is one line of at most 128 characters with {summary} once, {type} and {ticket} at most once, and no other braces.';
+const TEMPLATE_REFUSED = 'A template is at most 16 KiB of Markdown with 1 to 16 different ## headings.';
+const onlyMrText = (field: string): string => `Only a step with the action mr_text takes ${field}: remove it here.`;
+// A settings file whose step mr_text has these fields; the value as a double-quoted text of YAML.
+const quoted = (value: string): string => JSON.stringify(value).replaceAll(' ', '\\u2028');
+const formFile = (fields: Record<string, string>, base = 'classic', step = 'mr_text'): string =>
+  ['schema_version: 1', `extends: ${base}`, 'steps:', `  ${step}:`, ...Object.entries(fields).map(([field, value]) => `    ${field}: ${quoted(value)}`), ''].join('\n');
+const formOf = ({ title, template }: Step): [string | undefined, string | undefined] => [title, template];
+
+test('the form of the merge request: each field on its own, the workspace\'s file before the shared one before the template; a template is replaced whole; a file that extends a template skips the shared one', async () => {
+  const form = async (own?: Record<string, string>, shared?: Record<string, string>, base = 'shared'): Promise<unknown> => {
+    const text = own === undefined ? undefined : formFile(own, base);
+    return formOf(stepOf(await effective(shared === undefined ? await settings(text) : await sharing(formFile(shared), text)), 'mr_text'));
+  };
+  const [title, template] = ['{ticket} | {summary}', '## What changes\nOne paragraph.\n\n## How to check it\nThe steps.\n'];
+  const lower = { title: '{ticket}: {summary}', template: '## Lower\nIts own words.\n' };
+  assert.deepEqual(await form(), [undefined, undefined]);
+  // The workspace's own file, both and one alone.
+  assert.deepEqual(await form({ title, template }, undefined, 'classic'), [title, template]);
+  assert.deepEqual(await form({ title }, undefined, 'classic'), [title, undefined]);
+  assert.deepEqual(await form({ template }, undefined, 'classic'), [undefined, template]);
+  // The shared one's, alone, under the workspace's, and skipped by a file that extends the template.
+  assert.deepEqual(await form(undefined, lower), [lower.title, lower.template]);
+  assert.deepEqual(await form({ title }, lower), [title, lower.template]);
+  assert.deepEqual(await form({ template }, lower), [lower.title, template]);
+  assert.deepEqual(await form({ title, template }, lower), [title, template]);
+  assert.deepEqual(await form({ title }, lower, 'classic'), [title, undefined]);
+  // The template's, under either file.
+  const line = '          action: mr_text\n';
+  const classic = await readFile(join(PACKAGE, 'workflows', 'classic.yaml'), 'utf8');
+  assert.equal(classic.split(line).length, 2);
+  const stated = classic.replace(line, `${line}          title: ${quoted(lower.title)}\n          template: ${quoted(lower.template)}\n`);
+  const over = (workspace: string, fields: Record<string, string>): unknown => formOf(stepOf(buildWorkflow('classic', stated, { workspace, text: formFile(fields) }).workflow, 'mr_text'));
+  assert.deepEqual(formOf(stepOf(buildWorkflow('classic', stated).workflow, 'mr_text')), [lower.title, lower.template]);
+  assert.deepEqual([over('_shared', { template }), over('demo', { title }), over('demo', { title, template })], [[lower.title, template], [title, lower.template], [title, template]]);
+  // A block of YAML as a person writes it, and nothing else of the workflow changes.
+  const block = await effective(await settings('schema_version: 1\nextends: classic\nsteps:\n  mr_text:\n    title: "{ticket} | {summary}"\n    template: |\n      ## What changes\n      One paragraph.\n\n      ## How to check it\n      The steps.\n'));
+  assert.deepEqual(formOf(stepOf(block, 'mr_text')), [title, template]);
+  const { title: _title, template: _template, ...rest } = stepOf(block, 'mr_text');
+  const plain = await effective(await settings());
+  assert.deepEqual(rest, stepOf(plain, 'mr_text'));
+  Object.assign(stepOf(plain, 'mr_text'), { title, template });
+  assert.deepEqual(block, plain);
+});
+
+test('the form of the merge request: every bound of a title and of a template, refused at the field in the loader\'s words, by a frozen snapshot\'s check too', async () => {
+  const headings = (count: number): string => Array.from({ length: count }, (_, index) => `## Part ${index}\n`).join('');
+  const kib = (bytes: number, letter = 'x'): string => `## A\n${letter.repeat((bytes - 5) / Buffer.byteLength(letter))}`;
+  const accepted: Record<'title' | 'template', string[]> = {
+    // 128 code points (an emoji is two UTF-16 units), a form longer than a title may be, one that ends with a period.
+    title: ['{summary}', '{type}({ticket}): {summary}', '{summary} [{ticket}/{type}]', `${'🎈'.repeat(119)}{summary}`, '{summary}.', ' {summary}'],
+    template: ['## A', headings(1), headings(16), kib(16 * 1024 - 1, 'é'), kib(16 * 1024), '## A\r\n## a\r\n', '# One\n\n## A\n### B\n### B\n```\n## A\n```\n'],
+  };
+  const refused: Record<'title' | 'template', string[]> = {
+    title: ['', 'Change it', '{ticket}', '{summary} {summary}', '{type} {type} {summary}', '{ticket} {ticket} {summary}', '{other} {summary}', '{Summary}', '{summary', '{ {summary}', '{summary} }', '{{summary}}', '{} {summary}',
+      `${'🎈'.repeat(120)}{summary}`, '{ticket}\n{summary}', '{summary}\n', '{ticket}\r{summary}', '{ticket} {summary}'],
+    template: ['', 'Only words.', '# A\n### B\n', '##\n## \n', ' ## A\n', '```\n## A\n```\n', headings(17), '## A\n## B\n## A\n', '## A\n## A  \n', kib(16 * 1024 + 1), kib(16 * 1024 + 1, 'é')],
+  };
+  const words = { title: TITLE_REFUSED, template: TEMPLATE_REFUSED };
+  const frozen = await effective(await settings());
+  for (const field of ['title', 'template'] as const) {
+    for (const value of accepted[field]) {
+      assert.equal(stepOf(await effective(await settings(formFile({ [field]: value }))), 'mr_text')[field], value, JSON.stringify(value.slice(0, 80)));
+    }
+    for (const value of refused[field]) {
+      const text = formFile({ [field]: value });
+      assert.deepEqual(await failure(async () => effective(await settings(text))), [`workflows/demo.yaml:${at(text, `${field}:`)}: steps.mr_text.${field}: ${words[field]}`], JSON.stringify(value.slice(0, 80)));
+      const snapshot = structuredClone(frozen);
+      stepOf(snapshot, 'mr_text')[field] = value;
+      assert.ok(failureSync(() => validateEffectiveWorkflow(snapshot)).some((line) => line.endsWith(`.${field}: ${words[field]}`)));
+    }
+  }
+  // Another kind of value is the schema's to refuse, and both faults of one file are told, each once.
+  const number = 'schema_version: 1\nextends: classic\nsteps:\n  mr_text: {title: 12}\n';
+  assert.deepEqual(await failure(async () => effective(await settings(number))), [`workflows/demo.yaml:${at(number, 'title')}: steps.mr_text.title: Expected string.`]);
+  const both = formFile({ title: 'Change it', template: 'Only words.' });
+  assert.deepEqual(await failure(async () => effective(await settings(both))), [`workflows/demo.yaml:${at(both, 'title:')}: steps.mr_text.title: ${TITLE_REFUSED}`, `workflows/demo.yaml:${at(both, 'template:')}: steps.mr_text.template: ${TEMPLATE_REFUSED}`]);
+});
+
+test('the form of the merge request on any other step is refused, at the field or at what made the step another one: an own step, a step of the template, a step whose action or whose action\'s handler changed; the step goes by the handler, not by its name', async () => {
+  const good = { title: '{summary}', template: '## A' };
+  for (const field of ['title', 'template'] as const) {
+    for (const step of ['implement', 'fix', 'last_review', 'claude_review', 'tests', 'commit']) {
+      const text = formFile({ [field]: good[field] }, 'classic', step);
+      assert.deepEqual(await failure(async () => effective(await settings(text))), [`workflows/demo.yaml:${at(text, `${field}:`)}: steps.${step}.${field}: ${onlyMrText(field)}`], step);
+    }
+    // A workspace's own step, whatever form the value has.
+    for (const value of [good[field], 'x']) {
+      const text = ownStep({ [field]: quoted(value) });
+      assert.deepEqual(await failure(async () => effective(await settings(text))), [`workflows/demo.yaml:${at(text, `${field}:`)}: insert_after.0.step.${field}: ${onlyMrText(field)}`]);
+    }
+    // Stated in the shared file, and the workspace gives the step another action: cited at that line.
+    const other = 'schema_version: 1\nextends: shared\nsteps:\n  mr_text: {action: fix}\n';
+    assert.ok((await failure(async () => effective(await sharing(formFile({ [field]: good[field] }), other)))).includes(`workflows/demo.yaml:${at(other, 'action')}: steps.mr_text.action: ${onlyMrText(field)}`));
+  }
+  // An action of another name with the handler mr_text takes both, on a step of another name.
+  const mini = (handler: string): string => JSON.stringify({
+    schema_version: 1, id: 'own', limits: { iterations: null, cost_usd: null, codex_tokens: null },
+    bindings: { executors: { claude: { kind: 'agent', handler: 'claude' } }, actions: { describe: { executor: 'claude', handler } } },
+    flow: { id: 'root', kind: 'sequential', children: [{ id: 'words', executor: 'claude', action: 'describe', ...good }] },
+  });
+  assert.deepEqual(formOf(stepOf(buildWorkflow('own', mini('mr_text')).workflow, 'words')), [good.title, good.template]);
+  assert.deepEqual(failureSync(() => buildWorkflow('own', mini('implement'))).map((line) => line.replace(/^own\.yaml:\d+:\d+: /, '')), ['title', 'template'].map((field) => `flow.children.0.${field}: ${onlyMrText(field)}`));
+});
+
+test('the form of the merge request outside the loader: sf workflow validate gives the refusal alone, else both in its YAML; a claim freezes them; the Workflow page lists both only at mr_text and shows them in its YAML; the JSON Schema has both', async () => {
+  const form = { title: '{ticket} | {summary}', template: '## What changes\nOne paragraph.\n\n## How to check it\nThe steps.\n' };
+  const wrong = formFile({ title: 'Change it' });
+  const refused = sf(['workflow', 'validate', 'demo'], await registered(wrong));
+  assert.deepEqual([refused.status, refused.stdout, refused.stderr], [1, '', `workflows/demo.yaml:${at(wrong, 'title:')}: steps.mr_text.title: ${TITLE_REFUSED}\n`]);
+  const misplaced = formFile({ template: '## A' }, 'classic', 'fix');
+  assert.deepEqual(sf(['workflow', 'validate', 'demo'], await registered(misplaced)), { status: 1, stdout: '', stderr: `workflows/demo.yaml:${at(misplaced, 'template:')}: steps.fix.template: ${onlyMrText('template')}\n` });
+  const printed = sf(['workflow', 'validate', 'demo'], await registered(formFile(form)));
+  assert.deepEqual([printed.status, printed.stderr, formOf(stepOf(parseYaml(printed.stdout) as Template, 'mr_text'))], [0, '', [form.title, form.template]]);
+  // Frozen with the step at the claim, and absent where nobody states them.
+  const { payload } = await prepare({ overlay: formFile(form) });
+  assert.deepEqual(formOf(stepOf(payload.workflow, 'mr_text')), [form.title, form.template]);
+  const { payload: plain } = await prepare();
+  assert.deepEqual(['title', 'template'].map((field) => Object.hasOwn(stepOf(plain.workflow, 'mr_text'), field)), [false, false]);
+
+  const view = projectWorkflowView('demo', await loadWorkflow('demo', await settings(formFile(form))), ENTRY, VIEW_CONFIG);
+  const { start, end } = view.lines.mr_text!;
+  const lines = view.yaml.split('\n').slice(start - 1, end).join('\n');
+  assert.match(lines, /^\s*(?:- )?template: \|\n\s+## What changes\n\s+One paragraph\.\n\n\s+## How to check it\n\s+The steps\.$/m);
+  assert.match(lines, /^\s*(?:- )?title: "\{ticket\} \| \{summary\}"$/m);
+  const offered = view.nodes.flatMap((node) => (node.type === 'step' ? node.overlay_paths : [])).filter((path) => /\.(?:title|template)$/.test(path));
+  assert.deepEqual(offered, ['steps.mr_text.title', 'steps.mr_text.template']);
+
+  // A template's step, a settings file's change of one and the step it inserts.
+  assert.equal(JSON.stringify(workflowJsonSchema()).split('"title":{"type":"string"},"template":{"type":"string"}').length - 1, 3);
+});
+
 // ---------- A workspace's own step after Implement (the action skill) ----------
 
 // A settings file that inserts one step: the guide's example (docs/guide/planning.md), or its step's
@@ -3362,7 +3499,7 @@ test('a message after the merge refused, each at its line and without the value:
     [messageStep({ text: undefined }), 'step:', `${of}.text`, TEXT_LENGTH],
     ...['""', `"${'x'.repeat(2001)}"`, '12', 'null', '[SENTINEL]', '{ticket}'].map((text): [string, string, string, string] => [messageStep({ text }), 'text: ', `${of}.text`, TEXT_LENGTH]),
     ...['{author}', '{Ticket}', '{ticket}{SENTINEL-1}', '{größe}'].map((text): [string, string, string, string] => [messageStep({ text: `"${text}"` }), 'text: ', `${of}.text`, TEXT_WORDS]),
-    ...['model: SENTINEL', 'when: {fact: fix_due, equals: true}', 'enabled: false', 'optional: true', 'hooks: {before: []}', 'skills: [tdd]', 'timeout_ms: SENTINEL', 'color: SENTINEL'].map((line): [string, string, string, string] => {
+    ...['model: SENTINEL', 'when: {fact: fix_due, equals: true}', 'enabled: false', 'optional: true', 'hooks: {before: []}', 'skills: [tdd]', 'timeout_ms: SENTINEL', 'title: "{summary}"', 'template: "## SENTINEL"', 'color: SENTINEL'].map((line): [string, string, string, string] => {
       const field = line.split(':')[0]!;
       return [messageStep({ [field]: line.slice(field.length + 2) }), `${field}: `, `${of}.${field}`, MESSAGE_TAKES];
     }),

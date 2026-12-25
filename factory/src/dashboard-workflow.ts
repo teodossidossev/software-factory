@@ -7,7 +7,8 @@
 // local path and the source text never reach the answer, as JSON or as the YAML the page's YAML
 // pane numbers; the free-text fields shown go as they are only when they cannot be a path: a step's
 // lock and effort and an action's setting fields and references when they are plain names
-// (PLAIN_NAME), its literal model when it has a model ID's shape (MODEL_ID). The settings a
+// (PLAIN_NAME), its literal model when it has a model ID's shape (MODEL_ID). Only the form of the
+// merge request, a step's title and template, goes into the YAML as the file has it. The settings a
 // workflow's planning stages, actions and caps reference are resolved by name through an allowlist
 // (settingOf): each with its value as sf serve's Config parsed it or the workspace's registry entry
 // holds it, and where it comes from (environment or default, Config.sources; workspaces.json); a
@@ -367,15 +368,15 @@ const budgetCopy = (value: NonNullable<Step['budget']>): { cost_usd: number | nu
 // command, lock and ports as well, enabled only on an optional step. On a step that is no agent's,
 // model and effort take only null, session only fresh and escalate only false; model also on an
 // agent's step whose launch takes none (modelled: launchOf; src/workflow.ts refuses a literal one
-// there).
+// there). title and template only at the step that writes the merge request's text (handler).
 const NOT_AGENT_ONLY: Readonly<Partial<Record<(typeof PATCH_FIELDS)[number], string>>> = { model: 'null', effort: 'null', session: 'fresh', escalate: 'false' };
-function overlayPaths(step: Step, kind: WorkflowViewStep['executor_kind'], origin: WorkflowViewStep['origin'], modelled: boolean): string[] {
+function overlayPaths(step: Step, kind: WorkflowViewStep['executor_kind'], origin: WorkflowViewStep['origin'], modelled: boolean, handler: string | undefined): string[] {
   if (origin === 'inserted') {
     return ['insert_after[].step'];
   }
   // A step's hooks are not listed here: the page does not draw them yet. Nor is findings, which only a
   // workspace's own step takes.
-  return PATCH_FIELDS.filter((field) => field !== 'hooks' && field !== 'findings' && (field === 'enabled' ? step.optional === true : field === 'command' || field === 'lock' || field === 'ports' ? kind === 'command' : true))
+  return PATCH_FIELDS.filter((field) => field !== 'hooks' && field !== 'findings' && ((field !== 'title' && field !== 'template') || handler === 'mr_text') && (field === 'enabled' ? step.optional === true : field === 'command' || field === 'lock' || field === 'ports' ? kind === 'command' : true))
     .map((field) => {
       const only = kind === null || (kind === 'agent' && (field !== 'model' || modelled)) ? undefined : NOT_AGENT_ONLY[field];
       return `steps.${step.id}.${field}${only === undefined ? '' : ` (${only} only)`}`;
@@ -416,7 +417,7 @@ function stepView(value: Step, path: Path, parent: string, projected: Projected)
   const listedReview = action?.handler === 'last_review' && value.skills !== undefined;
   const setting = action?.handler === 'simplify' ? projected.simplify : null;
   return {
-    type: 'step', id: value.id, parent, origin, added_in: fileOf(path), overlay_paths: overlayPaths(value, kind, origin, modelled),
+    type: 'step', id: value.id, parent, origin, added_in: fileOf(path), overlay_paths: overlayPaths(value, kind, origin, modelled, action?.handler),
     template_when: templateStep?.when === undefined ? null : conditionText(templateStep.when),
     executor: value.executor, executor_kind: kind, executor_handler: executor?.handler ?? null, action: value.action, action_handler: action?.handler ?? null,
     action_settings: Object.entries(action?.settings ?? {}).filter(([field]) => !(listedReview && field === 'skill')).map(([field, setting]) => ({ field: plainOrNull(field)!, setting: plainOrNull(setting)! })),
@@ -582,6 +583,7 @@ function stepDefinition(value: Step): Definition {
     ['budget', value.budget === undefined ? undefined : Object.fromEntries(Object.entries(budgetCopy(value.budget)).filter(([, amount]) => amount !== null))],
     ['optional', value.optional], ['enabled', value.enabled], ['floor', value.floor], ['command', value.command], ['lock', plainOrNull(value.lock)],
     ['ports', value.ports === undefined ? undefined : [...value.ports]], ['findings', value.findings],
+    ['title', value.title], ['template', value.template],
   ];
   return Object.fromEntries(fields.filter(([, field]) => field !== undefined));
 }

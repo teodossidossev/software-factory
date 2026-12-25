@@ -7,9 +7,10 @@ import { type FileHandle, lstat, readFile, rm, writeFile } from 'node:fs/promise
 import { join, resolve } from 'node:path';
 import { FactoryError } from './errors.js';
 import { runGit } from './git.js';
+import { DEFAULT_MR_FORM, headerProblem, headingsProblem, type MrForm, shownHeadingsProblems, shownTitleProblem, TESTING_HEADING, testingLines } from './mr-form.js';
 import { changedPaths, writeResolutionPatch } from './patch.js';
 import { foreignPushTarget } from './push-target.js';
-import { COMMIT_TYPES, headerProblem, manualClaim, MAX_HEADER_CHARS, MR_REQUIRED_HEADINGS, processProblem, testingProblem } from './rules.js';
+import { manualClaim, processProblem, testingProblem } from './rules.js';
 import { TASK_DIR } from './task-file.js';
 
 const FETCH_TIMEOUT_MS = 60_000;
@@ -120,8 +121,8 @@ export async function gitBusy(cwd: string): Promise<boolean> {
 }
 
 // Problems of the MR text, or undefined when it is valid; product: the workspace is a product
-// workspace, whose text may not tell how the change was made either (processProblem).
-export function mrTextProblem(ticket: string, text: string, product = false): string | undefined {
+// workspace, whose text may not tell how the change was made either (processProblem); form: the job's.
+export function mrTextProblem(ticket: string, text: string, product = false, form: MrForm = DEFAULT_MR_FORM): string | undefined {
   const bytes = Buffer.byteLength(text, 'utf8');
   if (text.trim() === '') {
     return 'it is empty';
@@ -129,21 +130,20 @@ export function mrTextProblem(ticket: string, text: string, product = false): st
   if (bytes > MAX_MR_TEXT_BYTES) {
     return `it has ${bytes} bytes, more than ${MAX_MR_TEXT_BYTES}`;
   }
-  const lines = text.split(/\r?\n/);
-  const header = headerProblem(ticket, lines[0]!);
+  const first = text.split(/\r?\n/, 1)[0]!;
+  const header = headerProblem(ticket, first, form.title);
   if (header !== undefined) {
-    return `its first line "${lines[0]!.slice(0, 100)}" is not a valid title: ${header}`;
+    return `its first line "${first.slice(0, 100)}" is not a valid title: ${header}`;
   }
-  const missing = MR_REQUIRED_HEADINGS.filter((heading) => !lines.some((line) => line.trimEnd() === heading));
-  if (missing.length > 0) {
-    return `it lacks the heading(s) ${missing.join(', ')}`;
-  }
-  return testingProblem(lines) ?? processProblem(ticket, mrMessage(text).body.split('\n'), product);
+  const { body } = mrMessage(text);
+  // The rule on manual checks reads the lines as they are written: "## " ends a section, and mrMessage's "##" does not.
+  const written = text.slice(first.length);
+  return headingsProblem(body, form) ?? testingProblem(testingLines(written, form)) ?? processProblem(ticket, body.split('\n'), product);
 }
 
-// The MR text the Implementer wrote into the worktree, validated (mrTextProblem with product):
+// The MR text the Implementer wrote into the worktree, validated (mrTextProblem with product and form):
 // missing or empty is mr_text_missing, any other problem mr_text_invalid.
-export async function readMrText(cwd: string, ticket: string, product = false): Promise<{ ok: true; text: string } | ({ ok: false } & MrFailure)> {
+export async function readMrText(cwd: string, ticket: string, product = false, form: MrForm = DEFAULT_MR_FORM): Promise<{ ok: true; text: string } | ({ ok: false } & MrFailure)> {
   const fail = (code: string, message: string) => ({ ok: false as const, code, message });
   const path = mrTextPath(ticket);
   let text: string;
@@ -159,7 +159,7 @@ export async function readMrText(cwd: string, ticket: string, product = false): 
   } catch { // missing or unreadable: reported as mr_text_missing
     return fail('mr_text_missing', `${path} does not exist.`);
   }
-  const invalid = mrTextProblem(ticket, text, product);
+  const invalid = mrTextProblem(ticket, text, product, form);
   if (invalid !== undefined) {
     return fail(text.trim() === '' ? 'mr_text_missing' : 'mr_text_invalid', `${path} is invalid: ${invalid}.`);
   }
@@ -186,7 +186,6 @@ function sectionRange(lines: string[], heading: string, from: number, to: number
 
 // The factory's subsection of the workspace's test command, and the section it ends.
 export const CHECKS_HEADING = '### Checks';
-const TESTING_HEADING = '## Testing';
 
 // The MR text with the factory's ### Checks subsection at the end of `## Testing`: one line or
 // several, in order (the workspace's test command's, then its e2e command's), of the iteration the
@@ -204,10 +203,10 @@ export function withChecks(text: string, lines: string | readonly string[], iter
 // earlier preparation's); the rest of the section, a lone `- None.` too, stays. Without entries
 // only the old subsection goes; without either, or without the section, the text stays as it is.
 // The list is cut, with a closing line (more) that counts the rest, so the text stays within
-// MAX_MR_TEXT_BYTES.
+// MAX_MR_TEXT_BYTES. The first line, the title, is no heading and no fence, whatever it says.
 function withSubsection(text: string, heading: string, entries: string[], more: (rest: number) => string, parent: string): string {
   const lines = text.split('\n');
-  const range = sectionRange(lines, parent, 0, lines.length, /^#{1,2} /u);
+  const range = sectionRange(lines, parent, 1, lines.length, /^#{1,2} /u);
   if (range === undefined) {
     return text;
   }
@@ -307,23 +306,18 @@ export async function validBranchName(cwd: string, name: string): Promise<boolea
 }
 
 // Every problem of an MR text and its branch and base for the Merge request screen, each
-// with its field, in the screen's words: the title against the commit header rule (headerProblem),
-// the body once per missing required heading and once for a manual check claimed as run
-// (testingProblem), once for the factory's notes or an id of a decision or a finding
-// (processProblem: the reader rule), an empty branch or base. The same rules as mrTextProblem,
-// every problem listed.
-export function mrProblems(ticket: string, message: { title: string; body: string }, branch: string, base: string): Array<{ field: 'title' | 'body' | 'branch' | 'base'; message: string }> {
+// with its field, in the screen's words: the title against the form's rule (shownTitleProblem),
+// the body once per missing required heading, or once for headings that are not a template's, and once
+// for a manual check claimed as run (testingProblem), once for the factory's notes or an id of a
+// decision or a finding (processProblem: the reader rule), an empty branch or base. The same rules as
+// mrTextProblem, every problem listed.
+export function mrProblems(
+  ticket: string, message: { title: string; body: string }, branch: string, base: string, form: MrForm = DEFAULT_MR_FORM,
+): Array<{ field: 'title' | 'body' | 'branch' | 'base'; message: string }> {
   const problems: Array<{ field: 'title' | 'body' | 'branch' | 'base'; message: string }> = [];
-  const title = message.title;
-  if (headerProblem(ticket, title) !== undefined) {
-    const length = [...title].length;
-    problems.push({
-      field: 'title',
-      message: title.trim() === '' ? 'The title is required.'
-        : length > MAX_HEADER_CHARS ? `The title has ${length} characters, more than ${MAX_HEADER_CHARS}.`
-        : title.endsWith('.') ? 'The title ends with a period.'
-        : `The title must read "<type>(${ticket}): <summary>", with <type> one of ${COMMIT_TYPES.join(', ')}.`,
-    });
+  const title = shownTitleProblem(ticket, message.title, form.title);
+  if (title !== undefined) {
+    problems.push({ field: 'title', message: title });
   }
   if (branch.trim() === '') {
     problems.push({ field: 'branch', message: 'The branch is required.' });
@@ -331,11 +325,10 @@ export function mrProblems(ticket: string, message: { title: string; body: strin
   if (base.trim() === '') {
     problems.push({ field: 'base', message: 'The base branch is required.' });
   }
-  const lines = message.body.split('\n');
-  for (const heading of MR_REQUIRED_HEADINGS.filter((required) => !lines.some((line) => line.trimEnd() === required))) {
-    problems.push({ field: 'body', message: `Missing heading: ${heading}.` });
+  for (const problem of shownHeadingsProblems(message.body, form)) {
+    problems.push({ field: 'body', message: problem });
   }
-  const claim = manualClaim(lines);
+  const claim = manualClaim(testingLines(message.body, form));
   if (claim !== undefined) {
     problems.push({ field: 'body', message: `Testing claim: the ## Testing line "${claim.trim().slice(0, 90)}" reads as a check that was run. Anything not run goes on a line starting with "Not checked:".` });
   }

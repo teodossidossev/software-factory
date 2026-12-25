@@ -31,6 +31,7 @@ import type { PlannerSession, ResultStart } from '../../src/planner-session.js';
 import { MAX_RUNNING, MIN_RUNNING } from '../../src/queue.js';
 import { saveRegistry, type WorkspaceColor, workspaceColor } from '../../src/registry.js';
 import type { WorkspaceRow, WorkspaceSettings } from '../../src/setup.js';
+import { DEFAULT_MR_FORM, shownTitle, titleRule } from '../../src/mr-form.js';
 import { COMMIT_TYPES, MANUAL_CLAIM, MAX_HEADER_CHARS, MR_REQUIRED_HEADINGS } from '../../src/rules.js';
 import { DRAFT_MARKER, isDraft, taskSha256 } from '../../src/task-file.js';
 import { TicketHistory } from '../../src/ticket-history.js';
@@ -660,13 +661,17 @@ export class FakeActions {
     const factory = factoryText === undefined ? message : mrMessage(factoryText);
     const edited = factoryText !== undefined && factoryText !== text;
     const editable = job.state === 'ready_for_human_review';
+    const title = titleRule(DEFAULT_MR_FORM.title, ticket);
     return {
       title: message.title, body: message.body, factory, edited, edited_at: null, factory_new_at: null,
       branch: job.branch, base: job.base, branch_editable: true, branch_reason: null, base_editable: true, base_reason: null,
       problems: mrProblems(ticket, message, job.branch, job.base),
       pushed: false, pushed_at: null, editable, readonly_reason: editable ? null : 'The MR text can be edited while the job is ready for review.',
       target: { host: null, repository: null },
-      rules: { commit_types: [...COMMIT_TYPES], max_header_chars: MAX_HEADER_CHARS, required_headings: [...MR_REQUIRED_HEADINGS], manual_claim: { source: MANUAL_CLAIM.source, flags: MANUAL_CLAIM.flags } },
+      rules: {
+        title: { source: title.source, flags: title.flags, shown: shownTitle(DEFAULT_MR_FORM.title, ticket) }, commit_types: [...COMMIT_TYPES], max_header_chars: MAX_HEADER_CHARS,
+        required_headings: [...MR_REQUIRED_HEADINGS], exact_headings: false, manual_claim: { source: MANUAL_CLAIM.source, flags: MANUAL_CLAIM.flags },
+      },
       commit: null, commit_differs: false, notes: '',
     };
   }

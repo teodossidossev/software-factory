@@ -9,6 +9,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { POST_ROUTES, type RouteName } from '../src/dashboard-routes.js';
+import { mrTextProblem } from '../src/mr.js';
+import { DEFAULT_MR_FORM, type MrForm, shownTitle, titleRule } from '../src/mr-form.js';
 import { COMMIT_TYPES, MANUAL_CLAIM, MAX_HEADER_CHARS, MR_REQUIRED_HEADINGS } from '../src/rules.js';
 import { served } from './support/dashboard-client.js';
 import { type FakeElement, type FetchRequest, loadPage, type Page } from './support/fake-dom.js';
@@ -41,7 +43,15 @@ const BODY = [
   '## Special things to note', '- None.', '## Change outline', '- README.md', '## Testing', '- npm test: passed', '- Not checked: by hand, open the page (the user)',
   '## Checklist', '- [x] Branch name', '- [ ] Tests',
 ].join('\n');
-const RULES = { commit_types: COMMIT_TYPES, max_header_chars: MAX_HEADER_CHARS, required_headings: MR_REQUIRED_HEADINGS, manual_claim: { source: MANUAL_CLAIM.source, flags: MANUAL_CLAIM.flags } };
+// The rules.title of mr-view for a form of the title, and the rules of the factory's form.
+const titleOf = (form: string): Record<string, string> => {
+  const { source, flags } = titleRule(form, 'T-1');
+  return { source, flags, shown: shownTitle(form, 'T-1') };
+};
+const RULES = {
+  title: titleOf(DEFAULT_MR_FORM.title), commit_types: COMMIT_TYPES, max_header_chars: MAX_HEADER_CHARS, required_headings: MR_REQUIRED_HEADINGS, exact_headings: false,
+  manual_claim: { source: MANUAL_CLAIM.source, flags: MANUAL_CLAIM.flags },
+};
 const PASSED_AT = '2026-11-05T09:41:00.000Z';
 const hhmm = (ts: string): string => `${String(new Date(ts).getHours()).padStart(2, '0')}:${String(new Date(ts).getMinutes()).padStart(2, '0')}`;
 
@@ -394,12 +404,82 @@ test('mr screen: the checks run live with the server\'s rules; each problem on i
   assert.deepEqual(page.$('mrAttention').querySelectorAll('.notline').map((node) => [node.className, node.textContent]), [
     ['notline', 'Not checked: by hand, open the page (the user)'], ['notline bad', 'Testing claim: By hand: opened the page'],
   ]);
-  const { page: other } = await openMr(job('T-1', 'ready_for_human_review'), mrView({ rules: { ...RULES, commit_types: ['feat'] } }));
-  type(other, 'mrTitle', 'fix(T-1): A fix');
-  assert.equal(bad(other, 'title'), 'The title must read "<type>(T-1): <summary>", with <type> one of feat.');
+  // Rules that the test narrows: the page has no pattern, no words of the form, no types and no headings of its own.
+  const { page: other } = await openMr(job('T-1', 'ready_for_human_review'), mrView({ rules: { ...RULES, title: { source: '^feat: \\S+$', flags: 'u', shown: 'feat: <one word>' }, commit_types: ['feat'], required_headings: ['## Only'] } }));
+  assert.equal(hintOf(other, 'mrTitle'), 'One line, the commit header too: feat: <one word>, at most 72 characters.');
+  type(other, 'mrTitle', 'feat(T-1): Change the start page');
+  assert.equal(bad(other, 'title'), 'The title must read "feat: <one word>", with <type> one of feat.');
+  type(other, 'mrTitle', 'feat: Repair');
+  type(other, 'mrBody', 'None of the eight.');
+  assert.deepEqual([bad(other, 'title'), bad(other, 'body')], ['', 'Missing heading: ## Only.']);
   // Without unsaved changes the server's list of the saved text is shown.
   const { page: saved } = await openMr(job('T-1', 'ready_for_human_review'), mrView({ problems: [{ field: 'body', message: 'Missing heading: ## Why.' }] }));
   assert.deepEqual([bad(saved, 'body'), saveTexts(saved)], ['Missing heading: ## Why.', ['1 problem to fix before pushing']]);
+});
+
+test('mr screen: a workspace\'s own form: the help under the title and the live check go by it, one problem for headings that are not exactly its template\'s, read as the server reads them; the factory\'s form has its own help', async () => {
+  const { page: factorys } = await openMr(job('T-1', 'ready_for_human_review'), mrView());
+  assert.equal(hintOf(factorys, 'mrTitle'), 'One line, the commit header too: <type>(T-1): <summary>, at most 72 characters.');
+  const body = '## What changes\nThe README.\n## How to check it\n1. Open it.';
+  const rules = { ...RULES, title: titleOf('{ticket} | {summary}'), commit_types: [], required_headings: ['## What changes', '## How to check it'], exact_headings: true };
+  const { page } = await openMr(job('T-1', 'ready_for_human_review'), mrView({ title: 'T-1 | Change the README', body, rules }));
+  assert.equal(hintOf(page, 'mrTitle'), 'One line, the commit header too: T-1 | <summary>, at most 72 characters.');
+  type(page, 'mrTitle', TITLE);
+  assert.equal(bad(page, 'title'), 'The title must read "T-1 | <summary>".');
+  type(page, 'mrTitle', 'T-1 | Change the README.');
+  assert.equal(bad(page, 'title'), 'The title ends with a period.');
+  type(page, 'mrTitle', `T-1 | ${'x'.repeat(67)}`);
+  assert.equal(bad(page, 'title'), 'The title has 73 characters, more than 72.');
+  type(page, 'mrTitle', 'T-1 | Change the start page');
+  assert.deepEqual([bad(page, 'title'), bad(page, 'body'), saveTexts(page)], ['', '', ['Unsaved changes']]);
+  const sentence = 'It must have exactly these ## headings, in this order: What changes, How to check it.';
+  for (const wrong of ['## What changes\nx', '## How to check it\n## What changes', `${body}\n## Testing\nx`, body.replace('What changes', 'What Changes'), '## What changes\n```\n## How to check it\n```', BODY]) {
+    type(page, 'mrBody', wrong);
+    assert.equal(bad(page, 'body'), sentence, wrong);
+  }
+  assert.deepEqual(saveTexts(page), ['Unsaved changes', '1 problem to fix before pushing']);
+  for (const right of [`${body}\n\`\`\`\n## In a fence\n\`\`\``, body.replaceAll('\n', '\r\n'), body.replaceAll('\n', '  \n'), `${body}\n### A smaller one\n## `]) {
+    type(page, 'mrBody', right);
+    assert.equal(bad(page, 'body'), '', JSON.stringify(right));
+  }
+  // The rule on manual checks holds where the template has ## Testing.
+  const { page: tested } = await openMr(job('T-1', 'ready_for_human_review'), mrView({ title: 'T-1 | Change the README', body, rules: { ...rules, required_headings: ['## Testing'] } }));
+  type(tested, 'mrBody', '## Testing\n- By hand: opened the page');
+  assert.match(bad(tested, 'body'), /^Testing claim: /);
+  // An example of ## Testing in a code fence is no section, for the check and for "Before you push": the page's list is the server's.
+  const example = '```markdown\n## Testing\n- By hand: open the page\n- Not checked: the example\n```';
+  const lines = (shown: Page): string[] => shown.$('mrAttention').querySelectorAll('.notline').map((node) => node.textContent);
+  type(tested, 'mrBody', `${example}\n## Testing\n- By hand: opened the page\n- Not checked: the rest`);
+  assert.match(bad(tested, 'body'), /^Testing claim: the ## Testing line "- By hand: opened the page"/);
+  assert.deepEqual(lines(tested), ['Not checked: the rest', 'Testing claim: By hand: opened the page']);
+  // A template without the heading has no such rule, in the Preview either: its own steps by hand are no claim.
+  type(page, 'mrBody', `${body}\n- By hand: open the page\n${example}`);
+  assert.deepEqual([bad(page, 'body'), lines(page)], ['', []]);
+  const marked = async (required: string[], text: string): Promise<number> => {
+    const { page: shown } = await openMr(job('T-1', 'ready_for_human_review'), mrView({ title: 'T-1 | Change the README', body: text, rules: { ...rules, required_headings: required } }));
+    shown.$('mrText').querySelectorAll('button').find((node) => node.dataset.mrtab === 'preview')!.click();
+    await shown.flush();
+    return shown.$('mrPreview').querySelectorAll('.flag').length;
+  };
+  assert.deepEqual([await marked(rules.required_headings, `${body}\n\n- By hand: open the page`), await marked(['## Testing'], '## Testing\n- By hand: opened the page')], [0, 1]);
+});
+
+test('mr screen: the live check ends the ## Testing section where the factory\'s check of a text does: at "## " and "# " without a text too, not at "##" nor in a code fence, by the factory\'s form and by a template', async () => {
+  const headings = ['## What changes', '## Testing'];
+  const template: MrForm = { title: DEFAULT_MR_FORM.title, headings, template: headings.join('\n') };
+  const forms = [
+    { form: DEFAULT_MR_FORM, rules: RULES, body: BODY },
+    { form: template, rules: { ...RULES, required_headings: headings, exact_headings: true }, body: '## What changes\nThe README.\n## Testing\n- npm test: passed' },
+  ];
+  for (const { form, rules, body } of forms) {
+    const { page } = await openMr(job('T-1', 'ready_for_human_review'), mrView({ body, rules }));
+    for (const [between, claimed] of [['## ', false], ['# ', false], ['##  \t', false], ['##', true], ['### ', true], ['```\n## \n```', true]] as const) {
+      const text = body.replace('- npm test: passed', `- npm test: passed\n${between}\nBy hand: open the page`);
+      type(page, 'mrBody', text);
+      const answers = [bad(page, 'body').startsWith('Testing claim: '), mrTextProblem('T-1', `${TITLE}\n\n${text}\n`, false, form)?.startsWith('its ## Testing line "By hand: open the page"') ?? false];
+      assert.deepEqual(answers, [claimed, claimed], JSON.stringify([form.template, between]));
+    }
+  }
 });
 
 // What "Before you push" says of the reviews when it has nothing to list: its paragraph's class and

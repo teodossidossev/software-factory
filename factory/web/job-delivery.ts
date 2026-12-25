@@ -203,7 +203,7 @@ function beforeYouPush(detail: JobDetail, delivery: DeliveryView, m: LoadedMr): 
     card.append(reviewsParagraph(detail, delivery.test_passed_at));
   }
   // The ## Testing lines: what was not checked, and a manual check claimed as run.
-  const testing = section(m.body, '## Testing');
+  const testing = testingSection(m.view.rules, m.body);
   const claim = manualClaim(m.view.rules);
   for (const line of testing.filter((entry) => NOT_CHECKED.test(entry))) {
     const n = el('div', 'notline');

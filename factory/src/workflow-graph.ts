@@ -15,6 +15,7 @@
 // exit to its destination's entry, so the resumed step must lie on every path from the flow's
 // entry; it must also have no `when`, not be disabled, use the same agent binding and not sit in
 // a sibling branch of a parallel group.
+import { mrFormProblems } from './mr-form.js';
 import { takesModel } from './workflow-agent.js';
 import { evaluatePredicate } from './workflow-conditions.js';
 import { CLAUDE_EFFORTS, CODEX_EFFORTS, goesToFix, type Group, isGroup, MERGE_STAGE, MESSAGE_HANDLER, type Node, OWN_STEP_HANDLER, type Predicate, SKILL_STEPS, type Status, type Step, type Template } from './workflow-schema.js';
@@ -584,7 +585,8 @@ const NOT_ON_OWN_STEP = {
 
 // The problems of a workspace's own steps, each at the field at fault: an own step names a skill, runs
 // on Claude, is the one that ownStep finds, takes none of NOT_ON_OWN_STEP and leads to a Fix that runs
-// (fixProblems); findings belongs to an own step alone, and no other step resumes its session.
+// (fixProblems); findings belongs to an own step alone, and no other step resumes its session. With them
+// the problems of every step's title and template (src/mr-form.ts's mrFormProblems).
 export function ownStepProblems(workflow: Template): Problem[] {
   const { executors = {} } = workflow.bindings;
   const standing = ownStep(workflow)?.step;
@@ -594,14 +596,16 @@ export function ownStepProblems(workflow: Template): Problem[] {
       return [];
     }
     const at = (field: string): Path => [...placed.path, field];
+    const byAction: Path[] = [at('action'), ['bindings', 'actions', step.action, 'handler']];
+    const problems: Problem[] = mrFormProblems(step, handlerOf(workflow, step) === 'mr_text').map(({ field, message }) => ({ path: at(field), message, alternatives: byAction }));
     if (handlerOf(workflow, step) !== OWN_STEP_HANDLER) {
       const resumes = standing !== undefined && typeof step.session === 'object' && step.session.resume === standing.id;
       return [
-        ...(step.findings === undefined ? [] : [{ path: at('findings'), message: 'Only a step with the action skill takes findings: remove it here.', alternatives: [at('action'), ['bindings', 'actions', step.action, 'handler']] }]),
+        ...problems,
+        ...(step.findings === undefined ? [] : [{ path: at('findings'), message: 'Only a step with the action skill takes findings: remove it here.', alternatives: byAction }]),
         ...(resumes ? [{ path: [...at('session'), 'resume'], message: `No step goes on in the session of ${standing.id}, which ends with that step: resume implement instead.` }] : []),
       ];
     }
-    const problems: Problem[] = [];
     if ((step.skills ?? []).length === 0) {
       problems.push({ path: at('skills'), message: 'A step with the action skill needs at least one skill: name it in skills, for example skills: [human-review].', alternatives: [at('action')] });
     }

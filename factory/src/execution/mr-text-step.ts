@@ -9,6 +9,7 @@
 import { GUARD_MAX_MR_TURNS, guardMessage, type GuardTerm, maskedMrTextFailure, MAX_GUARD_MESSAGE, redactAdded, scanMrText } from '../guard.js';
 import type { Job } from '../jobs.js';
 import { mrMessage, mrTextProblem, readMrText, sameMessage, withChecks } from '../mr.js';
+import { hasTesting } from '../mr-form.js';
 import { mrPrompt } from '../prompts.js';
 import type { Workspace } from '../registry.js';
 import type { DeliveryOutcome } from '../review-results.js';
@@ -19,6 +20,7 @@ import { e2eChecksLine, type E2eRecord } from '../e2e-command.js';
 import { type DeliveryAttempt, type DeliveryOrigin, openAttempt, settleDelivery } from './delivery-effects.js';
 import type { JobStorePort, LivePort, SettingsPort } from './ports.js';
 import type { Live } from './shared.js';
+import { mrForm } from './workflow-step-model.js';
 
 // A draft that ends with a stop for the user before it was validated: a question, the last
 // review's stop, a cancellation (the session retired, a send that replaced it), or MR preparation
@@ -44,7 +46,8 @@ export interface MrTurn {
 // What the validation of a draft found: a draft that breaks the rules (invalid, the masked message
 // of mr_text_invalid and the like); a guard hit sent back for new text (rewrite) or, after the last
 // turn it allows, a stop (refused); or the MR text to commit (valid): the user's own saved text when
-// it passes the rules, else the factory's, each with the workspace's ### Checks.
+// it passes the rules, else the factory's, each with the workspace's ### Checks where it has a
+// ## Testing (a template of the workspace's own may leave it out).
 export type MrTextDraft =
   | { kind: 'invalid'; code: string; message: string }
   | { kind: 'rewrite' }
@@ -95,7 +98,8 @@ export class MrTextStep {
 
   // The MR text turn's prompt, the same for its launch, a guard rewrite and a replay after a usage
   // limit: a quick fix's carries the job's MR text (null: it could not be read). The target is the
-  // job's own: the test step may have read a newer one after the caller fixed the turn's.
+  // job's own: the test step may have read a newer one after the caller fixed the turn's. The form of the
+  // text is the one the job's workflow froze (mrForm), which the validation checks it against.
   async #prompt(job: Job, turn: MrTurn): Promise<string> {
     const mrText = job.quick_fix === undefined ? undefined : await this.#ports.store.jobs.readMrText(job.workspace, job.ticket).catch((error: unknown) => {
       console.error(error);
@@ -103,7 +107,7 @@ export class MrTextStep {
     });
     return mrPrompt({
       ticket: job.ticket, branch: job.branch, targetRef: turn.targetRef, targetCommit: job.target_commit ?? turn.targetCommit, attempt: turn.attempt,
-      previousError: turn.previousError, handbook: this.#ports.settings.handbook, mrText,
+      previousError: turn.previousError, handbook: this.#ports.settings.handbook, mrText, form: await mrForm(this.#ports, job),
     });
   }
 
@@ -145,8 +149,9 @@ export class MrTextStep {
   }
 
   // The draft the turn wrote in the worktree, validated and settled (MrTextDraft). The workspace's
-  // test and e2e runs of this iteration, each whose record exists, go in as ### Checks of ## Testing;
-  // the lines the factory added lose every guard term (the Implementer's own lines are its to reword).
+  // test and e2e runs of this iteration, each whose record exists, go in as ### Checks of ## Testing,
+  // unless the job's form has no such heading (hasTesting); the lines the factory added lose every
+  // guard term (the Implementer's own lines are its to reword).
   // The user's own saved text stays the MR text unless it fails the rules (then the factory's new
   // text is committed and approve refuses until it is saved valid or reset); it gets the factory's
   // ### Checks too, and is checked by the guard at the push. The factory's text is checked here: a
@@ -154,19 +159,20 @@ export class MrTextStep {
   async validate(job: Job, live: Live, terms: GuardTerm[], product: boolean): Promise<MrTextDraft> {
     const { jobs } = this.#ports.store;
     const cwd = live.cwd;
-    const written = await readMrText(cwd, job.ticket, product);
+    const form = await mrForm(this.#ports, job);
+    const written = await readMrText(cwd, job.ticket, product, form);
     if (!written.ok) {
       await this.settle(job, { status: 'fail', reason: 'invalid draft' });
-      return { kind: 'invalid', code: written.code, message: await maskedMrTextFailure(cwd, job.ticket, written, terms, product) };
+      return { kind: 'invalid', code: written.code, message: await maskedMrTextFailure(cwd, job.ticket, written, terms, product, form) };
     }
     const tests = await jobs.readTests(job.workspace, job.ticket, job.iteration);
     const e2e = await jobs.readTests<E2eRecord>(job.workspace, job.ticket, job.iteration, 'e2e');
     const checks = [...(tests === undefined ? [] : [{ line: checksLine(tests), kind: 'tests' as const }]), ...(e2e === undefined ? [] : [{ line: e2eChecksLine(e2e), kind: 'e2e' as const }])];
-    const checked = (text: string): string => (checks.length === 0 ? text : withChecks(text, checks.map((check) => check.line), job.iteration, checks.map((check) => check.kind)));
+    const checked = (text: string): string => (checks.length === 0 || !hasTesting(form) ? text : withChecks(text, checks.map((check) => check.line), job.iteration, checks.map((check) => check.kind)));
     const factoryText = redactAdded(checked(written.text), written.text, terms);
     const saved = await this.#userMrText(job);
     const userText = saved === undefined ? undefined : redactAdded(checked(saved), saved, terms);
-    const usersOwn = userText !== undefined && mrTextProblem(job.ticket, userText) === undefined;
+    const usersOwn = userText !== undefined && mrTextProblem(job.ticket, userText, false, form) === undefined;
     const hits = usersOwn ? [] : scanMrText(factoryText, terms);
     if (hits.length > 0) {
       const turns = live.mr?.guardTurns ?? 0;

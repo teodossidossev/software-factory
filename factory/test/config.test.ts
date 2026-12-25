@@ -173,6 +173,23 @@ test('the Claude review of a job (SF-131, claudeReviewDecision): the gate off me
   assert.deepEqual(claudeReviewDecision({ claudeReview: 'ticket', gate: off }, 'codex'), { claude_review: true, reason: 'the gate is off (SF_GATE=off)' });
 });
 
+test('the settings files\' claude_review (SF-569-2, claudeReviewDecision): over SF_CLAUDE_REVIEW, under the Task file\'s review and a gate that is off; never a Claude review that the workflow turns off', () => {
+  const on = { on: true as const, codexPath: '/bin/codex' };
+  const off = { on: false as const, reason: 'SF_GATE=off' };
+  const both = { claude: false, codex: false };
+  assert.deepEqual(claudeReviewDecision({ claudeReview: 'ticket', gate: on }, undefined, both, 'always'), { claude_review: true, reason: 'the job\'s workflow says claude_review: always' });
+  assert.deepEqual(claudeReviewDecision({ claudeReview: 'always', gate: on }, undefined, both, 'ticket'), { claude_review: false, reason: 'the job\'s workflow says claude_review: ticket' });
+  assert.deepEqual(claudeReviewDecision({ gate: on }, undefined, undefined, 'ticket'), { claude_review: false, reason: 'the job\'s workflow says claude_review: ticket' });
+  for (const declared of ['ticket', 'always'] as const) {
+    assert.deepEqual(claudeReviewDecision({ claudeReview: 'ticket', gate: on }, 'claude', both, declared), { claude_review: true, reason: 'the Task file says review: claude' });
+    assert.deepEqual(claudeReviewDecision({ claudeReview: 'always', gate: on }, 'codex', both, declared), { claude_review: false, reason: 'the Task file says review: codex' });
+    assert.deepEqual(claudeReviewDecision({ claudeReview: 'ticket', gate: off }, 'codex', both, declared), { claude_review: true, reason: 'the gate is off (SF_GATE=off)' });
+    assert.deepEqual(claudeReviewDecision({ claudeReview: 'ticket', gate: on }, undefined, { claude: false, codex: true }, declared), { claude_review: true, reason: 'the gate is off (the job\'s workflow turns it off)' });
+  }
+  assert.deepEqual(claudeReviewDecision({ claudeReview: 'always', gate: on }, undefined, { claude: true, codex: false }, 'always'), { claude_review: false, reason: 'the job\'s workflow turns the Claude review off' });
+  assert.deepEqual(claudeReviewDecision({ claudeReview: 'always', gate: on }, undefined, { claude: true, codex: false }, 'ticket'), { claude_review: false, reason: 'the job\'s workflow says claude_review: ticket' });
+});
+
 test('SF_FIX_SESSION (SF-316): default resume; resume, fresh and alternate are read; any other value is invalid_config at start', () => {
   const base = { HOME: '/home/u', SF_STATE_DIR: '/tmp/sf-config-test-state' };
   assert.equal(loadConfig(base).fixSession, 'resume');

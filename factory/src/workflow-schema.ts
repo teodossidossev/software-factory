@@ -542,6 +542,14 @@ const patch = z.strictObject({
   preview: previewSchema.optional(),
 });
 
+// Who reviews a job, set by a settings file and never by a template. claude_review: which Tasks get
+// the Claude review, in the words of SF_CLAUDE_REVIEW, which decides where no file says anything:
+// ticket, only one that says review: claude; always, every one but those that say review: codex
+// (src/config.ts's claudeReviewDecision).
+const reviews = z.strictObject({ claude_review: z.enum(['ticket', 'always']).optional() });
+
+// A settings file, the shared one or a workspace's own: what it extends (a template, or for a
+// workspace's file the shared one) and what it changes.
 export const overlaySchema = z.strictObject({
   schema_version: z.literal(1),
   extends: id,
@@ -553,6 +561,7 @@ export const overlaySchema = z.strictObject({
   }).optional(),
   steps: z.record(id, patch).optional(),
   insert_after: z.array(z.strictObject({ after: id, step: stepSchema })).optional(),
+  reviews: reviews.optional(),
   // The budget fuse's switch, the limits a claim resolves and the factory's own attempts, at least one
   // of them; every other limit stays the template's.
   limits: z.strictObject({ calibrated_budget: z.boolean().optional(), ...limitFields('overlay'), technical_failure_retries: technicalFailureRetries })
@@ -565,9 +574,9 @@ export const overlaySchema = z.strictObject({
 // snapshot read back): the template's shape, with the budget of rule files allowed on its planning,
 // the plan check's policy on the task_check planning stage alone, the plan revision's patch on the plan_revision stage alone, the plan
 // approval's mode on the approval stage alone, the plan source on the request stage alone and the
-// planner's skills on the planner_session stage alone; and a preview on a builtin handover step alone
-// (previewProblems).
-const effectiveOf = (flow: typeof effectiveGroupSchema) => templateSchema.extend({ planning: effectivePlanningSchema.optional(), flow }).superRefine((value, context) => {
+// planner's skills on the planner_session stage alone; a preview on a builtin handover step alone
+// (previewProblems); and the settings files' reviews section, absent when none of them says anything.
+const effectiveOf = (flow: typeof effectiveGroupSchema) => templateSchema.extend({ planning: effectivePlanningSchema.optional(), flow, reviews: reviews.optional() }).superRefine((value, context) => {
   for (const problem of previewProblems(value)) {
     context.addIssue({ code: 'custom', ...problem });
   }

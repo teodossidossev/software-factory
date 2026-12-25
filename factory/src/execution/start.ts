@@ -346,9 +346,10 @@ export class StartPart {
   async #claim(workspace: Workspace, ticket: string, plan: Plan, images: ResolvedImage[], by: Decider, engine: ClaimEngine, snapshot: Buffer, created: string, designs: DesignFreeze): Promise<Claimed> {
     const { base, continues, buildsOn, branch } = plan;
     const worktree = this.#peers.handover.worktreePath(workspace.name, ticket);
-    // A workflow claim's reviewers as its snapshot was settled: by what the workflow turns off, which a snapshot frozen with SF_REVIEW=off does not tell.
+    // A workflow claim's reviewers as its snapshot was settled: by what the workflow turns off, which a snapshot frozen with SF_REVIEW=off does not tell, and by the settings files' word, which that one holds too.
     const frozen = parseSnapshot(snapshot).payload.workflow;
-    const setup = claudeReviewDecision(this.#settings.config, plan.review, engine.engine === 'workflow' && this.#settings.config.review ? reviewsOff(frozen) : undefined);
+    const onWorkflow = engine.engine === 'workflow';
+    const setup = claudeReviewDecision(this.#settings.config, plan.review, onWorkflow && this.#settings.config.review ? reviewsOff(frozen) : undefined, onWorkflow ? frozen.reviews?.claude_review : undefined);
     const fixSession = fixSessionDecision(this.#settings.config, plan.fixSession, workspace.name, ticket);
     // A Restart's claim releases the earlier run's agent scratch for good (agent-scratch.ts). A workflow claim of the approved text freezes its write grant (the approved ## Files); a classic or unapproved claim has none.
     await releaseAllAgentScratch(this.#store.jobs.dir(workspace.name, ticket)).catch((error: unknown) => console.error(error));

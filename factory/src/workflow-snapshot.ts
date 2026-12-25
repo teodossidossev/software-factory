@@ -8,7 +8,8 @@
 //
 // The classic reviewers, by step ID: claude_review is on when the review is on (Config.review), its
 // step is enabled in the layer's merged workflow and claudeReviewDecision says so for the Task's
-// review key (for the workflow engine also from what that workflow turns off, reviewsOff); codex_gate
+// review key (for the workflow engine also from what that workflow turns off, reviewsOff, and from its
+// reviews.claude_review, which a classic claim's snapshot holds too without going by it); codex_gate
 // when the review is on, its step enabled and the gate on (Config.gate). Both flags are written into a
 // classic workflow as explicit enabled booleans, but for the gate of a workflow claim with the review
 // on: its step holds the merged workflow's word alone, never Config.gate, which every round reads, so
@@ -479,8 +480,8 @@ export type Settled = { layers: CheckedLayer[]; reports: FloorReport[] };
 // Every layer settled under config: the classic reviewers' flags (written into a classic
 // workflow), the e2e steps pruned without an e2e command, each layer checked again and its floor
 // validated. onWorkflow: for the workflow engine, whose Claude review is decided with what the layer
-// turns off, and whose gate ends up, once the floor is validated, with the layer's word alone (the
-// file's header).
+// turns off and its reviews.claude_review, and whose gate ends up, once the floor is validated, with
+// the layer's word alone (the file's header).
 function settle(layers: Layers, workspace: Workspace, config: Config, review: TaskReview | undefined, onWorkflow: boolean): Settled {
   const flags = new Map<Layer, Reviewers>();
   const gateOff = new Map<Layer, boolean>();
@@ -489,7 +490,7 @@ function settle(layers: Layers, workspace: Workspace, config: Config, review: Ta
     const codex = stepById(workflow, 'codex_gate');
     const off = reviewsOff(workflow);
     gateOff.set(layer, off.codex);
-    const claudeOn = config.review && claudeReviewDecision(config, review, onWorkflow ? off : undefined).claude_review;
+    const claudeOn = config.review && (onWorkflow ? claudeReviewDecision(config, review, off, workflow.reviews?.claude_review) : claudeReviewDecision(config, review)).claude_review;
     const found = { claude: claude !== undefined && claudeOn && claude.enabled !== false, codex: codex !== undefined && config.review && config.gate.on && codex.enabled !== false };
     flags.set(layer, found);
     if (workflow.id === CLASSIC) {

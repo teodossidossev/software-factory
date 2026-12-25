@@ -1599,6 +1599,19 @@
             "additionalProperties": false
           }
         },
+        "reviews": {
+          "type": "object",
+          "properties": {
+            "claude_review": {
+              "type": "string",
+              "enum": [
+                "ticket",
+                "always"
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
         "limits": {
           "type": "object",
           "properties": {

@@ -56,7 +56,7 @@ import { builtinRefusalStop } from './workflow-guarded-decisions.js';
 import { completeHooked, completion } from './workflow-dispatch-hooks.js';
 import { publishHalted } from './workflow-hook-holds.js';
 import type { WorkflowSteps } from './workflow-dispatch-steps.js';
-import { stepOff } from './workflow-step-model.js';
+import { reviewRules, stepOff } from './workflow-step-model.js';
 import type { JobStorePort, LivePort, LockPort, SettingsPort } from './ports.js';
 
 // The material of the simplification pass: the factory's copy of the Task file, the final Patch, the
@@ -122,8 +122,8 @@ export interface ReadyPorts {
 // handoff in workspaces.json, else SF_HANDOFF) the factory hands it over to the workspace's
 // checkout at once (handed_over); a refusal leaves it in ready_for_human_review with the reason
 // (handoff_skipped), and so do hand-over off, naming the setting or the job's frozen workflow (stepOff), and a change to a file the
-// user's IDE or tools run (handoff_sensitive), which a person hands over; for a part on a part,
-// counted from the protected base, so the parts below count too. The worktree stays.
+// user's IDE or tools run (handoff_sensitive, by the job's sensitive paths too: reviewRules), which a
+// person hands over; for a part on a part, counted from the protected base, so the parts below count too. The worktree stays.
 // A quick fix's record goes here, either way; one from handed_over hands over again whatever those settings and the workflow say: the user had this change in the checkout, and the fix added no sensitive path.
 // A branch the automatic landing recovers (landing_recovery) is never handed over: it is ready again,
 // with a fresh readiness, for the landing's next pass (handoff_skipped landing_recovery).
@@ -146,12 +146,15 @@ export async function readyStep(ports: ReadyPorts, job: Job, cwd: string, worksp
   // read, the setting from the job's start (the hand-over then answers the checkout's problem).
   const own = (await settings.resolve(job.workspace).catch(() => workspace)).handoff;
   const off = await stepOff(ports, job, 'handover');
+  const sensitive = async (): Promise<Job['handoff_skipped']> => {
+    const { sensitivePaths } = await reviewRules(ports, job);
+    return sitsOnPart(job) ? partHandoffSensitive(cwd, targetBranch(job), tip, sensitivePaths) : handoffSensitive(cwd, job.target_commit!, tip, sensitivePaths);
+  };
   // A branch the automatic landing recovers is ready for its next landing, fresh, never handed over
   // (src/execution/auto-land-recovery.ts): its push goes on top of what was pushed.
   const skip = job.landing_recovery !== undefined ? { code: 'landing_recovery', message: 'The automatic landing pushes the recovered branch; it is not handed over.' }
     : job.quick_fix?.from === 'handed_over' ? undefined
-    : handoffOffNotice(own, settings.config.handoff, job.ticket) ?? (off ? handoffOffByWorkflow(job.ticket) : undefined) ?? (sitsOnPart(job) ? await partHandoffSensitive(cwd, targetBranch(job), tip, settings.config.sensitivePaths)
-      : await handoffSensitive(cwd, job.target_commit!, tip, settings.config.sensitivePaths));
+    : handoffOffNotice(own, settings.config.handoff, job.ticket) ?? (off ? handoffOffByWorkflow(job.ticket) : undefined) ?? await sensitive();
   // A workflow job's gate: the commit settled, the hand-over begun when due (its attempt recorded by it).
   const committed = await ports.steps?.gate(job, 'commit', { status: 'pass' }, { handoverDue: skip === undefined, expect: ['handover'] });
   if (committed?.go === false) return;

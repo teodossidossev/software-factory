@@ -17,6 +17,7 @@ import { readVerifiedSnapshot } from '../workflow-snapshot.js';
 import type { JobStorePort, SettingsPort } from './ports.js';
 import { jobEngine, runEngine } from './workflow-dispatch.js';
 import { disputeRoutes } from './workflow-dispute-settlement.js';
+import { reviewRules } from './workflow-step-model.js';
 
 // What QuickFixStep uses: ReviewsPart's ports, the Task's may_touch as the gate level reads it
 // (undefined when it cannot be read), and MR preparation with the accepted paths (MrPart's
@@ -120,7 +121,7 @@ export class QuickFixStep {
       delta = { error: (error as Error).message.slice(0, 300) };
     }
     const decision = quickFixDecision({
-      delta, files, mayTouch: await this.#ports.mayTouch(job), fullPaths: config.gateFullPaths, sensitivePaths: config.sensitivePaths,
+      delta, files, mayTouch: await this.#ports.mayTouch(job), ...(await reviewRules(this.#ports, job)),
       maxLines: config.quickFixMaxLines, maxFiles: config.quickFixMaxFiles,
     });
     const reasons = [...decision.reasons, ...others];

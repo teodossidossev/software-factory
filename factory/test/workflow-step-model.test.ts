@@ -1,4 +1,4 @@
-// The model and turn limits of each agent launch, and the limits of a job's reviews (src/execution/workflow-step-model.ts), through the real sf serve,
+// The model and turn limits of each agent launch, and the limits and the rules of a job's reviews (src/execution/workflow-step-model.ts), through the real sf serve,
 // runner and CLI with the fake Claude and Codex: every step's own literal of the workflow frozen at
 // the claim reaches its process's --model and its published result, and an Implementer turn takes the
 // step the workflow stands on, or the one that ran last, with that step's effort as its --effort (none
@@ -16,7 +16,8 @@ import { test } from 'node:test';
 import type { Config } from '../src/config.js';
 import { Core } from '../src/execution/core.js';
 import { pinClassic } from '../src/execution/workflow-dispatch-recovery.js';
-import { launchModel, reviewLimits, type StepModelPorts, turnModel } from '../src/execution/workflow-step-model.js';
+import { launchModel, reviewLimits, reviewRules, type StepModelPorts, turnModel } from '../src/execution/workflow-step-model.js';
+import type { ReviewRules } from '../src/gate-level.js';
 import { parseImplementerResult } from '../src/implementer-results.js';
 import { type Job, JobStore } from '../src/jobs.js';
 import { type HeldLock, tryLock } from '../src/pid-lock.js';
@@ -32,7 +33,7 @@ import { isGroup, LIMIT_NAMES, type Step } from '../src/workflow-schema.js';
 import type { ReviewRoundInputV1 } from '../src/workflow-review-input.js';
 import { SNAPSHOT_FILE, workflowSnapshotDigest, type WorkflowSnapshotV1 } from '../src/workflow-snapshot.js';
 import { alive, eventsOf, exists, gateEnv, iterationDir, mrText, until } from './support/gate.js';
-import { call, codexLog, type Env, fakeLog, git, newEnv, newRepo, refused, reviewLog, reviewScript, runCli, runnerPids, script, serve, type Served, stop, task, temp, waitFor } from './support/harness.js';
+import { call, codexLog, codexScript, type Env, fakeLog, git, newEnv, newRepo, refused, reviewLog, reviewScript, runCli, runnerPids, script, serve, type Served, stop, task, temp, waitFor } from './support/harness.js';
 
 const TIMEOUT = { timeout: 300_000 };
 const T = 'M-1';
@@ -160,8 +161,14 @@ async function gateRecord(w: World, iteration: number): Promise<unknown[]> {
 // The selection of the job's next launch as a new runner makes it, from its files alone.
 const ports = (w: World): StepModelPorts => ({
   store: { jobs: w.jobs },
-  settings: { config: { model: SETTINGS.SF_MODEL, reviewModel: SETTINGS.SF_REVIEW_MODEL, codexModel: SETTINGS.SF_CODEX_MODEL, maxTurns: 40, turnLimitContinues: 2, reviewMaxTurns: 30, maxIterations: 8, gateMaxRounds: 7, gateMaxTokens: 9000 } as Config },
+  settings: { config: { model: SETTINGS.SF_MODEL, reviewModel: SETTINGS.SF_REVIEW_MODEL, codexModel: SETTINGS.SF_CODEX_MODEL, maxTurns: 40, turnLimitContinues: 2, reviewMaxTurns: 30, maxIterations: 8, gateMaxRounds: 7, gateMaxTokens: 9000,
+    gateLevel: 'auto', gateFullPaths: ['set-full/**'], sensitivePaths: ['set-sensitive/**'] } as unknown as Config },
 });
+// The rules of the job's reviews from its files alone, those of ports' settings, and a settings file's lines that state all three.
+const nextRules = async (w: World): Promise<ReviewRules> => reviewRules(ports(w), await jobOf(w));
+const FACTORY_RULES: ReviewRules = { setting: 'auto', fullPaths: ['set-full/**'], sensitivePaths: ['set-sensitive/**'] };
+const RULED = 'reviews: {gate_level: full, gate_full_paths: ["own-full/**"], sensitive_paths: ["own-sensitive/**"]}';
+const OWN_RULES: ReviewRules = { setting: 'full', fullPaths: ['own-full/**'], sensitivePaths: ['own-sensitive/**'], stated: ['gate_level', 'gate_full_paths'] };
 // The limits of the job's next launches from its files alone: the turn's cap, whether it is frozen and its continuations, then the reviewers' cap.
 async function nextLimits(w: World): Promise<unknown[]> {
   const { maxTurns, frozenCap, turnLimitContinues } = await turnModel(ports(w), await jobOf(w));
@@ -392,7 +399,7 @@ async function pin(w: World, kind: Superseded): Promise<void> {
 }
 
 test('each kind of pin, on the job or in the checkpoint alone, leaves the launches their settings, whatever copy of the job the caller holds', TIMEOUT, async () => {
-  const w = await world('step-model-pin', overlay(literals('own'), [REVIEW_LIMITED], EFFORTS));
+  const w = await world('step-model-pin', overlay(literals('own'), [REVIEW_LIMITED, RULED], EFFORTS));
   await script(w.env, [turn('world')]);
   await reviewScript(w.env, [FAILED]);
   await serving(w.env, async (served) => {
@@ -403,6 +410,7 @@ test('each kind of pin, on the job or in the checkpoint alone, leaves the launch
   assert.deepEqual(await nextRun(w), ['own-implement', 'low']);
   assert.deepEqual(await nextLimits(w), [9, true, 1, 7]);
   assert.deepEqual(await nextReviewLimits(w), reviewLimitsOf(true, 4, 2, 8_000_000, 100));
+  assert.deepEqual(await nextRules(w), OWN_RULES);
   const files = ['job.json', CHECKPOINT_FILE].map((name) => join(w.jobs.dir('app', T), name));
   const [job, checkpoint] = await Promise.all(files.map((file) => readFile(file))) as [Buffer, Buffer];
   const unpinned = await jobOf(w);
@@ -411,8 +419,8 @@ test('each kind of pin, on the job or in the checkpoint alone, leaves the launch
     await writeFile(files[1]!, checkpoint);
     await pin(w, kind);
     assert.deepEqual([(await jobOf(w)).workflow_superseded, (await checkpointOf(w)).superseded], [kind, kind]);
-    const selected = async (): Promise<unknown[]> => [await turnModel(ports(w), unpinned), await launchModel(ports(w), unpinned, 'codex_gate'), await launchModel(ports(w), unpinned, 'simplify'), await reviewLimits(ports(w), unpinned)];
-    const settings = [{ model: 'set-implementer', literal: false, maxTurns: 40, frozenCap: false, turnLimitContinues: 2 }, { model: 'set-codex', literal: false, maxTurns: 30 }, { model: 'set-review', literal: false, maxTurns: 30 }, FACTORY_REVIEW_LIMITS];
+    const selected = async (): Promise<unknown[]> => [await turnModel(ports(w), unpinned), await launchModel(ports(w), unpinned, 'codex_gate'), await launchModel(ports(w), unpinned, 'simplify'), await reviewLimits(ports(w), unpinned), await reviewRules(ports(w), unpinned)];
+    const settings = [{ model: 'set-implementer', literal: false, maxTurns: 40, frozenCap: false, turnLimitContinues: 2 }, { model: 'set-codex', literal: false, maxTurns: 30 }, { model: 'set-review', literal: false, maxTurns: 30 }, FACTORY_REVIEW_LIMITS, FACTORY_RULES];
     assert.deepEqual(await selected(), settings, kind);
     // Each record alone: job.json's, then the pin's first write, which job.json does not name yet.
     const pinned = await readFile(files[1]!);
@@ -442,7 +450,7 @@ const FROM_SETTINGS = { turns: Array(3).fill('set-implementer'), reviews: Array(
 const NO_MODEL = { turns: Array(3).fill(undefined), reviews: Array(4).fill(undefined), gates: [undefined] };
 
 test('a job claimed on classic uses the settings, whatever the overlay says', TIMEOUT, async () => {
-  const { w, ...launched } = await sevenSteps('step-model-classic', overlay(literals('own'), [REVIEW_LIMITED], EFFORTS), CAPS, true);
+  const { w, ...launched } = await sevenSteps('step-model-classic', overlay(literals('own'), [REVIEW_LIMITED, RULED], EFFORTS), CAPS, true);
   assert.equal((await jobOf(w)).engine, 'classic');
   assert.deepEqual(launched, FROM_SETTINGS);
   assert.deepEqual(await caps(w), { turns: [40, 40, 40], reviews: [30, 30, 30, 30] });
@@ -450,6 +458,63 @@ test('a job claimed on classic uses the settings, whatever the overlay says', TI
   assert.deepEqual(await launchModel(ports(w), await jobOf(w), 'simplify'), { model: 'set-review', literal: false, maxTurns: 30 });
   assert.equal(Object.hasOwn((await snapshotOf(w)).payload, 'resolved_limits'), false);
   assert.deepEqual(await nextReviewLimits(w), FACTORY_REVIEW_LIMITS);
+  // Its snapshot holds the section, and nothing goes by it.
+  assert.deepEqual([(await snapshotOf(w)).payload.workflow.reviews?.gate_level, await nextRules(w)], ['full', FACTORY_RULES]);
+});
+
+test('the review rules a settings file states hold for the rounds of a new runner after the file and the settings changed; one it does not state follows the setting', TIMEOUT, async () => {
+  const w = await world('step-rules-frozen', limited('reviews: {gate_level: auto, sensitive_paths: [greetings/**]}'), { env: { SF_GATE_LEVEL: 'full' }, front: 'review: claude\n' });
+  const file = (name: string): Record<string, unknown> => turn(name, { write: { 'greetings/a.txt': `hello ${name}\n` } });
+  await script(w.env, [file('world'), file('reader'), MR_TURN]);
+  const accepted = (verdict: { output: object }): Record<string, unknown> => ({ output: { ...verdict.output, accepted_sensitive: ['greetings/a.txt'] } });
+  await reviewScript(w.env, [{ ...accepted(FIX), startFile: 'review.started', waitFile: 'review.go' }, accepted(FIX), accepted(CLEAN), SIMPLE, LAST]);
+  await codexScript(w.env, Array(3).fill(accepted(CLEAN)));
+  const served = await serve(w.env);
+  await start(served);
+  await started(w, 'review');
+  const [runner] = await runnerPids(w.jobs.dir('app', T));
+  await stop(served, 'SIGKILL');
+  process.kill(-runner!, 'SIGKILL');
+  await until('the runner to die', async () => !alive(runner!));
+  // The file and the setting say the opposite; the full paths, which no file stated, change with the setting.
+  w.env.extra = { ...w.env.extra, SF_GATE_FULL_PATHS: 'greetings/**' };
+  await saveOverlay(w.env, limited('reviews: {gate_level: full, gate_full_paths: [], sensitive_paths: []}'));
+  await serving(w.env, async (again) => void (await waitFor(again, T, 'ready_for_human_review', 2)));
+  const levels = await Promise.all([1, 2].map(async (iteration) => (await w.jobs.readGateLevel('app', T, iteration))?.reasons));
+  assert.deepEqual(levels, [['sensitive: greetings/a.txt'], ['sensitive: greetings/a.txt', 'SF_GATE_FULL_PATHS: greetings/a.txt']]);
+  assert.deepEqual((await w.jobs.readMeta('app', T, 2)).files?.map(({ path, sensitive }) => [path, sensitive]), [['greetings/a.txt', 'undeclared']]);
+  assert.deepEqual(await nextRules(w), { setting: 'auto', fullPaths: ['set-full/**'], sensitivePaths: ['greetings/**'], stated: ['gate_level'] });
+});
+
+test('each review rule comes from the frozen workflow where that states it and from the setting where not; all three from the settings without the section, and for a run that cannot be read, which is logged', TIMEOUT, async (t) => {
+  const w = await world('step-rules', limited(RULED));
+  await script(w.env, [turn('world')]);
+  await reviewScript(w.env, [FAILED]);
+  await serving(w.env, async (served) => {
+    await start(served);
+    await waitFor(served, T, 'needs_human', 1);
+  });
+  assert.deepEqual(await nextRules(w), OWN_RULES);
+  const stating = async (reviews: WorkflowSnapshotV1['workflow']['reviews']): Promise<ReviewRules> => {
+    await refreeze(w, (workflow) => {
+      delete workflow.reviews;
+      Object.assign(workflow, reviews === undefined ? {} : { reviews });
+    });
+    return nextRules(w);
+  };
+  assert.deepEqual(await stating({ gate_level: 'full' }), { ...FACTORY_RULES, setting: 'full', stated: ['gate_level'] });
+  assert.deepEqual(await stating({ gate_full_paths: ['own/**'] }), { ...FACTORY_RULES, fullPaths: ['own/**'], stated: ['gate_full_paths'] });
+  assert.deepEqual(await stating({ sensitive_paths: ['own/**'] }), { ...FACTORY_RULES, sensitivePaths: ['own/**'] });
+  // An empty list is a stated value.
+  assert.deepEqual(await stating({ gate_full_paths: [], sensitive_paths: [] }), { setting: 'auto', fullPaths: [], sensitivePaths: [], stated: ['gate_full_paths'] });
+  assert.deepEqual([await stating({ claude_review: 'always' }), await stating(undefined)], [FACTORY_RULES, FACTORY_RULES]);
+  await stating({ gate_level: 'full' });
+  await writeFile(join(w.jobs.dir('app', T), SNAPSHOT_FILE), '{');
+  const logged = t.mock.method(console, 'error', () => undefined);
+  assert.deepEqual(await nextRules(w), FACTORY_RULES);
+  const lines = logged.mock.calls.map(({ arguments: [text, error] }) => [text, (error as { code?: string }).code]);
+  logged.mock.restore();
+  assert.deepEqual(lines, [[`app/${T}: the workflow run cannot be read, so the review's rules are the factory's settings:`, 'snapshot_malformed']]);
 });
 
 test('without an overlay the settings the environment sets win over the template\'s limits on the workflow engine, and an unset one leaves the template\'s', TIMEOUT, async () => {

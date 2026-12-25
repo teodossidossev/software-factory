@@ -1,6 +1,7 @@
 // The model and the turn limits of each agent launch of a job, for the reviewers' launches (launchModel)
-// and each Implementer turn (turnModel), and the limits of its reviews (reviewLimits: the rounds without
-// progress and the gate's token budget), while its run is on the workflow engine. The model: its step's
+// and each Implementer turn (turnModel), the limits of its reviews (reviewLimits: the rounds without
+// progress and the gate's token budget) and their rules (reviewRules: when the gate runs in full and
+// which paths are sensitive), while its run is on the workflow engine. The model: its step's
 // in the workflow frozen at the claim (src/workflow-agent.ts's resolveWorkflowModel: the literal, else
 // the setting the action binding names); the factory setting for a launch whose step is not found. An
 // Implementer turn and a reviewer's launch also get the effort of the step the model comes from, raised
@@ -9,19 +10,22 @@
 // take theirs from their running step (workflow-dispatch-steps.ts's override). The limits, which are
 // the job's and not a step's: each the value the claim froze when the snapshot's resolved_limits names
 // it (frozenLimit, which the code that holds a verified snapshot asks too), else the factory setting.
+// The rules, the job's too: each as the frozen workflow's reviews section states it, else the setting.
 // Everywhere else the factory settings, and no effort: a classic claim and a run pinned to the classic
 // engine (in job.json or in its checkpoint).
 //
-// The run is read from the job's folder as the launch or the round starts, or as a Fix is judged, never
-// from the caller's copy of the job. None of them stops because the run cannot be read: that is logged
-// and leaves the settings. A step that holds what the loader refuses (src/workflow-graph.ts's
-// modelProblems), which only a snapshot frozen before that check can, leaves the model's.
+// The run is read from the job's folder as the launch or the round starts, as a Fix is judged or as a
+// rule is asked for, never from the caller's copy of the job. None of them stops because the run cannot
+// be read: that is logged and leaves the settings. A step that holds what the loader refuses
+// (src/workflow-graph.ts's modelProblems), which only a snapshot frozen before that check can, leaves
+// the model's.
 //
 // The read of the frozen run (frozenRun, stepOf) is shared with the command launches' settings
 // (workflow-command-settings.ts), which log an unreadable run in their own words, and with stepOff:
 // whether the run has the Codex gate, Simplify or the hand-over off, which the code that starts them asks.
 import type { ReviewEffort } from '../config.js';
 import { type ActionBinding, type ExecutorBinding, type ModelLaunch, resolveWorkflowEffort, resolveWorkflowModel, takesModel } from '../workflow-agent.js';
+import type { ReviewRules } from '../gate-level.js';
 import type { Job } from '../jobs.js';
 import type { JobLimit, ReviewLimits } from '../round.js';
 import { READ_ONLY_SCRUB } from '../workflow-checkpoint-budget.js';
@@ -170,6 +174,22 @@ export async function reviewLimits(ports: StepModelPorts, job: Job): Promise<Rev
   const run = await frozenRun(ports, job, (error) => console.error(`${job.workspace}/${job.ticket}: the workflow run cannot be read, so the review's limits are the factory's settings:`, error));
   return {
     stalled_review_rounds: limitOf(ports, run, 'stalled_review_rounds'), stalled_gate_rounds: limitOf(ports, run, 'stalled_gate_rounds'), gate_token_budget: limitOf(ports, run, 'gate_token_budget'),
+  };
+}
+
+// The rules of the job's reviews, from one read of its run: when the gate runs in full, the full paths
+// and the sensitive ones, each as the frozen reviews section states it (an empty list too), else the
+// setting (the file's header). Asked where the gate's level (reviews.ts), a quick fix
+// (quick-fix-step.ts), a delta round's whole files (review-attempt-input.ts), the marks of the changed
+// files (turns.ts) and the hand-over at the end of MR preparation (workflow-dispatch-adapters.ts) are decided.
+export async function reviewRules(ports: StepModelPorts, job: Job): Promise<ReviewRules> {
+  const run = await frozenRun(ports, job, (error) => console.error(`${job.workspace}/${job.ticket}: the workflow run cannot be read, so the review's rules are the factory's settings:`, error));
+  const { config } = ports.settings;
+  const reviews = run?.workflow.reviews ?? {};
+  const stated = (['gate_level', 'gate_full_paths'] as const).filter((field) => reviews[field] !== undefined);
+  return {
+    setting: reviews.gate_level ?? config.gateLevel, fullPaths: reviews.gate_full_paths ?? config.gateFullPaths, sensitivePaths: reviews.sensitive_paths ?? config.sensitivePaths,
+    ...(stated.length > 0 ? { stated } : {}),
   };
 }
 

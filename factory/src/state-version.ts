@@ -12,7 +12,7 @@ import { FactoryError } from './errors.js';
 
 export const STATE_VERSION_FILE = 'state-version';
 // The format this release reads and writes.
-export const STATE_VERSION = 31;
+export const STATE_VERSION = 32;
 
 // One step of the format: the state written at version from becomes the state of version from + 1.
 export interface Migration {
@@ -161,6 +161,10 @@ export const MIGRATIONS: readonly Migration[] = [
   // snapshot check refuses. A job without it goes on with the claude_review of its job.json, so nothing
   // is rewritten.
   { from: 30, run: async () => undefined },
+  // 31 → 32: the reviews section of a workflow snapshot may hold gate_level, gate_full_paths and
+  // sensitive_paths, which an older factory's snapshot check refuses. A job whose section states none
+  // of them goes on with the factory's settings, so nothing is rewritten.
+  { from: 31, run: async () => undefined },
 ];
 
 export interface StateVersionOptions {

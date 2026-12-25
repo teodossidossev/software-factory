@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { gateDecision, gateLevel, type GateLevelInput, MAX_LIGHT_FILES, MAX_LIGHT_LINES, pathWords, SECURITY_WORDS } from '../src/gate-level.js';
 import type { FileChange } from '../src/jobs.js';
+import { quickFixDecision } from '../src/quick-fix.js';
 
 const change = (path: string, lines = 10, extra: Partial<FileChange> = {}): FileChange => ({
   path, status: 'modified', sensitive: 'no', scope: 'none', additions: lines, deletions: 0, ...extra,
@@ -68,6 +69,26 @@ test('gateLevel: SF_GATE_LEVEL=full makes every case full', () => {
   for (const files of [[change('README.md')], [change('src/app.ts')], [change('package.json', 1, { sensitive: 'undeclared' })], undefined]) {
     assert.deepEqual(gateLevel(input(files, { setting: 'full' })), { level: 'full', reasons: ['SF_GATE_LEVEL=full'] });
   }
+});
+
+test('a value the workflow states is named as the workflow\'s in its reason, more paths than one names too; one it does not state keeps the variable\'s name; sensitive names neither', () => {
+  const reasons = (paths: string[], extra: Partial<GateLevelInput>): string[] => gateLevel(input(paths.map((path) => change(path)), extra)).reasons;
+  assert.deepEqual(gateLevel(input([change('README.md')], { setting: 'full', stated: ['gate_level'] })), { level: 'full', reasons: ['the workflow\'s gate_level: full'] });
+  assert.deepEqual(reasons(['README.md'], { setting: 'full', stated: ['gate_full_paths'] }), ['SF_GATE_LEVEL=full']);
+  // A stated auto goes by the change.
+  assert.deepEqual(gateLevel(input([change('README.md')], { stated: ['gate_level'] })), { level: 'none', reasons: ['docs only'] });
+  const db = { fullPaths: ['db/**'] };
+  assert.deepEqual(reasons(['db/a.sql', 'src/app.ts'], { ...db, stated: ['gate_full_paths'] }), ['the workflow\'s gate_full_paths: db/a.sql']);
+  assert.deepEqual(reasons(['db/a.sql'], { ...db, stated: ['gate_level'] }), ['SF_GATE_FULL_PATHS: db/a.sql']);
+  const many = ['a', 'b', 'c', 'd', 'e', 'f', 'g'].map((name) => `db/${name}.sql`);
+  assert.deepEqual(reasons(many, { ...db, stated: ['gate_level', 'gate_full_paths'] }), ['the workflow\'s gate_full_paths: db/a.sql, db/b.sql, db/c.sql, db/d.sql, db/e.sql and 2 more']);
+  assert.deepEqual(reasons(many, db), ['SF_GATE_FULL_PATHS: db/a.sql, db/b.sql, db/c.sql, db/d.sql, db/e.sql and 2 more']);
+  assert.deepEqual(reasons(['db/a.sql'], { fullPaths: ['db/**'], sensitivePaths: ['db/**'], stated: ['gate_level', 'gate_full_paths'] }), ['sensitive: db/a.sql', 'the workflow\'s gate_full_paths: db/a.sql']);
+  // A quick fix gives the same reasons.
+  const quick = (stated?: GateLevelInput['stated']): string[] => quickFixDecision({
+    delta: [{ path: 'db/a.sql', added: 1, deleted: 0, binary: false, submodule: false }], files: [change('db/a.sql')], mayTouch: [], sensitivePaths: [], ...db, stated, maxLines: 40, maxFiles: 3,
+  }).reasons;
+  assert.deepEqual([quick(['gate_full_paths']), quick()], [['the workflow\'s gate_full_paths: db/a.sql'], ['SF_GATE_FULL_PATHS: db/a.sql']]);
 });
 
 test('pathWords and SECURITY_WORDS: the words of a path, the hits and the misses', () => {

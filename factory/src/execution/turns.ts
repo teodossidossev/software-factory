@@ -41,7 +41,7 @@ import { exists, type FixOptions, type Live } from './shared.js';
 import type { WorkflowPorts } from './workflow-dispatch-recovery.js';
 import { sessionReleased } from './workflow-pin.js';
 import { requestHold } from './workflow-decisions.js';
-import { reviewLimits } from './workflow-step-model.js';
+import { reviewLimits, reviewRules } from './workflow-step-model.js';
 import { appendKeyedFix } from './continuation-effects.js';
 import { goOnChoice, journaledChoice, journaledLaunch, journaledLedger, journaledReset, launchKey, planLaunch } from './continuation-journal.js';
 import { recordBatchSettles } from '../user-actions.js';
@@ -337,19 +337,19 @@ export class TurnsPart {
     return answered.escalated;
   }
 
-  // The marks rule of a job: the Task file's may_touch plus SF_SENSITIVE_PATHS for the
-  // sensitivity, and its scope plus may_touch for the scope.
-  async #marks(workspace: Workspace, ticket: string): Promise<(path: string) => Marks> {
+  // The marks rule of a job: the Task file's may_touch plus the job's sensitive paths (reviewRules) for
+  // the sensitivity, and its scope plus may_touch for the scope.
+  async #marks(workspace: Workspace, job: Job): Promise<(path: string) => Marks> {
     let declared: string[] = [];
     let scope: string[] | undefined;
     try {
-      const fields = parseFrontMatter(await readTask(workspace, ticket)) ?? new Map<string, string>();
+      const fields = parseFrontMatter(await readTask(workspace, job.ticket)) ?? new Map<string, string>();
       declared = mayTouch(fields);
       scope = taskScope(fields);
     } catch (error) {
       console.error(error);
     }
-    return marksOf(declared, scope, this.#settings.config.sensitivePaths);
+    return marksOf(declared, scope, (await reviewRules(this.#holdPorts(), job)).sensitivePaths);
   }
 
   // Where the saved Fix of iteration n took the worktree before its turn (fix-history.ts's Onto);
@@ -369,7 +369,7 @@ export class TurnsPart {
     const number = job.iteration + 1;
     const total = outcome.result.total_cost_usd ?? null;
     const previous = number > 1 ? await this.#store.jobs.readMeta(workspaceName, ticket, number - 1) : undefined;
-    const marks = await this.#marks(live.workspace, ticket);
+    const marks = await this.#marks(live.workspace, job);
     const changes = await fileChanges(live.cwd, job.base_commit!, built.files, marks);
     const commitTree = await worktreeTree(live.cwd, job.base_commit!);
     // The workspace's rule checks on the iteration's change (src/rule-checks.ts; a cut Patch's added lines counted on the whole change): a section of the Report after the file list, and meta.json's rule_checks.

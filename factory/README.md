@@ -1486,6 +1486,11 @@ older factory would pass over both, so its last review would follow `last_review
 at all, and Simplify would go without its skills. Its migration from 28 changes nothing, since a job
 without the lists goes on as before.
 
+Version 30: a job's `workflow.snapshot.json` may name `stalled_review_rounds`,
+`stalled_gate_rounds` and `gate_token_budget` in `resolved_limits`; an older factory's check refuses
+such a snapshot. Its migration from 29 changes nothing, since a job without them goes on with the
+settings.
+
 A new file or event that no older factory reads, and that changes the meaning of nothing it does
 read, is not a change of the format. So SF-128 kept `STATE_VERSION` at 1: its `tests-<N>.json`
 records are read only by the factory that writes them, `job.json` gained no field (the Tests Fix

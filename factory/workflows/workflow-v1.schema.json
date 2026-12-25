@@ -1595,6 +1595,16 @@
             "calibrated_budget": {
               "type": "boolean"
             },
+            "stalled_review_rounds": {
+              "type": "integer",
+              "exclusiveMinimum": 0,
+              "maximum": 9007199254740991
+            },
+            "stalled_gate_rounds": {
+              "type": "integer",
+              "exclusiveMinimum": 0,
+              "maximum": 9007199254740991
+            },
             "implementer_max_turns": {
               "type": "integer",
               "exclusiveMinimum": 0,
@@ -1609,6 +1619,26 @@
               "type": "integer",
               "exclusiveMinimum": 0,
               "maximum": 9007199254740991
+            },
+            "gate_token_budget": {
+              "type": "object",
+              "properties": {
+                "tokens_per_block": {
+                  "type": "integer",
+                  "exclusiveMinimum": 0,
+                  "maximum": 9007199254740991
+                },
+                "changed_lines_per_block": {
+                  "type": "integer",
+                  "exclusiveMinimum": 0,
+                  "maximum": 9007199254740991
+                }
+              },
+              "required": [
+                "tokens_per_block",
+                "changed_lines_per_block"
+              ],
+              "additionalProperties": false
             },
             "technical_failure_retries": {
               "type": "integer",

@@ -12,6 +12,7 @@ import { decide, fixContent, jointFixContent, oneLine, REVIEWER, type ReviewItem
 import type { ResultAttemptRef } from './review-result-store.js';
 import type { RuleChecks } from './rule-checks.js';
 import type { UsageLimit } from './usage-limit.js';
+import { GATE_BUDGET_LINES, type LimitName, type LimitValue } from './workflow-schema.js';
 
 // Where the gate stands in a round: the only reviewer (a job without the Claude review), joint
 // with the Claude review, held by the gate budget (budget: the Claude review runs alone, and its
@@ -37,18 +38,28 @@ export function roundRuns(place: GatePlace, stored: { claude: boolean; gate: boo
   return { claude: place !== 'only' && !stored.claude, gate: (place === 'only' || place === 'joint') && !stored.gate };
 }
 
-// The changed lines one SF_GATE_MAX_TOKENS covers.
-export const GATE_BUDGET_LINES = 2000;
+// A limit of a job as it applies: its value, and whether the job's workflow claim froze it (named in
+// the snapshot's resolved_limits); else the factory's setting (src/execution/workflow-step-model.ts).
+export interface JobLimit<N extends LimitName> {
+  value: LimitValue<N>;
+  frozen: boolean;
+}
 
-// A job's gate budget and the changed lines it was built from (undefined: not known).
+// The three limits that end a job's reviews.
+export type ReviewLimits = { [N in 'stalled_review_rounds' | 'stalled_gate_rounds' | 'gate_token_budget']: JobLimit<N> };
+
+// A job's gate budget, the changed lines it was built from (undefined: not known), and the limits of
+// the round, taken once as it starts: its admission, verdict, saved round and capture go by these.
+// Absent: the factory's settings.
 export interface GateBudget {
   budget: number;
   lines: number | undefined;
+  limits?: ReviewLimits | undefined;
 }
 
-// The gate budget: maxTokens for every started GATE_BUDGET_LINES changed lines, at least once.
-export function gateBudget(maxTokens: number, lines: number | undefined): number {
-  return maxTokens * Math.max(1, Math.ceil((lines ?? 0) / GATE_BUDGET_LINES));
+// The gate budget: maxTokens for every started block of changed lines, at least once.
+export function gateBudget(maxTokens: number, lines: number | undefined, block: number = GATE_BUDGET_LINES): number {
+  return maxTokens * Math.max(1, Math.ceil((lines ?? 0) / block));
 }
 
 // The changed lines a budget message names.
@@ -56,22 +67,36 @@ function linesText(lines: number | undefined): string {
   return lines === undefined ? 'an unknown number of lines' : `${lines} ${lines === 1 ? 'line' : 'lines'}`;
 }
 
-// The job's error when the gate's tokens have reached the gate budget before a gate starts.
-export function budgetMessage(tokens: number, budget: number, lines: number | undefined): string {
+// How a budget message names a frozen budget: what the tokens did to it, its total, its block and the
+// change's lines.
+const frozenBudgetText = (tokens: number, did: string, budget: number, lines: number | undefined, { tokens_per_block: perBlock, changed_lines_per_block: block }: LimitValue<'gate_token_budget'>): string =>
+  `The gate's tokens counted for this job (${tokens}) ${did} its budget of ${budget} tokens under the workflow's gate_token_budget (${perBlock} tokens for every started ${block} changed lines). The change has ${linesText(lines)}.`;
+
+// The job's error when the gate's tokens have reached the gate budget before a gate starts. limit: the
+// job's gate_token_budget, whose words it takes when the claim froze it.
+export function budgetMessage(tokens: number, budget: number, lines: number | undefined, limit?: JobLimit<'gate_token_budget'>): string {
+  if (limit?.frozen === true) {
+    return `${frozenBudgetText(tokens, 'reached', budget, lines, limit.value)} The user decides how to go on.`;
+  }
   return `The gate's tokens counted for this job (${tokens}) reached its budget of ${budget}: SF_GATE_MAX_TOKENS for every started ${GATE_BUDGET_LINES} changed lines (the change has ${linesText(lines)}). The user decides how to go on.`;
 }
 
 // The job's error when a gate run took the gate's tokens over the gate budget: its verdict is not
-// applied.
-export function overBudgetMessage(tokens: number, budget: number, lines: number | undefined, verdict: string): string {
+// applied. limit: as budgetMessage's.
+export function overBudgetMessage(tokens: number, budget: number, lines: number | undefined, verdict: string, limit?: JobLimit<'gate_token_budget'>): string {
+  if (limit?.frozen === true) {
+    return `${frozenBudgetText(tokens, 'went over', budget, lines, limit.value)} The gate's verdict (${verdict}) was not applied.`;
+  }
   return `The gate's tokens counted for this job (${tokens}) went over its budget of ${budget}: SF_GATE_MAX_TOKENS for every started ${GATE_BUDGET_LINES} changed lines (the change has ${linesText(lines)}); the gate's verdict (${verdict}) was not applied.`;
 }
 
-// The stop at SF_GATE_MAX_ROUNDS: stalled the gate's fix rounds without progress since its
-// first fix, this one included; max SF_GATE_MAX_ROUNDS; round the judgement of this round; the
-// reviewers' summaries.
-export function gateRoundsMessage(stalled: number, max: number, round: RoundProgress, claude: string, codex: string): string {
-  const message = `The gate's fix rounds without progress since its first fix reached ${stalled}, the limit of SF_GATE_MAX_ROUNDS (${max}); the fix was not applied. Open blocker or major findings: ${round.open} (${round.raised} raised by the last review, ${round.reopened} of them reopened; ${round.open - round.raised} carried from earlier rounds). Claude: ${oneLine(claude)} Codex: ${oneLine(codex)}`;
+// The stop at the gate's limit of rounds: stalled the gate's fix rounds without progress since its
+// first fix, this one included; max the limit; round the judgement of this round; the reviewers'
+// summaries; frozen: the job's claim froze the limit (stalled_gate_rounds), else it is
+// SF_GATE_MAX_ROUNDS.
+export function gateRoundsMessage(stalled: number, max: number, round: RoundProgress, claude: string, codex: string, frozen = false): string {
+  const limit = frozen ? `the workflow's limit of ${max} stalled gate rounds (stalled_gate_rounds). The` : `the limit of SF_GATE_MAX_ROUNDS (${max}); the`;
+  const message = `The gate's fix rounds without progress since its first fix reached ${stalled}, ${limit} fix was not applied. Open blocker or major findings: ${round.open} (${round.raised} raised by the last review, ${round.reopened} of them reopened; ${round.open - round.raised} carried from earlier rounds). Claude: ${oneLine(claude)} Codex: ${oneLine(codex)}`;
   return message.slice(0, 2000);
 }
 
@@ -112,6 +137,8 @@ export interface RoundInput {
   maxTokens: number;
   // The changed lines the budget was built from, for its messages.
   lines: number | undefined;
+  // The round's limits (GateBudget's), for the words of its stops; absent: the settings' words.
+  limits?: ReviewLimits | undefined;
   // The iteration's rule checks (meta.json's rule_checks); absent when it has none or it could not
   // be read: then no open rule entry is closed (ruleKept).
   ruleChecks?: RuleChecks;
@@ -168,7 +195,7 @@ export function roundOutcome(input: RoundInput): RoundOutcome {
     if (!verdictIn(gate.record)) {
       gateStop = { code: gate.code ?? 'gate_failed', message: gate.record?.error ?? 'The gate left no verdict.' };
     } else if (input.gateTokens > input.maxTokens) {
-      gateStop = { code: 'gate_budget', message: overBudgetMessage(input.gateTokens, input.maxTokens, input.lines, gate.record.verdict) };
+      gateStop = { code: 'gate_budget', message: overBudgetMessage(input.gateTokens, input.maxTokens, input.lines, gate.record.verdict, input.limits?.gate_token_budget) };
     }
   }
   if (claude === undefined) {
@@ -224,8 +251,8 @@ function besideFailedReview(input: RoundInput): RoundOutcome | undefined {
   return outcome.kind === 'fix' && !atGateLimit(input, outcome.progress) ? outcome : undefined;
 }
 
-// Whether a gate fix is the one that reaches SF_GATE_MAX_ROUNDS and is not applied: its round made no
-// progress. The gate's first fix never counts.
+// Whether a gate fix is the one that reaches the gate's limit of rounds (maxRounds) and is not applied:
+// its round made no progress. The gate's first fix never counts.
 const atGateLimit = (input: RoundInput, { progress }: RoundProgress): boolean => !progress && input.gateFixes > 0 && input.gateStalled + 1 >= input.maxRounds;
 
 // The Claude review without the gate's verdict: the gate off or skipped (Claude decides), held by
@@ -245,7 +272,7 @@ function claudeAlone(input: RoundInput, review: Verdicted<ReviewRecord>, extra: 
     return { kind: 'stop', code: applied.code, message: applied.message, ledger: applied.ledger, dropped };
   }
   if (input.place === 'budget') {
-    return { kind: 'stop', code: 'gate_budget', message: budgetMessage(input.gateTokens, input.maxTokens, input.lines), ledger: applied.ledger, dropped };
+    return { kind: 'stop', code: 'gate_budget', message: budgetMessage(input.gateTokens, input.maxTokens, input.lines, input.limits?.gate_token_budget), ledger: applied.ledger, dropped };
   }
   return { kind: 'clean', ledger: applied.ledger, accepted: review.accepted_sensitive, dropped };
 }
@@ -357,12 +384,12 @@ function joint(input: RoundInput, review: Verdicted<ReviewRecord>, claudeExtra: 
     return inputs.includes(fixItem.item) ? [name] : [];
   };
   const merged = mergeFixItems([[first, CLAUDE, items.claude], [second, CODEX, items.gate]], raisedBy, second.ledger);
-  // Judged on the merged ledger, the one the Fix section is judged on for SF_MAX_ITERATIONS, so the
-  // gate's fix rounds without progress are a part of the job's. The gate's first fix never counts;
-  // the gate fix of the round that reaches SF_GATE_MAX_ROUNDS is not applied.
+  // Judged on the merged ledger, the one the Fix section is judged on for the job's rounds without
+  // progress, so the gate's are a part of the job's. The gate's first fix never counts; the gate fix of
+  // the round that reaches the gate's limit is not applied.
   const progress = roundProgress(ledger, merged.ledger, input.least);
   if (gateFix && atGateLimit(input, progress)) {
-    const message = gateRoundsMessage(input.gateStalled + 1, input.maxRounds, progress, review.summary, gate.summary);
+    const message = gateRoundsMessage(input.gateStalled + 1, input.maxRounds, progress, review.summary, gate.summary, input.limits?.stalled_gate_rounds.frozen);
     return alone() ?? { kind: 'stop', code: 'gate_rounds', message, dropped };
   }
   return { kind: 'fix', content: jointFixContent(review.summary, gate.summary, merged.items), ledger: merged.ledger, gateFix, progress, dropped };

@@ -206,8 +206,10 @@ sequentialSchema.register(definitions, { id: 'sequential_group' });
 parallelSchema.register(definitions, { id: 'parallel_group' });
 nodeSchema.register(definitions, { id: 'node' });
 
-// The settings an edge's cap may name; the caller resolves each to a positive integer. A cap
-// counts the edge's own traversals; the stalled-round policies are limits, not caps. A command edge
+// The settings an edge's cap may name; the caller resolves each to a positive integer: the limit of
+// CAP_LIMITS when the job's claim froze it, else the setting (src/execution/workflow-dispatch-recovery.ts's
+// edgeCapSettings). A cap counts the edge's own traversals, whether their rounds made progress or not;
+// the limit of the same number counts the rounds without progress alone. A command edge
 // (src/workflow-graph.ts's isCommandTransition) takes cap: null, as the user's command is neither
 // capped nor counted (src/workflow-evaluator.ts); every other edge refuses null.
 export const CAP_SETTINGS = ['SF_MAX_ITERATIONS', 'SF_GATE_MAX_ROUNDS'] as const;
@@ -259,18 +261,30 @@ const bindings = z.strictObject({
   hooks: z.record(hookId, hookBinding).optional(),
 });
 
+// The changed lines one SF_GATE_MAX_TOKENS covers: the block of a gate budget that no file sets.
+export const GATE_BUDGET_LINES = 2000;
+
 // The limits a workflow claim resolves and freezes (src/workflow-snapshot.ts's resolveLimits), one
 // entry each: its validator in a template, the one in an overlay where that is narrower, the setting
 // whose explicit value wins over the template's, and the factory's value of it, from the part of
-// Config its parameter names (LimitConfig is all of them). An overlay may set each; the entries' order
-// is the order of the snapshot's resolved_limits.
+// Config its parameter names (LimitConfig is all of them). An overlay and the shared settings file may
+// set each; the gate's budget is one value, both its numbers from one source. The entries' order is
+// the order of the snapshot's resolved_limits and of the template's limits.
 const limitPolicy = <S extends z.ZodType, C extends Partial<Config>>(policy: { validator: S; overlay?: S; setting: SourcedSetting; value: (config: C) => z.output<S> }) => policy;
 export const LIMIT_POLICIES = {
+  stalled_review_rounds: limitPolicy({ validator: positiveInt, setting: 'SF_MAX_ITERATIONS', value: (config: Pick<Config, 'maxIterations'>) => config.maxIterations }),
+  stalled_gate_rounds: limitPolicy({ validator: positiveInt, setting: 'SF_GATE_MAX_ROUNDS', value: (config: Pick<Config, 'gateMaxRounds'>) => config.gateMaxRounds }),
   implementer_max_turns: limitPolicy({ validator: positiveInt, setting: 'SF_MAX_TURNS', value: (config: Pick<Config, 'maxTurns'>) => config.maxTurns }),
   implementer_turn_limit_continues: limitPolicy({ validator: z.int().min(0), overlay: z.int().min(0).max(10), setting: 'SF_TURN_LIMIT_CONTINUES', value: (config: Pick<Config, 'turnLimitContinues'>) => config.turnLimitContinues }),
   review_max_turns: limitPolicy({ validator: positiveInt, setting: 'SF_REVIEW_MAX_TURNS', value: (config: Pick<Config, 'reviewMaxTurns'>) => config.reviewMaxTurns }),
+  gate_token_budget: limitPolicy({
+    validator: z.strictObject({ tokens_per_block: positiveInt, changed_lines_per_block: positiveInt }), setting: 'SF_GATE_MAX_TOKENS',
+    value: (config: Pick<Config, 'gateMaxTokens'>) => ({ tokens_per_block: config.gateMaxTokens, changed_lines_per_block: GATE_BUDGET_LINES }),
+  }),
 };
 export type LimitName = keyof typeof LIMIT_POLICIES;
+// The limit an edge's cap takes in the place of the setting it names, when the job's claim froze it.
+export const CAP_LIMITS = { SF_MAX_ITERATIONS: 'stalled_review_rounds', SF_GATE_MAX_ROUNDS: 'stalled_gate_rounds' } as const satisfies Record<CapSetting, LimitName>;
 export type LimitValue<N extends LimitName> = z.output<(typeof LIMIT_POLICIES)[N]['validator']>;
 export const LIMIT_NAMES = Object.keys(LIMIT_POLICIES) as readonly LimitName[];
 export type LimitConfig = Pick<Config, { [N in LimitName]: keyof Parameters<(typeof LIMIT_POLICIES)[N]['value']>[0] }[LimitName]>;
@@ -305,8 +319,9 @@ export const technicalRetries = (declared: { readonly technical_failure_retries?
 // stalled_review_rounds (SF_MAX_ITERATIONS) and stalled_gate_rounds (SF_GATE_MAX_ROUNDS), the
 // review and gate rounds without progress; implementer_max_turns (SF_MAX_TURNS);
 // implementer_turn_limit_continues (SF_TURN_LIMIT_CONTINUES, 0 turns them off); review_max_turns
-// (SF_REVIEW_MAX_TURNS); gate_token_budget, round.ts's gateBudget (tokens_per_block for every
-// started changed_lines_per_block changed lines, at least one block). calibrated_budget (ADR 0006,
+// (SF_REVIEW_MAX_TURNS); gate_token_budget (SF_GATE_MAX_TOKENS for every GATE_BUDGET_LINES),
+// round.ts's gateBudget (tokens_per_block for every started changed_lines_per_block changed lines, at
+// least one block). A settings file may set each of these six. calibrated_budget (ADR 0006,
 // "Budget fuse"): a workflow claim freezes the workspace's calibrated thresholds per story point and
 // the job warns at the calibrated 2× and stops dispatching at Claude's calibrated 3× or the lower
 // absolute cap (calibrated Codex usage only warns; a stop an older snapshot froze still holds); false
@@ -316,10 +331,7 @@ const limits = z.strictObject({
   cost_usd: z.number().positive().nullable(),
   codex_tokens: positiveInt.nullable(),
   calibrated_budget: z.boolean().default(false),
-  stalled_review_rounds: positiveInt.optional(),
-  stalled_gate_rounds: positiveInt.optional(),
   ...limitFields('template'),
-  gate_token_budget: z.strictObject({ tokens_per_block: positiveInt, changed_lines_per_block: positiveInt }).optional(),
   technical_failure_retries: technicalFailureRetries,
 });
 export type Limits = z.output<typeof limits>;

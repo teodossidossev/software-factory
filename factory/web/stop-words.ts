@@ -17,11 +17,11 @@ const testsEnding = (job: JobRow): string | null => /\((exit -?\d+|timed out aft
 // What a job at tests_unavailable or e2e_unavailable takes now: Retry or, where none applies, a
 // message, and the Accept while it is available (never on the workflow engine). what: tests or e2e specs.
 const unavailableOffer = (job: JobRow, what: string): string => `${retryOn(job) ? 'Retry' : 'send a message'}${job.availability?.accept === '' ? `, or accept without ${what}` : ''}`;
-// The limit a stop's message records: SF_GATE_MAX_ROUNDS (5), SF_MAX_ITERATIONS is 3, a budget of
-// 120000 tokens; null without one.
+// The limit a stop's message records: SF_GATE_MAX_ROUNDS (5), SF_MAX_ITERATIONS is 3, the workflow's
+// limit of 4 (either's, when the job's claim froze it), a budget of 120000 tokens; null without one.
 const recordedLimit = (job: JobRow): number | null => {
-  const found = /SF_GATE_MAX_ROUNDS \((\d+)\)|SF_MAX_ITERATIONS is (\d+)|budget of (\d+)/.exec(String(job.error?.message ?? ''));
-  return found === null ? null : Number(found[1] ?? found[2] ?? found[3]);
+  const found = /SF_GATE_MAX_ROUNDS \((\d+)\)|SF_MAX_ITERATIONS is (\d+)|the workflow's limit of (\d+)|budget of (\d+)/.exec(String(job.error?.message ?? ''));
+  return found === null ? null : Number(found[1] ?? found[2] ?? found[3] ?? found[4]);
 };
 
 // The reason a stop card gives (web/composer.ts stopCard), with the limit its message records.

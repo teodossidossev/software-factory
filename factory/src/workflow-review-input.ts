@@ -15,7 +15,7 @@
 import type { Decision, LedgerStatus } from './ledger.js';
 import type { ResultAttemptRef, ReviewerStep } from './review-result-store.js';
 import type { ResultFinding, ResultMetrics, ResultStatus, ReviewResult } from './review-results.js';
-import type { GatePlace, RoundOutcome } from './round.js';
+import type { GatePlace, ReviewLimits, RoundOutcome } from './round.js';
 import type { LimitProvider } from './usage-limit.js';
 import type { WorkflowResult } from './workflow-evaluator.js';
 import type { ChildAttempts, ParallelCompletion, ParallelPlan } from './workflow-parallel.js';
@@ -62,12 +62,16 @@ export interface RoundLedgerEntryV1 {
   fixed_by_clean: number | null;
 }
 
-// The limits the round was judged under. gate_tokens: the job's gate tokens since gate_budget_from;
-// changed_lines: those the gate budget was built from (null: unknown); gate_max_tokens: the setting
-// SF_GATE_MAX_TOKENS as configured, for every job, from which gateBudget (src/round.ts) derives the
-// ordinary ceiling with changed_lines; gate_max_rounds and max_iterations: SF_GATE_MAX_ROUNDS and
-// SF_MAX_ITERATIONS, both null for an important job, whose token ceiling is then unlimited too.
-// provider_limit: the resolved limit of a park, else null.
+// The limits the round was judged under, the numbers applied in it: the job's own when its workflow
+// claim froze them, else the settings. gate_tokens: the job's gate tokens since gate_budget_from;
+// changed_lines: those the gate budget was built from (null: unknown); gate_max_tokens: the tokens of
+// one block, for every job, from which gateBudget (src/round.ts) derives the ordinary ceiling with
+// changed_lines; the block's size is that of the snapshot's gate_token_budget when frozen_limits
+// names it, else GATE_BUDGET_LINES (src/workflow-schema.ts); gate_max_rounds and max_iterations: the
+// limits of the gate's and the job's rounds without progress, both null for an important job, whose
+// token ceiling is then unlimited too. provider_limit: the resolved limit of a park, else null.
+// frozen_limits: those of the three limits whose number the round took from the claim; absent when all
+// came from the settings (a run that could not be read as the round started among them).
 export interface RoundPolicyV1 {
   gate_fixes: number;
   gate_stalled: number;
@@ -80,6 +84,22 @@ export interface RoundPolicyV1 {
   gate_max_rounds: number | null;
   max_iterations: number | null;
   provider_limit: { provider: LimitProvider; resets_at: string } | null;
+  frozen_limits?: Array<keyof ReviewLimits>;
+}
+
+const isCount = (value: unknown): boolean => Number.isSafeInteger(value) && (value as number) >= 0;
+
+// Whether a capture's policy, read back unvalidated, proves that its round took this limit from the
+// claim (frozen_limits), and holds what a stop at the limit is counted by: gate_stalled for
+// stalled_gate_rounds; gate_tokens, changed_lines and gate_max_rounds for gate_token_budget, the last
+// two a count or null; none for stalled_review_rounds, whose count is the job's own.
+export function provesLimit(policy: unknown, name: keyof ReviewLimits): boolean {
+  const read = (policy ?? {}) as { [Key in keyof RoundPolicyV1]?: unknown };
+  if (!Array.isArray(read.frozen_limits) || !read.frozen_limits.includes(name)) {
+    return false;
+  }
+  return name === 'stalled_gate_rounds' ? isCount(read.gate_stalled)
+    : name === 'stalled_review_rounds' || (isCount(read.gate_tokens) && [read.changed_lines, read.gate_max_rounds].every((value) => value === null || isCount(value)));
 }
 
 // What the classic routing decided (RoundOutcome's kind), with a stop's code and a park's step.

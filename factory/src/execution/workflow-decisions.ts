@@ -6,10 +6,11 @@
 // (edge_cap, iteration_cap, cost_cap: the frozen limit with the counter or the usage that reached
 // it), offering Stop alone; and the native stops (classifyNative: the review caps, the
 // simplification's offer, the escalated and review_disputed disputes, a check that could not run, the
-// Implementer's execution_error), each bound to its own proof. The prelaunch gate_budget hold, a classic
-// run (a rollback, a pin), an unbound category and an unproved stop (a bound result of the cursor's
-// attempt that does not read back, or none that is the cause's own) keep their native stop. A staged request is in the checkpoint and
-// its decision_requested event appended, both before the job's state changes (a cut in between
+// Implementer's execution_error), each bound to its own proof. The prelaunch gate_budget hold, a review
+// cap that stopped at the setting's limit (not frozen, or the run unreadable then), a classic run (a rollback, a pin), an unbound category and
+// an unproved stop (a bound result of the cursor's attempt that does not read back, or none that is
+// the cause's own) keep their native stop. A staged request is in the checkpoint and its
+// decision_requested event appended, both before the job's state changes (a cut in between
 // leaves the request, which the pickup publishes: restoreDecisionHold), and the stop published as
 // decision_requested, the stop row that offers only Abort and points to sf decision list. The mode
 // (human, propose, arbiter) is frozen with the request; every mode holds for the user.
@@ -53,7 +54,7 @@ import { FactoryError } from '../errors.js';
 import { SANDBOX_UNAVAILABLE } from '../session-wrapper.js';
 import { refusalProved, WORKFLOW_SANDBOX_STOP } from './agent-holds.js';
 import { guardedPrefix, guardedProof, isGuardedCause } from './workflow-guarded-decisions.js';
-import { type Job, now, TERMINAL_STATES } from '../jobs.js';
+import { type Job, type JobStore, now, TERMINAL_STATES } from '../jobs.js';
 import type { LedgerEntry } from '../ledger.js';
 import { type HeldLock, tryLock, withLock } from '../pid-lock.js';
 import { BUILTIN_UNAVAILABLE, checkNoPendingDecision, DECISION_REQUESTED } from '../stops.js';
@@ -77,6 +78,9 @@ import { unreconciled } from './workflow-continuations.js';
 import { createHash } from 'node:crypto';
 import { evidenceBytes } from '../result-evidence.js';
 import type { ReviewResult } from '../review-results.js';
+import type { ReviewLimits } from '../round.js';
+import { provesLimit, type ReviewRoundInputV1 } from '../workflow-review-input.js';
+import { type FrozenLimits, frozenLimit } from './workflow-step-model.js';
 import { e2eAttemptOf } from '../workflow-e2e-baseline.js';
 import { retryOffered } from './e2e-baseline.js';
 import { checkpointStore, RECOVERY_INVALID, validateRecovery, type WorkflowPorts } from './workflow-dispatch-recovery.js';
@@ -132,13 +136,16 @@ function classify(checkpoint: WorkflowCheckpointV1, workflow: EffectiveWorkflow,
 const NATIVE_CODES = ['iteration_limit', 'gate_rounds', 'gate_budget', 'review_churn', 'simplify_offered', 'escalated', 'review_disputed', 'tests_unavailable', 'e2e_unavailable', 'execution_error', 'session_failed', 'turn_failed'] as const;
 
 // The request of a native stop, by its classic code, bound to what proves it:
-// - the review caps (cap_reached, Stop or Accept): iteration_limit against the frozen
-//   stalled_review_rounds and the job's stalled Fix rounds, gate_rounds against stalled_gate_rounds
-//   and the job's stalled gate rounds; review_churn is a cap alone (never a dispute), against
-//   stalled_review_rounds; gate_budget after a review only: the round that stopped on it (its
-//   capture), the snapshot's frozen gate_token_budget its gate tokens reached, and the fresh
-//   reviewer result it cites, verified (postReviewBudget; a prelaunch hold cites none: native). Each with the
-//   exact findings the classic Accept waives (acceptWaivedIds).
+// - the review caps (cap_reached, Stop or Accept), each only against the limit its claim froze
+//   (frozenLimit) and the stop went by: the round by its capture (roundUnder), the Fix by its own
+//   read (TurnsPart.fix asks for a request only then); a stop at the setting's limit is native.
+//   iteration_limit against stalled_review_rounds and the job's stalled Fix rounds;
+//   review_churn is a cap alone (never a dispute), against the same; gate_rounds against stalled_gate_rounds and the stalled gate rounds of
+//   the round that stopped (its capture, stoppedRound) plus one for that round itself, which the job's
+//   own count leaves out, as its Fix was refused; gate_budget after a review only: the round that stopped on it
+//   (its capture), the gate_token_budget its gate tokens reached, and the fresh reviewer result it
+//   cites, verified (postReviewBudget; a prelaunch hold cites none: native). Each with the exact
+//   findings the classic Accept waives (acceptWaivedIds).
 // - the simplification's offer (Skip or Simplify): the published result its saved suggestions bind
 //   (SimplifyRecord.result_attempt), their count and SHA-256.
 // - escalated and review_disputed (reviewer_dispute: Settle or Rerun): the ledger's escalated, or
@@ -148,19 +155,43 @@ const NATIVE_CODES = ['iteration_limit', 'gate_rounds', 'gate_budget', 'review_c
 // Undefined for anything else, and where the record it needs is missing (the native stop then). origin: a given cause's own (a parallel round's refusing child), else the cursor's.
 export type Classified = { category: DecisionCategory; allowed: string[]; cause: DecisionCause; requiredIds?: string[]; extra?: DecisionEvidence[]; origin?: DecisionOrigin };
 
-async function classifyNative(ports: WorkflowPorts, job: Job, workflow: EffectiveWorkflow, checkpoint: WorkflowCheckpointV1, code: string): Promise<Classified | undefined> {
+// The exact round that stopped with this code (the iteration's latest capture) and, as evidence, the
+// capture with every reviewer result it cites; undefined for a clean, unrelated, unread, malformed or incomplete one.
+async function stoppedRound(jobs: JobStore, job: Job, code: string): Promise<{ round: ReviewRoundInputV1; extra: DecisionEvidence[] } | undefined> {
+  const captured = await latestRound(jobs, job).catch(() => undefined);
+  if (captured === undefined || captured.round.classic?.code !== code || !captured.complete) {
+    return undefined;
+  }
+  const cited = await Promise.all(Object.values(captured.citedPaths).map(async (path) => ({ path, read: await readOwnEvidence(join(jobs.dir(job.workspace, job.ticket), path)).catch(() => undefined) })));
+  return cited.some((each) => each.read === undefined) ? undefined
+    : { round: captured.round, extra: [{ path: captured.path, sha256: captured.sha256 }, ...cited.map((each) => ({ path: each.path, sha256: each.read!.sha256 }))] };
+}
+
+// stoppedRound of a round whose capture proves this limit (provesLimit); undefined for one that went by
+// the setting, as when the run could not be read as the round started, or whose policy is malformed.
+async function roundUnder(jobs: JobStore, job: Job, code: string, name: keyof ReviewLimits): ReturnType<typeof stoppedRound> {
+  const stopped = await stoppedRound(jobs, job, code);
+  return stopped !== undefined && provesLimit(stopped.round.policy, name) ? stopped : undefined;
+}
+
+async function classifyNative(ports: WorkflowPorts, job: Job, payload: FrozenLimits, checkpoint: WorkflowCheckpointV1, code: string): Promise<Classified | undefined> {
   const { jobs } = ports.store;
-  const limits = workflow.limits;
   if (code === 'iteration_limit' || code === 'review_churn' || code === 'gate_rounds') {
-    // The frozen limit, and the job's counter at or past it (else it proves no cap).
-    const limit = code === 'gate_rounds' ? limits.stalled_gate_rounds : limits.stalled_review_rounds;
-    const used = (code === 'gate_rounds' ? job.gate_stalled : job.stalled_fixes) ?? 0;
-    return limit === undefined || used < limit ? undefined
-      : { category: 'cap_reached', allowed: ['stop', 'accept'], cause: { kind: 'cap', code, limit, used, waived_ids: await waivedNow(ports, job, code) } };
+    // The frozen limit, which the round that stopped went by, and the counter at or past it (else it proves no cap).
+    const name = code === 'gate_rounds' ? 'stalled_gate_rounds' : 'stalled_review_rounds';
+    const limit = frozenLimit(payload, name);
+    const stopped = limit === undefined || code === 'iteration_limit' ? undefined : await roundUnder(jobs, job, code, name);
+    if (limit === undefined || (code !== 'iteration_limit' && stopped === undefined)) {
+      return undefined;
+    }
+    const used = code === 'gate_rounds' ? stopped!.round.policy.gate_stalled + 1 : job.stalled_fixes ?? 0;
+    return used < limit ? undefined
+      : { category: 'cap_reached', allowed: ['stop', 'accept'], ...(stopped === undefined ? {} : { extra: stopped.extra }), cause: { kind: 'cap', code, limit, used, waived_ids: await waivedNow(ports, job, code) } };
   }
   if (code === 'gate_budget') {
-    const budget = await postReviewBudget(jobs, job, limits.gate_token_budget);
-    return budget === undefined ? undefined
+    const stopped = await roundUnder(jobs, job, code, 'gate_token_budget');
+    const budget = stopped === undefined ? undefined : await postReviewBudget(jobs, job, frozenLimit(payload, 'gate_token_budget')).catch(() => undefined); // malformed: no proof
+    return budget === undefined || budget.extra[0]!.sha256 !== stopped!.extra[0]!.sha256 ? undefined // both reads of the same capture, first in each
       : { category: 'cap_reached', allowed: ['stop', 'accept'], extra: budget.extra, cause: { kind: 'cap', code, limit: budget.limit, used: budget.used, waived_ids: await waivedNow(ports, job, code) } };
   }
   if (code === 'simplify_offered') {
@@ -179,14 +210,11 @@ async function classifyNative(ports: WorkflowPorts, job: Job, workflow: Effectiv
     return ids.length === 0 ? undefined : { category: 'reviewer_dispute', allowed: ['settle_findings', 'rerun_review'], cause: { kind: 'dispute', code, ledger_ids: ids }, requiredIds: ids };
   }
   if (code === 'review_disputed') {
-    // The exact round that stopped as review_disputed (its capture) and every reviewer result it cites;
-    // the contests it leaves are the disputed entries. A clean, unrelated, unread or incomplete round proves nothing.
-    const captured = await latestRound(jobs, job);
-    const contested = captured?.round.classic.code !== 'review_disputed' ? [] : (captured.round.ledger.proposed ?? captured.round.ledger.before).filter((entry) => entry.status === 'contested').map((entry) => entry.id);
-    const cited = captured === undefined ? [] : await Promise.all(Object.values(captured.citedPaths).map(async (path) => ({ path, read: await readOwnEvidence(join(jobs.dir(job.workspace, job.ticket), path)).catch(() => undefined) })));
-    return captured === undefined || !captured.complete || contested.length === 0 || cited.some((each) => each.read === undefined) ? undefined : {
-      category: 'reviewer_dispute', allowed: ['settle_findings', 'rerun_review'], cause: { kind: 'dispute', code, ledger_ids: contested }, requiredIds: contested,
-      extra: [{ path: captured.path, sha256: captured.sha256 }, ...cited.map((each) => ({ path: each.path, sha256: each.read!.sha256 }))],
+    // The contests the round that stopped leaves are the disputed entries.
+    const stopped = await stoppedRound(jobs, job, code);
+    const contested = stopped === undefined ? [] : (stopped.round.ledger.proposed ?? stopped.round.ledger.before).filter((entry) => entry.status === 'contested').map((entry) => entry.id);
+    return stopped === undefined || contested.length === 0 ? undefined : {
+      category: 'reviewer_dispute', allowed: ['settle_findings', 'rerun_review'], cause: { kind: 'dispute', code, ledger_ids: contested }, requiredIds: contested, extra: stopped.extra,
     };
   }
   if (code === 'tests_unavailable' || code === 'e2e_unavailable') {
@@ -317,7 +345,7 @@ export async function decisionRequestFor(ports: WorkflowPorts, job: Job, decisio
   if (compared && given === undefined) {
     return undefined;
   }
-  const classified: Classified | undefined = given ?? (counted ? classify(checkpoint, workflow, decision.reason) : await classifyNative(ports, job, workflow, checkpoint, error.code));
+  const classified: Classified | undefined = given ?? (counted ? classify(checkpoint, workflow, decision.reason) : await classifyNative(ports, job, snapshot.payload, checkpoint, error.code));
   const bound = classified === undefined ? undefined : decisionBinding(workflow, classified.category);
   // An infrastructure error offers Stop alone in every mode (filtered before the offers are made).
   const allowed = classified?.category === 'infrastructure_error' && classified.cause.kind === 'infrastructure' && classified.cause.code === 'execution_error' ? ['stop'] : classified?.allowed ?? [];

@@ -2,13 +2,15 @@
 // order in which the reviewers' ends apply, the merge of two verdicts into one Fix section (one
 // item and one ledger entry per shared finding, each item tagged with who raised it), the
 // ledger's rules over both verdicts, Claude's fix winning over a gate that failed or would stop the
-// job, and the gate's fix winning over a Claude review that failed.
+// job, the gate's fix winning over a Claude review that failed, and the words of the stops at the
+// limits, the Fix round limit's too.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { GateRecord, ReviewRecord } from '../src/jobs.js';
 import type { LedgerEntry } from '../src/ledger.js';
+import { iterationLimitMessage } from '../src/execution/turns.js';
 import { type ReviewItem, scopeItem, sensitiveItem } from '../src/review.js';
-import { budgetMessage, gateBudget, gatePlace, gateRoundsMessage, overBudgetMessage, type RoundInput, roundOutcome, roundRuns, standingFix } from '../src/round.js';
+import { budgetMessage, gateBudget, gatePlace, gateRoundsMessage, overBudgetMessage, type ReviewLimits, type RoundInput, type RoundOutcome, roundOutcome, roundRuns, standingFix } from '../src/round.js';
 
 const item = (path: string, problem: string, severity: ReviewItem['severity'] = 'major', extra: Partial<ReviewItem> = {}): ReviewItem => ({ path, problem, expected: 'Better.', severity, ...extra });
 
@@ -60,6 +62,55 @@ test('the gate budget: SF_GATE_MAX_TOKENS for every started 2000 changed lines, 
     overBudgetMessage(1500, 1000, 3, 'clean'),
     'The gate\'s tokens counted for this job (1500) went over its budget of 1000: SF_GATE_MAX_TOKENS for every started 2000 changed lines (the change has 3 lines); the gate\'s verdict (clean) was not applied.',
   );
+});
+
+// The limits of a round as the job's claim froze them, or its settings' numbers.
+const limitsOf = (frozen: boolean): ReviewLimits => ({
+  stalled_review_rounds: { value: 3, frozen }, stalled_gate_rounds: { value: 2, frozen }, gate_token_budget: { value: { tokens_per_block: 500, changed_lines_per_block: 300 }, frozen },
+});
+
+test('the gate budget by another block size: at a block\'s end, one line more, and once with unknown lines', () => {
+  assert.deepEqual([300, 301, 600, 601, 0, undefined].map((lines) => gateBudget(500, lines, 300)), [500, 1000, 1000, 1500, 500, 500]);
+  assert.deepEqual([1, 2, undefined].map((lines) => gateBudget(500, lines, 1)), [500, 1000, 500]);
+});
+
+test('the words of a stop at a limit the job\'s claim froze name the workflow\'s limit; at the settings\' number they stay today\'s', () => {
+  const [frozen, setting] = [limitsOf(true), limitsOf(false)];
+  const budget = (used: number, did: string, lines: string): string => `The gate's tokens counted for this job (${used}) ${did} its budget of 1000 tokens under the workflow's gate_token_budget (500 tokens for every started 300 changed lines). The change has ${lines}.`;
+  for (const [lines, words] of [[2003, '2003 lines'], [1, '1 line'], [undefined, 'an unknown number of lines']] as const) {
+    assert.equal(budgetMessage(1000, 1000, lines, frozen.gate_token_budget), `${budget(1000, 'reached', words)} The user decides how to go on.`);
+    assert.equal(overBudgetMessage(1500, 1000, lines, 'fix', frozen.gate_token_budget), `${budget(1500, 'went over', words)} The gate's verdict (fix) was not applied.`);
+    assert.equal(budgetMessage(1000, 1000, lines, setting.gate_token_budget), budgetMessage(1000, 1000, lines));
+    assert.equal(overBudgetMessage(1500, 1000, lines, 'fix', setting.gate_token_budget), overBudgetMessage(1500, 1000, lines, 'fix'));
+  }
+  const round = { open: 3, raised: 2, reopened: 1, progress: false, least: 2 };
+  const counts = 'Open blocker or major findings: 3 (2 raised by the last review, 1 of them reopened; 1 carried from earlier rounds).';
+  const gateRounds = 'The gate\'s fix rounds without progress since its first fix reached 2, the workflow\'s limit of 2 stalled gate rounds (stalled_gate_rounds). The fix was not applied.';
+  assert.equal(gateRoundsMessage(2, 2, round, 'Right.', 'Still wrong.', true), `${gateRounds} ${counts} Claude: Right. Codex: Still wrong.`);
+  assert.equal(gateRoundsMessage(2, 2, round, 'Right.', 'x'.repeat(3000), true).length, 2000);
+  assert.equal(gateRoundsMessage(2, 2, round, 'Right.', 'Still wrong.', false), gateRoundsMessage(2, 2, round, 'Right.', 'Still wrong.'));
+  const goOn = 'The user decides how to go on: sf accept takes iteration 5 as it is (the open findings go unapplied and are listed on the Merge request screen), sf say goes on: the count starts again, and the held-back findings go with the message.';
+  assert.equal(
+    iterationLimitMessage(4, 3, round, 5, true),
+    `4 of the job's review rounds made no progress, reaching the workflow's limit of 3 stalled review rounds (stalled_review_rounds). Each left no fewer open blocker or major findings than the fewest before, or reopened a fixed or left one. ${counts} ${goOn}`,
+  );
+  assert.equal(
+    iterationLimitMessage(4, 3, round, 5),
+    `4 of the job's review rounds made no progress (SF_MAX_ITERATIONS is 3): each left no fewer open blocker and major findings than the fewest before, or reopened a fixed or left one. ${counts} ${goOn}`,
+  );
+});
+
+test('a round\'s outcome words its stops by the limits it carries: gate_rounds, the tokens gone over, and the held gate\'s budget', () => {
+  for (const frozen of [true, false]) {
+    const limits = limitsOf(frozen);
+    const messageOf = (outcome: RoundOutcome): string => (outcome.kind === 'stop' ? outcome.message : assert.fail(outcome.kind));
+    const rounds = roundOutcome(joint([], [item('b.ts', 'Unsafe.')], { gateFixes: 2, gateStalled: 1, least: 1, limits }));
+    assert.equal(messageOf(rounds), gateRoundsMessage(2, 2, { open: 1, raised: 1, reopened: 0, progress: false, least: 1 }, 'Claude says so.', 'Codex says so.', frozen));
+    const over = roundOutcome(joint([], [], { gateTokens: 1001, lines: 301, limits }));
+    assert.equal(messageOf(over), overBudgetMessage(1001, 1000, 301, 'clean', limits.gate_token_budget));
+    const held = roundOutcome({ ...joint([], [], { place: 'budget', gateTokens: 1000, lines: 301, limits }), gate: undefined });
+    assert.equal(messageOf(held), budgetMessage(1000, 1000, 301, limits.gate_token_budget));
+  }
 });
 
 test('who still runs: each reviewer of the round without a stored verdict', () => {

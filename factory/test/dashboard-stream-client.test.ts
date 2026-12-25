@@ -10,7 +10,9 @@
 // manual steps are in factory/README.md.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { iterationLimitMessage } from '../src/execution/turns.js';
 import { ownStepFailed } from '../src/own-step-result.js';
+import { budgetMessage, gateRoundsMessage, overBudgetMessage } from '../src/round.js';
 import { ACTION_IDS, canonicalStop, STOPS as STOP_ROWS } from '../src/stops.js';
 import { served as asServed, servedDetail } from './support/dashboard-client.js';
 import { type FakeElement, type FetchRequest, loadPage, type Page } from './support/fake-dom.js';
@@ -843,6 +845,21 @@ test('stop card: each of the six stops ends its round with "Stopped: needs your 
     assert.deepEqual(jobItems(page), own, code);
     // An earlier stop shows its reason, its message and what became of it, never the card.
     assert.deepEqual([byClass(entryOf(page, '0'), 'stop')[0]!.textContent, entryOf(page, '0').querySelector('#stopblock')], ['StoppedInterrupted by a restartserve_restartedAn earlier stop.Then: The Implementer starts.', null], code);
+  }
+});
+
+test('stop card: a stop at a limit the job\'s workflow set shows that number, as one at the factory\'s setting does', async () => {
+  const round = { open: 1, raised: 1, reopened: 0, progress: false, least: 1 };
+  const budget = { value: { tokens_per_block: 600000, changed_lines_per_block: 400 }, frozen: true };
+  for (const [code, message, reason] of [
+    ['gate_rounds', gateRoundsMessage(4, 4, round, 'Right.', 'Still wrong.', true), 'The Codex check reached its limit of 4 fix rounds without progress.'],
+    ['iteration_limit', iterationLimitMessage(8, 7, round, 9, true), 'The Fix rounds reached their limit of 7 rounds without progress.'],
+    ['gate_budget', budgetMessage(1200345, 1200000, 700, budget), 'The Codex check used up its token budget of 1,200,000 tokens.'],
+    ['gate_budget', overBudgetMessage(1200345, 1200000, 700, 'clean', budget), 'The Codex check used up its token budget of 1,200,000 tokens.'],
+  ] as const) {
+    const row = stopped(code, { message });
+    const page = await withEntries(row, detail(row, { iterations: [iteration(1, { review: CLAUDE_FIX })] }), [state('0', 'starting', 'working'), state('1', 'working', 'needs_human', code, 'x', 9)]);
+    assert.ok(card(page).querySelector('.sf-lead')!.textContent.startsWith(reason), `${message}\n${card(page).querySelector('.sf-lead')!.textContent}`);
   }
 });
 

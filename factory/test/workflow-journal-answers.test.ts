@@ -67,6 +67,8 @@ interface Answer {
   env: Record<string, string>;
   // The bound stop's request staged again as the Fix round limit's own (limitRequested).
   restaged?: true;
+  // Claimed on the workflow engine, so its limits are its own: the limit's request needs one the claim froze.
+  claimed?: true;
   turns: unknown[];
   reviews: unknown[];
   edge: string;
@@ -80,7 +82,7 @@ interface Answer {
 const ready = (job: Job): boolean => job.state === 'ready_for_human_review';
 const ANSWERS: Answer[] = [
   {
-    action: 'accept', code: 'iteration_limit', command: 'accept', testCommand: 'echo all tests passed', env: { SF_MAX_ITERATIONS: '3' }, restaged: true, turns: LIMIT_TURNS, reviews: LIMIT_REVIEWS,
+    action: 'accept', code: 'iteration_limit', command: 'accept', testCommand: 'echo all tests passed', env: { SF_MAX_ITERATIONS: '3' }, restaged: true, claimed: true, turns: LIMIT_TURNS, reviews: LIMIT_REVIEWS,
     edge: 'accept_iteration_limit', to: 'mr_prep', state: 'preparing_mr', effect: (event) => event.type === 'gate_overridden', effects: 1, done: ready,
   },
   {
@@ -172,15 +174,19 @@ async function limitRequested(env: Env, jobs: JobStore): Promise<void> {
 // The simplification offer's category alone bound, under a calibrated budget: a budget stop has no request, so the native one stands.
 const CAPPED = ['schema_version: 1', 'extends: classic', 'limits: { calibrated_budget: true }', 'bindings:', '  decisions:', ...OVERLAY.split('\n').filter((line) => line.startsWith('    offers:')), ''].join('\n');
 
-// The budget calibrated: five landed 3-point runs of 1 USD each and the Task at 3 points, so its claim freezes a Claude stop at 3 USD.
-async function calibrated(env: Env, repo: string): Promise<void> {
-  const jobs = new JobStore(env.state);
-  const ago = (days: number): string => new Date(Date.now() - days * 86_400_000).toISOString();
-  // The workspace switched to the workflow engine: its claims freeze the budget.
+const ago = (days: number): string => new Date(Date.now() - days * 86_400_000).toISOString();
+// The workspace switched to the workflow engine: its claims freeze the job's limits and its budget.
+async function switched(env: Env): Promise<void> {
   const engines = join(env.state, 'workspace-engines');
   await mkdir(engines, { recursive: true, mode: 0o700 });
   const history = [{ mode: 'workflow', revision: 1, at: ago(7), actor: 'user', via: 'cli', canaries: [`C-1@${ago(9)}`, `C-2@${ago(9)}`] }];
   await writeFile(join(engines, 'app.json'), JSON.stringify({ schema_version: 1, workspace: 'app', mode: 'workflow', revision: 1, history }), { mode: 0o600 });
+}
+
+// The budget calibrated: five landed 3-point runs of 1 USD each and the Task at 3 points, so its claim freezes a Claude stop at 3 USD.
+async function calibrated(env: Env, repo: string): Promise<void> {
+  const jobs = new JobStore(env.state);
+  await switched(env);
   for (const ticket of ['H-1', 'H-2', 'H-3', 'H-4', 'H-5']) {
     const [started, landed] = [ago(6), ago(1)];
     await mkdir(jobs.dir('app', ticket), { recursive: true });
@@ -208,7 +214,7 @@ async function atStop(name: string, answer: Answer, bound: boolean, extra: Recor
     await writeFile(join(env.config, 'workflows', 'app.yaml'), capped ? CAPPED : OVERLAY);
   }
   await putTask(env, repo, 'K-1', 'Greet the reader');
-  await (capped ? calibrated(env, repo) : undefined);
+  await (capped ? calibrated(env, repo) : answer.claimed ? switched(env) : undefined);
   await script(env, answer.turns);
   await reviewScript(env, answer.reviews);
   const jobs = new JobStore(env.state);

@@ -56,7 +56,7 @@ import { readVerifiedSnapshot, type VerifiedSnapshot } from '../workflow-snapsho
 import type { EffectiveWorkflow } from '../workflow.js';
 import { place } from '../workflow-graph.js';
 import { planParallel } from '../workflow-parallel.js';
-import { isGroup } from '../workflow-schema.js';
+import { CAP_LIMITS, type CapSetting, factoryLimit, isGroup } from '../workflow-schema.js';
 import { type JobStorePort, type LockPort, lockedJob, type SettingsPort } from './ports.js';
 import { type CommandSite, refuseLostSay, routeCommand, settleAnsweredSay } from './workflow-command.js';
 import { type CommandRoute, type EngineSelector, jobEngine, phaseMove, phaseOf, runEngine, stopAction, type WorkflowSide, workflowStop } from './workflow-dispatch.js';
@@ -70,6 +70,7 @@ import { hookStopOf } from '../workflow-hook-checkpoint.js';
 import { publishHookStop } from './workflow-hook-holds.js';
 import { withJournal } from './continuation-journal.js';
 import { carriedReplay, guardedReplay, repairHeldPin, resumeGuardFix } from './workflow-dispatch-pickup.js';
+import { type FrozenLimits, frozenLimit } from './workflow-step-model.js';
 import { visualOutcome } from './workflow-visual.js';
 import { commitDue, dismissedToCommit, replayTriage } from './workflow-last-review-triage.js';
 import { decisionContinuations, type SettlementAdapters, type SettlementContinuations } from './workflow-dispute-settlement.js';
@@ -150,11 +151,12 @@ export async function validateRecovery(ports: WorkflowPorts, job: Job, firstTurn
   return { snapshot, store, checkpoint };
 }
 
-// The edge caps' settings as the config resolves them (classic.yaml's review_fix reads
-// SF_MAX_ITERATIONS, as the classic Fix round limit does): what the first turn freezes in the
-// checkpoint's context.
-export function edgeCapSettings(ports: WorkflowPorts): { SF_MAX_ITERATIONS: number; SF_GATE_MAX_ROUNDS: number } {
-  return { SF_MAX_ITERATIONS: ports.settings.config.maxIterations, SF_GATE_MAX_ROUNDS: ports.settings.config.gateMaxRounds };
+// The numbers of the edge caps that name a setting (classic.yaml's review_fix names SF_MAX_ITERATIONS):
+// for each the limit of the same number (CAP_LIMITS) when the claim froze it (payload: the snapshot's),
+// else the setting. What the first turn freezes in the checkpoint's context.
+export function edgeCapSettings(ports: WorkflowPorts, payload: FrozenLimits): Record<CapSetting, number> {
+  const capOf = (setting: CapSetting): number => frozenLimit(payload, CAP_LIMITS[setting]) ?? factoryLimit(CAP_LIMITS[setting], ports.settings.config);
+  return { SF_MAX_ITERATIONS: capOf('SF_MAX_ITERATIONS'), SF_GATE_MAX_ROUNDS: capOf('SF_GATE_MAX_ROUNDS') };
 }
 
 export { contextOf, sessionUsable }; // they live in src/workflow-recovery.ts, re-exported here for their importers
@@ -463,7 +465,7 @@ export class WorkflowRecovery implements WorkflowSide {
       const usage = { claude_usd: { total: 0, complete: true }, codex_tokens: { total: 0, complete: true } };
       const root = { stepId: workflow.flow.id, attempt: null, iterations: 0, edgeUses: {} };
       const store = recovery.store;
-      let checkpoint = await store.initialize(root, { facts: {}, results: {}, usage, now: at, edgeCapSettings: edgeCapSettings(this.#ports) });
+      let checkpoint = await store.initialize(root, { facts: {}, results: {}, usage, now: at, edgeCapSettings: edgeCapSettings(this.#ports, recovery.snapshot.payload) });
       const entry = evaluateSequential(workflow, positionOf(checkpoint), undefined, contextOf(checkpoint, at, budgetOf(recovery.snapshot)));
       checkpoint = await decide(store, 'entry:start', entry);
       if (entry.kind === 'advance' && entry.to !== null) {

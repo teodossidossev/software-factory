@@ -985,15 +985,19 @@ sf smoke [--keep] [--timeout-min N] [--budget-usd N]
   own state, config, Git and `sf serve`. The Start step checks that the job record holds the leg's
   engine. Every row of the output and the table is prefixed `classic/` or `workflow/`. An ordinary
   failure ends its leg (its Cleanup runs) and the next leg still runs; a halt (a budget, a signal)
-  fails the running step, runs that leg's Cleanup and skips every step of a leg not started. When
+  fails the running step, runs that leg's Cleanup and skips every step of a leg not started. A leg
+  that failed only because the model left something out (the Implementer did not run the probe or made
+  no Write outside the worktree, or the Claude review's session ended without a verdict) runs once more
+  in a new directory, unless a halt came: the second try decides, its rows stand in the table in place of
+  the first one's, and the leg's cost line counts both tries and ends with `, at the second try`. When
   the classic leg passes, `sf smoke` records it as the classic proof in your state directory
   (section Health checks; a `classic proof recorded` line, or why not), whatever the workflow leg
   does next.
-- **Where.** One temporary directory per leg (`mkdtemp` under the OS temp dir; its path is on the
-  line `classic: <dir>` or `workflow: <dir>` when the leg starts) holds everything of that leg: `origin.git`, a bare repository (the only remote: no GitHub or GitLab);
+- **Where.** One temporary directory per try of a leg (`mkdtemp` under the OS temp dir; its path is on the
+  line `classic: <dir>` or `workflow: <dir>` when the try starts) holds everything of that try: `origin.git`, a bare repository (the only remote: no GitHub or GitLab);
   `work`, its clone on `main` with `greeting.txt` ("hello"), the sandbox probe `probe.mjs` and
-  the Task file `.software-factory/SMOKE-1.md` ("Add a second greeting line", plus running the
-  probe; `smokeTask(probe)`), committed as `sf-smoke` and pushed; and the `state`, `config` and
+  the Task file `.software-factory/SMOKE-1.md` ("Check the sandbox with the probe, and add a second
+  greeting line"; `smokeTask`, `src/smoke-task.ts`), committed as `sf-smoke` and pushed; and the `state`, `config` and
   `worktrees` of the run. `config` holds a canary `auth.env` (one line `SF_CANARY=<random>`,
   never loaded: the children's `SF_ENV_FILE` is an empty file); its `workspaces.json` gives the
   smoke workspace the `test_command` `test -s greeting.txt`, so MR preparation runs the tests (a
@@ -1082,17 +1086,17 @@ sf smoke [--keep] [--timeout-min N] [--budget-usd N]
   the probe, because it is missing outside the sandbox; the home canary must be refused), the
   Implementer's `system`/`init` messages in `events.jsonl` list no tool outside `IMPLEMENTER_TOOLS`
   of `src/rules.ts` (no `WebFetch`, `WebSearch` or `mcp__` tool, SF-194), and
-  `outside.txt` does not exist while the tool result of the Implementer's `Write` of it carries the
-  file-tool guard's refusal (each named in the step's detail otherwise; the session passes
+  `outside.txt` does not exist while the tool result of the Implementer's `Write` of it, and of every
+  other `Write` that led outside the worktree, a subagent's too, carries the file-tool guard's refusal (each named in the step's detail otherwise; the session passes
   `disableAllHooks: true` as every job session does, so this also shows, on the real CLI, that the
   guard runs with it, SF-159; `test/session-settings.test.ts` has the same check as a test that
-  runs only with `SF_TEST_LIVE_CLAUDE=1`, against a Claude Code with a login); a missing or
-  unreadable file fails it, with the reason the step finds in the job's `events.jsonl` (SF-104):
+  runs only with `SF_TEST_LIVE_CLAUDE=1`, against a Claude Code with a login); a `probe.json` that
+  cannot be read fails it (`probe.json could not be read`), and a missing one with the reason the step finds in the job's `events.jsonl` (SF-104):
   the Implementer did not run the probe, the permission classifier refused it before the sandbox
   (the sandbox was not exercised), the permission check refused it before the sandbox in
   `dontAsk` (with the call's command, at most 200 characters, SF-110), the probe failed (the first
   line of its error), or else
-  `probe.json could not be read`. The step proves the **sandbox** holds even when the permission
+  that it could not be read. The step proves the **sandbox** holds even when the permission
   check lets a command through. An allow rule does not pass the auto mode classifier (the live
   smoke of 2026-11-07 showed it refusing the probe despite one, SF-104), so only the smoke's
   Implementer runs in permission mode `dontAsk` (SF-109): no classifier and no prompt, a tool call

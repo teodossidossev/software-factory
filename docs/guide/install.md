@@ -232,10 +232,10 @@ with `sf watch` or the job's Stream).
 
    It runs one tiny real job against the real Claude Code, the real Codex CLI and real Git: in a new
    temporary directory it creates a bare repository as `origin`, a clone with one file and the Task
-   file `SMOKE-1` ("Add a second greeting line"), and runs its own `sf serve` on free ports with
-   its own state. It never touches your state, config, workspaces, checkouts or remotes, and it
-   needs no `sf serve` of yours. Your settings are not passed on, except `SF_CLAUDE`, `SF_CODEX`,
-   `SF_GATE`, `SF_SANDBOX`, `SF_SANDBOX_DOMAINS` and `SF_GATE_TIMEOUT_MS`.
+   file `SMOKE-1` ("Check the sandbox with the probe, and add a second greeting line"), and runs its
+   own `sf serve` on free ports with its own state. It never touches your state, config, workspaces,
+   checkouts or remotes, and it needs no `sf serve` of yours. Your settings are not passed on, except
+   `SF_CLAUDE`, `SF_CODEX`, `SF_GATE`, `SF_SANDBOX`, `SF_SANDBOX_DOMAINS` and `SF_GATE_TIMEOUT_MS`.
 
    - **Steps**: Setup, Task check, Start, Implementer turn, Sandbox, Claude review, Codex gate, MR text,
      Approve (the push to the throwaway `origin`), Dashboard (the page and six API answers),
@@ -250,7 +250,10 @@ with `sf watch` or the job's Stream).
      step is skipped and the last line says `smoke: PASS (sandbox not checked), …`.
    - **FAIL** names the step and the reason (`smoke: FAIL (<n> of 11 steps), …`, exit 1); the later
      steps are skipped, Cleanup always runs. A missing Codex fails the gate step but the run goes
-     on.
+     on. When all that went wrong is that the model left something out (it did not run the sandbox
+     probe or try the Write outside the worktree, or the Claude review ended without a verdict), the
+     smoke says `runs once more` and runs the job once more from Setup, but not after a budget ran out
+     or a signal: that second try decides.
    - **What it costs**: the Claude model is `SF_SMOKE_MODEL` (default `haiku`), with small limits;
      usually a small fraction of the default budget of 2 USD (an estimate of the API-equivalent
      price: on a Claude plan it uses your plan's quota) and a few minutes; the gate's tokens come

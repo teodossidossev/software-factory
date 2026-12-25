@@ -20,7 +20,7 @@ import { recordVerdict } from '../task-check-output.js';
 export const MAX_CHECK_NOTES_CHARS = 12_000;
 
 // The first line of the block.
-export const CHECK_NOTES_INSTRUCTION = "The check of this Task file left these notes open, and the Task file was not changed for them before this job started. Follow a note when it is right for the code you see; a decision of the Task file wins over a note. In the Report's `## Done`, name by its number every note you did not follow, each with one reason.";
+export const CHECK_NOTES_INSTRUCTION = "The check of this Task file left these notes open, and the Task file was not changed for them before this job started. Follow a note when it is right for the files you see; a decision of the Task file wins over a note. In the Report's `## Done`, name by its number every note you did not follow, each with one reason.";
 
 // The job's copy of its block, in its directory.
 const CHECK_NOTES_COPY = 'check-notes.md';

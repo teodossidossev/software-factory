@@ -35,7 +35,7 @@ export type IterationDelta = { from: number; from_tree: string; files: FileChang
 export type BuiltDelta = Extract<IterationDelta, { files: FileChange[] }>;
 
 // An item's reason to stand on code outside the delta (ReviewItem's outside_delta): none, the delta
-// breaks that code (problem says which delta line, or what the delta requires there), or a user
+// breaks that file (problem says which delta line, or what the delta requires there), or a user
 // message after the clean round asks for it (problem cites it).
 export const OUTSIDE_DELTA = ['', 'broken_by_delta', 'asked_by_user'] as const;
 export const OUTSIDE_DELTA_DESCRIPTION = 'Only in a delta round, for an item on a file outside the delta: "broken_by_delta" (say in problem which delta line breaks it, or what the delta requires there) or "asked_by_user" (cite the user message after the clean round); otherwise "".';
@@ -344,7 +344,7 @@ export function roundGateDecision(input: GateLevelInput, job: { claudeReview: bo
 export function deltaLines(material: Pick<DeltaMaterial, 'from' | 'wholePaths'>): string[] {
   const { from } = material;
   return [
-    `- The change was clean at iteration ${from}; judge the delta since then: <delta_patch from="${from}"> below. The rest of the change (<accepted_change>) was accepted at that clean round and is context only. An item on a file outside the delta stands only when the delta breaks that code (set \`outside_delta\` to \`broken_by_delta\` and say in \`problem\` which delta line breaks it) or a user message after the clean round asks for it (\`asked_by_user\`, citing the message); otherwise the factory drops it.`,
+    `- The change was clean at iteration ${from}; judge the delta since then: <delta_patch from="${from}"> below. The rest of the change (<accepted_change>) was accepted at that clean round and is context only. An item on a file outside the delta stands only when the delta breaks that file (set \`outside_delta\` to \`broken_by_delta\` and say in \`problem\` which delta line breaks it) or a user message after the clean round asks for it (\`asked_by_user\`, citing the message); otherwise the factory drops it.`,
     '- An item about something the delta is missing, or requires elsewhere (a test, a doc, a caller it should have changed), goes on the delta file it concerns, or sets `outside_delta` to `broken_by_delta`, saying in `problem` what the delta requires.',
     '- Read each file of the delta in full and find its direct callers yourself (Grep, `rg`): they are the delta\'s context.',
     ...(material.wholePaths.length > 0 ? [`- These delta paths are security-relevant, so their whole section of the change is in <patch> below and judged whole: ${material.wholePaths.join(', ')}.`] : []),

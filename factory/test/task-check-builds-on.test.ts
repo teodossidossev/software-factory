@@ -28,8 +28,9 @@ const OUTPUT: CheckOutput = {
   verdict: 'ready',
 };
 
-function taskText(ticket: string, buildsOn?: string, body = 'Greet the reader in README.md.'): string {
-  return `---\nticket: ${ticket}\ntitle: Greet the reader\nbase: main\n${buildsOn === undefined ? '' : `builds_on: ${buildsOn}\n`}---\n\n# ${ticket}: Greet the reader\n\n${body}\n`;
+// front: the last line of the front matter; '' for a Task whose check is asked for an estimate.
+function taskText(ticket: string, buildsOn?: string, body = 'Greet the reader in README.md.', front = 'points: 3\n'): string {
+  return `---\nticket: ${ticket}\ntitle: Greet the reader\nbase: main\n${buildsOn === undefined ? '' : `builds_on: ${buildsOn}\n`}${front}---\n\n# ${ticket}: Greet the reader\n\n${body}\n`;
 }
 
 // A workspace with the given Task files, written as write_task writes them.
@@ -357,9 +358,9 @@ test('PC-3: sf check-task on a part whose ticket has a prepared commit reads tha
 });
 
 test('SF-379: in a workflow workspace the estimate instruction ends the prompt whether the chain is sent, merged or read at a prepared commit; each record keeps its proposal', async () => {
-  const t1 = taskText('T-1');
-  const t2 = taskText('T-2', 'T-1');
-  const t3 = taskText('T-3', 'T-2');
+  const t1 = taskText('T-1', undefined, undefined, '');
+  const t2 = taskText('T-2', 'T-1', undefined, '');
+  const t3 = taskText('T-3', 'T-2', undefined, '');
   const { env, repo, workspace, jobs } = await checkEnv('chain-points', { 'T-1': t1, 'T-2': t2, 'T-3': t3 });
   await mkdir(join(env.state, 'workspace-engines'), { recursive: true });
   await writeFile(join(env.state, 'workspace-engines', 'app.json'), JSON.stringify({
@@ -377,9 +378,9 @@ test('SF-379: in a workflow workspace the estimate instruction ends the prompt w
   assert.equal(await proposed('T-3', t3), 8);
   // The whole chain merged.
   await jobs.write(mergedJob('T-2'));
-  await writeTask(workspace, 'T-3', taskText('T-3', 'T-2', 'Greet the reader again.'), jobs);
+  await writeTask(workspace, 'T-3', taskText('T-3', 'T-2', 'Greet the reader again.', ''), jobs);
   assert.equal((await runCli(env, ['check-task', 'app', 'T-3'])).code, 0);
-  assert.equal((await reviewLog(env)).at(-1)!.prompt, `${checkPrompt('T-3', taskText('T-3', 'T-2', 'Greet the reader again.'))}${POINTS_INSTRUCTION}`);
+  assert.equal((await reviewLog(env)).at(-1)!.prompt, `${checkPrompt('T-3', taskText('T-3', 'T-2', 'Greet the reader again.', ''))}${POINTS_INSTRUCTION}`);
   // A prepared commit of T-1 for T-2.
   git(repo, 'checkout', '-q', '-b', 'sf/T-1');
   await writeFile(join(repo, 'greeting.md'), 'Hello reader.\n');

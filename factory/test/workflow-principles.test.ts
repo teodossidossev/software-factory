@@ -17,7 +17,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import type { Config } from '../src/config.js';
 import { heldError } from '../src/execution/agent-holds.js';
 import { Core } from '../src/execution/core.js';
-import { commitEffect, openAttempt, ownCommits, recoveryCommitEffect } from '../src/execution/delivery-effects.js';
+import { commitEffect, type DeliveryAttempt, openAttempt, ownCommits, recoveryCommitEffect } from '../src/execution/delivery-effects.js';
 import { deliveryRefusal } from '../src/execution/workflow-design-proof.js';
 import { checkpointStore, type WorkflowPorts } from '../src/execution/workflow-dispatch-recovery.js';
 import { designReviewPrompt, DESIGN_REVIEW_TIMEOUT_MS, MAX_DESIGN_INPUT_BYTES, NO_JUDGMENT, NO_REPORT_TEXT, PRINCIPLE_MEANING, type PrincipleReviewEnd, runPrincipleReview } from '../src/execution/workflow-principle-review.js';
@@ -41,7 +41,7 @@ import { validateQualityFloor } from '../src/workflow-quality.js';
 import type { Template } from '../src/workflow-schema.js';
 import { readVerifiedSnapshot, workflowSnapshotDigest, type WorkflowSnapshotV1, writeWorkflowSnapshot } from '../src/workflow-snapshot.js';
 import { buildWorkflow } from '../src/workflow.js';
-import { type Env, FAKE, git, newEnv, reviewLog, reviewScript, runCli, stop, task, temp, useFakeBwrap } from './support/harness.js';
+import { type Env, FAKE, git, newEnv, reviewLog, reviewScript, runCli, serve, stop, task, temp, useFakeBwrap } from './support/harness.js';
 import { startFakeForge } from './support/fake-forge.js';
 import { mrTurn } from './support/handoff.js';
 import { asRunner } from './support/triage-world.js';
@@ -841,39 +841,41 @@ for (const [name, file, text] of [['checkpoint removed', CHECKPOINT_FILE, undefi
   });
 }
 
-test('the fallback to classic is held to the same proof: a Retry commits only the tree a completed pass judged', async () => {
-  const at = await claim('proof-fallback', 'P-13', [PASSED], { turns: [mrTurn('P-13'), mrTurn('P-13'), mrTurn('P-13'), mrTurn('P-13')] });
+test('a commit is kept only beside the proof of a completed pass: one that cannot be is taken back, unless the checkout changed since, and without the proof or the run\'s records nothing is committed and the job stops for the user', async () => {
+  const at = await claim('proof-commit', 'P-13', [PASSED]);
   try {
     const ready = await at.settled();
     assert.equal(ready.state, 'ready_for_human_review');
     const path = join(at.dir, CHECKPOINT_FILE);
-    // The commit failed and the run went on classic: the checkpoint and the job pinned, as the gate does it.
-    const checkpoint = { ...(await checkpointIn(at.dir)), superseded: 'delivery' };
-    const { delivered_commit: _delivered, ...unbound } = checkpoint;
-    const again = async (record: object): Promise<Job> => {
+    // The run at its Commit step again: the step's attempt active, without a result or a bound commit.
+    const checkpoint = await checkpointIn(at.dir);
+    const { delivered_commit: _delivered, results: { commit: _committed, ...results }, ...unbound } = checkpoint;
+    const [commitId, { resultRef, adapterAttempt: _adapter, ...commit }] = Object.entries(checkpoint.attempts).find(([, each]) => each.stepId === 'commit')!;
+    const committing = { ...unbound, results, position: { ...checkpoint.position, stepId: 'commit', attempt: commitId }, attempts: { ...checkpoint.attempts, [commitId]: { ...commit, disposition: 'active' } } };
+    const atCommit = async (record: object): Promise<DeliveryAttempt> => {
       await writeFile(path, JSON.stringify(record), { mode: 0o600 });
       git(ready.worktree!, 'reset', '-q', '--mixed', ready.base_commit!);
-      await at.jobs.write({ ...ready, state: 'needs_human', prepared_commit: null, workflow_superseded: 'delivery', error: { code: 'mr_rebase_failed', message: 'The rebase failed.' } });
-      const retried = await runCli(at.env, ['retry', 'app', 'P-13']);
-      assert.equal(retried.code, 0, retried.stderr);
-      return at.settled();
+      await rm(join(at.dir, resultRef!.path), { force: true });
+      return { id: commitId, startedAt: STARTED };
     };
-    const proved = await again(unbound);
-    const fallback = (await checkpointIn(at.dir)).delivered_commit!;
-    assert.deepEqual([proved.state, proved.error, fallback.oid, fallback.classic, Object.hasOwn(checkpoint.attempts, fallback.result.attempt)], ['ready_for_human_review', undefined, proved.prepared_commit, true, false]);
-    assert.equal(await deliveryRefusal(at.jobs, proved, proved.prepared_commit!, at.repo), undefined);
+    const own = await atCommit(committing);
+    const preparing: Job = { ...ready, state: 'preparing_mr', prepared_commit: null };
+    const input = { baseCommit: ready.base_commit!, targetCommit: ready.base_commit!, mrText: '# feat(P-13): Prove it\n\nText.\n' };
+    const unlocked = { gitLocked: <T>(_workspace: string, work: () => Promise<T>) => work() };
+    const proved = await asRunner(at.dir, () => commitEffect(at.jobs, unlocked, preparing, ready.worktree!, input, own));
+    const made = git(ready.worktree!, 'rev-parse', 'HEAD').trim();
+    const bound = (await checkpointIn(at.dir)).delivered_commit!;
+    assert.deepEqual([proved, bound.oid, bound.result.attempt, bound.classic], [{ kind: 'ready' }, made, commitId, undefined]);
+    assert.equal(await deliveryRefusal(at.jobs, { ...preparing, prepared_commit: made }, made, at.repo, true), undefined);
     // A commit that cannot be kept beside its result (no runner lock here) is no pass: settled as failed, and taken back.
-    git(ready.worktree!, 'reset', '-q', '--mixed', ready.base_commit!);
-    const refusedCommit = async (reason: RegExp): Promise<void> => {
-      const attempt = openAttempt();
-      const locks = { gitLocked: <T>(_workspace: string, work: () => Promise<T>) => work() };
-      const effect = await commitEffect(at.jobs, locks, { ...ready, state: 'preparing_mr', prepared_commit: null }, ready.worktree!, { baseCommit: ready.base_commit!, targetCommit: ready.base_commit!, mrText: '# feat(P-13): Prove it\n\nText.\n' }, attempt);
+    const refusedCommit = async (reason: RegExp, attempt = openAttempt()): Promise<void> => {
+      const effect = await commitEffect(at.jobs, unlocked, preparing, ready.worktree!, input, attempt);
       assert.ok(effect.kind === 'failed' && effect.failure.code === 'design_proof_required', JSON.stringify(effect));
       assert.match(effect.failure.message, reason);
       assert.equal((JSON.parse(await readFile(join(at.dir, deliveryResultRef('commit', attempt.id).path), 'utf8')) as { status: string }).status, 'fail');
       assert.equal(git(ready.worktree!, 'rev-parse', 'HEAD').trim(), ready.base_commit);
     };
-    await refusedCommit(/could not be recorded beside its design proof/);
+    await refusedCommit(/could not be recorded beside its design proof/, await atCommit(committing));
     // The checkout changed between that commit and its taking back (as the failed attempt is settled): nothing of it is reset.
     const worktree = ready.worktree!;
     const changes: [string, () => Promise<void>, () => Promise<unknown>][] = [
@@ -894,8 +896,7 @@ test('the fallback to classic is held to the same proof: a Retry commits only th
           return super.read(...args);
         }
       }
-      const locks = { gitLocked: <T>(_workspace: string, work: () => Promise<T>) => work() };
-      const effect = await commitEffect(new Changed(at.env.state), locks, { ...ready, state: 'preparing_mr', prepared_commit: null }, worktree, { baseCommit: ready.base_commit!, targetCommit: ready.base_commit!, mrText: '# feat(P-13): Prove it\n\nText.\n' }, openAttempt());
+      const effect = await commitEffect(new Changed(at.env.state), unlocked, preparing, worktree, input, openAttempt());
       assert.ok(effect.kind === 'failed' && effect.failure.code === 'design_proof_required', name);
       assert.deepEqual(await state(), left, name);
       assert.notEqual(left[0], ready.base_commit, `${name}: the commit was made before the change`);
@@ -906,40 +907,56 @@ test('the fallback to classic is held to the same proof: a Retry commits only th
     }
     // The commit on a pushed branch the landing recovers is bound by the OID it made too.
     const { commit_tree: reviewedTree } = await at.jobs.readMeta('app', 'P-13', 1);
-    const recovering: Job = { ...ready, state: 'preparing_mr', prepared_commit: null, landing_recovery: { landing_id: 'l', pushed_sha: ready.base_commit!, base_sha: ready.base_commit!, fix_parent_sha: ready.base_commit!, mr: { host: 'github', number: 1, url: 'https://example.invalid/1' } } };
-    const recovered = await asRunner(at.dir, () => recoveryCommitEffect(at.jobs, { gitLocked: (_workspace, work) => work() }, recovering, worktree, { parent: ready.base_commit!, mrText: '# feat(P-13): Prove it\n\nText.\n', reviewedTree }, openAttempt()));
+    const recovering: Job = { ...preparing, landing_recovery: { landing_id: 'l', pushed_sha: ready.base_commit!, base_sha: ready.base_commit!, fix_parent_sha: ready.base_commit!, mr: { host: 'github', number: 1, url: 'https://example.invalid/1' } } };
+    const again = await atCommit(committing);
+    const recovered = await asRunner(at.dir, () => recoveryCommitEffect(at.jobs, unlocked, recovering, worktree, { parent: ready.base_commit!, mrText: input.mrText, reviewedTree }, again));
     assert.deepEqual([recovered, (await checkpointIn(at.dir)).delivered_commit?.oid], [{ kind: 'ready' }, git(worktree, 'rev-parse', 'HEAD').trim()]);
-    git(worktree, 'reset', '-q', '--mixed', ready.base_commit!);
     // Its proof gone: held, nothing committed.
-    const attempts = Object.fromEntries(Object.entries(checkpoint.attempts).map(([id, { design_proof: _proof, ...record }]) => [id, record]));
-    await again({ ...unbound, attempts });
-    await assertHeld(at, /^Iteration 1 has no usable design proof: no design review of it completed\. /);
-    assert.equal(git(ready.worktree!, 'rev-parse', 'HEAD').trim(), ready.base_commit);
-    // The claim gone: a snapshot of no policy, or none, with the Task's copies refreshed without its flags, exempts
-    // nothing. The Retry stops before its MR text turn (no guarded launch without the claim); its commit is refused too.
-    const edited = join(at.repo, '.software-factory', 'P-13.md');
-    assert.match(await readFile(edited, 'utf8'), /plan_flags/);
-    await writeFile(edited, task('P-13', 'Prove it'));
+    const attempts = Object.fromEntries(Object.entries(committing.attempts).map(([id, { design_proof: _proof, ...record }]) => [id, record]));
+    await atCommit({ ...committing, attempts });
+    const unproved = /^Iteration 1 has no usable design proof: no design review of it completed\. /;
+    await refusedCommit(unproved);
+    // The job itself picked up by sf serve with these attempts, where its review sent it on to a Commit not begun.
+    const pickedUp = async ({ [commitId]: _begun, ...reviewed }: typeof attempts): Promise<Job> => {
+      await stop(at.served);
+      const review = Object.entries(reviewed).find(([, each]) => each.stepId === 'design_review')![0];
+      const decision = { source: { ...positionOf(checkpoint), stepId: 'design_review', attempt: review }, findings: checkpoint.results.design_review!.findings, iterationDelta: 0, kind: 'advance', to: 'commit', rule: { kind: 'sequential' } };
+      const applied = checkpoint.decisions.applied.filter((id) => id !== `result:${commitId}`);
+      await atCommit({ ...committing, attempts: reviewed, position: { ...committing.position, attempt: null }, decisions: { ...checkpoint.decisions, applied, last: { ...checkpoint.decisions.last!, id: `result:${review}`, decision } } });
+      await at.jobs.write(preparing);
+      at.served = await serve(at.env);
+      return at.settled();
+    };
+    // It is held at that Commit: only Restart and Abort, nothing committed or pushed.
+    await pickedUp(attempts);
+    const held = await assertHeld(at, unproved);
+    const stopped = await checkpointIn(at.dir);
+    assert.deepEqual([git(worktree, 'rev-parse', 'HEAD', held.branch).trim().split('\n'), proofs(stopped), stepAttempts(stopped, 'commit').length, stopped.delivered_commit, held.workflow_superseded], [[ready.base_commit, ready.base_commit], [], 1, undefined, undefined]);
+    // The claim gone: a snapshot of no policy, or none, with the Task's copies written again without its flags, exempts nothing.
+    await atCommit(committing);
+    const copies = ['review-task.md', 'task.md'].map((name) => join(at.dir, name));
+    for (const copy of copies) {
+      assert.match(await readFile(copy, 'utf8'), /plan_flags/);
+      await writeFile(copy, task('P-13', 'Prove it'));
+    }
     for (const snapshot of [await policyFree(at.dir), undefined]) {
       const file = join(at.dir, 'workflow.snapshot.json');
       await (snapshot === undefined ? rm(file) : writeFile(file, snapshot, { mode: 0o600 }));
-      const stopped = await again(unbound);
-      assert.deepEqual([stopped.state, stopped.prepared_commit, git(ready.worktree!, 'rev-parse', 'HEAD').trim()], ['needs_human', null, ready.base_commit]);
-      assert.doesNotMatch((await at.jobs.readReviewTask('app', 'P-13'))!, /plan_flags/);
       await refusedCommit(/^Iteration 1 has no usable design proof: the run's workflow records cannot be read\. /);
+      // The job picked up there stops at its recovery stop, before any Commit.
+      const lost = await pickedUp(committing.attempts);
+      assert.deepEqual([lost.state, lost.error?.code, lost.prepared_commit, git(worktree, 'rev-parse', 'HEAD').trim()], ['needs_human', 'workflow_recovery_invalid', null, ready.base_commit]);
     }
     // Every record of the claim gone, the Task's copies too: still no exemption.
-    for (const name of [CHECKPOINT_FILE, 'review-task.md', 'task.md']) await rm(join(at.dir, name));
+    for (const record of [path, ...copies]) await rm(record);
     await refusedCommit(/^Iteration 1 has no usable design proof: the run's workflow records cannot be read\. /);
   } finally {
     await stop(at.served);
   }
 });
 
-test('claims without a principle to judge keep their routes on both engines: no fact, no proof, no binding, no review, the stock edges as they were', async () => {
-  const claims: [string, Parameters<typeof claim>[3]][] = [
-    ['overlay', { lines: [] }], ['stock', { lines: [], overlay: null }], ['classic', { lines: [], overlay: null, engine: 'classic' }],
-  ];
+test('claims without a principle to judge keep their routes: no fact, no proof, no binding, no review, the stock edges as they were', async () => {
+  const claims: [string, Parameters<typeof claim>[3]][] = [['overlay', { lines: [] }], ['stock', { lines: [], overlay: null }]];
   for (const [name, options] of claims) {
     const at = await claim(`proof-none-${name}`, 'P-11', [], options);
     try {
@@ -947,12 +964,8 @@ test('claims without a principle to judge keep their routes on both engines: no 
       assert.deepEqual([job.state, job.error], ['ready_for_human_review', undefined], name);
       const { workflow } = (await readVerifiedSnapshot(at.dir))!.payload;
       assert.deepEqual((workflow.transitions ?? []).filter((edge) => STOCK_EDGES.some((stock) => stock.id === edge.id)), STOCK_EDGES, name);
-      if (name === 'classic') {
-        assert.equal(await exists(join(at.dir, CHECKPOINT_FILE)), false);
-      } else {
-        assert.doesNotMatch(await readFile(join(at.dir, CHECKPOINT_FILE), 'utf8'), /design_proof|delivered_commit|design_review_due/);
-        assert.deepEqual(Object.values((await checkpointIn(at.dir)).attempts).map((each) => each.stepId), ['implement', 'review_round', 'codex_gate', 'clean', 'mr_prep', 'tests', 'mr_text', 'evidence', 'commit']);
-      }
+      assert.doesNotMatch(await readFile(join(at.dir, CHECKPOINT_FILE), 'utf8'), /design_proof|delivered_commit|design_review_due/);
+      assert.deepEqual(Object.values((await checkpointIn(at.dir)).attempts).map((each) => each.stepId), ['implement', 'review_round', 'codex_gate', 'clean', 'mr_prep', 'tests', 'mr_text', 'evidence', 'commit']);
       assert.equal((await reviewLog(at.env).catch(() => [])).length, 0);
       const approved = await runCli(at.env, ['approve', 'app', 'P-11', '--commit', job.prepared_commit!]);
       assert.equal(approved.code, 0, approved.stderr);

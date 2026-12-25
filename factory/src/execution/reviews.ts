@@ -495,6 +495,7 @@ export class ReviewsPart {
   // Runs the review session, then keeps its end under the lock; how it ended, for the round (place: the gate's in it).
   async #review(job: Job, running: RunningReview, place: GatePlace): Promise<HeldEnd> {
     const { model, maxTurns } = await launchModel(this.#holdPorts, job, 'claude_review'); // the launch's; the model its result's too
+    let effort: ClaudeSettings['reviewEffort']; // the session's and its result's; none for a review that failed before it was given one
     let outcome: ReviewOutcome;
     let method: RecordedSkills = { review_method: 'none' };
     // The code a session refused before it started stops the job with (user_settings_weaken_sandbox).
@@ -507,7 +508,7 @@ export class ReviewsPart {
       const worktree = job.worktree;
       const input = await this.#reviewInput(job, worktree, 'claude_review');
       method = input.recorded;
-      const effort = (await this.#settings.steps?.override(job, 'claude_review'))?.effort ?? this.#settings.config.reviewEffort;
+      effort = (await this.#settings.steps?.override(job, 'claude_review'))?.effort ?? this.#settings.config.reviewEffort;
       outcome = await runReview(reviewPrompt(input), {
         cwd: worktree, claudePath: this.#settings.config.claudePath, sandbox: this.#settings.config.sandbox, model, effort,
         pathDenials: (sessionTmp) => sessionDenials(this.#settings, job, worktree, sessionTmp),
@@ -539,7 +540,7 @@ export class ReviewsPart {
     }
     const ended = outcome;
     await this.#sessions.afterSession(job);
-    const result_attempt = await this.#locks.locked(() => this.#reviewed(job, running, ended, method, place, { reviewModel: model, reviewEffort: this.#settings.config.reviewEffort }, limit));
+    const result_attempt = await this.#locks.locked(() => this.#reviewed(job, running, ended, method, place, { reviewModel: model, reviewEffort: effort }, limit));
     return { limit, code: stop, result_attempt };
   }
 
@@ -767,9 +768,9 @@ export class ReviewsPart {
       const error = 'The simplification pass was interrupted (its runner ended while it ran); it runs once per job.';
       await this.#store.jobs.writeSimplify(workspace, ticket, iteration, { reviewer: SIMPLIFIER, error, started_at: at, ended_at: at });
       await this.#store.jobs.appendEvent(workspace, ticket, { ts: at, iteration, type: 'simplify', reviewer: SIMPLIFIER, suggestions: 0, dropped: 0, error });
-      // Only a frozen literal tells what the ended pass asked for; a setting may have changed since: unknown.
-      const { literal, model } = await launchModel(this.#holdPorts, job, 'simplify');
-      await recordSimplifyInterrupted(this.#store.jobs, job, iteration, at, { reviewModel: literal ? model : undefined, reviewEffort: this.#settings.config.reviewEffort });
+      // Only a frozen literal and the step's own effort tell what the ended pass asked for; a setting may have changed since: unknown.
+      const { literal, model, effort } = await launchModel(this.#holdPorts, job, 'simplify');
+      await recordSimplifyInterrupted(this.#store.jobs, job, iteration, at, { reviewModel: literal ? model : undefined, reviewEffort: effort });
       await this.#prepare(job, sensitive, { note });
     } else if (await this.#simplifyDue(job)) {
       await this.#startSimplify(job, sensitive);

@@ -3,8 +3,10 @@
 // progress and the gate's token budget), while its run is on the workflow engine. The model: its step's
 // in the workflow frozen at the claim (src/workflow-agent.ts's resolveWorkflowModel: the literal, else
 // the setting the action binding names); the factory setting for a launch whose step is not found. An
-// Implementer turn also takes the effort of the step it takes its model from, raised by escalate as a
-// review step's is; none when that step sets none (no setting stands in for it). The limits, which are
+// Implementer turn and a reviewer's launch also get the effort of the step the model comes from, raised
+// by escalate; none when that step sets none (no setting stands in for it here). The turn takes it, and
+// of the reviewers the simplification, which starts before its step runs (simplify-step.ts); the others
+// take theirs from their running step (workflow-dispatch-steps.ts's override). The limits, which are
 // the job's and not a step's: each the value the claim froze when the snapshot's resolved_limits names
 // it (frozenLimit, which the code that holds a verified snapshot asks too), else the factory setting.
 // Everywhere else the factory settings, and no effort: a classic claim and a run pinned to the classic
@@ -47,9 +49,9 @@ export interface StepModel {
   literal: boolean;
 }
 
-// A reviewer's launch: its model and the turn cap of the Claude review, Simplify and the last review
-// (the Codex gate takes none).
-export interface LaunchSelection extends StepModel { maxTurns: number }
+// A reviewer's launch: its model, its step's own effort (absent: the step sets none, or no step was
+// found) and the turn cap of the Claude review, Simplify and the last review (the Codex gate takes none).
+export interface LaunchSelection extends StepModel { effort?: ReviewEffort; maxTurns: number }
 
 // An Implementer turn: its model, its effort (absent: none is passed), its turn cap, whether the claim
 // froze that cap, and the continuations its chain may have after a turn limit.
@@ -132,7 +134,7 @@ function modelOf(ports: StepModelPorts, run: FrozenRun | undefined, at: FrozenSt
     : { model: resolveWorkflowModel(at.step, at.action, ports.settings.config), literal: typeof at.step.model === 'string' };
 }
 
-// The effort of the frozen step a turn runs for, raised by escalate after its failed attempts; none
+// The effort of the frozen step a launch or a turn runs for, raised by escalate after its failed attempts; none
 // where modelOf falls back to settingOf, and for parallel steps of one handler whose efforts differ.
 function effortOf(run: FrozenRun | undefined, at: FrozenStep | undefined): ReviewEffort | undefined {
   if (run === undefined || at === undefined || !modelTaken(run, at) || differs(run, at, 'effort')) {
@@ -213,11 +215,13 @@ export async function stepOff(ports: StepModelPorts, job: Job, handler: 'codex_g
   return own.length > 0 && !own.includes(true) && (handler !== 'codex_gate' || enabled('claude_review').includes(true));
 }
 
-// The model and turn cap of a reviewer's launch, read once as it starts: the model of the step it runs for.
+// The model, the effort and the turn cap of a reviewer's launch, read once as it starts: the model and
+// the effort of the step it runs for.
 export async function launchModel(ports: StepModelPorts, job: Job, handler: ModelLaunch): Promise<LaunchSelection> {
   const run = await frozenRun(ports, job);
   const at = run === undefined ? undefined : standing(run, [handler]) ?? (handler === 'simplify' ? afterClean(run) : undefined);
-  return { ...modelOf(ports, run, at, handler), maxTurns: limitOf(ports, run, 'review_max_turns').value };
+  const effort = effortOf(run, at);
+  return { ...modelOf(ports, run, at, handler), ...(effort !== undefined ? { effort } : {}), maxTurns: limitOf(ports, run, 'review_max_turns').value };
 }
 
 // The model, the effort and the limits of an Implementer turn, read once as the turn is taken from its

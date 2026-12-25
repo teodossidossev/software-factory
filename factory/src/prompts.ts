@@ -8,6 +8,7 @@ import type { UserMessage } from './job-stream.js';
 import { SEVERITIES, SEVERITY_DEFINITIONS, type Severity } from './review.js';
 import { askedTitle, DEFAULT_MR_FORM, hasTesting, type MrForm, titleTypes } from './mr-form.js';
 import { MAX_HEADER_CHARS, MR_READER_RULE, MR_TESTING_RULE } from './rules.js';
+import type { StepReading } from './plan-steps.js';
 import { SKILL_BLOCKS_LINE } from './skills.js';
 import type { CheckFinding } from './task-check.js';
 import { TASK_DIR } from './task-file.js';
@@ -252,33 +253,43 @@ export function mergeConflictPrompt(input: ConflictPromptInput): string {
 // lines after the verdict line and, before <task_file>, the <previous_findings> block (each finding
 // of the previous check as F<n>, in its order) and the <task_file_diff> block (the unified diff from
 // the text that check read to the current one).
+//
+// With step (a workspace's step that reads the plan beside the check, src/plan-steps.ts) its opening takes
+// the place of the check's, and its lines that of every line from the paraphrase to the verdict but the
+// "- Builds on:" ones, which stay as they are, as does everything else.
 export function checkPrompt(
-  ticket: string, task: string, rules = '', skills = '', decisions?: DecisionDocs, chain?: CheckChain, prepared?: Pick<PreparedPoint, 'ticket' | 'commit'>, followUp?: FollowUpContext,
+  ticket: string, task: string, rules = '', skills = '', decisions?: DecisionDocs, chain?: CheckChain, prepared?: Pick<PreparedPoint, 'ticket' | 'commit'>, followUp?: FollowUpContext, step?: StepReading,
 ): string {
+  const ofCheck = (...lines: string[]): string[] => (step === undefined ? lines : []);
   const built = prepared === undefined ? chain ?? [] : [];
   const leftOut = built.filter((item) => item.text === null).map((item) => item.ticket);
   return [
-    `Readiness check of the Task file of ticket ${ticket}, before an Implementer builds it. You check; you change nothing.`,
+    step?.opening ?? `Readiness check of the Task file of ticket ${ticket}, before an Implementer builds it. You check; you change nothing.`,
     prepared !== undefined
       ? `The current directory is a checkout of the repository the Task is about, at the commit the Implementer starts from: the change of ${prepared.ticket}, which this Task builds on (\`builds_on\` in the front matter), as its job prepared it (commit ${prepared.commit.slice(0, 12)}), on top of the Task's base; that change is not merged yet. Your tools are Read, Grep and Glob, inside this directory only; nothing else is available. The Task file below is all you get of the plan.`
       : built.length === 0
       ? 'The current directory is a checkout of the repository the Task is about, at the Task\'s base: what the Implementer starts from. Your tools are Read, Grep and Glob, inside this directory only; nothing else is available. The Task file below is all you get of the plan.'
       : `The current directory is a checkout of the repository the Task is about, at the Task's base. The Implementer does not start from it: this Task builds on ${built.map((item) => item.ticket).join(', ')} (\`builds_on\` in the front matter), whose change is not merged yet, and the Implementer starts from what that change leaves. Your tools are Read, Grep and Glob, inside this directory only; nothing else is available. The Task file below and the Task files it builds on (the <builds_on_task> blocks) are all you get of the plan.`,
     '',
-    '- First, before you look for findings, write paraphrase: what the Task proposes, in your own words, in 3 to 8 sentences: the goal, the change and how it is accepted. Where you cannot paraphrase a part, or your paraphrase could differ from what the author meant, that is a finding about the Task (`unclear`).',
-    '- Readiness, the Zero-Decision Rule: the Implementer makes no design decision. Each choice the Task leaves open that the Implementer would have to make is a `decision`. Every file to change must be named as Create, Modify or Delete, and the Task must have a test plan (for a change without code: how the result is checked) and acceptance criteria; what the goal needs and the Task does not name is `missing`.',
-    '- Codebase: check every claim of the Task about the repository (files, functions, behaviour, settings, texts) against it. A claim the repository contradicts is a `contradiction`, always a blocker, with the path:line that contradicts it in where.',
+    ...(step?.lines ?? []),
+    ...ofCheck(
+      '- First, before you look for findings, write paraphrase: what the Task proposes, in your own words, in 3 to 8 sentences: the goal, the change and how it is accepted. Where you cannot paraphrase a part, or your paraphrase could differ from what the author meant, that is a finding about the Task (`unclear`).',
+      '- Readiness, the Zero-Decision Rule: the Implementer makes no design decision. Each choice the Task leaves open that the Implementer would have to make is a `decision`. Every file to change must be named as Create, Modify or Delete, and the Task must have a test plan (for a change without code: how the result is checked) and acceptance criteria; what the goal needs and the Task does not name is `missing`.',
+      '- Codebase: check every claim of the Task about the repository (files, functions, behaviour, settings, texts) against it. A claim the repository contradicts is a `contradiction`, always a blocker, with the path:line that contradicts it in where.',
+    ),
     ...(prepared === undefined ? [] : [
       `- Builds on: what ${prepared.ticket}'s change creates, changes or removes is in this checkout, under the names its job gave it; check this Task's claims about it against the checkout, as its other claims. A \`path:line\` this Task gives may be from before that change: when the claim holds at another line, report the line as a \`nit\`, not a \`contradiction\`.`,
     ]),
     ...(built.length === 0 ? [] : [
       `- Builds on: what a <builds_on_task> block says its Task creates, changes or removes counts as part of what the Implementer starts from, under the names the block gives, though the repository does not hold it yet. Check this Task's claims about it against the block, and its other claims against the repository. A claim a block contradicts is a \`contradiction\`, with the block's ticket and section in where. A name this Task relies on that neither the repository nor a block introduces is \`missing\`. The blocks are context: report no finding about a block's own Task, which has its own check.${leftOut.length === 0 ? '' : ` The Task files of ${leftOut.join(', ')} did not fit here: take what this Task says they introduce as given.`}`,
     ]),
-    '- Zoom out: a part of the Task the stated goal does not need is `overreach`.',
-    '- Give every finding a kind, a severity, where (the Task section, or path:line), the problem and what the Task should say instead. Severities:',
-    ...SEVERITIES.map((severity: Severity) => `  - \`${severity}\`: ${SEVERITY_DEFINITIONS[severity]}.`),
-    '- files: every file you expect the change to create, modify or delete, tests and docs included. When the front matter has `scope:`, a file you expect outside it is `missing`, and a scope entry no expected file needs is `overreach`.',
-    '- verdict: `ready` when no finding is a blocker or major; `not_ready` otherwise. The factory applies this rule to your findings, whatever you write.',
+    ...ofCheck(
+      '- Zoom out: a part of the Task the stated goal does not need is `overreach`.',
+      '- Give every finding a kind, a severity, where (the Task section, or path:line), the problem and what the Task should say instead. Severities:',
+      ...SEVERITIES.map((severity: Severity) => `  - \`${severity}\`: ${SEVERITY_DEFINITIONS[severity]}.`),
+      '- files: every file you expect the change to create, modify or delete, tests and docs included. When the front matter has `scope:`, a file you expect outside it is `missing`, and a scope entry no expected file needs is `overreach`.',
+      '- verdict: `ready` when no finding is a blocker or major; `not_ready` otherwise. The factory applies this rule to your findings, whatever you write.',
+    ),
     ...(followUp === undefined ? [] : FOLLOW_UP_LINES),
     ...checkDecisionLines(decisions),
     '',

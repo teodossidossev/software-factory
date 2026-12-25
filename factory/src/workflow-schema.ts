@@ -52,7 +52,7 @@ const distinct = (values: readonly unknown[]): boolean => new Set(values).size =
 // The JSON Schema's metadata, the only registry workflowJsonSchema reads: an id names a shared
 // definition ($defs, the recursive parts); uniqueItems marks a list that refuses repeats and
 // minProperties an object that refuses to be empty; default names what an absent value means; type
-// names the type of a value that src/workflow-graph.ts checks alone (messageText).
+// names the type of a value that src/workflow-places.ts checks alone (messageText).
 const definitions = z.registry<{ id?: string; uniqueItems?: true; minProperties?: 1; default?: number; type?: 'string' }>();
 
 // A result's blocking severities, worst first: a findings result with neither counts as a pass.
@@ -78,21 +78,23 @@ const predicateSchema:z.ZodType<Predicate> = z.xor([
 const session = z.xor([z.literal('fresh'), z.strictObject({ resume: id })]);
 const budget = z.strictObject({ cost_usd: z.number().optional(), codex_tokens: z.int().optional() });
 const ports = z.array(z.int().min(1).max(65_535)).refine(distinct, 'Ports must be distinct.').register(definitions, { uniqueItems: true });
-// The action handler of a workspace's own step after Implement (src/execution/own-step.ts).
+// The action handler of a workspace's own step: after Implement (src/execution/own-step.ts), or with the
+// plan check (src/plan-steps.ts).
 export const OWN_STEP_HANDLER = 'skill';
 // The steps whose launches use skills, by their action handlers: the Implementer's turns, the two
 // reviewers, the simplification pass and the last review, whose steps have these IDs in the classic
 // template too, then a workspace's own step.
 export const SKILL_STEPS = ['implement', 'fix', 'mr_text', 'claude_review', 'codex_gate', 'simplify', 'last_review', OWN_STEP_HANDLER] as const;
 // Where the change comments of a workspace's own step lead: a Fix before the reviews (what an absent
-// field means too), or nowhere, as comments on the job's page.
+// field means too), or nowhere, as comments on the job's page. Those of a step with the plan check lead
+// to the check's own findings, or nowhere, as comments on the ticket's page.
 export const OWN_STEP_FINDINGS = ['fix', 'comments'] as const;
 
 // The action handler of a workspace's message after the merge (src/landing-messages.ts), and the stage
 // of landing that it stands after.
 export const MESSAGE_HANDLER = 'message';
 export const MERGE_STAGE = 'merge';
-// A message's to and text, of any type here: src/workflow-graph.ts's messageProblems refuses a value
+// A message's to and text, of any type here: src/workflow-places.ts's messageProblems refuses a value
 // that is no text in the words of its field.
 const messageText = z.unknown().register(definitions, { type: 'string' }).optional();
 
@@ -196,7 +198,7 @@ export type Status =(typeof STATUSES)[number];
 export type Group = { id: string; kind: 'sequential'; children: Node[] } | { id: string; kind: 'parallel'; join: 'all_pass'; children: Node[] };
 export type Node = Group | Step;
 
-// Whether the change comments of a workspace's own step go to a Fix (OWN_STEP_FINDINGS).
+// Whether what a workspace's own step finds is to be fixed (OWN_STEP_FINDINGS).
 export const goesToFix = (step: Pick<Step, 'findings'>): boolean => step.findings !== 'comments';
 
 // A group has a kind; a step has none.
@@ -555,7 +557,9 @@ export type EffectivePlanningStage = z.output<typeof effectiveStageSchema>;
 // src/task-check-settings.ts reads it.
 const MAX_RULES_BYTES = 16 * 1024 * 1024;
 const rulesBytes = z.int().min(1).max(MAX_RULES_BYTES).optional();
-const effectivePlanningSchema = planningOf(effectiveStageSchema).safeExtend({ rules_max_bytes: rulesBytes });
+// In the effective workflow, steps is the added steps that read the plan with the plan check, as the
+// settings files' insert_after writes them, the shared file's first (src/plan-steps.ts runs them).
+const effectivePlanningSchema = planningOf(effectiveStageSchema).safeExtend({ rules_max_bytes: rulesBytes, steps: z.array(stepSchema).optional() });
 export type Planning = z.output<typeof effectivePlanningSchema>;
 
 // The fields only a template may hold, by their path; an overlay's are refused as template-only
@@ -632,7 +636,7 @@ export const overlaySchema = z.strictObject({
 // the plan check's policy on the task_check planning stage alone, the plan revision's patch on the plan_revision stage alone, the plan
 // approval's mode on the approval stage alone, the plan source on the request stage alone and the
 // planner's skills on the planner_session stage alone; a preview on a builtin handover step alone
-// (previewProblems); a workspace's messages in landing.steps; and the settings files' reviews section,
+// (previewProblems); the steps with the plan check in planning.steps; a workspace's messages in landing.steps; and the settings files' reviews section,
 // absent when none of them says anything.
 const effectiveOf = (flow: typeof effectiveGroupSchema) => templateSchema.extend({ planning: effectivePlanningSchema.optional(), flow, landing: effectiveLandingSchema.optional(), reviews: reviews.optional() }).superRefine((value, context) => {
   for (const problem of previewProblems(value)) {

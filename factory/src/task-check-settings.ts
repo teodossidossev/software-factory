@@ -16,11 +16,13 @@
 //   Claude's turns too (max_turns, else SF_TASK_CHECK_MAX_TURNS).
 // - rulesMaxBytes: the budget of rule files, planning.rules_max_bytes, else SF_RULES_MAX_BYTES. A Start
 //   and sf rules go by the same number, read by rulesBudget.
+// - steps: the workspace's steps that read the plan beside the check (planning.steps), those that are on.
 // The plan revision runs with the gate's Codex settings (codexSettings) under its own patch
 // (revisionPatch, src/plan-revision-settings.ts) and its own skills (revisionSkills), whatever the plan
 // check's policy says.
 import type { Config, CodexEffort, ReviewEffort } from './config.js';
 import { FactoryError } from './errors.js';
+import { type PlanStep, planStepsOf } from './plan-steps.js';
 import { type SkillList, skillListOf } from './planning-skills.js';
 import type { CheckOptions } from './task-check.js';
 import type { CodexCheckSettings } from './task-check-codex.js';
@@ -64,6 +66,8 @@ export interface TaskCheckPolicy {
   rulesMaxBytes?: number;
   revisionPatch?: PlanRevisionPatch;
   revisionSkills?: SkillList;
+  // The steps that read the plan beside the check, those that are on; absent without one.
+  steps?: PlanStep[];
 }
 
 // The policy of a workflow without a task_check stage, or a stage that states none.
@@ -78,15 +82,16 @@ function revisionPatchOf(workflow: EffectiveWorkflow): PlanRevisionPatch | undef
 }
 
 // The policy the task_check planning stage of a loaded workflow carries, with the planning's budget of
-// rule files, its revision's patch and the lists of skills, each with the settings file that set it
-// (skillListOf, which knows the template's own by the workflow's template).
+// rule files, its revision's patch, the lists of skills, each with the settings file that set it
+// (skillListOf, which knows the template's own by the workflow's template), and the steps beside the check.
 export function policyOf(loaded: Pick<BuiltWorkflow, 'workflow' | 'setIn' | 'template'>): TaskCheckPolicy {
   const { workflow } = loaded;
   const stage = workflow.planning?.stages.find((item) => item.id === TASK_CHECK_STAGE);
   const rulesMaxBytes = workflow.planning?.rules_max_bytes;
-  const [revisionPatch, revisionSkills] = [revisionPatchOf(workflow), skillListOf(loaded, PLAN_REVISION_STAGE)];
+  const [revisionPatch, revisionSkills, steps] = [revisionPatchOf(workflow), skillListOf(loaded, PLAN_REVISION_STAGE), planStepsOf(loaded)];
   const outsideStage = {
     ...(rulesMaxBytes !== undefined ? { rulesMaxBytes } : {}), ...(revisionPatch !== undefined ? { revisionPatch } : {}), ...(revisionSkills !== undefined ? { revisionSkills } : {}),
+    ...(steps.length > 0 ? { steps } : {}),
   };
   if (stage === undefined) {
     return { ...DEFAULT_TASK_CHECK_POLICY, ...outsideStage };
@@ -188,7 +193,7 @@ export const checkerWords = (settings: Pick<CheckSettings, 'executor'>): string 
 // A check's settings with the policy applied: its executor, Claude's model, effort and turns, Codex's
 // model and effort and the budget of rule files, each the policy's when it states one, else the setting's (overlay: the Codex
 // fields the policy supplied, cited as the overlay's), and each one's list of skills when the policy
-// has one. With the executor omitted, Codex checks
+// has one; and its steps, which take Claude's model and effort from here. With the executor omitted, Codex checks
 // beside Claude only with settings.codex (SF_TASK_CHECK_CODEX=auto); an explicit codex or both runs
 // with codexDefaults (else codex), whatever that switch; claude runs no Codex.
 export function withPolicy(settings: CheckSettings, policy: TaskCheckPolicy): CheckSettings {
@@ -202,6 +207,6 @@ export function withPolicy(settings: CheckSettings, policy: TaskCheckPolicy): Ch
   return {
     ...rest, model: policy.claude.model ?? settings.model, effort: policy.claude.effort ?? settings.effort,
     maxTurns: policy.claude.max_turns ?? settings.maxTurns, rulesMaxBytes: policy.rulesMaxBytes ?? settings.rulesMaxBytes, ...(policy.claude.skills !== undefined ? { skills: policy.claude.skills } : {}),
-    ...(policy.executor !== undefined ? { executor: policy.executor } : {}), ...(codex !== undefined ? { codex } : {}),
+    ...(policy.executor !== undefined ? { executor: policy.executor } : {}), ...(codex !== undefined ? { codex } : {}), ...(policy.steps !== undefined ? { steps: policy.steps } : {}),
   };
 }

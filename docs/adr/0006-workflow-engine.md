@@ -454,6 +454,14 @@ On 2026-12-12, the user approved the Part 3 and Parts 4–5 splits and their rec
 > - **What stays.** The factory's form for a workspace that states none, for the classic engine and the runs pinned to it. The commit's message is the text of the merge request. The commits that a person adds to a handed-over branch go out as they are.
 > - **Until SF-588.** The factory writes its `### Checks` into the section `## Testing` alone, so a text by a template without that heading carries no `### Checks` of the factory.
 
+> Amendment 2026-12-25: A workspace's own step reads the plan before the start (SF-574).
+>
+> - **Where it stands.** With the plan check alone: a step with the action `skill`, inserted with `after: task_check`. It stands in `planning` beside the stages and not among the job's steps, so no Task can change it, a job's snapshot leaves it out, and it is no review for the quality floor. The shared file may hold it, and several may stand there. The one place and the one step of SF-529's amendment are the rule for the job.
+> - **When it runs.** Whenever the plan check does, on both engines: in a read-only Claude session of its own beside the check's sessions, in the same checkout and under the same denials. The check ends when the last of them has.
+> - **Where its findings lead.** With `fix` they join the plan check's own, the step's name in front, and the verdict is taken from all of them. So they hold the start, and the plan revision answers them, as any other. With `comments` they are kept in the record and shown, and hold nothing. A follow-up check goes by the check's own findings alone.
+> - **What a failure does.** A step with `fix` that failed makes a check that is ready otherwise a failed one, and the start waits. A plan that is not ready stays so. A step with `comments` that failed holds nothing.
+> - **A plan without a check is not read.** The step has no trigger of its own: a plan that needs no plan check starts without it, and the ticket's page says so for each step.
+
 ## Consequences
 
 - Part 2's tickets (workflow files, overrides and snapshot, the evaluator, parallel groups and

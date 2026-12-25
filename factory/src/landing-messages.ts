@@ -31,7 +31,7 @@ import { configDir, loadRegistry, type Workspace, type WorkspaceEntry } from './
 import { skillMembers } from './skills.js';
 import { parseFrontMatter } from './task-file.js';
 import { type EffectiveWorkflow, loadWorkflow, WorkflowError } from './workflow.js';
-import { ADDRESS_NAME, MESSAGE_WORD } from './workflow-graph.js';
+import { ADDRESS_NAME, MESSAGE_WORD } from './workflow-places.js';
 import { validateWorkflowLayers, workflowSnapshotBytes } from './workflow-snapshot.js';
 import { readEngineSettings } from './workspace-engine.js';
 

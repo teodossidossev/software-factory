@@ -579,17 +579,22 @@ interface CheckOutput {
 // check.executor: who made the primary check (absent: Claude, an older record);
 // effort: the primary's effort (null: none; absent: not known); codex_tokens: a Codex primary's tokens;
 // codex: the supplemental Codex check of the same run beside Claude's (src/task-check-codex.ts
-// CodexCheck), absent without one.
+// CodexCheck), absent without one; own_steps: the workspace's steps that read the plan beside it, and
+// step_lines, whether each has read the plan as it is now (src/plan-steps.ts), both absent without one.
 interface CheckView {
   check: {
     status: 'checked' | 'failed'; output: CheckOutput | null; error: string | null; model: string | null; cost_usd: number | null; ended_at: string;
     executor?: 'claude' | 'codex'; effort?: string | null; codex_tokens?: { input: number; cached_input: number; output: number };
     codex?: { status: 'checked' | 'failed'; output: CheckOutput | null; error: string | null; model: string | null };
+    own_steps?: Array<{ id: string; findings: 'fix' | 'comments'; output: { summary: string; findings: CheckOutput['findings'] } | null }>;
   } | null;
   stale: boolean;
   running: boolean;
   check_reason: string | null;
   points_proposal?: PointsProposal;
+  step_lines?: Array<{ text: string; failed: boolean }>;
+  // The steps in the record of the plan as it is now, when check is of another version.
+  own_steps?: NonNullable<CheckView['check']>['own_steps'];
 }
 
 // The points a Task check proposes for an unpointed Task: src/task-check-output.ts PointsProposal.

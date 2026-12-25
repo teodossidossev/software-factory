@@ -1,5 +1,5 @@
 // The Task check's output (src/task-check.ts): the schemas its sessions answer in, the verdict a
-// stored record counts as, and the points a check proposes for an unpointed Task (ADR 0006, Part 2).
+// stored record counts as, what the board shows of it, and the points a check proposes for an unpointed Task (ADR 0006, Part 2).
 // In a workspace whose engine is workflow (src/workspace-engine.ts), the Claude check of a Task
 // without a `points:` key estimates it (one of TASK_POINTS, or split advice above MAX_TASK_POINTS);
 // a Task whose front matter records the ticket's Jira estimate (readJiraEstimate) is not estimated,
@@ -51,7 +51,7 @@ export type CheckFinding = z.output<typeof checkFinding>;
 export type CheckOutput = z.output<typeof checkOutput>;
 export type CheckVerdict = CheckOutput['verdict'];
 // A schema as sent as outputFormat: draft-07 without $schema (as the review's).
-function jsonSchema(schema: z.ZodType): Record<string, unknown> {
+export function jsonSchema(schema: z.ZodType): Record<string, unknown> {
   const { $schema: _draft, ...rest } = z.toJSONSchema(schema, { target: 'draft-7' });
   return rest;
 }
@@ -210,6 +210,55 @@ export const lineCount = (text: string): number => (text === '' ? 0 : text.split
 // primary check's verdict. A failed Codex part holds nothing.
 export const recordVerdict = (record: CheckRecord): CheckVerdict | 'failed' =>
   record.status === 'failed' || record.output === null ? 'failed' : record.codex?.output?.verdict === 'not_ready' ? 'not_ready' : record.output.verdict;
+
+// What the board shows of a ticket's last check: none, the verdict (ready, not_ready) or failed;
+// not_needed when the current Task file has no check and checkNeed says it needs none, with
+// check_reason, checkNeed's reason (null otherwise); stale when it read another version of the Task
+// file than the current one; running while one runs in sf serve; and the note of Start's
+// confirmation.
+export interface CheckSummary {
+  state: 'none' | 'ready' | 'not_ready' | 'failed' | 'not_needed';
+  check_reason: string | null;
+  stale: boolean;
+  running: boolean;
+  blockers: number;
+  majors: number;
+  nits: number;
+  ended_at: string | null;
+  start_note: string | null;
+}
+
+// The note of Start's confirmation: "not checked", "stale", "check failed" or "not ready: N blocker,
+// M major"; null for a ready check of the current Task file and for a Task that needs none.
+// Start is never refused for it.
+export function startNote(summary: Pick<CheckSummary, 'state' | 'stale' | 'blockers' | 'majors'>): string | null {
+  if (summary.state === 'not_needed') {
+    return null;
+  }
+  if (summary.state === 'none') {
+    return 'not checked';
+  }
+  if (summary.stale) {
+    return 'stale';
+  }
+  if (summary.state === 'failed') {
+    return 'check failed';
+  }
+  if (summary.state === 'not_ready') {
+    return `not ready: ${summary.blockers} blocker, ${summary.majors} major`;
+  }
+  return null;
+}
+
+// currentSha: the sha256 of the current Task file; undefined when it cannot be read (then a
+// stored check is stale).
+export function checkSummary(record: CheckRecord | undefined, currentSha: string | undefined, running = false): CheckSummary {
+  const counts = record === undefined ? severityCounts(null) : recordCounts(record);
+  const state = record === undefined ? 'none' : recordVerdict(record);
+  const stale = record !== undefined && record.sha256 !== currentSha;
+  const summary = { state, check_reason: null, stale, running, blockers: counts.blocker, majors: counts.major, nits: counts.nit, ended_at: record?.ended_at ?? null } as const;
+  return { ...summary, start_note: startNote(summary) };
+}
 
 // The most characters of a proposal's reason, as the checker writes it and as it is kept.
 export const MAX_POINTS_REASON = 240;

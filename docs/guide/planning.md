@@ -463,10 +463,12 @@ The step runs only on the workflow engine, and not while the reviews are off (`S
 comes in addition to the reviews and replaces none of them. If it fails, the job stops at
 `review_failed` ([When a job stops](when-a-job-stops.md#errors-of-the-reviewers)).
 
-Not possible yet: a step with the action `skill` at another place or a second one (name both skills in one
-step instead), one that changes the code, Codex as the reader, one that asks you what to do with its
-comments, and another step after the job than the message below. A file that asks for one is refused when
-it is checked, and the message says what to write instead.
+Not possible yet: a second step after Implement (name both skills in one step instead); a step at another
+place than after Implement or, for the plan, with the plan check
+([A step that reads the plan](#a-step-that-reads-the-plan)); one that changes the code or the plan; Codex or
+a command as the reader; one that asks you what to do with its comments; and another step after the job
+than the message below. A file that asks for one is refused when it is checked, and the message says what to
+write instead.
 
 #### A message after the merge
 
@@ -514,6 +516,48 @@ A message that does not get through is tried again after five minutes and once m
 Then you get a notification with the reason, as the workspace's `notify` setting has it. A message holds
 nothing: the job is in the archive either way. In rare cases one arrives twice, for example when the chat
 took it but did not answer within ten seconds.
+
+#### A step that reads the plan
+
+Claude can also read the plan itself by a skill of your choice, before the job starts. Add the step to a
+workspace's file, or to the shared file for all workspaces:
+
+```yaml
+schema_version: 1
+extends: shared
+insert_after:
+  - after: task_check
+    step:
+      id: plan_security
+      executor: claude
+      action: skill
+      skills: [security-audit]
+      findings: fix
+```
+
+Whenever the plan check runs, the step reads the same plan at the same time, in a session of its own that
+changes nothing. Without `model` and `effort` it has those of the plan check. It has 10 minutes; set
+`timeout_ms` for another limit. At most 30 of its findings are kept. You can add several such steps, and a
+workspace can change one of the shared file under `steps`, by its `id`.
+
+What happens with its findings:
+
+- With `findings: fix`, also when you leave the line out, they join the findings of the plan check, each with
+  the step's name in front ("Plan security: …"). A blocker or a major holds the start as one of the plan check
+  does, and the plan revision answers it where it is on.
+- With `findings: comments` they stand only on the ticket's page and in the output of `sf check-task`. They
+  hold nothing.
+
+If a step with `findings: fix` fails, for example at its time limit, the whole plan check has failed: a ticket
+in the queue waits and is checked again, up to three times. A plan that is not ready anyway stays not ready.
+A step with `findings: comments` that fails holds nothing.
+
+Three things to know:
+
+- Every step is one more Claude session at every check of every version of a plan.
+- A plan that needs no plan check starts without the step. The ticket's page then says that the step has not
+  read this plan. `check: required` in the plan's front matter makes the start from the queue wait for both.
+- **Start anyway** goes past the step as it goes past the plan check.
 
 ## 4. Writing the Task file by hand
 

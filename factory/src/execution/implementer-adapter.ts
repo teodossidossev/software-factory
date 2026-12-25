@@ -18,7 +18,6 @@
 import type { SDKMessage } from '@anthropic-ai/claude-agent-sdk';
 import { readFile, stat } from 'node:fs/promises';
 import { type ImageRef, withoutImageData } from '../attachments.js';
-import { DEFAULT_TOOL_STALL_MIN } from '../config.js';
 import { clearReceipt, recordImplementerResult, type TurnKind, turnResult, writeReceipt } from '../implementer-results.js';
 import { type Job, now } from '../jobs.js';
 import { rebaseInProgress } from '../mr.js';
@@ -284,7 +283,7 @@ class ImplementerAdapter {
   #iteration: number;
   // The worktree at the start of the turn running, for its turn limit.
   #start: WorktreeState | undefined;
-  // The model and limits the turn running took; undefined before the session's first turn.
+  // The model, the limits and the watch the turn running took; undefined before the session's first turn.
   #selected: TurnSelection | undefined;
   // The turn running, as its dequeue recorded it; undefined when the job could not be read.
   #turn: { attempt: string; iteration: number; kind: TurnKind } | undefined;
@@ -310,16 +309,13 @@ class ImplementerAdapter {
     const [name, ticket, cwd] = [this.#name, this.#ticket, this.#cwd];
     const workflow = runEngine(ports.settings.engine ?? jobEngine, job) === 'workflow';
     const probe = config.smokeProbeAllow;
-    const toolStallMin = config.toolStallMin ?? DEFAULT_TOOL_STALL_MIN;
     this.session = new ImplementerSession(
       {
         cwd, maxTurns: config.maxTurns, claudePath: config.claudePath, sessionId: job.session_id ?? undefined, sandbox: config.sandbox,
         turnLimitContinues: config.turnLimitContinues,
         systemPrompt: () => jobSystemPrompt(jobs.dir(name, ticket)),
-        // Each turn's model and limits: those its workflow froze while the run is on the workflow engine, else the settings (workflow-step-model.ts).
+        // Each turn's model, limits and watch of its Bash calls: those its workflow froze while the run is on the workflow engine, else the settings (workflow-step-model.ts).
         turnOptions: async () => (this.#selected = await turnModel(ports, job)),
-        // The watch of the turns' Bash calls; SF_TOOL_STALL_MIN=0 leaves it out.
-        ...(toolStallMin > 0 ? { toolStall: { afterMs: toolStallMin * 60_000 } } : {}),
         // sf smoke's probe only, in mode dontAsk: undefined and false for every real job's state directory.
         allowCommands: probe !== undefined ? [probe] : undefined,
         smokeMode: probe !== undefined,

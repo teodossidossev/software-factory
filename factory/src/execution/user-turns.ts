@@ -21,6 +21,7 @@ import { exists } from './shared.js';
 import type { WorkflowPorts } from './workflow-dispatch-recovery.js';
 import { onWorkflow } from './workflow-landing-recovery.js';
 import { guardedChange, refuseAtHookStop } from './workflow-hook-holds.js';
+import { quickFixLimits } from './workflow-step-model.js';
 import { refuseConflictHold } from '../turn-admission.js';
 import { sayEvidence } from './continuation-effects.js';
 import { journaledEvent, journaledJobWrite, journalOf } from './continuation-journal.js';
@@ -68,7 +69,8 @@ export class UserTurns {
     this.#host = host;
   }
 
-  // The ports of the decision lock (#guarded) and of a held review round run again (rerunHeldRound).
+  // The ports of the decision lock (#guarded), of a held review round run again (rerunHeldRound) and of
+  // the quick fix's limits (quickFixLimits).
   #holdPorts(): WorkflowPorts {
     return { store: this.#store, locks: this.#locks, settings: this.#settings };
   }
@@ -241,7 +243,8 @@ export class UserTurns {
           // from: ready_for_human_review, handed_over (checkQuickFix)
           job = await this.#store.transition({ ...job, ...restart, quick_fix: record }, 'working', 'quick_fix');
         }
-        text = `${message}\n\n${quickFixNote(this.#settings.config.quickFixMaxLines, this.#settings.config.quickFixMaxFiles)}`;
+        const { maxLines, maxFiles } = await quickFixLimits(this.#holdPorts(), job); // as its change is judged (quick-fix-step.ts)
+        text = `${message}\n\n${quickFixNote(maxLines, maxFiles)}`;
       } else if (job.state !== 'working') {
         // A message after the expired login's budget was spent (Go on, Send): the login's retries count again.
         const { login_retries: _retries, ...renewed } = job;

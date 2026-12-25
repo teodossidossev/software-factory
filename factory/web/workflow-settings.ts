@@ -431,32 +431,41 @@ function wfSkillsText(of: Pick<WorkflowViewStep, 'skills' | 'skills_from' | 'ski
 // which value a row is: an action's setting has none, and may be named like one of the step's rows.
 type WfSettingRow = [name: string, text: string, at?: string | undefined];
 
-// The limits a job gets on one engine, by their names.
-type WpLimits = NonNullable<WfShown['job_limits']>['workflow'];
+// The limits a job gets on one engine, by their names; an older projection leaves out those it does not know.
+type WpLimits = Partial<NonNullable<WfShown['job_limits']>['workflow']>;
 type WpLimitName = keyof WpLimits;
+type WpLimit = NonNullable<WpLimits[WpLimitName]>;
 
 // The limits the next job gets on the engine shown (wpOldEngine), of the workspace or, for all of them,
 // of one whose own file sets none; undefined in an older projection.
 const wpJobLimits = (shown: WfShown): WpLimits | undefined => shown.job_limits?.[wpOldEngine() ? 'classic' : 'workflow'];
 
-// The limits a step's session takes, by its action's handler, in the order of their rows. The design
-// review is not among them: its session takes the factory's setting on both engines, which its action's
-// row says.
+// The limits a step's session takes, by its action's handler, in the order of their rows; Fix has those
+// of a quick fix too, whose turn runs as that step. The design review is not among them: its session
+// takes the factory's setting on both engines, which its action's row says.
 const WP_TURNS: readonly WpLimitName[] = ['implementer_max_turns', 'implementer_turn_limit_continues'];
 const WP_LIMITS: Readonly<Record<string, readonly WpLimitName[]>> = {
-  implement: WP_TURNS, mr_text: WP_TURNS, fix: [...WP_TURNS, 'stalled_review_rounds'],
+  implement: [...WP_TURNS, 'tool_stall_minutes'], mr_text: [...WP_TURNS, 'tool_stall_minutes'],
+  fix: [...WP_TURNS, 'stalled_review_rounds', 'tool_stall_minutes', 'quick_fix_max_lines', 'quick_fix_max_files'],
   claude_review: ['review_max_turns'], simplify: ['review_max_turns'], last_review: ['review_max_turns'], skill: ['review_max_turns'],
   codex_gate: ['gate_token_budget', 'stalled_gate_rounds'],
 };
 const WP_LIMIT_NAMES: Readonly<Record<WpLimitName, string>> = {
   implementer_max_turns: 'Turn limit', implementer_turn_limit_continues: 'Continues after the turn limit', review_max_turns: 'Turn limit',
   stalled_review_rounds: 'Rounds without progress', stalled_gate_rounds: 'Rounds without progress', gate_token_budget: 'Token budget',
+  quick_fix_max_lines: 'Quick fix without a review, changed lines', quick_fix_max_files: 'Quick fix without a review, files', tool_stall_minutes: 'Hung command',
+};
+const wpCount = (value: number): string => value.toLocaleString('en-US');
+const wpAtMost = (value: number): string => `at most ${wpCount(value)}`;
+// The words of the limits whose number alone does not say what it is; 0 minutes: no command is watched.
+const WP_LIMIT_WORDS: Readonly<Partial<Record<WpLimitName, (value: number) => string>>> = {
+  quick_fix_max_lines: wpAtMost, quick_fix_max_files: wpAtMost,
+  tool_stall_minutes: (minutes) => (minutes === 0 ? 'not watched' : `ended after ${wpCount(minutes)} ${minutes === 1 ? 'minute' : 'minutes'} with no process running`),
 };
 
 // A limit with who set it, in the words of wpPolicyText.
-function wpLimitText({ value, from, setting }: WpLimits[WpLimitName]): string {
-  const words = (number: number): string => number.toLocaleString('en-US');
-  const text = typeof value === 'number' ? words(value) : `${words(value.tokens_per_block)} tokens for every started ${words(value.changed_lines_per_block)} changed lines`;
+function wpLimitText(name: WpLimitName, { value, from, setting }: WpLimit): string {
+  const text = typeof value === 'number' ? (WP_LIMIT_WORDS[name] ?? wpCount)(value) : `${wpCount(value.tokens_per_block)} tokens for every started ${wpCount(value.changed_lines_per_block)} changed lines`;
   return wpPolicyText({ value: text, from, setting }, '');
 }
 
@@ -464,7 +473,7 @@ function wpLimitText({ value, from, setting }: WpLimits[WpLimitName]): string {
 // session (WP_LIMITS) in them, each once: a limit stands where the action binds its setting, one whose
 // setting the action does not bind after the last of those it binds, else at the end. No other row has
 // the setting of a limit or the name of one of these. An older projection without job_limits, and a
-// step whose session takes none, have the settings alone.
+// step whose session takes none, have the settings alone; a limit an older one does not know has no row.
 function wpActionRows(shown: WfShown, step: WorkflowViewStep): WfSettingRow[] {
   const bound = (step.action_settings ?? []).flatMap(({ field, setting }): Array<{ setting: string; row: WfSettingRow }> => {
     const found = wpSetting(shown, setting);
@@ -479,9 +488,10 @@ function wpActionRows(shown: WfShown, step: WorkflowViewStep): WfSettingRow[] {
   if (limits === undefined || handler === null || !Object.hasOwn(WP_LIMITS, handler)) {
     return bound.map(({ row }) => row);
   }
-  const taken = WP_LIMITS[handler]!.map((name) => ({
-    place: bound.findIndex(({ setting }) => setting === limits[name].setting), setting: limits[name].setting, row: [WP_LIMIT_NAMES[name], wpLimitText(limits[name])] as WfSettingRow,
-  }));
+  const taken = WP_LIMITS[handler]!.flatMap((name) => {
+    const limit = limits[name];
+    return limit === undefined ? [] : [{ place: bound.findIndex(({ setting }) => setting === limit.setting), setting: limit.setting, row: [WP_LIMIT_NAMES[name], wpLimitText(name, limit)] as WfSettingRow }];
+  });
   const rowsAt = (place: number): WfSettingRow[] => taken.filter((limit) => limit.place === place).map(({ row }) => row);
   const last = bound.findLastIndex(({ setting }) => taken.some((limit) => limit.setting === setting));
   const stays = ({ setting, row }: (typeof bound)[number]): boolean => Object.values(limits).every((limit) => limit.setting !== setting) && taken.every((limit) => limit.row[0] !== row[0]);

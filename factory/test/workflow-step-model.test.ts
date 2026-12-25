@@ -16,7 +16,7 @@ import { test } from 'node:test';
 import type { Config } from '../src/config.js';
 import { Core } from '../src/execution/core.js';
 import { pinClassic } from '../src/execution/workflow-dispatch-recovery.js';
-import { launchModel, reviewLimits, reviewRules, type StepModelPorts, turnModel } from '../src/execution/workflow-step-model.js';
+import { launchModel, quickFixLimits, reviewLimits, reviewRules, type StepModelPorts, turnModel } from '../src/execution/workflow-step-model.js';
 import type { ReviewRules } from '../src/gate-level.js';
 import { parseImplementerResult } from '../src/implementer-results.js';
 import { type Job, JobStore } from '../src/jobs.js';
@@ -62,8 +62,10 @@ const TUNED = overlay(literals('own'), [], EFFORTS);
 const limitsLine = (turns: number, continues: number, review: number): string => `limits: {implementer_max_turns: ${turns}, implementer_turn_limit_continues: ${continues}, review_max_turns: ${review}}`;
 const LIMITED = limitsLine(9, 1, 7);
 const limited = (line: string): string => `schema_version: 1\nextends: classic\n${line}\n`;
-// LIMITED with the limits of the reviews beside them (reviewLimitsOf(true, 4, 2, 8_000_000, 100)).
+// LIMITED with the limits of the reviews beside them (reviewLimitsOf(true, 4, 2, 8_000_000, 100)), then
+// with a quick fix's size and the minutes of a hung command too (workOf(60, 4, 25)).
 const REVIEW_LIMITED = LIMITED.replace('}', ', stalled_review_rounds: 4, stalled_gate_rounds: 2, gate_token_budget: {tokens_per_block: 8000000, changed_lines_per_block: 100}}');
+const ALL_LIMITED = REVIEW_LIMITED.replace(/\}$/, ', quick_fix_max_lines: 60, quick_fix_max_files: 4, tool_stall_minutes: 25}');
 const CAPS = { SF_MAX_TURNS: '40', SF_TURN_LIMIT_CONTINUES: '2', SF_REVIEW_MAX_TURNS: '30' };
 
 interface World { env: Env; repo: string; jobs: JobStore }
@@ -181,6 +183,19 @@ const reviewLimitsOf = (frozen: boolean, rounds: number, gateRounds: number, tok
   stalled_review_rounds: { value: rounds, frozen }, stalled_gate_rounds: { value: gateRounds, frozen }, gate_token_budget: { value: { tokens_per_block: tokens, changed_lines_per_block: lines }, frozen },
 });
 const FACTORY_REVIEW_LIMITS = reviewLimitsOf(false, 8, 7, 9000, 2000);
+// A quick fix's size and the watch of a turn, as the job's next ones take them from its files under
+// ports' settings with these three beside them; without a watch the turn has no such field.
+const WORK_SETTINGS = { quickFixMaxLines: 50, quickFixMaxFiles: 5, toolStallMin: 15 };
+async function nextWork(w: World, set: Partial<Config> = WORK_SETTINGS, job?: Job): Promise<unknown[]> {
+  const given = ports(w);
+  const own: StepModelPorts = { ...given, settings: { ...given.settings, config: { ...given.settings.config, ...set } } };
+  const at = job ?? await jobOf(w);
+  const selection = await turnModel(own, at);
+  return [await quickFixLimits(own, at), ...(Object.hasOwn(selection, 'toolStall') ? [selection.toolStall] : [])];
+}
+const watch = (minutes: number): { afterMs: number } => ({ afterMs: minutes * 60_000 });
+const workOf = (maxLines: number, maxFiles: number, minutes: number): unknown[] => [{ maxLines, maxFiles }, watch(minutes)];
+const FACTORY_WORK = workOf(50, 5, 15);
 const nextTurn = async (w: World): Promise<string | undefined> => (await turnModel(ports(w), await jobOf(w))).model;
 // The model and the effort of the job's next turn.
 async function nextRun(w: World): Promise<Array<string | undefined>> {
@@ -399,7 +414,7 @@ async function pin(w: World, kind: Superseded): Promise<void> {
 }
 
 test('each kind of pin, on the job or in the checkpoint alone, leaves the launches their settings, whatever copy of the job the caller holds', TIMEOUT, async () => {
-  const w = await world('step-model-pin', overlay(literals('own'), [REVIEW_LIMITED, RULED], EFFORTS));
+  const w = await world('step-model-pin', overlay(literals('own'), [ALL_LIMITED, RULED], EFFORTS));
   await script(w.env, [turn('world')]);
   await reviewScript(w.env, [FAILED]);
   await serving(w.env, async (served) => {
@@ -411,6 +426,7 @@ test('each kind of pin, on the job or in the checkpoint alone, leaves the launch
   assert.deepEqual(await nextLimits(w), [9, true, 1, 7]);
   assert.deepEqual(await nextReviewLimits(w), reviewLimitsOf(true, 4, 2, 8_000_000, 100));
   assert.deepEqual(await nextRules(w), OWN_RULES);
+  assert.deepEqual(await nextWork(w), workOf(60, 4, 25));
   const files = ['job.json', CHECKPOINT_FILE].map((name) => join(w.jobs.dir('app', T), name));
   const [job, checkpoint] = await Promise.all(files.map((file) => readFile(file))) as [Buffer, Buffer];
   const unpinned = await jobOf(w);
@@ -419,8 +435,9 @@ test('each kind of pin, on the job or in the checkpoint alone, leaves the launch
     await writeFile(files[1]!, checkpoint);
     await pin(w, kind);
     assert.deepEqual([(await jobOf(w)).workflow_superseded, (await checkpointOf(w)).superseded], [kind, kind]);
-    const selected = async (): Promise<unknown[]> => [await turnModel(ports(w), unpinned), await launchModel(ports(w), unpinned, 'codex_gate'), await launchModel(ports(w), unpinned, 'simplify'), await reviewLimits(ports(w), unpinned), await reviewRules(ports(w), unpinned)];
-    const settings = [{ model: 'set-implementer', literal: false, maxTurns: 40, frozenCap: false, turnLimitContinues: 2 }, { model: 'set-codex', literal: false, maxTurns: 30 }, { model: 'set-review', literal: false, maxTurns: 30 }, FACTORY_REVIEW_LIMITS, FACTORY_RULES];
+    const selected = async (): Promise<unknown[]> => [await turnModel(ports(w), unpinned), await launchModel(ports(w), unpinned, 'codex_gate'), await launchModel(ports(w), unpinned, 'simplify'), await reviewLimits(ports(w), unpinned), await reviewRules(ports(w), unpinned), await nextWork(w, WORK_SETTINGS, unpinned)];
+    // The settings of ports have no minutes: the default's watch.
+    const settings = [{ model: 'set-implementer', literal: false, maxTurns: 40, frozenCap: false, turnLimitContinues: 2, toolStall: watch(10) }, { model: 'set-codex', literal: false, maxTurns: 30 }, { model: 'set-review', literal: false, maxTurns: 30 }, FACTORY_REVIEW_LIMITS, FACTORY_RULES, FACTORY_WORK];
     assert.deepEqual(await selected(), settings, kind);
     // Each record alone: job.json's, then the pin's first write, which job.json does not name yet.
     const pinned = await readFile(files[1]!);
@@ -450,7 +467,7 @@ const FROM_SETTINGS = { turns: Array(3).fill('set-implementer'), reviews: Array(
 const NO_MODEL = { turns: Array(3).fill(undefined), reviews: Array(4).fill(undefined), gates: [undefined] };
 
 test('a job claimed on classic uses the settings, whatever the overlay says', TIMEOUT, async () => {
-  const { w, ...launched } = await sevenSteps('step-model-classic', overlay(literals('own'), [REVIEW_LIMITED, RULED], EFFORTS), CAPS, true);
+  const { w, ...launched } = await sevenSteps('step-model-classic', overlay(literals('own'), [ALL_LIMITED, RULED], EFFORTS), CAPS, true);
   assert.equal((await jobOf(w)).engine, 'classic');
   assert.deepEqual(launched, FROM_SETTINGS);
   assert.deepEqual(await caps(w), { turns: [40, 40, 40], reviews: [30, 30, 30, 30] });
@@ -458,6 +475,8 @@ test('a job claimed on classic uses the settings, whatever the overlay says', TI
   assert.deepEqual(await launchModel(ports(w), await jobOf(w), 'simplify'), { model: 'set-review', literal: false, maxTurns: 30 });
   assert.equal(Object.hasOwn((await snapshotOf(w)).payload, 'resolved_limits'), false);
   assert.deepEqual(await nextReviewLimits(w), FACTORY_REVIEW_LIMITS);
+  // A setting of 0 minutes gives the turn no watch; without any setting the defaults.
+  assert.deepEqual([await nextWork(w), await nextWork(w, { toolStallMin: 0 }), await nextWork(w, {})], [FACTORY_WORK, [{ maxLines: 30, maxFiles: 2 }], workOf(30, 2, 10)]);
   // Its snapshot holds the section, and nothing goes by it.
   assert.deepEqual([(await snapshotOf(w)).payload.workflow.reviews?.gate_level, await nextRules(w)], ['full', FACTORY_RULES]);
 });
@@ -525,8 +544,8 @@ test('without an overlay the settings the environment sets win over the template
 });
 
 // The settings and the overlay's limits changed after a claim.
-const LATER = { SF_MAX_TURNS: '50', SF_TURN_LIMIT_CONTINUES: '3', SF_REVIEW_MAX_TURNS: '35', SF_MAX_ITERATIONS: '6', SF_GATE_MAX_ROUNDS: '9', SF_GATE_MAX_TOKENS: '7000000' };
-const LATER_OVERLAY = 'limits: {implementer_max_turns: 11, stalled_gate_rounds: 3}';
+const LATER = { SF_MAX_TURNS: '50', SF_TURN_LIMIT_CONTINUES: '3', SF_REVIEW_MAX_TURNS: '35', SF_MAX_ITERATIONS: '6', SF_GATE_MAX_ROUNDS: '9', SF_GATE_MAX_TOKENS: '7000000', SF_QUICK_FIX_MAX_LINES: '45', SF_TOOL_STALL_MIN: '20' };
+const LATER_OVERLAY = 'limits: {implementer_max_turns: 11, stalled_gate_rounds: 3, quick_fix_max_files: 3}';
 
 // The limits each round's capture of an iteration records, oldest first.
 async function capturedLimits(w: World, iteration: number): Promise<unknown[]> {
@@ -539,7 +558,7 @@ async function capturedLimits(w: World, iteration: number): Promise<unknown[]> {
 }
 
 test('the overlay\'s limits frozen at the claim reach Implement, the resumed Fix, the MR text, the three review sessions and the review rounds, in a new runner with other settings and another overlay too', TIMEOUT, async () => {
-  const w = await world('step-limits-frozen', limited(REVIEW_LIMITED), { env: CAPS });
+  const w = await world('step-limits-frozen', limited(ALL_LIMITED), { env: CAPS });
   await script(w.env, [turn('world'), turn('reader'), MR_TURN]);
   await reviewScript(w.env, [{ ...FIX, startFile: 'review.started', waitFile: 'review.go' }, FIX, CLEAN, SIMPLE, LAST]);
   const served = await serve(w.env);
@@ -559,6 +578,7 @@ test('the overlay\'s limits frozen at the claim reach Implement, the resumed Fix
     assert.deepEqual(await caps(w), { turns: [9, 9, 9], reviews: [7, 7, 7, 7] });
     assert.deepEqual([await capturedLimits(w, 1), await capturedLimits(w, 2)], [[[4, 2, 8_000_000]], [[4, 2, 8_000_000]]]);
     assert.deepEqual(await nextReviewLimits(w), reviewLimitsOf(true, 4, 2, 8_000_000, 100));
+    assert.deepEqual(await nextWork(w), workOf(60, 4, 25));
     assert.equal((await jobOf(w)).workflow_superseded, undefined);
   });
 });
@@ -576,12 +596,15 @@ test('Restart freezes the overlay\'s and the settings\' turn limits of its own t
   await saveOverlay(w.env, limited(LATER_OVERLAY));
   await serving(w.env, async () => {
     assert.deepEqual(await nextLimits(w), [9, true, 1, 7]);
+    // Nothing set the three at the first claim: it froze the factory's own.
+    assert.deepEqual(await nextWork(w), workOf(30, 2, 10));
     await cli(w, 'restart', 'app', T);
     await started(w, 'again');
     const { resolved_limits: resolved, workflow } = (await snapshotOf(w)).payload;
     assert.deepEqual([resolved, workflow.limits.implementer_max_turns, workflow.limits.implementer_turn_limit_continues, workflow.limits.review_max_turns], [LIMIT_NAMES, 11, 3, 35]);
     assert.deepEqual(await nextLimits(w), [11, true, 3, 35]);
     assert.deepEqual(await nextReviewLimits(w), reviewLimitsOf(true, 6, 3, 7_000_000, 2000));
+    assert.deepEqual(await nextWork(w), workOf(45, 3, 20));
     await release(w, 'again');
     await until('the restarted job\'s turn', async () => (await turnCaps(w)).length === 2);
     assert.deepEqual(await turnCaps(w), [9, 11]);
@@ -610,8 +633,8 @@ test('a progressing chain runs with the frozen cap and allowance to its stop, wh
   });
 });
 
-test('a frozen 0 stops the job at the first turn limit, whatever the factory allows', TIMEOUT, async () => {
-  const w = await world('step-limits-zero', limited('limits: {implementer_turn_limit_continues: 0}'), { env: CAPS });
+test('a frozen 0 stops the job at the first turn limit, whatever the factory allows, and frozen 0 minutes give its turns no watch', TIMEOUT, async () => {
+  const w = await world('step-limits-zero', limited('limits: {implementer_turn_limit_continues: 0, tool_stall_minutes: 0}'), { env: CAPS });
   await script(w.env, [progress('a'), {}]);
   await serving(w.env, async (served) => {
     await start(served);
@@ -619,10 +642,11 @@ test('a frozen 0 stops the job at the first turn limit, whatever the factory all
     assert.deepEqual(stopped.error, { code: 'max_turns', message: "The Implementer used all 40 steps of this turn; it may need a smaller task or a higher implementer_max_turns in the workspace's workflow file." });
   });
   assert.deepEqual([(await fakeLog(w.env)).length, await continuations(w)], [1, []]);
+  assert.deepEqual(await nextWork(w), [{ maxLines: 30, maxFiles: 2 }]);
 });
 
-test('a snapshot without resolved_limits leaves the launches and the reviews the settings, whatever numbers its workflow holds, and stays as it is; one that names some fields, the turn limits alone too, freezes those alone', TIMEOUT, async () => {
-  const w = await world('step-limits-legacy', limited(REVIEW_LIMITED), { env: { ...CAPS, SF_MAX_ITERATIONS: '6' } });
+test('a snapshot without resolved_limits leaves the launches and the reviews the settings, whatever numbers its workflow holds, and stays as it is; one that names some fields, the turn limits alone or the first six too, freezes those alone', TIMEOUT, async () => {
+  const w = await world('step-limits-legacy', limited(ALL_LIMITED), { env: { ...CAPS, SF_MAX_ITERATIONS: '6' } });
   await script(w.env, [held('world'), MR_TURN]);
   await reviewScript(w.env, [CLEAN, LAST]);
   const file = join(w.jobs.dir('app', T), SNAPSHOT_FILE);
@@ -639,10 +663,17 @@ test('a snapshot without resolved_limits leaves the launches and the reviews the
     const one = await copied(w, 'step-limits-one');
     await refreeze(one, (_workflow, payload) => void (payload.resolved_limits = ['stalled_gate_rounds']));
     assert.deepEqual(await nextReviewLimits(one), { ...FACTORY_REVIEW_LIMITS, stalled_gate_rounds: { value: 2, frozen: true } });
+    // As a claim froze it before the quick fix's size and the hung command's minutes joined the list.
+    const six = await copied(w, 'step-limits-six');
+    await refreeze(six, (_workflow, payload) => void (payload.resolved_limits = LIMIT_NAMES.slice(0, 6)));
+    assert.deepEqual([await nextLimits(six), await nextReviewLimits(six), await nextWork(six)], [[9, true, 1, 7], reviewLimitsOf(true, 4, 2, 8_000_000, 100), FACTORY_WORK]);
+    await refreeze(six, (_workflow, payload) => void (payload.resolved_limits = ['quick_fix_max_files']));
+    assert.deepEqual(await nextWork(six), workOf(50, 4, 15));
+    assert.deepEqual(await nextWork(w), workOf(60, 4, 25));
     await refreeze(w, (_workflow, payload) => void delete payload.resolved_limits);
     const legacy = await readFile(file);
     assert.deepEqual([(await snapshotOf(w)).payload.workflow.limits.implementer_max_turns, await nextLimits(w)], [9, FACTORY_LIMITS]);
-    assert.deepEqual(await nextReviewLimits(w), FACTORY_REVIEW_LIMITS);
+    assert.deepEqual([await nextReviewLimits(w), await nextWork(w)], [FACTORY_REVIEW_LIMITS, FACTORY_WORK]);
     await release(w, 'world');
     await waitFor(served, T, 'ready_for_human_review', 1);
     assert.deepEqual(await readFile(file), legacy);
@@ -653,8 +684,8 @@ test('a snapshot without resolved_limits leaves the launches and the reviews the
   assert.deepEqual(await caps(w), { turns: [9, 40], reviews: [30, 30] });
 });
 
-test('a snapshot the run\'s checkpoint is not bound to gives no launch its model or limits and no review its limits, though it verifies on its own and the original is back for the checkpoint\'s own read; nor does an unreadable one', TIMEOUT, async (t) => {
-  const w = await world('step-limits-swapped', overlay(literals('own'), [REVIEW_LIMITED]), { env: CAPS });
+test('a snapshot the run\'s checkpoint is not bound to gives no launch its model or limits, no review its limits and no quick fix its size, though it verifies on its own and the original is back for the checkpoint\'s own read; nor does an unreadable one', TIMEOUT, async (t) => {
+  const w = await world('step-limits-swapped', overlay(literals('own'), [ALL_LIMITED]), { env: CAPS });
   await script(w.env, [turn('world')]);
   await reviewScript(w.env, [FAILED]);
   await serving(w.env, async (served) => {
@@ -681,7 +712,7 @@ test('a snapshot the run\'s checkpoint is not bound to gives no launch its model
     }
   };
   const job = await jobOf(w);
-  assert.deepEqual(await swapped(() => turnModel(ports(w), job)), { model: 'set-implementer', literal: false, maxTurns: 40, frozenCap: false, turnLimitContinues: 2 });
+  assert.deepEqual(await swapped(() => turnModel(ports(w), job)), { model: 'set-implementer', literal: false, maxTurns: 40, frozenCap: false, turnLimitContinues: 2, toolStall: watch(10) });
   assert.deepEqual(await swapped(() => launchModel(ports(w), job, 'claude_review')), { model: 'set-review', literal: false, maxTurns: 30 });
   assert.deepEqual(logged.mock.calls.map(({ arguments: [text, error] }) => [/the workflow run cannot be read/.test(String(text)), (error as { code?: string }).code]), Array(2).fill([true, 'checkpoint_mismatch']));
   logged.mock.resetCalls();
@@ -690,13 +721,21 @@ test('a snapshot the run\'s checkpoint is not bound to gives no launch its model
   assert.deepEqual(await swapped(() => reviewLimits(ports(w), job)), FACTORY_REVIEW_LIMITS);
   assert.deepEqual(lines(), [[UNREAD, 'checkpoint_mismatch']]);
   logged.mock.resetCalls();
+  // The size of a quick fix from one read of the run, its line in the log its own.
+  const UNREAD_SIZE = `app/${T}: the workflow run cannot be read, so the quick fix's limits are the factory's settings:`;
+  assert.deepEqual(await swapped(() => quickFixLimits(ports(w), job)), { maxLines: 30, maxFiles: 2 });
+  assert.deepEqual(lines(), [[UNREAD_SIZE, 'checkpoint_mismatch']]);
+  logged.mock.resetCalls();
   const whole = await readFile(file);
   await writeFile(file, whole.subarray(0, whole.length / 2));
   assert.deepEqual(await reviewLimits(ports(w), job), FACTORY_REVIEW_LIMITS);
   assert.deepEqual(lines(), [[UNREAD, 'snapshot_malformed']]);
+  logged.mock.resetCalls();
+  assert.deepEqual(await nextWork(w), FACTORY_WORK);
+  assert.deepEqual(lines().slice(1), [[UNREAD_SIZE, 'snapshot_malformed']]);
   await writeFile(file, whole);
   logged.mock.restore();
-  assert.deepEqual([await nextLimits(w), await nextReviewLimits(w)], [[9, true, 1, 7], reviewLimitsOf(true, 4, 2, 8_000_000, 100)]);
+  assert.deepEqual([await nextLimits(w), await nextReviewLimits(w), await nextWork(w)], [[9, true, 1, 7], reviewLimitsOf(true, 4, 2, 8_000_000, 100), workOf(60, 4, 25)]);
 });
 
 test('Start refuses an overlay with empty limits in the loader\'s words for a missing budget switch', TIMEOUT, async () => {

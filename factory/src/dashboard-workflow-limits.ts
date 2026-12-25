@@ -22,6 +22,9 @@ export type WorkflowViewLimits = {
   implementer_turn_limit_continues: number | null;
   review_max_turns: number | null;
   gate_token_budget: Budget | null;
+  quick_fix_max_lines: number | null;
+  quick_fix_max_files: number | null;
+  tool_stall_minutes: number | null;
   // The effective number, the default where no file names one (technicalRetries).
   technical_failure_retries: number;
 };
@@ -39,6 +42,7 @@ export function limitsOf(value: Limits): WorkflowViewLimits {
     implementer_max_turns: value.implementer_max_turns ?? null, implementer_turn_limit_continues: value.implementer_turn_limit_continues ?? null,
     review_max_turns: value.review_max_turns ?? null,
     gate_token_budget: value.gate_token_budget === undefined ? null : { tokens_per_block: value.gate_token_budget.tokens_per_block, changed_lines_per_block: value.gate_token_budget.changed_lines_per_block },
+    quick_fix_max_lines: value.quick_fix_max_lines ?? null, quick_fix_max_files: value.quick_fix_max_files ?? null, tool_stall_minutes: value.tool_stall_minutes ?? null,
     technical_failure_retries: technicalRetries(value),
   };
 }

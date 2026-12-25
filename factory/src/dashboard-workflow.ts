@@ -36,7 +36,7 @@ import { configDir, loadRegistry, WORKSPACE_NAME_PATTERN, type WorkspaceEntry } 
 import { type Layer, type LoadedWorkflow, loadWorkflow, WorkflowError } from './workflow.js';
 import { isBackward, isCommandTransition, type Path, place, takesSkills } from './workflow-graph.js';
 import {
-  APPROVAL_STAGE, type Cap, type CapSetting, type FLOORS, isGroup, type Node, PATCH_FIELDS, PLAN_REVISION_STAGE, PLANNER_SESSION_STAGE, type Predicate, REQUEST_STAGE, type Status, type Step, TASK_CHECK_STAGE,
+  APPROVAL_STAGE, type Cap, type CapSetting, factoryLimit, type FLOORS, isGroup, type Node, PATCH_FIELDS, PLAN_REVISION_STAGE, PLANNER_SESSION_STAGE, type Predicate, REQUEST_STAGE, type Status, type Step, TASK_CHECK_STAGE,
   type Template,
 } from './workflow-schema.js';
 import { skillMembers } from './skills.js';
@@ -232,11 +232,13 @@ export type WorkflowCheckSettings = {
   rulesMaxBytes: { value: number; set: boolean };
 };
 
-// The parts of sf serve's Config the projection reads: the settings' values and their sources.
+// The parts of sf serve's Config the projection reads: the settings' values and their sources (the
+// quick fix's sizes and the minutes of a hung command by factoryLimit, each its default when absent).
 export type WorkflowViewConfig = Pick<Config,
   | 'model' | 'maxTurns' | 'turnLimitContinues' | 'fixSession' | 'maxIterations' | 'reviewModel' | 'reviewEffort' | 'reviewMaxTurns' | 'codexModel' | 'codexEffort'
   | 'gateTimeoutMs' | 'gateMaxTokens' | 'gateMaxRounds' | 'testTimeoutMs' | 'testLane' | 'e2eTimeoutMs' | 'handoff' | 'taskCheckAuto' | 'taskCheckMaxTurns'
-  | 'taskCheckCodex' | 'rulesMaxBytes' | 'maxJobs' | 'queueMaxLoad' | 'queueMinMemoryGb' | 'queueMinDiskGb' | 'sources'> & Partial<Pick<Config, 'stateDir' | 'simplify'>>;
+  | 'taskCheckCodex' | 'rulesMaxBytes' | 'maxJobs' | 'queueMaxLoad' | 'queueMinMemoryGb' | 'queueMinDiskGb' | 'toolStallMin' | 'sources'>
+  & Partial<Pick<Config, 'stateDir' | 'simplify' | 'quickFixMaxLines' | 'quickFixMaxFiles'>>;
 
 // The plan check's inherited settings of sf serve's Config, with Config.sources telling a value the
 // environment sets from a default one (without sources, each counts as a default).
@@ -519,6 +521,9 @@ const CONFIG_VALUES: Readonly<Record<SourcedSetting, ((config: WorkflowViewConfi
   SF_QUEUE_MIN_DISK_GB: (config) => config.queueMinDiskGb ?? DEFAULT_QUEUE_MIN_DISK_GB,
   SF_DASHBOARD_CHROME: PRESENCE,
   SF_SIMPLIFY: (config) => (config.simplify === true ? 'on' : 'off'),
+  SF_QUICK_FIX_MAX_LINES: (config) => factoryLimit('quick_fix_max_lines', config),
+  SF_QUICK_FIX_MAX_FILES: (config) => factoryLimit('quick_fix_max_files', config),
+  SF_TOOL_STALL_MIN: (config) => factoryLimit('tool_stall_minutes', config),
 };
 
 // A registry-backed setting, by its key in the workspace's entry: the entry's value (workspaces.json)

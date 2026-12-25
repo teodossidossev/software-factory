@@ -1515,6 +1515,10 @@ Version 32: that section may hold `gate_level`, `gate_full_paths` and `sensitive
 factory's check refuses such a snapshot. Its migration from 31 changes nothing, since a job whose
 section states none of them goes on with the settings.
 
+Version 33: a job's `workflow.snapshot.json` may name `quick_fix_max_lines`, `quick_fix_max_files`
+and `tool_stall_minutes` in `resolved_limits`; an older factory's check refuses such a snapshot. Its
+migration from 32 changes nothing, since a job without them goes on with the settings.
+
 A new file or event that no older factory reads, and that changes the meaning of nothing it does
 read, is not a change of the format. So SF-128 kept `STATE_VERSION` at 1: its `tests-<N>.json`
 records are read only by the factory that writes them, `job.json` gained no field (the Tests Fix
@@ -3055,8 +3059,9 @@ ended. A restart of `sf serve` therefore leaves a working job working.
     a small one's round is planned without a reviewer and passes at its gate. The change is
     `git diff --numstat --no-renames` from the baseline to the new iteration's `commit_tree`. It is
     quick with at most `SF_QUICK_FIX_MAX_LINES` added plus deleted lines (default 30) and at most
-    `SF_QUICK_FIX_MAX_FILES` files (default 2), and none of: a binary or submodule entry; a path
-    the gate level's path rules name (`pathRiskReasons`: sensitive, `may_touch`, security words, the
+    `SF_QUICK_FIX_MAX_FILES` files (default 2), the numbers frozen in the job's workflow
+    (`quick_fix_max_lines`, `quick_fix_max_files`) before those settings, and none of: a binary or
+    submodule entry; a path the gate level's path rules name (`pathRiskReasons`: sensitive, `may_touch`, security words, the
     job's full paths, agents' files; the full and the sensitive paths of the job's frozen workflow,
     else of `SF_GATE_FULL_PATHS` and `SF_SENSITIVE_PATHS`), applied to the change's paths only; a path the new
     iteration marks outside the Task's scope; a change, a Task file or a frozen workflow that cannot
@@ -3270,7 +3275,8 @@ sub-agents alike: a call is open from the assistant message holding its `tool_us
 message holds its `tool_result`, timed by the runner's clock; a heartbeat is not activity, and other
 tools are not watched (an `Agent` call may think long with no process). While a call is open the
 session checks once a minute (`STALL_CHECK_MS`). The oldest open call is stalled when it is open
-longer than `SF_TOOL_STALL_MIN` (default 10 minutes; `0` turns the watch off) and the check finds
+longer than the `tool_stall_minutes` frozen in the job's workflow, else than
+`SF_TOOL_STALL_MIN` (default 10 minutes; `0` turns the watch off), and the check finds
 no command process alive, or when it is open longer than 65 minutes (`STALL_HARD_MS`,
 5 minutes past the Bash tool's 60-minute cap) whatever runs; a call whose command still runs (a
 40-minute e2e run) is left alone. The probe reads `/proc` from the pid of the turn's `bwrap`

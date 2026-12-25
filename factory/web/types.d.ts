@@ -1640,6 +1640,9 @@ interface WorkflowViewLimits {
   implementer_turn_limit_continues: number | null;
   review_max_turns: number | null;
   gate_token_budget: { tokens_per_block: number; changed_lines_per_block: number } | null;
+  quick_fix_max_lines: number | null;
+  quick_fix_max_files: number | null;
+  tool_stall_minutes: number | null;
   technical_failure_retries: number;
 }
 
@@ -1732,7 +1735,8 @@ interface WorkflowViewPlanning {
 // flow in depth-first child order, the flow's own group first; planning: null without one;
 // settings: the settings referenced, with their values and sources; job_limits: the limits the
 // workspace's next job gets on each engine, with where each comes from as a WorkflowViewPolicyValue
-// says it and its setting's name, absent from an older server; overlay and shared: whether the
+// says it and its setting's name, absent from an older server, or there without the limits it does not
+// know; overlay and shared: whether the
 // workspace's own file and the shared settings file take part; choices: each value the form can set,
 // by its place in the workspace's file: a model or an effort with the agent that takes it, any other
 // with its allowed values in the order of the buttons, each with whether that file states it (a null
@@ -1747,7 +1751,8 @@ type WorkflowViewSelection =
     planning: WorkflowViewPlanning | null;
     nodes: WorkflowViewNode[]; transitions: WorkflowViewTransition[]; limits: WorkflowViewLimits;
     job_limits?: Record<'classic' | 'workflow', Record<
-      'stalled_review_rounds' | 'stalled_gate_rounds' | 'implementer_max_turns' | 'implementer_turn_limit_continues' | 'review_max_turns' | 'gate_token_budget',
+      | 'stalled_review_rounds' | 'stalled_gate_rounds' | 'implementer_max_turns' | 'implementer_turn_limit_continues' | 'review_max_turns' | 'gate_token_budget'
+      | 'quick_fix_max_lines' | 'quick_fix_max_files' | 'tool_stall_minutes',
       { value: number | { tokens_per_block: number; changed_lines_per_block: number }; from: 'overlay' | 'shared' | 'setting' | 'default'; setting: string }
     >>;
     settings: WorkflowViewSetting[];

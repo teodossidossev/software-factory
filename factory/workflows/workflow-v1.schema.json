@@ -410,6 +410,21 @@
               ],
               "additionalProperties": false
             },
+            "quick_fix_max_lines": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100000
+            },
+            "quick_fix_max_files": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100000
+            },
+            "tool_stall_minutes": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 60
+            },
             "technical_failure_retries": {
               "type": "integer",
               "minimum": 0,
@@ -1719,6 +1734,21 @@
                 "changed_lines_per_block"
               ],
               "additionalProperties": false
+            },
+            "quick_fix_max_lines": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100000
+            },
+            "quick_fix_max_files": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100000
+            },
+            "tool_stall_minutes": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 60
             },
             "technical_failure_retries": {
               "type": "integer",

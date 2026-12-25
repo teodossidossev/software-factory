@@ -372,7 +372,8 @@ planner's skills in a planning copy at its next `sf planner setup`), the steps a
 next job started on the workflow engine. A running job keeps the ones it started with. The Workflow
 page names the file each value comes from. A mistake in the shared file stops
 every workspace that uses it. The page checks each of them before it saves. After a change by hand,
-check them with `sf workflow validate <workspace>`.
+check them with `sf workflow validate <workspace>`. It checks the file as the start of a job does, with
+the workspace's engine and the settings of your environment file.
 
 ### Skills for the plan check, the revision and the planner
 
@@ -461,6 +462,7 @@ comes in addition to the reviews and replaces none of them. If it fails, the job
 
 Not possible yet: a step at another place or a second one (name both skills in one step instead), a step
 that changes the code, Codex as the reader, and a step that asks you what to do with its comments.
+A file that asks for one is refused when it is checked, and the message says what to write instead.
 
 ## 4. Writing the Task file by hand
 

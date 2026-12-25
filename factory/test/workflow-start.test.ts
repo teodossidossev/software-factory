@@ -212,6 +212,30 @@ test('an invalid Task or overlay refuses manual and queued Starts with invalid_c
   }
 });
 
+test('a workflow file whose steps stand where no job can go on: on the workflow engine a manual and a queued Start are refused with invalid_content and the sentence, and nothing is created; on the classic engine the same file starts a job', TIMEOUT, async () => {
+  const w = await world('wf-order');
+  try {
+    await putTask(w, 'W-5');
+    await mkdir(join(w.env.config, 'workflows'));
+    await writeFile(join(w.env.config, 'workflows', 'app.yaml'), 'schema_version: 1\nextends: classic\ninsert_after:\n  - after: clean\n    step:\n      id: proofread\n      executor: claude\n      action: claude_review\n');
+    await workflowWorkspace(w);
+    for (const queued of [false, true]) {
+      await assert.rejects(w.execution.start('app', 'W-5', { queued }), {
+        code: 'invalid_content',
+        message: 'workflows/app.yaml:8:7: insert_after.0.step.action: No job can run the step proofread here: to have the finished change read once more, name the skill at steps.last_review.skills.',
+      });
+      assert.equal(await exists(w.jobs.dir('app', 'W-5')), false);
+      await nothingOf(w, 'W-5');
+    }
+    await workflowWorkspace(w, 'classic');
+    await w.execution.start('app', 'W-5');
+    assert.equal((await w.jobs.read('app', 'W-5'))?.ticket, 'W-5');
+    assert.ok(stepIds((await readSnapshot(w, 'W-5')).payload.workflow.flow).includes('proofread'));
+  } finally {
+    await shutdown(w);
+  }
+});
+
 test('a snapshot that cannot be published fails the Start with start_failed before launch; once the blocker is gone a retry replaces what a failed claim left', TIMEOUT, async () => {
   const w = await world('wf-blocked');
   try {

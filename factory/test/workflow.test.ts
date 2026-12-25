@@ -48,6 +48,8 @@ import { DEFAULT_ROLES } from '../src/skill-roles.js';
 import { jobSkills, stepLists, turnSkills } from '../src/skills.js';
 import { call, newEnv, newRepo, putTask, reviewScript, script, serve, stop, waitFor } from './support/harness.js';
 
+// The quality floor's refusal of a file that takes the workspace's check out of the way.
+const NO_CHECK = 'Every route to a delivery step must run the workspace\'s check, and one does not: the step tests must run test_command of workspaces.json, not a command of a workflow file, and no condition may skip it.';
 // The loader's message for a model ID of another form.
 const MODEL_FORM = String.raw`Must match ^[A-Za-z0-9][A-Za-z0-9._:/-]*(?:\[[A-Za-z0-9._-]+\])?$.`;
 
@@ -815,9 +817,8 @@ async function registered(text?: string, registry = '{"workspaces":{"demo":{"rea
   return root;
 }
 
-test('sf workflow validate: the effective workflow as YAML, exit 0, before the environment file is read', async () => {
+test('sf workflow validate: the effective workflow as YAML, exit 0', async () => {
   const config = await registered('schema_version: 1\nextends: classic\nsteps:\n  implement: {model: opus}\n  last_review: {timeout_ms: null}\n');
-  await writeFile(join(config, 'auth.env'), 'not a KEY=VALUE line\n');
   const result = sf(['workflow', 'validate', 'demo'], config);
   assert.equal(result.stderr, '');
   assert.equal(result.status, 0);
@@ -829,6 +830,101 @@ test('sf workflow validate: the effective workflow as YAML, exit 0, before the e
   const classic = sf(['workflow', 'validate', 'demo'], await registered());
   assert.equal(classic.status, 0);
   assert.equal(classic.stdout, workflowYaml((await loadWorkflow('demo', await settings())).workflow));
+});
+
+// ---------- sf workflow validate checks what a start checks ----------
+
+// A settings folder whose workspace demo has a check command, with a state folder of its own where demo
+// is on the given engine, and the environment file; sf workflow validate there, with both reviewers on
+// unless extra or the environment file says otherwise. more: other settings files, by name.
+async function validated(own: string | undefined, { engine = 'workflow', env, extra = REVIEWERS, more = {}, entry = {} }: { engine?: 'workflow' | 'classic'; env?: string; extra?: Record<string, string>; more?: Record<string, string>; entry?: Record<string, unknown> } = {}): Promise<{ status: number | null; stdout: string; stderr: string; config: string }> {
+  const config = await registered(own, JSON.stringify({ workspaces: { demo: { read_checkout: '/nonexistent', test_command: 'npm test', ...entry } } }));
+  for (const [name, text] of Object.entries(more)) {
+    await mkdir(join(config, name, '..'), { recursive: true });
+    await writeFile(join(config, name), text);
+  }
+  if (env !== undefined) {
+    await writeFile(join(config, 'auth.env'), env);
+  }
+  const state = join(config, 'state');
+  if (engine === 'workflow') {
+    await mkdir(join(state, 'workspace-engines'), { recursive: true, mode: 0o700 });
+    const history = [{ mode: 'workflow', revision: 1, at: '2026-12-14T10:00:00.000Z', actor: 'user', via: 'cli', canaries: ['C-1@2026-12-12T10:00:00.000Z', 'C-2@2026-12-12T10:00:00.000Z'] }];
+    await writeFile(join(state, 'workspace-engines', 'demo.json'), JSON.stringify({ schema_version: 1, workspace: 'demo', mode: 'workflow', revision: 1, history }), { mode: 0o600 });
+  }
+  return { ...sf(['workflow', 'validate', 'demo'], config, { SF_STATE_DIR: state, ...extra }), config };
+}
+const REVIEWERS = { SF_REVIEW: 'on', SF_CLAUDE_REVIEW: 'always', SF_GATE: 'codex', SF_CODEX: process.execPath };
+// Exit 1 with these lines on stderr alone.
+const refusedWith = ({ status, stdout, stderr }: { status: number | null; stdout: string; stderr: string }, ...lines: string[]): void => assert.deepEqual([status, stdout, stderr], [1, '', lines.map((line) => `${line}\n`).join('')]);
+
+const READING = 'schema_version: 1\nextends: classic\ninsert_after:\n  - after: clean\n    step:\n      id: proofread\n      executor: claude\n      action: claude_review\n';
+const NO_READING = 'insert_after.0.step.action: No job can run the step proofread here: to have the finished change read once more, name the skill at steps.last_review.skills.';
+const BOTH_REVIEWS_OFF = 'schema_version: 1\nextends: classic\nsteps:\n  claude_review: {enabled: false}\n  codex_gate: {enabled: false}\n';
+
+test('sf workflow validate on the workflow engine refuses an order that no job can go through, in the workspace\'s file and in the shared one, at its line and column; on the classic engine the added step passes; a file that passes prints the merged workflow', async () => {
+  refusedWith(await validated(READING), `workflows/demo.yaml:8:7: ${NO_READING}`);
+  refusedWith(await validated(undefined, { more: { 'workflows/_shared.yaml': READING } }), `workflows/_shared.yaml:8:7: ${NO_READING}`);
+  const classic = await validated(READING, { engine: 'classic' });
+  assert.deepEqual([classic.status, classic.stderr, classic.stdout], [0, '', workflowYaml((await loadWorkflow('demo', classic.config)).workflow)]);
+  // As merged and not as settled: a gate that a setting turns off, and the e2e steps of a workspace without the command, stay.
+  const passed = await validated('schema_version: 1\nextends: classic\nsteps:\n  implement: {effort: low}\n', { extra: { ...REVIEWERS, SF_GATE: 'off' } });
+  assert.deepEqual([passed.status, passed.stderr, passed.stdout], [0, '', workflowYaml((await loadWorkflow('demo', passed.config)).workflow)]);
+  assert.ok(passed.stdout.includes('id: e2e\n') && !passed.stdout.includes('enabled: true'));
+});
+
+test('sf workflow validate refuses what the quality floor and the reviewers\' check of a start refuse: both reviews off, and a command of the file\'s own in the place of the workspace\'s check, by the workspace\'s commands and its last review', async () => {
+  const noReview = 'workflows/demo.yaml: steps.claude_review.enabled: No review is left: the Claude review is off here, and the Codex gate is off too (workflows/demo.yaml: steps.codex_gate.enabled). The last review does not replace them.';
+  refusedWith(await validated(BOTH_REVIEWS_OFF), noReview);
+  const ownCheck = 'schema_version: 1\nextends: classic\nbindings:\n  commands:\n    own: {shell: make check}\nsteps:\n  tests: {command: own}\n';
+  refusedWith(await validated(ownCheck), `workflows/demo.yaml: (root): ${NO_CHECK}`);
+  refusedWith(await validated(ownCheck, { engine: 'classic' }), `workflows/demo.yaml: (root): ${NO_CHECK}`);
+  // The entry decides: its e2e command, and on the classic engine its last review in the place of both reviews.
+  const skipped = 'schema_version: 1\nextends: classic\nsteps:\n  e2e: {when: {fact: fix_due, equals: true}}\n';
+  assert.equal((await validated(skipped)).status, 0);
+  assert.match((await validated(skipped, { entry: { e2e_command: 'npm run e2e' } })).stderr, /^workflows\/demo\.yaml: \(root\): Every route to a delivery step must run the workspace's end-to-end check, and one does not: the step e2e must run e2e_command of workspaces\.json, /);
+  refusedWith(await validated(BOTH_REVIEWS_OFF, { engine: 'classic' }), 'workflows/demo.yaml: (root): Every route to a delivery step must run a review; one does not.');
+  assert.equal((await validated(BOTH_REVIEWS_OFF, { engine: 'classic', entry: { last_review_skill: '/skills/last' } })).status, 0);
+});
+
+test('sf workflow validate on the workflow engine checks the script of each hook that a step names: a missing one and one that is not the script of its digest are refused in the words of a start; the classic engine reads none', async () => {
+  const script = '#!/bin/sh\nexit 0\n';
+  const hooked = `schema_version: 1\nextends: classic\nbindings:\n  hooks:\n    lint: {script: lint, sha256: ${createHash('sha256').update(script).digest('hex')}, timeout_ms: 5000}\nsteps:\n  implement:\n    hooks: {before: [lint]}\n`;
+  refusedWith(await validated(hooked), 'hooks/lint.sh: bindings.hooks.lint: The hook\'s script is missing.');
+  refusedWith(await validated(hooked, { more: { 'hooks/lint.sh': `${script}# changed\n` } }), 'hooks/lint.sh: bindings.hooks.lint: The hook\'s script is not the registered one: its SHA-256 differs.');
+  const kept = await validated(hooked, { more: { 'hooks/lint.sh': script } });
+  assert.deepEqual([kept.status, kept.stderr], [0, '']);
+  assert.equal((await validated(hooked, { engine: 'classic' })).status, 0);
+});
+
+test('sf workflow validate reads the environment file first: its SF_REVIEW and its state folder decide; a broken file ends the command without its line, also before a name that cannot be a workspace\'s, and a wrong command line does not read it; a refused setting and a refused engine settings file end it with their message', async () => {
+  // With SF_REVIEW=off there, a claim takes a file that leaves the last review alone; without it, it does not.
+  const { SF_REVIEW: _, ...unsaid } = REVIEWERS;
+  const entry = { last_review_skill: '/skills/last' };
+  assert.equal((await validated(BOTH_REVIEWS_OFF, { extra: unsaid, entry })).status, 1);
+  const off = await validated(BOTH_REVIEWS_OFF, { env: 'SF_REVIEW=off\n', extra: unsaid, entry });
+  assert.deepEqual([off.status, off.stderr], [0, '']);
+  // A wrong order is refused all the same.
+  refusedWith(await validated(READING, { env: 'SF_REVIEW=off\n', extra: unsaid }), `workflows/demo.yaml:8:7: ${NO_READING}`);
+  // The state folder named there holds the workspace's engine.
+  const elsewhere = await validated(READING, { engine: 'classic' });
+  const state = join((await validated(undefined)).config, 'state');
+  await writeFile(join(elsewhere.config, 'auth.env'), `SF_STATE_DIR=${state}\n`);
+  const moved = spawnSync(process.execPath, [CLI, 'workflow', 'validate', 'demo'], { cwd: temp, env: { PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: elsewhere.config, SF_CONFIG_DIR: elsewhere.config, ...REVIEWERS }, encoding: 'utf8', timeout: 60_000 });
+  refusedWith(moved, `workflows/demo.yaml:8:7: ${NO_READING}`);
+
+  const broken = await validated(undefined, { env: 'not a SENTINEL line\n' });
+  refusedWith(broken, 'sf: Not a KEY=VALUE line: line 1.');
+  refusedWith(sf(['workflow', 'validate', 'Bad_Name'], broken.config), 'sf: Not a KEY=VALUE line: line 1.');
+  for (const args of [['workflow', 'validate'], ['workflow', 'validate', 'demo', 'extra'], ['workflow', 'check', 'demo']]) {
+    const wrong = sf(args, broken.config);
+    assert.deepEqual([wrong.status, wrong.stdout, wrong.stderr.split('\n')[0]], [2, '', 'sf: workflow needs validate <workspace>.'], args.join(' '));
+  }
+  refusedWith(await validated(undefined, { extra: { ...REVIEWERS, SF_CLAUDE: 'claude' } }), 'sf: SF_CLAUDE must be an absolute path.');
+  const settled = await validated(undefined);
+  const engines = join(settled.config, 'state', 'workspace-engines', 'demo.json');
+  await writeFile(engines, '{"mode": "SENTINEL"');
+  refusedWith(sf(['workflow', 'validate', 'demo'], settled.config, { SF_STATE_DIR: join(settled.config, 'state'), ...REVIEWERS }), 'workspace-engines/demo.json is not JSON; fix or remove it (missing is classic).');
 });
 
 const PLANNING_STAGES = ['request', 'planner_session', 'grill', 'prototype', 'write_task', 'task_check', 'points', 'plan_revision', 'approval', 'queue'];
@@ -2083,7 +2179,7 @@ test('the floor: every route to a delivery step, through sequences, parallel joi
 test('the floor at either patch layer: removal, an unresolved guard, a jump over a replacement reviewer, a reviewer that does not fit; cited at the layer that breaks it', async () => {
   const overlay = (...lines: string[]): string => ['schema_version: 1', 'extends: classic', ...lines, ''].join('\n');
   const fails = async (options: Parameters<typeof prepare>[0]): Promise<string[]> => failure(async () => prepare(options));
-  const floorLine = (what: string): string => `Every route to a delivery step must run ${what}; one does not.`;
+  const floorLine = (what: string): string => (what === 'the tests' ? NO_CHECK : `Every route to a delivery step must run ${what}; one does not.`);
   assert.deepEqual(await fails({ overlay: overlay('bindings:', '  commands:', '    own: {shell: make check}', 'steps:', '  tests: {command: own}') }), [`workflows/demo.yaml: (root): ${floorLine('the tests')}`]);
   assert.deepEqual(await fails({ overlay: overlay('steps:', '  evidence: {action: clean}') }), [`workflows/demo.yaml: (root): ${floorLine('the evidence check')}`]);
   assert.deepEqual(await fails({ overlay: overlay('steps:', '  tests: {when: {fact: fix_due, equals: true}}') }), [`workflows/demo.yaml: (root): ${floorLine('the tests')}`]);
@@ -2163,7 +2259,7 @@ test('the snapshot\'s reviewers: flags frozen from SF_REVIEW, the gate, SF_CLAUD
   const broken = 'schema_version: 1\nextends: classic\nbindings:\n  commands:\n    own: {shell: make check}\nsteps:\n  tests: {command: own}\n';
   assert.deepEqual(await failure(async () => prepare({ config: configWith(false, GATE_OFF), overlay: broken })), [
     'classic.yaml: flow.children.8: Every route to a delivery step must run a review; one does not.',
-    'workflows/demo.yaml: (root): Every route to a delivery step must run the tests; one does not.',
+    `workflows/demo.yaml: (root): ${NO_CHECK}`,
   ]);
   // And it needs the review on to close it at every layer: an overlay that turns Claude off does
   // not, and is the layer cited.
@@ -2197,7 +2293,7 @@ test('the snapshot\'s payload: the classic excerpts, e2e and tests slots, comman
   assert.equal(stepOf(e2e.workflow, 'e2e').floor, 'e2e');
   // An e2e command present but its step skippable: the floor is broken.
   assert.deepEqual(await failure(async () => prepare({ workspace: { ...WORKSPACE, e2eCommand: 'npm run e2e' }, overlay: 'schema_version: 1\nextends: classic\nsteps:\n  e2e: {when: {fact: fix_due, equals: true}}\n' })), [
-    'workflows/demo.yaml: (root): Every route to a delivery step must run the e2e specs; one does not.',
+    'workflows/demo.yaml: (root): Every route to a delivery step must run the workspace\'s end-to-end check, and one does not: the step e2e must run e2e_command of workspaces.json, not a command of a workflow file, and no condition may skip it.',
   ]);
   // Without one, a reference to the pruned step is refused where it is made.
   const pointer = 'schema_version: 1\nextends: classic\ninsert_after:\n  - {after: clean, step: {id: after_e2e, executor: builtin, action: clean, when: {result: e2e, status: pass}}}\n';

@@ -1536,7 +1536,7 @@ test('dashboard (SF-404): the editor\'s Preview and Save: the guards of every ac
     const twoProblems = JSON.parse((await sent(validate, { content: `${STARTER}steps:\n  implement:\n    escalate: SENTINEL_VALUE\n    sentinel_key: 1\n` })).body);
     assert.deepEqual(twoProblems, { ok: true, result: { valid: false, diagnostic: { code: 'overlay_invalid', message: 'Expected boolean.', line: 5, column: 5 } } });
     const floor = JSON.parse((await sent(validate, { content: `${STARTER}bindings:\n  commands:\n    own: {shell: echo SENTINEL_SHELL}\nsteps:\n  tests: {command: own}\n` })).body);
-    assert.deepEqual(floor, { ok: true, result: { valid: false, diagnostic: { code: 'overlay_invalid', message: 'Every route to a delivery step must run the tests; one does not.' } } });
+    assert.deepEqual(floor, { ok: true, result: { valid: false, diagnostic: { code: 'overlay_invalid', message: 'Every route to a delivery step must run the workspace\'s check, and one does not: the step tests must run test_command of workspaces.json, not a command of a workflow file, and no condition may skip it.' } } });
     // With change: the changed text and its projection, nothing written; the check itself is Preview's.
     const commented = `${STARTER}steps:\n  fix:\n    effort: low # kept\n`;
     const changed = JSON.parse((await sent(validate, { content: commented, change: { at: 'steps.fix.effort', value: 'max' } })).body);

@@ -26,7 +26,9 @@
 //
 // For the workflow engine, with the review on, two merged workflows are refused before the floor
 // (checkReviewers): one that turns off the review the Task asks for by name, and one whose review round
-// has no reviewer, which a last review does not replace.
+// has no reviewer, which a last review does not replace. Then, whatever the review, a workflow whose steps
+// stand in an order that the engine does not go through (checkOrder, by src/workflow-order.ts), so that no
+// job stops there with its work done.
 //
 // The file: {"digest", "payload"} as UTF-8 JSON, two-space indents and one final LF. The payload's
 // keys are schema_version, template_id, workflow, required_check_ids, floor_gaps and
@@ -65,6 +67,7 @@ import { parseFrontMatter, TASK_DIR, type TaskReview } from './task-file.js';
 import { type TaskWorkflow, taskWorkflow } from './task-workflow.js';
 import { type BuiltWorkflow, type CapCheck, type CheckedLayer, type Diagnostic, type Layer, type LayerHook, type LoadedWorkflow, loadWorkflow, type SkillMembers, validateEffectiveWorkflow, WorkflowError } from './workflow.js';
 import { place } from './workflow-graph.js';
+import { orderProblems } from './workflow-order.js';
 import { type Floor, type FloorReport, validateQualityFloor } from './workflow-quality.js';
 import { declaredLimit, factoryLimit, type Group, isGroup, LIMIT_NAMES, type LimitConfig, type LimitName, type Limits, limitSetting, type LimitValue, type Step, type Template } from './workflow-schema.js';
 import { type SkillPins, skillPinsProblem, skillPinsSchema } from './workflow-skills.js';
@@ -146,7 +149,12 @@ const resolvedLimitsValid = (value: unknown, limits: Limits): value is LimitName
   && canonical(value) === canonical(LIMIT_NAMES.filter((name) => value.includes(name))) && (value as LimitName[]).every((name) => limits[name] !== undefined);
 
 const CLASSIC = 'classic';
-const FLOOR_TEXT: Record<Floor, string> = { tests: 'the tests', e2e: 'the e2e specs', review: 'a review', evidence: 'the evidence check' };
+// The refusal of a route that misses a category; the workspace's own commands with their setting and what to change.
+const commandMissed = (check: string, step: string, setting: CommandSetting): string => `Every route to a delivery step must run the workspace's ${check}, and one does not: the step ${step} must run ${setting} of workspaces.json, not a command of a workflow file, and no condition may skip it.`;
+const FLOOR_TEXT: Record<Floor, string> = {
+  tests: commandMissed('check', 'tests', 'test_command'), e2e: commandMissed('end-to-end check', 'e2e', 'e2e_command'),
+  review: 'Every route to a delivery step must run a review; one does not.', evidence: 'Every route to a delivery step must run the evidence check; one does not.',
+};
 
 const byCodeUnit = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
 const sha256 = (text: string): string => createHash('sha256').update(text, 'utf8').digest('hex');
@@ -475,8 +483,8 @@ function floorFacts(workflow: Template, { claude, codex }: Reviewers, config: Co
 }
 
 type Layers = (hook: LayerHook) => CheckedLayer[];
-// Each layer as settled, and its floor's report, in layer order.
-export type Settled = { layers: CheckedLayer[]; reports: FloorReport[] };
+// Each layer as settled, its floor's facts and its floor's report, in layer order.
+export type Settled = { layers: CheckedLayer[]; facts: ReadonlyMap<string, boolean>[]; reports: FloorReport[] };
 
 // Every layer settled under config: the classic reviewers' flags (written into a classic
 // workflow), the e2e steps pruned without an e2e command, each layer checked again and its floor
@@ -506,14 +514,25 @@ function settle(layers: Layers, workspace: Workspace, config: Config, review: Ta
       pruneE2e(workflow);
     }
   });
-  const reports = settledLayers.map(({ workflow, layer }) => validateQualityFloor(workflow, floorFacts(workflow, flags.get(layer)!, config, workspace), workspace.e2eCommand !== undefined));
+  const facts = settledLayers.map(({ workflow, layer }) => floorFacts(workflow, flags.get(layer)!, config, workspace));
+  const reports = settledLayers.map(({ workflow }, index) => validateQualityFloor(workflow, facts[index]!, workspace.e2eCommand !== undefined));
   for (const { workflow, layer } of onWorkflow && config.review ? settledLayers : []) {
     const codex = workflow.id === CLASSIC ? stepById(workflow, 'codex_gate') : undefined;
     if (codex !== undefined) {
       codex.enabled = !gateOff.get(layer)!;
     }
   }
-  return { layers: settledLayers, reports };
+  return { layers: settledLayers, facts, reports };
+}
+
+// The settled workflow's order (src/workflow-order.ts) refused for the workflow engine: the last layer's
+// problems, each cited where a file sets the value at fault.
+function checkOrder({ layers, facts }: Settled): void {
+  const last = layers.at(-1)!;
+  const problems = orderProblems(layers.map(({ workflow }) => workflow), facts.at(-1)!);
+  if (problems.length > 0) {
+    throw new WorkflowError(problems.map(({ path, message }) => last.cite(path, message)));
+  }
 }
 
 // The first layer at which the same inputs with the review on still miss a check (0 when the
@@ -573,8 +592,8 @@ export function taskLabel(content: string): string {
 // passes none), the installed skills' names (loadWorkflow's members: a claim's, the editor's), what
 // the Task asks, to take instead of its text's (a claim's, validateClaim), and whether it is checked for
 // the workflow engine (workflow: a claim's engine, the workspace's in the editor), which also has its
-// reviewers checked first, with the review on (checkReviewers). A
-// WorkflowError carries the diagnostics (the file, the field or the Task's entry, the reason), never
+// reviewers checked first, with the review on (checkReviewers), and the order of its steps before the
+// floor is reported (checkOrder). A WorkflowError carries the diagnostics (the file, the field or the Task's entry, the reason), never
 // a supplied value.
 export async function validateWorkflowLayers(
   workspace: Workspace, config: Config, content: string, review: TaskReview | undefined, source?: { configRoot: string; overlay?: { text?: string; shared?: string }; caps?: CapCheck; members?: SkillMembers; task?: TaskWorkflow; workflow?: boolean },
@@ -586,6 +605,9 @@ export async function validateWorkflowLayers(
     checkReviewers(loaded, task, config, review);
   }
   const settled = settle(loaded.layers, workspace, config, review, onWorkflow);
+  if (onWorkflow) {
+    checkOrder(settled);
+  }
   const reviewGap = settled.reports.some((report) => report.gaps.some((gap) => gap.floor === 'review'));
   const othersHold = settled.reports.every((report) => report.gaps.every((gap) => gap.floor === 'review'));
   // With SF_REVIEW=off every classic layer misses the review; the gap is allowed when the review on
@@ -603,7 +625,7 @@ export async function validateWorkflowLayers(
       cited.add(gap.floor);
       diagnostics.push({
         file: label, path: layer === 'template' ? gap.path.join('.') : layer === 'task' ? 'overrides' : '(root)',
-        message: `Every route to a delivery step must run ${FLOOR_TEXT[gap.floor]}; one does not.`,
+        message: FLOOR_TEXT[gap.floor],
       });
     }
   });

@@ -78,8 +78,9 @@ export type Layer = 'template' | 'shared' | 'overlay' | 'task';
 // A caller's change to one layer's checked document, made in place; the document is then checked
 // again, and a problem cited where its field is defined (a field the hook set, at its step).
 export type LayerHook = (workflow: Template, layer: Layer) => void;
-// setIn: as on LoadedWorkflow, of this layer's workflow.
-export type CheckedLayer = { layer: Layer; label: string; workflow: Template; setIn?: (path: Path) => string | undefined };
+// setIn: as on LoadedWorkflow, of this layer's workflow. cite: a problem at a path of this layer's
+// workflow as a diagnostic, with the file, line and column where the value at that path was set.
+export type CheckedLayer = { layer: Layer; label: string; workflow: Template; setIn?: (path: Path) => string | undefined; cite: (path: Path, message: string) => Diagnostic };
 
 export type LoadedWorkflow = {
   // The effective workflow.
@@ -573,7 +574,7 @@ const LAYERS: readonly Layer[] = ['template', 'shared', 'overlay', 'task'];
 // One layer's effective document and where its values come from, built afresh: the template, then up
 // to the layer the shared file and the workspace's merged and the Task's overrides applied, the own
 // steps' transitions added, checked; with a hook, the hook's change to that document checked again.
-function compose(sources: Sources, layer: Layer, hook?: LayerHook): Pick<BuiltWorkflow, 'workflow' | 'setIn'> {
+function compose(sources: Sources, layer: Layer, hook?: LayerHook): Pick<BuiltWorkflow, 'workflow' | 'setIn'> & Pick<CheckedLayer, 'cite'> {
   const provenance = new WeakMap<object, Provenance>();
   const root = adopt(sources.template.value, { source: sources.template, path: [] }, provenance);
   const upTo = <S extends Source>(source: S | undefined, own: Layer): S | undefined => (LAYERS.indexOf(own) <= LAYERS.indexOf(layer) ? source : undefined);
@@ -594,12 +595,13 @@ function compose(sources: Sources, layer: Layer, hook?: LayerHook): Pick<BuiltWo
     const { source, path: field } = originOf(root, path, provenance);
     return valueAt(root, path) === undefined || (source !== task && valueAt(source.value, field) === undefined) ? undefined : source.label;
   };
+  const cite = (path: Path, message: string): Diagnostic => diagnostic(originOf(root, path, provenance), message);
   const workflow = checkEffective(root, provenance, patches, sources.registered);
   if (hook === undefined) {
-    return { workflow, setIn };
+    return { workflow, setIn, cite };
   }
   hook(root as unknown as Template, layer);
-  return { workflow: checkEffective(root, provenance, patches, sources.registered), setIn };
+  return { workflow: checkEffective(root, provenance, patches, sources.registered), setIn, cite };
 }
 
 // The effective workflow from the template's text (its file <templateId>.yaml), the settings
@@ -632,7 +634,7 @@ function build(templateId: string, templateText: string, { shared, overlay }: Ov
     last = compose(sources, layer);
   }
   return {
-    ...last, template: template.label, ...(shared !== undefined ? { shared: shared.label } : {}), ...(overlay !== undefined ? { overlay: overlay.label } : {}), ...(taskSource !== undefined ? { task: taskSource.label } : {}),
+    workflow: last.workflow, setIn: last.setIn, template: template.label, ...(shared !== undefined ? { shared: shared.label } : {}), ...(overlay !== undefined ? { overlay: overlay.label } : {}), ...(taskSource !== undefined ? { task: taskSource.label } : {}),
     ...(own?.limits !== undefined ? { overlayLimits: Object.keys(own.limits) } : {}),
     layers: (hook) => layers.map(({ layer, label }) => ({ layer, label, ...compose(sources, layer, hook) })),
   };

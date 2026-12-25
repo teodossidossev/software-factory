@@ -168,7 +168,18 @@ test('stale refusals are dropped; without a binding, or without a refusal, the n
   assert.deepEqual(await asRunner(unbound.dir, async () => guardedHold(unbound.ports, unbound.job, 'sandbox_unavailable', await refusal(unbound))), native);
   assert.deepEqual(STOPS[canonicalStop(native.code, native.message, new Date())].actions.map((each) => each.label), ['Retry', 'Abort…']);
   assert.deepEqual(await asRunner(current.dir, async () => guardedHold(current.ports, current.job, 'sandbox_integrity_changed', await refusal(current))), { code: 'sandbox_integrity_changed', message: guardedStopMessage('sandbox_integrity_changed') });
-  assert.deepEqual(await asRunner(current.dir, () => guardedHold(current.ports, current.job, 'command_unavailable', undefined, 'the command was not found (exit 127)')), { code: 'command_unavailable', message: 'The workflow command could not run: the command was not found (exit 127).' });
+  // A command's own message is published as it is; without one (the paired screenshots, a hook) the reason comes first.
+  const reason = 'the command was not found (exit 127)';
+  const message = `${reason}.\nThe workspace's test command \`x\` could not run on iteration 2. Fix it on this machine and run sf retry.`;
+  const hold = (stop: 'command_unavailable' | 'sandbox_integrity_changed' | 'sandbox_unavailable', words?: { reason?: string; message?: string }) => asRunner(current.dir, () => guardedHold(current.ports, current.job, stop, undefined, words));
+  assert.deepEqual(await hold('command_unavailable', { reason, message }), { code: 'command_unavailable', message });
+  assert.deepEqual(await hold('command_unavailable', { reason }), {
+    code: 'command_unavailable', message: 'the command was not found (exit 127).\nA command of the workflow could not run. Fix it on this machine, then run sf retry.',
+  });
+  assert.deepEqual(await hold('command_unavailable'), { code: 'command_unavailable', message: 'it could not be executed.\nA command of the workflow could not run. Fix it on this machine, then run sf retry.' });
+  // At no other stop does a message or a reason count.
+  assert.deepEqual(await hold('sandbox_integrity_changed', { reason, message }), { code: 'sandbox_integrity_changed', message: guardedStopMessage('sandbox_integrity_changed') });
+  assert.deepEqual(await hold('sandbox_unavailable', { reason, message }), native);
   assert.deepEqual(await listDecisions(current.ports, current.job), []);
   // Recovery data that proves nothing: the native stop.
   const broken = await world();

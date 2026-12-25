@@ -29,7 +29,7 @@ import { baselineFixContent, baselineOptIn, runE2eBaseline } from './e2e-baselin
 import { commandGuardFor, type GuardedCommand, INTEGRITY_CHANGED_REASON, launchRefusal } from './workflow-command-launch.js';
 import { type E2eLaunchSettings, e2eLaunchSettings } from './workflow-command-settings.js';
 import { stopInvalidRecovery, type WorkflowPorts } from './workflow-dispatch-recovery.js';
-import { E2E_BASELINE_INCONCLUSIVE } from './workflow-dispatch.js';
+import { E2E_BASELINE_INCONCLUSIVE, type Engine, jobEngine, runEngine } from './workflow-dispatch.js';
 import { guardedHold, guardedStopMessage } from './workflow-guarded-decisions.js';
 
 // What E2eStep uses: the test step's ports.
@@ -49,10 +49,13 @@ function commandInMessage(command: string): string {
   return inlineCommand(command.length > 200 ? `${command.slice(0, 199)}…` : command);
 }
 
-// The stop of an e2e run that could not happen (e2e_unavailable): its reason first, on a line of
-// its own (the dashboard's sentence quotes the first line).
-export function unavailableMessage(record: E2eRecord, iteration: number): string {
-  return `${record.reason ?? 'the command could not run'}.\nThe workspace's e2e command ${commandInMessage(record.command)} could not run on iteration ${iteration}. Fix it on this machine (for example start the backend), then run sf retry, or accept the iteration without e2e specs (sf accept).`;
+// The stop of an e2e run that could not happen (e2e_unavailable, or a guarded run's
+// command_unavailable): its reason first, on a line of its own (the dashboard's sentence quotes the
+// first line). engine: the job's run's; only a classic run offers the Accept, and never at a typed
+// stop (record.stop_code), which a run pinned to classic reaches too.
+export function unavailableMessage(record: E2eRecord, iteration: number, engine: Engine): string {
+  const accept = engine === 'classic' && record.stop_code === undefined ? ', or accept the iteration without e2e specs (sf accept)' : '';
+  return `${record.reason ?? 'the command could not run'}.\nThe workspace's e2e command ${commandInMessage(record.command)} could not run on iteration ${iteration}. Fix it on this machine (for example start the backend), then run sf retry${accept}.`;
 }
 
 // The stop at the bound of the E2E Fix rounds (e2e_failed): the command and how it ended.
@@ -348,9 +351,11 @@ export class E2eStep {
         await attachCommandResult(this.#store.jobs, current, 'e2e', shadow, record, published);
       }
       await this.#store.jobs.appendEvent(name, ticket, e2eEvent(iteration, run, record));
+      const unavailable = unavailableMessage(record, iteration, runEngine(settings.engine ?? jobEngine, back));
       if (record.stop_code !== undefined) {
+        const words = { reason: record.reason, message: unavailable };
         // A refusal that proves no request (stale to the checkpoint) still stops the job, at its native stop: the step never hangs.
-        const held = (await guardedHold(this.#workflowPorts(), back, record.stop_code, guard?.refusal, record.reason)) ?? { code: record.stop_code, message: guardedStopMessage(record.stop_code, record.reason) };
+        const held = (await guardedHold(this.#workflowPorts(), back, record.stop_code, guard?.refusal, words)) ?? { code: record.stop_code, message: guardedStopMessage(record.stop_code, words) };
         // from: preparing_mr (the e2e step)
         await this.#store.transition(back, 'needs_human', 'tests', held, undefined, { results: [`e2e-${iteration}.json`] });
         return;
@@ -358,7 +363,7 @@ export class E2eStep {
       const failed = record.outcome === 'failed' ? await this.#store.jobs.failedTests(name, ticket, 'e2e') : 0;
       // A workflow job's gate (workflow-dispatch-steps.ts): the e2e specs' child settled; false: it stopped the job.
       // An inconclusive comparison's stop (e2e_baseline_inconclusive) says why, on its first line.
-      const classic = record.outcome === 'unavailable' ? { code: E2E_UNAVAILABLE, message: unavailableMessage(record, iteration) }
+      const classic = record.outcome === 'unavailable' ? { code: E2E_UNAVAILABLE, message: unavailable }
         : shadow.comparison?.disposition === 'inconclusive' ? { code: E2E_UNAVAILABLE, message: `${upperFirst(shadow.comparison.reason)}.\n${E2E_BASELINE_INCONCLUSIVE}` }
           : failed > E2E_FIX_ROUNDS ? { code: E2E_FAILED, message: failedMessage(record, iteration) } : undefined;
       const status = record.outcome === 'passed' ? 'pass' : record.outcome === 'unavailable' ? 'needs_human' : 'fail';
@@ -376,7 +381,7 @@ export class E2eStep {
       }
       if (record.outcome === 'unavailable') {
         // from: preparing_mr (the e2e step)
-        await this.#store.transition(back, 'needs_human', 'tests', { code: E2E_UNAVAILABLE, message: unavailableMessage(record, iteration) }, undefined, { results: [`e2e-${iteration}.json`] });
+        await this.#store.transition(back, 'needs_human', 'tests', { code: E2E_UNAVAILABLE, message: unavailable }, undefined, { results: [`e2e-${iteration}.json`] });
         return;
       }
       if (classicRoundsStop(shadow.comparison !== undefined, failed)) {

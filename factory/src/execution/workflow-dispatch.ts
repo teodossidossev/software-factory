@@ -150,6 +150,10 @@ function stopOf(error: ClassicPair, row: StopCode = canonicalStop(error.code, er
   return { kind: 'stop', error, row, actions: engineActions(row, STOPS[row].actions, 'workflow') };
 }
 
+const rounds = (count: number): string => (count === 1 ? 'round' : 'rounds');
+// The second line of a stop at the limit of Fix rounds (review_fix): what the user can do there.
+const REVIEW_LIMIT_GOES_ON = 'The findings of the last round stay open. Go on gives it another round, a message gives that round a direction, and Accept takes the iteration as it is.';
+
 // What a decision's stop publishes, by its reason (the Task's table): classic: the classic pair the
 // step that ended would have stopped with (TurnsPart's idle, the review round, the Simplify offer,
 // the check's and the delivery's settlement); failedMessage: the test or e2e step's bound message,
@@ -169,15 +173,22 @@ export function workflowStop(reason: StopReason, at: string, classic?: ClassicPa
         ? { kind: 'hold', state: 'awaiting_review', actions: [CLEAN] }
         : stopOf({ code: 'workflow_human_step', message: 'The workflow is waiting for your decision.' }, 'other');
     case 'edge_cap': {
+      if (reason.edgeId === 'review_fix') {
+        return stopOf({ code: 'iteration_limit', message: `The reviews sent this job ${reason.cap} Fix ${rounds(reason.cap)}, the most it gets.\n${REVIEW_LIMIT_GOES_ON}` }, 'iteration_limit');
+      }
       const limit = `Workflow edge ${reason.edgeId} reached limit ${reason.cap}.`;
       if (reason.edgeId === 'tests_fix' || reason.edgeId === 'e2e_fix') {
         const code = reason.edgeId === 'tests_fix' ? 'tests_failed' : 'e2e_failed';
         return stopOf({ code, message: failedMessage ?? limit }, code);
       }
-      return reason.edgeId === 'review_fix' ? stopOf({ code: 'iteration_limit', message: limit }, 'iteration_limit') : stopOf({ code: 'workflow_edge_cap', message: limit }, 'other');
+      return stopOf({ code: 'workflow_edge_cap', message: limit }, 'other');
     }
-    case 'iteration_cap':
-      return stopOf({ code: 'iteration_limit', message: `Workflow iteration limit ${reason.cap} reached.` }, 'iteration_limit');
+    case 'iteration_cap': {
+      // The workflow's own limit counts every edge that goes back, the review's join the rounds
+      // without progress, so the text names no kind of round.
+      const limit = `This job reached its limit of ${reason.cap} ${rounds(reason.cap)}.`;
+      return stopOf({ code: 'iteration_limit', message: reason.edgeId === 'review_fix' ? `${limit}\n${REVIEW_LIMIT_GOES_ON}` : limit }, 'iteration_limit');
+    }
     case 'unresolved_edge_cap':
       return stopOf({ code: 'workflow_unresolved_edge_cap', message: `Workflow edge ${reason.edgeId} has no resolved limit.` }, 'other');
     case 'cost_cap':

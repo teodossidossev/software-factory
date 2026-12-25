@@ -14,6 +14,9 @@ const resetTime = (job: JobRow): string | null => /resets\s+(.+)$/i.exec(firstLi
 // How the last run of a tests_failed or e2e_failed stop ended: "exit 1" or "timed out after 30 min"
 // of its message.
 const testsEnding = (job: JobRow): string | null => /\((exit -?\d+|timed out after [^)]+)\) on iteration/.exec(firstLine(job.error?.message))?.[1] ?? null;
+// What a job at tests_unavailable or e2e_unavailable takes now: Retry or, where none applies, a
+// message, and the Accept while it is available (never on the workflow engine). what: tests or e2e specs.
+const unavailableOffer = (job: JobRow, what: string): string => `${retryOn(job) ? 'Retry' : 'send a message'}${job.availability?.accept === '' ? `, or accept without ${what}` : ''}`;
 // The limit a stop's message records: SF_GATE_MAX_ROUNDS (5), SF_MAX_ITERATIONS is 3, a budget of
 // 120000 tokens; null without one.
 const recordedLimit = (job: JobRow): number | null => {
@@ -115,11 +118,11 @@ const STOPS = {
   },
   tests_unavailable: {
     reason: 'Tests could not run', button: (job: JobRow) => (retryOn(job) ? 'Retry' : 'Decide'),
-    sentence: (job: JobRow) => `The workspace's tests could not run${said(job)}. Fix it on this machine and Retry, or accept without tests.`,
+    sentence: (job: JobRow) => `The workspace's tests could not run${said(job)}. Fix it on this machine and ${unavailableOffer(job, 'tests')}.`,
   },
   e2e_unavailable: {
     reason: 'E2E specs could not run', button: (job: JobRow) => (retryOn(job) ? 'Retry' : 'Decide'),
-    sentence: (job: JobRow) => `The workspace's e2e specs could not run${said(job)}. Fix it on this machine and Retry, or accept without e2e specs.`,
+    sentence: (job: JobRow) => `The workspace's e2e specs could not run${said(job)}. Fix it on this machine and ${unavailableOffer(job, 'e2e specs')}.`,
   },
   builds_on_not_ready: {
     reason: 'The part it builds on is being changed', button: (job: JobRow) => (retryOn(job) ? 'Retry' : 'Tell it to go on'),
@@ -179,8 +182,8 @@ const STOPS = {
     sentence: () => 'A workflow command changed a protected file (.git, the agent configuration, a workflow or skill file). Check the worktree, then retry the step.',
   },
   command_unavailable: {
-    reason: 'Workflow command unavailable', button: () => 'Retry',
-    sentence: (job: JobRow) => `The workflow command could not run${said(job)}. Fix it on this machine, then retry the step.`,
+    reason: 'A command could not run', button: () => 'Retry',
+    sentence: (job: JobRow) => `A command of the workspace could not run${said(job)}. Fix it on this machine, then Retry.`,
   },
   builtin_unavailable: {
     reason: 'Workflow builtin unavailable', button: () => 'Retry',

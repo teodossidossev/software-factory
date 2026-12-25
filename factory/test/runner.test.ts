@@ -1482,7 +1482,7 @@ test('the workflow engine over IPC: a Fix round stopped at the round limit throu
   const checkpoint = await checkpointIn(jobs.dir('app', 'L-1'));
   const last = checkpoint.decisions.last!.decision;
   assert.deepEqual([last.kind, last.kind === 'needs_human' ? last.reason.code : undefined, checkpoint.counters.edgeUses[0]], ['needs_human', 'edge_cap', 1]);
-  assert.equal(job.error!.message, 'Workflow edge review_fix reached limit 1.');
+  assert.equal(job.error!.message, 'The reviews sent this job 1 Fix round, the most it gets.\nThe findings of the last round stay open. Go on gives it another round, a message gives that round a direction, and Accept takes the iteration as it is.');
 });
 
 test('the workflow engine over IPC: a classic round stop (the gate failed) is the join\'s result: every planned reviewer settles needs_human, the stop keeps its classic code, review_fix untouched', async () => {

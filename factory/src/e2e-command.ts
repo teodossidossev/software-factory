@@ -13,7 +13,8 @@
 // the base commit (E2E_BASE_COMMIT; the E2E comparison's run at a job's target also the specs to run,
 // a file named by E2E_SPEC_SELECTION), and names its failing tests on lines that begin with
 // "E2E-FAILED: ", which the runner collects as the output comes (and hands on to the caller's
-// reader, when given). The run directory (0700, read-only
+// reader, when given); one that ends with 126 or 127 may say why it cannot run on a line that begins
+// with "E2E-CANNOT-RUN: " (withOwnReason). The run directory (0700, read-only
 // in the sandbox) goes when the run ends, however it ends but by the runner's own SIGKILL; its one
 // writable child, the run's own artifact folder (E2E_ARTIFACT_DIR, src/e2e-artifacts.ts), is
 // collected once the sandbox has exited and goes before it. Also the
@@ -31,6 +32,7 @@ import { fileURLToPath } from 'node:url';
 import { collectArtifacts, E2E_ARTIFACT_ENV, type E2eArtifacts, makeArtifactFolder, removeArtifactFolder, SETUP_FAILED } from './e2e-artifacts.js';
 import {
   type CommandGuard, durationText, failureText, fence, fixEnding, fixOutput, inlineCommand, NODE_HEAP_REASON, runTestCommand, type TestsOutcome, type TestsRecord,
+  unavailableExitReason,
 } from './test-command.js';
 
 // The reason of a guarded run whose port stopped answering after its handshake.
@@ -43,6 +45,10 @@ export const MAX_FAILED_TEST_CHARS = 500;
 export const E2E_PORT_PROBE_MS = 2000;
 // The start of a line of the output that names a failing test.
 export const E2E_FAILED_PREFIX = 'E2E-FAILED: ';
+// The start of a line of the output that says why the command cannot run, and the characters of its
+// rest a reason keeps.
+export const E2E_CANNOT_RUN_PREFIX = 'E2E-CANNOT-RUN: ';
+const MAX_CANNOT_RUN_CHARS = 200;
 
 // The stop codes of the e2e step, and the E2E Fix sections a job gets at most.
 export const E2E_FAILED = 'e2e_failed';
@@ -620,7 +626,7 @@ async function inRunDirectory(run: E2eRun, dir: string, ports: number[], bridges
     }
     const ending = transcript?.ending();
     // The classic outcome first, its port probe included, so nothing of the report delays it.
-    const ended = await classicEnd(run, { ...result.record, ports, failed_tests: failed.finish() }, bridges, run.boundedProbes === true ? ends.left : undefined);
+    const ended = await classicEnd(run, withOwnReason({ ...result.record, ports, failed_tests: failed.finish() }), bridges, run.boundedProbes === true ? ends.left : undefined);
     // After the sandbox exited, before the run directory goes: an aborted run (during the probe
     // too) hands nothing on. The report is shadow evidence only: nothing of it changes the record.
     if (!ended.aborted && run.onArtifacts !== undefined) {
@@ -638,6 +644,22 @@ async function inRunDirectory(run: E2eRun, dir: string, ports: number[], bridges
       await removeArtifactFolder(artifacts).catch((error: unknown) => console.error(`The e2e artifact folder could not be removed (${errorText(error)}).`));
     }
   }
+}
+
+// The record with the command's own words as its reason: of a run that is unavailable by its exit (126
+// or 127; no other reason is replaced), the rest of the last E2E_CANNOT_RUN_PREFIX line of the kept
+// output, trimmed and cut, with the exit after it. Without such a line, or with an empty rest, the
+// record as it is. No other output goes into a reason: a stop's text also goes out in a notification.
+function withOwnReason(record: E2eRecord): E2eRecord {
+  const { outcome, exit_code: code, reason, output } = record;
+  if (outcome !== 'unavailable' || code === null || reason !== unavailableExitReason(code)) {
+    return record;
+  }
+  const said = output.split('\n').findLast((line) => line.startsWith(E2E_CANNOT_RUN_PREFIX))?.slice(E2E_CANNOT_RUN_PREFIX.length).trim() ?? '';
+  if (said === '') {
+    return record;
+  }
+  return { ...record, reason: `${said.length > MAX_CANNOT_RUN_CHARS ? `${said.slice(0, MAX_CANNOT_RUN_CHARS - 1)}…` : said} (exit ${code})` };
 }
 
 // How a run whose command ended ends. A run that failed by its exit or its timeout (no reason), or

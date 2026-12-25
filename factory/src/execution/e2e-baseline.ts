@@ -47,6 +47,7 @@ import { addCheckWorktree, type CheckWorktreeOptions, checkWorktreePath, removeC
 import { pathDenials } from '../sandbox-denials.js';
 import { configFingerprint, firstChange, testsFixContent } from '../test-command.js';
 import { GuardedCommand } from './workflow-command-launch.js';
+import { jobEngine, runEngine } from './workflow-dispatch.js';
 import { contextOf, RECOVERY_INVALID, stopInvalidRecovery, validateRecovery, type WorkflowPorts } from './workflow-dispatch-recovery.js';
 import { commandFacts, comparisonRetryFrom, stepHandler, stockEdge, usageKeysOf } from './workflow-dispatch-adapters.js';
 import { positionOf } from '../workflow-checkpoint.js';
@@ -193,7 +194,7 @@ export async function recoveredE2eStop(ports: WorkflowPorts, job: Job, decision:
     return undefined;
   }
   const run = await ports.store.jobs.readTests<E2eRecord>(job.workspace, job.ticket, job.iteration, 'e2e').catch(() => undefined);
-  return run?.outcome === 'unavailable' ? { code: E2E_UNAVAILABLE, message: unavailableMessage(run, job.iteration) } : undefined;
+  return run?.outcome === 'unavailable' ? { code: E2E_UNAVAILABLE, message: unavailableMessage(run, job.iteration, runEngine(ports.settings.engine ?? jobEngine, job)) } : undefined;
 }
 
 // The refusal of an opted-in e2e step's Retry the workflow routes by no declared edge (WorkflowRecovery.command).

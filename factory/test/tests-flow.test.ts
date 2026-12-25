@@ -258,7 +258,10 @@ test('on the workflow engine, Retry after tests_unavailable runs the command aga
   const served = await serve(env);
   try {
     await call(served, 'start', { workspace: 'app', ticket: 'T-1' });
-    assert.equal((await waitFor(served, 'T-1', 'needs_human', 1)).error.code, 'tests_unavailable');
+    // The message offers no Accept, which this engine refuses here.
+    assert.deepEqual((await waitFor(served, 'T-1', 'needs_human', 1)).error, {
+      code: 'tests_unavailable', message: "the command was not found (exit 127).\nThe workspace's test command `exit 127` could not run on iteration 1. Fix it on this machine and run sf retry.",
+    });
     const first = (await testsRecord(env, 1)).workflow_result.attempt as string;
     const again = await runCli(env, ['retry', 'app', 'T-1']);
     assert.equal(again.code, 0, again.stdout + again.stderr);

@@ -435,9 +435,8 @@ export class StartPart {
       }
       job = { ...job, base_commit: baseCommit };
       await this.#store.jobs.write(job);
-      let rules: string;
       try {
-        rules = await this.#collectJobRules(workspace, ticket, baseCommit);
+        await this.#storeJobRules(workspace, ticket, baseCommit);
       } catch (error) {
         // No Implementer session without the rules: the job fails with its worktree, which
         // sf restart removes once the cause is fixed.
@@ -462,7 +461,7 @@ export class StartPart {
       const notes = text === undefined ? '' : await storeCheckNotes(this.#store.jobs, this.#settings.config.stateDir, workspace, job, text);
       job = await this.#store.transition(await this.syncTask(workspace, job, text), 'working', 'launch');
       // The first turn runs in the job's runner, with the images' blocks.
-      const prompt = factoryPrompt(firstPrompt(ticket, carried?.written ?? [], rules, turnSkills(await jobSkills(this.#settings.config.stateDir, this.#store.jobs.eventsPath(workspace.name, ticket)), 'implement'), findings, carried, notes), ticket, job.iteration + 1, this.#peers.turns.imagesLine(job), job.base_commit, workspace.testCommand !== undefined);
+      const prompt = factoryPrompt(firstPrompt(ticket, carried?.written ?? [], turnSkills(await jobSkills(this.#settings.config.stateDir, this.#store.jobs.eventsPath(workspace.name, ticket)), 'implement'), findings, carried, notes), ticket, job.iteration + 1, this.#peers.turns.imagesLine(job), job.base_commit, workspace.testCommand !== undefined);
       const images = this.#peers.reviews.imageRefs(job, (await this.#store.jobs.readTaskCopy(workspace.name, ticket)) ?? '');
       await this.#runner.serveRunners().queue(workspace.name, ticket, { kind: 'turn', prompt, ...(images.length > 0 ? { images } : {}) });
       return { branch, state: job.state, check_after_minutes: this.#settings.config.checkAfterStartMin, worktree };
@@ -473,15 +472,14 @@ export class StartPart {
     return carried === undefined ? result : { ...result, kept: carried.written };
   }
 
-  // The job's coding rules, collected once at its first base commit and stored in its
-  // directory (rules.md, rules.json) for every later prompt; the block, '' when none were found.
+  // The job's coding rules, collected once at its first base commit and stored in its directory
+  // (rules.md, rules.json): every Implementer session has them as its system prompt, the reviewers in their prompts.
   // Throws when they cannot be collected or stored, or when a file does not fit the workspace's budget (rulesBudget) whole (rules_over_budget): the job does not start without them.
-  async #collectJobRules(workspace: Workspace, ticket: string, baseCommit: string): Promise<string> {
+  async #storeJobRules(workspace: Workspace, ticket: string, baseCommit: string): Promise<void> {
     const collected = await collectStartRules(workspace.workCheckout, baseCommit, {
       workspace: workspace.name, skip: workspace.rulesSkip ?? [], configDir: configDir(), ...(await rulesBudget(workspace.name, configDir(), this.#settings.config.rulesMaxBytes)),
     });
     await writeJobRules(this.#store.jobs.dir(workspace.name, ticket), collected);
-    return collected.block;
   }
 
   // The job's <recurring_findings> block, made once at Start from the workspace's findings checklist

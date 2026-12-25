@@ -55,20 +55,17 @@ test('factoryPrompt with images (SF-065): one line names their folder and names 
   ].join('\n'));
 });
 
-test('the pack of a fresh fix round (SF-316, freshFixPrompt): the fix command on the first line, then the rules, the previous Report and the changed files as A, M, D and R lines; no diff text', () => {
+test('the pack of a fresh fix round (SF-316, freshFixPrompt): the fix command on the first line, then the previous Report and the changed files as A, M, D and R lines; no diff text', () => {
   const command = implementCommand('PROJ-1', ['implement'], 2);
-  const rules = '<rules>\nNo abbreviations.\n</rules>\n';
   const files = [
     { path: 'src/new.ts', status: 'added' as const },
     { path: 'src/changed.ts', status: 'modified' as const },
     { path: 'src/gone.ts', status: 'deleted' as const },
     { path: 'src/after.ts', status: 'renamed' as const, from: 'src/before.ts' },
   ];
-  const prompt = freshFixPrompt(command, rules, { iteration: 2, report: '# Report: PROJ-1, iteration 2\n\nDone.\n', files }, 'abc123');
+  const prompt = freshFixPrompt(command, { iteration: 2, report: '# Report: PROJ-1, iteration 2\n\nDone.\n', files }, 'abc123');
   assert.equal(prompt, [
     '/implement .software-factory/PROJ-1.md Fix 2',
-    '',
-    '<rules>', 'No abbreviations.', '</rules>',
     '',
     '<previous_report iteration="2">', '# Report: PROJ-1, iteration 2', '', 'Done.', '</previous_report>',
     '',
@@ -78,8 +75,8 @@ test('the pack of a fresh fix round (SF-316, freshFixPrompt): the fix command on
     '</changed_files>',
   ].join('\n'));
   assert.deepEqual(files.map(changedFileLine), ['A src/new.ts', 'M src/changed.ts', 'D src/gone.ts', 'R src/before.ts -> src/after.ts']);
-  // Without rules the blocks follow the command; without files the list says so.
-  const bare = freshFixPrompt(command, '', { iteration: 1, report: 'r', files: [] }, null);
+  // Without files the list says so.
+  const bare = freshFixPrompt(command, { iteration: 1, report: 'r', files: [] }, null);
   assert.equal(bare.split('\n').slice(0, 3).join('\n'), `${command}\n\n<previous_report iteration="1">`);
   assert.match(bare, /against the base commit the commit your branch started from, as of iteration 1: [^\n]+\n\(none\)\n<\/changed_files>$/);
 });
@@ -100,22 +97,24 @@ test('the findings checklist block (SF-318-2, findingsBlock): the instruction li
   }
 });
 
-test('the findings block in the prompts that open a session (SF-318-2): after the rules, in their place without them, before the kept files and the fresh fix pack; none without it', () => {
-  const rules = '<rules>\nNo abbreviations.\n</rules>\n';
+test('the job\'s blocks in the prompts that open a session: the findings right after the command, then the check notes, before the kept files and the fresh fix pack; none without them', () => {
   const findings = '<recurring_findings>\nBefore you write the Report.\n- Check one (3)\n</recurring_findings>\n';
+  const notes = '<task_check_notes>\n[N-1, nit] A note.\n</task_check_notes>\n';
   const command = '/implement .software-factory/PROJ-1.md';
-  assert.equal(firstPrompt('PROJ-1', [], rules, ['implement'], findings), `${command}\n\n${rules.trimEnd()}\n\n${findings.trimEnd()}`);
-  assert.equal(firstPrompt('PROJ-1', [], '', ['implement'], findings), `${command}\n\n${findings.trimEnd()}`);
-  assert.equal(firstPrompt('PROJ-1', [], rules), `${command}\n\n${rules.trimEnd()}`);
-  assert.equal(firstPrompt('PROJ-1', [], rules, ['implement'], ''), firstPrompt('PROJ-1', [], rules));
-  assert.ok(firstPrompt('PROJ-1', ['a.ts'], rules, ['implement'], findings).startsWith(`${command}\n\n${rules.trimEnd()}\n\n${findings.trimEnd()}\n\nThis job restarts an earlier job of PROJ-1.`));
+  const none = { merged: [], conflicted: [], notCarried: [] };
+  assert.equal(firstPrompt('PROJ-1', []), command);
+  assert.equal(firstPrompt('PROJ-1', [], ['implement'], ''), command);
+  assert.equal(firstPrompt('PROJ-1', [], ['implement'], findings), `${command}\n\n${findings.trimEnd()}`);
+  assert.equal(firstPrompt('PROJ-1', [], ['implement'], '', none, notes), `${command}\n\n${notes.trimEnd()}`);
+  assert.ok(firstPrompt('PROJ-1', ['a.ts'], ['implement'], findings, none, notes).startsWith(`${command}\n\n${findings.trimEnd()}\n\n${notes.trimEnd()}\n\nThis job restarts an earlier job of PROJ-1.`));
   const pack = { iteration: 2, report: 'r', files: [] };
   const fix = `${command} Fix 2`;
-  assert.ok(freshFixPrompt(fix, rules, pack, 'abc', findings).startsWith(`${fix}\n\n${rules.trimEnd()}\n\n${findings.trimEnd()}\n\n<previous_report iteration="2">\n`));
-  assert.ok(freshFixPrompt(fix, '', pack, 'abc', findings).startsWith(`${fix}\n\n${findings.trimEnd()}\n\n<previous_report iteration="2">\n`));
-  assert.equal(freshFixPrompt(fix, rules, pack, 'abc', ''), freshFixPrompt(fix, rules, pack, 'abc'));
-  assert.deepEqual(sessionBlocks(rules, findings), [rules.trimEnd(), findings.trimEnd()]);
-  assert.deepEqual(sessionBlocks('', ''), []);
+  assert.ok(freshFixPrompt(fix, pack, 'abc', findings).startsWith(`${fix}\n\n${findings.trimEnd()}\n\n<previous_report iteration="2">\n`));
+  assert.ok(freshFixPrompt(fix, pack, 'abc').startsWith(`${fix}\n\n<previous_report iteration="2">\n`));
+  assert.equal(freshFixPrompt(fix, pack, 'abc', ''), freshFixPrompt(fix, pack, 'abc'));
+  assert.deepEqual(sessionBlocks(findings, notes), [findings.trimEnd(), notes.trimEnd()]);
+  assert.deepEqual(sessionBlocks(findings), [findings.trimEnd()]);
+  assert.deepEqual(sessionBlocks(''), []);
 });
 
 test('the first prompt of a restart whose base moved: the paragraph of the kept files, then a sentence for each group that has files, each list cut at 50; the opening alone before them when nothing was written', () => {
@@ -126,7 +125,7 @@ test('the first prompt of a restart whose base moved: the paragraph of the kept 
   const notCarried = ' These files of the earlier job were not carried over, because the base changed or removed them: d.bin, e.ts. Make the change again where the Task still asks for it.';
   const groups = { merged: ['b.ts'], conflicted: ['c.ts'], notCarried: ['d.bin', 'e.ts'] };
   const none: typeof groups = { merged: [], conflicted: [], notCarried: [] };
-  const prompt = (kept: string[], of = none): string => firstPrompt('PROJ-1', kept, '', ['implement'], '', of);
+  const prompt = (kept: string[], of = none): string => firstPrompt('PROJ-1', kept, ['implement'], '', of);
   assert.equal(prompt(['a.ts', 'b.ts', 'c.ts'], groups), `${start}${written}${merged}${conflicted}${notCarried}`);
   assert.equal(prompt(['a.ts', 'b.ts', 'c.ts']), `${start}${written}`);
   assert.equal(prompt([], { ...none, notCarried: groups.notCarried }), `${start}${notCarried}`);
@@ -147,12 +146,11 @@ test('the block of a Fix the Task shows cut or not at all: its exact saved text 
   // A resumed session: command, blank line, block; a change note comes after (withChange).
   assert.equal(resumedFixPrompt(command, block), `${command}\n\n${block}`);
   assert.equal(resumedFixPrompt(command, ''), command);
-  // A new session: command, blank line, block, then the rules, the findings and the pack.
-  const rules = '<rules>\nR.\n</rules>\n';
+  // A new session: command, blank line, block, then the findings and the pack.
   const findings = '<recurring_findings>\nF.\n- One (1)\n</recurring_findings>\n';
   const pack = { iteration: 3, report: 'r', files: [] };
-  assert.ok(freshFixPrompt(command, rules, pack, 'abc', findings, block).startsWith(`${command}\n\n${block}\n\n${rules.trimEnd()}\n\n${findings.trimEnd()}\n\n<previous_report iteration="3">\n`));
-  assert.equal(freshFixPrompt(command, rules, pack, 'abc', findings, ''), freshFixPrompt(command, rules, pack, 'abc', findings));
+  assert.ok(freshFixPrompt(command, pack, 'abc', findings, block).startsWith(`${command}\n\n${block}\n\n${findings.trimEnd()}\n\n<previous_report iteration="3">\n`));
+  assert.equal(freshFixPrompt(command, pack, 'abc', findings, ''), freshFixPrompt(command, pack, 'abc', findings));
   assert.equal(fixSectionBlock(1, '').split('\n')[0], '<fix_section n="1" chars="0">');
 });
 

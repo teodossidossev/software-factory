@@ -24,6 +24,7 @@ import { type Job, now } from '../jobs.js';
 import { rebaseInProgress } from '../mr.js';
 import { Redactor, scrubCredentials } from '../redact.js';
 import type { Workspace } from '../registry.js';
+import { readJobRules } from '../rules-docs.js';
 import { answered, sayRequestOf } from '../runner.js';
 import { resultGapLine } from '../review-result-store.js';
 import { pathDenials } from '../sandbox-denials.js';
@@ -33,7 +34,7 @@ import { implementerSkills, jobSkills, turnSkills, type TurnStep, turnStep } fro
 import { pinBearing } from '../workflow-skills.js';
 import { CONTINUE_PROMPT, limitDecision, worktreeChanged, type WorktreeState, worktreeState } from '../turn-limit.js';
 import { loginExpired, resolveParkLimit, type UsageLimit, usageLimit } from '../usage-limit.js';
-import type { Diagnostics } from '../turn-failure.js';
+import { type Diagnostics, TurnError } from '../turn-failure.js';
 import { FACTORY_WORKSPACE } from '../workspace-engine.js';
 import type { JobStorePort, LockPort, SettingsPort } from './ports.js';
 import { recordScratchSession, scratchKey } from '../agent-scratch.js';
@@ -257,6 +258,17 @@ export async function implementerLaunch(ports: AdapterPorts, job: Job, kind: Tur
   return (await agentLaunchFor(ports, job, kind === 'implementation' ? 'implementer' : kind)).agentLaunch;
 }
 
+// The system prompt of every Implementer session of a job, on either engine and whatever turn opens it: the <rules> block
+// stored at the job's Start, as it is, so jobs with the same rule files share one cached prefix; '' for a job without rules.
+// A rules.md that is there and cannot be read fails the turn: a session without its rules would run and nothing would say so.
+async function jobSystemPrompt(jobDir: string): Promise<string> {
+  try {
+    return await readJobRules(jobDir);
+  } catch (error) {
+    throw new TurnError('session_failed', `The job's stored coding rules (rules.md) could not be read (${(error as NodeJS.ErrnoException).code ?? 'unknown error'}).`);
+  }
+}
+
 export function createImplementerSession(ports: AdapterPorts, job: Job, workspace: Workspace, idle: (outcome: IdleOutcome) => Promise<void>): ImplementerSession {
   return new ImplementerAdapter(ports, job, workspace, idle).session;
 }
@@ -303,6 +315,7 @@ class ImplementerAdapter {
       {
         cwd, maxTurns: config.maxTurns, claudePath: config.claudePath, sessionId: job.session_id ?? undefined, sandbox: config.sandbox,
         turnLimitContinues: config.turnLimitContinues,
+        systemPrompt: () => jobSystemPrompt(jobs.dir(name, ticket)),
         // Each turn's model and limits: those its workflow froze while the run is on the workflow engine, else the settings (workflow-step-model.ts).
         turnOptions: async () => (this.#selected = await turnModel(ports, job)),
         // The watch of the turns' Bash calls; SF_TOOL_STALL_MIN=0 leaves it out.

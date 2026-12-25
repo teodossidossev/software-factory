@@ -299,7 +299,7 @@ test('the Implementer\'s command: /implement of the Task file when it has implem
   assert.equal(implementCommand('T-1', ['implement', 'tdd']), '/implement .software-factory/T-1.md');
   assert.equal(implementCommand('T-1', ['implement'], 2), '/implement .software-factory/T-1.md Fix 2');
   assert.equal(implementCommand('T-1', ['tdd'], 2), '.software-factory/T-1.md Fix 2');
-  assert.equal(firstPrompt('T-1', [], '<rules>\nR\n</rules>', []), '.software-factory/T-1.md\n\n<rules>\nR\n</rules>');
+  assert.equal(firstPrompt('T-1', [], []), '.software-factory/T-1.md');
   assert.equal(firstPrompt('T-1', []), '/implement .software-factory/T-1.md');
 });
 

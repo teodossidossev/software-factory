@@ -409,8 +409,8 @@ export async function readJobRules(jobDir: string): Promise<string> {
   }
 }
 
-// The job's stored list (rules.json), the rules its prompts carry; undefined for a job without
-// rules.md (started before rules were stored, or whose collection failed).
+// The job's stored list (rules.json), the rules its agents are given: the Implementer's sessions as
+// their system prompt, the reviewers in their prompts; undefined for a job without rules.md (started before rules were stored, or whose collection failed).
 export async function readJobRulesList(jobDir: string): Promise<RulesList | undefined> {
   try {
     await stat(join(jobDir, RULES_TEXT));

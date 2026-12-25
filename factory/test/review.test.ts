@@ -25,7 +25,7 @@ import { loadHandbook } from '../src/server.js';
 import { runSimplify } from '../src/simplify.js';
 import { writeTask } from '../src/task-file.js';
 import { act, fetchRaw } from './support/dashboard-client.js';
-import { assertPathDenials, call, codexLog, codexScript, type Env, FAKE, fakeLog, git, newEnv, newRepo, ownReviewMethod, probeLog, putRules, putTask, reviewLog, reviewScript, runCli, script, serve, stop, task, waitFor } from './support/harness.js';
+import { assertPathDenials, assertRules, call, codexLog, codexScript, type Env, FAKE, fakeLog, git, newEnv, newRepo, ownReviewMethod, probeLog, putRules, putTask, reviewLog, reviewScript, runCli, script, serve, stop, task, waitFor } from './support/harness.js';
 import { CLAUDE_CLEAN, GATE_CLEAN, gateEnv } from './support/gate.js';
 
 // A review record compared without its attempt's reference, which must name the attempt's unified
@@ -363,8 +363,8 @@ test('coding rules (SF-059): every review prompt gives the job\'s <rules> block 
       assert.match(entry.prompt, /\n- Review the change against the Task file [^\n]*\n- A review item that is a rule violation names the rule's file \(and heading\) in `problem`\.\n- The user's messages to the job \(<user_decisions>, below\)[^\n]*\n- Follow the review rules below/);
     }
     const turns = await fakeLog(env);
-    assert.ok(turns[0]!.prompt.startsWith(`/implement .software-factory/R-9.md\n\n${block}\n`));
-    assert.ok(!turns[1]!.prompt.includes('<rules>'));
+    turns.forEach((turn) => assertRules(turn, block)); // the Implementer has the same block, as its system prompt
+    assert.ok(turns[0]!.prompt.startsWith('/implement .software-factory/R-9.md\n\nRules from the Software Factory:'), turns[0]!.prompt);
   } finally {
     await stop(served);
   }
@@ -539,7 +539,7 @@ test('the cap of <user_decisions>', () => {
   assert.deepEqual(userDecisionLines([]), ['None.']);
 });
 
-test("an sf say message reaches the next review in <user_decisions>; the first prompt with the job's rules is not a user message", async () => {
+test("an sf say message reaches the next review in <user_decisions>; neither the first prompt nor the job's rules are a user message", async () => {
   const env = await newEnv('review-decisions', { SF_REVIEW: 'on' });
   const repo = await newRepo(env, 'review-decisions-repo', false);
   const block = await putRules(env, repo);
@@ -559,7 +559,8 @@ test("an sf say message reaches the next review in <user_decisions>; the first p
     assert.equal(said.code, 0, said.stderr);
     await waitFor(served, 'D-1', 'ready_for_human_review', 2);
     const turns = await fakeLog(env);
-    assert.ok(turns[0]!.prompt.startsWith(`/implement .software-factory/D-1.md\n\n${block}\n`));
+    turns.forEach((turn) => assertRules(turn, block));
+    assert.ok(turns[0]!.prompt.startsWith('/implement .software-factory/D-1.md\n\nRules from the Software Factory:'), turns[0]!.prompt);
     const reviews = await reviewLog(env);
     assert.equal(reviews.length, 2);
     assert.ok(reviews[0]!.prompt.includes('<user_decisions>\nNone.\n</user_decisions>'), reviews[0]!.prompt);

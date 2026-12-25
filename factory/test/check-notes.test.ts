@@ -22,7 +22,7 @@ import { CHECK_NOTES_REVIEW_LINE, type Severity } from '../src/review.js';
 import { type CheckFinding, type CheckOutput, type CheckRecord, CheckStore, taskSha256 } from '../src/task-check.js';
 import { revisionFindings } from '../src/task-check-codex.js';
 import { CLAUDE_CLEAN, exists, GATE_CLEAN, gateEnv, GATE_FIX, mrText } from './support/gate.js';
-import { call, codexLog, codexScript, type Env, fakeLog, jobPrompt, newEnv, newRepo, putRules, putTask, reviewLog, reviewScript, runCli, script, serve, type Served, stop, task, temp, turnsStarted, waitFor } from './support/harness.js';
+import { assertRules, call, codexLog, codexScript, type Env, fakeLog, jobPrompt, newEnv, newRepo, putRules, putTask, reviewLog, reviewScript, runCli, script, serve, type Served, stop, task, temp, turnsStarted, waitFor } from './support/harness.js';
 import { LONG } from './support/pause.js';
 
 const finding = (severity: Severity, where: string, problem: string, expected = 'Say it.'): CheckFinding => ({ kind: 'unclear', severity, where, problem, expected });
@@ -168,12 +168,12 @@ test('a pipe that nobody writes to, in the place of the record or of the copy, b
   assert.equal(await bounded(copy, readCheckNotes(jobs.dir('app', 'U-2'))), '');
 });
 
-test('an Implementer without the implement skill: its first prompt, the Task file\'s path and the blocks, shows on the job\'s page as the factory\'s implement entry with the notes, without rules and checklist', async () => {
+test('an Implementer without the implement skill: its first prompt, the Task file\'s path and the blocks, shows on the job\'s page as the factory\'s implement entry with the notes, without the checklist; the rules are the system prompt\'s', async () => {
   const env = await newEnv('notes-no-skill');
   const repo = await newRepo(env, 'notes-no-skill-repo', false);
   await mkdir(join(env.config, 'workflows'), { recursive: true });
   await writeFile(join(env.config, 'workflows', 'app.yaml'), 'schema_version: 1\nextends: classic\nsteps:\n  implement: {skills: []}\n');
-  const rules = (await putRules(env, repo)).trimEnd();
+  const rules = await putRules(env, repo);
   await putChecklist(env);
   await putTask(env, repo, 'B-1', TITLE);
   await putCheck(env, repo, 'B-1', [NIT, MAJOR]);
@@ -188,10 +188,12 @@ test('an Implementer without the implement skill: its first prompt, the Task fil
   } finally {
     await stop(served);
   }
-  const prompts = (await fakeLog(env)).map((entry) => entry.prompt);
+  const runs = await fakeLog(env);
+  runs.forEach((run) => assertRules(run, rules));
+  const prompts = runs.map((entry) => entry.prompt);
   for (const [index, [ticket, notes]] of ([['B-1', `\n\n${BLOCK}`], ['B-2', '']] as const).entries()) {
     const command = `.software-factory/${ticket}.md`;
-    assert.equal(prompts[index], await jobPrompt(env, `${command}\n\n${rules}\n\n${CHECKS}${notes}`, ticket, 1));
+    assert.equal(prompts[index], await jobPrompt(env, `${command}\n\n${CHECKS}${notes}`, ticket, 1));
     const [shown] = await streamPrompts(env, ticket);
     assert.deepEqual([shown!.who, shown!.kind, shown!.first, shown!.text], ['factory', 'implement', command, `${command}${notes}`]);
   }
@@ -200,7 +202,7 @@ test('an Implementer without the implement skill: its first prompt, the Task fil
 test('every round: the first prompt has the block after the checklist, the Fix round\'s has none; both reviewers have it with its rule line in the first round, after a Fix and in a delta round; the Stream shows it', async () => {
   const env = await newEnv('notes-rounds', gateEnv({ SF_FIX_SESSION: 'fresh' }));
   const repo = await newRepo(env, 'notes-rounds-repo', false);
-  const rules = (await putRules(env, repo)).trimEnd();
+  const rules = await putRules(env, repo);
   await putChecklist(env);
   await putTask(env, repo, 'T-1', TITLE);
   await putCheck(env, repo, 'T-1', [NIT, MAJOR], { codex: codexPart([NIT]) });
@@ -218,9 +220,11 @@ test('every round: the first prompt has the block after the checklist, the Fix r
     await stop(served);
   }
   assert.equal(await readFile(copyOf(env, 'T-1'), 'utf8'), `${BLOCK}\n`);
-  const [first, ...later] = (await fakeLog(env)).map((entry) => entry.prompt);
-  assert.equal(first, await jobPrompt(env, `/implement .software-factory/T-1.md\n\n${rules}\n\n${CHECKS}\n\n${BLOCK}`, 'T-1', 1));
-  assert.ok(later[0]!.startsWith(`/implement .software-factory/T-1.md Fix 1\n\n${rules}\n\n${CHECKS}\n\n<previous_report iteration="1">\n`), later[0]);
+  const runs = await fakeLog(env);
+  runs.forEach((run) => assertRules(run, rules)); // the MR text's and the message's turns too
+  const [first, ...later] = runs.map((entry) => entry.prompt);
+  assert.equal(first, await jobPrompt(env, `/implement .software-factory/T-1.md\n\n${CHECKS}\n\n${BLOCK}`, 'T-1', 1));
+  assert.ok(later[0]!.startsWith(`/implement .software-factory/T-1.md Fix 1\n\n${CHECKS}\n\n<previous_report iteration="1">\n`), later[0]);
   assert.ok(later.every((prompt) => !prompt.includes('task_check_notes')));
 
   for (const log of [await reviewLog(env), await codexLog(env)]) {
@@ -337,10 +341,10 @@ test('Restart --keep-files after the plan was changed and checked again: the blo
   assert.ok(shown!.text.startsWith(`/implement .software-factory/K-1.md\n\n${notes}\n\nThis job restarts an earlier job of K-1.`), shown!.text);
 });
 
-test('Resume before a session opened: the first prompt again with the block, or the rules, the checklist, the block and the message; a check of the same text stored meanwhile changes nothing, for the reviewers neither', async () => {
+test('Resume before a session opened: the first prompt again with the block, or the checklist, the block and the message; a check of the same text stored meanwhile changes nothing, for the reviewers neither', async () => {
   const env = await newEnv('notes-resume', gateEnv());
   const repo = await newRepo(env, 'notes-resume-repo', false);
-  const rules = (await putRules(env, repo)).trimEnd();
+  const rules = await putRules(env, repo);
   await putChecklist(env);
   const tickets = ['P-1', 'P-2'];
   for (const ticket of tickets) {
@@ -366,11 +370,13 @@ test('Resume before a session opened: the first prompt again with the block, or 
     await stop(served);
   }
   // The turns in their order; a turn paused before it answered may have logged its prompt or not.
-  const prompts = (await fakeLog(env)).map((entry) => entry.prompt);
-  const again = await jobPrompt(env, `/implement .software-factory/P-1.md\n\n${rules}\n\n${CHECKS}\n\n${BLOCK}`, 'P-1', 1);
+  const runs = await fakeLog(env);
+  runs.forEach((run) => assertRules(run, rules));
+  const prompts = runs.map((entry) => entry.prompt);
+  const again = await jobPrompt(env, `/implement .software-factory/P-1.md\n\n${CHECKS}\n\n${BLOCK}`, 'P-1', 1);
   const beforeMr = (ticket: string): string => prompts[prompts.findIndex((prompt) => prompt.startsWith(`MR preparation for ${ticket} `)) - 1]!;
   assert.equal(beforeMr('P-1'), again);
-  assert.equal(beforeMr('P-2'), await jobPrompt(env, `${rules}\n\n${CHECKS}\n\n${BLOCK}\n\ngo on`, 'P-2', 1));
+  assert.equal(beforeMr('P-2'), await jobPrompt(env, `${CHECKS}\n\n${BLOCK}\n\ngo on`, 'P-2', 1));
   for (const log of [await reviewLog(env), await codexLog(env)]) {
     assert.equal(log.length, 2);
     assertReviewed(log[0]!.prompt, BLOCK, 'None.\n</user_decisions>');

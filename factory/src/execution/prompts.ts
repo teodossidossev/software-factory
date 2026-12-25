@@ -59,7 +59,7 @@ export const FINDINGS_INSTRUCTION = 'Before you write the Report, go through the
 // The <recurring_findings> block of a workspace's findings checklist (src/findings-checklist.ts):
 // the instruction line, then the file's checks (its "- " lines; the generated comment left out);
 // '' when the file holds no check. The Implementer alone is given it, in every prompt that opens a
-// session, after the <rules> block (or in its place); src/job-stream.ts cuts it.
+// session; src/job-stream.ts cuts it.
 export function findingsBlock(checklist: string): string {
   const checks = checklist.split(/\r?\n/u).map((line) => line.trimEnd()).filter((line) => line.startsWith('- ') && line.length > 2);
   return checks.length === 0 ? '' : ['<recurring_findings>', FINDINGS_INSTRUCTION, ...checks, '</recurring_findings>', ''].join('\n');
@@ -79,11 +79,13 @@ export async function readJobFindings(jobDir: string): Promise<string> {
   return readFile(join(jobDir, FINDINGS_COPY), 'utf8').catch(() => '');
 }
 
-// The job's blocks of a prompt that opens a session, each without its trailing newline: its <rules>
-// block, then its <recurring_findings> block, then, before the first iteration only, its
-// <task_check_notes> block (notes, src/execution/check-notes.ts); each one '' is left out.
-export function sessionBlocks(rules: string, findings: string, notes = ''): string[] {
-  return [rules, findings, notes].filter((block) => block !== '').map((block) => block.trimEnd());
+// The job's blocks of a prompt that opens a session, each without its trailing newline: its
+// <recurring_findings> block, then, before the first iteration only, its <task_check_notes> block
+// (notes, src/execution/check-notes.ts); each one '' is left out. The job's <rules> block is in no
+// message of the Implementer's but is the session's system prompt (src/execution/implementer-adapter.ts): Claude Code
+// writes what follows a command's name into the session twice.
+export function sessionBlocks(findings: string, notes = ''): string[] {
+  return [findings, notes].filter((block) => block !== '').map((block) => block.trimEnd());
 }
 
 // The line of a changed file in a fresh fix round's <changed_files>: added A, modified M, deleted D,
@@ -152,17 +154,17 @@ export function resumedFixPrompt(command: string, fixBlock: string): string {
 
 // The prompt of a fix round that starts a new Implementer session (fix_session fresh), before
 // factoryPrompt: the fix command (implementCommand … Fix N) first, then the Fix's <fix_section>
-// block (fixSectionBlock) when the Task file shows the Fix cut or not at all, then the job's <rules>
-// and <recurring_findings> blocks when it has them, as in a first prompt; then <previous_report> with
+// block (fixSectionBlock) when the Task file shows the Fix cut or not at all, then the job's
+// <recurring_findings> block when it has one, as in a first prompt; then <previous_report> with
 // the previous iteration's Report, then <changed_files> with its files against the base commit, one
 // "<status> <path>" line each and how to read them. No diff text. base: the job's base commit, null
 // when it has none.
-export function freshFixPrompt(command: string, rules: string, pack: FixPack, base: string | null, findings = '', fixBlock = ''): string {
+export function freshFixPrompt(command: string, pack: FixPack, base: string | null, findings = '', fixBlock = ''): string {
   const commit = base ?? 'the commit your branch started from';
   return [
     command,
     ...(fixBlock === '' ? [] : ['', fixBlock]),
-    ...sessionBlocks(rules, findings).flatMap((block) => ['', block]),
+    ...sessionBlocks(findings).flatMap((block) => ['', block]),
     '',
     `<previous_report iteration="${pack.iteration}">`,
     pack.report.trimEnd() || '(The previous iteration has no Report.)',
@@ -175,12 +177,12 @@ export function freshFixPrompt(command: string, rules: string, pack: FixPack, ba
   ].join('\n');
 }
 
-// The first prompt of a job: its command (implementCommand), then the job's <rules>,
-// <recurring_findings> and <task_check_notes> (notes) blocks when it has them; after sf restart
-// --keep-files, with the files kept from the previous job (kept: every one the restart wrote) and
-// those the base had changed too (groups).
-export function firstPrompt(ticket: string, kept: string[], rules = '', skills: readonly string[] = ['implement'], findings = '', groups: KeptGroups = { merged: [], conflicted: [], notCarried: [] }, notes = ''): string {
-  const command = [implementCommand(ticket, skills), ...sessionBlocks(rules, findings, notes).flatMap((block) => ['', block])].join('\n');
+// The first prompt of a job: its command (implementCommand), then the job's <recurring_findings> and
+// <task_check_notes> (notes) blocks when it has them; after sf restart --keep-files, with the files
+// kept from the previous job (kept: every one the restart wrote) and those the base had changed too
+// (groups).
+export function firstPrompt(ticket: string, kept: string[], skills: readonly string[] = ['implement'], findings = '', groups: KeptGroups = { merged: [], conflicted: [], notCarried: [] }, notes = ''): string {
+  const command = [implementCommand(ticket, skills), ...sessionBlocks(findings, notes).flatMap((block) => ['', block])].join('\n');
   const { merged, conflicted, notCarried } = groups;
   const sentences = [
     ...(kept.length > 0 ? [`The files that job had changed or added were copied into this worktree before this turn, uncommitted: ${namedPaths(kept)}. They may predate the current Task file: keep what fits it, change or remove the rest.`] : []),

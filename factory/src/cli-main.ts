@@ -687,7 +687,7 @@ async function runJobOf(workspace: string, ticket: string): Promise<void> {
 }
 
 // sf rules <workspace> [ticket]: the coding rules that would be given, without their text. A
-// ticket whose job has its rules stored: the job's own list (rules.json), as its prompts carry them; a job with a base commit
+// ticket whose job has its rules stored: the job's own list (rules.json), as its agents are given them; a job with a base commit
 // and nothing stored: its error when it failed at Start (rules_failed, rules_over_budget), else none (it started without them). Else read at
 // the Task file's base or continues (fetched as Start does), at the checkout's HEAD without a ticket, ending with a line when a Start would be refused.
 async function rules(args: string[]): Promise<void> {
@@ -711,11 +711,11 @@ async function rules(args: string[]): Promise<void> {
     if (job?.base_commit != null) {
       const stored = await readJobRulesList(jobs.dir(name, ticket));
       if (stored !== undefined) {
-        console.log([...rulesLines(name, stored), "Stored at the job's Start: the rules its prompts carry."].join('\n'));
+        console.log([...rulesLines(name, stored), "Stored at the job's Start."].join('\n'));
       } else if (job.error?.code === 'rules_failed' || job.error?.code === 'rules_over_budget') {
         console.log(`The job of ${name}/${ticket} failed at Start: ${job.error.message}`);
       } else {
-        console.log(`The job of ${name}/${ticket} has no stored rules (it started before rules were stored): its prompts carry no <rules> block.`);
+        console.log(`The job of ${name}/${ticket} has no stored rules.`);
       }
       return;
     }

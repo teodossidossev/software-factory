@@ -775,10 +775,10 @@ test('sf rules (SF-059): the rule files that would be given, without their text:
     workspace: 'rules-demo', ticket: 'T-1', branch: 'T-1-rules', base: 'main', continues: null, builds_on: null, builds_on_commit: null,base_commit: first, worktree: null, prepared_commit: null,
     target_commit: null, mr_attempts: 0, mr_conflict_turn: false, fixes: 0, gate_fixes: 0, gate_tokens: 0, state: 'aborted', iteration: 0, session_id: null, mr: null, created_at: now, updated_at: now,
   });
-  // A job started before SF-059: nothing stored, no rules in its prompts.
+  // A job with nothing stored.
   const before = await runCli(['rules', 'rules-demo', 'T-1']);
   assert.equal(before.code, 0, before.stderr);
-  assert.equal(before.stdout, 'The job of rules-demo/T-1 has no stored rules (it started before rules were stored): its prompts carry no <rules> block.\n');
+  assert.equal(before.stdout, 'The job of rules-demo/T-1 has no stored rules.\n');
   // A job with stored rules: its own list, whatever the rules files and the budget say today.
   const { collectRules, writeJobRules } = await import('../src/rules-docs.js');
   const jobDir = join(temp, 'state', 'jobs', 'rules-demo', 'T-1');
@@ -788,7 +788,7 @@ test('sf rules (SF-059): the rule files that would be given, without their text:
   assert.equal(atJob.code, 0, atJob.stderr);
   assert.equal(atJob.stdout, [
     `Rules for rules-demo at ${first} (budget 49152 bytes):`, '  repository  AGENTS.md  59 bytes', '  repository  docs/style.md  18 bytes', '  global  rules/global.md  7 bytes',
-    'Skipped by rules_skip:', '  repository  docs/runbook.md', "Stored at the job's Start: the rules its prompts carry.", '',
+    'Skipped by rules_skip:', '  repository  docs/runbook.md', "Stored at the job's Start.", '',
   ].join('\n'));
 
   assert.equal((await runCli(['rules'])).code, 2);

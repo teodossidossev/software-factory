@@ -1,7 +1,7 @@
 // The user's answers to a workflow decision on the real runner (sf serve, sf run, the fake Claude), each
 // beside the direct command it stands for, at the same proved stock stop: Accept at the Fix round
-// limit, Skip and Simplify at the simplification's offer, Retry after a test command that could not
-// run. The workspace's overlay binds the stop's category for the answer and is absent for the direct
+// limit, Skip and Simplify at the simplification's offer, Retry after a test run that could not be
+// applied (its merge's worktree cannot be removed). The workspace's overlay binds the stop's category for the answer and is absent for the direct
 // command: both take the same stock command edge, with the same effects, on a run never pinned to
 // classic. Then each answer's runner SIGKILLed (test/support/fault.ts's kill mode) between the
 // answer's consumption and its command, and a Retry's at its command's own checkpoint writes: sf
@@ -9,10 +9,11 @@
 // A Skip cut so whose budget is spent since, with no request bound for it: the restart publishes the
 // native budget stop and leaves the answer unfinished.
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { mkdir, mkdtemp, readFile, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { describe, test } from 'node:test';
+import { describe, test, type TestContext } from 'node:test';
 import type { Config } from '../src/config.js';
 import { Core } from '../src/execution/core.js';
 import { checkpointStore, type WorkflowPorts } from '../src/execution/workflow-dispatch-recovery.js';
@@ -22,7 +23,9 @@ import { saveRegistry } from '../src/registry.js';
 import { lockPath } from '../src/runner.js';
 import { writeTask } from '../src/task-file.js';
 import { CHECKPOINT_FILE, type ContinuationRecord, type WorkflowCheckpointV1 } from '../src/workflow-checkpoint-schema.js';
-import { call, newEnv, newRepo, putTask, reviewScript, runCli, script, serve, stop } from './support/harness.js';
+import { call, git, newEnv, newRepo, putTask, reviewScript, runCli, script, serve, stop, turnsStarted, wholeFlow } from './support/harness.js';
+
+wholeFlow();
 
 const TIMEOUT = { timeout: 120_000 };
 // Cases that share nothing (each its own environment, repository and marker), three at a time.
@@ -55,6 +58,11 @@ const ROUNDS = [1, 2, 3, 4];
 const LIMIT_REVIEWS = ROUNDS.map((round) => fix(`It greets reader ${round} unchecked.`));
 const LIMIT_TURNS = [FIRST, ...ROUNDS.slice(1).map((round) => ({ write: { 'README.md': `hello reader ${round}\n` }, text: `| R${round - 1} | fixed | Checked now. |` })), PREPARED];
 
+// A test command that passes and leaves a read-only folder with a file, so the worktree of its merge
+// cannot be removed and its run is not applied: a tests_unavailable of the factory's own. Root ignores the permissions.
+const STUCK = 'mkdir -p stuck/in && touch stuck/in/file && chmod 555 stuck/in';
+const STUCK_SKIP = process.getuid?.() === 0 ? 'root ignores the folder permissions' : false;
+
 // One stock answer: its stop, the direct command that answers it, and what both come to: the edge, its
 // destination, the first state change, the state the job settles in and the one effect it leaves.
 interface Answer {
@@ -62,9 +70,9 @@ interface Answer {
   code: string;
   command: 'accept' | 'simplify' | 'retry';
   testCommand: string;
+  // The test command runs on the change merged into a moved main, in a worktree it makes impossible to remove.
+  stuck?: true;
   env: Record<string, string>;
-  // Claimed on the workflow engine, so its limits are its own: the limit's request needs one the claim froze.
-  claimed?: true;
   turns: unknown[];
   reviews: unknown[];
   edge: string;
@@ -78,7 +86,7 @@ interface Answer {
 const ready = (job: Job): boolean => job.state === 'ready_for_human_review';
 const ANSWERS: Answer[] = [
   {
-    action: 'accept', code: 'iteration_limit', command: 'accept', testCommand: 'echo all tests passed', env: { SF_MAX_ITERATIONS: '3' }, claimed: true, turns: LIMIT_TURNS, reviews: LIMIT_REVIEWS,
+    action: 'accept', code: 'iteration_limit', command: 'accept', testCommand: 'echo all tests passed', env: { SF_MAX_ITERATIONS: '3' }, turns: LIMIT_TURNS, reviews: LIMIT_REVIEWS,
     edge: 'accept_iteration_limit', to: 'mr_prep', state: 'preparing_mr', effect: (event) => event.type === 'gate_overridden', effects: 1, done: ready,
   },
   {
@@ -90,8 +98,8 @@ const ANSWERS: Answer[] = [
     edge: 'apply_simplify', to: 'fix', state: 'working', effect: (event) => event.type === 'simplify_chosen' && event.choice === 'simplify', effects: 1, done: ready,
   },
   {
-    // The test command never runs: MR preparation goes again and stops there again, at its second attempt.
-    action: 'retry', code: 'tests_unavailable', command: 'retry', testCommand: 'exit 127', env: {}, turns: [FIRST, PREPARED], reviews: [CLEAN],
+    // The run is never applied: MR preparation goes again and stops there again, at its second attempt.
+    action: 'retry', code: 'tests_unavailable', command: 'retry', testCommand: STUCK, stuck: true, env: {}, turns: [{ ...FIRST, waitFile: 'moved' }, PREPARED], reviews: [CLEAN],
     edge: 'retry_tests_unavailable', to: 'mr_prep', state: 'preparing_mr', effect: () => false, effects: 0, done: (job) => job.state === 'needs_human' && job.mr_attempts === 2,
   },
 ];
@@ -149,18 +157,10 @@ async function runnerEnded(jobs: JobStore): Promise<HeldLock> {
 const CAPPED = ['schema_version: 1', 'extends: classic', 'limits: { calibrated_budget: true }', 'bindings:', '  decisions:', ...OVERLAY.split('\n').filter((line) => line.startsWith('    offers:')), ''].join('\n');
 
 const ago = (days: number): string => new Date(Date.now() - days * 86_400_000).toISOString();
-// The workspace switched to the workflow engine: its claims freeze the job's limits and its budget.
-async function switched(env: Env): Promise<void> {
-  const engines = join(env.state, 'workspace-engines');
-  await mkdir(engines, { recursive: true, mode: 0o700 });
-  const history = [{ mode: 'workflow', revision: 1, at: ago(7), actor: 'user', via: 'cli', canaries: [`C-1@${ago(9)}`, `C-2@${ago(9)}`] }];
-  await writeFile(join(engines, 'app.json'), JSON.stringify({ schema_version: 1, workspace: 'app', mode: 'workflow', revision: 1, history }), { mode: 0o600 });
-}
 
 // The budget calibrated: five landed 3-point runs of 1 USD each and the Task at 3 points, so its claim freezes a Claude stop at 3 USD.
 async function calibrated(env: Env, repo: string): Promise<void> {
   const jobs = new JobStore(env.state);
-  await switched(env);
   for (const ticket of ['H-1', 'H-2', 'H-3', 'H-4', 'H-5']) {
     const [started, landed] = [ago(6), ago(1)];
     await mkdir(jobs.dir('app', ticket), { recursive: true });
@@ -177,29 +177,42 @@ async function calibrated(env: Env, repo: string): Promise<void> {
   await writeTask({ name: 'app', readCheckout: repo, workCheckout: repo }, 'K-1', '---\nticket: K-1\ntitle: Greet the reader\nbase: main\npoints: 3\n---\n\n# K-1: Greet the reader\n\nChange the README.\n', jobs);
 }
 
+// Once the first turn runs, a commit on origin's main; the turn, which waited for it, then goes on.
+async function moveMain(env: Env, repo: string): Promise<void> {
+  await turnsStarted(env, 1);
+  git(repo, 'commit', '-q', '--allow-empty', '-m', 'chore: main moves');
+  git(repo, 'push', '-q', 'origin', 'HEAD:main');
+  await writeFile(join(env.home, 'moved'), '');
+}
+
 // A job of the real flow at the answer's stop: bound (the overlay), held for a decision, its request's
 // ID given; else at the native stop. capped: bound by CAPPED, its budget calibrated. served: sf serve, running.
-async function atStop(name: string, answer: Answer, bound: boolean, extra: Record<string, string> = {}, capped = false): Promise<{ env: Env; jobs: JobStore; served: Served; request: string }> {
-  const env = await newEnv(name, { SF_TEST_ENGINE: 'workflow', SF_REVIEW: 'on', ...answer.env, ...extra });
-  const repo = await newRepo(env, `${name}-repo`, false);
-  await saveRegistry({ workspaces: { app: { read_checkout: repo, work_checkout: repo, test_command: answer.testCommand } } }, env.config);
+async function atStop(t: TestContext, name: string, answer: Answer, bound: boolean, extra: Record<string, string> = {}, capped = false): Promise<{ env: Env; jobs: JobStore; served: Served; request: string }> {
+  const env = await newEnv(name, { SF_REVIEW: 'on', ...answer.env, ...extra });
+  const repo = await newRepo(env, `${name}-repo`, answer.stuck === true);
+  // Everything under the worktree root writable again, so a worktree left there can go.
+  const unstick = (): void => void (answer.stuck ? spawnSync('chmod', ['-R', 'u+w', join(env.state, 'worktrees')]) : undefined);
+  t.after(unstick);
+  await saveRegistry({ workspaces: { app: { read_checkout: repo, work_checkout: repo, test_command: answer.testCommand, ...(answer.stuck ? { test_merged: true } : {}) } } }, env.config);
   if (bound) {
     await mkdir(join(env.config, 'workflows'), { recursive: true, mode: 0o700 });
     await writeFile(join(env.config, 'workflows', 'app.yaml'), capped ? CAPPED : OVERLAY);
   }
   await putTask(env, repo, 'K-1', 'Greet the reader');
-  await (capped ? calibrated(env, repo) : answer.claimed ? switched(env) : undefined);
+  await (capped ? calibrated(env, repo) : undefined);
   await script(env, answer.turns);
   await reviewScript(env, answer.reviews);
   const jobs = new JobStore(env.state);
   const served = await serve(env);
   try {
     await call(served, 'start', { workspace: 'app', ticket: 'K-1' });
+    await (answer.stuck ? moveMain(env, repo) : undefined);
     await settled(jobs, `the stop ${answer.code}`, (job) => job.state === 'needs_human' && job.error?.code === (bound ? 'decision_requested' : answer.code));
   } catch (error) {
     await stop(served);
     throw error;
   }
+  unstick(); // else the next run finds the worktree left, and runs on the job's own instead of a merge
   const requests = Object.values((await checkpointOf(jobs)).decision_requests ?? {});
   assert.deepEqual(requests.map((each) => each.request.stop_code), bound ? [answer.code] : []);
   if (bound && answer.code === 'iteration_limit') {
@@ -262,9 +275,9 @@ const carriedOut = (jobs: JobStore, request: string): Promise<void> => {
 };
 
 describe('a user\'s answer beside its direct command', PARALLEL, () => ANSWERS.forEach((answer) => {
-  test(`the user's ${answer.action} at ${answer.code} takes the stock edge ${answer.edge} as sf ${answer.command} does: the same decision, state changes, effects and counters, never pinned`, TIMEOUT, async () => {
+  test(`the user's ${answer.action} at ${answer.code} takes the stock edge ${answer.edge} as sf ${answer.command} does: the same decision, state changes, effects and counters, never pinned`, { ...TIMEOUT, skip: answer.stuck ? STUCK_SKIP : false }, async (t) => {
     const run = async (bound: boolean): Promise<Record<string, unknown>> => {
-      const { env, jobs, served, request } = await atStop(`answer-${answer.action}-${bound ? 'decision' : 'direct'}`, answer, bound);
+      const { env, jobs, served, request } = await atStop(t, `answer-${answer.action}-${bound ? 'decision' : 'direct'}`, answer, bound);
       try {
         const replied = await runCli(env, bound ? resolveArgs(answer, request) : [answer.command, 'app', 'K-1']);
         assert.equal(replied.code, 0, replied.stdout + replied.stderr);
@@ -287,9 +300,9 @@ describe('a user\'s answer beside its direct command', PARALLEL, () => ANSWERS.f
 // and once its decision was applied (apply:retry), with sf serve's own pickup putting the hold back.
 const CUTS: Array<[Answer, string]> = [...ANSWERS.map((answer): [Answer, string] => [answer, 'intent:decision']), ...['intent:retry', 'apply:retry'].map((writer): [Answer, string] => [ANSWERS[3]!, writer])];
 describe('a user\'s answer, its runner killed', PARALLEL, () => CUTS.forEach(([answer, writer]) => {
-  test(`the user's ${answer.action} at ${answer.code} whose runner is SIGKILLed right after ${writer}: sf serve's restart carries it out once by ${answer.edge}, as the user's, never pinned; a second pickup adds nothing`, TIMEOUT, async () => {
+  test(`the user's ${answer.action} at ${answer.code} whose runner is SIGKILLed right after ${writer}: sf serve's restart carries it out once by ${answer.edge}, as the user's, never pinned; a second pickup adds nothing`, { ...TIMEOUT, skip: answer.stuck ? STUCK_SKIP : false }, async (t) => {
     const { extra, mark } = await killedAfter(writer);
-    const { env, jobs, served, request } = await atStop(`answer-cut-${answer.action}-${writer.replace(':', '-')}`, answer, true, extra);
+    const { env, jobs, served, request } = await atStop(t, `answer-cut-${answer.action}-${writer.replace(':', '-')}`, answer, true, extra);
     try {
       const cut = await runCli(env, resolveArgs(answer, request));
       assert.ok(await stat(mark).then(() => true, () => false), `the runner was killed: ${cut.stdout}${cut.stderr}`);
@@ -321,10 +334,10 @@ describe('a user\'s answer, its runner killed', PARALLEL, () => CUTS.forEach(([a
 
 // A Skip cut after its consumption and once its command's decision was applied, its budget spent before the restart, cap_reached unbound (CAPPED).
 describe('a user\'s answer, its runner killed and the budget spent', PARALLEL, () => ['intent:decision', 'apply:accept'].forEach((writer) => {
-  test(`the user's skip whose runner is SIGKILLed right after ${writer}, the cost cap reached since and cap_reached unbound: sf serve's restart publishes the native budget stop, runs nothing and leaves the answer unfinished, its runner's own finalization included; a second start adds nothing`, TIMEOUT, async () => {
+  test(`the user's skip whose runner is SIGKILLed right after ${writer}, the cost cap reached since and cap_reached unbound: sf serve's restart publishes the native budget stop, runs nothing and leaves the answer unfinished, its runner's own finalization included; a second start adds nothing`, TIMEOUT, async (t) => {
     const answer = ANSWERS[1]!;
     const { extra, mark } = await killedAfter(writer);
-    const { env, jobs, served, request } = await atStop(`answer-spent-${writer.replace(':', '-')}`, answer, true, extra, true);
+    const { env, jobs, served, request } = await atStop(t, `answer-spent-${writer.replace(':', '-')}`, answer, true, extra, true);
     try {
       const cut = await runCli(env, resolveArgs(answer, request));
       assert.ok(await stat(mark).then(() => true, () => false), `the runner was killed: ${cut.stdout}${cut.stderr}`);

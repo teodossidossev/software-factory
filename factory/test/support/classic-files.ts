@@ -67,14 +67,6 @@ const REVIEWS: readonly string[] = [
 
 // The findings and their settlement, the guard, the simplification, the last review.
 const SETTLEMENTS: readonly string[] = [
-  'guard-flow',
-  'last-review-flow',
-  'ledger-flow',
-  'review-results-flow',
-  'rule-checks-flow',
-  'simplify-flow',
-  'workflow-dispute-settlement',
-  'workflow-journal-answers',
 ];
 
 // The starts, the workflow files and their page, the plan check, a ticket from Jira.

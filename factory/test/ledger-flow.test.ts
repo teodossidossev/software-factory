@@ -19,9 +19,10 @@ import { findingFacts, type StopFindings, stopFindings } from '../src/stop-findi
 import { act, fetchRaw } from './support/dashboard-client.js';
 import { saveRegistry } from '../src/registry.js';
 import { FINDINGS_HEADING, NITS_HEADING } from '../src/rules.js';
-import { killGroup } from './support/children.js';
 import { CLAUDE_CLEAN, GATE_FIX, gateEnv } from './support/gate.js';
-import { call, codexLog, codexScript, type Env, fakeCodex, git, newEnv, newRepo, putTask, reviewLog, reviewScript, runCli, script, serve, type Served, stop, turnsStarted, waitFor } from './support/harness.js';
+import { call, codexLog, codexScript, type Env, fakeCodex, git, newEnv, newRepo, putTask, reviewLog, reviewScript, runCli, script, serve, type Served, stop, temp, turnsStarted, waitFor, wholeFlow } from './support/harness.js';
+
+wholeFlow();
 
 const ITEM = { path: 'README.md', problem: 'It greets the world.', expected: 'It greets the reader.', severity: 'major' };
 const FIX = { verdict: 'fix', summary: 'The greeting is wrong.', items: [ITEM], accepted_sensitive: [] };
@@ -207,7 +208,7 @@ test('a contested undeclared sensitive path the review still does not accept is 
     { write: { '.software-factory/L-7.mr.md': mrText('feat(L-7): Add a script') }, text: 'prepared' },
   ]);
   // The review never accepts package.json: the factory raises it each round.
-  await reviewScript(env, [{ output: CLEAN }, { output: CLEAN }, { output: CLEAN }]);
+  await reviewScript(env, [{ output: CLEAN }, { output: CLEAN }]);
   const served = await serve(env);
   try {
     await call(served, 'start', { workspace: 'app', ticket: 'L-7' });
@@ -223,8 +224,9 @@ test('a contested undeclared sensitive path the review still does not accept is 
 
     const settled = await runCli(env, ['settle', 'app', 'L-7', 'R1', 'accept', 'The', 'tests', 'need', 'npm.']);
     assert.equal(settled.code, 0, settled.stderr);
+    // The dispute's only finding accepted: on to Clean with no new review.
     await waitFor(served, 'L-7', 'ready_for_human_review', 2);
-    assert.equal((await reviewLog(env)).length, 3);
+    assert.equal((await reviewLog(env)).length, 2);
     const mr = (await jobs.readMrText('app', 'L-7'))!;
     assert.ok(!mr.includes(FINDINGS_HEADING) && !mr.includes('R1 [major'), mr);
     const notes = await mrNotes(jobs, (await jobs.read('app', 'L-7'))!);
@@ -329,11 +331,15 @@ test('churn: every blocking item caused by a fix stops the job (review_churn) fo
       ['R1', 'fixed', 'codex', 1, 1, '', null], ['R2', 'accepted_risk', 'codex', 2, 2, 'R1', settledNote],
     ]);
     assert.equal(await jobs.readGateOverride('app', 'L-5', 2), undefined);
-    // The Accept again: the same ids, no entry twice.
+    // The Accept again: its runner carries the first one out before it takes the command, which the job's
+    // new state then refuses. The same ids, no entry twice, one way into MR preparation.
     git(repo, 'branch', '-m', 'main-away', 'main');
-    const accepted = await runCli(env, ['accept', 'app', 'L-5']);
-    assert.equal(accepted.code, 0, accepted.stderr);
+    const again = await runCli(env, ['accept', 'app', 'L-5']);
+    assert.equal(again.code, 1, again.stdout);
+    assert.match(again.stderr, /^sf: sf accept needs needs_human .*; the job is (?:preparing_mr|ready_for_human_review)\.$/m);
     await waitFor(served, 'L-5', 'ready_for_human_review', 2);
+    const moves = (await readFile(jobs.eventsPath('app', 'L-5'), 'utf8')).trim().split('\n').map((line) => (JSON.parse(line) as { state?: { from?: string; to?: string } }).state);
+    assert.equal(moves.filter((move) => move?.from === 'needs_human' && move.to === 'preparing_mr').length, 1);
     assert.deepEqual(await jobs.readLedger('app', 'L-5'), afterFailure);
     const override = await jobs.readGateOverride('app', 'L-5', 2);
     assert.equal(override?.code, 'review_churn');
@@ -353,7 +359,7 @@ test('churn: every blocking item caused by a fix stops the job (review_churn) fo
 test('an Accept survives a Guard fix: the churned gate item without an id becomes an accepted risk before the guard, the next gate sees its id, a reworded repeat naming it is dropped, the notes list it', async () => {
   const env = await newEnv('ledger-accept-guard', { SF_REVIEW: 'on', SF_GATE: 'codex', SF_GATE_LEVEL: 'full', SF_CODEX: fakeCodex });
   const repo = await newRepo(env, 'ledger-accept-guard-repo', false);
-  await saveRegistry({ workspaces: { app: { read_checkout: repo, work_checkout: repo, guard: true } } }, env.config);
+  await saveRegistry({ workspaces: { app: { read_checkout: repo, work_checkout: repo, guard: true, test_command: 'echo all tests passed' } } }, env.config);
   await writeFile(join(env.config, 'guard-terms.txt'), 'zebra\n');
   await putTask(env, repo, 'L-11', 'Greet the reader');
   await script(env, [
@@ -590,7 +596,7 @@ test('only a clean round settles: a clean Claude verdict beside the gate\'s fix 
 // The offer the job's page shows now, as the runner derives it again.
 async function offerOf(jobs: JobStore, ticket: string): Promise<StopFindings> {
   const job = (await jobs.read('app', ticket))!;
-  return stopFindings(job, await findingFacts(jobs, job, 'classic', new Date()), new Date())!;
+  return stopFindings(job, await findingFacts(jobs, job, 'workflow', new Date()), new Date())!;
 }
 
 // The batch's Settle events of the job, and its Settles with an entry's id.
@@ -684,29 +690,49 @@ test('batch at the Fix round limit: the user\'s Fix of the ticked finding runs (
   }
 });
 
-// sf serve and the job's runner die as in a crash, during the batch's Fix turn (it hangs): the job
-// is put back as it was at the stop (job.json as read then: the Fix's transition not made), with
-// the ledger as given (before: the staged Fix written and nothing else; after: its ledger written
-// too), and the batch's Settle taken out of the log; then sf serve again.
-async function crashAfterStagedFix(env: Env, served: Served, stopped: Awaited<ReturnType<JobStore['read']>>, ledger: Awaited<ReturnType<JobStore['readLedger']>>): Promise<Served> {
-  const jobs = new JobStore(env.state);
-  const { workspace, ticket } = stopped!;
-  const pid = Number((await readFile(join(jobs.dir(workspace, ticket), 'runner.pid'), 'utf8')).trim().split(' ')[0]);
+// The settings that SIGKILL the runner once, right after a write of the batch it carries out
+// (support/fault.ts): fixbody (its Fix saved, the Task file without it) or ledger.
+const batchKilledAfter = (writer: 'fixbody' | 'ledger', mark: string): Record<string, string> => ({
+  NODE_OPTIONS: `--import=${new URL('./support/fault.js', import.meta.url).href}`, SF_TEST_FAULT: writer, SF_TEST_FAULT_MARK: mark, SF_TEST_FAULT_MODE: 'kill',
+});
+
+// The offer the job's page is served.
+const servedOffer = async (served: Served, ticket: string): Promise<unknown> => JSON.parse((await fetchRaw(new URL(`api/jobs/app/${ticket}`, served.dashboard!))).body).stop_findings;
+
+// The batch sent, its runner killed there and sf serve stopped; what the job then has on disk is the
+// test's to read. The offer the page was served in between, with the runner dead.
+async function batchCut(served: Served, ticket: string, mark: string, batch: Record<string, unknown>): Promise<unknown> {
+  const cut = await act(served.dashboard!, `api/jobs/app/${ticket}/settle`, batch);
+  assert.notEqual(cut.status, 200, 'the runner died before it answered');
+  assert.match(await readFile(mark, 'utf8'), /^\d+\n$/);
+  const offer = await servedOffer(served, ticket);
   await stop(served, 'SIGKILL');
-  assert.ok(await killGroup(pid), 'the runner to die');
-  assert.ok(await jobs.readFixLedger(workspace, ticket, stopped!.iteration), 'the staged Fix');
-  await jobs.write(stopped!);
-  await jobs.writeLedger(workspace, ticket, ledger);
-  const events = (await readFile(jobs.eventsPath(workspace, ticket), 'utf8')).split('\n').filter((line) => !line.includes('"offer_id"'));
-  await writeFile(jobs.eventsPath(workspace, ticket), events.join('\n'));
-  return serve(env);
+  return offer;
+}
+
+// A batch at a stop, with no cut: another stop's offer is stale there; the Fix of its own offer is
+// answered, the job works on it, and the limit's counts stay.
+async function batchAnswered(served: Served, jobs: JobStore, ticket: string, other: StopFindings, turns: { env: Env; started: number }): Promise<void> {
+  const path = `api/jobs/app/${ticket}/settle`;
+  const stopped = await jobs.read('app', ticket);
+  const offer = await offerOf(jobs, ticket);
+  const selected_ids = offer.findings.map((finding) => finding.id);
+  assert.equal(selected_ids.length, 1);
+  const stale = await act(served.dashboard!, path, { offer_id: other.offer_id, selected_ids });
+  assert.deepEqual([stale.status, JSON.parse(stale.body).error.code, (await jobs.read('app', ticket))!.state], [409, 'invalid_state', 'needs_human']);
+  const settled = await act(served.dashboard!, path, { offer_id: offer.offer_id, selected_ids });
+  assert.deepEqual([settled.status, JSON.parse(settled.body)], [200, { ok: true, result: { state: 'working' } }]);
+  await turnsStarted(turns.env, turns.started);
+  const working = await jobs.read('app', ticket);
+  assert.deepEqual([working!.state, limitCounts(working), working!.fixes], ['working', limitCounts(stopped), stopped!.fixes + 1]);
 }
 
 // The counts the limits keep, which a batch's Fix leaves as they are (ADR 0005, SF-295).
 const limitCounts = (job: Awaited<ReturnType<JobStore['read']>>) => [job!.stalled_fixes, job!.gate_stalled, job!.gate_budget_from, job!.gate_fixes, job!.gate_tokens];
 
-test('batch at the gate round limit: the user\'s Fix of the ticked finding keeps the limit\'s counts; a crash after its staged Fix (ledger and Settle not written) is resumed by the refreshed offer that shows the saved Fix, one Fix section and one Settle; the next round without progress stops at gate_rounds again; no gate override', async () => {
-  const env = await newEnv('ledger-batch-gate-rounds', gateEnv({ SF_GATE_MAX_ROUNDS: '1' }));
+test('batch at the gate round limit: the user\'s Fix of the ticked finding keeps the limit\'s counts; a crash after its saved Fix (its Task text not written, its turn not sent) is carried on by sf serve\'s restart with nothing given again, one Fix section and one Settle; the next round without progress stops at gate_rounds again; no gate override', async () => {
+  const mark = join(temp, 'ledger-batch-gate-rounds-killed');
+  const env = await newEnv('ledger-batch-gate-rounds', gateEnv({ SF_GATE_MAX_ROUNDS: '1', ...batchKilledAfter('fixbody', mark) }));
   const repo = await newRepo(env, 'ledger-batch-gate-rounds-repo', false);
   await putTask(env, repo, 'L-22', 'Greet the reader');
   const missing = { path: 'a.txt', problem: 'Missing.', expected: 'A file.', severity: 'major' };
@@ -714,37 +740,40 @@ test('batch at the gate round limit: the user\'s Fix of the ticked finding keeps
   await script(env, [
     { write: { 'README.md': 'hello world\n' }, text: 'Report of iteration 1' },
     { write: { 'README.md': 'hello reader\n' }, text: '| R1 | fixed | Reader now. |' },
+    { write: { 'a.txt': 'a file\n' }, text: '| R2 | fixed | Added. |', waitFile: 'go' },
     { delayMs: 60_000 },
-    { write: { 'a.txt': 'a file\n' }, text: '| R2 | fixed | Added. |' },
   ]);
   await reviewScript(env, [{ output: CLAUDE_CLEAN }, { output: CLAUDE_CLEAN }, { output: CLAUDE_CLEAN }]);
   await codexScript(env, [{ output: GATE_FIX }, { output: { ...GATE_FIX, items: [missing] } }, { output: { ...GATE_FIX, items: [empty] } }]);
   let served = await serve(env);
   const jobs = new JobStore(env.state);
-  const path = 'api/jobs/app/L-22/settle';
   try {
     await call(served, 'start', { workspace: 'app', ticket: 'L-22' });
     assert.equal((await waitFor(served, 'L-22', 'needs_human', 2)).error.code, 'gate_rounds');
     const stopped = await jobs.read('app', 'L-22');
-    const before = await jobs.readLedger('app', 'L-22');
     const offer = await offerOf(jobs, 'L-22');
     assert.deepEqual(offer.findings.map((finding) => [finding.problem, finding.reviewers]), [['Missing.', ['codex']]]);
     assert.equal(offer.accept_unapplied, 1);
-    const settled = await act(served.dashboard!, path, { offer_id: offer.offer_id, selected_ids: [offer.findings[0]!.id], note: 'Add it.' });
-    assert.deepEqual([settled.status, JSON.parse(settled.body)], [200, { ok: true, result: { state: 'working' } }]);
-    const working = await jobs.read('app', 'L-22');
-    assert.deepEqual([limitCounts(working), working!.fixes], [limitCounts(stopped), stopped!.fixes + 1]);
-    await turnsStarted(env, 3);
-    served = await crashAfterStagedFix(env, served, stopped, before);
-    // The page shows the same findings with the saved Fix (another offer: the one before it is
-    // stale); its batch, without a tick as the card sends it, resumes the saved Fix as saved.
+    const batch = { offer_id: offer.offer_id, selected_ids: [offer.findings[0]!.id], note: 'Add it.' };
+    const shown = await batchCut(served, 'L-22', mark, batch);
+    // The Fix is saved, its Task text not written and its turn not sent.
+    assert.ok(await jobs.readFixLedger('app', 'L-22', 2), 'the saved Fix');
+    assert.doesNotMatch(await taskFile(repo, 'L-22'), /^## Fix 2/mu);
+    const cut = await jobs.read('app', 'L-22');
+    assert.deepEqual([cut!.state, cut!.error?.code, limitCounts(cut)], ['needs_human', 'gate_rounds', limitCounts(stopped)]);
+    // The stop's offer then, the page's as the runner's: the ledger holds the batch, so nothing is
+    // left to settle, and a Fix is saved.
     const refreshed = await offerOf(jobs, 'L-22');
-    assert.deepEqual([refreshed.findings, refreshed.saved_fix], [offer.findings, true]);
-    const stale = await act(served.dashboard!, path, { offer_id: offer.offer_id, selected_ids: [offer.findings[0]!.id], note: 'Add it.' });
-    assert.deepEqual([stale.status, JSON.parse(stale.body).error.code], [409, 'invalid_state']);
-    const resumed = await act(served.dashboard!, path, { offer_id: refreshed.offer_id, selected_ids: [] });
-    assert.deepEqual([resumed.status, JSON.parse(resumed.body)], [200, { ok: true, result: { state: 'working' } }]);
-    assert.deepEqual(limitCounts(await jobs.read('app', 'L-22')), limitCounts(stopped));
+    assert.deepEqual(shown, refreshed);
+    assert.deepEqual([refreshed.findings, refreshed.saved_fix, await settleEvents(jobs, 'L-22')], [[], true, { batches: [offer.offer_id], entries: 0 }]);
+    // The pickup carries the batch on with nothing given again: the saved Fix as saved, and the same batch is refused.
+    served = await serve(env);
+    await turnsStarted(env, 3);
+    const working = await jobs.read('app', 'L-22');
+    assert.deepEqual([working!.state, limitCounts(working), working!.fixes], ['working', limitCounts(stopped), stopped!.fixes + 1]);
+    const twice = await act(served.dashboard!, 'api/jobs/app/L-22/settle', batch);
+    assert.deepEqual([twice.status, JSON.parse(twice.body).error.code], [409, 'invalid_state']);
+    await writeFile(join(env.home, 'go'), '');
     const again = await waitFor(served, 'L-22', 'needs_human', 3);
     assert.equal(again.error.code, 'gate_rounds');
     const text = await taskFile(repo, 'L-22');
@@ -757,43 +786,50 @@ test('batch at the gate round limit: the user\'s Fix of the ticked finding keeps
     assert.deepEqual(await settleEvents(jobs, 'L-22'), { batches: [offer.offer_id], entries: 0 });
     const job = (await jobs.read('app', 'L-22'))!;
     assert.equal(userActionsOf(await new GoalsRecords(jobs).job({ workspace: 'app', name: 'L-22', archived: false, job })).settle, 1);
+    // A batch at the stop reached again, answered.
+    await batchAnswered(served, jobs, 'L-22', offer, { env, started: 4 });
   } finally {
     await stop(served);
   }
 });
 
-test('batch at the gate\'s token budget: the user\'s Fix of the over-budget gate\'s finding runs and keeps the counts; a crash after its ledger was written and before its Settle is resumed by the refreshed offer (nothing left to settle), the Settle recorded once; the next round stops at gate_budget again; no gate override', async () => {
-  const env = await newEnv('ledger-batch-gate-budget', gateEnv({ SF_GATE_MAX_TOKENS: '1000' }));
+test('batch at the gate\'s token budget: the user\'s Fix of the over-budget gate\'s finding runs and keeps the counts; a crash after its ledger was written and before its Settle is carried on by sf serve\'s restart with nothing given again, the Settle recorded once; the next round stops at gate_budget again; no gate override', async () => {
+  const mark = join(temp, 'ledger-batch-gate-budget-killed');
+  const env = await newEnv('ledger-batch-gate-budget', gateEnv({ SF_GATE_MAX_TOKENS: '1000', ...batchKilledAfter('ledger', mark) }));
   const repo = await newRepo(env, 'ledger-batch-gate-budget-repo', false);
   await putTask(env, repo, 'L-23', 'Greet the reader');
+  await putTask(env, repo, 'L-24', 'Greet the reader');
   await script(env, [
     { write: { 'README.md': 'hello world\n' }, text: 'Report of iteration 1' },
+    { write: { 'README.md': 'hello reader\n' }, text: '| R1 | fixed | Reader now. |', waitFile: 'go' },
+    { write: { 'README.md': 'hello world\n' }, text: 'Report of iteration 1' },
     { delayMs: 60_000 },
-    { write: { 'README.md': 'hello reader\n' }, text: '| R1 | fixed | Reader now. |' },
   ]);
-  await reviewScript(env, [{ output: CLAUDE_CLEAN }, { output: CLAUDE_CLEAN }]);
-  await codexScript(env, [{ output: GATE_FIX, usage: { input_tokens: 1400, cached_input_tokens: 0, output_tokens: 100 } }]);
+  await reviewScript(env, [{ output: CLAUDE_CLEAN }, { output: CLAUDE_CLEAN }, { output: CLAUDE_CLEAN }]);
+  const overBudget = { output: GATE_FIX, usage: { input_tokens: 1400, cached_input_tokens: 0, output_tokens: 100 } };
+  await codexScript(env, [overBudget, overBudget]);
   let served = await serve(env);
   const jobs = new JobStore(env.state);
-  const path = 'api/jobs/app/L-23/settle';
   try {
     await call(served, 'start', { workspace: 'app', ticket: 'L-23' });
     assert.equal((await waitFor(served, 'L-23', 'needs_human', 1)).error.code, 'gate_budget');
     const stopped = await jobs.read('app', 'L-23');
     const offer = await offerOf(jobs, 'L-23');
     assert.deepEqual([offer.findings.map((finding) => [finding.problem, finding.reviewers]), offer.accept_unapplied], [[['It greets the world.', ['codex']]], 1]);
-    const settled = await act(served.dashboard!, path, { offer_id: offer.offer_id, selected_ids: [offer.findings[0]!.id] });
-    assert.equal(settled.status, 200, settled.body);
-    assert.deepEqual(limitCounts(await jobs.read('app', 'L-23')), limitCounts(stopped));
+    // The page's offer is the runner's.
+    assert.deepEqual(await servedOffer(served, 'L-23'), offer);
+    await batchCut(served, 'L-23', mark, { offer_id: offer.offer_id, selected_ids: [offer.findings[0]!.id] });
+    // The ledger holds the batch: nothing is left to settle; its Settle and its Fix are not written.
+    const [settled] = await jobs.readLedger('app', 'L-23');
+    assert.deepEqual([settled!.id, settled!.settled?.decision, settled!.settled?.batch], ['R1', 'fix', { stop_id: offer.stop_id, offer_id: offer.offer_id }]);
+    assert.deepEqual((await offerOf(jobs, 'L-23')).findings, []);
+    assert.deepEqual([await settleEvents(jobs, 'L-23'), await jobs.readFixLedger('app', 'L-23', 1)], [{ batches: [], entries: 0 }, undefined]);
+    // The pickup carries the batch on with nothing given again.
+    served = await serve(env);
     await turnsStarted(env, 2);
-    served = await crashAfterStagedFix(env, served, stopped, await jobs.readLedger('app', 'L-23'));
-    // The ledger holds the batch: the refreshed offer has nothing left and says a Fix is saved (the
-    // card's Apply the saved fix), the page's as the runner's; its batch goes on with the saved Fix.
-    const refreshed = await offerOf(jobs, 'L-23');
-    assert.deepEqual([refreshed.findings, refreshed.saved_fix], [[], true]);
-    assert.deepEqual(JSON.parse((await fetchRaw(new URL('api/jobs/app/L-23', served.dashboard!))).body).stop_findings, refreshed);
-    const resumed = await act(served.dashboard!, path, { offer_id: refreshed.offer_id, selected_ids: [] });
-    assert.deepEqual([resumed.status, JSON.parse(resumed.body)], [200, { ok: true, result: { state: 'working' } }]);
+    const working = await jobs.read('app', 'L-23');
+    assert.deepEqual([working!.state, limitCounts(working)], ['working', limitCounts(stopped)]);
+    await writeFile(join(env.home, 'go'), '');
     assert.equal((await waitFor(served, 'L-23', 'needs_human', 2)).error.code, 'gate_budget');
     assert.deepEqual((await taskFile(repo, 'L-23')).match(/^## Fix 1$/gm), ['## Fix 1']);
     assert.deepEqual([limitCounts(await jobs.read('app', 'L-23')).slice(1), (await codexLog(env)).length], [limitCounts(stopped).slice(1), 1]);
@@ -802,6 +838,10 @@ test('batch at the gate\'s token budget: the user\'s Fix of the over-budget gate
     }
     // Once, at the batch's own time and offer, though both the batch and the resumed Fix looked for it.
     assert.deepEqual(await settleEvents(jobs, 'L-23'), { batches: [offer.offer_id], entries: 0 });
+    // The same stop of another job, whose batch is answered (the gate did not run again on L-23: no finding there).
+    await call(served, 'start', { workspace: 'app', ticket: 'L-24' });
+    assert.equal((await waitFor(served, 'L-24', 'needs_human', 1)).error.code, 'gate_budget');
+    await batchAnswered(served, jobs, 'L-24', offer, { env, started: 4 });
   } finally {
     await stop(served);
   }

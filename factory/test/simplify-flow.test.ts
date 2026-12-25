@@ -12,12 +12,14 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { JobStore } from '../src/jobs.js';
 import { mrNotes } from '../src/mr-notes.js';
-import { saveRegistry } from '../src/registry.js';
 import { REVIEW_DENIED_TOOLS } from '../src/review.js';
 import { SIMPLIFY_HEADING } from '../src/rules.js';
 import { SKILL_BLOCKS_LINE } from '../src/skills.js';
 import { MAX_TASK_BYTES, writeTask } from '../src/task-file.js';
-import { assertPathDenials, call, codexLog, codexScript, FAKE_SKILLS, fakeCodex, newEnv, newRepo, putTask, reviewLog, reviewScript, runCli, script, serve, stop, task, waitFor } from './support/harness.js';
+import { CHECKPOINT_FILE } from '../src/workflow-checkpoint-schema.js';
+import { assertPathDenials, call, codexLog, codexScript, FAKE_SKILLS, fakeCodex, newEnv, newRepo, putTask, reviewLog, reviewScript, runCli, script, serve, stop, task, waitFor, wholeFlow } from './support/harness.js';
+
+wholeFlow();
 
 const ITEM = { path: 'README.md', problem: 'It greets anyone.', expected: 'Check the reader first.', severity: 'blocker' };
 const FIX = { verdict: 'fix', summary: 'Unchecked.', items: [ITEM], accepted_sensitive: [] };
@@ -56,6 +58,15 @@ function turns(ticket: string, extra: unknown[] = []): unknown[] {
 
 async function events(jobs: JobStore, ticket: string): Promise<Array<Record<string, unknown>>> {
   return (await readFile(jobs.eventsPath('app', ticket), 'utf8')).trim().split('\n').map((line) => JSON.parse(line) as Record<string, unknown>);
+}
+
+// The key of the one command of its kind the job's run carried out, as its checkpoint has it: it marks
+// the Fix the command wrote and the event it left.
+async function commandOf(jobs: JobStore, ticket: string, kind: string): Promise<string> {
+  const { continuations } = JSON.parse(await readFile(join(jobs.dir('app', ticket), CHECKPOINT_FILE), 'utf8')) as { continuations: Record<string, unknown> };
+  const keys = Object.keys(continuations).filter((key) => key.startsWith(`command:${kind}:`));
+  assert.equal(keys.length, 1, Object.keys(continuations).join());
+  return keys[0]!;
 }
 
 test('no pass: a job without review fixes, and with SF_SIMPLIFY=off one with them, goes on to MR preparation', async () => {
@@ -156,52 +167,49 @@ test('a message sent before the pass is in its prompt, though the iteration it a
   }
 });
 
-for (const [engine, settings] of [['classic', {}], ['workflow', { SF_TEST_ENGINE: 'workflow' }]] as const) {
-  test(`a list at simplify, ${engine} engine: the workflow file's skills stand in the pass's prompt; without the job's copy of one the pass fails, and the job goes on to ready`, async () => {
-    const env = await newEnv(`simplify-skills-${engine}`, { SF_REVIEW: 'on', SF_GATE: 'off', SF_SIMPLIFY: 'on', ...settings });
-    const repo = await newRepo(env, `simplify-skills-${engine}-repo`, false);
-    await saveRegistry({ workspaces: { app: { read_checkout: repo, work_checkout: repo, test_command: 'true' } } }, env.config);
-    await mkdir(join(env.config, 'workflows'), { recursive: true });
-    await writeFile(join(env.config, 'workflows', 'app.yaml'), 'schema_version: 1\nextends: classic\nsteps:\n  simplify: {skills: [prototype, tdd]}\n');
-    await putTask(env, repo, 'S-10', 'Greet the reader');
-    await putTask(env, repo, 'S-11', 'Greet the reader');
-    await script(env, [...turns('S-10'), ...turns('S-11')]);
-    await reviewScript(env, [
-      { output: FIX }, { output: CLEAN }, { output: NONE },
-      { output: FIX }, { output: CLEAN, startFile: 'review-started', waitFile: 'review' }, { output: NONE },
-    ]);
-    const served = await serve(env);
-    try {
-      const jobs = new JobStore(env.state);
-      await call(served, 'start', { workspace: 'app', ticket: 'S-10' });
-      await waitFor(served, 'S-10', 'ready_for_human_review', 2);
-      const log = await reviewLog(env);
-      assert.equal(log.length, 3);
-      const block = (name: string): string => `<skill name="${name}">\n${FAKE_SKILLS[name]}\n</skill>`;
-      assert.match(log[2]!.prompt, /^Simplification pass of ticket S-10/);
-      assert.ok(log[2]!.prompt.includes(`${SKILL_BLOCKS_LINE}\n${block('prototype')}\n\n${block('tdd')}\n\n<task_file path=".software-factory/S-10.md"`), log[2]!.prompt);
-      // Only the pass follows them.
-      assert.ok(!log[1]!.prompt.includes(FAKE_SKILLS.prototype!));
+test('a list at simplify: the workflow file\'s skills stand in the pass\'s prompt; without the job\'s copy of one the pass fails, and the job goes on to ready', async () => {
+  const env = await newEnv('simplify-skills', { SF_REVIEW: 'on', SF_GATE: 'off', SF_SIMPLIFY: 'on' });
+  const repo = await newRepo(env, 'simplify-skills-repo', false);
+  await mkdir(join(env.config, 'workflows'), { recursive: true });
+  await writeFile(join(env.config, 'workflows', 'app.yaml'), 'schema_version: 1\nextends: classic\nsteps:\n  simplify: {skills: [prototype, tdd]}\n');
+  await putTask(env, repo, 'S-10', 'Greet the reader');
+  await putTask(env, repo, 'S-11', 'Greet the reader');
+  await script(env, [...turns('S-10'), ...turns('S-11')]);
+  await reviewScript(env, [
+    { output: FIX }, { output: CLEAN }, { output: NONE },
+    { output: FIX }, { output: CLEAN, startFile: 'review-started', waitFile: 'review' }, { output: NONE },
+  ]);
+  const served = await serve(env);
+  try {
+    const jobs = new JobStore(env.state);
+    await call(served, 'start', { workspace: 'app', ticket: 'S-10' });
+    await waitFor(served, 'S-10', 'ready_for_human_review', 2);
+    const log = await reviewLog(env);
+    assert.equal(log.length, 3);
+    const block = (name: string): string => `<skill name="${name}">\n${FAKE_SKILLS[name]}\n</skill>`;
+    assert.match(log[2]!.prompt, /^Simplification pass of ticket S-10/);
+    assert.ok(log[2]!.prompt.includes(`${SKILL_BLOCKS_LINE}\n${block('prototype')}\n\n${block('tdd')}\n\n<task_file path=".software-factory/S-10.md"`), log[2]!.prompt);
+    // Only the pass follows them.
+    assert.ok(!log[1]!.prompt.includes(FAKE_SKILLS.prototype!));
 
-      await call(served, 'start', { workspace: 'app', ticket: 'S-11' });
-      const deadline = Date.now() + 40_000;
-      while (!(await exists(join(env.home, 'review-started')))) {
-        assert.ok(Date.now() < deadline, 'the second review did not start');
-        await new Promise((resolve) => setTimeout(resolve, 50));
-      }
-      const { folder } = (await events(jobs, 'S-11')).find((event) => event.type === 'skills')!;
-      await rm(join(env.state, String(folder), 'tdd'), { recursive: true });
-      await writeFile(join(env.home, 'review'), '');
-      await waitFor(served, 'S-11', 'ready_for_human_review', 2);
-      const failed = await jobs.readSimplify('app', 'S-11', 2);
-      assert.ok(failed !== undefined && 'error' in failed, JSON.stringify(failed));
-      assert.equal(failed.error, 'The simplification pass could not start: the job has no copy of the skill tdd');
-      assert.equal((await reviewLog(env)).length, 5, 'the pass had no session');
-    } finally {
-      await stop(served);
+    await call(served, 'start', { workspace: 'app', ticket: 'S-11' });
+    const deadline = Date.now() + 40_000;
+    while (!(await exists(join(env.home, 'review-started')))) {
+      assert.ok(Date.now() < deadline, 'the second review did not start');
+      await new Promise((resolve) => setTimeout(resolve, 50));
     }
-  });
-}
+    const { folder } = (await events(jobs, 'S-11')).find((event) => event.type === 'skills')!;
+    await rm(join(env.state, String(folder), 'tdd'), { recursive: true });
+    await writeFile(join(env.home, 'review'), '');
+    await waitFor(served, 'S-11', 'ready_for_human_review', 2);
+    const failed = await jobs.readSimplify('app', 'S-11', 2);
+    assert.ok(failed !== undefined && 'error' in failed, JSON.stringify(failed));
+    assert.equal(failed.error, 'The simplification pass could not start: the job has no copy of the skill tdd');
+    assert.equal((await reviewLog(env)).length, 5, 'the pass had no session');
+  } finally {
+    await stop(served);
+  }
+});
 
 test('Fix sections of an earlier job: the pass reads the Task base alone and lists every Fix, a legacy one whose pointer the Task dropped too', async () => {
   const env = await newEnv('simplify-legacy', { SF_REVIEW: 'on', SF_SIMPLIFY: 'on' });
@@ -270,8 +278,9 @@ test('suggestions: simplify_offered; Simplify writes "Fix 2: Simplify" and the l
     assert.equal(simplified.code, 0, simplified.stderr);
     await waitFor(served, 'S-5', 'ready_for_human_review', 3);
     const text = await taskFile(repo, 'S-5');
+    const command = await commandOf(jobs, 'S-5', 'simplify');
     assert.ok(text.endsWith([
-      '## Fix 2: Simplify', '', "Simplify, by the user's choice: One guard too many.", '',
+      '## Fix 2: Simplify', '', `<!-- continuation: ${command} -->`, '', "Simplify, by the user's choice: One guard too many.", '',
       "Remove or simplify each item below. Keep what the Task's goal and acceptance need, and never undo what a fixed blocker finding of the ledger established; leave an item (and say why) when it turns out to be needed.", '',
       '1. [R2, simplify] `guard.txt`: The second guard. Why: The first one covers it. (saves about 3 lines)', '',
     ].join('\n')), text);
@@ -288,7 +297,7 @@ test('suggestions: simplify_offered; Simplify writes "Fix 2: Simplify" and the l
     const job = (await jobs.read('app', 'S-5'))!;
     assert.equal(job.fixes, 2);
     const chosen = (await events(jobs, 'S-5')).find((event) => event.type === 'simplify_chosen');
-    assert.deepEqual({ ...chosen, ts: undefined }, { ts: undefined, iteration: 2, type: 'simplify_chosen', choice: 'simplify', suggestions: 1 });
+    assert.deepEqual({ ...chosen, ts: undefined }, { ts: undefined, iteration: 2, type: 'simplify_chosen', choice: 'simplify', suggestions: 1, continuation: command, effect: 'event:simplify_chosen' });
     // Applied: neither listed as not applied nor as a finding not fixed.
     const mr = (await jobs.readMrText('app', 'S-5'))!;
     assert.ok(!mr.includes(SIMPLIFY_HEADING) && !mr.includes('### Review findings not fixed'), mr);
@@ -329,7 +338,7 @@ test('gate on, Skip: the pass runs after the clean gate; sf accept prepares the 
     const record = await jobs.readSimplify('app', 'S-6', 2);
     assert.ok(record !== undefined && 'suggestions' in record && typeof record.skipped_at === 'string');
     const chosen = (await events(jobs, 'S-6')).find((event) => event.type === 'simplify_chosen');
-    assert.deepEqual({ ...chosen, ts: undefined }, { ts: undefined, iteration: 2, type: 'simplify_chosen', choice: 'skip', suggestions: 1 });
+    assert.deepEqual({ ...chosen, ts: undefined }, { ts: undefined, iteration: 2, type: 'simplify_chosen', choice: 'skip', suggestions: 1, continuation: await commandOf(jobs, 'S-6', 'accept'), effect: 'event:simplify_chosen' });
     assert.equal((await jobs.readLedger('app', 'S-6')).some((entry) => entry.reviewer === 'simplify'), false);
   } finally {
     await stop(served);
@@ -361,13 +370,13 @@ test('at SF_MAX_ITERATIONS the pass still runs and offers; Simplify is written o
   }
 });
 
-test('once per job: the pass is marked on the job before it runs; one the user moves on from (sf say) never runs again', async () => {
+test('once per job: the pass is marked on the job before it runs, and a message sent meanwhile is refused; one the user moves on from (sf say at its offer) never runs again', async () => {
   const env = await newEnv('simplify-once', { SF_REVIEW: 'on', SF_SIMPLIFY: 'on' });
   const repo = await newRepo(env, 'simplify-once-repo', false);
   await putTask(env, repo, 'S-8', 'Greet the reader');
   await script(env, turns('S-8', [{ write: { 'README.md': 'hello dear reader\n' }, text: 'Said.' }]));
-  // The pass is slow; the user goes on with sf say while it runs.
-  await reviewScript(env, [{ output: FIX }, { output: CLEAN }, { output: { summary: 's', suggestions: [{ ...SUGGESTION, ledger_ids: [] }] }, delayMs: 6000 }, { output: CLEAN }, { output: NONE }]);
+  // The pass waits until the message sent while it runs was refused.
+  await reviewScript(env, [{ output: FIX }, { output: CLEAN }, { output: { summary: 's', suggestions: [{ ...SUGGESTION, ledger_ids: [] }] }, startFile: 'pass-started', waitFile: 'pass' }, { output: CLEAN }, { output: NONE }]);
   const served = await serve(env);
   try {
     await call(served, 'start', { workspace: 'app', ticket: 'S-8' });
@@ -375,20 +384,23 @@ test('once per job: the pass is marked on the job before it runs; one the user m
     // The pass starts after two iterations and two reviews: the harness's 20 s (waitFor) for each
     // of the two iterations, so a full test run's load does not end the wait before the pass does.
     const deadline = Date.now() + 40_000;
-    while ((await reviewLog(env).catch(() => [])).length < 3) {
+    while (!(await exists(join(env.home, 'pass-started')))) {
       assert.ok(Date.now() < deadline, 'the pass did not start');
       await new Promise((resolve) => setTimeout(resolve, 100));
     }
     assert.equal((await jobs.read('app', 'S-8'))!.simplify_iteration, 2);
+    const refused = await runCli(env, ['say', 'app', 'S-8', 'Greet', 'dearly.']);
+    assert.deepEqual([refused.code, refused.stderr], [1, 'sf: The workflow engine has no route for a message here. Nothing was changed. Wait until the reviews end, then send a message.\n']);
+    await writeFile(join(env.home, 'pass'), '');
+    assert.equal((await waitFor(served, 'S-8', 'needs_human', 2)).error.code, 'simplify_offered');
     const said = await runCli(env, ['say', 'app', 'S-8', 'Greet', 'dearly.']);
     assert.equal(said.code, 0, said.stderr);
     await waitFor(served, 'S-8', 'ready_for_human_review', 3);
-    // No second pass on the clean iteration 3. The first applied nothing: the next review cancelled
-    // it (no trace), or it ended after the job moved on (an ignored event only).
+    // No second pass on the clean iteration 3; the first applied nothing.
     assert.equal((await reviewLog(env)).length, 4);
-    assert.equal(await exists(join(jobs.iterationDir('app', 'S-8', 2), 'simplify.json')), false);
-    const passed = (await events(jobs, 'S-8')).filter((event) => event.type === 'simplify');
-    assert.ok(passed.every((event) => event.iteration === 2 && event.ignored === true), JSON.stringify(passed));
+    assert.equal(await exists(join(jobs.iterationDir('app', 'S-8', 3), 'simplify.json')), false);
+    assert.deepEqual((await events(jobs, 'S-8')).filter((event) => event.type === 'simplify').map((event) => event.iteration), [2]);
+    assert.equal((await events(jobs, 'S-8')).some((event) => event.type === 'simplify_chosen'), false);
     assert.equal((await jobs.read('app', 'S-8'))!.simplify_iteration, 2);
   } finally {
     await stop(served);

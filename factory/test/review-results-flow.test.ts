@@ -7,8 +7,8 @@
 // and no round capture; a review completing after a Reset leaves nothing in the new job; each record names its
 // attempt and each round's capture its own, earlier attempts unchanged; a taken name is never replaced;
 // joint rounds with the gate and the simplification pass's offer each give theirs, and its Skip,
-// which rewrites simplify.json, none; and a sidecar that cannot be written (its directory a symbolic link) leaves the classic files,
-// verdicts and outcomes as they are without it. A Task check's result keeps its Claude session's
+// which rewrites simplify.json, none; and a sidecar that cannot be written (its directory a symbolic link) leaves the classic files
+// and verdicts as they are without it, and stops the run, which needs the step's result. A Task check's result keeps its Claude session's
 // tokens and USD (its Codex part tokens only): a manual check's ordinary failure (an invalid output, a
 // stream that fails after its result) beside its record and text; an automatic check cancelled after
 // its result, a classic write that throws and a checkout not removed, each a fail with its reason and
@@ -30,7 +30,9 @@ import { parseResult, type ReviewResult } from '../src/review-results.js';
 import { type CheckRecord, CheckStore, checkSettings, commitCheck, drainCheckAttempts, recordVerdict, runTaskCheck, TaskChecks } from '../src/task-check.js';
 import { removedAfter } from '../src/task-check-attempt.js';
 import { writeTask } from '../src/task-file.js';
-import { call, codexScript, type Env, fakeCodex, git, newEnv, newRepo, processEnv, putTask, reviewScript, runCli, script, serve, stop, waitFor } from './support/harness.js';
+import { call, codexScript, type Env, fakeCodex, git, newEnv, newRepo, processEnv, putTask, reviewScript, runCli, script, serve, stop, waitFor, wholeFlow } from './support/harness.js';
+
+wholeFlow();
 
 const ENV = { SF_REVIEW: 'on', SF_GATE: 'off', SF_SIMPLIFY: 'off' };
 const CLEAN = { verdict: 'clean', summary: 'Looks right.', items: [], accepted_sensitive: [] };
@@ -135,9 +137,10 @@ test('a failed Claude review and its retry on the same iteration are two results
     // The classic record is the retry's verdict alone.
     const review = await store(env).readReview('app', 'R-1', 1);
     assert.ok(review !== undefined && 'verdict' in review && review.verdict === 'clean');
-    // The page reads the same two.
+    // The page reads the same two, then the tests step's own.
     const job = (await store(env).read('app', 'R-1'))!;
-    assert.deepEqual((await jobReviewResults(store(env), job)).map((result) => result.attempt), results.map((result) => result.attempt));
+    const [tests] = await resultsIn(store(env).dir('app', 'R-1'), 'tests-1');
+    assert.deepEqual((await jobReviewResults(store(env), job)).map((result) => [result.step, result.attempt]), [...results.map((result) => ['claude_review', result.attempt]), ['tests', tests!.attempt]]);
   } finally {
     await stop(served);
   }
@@ -149,7 +152,7 @@ test('the last review: its first session, failed, and the second are two results
   const skill = join(env.home, 'team-review');
   await mkdir(skill, { recursive: true });
   await writeFile(join(skill, 'SKILL.md'), '---\nname: team-review\ndescription: How the team reads a change.\n---\n# Team review\n\nRead every changed line.\n');
-  await saveRegistry({ workspaces: { app: { read_checkout: repo, work_checkout: repo, last_review_skill: skill } } }, env.config);
+  await saveRegistry({ workspaces: { app: { read_checkout: repo, work_checkout: repo, test_command: 'echo all tests passed', last_review_skill: skill } } }, env.config);
   await putTask(env, repo, 'L-1', 'Greet the reader');
   await script(env, cleanTurns('L-1'));
   await reviewScript(env, [{ output: CLEAN }, { noOutput: true }, { output: ANSWER }]);
@@ -292,7 +295,7 @@ test('a taken name is never replaced: a write tries a fresh id up to three times
   assert.deepEqual((await readdir(dir)).filter((name) => name.endsWith('.tmp')), []);
 });
 
-test('a sidecar that cannot be written changes no classic file, verdict or outcome: the same review.json, events and state as a job whose result was written', async () => {
+test('a sidecar that cannot be written changes no classic file or verdict: the same review.json and review event as a job whose result was written; the run goes no further without the step\'s result and stops at workflow_result_mismatch', async () => {
   const env = await newEnv('results-shadow-failure', ENV);
   const repo = await newRepo(env, 'results-shadow-failure-repo', false);
   await putTask(env, repo, 'S-1', 'Greet the reader');
@@ -311,7 +314,8 @@ test('a sidecar that cannot be written changes no classic file, verdict or outco
     await rename(dir, `${dir}.real`);
     await symlink(`${dir}.real`, dir);
     await writeFile(join(env.home, 's2'), '');
-    await waitFor(served, 'S-2', 'ready_for_human_review', 1);
+    const { error } = await waitFor(served, 'S-2', 'needs_human', 1);
+    assert.deepEqual([error.code, error.message], ['workflow_result_mismatch', 'Workflow result does not match the current attempt.']);
     // The job's runner logs the gap: one fixed line, nothing of the failure itself.
     const log = await readFile(join(store(env).dir('app', 'S-2'), 'runner.log'), 'utf8');
     assert.deepEqual(log.split('\n').filter((line) => GAP.test(line)), ['review results: app/S-2: claude_review: an attempt\'s result could not be recorded; the classic outcome stands']);
@@ -324,14 +328,15 @@ test('a sidecar that cannot be written changes no classic file, verdict or outco
     assert.equal((await store(env).readReview('app', 'S-2', 1))?.result_attempt, undefined);
     const [first] = await roundsIn(store(env).iterationDir('app', 'S-1', 1));
     assert.deepEqual([first!.children.claude_review.gap, first!.children.claude_review.result_attempt], [null, (await store(env).readReview('app', 'S-1', 1))?.result_attempt]);
-    // The same classic outcome as S-1's: review.json (but its times and its attempt's reference),
-    // the event types and the states.
+    // The same classic record as S-1's: review.json (but its times and its attempt's reference), and
+    // the event types and the states up to the review, where S-1 goes on and S-2 stops.
     const strip = (record: unknown): unknown => ({ ...(record as Record<string, unknown>), started_at: undefined, ended_at: undefined, result_attempt: undefined });
     assert.deepEqual(strip(await store(env).readReview('app', 'S-2', 1)), strip(await store(env).readReview('app', 'S-1', 1)));
     const kinds = async (ticket: string): Promise<string[]> => (await readFile(store(env).eventsPath('app', ticket), 'utf8')).trim().split('\n')
       .map((line) => JSON.parse(line) as { type?: string; state?: { to: string } })
       .filter((event) => event.type === 'review' || event.state !== undefined).map((event) => event.state?.to ?? `review:${(event as { verdict?: string }).verdict}`);
-    assert.deepEqual(await kinds('S-2'), await kinds('S-1'));
+    const written = await kinds('S-1');
+    assert.deepEqual(await kinds('S-2'), [...written.slice(0, written.indexOf('review:clean') + 1), 'needs_human']);
     // The page leaves the linked directory out and still loads.
     assert.deepEqual(await jobReviewResults(store(env), (await store(env).read('app', 'S-2'))!), []);
   } finally {

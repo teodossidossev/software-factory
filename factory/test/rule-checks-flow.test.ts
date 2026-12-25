@@ -18,7 +18,9 @@ import { type RoundInput, roundOutcome } from '../src/round.js';
 import { BUILTIN_MESSAGES, checkIteration, checksFile, type RuleChecks } from '../src/rule-checks.js';
 import { normsFile } from '../src/norms.js';
 import { writeTask } from '../src/task-file.js';
-import { call, codexLog, codexScript, type Env, fakeCodex, newEnv, newRepo, reviewLog, reviewScript, runCli, script, serve, stop, turnsStarted, waitFor } from './support/harness.js';
+import { call, codexLog, codexScript, type Env, fakeCodex, newEnv, newRepo, reviewLog, reviewScript, runCli, script, serve, stop, turnsStarted, waitFor, wholeFlow } from './support/harness.js';
+
+wholeFlow();
 
 const CLEAN = { verdict: 'clean', summary: 'Looks right.', items: [], accepted_sensitive: [] };
 const FIX = { verdict: 'fix', summary: 'One thing.', items: [{ path: 'README.md', problem: 'It greets the world.', expected: 'It greets the reader.', severity: 'major' }], accepted_sensitive: [] };
@@ -227,7 +229,7 @@ async function disputed(name: string, ticket: string, after: unknown[]): Promise
     { text: '| R1 | contested | The TODO is the Task\'s own marker at a.ts:1 |' },
     ...after,
   ]);
-  await reviewScript(env, [{ output: CLEAN }, { output: CLEAN }, { output: CLEAN }]);
+  await reviewScript(env, [{ output: CLEAN }, { output: CLEAN }]);
   const served = await serve(env);
   await call(served, 'start', { workspace: 'app', ticket });
   const stopped = await waitFor(served, ticket, 'needs_human', 2);
@@ -237,14 +239,14 @@ async function disputed(name: string, ticket: string, after: unknown[]): Promise
   return { env, repo, jobs, served };
 }
 
-test('RD-4: a contested rule finding the rule finds again stops on review_disputed; Accept risk drops it in the next round', async () => {
+test('RD-4: a contested rule finding the rule finds again stops on review_disputed; Accept risk of it, the only finding, goes on to ready with no new review', async () => {
   const { env, jobs, served } = await disputed('rules-dispute', 'RC-7', [mrTurn('RC-7')]);
   try {
     const settled = await runCli(env, ['settle', 'app', 'RC-7', 'R1', 'accept', 'The', 'marker', 'stays.']);
     assert.equal(settled.code, 0, settled.stderr);
     await waitFor(served, 'RC-7', 'ready_for_human_review', 2);
-    // The review ran again; the rule still finds a.ts, but the accepted risk is not raised.
-    assert.equal((await reviewLog(env)).length, 3);
+    // No review runs again: the last round's checks, which found a.ts, stay as they were.
+    assert.equal((await reviewLog(env)).length, 2);
     assert.deepEqual((await ledgerRows(jobs, 'RC-7')).map((row) => row.slice(0, 4)), [['R1', 'a.ts', "Breaks the workspace's rule no-todo.", 'accepted_risk']]);
     assert.equal((await jobs.readMeta('app', 'RC-7', 2)).rule_checks?.findings.length, 1);
   } finally {

@@ -98,7 +98,7 @@ export interface ControlTurns {
   quickFixInRunner(workspaceName: string, ticket: string, message: string): Promise<{ state: JobState; queued: boolean }>;
   fix(current: Job, content: string, options?: FixOptions, note?: DecisionNote): Promise<{ iteration: number; check_after_minutes: number }>;
   imagesLine(job: Job): { dir: string; names: string[] } | undefined;
-  sayInRunner(workspaceName: string, ticket: string, message: string): Promise<{ state: JobState; queued: boolean }>;
+  sayInRunner(workspaceName: string, ticket: string, message: string, reopens?: { id: string; note: string }): Promise<{ state: JobState; queued: boolean }>;
   session(job: Job, workspace: Workspace): ImplementerSession;
   withChange(prompt: string, ticket: string, change: { diff: string | undefined } | undefined): string;
 }
@@ -676,7 +676,7 @@ export class ControlPart {
           return {};
         });
       case 'say':
-        return this.#peers.turns.sayInRunner(workspace, ticket, request.message);
+        return this.#peers.turns.sayInRunner(workspace, ticket, request.message, request.reopens);
       case 'quick_fix':
         return this.#peers.turns.quickFixInRunner(workspace, ticket, request.message);
       case 'fix':

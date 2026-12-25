@@ -6,7 +6,7 @@ import { FactoryError } from '../errors.js';
 import { checkBranchFree } from '../handoff.js';
 import { type Job, type JobState, now, statesWith } from '../jobs.js';
 import { checkLastReviewSend, dismissShownComments, sendShownComments } from '../last-review-choices.js';
-import { heldBackNote } from '../ledger.js';
+import { heldBackNote, type LedgerEntry, reopenedNote, settle } from '../ledger.js';
 import { factoryPrompt, quickFixNote } from '../prompts.js';
 import { quickFixBaseline, quickFixRecord, withoutQuickFix } from '../quick-fix.js';
 import { DENIED_TOOLS } from '../rules.js';
@@ -24,8 +24,8 @@ import { guardedChange, refuseAtHookStop } from './workflow-hook-holds.js';
 import { quickFixLimits } from './workflow-step-model.js';
 import { refuseConflictHold } from '../turn-admission.js';
 import { sayEvidence } from './continuation-effects.js';
-import { journaledEvent, journaledJobWrite, journalOf } from './continuation-journal.js';
-import { planSay, recordSay } from '../user-actions.js';
+import { journaledEvent, journaledJobWrite, journaledLedger, journalOf } from './continuation-journal.js';
+import { planSay, recordSay, recordSettle } from '../user-actions.js';
 import { atHeldStep, heldPreparation, rerunHeldRound } from './agent-holds.js';
 import { atGuardedStop } from './workflow-guarded-decisions.js';
 import type { TurnsPeers } from './turns.js';
@@ -42,6 +42,26 @@ const quickFixBegun = (job: Job): boolean => journalOf(job) !== undefined && job
 // Whether a quick fix's replay (in its continuation's journal) goes on as an ordinary message, with a full review: at a stop (its
 // Ask for changes failed, or its turn did), or working without the record, which such a replay took off before it was cut off itself.
 const asMessage = (job: Job): boolean => journalOf(job) !== undefined && (job.state === 'needs_human' || (job.state === 'working' && job.quick_fix === undefined));
+
+// The risk the arbiter accepted that a message reopens (ReviewsPart.settle), with the user's note.
+interface Reopens { id: string; note: string }
+
+// Whether a message answers the Fix round limit's stop: the job's own, or, for a replay that finds the job
+// moved on to working, the one its continuation's journal was staged at.
+async function atIterationLimit(job: Job): Promise<boolean> {
+  if (job.state === 'needs_human' && job.error?.code === 'iteration_limit') return true;
+  const journal = journalOf(job);
+  return journal !== undefined && (await journal.store.load())?.continuations?.[journal.key]?.original_stop.code === 'iteration_limit';
+}
+
+// The ledger as a message that reopens a risk leaves it: the entry settled by the user as a fix, asked at the job's iteration, so the
+// Report of the message's turn answers it. An entry the same message reopened before a cut stays as it is. Refused with settle's reason.
+function reopenedLedger(ledger: LedgerEntry[], { id, note }: Reopens, iteration: number): LedgerEntry[] {
+  if (ledger.some((entry) => entry.id === id && entry.status === 'user_fix' && entry.asked === iteration)) return ledger;
+  const settled = settle(ledger, id, 'fix', note, now());
+  if (typeof settled === 'string') throw new FactoryError('invalid_state', settled);
+  return settled.map((entry) => (entry.id === id ? { ...entry, asked: iteration } : entry));
+}
 
 // What the user's turns call of the Implementer's turns.
 export interface UserTurnsHost {
@@ -155,19 +175,26 @@ export class UserTurns {
   // with the turn's transition; after iteration_limit it carries the findings the
   // refused Fix held back (heldBackNote), which the turn's Report answers as a Fix section's. Go on at a
   // guarded launch's hold of MR preparation prepares the MR again (agent-holds.ts's heldPreparation). A
-  // message ends a quick fix: its record goes, and the next iteration gets a review round.
-  async sayInRunner(workspaceName: string, ticket: string, message: string): Promise<{ state: JobState; queued: boolean }> {
+  // message ends a quick fix: its record goes, and the next iteration gets a review round. reopens: the message
+  // reopens a risk the arbiter accepted (sf settle fix): it carries the entry, and the ledger is written before it goes.
+  // That runs only in its continuation's journal, which makes the ledger's change and the message one piece of work across a cut.
+  // Outside one (a run pinned to the classic engine after the command checked it) it is refused before anything is read or written.
+  async sayInRunner(workspaceName: string, ticket: string, message: string, reopens?: Reopens): Promise<{ state: JobState; queued: boolean }> {
+    if (reopens !== undefined && journalOf({ workspace: workspaceName, ticket }) === undefined) {
+      throw new FactoryError('invalid_state', 'The run is on the classic engine now. Nothing was changed. Send sf settle again.');
+    }
     const held = await this.#store.jobs.read(workspaceName, ticket);
     refuseConflictHold(held); // checked again as the runner takes it: a queued Go on or Say neither pins the run nor starts work
     const retry = (await heldPreparation(this.#store.jobs, held, message)) ? this.#peers.mr.retryMrInRunner : undefined;
-    return retry === undefined ? this.#userTurn(workspaceName, ticket, message, false) : { ...(await retry.call(this.#peers.mr, workspaceName, ticket)), queued: false };
+    return retry === undefined ? this.#userTurn(workspaceName, ticket, message, false, reopens) : { ...(await retry.call(this.#peers.mr, workspaceName, ticket)), queued: false };
   }
 
   // The user's turn of sf say or, with asked, of sf quickfix. The quick fix's record is read on the
   // job as the user had it, before Ask for changes and #reopen change it, and written with the turn's
   // transition, before the turn is sent; in a continuation's journal with the first of those changes,
-  // which takes its baseline away, so a replay goes on with it.
-  #userTurn(workspaceName: string, ticket: string, message: string, asked: boolean): Promise<{ state: JobState; queued: boolean }> {
+  // which takes its baseline away, so a replay goes on with it. A message's reopens is checked before
+  // anything is written, and its ledger written after every check of the message, right before it goes.
+  #userTurn(workspaceName: string, ticket: string, message: string, asked: boolean, reopens?: Reopens): Promise<{ state: JobState; queued: boolean }> {
     return lockedJob(this.#locks, { workspace: workspaceName, ticket }, async () => {
       let job = await this.#store.job(workspaceName, ticket);
       const quick = asked && !asMessage(job);
@@ -186,7 +213,11 @@ export class UserTurns {
       // A message at a limit stop, or a new request to a job ready for review or handed over (its Ask for changes stopped and finished here by its replay too).
       const code = job.state === 'needs_human' ? job.error?.code ?? '' : '';
       const restarts = LIMIT_STOPS.includes(code) || job.state === 'ready_for_human_review' || job.state === 'handed_over' || (code === 'ask_interrupted' && journalOf(job) !== undefined);
-      const note = job.state === 'needs_human' && job.error?.code === 'iteration_limit' ? heldBackNote(await this.#store.jobs.readLedger(workspaceName, ticket), job.iteration) : '';
+      const readLedger = (): Promise<LedgerEntry[]> => this.#store.jobs.readLedger(workspaceName, ticket);
+      const reopened = reopens === undefined ? undefined : reopenedLedger(await readLedger(), reopens, job.iteration);
+      // The held-back findings have a reopened risk among them; elsewhere the message carries that one alone.
+      const note = (await atIterationLimit(job)) ? heldBackNote(reopened ?? (await readLedger()), job.iteration)
+        : reopens !== undefined && reopened !== undefined ? reopenedNote(reopened, reopens.id, job.iteration) : '';
       const restart: Pick<Job, 'stalled_fixes' | 'gate_stalled' | 'gate_budget_from'> = restarts ? { stalled_fixes: 0, gate_stalled: 0, gate_budget_from: job.gate_tokens } : {};
       const workspace = this.#sessions.live.get(`${workspaceName}/${ticket}`)?.workspace ?? (await this.#settings.resolve(workspaceName));
       const record = !quick ? undefined : quickFixBegun(job) ? job.quick_fix : await quickFixRecord(job, workspace.workCheckout, await this.#store.jobs.readMeta(workspaceName, ticket, job.iteration));
@@ -260,12 +291,22 @@ export class UserTurns {
       // turn stopped before its session started) gets the Fix whole before the message.
       const fixBlock = await pendingFixBlock(this.#store.jobs, job);
       const withFix = fixBlock === undefined ? text : `${fixBlock}\n\n${text}`;
-      // The user's own message (a planner note or last review comments they sent too); the held-back note goes in it on their behalf.
+      if (reopens !== undefined) await this.#writeReopened(job, reopens);
+      // The user's own message (a planner note or last review comments they sent too); the note of the findings goes in it on their behalf.
       // With the Fix before it, the user's text is recorded as said: the Stream shows it whole and nothing of the frame.
       if (!quick) await planSay(workspaceName, ticket, job.iteration, said, free); // in a continuation's journal, staged before the message goes
       session.send(factoryPrompt(this.#host.withChange(withFix, ticket, change), ticket, job.iteration + 1, this.#host.imagesLine(job), job.base_commit, workspace.testCommand !== undefined), DENIED_TOOLS, undefined, 'user', fixBlock === undefined ? undefined : text, sayEvidence());
       if (!quick) await recordSay(this.#store.jobs, workspaceName, ticket, job.iteration, said, free);
       return { state: job.state, queued };
     });
+  }
+
+  // The reopened risk written, from the ledger as it is by then (a saved Fix that went first changed it), and the user's settlement
+  // recorded: each once, by its continuation's journal (sayInRunner).
+  async #writeReopened(job: Job, reopens: Reopens): Promise<void> {
+    const { jobs } = this.#store;
+    const { workspace, ticket, iteration } = job;
+    const { ledger } = await journaledLedger(jobs, job, 'settle', async () => ({ ledger: reopenedLedger(await jobs.readLedger(workspace, ticket), reopens, iteration) }));
+    await recordSettle(jobs, workspace, ticket, iteration, ledger, reopens.id);
   }
 }

@@ -18,6 +18,7 @@ import { Execution } from '../src/execution.js';
 import { Core } from '../src/execution/core.js';
 import { acceptNote } from '../src/accepted-findings.js';
 import { arbitrationOutstanding, finishNotices, type NoticeSender, recoverArbitrationNotices, type ArbiterResolve, type ArbiterSession, WorkflowArbiter } from '../src/execution/workflow-arbiter.js';
+import { ReviewsPart, type ReviewsPeers } from '../src/execution/reviews.js';
 import type { SessionOutcome } from '../src/execution/workflow-agent-launch.js';
 import { freezeDecisionBatches } from '../src/execution/workflow-confirmation.js';
 import { consumeAnswer, continueWith } from '../src/execution/workflow-decision-continue.js';
@@ -26,12 +27,13 @@ import { WorkflowDispatch, type WorkflowSide } from '../src/execution/workflow-d
 import { checkpointStore, WorkflowRecovery, type WorkflowPorts } from '../src/execution/workflow-dispatch-recovery.js';
 import { questionResult, recordImplementerResult } from '../src/implementer-results.js';
 import { type Job, JobStore } from '../src/jobs.js';
-import { call, newEnv, newRepo, putTask, reviewScript, runCli, script, serve, stop, waitFor } from './support/harness.js';
+import { eventsOf, exists, gateEnv, until } from './support/gate.js';
+import { call, codexScript, newEnv, newRepo, putTask, reviewScript, runCli, script, serve, stop, waitFor } from './support/harness.js';
 import { type LedgerEntry, settle } from '../src/ledger.js';
 import { Redactor } from '../src/redact.js';
 import { canonicalResultPath, writeResultAt } from '../src/review-result-store.js';
 import { type HeldLock, tryLock } from '../src/pid-lock.js';
-import type { Workspace } from '../src/registry.js';
+import { saveRegistry, type Workspace } from '../src/registry.js';
 import type { ReviewItem } from '../src/review.js';
 import { attemptId, metricsOf, verdictResult } from '../src/review-results.js';
 import { lockPath } from '../src/runner.js';
@@ -1353,4 +1355,127 @@ test('sf settle fix reopens a risk the arbiter accepted at ready_for_human_revie
   } finally {
     await stop(served);
   }
+});
+
+// A review's or a gate's verdict with these findings, each [path, more], and an Implementer turn that writes README.md.
+const found = (...items: Array<[string, Record<string, unknown>?]>) => ({
+  output: { verdict: items.length === 0 ? 'clean' : 'fix', summary: 'Read.', items: items.map(([path, more]) => ({ path, problem: `${path} greets anyone.`, expected: 'Check the reader first.', severity: 'major', ...more })), accepted_sensitive: [] },
+});
+const turnOf = (greeting: string, ...rows: string[]) => ({ write: { 'README.md': `${greeting}\n` }, text: rows.map((row) => `| ${row} |`).join('\n') });
+const drafted = (ticket: string) => ({ write: { [`.software-factory/${ticket}.mr.md`]: mrText(`feat(${ticket}): Greet the reader`) }, text: 'prepared' });
+
+// A job claimed on the workflow engine, at its stop of the code or, without one, ready, with a risk
+// the arbiter accepted in iteration 1 in the ledger (id) and its acceptance in the log.
+async function acceptedOnWorkflow(name: string, ticket: string, id: string, options: { code?: string; turns: unknown[]; reviews: unknown[]; gates?: unknown[]; extra?: Record<string, string> }) {
+  const env = await newEnv(name, { ...(options.gates === undefined ? { SF_REVIEW: 'on' } : gateEnv()), ...options.extra });
+  const engines = join(env.state, 'workspace-engines');
+  await mkdir(engines, { recursive: true, mode: 0o700 });
+  const history = [{ mode: 'workflow', revision: 1, at: '2026-12-14T10:00:00.000Z', actor: 'user', via: 'cli', canaries: ['C-1@2026-12-12T10:00:00.000Z', 'C-2@2026-12-12T10:00:00.000Z'] }];
+  await writeFile(join(engines, 'app.json'), JSON.stringify({ schema_version: 1, workspace: 'app', mode: 'workflow', revision: 1, history }), { mode: 0o600 });
+  const repo = await newRepo(env, `${name}-repo`, false);
+  await saveRegistry({ workspaces: { app: { read_checkout: repo, work_checkout: repo, test_command: 'echo all tests passed' } } }, env.config);
+  await putTask(env, repo, ticket, 'Greet the reader');
+  await script(env, options.turns);
+  await reviewScript(env, options.reviews);
+  await (options.gates === undefined ? undefined : codexScript(env, options.gates));
+  const jobs = new JobStore(env.state);
+  const served = await serve(env);
+  try {
+    await call(served, 'start', { workspace: 'app', ticket });
+    const job = await waitFor(served, ticket, options.code === undefined ? 'ready_for_human_review' : 'needs_human');
+    assert.equal(job.error?.code, options.code);
+    await until('the runner to end', async () => !(await exists(lockPath(jobs.dir('app', ticket)))));
+    const risk = ledgerEntry(id, 'accepted_risk', 'major', {
+      path: 'README.md', problem: 'It greets the world.', settled: { decision: 'accept', note: 'Accepted over review_churn in iteration 1.', at: STARTED, by: 'arbiter', reason: 'Only a rare edge.', resolution: 'f'.repeat(64) },
+    });
+    await jobs.writeLedger('app', ticket, [...(await jobs.readLedger('app', ticket)).filter((entry) => entry.id !== id), risk]);
+    await jobs.appendEvent('app', ticket, { ts: STARTED, iteration: 1, type: 'workflow_arbitration', resolution_id: 'f'.repeat(64), request_id: 'e'.repeat(64), category: 'cap_reached', action: 'accept', waived_ids: [id], reason: 'Only a rare edge.' });
+    return { env, jobs, served, iteration: (await jobs.read('app', ticket))!.iteration };
+  } catch (error) {
+    await stop(served);
+    throw error;
+  }
+}
+
+// sf settle fix of the risk, taken with its answer; the prompt of the one message it became.
+async function reopenedBy(current: Awaited<ReturnType<typeof acceptedOnWorkflow>>, ticket: string, id: string): Promise<string> {
+  const settled = await runCli(current.env, ['settle', 'app', ticket, id, 'fix', 'Greet', 'the', 'reader.']);
+  assert.equal(settled.code, 0, settled.stdout + settled.stderr);
+  assert.match(settled.stdout, /state: working/);
+  assert.match(settled.stdout, /status: user_fix/);
+  await waitFor(current.served, ticket, 'ready_for_human_review', current.iteration + 1);
+  const log = await eventsOf(current.env, ticket);
+  // The arbiter's Accept, the user's settlement and the message, each once; the run stays on its workflow.
+  assert.deepEqual(log.filter((each) => each.type === 'workflow_arbitration').map((each) => each.waived_ids), [[id]]);
+  assert.deepEqual(log.filter((each) => each.type === 'user_action').map((each) => [each.action, each.id, each.decision]), [['settle', id, 'fix'], ['say', undefined, undefined]]);
+  assert.equal((await current.jobs.read('app', ticket))!.workflow_superseded, undefined);
+  const [prompt, ...others] = log.filter((each) => typeof each.prompt === 'string' && each.say !== undefined).map((each) => String(each.prompt));
+  assert.deepEqual(others, []);
+  return prompt!;
+}
+
+const reopenedPrompt = (id: string, iteration: number): string =>
+  `The user reopened ${id}, a risk the arbiter accepted, to fix.\n\nFix this finding, and answer it in the Report's \`## Fix ${iteration} items\` table, as for a Fix section:\n- [${id}, major] \`README.md\`: It greets the world.`;
+
+test('on the workflow engine, sf settle fix reopens a risk the arbiter accepted at ready_for_human_review as a message: its turn has the finding with the note, the Report answers it and the job gets ready again; a risk the user accepted is refused', async () => {
+  const current = await acceptedOnWorkflow('reopen-ready', 'A-1', 'R1', { turns: [turnOf('hello world'), drafted('A-1'), turnOf('hello reader', 'R1 | fixed | The reader now.'), drafted('A-1')], reviews: [found(), found()] });
+  const { env, jobs, served } = current;
+  try {
+    const own = ledgerEntry('R2', 'accepted_risk', 'major', { settled: { decision: 'accept', note: 'Mine.', at: STARTED } });
+    await jobs.writeLedger('app', 'A-1', [...await jobs.readLedger('app', 'A-1'), own]);
+    const refused = await runCli(env, ['settle', 'app', 'A-1', 'R2', 'fix']);
+    assert.equal(refused.code, 1);
+    assert.ok(refused.stderr.includes('R2 is no risk the arbiter accepted: sf settle needs needs_human; the job is ready_for_human_review.'), refused.stderr);
+    const prompt = await reopenedBy(current, 'A-1', 'R1');
+    assert.ok(prompt.startsWith(reopenedPrompt('R1', 1)), prompt);
+    assert.match(prompt, /The user decided: fix\. Greet the reader\./);
+    assert.deepEqual((await jobs.readLedger('app', 'A-1')).map((each) => [each.id, each.status, each.asked]), [['R1', 'fixed', 1], ['R2', 'accepted_risk', 1]]);
+  } finally {
+    await stop(served);
+  }
+});
+
+test('on the workflow engine, sf settle fix reopens a risk the arbiter accepted at a review_churn stop: its turn has the finding with the note, the Report answers it and the job gets ready', async () => {
+  // The gate's finding is contested, and the Fix is blamed for what the gate finds next.
+  const current = await acceptedOnWorkflow('reopen-churn', 'A-1', 'R1', {
+    code: 'review_churn', reviews: [found(), found(), found()], gates: [found(['README.md']), found(['b.txt', { problem: 'The Fix broke b.', caused_by: 'R1' }]), found()],
+    turns: [turnOf('hello world'), turnOf('hello all', 'R1 | contested | The reader is checked at README.md:1'), turnOf('hello reader', 'R1 | fixed | The reader now.'), drafted('A-1')],
+  });
+  try {
+    assert.equal(current.iteration, 2);
+    const prompt = await reopenedBy(current, 'A-1', 'R1');
+    assert.ok(prompt.startsWith(reopenedPrompt('R1', 2)), prompt);
+    assert.match(prompt, /The user decided: fix\. Greet the reader\./);
+    const reopened = (await current.jobs.readLedger('app', 'A-1')).find((entry) => entry.id === 'R1')!;
+    assert.deepEqual([reopened.status, reopened.asked, reopened.response, reopened.settled?.by], ['fixed', 2, 'The reader now.', undefined]);
+  } finally {
+    await stop(current.served);
+  }
+});
+
+test('on the workflow engine, sf settle fix of a risk the arbiter accepted at the Fix round limit: the turn has it once, among the findings the limit held back', async () => {
+  const current = await acceptedOnWorkflow('reopen-limit', 'A-1', 'R9', {
+    code: 'iteration_limit', reviews: [found(['README.md']), found(['a.txt']), found()], extra: { SF_MAX_ITERATIONS: '1' },
+    turns: [turnOf('hello world'), turnOf('hello all', 'R1 | fixed | Done.'), turnOf('hello reader', 'R2 | fixed | Done.', 'R9 | fixed | The reader now.'), drafted('A-1')],
+  });
+  try {
+    const prompt = await reopenedBy(current, 'A-1', 'R9');
+    assert.ok(prompt.startsWith('The user reopened R9, a risk the arbiter accepted, to fix.\n\nThe factory held back Fix 2 at the Fix round limit.'), prompt);
+    assert.deepEqual([...prompt.matchAll(/^- \[(R\d+), major\]/gm)].map(([, id]) => id), ['R2', 'R9']);
+    assert.match(prompt, /^- \[R9, major\] `README\.md`: It greets the world\..* The user decided: fix\. Greet the reader\.$/m);
+    assert.ok(!prompt.includes('Fix this finding,'), 'no second note');
+    assert.deepEqual((await current.jobs.readLedger('app', 'A-1')).map((each) => [each.id, each.status]), [['R1', 'fixed'], ['R2', 'fixed'], ['R9', 'fixed']]);
+  } finally {
+    await stop(current.served);
+  }
+});
+
+test('on the workflow engine, a reopening whose message the workflow answers with a stop of its own reopens nothing: the settlement answers accepted_risk', async () => {
+  const risk = ledgerEntry('R1', 'accepted_risk', 'major', { settled: { decision: 'accept', note: 'n', at: STARTED, by: 'arbiter', reason: 'Rare.', resolution: 'f'.repeat(64) } });
+  const { core } = await world('app', { ledger: [risk, ledgerEntry('R2', 'escalated')] });
+  const asked: unknown[] = [];
+  const control = { request: async (...args: unknown[]) => (asked.push(args), { state: 'needs_human', decision: 'cost_cap' }) };
+  const reviews = new ReviewsPart(core, core, core, core, core, core, { control } as unknown as ReviewsPeers);
+  assert.deepEqual(await reviews.settle('app', 'T-1', 'R1', 'fix', 'Greet the reader.'), { state: 'needs_human', id: 'R1', status: 'accepted_risk', waiting: ['R2'] });
+  assert.deepEqual(asked, [['app', 'T-1', { kind: 'say', message: 'The user reopened R1, a risk the arbiter accepted, to fix.', reopens: { id: 'R1', note: 'Greet the reader.' } }]]);
 });

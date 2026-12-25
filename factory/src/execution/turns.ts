@@ -713,8 +713,8 @@ export class TurnsPart {
     return this.#user.quickFixInRunner(workspaceName, ticket, message);
   }
 
-  sayInRunner(workspaceName: string, ticket: string, message: string): Promise<{ state: JobState; queued: boolean }> {
-    return this.#user.sayInRunner(workspaceName, ticket, message);
+  sayInRunner(workspaceName: string, ticket: string, message: string, reopens?: { id: string; note: string }): Promise<{ state: JobState; queued: boolean }> {
+    return this.#user.sayInRunner(workspaceName, ticket, message, reopens);
   }
 
   // The ports a stop's decision request is staged with (requestHold).

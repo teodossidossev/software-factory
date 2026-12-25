@@ -236,13 +236,14 @@ export async function ownedRequest(jobDir: string, requestId: string | undefined
 export type ReplayContinuation = (job: Job, key: string, request: Exclude<RunnerRequest, { kind: 'turn' }>) => Promise<unknown>;
 
 // The native command a continuation re-issues (Retry review by its key, a Say, or the quick fix it is,
-// with its own held message); none for an answer's own, which resumeDecisions carries on.
-function replayRequest(key: string, record: ContinuationRecord, held: { message: string; kind: 'say' | 'quick_fix' } | undefined): Exclude<RunnerRequest, { kind: 'turn' }> | undefined {
+// with its own held message and the accepted risk that message reopens, if any); none for an answer's
+// own, which resumeDecisions carries on.
+function replayRequest(key: string, record: ContinuationRecord, held: Awaited<ReturnType<typeof heldSay>>): Exclude<RunnerRequest, { kind: 'turn' }> | undefined {
   if (reviewsAgain(key)) {
     return { kind: 'review' };
   }
   if (record.action === 'say') {
-    return held === undefined ? undefined : { kind: held.kind, message: held.message };
+    return held === undefined ? undefined : { kind: held.kind, message: held.message, ...(held.reopens !== undefined ? { reopens: held.reopens } : {}) };
   }
   return record.action === 'accept' || record.action === 'skip' ? { kind: 'accept' } : record.action === 'simplify' || record.action === 'retry' ? { kind: record.action } : undefined;
 }

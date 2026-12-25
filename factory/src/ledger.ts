@@ -631,8 +631,8 @@ export function userFixItems(ledger: LedgerEntry[], fix: number): { items: FixIt
 }
 
 // The findings a Fix refused at the Fix round limit held back: the open and user_fix entries the
-// refused round asked (asked === fix), each as its Fix item line, with how to answer them; ''
-// when there are none. The user's next message carries it.
+// refused round asked (asked === fix), and a risk that the message reopens, asked at the same fix;
+// each as its Fix item line, with how to answer them; '' when there are none. The user's next message carries it.
 export function heldBackNote(ledger: LedgerEntry[], fix: number): string {
   const held = ledger.filter((entry) => (entry.status === 'open' || entry.status === 'user_fix') && entry.asked === fix);
   if (held.length === 0) {
@@ -640,6 +640,13 @@ export function heldBackNote(ledger: LedgerEntry[], fix: number): string {
   }
   const lead = `The factory held back Fix ${fix} at the Fix round limit. Fix these findings unless the message above says otherwise, and answer each in the Report's \`## Fix ${fix} items\` table, as for a Fix section:`;
   return [lead, ...held.map((entry) => `- ${fixItemLine(userFixItem(entry))}`)].join('\n');
+}
+
+// The note of a message that reopens a risk the arbiter accepted: the entry id of the ledger, reopened
+// there as user_fix already, as its Fix item line, with how to answer it in the Report.
+export function reopenedNote(ledger: LedgerEntry[], id: string, fix: number): string {
+  const lead = `Fix this finding, and answer it in the Report's \`## Fix ${fix} items\` table, as for a Fix section:`;
+  return [lead, ...ledger.filter((entry) => entry.id === id).map((entry) => `- ${fixItemLine(userFixItem(entry))}`)].join('\n');
 }
 
 // What is left for the user to settle: escalated entries and contests a reviewer disputed.

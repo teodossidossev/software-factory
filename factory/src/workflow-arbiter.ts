@@ -513,6 +513,10 @@ export function reopensArbiterRisk(ledger: readonly LedgerEntry[], id: string, s
   return reopened;
 }
 
+// What the user's sf settle fix of a risk the arbiter accepted says: the summary of its Fix
+// (reopenedFix), and the message it is sent as on the workflow engine (ReviewsPart.settle).
+export const reopenedMessage = (id: string): string => `The user reopened ${id}, a risk the arbiter accepted, to fix.`;
+
 // The Fix of a risk the arbiter accepted, reopened by the user's sf settle fix (the ledger written
 // with it as user_fix): the other entries a Fix carries (userFixItems) and the reopened one always,
 // though a Fix of this iteration listed it already; the ledger with each of them asked now.
@@ -521,7 +525,7 @@ export function reopenedFix(ledger: LedgerEntry[], iteration: number, id: string
   const reopened = ledger.find((entry) => entry.id === id)!;
   const items = pending.items.some((item) => item.id === id) ? pending.items : [...pending.items, { id, item: entryItem(reopened), userNote: reopened.settled?.note ?? '' }];
   const asked = pending.ledger.map((entry) => (entry.id === id ? { ...entry, asked: iteration } : entry));
-  return { content: fixContent(`The user reopened ${id}, a risk the arbiter accepted, to fix.`, items, 'the user'), ledger: asked };
+  return { content: fixContent(reopenedMessage(id), items, 'the user'), ledger: asked };
 }
 
 // The vendor of a step of the frozen workflow (its executor's handler when an agent's).

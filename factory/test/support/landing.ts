@@ -1,7 +1,8 @@
 // A workflow job of the software factory's own workspace whose automatic landing fails or conflicts, for the
-// landing recovery's tests (workflow-landing-recovery.test.ts, workflow-landing-conflict.test.ts): the real
-// job runners with the fake Claude and Codex, a bare origin and the fake GitHub; sf serve's landing passes
-// are the test's; a runner's or sf serve's own process can be killed and another one started.
+// landing recovery's tests (workflow-landing-recovery.test.ts, workflow-landing-kill.test.ts,
+// workflow-landing-conflict.test.ts): the real job runners with the fake Claude and Codex, a bare origin and
+// the fake GitHub; sf serve's landing passes are the test's; a runner's or sf serve's own process can be
+// killed and another one started.
 import assert from 'node:assert/strict';
 import { execFile, execFileSync } from 'node:child_process';
 import { chmod, mkdir, readFile, writeFile } from 'node:fs/promises';

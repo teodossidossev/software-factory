@@ -168,7 +168,8 @@ rule changes, change it here, through a pull request like any other change.
   update is still running: a runner keeps the code it started with, and an unknown key stops it.
   Check it before the edit: every `cli.js run` process in `ps -eo pid,lstart,args` started after
   the update. `sf update` drains by pausing and resuming the jobs, those of the workflow engine in
-  MR preparation included (since SF-520). A landing's own check still holds it back.
+  MR preparation included (since SF-520). It does not wait for a landing's own check: the restart
+  cuts that off, and the landing begins it again.
 - **A landed fix is not in force until `sf update`** (`auto_land_update` is off). Before you answer a
   decision, send a message or press Go on, read what the installed version does
   (`git -C ~/.local/lib/software-factory log -1`): on 2026-12-23 an answer moved a job to the classic

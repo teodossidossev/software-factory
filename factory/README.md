@@ -142,8 +142,13 @@ when a file could not start, was killed by a signal, ran past its limit or left 
 its output, or when no file matches; else the first failing file's exit code; a last line names the files that failed.
 Since SF-184 a file can fail under the load of a full run (two jobs testing on one machine, a
 time-sensitive test missing its deadline) and pass alone: when one to six files failed and none
-ran past its limit on a calm machine, each runs once more, one at a time, with the same arguments, environment and
-limit. One that passes then counts as passed, and the run's last line names it (`run-tests: <n>
+ran past its limit on a calm machine, each gets a retry, one at a time, with the same arguments, environment and
+limit. The retry repeats only the tests that failed: Node keeps the tests that passed in a state file
+per test file (`--test-rerun-failures`), in a temporary folder that the run removes at its end. A
+file that was killed at its limit or that crashed before its tests runs whole again, as every file
+does with a Node without that option. When a file failed although its tests passed (a rejected
+promise it left behind), Node finds no test to repeat, and a retry that passes so proves nothing: the
+whole file runs once more, and that run decides. A file whose retry passes counts as passed, and the run's last line names it (`run-tests: <n>
 test files passed (<k> after a retry: <files>)`); its first, failing output is still printed, under
 `--- <file> failed on the first run, passed on the retry ---`. One that fails again fails the run,
 both outputs printed under `--- <file> failed on the first run and on the retry ---`. Seven or more

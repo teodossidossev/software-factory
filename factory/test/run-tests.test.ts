@@ -3,19 +3,21 @@
 // process below it, up to six failed files retried once, one at a time (SF-184), fewer files at
 // once while the machine is busy and a file killed at its limit then retried too. main runs
 // here with a fake spawn, a fake setPriority, a fake kill and a fake load over a folder of fake test
-// files, and once for real over a file that hangs.
+// files, and for real over a few small files.
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { basename, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { after, before, test } from 'node:test';
 import { parse } from 'yaml';
 import { Redactor } from '../src/redact.js';
 import { BUSY_POLL_MS, busyLoad, CLOSE_GRACE_MS, COMPILE_CACHE_DIR, concurrency, DEFAULT_FILE_TIMEOUT_MS, fileTimeout, killTree, main, marked, niceValue, RUN_MARK, testArgs, TIMES_FILE, type ChildLike, type RunTestsDeps } from '../src/run-tests.js';
 
-type Spawned = { command: string; args: readonly string[]; cwd: string; detached: boolean; env: Record<string, string | undefined> };
+// state: the text of the state file (Node's --test-rerun-failures) when the child started; undefined: none.
+type Spawned = { command: string; args: readonly string[]; cwd: string; detached: boolean; env: Record<string, string | undefined>; state: string | undefined };
 type FakeChild = EventEmitter & { pid: number | undefined; stdout: EventEmitter; stderr: EventEmitter; file: string };
 
 const FILES = ['dist/test/a.test.js', 'dist/test/b.test.js', 'dist/test/c.test.js'];
@@ -33,8 +35,20 @@ after(async () => {
   await rm(root, { recursive: true, force: true });
 });
 
+const STATE_FLAG = '--test-rerun-failures=';
+// The state file among a child's arguments; undefined when they name none.
+const stateOf = (args: readonly string[]): string | undefined => args.find((arg) => arg.startsWith(STATE_FLAG))?.slice(STATE_FLAG.length);
+
+// The text a real Node would leave in a state file that holds before: one more object, with one test
+// that passed in this attempt when the child exited with 0, and empty when it did not.
+function nextState(before: string | undefined, code: number): string {
+  const attempts = JSON.parse(before ?? '[]') as unknown[];
+  return JSON.stringify([...attempts, code === 0 ? { 'a:1:1': { name: 'a', children: [], passed_on_attempt: attempts.length } } : {}]);
+}
+
 // Fake children: emit what `emit` says for their file on the next tick, after main has attached its
-// listeners; emit may return nothing and leave the child running.
+// listeners; emit may return nothing and leave the child running. A child whose arguments name a state
+// file writes it when it exits, and does not when a signal ended it.
 function fakeDeps(opts: {
   env?: Record<string, string | undefined>;
   cores?: number;
@@ -47,6 +61,8 @@ function fakeDeps(opts: {
   // The machine's load: calm (0) unless a test sets it.
   load?: () => number;
   busyPollMs?: number;
+  // The state's text after the child that is the nth spawned (from 1) exited; undefined: nextState's.
+  state?: (nth: number) => string | undefined;
 }) {
   const spawned: Spawned[] = [];
   const children: FakeChild[] = [];
@@ -57,9 +73,15 @@ function fakeDeps(opts: {
   let nextPid = 4242;
   const deps: RunTestsDeps = {
     spawn: (command, args, options) => {
-      spawned.push({ command, args, cwd: options.cwd, detached: options.detached, env: options.env });
+      const file = stateOf(args);
+      const before = file !== undefined && existsSync(file) ? readFileSync(file, 'utf8') : undefined;
+      spawned.push({ command, args, cwd: options.cwd, detached: options.detached, env: options.env, state: before });
+      const nth = spawned.length;
       const child: FakeChild = Object.assign(new EventEmitter(), {
         pid: 'pid' in opts ? opts.pid : nextPid++, stdout: new EventEmitter(), stderr: new EventEmitter(), file: args.at(-1)!,
+      });
+      child.on('exit', (code: number | null) => {
+        if (file !== undefined && code !== null) writeFileSync(file, opts.state?.(nth) ?? nextState(before, code));
       });
       children.push(child);
       setImmediate(() => opts.emit(child));
@@ -78,6 +100,7 @@ function fakeDeps(opts: {
     },
     env: opts.env ?? {},
     cores: opts.cores ?? 20,
+    rerunFailures: true,
     log: (line) => {
       logs.push(line);
     },
@@ -173,6 +196,8 @@ test('the arguments: the flags, then the later arguments, then the file', () => 
   assert.deepEqual(testArgs('unit', [], 'dist/test/a.test.js'), ['--test', '--test-timeout=120000', 'dist/test/a.test.js']);
   assert.deepEqual(testArgs('browser', [], 'dist/test/browser/x.test.js'), ['--test', 'dist/test/browser/x.test.js']);
   assert.deepEqual(testArgs('unit', ['--test-name-pattern=foo'], 'dist/test/a.test.js'), ['--test', '--test-timeout=120000', '--test-name-pattern=foo', 'dist/test/a.test.js']);
+  assert.deepEqual(testArgs('unit', ['--test-name-pattern=foo'], 'dist/test/a.test.js', '/states/a.json'), ['--test', '--test-timeout=120000', '--test-rerun-failures=/states/a.json', '--test-name-pattern=foo', 'dist/test/a.test.js']);
+  assert.deepEqual(testArgs('browser', [], 'dist/test/browser/x.test.js', '/states/x.json'), ['--test', '--test-rerun-failures=/states/x.json', 'dist/test/browser/x.test.js']);
 });
 
 test("mode unit runs each of the package's unit files in a detached child of this Node, at nice 10", async () => {
@@ -185,9 +210,10 @@ test("mode unit runs each of the package's unit files in a detached child of thi
   for (const { command, args, detached } of spawned) {
     assert.equal(command, process.execPath);
     assert.equal(detached, true);
-    assert.deepEqual(args.slice(0, 3), ['--test', '--test-timeout=120000', '--test-name-pattern=foo']);
-    assert.equal(args.length, 4);
-    files.push(args[3]!);
+    const state = stateOf(args);
+    assert.deepEqual(args.slice(0, 4), ['--test', '--test-timeout=120000', `${STATE_FLAG}${state}`, '--test-name-pattern=foo']);
+    assert.equal(args.length, 5);
+    files.push(args[4]!);
   }
   assert.ok(files.includes('dist/test/run-tests.test.js'), files.join(' '));
   for (const file of files) assert.match(file, /^dist\/test\/[^/]+\.test\.js$/);
@@ -274,7 +300,7 @@ test('at most N files run at once', async () => {
 test('mode browser runs the browser files without the timeout flag', async () => {
   const { deps, spawned } = fakeDeps({ cores: 8, emit: exitWith(0) });
   assert.equal(await main(['browser'], deps), 0);
-  assert.deepEqual(spawned.map(({ args }) => args), [['--test', 'dist/test/browser/x.test.js']]);
+  assert.deepEqual(spawned.map(({ args }) => args), [['--test', `${STATE_FLAG}${stateOf(spawned[0]!.args)}`, 'dist/test/browser/x.test.js']]);
 });
 
 // A root of its own with the named test files in folder, for the time of use.
@@ -805,6 +831,130 @@ test('an interrupt during a retry kills it and starts no more; the run exits 1',
   assert.deepEqual(killed, [4245]);
 });
 
+// The one folder that holds the state files of a run's children.
+function stateFolder(spawned: readonly Spawned[]): string {
+  const folders = new Set(spawned.map(({ args }) => dirname(stateOf(args)!)));
+  assert.equal(folders.size, 1);
+  return [...folders][0]!;
+}
+
+test('each file has a state file of its own, which its retry gets again as its first run left it; the folder of the states is gone after the run', async () => {
+  for (const mode of ['unit', 'browser']) {
+    const files = mode === 'unit' ? FILES : ['dist/test/browser/x.test.js'];
+    const failing = files.at(-1)!;
+    for (const [second, code] of [[0, 0], [1, 1]] as const) {
+      const { deps, spawned } = fakeDeps({ emit: byRun((file, run) => (file !== failing ? 0 : run === 1 ? 1 : second)) });
+      assert.equal(await main([mode], deps), code);
+      const folder = stateFolder(spawned);
+      assert.equal(dirname(folder), tmpdir());
+      assert.match(basename(folder), /^sf-run-tests-state-/);
+      assert.deepEqual(spawned.map(({ args }) => stateOf(args)), [...files, failing].map((file) => join(folder, `${basename(file)}.json`)));
+      assert.deepEqual(spawned.at(-1)!.args, spawned.at(-2)!.args);
+      // Nothing before a first run, the first run's one attempt before the retry; a third run never came.
+      assert.deepEqual(spawned.map(({ state }) => state), [...files.map(() => undefined), '[{}]']);
+      assert.equal(existsSync(folder), false);
+    }
+  }
+});
+
+test('the folder of the states is gone after an interrupted run, and after one that threw', async () => {
+  let interrupt: (() => void) | undefined;
+  const interrupted = fakeDeps({ emit: () => interrupt!() });
+  interrupted.deps.onInterrupt = (stop) => {
+    interrupt = stop;
+    return () => undefined;
+  };
+  assert.equal(await main(['unit'], interrupted.deps), 1);
+  assert.equal(existsSync(stateFolder(interrupted.spawned)), false);
+
+  const thrown = fakeDeps({ env: { SF_TEST_CONCURRENCY: '1' }, emit: exitWith(0) });
+  const { spawn: start } = thrown.deps;
+  thrown.deps.spawn = (command, args, options) => {
+    if (args.at(-1) === FILES[1]) {
+      // The folder was there until now.
+      assert.equal(existsSync(stateFolder(thrown.spawned)), true);
+      throw new Error('no more processes');
+    }
+    return start(command, args, options);
+  };
+  await assert.rejects(main(['unit'], thrown.deps), /no more processes/);
+  assert.equal(existsSync(stateFolder(thrown.spawned)), false);
+});
+
+test('a run that throws while another file runs kills that file, starts no more, and keeps the folder of the states until it has ended', async () => {
+  let removed = false;
+  // The third lane starts in the same tick as the one that throws, and takes no file.
+  const { deps, spawned, children, killed } = fakeDeps({ env: { SF_TEST_CONCURRENCY: '3' }, emit: () => undefined });
+  const { spawn: start } = deps;
+  const asked: string[] = [];
+  deps.spawn = (command, args, options) => {
+    asked.push(args.at(-1)!);
+    if (args.at(-1) === FILES[1]) throw new Error('no more processes');
+    return start(command, args, options);
+  };
+  // The child ends a while after its kill, and writes its state then: without the folder that throws.
+  let ended = false;
+  deps.kill = (pid) => {
+    killed.push(pid);
+    setTimeout(() => {
+      exitWith(0)(children.find((child) => child.pid === pid)!);
+      ended =existsSync(stateOf(spawned[0]!.args)!);
+    }, 30);
+  };
+  deps.onInterrupt = () => () => {
+    removed = true;
+  };
+  await assert.rejects(main(['unit'], deps), /no more processes/);
+  assert.equal(ended, true);
+  assert.deepEqual(killed, [children[0]!.pid]);
+  assert.deepEqual(asked, [FILES[0], FILES[1]]);
+  assert.equal(existsSync(stateFolder(spawned)), false);
+  assert.equal(removed, true);
+});
+
+test('a retry that passed without a test that passed in it proves nothing: its state goes, the whole file runs, and that run decides', async () => {
+  const entry = (attempt: unknown) => ({ 'a:1:1': { name: 'a', children: [], passed_on_attempt: attempt } });
+  const states = [
+    // Every test passed on the first run, or none is named.
+    JSON.stringify([entry(0), entry(0)]),
+    JSON.stringify([entry(0), {}]),
+    // The pass of an earlier attempt's object does not count.
+    JSON.stringify([entry(1), entry(0)]),
+    '',
+    '[{}, {"a:1:1": {"passed_on_attempt": 1}',
+    ...[null, 1, {}, [], [{}, null], [{}, 'text'], [{}, { a: null }], [{}, entry('1')], { 1: entry(1), length: 2 }].map((value) => JSON.stringify(value)),
+    // An attempt or a test of another shape, beside one that names this attempt or around it.
+    ...[[{}, [{ passed_on_attempt: 1 }]], [[], entry(1)], [null, entry(1)], ['text', entry(1)], [{}, { ...entry(1), b: null }], [{}, { ...entry(1), b: {} }], [{ b: 'text' }, entry(1)]].map((value) => JSON.stringify(value)),
+  ];
+  for (const state of states) {
+    for (const third of [0, 5]) {
+      const { deps, spawned, logs, written } = fakeDeps({
+        emit: byRun((file, run) => (file !== FILES[1] || run === 2 ? 0 : run === 1 ? 1 : third)),
+        // The retry is the fourth child.
+        state: (nth) => (nth === 4 ? state : undefined),
+      });
+      assert.equal(await main(['unit'], deps), third, state);
+      assert.deepEqual(spawned.map(({ args }) => args.at(-1)), [...FILES, FILES[1], FILES[1]], state);
+      assert.deepEqual(spawned[4]!.args, spawned[1]!.args);
+      assert.deepEqual(spawned.slice(3).map((child) => child.state), ['[{}]', undefined], state);
+      assert.deepEqual(logs, [third === 0 ? `run-tests: 3 test files passed (1 after a retry: ${FILES[1]})` : `run-tests: 1 of 3 test files failed: ${FILES[1]}`]);
+      const how = third === 0 ? 'failed on the first run, passed on the retry' : 'failed on the first run and on the retry';
+      assert.equal(
+        timeless(written.at(-1)!),
+        `--- ${FILES[1]} ${how} ---\nrun-tests: ${FILES[1]} (exit 1, T s)\n${FILES[1]} run 1\nrun-tests: ${FILES[1]} (exit ${third}, T s)\n${FILES[1]} run 3\n`,
+      );
+    }
+  }
+});
+
+test('a Node without --test-rerun-failures gets no state file, and the retry is the whole file, once', async () => {
+  const { deps, spawned, logs } = fakeDeps({ emit: byRun((file, run) => (file === FILES[1] && run === 1 ? 1 : 0)) });
+  deps.rerunFailures = false;
+  assert.equal(await main(['unit'], deps), 0);
+  assert.deepEqual(spawned.map(({ args }) => args), [...FILES, FILES[1]!].map((file) => ['--test', '--test-timeout=120000', file]));
+  assert.deepEqual(logs, [`run-tests: 3 test files passed (1 after a retry: ${FILES[1]})`]);
+});
+
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 // The lines of a run that gave way, on 20 cores (a busy limit of 15) at a load of 15.
 const BUSY_LINE = 'run-tests: the machine is busy (load 15.0 at or above 15.0): fewer files at once until it calms';
@@ -916,6 +1066,8 @@ test('a file killed at its limit while the machine is busy is retried once, alon
   });
   assert.equal(await main(['unit'], deps), 0);
   assert.deepEqual(spawned.map(({ args }) => args.at(-1)), [...FILES, FILES[1]]);
+  // The killed run left no state, so its retry was the state's first attempt.
+  assert.equal(spawned[3]!.state, undefined);
   assert.deepEqual(logs, [BUSY_LINE, `run-tests: ${FILES[1]} exceeded 50 ms and was killed`, `run-tests: 3 test files passed (1 after a retry: ${FILES[1]})${UNDER_A_MINUTE}`]);
   assert.equal(
     timeless(written.at(-1)!),
@@ -1027,6 +1179,73 @@ test('for real: a file that hangs is killed after its limit with the detached pr
     for (const pid of await processesOf(sleep)) process.kill(pid, 'SIGKILL');
     await rm(real, { recursive: true, force: true });
   }
+});
+
+// A run of main with the real Node over one test file of the given lines, alone in a folder of its
+// own; ran(name) appends a line, and first is whether the file runs for the first time. Its exit code,
+// its lines, its output and the lines the tests appended.
+async function realRun(lines: readonly string[]): Promise<{ code: number; logs: string[]; output: string; ran: string[] }> {
+  const real = await mkdtemp(join(tmpdir(), 'sf-run-tests-again-'));
+  try {
+    await mkdir(join(real, 'dist', 'test'), { recursive: true });
+    await writeFile(join(real, 'dist', 'test', 'one.test.js'), [
+      "import { appendFileSync, existsSync, writeFileSync } from 'node:fs';",
+      "import { test } from 'node:test';",
+      `const ran = (name) => appendFileSync(${JSON.stringify(join(real, 'ran'))}, name + '\\n');`,
+      `const first = !existsSync(${JSON.stringify(join(real, 'loaded'))});`,
+      `writeFileSync(${JSON.stringify(join(real, 'loaded'))}, '');`,
+      ...lines,
+    ].join('\n'));
+    const logs: string[] = [];
+    const written: string[] = [];
+    // The child must not think it runs under this file's own test runner.
+    const env = { ...process.env };
+    delete env.NODE_TEST_CONTEXT;
+    const code = await main(['unit'], {
+      spawn: (command, args, options) => spawn(command, args, { ...options, env: { ...env, ...options.env } }),
+      setPriority: () => undefined,
+      kill: (pid) => killTree(pid),
+      env: {},
+      cores: 2,
+      load: () => 0,
+      log: (line) => void logs.push(line),
+      write: (text) => void written.push(text),
+      root: real,
+    });
+    return { code, logs, output: written.join(''), ran: (await readFile(join(real, 'ran'), 'utf8')).trimEnd().split('\n') };
+  } finally {
+    await rm(real, { recursive: true, force: true });
+  }
+}
+
+const RERUNS = { skip: process.allowedNodeEnvironmentFlags.has('--test-rerun-failures') ? false : 'needs a Node with --test-rerun-failures' };
+const ONE_PASSED = ['run-tests: 1 test files passed (1 after a retry: dist/test/one.test.js)'];
+
+test('for real: the retry of a file runs only the test that failed', RERUNS, async () => {
+  const { code, logs, output, ran } = await realRun([
+    "test('a', () => ran('a'));",
+    "test('b', () => { ran('b'); if (first) throw new Error('missed its deadline'); });",
+    "test('c', () => ran('c'));",
+  ]);
+  assert.equal(code, 0, output);
+  assert.deepEqual(ran, ['a', 'b', 'c', 'b']);
+  assert.deepEqual(logs, ONE_PASSED);
+});
+
+test('for real: a file that fails although its tests passed runs whole again, and fails or passes by that run', RERUNS, async () => {
+  // Rejected once the file's last test has passed, while its process still runs.
+  const late = "setTimeout(() => Promise.reject(new Error('left behind')), 50);";
+  const always = await realRun(["test('a', () => ran('a'));", `test('b', () => { ran('b'); ${late} });`]);
+  assert.equal(always.code, 1, always.output);
+  assert.deepEqual(always.ran, ['a', 'b', 'a', 'b']);
+  assert.deepEqual(always.logs, ['run-tests: 1 of 1 test files failed: dist/test/one.test.js']);
+  assert.match(always.output, /left behind/);
+
+  // first is true in the first run alone; the retry in which no test runs loads the file as well.
+  const once = await realRun(["test('a', () => ran('a'));", `test('b', () => { ran('b'); if (first) ${late} });`]);
+  assert.equal(once.code, 0, once.output);
+  assert.deepEqual(once.ran, ['a', 'b', 'a', 'b']);
+  assert.deepEqual(once.logs, ONE_PASSED);
 });
 
 test('for real: a file that exits while a detached process it started holds its output fails, and that process is killed', { skip: process.platform !== 'linux' ? 'needs /proc' : false }, async () => {

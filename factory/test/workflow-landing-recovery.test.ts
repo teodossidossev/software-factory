@@ -3,7 +3,7 @@
 // job runners with the fake Claude and Codex, a bare origin and the fake GitHub (support/landing.ts): the
 // job goes back to its frozen Fix step on the workflow engine, to a fast-forward push of the same pull
 // request and its landing; a recovery cut off, failing or refused before the job works; its request
-// retargeted; the session a push keeps for it; and the recoveries of a classic run. Its push and landing cut
+// retargeted; and the session a push keeps for it. Its push and landing cut
 // off: workflow-landing-kill.test.ts. A merge conflict: workflow-landing-conflict.test.ts.
 // The runner's own process is killed at each cut.
 import assert from 'node:assert/strict';
@@ -156,12 +156,11 @@ for (const state of ['open', 'closed', 'merged'] as const) test(`a runner killed
   });
 });
 
-for (const pinned of [false, true]) test(`a recovery not begun yet, its request closed and refreshed on the job (${pinned ? 'pinned to classic' : 'on the workflow engine'}): refused for the request (invalid_state), nothing changed`, TIMEOUT, async () => {
-  const w = await world(`landing-closed-${pinned ? 'pinned' : 'workflow'}`, [turn('world'), MR_TURN]);
+test('a recovery not begun yet, its request closed and refreshed on the job: refused for the request (invalid_state), nothing changed', TIMEOUT, async () => {
+  const w = await world('landing-closed', [turn('world'), MR_TURN]);
   await withWorld(w, async () => {
     const id = await failOnce(w, () => moveMain(w, 'other.txt', 'other\n'));
     await refreshed(w, 'closed');
-    if (pinned) await w.jobs.write({ ...(await jobOf(w)), workflow_superseded: 'quick_fix' });
     const before = await standing(w);
     const refused = await redispatch(w, id);
     assert.deepEqual([refused.status, refused.result?.code, refused.steps[STARTED]], ['finished', 'invalid_state', undefined], w.notes.join('\n'));
@@ -496,33 +495,6 @@ test('a budget reached before the take-back releases the landing with its code: 
     assert.deepEqual([(await jobOf(w)).state, (await jobOf(w)).workflow_superseded, await exists(join(w.env.state, 'worktrees', WS, T))], ['pushed', undefined, false]);
   });
 });
-
-// The recoveries of a classic run: how it became one.
-for (const [name, title, options, pin] of [
-  ['pinned', 'a run pinned by an earlier quick fix', {}, 'quick_fix'],
-  ['classic', 'a classic job', { classic: true }, undefined],
-] as const) {
-  test(`${title} takes the classic recovery: the merge, the Fix and the recovered commit`, TIMEOUT, async () => {
-    const w = await world(`landing-${name}`, AGAIN, options);
-    await withWorld(w, async () => {
-      let main = '';
-      const id = await failOnce(w, () => (main = moveMain(w, 'other.txt', 'other\n')));
-      if (pin !== undefined) await w.jobs.write({ ...(await jobOf(w)), workflow_superseded: pin });
-      await w.land.pass();
-      const record = await recordOf(w, id);
-      assert.deepEqual([record.result?.code, record.steps[STARTED]], ['recovery', undefined], w.notes.join('\n'));
-      const job = await reach(w, 'ready_for_human_review', 2);
-      assert.deepEqual([job.workflow_superseded, job.fixes, job.landing_recovery?.base_sha], [pin, 1, main]);
-      assert.deepEqual(parentsOf(w, job.prepared_commit!), [job.landing_recovery!.fix_parent_sha]);
-      if (pin !== undefined) assert.ok(!(await checkpointOf(w)).decisions.applied.some((each) => each.startsWith('landing-fix:')));
-      // Its push finds the request as every classic push does: one retargeted meanwhile is no longer the branch's, and another is opened.
-      await quiet(w);
-      w.fake.mrs[0]!.base = 'release';
-      await w.land.pass();
-      assert.deepEqual(w.fake.mrs.map((mr) => [mr.number, mr.base, mr.state]), [[1, 'release', 'open'], [2, 'main', 'merged']], w.notes.join('\n'));
-    });
-  });
-}
 
 // The cursor's attempt of the pushed job as another cut or stop would leave it.
 const cursorIs = async (w: World, disposition: 'interrupted' | 'active'): Promise<void> => {

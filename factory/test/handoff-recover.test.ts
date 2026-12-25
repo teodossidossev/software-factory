@@ -14,8 +14,8 @@ import { HandoverPart } from '../src/execution/handover-steps.js';
 import { type Job, JobStore } from '../src/jobs.js';
 import { checkoutDigest, PREVIEW_CHECKOUT_FILE, readPreviewCheckout, verifyPreviewCheckout } from '../src/preview-checkout.js';
 import { resolveWorkspace } from '../src/registry.js';
-import { call, fakeLog, git, holdOpen, newEnv, newRepo, putTask, refused, runCli, script, serve, stop, task, turnsStarted, waitFor } from './support/harness.js';
-import { config, exists, gitCode, head, job, mrTurn, refusedSocket, remoteTip, rev, type Setup, setup, status, toClean, waitState, worktreeOf } from './support/handoff.js';
+import { call, fakeLog, git, holdOpen, newEnv, newRepo, putTask, refused, runCli, script, serve, stop, task, turnsStarted, waitFor, wholeFlow } from './support/harness.js';
+import { approving, config, exists, gitCode, head, job, mrTurn, refusedSocket, remoteTip, rev, seconds, type Setup, setup, status, toClean, waitState, worktreeOf } from './support/handoff.js';
 import { READY_FILE, readReadyToTest, type ReadyToTestRecord } from '../src/ready-to-test.js';
 import { saveRegistry } from '../src/registry.js';
 import type { DeliveryResult } from '../src/review-results.js';
@@ -24,7 +24,10 @@ import { CHECKPOINT_FILE } from '../src/workflow-checkpoint-schema.js';
 import { checkpointStore } from '../src/execution/workflow-dispatch-recovery.js';
 import { workflowSnapshotDigest, type WorkflowSnapshotV1, writeWorkflowSnapshot } from '../src/workflow-snapshot.js';
 import { buildWorkflow } from '../src/workflow.js';
+import { until } from './support/gate.js';
 import { asRunner } from './support/triage-world.js';
+
+wholeFlow();
 
 // The delivery results of a job (SF-378), oldest attempt first.
 async function delivery(jobs: JobStore, ticket: string): Promise<DeliveryResult[]> {
@@ -33,6 +36,7 @@ async function delivery(jobs: JobStore, ticket: string): Promise<DeliveryResult[
   const results = await Promise.all(names.map(async (name) => JSON.parse(await readFile(join(dir, name), 'utf8')) as DeliveryResult));
   return results.sort((a, b) => (a.attempt < b.attempt ? -1 : 1));
 }
+const checkpointOf = async (jobs: JobStore, ticket: string): Promise<Record<string, unknown>> => JSON.parse(await readFile(join(jobs.dir('app', ticket), CHECKPOINT_FILE), 'utf8')) as Record<string, unknown>;
 // The hand-over and push results of a job as [step, status, reason].
 const handed = async (jobs: JobStore, ticket: string): Promise<Array<[string, string, string | null]>> =>
   (await delivery(jobs, ticket)).filter((result) => result.step === 'handover' || result.step === 'push').map((result) => [result.step, result.status, result.reason]);
@@ -85,6 +89,7 @@ test('recover(): a hand-over cut off after the checkout switch goes back to read
   git(repo, 'reset', '-q', '--', 'new.txt');
   assert.equal(status(repo), ' M README.md\n?? new.txt\n');
   const cut = await jobs.read('app', 'R-1');
+  const checkpoint = await checkpointOf(jobs, 'R-1');
   await jobs.write({ ...cut!, state: 'preparing_mr', worktree: worktreeOf(env, 'R-1'), handover: { ...cut!.handover!, step: 'handing_over' } });
   served = await serve(env);
   s = { ...s, served };
@@ -100,13 +105,13 @@ test('recover(): a hand-over cut off after the checkout switch goes back to read
   assert.equal(rev(repo, 'R-1-hand-it-over'), repaired!.prepared_commit);
   assert.deepEqual([config(repo, 'commit.template'), config(repo, 'commit.cleanup'), config(repo, 'core.commentChar')], [null, 'strip', '*']);
   // The repair: an attempt of its own, a pass with its details and no reason, of the job's
-  // iteration; the cut-off attempt stays without a result; no workflow checkpoint.
+  // iteration; the cut-off attempt stays without a result; the run's workflow checkpoint is as it was.
   const results = (await delivery(jobs, 'R-1')).filter((result) => result.step === 'handover');
   assert.equal(results.length, 2);
   assert.notEqual(results[0]!.attempt, results[1]!.attempt);
   assert.deepEqual([results[1]!.status, results[1]!.reason, results[1]!.details, results[1]!.iteration], ['pass', null, 'handover undone', repaired!.iteration]);
   assert.equal(results[0]!.details, undefined);
-  assert.equal((await readdir(jobs.dir('app', 'R-1'))).includes(CHECKPOINT_FILE), false);
+  assert.deepEqual(await checkpointOf(jobs, 'R-1'), checkpoint);
   await runCli(env, ['abort', 'app', 'R-1']);
 
   // Ask for changes cut off after its snapshot was saved.
@@ -160,7 +165,7 @@ test('a needs_human after a failed push is approvable with the worktree kept and
   const hook = join(s.origin, 'hooks', 'pre-receive');
   await writeFile(hook, '#!/bin/sh\nexit 1\n');
   await chmod(hook, 0o755);
-  const failed = await runCli(s.env, ['approve', 'app', 'N-1']);
+  const failed = await runCli(s.env, ['approve', 'app', 'N-1', ...await approving(s.env, 'N-1')]);
   assert.equal(failed.code, 1);
   const stopped = await job(s, 'N-1');
   assert.deepEqual([stopped.state, stopped.error?.code, stopped.worktree], ['needs_human', 'mr_push_failed', worktreeOf(s.env, 'N-1')]);
@@ -176,7 +181,10 @@ test('a needs_human after a failed push is approvable with the worktree kept and
   const again = await job(s, 'N-1');
   assert.deepEqual([again.prepared_commit, again.error?.code], [null, 'sandbox_unavailable']);
   await rm(hook);
-  const notApprovable = await runCli(s.env, ['approve', 'app', 'N-1']);
+  const approval = ['approve', 'app', 'N-1', ...await approving(s.env, 'N-1', stopped.prepared_commit!)];
+  let notApprovable!: Awaited<ReturnType<typeof runCli>>;
+  // The message counts as a command under way until sf serve has settled it, which refuses first.
+  await until('the message to be settled', async () => !/A command of this job is not carried out yet/.test((notApprovable = await runCli(s.env, approval)).stderr));
   assert.equal(notApprovable.code, 1);
   assert.match(notApprovable.stderr, /approve needs ready_for_human_review/);
   assert.equal(remoteTip(s.origin, 'N-1-hand-it-over'), undefined);
@@ -199,6 +207,7 @@ test('recover() of a hand-over it cannot undo safely: needs_human handover_inter
   const branch = 'X-1-hand-it-over';
   const worktree = worktreeOf(env, 'X-1');
   const cut = (await jobs.read('app', 'X-1'))!;
+  const checkpoint = await checkpointOf(jobs, 'X-1');
   assert.equal(config(repo, 'core.commentChar'), ';');
   // The user edited the checkout, so it no longer holds exactly the job's commit; the worktree is
   // still there, detached, as after a hand-over cut off before step 11.
@@ -211,7 +220,7 @@ test('recover() of a hand-over it cannot undo safely: needs_human handover_inter
   assert.equal(stopped.error.code, 'handover_interrupted');
   // The automatic hand-over passed; the repair that could not undo it safely failed, an attempt of its own.
   assert.deepEqual(await handed(jobs, 'X-1'), [['handover', 'pass', null], ['handover', 'fail', 'handover failed']]);
-  assert.equal((await readdir(jobs.dir('app', 'X-1'))).includes(CHECKPOINT_FILE), false);
+  assert.deepEqual(await checkpointOf(jobs, 'X-1'), checkpoint);
   assert.equal(head(repo), `refs/heads/${branch}`);
   assert.equal(await readFile(join(repo, 'README.md'), 'utf8'), 'unsafe, and edited by the user\n');
   assert.equal(gitCode(worktree, 'symbolic-ref', '-q', 'HEAD'), 1);
@@ -307,7 +316,7 @@ test('the sandbox\'s leftover config lock (SF-085): kept at a job\'s turn end wh
   const s = await setup('lockturn', { SF_HANDOFF: 'off' });
   await script(s.env, [
     { write: { 'README.md': 'one\n' }, text: 'iteration 1' },
-    { write: { 'README.md': 'one more\n' }, text: 'iteration 2' },
+    { write: { 'README.md': 'one more\n' }, text: 'iteration 2', startFile: 'l-1-again', waitFile: 'l-1-go' },
     { write: { 'two.txt': 'two\n' }, text: 'the other job' },
   ]);
   const lock = await sandboxLock(s.repo);
@@ -319,10 +328,13 @@ test('the sandbox\'s leftover config lock (SF-085): kept at a job\'s turn end wh
   assert.equal(await exists(lock), true);
   assert.deepEqual(await lockEvents(s, 'L-1'), []);
 
-  // Nobody holds it any more: the next turn end removes it.
+  // The review's session ends while the process still has it open: kept too. Then nobody holds it
+  // any more: the next turn end removes it.
+  await call(s.served, 'request_fix', { workspace: 'app', ticket: 'L-1', content: 'one more' });
+  await until('the second turn to start', () => exists(join(s.env.home, 'l-1-again')));
+  assert.deepEqual([await exists(lock), await lockEvents(s, 'L-1')], [true, []]);
   await release();
-  const said = await runCli(s.env, ['say', 'app', 'L-1', 'one more']);
-  assert.equal(said.code, 0, said.stdout + said.stderr);
+  await writeFile(join(s.env.home, 'l-1-go'), '');
   await waitFor(s.served, 'L-1', 'awaiting_review', 2);
   assert.equal(await exists(lock), false);
   assert.deepEqual((await lockEvents(s, 'L-1')).map((event) => [event.path, event.iteration]), [[lock, 2]]);
@@ -443,7 +455,7 @@ test('the sandbox\'s leftover config lock (SF-085) is kept while another job of 
     { write: { 'README.md': 'preparing\n' }, text: 'iteration 1' },
     { delayMs: 60_000, ...mrTurn('R-1') },
     { write: { 'other.txt': 'o\n' }, text: 'the other job' },
-    { write: { 'more.txt': 'm\n' }, text: 'the other job again' },
+    { write: { 'more.txt': 'm\n' }, text: 'the other job again', startFile: 'r-2-again', waitFile: 'r-2-go' },
   ]);
   await toClean(s, 'R-1');
   await turnsStarted(s.env, 2);
@@ -455,11 +467,14 @@ test('the sandbox\'s leftover config lock (SF-085) is kept while another job of 
   assert.equal(await exists(lock), true);
   assert.deepEqual(await lockEvents(s, 'R-2'), []);
 
-  // R-1 leaves preparing_mr: R-2's next turn end removes the lock.
+  // The end of R-2's review leaves it as well. R-1 leaves preparing_mr: R-2's next turn end removes the lock.
+  await call(s.served, 'request_fix', { workspace: 'app', ticket: 'R-2', content: 'one more' });
+  await until("R-2's second turn to start", () => exists(join(s.env.home, 'r-2-again')));
+  assert.deepEqual([(await job(s, 'R-1')).state, await exists(lock), await lockEvents(s, 'R-2')], ['preparing_mr', true, []]);
   const aborted = await runCli(s.env, ['abort', 'app', 'R-1']);
   assert.equal(aborted.code, 0, aborted.stdout + aborted.stderr);
-  const said = await runCli(s.env, ['say', 'app', 'R-2', 'one more']);
-  assert.equal(said.code, 0, said.stdout + said.stderr);
+  assert.equal(await exists(lock), true);
+  await writeFile(join(s.env.home, 'r-2-go'), '');
   await waitFor(s.served, 'R-2', 'awaiting_review', 2);
   assert.equal(await exists(lock), false);
   assert.deepEqual((await lockEvents(s, 'R-2')).map((event) => [event.path, event.iteration]), [[lock, 2]]);
@@ -504,16 +519,19 @@ async function settle(served: Awaited<ReturnType<typeof serve>>, workspace: stri
   }
 }
 
-// What the hand-over left in a checkout: the staged and unstaged diffs and the commit template's bytes.
+// What the hand-over left in a checkout: the staged and unstaged diffs and the commit template's bytes,
+// but for the time that the job's own run of the tests took.
 async function checkoutState(repo: string): Promise<[string, string, string]> {
-  return [git(repo, 'diff', '--cached'), git(repo, 'diff'), await readFile(config(repo, 'commit.template')!, 'utf8')];
+  const template = await readFile(config(repo, 'commit.template')!, 'utf8');
+  assert.match(template, /^- Tests: passed in \d+ s\.$/m);
+  return [git(repo, 'diff', '--cached'), git(repo, 'diff'), seconds(template)];
 }
 
 test('the delivery package never holds up a hand-over: with ready-to-test.json blocked by a directory in product-frontend, both jobs reach handed_over and leave the same staged and unstaged diffs and template bytes; a restart of sf serve keeps a finished hand-over\'s package; Ask for changes, the push and Restart take its links away', async () => {
   const env = await newEnv('readypkg', { SF_HANDOFF: 'checkout' });
   const front = await newRepo(env, 'readypkg-front', true);
   const app = await newRepo(env, 'readypkg-app', true);
-  await saveRegistry({ workspaces: { app: { read_checkout: app, work_checkout: app }, 'product-frontend': { read_checkout: front, work_checkout: front } } }, env.config);
+  await saveRegistry({ workspaces: { app: { read_checkout: app, work_checkout: app, test_command: 'echo all tests passed' }, 'product-frontend': { read_checkout: front, work_checkout: front, test_command: 'echo all tests passed' } } }, env.config);
   const jobs = new JobStore(env.state);
   const change = { write: { 'README.md': 'same change\n', 'new.txt': 'new\n' }, text: 'iteration 1' };
   await script(env, [change, mrTurn('R-1'), change, mrTurn('R-1'), { write: { 'more.txt': 'm\n' }, text: 'after Ask for changes' }, { write: { 'again.txt': 'a\n' }, text: 'restarted' }]);
@@ -541,8 +559,8 @@ test('the delivery package never holds up a hand-over: with ready-to-test.json b
   assert.match((await checkoutState(app))[2], /^feat\(R-1\): Hand it over$/m);
   assert.equal(await packageMatches(jobs, 'R-1'), true);
   assert.deepEqual(await viewOf(jobs, 'R-1', 'product-frontend').then((view) => [view?.status, view?.evidence, view?.gaps.at(-1)]), ['handed_over', [], { code: 'package_unavailable', step: null }]);
-  // No approval and no test command in this workspace: handed over with those gaps, never ready.
-  assert.deepEqual(await viewOf(jobs, 'R-1').then((view) => [view?.status, view?.gaps]), ['handed_over', [{ code: 'no_approval', step: null }, { code: 'command_unavailable', step: 'tests' }]]);
+  // No approval in this workspace: handed over with that gap, never ready.
+  assert.deepEqual(await viewOf(jobs, 'R-1').then((view) => [view?.status, view?.gaps]), ['handed_over', [{ code: 'no_approval', step: null }]]);
 
   // sf serve restarts: a finished hand-over is left as it is, its package too.
   const before = await readFile(join(jobs.dir('app', 'R-1'), READY_FILE), 'utf8');
@@ -553,7 +571,7 @@ test('the delivery package never holds up a hand-over: with ready-to-test.json b
   assert.equal(await packageMatches(jobs, 'R-1'), true);
 
   // The push: no hand-over any more, no view.
-  const pushed = await runCli(env, ['approve', 'app', 'R-1']);
+  const pushed = await runCli(env, ['approve', 'app', 'R-1', ...await approving(env, 'R-1')]);
   assert.equal(pushed.code, 0, pushed.stdout + pushed.stderr);
   assert.equal(await viewOf(jobs, 'R-1'), undefined);
 
@@ -600,7 +618,7 @@ async function claimRecords(core: Core, job: Job): Promise<void> {
 }
 
 // A prepared job of ticket on its own worktree (one commit), with HandoverPart on a Core of its own.
-async function receiptWorld(name: string, engine: 'workflow' | 'legacy' = 'workflow') {
+async function receiptWorld(name: string) {
   const env = await newEnv(name);
   const repo = await newRepo(env, `${name}-repo`, false);
   const core = new Core(previewConfig(env.state), (workspace) => resolveWorkspace(workspace, env.config), () => {}, '', { lockProc: env.proc });
@@ -616,10 +634,10 @@ async function receiptWorld(name: string, engine: 'workflow' | 'legacy' = 'workf
     const job: Job = {
       workspace: 'app', ticket, branch: `${ticket}-branch`, base: 'main', continues: null, builds_on: null, builds_on_commit: null, base_commit: base, target_commit: base, worktree,
       prepared_commit: git(worktree, 'rev-parse', 'HEAD').trim(), mr_attempts: 1, mr_conflict_turn: false, fixes: 0, gate_fixes: 0, gate_tokens: 0, state: 'ready_for_human_review',
-      iteration: 1, session_id: null, mr: null, created_at: RECEIPT_CREATED, updated_at: RECEIPT_CREATED, ...(engine === 'workflow' ? { engine } : {}),
+      iteration: 1, session_id: null, mr: null, created_at: RECEIPT_CREATED, updated_at: RECEIPT_CREATED, engine: 'workflow',
     };
     await core.jobs.write(job);
-    if (engine === 'workflow') await claimRecords(core, job);
+    await claimRecords(core, job);
     return job;
   };
   const workspace = await resolveWorkspace('app', env.config);
@@ -635,7 +653,7 @@ async function receiptWorld(name: string, engine: 'workflow' | 'legacy' = 'workf
   return { env, repo, jobs: core.jobs, prepare, handOver, handedOver, verified, dir: (ticket: string) => core.jobs.dir('app', ticket) };
 }
 
-test('a workflow job\'s hand-over writes its checkout receipt (0600, the hand-over\'s own time and commit, the checkout only as a digest); a classic one writes none; a config_locked refusal writes none and its retry does', async () => {
+test('a hand-over writes its checkout receipt (0600, the hand-over\'s own time and commit, the checkout only as a digest); a config_locked refusal writes none and its retry does', async () => {
   const w = await receiptWorld('receipt-write');
   const job = await w.prepare('P-1');
   // A stale sandbox lock while another job of the workspace works: config_locked before any receipt.
@@ -655,11 +673,6 @@ test('a workflow job\'s hand-over writes its checkout receipt (0600, the hand-ov
   assert.doesNotMatch(await readFile(join(w.dir('P-1'), PREVIEW_CHECKOUT_FILE), 'utf8'), new RegExp(w.repo.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&')));
   await w.handedOver('P-1');
   assert.equal(await w.verified('P-1'), true);
-
-  const classic = await receiptWorld('receipt-classic', 'legacy');
-  const plain = await classic.prepare('P-2');
-  assert.equal((await classic.handOver(plain)).ok, true);
-  assert.equal(await exists(join(classic.dir('P-2'), PREVIEW_CHECKOUT_FILE)), false);
 });
 
 test('the receipt is advisory: a write that fails is logged without detail and the hand-over goes on; a refused hand-over\'s receipt never verifies, and a fresh hand-over replaces it', async () => {
@@ -715,9 +728,7 @@ test('the receipt verifies only a finished hand-over in the same checkout: inter
   git(w.repo, 'add', 'edit.txt');
   git(w.repo, 'commit', '-q', '-m', 'mine');
   assert.equal(await verifyPreviewCheckout((await new JobStore(w.env.state).read('app', 'P-1'))!, w.dir('P-1'), w.repo), true);
-  // Not workflow, not handed over: never.
-  const { engine: _engine, ...classic } = job;
-  assert.equal(await verifyPreviewCheckout(classic as Job, w.dir('P-1'), w.repo), false);
+  // Not handed over: never.
   assert.equal(await verifyPreviewCheckout({ ...job, state: 'pushed' }, w.dir('P-1'), w.repo), false);
   // A branch switch.
   git(w.repo, 'switch', '-q', 'main');

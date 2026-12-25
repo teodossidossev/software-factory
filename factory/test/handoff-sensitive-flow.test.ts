@@ -8,8 +8,10 @@ import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { writeTask } from '../src/task-file.js';
-import { call, git, putTask, runCli, script, stop, waitFor } from './support/harness.js';
+import { call, git, putTask, runCli, script, stop, waitFor, wholeFlow } from './support/harness.js';
 import { exists, head, job, mrTurn, type Setup, setup, status, toClean, worktreeOf } from './support/handoff.js';
+
+wholeFlow();
 
 test('a change to .vscode/tasks.json: ready_for_human_review with handoff_sensitive naming it, the checkout unchanged; sf handover then hands it over', async () => {
   const s = await setup('handsens');

@@ -23,7 +23,7 @@ import { type NotifyMode, saveRegistry } from '../src/registry.js';
 import { STATS_MAX_EVENTS_BYTES } from '../src/stats.js';
 import { startFakeForge } from './support/fake-forge.js';
 import { newEnv, task } from './support/harness.js';
-import { fakeGithub, githubOrigin, pushedBranch, pushedJob, world } from './support/merged.js';
+import { fakeGithub, githubOrigin, pushedBranch, pushedJob as pushedRecord, world } from './support/merged.js';
 
 const TIMEOUT = { timeout: 60_000 };
 const SEEN = '2026-11-04T10:00:00.000Z'; // the run of pushedJob
@@ -31,6 +31,8 @@ const NAME = 'T-1.20261104T120000Z';
 const MINUTE = 60_000;
 const ROOT = process.getuid?.() === 0; // no permission holds root back
 const url = (number: number): string => `https://github.com/acme/app/pull/${number}`;
+// A pushed job's record on the workflow engine.
+const pushedJob = (...given: Parameters<typeof pushedRecord>): Job => ({ ...pushedRecord(...given), engine: 'workflow' });
 
 type Entry = MessagesRecord['messages'][number];
 const entry = (extra: Partial<Entry> = {}): Entry => ({ step: 'tell_team', to: 'SF_TEAM_SECRET', text: 'T-1 is merged', attempts: 0, attempted_at: null, status: 'pending', reason: null, ...extra });
@@ -227,21 +229,14 @@ test('stored: a workflow file that sf workflow validate refuses for the plan rev
   }
 });
 
-test('stored: a message beside a change that sf workflow validate and a start refuse for the workspace\'s check, its end-to-end check, the reviewers, the order of the steps or a hook\'s script sends nothing, on the engine that refuses it, with the place alone in the log, and the archive goes on; neither does one whose registry or engine settings cannot be read', TIMEOUT, async () => {
+test('stored: a message beside a change that sf workflow validate and a start refuse for the workspace\'s check, its end-to-end check, the reviewers, the order of the steps or a hook\'s script sends nothing, with the place alone in the log, and the archive goes on; neither does one whose registry or engine settings cannot be read', TIMEOUT, async () => {
   const w = await folders('messages-floor');
   const reviewers = { SF_REVIEW: 'on', SF_CLAUDE_REVIEW: 'always', SF_GATE: 'codex', SF_CODEX: process.execPath };
   const before = Object.keys(reviewers).map((name) => [name, process.env[name]] as const);
   Object.assign(process.env, reviewers);
   const register = (extra: object): Promise<void> => saveRegistry({ workspaces: { app: { read_checkout: w.config, work_checkout: w.config, test_command: 'npm test', ...extra } } }, w.config);
   const engines = join(w.jobs.root, '..', 'workspace-engines');
-  const engine = async (mode: 'classic' | 'workflow'): Promise<void> => {
-    await rm(engines, { recursive: true, force: true });
-    if (mode === 'workflow') {
-      await mkdir(engines, { recursive: true, mode: 0o700 });
-      const history = [{ mode, revision: 1, at: SEEN, actor: 'user', via: 'cli', canaries: [`C-1@${SEEN}`, `C-2@${SEEN}`] }];
-      await writeFile(join(engines, 'app.json'), JSON.stringify({ schema_version: 1, workspace: 'app', mode, revision: 1, history }), { mode: 0o600 });
-    }
-  };
+  await mkdir(engines, { recursive: true, mode: 0o700 });
   const ownCheck = 'bindings:\n  commands:\n    own: {shell: make check}\nsteps:\n  tests: {command: own}\n';
   const e2eSkipped = 'steps:\n  e2e: {when: {fact: fix_due, equals: true}}\n';
   const reviewsOff = 'steps:\n  claude_review: {enabled: false}\n  codex_gate: {enabled: false}\n';
@@ -253,30 +248,25 @@ test('stored: a message beside a change that sf workflow validate and a start re
   const unread = (code: string) => (ticket: string): string[] => [`The message after the merge of ${ticket} could not be stored (${code}).`];
   const e2e = { e2e_command: 'npm run e2e' };
   try {
-    for (const [index, [mode, workflow, registered, expected, spoil]] of ([
-      ['workflow', EXAMPLE, e2e, undefined],
-      ['classic', EXAMPLE, {}, undefined],
-      ['workflow', EXAMPLE + ownCheck, {}, refusedAt('')],
-      ['classic', EXAMPLE + ownCheck, {}, refusedAt('')],
-      ['workflow', EXAMPLE + e2eSkipped, e2e, refusedAt('')],
-      ['workflow', EXAMPLE + e2eSkipped, {}, undefined], // the entry decides
-      ['workflow', EXAMPLE + reviewsOff, { last_review_skill: '/skills/last' }, refusedAt(': steps.claude_review.enabled')],
-      ['classic', EXAMPLE + reviewsOff, { last_review_skill: '/skills/last' }, undefined],
-      ['workflow', EXAMPLE + reading, {}, refusedAt(`:5:${reading.indexOf('action: ') + 1}`)],
-      ['classic', EXAMPLE + reading, {}, undefined],
+    for (const [index, [workflow, registered, expected, spoil]] of ([
+      [EXAMPLE, e2e, undefined],
+      [EXAMPLE + ownCheck, {}, refusedAt('')],
+      [EXAMPLE + e2eSkipped, e2e, refusedAt('')],
+      [EXAMPLE + e2eSkipped, {}, undefined], // the entry decides
+      [EXAMPLE + reviewsOff, { last_review_skill: '/skills/last' }, refusedAt(': steps.claude_review.enabled')],
+      [EXAMPLE + reading, {}, refusedAt(`:5:${reading.indexOf('action: ') + 1}`)],
       // The script missing, another than the file's digest says, and the one it names.
-      ['workflow', EXAMPLE + hooked, {}, refusedAt(':6:3')],
-      ['classic', EXAMPLE + hooked, {}, undefined],
-      ['workflow', EXAMPLE + hooked, {}, refusedAt(':6:3'), () => writeFile(join(w.config, 'hooks', 'lint.sh'), `${script}# changed\n`)],
-      ['workflow', EXAMPLE + hooked, {}, undefined, () => writeFile(join(w.config, 'hooks', 'lint.sh'), script)],
-      ['workflow', EXAMPLE, {}, unread('engine_settings_invalid'), () => writeFile(join(engines, 'app.json'), '{')],
-      ['classic', EXAMPLE, {}, unread('registry_invalid'), () => writeFile(join(w.config, 'workspaces.json'), '{')],
+      [EXAMPLE + hooked, {}, refusedAt(':6:3')],
+      [EXAMPLE + hooked, {}, refusedAt(':6:3'), () => writeFile(join(w.config, 'hooks', 'lint.sh'), `${script}# changed\n`)],
+      [EXAMPLE + hooked, {}, undefined, () => writeFile(join(w.config, 'hooks', 'lint.sh'), script)],
+      [EXAMPLE, {}, unread('engine_settings_invalid'), () => writeFile(join(engines, 'app.json'), '{', { mode: 0o600 })],
+      [EXAMPLE, {}, unread('registry_invalid'), () => writeFile(join(w.config, 'workspaces.json'), '{')],
       // Without a message nothing is due, whatever else the file does.
-      ['workflow', `schema_version: 1\nextends: classic\n${ownCheck}`, {}, () => []],
-    ] as Array<['classic' | 'workflow', string, object, ((ticket: string) => string[]) | undefined, (() => Promise<void>)?]>).entries()) {
+      [`schema_version: 1\nextends: classic\n${ownCheck}`, {}, () => []],
+    ] as Array<[string, object, ((ticket: string) => string[]) | undefined, (() => Promise<void>)?]>).entries()) {
       const ticket = `Q-${index + 1}`;
       await register(registered);
-      await engine(mode);
+      await rm(join(engines, 'app.json'), { force: true });
       await settings(w.config, workflow);
       await spoil?.();
       const lines = await output(async () => void await w.archive(await w.put(ticket)));

@@ -1,11 +1,14 @@
 // The shared part of the end-to-end tests of the hand-over (SF-073; test/handoff.test.ts and, since
 // SF-152, test/handoff-recover.test.ts, split so that no file runs near run-tests' per-file limit):
 // the MR text turn, the Git probes of a checkout and the setup of a workspace with SF_HANDOFF=checkout.
+// The tests of the push and the merge request use its MR text with the run of the tests and its approval too.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { lstat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { type Job, JobStore } from '../../src/jobs.js';
+import { withChecks } from '../../src/mr.js';
+import { TESTING_HEADING } from '../../src/mr-form.js';
 import { call, git, newEnv, newRepo, putTask, serve, type Served, temp, waitFor } from './harness.js';
 
 export type Env = Awaited<ReturnType<typeof newEnv>>;
@@ -18,6 +21,18 @@ export function mrText(header: string): string {
     '## Checklist', '- [x] Branch name', '- [x] Target branch', '',
   ].join('\n');
 }
+
+// The MR text as the factory keeps and commits it in a file that called wholeFlow(): with the passed
+// run of the workspace's test command under ### Checks, whose line the prompt for the MR text gives too.
+// In the texts and the prompt that a test compares with them, seconds() takes the run's time out.
+export const PASSED_TESTS = '- Tests: passed in N s.';
+export const withPassedTests = (text: string): string => withChecks(text, TESTING_HEADING, PASSED_TESTS, 1);
+export const seconds = (text: string): string => text.replace(/passed in \d+ s\./, 'passed in N s.');
+
+// The arguments with which the user approves the commit that sf approve or sf mr create sends: the
+// one given, else the job's prepared one.
+export const approving = async (env: { state: string }, ticket: string, commit?: string): Promise<string[]> =>
+  ['--commit', commit ?? (await new JobStore(env.state).read('app', ticket))!.prepared_commit!];
 
 export const mrTurn = (ticket: string, title = 'Hand it over'): Record<string, unknown> => ({ write: { [`.software-factory/${ticket}.mr.md`]: mrText(`feat(${ticket}): ${title}`) }, text: 'MR text' });
 

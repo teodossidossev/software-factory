@@ -38,21 +38,17 @@ export interface Options {
   overlay?: string;
   command?: string;
   lastReview?: boolean;
-  engine?: 'classic';
   // What main has before the job starts, beside the repository's own files.
   prepare?: (env: Env, repo: string) => Promise<void>;
 }
 
-// A job of workspace app brought to its first finished state by a workflow claim (a classic one, with
-// engine), its runner ended.
+// A job of workspace app brought to its first finished state by a workflow claim, its runner ended.
 export async function finished(name: string, state: Finished, options: Options = {}): Promise<World> {
   const env = await newEnv(name, { SF_REVIEW: 'on', SF_HANDOFF: state === 'handed_over' ? 'checkout' : 'off', ...options.extra });
-  if (options.engine === undefined) {
-    const engines = join(env.state, 'workspace-engines');
-    await mkdir(engines, { recursive: true, mode: 0o700 });
-    const history = [{ mode: 'workflow', revision: 1, at: '2026-12-14T10:00:00.000Z', actor: 'user', via: 'cli', canaries: ['C-1@2026-12-12T10:00:00.000Z', 'C-2@2026-12-12T10:00:00.000Z'] }];
-    await writeFile(join(engines, 'app.json'), JSON.stringify({ schema_version: 1, workspace: 'app', mode: 'workflow', revision: 1, history }), { mode: 0o600 });
-  }
+  const engines = join(env.state, 'workspace-engines');
+  await mkdir(engines, { recursive: true, mode: 0o700 });
+  const history = [{ mode: 'workflow', revision: 1, at: '2026-12-14T10:00:00.000Z', actor: 'user', via: 'cli', canaries: ['C-1@2026-12-12T10:00:00.000Z', 'C-2@2026-12-12T10:00:00.000Z'] }];
+  await writeFile(join(engines, 'app.json'), JSON.stringify({ schema_version: 1, workspace: 'app', mode: 'workflow', revision: 1, history }), { mode: 0o600 });
   const repo = await newRepo(env, `${name}-repo`, false);
   await options.prepare?.(env, repo);
   const skill = join(env.home, 'team-review');
@@ -73,7 +69,7 @@ export async function finished(name: string, state: Finished, options: Options =
   try {
     await call(w.served, 'start', { workspace: 'app', ticket: T });
     await reach(w, state, first.iteration);
-    assert.equal((await jobOf(w)).engine, options.engine === undefined ? 'workflow' : 'classic');
+    assert.equal((await jobOf(w)).engine, 'workflow');
   } catch (error) {
     await stop(w.served);
     throw error;

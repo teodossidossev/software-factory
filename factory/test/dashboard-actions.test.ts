@@ -18,11 +18,14 @@ import { FactoryError } from '../src/errors.js';
 import { checkDecisionAuthority } from '../src/execution/workflow-confirmation.js';
 import { JobStore } from '../src/jobs.js';
 import type { DashboardQueue } from '../src/dashboard.js';
+import { factoryPrompt } from '../src/prompts.js';
 import type { QueueView } from '../src/queue.js';
 import { act, CSP, fakeActions, fakeSetup, fetchRaw, openStream, type Reply, ticketRow, workspaceRow } from './support/dashboard-client.js';
 import { fixture, withDashboard } from './support/dashboard-state.js';
-import { call, fakeLog, git, newEnv, newRepo, putTask, refused, script, serve, stop, waitFor, jobPrompt } from './support/harness.js';
+import { seconds, withPassedTests } from './support/handoff.js';
+import { call, fakeLog, git, newEnv, newRepo, putTask, script, serve, stop, turnsStarted, waitFor, wholeFlow } from './support/harness.js';
 
+wholeFlow();
 
 const error = (reply: Reply): { status: number; code: string } => ({ status: reply.status, code: JSON.parse(reply.body).error.code });
 
@@ -463,7 +466,10 @@ function mrText(header: string): string {
   ].join('\n');
 }
 
-test('dashboard actions end to end: say resumes needs_human, approve is refused until Clean prepared the branch, the push from the page, terminal refusals', async () => {
+// The body of the page's Approve: the job's run and the commit it shows.
+const approvalOf = (job: { created_at: string; prepared_commit: string | null }): { run: string; commit: string } => ({ run: job.created_at, commit: job.prepared_commit! });
+
+test('dashboard actions end to end: say resumes needs_human, approve is refused until Clean prepared the branch and without the commit it approves, the push from the page, terminal refusals', async () => {
   const env = await newEnv('dash-needs', { SF_MAX_ITERATIONS: '1' });
   const repo = await newRepo(env, 'dash-needs-repo', true);
   await putTask(env, repo, 'N-1', 'Needs human');
@@ -472,6 +478,7 @@ test('dashboard actions end to end: say resumes needs_human, approve is refused 
     { text: 'fixed' },
     { write: { 'a.txt': 'aa\n' }, text: 'resumed' },
     { startupFailure: 'sandbox: bubblewrap is not installed' },
+    { write: { 'a.txt': 'aaa\n' }, text: 'went on' },
     { write: { '.software-factory/N-1.mr.md': mrText('feat(N-1): Add a') }, text: 'prepared' },
   ]);
   const served = await serve(env);
@@ -482,8 +489,8 @@ test('dashboard actions end to end: say resumes needs_human, approve is refused 
     // SF_MAX_ITERATIONS=1: one Fix section, then iteration_limit.
     await call(served, 'request_fix', { workspace: 'app', ticket: 'N-1', content: 'first' });
     await waitFor(served, 'N-1', 'awaiting_review', 2);
-    assert.equal((await refused(served, 'request_fix', { workspace: 'app', ticket: 'N-1', content: 'more' })).code, 'iteration_limit');
-    assert.equal((await call(served, 'check', { workspace: 'app', ticket: 'N-1' })).state, 'needs_human');
+    await call(served, 'request_fix', { workspace: 'app', ticket: 'N-1', content: 'more' });
+    assert.equal((await waitFor(served, 'N-1', 'needs_human', 2)).error.code, 'iteration_limit');
 
     // needs_human without a prepared branch: approve is refused, say resumes the session.
     const early = await act(base, 'api/jobs/app/N-1/approve', {});
@@ -496,36 +503,42 @@ test('dashboard actions end to end: say resumes needs_human, approve is refused 
     }
     assert.deepEqual(error(await act(base, 'api/jobs/app/N-1/approve', {})), { status: 409, code: 'invalid_state' });
 
-    // Clean: the MR turn fails to start (needs_human with the turn's code), the retry prepares the branch.
+    // Clean: the MR turn fails to start (needs_human with the turn's code); a message goes on through a review, whose Clean prepares the branch.
     await call(served, 'mark_clean', { workspace: 'app', ticket: 'N-1' });
     const failed = await waitFor(served, 'N-1', 'needs_human');
     assert.deepEqual(failed.error, { code: 'sandbox_unavailable', message: 'sandbox: bubblewrap is not installed' });
     assert.deepEqual(error(await act(base, 'api/jobs/app/N-1/approve', {})), { status: 409, code: 'invalid_state' });
     assert.equal((await new JobStore(env.state).read('app', 'N-1'))!.mr_attempts, 1);
+    assert.deepEqual(result(await act(base, 'api/jobs/app/N-1/say', { message: 'Go on.' })), { state: 'working', queued: false });
+    await waitFor(served, 'N-1', 'awaiting_review', 4);
     await call(served, 'mark_clean', { workspace: 'app', ticket: 'N-1' });
-    await waitFor(served, 'N-1', 'ready_for_human_review', 3);
+    await waitFor(served, 'N-1', 'ready_for_human_review', 4);
     const ready = JSON.parse((await fetchRaw(new URL('api/jobs/app/N-1', base))).body);
     // The worktree stays until the push (SF-073).
     assert.equal(ready.job.worktree, join(env.state, 'worktrees', 'app', 'N-1'));
     assert.match(ready.job.prepared_commit, /^[0-9a-f]{40}$/);
-    // The push from the page; no link, because the origin is a local path.
-    const pushed = result(await act(base, 'api/jobs/app/N-1/approve', {}));
+    // The push from the page, only of the commit it names; no link, because the origin is a local path.
+    assert.equal(error(await act(base, 'api/jobs/app/N-1/approve', {})).code, 'push_approval_required');
+    const pushed = result(await act(base, 'api/jobs/app/N-1/approve', approvalOf(ready.job)));
     assert.deepEqual(pushed, { state: 'pushed', branch: 'N-1-needs-human', title: 'feat(N-1): Add a' });
-    assert.equal((await fetchRaw(new URL('api/jobs/app/N-1/mr', base))).body, mrText('feat(N-1): Add a'));
+    assert.equal(seconds((await fetchRaw(new URL('api/jobs/app/N-1/mr', base))).body), withPassedTests(mrText('feat(N-1): Add a')));
 
     // pushed is terminal for every action.
     for (const [action, body] of [['approve', {}], ['abort', {}], ['abort', { discard: true }], ['say', { message: 'x' }]] as const) {
       assert.deepEqual(error(await act(base, `api/jobs/app/N-1/${action}`, body)), { status: 409, code: 'invalid_state' }, action);
     }
     const log = await fakeLog(env);
-    assert.equal(log.length, 5);
-    assert.equal(log[2]!.prompt, await jobPrompt(env, 'go on\nplease', 'N-1', 3));
+    assert.equal(log.length, 6);
+    // The message whole, then the findings the limit held back, then the job's rules (with a test command).
+    const held = "The factory held back Fix 2 at the Fix round limit. Fix these findings unless the message above says otherwise, and answer each in the Report's `## Fix 2 items` table, as for a Fix section:\n"
+      + '- [R1, major] `README.md`: first Expected: As asked.\n- [R2, major] `README.md`: more Expected: As asked.';
+    assert.equal(log[2]!.prompt, factoryPrompt(`go on\nplease\n\n${held}`, 'N-1', 3, undefined, (await new JobStore(env.state).read('app', 'N-1'))!.base_commit, true));
   } finally {
     await stop(served);
   }
 });
 
-test('dashboard actions end to end: say queues during a turn, a hand-edited tip needs as_is, abort ends a preparation, discard and its refusals', async () => {
+test('dashboard actions end to end: say goes into the turn that runs, a hand-edited tip needs as_is, abort ends a preparation, discard and its refusals', async () => {
   const env = await newEnv('dash-pending');
   const repo = await newRepo(env, 'dash-pending-repo', true);
   for (const ticket of ['C-1', 'C-2', 'C-3', 'C-4']) {
@@ -533,9 +546,8 @@ test('dashboard actions end to end: say queues during a turn, a hand-edited tip 
   }
   const message = 'Please  keep "quotes",\nnew lines — ünïcödé 🚀 ';
   await script(env, [
-    // C-1: the say arrives while this turn runs and is queued as the next one.
-    { delayMs: 2500, write: { 'a.txt': 'a\n' }, text: 'iteration 1' },
-    { text: 'the said turn' },
+    // C-1: the say arrives while this turn runs, which ends only once it has it.
+    { write: { 'a.txt': 'a\n' }, text: 'iteration 1', messagesBeforeResult: 1 },
     // Clean: the MR text; the factory commits.
     { write: { '.software-factory/C-1.mr.md': mrText('feat(C-1): Add a') }, text: 'prepared' },
     // C-2: a preparation that abort ends.
@@ -551,7 +563,8 @@ test('dashboard actions end to end: say queues during a turn, a hand-edited tip 
     const jobs = new JobStore(env.state);
     const worktree = (ticket: string): string => join(env.state, 'worktrees', 'app', ticket);
     await call(served, 'start', { workspace: 'app', ticket: 'C-1' });
-    assert.deepEqual(result(await act(base, 'api/jobs/app/C-1/say', { message })), { state: 'working', queued: true });
+    await turnsStarted(env, 1);
+    assert.deepEqual(result(await act(base, 'api/jobs/app/C-1/say', { message })), { state: 'working', queued: false });
     await waitFor(served, 'C-1', 'awaiting_review', 1);
 
     // Clean: the stream shows preparing_mr, then ready; approve and say are refused meanwhile.
@@ -563,23 +576,25 @@ test('dashboard actions end to end: say queues during a turn, a hand-edited tip 
     assert.deepEqual(error(await act(base, 'api/jobs/app/C-1/say', { message: 'x' })), { status: 409, code: 'invalid_state' });
     assert.equal((await stream.next('jobs', (data) => data.jobs[0].state === 'ready_for_human_review')).jobs[0].ticket, 'C-1');
     stream.close();
-    const prepared = (await jobs.read('app', 'C-1'))!.prepared_commit!;
+    const approval = approvalOf((await jobs.read('app', 'C-1'))!);
+    const prepared = approval.commit;
     assert.equal(git(repo, 'rev-parse', 'C-1-job-c-1').trim(), prepared);
     // The tip is edited by hand: refused, then pushed as it is.
     const tree = git(repo, 'rev-parse', 'C-1-job-c-1^{tree}').trim();
     const edited = git(repo, 'commit-tree', tree, '-p', prepared, '-m', 'feat(C-1): Add a').trim();
     git(repo, 'update-ref', 'refs/heads/C-1-job-c-1', edited);
-    const changed = await act(base, 'api/jobs/app/C-1/approve', {});
+    const changed = await act(base, 'api/jobs/app/C-1/approve', approval);
     assert.deepEqual(error(changed), { status: 409, code: 'branch_changed' });
     assert.match(JSON.parse(changed.body).error.message, /Approve with --as-is/);
-    assert.deepEqual(error(await act(base, 'api/jobs/app/C-1/approve', { as_is: false })), { status: 409, code: 'branch_changed' });
-    assert.deepEqual(result(await act(base, 'api/jobs/app/C-1/approve', { as_is: true })), { state: 'pushed', branch: 'C-1-job-c-1', title: 'feat(C-1): Add a' });
+    assert.deepEqual(error(await act(base, 'api/jobs/app/C-1/approve', { as_is: false, ...approval })), { status: 409, code: 'branch_changed' });
+    assert.equal(error(await act(base, 'api/jobs/app/C-1/approve', { as_is: true, ...approval })).code, 'push_approval_required');
+    assert.deepEqual(result(await act(base, 'api/jobs/app/C-1/approve', { as_is: true, run: approval.run, commit: edited })), { state: 'pushed', branch: 'C-1-job-c-1', title: 'feat(C-1): Add a' });
     const pushed = (await jobs.read('app', 'C-1'))!;
     assert.deepEqual([pushed.state, pushed.mr_attempts, pushed.iteration, pushed.prepared_commit], ['pushed', 1, 1, edited]);
     assert.deepEqual(error(await act(base, 'api/jobs/app/C-1/abort', {})), { status: 409, code: 'invalid_state' });
+    // The message went into the first turn, whole and once; the MR text's turn came next.
     let log = await fakeLog(env);
-    assert.equal(log.length, 3);
-    assert.equal(log[1]!.prompt, await jobPrompt(env, message, 'C-1', 1));
+    assert.deepEqual(log.map((line) => (line as { told?: string }).told ?? 'a turn'), ['a turn', message, 'a turn']);
 
     // C-2: abort while the MR preparation runs ends the job; the worktree stays.
     await call(served, 'start', { workspace: 'app', ticket: 'C-2' });
@@ -613,7 +628,7 @@ test('dashboard actions end to end: say queues during a turn, a hand-edited tip 
     assert.deepEqual([partial.state, partial.branch, partial.discarded, partial.error.code], ['aborted', 'C-4-job-c-4', false, 'discard_failed']);
     assert.match(partial.error.message, /^git branch -D C-4-job-c-4 failed:/);
     assert.equal((await jobs.read('app', 'C-4'))!.error?.code, 'discard_failed');
-    // Six, not seven: the aborted preparation of C-2 was ended before its delayed turn logged.
+    // Six (five turns and the message), not seven: the aborted preparation of C-2 was ended before its delayed turn logged.
     log = await fakeLog(env);
     assert.equal(log.length, 6);
   } finally {

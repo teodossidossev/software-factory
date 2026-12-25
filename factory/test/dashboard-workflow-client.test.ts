@@ -14,13 +14,14 @@
 // same rail, the preview message while pending, refused or stale; Save, Reload and Cancel. Script
 // checks, not browser acceptance.
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { loadConfig } from '../src/config.js';
-import { readWorkflowView } from '../src/dashboard-workflow.js';
+import { projectWorkflowView, readWorkflowView } from '../src/dashboard-workflow.js';
 import { saveRegistry } from '../src/registry.js';
+import { buildWorkflow } from '../src/workflow.js';
 import { changeWorkflowText, type WorkflowValue } from '../src/workflow-edit.js';
 import { type FakeElement, type FetchRequest, loadPage, type Page } from './support/fake-dom.js';
 
@@ -779,7 +780,7 @@ test('workflow client (SF-416): a step\'s details in order: what it does with it
 
   // Implement: the model from SF_MODEL, set in the environment; its routes in and out.
   stepButton(page, 'implement').click();
-  assert.deepEqual([settingRows(page).Model, settingRows(page)['Turn limit'], settingRows(page).Session], ['Opus 5.5 · set for the whole factory (SF_MODEL)', '150 (SF_MAX_TURNS, default)', 'a fresh session']);
+  assert.deepEqual([settingRows(page).Model, settingRows(page)['Turn limit'], settingRows(page).Session], ['Opus 5.5 · set for the whole factory (SF_MODEL)', '150 · the factory\'s own (SF_MAX_TURNS is not set)', 'a fresh session']);
   assert.deepEqual([lines('By itself'), lines('When it stops for you'), settingRows(page, 'Your answers')], [[], ['Question for you'], { Send: 'your message goes to the Implementer.' }]);
   stepButton(page, 'fix').click();
   assert.deepEqual(lines('By itself'), ['Findings go back to Fix, up to 8 rounds.', 'A failure goes back to Fix, up to 2 rounds each.', 'Findings go back to Fix, up to 1 round.']);
@@ -1421,6 +1422,117 @@ test('workflow client: the plan check\'s details have Claude\'s turns after its 
   }
   const before = await opened(older as unknown as Awaited<ReturnType<typeof classic>>);
   assert.deepEqual([before[TURNS], before[BUDGET], before.SF_TASK_CHECK_MAX_TURNS], [undefined, undefined, '100 (SF_TASK_CHECK_MAX_TURNS, environment)']);
+});
+
+// A step's rows between Effort and what the step itself declares, in their order: its action's
+// settings and its limits, a name that comes twice twice.
+const DECLARED = ['Time limit', 'Session', 'Escalation', 'Skills', 'Principles', 'Budget', 'Quality floor', 'Optional', 'Enabled'];
+function actionRows(page: Page, key: string): string[] {
+  stepButton(page, key).click();
+  const cells = partOf(page, 'Settings')!.querySelectorAll('dt, dd').map((node) => node.textContent);
+  const named = cells.flatMap((name, index) => (index % 2 === 0 ? [[name, cells[index + 1]!] as const] : []));
+  return named.filter(([name]) => name !== 'Model' && name !== 'Effort' && !DECLARED.includes(name)).map(([name, text]) => `${name}|${text}`);
+}
+type Classic = Awaited<ReturnType<typeof classic>>;
+// The selection of a workspace on the old engine.
+async function openOld(selection: unknown): Promise<Page> {
+  const page = await openPage('#workflow');
+  reads(page).at(-1)!.respond(200, { ...answer(selection), form: { engine: 'classic', models: { claude: [], codex: [] }, efforts: { claude: [], codex: [] } } });
+  await page.flush();
+  return page;
+}
+
+test('workflow client: a step\'s limits by its action: each once, in the place of its setting\'s row, with its number and who set it: the workspace\'s file, the shared one, the environment, nobody', async () => {
+  const [TURNS, CONTINUES, ROUNDS, BUDGET] = ['Turn limit', 'Continues after the turn limit', 'Rounds without progress', 'Token budget'];
+  const files = ['limits:', '  implementer_max_turns: 3000', '  implementer_turn_limit_continues: 0', '  review_max_turns: 90', '  stalled_review_rounds: 6', '  stalled_gate_rounds: 9', '  gate_token_budget: {tokens_per_block: 7000000, changed_lines_per_block: 300}'];
+  const env = { SF_MAX_TURNS: '3000', SF_TURN_LIMIT_CONTINUES: '0', SF_REVIEW_MAX_TURNS: '90', SF_MAX_ITERATIONS: '6', SF_GATE_MAX_ROUNDS: '9', SF_GATE_MAX_TOKENS: '7000000' };
+  const set = { turns: '3,000', continues: '0', review: '90', rounds: '6', gate: '9', budget: '7,000,000 tokens for every started 300 changed lines' };
+  const factory = { turns: '150', continues: '1', review: '60', rounds: '3', gate: '5', budget: '5,000,000 tokens for every started 2,000 changed lines' };
+  // The answer of the shared file's limits: the same numbers, each from that file (test/workflow-shared-page.test.ts reads one from the disk).
+  const shared = await classic('app', {}, files);
+  Object.values(shared.job_limits.workflow).forEach((limit) => { limit.from = 'shared'; });
+  // The design review's row: its setting's, as every action's setting is said.
+  const [ofEnv, ofFactory] = ['90 (SF_REVIEW_MAX_TURNS, environment)', '60 (SF_REVIEW_MAX_TURNS, default)'];
+  for (const [selection, numbers, words, design] of [
+    [await classic('app', env, files), set, () => 'set for this workspace', ofEnv],
+    [shared, set, () => 'from the shared settings', ofFactory],
+    [await classic('app', env), { ...set, budget: '7,000,000 tokens for every started 2,000 changed lines' }, (name: string) => `set for the whole factory (${name})`, ofEnv],
+    [await classic('app', { SF_MAX_ITERATIONS: '' }), factory, (name: string) => `the factory's own (${name} is not set)`, ofFactory],
+  ] as Array<[Classic, typeof set, (name: string) => string, string]>) {
+    const page = await openWorkflow(selection);
+    const turns = [`${TURNS}|${numbers.turns} · ${words('SF_MAX_TURNS')}`, `${CONTINUES}|${numbers.continues} · ${words('SF_TURN_LIMIT_CONTINUES')}`];
+    const review = `${TURNS}|${numbers.review} · ${words('SF_REVIEW_MAX_TURNS')}`;
+    assert.deepEqual([actionRows(page, 'implement'), actionRows(page, 'mr_text')], [turns, turns]);
+    assert.deepEqual(actionRows(page, 'fix'), [...turns, `${ROUNDS}|${numbers.rounds} · ${words('SF_MAX_ITERATIONS')}`, 'Fix session|resume (SF_FIX_SESSION, default)']);
+    assert.deepEqual([actionRows(page, 'claude_review'), actionRows(page, 'simplify')], [[review], [review]]);
+    assert.deepEqual(actionRows(page, 'last_review'), [review, 'Last review skill|not set (last_review_skill, default)']);
+    assert.deepEqual(actionRows(page, 'codex_gate').slice(-2), [`${BUDGET}|${numbers.budget} · ${words('SF_GATE_MAX_TOKENS')}`, `${ROUNDS}|${numbers.gate} · ${words('SF_GATE_MAX_ROUNDS')}`]);
+    // The design review's session takes the setting whatever the file says; a step without a session has no limit.
+    assert.deepEqual(actionRows(page, 'design_review'), [`${TURNS}|${design}`]);
+    assert.ok(actionRows(page, 'tests').every((row) => ![TURNS, CONTINUES, ROUNDS, BUDGET].includes(row.split('|')[0]!)));
+    // No limit on the canvas but the rounds of a route.
+    assert.doesNotMatch(shownText(root(page).querySelector('.wp-railcard')!), /turn limit|token budget|without progress/i);
+  }
+});
+
+test('workflow client: the limits go by the action\'s handler, not by a step\'s name: an added step with the action skill, and actions that bind the settings in part, elsewhere or not at all', async () => {
+  const template = await readFile(new URL('../../workflows/classic.yaml', import.meta.url), 'utf8');
+  const project = (lines: string[], settings: NodeJS.ProcessEnv = {}): Classic => projectWorkflowView('app', buildWorkflow('classic', template, { workspace: 'app', text: ['schema_version: 1', 'extends: classic', ...lines, ''].join('\n') }), { read_checkout: '/srv/app' }, loadConfig({ HOME: '/srv/home', ...settings }));
+  const skill = ['insert_after:', '  - after: implement', '    step: {id: own_look, executor: claude, action: skill, skills: [look], findings: fix}'];
+  const added = await openWorkflow(project([...skill, 'limits: {review_max_turns: 12}']));
+  assert.deepEqual(actionRows(added, 'own_look'), ['Turn limit|12 · set for this workspace']);
+
+  const [turns, continues, rounds] = [
+    'Turn limit|150 · the factory\'s own (SF_MAX_TURNS is not set)', 'Continues after the turn limit|1 · the factory\'s own (SF_TURN_LIMIT_CONTINUES is not set)', 'Rounds without progress|3 · the factory\'s own (SF_MAX_ITERATIONS is not set)',
+  ];
+  const bound = (selection: Classic, handler: string, settings: Array<[string, string]>): Classic => ({
+    ...selection, nodes: selection.nodes.map((node) => (node.type === 'step' && node.action_handler === handler ? { ...node, action_settings: settings.map(([field, setting]) => ({ field, setting })) } : node)),
+  });
+  const plain = project([]);
+  for (const [settings, expected] of [
+    // None of its limits' settings: at the end of the action's.
+    [[['session', 'SF_FIX_SESSION']], ['Fix session|resume (SF_FIX_SESSION, default)', turns, continues, rounds]],
+    [[], [turns, continues, rounds]],
+    // One of them: the others right after it.
+    [[['turn_limit_continues', 'SF_TURN_LIMIT_CONTINUES'], ['session', 'SF_FIX_SESSION']], [continues, turns, rounds, 'Fix session|resume (SF_FIX_SESSION, default)']],
+    // The rounds bound too, before the turns: each in its setting's place.
+    [[['rounds', 'SF_MAX_ITERATIONS'], ['session', 'SF_FIX_SESSION'], ['max_turns', 'SF_MAX_TURNS']], [rounds, 'Fix session|resume (SF_FIX_SESSION, default)', turns, continues]],
+    // The reviewers' setting as its turn limit, which its session never takes.
+    [[['max_turns', 'SF_REVIEW_MAX_TURNS'], ['session', 'SF_FIX_SESSION']], ['Fix session|resume (SF_FIX_SESSION, default)', turns, continues, rounds]],
+    // One setting twice.
+    [[['max_turns', 'SF_MAX_TURNS'], ['more_turns', 'SF_MAX_TURNS']], [turns, continues, rounds]],
+  ] as Array<[Array<[string, string]>, string[]]>) {
+    assert.deepEqual(actionRows(await openWorkflow(bound(plain, 'fix', settings)), 'fix'), expected, JSON.stringify(settings));
+  }
+});
+
+test('workflow client: an answer without job_limits shows the settings\' rows and the route\'s resolved cap, on either engine; with it the old engine\'s rows and route take the settings\' numbers, a cap with a number of its own as it stands', async () => {
+  const selection = await classic('app', { SF_MAX_TURNS: '80' }, ['limits: {implementer_max_turns: 300, stalled_review_rounds: 2, stalled_gate_rounds: 9}']);
+  const { job_limits: _limits, ...older } = selection;
+  const route = (page: Page, id = 'review_fix'): string => labels(page).find(([routes]) => routes.split(' ').includes(id))![1];
+  for (const page of [await openWorkflow(older), await openOld(older)]) {
+    assert.deepEqual(actionRows(page, 'fix'), ['Turn limit|80 (SF_MAX_TURNS, environment)', 'Continues after the turn limit|1 (SF_TURN_LIMIT_CONTINUES, default)', 'Fix session|resume (SF_FIX_SESSION, default)']);
+    assert.deepEqual(actionRows(page, 'codex_gate').slice(-2), ['Tokens per 2000 changed lines|5000000 (SF_GATE_MAX_TOKENS, default)', 'Rounds without progress|5 (SF_GATE_MAX_ROUNDS, default)']);
+    assert.equal(route(page), '↺ Findings go back to Fix, up to 2 rounds');
+  }
+  assert.equal(route(await openWorkflow(selection)), '↺ Findings go back to Fix, up to 2 rounds');
+  const old = await openOld(selection);
+  assert.deepEqual([route(old), route(old, 'tests_fix')], ['↺ Findings go back to Fix, up to 8 rounds', '↺ A failure goes back to Fix, up to 2 rounds each']);
+  assert.equal(actionRows(old, 'implement')[0], 'Turn limit|80 · set for the whole factory (SF_MAX_TURNS)');
+  // The gate's rounds behind the cap, on a return and on a forward route, which the details alone show.
+  const gated = {
+    ...selection, transitions: selection.transitions.map((item) => (item.id === 'review_fix' ? { ...item, cap: { setting: 'SF_GATE_MAX_ROUNDS' as const }, resolved_cap: 9 }
+      : item.id === 'simplify_failed' ? { ...item, cap: { setting: 'SF_MAX_ITERATIONS' as const }, resolved_cap: 2 } : item)),
+  };
+  const byItself = (page: Page, key: string): string[] => {
+    stepButton(page, key).click();
+    return partOf(page, 'By itself')!.querySelectorAll('li').map((node) => node.textContent);
+  };
+  for (const [page, gate, forward] of [[await openWorkflow(gated), 9, 2], [await openOld(gated), 5, 8]] as const) {
+    assert.deepEqual([route(page), byItself(page, 'claude_review'), byItself(page, 'simplify')], [
+      `↺ Findings go back to Fix, up to ${gate} rounds`, [`Findings go back to Fix, up to ${gate} rounds.`], [`On failure: goes on to Tests and end-to-end, up to ${forward} rounds.`],
+    ]);
+  }
 });
 
 test('workflow client: the details\' Model and Effort say each value and where it comes from: the step, its setting, Codex\'s config.toml at its top level or in a profile, else the agent\'s default, for a step, the plan check and the plan revision', async () => {

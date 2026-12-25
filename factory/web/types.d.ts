@@ -1546,8 +1546,8 @@ type WorkflowViewSource = 'step' | 'setting' | 'default' | 'undeclared';
 // with the setting it reads, its value in the selection's settings; launch_settings: the settings an
 // agent step's launch takes its model and effort from on each engine where no file states them, null
 // for the agent's own default and for any other step. skills_from, skills_in, enabled_in, added_in,
-// action_settings and launch_settings are absent in an older projection, such as the one a dashboard
-// capture serves from the installed factory).
+// action_settings and launch_settings are absent in an older projection, one of a server from before
+// they were sent).
 interface WorkflowViewStep {
   type: 'step';
   id: string;
@@ -1600,7 +1600,7 @@ interface WorkflowViewGroup {
 type WorkflowViewNode = WorkflowViewGroup | WorkflowViewStep;
 
 // An explicit transition: src/dashboard-workflow.ts WorkflowViewTransition (resolved_cap: the
-// cap's number, a setting's resolved; null without a cap; answer and stop: the user's answer and the
+// cap's number, for one that names a setting the new engine's; null without a cap; answer and stop: the user's answer and the
 // stop it answers at, null when its condition names none; command: a command edge).
 interface WorkflowViewTransition {
   id: string;
@@ -1624,7 +1624,7 @@ interface WorkflowViewSetting {
   source: 'environment' | 'default' | 'workspaces.json' | null;
 }
 
-// The job's limits: src/dashboard-workflow.ts WorkflowViewLimits.
+// The job's limits as the files say them: src/dashboard-workflow-limits.ts WorkflowViewLimits.
 interface WorkflowViewLimits {
   iterations: number | null;
   cost_usd: number | null;
@@ -1725,7 +1725,9 @@ interface WorkflowViewPlanning {
 // The selected workspace's workflow, or with _shared as its workspace the one of the shared settings
 // alone: src/dashboard-workflow.ts WorkflowViewSelection (nodes: the
 // flow in depth-first child order, the flow's own group first; planning: null without one;
-// settings: the settings referenced, with their values and sources; overlay and shared: whether the
+// settings: the settings referenced, with their values and sources; job_limits: the limits the
+// workspace's next job gets on each engine, with where each comes from as a WorkflowViewPolicyValue
+// says it and its setting's name, absent from an older server; overlay and shared: whether the
 // workspace's own file and the shared settings file take part; choices: each value the form can set,
 // by its place in the workspace's file: a model or an effort with the agent that takes it, any other
 // with its allowed values in the order of the buttons, each with whether that file states it (a null
@@ -1739,6 +1741,10 @@ type WorkflowViewSelection =
     workspace: string; state: 'ok'; template_id: string; schema_version: 1; overlay: boolean; shared: boolean;
     planning: WorkflowViewPlanning | null;
     nodes: WorkflowViewNode[]; transitions: WorkflowViewTransition[]; limits: WorkflowViewLimits;
+    job_limits?: Record<'classic' | 'workflow', Record<
+      'stalled_review_rounds' | 'stalled_gate_rounds' | 'implementer_max_turns' | 'implementer_turn_limit_continues' | 'review_max_turns' | 'gate_token_budget',
+      { value: number | { tokens_per_block: number; changed_lines_per_block: number }; from: 'overlay' | 'shared' | 'setting' | 'default'; setting: string }
+    >>;
     settings: WorkflowViewSetting[];
     yaml: string; lines: Record<string, { start: number; end: number }>;
     choices?: Record<string, {

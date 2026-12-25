@@ -8,8 +8,10 @@
 // all workspaces", "set for the whole factory", "the factory's own"), and the sentence under a value
 // that takes a protection away or that nothing uses (wpMeaning). Also the words of the settings all
 // workspaces share, where the page shows those (wpAll): who gets a value (wpReach), and the two
-// buttons that lead from one workspace to all and back (wpPair). On the old engine a step's model and
-// effort are the factory's settings at both places, whatever the file says. The controls in the rows
+// buttons that lead from one workspace to all and back (wpPair). A step's limits are those the
+// workspace's next job gets, for all workspaces those of one whose own file sets none. On the old
+// engine a step's model and effort are the factory's settings at both places, and so are its limits,
+// whatever the settings files say. The controls in the rows
 // and the words after a rail button's value are workflow-form.js's. Every string of the answer is set
 // as text. A classic script, loaded in order with defer, sharing the page's globals with the others.
 // This file has no import or export on purpose: the compiler keeps it a script, so its top-level
@@ -421,19 +423,71 @@ function wfSkillsText(of: Pick<WorkflowViewStep, 'skills' | 'skills_from' | 'ski
 // which value a row is: an action's setting has none, and may be named like one of the step's rows.
 type WfSettingRow = [name: string, text: string, at?: string | undefined];
 
-// A job step's settings, each with its current value and where it comes from: an agent step's model
-// and effort first (wfAgentText), then its action's other settings and the rest of what the step
-// declares. An older projection without action_settings binds no setting.
-function wfStepSettings(shown: WfShown, step: WorkflowViewStep): WfSettingRow[] {
-  const at = (field: string): string => `steps.${step.id}.${field}`;
-  const rows: WfSettingRow[] = step.executor_kind !== 'agent' ? [] : [['Model', wfAgentText(shown, step, 'model'), at('model')], ['Effort', wfAgentText(shown, step, 'effort'), at('effort')]];
-  for (const { field, setting } of step.action_settings ?? []) {
+// The limits a job gets on one engine, by their names.
+type WpLimits = NonNullable<WfShown['job_limits']>['workflow'];
+type WpLimitName = keyof WpLimits;
+
+// The limits the next job gets on the engine shown (wpOldEngine), of the workspace or, for all of them,
+// of one whose own file sets none; undefined in an older projection.
+const wpJobLimits = (shown: WfShown): WpLimits | undefined => shown.job_limits?.[wpOldEngine() ? 'classic' : 'workflow'];
+
+// The limits a step's session takes, by its action's handler, in the order of their rows. The design
+// review is not among them: its session takes the factory's setting on both engines, which its action's
+// row says.
+const WP_TURNS: readonly WpLimitName[] = ['implementer_max_turns', 'implementer_turn_limit_continues'];
+const WP_LIMITS: Readonly<Record<string, readonly WpLimitName[]>> = {
+  implement: WP_TURNS, mr_text: WP_TURNS, fix: [...WP_TURNS, 'stalled_review_rounds'],
+  claude_review: ['review_max_turns'], simplify: ['review_max_turns'], last_review: ['review_max_turns'], skill: ['review_max_turns'],
+  codex_gate: ['gate_token_budget', 'stalled_gate_rounds'],
+};
+const WP_LIMIT_NAMES: Readonly<Record<WpLimitName, string>> = {
+  implementer_max_turns: 'Turn limit', implementer_turn_limit_continues: 'Continues after the turn limit', review_max_turns: 'Turn limit',
+  stalled_review_rounds: 'Rounds without progress', stalled_gate_rounds: 'Rounds without progress', gate_token_budget: 'Token budget',
+};
+
+// A limit with who set it, in the words of wpPolicyText.
+function wpLimitText({ value, from, setting }: WpLimits[WpLimitName]): string {
+  const words = (number: number): string => number.toLocaleString('en-US');
+  const text = typeof value === 'number' ? words(value) : `${words(value.tokens_per_block)} tokens for every started ${words(value.changed_lines_per_block)} changed lines`;
+  return wpPolicyText({ value: text, from, setting }, '');
+}
+
+// The rows of an action's settings but for the model and the effort, with the limits of the step's
+// session (WP_LIMITS) in them, each once: a limit stands where the action binds its setting, one whose
+// setting the action does not bind after the last of those it binds, else at the end. No other row has
+// the setting of a limit or the name of one of these. An older projection without job_limits, and a
+// step whose session takes none, have the settings alone.
+function wpActionRows(shown: WfShown, step: WorkflowViewStep): WfSettingRow[] {
+  const bound = (step.action_settings ?? []).flatMap(({ field, setting }): Array<{ setting: string; row: WfSettingRow }> => {
     const found = wpSetting(shown, setting);
     if (field === 'model' || field === 'effort' || found === undefined || (field === 'timeout_ms' && step.timeout_ms !== null)) {
-      continue;
+      return [];
     }
-    rows.push([(wpAll() ? WF_FIELDS_ALL[field] : undefined) ?? WF_FIELDS[field] ?? wpHuman(field), wfSettingText(found, 'not set', (value) => (field.endsWith('timeout_ms') && typeof value === 'number' ? wfDuration(value) : String(value)))]);
+    const name = (wpAll() ? WF_FIELDS_ALL[field] : undefined) ?? WF_FIELDS[field] ?? wpHuman(field);
+    return [{ setting, row: [name, wfSettingText(found, 'not set', (value) => (field.endsWith('timeout_ms') && typeof value === 'number' ? wfDuration(value) : String(value)))] }];
+  });
+  const limits = wpJobLimits(shown);
+  const handler = step.action_handler;
+  if (limits === undefined || handler === null || !Object.hasOwn(WP_LIMITS, handler)) {
+    return bound.map(({ row }) => row);
   }
+  const taken = WP_LIMITS[handler]!.map((name) => ({
+    place: bound.findIndex(({ setting }) => setting === limits[name].setting), setting: limits[name].setting, row: [WP_LIMIT_NAMES[name], wpLimitText(limits[name])] as WfSettingRow,
+  }));
+  const rowsAt = (place: number): WfSettingRow[] => taken.filter((limit) => limit.place === place).map(({ row }) => row);
+  const last = bound.findLastIndex(({ setting }) => taken.some((limit) => limit.setting === setting));
+  const stays = ({ setting, row }: (typeof bound)[number]): boolean => Object.values(limits).every((limit) => limit.setting !== setting) && taken.every((limit) => limit.row[0] !== row[0]);
+  const rows = bound.flatMap((entry, index) => [...rowsAt(index), ...(stays(entry) ? [entry.row] : []), ...(index === last ? rowsAt(-1) : [])]);
+  return last === -1 ? [...rows, ...rowsAt(-1)] : rows;
+}
+
+// A job step's settings, each with its current value and where it comes from: an agent step's model
+// and effort first (wfAgentText), then its action's other settings with the limits of its session
+// (wpActionRows) and the rest of what the step declares. An older projection without action_settings
+// binds no setting.
+function wfStepSettings(shown: WfShown, step: WorkflowViewStep): WfSettingRow[] {
+  const at = (field: string): string => `steps.${step.id}.${field}`;
+  const agent: WfSettingRow[] = step.executor_kind !== 'agent' ? [] : [['Model', wfAgentText(shown, step, 'model'), at('model')], ['Effort', wfAgentText(shown, step, 'effort'), at('effort')]];
   const named = (id: string): string => {
     const found = wfFind(shown, id);
     return found?.kind === 'step' ? wpStepWords(found.step).name : wpHuman(id);
@@ -452,7 +506,7 @@ function wfStepSettings(shown: WfShown, step: WorkflowViewStep): WfSettingRow[] 
     ['Lock', step.command === null ? null : step.lock ?? 'none'],
     ['Ports', step.command === null ? null : step.ports.length === 0 ? 'none' : step.ports.join(', ')],
   ];
-  return [...rows, ...extra.filter((row): row is WfSettingRow => row[1] !== null)];
+  return [...agent, ...wpActionRows(shown, step), ...extra.filter((row): row is WfSettingRow => row[1] !== null)];
 }
 
 // The skills of a planning stage's agents: the plan check's for each one, the plan revision's Codex's

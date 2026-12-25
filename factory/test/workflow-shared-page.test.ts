@@ -1,6 +1,6 @@
 // The settings all workspaces share (workflows/_shared.yaml) on the Workflow page and in its editor:
 // each value names the file that set it, in the answer and in the page's words (the planning values,
-// a step's own model and effort); the line above the YAML names the files that take part; a fault in
+// a step's own model and effort, the limits of its session); the line above the YAML names the files that take part; a fault in
 // the shared file is named with its line on the page, and before its message in Preview and Save,
 // never quoted; the editor's first text extends the shared file wherever its entry exists. Then the
 // form: a step's and the planning's model and effort, the switches, who checks a plan and the rounds
@@ -2331,6 +2331,90 @@ test('Preview and Save refuse a skill of the planning that is not installed, at 
     assert.deepEqual(preview.answer.result, { valid: true, projection: before });
     assert.equal((await post(site, OVERLAY_API, { content: good, sha256 })).status, 200);
   });
+});
+
+// The rows of a step's details that say a limit, by name.
+const LIMIT_ROWS = ['Turn limit', 'Continues after the turn limit', 'Rounds without progress', 'Token budget'];
+const limitRows = (page: Page, key: string): Record<string, string> => Object.fromEntries(Object.entries(details(page, key)).filter(([name]) => LIMIT_ROWS.includes(name)));
+// The rounds of the return from Reviews to Fix, on the rail and in Fix's details.
+function reviewRoute(page: Page): Array<string | undefined> {
+  const on = root(page).querySelectorAll('.wp-looplabel').find((node) => node.dataset.wfroute!.split(' ').includes('review_fix'))?.textContent.replace('↺ ', '');
+  select(page, 'fix');
+  const part = root(page).querySelectorAll('.wf-inspector .wf-part').find((node) => node.querySelector('h4')!.textContent === 'By itself')!;
+  return [on, part.querySelectorAll('li').map((node) => node.textContent).find((line) => line.startsWith('Findings go back to Fix, up to') && !line.endsWith('up to 1 round.'))];
+}
+
+test('the limits of a step are those its next job gets: the shared file\'s 300 at Implement, Fix and the MR text, the workspace\'s own over it, with the rounds of the route; a draft in Edit shows its number', async () => {
+  await withSite(async (site) => {
+    const look = { id: 'human_review', executor: 'claude', action: 'skill', skills: ['tdd'], findings: 'fix' };
+    await site.put(file('classic', { limits: { implementer_max_turns: 300, stalled_review_rounds: 1200 }, insert_after: [{ after: 'implement', step: look }] }));
+    const turns = { 'Turn limit': '300 · from the shared settings', 'Continues after the turn limit': '1 · the factory\'s own (SF_TURN_LIMIT_CONTINUES is not set)' };
+    const page = await shownPage(site);
+    assert.deepEqual([limitRows(page, 'implement'), limitRows(page, 'mr_text')], [turns, turns]);
+    assert.deepEqual(limitRows(page, 'fix'), { ...turns, 'Rounds without progress': '1,200 · from the shared settings' });
+    const reviewer = { 'Turn limit': '45 · set for the whole factory (SF_REVIEW_MAX_TURNS)' };
+    assert.deepEqual([limitRows(page, 'claude_review'), limitRows(page, 'human_review')], [reviewer, reviewer]);
+
+    await site.put(file('classic', { limits: { implementer_max_turns: 300, stalled_review_rounds: 4 } }), file('shared', { limits: { implementer_max_turns: 150, stalled_review_rounds: 2 } }));
+    const form = await openForm(site, '#workflow/implement');
+    const own = { ...turns, 'Turn limit': '150 · set for this workspace' };
+    assert.deepEqual([limitRows(form.page, 'implement'), limitRows(form.page, 'fix')], [own, { ...own, 'Rounds without progress': '2 · set for this workspace' }]);
+    assert.deepEqual(reviewRoute(form.page), ['Findings go back to Fix, up to 2 rounds', 'Findings go back to Fix, up to 2 rounds.']);
+    // The draft's number, before it is saved.
+    named(form.page, 'edit')!.click();
+    await form.settle();
+    source(form.page).value = file('shared', { limits: { implementer_max_turns: 420 } });
+    source(form.page).dispatch('input');
+    form.page.tick(300);
+    await form.settle();
+    assert.equal(limitRows(form.page, 'implement')['Turn limit'], '420 · set for this workspace');
+    assert.equal(limitRows(form.page, 'fix')['Rounds without progress'], '4 · from the shared settings');
+    assert.deepEqual(reviewRoute(form.page), ['Findings go back to Fix, up to 4 rounds', 'Findings go back to Fix, up to 4 rounds.']);
+  }, { settings: { SF_MAX_TURNS: '80', SF_REVIEW_MAX_TURNS: '45' } });
+});
+
+test('the limits on the old engine: the settings\' numbers in the rows and in the route, whatever the files say', async () => {
+  await withSite(async (site) => {
+    const limits = { implementer_max_turns: 300, review_max_turns: 90, stalled_review_rounds: 2, stalled_gate_rounds: 9, gate_token_budget: { tokens_per_block: 600, changed_lines_per_block: 100 } };
+    await site.put(file('classic', { limits }), file('shared', { limits: { implementer_turn_limit_continues: 0 } }));
+    const page = await shownPage(site);
+    const turns = { 'Turn limit': '80 · set for the whole factory (SF_MAX_TURNS)', 'Continues after the turn limit': '1 · the factory\'s own (SF_TURN_LIMIT_CONTINUES is not set)' };
+    assert.deepEqual(['implement', 'mr_text', 'fix', 'last_review', 'codex_gate'].map((id) => limitRows(page, id)), [
+      turns, turns, { ...turns, 'Rounds without progress': '6 · set for the whole factory (SF_MAX_ITERATIONS)' }, { 'Turn limit': '60 · the factory\'s own (SF_REVIEW_MAX_TURNS is not set)' },
+      { 'Token budget': '5,000,000 tokens for every started 2,000 changed lines · the factory\'s own (SF_GATE_MAX_TOKENS is not set)', 'Rounds without progress': '5 · the factory\'s own (SF_GATE_MAX_ROUNDS is not set)' },
+    ]);
+    assert.deepEqual(reviewRoute(page), ['Findings go back to Fix, up to 6 rounds', 'Findings go back to Fix, up to 6 rounds.']);
+  }, { old: true, settings: { SF_MAX_TURNS: '80', SF_MAX_ITERATIONS: '6' } });
+});
+
+test('the limits under All workspaces: the shared file\'s, set for all workspaces, never one workspace\'s own, a draft\'s before it is saved; the settings\' numbers once every workspace that reads the file runs on the old engine', async () => {
+  const limits = { implementer_max_turns: 300, stalled_review_rounds: 4 };
+  const continues = { 'Continues after the turn limit': '1 · the factory\'s own (SF_TURN_LIMIT_CONTINUES is not set)' };
+  const settings = { SF_MAX_TURNS: '80', SF_MAX_ITERATIONS: '6' };
+  for (const { old, switched, turns, rounds, count } of [
+    { old: false, switched: [], turns: '300 · set for all workspaces', rounds: '4 · set for all workspaces', count: 4 },
+    // One reader on each engine: the new one's.
+    { old: true, switched: ['docs'], turns: '300 · set for all workspaces', rounds: '4 · set for all workspaces', count: 4 },
+    { old: true, switched: [], turns: '80 · set for the whole factory (SF_MAX_TURNS)', rounds: '6 · set for the whole factory (SF_MAX_ITERATIONS)', count: 6 },
+  ]) {
+    await withSite(async (site) => {
+      await site.put(file('classic', { limits }), file('shared', { limits: { implementer_max_turns: 150, stalled_review_rounds: 2 } }));
+      const form = await openForm(site, '#workflow/_shared');
+      const { page } = form;
+      assert.deepEqual([limitRows(page, 'implement'), limitRows(page, 'fix')], [{ 'Turn limit': turns, ...continues }, { 'Turn limit': turns, ...continues, 'Rounds without progress': rounds }]);
+      assert.deepEqual(reviewRoute(page), [`Findings go back to Fix, up to ${count} rounds`, `Findings go back to Fix, up to ${count} rounds.`]);
+      if (old) { // the draft once, with app on the new engine
+        return;
+      }
+      named(page, 'edit')!.click();
+      await form.settle();
+      source(page).value = file('classic', { limits: { implementer_max_turns: 420 } });
+      source(page).dispatch('input');
+      page.tick(300);
+      await form.settle();
+      assert.deepEqual([limitRows(page, 'implement')['Turn limit'], limitRows(page, 'fix')['Rounds without progress']], ['420 · set for all workspaces', '6 · set for the whole factory (SF_MAX_ITERATIONS)']);
+    }, { old, switched, others: ['docs'], settings });
+  }
 });
 
 test('the effective workflow and its sources are the same in Preview, after Save and on the page', async () => {

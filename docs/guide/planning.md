@@ -371,7 +371,7 @@ steps:
 A change takes effect without a restart: the planning settings the next time they are read (the
 planner's skills in a planning copy at its next `sf planner setup`), the steps and the limits with the
 next job started on the workflow engine. A running job keeps the ones it started with. The Workflow
-page names the file each value comes from, except for the limits. A mistake in the shared file stops
+page names the file each value comes from. A mistake in the shared file stops
 every workspace that uses it. The page checks each of them before it saves. After a change by hand,
 check them with `sf workflow validate <workspace>`.
 

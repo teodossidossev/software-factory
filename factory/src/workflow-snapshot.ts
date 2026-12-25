@@ -61,7 +61,7 @@ import { configDir, type Workspace } from './registry.js';
 import { stepLists } from './skills.js';
 import { parseFrontMatter, TASK_DIR, type TaskReview } from './task-file.js';
 import { type TaskWorkflow, taskWorkflow } from './task-workflow.js';
-import { type BuiltWorkflow, type CapCheck, type CheckedLayer, type Diagnostic, type Layer, type LayerHook, loadWorkflow, type SkillMembers, validateEffectiveWorkflow, WorkflowError } from './workflow.js';
+import { type BuiltWorkflow, type CapCheck, type CheckedLayer, type Diagnostic, type Layer, type LayerHook, type LoadedWorkflow, loadWorkflow, type SkillMembers, validateEffectiveWorkflow, WorkflowError } from './workflow.js';
 import { place } from './workflow-graph.js';
 import { type Floor, type FloorReport, validateQualityFloor } from './workflow-quality.js';
 import { declaredLimit, factoryLimit, type Group, isGroup, LIMIT_NAMES, type LimitConfig, type LimitName, type Limits, limitSetting, type LimitValue, type Step, type Template } from './workflow-schema.js';
@@ -127,6 +127,15 @@ export function resolveLimits(limits: Limits, overlaid: readonly string[], confi
     return declared !== undefined ? { field, value: declared, source: 'template' } : { field, value: factoryLimit(field, config), source: 'default' };
   };
   return LIMIT_NAMES.map((field) => resolve(field));
+}
+
+// The limits a workflow claim freezes for a loaded workflow, each with its source (resolveLimits):
+// limits are the effective workflow's (at a claim, as it settled them), the fields the shared settings
+// file set are those setIn names it for (none without setIn). The Workflow page shows the next job's by
+// this same function.
+export function claimLimits(loaded: Pick<LoadedWorkflow, 'shared' | 'setIn' | 'overlayLimits'>, limits: Limits, config: LimitConfig & Pick<Config, 'sources'>): ResolvedLimit[] {
+  const shared = LIMIT_NAMES.filter((field) => loaded.shared !== undefined && loaded.setIn?.(['limits', field]) === loaded.shared);
+  return resolveLimits(limits, loaded.overlayLimits ?? [], config, shared);
 }
 
 // Whether a payload's resolved_limits has the claim's shape: at least one registered limit, each once
@@ -629,7 +638,7 @@ async function validateClaim(workspace: Workspace, config: Config, content: stri
 // The bytes of workflow.snapshot.json for a job of the workspace from the Task's text (content)
 // and its review key: the effective workflow checked at every layer, settled and validated
 // (validateWorkflowLayers). claim: also each layer's skills and the Task's overrides (validateClaim)
-// and, for a workflow claim, the limits resolved and frozen (resolveLimits, resolved_limits); a classic
+// and, for a workflow claim, the limits resolved and frozen (claimLimits, resolved_limits); a classic
 // claim's are as merged. A WorkflowError carries the diagnostics; an override the claim may not have is
 // a FactoryError (workflow_routing_variant).
 export async function prepareWorkflowSnapshot(workspace: Workspace, config: Config, content: string, review: TaskReview | undefined, configRoot: string = configDir(), claim?: SnapshotClaim): Promise<Buffer> {
@@ -641,8 +650,7 @@ export async function prepareWorkflowSnapshot(workspace: Workspace, config: Conf
   if (claim?.workflow !== true) {
     return workflowSnapshotBytes(workflow, report, floorGaps, workspace);
   }
-  const shared = LIMIT_NAMES.filter((field) => loaded.shared !== undefined && loaded.setIn(['limits', field]) === loaded.shared);
-  return workflowSnapshotBytes(workflow, report, floorGaps, workspace, resolveLimits(workflow.limits, loaded.overlayLimits ?? [], config, shared));
+  return workflowSnapshotBytes(workflow, report, floorGaps, workspace, claimLimits(loaded, workflow.limits, config));
 }
 
 // The file's bytes from the settled workflow, its floor report and gaps, and a workflow claim's

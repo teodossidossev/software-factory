@@ -34,6 +34,7 @@ import { commandProved } from '../src/execution/auto-land-evidence.js';
 import type { Workspace } from '../src/registry.js';
 import { OutputTail } from '../src/result-evidence.js';
 import { NOT_SHOWN, projectWorkflowView, readWorkflowView } from '../src/dashboard-workflow.js';
+import { formOf } from '../src/dashboard-workflow-choices.js';
 import { markerPath } from '../src/update.js';
 import { ACCEPTANCE_FILE, freezeApprovedAcceptance, READY_FILE } from '../src/ready-to-test.js';
 import { taskSha256 } from '../src/task-file.js';
@@ -160,9 +161,9 @@ test('dashboard: token, static files with the security headers, 404 and 405 with
     // confirmation of workflow proposals, workflow-confirmation.js, right before job-page.js;
     // the Workflow page's settings in words, workflow-settings.js, right before workflow-view.js, and
     // its form, workflow-form.js, right after workflow-editor.js, then the settings file's view,
-    // workflow-yaml.js; the Stream's test runs,
+    // workflow-yaml.js, and a step of the user's own on it, workflow-step.js; the Stream's test runs,
     // test-entries.js, right after job-screens.js).
-    assert.deepEqual([...DASHBOARD_SCRIPTS], ['core.js', 'job-screens.js', 'test-entries.js', 'job-delivery.js', 'push-approval.js', 'job-rounds.js', 'workflow-confirmation.js', 'job-page.js', 'composer.js', 'last-review.js', 'review-results.js', 'stop-words.js', 'header.js', 'zen.js', 'board.js', 'board-cards.js', 'routing.js', 'home.js', 'ticket-page.js', 'planner.js', 'planning-source.js', 'reports.js', 'goals.js', 'workflow-stops.js', 'workflow-planning.js', 'workflow-settings.js', 'workflow-view.js', 'workflow-editor.js', 'workflow-form.js', 'workflow-yaml.js', 'worklog.js', 'worklog-day.js', 'digest-brief.js', 'digest-cards.js', 'setup.js', 'engine.js', 'skills.js', 'settings.js', 'health.js', 'main.js']);
+    assert.deepEqual([...DASHBOARD_SCRIPTS], ['core.js', 'job-screens.js', 'test-entries.js', 'job-delivery.js', 'push-approval.js', 'job-rounds.js', 'workflow-confirmation.js', 'job-page.js', 'composer.js', 'last-review.js', 'review-results.js', 'stop-words.js', 'header.js', 'zen.js', 'board.js', 'board-cards.js', 'routing.js', 'home.js', 'ticket-page.js', 'planner.js', 'planning-source.js', 'reports.js', 'goals.js', 'workflow-stops.js', 'workflow-planning.js', 'workflow-settings.js', 'workflow-view.js', 'workflow-editor.js', 'workflow-form.js', 'workflow-yaml.js', 'workflow-step.js', 'worklog.js', 'worklog-day.js', 'digest-brief.js', 'digest-cards.js', 'setup.js', 'engine.js', 'skills.js', 'settings.js', 'health.js', 'main.js']);
     // SF-136: every script of DASHBOARD_SCRIPTS is served as JavaScript, each with its own text (its
     // header names it); SF-137: none is longer than 2,500 lines.
     for (const file of DASHBOARD_SCRIPTS) {
@@ -1026,13 +1027,27 @@ test('dashboard: what the Workflow page\'s form offers: the engine, the efforts 
     const efforts = { claude: ['low', 'medium', 'high', 'xhigh', 'max'], codex: ['low', 'medium', 'high', 'xhigh'] };
     const models = { claude: ['app-check', 'app-fix', 'app-polish', 'claude-opus-5-5', 'claude-sonnet-5-1', 'shared-fix', 'web-gate'], codex: ['gpt-check', 'gpt-factory', 'gpt-revise', 'gpt-shared', 'gpt-web'] };
     const app = await view();
-    assert.deepEqual(app.form, { engine: 'classic', models, efforts });
+    const steps = { own_step: 'runs', own_step_places: ['implement'] };
+    assert.deepEqual(app.form, { engine: 'classic', models, efforts, ...steps });
     await mkdir(join(stateRoot, 'workspace-engines'), { recursive: true, mode: 0o700 });
     await writeFile(join(stateRoot, 'workspace-engines', 'app.json'), JSON.stringify({
       schema_version: 1, workspace: 'app', mode: 'workflow', revision: 1,
       history: [{ mode: 'workflow', revision: 1, at: '2026-12-14T10:00:00.000Z', actor: 'user', via: 'cli', canaries: ['C-1@2026-12-12T10:00:00.000Z', 'C-2@2026-12-12T10:00:00.000Z'] }],
     }), { mode: 0o600 });
-    assert.deepEqual((await view()).form, { engine: 'workflow', models, efforts });
+    assert.deepEqual((await view()).form, { engine: 'workflow', models, efforts, ...steps });
+    // Whether a step of the user's own runs, and after which steps one can stand: one that is there already
+    // takes no place away, and a step that implements inside a group gives none.
+    const off = (await readWorkflowView('app', config, true, loadConfig({ HOME: temp, SF_STATE_DIR: stateRoot, SF_REVIEW: 'off' })))!;
+    assert.deepEqual([off.form?.own_step, off.form?.own_step_places], ['reviews_off', ['implement']]);
+    const shared = (await readWorkflowView('_shared', config, true, settings))!;
+    assert.deepEqual([shared.form?.own_step, shared.form?.own_step_places], ['runs', ['implement']]);
+    assert.ok(app.selection?.state === 'ok');
+    const { nodes } = app.selection;
+    const implement = nodes.find((node) => node.id === 'implement')! as Extract<(typeof nodes)[number], { type: 'step' }>;
+    const root = nodes.find((node) => node.parent === null)!;
+    const inside = nodes.find((node) => node.type === 'group' && node.parent === root.id)!;
+    const more = [...nodes, { ...implement, id: 'second', parent: root.id }, { ...implement, id: 'reads', parent: root.id, action_handler: 'skill' }, { ...implement, id: 'third', parent: inside.id }];
+    assert.deepEqual((await formOf('app', { nodes: more }, ['app'], config, stateRoot, settings)).own_step_places, ['implement', 'second']);
     const invalid = await view('bad');
     // An invalid file has no form; the engine, which a draft that repairs the file needs, stands alone.
     assert.deepEqual([invalid.selection!.state, Object.hasOwn(invalid, 'form'), invalid.engine, Object.hasOwn(app, 'engine')], ['invalid', false, 'classic', false]);
@@ -1585,10 +1600,18 @@ test('dashboard (SF-404): the editor\'s Preview and Save: the guards of every ac
       ...['steps.fix.optional', 'planning.plan_revision.executor', 'steps.fix', 'steps.Fix.model', 'steps.fix.model.x', 'planning.task_check.model', 'planning.plan_revision.codex.model', 'planning.task_check.other.model', 'limits.review_max_turns', '', ' steps.fix.model', 'steps.fix.model\\n']
         .map((at) => `{"at":"${at}","value":"x"}`),
     ].map((change) => `{"content":"x","change":${change}}`);
-    for (const body of ['{}', '{"content":1}', '{"content":null}', '{"content":"x","sha256":null}', '[]', 'null', '"x"', '{"content":"\\ud800"}', '{"change":{"at":"steps.fix.model","value":"x"}}', ...changes]) {
+    // Or one step to add, by three IDs, or to remove, by its ID: at most one of the three.
+    const [change, add] = ['"change":{"at":"steps.fix.model","value":"x"}', '"add":{"after":"implement","id":"tdd","skill":"tdd"}'];
+    const steps = [
+      ...['null', '[]', '"tdd"', '{}', '{"after":"implement","id":"tdd"}', '{"after":"implement","id":"tdd","skill":"tdd","extra":1}', '{"after":"implement","id":"tdd","skill":["tdd"]}',
+        '{"after":"implement","id":"Tdd","skill":"tdd"}', '{"after":"implement","id":"tdd","skill":"../tdd"}', '{"after":"implement\\n","id":"tdd","skill":"tdd"}', '{"after":"","id":"tdd","skill":"tdd"}'].map((value) => `"add":${value}`),
+      ...['null', '1', '["tdd"]', '""', '"Tdd"', '"steps.tdd"', '"tdd "'].map((value) => `"remove":${value}`),
+      `${change},${add}`, `${change},"remove":"tdd"`, `${add},"remove":"tdd"`, `${change},${add},"remove":"tdd"`,
+    ].map((keys) => `{"content":"x",${keys}}`);
+    for (const body of ['{}', '{"content":1}', '{"content":null}', '{"content":"x","sha256":null}', '[]', 'null', '"x"', '{"content":"\\ud800"}', `{${change}}`, `{${add}}`, '{"remove":"tdd"}', ...changes, ...steps]) {
       const reply = await sent(validate, undefined, { body });
       assert.deepEqual([reply.status, JSON.parse(reply.body).error], [400, {
-        code: 'invalid_body', message: 'workflow-overlay-validate expects {"content": string, "change"?: {"at": <the place of a value of the form>, "value": string | number | boolean | null}}; no other keys, and the strings must be well-formed.',
+        code: 'invalid_body', message: 'workflow-overlay-validate expects {"content": string} with at most one of "change": {"at": <the place of a value of the form>, "value": string | number | boolean | null}, "add": {"after": <step ID>, "id": <step ID>, "skill": <skill name>} and "remove": <step ID>; no other keys, and the strings must be well-formed.',
       }], body);
     }
     for (const body of ['{"content":"x"}', '{"content":"x","sha256":"ABC"}', `{"content":"x","sha256":"${'A'.repeat(64)}"}`, `{"content":"x","sha256":"${'a'.repeat(63)}"}`, '{"content":null,"sha256":null}',

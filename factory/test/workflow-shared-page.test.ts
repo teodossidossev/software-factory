@@ -9,13 +9,14 @@
 // who gets a value, the pair that leads there and back, unsaved changes in both files, a Save that ends
 // while another entry is shown, the first shared file and the one that is mended, a value that
 // would break a workspace, what each workspace has of its own in workspaces.json, the old engine, and
-// its words beside a workspace's. Last, the text of the YAML view: the panel of the cursor's line, an
-// error, Save during a check, "Undo all" and when the file is read. The page is the fake one of test/support/fake-dom.ts, its reads and posts
+// its words beside a workspace's. Then the text of the YAML view: the panel of the cursor's line, an
+// error, Save during a check, "Undo all" and when the file is read. Last, a step of the user's own: added
+// by "Add a step", set, saved, removed and brought back, in a workspace and for all of them. The page is the fake one of test/support/fake-dom.ts, its reads and posts
 // answered by a real dashboard over a settings folder of the test's own; one test opens that dashboard
 // in the host's Chrome and measures the pair with a long name.
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, test } from 'node:test';
@@ -31,7 +32,7 @@ import { buildWorkflow } from '../src/workflow.js';
 import { workflowPlaces } from '../src/workflow-edit.js';
 import { act, fakeActions, fetchRaw } from './support/dashboard-client.js';
 import { type FakeElement, type FetchRequest, loadPage, type Page } from './support/fake-dom.js';
-import { newEnv, newRepo } from './support/harness.js';
+import { newEnv, newRepo, skillsSourceDir } from './support/harness.js';
 
 const STATIC_DIR = new URL('../../static/', import.meta.url);
 const CLASSIC = new URL('../../workflows/classic.yaml', import.meta.url);
@@ -121,7 +122,7 @@ async function deliver(page: Page, { dashboard }: Site, from = 0): Promise<numbe
     assert.ok(next - from < 50, `the page goes on asking: ${page.requests.slice(-3).map((request) => `${request.method} ${request.path}`).join(', ')}`);
     const request = page.requests[next]!;
     next += 1;
-    if (request.path.startsWith('api/workflows') || request.path.startsWith('api/workspaces/')) {
+    if (request.path.startsWith('api/workflows') || request.path.startsWith('api/workspaces/') || request.path === 'api/skills') {
       const reply = await (request.method === 'GET' ? fetchRaw(new URL(request.path, dashboard.url)) : act(dashboard.url, request.path, undefined, { body: request.body! }));
       request.respond(reply.status, reply.body);
       await page.flush();
@@ -5280,4 +5281,282 @@ test('the file\'s reads: YAML without unsaved changes reads the file at each ope
     await openYaml(form);
     assert.deepEqual([page.requests.length, source(page).value], [asked, effort('max')]);
   });
+});
+
+// ---------- A step of the user's own: added, set, removed and brought back ----------
+
+const ADD = 'step:add:implement';
+const FINDINGS = 'steps.tdd.findings';
+const REMOVE = 'step:remove:tdd';
+// The entry the page writes for a step by which Claude reads the change by a skill.
+const readsBy = (skill: string, id = skill): string => `  - after: implement\n    step:\n      id: ${id}\n      executor: claude\n      action: skill\n      skills: [${skill}]\n      optional: true\n`;
+const withTdd = (head: string, more = ''): string => `${head}insert_after:\n${readsBy('tdd')}${more}`;
+// "Add a step" and then a skill clicked, each with its answers.
+async function addStep(form: Form, skill = 'tdd'): Promise<void> {
+  named(form.page, ADD)!.click();
+  await form.settle();
+  await clickNamed(form, `step:skill:${skill}`);
+}
+async function clickNamed(form: Form, name: string): Promise<void> {
+  named(form.page, name)!.click();
+  await form.settle();
+}
+const skillsListed = (page: Page): string[] => root(page).querySelectorAll('.ws-skill b').map((node) => node.textContent);
+const inBar = (page: Page): string[] => root(page).querySelectorAll('.fm-bar .fm-status').map((node) => node.textContent);
+// The first words of the details, under the heading.
+const purposeOf = (page: Page): string => root(page).querySelector('.wf-purpose')!.textContent;
+const FIX = 'Claude Claude reads the change by the skill tdd. What it asks to change goes to a fix before the reviews.';
+
+test('a step added on the page, in a workspace with a file and in one without: it opens with the focus on what becomes of what it finds, is set to stay as comments and turned off, and one Save writes its lines with these two values and changes nothing else', async () => {
+  const other = '# before\n  - after: clean # its own\n    step: { id: polish, executor: claude, action: simplify }\n';
+  const mine = `# app's own\n${EXTENDS_SHARED}insert_after:\n${other}\n# the end\n`;
+  for (const [own, expected] of [
+    [undefined, (entry: string) => `${EXTENDS_SHARED}insert_after:\n${entry}`],
+    [mine, (entry: string) => mine.replace(`insert_after:\n${other}`, `insert_after:\n${entry}${other}`)],
+  ] as const) {
+    await withSite(async (site) => {
+      await site.put(HEAD, own);
+      const form = await openForm(site);
+      const { page } = form;
+      named(page, ADD)!.click();
+      await form.settle();
+      assert.deepEqual([heading(page), focused(page), skillsListed(page)], ['New step', 'step:search', ['code-review', 'grilling', 'implement', 'prototype', 'tdd']]);
+      await clickNamed(form, 'step:skill:tdd');
+      assert.deepEqual([heading(page), focused(page), offered(page, FINDINGS), named(page, ADD) === undefined], ['Tdd', `fm:${FINDINGS}=fix`, ['Goes to a fix*', 'Stays as comments'], true]);
+      assert.deepEqual([valueOf(rows(page)['What it finds']!), purposeOf(page), root(page).querySelector('.wf-when')!.textContent], ['goes to a fix · the factory\'s own', FIX, 'Runs once, right after Implement.']);
+      assert.deepEqual([barLines(page), await ownText(site)], [['Added: Tdd'], own ?? null]);
+
+      await pick(form, FINDINGS, 'comments');
+      await pick(form, 'steps.tdd.enabled', 'false');
+      assert.deepEqual([valueOf(rows(page)['What it finds']!), purposeOf(page)], ['stays as comments · set for this workspace', 'Claude Claude reads the change by the skill tdd. Its comments stay on the job\'s page.']);
+      assert.deepEqual(barLines(page), ['Added: Tdd']);
+      await clickNamed(form, 'save');
+      assert.equal(await ownText(site), expected(`${readsBy('tdd')}      findings: comments\n      enabled: false\n`));
+      assert.deepEqual(inBar(page), ['Saved workflows/app.yaml.']);
+      const step = stepIn(await readOk(site), 'tdd');
+      assert.deepEqual([step.findings, step.enabled, step.added_in], ['comments', false, 'overlay']);
+      // One that is off still takes the place.
+      assert.equal(named(await shownPage(site), ADD), undefined);
+
+      // A value given back is a line of the bar as any other.
+      await pick(form, FINDINGS, 'fix');
+      assert.deepEqual(barLines(page), ['Tdd, What it finds: stays as comments · set for this workspace → goes to a fix · the factory\'s own']);
+    });
+  }
+});
+
+test('the ID of an added step: the skill\'s name, numbered on where the workflow has it; a skill that was uninstalled meanwhile is not added, the panel stays and says why, and another one is taken', async (t) => {
+  await withSite(async (site) => {
+    await site.put(undefined, HEAD);
+    const form = await openForm(site);
+    const { page } = form;
+    await addStep(form, 'implement');
+    assert.deepEqual([heading(page), barLines(page)], ['Implement 2', ['Added: Implement 2']]);
+    await clickNamed(form, 'save');
+    assert.equal(await ownText(site), `${HEAD}insert_after:\n${readsBy('implement', 'implement-2')}`);
+
+    await site.put(undefined, HEAD);
+    const again = await openForm(site);
+    named(again.page, ADD)!.click();
+    await again.settle();
+    const folder = join(skillsSourceDir(), 'tdd');
+    await rename(folder, `${folder}-away`);
+    t.after(() => rename(`${folder}-away`, folder).catch(() => undefined));
+    await clickNamed(again, 'step:skill:tdd');
+    const note = (): string => root(again.page).querySelector('.ws-new .fm-note')!.textContent;
+    assert.deepEqual([heading(again.page), note(), focused(again.page), barShown(again.page), await ownText(site)],
+      ['New step', 'Not added. Skill 1 is not installed (sf skills lists the installed ones).', 'step:skill:tdd', false, HEAD]);
+    await clickNamed(again, 'step:skill:grilling');
+    assert.deepEqual([heading(again.page), barLines(again.page)], ['Grilling', ['Added: Grilling']]);
+    await rename(`${folder}-away`, folder);
+  });
+});
+
+test('a step removed: before its Save nothing unsaved is left and the bar still brings it back; after its Save it is brought back before the Save of the removal and after it, and "Undo all" undoes the removal; each the same in YAML, where the panel goes on with the line of the cursor', async () => {
+  for (const view of ['steps', 'yaml'] as const) {
+    await withSite(async (site) => {
+      const text = `${HEAD}# mine\n`;
+      const saved = withTdd(text);
+      await site.put(undefined, text);
+      const form = await openForm(site);
+      const { page } = form;
+      await addStep(form);
+      if (view === 'yaml') {
+        await openYaml(form);
+        assert.deepEqual([source(page).value, heading(page), lineAt(page)], [saved, 'Tdd', 5]);
+      }
+      // The step's details, in YAML by the cursor on its line.
+      const open = (): void => (view === 'yaml' ? cursorTo(page, 7) : select(page, 'tdd'));
+      const inText = (): string | null => (view === 'yaml' ? source(page).value : null);
+      const after = view === 'yaml' ? 'This line' : 'Where you act';
+
+      open();
+      await clickNamed(form, REMOVE);
+      assert.deepEqual([heading(page), focused(page), inBar(page), barButtons(page), barLines(page)], [after, 'bar', ['Tdd is removed.'], ['Bring it back'], []], view);
+      assert.deepEqual([inText(), named(page, ADD) !== undefined], view === 'yaml' ? [text, false] : [null, true]);
+      await clickNamed(form, 'step:back');
+      assert.deepEqual([barLines(page), focused(page), barButtons(page), inText()], [['Added: Tdd'], 'bar', ['Save', 'Undo all'], view === 'yaml' ? saved : null], view);
+      await clickNamed(form, 'save');
+      assert.equal(await ownText(site), saved);
+
+      open();
+      await clickNamed(form, REMOVE);
+      assert.deepEqual([focused(page), inBar(page)[0], barLines(page), barButtons(page)], ['bar', 'Tdd is removed.', ['Removed: Tdd'], ['Bring it back', 'Save', 'Undo all']], view);
+      await clickNamed(form, 'step:back');
+      // The text is the saved one again: no bar, so the focus goes to the step, in YAML to the text.
+      assert.deepEqual([barShown(page), view === 'yaml' ? focused(page) : focusedStep(page), inText()], view === 'yaml' ? [false, 'text', saved] : [false, 'tdd', null], view);
+
+      open();
+      await clickNamed(form, REMOVE);
+      await clickNamed(form, 'undo');
+      assert.deepEqual([barButtons(page), inText()], [['Bring them back'], view === 'yaml' ? saved : null], view);
+      open();
+      assert.equal(heading(page), 'Tdd');
+      await clickNamed(form, REMOVE);
+      await clickNamed(form, 'save');
+      assert.deepEqual([await ownText(site), inBar(page), barButtons(page)], [text, ['Saved workflows/app.yaml.', 'Tdd is removed.'], ['Bring it back']], view);
+      await clickNamed(form, 'step:back');
+      assert.deepEqual([barLines(page), await ownText(site)], [['Added: Tdd'], text], view);
+      await clickNamed(form, 'save');
+      assert.deepEqual([await ownText(site), stepIn(await readOk(site), 'tdd').findings], [saved, 'fix'], view);
+    });
+  }
+});
+
+test('"Bring it back" ends with the next change, another workspace and the page left, and undoes nothing that somebody else wrote since; a removal that the checks refuse says why at its button; a step with another action that the file adds is removed too', async () => {
+  await withSite(async (site) => {
+    const text = withTdd(HEAD, '  - after: tdd\n    step:\n      id: polish\n      executor: claude\n      action: simplify\n');
+    await site.put(undefined, text);
+    const form = await openForm(site);
+    const { page } = form;
+    select(page, 'tdd');
+    await clickNamed(form, REMOVE);
+    const note = (): string => root(page).querySelector('.ws-remove .fm-note')!.textContent;
+    assert.match(note(), /^Not removed\. .*Unknown step\.$/);
+    assert.deepEqual([heading(page), focused(page), barShown(page)], ['Tdd', REMOVE, false]);
+    // Above another step's settings it names the step.
+    named(page, REMOVE)!.click();
+    select(page, 'fix');
+    await form.settle();
+    assert.match(settingsPart(page).querySelector('.fm-note')!.textContent, /^Tdd: Not removed\. .*Unknown step\.$/);
+
+    select(page, 'polish');
+    await clickNamed(form, 'step:remove:polish');
+    assert.deepEqual([inBar(page)[0], barLines(page)], ['Polish is removed.', ['Removed: Polish']]);
+    // The next removal has the record.
+    select(page, 'tdd');
+    await clickNamed(form, REMOVE);
+    assert.deepEqual([inBar(page)[0], barLines(page)], ['Tdd is removed.', ['Removed: Tdd', 'Removed: Polish']]);
+    await clickNamed(form, 'step:back');
+    assert.deepEqual(barLines(page), ['Removed: Polish']);
+    await clickNamed(form, 'save');
+    assert.equal(await ownText(site), withTdd(HEAD));
+    // The old engine, which takes a step after one of the user's own.
+  }, { old: true });
+  await withSite(async (site) => {
+    const form = await openForm(site);
+    const { page } = form;
+    const removed = async (text = withTdd(HEAD)): Promise<void> => {
+      await site.put(undefined, text);
+      page.location.hash = '#workflow/tdd';
+      page.window.dispatch('hashchange');
+      await form.settle();
+      await clickNamed(form, REMOVE);
+      await clickNamed(form, 'save');
+      assert.deepEqual(barButtons(page), ['Bring it back']);
+    };
+    // What somebody writes meanwhile below the step's place, or above it, stays, also where the step's
+    // lines were the last of the file or the first, and where a value above or below them has changed.
+    const [effort, first] = ['steps:\n  implement:\n    effort: medium\n  fix:\n    effort: low\n', withTdd('')];
+    for (const [text, now, back] of [
+      [withTdd(HEAD), `${HEAD}# by hand\n`, `${withTdd(HEAD)}# by hand\n`],
+      [`${withTdd(HEAD)}# end\n`, `# by hand\n${HEAD}# end\n`, `# by hand\n${withTdd(HEAD)}# end\n`],
+      [withTdd(HEAD), `# by hand\n${HEAD}`, `# by hand\n${withTdd(HEAD)}`],
+      // A file without a line end at its end, and one that somebody's editor gave it.
+      [withTdd(HEAD).trimEnd(), `# by hand\n${HEAD.trimEnd()}`, `# by hand\n${withTdd(HEAD).trimEnd()}`],
+      [withTdd(HEAD).trimEnd(), `# by hand\n${HEAD}`, `# by hand\n${withTdd(HEAD)}`],
+      [withTdd(HEAD).trimEnd(), `${HEAD}# by hand\n`, `${withTdd(HEAD)}# by hand\n`],
+      [withTdd(`${HEAD}${effort}`), `# by hand\n${HEAD}${effort.replace('medium', 'high')}`, withTdd(`# by hand\n${HEAD}${effort.replace('medium', 'high')}`)],
+      [`${first}${HEAD}`, `# by hand\n${HEAD}`, `# by hand\n${first}${HEAD}`],
+      [`${first}${HEAD}${effort}`, `${HEAD}${effort.replace('medium', 'high')}`, `${first}${HEAD}${effort.replace('medium', 'high')}`],
+    ] as const) {
+      await removed(text);
+      await site.put(undefined, now);
+      await clickNamed(form, 'step:back');
+      assert.deepEqual([barLines(page), await ownText(site)], [['Added: Tdd'], now]);
+      await clickNamed(form, 'save');
+      assert.equal(await ownText(site), back);
+      root(page).querySelector('[data-back]')!.click();
+    }
+    await removed();
+    await site.put(undefined, `# by hand\n${HEAD}# by hand\n`);
+    await clickNamed(form, 'step:back');
+    assert.deepEqual([inBar(page), focused(page), await ownText(site)], [['Tdd is removed.', 'Not brought back. The file has another text since the step was removed.'], 'bar', `# by hand\n${HEAD}# by hand\n`]);
+    root(page).querySelector('[data-back]')!.click();
+    await removed();
+    await choose(form, IMPLEMENT_EFFORT, 'max');
+    assert.deepEqual(barButtons(page), ['Save', 'Undo all']);
+    await clickNamed(form, 'undo');
+    root(page).querySelector('[data-back]')!.click();
+    await removed();
+    enter(page, 'beta');
+    await form.settle();
+    enter(page, 'app');
+    await form.settle();
+    assert.equal(barShown(page), false);
+    await site.put(undefined, withTdd(HEAD));
+    root(page).querySelector('[data-back]')!.click();
+    await removed();
+    root(page).querySelector('[data-back]')!.click();
+    page.location.hash = '#workflow';
+    page.window.dispatch('hashchange');
+    await form.settle();
+    assert.equal(barShown(page), false);
+  }, { others: ['beta'] });
+});
+
+test('a step of the shared file in a workspace: no "Add a step" and no "Remove this step", but where it is removed; its values are set for the workspace alone', async () => {
+  await withSite(async (site) => {
+    const shared = withTdd(HEAD);
+    await site.put(shared);
+    const form = await openForm(site, '#workflow/tdd');
+    const { page } = form;
+    assert.deepEqual([heading(page), named(page, ADD), named(page, REMOVE)], ['Tdd', undefined, undefined]);
+    assert.ok(panel(page).endsWith('This step comes from workflows/_shared.yaml, so it is removed there.'), panel(page));
+    await pick(form, FINDINGS, 'comments');
+    assert.deepEqual(barLines(page), ['Tdd, What it finds: goes to a fix · the factory\'s own → stays as comments · set for this workspace']);
+    await pick(form, 'steps.tdd.enabled', 'false');
+    await clickNamed(form, 'save');
+    assert.deepEqual([await ownText(site), await textIn(site, '_shared')], [`${EXTENDS_SHARED}steps:\n  tdd:\n    findings: comments\n    enabled: false\n`, shared]);
+    assert.ok(panel(page).endsWith('so it is removed there.'));
+  });
+});
+
+test('All workspaces: a step added, saved and removed again in the shared file alone; a removal is refused by the name of the workspace whose file names the step, an addition by the name of the one that has such a step of its own', async () => {
+  await withSite(async (site) => {
+    await site.put(HEAD);
+    const form = await openForm(site, '#workflow?ws=_shared');
+    const { page } = form;
+    await addStep(form);
+    assert.deepEqual([heading(page), barLines(page)], ['Tdd', ['Added: Tdd']]);
+    await clickNamed(form, 'save');
+    assert.deepEqual([await textIn(site, '_shared'), await ownText(site)], [withTdd(HEAD), null]);
+    assert.equal(stepIn(await readOk(site), 'tdd').added_in, 'shared');
+
+    await writeFile(site.path('beta'), `${EXTENDS_SHARED}steps:\n  tdd: { findings: comments }\n`);
+    await clickNamed(form, REMOVE);
+    const REFUSED = 'beta would not pass its checks (workflows/beta.yaml, line 4): Unknown template step.';
+    assert.deepEqual([root(page).querySelector('.ws-remove .fm-note')!.textContent, focused(page), barLines(page)], [`Not removed. ${REFUSED}`, REMOVE, []]);
+    await writeFile(site.path('beta'), EXTENDS_SHARED);
+    await clickNamed(form, REMOVE);
+    assert.deepEqual([barLines(page), named(page, ADD) !== undefined], [['Removed: Tdd'], true]);
+    await clickNamed(form, 'save');
+    assert.equal(await textIn(site, '_shared'), HEAD);
+
+    await writeFile(site.path('beta'), withTdd(EXTENDS_SHARED));
+    await addStep(form, 'grilling');
+    assert.equal(heading(page), 'New step');
+    assert.match(root(page).querySelector('.ws-new .fm-note')!.textContent, /^Not added\. beta would not pass its checks.*: Only one step with the action skill can stand after implement/);
+    assert.equal(await textIn(site, '_shared'), HEAD);
+  }, { others: ['beta'], switched: ['beta'] });
 });

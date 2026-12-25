@@ -40,6 +40,7 @@ export function workflowView(workspace: string, names: [string, string]): Workfl
     workspaces: [...names], selection: shown(workspace, workspace === SHARED_FILE ? FILE : workspace === names[0] ? FIRST_FILE : OWN_FILE), can_edit_overlay: true,
     form: {
       engine: 'workflow', models: { claude: ['claude-opus-5-5', 'claude-opus-5-6[1m]'], codex: ['gpt-5.6-codex'] }, efforts: { claude: [...EFFORT_LADDERS.claude!], codex: [...EFFORT_LADDERS.codex!] },
+      own_step: 'runs', own_step_places: ['implement'],
       ...(workspace === SHARED_FILE ? { reach: names.map((name, index) => ({ workspace: name, reads: true, engine: 'workflow' as const, own: index === 0 ? [] : [EFFORT] })) } : {}),
     },
   };

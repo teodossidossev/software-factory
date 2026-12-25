@@ -1,6 +1,6 @@
 // The dashboard's layout in a real browser (SF-091): the light and dark colour schemes with their
 // contrast (WCAG relative luminance), a narrow phone-sized window, the Workflow page's settings file
-// as text at 1280 and 375 px, and the job page's Stream at 600, 1200 and 2000 px (SF-113).
+// as text and its "New step" at 1280 and 375 px, and the job page's Stream at 600, 1200 and 2000 px (SF-113).
 import assert from 'node:assert/strict';
 import { mkdir, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -217,6 +217,99 @@ for (const width of [1280, 375] as const) {
       }
     } finally {
       await rm(folder, { recursive: true, force: true });
+    }
+  });
+}
+
+// "New step" on the Workflow page over 60 skills, one with a name of 60 letters without a place to break
+// and long descriptions: nothing scrolls sideways, a description takes two lines at most, and at 375 px
+// everything to click is at least 44 px high.
+const LONG_NAME = 'x'.repeat(60);
+const SKILLS = Array.from({ length: 60 }, (_, index) => ({
+  name: index === 1 ? LONG_NAME : `skill-${index + 1}`, source: null, updated: null, description: index === 2 ? 'Short.' : `Number ${index + 1}. ${'What this skill looks at in a change and how it says so. '.repeat(6)}${'y'.repeat(80)}`,
+}));
+
+for (const width of [1280, 375] as const) {
+  browserTest(`a new step: at ${width} px the panel over 60 skills, one with a name of 60 letters, does not make the page scroll sideways${width === 375 ? ', and its buttons are 44 px high' : ''}`, async (fx) => {
+    await fx.page.route(/\/api\/skills$/, (route) => route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ skills: SKILLS }) }));
+    await fx.page.setViewportSize({ width, height: 900 });
+    await fx.open(`workflow?ws=${WS}`);
+    await fx.page.getByRole('button', { name: 'Add a step after Implement' }).click();
+    const search = fx.page.getByPlaceholder('Search the 60 installed skills…');
+    await search.waitFor();
+    await eventually(() => search.evaluate((node) => document.activeElement === node), true);
+    const measured = await fx.page.evaluate(() => {
+      const panel = document.querySelector<HTMLElement>('#workflow .wf-inspector')!;
+      const box = panel.getBoundingClientRect();
+      const buttons = [...document.querySelectorAll<HTMLElement>('#workflow .ws-add button, #workflow .wf-inspector :is(button, input)')];
+      const texts = [...panel.querySelectorAll<HTMLElement>('.ws-skill span')];
+      return {
+        innerWidth, page: document.documentElement.scrollWidth, skills: panel.querySelectorAll('.ws-skill').length,
+        sideways: [document.getElementById('workflow')!, document.querySelector<HTMLElement>('#workflow .form2')!, panel, ...panel.querySelectorAll<HTMLElement>('.ws-skill')]
+          .filter((node) => node.scrollWidth > node.clientWidth).map((node) => `${node.className || node.id}: ${node.scrollWidth} > ${node.clientWidth}`),
+        outside: buttons.filter((node) => panel.contains(node) && (node.getBoundingClientRect().left < box.left || node.getBoundingClientRect().right > box.right)).map((node) => node.dataset.wf),
+        lowest: Math.min(...buttons.map((node) => node.getBoundingClientRect().height)),
+        lines: Math.max(...texts.map((node) => Math.round(node.getBoundingClientRect().height / parseFloat(getComputedStyle(node).lineHeight)))),
+      };
+    });
+    assert.ok(measured.page <= measured.innerWidth, `the page is ${measured.page} px wide, the window ${measured.innerWidth}`);
+    assert.deepEqual([measured.skills, measured.sideways, measured.outside, measured.lines], [60, [], [], 2]);
+    if (width === 375) {
+      assert.ok(measured.lowest >= 44, `the lowest button is ${measured.lowest} px high`);
+    }
+    // The search leaves the one with the long name, and Escape leads back.
+    await search.fill(` ${LONG_NAME.toUpperCase()} `);
+    await eventually(() => fx.page.locator('#workflow .ws-skill').count(), 1);
+    await search.press('Escape');
+    assert.equal(await fx.page.evaluate(() => (document.activeElement as HTMLElement).dataset.wf), 'step:add:implement');
+
+    // That skill chosen, installed here for the check: its step's name and words wrap on the rail and in
+    // the details, the IDs shown too, and no letter goes past the edge of either.
+    const installed = process.env.SF_SKILLS_DIR;
+    process.env.SF_SKILLS_DIR = join(fx.state, 'agents', 'skills');
+    try {
+      await mkdir(join(process.env.SF_SKILLS_DIR, LONG_NAME), { recursive: true });
+      await writeFile(join(fx.state, 'agents', '.skill-lock.json'), JSON.stringify({ skills: { [LONG_NAME]: {} } }));
+      await writeFile(join(process.env.SF_SKILLS_DIR, LONG_NAME, 'SKILL.md'), `---\nname: ${LONG_NAME}\ndescription: A long name\n---\n\nLook.\n`);
+      await fx.page.getByRole('button', { name: 'Add a step after Implement' }).click();
+      await fx.page.locator(`#workflow [data-wf="step:skill:${LONG_NAME}"]`).click();
+      await fx.page.locator(`#workflow [data-wf="step:remove:${LONG_NAME}"]`).waitFor();
+      await fx.page.getByLabel('Show step IDs').check();
+      const added = await fx.page.evaluate((id) => {
+        const panel = document.querySelector<HTMLElement>('#workflow .wf-inspector')!;
+        const rail = document.querySelector<HTMLElement>('#workflow .wp-railcard')!;
+        const row = rail.querySelector<HTMLElement>(`[data-wfrow="${id}"]`)!;
+        // The letters themselves: a box may be as wide as it should be while its text runs out of it.
+        const past = (box: HTMLElement): string[] => {
+          const { left, right } = box.getBoundingClientRect();
+          const walker = document.createTreeWalker(box, NodeFilter.SHOW_TEXT);
+          const found: string[] = [];
+          while (walker.nextNode() !== null) {
+            const range = document.createRange();
+            range.selectNodeContents(walker.currentNode);
+            const letters = range.getBoundingClientRect();
+            if (letters.width > 0 && (letters.left < left || letters.right > right)) {
+              found.push(`${walker.currentNode.parentElement!.className}: ${Math.round(letters.right)} > ${Math.round(right)}`);
+            }
+          }
+          return found;
+        };
+        return {
+          innerWidth, page: document.documentElement.scrollWidth,
+          sideways: [document.getElementById('workflow')!, document.querySelector<HTMLElement>('#workflow .form2')!, panel, rail].filter((node) => node.scrollWidth > node.clientWidth).map((node) => `${node.className || node.id}: ${node.scrollWidth} > ${node.clientWidth}`),
+          past: [...past(panel), ...past(rail)],
+          name: row.querySelector('.wp-name')!.textContent, does: row.querySelector('.wp-does')!.textContent, purpose: panel.querySelector('.wf-purpose')!.textContent,
+        };
+      }, LONG_NAME);
+      assert.ok(added.page <= added.innerWidth, `with the step, the page is ${added.page} px wide, the window ${added.innerWidth}`);
+      assert.deepEqual([added.sideways, added.past], [[], []]);
+      assert.deepEqual([added.name, added.does?.includes(LONG_NAME), added.purpose?.includes(LONG_NAME)], [`X${LONG_NAME.slice(1)}`, true, true]);
+    } finally {
+      if (installed === undefined) {
+        delete process.env.SF_SKILLS_DIR;
+      } else {
+        process.env.SF_SKILLS_DIR = installed;
+      }
     }
   });
 }

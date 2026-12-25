@@ -4,10 +4,11 @@
 // file (src/workflow-edit.ts WORKFLOW_VALUE_PATTERN): a model or an effort with the agent that takes
 // it, a value of VALUES with the allowed ones, each with whether that file states it and what holds
 // without that file. In the page's read, form: the workspace's engine, the
-// model names in use and each agent's effort levels, and with the shared settings file which workspaces
-// its values reach. Every name passes the page's filters
+// model names in use and each agent's effort levels, whether and where a step by which Claude reads the
+// change can stand, and with the shared settings file which workspaces its values reach. Every name passes the page's filters
 // (modelOrNull, plainOrNull); of a model's name they leave out, only a mark goes (markOf).
 import { createHmac, randomBytes } from 'node:crypto';
+import type { Config } from './config.js';
 import {
   modelOrNull, NOT_SHOWN, type WorkflowViewCheckPolicy, type WorkflowViewNode, type WorkflowViewPlanning, type WorkflowViewPolicyValue, type WorkflowViewRevisionPolicy, type WorkflowViewSetting,
   type WorkflowViewStep,
@@ -16,7 +17,7 @@ import { MAX_REVISION_ROUNDS, WORKSPACE_NAME_PATTERN } from './registry.js';
 import { type ActionBinding, EFFORT_LADDERS, type ExecutorBinding, MODEL_LAUNCHES, type ModelSettings, resolveWorkflowModel, takesModel } from './workflow-agent.js';
 import type { WorkflowValue } from './workflow-edit.js';
 import { type Path, place } from './workflow-graph.js';
-import { PLAN_REVISION_STAGE, TASK_CHECK_EXECUTORS, TASK_CHECK_STAGE, type Template } from './workflow-schema.js';
+import { OWN_STEP_FINDINGS, PLAN_REVISION_STAGE, TASK_CHECK_EXECUTORS, TASK_CHECK_STAGE, type Template } from './workflow-schema.js';
 import { parseSource, readOverlay, settingsLabel, SHARED_BASE, SHARED_FILE } from './workflow-source.js';
 import { readWorkspaceEngine, type WorkspaceEngine } from './workspace-engine.js';
 
@@ -39,8 +40,14 @@ export type WorkflowViewChoice = { agent?: WorkflowViewAgent; values?: WorkflowV
 export type WorkflowViewReach = { workspace: string; reads: boolean | null; engine: 'classic' | 'workflow'; own: string[] };
 // engine: which engine the workspace's next job runs on (of the shared settings file alone: sharedEngine);
 // models: the names in use, sorted, under the agent that runs each; efforts: each agent's levels,
-// ascending; reach: with the shared settings file alone, every registered workspace in the list's order.
-export type WorkflowViewForm = { engine: 'classic' | 'workflow'; models: Record<WorkflowViewAgent, string[]>; efforts: Record<WorkflowViewAgent, string[]>; reach?: WorkflowViewReach[] };
+// ascending; own_step: whether a workspace's own step (OWN_STEP_HANDLER) runs, or not because the
+// reviews are off (SF_REVIEW=off); own_step_places: the IDs of the steps right after which such a step
+// can stand (ownStep in src/workflow-graph.ts), in the flow's order, whether one stands there or not;
+// reach: with the shared settings file alone, every registered workspace in the list's order.
+export type WorkflowViewForm = {
+  engine: 'classic' | 'workflow'; models: Record<WorkflowViewAgent, string[]>; efforts: Record<WorkflowViewAgent, string[]>;
+  own_step: 'runs' | 'reviews_off'; own_step_places: string[]; reach?: WorkflowViewReach[];
+};
 
 // The parts of a projection that hold the values: of the workflow shown, and of the layer under the
 // file that is changed, each with its workflow.
@@ -50,7 +57,7 @@ const FIELDS = ['model', 'effort'] as const;
 // The allowed values of the fields that are chosen among a few, as the schema checks them, in the order
 // of the page's buttons.
 const VALUES = {
-  enabled: [true, false], executor: TASK_CHECK_EXECUTORS, rounds: Array.from({ length: MAX_REVISION_ROUNDS }, (_, index) => index + 1),
+  enabled: [true, false], executor: TASK_CHECK_EXECUTORS, rounds: Array.from({ length: MAX_REVISION_ROUNDS }, (_, index) => index + 1), findings: OWN_STEP_FINDINGS,
 } as const satisfies Record<string, readonly WorkflowValue[]>;
 const agentOf = (handler: unknown): WorkflowViewAgent | undefined => (handler === 'claude' || handler === 'codex' ? handler : undefined);
 const stepsIn = (nodes: readonly WorkflowViewNode[]): WorkflowViewStep[] => nodes.filter((node) => node.type === 'step');
@@ -114,6 +121,10 @@ function switchBelow({ enabled_setting: setting }: WorkflowViewStep, under: Work
     : { value: setting.value === 'on', from: setting.source === 'environment' ? 'setting' : 'default', setting: setting.name };
 }
 
+// What becomes of an own step's findings in that layer, the factory's own (fix) where no file under the
+// changed one has the step.
+const findingsBelow = (under: WorkflowViewStep | undefined): WorkflowViewBelow => ({ value: under?.findings ?? OWN_STEP_FINDINGS[0], from: under?.findings_in ?? 'default', setting: null });
+
 // The plan check's switch and who checks in that layer; the default rule is no value of the file's.
 const checksBelow = ({ enabled, executor }: WorkflowViewCheckPolicy): Record<'enabled' | 'executor', WorkflowViewBelow> => ({
   enabled: { value: enabled.value === 'on', from: enabled.from, setting: null }, executor: { value: executor.value === 'default' ? null : executor.value, from: executor.from, setting: null },
@@ -176,6 +187,9 @@ export function choicesOf(
     }
     if (step.optional) {
       chosen(`steps.${step.id}`, 'enabled', switchBelow(step, steps.get(step.id)));
+    }
+    if (step.findings !== null) {
+      chosen(`steps.${step.id}`, 'findings', findingsBelow(steps.get(step.id)));
     }
   }
   const stages = new Map((under.planning?.stages ?? []).map((stage) => [stage.id, stage]));
@@ -283,11 +297,19 @@ function namesIn({ root }: SettingsFile, steps: readonly WorkflowViewStep[]): Ar
   ];
 }
 
+// The steps after which a workspace's own step can stand (WorkflowViewForm's own_step_places): those that
+// implement and stand directly in the job's own sequence.
+function placesOf(nodes: readonly WorkflowViewNode[]): string[] {
+  const root = nodes.find((node) => node.parent === null);
+  return root?.type !== 'group' || root.kind !== 'sequential' ? [] : stepsIn(nodes).filter((step) => step.parent === root.id && step.action_handler === 'implement').map((step) => step.id);
+}
+
 // The form's part of the page's read, for a workspace whose workflow is shown (view), or for SHARED_FILE,
 // which also gets each workspace's part in the shared values (reach). workspaces: the registered ones,
 // whose files' names are in use; stateRoot: where the engines are.
 export async function formOf(
-  workspace: string, view: { nodes: readonly WorkflowViewNode[]; choices?: Record<string, WorkflowViewChoice> }, workspaces: readonly string[], configRoot: string, stateRoot: string, config: ModelSettings,
+  workspace: string, view: { nodes: readonly WorkflowViewNode[]; choices?: Record<string, WorkflowViewChoice> }, workspaces: readonly string[], configRoot: string, stateRoot: string,
+  config: ModelSettings & Partial<Pick<Config, 'review'>>,
 ): Promise<WorkflowViewForm> {
   const steps = stepsIn(view.nodes);
   const [common, ...files] = await Promise.all([SHARED_FILE, ...workspaces].map((file) => settingsFile(configRoot, file)));
@@ -296,6 +318,7 @@ export async function formOf(
   const named: Array<[WorkflowViewAgent | undefined, unknown]> = [['claude', config.model], ['claude', config.reviewModel], ['codex', config.codexModel], ...[common!, ...files].flatMap((file) => namesIn(file, steps))];
   const models = (agent: WorkflowViewAgent): string[] => [...new Set(named.flatMap(([of, name]) => (of === agent && typeof name === 'string' && modelOrNull(name) !== NOT_SHOWN ? [name] : [])))].sort();
   return {
-    engine, models: { claude: models('claude'), codex: models('codex') }, efforts: { claude: [...EFFORT_LADDERS.claude!], codex: [...EFFORT_LADDERS.codex!] }, ...(reach === undefined ? {} : { reach }),
+    engine, models: { claude: models('claude'), codex: models('codex') }, efforts: { claude: [...EFFORT_LADDERS.claude!], codex: [...EFFORT_LADDERS.codex!] },
+    own_step: config.review === false ? 'reviews_off' : 'runs', own_step_places: placesOf(view.nodes), ...(reach === undefined ? {} : { reach }),
   };
 }

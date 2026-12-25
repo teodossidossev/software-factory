@@ -77,6 +77,8 @@ test('each file of factory/web/ shows its pages; every other file there and ever
     ['workflow-view.ts', ['#workflow']], ['workflow-graph.ts', ['#workflow']], ['workflow-planning.ts', ['#workflow']],
     // The workspace's file as the page's second view: what keeps it, and what draws it.
     ['workflow-editor.ts', ['#workflow', '#workflow?view=yaml']], ['workflow-yaml.ts', ['#workflow?view=yaml']],
+    // "Add a step", a row of the rail.
+    ['workflow-step.ts', ['#workflow']],
     // The rows of the form's values and their controls: the pages of one step, of the plan check and of
     // that step's values for all workspaces; the rows alone also of the Codex gate, whose lists have no control.
     ['workflow-settings.ts', ['#workflow/implement', '#workflow/plan:task_check', '#workflow/_shared:implement', '#workflow/codex_gate']], ['workflow-form.ts', ['#workflow/implement', '#workflow/plan:task_check', '#workflow/_shared:implement']],
@@ -1071,6 +1073,8 @@ test('the fixture replies: every page\'s reads answered, the ready job\'s detail
   assert.deepEqual([all.workspaces, all.selection.workspace, all.selection.shared, all.selection.overlay, all.can_edit_overlay], [workflow.workspaces, '_shared', true, false, true]);
   assert.deepEqual(all.selection.choices?.['steps.implement.effort'], { agent: 'claude', own: true, below: { value: null, from: 'default', setting: null } });
   assert.deepEqual(all.form?.reach, [{ workspace: 'fixture', reads: true, engine: 'workflow', own: [] }, { workspace: 'software-factory', reads: true, engine: 'workflow', own: ['steps.implement.effort'] }]);
+  // Both offer "Add a step" after Implement.
+  assert.deepEqual([workflow, all].map(({ form }) => [form?.own_step, form?.own_step_places]), Array(2).fill(['runs', ['implement']]));
   // The workspace's file, as the YAML view reads it: with a comment and a line longer than the page
   // is wide, of the workflow the page shows, its check among it; a file of its own, not the shared one's.
   const file = jsonOf('/api/workspaces/fixture/workflow-overlay') as OpenedOverlay;

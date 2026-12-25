@@ -329,6 +329,7 @@ function selectWorkflowStep(key: string, focus = false): void {
   if (key !== wf.step) {
     fm.note = null;
   }
+  wsClose();
   fm.from = null;
   wf.wanted = null;
   wf.step = key;
@@ -343,7 +344,7 @@ const wfStepButton = (key: string): HTMLElement | undefined =>
   [...byId('workflow').querySelectorAll<HTMLElement>('button[data-wfstep]')].find((node) => node.dataset.wfstep === key);
 
 function workflowInspectorShown(): boolean {
-  return ui.screen === 'workflow' && wf.view === 'steps' && wf.inspector && wf.step !== null && wfShown() !== null;
+  return ui.screen === 'workflow' && wf.view === 'steps' && ((wf.inspector && wf.step !== null) || ws.place !== null) && wfShown() !== null;
 }
 
 // Escape in the panel, in its fields too: in the steps it closes the details, with the focus on the
@@ -380,8 +381,11 @@ function workflowSave(): void {
 }
 
 // The details closed: the panel shows "Where you act", the step stays selected and its name has
-// the focus.
+// the focus. "New step" in their place goes back to its button.
 function closeWorkflowInspector(): void {
+  if (wsCancel()) {
+    return;
+  }
   wf.wanted = null;
   wf.inspector = false;
   wfSync();
@@ -448,13 +452,13 @@ function wfHead(found: WfFound): HTMLElement {
 
 // The details of what is selected, in order: what it does with its actor, when it runs, its
 // settings, a planning stage's routes or a job step's routes and stops (wfStepStops), what the
-// overlay may change, its origin and, with Show step IDs, its ID.
+// overlay may change, its origin, with Show step IDs its ID, and an added step's way out (wsRemoval).
 function wfDetails(shown: WfShown, found: WfFound): HTMLElement[] {
   const stage = found.kind === 'stage' ? found.stage : null;
   const step = found.kind === 'step' ? found.step : null;
   const groups = found.kind === 'step' ? found.groups : [];
   const inParallel = groups.some((group) => group.kind === 'parallel');
-  const words = step === null ? { name: stage!.label, when: stage!.when, does: stage!.does } : wpStepWords(step, inParallel ? '' : 'In sequence');
+  const words = step === null ? { name: stage!.label, when: stage!.when, does: stage!.does } : wpStepWords(step, inParallel ? '' : 'In sequence', shown);
   const actors = step === null ? wpStageActors(stage!) : [wpStepActor(step)];
   const purpose = el('p', 'wf-purpose');
   for (const actor of actors) {
@@ -499,7 +503,7 @@ function wfDetails(shown: WfShown, found: WfFound): HTMLElement[] {
     id.append(el('code', '', step === null ? stage!.id : step.id));
     parts.push(id);
   }
-  return parts;
+  return step === null ? parts : [...parts, ...wsRemoval(shown, step)];
 }
 
 // "Where you act": a link to each of the user's own steps, with when it runs.
@@ -535,7 +539,7 @@ function wfWhereYouAct(shown: WfShown): HTMLElement[] {
 }
 
 // The selection drawn where it shows: the names' pressed state, the actor's highlight, the IDs, the
-// panel (beside the text yamlPanel's) and the marked lines of the workflow in force, with scroll their
+// panel (beside the text yamlPanel's, "New step" wsPanel's) and the marked lines of the workflow in force, with scroll their
 // first one scrolled into view where it is the page's text.
 function wfSync(scroll = false): void {
   const page = byId('workflow');
@@ -552,7 +556,7 @@ function wfSync(scroll = false): void {
   for (const node of page.querySelectorAll<HTMLElement>('.wp-id')) {
     node.hidden = !wp.ids;
   }
-  const inspector = page.querySelector<HTMLElement>('.wf-inspector');
+  const inspector = wsPanel(shown, page.querySelector<HTMLElement>('.wf-inspector'));
   const found = shown === null || wf.step === null ? undefined : wfFind(shown, wf.step);
   if (inspector !== null && edOpen()) {
     inspector.replaceChildren();
@@ -711,11 +715,12 @@ function wfFocus(): WfFocus | null {
 }
 
 // The focus on that control again, once the page was drawn anew; none where it is gone. One that is off
-// takes none: it gets it in the drawing that turns it on, unless the person moved it meanwhile.
+// takes none: it gets it in the drawing that turns it on, unless the person moved it meanwhile. So does
+// "Add a step", whose row is not there while the controls are off.
 function wfRefocus(focused: WfFocus): void {
   const { by, name, caret } = focused;
   const node = [...byId('workflow').querySelectorAll<HTMLElement>(`[data-${by}]`)].find((item) => item.dataset[by] === name);
-  if (node !== undefined && 'disabled' in node && node.disabled === true) {
+  if (node === undefined ? name.startsWith('step:add:') : 'disabled' in node && node.disabled === true) {
     wf.off = focused;
     return;
   }

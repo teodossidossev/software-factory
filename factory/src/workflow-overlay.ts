@@ -62,7 +62,10 @@ import { shownChatGptList } from './planning-skills.js';
 import { loadRegistry, resolveWorkspace, WORKSPACE_NAME_PATTERN, type Workspace, type WorkspaceEntry } from './registry.js';
 import { skillMembers } from './skills.js';
 import { type BuiltWorkflow, loadWorkflow, WorkflowError } from './workflow.js';
-import { changeWorkflowText, type WorkflowValue, workflowPlaces } from './workflow-edit.js';
+import { addWorkflowStep, changeWorkflowText, insertedAs, removeWorkflowStep, type WorkflowEdit, type WorkflowNewStep, type WorkflowValue, workflowPlaces } from './workflow-edit.js';
+import { handlerIn, ownStep, place } from './workflow-graph.js';
+import { insertPlace } from './workflow-places.js';
+import { MESSAGE_HANDLER } from './workflow-schema.js';
 import { validateWorkflowLayers } from './workflow-snapshot.js';
 import { readOverlay, settingsLabel, SHARED_BASE, SHARED_FILE } from './workflow-source.js';
 import { readWorkspaceEngine } from './workspace-engine.js';
@@ -92,8 +95,13 @@ export type OverlayDiagnostic = { code: 'overlay_invalid'; message: string; line
 // One value to change in a draft: its place (src/workflow-edit.ts WORKFLOW_VALUE_PATTERN) and its new
 // value, null to give it back.
 export type OverlayChange = { at: string; value: WorkflowValue | null };
-// places: the place of each line of the text checked; content: that text, for a draft sent with a
-// change.
+// What a draft is changed by before its check, one of the three at most: a value, a step to add, by which
+// Claude reads the change (checkAdded), or the ID of a step that the draft adds to the job, to remove
+// (checkRemoved).
+export type OverlayEdit = { change?: OverlayChange | undefined; add?: WorkflowNewStep | undefined; remove?: string | undefined };
+type RemovedStep = ReturnType<typeof insertedAs>;
+// places: the place of each line of the text checked; content: that text, for a draft sent with an
+// edit.
 export type OverlayPreview = { valid: true; projection: WorkflowViewProjection; places: Array<string | null>; content?: string } | { valid: false; diagnostic: OverlayDiagnostic };
 export type OverlaySaved = { sha256: string; projection: WorkflowViewProjection };
 
@@ -107,6 +115,12 @@ export const OVERLAY_ERRORS = {
 // overlay_invalid's message for an overlay whose bytes are not UTF-8.
 export const OVERLAY_UNDECODABLE = 'The workflow file is not valid UTF-8.';
 const INVALID = 'The workflow does not pass its checks.';
+const OTHER_ACTION = 'A step with the action skill would not read the change here: the settings bind that action to something else (bindings.actions.skill).';
+// Why an entry of insert_after is not removed as a step of the job, by where it stands instead (checkRemoved).
+const NO_STEP = {
+  landing: 'Change it in the YAML: this message goes out after the merge, so it is no step of the job.',
+  planning: 'Change it in the YAML: this step reads the plan with the plan check, so it is no step of the job.',
+} as const;
 const SHARED_PREVIEW = 'Set per workspace: the shared settings file cannot set a step\'s preview.';
 
 const refusal = (code: keyof typeof OVERLAY_ERRORS): FactoryError => new FactoryError(code, OVERLAY_ERRORS[code]);
@@ -266,11 +280,41 @@ export async function readWorkflowOverlay(workspace: string, configRoot: string)
   return { content, sha256: digest(bytes) };
 }
 
+// Refuses an addition whose step (added: its ID) does not read the change in the workflow of this file
+// (name): the addition writes the action skill, which the settings can bind to another handler.
+function checkAdded(name: string, { workflow }: BuiltWorkflow, added: string): void {
+  if (ownStep(workflow)?.step.id !== added) {
+    throw new WorkflowError([{ file: settingsLabel(name), path: 'bindings.actions.skill', message: OTHER_ACTION }]);
+  }
+}
+
+// Refuses a removal whose entry (removed) is a message or a step with the plan check, in the workflow of
+// this file (name) without it. The entry's action, by the handler that the files bind it to, says whether
+// it is a message, which is never a step of the job, also where a later entry gives the job a step named
+// merge. Any other entry stands where the rule of the entries puts it (insertPlace), by the steps that the
+// job has at the entry's turn: those of the files below this one and of the entries above it, never one
+// that a later entry adds. So one after a step named merge that another file adds is a step of the job, and
+// one after the plan check stays with it, also where a later entry gives the job a step named task_check.
+// An entry that can stand nowhere may go: the file does not pass its checks with it.
+function checkRemoved(name: string, { workflow }: BuiltWorkflow, removed: RemovedStep): void {
+  const inJob = !removed.later.includes(removed.after) && place(workflow.flow).some(({ node }) => node.id === removed.after);
+  const stands = handlerIn(workflow.bindings.actions, removed.step.action) === MESSAGE_HANDLER ? 'landing' : insertPlace(workflow, removed, inJob);
+  if (stands === 'landing' || stands === 'planning') {
+    throw new WorkflowError([{ file: settingsLabel(name), path: 'insert_after', message: NO_STEP[stands] }]);
+  }
+}
+
 // The check of a workspace's Save, on its files with the texts supplied in the place of theirs. The
-// registered entry checks the plan revision's cap.
-async function checkLayers(resolved: Workspace, entry: WorkspaceEntry, supplied: { text?: string; shared?: string }, { config, configRoot }: OverlayService): Promise<BuiltWorkflow> {
+// registered entry checks the plan revision's cap. added: the step that an addition put into one of the
+// texts, checked before the order of the steps, whose refusal would not name the binding.
+async function checkLayers(resolved: Workspace, entry: WorkspaceEntry, supplied: { text?: string; shared?: string }, { config, configRoot }: OverlayService, added?: string): Promise<BuiltWorkflow> {
+  const caps = { rounds: entry.plan_revision?.rounds };
+  const members = (): ReturnType<typeof skillMembers> => skillMembers();
+  if (added !== undefined) {
+    checkAdded(resolved.name, await loadWorkflow(resolved.name, configRoot, undefined, supplied, caps, members), added);
+  }
   const workflow = (await readWorkspaceEngine(resolved.name, config.stateDir)) === 'workflow';
-  return (await validateWorkflowLayers(resolved, config, '', undefined, { configRoot, overlay: supplied, caps: { rounds: entry.plan_revision?.rounds }, members: () => skillMembers(), workflow })).loaded;
+  return (await validateWorkflowLayers(resolved, config, '', undefined, { configRoot, overlay: supplied, caps, members, workflow })).loaded;
 }
 
 // A shared settings text alone over its template: its form, its graph and its skills, no rule of one
@@ -299,8 +343,8 @@ const refusedBy = (check: Promise<unknown>): Promise<WorkflowError | undefined> 
 
 // A shared draft checked under every registered workspace that reads the shared settings. The first one
 // that the draft breaks refuses it, as a problem of the draft that says the workspace's name: with the
-// place in the draft, else with the file that holds the fault in its words.
-async function checkReaders(content: string, template: string, service: OverlayService): Promise<void> {
+// place in the draft, else with the file that holds the fault in its words. added: checkLayers'.
+async function checkReaders(content: string, template: string, service: OverlayService, added?: string): Promise<void> {
   const { configRoot } = service;
   const { workspaces } = await loadRegistry(configRoot);
   let saved: Promise<string> | undefined;
@@ -316,7 +360,7 @@ async function checkReaders(content: string, template: string, service: OverlayS
       continue;
     }
     const entry = workspaces[name]!;
-    const broken = await refusedBy(checkLayers(resolved, entry, { shared: content }, service));
+    const broken = await refusedBy(checkLayers(resolved, entry, { shared: content }, service, added));
     if (broken === undefined || await refusedBy(checkLayers(resolved, entry, { shared: await (saved ??= savedShared(template, configRoot)) }, service)) !== undefined) {
       continue;
     }
@@ -332,12 +376,20 @@ async function checkReaders(content: string, template: string, service: OverlayS
 
 // The draft checked as the workspace's overlay, or as the shared settings (SHARED_FILE); the declared
 // effective workflow's projection, with the same entry and Config as the page's read
-// (readWorkflowView), so the revision's limits and the inherited values project alike.
-async function checkDraft(workspace: string, content: string, service: OverlayService): Promise<WorkflowViewProjection> {
+// (readWorkflowView), so the revision's limits and the inherited values project alike. added: the ID of
+// the step that an addition put into the draft, which must read the change (checkAdded); removed: the
+// entry that a removal took out of it, which must be no message and no step with the plan check (checkRemoved).
+async function checkDraft(workspace: string, content: string, service: OverlayService, { added, removed }: { added?: string | undefined; removed?: RemovedStep | undefined } = {}): Promise<WorkflowViewProjection> {
   const { config, configRoot } = service;
   if (workspace === SHARED_FILE) {
     const loaded = await loadShared(content, configRoot);
-    await checkReaders(content, loaded.workflow.id, service);
+    if (added !== undefined) {
+      checkAdded(workspace, loaded, added);
+    }
+    if (removed !== undefined) {
+      checkRemoved(workspace, loaded, removed);
+    }
+    await checkReaders(content, loaded.workflow.id, service, added);
     const projection = projectWorkflowView(workspace, loaded, undefined, config);
     // Of the draft's own values, which may be of a step that no saved file has.
     return { ...projection, reach: await reachOf(projection, workspaceNames((await loadRegistry(configRoot)).workspaces), configRoot, config.stateDir) };
@@ -348,22 +400,32 @@ async function checkDraft(workspace: string, content: string, service: OverlaySe
     throw refusal('workspace_invalid');
   }
   const entry = workspaces[workspace]!;
-  return projectWorkflowView(workspace, await checkLayers(resolved, entry, { text: content }, service), entry, config, await shownChatGptList(configRoot));
+  const loaded = await checkLayers(resolved, entry, { text: content }, service, added);
+  if (removed !== undefined) {
+    checkRemoved(workspace, loaded, removed);
+  }
+  return projectWorkflowView(workspace, loaded, entry, config, await shownChatGptList(configRoot));
 }
 
+// The draft after its edit (src/workflow-edit.ts), or why the edit is refused; undefined without one.
+const editedDraft = (content: string, { change, add, remove }: OverlayEdit): WorkflowEdit | undefined => (change !== undefined ? changeWorkflowText(content, change.at, change.value)
+  : add !== undefined ? addWorkflowStep(content, add) : remove !== undefined ? removeWorkflowStep(content, remove) : undefined);
+
 // The draft checked without reading or writing the workspace's overlay: its projection, or the
-// first problem as an OverlayDiagnostic. With a change, the draft is changed first
-// (src/workflow-edit.ts), and the changed text is what is checked and answered.
-export async function previewWorkflowOverlay(workspace: string, content: string, service: OverlayService, change?: OverlayChange): Promise<OverlayPreview> {
+// first problem as an OverlayDiagnostic. With an edit, the draft is changed first, and the changed text
+// is what is checked and answered.
+export async function previewWorkflowOverlay(workspace: string, content: string, service: OverlayService, edit: OverlayEdit = {}): Promise<OverlayPreview> {
   await checkRegistered(workspace, service.configRoot);
   checkSize(content);
-  const next = change === undefined ? { content } : changeWorkflowText(content, change.at, change.value);
+  const edited = editedDraft(content, edit);
+  const next = edited ?? { content };
   if ('refused' in next) {
     return { valid: false, diagnostic: { code: 'overlay_invalid', message: next.refused } };
   }
   checkSize(next.content);
+  const made = { added: edit.add?.id, removed: edit.remove === undefined ? undefined : insertedAs(content, edit.remove) };
   try {
-    return { valid: true, projection: await checkDraft(workspace, next.content, service), places: workflowPlaces(next.content), ...(change === undefined ? {} : { content: next.content }) };
+    return { valid: true, projection: await checkDraft(workspace, next.content, service, made), places: workflowPlaces(next.content), ...(edited === undefined ? {} : { content: next.content }) };
   } catch (error) {
     if (!(error instanceof WorkflowError)) {
       throw error;

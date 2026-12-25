@@ -77,11 +77,15 @@ interface EdDraft {
 // What "Bring them back" needs: the workspace, the text undone, and what the draft knew of the file it
 // was based on, so that a file changed since is a conflict of its Save as before.
 type EdUndone = { workspace: string } & Pick<EdDraft, 'text' | 'saved' | 'sha256' | 'starter' | 'was' | 'base' | 'reread' | 'outdated'>;
+// What "Bring it back" needs after a step was removed (workflow-step.js): the workspace, the step's ID and
+// name, the text before and after, and why it was not brought back (null: not tried, or taken). It stays
+// through a Save, and through what reads the page or the file again.
+type EdGone = { workspace: string; id: string; name: string; before: string; after: string; refused: string | null };
 
 // The workspace whose draft shows, the instance of its reads and checks (each read of the page, file
 // read, workspace change, page left and read after another entry's Save makes a new one), whether a read of the file is
 // under way, the error of one without a text that shows (else EdDraft's unread), the drafts by workspace, the check's timer, the number of the newest check, how many Saves of a settings file have ended that wrote it or may have (edWrote), whether Reload is armed and its timer, the draft whose
-// Save waits for its check, and the changes undone last.
+// Save waits for its check, the changes undone last, and the step removed last.
 const ed: {
   workspace: string | null;
   instance: number;
@@ -95,7 +99,8 @@ const ed: {
   armTimer: ReturnType<typeof setTimeout> | null;
   queued: EdDraft | null;
   undone: EdUndone | null;
-} = { workspace: null, instance: 0, loading: false, loadError: null, drafts: new Map(), timer: null, checks: 0, saves: 0, armed: false, armTimer: null, queued: null, undone: null };
+  gone: EdGone | null;
+} = { workspace: null, instance: 0, loading: false, loadError: null, drafts: new Map(), timer: null, checks: 0, saves: 0, armed: false, armTimer: null, queued: null, undone: null, gone: null };
 
 const overlayPath = (workspace: string): string => `api/workspaces/${encodeURIComponent(workspace)}/workflow-overlay`;
 const edDraft = (): EdDraft | undefined => (ed.workspace === null ? undefined : ed.drafts.get(ed.workspace));
@@ -161,11 +166,13 @@ function edRenew(): void {
 }
 
 // The draft left for that of another workspace, or for another page (null): it stays in memory, a Save
-// that waits and what was undone do not.
+// that waits, what was undone, a step removed and "New step" do not.
 function edLeave(workspace: string | null): void {
   ed.workspace = workspace;
   ed.queued = null;
   ed.undone = null;
+  ed.gone = null;
+  wsClose();
   edRenew();
   fmDrop();
 }
@@ -384,6 +391,7 @@ function edPut(draft: EdDraft, text: string): void {
     ed.queued = null;
   }
   ed.undone = null;
+  ed.gone = null;
   fm.saved = null;
   fm.note = null;
   edArm(false);

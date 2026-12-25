@@ -1092,12 +1092,13 @@ pre.raw.doc .heading { font-weight: 700; }
 .wf-inspector { position: sticky; top: 12px; max-height: calc(100cqh + 16px); overflow: auto; background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius); padding: 12px 16px; min-width: 0; font-size: 13.5px; }
 @media (max-width: 980px) { .wf-inspector { position: static; max-height: none; } }
 .wf-inspector h3 { margin: 0; font-size: 15px; overflow-wrap: anywhere; }
+/* A step's name, its ID and its skills may be one long word, here and on the rail. */
+.wf-inspector :is(p, li) { overflow-wrap: anywhere; }
 .wf-inspector p { margin: 6px 0 0; }
 .wf-ihead { display: flex; gap: 8px; align-items: center; justify-content: space-between; }
 .wf-part h4 { margin: 14px 0 4px; font-size: 12px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); }
 .wf-when, .wf-origin { color: var(--muted); }
 .wf-acts, .wf-routes, .wf-paths { margin: 8px 0 0; padding: 0; list-style: none; display: grid; gap: 6px; }
-.wf-paths code { overflow-wrap: anywhere; }
 .wf-act { border: 0; background: none; padding: 0; color: var(--accent); font: inherit; cursor: pointer; text-align: left; }
 .wf-act:hover { text-decoration: underline; }
 .wf-dl { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 4px 12px; margin: 4px 0 0; font-size: 13px; }
@@ -1128,7 +1129,7 @@ pre.raw.doc .heading { font-weight: 700; }
 .wp-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; padding-left: calc(var(--wp-x) + 22px); }
 .wp-head h3 { margin: 0; font-size: 15px; }
 .wp-note { color: var(--muted); font-size: 13px; }
-.wp-rail { list-style: none; margin: 16px 0 0; padding: 0; position: relative; }
+.wp-rail { list-style: none; margin: 16px 0 0; padding: 0; position: relative; overflow-wrap: anywhere; }
 .wp-rail::before { content: ""; position: absolute; left: calc(var(--wp-x) - 1px); top: 10px; bottom: 28px; width: 2px; background: var(--border); }
 .wp-stage { position: relative; padding: 0 0 22px calc(var(--wp-x) + 22px); min-width: 0; }
 .wp-dot { position: absolute; left: calc(var(--wp-x) - 6px); top: 5px; width: 12px; height: 12px; box-sizing: border-box; border-radius: 50%; z-index: 1; }
@@ -1252,6 +1253,18 @@ pre.raw.doc .heading { font-weight: 700; }
 .fm-changes { margin: 0; padding-left: 18px; max-height: 7.5em; overflow-y: auto; overflow-wrap: anywhere; }
 .fm-status.we-ok { color: var(--add); }
 .fm-status.we-warn { color: var(--warn); }
+/* A step of one's own (workflow-step.js): the installed skills under the search of "New step", each a
+   button with its name and at most two lines of its description. */
+.ws-new { margin-top: 10px; }
+.ws-new > * { justify-self: stretch; }
+.ws-new .fm-other input { font: 13px var(--sans); }
+.ws-list { display: grid; justify-items: start; gap: 8px; min-width: 0; }
+.ws-skills { list-style: none; margin: 0; padding: 0; display: grid; gap: 4px; justify-self: stretch; min-width: 0; }
+.ws-skill { display: grid; align-content: center; width: 100%; padding: 5px 8px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--panel); text-align: left; font-size: 12.5px; overflow-wrap: anywhere; cursor: pointer; }
+.ws-skill:hover { border-color: var(--accent); }
+.ws-skill span { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; color: var(--muted); }
+.ws-remove { margin-top: 14px; }
+.ws-remove button[aria-disabled="true"] { opacity: .5; cursor: not-allowed; }
 .st-body { max-width: 1440px; margin: 0 auto; display: grid; gap: 18px; min-width: 0; }
 .st-sec { display: grid; gap: 10px; min-width: 0; }
 .st-sec > h3 { margin: 0; font-size: 13px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); }
@@ -1565,7 +1578,7 @@ textarea.wl-input { resize: vertical; min-height: 28px; }
 @media (max-width: 767px), (hover: none) {
   .btn, .btn.small, :is(#drawer, #ticket-confirm, #nt-discard, #new-ticket) .btn { min-height: 44px; min-width: 44px; height: auto; white-space: normal; max-width: 100%; }
   .switch button, .seg2 button { display: inline-flex; align-items: center; min-height: 44px; }
-  .wp-value, .fm .fm-pick, .fm .fm-back, .fm-other input { min-height: 44px; }
+  .wp-value, .fm .fm-pick, .fm .fm-back, .fm-other input, .ws-skill { min-height: 44px; }
   .stepper button { width: 44px; line-height: 44px; }
   .grphead, .qsum, .trow, :is(.handover, .ready) .ho-item, .navmenu [role="menuitem"] { min-height: 44px; }
   .handover .ho-x, .toast-x { width: 44px; height: 44px; line-height: 44px; text-align: center; }

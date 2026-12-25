@@ -415,8 +415,11 @@ The Workflow page shows each of these lists and where it comes from.
 
 ### A step of your own
 
-Claude can read every change by a skill of your choice right after Implement, before the reviews. Add
-the step to a workspace's file, or to the shared file for all workspaces:
+Claude can read every change by a skill of your choice right after Implement, before the reviews. In
+Steps on the Workflow page, choose "Add a step" after Implement and pick a skill. For all workspaces
+that use the shared settings, choose "All workspaces" first.
+
+Or add the step to a workspace's file, or to the shared file for all workspaces:
 
 ```yaml
 schema_version: 1

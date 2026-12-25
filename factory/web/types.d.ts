@@ -1561,8 +1561,10 @@ type WorkflowViewSource = 'step' | 'setting' | 'default' | 'undeclared';
 // overlay_paths: what a workspace overlay may set on it; action_settings: each field of the action
 // with the setting it reads, its value in the selection's settings; launch_settings: the settings an
 // agent step's launch takes its model and effort from on each engine where no file states them, null
-// for the agent's own default and for any other step. skills_from, skills_in, enabled_in,
-// enabled_setting, added_in, action_settings and launch_settings are absent in an older projection, one of a server from before
+// for the agent's own default and for any other step; findings: what becomes of what a step with the
+// action handler skill finds, a fix (also where no file says it) or comments, with the settings file
+// that set it (findings_in), both null at every other step. skills_from, skills_in, enabled_in,
+// enabled_setting, findings, findings_in, added_in, action_settings and launch_settings are absent in an older projection, one of a server from before
 // they were sent).
 interface WorkflowViewStep {
   type: 'step';
@@ -1598,6 +1600,8 @@ interface WorkflowViewStep {
   enabled: boolean;
   enabled_in?: 'shared' | 'overlay' | null;
   enabled_setting?: WorkflowViewSetting | null;
+  findings?: 'fix' | 'comments' | null;
+  findings_in?: 'shared' | 'overlay' | null;
   floor: 'tests' | 'e2e' | 'review' | 'evidence' | null;
   command: string | null;
   lock: string | null;
@@ -1788,7 +1792,9 @@ type WorkflowViewSelection =
 // answer on this listener; codex_defaults: what Codex's config.toml gives, each value with the
 // profile it comes from, null for the top level or no value; absent without a valid selection and
 // from an older server; form: the workspace's engine, the model names in use and the effort levels,
-// each under its agent, absent as codex_defaults, and with the shared settings alone (_shared) reach:
+// each under its agent, absent as codex_defaults, own_step: whether a step by which Claude reads the
+// change runs or not, because the reviews are off, own_step_places: the IDs of the steps right after
+// which one can stand, in the flow's order (both absent from an older server), and with the shared settings alone (_shared) reach:
 // every registered workspace in the list's order, whether its own file lets the shared settings take
 // part (null: that file cannot be read or names nothing it extends), its engine and the places of
 // choices that its own file states; engine: the engine alone, with an invalid selection
@@ -1799,6 +1805,7 @@ interface WorkflowViewPayload {
   can_edit_overlay: boolean;
   form?: {
     engine: 'classic' | 'workflow'; models: { claude: string[]; codex: string[] }; efforts: { claude: string[]; codex: string[] };
+    own_step?: 'runs' | 'reviews_off'; own_step_places?: string[];
     reach?: Array<{ workspace: string; reads: boolean | null; engine: 'classic' | 'workflow'; own: string[] }>;
   };
   engine?: 'classic' | 'workflow';
@@ -1826,7 +1833,7 @@ interface WorkflowOverlayDiagnostic {
 
 // Preview's result, POST .../workflow-overlay/validate: src/workflow-overlay.ts OverlayPreview
 // (places: the place each line of the text belongs to; content: the changed text, for a draft sent with
-// a change).
+// a value to change or a step to add or to remove).
 type WorkflowOverlayPreview =
   | { valid: true; projection: Extract<WorkflowViewSelection, { state: 'ok' }>; places: Array<string | null>; content?: string }
   | { valid: false; diagnostic: WorkflowOverlayDiagnostic };

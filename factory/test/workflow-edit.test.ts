@@ -1,12 +1,13 @@
 // One value of a workspace's workflow file changed in its text (src/workflow-edit.ts): a model, an
 // effort, a switch, who checks or the rounds replaced, added at its place or given back, every other
 // byte kept (comments, order, line ends, a missing final newline), and each refusal with its sentence
-// and its line. And the place each line of such a text belongs to.
+// and its line. A whole step added and removed, the comments of its neighbours kept. And the place each
+// line of such a text belongs to.
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { buildWorkflow, type EffectiveWorkflow } from '../src/workflow.js';
-import { changeWorkflowText, WORKFLOW_VALUE_PATTERN, type WorkflowValue, workflowPlaces } from '../src/workflow-edit.js';
+import { addWorkflowStep, changeWorkflowText, removeWorkflowStep, WORKFLOW_VALUE_PATTERN, type WorkflowNewStep, type WorkflowValue, workflowPlaces } from '../src/workflow-edit.js';
 
 const TEMPLATE = readFileSync(new URL('../../workflows/classic.yaml', import.meta.url), 'utf8');
 const HEAD = 'schema_version: 1\nextends: classic\n';
@@ -231,6 +232,122 @@ test('a step named as what every object inherits is a step like any other: chang
   assert.deepEqual([Object.hasOwn(Object, 'model'), Object.hasOwn(Object, 'effort'), ({} as { model?: unknown }).model], [false, false, undefined]);
 });
 
+const addedTo = (content: string, step: WorkflowNewStep = HUMAN): string => {
+  const result = addWorkflowStep(content, step);
+  assert.ok('content' in result, `not added: ${JSON.stringify(result)}`);
+  return result.content;
+};
+const removedFrom = (content: string, id: string): string => {
+  const result = removeWorkflowStep(content, id);
+  assert.ok('content' in result, `not removed: ${JSON.stringify(result)}`);
+  return result.content;
+};
+const HUMAN: WorkflowNewStep = { after: 'implement', id: 'human-review', skill: 'human-review' };
+// The entry of HUMAN at two spaces of indent, and the block with it alone.
+const ENTRY = '  - after: implement\n    step:\n      id: human-review\n      executor: claude\n      action: skill\n      skills: [human-review]\n      optional: true\n';
+const BLOCK = `insert_after:\n${ENTRY}`;
+
+test('a step added: the block at the end of the file, before a closing ..., in an empty text too; the first entry of a block that is there, over the comment of the one after it; indented as its neighbours, with the line ends of the file', () => {
+  for (const [text, next] of [
+    ['', BLOCK], ['# mine\n', `# mine\n${BLOCK}`], ['# mine', `# mine\n${BLOCK.slice(0, -1)}`], ['---\n', `---\n${BLOCK}`],
+    [HEAD, `${HEAD}${BLOCK}`], [HEAD.slice(0, -1), `${HEAD}${BLOCK.slice(0, -1)}`], [`\uFEFF${HEAD}`, `\uFEFF${HEAD}${BLOCK}`],
+    [`${HEAD}\nsteps:\n  fix:\n    effort: low # c\n\n# the end\n`, `${HEAD}\nsteps:\n  fix:\n    effort: low # c\n\n# the end\n${BLOCK}`],
+    [`${HEAD}...\n# after\n`, `${HEAD}${BLOCK}...\n# after\n`],
+  ] as const) {
+    assert.equal(addedTo(text), next, JSON.stringify(text));
+    assert.equal(addedTo(crlf(text)), text.includes('\n') ? crlf(next) : next, `CRLF ${JSON.stringify(text)}`);
+  }
+  // Before the entries that are there, whose comments stay above them.
+  const there = `${HEAD}insert_after: # ours\n  # the tidy one\n  - after: fix\n    step:\n      id: tidy\n      executor: claude\n      action: commit\n  # another\n  - after: clean\n    step: { id: other }\nlimits:\n  cost_usd: 5\n`;
+  assert.equal(addedTo(there), there.replace('# ours\n', `# ours\n${ENTRY}`));
+  assert.equal(addedTo(crlf(there)), crlf(there.replace('# ours\n', `# ours\n${ENTRY}`)));
+  assert.equal(addedTo(`${HEAD}insert_after:\n- after: fix\n  step:\n    id: tidy\n`), `${HEAD}${BLOCK.replaceAll('\n  ', '\n')}- after: fix\n  step:\n    id: tidy\n`);
+  assert.equal(addedTo(`${HEAD}insert_after: # none yet\nlimits:\n  cost_usd: 5\n`), `${HEAD}insert_after: # none yet\n${ENTRY}limits:\n  cost_usd: 5\n`);
+  // Four spaces of indent, shown by another block or by the entry that is there.
+  const wide = 'insert_after:\n    - after: implement\n      step:\n          id: human-review\n          executor: claude\n          action: skill\n          skills: [human-review]\n          optional: true\n';
+  const steps = `${HEAD}steps:\n    fix:\n        effort: low\n`;
+  assert.equal(addedTo(steps), `${steps}${wide}`);
+  const entry = '    - after: fix\n      step:\n          id: tidy\n';
+  assert.equal(addedTo(`${steps}insert_after:\n${entry}`), `${steps}${wide}${entry}`);
+  assert.equal(addedTo(`${HEAD}insert_after:\n    -   after: fix\n        step:\n            id: tidy\n`),
+    `${HEAD}insert_after:\n    -   after: implement\n        step:\n            id: human-review\n            executor: claude\n            action: skill\n            skills: [human-review]\n            optional: true\n    -   after: fix\n        step:\n            id: tidy\n`);
+  // A name that YAML would read as something else gets quotes.
+  assert.equal(addedTo(HEAD, { after: 'implement', id: 'null', skill: 'true' }), `${HEAD}${BLOCK.replace('id: human-review', 'id: "null"').replace('[human-review]', '["true"]')}`);
+});
+
+test('the loader builds the step that was added right after its place, before the entry that was there', () => {
+  const after = (text: string): string[] => loaded(text).flow.children.map((node) => node.id);
+  const own = `${HEAD}insert_after:\n  - after: implement\n    step:\n      id: tidy\n      executor: claude\n      action: simplify\n`;
+  const at = (text: string): string[] => after(text).slice(after(text).indexOf('implement'), after(text).indexOf('implement') + 3);
+  assert.deepEqual(at(addedTo(HEAD)).slice(0, 2), ['implement', 'human-review']);
+  assert.deepEqual(at(addedTo(own)), ['implement', 'human-review', 'tidy']);
+  const step = loaded(addedTo(HEAD)).flow.children.find((node) => node.id === 'human-review') as unknown as Record<string, unknown>;
+  assert.deepEqual([step.executor, step.action, step.skills, step.optional], ['claude', 'skill', ['human-review'], true]);
+});
+
+test('a step removed: its entry with the comments in it, the only one with insert_after, whose own comment stays; the comments above and below it and every other entry stay', () => {
+  const step = (id: string): string => `  - after: implement # here\n    # what it is\n    step: # new\n      id: ${id} # its name\n      # who\n      executor: claude\n      action: skill\n      skills: [${id}] # one\n`;
+  const [one, two, three] = ['one', 'two', 'three'].map(step) as [string, string, string];
+  const whole = `${HEAD}insert_after: # ours\n  # first\n${one}  # second\n${two}\n  # third\n${three}  # last\nlimits:\n  cost_usd: 5\n`;
+  for (const [id, entry] of [['one', one], ['two', two], ['three', three]] as const) {
+    assert.equal(removedFrom(whole, id), whole.replace(entry, ''), id);
+    assert.equal(removedFrom(crlf(whole), id), crlf(whole.replace(entry, '')), `CRLF ${id}`);
+  }
+  assert.equal(removedFrom(`${HEAD}insert_after: # ours\n  # above\n${one}  # below\nlimits:\n  cost_usd: 5\n`, 'one'), `${HEAD}# ours\n  # above\n  # below\nlimits:\n  cost_usd: 5\n`);
+  assert.equal(removedFrom(`${HEAD}insert_after:\n${one}`, 'one'), HEAD);
+  assert.equal(removedFrom(`${HEAD}insert_after:\n${one}${two}`.trimEnd(), 'two'), `${HEAD}insert_after:\n${one}`.trimEnd());
+  // An entry that says its place last, one with another action, and one whose last value has several lines.
+  assert.equal(removedFrom(`${HEAD}insert_after:\n  -\n    step:\n      id: x\n    after: fix\n`, 'x'), HEAD);
+  assert.equal(removedFrom(`${HEAD}insert_after:\n  - after: fix\n    step:\n      id: x\n      action: command\n      command: |\n        a\n        b\n${two}`, 'x'), `${HEAD}insert_after:\n${two}`);
+});
+
+test('a step added and removed again leaves the text byte for byte', () => {
+  const base = `# head\n${HEAD}\nsteps:\n  # a\n  simplify: # b\n    enabled: false # c\n\n# tail\n\n`;
+  for (const text of ['', '# mine\n', '---\n', HEAD, `${HEAD}\n\n`, `${HEAD}...\n`, base, `${HEAD}${CUSTOM}`, `${HEAD}insert_after: # ours\n\n      # deep\n${CUSTOM.slice('insert_after:\n'.length)}# end\n`]) {
+    for (const form of [text, text.trimEnd(), crlf(text), `\uFEFF${text}`]) {
+      assert.equal(removedFrom(addedTo(form), 'human-review'), form, JSON.stringify(form));
+    }
+  }
+});
+
+test('a step is neither added nor removed where the file has brackets, an anchor, an alias or a tag on the way, nor removed where its ID is there twice or not at all', () => {
+  const CANNOT = 'Change it in the YAML: this step cannot be changed alone here.';
+  const refusedStep = (result: ReturnType<typeof addWorkflowStep>, text: string): string => {
+    assert.ok('refused' in result, `changed: ${text}`);
+    return result.refused;
+  };
+  const own = '{ id: human-review, executor: claude, action: skill, skills: [human-review] }';
+  for (const text of [
+    `${HEAD}insert_after: [{ after: implement, step: ${own} }]\n`, `${HEAD}insert_after: &a\n${ENTRY}`, `${HEAD}insert_after: !!seq\n${ENTRY}`, `${HEAD}&k insert_after:\n${ENTRY}`,
+    `{ schema_version: 1, insert_after: [{ after: implement, step: ${own} }] }\n`, `--- !!map\n${HEAD}${BLOCK}`, `${HEAD}? insert_after\n:\n${ENTRY}`,
+  ]) {
+    assert.equal(refusedStep(addWorkflowStep(text, HUMAN), text), CANNOT, text);
+    assert.equal(refusedStep(removeWorkflowStep(text, 'human-review'), text), CANNOT, text);
+  }
+  for (const text of ['classic\n', '- a\n', `${HEAD}insert_after: []\n`, `${HEAD}insert_after: 5\n`, `${HEAD}insert_after: null\n`]) {
+    assert.equal(refusedStep(addWorkflowStep(text, HUMAN), text), CANNOT, text);
+  }
+  for (const text of [
+    HEAD, '', `${HEAD}insert_after:\n${ENTRY}${ENTRY}`, `${HEAD}insert_after:\n  - { after: implement, step: ${own} }\n`, `${HEAD}insert_after:\n  - after: implement\n    step: ${own}\n`,
+    `${HEAD}insert_after:\n  - &a\n    after: implement\n    step:\n      id: human-review\n`, `${HEAD}insert_after:\n  - after: implement\n    step: &a\n      id: human-review\n`,
+    // An anchor in the entry that something else goes by.
+    `${HEAD}insert_after:\n  - after: implement\n    step:\n      id: human-review\n      skills: &a [x]\nsteps:\n  implement:\n    skills: *a\n`,
+  ]) {
+    assert.equal(refusedStep(removeWorkflowStep(text, 'human-review'), text), CANNOT, text);
+  }
+  const broken = `${HEAD}steps:\n  fix:\n    effort: "low" high\n`;
+  assert.equal(refusedStep(addWorkflowStep(broken, HUMAN), broken), 'Change it in the YAML: the file has an error on line 5.');
+  assert.equal(refusedStep(removeWorkflowStep(broken, 'tidy'), broken), 'Change it in the YAML: the file has an error on line 5.');
+});
+
+test('what becomes of a step\'s findings is a value like the others: in the entry of a step that the file adds, under steps for another file\'s', () => {
+  const file = `${HEAD}${BLOCK}`;
+  assert.equal(changed(file, 'steps.human-review.findings', 'comments'), `${file}      findings: comments\n`);
+  assert.equal(changed(`${file}      findings: comments # quiet\n`, 'steps.human-review.findings', 'fix'), `${file}      findings: fix # quiet\n`);
+  assert.equal(changed(`${file}      findings: comments\n`, 'steps.human-review.findings', null), file);
+  assert.equal(changed(HEAD, 'steps.human-review.findings', 'comments'), `${HEAD}steps:\n  human-review:\n    findings: comments\n`);
+});
+
 test('each line has the place of the last key at or above it: a step, a planning stage, an added step by its id wherever it stands, comments and empty lines, a value over several lines, a step named constructor', () => {
   const file = [
     ['# ours', null],
@@ -288,7 +405,7 @@ test('several keys on one line are the first one\'s, quoted keys their names, an
 });
 
 test('the places of the values are one pattern', () => {
-  for (const at of ['steps.implement.model', 'steps.my-step_2.effort', 'steps.simplify.enabled', 'planning.task_check.enabled', 'planning.task_check.executor', 'planning.plan_revision.enabled', 'planning.plan_revision.rounds', 'planning.task_check.claude.model', 'planning.task_check.claude.effort', 'planning.task_check.codex.model', 'planning.task_check.codex.effort', 'planning.plan_revision.model', 'planning.plan_revision.effort']) {
+  for (const at of ['steps.implement.model', 'steps.my-step_2.effort', 'steps.simplify.enabled', 'steps.human-review.findings', 'planning.task_check.enabled', 'planning.task_check.executor', 'planning.plan_revision.enabled', 'planning.plan_revision.rounds', 'planning.task_check.claude.model', 'planning.task_check.claude.effort', 'planning.task_check.codex.model', 'planning.task_check.codex.effort', 'planning.plan_revision.model', 'planning.plan_revision.effort']) {
     assert.match(at, WORKFLOW_VALUE_PATTERN);
   }
   for (const at of ['', 'steps.implement', 'steps.implement.optional', 'steps.implement.executor', 'steps.Implement.enabled', 'steps.a.b.enabled', 'steps.__proto__.model', 'planning.task_check.model', 'planning.task_check.rounds', 'planning.task_check.claude.enabled', 'planning.plan_revision.claude.model', 'planning.plan_revision.executor', 'planning.approval.mode', 'steps.fix.enabled\n', 'xsteps.fix.model', 'limits.cost_usd']) {

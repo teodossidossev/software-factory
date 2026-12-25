@@ -148,6 +148,10 @@ bindings:
         model: SF_REVIEW_MODEL
         effort: SF_REVIEW_EFFORT
         max_turns: SF_REVIEW_MAX_TURNS
+    # A workspace's own message after the merge (insert_after); no step here uses it.
+    message:
+      executor: builtin
+      handler: message
     evidence:
       executor: builtin
       handler: evidence
@@ -540,6 +544,63 @@ flow:
         fact: handover_due
         equals: true
       optional: true
+# The stages after the job, as the factory runs them today: described here, never run from here,
+# and left out of a job's snapshot. A workspace's own file can add one thing, a message after the
+# merge (insert_after with after: merge).
+landing:
+  note: after the job, the change waits for its merge
+  stages:
+    - id: merge_check
+      label: Merge check
+      optional: true
+      executors:
+        - kind: command
+          handler: merge_check
+      when: before the factory merges, in a workspace with a check command
+      does: The check runs on the change merged into its target as it is now. The factory merges only what passed it.
+      settings:
+        - name: test_command
+          readers:
+            - MergeChecks (factory/src/merge-check.ts)
+        - name: SF_TEST_TIMEOUT_MS
+          readers:
+            - loadConfig (factory/src/config.ts)
+        - name: SF_TEST_LANE
+          readers:
+            - testLaneSetting (factory/src/config.ts)
+      records:
+        - name: the event merge_checked of the job
+          writers:
+            - MergeChecks (factory/src/merge-check.ts)
+    - id: merge
+      label: Merge
+      executors:
+        - kind: human
+          handler: user
+        - kind: builtin
+          handler: auto_land
+      when: by you, with the Merge button or at your Git host; by the factory itself where auto_land is on
+      does: The change reaches its target. The factory looks for a merge made elsewhere every ten minutes; Merged — archive notes it at once.
+      settings:
+        - name: auto_land
+          readers:
+            - AutoLand (factory/src/execution/auto-land.ts)
+      records:
+        - name: the event merge_request or merged_on_target of the job
+          writers:
+            - writeMrEvent (factory/src/execution/mr-landing.ts)
+            - logMerged (factory/src/execution/archive.ts)
+    - id: archive
+      label: Archive
+      executors:
+        - kind: builtin
+          handler: archive
+      when: right after the merge is noted
+      does: The job and its Task file move to the archive, and the job's worktree goes. Its local branch stays.
+      records:
+        - name: the job's folder under its ticket and the time, in the state folder
+          writers:
+            - archiveWithFindings (factory/src/execution/archive.ts)
 transitions:
   - id: review_fix
     from:

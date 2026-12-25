@@ -922,7 +922,7 @@ the switch decides the engine of jobs claimed after it, and a job keeps the engi
   job's page. Only such a step takes `findings`, and a workspace's file may change it on a step the
   shared file inserts. `model`, `effort` and `timeout_ms` default to `SF_REVIEW_MODEL`,
   `SF_REVIEW_EFFORT` and 10 minutes. The step has no `session`, `hooks`, `principles`, `escalate`,
-  `budget` or `floor`, and there is at most one. It runs only on the workflow engine, not with
+  `budget` or `floor`, and at most one step has the action `skill`. It runs only on the workflow engine, not with
   `SF_REVIEW=off`. What it says is redacted, recorded per session (`skill.result-<attempt>.json`, an
   `own_step` event) and, for a session that was cut, not used. Without a valid answer the job stops at
   `review_failed`: Retry review runs the step again, a message begins a Fix instead. A Fix of its

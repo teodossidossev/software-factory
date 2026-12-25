@@ -9,8 +9,9 @@
 // such a job is archived without a notification. Then the parts phase (moveParts): every part waiting
 // for review whose change sits on a ticket now merged is asked to move onto its base, in its runner;
 // the move fetches and rebases as MR preparation does. Every move of a job directory to its archive
-// name goes through archiveWithFindings, which stages the run's MR findings record first; each
-// scheduled pass then starts the drain of those records (src/mr-findings.ts) without awaiting it.
+// name goes through archiveWithFindings, which stages the run's MR findings record and the workspace's
+// messages after the merge first (sf serve sends those, src/landing-messages.ts); each scheduled pass
+// then starts the drain of the findings records (src/mr-findings.ts) without awaiting it.
 import { join } from 'node:path';
 import { releaseAllAgentScratch } from '../agent-scratch.js';
 import { MOVE_STATES, sitsOnPart } from '../builds-on.js';
@@ -21,7 +22,8 @@ import { mergedOnTarget } from '../digest-jobs.js';
 import { runGit } from '../git.js';
 import { handMergeCommit } from '../hand-merge.js';
 import { type Job, type JobMr, type JobState, now, sameMr } from '../jobs.js';
-import { firstLanding, landingIdentity, landingMergeTime, readLandings } from '../landings.js';
+import { storeMessages } from '../landing-messages.js';
+import { firstLanding, type Landing, landingIdentity, landingMergeTime, readLandings } from '../landings.js';
 import { originUrl } from '../mr.js';
 import { readFindings, recordOfLanding, writeFindings } from '../mr-findings.js';
 import { SILENT_LINES } from '../notify.js';
@@ -79,30 +81,37 @@ async function owned(settings: SettingsPort, job: Pick<Job, 'workspace' | 'ticke
 // gap when the mark names none or its names disagree (landingIdentity). A record already there of
 // the same run and landing (recordOfLanding: created_at, the mark's time and the key; a retry)
 // stays as it is. A staging that fails is logged in fixed words
-// and the archive goes on: Goals counts the archived run without a record as a gap. Returns the
-// archive name.
+// and the archive goes on: Goals counts the archived run without a record as a gap. Then, for the same
+// landing and whether or not that record was written, the workspace's messages after the merge are stored
+// beside it (src/landing-messages.ts storeMessages, which never throws). Returns the archive name.
 export async function archiveWithFindings(store: JobStorePort, job: Job): Promise<string> {
+  const landing = await datedLanding(store, job).catch(() => 'unreadable' as const);
   try {
-    await stageFindings(store, job);
+    await stageFindings(store, job, landing);
   } catch { // the record is optional: the archive goes on, Goals shows the gap
     console.error(`${job.workspace}/${job.ticket}: the MR findings record could not be staged; the job is archived without it.`);
   }
+  await storeMessages(store.jobs, job, landing);
   // Reset and archive: the agents' scratch released for good, never archived with the job.
   await releaseAllAgentScratch(store.jobs.dir(job.workspace, job.ticket)).catch((error: unknown) => console.error(error));
   return store.jobs.archive(job.workspace, job.ticket);
 }
 
-async function stageFindings(store: JobStorePort, job: Job): Promise<void> {
-  const dir = store.jobs.dir(job.workspace, job.ticket);
+// The run's first dated landing, which both records go by; undefined without one, 'unreadable' when the
+// job's event log could not be read.
+async function datedLanding(store: JobStorePort, job: Job): Promise<Landing | 'unreadable' | undefined> {
   const read = await readLandings(store.jobs.eventsPath(job.workspace, job.ticket));
-  if (read.status !== 'read') {
+  return read.status === 'read' ? firstLanding([{ created_at: job.created_at, dir: job.ticket, landings: read.landings }])?.landing : 'unreadable';
+}
+
+async function stageFindings(store: JobStorePort, job: Job, landing: Landing | 'unreadable' | undefined): Promise<void> {
+  if (landing === 'unreadable') {
     throw new Error('the event log could not be read');
   }
-  const first = firstLanding([{ created_at: job.created_at, dir: job.ticket, landings: read.landings }]);
-  if (first === undefined) {
+  if (landing === undefined) {
     return;
   }
-  const { landing } = first;
+  const dir = store.jobs.dir(job.workspace, job.ticket);
   const kept = await readFindings(dir);
   if (kept !== undefined && kept !== 'invalid' && recordOfLanding(kept, job.created_at, landing)) {
     return;

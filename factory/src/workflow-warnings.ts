@@ -3,17 +3,34 @@
 // (src/execution/start.ts), so the job's Stream and sf watch show them. A warning refuses nothing: what it
 // names can be put right while the job stands, and nothing decides by it.
 import type { Job, JobStore } from './jobs.js';
+import { messageAddress, workspaceMessages } from './landing-messages.js';
 import type { Workspace } from './registry.js';
+import { WorkflowError } from './workflow.js';
 import type { WorkspaceEngine } from './workspace-engine.js';
 
 // On the classic engine a job without the command goes on; on the workflow engine it stops at the check
 // (NO_TEST_COMMAND of src/execution/workflow-dispatch-pickup.ts).
 export const NO_TEST_COMMAND_WARNING = 'The workspace has no test_command in workspaces.json, the command that checks a change. A job writes its change and has it reviewed, then stops before the commit. Add the command, or take the change from the job\'s worktree yourself.';
 
-// The warnings of a workspace for a job on the engine. _configRoot: the settings' folder, for a warning
-// that the workspace's own files decide; the one here is decided by the registry's entry alone.
-export async function workflowWarnings(workspace: Pick<Workspace, 'name' | 'testCommand'>, engine: WorkspaceEngine, _configRoot: string): Promise<readonly string[]> {
-  return engine === 'workflow' && workspace.testCommand === undefined ? [NO_TEST_COMMAND_WARNING] : [];
+// A message after the merge whose name has no address: step, the message's, and to, the name.
+export const noAddressWarning = (step: string, to: string): string => `The step ${step} sends its message to the address in ${to}, but auth.env has no https address under that name. Add the line to auth.env.`;
+
+// The warnings of a workspace for a job on the engine: the check command's, then one for each message after
+// the merge without an address, in the file's order, on both engines. configRoot: the settings' folder.
+export async function workflowWarnings(workspace: Pick<Workspace, 'name' | 'testCommand'>, engine: WorkspaceEngine, configRoot: string): Promise<readonly string[]> {
+  const warnings = engine === 'workflow' && workspace.testCommand === undefined ? [NO_TEST_COMMAND_WARNING] : [];
+  const messages = await workspaceMessages(workspace.name, configRoot).catch((error: unknown) => {
+    if (error instanceof WorkflowError) { // the check beside the warnings refuses the file
+      return [];
+    }
+    throw error;
+  });
+  for (const { step, to } of messages) {
+    if (await messageAddress(to) === undefined) {
+      warnings.push(noAddressWarning(step, to));
+    }
+  }
+  return warnings;
 }
 
 // Each warning as a start_warning line of the claimed job, at the claim's own time. A failure is logged and

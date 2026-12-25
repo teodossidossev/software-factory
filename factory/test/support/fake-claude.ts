@@ -15,6 +15,13 @@
 // wait for a file the test creates (waitFile, SF-105), to run only once what the test waits on has
 // happened; a run whose test is gone while it waits (its HOME removed, its parent or the reader of
 // its output exited) exits with code 1 (SF-364).
+// Where the test's HOME has the folder fake-review-waits and no fake-review.json, the code review
+// (the schema with accepted_sensitive) waits for its verdict: it writes itself down in the folder as
+// <token>.json ({ token, worktree, pid }, the token of this launch alone) and gives as its structured
+// output what the harness's call() writes to <token>.answer. It removes its <token>.json as it ends, with
+// the answer or without one, when its session is stopped or its test is gone, and the answer as it takes
+// it; call() removes an answer that was not taken, and the file of a review that was killed (SIGKILL).
+// No other session waits so.
 // Like the real CLI, it refuses a --json-schema whose $schema is not draft-07 (SF-044): exit 1 before anything else.
 // A run whose schema is a stop's explanation's (SF-106: a headline and choices) is an explanation:
 // its script comes from $HOME/fake-explain.json ({"explains": [...]}, through $HOME/fake-explain.count),
@@ -55,7 +62,7 @@
 // plain tool names of --disallowedTools.
 import { execFileSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { appendFileSync, chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync, writeSync } from 'node:fs';
+import { appendFileSync, chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync, writeSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { matchesGlob } from '../../src/rules.js';
 import { createInterface } from 'node:readline';
@@ -278,6 +285,11 @@ const countPath = join(home, `${name}.count`);
 const control = existsSync(controlPath) ? (JSON.parse(readFileSync(controlPath, 'utf8')) as { turns?: Turn[]; reviews?: Turn[]; explains?: Turn[]; issues?: Turn[] }) : {};
 const turns: Turn[] = (issue ? control.issues : explain ? control.explains : review ? control.reviews : control.turns) ?? [];
 const defaultOutput = issue ? ISSUE : explain ? EXPLANATION : CLEAN;
+// The code reviews that wait for a verdict, in the test's HOME; whether this run is one of them.
+const waitsPath = join(home, 'fake-review-waits');
+const waitsForVerdict = 'accepted_sensitive' in properties && !existsSync(controlPath) && existsSync(waitsPath);
+// The verdict a waiting run was given, pending from the start of its wait; undefined for any other run.
+let verdict: Promise<unknown> = Promise.resolve();
 const count = existsSync(countPath) ? Number(readFileSync(countPath, 'utf8')) : 0;
 writeFileSync(countPath, String(count + 1));
 const turn: Turn = turns[count] ?? {};
@@ -625,10 +637,12 @@ async function runReview(): Promise<void> {
     out({ type: 'system', subtype: 'notification', text: literal });
   }
   await runProbes(turn.probes ?? []);
+  verdict = waitsForVerdict ? givenVerdict() : verdict;
+  const output = (await verdict) ?? turn.output ?? defaultOutput;
   out({ type: 'assistant', parent_tool_use_id: null, message: { role: 'assistant', content: [{ type: 'text', text: 'Reviewed.' }] } });
   const subtype = turn.walk !== undefined ? 'error_during_execution' : (turn.subtype ?? 'success');
   if (subtype === 'success' && turn.noOutput !== true && preToolUseHooks.length > 0) {
-    const reason = await giveStructuredOutput(turn.output ?? defaultOutput);
+    const reason = await giveStructuredOutput(output);
     if (reason !== undefined) {
       out({
         type: 'result', subtype: 'error_max_structured_output_retries', is_error: true, result: '', num_turns: 3, duration_ms: 2345, duration_api_ms: 2000,
@@ -643,7 +657,7 @@ async function runReview(): Promise<void> {
     total_cost_usd: turn.costTotal ?? 0.0456, usage: turn.usage ?? {}, modelUsage: turn.modelUsage ?? {}, stop_reason: null, permission_denials: [],
     errors: subtype === 'success' ? undefined : (turn.walk !== undefined ? [turn.walk] : (turn.errors ?? ['fake review failure'])),
     ...(turn.walk !== undefined ? { result: turn.walk } : {}),
-    ...(turn.noOutput === true || subtype !== 'success' ? {} : { structured_output: turn.output ?? defaultOutput }),
+    ...(turn.noOutput === true || subtype !== 'success' ? {} : { structured_output: output }),
   });
   // Once every line before has been written.
   if (turn.exitAfterResult !== undefined) {
@@ -651,6 +665,36 @@ async function runReview(): Promise<void> {
   } else if (turn.holdAfterResult !== undefined) {
     process.stdout.write('', () => writeFileSync(join(home, turn.holdAfterResult!), String(process.pid)));
   }
+}
+
+// Writes this review down as waiting and resolves with the verdict the test gives it. A review whose
+// session is stopped (a signal, or the end of its parent or of the reader of its output) or whose test
+// is gone ends without one; its own file is removed whatever its end but a SIGKILL. An answer is
+// removed only as it is taken: one it leaves tells the call() that wrote it, which removes it then.
+async function givenVerdict(): Promise<unknown> {
+  const token = randomUUID();
+  const waiting = join(waitsPath, `${token}.json`);
+  const answer = join(waitsPath, `${token}.answer`);
+  const remove = (): void => [waiting, `${waiting}.tmp`].forEach((path) => rmSync(path, { force: true }));
+  process.once('exit', remove);
+  for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP'] as const) {
+    process.once(signal, () => {
+      remove();
+      process.kill(process.pid, signal);
+    });
+  }
+  writeFileSync(`${waiting}.tmp`, JSON.stringify({ token, worktree: process.cwd(), pid: process.pid }));
+  renameSync(`${waiting}.tmp`, waiting);
+  while (!existsSync(answer)) {
+    if (!existsSync(home) || process.ppid !== startedBy || outputClosed()) {
+      process.exit(1);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  const given: unknown = JSON.parse(readFileSync(answer, 'utf8'));
+  rmSync(answer);
+  remove();
+  return given;
 }
 
 // A review run that holds after its result (holdAfterResult): it stays until killed, or exits with
@@ -735,5 +779,5 @@ lines.on('close', () => {
     setInterval(() => undefined, 1_000);
     return;
   }
-  setTimeout(() => void released().then(() => setTimeout(() => process.exit(exitCode), 50)), turn.delayMs ?? 0);
+  setTimeout(() => void released().then(() => verdict).then(() => setTimeout(() => process.exit(exitCode), 50)), turn.delayMs ?? 0);
 });

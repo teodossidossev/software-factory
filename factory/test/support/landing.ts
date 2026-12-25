@@ -37,6 +37,8 @@ export const SWITCHED = {
   schema_version: 1, workspace: WS, mode: 'workflow', revision: 1,
   history: [{ mode: 'workflow', revision: 1, at: '2026-12-14T10:00:00.000Z', actor: 'user', via: 'cli', canaries: ['C-1@2026-12-12T10:00:00.000Z', 'C-2@2026-12-12T10:00:00.000Z'] }],
 };
+// The engine file of a classic workspace that was never switched.
+const CLASSIC = { schema_version: 1, workspace: WS, mode: 'classic', revision: 0, history: [] };
 
 export interface World { env: Env; seed: string; repo: string; bare: string; fake: FakeForge; execution: Execution; jobs: JobStore; land: AutoLand; notes: string[] }
 export type Site = Pick<World, 'env' | 'seed' | 'repo' | 'bare' | 'fake'>;
@@ -101,10 +103,8 @@ export function moveMain(site: Site, file: string, text: string): string {
 // job of its Task claimed there; the Implementer's turns are given. claim: claims it instead (claimApart).
 export async function world(name: string, turns: unknown[], options: { command?: string; env?: Record<string, string>; classic?: boolean; front?: string; claim?: (w: World) => Promise<void> } = {}): Promise<World> {
   const env = await newEnv(name, gateEnv(options.env ?? {}));
-  if (options.classic !== true) {
-    await mkdir(join(env.state, 'workspace-engines'), { recursive: true, mode: 0o700 });
-    await writeFile(join(env.state, 'workspace-engines', `${WS}.json`), JSON.stringify(SWITCHED), { mode: 0o600 });
-  }
+  await mkdir(join(env.state, 'workspace-engines'), { recursive: true, mode: 0o700 });
+  await writeFile(join(env.state, 'workspace-engines', `${WS}.json`), JSON.stringify(options.classic === true ? CLASSIC : SWITCHED), { mode: 0o600 });
   const [seed, bare, repo, ssh] = ['seed', 'origin.git', 'repo', 'ssh'].map((part) => join(temp, name, part)) as [string, string, string, string];
   await mkdir(seed);
   git(seed, 'init', '-q', '-b', 'main');

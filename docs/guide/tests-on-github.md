@@ -123,10 +123,20 @@ a test in `factory/test/run-tests.test.ts` fails when the two differ.
 
 ## Renew the times
 
-`factory/test/file-times.json` holds the seconds of the long test files, by name without folder and
-extension; a file that is not in it counts as 12 seconds. The times decide which part a file goes to
-and which files a run starts first. Old times make the parts uneven; they never leave a file out.
+`factory/test/file-times.json` holds the processor seconds of the long test files, by name without
+folder and extension: what the file and every process it starts use together. A file that is not in it
+counts as 12 seconds. The times decide which part a file goes to and which files a run starts first. Old
+times make the parts uneven; they never leave a file out.
 
-Take them from a whole run, from the step `Tests` of every machine: the line
-`run-tests: dist/test/<name>.test.js (exit 0, 75.2 s)` gives the time of one file. Write down each file
-of a minute and more, in whole seconds, and remove the entries of the files that now take less.
+The seconds on the clock are no measure for this: they depend on the files that run beside it. A file
+that waits a lot costs a machine little, and one that keeps four cores busy fills it. Measure each file
+in a control group of its own, in `factory/` after `npm run build`, on a machine that is not busy:
+
+```bash
+systemd-run --user --scope --quiet bash -c '
+  node --test dist/test/<name>.test.js > /dev/null
+  grep usage_usec "/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)/cpu.stat"'
+```
+
+The number is in millionths of a second. Write down each file of a minute and more, in whole seconds, and
+remove the entries of the files that now take less.

@@ -64,8 +64,8 @@ ${PLANNER_USAGE.join('\n')}
 
 Notes:
   EST_USD: an estimate of the API-equivalent price, not a charge (the session usually runs on your Claude plan):
-           cost_usd of the published iterations summed, four decimals; 0.0000 before the first one, unknown when one has no usable cost.
-           A running iteration or MR preparation adds nothing until its iteration is published.
+           what every ended Claude session of the job has cost, four decimals: the rounds, the MR text, the reviews, the last review, the simplification, your own steps, the arbiter and the stop's explanation.
+           >= before the number: the cost of at least one session is not known; unknown: of none of them; 0.0000 before the first one ended. Not in it: the running session, the plan checks and the Codex gate.
   SINCE:   the last state change in local time (the stored times are UTC).
   ELAPSED: wall-clock time since the job was created, waiting included; stops at the last state change once pushed, aborted or failed.
   dashboard --open: Linux with xdg-open; waits for the launcher at most 10 s; on a launcher failure exits 1 and leaves the printed URL to open by hand.

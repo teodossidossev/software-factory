@@ -183,7 +183,7 @@ One line per current job (archived ones left out), sorted by workspace and ticke
 | `ITER` | published iterations |
 | `BRANCH` | the job's branch |
 | `SINCE` | the last state change, in local time |
-| `EST_USD` | the recorded cost of the published iterations and their Claude reviews, four decimals: an estimate of the API-equivalent price, not a charge (the sessions usually run on your Claude plan); `unknown` when an iteration has no cost |
+| `EST_USD` | what the job's Claude sessions have cost so far, four decimals: the rounds, the MR text, the reviews, the last review, the simplification, your own steps, the arbiter and the stop's explanation; an estimate of the API-equivalent price, not a charge (the sessions usually run on your Claude plan); `>=` before the number when the cost of one of them is not known, `unknown` when none is |
 | `ELAPSED` | wall-clock time since the job was created, waiting included; it stops once the job is pushed, aborted or failed |
 | `ERROR` | the stop or failure code |
 

@@ -188,8 +188,9 @@ test('full cycle in a worktree: start, awaiting_review with Report, Patch and fi
   assert.match(lines, /\[2\] state awaiting_review -> preparing_mr$/m);
   assert.match(lines, /\[2\] state preparing_mr -> ready_for_human_review$/m);
 
+  // The cost of the MR text's turn is not known: the fake's total is below the one before it.
   const status = await runCli(env, ['status']);
-  assert.match(status.stdout, /^WORKSPACE\s+TICKET\s+STATE\s+ITER\s+BRANCH\s+SINCE\s+EST_USD\s+ELAPSED\s+ERROR\napp\s+DEMO-1\s+ready_for_human_review\s+2\s+DEMO-1-export-as-csv\s+\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\s+0\.0500\s+\d{2,}:\d\d:\d\d\s*$/m);
+  assert.match(status.stdout, /^WORKSPACE\s+TICKET\s+STATE\s+ITER\s+BRANCH\s+SINCE\s+EST_USD\s+ELAPSED\s+ERROR\napp\s+DEMO-1\s+ready_for_human_review\s+2\s+DEMO-1-export-as-csv\s+\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\s+>=0\.0500\s+\d{2,}:\d\d:\d\d\s*$/m);
   const one = await runCli(env, ['status', 'app', 'DEMO-1']);
   assert.match(one.stdout, /\nsensitive: none\ndeleted: none\n$/);
   assert.equal((await refused(served, 'write_task', { workspace: 'app', ticket: 'DEMO-1', content: task('DEMO-1', 'Other') })).code, 'job_active');

@@ -318,7 +318,7 @@ function reviewSessionCost(events: string, iteration: number): unknown {
 // What the run has spent, from the state directory: the cost_usd of the published iterations, of
 // their Claude reviews (one without a verdict by its session's result message; one cut off before both
 // adds nothing) and of the Task check record. A null or missing cost counts as 0 and makes the total
-// unknown (JobStore.recordedCost gives up on the first one, so the budget could not count the known).
+// unknown. Not the job's own cost (src/job-cost.ts), which has more sessions and no Task check.
 export interface Spent {
   usd: number;
   unknown: boolean;

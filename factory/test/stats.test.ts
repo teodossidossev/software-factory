@@ -766,13 +766,68 @@ test('LR7-1 last review (SF-309-7): its own role row with the cost and runs of e
   assert.equal(payload.by_workspace[0]!.cost.last_review, 0.05);
   assert.equal(payload.by_workspace[0]!.total_usd, 1 + 0.5 + 0.25 + 0.05 + 2 + 3);
   assert.equal(payload.totals.cost_usd, 1 + 0.5 + 0.25 + 0.05 + 2 + 3);
-  assert.deepEqual(payload.jobs.map((row) => [row.ticket, row.cost_usd, row.cost_complete]).sort(), [['L-1', 1 + 0.5 + 0.25 + 0.05, true], ['L-2', 2, true], ['L-3', 3, true]]);
+  assert.deepEqual(payload.jobs.map((row) => [row.ticket, row.cost_usd, row.cost_complete]).sort(), [['L-1', 1 + 0.5 + 0.25 + 0.05, true], ['L-2', 2, true], ['L-3', 3, false]]);
   assert.equal(payload.notes.unreadable, 1);
 
   // An unknown cost: a run, the row incomplete.
   await jobs.writeLastReview('app', 'L-2', 1, lastReview(on('2026-11-06', '15:00'), null));
   const unknown = await stats(env.state, jobs).compute({ days: 7, workspace: null });
   assert.deepEqual(role(unknown, 'last_review'), { role: 'last_review', cost_usd: 0.05, complete: false, tokens: null, runs: 2 });
+});
+
+test('the sessions beside the rounds: an MR text\'s turn, an own step and a failed review count for their job, on the day each ended and in their roles; one without a cost or an end leaves the job incomplete, and a new turn alone is in the next computation', async () => {
+  const env = await newEnv('stats-sessions');
+  const jobs = new JobStore(env.state);
+  const attempt = (started: string): string => `${started.replace(/[-:.]/g, '')}-0a1b2c3d`;
+  // An attempt's result, one minute long unless its seconds are given.
+  const attemptOf = (step: string, started: string, cost: number | null, extra: Record<string, unknown>, seconds: number | null = 60) => ({
+    schema_version: 1, step, attempt: attempt(started), iteration: 1, status: 'pass', reason: null, classic_reason: null, reused_from: null, findings: [], omissions: [], evidence: [],
+    metrics: { seconds, cost_usd: cost, tokens: null, model: null, model_version: null, effort: null, role: 'only' }, ...extra,
+  });
+  const turn = (started: string, cost: number | null, seconds?: number | null): Promise<void> => writeFile(join(jobs.dir('app', 'X-1'), `implementer.result-${attempt(started)}.json`), JSON.stringify(attemptOf('implementer', started, cost, {
+    implementer: { kind: 'mr_text', outcome: 'done', disposition: 'completed', provider_limit: null, source_result: null, stopped_at: null },
+  }, seconds)));
+  const step = (stem: string, name: string, started: string, cost: number | null, extra: Record<string, unknown>): Promise<void> =>
+    writeFile(join(jobs.iterationDir('app', 'X-1', 1), `${stem}.result-${attempt(started)}.json`), JSON.stringify(attemptOf(name, started, cost, extra)));
+  await makeJob(jobs, 'app', 'X-1', [{ ended: on('2026-11-03'), cost: 1 }], { findings_checklist: null, mr_attempts: 1, state: 'pushed' });
+  await step('review', 'claude_review', on('2026-11-03', '13:00'), 0.5, { status: 'fail' });
+  // Each ends on the next local day.
+  await step('skill', 'skill', on('2026-11-03', '23:59'), 0.25, { step_id: 'my-step' });
+  await turn(on('2026-11-04', '23:59'), 0.125);
+
+  let clock = NOW.getTime();
+  const page = stats(env.state, jobs, { now: () => new Date(clock) });
+  const next = (): Promise<StatsPayload> => {
+    clock += STATS_CACHE_MS + 1;
+    return page.compute({ days: 7, workspace: null });
+  };
+  const costOf = (payload: StatsPayload) => payload.jobs.map((row) => [row.ticket, row.cost_usd, row.cost_complete]);
+  const first = await next();
+  assert.deepEqual(costOf(first), [['X-1', 1.875, true]]);
+  const none = { implementer: 0, claude_review: 0, simplify: 0, last_review: 0, task_check: 0, digest: 0, explanation: 0 };
+  assert.deepEqual(['2026-11-03', '2026-11-04', '2026-11-05'].map((day) => dayRow(first, day).cost), [
+    { ...none, implementer: 1, claude_review: 0.5 }, { ...none, last_review: 0.25 }, { ...none, implementer: 0.125 },
+  ]);
+  assert.deepEqual(['implementer', 'claude_review', 'last_review'].map((name) => [role(first, name).cost_usd, role(first, name).complete, role(first, name).runs]), [[1.125, true, 2], [0.5, true, 1], [0.25, true, 1]]);
+  // The Implementer's cost has an entry more than the job has iterations, and is complete.
+  assert.deepEqual([first.arms_findings_checklist[1]!.implementer_usd, first.arms_findings_checklist[1]!.implementer_complete], [1.125, true]);
+
+  // A new turn of the Implementer alone, in a folder kept until now: nothing the summary's signature reads has changed.
+  const settled = new Date(Date.now() - 60_000);
+  await Promise.all([jobs.dir('app', 'X-1'), jobs.iterationDir('app', 'X-1', 1)].map((path) => utimes(path, settled, settled)));
+  assert.deepEqual(costOf(await next()), [['X-1', 1.875, true]]);
+  const reads = page.jobReads;
+  await turn(on('2026-11-06', '10:00'), 2);
+  const second = await next();
+  assert.deepEqual(costOf(second), [['X-1', 3.875, true]]);
+  assert.equal(dayRow(second, '2026-11-06').cost.implementer, 2);
+  assert.equal(page.jobReads, reads);
+
+  // An interrupted turn has neither a cost nor an end: the job is incomplete, its role is not.
+  await turn(on('2026-11-06', '11:00'), null, null);
+  const third = await next();
+  assert.deepEqual(costOf(third), [['X-1', 3.875, false]]);
+  assert.deepEqual([role(third, 'implementer').cost_usd, role(third, 'implementer').complete, role(third, 'implementer').runs], [3.125, true, 3]);
 });
 
 test('LR7-2 last review (SF-309-7): three failed last reviews in a row give the stage warning; a success after them clears it', async () => {

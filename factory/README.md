@@ -922,7 +922,8 @@ the switch decides the engine of jobs claimed after it, and a job keeps the engi
   job's page. Only such a step takes `findings`, and a workspace's file may change it on a step the
   shared file inserts. `model`, `effort` and `timeout_ms` default to `SF_REVIEW_MODEL`,
   `SF_REVIEW_EFFORT` and 10 minutes. The step has no `session`, `hooks`, `principles`, `escalate`,
-  `budget` or `floor`, and at most one step has the action `skill`. It runs only on the workflow engine, not with
+  `budget` or `floor`, and after `implement` stands at most one step with the action `skill` (those with
+  `after: task_check` read the plan: section Task check). It runs only on the workflow engine, not with
   `SF_REVIEW=off`. What it says is redacted, recorded per session (`skill.result-<attempt>.json`, an
   `own_step` event) and, for a session that was cut, not used. Without a valid answer the job stops at
   `review_failed`: Retry review runs the step again, a message begins a Fix instead. A Fix of its
@@ -1803,6 +1804,35 @@ runs it by itself after each change of a Task file (below); the user can always 
   it is not retried by itself (Check runs both again). `sf check-task` prints the Codex lines
   (`Codex check (<reason>), model <model or unknown>, <tokens> tokens`, its findings by severity
   and `Codex verdict:`) before the `Verdict:` line, and exits 1 only when the Claude check failed.
+- **A workspace's steps that read the plan** (`src/plan-steps.ts`; their rules in
+  `src/workflow-places.ts`). A settings file, the shared one too, inserts them with `insert_after` and
+  `after: task_check`: `executor: claude`, `action: skill`, at least one skill, and only `model`, `effort`,
+  `timeout_ms`, `findings`, `optional` and `enabled` beside them. They stand in `planning.steps` of the
+  effective workflow, the shared file's first, on both engines; a job's snapshot has none of them, and a
+  Task's `overrides:` cannot change one.
+  - Every check, whoever reads in it (Claude, Codex or both), reads the settings files afresh and starts
+    each step that is on beside its own sessions: a Claude session in the same checkout with the check's
+    tools, denials, guard, sandbox and turns, the check's model and effort where the step names none, and 10
+    minutes or its `timeout_ms`. `SF_REVIEW=off` does not switch it off. The prompt is the check's with the
+    step's own opening and instructions and its skills; a follow-up check's step gets the whole plan too.
+    The answer is `{summary, findings}`, redacted, a `contradiction` made a blocker, the 30 most severe
+    findings and 400 characters of `summary` kept. The check ends with its last session; a cancel ends all.
+  - `findings: fix` (also when the field is absent): they go to the end of `output.findings`, `problem`
+    beginning with the step's name ("Plan security: …"), and the verdict is taken again from the whole list.
+    A follow-up check gets the check's own findings alone, and after a check that only a step held the next
+    one is full. `findings: comments`: they stand in `own_steps` alone and count nowhere.
+  - A step that failed: a check that failed itself keeps its error, and a plan that is not ready stays so;
+    otherwise a `fix` step makes the check `failed` ("Plan security failed: It reached its time limit of 10
+    minutes. The plan check itself found the plan ready."), and a `comments` step holds nothing. A skill
+    that is not installed fails the check before any session; one that cannot be sent fails its step alone.
+  - The record's `own_steps` holds each step that ran, whatever came of the check: `id`, `findings`,
+    `output`, `error`, `model`, `effort`, `skills`, `cost_usd` and its times. The record's `cost_usd` is
+    the check's and the steps' together, null when a part is unknown; its times are the check's own.
+  - The ticket's page and `sf check-task` say of each step what it found or why it did not finish; the page
+    also names each step that is on and has not read the plan as it is now (`step_lines`). When the last
+    check is of another version, the page shows the findings of the current plan's own record, if it has one
+    (`own_steps` of the view), and marks the last check's as found before the plan changed. A plan that
+    needs no check starts without the steps.
 - **The open notes in the job** (`src/execution/check-notes.ts`): a job that starts on exactly the
   text a finished check read gets that check's findings, both checkers' and of every severity, as a
   `<task_check_notes>` block in the Implementer's first prompt, and both reviewers get the same block

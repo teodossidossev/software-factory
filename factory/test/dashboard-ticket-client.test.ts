@@ -414,6 +414,68 @@ test('ticket client (SF-427): the Plan check: its verdict, the count to fix and 
   assert.equal(posts(page).length, 1);
 });
 
+test('ticket client: the workspace\'s steps that read the plan: their lines under the verdict, a failed one in the style of an error; what is not in the check\'s list in a fold with its count after the notes, also of a failed check; without a step the card is as it was', async () => {
+  const row = ticket('T-1');
+  const said = [
+    { text: 'Plan security read this plan: 1 to fix. Read the plan.', failed: false }, { text: 'Plan wording read this plan: 2 comments. Read it.', failed: false },
+    { text: 'Plan costs did not finish reading this plan: It reached its time limit of 10 minutes.', failed: true },
+  ];
+  const step = (id: string, findings: 'fix' | 'comments', found: unknown[] | null) => ({ id, findings, output: found === null ? null : { summary: 's', findings: found } });
+  const own_steps = [step('plan_security', 'fix', [FINDINGS[2]]), step('plan-wording', 'comments', [FINDINGS[0], FINDINGS[3]]), step('plan_costs', 'comments', null)];
+  const cardWith = async (output: Record<string, unknown> | null, view: Record<string, unknown> = {}) => {
+    const base = VIEW(output, view);
+    return openTicketPage([row], payload(row, { check: { ...base, check: { ...base.check, own_steps } } }));
+  };
+  const folds = (page: Awaited<ReturnType<typeof openTicketPage>>) => cardOf(page, /^Plan check/).querySelectorAll('[data-tk]').map((node) => node.textContent).filter((text) => /What .+ found|Notes/.test(text));
+
+  const joined = { ...FINDINGS[2]!, problem: 'Plan security: p2' };
+  const page = await cardWith({ paraphrase: 'p', verdict: 'not_ready', files: [], findings: [FINDINGS[4], joined] }, { step_lines: said });
+  const box = cardOf(page, /^Plan check/);
+  const parts = box.children as FakeElement[];
+  const place = parts.findIndex((child) => child.className === 'tk-verdict');
+  assert.deepEqual(parts.slice(place + 1, place + 4).map((child) => [child.className, child.textContent]), [['fs13', said[0]!.text], ['fs13', said[1]!.text], ['fs13 err-text', said[2]!.text]]);
+  assert.match(box.querySelector('.tk-verdict')!.textContent, /^Not ready1 to fix · 1 note/);
+  // The finding of the fix step stands in the check's list, once; the comments in a fold of their own.
+  assert.deepEqual(folds(page), ['▸ Notes (1)', '▸ What Plan wording found (2)']);
+  const fold = box.querySelector('[data-tk="fold:step-plan-wording"]')!;
+  assert.deepEqual(fold.parentElement!.querySelectorAll('li.finding').map((item) => item.querySelector('.problem')!.textContent), ['w0p0', 'w3p3']);
+  assert.equal(box.querySelectorAll('li.finding').filter((item) => item.textContent.includes('p2')).length, 1);
+  fold.click();
+  assert.equal(cardOf(page, /^Plan check/).querySelector('[data-tk="fold:step-plan-wording"]')!.textContent, '▾ What Plan wording found (2)');
+
+  // The check failed: the findings of each step stand in its fold.
+  const failed = await cardWith(null, { step_lines: said });
+  assert.deepEqual(folds(failed), ['▸ What Plan security found (1)', '▸ What Plan wording found (2)']);
+  assert.deepEqual(cardOf(failed, /^Plan check/).querySelectorAll('p.fs13').map((node) => node.textContent), [...said.map(({ text }) => text), 'The check failed: The session failed.']);
+
+  // The last check is of another version (B) than the plan as it is now (A), which has a record of its own:
+  // all that A's steps found stands under their names, and B's is marked as older.
+  const [onA, alsoOnA] = [{ ...FINDINGS[3]!, problem: 'on A' }, { ...FINDINGS[2]!, problem: 'to fix on A' }];
+  const back = await cardWith({ paraphrase: 'p', verdict: 'ready', files: [], findings: [joined] }, { stale: true, step_lines: said, own_steps: [step('plan_security', 'fix', [alsoOnA]), step('plan-wording', 'comments', [onA])] });
+  assert.deepEqual(folds(back), ['▸ What Plan security found (1)', '▸ What Plan wording found (1)', '▸ What Plan wording found before the plan changed (2)']);
+  const inFold = (key: string): string[] => cardOf(back, /^Plan check/).querySelector(`[data-tk="fold:${key}"]`)!.parentElement!.querySelectorAll('li.finding .problem').map((node) => node.textContent);
+  assert.deepEqual(['step-plan_security', 'step-plan-wording', 'before-plan-wording'].map(inFold), [['w2to fix on A'], ['w3on A'], ['w0p0', 'w3p3']]);
+  // B's own list says so too: a step that found nothing on A may have found something on B.
+  const older = await cardWith({ paraphrase: 'p', verdict: 'not_ready', files: [], findings: [FINDINGS[4], joined] }, { stale: true, own_steps: [], step_lines: [{ text: 'Plan security read this plan and found nothing. Read it.', failed: false }] });
+  assert.equal(cardOf(older, /^Plan check/).querySelector('p.muted')!.textContent, 'Found before the plan changed:');
+  assert.deepEqual(folds(older), ['▸ Notes before the plan changed (1)', '▸ What Plan wording found before the plan changed (2)']);
+  assert.equal(box.querySelector('p.muted'), null);
+  // Edited since, without a record of its own: only what was found before.
+  const edited = await cardWith({ paraphrase: 'p', verdict: 'ready', files: [], findings: [joined] }, { stale: true });
+  assert.deepEqual(folds(edited), ['▸ What Plan wording found before the plan changed (2)']);
+
+  // While it checks again the lines of before are gone, whatever the last answer held.
+  const again = await cardWith({ paraphrase: 'p', verdict: 'ready', files: [], findings: [] }, { step_lines: said, running: true });
+  assert.ok(!cardOf(again, /^Plan check/).textContent.includes('this plan:'));
+
+  // Without a check the lines stand too; without the two fields there is none, and no fold.
+  const unread = 'Plan security has not read this plan. It reads only with the plan check: Check again runs both.';
+  const none = await openTicketPage([row], payload(row, { check: { check: null, stale: false, running: false, current_sha256: SHA, step_lines: [{ text: unread, failed: false }] } }));
+  assert.deepEqual(cardOf(none, /^Plan check/).querySelectorAll('p.fs13').map((node) => node.textContent), [unread, 'Not checked yet.']);
+  const plain = await openTicketPage([row], payload(row, { check: VIEW({ paraphrase: 'p', verdict: 'ready', files: [], findings: [FINDINGS[3]] }) }));
+  assert.deepEqual([folds(plain), cardOf(plain, /^Plan check/).querySelectorAll('p.fs13').length], [['▸ Notes (1)'], 0]);
+});
+
 // A record of the check of VIEW with a supplemental Codex part.
 const withCodex = (output: Record<string, unknown> | null, codex: Record<string, unknown>, extra: Record<string, unknown> = {}) => {
   const base = VIEW(output, extra);

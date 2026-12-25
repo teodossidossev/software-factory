@@ -872,9 +872,10 @@ function tkCodexText(record: CheckRecordView): string | null {
 }
 
 // The Plan check card: the combined verdict of both checks (a not-ready Codex part makes it not
-// ready), their count to fix and notes, who checked and when (the Codex part's verdict beside), the
-// start guidance and Check again (unchecked too); both checks' blockers and majors numbered, each with its kind,
-// location, problem and expected result; what the check understood and the notes folded. Checking,
+// ready), their count to fix and notes, who checked and when (the Codex part's verdict beside), whether each
+// step of the workspace has read this plan, the start guidance and Check again (unchecked too); both checks'
+// blockers and majors numbered, each with its kind, location, problem and expected result; what the check
+// understood, the notes and what a step found apart from them folded. Checking,
 // stale, failed and not needed say so; the current revision's points proposal or split advice
 // shows with its reason.
 function tkCheckCard(key: string, row: TicketEntry, view: CheckView): HTMLElement {
@@ -912,6 +913,9 @@ function tkCheckCard(key: string, row: TicketEntry, view: CheckView): HTMLElemen
     }
   }
   card.append(line);
+  if (phase !== 'checking') {
+    card.append(...(view.step_lines ?? []).map((step) => el('p', step.failed ? 'fs13 err-text' : 'fs13', step.text)));
+  }
   if (phase === 'checking') {
     card.append(el('p', 'fs13', 'Checking… a read-only session reads the plan and the code.'));
   } else if (phase === 'not_needed') {
@@ -940,15 +944,35 @@ function tkCheckCard(key: string, row: TicketEntry, view: CheckView): HTMLElemen
   const both = record?.codex !== undefined;
   const toFix = findings.filter((item) => item.severity !== 'nit');
   const notes = findings.filter((item) => item.severity === 'nit');
+  // The steps' lines speak of the plan as it is now: beside them a stale check's findings say that they are older.
+  const older = view.stale && view.step_lines !== undefined ? ' before the plan changed' : '';
   if (toFix.length > 0) {
     const list = el('ul', 'findings');
     list.append(...toFix.map((item, index) => tkFinding(item, index + 1, both)));
-    card.append(list);
+    card.append(...(older === '' ? [] : [el('p', 'muted fs12', `Found${older}:`)]), list);
   }
   if (notes.length > 0) {
     const list = el('ul', 'findings');
     list.append(...notes.map((item) => tkFinding(item, null, both)));
-    card.append(tkFold('notes', `Notes (${notes.length})`, list));
+    card.append(tkFold('notes', `Notes${older} (${notes.length})`, list));
+  }
+  // What each of the steps found that is not among the findings above, in a fold. listed: those of a step
+  // with findings: fix are above; id and when: the start of the folds' keys, and the words that date them.
+  const apart = (steps: CheckView['own_steps'], listed: boolean, id: string, when: string): void => {
+    for (const step of steps ?? []) {
+      const items = step.findings === 'fix' && listed ? [] : step.output?.findings ?? [];
+      if (items.length > 0) {
+        const list = el('ul', 'findings');
+        list.append(...items.map((item) => tkFinding({ ...item, checkers: [] }, null, false)));
+        card.append(tkFold(`${id}-${step.id}`, `What ${wpHuman(step.id)} found${when} (${items.length})`, list));
+      }
+    }
+  };
+  // The lines speak of the current plan. When the last check is of another version, the steps of the current
+  // plan's own record come first, and what the last check's steps found is marked as older.
+  apart(view.stale ? view.own_steps : record?.own_steps, !view.stale && output !== null, 'step', '');
+  if (view.stale) {
+    apart(record?.own_steps, output !== null, 'before', ' before the plan changed');
   }
   // The points the current revision's own check proposes, or its split advice, with the reason; said apart when the last check is of another revision.
   card.append(...[view.points_proposal].filter((p) => p !== undefined).map((p) => el('p', 'fs13', `${view.stale ? 'The current revision\'s own check: ' : ''}${p.points === null ? `Split advised: ${p.reason}` : `Proposed points: ${p.points}. ${p.reason}`}`)));

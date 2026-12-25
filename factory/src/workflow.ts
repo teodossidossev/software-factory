@@ -28,7 +28,8 @@
 // it before the overlay changes anything; each insert_after entry puts a step after a step of a sequential group, a template
 // step or an earlier insert, inserts after the same anchor in declaration order, each followed at
 // once by the inserts anchored on it, but a message after: merge goes to the template's landing, in the
-// file's order (insertPlace); planning.rules_max_bytes sets the budget of rule files on the
+// file's order, and a step after: task_check to its planning, where a file over it patches it as a step
+// of the job (src/workflow-places.ts); planning.rules_max_bytes sets the budget of rule files on the
 // template's planning; planning.task_check sets the plan check's policy on the
 // template's task_check planning stage, field by field (a provider's model, effort and skills each,
 // and Claude's max_turns),
@@ -51,9 +52,10 @@ import { FactoryError } from './errors.js';
 import { configDir, loadRegistry, WORKSPACE_NAME_PATTERN } from './registry.js';
 import type { TaskOverride, TaskWorkflow } from './task-workflow.js';
 import { checkDecisionBindings } from './workflow-decision-policy.js';
-import { type ByPerson, checkWorkflow, dropUnusedLists, hookProblems, insertPlace, messageFieldProblem, messageProblems, modelProblems, ownStep, ownStepProblems, type Path, planningSkillProblems, type Problem, runOnProblem, runOnProblems, sharedInsertProblems, skillProblems } from './workflow-graph.js';
+import { type ByPerson, checkWorkflow, dropUnusedLists, hookProblems, modelProblems, ownStep, ownStepProblems, type Path, planningSkillProblems, type Problem, runOnProblems, skillProblems } from './workflow-graph.js';
+import { type Container, insertPlace, isContainer, type Json, messageProblems, OTHER_PLAN_FIELD, ownWorded, planStepProblems, sharedInsertProblems, valueAt } from './workflow-places.js';
 import {
-  APPROVAL_POLICY_FIELDS, APPROVAL_STAGE, approvalMode, effectiveWorkflowSchema, goesToFix, type Group, isGroup, legacyEffectiveWorkflowSchema, MESSAGE_HANDLER, type Node, overlaySchema, PATCH_FIELDS, PLAN_REVISION_POLICY_FIELDS,
+  APPROVAL_POLICY_FIELDS, APPROVAL_STAGE, approvalMode, effectiveWorkflowSchema, goesToFix, type Group, isGroup, legacyEffectiveWorkflowSchema, type Node, overlaySchema, PATCH_FIELDS, PLAN_REVISION_POLICY_FIELDS,
   PLAN_REVISION_STAGE, PLANNER_SESSION_POLICY_FIELDS, PLANNER_SESSION_STAGE, planningSource, PREVIEW_TARGET_ONLY, previewTargets, REQUEST_POLICY_FIELDS, REQUEST_STAGE, type Step, TASK_CHECK_STAGE, type Template, TEMPLATE_ONLY_FIELDS,
   templateSchema,
 } from './workflow-schema.js';
@@ -110,20 +112,7 @@ export type BuiltWorkflow = LoadedWorkflow & Required<Pick<LoadedWorkflow, 'setI
 // Where an effective container came from, with the fields an overlay set on it.
 type Provenance = { origin: Origin; fields: Map<string, Origin> };
 
-type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
-type Container = Json[] | { [key: string]: Json };
-
-const isContainer = (value: unknown): value is Container => typeof value === 'object' && value !== null;
 const isMapping = (value: unknown): value is { [key: string]: Json } => isContainer(value) && !Array.isArray(value);
-
-// The value at a path, or undefined.
-function valueAt(value: unknown, path: Path): unknown {
-  let current = value;
-  for (const key of path) {
-    current = isContainer(current) && Object.hasOwn(current, key) ? (current as Record<string | number, unknown>)[key] : undefined;
-  }
-  return current;
-}
 
 type Issue = z.core.$ZodIssue;
 
@@ -264,7 +253,7 @@ function checkEffective(root: Json, provenance: WeakMap<object, Provenance>, pat
 // policy allowed on the task_check planning stage), then the references and the graph (a literal
 // model only on an agent step, a person's skills only on a Claude or Codex one, each installed when registered
 // is given, the planning stages' too: planningSkillProblems; byPerson: which lists are a person's, all without it), the steps' hooks (hookProblems: registered, on no human step and no builtin commit,
-// handover or push), a workspace's own step (ownStepProblems), its messages after the merge (messageProblems) and the decision bindings against the registry (src/workflow-decision-policy.ts);
+// handover or push), a workspace's own step (ownStepProblems), its messages after the merge (messageProblems), the steps with the plan check (planStepProblems) and the decision bindings against the registry (src/workflow-decision-policy.ts);
 // cite turns the problems into the error thrown. The one validator of checkEffective and validateEffectiveWorkflow.
 // legacy: a pinless snapshot's workflow, its skills under the rules it was written with (legacyEffectiveWorkflowSchema).
 // launches: the models, the skills and the run_on no launch can apply (modelProblems, skillProblems, runOnProblems), of a loaded layer only: a snapshot's launch uses its setting.
@@ -273,7 +262,7 @@ function checkTemplate(value: unknown, cite: (problems: Problem[]) => WorkflowEr
   if (!parsed.success) {
     throw cite(issueProblems(parsed.error.issues, value, []));
   }
-  const problems = [...checkWorkflow(parsed.data, registered, !legacy, byPerson), ...planningSkillProblems(parsed.data, registered, byPerson), ...hookProblems(parsed.data), ...ownStepProblems(parsed.data), ...messageProblems(parsed.data), ...checkDecisionBindings(parsed.data), ...launches(parsed.data)];
+  const problems = [...checkWorkflow(parsed.data, registered, !legacy, byPerson), ...planningSkillProblems(parsed.data, registered, byPerson), ...hookProblems(parsed.data), ...ownStepProblems(parsed.data), ...messageProblems(parsed.data), ...planStepProblems(parsed.data), ...checkDecisionBindings(parsed.data), ...launches(parsed.data)];
   if (problems.length > 0) {
     throw cite(problems);
   }
@@ -314,11 +303,13 @@ function merge(root: Template, overlay: Source, provenance: WeakMap<object, Prov
     (target as Record<string, Json>)[field] = adopt(item, origin, provenance);
     provenance.get(target)!.fields.set(field, origin);
   };
+  // The steps the shared file put with the plan check: patched as the job's, which come first by an ID.
+  const planned = new Map((root.planning?.steps ?? []).map((step) => [step.id, step]));
   // A step the shared file inserted takes no preview either.
-  const [declared, present] = [stepsById(template.flow), stepsById(root.flow)];
+  const [declared, present] = [stepsById(template.flow), new Map([...planned, ...stepsById(root.flow)])];
   const onInserts = Object.entries(value.steps ?? {}).filter(([id, patch]) => patch.preview !== undefined && present.has(id) && !declared.has(id)).map(([id]) => id);
   const misplaced = [...previewTargets(template, value.steps ?? {}), ...onInserts];
-  const problems: Diagnostic[] = misplaced.map((id) => diagnostic({ source: overlay, path: ['steps', id, 'preview'] }, PREVIEW_TARGET_ONLY));
+  const problems: Diagnostic[] = misplaced.map((id) => diagnostic({ source: overlay, path: ['steps', id, 'preview'] }, planned.has(id) ? OTHER_PLAN_FIELD : PREVIEW_TARGET_ONLY));
   for (const [field, limit] of Object.entries(value.limits ?? {})) { // the limits supplied alone, an explicit false or 0 too, each cited at its overlay field
     record(root.limits, field, limit, ['limits', field]);
   }
@@ -417,7 +408,7 @@ function merge(root: Template, overlay: Source, provenance: WeakMap<object, Prov
   groups.add(root.flow.id);
   visit(root.flow);
   for (const [id, patch] of Object.entries(value.steps ?? {})) {
-    const step = steps.get(id);
+    const step = steps.get(id) ?? (groups.has(id) ? undefined : planned.get(id));
     if (step === undefined) {
       problems.push(diagnostic({ source: overlay, path: ['steps', id] }, groups.has(id) ? 'Only steps can be patched, not groups.' : 'Unknown template step.'));
       continue;
@@ -442,11 +433,12 @@ function merge(root: Template, overlay: Source, provenance: WeakMap<object, Prov
       return;
     }
     const step = adopt(insert.step, { source: overlay, path: ['insert_after', index, 'step'] }, provenance) as unknown as Step;
-    if (anchor === undefined) { // a message after the merge (insertPlace)
-      if (root.landing!.steps === undefined) {
-        record(root.landing!, 'steps', [], ['insert_after']);
+    if (anchor === undefined) { // outside the job (insertPlace): a message after the merge, a step with the plan check
+      const section = place === 'planning' ? root.planning! : root.landing!;
+      if (section.steps === undefined) {
+        record(section, 'steps', [], ['insert_after']);
       }
-      root.landing!.steps!.push(step);
+      section.steps!.push(step);
       return;
     }
     following.set(anchor.step, [...(following.get(anchor.step) ?? []), step]);
@@ -522,19 +514,6 @@ const templateOnly = (who: string) => (problem: Problem): Problem => {
   const field = problem.path.join('.');
   return TEMPLATE_ONLY_FIELDS.includes(field) ? { path: problem.path, message: `Template-only: ${who} cannot set ${field}.` } : problem;
 };
-
-// The schema's problem in the words of what it is about: an action's run_on (no text, or an empty one:
-// runOnProblem), or a field of a message under insert_after (messageFieldProblem; an action that no settings file
-// binds counts by its name, which is its handler's in classic.yaml); any other as it is. root: the value checked; shared: the shared file's under it.
-function ownWorded(problem: Problem, root: unknown, shared: unknown): Problem {
-  const [bindings, actions, name, settings, field] = problem.path;
-  const action = bindings === 'insert_after' && name === 'step' && settings !== undefined ? valueAt(root, [...problem.path.slice(0, 3), 'action']) : undefined;
-  if (typeof action === 'string' && ([root, shared].map((file) => valueAt(file, ['bindings', 'actions', action, 'handler'])).find((handler) => handler !== undefined) ?? action) === MESSAGE_HANDLER) {
-    return messageFieldProblem(problem, problem.path.slice(0, 4));
-  }
-  return problem.path.length === 5 && bindings === 'bindings' && actions === 'actions' && settings === 'settings' && field === 'run_on'
-    ? runOnProblem(name!, valueAt(root, ['bindings', 'actions', name!, 'handler']), valueAt(root, problem.path)) ?? problem : problem;
-}
 
 // A source's value checked by a schema; the parsed value or the diagnostics in that file, in the
 // file's order, each problem worded by word first (an overlay's: templateOnly), then by ownWorded. refused: fields the file may not set, whatever their value, each reported once in its

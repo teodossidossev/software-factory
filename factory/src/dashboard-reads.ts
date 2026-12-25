@@ -586,7 +586,7 @@ export function readHandlers(ctx: DashboardContext) {
     let records: CheckRecord[] = [];
     if (checks !== undefined) {
       try {
-        check = await checks.view(...key);
+        check = await checks.view(...key, undefined, { steps: true });
         records = await checks.store.records(...key);
       } catch (error) {
         console.error(error);
@@ -695,8 +695,8 @@ export function readHandlers(ctx: DashboardContext) {
   }
 
   // GET api/tickets/<ws>/<ticket>/check: the ticket's last check as JSON, with whether it
-  // is stale (the Task file changed since) and running; check null when there is none. A missing
-  // workspace or Task file is an empty 404.
+  // is stale (the Task file changed since) and running, and with step_lines, as the ticket page's; check
+  // null when there is none. A missing workspace or Task file is an empty 404.
   async function checkView(res: ServerResponse, key: [string, string]): Promise<void> {
     if (checks === undefined) {
       empty(res, 404);
@@ -704,7 +704,7 @@ export function readHandlers(ctx: DashboardContext) {
     }
     let view;
     try {
-      view = await checks.view(...key);
+      view = await checks.view(...key, undefined, { steps: true });
     } catch (error) {
       if (error instanceof FactoryError && statusOf(error.code) === 404) {
         empty(res, 404);

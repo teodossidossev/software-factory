@@ -11,7 +11,8 @@
 // A run with --json-schema is a review (SF-038): its script comes from $HOME/fake-review.json
 // ({"reviews": [...]}, consumed through $HOME/fake-review.count) and it logs to
 // $HOME/fake-review.log, so the Implementer's script and log stay as they are. A review entry gives
-// the structured output, or a subtype or noOutput to fail, and an optional delay. Any run can also
+// the structured output, or a subtype or noOutput to fail, and an optional delay; one that names a model
+// answers every run of that model, outside the order. Any run can also
 // wait for a file the test creates (waitFile, SF-105), to run only once what the test waits on has
 // happened; a run whose test is gone while it waits (its HOME removed, its parent or the reader of
 // its output exited) exits with code 1 (SF-364).
@@ -68,6 +69,9 @@ import { matchesGlob } from '../../src/rules.js';
 import { createInterface } from 'node:readline';
 
 interface Turn {
+  // This entry answers every run started with this model (--model), whatever their number; those runs do
+  // not count in the order of the other entries, so sessions that begin together each get their own.
+  model?: string;
   text?: string;
   write?: Record<string, string>;
   tool?: boolean;
@@ -283,16 +287,22 @@ const name = issue ? 'fake-issue' : explain ? 'fake-explain' : review ? 'fake-re
 const controlPath = join(home, `${name}.json`);
 const countPath = join(home, `${name}.count`);
 const control = existsSync(controlPath) ? (JSON.parse(readFileSync(controlPath, 'utf8')) as { turns?: Turn[]; reviews?: Turn[]; explains?: Turn[]; issues?: Turn[] }) : {};
-const turns: Turn[] = (issue ? control.issues : explain ? control.explains : review ? control.reviews : control.turns) ?? [];
+const scripted: Turn[] = (issue ? control.issues : explain ? control.explains : review ? control.reviews : control.turns) ?? [];
 const defaultOutput = issue ? ISSUE : explain ? EXPLANATION : CLEAN;
 // The code reviews that wait for a verdict, in the test's HOME; whether this run is one of them.
 const waitsPath = join(home, 'fake-review-waits');
 const waitsForVerdict = 'accepted_sensitive' in properties && !existsSync(controlPath) && existsSync(waitsPath);
 // The verdict a waiting run was given, pending from the start of its wait; undefined for any other run.
 let verdict: Promise<unknown> = Promise.resolve();
-const count = existsSync(countPath) ? Number(readFileSync(countPath, 'utf8')) : 0;
-writeFileSync(countPath, String(count + 1));
-const turn: Turn = turns[count] ?? {};
+const byModel = scripted.find((entry) => entry.model !== undefined && entry.model === option('model'));
+let turn: Turn;
+if (byModel === undefined) {
+  const count = existsSync(countPath) ? Number(readFileSync(countPath, 'utf8')) : 0;
+  writeFileSync(countPath, String(count + 1));
+  turn = scripted.filter((entry) => entry.model === undefined)[count] ?? {};
+} else {
+  turn = byModel;
+}
 const sessionId = option('resume') ?? randomUUID();
 const out = (message: Record<string, unknown>): void => {
   process.stdout.write(`${JSON.stringify({ session_id: sessionId, uuid: randomUUID(), ...message })}\n`);

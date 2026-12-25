@@ -11,7 +11,8 @@
 // file's whatever is at its path. Last, the settings all workspaces share by the name _shared: read,
 // checked and saved as a workspace's, checked alone and then under each workspace that reads them, a
 // refusal by the workspace's name, what does not hold a Save back, and two Saves that only together
-// would break a workspace; and who reviews the next job and how closely, with who set it.
+// would break a workspace; and who reviews the next job and how closely, with who set it. Among them a
+// draft checked with a step to add or to remove.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -22,12 +23,12 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { parse } from 'yaml';
 import { type Config, settingSources } from '../src/config.js';
-import { NOT_SHOWN, readWorkflowView } from '../src/dashboard-workflow.js';
+import { NOT_SHOWN, readWorkflowView, type WorkflowViewStep } from '../src/dashboard-workflow.js';
 import { FactoryError } from '../src/errors.js';
 import { tryLock } from '../src/pid-lock.js';
 import { saveRegistry, type WorkspaceEntry } from '../src/registry.js';
 import { loadWorkflow, workflowOverlayPath } from '../src/workflow.js';
-import { MAX_OVERLAY_BYTES, OVERLAY_ERRORS, OVERLAY_UNDECODABLE, openWorkflowOverlay, type OverlayService, previewWorkflowOverlay, readWorkflowOverlay, saveWorkflowOverlay } from '../src/workflow-overlay.js';
+import { MAX_OVERLAY_BYTES, OVERLAY_ERRORS, OVERLAY_UNDECODABLE, openWorkflowOverlay, type OverlayPreview, type OverlayService, previewWorkflowOverlay, readWorkflowOverlay, saveWorkflowOverlay } from '../src/workflow-overlay.js';
 import { newEnv, newRepo } from './support/harness.js';
 
 const CONFIG: Config = {
@@ -149,7 +150,7 @@ test('the page opens the file with its check: the text or, without a file, the t
   assert.deepEqual(found, { content: text, sha256: sha(text), check: await previewWorkflowOverlay('app', text, service) });
   assert.deepEqual(found.check?.valid && [found.check.places, found.check.content], [['schema_version', 'extends', 'steps', 'steps.implement', 'steps.implement.effort', 'steps.implement.effort'], undefined]);
   // Sent with a change, the places are those of the changed text.
-  const changed = await previewWorkflowOverlay('app', text, service, { at: 'steps.implement.model', value: 'opus' });
+  const changed = await previewWorkflowOverlay('app', text, service, { change: { at: 'steps.implement.model', value: 'opus' } });
   assert.deepEqual(changed.valid && [changed.content, changed.places], [`${text}    model: opus\n`, [...found.check!.valid ? found.check!.places.slice(0, 5) : [], 'steps.implement.model', 'steps.implement.model']]);
 
   const broken = `${STARTER}steps:\n  implement:\n    escalate: 1\n`;
@@ -581,7 +582,7 @@ test('_shared is read, checked and saved as a workspace\'s file: the digest, the
   assert.equal(projection.reach?.length, 2);
   assert.deepEqual([preview.valid && preview.projection, saved.projection], [projection, projection]);
   // One value changed in the text, as for a workspace.
-  const changed = await previewWorkflowOverlay('_shared', draft, service, { at: 'steps.implement.effort', value: 'high' });
+  const changed = await previewWorkflowOverlay('_shared', draft, service, { change: { at: 'steps.implement.effort', value: 'high' } });
   assert.equal(changed.valid && changed.content, draft.replace('medium', 'high'));
 
   await assert.rejects(saveWorkflowOverlay('_shared', STARTER, null, service), refusal('overlay_changed'));
@@ -732,6 +733,206 @@ test('a shared draft that breaks a workspace is refused by its name: the first o
   // A step of the shared file that app's own file changes goes: the fault stands in that file.
   await writeFile(overlay(root), `${EXTENDS_SHARED}steps:\n  implement: {effort: low}\n  polish: {effort: low}\n`);
   await refusedBoth(site, STARTER, 'app would not pass its checks (workflows/app.yaml, line 5): Unknown template step.');
+});
+
+// The step that reads the change by the skill tdd, as an addition writes it (id: another ID than the skill's).
+const readsBy = (id = 'tdd'): string => `  - after: implement\n    step:\n      id: ${id}\n      executor: claude\n      action: skill\n      skills: [tdd]\n      optional: true\n`;
+type Passed = Extract<OverlayPreview, { valid: true }>;
+const passed = (preview: OverlayPreview): Passed => {
+  assert.ok(preview.valid, JSON.stringify(preview));
+  return preview;
+};
+const stepOf = ({ projection }: Passed, id: string) => projection.nodes.find((node) => node.type === 'step' && node.id === id) as WorkflowViewStep | undefined;
+
+test('a step added to a draft and removed again: the text that was checked with its places, the step right after Implement in the projection with what becomes of its findings; nothing is written', async () => {
+  const { root, service } = await sharing('ov-step', { app: {}, web: {} }, { on: ['app', 'web'], files: { _shared: STARTER } });
+  const add = { after: 'implement', id: 'tdd', skill: 'tdd' };
+  for (const [workspace, starter] of [['app', STARTER], ['_shared', STARTER], ['app', EXTENDS_SHARED]] as const) {
+    const draft = `${starter}# mine\n`;
+    const added = passed(await previewWorkflowOverlay(workspace, draft, service, { add }));
+    assert.equal(added.content, `${draft}insert_after:\n${readsBy()}`);
+    assert.deepEqual(added.places.slice(3, 7), ['insert_after', 'steps.tdd', 'steps.tdd', 'steps.tdd.id']);
+    const ids = added.projection.nodes.map((node) => node.id);
+    assert.equal(ids[ids.indexOf('implement') + 1], 'tdd');
+    const step = stepOf(added, 'tdd')!;
+    const file = workspace === '_shared' ? 'shared' : 'overlay';
+    assert.deepEqual([step.origin, step.added_in, step.optional, step.enabled, step.skills, step.findings, step.findings_in], ['inserted', file, true, true, ['tdd'], 'fix', null]);
+    assert.deepEqual(added.projection.choices?.['steps.tdd.findings'], { values: ['fix', 'comments'], own: false, below: { value: 'fix', from: 'default', setting: null } });
+    const removed = passed(await previewWorkflowOverlay(workspace, added.content!, service, { remove: 'tdd' }));
+    assert.deepEqual([removed.content, stepOf(removed, 'tdd')], [draft, undefined]);
+    assert.deepEqual(removed, { ...passed(await previewWorkflowOverlay(workspace, draft, service)), content: draft });
+  }
+  assert.deepEqual([await readdir(join(root, 'workflows')), await textOf(root, '_shared')], [['_shared.yaml'], STARTER]);
+  // No other step has findings.
+  const plain = passed(await previewWorkflowOverlay('app', STARTER, service));
+  assert.ok(plain.projection.nodes.every((node) => node.type !== 'step' || (node.findings === null && node.findings_in === null)));
+  assert.ok(Object.keys(plain.projection.choices!).every((at) => !at.endsWith('.findings')));
+});
+
+test('an addition and a removal that the checks refuse, each with the message: a second step that reads the change, a skill that is not installed, an ID that is there, a step that another one needs, brackets', async () => {
+  const { service, root } = await sharing('ov-step-refused', { app: {}, web: {} }, { on: ['app'] });
+  const draft = `${STARTER}insert_after:\n${readsBy()}`;
+  const add = { after: 'implement', id: 'grilling', skill: 'grilling' };
+  const second = await previewWorkflowOverlay('app', draft, service, { add });
+  assert.deepEqual([second.valid, !second.valid && second.diagnostic.message], [false, 'Only one step with the action skill can stand after implement: name the skills of both in the skills of one step.']);
+  const absent = await previewWorkflowOverlay('app', STARTER, service, { add: { ...add, id: 'absent', skill: 'absent' } });
+  assert.deepEqual([absent.valid, !absent.valid && absent.diagnostic.message], [false, 'Skill 1 is not installed (sf skills lists the installed ones).']);
+  const taken = await previewWorkflowOverlay('app', STARTER, service, { add: { ...add, id: 'clean' } });
+  assert.equal(taken.valid, false);
+  const needed = `${draft}  - after: tdd\n    step: { id: polish, executor: claude, action: simplify }\n`;
+  passed(await previewWorkflowOverlay('web', needed, service));
+  assert.deepEqual(await previewWorkflowOverlay('web', needed, service, { remove: 'tdd' }), refused('Unknown step.', 4, 5));
+  const alone = refused('Change it in the YAML: this step cannot be changed alone here.');
+  const brackets = `${STARTER}insert_after: [{ after: implement, step: { id: tdd, executor: claude, action: skill, skills: [tdd] } }]\n`;
+  assert.deepEqual(await previewWorkflowOverlay('app', brackets, service, { add }), alone);
+  assert.deepEqual(await previewWorkflowOverlay('app', brackets, service, { remove: 'tdd' }), alone);
+  assert.deepEqual(await previewWorkflowOverlay('app', STARTER, service, { remove: 'tdd' }), alone);
+
+  // Of the shared file: the first workspace that the change would break, by its name; one that starts from
+  // a template, cannot be read or has a problem already does not hold it up.
+  await writeFile(overlay(root, '_shared'), draft);
+  await writeFile(overlay(root, 'web'), `${EXTENDS_SHARED}steps:\n  tdd: { findings: comments }\n`);
+  assert.deepEqual(await previewWorkflowOverlay('_shared', draft, service, { remove: 'tdd' }), refused('web would not pass its checks (workflows/web.yaml, line 4): Unknown template step.'));
+  for (const own of [`${STARTER}steps:\n  implement: { effort: low }\n`, 'steps: [', `${EXTENDS_SHARED}steps:\n  tdd: { findings: comments }\n  nowhere: { effort: low }\n`, undefined]) {
+    await (own === undefined ? rm(overlay(root, 'web')) : writeFile(overlay(root, 'web'), own));
+    assert.equal(passed(await previewWorkflowOverlay('_shared', draft, service, { remove: 'tdd' })).content, STARTER, String(own));
+  }
+  await writeFile(overlay(root, '_shared'), STARTER);
+  await writeFile(overlay(root, 'web'), `${EXTENDS_SHARED}insert_after:\n${readsBy('mine')}`);
+  const both = await previewWorkflowOverlay('_shared', STARTER, service, { add });
+  assert.match(both.valid ? '' : both.diagnostic.message, /^web would not pass its checks.*: Only one step with the action skill can stand after implement/);
+});
+
+test('a step is not added where the settings bind the action skill to something else than reading the change: in the draft, in the shared file under it, and in the file of a workspace that reads the shared draft, by its name; on both engines', async () => {
+  const add = { after: 'implement', id: 'tdd', skill: 'tdd' };
+  const binds = (handler: string): string => `bindings:\n  actions:\n    skill: {executor: claude, handler: ${handler}}\n`;
+  const OTHER = 'A step with the action skill would not read the change here: the settings bind that action to something else (bindings.actions.skill).';
+  for (const on of [[], ['app', 'web']]) {
+    const { root, service } = await sharing(`ov-step-bound-${on.length}`, { app: {}, web: {} }, { on, files: { _shared: STARTER } });
+    for (const [workspace, starter] of [['app', STARTER], ['app', EXTENDS_SHARED], ['_shared', STARTER]] as const) {
+      const draft = `${starter}${binds('simplify')}`;
+      assert.deepEqual(await previewWorkflowOverlay(workspace, draft, service, { add }), refused(OTHER), `${workspace} ${starter}`);
+      // Typed by hand, the same text passes on the classic engine: only an addition says what its step does.
+      if (on.length === 0) {
+        assert.equal(stepOf(passed(await previewWorkflowOverlay(workspace, `${draft}insert_after:\n${readsBy()}`, service)), 'tdd')!.action_handler, 'simplify');
+      }
+      // Bound anew to its own handler, the action reads the change.
+      assert.equal(stepOf(passed(await previewWorkflowOverlay(workspace, `${starter}${binds('skill')}`, service, { add })), 'tdd')!.action_handler, 'skill');
+    }
+    await writeFile(overlay(root, '_shared'), `${STARTER}${binds('simplify')}`);
+    assert.deepEqual(await previewWorkflowOverlay('app', EXTENDS_SHARED, service, { add }), refused(OTHER));
+    // A workspace's own binding over a shared draft that has none; one that starts from the template does not hold it up.
+    await writeFile(overlay(root, '_shared'), STARTER);
+    await writeFile(overlay(root, 'web'), `${EXTENDS_SHARED}${binds('simplify')}`);
+    assert.deepEqual(await previewWorkflowOverlay('_shared', STARTER, service, { add }), refused(`web would not pass its checks (workflows/web.yaml): ${OTHER}`));
+    await writeFile(overlay(root, 'web'), `${STARTER}${binds('simplify')}`);
+    passed(await previewWorkflowOverlay('_shared', STARTER, service, { add }));
+  }
+});
+
+test('a message after the merge is not removed as a step, alone in the file or beside one; the step beside it is, and the message stays as it was', async () => {
+  const { service } = await sharing('ov-step-message', { app: {} }, { on: ['app'] });
+  const message = '  # to the team\n  - after: merge\n    step:\n      id: tell_team\n      executor: builtin\n      action: message\n      to: SF_TEAM_SECRET\n      text: "{ticket} is merged"\n';
+  const alone = `${STARTER}insert_after:\n${message}`;
+  const notHere = refused('Change it in the YAML: this message goes out after the merge, so it is no step of the job.');
+  passed(await previewWorkflowOverlay('app', alone, service));
+  assert.deepEqual(await previewWorkflowOverlay('app', alone, service, { remove: 'tell_team' }), notHere);
+  const added = passed(await previewWorkflowOverlay('app', alone, service, { add: { after: 'implement', id: 'tdd', skill: 'tdd' } }));
+  assert.equal(added.content, `${STARTER}insert_after:\n${readsBy()}${message}`);
+  assert.deepEqual(await previewWorkflowOverlay('app', added.content!, service, { remove: 'tell_team' }), notHere);
+  assert.equal(passed(await previewWorkflowOverlay('app', added.content!, service, { remove: 'tdd' })).content, alone);
+});
+
+test('a step that reads the plan with the plan check is not removed as a step of the job, in a workspace\'s file and in the shared one; it leaves the place after Implement free, and stays as it was when a step is added there and removed', async () => {
+  const { service } = await sharing('ov-step-plan', { app: {} }, { on: ['app'], files: { _shared: STARTER } });
+  const reads = '  # reads the plan\n  - after: task_check\n    step:\n      id: plan_security\n      executor: claude\n      action: skill\n      skills: [grilling]\n';
+  const alone = `${STARTER}insert_after:\n${reads}`;
+  const notHere = refused('Change it in the YAML: this step reads the plan with the plan check, so it is no step of the job.');
+  for (const workspace of ['app', '_shared']) {
+    passed(await previewWorkflowOverlay(workspace, alone, service));
+    assert.deepEqual(await previewWorkflowOverlay(workspace, alone, service, { remove: 'plan_security' }), notHere);
+    const added = passed(await previewWorkflowOverlay(workspace, alone, service, { add: { after: 'implement', id: 'tdd', skill: 'tdd' } }));
+    assert.equal(added.content, `${STARTER}insert_after:\n${readsBy()}${reads}`);
+    assert.equal(stepOf(added, 'tdd')!.action_handler, 'skill');
+    assert.deepEqual(await previewWorkflowOverlay(workspace, added.content!, service, { remove: 'plan_security' }), notHere);
+    assert.equal(passed(await previewWorkflowOverlay(workspace, added.content!, service, { remove: 'tdd' })).content, alone);
+    // One that can stand nowhere is a fault of the file, which its removal repairs.
+    const misplaced = alone.replace('after: task_check', 'after: approval');
+    assert.equal((await previewWorkflowOverlay(workspace, misplaced, service)).valid, false);
+    assert.equal(passed(await previewWorkflowOverlay(workspace, misplaced, service, { remove: 'plan_security' })).content, `${STARTER}  # reads the plan\n`);
+  }
+});
+
+test('a step that reads the plan is told from a step of the job by the entries before it: with a step named task_check below it in the file it is not removed, and that step is; one after a step named task_check above it, or in the shared file, is a step of the job', async () => {
+  const { root, service } = await sharing('ov-step-plan-order', { app: {} }, { files: { _shared: STARTER } });
+  const entry = (after: string, id: string, ...fields: string[]): string => [`  - after: ${after}`, '    step:', ...[`id: ${id}`, 'executor: claude', ...fields].map((field) => `      ${field}`), ''].join('\n');
+  const notHere = refused('Change it in the YAML: this step reads the plan with the plan check, so it is no step of the job.');
+  const plan = `${STARTER}insert_after:\n${entry('task_check', 'plan_security', 'action: skill', 'skills: [grilling]')}`;
+  for (const workspace of ['app', '_shared']) {
+    for (const job of [entry('clean', 'task_check', 'action: simplify'), entry('implement', 'task_check', 'action: skill', 'skills: [tdd]')]) {
+      passed(await previewWorkflowOverlay(workspace, plan + job, service));
+      assert.deepEqual(await previewWorkflowOverlay(workspace, plan + job, service, { remove: 'plan_security' }), notHere, `${workspace} ${job}`);
+      const removed = passed(await previewWorkflowOverlay(workspace, plan + job, service, { remove: 'task_check' }));
+      assert.deepEqual([removed.content, stepOf(removed, 'task_check')], [plan, undefined]);
+    }
+    // The other order: task_check is the job's own step for the entry below it.
+    const named = `${STARTER}insert_after:\n${entry('clean', 'task_check', 'action: simplify')}`;
+    const both = named + entry('task_check', 'tidy', 'action: simplify');
+    assert.ok(stepOf(passed(await previewWorkflowOverlay(workspace, both, service)), 'tidy'));
+    assert.equal(passed(await previewWorkflowOverlay(workspace, both, service, { remove: 'tidy' })).content, named);
+  }
+  await writeFile(overlay(root, '_shared'), `${STARTER}insert_after:\n${entry('clean', 'task_check', 'action: simplify')}`);
+  const own = `${EXTENDS_SHARED}insert_after:\n${entry('task_check', 'tidy', 'action: simplify')}`;
+  assert.ok(stepOf(passed(await previewWorkflowOverlay('app', own, service)), 'tidy'));
+  assert.equal(passed(await previewWorkflowOverlay('app', own, service, { remove: 'tidy' })).content, EXTENDS_SHARED);
+});
+
+test('a message is told from a step by the workflow that the files make: with a step named merge below it in the file, and with its action named in the shared file, it is not removed; a step after the shared file\'s step named merge, or after the draft\'s own, is', async () => {
+  const { root, service } = await sharing('ov-step-merge', { app: {} }, { files: { _shared: STARTER } });
+  const entry = (after: string, id: string, fields = ['executor: claude', 'action: simplify']): string => [`  - after: ${after}`, '    step:', ...[`id: ${id}`, ...fields].map((field) => `      ${field}`), ''].join('\n');
+  const message = (action: string): string => entry('merge', 'tell_team', ['executor: builtin', `action: ${action}`, 'to: SF_TEAM_SECRET', 'text: done']);
+  const notHere = refused('Change it in the YAML: this message goes out after the merge, so it is no step of the job.');
+  const removes = async (draft: string, id: string): Promise<OverlayPreview> => {
+    passed(await previewWorkflowOverlay('app', draft, service));
+    return previewWorkflowOverlay('app', draft, service, { remove: id });
+  };
+  // The entries count in their order: merge is the stage for the message, whatever a later entry adds.
+  const later = `${STARTER}insert_after:\n${message('message')}`;
+  const merge = entry('clean', 'merge');
+  assert.deepEqual(await removes(later + merge, 'tell_team'), notHere);
+  assert.equal(passed(await removes(later + merge, 'merge')).content, later);
+  assert.equal(passed(await removes(`${later}${merge}${entry('merge', 'tidy')}`, 'tidy')).content, later + merge);
+  // Another name for the action, which only the shared file knows.
+  await writeFile(overlay(root, '_shared'), `${STARTER}bindings:\n  actions:\n    notice: { executor: builtin, handler: message }\n`);
+  assert.deepEqual(await removes(`${EXTENDS_SHARED}insert_after:\n${message('notice')}`, 'tell_team'), notHere);
+  // The job has a step named merge from the shared file: what a workspace puts after it is a step.
+  await writeFile(overlay(root, '_shared'), `${STARTER}insert_after:\n${merge}`);
+  assert.equal(passed(await removes(`${EXTENDS_SHARED}insert_after:\n${entry('merge', 'tidy')}`, 'tidy')).content, EXTENDS_SHARED);
+});
+
+test('what becomes of a step\'s findings, with the value below: the factory\'s own under the file that adds the step, the shared file\'s under a workspace that sets its own', async () => {
+  const { root, service } = await sharing('ov-findings', { app: {} }, { on: ['app'] });
+  const AT = 'steps.tdd.findings';
+  const shown = (preview: OverlayPreview): unknown[] => {
+    const step = stepOf(passed(preview), 'tdd')!;
+    const { own, below } = passed(preview).projection.choices![AT]!;
+    return [step.findings, step.findings_in, own, below.value, below.from];
+  };
+  const draft = `${STARTER}insert_after:\n${readsBy()}`;
+  const set = passed(await previewWorkflowOverlay('app', draft, service, { change: { at: AT, value: 'comments' } }));
+  assert.equal(set.content, `${draft}      findings: comments\n`);
+  assert.deepEqual(shown(set), ['comments', 'overlay', true, 'fix', 'default']);
+  for (const [shared, from] of [['', 'default'], ['      findings: comments\n', 'shared'], ['      findings: fix\n', 'shared']] as const) {
+    await writeFile(overlay(root, '_shared'), `${draft}${shared}`);
+    const value = shared.includes('comments') ? 'comments' : 'fix';
+    assert.deepEqual(shown(await previewWorkflowOverlay('app', EXTENDS_SHARED, service)), [value, from === 'shared' ? 'shared' : null, false, value, from]);
+    const other = value === 'fix' ? 'comments' : 'fix';
+    const over = passed(await previewWorkflowOverlay('app', EXTENDS_SHARED, service, { change: { at: AT, value: other } }));
+    assert.equal(over.content, `${EXTENDS_SHARED}steps:\n  tdd:\n    findings: ${other}\n`);
+    assert.deepEqual(shown(over), [other, 'overlay', true, value, from]);
+  }
+  const wrong = await previewWorkflowOverlay('app', draft, service, { change: { at: AT, value: 'nowhere' } });
+  assert.equal(wrong.valid, false);
 });
 
 test('_shared opened: without a file the text that extends the template, else its own text, with a check that names the workspace which the text breaks', async () => {

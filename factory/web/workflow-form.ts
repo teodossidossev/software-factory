@@ -2,8 +2,9 @@
 // src/dashboard.ts), built from web/workflow-form.ts into dist/web/: the Workflow page's form, which
 // chooses a value of the workspace shown in its own file, or of all workspaces in the one they share
 // (wpAll), here "the workspace's file" too: a model or an effort, whether a step, the
-// plan check or the plan revision runs, who checks a plan and in how many rounds it is revised. The
-// values it knows are the projection's choices, each by its place in that file
+// plan check or the plan revision runs, who checks a plan, in how many rounds it is revised, and what
+// becomes of what a step of the workspace's own finds. A step added or removed goes the same way
+// (workflow-step.js). The values it knows are the projection's choices, each by its place in that file
 // ("steps.implement.effort"). In the details a value's row has its controls under it: the allowed
 // values, the effort levels or the model names in use as buttons, a field for another name, and the
 // button that gives the workspace's own value back; only where the page's answer says
@@ -71,10 +72,11 @@ interface FmPlace { key: string; name: string; own: boolean; mark: string | unde
 function fmPlace(shown: WfShown, at: string): FmPlace | undefined {
   const choice = shown.choices !== undefined && Object.hasOwn(shown.choices, at) ? shown.choices[at] : undefined;
   const found = (key: string, name: string, value: WpValue): FmPlace => ({ key, name, own: choice?.own ?? value.item.from === ED_TARGET.source, mark: choice?.mark, value });
-  const step = /^steps\.([^.]+)\.(model|effort|enabled)$/.exec(at);
+  const step = /^steps\.([^.]+)\.(model|effort|enabled|findings)$/.exec(at);
   if (step !== null) {
     const node = shown.nodes.find((item): item is WorkflowViewStep => item.type === 'step' && item.id === step[1]);
-    return node === undefined ? undefined : found(node.id, wpStepWords(node).name, step[2] === 'enabled' ? wpStepSwitch(node) : wpStepValue(shown, node, step[2] as WpField));
+    const value = node === undefined ? null : step[2] === 'enabled' ? wpStepSwitch(node) : step[2] === 'findings' ? wpStepFindings(node) : wpStepValue(shown, node, step[2] as WpField);
+    return node === undefined || value === null ? undefined : found(node.id, wpStepWords(node).name, value);
   }
   for (const stage of shown.planning?.stages ?? []) {
     const value = [...wpStageChosen(stage), ...wpStageValues(stage)].find(([place]) => place === at)?.[1];
@@ -289,10 +291,10 @@ function fmLocked(shown: WfShown, rows: readonly WfSettingRow[]): HTMLElement[] 
   return [el('p', 'err-text fm-note', `These values cannot be changed now: ${ED_TARGET.file(wf.workspace ?? '')} ${line === undefined ? 'does not pass its checks.' : `has an error on line ${line}.`}`)];
 }
 
-// Why the last choice was not taken, where its row does not show: named, above another step's
-// settings (key: the step whose details show) or "Where you act" (null).
+// Why the last choice was not taken, where its row or its button (wsRemoveAt) does not show: named,
+// above another step's settings (key: the step whose details show) or "Where you act" (null).
 function fmNoteApart(shown: WfShown, key: string | null): HTMLElement[] {
-  if (fm.note === null || (key !== null && fmPlace(shown, fm.note.at)?.key === key)) {
+  if (fm.note === null || (key !== null && (fm.note.at === wsRemoveAt(key) || fmPlace(shown, fm.note.at)?.key === key))) {
     return [];
   }
   const note = el('p', 'fm-note err-text', `${fm.note.name}: ${fm.note.text}`);
@@ -354,8 +356,12 @@ type FmChecked = { content: string } & Pick<Extract<EdCheck, { valid: true }>, '
 // back: whether the change gave the workspace's own value back.
 type FmChanged = { draft: EdDraft; fresh: boolean; back: boolean; answer: FmChecked | null };
 
+// What the check is asked to change in the text first, one of the three at most: a value, a step to add
+// right after another one, or the ID of a step to remove.
+type FmEdit = { change?: { at: string; value: WpItem['value'] }; add?: { after: string; id: string; skill: string }; remove?: string };
+
 // One question to the check: the text it passes with, or why it is not taken.
-async function fmAsk(workspace: string, body: { content: string; change?: { at: string; value: WpItem['value'] } }): Promise<FmChecked | string> {
+async function fmAsk(workspace: string, body: { content: string } & FmEdit): Promise<FmChecked | string> {
   let answer: WorkflowOverlayPreview;
   try {
     answer = (await edAnswer(post(`${overlayPath(workspace)}/validate`, body))) as WorkflowOverlayPreview;
@@ -365,47 +371,53 @@ async function fmAsk(workspace: string, body: { content: string; change?: { at: 
   return answer.valid ? { content: answer.content ?? body.content, projection: answer.projection, places: answer.places } : answer.diagnostic.message;
 }
 
-// The draft with one value changed (null: given back), not applied yet: the draft there is (fmHeld),
-// else the file as it is now, read with its check. answer null: the value is in force there
-// already. A string says why it is not taken; undefined: the choice was dropped meanwhile.
-async function fmChange(workspace: string, at: string, value: WpItem['value'], run: number): Promise<FmChanged | string | undefined> {
-  const dropped = (): boolean => run !== fm.run;
-  const held = fmHeld();
-  let draft: EdDraft;
-  let now: WfShown;
-  if (held?.check?.valid === true) {
-    draft = held;
-    now = held.check.projection;
-  } else {
-    let found: WorkflowOverlaySource;
-    try {
-      found = payload<WorkflowOverlaySource>(await edAnswer(getText(overlayPath(workspace))));
-    } catch (error) {
-      return `The workflow file could not be read (${errorMessage(error)}).`;
-    }
-    if (dropped()) {
-      return undefined;
-    }
-    draft = edNewDraft(found);
-    if (draft.check === null) {
-      // The read could not check it: asked again, which says why where it fails too.
-      const asRead = await fmAsk(workspace, { content: draft.text });
-      if (typeof asRead === 'string') {
-        return asRead;
-      }
-      draft.check = { valid: true, projection: asRead.projection, places: asRead.places };
-      draft.was = draft.check;
-      draft.base = asRead.projection;
-    } else if (!draft.check.valid) {
-      return draft.check.diagnostic.message;
-    }
-    now = draft.check.projection;
+// What a change of the workspace's file starts from: a draft with its projection; fresh: read for it.
+type FmBase = { draft: EdDraft; now: WfShown; fresh: boolean };
+// The draft there is (fmHeld), where it passed its check; undefined: the file is to be read (fmBase).
+function fmPassed(): FmBase | undefined {
+  const draft = fmHeld();
+  return draft?.check?.valid === true ? { draft, now: draft.check.projection, fresh: false } : undefined;
+}
+
+// The file as it is now, read with its check. A string says why there is none; undefined: the change was
+// dropped meanwhile.
+async function fmBase(workspace: string, run: number): Promise<FmBase | string | undefined> {
+  let found: WorkflowOverlaySource;
+  try {
+    found = payload<WorkflowOverlaySource>(await edAnswer(getText(overlayPath(workspace))));
+  } catch (error) {
+    return `The workflow file could not be read (${errorMessage(error)}).`;
   }
-  if (dropped()) {
+  if (run !== fm.run) {
     return undefined;
   }
+  const draft = edNewDraft(found);
+  if (draft.check === null) {
+    // The read could not check it: asked again, which says why where it fails too.
+    const asRead = await fmAsk(workspace, { content: draft.text });
+    if (typeof asRead === 'string') {
+      return asRead;
+    }
+    draft.check = { valid: true, projection: asRead.projection, places: asRead.places };
+    draft.was = draft.check;
+    draft.base = asRead.projection;
+  } else if (!draft.check.valid) {
+    return draft.check.diagnostic.message;
+  }
+  return run !== fm.run ? undefined : { draft, now: draft.check.projection, fresh: true };
+}
+
+// The draft (fmPassed, fmBase) with one value changed (null: given back), not applied yet. answer null: the value
+// is in force there already. A string says why it is not taken; undefined: the choice was dropped meanwhile.
+async function fmChange(workspace: string, at: string, value: WpItem['value'], run: number): Promise<FmChanged | string | undefined> {
+  const dropped = (): boolean => run !== fm.run;
+  const base = fmPassed() ?? await fmBase(workspace, run);
+  if (base === undefined || typeof base === 'string') {
+    return base;
+  }
+  const { draft, now, fresh } = base;
   const place = fmPlace(now, at);
-  const taken = (answer: FmChecked | null, back = false): FmChanged => ({ draft, fresh: draft !== held, back, answer });
+  const taken = (answer: FmChecked | null, back = false): FmChanged => ({ draft, fresh, back, answer });
   if (value !== null && place?.value.item.value === value) {
     return taken(null);
   }
@@ -472,6 +484,34 @@ function fmApply(workspace: string, { draft, fresh, answer }: FmChanged): boolea
   return !edDirty(draft);
 }
 
+// The end of a change, taken or refused: the page read again where fmApply said so, else drawn, with
+// what waited for the change going on. used: the control, by its data-wf. Whether the person moved the
+// focus off it meanwhile; undefined: the page shows something else by now.
+async function fmFinish(again: boolean, used: string): Promise<boolean | undefined> {
+  if (again) {
+    // The change is under way until this read is done: the steps stay as drawn, their controls off and
+    // the focus where it is.
+    const read = loadWorkflowView(true);
+    const { load } = wf;
+    await read;
+    if (load !== wf.load || ui.screen !== 'workflow') {
+      return undefined;
+    }
+  }
+  const active = document.activeElement;
+  const moved = active !== null && active !== document.body && !(hasDataset(active) && active.dataset?.wf === used);
+  if (!again) {
+    fm.busy = null;
+    if (edOpen() && edDraft() === undefined) {
+      // The view was opened meanwhile, and left the file to the change.
+      void edLoad();
+    }
+    fmDraw();
+    void edFollow();
+  }
+  return moved;
+}
+
 // A value chosen, or given back with null; used: the control, by its data-wf; typed: a name from the
 // field, which is told when it is in force already.
 async function fmChoose(at: string, value: WpItem['value'], used: string, typed = false): Promise<void> {
@@ -521,29 +561,7 @@ async function fmChoose(at: string, value: WpItem['value'], used: string, typed 
       yamlChanged(at, changed.back, cursor);
     }
   }
-  if (again) {
-    // The choice is under way until this read is done: the steps stay as drawn, their controls off and
-    // the focus where it is.
-    const read = loadWorkflowView(true);
-    const { load } = wf;
-    await read;
-    if (load !== wf.load || ui.screen !== 'workflow') {
-      return;
-    }
-  }
-  // Whether the person moved the focus off the control meanwhile.
-  const active = document.activeElement;
-  const moved = active !== null && active !== document.body && !(hasDataset(active) && active.dataset?.wf === used);
-  if (!again) {
-    fm.busy = null;
-    if (edOpen() && edDraft() === undefined) {
-      // The view was opened meanwhile, and left the file to the choice.
-      void edLoad();
-    }
-    fmDraw();
-    void edFollow();
-  }
-  if (moved) {
+  if (await fmFinish(again, used) !== false) {
     return;
   }
   const row = fmRow(at);
@@ -571,12 +589,13 @@ function fmBarWords({ own, value: { codex, field, item } }: FmPlace): string {
 }
 
 // A line for each value that differs between the saved file and the draft, the planning's first as
-// on the rail; none for a step that only one of them has, nor for any step on the old engine, whose
-// rail shows no value of the file either. Two names that are not shown read alike: the new one is
-// then "another". For all workspaces the line ends with who gets the value (wpReach).
+// on the rail, then one for each step that only one of them has, without its values, then the other
+// steps' values, but none of these on the old engine, whose rail shows no value of the file either.
+// Two names that are not shown read alike: the new one is then "another". For all workspaces a value's
+// line ends with who gets it (wpReach).
 function fmChanges(before: WfShown, now: WfShown): string[] {
   const places = Object.keys(now.choices ?? {}).filter(fmTaken);
-  return [...places.filter((at) => at.startsWith('planning.')), ...places.filter((at) => !at.startsWith('planning.'))].flatMap((at) => {
+  const values = (of: readonly string[]): string[] => of.flatMap((at) => {
     const [old, next] = [fmPlace(before, at), fmPlace(now, at)];
     if (old === undefined || next === undefined || fmSame(old, next)) {
       return [];
@@ -584,6 +603,9 @@ function fmChanges(before: WfShown, now: WfShown): string[] {
     const [from, to, reach] = [fmBarWords(old), fmBarWords(next), wpReach(now, at)];
     return [`${next.name}, ${next.value.label}: ${from} → ${from === to ? 'another ' : ''}${to}${reach === null ? '' : `. ${reach}`}`];
   });
+  const only = (word: string, here: WfShown, there: WfShown): string[] => here.nodes.flatMap((node) => (
+    node.type !== 'step' || there.nodes.some((other) => other.type === 'step' && other.id === node.id) ? [] : [`${word}: ${wpStepWords(node).name}`]));
+  return [...values(places.filter((at) => at.startsWith('planning.'))), ...only('Added', now, before), ...only('Removed', before, now), ...values(places.filter((at) => !at.startsWith('planning.')))];
 }
 
 // Save from the bar, which takes the focus while its buttons are off and after they went.
@@ -642,14 +664,16 @@ function fmUndoButton(text: string, name: string, run: () => void): HTMLButtonEl
 
 // The bar under either view: while the draft has unsaved changes what they are or the error of the
 // text, the state of its check or of Save, what runs with them, and the buttons; after "Undo all" the
-// way back, until the next change; after a Save that it is saved, until then too; else none.
+// way back, until the next change; after a Save that it is saved, until then too; in each of these but
+// "Undo all", and alone, that a step was removed, with the way back (wsGoneNodes); else none.
 function fmBar(): HTMLElement[] {
   if (wf.error !== null || wf.selection === null || wf.workspace === null) {
     return [];
   }
   const draft = fmDraft();
   const undone = ed.undone?.workspace === wf.workspace;
-  if (draft === undefined && fm.saved !== wf.workspace && !undone) {
+  const gone = wsGoneNodes();
+  if (draft === undefined && fm.saved !== wf.workspace && !undone && gone.length === 0) {
     return [];
   }
   const bar = el('div', 'composer fm-bar');
@@ -672,8 +696,9 @@ function fmBar(): HTMLElement[] {
     return [bar];
   }
   if (draft === undefined) {
-    bar.setAttribute('aria-label', 'Saved');
-    bar.append(status('we-ok', `Saved ${file}.`), runs);
+    const saved = fm.saved === wf.workspace;
+    bar.setAttribute('aria-label', saved ? 'Saved' : 'Step removed');
+    bar.append(...(saved ? [status('we-ok', `Saved ${file}.`), runs] : []), ...gone);
     return [bar];
   }
   bar.append(el('p', 'fm-title', `Unsaved changes in ${file}${draft.saved === null ? ', a new file' : ''}`));
@@ -697,7 +722,7 @@ function fmBar(): HTMLElement[] {
     go.addEventListener('click', yamlToError);
     buttons.append(go);
   }
-  bar.append(status(level, text), ...steps, runs, buttons);
+  bar.append(...gone, status(level, text), ...steps, runs, buttons);
   return [bar];
 }
 

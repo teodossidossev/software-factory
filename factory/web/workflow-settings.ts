@@ -143,8 +143,8 @@ function wpPair(shown: WfShown, found: WfFound, rows: readonly WfSettingRow[]): 
 }
 
 // The other values of the form: a step, the plan check or the plan revision on or off, who checks a
-// plan, and the revision's rounds.
-type WpChosen = 'enabled' | 'executor' | 'rounds';
+// plan, the revision's rounds, and what becomes of what a step of the workspace's own finds.
+type WpChosen = 'enabled' | 'executor' | 'rounds' | 'findings';
 // What holds, of the kind the workspace's file holds (null: nothing gives a value), and where it comes from.
 interface WpItem { value: string | number | boolean | null; from: WorkflowViewPolicyValue['from'] | 'workspaces.json'; setting: string | null }
 // A value of a step, the plan check or the plan revision: its row's name in the details, whether
@@ -180,6 +180,10 @@ function wpStepSwitch({ enabled, enabled_in: file, enabled_setting: setting }: W
   const chosen = wpChosen('Enabled', 'enabled', enabled, file ?? 'default');
   return file != null || setting == null ? chosen : { ...chosen, item: { value: enabled, from: setting.source === 'environment' ? 'setting' : 'default', setting: setting.name } };
 }
+
+// What becomes of what a step finds by which Claude reads the change; null at every other step and in an
+// older projection.
+const wpStepFindings = ({ findings, findings_in: file }: WorkflowViewStep): WpValue | null => (findings == null ? null : wpChosen('What it finds', 'findings', findings, file ?? 'default'));
 
 // Where a value of the plan revision comes from; its policy says a setting by its name.
 const wpRevisionFrom = (source: WorkflowViewRevisionSource): WpItem['from'] => (source === 'SF_CODEX_MODEL' || source === 'SF_CODEX_EFFORT' ? 'setting' : source);
@@ -224,6 +228,9 @@ function wpValueWords(codex: boolean, field: WpValue['field'], value: WpItem['va
   if (field === 'executor') {
     return value === null ? 'the default rule' : WP_CHECKERS[String(value)] ?? String(value);
   }
+  if (field === 'findings') {
+    return value === 'comments' ? 'stays as comments' : 'goes to a fix';
+  }
   if (field === 'enabled' || field === 'rounds') {
     return value === null ? 'not set' : typeof value === 'boolean' ? (value ? 'on' : 'off') : String(value);
   }
@@ -235,7 +242,8 @@ function wpValueWords(codex: boolean, field: WpValue['field'], value: WpItem['va
 const wpItemWords = (codex: boolean, field: WpValue['field'], { value, from }: Pick<WpItem, 'value' | 'from'>): string => (wpEachOwn(value, from) ? WP_EACH_OWN : wpValueWords(codex, field, value));
 
 // The words of a value's button.
-const wpPickWords = (field: WpValue['field'], value: string | number | boolean): string => (typeof value === 'boolean' ? (value ? 'On' : 'Off') : wpValueWords(false, field, value));
+const wpPickWords = (field: WpValue['field'], value: string | number | boolean): string => (typeof value === 'boolean' ? (value ? 'On' : 'Off')
+  : field === 'findings' ? (value === 'comments' ? 'Stays as comments' : 'Goes to a fix') : wpValueWords(false, field, value));
 
 function wpFactOf(shown: WfShown, at: string, { label, field, codex, item }: WpValue, text = false): WpFact {
   const plain = wpPlain(label, wpValueWords(codex, field, item.value));
@@ -359,9 +367,13 @@ const WP_OFF: Readonly<Record<string, string>> = {
 
 // The same for the step's switch, on the new engine alone; and that a last review that is on has no
 // skill: an empty list of its own, or none and no skill set for the workspace (a workflow that does not
-// name that setting leaves it unknown).
+// name that setting leaves it unknown). First, whatever the engine, that a step by which Claude reads the
+// change is on and does not run.
 function wpStepMeaning(shown: WfShown, step: WorkflowViewStep): string | null {
   const handler = step.action_handler;
+  if (handler === 'skill') {
+    return step.enabled && wf.form?.own_step === 'reviews_off' ? 'It does not run while the reviews are off (SF_REVIEW=off).' : null;
+  }
   if (wf.engine !== 'workflow' || step.origin === 'inserted' || handler === null) {
     return null;
   }
@@ -550,11 +562,13 @@ function wfStepSettings(shown: WfShown, step: WorkflowViewStep): WfSettingRow[] 
     const found = wfFind(shown, id);
     return found?.kind === 'step' ? wpStepWords(found.step).name : wpHuman(id);
   };
+  const findings = wpStepFindings(step);
   const extra: Array<WfSettingRow | [name: string, text: null, at?: string]> = [
     ['Time limit', step.timeout_ms === null ? null : `${wfDuration(step.timeout_ms)} (this step)`, at('timeout_ms')],
     ['Session', step.session === null ? null : step.session === 'fresh' ? 'a fresh session' : `resumes ${named(step.session.resume)}'s session`, at('session')],
     ['Escalation', step.escalate === null ? null : step.escalate ? 'raises its effort when it stalls' : 'does not escalate', at('escalate')],
     ['Skills', wfSkillsText(step), at('skills')],
+    [findings?.label ?? '', findings === null ? null : `${wpItemWords(false, 'findings', findings.item)} · ${step.findings_in ? wfFileWords(step.findings_in) : WF_FACTORY_OWN}`, at('findings')],
     ['Principles', step.principles.length === 0 ? null : step.principles.join(', '), at('principles')],
     ['Budget', step.budget === null ? null : [step.budget.cost_usd === null ? '' : `$${step.budget.cost_usd}`, step.budget.codex_tokens === null ? '' : `${step.budget.codex_tokens} Codex tokens`].filter((part) => part !== '').join(' · ') || 'none', at('budget')],
     ['Quality floor', step.floor === null ? null : WF_FLOORS[step.floor] ?? step.floor, at('floor')],

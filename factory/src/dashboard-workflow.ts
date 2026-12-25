@@ -38,7 +38,7 @@ import { configDir, loadRegistry, WORKSPACE_NAME_PATTERN, type WorkspaceEntry } 
 import { type Layer, type LoadedWorkflow, loadWorkflow, WorkflowError } from './workflow.js';
 import { isBackward, isCommandTransition, type Path, place, takesSkills } from './workflow-graph.js';
 import {
-  APPROVAL_STAGE, type Cap, type CapSetting, factoryLimit, type FLOORS, isGroup, type Node, PATCH_FIELDS, PLAN_REVISION_STAGE, PLANNER_SESSION_STAGE, type Predicate, REQUEST_STAGE, type Status, type Step, TASK_CHECK_STAGE,
+  APPROVAL_STAGE, type Cap, type CapSetting, factoryLimit, type FLOORS, goesToFix, isGroup, type Node, type OWN_STEP_FINDINGS, OWN_STEP_HANDLER, PATCH_FIELDS, PLAN_REVISION_STAGE, PLANNER_SESSION_STAGE, type Predicate, REQUEST_STAGE, type Status, type Step, TASK_CHECK_STAGE,
   type Template,
 } from './workflow-schema.js';
 import { skillMembers } from './skills.js';
@@ -69,7 +69,9 @@ export type WorkflowViewFile = 'shared' | 'overlay';
 // (conditionText); escalate as the step declares it; optional with its default (false); enabled: what
 // the workflow says, else at a Simplify step what its setting says, else true; enabled_in: the settings
 // file that set enabled, null without one; enabled_setting: at a Simplify step that setting
-// (SF_SIMPLIFY), whatever the files say, null at every other. origin: template for a step of the template, inserted for one an overlay's
+// (SF_SIMPLIFY), whatever the files say, null at every other. findings: what becomes of what a
+// workspace's own step (OWN_STEP_HANDLER) finds, fix where no file says it, with the settings file that
+// set it (findings_in), both null at every other. origin: template for a step of the template, inserted for one an overlay's
 // insert_after added; added_in: the settings file that adds it, null for the template's;
 // template_when: the template's condition of the step in words (null for an inserted step or one the
 // template runs always), so a changed condition shows; overlay_paths: what a workspace overlay may
@@ -113,6 +115,8 @@ export type WorkflowViewStep = {
   enabled: boolean;
   enabled_in: WorkflowViewFile | null;
   enabled_setting: WorkflowViewSetting | null;
+  findings: (typeof OWN_STEP_FINDINGS)[number] | null;
+  findings_in: WorkflowViewFile | null;
   floor: (typeof FLOORS)[number] | null;
   command: string | null;
   lock: string | null;
@@ -236,12 +240,13 @@ export type WorkflowCheckSettings = {
 
 // The parts of sf serve's Config the projection reads: the settings' values and their sources (the
 // quick fix's sizes and the minutes of a hung command by factoryLimit, each its default when absent; the
-// reviews' and the gate by jobReviewsOf, which says what an absent one counts as).
+// reviews' and the gate by jobReviewsOf, which says what an absent one counts as; review: false alone
+// says that the reviews are off).
 export type WorkflowViewConfig = Pick<Config,
   | 'model' | 'maxTurns' | 'turnLimitContinues' | 'fixSession' | 'maxIterations' | 'reviewModel' | 'reviewEffort' | 'reviewMaxTurns' | 'codexModel' | 'codexEffort'
   | 'gateTimeoutMs' | 'gateMaxTokens' | 'gateMaxRounds' | 'testTimeoutMs' | 'testLane' | 'e2eTimeoutMs' | 'handoff' | 'taskCheckAuto' | 'taskCheckMaxTurns'
   | 'taskCheckCodex' | 'rulesMaxBytes' | 'maxJobs' | 'queueMaxLoad' | 'queueMinMemoryGb' | 'queueMinDiskGb' | 'toolStallMin' | 'sources'>
-  & Partial<Pick<Config, 'stateDir' | 'simplify' | 'quickFixMaxLines' | 'quickFixMaxFiles' | 'claudeReview' | 'gateLevel' | 'gateFullPaths' | 'sensitivePaths' | 'gate'>>;
+  & Partial<Pick<Config, 'stateDir' | 'review' | 'simplify' | 'quickFixMaxLines' | 'quickFixMaxFiles' | 'claudeReview' | 'gateLevel' | 'gateFullPaths' | 'sensitivePaths' | 'gate'>>;
 
 // The plan check's inherited settings of sf serve's Config, with Config.sources telling a value the
 // environment sets from a default one (without sources, each counts as a default).
@@ -416,6 +421,7 @@ function stepView(value: Step, path: Path, parent: string, projected: Projected)
   // A last review with a list never reads the workspace's last_review_skill.
   const listedReview = action?.handler === 'last_review' && value.skills !== undefined;
   const setting = action?.handler === 'simplify' ? projected.simplify : null;
+  const reads = action?.handler === OWN_STEP_HANDLER;
   return {
     type: 'step', id: value.id, parent, origin, added_in: fileOf(path), overlay_paths: overlayPaths(value, kind, origin, modelled, action?.handler),
     template_when: templateStep?.when === undefined ? null : conditionText(templateStep.when),
@@ -428,6 +434,7 @@ function stepView(value: Step, path: Path, parent: string, projected: Projected)
     ...skillsOf(value, path, projected), principles: [...(value.principles ?? [])], timeout_ms: value.timeout_ms ?? null,
     budget: value.budget === undefined ? null : budgetCopy(value.budget),
     optional: value.optional ?? false, enabled: value.enabled ?? (setting === null || setting.value === 'on'), enabled_in: fileOf([...path, 'enabled']), enabled_setting: setting,
+    findings: !reads ? null : goesToFix(value) ? 'fix' : 'comments', findings_in: reads ? fileOf([...path, 'findings']) : null,
     floor: value.floor ?? null, command: value.command ?? null, lock: plainOrNull(value.lock) ?? null, ports: [...(value.ports ?? [])],
   };
 }

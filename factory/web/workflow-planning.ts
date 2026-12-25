@@ -185,12 +185,33 @@ type WpSelect = (key: string, at?: string) => void;
 // A step's or a card's words: classic by its ID, else its ID humanized and "Runs the configured
 // action."; when: its effective condition when an overlay changed the template's (or it has no
 // template's), else the classic timing, else its condition or, without one, always: "In sequence"
-// for a row (always: what a card says without one, its group's row saying when the group runs).
-function wpStepWords(step: WorkflowViewStep, always = 'In sequence'): { name: string; when: string; does: string } {
+// for a row (always: what a card says without one, its group's row saying when the group runs). A step by
+// which Claude reads the change says what it does (wpOwnDoes) and, in the workflow it is of (shown), the
+// step that it follows.
+function wpStepWords(step: WorkflowViewStep, always = 'In sequence', shown?: WfShown): { name: string; when: string; does: string } {
   const copy = step.origin === 'template' && Object.hasOwn(WP_COPY, step.id) ? WP_COPY[step.id] : undefined;
   const changed = step.origin === 'inserted' || step.when !== step.template_when;
-  const when = copy !== undefined && !changed ? copy.when : step.when === null ? always : `when ${step.when}`;
-  return { name: copy?.name ?? wpHuman(step.id), when, does: copy?.does ?? 'Runs the configured action.' };
+  const after = shown !== undefined && step.action_handler === 'skill' ? wpBefore(shown, step) : null;
+  const when = copy !== undefined && !changed ? copy.when : step.when !== null ? `when ${step.when}` : after === null ? always : `once, right after ${after}`;
+  return { name: copy?.name ?? wpHuman(step.id), when, does: copy?.does ?? wpOwnDoes(step) ?? 'Runs the configured action.' };
+}
+
+// The name of what a step follows in the sequence it stands in; null at its start and in a parallel group.
+function wpBefore(shown: WfShown, step: WorkflowViewStep): string | null {
+  const group = shown.nodes.find((node) => node.id === step.parent);
+  const beside = shown.nodes.filter((node) => node.parent === step.parent);
+  const before = beside[beside.findIndex((node) => node.id === step.id) - 1];
+  return group?.type !== 'group' || group.kind !== 'sequential' || before === undefined ? null : wpNodeName(shown, before.id);
+}
+
+// What a step does by which Claude reads the change (its action has the handler skill), with what
+// becomes of what it finds where the projection says it; null for any other step and without a skill.
+function wpOwnDoes({ action_handler: handler, skills, findings }: WorkflowViewStep): string | null {
+  if (handler !== 'skill' || skills.length === 0) {
+    return null;
+  }
+  const then = findings === 'fix' ? ' What it asks to change goes to a fix before the reviews.' : findings === 'comments' ? ' Its comments stay on the job\'s page.' : '';
+  return `Claude reads the change by the skill${skills.length === 1 ? '' : 's'} ${wpNames(skills)}.${then}`;
 }
 
 // A card of a parallel row: one of its steps, with its words (when by wpStepWords' rules, '' when
@@ -210,7 +231,7 @@ interface WpCard {
 // parallel one.
 type WpPart = { card: WpCard } | { branch: WorkflowViewGroup; name: string; parts: WpPart[] };
 
-const wpCardOf = (shown: WfShown, step: WorkflowViewStep): WpCard => ({ key: step.id, step, ...wpStepWords(step, ''), actor: wpStepActor(step), line: wpStepLine(shown, step) });
+const wpCardOf = (shown: WfShown, step: WorkflowViewStep): WpCard => ({ key: step.id, step, ...wpStepWords(step, '', shown), actor: wpStepActor(step), line: wpStepLine(shown, step) });
 // The cards of parts, in their order.
 const wpPartCards = (parts: readonly WpPart[]): WpCard[] => parts.flatMap((part) => ('card' in part ? [part.card] : wpPartCards(part.parts)));
 
@@ -220,8 +241,11 @@ const wpSubActors = (sub: WpSub): WpActor[] => ('stage' in sub ? wpStageActors(s
 
 // A row of the rail. key: the selection's key of what the name selects (a planning stage's
 // "plan:<id>", a job step's ID; null for a parallel row, whose cards are selected instead); parts:
-// a parallel row's children, cards: all its step cards in their order.
+// a parallel row's children, cards: all its step cards in their order; add: at the row of "Add a step",
+// which is no part of the workflow and has nothing else but that step's name, the ID of the step it
+// stands after.
 interface WpRow {
+  add?: string;
   key: string | null;
   id: string;
   name: string;
@@ -339,7 +363,8 @@ function wpFixPairs(shown: WfShown): Map<string, string> {
 // The job's rows in the flow's order, and each node's anchor: a step its row; Fix, right after
 // its paired Implement's row (wpFixPairs), a sub-step of that row, anchored on it; a sequential
 // group flattened, from its first child's entering row to its last child's leaving row (a folded
-// Fix's included); a parallel group one row of cards, its every node anchored on it.
+// Fix's included); a parallel group one row of cards, its every node anchored on it. "Add a step" stands
+// in a row of its own after each step where the page offers it (wsStands), so that the routes count it.
 function wpJobRows(shown: WfShown): { rows: WpRow[]; anchors: Map<string, WpAnchor> } {
   const rows: WpRow[] = [];
   const anchors = new Map<string, WpAnchor>();
@@ -353,7 +378,7 @@ function wpJobRows(shown: WfShown): { rows: WpRow[]; anchors: Map<string, WpAnch
         last.subs.push({ key: node.id, step: node, line: wpStepLine(shown, node) });
         return;
       }
-      const words = wpStepWords(node);
+      const words = wpStepWords(node, undefined, shown);
       const actor = wpStepActor(node);
       anchors.set(node.id, { enter: rows.length, leave: rows.length });
       rows.push({
@@ -388,6 +413,12 @@ function wpJobRows(shown: WfShown): { rows: WpRow[]; anchors: Map<string, WpAnch
   const root = wpTree(shown.nodes);
   if (root !== null) {
     visit(root);
+  }
+  for (const place of fmOff() ? [] : wsStands(shown)) {
+    const at = anchors.get(place)!.leave + 1;
+    rows.splice(at, 0, { add: place, key: null, id: '', name: wpNodeName(shown, place), when: '', does: '', join: null, actors: [], shape: 'fill', disabled: false, line: [], parts: [], cards: [], subs: [] });
+    const moved = (row: number): number => (row < at ? row : row + 1);
+    anchors.forEach(({ enter, leave }, id) => anchors.set(id, { enter: moved(enter), leave: moved(leave) }));
   }
   return { rows, anchors };
 }
@@ -646,7 +677,7 @@ function wpBand(
   head.append(el('h3', '', label), el('span', 'wp-note', note));
   band.style.setProperty('--lanes', String(wpLanes(brackets)));
   const list = el('ol', 'wp-rail');
-  rows.forEach((row, index) => list.append(wpRowOf(row, index, brackets, inner, onSelect, stops[index] ?? null)));
+  rows.forEach((row, index) => list.append(row.add === undefined ? wpRowOf(row, index, brackets, inner, onSelect, stops[index] ?? null) : wsRow(row.add, row.name, wpPieces(index, brackets))));
   band.append(head, ...remark, list);
   return band;
 }
@@ -672,7 +703,7 @@ function wpRail(shown: WfShown, onSelect: WpSelect): HTMLElement {
   }
   const { rows, anchors } = wpJobRows(shown);
   const { brackets, inner } = wpJobRoutes(shown, rows, anchors);
-  const stops = rows.map((_, index) => wpStopLine(shown, rows, anchors, index));
+  const stops = rows.map((row, index) => (row.add === undefined ? wpStopLine(shown, rows, anchors, index) : null));
   rail.append(wpBand('The job', 'after Start, on a branch of its own', rows, brackets, onSelect, inner, stops, wpEngineNote()));
   return rail;
 }

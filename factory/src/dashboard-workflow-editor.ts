@@ -1,7 +1,7 @@
 // The Workflow page's editor routes (src/workflow-overlay.ts does the work): GET
 // api/workspaces/<ws>/workflow-overlay reads the overlay and checks what it read, POST on it saves a
-// draft, and POST .../workflow-overlay/validate checks one (Preview), after changing one value in it
-// when the body has a change (the page's form). startDashboard (src/dashboard.ts) answers them on both listeners
+// draft, and POST .../workflow-overlay/validate checks one (Preview), after changing one value in it,
+// adding one step or removing one when the body says so (the page's form). startDashboard (src/dashboard.ts) answers them on both listeners
 // (the remote one only for its listed Tailscale logins), behind the token or that listener's cookie,
 // with the editor configured and without a query; anything else there is an empty 404, before the
 // method's 405. The GET goes through the reads' route table (src/dashboard-reads.ts), the POSTs through handlePost's checks (that listener's exact Origin, the
@@ -18,6 +18,7 @@ import type { Post } from './dashboard-context.js';
 import { FactoryError } from './errors.js';
 import { internalError, sendJson, statusOf } from './http.js';
 import { WORKFLOW_VALUE_PATTERN } from './workflow-edit.js';
+import { ID_PATTERN } from './workflow-schema.js';
 import { SHA256 } from './workflow-snapshot.js';
 import { MAX_OVERLAY_BYTES, OVERLAY_ERRORS, openWorkflowOverlay, type OverlayService, previewWorkflowOverlay, saveWorkflowOverlay } from './workflow-overlay.js';
 
@@ -34,9 +35,13 @@ const PASSED: ReadonlySet<string> = new Set([...Object.keys(OVERLAY_ERRORS), 'ov
 
 // A string that encodes to UTF-8 as it is: no lone surrogate.
 const text = z.string().refine((value) => !/\p{Cs}/u.test(value));
-const VALIDATE_BODY = z.strictObject({ content: text, change: z.strictObject({ at: z.string().regex(WORKFLOW_VALUE_PATTERN), value: z.union([text, z.number(), z.boolean()]).nullable() }).optional() });
+const id = z.string().regex(ID_PATTERN);
+const VALIDATE_BODY = z.strictObject({
+  content: text, change: z.strictObject({ at: z.string().regex(WORKFLOW_VALUE_PATTERN), value: z.union([text, z.number(), z.boolean()]).nullable() }).optional(),
+  add: z.strictObject({ after: id, id, skill: id }).optional(), remove: id.optional(),
+}).refine(({ change, add, remove }) => [change, add, remove].filter((edit) => edit !== undefined).length <= 1);
 const SAVE_BODY = z.strictObject({ content: text, sha256: z.string().regex(SHA256).nullable() });
-const VALIDATE_SHAPE = '{"content": string, "change"?: {"at": <the place of a value of the form>, "value": string | number | boolean | null}}';
+const VALIDATE_SHAPE = '{"content": string} with at most one of "change": {"at": <the place of a value of the form>, "value": string | number | boolean | null}, "add": {"after": <step ID>, "id": <step ID>, "skill": <skill name>} and "remove": <step ID>';
 const SAVE_SHAPE = '{"content": string, "sha256": <64 lowercase hexadecimal digits> | null}';
 
 // The editor's refusal as it is, or internal_error with one fixed log line for anything else.
@@ -80,7 +85,7 @@ export function workflowOverlayPost(service: WorkflowEditor, workspace: string, 
       invalidBodyMessage: `workflow-overlay-validate expects ${VALIDATE_SHAPE}; no other keys, and the strings must be well-formed.`,
       call: (data) => {
         const parsed = VALIDATE_BODY.safeParse(data);
-        return parsed.success ? guarded('preview', () => previewWorkflowOverlay(workspace, parsed.data.content, service, parsed.data.change)) : undefined;
+        return parsed.success ? guarded('preview', () => previewWorkflowOverlay(workspace, parsed.data.content, service, parsed.data)) : undefined;
       },
     };
   }

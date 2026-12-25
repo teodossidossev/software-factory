@@ -14,10 +14,12 @@ import type { Workspace } from '../registry.js';
 import type { ImplementerSession } from '../session.js';
 import { type JobStorePort, type LivePort, type LockPort, lockedJob, type SettingsPort } from './ports.js';
 import { cutOffError } from './errors.js';
+import { abortLeftRebase } from './onto-target.js';
 import { LOGIN_EXHAUSTED_CODE, LOGIN_EXHAUSTED_MESSAGE } from './implementer-adapter.js';
 import { pendingFixBlock } from './prompts.js';
 import { exists } from './shared.js';
 import type { WorkflowPorts } from './workflow-dispatch-recovery.js';
+import { onWorkflow } from './workflow-landing-recovery.js';
 import { guardedChange, refuseAtHookStop } from './workflow-hook-holds.js';
 import { refuseConflictHold } from '../turn-admission.js';
 import { sayEvidence } from './continuation-effects.js';
@@ -193,7 +195,15 @@ export class UserTurns {
       }
       // No turn while the user's checkout holds the branch, before anything else is written.
       const free = job;
-      await this.#locks.gitLocked(workspaceName, () => checkBranchFree(workspace.workCheckout, free.worktree, free.branch, ticket));
+      const { worktree } = free;
+      const checkFree = (): Promise<void> => checkBranchFree(workspace.workCheckout, worktree, free.branch, ticket);
+      // A rebase of the factory's own that a cut of MR preparation left goes first on a run of the workflow engine: the turn
+      // starts on the branch. The classic engine's and the conflict turn's are continued at the turn's end.
+      const abortsLeft = job.state === 'needs_human' && !job.mr_conflict_turn && onWorkflow(this.#holdPorts(), job);
+      await this.#locks.gitLocked(workspaceName, async () => {
+        await checkFree();
+        if (abortsLeft && worktree !== null && (await exists(worktree)) && (await abortLeftRebase(worktree))) await checkFree(); // the first check says nothing of a worktree in a rebase
+      });
       // A Fix saved and not applied (a stop came between its file and its turn) goes first, as saved
       // (fix): its turn gets the Fix, and the message is queued after it with the limits' restart. The
       // message ends a quick fix with the Fix's own state change: a replay after it finds no record.

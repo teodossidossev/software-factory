@@ -692,7 +692,7 @@ test('a conflict of a move resolved is an iteration the classic fallback never h
   }
 });
 
-// A conflict at Commit resolved by the Implementer: iteration 2, made by a rebase turn. killed: the
+// A conflict at Commit resolved by the Implementer: iteration 2, made by the turn of its Fix. killed: the
 // runner dies once the resolution is back in review, and the pickup goes on from there. The scripts
 // hold one more run, for a Restart.
 async function resolved(name: string, ticket: string, second: object, killed = false): Promise<Claim> {
@@ -710,8 +710,29 @@ async function resolved(name: string, ticket: string, second: object, killed = f
   const job = await at.settled();
   assert.equal(job.iteration, 2, JSON.stringify(job.error));
   const made = (await at.jobs.readMeta('app', ticket, 2)).implementer_result!;
-  assert.equal((JSON.parse(await readFile(join(at.dir, made.path), 'utf8')) as ImplementerResult).implementer.kind, 'rebase');
+  assert.equal((JSON.parse(await readFile(join(at.dir, made.path), 'utf8')) as ImplementerResult).implementer.kind, 'implementation');
   return at;
+}
+
+// At the hold of the iteration that resolved the conflict: the factory took its own commit back, so the branch
+// is at the job's base, the target. A commit by hand on it refuses the Restart and changes nothing; without it
+// the Restart delivers.
+async function restartsFromTarget(at: Claim): Promise<void> {
+  const held = await at.job();
+  const worktree = held.worktree!;
+  const target = git(at.origin, 'rev-parse', 'main').trim();
+  assert.deepEqual([held.base_commit, git(worktree, 'rev-parse', 'HEAD').trim(), git(worktree, 'symbolic-ref', '--short', 'HEAD').trim()], [target, target, held.branch]);
+  git(worktree, 'commit', '-q', '--allow-empty', '-m', 'by hand');
+  const refused = await runCli(at.env, ['restart', 'app', at.ticket]);
+  assert.equal(refused.code, 1, refused.stdout);
+  assert.match(refused.stderr, /has 1 commit\(s\) beyond the base/);
+  assert.deepEqual(await at.job(), held);
+  git(worktree, 'reset', '-q', '--soft', target);
+  const restarted = await runCli(at.env, ['restart', 'app', at.ticket]);
+  assert.equal(restarted.code, 0, restarted.stderr);
+  await until('the new run', async () => (await at.job()).created_at !== held.created_at);
+  const again = await at.settled();
+  assert.deepEqual([again.state, again.error, (await checkpointIn(at.dir)).delivered_commit?.oid], ['ready_for_human_review', undefined, again.prepared_commit]);
 }
 
 for (const [how, killed, ticket] of [['live', false, 'P-7'], ['after a pickup', true, 'P-14']] as const) {
@@ -736,7 +757,7 @@ for (const [how, killed, ticket] of [['live', false, 'P-7'], ['after a pickup', 
       await assertHeld(at, /^The design review of iteration 2 has findings: /);
       const checkpoint = await checkpointIn(at.dir);
       assert.deepEqual([proofs(checkpoint).map((proof) => [proof.iteration, proof.outcome]), stepAttempts(checkpoint, 'commit').length, checkpoint.delivered_commit], [[[1, 'pass'], [2, 'findings']], 1, undefined]);
-      await restartsOver(at);
+      await restartsFromTarget(at);
     } finally {
       await stop(at.served);
     }

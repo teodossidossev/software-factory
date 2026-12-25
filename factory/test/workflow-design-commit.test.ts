@@ -115,9 +115,9 @@ exec '${real}' "$@"
 `, { mode: 0o755 });
   return { env: { PATH: `${bin}:${fakeBwrapBin}:${process.env.PATH ?? ''}` }, arm: () => writeFile(armed, ''), done: () => exists(done) };
 }
-// The sf processes' Git with something done by hand in the factory's next rebase, once armed: between its pick (or the
-// continue after its conflict) and the rebase's own --exec, before anything reads the commit. By default that commit
-// amended, its tree the same; byHand is shell text, $GIT the real Git.
+// The sf processes' Git with something done by hand in the factory's next rebase, once armed: between its pick and the
+// rebase's own --exec, before anything reads the commit. By default that commit amended, its tree the same; byHand is
+// shell text, $GIT the real Git.
 const PICKED_AMENDS = '$GIT commit -q --amend --reset-author -m "by hand"';
 // A commit put on the branch being rebased, which the worktree is off by then, over the one it holds.
 const PICKED_ADVANCES = 'ref=$(cat "$($GIT rev-parse --git-path rebase-merge/head-name)") && $GIT update-ref "$ref" "$($GIT commit-tree "$ref^{tree}" -p "$ref" -m "by hand")"';
@@ -143,40 +143,64 @@ exec '${real}' "$@"
 }
 const HAND_AMENDS = '$GIT commit -q --amend --reset-author -m "by hand"';
 
-for (const conflict of [false, true]) test(`the commit a rebase ${conflict ? 'made of a resolved conflict' : 'just picked'}, amended by hand before the factory recorded it, is never known as the factory's: it stays the branch's tip, and nothing is delivered`, async () => {
+test('the commit a rebase just picked, amended by hand before the factory recorded it, is never known as the factory\'s: it stays the branch\'s tip, and nothing is delivered', async () => {
   const hand = await handAtPick();
-  const at = await claim(`proof-race-pick-${conflict}`, 'P-44', [PASSED, PASSED], {
-    hold: true, extra: hand.env, gates: 2, ...(conflict ? { first: { 'README.md': 'hello world\n' }, turns: [mrTurn('P-44'), { write: { 'README.md': 'both\n' }, text: '# Report\n\nKept both.' }, mrTurn('P-44')] } : {}),
-  });
+  const at = await claim('proof-race-pick', 'P-44', [PASSED], { hold: true, extra: hand.env });
   try {
     await until('the first turn', async () => exists(join(at.env.home, 'started-1')));
-    await upstream(at, conflict ? 'README.md' : 'other.txt', 'more\n');
+    await upstream(at, 'other.txt', 'more\n');
     await hand.arm();
     await writeFile(join(at.env.home, 'go-1'), '');
-    await at.settled(conflict ? 2 : 1);
+    await at.settled(1);
     assert.ok(await hand.done());
-    const held = await assertHeld(at, conflict ? /^The worktree is not on .* at a commit the factory left there/ : /^The branch .* does not hold the commit the factory made of iteration 1/);
+    const held = await assertHeld(at, /^The branch .* does not hold the commit the factory made of iteration 1/);
     const worktree = held.worktree!;
     const own = (await readFile(join(at.dir, 'own-commits'), 'utf8')).trim().split('\n');
     // The rebase's own commit is recorded, on the target and of the amended one's tree: made before it, and not at the branch.
     assert.deepEqual([own.length, git(worktree, 'rev-parse', `${own[1]}^{tree}`), git(worktree, 'rev-parse', `${own[1]}^`).trim()], [2, git(worktree, 'rev-parse', 'HEAD^{tree}'), git(at.origin, 'rev-parse', 'main').trim()]);
-    await assertUsersKept(at, held, 'Hand by hand', conflict ? own[0] : undefined); // the commit the stopped rebase left there
+    await assertUsersKept(at, held, 'Hand by hand');
   } finally {
     await stop(at.served);
   }
 });
 
-for (const conflict of [false, true]) test(`a commit put on the branch by hand while ${conflict ? 'a resolved conflict\'s continue' : 'the rebase'} has the worktree off it stays the branch's tip once that fails and is aborted, and nothing is delivered`, async () => {
-  const hand = await handAtPick(PICKED_ADVANCES);
-  const at = await claim(`proof-race-advanced-${conflict}`, 'P-49', [PASSED, PASSED], {
-    hold: true, extra: hand.env, gates: 2, ...(conflict ? { first: { 'README.md': 'hello world\n' }, turns: [mrTurn('P-49'), { write: { 'README.md': 'both\n' }, text: '# Report\n\nKept both.' }, { write: { 'src/a.ts': 'export const a = 2;\n' }, text: '# Report\n\nWent on.' }, mrTurn('P-49')] } : {}),
-  });
+test('the factory\'s commit amended by hand, its tree the same, as the abort of its rebase after a conflict ends: it is not taken back from the branch, a Retry holds the job over it, and it stays the branch\'s tip', async () => {
+  const hand = await byHandAt('proof-race-back', 'P-50', ' rebase --quit ', HAND_AMENDS);
+  const at = await claim('proof-race-back', 'P-50', [PASSED], { hold: true, extra: hand.env, first: { 'README.md': 'hello world\n' } });
   try {
     await until('the first turn', async () => exists(join(at.env.home, 'started-1')));
-    await upstream(at, conflict ? 'README.md' : 'other.txt', 'more\n');
+    await upstream(at, 'README.md', 'hello upstream\n');
     await hand.arm();
     await writeFile(join(at.env.home, 'go-1'), '');
-    let job = await at.settled(1);
+    const job = await at.settled(1);
+    assert.ok(await hand.done());
+    const worktree = job.worktree!;
+    const head = git(worktree, 'rev-parse', 'HEAD').trim();
+    assert.deepEqual([job.state, job.error], ['needs_human', { code: 'mr_failed', message: `MR preparation failed inside the factory: ${job.branch} holds ${head.slice(0, 12)}, which is not the factory's commit of iteration 1, so it was left there` }]);
+    // Of the reviewed tree on the base, as the factory's own: only its OID tells.
+    assert.deepEqual([git(worktree, 'rev-parse', 'HEAD^{tree}').trim(), git(worktree, 'rev-parse', 'HEAD^').trim()], [(await at.jobs.readMeta('app', 'P-50', 1)).commit_tree, job.base_commit]);
+    const retried = await runCli(at.env, ['retry', 'app', 'P-50']);
+    assert.equal(retried.code, 0, retried.stderr);
+    await until('the hold', async () => (await at.job()).error?.code === 'design_proof_required');
+    await at.settled(1);
+    const held = await assertHeld(at, /^The worktree is not on .* at a commit the factory left there/);
+    const own = (await readFile(join(at.dir, 'own-commits'), 'utf8')).trim().split('\n');
+    assert.deepEqual([git(worktree, 'rev-parse', 'HEAD').trim(), own.length], [head, 1]);
+    await assertUsersKept(at, held, 'Hand by hand', own[0]); // the commit the stopped rebase left there
+  } finally {
+    await stop(at.served);
+  }
+});
+
+test('a commit put on the branch by hand while the rebase has the worktree off it stays the branch\'s tip once that fails and is aborted, and nothing is delivered', async () => {
+  const hand = await handAtPick(PICKED_ADVANCES);
+  const at = await claim('proof-race-advanced', 'P-49', [PASSED], { hold: true, extra: hand.env });
+  try {
+    await until('the first turn', async () => exists(join(at.env.home, 'started-1')));
+    await upstream(at, 'other.txt', 'more\n');
+    await hand.arm();
+    await writeFile(join(at.env.home, 'go-1'), '');
+    const job = await at.settled(1);
     assert.ok(await hand.done());
     const worktree = job.worktree!;
     const own = (await readFile(join(at.dir, 'own-commits'), 'utf8')).trim().split('\n');
@@ -184,18 +208,9 @@ for (const conflict of [false, true]) test(`a commit put on the branch by hand w
     // The rebase made its commit; the user's sits on the one the rebase began at, and the worktree is back on the branch there.
     const left = (): string[] => [git(worktree, 'symbolic-ref', 'HEAD').trim(), git(worktree, 'rev-parse', 'HEAD').trim(), git(worktree, 'rev-parse', 'HEAD^').trim(), git(worktree, 'status', '--porcelain')];
     assert.deepEqual([own.length, left()], [2, [`refs/heads/${job.branch}`, head, own[0], '']]);
-    if (conflict) {
-      assert.deepEqual([job.state, job.error?.code], ['needs_human', 'mr_conflict']);
-      assert.match(job.error!.message, /the resolved files are saved in .*\. git rebase failed: .*The rebase was aborted\.$/s);
-      await assertUsersKept(at, job, 'Hand by hand', own[0]); // the commit the stopped rebase left there
-      // Told to go on, the job has its next iteration judged, and commits and resets nothing over it.
-      const said = await runCli(at.env, ['say', 'app', 'P-49', 'Go on.']);
-      assert.equal(said.code, 0, said.stderr);
-      job = await at.settled(2);
-    }
-    const held = await assertHeld(at, conflict ? /^The worktree is not on .* at a commit the factory left there/ : /^The branch .* does not hold the commit the factory made of iteration 1/);
-    assert.deepEqual(left(), [`refs/heads/${job.branch}`, head, own[0], conflict ? ' M src/a.ts\n' : '']);
-    if (!conflict) await assertUsersKept(at, held, 'Hand by hand');
+    const held = await assertHeld(at, /^The branch .* does not hold the commit the factory made of iteration 1/);
+    assert.deepEqual(left(), [`refs/heads/${job.branch}`, head, own[0], '']);
+    await assertUsersKept(at, held, 'Hand by hand');
   } finally {
     await stop(at.served);
   }

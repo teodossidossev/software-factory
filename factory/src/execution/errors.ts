@@ -1,5 +1,6 @@
 // The stop codes and the refusals of the job lifecycle: the
-// codes sf accept and sf retry take on, and the errors more than one part throws.
+// codes sf accept and sf retry take on, the errors more than one part throws, and the stops
+// of a cut-off MR preparation.
 import { FactoryError } from '../errors.js';
 import { internalError } from '../http.js';
 import type { Job } from '../jobs.js';
@@ -25,6 +26,18 @@ const RETRY_ORDER: readonly string[] = [
 // The guarded workflow stops (GUARDED_RETRY_STOPS) are not among them: their Retry is the workflow's.
 const retryRank = (code: string): number => (RETRY_ORDER.includes(code) ? RETRY_ORDER.indexOf(code) : RETRY_ORDER.length);
 export const MR_RETRY_CODES: readonly string[] = storedCodesWithAction('retry').filter((code) => !GUARDED_RETRY_STOPS.includes(code)).sort((a, b) => retryRank(a) - retryRank(b));
+
+const CUT_PREPARATION = {
+  mr_interrupted: 'The job was paused while its MR was being prepared; ',
+  mr_serve_restarted: 'sf serve restarted and the runner of the job had ended during MR preparation; ',
+} as const;
+
+// The stop of a job whose MR preparation was cut off, by a pause (control.ts) or with its runner
+// (start.ts), and what takes it on: no Retry after a conflict turn, as MR_RETRY_CODES says.
+export function cutPreparation(job: Pick<Job, 'workspace' | 'ticket' | 'mr_conflict_turn'>, code: keyof typeof CUT_PREPARATION): { code: string; message: string } {
+  const retry = job.mr_conflict_turn ? '' : `sf retry ${job.workspace} ${job.ticket} (the MR is prepared again, without a new review) or with `;
+  return { code, message: `${CUT_PREPARATION[code]}go on with ${retry}sf say (its iteration is reviewed again and a clean verdict prepares the branch again), or abort or reset the job.` };
+}
 
 // An error as an outcome's {code, message}; anything but a FactoryError is logged and kept generic.
 export function mrFailure(error: unknown): { code: string; message: string } {

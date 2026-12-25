@@ -2,15 +2,17 @@
 // sf serve, CLI and runner on a workflow claim: its attempt ends, the job stops as on classic, and Retry or
 // a message goes on from there on the frozen workflow. A commit that failed, a change to ready that failed,
 // a runner killed around them; a change that no reviewer has seen, found by the commit, with the runner
-// killed at each step of its way back to the review; a rebase conflict without the stock Say routes; and a
-// delivery whose result cannot be bound. A change asked for after a hand-over that did not succeed is
+// killed at each step of its way back to the review; a rebase conflict without the stock Say routes, and a
+// runner killed in it, with Retry and with a message after it; the messages of a cut's stops; and a delivery
+// whose result cannot be bound. A change asked for after a hand-over that did not succeed is
 // test/workflow-change-request.test.ts's.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { chmod, mkdir, readFile, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { describe, test } from 'node:test';
 import { pathToFileURL } from 'node:url';
+import { cutPreparation } from '../src/execution/errors.js';
 import { type Job, JobStore } from '../src/jobs.js';
 import { saveRegistry } from '../src/registry.js';
 import { lockPath } from '../src/runner.js';
@@ -320,6 +322,18 @@ describe('a change that no reviewer has seen, found by the commit', PARALLEL, ()
   });
 });
 
+// The messages of the stops of a cut-off MR preparation, whole: [any job's, one whose conflict turn ran].
+const CUT = {
+  mr_interrupted: [
+    `The job was paused while its MR was being prepared; go on with sf retry app ${T} (the MR is prepared again, without a new review) or with sf say (its iteration is reviewed again and a clean verdict prepares the branch again), or abort or reset the job.`,
+    'The job was paused while its MR was being prepared; go on with sf say (its iteration is reviewed again and a clean verdict prepares the branch again), or abort or reset the job.',
+  ],
+  mr_serve_restarted: [
+    `sf serve restarted and the runner of the job had ended during MR preparation; go on with sf retry app ${T} (the MR is prepared again, without a new review) or with sf say (its iteration is reviewed again and a clean verdict prepares the branch again), or abort or reset the job.`,
+    'sf serve restarted and the runner of the job had ended during MR preparation; go on with sf say (its iteration is reviewed again and a clean verdict prepares the branch again), or abort or reset the job.',
+  ],
+};
+
 describe('a rebase conflict at the commit', PARALLEL, () => {
   const resolved = { write: { 'README.md': 'hello both\n' }, text: 'Resolved.' };
   const HELD = { write: { 'README.md': 'hello mine\n' }, text: 'Report', startFile: 'started', waitFile: 'go' };
@@ -344,23 +358,63 @@ describe('a rebase conflict at the commit', PARALLEL, () => {
     await writeFile(join(w.env.home, 'go'), '');
   }
 
-  test('a frozen workflow without the stock Say routes of a conflict, its runner killed while the rebase stands there: Retry commits from the base again, and the conflict turn resolves it', TIMEOUT, async () => {
-    await run('delivery-conflict', { origin: true, turns: [HELD, TEXT, resolved, TEXT], beforeStart: async (env) => fault(env, 'event:base_preparation', 'kill') }, async (w) => {
-      await conflicts(w);
-      await killed(w, 1);
-      await restart(w);
-      const { job: { branch } } = await settled(w, 'mr_serve_restarted');
-      // A Retry refused for the branch leaves the rebase as it stands.
-      const rebase = git(worktreeOf(w.env, T), 'status');
-      assert.match(rebase, /rebase in progress/);
-      git(w.repo, 'checkout', '-q', '--ignore-other-worktrees', branch);
-      assert.equal((await runCli(w.env, ['retry', 'app', T])).code, 1);
-      assert.equal(git(worktreeOf(w.env, T), 'status'), rebase);
-      git(w.repo, 'switch', '-q', 'main');
+  // The runner killed while its rebase stands on the conflict, and sf serve started again: the job at its stop,
+  // whose message names what takes it on. words: a command that is refused for the branch, which the user's
+  // checkout has meanwhile, and leaves the rebase as it stands.
+  async function cutInRebase(w: World, words: string[]): Promise<Job> {
+    await conflicts(w);
+    await killed(w, 1);
+    await restart(w);
+    const { job } = await settled(w, 'mr_serve_restarted');
+    assert.equal(job.error!.message, CUT.mr_serve_restarted[0]);
+    const rebase = git(worktreeOf(w.env, T), 'status');
+    assert.match(rebase, /rebase in progress/);
+    git(w.repo, 'checkout', '-q', '--ignore-other-worktrees', job.branch);
+    assert.equal((await runCli(w.env, words)).code, 1);
+    assert.equal(git(worktreeOf(w.env, T), 'status'), rebase);
+    git(w.repo, 'switch', '-q', 'main');
+    return job;
+  }
+  const CUT_IN_REBASE = async (env: Env): Promise<void> => fault(env, 'event:base_preparation', 'kill');
+
+  test('a frozen workflow without the stock Say routes of a conflict, its runner killed while the rebase stands there: Retry commits from the base again, and the Fix resolves it', TIMEOUT, async () => {
+    await run('delivery-conflict', { origin: true, turns: [HELD, TEXT, resolved, TEXT], beforeStart: CUT_IN_REBASE }, async (w) => {
+      const { branch } = await cutInRebase(w, ['retry', 'app', T]);
       await retry(w);
       const { job, checkpoint } = await settled(w);
-      assert.deepEqual([job.iteration, git(w.repo, 'show', `${branch}:README.md`), (await ran(w)).reviews, attemptsOf(checkpoint, 'commit')], [2, 'hello both\n', 2, ['interrupted', 'completed', 'completed']]);
+      assert.deepEqual([job.iteration, git(w.repo, 'show', `${branch}:README.md`), (await ran(w)).reviews, attemptsOf(checkpoint, 'commit')], [2, 'hello both\n', 2, ['interrupted', 'interrupted', 'completed']]);
     });
+  });
+
+  test('the same cut, then a message: the rebase is aborted before its turn starts, or the message is refused; the turn\'s iteration is reviewed, and the next commit sends the Fix', TIMEOUT, async () => {
+    const goesOn = { write: { 'b.txt': 'b\n' }, text: 'Went on.', startFile: 'on-started', waitFile: 'on-go' };
+    await run('delivery-conflict-said', { origin: true, turns: [HELD, TEXT, goesOn, TEXT, resolved, TEXT], beforeStart: CUT_IN_REBASE }, async (w) => {
+      const go = ['say', 'app', T, 'Go on.'];
+      const stopped = await cutInRebase(w, go);
+      const worktree = worktreeOf(w.env, T);
+      // An abort that fails, on an index.lock left behind: refused, with nothing written.
+      const lock = git(worktree, 'rev-parse', '--git-path', 'index.lock').trim();
+      await writeFile(lock, '');
+      assert.equal((await runCli(w.env, go)).code, 1);
+      await rm(lock);
+      assert.deepEqual([await jobOf(w), await exists(join(w.env.home, 'on-started'))], [stopped, false]);
+      await sf(w, ...go);
+      await until('the message\'s turn', () => exists(join(w.env.home, 'on-started')));
+      // The turn finds the reviewed change on the branch, as after the abort: no rebase, no marker.
+      assert.doesNotMatch(git(worktree, 'status'), /rebase in progress/);
+      assert.deepEqual([git(worktree, 'symbolic-ref', '--short', 'HEAD').trim(), await readFile(join(worktree, 'README.md'), 'utf8')], [stopped.branch, 'hello mine\n']);
+      await writeFile(join(w.env.home, 'on-go'), '');
+      const { job } = await settled(w);
+      const task = await readFile(join(w.repo, '.software-factory', `${T}.md`), 'utf8');
+      assert.deepEqual(task.split('\n').filter((line) => line.startsWith('## Fix ')), ['## Fix 2: Conflict']);
+      assert.deepEqual([job.iteration, (await ran(w)).reviews, git(w.repo, 'show', `${job.branch}:README.md`), git(w.repo, 'show', `${job.branch}:b.txt`)], [3, 3, 'hello both\n', 'b\n']);
+    });
+  });
+
+  test('the two stops of a cut-off MR preparation say what takes the job on, without a Retry after a conflict turn, which refuses it', () => {
+    for (const code of ['mr_interrupted', 'mr_serve_restarted'] as const) {
+      assert.deepEqual([false, true].map((mr_conflict_turn) => cutPreparation({ workspace: 'app', ticket: T, mr_conflict_turn }, code)), CUT[code].map((message) => ({ code, message })));
+    }
   });
 
   test('the same workflow, and the turn leaves its markers: the job stops, and a message goes on', TIMEOUT, async () => {

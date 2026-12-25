@@ -399,6 +399,14 @@ On 2026-12-12, the user approved the Part 3 and Parts 4–5 splits and their rec
 > - **Sensitive paths.** The factory's own sensitive paths always count, whatever a file says.
 > - **What has no place there.** `SF_REVIEW=off`, because the quality floor asks for a review.
 
+> Amendment 2026-12-25: A conflict met at the commit is a Fix on the target too (SF-472-2).
+>
+> - **One way for a conflict.** When the rebase at Commit conflicts on the workflow engine, the factory aborts it, puts the reviewed change back on its base and gives the conflict to the Implementer as the Fix `Conflict`, in a worktree that stands on the target. This holds with `test_merged` and without, and for a part that is built on another ticket. It replaces the turn inside the rebase, in the delivery exception of "Snapshot and restart" above and where SF-538's amendment leaves a conflict to Commit's conflict turn.
+> - **A design proof.** A run that needs one goes the same way. Its commit is taken back only when its exact OID stands in the job's `own-commits`; any other commit stays on the branch and stops the job. The next iteration gets a design review of its own.
+> - **A worktree that may not move.** The job stops with the files and the reason, nothing committed, the change on its base again. The turn inside the rebase took such a conflict too; this is narrower.
+> - **A cut.** A runner that ends on the way leaves a Retry at worst, never a Restart: Commit begins again, or the saved Fix goes on. A message works as well, except while the Fix's entry into the workflow is staged and not applied.
+> - **What stays.** The classic engine and the runs pinned to it, a part's move onto its base, and the recovery of an automatic landing. A job that is inside the old turn when the version changes still ends in it; no new job enters it, and its code goes next.
+
 ## Consequences
 
 - Part 2's tickets (workflow files, overrides and snapshot, the evaluator, parallel groups and

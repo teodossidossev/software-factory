@@ -1,7 +1,8 @@
 // What a reviewer's attempt of an iteration reads (ReviewsPart's Claude review and Codex gate): the
-// iteration's material, the factory's copy of the Task file, and the skills its job recorded.
+// iteration's material, the factory's copy of the Task file, and the skills its job recorded; and the
+// user's messages (messagesUpTo), which the other sessions that read an iteration get by the same rule.
 import { workspaceDecisionDocs } from '../decisions.js';
-import { jobUserMessages } from '../job-stream.js';
+import { jobUserMessages, type UserMessage } from '../job-stream.js';
 import type { Job, JobStore } from '../jobs.js';
 import { type DeltaReads, deltaMaterial } from '../review-delta.js';
 import { type RecordedSkills, reviewerSkills, type ReviewInput } from '../review.js';
@@ -31,6 +32,13 @@ async function reviewTask(jobs: JobStore, job: Job): Promise<string> {
   return task;
 }
 
+// The user's messages a session that reads the job's iteration gets, a reviewer's, the last review, an
+// own step or the simplification pass: every one sent up to and including that iteration, oldest first.
+// None for a job without an events file; one whose events cannot be read throws.
+export async function messagesUpTo(jobs: JobStore, { workspace, ticket, iteration }: Job): Promise<UserMessage[]> {
+  return (await jobUserMessages(jobs, workspace, ticket)).filter((message) => message.iteration <= iteration);
+}
+
 // The material of a review of the job's last iteration in its worktree, the factory's copy of the Task
 // file, and the skills of role by its list the job's start recorded; testCommand: the workspace has a
 // test command as the registry holds it now (one that cannot be resolved has none).
@@ -50,8 +58,7 @@ export async function reviewAttemptInput(deps: ReviewInputDeps, job: Job, worktr
     rules: await readJobRules(jobs.dir(name, ticket)), testCommand: (await settings.resolve(name).catch(() => undefined))?.testCommand !== undefined,
     // The workspace's decision documents as they are in the job's worktree.
     decision_docs: await workspaceDecisionDocs(name, worktree),
-    // Every message sent up to and including the reviewed iteration.
-    userMessages: (await jobUserMessages(jobs, name, ticket)).filter((message) => message.iteration <= iteration),
+    userMessages: await messagesUpTo(jobs, job),
     // The Task check's open notes as the Implementer got them at the job's launch.
     checkNotes: await readCheckNotes(jobs.dir(name, ticket)),
     ...(await deltaOf()),

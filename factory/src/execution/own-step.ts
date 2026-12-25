@@ -41,6 +41,7 @@ import { goesToFix, OWN_STEP_HANDLER, type Step } from '../workflow-schema.js';
 import { publishHold } from './agent-holds.js';
 import { journaledLaunch } from './continuation-journal.js';
 import type { JobStorePort, LivePort, LockPort, SettingsPort } from './ports.js';
+import { messagesUpTo } from './review-attempt-input.js';
 import { reviewRedactor, sessionDenials } from './review-denials.js';
 import { type ClaudeSettings, recordOwnStep } from './review-result-hooks.js';
 import type { ReviewsControl, ReviewsTurns } from './reviews.js';
@@ -441,12 +442,13 @@ export class OwnStep {
       if (task === undefined) {
         throw new Error(`the job has no copy of ${TASK_DIR}/${ticket}.md`);
       }
-      const [{ patch }, meta, skills] = await Promise.all([
+      const [{ patch }, meta, skills, userMessages] = await Promise.all([
         store.jobs.readIteration(workspace, ticket, iteration), store.jobs.readMeta(workspace, ticket, iteration), jobSkills(config.stateDir, store.jobs.eventsPath(workspace, ticket)),
+        messagesUpTo(store.jobs, job),
       ]);
       const method = await skillsMethod(skills.folder, (Object.hasOwn(skills.steps, step.id) ? skills.steps[step.id] : step.skills) ?? []);
       const fix = goesToFix(step);
-      outcome = await runLastReview(ownStepPrompt({ ticket, iteration, task, patch, patchTruncated: meta.patch_truncated, method, step: step.id, fix }), {
+      outcome = await runLastReview(ownStepPrompt({ ticket, iteration, task, patch, patchTruncated: meta.patch_truncated, method, userMessages, step: step.id, fix }), {
         cwd: worktree, claudePath: config.claudePath, sandbox: config.sandbox, model, effort, maxTurns, signal: running.controller.signal,
         pathDenials: (sessionTmp) => sessionDenials(settings, job, worktree, sessionTmp), ...launch,
       }, { timeoutMs, noun: 'own step' });

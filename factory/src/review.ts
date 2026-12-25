@@ -16,7 +16,7 @@ import { type ClaudeTmp, makeSessionTmp, removeSessionTmp } from './host-tmp.js'
 import type { UserMessage } from './job-stream.js';
 import type { FileChange, GateRecord, ReviewRecord } from './jobs.js';
 import { type FixItem, fixItemLine, LEDGER_REF, type LedgerEntry, SCOPE_PROBLEM, SENSITIVE_PROBLEM, settledLines } from './ledger.js';
-import { handbookSection, userDecisionLines } from './prompts.js';
+import { handbookSection, USER_DECISIONS_RULE, userDecisionLines } from './prompts.js';
 import { acceptedLines, type DeltaMaterial, deltaLines, OUTSIDE_DELTA, OUTSIDE_DELTA_DESCRIPTION } from './review-delta.js';
 import { ENV_FILE_RULES } from './rules.js';
 import { type PathDenials, type SandboxDenials, withSandboxDenials } from './sandbox-denials.js';
@@ -253,7 +253,7 @@ export function reviewBody(input: ReviewInput): string[] {
     ...(input.testCommand === true ? [TEST_COMMAND_REVIEW_LINE] : []),
     `- Review the change against the Task file (${TASK_DIR}/${ticket}.md, below), its \`## Review brief\` section when it has one, and the repository standards: AGENTS.md, CLAUDE.md and the docs you find.`,
     ...(rules !== '' ? ['- A review item that is a rule violation names the rule\'s file (and heading) in `problem`.'] : []),
-    '- The user\'s messages to the job (<user_decisions>, below) are the user\'s decisions: where one and the Task file disagree, the message wins, and a later message wins over an earlier one. A change that does what a message asked is not an item, nor is a Task requirement the message replaced; a message the change does not follow is one, citing the message in problem.',
+    `${USER_DECISIONS_RULE} A change that does what a message asked is not an item, nor is a Task requirement the message replaced; a message the change does not follow is one, citing the message in problem.`,
     ...(checkNotes !== '' ? [CHECK_NOTES_REVIEW_LINE] : []),
     '- Follow the review rules below (the Handbook\'s).',
     '- Give every item a severity:',

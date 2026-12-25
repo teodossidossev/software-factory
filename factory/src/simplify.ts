@@ -1,14 +1,16 @@
 // The simplification pass: reviewers add, nobody removes. Once per job, after the deciding
 // clean verdict of a job that had review fixes, a fresh read-only Agent SDK query() (the review's
 // tools, isolation and sandbox, src/review.ts) reads the Task file without its Fix sections, the
-// final Patch, the findings ledger and the files each Fix section's iteration changed, and names
+// user's messages to the job, the final Patch, the findings ledger and the files each Fix section's iteration changed, and names
 // what in the change exists only to satisfy a review item and is not needed for the Task. Never
 // what a fixed blocker entry needed: the prompt says so, and the factory drops a suggestion that
 // names one (guardSuggestions). Knows nothing about job states; the Execution applies the outcome.
 import * as z from 'zod/v4';
 import { fixHeadings } from './fix-history.js';
+import type { UserMessage } from './job-stream.js';
 import { LEDGER_ID, type LedgerEntry, nextNumber, SIMPLIFIER, stopMessage } from './ledger.js';
 import { fileSections } from './patch.js';
+import { USER_DECISIONS_RULE, userDecisionLines } from './prompts.js';
 import { cutBuffer, MAX_REVIEW_PATCH_BYTES, oneLine, type ReviewOptions, runStructuredSession, type StructuredOutcome } from './review.js';
 import { omittedLines, SKILL_BLOCKS_LINE } from './skills.js';
 import { TASK_DIR } from './task-file.js';
@@ -58,6 +60,9 @@ export interface SimplifyInput {
   // The text of the skills the job's workflow names at the step (src/last-review.ts's skillsMethod), and
   // the skill files left out of it; absent: the pass follows none.
   method?: { text: string; omitted: string[] };
+  // The user's messages to the job up to and including this iteration (messagesUpTo of
+  // src/execution/review-attempt-input.ts); without one the prompt says nothing of them.
+  userMessages?: UserMessage[];
 }
 
 // The Task file up to its first `## Fix N` heading outside a backtick or tilde fence, a pointer
@@ -108,9 +113,10 @@ function entryLine(entry: LedgerEntry): string {
 }
 
 // The prompt of the pass: the question, the rules (above all: never undo a fixed blocker), the step's
-// skills when it has any, then the Task file without its Fix sections, the ledger, the files of each Fix section and the final Patch.
+// skills when it has any, then the Task file without its Fix sections, the user's messages when there
+// are any, the ledger, the files of each Fix section and the final Patch.
 export function simplifyPrompt(input: SimplifyInput): string {
-  const { ticket } = input;
+  const { ticket, userMessages = [] } = input;
   const protectedIds = input.ledger.filter(isFixedBlocker).map((entry) => entry.id);
   const paths = protectedPaths(input.ledger);
   const cut = input.patch.length > MAX_REVIEW_PATCH_BYTES;
@@ -131,6 +137,7 @@ export function simplifyPrompt(input: SimplifyInput): string {
     `- Never propose removing or weakening anything a \`fixed\` blocker entry of the ledger needed, security above all${protectedIds.length > 0 ? ` (here: ${protectedIds.join(', ')})` : ''}. When in doubt, leave it.`,
     ...(paths.length > 0 ? [`- Suggest nothing in a file a fixed blocker entry is about (${paths.join(', ')}): the factory withholds any suggestion on such a path, and any that names a fixed blocker id.`] : []),
     '- Keep what the Task\'s goal, its `## Acceptance` and any blocker or major entry still valid need: a guard against a real risk of this change stays, a guard against a risk the change does not have may go.',
+    ...(userMessages.length > 0 ? [`${USER_DECISIONS_RULE} What a message asked for is needed: never propose removing it.`] : []),
     '- Suggest removals and simplifications only: defensive code for cases that cannot happen here, duplicate checks, tests of the same thing many times over, options nothing uses, abstractions with one use. No new features, no style or naming changes, no rewrites of code the fixes did not add.',
     '- Each suggestion: the path, what to remove or simplify, why it is not needed, about how many lines it saves, and the ledger ids of the items whose fixes added it.',
     '- Return no suggestion when everything the fixes added is needed; that is a good answer.',
@@ -140,6 +147,7 @@ export function simplifyPrompt(input: SimplifyInput): string {
     withoutFixSections(input.task).trimEnd(),
     '</task_file>',
     '',
+    ...(userMessages.length > 0 ? ['<user_decisions>', ...userDecisionLines(userMessages), '</user_decisions>', ''] : []),
     '<ledger>',
     ...(input.ledger.length > 0 ? input.ledger.map(entryLine) : ['None.']),
     '</ledger>',

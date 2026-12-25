@@ -1,7 +1,7 @@
 // The fixed block the factory appends to every prompt it sends to the Implementer: the factory's
 // rules and the Report template, which the Implementer cannot read anywhere else; and the prompts
 // of the MR text turn and the conflict turn at Clean; the Task check's prompt; the user's messages
-// as a reviewer's prompt holds them.
+// as the prompts of the sessions that read a change hold them.
 import type { CheckChain, PreparedPoint } from './builds-on.js';
 import { checkDecisionLines, type DecisionDocs } from './decisions.js';
 import type { UserMessage } from './job-stream.js';
@@ -325,7 +325,12 @@ function cutText(text: string, limit: number): string {
   return `${text.slice(0, end)}…`;
 }
 
-// The lines inside a reviewer's <user_decisions> (src/review.ts): one <user_message> per message,
+// The rule on <user_decisions> of every prompt that holds it, a line's first sentence: the reviewers'
+// (src/review.ts), the last review's and an own step's (src/last-review.ts) and the simplification
+// pass's (src/simplify.ts) each go on with what it means for them.
+export const USER_DECISIONS_RULE = "- The user's messages to the job (<user_decisions>, below) are the user's decisions: where one and the Task file disagree, the message wins, and a later message wins over an earlier one.";
+
+// The lines inside those prompts' <user_decisions>: one <user_message> per message,
 // oldest first, each text cut to MAX_USER_MESSAGE_CHARS; the newest messages whose texts fit in
 // MAX_USER_DECISIONS_CHARS (the newest always), after a line counting the older ones left out;
 // "None." without messages. Every "</user_" in a text, in any case, is written "<\/user_", so a

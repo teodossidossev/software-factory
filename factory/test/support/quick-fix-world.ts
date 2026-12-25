@@ -40,6 +40,8 @@ export interface Options {
   lastReview?: boolean;
   // The first delivery's turns, each an iteration but the last (the MR text), in place of one.
   delivery?: unknown[];
+  // The workspace's settings file, saved before the job starts.
+  overlay?: string;
 }
 
 // A job of workspace app brought to its first finished state by a workflow claim, its runner ended.
@@ -56,6 +58,10 @@ export async function finished(name: string, state: Finished, options: Options =
     await writeFile(join(skill, 'SKILL.md'), '---\nname: team-review\ndescription: How the team reads a change.\n---\n# Team review\n\nRead every changed line.\n');
   }
   await saveRegistry({ workspaces: { app: { read_checkout: repo, work_checkout: repo, test_command: options.command ?? 'echo all tests passed', ...(options.lastReview === true ? { last_review_skill: skill } : {}) } } }, env.config);
+  if (options.overlay !== undefined) {
+    await mkdir(join(env.config, 'workflows'), { recursive: true });
+    await writeFile(join(env.config, 'workflows', 'app.yaml'), options.overlay);
+  }
   await putTask(env, repo, T, TITLE, `main\nscope: [${options.scope ?? 'README.md'}]`);
   const delivery = options.delivery ?? [turn('reader'), PREPARED];
   await script(env, [...delivery, ...(options.turns ?? [turn('fix'), PREPARED])]);

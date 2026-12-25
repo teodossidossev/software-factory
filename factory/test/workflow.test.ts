@@ -2779,9 +2779,10 @@ async function limitConfig(env: Record<string, string>, file = ''): Promise<Conf
   await writeFile(path, file);
   const merged: NodeJS.ProcessEnv = { ...env };
   loadEnvFile(merged, path);
-  const number = (name: string, fallback: number): number => Number(merged[name] ?? fallback);
+  const number = (name: string, fallback: number): number => Number(merged[name] || fallback);
   return {
-    ...BOTH, maxTurns: number('SF_MAX_TURNS', 150), turnLimitContinues: number('SF_TURN_LIMIT_CONTINUES', 1), reviewMaxTurns: number('SF_REVIEW_MAX_TURNS', 60),
+    ...BOTH, quickFixMaxLines: number('SF_QUICK_FIX_MAX_LINES', 30), quickFixMaxFiles: number('SF_QUICK_FIX_MAX_FILES', 2), toolStallMin: number('SF_TOOL_STALL_MIN', 10),
+    maxTurns: number('SF_MAX_TURNS', 150), turnLimitContinues: number('SF_TURN_LIMIT_CONTINUES', 1), reviewMaxTurns: number('SF_REVIEW_MAX_TURNS', 60),
     maxIterations: number('SF_MAX_ITERATIONS', 3), gateMaxRounds: number('SF_GATE_MAX_ROUNDS', 5), gateMaxTokens: number('SF_GATE_MAX_TOKENS', 5_000_000), sources: settingSources(merged),
   };
 }
@@ -2791,6 +2792,10 @@ async function claimed(config: Config, overlay?: string): Promise<{ bytes: Buffe
 }
 const TURN_LIMITS = ['implementer_max_turns', 'implementer_turn_limit_continues', 'review_max_turns'] as const;
 const REVIEW_LIMITS = ['stalled_review_rounds', 'stalled_gate_rounds', 'gate_token_budget'] as const;
+// The size of a quick fix and the minutes of a hung command, which the template leaves to the factory's own.
+const WORK_LIMITS = ['quick_fix_max_lines', 'quick_fix_max_files', 'tool_stall_minutes'] as const;
+const FACTORY_WORK = { quick_fix_max_lines: 30, quick_fix_max_files: 2, tool_stall_minutes: 10 };
+const workLimits = ({ workflow: { limits } }: WorkflowSnapshotV1): unknown[] => WORK_LIMITS.map((name) => limits[name]);
 const turnLimits = ({ workflow: { limits } }: WorkflowSnapshotV1): unknown[] => TURN_LIMITS.map((name) => limits[name]);
 const reviewLimits = ({ workflow: { limits } }: WorkflowSnapshotV1): unknown[] => REVIEW_LIMITS.map((name) => limits[name]);
 
@@ -2809,17 +2814,17 @@ test('a workflow claim freezes each turn limit on its own: the overlay\'s, else 
     const { payload } = await claimed(await limitConfig(env, file), overlay === undefined ? undefined : limitsOverlay(overlay));
     assert.deepEqual([turnLimits(payload), payload.resolved_limits], [expected, LIMIT_NAMES], what);
   }
-  // The other limits stay the template's.
+  // The other limits stay the template's, and the factory's where it states none.
   const { workflow: classic } = await loadWorkflow('demo', await settings());
   const { payload } = await claimed(await limitConfig(smoke));
-  assert.deepEqual(payload.workflow.limits, { ...classic.limits, implementer_max_turns: 40, review_max_turns: 30 });
+  assert.deepEqual(payload.workflow.limits, { ...classic.limits, ...FACTORY_WORK, implementer_max_turns: 40, review_max_turns: 30 });
   // A classic claim: the limits as merged, no key, the digest the settings do not touch.
   const plain = await prepare({ config: await limitConfig(smoke) });
   assert.deepEqual([turnLimits(plain.payload), Object.hasOwn(plain.payload, 'resolved_limits'), plain.digest], [[150, 1, 60], false, (await prepare()).digest]);
 });
 
-test('a workflow claim freezes each limit of the reviews on its own: the file\'s, else an explicit setting (the environment file\'s too), else the template\'s; the budget\'s two numbers never come from two sources; the claim names all six limits', async () => {
-  assert.deepEqual([...LIMIT_NAMES], ['stalled_review_rounds', 'stalled_gate_rounds', 'implementer_max_turns', 'implementer_turn_limit_continues', 'review_max_turns', 'gate_token_budget']);
+test('a workflow claim freezes each limit of the reviews on its own: the file\'s, else an explicit setting (the environment file\'s too), else the template\'s; the budget\'s two numbers never come from two sources; the claim names all nine limits', async () => {
+  assert.deepEqual([...LIMIT_NAMES], ['stalled_review_rounds', 'stalled_gate_rounds', 'implementer_max_turns', 'implementer_turn_limit_continues', 'review_max_turns', 'gate_token_budget', ...WORK_LIMITS]);
   const set = { SF_MAX_ITERATIONS: '8', SF_GATE_MAX_ROUNDS: '7', SF_GATE_MAX_TOKENS: '9000' };
   for (const [what, env, file, overlay, expected] of [
     ['nothing set: the template\'s', {}, '', undefined, [3, 5, budgetOf(5_000_000)]],
@@ -2844,6 +2849,74 @@ test('a workflow claim freezes each limit of the reviews on its own: the file\'s
   // A classic claim: the template's as merged, the settings apart.
   const plain = await prepare({ config: await limitConfig(set) });
   assert.deepEqual([reviewLimits(plain.payload), plain.digest], [[3, 5, budgetOf(5_000_000)], (await prepare()).digest]);
+});
+
+test('a file\'s quick fix sizes and minutes of a hung command: each alone and with the others, in a settings file and in a template alike; what is outside their bounds, a text or a fraction is refused at its line; 0 minutes is a number', async () => {
+  const { workflow: classic } = await loadWorkflow('demo', await settings());
+  assert.deepEqual(WORK_LIMITS.map((name) => Object.hasOwn(classic.limits, name)), [false, false, false]);
+  const loaded = async (limits: string) => {
+    const { workflow, overlayLimits } = await loadWorkflow('demo', await settings(limitsOverlay(limits)));
+    return [workflow.limits, overlayLimits];
+  };
+  const template = (limits: string): string => mini([A]).replace('codex_tokens: null}', `codex_tokens: null, ${limits}}`);
+  for (const [field, value] of [
+    ['quick_fix_max_lines', 60], ['quick_fix_max_lines', 1], ['quick_fix_max_lines', 100_000], ['quick_fix_max_files', 4], ['quick_fix_max_files', 1], ['quick_fix_max_files', 100_000],
+    ['tool_stall_minutes', 25], ['tool_stall_minutes', 0], ['tool_stall_minutes', 60],
+  ] as const) {
+    assert.deepEqual(await loaded(`${field}: ${value}`), [{ ...classic.limits, [field]: value }, [field]]);
+    assert.equal(buildWorkflow('mini', template(`${field}: ${value}`)).workflow.limits[field], value);
+  }
+  const three = { quick_fix_max_lines: 60, quick_fix_max_files: 4, tool_stall_minutes: 25 };
+  assert.deepEqual((await loaded('tool_stall_minutes: 25, review_max_turns: 12, quick_fix_max_files: 4, quick_fix_max_lines: 60'))[0], { ...classic.limits, ...three, review_max_turns: 12 });
+  const size = [['0', 'Must be at least 1.'], ['100001', 'Must be at most 100000.'], ['"60"', 'Expected number.'], ['2.5', 'Expected int.'], ['null', 'Expected number.']] as const;
+  for (const [field, refused] of [
+    ['quick_fix_max_lines', size], ['quick_fix_max_files', size],
+    ['tool_stall_minutes', [['-1', 'Must be at least 0.'], ['61', 'Must be at most 60.'], ['2.5', 'Expected int.'], ['"25"', 'Expected number.'], ['null', 'Expected number.']]],
+  ] as const) {
+    for (const [value, message] of refused) {
+      const text = limitsOverlay(`${field}: ${value}`);
+      assert.deepEqual(await failure(async () => loadWorkflow('demo', await settings(text))), [`workflows/demo.yaml:${at(text, field)}: limits.${field}: ${message}`], text);
+      const own = template(`${field}: ${value}`);
+      assert.deepEqual(await failure(() => buildWorkflow('mini', own)), [`mini.yaml:${at(own, field)}: limits.${field}: ${message}`], own);
+    }
+  }
+  const options = workflowJsonSchema().oneOf as Array<{ properties: { limits: { properties: Record<string, unknown> } } }>;
+  const bounds = (minimum: number, maximum: number) => ({ type: 'integer', minimum, maximum });
+  assert.deepEqual(options.map(({ properties: { limits } }) => WORK_LIMITS.map((name) => limits.properties[name])), Array(2).fill([bounds(1, 100_000), bounds(1, 100_000), bounds(0, 60)]));
+});
+
+test('a workflow claim freezes the quick fix sizes and the minutes of a hung command, each on its own: the own file\'s, the shared one\'s, an explicit setting (the environment file\'s and 0 too), the template\'s, the factory\'s; a Config without them counts as 30, 2 and 10', async () => {
+  const set = { SF_QUICK_FIX_MAX_LINES: '50', SF_QUICK_FIX_MAX_FILES: '5', SF_TOOL_STALL_MIN: '15' };
+  const extending = (limits: string): string => limitsOverlay(limits, 'shared');
+  for (const [what, env, file, root, expected] of [
+    ['nothing set: the factory\'s own', {}, '', await settings(), [30, 2, 10]],
+    ['the settings', set, '', await settings(), [50, 5, 15]],
+    ['the environment file\'s, 0 minutes too', {}, 'SF_QUICK_FIX_MAX_LINES=70\nSF_QUICK_FIX_MAX_FILES=7\nSF_TOOL_STALL_MIN=0\n', await settings(), [70, 7, 0]],
+    ['one of the environment file\'s', {}, 'SF_QUICK_FIX_MAX_FILES=7\n', await settings(), [30, 7, 10]],
+    ['empty settings', { SF_QUICK_FIX_MAX_LINES: '', SF_TOOL_STALL_MIN: '' }, '', await settings(), [30, 2, 10]],
+    ['the own file\'s lines beside the settings', set, '', await settings(limitsOverlay('quick_fix_max_lines: 60')), [60, 5, 15]],
+    ['the own file\'s files beside the settings', set, '', await settings(limitsOverlay('quick_fix_max_files: 4')), [50, 4, 15]],
+    ['the own file\'s 0 minutes over a setting', set, '', await settings(limitsOverlay('tool_stall_minutes: 0')), [50, 5, 0]],
+    ['the factory\'s own numbers in the file', set, '', await settings(limitsOverlay('quick_fix_max_lines: 30, quick_fix_max_files: 2, tool_stall_minutes: 10')), [30, 2, 10]],
+    ['the shared file\'s', set, '', await sharing(limitsOverlay('quick_fix_max_lines: 60, tool_stall_minutes: 25')), [60, 5, 25]],
+    ['the own file over the shared one', set, '', await sharing(limitsOverlay('quick_fix_max_lines: 60, quick_fix_max_files: 4'), extending('quick_fix_max_lines: 1')), [1, 4, 15]],
+    ['an own file that leaves the shared one', set, '', await sharing(limitsOverlay('quick_fix_max_lines: 60'), 'schema_version: 1\nextends: classic\n'), [50, 5, 15]],
+  ] as const) {
+    const { payload } = parseSnapshot(await prepareWorkflowSnapshot(WORKSPACE, await limitConfig(env, file), taskText(), undefined, root, CLAIM), 'workflow');
+    assert.deepEqual([workLimits(payload), turnLimits(payload), reviewLimits(payload), payload.resolved_limits], [expected, [150, 1, 60], [3, 5, budgetOf(5_000_000)], LIMIT_NAMES], what);
+  }
+  // A template that states them: over the factory's own, under an explicit setting.
+  const { limits } = (await loadWorkflow('demo', await settings())).workflow;
+  const stated = { ...limits, quick_fix_max_lines: 9, quick_fix_max_files: 8, tool_stall_minutes: 0 };
+  const from = async (env: Record<string, string>) => resolveLimits(stated, [], await limitConfig(env)).slice(-3).map(({ value, source }) => [value, source]);
+  assert.deepEqual([await from({}), await from({ SF_QUICK_FIX_MAX_FILES: '5' })], [[[9, 'template'], [8, 'template'], [0, 'template']], [[9, 'template'], [5, 'environment'], [0, 'template']]]);
+  // A Config written by hand without the three, and one with 0 minutes.
+  const { quickFixMaxLines: _lines, quickFixMaxFiles: _files, toolStallMin: _minutes, ...bare } = await limitConfig({});
+  assert.deepEqual(workLimits((await claimed(bare as Config)).payload), [30, 2, 10]);
+  assert.deepEqual(workLimits((await claimed({ ...bare, toolStallMin: 0 } as Config)).payload), [30, 2, 0]);
+  // A classic claim: none of them, the settings apart.
+  const plain = await prepare({ config: await limitConfig(set) });
+  assert.deepEqual([workLimits(plain.payload), plain.digest], [[undefined, undefined, undefined], (await prepare()).digest]);
 });
 
 test('limits.technical_failure_retries: 0 to 3 in a template and in a settings file, any other value refused at its line; a claim freezes it beside resolved_limits, and none without it; 1 is the default', async () => {
@@ -2878,10 +2951,11 @@ test('resolveLimits: each limit with its source; a limit the template omits take
     { field: 'stalled_review_rounds', value: 3, source: 'default' }, { field: 'stalled_gate_rounds', value: 6, source: 'template' },
     { field: 'implementer_max_turns', value: 40, source: 'environment' }, { field: 'implementer_turn_limit_continues', value: 2, source: 'template' }, { field: 'review_max_turns', value: 60, source: 'default' },
     { field: 'gate_token_budget', value: budgetOf(5_000_000), source: 'default' },
+    { field: 'quick_fix_max_lines', value: 30, source: 'default' }, { field: 'quick_fix_max_files', value: 2, source: 'default' }, { field: 'tool_stall_minutes', value: 10, source: 'default' },
   ]);
   const { sources: _sources, ...sourceless } = config;
   assert.deepEqual(resolveLimits({ ...omitted, implementer_max_turns: 9, review_max_turns: 8, gate_token_budget: budgetOf(7, 8) }, ['review_max_turns', 'gate_token_budget'], sourceless).map(({ value, source }) => [value, source]), [
-    [3, 'default'], [5, 'default'], [9, 'template'], [1, 'default'], [8, 'overlay'], [budgetOf(7, 8), 'overlay'],
+    [3, 'default'], [5, 'default'], [9, 'template'], [1, 'default'], [8, 'overlay'], [budgetOf(7, 8), 'overlay'], [30, 'default'], [2, 'default'], [10, 'default'],
   ]);
 });
 
@@ -2893,10 +2967,14 @@ test('a snapshot\'s resolved_limits read back: a nonempty list of registered lim
     const next = { ...rest, ...(resolved !== undefined ? { resolved_limits: resolved } : {}) } as WorkflowSnapshotV1;
     return parseSnapshot(Buffer.from(JSON.stringify({ digest: workflowSnapshotDigest(next), payload: next })), engine).payload;
   };
-  // The turn limits alone: as a claim froze them before the reviews' limits joined the list.
-  for (const valid of [LIMIT_NAMES, ['review_max_turns'], ['implementer_max_turns', 'review_max_turns'], [...TURN_LIMITS], ['stalled_gate_rounds', 'gate_token_budget']]) {
+  // The turn limits alone and the first six alone: as a claim froze them before the others joined the list.
+  const six = LIMIT_NAMES.slice(0, 6);
+  for (const valid of [LIMIT_NAMES, ['review_max_turns'], ['implementer_max_turns', 'review_max_turns'], [...TURN_LIMITS], ['stalled_gate_rounds', 'gate_token_budget'], six, [...WORK_LIMITS]]) {
     assert.deepEqual(read(valid).resolved_limits, valid);
   }
+  // Such a snapshot of six holds no number of the later three.
+  const older = read(six, 'workflow', (limits) => WORK_LIMITS.forEach((name) => delete limits[name]));
+  assert.deepEqual([older.resolved_limits, workLimits(older)], [six, [undefined, undefined, undefined]]);
   assert.equal(Object.hasOwn(read(undefined), 'resolved_limits'), false);
   assert.equal(Object.hasOwn(read(undefined, 'classic'), 'resolved_limits'), false);
   for (const invalid of [[], null, 'review_max_turns', { 0: 'review_max_turns' }, [1], ['iterations'], ['review_max_turns', 'review_max_turns'], ['review_max_turns', 'implementer_max_turns'], [...LIMIT_NAMES, 'stalled_gate_rounds'], [...TURN_LIMITS, 'stalled_review_rounds']]) {
@@ -2907,20 +2985,27 @@ test('a snapshot\'s resolved_limits read back: a nonempty list of registered lim
 });
 
 test('the page\'s limits of the next job: for every source the numbers a claim freezes from the same files and settings, each with where it comes from; beside them the old engine\'s, the settings alone; a cap that names a setting has the claim\'s number', async () => {
-  const env = { SF_MAX_TURNS: '40', SF_MAX_ITERATIONS: '8', SF_GATE_MAX_TOKENS: '9000' };
+  const env = { SF_MAX_TURNS: '40', SF_MAX_ITERATIONS: '8', SF_GATE_MAX_TOKENS: '9000', SF_QUICK_FIX_MAX_LINES: '50', SF_TOOL_STALL_MIN: '0' };
   const setting: Record<string, string> = {
     stalled_review_rounds: 'SF_MAX_ITERATIONS', stalled_gate_rounds: 'SF_GATE_MAX_ROUNDS', implementer_max_turns: 'SF_MAX_TURNS', implementer_turn_limit_continues: 'SF_TURN_LIMIT_CONTINUES',
     review_max_turns: 'SF_REVIEW_MAX_TURNS', gate_token_budget: 'SF_GATE_MAX_TOKENS',
+    quick_fix_max_lines: 'SF_QUICK_FIX_MAX_LINES', quick_fix_max_files: 'SF_QUICK_FIX_MAX_FILES', tool_stall_minutes: 'SF_TOOL_STALL_MIN',
   };
   type Shown = Record<string, { value: unknown; from: string }>;
   const allFrom = (from: string, values: Record<string, unknown>): Shown => Object.fromEntries(Object.entries(values).map(([name, value]) => [name, { value, from }]));
-  const own = allFrom('default', { stalled_review_rounds: 3, stalled_gate_rounds: 5, implementer_max_turns: 150, implementer_turn_limit_continues: 1, review_max_turns: 60, gate_token_budget: budgetOf(5_000_000) });
-  const set: Shown = { ...own, implementer_max_turns: { value: 40, from: 'setting' }, stalled_review_rounds: { value: 8, from: 'setting' }, gate_token_budget: { value: budgetOf(9000), from: 'setting' } };
+  const own = allFrom('default', { stalled_review_rounds: 3, stalled_gate_rounds: 5, implementer_max_turns: 150, implementer_turn_limit_continues: 1, review_max_turns: 60, gate_token_budget: budgetOf(5_000_000), ...FACTORY_WORK });
+  const set: Shown = {
+    ...own, implementer_max_turns: { value: 40, from: 'setting' }, stalled_review_rounds: { value: 8, from: 'setting' }, gate_token_budget: { value: budgetOf(9000), from: 'setting' },
+    quick_fix_max_lines: { value: 50, from: 'setting' }, tool_stall_minutes: { value: 0, from: 'setting' },
+  };
   const named = (limits: Shown): unknown => Object.fromEntries(Object.entries(limits).map(([name, limit]) => [name, { ...limit, setting: setting[name] }]));
   const viewOf = (loaded: Parameters<typeof projectWorkflowView>[1], config: Config) => projectWorkflowView('demo', loaded, ENTRY, { ...VIEW_CONFIG, ...config });
   const capOf = (view: ReturnType<typeof viewOf>): unknown[] => view.transitions.filter(({ id }) => id === 'review_fix' || id === 'tests_fix').map((edge) => edge.resolved_cap);
-  const all = `implementer_max_turns: 300, implementer_turn_limit_continues: 3, review_max_turns: 90, stalled_review_rounds: 6, stalled_gate_rounds: 9, ${budgetLine(700, 30)}`;
-  const everywhere = (from: string): Shown => allFrom(from, { implementer_max_turns: 300, implementer_turn_limit_continues: 3, review_max_turns: 90, stalled_review_rounds: 6, stalled_gate_rounds: 9, gate_token_budget: budgetOf(700, 30) });
+  const all = `implementer_max_turns: 300, implementer_turn_limit_continues: 3, review_max_turns: 90, stalled_review_rounds: 6, stalled_gate_rounds: 9, ${budgetLine(700, 30)}, quick_fix_max_lines: 60, quick_fix_max_files: 4, tool_stall_minutes: 25`;
+  const everywhere = (from: string): Shown => allFrom(from, {
+    implementer_max_turns: 300, implementer_turn_limit_continues: 3, review_max_turns: 90, stalled_review_rounds: 6, stalled_gate_rounds: 9, gate_token_budget: budgetOf(700, 30),
+    quick_fix_max_lines: 60, quick_fix_max_files: 4, tool_stall_minutes: 25,
+  });
   const extending = (limits: string): string => limitsOverlay(limits, 'shared');
   for (const [what, given, root, expected, classic] of [
     ['nothing set: the template', {}, await settings(), own, own],
@@ -2934,6 +3019,8 @@ test('the page\'s limits of the next job: for every source the numbers a claim f
     ['no continuation by the setting', { SF_TURN_LIMIT_CONTINUES: '0' }, await settings(), { ...own, implementer_turn_limit_continues: { value: 0, from: 'setting' } }, { ...own, implementer_turn_limit_continues: { value: 0, from: 'setting' } }],
     ['one number of the own file over the shared one\'s', env, await sharing(limitsOverlay('implementer_max_turns: 300, review_max_turns: 90'), extending('review_max_turns: 12')),
       { ...set, implementer_max_turns: { value: 300, from: 'shared' }, review_max_turns: { value: 12, from: 'overlay' } }, set],
+    ['a quick fix\'s files and no watch in the own file, its lines in the shared one', { SF_TOOL_STALL_MIN: '15' }, await sharing(limitsOverlay('quick_fix_max_lines: 60, quick_fix_max_files: 5'), extending('quick_fix_max_files: 4, tool_stall_minutes: 0')),
+      { ...own, quick_fix_max_lines: { value: 60, from: 'shared' }, quick_fix_max_files: { value: 4, from: 'overlay' }, tool_stall_minutes: { value: 0, from: 'overlay' } }, { ...own, tool_stall_minutes: { value: 15, from: 'setting' } }],
     ['an own file that leaves the shared one', env, await sharing(limitsOverlay(all), 'schema_version: 1\nextends: classic\n'), set, set],
   ] as const) {
     const config = await limitConfig(given);
@@ -2955,6 +3042,17 @@ test('the page\'s limits of the next job: for every source the numbers a claim f
   assert.deepEqual(capOf(view), [11, 2]);
   // What the files say stays beside it: the limits and the YAML of a template without the field.
   assert.deepEqual([view.limits.review_max_turns, view.yaml.includes('review_max_turns')], [null, false]);
+  assert.deepEqual([WORK_LIMITS.map((name) => view.limits[name]), WORK_LIMITS.filter((name) => view.yaml.includes(name))], [[null, null, null], []]);
+  // A stated one alone, 0 minutes too.
+  const stated = viewOf(await loadWorkflow('demo', await settings(limitsOverlay('tool_stall_minutes: 0'))), await limitConfig(env));
+  assert.deepEqual([WORK_LIMITS.map((name) => stated.limits[name]), WORK_LIMITS.filter((name) => stated.yaml.includes(name)), /^ {2}tool_stall_minutes: 0$/m.test(stated.yaml)], [[null, null, 0], ['tool_stall_minutes'], true]);
+  // An action that binds one of the three settings has its value, with its source.
+  const binding = structuredClone(loaded.workflow);
+  Object.assign(binding.bindings.actions!.fix!.settings!, { stall: 'SF_TOOL_STALL_MIN', lines: 'SF_QUICK_FIX_MAX_LINES', files: 'SF_QUICK_FIX_MAX_FILES' });
+  const { settings: referenced } = viewOf({ workflow: binding, template: 'classic.yaml', layers: () => [] }, await limitConfig(env));
+  assert.deepEqual(referenced.filter(({ name }) => /TOOL_STALL|QUICK_FIX/.test(name)), [
+    { name: 'SF_TOOL_STALL_MIN', value: 0, source: 'environment' }, { name: 'SF_QUICK_FIX_MAX_LINES', value: 50, source: 'environment' }, { name: 'SF_QUICK_FIX_MAX_FILES', value: 2, source: 'default' },
+  ]);
   // The gate's rounds behind a cap too, and a loaded workflow without setIn: no number is the shared file's.
   const gated = structuredClone(loaded.workflow);
   gated.transitions!.find(({ id }) => id === 'review_fix')!.cap = { setting: 'SF_GATE_MAX_ROUNDS' };

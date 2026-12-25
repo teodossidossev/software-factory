@@ -445,10 +445,33 @@ test('the order of a claim\'s limits: the workspace\'s file, the shared file, an
   const sources = (overlaid: string[], common: string[]) => Object.fromEntries(resolveLimits(workflow.limits, overlaid, { ...explicit, sources: { SF_REVIEW_MAX_TURNS: 'environment', SF_GATE_MAX_TOKENS: 'environment' } } as Config, common).map(({ field, source }) => [field, source]));
   assert.deepEqual(sources(['implementer_max_turns', 'stalled_gate_rounds'], ['implementer_max_turns', 'implementer_turn_limit_continues', 'stalled_review_rounds', 'stalled_gate_rounds']), {
     stalled_review_rounds: 'shared', stalled_gate_rounds: 'overlay', implementer_max_turns: 'overlay', implementer_turn_limit_continues: 'shared', review_max_turns: 'environment', gate_token_budget: 'environment',
+    quick_fix_max_lines: 'default', quick_fix_max_files: 'default', tool_stall_minutes: 'default',
   });
   assert.deepEqual(sources([], ['gate_token_budget']), {
     stalled_review_rounds: 'template', stalled_gate_rounds: 'template', implementer_max_turns: 'template', implementer_turn_limit_continues: 'template', review_max_turns: 'environment', gate_token_budget: 'shared',
+    quick_fix_max_lines: 'default', quick_fix_max_files: 'default', tool_stall_minutes: 'default',
   });
+});
+
+test('the shared file\'s quick fix sizes and minutes of a hung command: over an explicit setting and under the workspace\'s own file, each on its own; a number out of bounds is cited there', async () => {
+  const set = { SF_QUICK_FIX_MAX_LINES: 'environment', SF_QUICK_FIX_MAX_FILES: 'environment', SF_TOOL_STALL_MIN: 'environment' };
+  const explicit = { ...CONFIG, quickFixMaxLines: 50, quickFixMaxFiles: 5, toolStallMin: 15, sources: set } as unknown as Config;
+  const limitsOf = async (shared: string, own?: string): Promise<unknown[]> => {
+    const { limits } = parseSnapshot(await prepare(await settings(shared, own), [], explicit, CLAIM), 'workflow').payload.workflow;
+    return [limits.quick_fix_max_lines, limits.quick_fix_max_files, limits.tool_stall_minutes];
+  };
+  const shared = file('classic', 'limits: {quick_fix_max_lines: 60, quick_fix_max_files: 4, tool_stall_minutes: 0}');
+  assert.deepEqual(await limitsOf(shared), [60, 4, 0]);
+  assert.deepEqual(await limitsOf(shared, file('shared', 'limits: {quick_fix_max_lines: 1}')), [1, 4, 0]);
+  assert.deepEqual(await limitsOf(shared, file('shared', 'limits: {quick_fix_max_files: 2, tool_stall_minutes: 25}')), [60, 2, 25]);
+  // A shared file that names one alone leaves the others their settings; one that extends classic never reads it.
+  assert.deepEqual(await limitsOf(file('classic', 'limits: {tool_stall_minutes: 25}')), [50, 5, 25]);
+  assert.deepEqual(await limitsOf(shared, file('classic')), [50, 5, 15]);
+  const { workflow } = await loadWorkflow('app', await settings());
+  const sources = resolveLimits({ ...workflow.limits, quick_fix_max_lines: 60, tool_stall_minutes: 0 }, ['tool_stall_minutes'], explicit, ['quick_fix_max_lines', 'tool_stall_minutes']).slice(-3).map(({ source }) => source);
+  assert.deepEqual(sources, ['shared', 'environment', 'overlay']);
+  const wrong = file('classic', 'limits: {tool_stall_minutes: 61}');
+  assert.deepEqual(await failure(() => limitsOf(wrong, file('shared', 'limits: {tool_stall_minutes: 5}'))), [`${at(SHARED, wrong, 'tool_stall_minutes')}: limits.tool_stall_minutes: Must be at most 60.`]);
 });
 
 test('the shared file\'s limits of the reviews: over an explicit setting and under the workspace\'s own file, whose budget replaces the shared one whole', async () => {
@@ -687,8 +710,8 @@ test('a real claim freezes the shared file\'s limits over the settings and the T
     await save('app', file('shared', 'planning: {approval: {mode: advisory}}'));
     await call(served, 'start', { workspace: 'app', ticket: 'S-1' });
     await started('first');
-    // The gate's rounds, which no file names, are the template's.
-    const limitsOf = (turns: number): unknown[] => [turns, 5, turns, 2, 30, { tokens_per_block: turns, changed_lines_per_block: 7 }];
+    // The gate's rounds, which no file names, are the template's; the last three, the factory's own.
+    const limitsOf = (turns: number): unknown[] => [turns, 5, turns, 2, 30, { tokens_per_block: turns, changed_lines_per_block: 7 }, 30, 2, 10];
     const first = [limitsOf(9), LIMIT_NAMES, 'task-model'];
     assert.deepEqual(await frozen('S-1'), first);
     await save('_shared', common(11, 'later-model'));

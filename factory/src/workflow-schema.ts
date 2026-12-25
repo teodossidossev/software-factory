@@ -5,7 +5,7 @@
 // differs, by step ID). The schema checks the shape alone; references between parts, executor
 // compatibility, the effort ladder and the flow's graph are src/workflow-graph.ts's.
 import { z } from 'zod';
-import type { CodexEffort, Config, ReviewEffort, SourcedSetting } from './config.js';
+import { type CodexEffort, type Config, DEFAULT_QUICK_FIX_MAX_FILES, DEFAULT_QUICK_FIX_MAX_LINES, DEFAULT_TOOL_STALL_MIN, type ReviewEffort, type SourcedSetting } from './config.js';
 import { MAX_REVISION_ROUNDS } from './registry.js';
 
 const SCHEMA_ID = 'urn:software-factory:workflow:v1';
@@ -264,12 +264,16 @@ const bindings = z.strictObject({
 // The changed lines one SF_GATE_MAX_TOKENS covers: the block of a gate budget that no file sets.
 export const GATE_BUDGET_LINES = 2000;
 
+// The changed lines, or the files, a quick fix may have: the bounds of their settings.
+const quickFixSize = z.int().min(1).max(100_000);
+
 // The limits a workflow claim resolves and freezes (src/workflow-snapshot.ts's resolveLimits), one
 // entry each: its validator in a template, the one in an overlay where that is narrower, the setting
 // whose explicit value wins over the template's, and the factory's value of it, from the part of
 // Config its parameter names (LimitConfig is all of them). An overlay and the shared settings file may
 // set each; the gate's budget is one value, both its numbers from one source. The entries' order is
-// the order of the snapshot's resolved_limits and of the template's limits.
+// the order of the snapshot's resolved_limits and of the template's limits. A Config written by hand
+// without the quick fix's sizes or the minutes of a hung command counts as their settings' defaults.
 const limitPolicy = <S extends z.ZodType, C extends Partial<Config>>(policy: { validator: S; overlay?: S; setting: SourcedSetting; value: (config: C) => z.output<S> }) => policy;
 export const LIMIT_POLICIES = {
   stalled_review_rounds: limitPolicy({ validator: positiveInt, setting: 'SF_MAX_ITERATIONS', value: (config: Pick<Config, 'maxIterations'>) => config.maxIterations }),
@@ -281,13 +285,17 @@ export const LIMIT_POLICIES = {
     validator: z.strictObject({ tokens_per_block: positiveInt, changed_lines_per_block: positiveInt }), setting: 'SF_GATE_MAX_TOKENS',
     value: (config: Pick<Config, 'gateMaxTokens'>) => ({ tokens_per_block: config.gateMaxTokens, changed_lines_per_block: GATE_BUDGET_LINES }),
   }),
+  quick_fix_max_lines: limitPolicy({ validator: quickFixSize, setting: 'SF_QUICK_FIX_MAX_LINES', value: (config: Partial<Pick<Config, 'quickFixMaxLines'>>) => config.quickFixMaxLines ?? DEFAULT_QUICK_FIX_MAX_LINES }),
+  quick_fix_max_files: limitPolicy({ validator: quickFixSize, setting: 'SF_QUICK_FIX_MAX_FILES', value: (config: Partial<Pick<Config, 'quickFixMaxFiles'>>) => config.quickFixMaxFiles ?? DEFAULT_QUICK_FIX_MAX_FILES }),
+  tool_stall_minutes: limitPolicy({ validator: z.int().min(0).max(60), setting: 'SF_TOOL_STALL_MIN', value: (config: Pick<Config, 'toolStallMin'>) => config.toolStallMin ?? DEFAULT_TOOL_STALL_MIN }),
 };
 export type LimitName = keyof typeof LIMIT_POLICIES;
 // The limit an edge's cap takes in the place of the setting it names, when the job's claim froze it.
 export const CAP_LIMITS = { SF_MAX_ITERATIONS: 'stalled_review_rounds', SF_GATE_MAX_ROUNDS: 'stalled_gate_rounds' } as const satisfies Record<CapSetting, LimitName>;
 export type LimitValue<N extends LimitName> = z.output<(typeof LIMIT_POLICIES)[N]['validator']>;
 export const LIMIT_NAMES = Object.keys(LIMIT_POLICIES) as readonly LimitName[];
-export type LimitConfig = Pick<Config, { [N in LimitName]: keyof Parameters<(typeof LIMIT_POLICIES)[N]['value']>[0] }[LimitName]>;
+// The parameters of all the policies' values in one type.
+export type LimitConfig = (typeof LIMIT_POLICIES)[LimitName]['value'] extends (config: infer C) => unknown ? C : never;
 
 // A policy's setting and its factory value, and a workflow's own value of it, each typed by the field:
 // one read for every policy, whatever its value's shape.
@@ -321,8 +329,11 @@ export const technicalRetries = (declared: { readonly technical_failure_retries?
 // implementer_turn_limit_continues (SF_TURN_LIMIT_CONTINUES, 0 turns them off); review_max_turns
 // (SF_REVIEW_MAX_TURNS); gate_token_budget (SF_GATE_MAX_TOKENS for every GATE_BUDGET_LINES),
 // round.ts's gateBudget (tokens_per_block for every started changed_lines_per_block changed lines, at
-// least one block). A settings file may set each of these six. calibrated_budget (ADR 0006,
-// "Budget fuse"): a workflow claim freezes the workspace's calibrated thresholds per story point and
+// least one block). Three that classic.yaml leaves out: quick_fix_max_lines (SF_QUICK_FIX_MAX_LINES)
+// and quick_fix_max_files (SF_QUICK_FIX_MAX_FILES), the changed lines and the files a quick fix may
+// have and still skip its review; tool_stall_minutes (SF_TOOL_STALL_MIN), the minutes a command of the
+// Implementer may stay open with no process running, 0 for no watch at all. A settings file may set
+// each of these nine. calibrated_budget (ADR 0006, "Budget fuse"): a workflow claim freezes the workspace's calibrated thresholds per story point and
 // the job warns at the calibrated 2× and stops dispatching at Claude's calibrated 3× or the lower
 // absolute cap (calibrated Codex usage only warns; a stop an older snapshot froze still holds); false
 // (the default, also when omitted) uses the absolute caps alone. A workspace overlay may set it.

@@ -111,6 +111,18 @@ describe('a small quick fix of a finished workflow job', PARALLEL, () => {
     });
   });
 
+  test('the settings lowered since the claim, which froze the size then allowed: still small, no review', TIMEOUT, async () => {
+    const w = await finished('qf-frozen-size', READY, {});
+    await within(w, async () => {
+      await restart(w, { SF_QUICK_FIX_MAX_LINES: '1' });
+      await asked(w);
+      await reach(w, READY, 2);
+      await unpinned(w);
+      assert.deepEqual([await quickEvents(w), await reviewed(w)], [small(1), 1]);
+      await assertAskedOnce(w);
+    });
+  });
+
   test('two one after the other, each measured from the job as the user had it; a message after them is reviewed', TIMEOUT, async () => {
     // The first adds a line the second keeps: three lines from the first delivery to either, two from the one to the other.
     const greeting = (name: string): Record<string, unknown> => ({ write: { 'README.md': `hello ${name}\nand welcome\n` }, text: `Report of ${name}` });
@@ -203,6 +215,28 @@ describe('a quick fix whose change is not small', PARALLEL, () => {
       });
     });
   });
+
+  // The size its workflow froze at the claim, the settings raised since: the turn is told it, and the judge goes by it.
+  const two = { write: { 'README.md': 'hello fix\n', 'notes.txt': 'noted\n' }, text: 'Report of two' };
+  for (const [name, limit, change, scope, told, reason] of [
+    ['lines', 'quick_fix_max_lines: 1', turn('fix'), 'README.md', 'at most 1 added plus deleted lines in at most 2 files', 'size: 2 lines'],
+    ['files', 'quick_fix_max_files: 1', two, 'README.md, notes.txt', 'at most 30 added plus deleted lines in at most 1 file,', 'size: 2 files'],
+  ] as const) {
+    test(`over the ${name} its workspace's file allowed at the claim, though the settings allow more since: the round with its reviewers`, TIMEOUT, async () => {
+      const w = await finished(`qf-frozen-${name}`, READY, { overlay: `schema_version: 1\nextends: classic\nlimits: {${limit}}\n`, scope, turns: [change, PREPARED], reviews: [CLEAN] });
+      await within(w, async () => {
+        await restart(w, { SF_QUICK_FIX_MAX_LINES: '100', SF_QUICK_FIX_MAX_FILES: '100' });
+        await asked(w);
+        await reach(w, READY, 2);
+        await unpinned(w);
+        const [, judged, ...others] = await quickEvents(w);
+        assert.deepEqual([judged?.action, judged?.reasons, others, await reviewed(w)], ['full', [reason], [], 2]);
+        const prompts = (await eventsOf(w.env, T)).filter((event) => event.by === 'user' && typeof event.prompt === 'string').map((event) => String(event.prompt));
+        assert.deepEqual(prompts.map((prompt) => prompt.includes(told)), [true], JSON.stringify(prompts));
+        await assertAskedOnce(w);
+      });
+    });
+  }
 
   test('on a frozen workflow without the stock review routes: full whatever its size, with that reason', TIMEOUT, async () => {
     const w = await finished('qf-own-round', READY, { reviews: [CLEAN] });

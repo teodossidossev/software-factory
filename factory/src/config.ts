@@ -15,6 +15,9 @@ import type { TaskFixSession, TaskReview } from './task-file.js';
 
 // SF_TOOL_STALL_MIN's default, in minutes (src/tool-stall.ts).
 export const DEFAULT_TOOL_STALL_MIN = 10;
+// The defaults of SF_QUICK_FIX_MAX_LINES and SF_QUICK_FIX_MAX_FILES (src/quick-fix.ts).
+export const DEFAULT_QUICK_FIX_MAX_LINES = 30;
+export const DEFAULT_QUICK_FIX_MAX_FILES = 2;
 
 export interface Config {
   stateDir: string;
@@ -26,11 +29,12 @@ export interface Config {
   turnLimitContinues: number;
   // Minutes a Bash call of the Implementer may stay open with no command process before the runner
   // ends the turn and sends its instruction again (SF_TOOL_STALL_MIN); 0 turns the watch off. A
-  // Config without it (the tests' literals) counts as DEFAULT_TOOL_STALL_MIN.
+  // Config without it (the tests' literals) counts as DEFAULT_TOOL_STALL_MIN. This and the quick
+  // fix's bound below hold where the job's workflow froze none (src/execution/workflow-step-model.ts).
   toolStallMin?: number;
   maxIterations: number;
   // The bound of a quick fix's change since the hand-over (sf quickfix, src/quick-fix.ts): added plus
-  // deleted lines (SF_QUICK_FIX_MAX_LINES, default 30) and files (SF_QUICK_FIX_MAX_FILES, default 2).
+  // deleted lines (SF_QUICK_FIX_MAX_LINES) and files (SF_QUICK_FIX_MAX_FILES).
   quickFixMaxLines: number;
   quickFixMaxFiles: number;
   // Claude Code executable for the Implementer; undefined uses the SDK's bundled binary.
@@ -150,12 +154,13 @@ export interface Config {
 
 // The settings whose source Config.sources records: those the Workflow page resolves for a
 // workflow's planning stages, action bindings and caps, and for the switch of a Simplify step
-// (src/dashboard-workflow.ts).
+// (src/dashboard-workflow.ts), and those of the limits a workflow claim resolves
+// (src/workflow-schema.ts's LIMIT_POLICIES).
 export const SOURCED_SETTINGS = [
   'SF_MODEL', 'SF_MAX_TURNS', 'SF_TURN_LIMIT_CONTINUES', 'SF_FIX_SESSION', 'SF_MAX_ITERATIONS', 'SF_REVIEW_MODEL', 'SF_REVIEW_EFFORT', 'SF_REVIEW_MAX_TURNS',
   'SF_CODEX_MODEL', 'SF_CODEX_EFFORT', 'SF_GATE_TIMEOUT_MS', 'SF_GATE_MAX_TOKENS', 'SF_GATE_MAX_ROUNDS', 'SF_TEST_TIMEOUT_MS', 'SF_TEST_LANE', 'SF_E2E_TIMEOUT_MS',
   'SF_HANDOFF', 'SF_TASK_CHECK_AUTO', 'SF_TASK_CHECK_MAX_TURNS', 'SF_TASK_CHECK_CODEX', 'SF_RULES_MAX_BYTES', 'SF_PLANNING_DIR', 'SF_MAX_JOBS', 'SF_QUEUE_MAX_LOAD', 'SF_QUEUE_MIN_MEMORY_GB',
-  'SF_QUEUE_MIN_DISK_GB', 'SF_DASHBOARD_CHROME', 'SF_SIMPLIFY',
+  'SF_QUEUE_MIN_DISK_GB', 'SF_DASHBOARD_CHROME', 'SF_SIMPLIFY', 'SF_QUICK_FIX_MAX_LINES', 'SF_QUICK_FIX_MAX_FILES', 'SF_TOOL_STALL_MIN',
 ] as const;
 export type SourcedSetting = (typeof SOURCED_SETTINGS)[number];
 
@@ -716,8 +721,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     turnLimitContinues: countSetting(env, 'SF_TURN_LIMIT_CONTINUES', 1, 10),
     toolStallMin: countSetting(env, 'SF_TOOL_STALL_MIN', DEFAULT_TOOL_STALL_MIN, 60),
     maxIterations: positiveInteger(env, 'SF_MAX_ITERATIONS', 3),
-    quickFixMaxLines: positiveInteger(env, 'SF_QUICK_FIX_MAX_LINES', 30),
-    quickFixMaxFiles: positiveInteger(env, 'SF_QUICK_FIX_MAX_FILES', 2),
+    quickFixMaxLines: positiveInteger(env, 'SF_QUICK_FIX_MAX_LINES', DEFAULT_QUICK_FIX_MAX_LINES),
+    quickFixMaxFiles: positiveInteger(env, 'SF_QUICK_FIX_MAX_FILES', DEFAULT_QUICK_FIX_MAX_FILES),
     claudePath,
     sandbox: sandboxSettings(env),
     model: env.SF_MODEL || undefined,

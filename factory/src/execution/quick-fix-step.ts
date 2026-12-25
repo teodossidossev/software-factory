@@ -17,7 +17,7 @@ import { readVerifiedSnapshot } from '../workflow-snapshot.js';
 import type { JobStorePort, SettingsPort } from './ports.js';
 import { jobEngine, runEngine } from './workflow-dispatch.js';
 import { disputeRoutes } from './workflow-dispute-settlement.js';
-import { reviewRules } from './workflow-step-model.js';
+import { quickFixLimits, reviewRules } from './workflow-step-model.js';
 
 // What QuickFixStep uses: ReviewsPart's ports, the Task's may_touch as the gate level reads it
 // (undefined when it cannot be read), and MR preparation with the accepted paths (MrPart's
@@ -106,7 +106,6 @@ export class QuickFixStep {
   // Whether the change of the job's last iteration is small, and the writer of its event. others: the caller's own reasons why it is not.
   async #judge(job: Job, others: string[] = []): Promise<{ small: boolean; event: () => Promise<void> }> {
     const { workspace, ticket, iteration } = job;
-    const { config } = this.#ports.settings;
     let files: FileChange[] | undefined;
     let delta: DeltaEntry[] | { error: string };
     try {
@@ -121,8 +120,7 @@ export class QuickFixStep {
       delta = { error: (error as Error).message.slice(0, 300) };
     }
     const decision = quickFixDecision({
-      delta, files, mayTouch: await this.#ports.mayTouch(job), ...(await reviewRules(this.#ports, job)),
-      maxLines: config.quickFixMaxLines, maxFiles: config.quickFixMaxFiles,
+      delta, files, mayTouch: await this.#ports.mayTouch(job), ...(await reviewRules(this.#ports, job)), ...(await quickFixLimits(this.#ports, job)),
     });
     const reasons = [...decision.reasons, ...others];
     const small = reasons.length === 0;

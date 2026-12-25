@@ -10,7 +10,7 @@
 // With the sandbox on, every query's Claude Code runs inside the bwrap wrapper (session-wrapper.ts); a
 // missing bwrap, or a wrapper that fails before Claude Code answers, fails the turn with
 // sandbox_unavailable (but one on a denied entry gone since starts again, restartOnVanished), and Claude Code is never started without it.
-// With toolStall, a Bash call the watch finds hung (tool-stall.ts) ends the turn; its instruction (#resend)
+// With the turn's toolStall, a Bash call the watch finds hung (tool-stall.ts) ends the turn; its instruction (#resend)
 // is sent once more with the stall note, and a second stall in the chain fails it with tool_stalled.
 // Each turn taken from the queue (a prompt sent, a continuation, a resend) is an attempt with its own id
 // (attemptId of the time it was taken): turnStarted is told then, and turnFinished once it ended,
@@ -60,8 +60,8 @@ export interface SessionOptions {
   systemPrompt?: (() => Promise<string>) | undefined;
   // Continuations after a turn limit per chain; default 0.
   turnLimitContinues?: number | undefined;
-  // Each turn's own model, effort, maxTurns and turnLimitContinues in place of those above, asked once as the turn starts and
-  // kept over its sandbox restarts and to its turn limit.
+  // Each turn's own model, effort, maxTurns, turnLimitContinues and toolStall in place of the session's, one it leaves out too, asked
+  // once as the turn starts and kept over its sandbox restarts and to its turn limit.
   turnOptions?: (() => Promise<TurnOptions>) | undefined;
   // Builds the session's path denials (src/sandbox-denials.ts) for its temporary folder and the files the turn's guarded launch
   // mounts (launchMounts; none without one): called by the first turn before its query(), and again by a turn whose launch mounts
@@ -88,13 +88,13 @@ export interface SessionOptions {
   // The skill folders the wrapper binds (src/skills.ts), asked again for each turn's wrapper; none
   // without it.
   skills?: (() => Promise<string[]>) | undefined;
-  // The watch of every turn's Bash calls (SF_TOOL_STALL_MIN); undefined turns it off.
+  // The watch of a turn's Bash calls (with turnOptions, the turn's own alone); undefined turns it off.
   toolStall?: ToolStallOptions | undefined;
   // A workflow claim's guarded launch, asked again for each turn (src/execution/workflow-agent-launch.ts); none: the classic wrapper.
   agentLaunch?: (() => Promise<AgentLaunch | undefined>) | undefined;
 }
 
-export type TurnOptions = Pick<SessionOptions, 'model' | 'effort' | 'maxTurns' | 'turnLimitContinues'>;
+export type TurnOptions = Pick<SessionOptions, 'model' | 'effort' | 'maxTurns' | 'turnLimitContinues' | 'toolStall'>;
 
 // After a turn's result, Claude Code ends its stream unless something keeps it alive (a background
 // task, which SESSION_SHELL_ENV turns off): past this grace time the session ends the process,
@@ -679,7 +679,7 @@ export class ImplementerSession {
     // A hung Bash call ends the turn as close() does; a turn already ending (closed, aborted or past
     // its result) is never a stall. A message's own part of the turn, after a result, gets a new watch.
     let stalled: Stall | undefined;
-    const watching = (): ToolStallWatch | undefined => this.#options.toolStall === undefined ? undefined : new ToolStallWatch(this.#options.toolStall, () => root, (stall) => {
+    const watching = (): ToolStallWatch | undefined => this.#turnOptions.toolStall === undefined ? undefined : new ToolStallWatch(this.#turnOptions.toolStall, () => root, (stall) => {
       if (!this.#closed && !abortController.signal.aborted && result === undefined) {
         stalled = stall;
         abortController.abort();

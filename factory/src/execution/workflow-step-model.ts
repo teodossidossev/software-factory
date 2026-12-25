@@ -1,7 +1,8 @@
 // The model and the turn limits of each agent launch of a job, for the reviewers' launches (launchModel)
-// and each Implementer turn (turnModel), the limits of its reviews (reviewLimits: the rounds without
-// progress and the gate's token budget) and their rules (reviewRules: when the gate runs in full and
-// which paths are sensitive), while its run is on the workflow engine. The model: its step's
+// and each Implementer turn (turnModel, with the watch of its commands), the limits of its reviews
+// (reviewLimits: the rounds without progress and the gate's token budget), their rules (reviewRules:
+// when the gate runs in full and which paths are sensitive) and the size of its quick fixes
+// (quickFixLimits), while its run is on the workflow engine. The model: its step's
 // in the workflow frozen at the claim (src/workflow-agent.ts's resolveWorkflowModel: the literal, else
 // the setting the action binding names); the factory setting for a launch whose step is not found. An
 // Implementer turn and a reviewer's launch also get the effort of the step the model comes from, raised
@@ -14,11 +15,11 @@
 // Everywhere else the factory settings, and no effort: a classic claim and a run pinned to the classic
 // engine (in job.json or in its checkpoint).
 //
-// The run is read from the job's folder as the launch or the round starts, as a Fix is judged or as a
-// rule is asked for, never from the caller's copy of the job. None of them stops because the run cannot
-// be read: that is logged and leaves the settings. A step that holds what the loader refuses
-// (src/workflow-graph.ts's modelProblems), which only a snapshot frozen before that check can, leaves
-// the model's.
+// The run is read from the job's folder as the launch or the round starts, as a Fix or a quick fix is
+// judged, as a quick fix's turn is written or as a rule is asked for, never from the caller's copy of
+// the job. None of them stops because the run cannot be read: that is logged and leaves the settings.
+// A step that holds what the loader refuses (src/workflow-graph.ts's modelProblems), which only a
+// snapshot frozen before that check can, leaves the model's.
 //
 // The read of the frozen run (frozenRun, stepOf) is shared with the command launches' settings
 // (workflow-command-settings.ts), which log an unreadable run in their own words, and with what the code
@@ -29,6 +30,7 @@ import { type ActionBinding, type ExecutorBinding, type ModelLaunch, resolveWork
 import type { ReviewRules } from '../gate-level.js';
 import type { Job } from '../jobs.js';
 import type { JobLimit, ReviewLimits } from '../round.js';
+import type { ToolStallOptions } from '../tool-stall.js';
 import { READ_ONLY_SCRUB } from '../workflow-checkpoint-budget.js';
 import { activeAttempts, type WorkflowCheckpointV1 } from '../workflow-checkpoint-schema.js';
 import { WorkflowCheckpointStore } from '../workflow-checkpoint.js';
@@ -59,8 +61,9 @@ export interface StepModel {
 export interface LaunchSelection extends StepModel { effort?: ReviewEffort; maxTurns: number }
 
 // An Implementer turn: its model, its effort (absent: none is passed), its turn cap, whether the claim
-// froze that cap, and the continuations its chain may have after a turn limit.
-export interface TurnSelection extends StepModel { effort?: ReviewEffort; maxTurns: number; frozenCap: boolean; turnLimitContinues: number }
+// froze that cap, the continuations its chain may have after a turn limit, and how long a command may
+// stay open with no process running (absent: no command is watched).
+export interface TurnSelection extends StepModel { effort?: ReviewEffort; maxTurns: number; frozenCap: boolean; turnLimitContinues: number; toolStall?: Pick<ToolStallOptions, 'afterMs'> }
 
 const TURN_HANDLERS: readonly string[] = ['implement', 'fix', 'mr_text'] satisfies ModelLaunch[];
 
@@ -178,6 +181,14 @@ export async function reviewLimits(ports: StepModelPorts, job: Job): Promise<Rev
   };
 }
 
+// The most changed lines and files a quick fix of the job may have and still go on without a review,
+// from one read of its run: for the note of its turn (user-turns.ts) and the judgement of its change
+// (quick-fix-step.ts).
+export async function quickFixLimits(ports: StepModelPorts, job: Job): Promise<{ maxLines: number; maxFiles: number }> {
+  const run = await frozenRun(ports, job, (error) => console.error(`${job.workspace}/${job.ticket}: the workflow run cannot be read, so the quick fix's limits are the factory's settings:`, error));
+  return { maxLines: limitOf(ports, run, 'quick_fix_max_lines').value, maxFiles: limitOf(ports, run, 'quick_fix_max_files').value };
+}
+
 // The rules of the job's reviews, from one read of its run: when the gate runs in full, the full paths
 // and the sensitive ones, each as the frozen reviews section states it (an empty list too), else the
 // setting (the file's header). Asked where the gate's level (reviews.ts), a quick fix
@@ -267,5 +278,9 @@ export async function turnModel(ports: StepModelPorts, job: Job): Promise<TurnSe
   const at = run === undefined ? undefined : standing(run, TURN_HANDLERS) ?? lastRan(run) ?? run.steps.find((each) => each.handler === 'implement');
   const cap = limitOf(ports, run, 'implementer_max_turns');
   const effort = effortOf(run, at);
-  return { ...modelOf(ports, run, at, 'implement'), ...(effort !== undefined ? { effort } : {}), maxTurns: cap.value, frozenCap: cap.frozen, turnLimitContinues: limitOf(ports, run, 'implementer_turn_limit_continues').value };
+  const stallMinutes = limitOf(ports, run, 'tool_stall_minutes').value;
+  return {
+    ...modelOf(ports, run, at, 'implement'), ...(effort !== undefined ? { effort } : {}), maxTurns: cap.value, frozenCap: cap.frozen, turnLimitContinues: limitOf(ports, run, 'implementer_turn_limit_continues').value,
+    ...(stallMinutes > 0 ? { toolStall: { afterMs: stallMinutes * 60_000 } } : {}),
+  };
 }

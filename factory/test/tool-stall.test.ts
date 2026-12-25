@@ -1,8 +1,8 @@
 // A stalled Bash call: the session driver alone, on the fake Claude Code, ends a turn whose Bash call
 // hangs with no command process (or past the hard limit), sends the turn's instruction once more with
 // the stall note, and fails the chain's second stall with tool_stalled; a call whose command still
-// runs is left alone, and a close() during a check ends the turn as closed. The probe on a fake
-// /proc, SF_TOOL_STALL_MIN, the event's line in sf watch, the resent prompt in the Stream, and the stop's row.
+// runs is left alone, a turn that asks for its own options is watched by those, and a close() during a
+// check ends the turn as closed. The probe on a fake /proc, SF_TOOL_STALL_MIN, the event's line in sf watch, the resent prompt in the Stream, and the stop's row.
 import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -12,7 +12,7 @@ import { loadConfig } from '../src/config.js';
 import { jobUserMessages, lineEntries, type StreamContext } from '../src/job-stream.js';
 import { type Job, JobStore } from '../src/jobs.js';
 import { factoryPrompt } from '../src/prompts.js';
-import { type IdleOutcome, ImplementerSession, type PromptSender, type SessionHooks } from '../src/session.js';
+import { type IdleOutcome, ImplementerSession, type PromptSender, type SessionHooks, type SessionOptions } from '../src/session.js';
 import { jobActions, NO_FACTS, STOPS } from '../src/stops.js';
 import { commandProbe, oneLineCommand, type ProbeAnswer, type Stall, STALL_HARD_MS, STALL_LEAD, stallNote, type StallAction, type ToolStallOptions } from '../src/tool-stall.js';
 import { formatEvent } from '../src/watch.js';
@@ -40,13 +40,14 @@ interface Run {
   stalls: Array<{ stall: Stall; action: StallAction }>;
 }
 
-// A session on the fake with the given watch, recording its prompts and the stall hook's calls.
-function session(home: string, toolStall: ToolStallOptions, extra: { turnLimitContinues?: number; hooks?: Partial<SessionHooks> } = {}): Run {
+// A session on the fake with the given watch, recording its prompts and the stall hook's calls; with
+// turnOptions each turn asks for its own.
+function session(home: string, toolStall: ToolStallOptions, extra: { turnLimitContinues?: number; hooks?: Partial<SessionHooks>; turnOptions?: SessionOptions['turnOptions'] } = {}): Run {
   let idle: (outcome: IdleOutcome) => void = () => undefined;
   const outcome = new Promise<IdleOutcome>((done) => (idle = done));
   const prompts: Run['prompts'] = [];
   const stalls: Run['stalls'] = [];
-  const created = new ImplementerSession({ cwd: home, maxTurns: 5, claudePath: FAKE, toolStall, turnLimitContinues: extra.turnLimitContinues ?? 0 }, {
+  const created = new ImplementerSession({ cwd: home, maxTurns: 5, claudePath: FAKE, toolStall, turnLimitContinues: extra.turnLimitContinues ?? 0, ...(extra.turnOptions === undefined ? {} : { turnOptions: extra.turnOptions }) }, {
     message: async () => undefined,
     prompt: async (prompt, continued, images, by) => void prompts.push({ prompt, continued, images: images?.length ?? 0, by }),
     toolStalled: async (stall, action) => void stalls.push({ stall, action }),
@@ -164,6 +165,34 @@ test('a hang in a turn-limit continuation after a resend stops too: the count ca
     assert.deepEqual(run.stalls.map((s) => s.action), ['resent', 'stopped', 'resent']);
     assert.equal(run.prompts[3]!.prompt, 'Use a timeout.');
     assert.ok(run.prompts[4]!.prompt.startsWith('Use a timeout.\n\n'));
+    await run.session.close();
+  });
+});
+
+test('each turn is watched by its own options, whatever the session was made with: a hang in the watched turn is resent, one in the turn that names no watch is left alone', async () => {
+  await withFake('stall-turn-options', [{ hangTool: {} }, { text: 'after the resend' }, { hangTool: { endAfterMs: 700 }, text: 'left alone' }, { hangTool: {} }, { text: 'watched again' }], async (home) => {
+    const probed: string[] = [];
+    const probe = (name: string) => async (): Promise<ProbeAnswer> => (probed.push(name), 'none');
+    // The options of each turn in turn: the resend is a turn of its own.
+    const watches: Array<ToolStallOptions | undefined> = [{ afterMs: 150, checkMs: 40, probe: probe('one') }, { afterMs: 150, checkMs: 40, probe: probe('one') }, undefined, { afterMs: 150, checkMs: 40, probe: probe('four') }, undefined];
+    let next: (outcome: IdleOutcome) => void = () => undefined;
+    const run = session(home, { afterMs: 50, checkMs: 20, probe: probe('session') }, {
+      turnOptions: async () => {
+        const toolStall = watches.shift();
+        return { maxTurns: 5, ...(toolStall === undefined ? {} : { toolStall }) };
+      },
+      hooks: { idle: async (outcome) => next(outcome) },
+    });
+    const said = async (prompt: string): Promise<unknown> => {
+      const idle = new Promise<IdleOutcome>((done) => (next = done));
+      run.session.send(prompt, []);
+      const outcome = await idle;
+      return outcome.ok ? outcome.text : outcome;
+    };
+    assert.deepEqual([await said('one'), run.stalls.map((s) => s.action)], ['after the resend', ['resent']]);
+    assert.deepEqual([await said('two'), run.stalls.length, run.prompts.length], ['left alone', 1, 3]);
+    assert.deepEqual([await said('three'), run.stalls.map((s) => s.action)], ['watched again', ['resent', 'resent']]);
+    assert.deepEqual([[...new Set(probed)], watches], [['one', 'four'], []]);
     await run.session.close();
   });
 });

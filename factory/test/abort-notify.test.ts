@@ -1,6 +1,6 @@
 // End-to-end tests of abort and reset (with and without --discard, sandbox_unavailable), the
-// Implementer's arguments with SF_SANDBOX=off, and the notifications (desktop and ntfy), with the
-// fake Claude writing files in the job's worktree. Split from approve.test.ts, which keeps the MR
+// Implementer's arguments with SF_MODEL, the stop with SF_SANDBOX=off, and the notifications (desktop
+// and ntfy), with the fake Claude writing files in the job's worktree. Split from approve.test.ts, which keeps the MR
 // preparation at Clean and the push, so that neither file runs near the test runner's time limit.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
@@ -11,7 +11,9 @@ import { join, resolve } from 'node:path';
 import { test } from 'node:test';
 import { iterationLimitMessage } from '../src/execution/turns.js';
 import { DENIED_TOOLS } from '../src/rules.js';
-import { assertPathDenials, call, fakeBwrapBin, fakeLog, git, newEnv, newRepo, putTask, refused, runCli, script, serve, stop, temp, turnsStarted, waitFor } from './support/harness.js';
+import { assertPathDenials, call, fakeBwrapBin, fakeLog, git, newEnv, newRepo, putTask, refused, runCli, script, serve, stop, temp, turnsStarted, waitFor, wholeFlow } from './support/harness.js';
+
+wholeFlow();
 
 function mrText(header: string): string {
   return [
@@ -120,19 +122,29 @@ test('abort with and without --discard, reset, and sandbox_unavailable, with wor
   await stop(served);
 });
 
-test('SF_SANDBOX=off passes no sandbox to the Implementer; SF_MODEL arrives as --model', async () => {
-  const env = await newEnv('nosandbox', { SF_SANDBOX: 'off', SF_MODEL: 'claude-test-model-1' });
+test('SF_SANDBOX=off starts no Implementer: the job stops with sandbox_unavailable', async () => {
+  const env = await newEnv('nosandbox', { SF_SANDBOX: 'off' });
   const repo = await newRepo(env, 'nosandbox-repo', false);
   await putTask(env, repo, 'S-1', 'No sandbox');
   await script(env, [{}]);
   const served = await serve(env);
   await call(served, 'start', { workspace: 'app', ticket: 'S-1' });
+  const stopped = await waitFor(served, 'S-1', 'needs_human');
+  assert.deepEqual(stopped.error, { code: 'sandbox_unavailable', message: 'The workflow agent sandbox could not start: the sandbox is turned off on this machine.' });
+  await assert.rejects(fakeLog(env), { code: 'ENOENT' });
+  await stop(served);
+});
+
+test('SF_MODEL arrives as --model, beside the path denials and the sandbox', async () => {
+  const env = await newEnv('model', { SF_MODEL: 'claude-test-model-1' });
+  const repo = await newRepo(env, 'model-repo', false);
+  await putTask(env, repo, 'S-1', 'A model');
+  await script(env, [{}]);
+  const served = await serve(env);
+  await call(served, 'start', { workspace: 'app', ticket: 'S-1' });
   await waitFor(served, 'S-1', 'awaiting_review', 1);
   const [entry] = await fakeLog(env);
-  const index = entry!.argv.indexOf('--settings');
-  assert.ok(index < 0 || JSON.parse(entry!.argv[index + 1]!).sandbox === undefined);
-  // The path denials for the tools still apply without the sandbox (SF-100).
-  assertPathDenials(entry!.argv, env, worktreeOf(env, 'S-1'), DENIED_TOOLS, false);
+  assertPathDenials(entry!.argv, env, worktreeOf(env, 'S-1'), DENIED_TOOLS);
   // The SDK passes it inline (--model=<value>) or as two arguments.
   const separate = entry!.argv.indexOf('--model');
   const model = entry!.argv.find((arg) => arg.startsWith('--model='))?.slice('--model='.length) ?? (separate >= 0 ? entry!.argv[separate + 1] : undefined);
@@ -206,10 +218,10 @@ test('notifications: desktop and ntfy for the user\'s states, silent iterations,
   // Iterations are silent.
   assert.deepEqual([received.length, (await desktop()).length], [0, 0]);
 
-  assert.equal((await refused(served, 'request_fix', { workspace: 'app', ticket: 'N-1', content: 'more' })).code, 'iteration_limit');
+  assert.equal((await call(served, 'request_fix', { workspace: 'app', ticket: 'N-1', content: 'more' })).error.code, 'iteration_limit');
   await until(async () => received.length === 1 && (await desktop()).length === 1);
-  // The message of the Fix round limit (SF-131): no open finding, since request_fix writes no ledger.
-  const body = `branch: N-1-notify-me\niteration_limit: ${iterationLimitMessage(1, 1, { open: 0, raised: 0, reopened: 0, progress: false, least: 0 }, 2)}`;
+  // The message of the Fix round limit (SF-131), frozen in the job's workflow: the refused round's finding and the first round's.
+  const body = `branch: N-1-notify-me\niteration_limit: ${iterationLimitMessage(1, 1, { open: 2, raised: 1, reopened: 0, progress: false, least: 1 }, 2, true)}`;
   assert.equal(received[0]!.body, body);
   assert.deepEqual(
     [received[0]!.headers.title, received[0]!.headers.priority, received[0]!.headers.tags, received[0]!.headers.authorization],

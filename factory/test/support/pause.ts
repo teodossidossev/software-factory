@@ -4,6 +4,7 @@
 import assert from 'node:assert/strict';
 import { readdir, readFile, stat } from 'node:fs/promises';
 import { join } from 'node:path';
+import { CHECKPOINT_FILE, type WorkflowCheckpointV1 } from '../../src/workflow-checkpoint-schema.js';
 import { type Env, type Served } from './harness.js';
 
 export const CLEAN = { verdict: 'clean', summary: 'Claude found it right.', items: [], accepted_sensitive: [] };
@@ -69,6 +70,15 @@ export async function factoryProcesses(env: Env, served: Served): Promise<string
     found.push(`${entry}: ${(await readFile(`/proc/${entry}/cmdline`, 'utf8').catch(() => '')).replaceAll('\0', ' ')}`);
   }
   return found;
+}
+
+// The runner of a workflow job has carried out every command it took (an sf say, a decision), so it
+// takes the next one: until then only Abort and Reset change the job.
+export async function commandsCarriedOut(env: Env, ticket: string): Promise<void> {
+  await until(`${ticket}'s commands to be carried out`, async () => {
+    const checkpoint = JSON.parse(await readFile(join(jobDir(env, ticket), CHECKPOINT_FILE), 'utf8')) as WorkflowCheckpointV1;
+    return Object.values(checkpoint.continuations ?? {}).every((record) => record.continued_at !== null);
+  });
 }
 
 // Nothing of the job runs: no runner, no Claude Code, no Codex.

@@ -14,7 +14,9 @@ import { saveRegistry } from '../src/registry.js';
 import { jobNodeOptions, startRunnerMemory } from '../src/runner-memory.js';
 import { JOB_SESSION_SETTINGS, jobSessionSettings, sessionEnvironment } from '../src/session.js';
 import { CLAUDE_CLEAN, GATE_CLEAN, gateEnv, mrText } from './support/gate.js';
-import { bwrapLog, call, codexScript, newEnv, newRepo, putTask, reviewScript, script, serve, stop, temp, waitFor } from './support/harness.js';
+import { bwrapLog, call, codexScript, FAKE, fakeCodex, newEnv, newRepo, putTask, reviewScript, script, serve, stop, temp, waitFor, wholeFlow } from './support/harness.js';
+
+wholeFlow();
 
 const PARENT = { PATH: '/bin', HOME: '/h', NODE_OPTIONS: '--max-old-space-size=99999 --inspect' };
 
@@ -133,17 +135,17 @@ async function memoryLog(home: string, file: string): Promise<Array<Memory & { s
 }
 
 // A job through the real sf serve and runner: the Implementer's turn and MR preparation, the Claude
-// review and the Codex gate (in the fake bwrap, or launched directly with the sandbox off). The
+// review and the Codex gate, each in the fake bwrap. The
 // commands of every agent run get nodeOptions: each Claude Code session in its settings' env, the
 // gate in its own environment. The SDK starts each Claude Code process unchanged, with no
 // NODE_OPTIONS of its own. Every agent run has the runner's OOM score unless the runner logged that
 // it could not raise it; sf serve keeps the test's own score. The parent's NODE_OPTIONS never
 // reaches an agent.
-async function launched(name: string, heapMb: number | undefined, sandbox: 'on' | 'off', nodeOptions: string | null): Promise<void> {
-  const env = await newEnv(name, gateEnv({ NODE_OPTIONS: '--max-old-space-size=7777', ...(sandbox === 'off' ? { SF_SANDBOX: 'off' } : {}) }));
+async function launched(name: string, heapMb: number | undefined, nodeOptions: string | null): Promise<void> {
+  const env = await newEnv(name, gateEnv({ NODE_OPTIONS: '--max-old-space-size=7777' }));
   const repo = await newRepo(env, `${name}-repo`, false);
   if (heapMb !== undefined) {
-    await saveRegistry({ workspaces: { app: { read_checkout: repo, work_checkout: repo, job_node_heap_mb: heapMb } } }, env.config);
+    await saveRegistry({ workspaces: { app: { read_checkout: repo, work_checkout: repo, test_command: 'echo all tests passed', job_node_heap_mb: heapMb } } }, env.config);
   }
   await putTask(env, repo, 'M-1', 'Cap the heap');
   await script(env, [
@@ -167,11 +169,9 @@ async function launched(name: string, heapMb: number | undefined, sandbox: 'on' 
   if (await ownScoreWritable(own)) {
     assert.ok(raised, runnerLog);
   }
-  // The gate and both Implementer turns went through bwrap with the sandbox on, and were launched
-  // directly with it off.
-  const [gateRuns, allRuns] = [(await bwrapLog(env)).length, (await bwrapLog(env, { implementer: true })).length];
-  assert.equal(gateRuns > 0, sandbox === 'on');
-  assert.equal(allRuns - gateRuns, sandbox === 'on' ? 2 : 0);
+  // The gate, the review and both Implementer turns went through bwrap.
+  const wrapped = (await bwrapLog(env, { implementer: true })).map((run) => run.argv.slice(run.argv.indexOf('--') + 1));
+  assert.deepEqual([wrapped.filter((command) => command.includes(fakeCodex)).length, wrapped.filter((command) => command.includes(FAKE)).length], [1, 3]);
   const runs = { implementer: await memoryLog(env.home, 'fake-claude.log'), review: await memoryLog(env.home, 'fake-review.log'), gate: await memoryLog(env.home, 'fake-codex.log') };
   assert.deepEqual([runs.implementer.length, runs.review.length, runs.gate.length], [2, 1, 1]);
   for (const [agent, memories] of Object.entries(runs)) {
@@ -189,15 +189,10 @@ async function launched(name: string, heapMb: number | undefined, sandbox: 'on' 
   }
 }
 
-test('end to end, the sandbox on: with job_node_heap_mb the commands of the Implementer and the gate in bwrap, and of the Claude review, get its NODE_OPTIONS, and every agent the runner\'s OOM score', async () => {
-  await launched('memory-capped', 3072, 'on', '--max-old-space-size=3072');
+test('end to end: with job_node_heap_mb the commands of the Implementer, the gate and the Claude review, each in bwrap, get its NODE_OPTIONS, and every agent the runner\'s OOM score', async () => {
+  await launched('memory-capped', 3072, '--max-old-space-size=3072');
 });
 
-test('end to end, the sandbox off: with job_node_heap_mb the commands of the Implementer and the gate launched directly get its NODE_OPTIONS too', async () => {
-  await launched('memory-capped-direct', 1536, 'off', '--max-old-space-size=1536');
-});
-
-test('end to end, without job_node_heap_mb: no agent or its commands get NODE_OPTIONS, though sf serve and the runner have the parent\'s, in bwrap or directly', async () => {
-  await launched('memory-plain', undefined, 'on', null);
-  await launched('memory-plain-direct', undefined, 'off', null);
+test('end to end, without job_node_heap_mb: no agent or its commands get NODE_OPTIONS, though sf serve and the runner have the parent\'s', async () => {
+  await launched('memory-plain', undefined, null);
 });

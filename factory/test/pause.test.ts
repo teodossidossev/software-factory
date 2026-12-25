@@ -13,16 +13,24 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { JobStore } from '../src/jobs.js';
 import { taskSha256 } from '../src/task-file.js';
-import { call, codexLog, codexScript, fakeCodex, fakeLog, newEnv, newRepo, putTask, readyCheck, refused, reviewLog, reviewScript, runCli, script, serve, stop, task, turnsStarted, waitFor } from './support/harness.js';
-import { CLEAN, count, eventsOf, exists, FIX, GATE_CLEAN, jobDir, LONG, mrText, nothingRuns, until, worktreeOf } from './support/pause.js';
+import { call, codexLog, codexScript, fakeCodex, fakeLog, newEnv, newRepo, putTask, readyCheck, refused, reviewLog, reviewScript, runCli, script, serve, stop, task, turnsStarted, waitFor, wholeFlow } from './support/harness.js';
+import { CLEAN, commandsCarriedOut, count, eventsOf, exists, FIX, GATE_CLEAN, jobDir, LONG, mrText, nothingRuns, until, worktreeOf } from './support/pause.js';
+
+wholeFlow();
+
+// A command of a turn that goes on beside it: it says that it waits, then writes never.txt in the
+// worktree once the test made never-goes, or after LONG.
+const NEVER = `(touch "$HOME/never-waits"; i=0; while [ ! -e "$HOME/never-goes" ] && [ $i -lt ${LONG / 100} ]; do sleep 0.1; i=$((i + 1)); done; echo x > never.txt) > /dev/null 2>&1 &`;
 
 test('Pause during a turn, the Task file rewritten while paused, then Resume: the same session goes on with the diff, the new sha256 is recorded', async () => {
   const env = await newEnv('pause-turn');
-  const repo = await newRepo(env, 'pause-turn-repo', false);
+  const repo = await newRepo(env, 'pause-turn-repo', false, null);
   await putTask(env, repo, 'P-1', 'Pause');
   await script(env, [
     { write: { 'a.txt': 'a\n' } },
-    { delayMs: LONG, write: { 'never.txt': 'x\n' } },
+    // Stopped in its command, which writes never.txt once the test lets it (or after LONG): the agent
+    // answered the message, so the Say is carried out.
+    { run: [['sh', '-c', NEVER]], hangTool: {}, text: 'Never said.' },
     { write: { 'b.txt': 'b\n' }, text: 'Went on.' },
   ]);
   const served = await serve(env);
@@ -36,18 +44,26 @@ test('Pause during a turn, the Task file rewritten while paused, then Resume: th
     const session = started.session_id;
     assert.ok(session !== null);
 
-    // A message starts the long turn; Pause stops it at once.
+    // The workspace has no test command: the clean change stops there. A message starts the long turn; Pause stops it at once.
+    await call(served, 'mark_clean', { workspace: 'app', ticket: 'P-1' });
+    assert.equal((await waitFor(served, 'P-1', 'needs_human')).error.code, 'tests_unavailable');
     assert.equal((await runCli(env, ['say', 'app', 'P-1', 'Go', 'on'])).code, 0);
     await turnsStarted(env, 2);
+    await commandsCarriedOut(env, 'P-1');
+    await until('the turn\'s command to run', () => exists(join(env.home, 'never-waits')));
     const paused = await runCli(env, ['pause', 'app', 'P-1']);
     assert.equal(paused.code, 0, paused.stderr);
     assert.match(paused.stdout, /^state: paused\nbranch: P-1-pause\nstep: turn$/m);
+    // A command that outlived the Pause would write its file from here on.
+    await writeFile(join(env.home, 'never-goes'), '');
     await nothingRuns(env, served);
     const job = (await jobs.read('app', 'P-1'))!;
     assert.deepEqual([job.state, job.iteration, job.session_id, job.paused?.from, job.paused?.step], ['paused', 1, session, 'working', 'turn']);
     assert.equal(await exists(join(worktreeOf(env, 'P-1'), 'a.txt')), true);
     assert.equal(await exists(join(worktreeOf(env, 'P-1'), 'never.txt')), false);
-    assert.deepEqual((await eventsOf(env, 'P-1')).filter((record) => record.type === 'interrupted').map((record) => [record.iteration, record.step]), [[2, 'turn']]);
+    const events = await eventsOf(env, 'P-1');
+    assert.deepEqual(events.filter((record) => record.iteration === 2 && (record.message?.type === 'result' || JSON.stringify(record).includes('Never said.'))), []);
+    assert.deepEqual(events.filter((record) => record.type === 'interrupted').map((record) => [record.iteration, record.step]), [[2, 'turn']]);
     // A paused job takes no message; the Context owner may rewrite its Task file.
     assert.equal((await runCli(env, ['say', 'app', 'P-1', 'x'])).code, 1);
     const changed = `${task('P-1', 'Pause')}\nAlso greet the reader.\n`;
@@ -59,7 +75,7 @@ test('Pause during a turn, the Task file rewritten while paused, then Resume: th
     assert.match(resumed.stdout, /^state: working\niteration: 1\nstep: turn\ntask_changed: true$/m);
     await waitFor(served, 'P-1', 'awaiting_review', 2);
     const log = await fakeLog(env);
-    assert.equal(log.length, 2, 'the killed turn never got to log');
+    assert.equal(log.length, 3, 'the first turn, the killed one and the one that goes on');
     const last = log.at(-1)!;
     assert.equal(last.sessionId, session);
     assert.ok(last.argv.includes(`--resume=${session}`), JSON.stringify(last.argv));
@@ -176,7 +192,7 @@ test('Pause during the joint round\'s gate kills Codex and records no verdict; C
   }
 });
 
-test('Pause is refused while the MR is prepared and outside working and awaiting_review', async () => {
+test('Pause takes a job that prepares its MR, and is refused outside working, awaiting_review and that preparation', async () => {
   const env = await newEnv('pause-refused');
   const repo = await newRepo(env, 'pause-refused-repo', false);
   await putTask(env, repo, 'P-1', 'Refused');
@@ -187,10 +203,13 @@ test('Pause is refused while the MR is prepared and outside working and awaiting
     await waitFor(served, 'P-1', 'awaiting_review', 1);
     await call(served, 'mark_clean', { workspace: 'app', ticket: 'P-1' });
     await waitFor(served, 'P-1', 'preparing_mr', 1);
-    const refusal = await runCli(env, ['pause', 'app', 'P-1']);
-    assert.equal(refusal.code, 1);
-    assert.match(refusal.stderr, /^sf: The job is preparing the MR/);
-    assert.equal((await call(served, 'check', { workspace: 'app', ticket: 'P-1' })).state, 'preparing_mr');
+    await turnsStarted(env, 2);
+    const paused = await runCli(env, ['pause', 'app', 'P-1']);
+    assert.equal(paused.code, 0, paused.stderr);
+    assert.match(paused.stdout, /^state: paused\nbranch: P-1-refused\nstep: null$/m);
+    await nothingRuns(env, served);
+    const job = (await new JobStore(env.state).read('app', 'P-1'))!;
+    assert.deepEqual([job.state, job.paused?.from, job.paused?.step], ['paused', 'preparing_mr', null]);
     assert.equal((await runCli(env, ['abort', 'app', 'P-1'])).code, 0);
     const again = await runCli(env, ['pause', 'app', 'P-1']);
     assert.equal(again.code, 1);

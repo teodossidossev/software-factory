@@ -12,7 +12,9 @@ import { type ImplementerResult, parseImplementerResult } from '../src/implement
 import { JobStore } from '../src/jobs.js';
 import { IMPLEMENTER_QUESTION, MAX_QUESTION_CHARS, openQuestions, questionMessage } from '../src/question-stop.js';
 import { canonicalStop, STOPS } from '../src/stops.js';
-import { call, newEnv, newRepo, putTask, runCli, script, serve, stop, waitFor } from './support/harness.js';
+import { call, newEnv, newRepo, putTask, runCli, script, serve, stop, waitFor, wholeFlow } from './support/harness.js';
+
+wholeFlow();
 
 function mrText(header: string): string {
   return [
@@ -131,6 +133,7 @@ test('a Say that answers the stop carries its state change\'s time and iteration
     { text: report('Q-4', 'Nothing.', 'Which branch?') },
     { write: { '.software-factory/Q-4.mr.md': mrText('feat(Q-4): Ask, then go on') }, text: 'prepared' },
     { write: { 'a.txt': 'a\n' }, text: 'iteration 2' },
+    { write: { '.software-factory/Q-4.mr.md': mrText('feat(Q-4): Ask, then go on') }, text: 'prepared' },
     { write: { 'b.txt': 'b\n' }, text: 'iteration 3' },
   ]);
   const served = await serve(env);
@@ -142,7 +145,9 @@ test('a Say that answers the stop carries its state change\'s time and iteration
     assert.equal(stopped.error.code, 'implementer_question');
     assert.equal((await runCli(env, ['say', 'app', 'Q-4', 'Branch X.'])).code, 0);
     await waitFor(served, 'Q-4', 'awaiting_review', 2);
-    // In awaiting_review: an ordinary Say.
+    // At ready_for_human_review: an ordinary Say.
+    await call(served, 'mark_clean', { workspace: 'app', ticket: 'Q-4' });
+    await waitFor(served, 'Q-4', 'ready_for_human_review', 2);
     assert.equal((await runCli(env, ['say', 'app', 'Q-4', 'One more line.'])).code, 0);
     await waitFor(served, 'Q-4', 'awaiting_review', 3);
   } finally {
@@ -163,11 +168,11 @@ test('a Say that answers the stop carries its state change\'s time and iteration
   assert.equal(JSON.stringify(says).includes('Branch X'), false);
   // The records: the asking turn (its runner ended at awaiting_review), the MR text turn (the next
   // iteration at its dequeue, as its prompt event), the question from the stop the next runner
-  // committed, then the Says' turns; one question only.
+  // committed, then the Says' turns with the MR text turn between them; one question only.
   const dir = jobs.dir('app', 'Q-4');
   const made = await records(dir);
   assert.deepEqual(made.map((record) => `${record.implementer.kind}/${record.implementer.outcome}/${record.iteration}`), [
-    'implementation/done/1', 'mr_text/done/2', 'question/question/1', 'implementation/done/2', 'implementation/done/3',
+    'implementation/done/1', 'mr_text/done/2', 'question/question/1', 'implementation/done/2', 'mr_text/done/3', 'implementation/done/3',
   ]);
   const question = made[2]!;
   assert.deepEqual(question.implementer.source_result, made[0]!.ref);
@@ -178,7 +183,7 @@ test('a Say that answers the stop carries its state change\'s time and iteration
   assert.equal(question.implementer.stopped_at, stops[0]!.ts);
   assert.ok(question.attempt.startsWith(row.ts.replace(/[-:.]/g, '')));
   assert.deepEqual([question.status, question.implementer.disposition, question.metrics.seconds, question.metrics.cost_usd], ['needs_human', 'stopped', null, null]);
-  assert.deepEqual((await jobs.readMeta('app', 'Q-4', 3)).implementer_result, made[4]!.ref);
+  assert.deepEqual((await jobs.readMeta('app', 'Q-4', 3)).implementer_result, made[5]!.ref);
 });
 
 test('MR step: no change and "None." stops as before (mr_text_missing); a change with an open question goes on to the MR text', async () => {

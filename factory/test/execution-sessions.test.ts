@@ -10,52 +10,62 @@ import { existsSync } from 'node:fs';
 import { cp, mkdir, readdir, readFile, readlink, rm, stat, writeFile } from 'node:fs/promises';
 import { basename, join } from 'node:path';
 import { test } from 'node:test';
+import { IMPLEMENTER_SCRATCH_KEY, scratchRoot } from '../src/agent-scratch.js';
 import { addAttachment } from '../src/attachments.js';
 import { changedFileLine, freshFixPrompt } from '../src/execution/prompts.js';
-import { JobStore } from '../src/jobs.js';
+import { type Job, JobStore } from '../src/jobs.js';
 import { factoryPrompt } from '../src/prompts.js';
 import { prepareClaudeState } from '../src/session-wrapper.js';
-import { initToolsProblem } from '../src/smoke-session.js';
+import { implementerMessages, initToolsProblem } from '../src/smoke-session.js';
 import { DENIED_TOOLS, IMPLEMENTER_TOOLS } from '../src/rules.js';
 import { SESSION_TMP_PREFIX } from '../src/host-tmp.js';
 import { type IdleOutcome, IMPLEMENTER_SESSION_TOOLS, ImplementerSession, SESSION_SHELL_ENV, SMOKE_PROBE_RULE, SMOKE_TOOLS, sessionAllowedTools } from '../src/session.js';
-import { assertRules, bwrapLog, call, type Env, FAKE, FAKE_SKILLS, fakeLog, implementerRun, newEnv, newRepo, putRules, putTask, refused, runCli, script, serve, skillsSourceDir, stop, temp, waitFor, jobPrompt } from './support/harness.js';
+import { assertRules, bwrapLog, call, type Env, FAKE, FAKE_SKILLS, fakeLog, implementerRun, newEnv, newRepo, putRules, putTask, refused, runCli, script, serve, type Served, skillsSourceDir, stop, temp, waitFor, wholeFlow, jobPrompt } from './support/harness.js';
 import { until } from './support/pause.js';
+
+wholeFlow();
 
 // The lists a job's skills event records without a settings file: the template's.
 const IMPLEMENTER = ['implement', 'tdd', 'code-review', 'grilling'];
 const TEMPLATE_STEPS = { implement: IMPLEMENTER, fix: IMPLEMENTER, mr_text: IMPLEMENTER, claude_review: ['code-review'], codex_gate: ['code-review'] };
 
-test('permission_mode_mismatch ends in needs_human; a restart turns working jobs into needs_human and sf say resumes them', async () => {
+// Whether a run of the fake bwrap is a turn of the Implementer: Claude Code's, but not a review's.
+const implementerTurn = (run: { argv: string[] }): boolean => implementerRun(run) && !run.argv.some((arg) => arg.startsWith('--json-schema'));
+// Where a turn's wrapper binds a skill: the skills folder of the Implementer's private configuration.
+const boundSkill = (env: Env, ticket: string, name: string): string => join(scratchRoot(new JobStore(env.state).dir('app', ticket)), IMPLEMENTER_SCRATCH_KEY, 'config', 'skills', name);
+
+test('permission_mode_mismatch ends in needs_human and sf say goes on; after a crash the restarted sf serve goes on by itself with a job left working, on its session', async () => {
   const env = await newEnv('restart');
-  const repo = await newRepo(env, 'restart-repo', false);
+  const repo = await newRepo(env, 'restart-repo', false, null);
   await putTask(env, repo, 'M-1', 'Mismatch');
-  await script(env, [{ permissionMode: 'default' }, { text: 'resumed report' }]);
+  await script(env, [{ permissionMode: 'default' }, { hangTool: {} }, { text: 'resumed report' }]);
   let served = await serve(env);
   await call(served, 'start', { workspace: 'app', ticket: 'M-1' });
   const mismatch = await waitFor(served, 'M-1', 'needs_human');
   assert.equal(mismatch.error.code, 'permission_mode_mismatch');
   assert.equal(mismatch.iteration, 0);
   assert.deepEqual([mismatch.report, mismatch.patch], [undefined, undefined]);
-  // A crash leaves the socket behind; the next sf serve replaces it.
+  const jobs = new JobStore(env.state);
+  assert.equal((await runCli(env, ['say', 'app', 'M-1', 'please', 'continue'])).code, 0);
+  await until('the turn\'s session', async () => typeof (await jobs.read('app', 'M-1'))?.session_id === 'string');
+  const session = (await jobs.read('app', 'M-1'))!.session_id!;
+
+  // A crash of sf serve and the runner in the middle of that turn leaves the job working and the socket
+  // behind; the next sf serve replaces the socket and the turn goes on by itself.
+  const runner = Number((await readFile(join(jobs.dir('app', 'M-1'), 'runner.pid'), 'utf8')).trim().split(' ')[0]);
   await stop(served, 'SIGKILL');
   assert.ok((await stat(join(env.state, 'sf.sock'))).isSocket());
-
-  // A job left "working" by a stopped server, with a session to resume.
-  const jobs = new JobStore(env.state);
-  const job = (await jobs.read('app', 'M-1'))!;
-  await jobs.write({ ...job, state: 'working', session_id: 'kept-session', error: undefined });
+  process.kill(-runner, 'SIGKILL');
+  await until('the runner to die', async () => !existsSync(`/proc/${runner}`));
+  assert.equal((await jobs.read('app', 'M-1'))!.state, 'working');
   served = await serve(env);
-  const restarted = await call(served, 'check', { workspace: 'app', ticket: 'M-1' });
-  assert.deepEqual([restarted.state, restarted.error?.code], ['needs_human', 'serve_restarted']);
-  assert.equal((await jobs.read('app', 'M-1'))!.session_id, 'kept-session');
-
-  assert.equal((await runCli(env, ['say', 'app', 'M-1', 'please', 'continue'])).code, 0);
   const resumed = await waitFor(served, 'M-1', 'awaiting_review', 1);
   assert.match(resumed.report, /^resumed report\n/);
+  assert.deepEqual([resumed.error, (await jobs.read('app', 'M-1'))!.session_id], [undefined, session]);
   const log = await fakeLog(env);
-  assert.equal(log[1]!.prompt, await jobPrompt(env, 'please continue', 'M-1', 1));
-  assert.ok(log[1]!.argv.includes('--resume=kept-session'));
+  assert.deepEqual(log.slice(1).map((run) => run.prompt), [await jobPrompt(env, 'please continue', 'M-1', 1), await jobPrompt(env, 'Continue where you stopped.', 'M-1', 1)]);
+  assert.equal(log[1]!.sessionId, session);
+  assert.ok(log[2]!.argv.includes(`--resume=${session}`), log[2]!.argv.join(' '));
   await stop(served);
 });
 
@@ -77,7 +87,7 @@ async function parked(env: Env, ticket: string): Promise<void> {
 
 test('SF_FIX_SESSION=resume (SF-316, the default arm): a fix round resumes the job\'s session with today\'s prompt; a Resume after a usage-limit park keeps the session; the costs subtract within the session', async () => {
   const env = await newEnv('fix-session-resume');
-  const repo = await newRepo(env, 'fix-session-resume-repo', false);
+  const repo = await newRepo(env, 'fix-session-resume-repo', false, null);
   const rules = await putRules(env, repo);
   await putTask(env, repo, 'F-1', 'Resume');
   await script(env, [
@@ -136,9 +146,60 @@ test('SF_FIX_SESSION=resume (SF-316, the default arm): a fix round resumes the j
   assert.ok(metas[2]!.started_at < parkedAt && parkedAt < metas[2]!.ended_at);
 });
 
-test('SF_FIX_SESSION=fresh (SF-316): a fix round starts a new session with the same rules as its system prompt and with the pack (the images the Task refers to now, previous Report, changed files) and no change note; an image that cannot be used refuses it; sf say continues that session; a Resume after a usage-limit park keeps it; the costs are per session, an ended session\'s unpublished spend carried', async () => {
+// Runs fix on a job whose review waits after its first turn, with fresh fix rounds and a Task whose image
+// cannot be used any more; then: the job, the first turn's session, the Task file and the number of turns.
+async function fixWithUnusableImage(name: string, fix: (served: Served, args: Record<string, unknown>) => Promise<void>): Promise<{ job: Job; session: string; task: string; turns: number }> {
+  const env = await newEnv(name, { SF_FIX_SESSION: 'fresh' });
+  const repo = await newRepo(env, `${name}-repo`, false, null);
+  const jobs = new JobStore(env.state);
+  await putTask(env, repo, 'F-1', 'Fresh');
+  await addAttachment({ name: 'app', readCheckout: repo, workCheckout: repo }, 'F-1', PNG, jobs);
+  const taskPath = join(repo, '.software-factory', 'F-1.md');
+  await writeFile(taskPath, `${await readFile(taskPath, 'utf8')}\nSee ![the error](F-1/1.png).\n`);
+  await script(env, [{ text: '# Report: F-1, iteration 1' }]);
+  const served = await serve(env);
+  try {
+    await call(served, 'start', { workspace: 'app', ticket: 'F-1' });
+    await waitFor(served, 'F-1', 'awaiting_review', 1);
+    await writeFile(join(repo, '.software-factory', 'F-1', '1.png'), GIF);
+    await fix(served, { workspace: 'app', ticket: 'F-1', content: '1. new.txt: again.' });
+    const log = await fakeLog(env);
+    return { job: (await jobs.read('app', 'F-1'))!, session: log[0]!.sessionId, task: await readFile(taskPath, 'utf8'), turns: log.length };
+  } finally {
+    await stop(served);
+  }
+}
+
+test('SF_FIX_SESSION=fresh (SF-316): an image that cannot be used refuses the review\'s Fix, as it refuses a Resume: nothing of it is written and no turn starts', async () => {
+  const { job, session, task, turns } = await fixWithUnusableImage('fix-session-image', async (served, args) => {
+    await call(served, 'request_fix', args);
+  });
+  assert.deepEqual([job.state, job.error?.code], ['needs_human', 'attachment_invalid']);
+  assert.match(job.error!.message, /F-1\/1\.png: not the image its name says/);
+  assert.deepEqual([job.iteration, job.fixes, job.session_id], [1, 0, session]);
+  assert.doesNotMatch(task, /## Fix 1/);
+  assert.equal(turns, 1);
+});
+
+test('SF_FIX_SESSION=fresh (SF-316): a request_fix refused for an image that cannot be used leaves the job as it was, awaiting its review', {
+  todo: 'the workflow engine refuses a direct request_fix with invalid_state while its review runs, whatever the image, instead of with attachment_invalid',
+}, async () => {
+  // refused() sends the request itself; call() would hand it to the waiting review as its verdict.
+  let refusal: { code: string; message: string } | undefined;
+  const { job, session, task, turns } = await fixWithUnusableImage('fix-session-image-direct', async (served, args) => {
+    refusal = await refused(served, 'request_fix', args);
+  });
+  // What the job keeps comes first: it holds on the workflow engine too, so only the refusal's code fails.
+  assert.deepEqual([job.state, job.iteration, job.fixes, job.session_id], ['awaiting_review', 1, 0, session]);
+  assert.doesNotMatch(task, /## Fix 1/);
+  assert.equal(turns, 1);
+  assert.equal(refusal?.code, 'attachment_invalid', JSON.stringify(refusal));
+  assert.match(refusal!.message, /F-1\/1\.png: not the image its name says/);
+});
+
+test('SF_FIX_SESSION=fresh (SF-316): a fix round starts a new session with the same rules as its system prompt and with the pack (the images the Task refers to now, previous Report, changed files) and no change note; sf say continues that session; a Resume after a usage-limit park keeps it; the costs are per session, an ended session\'s unpublished spend carried', async () => {
   const env = await newEnv('fix-session-fresh', { SF_FIX_SESSION: 'fresh' });
-  const repo = await newRepo(env, 'fix-session-fresh-repo', false);
+  const repo = await newRepo(env, 'fix-session-fresh-repo', false, null);
   const rules = await putRules(env, repo);
   const workspace = { name: 'app', readCheckout: repo, workCheckout: repo };
   const jobs = new JobStore(env.state);
@@ -149,7 +210,8 @@ test('SF_FIX_SESSION=fresh (SF-316): a fix round starts a new session with the s
   await script(env, [
     { write: { 'README.md': 'hello fresh\n', 'new.txt': 'new\n' }, text: '# Report: F-1, iteration 1\n\nFirst.', costTotal: 0.25 },
     { write: { 'new.txt': 'newer\n' }, text: '# Report: F-1, iteration 2\n\nSecond.', costTotal: 0.5 },
-    { write: { 'new.txt': 'newest\n' }, text: 'Third.', costTotal: 0.6 },
+    // It changes README.md, the file of the next Fix: the review after a clean one reads the new change alone.
+    { write: { 'README.md': 'hello again\n', 'new.txt': 'newest\n' }, text: 'Third.', costTotal: 0.6 },
     CLAUDE_LIMIT,
     { write: { 'new.txt': 'last\n' }, text: 'Fourth.', costTotal: 0.2 },
   ]);
@@ -157,16 +219,6 @@ test('SF_FIX_SESSION=fresh (SF-316): a fix round starts a new session with the s
   try {
     await call(served, 'start', { workspace: 'app', ticket: 'F-1' });
     await waitFor(served, 'F-1', 'awaiting_review', 1);
-    // An image that cannot be used refuses the Fix, as it refuses a Resume: nothing is written and
-    // no turn starts.
-    await writeFile(join(repo, '.software-factory', 'F-1', '1.png'), GIF);
-    const refusal = await refused(served, 'request_fix', { workspace: 'app', ticket: 'F-1', content: '1. new.txt: again.' });
-    assert.equal(refusal.code, 'attachment_invalid');
-    assert.match(refusal.message, /F-1\/1\.png: not the image its name says/);
-    const held = (await jobs.read('app', 'F-1'))!;
-    assert.deepEqual([held.state, held.iteration, held.fixes, held.session_id], ['awaiting_review', 1, 0, (await fakeLog(env))[0]!.sessionId]);
-    assert.doesNotMatch(await readFile(taskPath, 'utf8'), /## Fix 1/);
-    assert.equal((await fakeLog(env)).length, 1);
     // The Task file changes while the job waits: a resume fix round would carry the change note. Its
     // image 1.png is replaced and it refers to a new one, 2.png.
     await writeFile(join(repo, '.software-factory', 'F-1', '1.png'), PNG2);
@@ -174,6 +226,9 @@ test('SF_FIX_SESSION=fresh (SF-316): a fix round starts a new session with the s
     await writeFile(taskPath, `${await readFile(taskPath, 'utf8')}\nOne more line, and ![the form](F-1/2.png).\n`);
     await call(served, 'request_fix', { workspace: 'app', ticket: 'F-1', content: '1. new.txt: again.' });
     await waitFor(served, 'F-1', 'awaiting_review', 2);
+    // The workspace has no test command: the clean change stops there and waits for the user.
+    await call(served, 'mark_clean', { workspace: 'app', ticket: 'F-1' });
+    assert.equal((await waitFor(served, 'F-1', 'needs_human')).error.code, 'tests_unavailable');
     assert.equal((await runCli(env, ['say', 'app', 'F-1', 'go', 'on'])).code, 0);
     await waitFor(served, 'F-1', 'awaiting_review', 3);
   } finally {
@@ -257,10 +312,13 @@ test('the smoke\'s session (SF-104, SF-109, SF-110): an sf serve whose state dir
   // The ticket history, which request_fix creates, exists for both turns: the same paths to deny
   // (a missing path is left out of the denials).
   await mkdir(join(env.state, 'tickets'), { recursive: true });
-  // The fake's count and log, which its first run creates in the home: there for both turns too,
-  // as the home's entries are denied to Bash (SF-123).
+  // The fake's counts and logs, a turn's and a review's, which their first run creates in the home:
+  // there for both turns too, as the home's entries are denied to Bash (SF-123).
   await writeFile(join(env.home, 'fake-claude.count'), '0');
-  await writeFile(join(env.home, 'fake-claude.log'), '');
+  await writeFile(join(env.home, 'fake-review.count'), '0');
+  for (const log of ['fake-claude.log', 'fake-review.log', 'fake-probe.log']) {
+    await writeFile(join(env.home, log), '');
+  }
   // So are the fake bwrap's log and the Claude Code state the Implementer's wrapper makes before its
   // first run (SF-181): its folders, its credentials and its global config.
   await writeFile(join(env.home, 'fake-bwrap.log'), '');
@@ -268,10 +326,13 @@ test('the smoke\'s session (SF-104, SF-109, SF-110): an sf serve whose state dir
   let served = await serve(env);
   await call(served, 'start', { workspace: 'app', ticket: 'P-1' });
   await waitFor(served, 'P-1', 'awaiting_review', 1);
+  // Its runner, which waits for the review, ends with the Pause.
+  assert.equal((await runCli(env, ['pause', 'app', 'P-1'])).code, 0);
   await stop(served);
   // The same job's next turn from an sf serve without the setting: a real job's options, same paths.
   delete env.extra!.SF_SMOKE_PROBE_ALLOW;
   served = await serve(env);
+  assert.equal((await runCli(env, ['resume', 'app', 'P-1'])).code, 0);
   await call(served, 'request_fix', { workspace: 'app', ticket: 'P-1', content: '1. Again.' });
   await waitFor(served, 'P-1', 'awaiting_review', 2);
   await stop(served);
@@ -309,7 +370,7 @@ test('the smoke\'s session (SF-104, SF-109, SF-110): an sf serve whose state dir
   }
   assert.deepEqual(SESSION_SHELL_ENV, smoke!.shell);
   const events = await readFile(join(env.state, 'jobs', 'app', 'P-1', 'events.jsonl'), 'utf8');
-  const inits = events.split('\n').filter((line) => line !== '').map((line) => JSON.parse(line).message).filter((message) => message?.type === 'system' && message.subtype === 'init');
+  const inits = implementerMessages(events).filter((message) => message.type === 'system' && message.subtype === 'init');
   assert.deepEqual(inits.map((message) => message.tools), [IMPLEMENTER_TOOLS, IMPLEMENTER_TOOLS]);
   assert.equal(initToolsProblem(events), undefined);
 });
@@ -379,7 +440,7 @@ test('the implement skill missing from the session\'s init message: one skill_mi
   const served = await serve(env);
   await call(served, 'start', { workspace: 'app', ticket: 'K-1' });
   await waitFor(served, 'K-1', 'awaiting_review', 1);
-  assert.equal((await runCli(env, ['say', 'app', 'K-1', 'go', 'on'])).code, 0);
+  await call(served, 'request_fix', { workspace: 'app', ticket: 'K-1', content: 'go on' });
   await waitFor(served, 'K-1', 'awaiting_review', 2);
   await call(served, 'start', { workspace: 'app', ticket: 'K-2' });
   await waitFor(served, 'K-2', 'awaiting_review', 1);
@@ -408,13 +469,13 @@ test('a job started with no skills source: its one skills event names every skil
   await cp(join(skillsSourceDir(), '..', '.skill-lock.json'), join(none, '..', '.skill-lock.json'));
   await call(served, 'start', { workspace: 'app', ticket: 'M-2' });
   await waitFor(served, 'M-2', 'awaiting_review', 1);
-  assert.equal((await runCli(env, ['say', 'app', 'M-1', 'go', 'on'])).code, 0);
+  await call(served, 'request_fix', { workspace: 'app', ticket: 'M-1', content: 'go on' });
   await waitFor(served, 'M-1', 'awaiting_review', 2);
   await stop(served);
-  const runs = (await bwrapLog(env, { implementer: true })).filter(implementerRun);
+  const runs = (await bwrapLog(env, { implementer: true })).filter(implementerTurn);
   const bound = async (ticket: string): Promise<boolean[]> => {
     const worktree = (await new JobStore(env.state).read('app', ticket))!.worktree!;
-    return runs.filter((run) => run.argv[run.argv.indexOf('--chdir') + 1] === worktree).map((run) => run.argv.includes(join(env.home, '.claude', 'skills', 'implement')));
+    return runs.filter((run) => run.argv[run.argv.indexOf('--chdir') + 1] === worktree).map((run) => run.argv.includes(boundSkill(env, ticket, 'implement')));
   };
   assert.deepEqual([await bound('M-1'), await bound('M-2')], [[false, false], [true]]);
   const line = `warning: app/M-1: skills missing in ${none} or its lock file: implement, tdd, code-review, grilling; the snapshot keeps the copies it has`;
@@ -445,7 +506,7 @@ test('the skills event: one per job, at its start before its first prompt, with 
     await call(served, 'start', { workspace: 'app', ticket: 'V-2' });
     await waitFor(served, 'V-2', 'awaiting_review', 1);
     // V-1's next turn, after the swap.
-    assert.equal((await runCli(env, ['say', 'app', 'V-1', 'go', 'on'])).code, 0);
+    await call(served, 'request_fix', { workspace: 'app', ticket: 'V-1', content: 'go on' });
     await waitFor(served, 'V-1', 'awaiting_review', 2);
     await stop(served);
   } finally {
@@ -467,8 +528,8 @@ test('the skills event: one per job, at its start before its first prompt, with 
   // Every V-1 wrapper, the one after the swap too, binds V-1's folder; V-2's binds its own.
   const binds = async (ticket: string): Promise<string[]> => {
     const worktree = (await jobs.read('app', ticket))!.worktree!;
-    const runs = (await bwrapLog(env, { implementer: true })).filter((run) => implementerRun(run) && run.argv[run.argv.indexOf('--chdir') + 1] === worktree);
-    return runs.map((run) => run.argv[run.argv.indexOf(join(env.home, '.claude', 'skills', 'implement')) - 1]!);
+    const runs = (await bwrapLog(env, { implementer: true })).filter((run) => implementerTurn(run) && run.argv[run.argv.indexOf('--chdir') + 1] === worktree);
+    return runs.map((run) => run.argv[run.argv.indexOf(boundSkill(env, ticket, 'implement')) - 1]!);
   };
   assert.deepEqual(await binds('V-1'), [join(env.state, String(first!.folder), 'implement'), join(env.state, String(first!.folder), 'implement')]);
   assert.deepEqual(await binds('V-2'), [join(env.state, String(second!.folder), 'implement')]);

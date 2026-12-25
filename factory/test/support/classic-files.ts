@@ -15,23 +15,6 @@ const DELIVERY: readonly string[] = [
 
 // The runner, its turns and messages, the pause, the sandbox, the queue.
 const RUNNER: readonly string[] = [
-  'abort-notify',
-  'dashboard-setup',
-  'execution',
-  'execution-sessions',
-  'goals',
-  'pause',
-  'pause-preparation',
-  'pause-restart',
-  'prompt-sender-flow',
-  'question-stop',
-  'queue',
-  'runner',
-  'runner-memory',
-  'sandbox-denials',
-  'session-wrapper',
-  'turn-limit',
-  'workflow-agent-launch',
 ];
 
 // The review rounds, their reviewers and their limits.

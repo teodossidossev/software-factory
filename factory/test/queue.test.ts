@@ -27,8 +27,10 @@ import { TaskChecks, taskSha256 } from '../src/task-check.js';
 import { planCheck } from '../src/task-check-auto.js';
 import { writeTask } from '../src/task-file.js';
 import { TicketHistory } from '../src/ticket-history.js';
-import { call, type Env, FAKE, git, newEnv, newRepo, putTask, readyCheck, refused, runCli, script, serve, stop, task, temp, turnsStarted, waitFor } from './support/harness.js';
+import { call, type Env, FAKE, git, newEnv, newRepo, putTask, readyCheck, refused, runCli, script, serve, stop, task, temp, turnsStarted, waitFor, wholeFlow } from './support/harness.js';
 import { coldest, startupFixture, startupReaders, timed } from './support/dashboard-startup-fixture.js';
+
+wholeFlow();
 
 const TIMEOUT = { timeout: 60_000 };
 // The end-to-end test below makes some 25 sf CLI calls, three sf serve starts, six turns and four
@@ -1220,24 +1222,22 @@ test('usage limit (SF-072): resume-only resumes and holds the queue by hand; wai
   }
 });
 
-test('usage limit: a parked classic MR preparation is resumed by the timer under resume-then-queue and resume-only, back to preparing_mr, and only marked under wait', TIMEOUT, async () => {
+test('usage limit: a parked MR preparation is resumed by the timer under resume-then-queue and resume-only, back to preparing_mr, and only marked under wait', TIMEOUT, async () => {
   const w = await world('queue-limit-mr');
   const clock = { now: T0 };
   const { queue, notes } = limitQueue(w, clock);
-  const mrParked = (ticket: string, at: string, resetsAt: string, step: 'mr_text' | 'mr_rebase' | 'move_rebase'): Job => {
-    const job = parked('app', ticket, at, resetsAt);
-    return { ...job, paused: { from: 'preparing_mr', step, at, mr: { target_ref: 'origin/main' } } };
-  };
+  // As the workflow engine parks it: at the MR text turn, the only one of the preparation that parks.
+  const mrParked = (ticket: string, at: string, resetsAt: string): Job => ({ ...parked('app', ticket, at, resetsAt), engine: 'workflow', paused: { from: 'preparing_mr', step: 'mr_text', at } });
   try {
     // resume-then-queue (the default): resumed into preparing_mr, the queue not held.
-    await w.jobs.write(mrParked('M-1', iso(T0 - 1000), iso(T0 + 1000), 'mr_text'));
+    await w.jobs.write(mrParked('M-1', iso(T0 - 1000), iso(T0 + 1000)));
     clock.now = T0 + 1000;
     await queue.schedule();
     await queue.idle();
     assert.deepEqual([w.execution.resets, (await w.jobs.read('app', 'M-1'))!.state, (await w.store.read()).held], [['app/M-1 resume'], 'preparing_mr', false]);
     // resume-only: resumed too, the queue held by hand.
     await queue.rule('resume-only');
-    await w.jobs.write(mrParked('M-2', iso(T0 + 1500), iso(T0 + 2000), 'mr_rebase'));
+    await w.jobs.write(mrParked('M-2', iso(T0 + 1500), iso(T0 + 2000)));
     clock.now = T0 + 2000;
     await queue.schedule();
     await queue.idle();
@@ -1245,7 +1245,7 @@ test('usage limit: a parked classic MR preparation is resumed by the timer under
     // wait: marked, still parked, the queue held by hand.
     await queue.rule('wait');
     await queue.release();
-    await w.jobs.write(mrParked('M-3', iso(T0 + 2500), iso(T0 + 3000), 'move_rebase'));
+    await w.jobs.write(mrParked('M-3', iso(T0 + 2500), iso(T0 + 3000)));
     clock.now = T0 + 3000;
     await queue.schedule();
     await queue.idle();

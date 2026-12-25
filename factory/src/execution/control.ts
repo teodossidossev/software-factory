@@ -30,7 +30,7 @@ import { archiveWithFindings, archiveWithTask, MergedPass } from './archive.js';
 import { MrFindings } from '../mr-findings.js';
 import { readCheckNotes } from './check-notes.js';
 import type { ExclusiveScope, Resumed, Retired } from './dto.js';
-import { checkNotInCheckout } from './errors.js';
+import { checkNotInCheckout, cutPreparation } from './errors.js';
 import { firstPrompt, imagesChangedNote, mergeConflictTurn, pendingFixBlock, readJobFindings, sessionBlocks } from './prompts.js';
 import { exists, type FixOptions, gateSkipped } from './shared.js';
 import { jobEngine, runEngine } from './workflow-dispatch.js';
@@ -236,10 +236,7 @@ export class ControlPart {
       await refuseStagedMeanwhile(ports, job);
       if (job.state === 'preparing_mr' && !(await workflowReplay(ports, job))) {
         // from: preparing_mr (the guard above)
-        const next = await this.#store.transition(job, 'needs_human', 'pause', {
-          code: 'mr_interrupted',
-          message: 'The job was paused as its MR preparation began; go on with sf say (its iteration is reviewed again and a clean verdict prepares the branch again), or abort or reset the job.',
-        });
+        const next = await this.#store.transition(job, 'needs_human', 'pause', cutPreparation(job, 'mr_interrupted'));
         return { state: next.state, branch: next.branch, step: null };
       }
       if (job.state !== 'working' && job.state !== 'awaiting_review' && job.state !== 'preparing_mr') {

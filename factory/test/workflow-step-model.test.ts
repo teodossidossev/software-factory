@@ -337,8 +337,8 @@ async function guardedWorld(name: string): Promise<World> {
 const NAMES_TICKET = { write: { 'a.txt': 'see ABC-123 here\n' }, text: 'one' };
 const NAMES_NONE = { write: { 'a.txt': 'see the other ticket\n' }, text: 'two' };
 
-test('a rebase conflict\'s turn, taken while the workflow stands on Commit, takes the model and the effort of the step that ran last, the MR text', TIMEOUT, async () => {
-  const w = await world('step-model-conflict', TUNED);
+test('the Fix of a conflict at Commit, which enters the frozen workflow\'s Fix step, takes that step\'s own model, effort and session', TIMEOUT, async () => {
+  const w = await world('step-model-conflict', TUNED.replace('model: own-fix\n', 'model: own-fix\n    session: fresh\n'));
   await script(w.env, [held('world'), MR_TURN, turn('world and upstream')]);
   await reviewScript(w.env, [CLEAN, LAST, FAILED]);
   await serving(w.env, async (served) => {
@@ -348,18 +348,17 @@ test('a rebase conflict\'s turn, taken while the workflow stands on Commit, take
     await writeFile(join(w.repo, 'README.md'), 'hello upstream\n');
     git(w.repo, 'commit', '-q', '-am', 'upstream');
     await release(w, 'world');
-    // The resolution goes back to review, whose failure ends the case.
+    // The Fix's iteration is reviewed; that review's failure ends the case.
     await waitFor(served, T, 'needs_human', 2);
   });
+  assert.match((await w.jobs.readFix('app', T, { kind: 'iteration', n: 1 }))!, /^## Fix 1: Conflict$/m);
   const turns = await fakeLog(w.env);
-  assert.match(String(turns[2]!.prompt), /conflict/);
-  assert.equal(resumed(turns[2]!), turns[1]!.sessionId);
-  assert.deepEqual([modelArgs(turns), await turnResults(w)], [['own-implement', 'own-mr_text', 'own-mr_text'], ['own-implement', 'own-mr_text', 'own-mr_text']]);
-  assert.deepEqual(await turnEfforts(w), ['low', 'medium', 'medium']);
-  // The turn is Commit's own on the workflow engine, not a classic one.
+  assert.deepEqual([resumed(turns[1]!), resumed(turns[2]!)], [turns[0]!.sessionId, undefined]);
+  assert.deepEqual([modelArgs(turns), await turnResults(w)], [['own-implement', 'own-mr_text', 'own-fix'], ['own-implement', 'own-mr_text', 'own-fix']]);
+  assert.deepEqual(await turnEfforts(w), ['low', 'medium', 'xhigh']);
+  // No turn is Commit's own, and the run is not pinned to the classic engine.
   const { superseded, attempts } = await checkpointOf(w);
-  assert.deepEqual([(await jobOf(w)).workflow_superseded, superseded, Object.values(attempts).filter((record) => record.turn_stamp !== undefined).map((record) => [record.stepId, record.turn_stamp!.role])],
-    [undefined, undefined, [['commit', 'rebase']]]);
+  assert.deepEqual([(await jobOf(w)).workflow_superseded, superseded, Object.values(attempts).filter((record) => record.turn_stamp !== undefined)], [undefined, undefined, []]);
 });
 
 test('a Guard Fix, which enters the frozen workflow\'s Fix step, takes that step\'s own model', TIMEOUT, async () => {

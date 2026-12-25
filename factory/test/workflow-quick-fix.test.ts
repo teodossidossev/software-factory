@@ -18,8 +18,8 @@ import { CHECKPOINT_FILE, type WorkflowCheckpointV1 } from '../src/workflow-chec
 import type { Group, Step } from '../src/workflow-schema.js';
 import { SNAPSHOT_FILE, workflowSnapshotDigest, type WorkflowSnapshotV1 } from '../src/workflow-snapshot.js';
 import { eventsOf, until, worktreeOf } from './support/gate.js';
-import { codexLog, git, runCli, waitFor } from './support/harness.js';
-import { actions, asked, assertAskedOnce, checkpointOf, CLEAN, failing, FINDING, finished, jobOf, killedAfter, LARGE, logsOf, type Options, PARALLEL, PREPARED, quickEvents, quickfix, reach, READY, release, restart, reviewed, runnerGone, sf, small, started, T, TIMEOUT, turn, unpinned, within, type World } from './support/quick-fix-world.js';
+import { codexLog, git, waitFor } from './support/harness.js';
+import { actions, asked, assertAskedOnce, checkpointOf, CLEAN, failing, FINDING, finished, jobOf, LARGE, logsOf, type Options, PARALLEL, PREPARED, quickEvents, quickfix, reach, READY, release, restart, reviewed, runnerGone, sf, small, started, T, TIMEOUT, turn, unpinned, within, type World } from './support/quick-fix-world.js';
 
 const BRANCH = 'E-1-greet-the-reader';
 const accepts = (path: string): unknown => ({ output: { ...CLEAN.output, accepted_sensitive: [path] } });
@@ -164,7 +164,7 @@ describe('a small quick fix of a finished workflow job', PARALLEL, () => {
     ['small', 'still small, no review', 0, []],
     ['full', 'too large with the base\'s change, both reviewers', 3, [CLEAN]],
   ] as const) {
-    test(`a conflict at its commit is judged again after the conflict turn: ${title}`, TIMEOUT, async () => {
+    test(`a conflict at its commit is judged again after the Fix: ${title}`, TIMEOUT, async () => {
       const w = await finished(`qf-conflict-${name}`, READY, { gates: [CLEAN, CLEAN], turns: [held('fix'), PREPARED, RESOLVED, PREPARED], reviews: [...reviews], origin: true });
       await within(w, async () => {
         await asked(w);
@@ -288,43 +288,6 @@ describe('a quick fix whose turn\'s end fails inside the factory once its change
       await reach(w, READY, 3);
       await unpinned(w);
       assert.deepEqual([await actions(w), await reviewed(w)], [['asked', 'full'], 2]);
-    });
-  });
-});
-
-describe('a quick fix with a conflict at its commit, stopped once the resolution is judged and before the checkpoint settles the commit', PARALLEL, () => {
-  const cases = (['full', 'quick'] as const).flatMap((judged) => (['the settlement failing', 'the runner killed after the event'] as const).map((what) => [judged, what] as const));
-  cases.forEach(([judged, what], index) => {
-    test(`judged ${judged}, ${what}: the recovery stop at the judged iteration, ${judged === 'full' ? 'no longer a quick fix' : 'still a quick fix'}, the conflict's record kept and nothing going on from there`, TIMEOUT, async () => {
-      const w = await finished(`qf-conflict-cut-${index}`, READY, { turns: [turn('fix'), PREPARED, RESOLVED], origin: true });
-      await within(w, async () => {
-        const killed = what === 'the settlement failing' ? undefined : await killedAfter('event:quick_fix', 2); // asked, quick, then the resolution's
-        await restart(w, killed?.extra ?? await failing('complete:commit'));
-        await pushUpstream(w, judged === 'full' ? 3 : 0);
-        await quickfix(w);
-        if (killed !== undefined) {
-          await until('the cut', killed.fired);
-          await restart(w);
-        }
-        await waitFor(w.served, T, 'needs_human', 3);
-        await runnerGone(w);
-        const job = await jobOf(w);
-        const record = JSON.parse(await readFile(join(w.dir, 'commit-conflict.json'), 'utf8')) as { pre_rebase_oid: string; commit_attempt: string };
-        assert.deepEqual([job.error?.code, job.quick_fix?.from, await actions(w), await reviewed(w)], ['workflow_recovery_invalid', judged === 'full' ? undefined : READY, ['asked', 'quick', judged], 1]);
-        assert.ok(job.error!.message.includes(record.pre_rebase_oid), job.error!.message);
-        const { attempts, position } = await checkpointOf(w);
-        assert.deepEqual([position.attempt, attempts[record.commit_attempt]?.disposition, attempts[record.commit_attempt]?.settled_sessions?.length], [record.commit_attempt, 'active', 1]);
-        for (const words of [['retry', 'app', T], ['say', 'app', T, 'Go on.']]) {
-          const said = await runCli(w.env, words);
-          assert.deepEqual([said.code, (await jobOf(w)).state], [1, 'needs_human'], said.stdout);
-          assert.match(said.stderr, /Restart or Abort the job\./);
-        }
-        await runnerGone(w);
-        const before = [await jobOf(w), ...await logsOf(w)];
-        await restart(w);
-        await new Promise((resolve) => setTimeout(resolve, 1_500));
-        assert.deepEqual([await jobOf(w), ...await logsOf(w)], before);
-      });
     });
   });
 });

@@ -1,5 +1,6 @@
 // The job's worktree brought onto its target before a Fix (src/execution/onto-target.ts): who may move,
-// the conflict as Git writes it, the move and the same move made again after a cut, and the Fix's text.
+// Commit's way back from its stopped rebase and a rebase that a cut left, the conflict as Git writes it, the
+// move and the same move made again after a cut, and the Fix's text.
 // Each test makes its own commits; the ports are made by hand on a real job store.
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
@@ -7,15 +8,19 @@ import { chmod, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, symlink
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { after, afterEach, before, mock, test } from 'node:test';
-import { conflictAt, conflictFixContent, failedRunFix, markersLeft, mergedBaseline, moveOnto, movesOnto, type OntoPorts } from '../src/execution/onto-target.js';
+import { ownCommits, recordedCommits } from '../src/execution/delivery-effects.js';
+import { abortLeftRebase, backToBase, conflictAt, conflictFixContent, failedRunFix, markersLeft, mergedBaseline, metAtCommit, moveOnto, movesOnto, type OntoPorts, whyItStays } from '../src/execution/onto-target.js';
 import { restartableBranch } from '../src/execution/shared.js';
+import { needsProof } from '../src/execution/workflow-design-proof.js';
 import type { Onto } from '../src/fix-history.js';
 import { worktreeTree } from '../src/guard.js';
 import { type FileChange, type IterationMeta, type Job, JobStore } from '../src/jobs.js';
 import type { CheckWorktreeOptions } from '../src/merge-check.js';
+import { commitAndRebase, rebaseInProgress, rebaseOnto } from '../src/mr.js';
 import { fileChanges, iterationDelta, MAX_PATCH_BYTES } from '../src/patch.js';
 import type { Marks } from '../src/rules.js';
 import { type MergedInto, testsFixContent, type TestsRecord } from '../src/test-command.js';
+import { WorkflowCheckpointStore } from '../src/workflow-checkpoint.js';
 
 const { PATH, HOME } = process.env;
 let temp: string;
@@ -164,6 +169,18 @@ async function assertMoved(w: World, job: Job): Promise<void> {
   assert.equal(await restartableBranch(w.repo, saved!), true);
 }
 
+// The move of the job as saved refuses for why, with what takes the change away, and nothing changes. taken: the
+// commit the branch is to be taken back to, for a commit on it; else the advice is for a file.
+async function assertKept(w: World, why: string, taken?: string, onto = cleanOnto(w)): Promise<void> {
+  const held = await stateOf(w);
+  const advice = taken === undefined ? `Keep your change elsewhere: move a new file away, and take a reviewed one back with "git restore --source=${w.reviewed.slice(0, 12)} -- <file>" in the worktree.`
+    : `Keep it on a branch of its own and take T-1-x back with "git reset ${taken.slice(0, 12)}" in the worktree, which leaves the files.`;
+  await assert.rejects(moveOnto(w.ports, (await w.jobs.read('app', 'T-1'))!, onto), {
+    code: 'mr_failed', message: `The worktree was not moved onto ${w.target.slice(0, 12)}, because ${why}. Nothing of it was changed. ${advice} Then run sf retry app T-1.`,
+  });
+  assert.deepEqual(await stateOf(w), held);
+}
+
 test('movesOnto: a yes for a run that takes a Fix, whose worktree holds the reviewed change, and it changes nothing', async () => {
   const w = await world();
   const held = await stateOf(w);
@@ -171,6 +188,252 @@ test('movesOnto: a yes for a run that takes a Fix, whose worktree holds the revi
   assert.equal(await movesOnto(w.ports, w.job, w.into, w.tree), true);
   assert.deepEqual(await stateOf(w), held);
   assert.equal(logged.mock.callCount(), 0);
+});
+
+// A workflow claim without a snapshot that verifies: the proof is needed.
+const NEEDS_PROOF: Partial<Job> = { engine: 'workflow' };
+
+test('movesOnto and whyItStays: a run that needs a design proof may move as any other', async () => {
+  const w = await world();
+  const job = { ...w.job, ...NEEDS_PROOF };
+  assert.equal(await needsProof(w.jobs, job), true);
+  assert.equal(await movesOnto(w.ports, job, w.into, w.tree), true);
+  assert.equal(await whyItStays(w.ports, job, w.into, w.tree), undefined);
+});
+
+test('whyItStays gives the reason and logs nothing; an error passes through, where movesOnto says no and logs it', async () => {
+  const w = await world({ target: { ...TARGET, 'new/.gitignore': 'x\n' } });
+  const held = await stateOf(w);
+  assert.equal(await whyItStays(w.ports, w.job, w.into, w.tree), 'it changed new/.gitignore');
+  assert.deepEqual([await stateOf(w), logged.mock.callCount()], [held, 0]);
+  await writeFile(join(w.jobs.iterationDir('app', 'T-1', 1), 'meta.json'), '{ not json');
+  await assert.rejects(whyItStays(w.ports, w.job, w.into, w.tree), /JSON/u);
+  assert.equal(logged.mock.callCount(), 0);
+  assert.equal(await movesOnto(w.ports, w.job, w.into, w.tree), false);
+  assert.match(String(logged.mock.calls[0]!.arguments[0]), /^app\/T-1: the worktree stays on its base, not on origin\/main \([0-9a-f]{12}\): .*JSON/u);
+});
+
+// Both sides changed the same line.
+const CONFLICTS = { target: { 'a.txt': 'ONE\ntwo\nthree\n' }, change: { 'a.txt': 'uno\ntwo\nthree\n', 'change.txt': 'change\n' } };
+
+// Commit's rebase as it stops on the conflict, made by the factory's own commit; own: as for a run that needs
+// a design proof, which records its commits in own-commits.
+async function stoppedRebase(w: World, own = false): Promise<void> {
+  const dir = w.jobs.dir('app', 'T-1');
+  const prepared = await commitAndRebase(w.worktree, {
+    baseCommit: w.base, targetCommit: w.target, mrText: '# T-1: Change\n\nText.\n', reviewedTree: w.reviewed, ...(own ? { own: ownCommits(dir, w.worktree, 'T-1-x', w.base) } : {}),
+  });
+  assert.deepEqual(prepared, { kind: 'conflict', files: ['a.txt'] });
+  assert.equal((await recordedCommits(dir)).length, own ? 1 : 0);
+}
+
+// A commit that a person puts on the job's branch while a rebase of it stands.
+function commitByHand(w: World): string {
+  const theirs = git(w.repo, 'commit-tree', '-p', git(w.repo, 'rev-parse', 'T-1-x'), '-m', 'by hand', `${w.target}^{tree}`);
+  git(w.repo, 'update-ref', 'refs/heads/T-1-x', theirs);
+  return theirs;
+}
+
+for (const [name, needs] of [['any run', {}], ['a run that needs a design proof', NEEDS_PROOF]] as const) {
+  const own = needs.engine === 'workflow';
+
+  test(`backToBase: from the factory's stopped rebase, for ${name}: the reviewed files, nothing staged, the branch at the base, and the commit comes back`, async () => {
+    const w = await world(CONFLICTS);
+    const before = await stateOf(w);
+    await stoppedRebase(w, own);
+    const made = git(w.repo, 'rev-parse', 'T-1-x');
+    const commit = await backToBase(w.ports, { ...w.job, ...needs });
+    assert.equal(commit, made);
+    assert.deepEqual([git(w.repo, 'rev-parse', `${commit}^`), git(w.repo, 'rev-parse', `${commit}^{tree}`)], [w.base, w.reviewed]);
+    assert.deepEqual(await stateOf(w), before);
+    assert.equal(git(w.worktree, 'diff', '--cached', '--name-only'), '');
+    assert.equal(await rebaseInProgress(w.worktree), false);
+    assert.equal(await worktreeTree(w.worktree, w.base), w.reviewed);
+    assert.equal(git(w.repo, 'reflog', '-1', '--format=%gs', 'T-1-x'), 'reset: the reviewed change back on its base');
+    // What Commit goes on with: the worktree may move, with the merge of the commit that came back.
+    const { onto } = await conflictAt(optionsOf(w), w.into, commit);
+    assert.equal(await whyItStays(w.ports, { ...w.job, ...needs }, w.into, onto.tree), undefined);
+  });
+
+  test(`backToBase: a commit put on the branch by hand during the rebase, for ${name}: it stays there and the call throws`, async () => {
+    const w = await world(CONFLICTS);
+    await stoppedRebase(w, own);
+    const theirs = commitByHand(w);
+    // The rebase is still in progress: Git's own abort would put the branch back where that began.
+    await assert.rejects(backToBase(w.ports, { ...w.job, ...needs }), { message: `T-1-x holds ${theirs.slice(0, 12)}, which is not the factory's commit of iteration 1, so it was left there` });
+    assert.deepEqual([git(w.repo, 'rev-parse', 'T-1-x'), await rebaseInProgress(w.worktree), git(w.worktree, 'symbolic-ref', 'HEAD'), git(w.worktree, 'status', '--porcelain')], [theirs, false, 'refs/heads/T-1-x', '']);
+  });
+
+  test(`abortLeftRebase: a commit put on the branch by hand during the rebase, for ${name}: the rebase is aborted and the commit stays`, async () => {
+    const w = await world(CONFLICTS);
+    await stoppedRebase(w, own);
+    const theirs = commitByHand(w);
+    assert.equal(await abortLeftRebase(w.worktree), true);
+    assert.deepEqual([git(w.repo, 'rev-parse', 'T-1-x'), await rebaseInProgress(w.worktree), git(w.worktree, 'symbolic-ref', 'HEAD'), git(w.worktree, 'status', '--porcelain')], [theirs, false, 'refs/heads/T-1-x', '']);
+  });
+}
+
+test('abortLeftRebase: a rebase that Git does with patches (rebase.backend) is aborted too, and a commit put on the branch by hand stays', async () => {
+  const w = await world(CONFLICTS);
+  git(w.repo, 'config', 'rebase.backend', 'apply');
+  await stoppedRebase(w);
+  await readFile(git(w.worktree, 'rev-parse', '--git-path', 'rebase-apply/orig-head'), 'utf8');
+  const theirs = commitByHand(w);
+  assert.equal(await abortLeftRebase(w.worktree), true);
+  assert.deepEqual([git(w.repo, 'rev-parse', 'T-1-x'), await rebaseInProgress(w.worktree), git(w.worktree, 'status', '--porcelain')], [theirs, false, '']);
+});
+
+test('abortLeftRebase: with rebase.autoStash on, what Git put aside before the rebase is in the worktree again', async () => {
+  // An edit that no change of the factory takes, so it is still uncommitted when the rebase begins.
+  const w = await world({ ...CONFLICTS, base: { ...BASE, '.env': 'a\n' } });
+  git(w.repo, 'config', 'rebase.autoStash', 'true');
+  await put(w.worktree, { '.env': 'mine\n' });
+  await stoppedRebase(w);
+  assert.equal(await readFile(join(w.worktree, '.env'), 'utf8'), 'a\n');
+  assert.equal(await abortLeftRebase(w.worktree), true);
+  assert.deepEqual([await readFile(join(w.worktree, '.env'), 'utf8'), await rebaseInProgress(w.worktree), git(w.repo, 'stash', 'list')], ['mine\n', false, '']);
+});
+
+for (const [name, script, why] of [['finds none', 'exit 1', /^Error: git update-ref failed: .*refs\/heads\/T-1-x/u], ['fails', 'echo "fatal: no room left" >&2; exit 128', /^Error: git rev-parse failed: fatal: no room left$/u]] as const) {
+  test(`abortLeftRebase: a look at the branch that ${name} while it holds a commit made by hand: it throws, the commit stays, and the rebase is aborted once Git can look`, async () => {
+    const w = await world(CONFLICTS);
+    await stoppedRebase(w);
+    const theirs = commitByHand(w);
+    const held = await stateOf(w);
+    await fakeGit(w, 'refs/heads/T-1-x^{commit}', script);
+    await assert.rejects(abortLeftRebase(w.worktree), why);
+    process.env.PATH = PATH;
+    assert.deepEqual([await stateOf(w), await rebaseInProgress(w.worktree)], [held, true]);
+    assert.equal(await abortLeftRebase(w.worktree), true);
+    assert.deepEqual([git(w.repo, 'rev-parse', 'T-1-x'), await rebaseInProgress(w.worktree), git(w.worktree, 'status', '--porcelain')], [theirs, false, '']);
+  });
+}
+
+for (const [name, autoStash] of [['', false], [', with what Git put aside before the rebase', true]] as const) {
+  test(`abortLeftRebase: a branch that is gone is made again where the rebase began${name}`, async () => {
+    const w = await world({ ...CONFLICTS, base: { ...BASE, '.env': 'a\n' } });
+    if (autoStash) {
+      git(w.repo, 'config', 'rebase.autoStash', 'true');
+      await put(w.worktree, { '.env': 'mine\n' });
+    }
+    await stoppedRebase(w);
+    const commit = git(w.repo, 'rev-parse', 'T-1-x');
+    git(w.repo, 'update-ref', '-d', 'refs/heads/T-1-x');
+    assert.equal(await abortLeftRebase(w.worktree), true);
+    assert.deepEqual([git(w.repo, 'rev-parse', 'T-1-x'), await rebaseInProgress(w.worktree), git(w.worktree, 'symbolic-ref', 'HEAD'), git(w.worktree, 'status', '--porcelain')], [commit, false, 'refs/heads/T-1-x', autoStash ? ' M .env' : '']);
+    assert.equal(await readFile(join(w.worktree, '.env'), 'utf8'), autoStash ? 'mine\n' : 'a\n');
+  });
+}
+
+for (const [name, byHand] of [['', false],[' that keeps a commit put on the branch by hand', true]] as const) test(`abortLeftRebase: the abort${name}, cut off after any of its commands, is done again whole`, async () => {
+  for (const arg of ['--hard', 'symbolic-ref', '--quit']) {
+    const w = await world(CONFLICTS);
+    await stoppedRebase(w);
+    const theirs = byHand ? commitByHand(w) : git(w.repo, 'rev-parse', 'T-1-x');
+    // Not the calls that only look: they have --quiet.
+    await fakeGit(w, arg, 'case " $* " in *" --quiet "*) ;; *) exit 1;; esac');
+    await assert.rejects(abortLeftRebase(w.worktree), /failed/u);
+    process.env.PATH = PATH;
+    assert.deepEqual([await rebaseInProgress(w.worktree), await abortLeftRebase(w.worktree), await rebaseInProgress(w.worktree)], [true, true, false], arg);
+    assert.deepEqual([git(w.repo, 'rev-parse', 'T-1-x'), git(w.worktree, 'symbolic-ref', 'HEAD'), git(w.worktree, 'status', '--porcelain')], [theirs, 'refs/heads/T-1-x', ''], arg);
+  }
+});
+
+test('backToBase: a commit by hand of the same tree and parent: a run that needs a design proof leaves it there, for any other it holds nothing else', async () => {
+  const w = await world(CONFLICTS);
+  await stoppedRebase(w, true);
+  const amended = git(w.repo, 'commit-tree', '-p', w.base, '-m', 'by hand', w.reviewed);
+  git(w.repo, 'update-ref', 'refs/heads/T-1-x', amended);
+  await assert.rejects(backToBase(w.ports, { ...w.job, ...NEEDS_PROOF }), { message: `T-1-x holds ${amended.slice(0, 12)}, which is not the factory's commit of iteration 1, so it was left there` });
+  assert.deepEqual([git(w.repo, 'rev-parse', 'T-1-x'), await rebaseInProgress(w.worktree)], [amended, false]);
+  assert.equal(await backToBase(w.ports, w.job), amended);
+  assert.equal(git(w.repo, 'rev-parse', 'T-1-x'), w.base);
+});
+
+test('backToBase: a commit of the same tree with a second parent stays on the branch', async () => {
+  const w = await world(CONFLICTS);
+  const merged = git(w.repo, 'commit-tree', '-p', w.base, '-p', w.target, '-m', 'merged', w.reviewed);
+  git(w.repo, 'update-ref', 'refs/heads/T-1-x', merged);
+  await assert.rejects(backToBase(w.ports, w.job), /which is not the factory's commit of iteration 1/u);
+  assert.equal(git(w.repo, 'rev-parse', 'T-1-x'), merged);
+});
+
+test('backToBase: a worktree on another branch throws, and neither branch moves', async () => {
+  const w = await world(CONFLICTS);
+  git(w.repo, 'update-ref', 'refs/heads/T-1-x', w.change);
+  git(w.worktree, 'symbolic-ref', 'HEAD', 'refs/heads/other');
+  git(w.repo, 'update-ref', 'refs/heads/other', w.change);
+  await assert.rejects(backToBase(w.ports, w.job), { message: 'the worktree is not on T-1-x, so the change was not put back on its base' });
+  assert.deepEqual([git(w.repo, 'rev-parse', 'T-1-x'), git(w.repo, 'rev-parse', 'other')], [w.change, w.change]);
+});
+
+for (const [arg, command, left] of [['reset: the reviewed change back on its base', 'update-ref', 'change'], ['--mixed', 'reset', 'base']] as const) {
+  test(`backToBase: a git ${command} that fails, once the rebase is aborted, throws with its words`, async () => {
+    const w = await world(CONFLICTS);
+    await stoppedRebase(w);
+    const commit = git(w.repo, 'rev-parse', 'T-1-x');
+    await fakeGit(w, arg, 'echo "fatal: no room left" >&2; exit 128');
+    await assert.rejects(backToBase(w.ports, w.job), { message: `git ${command} failed: fatal: no room left` });
+    process.env.PATH = PATH;
+    assert.equal(git(w.repo, 'rev-parse', 'T-1-x'), left === 'base' ? w.base : commit);
+    // What a Retry's Commit does over either.
+    await stoppedRebase(w);
+  });
+}
+
+test('abortLeftRebase: the factory\'s own is aborted; one begun or gone on with by hand stays; without one, nothing', async () => {
+  for (const own of [false, true]) {
+    const w = await world(CONFLICTS);
+    assert.equal(await abortLeftRebase(w.worktree), false);
+    await stoppedRebase(w, own);
+    const commit = git(w.repo, 'rev-parse', 'T-1-x');
+    assert.equal(await abortLeftRebase(w.worktree), true);
+    assert.deepEqual([await rebaseInProgress(w.worktree), git(w.worktree, 'symbolic-ref', 'HEAD'), git(w.repo, 'rev-parse', 'T-1-x'), git(w.worktree, 'status', '--porcelain')], [false, 'refs/heads/T-1-x', commit, '']);
+    // Begun by hand on the same branch.
+    assert.throws(() => git(w.worktree, 'rebase', '-q', w.target));
+    const held = await filesOf(w.worktree);
+    assert.equal(await abortLeftRebase(w.worktree), false);
+    assert.deepEqual([await rebaseInProgress(w.worktree), await filesOf(w.worktree)], [true, held]);
+  }
+  // The factory's, which a person went on with: the first of two commits resolved, the second in conflict.
+  const w = await world(CONFLICTS);
+  await stoppedRebase(w);
+  git(w.worktree, 'rebase', '--abort');
+  await put(w.worktree, { 'a.txt': 'due\ntwo\nthree\n' });
+  git(w.worktree, 'commit', '-q', '-a', '-m', 'second');
+  assert.deepEqual(await rebaseOnto(w.worktree, w.target), { kind: 'conflict', files: ['a.txt'] });
+  await put(w.worktree, { 'a.txt': 'both\ntwo\nthree\n' });
+  git(w.worktree, 'add', 'a.txt');
+  assert.throws(() => git(w.worktree, '-c', 'core.editor=true', 'rebase', '--continue'));
+  assert.deepEqual([await rebaseInProgress(w.worktree), await abortLeftRebase(w.worktree), await rebaseInProgress(w.worktree)], [true, false, true]);
+});
+
+test('abortLeftRebase: an abort of the factory\'s own kind of rebase that was cut off after any of its commands is done again whole', async () => {
+  for (const done of [1, 2, 3]) {
+    const w = await world(CONFLICTS);
+    await stoppedRebase(w, true);
+    const commit = git(w.repo, 'rev-parse', 'T-1-x');
+    // abortRebase's, before its rebase --quit.
+    const commands = [['update-ref', '--no-deref', '-m', 'rebase (abort)', 'HEAD', commit], ['reset', '-q', '--hard'], ['symbolic-ref', '-m', 'rebase (abort)', 'HEAD', 'refs/heads/T-1-x']];
+    commands.slice(0, done).forEach((args) => git(w.worktree, ...args));
+    assert.deepEqual([await rebaseInProgress(w.worktree), await abortLeftRebase(w.worktree), await rebaseInProgress(w.worktree)], [true, true, false], `after ${done}`);
+    assert.deepEqual([git(w.worktree, 'symbolic-ref', 'HEAD'), git(w.repo, 'rev-parse', 'T-1-x'), git(w.worktree, 'status', '--porcelain')], ['refs/heads/T-1-x', commit, '']);
+  }
+});
+
+test('abortLeftRebase: a person\'s own rebase whose abort was cut off stays, whatever that abort wrote, also after an abort of the factory\'s', async () => {
+  for (const said of ['rebase (abort)', 'rebase (abort): returning to refs/heads/T-1-x']) {
+    const w = await world(CONFLICTS);
+    await stoppedRebase(w, true);
+    assert.equal(await abortLeftRebase(w.worktree), true);
+    const commit = git(w.repo, 'rev-parse', 'T-1-x');
+    assert.throws(() => git(w.worktree, 'rebase', '-q', w.target));
+    git(w.worktree, 'update-ref', '--no-deref', '-m', said, 'HEAD', commit);
+    assert.equal(git(w.worktree, 'log', '-g', '-1', '--format=%gs', 'HEAD'), said);
+    const held = await stateOf(w);
+    assert.deepEqual([await abortLeftRebase(w.worktree), await rebaseInProgress(w.worktree)], [false, true], said);
+    assert.deepEqual(await stateOf(w), held);
+  }
 });
 
 const NAMES_IGNORED = { ...BASE, '.gitignore': 'node_modules/\n*.log\nspot~*\n' };
@@ -190,8 +453,6 @@ const refusals: Array<{ name: string; files?: Parameters<typeof world>[0]; set?:
   { name: 'a run that takes no Fix on its workflow', ports: (w) => ({ ...w.ports, settings: { steps: { ...w.ports.settings.steps!, takesGuardFix: async () => false } } }) },
   { name: 'recovery data that do not verify', ports: (w) => ({ ...w.ports, settings: { steps: { ...w.ports.settings.steps!, takesGuardFix: () => Promise.reject(new Error('recovery data invalid')) } } }), why: /recovery data invalid/u },
   { name: 'a landing\'s recovery', job: { landing_recovery: {} as Job['landing_recovery'] } },
-  // A workflow claim without a snapshot that verifies: the proof is needed.
-  { name: 'a run that needs a design proof', job: { engine: 'workflow' }, why: /needs a design proof/u },
   { name: 'another base than the merge\'s', into: { base: 'f'.repeat(40) }, why: /another base or target/u },
   { name: 'another base in job.json', job: { base_commit: 'f'.repeat(40) }, why: /another base or target/u },
   { name: 'another target than the merge\'s', job: { target_commit: 'f'.repeat(40) }, why: /another base or target/u },
@@ -277,9 +538,8 @@ for (const mark of ['--assume-unchanged', '--skip-worktree']) {
       assert.deepEqual([await stateOf(w), git(w.worktree, 'ls-files', '-v')], [held, flags]);
       assert.equal(await readFile(join(w.worktree, 'b.txt'), 'utf8'), 'unseen\n');
       assert.match(String(logged.mock.calls[0]!.arguments[0]), /: b\.txt is not as the reviewers saw it$/u);
-      // What the no is for: the move itself writes the file.
-      await moveOnto(w.ports, w.job, cleanOnto(w));
-      assert.notEqual(await readFile(join(w.worktree, 'b.txt'), 'utf8'), 'unseen\n');
+      // Nor does the move itself write the file.
+      await assertKept(w, 'b.txt is not as the reviewers saw it');
     });
   }
 }
@@ -302,9 +562,8 @@ for (const { where, target, unseen } of [
     assert.deepEqual(await stateOf(w), held);
     assert.equal(await readFile(join(w.worktree, unseen), 'utf8'), 'unseen\n');
     assert.match(String(logged.mock.calls[0]!.arguments[0]), /: core\.ignoreCase is on/u);
-    // What the no is for.
-    await moveOnto(w.ports, w.job, cleanOnto(w));
-    assert.equal(await readFile(join(w.worktree, unseen), 'utf8'), 'theirs\n');
+    // Nor does the move itself write the file.
+    await assertKept(w, `the merge would overwrite ${unseen}, which no review showed`);
   });
 }
 
@@ -348,9 +607,9 @@ test('movesOnto: a no for an edit of a file whose name is not UTF-8 and reads li
   assert.deepEqual(await stateOf(w), held);
   assert.equal(await readFile(inBytes(w.worktree, odd), 'utf8'), 'unseen\n');
   assert.match(String(logged.mock.calls[0]!.arguments[0]), new RegExp(`: ${readAs} is not as the reviewers saw it$`, 'u'));
-  // What the no is for.
-  await moveOnto(w.ports, w.job, cleanOnto(w));
-  assert.equal(await readFile(inBytes(w.worktree, odd), 'utf8'), 'odd\n');
+  // Nor does the move itself write the file.
+  await assertKept(w, `${readAs} is not as the reviewers saw it`);
+  assert.equal(await readFile(inBytes(w.worktree, odd), 'utf8'), 'unseen\n');
 });
 
 test('movesOnto: a no for a new file whose name is not UTF-8 and reads like a reviewed one\'s where the target brings one; where nobody does, a yes, and the move leaves it', async () => {
@@ -421,9 +680,9 @@ for (const { name, folder, why } of [
       assert.deepEqual(await look(() => stateOf(w)), held);
       assert.equal(await readFile(join(w.worktree, unseen), 'utf8'), 'unseen\n');
       assert.match(String(logged.mock.calls[0]!.arguments[0]), why);
-      // What the no is for.
-      await moveOnto(w.ports, w.job, cleanOnto(w));
-      assert.equal(await readFile(join(w.worktree, unseen), 'utf8'), 'theirs\n');
+      // Nor does the move itself write the file.
+      await assert.rejects(moveOnto(w.ports, w.job, cleanOnto(w)), { code: 'mr_failed' });
+      assert.deepEqual(await look(() => stateOf(w)), held);
     });
   });
 }
@@ -606,6 +865,35 @@ test('conflictAt throws for a merge without a conflict, for a commit that is not
   await assert.rejects(conflictAt({ ...optionsOf(w), gitTimeoutMs: 200 }, w.into, w.change), /git merge-tree did not finish within /u);
 });
 
+test('conflictAt for a part: with the old version of the ticket below as merge base only the change\'s file is in conflict; without it a file that only that ticket changed is too', async () => {
+  // The prepared commits of the ticket below sit beside each other on main: below.txt is that ticket's alone.
+  const w = await world({ change: { 'a.txt': 'uno\ntwo\nthree\n' } });
+  const commit = (parent: string, files: Files): string => {
+    git(w.repo, 'read-tree', parent);
+    for (const [path, content] of Object.entries(files)) {
+      const blob = execFileSync('git', ['hash-object', '-w', '--stdin'], { cwd: w.repo, input: content!, encoding: 'utf8' }).trim();
+      git(w.repo, 'update-index', '--add', '--cacheinfo', `100644,${blob},${path}`);
+    }
+    return git(w.repo, 'commit-tree', '-p', parent, '-m', 'made', git(w.repo, 'write-tree'));
+  };
+  const older = commit(w.base, { 'below.txt': 'old\n' });
+  const newer = commit(w.base, { 'below.txt': 'new\n', 'a.txt': 'ONE\ntwo\nthree\n' });
+  const change = commit(older, { 'a.txt': 'uno\ntwo\nthree\n' });
+  const into: MergedInto = { ref: 'T-0', commit: newer, base: older };
+  const { onto, said } = await conflictAt(optionsOf(w), into, change, older);
+  assert.deepEqual([onto.target, onto.files, said], [newer, ['a.txt'], ['CONFLICT (content): Merge conflict in a.txt']]);
+  assert.equal(git(w.repo, 'show', `${onto.tree}:below.txt`), 'new');
+  assert.equal(git(w.repo, 'show', `${onto.tree}:a.txt`), `<<<<<<< ${newer}\nONE\n=======\nuno\n>>>>>>> ${change}\ntwo\nthree`);
+  assert.deepEqual((await conflictAt(optionsOf(w), into, change)).onto.files, ['a.txt', 'below.txt']);
+});
+
+test('conflictAt with a merge base: a Git that does not know the option throws with the version it needs; without one its own words stay', async () => {
+  const w = await world(CONFLICTS);
+  await fakeGit(w, 'merge-tree', 'printf "error: unknown option \\`merge-base=x\'\\nusage: git merge-tree\\n" >&2; exit 129');
+  await assert.rejects(conflictAt(optionsOf(w), w.into, w.change, w.base), { message: 'git merge-tree --merge-base needs Git 2.40 or later: error: unknown option `merge-base=x\'' });
+  await assert.rejects(conflictAt(optionsOf(w), w.into, w.change), /^Error: git merge-tree failed: error: unknown option/u);
+});
+
 test('conflictAt throws for a file in conflict whose name is not UTF-8: the Fix could not name it', async () => {
   const w = await world();
   const name = Buffer.from([0x78, 0xff, 0x2e, 0x74, 0x78, 0x74]);
@@ -662,6 +950,207 @@ for (const { name, saved, set } of cuts) {
     await assertMoved(w, await moveOnto(w.ports, job, cleanOnto(w)));
   });
 }
+
+// The Fix of iteration 1 saved now, in the job's folder; a commit is dated in whole seconds, so one made
+// before is from an earlier second, and one made after from a later or the same.
+async function fixSaved(w: World): Promise<void> {
+  await w.jobs.writeFix('app', 'T-1', { kind: 'iteration', n: 1 }, '## Fix 1: Conflict\n\nText.\n');
+}
+const LONG_AGO = { GIT_AUTHOR_DATE: '2026-01-01T00:00:00Z', GIT_COMMITTER_DATE: '2026-01-01T00:00:00Z' };
+function committed(w: World, env: Record<string, string> = {}): string {
+  execFileSync('git', ['commit', '-q', '-a', '-m', 'on the branch'], { cwd: w.worktree, env: { ...process.env, ...env } });
+  return git(w.worktree, 'rev-parse', 'HEAD');
+}
+
+// What a person did between the save of the Fix and the move, before a move began and after a cut in it.
+const begun = (w: World): void => {
+  git(w.worktree, 'read-tree', w.reviewed);
+};
+const halfMoved = async (w: World): Promise<void> => {
+  begun(w);
+  await put(w.worktree, { 'gone.txt': null, 'new/target.txt': 'tar' });
+};
+for (const { name, before, theirs, why } of [
+  { name: 'an edit of a file that the merge changes', theirs: { 'a.txt': 'by hand\n' }, why: 'a.txt is not as the reviewers saw it' },
+  { name: 'an edit of a file that the merge leaves alone', theirs: { 'b.txt': 'by hand\n' }, why: 'b.txt is not as the reviewers saw it' },
+  { name: 'a reviewed file that the merge leaves alone deleted', theirs: { 'b.txt': null }, why: 'b.txt is not as the reviewers saw it' },
+  { name: 'an ignored file where the merge brings one', theirs: { 'own.log': 'by hand\n' }, why: 'the merge would overwrite own.log, which no review showed' },
+  { name: 'after a cut in the files, an edit of one that the merge changes', before: halfMoved, theirs: { 'a.txt': 'by hand\n' }, why: 'a.txt is not as the reviewers saw it' },
+  { name: 'after a cut in the files, an edit of one that the merge leaves alone', before: halfMoved, theirs: { 'b.txt': 'by hand\n' }, why: 'b.txt is not as the reviewers saw it' },
+  { name: 'after a cut in the files, an edit of one that the merge removes', before: begun, theirs: { 'gone.txt': 'by hand\n' }, why: 'gone.txt is not as the reviewers saw it' },
+  { name: 'after a cut in the files, an edit of one that the move brought', before: halfMoved, theirs: { 'new/target.txt': 'by hand\n' }, why: 'the merge would overwrite new/target.txt, which no review showed' },
+  { name: 'after a cut in the files, a folder with a file where the merge brings a file', before: begun, theirs: { 'own.log/mine.txt': 'by hand\n' }, why: 'the merge would overwrite own.log, which no review showed' },
+  { name: 'after a cut in the files, a file where the merge brings a folder', before: begun, theirs: { new: 'by hand\n' }, why: 'the merge would overwrite new, which no review showed' },
+  { name: 'after the files were moved, an edit of one with the merge in it', before: (w: World) => (begun(w), void git(w.worktree, 'read-tree', '--reset', '-u', w.tree)), theirs: { 'a.txt': 'by hand\n' }, why: 'a.txt is not as the reviewers saw it' },
+] as Array<{ name: string; before?: (w: World) => Promise<void> | void; theirs: Files; why: string }>) {
+  test(`moveOnto: ${name}: it throws with the reason and nothing changes; once it is taken away the move is made`, async () => {
+    const w = await world({ target: { ...TARGET, 'own.log': 'theirs\n' } });
+    await fixSaved(w);
+    await before?.(w);
+    await put(w.worktree, theirs);
+    await assertKept(w, why);
+    // As the message says: a new file moved away, a reviewed one taken back.
+    for (const path of Object.keys(theirs)) {
+      if (git(w.repo, 'ls-tree', w.reviewed, '--', path) === '') {
+        await rm(join(w.worktree, path.split('/')[0]!), { recursive: true });
+      } else {
+        git(w.worktree, 'restore', `--source=${w.reviewed.slice(0, 12)}`, '--', path);
+      }
+    }
+    await moveOnto(w.ports, w.job, cleanOnto(w));
+    assert.deepEqual(await filesOf(w.worktree), { ...MERGED_FILES, 'own.log': 'theirs\n' });
+    assert.deepEqual([git(w.repo, 'rev-parse', 'T-1-x'), await worktreeTree(w.worktree, w.target)], [w.target, w.tree]);
+  });
+}
+
+test('moveOnto: a folder with an ignored file that a person put in the place of a reviewed file, where the merge brings a file over the folder of both: it throws and the file stays; once that is moved away the move is made', async () => {
+  const w = await world({ base: { ...BASE, 'dir/in.txt': 'in\n' }, target: { dir: 'theirs\n' } });
+  await fixSaved(w);
+  await rm(join(w.worktree, 'dir/in.txt'));
+  await put(w.worktree, { 'dir/in.txt/mine.log': 'by hand\n' });
+  await assertKept(w, 'the merge would overwrite dir, which no review showed');
+  assert.equal(await readFile(join(w.worktree, 'dir/in.txt/mine.log'), 'utf8'), 'by hand\n');
+  // The folder it was in stays, empty.
+  await rename(join(w.worktree, 'dir/in.txt/mine.log'), join(dirname(w.repo), 'mine.log'));
+  await moveOnto(w.ports, w.job, cleanOnto(w));
+  assert.deepEqual([await readFile(join(w.worktree, 'dir'), 'utf8'), git(w.worktree, 'rev-parse', 'HEAD'), await worktreeTree(w.worktree, w.target)], ['theirs\n', w.target, w.tree]);
+});
+
+test('moveOnto made again after a cut when the first of two files was written in the folder that takes a reviewed file\'s place comes to the end', async () => {
+  const w = await world({ base: { ...BASE, a: 'a\n' }, target: { a: null, 'a/b': 'b\n', 'a/c': 'c\n' } });
+  begun(w);
+  await put(w.worktree, { a: null, 'a/b': 'b\n' });
+  await moveOnto(w.ports, w.job, cleanOnto(w));
+  assert.deepEqual([await readFile(join(w.worktree, 'a/b'), 'utf8'), await readFile(join(w.worktree, 'a/c'), 'utf8'), git(w.worktree, 'rev-parse', 'HEAD'), await worktreeTree(w.worktree, w.target)], ['b\n', 'c\n', w.target, w.tree]);
+});
+
+// The price of one check for every call: neither is told from what a cut in a move leaves.
+for (const [name, content] of [['deleted', null], ['cut short', 'b']] as const) {
+  test(`moveOnto: a file that the merge changes and that a person ${name} before the move comes back as the merge has it`, async () => {
+    const w = await world({ target: { 'b.txt': 'b\nmore\n' } });
+    await fixSaved(w);
+    await put(w.worktree, { 'b.txt': content });
+    await moveOnto(w.ports, w.job, cleanOnto(w));
+    assert.deepEqual([await readFile(join(w.worktree, 'b.txt'), 'utf8'), git(w.worktree, 'rev-parse', 'HEAD'), await worktreeTree(w.worktree, w.target)], ['b\nmore\n', w.target, w.tree]);
+  });
+}
+
+// What a cut leaves that Git's plain comparison takes for an edit, or that the move made again stumbles over.
+test('moveOnto made again after a cut when the target\'s .gitattributes was written, which asks for other line ends: no file counts as edited, but an edit does', async () => {
+  const w = await world({ base: { ...BASE, '.gitattributes': 'b.txt text eol=crlf\n' }, target: { ...TARGET, '.gitattributes': 'b.txt text\n' } });
+  // b.txt, which the merge leaves alone, as Git writes it with the rule of the base.
+  await put(w.worktree, { 'b.txt': 'b\r\n' });
+  begun(w);
+  git(w.worktree, 'update-index', '-q', '--refresh');
+  await put(w.worktree, { '.gitattributes': 'b.txt -text\n' });
+  await assertKept(w, '.gitattributes is not as the reviewers saw it');
+  await put(w.worktree, { '.gitattributes': 'b.txt text\n', 'b.txt': 'by hand\r\n' });
+  await assertKept(w, 'b.txt is not as the reviewers saw it');
+  await put(w.worktree, { 'b.txt': 'b\r\n' });
+  await moveOnto(w.ports, w.job, cleanOnto(w));
+  assert.deepEqual([git(w.worktree, 'rev-parse', 'HEAD'), await worktreeTree(w.worktree, w.target)], [w.target, w.tree]);
+});
+
+test('moveOnto made again after a cut when a conflict in a file with Windows line ends was written: its markers do not count as an edit', async () => {
+  const lines = (first: string): string => `${first}\r\ntwo\r\nthree\r\n`;
+  const w = await world({ base: { ...BASE, 'a.txt': lines('one') }, target: { 'a.txt': lines('ONE') }, change: { 'a.txt': lines('uno') } });
+  await put(w.repo, { '.git/info/attributes': 'a.txt text eol=crlf\n' });
+  const { onto } = await conflictAt(optionsOf(w), w.into, w.change);
+  begun(w);
+  git(w.worktree, 'read-tree', '--reset', '-u', onto.tree);
+  const written = await readFile(join(w.worktree, 'a.txt'), 'utf8');
+  await moveOnto(w.ports, w.job, onto);
+  assert.deepEqual([await readFile(join(w.worktree, 'a.txt'), 'utf8'), git(w.worktree, 'rev-parse', 'HEAD')], [written, w.target]);
+});
+
+for (const files of [{}, { 'b.txt/in.txt': 'the' }, { 'b.txt/in.txt': 'theirs\n' }] as Files[]) {
+  for (const [name, removed] of [['', false], [', and the move made again was cut off once the file was out of the index', true]] as const) {
+    test(`moveOnto made again after a cut when a folder stands in a reviewed file's place, with ${JSON.stringify(files)} in it${name}, comes to the end`, async () => {
+      const w = await world({ target: { 'b.txt': null, 'b.txt/in.txt': 'theirs\n' } });
+      begun(w);
+      await rm(join(w.worktree, 'b.txt'));
+      await mkdir(join(w.worktree, 'b.txt'));
+      await put(w.worktree, files);
+      if (removed) {
+        // The runner ends before the files are written: the index is neither tree's then.
+        await fakeGit(w, '--reset', 'exit 1');
+        await assert.rejects(moveOnto(w.ports, w.job, cleanOnto(w)), /git read-tree failed/u);
+        process.env.PATH = PATH;
+        assert.equal(git(w.worktree, 'ls-files', '--', 'b.txt'), '');
+      }
+      await moveOnto(w.ports, w.job, cleanOnto(w));
+      assert.deepEqual([await readFile(join(w.worktree, 'b.txt/in.txt'), 'utf8'), git(w.worktree, 'rev-parse', 'HEAD'), await worktreeTree(w.worktree, w.target)], ['theirs\n', w.target, w.tree]);
+    });
+  }
+}
+
+for (const saved of [false, true]) {
+  test(`moveOnto: a commit that a person made since the Fix was saved${saved ? ', once the base was saved too' : ''}: it stays on the branch and the move throws; with the branch taken back the move is made`, async () => {
+    const w = await world();
+    await fixSaved(w);
+    if (saved) {
+      begun(w);
+      git(w.worktree, 'read-tree', '--reset', '-u', w.tree);
+      await w.jobs.write({ ...w.job, base_commit: w.target });
+    }
+    const theirs = committed(w);
+    const back = saved ? w.target : w.base;
+    await assertKept(w, `T-1-x holds ${theirs.slice(0, 12)}, a commit made since the Fix was saved`, back);
+    git(w.worktree, 'reset', '-q', back.slice(0, 12));
+    await assertMoved(w, await moveOnto(w.ports, (await w.jobs.read('app', 'T-1'))!, cleanOnto(w)));
+  });
+}
+
+test('moveOnto: a commit that the branch held before the Fix was saved, as an earlier preparation of the factory\'s leaves one, is left behind; one whose Fix\'s file cannot be read stays', async () => {
+  const w = await world();
+  committed(w, LONG_AGO);
+  const at = git(w.repo, 'rev-parse', 'T-1-x');
+  await assertKept(w, `T-1-x holds ${at.slice(0, 12)}, a commit made since the Fix was saved`, w.base);
+  await fixSaved(w);
+  await assertMoved(w, await moveOnto(w.ports, w.job, cleanOnto(w)));
+});
+
+test('moveOnto for a run that needs a design proof: a branch moved to an older commit stops the move; a commit that the factory recorded is left behind', async (t) => {
+  const w = await world();
+  await w.jobs.write({ ...w.job, ...NEEDS_PROOF });
+  const older = committed(w, LONG_AGO);
+  await fixSaved(w);
+  const refused = (): Promise<void> => assertKept(w, `T-1-x holds ${older.slice(0, 12)}, a commit that the factory did not make`, w.base);
+  await refused();
+  // What the factory knows its commits by: own-commits, and the two of the checkpoint.
+  const own = join(w.jobs.dir('app', 'T-1'), 'own-commits');
+  let checkpoint: unknown;
+  t.mock.method(WorkflowCheckpointStore.prototype, 'load', async () => checkpoint);
+  for (const known of [{ branch_tip: older }, { delivered_commit: { oid: older } }, undefined]) {
+    checkpoint = { branch_tip: w.change, delivered_commit: { oid: w.change } };
+    await writeFile(own, `${w.change}\n`);
+    await refused();
+    checkpoint = known;
+    if (known === undefined) {
+      await writeFile(own, `${w.change}\n${older}\n`);
+    }
+    await assertMoved(w, await moveOnto(w.ports, (await w.jobs.read('app', 'T-1'))!, cleanOnto(w)));
+    // Back to before the move.
+    git(w.worktree, 'reset', '-q', '--hard', older);
+    await w.jobs.write({ ...w.job, ...NEEDS_PROOF });
+  }
+});
+
+test('moveOnto: a look at the branch that fails throws with Git\'s words, and does not call the branch gone', async () => {
+  const w = await world();
+  const held = await stateOf(w);
+  await fakeGit(w, 'refs/heads/T-1-x^{commit}', 'echo "fatal: no room left" >&2; exit 128');
+  await assert.rejects(moveOnto(w.ports, w.job, cleanOnto(w)), { message: 'git rev-parse failed: fatal: no room left' });
+  assert.deepEqual(await stateOf(w), held);
+});
+
+test('moveOnto: the job\'s branch deleted since the Fix was saved: it throws with what makes it again', async () => {
+  const w = await world();
+  git(w.repo, 'update-ref', '-d', 'refs/heads/T-1-x');
+  await assert.rejects(moveOnto(w.ports, w.job, cleanOnto(w)), { code: 'mr_failed', message: `The worktree was not moved onto ${w.target.slice(0, 12)}, because the branch T-1-x is gone. Nothing of it was changed. Make it again with "git reset ${w.base.slice(0, 12)}" in the worktree, which leaves the files. Then run sf retry app T-1.` });
+  git(w.worktree, 'reset', '-q', w.base.slice(0, 12));
+  await assertMoved(w, await moveOnto(w.ports, w.job, cleanOnto(w)));
+});
 
 // A git in front on the PATH that runs script instead for a call with the argument arg.
 async function fakeGit(w: World, arg: string, script: string): Promise<void> {
@@ -844,10 +1333,10 @@ test('markersLeft throws when Git cannot look, so nothing counts as resolved', a
   await assert.rejects(markersLeft(w.worktree, onto, 'f'.repeat(40)), /^Error: git grep failed/u);
 });
 
-test('the text of a conflict\'s Fix, whole, with one line and with 51', () => {
+test('the text of a conflict\'s Fix, whole, with one line and with 51, from the tests step and from Commit', () => {
   const into: MergedInto = { ref: 'origin/release-2', commit: 'a'.repeat(40), base: 'b'.repeat(40) };
-  const text = (lines: string[]): string => [
-    'The factory merged your change into origin/release-2 as it is now (aaaaaaaaaaaa) to test it there, and the two conflict. No test ran. Your worktree now stands on origin/release-2 (aaaaaaaaaaaa) with your change merged in, uncommitted. Git says:',
+  const text = (lines: string[], met = 'The factory merged your change into origin/release-2 as it is now (aaaaaaaaaaaa) to test it there, and the two conflict. No test ran.'): string => [
+    `${met} Your worktree now stands on origin/release-2 (aaaaaaaaaaaa) with your change merged in, uncommitted. Git says:`,
     '',
     ...lines,
     '',
@@ -856,6 +1345,8 @@ test('the text of a conflict\'s Fix, whole, with one line and with 51', () => {
   const said = Array.from({ length: 51 }, (_, index) => `CONFLICT (content): Merge conflict in src/${index}.ts`);
   assert.equal(conflictFixContent(into, 'c'.repeat(40), said.slice(0, 1)), text(['- CONFLICT (content): Merge conflict in src/0.ts']));
   assert.equal(conflictFixContent(into, 'c'.repeat(40), said), text([...said.slice(0, 50).map((line) => `- ${line}`), '- and 1 more']));
+  // From Commit only the first sentences are others.
+  assert.equal(conflictFixContent(into, 'c'.repeat(40), said.slice(0, 1), metAtCommit(into)), text(['- CONFLICT (content): Merge conflict in src/0.ts'], 'The factory was about to commit your change onto origin/release-2 (aaaaaaaaaaaa), and the two conflict. Nothing was committed.'));
   // Lines so long that 50 of them pass a Fix's size: the rest is counted.
   const long = conflictFixContent(into, 'c'.repeat(40), Array.from({ length: 50 }, () => 'x'.repeat(4096)));
   assert.ok(Buffer.byteLength(long) < 64 * 1024 && long.includes('\n- and 42 more\n'), String(Buffer.byteLength(long)));

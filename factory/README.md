@@ -3086,7 +3086,8 @@ ended. A restart of `sf serve` therefore leaves a working job working.
   When `sf serve` starts, a job found `working`, `preparing_mr` or `awaiting_review` whose runner is
   alive is left alone. Without a live runner, jobs found `working` become `needs_human`
   (`serve_restarted`) and keep their session for `sf say`; jobs found `preparing_mr` become
-  `needs_human` (`mr_serve_restarted`) (`sf say` goes on: its iteration is reviewed again); a job
+  `needs_human` (`mr_serve_restarted`) (`sf retry` goes on: the MR is prepared again without a new
+  review, but not after a conflict turn; so does `sf say`: its iteration is reviewed again); a job
   found `awaiting_review` whose last iteration has no `review.json` gets a runner that runs its
   review, and one whose last iteration has a clean `review.json` and no `gate.json` gets a runner
   that runs its gate (with the gate off by now, the Claude verdict runs Clean). Nothing is retried
@@ -4175,7 +4176,7 @@ sandbox (ADR-0005): inside it, `git rebase` could not unlink the sandbox's place
      (the commit, the worktree, the merge, a leftover that cannot be removed) runs the command on
      the job's worktree as without the key, once the merge's worktree is removed (when it cannot be,
      no command runs and the job stops with `tests_unavailable`, saying why). A conflict does the
-     same, and the conflict turn after the MR text turn takes it, unless the job's worktree may move
+     same, and the rebase after the commit meets it again (step 4), unless the job's worktree may move
      onto the target (below): then the conflict is the run's result. No command runs, nothing goes to
      GitHub, no lane is taken and no `tests-<N>.json` is written.
      An abort during the merge is an aborted run. Each run that tries the merge writes one
@@ -4193,13 +4194,15 @@ sandbox (ADR-0005): inside it, `git rebase` could not unlink the sandbox's place
      the target with the change merged in, or still on the base), and the `git diff <base> <commit>`
      that shows what the target brought; its
      `tests_unavailable` stop adds that it ran in a new worktree, so the command must install or
-     link what it needs there. The e2e step, the commit and the rebase are as without the key, and so
-     is the conflict turn, which is left for a conflict that no run on the merge met or whose worktree
-     may not move.
+     link what it needs there. The e2e step, the commit and the rebase are as without the key: a
+     conflict that no run on the merge met, or whose worktree may not move, is met at the rebase
+     (step 4).
    - **The worktree moves onto the target** (`src/execution/onto-target.ts`), on the workflow engine,
-     before the Fix of a conflict or of a failed run on the merge. It may (`movesOnto`) when the run is
+     before the Fix of a conflict, met here or at the rebase after the commit (step 4), and before the
+     Fix of a failed run on the merge. It may (`movesOnto`; at the commit `whyItStays`, which gives the
+     reason) when the run is
      not pinned to the classic engine and its workflow has a step for a Fix; the job is in no landing's
-     recovery and needs no design proof; the merge's base and target are still the job's, and the base
+     recovery; the merge's base and target are still the job's, and the base
      the iteration's; the target changed no submodule and no `.gitignore`; and the worktree is on the
      job's branch, has neither `core.sparseCheckout` nor `core.ignoreCase` on (with either, Git could
      leave a file of the merge out of the next change), holds the reviewed tree, and has nothing that
@@ -4213,14 +4216,22 @@ sandbox (ADR-0005): inside it, `git rebase` could not unlink the sandbox's place
      stand there, and no repository of its own on the way. A file drops out of the change when no
      change can hold its path on the target (`included` in `src/patch.ts`: the Task directory and
      credential-like names), when it is a submodule in the merge, when the target does not track it and
-     the ignore rules name it, or when its name on the target is not UTF-8: with such a file the worktree stays too. What cannot be read counts as no. The Fix is saved first, with `onto` (the
+     the ignore rules name it, or when its name on the target is not UTF-8: with such a file the worktree stays too. What cannot be read counts as no (at the commit it is an error, `mr_failed`). The Fix is saved first, with `onto` (the
      target's commit, the tree the worktree gets, and the files in conflict). Then `moveOnto` writes the tree's files (for a
      conflict with Git's markers), saves `base_commit` as the target's commit, and resets the branch
      and the index to it, so the merge stands there uncommitted. The base is saved before the branch
      moves, because Restart is refused while the branch has a commit beyond the job's base. A move that
      was cut off is made again when the saved Fix goes on; one that fails stops the job with
      `mr_failed`, and Retry goes on with the saved Fix (in the replay after a restart, a failure ends as
-     any failure of that replay).
+     any failure of that replay). Since a stop may lie between the save of the Fix and the move, `moveOnto`
+     looks first at what was changed by hand since. Where the branch holds a commit made after the Fix was
+     saved (for a run that needs a design proof: any commit but the base, the target and those the factory
+     recorded as its own), or a file that the move writes is neither as reviewed nor as a cut in a move leaves
+     it, nothing moves: the job stops with `mr_failed`, whose message names the commit or the file and says
+     how to keep the change and take the worktree back, and then Retry goes on. A file that differs between
+     the reviewed tree and the merge, and that a person deleted or cut short (to a beginning of the merge's
+     version), is not told from one that Git had yet to write: it comes back as the merge has it. A version
+     that a person only staged and that no file holds is not kept.
    - **On GitHub's machines (`run_on: github`)** (`src/execution/github-tests.ts`; for the user
      [tests-on-github.md](../docs/guide/tests-on-github.md)). `run_on: github` in the settings of the
      action with the handler `tests`, in the workspace's own workflow file, sends the run to GitHub: the
@@ -4369,7 +4380,9 @@ sandbox (ADR-0005): inside it, `git rebase` could not unlink the sandbox's place
      A conflict that is the run's result (`test_merged`, above) is no failure: it writes
      `## Fix N: Conflict` (Git's `CONFLICT` lines, and how to resolve them in the worktree, which then
      stands on the target), and it counts nowhere: not as one of the two Tests Fixes, not in `fixes`
-     and not for `SF_MAX_ITERATIONS`. Its turn is followed by the usual iteration, reviewed whole. A
+     and not for `SF_MAX_ITERATIONS`. On the workflow engine a conflict at the rebase after the commit
+     gets the same Fix (step 4), with first sentences of its own. Its turn is followed by the usual
+     iteration, reviewed whole. A
      turn that leaves a conflict marker in one of the files, in the length that Git wrote it
      (`conflict-marker-size`), stops the job with `mr_conflict` before anything is published; the user's
      message starts the next turn in the same worktree. The files are read from the tree that would be
@@ -4559,7 +4572,37 @@ sandbox (ADR-0005): inside it, `git rebase` could not unlink the sandbox's place
    - `git rebase -q <target commit>`, unless the target is already an ancestor of `HEAD`. For a
      job with `builds_on`, `git rebase -q --onto <target commit> <base commit>`: only the job's own
      commit is replayed, since the other ticket's new prepared commit does not contain its old one.
-4. A rebase that stops on conflicts (unmerged paths in `git diff --name-only --diff-filter=U`)
+4. A rebase that stops on conflicts (unmerged paths in `git diff --name-only --diff-filter=U`) goes
+   one of two ways.
+
+   **On the workflow engine** (a run not pinned to the classic one), with `test_merged` or without, the
+   conflict is a Fix on the target (`#conflictFix` in `src/execution/mr-steps.ts`):
+   - the factory aborts the rebase and puts the reviewed change back on its base, uncommitted
+     (`backToBase`): the branch must hold the factory's own commit (the iteration's `commit_tree` on
+     `base_commit`; for a run that needs a design proof also its exact OID in the job's `own-commits`),
+     and any other commit stays where it is, also one put there while the rebase stood, with `mr_failed`.
+     A Retry begins the commit from the base again, without such a commit; for a run that needs a design
+     proof it stops at `design_proof_required`;
+   - `git merge-tree` writes the merge of that commit with `target_commit`, with Git's markers. For a
+     job with `builds_on` it is told the job's base (`--merge-base`), as its rebase is `--onto`, so
+     what only the other ticket changed is no conflict; this needs Git 2.40;
+   - when the worktree may move onto the target (above), `## Fix N: Conflict` is sent, as from the test
+     step: the worktree moves, the Fix counts nowhere, the attempt of the step Commit ends as
+     `interrupted`, `mr_attempts` keeps its value, and the next iteration is reviewed whole. The MR
+     text of this preparation is not kept; one that the user saved is;
+   - when it may not, the job stops with `mr_conflict`: the message names the files and the reason.
+     Nothing is committed and the worktree is on its base again. After the user's message the
+     iteration is reviewed, and the next commit asks again;
+   - an error on the way is `mr_failed`. Retry commits again or, once the Fix is saved, goes on with
+     that Fix. A runner that ends on the way leaves `mr_serve_restarted` or `mr_interrupted`, with the
+     same Retry, or, once the Fix has entered the workflow, a job that goes on by itself;
+   - a rebase of the factory's that such a stop left in progress is aborted by Retry (step 1), and by
+     the user's message before its turn starts (`abortLeftRebase`: the newest entry of `HEAD`'s reflog
+     is the factory's, or its abort's in a rebase that has the factory's `--exec`, an abort that was cut
+     off). The message leaves alone one that a person began or went on with, and leaves the branch at the
+     commit it holds.
+
+   **On the classic engine**, and for a run pinned to it, the rebase
    stays in progress, the job stays `preparing_mr`, and the factory sends one **conflict turn**
    (`conflictPrompt`, the same deny list). It lists the files and asks the Implementer to resolve
    them by editing: keep the reviewed behaviour and the target's changes, leave no conflict
@@ -4591,7 +4634,8 @@ sandbox (ADR-0005): inside it, `git rebase` could not unlink the sandbox's place
      and the job goes back to `awaiting_review`. The next Clean commits again, and its rebase has
      nothing to do;
    - a stop that leaves the rebase in progress (`mr_failed` inside it), then the user's message
-     (*Tell it to go on*, `sf say`): the end of that working turn is the conflict turn's end above,
+     (*Tell it to go on*, `sf say`), on the classic engine or in a run pinned to it (on the workflow
+     engine the message aborts the rebase, above): the end of that working turn is the conflict turn's end above,
      the rebase continued and the iteration published against the target (SF-199). When the turn
      finished the rebase itself (the worktree's HEAD holds `target_commit`, which differs from
      `base_commit`), the iteration's `base_commit`, Patch, changed paths and scope check are
@@ -4609,7 +4653,7 @@ sandbox (ADR-0005): inside it, `git rebase` could not unlink the sandbox's place
    | `unreviewed_change` | the worktree changed again after the review of an iteration that itself brought an unreviewed change back to review (nothing is committed or published) |
    | `mr_commit_failed` | `git commit` failed, for example without a Git identity (stderr in the message) |
    | `mr_rebase_failed` | `git rebase` failed without conflicts; it was aborted |
-   | `mr_conflict` | the conflict turn failed or left markers, or the rebase did not continue; it was aborted. When the continue failed, the resolution is kept in `iterations/NNN/conflict-resolution.diff` (named in the message). Also: the turn of a `## Fix N: Conflict` left conflict markers (the message names the files); nothing was published, the worktree stays as the turn left it, and `sf say` starts the next turn there |
+   | `mr_conflict` | the conflict turn failed or left markers, or the rebase did not continue; it was aborted. When the continue failed, the resolution is kept in `iterations/NNN/conflict-resolution.diff` (named in the message). On the workflow engine: the change conflicts with its target and the worktree may not move onto it (the message names the files and the reason); nothing was committed and the worktree is on its base again. Also: the turn of a `## Fix N: Conflict` left conflict markers (the message names the files); nothing was published, the worktree stays as the turn left it, and `sf say` starts the next turn there |
    | `mr_failed`, `mr_serve_restarted` | the factory failed, or `sf serve` restarted, during preparation |
    | `last_review_failed` | the iteration's last review failed, ran once more and failed again, or did not run; nothing is committed; Retry runs it again |
    | `guard_hit` | the guard found text that must not be published: in the change after two Guard fixes (step 0), or in the MR text after three MR text turns (step 3); the message names the places only (section Guard) |
@@ -4644,7 +4688,7 @@ sandbox (ADR-0005): inside it, `git rebase` could not unlink the sandbox's place
    those of the last iteration's `review.json`, plus its `gate.json`'s when the gate's verdict is
    clean, or the review's alone after a gate override. The MR text turn names the previous error
    only when an MR text turn ran before (`mr_attempts > 0`) and the stop was not one of the test
-   step's. A conflict turn makes a job not
+   step's. A conflict turn (the classic one: step 4's Fix on the workflow engine is none) makes a job not
    retryable: its resolution is applied before the job goes back to review, so a stop in between
    leaves code no reviewer saw. `job.json`'s `mr_conflict_turn` is set before the conflict prompt
    and cleared when the resolved iteration goes back to `awaiting_review` (and when MR preparation
@@ -5997,7 +6041,7 @@ confirmation where it has one; *Tell it to go on* is a message, "Go on." when th
 | `publish_failed` | nothing | Tell it to go on, Abort… |
 | `session_failed` with the usage-limit message (before SF-072, and MR preparation), `sandbox_unavailable` | the message | Tell it to go on, Abort… |
 | `session_failed`, `turn_failed`, `permission_mode_mismatch` | the whole message | Tell it to go on, Restart…, Abort… |
-| `mr_conflict` | the conflicting files | Tell it how (Send), Abort… |
+| `mr_conflict` | the conflicting files; the whole message when the worktree may not move onto the target | Tell it how (Send), Abort… |
 | `tool_stalled` | the whole message (the hung command, how long it was open and why) | Tell it how (Send), Tell it to go on, Abort… |
 | `implementer_question` | the Implementer's open questions (the message) | Send, Abort… |
 | `mr_text_missing`, `mr_text_invalid` | the rule it breaks | Send, Abort… |

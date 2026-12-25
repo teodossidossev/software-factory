@@ -39,7 +39,7 @@ import { ClaimBudgets, publishClaimNote } from './workflow-budget.js';
 import { type JobStorePort, type LockPort, lockedJob, type RunnerPort, type SettingsPort } from './ports.js';
 import { archiveWithFindings } from './archive.js';
 import { storeCheckNotes } from './check-notes.js';
-import { checkNotInCheckout } from './errors.js';
+import { checkNotInCheckout, cutPreparation } from './errors.js';
 import { findingsBlock, firstPrompt, writeJobFindings } from './prompts.js';
 import { branchName, lstatOrMissing, ownTaskDir, restartableBranch } from './shared.js';
 import { verifyClaimHooks } from './workflow-hooks.js';
@@ -216,7 +216,7 @@ export class StartPart {
       await this.#store.transition(job, 'needs_human', 'recover', { code: 'serve_restarted', message: 'sf serve restarted and the runner of the job had ended while the iteration ran; use sf say to continue.' });
     } else if (job.state === 'preparing_mr') {
       // from: preparing_mr (the branch above)
-      await this.#store.transition(job, 'needs_human', 'recover', { code: 'mr_serve_restarted', message: 'sf serve restarted and the runner of the job had ended during MR preparation; go on with sf say (its iteration is reviewed again and a clean verdict prepares the branch again), or abort or reset the job.' });
+      await this.#store.transition(job, 'needs_human', 'recover', cutPreparation(job, 'mr_serve_restarted'));
     } else if (job.state === 'starting') {
       // from: starting (the branch above)
       await this.#store.transition(job, 'failed', 'recover', { code: 'serve_restarted', message: 'sf serve restarted while the job was starting.' });

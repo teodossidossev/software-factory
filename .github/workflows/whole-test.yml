@@ -48,7 +48,10 @@ jobs:
           SF_TEST_NICE: 0
           SF_TEST_FILE_TIMEOUT_MS: 900000
         # Without GitHub's own variables: the factory hides the value of every variable that it does
-        # not know, and the number of the run stands in the tests' texts too.
+        # not know, and the number of the run stands in the tests' texts too. It knows the five settings
+        # above (PUBLIC_NAMES in factory/src/redact.ts), and each is passed by its name.
         run: |
           env -i HOME="$HOME" USER="$USER" SHELL="$SHELL" PATH="$PATH" LANG=C.UTF-8 \
-            $(env | grep '^SF_TEST_') bash -c 'npm run typecheck && npm test'
+            SF_TEST_PART="$SF_TEST_PART" SF_TEST_CONCURRENCY="$SF_TEST_CONCURRENCY" SF_TEST_BUSY_LOAD="$SF_TEST_BUSY_LOAD" \
+            SF_TEST_NICE="$SF_TEST_NICE" SF_TEST_FILE_TIMEOUT_MS="$SF_TEST_FILE_TIMEOUT_MS" \
+            bash -c 'npm run typecheck && npm test'

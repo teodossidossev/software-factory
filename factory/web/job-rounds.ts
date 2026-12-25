@@ -246,10 +246,8 @@ function readBody(entry: ShownEntry): Array<Node | string> | 'same' | null {
       return [changesEntry(entry), ...(done.length === 0 ? [] : [doneNode(done)])];
     }
     case 'tests':
-    case 'tests_result': {
-      const res = entry.t === 'tests_result' ? entry : entry.res;
-      return [el('div', 'line', testsLine(res, entry.check)), el('div', 'mono fs12', String(entry.command ?? ''))];
-    }
+    case 'tests_result':
+      return [el('div', 'line', testsLine(entry)), ...testsUnder(entry)];
     case 'tool':
     case 'result':
       return null;
@@ -389,8 +387,8 @@ const STREAM_CONTROLS = 'button, input, textarea, select, a[href]';
 const STREAM_HOLDERS = 'li.e[data-k], li.round[data-id], #rounds-bar';
 
 // Runs work (a redraw of the Stream) with the focus kept: on the control at the same place among the
-// controls of the same entry, round or line (a settle button, a file link, a toggle, a note's box),
-// and a box's text selection too. A focus anywhere else is left alone.
+// controls of the same entry, round or line (a settle button, a file link, a toggle, a note's box; a
+// link to another page at its address), and a box's text selection too. A focus anywhere else is left alone.
 function keepStreamFocus(wrap: HTMLElement, work: () => void): void {
   const active = document.activeElement;
   const holder = active !== null && active !== undefined && isElement(active) && wrap.contains(active) ? active.closest<HTMLElement>(STREAM_HOLDERS) : null;
@@ -399,6 +397,7 @@ function keepStreamFocus(wrap: HTMLElement, work: () => void): void {
     return;
   }
   const place = [...holder.querySelectorAll(STREAM_CONTROLS)].indexOf(active);
+  const href = active.getAttribute('href');
   const box = active as Partial<HTMLInputElement>;
   const selection = typeof box.selectionStart === 'number' && typeof box.selectionEnd === 'number' ? [box.selectionStart, box.selectionEnd] as const : null;
   const k = holder.dataset.k;
@@ -406,7 +405,9 @@ function keepStreamFocus(wrap: HTMLElement, work: () => void): void {
   work();
   const again = holder.id === 'rounds-bar' ? $('rounds-bar')
     : [...wrap.querySelectorAll<HTMLElement>(k !== undefined ? 'li.e[data-k]' : 'li.round[data-id]')].find((node) => (k !== undefined ? node.dataset.k === k : node.dataset.id === id)) ?? null;
-  const control = place < 0 ? undefined : again?.querySelectorAll<HTMLElement>(STREAM_CONTROLS)[place];
+  const controls = [...(again?.querySelectorAll<HTMLElement>(STREAM_CONTROLS) ?? [])];
+  // A link by its address first: a test run's gets its output's button before it.
+  const control = (href === null ? undefined : controls.find((node) => node.getAttribute('href') === href)) ?? controls[place];
   if (control === undefined || control === document.activeElement) {
     return;
   }

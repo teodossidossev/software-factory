@@ -12,6 +12,7 @@ import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { after, before, test } from 'node:test';
 import { parse } from 'yaml';
+import { Redactor } from '../src/redact.js';
 import { BUSY_POLL_MS, busyLoad, CLOSE_GRACE_MS, COMPILE_CACHE_DIR, concurrency, DEFAULT_FILE_TIMEOUT_MS, fileTimeout, killTree, main, marked, niceValue, RUN_MARK, testArgs, TIMES_FILE, type ChildLike, type RunTestsDeps } from '../src/run-tests.js';
 
 type Spawned = { command: string; args: readonly string[]; cwd: string; detached: boolean; env: Record<string, string | undefined> };
@@ -379,6 +380,28 @@ test("GitHub's machines take every part: the workflow file's list and its number
     const fewer = workflow.replace(list, machines.filter((machine) => machine !== gone).join(', '));
     assert.throws(() => checkMachines(fewer), assert.AssertionError, `without machine ${gone}`);
   }
+});
+
+test("GitHub's machines pass each setting of the tests by its name, and its value stays readable in what the factory redacts", async () => {
+  const workflow = await readFile(new URL('../../../.github/workflows/whole-test.yml', import.meta.url), 'utf8');
+  const { jobs } = parse(workflow) as { jobs: { test: { steps: { env?: Record<string, unknown>; run?: string }[] } } };
+  const { env = {}, run = '' } = jobs.test.steps.at(-1)!;
+  const names = Object.keys(env);
+  assert.deepEqual(names, ['SF_TEST_PART', 'SF_TEST_CONCURRENCY', 'SF_TEST_BUSY_LOAD', 'SF_TEST_NICE', 'SF_TEST_FILE_TIMEOUT_MS']);
+  // The step's own command, run by bash as GitHub does, with the tests replaced by a look at the environment.
+  const command = "bash -c 'npm run typecheck && npm test'";
+  assert.ok(run.trimEnd().endsWith(command), run);
+  const values = Object.fromEntries(names.map((name, index) => [name, name === 'SF_TEST_PART' ? '3/20' : String(index + 4)]));
+  const shown = spawnSync('bash', ['-e', '-c', run.replace(command, `'${process.execPath}' -p 'JSON.stringify(process.env)'`)], {
+    encoding: 'utf8', env: { PATH: process.env.PATH, HOME: '/home/runner', USER: 'runner', SHELL: '/bin/bash', GITHUB_RUN_ID: '1001', SF_TEST_SECRET: 'x', ...values },
+  });
+  assert.equal(shown.status, 0, shown.stderr);
+  const passed = JSON.parse(shown.stdout) as Record<string, string>;
+  assert.deepEqual(Object.fromEntries(Object.entries(passed).filter(([name]) => name.startsWith('SF_') || name.startsWith('GITHUB_'))), values);
+  const text = `the values ${Object.values(values).join(' and ')}`;
+  assert.equal(new Redactor({ cwd: root, env: values, home: '/home/runner' }).text(text), text);
+  // Each by its own name: another one of the prefix stays hidden.
+  assert.equal(new Redactor({ cwd: root, env: { ...values, SF_TEST_SECRET: 'opaque' }, home: '/home/runner' }).text('opaque'), '[redacted:SF_TEST_SECRET]');
 });
 
 test("every entry of the repository's own TIMES_FILE is a whole number of seconds above zero", async () => {

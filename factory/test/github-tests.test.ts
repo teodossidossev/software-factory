@@ -19,6 +19,7 @@ import type { Workspace } from '../src/registry.js';
 import { readCommandAttempt } from '../src/review-result-store.js';
 import { MCP_TOKEN_FILE } from '../src/server.js';
 import { FIX_TAIL_BYTES, FIX_TAIL_LINES, type GithubRun, type MergedInto, type TestsRecord, testsFixContent } from '../src/test-command.js';
+import { testEntry } from '../src/test-entries.js';
 import { takeTestLane } from '../src/test-lane.js';
 import { type FakeActions, type FakeForge, type FakeRun, type FakeRunJob, newActions, startFakeForge } from './support/fake-forge.js';
 import { until } from './support/gate.js';
@@ -693,6 +694,11 @@ async function work(name: string, turns: unknown[], start: FakeActions['start'],
 type Event = Record<string, any>;
 const testEvents = async (w: World): Promise<Event[]> => (await readFile(join(dirOf(w), 'events.jsonl'), 'utf8')).split('\n').filter((line) => line !== '').map((line) => JSON.parse(line) as Event).filter((event) => typeof event.type === 'string' && event.type.startsWith('tests'));
 const ids = (events: Event[]): number => new Set(events.map((event) => event.run)).size;
+// What the job page's Stream says of a tests event's run on GitHub (src/test-entries.ts).
+const githubSaid = (event: Event): unknown => {
+  const entry = testEntry(event);
+  return entry?.t === 'tests_result' ? entry.github : undefined;
+};
 
 test('a pass: the job gets ready while another process holds the test lane; the record, its proof and the events', { ...TIMEOUT, skip: LANE_SKIP }, async () => {
   let lane: Awaited<ReturnType<typeof takeTestLane>>;
@@ -759,6 +765,7 @@ test('no result on GitHub: the tests run here and pass, without a Fix or a stop,
     const [, started, lost, again, end] = events as [Event, Event, Event, Event, Event];
     const github = { url: URL_OF(1001), commit: actions.pushed[0]!.commit };
     assert.deepEqual([started.github, lost.github, lost.exit_code, lost.timed_out, lost.tail, again.github, end.github], [github, github, null, false, '', undefined, undefined]);
+    assert.deepEqual(githubSaid(lost), { url: URL_OF(1001), no_result: 'Part 3 failed at "Set up Node"' });
     assert.ok(lost.duration_ms >= 0);
     assert.deepEqual([started.run === lost.run, again.run === end.run, ids(events), Date.parse(again.run) > Date.parse(started.run)], [true, true, 2, true]);
   });
@@ -795,6 +802,7 @@ test('a newer run of the commit appears: the first one ends without a result, an
     // Each start is paired with its own end by the run's id.
     assert.deepEqual([waiting.run === started.run, started.run === lost.run, again.run === end.run, ids(events)], [true, true, true, 2]);
     assert.deepEqual([lost.exit_code, lost.timed_out, lost.tail], [null, false, '']);
+    assert.deepEqual([githubSaid(lost), githubSaid(end)], [{ url: URL_OF(1001), replaced: true }, { url: URL_OF(1002) }]);
     assert.ok(lost.duration_ms >= 14 * SECOND && Date.parse(again.ts) >= Date.parse(started.ts) + 14 * SECOND);
     const record = await testsOf(w, 1);
     assert.deepEqual([record.outcome, record.github, record.started_at, (await pushes()).length], ['passed', two, again.ts, 1]);
@@ -817,6 +825,7 @@ test('main moves while the run goes: the pass no longer counts, and the tests ru
     assert.deepEqual(events.filter(({ type }) => type === 'tests').map(({ outcome, reason, github }) => [outcome, reason, github.url]), [
       ['unavailable', 'passed on GitHub, but origin/main moved meanwhile; they run again', URL_OF(1001)], ['passed', undefined, URL_OF(1002)],
     ]);
+    assert.deepEqual(events.filter(({ type }) => type === 'tests').map(githubSaid), [{ url: URL_OF(1001), moved: 'main' }, { url: URL_OF(1002) }]);
     assert.deepEqual([ids(events), (await pushes()).length, actions.deleted.length], [2, 2, 2]);
   });
 });

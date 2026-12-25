@@ -34,6 +34,8 @@ const PUBLIC_NAMES = new Set([
   'SF_RULES_MAX_BYTES', 'SF_SANDBOX', 'SF_SANDBOX_DOMAINS', 'SF_SENSITIVE_PATHS', 'SF_SMOKE_CODEX_MODEL', 'SF_SMOKE_MODEL', 'SF_STATE_DIR', 'SF_TASK_CHECK_AUTO', 'SF_TASK_CHECK_CODEX', 'SF_TASK_CHECK_PARALLEL',
   'SF_TUNNEL_HEALTH', 'SF_TUNNEL_SCRIPT',
   'SF_TURN_LIMIT_CONTINUES', 'SF_TOOL_STALL_MIN', 'SF_WORKTREE_ROOT',
+  // The test runner's settings on GitHub's machines (.github/workflows/whole-test.yml).
+  'SF_TEST_PART', 'SF_TEST_CONCURRENCY', 'SF_TEST_BUSY_LOAD', 'SF_TEST_NICE', 'SF_TEST_FILE_TIMEOUT_MS',
 ]);
 // LC_*, XDG_* and npm's package and lifecycle metadata (npm_config_* may hold a registry token).
 const PUBLIC_PREFIX = /^(?:LC_|XDG_|npm_package_|npm_lifecycle_)/;

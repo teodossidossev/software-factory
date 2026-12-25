@@ -10,9 +10,16 @@
 // The run's unified result carries its command's proof, its tree captured under the Git lock once
 // the e2e lock is held, before the command's clock starts; its id goes back onto the record
 // (attachCommandResult) before the e2e event.
+// What the command remembers between the job's runs (src/e2e-artifacts.ts's state) is the job's private
+// file E2E_STATE_FILE, whatever worktree the job has: copied into each run of the job's own command,
+// and replaced by what a run that may leave a state left (#keepState). The comparison's run has none
+// of it, a Restart starts without it, an Archive takes it with the job's directory, and its bytes go
+// nowhere else.
 import { join } from 'node:path';
+import { writeFileAtomic } from '../atomic.js';
 import { CypressProgress } from '../cypress-progress.js';
-import { E2E_FAILED, E2E_FIX_ROUNDS, E2E_UNAVAILABLE, e2eFixContent, type E2eRecord, type E2eResult, runE2eCommand } from '../e2e-command.js';
+import { readState, type StateRead } from '../e2e-artifacts.js';
+import { E2E_FAILED, E2E_FIX_ROUNDS, E2E_UNAVAILABLE, e2eFixContent, type E2eRecord, type E2eResult, type EndedE2eRun, runE2eCommand } from '../e2e-command.js';
 import { E2E_LOCK_FILE, type E2eLock, takeE2eLock } from '../e2e-lock.js';
 import { FactoryError } from '../errors.js';
 import { type IterationMeta, type Job, now } from '../jobs.js';
@@ -43,6 +50,9 @@ export interface E2eRunSettings {
 
 // The title of the Fix section of a failed e2e run: ## Fix N: E2E.
 export const E2E_TITLE = 'E2E';
+
+// The state the job's e2e command left last, in the job's directory (0600).
+export const E2E_STATE_FILE = 'e2e-state';
 
 // A command in a stop's message: inline code, cut to 200 characters (as the test step's).
 function commandInMessage(command: string): string {
@@ -254,15 +264,36 @@ export class E2eStep {
       const classicTree = meta.base_commit !== undefined && meta.base_commit === job.base_commit ? meta.commit_tree : undefined;
       const tree = await worktreeProofTree(this.#ports.locks, job, classicTree);
       shadow.proof = tree === undefined ? {} : { tree };
+      const seed = await this.#loadState(job);
       // The limit (timeoutMs) and the run's record start once the lock is held and the tree captured,
       // by the clock: the e2e_started event, the port probes, the setup and the sandbox's
       // preparation count, and with the frozen step's own limit the probes after a failure
       // (boundedProbes).
       const granted = Date.now();
       const ports = [...settings.ports];
+      // The comparison, before the run's state is read: a run it ends otherwise leaves none.
+      const settle = async (own: Omit<EndedE2eRun, 'state'>): Promise<E2eResult> => {
+        if (guard === undefined || own.record.outcome !== 'failed' || own.record.stop_code !== undefined) {
+          return own;
+        }
+        const compared = await runE2eBaseline({
+          job, checkout: workspace.workCheckout, worktreeRoot: config.worktreeRoot, stateDir: config.stateDir, gitLocked: (work) => this.#ports.locks.gitLocked(name, work),
+          command: settings.command, ports, primary: shadow.artifacts?.specReport, primaryTimedOut: own.record.timed_out, primaryHidden: hidden, guard, signal, timeoutMs,
+        });
+        if (compared.kind === 'aborted') {
+          // Cancelled during the comparison: nothing of it applies; a watched path it changed stops the job (#tested).
+          return compared.changed === undefined ? { aborted: true } : { aborted: true, changed: compared.changed };
+        }
+        if (compared.kind === 'integrity') {
+          console.error(`${name}/${ticket}: the e2e comparison of iteration ${iteration} changed ${compared.changed}.`);
+          return { aborted: false, record: { ...own.record, outcome: 'unavailable', reason: INTEGRITY_CHANGED_REASON, stop_code: 'sandbox_integrity_changed' } };
+        }
+        shadow.comparison = compared.comparison;
+        return own;
+      };
       await this.#store.jobs.appendEvent(name, ticket, { ts: now(), iteration, type: 'e2e_started', run, command: settings.command, ports, timeout_ms: timeoutMs });
       ran = await runE2eCommand({
-        command: settings.command, cwd: job.worktree!, hidden, ports, changed: changedPaths(meta), baseCommit, timeoutMs, since: granted, signal,
+        command: settings.command, cwd: job.worktree!, hidden, ports, changed: changedPaths(meta), baseCommit, timeoutMs, since: granted, signal, state: { seed },
         onOutput: (chunk, stream) => {
           shadow.output?.push(chunk);
           try {
@@ -271,23 +302,8 @@ export class E2eStep {
             console.error(`${name}/${ticket}: the e2e output could not be read for its progress: ${errorMessage(error)}`);
           }
         },
-        onArtifacts: (artifacts) => (shadow.artifacts = artifacts), ...(guard !== undefined ? { guard } : {}), ...(baseline ? { specReport: true } : {}), ...(boundedProbes ? { boundedProbes } : {}),
+        onArtifacts: (artifacts) => (shadow.artifacts = artifacts), ...(guard !== undefined ? { guard } : {}), ...(baseline ? { specReport: true, settle } : {}), ...(boundedProbes ? { boundedProbes } : {}),
       });
-      if (baseline && guard !== undefined && !ran.aborted && ran.record.outcome === 'failed' && ran.record.stop_code === undefined) {
-        const compared = await runE2eBaseline({
-          job, checkout: workspace.workCheckout, worktreeRoot: config.worktreeRoot, stateDir: config.stateDir, gitLocked: (work) => this.#ports.locks.gitLocked(name, work),
-          command: settings.command, ports, primary: shadow.artifacts?.specReport, primaryTimedOut: ran.record.timed_out, primaryHidden: hidden, guard, signal, timeoutMs,
-        });
-        if (compared.kind === 'aborted') {
-          // Cancelled during the comparison: nothing of it applies; a watched path it changed stops the job (#tested).
-          ran = compared.changed === undefined ? { aborted: true } : { aborted: true, changed: compared.changed };
-        } else if (compared.kind === 'integrity') {
-          console.error(`${name}/${ticket}: the e2e comparison of iteration ${iteration} changed ${compared.changed}.`);
-          ran = { aborted: false, record: { ...ran.record, outcome: 'unavailable', reason: INTEGRITY_CHANGED_REASON, stop_code: 'sandbox_integrity_changed' } };
-        } else {
-          shadow.comparison = compared.comparison;
-        }
-      }
       return ran;
     } finally {
       await lock.release().catch((error: unknown) => {
@@ -309,6 +325,36 @@ export class E2eStep {
         outcome: 'unavailable', reason, output: '', output_truncated: false, ports: [...settings.ports], failed_tests: [],
       },
     };
+  }
+
+  // The state the job's earlier runs left; undefined when there is none, or when it cannot be read
+  // (logged): the command then starts as on the job's first run.
+  async #loadState({ workspace, ticket }: Job): Promise<Buffer | undefined> {
+    const read = await readState(this.#store.jobs.dir(workspace, ticket), E2E_STATE_FILE);
+    if ('reason' in read) {
+      console.error(`${workspace}/${ticket}: the job's e2e state could not be read (${read.reason}); the e2e command starts without it.`);
+    }
+    return 'bytes' in read ? read.bytes : undefined;
+  }
+
+  // The job's state after its run: what a run that may leave a state left (state: read only of such a
+  // run, once it was compared) replaces the job's file; a missing one, a refused one (an omission of
+  // the run's report, shadow's artifacts) and every other run (undefined) keep it. Only under the job
+  // lock, while the run owns the job's step. Never throws: a state that cannot be kept is logged.
+  async #keepState({ workspace, ticket }: Job, state: StateRead | undefined, shadow: CommandRun): Promise<void> {
+    if (state === undefined || 'absent' in state) {
+      return;
+    }
+    if ('reason' in state) {
+      const report = shadow.artifacts ?? { screenshots: [], omissions: [] };
+      shadow.artifacts = { ...report, omissions: [...report.omissions, { kind: 'artifacts', reason: state.reason }] };
+      return;
+    }
+    try {
+      await writeFileAtomic(join(this.#store.jobs.dir(workspace, ticket), E2E_STATE_FILE), state.bytes);
+    } catch (error) {
+      console.error(`${workspace}/${ticket}: the job's e2e state could not be replaced: ${errorMessage(error)}`);
+    }
   }
 
   // The end of an e2e step. A cancelled one (abort, stop(); its result is aborted only then) leaves
@@ -345,6 +391,8 @@ export class E2eStep {
     const { record } = result;
     const back: Job = { ...current, mr_attempts: context.attempts };
     try {
+      // Before the record: a runner that ends between the two runs the command again, with its state.
+      await this.#keepState(current, result.state, shadow);
       await this.#store.jobs.writeTests(name, ticket, iteration, record, 'e2e');
       const published = await recordCommandRun(this.#store.jobs, current, 'e2e', shadow, record);
       if (published !== undefined) {

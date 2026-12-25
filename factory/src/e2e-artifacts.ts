@@ -11,13 +11,17 @@
 // kept. sanitizeArtifacts then applies the output withholding and redaction of the logs
 // (src/result-evidence.ts) to the summary, the spec labels and the exclusions, before anything is
 // stored; a PNG's bytes are kept exactly as read. Nothing else of the folder (videos among them) is
-// ever read.
+// ever read, but the state: a file the command may leave for the job's next e2e run (STATE_FILE), any
+// bytes, seeded before the command starts (seedState) and read apart from the report (readState)
+// after a run that may leave one (mayLeaveState). It is no part of the report: nothing of it is
+// evidence.
 import { constants } from 'node:fs';
 import { chmod, lstat, mkdir, open, readdir, rmdir, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
+import { writeFileAtomic } from './atomic.js';
 import type { Redactor } from './redact.js';
 import type { ResultOmission } from './review-results.js';
-import { cleanOutput } from './test-command.js';
+import { cleanOutput, type TestsRecord } from './test-command.js';
 
 // The variable that names the folder in the sandbox.
 export const E2E_ARTIFACT_ENV = 'E2E_ARTIFACT_DIR';
@@ -45,6 +49,11 @@ export const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x
 // leave beside the three files (src/e2e-baseline-report.ts parses it), and its bound in bytes.
 export const SPEC_RESULTS_FILE = 'spec-results.json';
 export const MAX_SPEC_REPORT_BYTES = 256 * 1024;
+
+// The state's name in the folder, and its bound in bytes, which counts apart from
+// MAX_ARTIFACT_TOTAL_BYTES.
+export const STATE_FILE = 'state';
+export const MAX_STATE_BYTES = 256 * 1024;
 
 // The spec report as read: its bytes, why it could not be read (a link, a file of more than one
 // link or not regular: unsafe path; past its bound: too large; unreadable: invalid), or absent.
@@ -175,11 +184,42 @@ async function readBounded(folder: string, name: string, limit: number, budget: 
     }
     budget.used += read;
     return { bytes: buffer.subarray(0, read) };
-  } catch { // a file the runner left that cannot be read is not a valid report
+  } catch { // a file that cannot be read is not a valid one, whoever left it
     return { reason: 'invalid' };
   } finally {
     await handle.close();
   }
+}
+
+// A state as read: its bytes, why it is refused, or absent.
+export type StateRead = Read;
+
+// Reads the state name directly in folder (the artifact folder's, or the job's own copy in its
+// directory): any bytes of a regular file of a single link within MAX_STATE_BYTES (readBounded, with
+// a budget of its own). A folder that is not a directory of its own is an unsafe path. Never throws: a
+// file whose descriptor cannot be closed is invalid, as an unreadable one is.
+export async function readState(folder: string, name = STATE_FILE): Promise<StateRead> {
+  const own = await lstat(folder).catch(() => undefined);
+  if (own?.isDirectory() !== true) {
+    return { reason: 'unsafe path' };
+  }
+  try {
+    return await readBounded(folder, name, MAX_STATE_BYTES, { used: 0 }, true);
+  } catch { // readBounded's only failure, its descriptor's close: a refused state, never a failed run
+    return { reason: 'invalid' };
+  }
+}
+
+// Puts the job's state into a run's fresh artifact folder, whole or (when it throws) not at all.
+export const seedState = (folder: string, bytes: Buffer): Promise<void> => writeFileAtomic(join(folder, STATE_FILE), bytes);
+
+// Whether a run may leave a state: it passed, or its command failed with an exit code from 1 to 127
+// of its own: no timeout, no recorded reason (a changed watched path, Node's heap limit) and no typed
+// stop.
+export function mayLeaveState(record: Pick<TestsRecord, 'outcome' | 'exit_code' | 'timed_out' | 'reason' | 'stop_code'>): boolean {
+  const { outcome, exit_code: code } = record;
+  return outcome === 'passed'
+    || (outcome === 'failed' && code !== null && code >= 1 && code <= 127 && !record.timed_out && record.reason === undefined && record.stop_code === undefined);
 }
 
 // Bytes as UTF-8 text, or undefined when they are not valid UTF-8.

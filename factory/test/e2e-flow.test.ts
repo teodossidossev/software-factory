@@ -11,21 +11,23 @@
 // (src/execution/workflow-command-adapters.ts) check: a workspace without e2e_command has no e2e
 // step, a pass with exclusions is a pass, a same-iteration bypass is a reused pass, an Accept over a
 // failure qualifies, and one over a timeout the port probe reclassified (real bubblewrap) does not.
+// What the command remembers (e2e-state): replaced, kept, private, the job's own across a Restart,
+// in the new worktree after a hand-over and Ask for changes, and left alone by a run that lost the job.
 import assert from 'node:assert/strict';
 import { type ChildProcess, execFileSync, spawn } from 'node:child_process';
-import { mkdir, readdir, readFile } from 'node:fs/promises';
+import { mkdir, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
-import { join } from 'node:path';
+import { join, relative } from 'node:path';
 import { test } from 'node:test';
 import { DEFAULT_E2E_TIMEOUT_MS, loadConfig, MAX_E2E_TIMEOUT_MS } from '../src/config.js';
 import { FactoryError } from '../src/errors.js';
 import { checkCommandEvidence, readCommandCheck } from '../src/execution/workflow-command-adapters.js';
 import { MAX_MR_TEXT_BYTES, withChecks } from '../src/mr.js';
 import { type Job, JobStore } from '../src/jobs.js';
-import { saveRegistry } from '../src/registry.js';
+import { loadRegistry, saveRegistry } from '../src/registry.js';
 import { jobReviewResults } from '../src/review-result-store.js';
 import type { ReviewResult } from '../src/review-results.js';
-import { BWRAP_CANNOT_START, bubblewrapStarts, bwrapLog, call, type Env, git, newEnv, newRepo, putTask, reviewScript, runCli, script, serve, stop, waitFor } from './support/harness.js';
+import { BWRAP_CANNOT_START, bubblewrapStarts, bwrapLog, call, type Env, fakeLog, git, newEnv, newRepo, putTask, reviewScript, runCli, script, serve, stop, waitFor } from './support/harness.js';
 
 const TITLE = 'feat(T-1): Change the README';
 
@@ -597,6 +599,247 @@ test('E2E-10: the runner\'s report: a failure keeps its summary and failed-spec 
     assert.equal(stored(text), false, text);
     // The e2e event of each run came after its result, as before: one per run.
     assert.deepEqual((await ofType(env, 'e2e')).map((event) => event.outcome), ['failed', 'passed']);
+  } finally {
+    await stop(served);
+  }
+});
+
+// A workspace whose e2e command runs the scripts given in the tests' home, one per run of the machine
+// in order, each with $s the state's path; before each the state it finds goes to seen(run), a file
+// outside every job. step writes a run's script; seen: the state a run found, undefined without one.
+async function stateEnv(name: string, extra: Record<string, string> = {}): Promise<{ env: Env; repo: string; step: (run: number, script: string) => Promise<void>; seen: (run: number) => Promise<string | undefined>; runs: () => Promise<number> }> {
+  const { env, repo } = await e2eEnv(name, {}, extra);
+  const dir = join(env.home, 'state-steps');
+  await mkdir(dir);
+  await writeFile(join(dir, 'run.sh'), [
+    `d='${dir}'`, 's="$E2E_ARTIFACT_DIR/state"', 'n=$(($(cat "$d/count" 2>/dev/null || echo 0) + 1))', 'echo "$n" > "$d/count"',
+    'if [ -e "$s" ]; then cp "$s" "$d/seen-$n"; fi', '. "$d/step-$n.sh"', '',
+  ].join('\n'));
+  await setCommands(env, repo, { e2e: `. '${join(dir, 'run.sh')}'` });
+  const read = (file: string): Promise<string | undefined> => readFile(join(dir, file), 'utf8').catch((error: NodeJS.ErrnoException) => (error.code === 'ENOENT' ? undefined : Promise.reject(error)));
+  return {
+    env, repo, step: (run, text) => writeFile(join(dir, `step-${run}.sh`), `${text}\n`), seen: (run) => read(`seen-${run}`), runs: async () => Number((await read('count')) ?? 0),
+  };
+}
+
+const CLEAN = { output: { verdict: 'clean', summary: 'Right.', items: [], accepted_sensitive: [] } };
+const stateFile = (env: Env, name = 'T-1'): string => join(env.state, 'jobs', 'app', name, 'e2e-state');
+
+// The files under dir that hold text, relative to it (one gone since it was listed, such as the ended
+// runner's pid file, holds nothing).
+async function filesWith(dir: string, text: string): Promise<string[]> {
+  const found: string[] = [];
+  for (const entry of await readdir(dir, { recursive: true, withFileTypes: true })) {
+    const path = join(entry.parentPath, entry.name);
+    if (entry.isFile() && (await readFile(path).catch((error: NodeJS.ErrnoException) => (error.code === 'ENOENT' ? '' : Promise.reject(error)))).includes(text)) {
+      found.push(relative(dir, path));
+    }
+  }
+  return found.sort();
+}
+
+test('E2E-13: the state: each run finds what the last one that may leave it left; a missing one, a refused one (one omission) and a run that could not run keep it; its bytes stay out of evidence, logs, events, prompts and pages, and a reused pass runs nothing', async () => {
+  const { env, step, seen, runs } = await stateEnv('e2e-state', { SF_REVIEW: 'on' });
+  const [first, last] = ['remembered-by-run-1', 'remembered-by-run-5'];
+  await step(1, `printf '${first}' > "$s"; echo 'E2E-FAILED: a.cy.ts'; exit 1`);
+  await step(2, 'rm "$s"; exit 1');
+  await step(3, 'head -c 262145 /dev/zero > "$s"; exit 1');
+  await step(4, 'rm "$s"; ln -s /etc/hostname "$s"; exit 127');
+  // The guard's list broken during the pass: the MR text's check stops the preparation, and the Retry goes on over the passed e2e record.
+  const terms = join(env.config, 'guard-terms.txt');
+  await saveRegistry({ workspaces: { app: { ...(await loadRegistry(env.config)).workspaces.app!, guard: true } } }, env.config);
+  await step(5, `printf '${last}' > "$s"; echo 're:(unclosed' > '${terms}'; exit 0`);
+  const prepared = { write: { '.software-factory/T-1.mr.md': mrText() }, text: 'prepared' };
+  await script(env, [...['one', 'two', 'three', 'four'].map((text) => ({ write: { 'README.md': `${text}\n` }, text })), prepared, prepared]);
+  await reviewScript(env, [CLEAN, CLEAN, CLEAN, CLEAN]);
+  const served = await serve(env);
+  try {
+    await call(served, 'start', { workspace: 'app', ticket: 'T-1' });
+    // Three failures: the first left its state, the second none, the third one byte too many.
+    assert.equal((await waitFor(served, 'T-1', 'needs_human', 3)).error.code, 'e2e_failed');
+    assert.deepEqual([await seen(1), await seen(2), await seen(3), await readFile(stateFile(env), 'utf8')], [undefined, first, first, first]);
+    assert.equal((await stat(stateFile(env))).mode & 0o777, 0o600);
+    assert.equal((await runCli(env, ['say', 'app', 'T-1', 'Go', 'on'])).code, 0);
+    // A run that could not run leaves no state, and what it left is not even read: no omission.
+    assert.equal((await waitFor(served, 'T-1', 'needs_human', 4)).error.code, 'e2e_unavailable');
+    assert.deepEqual([await seen(4), await readFile(stateFile(env), 'utf8')], [first, first]);
+    assert.equal((await runCli(env, ['retry', 'app', 'T-1'])).code, 0);
+    await until(async () => (await ofType(env, 'e2e')).length === 5, 'the fifth run');
+    const stopped = await waitFor(served, 'T-1', 'needs_human', 4);
+    assert.equal(stopped.error.code, 'guard_terms_invalid', JSON.stringify(stopped.error));
+    await rm(terms);
+    assert.deepEqual([await seen(5), await readFile(stateFile(env), 'utf8')], [first, last]);
+    assert.deepEqual((await e2eResults(env)).map((result) => [result.status, result.omissions]), [
+      ['fail', []], ['fail', []], ['fail', [{ kind: 'artifacts', reason: 'too large' }]], ['needs_human', []], ['pass', []],
+    ]);
+    // The Retry reuses the iteration's pass: no run, and the state's file is the very same one.
+    const kept = await stat(stateFile(env));
+    assert.equal((await runCli(env, ['retry', 'app', 'T-1'])).code, 0);
+    await waitFor(served, 'T-1', 'ready_for_human_review', 4);
+    const after = await stat(stateFile(env));
+    assert.deepEqual([await runs(), after.ino, after.mtimeMs], [5, kept.ino, kept.mtimeMs]);
+    // The bytes are in the job's file and nowhere else of the state directory (records, results, evidence, events, texts, the runner's log, worktrees), the
+    // Task file, the agents' prompts or the job's pages.
+    assert.deepEqual([await filesWith(env.state, first), await filesWith(env.state, last)], [[], ['jobs/app/T-1/e2e-state']]);
+    for (const file of await filesWith(env.home, 'remembered-by-run')) {
+      assert.match(file, /^state-steps\//u);
+    }
+    assert.ok((await fakeLog(env)).length > 0);
+    for (const page of ['api/jobs/app/T-1', 'api/jobs/app/T-1/stream?from=0']) {
+      const response = await fetch(new URL(page, served.dashboard));
+      const text = await response.text();
+      assert.deepEqual([response.status, text.includes('remembered-by-run')], [200, false], page);
+    }
+    assert.equal((await fetch(new URL('api/jobs/app/T-1/evidence?path=e2e-state', served.dashboard))).ok, false);
+  } finally {
+    await stop(served);
+  }
+});
+
+test('E2E-14: the state is the job\'s: another job of the workspace finds none; a Restart starts empty, the archive keeping the file', async () => {
+  const { env, repo, step, seen } = await stateEnv('e2e-state-jobs');
+  await putTask(env, repo, 'T-2', 'Another');
+  for (const run of [1, 2, 3]) {
+    await step(run, `printf 'run ${run}' > "$s"; exit 1`);
+  }
+  // Each job's e2e run fails: its E2E Fix is the job's second iteration.
+  await script(env, ['1', '1 fixed', '2', '2 fixed', '3', '3 fixed'].map((text) => ({ write: { 'README.md': `${text}\n` }, text })));
+  const served = await serve(env);
+  const toFixed = async (ticket: string): Promise<void> => {
+    await waitFor(served, ticket, 'awaiting_review', 1);
+    await call(served, 'mark_clean', { workspace: 'app', ticket });
+    await waitFor(served, ticket, 'awaiting_review', 2);
+  };
+  try {
+    for (const ticket of ['T-1', 'T-2']) {
+      await call(served, 'start', { workspace: 'app', ticket });
+      await toFixed(ticket);
+    }
+    assert.deepEqual([await seen(1), await seen(2), await readFile(stateFile(env), 'utf8'), await readFile(stateFile(env, 'T-2'), 'utf8')], [undefined, undefined, 'run 1', 'run 2']);
+    assert.equal((await runCli(env, ['abort', 'app', 'T-1'])).code, 0);
+    const restarted = await runCli(env, ['restart', 'app', 'T-1']);
+    assert.equal(restarted.code, 0, restarted.stderr);
+    const [archived, ...more] = (await readdir(join(env.state, 'jobs', 'app'))).filter((name) => name.startsWith('T-1.'));
+    assert.deepEqual([more, await readFile(stateFile(env, archived!), 'utf8')], [[], 'run 1']);
+    await assert.rejects(readFile(stateFile(env)), { code: 'ENOENT' });
+    await toFixed('T-1');
+    assert.deepEqual([await seen(3), await readFile(stateFile(env), 'utf8'), await readFile(stateFile(env, archived!), 'utf8')], [undefined, 'run 3', 'run 1']);
+  } finally {
+    await stop(served);
+  }
+});
+
+test('E2E-15: after the hand-over took the worktree away, Ask for changes makes a new one, and the next run finds the state there', async () => {
+  const { env, repo, step, seen } = await stateEnv('e2e-state-handover', { SF_HANDOFF: 'checkout' });
+  await step(1, 'printf "a.cy.ts passed" > "$s"; exit 0');
+  await step(2, 'printf "b.cy.ts passed" >> "$s"; exit 0');
+  await script(env, [1, 2].flatMap((n) => [{ write: { 'README.md': `${n}\n` }, text: `iteration ${n}` }, { write: { '.software-factory/T-1.mr.md': mrText() }, text: 'prepared' }]));
+  const served = await serve(env);
+  try {
+    await call(served, 'start', { workspace: 'app', ticket: 'T-1' });
+    await waitFor(served, 'T-1', 'awaiting_review', 1);
+    const worktree = (await jobJson(env)).worktree as string;
+    await call(served, 'mark_clean', { workspace: 'app', ticket: 'T-1' });
+    await waitFor(served, 'T-1', 'handed_over');
+    await assert.rejects(stat(worktree), { code: 'ENOENT' });
+    assert.equal(await readFile(stateFile(env), 'utf8'), 'a.cy.ts passed');
+    await writeFile(join(repo, 'README.md'), 'edited by the user\n');
+    const asked = await runCli(env, ['say', 'app', 'T-1', 'Please', 'change']);
+    assert.equal(asked.code, 0, asked.stdout + asked.stderr);
+    await waitFor(served, 'T-1', 'awaiting_review', 2);
+    assert.equal((await stat((await jobJson(env)).worktree as string)).isDirectory(), true);
+    await call(served, 'mark_clean', { workspace: 'app', ticket: 'T-1' });
+    await waitFor(served, 'T-1', 'handed_over');
+    assert.deepEqual([await seen(2), await readFile(stateFile(env), 'utf8')], ['a.cy.ts passed', 'a.cy.ts passedb.cy.ts passed']);
+  } finally {
+    await stop(served);
+  }
+});
+
+test('E2E-16: a run that no longer owns the job when it ends leaves the job\'s state as it was: one an Abort stopped, and one that passed after the job had moved on', async () => {
+  for (const how of ['abort', 'moved on'] as const) {
+    const { env, step, seen } = await stateEnv(`e2e-state-owner-${how === 'abort' ? 'abort' : 'moved'}`);
+    const [running, go] = [join(env.home, 'running'), join(env.home, 'go')];
+    await step(1, 'printf kept > "$s"; exit 1');
+    await step(2, `printf late > "$s"; touch '${running}'; while [ ! -e '${go}' ]; do sleep 0.1; done; exit 0`);
+    await script(env, [{ write: { 'README.md': 'one\n' }, text: 'iteration 1' }, { write: { 'README.md': 'two\n' }, text: 'iteration 2' }]);
+    const served = await serve(env);
+    try {
+      await call(served, 'start', { workspace: 'app', ticket: 'T-1' });
+      for (const iteration of [1, 2]) {
+        await waitFor(served, 'T-1', 'awaiting_review', iteration);
+        await call(served, 'mark_clean', { workspace: 'app', ticket: 'T-1' });
+      }
+      await until(async () => (await stat(running).catch(() => undefined)) !== undefined, 'the second run');
+      if (how === 'abort') {
+        assert.equal((await runCli(env, ['abort', 'app', 'T-1'])).code, 0);
+        await until(async () => (await jobJson(env)).state === 'aborted', 'the abort');
+      } else {
+        // The job is another run's by its created_at: the run goes on, and its end is not the job's.
+        const { jobs, job } = await storedJob(env);
+        await jobs.write({ ...job, created_at: new Date(Date.parse(job.created_at) + 1000).toISOString() });
+      }
+      await writeFile(go, '');
+      await until(async () => !lockHeld(lockFile(env)), 'the end of the run');
+      // Past the end's turn on the job's lock.
+      await new Promise((resolve) => setTimeout(resolve, 1000));
+      assert.deepEqual([await seen(2), await readFile(stateFile(env), 'utf8'), (await ofType(env, 'e2e')).length], ['kept', 'kept', 1], how);
+    } finally {
+      await stop(served);
+    }
+  }
+});
+
+test('E2E-17: a runner killed between the state and the run\'s record: the run is not the iteration\'s, the Retry runs the command again and it finds what the cut run left', async () => {
+  const { env, step, seen, runs } = await stateEnv('e2e-state-cut', { SF_REVIEW: 'on' });
+  const [preload, mark] = [join(env.home, 'cut.mjs'), join(env.home, 'cut')];
+  // Loaded into every sf process: the first e2e record about to be written kills its process.
+  await writeFile(preload, [
+    "import { existsSync, writeFileSync } from 'node:fs';", `import { JobStore } from '${new URL('../src/jobs.js', import.meta.url).href}';`,
+    'const write = JobStore.prototype.writeTests;',
+    'JobStore.prototype.writeTests = function (...args) {',
+    `  if (args[4] === 'e2e' && !existsSync('${mark}')) { writeFileSync('${mark}', ''); process.kill(process.pid, 'SIGKILL'); }`,
+    '  return write.apply(this, args);', '};', '',
+  ].join('\n'));
+  env.extra = { ...env.extra, NODE_OPTIONS: `--import=${preload}` };
+  await step(1, 'printf "left before the cut" > "$s"; exit 0');
+  await step(2, 'printf "left after it" > "$s"; exit 0');
+  const prepared = { write: { '.software-factory/T-1.mr.md': mrText() }, text: 'prepared' };
+  await script(env, [{ write: { 'README.md': 'one\n' }, text: 'one' }, prepared]);
+  await reviewScript(env, [CLEAN]);
+  let served = await serve(env);
+  try {
+    await call(served, 'start', { workspace: 'app', ticket: 'T-1' });
+    await until(async () => (await stat(mark).catch(() => undefined)) !== undefined, 'the cut');
+    // sf serve started again picks the job up without its runner.
+    await stop(served);
+    served = await serve(env);
+    assert.equal((await waitFor(served, 'T-1', 'needs_human', 1)).error.code, 'mr_serve_restarted');
+    assert.equal(await readFile(stateFile(env), 'utf8'), 'left before the cut');
+    await assert.rejects(readFile(join(jobDir(env), 'e2e-1.json')), { code: 'ENOENT' });
+    const again = await runCli(env, ['retry', 'app', 'T-1']);
+    assert.equal(again.code, 0, again.stdout + again.stderr);
+    await waitFor(served, 'T-1', 'ready_for_human_review', 1);
+    assert.deepEqual([await runs(), await seen(2), await readFile(stateFile(env), 'utf8'), (await e2eResults(env)).length], [2, 'left before the cut', 'left after it', 1]);
+  } finally {
+    await stop(served);
+  }
+});
+
+test('E2E-18: a state that can neither be read nor replaced (a folder in its place) leaves the run\'s outcome alone: the command starts without one, and its pass prepares the MR', async () => {
+  const { env, step, seen } = await stateEnv('e2e-state-broken');
+  await step(1, 'printf lost > "$s"; exit 0');
+  await script(env, [{ write: { 'README.md': 'one\n' }, text: 'one' }, { write: { '.software-factory/T-1.mr.md': mrText() }, text: 'prepared' }]);
+  const served = await serve(env);
+  try {
+    await call(served, 'start', { workspace: 'app', ticket: 'T-1' });
+    await waitFor(served, 'T-1', 'awaiting_review', 1);
+    await mkdir(stateFile(env));
+    await call(served, 'mark_clean', { workspace: 'app', ticket: 'T-1' });
+    await waitFor(served, 'T-1', 'ready_for_human_review', 1);
+    assert.deepEqual([await seen(1), (await record(env, 'e2e', 1)).outcome, await readdir(stateFile(env))], [undefined, 'passed', []]);
+    assert.deepEqual((await readdir(jobDir(env))).filter((name) => name.includes('e2e-state')), ['e2e-state']);
+    assert.deepEqual((await e2eResults(env)).map((result) => [result.status, result.omissions]), [['pass', []]]);
   } finally {
     await stop(served);
   }

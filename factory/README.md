@@ -4454,6 +4454,20 @@ sandbox (ADR-0005): inside it, `git rebase` could not unlink the sandbox's place
      example `E2E-CANNOT-RUN: the dependencies are not installed`. Without one the reason is that
      the command was not found or could not be executed. With another exit the line means nothing,
      and no other output goes into a reason, because a stop's text also goes out in a notification.
+     `E2E_ARTIFACT_DIR` names the run's own writable folder. A file `state` the command leaves there
+     (any bytes, at most 256 KiB, a regular file of a single link) is copied into that folder before
+     the job's next e2e run starts, so the command can remember, for example, which specs passed on
+     which file contents; what it does with it is its own choice of specs, and the run counts as any
+     other. The job keeps it in its private file `e2e-state`, in the job's directory, so it outlives
+     a worktree: after Ask for changes the next run finds it. A run that passed, or that failed with
+     an exit from 1 to 125 without a recorded reason or stop, replaces the file while it still owns
+     the job; without a `state` it keeps the earlier one, and a refused `state` (too large, a link,
+     not a regular file) keeps it too and is an `artifacts` omission of the run's result. A timeout, a
+     stop, a crash and a run that could not happen keep it. The comparison's run at the target (below)
+     neither gets nor replaces it, a Restart starts without one, and an Archive keeps it with the old
+     job. Its bytes go into no evidence, page, log, event or prompt. The run's folder is in the
+     host's `/tmp` even when the system's temporary directory is elsewhere: every other sandbox
+     hides the host's `/tmp`, so no other job's command reads it during the run.
    - **The record and the Stream.** Each run writes `e2e-<N>.json` (the test record's fields,
      `ports` and `failed_tests`) and the event `e2e`, and a run that got the e2e lock writes the
      event `e2e_started` at the grant first (one that could not run before it, as when the lock or

@@ -4,14 +4,15 @@
 // is read-only), the ports probed before and after a failure, the changed paths and the base commit
 // in the environment, the failing tests the output names, the run's own writable artifact folder
 // (fresh per run, its report handed on after the sandbox exited, nothing handed on after an abort,
-// gone after every ending), nothing left after any ending, and the texts and event of a run. The tests that need the real sandbox skip where it cannot start
+// gone after every ending), the state put into it before the command starts, given back only by a
+// run that may leave one and hidden from another job's test command meanwhile, nothing left after any ending, and the texts and event of a run. The tests that need the real sandbox skip where it cannot start
 // (bubblewrapStarts, test/support/harness.ts); the runs without ports run in the harness's fake
 // bwrap there (an exec of the command, no sandbox), as do the forwarder's own tests, which run it
 // alone, outside any sandbox, on a free port.
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { createServer, type Server } from 'node:net';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
@@ -26,7 +27,7 @@ import { buildWorkflow } from '../src/workflow.js';
 import { workflowSnapshotDigest, type WorkflowSnapshotV1, writeWorkflowSnapshot } from '../src/workflow-snapshot.js';
 import { GuardedCommand } from '../src/execution/workflow-command-launch.js';
 import { E2E_RUNNER, e2eEvent } from '../src/execution/events.js';
-import { bwrapArgs, cleanOutput, configChangedReason, NODE_HEAP_REASON, type TestsRecord } from '../src/test-command.js';
+import { bwrapArgs, cleanOutput, configChangedReason, NODE_HEAP_REASON, runTestCommand, type TestsRecord } from '../src/test-command.js';
 import { BWRAP_CANNOT_START, bubblewrapStarts, fakeBwrapBin } from './support/harness.js';
 
 const SELF = fileURLToPath(import.meta.url);
@@ -461,6 +462,131 @@ test('the legacy runner writes no report: the usual record and output, and an em
   assert.deepEqual(await result, { aborted: true });
   await nothingLeft(sleep);
   assert.deepEqual(reports, []);
+});
+
+// Prints the seeded state's bytes in hex (none: "none"), then leaves another one.
+const STATE_COMMAND = 's="$E2E_ARTIFACT_DIR/state"; if [ -e "$s" ]; then od -An -v -tx1 "$s" | tr -d " \\n"; else printf none; fi; printf "left\\000\\377" > "$s"';
+const LEFT = Buffer.from([0x6c, 0x65, 0x66, 0x74, 0x00, 0xff]);
+
+test('the state: in the folder before the command starts, byte for byte; what the command leaves comes back beside the record of a pass and of a failure by its own exit, and in neither the record nor the report', async () => {
+  const seed = Buffer.from([0x00, 0xff, 0x0a, 0x80]);
+  for (const [exit, given, seen] of [[0, seed, '00ff0a80'], [1, undefined, 'none'], [3, Buffer.alloc(0), '']] as const) {
+    const reports: E2eArtifacts[] = [];
+    const result = await run(`${STATE_COMMAND}; exit ${exit}`, { env: anyBwrap(), state: { seed: given }, onArtifacts: (artifacts) => reports.push(artifacts) });
+    assert.equal(result.aborted, false);
+    const { record, state } = result as Extract<typeof result, { aborted: false }>;
+    assert.deepEqual([record.exit_code, record.output, state], [exit, seen, { bytes: LEFT }]);
+    assert.equal(JSON.stringify({ ...record, command: '' }).includes('left'), false);
+    assert.deepEqual(reports, [{ screenshots: [], omissions: [] }]);
+  }
+  // A command that takes its state away leaves none; one it leaves as a link is refused, the outcome as it was.
+  const gone = await run('rm "$E2E_ARTIFACT_DIR/state"', { env: anyBwrap(), state: { seed } });
+  assert.deepEqual([(gone as { state?: unknown }).state, (gone as { record: E2eRecord }).record.outcome], [{ absent: true }, 'passed']);
+  const linked = await run('ln -sf /etc/hostname "$E2E_ARTIFACT_DIR/state"; exit 1', { env: anyBwrap(), state: { seed } });
+  assert.deepEqual([(linked as { state?: unknown }).state, (linked as { record: E2eRecord }).record.outcome], [{ reason: 'unsafe path' }, 'failed']);
+  // Without E2eRun.state (the comparison's run) nothing is read.
+  assert.equal('state' in (await run(STATE_COMMAND, { env: anyBwrap() })), false);
+  assert.deepEqual(await leftDirs(), []);
+});
+
+test('the state while the command runs, with a host temporary directory outside /tmp (its own path, or a link in /tmp to it): another job\'s test command, run meanwhile, does not find it; one inside /tmp is used, a link followed by .. as the system resolves it', async () => {
+  const [outside, other] = [join(root, 'host-tmp'), join(root, 'other-job')];
+  const inside = await realpath(await mkdtemp('/tmp/sf-e2e-test-'));
+  await mkdir(outside);
+  await mkdir(other);
+  await symlink(outside, join(inside, 'link'));
+  // Links to a folder deeper in /tmp, one in /tmp and one outside it: followed by "..", each is inside/deep, not the link's own folder.
+  const deep = join(inside, 'deep');
+  await mkdir(join(deep, 'leaf'), { recursive: true });
+  const [down, back] = [join(inside, 'down'), join(root, 'back')];
+  await symlink(join(deep, 'leaf'), down);
+  await symlink(join(deep, 'leaf'), back);
+  // Another job's test command, whose command is the path itself: a file its sandbox shows is found (and may not be executed).
+  const tried = async (path: string): Promise<string> => {
+    const result = await runTestCommand({ command: path, cwd: other, hidden: [], timeoutMs: 60_000, signal: new AbortController().signal, env: anyBwrap() });
+    assert.equal(result.aborted, false);
+    return (result as { record: TestsRecord }).record.output;
+  };
+  const before = process.env.TMPDIR;
+  try {
+    await writeFile(join(outside, 'shown'), '', { mode: 0o600 });
+    assert.match(await tried(join(outside, 'shown')), /Permission denied/u);
+    for (const [hostTmp, parent] of [[outside, '/tmp'], [join(inside, 'link'), '/tmp'], [inside, inside], [`${down}/..`, deep], [`${back}/..`, deep]] as const) {
+      process.env.TMPDIR = hostTmp;
+      const go = join(worktree, 'go');
+      await rm(go, { force: true });
+      let folder = '';
+      let meanwhile: Promise<unknown[]> | undefined;
+      const result = await runE2eCommand({
+        command: 'printf "%s\\n" "$E2E_ARTIFACT_DIR"; while [ ! -e go ]; do sleep 0.05; done; cat "$E2E_ARTIFACT_DIR/state"', cwd: worktree, hidden: [], ports: [], changed: [], baseCommit: 'base',
+        timeoutMs: 60_000, signal: new AbortController().signal, env: anyBwrap(), state: { seed: Buffer.from('remembered') },
+        onOutput: (chunk) => {
+          folder += meanwhile === undefined ? chunk.toString() : '';
+          if (meanwhile === undefined && folder.endsWith('\n')) {
+            const state = join(folder.trimEnd(), 'state');
+            meanwhile = tried(state).then((output) => [existsSync(state), /No such file|not found/u.test(output), output.includes('Permission denied')]).finally(() => writeFile(go, ''));
+          }
+        },
+      });
+      assert.deepEqual(await meanwhile, [true, true, false], hostTmp);
+      assert.equal((result as { record: E2eRecord }).record.output, `${folder}remembered`);
+      const made = dirname(folder.trimEnd());
+      assert.deepEqual([dirname(made), existsSync(made), await readdir(outside)], [parent, false, ['shown']], hostTmp);
+    }
+  } finally {
+    if (before === undefined) {
+      delete process.env.TMPDIR;
+    } else {
+      process.env.TMPDIR = before;
+    }
+    await rm(inside, { recursive: true, force: true });
+  }
+});
+
+test('the state and the caller\'s verdict on the run (settle): given back only by the record of that verdict; the run directory stands until then, and goes however the verdict ends', async () => {
+  const stop = { outcome: 'unavailable' as const, reason: 'a protected path changed', stop_code: 'sandbox_integrity_changed' as const };
+  const verdicts: Array<[string, NonNullable<Run['settle']>, unknown]> = [
+    ['as it was', async (own) => own, { outcome: 'failed', state: { bytes: LEFT } }],
+    ['a typed stop', async (own) => ({ ...own, record: { ...own.record, ...stop } }), { outcome: 'unavailable', state: undefined }],
+    ['cancelled', async () => ({ aborted: true }), 'aborted'],
+    ['a failure', async () => Promise.reject(new Error('no verdict')), { outcome: 'unavailable', state: undefined }],
+  ];
+  for (const [name, verdict, expected] of verdicts) {
+    let meanwhile: unknown;
+    const result = await run(`${STATE_COMMAND}; exit 1`, {
+      env: anyBwrap(), state: { seed: undefined },
+      settle: async (own) => {
+        meanwhile = [(await leftDirs()).length, own.record.outcome, 'state' in own];
+        return verdict(own);
+      },
+    });
+    assert.deepEqual(meanwhile, [1, 'failed', false], name);
+    assert.deepEqual(result.aborted ? 'aborted' : { outcome: result.record.outcome, state: result.state }, expected, name);
+    assert.deepEqual(await leftDirs(), [], name);
+  }
+});
+
+test('the state of a run that times out, is stopped or crashes (a signal, Node\'s heap limit, a changed watched path), or cannot run, is discarded', async () => {
+  const state = { seed: Buffer.from('before') };
+  const own = join(root, 'state-watched');
+  await mkdir(own);
+  const cases: Array<[string, string, Partial<Run>]> = [
+    ['timeout', uniqueSleep(), { timeoutMs: 1000 }], ['signal', 'kill -KILL $$', {}], ['heap', `echo '${HEAP_FATAL}' >&2; exit 1`, {}],
+    ['watched path', 'mkdir .claude; exit 1', { cwd: own }], ['cannot run', 'exit 127', {}], ['exit past 127', 'exit 134', {}],
+  ];
+  for (const [name, end, extra] of cases) {
+    const result = await run(`${STATE_COMMAND}; ${end}`, { env: anyBwrap(), state, ...extra });
+    assert.equal(result.aborted, false, name);
+    assert.notEqual((result as { record: E2eRecord }).record.outcome, 'passed', name);
+    assert.equal('state' in result, false, name);
+  }
+  const sleep = uniqueSleep();
+  const controller = new AbortController();
+  const stopped = run(`${STATE_COMMAND}; ${sleep}`, { env: anyBwrap(), state, signal: controller.signal });
+  await until(async () => (await processesWith(sleep)).length > 0, 'the command to start');
+  controller.abort();
+  assert.deepEqual(await stopped, { aborted: true });
+  await nothingLeft(sleep);
 });
 
 test('a runner that leaves unreadable folders, a FIFO and a link out in its artifact folder: all of it goes, nothing outside it, and the FIFO is never opened', async () => {

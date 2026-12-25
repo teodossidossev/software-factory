@@ -565,7 +565,7 @@ for (const [engine, settings] of ENGINES) {
       assert.ok(record !== undefined && 'comments' in record, JSON.stringify(record));
       assert.deepEqual([record.skill, record.comments.map((comment) => comment.text)], [null, [COMMENT_TEXT]]);
       assert.deepEqual([await exists(jobs.lastReviewSkillDir('app', 'L-30')), await jobs.readLastReviewSkill('app', 'L-30')], [false, undefined]);
-      assert.deepEqual((await events(env, 'L-30')).filter((event) => event.type === 'skills').map((event) => event.steps), [{ last_review: ['prototype', 'tdd'] }]);
+      assert.deepEqual((await events(env, 'L-30')).filter((event) => event.type === 'skills').map((event) => (event.steps as Record<string, string[]>).last_review), [['prototype', 'tdd']]);
     } finally {
       await stop(served);
     }

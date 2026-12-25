@@ -291,31 +291,40 @@ test('a step\'s own model and effort: model_in and effort_in name the shared fil
   });
 });
 
-test('a step\'s skills: its own list with the settings file that set it, an empty one too, else its role\'s as Settings > Skills has it now, none where the launch uses none; Preview and Save refuse a skill that is not installed and a list at such a step', async () => {
+test('a step\'s skills: its list with the settings file that set it, an empty one too, else the template\'s, none where there is no list or the launch uses none; Preview and Save refuse a skill that is not installed and a list at such a step', async () => {
   await withSite(async (site) => {
     const skills = (selection: Ok, id: string): unknown[] => { const step = stepIn(selection, id); return [step.skills, step.skills_from, step.skills_in]; };
     const shared = file('classic', { steps: { fix: { skills: ['tdd'] }, claude_review: { skills: ['code-review', 'grilling'] } } });
     await site.put(shared, file('shared', { steps: { claude_review: { skills: [] } } }));
+    // An earlier choice by role says nothing about a step any more.
     await writeFile(join(site.config.stateDir, 'skill-roles.json'), JSON.stringify({ version: 1, roles: { codex_gate: ['prototype'] } }));
     const selection = await readOk(site);
     const implementer = ['implement', 'tdd', 'code-review', 'grilling'];
     assert.deepEqual(['implement', 'fix', 'mr_text', 'claude_review', 'codex_gate'].map((id) => skills(selection, id)), [
-      [implementer, 'role', null], [['tdd'], 'step', 'shared'], [implementer, 'role', null], [[], 'step', 'overlay'], [['prototype'], 'role', null],
+      [implementer, 'step', null], [['tdd'], 'step', 'shared'], [implementer, 'step', null], [[], 'step', 'overlay'], [['code-review'], 'step', null],
     ]);
     assert.deepEqual(['simplify', 'last_review', 'tests', 'commit'].map((id) => skills(selection, id)), Array(4).fill([[], null, null]));
     const page = await shownPage(site);
     assert.deepEqual(['implement', 'fix', 'claude_review', 'codex_gate', 'simplify'].map((id) => details(page, id).Skills), [
-      'implement, tdd, code-review, grilling (Settings → Skills)', 'tdd · from the shared settings', 'none · set for this workspace', 'prototype (Settings → Skills)', undefined,
+      'implement, tdd, code-review, grilling · the factory\'s own', 'tdd · from the shared settings', 'none · set for this workspace', 'code-review · the factory\'s own', undefined,
     ]);
 
-    // The template's own list is the step's, with no settings file's name.
-    const template = (await readFile(CLASSIC, 'utf8')).replace(/( +- id: implement\n( +)executor: claude\n)/, '$1$2skills: [tdd]\n');
+    // Another template's step without a list has no skill and no row, whatever the step: nothing fills one in.
+    const template = (await readFile(CLASSIC, 'utf8')).replace(/( +- id: implement\n(?: +[a-z]+: [a-z]+\n)+) +skills: .*\n/, '$1');
     const byTemplate = projectWorkflowView('app', buildWorkflow('classic', template), { read_checkout: '/srv/app' }, site.config);
-    assert.deepEqual(skills(byTemplate, 'implement'), [['tdd'], 'step', null]);
+    assert.deepEqual([skills(byTemplate, 'implement'), skills(byTemplate, 'fix')], [[[], null, null], [implementer, 'step', null]]);
     const templated = await openPage();
     templated.requests.find((request) => request.path === 'api/workflows')!.respond(200, { workspaces: ['app'], selection: byTemplate, can_edit_overlay: false });
     await templated.flush();
-    assert.equal(details(templated, 'implement').Skills, 'tdd · the factory\'s own');
+    assert.equal(details(templated, 'implement').Skills, undefined);
+
+    // A step given to an executor that takes no skills: the template's list is passed over, with no row.
+    await site.put(undefined, file('classic', {
+      bindings: { executors: { gemini: { kind: 'agent', handler: 'gemini' } }, actions: { codex_gate: { executor: 'gemini', handler: 'codex_gate' } } }, steps: { codex_gate: { executor: 'gemini' } },
+    }));
+    assert.deepEqual(skills(await readOk(site), 'codex_gate'), [[], null, null]);
+    assert.equal(details(await shownPage(site), 'codex_gate').Skills, undefined);
+    await site.put(shared, file('shared', { steps: { claude_review: { skills: [] } } }));
 
     const saved = await readFile(site.path('app'), 'utf8');
     const { sha256 } = JSON.parse((await fetchRaw(new URL(OVERLAY_API, site.dashboard.url))).body) as { sha256: string };
@@ -384,7 +393,7 @@ test('the line above the YAML names the settings files that take part, and the a
   });
 });
 
-test('Fix and the Claude review: a list of the shared file, of the workspace\'s own and an empty one, each with its file in the answer and with who set it in the row Skills; without a list the row names the role\'s skills', async () => {
+test('Fix and the Claude review: a list of the shared file, of the workspace\'s own and an empty one, each with its file in the answer and with who set it in the row Skills; without one the row names the factory\'s own', async () => {
   await withSite(async (site) => {
     const STEPS = ['fix', 'claude_review'] as const;
     const list = (base: string, skills: string[]): string => file(base, { steps: Object.fromEntries(STEPS.map((id) => [id, { skills: [...skills] }])) });
@@ -397,9 +406,7 @@ test('Fix and the Claude review: a list of the shared file, of the workspace\'s 
     };
     await site.put(undefined);
     const page = await shownPage(site);
-    for (const id of STEPS) {
-      assert.match(details(page, id).Skills!, / \(Settings → Skills\)$/, id);
-    }
+    assert.deepEqual(STEPS.map((id) => details(page, id).Skills), ['implement, tdd, code-review, grilling · the factory\'s own', 'code-review · the factory\'s own']);
     await site.put(list('classic', ['tdd']));
     await check([['tdd'], 'step', 'shared'], 'tdd · from the shared settings');
     await site.put(list('classic', ['tdd']), list('shared', ['grilling', 'tdd']));
@@ -2232,11 +2239,9 @@ const skillLists = (...lists: Array<string[] | undefined>): Body => {
   const [claude, codex, revision, planner] = lists.map((skills) => (skills === undefined ? undefined : { skills: [...skills] }));
   return { planning: { ...(claude ?? codex ? { task_check: { ...(claude && { claude }), ...(codex && { codex }) } } : {}), ...(revision && { plan_revision: revision }), ...(planner && { planner_session: planner }) } };
 };
-const chosenRoles = (site: Site, roles: Record<string, string[]>): Promise<void> => writeFile(join(site.config.stateDir, 'skill-roles.json'), JSON.stringify({ version: 1, roles }));
 
-test('the planning\'s skills: a row for each checker, the revision and the planner with a shared list, an own, an empty one or the role\'s, the sentence on the YAML under it for who can edit, outside the editor; the revision without a list has none; ChatGPT\'s row only where its skills differ, without that sentence', async () => {
+test('the planning\'s skills: a row for each checker, the revision and the planner with a shared list, an own, an empty one or the template\'s, the sentence on the YAML under it for who can edit, outside the editor; an agent without a list has none; ChatGPT\'s row only where its skills differ, without that sentence', async () => {
   await withSite(async (site) => {
-    await chosenRoles(site, { task_check: ['tdd'], planner: ['grilling'] });
     // Each row's text, in the order of SKILL_ROWS, then ChatGPT's.
     const shown = (page: Page): Array<string | undefined> => [
       ...SKILL_ROWS.map(([stage, , name]) => details(page, `plan:${stage}`)[name]), details(page, 'plan:planner_session')['ChatGPT\'s skills'],
@@ -2255,30 +2260,32 @@ test('the planning\'s skills: a row for each checker, the revision and the plann
       }
       return page;
     };
-    const role = (name: string): string => `${name} (Settings → Skills)`;
+    const factory = 'grilling, prototype · the factory\'s own';
     const alone = 'ChatGPT does not read a workspace\'s file';
     await site.put(undefined);
-    const plain = await check([role('tdd'), role('tdd'), undefined, role('grilling'), undefined]);
-    // The rows come after the policy's, before the rules; the setting of the role's file has no row.
-    select(plain, 'plan:task_check');
-    const names = Object.keys(rows(plain));
-    assert.deepEqual(names.slice(names.indexOf('Codex effort'), names.indexOf('Codex effort') + 4), ['Codex effort', 'Rules budget (plan check and Start)', 'Claude skills', 'Codex skills']);
-    assert.equal(details(plain, 'plan:planner_session')['planner skills (skill-roles.json)'], undefined);
+    await check([undefined, undefined, undefined, factory, undefined]);
 
     const common = file('classic', skillLists(['tdd'], ['grilling', 'tdd'], ['tdd'], ['prototype']));
     const of = 'from the shared settings';
     await site.put(common);
-    await check([`tdd · ${of}`, `grilling, tdd · ${of}`, `tdd · ${of}`, `prototype · ${of}`, undefined]);
+    const listed = await check([`tdd · ${of}`, `grilling, tdd · ${of}`, `tdd · ${of}`, `prototype · ${of}`, undefined]);
+    // The rows come after the policy's, before the rules.
+    select(listed, 'plan:task_check');
+    const names = Object.keys(rows(listed));
+    assert.deepEqual(names.slice(names.indexOf('Codex effort'), names.indexOf('Codex effort') + 4), ['Codex effort', 'Rules budget (plan check and Start)', 'Claude skills', 'Codex skills']);
     const own = 'set for this workspace';
     await site.put(common, file('shared', skillLists(['grilling'], [], [], ['tdd'])));
     await check([`grilling · ${own}`, `none · ${own}`, `none · ${own}`, `tdd · ${own}`, `prototype · ${of} (${alone})`]);
     // A workspace that extends the template: ChatGPT still has the shared list; its own list in another order differs.
     await site.put(common, file('classic'));
-    await check([role('tdd'), role('tdd'), undefined, role('grilling'), `prototype · ${of} (${alone})`]);
+    await check([undefined, undefined, undefined, factory, `prototype · ${of} (${alone})`]);
     await site.put(undefined, file('classic', skillLists(undefined, undefined, undefined, [])));
-    await check([role('tdd'), role('tdd'), undefined, `none · ${own}`, `grilling (Settings → Skills; ${alone})`]);
-    await site.put(file('classic', skillLists(undefined, undefined, undefined, [])), file('shared', skillLists(undefined, undefined, undefined, ['tdd', 'grilling'])));
-    await check([role('tdd'), role('tdd'), undefined, `tdd, grilling · ${own}`, `none · ${of} (${alone})`]);
+    await check([undefined, undefined, undefined, `none · ${own}`, `${factory} (${alone})`]);
+    // A shared file with a fault: ChatGPT has the factory's own, as its planning takes it then.
+    await site.put('steps: [', file('classic', skillLists(undefined, undefined, undefined, ['tdd'])));
+    await check([undefined, undefined, undefined, `tdd · ${own}`, `${factory} (${alone})`]);
+    await site.put(file('classic', skillLists(undefined, undefined, undefined, [])), file('shared', skillLists(['tdd'], undefined, undefined, ['tdd', 'grilling'])));
+    await check([`tdd · ${own}`, undefined, undefined, `tdd, grilling · ${own}`, `none · ${of} (${alone})`]);
 
     // Somebody who cannot edit has the rows without the sentence.
     const page = await openPage();
@@ -2289,9 +2296,9 @@ test('the planning\'s skills: a row for each checker, the revision and the plann
   });
 });
 
-test('the skills of an agent that does not check are said to be not used, a list or the role\'s; a change of who checks reaches the sentence before Save', async () => {
+test('the skills of an agent that does not check are said to be not used; a change of who checks reaches the sentence before Save', async () => {
   await withSite(async (site) => {
-    await site.put(undefined, file('classic', { planning: { task_check: { executor: 'claude', codex: { skills: ['tdd'] } } } }));
+    await site.put(undefined, file('classic', { planning: { task_check: { executor: 'claude', claude: { skills: ['grilling'] }, codex: { skills: ['tdd'] } } } }));
     const form = await openForm(site);
     const { page } = form;
     assert.deepEqual([saidAt(page, 'plan:task_check', 'Claude skills'), said(page, 'Codex skills')], [[IN_YAML], ['Not used: only Claude checks.', IN_YAML]]);
@@ -2300,7 +2307,7 @@ test('the skills of an agent that does not check are said to be not used, a list
     // The list stays in the file through a save of the form.
     named(page, 'save')!.click();
     await form.settle();
-    assert.equal(await ownText(site), file('classic', { planning: { task_check: { executor: 'codex', codex: { skills: ['tdd'] } } } }));
+    assert.equal(await ownText(site), file('classic', { planning: { task_check: { executor: 'codex', claude: { skills: ['grilling'] }, codex: { skills: ['tdd'] } } } }));
     // In the editor the YAML is there to be written: no sentence on it.
     named(page, 'edit')!.click();
     await form.settle();
@@ -3463,7 +3470,6 @@ test('the words of All workspaces beside a workspace\'s own: the lede, the rows,
 
 test('the planning\'s skills under All workspaces: set for all workspaces in the rows, and the planner\'s, which ChatGPT takes too, from the draft shown before it is saved; a workspace that leaves the shared file out then names ChatGPT\'s new list', async () => {
   await withSite(async (site) => {
-    await chosenRoles(site, { task_check: ['tdd'], planner: ['grilling'] });
     const lists = (...planner: string[][]): string => file('classic', skillLists(['tdd'], [], ['grilling', 'tdd'], ...planner));
     await site.put(lists(['prototype']), file('classic'));
     const form = await openForm(site, '#workflow/_shared');
@@ -3485,18 +3491,19 @@ test('the planning\'s skills under All workspaces: set for all workspaces in the
     assert.deepEqual(planner(page), [`Skills: prototype · ${all}`]);
     named(page, 'edit')!.click();
     await form.settle();
-    assert.deepEqual(await draft(lists()), ['Skills: grilling (Settings → Skills)']);
+    const factory = 'Skills: grilling, prototype · the factory\'s own';
+    assert.deepEqual(await draft(lists()), [factory]);
     assert.deepEqual(await draft(lists(['tdd', 'grilling'])), [`Skills: tdd, grilling · ${all}`]);
     named(page, 'steps')!.click();
     assert.deepEqual(planner(page), [`Skills: tdd, grilling · ${all}`]);
     // A workspace's view goes by the saved file until the Save.
     const alone = 'ChatGPT does not read a workspace\'s file';
     const inApp = async (): Promise<string[]> => planner((await openForm(site)).page);
-    assert.deepEqual(await inApp(), ['Skills: grilling (Settings → Skills)', `ChatGPT's skills: prototype · from the shared settings (${alone})`]);
+    assert.deepEqual(await inApp(), [factory, `ChatGPT's skills: prototype · from the shared settings (${alone})`]);
     named(page, 'save')!.click();
     await form.settle();
     assert.deepEqual([barSays(page), planner(page), await textIn(site, '_shared')], ['Saved workflows/_shared.yaml.', [`Skills: tdd, grilling · ${all}`], lists(['tdd', 'grilling'])]);
-    assert.deepEqual(await inApp(), ['Skills: grilling (Settings → Skills)', `ChatGPT's skills: tdd, grilling · from the shared settings (${alone})`]);
+    assert.deepEqual(await inApp(), [factory, `ChatGPT's skills: tdd, grilling · from the shared settings (${alone})`]);
   });
 });
 

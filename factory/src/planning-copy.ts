@@ -17,8 +17,8 @@
 // 5. .claude and .claude/skills checked without following a link, and the paths written here (the
 //    planner's skills among them) refused when the repository tracks them;
 // 6. the factory's planning-tasks skill copied into .claude/skills, then the planner's skills
-//    (src/planning-skills.ts, read before step 3): the workflow's list for the planner from the
-//    installed skills, else the planner role's from the skills snapshot as it is (nothing synced);
+//    (src/planning-skills.ts, read before step 3): the workflow's list for the planner, from the
+//    installed skills;
 // 6b. <planning folder>/prototypes/<workspace>, made 0700 when missing, never through a link;
 // 7. .claude/planning-copy.md: where the user's request, rules, the workspace's English vision and
 //    the ticket's prototypes folder are;
@@ -314,7 +314,7 @@ interface Planning {
 async function prepare(planning: Planning, deps: PlannerDeps): Promise<void> {
   const { name, copy } = planning;
   // The planner's skills but the factory's own planning-tasks: a settings file that fails its checks and
-  // a listed skill that is not installed stop the setup here.
+  // a skill of its list that is not installed stop the setup here.
   const planner = await plannerSkills(name, SKILL, deps);
 
   // 3. Clone or refresh.
@@ -329,11 +329,11 @@ async function prepare(planning: Planning, deps: PlannerDeps): Promise<void> {
   // 5. The .claude folder, never through a link.
   await prepareClaudeFolder(copy, name, planner.names);
 
-  // 6. The skills. The warnings (the role's that the snapshot lacks) wait for step 9, so the trust
+  // 6. The skills. The warnings (the template's that are not installed) wait for step 9, so the trust
   // dialog is answered before any line is printed; a later step that fails prints them before its error.
   const skills = join(copy, '.claude', 'skills');
   await copyAfresh(SKILL_SOURCE, join(skills, SKILL));
-  const { installed, lacking } = await installPlannerSkills(planner, skills, deps);
+  const { installed, lacking } = await installPlannerSkills(planner, skills, deps.env);
   let lines: string[];
   try {
     // 6b. The prototypes folder: the one place the planner writes.
@@ -344,12 +344,12 @@ async function prepare(planning: Planning, deps: PlannerDeps): Promise<void> {
     await writeFileAtomic(join(copy, POINTERS), Buffer.from(text, 'utf8'), 0o644);
 
     // 7b. The settings: permissions, sandbox and enableArtifact replaced at every run (the copy's
-    // spellings denied to Write and Edit, the prototypes folder allowed, artifacts off). Every other
-    // skill off for the planner, by name, and the claude.ai account's skills; the factory sets both
-    // keys at every run.
+    // spellings denied to Write and Edit, the prototypes folder allowed, artifacts off). Every skill
+    // but the ones copied here off for the planner, by name (the user's own of a missing one's name
+    // too), and the claude.ai account's skills; the factory sets both keys at every run.
     const settings = plannerSettings(deps.env, deps.stateDir, [...new Set([copy, await realpath(copy)])], prototypes);
     const home = deps.env.HOME || homedir();
-    const off = await skillsOff(join(claudeConfigDir(deps.env, home), 'skills'), skills, [SKILL, ...planner.names]);
+    const off = await skillsOff(join(claudeConfigDir(deps.env, home), 'skills'), skills, [SKILL, ...installed]);
     await writeSettings(copy, name, settings, { skillOverrides: Object.fromEntries(off.map((skill) => [skill, 'off'])), syncClaudeAiSkills: false });
 
     // 8. The MCP server.
@@ -374,7 +374,7 @@ async function prepare(planning: Planning, deps: PlannerDeps): Promise<void> {
       ...notes,
       `Planning copy of ${name}: ${copy} (${base} at ${short})`,
       `MCP server ${SERVER_NAME}: registered for this folder only (Claude Code local scope)`,
-      `${installed.length > 0 ? 'Skills' : 'Skill'} ${[SKILL, ...installed].join(', ')}: installed in .claude/skills${planner.list === undefined ? '' : ` (the list in ${planner.list.file})`}`,
+      `${installed.length > 0 ? 'Skills' : 'Skill'} ${[SKILL, ...installed].join(', ')}: installed in .claude/skills${planner.list === undefined || planner.list.file === null ? '' : ` (the list in ${planner.list.file})`}`,
       `Skills switched off for the planner: ${off.length} of yours (skillOverrides), and your claude.ai skills (syncClaudeAiSkills false)`,
       `Pointers: ${POINTERS}`,
       `Prototypes: ${prototypes}/<ticket>/, the one folder the planner writes`,

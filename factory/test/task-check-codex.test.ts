@@ -33,8 +33,7 @@ import {
 } from '../src/task-check-codex.js';
 import { writeTask } from '../src/task-file.js';
 import { within } from '../src/test-command.js';
-import { rolesOf, writeRoles } from '../src/skill-roles.js';
-import { syncSkills } from '../src/skills.js';
+import { checkSkills, listSkills, type SkillBlocks, type SkillList } from '../src/planning-skills.js';
 import { TicketHistory } from '../src/ticket-history.js';
 import { bwrapLog, call, codexLog, codexScript, type Env, FAKE_SKILLS, fakeCodex, newEnv, newRepo, reviewLog, reviewScript, runCli, serve, stop, temp } from './support/harness.js';
 
@@ -763,12 +762,11 @@ test('a listed skill that is not installed fails the check before any session, w
   assert.equal((await runCli(env, ['check-task', 'app', 'L-2'])).code, 0);
 });
 
-test('an empty list gives no block and writes the empty pair; beside a list the other checker keeps the role\'s skills and the codex part says so, an empty role too; without a list both get the role\'s, and the codex part has no names', async () => {
+test('an empty list gives no block and writes the empty pair; beside a list the other checker has no skill and the codex part says so; without a list neither has one, whatever an earlier skill-roles.json chose, and the record has no names', async () => {
   const { env, content } = await codexEnv('lists-empty', 'L-3');
-  await syncSkills(env.state);
-  const check = async (lines: string[], role: string[]): Promise<{ prompts: string[][]; record: CheckRecord }> => {
+  await writeFile(join(env.state, 'skill-roles.json'), JSON.stringify({ version: 1, roles: { task_check: ['tdd'] } }));
+  const check = async (lines: string[]): Promise<{ prompts: string[][]; record: CheckRecord }> => {
     await policy(env, ['executor: both', ...lines]);
-    await writeRoles(env.state, { ...rolesOf(undefined), task_check: role });
     await reviewScript(env, [{ output: CLAUDE }]);
     await codexScript(env, [{ output: CODEX }]);
     const run = await runCli(env, ['check-task', 'app', 'L-3']);
@@ -776,18 +774,29 @@ test('an empty list gives no block and writes the empty pair; beside a list the 
     return { prompts: [(await reviewLog(env)).at(-1)!, (await codexLog(env)).at(-1)!].map(({ prompt }) => blocksIn(prompt)), record: await stored(env, 'L-3', content) };
   };
   const names = (record: CheckRecord): unknown[] => [record.skills, record.skills_omitted, record.codex?.skills, record.codex?.skills_omitted];
-  const empty = await check(['claude: {skills: []}', 'codex: {skills: []}'], ['tdd']);
+  const empty = await check(['claude: {skills: []}', 'codex: {skills: []}']);
   assert.deepEqual([empty.prompts, names(empty.record)], [[[], []], [[], [], [], []]]);
-  const claudes = await check(['claude: {skills: [grilling]}'], []);
+  const claudes = await check(['claude: {skills: [grilling]}']);
   assert.deepEqual([claudes.prompts, names(claudes.record)], [[['grilling'], []], [['grilling'], [], [], []]]);
-  const codexs = await check(['codex: {skills: [grilling]}'], ['tdd']);
-  assert.deepEqual([codexs.prompts, names(codexs.record)], [[['tdd'], ['grilling']], [['tdd'], [], ['grilling'], []]]);
-  // No list: today's prompts and record.
-  const none = await check([], ['tdd']);
-  assert.deepEqual([none.prompts, names(none.record), 'skills' in none.record.codex!], [[['tdd'], ['tdd']], [['tdd'], [], undefined, undefined], false]);
-  assert.equal((await reviewLog(env)).at(-1)!.prompt, checkPrompt('L-3', content, '', block('tdd')));
-  const plain = await check([], []);
+  // The leading checker without a list: no names of its own on the record.
+  const codexs = await check(['codex: {skills: [grilling]}']);
+  assert.deepEqual([codexs.prompts, names(codexs.record)], [[[], ['grilling']], [undefined, undefined, ['grilling'], []]]);
+  const plain = await check([]);
   assert.deepEqual([plain.prompts, 'skills' in plain.record, 'skills' in plain.record.codex!], [[[], []], false, false]);
+  assert.equal((await reviewLog(env)).at(-1)!.prompt, checkPrompt('L-3', content));
+});
+
+test('the template\'s lists for the checkers: a skill of one that is not installed is passed over, and the record names it left out; a settings file\'s own list with the same name fails the check', async () => {
+  const { env, content } = await codexEnv('lists-template', 'L-4');
+  const list = (names: string[], field: string): SkillList => ({ names, file: null, field });
+  const [claude, codex] = await checkSkills([list(['tdd', 'absent'], 'planning.task_check.claude.skills'), list(['gone'], 'planning.task_check.codex.skills')]) as SkillBlocks[];
+  assert.deepEqual([claude!.names, blocksIn(claude!.text)], [{ skills: ['tdd'], skills_omitted: ['absent'] }, ['tdd']]);
+  assert.deepEqual([codex!.names, codex!.text], [{ skills: [], skills_omitted: ['gone'] }, '']);
+  assert.deepEqual(await listSkills(list(['absent'], 'planning.plan_revision.skills')), { text: '', names: { skills: [], skills_omitted: ['absent'] } });
+  // Through the check: the same name in the workspace's file is refused before any session.
+  await policy(env, ['executor: claude', 'claude: {skills: [tdd, absent]}']);
+  assert.equal((await runCli(env, ['check-task', 'app', 'L-4'])).code, 1);
+  assert.match(String((await stored(env, 'L-4', content)).error), /^workflows\/app\.yaml: planning\.task_check\.claude\.skills: Skill 2 \("absent"\) is not installed/);
 });
 
 test('SF-412: legacy records read as before: a record without an executor is Claude\'s and its nested part Codex\'s; a primary Codex record\'s findings carry its checker into the revision and the counts', () => {

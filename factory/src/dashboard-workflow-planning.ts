@@ -9,8 +9,8 @@ import {
   type WorkflowViewRevisionPolicy,
 } from './dashboard-workflow.js';
 import { sourcedRevisionPolicy } from './plan-revision-settings.js';
+import type { SkillList } from './planning-skills.js';
 import type { WorkspaceEntry } from './registry.js';
-import type { RoleSkills } from './skill-roles.js';
 import type { Path } from './workflow-graph.js';
 import {
   APPROVAL_POLICY_FIELDS, APPROVAL_STAGE, DEFAULT_APPROVAL_MODE, DEFAULT_PLANNING_SOURCE, type EffectivePlanningStage, PLAN_REVISION_POLICY_FIELDS, PLAN_REVISION_STAGE, type PlanRevisionPatch,
@@ -89,35 +89,32 @@ const OVERLAY_PATHS: Readonly<Record<string, readonly string[]>> = {
   [TASK_CHECK_STAGE]: TASK_CHECK_PATHS, [PLAN_REVISION_STAGE]: PLAN_REVISION_PATHS, [APPROVAL_STAGE]: APPROVAL_PATHS, [REQUEST_STAGE]: REQUEST_PATHS, [PLANNER_SESSION_STAGE]: PLANNER_SESSION_PATHS,
 };
 
-// The planner stage's setting that the answer leaves out: the stage's skills say what it holds.
-const PLANNER_SKILLS_SETTING = 'planner skills (skill-roles.json)';
-
 type StageSkills = WorkflowViewPlanningStage['skills'];
 type SkillsRow = StageSkills[number];
 
-// The skills of a stage's agents: a settings file's list, else the role's (task_check, planner), and
-// the plan revision's nothing without a list. The planner's are the planning copy's; ChatGPT has an entry
-// of its own only where its names or their order differ from those: it has the shared settings file's
-// list (sharedSkills), else the role's, since it reads no workspace's file. fileOf: the settings file
-// that set a field of the stage.
-function stageSkillsOf(stage: EffectivePlanningStage, roles: RoleSkills, sharedSkills: readonly string[] | undefined, fileOf: (...field: string[]) => WorkflowViewFile | null): StageSkills {
-  const row = (agent: SkillsRow['agent'], list: readonly string[] | undefined, role: readonly string[] | undefined, file: WorkflowViewFile | null): SkillsRow => (
-    list !== undefined ? { agent, skills: [...list], skills_from: 'step', skills_in: file } : { agent, skills: [...(role ?? [])], skills_from: role === undefined ? null : 'role', skills_in: null });
+// The skills of a stage's agents: the list a settings file or the template gives each, and none
+// without one. The planner's are the planning copy's; ChatGPT has an entry of its own only where its
+// names or their order differ from those: it has the shared settings file's list, else the template's
+// (chatGpt), since it reads no workspace's file. chatGpt null: it has the stage's own. fileOf: the
+// settings file that set a field of the stage.
+function stageSkillsOf(stage: EffectivePlanningStage, chatGpt: SkillList | undefined | null, fileOf: (...field: string[]) => WorkflowViewFile | null): StageSkills {
+  const row = (agent: SkillsRow['agent'], list: readonly string[] | undefined, file: WorkflowViewFile | null): SkillsRow => (
+    { agent, skills: [...(list ?? [])], ...(list === undefined ? { skills_from: null, skills_in: null } : { skills_from: 'step', skills_in: file }) });
   if (stage.id === TASK_CHECK_STAGE) {
-    return (['claude', 'codex'] as const).map((agent) => row(agent, stage[agent]?.skills, roles.task_check, fileOf(agent, 'skills')));
+    return (['claude', 'codex'] as const).map((agent) => row(agent, stage[agent]?.skills, fileOf(agent, 'skills')));
   }
   if (stage.id === PLAN_REVISION_STAGE) {
-    return [row('codex', stage.skills, undefined, fileOf('skills'))];
+    return [row('codex', stage.skills, fileOf('skills'))];
   }
   if (stage.id !== PLANNER_SESSION_STAGE) {
     return [];
   }
-  const [copy, chatgpt] = [row('claude', stage.skills, roles.planner, fileOf('skills')), row('chatgpt', sharedSkills, roles.planner, 'shared')];
-  return JSON.stringify(copy.skills) === JSON.stringify(chatgpt.skills) ? [copy] : [copy, chatgpt];
+  const copy = row('claude', stage.skills, fileOf('skills'));
+  return chatGpt === null || JSON.stringify(copy.skills) === JSON.stringify(chatGpt?.names ?? []) ? [copy] : [copy, row('chatgpt', chatGpt?.names, chatGpt?.file == null ? null : 'shared')];
 }
 
-// The planner's skills the planner_session stage declares, as the Definition pane shows them under
-// planning.planner_session; undefined when it declares none.
+// The planner's skills the planner_session stage declares, a settings file's or the template's, as the
+// Definition pane shows them under planning.planner_session; undefined when it declares none.
 export function declaredPlanner(planning: Planning | undefined): Definition | undefined {
   const skills = planning?.stages.find((item) => item.id === PLANNER_SESSION_STAGE)?.skills;
   return skills === undefined ? undefined : { skills: [...skills] };
@@ -160,13 +157,13 @@ function revisionPolicyOf(stage: EffectivePlanningStage, entry: WorkspaceEntry |
 // policy for the workspace (policyOf), the plan_revision stage the revision's (revisionPolicyOf), the
 // approval stage the plan approval's mode and the request stage the plan source (each a settings
 // file's, else the default), each with its overlay paths, and each stage its agents' skills (stageSkillsOf,
-// from roles and the shared settings file's list for the planner). fileOf: the settings file that set
+// chatGpt: ChatGPT's list for the planner). fileOf: the settings file that set
 // the value at a path of the effective workflow. Without an entry (the shared settings file alone) the
 // revision's loop is off only where that file turns the revision off, and its rounds are null (each
 // workspace's own) where that file sets none. ChatGPT's list is then the planner's of the planning given,
 // so that of an unsaved draft too. The planning is described only: nothing here runs it.
 export function planningOf(
-  planning: Planning, entry: WorkspaceEntry | undefined, settings: WorkflowCheckSettings, fileOf: (path: Path) => WorkflowViewFile | null, roles: RoleSkills, sharedSkills?: readonly string[],
+  planning: Planning, entry: WorkspaceEntry | undefined, settings: WorkflowCheckSettings, fileOf: (path: Path) => WorkflowViewFile | null, chatGpt?: SkillList,
 ): WorkflowViewPlanning {
   const statingFile = (...path: Path): WorkflowViewFile => (fileOf(['planning', ...path]) === 'shared' ? 'shared' : 'overlay');
   const statedAt = (index: number): StatedIn => (...field) => statingFile('stages', index, ...field);
@@ -190,7 +187,7 @@ export function planningOf(
       id: stage.id, label: stage.label, executors: stage.executors.map(({ kind, handler }) => ({ kind, handler })),
       user: stage.executors.some((executor) => executor.kind === 'human'), within: stage.within ?? null, optional: stage.optional ?? false,
       when: stage.when, does: stage.does, facts: (stage.facts ?? []).map(({ label, value }) => ({ label, value })),
-      settings: (stage.settings ?? []).filter(({ name }) => name !== PLANNER_SKILLS_SETTING).map(({ name, readers }) => ({ name, readers: [...readers] })),
+      settings: (stage.settings ?? []).map(({ name, readers }) => ({ name, readers: [...readers] })),
       records: (stage.records ?? []).map(({ name, writers }) => ({ name, writers: [...writers] })),
       loop: stage.loop === undefined ? null : loopOf(stage.loop),
       policy: stage.id === TASK_CHECK_STAGE ? policyOf(stage, settings, statedAt(index), budget) : null,
@@ -198,7 +195,7 @@ export function planningOf(
       revision_policy: stage.id === PLAN_REVISION_STAGE ? revision! : null,
       approval_mode: stage.id === APPROVAL_STAGE ? choice(index, 'mode', DEFAULT_APPROVAL_MODE) : null,
       planning_source: stage.id === REQUEST_STAGE ? choice(index, 'planning_source', DEFAULT_PLANNING_SOURCE) : null,
-      skills: stageSkillsOf(stage, roles, entry === undefined ? stage.skills : sharedSkills, (...field) => fileOf(['planning', 'stages', index, ...field])),
+      skills: stageSkillsOf(stage, entry === undefined ? null : chatGpt, (...field) => fileOf(['planning', 'stages', index, ...field])),
     })),
   };
 }

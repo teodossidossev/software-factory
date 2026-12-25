@@ -342,7 +342,7 @@ export class StartPart {
   }
 
   // Writes the record of a new job in starting (the ticket's directory must be free); under the lock. Decided here, once: the job's Claude review (claude_review, its review_setup event), the session of its fix rounds (fix_session, its fix_session_setup event), its skills (synced, its skills event), whether it is important (important), its points (points, frozen) and a workflow claim's write grant of the approved text (workflow_write_grant: taskWriteFiles; Restart claims again, so it recomputes); its Say and Settle are recorded as user_action events (user_actions). The plan's workflow snapshot is published in the job's directory before anything else, and archived with it.
-  // by: who started it (the run queue, sf start, sf restart); engine: the claim's, frozen in job.json; snapshot: its bytes (#snapshot), whose pinned prototype designs publishes first. A claim of either engine records each role's chosen skills and the lists the snapshot gives its steps.
+  // by: who started it (the run queue, sf start, sf restart); engine: the claim's, frozen in job.json; snapshot: its bytes (#snapshot), whose pinned prototype designs publishes first. A claim of either engine records the lists of skills the snapshot gives its steps.
   async #claim(workspace: Workspace, ticket: string, plan: Plan, images: ResolvedImage[], by: Decider, engine: ClaimEngine, snapshot: Buffer, created: string, designs: DesignFreeze): Promise<Claimed> {
     const { base, continues, buildsOn, branch } = plan;
     const worktree = this.#peers.handover.worktreePath(workspace.name, ticket);
@@ -380,7 +380,7 @@ export class StartPart {
     await this.#store.jobs.appendEvent(workspace.name, ticket, { ts: created, iteration: 0, type: 'review_setup', ...setup });
     await this.#store.jobs.appendEvent(workspace.name, ticket, { ts: created, iteration: 0, type: 'fix_session_setup', ...fixSession });
     await publishClaimNote(this.#store.jobs, job, snapshot); // a failed calibration's one Stream note (src/execution/workflow-budget.ts)
-    // The steps' own lists are the snapshot's.
+    // The steps' lists are the snapshot's.
     await recordSkills(this.#settings.config.stateDir, (record) => this.#store.jobs.appendEvent(workspace.name, ticket, { ts: created, iteration: 0, ...record }), {
       job: `${workspace.name}/${ticket}`, log: join(this.#store.jobs.dir(workspace.name, ticket), 'runner.log'), steps: stepLists(frozen),
     });

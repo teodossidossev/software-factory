@@ -18,12 +18,11 @@ directory, mode 0600); `sf mcp-url --rotate` makes a new one, which a running `s
 once ([Configuration](configuration.md#the-mcp-token-mcp-token)). Any MCP client with the URL can
 use the tools. The server's instructions are the Handbook's Quick start followed by a
 `## Planning method` section: two lines on how to plan (look facts up yourself, write the Task file
-only after the user confirms), then the skills you chose for the planner (by default your
-installed `grilling` and `prototype`, in that order), as `sf serve` copied them at its start into
-its skills snapshot (`<state dir>/skills/<skill>/SKILL.md`, each without its front matter;
-an update reaches planning at the next start). `SF_PLAN_SKILL` names another skill
-file, and an empty value turns the section off. A missing file leaves the Quick start alone, and
-`sf serve` logs one warning at start. A list in the settings all workspaces share wins over both
+only after the user confirms), then the planner's skills (the factory's own list is your
+installed `grilling` and `prototype`, in that order), each skill's `SKILL.md` without its front matter,
+as `sf serve` read it at its start (an update of a skill reaches planning at the next start). `SF_PLAN_SKILL` names another skill
+file, and an empty value turns the section off. A skill that is missing is left out, with one warning
+in the log of `sf serve`; with none left it is the Quick start alone. A list in the settings all workspaces share wins over both
 ([Skills for the plan check, the revision and the planner](#skills-for-the-plan-check-the-revision-and-the-planner)).
 
 | Tool | What it does |
@@ -393,14 +392,16 @@ planning:
     skills: [grilling, prototype]
 ```
 
-- A place without a list keeps what it has: both checkers and the planner the skills of their role
-  ([The agents' skills](configuration.md#the-agents-skills)), the revision none. A workspace's list
-  replaces the shared one whole.
+- Without a list of yours the planner has the factory's own, `grilling` and `prototype`; both checkers
+  and the revision have no skill ([The agents' skills](configuration.md#the-agents-skills)). The shared
+  list replaces the factory's own whole, and a workspace's list replaces the shared one whole.
 - **The planner in Claude Code** gets the workspace's list at the next `sf planner setup <workspace>`.
-  A listed skill that is not installed, or a settings file with a mistake, stops the setup before it
-  changes anything.
-- **ChatGPT** serves every workspace through one endpoint, so it reads the shared file's list only, never a
-  workspace's. A change reaches its next connection without a restart. With a mistake in the shared
+  A skill of your list that is not installed, or a settings file with a mistake, stops the setup before it
+  changes anything. A skill of the factory's own list that is not installed is a warning, and the copy
+  goes without it.
+- **ChatGPT** serves every workspace through one endpoint, so it reads the shared file's list, never a
+  workspace's; without one it has the skill of `SF_PLAN_SKILL`, else the factory's own list. A change
+  reaches its next connection without a restart. With a mistake in the shared
   file it plans as without a list, and `sf serve` logs a warning.
 - **The plan check and the revision** read the list and the skills when they start: one that runs keeps
   its own, the next one has the new ones. If a listed skill is no longer installed, the check or the

@@ -7,7 +7,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { mkdir, readdir, readFile, readlink, rm, stat, writeFile } from 'node:fs/promises';
+import { cp, mkdir, readdir, readFile, readlink, rm, stat, writeFile } from 'node:fs/promises';
 import { basename, join } from 'node:path';
 import { test } from 'node:test';
 import { addAttachment } from '../src/attachments.js';
@@ -15,7 +15,6 @@ import { changedFileLine, freshFixPrompt } from '../src/execution/prompts.js';
 import { JobStore } from '../src/jobs.js';
 import { factoryPrompt } from '../src/prompts.js';
 import { prepareClaudeState } from '../src/session-wrapper.js';
-import { rolesOf } from '../src/skill-roles.js';
 import { initToolsProblem } from '../src/smoke-session.js';
 import { DENIED_TOOLS, IMPLEMENTER_TOOLS } from '../src/rules.js';
 import { SESSION_TMP_PREFIX } from '../src/host-tmp.js';
@@ -23,8 +22,9 @@ import { type IdleOutcome, IMPLEMENTER_SESSION_TOOLS, ImplementerSession, SESSIO
 import { bwrapLog, call, type Env, FAKE, FAKE_SKILLS, fakeLog, implementerRun, newEnv, newRepo, putRules, putTask, refused, runCli, script, serve, skillsSourceDir, stop, temp, waitFor, jobPrompt } from './support/harness.js';
 import { until } from './support/pause.js';
 
-// Each role's list a job's skills event records without a choice.
-const DEFAULT_ROLES = rolesOf(undefined);
+// The lists a job's skills event records without a settings file: the template's.
+const IMPLEMENTER = ['implement', 'tdd', 'code-review', 'grilling'];
+const TEMPLATE_STEPS = { implement: IMPLEMENTER, fix: IMPLEMENTER, mr_text: IMPLEMENTER, claude_review: ['code-review'], codex_gate: ['code-review'] };
 
 test('permission_mode_mismatch ends in needs_human; a restart turns working jobs into needs_human and sf say resumes them', async () => {
   const env = await newEnv('restart');
@@ -385,25 +385,39 @@ test('the implement skill missing from the session\'s init message: one skill_mi
   assert.deepEqual(await missing('K-2'), []);
 });
 
-test('a job started with no skills source: its one skills event names every skill missing, and sf serve\'s log and the job\'s runner.log each get one warning line for the job', async () => {
+test('a job started with no skills source: its one skills event names every skill missing, and sf serve\'s log and the job\'s runner.log each get one warning line for the job; its next turn binds none of the copies a later job took once the skills were installed', async () => {
   const none = join(temp, 'no-agents', 'skills');
   const env = await newEnv('skills-missing-source', { SF_SKILLS_DIR: none });
   const repo = await newRepo(env, 'skills-missing-source-repo', false);
   await putTask(env, repo, 'M-1', 'Missing');
-  await script(env, [{ text: '# Report: M-1, iteration 1' }]);
+  await putTask(env, repo, 'M-2', 'Installed');
+  await script(env, [{ text: '# Report: M-1, iteration 1' }, { text: '# Report: M-2, iteration 1' }, { text: '# Report: M-1, iteration 2' }]);
   const served = await serve(env);
   let log = '';
   served.child.stderr!.on('data', (chunk: Buffer) => (log += chunk.toString('utf8')));
   await call(served, 'start', { workspace: 'app', ticket: 'M-1' });
   await waitFor(served, 'M-1', 'awaiting_review', 1);
+  // The skills are installed: M-2's start copies them and makes the link, before M-1's next turn.
+  await cp(skillsSourceDir(), none, { recursive: true });
+  await cp(join(skillsSourceDir(), '..', '.skill-lock.json'), join(none, '..', '.skill-lock.json'));
+  await call(served, 'start', { workspace: 'app', ticket: 'M-2' });
+  await waitFor(served, 'M-2', 'awaiting_review', 1);
+  assert.equal((await runCli(env, ['say', 'app', 'M-1', 'go', 'on'])).code, 0);
+  await waitFor(served, 'M-1', 'awaiting_review', 2);
   await stop(served);
-  const line = `warning: app/M-1: skills missing in ${none} or its lock file: implement, tdd, code-review, grilling, prototype; the snapshot keeps the copies it has`;
+  const runs = (await bwrapLog(env, { implementer: true })).filter(implementerRun);
+  const bound = async (ticket: string): Promise<boolean[]> => {
+    const worktree = (await new JobStore(env.state).read('app', ticket))!.worktree!;
+    return runs.filter((run) => run.argv[run.argv.indexOf('--chdir') + 1] === worktree).map((run) => run.argv.includes(join(env.home, '.claude', 'skills', 'implement')));
+  };
+  assert.deepEqual([await bound('M-1'), await bound('M-2')], [[false, false], [true]]);
+  const line = `warning: app/M-1: skills missing in ${none} or its lock file: implement, tdd, code-review, grilling; the snapshot keeps the copies it has`;
   assert.equal(log.split('\n').filter((entry) => entry === line).length, 1, log);
   // The job's runner.log has it too, once (the runner appends its own output after it).
   const runnerLog = await readFile(join(new JobStore(env.state).dir('app', 'M-1'), 'runner.log'), 'utf8');
   assert.equal(runnerLog.split('\n').filter((entry) => entry === line).length, 1, runnerLog);
   const events = (await readFile(new JobStore(env.state).eventsPath('app', 'M-1'), 'utf8')).trim().split('\n').map((entry) => JSON.parse(entry) as Record<string, unknown>);
-  assert.deepEqual(events.filter((record) => record.type === 'skills').map(({ ts: _ts, ...rest }) => rest), [{ iteration: 0, type: 'skills', versions: {}, missing: ['implement', 'tdd', 'code-review', 'grilling', 'prototype'], roles: DEFAULT_ROLES }]);
+  assert.deepEqual(events.filter((record) => record.type === 'skills').map(({ ts: _ts, ...rest }) => rest), [{ iteration: 0, type: 'skills', versions: {}, missing: IMPLEMENTER, steps: TEMPLATE_STEPS }]);
 });
 
 test('the skills event: one per job, at its start before its first prompt, with the snapshot\'s versions and folder; a later turn adds none; a later job takes a changed skill, and the first job\'s next turn still binds its own folder', async () => {
@@ -412,7 +426,7 @@ test('the skills event: one per job, at its start before its first prompt, with 
   await putTask(env, repo, 'V-1', 'First');
   await putTask(env, repo, 'V-2', 'Second');
   await script(env, [{ text: '# Report: V-1, iteration 1' }, { text: '# Report: V-2, iteration 1' }, { text: '# Report: V-1, iteration 2' }]);
-  const versions = Object.fromEntries(Object.keys(FAKE_SKILLS).map((name) => [name, `${name}-hash`]));
+  const versions = Object.fromEntries(IMPLEMENTER.map((name) => [name, `${name}-hash`]));
   const served = await serve(env);
   await call(served, 'start', { workspace: 'app', ticket: 'V-1' });
   await waitFor(served, 'V-1', 'awaiting_review', 1);
@@ -437,8 +451,8 @@ test('the skills event: one per job, at its start before its first prompt, with 
   const skillsOf = async (ticket: string): Promise<Array<Record<string, unknown>>> => (await records(ticket)).filter((record) => record.type === 'skills').map(({ ts: _ts, ...rest }) => rest);
   const [first] = await skillsOf('V-1');
   const [second] = await skillsOf('V-2');
-  assert.deepEqual(await skillsOf('V-1'), [{ iteration: 0, type: 'skills', versions, folder: first!.folder, roles: DEFAULT_ROLES }]);
-  assert.deepEqual(await skillsOf('V-2'), [{ iteration: 0, type: 'skills', versions: { ...versions, tdd: 'tdd-v2' }, folder: second!.folder, roles: DEFAULT_ROLES }]);
+  assert.deepEqual(await skillsOf('V-1'), [{ iteration: 0, type: 'skills', versions, folder: first!.folder, steps: TEMPLATE_STEPS }]);
+  assert.deepEqual(await skillsOf('V-2'), [{ iteration: 0, type: 'skills', versions: { ...versions, tdd: 'tdd-v2' }, folder: second!.folder, steps: TEMPLATE_STEPS }]);
   assert.match(String(first!.folder), /^skills\.d\/[\w-]+$/);
   assert.notEqual(first!.folder, second!.folder);
   assert.equal(await readlink(join(env.state, 'skills')), second!.folder);

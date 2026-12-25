@@ -1,66 +1,58 @@
-// The agent roles' skills (src/skill-roles.ts): the file's read with each role's default, its
-// atomic write with mode 0600, and the check of a change.
+// The agent roles' default skills (src/skill-roles.ts), which the classic template's lists are, the
+// reading of an older skills event's roles, and sf serve's line on an earlier choice by role.
 import assert from 'node:assert/strict';
-import { mkdtemp, readdir, readFile, stat, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { mock, test } from 'node:test';
-import { chosenSkills, DEFAULT_ROLES, readRoles, ROLES, rolesFile, rolesOf, withRole, writeRoles } from '../src/skill-roles.js';
+import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { DEFAULT_ROLES, ROLES, rolesOf, rolesWarning } from '../src/skill-roles.js';
+import { stepLists } from '../src/skills.js';
+import { buildWorkflow } from '../src/workflow.js';
 
 const state = (name: string): Promise<string> => mkdtemp(join(tmpdir(), `sf-skill-roles-${name}-`));
+const WARNING = 'warning: skill-roles.json in the state folder is no longer used, and it holds another choice of skills than the factory\'s own. Skills are chosen in the workflow files; '
+  + '"The agents\' skills" in docs/guide/configuration.md says where each role\'s list goes now. Delete the file to end this warning.';
 
-test('no skill-roles.json: every role has today\'s set', async () => {
+test('the classic template holds the default roles\' lists at their places, and none where a role had none', async () => {
   assert.deepEqual(ROLES, ['implementer', 'claude_review', 'codex_gate', 'task_check', 'planner']);
-  const roles = await readRoles(await state('none'));
-  assert.deepEqual(roles, { implementer: ['implement', 'tdd', 'code-review', 'grilling'], claude_review: ['code-review'], codex_gate: ['code-review'], task_check: [], planner: ['grilling', 'prototype'] });
-  assert.deepEqual(roles, { ...DEFAULT_ROLES });
-  assert.deepEqual(chosenSkills(roles), ['implement', 'tdd', 'code-review', 'grilling', 'prototype']);
+  assert.deepEqual({ ...DEFAULT_ROLES }, { implementer: ['implement', 'tdd', 'code-review', 'grilling'], claude_review: ['code-review'], codex_gate: ['code-review'], task_check: [], planner: ['grilling', 'prototype'] });
+  const { workflow } = buildWorkflow('classic', await readFile(fileURLToPath(new URL('../../workflows/classic.yaml', import.meta.url)), 'utf8'));
+  const { implementer, claude_review, codex_gate, planner } = DEFAULT_ROLES;
+  assert.deepEqual(stepLists(workflow), { implement: implementer, fix: implementer, mr_text: implementer, claude_review, codex_gate });
+  const listed = workflow.planning!.stages.filter((stage) => stage.skills !== undefined || stage.claude !== undefined || stage.codex !== undefined);
+  assert.deepEqual(listed.map(({ id, skills }) => [id, skills]), [['planner_session', planner]]);
 });
 
-test('the file: a role\'s own list, [] for none, its default when missing or not a list; only names of a skill folder\'s form, once each', async () => {
-  const dir = await state('file');
-  await writeFile(rolesFile(dir), JSON.stringify({
-    version: 1, roles: { implementer: ['tdd', 'tdd', '../x', 'a/b', '..', 'Up', 7, 'gone'], codex_gate: [], task_check: 'grilling', unknown: ['tdd'] },
-  }));
-  assert.deepEqual(await readRoles(dir), { implementer: ['tdd', 'gone'], claude_review: ['code-review'], codex_gate: [], task_check: [], planner: ['grilling', 'prototype'] });
-  assert.deepEqual(rolesOf({ roles: null }), rolesOf(undefined));
-  // A saved planner list keeps its value: the default reaches only a file without one.
-  assert.deepEqual(rolesOf({ version: 1, roles: { planner: ['grilling'] } }).planner, ['grilling']);
-});
-
-test('a file that is not JSON: every role\'s default, said in one warning line', async () => {
-  const dir = await state('bad');
-  await writeFile(rolesFile(dir), '{ not json');
-  const lines: string[] = [];
-  const errorMock = mock.method(console, 'error', (line: unknown) => void lines.push(String(line)));
-  try {
-    assert.deepEqual(await readRoles(dir), rolesOf(undefined));
-  } finally {
-    errorMock.mock.restore();
-  }
-  assert.deepEqual(lines, [`warning: ${rolesFile(dir)} is not JSON; every role has its default skills`]);
-});
-
-test('writeRoles: version 1 and every role\'s list, mode 0600, no temp file left; read back as written', async () => {
-  const dir = await state('write');
-  const roles = { ...rolesOf(undefined), implementer: ['tdd'], planner: [] };
-  await writeRoles(dir, roles);
-  assert.deepEqual(JSON.parse(await readFile(rolesFile(dir), 'utf8')), { version: 1, roles });
-  assert.equal((await stat(rolesFile(dir))).mode & 0o777, 0o600);
-  assert.deepEqual(await readdir(dir), ['skill-roles.json']);
-  assert.deepEqual(await readRoles(dir), roles);
-});
-
-test('withRole: a role\'s list replaced; an unknown role or a skill not installed refused with the list; a name the role has may stay', () => {
-  const roles = { ...rolesOf(undefined), planner: ['grilling', 'gone'] };
-  const installed = ['code-review', 'grilling', 'implement', 'tdd'];
-  assert.deepEqual(withRole(roles, 'codex_gate', ['code-review', 'grilling', 'grilling'], installed).codex_gate, ['code-review', 'grilling']);
-  assert.deepEqual(withRole(roles, 'planner', ['gone'], installed).planner, ['gone']);
-  assert.throws(() => withRole(roles, 'reviewer', [], installed), { code: 'unknown_role', message: 'There is no role "reviewer"; the roles are implementer, claude_review, codex_gate, task_check, planner.' });
-  assert.throws(() => withRole(roles, 'implementer', ['tdd', 'nope'], installed), {
-    code: 'skill_not_installed', message: 'Not an installed skill: nope; installed: code-review, grilling, implement, tdd (npx skills add installs one).',
+test('rolesOf: a role\'s own list, [] for none, its default when missing or not a list; only names of a skill folder\'s form, once each', () => {
+  assert.deepEqual(rolesOf({ roles: { implementer: ['tdd', 'tdd', '../x', 'a/b', '..', 'Up', 7, 'gone'], codex_gate: [], task_check: 'grilling', unknown: ['tdd'] } }), {
+    implementer: ['tdd', 'gone'], claude_review: ['code-review'], codex_gate: [], task_check: [], planner: ['grilling', 'prototype'],
   });
-  assert.throws(() => withRole(roles, 'task_check', [], [], ['tdd']), { code: 'skill_not_installed', message: /installed: none/ });
-  // The role's list is left as it was.
-  assert.deepEqual(roles.implementer, ['implement', 'tdd', 'code-review', 'grilling']);
+  assert.deepEqual(rolesOf(undefined), { ...DEFAULT_ROLES });
+  assert.deepEqual(rolesOf({ roles: null }), rolesOf(undefined));
+});
+
+test('rolesWarning: one line where skill-roles.json holds another choice, another order too; none for the factory\'s own lists, no file, or one that is not JSON; the file stays as it is', async () => {
+  const dir = await state('warning');
+  const file = join(dir, 'skill-roles.json');
+  assert.equal(await rolesWarning(dir), undefined);
+  const { implementer } = DEFAULT_ROLES;
+  for (const [text, expected] of [
+    [JSON.stringify({ version: 1, roles: DEFAULT_ROLES }), undefined],
+    // A role that the file leaves out had its default.
+    [JSON.stringify({ version: 1, roles: { implementer } }), undefined],
+    ['{}', undefined],
+    ['{ not json', undefined],
+    [JSON.stringify({ version: 1, roles: { implementer: [...implementer].reverse() } }), WARNING],
+    [JSON.stringify({ version: 1, roles: { ...DEFAULT_ROLES, claude_review: [] } }), WARNING],
+    [JSON.stringify({ version: 1, roles: { task_check: ['tdd'] } }), WARNING],
+  ] as const) {
+    await writeFile(file, text);
+    assert.equal(await rolesWarning(dir), expected, text);
+    assert.equal(await readFile(file, 'utf8'), text);
+  }
+  // A folder in its place cannot be read: no line, and nothing fails.
+  const odd = await state('folder');
+  await mkdir(join(odd, 'skill-roles.json'));
+  assert.equal(await rolesWarning(odd), undefined);
 });

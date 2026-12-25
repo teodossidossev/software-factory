@@ -220,7 +220,7 @@ export function mergeConflictPrompt(input: ConflictPromptInput): string {
 
 // The prompt of the Task check (src/task-check.ts): what it is and how to answer, then, when the
 // workspace has decision documents, how to check against them and their list (src/decisions.ts),
-// the task_check role's <skill> blocks and the <rules> block when there are any, then, for a Task
+// the <skill> blocks of the checker's list and the <rules> block when there are any, then, for a Task
 // with builds_on whose chain is not all merged, the <builds_on_task> blocks of the Tasks it builds on
 // (src/builds-on.ts: checkChain; nearest first, the ones the cap left out named and taken as given),
 // then the Task file. Nothing else: no conversation, job, review or ledger. Without a chain the

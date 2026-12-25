@@ -70,7 +70,7 @@ export interface CodexCheckSettings {
   // their source is overlay.
   overlay?: { model?: true; effort?: true };
   // The run's list of skills (planning.task_check.codex.skills, or the plan revision's own); absent
-  // without one: the check has the role task_check's, the revision none.
+  // without one: the run has none.
   skills?: SkillList;
 }
 

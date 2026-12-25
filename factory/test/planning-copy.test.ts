@@ -19,8 +19,6 @@ import { FactoryError } from '../src/errors.js';
 import { plannerCommand, type PlannerSettings, plannerSettings, skillsOff } from '../src/planning-copy.js';
 import { saveRegistry } from '../src/registry.js';
 import { absoluteRule } from '../src/sandbox-denials.js';
-import { rolesOf, writeRoles } from '../src/skill-roles.js';
-import { syncSkills } from '../src/skills.js';
 import { type Env, git, newEnv, newRepo, processEnv, runCli, skillsSourceDir, temp } from './support/harness.js';
 
 const TOKEN = 'ab'.repeat(32);
@@ -37,10 +35,10 @@ const prototypesItem = (folder: string): string[] => [
 const appPrototypes = async (env: Env): Promise<string> => join(await realpath(join(env.home, 'planning')), 'prototypes', 'app');
 const SETTINGS_LINE = "Settings: the copy read-only; Write and Edit in the prototypes folder only; shell commands in Claude Code's sandbox (no writes, no network); secrets denied; no artifacts";
 
-// The warning for a planner skill the snapshot lacks.
+// The warning for a skill of the template's list that is not installed.
 const missingSkill = (skill: string): string =>
-  `warning: the planner's skill ${skill} is not in the factory's skills snapshot; the copy goes without it (sf skills shows what is installed).`;
-// stdout without those warnings: the tests without a skills snapshot get one for grilling and one for prototype.
+  `warning: the planner's skill ${skill} is not installed; the copy goes without it (sf skills shows what is installed).`;
+// stdout without those warnings: the tests without installed skills get one for grilling and one for prototype.
 const withoutMissingSkills = (stdout: string): string => stdout.split('\n').filter((line) => !line.startsWith("warning: the planner's skill ")).join('\n');
 const escaped = (text: string): string => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
@@ -64,7 +62,7 @@ async function plannerEnv(name: string, repoName = `${name}-repo`): Promise<{ en
   await writeFile(join(env.state, 'mcp-token'), `${TOKEN}\n`, { mode: 0o600 });
   const bin = await fakeClaude(join(temp, `${name}-bin`));
   const planning = join(env.home, 'planning');
-  env.extra = { SF_PORT: '18787', SF_PLANNING_DIR: planning, PATH: `${bin}:${process.env.PATH}` };
+  env.extra = { SF_PORT: '18787', SF_PLANNING_DIR: planning, PATH: `${bin}:${process.env.PATH}`, SF_SKILLS_DIR: join(env.home, 'no-skills') };
   return { env, repo, copy: join(planning, 'app'), bin };
 }
 
@@ -156,7 +154,7 @@ test('a first run clones the workspace, installs the skill and the pointers, and
   }
 
   const short = git(copy, 'rev-parse', '--short', 'HEAD').trim();
-  // No skills snapshot: the default role's grilling and prototype are a warning each.
+  // No installed skill: the template's grilling and prototype are a warning each.
   assert.deepEqual(result.stdout.trim().split('\n'), [
     missingSkill('grilling'),
     missingSkill('prototype'),
@@ -266,8 +264,8 @@ test('with SF_PLANNER_TRUST=auto, sf planner setup accepts the trust dialog of t
     assert.equal(await trustRuns(), 2);
     assert.equal(await readFile(config, 'utf8'), '{}');
 
-    // The dialog is answered before any line is printed, the warnings of the planner's skills the
-    // snapshot lacks among them: each line is printed once the answer is saved.
+    // The dialog is answered before any line is printed, the warnings of the planner's skills that
+    // are not installed among them: each line is printed once the answer is saved.
     await trustFakes(bin);
     const printed: Array<[string, boolean]> = [];
     const procEnv = processEnv(env);
@@ -999,10 +997,12 @@ async function filesOf(dir: string): Promise<string[]> {
   return (await walk(dir)).map((path) => path.slice(dir.length + 1)).sort();
 }
 
-test("sf planner setup installs the planner's skills from the snapshot and switches the others off", async () => {
+test("sf planner setup installs the template's list for the planner from the installed skills and switches the others off; one that is not installed is a warning, and its earlier copy goes; an earlier skill-roles.json changes nothing", async () => {
   const { env, copy } = await plannerEnv('planner-skills');
-  await writeRoles(env.state, { ...rolesOf(undefined), planner: ['grilling', 'tdd', 'gone'] });
-  await syncSkills(env.state, processEnv(env));
+  await writeFile(join(env.state, 'skill-roles.json'), JSON.stringify({ version: 1, roles: { planner: ['tdd'] } }));
+  const installed = await installSkills(env, ['grilling', 'prototype', 'tdd']);
+  await mkdir(join(installed, 'prototype', 'docs'));
+  await writeFile(join(installed, 'prototype', 'docs', 'more.md'), 'more\n');
   const personal = join(env.home, '.claude', 'skills');
   await skillFolder(personal, 'code-review');
   await symlink(join(skillsSourceDir(), 'implement'), join(personal, 'implement'));
@@ -1011,48 +1011,56 @@ test("sf planner setup installs the planner's skills from the snapshot and switc
   await skillFolder(join(personal, 'synced', 'b1'), 'pdf');
   await mkdir(join(personal, 'notes'));
   await writeFile(join(personal, 'notes', 'readme.md'), 'notes\n');
-  const snapshot = await realpath(join(env.state, 'skills'));
   const state = await filesOf(env.state);
   const file = join(copy, '.claude', 'settings.local.json');
   const skills = join(copy, '.claude', 'skills');
 
   // SK-1 and SK-2: a first run.
   const first = await setup(env);
-  for (const skill of ['grilling', 'tdd']) {
-    const files = await filesOf(join(snapshot, skill));
+  for (const skill of ['grilling', 'prototype']) {
+    const files = await filesOf(join(installed, skill));
     assert.ok(files.includes('SKILL.md'), skill);
     assert.deepEqual(await filesOf(join(skills, skill)), files, skill);
     for (const path of files) {
-      assert.deepEqual(await readFile(join(skills, skill, path)), await readFile(join(snapshot, skill, path)), `${skill}/${path}`);
+      assert.deepEqual(await readFile(join(skills, skill, path)), await readFile(join(installed, skill, path)), `${skill}/${path}`);
     }
   }
   assert.deepEqual(await readFile(join(skills, 'planning-tasks', 'SKILL.md')), await readFile(join(SKILL_SOURCE, 'SKILL.md')));
-  assert.equal(existsSync(join(skills, 'gone')), false);
+  assert.equal(existsSync(join(skills, 'tdd')), false);
   const lines = first.stdout.trim().split('\n');
-  assert.ok(lines.indexOf(missingSkill('gone')) >= 0 && lines.indexOf(missingSkill('gone')) < lines.findIndex((line) => line.startsWith('Planning copy of app: ')), first.stdout);
-  assert.equal(lines.filter((line) => line.startsWith('warning:')).length, 1, first.stdout);
-  const skillsLine = lines.indexOf('Skills planning-tasks, grilling, tdd: installed in .claude/skills');
+  assert.equal(lines.filter((line) => line.startsWith('warning:')).length, 0, first.stdout);
+  // The line names no file: the list is the factory's own.
+  const skillsLine = lines.indexOf('Skills planning-tasks, grilling, prototype: installed in .claude/skills');
   assert.ok(skillsLine > 0, first.stdout);
-  assert.equal(lines[skillsLine + 1], 'Skills switched off for the planner: 2 of yours (skillOverrides), and your claude.ai skills (syncClaudeAiSkills false)');
+  assert.equal(lines[skillsLine + 1], 'Skills switched off for the planner: 3 of yours (skillOverrides), and your claude.ai skills (syncClaudeAiSkills false)');
   const settings = JSON.parse(await readFile(file, 'utf8')) as Record<string, unknown>;
-  assert.deepEqual(settings.skillOverrides, { 'code-review': 'off', implement: 'off' });
+  assert.deepEqual(settings.skillOverrides, { 'code-review': 'off', implement: 'off', tdd: 'off' });
   assert.equal(settings.syncClaudeAiSkills, false);
-  // The snapshot read as it is: nothing written in the state directory.
+  // Nothing written in the state directory.
   assert.deepEqual(await filesOf(env.state), state);
-  assert.equal(await realpath(join(env.state, 'skills')), snapshot);
 
-  // SK-3: the role drops tdd; the user's skillOverrides replaced whole; CLAUDE_CONFIG_DIR's skills
-  // read instead of ~/.claude/skills.
+  // SK-3: prototype is not installed any more; the user's skillOverrides replaced whole;
+  // CLAUDE_CONFIG_DIR's skills read instead of ~/.claude/skills.
   await writeFile(file, `${JSON.stringify({ ...settings, skillOverrides: { grilling: 'off', mine: 'name-only' } }, null, 2)}\n`);
-  await writeRoles(env.state, { ...rolesOf(undefined), planner: ['grilling'] });
+  await rm(join(installed, 'prototype'), { recursive: true });
   await skillFolder(join(env.home, 'cc', 'skills'), 'other');
+  // The user's own skill of the missing one's name is off too: the copy goes without the skill.
+  await skillFolder(join(env.home, 'cc', 'skills'), 'prototype');
   env.extra = { ...env.extra, CLAUDE_CONFIG_DIR: join(env.home, 'cc') };
   const second = await setup(env);
-  assert.equal(await readFile(join(skills, 'tdd', 'SKILL.md'), 'utf8'), await readFile(join(snapshot, 'tdd', 'SKILL.md'), 'utf8'));
-  assert.deepEqual(JSON.parse(await readFile(file, 'utf8')).skillOverrides, { other: 'off', tdd: 'off' });
+  const printed = second.stdout.trim().split('\n');
+  assert.ok(printed.indexOf(missingSkill('prototype')) >= 0 && printed.indexOf(missingSkill('prototype')) < printed.findIndex((line) => line.startsWith('Planning copy of app: ')), second.stdout);
+  assert.equal(printed.filter((line) => line.startsWith('warning:')).length, 1, second.stdout);
+  assert.equal(existsSync(join(skills, 'prototype')), false);
+  assert.deepEqual(JSON.parse(await readFile(file, 'utf8')).skillOverrides, { other: 'off', prototype: 'off' });
   assert.match(second.stdout, /^Skills planning-tasks, grilling: installed in \.claude\/skills$/m);
   assert.match(second.stdout, /^Skills switched off for the planner: 2 of yours /m);
-  assert.doesNotMatch(second.stdout, /^warning:/m);
+
+  // Installed again, it is copied, and the next setup leaves it on.
+  await skillFolder(installed, 'prototype');
+  const third = await setup(env);
+  assert.match(third.stdout, /^Skills planning-tasks, grilling, prototype: installed in \.claude\/skills$/m);
+  assert.deepEqual(JSON.parse(await readFile(file, 'utf8')).skillOverrides, { other: 'off' });
 });
 
 // The settings file workflows/<file>.yaml with the planner's list as its YAML text.
@@ -1074,9 +1082,6 @@ async function installSkills(env: Env, names: string[]): Promise<string> {
 
 test('sf planner setup takes the planner\'s skills of the workflow: the shared list, the workspace\'s own in its place, none for []; from the installed skills, a link with its files; the line names the file; a skill that left the list stays, switched off', async () => {
   const { env, copy } = await plannerEnv('planner-list');
-  // The role and the snapshot say something else, and do not count with a list.
-  await writeRoles(env.state, { ...rolesOf(undefined), planner: ['prototype'] });
-  await syncSkills(env.state, processEnv(env));
   const installed = await installSkills(env, ['grilling', 'implement']);
   // tdd is a link to a folder that holds a link itself.
   const elsewhere = join(temp, 'planner-list-elsewhere');
@@ -1115,14 +1120,16 @@ test('sf planner setup takes the planner\'s skills of the workflow: the shared l
   assert.match(none.stdout, /^Skill planning-tasks: installed in \.claude\/skills \(the list in workflows\/app\.yaml\)$/m);
   assert.deepEqual(await off(), { grilling: 'off', tdd: 'off' });
 
-  // Without a list, the role's again, from the snapshot, and the line of before.
+  // Without a list, the template's again, and the line names no file.
   await plannerList(env, 'app', 'classic');
-  const role = await setup(env);
-  assert.match(role.stdout, /^Skills planning-tasks, prototype: installed in \.claude\/skills$/m);
+  const template = await setup(env);
+  assert.match(template.stdout, /^Skills planning-tasks, grilling: installed in \.claude\/skills$/m);
+  assert.deepEqual(template.stdout.split('\n').filter((line) => line.startsWith("warning: the planner's skill")), [missingSkill('prototype')]);
 });
 
 test('a listed skill that is not installed and a settings file that fails its checks stop sf planner setup before the clone; a wrong name at another place and a revision without a cap do not', async () => {
   const { env, copy } = await plannerEnv('planner-list-refused');
+  await installSkills(env, ['tdd']);
   await plannerList(env, '_shared', 'classic', '[planning-tasks, tdd, absent]');
   await refusedSetup(env, 'planning_copy_failed', 'Preparing app\'s planning copy failed: workflows/_shared.yaml: planning.planner_session.skills: Skill 3 ("absent") is not installed (sf skills lists the installed ones). Install it, or take it out of the list.');
   await plannerList(env, 'app', 'shared', '7');

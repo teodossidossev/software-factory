@@ -17,7 +17,7 @@ values and an example, as the code of this version reads them.
 | The guard's private list | `~/.config/software-factory/guard-terms.txt` | at every check of the guard ([The guard](#the-guard)) |
 | The queue (order, limit, hold, limit rule) | `~/.local/state/software-factory/queue.json` | by `sf serve`; changed with `sf queue` or the board |
 | A ticket's plan | `.software-factory/<ticket>.md` in the workspace's checkout | at Start, by the Task check and the queue |
-| The agents' skills by role | `~/.local/state/software-factory/skill-roles.json` | at each job's Start, each Task check's start, and by `sf serve` for planning; changed with `sf skills set` ([The agents' skills](#the-agents-skills)) |
+| The agents' skills by role, of an earlier factory | `~/.local/state/software-factory/skill-roles.json` | never any more; `sf serve` warns at its start when it holds another choice than the factory's own ([The agents' skills](#the-agents-skills)) |
 
 `~/.config/software-factory` is the **config directory**: `SF_CONFIG_DIR`, else
 `$XDG_CONFIG_HOME/software-factory`, else `~/.config/software-factory`.
@@ -634,27 +634,35 @@ change. It exits 0 without hits and 1 with hits. Only `sf guard` and the hook sh
 ## The agents' skills
 
 The factory's agents use your installed skills, the ones the `skills` tool keeps in
-`~/.agents/skills` (`SF_SKILLS_DIR`) with its `.skill-lock.json`. You choose which of them each
-agent role uses, one choice shared by all workspaces, and you can give a single step of the workflow
-a list of its own (below). The factory installs nothing for you: run `npx skills add <source>` in a
-terminal, then switch the skill on for a role or name it in a step's list. It copies skills in one
+`~/.agents/skills` (`SF_SKILLS_DIR`) with its `.skill-lock.json`. Which of them an agent uses is
+chosen in one place, the workflow files, by step. The factory installs nothing for you: run
+`npx skills add <source>` in a terminal, then name the skill in a list. It copies skills in one
 place: `sf planner setup` puts the planner's skills into the workspace's planning copy (below).
 
-| Role | What it is | Its skills by default | How it gets them |
-| --- | --- | --- | --- |
-| `implementer` | The Implementer's session | `implement`, `tdd`, `code-review`, `grilling` | Mounted read-only where Claude Code looks for your skills; it sees no other. Without `implement`, its prompts name the Task file without `/implement`. |
-| `claude_review` | The Claude review | `code-review` | `code-review` is its review method; each other skill is a `<skill>` block in its prompt. |
-| `codex_gate` | The Codex gate | `code-review` | As the Claude review. |
-| `task_check` | The Task check | none | Each skill is a `<skill>` block in its prompt. |
-| `planner` | The planner, ChatGPT or Claude Code | `grilling`, `prototype` | ChatGPT (the MCP server's instructions): each skill's `SKILL.md` body, in order, after the Quick start. Claude Code: `sf planner setup` copies each skill from the snapshot into the planning copy's `.claude/skills/`, beside the factory's `planning-tasks`, and switches your other skills off there (`skillOverrides`; your claude.ai skills with `syncClaudeAiSkills`). |
+The factory's own lists stand in its template. You change one by giving a settings file a list at the
+same place, always the field `skills`:
 
-A role can have no skill at all, `implement` and `code-review` included: it then works without a
-method (the planner with the Quick start alone). The `<skill>` blocks of one prompt take at most
+| The agent | The places in a settings file | The factory's own list | How the agent gets the skills | The earlier role |
+| --- | --- | --- | --- | --- |
+| The Implementer | `steps.implement`, `steps.fix` and `steps.mr_text` | `implement`, `tdd`, `code-review`, `grilling` | Mounted read-only where Claude Code looks for your skills; it sees no other. Without `implement`, its prompts name the Task file without `/implement`. | `implementer` |
+| The Claude review | `steps.claude_review` | `code-review` | `code-review` is its review method; each other skill is a `<skill>` block in its prompt. | `claude_review` |
+| The Codex gate | `steps.codex_gate` | `code-review` | As the Claude review. | `codex_gate` |
+| The plan check | `planning.task_check.claude` and `planning.task_check.codex` | none | Each skill is a `<skill>` block in its prompt. | `task_check` |
+| The planner | `planning.planner_session` | `grilling`, `prototype` | ChatGPT (the MCP server's instructions): each skill's `SKILL.md` body, in order, after the Quick start. Claude Code: `sf planner setup` copies each skill into the planning copy's `.claude/skills/`, beside the factory's `planning-tasks`, and switches your other skills off there (`skillOverrides`; your claude.ai skills with `syncClaudeAiSkills`). | `planner` |
+
+**An earlier choice.** Before, the skills were chosen by role, in Settings, and kept in
+`skill-roles.json` in the state directory. The factory no longer uses that file and never changes it.
+When it holds another choice than the factory's own lists, `sf serve` warns at its start: put each
+role's list at the places of its row above, in the file all workspaces share, then delete
+`skill-roles.json`.
+
+An agent can have no skill at all: it then works without a
+method (ChatGPT with the Quick start alone). The `<skill>` blocks of one prompt take at most
 64 KiB; a skill past that is named in the record (`skills_omitted`), not sent.
 
-**A step's own list.** A step of the workflow can have its own skills, which it then uses in place of
-its role's; every other step keeps its role's. Name them in the settings file all workspaces share, or
-in one workspace's file ([planning.md](planning.md) shows both):
+**A list of your own.** Name the skills in the settings file all workspaces share, or
+in one workspace's file ([planning.md](planning.md) shows both). Your list replaces the factory's own
+whole, and every other step keeps the one it has:
 
 ```yaml
 steps:
@@ -672,7 +680,7 @@ steps:
   `claude_review`, `codex_gate`, `simplify` and `last_review`. On another agent step a skill is refused:
   "This step's launch takes no skills." A message you send goes on with the step that wrote last:
   `implement` until the first Fix, then `fix`.
-- `simplify` and `last_review` have no role. Without a list the simplification pass follows no skill;
+- `simplify` and `last_review` have no list of the factory's own. Without one the simplification pass follows no skill;
   its list never decides whether it runs. A list at `last_review` also decides whether there is a
   last review: with a skill there is one, and with `skills: []`, or `enabled: false` beside the list,
   there is none. Without a list the workspace's `last_review_skill` decides (the workflow engine also
@@ -683,57 +691,43 @@ steps:
   end.
 - The names are the ones `sf skills` shows; one that starts with a digit or holds a dot cannot be
   listed. A name that is not installed is refused when you save the file on the Workflow page, by
-  `sf workflow validate`, and when a job starts.
+  `sf workflow validate`, and when a job starts. A skill of the factory's own lists that you have not
+  installed is no mistake: the agent works without it, and the job's page names it as missing.
 - It works on both engines, and a Task can do it for itself alone: `overrides: fix:skills=tdd` in its
   front matter. A Task may not set the last review's list, because only the files decide whether that
   review runs: a Start with `last_review:skills` is refused (`workflow_routing_variant`), and on the
   classic engine so is `last_review:enabled` when it differs from a file that has a list.
-- A change applies to the jobs started after it. The Workflow page shows each step's skills and where
-  they come from: the step (and which file) or Settings → Skills.
+- A change applies to the jobs started after it; a running job keeps the lists it started with. The
+  Workflow page shows each step's skills and who set them: the factory, the shared settings or this
+  workspace.
 - Each checker of the plan check, the plan revision and the planner take a list too, under `planning`
-  ([planning.md](planning.md#skills-for-the-plan-check-the-revision-and-the-planner)). ChatGPT reads the
-  planner's list of the shared file only.
+  ([planning.md](planning.md#skills-for-the-plan-check-the-revision-and-the-planner), which says when a
+  change reaches them). ChatGPT reads the planner's list of the shared file, never a workspace's.
+- `SF_REVIEW_SKILL`, when set, wins over the reviewers' lists. `SF_PLAN_SKILL`, when set, wins over the
+  factory's own list for ChatGPT's planning, and the planner's list in the shared settings file wins
+  over it.
 
 ```sh
-sf skills                                  # the installed skills: source, updated, description, on/- per role and the coordinator; then the chosen ones not installed
-sf skills set codex_gate grilling on       # add a skill to a role
-sf skills set implementer implement off    # take one out
+sf skills                      # the installed skills: source, updated, on or - for the coordinator, description
 ```
-
-`sf skills set` refuses an unknown role or a skill that is not installed, with the list. The
-choice is `skill-roles.json` in the state directory (`{ "version": 1, "roles": { <role>: [...] }
-}`; a role missing from it has its default). Every change, through `sf skills set` or the Skills
-page, writes every role's list, so a file saved before a default changed keeps the old list for
-that role: switch the new skill on yourself (`sf skills set planner prototype on`, or its box in
-the Planner column). A job keeps the choice it started with; a change
-applies to the jobs started after it, to the next Task check and, in `sf serve`, to the next
-planning request, and to a planning copy at its next `sf planner setup`. `SF_REVIEW_SKILL` and `SF_PLAN_SKILL`, when set, win over the choice;
-the planner's list in the shared settings file wins over `SF_PLAN_SKILL`. The
-dashboard reads and changes the same choice through `GET api/skills`, `GET api/skills/<name>`
-and `PUT api/skills/roles/<role>` (factory/README.md, section The agents' skills).
 
 ### The Skills section
 
 The **Skills** section of the dashboard's Settings (`#settings/skills`; the old `#skills` leads
-there) shows the same choice and changes it
-by clicks, on the local and the remote dashboard alike. Each installed skill is a row (its name,
-the first line of its description, its source and updated date) with one checkbox per role:
-Implementer, Claude review, Codex gate, Task check and Planner (ChatGPT or Claude), each head with its
-count. A click saves the role's new list at once, with no Save button; the boxes stay disabled
+there) shows the skills installed on this machine, on the local and the remote dashboard alike. A
+step's skills are not chosen here: they are chosen in the workflow files and shown on the Workflow
+page. Each installed skill is a row (its name,
+the first line of its description, its source and updated date) with one checkbox, the coordinator's.
+A click saves at once, with no Save button; the boxes stay disabled
 until the factory answers, and a refusal or a lost connection puts it back with the message next
-to the table. A filter above the table finds a skill by name or description; **All**, **In use**
-and **Not in use** show every skill, those one of the five roles chose, or the others, and
-**Refresh** reads the list again. A skill a role chose
-that is not installed is listed below the table ("Chosen but not installed"), with its boxes to
-switch it off. A click on a skill's name shows its `SKILL.md` as plain text in a side panel (Close
-or Esc). As with `sf skills set`, a change applies to the jobs started after it (running jobs keep
-their skills) and, for the Planner column, to ChatGPT's next planning request and to a planning
-copy at its next `sf planner setup`. The section installs
+to the table. A filter above the table finds a skill by name or description, and
+**Refresh** reads the list again. A click on a skill's name shows its `SKILL.md` as plain text in a side panel (Close
+or Esc). The section installs
 nothing: `npx skills add <source>` in a terminal does.
 
-The last column, **Coordinator** (Claude Code in your terminal), is your own Claude Code session in the factory's
+The column **Coordinator** (Claude Code in your terminal) is your own Claude Code session in the factory's
 checkout: the checkout of the workspace `SF_COORDINATOR_WORKSPACE` (`software-factory` by
-default). It is not a role and not in `skill-roles.json`: its boxes are Claude Code's own
+default). It is no agent of the workflow: its boxes are Claude Code's own
 per-project switch, `skillOverrides` in that checkout's `.claude/settings.local.json` (personal,
 not committed), the same key Claude Code's `/skills` menu writes, read again on every Refresh. A
 click switches one skill on (its entry removed) or off (`"off"`); a skill set to `name-only` or
@@ -748,6 +742,11 @@ says why. From a terminal:
 sf skills set coordinator grilling off     # the coordinator's Claude Code session hides grilling
 sf skills set coordinator grilling on      # and shows it again
 ```
+
+`sf skills set` takes `coordinator` alone: for any other role it says that an agent's skills are chosen
+in the workflow files. It also refuses a skill that is not installed. The dashboard uses `GET
+api/skills`, `GET api/skills/<name>` and `PUT api/skills/roles/coordinator` (factory/README.md,
+section The agents' skills).
 
 ## Coding rules
 

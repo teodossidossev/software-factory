@@ -1542,8 +1542,8 @@ type WorkflowViewSource = 'step' | 'setting' | 'default' | 'undeclared';
 // A step: src/dashboard-workflow.ts WorkflowViewStep (when and template_when: the effective and the
 // template's condition in words; origin: the template's step or one an overlay inserted; model_in
 // and effort_in: the settings file that set the step's own value, null for the template's or none;
-// skills_from: whether its skills are its own list or its role's, null when its launch uses none;
-// skills_in: as model_in, for its own list; enabled_in: the settings file that set enabled, null for
+// skills_from: step when it has a list of skills, null when it has none or its launch uses none;
+// skills_in: as model_in, for that list; enabled_in: the settings file that set enabled, null for
 // the template's or none; added_in: the one that adds the step, null for the template's;
 // overlay_paths: what a workspace overlay may set on it; action_settings: each field of the action
 // with the setting it reads, its value in the selection's settings; launch_settings: the settings an
@@ -1576,7 +1576,7 @@ interface WorkflowViewStep {
   session: 'fresh' | { resume: string } | null;
   escalate: boolean | null;
   skills: string[];
-  skills_from?: 'step' | 'role' | null;
+  skills_from?: 'step' | null;
   skills_in?: 'shared' | 'overlay' | null;
   principles: string[];
   timeout_ms: number | null;
@@ -1680,7 +1680,7 @@ interface WorkflowViewPlanningStage {
   planning_source: WorkflowViewPolicyValue | null;
   // The skills of each agent of the plan check, the plan revision and the planner session, the fields as
   // at a step (chatgpt: only where ChatGPT's differ from the planning copy's); an older answer has none.
-  skills?: Array<{ agent: 'claude' | 'codex' | 'chatgpt'; skills: string[]; skills_from: 'step' | 'role' | null; skills_in: 'shared' | 'overlay' | null }>;
+  skills?: Array<{ agent: 'claude' | 'codex' | 'chatgpt'; skills: string[]; skills_from: 'step' | null; skills_in: 'shared' | 'overlay' | null }>;
 }
 
 // Where a value of the plan revision's policy comes from: src/dashboard-workflow.ts WorkflowViewRevisionSource.
@@ -1823,8 +1823,6 @@ interface HealthCheck {
   since: string;
 }
 
-// An agent role whose skills the user chooses: src/skill-roles.ts Role.
-type SkillRole = 'implementer' | 'claude_review' | 'codex_gate' | 'task_check' | 'planner';
 // An installed skill: src/skills.ts InstalledSkill.
 interface SkillRow {
   name: string;
@@ -1837,11 +1835,9 @@ type CoordinatorOverride = 'on' | 'off' | 'name-only' | 'user-invocable-only';
 // The coordinator's column: its workspace and each installed skill's state, or why there is none
 // (src/coordinator-skills.ts CoordinatorColumn).
 type CoordinatorColumn = { workspace: string; skills: Readonly<Record<string, CoordinatorOverride>> } | { error: { code: string; message: string } };
-// GET api/skills and the answer of PUT api/skills/roles/<role>: src/skills.ts SkillsView, as skillsForClients sends it.
+// GET api/skills and the answer of PUT api/skills/roles/coordinator: src/skills.ts SkillsView, as skillsForClients sends it.
 interface SkillsPayload {
   skills: SkillRow[];
-  roles: Readonly<Record<SkillRole, string[]>>;
-  missing: string[];
   coordinator: CoordinatorColumn;
 }
 // GET api/skills/<name>: an installed skill's SKILL.md (src/skills.ts skillText).

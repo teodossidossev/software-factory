@@ -657,7 +657,7 @@ const DIGESTS: DigestList = { running: false, digests: [{ id: DIGEST.id, trigger
 
 const SKILLS: SkillsPayload = {
   skills: [{ name: 'fixture-skill', source: null, updated: at('08:00'), description: 'The capture\'s fixture skill.' }],
-  roles: { implementer: ['fixture-skill'], claude_review: [], codex_gate: [], task_check: [], planner: [] }, missing: [], coordinator: { workspace: WS, skills: {} },
+  coordinator: { workspace: WS, skills: {} },
 };
 // The fixture workspace's engine, as Settings reads it per row: classic, never switched; the
 // software-factory row's is the same.

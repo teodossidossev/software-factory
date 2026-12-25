@@ -1,9 +1,9 @@
 // The checks of a whole workflow that its schema cannot express (src/workflow-schema.ts), on a
 // document the schema accepted: unique IDs, every reference bound (executors, actions, commands,
 // facts, nodes, resumed steps), each step's fields fit for its executor's kind and handler (a literal
-// model only on an agent step, skills only on a Claude or Codex agent step, each installed when the
-// caller gives the installed names), and the flow's graph. Each problem names the document path of
-// the field at fault.
+// model only on an agent step, a person's skills only on a Claude or Codex agent step, each installed
+// when the caller gives the installed names: ByPerson), and the flow's graph. Each problem names the
+// document path of the field at fault.
 //
 // The graph: nodes are numbered in depth-first child order, each with an entry and an exit (after
 // its whole subtree). A transition whose destination's entry comes after its source's exit is
@@ -128,6 +128,13 @@ function siblingBranches(a: Placed, b: Placed): boolean {
 // The agent handlers a step's skills are given to: a step of any other executor takes none.
 export const SKILL_HANDLERS: readonly string[] = ['claude', 'codex'];
 
+// Whether a person wrote the list of skills at a path, in a settings file or a Task: its skills must be
+// installed and its step must take them. The template's own list is never at fault for either: a skill
+// that is not installed is passed over at the launch, and a list that no launch uses is left out of the
+// effective workflow (dropUnusedLists).
+export type ByPerson = (path: Path) => boolean;
+const everyList: ByPerson = () => true;
+
 class Checker {
   readonly problems: Problem[] = [];
   readonly #workflow: Template;
@@ -137,10 +144,12 @@ class Checker {
   readonly #facts: ReadonlySet<string>;
   readonly #registered: ReadonlySet<string> | undefined;
   readonly #skillRules: boolean;
+  readonly #byPerson: ByPerson;
 
-  constructor(workflow: Template, registered: ReadonlySet<string> | undefined, skillRules: boolean) {
+  constructor(workflow: Template, registered: ReadonlySet<string> | undefined, skillRules: boolean, byPerson: ByPerson) {
     this.#registered = registered;
     this.#skillRules = skillRules;
+    this.#byPerson = byPerson;
     this.#workflow = workflow;
     this.#placed = place(workflow.flow);
     this.#steps = this.#placed.filter((placed) => !isGroup(placed.node));
@@ -265,8 +274,9 @@ class Checker {
     if (step.enabled === false && step.optional !== true) {
       this.#problem(at('enabled'), 'Only an optional step can be disabled.');
     }
-    // Each skill installed (a claim's, Save's or sf workflow validate's check).
-    (step.skills ?? []).forEach((skill, index) => {
+    // Each skill of a person's list installed (a claim's, Save's or sf workflow validate's check).
+    const listed = (step.skills ?? []).length > 0 && this.#byPerson(at('skills')) ? step.skills! : [];
+    listed.forEach((skill, index) => {
       if (this.#registered !== undefined && !this.#registered.has(skill)) {
         this.#problem(at('skills'), notInstalled(index));
       }
@@ -274,7 +284,7 @@ class Checker {
     if (executor === undefined) {
       return;
     }
-    if (this.#skillRules && (step.skills ?? []).length > 0 && (executor.kind !== 'agent' || !SKILL_HANDLERS.includes(executor.handler))) {
+    if (this.#skillRules && listed.length > 0 && (executor.kind !== 'agent' || !SKILL_HANDLERS.includes(executor.handler))) {
       this.#problem(at('skills'), 'Only a Claude or Codex agent step takes skills.', [...byExecutor, ['bindings', 'executors', step.executor, 'handler']]);
     }
     if (step.model !== undefined && step.model !== null && executor.kind !== 'agent') {
@@ -434,36 +444,55 @@ class Checker {
 }
 
 // The problems of a workflow the schema accepted, in document order of the checks; none when it
-// is valid. registered: the installed skills' names every step's skills must be among (a claim's,
-// Save's and sf workflow validate's check); without it, none is checked. skillRules
+// is valid. registered: the installed skills' names the skills of every step's list by a person must be
+// among (a claim's, Save's and sf workflow validate's check); without it, none is checked. skillRules
 // false (a pinless snapshot's workflow, written before skill selection): no skills-only-on-agents
-// or parallel-skills rule.
-export function checkWorkflow(workflow: Template, registered?: ReadonlySet<string>, skillRules = true): Problem[] {
-  return new Checker(workflow, registered, skillRules).check();
+// or parallel-skills rule. byPerson: ByPerson; without it, every list is a person's.
+export function checkWorkflow(workflow: Template, registered?: ReadonlySet<string>, skillRules = true, byPerson: ByPerson = everyList): Problem[] {
+  return new Checker(workflow, registered, skillRules, byPerson).check();
 }
 
 // The refusal of a listed skill that is not installed: its one-based place, never its name.
 const notInstalled = (index: number): string => `Skill ${index + 1} is not installed (sf skills lists the installed ones).`;
 
 // The problems of the planning stages' skills (each checker's of the plan check, the plan revision's
-// and the planner's), as checkWorkflow's of the steps': each must be among registered, the installed
-// skills' names; without it, none is checked.
-export function planningSkillProblems(workflow: Template, registered?: ReadonlySet<string>): Problem[] {
+// and the planner's), as checkWorkflow's of the steps': each of a person's list must be among registered,
+// the installed skills' names; without it, none is checked.
+export function planningSkillProblems(workflow: Template, registered?: ReadonlySet<string>, byPerson: ByPerson = everyList): Problem[] {
   return registered === undefined ? [] : (workflow.planning?.stages ?? []).flatMap((stage, at) => {
     const lists: Array<[Path, readonly string[] | undefined]> = [[['claude', 'skills'], stage.claude?.skills], [['codex', 'skills'], stage.codex?.skills], [['skills'], stage.skills]];
-    return lists.flatMap(([field, names = []]) => names.flatMap((name, index) => (registered.has(name) ? [] : [{ path: ['planning', 'stages', at, ...field], message: notInstalled(index) }])));
+    return lists.flatMap(([field, names = []]) => {
+      const path: Path = ['planning', 'stages', at, ...field];
+      return names.length === 0 || !byPerson(path) ? [] : names.flatMap((name, index) => (registered.has(name) ? [] : [{ path, message: notInstalled(index) }]));
+    });
   });
 }
 
-// The problems of the steps' skills that no launch would use, in a loaded layer: a list that names one
-// on a Claude or Codex agent step (any other step is Checker's to refuse) whose action's resolved handler
-// is none of SKILL_STEPS.
-export function skillProblems(workflow: Template): Problem[] {
-  const { executors = {}, actions = {} } = workflow.bindings;
-  const handlerIn = (bindings: Readonly<Record<string, { handler: string }>>, name: string): string | undefined => (Object.hasOwn(bindings, name) ? bindings[name]!.handler : undefined);
+const handlerIn = (bindings: Readonly<Record<string, { handler: string }>> | undefined, name: string): string | undefined => (bindings !== undefined && Object.hasOwn(bindings, name) ? bindings[name]!.handler : undefined);
+
+// Whether a step's launch uses a list of skills: a Claude or Codex agent step whose action's resolved
+// handler is one of SKILL_STEPS.
+export function takesSkills({ bindings: { executors, actions } }: Pick<Template, 'bindings'>, step: Step): boolean {
+  return Object.hasOwn(executors ?? {}, step.executor) && executors![step.executor]!.kind === 'agent' && SKILL_HANDLERS.includes(handlerIn(executors, step.executor)!)
+    && (SKILL_STEPS as readonly unknown[]).includes(handlerIn(actions, step.action));
+}
+
+// The problems of the steps' skills that no launch would use, in a loaded layer: a person's list that
+// names one on a Claude or Codex agent step (any other step is Checker's to refuse) whose launch takes none.
+export function skillProblems(workflow: Template, byPerson: ByPerson = everyList): Problem[] {
   return place(workflow.flow).flatMap(({ node, path }) => (isGroup(node) || (node.skills ?? []).length === 0
-    || !SKILL_HANDLERS.includes(handlerIn(executors, node.executor) ?? '') || (SKILL_STEPS as readonly unknown[]).includes(handlerIn(actions, node.action))
+    || !SKILL_HANDLERS.includes(handlerIn(workflow.bindings.executors, node.executor) ?? '') || takesSkills(workflow, node) || !byPerson([...path, 'skills'])
     ? [] : [{ path: [...path, 'skills'], message: 'This step\'s launch takes no skills.' }]));
+}
+
+// The template's own lists taken off the steps whose launch takes no skills, in place: a workspace may
+// give such a step another executor or action, and nothing then says that the list has an effect.
+export function dropUnusedLists(workflow: Template, byPerson: ByPerson): void {
+  for (const { node, path } of place(workflow.flow)) {
+    if (!isGroup(node) && node.skills !== undefined && !takesSkills(workflow, node) && !byPerson([...path, 'skills'])) {
+      delete node.skills;
+    }
+  }
 }
 
 // The problems of the actions' run_on (where the test command runs, src/execution/workflow-command-settings.ts),

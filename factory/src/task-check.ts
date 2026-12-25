@@ -97,7 +97,7 @@ export const checkId = (sha256: string): string => sha256.slice(0, 16);
 // A stored check, by the sha256 that folds the Task file's images and builds_on chain in: the primary
 // check's output (null when it failed) or its redacted error, the commit it read: the Task's base, or the
 // prepared commit of the ticket it builds on (null when it failed before), the primary's executor, model and effort, the cost and the times. ok checks
-// have a verdict (its session's skills: SkillNames, the leading checker's own list or the task_check role's); a failed one never counts as ready.
+// have a verdict (its session's skills: SkillNames, the leading checker's list; none without one); a failed one never counts as ready.
 // builds_on: how the session's prompt used each Task file of the chain, when the Task has one; for a
 // check that read the prepared commit of the ticket its Task builds on, that one entry (prepared,
 // with the commit), on every record of it.
@@ -371,7 +371,7 @@ export interface CheckOptions {
   model: string | undefined;
   // The review's reasoning effort (SF_REVIEW_EFFORT); undefined passes none.
   effort?: ReviewEffort | undefined;
-  // Claude's list of skills (planning.task_check.claude.skills); absent: the role task_check's. Codex's own is in codex.
+  // Claude's list of skills (planning.task_check.claude.skills); absent: none. Codex's own is in codex.
   skills?: SkillList;
   // SF_TASK_CHECK_MAX_TURNS.
   maxTurns: number;
@@ -630,8 +630,8 @@ async function checkRecordOf(workspace: Workspace, ticket: string, task: string,
     // (SF_TASK_CHECK_CODEX=auto) and due.
     const due = options.executor === 'both' ? { due: true as const, reason: BOTH_REASON }
       : options.executor !== undefined || options.codex === undefined ? { due: false as const } : await codexCheckDue(options.stateDir, workspace.name, ticket, task);
-    // Each checker's skills, read now: its own list's, else the role's; a listed one that is not installed fails the check.
-    const read = await checkSkills(options.stateDir, primary === 'codex' ? [options.codex?.skills] : [options.skills, ...(due.due ? [options.codex?.skills] : [])]);
+    // Each checker's skills, read now: its list's, none without one; one of a settings file's list that is not installed fails the check.
+    const read = await checkSkills(primary === 'codex' ? [options.codex?.skills] : [options.skills, ...(due.due ? [options.codex?.skills] : [])]);
     if ('error' in read) {
       return failed(read.error);
     }

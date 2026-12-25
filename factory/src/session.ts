@@ -24,7 +24,7 @@ import type { ChildProcess } from 'node:child_process';
 import type { ImageRef } from './attachments.js';
 import { assistantText, EarlierParts, isReplay, type MessageHooks, type Queued, takesMessages, toolCalls, type TurnInput, turnInput, type TurnResult, waitingTurn } from './turn-input.js';
 import { forgetSessionTmp, makeSessionTmp, missing, removeSessionTmp } from './host-tmp.js';
-import { type ReviewEffort, stateDir } from './config.js';
+import type { ReviewEffort } from './config.js';
 import type { ResultRef } from './decision-records.js';
 import type { GuardedClaudeSpawn } from './execution/agent-runs.js';
 import type { AgentLaunch } from './execution/workflow-agent-launch.js';
@@ -34,7 +34,6 @@ import { IMPLEMENTER_TOOLS } from './rules.js';
 import { type PathDenials, withSandboxDenials } from './sandbox-denials.js';
 import { type RestartLog, restartOnVanished } from './sandbox-restart.js';
 import { factoryRoots, reapOrphanedSandboxes } from './sandbox-reaper.js';
-import { implementerSkills } from './skills.js';
 import { BWRAP_MISSING, classicWrapper, SANDBOX_UNAVAILABLE, type WrappedSpawn } from './session-wrapper.js';
 import { type Stall, type StallAction, stallNote, type ToolStallOptions, ToolStallWatch } from './tool-stall.js';
 import { type Diagnostics, failureOf, resultFailure, sandboxFailure, StallError, TurnError } from './turn-failure.js';
@@ -84,8 +83,8 @@ export interface SessionOptions {
   smokeMode?: boolean | undefined;
   // How long a turn's stream may stay open after its result (default STREAM_GRACE_MS); tests shorten it.
   streamGraceMs?: number | undefined;
-  // The skill folders the wrapper binds (src/skills.ts), asked again for each turn's wrapper; default:
-  // the Implementer's chosen skills in the state directory's snapshot link (implementerSkills).
+  // The skill folders the wrapper binds (src/skills.ts), asked again for each turn's wrapper; none
+  // without it.
   skills?: (() => Promise<string[]>) | undefined;
   // The watch of every turn's Bash calls (SF_TOOL_STALL_MIN); undefined turns it off.
   toolStall?: ToolStallOptions | undefined;
@@ -551,7 +550,7 @@ export class ImplementerSession {
     if (this.#options.sandbox === undefined) {
       return undefined;
     }
-    const wrapped = await classicWrapper(denials?.sandbox, { worktree: this.#options.cwd, sessionTmp: tmp }, () => (this.#options.skills === undefined ? implementerSkills(stateDir()) : this.#options.skills()));
+    const wrapped = await classicWrapper(denials?.sandbox, { worktree: this.#options.cwd, sessionTmp: tmp }, this.#options.skills ?? (async () => []));
     if (wrapped === undefined) {
       throw new TurnError(SANDBOX_UNAVAILABLE, BWRAP_MISSING);
     }

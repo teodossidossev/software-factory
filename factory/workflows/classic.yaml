@@ -2,6 +2,8 @@
 # reads, by their unresolved names. Its shape is workflow-v1.schema.json's (sf workflow validate
 # checks it, with its references and graph); a workspace's workflows/<workspace>.yaml in the
 # settings folder may extend it.
+# The skills lists here are the factory's own: a name that is not installed is passed over. A list
+# of a settings file replaces one whole, and all its names must be installed.
 schema_version: 1
 id: classic
 facts:
@@ -191,7 +193,8 @@ limits:
     changed_lines_per_block: 2000
 # The stages before the job, as the factory runs them today: described here, never run from here,
 # and left out of a job's snapshot. Each setting by its unresolved name, with the code that reads
-# it; a workspace overlay cannot change them.
+# it; a workspace overlay cannot change them. Only planner_session's skills is read from here, and a
+# settings file sets its own at planning.planner_session.skills.
 planning:
   note: before Start, nothing touches the code yet
   stages:
@@ -216,6 +219,7 @@ planning:
           handler: claude
       when: when you open the ticket in ChatGPT or Claude Code
       does: A planning conversation in a copy of the repository. The planner reads the code itself.
+      skills: [grilling, prototype]
       settings:
         - name: auto_planner
           readers:
@@ -223,9 +227,6 @@ planning:
         - name: SF_PLANNING_DIR
           readers:
             - planningDir (factory/src/config.ts)
-        - name: planner skills (skill-roles.json)
-          readers:
-            - rolesOf (factory/src/skill-roles.ts)
     - id: grill
       label: Grill
       within: planner_session
@@ -393,11 +394,13 @@ flow:
       executor: claude
       action: implement
       model: null
+      skills: [implement, tdd, code-review, grilling]
       session: fresh
     - id: fix
       executor: claude
       action: fix
       model: null
+      skills: [implement, tdd, code-review, grilling]
       when:
         fact: fix_due
         equals: true
@@ -412,6 +415,7 @@ flow:
           action: claude_review
           model: null
           effort: null
+          skills: [code-review]
           when:
             fact: claude_review_eligible
             equals: true
@@ -424,6 +428,7 @@ flow:
           model: null
           effort: null
           timeout_ms: null
+          skills: [code-review]
           when:
             fact: gate_eligible
             equals: true
@@ -486,6 +491,7 @@ flow:
           executor: claude
           action: mr_text
           model: null
+          skills: [implement, tdd, code-review, grilling]
           session:
             resume: implement
         - id: last_review

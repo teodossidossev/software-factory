@@ -32,8 +32,9 @@
 // keys are schema_version, template_id, workflow, required_check_ids, floor_gaps and
 // command_fingerprints, in that order; a workflow claim of an earlier factory may hold skill_pins
 // after them (src/workflow-skills.ts: by source ID its commit, content_sha256 and registered skills
-// map). A claim's skills are the lists of its steps, recorded in the job's skills event beside its
-// roles' (src/skills.ts). A workflow claim also resolves the limits of LIMIT_POLICIES (resolveLimits), writes their
+// map). A claim's skills are the lists of its steps, recorded in the job's skills event (src/skills.ts);
+// a list of the template at a step whose launch takes no skills is not among them (src/workflow.ts
+// leaves it out of every layer). A workflow claim also resolves the limits of LIMIT_POLICIES (resolveLimits), writes their
 // numbers into workflow.limits and names them in resolved_limits: a launch trusts only the fields
 // named there, never another number of workflow.limits, which may be the template's alone. A classic
 // claim resolves none. An opted-in workflow claim (limits.calibrated_budget) adds budget_fuse last
@@ -99,8 +100,8 @@ export type WorkflowSnapshotV1 = {
   design_principles?: DesignPrinciples;
 };
 
-// A job's claim: the installed skills' names its layers' skills lists are checked against
-// (src/skills.ts's skillMembers), and whether it is a workflow claim, whose limits are resolved.
+// A job's claim: the installed skills' names the settings files' and the Task's skills lists are checked
+// against (src/skills.ts's skillMembers), and whether it is a workflow claim, whose limits are resolved.
 export interface SnapshotClaim {
   members: SkillMembers;
   workflow: boolean;
@@ -612,7 +613,7 @@ export async function validateWorkflowLayers(
   return { loaded, settled, floorGaps: allowed ? ['review'] : [] };
 }
 
-// A claim's layers validated (validateWorkflowLayers, each layer's skills checked against the installed
+// A claim's layers validated (validateWorkflowLayers, the files' and the Task's skills checked against the installed
 // ones), then the Task's overrides judged (checkTaskOverrides) on the files of that same load, the one
 // the snapshot freezes: a file changed since the claim selected its engine lets nothing through. A Task
 // refused with overrides of the last review is read once more without them, never to be frozen: a fault

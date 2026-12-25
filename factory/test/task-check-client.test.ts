@@ -260,13 +260,14 @@ test('check client: the Task toggle of the job\'s implement prompt shows the Tas
   assert.equal(page.$('stream').all().find((element) => element.classList?.contains('doc') === true)!.textContent, '---\nticket: T-1\n---\n\n');
 });
 
-test('check client: the job page\'s progress strip shows the last Task check before the start as its Plan step: checked for a pass or none, the findings counted, a failed one; a later check does not count', async () => {
+test('check client: the job page\'s progress strip shows the last Task check before the start as its Plan step: not checked without one, checked for a pass, the findings counted, a failed one; a later check does not count', async () => {
   // The job started at 10:00 (UTC); a result's attempt id starts with its start time.
   const plan = (page: Page): string[] => (page.$('jhead').querySelector('.strip')!.children[0] as FakeElement).children.map((child) => child.textContent);
-  assert.deepEqual(plan(await openJobPage()), ['Plan', 'checked']);
+  assert.deepEqual(plan(await openJobPage()), ['Plan', 'not checked']);
   assert.deepEqual(plan(await openJobPage([checkResult('20261101T095000000Z-00000001', 'pass', 0)])), ['Plan', 'checked']);
   assert.deepEqual(plan(await openJobPage([checkResult('20261101T095000000Z-00000001', 'pass', 0), checkResult('20261101T095500000Z-00000002', 'findings', 2)])), ['Plan', 'checked: 2 findings']);
   assert.deepEqual(plan(await openJobPage([checkResult('20261101T095000000Z-00000001', 'fail', 0)])), ['Plan', 'check failed']);
   // A check of the Task after the start says nothing of the plan the job started from.
   assert.deepEqual(plan(await openJobPage([checkResult('20261101T095000000Z-00000001', 'pass', 0), checkResult('20261101T101000000Z-00000003', 'fail', 0)])), ['Plan', 'checked']);
+  assert.deepEqual(plan(await openJobPage([checkResult('20261101T101000000Z-00000003', 'pass', 0)])), ['Plan', 'not checked']);
 });

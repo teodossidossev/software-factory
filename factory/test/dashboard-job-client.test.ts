@@ -124,6 +124,11 @@ test('job client: the header for each state: the state in a word beside its dot 
     [job('preparing_mr', { iteration: 2, created_at: minutesAgo(10) }), 'Writing the MR text', ['Writing the MR', 'Round 2, since 12:05', '10 min since the start', 'app']],
     [job('ready_for_human_review', { iteration: 2, cost_usd: 3.5 }), 'Reviews are clean and the MR text is written. Push when you are happy',
       ['Ready for you', 'Round 2, since 12:05', '$3.50', '5 min since the start', 'app']],
+    // A cost with a part that is not known, on a running and on a ready job; the cases around have no such field.
+    [job('working', { iteration: 1, cost_usd: 1.234, cost_complete: false, created_at: minutesAgo(65) }), 'The Implementer is working on iteration 2',
+      ['Working', 'Round 2, since 12:05', 'at least $1.23 so far', '1 h 5 min since the start', 'app']],
+    [job('ready_for_human_review', { iteration: 2, cost_usd: 3.5, cost_complete: false }), 'Reviews are clean and the MR text is written. Push when you are happy',
+      ['Ready for you', 'Round 2, since 12:05', 'at least $3.50', '5 min since the start', 'app']],
     [job('pushed', { iteration: 2, cost_usd: 3.5 }), 'Pushed at 12:05', ['Pushed', 'Round 2, since 12:05', '$3.50', '5 min since the start', 'app']],
     [job('aborted'), 'Aborted by you. The branch stays', ['Aborted', 'Round 1, since 12:05', '5 min since the start', 'app']],
     [job('paused', { paused: { from: 'working', step: 'turn', at: '2026-11-01T10:04:00.000Z' } }),
@@ -343,7 +348,7 @@ test('job client: the strip\'s reviewers and tests: a step the job does not run 
   const turnStop = job('needs_human', { iteration: 1, error: { code: 'max_turns', message: 'x' } });
   page.streams.at(-1)!.emit('jobs', { jobs: [turnStop] });
   await show(page, withFacts(turnStop, null));
-  assert.deepEqual(strip(page).slice(0, 2), [['Plan', 'done', 'checked'], ['Implement', 'stopped', 'round 2: stopped']]);
+  assert.deepEqual(strip(page).slice(0, 2), [['Plan', 'done', 'not checked'], ['Implement', 'stopped', 'round 2: stopped']]);
   // Without the facts (an older detail) Tests waits.
   assert.deepEqual(strip(page)[4], ['Tests', 'waiting', 'after the reviews']);
   // Round 1 reviewed clean by both, then the Implementer on round 2, stopped or paused in its turn:
@@ -359,6 +364,58 @@ test('job client: the strip\'s reviewers and tests: a step the job does not run 
   page.streams.at(-1)!.emit('jobs', { jobs: [ledgerStop] });
   await show(page, withFacts(ledgerStop, {}, cleanBoth));
   assert.deepEqual(strip(page).slice(2, 4), [["Claude's review", 'done', 'round 1: clean'], ['Codex check', 'done', 'round 1: clean']]);
+});
+
+test('job client: the strip shows a reviewer without a record of the job\'s round as skipped once the job is past its reviews, and as before while the review may still come or its round is not read yet; Plan is not known before the detail came', async () => {
+  const CLEAN_GATE = { ...CLEAN_REVIEW, reviewer: 'codex' };
+  // Round 2: Claude's clean review alone, the Codex check's finding in round 1. Or round 1 clean by both and nothing in round 2.
+  const small = [iteration(1, { review: CLEAN_REVIEW, gate: GATE_FIX }), iteration(2, { review: CLEAN_REVIEW })];
+  const quick = [iteration(1, { review: CLEAN_REVIEW, gate: CLEAN_GATE }), iteration(2)];
+  const past = [job('preparing_mr', { iteration: 2 }), job('ready_for_human_review', { iteration: 2 }), job('handed_over', { iteration: 2 }), job('pushed', { iteration: 2 })];
+  const page = await openJob(detail(past[0]!), () => undefined, undefined, [{ ...job('working'), ticket: 'T-2' }]);
+  const reviewers = async (row: Job, iterations: Array<Record<string, unknown>>, facts: Record<string, unknown> | null = { gate_level: 'light' }): Promise<string[][]> => {
+    page.streams.at(-1)!.emit('jobs', { jobs: [row] });
+    await show(page, detail(row, { iterations, ...(facts === null ? {} : { steps_facts: stepsFacts(facts) }) } as unknown as Partial<Omit<Detail, 'job'>>));
+    return strip(page).slice(2, 4);
+  };
+  for (const row of past) {
+    assert.deepEqual(await reviewers(row, small), [["Claude's review", 'done', 'round 2: clean'], ['Codex check', 'done', 'Skipped']], row.state);
+    assert.deepEqual(await reviewers(row, quick), [["Claude's review", 'done', 'Skipped'], ['Codex check', 'done', 'Skipped']], row.state);
+  }
+  const ready = past[1]!;
+  // Without the facts (an older detail) too; off and not known stay.
+  assert.deepEqual(await reviewers(ready, small, null), [["Claude's review", 'done', 'round 2: clean'], ['Codex check', 'done', 'Skipped']]);
+  assert.deepEqual(await reviewers(ready, quick, { enabled: { claude_review: false, codex_gate: null, tests: true, e2e: false, mr_text: true } }), [["Claude's review", 'done', 'Off'], ['Codex check', 'waiting', 'not known']]);
+  // A check that failed left a record: it was not skipped.
+  assert.deepEqual((await reviewers(ready, [iteration(1), iteration(2, { review: CLEAN_REVIEW, gate: { reviewer: 'codex', error: 'No answer.' } })]))[1], ['Codex check', 'waiting', 'round 2: failed']);
+  // While the job is reviewed, or stopped, the review may still come.
+  for (const row of [job('awaiting_review', { iteration: 2 }), job('needs_human', { iteration: 2, error: { code: 'tests_failed', message: 'x' } })]) {
+    assert.deepEqual(await reviewers(row, small), [["Claude's review", 'done', 'round 2: clean'], ['Codex check', 'waiting', 'round 1: 1 to fix']], row.state);
+    assert.deepEqual(await reviewers(row, quick), [["Claude's review", 'waiting', 'round 1: clean'], ['Codex check', 'waiting', 'round 1: clean']], row.state);
+  }
+  // The ready job's round is not in the detail yet; then it is, in a detail read before its reviews ended.
+  assert.deepEqual(await reviewers(ready, small.slice(0, 1)), [["Claude's review", 'waiting', 'round 1: clean'], ['Codex check', 'waiting', 'round 1: 1 to fix']]);
+  await show(page, detail(job('awaiting_review', { iteration: 2 }), { iterations: small, steps_facts: stepsFacts() } as unknown as Partial<Omit<Detail, 'job'>>));
+  assert.deepEqual(strip(page)[3], ['Codex check', 'waiting', 'round 1: 1 to fix']);
+  // Another job, whose detail has not come: whether its plan was checked is not known.
+  page.streams.at(-1)!.emit('jobs', { jobs: [ready, { ...job('working'), ticket: 'T-2' }] });
+  page.location.hash = '#app/T-2';
+  page.window.dispatch('hashchange');
+  await page.flush();
+  assert.deepEqual(strip(page).slice(0, 2), [['Plan', 'done', 'not known'], ['Implement', 'current', 'round 2']]);
+});
+
+test('job client: the Stream says what a change of state is, and names no review: after an accepted stop the merge request is being prepared; with Show everything a round that goes back to work goes back to the Implementer', async () => {
+  const change = (k: string, from: string, to: string, extra: Record<string, unknown> = {}) => ({ k, ts: `2026-11-01T10:0${k}:00.000Z`, it: 2, who: 'factory', t: 'state', from, to, ...extra });
+  const entries = [
+    { k: '1', ts: '2026-11-01T10:01:00.000Z', it: 1, who: 'factory', t: 'prompt', kind: 'implement', text: '/implement', first: '/implement', task_changed: false },
+    change('2', 'awaiting_review', 'working'), change('3', 'awaiting_review', 'needs_human', { code: 'gate_failed', msg: 'No verdict.' }), change('4', 'needs_human', 'preparing_mr'),
+  ];
+  const page = await openJob(detail(job('preparing_mr', { iteration: 2 })), (path) => (/\/stream\?from=0$/.test(path) ? { entries, next: 5, end: true } : undefined));
+  const line = (k: string): string | undefined => page.$('stream').querySelectorAll('li.e').find((entry) => entry.dataset.k === k)?.querySelector('b')?.textContent;
+  assert.deepEqual([line('2'), line('4')], [undefined, 'After the stop: The merge request is being prepared']);
+  page.$('rounds-bar').querySelector('[data-everything]')!.click();
+  assert.deepEqual([line('2'), line('4')], ['Back to the Implementer', 'The merge request is being prepared']);
 });
 
 // The header's Job ▾ menu and its items.

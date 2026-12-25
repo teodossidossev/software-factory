@@ -168,8 +168,8 @@ function renderMrChecks(): void {
 }
 
 // "Before you push": why the job was not handed over, the one reason it stays with the user, the
-// missing proof, the accepted failures and findings; with none of them, clean reviews and proved
-// passes, "Nothing needs your attention". Then the ## Testing lines and the way to the changes.
+// missing proof, the accepted failures and findings; with none of them, which reviews passed the
+// change (job-rounds.js reviewsParagraph). Then the ## Testing lines and the way to the changes.
 function beforeYouPush(detail: JobDetail, delivery: DeliveryView, m: LoadedMr): HTMLElement {
   const j = detail.job;
   const card = mrCard('Before you push');
@@ -195,16 +195,12 @@ function beforeYouPush(detail: JobDetail, delivery: DeliveryView, m: LoadedMr): 
     item.append(list);
     lines.push(item);
   }
-  const proved = (['tests', 'e2e'] as const).every((check) => delivery.evidence[check] === 'passed' || delivery.evidence[check] === 'not_required');
   if (lines.length > 0) {
     const list = el('ul', 'attention');
     list.append(...lines);
     card.append(list);
-  } else if (reviewsClean(detail) && proved) {
-    const passed = typeof delivery.test_passed_at === 'string' ? ` and the tests passed at ${clock(delivery.test_passed_at)}` : '';
-    card.append(el('p', 'calm', `Nothing needs your attention: ${claudeOn(j) ? 'both reviews are' : 'the review is'} clean${passed}.`));
   } else {
-    card.append(el('p', '', 'The last review of this iteration is not clean: its findings are in the Stream.'));
+    card.append(reviewsParagraph(detail, delivery.test_passed_at));
   }
   // The ## Testing lines: what was not checked, and a manual check claimed as run.
   const testing = section(m.body, '## Testing');

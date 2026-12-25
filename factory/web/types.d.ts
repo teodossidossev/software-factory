@@ -92,13 +92,15 @@ interface JobPlanner {
 }
 
 // A job of api/jobs and of the stream's jobs events: src/dashboard.ts jobsPayload, jobSummary with
-// title, cost_usd, review, now, tool_calls, stop (boardFacts, nowOf, stopOf) and last_review (the
-// count of the last review's comments shown while the job waits, src/last-review-choices.ts
-// lastReviewCount). They are optional here, as the page also holds a detail's job (JobSummary) as a
-// JobRow.
+// title, cost_usd, cost_complete, review, now, tool_calls, stop (boardFacts, nowOf, stopOf) and
+// last_review (the count of the last review's comments shown while the job waits,
+// src/last-review-choices.ts lastReviewCount). They are optional here, as the page also holds a
+// detail's job (JobSummary) as a JobRow.
 interface JobRow extends JobSummary {
   title?: string | null;
   cost_usd?: number | null;
+  // Whether every part of cost_usd is known; an older server's row lacks it.
+  cost_complete?: boolean;
   review?: 'clean' | 'fix' | 'failed' | null;
   now?: { who: string; what: string; ts: string | null } | null;
   tool_calls?: number;
@@ -376,9 +378,10 @@ interface JobDetail {
   explanation: ExplanationRecord | null;
   // Optional: older fixtures and pages hold details without it.
   last_review?: LastReviewView | null;
-  // The job's state changes (src/dashboard-payloads.ts stateHistory), only what the header reads: when
-  // the job entered its state. Optional: older fixtures hold details without it.
-  history?: Array<{ ts: string; to?: string }>;
+  // The job's state changes and events (src/dashboard-payloads.ts stateHistory), only what the page
+  // reads: when the job entered its state (to), and the iterations that are a quick fix without a
+  // review (event quick_fix, iteration). Optional: older fixtures hold details without it.
+  history?: Array<{ ts: string; to?: string; event?: string; iteration?: number }>;
   // What the header's progress strip reads (src/dashboard-payloads.ts stepsFacts): the current
   // iteration's gate level; per step handler whether it runs (null: not known) and the handlers running
   // now; the current iteration's tests and e2e; whether the MR text's prompt came in this MR

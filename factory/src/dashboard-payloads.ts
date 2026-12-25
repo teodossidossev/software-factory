@@ -72,16 +72,17 @@ const verdictOf = (record: { verdict: 'clean' | 'fix' } | { error: string } | un
   record === undefined ? null : 'verdict' in record ? record.verdict : 'failed';
 
 // What a board card shows besides the job record: what the job's ended Claude sessions have cost, as
-// far as it is known (src/job-cost.ts; null when nothing is), and the last iteration's Claude review
-// and gate with the end of that review, which tell the pipeline segment of awaiting_review and since
-// when the gate runs. The cost is read through jobs, never through the build's store: it is kept by the
-// folders' times now, and a record the build read earlier may be older than they are.
-async function boardFacts(jobs: JobStore, store: JobStore, job: Job): Promise<{ cost_usd: number | null; review: Verdict; review_ended_at: string | null; gate: Verdict }> {
+// far as it is known (src/job-cost.ts; null when nothing is), with whether every part of it is, and the
+// last iteration's Claude review and gate with the end of that review, which tell the pipeline segment
+// of awaiting_review and since when the gate runs. The cost is read through jobs, never through the build's
+// store: it is kept by the folders' times now, and a record the build read earlier may be older than they are.
+async function boardFacts(jobs: JobStore, store: JobStore, job: Job): Promise<{ cost_usd: number | null; cost_complete: boolean; review: Verdict; review_ended_at: string | null; gate: Verdict }> {
   const cost = costSum(await keptJobCosts(jobs, job.workspace, job.ticket, job));
   const review = job.iteration > 0 ? await store.readReview(job.workspace, job.ticket, job.iteration) : undefined;
   const gate = job.iteration > 0 ? await store.readGate(job.workspace, job.ticket, job.iteration) : undefined;
   return {
     cost_usd: cost.usd,
+    cost_complete: cost.complete,
     review: verdictOf(review),
     review_ended_at: review !== undefined && 'verdict' in review ? review.ended_at : null,
     gate: verdictOf(gate),
@@ -620,11 +621,12 @@ async function eventsText(jobs: JobStore, workspace: string, ticket: string): Pr
 function stateHistory(text: string) {
   type Entry = { ts: string; from: string | null; to: string; error?: { code: string; message: string } }
     | { ts: string; event: 'gate_overridden'; code: string; unapplied: number }
-    | { ts: string; event: 'merge_request'; action: string; number: number; url: string; state: string };
+    | { ts: string; event: 'merge_request'; action: string; number: number; url: string; state: string }
+    | { ts: string; event: 'quick_fix'; iteration: number };
   const history: Entry[] = [];
   for (const line of text.split('\n')) {
     let record: {
-      ts?: unknown; type?: unknown; code?: unknown; unapplied?: unknown; action?: unknown; number?: unknown; url?: unknown; mr_state?: unknown;
+      ts?: unknown; iteration?: unknown; type?: unknown; code?: unknown; unapplied?: unknown; action?: unknown; number?: unknown; url?: unknown; mr_state?: unknown;
       state?: { from: string | null; to: string; error?: { code: string; message: string } };
     };
     try {
@@ -641,6 +643,9 @@ function stateHistory(text: string) {
     } else if (typeof record === 'object' && record !== null && record.type === 'gate_overridden') {
       // The user's override of the gate is part of the job's history.
       history.push({ ts: String(record.ts), event: 'gate_overridden', code: String(record.code), unapplied: typeof record.unapplied === 'number' ? record.unapplied : 0 });
+    } else if (typeof record === 'object' && record !== null && record.type === 'quick_fix' && record.action === 'quick') {
+      // A quick fix that stayed small: its iteration got no review (one asked, or gone through the full loop, says nothing here).
+      history.push({ ts: String(record.ts), event: 'quick_fix', iteration: Number(record.iteration) });
     }
   }
   return history;

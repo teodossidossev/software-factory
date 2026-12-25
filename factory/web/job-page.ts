@@ -103,7 +103,7 @@ function renderHead(): void {
     t2.append(el('span', '', `Ready around ${from === to ? from : `${from}–${to}`}`));
   }
   if (typeof job.cost_usd === 'number') {
-    t2.append(el('span', '', `${money(job.cost_usd)}${running ? ' so far' : ''}`));
+    t2.append(el('span', '', costWords(job, running)));
   }
   const end = running ? Date.now() : Date.parse(job.updated_at);
   t2.append(el('span', '', `${dur(end - Date.parse(job.created_at))} since the start`), wsChip(job.workspace));

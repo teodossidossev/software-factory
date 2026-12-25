@@ -2,9 +2,10 @@
 // job-screens.js and before job-page.js, built from web/job-rounds.ts into dist/web/: the job page
 // round by round. The Stream groups the server's entries by the round of work they belong to, each
 // folded to one summary row and opened on a click (the current one open); the header's progress
-// strip shows the job's seven steps. A classic script, loaded in order with defer, sharing the
-// page's globals with the others. This file has no import or export on purpose: the compiler keeps
-// it a script, so its top-level names stay the page's globals.
+// strip shows the job's seven steps; beside its reviewers, the Merge request screen's words on which
+// reviews passed the change. A classic script, loaded in order with defer, sharing the page's globals
+// with the others. This file has no import or export on purpose: the compiler keeps it a script, so
+// its top-level names stay the page's globals.
 'use strict';
 
 // ---------- The Stream as rounds ----------
@@ -485,11 +486,12 @@ const UNKNOWN: Omit<StripStep, 'name'> = { state: 'waiting', note: 'not known' }
 // The ISO time as a result attempt's id starts (20261214T101500123Z), for comparing the two.
 const attemptTime = (iso: string): string => iso.replace(/[-:.]/g, '');
 
-// Plan: done; the latest Task check before the job started, or checked.
+// Plan: done, as the job has started; the latest Task check before the start, "not checked" without
+// one, "not known" before the detail came.
 function planStep(job: JobRow, detail: JobDetail | null): StripStep {
   const start = attemptTime(String(job.created_at ?? ''));
   const check = (detail?.review_results ?? []).filter((result) => result.step === 'task_check' && result.attempt < start).at(-1);
-  const note = check === undefined || check.status === 'pass' ? 'checked' : check.status === 'findings' ? `checked: ${counted(check.findings.length, 'finding')}`
+  const note = detail === null ? 'not known' : check === undefined ? 'not checked' : check.status === 'pass' ? 'checked' : check.status === 'findings' ? `checked: ${counted(check.findings.length, 'finding')}`
     : check.status === 'fail' ? 'check failed' : 'check waited for you';
   return { name: 'Plan', state: 'done', note };
 }
@@ -506,17 +508,38 @@ function implementStep(job: JobRow): StripStep {
   return stopped ? { name: 'Implement', state: 'stopped', note: `${round}: stopped` } : job.iteration > 0 ? { name: 'Implement', state: 'done', note: `round ${job.iteration}` } : { name: 'Implement', state: 'waiting', note: 'not yet' };
 }
 
-// A reviewer's step: off or skipped; current while it reviews; stopped at its live stop; done for a
-// clean verdict of the round on display (shownIteration); else waiting, with its latest verdict
-// (round, clean, how many to fix, or failed).
-function reviewerStep(job: JobRow, detail: JobDetail | null, kind: 'review' | 'gate'): StripStep {
-  const name = kind === 'review' ? "Claude's review" : 'Codex check';
+// The two reviewers by their record's field of an iteration: the step's handler and name, and the
+// reviewer as a sentence starts with it.
+type Reviewer = 'review' | 'gate';
+const REVIEWERS: Readonly<Record<Reviewer, { handler: 'claude_review' | 'codex_gate'; name: string; subject: string }>> = {
+  review: { handler: 'claude_review', name: "Claude's review", subject: "Claude's review" },
+  gate: { handler: 'codex_gate', name: 'Codex check', subject: 'The Codex check' },
+};
+// Whether a reviewer's step runs on the job, by the facts: false is off; null (the workflow's snapshot or
+// checkpoint, the gate level could not be read) is not known, and no earlier verdict, phase or the job's
+// classic claude_review stands in for it. Only a detail without facts falls back on claude_review.
+const reviewerRuns = (job: JobRow, detail: JobDetail | null, kind: Reviewer): boolean | null =>
+  (detail?.steps_facts !== undefined ? detail.steps_facts.enabled[REVIEWERS[kind].handler] : kind === 'gate' || claudeOn(job));
+
+// The states after a job's reviews: a reviewer without a record of the round reviews it no more.
+const PAST_REVIEWS: readonly string[] = ['preparing_mr', 'ready_for_human_review', 'handed_over', 'pushed'];
+// Whether the job went past its reviews without this reviewer's record of its round (job.iteration): the
+// round is in the detail, and the detail was read past the reviews too (one read before may lack the record).
+function passedOver(job: JobRow, detail: JobDetail | null, kind: Reviewer): boolean {
+  if (detail === null || !PAST_REVIEWS.includes(job.state) || !PAST_REVIEWS.includes(detail.job.state)) {
+    return false;
+  }
+  const round = iterationOf(detail, job.iteration);
+  return round !== null && (round[kind] ?? null) === null;
+}
+
+// A reviewer's step: off; skipped by the gate level, or passed over (passedOver); current while it
+// reviews; stopped at its live stop; done for a clean verdict of the round on display
+// (shownIteration); else waiting, with its latest verdict (round, clean, how many to fix, or failed).
+function reviewerStep(job: JobRow, detail: JobDetail | null, kind: Reviewer): StripStep {
+  const { name, handler } = REVIEWERS[kind];
   const facts = detail?.steps_facts;
-  const handler = kind === 'review' ? 'claude_review' : 'codex_gate';
-  // The facts decide whether the step runs: false is Off; null (the workflow's snapshot or checkpoint,
-  // the gate level could not be read) is not known, and no earlier verdict, phase or the job's classic
-  // claude_review stands in for it. Only a detail without facts falls back on claude_review.
-  const runs = facts !== undefined ? facts.enabled[handler] : kind === 'gate' || job.claude_review !== false;
+  const runs = reviewerRuns(job, detail, kind);
   if (runs === null) {
     return { name, ...UNKNOWN };
   }
@@ -538,6 +561,9 @@ function reviewerStep(job: JobRow, detail: JobDetail | null, kind: 'review' | 'g
   if (active) {
     return { name, state: 'current', note: `round ${job.iteration}` };
   }
+  if (passedOver(job, detail, kind)) {
+    return { name, state: 'done', note: 'Skipped' };
+  }
   const code = job.state === 'needs_human' ? job.stop_code ?? '' : '';
   const own = kind === 'review' ? CLAUDE_STOPS : CODEX_STOPS;
   const ledger = LEDGER_STOPS.includes(code) && verdict === 'fix' && (kind === 'gate' || verdictOf(latest?.gate ?? null) !== 'fix');
@@ -547,6 +573,70 @@ function reviewerStep(job: JobRow, detail: JobDetail | null, kind: 'review' | 'g
   // Done only for a clean verdict of the round on display: while the Implementer is on a newer one
   // (working, paused or stopped in its turn: shownIteration ahead), the last verdict waits for it.
   return { name, state: verdict === 'clean' && latest?.number === shownIteration(job) ? 'done' : 'waiting', note };
+}
+
+const REVIEWER_KINDS: readonly Reviewer[] = ['review', 'gate'];
+// A reviewer's verdict of a round; null without one: no record, or a review that failed.
+function verdictIn(round: IterationRow | undefined, kind: Reviewer): 'clean' | 'fix' | null {
+  const verdict = verdictOf(round?.[kind]);
+  return verdict === 'clean' || verdict === 'fix' ? verdict : null;
+}
+
+// Why a reviewer has no verdict of a round, as far as the page knows: the first reason that applies.
+// The gate level is of the job's last round (job.iteration) alone.
+function noVerdictReason(detail: JobDetail, round: IterationRow, kind: Reviewer): string {
+  const { subject } = REVIEWERS[kind];
+  if (reviewerRuns(detail.job, detail, kind) === false) {
+    return `${subject} is off for this job.`;
+  }
+  if (kind === 'gate') {
+    if (['gate_failed', 'gate_budget'].includes(round.gate_override?.code ?? '')) {
+      return 'The change was accepted without a verdict of the Codex check.';
+    }
+    const level = round.number === detail.job.iteration ? detail.steps_facts?.gate_level : null;
+    if (level === 'none') {
+      return 'The Codex check was skipped: only documents changed.';
+    }
+    if (level === 'light') {
+      return 'The Codex check was skipped: it had already asked for a fix, and a small change gets one round of it.';
+    }
+  }
+  return `${subject} did not run.`;
+}
+
+// The paragraph of "Before you push" (job-delivery.js) when the card has nothing to list: which
+// reviews passed the job's last round that is no quick fix, by that round's verdicts, with when the
+// tests passed (null: no time known); why the other one has no verdict there and when it was last clean;
+// and a quick fix after the round. Calm only when a review passed the round and none asked for a fix.
+// The round is counted back from job.iteration, over the quick fixes of the history alone: the detail
+// leaves out a round whose record is missing, and no earlier round's verdicts stand in for that one's.
+function reviewsParagraph(detail: JobDetail, testsPassedAt: string | null): HTMLElement {
+  const quick = (detail.history ?? []).filter((entry) => entry.event === 'quick_fix').map((entry) => entry.iteration);
+  let number = detail.job.iteration;
+  while (quick.includes(number)) {
+    number -= 1;
+  }
+  const round = iterationOf(detail, number) ?? undefined;
+  const earlier = detail.iterations.filter((iteration) => iteration.number < number).sort((a, b) => a.number - b.number);
+  if (REVIEWER_KINDS.some((kind) => verdictIn(round, kind) === 'fix')) {
+    return el('p', '', 'The last review of this iteration is not clean: its findings are in the Stream.');
+  }
+  const clean = REVIEWER_KINDS.filter((kind) => verdictIn(round, kind) === 'clean');
+  if (round === undefined || clean.length === 0) {
+    const last = earlier.findLast((iteration) => REVIEWER_KINDS.some((kind) => verdictIn(iteration, kind) === 'clean'));
+    return el('p', '', `Neither Claude's review nor the Codex check has passed ${last === undefined ? 'this change' : `the change since round ${last.number}`}.`);
+  }
+  const who = clean.length === 2 ? 'both reviews are' : clean[0] === 'review' ? "Claude's review is" : 'the Codex check is';
+  const sentences = [`Nothing needs your attention: ${who} clean${typeof testsPassedAt === 'string' ? ` and the tests passed at ${clock(testsPassedAt)}` : ''}.`];
+  const missing = REVIEWER_KINDS.find((kind) => !clean.includes(kind));
+  if (missing !== undefined) {
+    const latest = earlier.findLast((iteration) => verdictIn(iteration, missing) !== null);
+    sentences.push(noVerdictReason(detail, round, missing), ...(latest !== undefined && verdictIn(latest, missing) === 'clean' ? [`${REVIEWERS[missing].subject} was clean in round ${latest.number}.`] : []));
+  }
+  if (number < detail.job.iteration) {
+    sentences.push(`The change since round ${number} is a quick fix, which gets no review.`);
+  }
+  return el('p', 'calm', sentences.join(' '));
 }
 
 // Tests: never off (the tests are required: docs/adr/0006's quality floor; the e2e specs when the

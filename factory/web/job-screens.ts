@@ -1225,14 +1225,6 @@ const PROOF_WORDS: Readonly<Record<'tests' | 'e2e', Readonly<Record<CheckProof, 
   e2e: { passed: '', not_required: '', missing: 'No passing e2e run proves the change as it is now.', accepted_failure: 'E2E specs failed; you accepted the failure.' },
 };
 
-// Whether the job's last reviews are clean: Claude's (when it reviews the job) and the gate's (when it ran).
-function reviewsClean(detail: JobDetail): boolean {
-  const last = [...detail.iterations].sort((a, b) => a.number - b.number).at(-1);
-  const review = verdictOf(last?.review);
-  const gate = verdictOf(last?.gate);
-  return last !== undefined && (!claudeOn(detail.job) || review === 'clean') && (gate === 'clean' || gate === null);
-}
-
 // The accepted findings of the job, once each (by trimmed path and problem): the ledger's accepted
 // risks (simplifications aside) and the Codex items an Accept over the gate left unapplied.
 function acceptedFindings(detail: JobDetail): Array<{ id: string | null; path: string; problem: string }> {
@@ -1385,13 +1377,13 @@ const STATE_TEXT = (entry: StateEntry): string => {
     return 'The Implementer finished; the reviews start';
   }
   if (entry.to === 'working' && entry.from === 'awaiting_review') {
-    return 'Codex asked for fixes; back to the Implementer';
+    return 'Back to the Implementer';
   }
   if (entry.to === 'working') {
     return 'The Implementer starts';
   }
   if (entry.to === 'preparing_mr') {
-    return 'Both reviews clean; the MR text is being written';
+    return 'The merge request is being prepared';
   }
   if (entry.to === 'ready_for_human_review') {
     return 'Ready for you';

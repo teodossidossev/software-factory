@@ -284,7 +284,7 @@ function homeCard(job: JobRow, group: HomeGroup): HTMLLIElement {
   item.append(head, el('div', 'title', titleOf(job)), el('div', `say ${step.sayClass}`.trim(), step.say));
   // The rounds always (0 for a job stopped before its first), the cost whenever it is known, $0.00
   // included.
-  const facts = [counted(job.iteration, 'round'), ...(typeof job.cost_usd === 'number' ? [money(job.cost_usd)] : [])];
+  const facts = [counted(job.iteration, 'round'), ...(typeof job.cost_usd === 'number' ? [costWords(job, false)] : [])];
   item.append(el('div', 'meta', facts.join(' · ')));
   const skipped = skippedNote(job).trim();
   if (skipped !== '') {

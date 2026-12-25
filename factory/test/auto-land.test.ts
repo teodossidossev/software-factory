@@ -26,7 +26,7 @@ import { parseRegistry, resolveWorkspace, saveRegistry, type Workspace } from '.
 import type { IdleOutcome, ImplementerSession } from '../src/session.js';
 import { describeEvent, followLines } from '../src/watch.js';
 import {
-  AutoLand, type AutoLandPorts, CANARY_REFUSAL, checkLandingFence, claimLanding, CONTINUES_REFUSAL, landingId, type LandingRecord, listLandings, readLanding,
+  AutoLand, type AutoLandPorts, checkLandingFence, claimLanding, CONTINUES_REFUSAL, landingId, type LandingRecord, listLandings, readLanding,
   writeLanding, CHECK_RETRY_CAP_MS,
 } from '../src/execution/auto-land.js';
 import { EXCLUSIONS, landingEligibility, proofExclusion } from '../src/execution/auto-land-eligibility.js';
@@ -39,6 +39,8 @@ import type { Config } from '../src/config.js';
 import { Execution } from '../src/execution.js';
 import { attachCommandResult, type CommandRun, recordCommandRun } from '../src/execution/test-result-hooks.js';
 import { readyStep } from '../src/execution/workflow-dispatch-adapters.js';
+import { checkpointStore } from '../src/execution/workflow-dispatch-recovery.js';
+import { RECOVER_STARTED } from '../src/execution/workflow-landing-recovery.js';
 import { messageText, mrMessage } from '../src/mr.js';
 import { stateNotifier } from '../src/notify.js';
 import { OutputTail } from '../src/result-evidence.js';
@@ -52,12 +54,16 @@ import { type ResultEvidence, type ResultFinding, type ReviewResult, visualResul
 import { CASE_ROLES, VISUAL_REASONS, type VisualCase, type VisualCaseStatus, visualEvidence, visualFolder } from '../src/visual-result.js';
 import { confirmScreenshots } from '../src/execution/visual-confirm.js';
 import { createHash } from 'node:crypto';
-import { runnerLauncher } from '../src/runner.js';
+import { lockPath, runnerLauncher } from '../src/runner.js';
 import { Setup } from '../src/setup.js';
 import { Stats } from '../src/stats.js';
 import type { TestsRecord } from '../src/test-command.js';
+import { positionOf } from '../src/workflow-checkpoint.js';
+import { workflowSnapshotDigest, type WorkflowSnapshotV1, writeWorkflowSnapshot } from '../src/workflow-snapshot.js';
+import { buildWorkflow } from '../src/workflow.js';
 import { startFakeForge, type FakeForge } from './support/fake-forge.js';
 import { call, FAKE, fakeBwrapBin, newEnv, newRepo, processEnv, putTask as putHarnessTask, reviewScript, runCli, script, serve, stop } from './support/harness.js';
+import { asRunner } from './support/triage-world.js';
 import { archivedMrView } from '../src/dashboard-reads.js';
 import { startAutoLand } from '../src/auto-land-serve.js';
 import { localTime } from '../src/local-time.js';
@@ -128,7 +134,7 @@ function jobOf(extra: Partial<Job> = {}): Job {
   return {
     workspace: WS, ticket: 'SF-1', branch: 'SF-1-x', base: 'main', continues: null, builds_on: null, builds_on_commit: null, base_commit: null, target_commit: null,
     worktree: null, prepared_commit: SHA, mr_attempts: 1, mr_conflict_turn: false, fixes: 0, gate_fixes: 0, gate_tokens: 0, state: 'ready_for_human_review',
-    iteration: 1, session_id: null, mr: null, created_at: T0, updated_at: T0, ...extra,
+    iteration: 1, session_id: null, mr: null, engine: 'workflow', created_at: T0, updated_at: T0, ...extra,
   };
 }
 
@@ -349,7 +355,7 @@ test('eligibility: the opted-in workspace, ready or pushed in the current iterat
   assert.deepEqual(await land.candidates(), []);
 });
 
-test('a job that continues another ticket\'s merge request is not landed: reported once per revision, again for a new iteration', async () => {
+test('a job that continues another ticket\'s merge request is not landed: reported once per revision, again for a new iteration; another job lands beside it', async () => {
   const r = await rig();
   await putTask(r.state, 'SF-1');
   await putJob(r.jobs, jobOf({ continues: 'release' }), READY);
@@ -364,113 +370,16 @@ test('a job that continues another ticket\'s merge request is not landed: report
   await land.pass();
   assert.deepEqual((await autoLandEvents(r.jobs)).map(([action]) => action), ['refused', 'refused']);
   assert.deepEqual((await listLandings(r.state)).records, []);
-});
-
-// The workspace's engine file (src/workspace-engine.ts) in the rig's state directory: switched to workflow by default.
-const ENGINE_FILE = (state: string): string => join(state, 'workspace-engines', `${WS}.json`);
-const WORKFLOW_ENGINE = JSON.stringify({
-  schema_version: 1, workspace: WS, mode: 'workflow', revision: 1,
-  history: [{ mode: 'workflow', revision: 1, at: '2026-12-13T08:00:00.000Z', actor: 'user', via: 'dashboard', canaries: ['SF-8@2026-12-13T07:00:00.000Z', 'SF-9@2026-12-13T07:00:00.000Z'] }],
-});
-async function putEngine(state: string, text = WORKFLOW_ENGINE): Promise<void> {
-  await mkdir(join(state, 'workspace-engines'), { recursive: true });
-  await writeFile(ENGINE_FILE(state), text);
-}
-
-test('a workflow canary of a classic workspace is not landed: reported once per revision; once the engine file says workflow, the next pass lands it', async () => {
-  const r = await rig();
-  await putTask(r.state, 'SF-1');
-  await putJob(r.jobs, jobOf({ canary_revision: 0 }), READY);
-  const land = new Evidenced(r.ports());
-  // No engine file: classic at revision 0.
-  await land.pass();
-  await land.pass();
-  assert.deepEqual(await autoLandEvents(r.jobs), [['refused', CANARY_REFUSAL]]);
-  assert.deepEqual(r.notes, [['refused', CANARY_REFUSAL]]);
-  assert.deepEqual(r.calls, []);
-  assert.deepEqual((await listLandings(r.state)).records, []);
-  assert.equal((await r.jobs.read(WS, 'SF-1'))!.state, 'ready_for_human_review');
-  // The switch, read at the next pass by the same AutoLand (never cached).
-  await putEngine(r.state);
-  await land.pass();
-  const id = landingId({ workspace: WS, ticket: 'SF-1', created_at: T0, iteration: 1, sha: SHA });
-  assert.deepEqual(r.calls, [`create ${id.slice(0, 8)}`, `merge ${SHA.slice(0, 8)}`, 'mark', 'archive']);
-  assert.equal((await readLanding(r.state, id))!.result?.code, 'landed');
-  assert.deepEqual(r.notes.map(([action]) => action), ['refused', 'archived']);
-});
-
-test('a ready job without canary_revision lands beside a waiting canary of its classic workspace', async () => {
-  const r = await rig();
-  await putTask(r.state, 'SF-1');
-  await putJob(r.jobs, jobOf({ canary_revision: 0 }), READY);
+  // It holds up no other job: SF-2, ready later and so after it in the order, lands beside it.
   await putTask(r.state, 'SF-2');
-  // SF-2 is ready later than the canary, so the canary comes first in the order and is passed over.
   await putJob(r.jobs, jobOf({ ticket: 'SF-2', branch: 'SF-2-x' }), [[null, 'starting', 0, T0], ['preparing_mr', 'ready_for_human_review', 1, '2026-12-13T09:50:00.000Z']]);
-  const land = new Evidenced(r.ports());
   assert.deepEqual((await land.candidates()).map((candidate) => candidate.job.ticket), ['SF-2']);
   await land.pass();
   const id = landingId({ workspace: WS, ticket: 'SF-2', created_at: T0, iteration: 1, sha: SHA });
   assert.deepEqual(r.calls, [`create ${id.slice(0, 8)}`, `merge ${SHA.slice(0, 8)}`, 'mark', 'archive']);
   assert.equal((await readLanding(r.state, id))!.key.ticket, 'SF-2');
-  assert.deepEqual(await autoLandEvents(r.jobs), [['refused', CANARY_REFUSAL]]);
+  assert.deepEqual((await autoLandEvents(r.jobs)).map(([action]) => action), ['refused', 'refused']);
   assert.equal((await r.jobs.read(WS, 'SF-1'))!.state, 'ready_for_human_review');
-});
-
-test('an engine file the reader cannot read keeps the canary waiting: not JSON, inconsistent, a link, a folder, unreadable', async () => {
-  const r = await rig();
-  await putTask(r.state, 'SF-1');
-  await putJob(r.jobs, jobOf({ canary_revision: 0 }), READY);
-  const land = new Evidenced(r.ports());
-  const elsewhere = join(await fresh('engine'), 'workflow.json');
-  await writeFile(elsewhere, WORKFLOW_ENGINE);
-  const layouts: Array<[string, () => Promise<void>]> = [
-    ['not JSON', () => putEngine(r.state, '{"mode": "workflow"')],
-    ['inconsistent', () => putEngine(r.state, WORKFLOW_ENGINE.replace('"revision":1,"history"', '"revision":2,"history"'))],
-    ['a link', async () => {
-      await rm(ENGINE_FILE(r.state), { force: true });
-      await symlink(elsewhere, ENGINE_FILE(r.state));
-    }],
-    ['a folder', async () => {
-      await rm(ENGINE_FILE(r.state), { force: true });
-      await mkdir(ENGINE_FILE(r.state));
-    }],
-    ['unreadable', async () => {
-      await rm(ENGINE_FILE(r.state), { recursive: true, force: true });
-      await putEngine(r.state);
-      await chmod(ENGINE_FILE(r.state), 0o000);
-    }],
-  ];
-  for (const [layout, put] of layouts) {
-    await put();
-    await land.pass();
-    assert.deepEqual([layout, r.calls], [layout, []]);
-    assert.deepEqual([layout, (await listLandings(r.state)).records], [layout, []]);
-  }
-  assert.deepEqual(await autoLandEvents(r.jobs), [['refused', CANARY_REFUSAL]]);
-  await chmod(ENGINE_FILE(r.state), 0o600);
-});
-
-test('the claim refuses a canary whose workspace went back to classic between the eligibility and the claim', async () => {
-  const r = await rig();
-  await putTask(r.state, 'SF-1');
-  await putJob(r.jobs, jobOf({ canary_revision: 0 }), READY);
-  await putEngine(r.state);
-  const land = new Evidenced(r.ports({
-    locks: {
-      locked: async (work) => {
-        // A rollback to classic lands between the eligibility and the lock.
-        await rm(ENGINE_FILE(r.state), { force: true });
-        return work();
-      },
-      gitLocked: (_name, work) => work(),
-    },
-  }));
-  await land.pass();
-  assert.deepEqual((await listLandings(r.state)).records, []);
-  assert.deepEqual(r.calls, []);
-  // The next pass finds it waiting and reports it once.
-  await land.pass();
-  assert.deepEqual(await autoLandEvents(r.jobs), [['refused', CANARY_REFUSAL]]);
 });
 
 test('landingEligibility: each exclusion in the user\'s words (the landing id when the prepared commit is valid), none for a closed MR or an existing record, refused for continues, eligible with its readiness; read only', async () => {
@@ -539,18 +448,18 @@ async function putVisual(jobs: JobStore, job: Job, attempt: string, statuses: re
   return createHash('sha256').update(await readFile(path)).digest('hex');
 }
 
-test('SF-397: paired screenshots with differences keep a workflow job from landing until the user confirms the current result (right before the evidence proof); equal or failed captures, none and a classic run are unaffected; an unreadable one is missing proof', async () => {
+test('SF-397: paired screenshots with differences keep a job from landing until the user confirms the current result (right before the evidence proof); equal or failed captures and none are unaffected; an unreadable one is missing proof', async () => {
   const r = await rig();
   const ports = { ...r.ports(), evidence: async (): Promise<string | undefined> => undefined };
   const id = landingId({ workspace: WS, ticket: 'SF-1', created_at: T0, iteration: 1, sha: SHA });
-  const job = jobOf({ engine: 'workflow' });
+  const job = jobOf();
   const locks = { locked: <T>(work: () => Promise<T>): Promise<T> => work() };
-  const reset = async (current: Job = job): Promise<void> => {
+  const reset = async (): Promise<void> => {
     await rm(r.jobs.dir(WS, 'SF-1'), { recursive: true, force: true });
     await putTask(r.state, 'SF-1');
-    await putJob(r.jobs, current, READY);
+    await putJob(r.jobs, job, READY);
   };
-  const answer = (over: Partial<typeof ports> = {}, current: Job = job): Promise<unknown> => landingEligibility({ ...ports, ...over }, current, r.workspace);
+  const answer = (over: Partial<typeof ports> = {}): Promise<unknown> => landingEligibility({ ...ports, ...over }, job, r.workspace);
   const eligible = { kind: 'eligible', id, sha: SHA, readyAt: '2026-12-13T09:30:00.000Z' };
   const unconfirmed = { kind: 'excluded', id, reason: 'The screenshots differ: confirm them on the job page.' };
   // None, equal only, failed only: no word of the screenshots.
@@ -568,8 +477,6 @@ test('SF-397: paired screenshots with differences keep a workflow job from landi
   await putTask(r.state, 'SF-1', 'lands_after: [SF-9]\n');
   assert.deepEqual(await answer({ dependencyStates: async (refs) => refs.map((ref) => ({ ...ref, state: 'pushed' as const })) }), { kind: 'excluded', id, reason: EXCLUSIONS.landsAfter });
   await putTask(r.state, 'SF-1');
-  // A classic run is unaffected by the same file.
-  assert.deepEqual(await answer({}, jobOf()), eligible);
   // The confirmation of the current result lands it.
   await confirmScreenshots({ store: { jobs: r.jobs }, locks }, WS, 'SF-1', first, 'dashboard');
   assert.deepEqual(await answer(), eligible);
@@ -1042,6 +949,30 @@ function storePort(jobs: JobStore, notes: Array<string | undefined>): JobStorePo
 
 const locks: LockPort = { locked: (work) => work(), gitLocked: (_name, work) => work(), lockProc: undefined };
 
+// The frozen run of a written job, at the end of its flow: a workflow with a Fix step and the Commit, its checkpoint at the
+// Commit, which passed.
+async function putRun(jobs: JobStore, job: Job): Promise<void> {
+  const dir = jobs.dir(job.workspace, job.ticket);
+  const { workflow } = buildWorkflow('mini', JSON.stringify({
+    schema_version: 1, id: 'mini', limits: { iterations: null, cost_usd: null, codex_tokens: null }, facts: ['fix_due'],
+    bindings: {
+      executors: { claude: { kind: 'agent', handler: 'claude' }, builtin: { kind: 'builtin', handler: 'builtin' } },
+      actions: { fix: { executor: 'claude', handler: 'fix' }, commit: { executor: 'builtin', handler: 'commit' } },
+    },
+    flow: { id: 'job', kind: 'sequential', children: [{ id: 'fix', executor: 'claude', action: 'fix', when: { fact: 'fix_due', equals: true } }, { id: 'commit', executor: 'builtin', action: 'commit' }] },
+  }));
+  const payload: WorkflowSnapshotV1 = { schema_version: 1, template_id: 'mini', workflow, required_check_ids: [], floor_gaps: [], command_fingerprints: {} };
+  await writeWorkflowSnapshot(dir, Buffer.from(`${JSON.stringify({ digest: workflowSnapshotDigest(payload), payload }, null, 2)}\n`));
+  const settings = { config: { stateDir: join(dir, '..', '..', '..') } } as unknown as SettingsPort; // <state>/jobs/<workspace>/<ticket>
+  await asRunner(dir, async () => {
+    const store = await checkpointStore({ store: storePort(jobs, []), locks, settings }, job);
+    const usage = { claude_usd: { total: 0, complete: true }, codex_tokens: { total: 0, complete: true } };
+    const begun = await store.initialize({ stepId: 'commit', attempt: null, iterations: 1, edgeUses: {} }, { facts: {}, results: {}, usage, now: 0, edgeCapSettings: {} });
+    const { position } = await store.beginAttempt(positionOf(begun), T0, []);
+    await store.completeAttempt({ stepId: 'commit', attempt: position.attempt!, status: 'pass', findings: [] }, {});
+  });
+}
+
 // A forge whose merge request #7 answers with state.
 const fakeForge = (state: 'open' | 'closed' | 'merged'): Forge => ({ kind: 'github', name: 'GitHub', status: async () => ({ number: 7, url: MR.url, state, draft: false, mergeable: true }) }) as unknown as Forge;
 
@@ -1066,6 +997,8 @@ async function recoveryRig(readme?: string): Promise<RecoveryRig> {
   await mkdir(join(state, 'worktrees', WS), { recursive: true });
   const job = jobOf({ state: 'pushed', mr: MR, prepared_commit: w.sha, base_commit: git(w.repo, 'rev-parse', 'main').trim() });
   await jobs.write(job);
+  await putRun(jobs, job);
+  assert.ok('held' in (await tryLock(lockPath(jobs.dir(WS, 'SF-1')))), 'this process is the job\'s runner'); // to the end of the test file
   const key = { workspace: WS, ticket: 'SF-1', created_at: T0, iteration: 1, sha: w.sha };
   const id = landingId(key);
   await writeLanding(state, id, {
@@ -1108,7 +1041,7 @@ test('recovery with an unchanged base: the worktree back on the pushed commit, t
   // A second request of the same landing, once dispatched (the job left pushed), is refused; another landing's on a working job too.
   await assert.rejects(x.recovery.recoverInRunner(WS, 'SF-1', { landing_id: x.id, fix: 'again' }), (error: unknown) => error instanceof FactoryError && error.code === 'landing_recovered');
   assert.throws(() => x.recovery.check(job, 'f'.repeat(64)), (error: unknown) => error instanceof FactoryError && error.code === 'invalid_state');
-  // Still pushed with the record (cut off before the dispatch): taken up again.
+  // Still pushed with the record (cut off before the dispatch): this check lets it through, the landing's record decides in the runner.
   x.recovery.check({ ...job, state: 'pushed' }, x.id);
 });
 
@@ -1195,22 +1128,16 @@ function assertKeptOnPushedPath(x: RecoveryRig, job: Job): void {
   assert.deepEqual(x.fixes, []);
 }
 
-test('a merge conflict turn whose runner ended (sf serve restarted), or that undid the merge itself: the merge aborted, the job stopped with mr_conflict, still on the pushed branch\'s path', async () => {
+test('a merge conflict turn that undid the merge itself: nothing is published, the job stopped with mr_conflict, still on the pushed branch\'s path, the Fix\'s kept text gone', async () => {
   const x = await recoveryRig('hello from the branch\n');
   x.w.moveMain('README.md', 'hello from main\n');
   await x.recovery.recoverInRunner(WS, 'SF-1', { landing_id: x.id, fix: 'Fix.' });
-  await x.recovery.orphaned((await x.jobs.read(WS, 'SF-1'))!);
+  git(x.worktree, 'merge', '--abort'); // the turn's own: no merge in progress at its end
+  const job = (await x.jobs.read(WS, 'SF-1'))!;
+  assert.equal(await x.recovery.inMergeConflict(job, x.worktree), true);
+  await x.recovery.mergeConflictIdle(job, { cwd: x.worktree } as Live, { ok: true } as IdleOutcome);
   assertKeptOnPushedPath(x, (await x.jobs.read(WS, 'SF-1'))!);
   await assert.rejects(readFile(join(x.jobs.dir(WS, 'SF-1'), LANDING_FIX_FILE)), { code: 'ENOENT' });
-  // A turn that ran git merge --abort itself: no merge in progress at its end, so nothing is published.
-  const y = await recoveryRig('hello from the branch\n');
-  y.w.moveMain('README.md', 'hello from main\n');
-  await y.recovery.recoverInRunner(WS, 'SF-1', { landing_id: y.id, fix: 'Fix.' });
-  git(y.worktree, 'merge', '--abort');
-  const job = (await y.jobs.read(WS, 'SF-1'))!;
-  assert.equal(await y.recovery.inMergeConflict(job, y.worktree), true);
-  await y.recovery.mergeConflictIdle(job, { cwd: y.worktree } as Live, { ok: true } as IdleOutcome);
-  assertKeptOnPushedPath(y, (await y.jobs.read(WS, 'SF-1'))!);
 });
 
 for (const { file, title } of [
@@ -1280,39 +1207,38 @@ test('finishMerge: the Fix goes on over a merge the conflict turn\'s end committ
   assert.equal(await x.recovery.finishMerge(done), false);
 });
 
-test('a recovery cut off between its metadata and the Fix\'s dispatch: the job still pushed is taken up again once (its unpushed merge undone), and sf serve dispatches again instead of counting it recovered', async () => {
+test('a recovery cut off between its take-back and the Fix\'s dispatch: sf serve dispatches the job still pushed again instead of counting it recovered, and the runner refuses it (workflow_recovery_invalid), its unpushed merge left; one whose Fix was dispatched is counted recovered', async () => {
   const x = await recoveryRig();
   const main = x.w.moveMain('other.txt', 'other\n');
-  // The cut: the worktree attached with the merge committed on the branch, job.json holding this landing's record, still pushed.
+  // The cut: the take-back marked on the landing's record, the worktree attached with the merge committed on the branch, the job still pushed.
+  const record = (await readLanding(x.state, x.id))!;
+  await writeLanding(x.state, x.id, { ...record, steps: { [RECOVER_STARTED]: 1 } });
   git(x.w.repo, 'fetch', '-q', 'origin');
   git(x.w.repo, 'worktree', 'add', '-q', x.worktree, 'SF-1-x');
   git(x.worktree, 'merge', '-q', '--no-ff', '--no-edit', main);
   const stale = git(x.worktree, 'rev-parse', 'HEAD').trim();
-  const pushed = (await x.jobs.read(WS, 'SF-1'))!;
-  const cut: Job = { ...pushed, worktree: x.worktree, prepared_commit: null, base_commit: main, landing_recovery: { landing_id: x.id, pushed_sha: x.w.sha, base_sha: main, fix_parent_sha: stale, mr: { host: MR.host, number: MR.number, url: MR.url } } };
-  await x.jobs.write(cut);
+  const cut = (await x.jobs.read(WS, 'SF-1'))!;
   // sf serve: still pushed, so not counted as recovered: dispatched again with the kept Fix.
   const r = await rig();
   const dispatched: Array<{ landing_id: string; fix: string }> = [];
-  const record = (await readLanding(x.state, x.id))!;
-  await writeLanding(r.state, x.id, record);
+  const passOver = (jobs: JobStore): Promise<void> => new Evidenced(r.ports({ jobs, recover: async (_w, _t, request) => void dispatched.push(request) })).pass();
+  await writeLanding(r.state, x.id, (await readLanding(x.state, x.id))!);
   await writeFile(join(r.state, 'auto-land', `${x.id}.json.fix`), 'The kept Fix.');
-  await new Evidenced(r.ports({ jobs: x.jobs, recover: async (_w, _t, request) => void dispatched.push(request) })).pass();
+  await passOver(x.jobs);
   assert.deepEqual(dispatched, [{ landing_id: x.id, fix: 'The kept Fix.' }]);
   assert.equal((await readLanding(r.state, x.id))!.result?.code, 'recovery');
-  // The runner takes it up: the unpushed merge undone, the attempt run again, the Fix sent once from pushed.
+  // The runner refuses it before anything changes: no Fix sent, the job and the merge on the branch as the cut left them.
   x.recovery.check(cut, x.id);
-  await x.recovery.recoverInRunner(WS, 'SF-1', { landing_id: x.id, fix: 'The kept Fix.' });
-  const job = (await x.jobs.read(WS, 'SF-1'))!;
-  assert.deepEqual(x.fixes, [{ content: 'The kept Fix.', state: 'pushed' }]);
-  assert.equal(job.state, 'working');
-  assert.deepEqual(git(x.worktree, 'rev-list', '--parents', '-n', '1', 'HEAD').trim().split(' ').slice(1), [x.w.sha, main]);
-  assert.equal(job.landing_recovery?.fix_parent_sha, git(x.worktree, 'rev-parse', 'HEAD').trim());
+  await assert.rejects(x.recovery.recoverInRunner(WS, 'SF-1', { landing_id: x.id, fix: 'The kept Fix.' }), (error: unknown) => error instanceof FactoryError && error.code === 'workflow_recovery_invalid');
+  assert.deepEqual([await x.jobs.read(WS, 'SF-1'), git(x.worktree, 'rev-parse', 'HEAD').trim(), x.fixes], [cut, stale, []]);
   // Dispatched: the job left pushed; a second request of the landing is refused, and sf serve counts it recovered.
-  assert.throws(() => x.recovery.check(job, x.id), (error: unknown) => error instanceof FactoryError && error.code === 'landing_recovered');
-  await writeLanding(r.state, x.id, record);
-  await new Evidenced(r.ports({ jobs: x.jobs, recover: async (_w, _t, request) => void dispatched.push(request) })).pass();
-  assert.equal(dispatched.length, 1);
+  const y = await recoveryRig();
+  await y.recovery.recoverInRunner(WS, 'SF-1', { landing_id: y.id, fix: 'The Fix.' });
+  const job = (await y.jobs.read(WS, 'SF-1'))!;
+  assert.throws(() => y.recovery.check(job, y.id), (error: unknown) => error instanceof FactoryError && error.code === 'landing_recovered');
+  await writeLanding(r.state, y.id, (await readLanding(y.state, y.id))!);
+  await passOver(y.jobs);
+  assert.deepEqual([(await readLanding(r.state, y.id))!.result?.code, dispatched.length], ['recovery', 1]);
 });
 
 test('recovery refuses stale tips and another run, before anything changes', async () => {
@@ -1572,10 +1498,10 @@ test('evidence on real records: a proved pass and a recorded Accept of a proved 
     await jobs.writeTests(WS, 'SF-1', 1, { ...(await jobs.readTests(WS, 'SF-1', 1))!, outcome: 'accepted_failing', accepted_at: '2026-12-13T09:12:00.000Z', accepted_from: 'failed' });
   }), undefined);
   // What proved the tests (the Merge request screen's fallback reads it): a pass, or the Accept of a
-  // proved failure, said by the unified result that proves it even with no classic record to read.
-  const provedOf = async (setup: (jobs: JobStore, job: Job) => Promise<void>, engine?: 'workflow'): Promise<unknown> => {
+  // proved failure, said by the unified result that proves it.
+  const provedOf = async (setup: (jobs: JobStore, job: Job) => Promise<void>): Promise<unknown> => {
     const r = await rig(w.repo);
-    const job = jobOf({ prepared_commit: w.sha, worktree: '/wt/SF-1', ...(engine === undefined ? {} : { engine }) });
+    const job = jobOf({ prepared_commit: w.sha, worktree: '/wt/SF-1' });
     await r.jobs.write(job);
     await putIteration(r.jobs, 'SF-1', 1, tree);
     await setup(r.jobs, job);
@@ -1585,13 +1511,10 @@ test('evidence on real records: a proved pass and a recorded Accept of a proved 
     await putTests(jobs, job, testsRecord(tree, { outcome: 'failed', exit_code: 1 }));
     await jobs.writeTests(WS, 'SF-1', 1, { ...(await jobs.readTests(WS, 'SF-1', 1))!, outcome: 'accepted_failing', accepted_at: '2026-12-13T09:12:00.000Z', accepted_from: 'failed' });
   };
-  // Each with the end of the run that proves it: the classic record's, or the unified result's (the
-  // workflow engine reads no classic record for it).
+  // Each with the end of the run that proves it, the unified result's.
   const END = '2026-12-13T09:11:00.000Z';
   assert.deepEqual(await provedOf((jobs, job) => putTests(jobs, job, testsRecord(tree))), { accepted: false, ended_at: END });
-  assert.deepEqual(await provedOf((jobs, job) => putTests(jobs, job, testsRecord(tree)), 'workflow'), { accepted: false, ended_at: END });
   assert.deepEqual(await provedOf(acceptedFailure), { accepted: true, ended_at: END });
-  assert.deepEqual(await provedOf(acceptedFailure, 'workflow'), { accepted: true, ended_at: END });
   assert.match(((await provedOf(async () => undefined)) as { gap: string }).gap, /^the test command has no proved pass/);
   const unavailable = { outcome: 'unavailable' as const, exit_code: 127, reason: 'the command was not found (exit 127)' };
   assert.match((await evidenceOf(async (jobs, job) => {
@@ -1662,7 +1585,7 @@ async function acceptedGate(code: string, ledger: LedgerEntry[], items: ReviewIt
   await putTask(w.repo, 'SF-1');
   const r = await rig(w.repo);
   r.workspace.testCommand = COMMAND;
-  const reviewed = jobOf({ engine: 'workflow', iteration: 3, prepared_commit: null, worktree: '/wt/SF-1', state: 'awaiting_review' });
+  const reviewed = jobOf({ iteration: 3, prepared_commit: null, worktree: '/wt/SF-1', state: 'awaiting_review' });
   await r.jobs.write(reviewed);
   await putIteration(r.jobs, 'SF-1', 3, tree);
   await putResult(r.jobs, 'SF-1', 3, 'claude_review', 'pass');
@@ -1776,7 +1699,7 @@ test('auto_land: an Accept at each gate stop takes the identity from the verdict
   await assertRefused(failed, 'gate_failed', 'the gate of the iteration has no clean result');
 });
 
-// --- A change reviewed on an older main, and the classic records' own proof ----------------------------------
+// --- A change reviewed on an older main, and the proof of its commands ---------------------------------------
 
 const E2E_COMMAND = 'npm run e2e';
 
@@ -1806,8 +1729,8 @@ async function movedMain(): Promise<{ w: Awaited<ReturnType<typeof world>>; base
   return { w, base, tree, target, prepared, changed, spaced };
 }
 
-// The test and e2e records as the classic steps leave them: a pass on the tree with the command and its embedded output,
-// each unified result without an evidence file (evidence: []); the e2e record names its tree only in its attachment.
+// The test and e2e records as their steps leave them: a pass with the command and its embedded output; the test's names its
+// tree, the e2e's only in its attachment.
 const testsPass = (tree: string, extra: Partial<TestsRecord> = {}): TestsRecord => testsRecord(tree, { output: 'ok 1\n', ...extra });
 const e2ePass = (extra: Partial<TestsRecord> = {}): TestsRecord & { ports: number[]; failed_tests: string[] } => ({
   command: E2E_COMMAND, started_at: '2026-12-13T09:12:00.000Z', ended_at: '2026-12-13T09:14:00.000Z', duration_ms: 120_000, exit_code: 0, timed_out: false, outcome: 'passed',
@@ -1816,7 +1739,7 @@ const e2ePass = (extra: Partial<TestsRecord> = {}): TestsRecord & { ports: numbe
 
 interface Moved { r: Rig; job: Job; logged: string[]; land: AutoLand }
 
-// A ready classic job of the moved world on a fresh rig, both commands configured: prepared on target as the commit given,
+// A ready job of the moved world on a fresh rig, both commands configured: prepared on target as the commit given,
 // reviewed on base (the meta's base_commit unless base is null) with a clean Claude review, its records put by setup.
 async function movedJob(m: Awaited<ReturnType<typeof movedMain>>, prepared: string, setup: (jobs: JobStore, job: Job) => Promise<void>, extra: Partial<Job> = {}, base: string | null = m.base): Promise<Moved> {
   const r = await rig(m.w.repo);
@@ -1831,47 +1754,43 @@ async function movedJob(m: Awaited<ReturnType<typeof movedMain>>, prepared: stri
   return { r, job, logged, land: new AutoLand(r.ports({ log: (line) => logged.push(line), remoteTip: async () => prepared })) };
 }
 
-// The classic records of a clean run: the tests and the e2e passes as the classic steps leave them.
-const classicPasses = (tree: string) => async (jobs: JobStore, job: Job): Promise<void> => {
-  await putCommand(jobs, job, 'tests', testsPass(tree), tree, undefined);
-  await putCommand(jobs, job, 'e2e', e2ePass(), tree, undefined);
+// The runs of a clean job: the tests and the e2e passed on the tree, each with its output as its result's evidence file.
+const bothPass = (tree: string) => async (jobs: JobStore, job: Job): Promise<void> => {
+  await putCommand(jobs, job, 'tests', testsPass(tree), tree, 'ok 1\n');
+  await putCommand(jobs, job, 'e2e', e2ePass(), tree, '  ✓ the feature (1 spec)\n');
 };
 
-test('auto_land: a classic job reviewed on an older main lands when its prepared diff is the reviewed change, its test and e2e passes proved by their classic records and embedded output with evidence: []', async () => {
+test('auto_land: a job reviewed on an older main lands when its prepared diff is the reviewed change, its test and e2e passes proved on the reviewed tree by their results\' evidence files', async () => {
   const m = await movedMain();
   assert.notEqual(git(m.w.repo, 'rev-parse', `${m.prepared}^{tree}`).trim(), m.tree, 'main moved: the trees differ');
   assert.notEqual(m.base, m.target);
-  const { r, job, logged, land } = await movedJob(m, m.prepared, classicPasses(m.tree));
-  // The unified results keep no evidence file: only the classic records prove the runs.
+  const { r, job, logged, land } = await movedJob(m, m.prepared, bothPass(m.tree));
   for (const check of ['tests', 'e2e'] as const) {
     const attempt = (await r.jobs.readTests(WS, 'SF-1', 1, check))!.workflow_result!.attempt;
-    assert.deepEqual((await readCommandAttempt(r.jobs, job, check, 1, attempt))?.evidence, [], check);
+    assert.deepEqual((await readCommandAttempt(r.jobs, job, check, 1, attempt))?.evidence.map((one) => one.kind), ['log'], check);
   }
   assert.equal((await r.jobs.readTests(WS, 'SF-1', 1, 'e2e'))!.tree, undefined, 'the e2e record names its tree in its attachment only');
   await land.pass();
   const id = landingId({ workspace: WS, ticket: 'SF-1', created_at: T0, iteration: 1, sha: m.prepared });
   assert.deepEqual(r.calls, [`create ${id.slice(0, 8)}`, `merge ${m.prepared.slice(0, 8)}`, 'mark', 'archive'], logged.join('\n'));
   assert.deepEqual(logged, []);
-  // A job pinned to classic (a quick fix) on the workflow engine is classic too.
-  const pinned = await movedJob(m, m.prepared, classicPasses(m.tree), { engine: 'workflow', workflow_superseded: 'quick_fix' });
-  assert.equal(await pinned.land.evidence(pinned.job, pinned.r.workspace, m.prepared), undefined);
-  // An e2e output of whitespace alone is still output: it proves the run as its evidence file would.
+  // An e2e output of whitespace alone is still output: its evidence file proves the run.
   const blank = await movedJob(m, m.prepared, async (jobs, job) => {
-    await putCommand(jobs, job, 'tests', testsPass(m.tree), m.tree, undefined);
-    await putCommand(jobs, job, 'e2e', e2ePass({ output: ' \n\t\n' }), m.tree, undefined);
+    await putCommand(jobs, job, 'tests', testsPass(m.tree), m.tree, 'ok 1\n');
+    await putCommand(jobs, job, 'e2e', e2ePass({ output: ' \n\t\n' }), m.tree, ' \n\t\n');
   });
   assert.equal(await blank.land.evidence(blank.job, blank.r.workspace, m.prepared), undefined);
 });
 
-test('auto_land: a classic job whose test and e2e passed on the prepared commit\'s tree (test_merged) lands that commit, the e2e tree from its attachment alone, evidence: []; on the workflow engine a pass there with its evidence file lands, an Accept there alone does not', async () => {
+test('auto_land: a job whose test and e2e passed on the prepared commit\'s tree (test_merged) lands that commit, the e2e tree from its attachment alone, each with its evidence file; an Accept there alone does not', async () => {
   const m = await movedMain();
   const preparedTree = git(m.w.repo, 'rev-parse', `${m.prepared}^{tree}`).trim();
   assert.notEqual(preparedTree, m.tree, 'main moved: the trees differ');
-  const { r, job, logged, land } = await movedJob(m, m.prepared, classicPasses(preparedTree));
+  const { r, job, logged, land } = await movedJob(m, m.prepared, bothPass(preparedTree));
   for (const check of ['tests', 'e2e'] as const) {
     const record = (await r.jobs.readTests(WS, 'SF-1', 1, check))!;
     assert.equal(record.workflow_result!.tree, preparedTree, check);
-    assert.deepEqual((await readCommandAttempt(r.jobs, job, check, 1, record.workflow_result!.attempt))?.evidence, [], check);
+    assert.deepEqual((await readCommandAttempt(r.jobs, job, check, 1, record.workflow_result!.attempt))?.evidence.map((one) => one.kind), ['log'], check);
   }
   assert.equal((await r.jobs.readTests(WS, 'SF-1', 1, 'tests'))!.tree, preparedTree);
   assert.equal((await r.jobs.readTests(WS, 'SF-1', 1, 'e2e'))!.tree, undefined, 'the e2e record names its tree in its attachment only');
@@ -1882,24 +1801,15 @@ test('auto_land: a classic job whose test and e2e passed on the prepared commit\
   assert.deepEqual(logged, []);
   // Each check proved on either eligible tree: the test on the reviewed tree, the e2e on the prepared one.
   const mixed = await movedJob(m, m.prepared, async (jobs, job) => {
-    await putCommand(jobs, job, 'tests', testsPass(m.tree), m.tree, undefined);
-    await putCommand(jobs, job, 'e2e', e2ePass(), preparedTree, undefined);
+    await putCommand(jobs, job, 'tests', testsPass(m.tree), m.tree, 'ok 1\n');
+    await putCommand(jobs, job, 'e2e', e2ePass(), preparedTree, 'ok 1\n');
   });
   assert.equal(await mixed.land.evidence(mixed.job, mixed.r.workspace, m.prepared), undefined);
-  // The workflow engine's unified results prove a pass on the prepared commit's tree too (a run on the
-  // merge), with a readable evidence file: it lands.
-  const workflow = await movedJob(m, m.prepared, async (jobs, job) => {
-    await putCommand(jobs, job, 'tests', testsPass(preparedTree), preparedTree, 'ok 1\n');
-    await putCommand(jobs, job, 'e2e', e2ePass(), preparedTree, 'ok 1\n');
-  }, { engine: 'workflow' });
-  assert.equal(await workflow.land.evidence(workflow.job, workflow.r.workspace, m.prepared), undefined);
-  await workflow.land.pass();
-  assert.deepEqual(workflow.r.calls, [`create ${id.slice(0, 8)}`, `merge ${m.prepared.slice(0, 8)}`, 'mark', 'archive'], workflow.logged.join('\n'));
-  // Without its evidence file, it does not.
+  // A pass there without its evidence file does not land.
   const unread = await movedJob(m, m.prepared, async (jobs, job) => {
     await putCommand(jobs, job, 'tests', testsPass(preparedTree), preparedTree, undefined);
     await putCommand(jobs, job, 'e2e', e2ePass(), preparedTree, 'ok 1\n');
-  }, { engine: 'workflow' });
+  });
   assert.equal(await unread.land.evidence(unread.job, unread.r.workspace, m.prepared), 'the test command\'s evidence cannot be read');
   // The user's Accept of a failure counts on the reviewed tree only: one on the prepared tree alone leaves the job unlanded.
   const accepted = await movedJob(m, m.prepared, async (jobs, job) => {
@@ -1907,7 +1817,7 @@ test('auto_land: a classic job whose test and e2e passed on the prepared commit\
     const failed = (await jobs.readTests(job.workspace, job.ticket, job.iteration))!;
     await jobs.writeTests(job.workspace, job.ticket, job.iteration, { ...failed, outcome: 'accepted_failing', accepted_at: '2026-12-13T09:20:00.000Z', accepted_from: 'failed' });
     await putCommand(jobs, job, 'e2e', e2ePass(), preparedTree, 'ok 1\n');
-  }, { engine: 'workflow' });
+  });
   assert.match((await accepted.land.evidence(accepted.job, accepted.r.workspace, m.prepared)) ?? '', /^the test command has no proved pass \(/);
   await accepted.land.pass();
   assert.deepEqual(accepted.r.calls, []);
@@ -1942,9 +1852,9 @@ test('auto_land: a submodule pointer counts in both changes, whatever the checko
   git(repo, 'config', 'submodule.sub.ignore', 'all');
   assert.equal(await readFile(join(repo, '.gitmodules'), 'utf8'), gitmodules);
   const sub = { ...m, base, target, tree: git(repo, 'rev-parse', `${reviewed}^{tree}`).trim() };
-  const refused = await movedJob(sub, otherPointer, classicPasses(sub.tree));
+  const refused = await movedJob(sub, otherPointer, bothPass(sub.tree));
   assert.equal(await refused.land.evidence(refused.job, refused.r.workspace, otherPointer), 'the prepared change differs from the reviewed change');
-  const same = await movedJob(sub, prepared, classicPasses(sub.tree));
+  const same = await movedJob(sub, prepared, bothPass(sub.tree));
   assert.equal(await same.land.evidence(same.job, same.r.workspace, prepared), undefined);
 });
 
@@ -2010,12 +1920,12 @@ test('auto_land: a change that Git alone moved onto the new main lands, though m
     const extra = await commitOn(repo, m.target, more);
     git(repo, 'checkout', '-q', 'main');
     assert.notEqual(git(repo, 'rev-parse', `${prepared}^{tree}`).trim(), m.tree, what); // else it lands as the reviewed tree itself
-    const picked = await movedJob(m, prepared, classicPasses(m.tree));
+    const picked = await movedJob(m, prepared, bothPass(m.tree));
     assert.equal(await picked.land.evidence(picked.job, picked.r.workspace, prepared), undefined, what);
     await picked.land.pass();
     const id = landingId({ workspace: WS, ticket: 'SF-1', created_at: T0, iteration: 1, sha: prepared });
     assert.deepEqual([picked.r.calls, picked.logged], [[`create ${id.slice(0, 8)}`, `merge ${prepared.slice(0, 8)}`, 'mark', 'archive'], []], what);
-    const changed = await movedJob(m, extra, classicPasses(m.tree));
+    const changed = await movedJob(m, extra, bothPass(m.tree));
     assert.equal(await changed.land.evidence(changed.job, changed.r.workspace, extra), DIFFERS, what);
     await changed.land.pass();
     assert.deepEqual([changed.r.calls, (await listLandings(changed.r.state)).records], [[], []], what);
@@ -2031,7 +1941,7 @@ test('auto_land: a prepared commit that holds the resolution of a conflict betwe
   for (const line of ['main\nreviewed', 'reviewed']) {
     const resolved = await commitOn(repo, m.target, { 'list.txt': numbered({ 5: line }) });
     git(repo, 'checkout', '-q', 'main');
-    const { r, job, logged, land } = await movedJob(m, resolved, classicPasses(m.tree));
+    const { r, job, logged, land } = await movedJob(m, resolved, bothPass(m.tree));
     assert.equal(await land.evidence(job, r.workspace, resolved), DIFFERS);
     await land.pass();
     assert.deepEqual([r.calls, logged, (await listLandings(r.state)).records], [[], [`${WS}/SF-1: not landed by itself: ${DIFFERS}.`], []]);
@@ -2042,7 +1952,7 @@ test('auto_land: asked twice about a moved change, the checkout keeps the object
   const { m, repo, reviewed } = await besideLine();
   const prepared = pickOnto(repo, m.target, reviewed);
   git(repo, 'checkout', '-q', 'main');
-  const { r, job, land } = await movedJob(m, prepared, classicPasses(m.tree));
+  const { r, job, land } = await movedJob(m, prepared, bothPass(m.tree));
   const { objects: _before, ...before } = checkoutState(repo);
   assert.equal(await land.evidence(job, r.workspace, prepared), undefined);
   const first = checkoutState(repo);
@@ -2057,7 +1967,7 @@ test('auto_land: a Git that does not know the merge, is stopped in it, cannot wr
   const { m, repo, reviewed } = await besideLine();
   const prepared = pickOnto(repo, m.target, reviewed);
   git(repo, 'checkout', '-q', 'main');
-  const { r, job, land } = await movedJob(m, prepared, classicPasses(m.tree));
+  const { r, job, land } = await movedJob(m, prepared, bothPass(m.tree));
   const real = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim();
   const path = process.env.PATH;
   // The last call before the one that cannot start takes the execute permission off the only git on
@@ -2079,7 +1989,7 @@ test('auto_land: a Git that does not know the merge, is stopped in it, cannot wr
   assert.equal(await land.evidence(job, r.workspace, prepared), undefined);
 });
 
-test('auto_land: a changed prepared diff, a missing object or base, a failed, missing or outputless run, a wrong tree and a stale command each leave the classic job ready with no claim, their reason logged once', async () => {
+test('auto_land: a changed prepared diff, a missing object or base, a failed, missing or outputless run, a wrong tree and a stale command each leave the job ready with no claim, their reason logged once', async () => {
   const m = await movedMain();
   const missingTarget = 'f'.repeat(40);
   const preparedTree = git(m.w.repo, 'rev-parse', `${m.prepared}^{tree}`).trim();
@@ -2088,62 +1998,65 @@ test('auto_land: a changed prepared diff, a missing object or base, a failed, mi
   // A test record on one tree whose attachment names another (the step's writer drops such a tree: a record edited or
   // left by an older factory), the e2e passed on the reviewed tree.
   const splitTests = (recordTree: string, attachedTree: string) => async (jobs: JobStore, job: Job): Promise<void> => {
-    await putCommand(jobs, job, 'tests', testsPass(recordTree), recordTree, undefined);
+    await putCommand(jobs, job, 'tests', testsPass(recordTree), recordTree, 'ok 1\n');
     const record = (await jobs.readTests(WS, 'SF-1', 1, 'tests'))!;
     await jobs.writeTests(WS, 'SF-1', 1, { ...record, workflow_result: { ...record.workflow_result!, tree: attachedTree } }, 'tests');
-    await putCommand(jobs, job, 'e2e', e2ePass(), m.tree, undefined);
+    await putCommand(jobs, job, 'e2e', e2ePass(), m.tree, 'ok 1\n');
   };
+  const unproved = (check: 'test' | 'e2e'): string => `the ${check} command has no proved pass (no_reusable_pass)`;
   const cases: Array<[string, () => Promise<Moved>]> = [
-    ['the prepared change differs from the reviewed change', () => movedJob(m, m.changed, classicPasses(m.tree))],
-    ['the prepared change differs from the reviewed change', () => movedJob(m, m.spaced, classicPasses(m.tree))],
-    ['a commit or tree of the reviewed or the prepared change is missing from the checkout', () => movedJob(m, m.prepared, classicPasses(m.tree), { target_commit: missingTarget })],
-    ['the prepared commit is not the reviewed tree, and the reviewed base or the target it was prepared on is not recorded', () => movedJob(m, m.prepared, classicPasses(m.tree), {}, null)],
-    ['the test command has no proved pass (its run is failed)', () => movedJob(m, m.prepared, async (jobs, job) => {
-      await putCommand(jobs, job, 'tests', testsPass(m.tree, { outcome: 'failed', exit_code: 1 }), m.tree, undefined);
-      await putCommand(jobs, job, 'e2e', e2ePass(), m.tree, undefined);
+    ['the prepared change differs from the reviewed change', () => movedJob(m, m.changed, bothPass(m.tree))],
+    ['the prepared change differs from the reviewed change', () => movedJob(m, m.spaced, bothPass(m.tree))],
+    ['a commit or tree of the reviewed or the prepared change is missing from the checkout', () => movedJob(m, m.prepared, bothPass(m.tree), { target_commit: missingTarget })],
+    ['the prepared commit is not the reviewed tree, and the reviewed base or the target it was prepared on is not recorded', () => movedJob(m, m.prepared, bothPass(m.tree), {}, null)],
+    // A failed run, no run, a run on another tree and a run of another command are all no pass that proves the check.
+    [unproved('test'), () => movedJob(m, m.prepared, async (jobs, job) => {
+      await putCommand(jobs, job, 'tests', testsPass(m.tree, { outcome: 'failed', exit_code: 1 }), m.tree, 'not ok 1\n');
+      await putCommand(jobs, job, 'e2e', e2ePass(), m.tree, 'ok 1\n');
     })],
-    ['the e2e command has no proved pass (no run is recorded)', () => movedJob(m, m.prepared, async (jobs, job) => {
-      await putCommand(jobs, job, 'tests', testsPass(m.tree), m.tree, undefined);
+    [unproved('e2e'), () => movedJob(m, m.prepared, async (jobs, job) => {
+      await putCommand(jobs, job, 'tests', testsPass(m.tree), m.tree, 'ok 1\n');
     })],
-    ['the e2e command has no proved pass (its record keeps no output)', () => movedJob(m, m.prepared, async (jobs, job) => {
-      await putCommand(jobs, job, 'tests', testsPass(m.tree), m.tree, undefined);
-      await putCommand(jobs, job, 'e2e', e2ePass({ output: '' }), m.tree, undefined);
+    // An e2e run that printed nothing keeps an empty evidence file, which proves nothing.
+    ['the e2e command\'s evidence cannot be read', () => movedJob(m, m.prepared, async (jobs, job) => {
+      await putCommand(jobs, job, 'tests', testsPass(m.tree), m.tree, 'ok 1\n');
+      await putCommand(jobs, job, 'e2e', e2ePass({ output: '' }), m.tree, '');
     })],
     // A tree that is neither the reviewed nor the prepared one (main's moved tree): a run there proves nothing.
-    ['the test command has no proved pass (its run was on another tree than the reviewed one)', () => movedJob(m, m.prepared, async (jobs, job) => {
-      await putCommand(jobs, job, 'tests', testsPass(targetTree), targetTree, undefined);
-      await putCommand(jobs, job, 'e2e', e2ePass(), m.tree, undefined);
+    [unproved('test'), () => movedJob(m, m.prepared, async (jobs, job) => {
+      await putCommand(jobs, job, 'tests', testsPass(targetTree), targetTree, 'ok 1\n');
+      await putCommand(jobs, job, 'e2e', e2ePass(), m.tree, 'ok 1\n');
     })],
     // A record and its attachment on two eligible trees, either way round, bind no run to one tree.
-    ['the test command has no proved pass (its run was on another tree than the reviewed one)', () => movedJob(m, m.prepared, splitTests(m.tree, preparedTree))],
-    ['the test command has no proved pass (its run was on another tree than the reviewed one)', () => movedJob(m, m.prepared, splitTests(preparedTree, m.tree))],
-    ['the e2e command has no proved pass (its run was on another tree than the reviewed one)', () => movedJob(m, m.prepared, async (jobs, job) => {
-      await putCommand(jobs, job, 'tests', testsPass(m.tree), m.tree, undefined);
-      await putCommand(jobs, job, 'e2e', e2ePass(), targetTree, undefined);
+    [unproved('test'), () => movedJob(m, m.prepared, splitTests(m.tree, preparedTree))],
+    [unproved('test'), () => movedJob(m, m.prepared, splitTests(preparedTree, m.tree))],
+    [unproved('e2e'), () => movedJob(m, m.prepared, async (jobs, job) => {
+      await putCommand(jobs, job, 'tests', testsPass(m.tree), m.tree, 'ok 1\n');
+      await putCommand(jobs, job, 'e2e', e2ePass(), targetTree, 'ok 1\n');
     })],
-    ['the test command has no proved pass (its run had another command than the one configured now)', () => movedJob(m, m.prepared, async (jobs, job) => {
-      await putCommand(jobs, job, 'tests', testsPass(m.tree, { command: 'npm run old-test' }), m.tree, undefined);
-      await putCommand(jobs, job, 'e2e', e2ePass(), m.tree, undefined);
+    [unproved('test'), () => movedJob(m, m.prepared, async (jobs, job) => {
+      await putCommand(jobs, job, 'tests', testsPass(m.tree, { command: 'npm run old-test' }), m.tree, 'ok 1\n');
+      await putCommand(jobs, job, 'e2e', e2ePass(), m.tree, 'ok 1\n');
     })],
   ];
-  for (const [reason, make] of cases) {
+  for (const [index, [reason, make]] of cases.entries()) {
     const { r, logged, land } = await make();
     await land.pass();
     await land.pass();
-    assert.deepEqual(logged, [`software-factory/SF-1: not landed by itself: ${reason}.`], reason);
+    assert.deepEqual([index, logged], [index, [`software-factory/SF-1: not landed by itself: ${reason}.`]], reason);
     assert.deepEqual([r.calls, await autoLandEvents(r.jobs), (await listLandings(r.state)).records, (await r.jobs.read(WS, 'SF-1'))!.state], [[], [], [], 'ready_for_human_review'], reason);
   }
 });
 
-test('auto_land: a workflow job\'s command proof needs the unified results\' evidence files: readable ones pass, evidence: [] is refused whatever the classic records hold', async () => {
+test('auto_land: a job\'s command proof needs the unified results\' evidence files: readable ones pass, evidence: [] is refused whatever the test and e2e records hold', async () => {
   const m = await movedMain();
-  const workflowJob = (log: string | undefined): Promise<Moved> => movedJob(m, m.prepared, async (jobs, job) => {
+  const jobWith = (log: string | undefined): Promise<Moved> => movedJob(m, m.prepared, async (jobs, job) => {
     await putCommand(jobs, job, 'tests', testsPass(m.tree), m.tree, log);
     await putCommand(jobs, job, 'e2e', e2ePass(), m.tree, log);
-  }, { engine: 'workflow' });
-  const files = await workflowJob('ok 1\n');
+  });
+  const files = await jobWith('ok 1\n');
   assert.equal(await files.land.evidence(files.job, files.r.workspace, m.prepared), undefined);
-  const empty = await workflowJob(undefined);
+  const empty = await jobWith(undefined);
   assert.equal(await empty.land.evidence(empty.job, empty.r.workspace, m.prepared), 'the test command\'s evidence cannot be read');
   await empty.land.pass();
   assert.deepEqual([empty.r.calls, (await listLandings(empty.r.state)).records], [[], []]);
@@ -2189,6 +2102,7 @@ test('readyStep publishes a recovered job ready for its next landing, fresh, wit
   const recovery = { landing_id: 'e'.repeat(64), pushed_sha: w.sha, base_sha: target, fix_parent_sha: w.sha, mr: { host: MR.host, number: MR.number, url: MR.url } };
   const job = jobOf({ state: 'preparing_mr', mr: MR, target_commit: target, landing_recovery: recovery });
   await jobs.write(job);
+  await putRun(jobs, job);
   const handovers: string[] = [];
   const workspace: Workspace = { name: WS, readCheckout: w.repo, workCheckout: w.repo, handoff: 'checkout' };
   await readyStep({
@@ -2275,6 +2189,7 @@ function commitWithMrText(repo: string, file: string, text: string, ticket: stri
 async function readyJob(x: Wired, job: Job): Promise<void> {
   const jobs = x.execution.jobs;
   await putJob(jobs, job, [[null, 'starting', 0, T0], ['preparing_mr', 'ready_for_human_review', job.iteration, '2026-12-13T09:30:00.000Z']]);
+  await putRun(jobs, job);
   await putIteration(jobs, job.ticket, job.iteration, git(x.w.repo, 'rev-parse', `${job.prepared_commit}^{tree}`).trim());
   await putResult(jobs, job.ticket, job.iteration, 'claude_review', 'pass');
   await jobs.writeMrText(WS, job.ticket, mrTextOf(job.ticket));
@@ -2424,14 +2339,21 @@ test('production wiring: a recovered branch lands by a plain fast-forward of the
     const identity = { host: 'github' as const, number: 1, url: opened.url };
     const recovery = { landing_id: 'e'.repeat(64), pushed_sha: x.w.sha, base_sha: main, fix_parent_sha: merge, mr: identity };
     await readyJob(x, jobOf({ iteration: 2, prepared_commit: clean, mr: { ...identity, state: 'open' }, base_commit: main, landing_recovery: recovery }));
+    // The host's merge moves main itself: the landing of a recovered revision is confirmed by origin's main holding the commit.
+    const bare = (...args: string[]): string => execFileSync('git', ['--git-dir', x.w.bare, ...args], { encoding: 'utf8' }).trim();
+    let mainBefore: string | undefined;
+    x.fake.hold.push({ match: /^PUT /, run: async () => {
+      mainBefore = bare('rev-parse', 'main');
+      bare('update-ref', 'refs/heads/main', clean);
+    } });
     await x.land.pass();
     const id = landingId({ workspace: WS, ticket: 'SF-1', created_at: T0, iteration: 2, sha: clean });
     const record = (await readLanding(x.state, id))!;
     assert.deepEqual([record.status, record.result?.code], ['finished', 'landed'], JSON.stringify([record, x.notes]));
-    // Origin's branch fast-forwarded from the pushed commit through the merge to the Clean commit; main untouched; the same pull request.
-    assert.equal(execFileSync('git', ['--git-dir', x.w.bare, 'rev-parse', 'SF-1-x'], { encoding: 'utf8' }).trim(), clean);
-    execFileSync('git', ['--git-dir', x.w.bare, 'merge-base', '--is-ancestor', x.w.sha, clean]);
-    assert.equal(execFileSync('git', ['--git-dir', x.w.bare, 'rev-parse', 'main'], { encoding: 'utf8' }).trim(), main);
+    // Origin's branch fast-forwarded from the pushed commit through the merge to the Clean commit; main untouched until the host's merge; the same pull request.
+    assert.equal(bare('rev-parse', 'SF-1-x'), clean);
+    bare('merge-base', '--is-ancestor', x.w.sha, clean);
+    assert.equal(mainBefore, main);
     assert.deepEqual(x.fake.mrs.map((one) => [one.number, one.state, one.body]), [[1, 'merged', 'Published.']]);
     assert.ok(!x.fake.requests.some((request) => request.method === 'POST' && request.path.endsWith('/pulls')), 'no new pull request');
     const archived = record.archive_dir!.split('/').at(-1)!;
@@ -2449,7 +2371,7 @@ test('production wiring: a recovered branch lands by a plain fast-forward of the
 test('the rule Skip on a real run: the simplification pass\'s suggestions are skipped by the rule in the opted-in workspace (skipped_by and by rule, decision row auto_land: simplify_skip), and MR preparation goes on', async () => {
   const env = await newEnv('auto-land-skip', { SF_REVIEW: 'on', SF_SIMPLIFY: 'on', SF_GATE: 'off' });
   const repo = await newRepo(env, 'auto-land-skip-repo', false);
-  await saveRegistry({ workspaces: { [WS]: { read_checkout: repo, auto_land: true, auto_land_update: false, handoff: 'off' } } }, env.config); // no updater from a test
+  await saveRegistry({ workspaces: { [WS]: { read_checkout: repo, test_command: 'true', auto_land: true, auto_land_update: false, handoff: 'off' } } }, env.config); // no updater from a test
   await putHarnessTask(env, repo, 'S-5', 'Greet the reader');
   const item = { path: 'README.md', problem: 'It greets anyone.', expected: 'Check the reader first.', severity: 'blocker' };
   await script(env, [

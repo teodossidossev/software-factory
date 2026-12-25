@@ -8,9 +8,15 @@ import { readdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { checkTransition, JOB_TRANSITIONS } from '../src/jobs.js';
-import { call, git, putTask, runCli, script, stop, temp, waitFor } from './support/harness.js';
+import { call, git, putTask, runCli, script, stop, temp, waitFor, wholeFlow } from './support/harness.js';
 import { config, exists, head, job, mrTurn, refusedSocket, rev, setup, status, toClean } from './support/handoff.js';
 import { archivedDirs, handedOver, localConfig, loggedCommands, mergedEvents, pushedBranch, pushedJob, recordingGit, WRITES, world } from './support/merged.js';
+import type { Job } from '../src/jobs.js';
+
+wholeFlow();
+
+// A job's record on the workflow engine.
+const onWorkflow = (record: Job): Job => ({ ...record, engine: 'workflow' });
 
 const TIMEOUT = { timeout: 60_000 };
 const USER_MARK = { commit: null, target: 'main', how: 'user' };
@@ -84,11 +90,11 @@ test('markMerged in process: a handed-over job sends no Git command to origin; a
   const commit = pushedBranch(w, 'P-1-one', 'one.txt');
   const two = pushedBranch(w, 'P-2-two', 'two.txt');
   await putTask(w.env, w.repo, 'P-1', 'One');
-  await w.jobs.write(pushedJob('P-1', 'P-1-one', commit));
+  await w.jobs.write(onWorkflow(pushedJob('P-1', 'P-1-one', commit)));
   // P-2 was marked before its Archive failed: the second Merged — archive archives it, unmarked again.
-  await w.jobs.write(pushedJob('P-2', 'P-2-two', two));
+  await w.jobs.write(onWorkflow(pushedJob('P-2', 'P-2-two', two)));
   await w.jobs.appendEvent('app', 'P-2', { ts: new Date().toISOString(), iteration: 1, type: 'merged_on_target', commit: null, target: 'main', how: 'user' });
-  await w.jobs.write(await handedOver(w, 'H-1', 'H-1-hand'));
+  await w.jobs.write(onWorkflow(await handedOver(w, 'H-1', 'H-1-hand')));
   const refs = git(w.repo, 'for-each-ref', '--format=%(refname) %(objectname)');
   const recorder = await recordingGit(w.env);
   try {
@@ -114,7 +120,7 @@ test('markMerged in process: a handed-over job sends no Git command to origin; a
   assert.equal(git(w.repo, 'for-each-ref', '--format=%(refname) %(objectname)'), refs);
   assert.equal(git(w.repo, 'symbolic-ref', 'HEAD').trim(), 'refs/heads/H-1-hand');
   // Any other state: invalid_state, nothing written.
-  await w.jobs.write({ ...pushedJob('P-3', 'P-3-three', commit), state: 'failed' });
+  await w.jobs.write(onWorkflow({ ...pushedJob('P-3', 'P-3-three', commit), state: 'failed' }));
   await assert.rejects(w.execution.markMerged('app', 'P-3'), (error: Error & { code?: string }) => error.code === 'invalid_state' && error.message === 'Merged — archive needs a job ready for review, handed over or pushed; it is failed.');
   assert.equal((await w.jobs.read('app', 'P-3'))?.state, 'failed');
   assert.equal((await readFile(w.jobs.eventsPath('app', 'P-3'), 'utf8').catch(() => '')).includes('merged_on_target'), false);

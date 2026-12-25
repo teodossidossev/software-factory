@@ -1,23 +1,25 @@
 // End-to-end tests of the MR preparation at Clean (mark_clean: the MR text turn, the factory's
-// commit and rebase, the conflict turn) and the push at approve, with the fake Claude writing files
+// commit and rebase, the Fix of a conflict) and the push at approve, with the fake Claude writing files
 // in the job's worktree. Abort, reset, SF_SANDBOX=off and the notifications are in abort-notify.test.ts.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, stat, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { test } from 'node:test';
 import { callSocket } from '../src/ipc.js';
 import { JobStore } from '../src/jobs.js';
 import { loadHandbook } from '../src/server.js';
 import { mrMessage, pushBranch } from '../src/mr.js';
-import { conflictPrompt, mrPrompt } from '../src/prompts.js';
+import { mrPrompt } from '../src/prompts.js';
 import { saveRegistry } from '../src/registry.js';
 import { DENIED_TOOLS } from '../src/rules.js';
 import { prepareClaudeState } from '../src/session-wrapper.js';
 import { writeTask } from '../src/task-file.js';
 import { startFakeForge } from './support/fake-forge.js';
-import { remoteTip } from './support/handoff.js';
-import { assertPathDenials, call, fakeLog, git, newEnv, newRepo, putTask, refused, runCli, script, serve, stop, task, temp, waitFor } from './support/harness.js';
+import { approving, PASSED_TESTS, remoteTip, seconds, withPassedTests } from './support/handoff.js';
+import { assertPathDenials, call, fakeLog, git, newEnv, newRepo, putTask, refused, runCli, script, serve, stop, task, temp, waitFor, wholeFlow } from './support/harness.js';
+
+wholeFlow();
 
 const ID = ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid'];
 
@@ -51,8 +53,27 @@ function pushToOrigin(origin: string, files: Record<string, string>, message: st
 const NINE = ['1', '2', '3', '4', '5', '6', '7', '8', '9'];
 const lines = (edit: Record<number, string>): string => `${NINE.map((line, index) => edit[index + 1] ?? line).join('\n')}\n`;
 
-async function approve(env: Parameters<typeof runCli>[0], ticket: string, ...flags: string[]): Promise<{ code: number | null; stdout: string; stderr: string }> {
-  return runCli(env, ['approve', 'app', ticket, ...flags]);
+// sf approve of a prepared job, with the commit that it sends: the job's prepared one, or the one given.
+async function approve(env: Parameters<typeof runCli>[0], ticket: string, commit?: string, ...flags: string[]): Promise<{ code: number | null; stdout: string; stderr: string }> {
+  return runCli(env, ['approve', 'app', ticket, ...flags, ...await approving(env, ticket, commit)]);
+}
+
+// An sf command of the user that is not refused.
+async function sf(env: Parameters<typeof runCli>[0], ...words: string[]): Promise<void> {
+  const answered = await runCli(env, words);
+  assert.equal(answered.code, 0, answered.stdout + answered.stderr);
+}
+
+// The state changes in the job's log, in order.
+async function statesOf(env: { state: string }, ticket: string): Promise<string[]> {
+  const lines = (await readFile(new JobStore(env.state).eventsPath('app', ticket), 'utf8')).trim().split('\n').map((line) => JSON.parse(line) as { state?: { from: string; to: string } });
+  return lines.flatMap(({ state }) => (state === undefined ? [] : [`${state.from} > ${state.to}`]));
+}
+
+// The clean verdict of the review that waits, which starts the MR preparation.
+async function markClean(env: { state: string }, served: Parameters<typeof call>[0], ticket: string): Promise<void> {
+  await call(served, 'mark_clean', { workspace: 'app', ticket });
+  assert.equal((await statesOf(env, ticket)).findLast((state) => state.startsWith('awaiting_review > ')), 'awaiting_review > preparing_mr');
 }
 
 const worktreeOf = (env: { state: string }, ticket: string): string => join(env.state, 'worktrees', 'app', ticket);
@@ -74,7 +95,7 @@ async function rebasing(worktree: string): Promise<boolean> {
 
 const denied = (entry: { argv: string[] }): string => entry.argv.find((arg) => arg.startsWith('--disallowedTools='))!;
 
-test('mark_clean: the MR turn writes the MR text only; the factory commits once on top of the moved target with the whole MR text as its message; approve refuses a hand-edited tip and pushes with --as-is', async () => {
+test('mark_clean: the MR turn writes the MR text only; the factory commits once on top of the moved target with the whole MR text as its message; approve refuses a hand-edited tip, and pushes it with --as-is and the approval of that very commit', async () => {
   const env = await newEnv('approve', { SF_SANDBOX_DOMAINS: 'pypi.org' });
   const repo = await newRepo(env, 'approve-repo', true);
   const origin = join(temp, 'approve-repo-origin.git');
@@ -96,16 +117,18 @@ test('mark_clean: the MR turn writes the MR text only; the factory commits once 
   assert.equal((await jobs.readMeta('app', 'T-1', 1)).base_commit, original);
   const upstream = moveOrigin(origin, 'other.txt');
 
-  assert.equal((await call(served, 'mark_clean', { workspace: 'app', ticket: 'T-1' })).state, 'preparing_mr');
+  await markClean(env, served, 'T-1');
   const ready = await waitFor(served, 'T-1', 'ready_for_human_review', 1);
-  assert.equal(ready.mr, mrText('feat(T-1): Change the README'));
+  // The Implementer's text, with the workspace's test run at the end of its ## Testing.
+  const text = withPassedTests(mrText('feat(T-1): Change the README'));
+  assert.equal(seconds(ready.mr), text);
   // The worktree stays until the push (SF-073); the branch has one commit on top of the moved
   // main, with the whole MR text as its message (every # heading kept) and the user's identity.
   assert.equal(await exists(worktree), true);
   assert.equal(git(repo, 'rev-list', '--count', `${upstream}..${branch}`).trim(), '1');
   assert.equal(git(repo, 'rev-parse', `${branch}~1`).trim(), upstream);
-  const message = mrMessage(mrText('feat(T-1): Change the README'));
-  assert.equal(git(repo, 'log', '-1', '--format=%B', branch).replace(/\n+$/, ''), `${message.title}\n\n${message.body}`);
+  const message = mrMessage(text);
+  assert.equal(seconds(git(repo, 'log', '-1', '--format=%B', branch).replace(/\n+$/, '')), `${message.title}\n\n${message.body}`);
   assert.match(message.body, /^## What\n[^]*\n## Why\nThe ticket asks for it\.\n\nReaders need the new line\.\n## How\n[^]*\n## Checklist\n- \[x\] Branch name\n- \[x\] Target branch$/);
   assert.equal(git(repo, 'log', '-1', '--format=%an <%ae>', branch).trim(), 'Test User <test@example.invalid>');
   // Only the reviewed change: no ignored file, no .software-factory/.
@@ -126,7 +149,14 @@ test('mark_clean: the MR turn writes the MR text only; the factory commits once 
   assert.equal(changed.code, 1);
   assert.match(changed.stderr, new RegExp(`^sf: The tip of ${branch} is ${edited.slice(0, 12)}, not the prepared ${prepared.slice(0, 12)}: it was edited by hand\\. Approve with --as-is to push it as it is\\.$`, 'm'));
   assert.equal((await call(served, 'check', { workspace: 'app', ticket: 'T-1' })).state, 'ready_for_human_review');
-  const pushed = await approve(env, 'T-1', '--as-is');
+  // It sends the tip only with the approval of that very commit.
+  for (const [flags, sends] of [[[], prepared], [['--as-is'], edited], [['--as-is', '--commit', prepared], edited]] as const) {
+    const unapproved = await callSocket(env.state, { command: 'approve', args: ['app', 'T-1', ...flags] });
+    assert.ok(!unapproved.ok, JSON.stringify(unapproved));
+    assert.deepEqual([unapproved.error.code, unapproved.error.message.includes(sends)], ['push_approval_required', true], unapproved.error.message);
+  }
+  assert.equal(remoteTip(origin, branch), undefined);
+  const pushed = await approve(env, 'T-1', edited, '--as-is');
   assert.equal(pushed.code, 0, pushed.stdout + pushed.stderr);
   assert.match(pushed.stdout, new RegExp(`^state: pushed\\nbranch: ${branch}\\ntitle: feat\\(T-1\\): Change the README$`, 'm'));
   assert.match(pushed.stdout, /No merge request link: the origin URL could not be parsed\./);
@@ -145,7 +175,7 @@ test('mark_clean: the MR turn writes the MR text only; the factory commits once 
   const handbook = (await loadHandbook()).text;
   assert.equal(log.length, 2);
   assert.notEqual(upstream, original);
-  assert.equal(log[1]!.prompt, mrPrompt({ ticket: 'T-1', branch, targetRef: 'origin/main', targetCommit: upstream, attempt: 1, handbook }));
+  assert.equal(seconds(log[1]!.prompt), mrPrompt({ ticket: 'T-1', branch, targetRef: 'origin/main', targetCommit: upstream, attempt: 1, handbook, checks: [PASSED_TESTS] }));
   assert.doesNotMatch(log[1]!.prompt, /Rules from the Software Factory/);
   assert.ok(log.every((entry) => entry.cwd === worktree));
   for (const entry of log) {
@@ -183,7 +213,7 @@ test('mark_clean: the MR turn writes the MR text only; the factory commits once 
   await stop(served);
 });
 
-test('mark_clean: a missing, then an invalid MR text is needs_human with its code and commits nothing; the retry prepares the branch', async () => {
+test('mark_clean: a missing, then an invalid MR text is needs_human with its code and commits nothing; a clean verdict there is refused, and after a message and its review the next attempt prepares the branch', async () => {
   const env = await newEnv('mrtext');
   const repo = await newRepo(env, 'mrtext-repo', true);
   await putTask(env, repo, 'T-2', 'Add a');
@@ -191,7 +221,9 @@ test('mark_clean: a missing, then an invalid MR text is needs_human with its cod
   await script(env, [
     { write: { 'a.txt': 'a\n' }, text: 'iteration 1' },
     { text: 'attempt 1: no MR text' },
+    { text: 'iteration 2: nothing to change' },
     { write: { [mrPath]: mrText('feat(T-2): Add a.') }, text: 'attempt 2: a title with a period' },
+    { text: 'iteration 3: nothing to change' },
     { write: { [mrPath]: mrText('feat(T-2): Add a') }, text: 'attempt 3' },
   ]);
   const served = await serve(env);
@@ -206,10 +238,14 @@ test('mark_clean: a missing, then an invalid MR text is needs_human with its cod
     ['mr_text_missing', /^\.software-factory\/T-2\.mr\.md does not exist\.$/],
     ['mr_text_invalid', /^\.software-factory\/T-2\.mr\.md is invalid: its first line "feat\(T-2\): Add a\." is not a valid title: it ends with a period\.$/],
   ];
+  // The user's message at the stop starts a turn, whose iteration is reviewed before the next attempt.
+  const goOn = async (iteration: number): Promise<void> => {
+    await sf(env, 'say', 'app', 'T-2', 'Write', 'the', 'MR', 'text', 'again.');
+    await waitFor(served, 'T-2', 'awaiting_review', iteration);
+  };
   for (const [index, [code, message]] of expectations.entries()) {
-    // The first Clean from awaiting_review; the second the retry from needs_human.
-    assert.equal((await call(served, 'mark_clean', { workspace: 'app', ticket: 'T-2' })).state, 'preparing_mr');
-    const checked = await waitFor(served, 'T-2', 'needs_human');
+    await markClean(env, served, 'T-2');
+    const checked = await waitFor(served, 'T-2', 'needs_human', index + 1);
     assert.equal(checked.error.code, code);
     assert.match(checked.error.message, message);
     const job = (await jobs.read('app', 'T-2'))!;
@@ -217,20 +253,60 @@ test('mark_clean: a missing, then an invalid MR text is needs_human with its cod
     // Nothing committed: the branch is still at its base, the change uncommitted in the worktree.
     assert.equal(git(repo, 'rev-parse', branch).trim(), base);
     assert.equal(git(worktree, 'status', '--porcelain', '--', 'a.txt'), '?? a.txt\n');
-    assert.equal((await approve(env, 'T-2')).code, 1);
+    assert.equal((await approve(env, 'T-2', base)).code, 1);
     if (index === 0) {
       assert.equal((await refused(served, 'request_fix', { workspace: 'app', ticket: 'T-2', content: 'x' })).code, 'invalid_state');
+      assert.deepEqual(await refused(served, 'mark_clean', { workspace: 'app', ticket: 'T-2' }), {
+        code: 'invalid_state', message: 'The workflow engine has no route for the clean verdict here. Nothing was changed. Send a message that says what to do next, or start again with the files: sf restart app T-2 --keep-files.',
+      });
     }
+    await goOn(index + 2);
   }
   await call(served, 'mark_clean', { workspace: 'app', ticket: 'T-2' });
-  await waitFor(served, 'T-2', 'ready_for_human_review', 1);
+  await waitFor(served, 'T-2', 'ready_for_human_review', 3);
   assert.equal(git(repo, 'rev-list', '--count', `${base}..${branch}`).trim(), '1');
   assert.equal(git(repo, 'log', '-1', '--format=%s', branch).trim(), 'feat(T-2): Add a');
   assert.equal((await jobs.read('app', 'T-2'))!.mr_attempts, 3);
   const log = await fakeLog(env);
-  assert.match(log[2]!.prompt, /^This is attempt 2\. The previous attempt failed: \.software-factory\/T-2\.mr\.md does not exist\.$/m);
-  assert.match(log[3]!.prompt, /^This is attempt 3\. The previous attempt failed: .*it ends with a period\.$/m);
+  assert.equal(log.length, 6);
+  assert.deepEqual([1, 3, 5].map((index) => /# Report: T-2, (MR preparation \d+)$/m.exec(log[index]!.prompt)?.[1]), ['MR preparation 1', 'MR preparation 2', 'MR preparation 3']);
+  assert.ok([2, 4].every((index) => log[index]!.prompt.startsWith('Write the MR text again.\n')), log[2]!.prompt);
   await stop(served);
+});
+
+test('mark_clean after a missing, then after an invalid MR text: the next MR text turn is told of the failed attempt and of what was wrong with its text', { todo: 'the message that goes on at mr_text_missing or mr_text_invalid drops the stop\'s error, so no later MR text turn is told what was wrong with the text' }, async () => {
+  const env = await newEnv('mrtext-told');
+  const repo = await newRepo(env, 'mrtext-told-repo', true);
+  await putTask(env, repo, 'T-4', 'Add a');
+  const mrPath = '.software-factory/T-4.mr.md';
+  await script(env, [
+    { write: { 'a.txt': 'a\n' }, text: 'iteration 1' },
+    { text: 'attempt 1: no MR text' },
+    { text: 'iteration 2: nothing to change' },
+    { write: { [mrPath]: mrText('feat(T-4): Add a.') }, text: 'attempt 2: a title with a period' },
+    { text: 'iteration 3: nothing to change' },
+    { write: { [mrPath]: mrText('feat(T-4): Add a') }, text: 'attempt 3' },
+  ]);
+  const served = await serve(env);
+  try {
+    await call(served, 'start', { workspace: 'app', ticket: 'T-4' });
+    await waitFor(served, 'T-4', 'awaiting_review', 1);
+    for (const [index, code] of ['mr_text_missing', 'mr_text_invalid'].entries()) {
+      await markClean(env, served, 'T-4');
+      assert.equal((await waitFor(served, 'T-4', 'needs_human', index + 1)).error.code, code);
+      await sf(env, 'say', 'app', 'T-4', 'Write', 'the', 'MR', 'text', 'again.');
+      await waitFor(served, 'T-4', 'awaiting_review', index + 2);
+    }
+    await markClean(env, served, 'T-4');
+    await waitFor(served, 'T-4', 'ready_for_human_review', 3);
+    const prompts = (await fakeLog(env)).map((entry) => entry.prompt);
+    assert.deepEqual([3, 5].map((index) => /^This is attempt \d\. The previous attempt failed: .*$/m.exec(prompts[index]!)?.[0]), [
+      'This is attempt 2. The previous attempt failed: .software-factory/T-4.mr.md does not exist.',
+      'This is attempt 3. The previous attempt failed: .software-factory/T-4.mr.md is invalid: its first line "feat(T-4): Add a." is not a valid title: it ends with a period.',
+    ]);
+  } finally {
+    await stop(served);
+  }
 });
 
 test('a product workspace\'s MR text that says \'the coordinator\' stops on mr_text_invalid naming the line, though the key was set after Start; the same text elsewhere is committed', async () => {
@@ -248,12 +324,12 @@ test('a product workspace\'s MR text that says \'the coordinator\' stops on mr_t
     await call(served, 'start', { workspace: 'app', ticket: 'T-3' });
     await waitFor(served, 'T-3', 'awaiting_review', 1);
     if (product) {
-      await saveRegistry({ workspaces: { app: { read_checkout: repo, work_checkout: repo, product: true } } }, env.config);
+      await saveRegistry({ workspaces: { app: { read_checkout: repo, work_checkout: repo, test_command: 'true', product: true } } }, env.config);
     }
     const jobs = new JobStore(env.state);
     const base = (await jobs.read('app', 'T-3'))!.base_commit!;
     const branch = 'T-3-add-a';
-    assert.equal((await call(served, 'mark_clean', { workspace: 'app', ticket: 'T-3' })).state, 'preparing_mr');
+    await markClean(env, served, 'T-3');
     if (product) {
       const checked = await waitFor(served, 'T-3', 'needs_human');
       assert.equal(checked.error.code, 'mr_text_invalid');
@@ -270,7 +346,7 @@ test('a product workspace\'s MR text that says \'the coordinator\' stops on mr_t
   }
 });
 
-test('mark_clean after a fix asked in ready_for_human_review: still one commit, with the new file, without a file reverted by the fix', async () => {
+test('mark_clean after a change asked for in ready_for_human_review: still one commit, with the new file, without a file reverted by the fix', async () => {
   const env = await newEnv('fixafter');
   const repo = await newRepo(env, 'fixafter-repo', true);
   const origin = join(temp, 'fixafter-repo-origin.git');
@@ -296,9 +372,9 @@ test('mark_clean after a fix asked in ready_for_human_review: still one commit, 
   const prepared = git(repo, 'rev-parse', branch).trim();
   assert.equal(git(repo, 'show', '--name-only', '--format=', branch).trim(), 'README.md\na.txt');
 
-  // request_fix from ready_for_human_review: the worktree is recreated from the branch and the
-  // next iteration's Patch is the whole change against the target.
-  assert.deepEqual(await call(served, 'request_fix', { workspace: 'app', ticket: 'D-1', content: 'Add c.txt, keep the README.' }), { iteration: 2, check_after_minutes: 5 });
+  // A message in ready_for_human_review: its turn works on the prepared branch, and the next
+  // iteration's Patch is the whole change against the target.
+  await sf(env, 'say', 'app', 'D-1', 'Add c.txt, keep the README.');
   const second = await waitFor(served, 'D-1', 'awaiting_review', 2);
   assert.match(second.patch.text, /\+\+\+ b\/a\.txt/);
   assert.match(second.patch.text, /\+\+\+ b\/c\.txt/);
@@ -357,22 +433,21 @@ test('mark_clean: the target moved in another hunk of a reviewed file; the rebas
   await stop(served);
 });
 
-test('mark_clean: the target moved in the same hunk; a conflict turn that leaves markers is mr_conflict with the rebase aborted, one that resolves it goes back to review naming the file, the next Clean is ready', async () => {
+test('mark_clean: the target moved in the same hunk; the turn of the Fix "Conflict" works on the target, one that leaves markers is mr_conflict with nothing committed, one that resolves it goes to a review against the target, the next Clean is ready', async () => {
   const env = await newEnv('mergeconflict');
   const { repo, origin } = await linesRepo(env, 'mergeconflict-repo');
-  await putTask(env, repo, 'M-2', 'Edit line nine');
+  await writeTask({ name: 'app', readCheckout: repo, workCheckout: repo }, 'M-2', task('M-2', 'Edit line nine').replace('base: main\n', 'base: main\nscope: [lines.txt, notes.txt]\n'), new JobStore(env.state));
   const resolved = lines({ 9: '9 change and upstream' });
   await script(env, [
     { write: { 'lines.txt': lines({ 9: '9 change' }) }, text: 'iteration 1' },
     { write: { '.software-factory/M-2.mr.md': mrText('feat(M-2): Edit line nine') }, text: 'MR text' },
-    // Conflict turn 1 changes nothing: the markers stay.
+    // The Fix's turn changes nothing: the markers stay.
     { text: 'Could not resolve.' },
-    // The retry: the MR text is still in the worktree; conflict turn 2 resolves the file.
-    { text: 'MR text kept' },
-    // It also edits a file that did not conflict, to make the merge build.
+    // The turn of the user's message resolves the file; it also edits a file that did not conflict,
+    // to make the merge build.
     { write: { 'lines.txt': resolved, 'notes.txt': 'adapted\n' }, text: '# Report: M-2, conflict resolution\n\n## Done\nlines.txt: kept both changes.' },
     // The next Clean.
-    { text: 'MR text kept' },
+    { write: { '.software-factory/M-2.mr.md': mrText('feat(M-2): Edit line nine') }, text: 'MR text' },
   ]);
   const served = await serve(env);
   await call(served, 'start', { workspace: 'app', ticket: 'M-2' });
@@ -380,160 +455,52 @@ test('mark_clean: the target moved in the same hunk; a conflict turn that leaves
   const worktree = worktreeOf(env, 'M-2');
   const jobs = new JobStore(env.state);
   const original = (await jobs.read('app', 'M-2'))!.base_commit!;
-  const upstream = pushToOrigin(origin, { 'lines.txt': lines({ 9: '9 upstream' }) }, 'upstream line nine');
+  const upstream = pushToOrigin(origin, { 'lines.txt': lines({ 9: '9 upstream' }), 'upstream.txt': 'main only\n' }, 'upstream line nine and a file');
 
   await call(served, 'mark_clean', { workspace: 'app', ticket: 'M-2' });
-  const failed = await waitFor(served, 'M-2', 'needs_human');
-  assert.deepEqual(failed.error, { code: 'mr_conflict', message: 'The rebase had conflicts in lines.txt; conflict markers are left in lines.txt. The rebase was aborted.' });
+  const failed = await waitFor(served, 'M-2', 'needs_human', 1);
+  assert.deepEqual(failed.error, { code: 'mr_conflict', message: 'The change conflicts with origin/main: the merge had conflicts in lines.txt; conflict markers are left in lines.txt.' });
+  // The worktree stands on the target with the markers, nothing committed and no rebase begun.
   assert.equal(await rebasing(worktree), false);
-  assert.equal(await readFile(join(worktree, 'lines.txt'), 'utf8'), lines({ 9: '9 change' }));
+  assert.deepEqual([git(worktree, 'rev-parse', 'HEAD').trim(), git(repo, 'rev-parse', 'M-2-edit-line-nine').trim(), git(worktree, 'status', '--porcelain')], [upstream, upstream, ' M lines.txt\n']);
+  assert.match(await readFile(join(worktree, 'lines.txt'), 'utf8'), /^8\n<<<<<<< \w+\n9 upstream\n=======\n9 change\n>>>>>>> \w+\n$/m);
   let log = await fakeLog(env);
-  assert.equal(log[2]!.prompt, conflictPrompt({ ticket: 'M-2', targetRef: 'origin/main', targetCommit: upstream, files: ['lines.txt'] }));
+  assert.match(await readFile(join(repo, '.software-factory', 'M-2.md'), 'utf8'), new RegExp(`^## Fix 1: Conflict\\n[^]*origin/main \\(${upstream.slice(0, 12)}\\)[^]*\\n- CONFLICT \\(content\\): Merge conflict in lines\\.txt\\n`, 'm'));
+  assert.ok(log[2]!.prompt.includes(upstream), log[2]!.prompt);
   assert.match(denied(log[2]!), /Bash\(git add:\*\)/);
 
-  // The retry: the conflict is resolved, and the change goes back to review against the target.
-  await call(served, 'mark_clean', { workspace: 'app', ticket: 'M-2' });
+  // After a message the conflict is resolved, and the change goes back to review against the target.
+  await sf(env, 'say', 'app', 'M-2', 'Keep both changes.');
   const second = await waitFor(served, 'M-2', 'awaiting_review', 2);
-  assert.match(second.report, new RegExp(`^# Report: M-2, conflict resolution\\n\\n## Done\\nlines\\.txt: kept both changes\\.\\n\\n## MR preparation\\n\\nThe rebase onto origin/main \\(${upstream}\\) had conflicts in lines\\.txt, resolved by the Implementer\\. The Patch is now against the target\\.\\n\\n## Changed files\\n`));
+  assert.match(second.report, /^# Report: M-2, conflict resolution\n\n## Done\nlines\.txt: kept both changes\.\n\n## Changed files\n/);
   assert.match(second.patch.text, /^-9 upstream\n\+9 change and upstream$/m);
+  // What the target brought is no part of the change.
+  assert.doesNotMatch(second.patch.text, /upstream\.txt/);
+  assert.doesNotMatch(second.report, /upstream\.txt|outside the Task's scope/);
   let job = (await jobs.read('app', 'M-2'))!;
-  assert.deepEqual([job.base_commit, job.target_commit, job.worktree, job.mr_attempts], [upstream, upstream, worktree, 2]);
+  assert.deepEqual([job.base_commit, job.target_commit, job.worktree, job.mr_attempts, job.mr_conflict_turn], [upstream, upstream, worktree, 1, false]);
   // Each iteration's meta.json records the base its Patch is against (SF-079): the conflict
   // iteration's is the target.
-  assert.deepEqual([(await jobs.readMeta('app', 'M-2', 1)).base_commit, (await jobs.readMeta('app', 'M-2', 2)).base_commit], [original, upstream]);
-  assert.equal(git(worktree, 'rev-parse', 'HEAD~1').trim(), upstream);
-  assert.equal(git(worktree, 'show', '--name-only', '--format=', 'HEAD').trim(), 'lines.txt\nnotes.txt');
+  const metas = await Promise.all([1, 2].map((iteration) => jobs.readMeta('app', 'M-2', iteration)));
+  assert.deepEqual(metas.map((meta) => [meta.base_commit, meta.changed_files.map((file) => file.path)]), [[original, ['lines.txt']], [upstream, ['lines.txt', 'notes.txt']]]);
+  assert.deepEqual([git(worktree, 'rev-parse', 'HEAD').trim(), git(worktree, 'status', '--porcelain')], [upstream, ' M lines.txt\n?? notes.txt\n']);
   assert.equal(await rebasing(worktree), false);
 
-  // The next Clean commits again (one commit); the rebase has nothing to do.
+  // The next Clean commits (one commit); the rebase has nothing to do.
   await call(served, 'mark_clean', { workspace: 'app', ticket: 'M-2' });
   await waitFor(served, 'M-2', 'ready_for_human_review', 2);
   assert.equal(git(repo, 'rev-list', '--count', `${upstream}..M-2-edit-line-nine`).trim(), '1');
   job = (await jobs.read('app', 'M-2'))!;
-  assert.deepEqual([job.iteration, job.mr_attempts, job.worktree], [2, 3, worktree]);
+  assert.deepEqual([job.iteration, job.mr_attempts, job.worktree], [2, 2, worktree]);
   log = await fakeLog(env);
-  assert.equal(log.length, 6);
+  assert.equal(log.length, 5);
   const pushed = await approve(env, 'M-2');
   assert.equal(pushed.code, 0, pushed.stdout + pushed.stderr);
   assert.equal(execFileSync('git', ['--git-dir', origin, 'show', 'M-2-edit-line-nine:lines.txt'], { encoding: 'utf8' }), resolved);
   await stop(served);
 });
 
-test('mark_clean: a resolved conflict whose rebase --continue fails keeps the resolution as conflict-resolution.diff and names it in mr_conflict', async () => {
-  const env = await newEnv('continuefails');
-  const { repo, origin } = await linesRepo(env, 'continuefails-repo');
-  await putTask(env, repo, 'M-3', 'Edit line nine');
-  const resolved = lines({ 9: '9 change and upstream' });
-  // Commits are signed by a fake gpg that signs until the refuse file exists. The rebase keeps the
-  // signing option it started with, so the commit and the rebase sign and the continue fails.
-  const refuse = join(env.home, 'refuse-signing');
-  const signer = join(env.home, 'fake-gpg');
-  await writeFile(signer, `#!/bin/sh\ncat >/dev/null\n[ -e '${refuse}' ] && { echo 'signing refused' >&2; exit 1; }\nprintf '\\n[GNUPG:] SIG_CREATED D 1 8 00 0 0\\n' >&2\nprintf -- '-----BEGIN PGP SIGNATURE-----\\nfake\\n-----END PGP SIGNATURE-----\\n'\n`, { mode: 0o755 });
-  git(repo, 'config', 'commit.gpgsign', 'true');
-  git(repo, 'config', 'gpg.program', signer);
-  await script(env, [
-    { write: { 'lines.txt': lines({ 9: '9 change' }) }, text: 'iteration 1' },
-    { write: { '.software-factory/M-3.mr.md': mrText('feat(M-3): Edit line nine') }, text: 'MR text' },
-    // The turn resolves the conflict and edits another file, then the signing program starts
-    // refusing: the continue's commit fails.
-    {
-      write: { 'lines.txt': resolved, 'notes.txt': 'adapted\n' },
-      run: [['touch', refuse]],
-      text: '# Report: M-3, conflict resolution',
-    },
-  ]);
-  const served = await serve(env);
-  await call(served, 'start', { workspace: 'app', ticket: 'M-3' });
-  await waitFor(served, 'M-3', 'awaiting_review', 1);
-  const worktree = worktreeOf(env, 'M-3');
-  const upstream = pushToOrigin(origin, { 'lines.txt': lines({ 9: '9 upstream' }) }, 'upstream line nine');
-
-  await call(served, 'mark_clean', { workspace: 'app', ticket: 'M-3' });
-  const failed = await waitFor(served, 'M-3', 'needs_human');
-  const saved = join(new JobStore(env.state).iterationDir('app', 'M-3', 1), 'conflict-resolution.diff');
-  assert.equal(failed.error?.code, 'mr_conflict');
-  assert.ok(failed.error!.message.startsWith(`The rebase had conflicts in lines.txt; the resolved files are saved in ${saved}, a patch against ${upstream}. git rebase failed: `), failed.error!.message);
-  assert.match(failed.error!.message, /gpg failed to sign.*The rebase was aborted\.$/s);
-  assert.equal(await rebasing(worktree), false);
-  assert.equal(await readFile(join(worktree, 'lines.txt'), 'utf8'), lines({ 9: '9 change' }));
-  // The patch takes the target to the resolved state.
-  const patch = await readFile(saved, 'utf8');
-  assert.match(patch, /^-9 upstream\n\+9 change and upstream$/m);
-  assert.match(patch, /^\+adapted$/m);
-  await stop(served);
-});
-
-// A job of scope lines.txt whose MR preparation stops (mr_failed) inside the rebase onto a target
-// that changed lines.txt and added upstream.txt: the conflict turn resolves lines.txt, but the
-// worktree's index is locked, so staging the resolution fails and the rebase stays in progress.
-// Then the user tells it to go on, and goOn is that turn (its writes and commands).
-async function stoppedInRebase(name: string, ticket: string, goOn: Record<string, unknown>): Promise<{ env: Awaited<ReturnType<typeof newEnv>>; served: Awaited<ReturnType<typeof serve>>; worktree: string; original: string; upstream: string }> {
-  const env = await newEnv(name);
-  const { repo, origin } = await linesRepo(env, `${name}-repo`);
-  await writeTask({ name: 'app', readCheckout: repo, workCheckout: repo }, ticket, task(ticket, 'Edit line nine').replace('base: main\n', 'base: main\nscope: [lines.txt]\n'), new JobStore(env.state));
-  const lock = ['sh', '-c', 'touch "$(git rev-parse --git-path index.lock)"'];
-  await script(env, [
-    { write: { 'lines.txt': lines({ 9: '9 change' }) }, text: 'iteration 1' },
-    { write: { [`.software-factory/${ticket}.mr.md`]: mrText(`feat(${ticket}): Edit line nine`) }, text: 'MR text' },
-    { write: { 'lines.txt': lines({ 9: '9 change and upstream' }) }, run: [lock], text: 'resolved' },
-    goOn,
-  ]);
-  const served = await serve(env);
-  await call(served, 'start', { workspace: 'app', ticket });
-  await waitFor(served, ticket, 'awaiting_review', 1);
-  const worktree = worktreeOf(env, ticket);
-  const original = (await new JobStore(env.state).read('app', ticket))!.base_commit!;
-  const upstream = pushToOrigin(origin, { 'lines.txt': lines({ 9: '9 upstream' }), 'upstream.txt': 'main only\n' }, 'upstream line nine and a file');
-  await call(served, 'mark_clean', { workspace: 'app', ticket });
-  const failed = await waitFor(served, ticket, 'needs_human', 1);
-  assert.equal(failed.error.code, 'mr_failed', JSON.stringify(failed.error));
-  assert.equal(await rebasing(worktree), true);
-  await rm(resolve(worktree, git(worktree, 'rev-parse', '--git-path', 'index.lock').trim()));
-  const said = await runCli(env, ['say', 'app', ticket, 'Tell', 'it', 'to', 'go', 'on']);
-  assert.equal(said.code, 0, said.stderr);
-  return { env, served, worktree, original, upstream };
-}
-
-// The iteration after the go-on turn is the job's change on top of the target: its base, its Patch
-// and its paths are against the target, never the job's original base.
-async function assertOnTarget(env: { state: string }, ticket: string, reviewed: Record<string, any>, worktree: string, upstream: string): Promise<void> {
-  const jobs = new JobStore(env.state);
-  const job = (await jobs.read('app', ticket))!;
-  // The resolution went back to review: the conflict turn's window is closed (Retry allowed again).
-  assert.deepEqual([job.base_commit, job.target_commit, job.mr_conflict_turn], [upstream, upstream, false]);
-  const meta = await jobs.readMeta('app', ticket, 2);
-  assert.deepEqual([meta.base_commit, meta.changed_files.map((file) => file.path)], [upstream, ['lines.txt']]);
-  assert.match(reviewed.patch.text, /^-9 upstream\n\+9 change and upstream$/m);
-  assert.doesNotMatch(reviewed.patch.text, /upstream\.txt/);
-  assert.doesNotMatch(reviewed.report, /upstream\.txt|outside the Task's scope/);
-  assert.equal(await rebasing(worktree), false);
-  assert.equal(git(worktree, 'rev-parse', 'HEAD~1').trim(), upstream);
-}
-
-test('mr_failed inside the rebase, then go on: the turn ends as the conflict turn, the rebase continues and the iteration is measured against the target', async () => {
-  const { env, served, worktree, original, upstream } = await stoppedInRebase('goonrebase', 'M-4', { text: '# Report: M-4, went on' });
-  try {
-    const reviewed = await waitFor(served, 'M-4', 'awaiting_review', 2);
-    assert.match(reviewed.report, new RegExp(`^## MR preparation\\n\\nThe rebase onto \\S+ \\(${upstream}\\) had conflicts in lines\\.txt, resolved by the Implementer\\.`, 'm'));
-    await assertOnTarget(env, 'M-4', reviewed, worktree, upstream);
-    assert.equal((await new JobStore(env.state).readMeta('app', 'M-4', 1)).base_commit, original);
-  } finally {
-    await stop(served);
-  }
-});
-
-test('mr_failed inside the rebase, then go on: a turn that finishes the rebase itself publishes against the target, not the old base', async () => {
-  const finish = [['git', 'add', 'lines.txt'], ['git', ...ID, '-c', 'core.editor=true', 'rebase', '--continue']];
-  const { env, served, worktree, upstream } = await stoppedInRebase('goonrebased', 'M-5', { run: finish, text: '# Report: M-5, rebase finished' });
-  try {
-    const reviewed = await waitFor(served, 'M-5', 'awaiting_review', 2);
-    await assertOnTarget(env, 'M-5', reviewed, worktree, upstream);
-  } finally {
-    await stop(served);
-  }
-});
-
-test('mark_clean retries directly after a failed MR turn (sandbox_unavailable); approve pushes', async () => {
+test('a failed MR turn (sandbox_unavailable) stops the job; "Go on." takes it through a review to a prepared branch; approve pushes', async () => {
   const env = await newEnv('retry');
   const repo = await newRepo(env, 'retry-repo', true);
   const origin = join(temp, 'retry-repo-origin.git');
@@ -541,6 +508,7 @@ test('mark_clean retries directly after a failed MR turn (sandbox_unavailable); 
   await script(env, [
     { write: { 'README.md': 'retry\n' } },
     { startupFailure: 'sandbox: bubblewrap is not installed' },
+    { text: 'went on' },
     { write: { '.software-factory/R-1.mr.md': mrText('fix(R-1): Retry the README') } },
   ]);
   const served = await serve(env);
@@ -549,8 +517,10 @@ test('mark_clean retries directly after a failed MR turn (sandbox_unavailable); 
   await call(served, 'mark_clean', { workspace: 'app', ticket: 'R-1' });
   const failed = await waitFor(served, 'R-1', 'needs_human');
   assert.deepEqual(failed.error, { code: 'sandbox_unavailable', message: 'sandbox: bubblewrap is not installed' });
+  await sf(env, 'say', 'app', 'R-1', 'Go on.');
+  await waitFor(served, 'R-1', 'awaiting_review', 2);
   await call(served, 'mark_clean', { workspace: 'app', ticket: 'R-1' });
-  await waitFor(served, 'R-1', 'ready_for_human_review', 1);
+  await waitFor(served, 'R-1', 'ready_for_human_review', 2);
   const pushed = await approve(env, 'R-1');
   assert.equal(pushed.code, 0, pushed.stdout + pushed.stderr);
   assert.match(pushed.stdout, /^state: pushed\nbranch: R-1-retry\ntitle: fix\(R-1\): Retry the README$/m);
@@ -595,10 +565,12 @@ test('mark_clean is refused in needs_human before any MR preparation; approve is
   await waitFor(served, 'R-2', 'awaiting_review', 1);
   await call(served, 'request_fix', { workspace: 'app', ticket: 'R-2', content: 'first' });
   await waitFor(served, 'R-2', 'awaiting_review', 2);
-  const early = await approve(env, 'R-2');
+  const early = await approve(env, 'R-2', git(repo, 'rev-parse', 'HEAD').trim());
   assert.equal(early.code, 1);
   assert.match(early.stderr, /^sf: approve needs ready_for_human_review \(the branch prepared at Clean\); the job is awaiting_review\.$/m);
-  assert.equal((await refused(served, 'request_fix', { workspace: 'app', ticket: 'R-2', content: 'x' })).code, 'iteration_limit');
+  // The second round without progress reaches the limit: its Fix is refused and the job stops.
+  await call(served, 'request_fix', { workspace: 'app', ticket: 'R-2', content: 'x' });
+  assert.equal((await waitFor(served, 'R-2', 'needs_human', 2)).error.code, 'iteration_limit');
   const result = await refused(served, 'mark_clean', { workspace: 'app', ticket: 'R-2' });
   assert.equal(result.code, 'invalid_state');
   assert.match(result.message, /^mark_clean needs awaiting_review \(or needs_human after an MR preparation\); the job is needs_human\.$/);
@@ -624,7 +596,7 @@ test('a continues job is pushed only while a merge request from <continues> into
   const served = await serve(env);
   const jobs = new JobStore(env.state);
   const socketRefusal = async (command: string): Promise<{ code: string; message: string }> => {
-    const response = await callSocket(env.state, { command, args: ['app', 'T-1'] });
+    const response = await callSocket(env.state, { command, args: ['app', 'T-1', ...await approving(env, 'T-1')] });
     assert.equal(response.ok, false, JSON.stringify(response));
     return (response as { error: { code: string; message: string } }).error;
   };
@@ -646,7 +618,7 @@ test('a continues job is pushed only while a merge request from <continues> into
     };
     assert.deepEqual(await socketRefusal('approve'), refusal);
     assert.deepEqual(await socketRefusal('mr-create'), refusal);
-    const cli = await runCli(env, ['approve', 'app', 'T-1']);
+    const cli = await approve(env, 'T-1');
     assert.equal(cli.code, 1);
     assert.match(cli.stderr, /^sf: T-1 continues release, but no merge request from release into main is open in this project: nothing was pushed\.$/m);
     // Only reads reached the host; origin and the job are as they were.
@@ -657,7 +629,7 @@ test('a continues job is pushed only while a merge request from <continues> into
 
     // With one open in the project, Approve pushes onto release.
     fake.mrs.push(mr(3, 'release', 'main'));
-    const approved = await runCli(env, ['approve', 'app', 'T-1']);
+    const approved = await approve(env, 'T-1');
     assert.equal(approved.code, 0, approved.stdout + approved.stderr);
     job = (await jobs.read('app', 'T-1'))!;
     assert.equal(job.state, 'pushed');

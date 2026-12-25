@@ -2,8 +2,9 @@
 // as the Implementer and the reviewer (SF_REVIEW on, the gate off): the states it is refused in;
 // a small fix on a ready job and on a handed-over job goes to MR preparation with no review round;
 // a fix over the bound or on a sensitive or security path goes through the full loop; a Tests Fix
-// inside the lane is decided again; a stop inside the lane goes on only by sf say, which ends the
-// quick fix, also while its turn runs; the dashboard's route (POST api/jobs/<ws>/<ticket>/quickfix)
+// inside the lane is decided again; a stop inside the lane at failed tests goes on only by sf say, which
+// ends the quick fix, also while its turn runs, and one at a command that could not run only by
+// sf retry, which keeps it; the dashboard's route (POST api/jobs/<ws>/<ticket>/quickfix)
 // and its refusals.
 import assert from 'node:assert/strict';
 import { readFile, writeFile } from 'node:fs/promises';
@@ -16,8 +17,12 @@ import { QUICK_FIX_END, QUICK_FIX_LEAD } from '../src/prompts.js';
 import { saveRegistry } from '../src/registry.js';
 import { writeTask } from '../src/task-file.js';
 import { act, type Reply } from './support/dashboard-client.js';
-import { call, type Env, fakeLog, git, newEnv, newRepo, reviewLog, reviewScript, runCli, runnerPids, script, serve, stop, waitFor } from './support/harness.js';
-import { status } from './support/handoff.js';
+import { until } from './support/gate.js';
+import { approving, status } from './support/handoff.js';
+import { call, type Env, fakeLog, git, newEnv, newRepo, reviewLog, reviewScript, runCli, script, serve, stop, waitFor, wholeFlow } from './support/harness.js';
+import { killedAfter } from './support/quick-fix-world.js';
+
+wholeFlow();
 
 const TICKET = 'Q-1';
 const TITLE = `feat(${TICKET}): Change the notes`;
@@ -35,13 +40,14 @@ function mrText(): string {
 const mrTurn = { write: { [`.software-factory/${TICKET}.mr.md`]: mrText() }, text: 'MR text' };
 const clean = (accepted: string[] = []): Record<string, unknown> => ({ output: { verdict: 'clean', summary: 'Right.', items: [], accepted_sensitive: accepted } });
 
-// The registry's workspace app on repo, with its test command when given.
-const setCommand = (env: Env, repo: string, command: string | undefined): Promise<void> =>
-  saveRegistry({ workspaces: { app: { read_checkout: repo, work_checkout: repo, ...(command !== undefined ? { test_command: command } : {}) } } }, env.config);
+// The registry's workspace app on repo, with its test command.
+const setCommand = (env: Env, repo: string, command: string): Promise<void> =>
+  saveRegistry({ workspaces: { app: { read_checkout: repo, work_checkout: repo, test_command: command } } }, env.config);
 
-// A workspace with an origin and the Task Q-1, whose scope names the files the tests change but extra.txt.
-async function quickEnv(name: string, extra: Record<string, string> = {}, command?: string): Promise<{ env: Env; repo: string }> {
-  const env = await newEnv(name, { SF_REVIEW: 'on', SF_GATE: 'off', ...extra });
+// A workspace with an origin, a test command (one that passes unless given) and the Task Q-1, whose scope names the files the
+// tests change but extra.txt.
+async function quickEnv(name: string, command = 'exit 0'): Promise<{ env: Env; repo: string }> {
+  const env = await newEnv(name);
   const repo = await newRepo(env, `${name}-repo`, true);
   await setCommand(env, repo, command);
   const text = `---\nticket: ${TICKET}\ntitle: Change the notes\nbase: main\nscope: [README.md, notes.txt, package.json, src/session-store.ts]\n---\n\n# ${TICKET}: Change the notes\n\nChange the notes.\n`;
@@ -52,10 +58,10 @@ async function quickEnv(name: string, extra: Record<string, string> = {}, comman
 const jobDir = (env: Env): string => join(env.state, 'jobs', 'app', TICKET);
 const jobJson = async (env: Env): Promise<Record<string, any>> => JSON.parse(await readFile(join(jobDir(env), 'job.json'), 'utf8'));
 
-// The quick fix's events, each without its time.
+// The quick fix's events, each without its time and the marks of the continuation that wrote it.
 async function quickFixEvents(env: Env): Promise<Array<Record<string, unknown>>> {
   const lines = (await readFile(join(jobDir(env), 'events.jsonl'), 'utf8')).trim().split('\n').map((line) => JSON.parse(line) as Record<string, unknown>);
-  return lines.filter((event) => event.type === 'quick_fix').map(({ ts: _ts, type: _type, ...rest }) => rest);
+  return lines.filter((event) => event.type === 'quick_fix').map(({ ts: _ts, type: _type, continuation: _continuation, effect: _effect, ...rest }) => rest);
 }
 
 async function quickfix(env: Env, ...words: string[]): Promise<void> {
@@ -65,8 +71,8 @@ async function quickfix(env: Env, ...words: string[]): Promise<void> {
 }
 
 test('sf quickfix is refused in working, awaiting_review, needs_human and pushed, for an empty message, and without a message', async () => {
-  const { env, repo } = await quickEnv('qf-refused', { SF_REVIEW: 'off' }, 'exit 127');
-  await script(env, [{ delayMs: 1500, write: { 'notes.txt': 'a\n' }, text: 'iteration 1' }, { write: { 'notes.txt': 'a\nb\n' }, text: 'iteration 2' }, mrTurn]);
+  const { env, repo } = await quickEnv('qf-refused', 'exit 127');
+  await script(env, [{ delayMs: 1500, write: { 'notes.txt': 'a\n' }, text: 'iteration 1' }, mrTurn]);
   const served = await serve(env);
   const refused = async (state: string): Promise<void> => {
     const answer = await runCli(env, ['quickfix', 'app', TICKET, 'fix', 'it']);
@@ -80,13 +86,11 @@ test('sf quickfix is refused in working, awaiting_review, needs_human and pushed
     await waitFor(served, TICKET, 'awaiting_review', 1);
     await refused('awaiting_review');
     await call(served, 'mark_clean', { workspace: 'app', ticket: TICKET });
-    assert.equal((await waitFor(served, TICKET, 'needs_human', 1)).error.code, 'tests_unavailable');
+    assert.equal((await waitFor(served, TICKET, 'needs_human', 1)).error.code, 'command_unavailable');
     await refused('needs_human');
     await setCommand(env, repo, 'exit 0');
-    assert.equal((await runCli(env, ['say', 'app', TICKET, 'go', 'on'])).code, 0);
-    await waitFor(served, TICKET, 'awaiting_review', 2);
-    await call(served, 'mark_clean', { workspace: 'app', ticket: TICKET });
-    await waitFor(served, TICKET, 'ready_for_human_review', 2);
+    assert.equal((await runCli(env, ['retry', 'app', TICKET])).code, 0);
+    await waitFor(served, TICKET, 'ready_for_human_review', 1);
     const empty = await runCli(env, ['quickfix', 'app', TICKET, ' ']);
     assert.equal(empty.code, 1, empty.stdout + empty.stderr);
     assert.ok(empty.stderr.includes('The message must be non-empty text.'), empty.stderr);
@@ -94,8 +98,8 @@ test('sf quickfix is refused in working, awaiting_review, needs_human and pushed
     assert.deepEqual(response, { ok: false, error: { code: 'invalid_content', message: 'The message must be non-empty text.' } });
     assert.equal((await runCli(env, ['quickfix', 'app', TICKET])).code, 2);
     assert.equal((await jobJson(env)).state, 'ready_for_human_review');
-    assert.equal((await runCli(env, ['approve', 'app', TICKET])).code, 0);
-    await waitFor(served, TICKET, 'pushed', 2);
+    assert.equal((await runCli(env, ['approve', 'app', TICKET, ...await approving(env, TICKET)])).code, 0);
+    await waitFor(served, TICKET, 'pushed', 1);
     await refused('pushed');
     assert.deepEqual(await quickFixEvents(env), []);
   } finally {
@@ -283,7 +287,7 @@ test('a one-line quick fix of package.json, then of src/session-store.ts, goes t
 });
 
 test('a test command failing once inside the lane: a Tests Fix, decided quick again, then ready with no review', async () => {
-  const { env, repo } = await quickEnv('qf-tests', {}, 'grep -qx fixed notes.txt');
+  const { env, repo } = await quickEnv('qf-tests', 'grep -qx fixed notes.txt');
   await script(env, [
     { write: { 'notes.txt': 'a\nb\nc\nfixed\n' }, text: 'iteration 1' },
     mrTurn,
@@ -314,13 +318,16 @@ test('a test command failing once inside the lane: a Tests Fix, decided quick ag
   }
 });
 
-test('a lane stopped at tests_unavailable: sf accept and sf retry refuse as without a review; sf say ends the quick fix and the next iteration is reviewed', async () => {
-  const { env, repo } = await quickEnv('qf-stop', {}, 'exit 0');
+test('a lane stopped at tests_failed: sf accept refuses as without a review, sf retry as after no transient failure; sf say ends the quick fix and the next iteration is reviewed', async () => {
+  const { env } = await quickEnv('qf-stop-failed', 'grep -qx fixed notes.txt');
   await script(env, [
-    { write: { 'notes.txt': 'a\nb\n' }, text: 'iteration 1' },
+    { write: { 'notes.txt': 'a\nb\nfixed\n' }, text: 'iteration 1' },
     mrTurn,
     { write: { 'notes.txt': 'a\nB\n' }, text: 'the quick fix' },
-    { write: { 'notes.txt': 'a\nB\nc\n' }, text: 'after the message' },
+    // Both Tests Fixes that a run may have.
+    { write: { 'notes.txt': 'a\nB\nc\n' }, text: 'the first Tests Fix' },
+    { write: { 'notes.txt': 'a\nB\nd\n' }, text: 'the second Tests Fix' },
+    { write: { 'notes.txt': 'a\nB\nfixed\n' }, text: 'after the message' },
     mrTurn,
   ]);
   await reviewScript(env, [clean(), clean()]);
@@ -328,83 +335,115 @@ test('a lane stopped at tests_unavailable: sf accept and sf retry refuse as with
   try {
     await call(served, 'start', { workspace: 'app', ticket: TICKET });
     await waitFor(served, TICKET, 'ready_for_human_review', 1);
-    await setCommand(env, repo, 'exit 127');
     await quickfix(env, 'Make', 'b', 'upper', 'case');
-    assert.equal((await waitFor(served, TICKET, 'needs_human', 2)).error.code, 'tests_unavailable');
+    assert.equal((await waitFor(served, TICKET, 'needs_human', 4)).error.code, 'tests_failed');
     assert.equal((await jobJson(env)).quick_fix.from, 'ready_for_human_review');
     const accepted = await runCli(env, ['accept', 'app', TICKET]);
     assert.equal(accepted.code, 1, accepted.stdout + accepted.stderr);
-    assert.ok(accepted.stderr.includes('sf accept needs a clean Claude review of the last iteration (2); it has none.'), accepted.stderr);
+    assert.ok(accepted.stderr.includes('sf accept needs a clean Claude review of the last iteration (4); it has none.'), accepted.stderr);
     const retried = await runCli(env, ['retry', 'app', TICKET]);
     assert.equal(retried.code, 1, retried.stdout + retried.stderr);
-    assert.ok(retried.stderr.includes('sf retry needs a clean Claude review of the last iteration (2); tell the Implementer to go on.'), retried.stderr);
-    await setCommand(env, repo, 'exit 0');
+    assert.match(retried.stderr, /sf retry needs needs_human after a transient MR preparation failure .*; the job is needs_human \(tests_failed\)\./);
     const said = await runCli(env, ['say', 'app', TICKET, 'Add', 'c']);
     assert.equal(said.code, 0, said.stdout + said.stderr);
     assert.equal((await jobJson(env)).quick_fix, undefined);
-    await waitFor(served, TICKET, 'ready_for_human_review', 3);
+    await waitFor(served, TICKET, 'ready_for_human_review', 5);
     assert.equal((await reviewLog(env)).length, 2);
-    assert.deepEqual((await quickFixEvents(env)).map((event) => event.action), ['asked', 'quick']);
+    assert.deepEqual((await quickFixEvents(env)).map((event) => event.action), ['asked', 'quick', 'quick', 'quick']);
   } finally {
     await stop(served);
   }
 });
 
-test('with SF_REVIEW=off, a job left awaiting its quick fix\'s decision when its runner ended gets a runner from sf serve\'s recovery and goes on to MR preparation', async () => {
-  const { env, repo } = await quickEnv('qf-recover', { SF_REVIEW: 'off' });
-  await script(env, [{ write: { 'notes.txt': 'a\n' }, text: 'iteration 1' }, mrTurn, mrTurn]);
+test('a lane stopped at command_unavailable: sf accept and sf say refuse, the quick fix kept; sf retry runs the command again and the lane goes on with no review', async () => {
+  const { env, repo } = await quickEnv('qf-stop');
+  await script(env, [
+    { write: { 'notes.txt': 'a\nb\n' }, text: 'iteration 1' },
+    mrTurn,
+    { write: { 'notes.txt': 'a\nB\n' }, text: 'the quick fix' },
+    mrTurn,
+  ]);
+  await reviewScript(env, [clean()]);
+  const served = await serve(env);
+  try {
+    await call(served, 'start', { workspace: 'app', ticket: TICKET });
+    await waitFor(served, TICKET, 'ready_for_human_review', 1);
+    await setCommand(env, repo, 'exit 127');
+    await quickfix(env, 'Make', 'b', 'upper', 'case');
+    assert.equal((await waitFor(served, TICKET, 'needs_human', 2)).error.code, 'command_unavailable');
+    assert.equal((await jobJson(env)).quick_fix.from, 'ready_for_human_review');
+    const accepted = await runCli(env, ['accept', 'app', TICKET]);
+    assert.equal(accepted.code, 1, accepted.stdout + accepted.stderr);
+    assert.match(accepted.stderr, /^sf: sf accept needs needs_human after .*; the job is needs_human \(command_unavailable\)\.$/m);
+    await setCommand(env, repo, 'exit 0');
+    const said = await runCli(env, ['say', 'app', TICKET, 'Add', 'c']);
+    assert.equal(said.code, 1, said.stdout + said.stderr);
+    assert.ok(said.stderr.includes('The workflow engine has no route for a message here. Nothing was changed. Use Retry if the stop offers it,'), said.stderr);
+    const stopped = await jobJson(env);
+    assert.deepEqual([stopped.state, stopped.quick_fix?.from], ['needs_human', 'ready_for_human_review']);
+    const retried = await runCli(env, ['retry', 'app', TICKET]);
+    assert.equal(retried.code, 0, retried.stdout + retried.stderr);
+    await waitFor(served, TICKET, 'ready_for_human_review', 2);
+    assert.equal((await reviewLog(env)).length, 1);
+    assert.deepEqual((await quickFixEvents(env)).map((event) => event.action), ['asked', 'quick']);
+    const job = await jobJson(env);
+    assert.deepEqual([job.quick_fix, git(repo, 'show', `${job.prepared_commit}:notes.txt`)], [undefined, 'a\nB\n']);
+  } finally {
+    await stop(served);
+  }
+});
+
+test('with SF_REVIEW=off, a job left in awaiting_review with a quick fix that changed nothing, decided quick as it was published, when its runner ended: sf serve\'s recovery gives it a runner, and it goes on to MR preparation, decided once', async () => {
+  const { env, repo } = await quickEnv('qf-recover');
+  await script(env, [{ write: { 'notes.txt': 'a\nb\n' }, text: 'iteration 1' }, mrTurn, { text: 'the quick fix: nothing to change' }, mrTurn]);
+  await reviewScript(env, [clean()]);
   let served = await serve(env);
   try {
     await call(served, 'start', { workspace: 'app', ticket: TICKET });
-    await waitFor(served, TICKET, 'awaiting_review', 1);
-    await call(served, 'mark_clean', { workspace: 'app', ticket: TICKET });
     await waitFor(served, TICKET, 'ready_for_human_review', 1);
   } finally {
     await stop(served);
   }
-  // No runner is left: the job is as a runner that ended right after the quick fix's publish left it.
-  const deadline = Date.now() + 20_000;
-  for (;;) {
-    const alive = (await runnerPids(jobDir(env))).filter((pid) => {
-      try {
-        process.kill(pid, 0);
-        return true;
-      } catch {
-        return false;
-      }
-    });
-    if (alive.length === 0) {
-      break;
-    }
-    assert.ok(Date.now() < deadline, `runners still alive: ${alive.join(', ')}`);
-    await new Promise((resolve) => setTimeout(resolve, 100));
-  }
-  const ready = await jobJson(env);
-  const tree = git(repo, 'rev-parse', `${ready.prepared_commit}^{tree}`).trim();
-  const left = { ...ready, state: 'awaiting_review', prepared_commit: null, quick_fix: { from: 'ready_for_human_review', tree, accepted: [] } };
-  await writeFile(join(jobDir(env), 'job.json'), `${JSON.stringify(left, null, 2)}\n`);
+  const treeOf = (commit: string): string => git(repo, 'rev-parse', `${commit}^{tree}`).trim();
+  const tree = treeOf((await jobJson(env)).prepared_commit);
+  // The runner killed right after the quick fix's publish: the job awaits what follows its decision, and no runner is left.
+  const { extra } = env;
+  const cut = await killedAfter('state:working>awaiting_review', 0);
+  env.extra = { ...extra, SF_REVIEW: 'off', ...cut.extra };
   served = await serve(env);
   try {
-    await waitFor(served, TICKET, 'ready_for_human_review', 1);
-    assert.deepEqual(await quickFixEvents(env), [{ iteration: 1, action: 'quick', files: 0, lines: 0 }]);
+    await quickfix(env, 'Make', 'b', 'upper', 'case');
+    await until('the cut', cut.fired);
+  } finally {
+    await stop(served);
+  }
+  const left = await jobJson(env);
+  assert.deepEqual([left.state, left.iteration, left.quick_fix, left.prepared_commit], ['awaiting_review', 2, { from: 'ready_for_human_review', tree, accepted: [] }, null]);
+  const decided = [{ iteration: 1, action: 'asked', from: 'ready_for_human_review' }, { iteration: 2, action: 'quick', files: 0, lines: 0 }];
+  assert.deepEqual(await quickFixEvents(env), decided);
+  env.extra = { ...extra, SF_REVIEW: 'off' };
+  served = await serve(env);
+  try {
+    await waitFor(served, TICKET, 'ready_for_human_review', 2);
+    assert.deepEqual(await quickFixEvents(env), decided);
+    assert.equal((await reviewLog(env)).length, 1);
     const job = await jobJson(env);
     assert.equal(job.quick_fix, undefined);
-    assert.notEqual(job.prepared_commit, null);
+    assert.equal(treeOf(job.prepared_commit), tree);
   } finally {
     await stop(served);
   }
 });
 
-test('sf say while the quick fix\'s turn runs ends the quick fix: the iteration gets a review round', async () => {
+test('sf say while the quick fix\'s turn runs goes into that turn and ends the quick fix: the iteration gets a review round', async () => {
   const { env } = await quickEnv('qf-say');
   await script(env, [
     { write: { 'notes.txt': 'a\nb\n' }, text: 'iteration 1' },
     mrTurn,
-    { delayMs: 1500, write: { 'notes.txt': 'a\nB\n' }, text: 'the quick fix' },
-    { write: { 'notes.txt': 'a\nB\nc\n' }, text: 'after the message' },
+    { write: { 'notes.txt': 'a\nB\n' }, text: 'the quick fix', messagesBeforeResult: 1 },
     mrTurn,
   ]);
-  await reviewScript(env, [clean(), clean(), clean()]);
+  await reviewScript(env, [clean(), clean()]);
   const served = await serve(env);
   try {
     await call(served, 'start', { workspace: 'app', ticket: TICKET });
@@ -412,10 +451,12 @@ test('sf say while the quick fix\'s turn runs ends the quick fix: the iteration 
     await quickfix(env, 'Make', 'b', 'upper', 'case');
     const said = await runCli(env, ['say', 'app', TICKET, 'Add', 'c']);
     assert.equal(said.code, 0, said.stdout + said.stderr);
+    assert.match(said.stdout, /^state: working$[^]*^queued: false$/m);
     assert.equal((await jobJson(env)).quick_fix, undefined);
-    const ready = await waitFor(served, TICKET, 'ready_for_human_review');
-    assert.ok(ready.iteration >= 2, JSON.stringify(ready));
-    assert.ok((await reviewLog(env)).length >= 2);
+    await waitFor(served, TICKET, 'ready_for_human_review', 2);
+    assert.equal((await reviewLog(env)).length, 2);
+    // The first turn, its MR text, the quick fix's turn with the message in it, and the MR text after the review.
+    assert.deepEqual((await fakeLog(env)).map((line) => (line as { told?: string }).told ?? 'a turn'), ['a turn', 'a turn', 'a turn', 'Add c', 'a turn']);
     assert.deepEqual((await quickFixEvents(env)).map((event) => event.action), ['asked']);
   } finally {
     await stop(served);

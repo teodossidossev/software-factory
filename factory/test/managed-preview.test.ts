@@ -27,7 +27,6 @@ import { BridgeMux, probe, refusal, requestTarget } from '../src/preview-relay.j
 import { GuardRefusal, WORKTREE_WORKFLOWS } from '../src/protected-paths.js';
 import { resolveWorkspace, saveRegistry } from '../src/registry.js';
 import { prepareWorkflowSnapshot, writeWorkflowSnapshot } from '../src/workflow-snapshot.js';
-import { readWorkspaceEngine } from '../src/workspace-engine.js';
 import { BWRAP_CANNOT_START, bubblewrapStarts, git, newEnv, task, temp } from './support/harness.js';
 
 const BRIDGE = fileURLToPath(new URL('../src/preview-bridge.js', import.meta.url));
@@ -107,7 +106,7 @@ interface World {
 // A workspace app whose job P-1 (stored engine workflow) is handed over into the checkout repo: the
 // branch with one commit checked out, refs/factory/P-1 at it, the snapshot frozen with the overlay's
 // preview (on a free port, with readiness and timeout) and the hand-over's receipt.
-async function world(name: string, options: { mode?: string; timeoutMs?: number; readiness?: string; preview?: boolean; engine?: 'workflow' | 'classic' | 'legacy' } = {}): Promise<World> {
+async function world(name: string, options: { mode?: string; timeoutMs?: number; readiness?: string; preview?: boolean } = {}): Promise<World> {
   const env = await newEnv(name);
   process.env.HOME = env.home;
   const repo = join(temp, `${name}-checkout`);
@@ -132,11 +131,10 @@ async function world(name: string, options: { mode?: string; timeoutMs?: number;
   }
   const jobs = new JobStore(env.state);
   const handover: Handover = { branch: 'P-1-branch', saved, base, previous: { branch: 'main' }, untracked: [], template: null, cleanup: null, at: AT, checked_at: null, step: null };
-  const engine = options.engine ?? 'workflow';
   const job: Job = {
     workspace: 'app', ticket: 'P-1', branch: 'P-1-branch', base: 'main', continues: null, builds_on: null, builds_on_commit: null, base_commit: base, target_commit: base, worktree: null,
     prepared_commit: saved, mr_attempts: 1, mr_conflict_turn: false, fixes: 0, gate_fixes: 0, gate_tokens: 0, state: 'handed_over', iteration: 1, session_id: null, mr: null,
-    created_at: CREATED, updated_at: AT, handover, ...(engine === 'legacy' ? {} : { engine }),
+    created_at: CREATED, updated_at: AT, handover, engine: 'workflow',
   };
   await jobs.write(job);
   const dir = jobs.dir('app', 'P-1');
@@ -523,24 +521,12 @@ test('a tick while a pass is still running is skipped: slow passes never pile up
   assert.ok(passes >= 2 && passes <= 4, String(passes));
 });
 
-test('no preview without one: a workflow without it, a classic or legacy job; the job\'s stored engine counts, not the workspace\'s', { timeout: 60_000 }, async () => {
-  for (const [name, options] of [['preview-none', { preview: false }], ['preview-classic', { engine: 'classic' }], ['preview-legacy', { engine: 'legacy' }]] as const) {
-    const w = await world(name, options);
-    const owner = w.owner();
-    try {
-      await owner.reconcile();
-      assert.deepEqual([owner.statusFor(await w.job()), w.launches], [undefined, 0], name);
-    } finally {
-      await owner.close();
-    }
-  }
-  // The workspace runs classic (never switched, or rolled back): the workflow job still has its preview.
-  const w = await world('preview-rollback');
+test('no preview without one: a job whose frozen workflow gives none', { timeout: 60_000 }, async () => {
+  const w = await world('preview-none', { preview: false });
   const owner = w.owner();
   try {
-    assert.equal(await readWorkspaceEngine('app', join(w.jobs.root, '..')), 'classic');
     await owner.reconcile();
-    assert.equal(statusOf(await until(owner, w, settled)), 'ready');
+    assert.deepEqual([owner.statusFor(await w.job()), w.launches], [undefined, 0]);
   } finally {
     await owner.close();
   }

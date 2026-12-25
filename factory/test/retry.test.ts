@@ -1,10 +1,10 @@
 // End-to-end tests of sf retry (SF-087), the Retry of a transient MR preparation failure after the
 // deciding clean verdict, with the real sf serve, the fake Claude (its --json-schema runs are the
 // Claude reviews), the fake Codex and a real repository with a bare origin: a fetch that fails
-// after the clean verdict and its Retry with no new turn, review or gate; the refusals; the Retry
-// after a restart of sf serve during MR preparation, and a second failure with its new code; the
-// Retry after a restart during the last review, which runs it again before the commit; the push
-// again on mr_push_failed; and no Retry after a conflict turn.
+// after the clean verdict and its Retry with no new turn, review or gate; the refusals; a restart of
+// sf serve during the MR text turn and during the last review, which run again without a Retry; the
+// push again on mr_push_failed, by a new approval and never by sf retry; and no Retry after the turn
+// of a Fix Conflict whose resolution could not be published.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
@@ -17,10 +17,11 @@ import { mrPrompt } from '../src/prompts.js';
 import { saveRegistry } from '../src/registry.js';
 import { loadHandbook } from '../src/server.js';
 import {
-  call, codexLog, codexScript, type Env, fakeCodex, fakeLog, git, newEnv, newRepo, putTask, reviewLog, reviewScript, runCli, script, serve, stop, temp, turnsStarted, waitFor,
+  call, codexLog, codexScript, type Env, fakeCodex, fakeLog, git, newEnv, newRepo, putTask, reviewLog, reviewScript, runCli, script, serve, stop, temp, turnsStarted, waitFor, wholeFlow,
 } from './support/harness.js';
+import { approving, PASSED_TESTS, seconds } from './support/handoff.js';
 
-const CONFLICT_TURN = 'The MR preparation ran a conflict turn whose changes no reviewer saw; tell the Implementer to go on (the iteration is reviewed again).';
+wholeFlow();
 
 function mrText(header: string): string {
   return [
@@ -123,7 +124,7 @@ test('fetch_failed after the clean verdict: sf retry prepares the MR with only t
       '/implement .software-factory/F-1.md',
       'MR preparation for F-1 on branch F-1-fetch-fails. The user approved the reviewed change.',
     ]);
-    assert.equal(log[1]!.prompt, mrPrompt({ ticket: 'F-1', branch: 'F-1-fetch-fails', targetRef: 'origin/main', targetCommit: target, attempt: 1, handbook }));
+    assert.equal(seconds(log[1]!.prompt), mrPrompt({ ticket: 'F-1', branch: 'F-1-fetch-fails', targetRef: 'origin/main', targetCommit: target, attempt: 1, handbook, checks: [PASSED_TESTS] }));
     assert.equal((await reviewLog(env)).length, 1);
     assert.equal((await codexLog(env)).length, 1);
     assert.doesNotMatch(await readFile(join(env.state, 'worktrees', 'app', 'F-1', '.software-factory', 'F-1.md'), 'utf8'), /^## Fix/m);
@@ -145,7 +146,7 @@ test('sf retry is refused with invalid_state on review_failed, on mr_conflict, o
     const at = new Date().toISOString();
     const record = (ticket: string, extra: Partial<Job>): Job => ({
       workspace: 'app', ticket, branch: `${ticket}-x`, base: 'main', continues: null, builds_on: null, builds_on_commit: null,base_commit: null, target_commit: null, worktree: join(temp, 'retry-refused-wt'), prepared_commit: null,
-      mr_attempts: 1, mr_conflict_turn: false, state: 'needs_human', iteration: 1, fixes: 0, gate_fixes: 0, gate_tokens: 0, session_id: null, mr: null, created_at: at, updated_at: at, ...extra,
+      mr_attempts: 1, mr_conflict_turn: false, state: 'needs_human', iteration: 1, fixes: 0, gate_fixes: 0, gate_tokens: 0, session_id: null, mr: null, created_at: at, updated_at: at, engine: 'workflow', ...extra,
     });
     const cases: Array<[string, Partial<Job>, RegExp]> = [
       ['R-1', { error: { code: 'review_failed', message: 'overloaded' } }, /the job is needs_human \(review_failed\)\.$/],
@@ -168,7 +169,7 @@ test('sf retry is refused with invalid_state on review_failed, on mr_conflict, o
   }
 });
 
-test('mr_serve_restarted after recover(): a retry whose fetch fails stops with fetch_failed; the next one prepares the MR without a new review; then mr_push_failed, and sf retry pushes once origin is back', async () => {
+test('sf serve and the runner ending during the MR text turn: the turn runs again by itself, without a stop or a new review; then mr_push_failed: sf retry is refused, and a new approval pushes once origin is back', async () => {
   const env = await newEnv('retry-restart', { SF_REVIEW: 'on' });
   const repo = await newRepo(env, 'retry-restart-repo', true);
   const origin = join(temp, 'retry-restart-repo-origin.git');
@@ -195,37 +196,37 @@ test('mr_serve_restarted after recover(): a retry whose fetch fails stops with f
   await until('the runner to end', async () => !alive(runner));
   served = await serve(env);
   try {
-    const restarted = await waitFor(served, 'S-1', 'needs_human', 1);
-    assert.equal(restarted.error.code, 'mr_serve_restarted');
-
-    // The retry's fetch fails: the job stops again, now with fetch_failed.
-    git(repo, 'remote', 'set-url', 'origin', join(temp, 'no-such-origin.git'));
-    assert.equal((await retry(env, 'S-1')).code, 1);
-    assert.equal((await waitFor(served, 'S-1', 'needs_human', 1)).error.code, 'fetch_failed');
-    git(repo, 'remote', 'set-url', 'origin', origin);
-    const retried = await retry(env, 'S-1');
-    assert.equal(retried.code, 0, retried.stdout + retried.stderr);
+    // The job goes on by itself, with no stop that waits for a Retry.
     await waitFor(served, 'S-1', 'ready_for_human_review', 1);
+    assert.deepEqual((await eventsOf(env, 'S-1')).flatMap((event) => event.state?.to ?? []), ['starting', 'working', 'awaiting_review', 'preparing_mr', 'ready_for_human_review']);
     assert.equal((await reviewLog(env)).length, 1);
-    // No new Implementer turn but the MR text turn (the killed one is not logged); an MR text turn
-    // had run, so its prompt names the previous error.
+    // No new Implementer turn but the MR text turn (the killed one is not logged): a new attempt
+    // without a failure of the cut one, so its prompt names no previous error.
     const log = await fakeLog(env);
-    assert.equal(log.filter((entry) => entry.prompt.startsWith('/implement')).length, 1);
-    const last = log.at(-1)!.prompt;
-    assert.match(last, /^MR preparation for S-1 on branch S-1-serve-restarts\./);
-    assert.ok(last.includes('git fetch origin'), last);
-    assert.equal((await jobs.read('app', 'S-1'))!.mr_attempts, 2);
+    assert.equal(log.length, 2);
+    assert.match(log[0]!.prompt, /^\/implement /);
+    assert.match(log[1]!.prompt, /^MR preparation for S-1 on branch S-1-serve-restarts\./);
+    assert.doesNotMatch(log[1]!.prompt, /This is attempt|The previous attempt failed/);
+    assert.equal((await jobs.read('app', 'S-1'))!.mr_attempts, 1);
 
-    // A failed push: sf retry is sf approve once origin is back.
+    // A failed push goes again with a new approval of its commit, once origin is back, and never by sf retry.
     git(repo, 'remote', 'set-url', 'origin', join(temp, 'no-such-origin.git'));
-    assert.equal((await runCli(env, ['approve', 'app', 'S-1'])).code, 1);
-    assert.equal((await waitFor(served, 'S-1', 'needs_human', 1)).error.code, 'mr_push_failed');
-    const failedAgain = await retry(env, 'S-1');
-    assert.equal(failedAgain.code, 1);
-    assert.match(failedAgain.stdout, /^state: needs_human$/m);
-    assert.match(failedAgain.stdout, /^The push failed; fix it and run sf retry again\.$/m);
+    const approve = async (): ReturnType<typeof runCli> => runCli(env, ['approve', 'app', 'S-1', ...await approving(env, 'S-1')]);
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const failed = await approve();
+      assert.equal(failed.code, 1);
+      assert.match(failed.stdout, /^state: needs_human$/m);
+      assert.match(failed.stdout, /^The push failed; fix it and run sf approve again\.$/m);
+      assert.equal((await waitFor(served, 'S-1', 'needs_human', 1)).error.code, 'mr_push_failed');
+    }
     git(repo, 'remote', 'set-url', 'origin', origin);
-    const pushed = await retry(env, 'S-1');
+    const stopped = (await jobs.read('app', 'S-1'))!;
+    assert.deepEqual(await refusal(env, 'S-1'), {
+      code: 'push_approval_required',
+      message: `The failed push of app/S-1 goes again only with your approval of its commit: use Push again on the Merge request screen, or sf approve --commit ${stopped.prepared_commit}.`,
+    });
+    assert.deepEqual(await jobs.read('app', 'S-1'), stopped);
+    const pushed = await approve();
     assert.equal(pushed.code, 0, pushed.stdout + pushed.stderr);
     assert.match(pushed.stdout, /^state: pushed$/m);
     assert.equal(execFileSync('git', ['--git-dir', origin, 'rev-parse', 'refs/heads/S-1-serve-restarts'], { encoding: 'utf8' }).trim(), (await jobs.read('app', 'S-1'))!.prepared_commit);
@@ -235,20 +236,20 @@ test('mr_serve_restarted after recover(): a retry whose fetch fails stops with f
   }
 });
 
-test('sf serve ending while the last review runs: the Retry of mr_serve_restarted runs it before the commit', async () => {
+test('sf serve and the runner ending while the last review runs: it runs again by itself, before the commit', async () => {
   const env = await newEnv('retry-last-review', { SF_REVIEW: 'on', SF_SIMPLIFY: 'off' });
   const repo = await newRepo(env, 'retry-last-review-repo', true);
   const skill = join(env.home, 'team-review');
   await mkdir(skill, { recursive: true });
   await writeFile(join(skill, 'SKILL.md'), '---\nname: team-review\ndescription: How the team reads a change.\n---\n# Team review\n\nRead every line.\n');
-  await saveRegistry({ workspaces: { app: { read_checkout: repo, work_checkout: repo, last_review_skill: skill } } }, env.config);
+  await saveRegistry({ workspaces: { app: { read_checkout: repo, work_checkout: repo, test_command: 'echo all tests passed', last_review_skill: skill } } }, env.config);
   await putTask(env, repo, 'S-2', 'Last review restarts');
   const prepared = { write: { '.software-factory/S-2.mr.md': mrText('feat(S-2): Last review restarts') }, text: 'prepared' };
   await script(env, [{ write: { 'README.md': 'hello reader\n' }, text: 'iteration 1' }, prepared, prepared]);
   const answer = { summary: 'One question.', comments: [{ path: 'README.md', line: 1, text: 'Which reader?', kind: 'question' }] };
   await reviewScript(env, [
     { output: { verdict: 'clean', summary: 'Right.', items: [], accepted_sensitive: [] } },
-    // The first run is left without its runner; the Retry's waits until the test has seen the commit held.
+    // The first run is left without its runner; the second one waits until the test has seen the commit held.
     { output: answer, startFile: 'lr-1-started', waitFile: 'lr-never' },
     { output: answer, startFile: 'lr-2-started', waitFile: 'lr-2' },
   ]);
@@ -269,12 +270,9 @@ test('sf serve ending while the last review runs: the Retry of mr_serve_restarte
   await until("the first run's session to end", async () => ended(session));
   served = await serve(env);
   try {
-    assert.equal((await waitFor(served, 'S-2', 'needs_human', 1)).error.code, 'mr_serve_restarted');
+    // The cut run is not counted: the last review starts again with no Retry, and holds the commit.
+    await until('the last review to start again', async () => (await readFile(join(env.home, 'lr-2-started'), 'utf8').catch(() => '')) !== '');
     assert.equal(await jobs.readLastReview('app', 'S-2', 1), undefined);
-    const retried = await retry(env, 'S-2');
-    assert.equal(retried.code, 0, retried.stdout + retried.stderr);
-    // The Retry's run starts as its MR text turn ends, and holds the commit.
-    await until("the Retry's last review to start", async () => (await readFile(join(env.home, 'lr-2-started'), 'utf8').catch(() => '')) !== '');
     await new Promise((resolve) => setTimeout(resolve, 1000));
     const held = (await jobs.read('app', 'S-2'))!;
     assert.deepEqual([held.state, held.prepared_commit], ['preparing_mr', null]);
@@ -287,12 +285,14 @@ test('sf serve ending while the last review runs: the Retry of mr_serve_restarte
     assert.equal(log.length, 2);
     assert.match(log[1]!.prompt, /^Last review of ticket S-2, iteration 1: /);
     assert.notEqual((await jobs.read('app', 'S-2'))!.prepared_commit, null);
+    assert.deepEqual((await eventsOf(env, 'S-2')).flatMap((event) => event.state?.to ?? []), ['starting', 'working', 'awaiting_review', 'preparing_mr', 'ready_for_human_review']);
+    assert.equal((await fakeLog(env)).length, 2);
   } finally {
     await stop(served);
   }
 });
 
-test('mr_failed after a conflict turn (the resolution is applied, then the publish fails): sf retry is refused, the iteration must be reviewed again', async () => {
+test('publish_failed after the turn of the Fix Conflict (the resolution is made, then its publication fails): sf retry is refused, as after no transient failure', async () => {
   const env = await newEnv('retry-conflict');
   const repo = await newRepo(env, 'retry-conflict-repo', true);
   const origin = join(temp, 'retry-conflict-repo-origin.git');
@@ -301,8 +301,8 @@ test('mr_failed after a conflict turn (the resolution is applied, then the publi
   await script(env, [
     { write: { 'README.md': 'hello change\n' }, text: 'iteration 1' },
     { write: { '.software-factory/C-1.mr.md': mrText('feat(C-1): Conflict') }, text: 'MR text' },
-    // The conflict turn resolves the file, and removes the last iteration's meta.json, so the
-    // publication of the resolution fails after the rebase continued.
+    // The turn of the Fix Conflict resolves the file, and removes the last iteration's meta.json, so
+    // the publication of the resolution fails.
     { write: { 'README.md': 'hello change and upstream\n' }, run: [['rm', meta]], text: 'resolved' },
   ]);
   const served = await serve(env);
@@ -317,10 +317,13 @@ test('mr_failed after a conflict turn (the resolution is applied, then the publi
 
     await call(served, 'mark_clean', { workspace: 'app', ticket: 'C-1' });
     const stopped = await waitFor(served, 'C-1', 'needs_human', 1);
-    assert.equal(stopped.error.code, 'mr_failed', JSON.stringify(stopped.error));
+    assert.deepEqual(stopped.error, { code: 'publish_failed', message: 'The Report and Patch could not be published.' });
     const jobs = new JobStore(env.state);
-    assert.equal((await jobs.read('app', 'C-1'))!.mr_conflict_turn, true);
-    assert.deepEqual(await refusal(env, 'C-1'), { code: 'invalid_state', message: CONFLICT_TURN });
+    assert.match(await readFile(join(env.state, 'worktrees', 'app', 'C-1', '.software-factory', 'C-1.md'), 'utf8'), /^## Fix 1: Conflict$/m);
+    assert.equal((await jobs.read('app', 'C-1'))!.mr_conflict_turn, false);
+    const refused = await refusal(env, 'C-1');
+    assert.equal(refused.code, 'invalid_state');
+    assert.match(refused.message, /^sf retry needs needs_human after a transient MR preparation failure .+; the job is needs_human \(publish_failed\)\.$/);
     assert.equal((await fakeLog(env)).length, 3);
     assert.equal((await jobs.read('app', 'C-1'))!.state, 'needs_human');
   } finally {
@@ -329,7 +332,7 @@ test('mr_failed after a conflict turn (the resolution is applied, then the publi
   }
 });
 
-test('a conflict resolution reviewed clean, then fetch_failed: mr_conflict_turn is cleared once it went back to review, and sf retry prepares the MR without another review', async () => {
+test('a conflict resolution reviewed clean, then fetch_failed: mr_conflict_turn is not set, and sf retry prepares the MR without another review, its MR text turn told of the failed fetch', async () => {
   const env = await newEnv('retry-resolved', { SF_REVIEW: 'on' });
   const repo = await newRepo(env, 'retry-resolved-repo', true);
   const origin = join(temp, 'retry-resolved-repo-origin.git');
@@ -337,11 +340,11 @@ test('a conflict resolution reviewed clean, then fetch_failed: mr_conflict_turn 
   await putTask(env, repo, 'C-2', 'Resolved');
   const upstream = `git clone -q "${origin}" "${other}" && cd "${other}" && printf "hello upstream\\n" > README.md && git commit -q -am upstream && git push -q origin main`;
   await script(env, [
-    // Iteration 1, and origin's main moves in the same line, so the rebase of Clean conflicts.
+    // Iteration 1, and origin's main moves in the same line, so the rebase at the commit conflicts.
     { write: { 'README.md': 'hello change\n' }, run: [['sh', '-c', upstream]], text: 'iteration 1' },
     { write: { '.software-factory/C-2.mr.md': mrText('feat(C-2): Resolved') }, text: 'MR text' },
-    // The conflict turn resolves it and points origin at a missing path: the fetch after the clean
-    // review of the resolution fails.
+    // The turn of the Fix Conflict resolves it and points origin at a missing path: the fetch after
+    // the clean review of the resolution fails.
     { write: { 'README.md': 'hello change and upstream\n' }, run: [['git', 'remote', 'set-url', 'origin', join(temp, 'no-such-origin.git')]], text: 'resolved' },
     // The MR text turn of the Retry: the MR text is still in the worktree.
     { text: 'MR text kept' },
@@ -353,7 +356,7 @@ test('a conflict resolution reviewed clean, then fetch_failed: mr_conflict_turn 
     await call(served, 'start', { workspace: 'app', ticket: 'C-2' });
     const stopped = await waitFor(served, 'C-2', 'needs_human', 2);
     assert.equal(stopped.error.code, 'fetch_failed', JSON.stringify(stopped.error));
-    assert.match(stopped.report, /^resolved\n\n## MR preparation\n/);
+    assert.match(stopped.report, /^resolved\n\n## Changed files\n/);
     const jobs = new JobStore(env.state);
     assert.deepEqual([(await jobs.read('app', 'C-2'))!.mr_conflict_turn, (await jobs.read('app', 'C-2'))!.mr_attempts], [false, 1]);
     assert.equal((await reviewLog(env)).length, 2);
@@ -368,7 +371,9 @@ test('a conflict resolution reviewed clean, then fetch_failed: mr_conflict_turn 
     assert.equal((await reviewLog(env)).length, 2);
     assert.deepEqual((await fakeLog(env)).map((entry) => entry.prompt.split('\n')[0]).slice(0, 1), ['/implement .software-factory/C-2.md']);
     assert.equal((await fakeLog(env)).length, 4);
-    assert.match((await fakeLog(env))[3]!.prompt, /^MR preparation for C-2 on branch C-2-resolved\./);
+    const last = (await fakeLog(env))[3]!.prompt;
+    assert.match(last, /^MR preparation for C-2 on branch C-2-resolved\./);
+    assert.match(last, /^This is attempt 2\. The previous attempt failed: The review's verdict could not be applied: git fetch origin failed\.$/m);
   } finally {
     await stop(served);
     await rm(other, { recursive: true, force: true });

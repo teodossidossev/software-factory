@@ -13,8 +13,10 @@ import { JobStore } from '../src/jobs.js';
 import { jobNotification } from '../src/notify.js';
 import { writeTask } from '../src/task-file.js';
 import { startFakeForge } from './support/fake-forge.js';
-import { call, type Env, git, newEnv, newRepo, refused, runCli, script, serve, stop, temp, waitFor } from './support/harness.js';
-import { config, mrText, mrTurn, refusedSocket, remoteTip, rev } from './support/handoff.js';
+import { call, type Env, git, newEnv, newRepo, refused, runCli, script, serve, stop, temp, waitFor, wholeFlow } from './support/harness.js';
+import { approving, config, mrText, mrTurn, refusedSocket, remoteTip, rev } from './support/handoff.js';
+
+wholeFlow();
 
 const CONTINUES = 'feature-x';
 const BRANCH = 'T-1-change-readme';
@@ -82,7 +84,7 @@ test('a continuing job starts from origin/<continues>, is rebased onto its moved
     // The origin is on GitHub now; the push still goes to the bare repository.
     git(repo, 'remote', 'set-url', 'origin', 'https://github.com/acme/app.git');
     git(repo, 'remote', 'set-url', '--push', 'origin', origin);
-    const approved = await runCli(env, ['approve', 'app', 'T-1']);
+    const approved = await runCli(env, ['approve', 'app', 'T-1', ...await approving(env, 'T-1')]);
     assert.equal(approved.code, 0, approved.stdout + approved.stderr);
     assert.ok(approved.stdout.includes(`https://github.com/acme/app/compare/main...${CONTINUES}?expand=1`), approved.stdout);
     job = (await jobs.read('app', 'T-1'))!;
@@ -146,7 +148,7 @@ test('with merge requests off, Approve of a continuing job is refused with the f
     await call(served, 'mark_clean', { workspace: 'app', ticket: 'T-1' });
     await waitFor(served, 'T-1', 'ready_for_human_review', 1);
     // The origin is a local bare repository: merge requests are off, so no open one can be found.
-    const off = await runCli(env, ['approve', 'app', 'T-1']);
+    const off = await runCli(env, ['approve', 'app', 'T-1', ...await approving(env, 'T-1')]);
     assert.equal(off.code, 1, off.stdout + off.stderr);
     assert.match(off.stderr, /^sf: Merge requests are off for this workspace: the origin URL of the checkout names no GitHub or GitLab repository\.$/m);
     assert.equal(remoteTip(origin, CONTINUES), tip);
@@ -156,7 +158,7 @@ test('with merge requests off, Approve of a continuing job is refused with the f
     git(repo, 'remote', 'set-url', 'origin', 'https://github.com/acme/app.git');
     git(repo, 'remote', 'set-url', '--push', 'origin', origin);
     const moved = move('other.txt');
-    const approved = await runCli(env, ['approve', 'app', 'T-1']);
+    const approved = await runCli(env, ['approve', 'app', 'T-1', ...await approving(env, 'T-1')]);
     assert.equal(approved.code, 1, approved.stdout + approved.stderr);
     const job = (await jobs.read('app', 'T-1'))!;
     assert.equal(job.state, 'needs_human');

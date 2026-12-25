@@ -14,9 +14,11 @@ import type { FactoryError } from '../src/errors.js';
 import { checkBranchFree, commentCharFor, undoHandover } from '../src/handoff.js';
 import { mrMessage } from '../src/mr.js';
 import { saveRegistry } from '../src/registry.js';
-import { call, codexScript, fakeLog, git, newEnv, newRepo, putTask, readyCheck, refused, reviewScript, runCli, script, serve, stop, temp, turnsStarted, waitFor } from './support/harness.js';
+import { call, codexScript, fakeLog, git, newEnv, newRepo, putTask, readyCheck, refused, reviewScript, runCli, script, serve, stop, temp, turnsStarted, waitFor, wholeFlow } from './support/harness.js';
 import { CLAUDE_CLEAN, GATE_CLEAN, GATE_FIX, gateEnv, until } from './support/gate.js';
-import { config, exists, gitCode, head, job, mrText, mrTurn, refusedSocket, remoteTip, rev, type Setup, setup, status, toClean, worktreeOf } from './support/handoff.js';
+import { approving, config, exists, gitCode, head, job, mrText, mrTurn, refusedSocket, remoteTip, rev, seconds, type Setup, setup, status, toClean, withPassedTests, worktreeOf } from './support/handoff.js';
+
+wholeFlow();
 
 // git stripspace --strip-comments on text in the checkout, as an IDE filters comment lines: the
 // checkout's own core.commentChar, no global or system config.
@@ -207,10 +209,10 @@ test('automatic hand-over at ready: the checkout on the branch at B with the job
   git(s.repo, 'stash', 'pop', '-q');
   assert.equal(status(s.repo), ' M README.md\nA  src/new.txt\n');
   assert.equal(gitCode(s.repo, 'diff', '--quiet', 'refs/factory/H-1'), 0);
-  // The commit message, # headings kept.
+  // The commit message, # headings kept, with the run of the tests under Testing.
   const template = config(s.repo, 'commit.template')!;
-  const message = mrMessage(mrText('feat(H-1): Hand it over'));
-  assert.equal(await readFile(template, 'utf8'), `${message.title}\n\n${message.body}`);
+  const message = mrMessage(withPassedTests(mrText('feat(H-1): Hand it over')));
+  assert.equal(seconds(await readFile(template, 'utf8')), `${message.title}\n\n${message.body}`);
   assert.equal(template, join(s.repo, '.git', 'factory', 'H-1.commit-msg'));
   assert.equal(config(s.repo, 'commit.cleanup'), 'scissors');
   // The comment character starts no line of the message (; for the usual one), recorded with the
@@ -236,7 +238,7 @@ test('automatic hand-over at ready: the checkout on the branch at B with the job
   await runCli(s.env, ['abort', 'app', 'H-2']);
 
   // Approve: the user did not commit, so the saved commit is pushed and the branch moves to it.
-  const pushed = await runCli(s.env, ['approve', 'app', 'H-1']);
+  const pushed = await runCli(s.env, ['approve', 'app', 'H-1', ...await approving(s.env, 'H-1')]);
   assert.equal(pushed.code, 0, pushed.stdout + pushed.stderr);
   assert.match(pushed.stdout, new RegExp(`^message: Pushed the factory's commit ${saved.slice(0, 12)}\\.$`, 'm'));
   assert.equal(remoteTip(s.origin, branch), saved);
@@ -336,7 +338,7 @@ test('SF_HANDOFF=off: ready_for_human_review with the worktree; Approve pushes a
   // A workspace without its own handoff follows SF_HANDOFF, and the notice names it (SF-083).
   assert.deepEqual([ready.worktree, ready.handoff_skipped, ready.handover], [worktreeOf(s.env, 'O-1'), { code: 'handoff_off', message: 'O-1: ready; hand-over off (SF_HANDOFF=off)' }, undefined]);
   assert.equal(head(s.repo), 'refs/heads/main');
-  const pushed = await runCli(s.env, ['approve', 'app', 'O-1']);
+  const pushed = await runCli(s.env, ['approve', 'app', 'O-1', ...await approving(s.env, 'O-1')]);
   assert.equal(pushed.code, 0, pushed.stdout + pushed.stderr);
   assert.equal(remoteTip(s.origin, 'O-1-hand-it-over'), ready.prepared_commit);
   assert.equal(await exists(worktreeOf(s.env, 'O-1')), false);
@@ -357,7 +359,7 @@ test('handoffOffNotice (SF-083): the workspace\'s handoff wins over SF_HANDOFF; 
 
 test('a workspace with handoff "off" under SF_HANDOFF=checkout (SF-083), set while sf serve runs: the job stays in ready_for_human_review with its worktree, the checkout untouched, and sf status names the workspace\'s setting', async () => {
   const s = await setup('ws-handoff-off');
-  await saveRegistry({ workspaces: { app: { read_checkout: s.repo, handoff: 'off' } } }, s.env.config);
+  await saveRegistry({ workspaces: { app: { read_checkout: s.repo, test_command: 'echo all tests passed', handoff: 'off' } } }, s.env.config);
   await script(s.env, [{ write: { 'README.md': 'workspace off\n' }, text: 'iteration 1' }, mrTurn('P-1')]);
   await toClean(s, 'P-1');
   await waitFor(s.served, 'P-1', 'ready_for_human_review');
@@ -375,7 +377,7 @@ test('a workspace with handoff "off" under SF_HANDOFF=checkout (SF-083), set whi
 
 test('a workspace with handoff "checkout" under SF_HANDOFF=off (SF-083): the job is handed over to its checkout', async () => {
   const s = await setup('ws-handoff-on', { SF_HANDOFF: 'off' });
-  await saveRegistry({ workspaces: { app: { read_checkout: s.repo, handoff: 'checkout' } } }, s.env.config);
+  await saveRegistry({ workspaces: { app: { read_checkout: s.repo, test_command: 'echo all tests passed', handoff: 'checkout' } } }, s.env.config);
   await script(s.env, [{ write: { 'README.md': 'workspace on\n' }, text: 'iteration 1' }, mrTurn('Q-1')]);
   await toClean(s, 'Q-1');
   await waitFor(s.served, 'Q-1', 'handed_over');
@@ -660,7 +662,7 @@ test('Approve on a handed-over job: a rejected push keeps the job handed_over wi
   await writeFile(hook, '#!/bin/sh\necho rejected by the test >&2\nexit 1\n');
   await chmod(hook, 0o755);
   const before = [head(s.repo), rev(s.repo, 'HEAD'), status(s.repo), config(s.repo, 'commit.template')];
-  const rejected = await runCli(s.env, ['approve', 'app', 'P-1']);
+  const rejected = await runCli(s.env, ['approve', 'app', 'P-1', ...await approving(s.env, 'P-1')]);
   assert.equal(rejected.code, 1);
   assert.match(rejected.stdout, /^state: handed_over$/m);
   assert.match(rejected.stdout, /The push failed/);
@@ -678,11 +680,11 @@ test('Approve on a handed-over job: a rejected push keeps the job handed_over wi
   const tip = rev(s.repo, 'HEAD');
   // A tip that does not descend from B first: refused.
   git(s.repo, 'update-ref', `refs/heads/${branch}`, git(s.repo, 'commit-tree', `${tip}^{tree}`, '-m', 'orphan').trim());
-  const orphan = await runCli(s.env, ['approve', 'app', 'P-1']);
+  const orphan = await runCli(s.env, ['approve', 'app', 'P-1', ...await approving(s.env, 'P-1', rev(s.repo, branch))]);
   assert.equal(orphan.code, 1);
   assert.match(orphan.stderr, new RegExp(`^sf: The tip of ${branch} does not descend from the job's base ${base!.slice(0, 12)}; push it yourself or take it back\\.$`, 'm'));
   git(s.repo, 'update-ref', `refs/heads/${branch}`, tip);
-  const pushed = await runCli(s.env, ['approve', 'app', 'P-1']);
+  const pushed = await runCli(s.env, ['approve', 'app', 'P-1', ...await approving(s.env, 'P-1', tip)]);
   assert.equal(pushed.code, 0, pushed.stdout + pushed.stderr);
   assert.match(pushed.stdout, new RegExp(`^message: Pushed your commit ${tip.slice(0, 12)} \\(feat\\(P-1\\): mine\\)\\.$`, 'm'));
   assert.equal(remoteTip(s.origin, branch), tip);

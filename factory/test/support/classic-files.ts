@@ -11,21 +11,6 @@ const CHECKS: readonly string[] = [
 
 // Approve, the push and the merge request, the hand-over, the quick fix, the landing.
 const DELIVERY: readonly string[] = [
-  'approve',
-  'auto-land',
-  'continues',
-  'dashboard-actions',
-  'handoff',
-  'handoff-merged',
-  'handoff-recover',
-  'handoff-sensitive-flow',
-  'landing-messages',
-  'managed-preview',
-  'merge-request',
-  'quick-fix-flow',
-  'retry',
-  'workflow-change-request',
-  'workflow-landing-recovery',
 ];
 
 // The runner, its turns and messages, the pause, the sandbox, the queue.

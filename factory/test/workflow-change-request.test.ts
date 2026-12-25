@@ -5,8 +5,8 @@
 // before the job's first write; the review rounds' caps; the last review and its triage; the runner
 // killed at each cut of the message's delivery, which sf serve's start picks up alone (the
 // further cuts during Ask for changes, a worktree left behind and an Ask for changes that cannot be
-// finished are in workflow-change-request-kill.test.ts); a hand-over before it that was refused or cut
-// off; and the runs that keep the classic way.
+// finished are in workflow-change-request-kill.test.ts); and a hand-over before it that was refused or
+// cut off.
 import assert from 'node:assert/strict';
 import { mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -498,39 +498,6 @@ describe('a change asked for after a hand-over that did not succeed', PARALLEL, 
       await reach(w, 'handed_over', 3);
       assert.deepEqual([(await jobOf(w)).workflow_superseded, (await checkpointOf(w)).superseded, await readFile(join(w.repo, 'notes.txt'), 'utf8')], [undefined, undefined, 'mine\n']);
       await assertToldOnce(w, 2);
-    } finally {
-      await stop(w.served);
-    }
-  });
-});
-
-describe('the runs that keep the classic way', PARALLEL, () => {
-  test('a classic claim, handed over: Ask for changes, the turn and the next hand-over, no checkpoint', TIMEOUT, async () => {
-    const w = await finished('change-classic', 'handed_over', { engine: 'classic' });
-    try {
-      await writeFile(join(w.repo, 'notes.txt'), 'mine\n');
-      await told(w, 'Keep my notes.');
-      await started(w, 'fix');
-      assert.equal(await readFile(join(worktreeOf(w.env, T), 'notes.txt'), 'utf8'), 'mine\n');
-      await release(w, 'fix');
-      await reach(w, 'handed_over', 2);
-      assert.equal(await exists(join(w.dir, CHECKPOINT_FILE)), false);
-    } finally {
-      await stop(w.served);
-    }
-  });
-
-  test('a run an earlier version pinned at a quick fix: a later message leaves the pin and the checkpoint\'s position, and no continuation', TIMEOUT, async () => {
-    const w = await finished('change-pinned', 'ready_for_human_review', { turns: [turn('fix'), PREPARED] });
-    try {
-      const before = await checkpointOf(w);
-      const { position } = before;
-      await writeFile(join(w.dir, CHECKPOINT_FILE), `${JSON.stringify({ ...before, superseded: 'quick_fix' }, null, 2)}\n`);
-      await w.jobs.write({ ...(await jobOf(w)), workflow_superseded: 'quick_fix' });
-      await told(w, 'Name the reader.');
-      await reach(w, 'ready_for_human_review', 2);
-      const after = await checkpointOf(w);
-      assert.deepEqual([(await jobOf(w)).workflow_superseded, after.superseded, after.position, after.continuations ?? {}], ['quick_fix', 'quick_fix', position, {}]);
     } finally {
       await stop(w.served);
     }

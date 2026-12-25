@@ -10,13 +10,15 @@
 // process below it and every process of its mark (RUN_MARK), and the run fails, so one file cannot
 // hold the suite forever; so is a file whose output processes it left still hold open after it
 // exited. A child's output is printed whole: a passing file's when it ends, a failing file's at
-// the end of the run. After the parallel run, up to MAX_RETRIED_FILES failed files run once more,
-// one at a time (a file can fail under the load of a full run, as a time-sensitive test that misses
-// its deadline), none when one of them was killed at its limit on a calm machine (one killed while
-// the machine was busy counts as failed): one that passes then counts as passed, its first output
-// printed all the same. A file failing twice never exits 0.
+// the end of the run. After the parallel run, up to MAX_RETRIED_FILES failed files get a retry,
+// one at a time (a test can miss its deadline under the load of a full run), none when one of them
+// was killed at its limit on a calm machine (one killed while the machine was busy counts as
+// failed): one that passes then counts as passed, its first output printed all the same. The retry
+// repeats only the tests that failed: Node (--test-rerun-failures) keeps those that passed in a
+// state file per test file. A file that left none or an empty one, whose retry passes without a test
+// to repeat, or whose Node lacks the option runs whole again. A file failing twice never exits 0.
 import { spawn } from 'node:child_process';
-import { globSync, readdirSync, readFileSync } from 'node:fs';
+import { globSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import os from 'node:os';
 import { basename, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -57,6 +59,8 @@ export type RunTestsDeps = {
   // The machine's cores, for the busy limit: the load average is the whole machine's, whatever the
   // run's quota (default: cores).
   machineCores?: number;
+  // Whether the children's Node has --test-rerun-failures (default: whether this one has it).
+  rerunFailures?: boolean;
   // run-tests' own lines (stderr); write: a child's output (stdout).
   log: (line: string) => void;
   write: (text: string) => void;
@@ -176,9 +180,9 @@ export function niceValue(env: Env): Result<number> {
   return { ok: false, error: `SF_TEST_NICE must be unset (nice ${DEFAULT_NICE}) or 0 (no priority change), not ${JSON.stringify(raw)}` };
 }
 
-// A child's arguments: --test, the mode's flags, the caller's arguments, the file.
-export function testArgs(mode: Mode, extra: readonly string[], file: string): string[] {
-  return ['--test', ...MODES[mode].flags, ...extra, file];
+// A child's arguments: --test, the mode's flags, its state file if any, the caller's arguments, the file.
+export function testArgs(mode: Mode, extra: readonly string[], file: string, state?: string): string[] {
+  return ['--test', ...MODES[mode].flags, ...(state === undefined ? [] : [`--test-rerun-failures=${state}`]), ...extra, file];
 }
 
 // The mode's test files, relative to root and sorted, expanded without a shell.
@@ -218,17 +222,19 @@ function filesOfPart(files: readonly string[], times: FileTimes, { part, parts }
   return mine.sort();
 }
 
+// The names of the processes proc shows now, their pids; none without proc.
+function processes(proc: string): string[] {
+  try {
+    return readdirSync(proc).filter((name) => /^\d+$/.test(name));
+  } catch { // no proc: no processes
+    return [];
+  }
+}
+
 // The pids below pid (its children, theirs, and so on) as proc shows them now; none without proc.
 export function descendants(pid: number, proc = '/proc'): number[] {
   const children = new Map<number, number[]>();
-  let names: string[];
-  try {
-    names = readdirSync(proc);
-  } catch { // no proc: no descendants
-    return [];
-  }
-  for (const name of names) {
-    if (!/^\d+$/.test(name)) continue;
+  for (const name of processes(proc)) {
     let stat: string;
     try {
       stat = readFileSync(join(proc, name, 'stat'), 'utf8');
@@ -282,14 +288,8 @@ export const RUN_MARK = 'RUN_TESTS_MARK';
 export function marked(mark: string, proc = '/proc', self = process.pid): number[] {
   const wanted = `${RUN_MARK}=${mark}`;
   const found: number[] = [];
-  let names: string[];
-  try {
-    names = readdirSync(proc);
-  } catch { // no proc: no marked processes
-    return [];
-  }
-  for (const name of names) {
-    if (!/^\d+$/.test(name) || Number(name) === self) continue;
+  for (const name of processes(proc)) {
+    if (Number(name) === self) continue;
     try {
       if (readFileSync(join(proc, name, 'environ'), 'utf8').split('\0').includes(wanted)) found.push(Number(name));
     } catch { // gone, or not ours: not marked
@@ -348,6 +348,20 @@ function retryAllowed(env: Env, failed: readonly FileEnd[]): boolean {
   return env.SF_TEST_RETRY !== '0' && failed.length > 0 && failed.length <= MAX_RETRIED_FILES && !failed.some((end) => end.timedOut && !end.busy);
 }
 
+// Whether value is an attempt of a state file: an object, each value naming the attempt its test passed in.
+const isAttempt = (value: unknown): value is Record<string, { passed_on_attempt: number }> =>
+  typeof value === 'object' && value !== null && !Array.isArray(value) && Object.values(value).every((entry) => Number.isInteger(entry?.passed_on_attempt));
+
+// Whether a test passed in the last run that wrote this state file: an array of attempts, from 0.
+function testPassedLast(state: string): boolean {
+  try {
+    const attempts: unknown = JSON.parse(readFileSync(state, 'utf8'));
+    return Array.isArray(attempts) && attempts.every(isAttempt) && Object.values(attempts.at(-1) ?? {}).some((entry) => entry.passed_on_attempt === attempts.length - 1);
+  } catch { // no state or no JSON: it shows no test that passed, as one of another shape
+    return false;
+  }
+}
+
 // A retried file's two outputs, under a line that says how its runs ended.
 function retryReport(file: string, first: FileEnd, retry: FileEnd): string {
   const how = passed(retry) ? 'failed on the first run, passed on the retry' : 'failed on the first run and on the retry';
@@ -364,36 +378,22 @@ function retryReport(file: string, first: FileEnd, retry: FileEnd): string {
 // file matches, or a failing file could not start, was killed by a signal or ran past its limit;
 // else the first failing file's exit code, or 0. Never calls process.exit.
 export async function main(argv: string[], deps: RunTestsDeps = defaultDeps()): Promise<number> {
+  const usageError = (error: string): number => {
+    deps.log(`run-tests: ${error}`);
+    return 2;
+  };
   const [mode, ...extra] = argv;
-  if (!isMode(mode)) {
-    deps.log(`run-tests: the mode must be unit or browser, not ${JSON.stringify(mode ?? '')}`);
-    return 2;
-  }
+  if (!isMode(mode)) return usageError(`the mode must be unit or browser, not ${JSON.stringify(mode ?? '')}`);
   const n = concurrency(deps.env, deps.cores);
-  if (!n.ok) {
-    deps.log(`run-tests: ${n.error}`);
-    return 2;
-  }
+  if (!n.ok) return usageError(n.error);
   const nice = niceValue(deps.env);
-  if (!nice.ok) {
-    deps.log(`run-tests: ${nice.error}`);
-    return 2;
-  }
+  if (!nice.ok) return usageError(nice.error);
   const limit = fileTimeout(deps.env);
-  if (!limit.ok) {
-    deps.log(`run-tests: ${limit.error}`);
-    return 2;
-  }
+  if (!limit.ok) return usageError(limit.error);
   const busyLimit = busyLoad(deps.env, deps.machineCores ?? deps.cores);
-  if (!busyLimit.ok) {
-    deps.log(`run-tests: ${busyLimit.error}`);
-    return 2;
-  }
+  if (!busyLimit.ok) return usageError(busyLimit.error);
   const part = testPart(deps.env);
-  if (!part.ok) {
-    deps.log(`run-tests: ${part.error}`);
-    return 2;
-  }
+  if (!part.ok) return usageError(part.error);
   const root = deps.root ?? PACKAGE_ROOT;
   const all = testFiles(mode, root);
   if (all.length === 0) {
@@ -409,25 +409,28 @@ export async function main(argv: string[], deps: RunTestsDeps = defaultDeps()): 
 
   // NODE_COMPILE_CACHE as the caller set it, else the run's own; the test processes pass it on.
   const childEnv: Env = { ...deps.env, NODE_COMPILE_CACHE: deps.env.NODE_COMPILE_CACHE || join(root, COMPILE_CACHE_DIR) };
+  // The folder of the run's state files while it lasts; undefined with a Node that writes none.
+  let states: string | undefined;
+  const stateFile = (file: string): string | undefined => states && join(states, `${basename(file)}.json`);
   const running = new Set<number>();
   const load = deps.load ?? machineLoad;
   // The files of the run from their runFile call to their end (running holds pids only).
   let active = 0;
   // The lanes' waits for the load: each ends at its poll, or at once when woken.
   const waits = new Set<() => void>();
-  const wake = (): void => {
-    for (const end of [...waits]) end();
-  };
+  const wake = (): void => [...waits].forEach((end) => end());
   let marks = 0;
-  let interrupted = false;
   let warned = false;
-  const removeInterrupt = deps.onInterrupt?.(() => {
-    if (!interrupted) {
-      interrupted = true;
-      deps.log('run-tests: interrupted; the running test files are killed');
-    }
+  // stop ends the run early (an interrupt, a lane that threw): it starts no more and kills the running.
+  let stopped = false;
+  const stop = (): void => {
+    stopped = true;
     for (const pid of running) deps.kill(pid);
     wake();
+  };
+  const removeInterrupt = deps.onInterrupt?.(() => {
+    if (!stopped) deps.log('run-tests: interrupted; the running test files are killed');
+    stop();
   });
 
   // One file in its own child; resolves when the child has ended.
@@ -436,20 +439,21 @@ export async function main(argv: string[], deps: RunTestsDeps = defaultDeps()): 
     const started = Date.now();
     const output: Buffer[] = [];
     const mark = `${process.pid}-${(marks += 1)}`;
-    const child = deps.spawn(process.execPath, testArgs(mode, extra, file), { cwd: root, env: { ...childEnv, [RUN_MARK]: mark }, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
-    child.stdout?.on('data', (chunk: Buffer) => output.push(chunk));
-    child.stderr?.on('data', (chunk: Buffer) => output.push(chunk));
+    let child: ChildLike;
+    try {
+      child = deps.spawn(process.execPath, testArgs(mode, extra, file, stateFile(file)), { cwd: root, env: { ...childEnv, [RUN_MARK]: mark }, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    } catch (err) { // stopped here, before the lane's own catch: a lane that starts in this tick takes no file
+      stop();
+      throw err;
+    }
+    for (const stream of [child.stdout, child.stderr]) stream?.on('data', (chunk) => output.push(chunk));
     let timedOut = false;
-    // Whether the machine was busy when the file was killed at its limit.
-    let busyAtKill = false;
-    let failed: string | undefined;
+    let busyAtKill = false; // whether the machine was busy when the file was killed at its limit
     let settled = false;
     let grace: NodeJS.Timeout | undefined;
     // Kills the child's group and tree, and every process of it that left both (by its mark).
     const killAll = (): void => {
-      const left = deps.marked?.(mark) ?? [];
-      if (child.pid !== undefined) deps.kill(child.pid);
-      for (const pid of left) deps.kill(pid);
+      for (const pid of [child.pid, ...(deps.marked?.(mark) ?? [])]) if (pid !== undefined) deps.kill(pid);
     };
     const timer = setTimeout(() => {
       timedOut = true;
@@ -467,17 +471,10 @@ export async function main(argv: string[], deps: RunTestsDeps = defaultDeps()): 
       active -= 1;
       const how = timedOut ? { failure: `exceeded ${limit.value} ms and was killed` } : end;
       resolve({ ...how, output: Buffer.concat(output).toString('utf8'), ms: Date.now() - started, timedOut, busy: busyAtKill });
-      // A lane that gives way looks at the load again.
-      wake();
+      wake(); // a lane that gives way looks at the load again
     };
-    child.on('error', (err: Error) => {
-      failed = `could not start node --test: ${err.message}`;
-      settle({ failure: failed });
-    });
-    // How the child ended: an exit code, a signal, or the spawn error before either.
-    const ended = (code: number | null, signal: NodeJS.Signals | null): void => {
-      settle(failed !== undefined ? { failure: failed } : code === null ? { failure: `was killed by ${signal ?? 'a signal'}` } : { code });
-    };
+    // A close may follow a spawn error: the first end stays.
+    child.on('error', (err: Error) => settle({ failure: `could not start node --test: ${err.message}` }));
     // An exited child is no longer past its limit; its output may close later. Still open after the
     // grace, it is held by processes the file left: the file failed, and they are killed with every
     // other process of its mark.
@@ -492,17 +489,15 @@ export async function main(argv: string[], deps: RunTestsDeps = defaultDeps()): 
         settle(timedOut ? { code: 1 } : { failure: left });
       }, graceMs);
     });
-    child.on('close', ended);
-    if (child.pid !== undefined) {
-      running.add(child.pid);
-      if (nice.value !== 0) {
-        try {
-          deps.setPriority(child.pid, nice.value);
-        } catch (err) {
-          if (!warned) deps.log(`run-tests: warning: could not lower the test priority to nice ${nice.value}: ${(err as Error).message}`);
-          warned = true;
-        }
-      }
+    child.on('close', (code: number | null, signal: NodeJS.Signals | null) => settle(code === null ? { failure: `was killed by ${signal ?? 'a signal'}` } : { code }));
+    if (child.pid === undefined) return;
+    running.add(child.pid);
+    if (nice.value === 0) return;
+    try {
+      deps.setPriority(child.pid, nice.value);
+    } catch (err) {
+      if (!warned) deps.log(`run-tests: warning: could not lower the test priority to nice ${nice.value}: ${(err as Error).message}`);
+      warned = true;
     }
   });
 
@@ -531,21 +526,19 @@ export async function main(argv: string[], deps: RunTestsDeps = defaultDeps()): 
     waiting -= 1;
     if (waiting === 0) waitedMs += Date.now() - waitingSince;
   };
-  // One lane of the pool: takes the next file until none is left or the run was interrupted. While
+  // One lane of the pool: takes the next file until none is left or the run was stopped. While
   // the machine is busy and another file of the run is running, it gives way first; the check and
   // the file's start are one synchronous step, so with no file running exactly one lane starts.
   const lane = async (): Promise<void> => {
-    while (queue.length > 0 && !interrupted) {
-      if (active > 0) {
-        const current = load();
-        if (current >= busyLimit.value) {
-          if (!gaveWay) {
-            gaveWay = true;
-            deps.log(`run-tests: the machine is busy (load ${current.toFixed(1)} at or above ${busyLimit.value.toFixed(1)}): fewer files at once until it calms`);
-          }
-          await giveWay();
-          continue;
+    while (queue.length > 0 && !stopped) {
+      const current = active > 0 ? load() : 0; // the limit is above 0
+      if (current >= busyLimit.value) {
+        if (!gaveWay) {
+          gaveWay = true;
+          deps.log(`run-tests: the machine is busy (load ${current.toFixed(1)} at or above ${busyLimit.value.toFixed(1)}): fewer files at once until it calms`);
         }
+        await giveWay();
+        continue;
       }
       const file = queue.shift()!;
       const end = await runFile(file);
@@ -553,31 +546,43 @@ export async function main(argv: string[], deps: RunTestsDeps = defaultDeps()): 
       if (passed(end)) deps.write(fileReport(file, end));
     }
   };
+  // A failed file's retry. One that passed although no test passed in it proves nothing: Node finds
+  // no test to repeat in a file that failed by itself, and exits 0. Then the whole file runs, without
+  // the state, and that run is the retry; the output of the one before is dropped.
+  const retryFile = async (file: string): Promise<FileEnd> => {
+    const end = await runFile(file);
+    const state = stateFile(file);
+    if (stopped || !passed(end) || state === undefined || testPassedLast(state)) return end;
+    rmSync(state, { recursive: true, force: true });
+    return runFile(file);
+  };
   // The retry's end of each retried file.
   const retries = new Map<string, FileEnd>();
   try {
-    await Promise.all(Array.from({ length: Math.min(n.value, files.length) }, lane));
+    if (deps.rerunFailures ?? process.allowedNodeEnvironmentFlags.has('--test-rerun-failures')) states = mkdtempSync(join(os.tmpdir(), 'sf-run-tests-state-'));
+    // A lane that throws stops the run; its error goes on once every lane has ended, so no child
+    // outlives the folder of the states.
+    const lanes = Array.from({ length: Math.min(n.value, files.length) }, () => lane().catch((err) => { if (!stopped) stop(); throw err; }));
+    await Promise.all(lanes).finally(() => Promise.allSettled(lanes));
     const failed = files.filter((file) => ends.has(file) && !passed(ends.get(file)!));
-    if (!interrupted && retryAllowed(deps.env, failed.map((file) => ends.get(file)!))) {
+    if (retryAllowed(deps.env, failed.map((file) => ends.get(file)!))) {
       for (const file of failed) {
-        if (interrupted) break;
-        const end = await runFile(file);
+        if (stopped) break;
+        const end = await retryFile(file);
         retries.set(file, end);
         if (passed(end)) deps.write(retryReport(file, ends.get(file)!, end));
       }
     }
   } finally {
     removeInterrupt?.();
+    if (states !== undefined) rmSync(states, { recursive: true, force: true });
   }
 
   // A file's last run.
   const last = (file: string): FileEnd => retries.get(file) ?? ends.get(file)!;
   const failing = files.filter((file) => ends.has(file) && !passed(last(file)));
-  for (const file of failing) {
-    const retry = retries.get(file);
-    deps.write(retry === undefined ? fileReport(file, ends.get(file)!) : retryReport(file, ends.get(file)!, retry));
-  }
-  if (interrupted) return 1;
+  for (const file of failing) deps.write(retries.has(file) ? retryReport(file, ends.get(file)!, last(file)) : fileReport(file, last(file)));
+  if (stopped) return 1;
   // How long the run gave way to the machine's load, after its summary; nothing when it never did.
   const minutes = Math.floor(waitedMs / 60_000);
   const suffix = gaveWay ? `; it gave way to the machine's load for ${minutes >= 1 ? `${minutes} min` : 'under a minute'}` : '';

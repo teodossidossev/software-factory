@@ -206,14 +206,16 @@ const withoutCommands = (selection: Awaited<ReturnType<typeof classic>>): Awaite
 // The classic projection of a registry (app with two revision rounds, web and the factory's own
 // workspace, software-factory, without), with SF_MODEL and SF_MAX_ITERATIONS set in the environment,
 // and env's settings beside them; overlay: the lines of the workspace's workflow file after its first
-// two, no file without them.
-async function classic(workspace = 'app', env: NodeJS.ProcessEnv = {}, overlay: string[] = []) {
+// two, no file without them; shared: those of the file that all workspaces share.
+async function classic(workspace = 'app', env: NodeJS.ProcessEnv = {}, overlay: string[] = [], shared: string[] = []) {
   const config = await mkdtemp(join(tmpdir(), 'sf-workflow-view-'));
   try {
     await saveRegistry({ workspaces: { app: { read_checkout: '/srv/app', plan_revision: { rounds: 2 } }, web: { read_checkout: '/srv/web' }, 'software-factory': { read_checkout: '/srv/software-factory' } } }, config);
-    if (overlay.length > 0) {
-      await mkdir(join(config, 'workflows'));
-      await writeFile(join(config, 'workflows', `${workspace}.yaml`), ['schema_version: 1', 'extends: classic', ...overlay, ''].join('\n'));
+    await mkdir(join(config, 'workflows'));
+    for (const [name, lines] of [[workspace, overlay], ['_shared', shared]] as const) {
+      if (lines.length > 0) {
+        await writeFile(join(config, 'workflows', `${name}.yaml`), ['schema_version: 1', 'extends: classic', ...lines, ''].join('\n'));
+      }
     }
     const data = await readWorkflowView(workspace, config, false, loadConfig({ HOME: config, SF_STATE_DIR: join(config, 'state'), SF_MODEL: 'claude-opus-5-5', SF_MAX_ITERATIONS: '8', ...env }));
     assert.ok(data?.selection?.state === 'ok');
@@ -337,8 +339,8 @@ test('workflow client (SF-416): the classic workflow on one rail: the title, the
   assert.deepEqual(job.map((row) => row.querySelector('.wp-name')!.textContent), [
     'Implement', 'Reviews', 'Review stop', 'Clean', 'Simplify', 'Tests and end-to-end', 'Merge request text', 'Last review', 'Evidence check', 'Design review', 'Last review triage', 'Commit', 'Hand-over',
   ]);
-  // The Design review, the one step the template leaves off: dimmed, said in words, Claude's.
-  assert.deepEqual(job.filter((row) => row.classList.contains('wp-off')).map((row) => row.dataset.wfrow), ['design_review']);
+  // Simplify, which nobody turned on, and the Design review, the one step the template leaves off: dimmed, said in words, Claude's.
+  assert.deepEqual(job.filter((row) => row.classList.contains('wp-off')).map((row) => row.dataset.wfrow), ['simplify', 'design_review']);
   const design = rowOf(page, 'design_review');
   assert.deepEqual([design.querySelector('.wp-offtag')?.textContent, own(design, 'wp-title')[0]!.querySelectorAll('.wp-tag').map((tag) => `${tag.textContent}:${tag.className}`), design.querySelector('.wp-when')?.textContent, design.querySelector('.wp-does')?.textContent], [
     'off in this workspace', ['Claude:wp-tag wp-a-claude'], 'when the Task claims a design principle to judge', 'A fresh Claude session judges the change against the design principles its Task claims.',
@@ -1334,7 +1336,7 @@ test('workflow client: the Request details show the plan source and where it com
 const cardOf = (page: Page, name: string): FakeElement => root(page).querySelectorAll('.wp-card').find((node) => node.querySelector('.wp-cardname')!.textContent === name)!;
 
 test('workflow client: the canvas shows the model and effort of every enabled agent step: rows, Fix, cards; the step\'s own value over its setting\'s, a Codex setting over Codex\'s own value; no line on a disabled step or one that is no agent\'s, no setting or source named', async () => {
-  const env = { SF_MODEL: 'claude-opus-5-6[1m]', SF_REVIEW_MODEL: 'claude-sonnet-5-1', SF_REVIEW_EFFORT: 'xhigh', SF_CODEX_EFFORT: 'high' };
+  const env = { SF_MODEL: 'claude-opus-5-6[1m]', SF_REVIEW_MODEL: 'claude-sonnet-5-1', SF_REVIEW_EFFORT: 'xhigh', SF_CODEX_EFFORT: 'high', SF_SIMPLIFY: 'on' };
   const page = await openWorkflow(await classic('app', env), codexOf('gpt-6.3-astra', 'low', 'work'));
   const fix = rowOf(page, 'implement').querySelector('.wp-sub')!;
   assert.deepEqual([pairs(rowOf(page, 'implement')), pairs(fix), pairs(cardOf(page, 'Claude review')), pairs(cardOf(page, 'Codex gate')), pairs(rowOf(page, 'simplify')), pairs(rowOf(page, 'last_review')), pairs(rowOf(page, 'mr_text'))], [
@@ -1660,7 +1662,8 @@ test('workflow client: the switches, who checks and the rounds as buttons, none 
   const full = await open(selection.choices);
   const older = await open(Object.fromEntries(Object.entries(selection.choices!).filter(([, choice]) => choice.values === undefined)));
   for (const [key, at, row, text, buttons] of [
-    ['simplify', 'steps.simplify.enabled', 'Enabled', 'on · the factory\'s own', ['On*', 'Off']],
+    ['simplify', 'steps.simplify.enabled', 'Enabled', 'off · the factory\'s own (SF_SIMPLIFY is not set)', ['On', 'Off*']],
+    ['handover', 'steps.handover.enabled', 'Enabled', 'on · the factory\'s own', ['On*', 'Off']],
     ['plan:task_check', 'planning.task_check.enabled', 'Automatic checks in this workspace', undefined, ['On*', 'Off']],
     ['plan:task_check', 'planning.task_check.executor', 'Who checks', undefined, ['Claude alone', 'Codex alone', 'Claude and Codex']],
     ['plan:plan_revision', 'planning.plan_revision.enabled', 'Revision in this workspace', undefined, ['On', 'Off*']],
@@ -1694,8 +1697,59 @@ test('workflow client: the switches, who checks and the rounds as buttons, none 
   assert.equal(settingRows(before).Enabled, 'off');
 });
 
+test('workflow client: whether Simplify runs and who decides: the workspace\'s file, the shared one, the setting in the environment or nobody; where it does not run the rail shows it grey, without its model and effort; the bar\'s line names no setting; an answer without the setting as before', async () => {
+  const lines = (enabled: boolean): string[] => ['steps:', `  simplify: {enabled: ${enabled}}`];
+  const read = async (page: Page): Promise<{ row: string; off: string[]; grey: boolean; facts: number }> => {
+    stepButton(page, 'simplify').click();
+    const row = rowOf(page, 'simplify');
+    return { row: settingRows(page).Enabled!, off: row.querySelectorAll('.wp-offtag').map((tag) => tag.textContent), grey: row.classList.contains('wp-off'), facts: pairs(row).length };
+  };
+  const shows = async (selection: unknown, on: boolean, who: string, off = 'off in this workspace'): Promise<void> => {
+    assert.deepEqual(await read(await openWorkflow(selection)), { row: `${on ? 'on' : 'off'}${who}`, off: on ? [] : [off], grey: !on, facts: on ? 2 : 0 }, `${on}${who}`);
+  };
+  for (const on of [true, false]) {
+    const against = { SF_SIMPLIFY: on ? 'off' : 'on' };
+    await shows(await classic('app', against, lines(on)), on, ' · set for this workspace');
+    await shows(await classic('app', against, [], lines(on)), on, ' · from the shared settings');
+    await shows(await classic('_shared', against, [], lines(on)), on, ' · set for all workspaces', 'off');
+    for (const workspace of ['app', '_shared']) {
+      await shows(await classic(workspace, { SF_SIMPLIFY: on ? 'on' : 'off' }), on, ' · set for the whole factory (SF_SIMPLIFY)', workspace === 'app' ? undefined : 'off');
+    }
+  }
+  const nobody = await classic();
+  await shows(nobody, false, ' · the factory\'s own (SF_SIMPLIFY is not set)');
+  await shows(await classic('_shared'), false, ' · the factory\'s own (SF_SIMPLIFY is not set)', 'off');
+  // A source that is not known, and an answer of an older factory, which says on and no setting.
+  const simplifyAs = (more: Record<string, unknown>): unknown => ({ ...nobody, nodes: nobody.nodes.map((node) => (node.id === 'simplify' ? { ...node, ...more } : node)) });
+  await shows(simplifyAs({ enabled_setting: { name: 'SF_SIMPLIFY', value: 'off', source: null } }), false, ' (SF_SIMPLIFY)');
+  await shows(simplifyAs({ enabled: true, enabled_setting: undefined }), true, ' · the factory\'s own');
+  // Another step's row names no setting.
+  const page = await openWorkflow(await classic('app', { SF_SIMPLIFY: 'on' }));
+  stepButton(page, 'handover').click();
+  assert.equal(settingRows(page).Enabled, 'on · the factory\'s own');
+
+  // Turned on by its switch: the bar's line, and the button that gives it back.
+  const editing = await openPage('#workflow');
+  reads(editing).at(-1)!.respond(200, { ...answer(nobody), form: FORM, can_edit_overlay: true });
+  await editing.flush();
+  stepButton(editing, 'simplify').click();
+  let seen = editing.requests.length;
+  control(editing, 'fm:steps.simplify.enabled=true')!.click();
+  await editing.flush();
+  for (; seen < editing.requests.length; seen += 1) {
+    const request = editing.requests[seen]!;
+    const { content, change } = request.method === 'GET' ? {} as { content?: string; change?: unknown } : JSON.parse(request.body!) as { content: string; change?: unknown };
+    request.respond(200, content === undefined ? { content: null, sha256: null }
+      : { ok: true, result: { valid: true, projection: change === undefined ? nobody : await classic('app', {}, lines(true)), ...(change === undefined ? {} : { content: `${content}steps:\n  simplify:\n    enabled: true\n` }) } });
+    await editing.flush();
+  }
+  assert.deepEqual(root(editing).querySelectorAll('.fm-bar .fm-changes li').map((node) => node.textContent), ['Simplify, Enabled: off · the factory\'s own → on · set for this workspace']);
+  assert.equal(control(editing, 'fm:steps.simplify.enabled:back')!.textContent, 'Use the factory\'s value: off');
+  assert.deepEqual([rowOf(editing, 'simplify').classList.contains('wp-off'), pairs(rowOf(editing, 'simplify')).length], [false, 2]);
+});
+
 test('workflow client: the rail shows a draft\'s switches, who checks and the rounds: a step turned off grey and without its values, a card "off", the agents that check, the loop\'s rounds; without a button or a mark of their own', async () => {
-  const env = { SF_TASK_CHECK_CODEX: 'auto' };
+  const env = { SF_TASK_CHECK_CODEX: 'auto', SF_SIMPLIFY: 'on' };
   const page = await openPage('#workflow');
   reads(page).at(-1)!.respond(200, { ...answer(await classic('app', env)), form: FORM, can_edit_overlay: true });
   await page.flush();
@@ -1736,7 +1790,7 @@ test('workflow client: the rail shows a draft\'s switches, who checks and the ro
   assert.equal(rail.querySelectorAll('.wp-mark').length, 0);
   assert.deepEqual(root(page).querySelectorAll('.fm-bar .fm-changes li').map((node) => node.textContent), [
     'Plan check, Who checks: the default rule → Codex alone · set for this workspace', 'Plan revision, Rounds: 2 · from workspaces.json → 4 · set for this workspace',
-    'Codex gate, Enabled: on · the factory\'s own → off · set for this workspace', 'Simplify, Enabled: on · the factory\'s own → off · set for this workspace',
+    'Codex gate, Enabled: on · the factory\'s own → off · set for this workspace', 'Simplify, Enabled: on · set for the whole factory → off · set for this workspace',
   ]);
   await choose('plan:task_check', 'planning.task_check.enabled', false);
   assert.deepEqual([rowOf(page, 'task_check').classList.contains('wp-off'), pairs(rowOf(page, 'task_check'))], [true, ['Automatic checks|off in this workspace']]);

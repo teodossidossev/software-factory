@@ -2,7 +2,8 @@
 // Codex gate, Simplify and the hand-over. Through the real sf serve, runner and CLI with the fake Claude and
 // Codex, on claims of the workflow engine: none of them runs where the job's frozen workflow has it off,
 // whatever starts it; the claims that would lose a review the Task names, or leave the review round without
-// a reviewer, are refused; the strip; and the classic engine, which reads no enabled. And the review rules a
+// a reviewer, are refused; the strip; and the classic engine, which reads no enabled. Simplify also turned on
+// by the file or the Task, and who decides on it. And the review rules a
 // settings file states (when the gate runs in full, the full and the sensitive paths) at each place that asks.
 import assert from 'node:assert/strict';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
@@ -10,7 +11,7 @@ import { join } from 'node:path';
 import { describe, mock, test } from 'node:test';
 import type { Config } from '../src/config.js';
 import { stepsFacts } from '../src/dashboard-strip.js';
-import { stepOff, type StepModelPorts } from '../src/execution/workflow-step-model.js';
+import { simplifyOn, stepOff, type StepModelPorts } from '../src/execution/workflow-step-model.js';
 import { type Job, JobStore } from '../src/jobs.js';
 import { saveRegistry } from '../src/registry.js';
 import { lockPath } from '../src/runner.js';
@@ -207,7 +208,7 @@ describe('the Codex gate off', PARALLEL, () => {
     // A frozen run that cannot be read turns nothing off.
     const ports: StepModelPorts = { store: { jobs: w.jobs }, settings: { config: {} as Config } };
     const job = await jobOf(w);
-    assert.deepEqual([await stepOff(ports, job, 'codex_gate'), await stepOff(ports, job, 'simplify'), await stepOff(ports, job, 'handover')], [true, false, false]);
+    assert.deepEqual([await stepOff(ports, job, 'codex_gate'), await stepOff(ports, job, 'handover')], [true, false]);
     await writeFile(join(w.dir, SNAPSHOT_FILE), '{');
     const logged = mock.method(console, 'error', () => undefined);
     try {
@@ -229,6 +230,64 @@ test('Simplify off with SF_SIMPLIFY=on: after a Fix no pass and no offer', TIMEO
   assert.deepEqual((await eventsOf(w.env, T)).filter((event) => String(event.type).includes('simplif')), []);
   await unpinned(w);
 }));
+
+describe('who decides on Simplify', PARALLEL, () => {
+  const ROUNDS: Setup = { front: 'review: claude', extra: { SF_SIMPLIFY: 'off' }, turns: [turn('world'), turn('reader'), PREPARED], reviews: [FIX, CLEAN, SIMPLE], gates: [CLEAN, CLEAN] };
+  // Whether the pass runs in the job, asked with the setting on and with it off.
+  async function asked(w: World): Promise<boolean[]> {
+    const job = await jobOf(w);
+    const ports = (simplify: boolean): StepModelPorts => ({ store: { jobs: w.jobs }, settings: { config: { simplify } as Config } });
+    return [await simplifyOn(ports(true), job), await simplifyOn(ports(false), job)];
+  }
+  // The pass ran once, after the clean round of the job's one Fix.
+  async function passed(w: World): Promise<void> {
+    await start(w);
+    await reach(w, READY, 2);
+    assert.deepEqual([(await jobOf(w)).simplify_iteration, await claudeRuns(w), (await typed(w, 'simplify')).map(({ iteration, error }) => [iteration, error])], [2, ['review 1', 'review 2', 'simplify'], [[2, undefined]]]);
+    await unpinned(w);
+  }
+
+  test('the workspace\'s file says enabled: true with SF_SIMPLIFY=off: the pass runs; the setting alone decides for a classic claim, a run pinned to classic and one that cannot be read', TIMEOUT, () => world('simplify-on', {
+    ...ROUNDS, own: file([], ['simplify']),
+  }, async (w) => {
+    await passed(w);
+    assert.deepEqual(await asked(w), [true, true]);
+    const job = await jobOf(w);
+    await w.jobs.write({ ...job, engine: 'classic' });
+    assert.deepEqual(await asked(w), [true, false], 'a classic claim');
+    await w.jobs.write(job);
+    assert.deepEqual(await asked(w), [true, true]);
+    const snapshot = await readFile(join(w.dir, SNAPSHOT_FILE), 'utf8');
+    await writeFile(join(w.dir, SNAPSHOT_FILE), '{');
+    const logged = mock.method(console, 'error', () => undefined);
+    try {
+      assert.deepEqual(await asked(w), [true, false], 'a run that cannot be read');
+      assert.deepEqual(logged.mock.calls.map(({ arguments: [line] }) => line), Array(2).fill(`app/${T}: the workflow run cannot be read, so the step runs as the settings say:`), 'one line for each question');
+    } finally {
+      logged.mock.restore();
+    }
+    await writeFile(join(w.dir, SNAPSHOT_FILE), snapshot);
+    assert.deepEqual(await asked(w), [true, true]);
+    // Last: a pin never leaves the job.
+    await w.jobs.write({ ...job, workflow_superseded: 'command' });
+    assert.deepEqual(await asked(w), [true, false], 'pinned to classic');
+  }));
+
+  test('the Task alone says overrides: simplify:enabled=true with SF_SIMPLIFY=off: the pass runs', TIMEOUT, () => world('simplify-task', {
+    ...ROUNDS, own: file([]), front: `${ROUNDS.front}\noverrides: simplify:enabled=true`,
+  }, passed));
+
+  // The template's step off in the file, beside one that the file adds.
+  for (const [what, line, expected] of [['says nothing: the setting decides', '', [true, false]], ['says enabled: true: the pass runs', ', enabled: true', [true, true]], ['says enabled: false too: no pass', ', enabled: false', [false, false]]] as const) {
+    test(`two Simplify steps, the template's off and an added one that ${what}`, TIMEOUT, () => world(`simplify-two-${String(expected[0])}-${String(expected[1])}`, {
+      own: `${file(['simplify'])}insert_after:\n  - {after: clean, step: {id: tidy, executor: claude, action: simplify, session: fresh, when: {fact: simplify_due, equals: true}, optional: true${line}}}\n`, turns: [turn('reader'), PREPARED], gates: [CLEAN],
+    }, async (w) => {
+      await start(w);
+      assert.deepEqual(await asked(w), expected);
+      await reach(w, READY, 1);
+    }));
+  }
+});
 
 test('the hand-over off with SF_HANDOFF=checkout: ready with the notice, the checkout untouched; sf handover hands it over, and a small quick fix from there is handed over again', TIMEOUT, () => world('handover', {
   own: file(['handover']), extra: { SF_HANDOFF: 'checkout' }, front: 'scope: [README.md]', turns: [turn('reader'), PREPARED, turn('user'), PREPARED], gates: [CLEAN],

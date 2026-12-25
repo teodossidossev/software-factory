@@ -21,8 +21,9 @@
 // the model's.
 //
 // The read of the frozen run (frozenRun, stepOf) is shared with the command launches' settings
-// (workflow-command-settings.ts), which log an unreadable run in their own words, and with stepOff:
-// whether the run has the Codex gate, Simplify or the hand-over off, which the code that starts them asks.
+// (workflow-command-settings.ts), which log an unreadable run in their own words, and with what the code
+// that starts a step asks: stepOff, whether the run has the Codex gate or the hand-over off, and
+// simplifyOn, whether Simplify runs, by the run's word or else the setting.
 import type { ReviewEffort } from '../config.js';
 import { type ActionBinding, type ExecutorBinding, type ModelLaunch, resolveWorkflowEffort, resolveWorkflowModel, takesModel } from '../workflow-agent.js';
 import type { ReviewRules } from '../gate-level.js';
@@ -223,16 +224,30 @@ function lastRan(run: FrozenRun): FrozenStep | undefined {
   return last === undefined ? undefined : stepOf(run, last[1].stepId);
 }
 
+// The enabled of each step of a handler in the job's frozen run, as it is written (undefined: no word).
+// Empty without a run on the workflow engine (frozenRun): the settings alone decide then, as they do
+// for a run that cannot be read, which is logged.
+async function enabledWords(ports: StepModelPorts, job: Job): Promise<(handler: string) => Array<boolean | undefined>> {
+  const run = await frozenRun(ports, job, (error) => console.error(`${job.workspace}/${job.ticket}: the workflow run cannot be read, so the step runs as the settings say:`, error));
+  return (handler) => (run?.steps ?? []).filter((each) => each.handler === handler).map(({ step }) => step.enabled);
+}
+
+const allOff = (words: ReadonlyArray<boolean | undefined>): boolean => words.length > 0 && words.every((word) => word === false);
+
 // Whether the job's frozen run has the step of this handler off: it has one, and every one of them
 // enabled: false. The gate counts as off only beside a Claude review that is on: a run without one
 // was claimed with SF_REVIEW=off, which writes both reviews as off whatever the workflow says, or has
-// the gate as its only reviewer. False without a run on the workflow engine (frozenRun): the settings
-// alone decide then, as they do for a run that cannot be read, which is logged.
-export async function stepOff(ports: StepModelPorts, job: Job, handler: 'codex_gate' | 'simplify' | 'handover'): Promise<boolean> {
-  const run = await frozenRun(ports, job, (error) => console.error(`${job.workspace}/${job.ticket}: the workflow run cannot be read, so the step runs as the settings say:`, error));
-  const enabled = (of: string): boolean[] => (run?.steps ?? []).filter((each) => each.handler === of).map(({ step }) => step.enabled !== false);
-  const own = enabled(handler);
-  return own.length > 0 && !own.includes(true) && (handler !== 'codex_gate' || enabled('claude_review').includes(true));
+// the gate as its only reviewer.
+export async function stepOff(ports: StepModelPorts, job: Job, handler: 'codex_gate' | 'handover'): Promise<boolean> {
+  const words = await enabledWords(ports, job);
+  return allOff(words(handler)) && (handler !== 'codex_gate' || words('claude_review').some((word) => word !== false));
+}
+
+// Whether the job gets the simplification pass once it is due: yes where a Simplify step of its frozen
+// run says enabled: true, no where there is one and every one says false, else as SF_SIMPLIFY says.
+export async function simplifyOn(ports: StepModelPorts, job: Job): Promise<boolean> {
+  const own = (await enabledWords(ports, job))('simplify');
+  return own.includes(true) || (ports.settings.config.simplify && !allOff(own));
 }
 
 // The model, the effort and the turn cap of a reviewer's launch, read once as it starts: the model and

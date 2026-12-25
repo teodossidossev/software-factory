@@ -765,8 +765,8 @@ test('dashboard (SF-403): GET api/workflows: the registered workspaces sorted an
       assert.ok(webYaml.includes('  commands:') && webYaml.includes('    - lint'), 'the command bindings by name');
       // The template's planning names the settings its stages read, and the plan check's policy the
       // settings it inherits from, for a stage's detail (SF_REVIEW_EFFORT among them); SF-416: the
-      // settings rows, each step's action settings and its launch's name the settings they resolve,
-      // and so does what holds under each value a person can choose; no other part of the answer
+      // settings rows, each step's action settings, its launch's and Simplify's switch name the
+      // settings they resolve, and so does what holds under each value a person can choose; no other part of the answer
       // names a setting.
       const planningSettings = (body: string): string[] => JSON.parse(body).selection.planning.stages.flatMap((stage: { settings: Array<{ name: string }> }) => stage.settings.map((setting) => setting.name));
       const policySettings = (body: string): unknown => JSON.parse(body).selection.planning.stages.find((stage: { id: string }) => stage.id === 'task_check').policy.claude.effort.setting;
@@ -780,6 +780,7 @@ test('dashboard (SF-403): GET api/workflows: the registered workspaces sorted an
         for (const node of value.selection.nodes) {
           node.action_settings = [];
           node.launch_settings = null;
+          node.enabled_setting = null;
         }
         for (const choice of Object.values<{ below: { setting: string | null } }>(value.selection.choices)) {
           choice.below.setting = null;
@@ -1092,8 +1093,10 @@ test('dashboard: choices of the switches, of who checks and of the rounds: the a
       }
       return given;
     };
+    // Simplify and an added step with its action: off, as SF_SIMPLIFY is not set.
+    const unset = (own = false) => ({ values: SWITCH, own, below: { value: false, from: 'default', setting: 'SF_SIMPLIFY' } });
     const app = await expect('app', {
-      'steps.simplify.enabled': entry(SWITCH, true, 'default'), 'steps.codex_gate.enabled': entry(SWITCH, true, 'default', true), 'steps.handover.enabled': entry(SWITCH, true, 'default'), 'steps.tidy.enabled': entry(SWITCH, true, 'default', true),
+      'steps.simplify.enabled': unset(), 'steps.codex_gate.enabled': entry(SWITCH, true, 'default', true), 'steps.handover.enabled': entry(SWITCH, true, 'default'), 'steps.tidy.enabled': unset(true),
       'planning.task_check.enabled': entry(SWITCH, true, 'default', true), 'planning.task_check.executor': entry(WHO, null, 'default'),
       'planning.plan_revision.enabled': entry(SWITCH, true, 'workspaces.json'), 'planning.plan_revision.rounds': entry(ROUNDS, 2, 'workspaces.json', true),
     });
@@ -1110,6 +1113,63 @@ test('dashboard: choices of the switches, of who checks and of the rounds: the a
     await put('bare', 'extends: classic');
     await expect('bare', { 'planning.plan_revision.enabled': entry(SWITCH, false, 'default'), 'planning.plan_revision.rounds': entry(ROUNDS, null, 'default') });
   });
+});
+
+test('dashboard: whether Simplify and an added step with its action run and who decides: the workspace\'s file, the shared one, SF_SIMPLIFY in the environment or nobody, with that setting beside the file\'s word and at no other step; and what holds without the changed file', async () => {
+  await withConfigDir('dash-workflows-simplify', async (config) => {
+    await saveRegistry({ workspaces: { app: { read_checkout: join(temp, 'app-repo') } } }, config);
+    await mkdir(join(config, 'workflows'));
+    const file = (name: string): string => join(config, 'workflows', `${name}.yaml`);
+    // A settings file: Simplify and the step polish, which the file adds, each with its line (undefined: no word).
+    const text = (base: string, enabled: boolean | undefined, adds: boolean): string => {
+      const line = enabled === undefined ? '' : `enabled: ${enabled}`;
+      return ['schema_version: 1', `extends: ${base}`, ...(line === '' ? [] : ['steps:', `  simplify: {${line}}`, ...(adds ? [] : [`  polish: {${line}}`])]),
+        ...(adds ? ['insert_after:', '  - after: clean', `    step: {id: polish, executor: claude, action: simplify, optional: true${line === '' ? '' : `, ${line}`}}`] : []), ''].join('\n');
+    };
+    type Given = { shared?: string; own?: string; set?: string; workspace?: string };
+    const read = async ({ shared, own, set, workspace = 'app' }: Given) => {
+      for (const [name, content] of [['_shared', shared], ['app', own]] as const) {
+        await (content === undefined ? rm(file(name), { force: true }) : writeFile(file(name), content));
+      }
+      const payload = await readWorkflowView(workspace, config, true, loadConfig({ HOME: temp, SF_STATE_DIR: join(temp, 'dash-workflows-simplify-state'), ...(set === undefined ? {} : { SF_SIMPLIFY: set }) }));
+      assert.ok(payload?.selection?.state === 'ok');
+      const { nodes, choices } = payload.selection;
+      const steps = nodes.filter((node) => node.type === 'step');
+      assert.ok(steps.every((step) => step.action_handler === 'simplify' || step.enabled_setting === null));
+      return ['simplify', 'polish'].map((id) => {
+        const { enabled, enabled_in, enabled_setting } = steps.find((step) => step.id === id)!;
+        const { own: stated, below } = choices![`steps.${id}.enabled`]!;
+        return { enabled, enabled_in, enabled_setting, own: stated, below };
+      });
+    };
+    const both = async (given: Given, enabled: boolean, enabledIn: string | null, setting: [value: string, source: string], own: boolean, below: [value: boolean, from: string, setting: string | null]): Promise<void> => {
+      const expected = { enabled, enabled_in: enabledIn, enabled_setting: { name: 'SF_SIMPLIFY', value: setting[0], source: setting[1] }, own, below: { value: below[0], from: below[1], setting: below[2] } };
+      assert.deepEqual(await read(given), [expected, expected], JSON.stringify(given));
+    };
+    const UNSET: [string, string] = ['off', 'default'];
+    for (const on of [true, false]) {
+      const set = on ? 'off' : 'on';
+      const against: [string, string] = [set, 'environment'];
+      // The workspace's file, over the setting and over the shared file.
+      await both({ own: text('classic', on, true), set }, on, 'overlay', against, true, [!on, 'setting', 'SF_SIMPLIFY']);
+      await both({ own: text('classic', on, true) }, on, 'overlay', UNSET, true, [false, 'default', 'SF_SIMPLIFY']);
+      await both({ shared: text('classic', !on, true), own: text('shared', on, false), set }, on, 'overlay', against, true, [!on, 'shared', null]);
+      // The shared file says nothing: its step polish is under the own file, and the setting decides.
+      await both({ shared: text('classic', undefined, true), own: text('shared', on, false), set }, on, 'overlay', against, true, [!on, 'setting', 'SF_SIMPLIFY']);
+      // The shared file, for the workspace and where it is shown alone.
+      await both({ shared: text('classic', on, true), set }, on, 'shared', against, false, [on, 'shared', null]);
+      await both({ shared: text('classic', on, true), set, workspace: '_shared' }, on, 'shared', against, true, [!on, 'setting', 'SF_SIMPLIFY']);
+      // No file: the setting, then nobody.
+      await both({ own: text('classic', undefined, true), set: on ? 'on' : 'off' }, on, null, [on ? 'on' : 'off', 'environment'], false, [on, 'setting', 'SF_SIMPLIFY']);
+    }
+    await both({ own: text('classic', undefined, true) }, false, null, UNSET, false, [false, 'default', 'SF_SIMPLIFY']);
+  });
+  // A Config made by hand: off, its source not known.
+  const { simplify: _simplify, sources: _sources, ...bare } = loadConfig({ HOME: temp });
+  const loaded = buildWorkflow('classic', await readFile(new URL('../../workflows/classic.yaml', import.meta.url), 'utf8'));
+  const step = projectWorkflowView('app', loaded, { read_checkout: temp }, bare).nodes.find((node) => node.id === 'simplify');
+  assert.ok(step?.type === 'step');
+  assert.deepEqual([step.enabled, step.enabled_setting], [false, { name: 'SF_SIMPLIFY', value: 'off', source: null }]);
 });
 
 test('dashboard: the settings each step\'s launch takes where no file states its model or effort, with the bindings changed: on the old engine the factory\'s whatever the action binds; on the new one the model setting the action binds, or none, and the effort a launch has without one, as the launches resolve them', async () => {

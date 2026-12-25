@@ -52,7 +52,7 @@ export interface LastReviewStepPorts {
 // The outcome of one run (runLastReview's).
 export type LastReviewOutcome = StructuredOutcome<LastReviewOutput> & { timedOut: boolean };
 
-// One session of a run as its end records it; settings: the model it was launched with and SF_REVIEW_EFFORT.
+// One session of a run as its end records it; settings: the model and effort it was launched with (no effort: it failed before it was given one).
 interface LastReviewSession { skill: SkillCopy | null; outcome: LastReviewOutcome; settings: ClaudeSettings }
 
 // A run of the job's last review: the iteration it reads, what cancels it, and the MR
@@ -287,6 +287,7 @@ export class LastReviewStep {
     const worktree = job.worktree!;
     let skill: SkillCopy | null = null;
     let outcome: LastReviewOutcome;
+    let effort: ClaudeSettings['reviewEffort'];
     const { model, maxTurns } = await launchModel({ store: this.#store, settings }, job, 'last_review');
     try {
       // A workflow claim's guarded launch (workflow-agent-launch.ts); none on a classic claim. A pin-bearing one's
@@ -308,7 +309,7 @@ export class LastReviewStep {
       const method = pinned !== undefined ? { pinned: pinned.skills.length }
         : follows !== undefined && 'skills' in follows ? await skillsMethod(follows.folder, follows.skills) : await skillMethod(this.#store.jobs.lastReviewSkillDir(workspace, ticket));
       // A workflow step's own effort (workflow-dispatch-steps.ts), else SF_REVIEW_EFFORT.
-      const effort = (await settings.steps?.override(job, 'last_review'))?.effort ?? config.reviewEffort;
+      effort = (await settings.steps?.override(job, 'last_review'))?.effort ?? config.reviewEffort;
       const images = await this.#screenshots(job);
       outcome = await runLastReview(lastReviewPrompt({ ticket, iteration, task, patch, patchTruncated: meta.patch_truncated, method, userMessages }), {
         cwd: worktree, claudePath: config.claudePath, sandbox: config.sandbox, model, effort, maxTurns, signal: run.controller.signal, images,
@@ -323,7 +324,7 @@ export class LastReviewStep {
     }
     outcome = outcome.ok ? { ...outcome, output: redactor.output(outcome.output) } : { ...outcome, message: redactor.failure(outcome.message) };
     await sessions.afterSession(job).catch((error: unknown) => console.error(error));
-    return { skill, outcome, settings: { reviewModel: model, reviewEffort: config.reviewEffort } };
+    return { skill, outcome, settings: { reviewModel: model, reviewEffort: effort } };
   }
 
   // The iteration's dashboard screenshots as the session's images, verified (verifiedScreenshots),

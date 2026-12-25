@@ -54,8 +54,8 @@ test('a valid proposal: the date as the one argument, no shell, the worklog fold
   assert.ok(lines.some((line) => line.startsWith('PATH=')));
   assert.ok(!outcome.log.includes('secret-token'));
   assert.equal(lines.at(-2), '[exit code 0]');
-  // The environment on its own: the sessions' names, HOME, PATH and the two directories.
-  assert.deepEqual(Object.keys(commandEnvironment({ SF_X: '1', PATH: '/bin', LANG: 'C' }, '/c', '/s')).sort(), ['HOME', 'LANG', 'PATH', 'SF_CONFIG_DIR', 'SF_STATE_DIR']);
+  // The environment on its own: the sessions' names (SHLVL always), HOME, PATH and the two directories.
+  assert.deepEqual(Object.keys(commandEnvironment({ SF_X: '1', PATH: '/bin', LANG: 'C' }, '/c', '/s')).sort(), ['HOME', 'LANG', 'PATH', 'SF_CONFIG_DIR', 'SF_STATE_DIR', 'SHLVL']);
   // Relative directories reach the command absolute, as the factory resolves them, not against worklog/.
   const relative = commandEnvironment({ PATH: '/bin' }, 'config', '../state');
   assert.deepEqual([relative.SF_CONFIG_DIR, relative.SF_STATE_DIR], [resolve('config'), resolve('../state')]);

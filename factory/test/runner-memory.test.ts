@@ -38,7 +38,7 @@ test('startup: one write of 1000 to the OOM score file and nothing logged; the h
   assert.equal(await readFile(oom, 'utf8'), '1000');
   assert.equal(lines.length, 0);
   assert.equal(jobNodeOptions(), '--max-old-space-size=2048');
-  assert.deepEqual(sessionEnvironment(PARENT), { PATH: '/bin', HOME: '/h', NODE_OPTIONS: '--max-old-space-size=2048' });
+  assert.deepEqual(sessionEnvironment(PARENT), { PATH: '/bin', HOME: '/h', SHLVL: '1', NODE_OPTIONS: '--max-old-space-size=2048' });
   assert.deepEqual(gateEnvironment(PARENT), { PATH: '/bin', HOME: '/h', NODE_OPTIONS: '--max-old-space-size=2048' });
   // The SDK starts Claude Code without NODE_OPTIONS: the session's settings carry it to its commands.
   assert.deepEqual(jobSessionSettings(sessionEnvironment(PARENT)), { disableAllHooks: true, env: { NODE_OPTIONS: '--max-old-space-size=2048' } });
@@ -51,7 +51,7 @@ test('startup: one write of 1000 to the OOM score file and nothing logged; the h
   // Without the key the parent's NODE_OPTIONS stays out, as before.
   await startRunnerMemory('plain', { oomScoreAdjPath: oom, configDir: config, log: (line) => lines.push(line) });
   assert.equal(jobNodeOptions(), undefined);
-  assert.deepEqual(sessionEnvironment(PARENT), { PATH: '/bin', HOME: '/h' });
+  assert.deepEqual(sessionEnvironment(PARENT), { PATH: '/bin', HOME: '/h', SHLVL: '1' });
   assert.deepEqual(gateEnvironment(PARENT), { PATH: '/bin', HOME: '/h' });
   assert.deepEqual(jobSessionSettings(sessionEnvironment(PARENT)), JOB_SESSION_SETTINGS);
   assert.deepEqual([...lines], []);

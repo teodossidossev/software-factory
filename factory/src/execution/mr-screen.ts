@@ -12,7 +12,8 @@ import { type GuardTerm, maskedMrTextProblem, maskTerms } from '../guard.js';
 import { type Job, now } from '../jobs.js';
 import { branchesOnOrigin, commitMessage, gitFailure, messageText, mrMessage, mrProblems, mrTextProblem, originUrl, parseOrigin, PROTECTED_BRANCHES, sameMessage, validBranchName, worktreesOn } from '../mr.js';
 import { mrNotes } from '../mr-notes.js';
-import { COMMIT_TYPES, MANUAL_CLAIM, MAX_HEADER_CHARS, MR_REQUIRED_HEADINGS } from '../rules.js';
+import { type MrForm, shownTitle, titleRule, titleTypes } from '../mr-form.js';
+import { MANUAL_CLAIM, MAX_HEADER_CHARS } from '../rules.js';
 import type { Workspace } from '../registry.js';
 import { type JobStorePort, type LockPort, lockedJob, type SettingsPort } from './ports.js';
 import type { MrContent, MrInput, MrSaved, MrView } from './dto.js';
@@ -22,6 +23,7 @@ import { branchTip, changedMr, mrChangeDone, type PushRequest, settleMrChange } 
 import { checkLandingFence } from './auto-land.js';
 import { editedText } from './mr-text-step.js';
 import { pushTerms } from './mr-guards.js';
+import { mrForm } from './workflow-step-model.js';
 
 // The Merge request screen: the needs_human codes of a push that failed or was refused,
 // in which the MR text stays editable (the prepared commit and its worktree are kept until the push).
@@ -78,6 +80,8 @@ export class MrScreen {
     const factory = factoryText === undefined ? message : mrMessage(factoryText);
     const edited = editedText(factoryText, text);
     const events = await this.#mrEvents(job);
+    const form = await this.#form(job);
+    const title = titleRule(form.title, ticket);
     const editable = this.#mrEditable(job);
     const pushed = job.state === 'pushed';
     // From the job only (not pushed, not handed over, no merge request); the screen's own state
@@ -107,11 +111,12 @@ export class MrScreen {
       branch: job.branch, base: job.base,
       branch_editable: fixed === undefined, branch_reason: fixed === undefined ? null : FIELD_FIXED[fixed],
       base_editable: fixed === undefined, base_reason: fixed === undefined ? null : FIELD_FIXED[fixed],
-      problems: await this.#shownProblems(job, message),
+      problems: await this.#shownProblems(job, message, form),
       pushed, pushed_at: events.pushed_at, editable, readonly_reason: readonly,
       target: { host: (await this.#host.mergeRequestHost(workspaceName)).host, repository: (url === undefined ? undefined : parseOrigin(url)?.path) ?? null },
       rules: {
-        commit_types: [...COMMIT_TYPES], max_header_chars: MAX_HEADER_CHARS, required_headings: [...MR_REQUIRED_HEADINGS],
+        title: { source: title.source, flags: title.flags, shown: shownTitle(form.title, ticket) },
+        commit_types: titleTypes(form.title), max_header_chars: MAX_HEADER_CHARS, required_headings: [...form.headings], exact_headings: form.template !== null,
         manual_claim: { source: MANUAL_CLAIM.source, flags: MANUAL_CLAIM.flags },
       },
       commit: commit ?? null,
@@ -121,12 +126,17 @@ export class MrScreen {
     };
   }
 
+  // The form of the job's merge request, which every check of this screen goes by.
+  #form(job: Job): Promise<MrForm> {
+    return mrForm({ store: this.#store, settings: this.#settings }, job);
+  }
+
   // The problems the Merge request screen lists: found on the text as it is, and quoted
   // from it with the guard's terms masked first (a quote is cut, which would cut a secret out of
   // its match). When the masked text gives other problems, or the terms cannot be read, a problem
   // that quotes the text says only which field fails.
-  async #shownProblems(job: Job, message: MrContent): Promise<MrView['problems']> {
-    const problems = mrProblems(job.ticket, message, job.branch, job.base);
+  async #shownProblems(job: Job, message: MrContent, form: MrForm): Promise<MrView['problems']> {
+    const problems = mrProblems(job.ticket, message, job.branch, job.base, form);
     if (problems.length === 0) return problems;
     let terms: GuardTerm[] | undefined;
     try {
@@ -136,7 +146,7 @@ export class MrScreen {
         throw error;
       }
     }
-    const masked = terms === undefined ? undefined : mrProblems(job.ticket, { title: maskTerms(message.title, terms), body: maskTerms(message.body, terms) }, job.branch, job.base);
+    const masked = terms === undefined ? undefined : mrProblems(job.ticket, { title: maskTerms(message.title, terms), body: maskTerms(message.body, terms) }, job.branch, job.base, form);
     if (terms !== undefined && masked !== undefined && masked.length === problems.length && masked.every((problem, index) => problem.field === problems[index]!.field)) {
       return masked.map((problem) => ({ field: problem.field, message: maskTerms(problem.message, terms) }));
     }
@@ -218,10 +228,11 @@ export class MrScreen {
       }
       const message = mrMessage(messageText({ title: input.title, body: input.body }));
       const text = messageText(message);
-      if (mrTextProblem(ticket, text) !== undefined) {
+      const form = await this.#form(job);
+      if (mrTextProblem(ticket, text, false, form) !== undefined) {
         // Masked before the problem cuts its quote: validity is the original text's.
         const terms = await pushTerms(this.#settings, await this.#settings.resolve(workspaceName));
-        throw new FactoryError('mr_text_invalid', maskTerms(`The MR text is invalid: ${maskedMrTextProblem(ticket, text, terms)!}.`, terms));
+        throw new FactoryError('mr_text_invalid', maskTerms(`The MR text is invalid: ${maskedMrTextProblem(ticket, text, terms, false, form)!}.`, terms));
       }
       const saved = await this.#applyMr(job, message, input.branch ?? job.branch, input.base ?? job.base);
       if ((await this.#store.jobs.readMrFactoryText(workspaceName, ticket)) === undefined) {
@@ -374,10 +385,11 @@ export class MrScreen {
     if (text === undefined) {
       return;
     }
-    if (mrTextProblem(job.ticket, text) !== undefined) {
+    const form = await this.#form(job);
+    if (mrTextProblem(job.ticket, text, false, form) !== undefined) {
       // Masked before the problem cuts its quote.
       const terms = await pushTerms(this.#settings, workspace);
-      const message = `The MR text is invalid: ${maskedMrTextProblem(job.ticket, text, terms)!}. Save a valid text, or reset it to the factory's, on the Merge request screen.`;
+      const message = `The MR text is invalid: ${maskedMrTextProblem(job.ticket, text, terms, false, form)!}. Save a valid text, or reset it to the factory's, on the Merge request screen.`;
       throw new FactoryError('mr_text_invalid', maskTerms(message, terms));
     }
     const message = commit === null ? undefined : await commitMessage(checkout, commit);

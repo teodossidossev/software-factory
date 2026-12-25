@@ -27,7 +27,9 @@ export const FLOORS = ['tests', 'e2e', 'review', 'evidence'] as const;
 const COMMAND_SETTINGS = ['test_command', 'e2e_command'] as const;
 // The fields an overlay may set on a template step, each replaced whole (skills too: an empty list
 // clears the template's; hooks too: the step's whole hook lists).
-export const PATCH_FIELDS = ['executor', 'action', 'model', 'effort', 'timeout_ms', 'skills', 'principles', 'budget', 'when', 'session', 'escalate', 'enabled', 'command', 'lock', 'ports', 'hooks', 'findings'] as const;
+export const PATCH_FIELDS = ['executor', 'action', 'model', 'effort', 'timeout_ms', 'skills', 'principles', 'budget', 'when', 'session', 'escalate', 'enabled', 'command', 'lock', 'ports', 'hooks', 'findings',
+  'title', 'template',
+] as const;
 
 // A hook's ID, a reference to one and its script's name: lowercase ASCII letters, digits and
 // hyphens, a letter or digit first, at most 64 characters (src/execution/workflow-hooks.ts opens
@@ -152,6 +154,10 @@ const stepFields = {
   ports,
   hooks: stepHooks,
   findings: z.enum(OWN_STEP_FINDINGS),
+  // The form of the merge request (src/mr-form.ts), of the step with the handler mr_text alone; what each
+  // may hold is mrFormProblems's to check, there.
+  title: z.string(),
+  template: z.string(),
 };
 
 const stepSchema =z.strictObject({
@@ -175,6 +181,8 @@ const stepSchema =z.strictObject({
   ports: stepFields.ports.optional(),
   hooks: stepFields.hooks.optional(),
   findings: stepFields.findings.optional(),
+  title: stepFields.title.optional(),
+  template: stepFields.template.optional(),
   // Of a message after the merge alone: the name of its address in auth.env, and its text.
   to: messageText,
   text: messageText,

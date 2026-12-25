@@ -1,5 +1,5 @@
-// Unit tests for the MR preparation rules: the commit header, the MR text and the commit message, the
-// merge request link, the factory's commit (paths, submodules, conflict markers), the push
+// Unit tests for the MR preparation rules: the title and the headings by the factory's form and a
+// workspace's own (src/mr-form.ts), the MR text and the commit message, the merge request link, the factory's commit (paths, submodules, conflict markers), the push
 // protection, the Handbook section extraction, the MR and conflict prompts, the deny list and the
 // sandbox settings.
 import assert from 'node:assert/strict';
@@ -13,9 +13,10 @@ import { fileURLToPath } from 'node:url';
 import { sandboxSettings } from '../src/config.js';
 import { worktreeTree } from '../src/guard.js';
 import { commitAndRebase, commitPaths, continueRebase, filesWithMarkers, gitFailure, mergeRequestLink, mrMessage, mrProblems, mrTextProblem, pushBranch, pushProtection, rebaseInProgress, refuseGuardedLfs, submodulePaths, withChecks } from '../src/mr.js';
+import { DEFAULT_MR_FORM, headerProblem, type MrForm, mrHeadings, shownTitle, titleRule } from '../src/mr-form.js';
 import { buildPatch } from '../src/patch.js';
 import { conflictPrompt, FACTORY_PROMPT_RULES, handbookSection, mrPrompt } from '../src/prompts.js';
-import { COMMIT_TYPES, commitHeader, DENIED_TOOLS, headerProblem, MR_READER_RULE, MR_TESTING_RULE, processProblem, testingProblem } from '../src/rules.js';
+import { COMMIT_TYPES, DENIED_TOOLS, MR_READER_RULE, MR_REQUIRED_HEADINGS, MR_TESTING_RULE, processProblem, testingProblem } from '../src/rules.js';
 
 const HANDBOOK = fileURLToPath(new URL('../../HANDBOOK.md', import.meta.url));
 
@@ -42,6 +43,12 @@ test('mrTextProblem refuses a ## Testing line "By hand" or "Manual" without "not
   // A "# " line inside a code fence does not end the section.
   assert.match(mrTextProblem('T-1', withTesting('```sh', '# the suite', 'npm test', '```', '- By hand: open the page'))!, /^its ## Testing line "- By hand: open the page"/);
   assert.equal(mrTextProblem('T-1', VALID_MR_TEXT.replace('## How\nx\n', '## How\nBy hand: none of it\nManual wiring of the routes\n')), undefined);
+  // The lines count as they are written: "## " or "# " with nothing but white space after it ends the section, with LF and CRLF; "##" does not.
+  for (const end of ['## ', '##  \t', '# ']) {
+    const text = withTesting('- `npm test`: 412 passed', end, 'By hand: open the page');
+    assert.deepEqual([mrTextProblem('T-1', text), mrTextProblem('T-1', text.replaceAll('\n', '\r\n'))], [undefined, undefined], JSON.stringify(end));
+  }
+  assert.match(mrTextProblem('T-1', withTesting('- `npm test`: 412 passed', '##', 'By hand: open the page'))!, /^its ## Testing line "By hand: open the page"/);
   assert.match(testingProblem(['## Testing', '- By hand: open the page', '## Screenshots', 'Manual'])!, /^its ## Testing line "- By hand: open the page" reads as a check that was run;/);
   assert.equal(testingProblem(['## Testing', '- ran it', '## Checklist', '- By hand']), undefined);
 });
@@ -159,12 +166,14 @@ test('on a product workspace mrTextProblem refuses process talk, two-letter ids 
   assert.equal(mrTextProblem(ticket, withHow('the `queue` and the coordinator'), true), carried('the `queue` and the coordinator', 'the coordinator'));
 });
 
-test('commitHeader accepts every type with the ticket as scope and refuses the rest', () => {
+test('the factory\'s own title accepts every type with the ticket as scope and refuses the rest', () => {
   for (const type of COMMIT_TYPES) {
-    assert.ok(commitHeader('PROJ-12').test(`${type}(PROJ-12): Add the export`), type);
+    assert.ok(titleRule(DEFAULT_MR_FORM.title, 'PROJ-12').test(`${type}(PROJ-12): Add the export`), type);
   }
   assert.equal(COMMIT_TYPES.length, 11);
-  const header = commitHeader('PROJ-12');
+  const header = titleRule(DEFAULT_MR_FORM.title, 'PROJ-12');
+  // The pattern itself, to the byte.
+  assert.deepEqual([header.source, header.flags], [`^(?=.{1,72}$)(${COMMIT_TYPES.join('|')})\\(PROJ-12\\): \\S.*(?<!\\.)$`, 'u']);
   for (const bad of [
     'feat(PROJ-13): Add the export',
     'feat(PROJ-1): Add the export',
@@ -178,14 +187,164 @@ test('commitHeader accepts every type with the ticket as scope and refuses the r
     assert.ok(!header.test(bad), bad);
   }
   // A ticket with regex characters is matched literally.
-  assert.ok(!commitHeader('A.1').test('fix(AX1): Repair it'));
+  assert.ok(!titleRule(DEFAULT_MR_FORM.title, 'A.1').test('fix(AX1): Repair it'));
   const prefix = 'fix(PROJ-12): ';
   assert.ok(header.test(prefix + 'a'.repeat(72 - prefix.length)));
   assert.ok(!header.test(prefix + 'a'.repeat(73 - prefix.length)));
   assert.equal(headerProblem('PROJ-12', 'fix(PROJ-12): Repair it'), undefined);
   assert.equal(headerProblem('PROJ-12', prefix + 'a'.repeat(73 - prefix.length)), 'it has 73 characters, more than 72');
   assert.equal(headerProblem('PROJ-12', 'fix(PROJ-12): Repair it.'), 'it ends with a period');
-  assert.match(headerProblem('PROJ-12', 'fix(PROJ-1): Repair it')!, /^it must match "<type>\(PROJ-12\): <imperative summary>"/);
+  assert.equal(headerProblem('PROJ-12', 'fix(PROJ-1): Repair it'), `it must match "<type>(PROJ-12): <imperative summary>" with <type> one of ${COMMIT_TYPES.join(', ')}`);
+});
+
+// The forms of a workspace: a title without {type}, one with it, and a template with two headings.
+const OWN_TITLE = '{ticket} | {summary}';
+const TYPED_TITLE = '[{ticket}] {type} - {summary}';
+const OWN_TEMPLATE = '## What changes\nOne short paragraph.\n\n## How to check it\nThe steps by hand, numbered.\n';
+const own = (title: string = OWN_TITLE, template: string | null = OWN_TEMPLATE): MrForm => ({ title, headings: template === null ? MR_REQUIRED_HEADINGS : mrHeadings(template), template });
+
+test('titleRule: a workspace\'s form is taken literally but for its words; the ticket, the type, 72 characters and no period at the end hold for every form', () => {
+  // Every sign that means something in a regular expression, before, between and after the words.
+  const signs = '^$.*+?()[]|\\/- {type} .(x)?[a-z]+| {ticket} \\d{summary} *$';
+  const rule = titleRule(signs, 'PROJ-1.2');
+  assert.ok(rule.test('^$.*+?()[]|\\/- fix .(x)?[a-z]+| PROJ-1.2 \\dRepair it *$'));
+  for (const bad of ['^$.*+?()[]|\\/- fix .(x)?[a-z]+| PROJ-1x2 \\dRepair it *$', '^$.*+?()[]|\\/- fix ax[a-z]+| PROJ-1.2 \\dRepair it *$', '^$.*+?()[]|\\/- fix .(x)?[a-z]+| PROJ-1.2 7Repair it *$', 'fix']) {
+    assert.ok(!rule.test(bad), bad);
+  }
+  const plain = titleRule(OWN_TITLE, 'T-1');
+  assert.equal(plain.flags, 'u');
+  assert.ok(plain.test('T-1 | Change the README'));
+  for (const bad of ['T-2 | Change the README', 'T-11 | Change the README', 'XT-1 | Change the README', 'T-1 |  Change', 'T-1 | ', 'T-1: Change the README', 'T-1 | Change the README.', 'feat(T-1): Change the README']) {
+    assert.ok(!plain.test(bad), bad);
+  }
+  const typed = titleRule(TYPED_TITLE, 'T-1');
+  assert.deepEqual(['[T-1] docs - Change it', '[T-1] feature - Change it', '[T-1] - Change it', '[T-1] <type> - Change it'].map((title) => typed.test(title)), [true, false, false, false]);
+  // The words in another order, one alone, and text after the summary.
+  assert.deepEqual([titleRule('{summary} ({ticket})', 'T-1').test('Change it (T-1)'), titleRule('{summary}', 'T-1').test('Change it'), titleRule('{summary} ({ticket})', 'T-1').test('Change it (T-2)')], [true, true, false]);
+  // White space at a form's end counts for nothing: a title is kept without it, so the draft and the stored text agree.
+  const spaced = own('{ticket} | {summary} ', null);
+  const stored = VALID_MR_TEXT.replace('feat(T-1): Change', 'T-1 | Change');
+  assert.deepEqual([mrTextProblem('T-1', stored, false, spaced), mrProblems('T-1', mrMessage(stored), 'b', 'main', spaced), shownTitle(spaced.title, 'T-1')], [undefined, [], 'T-1 | <summary>']);
+  // 72 characters, counted as code points; a form that ends with a period fits no title.
+  const fits = `T-1 | ${'🎈'.repeat(66)}`;
+  assert.deepEqual([[...fits].length, plain.test(fits), plain.test(`${fits}a`), titleRule('{summary}.', 'T-1').test('Change it.')], [72, true, false, false]);
+});
+
+test('headerProblem and the page\'s sentence are built from the form: the ticket and the summary for every form, the types only for one with {type}', () => {
+  const types = COMMIT_TYPES.join(', ');
+  const shown = (title: string, form?: MrForm): string => mrProblems('T-1', { title, body: '' }, 'b', 'main', form).find(({ field }) => field === 'title')!.message;
+  assert.deepEqual([headerProblem('T-1', 'Change it', OWN_TITLE), shown('Change it', own())], ['it must match "T-1 | <imperative summary>"', 'The title must read "T-1 | <summary>".']);
+  assert.deepEqual([headerProblem('T-1', 'Change it', TYPED_TITLE), shown('Change it', own(TYPED_TITLE))], [
+    `it must match "[T-1] <type> - <imperative summary>" with <type> one of ${types}`, `The title must read "[T-1] <type> - <summary>", with <type> one of ${types}.`,
+  ]);
+  // The factory's own form, with the form left out and given.
+  for (const form of [undefined, DEFAULT_MR_FORM]) {
+    assert.deepEqual([headerProblem('T-1', 'Change it', form?.title), shown('Change it', form)], [`it must match "<type>(T-1): <imperative summary>" with <type> one of ${types}`, `The title must read "<type>(T-1): <summary>", with <type> one of ${types}.`]);
+  }
+  assert.deepEqual([shownTitle(OWN_TITLE, 'T-1'), shownTitle(DEFAULT_MR_FORM.title, 'T-1')], ['T-1 | <summary>', '<type>(T-1): <summary>']);
+  // The other problems of a title are the same words for every form.
+  const long = `T-1 | ${'a'.repeat(67)}`;
+  assert.deepEqual([headerProblem('T-1', 'T-1 | Change it', OWN_TITLE), headerProblem('T-1', long, OWN_TITLE), headerProblem('T-1', 'T-1 | Change it.', OWN_TITLE)], [undefined, 'it has 73 characters, more than 72', 'it ends with a period']);
+  assert.deepEqual([shown('', own()), shown(long, own()), shown('T-1 | Change it.', own())], ['The title is required.', 'The title has 73 characters, more than 72.', 'The title ends with a period.']);
+});
+
+test('the headings of a workspace\'s template: exactly those, in their order, outside code fences; CRLF and spaces at the end read alike, a capital does not; without a template any place and others beside them', () => {
+  const text = (...body: string[]): string => ['T-1 | Change the README', '', ...body, ''].join('\n');
+  const good = ['## What changes', 'x', '### Of the second kind', '## How to check it', '1. Open it.'];
+  assert.equal(mrTextProblem('T-1', text(...good), false, own()), undefined);
+  assert.deepEqual(mrProblems('T-1', mrMessage(text(...good)), 'b', 'main', own()), []);
+  const sentence = 'must have exactly these ## headings, in this order: What changes, How to check it';
+  const wrong: Array<[string, string[]]> = [
+    ['one missing', good.slice(0, 3)],
+    ['none', ['Plain text.']],
+    ['another order', ['## How to check it', 'x', '## What changes', 'x']],
+    ['one too many', [...good, '## Testing', 'x']],
+    ['one twice', [...good, '## What changes', 'x']],
+    ['another capital', good.map((line) => line.replace('What changes', 'What Changes'))],
+    ['one only in a code fence', ['## What changes', '```', '## How to check it', '```']],
+  ];
+  for (const [what, body] of wrong) {
+    assert.equal(mrTextProblem('T-1', text(...body), false, own()), `it ${sentence}`, what);
+    assert.deepEqual(mrProblems('T-1', mrMessage(text(...body)), 'b', 'main', own()), [{ field: 'body', message: `It ${sentence}.` }], what);
+  }
+  // Read alike: a fence holds another heading, "## " without a text, CRLF line ends, spaces at the end.
+  for (const body of [[...good, '```markdown', '## Not a heading here', '```'], [...good, '## ', '##'], good.map((line) => `${line}\r`), good.map((line) => (line.startsWith('## ') ? `${line} \t ` : line))]) {
+    assert.equal(mrTextProblem('T-1', text(...body), false, own()), undefined, JSON.stringify(body));
+    assert.deepEqual(mrProblems('T-1', mrMessage(text(...body)), 'b', 'main', own()), []);
+  }
+  assert.deepEqual(mrHeadings('# One\r\n## Two  \r\n```sh\n## three\n```\n ## four\n##five\n## \n### six\n## Seven'), ['## Two', '## Seven']);
+  // A template with ## Testing keeps the rule on manual checks and takes the factory's ### Checks; one without it has neither.
+  const tested = own(OWN_TITLE, '## What changes\n## Testing\n');
+  assert.match(mrTextProblem('T-1', text('## What changes', 'x', '## Testing', '- By hand: opened it'), false, tested)!, /^its ## Testing line/);
+  assert.match(withChecks(text('## What changes', 'x', '## Testing', '- npm test: passed'), '- tests passed', 1), /- npm test: passed\n\n### Checks\n- tests passed$/);
+  const without = text('## What changes', '- By hand: opened it', '## How to check it', 'x');
+  assert.deepEqual([mrTextProblem('T-1', without, false, own()), withChecks(without, '- tests passed', 1)], [undefined, without]);
+  // An example of ## Testing in a code fence is no section: not in a template without the heading, nor before the real one of a template with it.
+  const example = ['```markdown', '## Testing', '- By hand: open the page', '```'];
+  const claims = (body: string[], form: MrForm): string[] => mrProblems('T-1', mrMessage(text(...body)), 'b', 'main', form).map(({ message }) => message.slice(0, 'Testing claim: the ## Testing line "- By hand: opened it"'.length));
+  for (const [body, form] of [[['## What changes', ...example, '## How to check it', 'x'], own()], [['## What changes', ...example, '## Testing', '- npm test: passed'], tested]] as const) {
+    assert.deepEqual([mrTextProblem('T-1', text(...body), false, form), claims([...body], form)], [undefined, []]);
+  }
+  const claimed = ['## What changes', ...example, '## Testing', '- By hand: opened it'];
+  assert.match(mrTextProblem('T-1', text(...claimed), false, tested)!, /^its ## Testing line "- By hand: opened it"/);
+  assert.deepEqual(claims(claimed, tested), ['Testing claim: the ## Testing line "- By hand: opened it"']);
+  // A ## Testing that the template does not have is one problem, of the headings.
+  assert.deepEqual(claims([...good, '## Testing', '- By hand: opened it'], own()).length, 1);
+  // The factory's form: its eight in any place, others beside them, with the title of the workspace too.
+  const eight = MR_REQUIRED_HEADINGS.flatMap((heading) => [heading, 'x']);
+  assert.equal(mrTextProblem('T-1', text('## Ours', 'x', ...MR_REQUIRED_HEADINGS.toReversed().flatMap((heading) => [heading, 'x'])), false, own(OWN_TITLE, null)), undefined);
+  assert.equal(mrTextProblem('T-1', text(...eight.filter((line) => line !== '## Why')), false, own(OWN_TITLE, null)), 'it lacks the heading(s) ## Why');
+  assert.match(mrTextProblem('T-1', text(...eight), false, own(DEFAULT_MR_FORM.title, null))!, /is not a valid title: it must match "<type>\(T-1\)/);
+});
+
+test('a title that reads like a heading or a code fence is only a title: it opens no ## Testing section and hides none, for the rule on manual checks and for the factory\'s ### Checks', () => {
+  const line = '- tests passed';
+  const text = (title: string, ...body: string[]): string => [title, '', ...body, ''].join('\n');
+  const [bare, tested] = [own('{summary}', '## What changes\n'), own('{summary}', '## What changes\n## Testing\n')];
+  // The title "## Testing": what follows it is no section of it.
+  const untested = text('## Testing', '- By hand: open the page', '## What changes', 'x');
+  assert.deepEqual([mrTextProblem('T-1', untested, false, bare), withChecks(untested, line, 1)], [undefined, untested]);
+  for (const title of ['## Testing', '```sh and its output']) {
+    const valid = text(title, '- By hand: open the page', '## What changes', 'x', '## Testing', '- npm test: passed');
+    assert.deepEqual([mrTextProblem('T-1', valid, false, tested), withChecks(valid, line, 1)], [undefined, `${valid.trimEnd()}\n\n### Checks\n${line}`]);
+    assert.match(mrTextProblem('T-1', valid.replace('npm test: passed', 'By hand: opened it'), false, tested)!, /^its ## Testing line "- By hand: opened it"/);
+    // The factory's headings under such a title.
+    const eight = text(title, ...MR_REQUIRED_HEADINGS.flatMap((heading) => [heading, 'x']));
+    assert.deepEqual([mrTextProblem('T-1', eight, false, own('{summary}', null)), withChecks(eight, line, 1)], [undefined, eight.replace('\n## Testing\nx\n', `\n## Testing\nx\n\n### Checks\n${line}\n\n`)]);
+  }
+});
+
+test('mrPrompt with a workspace\'s form: a template stands in the place of the Handbook\'s, a title in a paragraph at the end, each alone and both; without them the bytes of the factory\'s form', async () => {
+  const handbook = await readFile(HANDBOOK, 'utf8');
+  const [git, section] = [handbookSection(handbook, '## Git rules'), handbookSection(handbook, '## MR template')];
+  const input = { ticket: 'T-1', branch: 'T-1-x', targetRef: 'origin/main', targetCommit: 'a'.repeat(40), attempt: 1, handbook };
+  const testing = `${MR_TESTING_RULE}.\n`;
+  const slice = (heading: string): string => `If the Task file's front matter has both \`part_of:\` and \`slice: N/M\`, begin \`${heading}\` with the bullet \`- Slice N of M of <part_of>.\`\n`;
+  const prompt = (rules: string, end: string): string => [
+    'MR preparation for T-1 on branch T-1-x. The user approved the reviewed change.', `Target: origin/main at ${'a'.repeat(40)}.`, '',
+    'Your only task in this turn: write the MR text to .software-factory/T-1.mr.md. Its first line is the title, which is also the commit header by the Git rules below; then a blank line; then the body by the MR template below.',
+    'The factory commits, rebases and pushes, not you. It commits the reviewed change as one commit on this branch; the commit message is the whole MR text: the title as the header, then the body. Then it rebases that commit onto origin/main.',
+    `${MR_READER_RULE}.`,
+    `${rules}Change no other file and run no Git command that changes the repository; those commands are denied.`,
+    'Do not edit .software-factory/T-1.md; the Context owner owns it.', 'End your turn with a short report in this form, as your last message:',
+    '  # Report: T-1, MR preparation 1', '  ## Done        (the MR title)', '  ## Open questions   ("None." when there are none)', '', git, '', end,
+  ].join('\n');
+  const factorys = prompt(`${testing}${slice('## Special things to note')}`, section);
+  assert.equal(mrPrompt(input), factorys);
+  assert.equal(mrPrompt({ ...input, form: DEFAULT_MR_FORM }), factorys);
+
+  const template = [
+    '## MR template', '',
+    'This workspace has its own form of the text. After the title and a blank line comes a body with the headings below, in this order and with no other ## heading. The text under each heading says what belongs there; do not copy it.',
+    '<mr_template>', OWN_TEMPLATE.trimEnd(), '</mr_template>',
+  ].join('\n');
+  const title = 'This workspace has its own form of the title. It takes the place of the header that the Git rules and the MR template name: `T-1 | <imperative summary>`. At most 72 characters, no trailing period.';
+  assert.equal(mrPrompt({ ...input, form: own(OWN_TITLE, null) }), `${factorys}\n\n${title}`);
+  assert.equal(mrPrompt({ ...input, form: own(DEFAULT_MR_FORM.title) }), prompt(slice('## What changes'), template));
+  assert.equal(mrPrompt({ ...input, form: own() }), `${prompt(slice('## What changes'), template)}\n\n${title}`);
+  // A form with {type} names the types; a template with ## Testing keeps the rule about it.
+  assert.ok(mrPrompt({ ...input, form: own(TYPED_TITLE) }).endsWith(`name: \`[T-1] <type> - <imperative summary>\`. At most 72 characters, no trailing period. \`<type>\` is one of ${COMMIT_TYPES.join(', ')}, chosen from what the Task file asks for.`));
+  assert.ok(mrPrompt({ ...input, form: own(OWN_TITLE, '## Testing\n## Notes\n') }).includes(`${MR_READER_RULE}.\n${testing}${slice('## Testing')}Change no other file`));
 });
 
 test('mrTextProblem checks the title and every required heading but Screenshots', () => {

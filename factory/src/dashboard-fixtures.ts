@@ -23,6 +23,8 @@
 /// <reference path="../web/types.d.ts" />
 import { at, DAY, E2E_STREAM, GATE_ROUNDS_MESSAGE, STOP_STREAM, STREAM } from './dashboard-fixture-streams.js';
 import { workflowFile, workflowView } from './dashboard-fixture-workflow.js';
+import { DEFAULT_MR_FORM, shownTitle, titleRule, titleTypes } from './mr-form.js';
+import { MAX_HEADER_CHARS } from './rules.js';
 import { FACTORY_WORKSPACE } from './workspace-engine.js';
 
 // The fixture's workspace.
@@ -453,18 +455,26 @@ const STOP_CONFIRMATION: WorkflowConfirmationView = {
   manual_follow_up: [],
 };
 
+// The factory's form of a title, as mr-view sends it for the ticket.
+const titleOf = (ticket: string): MrView['rules']['title'] => {
+  const { source, flags } = titleRule(DEFAULT_MR_FORM.title, ticket);
+  return { source, flags, shown: shownTitle(DEFAULT_MR_FORM.title, ticket) };
+};
 const MR_VIEW: MrView = {
   title: MR_TITLE, body: MR_BODY, factory: { title: MR_TITLE, body: MR_BODY }, edited: false, factory_new_at: null, branch: READY.branch, base: 'main',
   branch_editable: true, branch_reason: null, base_editable: true, base_reason: null, problems: [], pushed: false, pushed_at: null, editable: true, readonly_reason: null,
   target: { host: 'github', repository: 'fixture/fixture' },
-  rules: { commit_types: ['feat', 'fix', 'refactor', 'docs', 'test', 'chore'], max_header_chars: 72, required_headings: ['## Summary', '## Testing'], manual_claim: { source: '^$', flags: '' } },
+  rules: {
+    title: titleOf(READY.ticket), commit_types: titleTypes(DEFAULT_MR_FORM.title), max_header_chars: MAX_HEADER_CHARS,
+    required_headings: ['## Summary', '## Testing'], exact_headings: false, manual_claim: { source: '^$', flags: '' },
+  },
   commit: { title: MR_TITLE, body: MR_BODY }, commit_differs: false, push_commit: BASE, notes: '',
 };
 // The landing job's MR text: the factory's, read-only while the factory lands it.
 const LANDING_MR_VIEW: MrView = {
   ...MR_VIEW, title: LANDING_TITLE, body: LANDING_BODY, factory: { title: LANDING_TITLE, body: LANDING_BODY }, branch: LANDING.branch, branch_editable: false,
   branch_reason: 'The factory lands this job.', base_editable: false, base_reason: 'The factory lands this job.', editable: false, readonly_reason: 'The factory lands this job on its own.',
-  target: { host: 'github', repository: 'fixture/software-factory' }, commit: { title: LANDING_TITLE, body: LANDING_BODY },
+  target: { host: 'github', repository: 'fixture/software-factory' }, rules: { ...MR_VIEW.rules, title: titleOf(LANDING.ticket) }, commit: { title: LANDING_TITLE, body: LANDING_BODY },
 };
 
 const CHANGES_INDEX: ChangesIndex = { base: { ref: 'main', commit: BASE }, iterations: [{ n: 1, base_commit: BASE }] };

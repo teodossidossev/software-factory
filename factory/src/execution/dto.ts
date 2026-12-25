@@ -90,7 +90,14 @@ export interface MrView {
   editable: boolean;
   readonly_reason: string | null;
   target: { host: string | null; repository: string | null };
-  rules: { commit_types: string[]; max_header_chars: number; required_headings: string[]; manual_claim: { source: string; flags: string } };
+  // What the page checks a draft with, of the form of the job's merge request (src/mr-form.ts). title: the
+  // pattern of a whole title and the form as a person reads it; commit_types: the types its message names,
+  // empty for a form without {type}; required_headings: each with its "## ", with exact_headings the only
+  // ones of their level, in their order (a template of the workspace's own).
+  rules: {
+    title: { source: string; flags: string; shown: string }; commit_types: string[]; max_header_chars: number;
+    required_headings: string[]; exact_headings: boolean; manual_claim: { source: string; flags: string };
+  };
   commit: { title: string; body: string } | null;
   commit_differs: boolean;
   // The full OID of the commit a push as it is, or a handed-over branch's push, would send (the branch's tip, or the

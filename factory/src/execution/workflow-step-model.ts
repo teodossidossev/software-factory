@@ -1,9 +1,9 @@
 // The model and the turn limits of each agent launch of a job, for the reviewers' launches (launchModel)
 // and each Implementer turn (turnModel, with the watch of its commands), the limits of its reviews
 // (reviewLimits: the rounds without progress and the gate's token budget), their rules (reviewRules:
-// when the gate runs in full and which paths are sensitive) and the size of its quick fixes
-// (quickFixLimits), while its run is on the workflow engine. The model: its step's
-// in the workflow frozen at the claim (src/workflow-agent.ts's resolveWorkflowModel: the literal, else
+// when the gate runs in full and which paths are sensitive), the size of its quick fixes
+// (quickFixLimits) and the form of its merge request (mrForm), while its run is on the workflow engine.
+// The model: its step's in the workflow frozen at the claim (src/workflow-agent.ts's resolveWorkflowModel: the literal, else
 // the setting the action binding names); the factory setting for a launch whose step is not found. An
 // Implementer turn and a reviewer's launch also get the effort of the step the model comes from, raised
 // by escalate; none when that step sets none (no setting stands in for it here). The turn takes it, and
@@ -16,8 +16,9 @@
 // engine (in job.json or in its checkpoint).
 //
 // The run is read from the job's folder as the launch or the round starts, as a Fix or a quick fix is
-// judged, as a quick fix's turn is written or as a rule is asked for, never from the caller's copy of
-// the job. None of them stops because the run cannot be read: that is logged and leaves the settings.
+// judged, as a quick fix's turn is written or as a rule or the form is asked for, never from the
+// caller's copy of the job. None of them stops because the run cannot be read: that is logged and
+// leaves the settings (the factory's form).
 // A step that holds what the loader refuses (src/workflow-graph.ts's modelProblems), which only a
 // snapshot frozen before that check can, leaves the model's.
 //
@@ -29,6 +30,7 @@ import type { ReviewEffort } from '../config.js';
 import { type ActionBinding, type ExecutorBinding, type ModelLaunch, resolveWorkflowEffort, resolveWorkflowModel, takesModel } from '../workflow-agent.js';
 import type { ReviewRules } from '../gate-level.js';
 import type { Job } from '../jobs.js';
+import { DEFAULT_MR_FORM, type MrForm, mrHeadings } from '../mr-form.js';
 import type { JobLimit, ReviewLimits } from '../round.js';
 import type { ToolStallOptions } from '../tool-stall.js';
 import { READ_ONLY_SCRUB } from '../workflow-checkpoint-budget.js';
@@ -225,14 +227,26 @@ function afterClean(run: FrozenRun): FrozenStep | undefined {
   return clean < 0 ? undefined : run.steps.slice(clean + 1).find((each) => each.handler === 'simplify' && each.step.enabled !== false);
 }
 
-// The Implementer step whose attempt started last; a parallel child settled as skipped never ran.
-function lastRan(run: FrozenRun): FrozenStep | undefined {
+// The step of one of the handlers whose attempt started last; a parallel child settled as skipped never ran.
+function lastRan(run: FrozenRun, handlers: readonly string[]): FrozenStep | undefined {
   const { attempts = {}, joins = {} } = run.checkpoint ?? {};
   const skipped = new Set(Object.values(joins).flatMap((join) => join.completions.flatMap((done) => [done.result, ...done.descendantResults]))
     .filter((result) => result.status === SKIPPED).map((result) => result.attempt));
-  const last = Object.entries(attempts).filter(([id, record]) => !skipped.has(id) && TURN_HANDLERS.includes(stepOf(run, record.stepId)?.handler ?? ''))
+  const last = Object.entries(attempts).filter(([id, record]) => !skipped.has(id) && handlers.includes(stepOf(run, record.stepId)?.handler ?? ''))
     .sort(([, a], [, b]) => Date.parse(a.startedAt) - Date.parse(b.startedAt)).at(-1);
   return last === undefined ? undefined : stepOf(run, last[1].stepId);
+}
+
+// The form of the job's merge request, from one read of its run: the title and the template of the step
+// that writes the text (the handler mr_text), each the factory's where the step does not state it. The
+// step is the one the workflow stands on, else the one that ran last, else the first enabled one in flow
+// order. Asked by the text's writer and its check (mr-text-step.ts) and by the Merge request screen, its
+// Save and the push's check (mr-screen.ts).
+export async function mrForm(ports: StepModelPorts, job: Job): Promise<MrForm> {
+  const run = await frozenRun(ports, job, (error) => console.error(`${job.workspace}/${job.ticket}: the workflow run cannot be read, so the merge request uses the factory's form:`, error));
+  const at = run === undefined ? undefined : standing(run, ['mr_text']) ?? lastRan(run, ['mr_text']) ?? run.steps.find((each) => each.handler === 'mr_text' && each.step.enabled !== false);
+  const { title = DEFAULT_MR_FORM.title, template } = at?.step ?? {};
+  return template === undefined ? { ...DEFAULT_MR_FORM, title } : { title, headings: mrHeadings(template), template };
 }
 
 // The enabled of each step of a handler in the job's frozen run, as it is written (undefined: no word).
@@ -275,7 +289,7 @@ export async function launchModel(ports: StepModelPorts, job: Job, handler: Mode
 // the one that ran last, else Implement's.
 export async function turnModel(ports: StepModelPorts, job: Job): Promise<TurnSelection> {
   const run = await frozenRun(ports, job);
-  const at = run === undefined ? undefined : standing(run, TURN_HANDLERS) ?? lastRan(run) ?? run.steps.find((each) => each.handler === 'implement');
+  const at = run === undefined ? undefined : standing(run, TURN_HANDLERS) ?? lastRan(run, TURN_HANDLERS) ?? run.steps.find((each) => each.handler === 'implement');
   const cap = limitOf(ports, run, 'implementer_max_turns');
   const effort = effortOf(run, at);
   const stallMinutes = limitOf(ports, run, 'tool_stall_minutes').value;

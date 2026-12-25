@@ -6,7 +6,8 @@ import type { CheckChain, PreparedPoint } from './builds-on.js';
 import { checkDecisionLines, type DecisionDocs } from './decisions.js';
 import type { UserMessage } from './job-stream.js';
 import { SEVERITIES, SEVERITY_DEFINITIONS, type Severity } from './review.js';
-import { MR_READER_RULE, MR_TESTING_RULE } from './rules.js';
+import { askedTitle, DEFAULT_MR_FORM, hasTesting, type MrForm, titleTypes } from './mr-form.js';
+import { MAX_HEADER_CHARS, MR_READER_RULE, MR_TESTING_RULE } from './rules.js';
 import { SKILL_BLOCKS_LINE } from './skills.js';
 import type { CheckFinding } from './task-check.js';
 import { TASK_DIR } from './task-file.js';
@@ -111,6 +112,8 @@ export interface MrPromptInput {
   // A quick fix's MR preparation: the job's MR text, to write back as it is but where the fix
   // makes it wrong; null when it could not be read; undefined otherwise, and when the job has none.
   mrText?: string | null | undefined;
+  // The job's form of the title and the text; the factory's when left out.
+  form?: MrForm;
 }
 
 // The note after the user's message in a quick fix's turn (sf quickfix): the fix stays small and
@@ -129,12 +132,27 @@ export function quickFixNote(maxLines: number, maxFiles: number): string {
 }
 
 // The slice line of the MR text: the writer reads the keys from the Task file in its worktree.
-const MR_SLICE_RULE = 'If the Task file\'s front matter has both `part_of:` and `slice: N/M`, begin `## Special things to note` with the bullet `- Slice N of M of <part_of>.`';
+const mrSliceRule = (heading: string): string => `If the Task file's front matter has both \`part_of:\` and \`slice: N/M\`, begin \`${heading}\` with the bullet \`- Slice N of M of <part_of>.\``;
+
+// The section that a workspace's template puts in the place of the Handbook's "MR template".
+const templateSection = (template: string): string => [
+  '## MR template',
+  '',
+  'This workspace has its own form of the text. After the title and a blank line comes a body with the headings below, in this order and with no other ## heading. The text under each heading says what belongs there; do not copy it.',
+  '<mr_template>', template.replace(/\n+$/, ''), '</mr_template>',
+].join('\n');
+
+// The paragraph on a workspace's own form of the title, the prompt's last.
+const titleParagraph = (form: string, ticket: string): string => [
+  `This workspace has its own form of the title. It takes the place of the header that the Git rules and the MR template name: \`${askedTitle(form, ticket)}\`. At most ${MAX_HEADER_CHARS} characters, no trailing period.`,
+  ...(titleTypes(form).length > 0 ? [`\`<type>\` is one of ${titleTypes(form).join(', ')}, chosen from what the Task file asks for.`] : []),
+].join(' ');
 
 // The prompt of the MR text turn at Clean. FACTORY_PROMPT_RULES is not sent here: this turn writes
-// the MR text only; the Task-file rule and the Report form are restated instead.
+// the MR text only; the Task-file rule and the Report form are restated instead. The Handbook's
+// sections go whole; what a workspace's form changes stands beside them, or in the place of a whole one.
 export function mrPrompt(input: MrPromptInput): string {
-  const { ticket, branch, targetRef, targetCommit } = input;
+  const { ticket, branch, targetRef, targetCommit, form = DEFAULT_MR_FORM } = input;
   const path = `${TASK_DIR}/${ticket}.mr.md`;
   const lines = [
     `MR preparation for ${ticket} on branch ${branch}. The user approved the reviewed change.`,
@@ -152,8 +170,8 @@ export function mrPrompt(input: MrPromptInput): string {
     ]),
     `The factory commits, rebases and pushes, not you. It commits the reviewed change as one commit on this branch; the commit message is the whole MR text: the title as the header, then the body. Then it rebases that commit onto ${targetRef}.`,
     `${MR_READER_RULE}.`,
-    `${MR_TESTING_RULE}.`,
-    MR_SLICE_RULE,
+    ...(hasTesting(form) ? [`${MR_TESTING_RULE}.`] : []),
+    mrSliceRule(form.template === null ? '## Special things to note' : form.headings[0]!),
     'Change no other file and run no Git command that changes the repository; those commands are denied.',
     `Do not edit ${TASK_DIR}/${ticket}.md; the Context owner owns it.`,
     'End your turn with a short report in this form, as your last message:',
@@ -163,7 +181,8 @@ export function mrPrompt(input: MrPromptInput): string {
     '',
     handbookSection(input.handbook, '## Git rules'),
     '',
-    handbookSection(input.handbook, '## MR template'),
+    form.template === null ? handbookSection(input.handbook, '## MR template') : templateSection(form.template),
+    ...(form.title === DEFAULT_MR_FORM.title ? [] : ['', titleParagraph(form.title, ticket)]),
   );
   return lines.join('\n');
 }

@@ -12,7 +12,7 @@ import { FactoryError } from './errors.js';
 
 export const STATE_VERSION_FILE = 'state-version';
 // The format this release reads and writes.
-export const STATE_VERSION = 33;
+export const STATE_VERSION = 34;
 
 // One step of the format: the state written at version from becomes the state of version from + 1.
 export interface Migration {
@@ -169,6 +169,10 @@ export const MIGRATIONS: readonly Migration[] = [
   // tool_stall_minutes, which an older factory's snapshot check refuses. A job whose snapshot does not
   // name them goes on with the factory's settings, so nothing is rewritten.
   { from: 32, run: async () => undefined },
+  // 33 → 34: a step of a workflow snapshot may hold title and template (the form of the merge request),
+  // which an older factory's snapshot check refuses. A job whose snapshot has neither uses the factory's
+  // form, so nothing is rewritten.
+  { from: 33, run: async () => undefined },
 ];
 
 export interface StateVersionOptions {

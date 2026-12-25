@@ -18,6 +18,7 @@ import { FactoryError } from './errors.js';
 import { type GitResult, runGit } from './git.js';
 import { JobStore } from './jobs.js';
 import { commitPaths, gitFailure, mrTextPath, mrTextProblem, parseOrigin } from './mr.js';
+import { DEFAULT_MR_FORM, type MrForm } from './mr-form.js';
 import { loadRegistry, verifyCheckout, type Workspace } from './registry.js';
 import { MCP_TOKEN_FILE } from './server.js';
 import { INSTALLED_SF } from './service.js';
@@ -484,22 +485,22 @@ export function withheldHit(hit: GuardHit, terms: readonly GuardTerm[]): GuardHi
 
 // The MR text's problem (mrTextProblem) quoted from the text with every term masked first: the
 // problem cuts its quotes at 100 characters, which would cut a secret out of its match.
-// Valid or not is the original text's; undefined when it is valid. product as mrTextProblem's.
-export function maskedMrTextProblem(ticket: string, text: string, terms: readonly GuardTerm[], product = false): string | undefined {
-  if (mrTextProblem(ticket, text, product) === undefined) {
+// Valid or not is the original text's; undefined when it is valid. product and form as mrTextProblem's.
+export function maskedMrTextProblem(ticket: string, text: string, terms: readonly GuardTerm[], product = false, form: MrForm = DEFAULT_MR_FORM): string | undefined {
+  if (mrTextProblem(ticket, text, product, form) === undefined) {
     return undefined;
   }
-  return mrTextProblem(ticket, maskTerms(text, terms), product) ?? 'it does not pass the rules of the MR text';
+  return mrTextProblem(ticket, maskTerms(text, terms), product, form) ?? 'it does not pass the rules of the MR text';
 }
 
 // readMrText's failure for a message: an invalid text's problem rebuilt from the masked
 // text in the worktree, or without any quote when it cannot be rebuilt; any other failure masked.
-// product as the readMrText that failed was given.
-export async function maskedMrTextFailure(cwd: string, ticket: string, failure: { code: string; message: string }, terms: readonly GuardTerm[], product = false): Promise<string> {
+// product and form as the readMrText that failed was given.
+export async function maskedMrTextFailure(cwd: string, ticket: string, failure: { code: string; message: string }, terms: readonly GuardTerm[], product = false, form: MrForm = DEFAULT_MR_FORM): Promise<string> {
   const path = mrTextPath(ticket);
   if (failure.code === 'mr_text_invalid' && failure.message.startsWith(`${path} is invalid: `)) {
     const text = await readFile(join(cwd, path), 'utf8').catch(() => undefined);
-    const problem = text === undefined ? undefined : maskedMrTextProblem(ticket, text, terms, product);
+    const problem = text === undefined ? undefined : maskedMrTextProblem(ticket, text, terms, product, form);
     return problem === undefined ? `${path} is invalid.` : maskTerms(`${path} is invalid: ${problem}.`, terms);
   }
   return maskTerms(failure.message, terms);

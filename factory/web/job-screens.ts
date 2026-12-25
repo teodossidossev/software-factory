@@ -850,15 +850,22 @@ function mrState(key: string): MrDraft {
 const MR_FIELDS: readonly MrField[] = ['title', 'body', 'branch', 'base'];
 const mrEdited = (m: MrDraft): boolean => m.view !== null && m.view.edited === true;
 const mrDirty = (m: MrDraft): boolean => m.view !== null && MR_FIELDS.some((k) => m[k] !== m.saved[k]);
-// The lines of a level-2 section of a text, as the factory reads them (src/rules.ts sectionLines).
-function section(text: string, heading: string): string[] {
+// Whether the text has the section ## Testing, with the rule on manual checks: a template of the
+// workspace's own may leave it out (src/mr-form.ts hasTesting).
+const hasTesting = (rules: MrView['rules']): boolean => !rules.exact_headings || rules.required_headings.includes('## Testing');
+// The lines of the ## Testing section of a text, as the factory reads them (src/rules.ts sectionLines):
+// by a template of the workspace's own, its heading is not one in a code fence (src/mr-form.ts testingLines).
+function testingSection(rules: MrView['rules'], text: string): string[] {
   const lines = text.replace(/\r/g, '').split('\n');
-  const start = lines.findIndex((line) => line.trimEnd() === heading);
-  if (start < 0) {
+  let fenced = false;
+  const start = lines.findIndex((line) => {
+    fenced = rules.exact_headings && line.startsWith('```') ? !fenced : fenced;
+    return !fenced && line.trimEnd() === '## Testing';
+  });
+  if (start < 0 || !hasTesting(rules)) {
     return [];
   }
   const out: string[] = [];
-  let fenced = false;
   for (const line of lines.slice(start + 1)) {
     if (line.startsWith('```')) {
       fenced = !fenced;
@@ -869,24 +876,46 @@ function section(text: string, heading: string): string[] {
   }
   return out;
 }
-// The rules come with mr-view (src/rules.ts); the page keeps no copy of them.
+// The rules come with mr-view (src/rules.ts, and the form of the job's merge request, src/mr-form.ts);
+// the page keeps no copy of them, only the reading of the headings (mrHeadings).
 const manualClaim = (rules: MrView['rules']): RegExp => new RegExp(rules.manual_claim.source, rules.manual_claim.flags);
 const NOT_CHECKED = /^\s*(?:[-*+]\s+)?not checked:/i;
-const escapeRe = (text: string): string => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+// The headings of the second level of a text, as the factory reads them (src/mr-form.ts mrHeadings).
+function mrHeadings(text: string): string[] {
+  let fenced = false;
+  return text.split(/\r?\n/).map((line) => line.trimEnd()).filter((line) => {
+    if (line.startsWith('```')) {
+      fenced = !fenced;
+      return false;
+    }
+    return !fenced && line.startsWith('## ');
+  });
+}
+// The problems of the draft's headings: one for each that is missing, or, with a template of the
+// workspace's own, one when they are not exactly its headings.
+function headingProblems(rules: MrView['rules'], body: string): string[] {
+  const required = rules.required_headings;
+  if (!rules.exact_headings) {
+    const lines = body.replace(/\r/g, '').split('\n').map((line) => line.trimEnd());
+    return required.filter((heading) => !lines.includes(heading)).map((heading) => `Missing heading: ${heading}.`);
+  }
+  const found = mrHeadings(body);
+  return found.length === required.length && found.every((heading, index) => heading === required[index]) ? []
+    : [`It must have exactly these ## headings, in this order: ${required.map((heading) => heading.slice('## '.length)).join(', ')}.`];
+}
 // Every problem of the draft, each with its field, in the server's words (src/mr.ts mrProblems).
-function mrProblems(j: JobRow, m: LoadedMr): MrProblem[] {
+function mrProblems(m: LoadedMr): MrProblem[] {
   const rules = m.view.rules;
   const p: MrProblem[] = [];
   const t = m.title;
   const length = [...t].length;
-  const header = new RegExp(`^(?=.{1,${rules.max_header_chars}}$)(${rules.commit_types.join('|')})\\(${escapeRe(j.ticket)}\\): \\S.*(?<!\\.)$`, 'u');
-  if (!header.test(t)) {
+  if (!new RegExp(rules.title.source, rules.title.flags).test(t)) {
     p.push({
       field: 'title',
       message: t.trim() === '' ? 'The title is required.'
         : length > rules.max_header_chars ? `The title has ${length} characters, more than ${rules.max_header_chars}.`
           : t.endsWith('.') ? 'The title ends with a period.'
-            : `The title must read "<type>(${j.ticket}): <summary>", with <type> one of ${rules.commit_types.join(', ')}.`,
+            : `The title must read "${rules.title.shown}"${rules.commit_types.length > 0 ? `, with <type> one of ${rules.commit_types.join(', ')}` : ''}.`,
     });
   }
   if (m.branch.trim() === '') {
@@ -895,26 +924,24 @@ function mrProblems(j: JobRow, m: LoadedMr): MrProblem[] {
   if (m.base.trim() === '') {
     p.push({ field: 'base', message: 'The base branch is required.' });
   }
-  const lines = m.body.replace(/\r/g, '').split('\n');
-  for (const heading of rules.required_headings.filter((h) => !lines.some((line) => line.trimEnd() === h))) {
-    p.push({ field: 'body', message: `Missing heading: ${heading}.` });
-  }
-  const claim = section(m.body, '## Testing').find((line) => manualClaim(rules).test(line) && !/not/iu.test(line));
+  p.push(...headingProblems(rules, m.body).map((message): MrProblem => ({ field: 'body', message })));
+  const claim = testingSection(rules, m.body).find((line) => manualClaim(rules).test(line) && !/not/iu.test(line));
   if (claim !== undefined) {
     p.push({ field: 'body', message: `Testing claim: the ## Testing line "${claim.trim().slice(0, 90)}" reads as a check that was run. Anything not run goes on a line starting with "Not checked:".` });
   }
   return p;
 }
 // The problems shown: the draft's while it has unsaved changes, else the server's list of the saved text.
-const mrShownProblems = (j: JobRow, m: LoadedMr): MrProblem[] => (mrDirty(m) ? mrProblems(j, m) : m.view.problems);
+const mrShownProblems = (_j: JobRow, m: LoadedMr): MrProblem[] => (mrDirty(m) ? mrProblems(m) : m.view.problems);
 
-// The mark of a Preview list line (md's mark): a "Not checked:" line, a manual check claimed as run.
+// The mark of a Preview list line (md's mark): a "Not checked:" line, a manual check claimed as run
+// (none where the text has no ## Testing: the steps of another section are no claim).
 function mdMark(raw: string): string {
   const m = state.key === null ? undefined : MR.get(state.key);
   if (NOT_CHECKED.test(raw)) {
     return 'notchk';
   }
-  if (m?.view && manualClaim(m.view.rules).test(raw) && !/not/i.test(raw)) {
+  if (m?.view && hasTesting(m.view.rules) && manualClaim(m.view.rules).test(raw) && !/not/i.test(raw)) {
     return 'flag';
   }
   return '';
@@ -1037,7 +1064,7 @@ function mrTextInput(id: string, value: string, disabled: boolean): HTMLInputEle
 // The form of the Merge request screen (job-delivery.js renderMr): the branch and the base, the
 // title, the tall description with Edit | Preview and the diff against the factory's text, and the
 // row of Save (saveRowNodes, drawn by renderMrChecks).
-function textCard(j: JobRow, m: LoadedMr): HTMLElement {
+function textCard(_j: JobRow, m: LoadedMr): HTMLElement {
   const v = m.view;
   const ro = !v.editable;
   const card = el('div', 'card2');
@@ -1062,7 +1089,7 @@ function textCard(j: JobRow, m: LoadedMr): HTMLElement {
     mrField('Branch', mrTextInput('mrBranch', m.branch, ro || !v.branch_editable), v.branch_editable ? 'Editable until the first push.' : v.branch_reason ?? 'Fixed after the first push.', 'branch'),
     mrField('Base branch', mrTextInput('mrBase', m.base, ro || !v.base_editable), `The MR targets this branch, e.g. main or master.${v.base_editable || v.base_reason === null ? '' : ` ${v.base_reason}`}`, 'base'),
   );
-  card.append(row, mrField('Title', mrTextInput('mrTitle', m.title, ro), `One line, the commit header too: <type>(${j.ticket}): <summary>, at most ${v.rules.max_header_chars} characters.`, 'title'));
+  card.append(row, mrField('Title', mrTextInput('mrTitle', m.title, ro), `One line, the commit header too: ${v.rules.title.shown}, at most ${v.rules.max_header_chars} characters.`, 'title'));
   const desc = el('div', 'fld');
   const tabs = el('div', 'edtabs');
   tabs.setAttribute('role', 'tablist');

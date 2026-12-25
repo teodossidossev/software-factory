@@ -49,7 +49,8 @@ function detail(shape: JobShape) {
 const MR_VIEW = {
   title: 'feat(T-1): Demo', body: '## What\nIt.', factory: { title: 'feat(T-1): Demo', body: '## What\nIt.' }, edited: false, factory_new_at: null, branch: 'T-1-demo', base: 'main',
   branch_editable: true, branch_reason: null, base_editable: true, base_reason: null, problems: [], pushed: false, pushed_at: null, editable: true, readonly_reason: null,
-  target: { host: null, repository: null }, rules: { commit_types: ['feat'], max_header_chars: 72, required_headings: [], manual_claim: { source: '^$', flags: '' } },
+  target: { host: null, repository: null },
+  rules: { title: { source: '^feat\\(T-1\\): \\S', flags: 'u', shown: '<type>(T-1): <summary>' }, commit_types: ['feat'], max_header_chars: 72, required_headings: [], exact_headings: false, manual_claim: { source: '^$', flags: '' } },
   commit: null, commit_differs: false, notes: '',
 };
 

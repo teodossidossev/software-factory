@@ -444,6 +444,14 @@ On 2026-12-12, the user approved the Part 3 and Parts 4–5 splits and their rec
 > - **When it goes out.** The archive of a merged run stores the finished text in the job's folder before the folder moves, on both engines and however the merge became known. A sender of `sf serve` reads the archive and sends it, at most three times.
 > - **It holds nothing.** The archive does not wait for a message and does not fail because of one. A message that is not sent after the third try is told to the user, once.
 
+> Amendment 2026-12-25: A workspace says the form of its merge requests (SF-587).
+>
+> - **A field of the step.** The step whose action has the handler `mr_text` takes `title`, one line with the words `{type}`, `{ticket}` and `{summary}`, and `template`, the Markdown of the text with its `## ` headings. Every other step refuses both. The snapshot freezes them with the step, so a later change of a file changes no job that has started.
+> - **Who wins.** For each field on its own: the workspace's file, then the shared one, then the template, then the factory's form. A template is taken whole.
+> - **One form for all.** The Implementer is asked for that form, and its draft, the page's editor, Save, Approve and the push check against it. A text that follows a template has exactly its headings, in their order. The limit of 72 characters and no period at the end hold for every title.
+> - **What stays.** The factory's form for a workspace that states none, for the classic engine and the runs pinned to it. The commit's message is the text of the merge request. The commits that a person adds to a handed-over branch go out as they are.
+> - **Until SF-588.** The factory writes its `### Checks` into the section `## Testing` alone, so a text by a template without that heading carries no `### Checks` of the factory.
+
 ## Consequences
 
 - Part 2's tickets (workflow files, overrides and snapshot, the evaluator, parallel groups and

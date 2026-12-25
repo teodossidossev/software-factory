@@ -43,7 +43,7 @@ import { loadRegistry, resolveWorkspace, WORKSPACE_NAME_PATTERN, type Workspace 
 import { readRoles } from './skill-roles.js';
 import { skillMembers } from './skills.js';
 import { WorkflowError } from './workflow.js';
-import { changeWorkflowText } from './workflow-edit.js';
+import { changeWorkflowText, type WorkflowValue } from './workflow-edit.js';
 import { validateWorkflowLayers } from './workflow-snapshot.js';
 import { settingsLabel, SHARED_BASE, SHARED_FILE } from './workflow-source.js';
 import { readWorkspaceEngine } from './workspace-engine.js';
@@ -68,7 +68,7 @@ export type OverlaySource = { content: string | null; sha256: string | null; sta
 export type OverlayDiagnostic = { code: 'overlay_invalid'; message: string; line?: number; column?: number };
 // One value to change in a draft: its place (src/workflow-edit.ts WORKFLOW_VALUE_PATTERN) and its new
 // value, null to give it back.
-export type OverlayChange = { at: string; value: string | null };
+export type OverlayChange = { at: string; value: WorkflowValue | null };
 // content: the changed text, for a draft sent with a change.
 export type OverlayPreview = { valid: true; projection: WorkflowViewProjection; content?: string } | { valid: false; diagnostic: OverlayDiagnostic };
 export type OverlaySaved = { sha256: string; projection: WorkflowViewProjection };

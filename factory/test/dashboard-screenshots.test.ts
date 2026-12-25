@@ -71,8 +71,8 @@ test('each file of factory/web/ shows its pages; every other file there and ever
   const cases: Array<[string, string[]]> = [
     ['board.ts', ['#board']], ['board-cards.ts', ['#board', '#home']], ['coordinator.ts', ['#board']], ['home.ts', ['#board', '#home']],
     ['workflow-view.ts', ['#workflow']], ['workflow-graph.ts', ['#workflow']], ['workflow-planning.ts', ['#workflow']], ['workflow-editor.ts', ['#workflow']],
-    // The rows of a step's model and effort and their controls: the page of one step.
-    ['workflow-settings.ts', ['#workflow/implement']], ['workflow-form.ts', ['#workflow/implement']],
+    // The rows of the form's values and their controls: the pages of one step and of the plan check.
+    ['workflow-settings.ts', ['#workflow/implement', '#workflow/plan:task_check']], ['workflow-form.ts', ['#workflow/implement', '#workflow/plan:task_check']],
     ['goals.ts', ['#goals']], ['reports.ts', ['#digest', '#stats']],
     // The Digest page's words and Copy and the Morning digest's controls on Settings share one
     // script; the Digest's cards and footer have their own.
@@ -1036,8 +1036,8 @@ test('the fixture replies: every page\'s reads answered, the ready job\'s detail
   assert.equal(goals.overview.weeks.slice(2).every((week) => week.factory.completed + week.product.completed === 0), true);
   const workflow = jsonOf('/api/workflows') as { selection: { nodes: Array<{ id: string }> } };
   assert.equal(workflow.selection.nodes.some((node) => node.id === 'implement'), true);
-  // The page of one step comes right after the whole page.
-  assert.equal(ALL.indexOf('#workflow/implement'), ALL.indexOf('#workflow') + 1);
+  // The page of one step comes right after the whole page, then the plan check's.
+  assert.deepEqual(ALL.slice(ALL.indexOf('#workflow'), ALL.indexOf('#workflow') + 3), ['#workflow', '#workflow/implement', '#workflow/plan:task_check']);
   assert.deepEqual(streamEvents(null).map((event) => event.event), ['health', 'coordinator', 'jobs', 'workspaces', 'tickets']);
   assert.deepEqual(streamEvents('fixture/SF-1').map((event) => event.event).at(-1), 'job');
 });

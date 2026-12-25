@@ -61,10 +61,12 @@ export type WorkflowViewFile = 'shared' | 'overlay';
 // that is not a plain name (PLAIN_NAME: a path, say)
 // and a model without a model ID's shape (MODEL_ID) are NOT_SHOWN instead; executor_kind: the executor binding's kind; when: the condition in words
 // (conditionText); escalate as the step declares it; optional and enabled with their defaults
-// (false, true). origin: template for a step of the template, inserted for one an overlay's
-// insert_after added; template_when: the template's condition of the step in words (null for an
-// inserted step or one the template runs always), so a changed condition shows; overlay_paths: what
-// a workspace overlay may set on the step (overlayPaths); executor_handler and action_handler: the
+// (false, true); enabled_in: the settings file that set enabled, null for the template's and the
+// default. origin: template for a step of the template, inserted for one an overlay's
+// insert_after added; added_in: the settings file that adds it, null for the template's;
+// template_when: the template's condition of the step in words (null for an inserted step or one the
+// template runs always), so a changed condition shows; overlay_paths: what a workspace overlay may
+// set on the step (overlayPaths); executor_handler and action_handler: the
 // effective bindings' handlers (null when not bound); action_settings: the action's settings, each
 // field with the setting it reads by name (through plainOrNull), its value in the selection's settings;
 // a last review with a list leaves out the field skill (last_review_skill), which the list wins over;
@@ -75,6 +77,7 @@ export type WorkflowViewStep = {
   id: string;
   parent: string;
   origin: 'template' | 'inserted';
+  added_in: WorkflowViewFile | null;
   overlay_paths: string[];
   template_when: string | null;
   executor: string;
@@ -101,6 +104,7 @@ export type WorkflowViewStep = {
   budget: { cost_usd: number | null; codex_tokens: number | null } | null;
   optional: boolean;
   enabled: boolean;
+  enabled_in: WorkflowViewFile | null;
   floor: (typeof FLOORS)[number] | null;
   command: string | null;
   lock: string | null;
@@ -408,7 +412,7 @@ function stepView(value: Step, path: Path, parent: string, projected: Projected)
   // A last review with a list never reads the workspace's last_review_skill.
   const listedReview = action?.handler === 'last_review' && value.skills !== undefined;
   return {
-    type: 'step', id: value.id, parent, origin, overlay_paths: overlayPaths(value, kind, origin, modelled),
+    type: 'step', id: value.id, parent, origin, added_in: fileOf(path), overlay_paths: overlayPaths(value, kind, origin, modelled),
     template_when: templateStep?.when === undefined ? null : conditionText(templateStep.when),
     executor: value.executor, executor_kind: kind, executor_handler: executor?.handler ?? null, action: value.action, action_handler: action?.handler ?? null,
     action_settings: Object.entries(action?.settings ?? {}).filter(([field]) => !(listedReview && field === 'skill')).map(([field, setting]) => ({ field: plainOrNull(field)!, setting: plainOrNull(setting)! })),
@@ -418,7 +422,7 @@ function stepView(value: Step, path: Path, parent: string, projected: Projected)
     session: value.session === undefined ? null : sessionCopy(value.session), escalate: value.escalate ?? null,
     ...skillsOf(value, action?.handler, path, projected), principles: [...(value.principles ?? [])], timeout_ms: value.timeout_ms ?? null,
     budget: value.budget === undefined ? null : budgetCopy(value.budget),
-    optional: value.optional ?? false, enabled: value.enabled ?? true, floor: value.floor ?? null, command: value.command ?? null, lock: plainOrNull(value.lock) ?? null,
+    optional: value.optional ?? false, enabled: value.enabled ?? true, enabled_in: fileOf([...path, 'enabled']), floor: value.floor ?? null, command: value.command ?? null, lock: plainOrNull(value.lock) ?? null,
     ports: [...(value.ports ?? [])],
   };
 }

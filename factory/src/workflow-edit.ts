@@ -1,8 +1,9 @@
-// One value of a workspace's workflow file changed in its text: a step's model or effort, one of the
-// plan check's or one of the plan revision's. Only that value's line changes, with the keys above it
-// that it is the first or the last to need: the rest of the text stays byte for byte, its comments,
-// its order and its line ends too. A function of the text alone; the text is not checked as a
-// workflow here (src/workflow-overlay.ts does that with the result).
+// One value of a workspace's workflow file changed in its text: a step's model, effort or switch, one
+// of the plan check's or one of the plan revision's. Only that value's line changes, with the keys
+// above it that it is the first or the last to need: the rest of the text stays byte for byte, its
+// comments, its order and its line ends too. A function of the text alone; the text is not checked as
+// a workflow here, nor whether the value fits its place (src/workflow-overlay.ts does that with the
+// result).
 //
 // The places come from the parsed document, the changes are made in the text: the value replaced
 // with its quotes, a missing key added after the last entry of the block it belongs to (a block of
@@ -15,9 +16,14 @@ import { type CST, isAlias, isMap, isScalar, isSeq, LineCounter, type Node, type
 import type { Path } from './workflow-graph.js';
 import { ID_PATTERN, MODEL_PATTERN } from './workflow-schema.js';
 
-// Where such a value stands: steps.<step>.model or .effort, planning.task_check.<claude|codex>.model
-// or .effort, planning.plan_revision.model or .effort.
-export const WORKFLOW_VALUE_PATTERN = new RegExp(`^(?:steps\\.${ID_PATTERN.source.slice(1, -1)}|planning\\.(?:task_check\\.(?:claude|codex)|plan_revision))\\.(?:model|effort)$`);
+// Where such a value stands: steps.<step>.model, .effort or .enabled, planning.task_check.enabled or
+// .executor, planning.task_check.<claude|codex>.model or .effort, planning.plan_revision.model,
+// .effort, .enabled or .rounds.
+export const WORKFLOW_VALUE_PATTERN = new RegExp(
+  `^(?:steps\\.${ID_PATTERN.source.slice(1, -1)}\\.(?:model|effort|enabled)|planning\\.(?:task_check\\.(?:enabled|executor|(?:claude|codex)\\.(?:model|effort))|plan_revision\\.(?:model|effort|enabled|rounds)))$`,
+);
+// Such a value: a name or a word, a number, on (true) or off (false).
+export type WorkflowValue = string | number | boolean;
 
 const IN_YAML = 'Change it in the YAML:';
 const CANNOT = `${IN_YAML} this value cannot be changed alone here.`;
@@ -41,22 +47,26 @@ function nextLine(text: string, offset: number): number {
   return end === -1 ? text.length : end + 1;
 }
 
-// A word as YAML reads it back: plain, or in quotes where the plain form is something else.
-function written(word: string): string {
-  const plain = parseDocument(`- ${word}`);
+// A value as YAML reads it back: a number, true and false as such; a word plain, or in quotes where
+// the plain form is something else.
+function written(value: WorkflowValue): string {
+  if (typeof value !== 'string') {
+    return String(value);
+  }
+  const plain = parseDocument(`- ${value}`);
   try {
-    return plain.errors.length === 0 && isDeepStrictEqual(plain.toJS(), [word]) ? word : JSON.stringify(word);
+    return plain.errors.length === 0 && isDeepStrictEqual(plain.toJS(), [value]) ? value : JSON.stringify(value);
   } catch { // "*name": an alias that names nothing
-    return JSON.stringify(word);
+    return JSON.stringify(value);
   }
 }
 
 // The text with one value changed (null: given back), or the sentence that says why not.
-export function changeWorkflowText(content: string, at: string, value: string | null): { content: string } | { refused: string } {
+export function changeWorkflowText(content: string, at: string, value: WorkflowValue | null): { content: string } | { refused: string } {
   if (!WORKFLOW_VALUE_PATTERN.test(at)) {
     return { refused: CANNOT };
   }
-  if (value !== null && at.endsWith('.model') && !MODEL_PATTERN.test(value)) {
+  if (value !== null && at.endsWith('.model') && !(typeof value === 'string' && MODEL_PATTERN.test(value))) {
     return { refused: MODEL_NAME };
   }
   try {
@@ -86,7 +96,7 @@ function parsed(text: string): { contents: Node | null; value: unknown; line: (o
   }
 }
 
-function change(text: string, at: string, value: string | null): string {
+function change(text: string, at: string, value: WorkflowValue | null): string {
   const { contents, value: before, line } = parsed(text);
   const path = pathOf(before, at);
   const way: Entry[] = [];
@@ -224,7 +234,7 @@ function endOfBlocks(text: string, from: number): number {
 
 // The text with the keys added at the start of a line (or at the text's end), each inside the one
 // before it, the last with the value; with the line end of the line before.
-function added(text: string, place: number, indent: number, step: number, keys: Path, value: string): string {
+function added(text: string, place: number, indent: number, step: number, keys: Path, value: WorkflowValue): string {
   const lines = keys.map((key, index) => `${' '.repeat(indent + index * step)}${written(String(key))}:${index === keys.length - 1 ? ` ${written(value)}` : ''}`);
   const eol = /\r?\n$/.exec(text.slice(0, place))?.[0];
   if (eol === undefined) {
@@ -267,7 +277,7 @@ function withoutLine(text: string, start: number, end: number): string {
 }
 
 // The changed text, once it parses to what the text before says with this one value changed.
-function checked(text: string, before: unknown, path: Path, value: string | null): string {
+function checked(text: string, before: unknown, path: Path, value: WorkflowValue | null): string {
   let after: unknown;
   try {
     after = parsed(text).value;
@@ -283,7 +293,7 @@ function checked(text: string, before: unknown, path: Path, value: string | null
 // The document's value with the value at a path set, or (null) removed with every mapping it leaves
 // empty. Only the document's own keys are read: a step may be named as what every object inherits
 // (constructor), which the document does not hold.
-function expected(root: unknown, path: Path, value: string | null): unknown {
+function expected(root: unknown, path: Path, value: WorkflowValue | null): unknown {
   const [key, ...rest] = path as [string | number, ...Array<string | number>];
   const owner = (root ?? {}) as Json;
   if (rest.length === 0 && value !== null) {

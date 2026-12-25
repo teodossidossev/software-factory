@@ -1,21 +1,22 @@
-// One value of a workspace's workflow file changed in its text (src/workflow-edit.ts): a model or an
-// effort replaced, added at its place or given back, every other byte kept (comments, order, line
-// ends, a missing final newline), and each refusal with its sentence and its line.
+// One value of a workspace's workflow file changed in its text (src/workflow-edit.ts): a model, an
+// effort, a switch, who checks or the rounds replaced, added at its place or given back, every other
+// byte kept (comments, order, line ends, a missing final newline), and each refusal with its sentence
+// and its line.
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { buildWorkflow, type EffectiveWorkflow } from '../src/workflow.js';
-import { changeWorkflowText, WORKFLOW_VALUE_PATTERN } from '../src/workflow-edit.js';
+import { changeWorkflowText, WORKFLOW_VALUE_PATTERN, type WorkflowValue } from '../src/workflow-edit.js';
 
 const TEMPLATE = readFileSync(new URL('../../workflows/classic.yaml', import.meta.url), 'utf8');
 const HEAD = 'schema_version: 1\nextends: classic\n';
 
-const changed = (content: string, at: string, value: string | null): string => {
+const changed = (content: string, at: string, value: WorkflowValue | null): string => {
   const result = changeWorkflowText(content, at, value);
   assert.ok('content' in result, `not changed: ${JSON.stringify(result)}`);
   return result.content;
 };
-const refused = (content: string, at: string, value: string | null): string => {
+const refused = (content: string, at: string, value: WorkflowValue | null): string => {
   const result = changeWorkflowText(content, at, value);
   assert.ok('refused' in result, `changed: ${JSON.stringify(result)}`);
   return result.refused;
@@ -23,11 +24,14 @@ const refused = (content: string, at: string, value: string | null): string => {
 const crlf = (text: string): string => text.replaceAll('\n', '\r\n');
 
 type Node = EffectiveWorkflow['flow'] | EffectiveWorkflow['flow']['children'][number];
+const loaded = (text: string): EffectiveWorkflow => buildWorkflow('classic', TEMPLATE, { workspace: 'app', text }).workflow;
 // A step of the workflow the loader builds from the text over the shipped template.
-function loadedStep(text: string, id: string): { model?: string | null | undefined; effort?: string | null | undefined } {
+function loadedStep(text: string, id: string): { model?: string | null | undefined; effort?: string | null | undefined; enabled?: boolean | undefined } {
   const find = (node: Node): object | undefined => (node.id === id ? node : 'children' in node ? node.children.map(find).find((found) => found !== undefined) : undefined);
-  return find(buildWorkflow('classic', TEMPLATE, { workspace: 'app', text }).workflow.flow) as object;
+  return find(loaded(text).flow) as object;
 }
+// A planning stage of that workflow.
+const loadedStage = (text: string, id: string): object | undefined => loaded(text).planning?.stages.find((stage) => stage.id === id);
 
 const CUSTOM = `insert_after:
   - after: implement
@@ -105,6 +109,45 @@ test('a step this file adds is changed in its entry of insert_after, every other
   assert.equal(loadedStep(changed(file, 'steps.tidy.effort', 'low'), 'tidy').effort, 'low');
 });
 
+test('a switch, who checks and the rounds are changed, added and given back at each place, the switches and the number as such, and the loader reads them so', () => {
+  const file = `${HEAD}# ours\nsteps:\n  simplify: # small\n    enabled: true # for now\n    effort: low\nplanning:\n  task_check:\n    enabled: true # daily\n    executor: "both" # two\n  plan_revision:\n    enabled: true # with it\n    rounds: 3 # enough\n# end\n`;
+  for (const [at, before, value, after] of [
+    ['steps.simplify.enabled', 'enabled: true # for now', false, 'enabled: false # for now'], ['planning.task_check.enabled', 'enabled: true # daily', false, 'enabled: false # daily'],
+    ['planning.task_check.executor', '"both" # two', 'claude', 'claude # two'], ['planning.plan_revision.enabled', 'enabled: true # with it', false, 'enabled: false # with it'],
+    ['planning.plan_revision.rounds', '3 # enough', 2, '2 # enough'],
+  ] as const) {
+    for (const text of [file, crlf(file), file.slice(0, -1)]) {
+      assert.equal(changed(text, at, value), text.replace(before, after), at);
+    }
+  }
+  // Given back, a line leaves its comment alone.
+  assert.equal(changed(file, 'planning.plan_revision.rounds', null), file.replace('    rounds: 3 # enough\n', '    # enough\n'));
+  assert.equal(changed(`${HEAD}steps:\n  simplify:\n    enabled: false\n`, 'steps.simplify.enabled', null), HEAD);
+
+  // Four choices one after the other in a new file, in this order.
+  let text = HEAD;
+  for (const [at, value] of [['steps.simplify.enabled', false], ['planning.task_check.executor', 'claude'], ['planning.plan_revision.rounds', 2], ['planning.plan_revision.enabled', true]] as const) {
+    text = changed(text, at, value);
+  }
+  assert.equal(text, `${HEAD}steps:\n  simplify:\n    enabled: false\nplanning:\n  task_check:\n    executor: claude\n  plan_revision:\n    rounds: 2\n    enabled: true\n`);
+  const off = changed(text, 'planning.task_check.enabled', false);
+  assert.equal(off, text.replace('executor: claude\n', 'executor: claude\n    enabled: false\n'));
+  assert.equal(loadedStep(off, 'simplify').enabled, false);
+  const check = loadedStage(off, 'task_check') as { enabled?: unknown; executor?: unknown };
+  assert.deepEqual([check.enabled, check.executor], [false, 'claude']);
+  const revision = loadedStage(off, 'plan_revision') as { enabled?: unknown; rounds?: unknown };
+  assert.deepEqual([revision.enabled, revision.rounds], [true, 2]);
+
+  // An added step in its entry of insert_after, another one under steps.
+  const added = `${HEAD}${CUSTOM}      optional: true\n`;
+  const without = changed(added, 'steps.tidy.enabled', false);
+  assert.equal(without, `${added}      enabled: false\n`);
+  assert.equal(loadedStep(without, 'tidy').enabled, false);
+  assert.equal(changed(without, 'steps.tidy.enabled', true), `${added}      enabled: true\n`);
+  assert.equal(changed(without, 'steps.tidy.enabled', null), added);
+  assert.equal(changed(added, 'steps.simplify.enabled', false), `${added}steps:\n  simplify:\n    enabled: false\n`);
+});
+
 test('a value given back: its line goes, then each key above it with nothing left; comments stay, and a file without the value stays as it is', () => {
   assert.equal(changed(`${HEAD}steps:\n  fix:\n    # cheaper for small repairs\n    effort: low # was medium\n  simplify:\n    enabled: false\n`, 'steps.fix.effort', null),
     `${HEAD}steps:\n    # cheaper for small repairs\n    # was medium\n  simplify:\n    enabled: false\n`);
@@ -126,8 +169,12 @@ test('a value added and given back leaves the text byte for byte', () => {
   const base = `# head\n${HEAD}\nsteps:\n  # a\n  simplify: # b\n    enabled: false # c\n\n# tail\n\n`;
   for (const text of [HEAD, HEAD.slice(0, -1), `${HEAD}\n\n`, `${HEAD}...\n`, base, base.trimEnd(), `${HEAD}${CUSTOM}`, `${HEAD}${CUSTOM}`.slice(0, -1)]) {
     for (const form of [text, crlf(text), `\uFEFF${text}`]) {
-      for (const at of ['steps.fix.effort', 'steps.simplify.effort', 'steps.tidy.effort', 'planning.task_check.claude.model', 'planning.plan_revision.effort']) {
-        assert.equal(changed(changed(form, at, 'low'), at, null), form, `${at} in ${JSON.stringify(form)}`);
+      for (const [at, value] of [
+        ['steps.fix.effort', 'low'], ['steps.simplify.effort', 'low'], ['steps.tidy.effort', 'low'], ['planning.task_check.claude.model', 'low'], ['planning.plan_revision.effort', 'low'],
+        ['steps.last_review.enabled', false], ['steps.tidy.enabled', false], ['planning.task_check.enabled', false], ['planning.task_check.executor', 'both'],
+        ['planning.plan_revision.enabled', true], ['planning.plan_revision.rounds', 2],
+      ] as const) {
+        assert.equal(changed(changed(form, at, value), at, null), form, `${at} in ${JSON.stringify(form)}`);
       }
     }
   }
@@ -161,8 +208,8 @@ test('each refusal has its sentence and its line, for a change and for giving ba
   for (const text of ['', '# only a comment\n', 'classic\n', `${HEAD}steps: 5\n`, `${HEAD}steps: null\n`, `${HEAD}steps:\n  - fix\n`]) {
     assert.equal(refused(text, 'steps.fix.effort', 'high'), 'Change it in the YAML: this value cannot be changed alone here.', text);
   }
-  for (const name of ['', ' opus', '-x', 'a b', 'a[1m', 'a[1m]b', 'a\nb', '~/x', '$X']) {
-    assert.equal(refused(HEAD, 'steps.implement.model', name), "A model's name starts with a letter or a digit, has only letters, digits and . _ : / -, and may end in one part in square brackets.", name);
+  for (const name of ['', ' opus', '-x', 'a b', 'a[1m', 'a[1m]b', 'a\nb', '~/x', '$X', 5, true, false]) {
+    assert.equal(refused(HEAD, 'steps.implement.model', name), "A model's name starts with a letter or a digit, has only letters, digits and . _ : / -, and may end in one part in square brackets.", String(name));
   }
 });
 
@@ -184,11 +231,11 @@ test('a step named as what every object inherits is a step like any other: chang
   assert.deepEqual([Object.hasOwn(Object, 'model'), Object.hasOwn(Object, 'effort'), ({} as { model?: unknown }).model], [false, false, undefined]);
 });
 
-test('the places of a model or an effort are one pattern', () => {
-  for (const at of ['steps.implement.model', 'steps.my-step_2.effort', 'planning.task_check.claude.model', 'planning.task_check.claude.effort', 'planning.task_check.codex.model', 'planning.task_check.codex.effort', 'planning.plan_revision.model', 'planning.plan_revision.effort']) {
+test('the places of the values are one pattern', () => {
+  for (const at of ['steps.implement.model', 'steps.my-step_2.effort', 'steps.simplify.enabled', 'planning.task_check.enabled', 'planning.task_check.executor', 'planning.plan_revision.enabled', 'planning.plan_revision.rounds', 'planning.task_check.claude.model', 'planning.task_check.claude.effort', 'planning.task_check.codex.model', 'planning.task_check.codex.effort', 'planning.plan_revision.model', 'planning.plan_revision.effort']) {
     assert.match(at, WORKFLOW_VALUE_PATTERN);
   }
-  for (const at of ['', 'steps.implement', 'steps.implement.enabled', 'steps.Implement.model', 'steps.a.b.model', 'steps.__proto__.model', 'planning.task_check.model', 'planning.plan_revision.claude.model', 'planning.plan_revision.rounds', 'steps.fix.model\n', 'xsteps.fix.model', 'limits.cost_usd']) {
+  for (const at of ['', 'steps.implement', 'steps.implement.optional', 'steps.implement.executor', 'steps.Implement.enabled', 'steps.a.b.enabled', 'steps.__proto__.model', 'planning.task_check.model', 'planning.task_check.rounds', 'planning.task_check.claude.enabled', 'planning.plan_revision.claude.model', 'planning.plan_revision.executor', 'planning.approval.mode', 'steps.fix.enabled\n', 'xsteps.fix.model', 'limits.cost_usd']) {
     assert.doesNotMatch(at, WORKFLOW_VALUE_PATTERN);
     assert.equal(refused(HEAD, at, 'high'), 'Change it in the YAML: this value cannot be changed alone here.');
   }

@@ -5,10 +5,11 @@
 // to its row in the details where the projection's choices have it, else as text, and other facts
 // as text. Then the rows of the details: every setting of a step or a planning stage with its value
 // and, in plain words, who set it ("set for this workspace", "from the shared settings", "set for
-// the whole factory", "the factory's own"). On the old engine a step's model and effort are the
+// the whole factory", "the factory's own"), and the sentence under a value that takes a protection
+// away or that nothing uses (wpMeaning). On the old engine a step's model and effort are the
 // factory's settings at both places, whatever the workspace's file says. The controls in the rows
-// and the words after a button's value are workflow-form.js's. Every string of the answer is set as
-// text. A classic script, loaded in order with defer, sharing the page's globals with the others.
+// and the words after a rail button's value are workflow-form.js's. Every string of the answer is set
+// as text. A classic script, loaded in order with defer, sharing the page's globals with the others.
 // This file has no import or export on purpose: the compiler keeps it a script, so its top-level
 // names stay the page's globals.
 'use strict';
@@ -28,10 +29,15 @@ const wpOldEngine = (): boolean => wf.engine === 'classic';
 const wpEngineNote = (): HTMLElement[] => (!wpOldEngine() ? []
   : [el('p', 'wp-engine', 'This workspace runs on the old engine: its steps take the factory\'s settings. Values chosen here for a step count once it runs on the new one.')]);
 
-// A model or an effort of a step, the plan check or the plan revision: its row's name in the
-// details, whether Codex takes it, and what holds with where that comes from (a setting's value that
-// the environment does not give is the factory's own, as in the server's choices).
-interface WpValue { label: string; field: WpField; codex: boolean; item: WorkflowViewPolicyValue }
+// The other values of the form: a step, the plan check or the plan revision on or off, who checks a
+// plan, and the revision's rounds.
+type WpChosen = 'enabled' | 'executor' | 'rounds';
+// What holds, of the kind the workspace's file holds (null: nothing gives a value), and where it comes from.
+interface WpItem { value: string | number | boolean | null; from: WorkflowViewPolicyValue['from'] | 'workspaces.json'; setting: string | null }
+// A value of a step, the plan check or the plan revision: its row's name in the details, whether
+// Codex takes it (a model or an effort), and what holds with where that comes from (a setting's value
+// that the environment does not give is the factory's own, as in the server's choices).
+interface WpValue { label: string; field: WpField | WpChosen; codex: boolean; item: WpItem }
 
 const wpSetting = (shown: WfShown, name: string): WorkflowViewSetting | undefined => shown.settings.find((setting) => setting.name === name);
 
@@ -54,6 +60,32 @@ function wpStepValue(shown: WfShown, step: WorkflowViewStep, field: WpField, old
   return { label: field === 'model' ? 'Model' : 'Effort', field, codex: step.executor_handler === 'codex', item };
 }
 
+const wpChosen = (label: string, field: WpChosen, value: WpItem['value'], from: WpItem['from']): WpValue => ({ label, field, codex: false, item: { value, from, setting: null } });
+
+// Whether a step runs, by its file's word on either engine.
+const wpStepSwitch = (step: WorkflowViewStep): WpValue => wpChosen('Enabled', 'enabled', step.enabled, step.enabled_in ?? 'default');
+
+// Where a value of the plan revision comes from; its policy says a setting by its name.
+const wpRevisionFrom = (source: WorkflowViewRevisionSource): WpItem['from'] => (source === 'SF_CODEX_MODEL' || source === 'SF_CODEX_EFFORT' ? 'setting' : source);
+
+// The other values of a planning stage by their places: whether the plan check runs by itself and who
+// checks (null: the default rule), whether the plan revision runs and its rounds (null: nobody set
+// them); none elsewhere. The rail has no button for these.
+function wpStageChosen(stage: WorkflowViewPlanningStage): Array<[string, WpValue]> {
+  const { policy, revision_policy: revision } = stage;
+  const values = [
+    ...(policy === null ? [] : [
+      wpChosen('Automatic checks in this workspace', 'enabled', policy.enabled.value === 'on', policy.enabled.from),
+      wpChosen('Who checks', 'executor', policy.executor.value === 'default' ? null : policy.executor.value, policy.executor.from),
+    ]),
+    ...(revision === null ? [] : [
+      wpChosen('Revision in this workspace', 'enabled', revision.enabled.value, wpRevisionFrom(revision.enabled.source)),
+      wpChosen('Rounds', 'rounds', revision.rounds.value, wpRevisionFrom(revision.rounds.source)),
+    ]),
+  ];
+  return values.map((value) => [`planning.${stage.id}.${value.field}`, value]);
+}
+
 // The models and efforts of a planning stage by their places in the workspace's file: the plan
 // check's for each agent, the plan revision's; none elsewhere.
 function wpStageValues(stage: WorkflowViewPlanningStage): Array<[string, WpValue]> {
@@ -65,16 +97,26 @@ function wpStageValues(stage: WorkflowViewPlanningStage): Array<[string, WpValue
   }
   return revision === null ? [] : WP_FIELDS.map((field): [string, WpValue] => {
     const { value, source } = revision[field];
-    const from = source === 'overlay' || source === 'shared' ? source : source === 'SF_CODEX_MODEL' || source === 'SF_CODEX_EFFORT' ? 'setting' : 'default';
+    const from = wpRevisionFrom(source);
     return [`planning.${stage.id}.${field}`, { label: `Codex ${field}`, field, codex: true, item: { value, from, setting: from === 'setting' ? source : null } }];
   });
 }
 
-// A value's words without its origin; one that nothing gives: Codex's own value or the agent's default.
-function wpValueWords(codex: boolean, field: WpField, value: string | null): string {
+// A value's words without its origin; one that nothing gives: Codex's own value or the agent's
+// default, the default rule of who checks, no rounds.
+function wpValueWords(codex: boolean, field: WpValue['field'], value: WpItem['value']): string {
+  if (field === 'executor') {
+    return value === null ? 'the default rule' : WP_CHECKERS[String(value)] ?? String(value);
+  }
+  if (field === 'enabled' || field === 'rounds') {
+    return value === null ? 'not set' : typeof value === 'boolean' ? (value ? 'on' : 'off') : String(value);
+  }
   const known = value ?? (codex ? wf.codex[field].value : null);
-  return known === null ? wpAgentDefault(codex) : wpFieldWords(field, known);
+  return known === null ? wpAgentDefault(codex) : wpFieldWords(field, String(known));
 }
+
+// The words of a value's button.
+const wpPickWords = (field: WpValue['field'], value: string | number | boolean): string => (typeof value === 'boolean' ? (value ? 'On' : 'Off') : wpValueWords(false, field, value));
 
 function wpFactOf(shown: WfShown, at: string, { label, field, codex, item }: WpValue, text = false): WpFact {
   const plain = wpPlain(label, wpValueWords(codex, field, item.value));
@@ -172,6 +214,62 @@ const WF_FILES = { shared: 'from the shared settings', overlay: 'set for this wo
 const WF_FACTORY_SET = 'set for the whole factory';
 const WF_FACTORY_OWN = 'the factory\'s own';
 
+// Whether a step runs, with who set it; an older projection does not say who.
+function wfEnabledText(step: WorkflowViewStep): string {
+  const words = step.enabled ? 'on' : 'off';
+  return step.enabled_in === undefined ? words : `${words} · ${step.enabled_in === null ? WF_FACTORY_OWN : WF_FILES[step.enabled_in]}`;
+}
+
+// What a template step that is off no longer does for a change, by its action's handler.
+const WP_OFF: Readonly<Record<string, string>> = {
+  claude_review: 'Codex alone reviews every change. A Task that asks for the Claude review does not start.',
+  codex_gate: 'Claude alone reviews every change. A Task that asks for the Codex gate does not start.',
+  last_review: 'Nobody reads the finished change once more before the commit.',
+  design_review: 'A Task that claims a redesign or a nontrivial change does not start without a waiver.',
+};
+
+// The same for the step's switch, on the new engine alone; and that a last review that is on has no
+// skill: an empty list of its own, or none and no skill set for the workspace (a workflow that does not
+// name that setting leaves it unknown).
+function wpStepMeaning(shown: WfShown, step: WorkflowViewStep): string | null {
+  const handler = step.action_handler;
+  if (wf.engine !== 'workflow' || step.origin === 'inserted' || handler === null) {
+    return null;
+  }
+  if (!step.enabled) {
+    return Object.hasOwn(WP_OFF, handler) ? WP_OFF[handler]! : null;
+  }
+  const bare = step.skills_from === 'step' ? step.skills.length === 0 : wpSetting(shown, 'last_review_skill')?.value === 'not set';
+  return handler === 'last_review' && bare ? 'It does not run: no skill is set for it.' : null;
+}
+
+// What the value at a place means where it takes a protection away or where nothing uses it, for its
+// row in the details; null: nothing to say.
+function wpMeaning(shown: WfShown, found: WfFound, at: string): string | null {
+  const field = at.slice(at.lastIndexOf('.') + 1);
+  if (found.kind === 'step') {
+    return field === 'enabled' ? wpStepMeaning(shown, found.step) : null;
+  }
+  const { policy, revision_policy: revision } = found.stage;
+  if (policy !== null) {
+    if (field === 'enabled') {
+      return policy.enabled.value !== 'off' ? null : 'No plan is checked unless somebody asks for it, and none is revised. Where plans start by themselves, a new one starts unchecked.';
+    }
+    const checking = wpPolicyAgents(policy);
+    return field === 'executor' || checking.includes(at.split('.')[2]!) ? null : `Not used: only ${WP_AGENTS[checking[0]!]!.name} checks.`;
+  }
+  const checks = shown.planning?.stages.find((stage) => stage.policy !== null)?.policy;
+  return field === 'enabled' && revision?.enabled.value === true && (checks?.enabled.value === 'off' || checks?.automatic.value === 'off')
+    ? 'It does not run while the automatic plan checks are off.' : null;
+}
+
+// Why an added step has no switch and what gives it one, in the file that adds it (an older projection
+// does not say which); null for a step that has one, or that no file adds.
+function wpNoSwitch(shown: WfShown, step: WorkflowViewStep): string | null {
+  const file = step.origin === 'inserted' && !step.optional ? step.added_in : null;
+  return file == null ? null : `It has no switch. For one, add the line "optional: true" to this step in ${ED_TARGET.file(file === 'shared' ? '_shared' : shown.workspace)}.`;
+}
+
 // An agent step's model or effort with who set it: the step's own literal (the settings file that set
 // it, else the template), else its launch's setting, else what decides without them (wpUnsetText); on
 // the old engine never the literal.
@@ -202,11 +300,17 @@ function wfSkillsText(step: WorkflowViewStep): string | null {
   return step.skills_from === 'step' ? `${names} · ${step.skills_in ? WF_FILES[step.skills_in] : WF_FACTORY_OWN}` : `${names} (Settings → Skills)`;
 }
 
+// A row of the details: its name, its text and, where the form has a control or a sentence for the
+// value, the value's place in the workspace's file ("steps.implement.effort"). The place alone says
+// which value a row is: an action's setting has none, and may be named like one of the step's rows.
+type WfSettingRow = [name: string, text: string, at?: string | undefined];
+
 // A job step's settings, each with its current value and where it comes from: an agent step's model
 // and effort first (wfAgentText), then its action's other settings and the rest of what the step
 // declares. An older projection without action_settings binds no setting.
-function wfStepSettings(shown: WfShown, step: WorkflowViewStep): Array<[string, string]> {
-  const rows: Array<[string, string]> = step.executor_kind !== 'agent' ? [] : [['Model', wfAgentText(shown, step, 'model')], ['Effort', wfAgentText(shown, step, 'effort')]];
+function wfStepSettings(shown: WfShown, step: WorkflowViewStep): WfSettingRow[] {
+  const at = (field: string): string => `steps.${step.id}.${field}`;
+  const rows: WfSettingRow[] = step.executor_kind !== 'agent' ? [] : [['Model', wfAgentText(shown, step, 'model'), at('model')], ['Effort', wfAgentText(shown, step, 'effort'), at('effort')]];
   for (const { field, setting } of step.action_settings ?? []) {
     const found = wpSetting(shown, setting);
     if (field === 'model' || field === 'effort' || found === undefined || (field === 'timeout_ms' && step.timeout_ms !== null)) {
@@ -218,21 +322,21 @@ function wfStepSettings(shown: WfShown, step: WorkflowViewStep): Array<[string, 
     const found = wfFind(shown, id);
     return found?.kind === 'step' ? wpStepWords(found.step).name : wpHuman(id);
   };
-  const extra: Array<[string, string | null]> = [
+  const extra: Array<WfSettingRow | [name: string, text: null, at?: string]> = [
     ['Time limit', step.timeout_ms === null ? null : `${wfDuration(step.timeout_ms)} (this step)`],
     ['Session', step.session === null ? null : step.session === 'fresh' ? 'a fresh session' : `resumes ${named(step.session.resume)}'s session`],
     ['Escalation', step.escalate === null ? null : step.escalate ? 'raises its effort when it stalls' : 'does not escalate'],
-    ['Skills', wfSkillsText(step)],
+    ['Skills', wfSkillsText(step), at('skills')],
     ['Principles', step.principles.length === 0 ? null : step.principles.join(', ')],
     ['Budget', step.budget === null ? null : [step.budget.cost_usd === null ? '' : `$${step.budget.cost_usd}`, step.budget.codex_tokens === null ? '' : `${step.budget.codex_tokens} Codex tokens`].filter((part) => part !== '').join(' · ') || 'none'],
     ['Quality floor', step.floor === null ? null : WF_FLOORS[step.floor] ?? step.floor],
     ['Optional', step.optional ? 'yes: a workspace may turn it off' : null],
-    ['Enabled', step.optional ? (step.enabled ? 'on' : 'off in this workspace') : null],
+    ['Enabled', step.optional || step.origin === 'inserted' ? wfEnabledText(step) : null, at('enabled')],
     ['Command', step.command],
     ['Lock', step.command === null ? null : step.lock ?? 'none'],
     ['Ports', step.command === null ? null : step.ports.length === 0 ? 'none' : step.ports.join(', ')],
   ];
-  return [...rows, ...extra.filter((row): row is [string, string] => row[1] !== null)];
+  return [...rows, ...extra.filter((row): row is WfSettingRow => row[1] !== null)];
 }
 
 // The plan check's rules: when a check is needed and the story points.
@@ -260,11 +364,12 @@ function wfCheckRules(stage: WorkflowViewPlanningStage, shown: WfShown): Array<[
   return rows;
 }
 
-// The words of each executor choice of the plan check.
+// Who checks a plan, as the buttons and the bar say it.
+const WP_CHECKERS: Readonly<Record<string, string>> = { claude: 'Claude alone', codex: 'Codex alone', both: 'Claude and Codex' };
+// The words of each executor choice of the plan check in its row.
 const WP_EXECUTORS: Readonly<Record<string, string>> = {
-  claude: 'Claude alone',
-  codex: 'Codex alone',
-  both: 'Claude and Codex, Claude\'s check leading',
+  ...WP_CHECKERS,
+  both: `${WP_CHECKERS.both}, Claude's check leading`,
   // The default rule follows codexCheckDue (src/task-check-codex.ts): a Claude Code planner makes
   // Codex due whoever wrote the text; otherwise only a text ChatGPT wrote last is not due.
   default: 'Claude; Codex beside it when SF_TASK_CHECK_CODEX is auto and the ticket\'s planner is Claude Code or the Task\'s text was not last written by ChatGPT (the default rule)',
@@ -345,10 +450,13 @@ const WF_STAGE_SETTINGS: Readonly<Record<string, string>> = { 'plan_revision.rou
 // setting the stage reads with its value and source where the page knows it, else the code that
 // reads it; the plan revision's without its policy "off in this workspace"; the plan approval's mode
 // and the plan source, each with its source.
-function wfStageSettings(shown: WfShown, stage: WorkflowViewPlanningStage): Array<[string, string]> {
-  const rows: Array<[string, string]> = stage.policy === null ? [] : [...wpPolicyRows(stage.policy), ...wfCheckRules(stage, shown)];
+function wfStageSettings(shown: WfShown, stage: WorkflowViewPlanningStage): WfSettingRow[] {
+  // A policy's rows have the names of its values, each once.
+  const places = new Map([...wpStageChosen(stage), ...wpStageValues(stage)].map(([at, { label }]) => [label, at]));
+  const placed = (policy: Array<[string, string]>): WfSettingRow[] => policy.map(([name, text]) => [name, text, places.get(name)]);
+  const rows: WfSettingRow[] = stage.policy === null ? [] : [...placed(wpPolicyRows(stage.policy)), ...wfCheckRules(stage, shown)];
   if (stage.revision_policy !== null) {
-    rows.push(...wpRevisionRows(stage.revision_policy));
+    rows.push(...placed(wpRevisionRows(stage.revision_policy)));
   }
   if (stage.approval_mode !== null) {
     rows.push(['Approval mode', wpPolicyText(stage.approval_mode, 'advisory')]);

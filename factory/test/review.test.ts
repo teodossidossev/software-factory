@@ -13,6 +13,7 @@ import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { iterationLimitMessage } from '../src/execution/turns.js';
 import { gatePrompt } from '../src/gate.js';
+import { costSum, jobCosts } from '../src/job-cost.js';
 import { JobStore } from '../src/jobs.js';
 import { mrNotes } from '../src/mr-notes.js';
 import { handbookSection, MAX_USER_DECISIONS_CHARS, MAX_USER_MESSAGE_CHARS, userDecisionLines } from '../src/prompts.js';
@@ -297,8 +298,11 @@ test('fix, then clean: the Fix section from the items, the next iteration, Clean
       '[2] review | Read(README.md)', '[2] review | Reviewed.', '[2] review | StructuredOutput(…)', '[2] review by claude: clean',
     ]);
     // The Implementer's cost (0.0123, then 0 more in the same session) and both reviews.
-    assert.equal((await jobs.recordedCost('app', 'R-1', 2))!.toFixed(4), '0.1035');
-    assert.match((await runCli(env, ['status'])).stdout, /\bR-1\b.*\b0\.1035\b/);
+    const cost = costSum(await jobCosts(jobs, 'app', 'R-1', (await jobs.read('app', 'R-1'))!));
+    assert.deepEqual([cost.usd!.toFixed(4), cost.complete], ['0.1035', true]);
+    assert.match((await runCli(env, ['status'])).stdout, /\bR-1\b.* 0\.1035\b/);
+    const board = JSON.parse((await fetchRaw(new URL('api/jobs', served.dashboard!))).body).jobs as Array<{ ticket: string; cost_usd: number }>;
+    assert.equal(board.find((row) => row.ticket === 'R-1')!.cost_usd, cost.usd);
     const detail = JSON.parse((await fetchRaw(new URL('api/jobs/app/R-1', served.dashboard!))).body);
     assert.deepEqual(detail.iterations.map((iteration: { review: { verdict: string } | null }) => iteration.review?.verdict), ['fix', 'clean']);
     assert.deepEqual(detail.iterations[0].review.items, ledgerFields(FIX.items));

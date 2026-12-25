@@ -3,6 +3,7 @@
 // (claude_review on or off), the fix session (fix_session fresh or resume) and the recurring
 // findings checklist (findings_checklist a sha or null); a job without the field is in neither
 // arm of that table.
+import type { CostEntry } from './job-cost.js';
 import { type Job, type JobState, statesWith } from './jobs.js';
 import type { TaskFixSession } from './task-file.js';
 
@@ -45,9 +46,9 @@ export interface FixSessionArmRow extends Omit<ArmRow, 'arm'> {
 // job.json has findings_checklist, a sha (with) or null (without), measured as ArmRow, by the
 // Codex gate's fix verdicts (its gate.json records with verdict fix; per job null with no job),
 // by mean_iterations (of all its jobs; null with no job) and by the Implementer's cost: the sum
-// of its jobs' known meta.json costs (implementer_complete false when one is unknown or an
-// iteration has no ended meta.json, the sum then a lower bound), per delivered job (null with
-// none delivered).
+// of its jobs' known Implementer entries (src/job-cost.ts: its rounds, and its turns after the last
+// one; implementer_complete false when one is unknown, the sum then a lower bound), per delivered
+// job (null with none delivered).
 export interface FindingsChecklistArmRow extends Omit<ArmRow, 'arm'> {
   arm: 'with' | 'without';
   codex_fix_verdicts: number;
@@ -58,8 +59,8 @@ export interface FindingsChecklistArmRow extends Omit<ArmRow, 'arm'> {
   implementer_usd_per_delivered: number | null;
 }
 
-// A job row as the arms read it: src/stats.ts JobRow with its job.json and what its directory
-// holds (fix round costs, gate verdicts, costs by role).
+// A job row as the arms read it: src/stats.ts JobRow with its job.json, what its directory
+// holds (fix round costs, gate verdicts) and its costs by role.
 export interface ArmJob {
   state: JobState;
   created_at: string;
@@ -73,8 +74,8 @@ export interface ArmJob {
     summary: {
       fixRounds: ReadonlyArray<number | null>;
       gates: ReadonlyMap<number, { fix: boolean }>;
-      costs: ReadonlyArray<{ role: string; cost: number | null }>;
     };
+    costs: ReadonlyArray<Pick<CostEntry, 'role' | 'usd'>>;
   };
 }
 
@@ -122,11 +123,10 @@ export function findingsChecklistArmRows(rows: readonly ArmJob[], inPeriod: InPe
     });
     const shared = armRow(arm, jobs);
     const fixVerdicts = jobs.reduce((total, row) => total + [...row.data.summary.gates.values()].filter((gate) => gate.fix).length, 0);
-    const implementerOf = (row: ArmJob) => row.data.summary.costs.filter((cost) => cost.role === 'implementer');
-    const implementer = jobs.flatMap(implementerOf);
-    const implementerUsd = implementer.reduce((total, cost) => total + (cost.cost ?? 0), 0);
-    // An iteration without an ended meta.json (running, missing or unreadable) has no cost entry: unknown.
-    const implementerComplete = implementer.every((cost) => cost.cost !== null) && jobs.every((row) => implementerOf(row).length === row.iterations);
+    const implementer = jobs.flatMap((row) => row.data.costs.filter((cost) => cost.role === 'implementer'));
+    const implementerUsd = implementer.reduce((total, cost) => total + (cost.usd ?? 0), 0);
+    // An iteration whose meta.json is missing or unreadable has an entry too, not known.
+    const implementerComplete = implementer.every((cost) => cost.usd !== null);
     return {
       ...shared,
       codex_fix_verdicts: fixVerdicts,

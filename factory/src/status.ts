@@ -1,13 +1,13 @@
-// What `sf status` derives for display from a Job and its published iterations: the recorded cost
-// (an estimate of the API-equivalent price, not a charge), the elapsed wall-clock time and the
-// last state change in local time (SINCE). Nothing here is persisted; the Job schema and
-// meta.json stay as they are.
+// What `sf status` derives for display from a Job and the files of its folder: what its ended Claude
+// sessions have cost (src/job-cost.ts; an estimate of the API-equivalent price, not a charge), the
+// elapsed wall-clock time and the last state change in local time (SINCE). Nothing here is persisted.
+import { costSum, type JobCost, jobCosts } from './job-cost.js';
 import { type Job, type JobStore, TERMINAL_STATES } from './jobs.js';
 import { localTime } from './local-time.js';
 
 export interface StatusRow {
   job: Job;
-  // The recorded cost in USD with four decimals, or "unknown"; an estimate, shown as EST_USD.
+  // The job's cost in USD as formatCost gives it; an estimate, shown as EST_USD.
   cost: string;
   // The elapsed time as HH:MM:SS.
   elapsed: string;
@@ -64,15 +64,20 @@ export function limitLine(job: Job): string | undefined {
   return `waiting for the usage limit (${provider}): resets at ${localTime(job.limit.resets_at) ?? job.limit.resets_at}`;
 }
 
-export function formatCost(cost: number | undefined): string {
-  return cost === undefined ? 'unknown' : cost.toFixed(4);
+// EST_USD: the sum with four decimals (0.0000 before the first session has ended), after ">=" (no
+// space, so the table's columns stay) when the cost of a session is not known; "unknown" when none is.
+export function formatCost({ usd, complete }: JobCost): string {
+  if (usd === null) {
+    return complete ? '0.0000' : 'unknown';
+  }
+  return `${complete ? '' : '>='}${usd.toFixed(4)}`;
 }
 
-// The rows of the status table; now is captured once by the caller so every row shares it.
+// The rows of the status table, each job's files read now; now is captured once by the caller so every row shares it.
 export async function statusRows(jobs: JobStore, list: Job[], now: Date): Promise<StatusRow[]> {
   const rows: StatusRow[] = [];
   for (const job of list) {
-    rows.push({ job, cost: formatCost(await jobs.recordedCost(job.workspace, job.ticket, job.iteration)), elapsed: formatElapsed(elapsedSeconds(job, now)), since: formatSince(job.updated_at) });
+    rows.push({ job, cost: formatCost(costSum(await jobCosts(jobs, job.workspace, job.ticket, job))), elapsed: formatElapsed(elapsedSeconds(job, now)), since: formatSince(job.updated_at) });
   }
   return rows;
 }

@@ -12,6 +12,7 @@ import { type Landings, landingsOf } from './dashboard-landings.js';
 import { CONFIRM_ACTIONS } from './dashboard-routes.js';
 import { FactoryError } from './errors.js';
 import { currentExplanation, ledgerStopEntries } from './explain.js';
+import { costSum, keptJobCosts } from './job-cost.js';
 import { tailLines } from './job-events.js';
 import { claudeReviews, type Job, type JobStore } from './jobs.js';
 import { mergedOnTarget } from './digest-jobs.js';
@@ -70,32 +71,17 @@ type Verdict = 'clean' | 'fix' | 'failed' | null;
 const verdictOf = (record: { verdict: 'clean' | 'fix' } | { error: string } | undefined): Verdict =>
   record === undefined ? null : 'verdict' in record ? record.verdict : 'failed';
 
-// What a board card shows besides the job record: the estimated cost of the iterations
-// and their Claude reviews (the job card's sum), and the last iteration's Claude review and gate
-// with the end of that review, which tell the pipeline segment of awaiting_review and since when
-// the gate runs.
-async function boardFacts(jobs: JobStore, job: Job): Promise<{ cost_usd: number | null; review: Verdict; review_ended_at: string | null; gate: Verdict }> {
-  let cost: number | null = null;
-  const add = (value: number | null | undefined): void => {
-    if (typeof value === 'number') {
-      cost = (cost ?? 0) + value;
-    }
-  };
-  let review: Awaited<ReturnType<JobStore['readReview']>>;
-  for (let number = 1; number <= job.iteration; number += 1) {
-    try {
-      add((await jobs.readMeta(job.workspace, job.ticket, number)).cost_usd);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
-        throw error;
-      }
-    }
-    review = await jobs.readReview(job.workspace, job.ticket, number);
-    add(review !== undefined && 'verdict' in review ? review.cost_usd : undefined);
-  }
-  const gate = job.iteration > 0 ? await jobs.readGate(job.workspace, job.ticket, job.iteration) : undefined;
+// What a board card shows besides the job record: what the job's ended Claude sessions have cost, as
+// far as it is known (src/job-cost.ts; null when nothing is), and the last iteration's Claude review
+// and gate with the end of that review, which tell the pipeline segment of awaiting_review and since
+// when the gate runs. The cost is read through jobs, never through the build's store: it is kept by the
+// folders' times now, and a record the build read earlier may be older than they are.
+async function boardFacts(jobs: JobStore, store: JobStore, job: Job): Promise<{ cost_usd: number | null; review: Verdict; review_ended_at: string | null; gate: Verdict }> {
+  const cost = costSum(await keptJobCosts(jobs, job.workspace, job.ticket, job));
+  const review = job.iteration > 0 ? await store.readReview(job.workspace, job.ticket, job.iteration) : undefined;
+  const gate = job.iteration > 0 ? await store.readGate(job.workspace, job.ticket, job.iteration) : undefined;
   return {
-    cost_usd: cost,
+    cost_usd: cost.usd,
     review: verdictOf(review),
     review_ended_at: review !== undefined && 'verdict' in review ? review.ended_at : null,
     gate: verdictOf(gate),
@@ -446,8 +432,8 @@ export async function plannerOf(jobs: JobStore, setup: DashboardSetup, job: Job,
 // LANDINGS_RECENT_MS (src/dashboard-landings.ts), by the job store's Landings unless one is given,
 // its listing given the current records this build listed. The rows are built JOB_ROWS_AT_ONCE at a
 // time, in the list's order; each workspace's Git host and hand-over setting, the registry and each
-// iteration's meta.json, review.json and gate.json are read once per build (buildStore), the duration
-// history's first read sharing them and the current records.
+// iteration's meta.json, review.json and gate.json are read once per build (buildStore; the cost reads
+// its own, boardFacts), the duration history's first read sharing them and the current records.
 export async function jobsPayload(jobs: JobStore, setup: DashboardSetup, actions: DashboardActions, toolCalls: ToolCallCounter, landings: Landings = landingsOf(jobs)) {
   const reads = new SetupReads();
   const store = buildStore(jobs, reads);
@@ -459,7 +445,7 @@ export async function jobsPayload(jobs: JobStore, setup: DashboardSetup, actions
   const list = await inOrder(current, JOB_ROWS_AT_ONCE, async (job) => {
     const host = await shared(reads, `host:${job.workspace}`, () => mrHostOf(actions, job.workspace));
     const handsOver = await shared(reads, `hands-over:${job.workspace}`, () => handsOverOf(setup, job.workspace));
-    const facts = await boardFacts(store, job);
+    const facts = await boardFacts(jobs, store, job);
     const preparation = job.state === 'preparing_mr' ? await readPreparation(jobs.eventsPath(job.workspace, job.ticket), job, Date.now()) : undefined;
     return {
       ...jobSummary(job, await fileCounts(store, job), host, await taskChangedOf(setup, job), await ruleFacts(store, job, host, handsOver, listed), await progressFor(jobs, job, { store, current }), await technicalRetryNote(jobs, job)),

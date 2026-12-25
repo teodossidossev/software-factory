@@ -9,7 +9,10 @@
 // holds numbers, times, workspace names, tickets, job directory names, states, Task titles and
 // the warnings' own sentences; never a review's text, a prompt, a message or a setting.
 //
-// Every cost and token count is on the local day of its own record. Job directories are read once
+// Every cost and token count is on the local day of its own record. What a job cost is the list of
+// src/job-cost.ts, the number the board and sf status show: an entry whose end is not known is on no
+// day and counts for its job alone, and a file only that list reads and cannot read makes the job's
+// cost incomplete instead of counting in the notes. Job directories are read once
 // and kept until a file of theirs changes (a signature of their stats); an event log is read on
 // from where the last read ended (an archived job's from byte zero, and only when its saved sums
 // do not match it); a payload is kept for STATS_CACHE_MS. An unreadable file never
@@ -19,6 +22,7 @@ import { join } from 'node:path';
 import { DIGEST_ID, DigestStore } from './digest-run.js';
 import { explanationPath, readExplanation } from './explain.js';
 import { GATE_REVIEWER } from './gate.js';
+import { type CostEntry, costOf, costSum, keptJobCosts } from './job-cost.js';
 import { type GateTokens, type Job, type JobDir, type JobState, type JobStore, RUNNING_STATES, statesWith, TERMINAL_STATES } from './jobs.js';
 import { type LedgerEntry, SIMPLIFIER } from './ledger.js';
 import { localTime } from './local-time.js';
@@ -61,8 +65,6 @@ export type Role = (typeof ROLES)[number];
 // The roles with a cost in USD (the Codex gate has tokens only).
 export type CostRole = Exclude<Role, 'codex_gate'>;
 const COST_ROLES: readonly CostRole[] = ['implementer', 'claude_review', 'simplify', 'last_review', 'task_check', 'digest', 'explanation'];
-// The roles of a job directory.
-type JobCostRole = 'implementer' | 'claude_review' | 'simplify' | 'last_review' | 'explanation';
 
 export type Findings = Record<Severity, number>;
 // The tokens of a Claude session: input with the cache reads and writes, and output.
@@ -299,7 +301,6 @@ function midnight(day: string): string {
 
 const isObject = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value);
 const count = (value: unknown): number => (typeof value === 'number' && Number.isFinite(value) ? value : 0);
-const costOf = (value: unknown): number | null => (typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null);
 const noFindings = (): Findings => ({ blocker: 0, major: 0, nit: 0 });
 const noOutcomes = (): Outcomes => ({ fixed: 0, contested: 0, accepted: 0, nit: 0, open: 0 });
 const noGateTokens = (): GateTokens => ({ input: 0, cached_input: 0, output: 0 });
@@ -343,7 +344,6 @@ interface VerdictSummary {
 interface JobSummary {
   signature: string;
   title: string | null;
-  costs: Array<{ role: JobCostRole; at: string; cost: number | null }>;
   // The cost of each fix round (every iteration after the first); null when its meta.json is
   // missing, unreadable or malformed, or has no ended_at or no valid cost_usd.
   fixRounds: Array<number | null>;
@@ -389,6 +389,9 @@ interface JobData {
   job: Job;
   key: string;
   summary: JobSummary;
+  // What its ended Claude sessions have cost, asked for at each computation: the summary's signature
+  // does not see a new result of the Implementer.
+  costs: readonly CostEntry[];
   // null when the events were not read (outside the window, too large, unreadable).
   events: EventSums | null;
 }
@@ -638,18 +641,14 @@ export class Stats {
       }
     };
     const summary: JobSummary = {
-      signature, title: null, costs: [], fixRounds: [], gateRuns: [], reviews: new Map(), gates: new Map(), simplifies: [], lastReviews: [], explanation: null, churn: null, unreadable: 0,
+      signature, title: null, fixRounds: [], gateRuns: [], reviews: new Map(), gates: new Map(), simplifies: [], lastReviews: [], explanation: null, churn: null, unreadable: 0,
     };
     const ledger = await attempt(() => jobs.readLedger(workspace, name));
     for (let number = 1; number <= job.iteration; number += 1) {
       const meta = await attempt(() => jobs.readMeta(workspace, name, number));
       const ended = isObject(meta) && typeof meta.ended_at === 'string';
-      if (meta !== undefined) {
-        if (ended) {
-          summary.costs.push({ role: 'implementer', at: meta.ended_at, cost: costOf(meta.cost_usd) });
-        } else {
-          unreadable += 1;
-        }
+      if (meta !== undefined && !ended) {
+        unreadable += 1;
       }
       if (number > 1) {
         summary.fixRounds.push(ended ? costOf(meta.cost_usd) : null);
@@ -658,7 +657,6 @@ export class Stats {
       const reviewVerdict = verdictOf(review, number, REVIEWER, ledger);
       if (reviewVerdict !== undefined) {
         summary.reviews.set(number, reviewVerdict);
-        summary.costs.push({ role: 'claude_review', at: reviewVerdict.at, cost: costOf((review as { cost_usd?: unknown }).cost_usd) });
       }
       const gate = await attempt(() => jobs.readGate(workspace, name, number));
       if (gate !== undefined) {
@@ -679,9 +677,6 @@ export class Stats {
           const succeeded = 'summary' in simplify;
           const suggestions = succeeded && Array.isArray(simplify.suggestions) ? simplify.suggestions.length : 0;
           summary.simplifies.push({ at: simplify.ended_at, failed: !succeeded, suggestions });
-          if (succeeded) {
-            summary.costs.push({ role: 'simplify', at: simplify.ended_at, cost: costOf((simplify as { cost_usd?: unknown }).cost_usd) });
-          }
         } else {
           unreadable += 1;
         }
@@ -689,11 +684,7 @@ export class Stats {
       const lastReview = await attempt(() => jobs.readLastReview(workspace, name, number));
       if (lastReview !== undefined) {
         if (isObject(lastReview) && typeof lastReview.ended_at === 'string') {
-          const failed = 'error' in lastReview;
-          summary.lastReviews.push({ at: lastReview.ended_at, failed });
-          if (!failed) {
-            summary.costs.push({ role: 'last_review', at: lastReview.ended_at, cost: costOf((lastReview as { cost_usd?: unknown }).cost_usd) });
-          }
+          summary.lastReviews.push({ at: lastReview.ended_at, failed: 'error' in lastReview });
         } else {
           unreadable += 1;
         }
@@ -705,7 +696,6 @@ export class Stats {
       unreadable += 1;
     }
     if (explanation !== undefined && explanation.ended_at !== null) {
-      summary.costs.push({ role: 'explanation', at: explanation.ended_at, cost: costOf(explanation.cost_usd) });
       summary.explanation = { at: explanation.ended_at, failed: explanation.error !== null };
     }
     const task = await attempt(() => jobs.readTaskCopy(workspace, name));
@@ -894,7 +884,8 @@ export class Stats {
           events = sums;
         }
       }
-      read.push({ dir, job: dir.job, key, summary, events });
+      const costs = await keptJobCosts(this.#jobs, dir.workspace, dir.name, dir.job);
+      read.push({ dir, job: dir.job, key, summary, costs, events });
     }
 
     const checks = await this.#checkRecords();
@@ -985,9 +976,12 @@ export class Stats {
     }
 
     for (const data of read) {
-      const { job, summary, events, dir } = data;
-      for (const cost of summary.costs) {
-        addCost(cost.role, cost.at, cost.cost, dir.workspace, data);
+      const { job, summary, costs, events, dir } = data;
+      for (const cost of costs) {
+        // Without a time it counts for its job alone: its day, and so the period, is not known.
+        if (cost.at !== null) {
+          addCost(cost.role, cost.at, cost.usd, dir.workspace, data);
+        }
       }
       for (const run of summary.gateRuns) {
         const row = rows.get(dayOf(run.at) ?? '');
@@ -1106,6 +1100,7 @@ export class Stats {
       if (inPeriod(job.created_at) || inPeriod(job.updated_at) || !isTerminal(job.state)) {
         const claude = noFindings();
         const codex = noFindings();
+        const cost = costSum(costs);
         for (const record of summary.reviews.values()) {
           addFindings(claude, findingsOf(record.items));
         }
@@ -1114,7 +1109,7 @@ export class Stats {
         }
         jobRows.push({
           workspace: dir.workspace, ticket: job.ticket, dir: dir.name, archived: dir.archived, title: summary.title, state: job.state, created_at: job.created_at,
-          iterations: job.iteration, cost_usd: summary.costs.reduce((total, cost) => total + (cost.cost ?? 0), 0), cost_complete: summary.costs.every((cost) => cost.cost !== null),
+          iterations: job.iteration, cost_usd: cost.usd ?? 0, cost_complete: cost.complete,
           codex_tokens: job.gate_tokens, claude, codex, time_to_ready_s: timeToReady,
           ...(planChecks.get(`${dir.workspace}/${job.ticket}`) ?? { plan_checks: 0, plan_check_usd: 0, plan_check_usd_complete: true }),
           claude_review: job.claude_review ?? null, data,
@@ -1279,7 +1274,7 @@ function jobWarnings(read: readonly JobData[], rows: ReadonlyArray<JobRow & { da
   const warnings: StatsWarning[] = [];
   const finished = read.filter((data) => isTerminal(data.job.state)).sort((a, b) => b.job.updated_at.localeCompare(a.job.updated_at));
   const costs = new Map(rows.map((row) => [row.data, row.cost_usd]));
-  const costOfJob = (data: JobData): number => costs.get(data) ?? data.summary.costs.reduce((total, cost) => total + (cost.cost ?? 0), 0);
+  const costOfJob = (data: JobData): number => costs.get(data) ?? costSum(data.costs).usd ?? 0;
   for (const row of rows) {
     const { data } = row;
     const { ticket } = data.job;

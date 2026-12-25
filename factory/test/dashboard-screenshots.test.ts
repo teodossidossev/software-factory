@@ -38,6 +38,7 @@ import { type DashboardShot, MAX_DASHBOARD_ATTEMPT_BYTES, saveDashboardScreensho
 import { MAX_SCREENSHOT_BYTES, PNG_SIGNATURE } from '../src/e2e-artifacts.js';
 import { readCommandAttempt } from '../src/review-result-store.js';
 import { hiddenMounts } from '../src/test-command.js';
+import { testEntry } from '../src/test-entries.js';
 import { fetchesIn, ONE_PIXEL_PNG, seedFixturePackage, writeFakeChrome } from './support/fake-chrome.js';
 import { BWRAP_CANNOT_START, bubblewrapStarts } from './support/harness.js';
 
@@ -93,6 +94,8 @@ test('each file of factory/web/ shows its pages; every other file there and ever
     ['job-screens.ts', [J, S5, `${J}/mr`, `${J}/changes`, '#fixture/SF-9', '#fixture/SF-10', '#fixture/SF-15', '#fixture/SF-16', ...LANDING_MR, ...PREVIEW_MR]],
     // The confirmation of workflow proposals: the stopped job's pending batch above its composer.
     ['workflow-confirmation.ts', [S5]],
+    // The test runs in the Stream: the preparing job's, which has the ones on GitHub.
+    ['test-entries.ts', [S6]],
     ['job-rounds.ts', [J, S6, `${J}/mr`, `${J}/changes`]], ['job-delivery.ts', [`${J}/mr`, ...LANDING_MR, ...PREVIEW_MR]], ['push-approval.ts', [J, `${J}/mr`]],
     ['routing.ts', ['#board', '#workflow', '#goals', '#stats', J, S5, S6, `${J}/mr`, `${J}/changes`, ...LANDING_MR]],
   ];
@@ -1001,6 +1004,20 @@ test('the fixture replies: every page\'s reads answered, the ready job\'s detail
     'Running the end-to-end tests', 'Cypress: 34 of 81 specs, 23 min so far, about 34 min left (limit 75 min)', { tests: 'passed', e2e: 'running' }, true,
   ]);
   assert.deepEqual(streamEvents('fixture/SF-6').at(-1), { event: 'job', data: e2e });
+  // Its Stream: the wait for GitHub, a pass there that no longer counts and a run there without a
+  // result, then the runs on the factory machine; the entries numbered in their order.
+  const runs = (jsonOf('/api/jobs/fixture/SF-6/stream', 'from=0') as { entries: StreamEntry[] }).entries;
+  assert.deepEqual(runs.map((entry) => entry.k), runs.map((_, index) => String(index)));
+  assert.deepEqual(runs.flatMap((entry) => (entry.t === 'note' ? [entry.text] : entry.t === 'tests_result' ? [[entry.outcome, ...Object.keys(entry.github ?? {})].join(' ')] : [])), [
+    'Waiting for GitHub to start the tests', 'unavailable url moved', 'unavailable url no_result', 'passed',
+  ]);
+  // The server makes the same of their reasons.
+  for (const entry of runs) {
+    if (entry.t === 'tests_result' && entry.github !== undefined) {
+      const made = testEntry({ type: 'tests', reason: entry.reason, github: { url: entry.github.url } });
+      assert.deepEqual(made?.t === 'tests_result' ? made.github : undefined, entry.github);
+    }
+  }
   // The factory's landing job: its rail at the rebase; its archived run by its created_at only, the
   // rail through the updated install; the jobs' landed Task links that archived run.
   const landing = jsonOf('/api/jobs/software-factory/SF-6') as { delivery: DeliveryView };

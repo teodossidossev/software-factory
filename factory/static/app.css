@@ -221,6 +221,7 @@ code, pre, .mono { font-family: var(--mono); }
 .linkish { all: unset; cursor: pointer; color: var(--accent); font-size: 12px; }
 .linkish:hover { text-decoration: underline; }
 .e-result .body, .e-note .body { color: var(--muted); font-size: 12px; }
+.run-place a { color: var(--accent); }
 .e-state .body { display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; color: var(--muted); font-size: 12.5px; }
 .e-state .body b { color: var(--fg); font-weight: 600; }
 .block { border: 1px solid var(--border); background: var(--panel); border-radius: var(--radius); padding: 10px 12px; margin: 6px 0; display: grid; gap: 6px; }

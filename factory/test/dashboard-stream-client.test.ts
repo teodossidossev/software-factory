@@ -1132,6 +1132,95 @@ test('stream client (SF-550): a failed e2e run with a reason says it, and its Ac
   assert.deepEqual(await linesOf([end('1', 'failed', heap, { ...tests, ms: 4_500_000 }), accept('2', heap, tests)]), ['Tests failed (exit 134) after 1 h 15 min', `Tests accepted by you without running (${heap})`]);
 });
 
+// A run of the tests on GitHub as the server sends it: its address, its start and its result.
+const RUN_URL = 'https://github.com/acme/factory/actions/runs/1001';
+const onGithub = (k: string, extra: Record<string, unknown> = {}): Entry => ({ k, ts: at(20), it: 1, who: 'factory', t: 'tests', run: at(20), command: 'npm test', github: { url: RUN_URL }, ...extra });
+const githubEnd = (k: string, outcome: string, extra: Record<string, unknown> = {}, github: Record<string, unknown> = {}): Entry => ({
+  k, ts: at(30), it: 1, who: 'factory', t: 'tests_result', run: at(20), command: 'npm test', outcome, exit_code: null, timed_out: false, ms: 540_000, reason: null, tail: '', tail_truncated: false, github: { url: RUN_URL, ...github }, ...extra,
+});
+// The lines an entry's body shows, and its links as [text, href, target, rel].
+const linesIn = (node: FakeElement): string[] => (byClass(node, 'body')[0]!.children as FakeElement[]).map((child) => child.textContent);
+const linksIn = (node: FakeElement): string[][] => node.all().filter((element) => element.tagName === 'A').map((link) => [link.textContent, link.href, link.target, link.rel]);
+const RUN_LINK = 'Open the run on GitHub ↗';
+const LINKED = [[RUN_LINK, RUN_URL, '_blank', 'noopener noreferrer']];
+
+test('stream client (SF-542): a run on GitHub says how it ended, then its details and the link to it, then the command; the same with Show everything on and off', async () => {
+  const lost = 'no usable answer from GitHub for 5 min (502; try again)';
+  const left = 'the worktree /wt/m could not be removed; the run (passed) is not applied';
+  // Each outcome: its entry, its first line and what stands before the link.
+  const rows: Array<[Entry, string, string]> = [
+    [onGithub('0'), 'Tests running on GitHub', ''],
+    [githubEnd('0', 'passed', { exit_code: 0, ms: 600_000 }), 'Tests passed on GitHub after 10 min', ''],
+    [githubEnd('0', 'passed', { exit_code: 0, ms: null }), 'Tests passed on GitHub', ''],
+    [githubEnd('0', 'failed', { exit_code: 1 }, { failed: 'Part 3 and Part 7' }), 'Tests failed on GitHub after 9 min', 'Failed: Part 3 and Part 7'],
+    [githubEnd('0', 'accepted_failing', { exit_code: 1 }, { failed: 'Part 3 and Part 7' }), 'Tests accepted by you without passing', 'Failed: Part 3 and Part 7'],
+    [githubEnd('0', 'accepted_failing', { reason: left }), 'Tests accepted by you without passing', left],
+    [githubEnd('0', 'unavailable', { reason: `GitHub gave no result: ${lost}; they run on this machine now` }, { no_result: lost }), 'GitHub gave no result, so the tests run on the factory machine now', 'No usable answer from GitHub for 5 min (502; try again)'],
+    [githubEnd('0', 'unavailable', { reason: 'GitHub gave no result: a newer run of the same commit counts instead' }, { replaced: true }), 'A newer run on GitHub replaced this one', ''],
+    [githubEnd('0', 'unavailable', { reason: 'passed on GitHub, but origin/release/2.1 moved meanwhile; they run again' }, { moved: 'release/2.1' }), 'Tests passed on GitHub, but release/2.1 moved on, so they run again', ''],
+    [githubEnd('0', 'unavailable', { reason: left }), 'The run on GitHub does not count', left],
+  ];
+  const row = job('preparing_mr');
+  for (const [entry, first, before] of rows) {
+    // A result with its start, joined, and one the page has no start of.
+    for (const entries of entry.t === 'tests' ? [[entry]] : [[onGithub('0'), { ...entry, k: '1' }], [entry]]) {
+      const page = await withEntries(row, detail(row), entries);
+      for (const everything of [false, true]) {
+        const node = entryOf(page, '0');
+        assert.deepEqual([nodes(page).length, linesIn(node)], [1, [first, `${before}${before === '' ? '' : ' · '}${RUN_LINK}`, 'npm test']], `${first}, everything ${everything}`);
+        assert.deepEqual(linksIn(node), LINKED, first);
+        assert.equal(byClass(node, 'run-place')[0]!.className, 'muted fs12 run-place');
+        // Nothing but its line says how it ended: no mark on the entry.
+        assert.equal(node.className, `e e-${entries[0]!.t} who-factory`);
+        if (!everything) showEverything(page);
+      }
+    }
+  }
+});
+
+test('stream client (SF-542): a run on GitHub that is still going gets its result live; a result without github counts as its start\'s; the focus stays on the link; the runs after it here read as before', async () => {
+  const row = job('preparing_mr');
+  const page = await withEntries(row, detail(row), [onGithub('0'), onGithub('1', { run: at(21) })]);
+  showEverything(page);
+  const live = page.streams.at(-1)!;
+  assert.deepEqual([linesIn(entryOf(page, '0')), linesIn(entryOf(page, '1'))], [['Tests running on GitHub', RUN_LINK, 'npm test'], ['Tests running on GitHub', RUN_LINK, 'npm test']]);
+  entryOf(page, '0').querySelector('.run-place a')!.focus();
+  live.emit('entries', { line: 2, entries: [githubEnd('2', 'failed', { exit_code: 1, tail: 'not ok 2' }, { failed: 'Part 3' })] });
+  assert.deepEqual(linesIn(entryOf(page, '0')), ['Tests failed on GitHub after 9 min', `Failed: Part 3 · ${RUN_LINK}`, 'npm test']);
+  // The output's button now stands before the link that had the focus.
+  assert.deepEqual([page.document.activeElement?.textContent, page.document.activeElement?.closest('li.e')?.dataset.k], [RUN_LINK, '0']);
+  // A stop ended the run without the field: its start says where it was.
+  live.emit('entries', { line: 3, entries: [githubEnd('3', 'unavailable', { run: at(21), reason: 'the target could not be saved', github: undefined })] });
+  assert.deepEqual([linesIn(entryOf(page, '1')), linksIn(entryOf(page, '1'))], [['The run on GitHub does not count', `the target could not be saved · ${RUN_LINK}`, 'npm test'], LINKED]);
+  // The tests go on here: a run without github has no second line.
+  live.emit('entries', { line: 4, entries: [onGithub('4', { run: at(31), github: undefined })] });
+  assert.deepEqual([linesIn(entryOf(page, '4')), linksIn(entryOf(page, '4'))], [['Tests running', 'npm test'], []]);
+  live.emit('entries', { line: 5, entries: [githubEnd('5', 'unavailable', { run: at(31), reason: 'the sandbox could not be built', github: undefined })] });
+  assert.deepEqual(linesIn(entryOf(page, '4')), ['Tests could not run (the sandbox could not be built)', 'npm test']);
+});
+
+test('stream client (SF-542): only an address on github.com becomes a link; without one the words stand alone, and an empty second line is left out', async () => {
+  const row = job('preparing_mr');
+  for (const url of ['http://github.com/a/b', 'https://github.com.evil.example/a', 'https://evil.example/https://github.com/a', 'https://github.com/', 'https://github.com/a b', 'javascript:alert(1)//https://github.com/a', '']) {
+    const page = await withEntries(row, detail(row), [onGithub('0', { github: { url } }), githubEnd('1', 'failed', { run: at(21), exit_code: 1 }, { url, failed: 'Part <b>3</b>' })]);
+    assert.deepEqual([linesIn(entryOf(page, '0')), linesIn(entryOf(page, '1'))], [['Tests running on GitHub', 'npm test'], ['Tests failed on GitHub after 9 min', 'Failed: Part <b>3</b>', 'npm test']], url);
+    assert.deepEqual([linksIn(page.$('stream')), page.$('stream').querySelector('.run-place b')], [[], null], url);
+  }
+});
+
+test('stream client (SF-542): a failure on GitHub with output: its line is the button that opens the output, and the link stands outside it', async () => {
+  const row = job('working');
+  const page = await withEntries(row, detail(row), [onGithub('0'), githubEnd('1', 'failed', { exit_code: 1, tail: 'Part 3, step Tests:\nnot ok 2', tail_truncated: true }, { failed: 'Part 3' })]);
+  assert.equal(entryOf(page, '0').querySelector('button.line'), null);
+  showEverything(page);
+  const line = (): FakeElement => entryOf(page, '0').querySelector('button.line')!;
+  assert.deepEqual([line().textContent, linksIn(line()), linksIn(entryOf(page, '0'))], ['Tests failed on GitHub after 9 min', [], LINKED]);
+  line().click();
+  assert.deepEqual(linesIn(entryOf(page, '0')), ['Tests failed on GitHub after 9 min', `Failed: Part 3 · ${RUN_LINK}`, 'npm test', 'Output, its last linesPart 3, step Tests:\nnot ok 2']);
+  line().click();
+  assert.equal(byClass(entryOf(page, '0'), 'more').length, 0);
+});
+
 test('stream client (SF-326): an e2e stop\'s Accept confirmation says without passing e2e specs', async () => {
   for (const [code, message] of [['e2e_failed', E2E_FAILED_MESSAGE], ['e2e_unavailable', E2E_UNAVAILABLE_MESSAGE]] as const) {
     const row = stopped(code, { message });

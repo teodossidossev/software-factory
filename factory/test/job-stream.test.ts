@@ -494,6 +494,52 @@ test('lineEntries (SF-550): an e2e run gives the entries of a test run with chec
   assert.deepEqual(await build({ type: 'e2e_progress', run: TS, n: 1, m: 4, spec: 'a.cy.ts' }), []);
 });
 
+test('lineEntries (SF-542): the wait for GitHub and the tests that stay on this machine are notes in plain words; a wait with another holder keeps its line', async () => {
+  const note = { t: 'note', who: 'factory', k: '7', ts: TS, it: 2 };
+  assert.deepEqual(await one({ type: 'tests_waiting', run: TS, holder: 'GitHub' }), { ...note, text: 'Waiting for GitHub to start the tests' });
+  assert.deepEqual(await one({ type: 'tests_waiting', run: TS, holder: 'app/T-9, which lands first' }), { ...note, text: 'tests: waits for app/T-9, which lands first' });
+  assert.deepEqual(await one({ type: 'tests_waiting', run: TS, holder: 'app/T-9 tests of iteration 1' }), { ...note, text: 'tests: waits for the test lane, held by app/T-9 tests of iteration 1' });
+  assert.deepEqual(await one({ type: 'tests_github_skipped', run: TS, reason: 'the change touches .github' }), { ...note, text: 'The tests run on the factory machine, not on GitHub: the change touches .github' });
+});
+
+test('lineEntries (SF-542): a run on GitHub keeps where it is and what its reason says of it; a github without an address counts as none, and an e2e run never has one', async () => {
+  const url = 'https://github.com/acme/factory/actions/runs/1001';
+  const github = { url, commit: 'a'.repeat(40) };
+  const frame = { who: 'factory', run: TS, command: 'npm test', k: '7', ts: TS, it: 2 };
+  const started = { type: 'tests_started', run: TS, command: 'npm test' };
+  const ended = { type: 'tests', run: TS, command: 'npm test', outcome: 'failed', exit_code: 1, timed_out: false, duration_ms: 540000, tail: 'not ok 2' };
+  const result = { t: 'tests_result', ...frame, outcome: 'failed', exit_code: 1, timed_out: false, ms: 540000, reason: null, tail: 'not ok 2', tail_truncated: false };
+  assert.deepEqual(await one({ ...started, github }), { t: 'tests', ...frame, github: { url } });
+  assert.deepEqual(await one({ ...ended, github }), { ...result, github: { url } });
+  assert.deepEqual(await one({ ...ended, github: { ...github, failed: 'Part 3 and Part 7' } }), { ...result, github: { url, failed: 'Part 3 and Part 7' } });
+  // Without github, with one that is no object, and with one that has no address as a text.
+  for (const none of [undefined, null, url, 7, [url], {}, { commit: github.commit }, { url: 7, failed: 'Part 3' }]) {
+    assert.deepEqual([await one({ ...started, github: none }), await one({ ...ended, github: none })], [{ t: 'tests', ...frame }, result], JSON.stringify(none));
+  }
+  // The reasons the step gives a run that counts for nothing, each by its whole text; reason stays beside it.
+  const reasons: Array<[string, Record<string, unknown>]> = [
+    ['GitHub gave no result: Part 3 failed at "Set up Node"; they run on this machine now', { no_result: 'Part 3 failed at "Set up Node"' }],
+    ['GitHub gave no result: no usable answer from GitHub for 5 min (502; try again); they run on this machine now', { no_result: 'no usable answer from GitHub for 5 min (502; try again)' }],
+    ['GitHub gave no result: a newer run of the same commit counts instead', { replaced: true }],
+    ['passed on GitHub, but origin/main moved meanwhile; they run again', { moved: 'main' }],
+    ['passed on GitHub, but origin/release/2.1 moved meanwhile; they run again', { moved: 'release/2.1' }],
+    // Any other reason, one that only begins or ends as the three do among them.
+    ['the worktree /wt/m could not be removed; the run (passed) is not applied', {}],
+    ['GitHub gave no result: Part 3 ended as cancelled', {}],
+    ['GitHub gave no result: a newer run of the same commit counts instead of it', {}],
+    ['it passed on GitHub, but origin/main moved meanwhile; they run again', {}],
+  ];
+  for (const [reason, said] of reasons) {
+    assert.deepEqual(await one({ ...ended, outcome: 'unavailable', exit_code: null, reason, tail: '', github }), { ...result, outcome: 'unavailable', exit_code: null, reason, tail: '', github: { url, ...said } }, reason);
+  }
+  const e2e = { ...frame, check: 'e2e' };
+  assert.deepEqual(await one({ ...started, type: 'e2e_started', github }), { t: 'tests', ...e2e });
+  assert.deepEqual(await one({ ...ended, type: 'e2e', failed_tests: 1, github }), { ...result, ...e2e, failing: 1 });
+  // The output comes as the event has it.
+  const tail = 'x'.repeat(DETAIL_CHARS + 1);
+  assert.equal((await one({ ...ended, tail })).tail, tail);
+});
+
 test('lineEntries: simplify with its suggestions and saves; notes with their who; it from the record, at least 1; a line not JSON gives nothing', async () => {
   const simplify: SimplifyRecord = {
     reviewer: 'simplify', summary: 'S.', dropped: [], cost_usd: null, model: null, started_at: TS, ended_at: TS,

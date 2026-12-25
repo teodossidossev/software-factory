@@ -688,9 +688,11 @@ type StreamEntry = { k: string; ts: string | null; it: number; who: StreamWho } 
   | { t: 'last_review'; comments: number; error: string | null }
   | { t: 'own_step'; step: string; summary: string; comments: number; to_fix: number; error: string | null; findings: NonNullable<JobDetail['review_results']>[number]['findings'] }
   // check: 'e2e' for a run of the e2e command, absent for the test command's; failing: how many failing
-  // specs an e2e run named, null when not known.
-  | { t: 'tests'; run: string; command: string; check?: 'e2e' }
-  | { t: 'tests_result'; run: string; command: string; outcome: string; exit_code: number | null; timed_out: boolean; ms: number | null; reason: string | null; tail: string; tail_truncated: boolean; check?: 'e2e'; failing?: number | null }
+  // specs an e2e run named, null when not known. github: a run on GitHub's machines (src/test-entries.ts):
+  // the jobs that failed, or why it counts for nothing while the tests go on.
+  | { t: 'tests'; run: string; command: string; check?: 'e2e'; github?: { url: string } }
+  | { t: 'tests_result'; run: string; command: string; outcome: string; exit_code: number | null; timed_out: boolean; ms: number | null; reason: string | null; tail: string; tail_truncated: boolean; check?: 'e2e'; failing?: number | null;
+      github?: { url: string; failed?: string; no_result?: string; replaced?: true; moved?: string } }
   | { t: 'note'; text: string }
 );
 

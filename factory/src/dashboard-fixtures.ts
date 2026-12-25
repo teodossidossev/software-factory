@@ -46,9 +46,9 @@ export interface Readiness {
 export type PageReadiness = Readiness | readonly Readiness[];
 
 // Every page a capture may take, by its URL hash, in the order the screenshots keep, and what it
-// shows of the fixture's data: the e2e job's Cypress progress on its card, the workflow's first
-// step, that step's effort and who checks a plan, each with its controls, that effort for all workspaces
-// with the ones it reaches, when the Codex gate runs in full, the workspace's file with that first step beside it, both Goals weeks (on a
+// shows of the fixture's data: the e2e job's Cypress progress on its card, the workflow's step that reads
+// a plan, Implement's effort and who checks a plan with the link to that step, each with its controls, that effort for all workspaces
+// with the ones it reaches, when the Codex gate runs in full, the workspace's file with Implement beside it, both Goals weeks (on a
 // Goals page with tiles, this week's landings tile beside last week's; on the older one with
 // one weekly table, each week's button of its Tasks), the digest's Worklog row in Waits on you (the
 // worklog's list read after the digest), the Stats tiles,
@@ -71,14 +71,14 @@ export const PAGES: ReadonlyMap<string, PageReadiness> = new Map<string, PageRea
   // The board drawn with the preparing job's progress line (the cards are drawn together).
   ['#board', { selector: `#cols .card[data-open="${WS}/SF-6"] .meta.progress`, text: E2E_BOARD }],
   ['#home', { selector: `#home .card[data-open="${WS}/SF-1"]` }],
-  ['#workflow', { selector: '[data-wfstep="implement"]' }],
+  ['#workflow', { selector: '[data-wfstep="plan_security"]' }],
   ['#workflow/implement', { selector: '.wf-inspector .fm:has([data-wf^="fm:steps.implement.effort="]) [data-wf="fm:steps.implement.effort:back"]' }],
-  ['#workflow/plan:task_check', { selector: '.wf-inspector .fm:has([data-wf^="fm:planning.task_check.executor="]) [data-wf="fm:planning.task_check.executor:back"]' }],
+  ['#workflow/plan:task_check', { selector: '.wf-inspector:has([data-wfact="plan_security"]) .fm:has([data-wf^="fm:planning.task_check.executor="]) [data-wf="fm:planning.task_check.executor:back"]' }],
   ['#workflow/_shared:implement', { selector: '.wf-inspector [data-wf="row:steps.implement.effort"] > p:last-child', text: 'Changes 1 of 2 workspaces' }],
   // The Codex gate's rows with the workspace's list of paths, up to its last one.
   ['#workflow/codex_gate', { selector: '.wf-inspector .wf-dl dd', text: '**/*.proto · set for this workspace' }],
   // The file's text up to its last line, once the step at the cursor stands beside it: Implement, the first the file names.
-  ['#workflow?view=yaml', { selector: '#workflow:has(.wf-inspector [data-wf^="fm:steps.implement.effort="]):has(.wf-inspector [data-wf="fm:steps.implement.effort:back"]) .wy-layer li:last-child .ln', text: '28' }],
+  ['#workflow?view=yaml', { selector: '#workflow:has(.wf-inspector [data-wf^="fm:steps.implement.effort="]):has(.wf-inspector [data-wf="fm:steps.implement.effort:back"]) .wy-layer li:last-child .ln', text: '36' }],
   ['#goals', [{ selector: '.gl-tiles .st-tile', text: 'last week 2' }, { selector: '[data-gl^="week-"]', min: 2 }]],
   // The Worklog's Approve in Waits on you; a page from before it, its Brief's first section.
   ['#digest', [{ selector: '#digest .dg-waits .dg-wait-worklog [data-wl="digest-link"]', text: 'Approve' }, { selector: '.dg-brief .dg-sec' }]],

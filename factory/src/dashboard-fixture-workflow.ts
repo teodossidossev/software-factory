@@ -22,8 +22,10 @@ const FULL_PATHS = [
 ];
 const SENSITIVE_PATHS = ['src/billing/**', 'config/production/**'];
 const listed = (patterns: readonly string[]): string => patterns.map((pattern) => `    - "${pattern}"\n`).join('');
-// The first workspace's own file: OWN_FILE, with who reviews its jobs and how closely.
-const FIRST_FILE = `${OWN_FILE}reviews:\n  claude_review: ticket\n  gate_level: full\n  gate_full_paths:\n${listed(FULL_PATHS)}  sensitive_paths:\n${listed(SENSITIVE_PATHS)}`;
+// A step of the first workspace's own that reads each plan beside the plan check.
+const PLAN_STEP = 'insert_after:\n  - after: task_check\n    step:\n      id: plan_security\n      executor: claude\n      action: skill\n      skills: [security-audit]\n      optional: true\n';
+// The first workspace's own file: OWN_FILE, with who reviews its jobs and how closely, and PLAN_STEP.
+const FIRST_FILE = `${OWN_FILE}reviews:\n  claude_review: ticket\n  gate_level: full\n  gate_full_paths:\n${listed(FULL_PATHS)}  sensitive_paths:\n${listed(SENSITIVE_PATHS)}${PLAN_STEP}`;
 
 // The package's classic workflow (in a capture, the worktree's workflows/classic.yaml), as the
 // Workflow page shows it for the workspace named, whose own file (text) sets Implement's effort and who

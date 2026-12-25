@@ -14,7 +14,7 @@
 // views for somebody who cannot edit. Then the file as text beside the steps: late answers, a conflict,
 // a Save without an answer, Reload's second click, Ctrl+S and Escape, and the browser's question before
 // unsaved changes are lost. Last, a step of the user's own: where "Add a step" stands, "New step" with
-// its search, and the words of such a step. Script checks, not browser acceptance.
+// its search, and the words of such a step and of one that reads a plan. Script checks, not browser acceptance.
 import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -3261,4 +3261,150 @@ test('workflow step: what a step with the action skill says, with one skill and 
   const other = await openSteps(await withFile(['insert_after:', '  - after: clean', '    step: {id: polish, executor: claude, action: simplify}']));
   assert.deepEqual(words(other, 'polish'), ['In sequence', 'Runs the configured action.']);
   assert.equal(settingRows(other)['What it finds'], undefined);
+});
+
+// ---------- The steps that read a plan ----------
+
+// The lines of a file whose plan check has a model and an effort for its Claude, and which adds a step
+// that reads the plan and is on, and one that is off, with values and a list of skills of its own.
+const PLANNED = [
+  'planning:', '  task_check:', '    claude:', '      model: claude-sonnet-5-5', '      effort: high', 'insert_after:',
+  '  - after: task_check', '    step: {id: plan_security, executor: claude, action: skill, skills: [security-audit]}',
+  '  - after: task_check', '    step: {id: plan_words, executor: claude, action: skill, skills: [look, tdd], model: claude-opus-5-6, effort: low, findings: comments, timeout_ms: 600000, optional: true, enabled: false}',
+];
+const subsOf = (page: Page, row: string): FakeElement[] => rowOf(page, row).querySelectorAll('li.wp-sub');
+const subOf = (page: Page, id: string): FakeElement => root(page).querySelectorAll('li.wp-sub').find((node) => node.dataset.wfrow === id)!;
+const titleOf = (sub: FakeElement): string[] => own(sub, 'wp-title')[0]!.querySelectorAll('.wp-tag, .wp-offtag, .wp-when').map((node) => node.textContent);
+const partNames = (page: Page): string[] => (inspector(page).children as FakeElement[]).map((node) => (node.className === 'wf-part' ? node.querySelector('h4')!.textContent : node.className));
+const RUNS_PLAN = 'Runs whenever the plan check runs, at the same time and in a session of its own. A plan that needs no plan check starts without it.';
+
+test('workflow plan step: under Plan check on the rail with who reads, when, what it does and the model and effort, the plan check\'s where it has none; its details with their origins, when it runs and what it costs; the same while the reviews are off, and without controls for whoever cannot edit', async () => {
+  const selection = await withFile(PLANNED);
+  const SECURITY = 'Claude reads the plan by the skill security-audit. A blocker or a major that it finds holds the start.';
+  const WORDS = 'Claude reads the plan by the skills look and tdd. Its comments stay on the ticket\'s page.';
+  for (const given of [{}, { form: { ...OWN, own_step: 'reviews_off' } }, { can_edit_overlay: false }]) {
+    const page = await openSteps(selection, given);
+    const edits = !('can_edit_overlay' in given);
+    // Each on the rail once, in the file's order, and Fix under Implement as ever.
+    assert.deepEqual([subsOf(page, 'task_check'), subsOf(page, 'implement')].map((subs) => subs.map((sub) => sub.dataset.wfrow)), [['plan_security', 'plan_words'], ['fix']]);
+    assert.deepEqual(railKeys(page).filter((key) => /^plan_(?!revision)/.test(key)), ['plan_security', 'plan_words']);
+    const [security, words, fix] = [subOf(page, 'plan_security'), subOf(page, 'plan_words'), subOf(page, 'fix')];
+    assert.deepEqual([titleOf(security), titleOf(words), titleOf(fix)], [['Claude', 'beside the plan check'], ['Claude', 'off in this workspace', 'beside the plan check'], []]);
+    assert.deepEqual([own(security, 'wp-does')[0]!.textContent, own(words, 'wp-does')[0]!.textContent], [SECURITY, WORDS]);
+    assert.deepEqual([pairs(security), pairs(words)], [['Model|Sonnet 5.5', 'Effort|high'], []]);
+    assert.deepEqual([security, words].map((sub) => [sub.classList.contains('wp-off'), sub.dataset.actors, sub.querySelector('.wp-subdot')!.className.includes('wp-optional')]), [[false, 'claude', false], [true, 'claude', true]]);
+
+    stepButton(page, 'plan_security').click();
+    assert.deepEqual([detailsTitle(page), inspector(page).querySelector('.wf-purpose')!.textContent, inspector(page).querySelector('.wf-when')!.textContent], ['Plan security', `Claude ${SECURITY}`, RUNS_PLAN]);
+    assert.deepEqual(partNames(page), ['wf-ihead', 'wf-purpose', 'wf-when', 'Settings', 'Cost', 'What the workspace overlay may change', 'wf-origin', ...(edits ? ['ws-remove'] : [])]);
+    assert.equal(partOf(page, 'Cost')!.querySelector('p')!.textContent, 'One more Claude session at every check of a plan. What it took stands on the ticket\'s page.');
+    const values = (): Array<[string, string]> => {
+      const cells = partOf(page, 'Settings')!.querySelectorAll('dt, dd');
+      return cells.flatMap((cell, index): Array<[string, string]> => (index % 2 === 1 ? [] : [[cell.textContent, (cells[index + 1]!.querySelector('.wf-value') ?? cells[index + 1]!.children[0] as FakeElement).textContent]]));
+    };
+    assert.deepEqual(values(), [
+      ['Model', 'Sonnet 5.5 · as the plan check'], ['Effort', 'high · as the plan check'], ['Skills', 'security-audit · set for this workspace'],
+      ['What it finds', 'fixed before the start · the factory\'s own'], ['Enabled', 'on · the factory\'s own'],
+    ]);
+    assert.deepEqual(offered(page, 'steps.plan_security.effort'), edits ? ['low', 'high*'] : []);
+    assert.deepEqual(offered(page, 'steps.plan_security.findings'), edits ? ['Fixed before the start*', 'Stays as comments'] : []);
+    // The reviews that are off say nothing of it.
+    assert.doesNotMatch(inspector(page).textContent, /SF_REVIEW|Turn limit/);
+
+    stepButton(page, 'plan_words').click();
+    assert.equal(inspector(page).querySelector('.wf-when')!.textContent, RUNS_PLAN);
+    assert.deepEqual(values(), [
+      ['Model', 'Opus 5.6 · set for this workspace'], ['Effort', 'low · set for this workspace'], ['Time limit', '10 min (this step)'], ['Skills', 'look, tdd · set for this workspace'],
+      ['What it finds', 'stays as comments · set for this workspace'], ['Optional', 'yes: a workspace may turn it off'], ['Enabled', 'off · set for this workspace'],
+    ]);
+    assert.deepEqual(offered(page, 'steps.plan_words.findings'), edits ? ['Fixed before the start', 'Stays as comments*'] : []);
+    // Its own values are given back to the plan check's.
+    assert.deepEqual(['model', 'effort'].map((field) => control(page, `fm:steps.plan_words.${field}:back`)?.textContent), edits ? ['Use the plan check\'s value: Sonnet 5.5', 'Use the plan check\'s value: high'] : [undefined, undefined]);
+  }
+  // A plan check without values of its own: what decides there decides here.
+  const bare = await openSteps(await withFile(PLANNED.slice(5)));
+  assert.deepEqual(pairs(subOf(bare, 'plan_security')), pairs(rowOf(bare, 'task_check')).slice(0, 2).map((pair) => pair.replace('Claude m', 'M').replace('Claude e', 'E')));
+  stepButton(bare, 'plan_security').click();
+  assert.match(inspector(bare).querySelector('dd')!.textContent, /^Claude Code default · as the plan check/);
+});
+
+test('workflow plan step: with Codex alone checking, Plan check\'s details call a value of Claude\'s not used only where no step that is on takes it', async () => {
+  const UNUSED = 'Not used: only Codex checks.';
+  const step = (more: string): string[] => ['insert_after:', '  - after: task_check', `    step: {id: plan_security, executor: claude, action: skill, skills: [security-audit]${more}}`];
+  for (const [added, unused] of [
+    [[], ['Claude model', 'Claude effort', 'Claude turn limit']],
+    [step(', enabled: false, optional: true'), ['Claude model', 'Claude effort', 'Claude turn limit']],
+    [step(''), []],
+    // Its own model and effort take the place of the plan check's; the turns are always the plan check's.
+    [step(', model: claude-opus-5-6'), ['Claude model']],
+    [step(', model: claude-opus-5-6, effort: low'), ['Claude model', 'Claude effort']],
+  ] as const) {
+    const page = await openSteps(await withFile(['planning:', '  task_check: {executor: codex, claude: {skills: [look]}}', ...added]), {}, '#workflow/plan:task_check');
+    const said = Object.entries(settingRows(page)).filter(([, value]) => value.includes(UNUSED)).map(([name]) => name);
+    assert.deepEqual(said, [...unused, 'Claude skills'], added.at(-1) ?? 'no step');
+  }
+});
+
+test('workflow plan step: Plan check\'s details name each one that is on as a link to it, and Close leads the focus back to the step\'s name; without one that is on the part is absent; beside the text the link leads to the step\'s lines', async () => {
+  const selection = await withFile(PLANNED);
+  const page = await openSteps(selection, {}, '#workflow/plan:task_check');
+  assert.deepEqual(partNames(page).slice(0, 6), ['wf-ihead', 'wf-purpose', 'wf-when', 'Settings', 'Also reads this plan', 'Routes']);
+  const links = (of: Page): FakeElement[] => partOf(of, 'Also reads this plan')?.querySelectorAll('button') ?? [];
+  assert.deepEqual(links(page).map((link) => link.textContent), ['Plan security']);
+  links(page)[0]!.focus();
+  links(page)[0]!.click();
+  assert.deepEqual([detailsTitle(page), page.document.activeElement === stepButton(page, 'plan_security')], ['Plan security', true]);
+  control(page, 'close')!.focus();
+  control(page, 'close')!.click();
+  assert.deepEqual([detailsTitle(page), page.document.activeElement === stepButton(page, 'plan_security')], ['Where you act', true]);
+  // The step has an address of its own.
+  assert.equal(detailsTitle(await openSteps(selection, {}, '#workflow/plan_words')), 'Plan words');
+  for (const lines of [[], [...PLANNED.slice(0, 6), ...PLANNED.slice(8)]]) {
+    const without = await openSteps(await withFile(lines), {}, '#workflow/plan:task_check');
+    assert.equal(partOf(without, 'Also reads this plan'), undefined);
+  }
+  const text = `${STARTER}${PLANNED.join('\n')}\n`;
+  const beside = await openText(text, selection);
+  assert.equal(detailsTitle(beside), 'Plan check');
+  links(beside)[0]!.click();
+  const field = source(beside);
+  // The first line of its entry: "- after: task_check", right above the one with its ID.
+  const ahead = text.slice(0, field.selectionStart!).split('\n').length;
+  assert.deepEqual([detailsTitle(beside), beside.document.activeElement === field, text.split('\n')[ahead]!.includes('id: plan_security')], ['Plan security', true, true]);
+  // Where the page shows the workflow in force as text, the step has no name to lead to.
+  const seen = await openSteps(selection, { can_edit_overlay: false }, '#workflow/plan:task_check');
+  await pickView(seen, 'yaml');
+  links(seen)[0]!.click();
+  assert.deepEqual([detailsTitle(seen), focusOn(seen)], ['Plan security', 'back']);
+});
+
+test('workflow step: an added step\'s details name the file that adds it, a job\'s step and one that reads the plan alike, in the workspace\'s view and in the one of all workspaces', async () => {
+  const entries = (after: string, id: string): string[] => ['insert_after:', `  - {after: ${after}, step: {id: ${id}, executor: claude, action: skill, skills: [tdd]}}`];
+  const originAt = (page: Page, key: string): string => {
+    stepButton(page, key).click();
+    return inspector(page).querySelector('.wf-origin')!.textContent;
+  };
+  const template = await readFile(new URL('../../workflows/classic.yaml', import.meta.url), 'utf8');
+  const show = (workspace: string, lines: string[]) => projectWorkflowView(workspace, buildWorkflow('classic', template, { workspace, text: `${STARTER}${lines.join('\n')}\n` }), workspace === '_shared' ? undefined : { read_checkout: '/srv/app' }, loadConfig({ HOME: '/srv/home' }));
+  for (const [after, id] of [['implement', 'reads_change'], ['task_check', 'reads_plan']] as const) {
+    const lines = entries(after, id);
+    assert.equal(originAt(await openSteps(show('app', lines)), id), 'Added in workflows/app.yaml');
+    const shared = show('app', lines);
+    // As the answer has a step of the shared file (test/workflow-shared-page.test.ts reads one from the disk).
+    const from = <Step extends object>(step: Step): Step => ({ ...step, added_in: 'shared' });
+    const ofAll = { ...shared, planning: { ...shared.planning!, ...(shared.planning!.steps === undefined ? {} : { steps: shared.planning!.steps.map(from) }) }, nodes: shared.nodes.map((node) => (node.id === id ? from(node) : node)) };
+    assert.equal(originAt(await openSteps(ofAll), id), 'Added in workflows/_shared.yaml');
+    assert.equal(originAt(await openSteps({ ...ofAll, workspace: '_shared' }, { workspaces: ['app'] }), id), 'Added in workflows/_shared.yaml');
+    assert.equal(originAt(await openSteps(show('app', lines)), 'implement'), 'Template step');
+  }
+});
+
+test('workflow step: a skill whose name a step that reads the plan has as its ID is added under a number', async () => {
+  const selection = await withFile(['insert_after:', '  - {after: task_check, step: {id: look, executor: claude, action: skill, skills: [look]}}']);
+  const page = await openSteps(selection);
+  await openNew(page);
+  await press(page, 'step:skill:look');
+  overlayReads(page).at(-1)!.respond(200, fileOf(STARTER, selection));
+  await page.flush();
+  assert.deepEqual(JSON.parse(checksOf(page).at(-1)!.body!).add, { after: 'implement', id: 'look-2', skill: 'look' });
 });

@@ -132,6 +132,28 @@ test('a step of the workspace\'s own counts where it is; a step that is off does
   assert.equal(await usedAt({ ...simplify, env: { SF_SIMPLIFY: 'off' } }, 'prototype'), 'planning.planner_session (app)');
 });
 
+test('a step that reads the plan counts as one of the job, right after the plan check and before the plan revision; one that is off does not', async () => {
+  const files = (enabled: string): Record<string, string[]> => ({
+    app: [
+      'planning:', '  task_check: {executor: both, claude: {skills: [audits]}, codex: {skills: [audits]}}', '  plan_revision: {enabled: true, rounds: 2, skills: [audits]}', 'insert_after:',
+      `  - {after: task_check, step: {id: plan_security, executor: claude, action: skill, skills: [audits, reads], optional: true${enabled}}}`,
+      '  - {after: implement, step: {id: human_review, executor: claude, action: skill, skills: [audits], findings: fix}}',
+    ],
+  });
+  const skills = [...SKILLS, 'audits', 'reads'];
+  await withSite({ files: files(''), skills }, async () => {
+    const view = await skillsView();
+    const usedBy = (skill: string): unknown => view.skills.find(({ name }) => name === skill)!.used_by;
+    const check = (agent: string) => ({ step: 'plan:task_check', label: 'Plan check', agent });
+    const [reads, job] = ['plan_security', 'human_review'].map((step) => ({ step, label: null, agent: null }));
+    assert.deepEqual(usedBy('reads'), [{ places: [reads], workspaces: ['app'], all: false }]);
+    assert.deepEqual(usedBy('audits'), [{ places: [check('claude'), check('codex'), reads, { step: 'plan:plan_revision', label: 'Plan revision', agent: null }, job], workspaces: ['app'], all: false }]);
+    assert.ok(lines(view).includes('used: reads: plan_security (app)'));
+  });
+  assert.equal(await usedAt({ files: files(', enabled: false'), skills }, 'reads'), undefined);
+  assert.equal(await usedAt({ files: files(', enabled: false'), skills }, 'audits'), 'planning.task_check.claude, planning.task_check.codex, planning.plan_revision, human_review (app)');
+});
+
 test('at the plan check the list of each agent that checks there counts, also while the automatic checks are off', async () => {
   // A list for each agent, by the executor of the file, or none there.
   const setup = (executor: string | null, env: Record<string, string> = {}): Setup => ({

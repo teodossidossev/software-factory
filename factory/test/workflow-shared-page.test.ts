@@ -5516,3 +5516,198 @@ test('All workspaces: a step added, saved and removed again in the shared file a
     assert.equal(await textIn(site, '_shared'), HEAD);
   }, { others: ['beta'] });
 });
+
+// ---------- The steps that read a plan ----------
+
+// An entry that adds a step by which Claude reads the plan beside the plan check; more: more of it.
+const readsPlan = (id: string, skill: string, more = ''): string => `  - after: task_check\n    step:\n      id: ${id}\n      executor: claude\n      action: skill\n      skills: [${skill}]\n${more}`;
+// The shared file's step has a model and no effort, and leaves its findings as comments; the
+// workspace's own has a switch alone. The plan check's Claude has a model of the workspace's and an
+// effort of the shared file.
+const PLAN_SHARED = `${HEAD}planning:\n  task_check:\n    claude:\n      effort: medium\ninsert_after:\n${readsPlan('plan_words', 'tdd', '      model: claude-opus-5-6\n      findings: comments\n')}`;
+const PLAN_OWN = `# app's own\n${EXTENDS_SHARED}planning:\n  task_check:\n    claude:\n      model: claude-sonnet-5-5\ninsert_after:\n${readsPlan('plan_security', 'grilling', '      optional: true # its switch\n')}# the end\n`;
+const originOf = (page: Page): string => root(page).querySelector('.wf-origin')!.textContent;
+const backOf = (page: Page, at: string): string | undefined => partOfRow(page, at, 'back')?.textContent;
+
+test('the steps that read the plan: the shared file\'s and the workspace\'s own, each with its values, who set them and the file that adds it; what a step leaves out is the plan check\'s, also as a draft changes that, which the bar says once', async () => {
+  await withSite(async (site) => {
+    await site.put(PLAN_SHARED, PLAN_OWN);
+    const saved = (await readOk(site)).planning!;
+    assert.deepEqual(saved.steps!.map((step) => [step.id, step.parent, step.added_in, ...own(step), step.action_settings, step.launch_settings]), [
+      ['plan_words', 'task_check', 'shared', 'claude-opus-5-6', 'step', 'shared', 'medium', 'task_check', null, [], null],
+      ['plan_security', 'task_check', 'overlay', 'claude-sonnet-5-5', 'task_check', null, 'medium', 'task_check', null, [], null],
+    ]);
+    const form = await openForm(site);
+    const { page } = form;
+    assert.deepEqual(details(page, 'plan_words'), {
+      Model: 'Opus 5.6 · from the shared settings', Effort: 'medium · as the plan check', Skills: 'tdd · from the shared settings', 'What it finds': 'stays as comments · from the shared settings', Enabled: 'on · the factory\'s own',
+    });
+    assert.equal(originOf(page), 'Added in workflows/_shared.yaml');
+    const mine = { Skills: 'grilling · set for this workspace', 'What it finds': 'fixed before the start · the factory\'s own', Optional: 'yes: a workspace may turn it off', Enabled: 'on · the factory\'s own' };
+    assert.deepEqual(details(page, 'plan_security'), { Model: 'Sonnet 5.5 · as the plan check', Effort: 'medium · as the plan check', ...mine });
+    assert.equal(originOf(page), 'Added in workflows/app.yaml');
+
+    // The plan check's own values, changed in the draft: those of the steps without one follow.
+    await choose(form, 'planning.task_check.claude.model', 'claude-opus-5-6');
+    await choose(form, 'planning.task_check.claude.effort', 'max');
+    assert.deepEqual(details(page, 'plan_security'), { Model: 'Opus 5.6 · as the plan check', Effort: 'max · as the plan check', ...mine });
+    assert.deepEqual([details(page, 'plan_words').Model, details(page, 'plan_words').Effort], ['Opus 5.6 · from the shared settings', 'max · as the plan check']);
+    assert.deepEqual(['plan_security', 'plan_words'].map((id) => ['model', 'effort'].map((field) => onRail(page, `steps.${id}.${field}`))), [
+      ['Model Opus 5.6 not saved', 'Effort max not saved'], ['Model Opus 5.6', 'Effort max not saved'],
+    ]);
+    assert.deepEqual(barLines(page), [
+      'Plan check, Claude model: Sonnet 5.5 · set for this workspace → Opus 5.6 · set for this workspace', 'Plan check, Claude effort: medium · from the shared settings → max · set for this workspace',
+    ]);
+    // A value of its own is given back to the draft's.
+    await choose(form, 'steps.plan_security.effort', 'low');
+    assert.equal(backOf(page, 'steps.plan_security.effort'), 'Use the plan check\'s value: max');
+    await clickNamed(form, 'save');
+    assert.equal(await ownText(site), PLAN_OWN.replace('model: claude-sonnet-5-5\n', 'model: claude-opus-5-6\n      effort: max\n').replace('# its switch\n', '# its switch\n      effort: low\n'));
+    assert.equal(await textIn(site, '_shared'), PLAN_SHARED);
+  });
+});
+
+test('the steps that read the plan: a model, an effort and what becomes of the findings chosen on the page change that step\'s lines alone, in the file that is shown; each given back leaves the shared file\'s value where that has one, else the plan check\'s', async () => {
+  await withSite(async (site) => {
+    await site.put(PLAN_SHARED, PLAN_OWN);
+    const form = await openForm(site);
+    const { page } = form;
+    const at = (id: string, field: string): string => `steps.${id}.${field}`;
+    // The names in use are offered, the one that only the shared file's step has among them.
+    select(page, 'plan_security');
+    assert.deepEqual(offered(page, at('plan_security', 'model')), ['Opus 5.6 claude-opus-5-6', 'Sonnet 5.5 claude-sonnet-5-5*']);
+    await choose(form, at('plan_security', 'model'), 'claude-opus-5-6');
+    await choose(form, at('plan_security', 'effort'), 'high');
+    await choose(form, at('plan_security', 'findings'), 'comments');
+    assert.deepEqual(barLines(page), [
+      'Plan security, Model: Sonnet 5.5 · as the plan check → Opus 5.6 · set for this workspace', 'Plan security, Effort: medium · as the plan check → high · set for this workspace',
+      'Plan security, What it finds: fixed before the start · the factory\'s own → stays as comments · set for this workspace',
+    ]);
+    await clickNamed(form, 'save');
+    assert.equal(await ownText(site), PLAN_OWN.replace('# its switch\n', '# its switch\n      model: claude-opus-5-6\n      effort: high\n      findings: comments\n'));
+    select(page, 'plan_security');
+    assert.equal(root(page).querySelector('.wf-purpose')!.textContent, 'Claude Claude reads the plan by the skill grilling. Its comments stay on the ticket\'s page.');
+    assert.deepEqual(['model', 'effort', 'findings'].map((field) => backOf(page, at('plan_security', field))), ['Use the plan check\'s value: Sonnet 5.5', 'Use the plan check\'s value: medium', 'Use the factory\'s value: fixed before the start']);
+    for (const field of ['model', 'effort', 'findings']) {
+      await clickNamed(form, `fm:${at('plan_security', field)}:back`);
+    }
+    await clickNamed(form, 'save');
+    assert.equal(await ownText(site), PLAN_OWN);
+
+    // The shared file's step: the workspace's values stand under steps, and what they are given back to.
+    await choose(form, at('plan_words', 'model'), 'claude-sonnet-5-5');
+    await choose(form, at('plan_words', 'effort'), 'low');
+    await choose(form, at('plan_words', 'findings'), 'fix');
+    assert.deepEqual(['model', 'effort', 'findings'].map((field) => backOf(page, at('plan_words', field))), ['Use the shared value: Opus 5.6', 'Use the plan check\'s value: medium', 'Use the shared value: stays as comments']);
+    await clickNamed(form, 'save');
+    assert.equal(await ownText(site), `${PLAN_OWN}steps:\n  plan_words:\n    model: claude-sonnet-5-5\n    effort: low\n    findings: fix\n`);
+    for (const field of ['model', 'effort', 'findings']) {
+      await clickNamed(form, `fm:${at('plan_words', field)}:back`);
+    }
+    assert.deepEqual([valueOf(rows(page).Model!), valueOf(rows(page).Effort!), valueOf(rows(page)['What it finds']!)], ['Opus 5.6 · from the shared settings', 'medium · as the plan check', 'stays as comments · from the shared settings']);
+    await clickNamed(form, 'save');
+    assert.deepEqual([await ownText(site), await textIn(site, '_shared')], [PLAN_OWN, PLAN_SHARED]);
+
+    // For all workspaces the entry itself changes, and nothing in the workspace's file; the value that
+    // holds without the line takes it out.
+    const all = await openForm(site, '#workflow?ws=_shared');
+    await choose(all, at('plan_words', 'effort'), 'max');
+    await choose(all, at('plan_words', 'findings'), 'fix');
+    assert.deepEqual(barLines(all.page), [
+      'Plan words, Effort: medium · as the plan check → max · set for all workspaces. Changes 1 of 1 workspace: app.',
+      'Plan words, What it finds: stays as comments · set for all workspaces → fixed before the start · the factory\'s own. Changes 1 of 1 workspace: app.',
+    ]);
+    await clickNamed(all, 'save');
+    assert.deepEqual([await textIn(site, '_shared'), await ownText(site)], [PLAN_SHARED.replace('      findings: comments\n', '      effort: max\n'), PLAN_OWN]);
+  });
+});
+
+test('the steps that read the plan: a null of a step\'s own has the plan check\'s value; the bar says it when the null is given back and when it is typed, and only the plan check\'s own line while the null stays', async () => {
+  await withSite(async (site) => {
+    const nulls = PLAN_OWN.replace('# its switch\n', '# its switch\n      model: null\n      effort: null\n');
+    await site.put(PLAN_SHARED, nulls);
+    const [MODEL, EFFORT] = ['steps.plan_security.model', 'steps.plan_security.effort'];
+    const form = await openForm(site, '#workflow/plan_security');
+    const { page } = form;
+    assert.deepEqual([onRail(page, MODEL), onRail(page, EFFORT)], ['Model Sonnet 5.5 only here', 'Effort medium only here']);
+    assert.deepEqual([valueOf(rows(page).Model!), valueOf(rows(page).Effort!)], ['Sonnet 5.5 · as the plan check', 'medium · as the plan check']);
+    assert.deepEqual([backOf(page, MODEL), backOf(page, EFFORT)], ['Use the plan check\'s value: Sonnet 5.5', 'Use the plan check\'s value: medium']);
+
+    // The plan check's value changes under a null that stays: its own line says it.
+    await choose(form, 'planning.task_check.claude.effort', 'max');
+    const checkLine = 'Plan check, Claude effort: medium · from the shared settings → max · set for this workspace';
+    assert.deepEqual([barLines(page), onRail(page, EFFORT)], [[checkLine], 'Effort max only here, not saved']);
+    await clickNamed(form, 'undo');
+
+    select(page, 'plan_security');
+    await clickNamed(form, `fm:${MODEL}:back`);
+    const modelLine = 'Plan security, Model: Sonnet 5.5 · as the plan check, as this workspace\'s file says → Sonnet 5.5 · as the plan check';
+    assert.deepEqual([barLines(page), onRail(page, MODEL), backOf(page, MODEL)], [[modelLine], 'Model Sonnet 5.5 not saved', undefined]);
+    await clickNamed(form, `fm:${EFFORT}:back`);
+    assert.deepEqual(barLines(page), [modelLine, 'Plan security, Effort: medium · as the plan check, as this workspace\'s file says → medium · as the plan check']);
+    await clickNamed(form, 'save');
+    assert.equal(await ownText(site), PLAN_OWN);
+
+    // The other way round, typed in the YAML view.
+    await openYaml(form);
+    await writeChecked(form, nulls);
+    assert.deepEqual(barLines(page), [
+      'Plan security, Model: Sonnet 5.5 · as the plan check → Sonnet 5.5 · as the plan check, as this workspace\'s file says', 'Plan security, Effort: medium · as the plan check → medium · as the plan check, as this workspace\'s file says',
+    ]);
+  });
+});
+
+test('the steps that read the plan: a name that is not shown is known as the plan check\'s where a step takes it from there, and typed at a step with another one it gives that one back', async () => {
+  await withSite(async (site) => {
+    const [HIDDEN, OTHER] = ['provider/team/model', 'provider/team/other'];
+    const text = PLAN_OWN.replace('claude-sonnet-5-5', HIDDEN);
+    await site.put(HEAD, text.replace('# its switch\n', `# its switch\n      model: ${OTHER}\n`));
+    const { choices } = await readOk(site);
+    const [check, reads] = [choices!['planning.task_check.claude.model']!, choices!['steps.plan_security.model']!];
+    assert.deepEqual([typeof check.mark, reads.own, reads.below.from, reads.below_mark === check.mark, reads.mark !== undefined && reads.mark !== check.mark], ['string', true, 'task_check', true, true]);
+    assert.ok(!JSON.stringify(choices).includes('provider/team'));
+    const form = await openForm(site, '#workflow/plan_security');
+    type(form.page, 'steps.plan_security.model', HIDDEN);
+    await clickNamed(form, 'fm:steps.plan_security.model:use');
+    await clickNamed(form, 'save');
+    assert.equal(await ownText(site), text);
+    const after = (await readOk(site)).choices!['steps.plan_security.model']!;
+    assert.deepEqual([after.own, after.mark, after.below_mark], [false, check.mark, check.mark]);
+  });
+});
+
+test('the steps that read the plan: "Remove this step" and its way back, in a workspace\'s file and in the shared one, before the Save and after it; the shared file\'s step is removed there alone', async () => {
+  for (const [hash, id, name, text, without] of [
+    ['#workflow', 'plan_security', 'app', PLAN_OWN, `${PLAN_OWN.slice(0, PLAN_OWN.indexOf('insert_after:'))}# the end\n`],
+    ['#workflow?ws=_shared', 'plan_words', '_shared', PLAN_SHARED, PLAN_SHARED.slice(0, PLAN_SHARED.indexOf('insert_after:'))],
+  ] as const) {
+    await withSite(async (site) => {
+      await site.put(PLAN_SHARED, PLAN_OWN);
+      const form = await openForm(site, hash);
+      const { page } = form;
+      const words = id === 'plan_security' ? 'Plan security' : 'Plan words';
+      const remove = `step:remove:${id}`;
+      select(page, id);
+      await clickNamed(form, remove);
+      assert.deepEqual([focused(page), inBar(page)[0], barLines(page), barButtons(page)], ['bar', `${words} is removed.`, [`Removed: ${words}`], ['Bring it back', 'Save', 'Undo all']]);
+      assert.equal(onRail(page, `steps.${id}.model`), undefined);
+      await clickNamed(form, 'step:back');
+      assert.deepEqual([barShown(page), focusedStep(page), onRail(page, `steps.${id}.model`) !== undefined], [false, id, true]);
+
+      select(page, id);
+      await clickNamed(form, remove);
+      await clickNamed(form, 'save');
+      assert.equal(await textIn(site, name), without);
+      await clickNamed(form, 'step:back');
+      assert.deepEqual(barLines(page), [`Added: ${words}`]);
+      await clickNamed(form, 'save');
+      assert.deepEqual([await textIn(site, '_shared'), await ownText(site)], [PLAN_SHARED, PLAN_OWN]);
+      assert.equal(await textIn(site, name), text);
+      if (name === 'app') {
+        select(page, 'plan_words');
+        assert.equal(named(page, 'step:remove:plan_words'), undefined);
+        assert.ok(panel(page).endsWith('This step comes from workflows/_shared.yaml, so it is removed there.'), panel(page));
+      }
+    });
+  }
+});

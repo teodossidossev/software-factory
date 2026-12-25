@@ -62,9 +62,8 @@ import { shownChatGptList } from './planning-skills.js';
 import { loadRegistry, resolveWorkspace, WORKSPACE_NAME_PATTERN, type Workspace, type WorkspaceEntry } from './registry.js';
 import { skillMembers } from './skills.js';
 import { type BuiltWorkflow, loadWorkflow, WorkflowError } from './workflow.js';
-import { addWorkflowStep, changeWorkflowText, insertedAs, removeWorkflowStep, type WorkflowEdit, type WorkflowNewStep, type WorkflowValue, workflowPlaces } from './workflow-edit.js';
-import { handlerIn, ownStep, place } from './workflow-graph.js';
-import { insertPlace } from './workflow-places.js';
+import { addWorkflowStep, changeWorkflowText, insertedAction, removeWorkflowStep, type WorkflowEdit, type WorkflowNewStep, type WorkflowValue, workflowPlaces } from './workflow-edit.js';
+import { handlerIn, ownStep } from './workflow-graph.js';
 import { MESSAGE_HANDLER } from './workflow-schema.js';
 import { validateWorkflowLayers } from './workflow-snapshot.js';
 import { readOverlay, settingsLabel, SHARED_BASE, SHARED_FILE } from './workflow-source.js';
@@ -95,10 +94,9 @@ export type OverlayDiagnostic = { code: 'overlay_invalid'; message: string; line
 // value, null to give it back.
 export type OverlayChange = { at: string; value: WorkflowValue | null };
 // What a draft is changed by before its check, one of the three at most: a value, a step to add, by which
-// Claude reads the change (checkAdded), or the ID of a step that the draft adds to the job, to remove
-// (checkRemoved).
+// Claude reads the change (checkAdded), or the ID of a step that the draft adds to the job or to the plan
+// check, to remove (checkRemoved).
 export type OverlayEdit = { change?: OverlayChange | undefined; add?: WorkflowNewStep | undefined; remove?: string | undefined };
-type RemovedStep = ReturnType<typeof insertedAs>;
 // places: the place of each line of the text checked; content: that text, for a draft sent with an
 // edit.
 export type OverlayPreview = { valid: true; projection: WorkflowViewProjection; places: Array<string | null>; content?: string } | { valid: false; diagnostic: OverlayDiagnostic };
@@ -115,11 +113,8 @@ export const OVERLAY_ERRORS = {
 export const OVERLAY_UNDECODABLE = 'The workflow file is not valid UTF-8.';
 const INVALID = 'The workflow does not pass its checks.';
 const OTHER_ACTION = 'A step with the action skill would not read the change here: the settings bind that action to something else (bindings.actions.skill).';
-// Why an entry of insert_after is not removed as a step of the job, by where it stands instead (checkRemoved).
-const NO_STEP = {
-  landing: 'Change it in the YAML: this message goes out after the merge, so it is no step of the job.',
-  planning: 'Change it in the YAML: this step reads the plan with the plan check, so it is no step of the job.',
-} as const;
+// Why a message is not removed as a step is (checkRemoved).
+const NO_STEP = 'Change it in the YAML: this message goes out after the merge, so it is no step of the job.';
 const SHARED_PREVIEW = 'Set per workspace: the shared settings file cannot set a step\'s preview.';
 
 const refusal = (code: keyof typeof OVERLAY_ERRORS): FactoryError => new FactoryError(code, OVERLAY_ERRORS[code]);
@@ -287,19 +282,13 @@ function checkAdded(name: string, { workflow }: BuiltWorkflow, added: string): v
   }
 }
 
-// Refuses a removal whose entry (removed) is a message or a step with the plan check, in the workflow of
-// this file (name) without it. The entry's action, by the handler that the files bind it to, says whether
-// it is a message, which is never a step of the job, also where a later entry gives the job a step named
-// merge. Any other entry stands where the rule of the entries puts it (insertPlace), by the steps that the
-// job has at the entry's turn: those of the files below this one and of the entries above it, never one
-// that a later entry adds. So one after a step named merge that another file adds is a step of the job, and
-// one after the plan check stays with it, also where a later entry gives the job a step named task_check.
-// An entry that can stand nowhere may go: the file does not pass its checks with it.
-function checkRemoved(name: string, { workflow }: BuiltWorkflow, removed: RemovedStep): void {
-  const inJob = !removed.later.includes(removed.after) && place(workflow.flow).some(({ node }) => node.id === removed.after);
-  const stands = handlerIn(workflow.bindings.actions, removed.step.action) === MESSAGE_HANDLER ? 'landing' : insertPlace(workflow, removed, inJob);
-  if (stands === 'landing' || stands === 'planning') {
-    throw new WorkflowError([{ file: settingsLabel(name), path: 'insert_after', message: NO_STEP[stands] }]);
+// Refuses a removal whose entry is a message, in the workflow of this file (name) without it. The entry's
+// action (removed), by the handler that the files bind it to, says whether it is one, whatever stands
+// after merge: a step that a file adds there is a step of the job. An entry that can stand nowhere may
+// go: the file does not pass its checks with it.
+function checkRemoved(name: string, { workflow }: BuiltWorkflow, removed: string): void {
+  if (handlerIn(workflow.bindings.actions, removed) === MESSAGE_HANDLER) {
+    throw new WorkflowError([{ file: settingsLabel(name), path: 'insert_after', message: NO_STEP }]);
   }
 }
 
@@ -377,8 +366,8 @@ async function checkReaders(content: string, template: string, service: OverlayS
 // effective workflow's projection, with the same entry and Config as the page's read
 // (readWorkflowView), so the revision's limits and the inherited values project alike. added: the ID of
 // the step that an addition put into the draft, which must read the change (checkAdded); removed: the
-// entry that a removal took out of it, which must be no message and no step with the plan check (checkRemoved).
-async function checkDraft(workspace: string, content: string, service: OverlayService, { added, removed }: { added?: string | undefined; removed?: RemovedStep | undefined } = {}): Promise<WorkflowViewProjection> {
+// action of the entry that a removal took out of it, which must be no message (checkRemoved).
+async function checkDraft(workspace: string, content: string, service: OverlayService, { added, removed }: { added?: string | undefined; removed?: string | undefined } = {}): Promise<WorkflowViewProjection> {
   const { config, configRoot } = service;
   if (workspace === SHARED_FILE) {
     const loaded = await loadShared(content, configRoot);
@@ -422,7 +411,7 @@ export async function previewWorkflowOverlay(workspace: string, content: string,
     return { valid: false, diagnostic: { code: 'overlay_invalid', message: next.refused } };
   }
   checkSize(next.content);
-  const made = { added: edit.add?.id, removed: edit.remove === undefined ? undefined : insertedAs(content, edit.remove) };
+  const made = { added: edit.add?.id, removed: edit.remove === undefined ? undefined : insertedAction(content, edit.remove) };
   try {
     return { valid: true, projection: await checkDraft(workspace, next.content, service, made), places: workflowPlaces(next.content), ...(edited === undefined ? {} : { content: next.content }) };
   } catch (error) {

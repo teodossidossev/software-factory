@@ -74,7 +74,7 @@ function fmPlace(shown: WfShown, at: string): FmPlace | undefined {
   const found = (key: string, name: string, value: WpValue): FmPlace => ({ key, name, own: choice?.own ?? value.item.from === ED_TARGET.source, mark: choice?.mark, value });
   const step = /^steps\.([^.]+)\.(model|effort|enabled|findings)$/.exec(at);
   if (step !== null) {
-    const node = shown.nodes.find((item): item is WorkflowViewStep => item.type === 'step' && item.id === step[1]);
+    const node = wpSteps(shown).find((item) => item.id === step[1]);
     const value = node === undefined ? null : step[2] === 'enabled' ? wpStepSwitch(node) : step[2] === 'findings' ? wpStepFindings(node) : wpStepValue(shown, node, step[2] as WpField);
     return node === undefined || value === null ? undefined : found(node.id, wpStepWords(node).name, value);
   }
@@ -156,7 +156,7 @@ function fmNames(shown: WfShown, agent: 'claude' | 'codex'): string[] {
 const fmTypedKey = (at: string): string => `${wf.workspace ?? ''} ${at}`;
 
 // The field for a name that is not among the buttons, with its button and its sentence.
-function fmTyped(at: string): HTMLElement[] {
+function fmTyped(shown: WfShown, at: string): HTMLElement[] {
   const label = el('label', 'fm-other');
   const field = el('input');
   field.type = 'text';
@@ -186,7 +186,7 @@ function fmTyped(at: string): HTMLElement[] {
   use.addEventListener('click', () => take(use));
   fmSwitch(field);
   fmSwitch(use);
-  const what = at.startsWith('planning.task_check.') ? 'a plan check' : at.startsWith('planning.plan_revision.') ? 'a plan revision' : 'a job';
+  const what = at.startsWith('planning.task_check.') || wpOfPlan(shown, at) ? 'a plan check' : at.startsWith('planning.plan_revision.') ? 'a plan revision' : 'a job';
   const row = el('div', 'fm-typed');
   row.append(label, use);
   return [row, el('p', 'muted fs12', `Nothing checks this name before ${what} starts with it.`)];
@@ -217,9 +217,9 @@ function fmControls(shown: WfShown, at: string): HTMLElement[] {
     fmSwitch(pick);
     group.append(pick);
   }
-  box.append(group, ...(field === 'model' ? fmTyped(at) : []));
+  box.append(group, ...(field === 'model' ? fmTyped(shown, at) : []));
   if (place.own) {
-    const whose = below.from === 'workspaces.json' ? 'value from workspaces.json' : below.from === 'shared' ? 'shared value' : 'factory\'s value';
+    const whose = below.from === 'workspaces.json' ? 'value from workspaces.json' : below.from === 'shared' ? 'shared value' : below.from === 'task_check' ? 'plan check\'s value' : 'factory\'s value';
     const words = wpEachOwn(below.value, below.from) ? `Use ${WP_EACH_OWN} value` : `Use the ${whose}: ${wpValueWords(codex, field, below.value)}`;
     const back = button('btn small fm-back', words, { wf: `fm:${at}:back` });
     back.addEventListener('click', () => void fmChoose(at, null, back.dataset.wf!));
@@ -582,26 +582,27 @@ async function fmChoose(at: string, value: WpItem['value'], used: string, typed 
 // file changed states a null, the value is another's, and the words say that the file asks for it.
 function fmBarWords({ own, value: { codex, field, item } }: FmPlace): string {
   const words = wpItemWords(codex, field, item);
-  const from = item.value === null ? null : item.from === 'setting' ? WF_FACTORY_SET : item.from === 'default' ? WF_FACTORY_OWN : item.from === 'workspaces.json' ? 'from workspaces.json' : wfFileWords(item.from);
+  const from = item.from === 'task_check' ? WP_AS_CHECK : item.value === null ? null : item.from === 'setting' ? WF_FACTORY_SET : item.from === 'default' ? WF_FACTORY_OWN : item.from === 'workspaces.json' ? 'from workspaces.json' : wfFileWords(item.from);
   return `${from === null ? words : `${words} · ${from}`}${own && item.from !== ED_TARGET.source ? `, as ${wpAll() ? 'the shared' : 'this workspace\'s'} file says` : ''}`;
 }
 
 // A line for each value that differs between the saved file and the draft, the planning's first as
 // on the rail, then one for each step that only one of them has, without its values, then the other
-// steps' values. Two names that are not shown read alike: the new one is then "another". For all workspaces a value's
-// line ends with who gets it (wpReach).
+// steps' values. A value that a step takes from the plan check before and after has none, as the plan
+// check's own line says it, unless the file's null for it came or went. Two names that are not shown read
+// alike: the new one is then "another". For all workspaces a value's line ends with who gets it (wpReach).
 function fmChanges(before: WfShown, now: WfShown): string[] {
   const places = Object.keys(now.choices ?? {});
   const values = (of: readonly string[]): string[] => of.flatMap((at) => {
     const [old, next] = [fmPlace(before, at), fmPlace(now, at)];
-    if (old === undefined || next === undefined || fmSame(old, next)) {
+    if (old === undefined || next === undefined || fmSame(old, next) || (old.own === next.own && [old, next].every(({ value }) => value.item.from === 'task_check'))) {
       return [];
     }
     const [from, to, reach] = [fmBarWords(old), fmBarWords(next), wpReach(now, at)];
     return [`${next.name}, ${next.value.label}: ${from} → ${from === to ? 'another ' : ''}${to}${reach === null ? '' : `. ${reach}`}`];
   });
-  const only = (word: string, here: WfShown, there: WfShown): string[] => here.nodes.flatMap((node) => (
-    node.type !== 'step' || there.nodes.some((other) => other.type === 'step' && other.id === node.id) ? [] : [`${word}: ${wpStepWords(node).name}`]));
+  const only = (word: string, here: WfShown, there: WfShown): string[] => wpSteps(here).flatMap((step) => (
+    wpSteps(there).some((other) => other.id === step.id) ? [] : [`${word}: ${wpStepWords(step).name}`]));
   return [...values(places.filter((at) => at.startsWith('planning.'))), ...only('Added', now, before), ...only('Removed', before, now), ...values(places.filter((at) => !at.startsWith('planning.')))];
 }
 

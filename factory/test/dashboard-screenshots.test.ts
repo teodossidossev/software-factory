@@ -1112,6 +1112,11 @@ test('the fixture replies: every page\'s reads answered, the ready job\'s detail
     assert.ok(Object.values(reviews).every(({ from }) => from === 'default'));
   }
   assert.equal((PAGES.get('#workflow?view=yaml') as { text: string }).text, String(lines.length));
+  // Its step that reads the plan, on and with a switch, without which the rail and the plan check's
+  // details do not count as drawn.
+  assert.deepEqual(workflow.selection.planning!.steps?.map(({ id, parent, added_in: file, enabled, optional, skills }) => [id, parent, file, enabled, optional, skills]), [['plan_security', 'task_check', 'overlay', true, true, ['security-audit']]]);
+  assert.deepEqual([all, second].map(({ selection }) => selection?.state === 'ok' && selection.planning!.steps), [undefined, undefined]);
+  assert.deepEqual(['#workflow', '#workflow/plan:task_check'].map((page) => /\[data-wf(?:step|act)="plan_security"\]/.exec((PAGES.get(page) as { selector: string }).selector)?.[0]), ['[data-wfstep="plan_security"]', '[data-wfact="plan_security"]']);
   // The page of one step comes right after the whole page, then the plan check's, that step's for all
   // workspaces, the Codex gate's, and the file.
   assert.deepEqual(ALL.slice(ALL.indexOf('#workflow'), ALL.indexOf('#workflow') + 6), ['#workflow', '#workflow/implement', '#workflow/plan:task_check', '#workflow/_shared:implement', '#workflow/codex_gate', '#workflow?view=yaml']);

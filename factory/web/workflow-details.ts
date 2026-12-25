@@ -2,9 +2,10 @@
 // src/dashboard.ts), built from web/workflow-details.ts into dist/web/: what the panel beside the rail
 // of the Workflow page says. Until a step is selected "Where you act", links to the user's own steps;
 // then that step's details in order: what it does with its actor, when it runs, its settings with their
-// current values and sources, a planning stage's routes in words or a job step's "By itself", "When it
+// current values and sources, the steps that read a plan beside its check ("Also reads this plan") and
+// at such a step its cost, a planning stage's routes in words or a job step's "By itself", "When it
 // stops for you" and "Your answers" (workflow-stops.js), what the workspace overlay may change on it,
-// whether it is the template's or an inserted step, and its ID only with Show step IDs. Every string of
+// whether it is the template's or which file adds it, and its ID only with Show step IDs. Every string of
 // the answer is set as text. A classic script, loaded in order with defer, sharing the page's globals
 // with the others. This file has no import or export on purpose: the compiler keeps it a script, so its
 // top-level names stay the page's globals.
@@ -66,8 +67,40 @@ function wfHead(found: WfFound): HTMLElement {
   return head;
 }
 
+// Links to steps, each with when it runs; open: what a click on one does.
+function wfLinks(links: ReadonlyArray<{ key: string; name: string; when: string }>, open: (key: string) => void): HTMLElement {
+  const list = el('ul', 'wf-acts');
+  for (const { key, name, when } of links) {
+    const item = el('li');
+    const pick = button('wf-act', name, { wfact: key });
+    pick.addEventListener('click', () => open(key));
+    item.append(pick, ...(when === '' ? [] : [el('span', 'muted', ` ${when}`)]));
+    list.append(item);
+  }
+  return list;
+}
+
+// The plan check's part with a link to each step that is on and reads the plan beside it; none without
+// one. A click opens the step: on the rail the focus goes to its name, beside the text to its lines, and
+// where neither is there to Back.
+function wfAlsoReads(shown: WfShown, stage: WorkflowViewPlanningStage): HTMLElement[] {
+  const links = (shown.planning?.steps ?? []).filter((step) => step.parent === stage.id && step.enabled).map((step) => ({ key: step.id, name: wpStepWords(step).name, when: '' }));
+  return links.length === 0 ? [] : [wfPart('Also reads this plan', wfLinks(links, (key) => {
+    selectWorkflowStep(key, true);
+    if (edOpen()) {
+      yamlOpening();
+      yamlSettled();
+      fmDraw();
+      yamlFocus();
+    } else if (wfStepButton(key) === undefined) {
+      byId('workflow').querySelector<HTMLElement>('[data-back]')?.focus();
+    }
+  }))];
+}
+
 // The details of what is selected, in order: what it does with its actor, when it runs, its
-// settings, a planning stage's routes or a job step's routes and stops (wfStepStops), what the
+// settings, what a step that reads the plan costs or the plan check's links to those steps
+// (wfAlsoReads), a planning stage's routes or a job step's routes and stops (wfStepStops), what the
 // overlay may change, its origin, with Show step IDs its ID, and an added step's way out (wsRemoval).
 function wfDetails(shown: WfShown, found: WfFound): HTMLElement[] {
   const stage = found.kind === 'stage' ? found.stage : null;
@@ -85,12 +118,18 @@ function wfDetails(shown: WfShown, found: WfFound): HTMLElement[] {
   // sequential branch of one, after the step before it in that branch.
   const branch = inParallel && groups.at(-1)?.kind === 'sequential';
   const when = words.when !== '' ? words.when : branch ? 'in order within its branch, beside the group\'s other branches' : inParallel ? 'at once with the other steps of its group' : 'in sequence';
-  const parts: HTMLElement[] = [purpose, el('p', 'wf-when', `Runs ${wfLower(when)}.`)];
+  const plans = step !== null && wpReadsPlan(step);
+  const parts: HTMLElement[] = [purpose, el('p', 'wf-when', plans
+    ? 'Runs whenever the plan check runs, at the same time and in a session of its own. A plan that needs no plan check starts without it.' : `Runs ${wfLower(when)}.`)];
   const settings = step === null ? wfStageSettings(shown, stage!) : wfStepSettings(shown, step);
   parts.push(wfPart(
     'Settings', ...fmLocked(shown, settings), ...wpPair(shown, found, settings), ...fmNoteApart(shown, wf.step),
     settings.length === 0 ? el('p', 'muted fs12', 'It has no settings of its own.') : fmRows(shown, found, settings),
   ));
+  if (plans) {
+    parts.push(wfPart('Cost', el('p', 'fs13', 'One more Claude session at every check of a plan. What it took stands on the ticket\'s page.')));
+  }
+  parts.push(...(stage === null ? [] : wfAlsoReads(shown, stage)));
   const routes = step === null ? wfStageRoutes(shown, stage!) : [];
   if (routes.length > 0) {
     parts.push(wfPart('Routes', wfLines('wf-routes', routes)));
@@ -113,7 +152,8 @@ function wfDetails(shown: WfShown, found: WfFound): HTMLElement[] {
     return list;
   })()];
   parts.push(wfPart(`What the ${wpAll() ? 'shared settings' : 'workspace overlay'} may change`, ...overlay));
-  parts.push(el('p', 'wf-origin', step !== null && step.origin === 'inserted' ? 'Inserted step' : 'Template step'));
+  const file = step === null ? null : wpAddedIn(shown, step);
+  parts.push(el('p', 'wf-origin', file !== null ? `Added in ${file}` : step?.origin === 'inserted' ? 'Inserted step' : 'Template step'));
   if (wp.ids) {
     const id = el('p', 'wf-stepid muted fs12', 'Step ID ');
     id.append(el('code', '', step === null ? stage!.id : step.id));
@@ -140,16 +180,5 @@ function wfWhereYouAct(shown: WfShown): HTMLElement[] {
     }
   }
   const lede = el('p', 'fs13', links.length === 0 ? 'Everything runs by itself. Select a step to see what drives it.' : 'Everything else runs by itself. Select a step to see what drives it.');
-  const list = el('ul', 'wf-acts');
-  for (const link of links) {
-    const item = el('li');
-    const pick = button('wf-act', link.name, { wfact: link.key });
-    pick.addEventListener('click', () => selectWorkflowStep(link.key, true));
-    item.append(pick);
-    if (link.when !== '') {
-      item.append(el('span', 'muted', ` ${link.when}`));
-    }
-    list.append(item);
-  }
-  return [el('h3', '', 'Where you act'), lede, list];
+  return [el('h3', '', 'Where you act'), lede, wfLinks(links, (key) => selectWorkflowStep(key, true))];
 }

@@ -9,13 +9,13 @@
 // when it runs (by the rows' rules), a branch's card (a group inside it) with its own parts inside,
 // numbered in their order when they run one after the other. Fix sits under Implement as its sub-step
 // where the two pair up without doubt on one executor and Fix comes right after that Implement
-// (wpFixPairs); else it keeps
-// a row of its own. Each row: its plain name (the classic names, timings and purposes keyed by node
-// ID in WP_COPY; an unknown or inserted step's ID humanized, its condition or "In sequence", "Runs
-// the configured action."), who acts as small tags in the actor tokens (wpStepActor: the effective
-// bindings' kinds and handlers, Implement and Fix the Implementer's), at most one short settings
-// line (workflow-settings.js: the model and effort of an enabled agent step, on its row, its card or
-// Fix under Implement; each vendor's of the plan check and Codex's of the plan revision), a dot in
+// (wpFixPairs); else it keeps a row of its own. The steps that read the plan sit under Plan check. Each
+// row: its plain name (the classic names, timings and purposes keyed by node ID in WP_COPY; an unknown
+// or inserted step's ID humanized, its condition or "In sequence", "Runs the configured action."), who
+// acts as small tags in the actor tokens (wpStepActor: the effective bindings' kinds and handlers,
+// Implement and Fix the Implementer's), at most one short settings line (workflow-settings.js: the
+// model and effort of an enabled agent step, on its row, its card, Fix under Implement or a step under
+// Plan check; each vendor's of the plan check and Codex's of the plan revision), a dot in
 // its first actor's colour (a ring for the user's own step, a dashed ring for an optional one) and a
 // disabled step marked. A route is a dashed bracket in the left gutter with an
 // arrowhead into the row it goes to, on a lane of its own where spans overlap, a compact loop where
@@ -140,7 +140,7 @@ function wpActor(executor: WorkflowViewPlanningStage['executors'][number]): WpAc
   return Object.hasOwn(WP_AGENTS, executor.handler) ? WP_AGENTS[executor.handler]! : { name: executor.handler, token: 'other' };
 }
 
-// A job step's actor from its effective bindings: the user for a human executor, the factory for a
+// A step's actor from its effective bindings: the user for a human executor, the factory for a
 // builtin or a command, the Implementer for an agent's implement and fix actions, else the agent by
 // its executor's handler.
 function wpStepActor(step: WorkflowViewStep): WpActor {
@@ -182,17 +182,22 @@ function wpStageActors(stage: WorkflowViewPlanningStage): WpActor[] {
 // its place in the workspace's file (workflow-settings.js).
 type WpSelect = (key: string, at?: string) => void;
 
+// Whether a step reads the plan beside the plan check (the planning's steps) and is no step of the job.
+const wpReadsPlan = (step: WorkflowViewStep): boolean => step.parent === 'task_check';
+// Every step of a workflow: those that read the plan, then the job's.
+const wpSteps = (shown: WfShown): WorkflowViewStep[] => [...shown.planning?.steps ?? [], ...shown.nodes.filter((node) => node.type === 'step')];
+
 // A step's or a card's words: classic by its ID, else its ID humanized and "Runs the configured
 // action."; when: its effective condition when an overlay changed the template's (or it has no
 // template's), else the classic timing, else its condition or, without one, always: "In sequence"
 // for a row (always: what a card says without one, its group's row saying when the group runs). A step by
-// which Claude reads the change says what it does (wpOwnDoes) and, in the workflow it is of (shown), the
-// step that it follows.
+// which Claude reads the plan or the change says what it does (wpOwnDoes) and what it runs beside or, in
+// the workflow it is of (shown), the step that it follows.
 function wpStepWords(step: WorkflowViewStep, always = 'In sequence', shown?: WfShown): { name: string; when: string; does: string } {
   const copy = step.origin === 'template' && Object.hasOwn(WP_COPY, step.id) ? WP_COPY[step.id] : undefined;
   const changed = step.origin === 'inserted' || step.when !== step.template_when;
   const after = shown !== undefined && step.action_handler === 'skill' ? wpBefore(shown, step) : null;
-  const when = copy !== undefined && !changed ? copy.when : step.when !== null ? `when ${step.when}` : after === null ? always : `once, right after ${after}`;
+  const when = wpReadsPlan(step) ? 'beside the plan check' : copy !== undefined && !changed ? copy.when : step.when !== null ? `when ${step.when}` : after === null ? always : `once, right after ${after}`;
   return { name: copy?.name ?? wpHuman(step.id), when, does: copy?.does ?? wpOwnDoes(step) ?? 'Runs the configured action.' };
 }
 
@@ -204,14 +209,17 @@ function wpBefore(shown: WfShown, step: WorkflowViewStep): string | null {
   return group?.type !== 'group' || group.kind !== 'sequential' || before === undefined ? null : wpNodeName(shown, before.id);
 }
 
-// What a step does by which Claude reads the change (its action has the handler skill), with what
-// becomes of what it finds where the projection says it; null for any other step and without a skill.
-function wpOwnDoes({ action_handler: handler, skills, findings }: WorkflowViewStep): string | null {
+// What a step does by which Claude reads the plan or the change (its action has the handler skill), with
+// what becomes of what it finds where the projection says it; null for any other step and without a skill.
+function wpOwnDoes(step: WorkflowViewStep): string | null {
+  const { action_handler: handler, skills, findings } = step;
   if (handler !== 'skill' || skills.length === 0) {
     return null;
   }
-  const then = findings === 'fix' ? ' What it asks to change goes to a fix before the reviews.' : findings === 'comments' ? ' Its comments stay on the job\'s page.' : '';
-  return `Claude reads the change by the skill${skills.length === 1 ? '' : 's'} ${wpNames(skills)}.${then}`;
+  const plan = wpReadsPlan(step);
+  const then = findings === 'fix' ? (plan ? ' A blocker or a major that it finds holds the start.' : ' What it asks to change goes to a fix before the reviews.')
+    : findings === 'comments' ? ` Its comments stay on the ${plan ? 'ticket' : 'job'}'s page.` : '';
+  return `Claude reads the ${plan ? 'plan' : 'change'} by the skill${skills.length === 1 ? '' : 's'} ${wpNames(skills)}.${then}`;
 }
 
 // A card of a parallel row: one of its steps, with its words (when by wpStepWords' rules, '' when
@@ -235,7 +243,8 @@ const wpCardOf = (shown: WfShown, step: WorkflowViewStep): WpCard => ({ key: ste
 // The cards of parts, in their order.
 const wpPartCards = (parts: readonly WpPart[]): WpCard[] => parts.flatMap((part) => ('card' in part ? [part.card] : wpPartCards(part.parts)));
 
-// A sub-step of a row: a planning stage, or the job's Fix under Implement with its settings line.
+// A sub-step of a row: a planning stage, or, with its settings line, a step that reads the plan or the
+// job's Fix under Implement.
 type WpSub = { key: string; stage: WorkflowViewPlanningStage } | { key: string; step: WorkflowViewStep; line: WpLine };
 const wpSubActors = (sub: WpSub): WpActor[] => ('stage' in sub ? wpStageActors(sub.stage) : [wpStepActor(sub.step)]);
 
@@ -261,16 +270,19 @@ interface WpRow {
   subs: WpSub[];
 }
 
-// The planning's rows: each top-level stage, its sub-stages (but the folded ones) under it. A row is
-// disabled by its own policy: the plan revision's by its revision policy, the plan check's by its
-// check policy.
+// The planning's rows: each top-level stage, the steps that read the plan beside it and its sub-stages
+// (but the folded ones) under it. A row is disabled by its own policy: the plan revision's by its
+// revision policy, the plan check's by its check policy.
 function wpPlanningRows(shown: WfShown): WpRow[] {
   const stages = shown.planning?.stages ?? [];
   return stages.filter((stage) => stage.within === null).map((stage): WpRow => ({
     key: `plan:${stage.id}`, id: stage.id, name: stage.label, when: stage.when, does: stage.does, join: null, actors: wpStageActors(stage),
     shape: stage.optional ? 'optional' : stage.user ? 'ring' : 'fill',
     disabled: stage.revision_policy?.enabled.value === false || stage.policy?.enabled.value === 'off', line: wpStageLine(shown, stage), parts: [], cards: [],
-    subs: stages.filter((sub) => sub.within === stage.id && !WP_FOLDED.has(sub.id)).map((sub) => ({ key: `plan:${sub.id}`, stage: sub })),
+    subs: [
+      ...(shown.planning?.steps ?? []).filter((step) => step.parent === stage.id).map((step) => ({ key: step.id, step, line: wpStepLine(shown, step) })),
+      ...stages.filter((sub) => sub.within === stage.id && !WP_FOLDED.has(sub.id)).map((sub) => ({ key: `plan:${sub.id}`, stage: sub })),
+    ],
   }));
 }
 
@@ -596,8 +608,8 @@ function wpPartBox(part: WpPart, onSelect: WpSelect, inner: WpInnerMap): HTMLEle
 // A row on the rail: its brackets' pieces, its dot, its name (selecting it, or a heading for a
 // parallel row), its ID, its actors' tags and when it runs; what it does, its settings line, its
 // cards with their join, the labels of the routes it leaves (a parallel row's own routes to its
-// nodes too), its sub-steps (a planning stage's with its actors' tags; Fix with no tag, Implement's
-// covering it, its timing left to its details) and its stop line. The highlight of an actor ("Who
+// nodes too), its sub-steps (one of the planning with its actors' tags and when it runs; Fix with no
+// tag, Implement's covering it, its timing left to its details) and its stop line. The highlight of an actor ("Who
 // does what", data-actors) never dims a row that holds one of its sub-steps: such a row's own dot,
 // title, purpose and settings line dim on their own, and each sub-step by its own actors.
 function wpRowOf(row: WpRow, index: number, brackets: readonly WpBracket[], inner: WpInnerMap, onSelect: WpSelect, stops: string | null): HTMLElement {
@@ -642,19 +654,19 @@ function wpRowOf(row: WpRow, index: number, brackets: readonly WpBracket[], inne
     for (const entry of row.subs) {
       const actors = wpSubActors(entry);
       const step = 'step' in entry ? entry.step : null;
-      const words = 'stage' in entry ? { name: entry.stage.label, does: entry.stage.does } : wpStepWords(entry.step);
+      const words = 'stage' in entry ? { name: entry.stage.label, when: entry.stage.when, does: entry.stage.does } : wpStepWords(entry.step);
+      const planned = step === null || wpReadsPlan(step);
       const id = 'stage' in entry ? entry.stage.id : entry.step.id;
       const sub = el('li', `wp-sub${step !== null && !step.enabled ? ' wp-off' : ''}`);
       sub.dataset.wfrow = id;
       sub.dataset.actors = wpTokens(actors);
       const head = el('div', 'wp-title');
-      head.append(wpPick(entry.key, words.name, 'wp-name', onSelect), wpId(id));
-      if ('stage' in entry) {
-        head.append(...actors.map((actor) => el('span', `wp-tag wp-a-${actor.token}`, actor.name)), el('span', 'wp-when', entry.stage.when));
-      } else if (!entry.step.enabled) {
-        head.append(el('span', 'wp-offtag', wpHere('off')));
-      }
-      const shape = 'stage' in entry ? (entry.stage.optional ? 'optional' : entry.stage.user ? 'ring' : 'fill') : 'fill';
+      head.append(
+        wpPick(entry.key, words.name, 'wp-name', onSelect), wpId(id), ...(planned ? actors.map((actor) => el('span', `wp-tag wp-a-${actor.token}`, actor.name)) : []),
+        ...(step === null || step.enabled ? [] : [el('span', 'wp-offtag', wpHere('off'))]), ...(planned ? [el('span', 'wp-when', words.when)] : []),
+      );
+      const optional = 'stage' in entry ? entry.stage.optional : planned && entry.step.optional;
+      const shape = optional ? 'optional' : 'stage' in entry && entry.stage.user ? 'ring' : 'fill';
       sub.append(wpDot(actors, shape, true), head, el('p', 'wp-does', words.does), ...('step' in entry ? [...wpLineNodes(entry.line, entry.key, words.name, onSelect), ...wpInnerLabels(entry.step.id, inner)] : []));
       subs.append(sub);
     }

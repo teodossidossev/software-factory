@@ -847,18 +847,20 @@ test('a message after the merge is not removed as a step, alone in the file or b
   assert.equal(passed(await previewWorkflowOverlay('app', added.content!, service, { remove: 'tdd' })).content, alone);
 });
 
-test('a step that reads the plan with the plan check is not removed as a step of the job, in a workspace\'s file and in the shared one; it leaves the place after Implement free, and stays as it was when a step is added there and removed', async () => {
+test('a step that reads the plan with the plan check is removed, in a workspace\'s file and in the shared one; it leaves the place after Implement free, and stays as it was when a step is added there and removed', async () => {
   const { service } = await sharing('ov-step-plan', { app: {} }, { _shared: STARTER });
   const reads = '  # reads the plan\n  - after: task_check\n    step:\n      id: plan_security\n      executor: claude\n      action: skill\n      skills: [grilling]\n';
   const alone = `${STARTER}insert_after:\n${reads}`;
-  const notHere = refused('Change it in the YAML: this step reads the plan with the plan check, so it is no step of the job.');
+  const planSteps = (preview: OverlayPreview): string[] | undefined => passed(preview).projection.planning!.steps?.map(({ id }) => id);
   for (const workspace of ['app', '_shared']) {
-    passed(await previewWorkflowOverlay(workspace, alone, service));
-    assert.deepEqual(await previewWorkflowOverlay(workspace, alone, service, { remove: 'plan_security' }), notHere);
+    assert.deepEqual(planSteps(await previewWorkflowOverlay(workspace, alone, service)), ['plan_security']);
+    const without = await previewWorkflowOverlay(workspace, alone, service, { remove: 'plan_security' });
+    assert.deepEqual([passed(without).content, planSteps(without)], [`${STARTER}  # reads the plan\n`, undefined]);
     const added = passed(await previewWorkflowOverlay(workspace, alone, service, { add: { after: 'implement', id: 'tdd', skill: 'tdd' } }));
     assert.equal(added.content, `${STARTER}insert_after:\n${readsBy()}${reads}`);
     assert.equal(stepOf(added, 'tdd')!.action_handler, 'skill');
-    assert.deepEqual(await previewWorkflowOverlay(workspace, added.content!, service, { remove: 'plan_security' }), notHere);
+    const kept = passed(await previewWorkflowOverlay(workspace, added.content!, service, { remove: 'plan_security' }));
+    assert.deepEqual([kept.content, stepOf(kept, 'tdd')!.action_handler], [`${STARTER}insert_after:\n${readsBy()}  # reads the plan\n`, 'skill']);
     assert.equal(passed(await previewWorkflowOverlay(workspace, added.content!, service, { remove: 'tdd' })).content, alone);
     // One that can stand nowhere is a fault of the file, which its removal repairs.
     const misplaced = alone.replace('after: task_check', 'after: approval');
@@ -867,15 +869,16 @@ test('a step that reads the plan with the plan check is not removed as a step of
   }
 });
 
-test('a step that reads the plan is told from a step of the job by the entries before it: with a step named task_check below it in the file it is not removed, and that step is; one after a step named task_check above it, or in the shared file, is a step of the job', async () => {
+test('a step that reads the plan is told from a step of the job by the entries before it: with a step named task_check below it in the file each of the two is removed alone; one after a step named task_check above it, or in the shared file, is a step of the job', async () => {
   const { root, service } = await sharing('ov-step-plan-order', { app: {} }, { _shared: STARTER });
   const entry = (after: string, id: string, ...fields: string[]): string => [`  - after: ${after}`, '    step:', ...[`id: ${id}`, 'executor: claude', ...fields].map((field) => `      ${field}`), ''].join('\n');
-  const notHere = refused('Change it in the YAML: this step reads the plan with the plan check, so it is no step of the job.');
   const plan = `${STARTER}insert_after:\n${entry('task_check', 'plan_security', 'action: skill', 'skills: [grilling]')}`;
   for (const workspace of ['app', '_shared']) {
     for (const job of [entry('clean', 'task_check', 'action: simplify'), entry('implement', 'task_check', 'action: skill', 'skills: [tdd]')]) {
-      passed(await previewWorkflowOverlay(workspace, plan + job, service));
-      assert.deepEqual(await previewWorkflowOverlay(workspace, plan + job, service, { remove: 'plan_security' }), notHere, `${workspace} ${job}`);
+      const both = passed(await previewWorkflowOverlay(workspace, plan + job, service)).projection;
+      assert.deepEqual([both.planning!.steps?.map(({ id }) => id), both.nodes.filter(({ id }) => id === 'plan_security')], [['plan_security'], []]);
+      const alone = passed(await previewWorkflowOverlay(workspace, plan + job, service, { remove: 'plan_security' }));
+      assert.deepEqual([alone.content, stepOf(alone, 'task_check')!.id], [`${STARTER}insert_after:\n${job}`, 'task_check'], `${workspace} ${job}`);
       const removed = passed(await previewWorkflowOverlay(workspace, plan + job, service, { remove: 'task_check' }));
       assert.deepEqual([removed.content, stepOf(removed, 'task_check')], [plan, undefined]);
     }

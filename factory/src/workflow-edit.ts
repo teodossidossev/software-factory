@@ -100,8 +100,8 @@ export function changeWorkflowText(content: string, at: string, value: WorkflowV
 export const addWorkflowStep = (content: string, step: WorkflowNewStep): WorkflowEdit => edited(() => withStep(content, step));
 
 // The text without the step that it adds under this ID, and without insert_after where nothing else is in
-// it. Whether the entry is a step of the job, a message after the merge or a step with the plan check the
-// text alone does not say: src/workflow-overlay.ts refuses the last two (insertedAs).
+// it. Whether the entry is a step of the job, one that reads the plan or a message after the merge the
+// text alone does not say: src/workflow-overlay.ts refuses the message (insertedAction).
 export const removeWorkflowStep = (content: string, id: string): WorkflowEdit => edited(() => withoutStep(content, id));
 
 // The document of a text and its value; the parser's defaults are what the loader reads with
@@ -190,16 +190,11 @@ const insertsOf = (root: unknown): unknown[] => (isMapping(root) && Array.isArra
 const insertsAs = (root: unknown, id: string | undefined): number[] =>
   insertsOf(root).flatMap((insert, index) => (isMapping(insert) && isMapping(insert.step) && insert.step.id === id ? [index] : []));
 
-// What the entry of insert_after with this ID says of its place, of a text that removeWorkflowStep takes it
-// out of: the name in after, and the step's action. later: the IDs of the steps that the entries below it
-// add, which the workflow does not have yet when this entry gets its place.
-export function insertedAs(content: string, id: string): { after: string; step: { id: string; action: string }; later: string[] } {
+// The action of the step that insert_after adds under this ID, of a text that removeWorkflowStep takes it
+// out of.
+export function insertedAction(content: string, id: string): string {
   const { value } = parsed(content);
-  const inserts = insertsOf(value);
-  const index = insertsAs(value, id)[0]!;
-  const { after, step } = inserts[index] as { after: unknown; step: Json };
-  const later = inserts.slice(index + 1).flatMap((insert) => (isMapping(insert) && isMapping(insert.step) ? [String(insert.step.id)] : []));
-  return { after: String(after), step: { id, action: String(step.action) }, later };
+  return String((insertsOf(value)[insertsAs(value, id)[0]!] as { step: Json }).step.action);
 }
 
 // The key insert_after of a text's first level with its value, null where the text has none; refused

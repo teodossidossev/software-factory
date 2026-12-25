@@ -1055,6 +1055,90 @@ test("sf planner setup installs the planner's skills from the snapshot and switc
   assert.doesNotMatch(second.stdout, /^warning:/m);
 });
 
+// The settings file workflows/<file>.yaml with the planner's list as its YAML text.
+async function plannerList(env: Env, file: string, base: string, skills?: string): Promise<void> {
+  await mkdir(join(env.config, 'workflows'), { recursive: true });
+  await writeFile(join(env.config, 'workflows', `${file}.yaml`), `schema_version: 1\nextends: ${base}\n${skills === undefined ? '' : `planning:\n  planner_session:\n    skills: ${skills}\n`}`);
+}
+
+// Installed skills of an env's own, each name also in the lock file; the returned folder is SF_SKILLS_DIR.
+async function installSkills(env: Env, names: string[]): Promise<string> {
+  const dir = join(env.home, 'agents', 'skills');
+  for (const name of names) {
+    await skillFolder(dir, name);
+  }
+  await writeFile(join(env.home, 'agents', '.skill-lock.json'), JSON.stringify({ version: 3, skills: Object.fromEntries(names.map((name) => [name, { skillFolderHash: 'h' }])) }));
+  env.extra = { ...env.extra, SF_SKILLS_DIR: dir };
+  return dir;
+}
+
+test('sf planner setup takes the planner\'s skills of the workflow: the shared list, the workspace\'s own in its place, none for []; from the installed skills, a link with its files; the line names the file; a skill that left the list stays, switched off', async () => {
+  const { env, copy } = await plannerEnv('planner-list');
+  // The role and the snapshot say something else, and do not count with a list.
+  await writeRoles(env.state, { ...rolesOf(undefined), planner: ['prototype'] });
+  await syncSkills(env.state, processEnv(env));
+  const installed = await installSkills(env, ['grilling', 'implement']);
+  // tdd is a link to a folder that holds a link itself.
+  const elsewhere = join(temp, 'planner-list-elsewhere');
+  await skillFolder(elsewhere, 'real-tdd');
+  await mkdir(join(elsewhere, 'shared'));
+  await writeFile(join(elsewhere, 'shared', 'notes.md'), 'shared notes\n');
+  await symlink(join(elsewhere, 'shared'), join(elsewhere, 'real-tdd', 'references'));
+  await symlink(join(elsewhere, 'real-tdd'), join(installed, 'tdd'));
+  await writeFile(join(env.home, 'agents', '.skill-lock.json'), JSON.stringify({ version: 3, skills: Object.fromEntries(['grilling', 'implement', 'tdd'].map((name) => [name, { skillFolderHash: 'h' }])) }));
+  const skills = join(copy, '.claude', 'skills');
+  const off = async (): Promise<unknown> => JSON.parse(await readFile(join(copy, '.claude', 'settings.local.json'), 'utf8')).skillOverrides;
+
+  await plannerList(env, '_shared', 'classic', '[tdd, planning-tasks, grilling]');
+  const shared = await setup(env);
+  assert.match(shared.stdout, /^Skills planning-tasks, tdd, grilling: installed in \.claude\/skills \(the list in workflows\/_shared\.yaml\)$/m);
+  assert.doesNotMatch(shared.stdout, /^warning: the planner's skill/m);
+  assert.equal((await lstat(join(skills, 'tdd'))).isDirectory(), true);
+  assert.equal((await lstat(join(skills, 'tdd', 'references'))).isDirectory(), true);
+  assert.deepEqual(await filesOf(join(skills, 'tdd')), ['SKILL.md', 'references/notes.md']);
+  assert.equal(await readFile(join(skills, 'tdd', 'SKILL.md'), 'utf8'), 'real-tdd\n');
+  // planning-tasks is the factory's own, whatever the list names.
+  assert.deepEqual(await readFile(join(skills, 'planning-tasks', 'SKILL.md')), await readFile(join(SKILL_SOURCE, 'SKILL.md')));
+  assert.equal(existsSync(join(skills, 'prototype')), false);
+  assert.deepEqual(await off(), {});
+
+  // The workspace's own list replaces the shared one; the installed skill is copied afresh.
+  await plannerList(env, 'app', 'shared', '[grilling]');
+  await writeFile(join(installed, 'grilling', 'SKILL.md'), 'grilling, newer\n');
+  const own = await setup(env);
+  assert.match(own.stdout, /^Skills planning-tasks, grilling: installed in \.claude\/skills \(the list in workflows\/app\.yaml\)$/m);
+  assert.equal(await readFile(join(skills, 'grilling', 'SKILL.md'), 'utf8'), 'grilling, newer\n');
+  assert.deepEqual([existsSync(join(skills, 'tdd', 'SKILL.md')), await off()], [true, { tdd: 'off' }]);
+
+  await plannerList(env, 'app', 'shared', '[]');
+  const none = await setup(env);
+  assert.match(none.stdout, /^Skill planning-tasks: installed in \.claude\/skills \(the list in workflows\/app\.yaml\)$/m);
+  assert.deepEqual(await off(), { grilling: 'off', tdd: 'off' });
+
+  // Without a list, the role's again, from the snapshot, and the line of before.
+  await plannerList(env, 'app', 'classic');
+  const role = await setup(env);
+  assert.match(role.stdout, /^Skills planning-tasks, prototype: installed in \.claude\/skills$/m);
+});
+
+test('a listed skill that is not installed and a settings file that fails its checks stop sf planner setup before the clone; a wrong name at another place and a revision without a cap do not', async () => {
+  const { env, copy } = await plannerEnv('planner-list-refused');
+  await plannerList(env, '_shared', 'classic', '[planning-tasks, tdd, absent]');
+  await refusedSetup(env, 'planning_copy_failed', 'Preparing app\'s planning copy failed: workflows/_shared.yaml: planning.planner_session.skills: Skill 3 ("absent") is not installed (sf skills lists the installed ones). Install it, or take it out of the list.');
+  await plannerList(env, 'app', 'shared', '7');
+  await refusedSetup(env, 'planning_copy_failed', 'Preparing app\'s planning copy failed: workflows/app.yaml:5:5: planning.planner_session.skills: Expected array.');
+  assert.equal(existsSync(copy), false);
+  // The workspace's list replaces the shared one. Neither the check's name nor the missing cap is the planner's concern.
+  await writeFile(join(env.config, 'workflows', 'app.yaml'), 'schema_version: 1\nextends: shared\nplanning:\n  task_check:\n    claude:\n      skills: [absent]\n  plan_revision:\n    enabled: true\n  planner_session:\n    skills: [tdd]\n');
+  assert.match((await setup(env)).stdout, /^Skills planning-tasks, tdd: installed in \.claude\/skills \(the list in workflows\/app\.yaml\)$/m);
+  // An existing copy is left as it is too.
+  const pointers = await readFile(join(copy, '.claude', 'planning-copy.md'), 'utf8');
+  await rm(join(copy, '.claude', 'planning-copy.md'));
+  await plannerList(env, 'app', 'classic', '[absent]');
+  assert.equal((await runCli(env, ['planner', 'setup', 'app'])).code, 1);
+  assert.ok(pointers.length > 0 && !existsSync(join(copy, '.claude', 'planning-copy.md')));
+});
+
 test("sf planner setup refuses a repository that tracks a planner skill's folder", async () => {
   const { env, repo, copy } = await plannerEnv('planner-skill-tracked');
   await pushFiles(repo, ['.claude/skills/grilling/SKILL.md'], 'a tracked planner skill');

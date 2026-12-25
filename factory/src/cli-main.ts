@@ -67,7 +67,8 @@ import { handoverLines, limitLine, type StatusRow, statusRows } from './status.j
 import { fileSummaryLines } from './patch.js';
 import { prepareTaskChecksDir } from './sandbox-denials.js';
 import { prepareStateDir } from './secrets.js';
-import { planWarning, serveSkills } from './skills.js';
+import { plannerMethod } from './planning-skills.js';
+import { serveSkills } from './skills.js';
 import { factoryRoots, OrphanWatch, reapOrphanedSandboxes } from './sandbox-reaper.js';
 import { reapThenScan, upkeep } from './recovery.js';
 import { KEEP_AWAKE_COMMAND, KEEP_AWAKE_EVERY_MS, KeepAwake } from './keep-awake.js';
@@ -130,10 +131,8 @@ async function serve(options: { tunnel?: 'off'; fromEnvFile?: readonly string[] 
   const keepAwakeOn = keepAwakeSetting();
   const tunnelOn = tunnelSetting() === 'auto' && options.tunnel !== 'off';
   await limitProcesses(); // before any other program starts: each one inherits the limit
-  const handbook = await prepareStateDir(config.stateDir).then(() => serveSkills(config.stateDir)).then(() => loadHandbook());
-  if (planWarning(handbook) !== undefined) {
-    console.error(planWarning(handbook));
-  }
+  const handbook = await prepareStateDir(config.stateDir).then(() => serveSkills(config.stateDir)).then(() => loadHandbook(undefined, []));
+  await plannerMethod(config.stateDir, configDir()); // startServer's own reading serves and logs it; one that cannot be read stops the start here, before any job runs
   // Fail at startup on an invalid registry rather than on the first tool call.
   const registry = await loadRegistry();
   registryWarnings(registry).forEach((line) => console.error(line));
@@ -292,7 +291,7 @@ async function serve(options: { tunnel?: 'off'; fromEnvFile?: readonly string[] 
     }
     atStart = await markerAtServeStart(config.stateDir);
     await execution.recover({ startRunners: !atStart.gated });
-    server = await startServer(port, config.stateDir, handbook, await packageVersion(), execution, checks, history, runQueue, autoChecks);
+    server = await startServer(port, config.stateDir, handbook, await packageVersion(), execution, checks, history, runQueue, autoChecks, configDir());
     boundMcpPort = server.port;
   } catch (error) {
     await putMarkerBack(config.stateDir, atStart?.taken).catch((putError: unknown) => console.error(putError));
@@ -668,7 +667,7 @@ async function runJobOf(workspace: string, ticket: string): Promise<void> {
   const config = loadConfig();
   // The state format: a runner refuses a newer one (state_too_new).
   await checkStateVersion(config.stateDir);
-  const handbook = await loadHandbook();
+  const handbook = await loadHandbook(undefined, []); // its text alone: a job has no planning method
   const jobs = new JobStore(config.stateDir);
   if ((await jobs.read(workspace, ticket)) === undefined) {
     throw new FactoryError('job_not_found', `There is no job for ${workspace}/${ticket}.`);

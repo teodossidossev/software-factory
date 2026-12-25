@@ -10,7 +10,7 @@
 // dashboard, the CLI) and the reviewers, never through this endpoint: no tool of it gives the
 // Implementer a message.
 import { constants } from 'node:fs';
-import { lstat, mkdir, open, readFile, stat } from 'node:fs/promises';
+import { lstat, mkdir, open, readFile } from 'node:fs/promises';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { join, resolve as resolvePath } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -34,8 +34,8 @@ import { resolveWorkspace, WORKSPACE_NAME_DESCRIPTION, WORKSPACE_NAME_PATTERN } 
 import { DEFAULT_PAGE_BYTES, MAX_FILE_BYTES, MAX_PAGE_BYTES, MAX_PATH_LENGTH, MIN_PAGE_BYTES, RepoFiles, RepoReadError } from './repo-files.js';
 import { DEFAULT_RESULTS, MAX_QUERY_CHARS, MAX_RESULTS, search } from './search.js';
 import { PACKAGE_ROOT } from './package-root.js';
-import { rolesFile } from './skill-roles.js';
-import { planSkills, planWarning } from './skills.js';
+import { servedMethod } from './planning-skills.js';
+import { planSkills } from './skills.js';
 import { MCP_TOKEN_FILE, readTokenFile } from './secrets.js';
 import type { TaskChecks } from './task-check.js';
 import { TASK_CHECK_RESULT, taskCheckResult } from './task-check-output.js';
@@ -47,7 +47,7 @@ export const SERVER_NAME = 'software-factory';
 const MCP_PATH = '/mcp';
 
 export interface Handbook {
-  // The whole file, its "## Quick start" section, and the planning skills' bodies (servedHandbook): undefined without any or with SF_PLAN_SKILL empty; planMissing: the skill files not there.
+  // The whole file, its "## Quick start" section, and the planning skills' bodies (servedHandbook): undefined without any (an empty list in the shared settings file, else SF_PLAN_SKILL empty); planMissing: the skill files not there.
   text: string;
   quickStart: string;
   planSkill: string | undefined;
@@ -376,7 +376,7 @@ export async function packageVersion(): Promise<string> {
   return data.version;
 }
 
-// The Handbook and the planning method (planSkills: SF_PLAN_SKILL, else the planner role's skills).
+// The Handbook and the planning method (planSkills: skillPath's files, none with [], else SF_PLAN_SKILL, else the planner role's skills).
 export async function loadHandbook(path = process.env.SF_HANDBOOK || fileURLToPath(new URL('HANDBOOK.md', PACKAGE_ROOT)), skillPath?: string | readonly string[]): Promise<Handbook> {
   const text = await readFile(path, 'utf8');
   return { text, quickStart: handbookSection(text, '## Quick start'), ...(await planSkills(stateDir(), skillPath)) };
@@ -814,13 +814,15 @@ function unauthorized(res: ServerResponse): void {
 }
 
 // stateDir: where the MCP token is read, on every request (no cache: a rotated token counts at once); a file that cannot be
-// used refuses every request (fail closed). The planning method is read again before a request when skill-roles.json's mtime changed.
+// used refuses every request (fail closed). The planning method (servedMethod): with configRoot, the settings folder, read at the
+// start and again before a request when skill-roles.json or the shared settings file changed; without it the handbook's, read again
+// when skill-roles.json did.
 export async function startServer(
-  port: number, stateDir: string, handbook: Handbook, version: string, execution: ServerExecution, checks?: ServerChecks, history?: TicketHistory, queue?: ServerQueue, auto?: ServerAutoChecks,
+  port: number, stateDir: string, handbook: Handbook, version: string, execution: ServerExecution, checks?: ServerChecks, history?: TicketHistory, queue?: ServerQueue, auto?: ServerAutoChecks, configRoot?: string,
 ): Promise<RunningServer> {
   const [{ localhostHostValidation, localhostOriginValidation, toNodeHandler }, { createMcpHandler, McpServer }] = await Promise.all([import('@modelcontextprotocol/node'), import('@modelcontextprotocol/server')]);
-  const rolesTime = async (): Promise<number | undefined> => (await stat(rolesFile(stateDir)).catch(() => undefined))?.mtimeMs;
-  let [served, readAt] = [handbook, await rolesTime()];
+  const method = await servedMethod(stateDir, handbook, configRoot);
+  let served = handbook; // before each request: with the method now
   const mcpHandler = createMcpHandler(() => createMcpServer(McpServer, served, version, execution, checks, history, queue, auto));
   const nodeHandler = toNodeHandler(mcpHandler);
   const validateHost = localhostHostValidation();
@@ -868,12 +870,7 @@ export async function startServer(
       unauthorized(res);
       return;
     }
-    const changed = await rolesTime();
-    if (changed !== readAt) {
-      readAt = changed;
-      served = { ...served, ...(await planSkills(stateDir)) };
-      console.error(planWarning(served) ?? 'mcp: the planning method was read again (skill-roles.json changed)');
-    }
+    served = { ...handbook, ...(await method()) };
     // The SDK sees the endpoint's path only: the token goes no further than here.
     req.url = `${MCP_PATH}${target.search}`;
     await nodeHandler(req, res);

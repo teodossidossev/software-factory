@@ -10,14 +10,18 @@
 //   when codexCheckDue says so (the Task's author); claude, codex or both: that choice, whatever the
 //   switch and the author, Claude leading both.
 // - claude and codex: each provider's model and effort; each omitted field inherits its setting on its
-//   own (SF_REVIEW_MODEL, SF_REVIEW_EFFORT, SF_CODEX_MODEL, SF_CODEX_EFFORT).
+//   own (SF_REVIEW_MODEL, SF_REVIEW_EFFORT, SF_CODEX_MODEL, SF_CODEX_EFFORT); and its skills, the list
+//   with the file that set it (without one: the role task_check's skills). Whether the listed skills are
+//   installed is asked at each run, not here: a wrong name must not turn the automatic checks off.
 // The plan revision runs with the gate's Codex settings (codexSettings) under its own patch
-// (revisionPatch, src/plan-revision-settings.ts), whatever the plan check's policy says.
+// (revisionPatch, src/plan-revision-settings.ts) and its own skills (revisionSkills), whatever the plan
+// check's policy says.
 import type { Config, CodexEffort, ReviewEffort } from './config.js';
 import { FactoryError } from './errors.js';
+import { type SkillList, skillListOf } from './planning-skills.js';
 import type { CheckOptions } from './task-check.js';
 import type { CodexCheckSettings } from './task-check-codex.js';
-import { type EffectiveWorkflow, formatDiagnostic, loadWorkflow, WorkflowError } from './workflow.js';
+import { type BuiltWorkflow, type EffectiveWorkflow, formatDiagnostic, loadWorkflow, WorkflowError } from './workflow.js';
 import { PLAN_REVISION_POLICY_FIELDS, PLAN_REVISION_STAGE, type PlanRevisionPatch, TASK_CHECK_STAGE, type TaskCheckExecutor } from './workflow-schema.js';
 
 export type { TaskCheckExecutor } from './workflow-schema.js';
@@ -47,37 +51,43 @@ export function codexSettings(config: Pick<Config, 'gate' | 'codexModel' | 'code
 // A workspace's plan check policy as its effective workflow states it; an omitted field is undefined
 // (enabled: true).
 // revisionPatch: the plan revision's patch the same workflow declares on its plan_revision stage
-// (src/plan-revision-settings.ts reads it); absent when it declares none.
+// (src/plan-revision-settings.ts reads it); absent when it declares none; revisionSkills: that stage's
+// list of skills. Each list is absent where no file sets one.
 export interface TaskCheckPolicy {
   enabled: boolean;
   executor: TaskCheckExecutor | undefined;
-  claude: { model?: string; effort?: ReviewEffort };
-  codex: { model?: string; effort?: CodexEffort };
+  claude: { model?: string; effort?: ReviewEffort; skills?: SkillList };
+  codex: { model?: string; effort?: CodexEffort; skills?: SkillList };
   revisionPatch?: PlanRevisionPatch;
+  revisionSkills?: SkillList;
 }
 
 // The policy of a workflow without a task_check stage, or a stage that states none.
 export const DEFAULT_TASK_CHECK_POLICY: TaskCheckPolicy = { enabled: true, executor: undefined, claude: {}, codex: {} };
 
-// The plan revision's patch an effective workflow's plan_revision stage declares; undefined for none.
+// The plan revision's patch an effective workflow's plan_revision stage declares, but for its skills
+// (revisionSkills); undefined for none.
 function revisionPatchOf(workflow: EffectiveWorkflow): PlanRevisionPatch | undefined {
   const stage = workflow.planning?.stages.find((item) => item.id === PLAN_REVISION_STAGE);
-  const declared = PLAN_REVISION_POLICY_FIELDS.filter((field) => stage?.[field] !== undefined).map((field) => [field, stage![field]]);
+  const declared = PLAN_REVISION_POLICY_FIELDS.filter((field) => field !== 'skills' && stage?.[field] !== undefined).map((field) => [field, stage![field]]);
   return declared.length === 0 ? undefined : Object.fromEntries(declared) as PlanRevisionPatch;
 }
 
-// The policy an effective workflow's task_check planning stage carries, with its revision's patch.
-export function policyOf(workflow: EffectiveWorkflow): TaskCheckPolicy {
+// The policy the task_check planning stage of a loaded workflow carries, with its revision's patch and
+// the lists of skills, each with the file that set it.
+export function policyOf(loaded: Pick<BuiltWorkflow, 'workflow' | 'setIn'>): TaskCheckPolicy {
+  const { workflow } = loaded;
   const stage = workflow.planning?.stages.find((item) => item.id === TASK_CHECK_STAGE);
-  const revisionPatch = revisionPatchOf(workflow);
-  const revision = revisionPatch === undefined ? {} : { revisionPatch };
+  const [revisionPatch, revisionSkills] = [revisionPatchOf(workflow), skillListOf(loaded, PLAN_REVISION_STAGE)];
+  const revision = { ...(revisionPatch !== undefined ? { revisionPatch } : {}), ...(revisionSkills !== undefined ? { revisionSkills } : {}) };
   if (stage === undefined) {
     return { ...DEFAULT_TASK_CHECK_POLICY, ...revision };
   }
-  const provider = <T extends { model?: string; effort?: string }>(fields: T | undefined): T => ({
-    ...(fields?.model !== undefined ? { model: fields.model } : {}), ...(fields?.effort !== undefined ? { effort: fields.effort } : {}),
-  }) as T;
-  return { enabled: stage.enabled ?? true, executor: stage.executor, claude: provider(stage.claude), codex: provider(stage.codex), ...revision };
+  const provider = <E extends string>(name: 'claude' | 'codex', fields: { model?: string | undefined; effort?: E | undefined } | undefined): { model?: string; effort?: E; skills?: SkillList } => {
+    const skills = skillListOf(loaded, TASK_CHECK_STAGE, name);
+    return { ...(fields?.model !== undefined ? { model: fields.model } : {}), ...(fields?.effort !== undefined ? { effort: fields.effort } : {}), ...(skills !== undefined ? { skills } : {}) };
+  };
+  return { enabled: stage.enabled ?? true, executor: stage.executor, claude: provider('claude', stage.claude), codex: provider('codex', stage.codex), ...revision };
 }
 
 // The workspace's plan check policy, from its effective workflow as loadWorkflow reads it now (its
@@ -86,7 +96,7 @@ export function policyOf(workflow: EffectiveWorkflow): TaskCheckPolicy {
 // throws: a WorkflowError with its diagnostics (a missing cap or an unreadable registry included), a
 // FactoryError for a name that is not valid.
 export async function resolveTaskCheckPolicy(workspace: string, configRoot: string): Promise<TaskCheckPolicy> {
-  return policyOf((await loadWorkflow(workspace, configRoot, undefined, undefined, 'registry')).workflow);
+  return policyOf(await loadWorkflow(workspace, configRoot, undefined, undefined, 'registry'));
 }
 
 // What a workspace's policy means for its automatic checks, the run queue and the plan revision: on,
@@ -149,18 +159,20 @@ export const checkerWords = (settings: Pick<CheckSettings, 'executor'>): string 
 
 // A check's settings with the policy applied: its executor, Claude's model and effort and Codex's
 // model and effort, each the policy's when it states one, else the setting's (overlay: the Codex
-// fields the policy supplied, cited as the overlay's). With the executor omitted, Codex checks
+// fields the policy supplied, cited as the overlay's), and each one's list of skills when the policy
+// has one. With the executor omitted, Codex checks
 // beside Claude only with settings.codex (SF_TASK_CHECK_CODEX=auto); an explicit codex or both runs
 // with codexDefaults (else codex), whatever that switch; claude runs no Codex.
 export function withPolicy(settings: CheckSettings, policy: TaskCheckPolicy): CheckSettings {
   const overlay = { ...(policy.codex.model !== undefined ? { model: true as const } : {}), ...(policy.codex.effort !== undefined ? { effort: true as const } : {}) };
   const codexOf = (base: CodexCheckSettings | undefined): CodexCheckSettings | undefined => (base === undefined ? undefined : {
     ...base, model: policy.codex.model ?? base.model, effort: policy.codex.effort ?? base.effort, ...(Object.keys(overlay).length > 0 ? { overlay } : {}),
+    ...(policy.codex.skills !== undefined ? { skills: policy.codex.skills } : {}),
   });
   const { codex: _auto, executor: _executor, ...rest } = settings;
   const codex = policy.executor === undefined ? codexOf(settings.codex) : policy.executor === 'claude' ? undefined : codexOf(settings.codexDefaults ?? settings.codex);
   return {
-    ...rest, model: policy.claude.model ?? settings.model, effort: policy.claude.effort ?? settings.effort,
+    ...rest, model: policy.claude.model ?? settings.model, effort: policy.claude.effort ?? settings.effort, ...(policy.claude.skills !== undefined ? { skills: policy.claude.skills } : {}),
     ...(policy.executor !== undefined ? { executor: policy.executor } : {}), ...(codex !== undefined ? { codex } : {}),
   };
 }

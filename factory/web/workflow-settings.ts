@@ -289,15 +289,15 @@ function wfAgentText(shown: WfShown, step: WorkflowViewStep, field: WpField): st
     : wfSettingText(setting, '', () => words);
 }
 
-// A step's skills with where they come from: its own list (with who set it, as a model's), else its
-// role's in Settings; none for a step whose launch uses none. An older projection
-// without skills_from names a list alone.
-function wfSkillsText(step: WorkflowViewStep): string | null {
-  if (step.skills_from == null) {
-    return step.skills.length === 0 ? null : step.skills.join(', ');
+// The skills of a step or of an agent of a planning stage with where they come from: a list of its own
+// (with who set it, as a model's), else its role's in Settings; none for one whose launch uses none. An
+// older projection without skills_from names a list alone.
+function wfSkillsText(of: Pick<WorkflowViewStep, 'skills' | 'skills_from' | 'skills_in'>): string | null {
+  if (of.skills_from == null) {
+    return of.skills.length === 0 ? null : of.skills.join(', ');
   }
-  const names = step.skills.join(', ') || 'none';
-  return step.skills_from === 'step' ? `${names} · ${step.skills_in ? WF_FILES[step.skills_in] : WF_FACTORY_OWN}` : `${names} (Settings → Skills)`;
+  const names = of.skills.join(', ') || 'none';
+  return of.skills_from === 'step' ? `${names} · ${of.skills_in ? WF_FILES[of.skills_in] : WF_FACTORY_OWN}` : `${names} (Settings → Skills)`;
 }
 
 // A row of the details: its name, its text and, where the form has a control or a sentence for the
@@ -337,6 +337,22 @@ function wfStepSettings(shown: WfShown, step: WorkflowViewStep): WfSettingRow[] 
     ['Ports', step.command === null ? null : step.ports.length === 0 ? 'none' : step.ports.join(', ')],
   ];
   return [...rows, ...extra.filter((row): row is WfSettingRow => row[1] !== null)];
+}
+
+// The skills of a planning stage's agents: the plan check's for each one, the plan revision's Codex's
+// when it has a list, the planner's; and ChatGPT's where they differ from the planner's in the planning
+// copy, a row without a place, since the workspace's file cannot change it. None on an older projection.
+function wfStageSkills(stage: WorkflowViewPlanningStage): WfSettingRow[] {
+  return (stage.skills ?? []).flatMap((of): WfSettingRow[] => {
+    if (of.agent === 'chatgpt') {
+      const alone = 'ChatGPT does not read a workspace\'s file';
+      const names = of.skills.join(', ') || 'none';
+      return [['ChatGPT\'s skills', of.skills_from === 'step' ? `${names} · ${WF_FILES.shared} (${alone})` : `${names} (Settings → Skills; ${alone})`]];
+    }
+    const text = wfSkillsText(of);
+    const agent = of.agent === 'codex' ? 'Codex' : 'Claude';
+    return text === null ? [] : [[stage.policy === null && stage.revision_policy === null ? 'Skills' : `${agent} skills`, text, `planning.${stage.id}${stage.policy === null ? '' : `.${of.agent}`}.skills`]];
+  });
 }
 
 // The plan check's rules: when a check is needed and the story points.
@@ -446,7 +462,8 @@ function wpRevisionRows(policy: WorkflowViewRevisionPolicy): Array<[string, stri
 const WF_POLICY_SETTINGS: ReadonlySet<string> = new Set(['SF_TASK_CHECK_AUTO', 'SF_REVIEW_MODEL', 'SF_REVIEW_EFFORT', 'SF_TASK_CHECK_CODEX']);
 const WF_STAGE_SETTINGS: Readonly<Record<string, string>> = { 'plan_revision.rounds': 'Rounds', 'plan_revision.force_majors': 'Majors alone start the job at the cap' };
 
-// A planning stage's settings: the plan check's policy for the workspace and its rules, then each
+// A planning stage's settings: the policy of the plan check or the plan revision for the workspace, the
+// skills of the stage's agents and the check's rules, then each
 // setting the stage reads with its value and source where the page knows it, else the code that
 // reads it; the plan revision's without its policy "off in this workspace"; the plan approval's mode
 // and the plan source, each with its source.
@@ -454,10 +471,10 @@ function wfStageSettings(shown: WfShown, stage: WorkflowViewPlanningStage): WfSe
   // A policy's rows have the names of its values, each once.
   const places = new Map([...wpStageChosen(stage), ...wpStageValues(stage)].map(([at, { label }]) => [label, at]));
   const placed = (policy: Array<[string, string]>): WfSettingRow[] => policy.map(([name, text]) => [name, text, places.get(name)]);
-  const rows: WfSettingRow[] = stage.policy === null ? [] : [...placed(wpPolicyRows(stage.policy)), ...wfCheckRules(stage, shown)];
-  if (stage.revision_policy !== null) {
-    rows.push(...placed(wpRevisionRows(stage.revision_policy)));
-  }
+  const rows: WfSettingRow[] = [
+    ...(stage.policy === null ? [] : placed(wpPolicyRows(stage.policy))), ...(stage.revision_policy === null ? [] : placed(wpRevisionRows(stage.revision_policy))),
+    ...wfStageSkills(stage), ...(stage.policy === null ? [] : wfCheckRules(stage, shown)),
+  ];
   if (stage.approval_mode !== null) {
     rows.push(['Approval mode', wpPolicyText(stage.approval_mode, 'advisory')]);
   }

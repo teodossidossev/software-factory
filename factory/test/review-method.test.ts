@@ -2,12 +2,16 @@
 // of the Codex gate (reviewBody), read from SF_REVIEW_SKILL or the skills snapshot's copy, and the
 // review_method of review.json and gate.json.
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { cp, mkdir, realpath, rm, writeFile } from 'node:fs/promises';
+import { constants } from 'node:fs';
+import { cp, mkdir, open, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { loadConfig } from '../src/config.js';
+import { plannerMethod } from '../src/planning-skills.js';
 import { gatePrompt } from '../src/gate.js';
 import { handbookSection } from '../src/prompts.js';
 import { firstPrompt } from '../src/execution.js';
@@ -16,7 +20,7 @@ import { decide, MAX_REVIEW_METHOD_BYTES, readReviewMethod, reviewerSkills, revi
 import { loadHandbook, servedHandbook } from '../src/server.js';
 import { rolesOf, writeRoles } from '../src/skill-roles.js';
 import { MAX_SKILL_BLOCKS_BYTES, planSkills, planWarning, SKILL_BLOCKS_LINE, syncSkills } from '../src/skills.js';
-import { FAKE_SKILLS, newEnv, ownReviewMethod } from './support/harness.js';
+import { FAKE_SKILLS, newEnv, ownReviewMethod, skillsSourceDir } from './support/harness.js';
 
 const input = async () => ({ ticket: 'R-1', iteration: 1, task: 't', report: 'r', patch: Buffer.from('p'), patchTruncated: false, files: [], handbook: (await loadHandbook()).text });
 
@@ -174,6 +178,94 @@ test('the planner\'s method: each chosen skill\'s body in the file\'s order; non
     if (saved !== undefined) {
       process.env.SF_PLAN_SKILL = saved;
     }
+  }
+});
+
+test('plannerMethod: the shared settings file\'s list, then SF_PLAN_SKILL, then the role; an empty list gives no method and no warning; a listed skill without a file and a file that fails its checks are one warning each', async () => {
+  const env = await newEnv('planner-method');
+  await syncSkills(env.state);
+  await writeRoles(env.state, { ...rolesOf(undefined), planner: ['prototype'] });
+  const shared = join(env.config, 'workflows', '_shared.yaml');
+  await mkdir(join(env.config, 'workflows'), { recursive: true });
+  const list = (skills: string): Promise<void> => writeFile(shared, `schema_version: 1\nextends: classic\nplanning:\n  planner_session:\n    skills: ${skills}\n`);
+  const method = (configRoot: string | undefined = env.config) => plannerMethod(env.state, configRoot);
+  const saved = process.env.SF_PLAN_SKILL;
+  process.env.SF_PLAN_SKILL = await tempFile('plan-method.md', 'My own planning method.\n');
+  try {
+    const own = { planSkill: 'My own planning method.', planMissing: [], warnings: [] };
+    // Without a shared file, and with one that has no list: SF_PLAN_SKILL.
+    assert.deepEqual(await method(), own);
+    await writeFile(shared, 'schema_version: 1\nextends: classic\n');
+    assert.deepEqual(await method(), own);
+    // The list wins, in its order.
+    await list('[tdd, grilling]');
+    assert.deepEqual(await method(), { planSkill: `${FAKE_SKILLS.tdd}\n\n${FAKE_SKILLS.grilling}`, planMissing: [], warnings: [] });
+    // A workspace's own file says nothing here; without the settings folder there is no shared file.
+    await writeFile(join(env.config, 'workflows', 'app.yaml'), 'schema_version: 1\nextends: classic\nplanning:\n  planner_session:\n    skills: [implement]\n');
+    assert.equal((await method()).planSkill, `${FAKE_SKILLS.tdd}\n\n${FAKE_SKILLS.grilling}`);
+    assert.deepEqual(await plannerMethod(env.state), own);
+    await list('[]');
+    assert.deepEqual(await method(), { planSkill: undefined, planMissing: [], warnings: [] });
+    // A listed skill without a file: named with its path among the installed ones, the others used.
+    const gone = join(skillsSourceDir(), 'absent', 'SKILL.md');
+    await list('[tdd, absent]');
+    assert.deepEqual(await method(), { planSkill: FAKE_SKILLS.tdd, planMissing: [gone], warnings: [`warning: no planning skill at ${gone}; the method is the other skills`] });
+    await list('[absent]');
+    const none = await method();
+    assert.deepEqual([none.planSkill, none.warnings.length], [undefined, 1]);
+    assert.ok(none.warnings[0]!.startsWith(`warning: no planning skill at ${gone}; `), none.warnings[0]);
+    // A file that fails its checks: its first problem, and the method of before it.
+    await list('7');
+    assert.deepEqual(await method(), { ...own, warnings: ['warning: workflows/_shared.yaml:5:5: planning.planner_session.skills: Expected array.; ChatGPT plans as without a list in the shared settings'] });
+    delete process.env.SF_PLAN_SKILL;
+    const role = await method();
+    assert.deepEqual([role.planSkill, role.warnings.length], [FAKE_SKILLS.prototype, 1]);
+    // A quoted key may hold line breaks and other control characters: the warning shows them escaped, on one line.
+    await writeFile(shared, 'schema_version: 1\nextends: classic\n"made\\nup\\r\\u0085\\u2028\\e[2K": 1\n');
+    const broken = await method();
+    assert.equal(broken.planSkill, FAKE_SKILLS.prototype);
+    assert.deepEqual(broken.warnings, ['warning: workflows/_shared.yaml:3:1: made\\nup\\r\\u0085\\u2028\\u001b[2K: Unknown field.; ChatGPT plans as without a list in the shared settings']);
+    // One that cannot be read at all, a folder in its place, too.
+    await rm(shared);
+    await mkdir(shared);
+    const unread = await method();
+    assert.deepEqual([unread.planSkill, unread.warnings.length], [FAKE_SKILLS.prototype, 1]);
+    assert.match(unread.warnings[0]!, /^warning: workflows\/_shared\.yaml[^\n]*; ChatGPT plans as without a list in the shared settings$/);
+  } finally {
+    if (saved === undefined) {
+      delete process.env.SF_PLAN_SKILL;
+    } else {
+      process.env.SF_PLAN_SKILL = saved;
+    }
+  }
+});
+
+test('plannerMethod: a listed skill whose SKILL.md is a pipe, a link to one or a folder is left out at once with the warning of a missing file, and the others are used', { timeout: 30_000 }, async () => {
+  const env = await newEnv('planner-method-pipe');
+  // The installed skills of this test alone: a pipe among the shared ones would be every other test's.
+  const saved = process.env.SF_SKILLS_DIR;
+  const source = join(env.state, 'installed-skills');
+  const file = (name: string): string => join(source, name, 'SKILL.md');
+  await Promise.all(['pipe', 'linked', 'folder', 'tdd'].map((name) => mkdir(join(source, name), { recursive: true })));
+  execFileSync('mkfifo', [file('pipe')]);
+  await symlink(file('pipe'), file('linked'));
+  await mkdir(file('folder'));
+  await writeFile(file('tdd'), '---\nname: tdd\ndescription: Tests first.\n---\n\nWrite the test first.\n');
+  await mkdir(join(env.config, 'workflows'), { recursive: true });
+  await writeFile(join(env.config, 'workflows', '_shared.yaml'), 'schema_version: 1\nextends: classic\nplanning:\n  planner_session:\n    skills: [pipe, linked, tdd, folder]\n');
+  process.env.SF_SKILLS_DIR = source;
+  try {
+    const unusable = [file('pipe'), file('linked'), file('folder')];
+    const method = await Promise.race([plannerMethod(env.state, env.config), sleep(10_000, 'still waiting for a writer', { ref: false })]);
+    assert.deepEqual(method, { planSkill: 'Write the test first.', planMissing: unusable, warnings: [`warning: no planning skill at ${unusable.join(', ')}; the method is the other skills`] });
+  } finally {
+    if (saved === undefined) {
+      delete process.env.SF_SKILLS_DIR;
+    } else {
+      process.env.SF_SKILLS_DIR = saved;
+    }
+    // A read that still waits for a writer gets the end of the file, so a failure ends the process too.
+    await (await open(file('pipe'), constants.O_RDWR | constants.O_NONBLOCK)).close();
   }
 });
 

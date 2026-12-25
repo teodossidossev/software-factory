@@ -130,15 +130,17 @@ refused), and the factory's test command passed in a sandbox without network on 
     ones you switch on with `sf skills set` (by default `implement`, `tdd`, `code-review`,
     `grilling` for the Implementer), or, for a step of the workflow with a `skills` list of its own in
     your settings files or the Task's `overrides`, that list's; a name that is not an installed skill's
-    is refused before the job is created. The factory reads `~/.agents/skills` and its lock file, and
+    is refused before the job is created. The work before a job (each checker of the plan check, the plan
+    revision, the planner) can have such a list in your settings files too. The factory reads `~/.agents/skills` and its lock file, and
     for a planning copy's settings the names of the skill folders in `~/.claude/skills`
     (`$CLAUDE_CONFIG_DIR/skills`): it installs nothing for you (`npx skills add` in your terminal
     does) and never writes into `~/.agents`, `~/.claude` or a workspace's checkout, with one exception: the `skillOverrides` key of the
     coordinator checkout's `.claude/settings.local.json` (below). The chosen skills are copied verbatim into the factory's
     skills snapshot in its state directory when their lock file's hashes change (their files' own, for a
     skill the lock file gives no hash), and never edited.
-    `sf planner setup` copies the planner role's skills from that snapshot into a planning copy's
-    `.claude/skills/` and switches your other skills off in that copy's settings (`skillOverrides`,
+    `sf planner setup` copies the planner role's skills from that snapshot, or, where the workspace's
+    settings files list the planner's skills, those from the installed ones (links followed), into a
+    planning copy's `.claude/skills/` and switches your other skills off in that copy's settings (`skillOverrides`,
     and `syncClaudeAiSkills` for your claude.ai skills).
     Only the skills of the Implementer's step (its own list's, else the role's) are mounted, each
     read-only, where Claude Code looks for the user's skills, over an empty read-only folder: the job
@@ -148,7 +150,9 @@ refused), and the factory's test command passed in a sandbox without network on 
     removed), every other skill (`~/.claude/skills`, `~/.agents`, the snapshot's others) stays
     hidden, and each job's event log records the versions, the folder and each role's and step's list
     it used. The reviewers, the Task check and the planning method get their chosen skills' text in
-    their prompts, read from the same snapshot; the dashboard's `api/skills` reads only an
+    their prompts, read from the same snapshot; where the settings files list the skills of a checker, of
+    the plan revision or of ChatGPT's planning method, the factory reads those `SKILL.md` files from
+    `~/.agents/skills`, and no session gets a folder or more access by it. The dashboard's `api/skills` reads only an
     installed skill's `SKILL.md` and refuses any other name or path. The file
     guard lets only this session read that folder, by the path given; every other session, and a
     write by any session, is refused there.

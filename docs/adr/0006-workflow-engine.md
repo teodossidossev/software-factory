@@ -136,7 +136,7 @@ links each bump's private plan package from its planned Task, and applies the us
 The approved pstack pin is `https://github.com/cursor/plugins` at commit
 `c6a1d764ee9eb0308ee099e17c04e566c76128b9`, skills under `harness/pstack/claude-code/skills`.
 
-**Part 4B: skill selection** (amended 2026-12-14, SF-393; 2026-12-24, SF-523, SF-547).
+**Part 4B: skill selection** (amended 2026-12-14, SF-393; 2026-12-24, SF-523, SF-547, SF-546).
 
 - **One source** (user decision, 2026-12-24). Skills are chosen in the workflow's YAML, by step, by the
   names of the installed skills. The pinned registry of Part 4A, which no workspace used, goes. The
@@ -164,6 +164,15 @@ The approved pstack pin is `https://github.com/cursor/plugins` at commit
   for it differs from the files' beside a list (coordinator default). Children of a parallel group bound to one action handler
   carry one list. The job's `skills` event records the lists beside its roles', and the job keeps them
   across settings edits, Retry, Resume and takeover; Restart claims with the ones of then.
+  The work before a job takes lists too, at four places of `planning` in a settings file: each checker of the
+  plan check (`task_check.claude`, `task_check.codex`), `plan_revision` and `planner_session` (amended 2026-12-24,
+  SF-546). They merge and are checked as a step's; the template's stages take none. Without a list the
+  checkers and the planner use their roles' skills and the revision has none. A list's skills are read from
+  the installed ones at each run, not from the snapshot, which holds only the skills of the roles and of
+  the jobs. ChatGPT's endpoint knows no workspace, so ChatGPT takes the planner's list of the shared settings
+  file alone, before `SF_PLAN_SKILL` and the role; a fault there is a warning and never stops it. A listed
+  skill that is no longer installed when a check or a revision starts is a failed check or revision, before
+  any session; its message names the skill, because the user has to install it or take it out.
 - **Pins.** No claim writes `skill_pins` any more (amended 2026-12-24, SF-523). A workflow job an earlier
   factory claimed with them keeps them until it ends; its Restart claims without them. The pins hold each
   source that serves a selected skill, by source ID, with its commit, content digest and registered skills

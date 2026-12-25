@@ -1666,7 +1666,7 @@ interface WorkflowViewPlanningStage {
   loop: { to: string; cap: string; rounds: number | null; enabled: boolean } | null;
   // The plan check's policy for the workspace: the task_check stage's, null on every other stage.
   policy: WorkflowViewCheckPolicy | null;
-  // What a workspace overlay may set on the stage (policy paths for the plan check, plan revision or plan approval).
+  // What a workspace overlay may set on the stage.
   overlay_paths: string[];
   revision_policy: WorkflowViewRevisionPolicy | null;
   // The plan approval's mode (advisory or required, from a settings file or default, setting null):
@@ -1675,6 +1675,9 @@ interface WorkflowViewPlanningStage {
   // The plan source (planner or jira, from a settings file or default, setting null): the request
   // stage's, null on every other stage.
   planning_source: WorkflowViewPolicyValue | null;
+  // The skills of each agent of the plan check, the plan revision and the planner session, the fields as
+  // at a step (chatgpt: only where ChatGPT's differ from the planning copy's); an older answer has none.
+  skills?: Array<{ agent: 'claude' | 'codex' | 'chatgpt'; skills: string[]; skills_from: 'step' | 'role' | null; skills_in: 'shared' | 'overlay' | null }>;
 }
 
 // Where a value of the plan revision's policy comes from: src/dashboard-workflow.ts WorkflowViewRevisionSource.

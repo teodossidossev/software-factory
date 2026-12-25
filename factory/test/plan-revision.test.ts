@@ -19,6 +19,7 @@ import { prepareRevision, type RevisionTarget } from '../src/plan-revision.js';
 import { boundaryAnswer } from '../src/plan-revision-admission.js';
 import { REVISION_DIR, RevisionFiles } from '../src/queue-store.js';
 import type { Workspace } from '../src/registry.js';
+import { SKILL_BLOCKS_LINE } from '../src/skills.js';
 import { type CheckRecord, checkoutAtCommit, checkSettings, codexSettings, taskSha256, withPolicy } from '../src/task-check.js';
 import {
   capQuestion, type CodexCheckSettings, combinedCounts, coordinatorQuestions, droppedProtected, protectedLines, REVISION_SCHEMA, revisionQuestion, REVISION_TOOLS_SENTENCE, type RevisionCheckout, revisionFindings, revisionOutput, revisionPrompt, type RevisionRun, runRevision,
@@ -38,6 +39,14 @@ before(async () => {
   process.env.TMPDIR = join(temp, 'tmp');
   await mkdir(process.env.TMPDIR, { recursive: true });
 });
+
+// Installs one skill where this file's process looks for the installed ones, with their lock file.
+async function installedSkill(name: string, body: string): Promise<void> {
+  process.env.SF_SKILLS_DIR = join(temp, 'agents', 'skills');
+  await mkdir(join(process.env.SF_SKILLS_DIR, name), { recursive: true });
+  await writeFile(join(temp, 'agents', '.skill-lock.json'), JSON.stringify({ version: 3, skills: { [name]: { skillFolderHash: 'h' } } }));
+  await writeFile(join(process.env.SF_SKILLS_DIR, name, 'SKILL.md'), `---\nname: ${name}\n---\n\n${body}\n`);
+}
 
 after(async () => {
   await rm(temp, { recursive: true, force: true });
@@ -295,6 +304,41 @@ test('runRevision keeps a Jira plan\'s snapshot intact: a revision that changes 
   const body = intact.replace('points: 5\n', '');
   assert.deepEqual(await runRevision(r.run, r.settings, { findBwrap: bwrap, runCodex: fakeCodex(r, () => answered({ task: body })) }), { ok: true, task: intact, tokens });
   assert.equal(r.removed(), 4);
+});
+
+test('the revision\'s list of skills: their blocks between the rules and the findings, from the installed skills; an empty list and none leave the prompt as it is; the names are told with a list alone, a failed run\'s too', async () => {
+  await installedSkill('tdd', 'Red, then green.');
+  const list = (names: string[]) => ({ names, file: 'workflows/_shared.yaml', field: 'planning.plan_revision.skills' });
+  const plain = revisionPrompt('R-1', TASK, revisionFindings(record()));
+  const r = await rig('listed');
+  const withList = await runRevision(r.run, { ...r.settings, skills: list(['tdd']) }, { findBwrap: bwrap, runCodex: fakeCodex(r, () => answered({ task: TASK })) });
+  assert.deepEqual(withList, { ok: true, task: TASK, tokens, names: { skills: ['tdd'], skills_omitted: [] } });
+  const block = `${SKILL_BLOCKS_LINE}\n<skill name="tdd">\n---\nname: tdd\n---\n\nRed, then green.\n</skill>\n\n`;
+  const { prompt } = r.calls[0]!;
+  assert.ok(prompt.includes(`one string, task, holding the full text of the revised Task file.\n\n${block}Findings:\n1. `), prompt);
+  assert.equal(prompt.replace(block, ''), plain);
+  const empty = await runRevision(r.run, { ...r.settings, skills: list([]) }, { findBwrap: bwrap, runCodex: fakeCodex(r, () => answered({ task: TASK })) });
+  assert.deepEqual([r.calls[1]!.prompt, empty.names], [plain, { skills: [], skills_omitted: [] }]);
+  const none = await runRevision(r.run, r.settings, { findBwrap: bwrap, runCodex: fakeCodex(r, () => answered({ task: TASK })) });
+  assert.deepEqual([r.calls[2]!.prompt, 'names' in none], [plain, false]);
+  // The session got them, though its answer is not used.
+  const failed = await runRevision(r.run, { ...r.settings, maxTokens: 1, skills: list(['tdd']) }, { findBwrap: bwrap, runCodex: fakeCodex(r, () => answered({ task: TASK })) });
+  assert.deepEqual([failed.ok, failed.names], [false, { skills: ['tdd'], skills_omitted: [] }]);
+});
+
+test('a listed skill that is not installed fails the revision before its checkout is made, without a session, tokens or names', async () => {
+  await installedSkill('tdd', 'Red, then green.');
+  let prepared = 0;
+  const r = await rig('unlisted', { prepare: async () => {
+    prepared += 1;
+    throw new Error('never');
+  } });
+  const outcome = await runRevision(r.run, { ...r.settings, skills: { names: ['tdd', 'gone'], file: 'workflows/app.yaml', field: 'planning.plan_revision.skills' } }, { findBwrap: bwrap, runCodex: fakeCodex(r, () => answered({ task: TASK })) });
+  assert.deepEqual(outcome, {
+    ok: false, kind: 'failed', tokens: { input: 0, cached_input: 0, output: 0 },
+    error: 'workflows/app.yaml: planning.plan_revision.skills: Skill 2 ("gone") is not installed (sf skills lists the installed ones). Install it, or take it out of the list.',
+  });
+  assert.deepEqual([prepared, r.calls.length], [0, 0]);
 });
 
 test('codexSettings are the gate\'s whatever SF_TASK_CHECK_CODEX says: with the Codex check off the checks have none, the revision has them (900000 ms by default)', () => {

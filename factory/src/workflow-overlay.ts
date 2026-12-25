@@ -19,7 +19,7 @@
 // the plan revision's cap checked against the registered entry (loadWorkflow's caps) and each
 // layer's skills against the installed ones (its members), and answer the declared effective
 // workflow's projection (src/dashboard-workflow.ts projectWorkflowView, with the workspace's registry
-// entry, the service's Config and each role's skills), the one the Workflow page reads. Preview reads no file of the workspace's; a draft that extends the shared
+// entry, the service's Config, each role's skills and the shared settings file's list for ChatGPT), the one the Workflow page reads. Preview reads no file of the workspace's; a draft that extends the shared
 // settings file (workflows/_shared.yaml) is checked over that file as it is.
 // A refused draft is overlay_invalid with the first diagnostic's message only (Preview adds its
 // one-based line and column when they point into the overlay itself; a problem in the shared file
@@ -39,6 +39,7 @@ import type { Config } from './config.js';
 import { projectWorkflowView, type WorkflowViewProjection } from './dashboard-workflow.js';
 import { FactoryError } from './errors.js';
 import { withLock } from './pid-lock.js';
+import { shownSharedSkills } from './planning-skills.js';
 import { loadRegistry, resolveWorkspace, WORKSPACE_NAME_PATTERN, type Workspace } from './registry.js';
 import { readRoles } from './skill-roles.js';
 import { skillMembers } from './skills.js';
@@ -246,7 +247,7 @@ async function checkDraft(workspace: string, content: string, { config, configRo
   }
   const entry = workspaces[workspace]!;
   const { loaded } = await validateWorkflowLayers(resolved, config, '', undefined, { configRoot, overlay: { text: content }, caps: { rounds: entry.plan_revision?.rounds }, members: () => skillMembers(), workflow: (await readWorkspaceEngine(workspace, config.stateDir)) === 'workflow' });
-  return projectWorkflowView(workspace, loaded, entry, config, await readRoles(config.stateDir));
+  return projectWorkflowView(workspace, loaded, entry, config, await readRoles(config.stateDir), await shownSharedSkills(configRoot));
 }
 
 // The draft checked without reading or writing the workspace's overlay: its projection, or the

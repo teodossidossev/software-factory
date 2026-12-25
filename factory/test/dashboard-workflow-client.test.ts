@@ -817,9 +817,13 @@ test('workflow client (SF-416): a step\'s details in order: what it does with it
   assert.equal(check.SF_TASK_CHECK_MAX_TURNS, '30 (SF_TASK_CHECK_MAX_TURNS, default)');
   assert.deepEqual(inspector(page).querySelectorAll('.wf-paths li').map((node) => node.textContent).slice(0, 2), ['planning.task_check.enabled', 'planning.task_check.executor']);
   assert.match(inspector(page).textContent, /A workspace overlay may change "a step's fields, an optional step on or off, a step added after a named one\."/);
-  // Another planning stage: nothing the overlay may change; the planning dir only as set or not.
+  // The planner's stage: its skills first, the one field the overlay may change; the planning dir only as set or not.
   stepButton(page, 'plan:planner_session').click();
+  assert.deepEqual(Object.keys(settingRows(page)), ['Skills', 'auto_planner', 'SF_PLANNING_DIR']);
   assert.deepEqual([settingRows(page).SF_PLANNING_DIR, settingRows(page).auto_planner], ['not set (SF_PLANNING_DIR, default)', 'no (auto_planner, default)']);
+  assert.deepEqual(inspector(page).querySelectorAll('.wf-paths li').map((node) => node.textContent), ['planning.planner_session.skills']);
+  // The queue: nothing the overlay may change.
+  stepButton(page, 'plan:queue').click();
   assert.match(inspector(page).textContent, /Nothing: the planning is the template's\./);
   // The plan revision without the policy: off in this workspace.
   const web = await openWorkflow(await classic('web'));

@@ -638,7 +638,7 @@ The factory's agents use your installed skills, the ones the `skills` tool keeps
 agent role uses, one choice shared by all workspaces, and you can give a single step of the workflow
 a list of its own (below). The factory installs nothing for you: run `npx skills add <source>` in a
 terminal, then switch the skill on for a role or name it in a step's list. It copies skills in one
-place: `sf planner setup` puts the `planner` role's skills into the workspace's planning copy (below).
+place: `sf planner setup` puts the planner's skills into the workspace's planning copy (below).
 
 | Role | What it is | Its skills by default | How it gets them |
 | --- | --- | --- | --- |
@@ -690,6 +690,9 @@ steps:
   classic engine so is `last_review:enabled` when it differs from a file that has a list.
 - A change applies to the jobs started after it. The Workflow page shows each step's skills and where
   they come from: the step (and which file) or Settings → Skills.
+- Each checker of the plan check, the plan revision and the planner take a list too, under `planning`
+  ([planning.md](planning.md#skills-for-the-plan-check-the-revision-and-the-planner)). ChatGPT reads the
+  planner's list of the shared file only.
 
 ```sh
 sf skills                                  # the installed skills: source, updated, description, on/- per role and the coordinator; then the chosen ones not installed
@@ -704,7 +707,8 @@ page, writes every role's list, so a file saved before a default changed keeps t
 that role: switch the new skill on yourself (`sf skills set planner prototype on`, or its box in
 the Planner column). A job keeps the choice it started with; a change
 applies to the jobs started after it, to the next Task check and, in `sf serve`, to the next
-planning request, and to a planning copy at its next `sf planner setup`. `SF_REVIEW_SKILL` and `SF_PLAN_SKILL`, when set, win over the choice. The
+planning request, and to a planning copy at its next `sf planner setup`. `SF_REVIEW_SKILL` and `SF_PLAN_SKILL`, when set, win over the choice;
+the planner's list in the shared settings file wins over `SF_PLAN_SKILL`. The
 dashboard reads and changes the same choice through `GET api/skills`, `GET api/skills/<name>`
 and `PUT api/skills/roles/<role>` (factory/README.md, section The agents' skills).
 

@@ -25,11 +25,12 @@
 // it before the overlay changes anything; each insert_after entry puts a step after a step of a sequential group, a template
 // step or an earlier insert, inserts after the same anchor in declaration order, each followed at
 // once by the inserts anchored on it; planning.task_check sets the plan check's policy on the
-// template's task_check planning stage, field by field (a provider's model and effort each),
+// template's task_check planning stage, field by field (a provider's model, effort and skills each),
 // planning.plan_revision the plan revision's patch on its plan_revision stage, field by field,
 // planning.approval the plan approval's mode on its approval stage (required is refused for the
-// factory's own workspace, FACTORY_WORKSPACE, whose approval stays advisory) and planning.request
-// the plan source on its request stage; limits replaces the template's limits it names. After every
+// factory's own workspace, FACTORY_WORKSPACE, whose approval stays advisory), planning.request
+// the plan source on its request stage and planning.planner_session the planner's skills on its
+// planner_session stage; limits replaces the template's limits it names. After every
 // layer's changes each workspace's own step whose findings lead to a Fix gets its transition (connect).
 //
 // A Task's overrides (src/task-workflow.ts) patch the result as the last layer: each sets one field
@@ -43,10 +44,10 @@ import { FactoryError } from './errors.js';
 import { configDir, loadRegistry, WORKSPACE_NAME_PATTERN } from './registry.js';
 import type { TaskOverride, TaskWorkflow } from './task-workflow.js';
 import { checkDecisionBindings } from './workflow-decision-policy.js';
-import { checkWorkflow, hookProblems, modelProblems, ownStep, ownStepProblems, type Path, type Problem, runOnProblem, runOnProblems, skillProblems } from './workflow-graph.js';
+import { checkWorkflow, hookProblems, modelProblems, ownStep, ownStepProblems, type Path, planningSkillProblems, type Problem, runOnProblem, runOnProblems, skillProblems } from './workflow-graph.js';
 import {
   APPROVAL_POLICY_FIELDS, APPROVAL_STAGE, approvalMode, effectiveWorkflowSchema, goesToFix, type Group, isGroup, legacyEffectiveWorkflowSchema, type Node, overlaySchema, PATCH_FIELDS, PLAN_REVISION_POLICY_FIELDS,
-  PLAN_REVISION_STAGE, planningSource, PREVIEW_TARGET_ONLY, previewTargets, REQUEST_POLICY_FIELDS, REQUEST_STAGE, type Step, TASK_CHECK_STAGE, type Template, TEMPLATE_ONLY_FIELDS,
+  PLAN_REVISION_STAGE, PLANNER_SESSION_POLICY_FIELDS, PLANNER_SESSION_STAGE, planningSource, PREVIEW_TARGET_ONLY, previewTargets, REQUEST_POLICY_FIELDS, REQUEST_STAGE, type Step, TASK_CHECK_STAGE, type Template, TEMPLATE_ONLY_FIELDS,
   templateSchema,
 } from './workflow-schema.js';
 import {
@@ -232,7 +233,7 @@ function bindingsOn(root: Json, path: Path): Path[] {
 // file, if any). The shared file's own layer has passed when a later one is checked, so a problem
 // found then at a field of the shared file was brought by the later patch: it is cited there, at the
 // binding of the step it changed, else at the patch as a whole.
-// registered: the installed skills' names every step's skills must be among (checkWorkflow's).
+// registered: the installed skills' names every step's and every planning stage's skills must be among.
 function checkEffective(root: Json, provenance: WeakMap<object, Provenance>, patches: readonly Source[], registered?: ReadonlySet<string>): Template {
   const cite = (problems: Problem[]): WorkflowError => new WorkflowError(problems.map((problem) => {
     const paths = [problem.path, ...(problem.alternatives ?? [])];
@@ -250,7 +251,7 @@ function checkEffective(root: Json, provenance: WeakMap<object, Provenance>, pat
 // A value checked as an effective workflow: the effective schema (the template's, the plan check's
 // policy allowed on the task_check planning stage), then the references and the graph (a literal
 // model only on an agent step, skills only on a Claude or Codex one, each installed when registered
-// is given), the steps' hooks (hookProblems: registered, on no human step and no builtin commit,
+// is given, the planning stages' too: planningSkillProblems), the steps' hooks (hookProblems: registered, on no human step and no builtin commit,
 // handover or push), a workspace's own step (ownStepProblems) and the decision bindings against the registry (src/workflow-decision-policy.ts);
 // cite turns the problems into the error thrown. The one validator of checkEffective and validateEffectiveWorkflow.
 // legacy: a pinless snapshot's workflow, its skills under the rules it was written with (legacyEffectiveWorkflowSchema).
@@ -260,7 +261,7 @@ function checkTemplate(value: unknown, cite: (problems: Problem[]) => WorkflowEr
   if (!parsed.success) {
     throw cite(issueProblems(parsed.error.issues, value, []));
   }
-  const problems = [...checkWorkflow(parsed.data, registered, !legacy), ...hookProblems(parsed.data), ...ownStepProblems(parsed.data), ...checkDecisionBindings(parsed.data), ...launches(parsed.data)];
+  const problems = [...checkWorkflow(parsed.data, registered, !legacy), ...planningSkillProblems(parsed.data, registered), ...hookProblems(parsed.data), ...ownStepProblems(parsed.data), ...checkDecisionBindings(parsed.data), ...launches(parsed.data)];
   if (problems.length > 0) {
     throw cite(problems);
   }
@@ -322,8 +323,8 @@ function merge(root: Template, overlay: Source, provenance: WeakMap<object, Prov
     }
   }
   // The plan check's policy onto the template's task_check stage, by stage ID: enabled and executor
-  // each, a provider's model and effort each on its own (an omitted one stays the template's, which
-  // declares none), each cited at its overlay field; no such stage is refused at planning.task_check.
+  // each, a provider's model, effort and skills each on its own (an omitted one stays the template's,
+  // which declares none), each cited at its overlay field; no such stage is refused at planning.task_check.
   const policy = value.planning?.task_check;
   if (policy !== undefined) {
     const stage = root.planning?.stages.find((item) => item.id === TASK_CHECK_STAGE);
@@ -344,7 +345,7 @@ function merge(root: Template, overlay: Source, provenance: WeakMap<object, Prov
         if (stage[name] === undefined) {
           record(stage, name, {}, at(name));
         }
-        for (const key of ['model', 'effort'] as const) {
+        for (const key of ['model', 'effort', 'skills'] as const) {
           if (fields[key] !== undefined) {
             record(stage[name]!, key, fields[key], at(name, key));
           }
@@ -353,11 +354,12 @@ function merge(root: Template, overlay: Source, provenance: WeakMap<object, Prov
     }
   }
   // The plan revision's patch onto the template's plan_revision stage, the plan approval's mode onto
-  // its approval stage and the plan source onto its request stage, by stage ID, field by field, each
-  // cited at its overlay field; no such stage is refused at planning.plan_revision, .approval or .request.
+  // its approval stage, the plan source onto its request stage and the planner's skills onto its
+  // planner_session stage, by stage ID, field by field, each cited at its overlay field; no such stage
+  // is refused at planning.<stage>.
   const stagePatches: Array<[string, Record<string, unknown> | undefined, readonly string[]]> = [
     [PLAN_REVISION_STAGE, value.planning?.plan_revision, PLAN_REVISION_POLICY_FIELDS], [APPROVAL_STAGE, value.planning?.approval, APPROVAL_POLICY_FIELDS],
-    [REQUEST_STAGE, value.planning?.request, REQUEST_POLICY_FIELDS],
+    [REQUEST_STAGE, value.planning?.request, REQUEST_POLICY_FIELDS], [PLANNER_SESSION_STAGE, value.planning?.planner_session, PLANNER_SESSION_POLICY_FIELDS],
   ];
   for (const [id, patch, fields] of stagePatches) {
     const stage = patch === undefined ? undefined : root.planning?.stages.find((item) => item.id === id);
@@ -688,13 +690,15 @@ async function readShared(configRoot: string): Promise<Source | undefined> {
 // revision's cap checked too (checkRevisionCap); without it the checks are structural only (a job's
 // snapshot, the engine's routing). members: the installed skills' names (a claim's, Save's and sf
 // workflow validate's opt-in), read once and only when a layer names a skill, each layer's skills
-// checked against them before the next layer replaces them. A WorkflowError carries the diagnostics.
-export async function loadWorkflow(workspace: string, configRoot: string = configDir(), task?: TaskWorkflow, supplied?: { text: string }, caps?: CapCheck, members?: SkillMembers): Promise<BuiltWorkflow> {
-  if (!WORKSPACE_NAME_PATTERN.test(workspace)) {
+// checked against them before the next layer replaces them. Without a workspace (undefined: ChatGPT's
+// planning, which knows none): the template with the shared file, no overlay and no caps. A
+// WorkflowError carries the diagnostics.
+export async function loadWorkflow(workspace: string | undefined, configRoot: string = configDir(), task?: TaskWorkflow, supplied?: { text: string }, caps?: CapCheck, members?: SkillMembers): Promise<BuiltWorkflow> {
+  if (workspace !== undefined && !WORKSPACE_NAME_PATTERN.test(workspace)) {
     throw new FactoryError('bad_request', 'The workspace name is not valid.');
   }
-  const text = supplied !== undefined ? supplied.text : await readOverlay(configRoot, workspace);
-  const overlay = text === undefined ? undefined : parseSource(settingsLabel(workspace), text);
+  const text = workspace === undefined ? undefined : supplied !== undefined ? supplied.text : await readOverlay(configRoot, workspace);
+  const overlay = text === undefined ? undefined : parseSource(settingsLabel(workspace!), text);
   const base = overlay === undefined ? undefined : checkOverlay(overlay).extends;
   const shared = base === undefined || base === SHARED_BASE ? await readShared(configRoot) : undefined;
   if (base === SHARED_BASE && shared === undefined) {
@@ -716,7 +720,7 @@ export async function loadWorkflow(workspace: string, configRoot: string = confi
   }
   const named = [parseSource(`${templateId}.yaml`, templateText).value, shared?.value, overlay?.value].some(namesSkills) || (task?.overrides ?? []).some(({ field, value }) => field === 'skills' && (value as string[]).length > 0);
   const loaded = build(templateId, templateText, { shared, overlay }, task, workspace, members !== undefined && named ? await members() : undefined);
-  if (caps !== undefined) {
+  if (caps !== undefined && workspace !== undefined) {
     await checkRevisionCap({ shared, overlay }, workspace, configRoot, caps);
   }
   return loaded;

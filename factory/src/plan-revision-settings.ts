@@ -8,10 +8,12 @@
 // - model and effort: each the overlay's, else its setting's on its own (SF_CODEX_MODEL,
 //   SF_CODEX_EFFORT: the gate's Codex settings), else Codex's own config.
 // - force_majors: the entry's alone (false without it).
+// - skills: the settings files' list (TaskCheckPolicy.revisionSkills), none without one.
 // The revision acts only where the automatic checks run (SF_TASK_CHECK_AUTO on and the workspace's
 // plan check gate on) and the policy is enabled with a cap (revisionStance). The Workflow page shows
 // the same values with their sources (sourcedRevisionPolicy).
 import type { CodexEffort } from './config.js';
+import type { SkillList } from './planning-skills.js';
 import type { Workspace } from './registry.js';
 import type { CheckGate } from './task-check-settings.js';
 import type { CodexCheckSettings } from './task-check-codex.js';
@@ -55,14 +57,15 @@ export function sourcedRevisionPolicy(
 }
 
 // The revision's policy as the service goes by it: enabled, the cap (rounds; undefined: none known),
-// forceMajors (workspaces.json's force_majors) and the Codex fields the overlay states (undefined:
-// inherited).
+// forceMajors (workspaces.json's force_majors), the Codex fields the overlay states (undefined:
+// inherited) and the list of skills (absent without one).
 export interface RevisionPolicy {
   enabled: boolean;
   rounds: number | undefined;
   forceMajors: boolean;
   model: string | undefined;
   effort: CodexEffort | undefined;
+  skills?: SkillList;
 }
 
 // The policy of a workspace from its overlay's patch and its entry's plan_revision.
@@ -72,11 +75,12 @@ export function revisionPolicy(patch: PlanRevisionPatch | undefined, registry: W
 }
 
 // The Codex settings one revision runs with: the gate's (base: its executable, timeout and token
-// cap), its model and effort each the policy's when the overlay states it. The plan check's
-// overlay markers (CodexCheckSettings.overlay) are left out: a revision records no source.
-export function revisionCodexSettings(base: CodexCheckSettings, policy: Pick<RevisionPolicy, 'model' | 'effort'>): CodexCheckSettings {
-  const { overlay: _overlay, ...rest } = base;
-  return { ...rest, model: policy.model ?? base.model, effort: policy.effort ?? base.effort };
+// cap), its model and effort each the policy's when the overlay states it, and the policy's skills. The
+// plan check's overlay markers and skills (CodexCheckSettings.overlay, .skills) are left out: a revision
+// records no source and has a list of its own.
+export function revisionCodexSettings(base: CodexCheckSettings, policy: Pick<RevisionPolicy, 'model' | 'effort' | 'skills'>): CodexCheckSettings {
+  const { overlay: _overlay, skills: _skills, ...rest } = base;
+  return { ...rest, model: policy.model ?? base.model, effort: policy.effort ?? base.effort, ...(policy.skills !== undefined ? { skills: policy.skills } : {}) };
 }
 
 // What the revision may do in a workspace now: checks, whether the automatic checks run (on: the
@@ -94,7 +98,8 @@ export function revisionStance(enabled: boolean, gate: CheckGate, workspace: Pic
   if (gate.kind === 'invalid') {
     return { checks: 'invalid', policy: undefined, acts: false };
   }
-  const policy = revisionPolicy(gate.policy.revisionPatch, workspace.planRevision);
+  const { revisionPatch, revisionSkills } = gate.policy;
+  const policy: RevisionPolicy = { ...revisionPolicy(revisionPatch, workspace.planRevision), ...(revisionSkills !== undefined ? { skills: revisionSkills } : {}) };
   const checks = enabled && gate.kind === 'on' ? 'on' : 'off';
   return { checks, policy, acts: checks === 'on' && policy.enabled && policy.rounds !== undefined };
 }

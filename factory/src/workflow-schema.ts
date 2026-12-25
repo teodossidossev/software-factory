@@ -395,12 +395,13 @@ const planningSchema = planningOf(stageSchema);
 // the template's task_check stage: whether the automatic checks run (enabled; true when omitted), who
 // checks (executor: Claude, Codex or both, Claude leading; omitted: Claude, with Codex beside it as
 // SF_TASK_CHECK_CODEX and the Task's author decide) and each provider's model and effort (an omitted
-// one inherits its setting: SF_REVIEW_MODEL, SF_REVIEW_EFFORT, SF_CODEX_MODEL, SF_CODEX_EFFORT).
+// one inherits its setting: SF_REVIEW_MODEL, SF_REVIEW_EFFORT, SF_CODEX_MODEL, SF_CODEX_EFFORT) and
+// its skills (installed skills' names, each once; omitted: those of the role task_check; empty: none).
 // src/task-check-settings.ts reads it.
 export const TASK_CHECK_STAGE = 'task_check';
 export const TASK_CHECK_EXECUTORS = ['claude', 'codex', 'both'] as const;
 export type TaskCheckExecutor = (typeof TASK_CHECK_EXECUTORS)[number];
-const provider = <E extends readonly [string, ...string[]]>(efforts: E) => z.strictObject({ model: z.string().regex(MODEL_PATTERN).optional(), effort: z.enum(efforts).optional() });
+const provider = <E extends readonly [string, ...string[]]>(efforts: E) => z.strictObject({ model: z.string().regex(MODEL_PATTERN).optional(), effort: z.enum(efforts).optional(), skills: skills.optional() });
 const taskCheckPolicyFields = {
   enabled: z.boolean().optional(),
   executor: z.enum(TASK_CHECK_EXECUTORS).optional(),
@@ -414,9 +415,10 @@ export type TaskCheckPolicyInput = z.output<typeof taskCheckPolicySchema>;
 // The plan revision's patch, set by a workspace overlay's planning.plan_revision and merged onto the
 // template's plan_revision stage: whether the revision runs (enabled; omitted: whether the
 // workspace's workspaces.json entry has plan_revision), who revises (executor: Codex only), its
-// model and effort (an omitted one inherits SF_CODEX_MODEL, SF_CODEX_EFFORT on its own) and the
-// rounds, 1 to MAX_REVISION_ROUNDS (omitted: workspaces.json's plan_revision.rounds). force_majors
-// stays in workspaces.json alone. src/plan-revision-settings.ts reads it.
+// model and effort (an omitted one inherits SF_CODEX_MODEL, SF_CODEX_EFFORT on its own), the
+// rounds, 1 to MAX_REVISION_ROUNDS (omitted: workspaces.json's plan_revision.rounds) and its skills
+// (omitted or empty: none). force_majors stays in workspaces.json alone.
+// src/plan-revision-settings.ts reads it.
 export const PLAN_REVISION_STAGE = 'plan_revision';
 export const PLAN_REVISION_EXECUTORS = ['codex'] as const;
 const planRevisionPolicyFields = {
@@ -425,6 +427,7 @@ const planRevisionPolicyFields = {
   model: z.string().regex(MODEL_PATTERN).optional(),
   effort: z.enum(CODEX_EFFORTS).optional(),
   rounds: z.int().min(1).max(MAX_REVISION_ROUNDS).optional(),
+  skills: skills.optional(),
 };
 export const PLAN_REVISION_POLICY_FIELDS = Object.keys(planRevisionPolicyFields) as ReadonlyArray<keyof typeof planRevisionPolicyFields>;
 const planRevisionPolicySchema = z.strictObject(planRevisionPolicyFields);
@@ -455,19 +458,29 @@ const requestPolicyFields = { planning_source: z.enum(PLANNING_SOURCES).optional
 export const REQUEST_POLICY_FIELDS = Object.keys(requestPolicyFields) as ReadonlyArray<keyof typeof requestPolicyFields>;
 const requestPolicySchema = z.strictObject(requestPolicyFields);
 
+// The planner's skills, set by a workspace overlay's planning.planner_session and merged onto the
+// template's planner_session stage: installed skills' names, each once (omitted: those of the role
+// planner; empty: none). src/planning-skills.ts reads them, for the planning copy the workspace's
+// and for ChatGPT, which knows no workspace, the shared settings file's.
+export const PLANNER_SESSION_STAGE = 'planner_session';
+const plannerSessionPolicyFields = { skills: skills.optional() };
+export const PLANNER_SESSION_POLICY_FIELDS = Object.keys(plannerSessionPolicyFields) as ReadonlyArray<keyof typeof plannerSessionPolicyFields>;
+const plannerSessionPolicySchema = z.strictObject(plannerSessionPolicyFields);
+
 // The policy fields each planning stage may carry once an overlay merged them in; any other stage
 // carries none.
 const STAGE_POLICY_FIELDS: Readonly<Record<string, readonly string[]>> = {
   [TASK_CHECK_STAGE]: TASK_CHECK_POLICY_FIELDS, [PLAN_REVISION_STAGE]: PLAN_REVISION_POLICY_FIELDS, [APPROVAL_STAGE]: APPROVAL_POLICY_FIELDS, [REQUEST_STAGE]: REQUEST_POLICY_FIELDS,
+  [PLANNER_SESSION_STAGE]: PLANNER_SESSION_POLICY_FIELDS,
 };
-const ALL_POLICY_FIELDS = [...new Set([...TASK_CHECK_POLICY_FIELDS, ...PLAN_REVISION_POLICY_FIELDS, ...APPROVAL_POLICY_FIELDS, ...REQUEST_POLICY_FIELDS])];
+const ALL_POLICY_FIELDS = [...new Set(Object.values(STAGE_POLICY_FIELDS).flat())];
 
-// An effective planning stage: a declared one, and on the task_check, plan_revision, approval and
-// request stages alone the policy fields the overlay merged in (each elsewhere an unknown field; the
-// plan revision's executor Codex only).
+// An effective planning stage: a declared one, and on the task_check, plan_revision, approval,
+// request and planner_session stages alone the policy fields the overlay merged in (each elsewhere an
+// unknown field; the plan revision's executor Codex only).
 const effectiveStageSchema = stageSchema.extend({
   ...taskCheckPolicyFields, model: planRevisionPolicyFields.model, effort: planRevisionPolicyFields.effort, rounds: planRevisionPolicyFields.rounds, mode: approvalPolicyFields.mode,
-  planning_source: requestPolicyFields.planning_source,
+  planning_source: requestPolicyFields.planning_source, skills: plannerSessionPolicyFields.skills,
 })
   .superRefine((value, context) => {
     const allowed = Object.hasOwn(STAGE_POLICY_FIELDS, value.id) ? STAGE_POLICY_FIELDS[value.id]! : [];
@@ -485,7 +498,7 @@ export type Planning = z.output<ReturnType<typeof planningOf<typeof effectiveSta
 
 // The fields only a template may hold, by their path; an overlay's are refused as template-only
 // (src/workflow.ts): planning's own fields, beside the plan check's policy, the plan revision's
-// patch, the plan approval's mode and the plan source an overlay may set.
+// patch, the plan approval's mode, the plan source and the planner's skills an overlay may set.
 export const TEMPLATE_ONLY_FIELDS: readonly string[] = ['planning.note', 'planning.stages'];
 
 export const templateSchema = z.strictObject({
@@ -512,6 +525,7 @@ export const overlaySchema = z.strictObject({
   bindings: bindings.optional(),
   planning: z.strictObject({
     task_check: taskCheckPolicySchema.optional(), plan_revision: planRevisionPolicySchema.optional(), approval: approvalPolicySchema.optional(), request: requestPolicySchema.optional(),
+    planner_session: plannerSessionPolicySchema.optional(),
   }).optional(),
   steps: z.record(id, patch).optional(),
   insert_after: z.array(z.strictObject({ after: id, step: stepSchema })).optional(),
@@ -526,8 +540,9 @@ export const overlaySchema = z.strictObject({
 // The effective workflow (a template with its overlay and a Task's overrides merged, or a job's
 // snapshot read back): the template's shape, with the plan check's policy allowed on the task_check
 // planning stage alone, the plan revision's patch on the plan_revision stage alone, the plan
-// approval's mode on the approval stage alone and the plan source on the request stage alone; and a
-// preview on a builtin handover step alone (previewProblems).
+// approval's mode on the approval stage alone, the plan source on the request stage alone and the
+// planner's skills on the planner_session stage alone; and a preview on a builtin handover step alone
+// (previewProblems).
 const effectiveOf = (flow: typeof effectiveGroupSchema) => templateSchema.extend({ planning: planningOf(effectiveStageSchema).optional(), flow }).superRefine((value, context) => {
   for (const problem of previewProblems(value)) {
     context.addIssue({ code: 'custom', ...problem });

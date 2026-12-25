@@ -22,7 +22,6 @@ import type { WorkflowPorts } from './workflow-dispatch-recovery.js';
 import { onWorkflow } from './workflow-landing-recovery.js';
 import { guardedChange, refuseAtHookStop } from './workflow-hook-holds.js';
 import { quickFixLimits } from './workflow-step-model.js';
-import { refuseConflictHold } from '../turn-admission.js';
 import { sayEvidence } from './continuation-effects.js';
 import { journaledEvent, journaledJobWrite, journaledLedger, journalOf } from './continuation-journal.js';
 import { planSay, recordSay, recordSettle } from '../user-actions.js';
@@ -137,7 +136,6 @@ export class UserTurns {
       throw new FactoryError('invalid_state', `sf say needs working, awaiting_review, needs_human, ready_for_human_review or handed_over; the job is ${job.state}.`);
     }
     refuseAtHookStop(job); // a failed hook takes no message: Restart or Abort
-    refuseConflictHold(job); // nor a hold of Commit's conflict turn (turn-admission.ts)
     if (job.state === 'handed_over' && !asked) {
       this.#peers.handover.checkHandedOverJob(job, 'sf say');
     }
@@ -183,9 +181,7 @@ export class UserTurns {
     if (reopens !== undefined && journalOf({ workspace: workspaceName, ticket }) === undefined) {
       throw new FactoryError('invalid_state', 'The run is on the classic engine now. Nothing was changed. Send sf settle again.');
     }
-    const held = await this.#store.jobs.read(workspaceName, ticket);
-    refuseConflictHold(held); // checked again as the runner takes it: a queued Go on or Say neither pins the run nor starts work
-    const retry = (await heldPreparation(this.#store.jobs, held, message)) ? this.#peers.mr.retryMrInRunner : undefined;
+    const retry = (await heldPreparation(this.#store.jobs, await this.#store.jobs.read(workspaceName, ticket), message)) ? this.#peers.mr.retryMrInRunner : undefined;
     return retry === undefined ? this.#userTurn(workspaceName, ticket, message, false, reopens) : { ...(await retry.call(this.#peers.mr, workspaceName, ticket)), queued: false };
   }
 
@@ -231,8 +227,8 @@ export class UserTurns {
       const { worktree } = free;
       const checkFree = (): Promise<void> => checkBranchFree(workspace.workCheckout, worktree, free.branch, ticket);
       // A rebase of the factory's own that a cut of MR preparation left goes first on a run of the workflow engine: the turn
-      // starts on the branch. The classic engine's and the conflict turn's are continued at the turn's end.
-      const abortsLeft = job.state === 'needs_human' && !job.mr_conflict_turn && onWorkflow(this.#holdPorts(), job);
+      // starts on the branch. The classic engine's is continued at the turn's end.
+      const abortsLeft = job.state === 'needs_human' && onWorkflow(this.#holdPorts(), job);
       await this.#locks.gitLocked(workspaceName, async () => {
         await checkFree();
         if (abortsLeft && worktree !== null && (await exists(worktree)) && (await abortLeftRebase(worktree))) await checkFree(); // the first check says nothing of a worktree in a rebase

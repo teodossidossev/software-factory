@@ -695,7 +695,7 @@ const STOPS: Array<[string, Record<string, unknown>, Record<string, unknown>, 'Y
   ['sandbox_unavailable', {}, {}, 'Stopped', "The Implementer's sandbox could not start: The first line. Fix it on this machine, then tell it to go on.", /^The first line\.\nThe second line\.$/, ['Tell it to go on', 'Abort…']],
   ['publish_failed', {}, {}, 'Stopped', 'The factory could not publish the Report and Patch of iteration 2. Tell it to go on to try again.', /^$/, ['Tell it to go on', 'Abort…']],
   ['mr_conflict', { base: 'develop', message: 'The rebase had conflicts in a.ts, lib/b.ts; the Implementer left markers. The rebase was aborted.' }, {}, 'Stopped',
-    'The rebase onto develop conflicts and the Implementer could not resolve it. Tell it how, or abort.', /^a\.tslib\/b\.ts$/, ['Tell it how', 'Abort…']],
+    'The change conflicts with develop. Tell the Implementer how to go on, or abort.', /^a\.tslib\/b\.ts$/, ['Tell it how', 'Abort…']],
   ['mr_text_missing', {}, {}, 'Stopped', "The Implementer's MR text is missing or breaks a rule: The first line. Tell it to write it again.", /^The first line\.\nThe second line\.$/, ['Send', 'Abort…']],
   ['mr_text_invalid', {}, {}, 'Stopped', "The Implementer's MR text is missing or breaks a rule: The first line. Tell it to write it again.", /^The first line\./, ['Send', 'Abort…']],
   ['mr_empty', {}, {}, 'Stopped', 'The reviewed change has nothing to commit against main. Tell the Implementer what is missing, or abort.', /^$/, ['Send', 'Abort…']],

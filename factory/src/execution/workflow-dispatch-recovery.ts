@@ -47,7 +47,7 @@ import { pinClassic, pinGuardFix } from './workflow-pin.js';
 import { BudgetRefusal, budgetOf } from '../workflow-checkpoint-budget.js';
 import { budgetStopNow, publishBudgetNotes, publishBudgetStop, publishBudgetWarning, refuseOverBudget, replayBudgetNotes } from './workflow-budget.js';
 import { settleActive } from './workflow-sessions.js';
-import { neverSent, ranInSession, toldWhole } from './workflow-guard-fix.js';
+import { enterReview, neverSent, ranInSession, toldWhole } from './workflow-guard-fix.js';
 import { evaluateSequential, type CommandKind, type WorkflowDecision } from '../workflow-evaluator.js';
 import { contextOf, recoverWorkflow, sessionUsable } from '../workflow-recovery.js';
 import { baselineRecovery, recoveredE2eStop, replaceUnfinished, workflowRetryOf } from './e2e-baseline.js';
@@ -75,8 +75,6 @@ import { visualOutcome } from './workflow-visual.js';
 import { commitDue, dismissedToCommit, replayTriage } from './workflow-last-review-triage.js';
 import { decisionContinuations, type SettlementAdapters, type SettlementContinuations } from './workflow-dispute-settlement.js';
 import { resumeSettlements } from './workflow-settlement-handoff.js';
-import { conflictPickup, enterReview } from './workflow-commit-conflict.js';
-import { refuseConflictHold } from '../turn-admission.js';
 import { atHeldReview, heldReviewReplay, pickUpReview, settledOrRenewed } from './workflow-design-proof.js';
 import type { HeldCommand } from './agent-holds.js';
 
@@ -253,12 +251,6 @@ export class WorkflowRecovery implements WorkflowSide {
   async recover(): Promise<void> {
     this.#replayed = false;
     this.#batchReplayed = false;
-    // A rebase conflict's rollback record at Commit left behind: the recovery stop, before any replay or pin (workflow-commit-conflict.ts).
-    const conflicted = await this.#ports.locks.locked(async () => {
-      const job = await this.#workflowJob();
-      return job !== undefined && (await conflictPickup(this.#ports, job));
-    });
-    if (conflicted) return;
     this.#recovering = true;
     this.#leftHold = false;
     // Off an agent's hold by a consumed Retry (heldStep), a message that waited there is sent by a second pass.
@@ -484,9 +476,7 @@ export class WorkflowRecovery implements WorkflowSide {
 
   // Send while the data is invalid refuses (workflow_recovery_invalid), after a pending decision's.
   // Send past the frozen budget refuses too (a cost stop is Stop-only: src/execution/workflow-budget.ts's refuseOverBudget).
-  // A hold of Commit's conflict turn refuses first, with its own words, before any budget or recovery check (turn-admission.ts).
-  async checkSend(job: Job): Promise<void> {
-    refuseConflictHold(job);
+  checkSend(job: Job): Promise<void> {
     return lockedJob(this.#ports.locks, { workspace: job.workspace, ticket: job.ticket }, async () => {
       const recovery = await validateRecovery(this.#ports, job);
       await refuseOverBudget(this.#store.jobs, job, recovery.snapshot, recovery.checkpoint);

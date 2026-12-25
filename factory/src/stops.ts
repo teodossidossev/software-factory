@@ -183,17 +183,6 @@ export function canonicalStop(code: string | null | undefined, message: string |
   return Object.hasOwn(STOPS, code) ? (code as StopCode) : (ALIASES.get(code) ?? 'other');
 }
 
-// The holds of a rebase conflict's resolution at a workflow run's Commit (src/execution/workflow-commit-conflict.ts):
-// its turn's sandbox refusal, its failed sign-in, and the recovery stop of a conflict record left behind. Each is
-// told by its persisted words, which end with CONFLICT_HOLD_TAIL, so it stays one after the record's cleanup:
-// only Restart and Abort go on (src/turn-admission.ts refuses Go on, Say and Retry with CONFLICT_HOLD_REFUSAL).
-export const CONFLICT_HOLD_TAIL = 'Restart or Abort the job.';
-export const CONFLICT_HOLD_REFUSAL = 'Conflict resolution is stopped. Restart or Abort the job.';
-const CONFLICT_HOLD_CODES: readonly string[] = ['sandbox_unavailable', 'workflow_auth_refresh_required', 'workflow_recovery_invalid'];
-export const conflictHoldMessage = (words: string): string => `${words} ${CONFLICT_HOLD_TAIL}`;
-export const conflictHold = (job: Pick<Job, 'state' | 'error'>): boolean =>
-  job.state === 'needs_human' && CONFLICT_HOLD_CODES.includes(job.error?.code ?? '') && (job.error?.message ?? '').endsWith(` ${CONFLICT_HOLD_TAIL}`);
-
 // The hold of a delivery without its design proof: only Restart and Abort go on, a prepared commit or not.
 export const DESIGN_HOLD_REFUSAL = 'Delivery needs a passing design proof. Restart or Abort the job.';
 export const designHold = (job: Pick<Job, 'state' | 'error'>): boolean => job.state === 'needs_human' && job.error?.code === 'design_proof_required';
@@ -350,7 +339,7 @@ function acceptable(job: Job, facts: JobFacts, now: Date): boolean {
 // no reviewer saw.
 function retryable(job: Job, now: Date): boolean {
   const stop = stopRowOf(job, now);
-  return stop !== null && stop.row.actions.some((candidate) => candidate.id === 'retry') && job.mr_conflict_turn !== true && !conflictHold(job);
+  return stop !== null && stop.row.actions.some((candidate) => candidate.id === 'retry') && job.mr_conflict_turn !== true;
 }
 
 function holds(precondition: Precondition, job: Job, facts: JobFacts, now: Date): boolean {
@@ -405,9 +394,6 @@ function availabilityOf(id: ActionId, job: Job, facts: JobFacts, now: Date): str
   // In working a message goes into the turn that runs, but "Go on." (goon) is refused.
   if (id === 'goon' && job.state === 'working' && facts.engine === 'workflow') {
     return WORKING_GOON_REASON;
-  }
-  if ((id === 'say' || id === 'goon' || id === 'retry') && conflictHold(job)) {
-    return CONFLICT_HOLD_REFUSAL;
   }
   if (DESIGN_HOLD_OFF.includes(id) && designHold(job)) {
     return DESIGN_HOLD_REFUSAL;
@@ -526,7 +512,6 @@ function shownActions(job: Job, facts: JobFacts, now: Date): { list: Listed[]; p
       // Its other actions are in the hand-over panel; Abort is listed for the header's Job menu.
       return { list: [toListed(ABORT)], primary: false };
     case 'needs_human': {
-      if (conflictHold(job)) return { list: [toListed(RESTART), toListed(ABORT)], primary: true };
       const stop = stopRowOf(job, now)!;
       return { list: engineActions(stop.code, stop.row.actions, facts.engine).filter((candidate) => holds(candidate.precondition, job, facts, now)).map(toListed), primary: true };
     }

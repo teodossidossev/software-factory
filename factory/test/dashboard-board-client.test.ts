@@ -386,9 +386,6 @@ test('board client: a Needs you card: the ring dot, how long it waits, what it w
     job('M', 'needs_human', { error: { code: 'max_turns', message: 'x' }, turn_limit: turnLine }),
     job('E', 'needs_human', { error: { code: 'gate_failed', message: 'x' } }),
     job('Q', 'needs_human', { error: { code: 'implementer_question', message: 'x' } }),
-    // The holds of a rebase conflict's turn at Commit: their saved instructions, Restart or Abort.
-    job('CS', 'needs_human', { error: { code: 'sandbox_unavailable', message: 'The workflow agent sandbox could not start: bubblewrap (bwrap) is not installed. Restart or Abort the job.' } }),
-    job('CA', 'needs_human', { error: { code: 'workflow_auth_refresh_required', message: 'Sign in to the agent on this machine before restarting. Restart or Abort the job.' } }),
     // A suggestion an older server still sent: the card draws nothing of it (SF-427).
     job('S', 'needs_human', { error: { code: 'max_turns', message: 'x' }, ...planner('chatgpt', null, { suggestion: { note, sha256: 'a'.repeat(64), at: minutesAgo(2) } }) }),
     job('R', 'ready_for_human_review', { handoff_skipped: { message: 'The checkout has changes.' } }),
@@ -414,8 +411,6 @@ test('board client: a Needs you card: the ring dot, how long it waits, what it w
   assert.deepEqual(next('app/M'), ['say ask', 'Turn limit reached', ['Open the decision'], { open: 'app/M', focus: 'composer', screen: undefined }]);
   assert.deepEqual(next('app/E'), ['say err', 'Codex gate gave no verdict', ['Restart or archive'], { open: 'app/E', focus: 'composer', screen: undefined }]);
   assert.deepEqual(next('app/Q').slice(0, 3), ['say ask', 'The Implementer waits for your answer.', ['Open the decision']]);
-  assert.deepEqual(next('app/CS'), ['say err', 'The workflow agent sandbox could not start: bubblewrap (bwrap) is not installed. Restart or Abort the job.', ['Restart or abort'], { open: 'app/CS', focus: 'composer', screen: undefined }]);
-  assert.deepEqual(next('app/CA'), ['say err', 'Sign in to the agent on this machine before restarting. Restart or Abort the job.', ['Restart or abort'], { open: 'app/CA', focus: 'composer', screen: undefined }]);
   assert.deepEqual(next('app/R'), ['say ready', 'Reviews are clean and the MR text is written.', ['Review'], { open: 'app/R', focus: undefined, screen: 'mr' }]);
   assert.deepEqual(next('app/H'), ['say ready', 'In your checkout. Review it there and push when you are ready.', ['View merge request'], { open: 'app/H', focus: undefined, screen: 'mr' }]);
   assert.deepEqual(next('app/F'), ['say err', 'Failed: it broke', ['Restart or archive'], { open: 'app/F', focus: 'composer', screen: undefined }]);
@@ -563,7 +558,7 @@ test('board client: a stop of a workspace\'s own step (the message ownStepFailed
     ['gate_failed', ownStepFailed('human_review', 'x'), 'Codex gate gave no verdict', 'Decide'],
   ];
   const page = await openBoard(messages.map(([code, message], index) => job(`O-${index}`, 'needs_human', { error: { code, message } })), []);
-  // The card shows the reason; the words of the button come from the script itself, which the board draws for a held conflict only.
+  // The card shows the reason; the words of the button, which the board does not draw, come from the script itself.
   const words = (await readScripts()).filter(({ file }) => file === 'workflow-planning.js' || file === 'stop-words.js').map(({ source }) => source);
   assert.equal(words.length, 2);
   const buttonOf = runInNewContext(`${words.map((source) => source.replace(/^\s*(['"])use strict\1;/mu, '')).join('\n')}\n(code, message) => stopEntry(code, message).button({})`, {}) as (code: string, message: string) => string;
@@ -1685,7 +1680,7 @@ test('board client: the job page says the sentence of the stop with the numbers 
     [{ error: { code: 'review_failed', message: ownStepFailed('human_review', 'It timed out.') }, iteration: 2 }, 'The step Human review could not run on iteration 2. Retry it, or send a message to go on without it'],
     [{ error: { code: 'session_failed', message: "You've hit your limit · resets 3am (Europe/Sofia)" } }, 'The Claude usage limit was reached; it resets at 3am (Europe/Sofia). Tell the Implementer to go on after that'],
     [{ error: { code: 'turn_failed', message: 'The turn ended with error_during_execution.\nstack' } }, "The Implementer's session failed: The turn ended with error_during_execution. Tell it to go on, or restart"],
-    [{ error: { code: 'mr_conflict', message: 'x' }, base: 'develop' }, 'The rebase onto develop conflicts and the Implementer could not resolve it. Tell it how, or abort'],
+    [{ error: { code: 'mr_conflict', message: 'x' }, base: 'develop' }, 'The change conflicts with develop. Tell the Implementer how to go on, or abort'],
     [{ error: { code: 'mr_push_failed', message: 'rejected\nhint' } }, 'The push of S-demo failed: rejected. Fix the cause, then push again'],
     [{ error: { code: 'odd_code', message: 'Something odd.' } }, 'The job stopped: Something odd. Tell the Implementer what to do, or abort'],
   ];

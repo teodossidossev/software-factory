@@ -29,9 +29,6 @@ import { carryingDecisions, pickUpHeld, restoreDecisionHold } from './workflow-d
 import { publishHookStop } from './workflow-hook-holds.js';
 import { interruptDelivery } from './workflow-pin.js';
 import type { Admit } from './workflow-batch-admission.js';
-import { conflictPickup, conflictRecorded } from './workflow-commit-conflict.js';
-import { tryLock } from '../pid-lock.js';
-import { lockPath } from '../runner.js';
 import { pendingGuardFix } from './continuation-effects.js';
 import { commitDue } from './workflow-last-review-triage.js';
 import { guardedRetryAt } from './workflow-guarded-retry.js';
@@ -155,8 +152,7 @@ async function runnersGuardFix(ports: WorkflowPorts, job: Job): Promise<boolean>
 
 // sf serve's pickup of a workflow job at its start or catch-up (StartPart's recover and
 // ensureResumable), before the classic handling: a job a live runner owns is left alone, and so is a
-// classic one; one whose rebase conflict record at Commit is left behind stops at once, in any state
-// (src/execution/workflow-commit-conflict.ts's conflictPickup); a paused or parked one (validated on Resume or the reset) and one not running; a
+// classic one, a paused or parked one (validated on Resume or the reset) and one not running; a
 // running one whose recovery data is invalid stops (undefined: handled). Otherwise the job the
 // classic handling goes on with, since the classic parts run the steps: a valid job's mirror of its
 // checkpoint's superseded that a crash lost is repaired; a failed hook's durable stop is published
@@ -173,11 +169,6 @@ export async function servePickup(ports: WorkflowPorts, job: Job, owned: boolean
   }
   if (owned || runEngine(ports.settings.engine ?? jobEngine, job) !== 'workflow') {
     return job;
-  }
-  // A rebase conflict's rollback record at Commit left behind: the recovery stop, record and worktree kept, before any pin or replay.
-  const conflict = await servedConflict(ports, job);
-  if (conflict !== 'none') {
-    return conflict === 'stopped' ? undefined : job;
   }
   if (job.handover !== undefined && job.handover.step !== null) {
     return interruptDelivery(ports, job);
@@ -216,26 +207,6 @@ export async function servePickup(ports: WorkflowPorts, job: Job, owned: boolean
   const cursor = checkpoint?.position.stepId;
   const workflow = (await readVerifiedSnapshot(ports.store.jobs.dir(job.workspace, job.ticket)))?.payload.workflow;
   return job.state === 'preparing_mr' && cursor !== undefined && workflow !== undefined && isDeliveryStep(workflow, cursor) ? interruptDelivery(ports, job) : job;
-}
-
-// sf serve's side of conflictPickup: a job whose folder holds a conflict record is stopped as the owner of its runner lock
-// (the checkpoint is the runner's), the job read again under it (still the same run); a lock a live runner holds leaves
-// the job to that runner's own pickup (owned). none: no record.
-async function servedConflict(ports: WorkflowPorts, job: Job): Promise<'none' | 'stopped' | 'owned'> {
-  const dir = ports.store.jobs.dir(job.workspace, job.ticket);
-  if (!(await conflictRecorded(dir))) {
-    return 'none';
-  }
-  const taken = await tryLock(lockPath(dir));
-  if ('owner' in taken) {
-    return 'owned';
-  }
-  try {
-    const current = await ports.store.jobs.read(job.workspace, job.ticket);
-    return current !== undefined && current.created_at === job.created_at && (await conflictPickup(ports, current)) ? 'stopped' : 'none';
-  } finally {
-    await taken.held.release();
-  }
 }
 
 // Whether sf serve hands a working or preparing_mr job with no runner to a runner that replays it,

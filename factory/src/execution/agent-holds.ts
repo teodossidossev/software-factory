@@ -239,7 +239,7 @@ export async function refusalProved(jobDir: string, request: WorkflowDecisionReq
 
 // The refusal record of a launch, written once (atomically, no symbolic link on the way) in the job's
 // folder: its job-relative path and the SHA-256 of its bytes. The same refusal writes the same bytes.
-export async function recordSandboxRefusal(jobDir: string, refusal: SandboxRefusal): Promise<{ path: string; sha256: string }> {
+async function recordSandboxRefusal(jobDir: string, refusal: SandboxRefusal): Promise<{ path: string; sha256: string }> {
   if (!LAUNCH_ID.test(refusal.launch_id)) {
     throw new FactoryError('invalid_input', 'A refusal record needs its launch ID.');
   }

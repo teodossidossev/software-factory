@@ -24,8 +24,6 @@ export interface Queued {
   launch?: string | undefined;
   // The image blocks sent after the prompt text; a continuation has none.
   images?: ImageRef[] | undefined;
-  // A turn its dequeue admits (sendAdmitted): it runs once, with no continuation and no resend.
-  admitted?: true;
   // Continuations sent before this prompt in its chain: 0 for a prompt sent, n for the nth continuation.
   continued: number;
   // Stalls before this prompt in its chain: 0 for a prompt sent, 1 once its instruction was resent.

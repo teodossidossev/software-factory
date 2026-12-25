@@ -88,16 +88,15 @@ export interface AttemptRecord {
   settled_sessions?: string[];
   // A failed e2e attempt's comparison with the job's frozen delivery target (src/workflow-e2e-baseline.ts).
   e2eBaseline?: E2eBaselineRecord;
-  // The Commit's rollback record (commit-conflict.json) bound to the attempt before it was written
-  // (src/execution/workflow-commit-conflict.ts): the SHA-256 of its bytes, so a changed record proves nothing.
+  // These three are only in an older checkpoint, whose Commit ran a turn of its own for a rebase conflict.
+  // Nothing writes them or acts on them; they are here so that such a checkpoint loads. The SHA-256 of
+  // the conflict's rollback record:
   conflict_record?: { sha256: string };
-  // The Commit's rebase conflict turn, stamped at its dequeue (src/turn-admission.ts): its role, the
-  // turn's id and start, the iteration its Implementer record carries (the source iteration's
-  // successor) and the workflow iteration (the checkpoint's counter) it ran at.
+  // The turn: its role, its id and start, the iteration its Implementer record carries and the workflow
+  // iteration (the checkpoint's counter) it ran at.
   turn_stamp?: TurnStamp;
-  // That turn's sandbox refusal from before its provider started, bound before the attempt settled
-  // (src/execution/workflow-commit-conflict.ts): the refusal record's job-relative path and SHA-256, and
-  // what it was bound to: the stamped turn, the Commit attempt, the snapshot and the workflow iteration.
+  // The turn's sandbox refusal from before its provider started: the refusal record's job-relative path
+  // and SHA-256, the turn, the Commit attempt, the snapshot and the workflow iteration.
   turn_refusal?: TurnRefusal;
   // The tree a Design review judges, recorded before its reviewer runs: the only one its proof may pass.
   design_tree?: string;
@@ -133,7 +132,7 @@ export interface DeliveredCommit {
   classic?: true;
 }
 
-// The sandbox refusal bound to a Commit's conflict turn (AttemptRecord.turn_refusal).
+// AttemptRecord.turn_refusal: only in an older checkpoint; nothing writes it.
 export interface TurnRefusal {
   path: string;
   sha256: string;
@@ -143,7 +142,7 @@ export interface TurnRefusal {
   iterations: number;
 }
 
-// The stamp of a Commit's rebase conflict turn (AttemptRecord.turn_stamp).
+// AttemptRecord.turn_stamp: only in an older checkpoint; nothing writes it.
 export interface TurnStamp {
   role: 'rebase';
   turn: string;

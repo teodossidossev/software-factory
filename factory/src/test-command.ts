@@ -160,8 +160,10 @@ export type TestsResult = { aborted: false; record: TestsRecord } | { aborted: t
 // merge a run on the merge tried (test_merged: ref and commit of the target, how it ended, and the
 // first line of a failure's reason; the run then goes on the worktree unless merged; with files,
 // the files in conflict, nothing runs and a Fix asks the Implementer to resolve them), waiting for
-// the test lane (holder: its holder), for a job that lands first or for GitHub (holder: GitHub),
-// running without the lane (reason: why it could not be taken), running on this machine although the
+// the test lane (holder: its holder), for a job that lands first (holder: the job and ", which lands
+// first"), for its turn on GitHub's machines (holder: the job that tests there and ", which tests on
+// GitHub first") or for GitHub (holder: GitHub), running without a lane (reason: which one could not be
+// taken, and why; one event for each lane), running on this machine although the
 // workspace's tests go to GitHub (reason: why), the run started (at the lane's grant, or as GitHub's
 // run is seen: github), and how it ended or the user's Accept of it (accepted_failing), with the last
 // lines of its output (tail); or a pass reused without a run (tests_reused: the tree and the run it

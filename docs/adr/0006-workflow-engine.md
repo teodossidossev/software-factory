@@ -398,6 +398,7 @@ On 2026-12-12, the user approved the Part 3 and Parts 4–5 splits and their rec
 > - **A change of `.github`.** It is tested on this machine, because it could change what the run on GitHub does and may do.
 > - **GitHub never stops a job.** Without a result, the tests run on this machine as they do without the line, and an event says why.
 > - **What stays on this machine.** The merge check, the e2e command, a Move's test, a run on the classic engine, and a test step with hooks.
+> - **One at a time.** A run takes all the machines that GitHub gives an account at once. So the runs of one factory take turns, with a lane of their own beside the one of this machine. In a workspace that lands its jobs by itself and tests on the merge, the next job then tests on a main with the change of the one before it.
 
 > Amendment 2026-12-25: The factory installs what it has landed (SF-557, coordinator default).
 >

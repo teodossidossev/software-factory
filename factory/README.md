@@ -841,7 +841,7 @@ relative one is one warning at start, and the dashboard then shows none.
 | `SF_GATE_MAX_TOKENS` | `5000000` | The gate's token budget for every started 2,000 changed lines of the job's change at the reviewed iteration (its `meta.json` files; at least once; once when they cannot be read): input plus output tokens of all its gate runs (the job's `gate_tokens`). A change of up to 2,000 lines gets this, one of 2,001 to 4,000 twice this. A gate does not start at the budget, and a run that goes over it is not applied (`gate_budget`, job `needs_human`). A message at the stop starts the count again from the tokens used so far. A job whose Task says `important: true` is never stopped by it. |
 | `SF_GATE_TIMEOUT_MS` | `900000` | How long one gate run may take; then SIGTERM, and SIGKILL 5 s later (`gate_failed`). |
 | `SF_TEST_TIMEOUT_MS` | `1800000` (30 min) | How long one run of a workspace's `test_command` may take (SF-128, section MR preparation), 1 to 14400000 (4 h), by the clock, the time the machine sleeps included (SF-152), counted from the grant of the test lane (the sandbox's preparation counts, the wait for the lane does not); then its process group is killed with SIGKILL and the run failed (a Tests Fix that names the timeout). |
-| `SF_TEST_LANE` | `on` | The machine-wide test lane (SF-348, `src/test-lane.ts`), `on` or `off`; empty is `on`, anything else refuses to start (`invalid_config`). `on`: one test suite at a time on this machine. MR preparation's runs of `test_command` and the merge checks before `sf mr merge` take turns, and a waiting merge check goes first. A job that waits says so in its Stream (`tests: waits for the test lane, held by <holder>`). Your own scripts join the lane with `flock ~/.local/state/software-factory/test-lane.lock <command>`. `off`: every run starts at once. Without a usable `flock` (util-linux 2.38 or later) the runs go on without the lane and say so in the Stream. The e2e command keeps its own lock. |
+| `SF_TEST_LANE` | `on` | The test lanes (SF-348, `src/test-lane.ts`), `on` or `off`; empty is `on`, anything else refuses to start (`invalid_config`). `on`: one test suite at a time on this machine, and one at a time on GitHub's machines (`run_on: github`), each in a lane of its own. MR preparation's runs of `test_command` and the merge checks before `sf mr merge` take turns on this machine, and a waiting merge check goes first. The runs that go to GitHub take turns there, those of all workspaces together. A job that waits says so in its Stream (`tests: waits for the test lane, held by <holder>`, or `tests: waits for <holder>, which tests on GitHub first`). Your own scripts join the lane of this machine with `flock ~/.local/state/software-factory/test-lane.lock <command>`. `off`: every run starts at once, here and on GitHub. Without a usable `flock` (util-linux 2.38 or later) the runs go on without a lane and say so in the Stream. The e2e command keeps its own lock. |
 | `SF_E2E_TIMEOUT_MS` | `1800000` (30 min) | How long one run of a workspace's `e2e_command` may take (SF-326, section MR preparation), 1 to 14400000 (4 h), by the clock, the time the machine sleeps included, counted from the grant of the e2e lock (the port checks and the sandbox's preparation count, the wait for the lock does not); then its process group is killed with SIGKILL and the run failed (an E2E Fix that names the timeout). For example `SF_E2E_TIMEOUT_MS=3600000` gives each run an hour. |
 | `SF_TEST_HEAP_MB` | `4096` | Node's old-space heap in MB in each run of a workspace's `test_command` and `e2e_command` (SF-410, section MR preparation): `--max-old-space-size=<MB>` appended to the run's `NODE_OPTIONS`; 1 to 100000 (digits only), empty is `4096`, `off` adds nothing. Read by each run from the environment of the process that runs it; neither it nor the factory's own `NODE_OPTIONS` reaches the sandbox. An invalid value makes the run `unavailable` with its message. A failed run whose output has Node's `FATAL ERROR: … JavaScript heap out of memory` line gets the reason "Node heap limit reached"; after it an e2e run probes its ports again as after a failure without a reason, and a port that stopped answering makes it `unavailable` as before. |
 | `SF_SERVICE_MEMORY_MAX` | `75%` | `MemoryMax=` of the service's `memory.conf` drop-in (SF-410, section Service): `off` (no `MemoryMax=` line), a whole percentage `1%` to `100%`, or a positive number of bytes with an optional uppercase binary suffix `K`, `M`, `G` or `T`, at most 9007199254740991 bytes; empty is `75%`; written as given (`48G` stays `48G`). Read by `sf service install` and a normal `sf update` (from the shell, else `auth.env`) before either writes anything or looks at the install; anything else refuses with `invalid_config` naming it. `sf service status`, `sf service uninstall`, `sf update --check` and `sf update --abandon` do not read it, nor does `sf serve`. |
@@ -4353,9 +4353,19 @@ sandbox (ADR-0005): inside it, `git rebase` could not unlink the sandbox's place
      action with the handler `tests`, in the workspace's own workflow file, sends the run to GitHub: the
      job's frozen workflow decides, and a run on the classic engine, a Move's test, the merge check and
      the e2e command stay here. It comes after the look for an earlier pass and before the path denials
-     and the test lane, which it does not take; the wait for a job about to land stays. The try asks for
-     a usable GitHub, a known tree, a job without `builds_on` and a step without `before` and `during`
-     hooks. Then it takes the commit: the merge's `HEAD`, or the iteration's tree on `base_commit`, with
+     and the test lane, which it does not take; the wait for a job about to land stays. One run takes all
+     the machines GitHub gives an account at once, so the jobs of all workspaces take turns there. The run
+     takes the lane for GitHub's machines first (`test-lane-github.lock` in the state folder, `kind:
+     'github'` of `src/test-lane.ts`), and asks GitHub nothing about its branch or its run before. A run
+     whose tests cannot go to GitHub waits for its turn too and learns it then. Merge checks and their mark
+     have no part in this lane, and `SF_TEST_LANE=off` or `lane: "off"` turns both lanes off. With the
+     lane, a job that lands next looks once more for a job about to land and for a moved target, as a run
+     in the test lane does; when there is one, it lets the lane go and begins again before anything was
+     sent. The run holds the lane until its record and its `tests` event are written, the deletion of the
+     branch included. When the tests stay on this machine after all, or a pass is kept while the run begins
+     again, it lets the lane go first, so no run holds both lanes. An Abort, a Pause and a stopping runner
+     let it go at once, without waiting for the clean-up of the branch. The try asks for a usable GitHub, a
+     known tree, a job without `builds_on` and a step without `before` and `during` hooks. Then it takes the commit: the merge's `HEAD`, or the iteration's tree on `base_commit`, with
      the merge check's identity and a fixed date, so the same change on the same target is the same
      commit. Below it there must be no commit that origin lacks, its `.github` must be that of the commit
      it stands on, and it must have `.github/workflows/whole-test.yml`. The guard reads the commits made
@@ -4367,7 +4377,7 @@ sandbox (ADR-0005): inside it, `git rebase` could not unlink the sandbox's place
      a step of the workflow's own (not `Set up ...`, `Post ...` or `Complete job`). Anything else is no
      result: no run within 3 min, no usable answer for 5 min, no machine within 20 min, not over within
      `SF_TEST_TIMEOUT_MS` from the moment the run was seen (GitHub's queue counts), a cancelled job. The
-     tests then run on this machine, with the lane and the full time limit, and nothing stops because of
+     tests then run on this machine, in its test lane and with the full time limit, and nothing stops because of
      GitHub. A failure's output is the end of the failed step's log, one block for jobs with the same
      text, and its Tests Fix says that it ran on GitHub's machines, which jobs failed, and the run's
      address. The branch is deleted however the try ends, an abort and a stopping runner included, before
@@ -4375,8 +4385,8 @@ sandbox (ADR-0005): inside it, `git rebase` could not unlink the sandbox's place
      logged. A runner that was killed leaves it: the next one finds the branch of the same commit, pushes
      nothing and takes that run over; the ticket's other temporary branches are deleted before a push.
      After a pass, a job that lands next looks once more for a job about to land and for a moved target,
-     as a run in the lane does before its command; when there is one, it begins again, and the pass
-     stands only for the same tree.
+     because a change merged by hand, or a job that tested on this machine, can come in meanwhile; when
+     there is one, it begins again, and the pass stands only for the same tree.
    - **Never outside a sandbox.** The command is Implementer-written code, so it runs as `sh -c
      <test_command>` in the worktree inside a bubblewrap sandbox the factory builds: `bwrap
      --die-with-parent --unshare-pid --unshare-net --ro-bind / / --dev /dev --proc /proc`, a fresh
@@ -4452,9 +4462,13 @@ sandbox (ADR-0005): inside it, `git rebase` could not unlink the sandbox's place
      run ("Tests failed (exit 1) after 2 min", the output behind its toggle). A run on GitHub's machines
      says so ("Tests failed on GitHub after 9 min"), and a second line has its details and the link to it
      ("Failed: Part 3 and Part 7 · Open the run on GitHub ↗"). With `run_on: github`
-     the run writes `tests_waiting` with the holder `GitHub` right before the push, unless it has told a
-     wait already; both events carry the record's `github`. When nothing had started on GitHub, `tests_github_skipped` (`run`,
-     `reason`) comes instead, and the run goes on here under the same id. A run on GitHub without a
+     the run writes `tests_waiting` for its waits as they come, each once and under the same `run`: for a
+     job that lands first (holder `<workspace>/<ticket>, which lands first`), for its turn on GitHub's
+     machines (`<workspace>/<ticket>, which tests on GitHub first`), and right before the push for GitHub
+     (`GitHub`). A run that told its wait for a landing and then got its turn at once does not tell the
+     wait for GitHub. The events `tests_started` and `tests` carry the record's `github`. When nothing had
+     started on GitHub, `tests_github_skipped` (`run`, `reason`) comes instead, and the run goes on here
+     under the same id. A run on GitHub without a
      result, a run there that a newer one of the same commit replaces, and a pass there that no longer
      counts because the target moved, end with a `tests` event whose `outcome` is `unavailable` and whose `reason` says why. That event has no record and stops
      nothing, and the step goes on under a new `run`. `sf watch` prints a line for each of them.

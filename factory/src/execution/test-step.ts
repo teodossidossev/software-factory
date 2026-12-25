@@ -16,8 +16,8 @@
 // as does the quality floor's Retry (TestsContext.onWorktree). Where jobs land by themselves the run
 // waits for the landing before it and reads the target again (landing-turn.ts). A frozen workflow's own
 // limit, lane and merged choice come before these settings (workflow-command-settings.ts).
-// Where that workflow says run_on: github, the run goes to GitHub's machines first, without the lane
-// (github-tests.ts), on the same tree; without a result there it goes on here.
+// Where that workflow says run_on: github, the run goes to GitHub's machines first (github-tests.ts), on the
+// same tree and in the lane for those machines, not in this one's; without a result there it goes on here.
 // A run whose tree (the commit_tree, or the merge's) an earlier run of the job passed on with exactly
 // the same command runs nothing: its record and its tests_reused event say which run it took over.
 // The run's unified result carries its command's proof: the tree the command saw (on the worktree
@@ -39,7 +39,7 @@ import { scrubText } from './auto-land.js';
 import { CONFLICT_TITLE, conflictAt, conflictFixContent, failedRunFix, mergeTreeAt, movesOnto, submodulesChanged } from './onto-target.js';
 import { attachCommandResult, type CommandRun, recordCommandRun, worktreeProofTree } from './test-result-hooks.js';
 import { changeCommit, changeMessage, testsOnGithub } from './github-tests.js';
-import { awaitLandings, GIT_LOCK_WAIT_MS, gitLockWithin, landingBefore, landsNext, RunLane, TargetNotSaved, targetNow, worktreeLocks } from './landing-turn.js';
+import { awaitLandings, GIT_LOCK_WAIT_MS, gitLockWithin, landingBefore, landsNext, RunLane, type RunWait, TargetNotSaved, targetNow, ToldWaits, worktreeLocks } from './landing-turn.js';
 import { reusedSource } from './workflow-command-adapters.js';
 import { commandGuardFor, type GuardedCommand, launchRefusal } from './workflow-command-launch.js';
 import { type TestLaunchSettings, testLaunchSettings } from './workflow-command-settings.js';
@@ -142,7 +142,7 @@ interface Run {
   readonly lane: RunLane;
   // A pass on GitHub while the run begins again: it stands when the run comes to the same tree.
   kept?: { tree: string; record: TestsRecord } | undefined;
-  waited?: true | undefined; // Its tests_waiting event is written (one, for its first wait; again after a try on GitHub).
+  readonly waited: ToldWaits; // The waits its tests_waiting events told; emptied after a try on GitHub.
   // The run got as far as the command (its record is runTestCommand's) or took over an earlier pass.
   reached?: true;
   // Set just before runTestCommand is entered: past it, a failure is never a prelaunch refusal.
@@ -245,13 +245,13 @@ export class TestStep {
     const refused = guard !== undefined && launchRefusal(guard.launch) !== undefined;
     // The run's limit, lane and merged-tree choice, selected once for the guard's step (never throws).
     const launch = await testLaunchSettings(this.#workflowPorts(), job, guard);
-    // Without a usable flock the run goes on without the lane (tests_lane_skipped).
+    // Without a usable flock the run goes on without a lane (tests_lane_skipped, one for each lane).
     const lane = new RunLane(job, {
-      stateDir: this.#ports.settings.config.stateDir, signal, onWait: (holder) => this.#waits(steps, holder),
+      stateDir: this.#ports.settings.config.stateDir, signal, onWait: (wait, holder) => this.#waits(steps, wait, holder),
       onSkip: (reason) => this.#store.jobs.appendEvent(job.workspace, job.ticket, { ts: now(), iteration: job.iteration, type: 'tests_lane_skipped', run: steps.id, reason }),
     });
     const steps: Run = {
-      job, workspace, command, id: started, github: launch.github, running, context, shadow, guard, refused, launch, lane,
+      job, workspace, command, id: started, github: launch.github, running, context, shadow, guard, refused, launch, lane, waited: new ToldWaits(),
       lands: !refused && context.onWorktree !== true && context.classic !== true && (await landsNext(this.#ports, job, launch)),
     };
     try {
@@ -311,9 +311,11 @@ export class TestStep {
   // A run that lands next (r.lands) first waits for the landings before it and reads the target again,
   // and asks both again once it has the lane: when another job is about to land or the target moved, it
   // lets the lane go, removes the merge's worktree and begins again.
-  // With r.github the tests go to GitHub (#onGithub) before the sandbox and the lane. A pass there is
-  // looked at in the same way: it is kept while the run begins again, and stands when the run comes to
-  // the same tree; on another tree it no longer counts, and the tests run again, on GitHub first.
+  // With r.github the tests go to GitHub (#onGithub) before the sandbox and the lane, in the lane for
+  // GitHub's machines, which the run holds from before its first question there until its end is on record,
+  // it begins again or its tests stay here. The look once it has that lane is the same, before anything is
+  // sent. A pass there is looked at so too: it is kept while the run begins again, and stands when the run
+  // comes to the same tree; on another tree it no longer counts, and the tests run again, on GitHub first.
   // A merge whose conflict ends the run (#place's conflict) ends it right there, the first time or when it
   // began again: no earlier pass is looked up, nothing goes to GitHub, no lane is taken and no command
   // runs; a pass kept until then gets its end in the log.
@@ -323,7 +325,7 @@ export class TestStep {
     const { workspace: name, ticket, iteration } = r.job;
     for (;;) {
       if (r.lands) {
-        if (await awaitLandings(this.#store.jobs, r.job, signal, (first) => this.#waits(r, `${first}, which lands first`))) {
+        if (await awaitLandings(this.#store.jobs, r.job, signal, (first) => this.#waits(r, 'landing', `${first}, which lands first`))) {
           r.job = await targetNow(this.#ports, r.job, workspace.workCheckout, r.running);
         }
         if (signal.aborted) {
@@ -379,9 +381,13 @@ export class TestStep {
         r.reached = true;
         return reusedResult(command, reused);
       }
-      const record = r.github ? await this.#onGithub(r, place) : undefined;
-      if (signal.aborted) {
-        return { aborted: true };
+      const turn = r.github ? await this.#turn(r, place, 'github') : undefined;
+      if (turn === 'again') {
+        continue;
+      }
+      const record = r.github && turn === undefined ? await this.#onGithub(r, place) : undefined;
+      if (signal.aborted || turn !== undefined) {
+        return turn ?? { aborted: true };
       }
       if (record !== undefined) {
         // A failure counts at once. A pass came from a commit of tree, which is known then.
@@ -389,32 +395,35 @@ export class TestStep {
           return signal.aborted ? { aborted: true } : this.#ended(r, tree!, record);
         }
         r.kept = { tree: tree!, record };
-        const left = await this.#leave(r, place);
-        if (left === undefined) {
+        const left = await this.#leave(r, place, 'the pass on GitHub is not applied');
+        if (left === 'again') {
           continue;
         }
-        return unavailableResult(command, r.id, `${left}; the pass on GitHub is not applied`);
+        return left;
       }
+      await r.lane.giveUp();
       const denials = await pathDenials({ session: 'job', workspace: name, checkout: workspace.workCheckout, worktree: place.cwd, stateDir: settings.config.stateDir, worktreeRoot: settings.config.worktreeRoot });
-      if (launch.lane && !(await r.lane.take())) {
-        return { aborted: true };
+      const here = await this.#turn(r, place, 'tests');
+      if (here === 'again') {
+        continue;
       }
-      const overtaken = await this.#overtaken(r);
-      if (signal.aborted) {
-        return { aborted: true };
-      }
-      if (overtaken) {
-        await r.lane.giveUp();
-        const left = await this.#leave(r, place);
-        if (left === undefined) {
-          continue;
-        }
-        return unavailableResult(command, r.id, `${left}; the test command did not run`);
+      if (here !== undefined) {
+        return here;
       }
       const result = await this.#inLane(r, place, denials.sandbox.denyRead);
       r.reached = true;
       return result;
     }
+  }
+
+  // The kind's lane, when the lanes are on, and the look once the run has it: undefined when the run goes on
+  // in place, again when it has let the lane go and begins again (#overtaken), else the run's end.
+  async #turn(r: Run, place: Extract<RunPlace, { kind: 'run' }>, kind: 'tests' | 'github'): Promise<'again' | RunEnd | undefined> {
+    const overtaken = (!r.launch.lane || (await r.lane.take(kind))) && (await this.#overtaken(r));
+    if (r.running.controller.signal.aborted) {
+      return { aborted: true };
+    }
+    return overtaken ? this.#leave(r, place, 'the test command did not run') : undefined;
   }
 
   // Whether a run that lands next has to begin again: another job is about to land, or the target moved
@@ -431,25 +440,28 @@ export class TestStep {
     return true;
   }
 
-  // Leaves the place of a run that begins again: the merge's worktree is removed, or why it may still be there.
-  async #leave(r: Run, place: Extract<RunPlace, { kind: 'run' }>): Promise<string | undefined> {
+  // Lets the lane and the place of a run that begins again go: again once the merge's worktree is removed, else
+  // the run's end, with why it may still be there and what comes of that (then).
+  async #leave(r: Run, place: Extract<RunPlace, { kind: 'run' }>, then: string): Promise<'again' | RunEnd> {
+    await r.lane.giveUp();
     r.tree = undefined;
     const left = place.merge === undefined ? undefined : await removeCheckWorktree(place.merge.options, place.merge.path);
     r.place = undefined;
-    return left;
+    return left === undefined ? 'again' : unavailableResult(r.command, r.id, `${left}; ${then}`);
   }
 
   // The tests on GitHub's machines (github-tests.ts), in the order of their events: the record of a pass
   // or a failure there, or undefined, of an aborted run, or once the rest of the run stays on this
   // machine: nothing had started there (tests_github_skipped), or a run there gave no result (#goOn).
   // A run there that a newer one of the same commit replaces ends without a result too; its end is written
-  // before the newer one's start. The next wait is told again after the try.
+  // before the newer one's start. The wait for GitHub is told unless an earlier one was, a wait for the turn
+  // there apart (ToldWaits); the next wait is told again after the try.
   async #onGithub(r: Run, place: Extract<RunPlace, { kind: 'run' }>): Promise<TestsRecord | undefined> {
     const { workspace, command, launch, job: { workspace: name, ticket, iteration } } = r;
     let started: { at: string; github: GithubRun } | undefined;
     const end = await testsOnGithub(this.#ports, {
       job: r.job, workspace, command, cwd: place.cwd, merged: place.merge?.into, tree: r.tree, hooks: r.guard?.launch.hooks !== undefined, timeoutMs: launch.timeoutMs, signal: r.running.controller.signal,
-      onWaiting: () => this.#waits(r, 'GitHub'),
+      onWaiting: () => this.#waits(r, 'github', 'GitHub'),
       onStarted: async (at, github) => {
         if (started !== undefined) {
           await this.#goOn(r, started.github, started.at, 'GitHub gave no result: a newer run of the same commit counts instead');
@@ -458,7 +470,7 @@ export class TestStep {
         await this.#store.jobs.appendEvent(name, ticket, { ts: started.at, iteration, type: 'tests_started', run: r.id, command, github });
       },
     });
-    r.waited = undefined;
+    r.waited.clear();
     if (end.kind === 'ended') {
       return end.record;
     }
@@ -477,7 +489,7 @@ export class TestStep {
     const { workspace, ticket, iteration } = r.job;
     await this.#store.jobs.appendEvent(workspace, ticket, testsEvent(iteration, r.id, { ...unavailableRecord(r.command, startedAt, reason), github: { url, commit } }));
     r.id = now();
-    r.waited = undefined;
+    r.waited.clear();
   }
 
   // The result of a run on GitHub: its record, whose output is the evidence, and the tree its commit was made from.
@@ -490,10 +502,9 @@ export class TestStep {
     return { aborted: false, record };
   }
 
-  // The run's tests_waiting event, once, for its first wait: holder is who it waits for.
-  async #waits(r: Run, holder: string): Promise<void> {
-    if (r.waited !== true) {
-      r.waited = true;
+  // The run's tests_waiting event of a wait it tells: holder is who it waits for.
+  async #waits(r: Run, wait: RunWait, holder: string): Promise<void> {
+    if (r.waited.tells(wait, holder)) {
       await this.#store.jobs.appendEvent(r.job.workspace, r.job.ticket, { ts: now(), iteration: r.job.iteration, type: 'tests_waiting', run: r.id, holder });
     }
   }

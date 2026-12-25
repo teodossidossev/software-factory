@@ -1,14 +1,12 @@
 // The limits in the Workflow page's answer (src/dashboard-workflow.ts projectWorkflowView): what the
 // files say (limitsOf, for the answer's limits and the YAML pane), what the next job of the workspace
-// gets on each engine with who set each (jobLimitsOf), and a transition's cap as that job counts it
-// (resolvedCap). On the workflow engine a job's numbers are those its claim would freeze (claimLimits
-// of src/workflow-snapshot.ts, the one rule of both); the classic engine reads the settings alone.
-// This file takes only types from src/dashboard-workflow.ts, which calls it.
+// gets with who set each (jobLimitsOf), and a transition's cap as that job counts it (resolvedCap). The
+// numbers are those the job's claim would freeze (claimLimits of src/workflow-snapshot.ts, the one rule
+// of both). This file takes only types from src/dashboard-workflow.ts, which calls it.
 import type { WorkflowViewConfig, WorkflowViewPolicyValue } from './dashboard-workflow.js';
 import type { LoadedWorkflow } from './workflow.js';
-import { type Cap, CAP_LIMITS, factoryLimit, LIMIT_NAMES, type LimitName, type Limits, limitSetting, technicalRetries } from './workflow-schema.js';
-import { claimLimits, type LimitSource, type ResolvedLimit } from './workflow-snapshot.js';
-import type { WorkspaceEngine } from './workspace-engine.js';
+import { type Cap, CAP_LIMITS, type LimitName, type Limits, limitSetting, technicalRetries } from './workflow-schema.js';
+import { claimLimits, type LimitSource } from './workflow-snapshot.js';
 
 type Budget = { tokens_per_block: number; changed_lines_per_block: number };
 
@@ -32,8 +30,7 @@ export type WorkflowViewLimits = {
 // A limit of the next job: its number (the gate's budget: its two), where it comes from, as a value of
 // the plan check's policy says it (setting: the environment sets it; default: the template's number or
 // the factory's), and the limit's name in the environment, whoever set it.
-type JobLimits = Record<LimitName, { value: number | Budget; from: WorkflowViewPolicyValue['from']; setting: string }>;
-export type WorkflowViewJobLimits = Record<WorkspaceEngine, JobLimits>;
+export type WorkflowViewJobLimits = Record<LimitName, { value: number | Budget; from: WorkflowViewPolicyValue['from']; setting: string }>;
 
 export function limitsOf(value: Limits): WorkflowViewLimits {
   return {
@@ -48,24 +45,18 @@ export function limitsOf(value: Limits): WorkflowViewLimits {
 }
 
 const FROM: Readonly<Record<LimitSource, WorkflowViewPolicyValue['from']>> = { overlay: 'overlay', shared: 'shared', environment: 'setting', template: 'default', default: 'default' };
-const byName = (limits: ReadonlyArray<Pick<ResolvedLimit, 'field' | 'value' | 'source'>>): JobLimits =>
-  Object.fromEntries(limits.map(({ field, value, source }) => [field, { value, from: FROM[source], setting: limitSetting(field) }])) as JobLimits;
 
-// The limits of the workspace's next job, both engines beside each other.
-export function jobLimitsOf(loaded: LoadedWorkflow, config: WorkflowViewConfig): WorkflowViewJobLimits {
-  return {
-    classic: byName(LIMIT_NAMES.map((field) => ({ field, value: factoryLimit(field, config), source: config.sources?.[limitSetting(field)] === 'environment' ? 'environment' : 'default' }))),
-    workflow: byName(claimLimits(loaded, loaded.workflow.limits, config)),
-  };
-}
+// The limits of the workspace's next job.
+export const jobLimitsOf = (loaded: LoadedWorkflow, config: WorkflowViewConfig): WorkflowViewJobLimits =>
+  Object.fromEntries(claimLimits(loaded, loaded.workflow.limits, config).map(({ field, value, source }) => [field, { value, from: FROM[source], setting: limitSetting(field) }])) as WorkflowViewJobLimits;
 
-// A cap's number: its own, or for one that names a setting the workflow engine's limit of the same
-// number (CAP_LIMITS), which that engine's edgeCapSettings counts by
+// A cap's number: its own, or for one that names a setting the job's limit of the same
+// number (CAP_LIMITS), which the engine's edgeCapSettings counts by
 // (src/execution/workflow-dispatch-recovery.ts); null without a cap (a command edge's cap: null included).
-export function resolvedCap(cap: Cap | null | undefined, { workflow }: WorkflowViewJobLimits): number | null {
+export function resolvedCap(cap: Cap | null | undefined, limits: WorkflowViewJobLimits): number | null {
   if (cap === undefined || cap === null || typeof cap === 'number') {
     return cap ?? null;
   }
-  const { value } = workflow[CAP_LIMITS[cap.setting]];
+  const { value } = limits[CAP_LIMITS[cap.setting]];
   return typeof value === 'number' ? value : null;
 }

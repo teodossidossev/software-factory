@@ -591,7 +591,7 @@ export function taskLabel(content: string): string {
 // instead of their files' (loadWorkflow's supplied), the plan revision's cap check (loadWorkflow's caps: the editor's; a job's snapshot
 // passes none), the installed skills' names (loadWorkflow's members: a claim's, the editor's), what
 // the Task asks, to take instead of its text's (a claim's, validateClaim), and whether it is checked for
-// the workflow engine (workflow: a claim's engine, the workspace's in the editor), which also has its
+// the workflow engine (workflow: a claim's engine; the editor always asks for it), which also has its
 // reviewers checked first, with the review on (checkReviewers), and the order of its steps before the
 // floor is reported (checkOrder). A WorkflowError carries the diagnostics (the file, the field or the Task's entry, the reason), never
 // a supplied value.

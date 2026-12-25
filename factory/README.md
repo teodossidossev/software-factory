@@ -938,7 +938,8 @@ the switch decides the engine of jobs claimed after it, and a job keeps the engi
   steps it knows there. A workflow whose steps that surely run stand in another order is refused, with
   the place in the settings file and what to write instead, by every claim (Start, the run queue,
   Restart), `sf workflow validate` and Preview and Save of the Workflow page, a change of the shared
-  file for each workspace that reads it. A step whose condition only the job can decide is not refused.
+  file for each workspace that reads it. Preview and Save check this in every workspace, whatever
+  engine its jobs start on. A step whose condition only the job can decide is not refused.
   The loader does not judge this order, so a saved file can still be read, and a workspace on the
   classic engine, which runs no inserted step, starts with it. A running job meets the same limit as
   `workflow_route_unsupported`.
@@ -954,8 +955,9 @@ the switch decides the engine of jobs claimed after it, and a job keeps the engi
   job is handed over again. With the reviews on, a claim is refused (`invalid_content`) when the
   Task's `review:` names a review that the workflow turns off, and when the workflow turns the Claude
   review off and the gate is off too, by the workflow or by a setting, also with a last review;
-  Preview and Save of the Workflow page refuse the second. The frozen `enabled` of the gate is the
-  workflow's word alone: `SF_GATE` is read in every round. A claim with `SF_REVIEW=off` freezes both
+  Preview and Save of the Workflow page refuse the second in every workspace, whatever engine its jobs
+  start on, and the page says there too what a review that is off means. The frozen `enabled` of the
+  gate is the workflow's word alone: `SF_GATE` is read in every round. A claim with `SF_REVIEW=off` freezes both
   reviews as off, whatever the workflow says; such a job meets neither refusal, and when the reviews
   come back, the answer of its start decides who reviews it: the settings, the Task's `review:` and the
   settings files' `reviews.claude_review`, not what the workflow turns off. When a setting turns the gate off after the claim of a job without the Claude review,

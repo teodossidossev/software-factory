@@ -1088,7 +1088,7 @@ test('the fixture replies: every page\'s reads answered, the ready job\'s detail
   assert.deepEqual([workflow.workspaces, workflow.selection.workspace, workflow.form?.reach], [['fixture', 'software-factory'], 'fixture', undefined]);
   assert.deepEqual([all.workspaces, all.selection.workspace, all.selection.shared, all.selection.overlay, all.can_edit_overlay], [workflow.workspaces, '_shared', true, false, true]);
   assert.deepEqual(all.selection.choices?.['steps.implement.effort'], { agent: 'claude', own: true, below: { value: null, from: 'default', setting: null } });
-  assert.deepEqual(all.form?.reach, [{ workspace: 'fixture', reads: true, engine: 'workflow', own: [] }, { workspace: 'software-factory', reads: true, engine: 'workflow', own: ['steps.implement.effort'] }]);
+  assert.deepEqual(all.form?.reach, [{ workspace: 'fixture', reads: true, own: [] }, { workspace: 'software-factory', reads: true, own:['steps.implement.effort'] }]);
   // Both offer "Add a step" after Implement.
   assert.deepEqual([workflow, all].map(({ form }) => [form?.own_step, form?.own_step_places]), Array(2).fill(['runs', ['implement']]));
   // The workspace's file, as the YAML view reads it: with a comment and a line longer than the page
@@ -1103,13 +1103,13 @@ test('the fixture replies: every page\'s reads answered, the ready job\'s detail
   assert.equal(fixtureReply('/api/workspaces/_shared/workflow-overlay', new URLSearchParams()), undefined);
   // Its section reviews in the answer, the ten paths among it, which neither the shared file nor the
   // second workspace has; and the number of its last line, which its page waits for.
-  const { gate_level: level, gate_full_paths: full, sensitive_paths: sensitive } = workflow.selection.job_reviews.workflow;
+  const { gate_level: level, gate_full_paths: full, sensitive_paths: sensitive } = workflow.selection.job_reviews;
   assert.deepEqual([level.value, level.from, full.value.length, full.from, sensitive.value.length, sensitive.from], ['full', 'overlay', 10, 'overlay', 2, 'overlay']);
   assert.match(file.content!, /\nreviews:\n {2}claude_review: ticket\n/);
   const second = jsonOf('/api/workflows', 'workspace=software-factory') as WorkflowViewPayload;
   assert.ok(second.selection?.state === 'ok');
   for (const { job_reviews: reviews } of [all.selection, second.selection]) {
-    assert.ok(Object.values(reviews.workflow).every(({ from }) => from === 'default'));
+    assert.ok(Object.values(reviews).every(({ from }) => from === 'default'));
   }
   assert.equal((PAGES.get('#workflow?view=yaml') as { text: string }).text, String(lines.length));
   // The page of one step comes right after the whole page, then the plan check's, that step's for all

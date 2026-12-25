@@ -27,8 +27,8 @@
 // finite for their check against these. The capture of the factory's own dashboard is left out where
 // it cannot run (withoutCapture).
 import { stringify } from 'yaml';
-import { type Config, DEFAULT_E2E_TIMEOUT_MS, DEFAULT_TEST_TIMEOUT_MS, loadConfig, type SourcedSetting, stateDir } from './config.js';
-import { choicesOf, engineOf, formOf, launchOf, launchSettingsOf, type WorkflowViewChoice, type WorkflowViewForm, type WorkflowViewLaunchSettings, type WorkflowViewReach, workspaceNames } from './dashboard-workflow-choices.js';
+import { type Config, DEFAULT_E2E_TIMEOUT_MS, DEFAULT_TEST_TIMEOUT_MS, loadConfig, type SourcedSetting } from './config.js';
+import { choicesOf, formOf, launchOf, launchSettingsOf, type WorkflowViewChoice, type WorkflowViewForm, type WorkflowViewLaunchSettings, type WorkflowViewReach, workspaceNames } from './dashboard-workflow-choices.js';
 import { jobLimitsOf, limitsOf, resolvedCap, type WorkflowViewJobLimits, type WorkflowViewLimits } from './dashboard-workflow-limits.js';
 import { planningOf } from './dashboard-workflow-planning.js';
 import { jobReviewsOf, type WorkflowViewJobReviews } from './dashboard-workflow-reviews.js';
@@ -43,7 +43,7 @@ import {
 } from './workflow-schema.js';
 import { skillMembers } from './skills.js';
 import { settingsLabel, SHARED_FILE } from './workflow-source.js';
-import { screenshotsApply, type WorkspaceEngine } from './workspace-engine.js';
+import { screenshotsApply } from './workspace-engine.js';
 
 // A group: its kind, a parallel group's join rule (null for a sequential one) and the group it is
 // in (null for the flow's own).
@@ -79,8 +79,8 @@ export type WorkflowViewFile = 'shared' | 'overlay';
 // effective bindings' handlers (null when not bound); action_settings: the action's settings, each
 // field with the setting it reads by name (through plainOrNull), its value in the selection's settings;
 // a last review with a list leaves out the field skill (last_review_skill), which the list wins over;
-// launch_settings: the settings an agent step's launch takes its model and effort from on each engine
-// where no file states them, which need not be the bound ones (launchSettingsOf), else null.
+// launch_settings: the settings an agent step's launch takes its model and effort from where no file
+// states them, which need not be the bound ones (launchSettingsOf), else null.
 export type WorkflowViewStep = {
   type: 'step';
   id: string;
@@ -95,7 +95,7 @@ export type WorkflowViewStep = {
   action: string;
   action_handler: string | null;
   action_settings: Array<{ field: string; setting: string }>;
-  launch_settings: Record<WorkspaceEngine, WorkflowViewLaunchSettings> | null;
+  launch_settings: WorkflowViewLaunchSettings | null;
   model: string | null;
   model_from: WorkflowViewSource;
   model_in: WorkflowViewFile | null;
@@ -126,8 +126,8 @@ export type WorkflowViewNode = WorkflowViewGroup | WorkflowViewStep;
 
 // An explicit transition: direction is backward when its destination's entry is not after its
 // source's exit (isBackward), self when it goes from a node onto itself; when: in words; cap as
-// declared, resolved_cap its number (for one that names a setting, the number the next job on the
-// workflow engine gets: resolvedCap; null without a cap). answer and stop: the user's answer
+// declared, resolved_cap its number (for one that names a setting, the number the next job
+// gets: resolvedCap; null without a cap). answer and stop: the user's answer
 // and the stop it answers at, each from the one fact of its kind the when requires true (answerOf);
 // command: whether it is a command edge (isCommandTransition), with or without a known answer.
 export type WorkflowViewTransition = {
@@ -246,7 +246,7 @@ export type WorkflowViewConfig = Pick<Config,
   | 'model' | 'maxTurns' | 'turnLimitContinues' | 'fixSession' | 'maxIterations' | 'reviewModel' | 'reviewEffort' | 'reviewMaxTurns' | 'codexModel' | 'codexEffort'
   | 'gateTimeoutMs' | 'gateMaxTokens' | 'gateMaxRounds' | 'testTimeoutMs' | 'testLane' | 'e2eTimeoutMs' | 'handoff' | 'taskCheckAuto' | 'taskCheckMaxTurns'
   | 'taskCheckCodex' | 'rulesMaxBytes' | 'maxJobs' | 'queueMaxLoad' | 'queueMinMemoryGb' | 'queueMinDiskGb' | 'toolStallMin' | 'sources'>
-  & Partial<Pick<Config, 'stateDir' | 'review' | 'simplify' | 'quickFixMaxLines' | 'quickFixMaxFiles' | 'claudeReview' | 'gateLevel' | 'gateFullPaths' | 'sensitivePaths' | 'gate'>>;
+  & Partial<Pick<Config, 'review' | 'simplify' | 'quickFixMaxLines' | 'quickFixMaxFiles' | 'claudeReview' | 'gateLevel' | 'gateFullPaths' | 'sensitivePaths' | 'gate'>>;
 
 // The plan check's inherited settings of sf serve's Config, with Config.sources telling a value the
 // environment sets from a default one (without sources, each counts as a default).
@@ -269,7 +269,7 @@ export type WorkflowViewDiagnostic = { message: string; file: string | null; lin
 // planning: the template's stages before the job, null when it describes none; settings: each
 // setting the planning, the actions, the caps and the steps' launches name that the allowlist resolves,
 // once, in the order of their first reference; limits: what the files say; job_limits: what the next
-// job gets on each engine, with who set each (src/dashboard-workflow-limits.ts); job_reviews: the same for who
+// job gets, with who set each (src/dashboard-workflow-limits.ts); job_reviews: the same for who
 // reviews that job and how closely (src/dashboard-workflow-reviews.ts); choices: the values a person can choose, by their places in the
 // workspace's file, absent when the loaded workflow has no layers (src/dashboard-workflow-choices.ts);
 // reach: who gets those of a draft of the shared settings alone, in the answers of its check and its
@@ -288,11 +288,10 @@ export type WorkflowViewSelection =
 
 // workspaces: the registered ones. can_edit_overlay: the editor's routes (src/dashboard-workflow-editor.ts) answer on this listener.
 // codex_defaults: what Codex's config.toml gives, each value with its profile (null: the top level,
-// or no value); src/dashboard-reads.ts adds it to a valid selection. form: the workspace's engine and
-// what its controls offer, with a valid selection only; engine: the engine alone, with an invalid one,
-// for a draft that repairs the file.
+// or no value); src/dashboard-reads.ts adds it to a valid selection. form: what the page's controls
+// offer, with a valid selection only.
 export type WorkflowViewPayload = {
-  workspaces: string[]; selection: WorkflowViewSelection | null; can_edit_overlay: boolean; form?: WorkflowViewForm; engine?: WorkspaceEngine;
+  workspaces: string[]; selection: WorkflowViewSelection | null; can_edit_overlay: boolean; form?: WorkflowViewForm;
   codex_defaults?: { model: { value: string | null; profile: string | null }; effort: { value: string | null; profile: string | null } };
 };
 
@@ -573,7 +572,7 @@ function settingsOf(workflow: Template, nodes: readonly WorkflowViewNode[], entr
     ...(workflow.planning?.stages ?? []).flatMap((stage) => (stage.settings ?? []).map((setting) => setting.name)),
     ...Object.values(workflow.bindings.actions ?? {}).flatMap((action) => Object.values(action.settings ?? {})),
     ...(workflow.transitions ?? []).flatMap((edge) => (edge.cap !== undefined && edge.cap !== null && typeof edge.cap !== 'number' ? [edge.cap.setting] : [])),
-    ...nodes.flatMap((node) => (node.type === 'step' && node.launch_settings !== null ? Object.values(node.launch_settings).flatMap(({ model, effort }) => [model, effort]) : [])).filter((name) => name !== null),
+    ...nodes.flatMap((node) => (node.type === 'step' && node.launch_settings !== null ? [node.launch_settings.model, node.launch_settings.effort] : [])).filter((name) => name !== null),
   ];
   return [...new Set(names)].map((name) => settingOf(name, entry, config)).filter((row): row is WorkflowViewSetting => row !== undefined);
 }
@@ -684,7 +683,7 @@ export const PREFERRED_WORKSPACE = 'software-factory';
 // failure is loadRegistry's FactoryError. canEdit: the payload's can_edit_overlay, true only where
 // the editor's routes answer (the editor configured), whatever the selection. config: sf
 // serve's, for the settings' values and sources; without it, loadConfig() of the environment.
-// With a valid selection also the form's part (formOf), with an invalid one the engine.
+// With a valid selection also the form's part (formOf).
 export async function readWorkflowView(workspace?: string, configRoot: string = configDir(), canEdit = false, config?: WorkflowViewConfig): Promise<WorkflowViewPayload | undefined> {
   const all = workspace === SHARED_FILE;
   if (workspace !== undefined && !all && !WORKSPACE_NAME_PATTERN.test(workspace)) {
@@ -701,7 +700,5 @@ export async function readWorkflowView(workspace?: string, configRoot: string = 
   }
   const settings = config ?? loadConfig();
   const view = await selection(chosen, configRoot, all ? undefined : registry.workspaces[chosen]!, settings);
-  const stateRoot = settings.stateDir ?? stateDir();
-  const more = view.state === 'ok' ? { form: await formOf(chosen, view, names, configRoot, stateRoot, settings) } : { engine: await engineOf(chosen, names, configRoot, stateRoot) };
-  return { workspaces: names, selection: view, can_edit_overlay: canEdit, ...more };
+  return { workspaces: names, selection: view, can_edit_overlay: canEdit, ...(view.state === 'ok' ? { form: await formOf(chosen, view, names, configRoot, settings) } : {}) };
 }

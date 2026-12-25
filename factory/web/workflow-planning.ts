@@ -667,10 +667,8 @@ function wpRowOf(row: WpRow, index: number, brackets: readonly WpBracket[], inne
 }
 
 // A band of the rail: its heading and note, then its rows with their brackets, the routes inside
-// them and their stop lines, the gutter as wide as its lanes need; remark: a sentence above the rows.
-function wpBand(
-  label: string, note: string, rows: readonly WpRow[], brackets: WpBracket[], onSelect: WpSelect, inner: WpInnerMap = new Map(), stops: readonly (string | null)[] = [], remark: readonly HTMLElement[] = [],
-): HTMLElement {
+// them and their stop lines, the gutter as wide as its lanes need.
+function wpBand(label: string, note: string, rows: readonly WpRow[], brackets: WpBracket[], onSelect: WpSelect, inner: WpInnerMap = new Map(), stops: readonly (string | null)[] = []): HTMLElement {
   const band = el('section', 'wp-band');
   band.setAttribute('aria-label', label);
   const head = el('div', 'wp-head');
@@ -678,7 +676,7 @@ function wpBand(
   band.style.setProperty('--lanes', String(wpLanes(brackets)));
   const list = el('ol', 'wp-rail');
   rows.forEach((row, index) => list.append(row.add === undefined ? wpRowOf(row, index, brackets, inner, onSelect, stops[index] ?? null) : wsRow(row.add, row.name, wpPieces(index, brackets))));
-  band.append(head, ...remark, list);
+  band.append(head, list);
   return band;
 }
 
@@ -692,8 +690,7 @@ function wpGate(): HTMLElement {
 }
 
 // The whole rail of a workflow: the Planning band and the Start rule when it has planning, then the
-// job, on the old engine with its sentence above the steps (wpEngineNote); onSelect gets the key of
-// the step whose name or value is clicked, for a value its place too.
+// job; onSelect gets the key of the step whose name or value is clicked, for a value its place too.
 function wpRail(shown: WfShown, onSelect: WpSelect): HTMLElement {
   const rail = el('div', 'wp-railcard');
   rail.setAttribute('aria-label', 'How a ticket reaches main');
@@ -704,7 +701,7 @@ function wpRail(shown: WfShown, onSelect: WpSelect): HTMLElement {
   const { rows, anchors } = wpJobRows(shown);
   const { brackets, inner } = wpJobRoutes(shown, rows, anchors);
   const stops = rows.map((row, index) => (row.add === undefined ? wpStopLine(shown, rows, anchors, index) : null));
-  rail.append(wpBand('The job', 'after Start, on a branch of its own', rows, brackets, onSelect, inner, stops, wpEngineNote()));
+  rail.append(wpBand('The job', 'after Start, on a branch of its own', rows, brackets, onSelect, inner, stops));
   return rail;
 }
 

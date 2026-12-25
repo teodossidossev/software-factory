@@ -890,7 +890,7 @@ test('workflow client (SF-416): a step\'s details in order: what it does with it
   const check = settingRows(page);
   assert.equal(check['Who checks']!.startsWith('Claude; Codex beside it when SF_TASK_CHECK_CODEX is auto'), true);
   assert.match(check['Check needed']!, /^always for a plan whose front matter says required, never for one that says skip; otherwise not needed for a small plan: /);
-  assert.match(check['Story points']!, /^On the workflow engine, when a plan lacks points: and has no Jira estimate usable on the scale \(1, 2, 3, 5, 8, 13\), Plan check can propose points or advise a split\. Off-scale Jira estimates round up, with split advice above 13\. Approved numeric proposals are saved\.$/);
+  assert.match(check['Story points']!, /^When a plan lacks points and has no Jira estimate usable on the scale \(1, 2, 3, 5, 8, 13\), Plan check can propose points or advise a split\. Off-scale Jira estimates round up, with split advice above 13\. Approved numeric proposals are saved\.$/);
   assert.equal(check['Plan revision'], 'A Task enters plan revision only when queued: 2 (plan_revision.rounds, workspaces.json); majors alone start the job at the cap: no (plan_revision.force_majors, default)');
   assert.deepEqual([check['Claude turn limit'], check.SF_TASK_CHECK_MAX_TURNS], ['30 · the factory\'s own (SF_TASK_CHECK_MAX_TURNS is not set)', undefined]);
   assert.deepEqual(inspector(page).querySelectorAll('.wf-paths li').map((node) => node.textContent).slice(0, 2), ['planning.task_check.enabled', 'planning.task_check.executor']);
@@ -1758,12 +1758,17 @@ function reviewRows(page: Page, key: string): string[] {
   return first === -1 ? [] : all.slice(first).map(([name, text]) => `${name}|${text}`);
 }
 type Classic = Awaited<ReturnType<typeof classic>>;
-// The selection of a workspace on the old engine.
-async function openOld(selection: unknown): Promise<Page> {
-  const page = await openPage('#workflow');
-  reads(page).at(-1)!.respond(200, { ...answer(selection), form: { engine: 'classic', models: { claude: [], codex: [] }, efforts: { claude: [], codex: [] } } });
-  await page.flush();
-  return page;
+// The answer of a server that tells two engines apart: each launch setting, limit and review once for
+// each of them, and the workspace's engine in form.
+function ofTwoEngines(selection: Classic, engine: string): Record<string, unknown> {
+  const twice = <T>(value: T): { classic: T; workflow: T } => ({ classic: value, workflow: value });
+  return {
+    ...answer({
+      ...selection, job_limits: twice(selection.job_limits), job_reviews: twice(selection.job_reviews),
+      nodes: selection.nodes.map((node) => (node.type === 'step' && node.launch_settings !== null ? { ...node, launch_settings: twice(node.launch_settings) } : node)),
+    }),
+    form: { ...FORM, engine }, can_edit_overlay: true,
+  };
 }
 
 test('workflow client: a step\'s limits by its action: each once, in the place of its setting\'s row, with its number and who set it: the workspace\'s file, the shared one, the environment, nobody', async () => {
@@ -1774,7 +1779,7 @@ test('workflow client: a step\'s limits by its action: each once, in the place o
   const factory = { turns: '150', continues: '1', review: '60', rounds: '3', gate: '5', budget: '5,000,000 tokens for every started 2,000 changed lines', lines: 'at most 30', files: 'at most 2', hung: 'ended after 10 minutes with no process running' };
   // The answer of the shared file's limits: the same numbers, each from that file (test/workflow-shared-page.test.ts reads one from the disk).
   const shared = await classic('app', {}, files);
-  Object.values(shared.job_limits.workflow).forEach((limit) => { limit.from = 'shared'; });
+  Object.values(shared.job_limits).forEach((limit) => { limit.from = 'shared'; });
   // The design review's row: its setting's, as every action's setting is said.
   const [ofEnv, ofFactory] = ['90 (SF_REVIEW_MAX_TURNS, environment)', '60 (SF_REVIEW_MAX_TURNS, default)'];
   for (const [selection, numbers, words, design] of [
@@ -1843,33 +1848,22 @@ test('workflow client: the limits go by the action\'s handler, not by a step\'s 
   }
 });
 
-test('workflow client: an answer without job_limits shows the settings\' rows and the route\'s resolved cap, on either engine, and one whose job_limits does not know a limit leaves its row out; with it the old engine\'s rows and route take the settings\' numbers, a cap with a number of its own as it stands', async () => {
+test('workflow client: an answer without job_limits shows the settings\' rows and the route\'s resolved cap, and one whose job_limits does not know a limit leaves its row out; a route\'s number is its resolved cap, on a return and forward', async () => {
   const selection = await classic('app', { SF_MAX_TURNS: '80', SF_TOOL_STALL_MIN: '0' }, ['limits: {implementer_max_turns: 300, stalled_review_rounds: 2, stalled_gate_rounds: 9, quick_fix_max_lines: 60, tool_stall_minutes: 25}']);
   const { job_limits: jobLimits, ...older } = selection;
   // As a server that knows the first six alone answers.
-  const six = (limits: Classic['job_limits']['workflow']): unknown => Object.fromEntries(Object.entries(limits).slice(0, 6));
-  const knowsSix = { ...selection, job_limits: { classic: six(jobLimits.classic), workflow: six(jobLimits.workflow) } };
-  for (const [page, turns, rounds, by] of [
-    [await openWorkflow(knowsSix), 300, 2, 'set for this workspace'], [await openOld(knowsSix), 80, 8, undefined],
-  ] as const) {
-    assert.deepEqual(actionRows(page, 'fix'), [
-      `Turn limit|${turns} · ${by ?? 'set for the whole factory (SF_MAX_TURNS)'}`, 'Continues after the turn limit|1 · the factory\'s own (SF_TURN_LIMIT_CONTINUES is not set)',
-      `Rounds without progress|${rounds} · ${by ?? 'set for the whole factory (SF_MAX_ITERATIONS)'}`, 'Fix session|resume (SF_FIX_SESSION, default)',
-    ]);
-  }
-  const route = (page: Page, id = 'review_fix'): string => labels(page).find(([routes]) => routes.split(' ').includes(id))![1];
-  for (const page of [await openWorkflow(older), await openOld(older)]) {
-    assert.deepEqual(actionRows(page, 'fix'), ['Turn limit|80 (SF_MAX_TURNS, environment)', 'Continues after the turn limit|1 (SF_TURN_LIMIT_CONTINUES, default)', 'Fix session|resume (SF_FIX_SESSION, default)']);
-    assert.deepEqual(actionRows(page, 'codex_gate').slice(-2), ['Tokens per 2000 changed lines|5000000 (SF_GATE_MAX_TOKENS, default)', 'Rounds without progress|5 (SF_GATE_MAX_ROUNDS, default)']);
-    assert.equal(route(page), '↺ Findings go back to Fix, up to 2 rounds without progress');
-  }
-  assert.equal(route(await openWorkflow(selection)), '↺ Findings go back to Fix, up to 2 rounds without progress');
-  const old = await openOld(selection);
-  assert.deepEqual([route(old), route(old, 'tests_fix')], ['↺ Findings go back to Fix, up to 8 rounds without progress', '↺ A failure goes back to Fix, up to 2 rounds each']);
-  assert.deepEqual(actionRows(old, 'fix').filter((row) => !/^(Continues|Fix session)/.test(row)), [
-    'Turn limit|80 · set for the whole factory (SF_MAX_TURNS)', 'Rounds without progress|8 · set for the whole factory (SF_MAX_ITERATIONS)', 'Hung command|not watched · set for the whole factory (SF_TOOL_STALL_MIN)',
-    'Quick fix without a review, changed lines|at most 30 · the factory\'s own (SF_QUICK_FIX_MAX_LINES is not set)', 'Quick fix without a review, files|at most 2 · the factory\'s own (SF_QUICK_FIX_MAX_FILES is not set)',
+  const knowsSix = { ...selection, job_limits: Object.fromEntries(Object.entries(jobLimits).slice(0, 6)) };
+  assert.deepEqual(actionRows(await openWorkflow(knowsSix), 'fix'), [
+    'Turn limit|300 · set for this workspace', 'Continues after the turn limit|1 · the factory\'s own (SF_TURN_LIMIT_CONTINUES is not set)',
+    'Rounds without progress|2 · set for this workspace', 'Fix session|resume (SF_FIX_SESSION, default)',
   ]);
+  const route = (page: Page, id = 'review_fix'): string => labels(page).find(([routes]) => routes.split(' ').includes(id))![1];
+  const before = await openWorkflow(older);
+  assert.deepEqual(actionRows(before, 'fix'), ['Turn limit|80 (SF_MAX_TURNS, environment)', 'Continues after the turn limit|1 (SF_TURN_LIMIT_CONTINUES, default)', 'Fix session|resume (SF_FIX_SESSION, default)']);
+  assert.deepEqual(actionRows(before, 'codex_gate').slice(-2), ['Tokens per 2000 changed lines|5000000 (SF_GATE_MAX_TOKENS, default)', 'Rounds without progress|5 (SF_GATE_MAX_ROUNDS, default)']);
+  assert.equal(route(before), '↺ Findings go back to Fix, up to 2 rounds without progress');
+  const full = await openWorkflow(selection);
+  assert.deepEqual([route(full), route(full, 'tests_fix')], ['↺ Findings go back to Fix, up to 2 rounds without progress', '↺ A failure goes back to Fix, up to 2 rounds each']);
   // The gate's rounds behind the cap, on a return and on a forward route, which the details alone show.
   const gated = {
     ...selection, transitions: selection.transitions.map((item) => (item.id === 'review_fix' ? { ...item, cap: { setting: 'SF_GATE_MAX_ROUNDS' as const }, resolved_cap: 9 }
@@ -1879,10 +1873,64 @@ test('workflow client: an answer without job_limits shows the settings\' rows an
     stepButton(page, key).click();
     return partOf(page, 'By itself')!.querySelectorAll('li').map((node) => node.textContent);
   };
-  for (const [page, gate, forward] of [[await openWorkflow(gated), 9, 2], [await openOld(gated), 5, 8]] as const) {
-    assert.deepEqual([route(page), byItself(page, 'claude_review'), byItself(page, 'simplify')], [
-      `↺ Findings go back to Fix, up to ${gate} rounds`, [`Findings go back to Fix, up to ${gate} rounds.`], [`On failure: goes on to Tests and end-to-end, up to ${forward} rounds.`],
-    ]);
+  const page = await openWorkflow(gated);
+  assert.deepEqual([route(page), byItself(page, 'claude_review'), byItself(page, 'simplify')], [
+    '↺ Findings go back to Fix, up to 9 rounds', ['Findings go back to Fix, up to 9 rounds.'], ['On failure: goes on to Tests and end-to-end, up to 2 rounds.'],
+  ]);
+});
+
+test('workflow client: an answer that names no engine has a step\'s controls and says what each switched-off step means; no page speaks of an old engine', async () => {
+  const off = ['claude_review', 'last_review', 'design_review'];
+  const means: Record<string, string> = {
+    claude_review: 'Codex alone reviews every change. A Task that asks for the Claude review does not start.',
+    codex_gate: 'Claude alone reviews every change. A Task that asks for the Codex gate does not start.',
+    last_review: 'Nobody reads the finished change once more before the commit.',
+    design_review: 'A Task that claims a redesign or a nontrivial change does not start without a waiver.',
+  };
+  for (const steps of [off, ['codex_gate']]) {
+    const page = await openPage('#workflow');
+    const selection = await classic('app', GATED, ['steps:', ...steps.map((id) => `  ${id}: {enabled: false}`)]);
+    reads(page).at(-1)!.respond(200, { ...answer(selection), form: FORM, can_edit_overlay: true });
+    await page.flush();
+    for (const id of steps) {
+      stepButton(page, id).click();
+      assert.deepEqual([offered(page, `steps.${id}.enabled`), settingRows(page).Enabled!.includes(means[id]!)], [['On', 'Off*'], true], id);
+      assert.ok(offered(page, `steps.${id}.effort`).length > 0, id);
+      assert.doesNotMatch(root(page).textContent, /(?:old|classic) engine/i);
+    }
+  }
+});
+
+test('workflow client: an older server\'s answer, with its values once for each of two engines, draws the rail and every step\'s details; a limit and a review have no row, and Model and Effort show the settings that the step\'s action binds', async () => {
+  const selection = await classic('app', { ...GATED, SF_REVIEW_MODEL: 'review-model', SF_REVIEW_EFFORT: 'xhigh', SF_CODEX_MODEL: 'gate-model', SF_CODEX_EFFORT: 'low' });
+  const { job_limits: _limits, job_reviews: _reviews, ...without } = selection;
+  const bare = await openPage('#workflow');
+  reads(bare).at(-1)!.respond(200, { ...answer(without), form: FORM, can_edit_overlay: true });
+  await bare.flush();
+  for (const engine of ['classic', 'workflow']) {
+    const page = await openPage('#workflow');
+    reads(page).at(-1)!.respond(200, ofTwoEngines(selection, engine));
+    await page.flush();
+    assert.ok(root(page).querySelector('.wp-railcard') !== null, engine);
+    assert.deepEqual([railKeys(page), labels(page)], [railKeys(bare), labels(bare)], engine);
+    for (const key of railKeys(page)) {
+      stepButton(page, key).click();
+      stepButton(bare, key).click();
+      assert.deepEqual([detailsTitle(page), settingRows(page)], [detailsTitle(bare), settingRows(bare)], `${engine} ${key}`);
+      assert.doesNotMatch(root(page).textContent, /(?:old|classic) engine|undefined|NaN|\[object/i, key);
+    }
+    assert.deepEqual(['claude_review', 'codex_gate', 'handover'].flatMap((key) => reviewRows(page, key)), [], engine);
+    // The words that only a limit's row has: who set it, in place of the setting's source.
+    assert.ok(['implement', 'fix', 'mr_text', 'claude_review', 'codex_gate', 'simplify', 'last_review'].every((key) => actionRows(page, key).every((row) => !/ · |^Hung command|^Quick fix/.test(row))), engine);
+    const launch = (key: string): unknown[] => {
+      stepButton(page, key).click();
+      return [settingRows(page).Model, settingRows(page).Effort].map((text) => text?.match(/^(\S+(?: \S+)*? · set for the whole factory \(SF_\w+\))/)?.[1]);
+    };
+    assert.deepEqual([launch('implement')[0], launch('claude_review'), launch('codex_gate')], [
+      'Opus 5.5 · set for the whole factory (SF_MODEL)',
+      ['review-model · set for the whole factory (SF_REVIEW_MODEL)', 'xhigh · set for the whole factory (SF_REVIEW_EFFORT)'],
+      ['gate-model · set for the whole factory (SF_CODEX_MODEL)', 'low · set for the whole factory (SF_CODEX_EFFORT)'],
+    ], engine);
   }
 });
 
@@ -1932,27 +1980,17 @@ test('workflow client: who reviews and how closely, as the last rows of the Clau
   ]);
 });
 
-test('workflow client: "Which Tasks" says why alone where the gate is off, on either engine; the row is gone where the new engine\'s workflow turns the Claude review off, and stays on the old one, whose rows take the settings whatever the file says', async () => {
-  const off = { SF_GATE: 'off', SF_CLAUDE_REVIEW: 'always' };
-  for (const page of [await openWorkflow(await classic('app', off)), await openOld(await classic('app', off))]) {
-    assert.deepEqual(reviewRows(page, 'claude_review'), [`${TASKS}|${EVERY}`]);
-  }
+test('workflow client: "Which Tasks" says why alone where the gate is off, by the setting or by the workflow; the row is gone where the workflow turns the Claude review off', async () => {
+  const off = await openWorkflow(await classic('app', { SF_GATE: 'off', SF_CLAUDE_REVIEW: 'always' }));
+  assert.deepEqual(reviewRows(off, 'claude_review'), [`${TASKS}|${EVERY}`]);
   const gateOff = await classic('app', GATED, ['steps: {codex_gate: {enabled: false}}', 'reviews: {claude_review: ticket}']);
   assert.deepEqual(reviewRows(await openWorkflow(gateOff), 'claude_review'), [`${TASKS}|${EVERY}`]);
-  assert.deepEqual(reviewRows(await openOld(gateOff), 'claude_review'), [`${TASKS}|${TICKET} · the factory's own (SF_CLAUDE_REVIEW is not set)`]);
 
   const claudeOff = await classic('app', GATED, ['steps: {claude_review: {enabled: false}}', 'reviews: {claude_review: always, gate_level: full, gate_full_paths: [a/**], sensitive_paths: [b/**]}']);
-  const page = await openPage('#workflow');
-  reads(page).at(-1)!.respond(200, { ...answer(claudeOff), form: { engine: 'workflow', models: { claude: [], codex: [] }, efforts: { claude: [], codex: [] } } });
-  await page.flush();
+  const page = await openWorkflow(claudeOff);
   assert.deepEqual(reviewRows(page, 'claude_review'), []);
   assert.match(settingRows(page).Enabled!, /^off · set for this workspace\s*Codex alone reviews every change\./);
   assert.equal(reviewRows(page, 'codex_gate')[0], `${FULL}|always · set for this workspace`);
-  const old = await openOld(claudeOff);
-  assert.deepEqual(['claude_review', 'codex_gate', 'handover'].flatMap((key) => reviewRows(old, key)), [
-    `${TASKS}|${TICKET} · the factory's own (SF_CLAUDE_REVIEW is not set)`, `${FULL}|${BY_RISK} · the factory's own (SF_GATE_LEVEL is not set)`, `${FULL_PATHS}|none · the factory's own (SF_GATE_FULL_PATHS is not set)`,
-    ...Array<string>(2).fill(`${SENSITIVE}|none · the factory's own (SF_SENSITIVE_PATHS is not set)`),
-  ]);
 });
 
 test('workflow client: the rows of the reviews go by the action\'s handler, not by a step\'s ID or label; a setting of theirs that an action binds has no second row; an older answer without job_reviews has none of them', async () => {
@@ -1973,9 +2011,8 @@ test('workflow client: the rows of the reviews go by the action\'s handler, not 
   assert.ok(actionRows(page, 'codex_gate').every((row) => row.startsWith('Token budget|') || row.startsWith('Rounds without progress|')));
 
   const { job_reviews: _reviews, ...older } = selection;
-  for (const before of [await openWorkflow(older), await openOld(older)]) {
-    assert.deepEqual(['claude_review', 'codex_gate', 'handover'].flatMap((key) => reviewRows(before, key)), []);
-  }
+  const before = await openWorkflow(older);
+  assert.deepEqual(['claude_review', 'codex_gate', 'handover'].flatMap((key) => reviewRows(before, key)), []);
 });
 
 test('workflow client: the details\' Model and Effort say each value and where it comes from: the step, its setting, Codex\'s config.toml at its top level or in a profile, else the agent\'s default, for a step, the plan check and the plan revision', async () => {
@@ -2076,8 +2113,8 @@ test('workflow client: a value on the rail leads to its row in the details, scro
   assert.ok(inspector(full).querySelectorAll('dd button').length > 0);
 });
 
-// The form's part of an answer, app on the new engine.
-const FORM = { engine: 'workflow', models: { claude: ['claude-opus-5-6[1m]'], codex: [] }, efforts: { claude: ['low', 'high'], codex: ['low'] } };
+// The form's part of an answer.
+const FORM = { models: { claude: ['claude-opus-5-6[1m]'], codex: [] }, efforts: { claude: ['low', 'high'], codex: ['low'] } };
 // The buttons of a value's group in the details, the pressed one marked by a star.
 const offered = (page: Page, at: string): string[] => inspector(page).querySelectorAll('dd button').filter((node) => node.dataset.wf?.startsWith(`fm:${at}=`) === true)
   .map((node) => `${node.textContent}${node.getAttribute('aria-pressed') === 'true' ? '*' : ''}`);
@@ -2122,10 +2159,10 @@ test('workflow client: the switches, who checks and the rounds as buttons, none 
   assert.equal(settingRows(renamed).Enabled, 'off · set for this workspaceCodex alone reviews every change. A Task that asks for the Claude review does not start.');
   stepButton(renamed, 'codex_gate').click();
   assert.equal(settingRows(renamed).Enabled, 'off · set for this workspace');
-  // An answer from before the files were named says on or off alone.
+  // An answer from before the files were named says on or off, without who set it, and what off means.
   const before = await openWorkflow({ ...selection, nodes: selection.nodes.map((node) => (node.type === 'step' ? { ...node, enabled_in: undefined, added_in: undefined } : node)) });
   stepButton(before, 'design_review').click();
-  assert.equal(settingRows(before).Enabled, 'off');
+  assert.equal(settingRows(before).Enabled, 'offA Task that claims a redesign or a nontrivial change does not start without a waiver.');
 });
 
 test('workflow client: whether Simplify runs and who decides: the workspace\'s file, the shared one, the setting in the environment or nobody; where it does not run the rail shows it grey, without its model and effort; the bar\'s line names no setting; an answer without the setting as before', async () => {
@@ -2997,8 +3034,7 @@ test('workflow step: "Enabled" says of a step that is on and does not run that t
   const [on, off] = [await withFile(readsBy()), await withFile(readsBy('enabled: false'))];
   const reviewsOff = { ...OWN, own_step: 'reviews_off' };
   for (const [name, selection, given, expected] of [
-    ['on', on, { form: reviewsOff }, REVIEWS_OFF], ['on, no edit', on, { form: reviewsOff, can_edit_overlay: false }, REVIEWS_OFF], ['on, on the old engine', on, { form: { ...reviewsOff, engine: 'classic' } }, REVIEWS_OFF],
-    ['off', off, { form: reviewsOff }, null], ['it runs', on, {}, null], ['no field', on, { form: FORM }, null],
+    ['on', on, { form: reviewsOff }, REVIEWS_OFF], ['on, no edit', on, { form: reviewsOff, can_edit_overlay: false }, REVIEWS_OFF],    ['off', off, { form: reviewsOff }, null], ['it runs', on, {}, null], ['no field', on, { form: FORM }, null],
   ] as const) {
     const page = await openSteps(selection, given);
     stepButton(page, 'human-review').click();

@@ -3004,7 +3004,7 @@ test('a snapshot\'s resolved_limits read back: a nonempty list of registered lim
   assert.throws(() => read(['review_max_turns'], 'classic'), { code: 'snapshot_malformed' });
 });
 
-test('the page\'s limits of the next job: for every source the numbers a claim freezes from the same files and settings, each with where it comes from; beside them the old engine\'s, the settings alone; a cap that names a setting has the claim\'s number', async () => {
+test('the page\'s limits of the next job: for every source the numbers a claim freezes from the same files and settings, each with where it comes from; a cap that names a setting has the claim\'s number', async () => {
   const env = { SF_MAX_TURNS: '40', SF_MAX_ITERATIONS: '8', SF_GATE_MAX_TOKENS: '9000', SF_QUICK_FIX_MAX_LINES: '50', SF_TOOL_STALL_MIN: '0' };
   const setting: Record<string, string> = {
     stalled_review_rounds: 'SF_MAX_ITERATIONS', stalled_gate_rounds: 'SF_GATE_MAX_ROUNDS', implementer_max_turns: 'SF_MAX_TURNS', implementer_turn_limit_continues: 'SF_TURN_LIMIT_CONTINUES',
@@ -3027,27 +3027,26 @@ test('the page\'s limits of the next job: for every source the numbers a claim f
     quick_fix_max_lines: 60, quick_fix_max_files: 4, tool_stall_minutes: 25,
   });
   const extending = (limits: string): string => limitsOverlay(limits, 'shared');
-  for (const [what, given, root, expected, classic] of [
-    ['nothing set: the template', {}, await settings(), own, own],
-    ['the settings', env, await settings(), set, set],
-    ['the own file, every limit', env, await settings(limitsOverlay(all)), everywhere('overlay'), set],
-    ['the shared file, every limit', env, await sharing(limitsOverlay(all)), everywhere('shared'), set],
-    ['the template\'s own number in the own file', env, await settings(limitsOverlay('implementer_max_turns: 150')), { ...set, implementer_max_turns: { value: 150, from: 'overlay' } }, set],
-    ['the template\'s own number in the shared file', env, await sharing(limitsOverlay('implementer_max_turns: 150')), { ...set, implementer_max_turns: { value: 150, from: 'shared' } }, set],
-    ['no continuation in the own file', { ...env, SF_TURN_LIMIT_CONTINUES: '2' }, await settings(limitsOverlay('implementer_turn_limit_continues: 0')),
-      { ...set, implementer_turn_limit_continues: { value: 0, from: 'overlay' } }, { ...set, implementer_turn_limit_continues: { value: 2, from: 'setting' } }],
-    ['no continuation by the setting', { SF_TURN_LIMIT_CONTINUES: '0' }, await settings(), { ...own, implementer_turn_limit_continues: { value: 0, from: 'setting' } }, { ...own, implementer_turn_limit_continues: { value: 0, from: 'setting' } }],
+  for (const [what, given, root, expected] of [
+    ['nothing set: the template', {}, await settings(), own],
+    ['the settings', env, await settings(), set],
+    ['the own file, every limit', env, await settings(limitsOverlay(all)), everywhere('overlay')],
+    ['the shared file, every limit', env, await sharing(limitsOverlay(all)), everywhere('shared')],
+    ['the template\'s own number in the own file', env, await settings(limitsOverlay('implementer_max_turns: 150')), { ...set, implementer_max_turns: { value: 150, from: 'overlay' } }],
+    ['the template\'s own number in the shared file', env, await sharing(limitsOverlay('implementer_max_turns: 150')), { ...set, implementer_max_turns: { value: 150, from: 'shared' } }],
+    ['no continuation in the own file', { ...env, SF_TURN_LIMIT_CONTINUES: '2' }, await settings(limitsOverlay('implementer_turn_limit_continues: 0')), { ...set, implementer_turn_limit_continues: { value: 0, from: 'overlay' } }],
+    ['no continuation by the setting', { SF_TURN_LIMIT_CONTINUES: '0' }, await settings(), { ...own, implementer_turn_limit_continues: { value: 0, from: 'setting' } }],
     ['one number of the own file over the shared one\'s', env, await sharing(limitsOverlay('implementer_max_turns: 300, review_max_turns: 90'), extending('review_max_turns: 12')),
-      { ...set, implementer_max_turns: { value: 300, from: 'shared' }, review_max_turns: { value: 12, from: 'overlay' } }, set],
+      { ...set, implementer_max_turns: { value: 300, from: 'shared' }, review_max_turns: { value: 12, from: 'overlay' } }],
     ['a quick fix\'s files and no watch in the own file, its lines in the shared one', { SF_TOOL_STALL_MIN: '15' }, await sharing(limitsOverlay('quick_fix_max_lines: 60, quick_fix_max_files: 5'), extending('quick_fix_max_files: 4, tool_stall_minutes: 0')),
-      { ...own, quick_fix_max_lines: { value: 60, from: 'shared' }, quick_fix_max_files: { value: 4, from: 'overlay' }, tool_stall_minutes: { value: 0, from: 'overlay' } }, { ...own, tool_stall_minutes: { value: 15, from: 'setting' } }],
-    ['an own file that leaves the shared one', env, await sharing(limitsOverlay(all), 'schema_version: 1\nextends: classic\n'), set, set],
+      { ...own, quick_fix_max_lines: { value: 60, from: 'shared' }, quick_fix_max_files: { value: 4, from: 'overlay' }, tool_stall_minutes: { value: 0, from: 'overlay' } }],
+    ['an own file that leaves the shared one', env, await sharing(limitsOverlay(all), 'schema_version: 1\nextends: classic\n'), set],
   ] as const) {
     const config = await limitConfig(given);
     const payload = parseSnapshot(await prepareWorkflowSnapshot(WORKSPACE, config, taskText(), undefined, root, CLAIM), 'workflow').payload;
     const view = viewOf(await loadWorkflow('demo', root), config);
-    assert.deepEqual(view.job_limits, { workflow: named(expected), classic: named(classic) }, what);
-    assert.deepEqual(Object.fromEntries(LIMIT_NAMES.map((name) => [name, view.job_limits.workflow[name].value])), Object.fromEntries(LIMIT_NAMES.map((name) => [name, payload.workflow.limits[name]])), what);
+    assert.deepEqual(view.job_limits, named(expected), what);
+    assert.deepEqual(Object.fromEntries(LIMIT_NAMES.map((name) => [name, view.job_limits[name].value])), Object.fromEntries(LIMIT_NAMES.map((name) => [name, payload.workflow.limits[name]])), what);
     assert.deepEqual(capOf(view), [payload.workflow.limits.stalled_review_rounds, 2], what);
   }
   // A template without the fields, frozen as the claim does it: the factory's numbers, which its other numbers do not hide.
@@ -3057,8 +3056,8 @@ test('the page\'s limits of the next job: for every source the numbers a claim f
   const config = { ...await limitConfig({}), maxIterations: 11, reviewMaxTurns: 61, gateMaxRounds: 12 };
   const bytes = workflowSnapshotBytes(loaded.workflow, validateQualityFloor(loaded.workflow, new Map(), true), [], WORKSPACE, claimLimits(loaded, loaded.workflow.limits, config));
   const view = viewOf(loaded, config);
-  assert.deepEqual(view.job_limits.workflow, named({ ...own, stalled_review_rounds: { value: 11, from: 'default' }, review_max_turns: { value: 61, from: 'default' }, stalled_gate_rounds: { value: 4, from: 'default' } }));
-  assert.deepEqual(LIMIT_NAMES.map((name) => view.job_limits.workflow[name].value), LIMIT_NAMES.map((name) => parseSnapshot(bytes, 'workflow').payload.workflow.limits[name]));
+  assert.deepEqual(view.job_limits, named({ ...own, stalled_review_rounds: { value: 11, from: 'default' }, review_max_turns: { value: 61, from: 'default' }, stalled_gate_rounds: { value: 4, from: 'default' } }));
+  assert.deepEqual(LIMIT_NAMES.map((name) => view.job_limits[name].value), LIMIT_NAMES.map((name) => parseSnapshot(bytes, 'workflow').payload.workflow.limits[name]));
   assert.deepEqual(capOf(view), [11, 2]);
   // What the files say stays beside it: the limits and the YAML of a template without the field.
   assert.deepEqual([view.limits.review_max_turns, view.yaml.includes('review_max_turns')], [null, false]);

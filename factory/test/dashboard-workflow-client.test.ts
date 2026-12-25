@@ -1688,11 +1688,19 @@ test('workflow client: the plan check\'s details have Claude\'s turns after its 
 // A step's rows between Effort and what the step itself declares, in their order: its action's
 // settings and its limits, a name that comes twice twice.
 const DECLARED = ['Time limit', 'Session', 'Escalation', 'Skills', 'Principles', 'Budget', 'Quality floor', 'Optional', 'Enabled'];
-function actionRows(page: Page, key: string): string[] {
+const REVIEWS = ['Which Tasks', 'When it runs in full', 'More paths that make it full', 'More sensitive paths'];
+function namedRows(page: Page, key: string): Array<readonly [name: string, text: string]> {
   stepButton(page, key).click();
   const cells = partOf(page, 'Settings')!.querySelectorAll('dt, dd').map((node) => node.textContent);
-  const named = cells.flatMap((name, index) => (index % 2 === 0 ? [[name, cells[index + 1]!] as const] : []));
-  return named.filter(([name]) => name !== 'Model' && name !== 'Effort' && !DECLARED.includes(name)).map(([name, text]) => `${name}|${text}`);
+  return cells.flatMap((name, index) => (index % 2 === 0 ? [[name, cells[index + 1]!] as const] : []));
+}
+const actionRows = (page: Page, key: string): string[] =>
+  namedRows(page, key).filter(([name]) => name !== 'Model' && name !== 'Effort' && ![...DECLARED, ...REVIEWS].includes(name)).map(([name, text]) => `${name}|${text}`);
+// Its rows from the first one of the reviews to its last row, whatever that is; none without one.
+function reviewRows(page: Page, key: string): string[] {
+  const all = namedRows(page, key);
+  const first = all.findIndex(([name]) => REVIEWS.includes(name));
+  return first === -1 ? [] : all.slice(first).map(([name, text]) => `${name}|${text}`);
 }
 type Classic = Awaited<ReturnType<typeof classic>>;
 // The selection of a workspace on the old engine.
@@ -1820,6 +1828,98 @@ test('workflow client: an answer without job_limits shows the settings\' rows an
     assert.deepEqual([route(page), byItself(page, 'claude_review'), byItself(page, 'simplify')], [
       `↺ Findings go back to Fix, up to ${gate} rounds`, [`Findings go back to Fix, up to ${gate} rounds.`], [`On failure: goes on to Tests and end-to-end, up to ${forward} rounds.`],
     ]);
+  }
+});
+
+// The Codex gate on, by an executable file.
+const GATED = { SF_CODEX: process.execPath };
+const [TASKS, FULL, FULL_PATHS, SENSITIVE] = REVIEWS as [string, string, string, string];
+const TICKET = 'only a Task that asks for it (review: claude)';
+const ALWAYS = 'every Task but one that asks for Codex alone (review: codex)';
+const EVERY = 'every Task, because the Codex gate is off';
+const BY_RISK = 'by the risk of the change, and always where it reviews alone';
+
+test('workflow client: who reviews and how closely, as the last rows of the Claude review, the Codex gate and the hand-over: each text with each origin, no control and no place in the file, and in no other step', async () => {
+  const files = ['reviews:', '  claude_review: always', '  gate_level: full', '  gate_full_paths: [migrations/**, src/billing/**]', '  sensitive_paths: [src/keys/**]'];
+  const others = ['reviews:', '  claude_review: ticket', '  gate_level: auto', '  gate_full_paths: []', '  sensitive_paths: []'];
+  const env = { ...GATED, SF_CLAUDE_REVIEW: 'always', SF_GATE_LEVEL: 'full', SF_GATE_FULL_PATHS: 'migrations/**,src/billing/**', SF_SENSITIVE_PATHS: 'src/keys/**' };
+  const set = [ALWAYS, 'always', 'migrations/**, src/billing/**', 'src/keys/**'];
+  const unset = [TICKET, BY_RISK, 'none', 'none'];
+  const factory = (name: string): string => `set for the whole factory (${name})`;
+  const nobody = (name: string): string => `the factory's own (${name} is not set)`;
+  for (const [selection, texts, words] of [
+    [await classic('app', GATED, files), set, () => 'set for this workspace'],
+    [await classic('app', env, others), unset, () => 'set for this workspace'],
+    [await classic('app', GATED, [], files), set, () => 'from the shared settings'],
+    [await classic('app', env, [], others), unset, () => 'from the shared settings'],
+    [await classic('app', env), set, factory],
+    [await classic('app', { ...GATED, SF_CLAUDE_REVIEW: 'ticket', SF_GATE_LEVEL: 'auto' }), unset, (name: string) => (name === 'SF_CLAUDE_REVIEW' || name === 'SF_GATE_LEVEL' ? factory(name) : nobody(name))],
+    [await classic('app', GATED), unset, nobody],
+  ] as Array<[Classic, string[], (name: string) => string]>) {
+    const page = await openWorkflow(selection);
+    const sensitive = `${SENSITIVE}|${texts[3]} · ${words('SF_SENSITIVE_PATHS')}`;
+    assert.deepEqual(reviewRows(page, 'claude_review'), [`${TASKS}|${texts[0]} · ${words('SF_CLAUDE_REVIEW')}`]);
+    assert.equal(partOf(page, 'Settings')!.querySelectorAll('dt').at(-1)!.dataset.at, undefined);
+    assert.deepEqual(reviewRows(page, 'codex_gate'), [`${FULL}|${texts[1]} · ${words('SF_GATE_LEVEL')}`, `${FULL_PATHS}|${texts[2]} · ${words('SF_GATE_FULL_PATHS')}`, sensitive]);
+    assert.deepEqual(reviewRows(page, 'handover'), [sensitive]);
+    for (const node of selection.nodes) {
+      if (node.type === 'step' && !['claude_review', 'codex_gate', 'handover'].includes(node.id) && root(page).querySelectorAll('button').some((each) => each.dataset.wfstep === node.id)) {
+        assert.deepEqual(reviewRows(page, node.id), [], node.id);
+      }
+    }
+  }
+  // The settings of all workspaces, on their own page.
+  const all = await openPage('#workflow?ws=_shared');
+  reads(all)[0]!.respond(200, answer(await classic('_shared', GATED, files)));
+  await all.flush();
+  assert.deepEqual([...reviewRows(all, 'claude_review'), ...reviewRows(all, 'codex_gate')], [
+    `${TASKS}|${ALWAYS} · set for all workspaces`, `${FULL}|always · set for all workspaces`, `${FULL_PATHS}|migrations/**, src/billing/** · set for all workspaces`, `${SENSITIVE}|src/keys/** · set for all workspaces`,
+  ]);
+});
+
+test('workflow client: "Which Tasks" says why alone where the gate is off, on either engine; the row is gone where the new engine\'s workflow turns the Claude review off, and stays on the old one, whose rows take the settings whatever the file says', async () => {
+  const off = { SF_GATE: 'off', SF_CLAUDE_REVIEW: 'always' };
+  for (const page of [await openWorkflow(await classic('app', off)), await openOld(await classic('app', off))]) {
+    assert.deepEqual(reviewRows(page, 'claude_review'), [`${TASKS}|${EVERY}`]);
+  }
+  const gateOff = await classic('app', GATED, ['steps: {codex_gate: {enabled: false}}', 'reviews: {claude_review: ticket}']);
+  assert.deepEqual(reviewRows(await openWorkflow(gateOff), 'claude_review'), [`${TASKS}|${EVERY}`]);
+  assert.deepEqual(reviewRows(await openOld(gateOff), 'claude_review'), [`${TASKS}|${TICKET} · the factory's own (SF_CLAUDE_REVIEW is not set)`]);
+
+  const claudeOff = await classic('app', GATED, ['steps: {claude_review: {enabled: false}}', 'reviews: {claude_review: always, gate_level: full, gate_full_paths: [a/**], sensitive_paths: [b/**]}']);
+  const page = await openPage('#workflow');
+  reads(page).at(-1)!.respond(200, { ...answer(claudeOff), form: { engine: 'workflow', models: { claude: [], codex: [] }, efforts: { claude: [], codex: [] } } });
+  await page.flush();
+  assert.deepEqual(reviewRows(page, 'claude_review'), []);
+  assert.match(settingRows(page).Enabled!, /^off · set for this workspace\s*Codex alone reviews every change\./);
+  assert.equal(reviewRows(page, 'codex_gate')[0], `${FULL}|always · set for this workspace`);
+  const old = await openOld(claudeOff);
+  assert.deepEqual(['claude_review', 'codex_gate', 'handover'].flatMap((key) => reviewRows(old, key)), [
+    `${TASKS}|${TICKET} · the factory's own (SF_CLAUDE_REVIEW is not set)`, `${FULL}|${BY_RISK} · the factory's own (SF_GATE_LEVEL is not set)`, `${FULL_PATHS}|none · the factory's own (SF_GATE_FULL_PATHS is not set)`,
+    ...Array<string>(2).fill(`${SENSITIVE}|none · the factory's own (SF_SENSITIVE_PATHS is not set)`),
+  ]);
+});
+
+test('workflow client: the rows of the reviews go by the action\'s handler, not by a step\'s ID or label; a setting of theirs that an action binds has no second row; an older answer without job_reviews has none of them', async () => {
+  const selection = await classic('app', { ...GATED, SF_GATE_LEVEL: 'full' });
+  // The loader refuses such a step, so the client gets it as an answer: another ID and action, the same handler.
+  const renamed = { ...selection, nodes: selection.nodes.map((node) => (node.type === 'step' && node.id === 'claude_review' ? { ...node, id: 'second_look', action: 'second_look' } : node)) };
+  assert.deepEqual(reviewRows(await openWorkflow(renamed), 'second_look'), [`${TASKS}|${TICKET} · the factory's own (SF_CLAUDE_REVIEW is not set)`]);
+  // A step of the name with another handler has none.
+  const other = { ...selection, nodes: selection.nodes.map((node) => (node.type === 'step' && node.id === 'claude_review' ? { ...node, action_handler: 'skill' } : node)) };
+  assert.deepEqual(reviewRows(await openWorkflow(other), 'claude_review'), []);
+
+  // The gate's action binds one of the four; the server then has its row, only as set.
+  const actions = ['bindings:', '  actions:', '    codex_gate: {executor: codex, handler: codex_gate, settings: {level: SF_GATE_LEVEL, max_rounds: SF_GATE_MAX_ROUNDS}}'];
+  const bound = await classic('app', { ...GATED, SF_GATE_LEVEL: 'full' }, actions);
+  assert.deepEqual(bound.settings.find(({ name }) => name === 'SF_GATE_LEVEL'), { name: 'SF_GATE_LEVEL', value: 'set', source: 'environment' });
+  const page = await openWorkflow(bound);
+  assert.deepEqual(namedRows(page, 'codex_gate').filter(([, text]) => text.includes('SF_GATE_LEVEL')), [[FULL, 'always · set for the whole factory (SF_GATE_LEVEL)']]);
+  assert.ok(actionRows(page, 'codex_gate').every((row) => row.startsWith('Token budget|') || row.startsWith('Rounds without progress|')));
+
+  const { job_reviews: _reviews, ...older } = selection;
+  for (const before of [await openWorkflow(older), await openOld(older)]) {
+    assert.deepEqual(['claude_review', 'codex_gate', 'handover'].flatMap((key) => reviewRows(before, key)), []);
   }
 });
 

@@ -8,10 +8,10 @@
 // all workspaces", "set for the whole factory", "the factory's own"), and the sentence under a value
 // that takes a protection away or that nothing uses (wpMeaning). Also the words of the settings all
 // workspaces share, where the page shows those (wpAll): who gets a value (wpReach), and the two
-// buttons that lead from one workspace to all and back (wpPair). A step's limits are those the
-// workspace's next job gets, for all workspaces those of one whose own file sets none. On the old
-// engine a step's model and effort are the factory's settings at both places, and so are its limits,
-// whatever the settings files say. The controls in the rows
+// buttons that lead from one workspace to all and back (wpPair). A step's limits, and who reviews and
+// how closely, are those the workspace's next job gets, for all workspaces those of one whose own file
+// sets none. On the old engine a step's model and effort are the factory's settings at both places, and
+// so are its limits and the reviews, whatever the settings files say. The controls in the rows
 // and the words after a rail button's value are workflow-form.js's. Every string of the answer is set
 // as text. A classic script, loaded in order with defer, sharing the page's globals with the others.
 // This file has no import or export on purpose: the compiler keeps it a script, so its top-level
@@ -471,12 +471,14 @@ function wpLimitText(name: WpLimitName, { value, from, setting }: WpLimit): stri
 // The rows of an action's settings but for the model and the effort, with the limits of the step's
 // session (WP_LIMITS) in them, each once: a limit stands where the action binds its setting, one whose
 // setting the action does not bind after the last of those it binds, else at the end. No other row has
-// the setting of a limit or the name of one of these. An older projection without job_limits, and a
+// the setting of a limit or the name of one of these, and none, at any step, has a setting of the
+// reviews: wpReviewRows says what holds at the steps that go by it. An older projection without job_limits, and a
 // step whose session takes none, have the settings alone; a limit an older one does not know has no row.
 function wpActionRows(shown: WfShown, step: WorkflowViewStep): WfSettingRow[] {
+  const reviews = Object.values(wpJobReviews(shown) ?? {}).map((review) => review.setting);
   const bound = (step.action_settings ?? []).flatMap(({ field, setting }): Array<{ setting: string; row: WfSettingRow }> => {
     const found = wpSetting(shown, setting);
-    if (field === 'model' || field === 'effort' || found === undefined || (field === 'timeout_ms' && step.timeout_ms !== null)) {
+    if (field === 'model' || field === 'effort' || found === undefined || reviews.includes(setting) || (field === 'timeout_ms' && step.timeout_ms !== null)) {
       return [];
     }
     const name = (wpAll() ? WF_FIELDS_ALL[field] : undefined) ?? WF_FIELDS[field] ?? wpHuman(field);
@@ -498,9 +500,48 @@ function wpActionRows(shown: WfShown, step: WorkflowViewStep): WfSettingRow[] {
   return last === -1 ? [...rows, ...rowsAt(-1)] : rows;
 }
 
+// Who reviews the next job and how closely, on the engine shown as its limits (wpJobLimits); undefined in
+// an older projection.
+type WpReviews = NonNullable<WfShown['job_reviews']>['workflow'];
+type WpReviewName = keyof WpReviews;
+const wpJobReviews = (shown: WfShown): WpReviews | undefined => shown.job_reviews?.[wpOldEngine() ? 'classic' : 'workflow'];
+
+// Those a step goes by, by its action's handler, in the order of their rows: the gate and the hand-over
+// both go by the sensitive paths.
+const WP_REVIEWS: Readonly<Record<string, readonly WpReviewName[]>> = {
+  claude_review: ['claude_review'], codex_gate: ['gate_level', 'gate_full_paths', 'sensitive_paths'], handover: ['sensitive_paths'],
+};
+const WP_REVIEW_NAMES: Readonly<Record<WpReviewName, string>> = {
+  claude_review: 'Which Tasks', gate_level: 'When it runs in full', gate_full_paths: 'More paths that make it full', sensitive_paths: 'More sensitive paths',
+};
+// The words of the two that are no list, by their values.
+const WP_REVIEW_WORDS: Readonly<Record<string, string>> = {
+  ticket: 'only a Task that asks for it (review: claude)', always: 'every Task but one that asks for Codex alone (review: codex)', every: 'every Task, because the Codex gate is off',
+  auto: 'by the risk of the change, and always where it reviews alone', full: 'always',
+};
+
+// One of them with who set it, in the words of wpPolicyText; not where the gate is off, as the word that
+// somebody set does not count then.
+function wpReviewText({ value, from, setting }: WpReviews[WpReviewName]): string {
+  const words = typeof value === 'string' ? WP_REVIEW_WORDS[value] ?? value : value.join(', ') || 'none';
+  return value === 'every' ? words : wpPolicyText({ value: words, from, setting }, '');
+}
+
+// The rows of a step that reviews or hands over, without a place in a file, as the page has no control
+// for them. A Claude review that the workflow turns off has none: the sentence under Enabled says what
+// holds; the old engine does not read that switch, so its row stays.
+function wpReviewRows(shown: WfShown, step: WorkflowViewStep): WfSettingRow[] {
+  const reviews = wpJobReviews(shown);
+  const handler = step.action_handler;
+  if (reviews === undefined || handler === null || !Object.hasOwn(WP_REVIEWS, handler) || (handler === 'claude_review' && !step.enabled && !wpOldEngine())) {
+    return [];
+  }
+  return WP_REVIEWS[handler]!.map((name) => [WP_REVIEW_NAMES[name], wpReviewText(reviews[name])]);
+}
+
 // A job step's settings, each with its current value and where it comes from: an agent step's model
 // and effort first (wfAgentText), then its action's other settings with the limits of its session
-// (wpActionRows) and the rest of what the step declares. An older projection without action_settings
+// (wpActionRows), the rest of what the step declares, and last who reviews and how closely (wpReviewRows). An older projection without action_settings
 // binds no setting.
 function wfStepSettings(shown: WfShown, step: WorkflowViewStep): WfSettingRow[] {
   const at = (field: string): string => `steps.${step.id}.${field}`;
@@ -523,7 +564,7 @@ function wfStepSettings(shown: WfShown, step: WorkflowViewStep): WfSettingRow[] 
     ['Lock', step.command === null ? null : step.lock ?? 'none', at('lock')],
     ['Ports', step.command === null ? null : step.ports.length === 0 ? 'none' : step.ports.join(', '), at('ports')],
   ];
-  return [...agent, ...wpActionRows(shown, step), ...extra.filter((row): row is WfSettingRow => row[1] !== null)];
+  return [...agent, ...wpActionRows(shown, step), ...extra.filter((row): row is WfSettingRow => row[1] !== null), ...wpReviewRows(shown, step)];
 }
 
 // The skills of a planning stage's agents, a row for each one with a list: the plan check's checkers',

@@ -373,7 +373,7 @@ export async function secretTerms(input: { stateDir: string; envFile: string | u
       let parsed: Record<string, string>;
       try {
         parsed = parseEnvFile(text);
-      } catch { // malformed: guard_failed naming the file only, as parseEnvFile's message quotes the line
+      } catch { // malformed: guard_failed naming the file, which parseEnvFile's message does not
         throw new FactoryError('guard_failed', `${basename(input.envFile)} could not be read for the secret check.`);
       }
       for (const [key, value] of Object.entries(parsed)) {

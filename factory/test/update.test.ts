@@ -1054,6 +1054,34 @@ test('the CLI: an invalid SF_SERVICE_MEMORY_MAX refuses a normal sf update befor
   assert.match(abandoned.stdout, /There is no updating marker; nothing to abandon\./);
 });
 
+test('the CLI: the npm of sf update gets no SF_* variable, neither the shell\'s nor one of auth.env, and everything else as it was', { timeout: 60_000 }, async () => {
+  const r = await repos('npm-env');
+  const fixture = await isolatedInstall(r);
+  await push(r, 'newer', { 'factory/package-lock.json': '{"lockfileVersion":3,"packages":{}}\n' });
+  const env = await newEnv('update-npm-env');
+  await mkdir(env.config, { recursive: true });
+  await writeFile(join(env.config, 'auth.env'), 'SF_GITHUB_TOKEN=github-secret\nSF_GITLAB_TOKEN=gitlab-secret\nSF_NTFY_URL=http://127.0.0.1:1/topic\nOTHER_TOKEN=other\n');
+  // Each call of npm: its arguments and its environment, as one line of JSON.
+  const npmLog = join(fixture.gitBin, 'npm.log');
+  await writeFile(join(fixture.gitBin, 'npm'), `#!${process.execPath}\nrequire('node:fs').appendFileSync(${JSON.stringify(npmLog)}, JSON.stringify([process.argv.slice(2).join(' '), process.env]) + '\\n');\n`);
+  await chmod(join(fixture.gitBin, 'npm'), 0o755);
+  // No systemd user services for this home.
+  await writeFile(join(fixture.gitBin, 'systemctl'), '#!/bin/sh\nexit 1\n');
+  await chmod(join(fixture.gitBin, 'systemctl'), 0o755);
+  const sfEnv: NodeJS.ProcessEnv = { ...processEnv(env), PATH: `${fixture.gitBin}:${process.env.PATH}`, SF_MODEL: 'm', HTTPS_PROXY: 'http://proxy.example:3128' };
+  const updated = await runSf(fixture.cli, sfEnv, ['update', '--no-smoke']);
+  assert.equal(updated.code, 0, updated.stdout + updated.stderr);
+  const calls = (await readFile(npmLog, 'utf8')).trim().split('\n').map((line) => JSON.parse(line) as [string, NodeJS.ProcessEnv]);
+  assert.deepEqual(calls.map(([args]) => args), ['ci', 'run build', 'run typecheck']);
+  for (const [args, seen] of calls) {
+    assert.deepEqual(Object.keys(seen).filter((name) => name.startsWith('SF_')), [], args);
+    assert.deepEqual(
+      [seen.OTHER_TOKEN, seen.HTTPS_PROXY, seen.PATH, seen.HOME],
+      ['other', 'http://proxy.example:3128', sfEnv.PATH, sfEnv.HOME], args,
+    );
+  }
+});
+
 test('the CLI: sf update --auto that fails before the update begins holds the run queue and tells the user, for an invalid SF_SERVICE_MEMORY_MAX and a broken auth.env, whose line it does not show; without sf serve it still tells', { timeout: 120_000 }, async () => {
   const r = await repos('auto-preflight');
   const fixture = await isolatedInstall(r);

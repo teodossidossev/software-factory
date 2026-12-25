@@ -296,17 +296,18 @@ export function gateLevelSetting(env: NodeJS.ProcessEnv = process.env): Config['
 // The environment file every sf command reads before anything else: SF_ENV_FILE, or
 // <config dir>/auth.env (its historical name; it holds any SF_* setting). KEY=VALUE lines, "#" comments, an
 // optional "export " prefix, single or double quotes around the value. A variable already set
-// in the environment wins. Returns the names it set; a missing file sets nothing.
+// in the environment wins. Returns the names it set; a missing file sets nothing. Any other line is
+// refused by its number, never by what it holds: it may be a secret pasted without its name.
 export function parseEnvFile(text: string): Record<string, string> {
   const values: Record<string, string> = {};
-  for (const raw of text.split('\n')) {
+  for (const [index, raw] of text.split('\n').entries()) {
     const line = raw.trim();
     if (line === '' || line.startsWith('#')) {
       continue;
     }
     const match = /^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$/.exec(line);
     if (match === null) {
-      throw new FactoryError('invalid_env_file', `Not a KEY=VALUE line: "${line}".`);
+      throw new FactoryError('invalid_env_file', `Not a KEY=VALUE line: line ${index + 1}.`);
     }
     let value = match[2]!.trim();
     if (value.length >= 2 && ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'")))) {

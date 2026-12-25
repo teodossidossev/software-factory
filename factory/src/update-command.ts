@@ -75,16 +75,18 @@ export async function updateCommand(args: string[], deps: UpdateCommandDeps): Pr
   process.exitCode = await runAutoUpdate(options);
 }
 
-// The failure as it may be told: parseEnvFile's message quotes the line of auth.env, which may hold a secret, so it names the file only.
+// The failure as sf update --auto tells it: the file by its name, without the line's number that parseEnvFile's message gives.
 function withoutEnvLine(error: unknown): unknown {
   return error instanceof FactoryError && error.code === 'invalid_env_file'
     ? new FactoryError(error.code, `invalid_env_file: ${basename(envFilePath() ?? 'auth.env')} has a line that is not KEY=VALUE; correct it.`) : error;
 }
 
-// npm with stdout and stderr together.
+// npm with stdout and stderr together. It runs code of other people's packages, so it gets none of the
+// factory's settings (SF_*, the Git host tokens too); the rest stays, as npm may need it (a proxy, a registry's token).
 function runCommand(file: string, args: string[], cwd: string): Promise<CommandResult> {
   return new Promise((resolve) => {
-    const child = spawn(file, args, { cwd, stdio: ['ignore', 'pipe', 'pipe'] });
+    const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith('SF_')));
+    const child = spawn(file, args, { cwd, env, stdio: ['ignore', 'pipe', 'pipe'] });
     let output = '';
     child.stdout.on('data', (chunk: Buffer) => (output += chunk.toString('utf8')));
     child.stderr.on('data', (chunk: Buffer) => (output += chunk.toString('utf8')));

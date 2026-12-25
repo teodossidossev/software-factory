@@ -12,6 +12,9 @@ test('parseEnvFile: KEY=VALUE, comments, export, quotes; a malformed line is ref
   assert.deepEqual(parsed, { A: '1', B: 'two words', C: 'quoted # not a comment', D: 'single', E: '' });
   assert.throws(() => parseEnvFile('not a line'), { code: 'invalid_env_file' });
   assert.throws(() => parseEnvFile('1A=x'), { code: 'invalid_env_file' });
+  // The line by its number, over the comments and the empty lines too, and nothing of what it holds.
+  assert.throws(() => parseEnvFile('# comment\n\nA=1\nglpat-bare-secret\n'), { code: 'invalid_env_file', message: 'Not a KEY=VALUE line: line 4.' });
+  assert.throws(() => parseEnvFile('bare-secret'), { code: 'invalid_env_file', message: 'Not a KEY=VALUE line: line 1.' });
 });
 
 test('envFilePath: the config directory by default, SF_ENV_FILE overrides, empty turns it off', () => {
@@ -31,6 +34,14 @@ test('loadEnvFile: sets only unset variables, reports them, and a missing file s
   assert.deepEqual(env, { SF_MODEL: 'kept', SF_NOTIFY_ITERATIONS: 'on' });
   assert.deepEqual(loadEnvFile(env, join(dir, 'missing.env')), []);
   assert.deepEqual(loadEnvFile({ ...env, SF_ENV_FILE: '' }), []);
+});
+
+test('sf with a line of auth.env that is not KEY=VALUE: names the line by its number and shows nothing of it', async () => {
+  const env = await newEnv('info-broken-env-file');
+  await mkdir(env.config, { recursive: true });
+  await writeFile(join(env.config, 'auth.env'), '# the hosts\n\nSF_MODEL=m\nglpat-bare-secret\n');
+  const refused = await runCli(env, ['info']);
+  assert.deepEqual([refused.code, refused.stdout, refused.stderr], [1, '', 'sf: Not a KEY=VALUE line: line 4.\n']);
 });
 
 test('sf info: works without sf serve, reads the env file and reports the state', async () => {

@@ -1,6 +1,6 @@
 // The settings all workspaces share (workflows/_shared.yaml) on the Workflow page, in both its views:
 // each value names the file that set it, in the answer and in the page's words (the planning values,
-// a step's own model and effort, the limits of its session); the line above the YAML names the files that take part; a fault in
+// a step's own model and effort, the limits of its session, who reviews and how closely); the line above the YAML names the files that take part; a fault in
 // the shared file is named with its line on the page, and before its message in Preview and Save,
 // never quoted; the text a workspace starts from extends the shared file wherever its entry exists. Then the
 // form: a step's and the planning's model and effort, the switches, who checks a plan and the rounds
@@ -22,6 +22,7 @@ import { after, test } from 'node:test';
 import { stringify } from 'yaml';
 import { loadConfig } from '../src/config.js';
 import { type RunningDashboard, startDashboard } from '../src/dashboard.js';
+import { workflowView } from '../src/dashboard-fixture-workflow.js';
 import { chromePath } from '../src/dashboard-screenshots.js';
 import { projectWorkflowView, type WorkflowViewSelection, type WorkflowViewStep } from '../src/dashboard-workflow.js';
 import { JobStore } from '../src/jobs.js';
@@ -2652,6 +2653,98 @@ test('the limits under All workspaces: the shared file\'s, set for all workspace
       assert.deepEqual([limitRows(page, 'implement')['Turn limit'], limitRows(page, 'fix')['Rounds without progress']], ['420 · set for all workspaces', '6 · set for the whole factory (SF_MAX_ITERATIONS)']);
     }, { old, switched, others: ['docs'], settings });
   }
+});
+
+const REVIEW_ROWS = ['Which Tasks', 'When it runs in full', 'More paths that make it full', 'More sensitive paths'];
+// Who reviews and how closely, as the details of the three steps that go by it say.
+const reviewRows = (page: Page): string[][] => ['claude_review', 'codex_gate', 'handover'].map((key) => Object.entries(details(page, key)).filter(([name]) => REVIEW_ROWS.includes(name)).map(([name, text]) => `${name}: ${text}`));
+// The Codex gate on (by an executable file), with two of the settings of the reviews.
+const REVIEW_SETTINGS = { SF_GATE: 'codex', SF_CODEX: process.execPath, SF_CLAUDE_REVIEW: 'always', SF_GATE_FULL_PATHS: 'deploy/**' };
+
+test('the reviews of a workspace on the new engine: the shared file\'s values in the rows of the Claude review, the Codex gate and the hand-over, the workspace\'s own over them, else the settings\'; a draft typed in YAML shows its own beside the text and in Steps, without a control', async () => {
+  await withSite(async (site) => {
+    const reviews = { claude_review: 'ticket', gate_full_paths: ['migrations/**', 'src/billing/**'], sensitive_paths: ['src/keys/**'] };
+    await site.put(file('classic', { reviews }));
+    const page = await shownPage(site);
+    const level = 'When it runs in full: by the risk of the change, and always where it reviews alone · the factory\'s own (SF_GATE_LEVEL is not set)';
+    assert.deepEqual(reviewRows(page), [
+      ['Which Tasks: only a Task that asks for it (review: claude) · from the shared settings'],
+      [level, 'More paths that make it full: migrations/**, src/billing/** · from the shared settings', 'More sensitive paths: src/keys/** · from the shared settings'],
+      ['More sensitive paths: src/keys/** · from the shared settings'],
+    ]);
+
+    await site.put(file('classic', { reviews }), file('shared', { reviews: { gate_level: 'full', gate_full_paths: [] } }));
+    const form = await openForm(site, '#workflow/codex_gate');
+    assert.deepEqual(reviewRows(form.page), [
+      ['Which Tasks: only a Task that asks for it (review: claude) · from the shared settings'],
+      ['When it runs in full: always · set for this workspace', 'More paths that make it full: none · set for this workspace', 'More sensitive paths: src/keys/** · from the shared settings'],
+      ['More sensitive paths: src/keys/** · from the shared settings'],
+    ]);
+    // The draft's, before it is saved: beside the text on a line of the step, then in Steps.
+    named(form.page, 'yaml')!.click();
+    await form.settle();
+    await writeChecked(form, file('classic', { steps: { codex_gate: { effort: 'low' } }, reviews: { claude_review: 'always', sensitive_paths: ['own/**', '/srv/secret/**'] } }));
+    cursorTo(form.page, 5);
+    assert.equal(heading(form.page), 'Codex gate');
+    const typed = rows(form.page)['More sensitive paths']!;
+    assert.deepEqual([valueOf(typed), typed.querySelectorAll('button, input').length], ['own/**, <may be a path: not shown> · set for this workspace', 0]);
+    named(form.page, 'steps')!.click();
+    assert.deepEqual(reviewRows(form.page), [
+      ['Which Tasks: every Task but one that asks for Codex alone (review: codex) · set for this workspace'],
+      [level, 'More paths that make it full: deploy/** · set for the whole factory (SF_GATE_FULL_PATHS)', 'More sensitive paths: own/**, <may be a path: not shown> · set for this workspace'],
+      ['More sensitive paths: own/**, <may be a path: not shown> · set for this workspace'],
+    ]);
+  }, { settings: REVIEW_SETTINGS });
+});
+
+test('in a real browser: the pictures\' ten patterns, and one long name without a break, wrap in the Codex gate\'s details, whole and inside the panel, and nothing scrolls sideways at 1280 px, in light and in dark', { skip: chromeSkip, timeout: 120_000 }, async () => {
+  const { selection } = workflowView('fixture', ['fixture', 'other']);
+  assert.ok(selection?.state === 'ok');
+  const patterns = selection.job_reviews!.workflow.gate_full_paths.value as string[];
+  assert.equal(patterns.length, 10);
+  const full = [...patterns, `src/${'w'.repeat(90)}/**`];
+  await withSite(async (site) => {
+    await site.put(undefined, file('classic', { reviews: { gate_level: 'full', gate_full_paths: full } }));
+    const { chromium } = await import('playwright');
+    const browser = await chromium.launch({ executablePath: chrome! });
+    try {
+      const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+      await page.goto(new URL('#workflow/codex_gate', site.dashboard.url).href);
+      const row = page.locator('#workflow .wf-inspector dt', { hasText: 'More paths that make it full' }).locator('+ dd');
+      await row.waitFor();
+      assert.equal(await row.textContent(), `${full.join(', ')} · set for this workspace`);
+      for (const colorScheme of ['light', 'dark'] as const) {
+        await page.emulateMedia({ colorScheme });
+        await row.scrollIntoViewIfNeeded();
+        const found = await row.evaluate((node) => {
+          const panel = node.closest('.wf-inspector')!;
+          const box = panel.getBoundingClientRect();
+          const text = document.createRange();
+          text.selectNodeContents(node);
+          const lines = [...text.getClientRects()];
+          return {
+            wraps: new Set(lines.map((line) => line.top)).size > 3, cut: lines.some((line) => line.left < box.left || line.right > box.right),
+            sideways: panel.scrollWidth > panel.clientWidth || document.documentElement.scrollWidth > innerWidth,
+          };
+        });
+        assert.deepEqual(found, { wraps: true, cut: false, sideways: false }, colorScheme);
+      }
+    } finally {
+      await browser.close();
+    }
+  }, { settings: REVIEW_SETTINGS });
+});
+
+test('the reviews on the old engine: the settings\' values in the rows, whatever the files say', async () => {
+  await withSite(async (site) => {
+    await site.put(file('classic', { reviews: { claude_review: 'ticket', gate_level: 'full' } }), file('shared', { reviews: { gate_full_paths: ['own/**'], sensitive_paths: ['own/**'] } }));
+    const sensitive = 'More sensitive paths: none · the factory\'s own (SF_SENSITIVE_PATHS is not set)';
+    assert.deepEqual(reviewRows(await shownPage(site)), [
+      ['Which Tasks: every Task but one that asks for Codex alone (review: codex) · set for the whole factory (SF_CLAUDE_REVIEW)'],
+      ['When it runs in full: by the risk of the change, and always where it reviews alone · the factory\'s own (SF_GATE_LEVEL is not set)', 'More paths that make it full: deploy/** · set for the whole factory (SF_GATE_FULL_PATHS)', sensitive],
+      [sensitive],
+    ]);
+  }, { old: true, settings: REVIEW_SETTINGS });
 });
 
 test('the effective workflow and its sources are the same in Preview, after Save and on the page', async () => {

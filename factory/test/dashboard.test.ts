@@ -799,6 +799,17 @@ test('dashboard (SF-403): GET api/workflows: the registered workspaces sorted an
         assert.ok(!withoutPlanningSettings(first.body).includes(secret), secret);
         assert.ok(secret.startsWith('SF_') || (!webReply.body.includes(secret) && !first.body.includes(secret)), secret);
       }
+      // The settings of the reviews are named in job_reviews alone, on both engines.
+      for (const { body } of [first, webReply]) {
+        const { selection: { job_reviews: reviews, ...rest }, ...payload } = JSON.parse(body);
+        const names = ['SF_CLAUDE_REVIEW', 'SF_GATE_LEVEL', 'SF_GATE_FULL_PATHS', 'SF_SENSITIVE_PATHS'];
+        for (const engine of ['classic', 'workflow']) {
+          assert.deepEqual(Object.values<{ setting: string }>(reviews[engine]).map(({ setting }) => setting), names, engine);
+        }
+        for (const name of names) {
+          assert.ok(!JSON.stringify({ ...payload, selection: rest }).includes(name), name);
+        }
+      }
       // Isolation: web's overlay never reaches app's workflow.
       assert.ok(!first.body.includes('"lint"') && !classic.selection.yaml.includes('lint'));
 
@@ -860,14 +871,14 @@ test('dashboard (SF-416): the settings a workflow references, with values and so
     await mkdir(join(config, 'workflows'), { recursive: true });
     // An inserted step whose action reads a setting by a path-like name and one off the allowlist.
     await writeFile(join(config, 'workflows', 'app.yaml'), [
-      'schema_version: 1', 'extends: classic', 'bindings:', '  actions:', '    odd: {executor: claude, handler: implement, settings: {model: /srv/SENTINEL_REF, token: SF_GITHUB_TOKEN}}',
+      'schema_version: 1', 'extends: classic', 'bindings:', '  actions:', '    odd: {executor: claude, handler: implement, settings: {model: /srv/SENTINEL_REF, token: SF_GITHUB_TOKEN, paths: SF_GATE_FULL_PATHS, level: SF_GATE_LEVEL}}',
       'insert_after:', '  - after: clean', '    step: {id: note, executor: claude, action: odd}', '',
     ].join('\n'));
     const envFile = join(temp, 'dash-workflows-settings.env');
     await writeFile(envFile, 'SF_MAX_JOBS=5\nSF_REVIEW_EFFORT=\n');
     const env: NodeJS.ProcessEnv = {
       HOME: temp, SF_STATE_DIR: join(temp, 'dash-workflows-settings-state'), SF_MODEL: 'claude-opus-5-5', SF_MAX_ITERATIONS: '8', SF_TASK_CHECK_CODEX: '',
-      SF_PLANNING_DIR: '/home/SENTINEL_PLANNING', SF_GITHUB_TOKEN: 'SENTINEL_TOKEN', SF_CODEX_MODEL: '/opt/SENTINEL_CODEX/model',
+      SF_GATE_FULL_PATHS: '/srv/SENTINEL_FULL/**,src/**', SF_PLANNING_DIR: '/home/SENTINEL_PLANNING', SF_GITHUB_TOKEN: 'SENTINEL_TOKEN', SF_CODEX_MODEL: '/opt/SENTINEL_CODEX/model',
     };
     loadEnvFile(env, envFile);
     const payload = (await readWorkflowView('app', config, false, loadConfig(env)))!;
@@ -880,6 +891,9 @@ test('dashboard (SF-416): the settings a workflow references, with values and so
     assert.deepEqual(rows.SF_MAX_TURNS, [150, 'default']);
     assert.deepEqual(rows.SF_GATE_MAX_ROUNDS, [5, 'default'], 'a cap\'s setting');
     assert.deepEqual(rows.SF_PLANNING_DIR, ['set', 'environment']);
+    // A setting of the reviews that an action binds: only as set or not set, its value in job_reviews.
+    assert.deepEqual([rows.SF_GATE_FULL_PATHS, rows.SF_GATE_LEVEL], [['set', 'environment'], ['not set', 'default']]);
+    assert.deepEqual(payload.selection.job_reviews.workflow.gate_full_paths, { value: [NOT_SHOWN, 'src/**'], from: 'setting', setting: 'SF_GATE_FULL_PATHS' });
     assert.deepEqual(rows.SF_CODEX_MODEL, [NOT_SHOWN, 'environment']);
     assert.deepEqual([rows['plan_revision.rounds'], rows['plan_revision.force_majors'], rows.test_merged, rows.auto_queue], [[3, 'workspaces.json'], [true, 'workspaces.json'], [true, 'workspaces.json'], [false, 'default']]);
     assert.deepEqual(rows.last_review_skill, ['set', 'workspaces.json']);
@@ -889,10 +903,12 @@ test('dashboard (SF-416): the settings a workflow references, with values and so
     // The inserted step's references: a path-like one not shown, the other by its name only.
     const note = payload.selection.nodes.find((node) => node.id === 'note');
     assert.ok(note?.type === 'step');
-    assert.deepEqual([note.origin, note.action_settings], ['inserted', [{ field: 'model', setting: NOT_SHOWN }, { field: 'token', setting: 'SF_GITHUB_TOKEN' }]]);
+    assert.deepEqual([note.origin, note.action_settings], ['inserted', [
+      { field: 'model', setting: NOT_SHOWN }, { field: 'token', setting: 'SF_GITHUB_TOKEN' }, { field: 'paths', setting: 'SF_GATE_FULL_PATHS' }, { field: 'level', setting: 'SF_GATE_LEVEL' },
+    ]]);
     // Redaction, in the JSON and its YAML alike.
     const text = JSON.stringify(payload);
-    for (const secret of ['SENTINEL_PLANNING', 'SENTINEL_TOKEN', 'SENTINEL_CODEX', 'SENTINEL_REF', 'SENTINEL_SKILL_DIR', temp]) {
+    for (const secret of ['SENTINEL_PLANNING', 'SENTINEL_TOKEN', 'SENTINEL_CODEX', 'SENTINEL_REF', 'SENTINEL_FULL', 'SENTINEL_SKILL_DIR', temp]) {
       assert.ok(!text.includes(secret), secret);
     }
     // A Config without sources: every source not known.

@@ -78,8 +78,8 @@ test('each file of factory/web/ shows its pages; every other file there and ever
     // The workspace's file as the page's second view: what keeps it, and what draws it.
     ['workflow-editor.ts', ['#workflow', '#workflow?view=yaml']], ['workflow-yaml.ts', ['#workflow?view=yaml']],
     // The rows of the form's values and their controls: the pages of one step, of the plan check and of
-    // that step's values for all workspaces.
-    ['workflow-settings.ts', ['#workflow/implement', '#workflow/plan:task_check', '#workflow/_shared:implement']], ['workflow-form.ts', ['#workflow/implement', '#workflow/plan:task_check', '#workflow/_shared:implement']],
+    // that step's values for all workspaces; the rows alone also of the Codex gate, whose lists have no control.
+    ['workflow-settings.ts', ['#workflow/implement', '#workflow/plan:task_check', '#workflow/_shared:implement', '#workflow/codex_gate']], ['workflow-form.ts', ['#workflow/implement', '#workflow/plan:task_check', '#workflow/_shared:implement']],
     ['goals.ts', ['#goals']], ['reports.ts', ['#digest', '#stats']],
     // The Digest page's words and Copy and the Morning digest's controls on Settings share one
     // script; the Digest's cards and footer have their own.
@@ -1077,9 +1077,20 @@ test('the fixture replies: every page\'s reads answered, the ready job\'s detail
   assert.deepEqual([lines[0]!.startsWith('#'), lines.some((line) => line.startsWith('#') && line.length > 200), file.check.places.length], [true, true, lines.length]);
   assert.equal(file.check.places[lines.indexOf('    effort: medium')], 'steps.implement.effort');
   assert.equal(fixtureReply('/api/workspaces/_shared/workflow-overlay', new URLSearchParams()), undefined);
+  // Its section reviews in the answer, the ten paths among it, which neither the shared file nor the
+  // second workspace has; and the number of its last line, which its page waits for.
+  const { gate_level: level, gate_full_paths: full, sensitive_paths: sensitive } = workflow.selection.job_reviews.workflow;
+  assert.deepEqual([level.value, level.from, full.value.length, full.from, sensitive.value.length, sensitive.from], ['full', 'overlay', 10, 'overlay', 2, 'overlay']);
+  assert.match(file.content!, /\nreviews:\n {2}claude_review: ticket\n/);
+  const second = jsonOf('/api/workflows', 'workspace=software-factory') as WorkflowViewPayload;
+  assert.ok(second.selection?.state === 'ok');
+  for (const { job_reviews: reviews } of [all.selection, second.selection]) {
+    assert.ok(Object.values(reviews.workflow).every(({ from }) => from === 'default'));
+  }
+  assert.equal((PAGES.get('#workflow?view=yaml') as { text: string }).text, String(lines.length));
   // The page of one step comes right after the whole page, then the plan check's, that step's for all
-  // workspaces, and the file.
-  assert.deepEqual(ALL.slice(ALL.indexOf('#workflow'), ALL.indexOf('#workflow') + 5), ['#workflow', '#workflow/implement', '#workflow/plan:task_check', '#workflow/_shared:implement', '#workflow?view=yaml']);
+  // workspaces, the Codex gate's, and the file.
+  assert.deepEqual(ALL.slice(ALL.indexOf('#workflow'), ALL.indexOf('#workflow') + 6), ['#workflow', '#workflow/implement', '#workflow/plan:task_check', '#workflow/_shared:implement', '#workflow/codex_gate', '#workflow?view=yaml']);
   assert.deepEqual(streamEvents(null).map((event) => event.event), ['health', 'coordinator', 'jobs', 'workspaces', 'tickets']);
   assert.deepEqual(streamEvents('fixture/SF-1').map((event) => event.event).at(-1), 'job');
 });

@@ -1,8 +1,8 @@
 // The Workflow page's read (GET api/workflows): a registered workspace's effective workflow as
 // loadWorkflow builds it (the template, with the shared settings file and the workspace's overlay
 // merged when they take part, the classic template without either), projected to the fields the page
-// shows, its planning by src/dashboard-workflow-planning.ts, the limits of the workspace's next job by
-// src/dashboard-workflow-limits.ts. The projection is an
+// shows, its planning by src/dashboard-workflow-planning.ts, the limits and the reviews of the
+// workspace's next job by src/dashboard-workflow-limits.ts and -reviews.ts. The projection is an
 // allowlist: each field is copied by name, so a command's shell body, its credential mapping, a
 // local path and the source text never reach the answer, as JSON or as the YAML the page's YAML
 // pane numbers; the free-text fields shown go as they are only when they cannot be a path: a step's
@@ -30,6 +30,7 @@ import { type Config, DEFAULT_E2E_TIMEOUT_MS, DEFAULT_TEST_TIMEOUT_MS, loadConfi
 import { choicesOf, engineOf, formOf, launchOf, launchSettingsOf, type WorkflowViewChoice, type WorkflowViewForm, type WorkflowViewLaunchSettings, type WorkflowViewReach, workspaceNames } from './dashboard-workflow-choices.js';
 import { jobLimitsOf, limitsOf, resolvedCap, type WorkflowViewJobLimits, type WorkflowViewLimits } from './dashboard-workflow-limits.js';
 import { declaredPlanner, declaredPolicy, declaredRevision, planningOf } from './dashboard-workflow-planning.js';
+import { jobReviewsOf, reviewsDefinition, type WorkflowViewJobReviews } from './dashboard-workflow-reviews.js';
 import { DEFAULT_QUEUE_MIN_DISK_GB, DEFAULT_QUEUE_MIN_MEMORY_GB, defaultQueueMaxLoad } from './machine-resources.js';
 import { shownChatGptList, type SkillList } from './planning-skills.js';
 import { configDir, loadRegistry, WORKSPACE_NAME_PATTERN, type WorkspaceEntry } from './registry.js';
@@ -233,12 +234,13 @@ export type WorkflowCheckSettings = {
 };
 
 // The parts of sf serve's Config the projection reads: the settings' values and their sources (the
-// quick fix's sizes and the minutes of a hung command by factoryLimit, each its default when absent).
+// quick fix's sizes and the minutes of a hung command by factoryLimit, each its default when absent; the
+// reviews' and the gate by jobReviewsOf, which says what an absent one counts as).
 export type WorkflowViewConfig = Pick<Config,
   | 'model' | 'maxTurns' | 'turnLimitContinues' | 'fixSession' | 'maxIterations' | 'reviewModel' | 'reviewEffort' | 'reviewMaxTurns' | 'codexModel' | 'codexEffort'
   | 'gateTimeoutMs' | 'gateMaxTokens' | 'gateMaxRounds' | 'testTimeoutMs' | 'testLane' | 'e2eTimeoutMs' | 'handoff' | 'taskCheckAuto' | 'taskCheckMaxTurns'
   | 'taskCheckCodex' | 'rulesMaxBytes' | 'maxJobs' | 'queueMaxLoad' | 'queueMinMemoryGb' | 'queueMinDiskGb' | 'toolStallMin' | 'sources'>
-  & Partial<Pick<Config, 'stateDir' | 'simplify' | 'quickFixMaxLines' | 'quickFixMaxFiles'>>;
+  & Partial<Pick<Config, 'stateDir' | 'simplify' | 'quickFixMaxLines' | 'quickFixMaxFiles' | 'claudeReview' | 'gateLevel' | 'gateFullPaths' | 'sensitivePaths' | 'gate'>>;
 
 // The plan check's inherited settings of sf serve's Config, with Config.sources telling a value the
 // environment sets from a default one (without sources, each counts as a default).
@@ -261,7 +263,8 @@ export type WorkflowViewDiagnostic = { message: string; file: string | null; lin
 // planning: the template's stages before the job, null when it describes none; settings: each
 // setting the planning, the actions, the caps and the steps' launches name that the allowlist resolves,
 // once, in the order of their first reference; limits: what the files say; job_limits: what the next
-// job gets on each engine, with who set each (src/dashboard-workflow-limits.ts); choices: the values a person can choose, by their places in the
+// job gets on each engine, with who set each (src/dashboard-workflow-limits.ts); job_reviews: the same for who
+// reviews that job and how closely (src/dashboard-workflow-reviews.ts); choices: the values a person can choose, by their places in the
 // workspace's file, absent when the loaded workflow has no layers (src/dashboard-workflow-choices.ts);
 // reach: who gets those of a draft of the shared settings alone, in the answers of its check and its
 // Save (src/workflow-overlay.ts) only: the page's read has it in form.
@@ -270,7 +273,7 @@ export type WorkflowViewSelection =
     workspace: string; state: 'ok'; template_id: string; schema_version: 1; overlay: boolean; shared: boolean;
     planning: WorkflowViewPlanning | null;
     nodes: WorkflowViewNode[]; transitions: WorkflowViewTransition[]; limits: WorkflowViewLimits; job_limits: WorkflowViewJobLimits;
-    settings: WorkflowViewSetting[];
+    job_reviews: WorkflowViewJobReviews; settings: WorkflowViewSetting[];
     yaml: string; lines: Record<string, { start: number; end: number }>;
     choices?: Record<string, WorkflowViewChoice>;
     reach?: WorkflowViewReach[];
@@ -490,7 +493,7 @@ type Resolved = Omit<WorkflowViewSetting, 'name'>;
 
 // A Config-backed setting's value as sf serve's Config parsed it (a model through modelOrNull, an
 // effort through plainOrNull; null: unset, its reader's default decides), by its environment name;
-// PRESENCE: a path, whose value is only whether it is set.
+// PRESENCE: a path, or a rule of the reviews (job_reviews has it), whose value is only whether it is set.
 const PRESENCE = Symbol('presence');
 const CONFIG_VALUES: Readonly<Record<SourcedSetting, ((config: WorkflowViewConfig) => SettingValue) | typeof PRESENCE>> = {
   SF_MODEL: (config) => modelOrNull(config.model) ?? null,
@@ -524,6 +527,7 @@ const CONFIG_VALUES: Readonly<Record<SourcedSetting, ((config: WorkflowViewConfi
   SF_QUICK_FIX_MAX_LINES: (config) => factoryLimit('quick_fix_max_lines', config),
   SF_QUICK_FIX_MAX_FILES: (config) => factoryLimit('quick_fix_max_files', config),
   SF_TOOL_STALL_MIN: (config) => factoryLimit('tool_stall_minutes', config),
+  SF_CLAUDE_REVIEW: PRESENCE, SF_GATE_LEVEL: PRESENCE, SF_GATE_FULL_PATHS: PRESENCE, SF_SENSITIVE_PATHS: PRESENCE,
 };
 
 // A registry-backed setting, by its key in the workspace's entry: the entry's value (workspaces.json)
@@ -589,7 +593,7 @@ function nodeDefinition(value: Node): Definition {
   return { id: value.id, kind: value.kind, ...(value.kind === 'parallel' ? { join: value.join } : {}), children: value.children.map(nodeDefinition) };
 }
 
-// The Definition pane's document: the limits, the declared budget of rule files (planning.rules_max_bytes), the plan check's declared policy, the plan
+// The Definition pane's document: the limits, the settings files' reviews (reviewsDefinition), the declared budget of rule files (planning.rules_max_bytes), the plan check's declared policy, the plan
 // revision's declared patch, the plan approval's declared mode, the plan source and the planner's declared skills (declaredPolicy, declaredRevision, declaredPlanner,
 // as planning.task_check, planning.plan_revision, planning.approval, planning.request and planning.planner_session, when a settings file or, for skills, the template sets them), the flow (stepDefinition), the transitions, and
 // the bindings as their names, kinds and handlers (no action settings, no command bodies or credentials).
@@ -601,11 +605,12 @@ function definition(workflow: Template, edges: WorkflowViewTransition[], shownLi
     rules_max_bytes: workflow.planning?.rules_max_bytes, [TASK_CHECK_STAGE]: declaredPolicy(workflow.planning), [PLAN_REVISION_STAGE]: declaredRevision(workflow.planning), [APPROVAL_STAGE]: approvalMode === undefined ? undefined : { mode: approvalMode },
     [REQUEST_STAGE]: source === undefined ? undefined : { planning_source: source }, [PLANNER_SESSION_STAGE]: declaredPlanner(workflow.planning),
   }).filter(([, value]) => value !== undefined);
+  const reviews = reviewsDefinition(workflow);
   return {
     schema_version: workflow.schema_version,
     id: workflow.id,
     limits: Object.fromEntries(Object.entries(shownLimits).filter(([key, value]) => value !== null || key === 'iterations' || key === 'cost_usd' || key === 'codex_tokens')),
-    ...(declared.length > 0 ? { planning: Object.fromEntries(declared) } : {}),
+    ...(reviews === undefined ? {} : { reviews }), ...(declared.length > 0 ? { planning: Object.fromEntries(declared) } : {}),
     flow: nodeDefinition(workflow.flow),
     transitions: (workflow.transitions ?? []).map((edge, index) => ({
       id: edge.id, from: { node: edge.from.node, status: edge.from.status }, to: edge.to,
@@ -667,7 +672,7 @@ export type WorkflowViewProjection = Extract<WorkflowViewSelection, { state: 'ok
 
 // The settings file that set the value at a path of the effective workflow; null for a value of the
 // template and where no file sets one.
-const settingsFileOf = (loaded: LoadedWorkflow, setIn = loaded.setIn) => (path: Path): WorkflowViewFile | null => {
+export const settingsFileOf = (loaded: LoadedWorkflow, setIn = loaded.setIn) => (path: Path): WorkflowViewFile | null => {
   const label = setIn?.(path);
   return label === undefined ? null : label === loaded.shared ? 'shared' : label === loaded.overlay ? 'overlay' : null;
 };
@@ -694,7 +699,7 @@ const changedIn = (workspace: string): { changed: WorkflowViewFile; below: reado
 // (loaded.layers()), with the template's planning, its caps resolved from the workspace's registry
 // entry and the plan check's policy with the values it inherits from sf serve's Config
 // (workflowCheckSettings), the settings referenced with their values and sources (settingsOf), the
-// limits the next job gets (jobLimitsOf) and each transition's cap resolved by them. A value a settings
+// limits and the reviews the next job gets (jobLimitsOf, jobReviewsOf) and each transition's cap resolved by the first. A value a settings
 // file set names that file (settingsFileOf). choices (choicesOf) come from the
 // layer under the file the page changes (changedIn), by the same functions; without layers there
 // are none. The Workflow page's read and the editor's Preview and Save (src/workflow-overlay.ts)
@@ -730,7 +735,7 @@ export function projectWorkflowView(
   );
   return {
     workspace, state: 'ok', template_id: workflow.id, schema_version: workflow.schema_version, overlay: loaded.overlay !== undefined, shared: loaded.shared !== undefined,
-    ...values, transitions: edges, limits: shownLimits, job_limits: jobLimits, settings: settingsOf(drawn, values.nodes, entry, config), yaml, lines: stepLines(yaml), ...(choices === undefined ? {} : { choices }),
+    ...values, transitions: edges, limits: shownLimits, job_limits: jobLimits, job_reviews: jobReviewsOf(loaded, config), settings: settingsOf(drawn, values.nodes, entry, config), yaml, lines: stepLines(yaml), ...(choices === undefined ? {} : { choices }),
   };
 }
 

@@ -14,23 +14,30 @@ import { SHARED_FILE } from './workflow-source.js';
 // Implement's effort: what the settings file of either answer sets.
 const EFFORT = 'steps.implement.effort';
 const FILE = 'schema_version: 1\nextends: classic\nsteps:\n  implement:\n    effort: medium\n';
-// The workspace's own file: with a comment, and one that is longer than the page's text is wide.
+// A workspace's own file: with a comment, and one that is longer than the page's text is wide.
 const OWN_FILE = `# What this workspace does its own way.\n${FILE}# ${'Claude alone checks a plan here, because the plans of this workspace are small and their author reads each one again. '.repeat(2).trim()}\nplanning:\n  task_check:\n    executor: claude\n`;
+// The paths that make a change full in the first workspace: more than one line of the page's details holds.
+const FULL_PATHS = [
+  'migrations/**', 'src/billing/**', 'src/auth/**', 'src/payments/**', 'src/api/public/**', 'config/production/**', 'deploy/kubernetes/**', 'packages/shared-contracts/src/**', 'scripts/release-*.sh', '**/*.proto',
+];
+const SENSITIVE_PATHS = ['src/billing/**', 'config/production/**'];
+const listed = (patterns: readonly string[]): string => patterns.map((pattern) => `    - "${pattern}"\n`).join('');
+// The first workspace's own file: OWN_FILE, with who reviews its jobs and how closely.
+const FIRST_FILE = `${OWN_FILE}reviews:\n  claude_review: ticket\n  gate_level: full\n  gate_full_paths:\n${listed(FULL_PATHS)}  sensitive_paths:\n${listed(SENSITIVE_PATHS)}`;
 
 // The package's classic workflow (in a capture, the worktree's workflows/classic.yaml), as the
-// Workflow page shows it for the workspace named, whose own file sets Implement's effort and who
+// Workflow page shows it for the workspace named, whose own file (text) sets Implement's effort and who
 // checks a plan, or for SHARED_FILE, whose file sets that effort.
-function shown(workspace: string): ReturnType<typeof projectWorkflowView> {
+function shown(workspace: string, text: string): ReturnType<typeof projectWorkflowView> {
   const template = readFileSync(new URL('workflows/classic.yaml', PACKAGE_ROOT), 'utf8');
-  const all = workspace === SHARED_FILE;
-  return projectWorkflowView(workspace, buildWorkflow('classic', template, { workspace, text: all ? FILE : OWN_FILE }), all ? undefined : { read_checkout: '/fixture' }, loadConfig({}));
+  return projectWorkflowView(workspace, buildWorkflow('classic', template, { workspace, text }), workspace === SHARED_FILE ? undefined : { read_checkout: '/fixture' }, loadConfig({}));
 }
 
 // The page's read, with the form's controls; for SHARED_FILE the first of the two registered
 // workspaces (names) takes the effort and the second has its own of it.
 export function workflowView(workspace: string, names: [string, string]): WorkflowViewPayload {
   return {
-    workspaces: [...names], selection: shown(workspace), can_edit_overlay: true,
+    workspaces: [...names], selection: shown(workspace, workspace === SHARED_FILE ? FILE : workspace === names[0] ? FIRST_FILE : OWN_FILE), can_edit_overlay: true,
     form: {
       engine: 'workflow', models: { claude: ['claude-opus-5-5', 'claude-opus-5-6[1m]'], codex: ['gpt-5.6-codex'] }, efforts: { claude: [...EFFORT_LADDERS.claude!], codex: [...EFFORT_LADDERS.codex!] },
       ...(workspace === SHARED_FILE ? { reach: names.map((name, index) => ({ workspace: name, reads: true, engine: 'workflow' as const, own: index === 0 ? [] : [EFFORT] })) } : {}),
@@ -38,7 +45,7 @@ export function workflowView(workspace: string, names: [string, string]): Workfl
   };
 }
 
-// The workspace's file as the page's YAML view reads it, with its check.
+// The first workspace's file as the page's YAML view reads it, with its check.
 export function workflowFile(workspace: string): WorkflowOverlaySource {
-  return { content: OWN_FILE, sha256: createHash('sha256').update(OWN_FILE).digest('hex'), check: { valid: true, projection: shown(workspace), places: workflowPlaces(OWN_FILE) } };
+  return { content: FIRST_FILE, sha256: createHash('sha256').update(FIRST_FILE).digest('hex'), check: { valid: true, projection: shown(workspace, FIRST_FILE), places: workflowPlaces(FIRST_FILE) } };
 }

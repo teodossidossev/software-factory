@@ -1736,7 +1736,9 @@ interface WorkflowViewPlanning {
 // settings: the settings referenced, with their values and sources; job_limits: the limits the
 // workspace's next job gets on each engine, with where each comes from as a WorkflowViewPolicyValue
 // says it and its setting's name, absent from an older server, or there without the limits it does not
-// know; overlay and shared: whether the
+// know; job_reviews: the same for which Tasks get the Claude review (every: that job has no Codex gate),
+// when the gate runs in full and which more paths make a change full or sensitive, absent from an older
+// server; overlay and shared: whether the
 // workspace's own file and the shared settings file take part; choices: each value the form can set,
 // by its place in the workspace's file: a model or an effort with the agent that takes it, any other
 // with its allowed values in the order of the buttons, each with whether that file states it (a null
@@ -1754,6 +1756,10 @@ type WorkflowViewSelection =
       | 'stalled_review_rounds' | 'stalled_gate_rounds' | 'implementer_max_turns' | 'implementer_turn_limit_continues' | 'review_max_turns' | 'gate_token_budget'
       | 'quick_fix_max_lines' | 'quick_fix_max_files' | 'tool_stall_minutes',
       { value: number | { tokens_per_block: number; changed_lines_per_block: number }; from: 'overlay' | 'shared' | 'setting' | 'default'; setting: string }
+    >>;
+    job_reviews?: Record<'classic' | 'workflow', Record<
+      'claude_review' | 'gate_level' | 'gate_full_paths' | 'sensitive_paths',
+      { value: string | string[]; from: 'overlay' | 'shared' | 'setting' | 'default'; setting: string }
     >>;
     settings: WorkflowViewSetting[];
     yaml: string; lines: Record<string, { start: number; end: number }>;

@@ -71,6 +71,11 @@ function jobHead(job: JobRow, extra: HTMLElement | null): HTMLElement {
 // The actors of a Now line drawn in the factory's colour.
 const FACTORY_ACTORS: readonly string[] = ['Factory', 'MR writer'];
 
+// A job's known cost in words, for its Working card, its page's header and its Home card: "$1.23",
+// "at least $1.23" while a part of it is not known (a row without the field, of an older server,
+// counts as complete), each with " so far" when soFar (the card and the header, while the job runs).
+const costWords = (job: JobRow, soFar: boolean): string => `${job.cost_complete === false ? 'at least ' : ''}${money(job.cost_usd)}${soFar ? ' so far' : ''}`;
+
 // A Working card: the step, the thin progress, the ready estimate and the cost so far (only a
 // positive one); a parked job's limit in words; Paused's Resume, the one button, while the job's
 // actions offer it.
@@ -78,7 +83,7 @@ function workingCard(job: JobRow): HTMLLIElement {
   const key = keyOf(job);
   const item = boardCard(key, job.workspace);
   item.dataset.open = key;
-  const cost = typeof job.cost_usd === 'number' && job.cost_usd > 0 ? el('span', 'money', `${money(job.cost_usd)}${RUNNING.includes(job.state) ? ' so far' : ''}`) : null;
+  const cost = typeof job.cost_usd === 'number' && job.cost_usd > 0 ? el('span', 'money', costWords(job, RUNNING.includes(job.state))) : null;
   item.append(jobHead(job, cost), el('div', 'title', titleOf(job)));
   const step = el('div', 'step');
   step.append(el('b', '', stepOf(job)));

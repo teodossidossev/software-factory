@@ -1916,7 +1916,9 @@ test('dashboard: jobs, job detail, report, patch and mr endpoints; bad names are
     assert.equal(list.headers['content-type'], 'application/json; charset=utf-8');
     const { jobs: all } = JSON.parse(list.body);
     assert.deepEqual(all.map((job: Job) => [job.ticket, job.state]), [['T-0', 'failed'], ['T-1', 'awaiting_review']]);
-    assert.deepEqual(Object.keys(all[1]).sort(), ['actions', 'availability', 'base', 'branch', 'claude_review', 'continues', 'cost_usd', 'created_at', 'deleted', 'error', 'files', 'fixes', 'gate', 'gate_fixes', 'gate_tokens', 'handoff_skipped', 'handover', 'home_user_only', 'iteration', 'landing', 'last_review', 'limit', 'merged', 'mr', 'mr_attempts', 'mr_conflict_turn', 'mr_host', 'now', 'paused', 'pending_review_comments', 'planner', 'prepared_commit', 'progress', 'review', 'review_ended_at', 'state', 'stop', 'stop_code', 'stop_group', 'stop_kind', 'task_changed', 'ticket', 'title', 'tool_calls', 'turn_limit', 'undeclared', 'updated_at', 'workspace', 'worktree']);
+    assert.deepEqual(Object.keys(all[1]).sort(), ['actions', 'availability', 'base', 'branch', 'claude_review', 'continues', 'cost_complete', 'cost_usd', 'created_at', 'deleted', 'error', 'files', 'fixes', 'gate', 'gate_fixes', 'gate_tokens', 'handoff_skipped', 'handover', 'home_user_only', 'iteration', 'landing', 'last_review', 'limit', 'merged', 'mr', 'mr_attempts', 'mr_conflict_turn', 'mr_host', 'now', 'paused', 'pending_review_comments', 'planner', 'prepared_commit', 'progress', 'review', 'review_ended_at', 'state', 'stop', 'stop_code', 'stop_group', 'stop_kind', 'task_changed', 'ticket', 'title', 'tool_calls', 'turn_limit', 'undeclared', 'updated_at', 'workspace', 'worktree']);
+    // Every part of T-1's cost is known.
+    assert.deepEqual([all[1].cost_usd, all[1].cost_complete], [0.5, true]);
     // No last review: none in either row (SF-309-3).
     assert.deepEqual(all.map((job: Record<string, unknown>) => job.last_review), [null, null]);
     assert.deepEqual(all.map((job: Record<string, unknown>) => [job.merged, job.pending_review_comments, job.landing]), [[false, 0, null], [false, 0, null]]);
@@ -1960,6 +1962,26 @@ test('dashboard: jobs, job detail, report, patch and mr endpoints; bad names are
       const reply = await fetchRaw(new URL(path, base));
       assert.deepEqual([reply.status, reply.body], [404, ''], path);
     }
+  });
+});
+
+test('dashboard: of a quick fix\'s events the detail\'s history has the one that stayed small, with its round; a round whose cost is not known makes the row\'s cost incomplete', async () => {
+  await withDashboard('dash-quick-fix', fakeActions(), async (dashboard, { jobs, job }) => {
+    const quick = (iteration: number, at: string, fields: Record<string, unknown>): Promise<void> => jobs.appendEvent('app', 'T-1', { ts: `2026-11-01T1${at}:00.000Z`, iteration, type: 'quick_fix', ...fields } as EventRecord);
+    await quick(1, '1:00', { action: 'asked', from: 'ready_for_human_review' });
+    await quick(2, '1:05', { action: 'quick', files: 1, lines: 3 });
+    await quick(2, '2:00', { action: 'asked', from: 'ready_for_human_review' });
+    await quick(3, '2:05', { action: 'full', reasons: ['lines: 90 changed'] });
+    await jobs.writeIteration('app', 'T-1', {
+      report: '# Report: T-1, iteration 2\n## Done\nMore.\n', patch: Buffer.from(''),
+      meta: { iteration: 2, started_at: '2026-11-01T11:00:00.000Z', ended_at: '2026-11-01T11:05:00.000Z', denials: [], changed_files: [], patch_truncated: false, submodule_changed: [], cost_usd: null, cost_usd_total: null, duration_ms: null },
+    });
+    await jobs.write({ ...job, iteration: 2, updated_at: '2026-11-01T11:05:00.000Z' });
+    const detail = JSON.parse((await fetchRaw(new URL('api/jobs/app/T-1', dashboard.url))).body);
+    // After the three changes of state.
+    assert.deepEqual(detail.history.slice(3), [{ ts: '2026-11-01T11:05:00.000Z', event: 'quick_fix', iteration: 2 }]);
+    const row = JSON.parse((await fetchRaw(new URL('api/jobs', dashboard.url))).body).jobs.find((candidate: Job) => candidate.ticket === 'T-1');
+    assert.deepEqual([row.cost_usd, row.cost_complete], [0.5, false]);
   });
 });
 

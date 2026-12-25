@@ -402,6 +402,91 @@ test('mr screen: the checks run live with the server\'s rules; each problem on i
   assert.deepEqual([bad(saved, 'body'), saveTexts(saved)], ['Missing heading: ## Why.', ['1 problem to fix before pushing']]);
 });
 
+// What "Before you push" says of the reviews when it has nothing to list: its paragraph's class and
+// whole text, for a ready job with these rounds (the last one the job's).
+type Verdicts = { number: number; review: unknown; gate: unknown; gate_override: unknown };
+const verdict = (reviewer: string, word: 'clean' | 'fix') => ({ reviewer, verdict: word, items: [] });
+const CLAUDE = verdict('claude', 'clean');
+const CODEX = verdict('codex', 'clean');
+const round = (number: number, review: unknown, gate: unknown, override: string | null = null): Verdicts => ({ number, review, gate, gate_override: override === null ? null : { at: PASSED_AT, code: override, unapplied: [] } });
+const stepsFacts = (gate_level: string | null, enabled: Record<string, boolean | null> = {}) => ({
+  gate_level, enabled: { claude_review: true, codex_gate: true, tests: true, e2e: false, mr_text: true, ...enabled }, active: [], checks: { tests: 'passed', e2e: null }, mr_prompt: false, landing: { ownership: 'free', outcome: null },
+});
+const quickFix = (iteration: number) => ({ ts: PASSED_AT, event: 'quick_fix', iteration });
+async function reviewed(iterations: Verdicts[], extra: Record<string, unknown> = {}, row: Record<string, unknown> = {}): Promise<[string, string]> {
+  const { page } = await openMr(job('T-1', 'ready_for_human_review', { iteration: iterations.at(-1)!.number, ...row }), mrView(), { extra: { iterations, ...extra } });
+  const [paragraph, ...rest] = page.$('mrAttention').querySelectorAll('p');
+  assert.deepEqual([rest.length, page.$('mrAttention').querySelectorAll('ul').length], [0, 0]);
+  return [paragraph!.className, paragraph!.textContent];
+}
+const TESTS = `and the tests passed at ${hhmm(PASSED_AT)}.`;
+
+test('mr screen: Before you push names the one review whose verdict is clean, and says why the other has none: off, accepted without its verdict, skipped for documents or a small change, or only that it did not run', async () => {
+  const claudeAlone = `Nothing needs your attention: Claude's review is clean ${TESTS}`;
+  const alone = [round(1, CLAUDE, null)];
+  assert.deepEqual(await reviewed(alone, { steps_facts: stepsFacts('none') }), ['calm', `${claudeAlone} The Codex check was skipped: only documents changed.`]);
+  assert.deepEqual(await reviewed([round(1, CLAUDE, verdict('codex', 'fix')), round(2, CLAUDE, null)], { steps_facts: stepsFacts('light') }),
+    ['calm', `${claudeAlone} The Codex check was skipped: it had already asked for a fix, and a small change gets one round of it.`]);
+  assert.deepEqual(await reviewed(alone, { steps_facts: stepsFacts('none', { codex_gate: false }) }), ['calm', `${claudeAlone} The Codex check is off for this job.`]);
+  // An older detail, without the facts and without a history; and a check whose facts could not be read.
+  assert.deepEqual(await reviewed(alone, { history: undefined }), ['calm', `${claudeAlone} The Codex check did not run.`]);
+  assert.deepEqual(await reviewed(alone, { steps_facts: stepsFacts(null, { codex_gate: null }) }), ['calm', `${claudeAlone} The Codex check did not run.`]);
+  // The Codex check alone: Claude's review off, by the facts or by the job of an older detail, or not run.
+  const codexAlone = `Nothing needs your attention: the Codex check is clean ${TESTS}`;
+  assert.deepEqual(await reviewed([round(1, null, CODEX)], { steps_facts: stepsFacts('full', { claude_review: false }) }), ['calm', `${codexAlone} Claude's review is off for this job.`]);
+  assert.deepEqual(await reviewed([round(1, null, CODEX)], {}, { claude_review: false }), ['calm', `${codexAlone} Claude's review is off for this job.`]);
+  assert.deepEqual(await reviewed([round(1, null, CODEX)], { steps_facts: stepsFacts('full') }), ['calm', `${codexAlone} Claude's review did not run.`]);
+  // Accepted without a verdict of the check: one that failed, and one the token budget stopped before it ran.
+  const accepted = `${claudeAlone} The change was accepted without a verdict of the Codex check.`;
+  assert.deepEqual(await reviewed([round(1, CLAUDE, { reviewer: 'codex', error: 'No answer.' }, 'gate_failed')], { steps_facts: stepsFacts('full') }), ['calm', accepted]);
+  assert.deepEqual(await reviewed([round(1, CLAUDE, null, 'gate_budget')], { steps_facts: stepsFacts('light') }), ['calm', accepted]);
+  // The level of the last round alone gives the reason: also beside a check that failed and was not accepted over, and in every state of the job.
+  const small = `${claudeAlone} The Codex check was skipped: it had already asked for a fix, and a small change gets one round of it.`;
+  assert.deepEqual(await reviewed([round(1, CLAUDE, { reviewer: 'codex', error: 'No answer.' })], { steps_facts: stepsFacts('light') }), ['calm', small]);
+  const second = [round(1, CLAUDE, verdict('codex', 'fix')), round(2, CLAUDE, null)];
+  assert.deepEqual(await reviewed(second, { steps_facts: stepsFacts('light') }, { state: 'awaiting_review' }), ['calm', small]);
+  assert.deepEqual(await reviewed(second, { steps_facts: stepsFacts('none') }, { state: 'awaiting_review' }), ['calm', `${claudeAlone} The Codex check was skipped: only documents changed.`]);
+  // Both verdicts count although Claude's review is switched off for the job.
+  assert.deepEqual(await reviewed([round(1, CLAUDE, CODEX)], { steps_facts: stepsFacts('full', { claude_review: false }) }, { claude_review: false }), ['calm', `Nothing needs your attention: both reviews are clean ${TESTS}`]);
+});
+
+test('mr screen: Before you push speaks of the last round that is no quick fix, says when the missing review was last clean, and is plain when no review passed the change or the last one is not clean', async () => {
+  const both = round(1, CLAUDE, CODEX);
+  const claudeAlone = `Nothing needs your attention: Claude's review is clean ${TESTS}`;
+  assert.deepEqual(await reviewed([both, round(2, CLAUDE, null)], { steps_facts: stepsFacts('none') }), ['calm', `${claudeAlone} The Codex check was skipped: only documents changed. The Codex check was clean in round 1.`]);
+  assert.deepEqual(await reviewed([both, round(2, null, CODEX)], { steps_facts: stepsFacts('full') }),
+    ['calm', `Nothing needs your attention: the Codex check is clean ${TESTS} Claude's review did not run. Claude's review was clean in round 1.`]);
+  // The latest verdict of the missing one asked for a fix: its clean one before that is not named.
+  assert.deepEqual(await reviewed([both, round(2, CLAUDE, verdict('codex', 'fix')), round(3, CLAUDE, null)], { steps_facts: stepsFacts('none') }), ['calm', `${claudeAlone} The Codex check was skipped: only documents changed.`]);
+  // A quick fix after round 2, or several: its sentence once, last; the level is the quick fix's round's, not round 2's.
+  const quick = 'The change since round 2 is a quick fix, which gets no review.';
+  const clean2 = [round(1, CLAUDE, verdict('codex', 'fix')), round(2, CLAUDE, CODEX), round(3, null, null)];
+  const bothClean = `Nothing needs your attention: both reviews are clean ${TESTS}`;
+  assert.deepEqual(await reviewed(clean2, { history: [quickFix(3)], steps_facts: stepsFacts(null) }), ['calm', `${bothClean} ${quick}`]);
+  assert.deepEqual(await reviewed([...clean2, round(4, null, null)], { history: [quickFix(3), quickFix(4)] }), ['calm', `${bothClean} ${quick}`]);
+  assert.deepEqual(await reviewed([both, round(2, CLAUDE, null), round(3, null, null)], { history: [quickFix(3)], steps_facts: stepsFacts('none') }),
+    ['calm', `${claudeAlone} The Codex check did not run. The Codex check was clean in round 1. ${quick}`]);
+  // Nothing passed the round, and it is no quick fix: since when, or never.
+  assert.deepEqual(await reviewed(clean2, { steps_facts: stepsFacts(null) }), ['', "Neither Claude's review nor the Codex check has passed the change since round 2."]);
+  assert.deepEqual(await reviewed([round(1, verdict('claude', 'fix'), null), round(2, null, { reviewer: 'codex', error: 'No answer.' })]), ['', "Neither Claude's review nor the Codex check has passed this change."]);
+  // The detail leaves out a round whose record is missing: the job's round stays the one it speaks of, and an
+  // earlier one stands in for it only over rounds the history confirms as quick fixes.
+  const since1 = ['', "Neither Claude's review nor the Codex check has passed the change since round 1."];
+  assert.deepEqual(await reviewed([both], {}, { iteration: 2 }), since1);
+  assert.deepEqual(await reviewed([both], { history: undefined }, { iteration: 2 }), since1);
+  assert.deepEqual(await reviewed([both, round(3, null, null)], { history: [quickFix(3)] }), since1);
+  assert.deepEqual(await reviewed([round(1, verdict('claude', 'fix'), null)], {}, { iteration: 2 }), ['', "Neither Claude's review nor the Codex check has passed this change."]);
+  assert.deepEqual(await reviewed([both], { history: [quickFix(2)] }, { iteration: 2 }), ['calm', `${bothClean} The change since round 1 is a quick fix, which gets no review.`]);
+  // A verdict of the last round that is not clean, of either.
+  const open = ['', 'The last review of this iteration is not clean: its findings are in the Stream.'];
+  assert.deepEqual(await reviewed([both, round(2, CLAUDE, verdict('codex', 'fix'))]), open);
+  assert.deepEqual(await reviewed([both, round(2, verdict('claude', 'fix'), null)]), open);
+  // Without a time of the tests the first sentence ends after "clean.".
+  const untimed = { delivery: delivery({ test_passed_at: null, evidence: { tests: 'not_required', e2e: 'not_required' } }) };
+  assert.deepEqual(await reviewed([both], untimed), ['calm', 'Nothing needs your attention: both reviews are clean.']);
+  assert.deepEqual(await reviewed([round(1, CLAUDE, null)], { ...untimed, steps_facts: stepsFacts('none') }), ['calm', "Nothing needs your attention: Claude's review is clean. The Codex check was skipped: only documents changed."]);
+});
+
 test('mr screen: the fields with their hints and the tall monospace description; Before you push says nothing needs attention after clean reviews and a proved pass, with its local time; Changes one click away', async () => {
   const { page } = await openMr(job('T-1', 'ready_for_human_review'), mrView());
   assert.equal(gets(page, 'api/jobs/app/T-1/mr-view').length, 1);

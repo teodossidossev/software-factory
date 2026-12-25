@@ -287,6 +287,9 @@ test('board client: a Working card says the step, the thin progress, the ready e
   const jobs = [
     job('W', 'working', { cost_usd: 1.234, progress: progress(), now: { who: 'Implementer', what: 'Read factory/src/jobs.ts', ts: minutesAgo(1) } }),
     job('Z', 'working', { cost_usd: 0 }),
+    job('I', 'working', { cost_usd: 1.234, cost_complete: false }),
+    job('J', 'working', { cost_usd: 0, cost_complete: false }),
+    job('C', 'working', { cost_usd: 1.234, cost_complete: true }),
     job('G', 'awaiting_review', { now: null, claude_review: false, review: null }),
     job('K', 'awaiting_review', { now: null, claude_review: true, review: null }),
     parkedJob('L-1'),
@@ -304,6 +307,8 @@ test('board client: a Working card says the step, the thin progress, the ready e
   assert.deepEqual([part(w, 'step')!.textContent, part(w, 'money')!.textContent, part(w, 'now')!.textContent], ['Implementing · ready around 15:04–15:28', '$1.23 so far', 'Implementer Read factory/src/jobs.ts']);
   // No cost and no steps: neither shows.
   assert.deepEqual([part(card(page, 'app/Z'), 'money'), part(card(page, 'app/Z'), 'thin'), part(card(page, 'app/Z'), 'step')!.textContent], [undefined, undefined, 'Implementing']);
+  // A cost with a part that is not known says so; when it is zero it still does not show.
+  assert.deepEqual(['app/I', 'app/J', 'app/C'].map((key) => part(card(page, key), 'money')?.textContent), ['at least $1.23 so far', undefined, '$1.23 so far']);
   // Before the log names the reviewer: the Codex gate without the Claude review, else Claude.
   assert.deepEqual(['app/G', 'app/K'].map((key) => part(card(page, key), 'now')!.textContent), ['Codex gate reviewing iteration 1', 'Claude review reviewing iteration 1']);
   // A parked job: its limit in words by kind, and once reset, the job page to resume it.
@@ -1893,8 +1898,11 @@ test('board client: the Home groups what waits by the action it needs, oldest fi
   assert.deepEqual(metas('app/R'), ['2 rounds · $1.50', 'Not handed over to your checkout: The checkout has changes.', '2 review comments not sent']);
   // Zero rounds and a zero cost are shown; a cost not known is left out.
   assert.deepEqual([metas('app/P'), metas('app/X')], [['0 rounds · $0.00'], ['1 round']]);
+  // A cost with a part that is not known says so; one not known at all is still left out.
+  page.streams.at(-1)!.emit('jobs', { jobs: jobs.map((row) => (row.ticket === 'R' || row.ticket === 'X' ? { ...row, cost_complete: false } : row)), landings: [] });
+  assert.deepEqual([metas('app/R')[0], metas('app/X')], ['2 rounds · at least $1.50', ['1 round']]);
   // Review opens the Merge request screen; Home › R, Home goes back, the focus on the card.
-  button(r, 'Review')!.click();
+  button(homeCard(page, 'app/R'), 'Review')!.click();
   await page.flush();
   assert.deepEqual([onJobPage(page), page.location.hash, page.$('jhead').children[0]!.textContent], [true, '#app/R/mr', 'Home›R']);
   page.$('jhead').querySelector('[data-back]')!.click();

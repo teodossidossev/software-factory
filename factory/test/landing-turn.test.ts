@@ -15,7 +15,9 @@ import type { Config } from '../src/config.js';
 import { Core } from '../src/execution/core.js';
 import { AUTO_LAND_DIR, landingId, type LandingKey, landingPath, type LandingRecord, writeLanding } from '../src/execution/auto-land.js';
 import { LANDING_TURN_MS, landingBefore } from '../src/execution/landing-turn.js';
+import type { FixOptions } from '../src/execution/shared.js';
 import { type TestsContext, TestStep, type TestStepPorts } from '../src/execution/test-step.js';
+import { worktreeTree } from '../src/guard.js';
 import { type IterationMeta, type Job, JobStore } from '../src/jobs.js';
 import { type HeldLock, liveOwner, tryLock } from '../src/pid-lock.js';
 import type { Workspace } from '../src/registry.js';
@@ -351,6 +353,82 @@ test('main moves while the run waits for the lane: after the release it lets its
   assert.equal(waits.length, 1);
   assert.match(String(waits[0]!.holder), /^the test \(pid \d+\) since /u);
   await assertOn(w, second);
+});
+
+// The ports of a run whose conflict is its end (SF-538): a workflow that takes a Fix, no gate asked, and each
+// Fix kept in fixes, with whether the lane was held as it was asked for.
+type AskedFix = { content: string; options: FixOptions; held: boolean };
+const conflictPorts = (w: World, fixes: AskedFix[]): Partial<TestStepPorts> => ({
+  settings: {
+    config: w.config, handbook: '', resolve: async () => w.workspace, maxRunning: undefined, archiveTicket: undefined,
+    steps: { gate: () => assert.fail('a conflict asks no gate'), override: () => assert.fail('no launch here'), takesGuardFix: async () => true },
+  },
+  fix: async (_job, content, options) => void fixes.push({ content, options, held: laneHeld(w) }),
+});
+
+// The one Fix of the conflict with commit in T-1.txt, and nothing of a run that never happened.
+async function assertConflict(w: World, commit: string, fixes: AskedFix[]): Promise<void> {
+  assert.equal(fixes.length, 1);
+  const { content, options: { onto, ...options } } = fixes[0]!;
+  assert.deepEqual([options, onto?.target, onto?.files], [{ title: 'Conflict', fromTests: true }, commit, ['T-1.txt']]);
+  assert.ok(content.includes('- CONFLICT (add/add): Merge conflict in T-1.txt'), content);
+  assert.deepEqual([(await events(w, 'tests_started')).length, (await events(w, 'tests')).length, await w.jobs.readTests('app', 'T-1', 1), await mergeWorktrees(w)], [0, 0, undefined, []]);
+}
+
+test('another job holds the lane and the merge conflicts: the Fix is asked for while the lane is still held, no wait for it is written and no command runs', { skip: LANE_SKIP }, async () => {
+  const w = await world('conflict-lane-held');
+  const target = w.moveMain('T-1.txt');
+  const job = await prepared(w, 'T-1', { target_commit: target });
+  const lane = await takeTestLane({ stateDir: w.stateDir, holder: 'the test', kind: 'tests', signal: new AbortController().signal, onWait: () => undefined });
+  const fixes: AskedFix[] = [];
+  try {
+    const run = start(w, job, 'true', {}, undefined, conflictPorts(w, fixes));
+    await until(() => fixes.length > 0, 'the Fix');
+    await run.core.locked(async () => undefined);
+  } finally {
+    await lane!.release();
+  }
+  assert.equal(fixes[0]!.held, true);
+  await assertConflict(w, target, fixes);
+  assert.deepEqual([(await events(w, 'tests_waiting')).length, (await events(w, 'tests_merge')).map((event) => [event.outcome, event.files])], [0, [['conflict', ['T-1.txt']]]]);
+});
+
+test('main moves onto a conflict while the run waits for the lane: after the release one Fix is asked for, the lane is free, no worktree of a merge is left, and no command ran', { skip: LANE_SKIP }, async () => {
+  const w = await world('conflict-lane-moved');
+  w.moveMain('first.txt');
+  const job = await prepared(w, 'T-1');
+  const lane = await takeTestLane({ stateDir: w.stateDir, holder: 'the test', kind: 'tests', signal: new AbortController().signal, onWait: () => undefined });
+  const fixes: AskedFix[] = [];
+  const run = start(w, job, 'true', {}, undefined, conflictPorts(w, fixes));
+  let second = '';
+  try {
+    await until(async () => (await events(w, 'tests_waiting')).length > 0, 'the wait for the lane');
+  } finally {
+    second = w.moveMain('T-1.txt');
+    await lane!.release();
+  }
+  await until(() => fixes.length > 0, 'the Fix');
+  await run.core.locked(async () => undefined);
+  await assertConflict(w, second, fixes);
+  assert.deepEqual([laneHeld(w), (await events(w, 'tests_waiting')).length, (await events(w, 'tests_merge')).map((event) => [event.outcome, event.files])], [false, 1, [['merged', undefined], ['conflict', ['T-1.txt']]]]);
+});
+
+test('an ignored file stands under the name that Git gives a file in conflict, which neither side has: no conflict\'s Fix, the tests run on the worktree, and the file stays', { skip: LANE_SKIP }, async () => {
+  const w = await world('conflict-name-taken');
+  const target = w.moveMain('spot');
+  const job = await prepared(w, 'T-1', { target_commit: target });
+  await writeFile(join(w.repo, '.git', 'info', 'exclude'), 'spot~*\n');
+  await mkdir(join(job.worktree!, 'spot'));
+  await writeFile(join(job.worktree!, 'spot', 'in.txt'), 'mine\n');
+  await w.jobs.writeIteration('app', 'T-1', { report: '', patch: Buffer.alloc(0), meta: { iteration: 1, base_commit: w.base, commit_tree: await worktreeTree(job.worktree!, w.base) } as IterationMeta });
+  const taken = join(job.worktree!, `spot~${target}`);
+  await writeFile(taken, 'unseen\n');
+  const fixes: AskedFix[] = [];
+  const run = start(w, job, 'true', {}, undefined, conflictPorts(w, fixes));
+  await until(async () => fixes.length > 0 || (await events(w, 'tests')).length > 0, 'the end of the run');
+  await run.core.locked(async () => undefined);
+  assert.deepEqual([fixes.length, (await events(w, 'tests_merge')).map((event) => [event.outcome, 'files' in event])], [0, [['conflict', false]]]);
+  assert.deepEqual([(await events(w, 'tests')).length, (await w.jobs.readTests('app', 'T-1', 1))?.merged_into, await readFile(taken, 'utf8')], [1, undefined, 'unseen\n']);
 });
 
 test('two jobs at the same time: the second command starts only after the first job\'s pass is on record and its landing is over, on a main with its change; each run says one wait at most', { skip: LANE_SKIP }, async () => {

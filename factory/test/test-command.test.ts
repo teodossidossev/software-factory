@@ -635,6 +635,16 @@ if (process.env[CHILD] !== undefined) {
     assert.equal(first, "The factory ran the workspace's test command on your change merged into origin/release-2 as it was at MR preparation (aaaaaaaaaaaa), in a sandbox without network, and it failed: `npm test`. It exited with 1. Your worktree is still on 111111111111: `git diff 111111111111 aaaaaaaaaaaa` shows what origin/release-2 brought since. Make the tests pass; do not weaken or skip a test to get there.");
     // The output as today.
     assert.deepEqual(rest, testsFixContent(base).split('\n').slice(1));
+    // SF-538: the worktree was moved onto that target first.
+    assert.equal(testsFixContent(merged, true), [
+      "The factory ran the workspace's test command on your change merged into origin/release-2 as it was at MR preparation (aaaaaaaaaaaa), in a sandbox without network, and it failed: `npm test`. It exited with 1. Your worktree now stands on origin/release-2 (aaaaaaaaaaaa) with your change merged in, uncommitted: the tree that failed. `git diff 111111111111 aaaaaaaaaaaa` shows what origin/release-2 brought since; read a file again before you edit it. Make the tests pass; do not weaken or skip a test to get there.",
+      '',
+      'The last lines of its output (all of it):',
+      '',
+      '```text',
+      'not ok 2',
+      '```',
+    ].join('\n'));
     // A record without merged_into: today's text.
     assert.ok(testsFixContent(base).startsWith("The factory ran the workspace's test command on your worktree, in a sandbox without network, and it failed: `npm test`. It exited with 1. Make the tests pass;"));
   });

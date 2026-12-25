@@ -367,6 +367,15 @@ On 2026-12-12, the user approved the Part 3 and Parts 4–5 splits and their rec
 > - **One update at a time.** `sf update` holds a lock from its first look to the end of its smoke, by hand too. Its fetch and its pull end after five minutes each.
 > - **What it does differently from `sf update` by hand.** It runs only while `sf serve` is the active service. It pauses no job in MR preparation whose whole test is on record or that runs on the classic engine or in another workspace, because its commit may be next. A failed smoke runs once more. A failure holds the run queue and notifies the user, and the released queue is the way to go on.
 
+> Amendment 2026-12-25: A conflict or a failed test on the merge is mended on the target (SF-538).
+>
+> - **A conflict is the run's result.** When the tests step of a workspace with `test_merged` merges the change into the target and the two conflict, no test runs, here or on GitHub's machines: a pass on the old base would be of files that never land. The step asks the Implementer for a Fix, `## Fix N: Conflict`.
+> - **The worktree goes onto the target first.** Before the Fix of a conflict or of a failed run on the merge, the factory puts the job's worktree onto the target's commit with the files of the merge, uncommitted, and the job's base becomes that commit. The move is saved with the Fix, so a killed runner or a Retry finishes it. A worktree that holds something no reviewer saw, or that the target would change in its submodules or its ignore rules, stays where it is: then the tests run on it after a conflict, and Commit's conflict turn takes the conflict.
+> - **How it counts.** A conflict's Fix enters the workflow's Fix step without an edge, as the Guard's does, and counts nowhere: in no limit of Fix rounds and not as a failed test run. A Fix of a failed run keeps its edge and its count.
+> - **What the reviewers see.** The round after a conflict is reviewed whole. The round after a failed run on the merge is reviewed by its delta from the merge's tree.
+> - **What still holds.** Nothing is committed, pushed or handed over whose iteration has neither passed its tests nor the user's Accept. A turn that leaves conflict markers stops the job before a review.
+> - **What stays.** The classic engine and the runs pinned to it, the end-to-end step, and a merge that could not be built.
+
 ## Consequences
 
 - Part 2's tickets (workflow files, overrides and snapshot, the evaluator, parallel groups and

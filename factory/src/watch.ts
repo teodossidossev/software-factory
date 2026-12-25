@@ -187,8 +187,12 @@ function laneText(record: Record<string, unknown>): string | undefined {
   }
 }
 
+// How many files in conflict the line of a tests_merge event names.
+const CONFLICT_FILES = 10;
+
 // The line of a test step's tests_merge event (test_merged): where its run goes, given how the
-// merge with the target's ref (its commit cut to 12 characters) ended; undefined for any other record.
+// merge with the target's ref (its commit cut to 12 characters) ended, or, with the files in
+// conflict, that nothing runs; undefined for any other record.
 function testsMergeText(record: Record<string, unknown>): string | undefined {
   if (record.type !== 'tests_merge') {
     return undefined;
@@ -197,6 +201,12 @@ function testsMergeText(record: Record<string, unknown>): string | undefined {
   const commit = String(record.commit).slice(0, 12);
   if (record.outcome === 'merged') {
     return `tests: on the change merged into ${ref} (${commit})`;
+  }
+  if (record.outcome === 'conflict' && Array.isArray(record.files) && record.files.length > 0) {
+    // The list is cut by itself, so a long one never takes the end of the sentence.
+    const named = oneLine(record.files.slice(0, CONFLICT_FILES).map(String).join(', '));
+    const more = record.files.length > CONFLICT_FILES ? ` and ${record.files.length - CONFLICT_FILES} more` : '';
+    return `tests: not run, because the change conflicts with ${ref} (${commit}) in ${named}${more}; a Fix asks the Implementer to resolve it`;
   }
   if (record.outcome === 'conflict') {
     return `tests: the change does not merge cleanly into ${ref} (${commit}); on the worktree`;

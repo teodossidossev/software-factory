@@ -22,7 +22,9 @@ export interface Patch {
   submodules: string[];
 }
 
-function included(path: string): boolean {
+// Whether a change can hold the path: every other one is left out of it, tracked or not. Exported so that
+// whoever must know before what a change will leave out (execution/onto-target.ts) asks the same rule.
+export function included(path: string): boolean {
   return path !== '' && !path.startsWith(`${TASK_DIR}/`) && !path.endsWith('/') && !isForbidden(path);
 }
 

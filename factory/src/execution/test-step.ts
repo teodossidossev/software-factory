@@ -7,7 +7,10 @@
 // job's base (the tree and parent of the commit the factory will make), merged as the merge check
 // merges (src/merge-check.ts) in a temporary detached worktree at the target's commit
 // (<worktreeRoot>/<workspace>/.tests-merge-<ticket>-<random>), removed however the run ends and
-// before its end applies. A conflict or any other failure to build the merge runs on the worktree,
+// before its end applies. A conflict is the result of the run where the worktree may go onto the target
+// (onto-target.ts's movesOnto: the workflow engine alone): no test runs, and its Fix asks the
+// Implementer to resolve it there; the Fix of a run on the merge that failed takes the worktree onto the
+// target too. Any other conflict, and any other failure to build the merge, runs on the worktree,
 // as does the quality floor's Retry (TestsContext.onWorktree). Where jobs land by themselves the run
 // waits for the landing before it and reads the target again (landing-turn.ts). A frozen workflow's own
 // limit, lane and merged choice come before these settings (workflow-command-settings.ts).
@@ -22,12 +25,15 @@
 import { targetBranch } from '../continues.js';
 import type { DecisionNote } from '../decision-records.js';
 import { FactoryError } from '../errors.js';
+import type { Onto } from '../fix-history.js';
 import { type Job, now } from '../jobs.js';
 import { addCheckWorktree, type CheckWorktreeOptions, checkWorktreePath, GIT_TIMEOUT_MS, headTree, mergeHead, removeCheckWorktree, removeLeftovers } from '../merge-check.js';
 import type { Workspace } from '../registry.js';
 import { pathDenials } from '../sandbox-denials.js';
-import { failureText, type GithubRun, inlineCommand, type MergedInto, reusableRun, type ReusedRun, runTestCommand, TEST_FIX_ROUNDS, testsFixContent, TESTS_FAILED, type TestsMergeOutcome, type TestsRecord, type TestsResult, TESTS_UNAVAILABLE } from '../test-command.js';
+import { failureText, type GithubRun, inlineCommand, type MergedInto, reusableRun, type ReusedRun, runTestCommand, TEST_FIX_ROUNDS, TESTS_FAILED, type TestsMergeOutcome, type TestsRecord, type TestsResult, TESTS_UNAVAILABLE } from '../test-command.js';
 import { OutputTail } from '../result-evidence.js';
+import { scrubText } from './auto-land.js';
+import { CONFLICT_TITLE, conflictAt, conflictFixContent, failedRunFix, movesOnto } from './onto-target.js';
 import { attachCommandResult, type CommandRun, recordCommandRun, worktreeProofTree } from './test-result-hooks.js';
 import { changeCommit, changeMessage, testsOnGithub } from './github-tests.js';
 import { awaitLandings, GIT_LOCK_WAIT_MS, gitLockWithin, landingBefore, landsNext, RunLane, TargetNotSaved, targetNow, worktreeLocks } from './landing-turn.js';
@@ -95,11 +101,18 @@ const TESTS_MERGE_PREFIX = '.tests-merge-';
 
 // Where a run goes: on the merge (its worktree, removed at the run's end, and what the record says
 // of it), or on the job's worktree (cwd only); aborted when the run was cancelled during the merge;
-// left when the merge's worktree of a fallback could not be removed (why): no command runs then.
+// left when the merge's worktree of a fallback could not be removed (why): no command runs then; nowhere
+// for a conflict that ends the run: the merge it was, the iteration's reviewed tree, where the worktree
+// goes for the Fix, and what Git says of the conflict.
 type RunPlace =
   | { kind: 'aborted' }
   | { kind: 'left'; reason: string }
+  | { kind: 'conflict'; into: MergedInto; reviewed: string; onto: Onto; said: string[] }
   | { kind: 'run'; cwd: string; merge?: { options: CheckWorktreeOptions; path: string; into: MergedInto } };
+type Conflict = Extract<RunPlace, { kind: 'conflict' }>;
+
+// How a run ended: its result, or the conflict that is its end without a record.
+type RunEnd = TestsResult | { aborted: false; conflict: Conflict };
 
 const messageOf = (error: unknown): string => (error instanceof Error ? error.message : String(error));
 
@@ -211,10 +224,10 @@ export class TestStep {
     const { locks } = this.#ports;
     const { signal } = running.controller;
     const started = now();
-    let result: TestsResult;
+    let result: RunEnd;
     // An abort (stop() too) queues the run's end on the lock at once, so stop() waits for it.
-    let ended: (value: TestsResult) => void = () => undefined;
-    const end = new Promise<TestsResult>((resolve) => (ended = resolve));
+    let ended: (value: RunEnd) => void = () => undefined;
+    const end = new Promise<RunEnd>((resolve) => (ended = resolve));
     let queued: Promise<void> | undefined;
     // Where the command runs and its output, for the run's shadow result (#tested).
     const shadow: CommandRun = { cwd: job.worktree ?? '' };
@@ -259,22 +272,23 @@ export class TestStep {
     // worktree that cannot be removed, or whose removal cannot be verified, applies nothing of the
     // run: it is unavailable with why (the job stops), its exit and output kept; an aborted run
     // stays aborted (the removal logged it).
+    // (A conflict's end has no record and no worktree: #place removed it.)
     if (place?.kind === 'run' && place.merge !== undefined) {
       const left = await removeCheckWorktree(place.merge.options, place.merge.path);
-      if (!result.aborted && left !== undefined) {
+      if ('record' in result && left !== undefined) {
         // A reuse is not applied either: the record is no longer one.
         // A guarded run's typed stop goes too: the classic stop of the left worktree is the job's.
         const { reused, stop_code: guardedStop, ...record } = result.record;
         const ran = `${record.outcome}${reused !== undefined ? ' without a run' : ''}${record.reason !== undefined ? `: ${record.reason}` : ''}`;
         result = { aborted: false, record: { ...record, outcome: 'unavailable', reason: `${left}; the run (${ran}) is not applied` } };
-      } else if (reached === true && !result.aborted) {
+      } else if (reached === true && 'record' in result) {
         result = { aborted: false, record: { ...result.record, merged_into: place.merge.into } };
       }
     }
     // The record of a run on a known tree names it: one that ran or took over a pass, and one that
     // stopped after the tree was known (its sandbox could not be built, an event not written, its
     // merge's worktree not removed).
-    if (!result.aborted && tree !== undefined) {
+    if ('record' in result && tree !== undefined) {
       result = { aborted: false, record: { ...result.record, tree } };
     }
     ended(result);
@@ -297,7 +311,10 @@ export class TestStep {
   // With r.github the tests go to GitHub (#onGithub) before the sandbox and the lane. A pass there is
   // looked at in the same way: it is kept while the run begins again, and stands when the run comes to
   // the same tree; on another tree it no longer counts, and the tests run again, on GitHub first.
-  async #steps(r: Run): Promise<TestsResult> {
+  // A merge whose conflict ends the run (#place's conflict) ends it right there, the first time or when it
+  // began again: no earlier pass is looked up, nothing goes to GitHub, no lane is taken and no command
+  // runs; a pass kept until then gets its end in the log.
+  async #steps(r: Run): Promise<RunEnd> {
     const { settings } = this.#ports;
     const { workspace, command, context, shadow, guard, launch, running: { controller: { signal } } } = r;
     const { workspace: name, ticket, iteration } = r.job;
@@ -317,6 +334,14 @@ export class TestStep {
       if (place.kind === 'left') {
         // A worktree of the merge that may still be there: no command runs, the job stops.
         return unavailableResult(command, r.id, `${place.reason}; the test command did not run`);
+      }
+      if (place.kind === 'conflict') {
+        if (r.kept !== undefined) {
+          const { record } = r.kept;
+          r.kept = undefined;
+          await this.#goOn(r, record.github!, record.started_at, `passed on GitHub, but ${place.into.ref} moved meanwhile and now conflicts with the change`);
+        }
+        return { aborted: false, conflict: place };
       }
       shadow.cwd = place.cwd;
       if (r.refused) {
@@ -483,10 +508,13 @@ export class TestStep {
   // moved since its base and the iteration has a commit_tree: the leftovers of earlier runs on the
   // merge removed, the change as a commit (#changeCommit), a detached worktree at the target's commit
   // and the merge of that commit in it, as the merge check builds its own; then one tests_merge
-  // event. A conflict or any other failure to build it: the job's worktree, once the merge's is
-  // removed (left, with why, when that removal fails or cannot be verified). An abort during it:
-  // aborted, no event, its worktree removed. Otherwise: the job's worktree. Removes its worktree
-  // before it throws (only a failed tests_merge append throws; a failed removal joins its message).
+  // event. After a conflict the merge's worktree is removed before the event, and the answer is conflict,
+  // its files in the event, where the job's worktree may go onto the target (#conflictOf: a look, which
+  // #tested takes again under the operation lock). Any other conflict, and any other failure to build it:
+  // the job's worktree, once the merge's is removed (left, with why, when that removal fails or cannot be
+  // verified). An abort during it: aborted, no event, its worktree removed. Otherwise: the job's worktree.
+  // Removes its worktree before it throws (only a failed tests_merge append throws; a failed removal
+  // joins its message).
   async #place(job: Job, workspace: Workspace, run: string, signal: AbortSignal, launch: TestLaunchSettings): Promise<RunPlace> {
     const { settings, locks } = this.#ports;
     const { workspace: name, ticket, iteration, base_commit: base, target_commit: target } = job;
@@ -509,6 +537,8 @@ export class TestStep {
     let path: string | undefined;
     // Why the merge's worktree may still be there, or undefined once it is known to be gone.
     const remove = async (): Promise<string | undefined> => (path === undefined ? undefined : removeCheckWorktree(options, path));
+    const into: MergedInto = { ref, commit: target, base };
+    let change = '';
     let outcome: TestsMergeOutcome;
     let reason: string | undefined;
     try {
@@ -516,12 +546,12 @@ export class TestStep {
       if (leftover !== undefined) {
         throw new Error(`an earlier run on the merge left a worktree that could not be removed (${leftover})`);
       }
-      const commit = await changeCommit(options, tree, base, changeMessage(job));
+      change = await changeCommit(options, tree, base, changeMessage(job));
       path = checkWorktreePath(options);
       await addCheckWorktree(options, path, target).catch((error: unknown) => {
         throw new Error(`the worktree could not be created: ${messageOf(error)}`);
       });
-      const merged = await mergeHead(path, job.branch, commit, signal, GIT_TIMEOUT_MS);
+      const merged = await mergeHead(path, job.branch, change, signal, GIT_TIMEOUT_MS);
       outcome = merged === undefined ? 'merged' : merged.outcome === 'conflict' ? 'conflict' : 'failed';
       reason = outcome === 'failed' ? merged?.failure : undefined;
     } catch (error) {
@@ -533,17 +563,53 @@ export class TestStep {
       await remove();
       return { kind: 'aborted' };
     }
+    let left: string | undefined;
+    let conflict: Conflict | undefined;
+    if (outcome === 'conflict') {
+      left = await remove();
+      if (left === undefined) {
+        path = undefined;
+        conflict = await this.#conflictOf(options, job, into, tree, change);
+      }
+      if (signal.aborted) {
+        return { kind: 'aborted' };
+      }
+    }
     try {
-      await this.#store.jobs.appendEvent(name, ticket, { ts: now(), iteration, type: 'tests_merge', run, ref, commit: target, outcome, ...(reason !== undefined ? { reason: reason.split('\n')[0]! } : {}) });
+      await this.#store.jobs.appendEvent(name, ticket, {
+        ts: now(), iteration, type: 'tests_merge', run, ref, commit: target, outcome,
+        ...(reason !== undefined ? { reason: reason.split('\n')[0]! } : {}), ...(conflict?.onto.files !== undefined ? { files: conflict.onto.files.map(scrubText) } : {}),
+      });
     } catch (error) {
-      const left = await remove();
+      left ??= await remove();
       throw left === undefined ? error : new Error(`${messageOf(error)}; ${left}`);
     }
     if (outcome !== 'merged') {
-      const left = await remove();
-      return left === undefined ? onWorktree : { kind: 'left', reason: left };
+      left ??= await remove();
+      return left === undefined ? conflict ?? onWorktree : { kind: 'left', reason: left };
     }
-    return { kind: 'run', cwd: path!, merge: { options, path: path!, into: { ref, commit: target, base } } };
+    return { kind: 'run', cwd: path!, merge: { options, path: path!, into } };
+  }
+
+  // The conflict of the merge of the commit change (reviewed: its tree) as the run's end: only where the
+  // job's worktree may go onto the target, and only as Git gives it (conflictAt; an end of another kind is
+  // logged), looked at once more with the tree it gives, whose files may have names that neither side has.
+  // Undefined otherwise, and once the run was aborted. It waits for the Git lock as the merge does.
+  async #conflictOf(options: CheckWorktreeOptions, job: Job, into: MergedInto, reviewed: string, change: string): Promise<Conflict | undefined> {
+    const locks: Pick<LockPort, 'gitLocked'> = { gitLocked: (_workspace, work) => options.gitLocked(work) };
+    const may = async (tree?: string): Promise<boolean> => !options.signal.aborted && (await movesOnto({ ...this.#ports, locks }, job, into, tree)) && !options.signal.aborted;
+    if (!(await may())) {
+      return undefined;
+    }
+    try {
+      const { onto, said } = await conflictAt(options, into, change);
+      return (await may(onto.tree)) ? { kind: 'conflict', into, reviewed, onto, said } : undefined;
+    } catch (error) {
+      if (!options.signal.aborted) {
+        console.error(`${job.workspace}/${job.ticket}: the conflict with ${into.ref} could not be read, so the tests run on the worktree: ${messageOf(error)}`);
+      }
+      return undefined;
+    }
   }
 
   // The tree a run in place sees: on the merge, its worktree's HEAD tree after the merge (bounded and
@@ -594,7 +660,10 @@ export class TestStep {
   // trace, but one that changed a watched path stops its job still in this step (tests_failed: no
   // turn starts on that worktree). Otherwise, for the job's step, the record and the tests event are
   // written; a pass goes on through the caller's passed; one that could not run stops the job
-  // (tests_unavailable); a failure is a Tests Fix, or past TEST_FIX_ROUNDS a stop (tests_failed).
+  // (tests_unavailable); a failure is a Tests Fix, or past TEST_FIX_ROUNDS a stop (tests_failed). After
+  // a run on the merge the Fix takes the worktree onto the target where it may go there (failedRunFix).
+  // A conflict that ended the run has no record, no result, no tests event and no gate, and counts no
+  // failed run: only its Fix is written (#conflicted).
   // The run's shadow result (shadow: where it ran, its output, its proof) goes between the record and
   // the event: published, then attached to the record by a second write (attachCommandResult); a
   // result or an attachment that fails is logged, and the classic outcome goes on.
@@ -602,7 +671,7 @@ export class TestStep {
   // gate, no Fix, no failure counted; a guarded run cancelled after a protected path changed stops
   // its attempt as sandbox_integrity_changed.
   // The lane goes right after the event: what follows does not hold it.
-  async #tested(job: Job, running: RunningReview, run: string, result: TestsResult, context: TestsContext, shadow: CommandRun, lane: RunLane, guard?: GuardedCommand): Promise<void> {
+  async #tested(job: Job, running: RunningReview, run: string, result: RunEnd, context: TestsContext, shadow: CommandRun, lane: RunLane, guard?: GuardedCommand): Promise<void> {
     const { sessions, settings, fix } = this.#ports;
     const { workspace: name, ticket, iteration } = job;
     const key = `${name}/${ticket}`;
@@ -623,9 +692,13 @@ export class TestStep {
     if (current === undefined || current.created_at !== job.created_at || current.state !== 'preparing_mr' || current.iteration !== iteration) {
       return;
     }
-    const { record } = result;
     const back: Job = { ...current, mr_attempts: context.attempts };
     try {
+      if ('conflict' in result) {
+        await this.#conflicted(back, result.conflict);
+        return;
+      }
+      const { record } = result;
       await this.#store.jobs.writeTests(name, ticket, iteration, record);
       const published = await recordCommandRun(this.#store.jobs, current, 'tests', shadow, record);
       if (published !== undefined) {
@@ -669,7 +742,8 @@ export class TestStep {
         await this.#store.transition(back, 'needs_human', 'tests', { code: TESTS_FAILED, message: failedMessage(record, iteration) }, undefined, { results: [`tests-${iteration}.json`] });
         return;
       }
-      await fix(back, testsFixContent(record), { title: TESTS_TITLE, fromTests: true }, { results: [`tests-${iteration}.json`] });
+      const { content, ...onto } = await failedRunFix(this.#ports, back, record);
+      await fix(back, content, { title: TESTS_TITLE, fromTests: true, ...onto }, { results: [`tests-${iteration}.json`] });
     } catch (error) {
       console.error(error);
       const latest = await this.#store.jobs.read(name, ticket);
@@ -678,5 +752,14 @@ export class TestStep {
         await this.#store.transition({ ...latest, mr_attempts: context.attempts }, 'needs_human', 'tests', { code: 'mr_failed', message: `MR preparation failed inside the factory: ${(error as Error).message}`.slice(0, 1000) });
       }
     }
+  }
+
+  // The Fix of a merge's conflict, on the target. Whether the worktree may go there is asked again, now
+  // under the operation lock, and a no throws (mr_failed): the run looked at a state that is gone.
+  async #conflicted(back: Job, { into, reviewed, onto, said }: Conflict): Promise<void> {
+    if (!(await movesOnto(this.#ports, back, into, onto.tree))) {
+      throw new Error(`the worktree can no longer take the merge with ${into.ref}`);
+    }
+    await this.#ports.fix(back, conflictFixContent(into, reviewed, said), { title: CONFLICT_TITLE, fromTests: true, onto }, { by: 'rule' });
   }
 }

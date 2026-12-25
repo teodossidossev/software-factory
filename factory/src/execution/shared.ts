@@ -8,6 +8,7 @@ import { lstat, mkdir, stat, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
 import { TASK_DIR } from '../task-file.js';
 import { FactoryError } from '../errors.js';
+import type { Onto } from '../fix-history.js';
 import type { GATE_REVIEWER } from '../gate.js';
 import { runGit } from '../git.js';
 import type { Job, JobStore } from '../jobs.js';
@@ -173,10 +174,12 @@ export interface FixOptions {
   // The Fix of the user's Must fix on a resuming settle: written even at SF_MAX_ITERATIONS (the
   // limit stops the factory's own rounds), counted in fixes, recorded in the history as the user's.
   byUser?: boolean;
-  // The Tests Fix or the E2E Fix, from preparing_mr: no checkFix, the transition's action is tests,
-  // written even at SF_MAX_ITERATIONS, and fixes is not counted (TEST_FIX_ROUNDS bounds the Tests
-  // Fix, E2E_FIX_ROUNDS the E2E Fix).
+  // The Tests Fix, the E2E Fix or a merge's Conflict, from preparing_mr: no checkFix, the
+  // transition's action is tests, written even at SF_MAX_ITERATIONS, and fixes is not counted
+  // (TEST_FIX_ROUNDS bounds the Tests Fix, E2E_FIX_ROUNDS the E2E Fix; a Conflict counts nowhere).
   fromTests?: boolean;
+  // Where the worktree goes before the turn (src/execution/onto-target.ts): saved with the Fix.
+  onto?: Onto;
   // The automatic landing's recovery Fix (src/execution/auto-land-recovery.ts): from pushed, the
   // transition's action is recover_landing; from working (after its merge conflict turn) no state
   // changes; no checkFix, written even at SF_MAX_ITERATIONS, counted in fixes.

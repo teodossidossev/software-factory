@@ -45,7 +45,8 @@ import type { EffectiveWorkflow } from '../workflow.js';
 import type { Job } from '../jobs.js';
 import { addCheckWorktree, type CheckWorktreeOptions, checkWorktreePath, removeCheckWorktree, removeLeftovers } from '../merge-check.js';
 import { pathDenials } from '../sandbox-denials.js';
-import { configFingerprint, firstChange, testsFixContent } from '../test-command.js';
+import { configFingerprint, firstChange } from '../test-command.js';
+import { failedRunFix } from './onto-target.js';
 import { GuardedCommand } from './workflow-command-launch.js';
 import { jobEngine, runEngine } from './workflow-dispatch.js';
 import { contextOf, RECOVERY_INVALID, stopInvalidRecovery, validateRecovery, type WorkflowPorts } from './workflow-dispatch-recovery.js';
@@ -314,8 +315,12 @@ export async function workflowRetryRequest(ports: WorkflowPorts, job: Job, reque
 // or with recovery data that does not validate, the job stops at the
 // guarded recovery stop (stopInvalidRecovery) and neither Fix is sent. Every other
 // replay (a run pinned to classic, superseded, included) is the classic Fix of the failed run: the Tests Fix of a
-// failed tests record first, else the E2E Fix of a failed e2e record, each noting its record's file.
-export async function replayCheckFix(ports: WorkflowPorts, job: Job, launch: (job: Job, content: string, options: FixOptions, note: DecisionNote) => Promise<unknown>): Promise<void> {
+// failed tests record first (onto the target where the worktree may go there: failedRunFix), else the E2E Fix of a
+// failed e2e record, each noting its record's file. A Fix saved already goes on as saved, whatever this one says.
+// With no failed record, resume: the Fix a merge's conflict saved (test-step.ts), whose decision no failed run made.
+export async function replayCheckFix(
+  ports: WorkflowPorts, job: Job, launch: (job: Job, content: string, options: FixOptions, note: DecisionNote) => Promise<unknown>, resume?: (job: Job) => Promise<unknown>,
+): Promise<void> {
   const recovery = await validateRecovery(ports, job).catch((error: unknown) => {
     if (error instanceof FactoryError && error.code === RECOVERY_INVALID) {
       return undefined;
@@ -337,11 +342,14 @@ export async function replayCheckFix(ports: WorkflowPorts, job: Job, launch: (jo
     return;
   }
   const failed = compared !== undefined ? { content: compared, title: E2E_TITLE, file: `e2e-${job.iteration}.json` }
-    : tests?.outcome === 'failed' ? { content: testsFixContent(tests), title: TESTS_TITLE, file: `tests-${job.iteration}.json` }
+    : tests?.outcome === 'failed' ? { ...(await failedRunFix(ports, job, tests)), title: TESTS_TITLE, file: `tests-${job.iteration}.json` }
       : e2e?.outcome === 'failed' ? { content: e2eFixContent(e2e), title: E2E_TITLE, file: `e2e-${job.iteration}.json` } : undefined;
-  if (failed !== undefined) {
-    await launch(job, failed.content, { title: failed.title, fromTests: true }, { results: [failed.file] });
+  if (failed === undefined) {
+    await resume?.(job);
+    return;
   }
+  const { content, file, ...options } = failed;
+  await launch(job, content, { ...options, fromTests: true }, { results: [file] });
 }
 
 // The E2E Fix of a compared failure (e2eBaselineFixContent): the specs a verified fixable comparison

@@ -24,7 +24,7 @@ import { takeTestLane } from '../src/test-lane.js';
 import { type FakeActions, type FakeForge, type FakeRun, type FakeRunJob, newActions, startFakeForge } from './support/fake-forge.js';
 import { until } from './support/gate.js';
 import { git, temp } from './support/harness.js';
-import { claimApart, dirOf, kill, moveMain, MR_TURN, open, PASSES, quiet, reach, T, testsOf, turn, withWorld, type World, world, WS } from './support/landing.js';
+import { claimApart, dirOf, held, kill, moveMain, MR_TURN, open, PASSES, quiet, reach, release, started, T, testsOf, turn, withWorld, type World, world, WS } from './support/landing.js';
 
 const TICKET = 'L-1';
 const URL_OF = (id: number): string => `https://github.com/acme/factory/actions/runs/${id}`;
@@ -827,6 +827,61 @@ test('main moves while the run goes: the pass no longer counts, and the tests ru
     ]);
     assert.deepEqual(events.filter(({ type }) => type === 'tests').map(githubSaid), [{ url: URL_OF(1001), moved: 'main' }, { url: URL_OF(1002) }]);
     assert.deepEqual([ids(events), (await pushes()).length, actions.deleted.length], [2, 2, 2]);
+  });
+});
+
+// The Fix's turn after a conflict: it is held until the test looked, then resolves the README's markers.
+const MENDS = held('both');
+const inTask = (w: World): Promise<string> => readFile(join(w.repo, '.software-factory', `${T}.md`), 'utf8');
+const fixHeadings = (task: string): string[] => task.split('\n').filter((line) => line.startsWith('## Fix '));
+
+test('the merge conflicts before the run: nothing goes to GitHub until the conflict is resolved, then one push passes there', TIMEOUT, async () => {
+  const { w, actions, pushes } = await work('conflict', [held('world'), MENDS, MR_TURN], PASSED, { settings: LANDS });
+  await withWorld(w, async () => {
+    await started(w, 'world');
+    const main = moveMain(w, 'README.md', 'hello upstream\n');
+    await release(w, 'world');
+    await started(w, 'both');
+    const asked = w.fake.requests.map(({ method, path }) => `${method} ${path}`).filter((line) => /\/actions\/|\/git\/|\/branches|\/logs\//u.test(line));
+    assert.deepEqual([asked, actions.pushed, actions.runs, await pushes()], [[], [], [], []]);
+    const [merge, ...others] = await testEvents(w);
+    assert.deepEqual([merge?.type, merge?.outcome, merge?.commit, merge?.files, others], ['tests_merge', 'conflict', main, ['README.md'], []]);
+    assert.deepEqual(fixHeadings(await inTask(w)), ['## Fix 1: Conflict']);
+    await release(w, 'both');
+    const job = await reach(w, 'ready_for_human_review', 2);
+    const record = await testsOf(w, 2);
+    assert.deepEqual([record.outcome, record.github?.url, job.base_commit, job.fixes, (await pushes()).length, actions.deleted.length], ['passed', URL_OF(1001), main, 0, 1, 1]);
+    assert.deepEqual((await testEvents(w)).map(({ type }) => type), ['tests_merge', 'tests_waiting', 'tests_started', 'tests']);
+    assert.equal(await w.jobs.readTests(WS, T, 1), undefined);
+  });
+});
+
+test('main moves onto a conflict while the run goes: the pass counts for nothing, its branch is deleted, and one Fix resolves the conflict', TIMEOUT, async () => {
+  let main = '';
+  let seed: World | undefined;
+  const { w, actions, pushes } = await work('moved-conflict', [turn('world'), MENDS, MR_TURN], () => {
+    main ||= moveMain(seed!, 'README.md', 'hello upstream\n');
+    return PASSED();
+  }, { settings: LANDS, ready: async (each) => void (seed = each) });
+  await withWorld(w, async () => {
+    await started(w, 'both');
+    const events = await testEvents(w);
+    const github = { url: URL_OF(1001), commit: actions.pushed[0]!.commit };
+    assert.deepEqual(events.map(({ type, outcome, reason, files, github: at }) => ({ type, outcome, reason, files, github: at })), [
+      { type: 'tests_waiting', outcome: undefined, reason: undefined, files: undefined, github: undefined },
+      { type: 'tests_started', outcome: undefined, reason: undefined, files: undefined, github },
+      { type: 'tests_merge', outcome: 'conflict', reason: undefined, files: ['README.md'], github: undefined },
+      { type: 'tests', outcome: 'unavailable', reason: 'passed on GitHub, but origin/main moved meanwhile and now conflicts with the change', files: undefined, github },
+    ]);
+    const [, begun, , end] = events as [Event, Event, Event, Event];
+    assert.equal(end.run, begun.run);
+    assert.equal(await w.jobs.readTests(WS, T, 1), undefined);
+    assert.deepEqual([(await pushes()).length, actions.deleted], [1, [`sf-tests/L-1-${github.commit.slice(0, 12)}`]]);
+    await release(w, 'both');
+    const job = await reach(w, 'ready_for_human_review', 2);
+    const record = await testsOf(w, 2);
+    assert.deepEqual([record.outcome, record.github?.url, job.base_commit, job.fixes, (await pushes()).length, actions.deleted.length], ['passed', URL_OF(1002), main, 0, 2, 2]);
+    assert.deepEqual(fixHeadings(await inTask(w)), ['## Fix 1: Conflict']);
   });
 });
 

@@ -116,7 +116,13 @@ worktree (in a workspace with `test_merged`, on the reviewed change merged into 
 as it is then, so a failure may come from what the target brought; the Fix says so), in a sandbox
 without network: a failure becomes the next `## Fix N: Tests` (with the
 command and the end of its output) and a new iteration, at most twice per job, and then the job
-stops for the user; a Tests Fix does not count toward `SF_MAX_ITERATIONS`. Where the workspace's
+stops for the user; a Tests Fix does not count toward `SF_MAX_ITERATIONS`. After a failed run on that
+merge, on the workflow engine, the worktree then stands on the target with the change merged in,
+uncommitted, whenever the factory can move it; the Fix says where it stands. A merge that conflicts
+is there the next `## Fix N: Conflict`, without a test run: the worktree stands on the target with
+Git's conflict markers in the files, the Implementer resolves them, and the round counts toward no
+limit of Fix rounds. Where the worktree cannot move, the tests run on it and the rebase before the commit meets
+the conflict. Where the workspace's
 workflow file says `run_on: github`, that run goes to GitHub's machines over a temporary branch, and
 stays here when GitHub gives no result; the Fix says where it ran. When the workspace
 has an e2e command, the factory runs it after the test command (when there is one), in the same

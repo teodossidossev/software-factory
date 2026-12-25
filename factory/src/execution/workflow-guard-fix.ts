@@ -1,6 +1,8 @@
 // The Guard Fix of a workflow run (the Fix of text that must not be published, which MR preparation's
 // worktree scan selects: MrPart.prepareMr) on the run's frozen workflow, and what a replay finds of an
-// interrupted turn in the log: a Fix that was never sent, or the session the turn ran in.
+// interrupted turn in the log: a Fix that was never sent, or the session the turn ran in. The Fix of a
+// merge's conflict (test-step.ts, onto-target.ts) takes the same admission and the same entry, under the
+// same decision ID: an iteration has one saved Fix at most.
 //
 // The admission (takesGuardFix), before anything of the Fix is written: the run is on the workflow
 // engine, not pinned to classic and with no pin pending (a command no edge takes: its handler pins the
@@ -8,9 +10,10 @@
 // a message at a stop would enter (entryStep), on the facts and results the entry leaves (withFixDue).
 //
 // The entry (enterGuardFix), once the Fix is saved (TurnsPart.fix), from wherever the cursor stands: at
-// Clean after a clean round, or in the MR preparation that the edge of an Accept or a Skip began, inside
-// that command's journal. In order: what the cursor has running is closed (settleActive, then
-// closeCursor); the checkpoint gets fix_due and loses the delivery's current results (withFixDue); one
+// Clean after a clean round, in the MR preparation that the edge of an Accept or a Skip began, inside
+// that command's journal, or, for a conflict's Fix, at the checks of the MR preparation, whose tests step
+// found it. In order: what the cursor has running is closed (settleActive, then closeCursor: a group's
+// children before the group); the checkpoint gets fix_due and loses the delivery's current results (withFixDue); one
 // decision back to the step (rule entry, no counter, no edge) is staged and applied under
 // guard-fix:<iteration>; the step's attempt begins. The job's change to working publishes the decision
 // (WorkflowSteps.enterGuardFix marks it). Each part is inert once done, so the saved Fix that goes on
@@ -58,7 +61,8 @@ async function admitted(ports: WorkflowPorts, job: Job, pinPending: boolean): Pr
 }
 
 // Whether the job's Guard Fix goes on its frozen workflow (the header's admission). Nothing is written.
-// Only in the runner, under the operation lock.
+// Only in the runner. It only reads, so it may be asked without the operation lock too, as a look (the
+// tests step's, onto-target.ts's movesOnto); the answer the Fix is written on is asked under it.
 export async function takesGuardFix(ports: WorkflowPorts, job: Job, pinPending: boolean): Promise<boolean> {
   return (await admitted(ports, job, pinPending)) !== undefined;
 }
